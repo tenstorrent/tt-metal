@@ -11,12 +11,14 @@
 #include "tt_metal/test_utils/stimulus.hpp"
 #include "tests/ttnn/unit_tests/gtests/accessor/common.hpp"
 
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/experimental/tensor/mesh_tensor.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/api/ttnn/distributed/api.hpp"
@@ -49,8 +51,9 @@ static void test_single_core_reshard(
                                          ? MemoryConfig(params.output_buffer_type, params.output_shard_spec)
                                          : MemoryConfig(TensorMemoryLayout::INTERLEAVED, params.output_buffer_type);
 
-    TensorSpec input_spec(params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), input_mem_config));
-    TensorSpec output_spec(
+    tt::tt_metal::TensorSpec input_spec(
+        params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), input_mem_config));
+    tt::tt_metal::TensorSpec output_spec(
         params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), output_mem_config));
 
     const auto src = tt::test_utils::generate_uniform_random_vector<T>(0, UINT8_MAX, params.tensor_shape.volume());
@@ -65,7 +68,7 @@ static void test_single_core_reshard(
         GTEST_SKIP() << "Input and output buffers must have the same aligned page size!";
     }
 
-    auto program = CreateProgram();
+    auto program = CreateProgram(*mesh_device);
 
     constexpr CoreCoord grid = {0, 0};
     const auto data_format = datatype_to_dataformat_converter(params.dtype);
@@ -119,7 +122,7 @@ static void test_single_core_reshard(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
 
@@ -146,7 +149,8 @@ static void test_multi_core_copy(
     const std::string& kernel_path,
     const std::map<std::string, std::string>& defines = {}) {
     MemoryConfig input_mem_config = MemoryConfig(params.buffer_type, params.input_shard_spec);
-    TensorSpec input_spec(params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), input_mem_config));
+    tt::tt_metal::TensorSpec input_spec(
+        params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), input_mem_config));
 
     const auto src = tt::test_utils::generate_uniform_random_vector<T>(0, UINT8_MAX, params.tensor_shape.volume());
 
@@ -157,7 +161,7 @@ static void test_multi_core_copy(
     auto output_buffer = output_tensor.buffer();
     auto aligned_page_size = input_buffer->aligned_page_size();
 
-    auto program = CreateProgram();
+    auto program = CreateProgram(*mesh_device);
     auto core_groups = input_buffer->buffer_distribution_spec().value().core_groups();
     auto cores_with_data = corerange_to_cores(
         core_groups.cores_with_data, std::nullopt, params.input_shard_spec->orientation == ShardOrientation::ROW_MAJOR);
@@ -195,7 +199,7 @@ static void test_multi_core_copy(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
 
@@ -214,7 +218,8 @@ static void test_multi_core_interleaved_copy(
     const std::map<std::string, std::string>& defines = {}) {
     // Create interleaved memory config
     MemoryConfig mem_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, params.buffer_type);
-    TensorSpec tensor_spec(params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), mem_config));
+    tt::tt_metal::TensorSpec tensor_spec(
+        params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), mem_config));
 
     const auto src = tt::test_utils::generate_uniform_random_vector<T>(0, UINT8_MAX, params.tensor_shape.volume());
 
@@ -228,7 +233,7 @@ static void test_multi_core_interleaved_copy(
         GTEST_SKIP() << "Input and output buffers must have the same aligned page size!";
     }
 
-    auto program = CreateProgram();
+    auto program = CreateProgram(*mesh_device);
     const auto data_format = datatype_to_dataformat_converter(params.dtype);
 
     // Create circular buffer for each core
@@ -304,7 +309,7 @@ static void test_multi_core_interleaved_copy(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
     Tensor output_tensor_device = ttnn::distributed::get_device_tensors(output_tensor_cpu).front();
@@ -319,7 +324,8 @@ static void test_single_core_copy(
     // Create memory config based on whether it's interleaved or sharded
     MemoryConfig mem_config = is_interleaved ? MemoryConfig(TensorMemoryLayout::INTERLEAVED, params.buffer_type)
                                              : MemoryConfig(params.buffer_type, params.input_shard_spec);
-    TensorSpec tensor_spec(params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), mem_config));
+    tt::tt_metal::TensorSpec tensor_spec(
+        params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), mem_config));
 
     const auto src = tt::test_utils::generate_uniform_random_vector<T>(0, UINT8_MAX, params.tensor_shape.volume());
 
@@ -333,7 +339,7 @@ static void test_single_core_copy(
         GTEST_SKIP() << "Input and output buffers must have the same aligned page size!";
     }
 
-    auto program = CreateProgram();
+    auto program = CreateProgram(*mesh_device);
 
     constexpr CoreCoord grid = {0, 0};
     const auto data_format = datatype_to_dataformat_converter(params.dtype);
@@ -395,7 +401,7 @@ static void test_single_core_copy(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
 
@@ -410,7 +416,8 @@ template <typename T>
 static void test_single_core_copy_abstract_wrapper(
     const CopyParams& params, tt::tt_metal::distributed::MeshDevice* mesh_device) {
     MemoryConfig mem_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, params.buffer_type);
-    TensorSpec tensor_spec(params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), mem_config));
+    tt::tt_metal::TensorSpec tensor_spec(
+        params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), mem_config));
 
     const auto src = tt::test_utils::generate_uniform_random_vector<T>(0, UINT8_MAX, params.tensor_shape.volume());
 
@@ -424,7 +431,7 @@ static void test_single_core_copy_abstract_wrapper(
         GTEST_SKIP() << "Input and output buffers must have the same aligned page size!";
     }
 
-    auto program = CreateProgram();
+    auto program = CreateProgram(*mesh_device);
 
     constexpr CoreCoord grid = {0, 0};
     const auto data_format = datatype_to_dataformat_converter(params.dtype);
@@ -464,7 +471,92 @@ static void test_single_core_copy_abstract_wrapper(
 
     auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
     mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, true);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
+
+    auto output_tensor_cpu = output_tensor.cpu(true);
+    Tensor output_tensor_device = ttnn::distributed::get_device_tensors(output_tensor_cpu).front();
+    auto output_vec = output_tensor_device.to_vector<T>();
+
+    EXPECT_EQ(output_vec, src);
+}
+
+template <typename T>
+static void test_single_core_copy_num_contiguous_pages(
+    const CopyParams& params,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    bool is_interleaved,
+    bool explicit_page_size = false) {
+    MemoryConfig mem_config = is_interleaved ? MemoryConfig(TensorMemoryLayout::INTERLEAVED, params.buffer_type)
+                                             : MemoryConfig(params.buffer_type, params.input_shard_spec);
+    tt::tt_metal::TensorSpec tensor_spec(
+        params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), mem_config));
+
+    const auto src = tt::test_utils::generate_uniform_random_vector<T>(0, UINT8_MAX, params.tensor_shape.volume());
+
+    auto input_tensor = Tensor::from_vector(src, tensor_spec, mesh_device);
+    auto output_tensor = Tensor::from_vector(std::vector<T>(params.tensor_shape.volume()), tensor_spec, mesh_device);
+
+    auto input_buffer = input_tensor.buffer();
+    auto output_buffer = output_tensor.buffer();
+    auto aligned_page_size = input_buffer->aligned_page_size();
+    if (output_buffer->aligned_page_size() != aligned_page_size) {
+        GTEST_SKIP() << "Input and output buffers must have the same aligned page size!";
+    }
+    if (explicit_page_size) {
+        ASSERT_NE(input_buffer->page_size(), aligned_page_size) << "Test needs a page size that is not aligned";
+    }
+
+    auto program = CreateProgram(*mesh_device);
+
+    constexpr CoreCoord grid = {0, 0};
+    const auto data_format = datatype_to_dataformat_converter(params.dtype);
+
+    // More than one page per transfer, so multi-page runs are exercised.
+    constexpr uint32_t cb_num_pages = 4;
+    CBHandle cb_idx = tt::CBIndex::c_0;
+    auto cb_config = CircularBufferConfig(aligned_page_size * cb_num_pages, {{cb_idx, data_format}})
+                         .set_page_size(cb_idx, aligned_page_size);
+    CreateCircularBuffer(program, grid, cb_config);
+
+    const auto input_accessor_args = TensorAccessorArgs(*input_buffer);
+    const auto output_accessor_args = TensorAccessorArgs(*output_buffer);
+
+    std::vector<uint32_t> compile_time_args = input_accessor_args.get_compile_time_args();
+    const auto output_compile_time_args = output_accessor_args.get_compile_time_args();
+    compile_time_args.insert(compile_time_args.end(), output_compile_time_args.begin(), output_compile_time_args.end());
+    compile_time_args.push_back(cb_idx);
+    compile_time_args.push_back(input_buffer->num_pages());
+    compile_time_args.push_back(cb_num_pages);
+
+    std::map<std::string, std::string> kernel_defines;
+    if (is_interleaved) {
+        kernel_defines["INTERLEAVED_LAYOUT"] = "1";
+    }
+    if (explicit_page_size) {
+        // The kernel passes the raw page size to the accessors instead of the aligned default.
+        kernel_defines["EXPLICIT_PAGE_SIZE"] = std::to_string(input_buffer->page_size());
+    }
+
+    KernelHandle kernel_id = CreateKernel(
+        program,
+        "tests/ttnn/unit_tests/gtests/accessor/kernels/copy_all_pages_contiguous_runs.cpp",
+        grid,
+        DataMovementConfig{
+            .processor = DataMovementProcessor::RISCV_0,
+            .noc = NOC::RISCV_0_default,
+            .compile_args = compile_time_args,
+            .defines = kernel_defines,
+        });
+
+    std::vector<uint32_t> runtime_args{
+        input_buffer->address(),
+        output_buffer->address(),
+    };
+    SetCommonRuntimeArgs(program, kernel_id, runtime_args);
+
+    auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
+    mesh_workload.add_program(tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, true);
 
     auto output_tensor_cpu = output_tensor.cpu(true);
     Tensor output_tensor_device = ttnn::distributed::get_device_tensors(output_tensor_cpu).front();
@@ -798,6 +890,23 @@ TEST_P(ShardedAccessorTestsCopyOnDevice, SingleCoreCopyAllPages) {
     }
 }
 
+TEST_P(ShardedAccessorTestsCopyOnDevice, SingleCoreCopyAllPagesNumContiguousPages) {
+    const auto& params = GetParam();
+
+    switch (params.dtype) {
+        case DataType::UINT8:
+            test_single_core_copy_num_contiguous_pages<uint8_t>(params, mesh_device_.get(), false);
+            break;
+        case DataType::UINT16:
+            test_single_core_copy_num_contiguous_pages<uint16_t>(params, mesh_device_.get(), false);
+            break;
+        case DataType::BFLOAT16:
+            test_single_core_copy_num_contiguous_pages<bfloat16>(params, mesh_device_.get(), false);
+            break;
+        default: TT_THROW("Unsupported data type");
+    }
+}
+
 class InterleavedAccessorTestsCopyOnDevice : public GenericMeshDeviceFixture,
                                              public ::testing::WithParamInterface<CopyParams> {};
 
@@ -823,12 +932,78 @@ TEST_P(InterleavedAccessorTestsCopyOnDevice, SingleCoreCopyAllPagesAbstractWrapp
     }
 }
 
+TEST_P(InterleavedAccessorTestsCopyOnDevice, SingleCoreCopyAllPagesNumContiguousPages) {
+    const auto& params = GetParam();
+
+    switch (params.dtype) {
+        case DataType::UINT8:
+            test_single_core_copy_num_contiguous_pages<uint8_t>(params, mesh_device_.get(), true);
+            break;
+        case DataType::UINT16:
+            test_single_core_copy_num_contiguous_pages<uint16_t>(params, mesh_device_.get(), true);
+            break;
+        case DataType::BFLOAT16:
+            test_single_core_copy_num_contiguous_pages<bfloat16>(params, mesh_device_.get(), true);
+            break;
+        default: TT_THROW("Unsupported data type");
+    }
+}
+
+// Accessors built with an explicit page size (1000 B) that is not a multiple of the allocator alignment: pages sit
+// aligned_page_size() apart, so num_contiguous_pages must return runs of 1 or a run copy would pick up padding.
+class InterleavedAccessorTestsUnalignedPageSizeOnDevice : public GenericMeshDeviceFixture,
+                                                          public ::testing::WithParamInterface<BufferType> {};
+
+TEST_P(InterleavedAccessorTestsUnalignedPageSizeOnDevice, SingleCoreCopyAllPagesNumContiguousPages) {
+    // Row-major pages of 500 bfloat16 = 1000 B. Enough rows that every bank holds more than one page.
+    const CopyParams params{
+        .tensor_shape = tt::tt_metal::Shape{256, 500},
+        .layout = Layout::ROW_MAJOR,
+        .dtype = DataType::BFLOAT16,
+        .buffer_type = GetParam(),
+    };
+    test_single_core_copy_num_contiguous_pages<bfloat16>(
+        params, mesh_device_.get(), /*is_interleaved=*/true, /*explicit_page_size=*/true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InterleavedAccessorTests,
+    InterleavedAccessorTestsUnalignedPageSizeOnDevice,
+    testing::Values(BufferType::DRAM, BufferType::L1));
+
+// num_contiguous_pages for a sharded accessor whose page size isn't aligned: consecutive pages in a bank start
+// get_bank_page_stride() (the aligned page size) apart, so a copy by runs would also copy the padding between them.
+// It must return runs of 1 page.
+class ShardedAccessorTestsUnalignedPageSizeOnDevice : public GenericMeshDeviceFixture,
+                                                      public ::testing::WithParamInterface<BufferType> {};
+
+TEST_P(ShardedAccessorTestsUnalignedPageSizeOnDevice, SingleCoreCopyAllPagesNumContiguousPages) {
+    // One shard of 32 rows of 500 bfloat16: 32 consecutive pages of 1000 bytes in one bank.
+    constexpr uint32_t page_size = 500 * sizeof(bfloat16);
+    ASSERT_NE(page_size % mesh_device_->allocator()->get_alignment(GetParam()), 0u)
+        << "the page size must be unaligned";
+    const CopyParams params{
+        .tensor_shape = tt::tt_metal::Shape{32, 500},
+        .layout = Layout::ROW_MAJOR,
+        .dtype = DataType::BFLOAT16,
+        .buffer_type = GetParam(),
+        .input_shard_spec =
+            NdShardSpec{.shard_shape = tt::tt_metal::Shape{32, 500}, .grid = NodeRangeSet(NodeRange({0, 0}, {0, 0}))},
+    };
+    test_single_core_copy_num_contiguous_pages<bfloat16>(
+        params, mesh_device_.get(), /*is_interleaved=*/false, /*explicit_page_size=*/true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ShardedAccessorTests,
+    ShardedAccessorTestsUnalignedPageSizeOnDevice,
+    testing::Values(BufferType::DRAM, BufferType::L1));
+
 TEST_P(InterleavedAccessorTestsCopyOnDevice, MultiCoreCopyAllPages) {
     const auto& params = GetParam();
 
     // Use all available cores for multi-core testing
-    auto* device = mesh_device_->get_devices().at(0);
-    auto grid_size = device->compute_with_storage_grid_size();
+    auto grid_size = mesh_device_->compute_with_storage_grid_size();
     CoreRangeSet cores = CoreRangeSet(CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1}));
 
     switch (params.dtype) {
@@ -843,8 +1018,7 @@ TEST_P(InterleavedAccessorTestsCopyOnDevice, MultiCoreCopyAllPagesBigStep) {
     const auto& params = GetParam();
 
     // Use all available cores for multi-core testing
-    auto* device = mesh_device_->get_devices().at(0);
-    auto grid_size = device->compute_with_storage_grid_size();
+    auto grid_size = mesh_device_->compute_with_storage_grid_size();
     CoreRangeSet cores = CoreRangeSet(CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1}));
 
     switch (params.dtype) {
@@ -1227,7 +1401,7 @@ TEST_F(TensorAccessorArgsConstructorTests, MeshTensorConstructorEquivalentToMesh
         tt::tt_metal::Shape{64, 64},
         tt::tt_metal::TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), mem_config));
 
-    auto mesh_tensor = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec, TensorTopology());
+    auto mesh_tensor = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
 
     const auto args_from_mesh_tensor = TensorAccessorArgs(mesh_tensor);
     const auto args_from_mesh_buffer = TensorAccessorArgs(mesh_tensor.mesh_buffer());
@@ -1243,7 +1417,7 @@ TEST_F(TensorAccessorArgsConstructorTests, MeshTensorConstructorEquivalentToMesh
         tt::tt_metal::Shape{64, 128},
         tt::tt_metal::TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), mem_config));
 
-    auto mesh_tensor = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec, TensorTopology());
+    auto mesh_tensor = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
 
     const auto args_from_mesh_tensor = TensorAccessorArgs(mesh_tensor);
     const auto args_from_mesh_buffer = TensorAccessorArgs(mesh_tensor.mesh_buffer());
@@ -1265,7 +1439,7 @@ TEST_F(TensorAccessorArgsConstructorTests, MeshTensorConstructorEquivalentToMesh
         tt::tt_metal::Shape{4, 6, 64, 64},
         tt::tt_metal::TensorLayout(DataType::UINT16, PageConfig(Layout::TILE), mem_config));
 
-    auto mesh_tensor = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec, TensorTopology());
+    auto mesh_tensor = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
 
     const auto args_from_mesh_tensor = TensorAccessorArgs(mesh_tensor);
     const auto args_from_mesh_buffer = TensorAccessorArgs(mesh_tensor.mesh_buffer());

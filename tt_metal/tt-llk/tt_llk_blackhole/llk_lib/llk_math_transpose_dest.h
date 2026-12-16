@@ -40,10 +40,8 @@ inline void transpose_dest_32b()
     // the SrcA format switching approach to control MOVD2B/MOVB2D behavior.
     TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 1);
 
-    // The 32b hi16/lo16 MOV sequence must not flush datums with a zero low byte; own the Src
-    // zero-substitution flag via the math state tracker. Asserted here (execute) so it survives any
-    // llk_math_hw_configure that ran after the init; skip-if-set keeps it cheap.
-    math::_configure_mov_ops_zero_flag_state_();
+    // Zero-flag PRESERVE for the hi16/lo16 MOV sequence is established by the caller
+    // (_llk_math_transpose_dest_), covering both the 32-bit and 16-bit paths.
 
     // Transpose all the low 16 bit elements of all faces and put them in SrcA.
     // Eventually Dest=0, SrcA=0.
@@ -54,19 +52,19 @@ inline void transpose_dest_32b()
     {
         // Transpose Face 0 hi bits and put back in Dest register.
         cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Tf32));
-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
+        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 12); // Dest=16, SrcA=0
 
         // Transpose Face 1 hi bits and put back in Dest register.
-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
+        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 12); // Dest=32, SrcA=0
 
         // Transpose Face 2 hi bits and put back in Dest register.
-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
+        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_0, p_movb2d::MOV_4_ROWS, 12); // Dest=48, SrcA=0
 
         // Transpose Face 3 hi bits and put back in Dest register.
-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
+        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12); // Dest=0, SrcA=0
 
         // Since all high bits have been written. We can set the appropriate formats and
@@ -87,7 +85,7 @@ inline void transpose_dest_32b()
     {
         // Transpose Face 0 hi bits and put back in Dest register.
         cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Tf32));
-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
+        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 12); // Dest=0, SrcA=0
 
         cfg_reg_rmw_tensix<ALU_ACC_CTRL_Fp32_enabled_RMW>(0);
@@ -101,12 +99,12 @@ inline void transpose_dest_32b()
 
         // Transpose Face 1 hi bits and move to SrcA
         cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Tf32));
-        lltt::replay(ckernel::math::replay_buf_offset + 8, 5);
-        lltt::replay(ckernel::math::replay_buf_offset + 5, 3);
+        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 5, 0, 0);
+        TTI_REPLAY(ckernel::math::replay_buf_offset + 5, 3, 0, 0);
         TTI_MOVB2A(12, ADDR_MOD_0, p_movb2a::MOV_4_ROWS, 28); // Dest=32, SrcA=0
 
         // Transpose Face 2 hi bits and move to Face 1's area in Dest
-        lltt::replay(ckernel::math::replay_buf_offset + 8, 5);
+        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 5, 0, 0);
         TTI_MOVB2D(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, (0x3ff & (-16 + 0)));
         TTI_MOVB2D(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, (0x3ff & (-16 + 4)));
         TTI_MOVB2D(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, (0x3ff & (-16 + 8)));
@@ -117,7 +115,7 @@ inline void transpose_dest_32b()
         TTI_MOVA2D(p_mov::DEST_NORM, 8, ADDR_MOD_0, p_mova2d::MOV_8_ROWS, 8); // Dest=48, SrcA=0
 
         // Transpose Face 3 hi bits and put back in Dest register
-        lltt::replay(ckernel::math::replay_buf_offset + 8, 8);
+        TTI_REPLAY(ckernel::math::replay_buf_offset + 8, 8, 0, 0);
         TTI_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12);
 
         // Since all high bits have been written. We can set the appropriate formats and
@@ -178,7 +176,14 @@ inline void _llk_math_transpose_dest_(const std::uint32_t dst_index)
     // for SrcA[MatrixUnit.SrcABank].AllowedClient == SrcClient::MatrixUnit.
     // Wait condition SRCB_VLD is required as MOVD2B doesn't automatically wait
     // for SrcB[MatrixUnit.SrcBBank].AllowedClient == SrcClient::MatrixUnit.
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::SRCA_VLD | p_stall::SRCB_VLD);
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD);
+
+    // Both paths run a MOVD2B/MOVB2D/MOVA2D transpose sequence that flushes any datum with a zero low
+    // byte (e.g. bf16 0x4400 = 768.0) when the Src zero-substitution flag is at the operand DEFAULT,
+    // corrupting ordinary finite values (same hazard as reduce_row_perform_transpose). transpose_dest
+    // owns the PRESERVE policy here — asserted in execute (not init) so it survives any
+    // llk_math_hw_configure that ran after the init; skip-if-set keeps it cheap.
+    math::_configure_preserve_zero_flag_state_();
 
     if constexpr (is_32bit)
     {
@@ -275,31 +280,35 @@ inline void transpose_dest_configure_mop()
 {
     if constexpr (is_32bit)
     {
-        lltt::record<lltt::NoExec>(ckernel::math::replay_buf_offset, 16);
+        load_replay_buf(
+            ckernel::math::replay_buf_offset,
+            16,
+            []
+            {
+                TTI_MOVD2B(p_mov::DEST_32B_LOW, 16, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 0);
+                TTI_MOVD2B(p_mov::DEST_32B_LOW, 20, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 4);
+                TTI_MOVD2B(p_mov::DEST_32B_LOW, 24, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 8);
+                TTI_MOVD2B(p_mov::DEST_32B_LOW, 28, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 12);
 
-        TTI_MOVD2B(p_mov::DEST_32B_LOW, 16, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 0);
-        TTI_MOVD2B(p_mov::DEST_32B_LOW, 20, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 4);
-        TTI_MOVD2B(p_mov::DEST_32B_LOW, 24, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 8);
-        TTI_MOVD2B(p_mov::DEST_32B_LOW, 28, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 12);
+                TTI_TRNSPSRCB;
 
-        TTI_TRNSPSRCB;
+                TTI_MOVB2A(0, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 16);
+                TTI_MOVB2A(4, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 20);
+                TTI_MOVB2A(8, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 24);
 
-        TTI_MOVB2A(0, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 16);
-        TTI_MOVB2A(4, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 20);
-        TTI_MOVB2A(8, ADDR_MOD_1, p_movb2a::MOV_4_ROWS, 24);
+                TTI_MOVD2B(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 0);
+                TTI_MOVD2B(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 4);
+                TTI_MOVD2B(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 8);
+                TTI_MOVD2B(p_mov::DEST_NORM, 28, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 12);
 
-        TTI_MOVD2B(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 0);
-        TTI_MOVD2B(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 4);
-        TTI_MOVD2B(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 8);
-        TTI_MOVD2B(p_mov::DEST_NORM, 28, ADDR_MOD_1, p_movd2b::MOV_4_ROWS, 12);
+                TTI_TRNSPSRCB;
 
-        TTI_TRNSPSRCB;
+                TTI_MOVB2D(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 0);
+                TTI_MOVB2D(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 4);
+                TTI_MOVB2D(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 8);
+            });
 
-        TTI_MOVB2D(p_mov::DEST_NORM, 16, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 0);
-        TTI_MOVB2D(p_mov::DEST_NORM, 20, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 4);
-        TTI_MOVB2D(p_mov::DEST_NORM, 24, ADDR_MOD_1, p_movb2d::MOV_4_ROWS, 8);
-
-        std::uint32_t loop_op_0          = lltt::replay_insn(ckernel::math::replay_buf_offset, 8);
+        std::uint32_t loop_op_0          = TT_OP_REPLAY(ckernel::math::replay_buf_offset, 8, 0, 0);
         std::uint32_t loop_op_1          = TT_OP_MOVB2A(12, ADDR_MOD_2, p_movb2a::MOV_4_ROWS, 28);
         std::uint32_t loop_op_last_outer = TT_OP_MOVB2A(12, ADDR_MOD_3, p_movb2a::MOV_4_ROWS, 28);
 
@@ -344,13 +353,13 @@ inline void transpose_dest_configure_mop()
         // Face 3: 4x MOVD2B, TRNSPSRCB, 4x MOVB2D, dst += 16 (EFGHIJKLM..)
         // Face 1: 2x MOVA2D (2x dst -= 16) (..NO)
 
-        std::uint32_t EFGHIJKLM   = lltt::replay_insn(20, 9);
-        std::uint32_t EFGHI       = lltt::replay_insn(20, 5);
-        std::uint32_t ABCDEFG     = lltt::replay_insn(16, 7);
+        std::uint32_t EFGHIJKLM   = TT_OP_REPLAY(20, 9, 0, 0);
+        std::uint32_t EFGHI       = TT_OP_REPLAY(20, 5, 0, 0);
+        std::uint32_t ABCDEFG     = TT_OP_REPLAY(16, 7, 0, 0);
         std::uint32_t P           = TT_OP_MOVD2B(p_mov::DEST_NORM, 28, ADDR_MOD_2, p_movd2b::MOV_4_ROWS, 12); // dst -= 16
-        std::uint32_t IJKL        = lltt::replay_insn(24, 4);
+        std::uint32_t IJKL        = TT_OP_REPLAY(24, 4, 0, 0);
         std::uint32_t Q           = TT_OP_MOVB2D(p_mov::DEST_NORM, 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12); // dst += 32
-        std::uint32_t EFGHIJKLMNO = lltt::replay_insn(20, 11);
+        std::uint32_t EFGHIJKLMNO = TT_OP_REPLAY(20, 11, 0, 0);
 
         // The following MOP config simply runs the above 7 instructions in order (when executed with zmask 0b10):
         ckernel_unpack_template tmp(true, true, EFGHIJKLM, EFGHI, ABCDEFG, P, /* skip A */ Q, /* B */ IJKL, /* skip B */ EFGHIJKLMNO);

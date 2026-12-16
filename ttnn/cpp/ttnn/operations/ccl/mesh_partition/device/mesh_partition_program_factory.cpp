@@ -3,15 +3,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "mesh_partition_device_operation.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tuple>
 #include <vector>
 #include "ttnn/distributed/types.hpp"
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
+#include "ttnn/operations/data_movement/slice/device/slice_metal2_names.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 namespace ttnn::operations::ccl {
 namespace detail {
@@ -113,55 +116,52 @@ auto compute_slice_parameters(
 
 }  // anonymous namespace
 
-ttnn::device_operation::CachedProgram<MeshPartitionDeviceOperation::MeshPartition::shared_variables_t>
-MeshPartitionDeviceOperation::MeshPartition::create_at(
-    const operation_attributes_t& operation_attributes,
-    const ttnn::MeshCoordinate& mesh_coordinate,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    auto [slice_attrs, slice_tensor_args] =
-        compute_slice_parameters(operation_attributes, tensor_args, mesh_coordinate);
-
-    SliceOp::validate_on_program_cache_miss(slice_attrs, slice_tensor_args);
-    auto program_factory = SliceOp::select_program_factory(slice_attrs, slice_tensor_args);
-    Program program = std::visit(
-        [&](auto&& factory) -> Program {
-            using Factory = std::decay_t<decltype(factory)>;
-            auto descriptor = Factory::create_descriptor(slice_attrs, slice_tensor_args, tensor_return_value);
-            return Program{descriptor};
-        },
-        program_factory);
-
-    return {std::move(program), shared_variables_t{.slice_program_factory = program_factory}};
-}
-
-void MeshPartitionDeviceOperation::MeshPartition::override_runtime_arguments(
-    cached_mesh_workload_t& cached_workload,
+ttnn::device_operation::MeshWorkloadArtifacts MeshPartitionDeviceOperation::MeshPartition::create_mesh_workload_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    for (auto& [range, program] : cached_workload.workload.get_programs()) {
-        auto& shared_variables = cached_workload.shared_variables.at(range);
-
-        // Get the mesh coordinate from the range (assuming single device per range)
-        auto mesh_coordinate = *range.begin();
+    tensor_return_value_t& tensor_return_value,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    ttnn::device_operation::MeshWorkloadArtifacts workload_artifacts;
+    for (const auto& mesh_coordinate : tensor_coords.coords()) {
         auto [slice_attrs, slice_tensor_args] =
             compute_slice_parameters(operation_attributes, tensor_args, mesh_coordinate);
 
-        // Re-build the descriptor for this coord and let the framework copy
-        // its per-core / common runtime args (and patch dynamic CB addresses)
-        // onto the cached Program — same scheme as the legacy
-        // override_runtime_args path, but driven by ProgramDescriptor.  CB
-        // total_size/page_size are not re-applied on cache hit, so any sizing
-        // that varies across calls must be folded into compute_program_hash().
-        std::visit(
-            [&](auto&& program_factory) {
-                using Factory = std::decay_t<decltype(program_factory)>;
-                auto descriptor = Factory::create_descriptor(slice_attrs, slice_tensor_args, tensor_return_value);
-                tt::tt_metal::apply_descriptor_runtime_args(program, descriptor);
+        SliceOp::validate_on_program_cache_miss(slice_attrs, slice_tensor_args);
+        auto program_factory = SliceOp::select_program_factory(slice_attrs, slice_tensor_args);
+
+        // Slice's factories are on Metal 2.0, so each hands back this coordinate's ProgramSpec plus its
+        // run args; the framework builds one Program per coordinate from them.
+        auto artifacts = std::visit(
+            [&](auto&& factory) -> ttnn::device_operation::ProgramArtifacts {
+                using Factory = std::decay_t<decltype(factory)>;
+                return Factory::create_program_artifacts(slice_attrs, slice_tensor_args, tensor_return_value);
             },
-            shared_variables.slice_program_factory);
+            program_factory);
+
+        workload_artifacts.programs.push_back({
+            .range = ttnn::MeshCoordinateRange(mesh_coordinate),
+            .spec = std::move(artifacts.spec),
+            .run_params = std::move(artifacts.run_params),
+        });
     }
+    return workload_artifacts;
+}
+
+tt::tt_metal::ProgramRunArgs MeshPartitionDeviceOperation::MeshPartition::override_runtime_arguments(
+    const operation_attributes_t& /*operation_attributes*/,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& tensor_return_value,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    using namespace ttnn::prim::slice_metal2;
+    // Partition attributes, tensor specs and coordinates are in the cache key. Each coordinate
+    // owns its program, so its slice geometry and work split stay fixed across calls. Metal 2.0
+    // updates both tensor accessor bindings and any borrowed sharded DFBs through the tensor args.
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.tensor_args = {
+        {INPUT, tensor_args.input_tensor.mesh_tensor()},
+        {OUTPUT, tensor_return_value.mesh_tensor()},
+    };
+    return run_args;
 }
 
 }  // namespace ttnn::operations::ccl

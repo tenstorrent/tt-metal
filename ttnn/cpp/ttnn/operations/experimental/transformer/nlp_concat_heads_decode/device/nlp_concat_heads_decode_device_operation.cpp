@@ -4,7 +4,7 @@
 
 #include "nlp_concat_heads_decode_device_operation.hpp"
 #include <algorithm>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
@@ -25,8 +25,8 @@ void NLPConcatHeadsDecodeDeviceOperation::validate_on_program_cache_miss(
     const auto& input_shape = input_tensor.padded_shape();
 
     // input tensor and shape
-    TT_FATAL(input_tensor.storage_type() == tt::tt_metal::StorageType::DEVICE, "Operands to TM need to be on device!");
-    TT_FATAL(input_tensor.buffer() != nullptr, "Operands to TM need to be allocated in buffers on device!");
+    TT_FATAL(input_tensor.storage_type() == ttnn::StorageType::DEVICE, "Operands to TM need to be on device!");
+    TT_FATAL(input_tensor.is_allocated(), "Operands to TM need to be allocated in buffers on device!");
     TT_FATAL(
         input_tensor.dtype() == tt::tt_metal::DataType::FLOAT32 ||
             input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16,
@@ -69,7 +69,7 @@ void NLPConcatHeadsDecodeDeviceOperation::validate_on_program_cache_miss(
     }
 }
 
-TensorSpec NLPConcatHeadsDecodeDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec NLPConcatHeadsDecodeDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     if (tensor_args.preallocated_output.has_value()) {
         return tensor_args.preallocated_output->tensor_spec();
@@ -106,7 +106,7 @@ TensorSpec NLPConcatHeadsDecodeDeviceOperation::compute_output_specs(
     auto mem_config = tt::tt_metal::MemoryConfig{
         tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED, tt::tt_metal::BufferType::L1, shard_spec};
 
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         output_shape, tt::tt_metal::TensorLayout(input_tensor.dtype(), tt::tt_metal::Layout::TILE, mem_config));
 }
 

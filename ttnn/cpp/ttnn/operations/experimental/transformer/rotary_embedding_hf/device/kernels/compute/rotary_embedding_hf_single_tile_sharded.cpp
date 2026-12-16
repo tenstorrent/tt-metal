@@ -9,35 +9,49 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
+
+namespace ckl = compute_kernel_lib;
 
 void kernel_main() {
     constexpr uint32_t onetile = 1;
 
-    constexpr uint32_t in_cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t cos_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t sin_cb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t trans_mat_cb_id = get_compile_time_arg_val(3);
-    constexpr uint32_t rotated_in_interm_cb_id = get_compile_time_arg_val(4);
-    constexpr uint32_t cos_interm_cb_id = get_compile_time_arg_val(5);
-    constexpr uint32_t sin_interm_cb_id = get_compile_time_arg_val(6);
-    constexpr uint32_t out_cb_id = get_compile_time_arg_val(7);
-    constexpr uint32_t heads_per_batch_t = get_compile_time_arg_val(8);
-    constexpr uint32_t batch_per_core = get_compile_time_arg_val(9);
+    constexpr uint32_t in_cb_id = dfb::input;
+    constexpr uint32_t cos_cb_id = dfb::cos;
+    constexpr uint32_t sin_cb_id = dfb::sin;
+    constexpr uint32_t trans_mat_cb_id = dfb::trans_mat;
+    constexpr uint32_t rotated_in_interm_cb_id = dfb::rotated_input_interm;
+    constexpr uint32_t cos_interm_cb_id = dfb::cos_interm;
+    constexpr uint32_t sin_interm_cb_id = dfb::sin_interm;
+    constexpr uint32_t out_cb_id = dfb::output;
+    constexpr uint32_t heads_per_batch_t = get_arg(args::heads_per_batch_t);
+    constexpr uint32_t batch_per_core = get_arg(args::batch_per_core);
+    constexpr auto pre_reserved_output = [](uint32_t cb_id) {
+        return ckl::output(cb_id, ckl::ReservePolicy::None, ckl::PushPolicy::AtEnd);
+    };
 
-    CircularBuffer in_cb(in_cb_id);
-    CircularBuffer cos_cb(cos_cb_id);
-    CircularBuffer sin_cb(sin_cb_id);
-    CircularBuffer trans_mat_cb(trans_mat_cb_id);
-    CircularBuffer rotated_in_interm_cb(rotated_in_interm_cb_id);
-    CircularBuffer cos_interm_cb(cos_interm_cb_id);
-    CircularBuffer sin_interm_cb(sin_interm_cb_id);
-    CircularBuffer out_cb(out_cb_id);
+    DataflowBuffer in_cb(in_cb_id);
+    DataflowBuffer in_cb_dfb(in_cb_id);  // chain-side handle for the same buffer
+    DataflowBuffer cos_cb(cos_cb_id);
+    DataflowBuffer cos_cb_dfb(cos_cb_id);  // chain-side handle for the same buffer
+    DataflowBuffer sin_cb(sin_cb_id);
+    DataflowBuffer sin_cb_dfb(sin_cb_id);  // chain-side handle for the same buffer
+    DataflowBuffer trans_mat_cb(trans_mat_cb_id);
+    DataflowBuffer rotated_in_interm_cb(rotated_in_interm_cb_id);
+    DataflowBuffer rotated_in_interm_cb_dfb(rotated_in_interm_cb_id);  // chain-side handle for the same buffer
+    DataflowBuffer cos_interm_cb(cos_interm_cb_id);
+    DataflowBuffer cos_interm_cb_dfb(cos_interm_cb_id);  // chain-side handle for the same buffer
+    DataflowBuffer sin_interm_cb(sin_interm_cb_id);
+    DataflowBuffer sin_interm_cb_dfb(sin_interm_cb_id);  // chain-side handle for the same buffer
+    DataflowBuffer out_cb(out_cb_id);
+    DataflowBuffer out_cb_dfb(out_cb_id);  // chain-side handle for the same buffer
 
     trans_mat_cb.wait_front(onetile);
     compute_kernel_hw_startup<SrcOrder::Reverse>(in_cb_id, trans_mat_cb_id, rotated_in_interm_cb_id);
     matmul_init(in_cb_id, trans_mat_cb_id);
-    binary_op_init_common(rotated_in_interm_cb_id, sin_cb_id, sin_interm_cb_id);
+    compute_kernel_hw_startup(rotated_in_interm_cb_id, sin_cb_id, sin_interm_cb_id);
 
     for (uint32_t batch_idx = 0; batch_idx < batch_per_core; ++batch_idx) {
         sin_cb.reserve_back(onetile);
@@ -55,7 +69,7 @@ void kernel_main() {
             in_cb.push_back(onetile);
             in_cb.wait_front(onetile);
 
-            reconfig_data_format(in_cb_id, trans_mat_cb_id);
+            reconfig_data_format<SrcOrder::Reverse>(in_cb_id, trans_mat_cb_id);
             pack_reconfig_data_format(rotated_in_interm_cb_id);
             matmul_init(in_cb_id, trans_mat_cb_id);
             tile_regs_acquire();
@@ -66,47 +80,18 @@ void kernel_main() {
             tile_regs_release();
             rotated_in_interm_cb.push_back(onetile);
 
-            rotated_in_interm_cb.wait_front(onetile);
-            sin_cb.wait_front(onetile);
-            reconfig_data_format(rotated_in_interm_cb_id, sin_cb_id);
-            pack_reconfig_data_format(sin_interm_cb_id);
-            tile_regs_acquire();
-            mul_bcast_rows_init_short(rotated_in_interm_cb_id, sin_cb_id);
-            mul_tiles_bcast_rows(rotated_in_interm_cb_id, sin_cb_id, 0, 0, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, sin_interm_cb_id);
-            tile_regs_release();
-            sin_interm_cb.push_back(onetile);
-            rotated_in_interm_cb.pop_front(onetile);
-
-            cos_cb.wait_front(onetile);
-            reconfig_data_format(in_cb_id, cos_cb_id);
-            pack_reconfig_data_format(cos_interm_cb_id);
-            tile_regs_acquire();
-            mul_bcast_rows_init_short(in_cb_id, cos_cb_id);
-            mul_tiles_bcast_rows(in_cb_id, cos_cb_id, 0, 0, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, cos_interm_cb_id);
-            tile_regs_release();
-            cos_interm_cb.push_back(onetile);
-            in_cb.pop_front(onetile);
-
-            cos_interm_cb.wait_front(onetile);
-            sin_interm_cb.wait_front(onetile);
-            reconfig_data_format(cos_interm_cb_id, sin_interm_cb_id);
-            pack_reconfig_data_format(out_cb_id);
-            add_tiles_init(cos_interm_cb_id, sin_interm_cb_id);
-            tile_regs_acquire();
-            add_tiles(cos_interm_cb_id, sin_interm_cb_id, 0, 0, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, out_cb_id);
-            tile_regs_release();
-            out_cb.push_back(onetile);
-            cos_interm_cb.pop_front(onetile);
-            sin_interm_cb.pop_front(onetile);
+            ckl::mul<
+                ckl::input(rotated_in_interm_cb_id),
+                ckl::input(sin_cb_id, ckl::BroadcastDim::Row, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None),
+                pre_reserved_output(sin_interm_cb_id)>(
+                ckl::IterationShape::one_tile(), rotated_in_interm_cb_dfb, sin_cb_dfb, sin_interm_cb_dfb);
+            ckl::mul<
+                ckl::input(in_cb_id, ckl::WaitPolicy::None, ckl::PopPolicy::AtEnd),
+                ckl::input(cos_cb_id, ckl::BroadcastDim::Row, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None),
+                pre_reserved_output(cos_interm_cb_id)>(
+                ckl::IterationShape::one_tile(), in_cb_dfb, cos_cb_dfb, cos_interm_cb_dfb);
+            ckl::add<ckl::input(cos_interm_cb_id), ckl::input(sin_interm_cb_id), pre_reserved_output(out_cb_id)>(
+                ckl::IterationShape::one_tile(), cos_interm_cb_dfb, sin_interm_cb_dfb, out_cb_dfb);
         }
 
         sin_cb.pop_front(onetile);

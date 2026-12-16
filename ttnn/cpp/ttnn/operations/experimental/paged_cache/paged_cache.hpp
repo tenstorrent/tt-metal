@@ -34,7 +34,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> paged_fused_update_cache(
     const std::optional<const Tensor>& page_table,
     uint32_t batch_offset,
     std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
-    const std::optional<const std::set<ttnn::MeshCoordinate>>& mesh_coords);
+    const std::optional<const std::set<ttnn::MeshCoordinate>>& mesh_coords,
+    uint32_t rows_per_user = 1);
 
 ttnn::Tensor paged_fill_cache(
     const Tensor& cache_tensor,
@@ -45,6 +46,7 @@ ttnn::Tensor paged_fill_cache(
     std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     const std::optional<const std::set<ttnn::MeshCoordinate>>& mesh_coords,
     std::optional<uint32_t> block_size_override = std::nullopt,
-    std::optional<uint32_t> cache_position_modulo = std::nullopt);
+    std::optional<uint32_t> cache_position_modulo = std::nullopt,
+    const std::optional<const Tensor>& valid_seq_len_tensor = std::nullopt);
 
 }  // namespace ttnn::experimental

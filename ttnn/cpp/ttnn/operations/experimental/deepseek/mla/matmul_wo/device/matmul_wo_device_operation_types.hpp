@@ -5,7 +5,7 @@
 #pragma once
 
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/base_types.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
 
 namespace ttnn::operations::experimental::deepseek::mla {
 
@@ -21,6 +21,6 @@ struct tensor_args_t {
 
 using tensor_return_value_t = Tensor;
 
-using spec_return_value_t = TensorSpec;
+using spec_return_value_t = tt::tt_metal::TensorSpec;
 
 }  // namespace ttnn::operations::experimental::deepseek::mla

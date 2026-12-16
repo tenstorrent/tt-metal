@@ -57,9 +57,9 @@ chmod +x install.sh
 
   Install pre-built binaries for quick setup and immediate access to TT-NN APIs and AI models.
 
-- [Option 2: From Docker Release Image](#docker-release-image)
+- [Option 2: Container-Based Setup](#container-based-setup)
 
-  Installing from Docker Release Image is a quick way to access our APIs and start running AI models.
+  Container-based setup is the fastest way to access our APIs and start running AI models in a known user-space environment.
 
 - [Option 3: From Source](#source)
 
@@ -101,18 +101,66 @@ To try our pre-built models in [`tt-metal/models/`](https://github.com/tenstorre
 
 ---
 
-### Docker Release Image
+### Container-Based Setup
 
-Download the latest Docker release from our [Docker registry](https://github.com/orgs/tenstorrent/packages?q=tt-metalium-ubuntu&tab=packages&q=tt-metalium-ubuntu-22.04-release-amd64) page
+Container-based setup is recommended when you want a predictable user-space environment with minimal host-side package management.
+
+Use this path when:
+
+- you want to evaluate the stack quickly,
+- you want to run demos in a known image,
+- you want to avoid debugging host Python dependency drift,
+- you prefer Docker or rootless Podman over modifying the host environment.
+
+Use the source path instead when:
+
+- you are changing `tt-metal` source code,
+- you need editable local builds,
+- you are iterating on kernels, C++, or Python bindings,
+- you need direct control over build flags or toolchains.
+
+#### Recommended image
+
+The documented release image for TT-Metalium is:
+
+```sh
+ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest-rc
+```
+
+For more information on the Docker release images, visit our [Docker registry page](https://github.com/orgs/tenstorrent/packages?q=tt-metalium-ubuntu&tab=packages&q=tt-metalium-ubuntu-22.04-release-amd64).
+
+#### Docker workflow
 
 ```sh
 docker pull ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest-rc
 docker run -it --rm --device /dev/tenstorrent ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest-rc bash
 ```
 
-- For more information on the Docker Release Images, visit our [Docker registry page](https://github.com/orgs/tenstorrent/packages?q=tt-metalium-ubuntu&tab=packages&q=tt-metalium-ubuntu-22.04-release-amd64).
+#### Rootless Podman workflow
 
-- You are all set! Try some [TT-NN Basic Examples](https://docs.tenstorrent.com/tt-metal/latest/ttnn/ttnn/usage.html#basic-examples) next.
+If your environment standardizes on rootless containers, use Podman with the same image:
+
+```sh
+podman pull ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest-rc
+podman run -it --rm --device /dev/tenstorrent ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:latest-rc bash
+```
+
+> [!NOTE]
+> Device access requirements depend on your host configuration. If `/dev/tenstorrent` is not visible inside the container, confirm that the device node exists on the host and that your container runtime is configured to pass it through.
+
+#### Verification steps
+
+After entering the container:
+
+1. Confirm that the Tenstorrent device node is visible:
+
+   ```sh
+   ls /dev/tenstorrent
+   ```
+
+- You are all set to explore the packaged environment. Try some [TT-NN Basic Examples](https://docs.tenstorrent.com/tt-metal/latest/ttnn/ttnn/usage.html#basic-examples) next.
+
+If you plan to run models or edit code from a local source checkout instead of staying inside the packaged container environment, continue with the source-based environment setup for model-specific dependencies and environment variables.
 
 ---
 
@@ -148,6 +196,33 @@ cmake .. -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebugInfo -DCMAKE_CXX_COMPILER=<your
 ninja
 ninja install # Installs to build directory by default, required for Python environment
 ```
+
+**Host architectures**
+
+`build_metal.sh` picks a CMake toolchain file from `uname -m`:
+
+| Host | Default toolchain file | Notes |
+|------|------------------------|-------|
+| x86_64 | `cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake` | Prebuilt SFPI and Tracy WASM viewer available |
+| aarch64 | `cmake/aarch64-linux-clang-20-libstdcpp-toolchain.cmake` | Prebuilt SFPI and Tracy WASM viewer available |
+| riscv64 | `cmake/riscv64-linux-gcc-toolchain.cmake` | GCC ≥ 12 (no clang-20 packages); see below |
+
+**riscv64 hosts (experimental)**
+
+The host library builds on 64-bit RISC-V Linux. Tested on two 8-core boards: an UltraRISC UR-CP100 (rv64gc + Zb*, openKylin 2.0, gcc 14) and a SpacemiT K3 (rv64gc + RVV 1.0 at VLEN 256, openKylin 3.0, gcc 15). Only the Debian-family package path in `install_dependencies.sh` has been extended for riscv64; the Red Hat branch is unchanged, so on a dnf/yum riscv64 distribution the dependencies have to be installed by hand. Differences from x86_64/aarch64:
+
+- There is no prebuilt SFPI (the RISC-V device cross-compiler) for riscv64, so the first configure builds it from source via `tt_metal/sfpi-info.sh BUILD` (~10 CPU-hours, about 2.5 h wall-clock at `-j8` on this board; log in `runtime/sfpi-build.log`, result cached as `runtime/sfpi_<ver>_riscv64_<distro>.txz`). `install_dependencies.sh` installs the GCC build prerequisites (gmp/mpc/mpfr/expat, texinfo, flex, bison, ...) on such hosts.
+- The Tracy WASM profiler viewer is skipped because emsdk has no riscv64 binaries; the Tracy client and CLI tools still build. The default follows the build host and can be overridden with `build_metal.sh --tracy-wasm-viewer ON|OFF` (`-DTT_BUILD_TRACY_WASM_VIEWER`).
+- The OpenMPI ULFM package is x86_64-only; the build falls back to the distro OpenMPI (`libopenmpi-dev`) or single-host mode.
+- Python packages: PyPI has no riscv64 wheels for numpy/pandas/ml_dtypes (they compile from source in the venv) and no PyTorch at all, so model demos that need `torch` do not run; the `ttnn` runtime itself does not need it.
+- Host-side SIMD fast paths (`tt_metal/impl/dispatch/memcpy.hpp`, UMD `device_memcpy.cpp`) fall back to portable code; the hugepage D2H socket path is x86-only (the real-time profiler is therefore unavailable on riscv64 without an IOMMU). UMD's `memcpy_to/from_device` has an explicit riscv64 branch using 8-byte accesses: GCC's strict-alignment code generation otherwise turns the generic 16-byte vector copy into byte stores, which corrupt writes into the ARC CSM (seen as garbled SMC dispatch-telemetry control blocks).
+- Kernel driver: build [tt-kmd](https://github.com/tenstorrent/tt-kmd) from source against the board's kernel headers (`make modules && sudo make modules_install`, plus its udev rule and modprobe.d file). Some vendor kernels backport the Linux 6.13 string form of `MODULE_IMPORT_NS`; if `memory.c` fails on `MODULE_IMPORT_NS(DMA_BUF)`, change it to `MODULE_IMPORT_NS("DMA_BUF")`.
+- Host memory: without an IOMMU, UMD needs 1 GiB hugepages mounted at `/dev/hugepages-1G` (`echo 4 > /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages; mount -t hugetlbfs -o pagesize=1G,mode=0777 hugetlbfs /dev/hugepages-1G`). `tenstorrent-tools` (which normally provides this as a systemd unit) is not packaged for riscv64, so add an equivalent oneshot unit.
+- Firmware/monitoring tools (`tt-flash`, `tt-smi`): pure Python, but they depend on `pyluwen` (Rust, x86_64 wheels only) and `tt-umd` (nanobind, x86_64/aarch64 wheels), so both build from source here. riscv64 support for `pyluwen` is merged in [tenstorrent/luwen](https://github.com/tenstorrent/luwen) but not yet in a release, so build from `main` rather than a tag: install Rust via rustup (riscv64gc is a supported host), `pip install maturin`, then `maturin build --release` in `bind/pyluwen`. On riscv64 the build compiles `protoc` from source via `protobuf-src` (`protoc-bin-vendored` has no riscv64 binary), which needs `cmake` and a C++17 compiler. Then `pip install tt-flash` works as-is, since the locally built `pyluwen` wheel already satisfies its only non-pure dependency. `tt-smi` additionally needs the `tt-umd` Python module, which PyPI publishes as x86_64/aarch64 wheels with no sdist, so build it from a `main` checkout too (`git clone https://github.com/tenstorrent/tt-umd && pip install ./tt-umd`; scikit-build-core fetches its C++ dependencies with CPM, so it needs network access, `cmake` and a C++17 compiler). Build from `main` rather than a release tag in both cases: the riscv64 `memcpy_to/from_device` fix described above is not in any tag yet, and installing a tagged version reintroduces the ARC CSM write corruption.
+- Host DMA coherency: UMD maps the command-queue hugepage write-back cacheable and polls it, so the platform must either snoop device DMA or provide an IOMMU. On a board whose device tree declares no `dma-coherent` (the K3 above), device-to-host readback under fast dispatch never observes the completion pointer and `Tensor.cpu()` blocks; run with `TT_METAL_SLOW_DISPATCH_MODE=1`, which reads over MMIO instead (#65283 makes fast dispatch correct on such hosts). MMIO paths — device open, discovery, dispatch — are unaffected either way.
+- Board resets on this SoC: after an endpoint reset the UltraRISC root port did not retrain the link (stuck at x1/2.5 GT/s), so use `tt-flash flash --no-reset` and reboot instead of relying on `tt-smi -r`.
+- Passive (`s`) cards need the specified ≥30 CFM airflow; without it an n300s reached the thermal trip (`ARC scratch 0xDEADC0DE`) at idle within minutes. Firmware ≥19.15 enables Tensix clock gating and roughly halves idle power.
+- Validated on an N300 (Wormhole, firmware bundle 19.2.0) and an N150 (flashed from 80.17 to 19.15.0 on the RISC-V host): `ttnn` device ops and the programming examples produce results bit-identical to an x86_64 host; host dispatch latency is roughly 4× higher than on a desktop x86 core.
 
 #### Step 3. Virtual Environment Setup
 

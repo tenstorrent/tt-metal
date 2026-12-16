@@ -8,7 +8,8 @@
 #include <fmt/base.h>
 #include <gtest/gtest.h>
 #include <cstdint>
-#include <tt-metalium/bfloat8.hpp>
+#include <cstring>
+#include <tt-metalium/data_formats/bfloat8.hpp>
 #include <cmath>
 #include <functional>
 #include <iterator>
@@ -21,37 +22,39 @@
 #include <string_view>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include "test_golden_impls.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include <impl/context/metal_context.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include "impl/program/program_impl.hpp"
 #include "tt_metal/test_utils/comparison.hpp"
 #include "tt_metal/test_utils/print_helpers.hpp"
 #include "tt_metal/test_utils/df/float32.hpp"
 #include "tt_metal/test_utils/packing.hpp"
 #include "tt_metal/test_utils/stimulus.hpp"
-#include <umd/device/types/arch.hpp>
+#include "tt_metal/test_utils/int8.hpp"
+#include "tt_metal/test_utils/uint8.hpp"
+#include <tt-umd/types/arch.hpp>
+#include "single_core_compute_runners.hpp"
 #include "tt_metal/test_utils/bfloat_utils.hpp"
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/experimental/tensor/mesh_tensor.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/buffer.hpp>
-
-namespace tt::tt_metal {
-class IDevice;
-}  // namespace tt::tt_metal
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 namespace tt::tt_metal {
 
@@ -62,7 +65,7 @@ using namespace tt::test_utils::df;
 
 namespace unit_tests::compute::unary_broadcast {
 
-enum BroadcastDim : uint8_t { ROW, COL, SCALAR, NONE, NUM_DIMS };
+enum BroadcastDim : std::uint8_t { ROW, COL, SCALAR, NONE, NUM_DIMS };
 
 const map<BroadcastDim, std::string> broadcast_dim_to_type = {
     {BroadcastDim::ROW, "BroadcastType::ROW"},
@@ -74,11 +77,15 @@ struct UnaryBroadcastConfig {
     BroadcastDim broadcast_dim;
     tt::DataFormat in_t;
     tt::DataFormat out_t;
+    bool fp32_dest_acc_en = false;
+    bool unpack_to_dest = false;
+    std::uint32_t tiles_per_section = 1;
+    bool dst_full_sync_en = false;
 };
 
 // Assume 1Xn tiles.
 template <class T>
-std::vector<T> get_broadcasted_vec(std::vector<T>& src, const std::vector<uint32_t>& shape, BroadcastDim dim) {
+std::vector<T> get_broadcasted_vec(std::vector<T>& src, const std::vector<std::uint32_t>& shape, BroadcastDim dim) {
     int num_tiles = shape.at(0);
     int num_rows = shape.at(1);
     int num_cols = shape.at(2);
@@ -126,16 +133,16 @@ std::vector<T> get_broadcasted_vec(std::vector<T>& src, const std::vector<uint32
 // T_out : type of data the packer will pack out
 // Assume nx1 tiles, row major data layout.
 template <class T_in>
-std::vector<uint32_t> get_tilized_packed_golden_broadcast(
-    std::vector<T_in>& src, const std::vector<uint32_t>& shape, BroadcastDim dim, tt::DataFormat T_out) {
+std::vector<std::uint32_t> get_tilized_packed_golden_broadcast(
+    std::vector<T_in>& src, const std::vector<std::uint32_t>& shape, BroadcastDim dim, tt::DataFormat T_out) {
     static_assert(
         std::is_same_v<bfloat16, T_in> || std::is_same_v<float, T_in>, "Only float & Float_16b type as input allowed");
-    std::vector<uint32_t> tilized_packed_res;
+    std::vector<std::uint32_t> tilized_packed_res;
     ::unit_tests::compute::GoldenConfig config = {.num_tiles_r_dim = shape.at(0), .num_tiles_c_dim = 1};
     std::vector<T_in> vBroadcast = get_broadcasted_vec(src, shape, dim);
     if constexpr (std::is_same_v<bfloat16, T_in>) {
         if (T_out == tt::DataFormat::Float16_b) {
-            auto packed_vec = pack_vector<uint32_t, bfloat16>(vBroadcast);
+            auto packed_vec = pack_vector<std::uint32_t, bfloat16>(vBroadcast);
             tilized_packed_res = ::unit_tests::compute::gold_standard_tilize(packed_vec, config);
         } else if (T_out == tt::DataFormat::Bfp8_b) {
             std::vector<float> tempfp32v;
@@ -154,7 +161,7 @@ std::vector<uint32_t> get_tilized_packed_golden_broadcast(
             for (int i = 0; i < vBroadcast.size(); i++) {
                 tempfp16bv[i] = vBroadcast[i];
             }
-            auto packed_vec = pack_vector<uint32_t, bfloat16>(tempfp16bv);
+            auto packed_vec = pack_vector<std::uint32_t, bfloat16>(tempfp16bv);
             tilized_packed_res = ::unit_tests::compute::gold_standard_tilize(packed_vec, config);
         } else if (T_out == tt::DataFormat::Bfp8_b) {
             tilized_packed_res = pack_as_bfp8_tiles(ttsl::make_const_span(vBroadcast), true, false);
@@ -194,16 +201,42 @@ void log_unpacked_vectors_for_mismatch(
 }  // namespace
 
 bool check_is_close(
-    std::vector<uint32_t>& packed_golden,
-    std::vector<uint32_t>& device_res,
+    std::vector<std::uint32_t>& packed_golden,
+    std::vector<std::uint32_t>& device_res,
     tt::DataFormat T_out,
     std::string_view result_label) {
+    if (T_out == tt::DataFormat::Float32 || T_out == tt::DataFormat::Int32 || T_out == tt::DataFormat::Int8 ||
+        T_out == tt::DataFormat::UInt8) {
+        // 32-bit and 8-bit integer formats: the broadcast is a datum copy, so the packed words must match bit-exactly.
+        const size_t words_per_tile = tt::tile_size(T_out) / sizeof(std::uint32_t);
+        if (packed_golden.size() != device_res.size()) {
+            TT_THROW("{} mismatch: size golden={} device={}", result_label, packed_golden.size(), device_res.size());
+        }
+        const auto it = std::mismatch(packed_golden.begin(), packed_golden.end(), device_res.begin());
+        if (it.first != packed_golden.end()) {
+            const size_t i = static_cast<size_t>(it.first - packed_golden.begin());
+            size_t num_mismatches = 0;
+            for (size_t k = i; k < packed_golden.size(); ++k) {
+                num_mismatches += (packed_golden[k] != device_res[k]) ? 1 : 0;
+            }
+            TT_THROW(
+                "{} mismatch: first at index {} (tile {}, word {}) golden=0x{:08x} device=0x{:08x}, {} words differ",
+                result_label,
+                i,
+                i / words_per_tile,
+                i % words_per_tile,
+                *it.first,
+                *it.second,
+                num_mismatches);
+        }
+        return true;
+    }
     if (T_out == tt::DataFormat::Float16_b) {
         if (packed_golden.size() != device_res.size()) {
             TT_THROW("{} mismatch: size golden={} device={}", result_label, packed_golden.size(), device_res.size());
         }
-        auto gold_bf16 = unpack_vector<bfloat16, uint32_t>(packed_golden);
-        auto res_bf16 = unpack_vector<bfloat16, uint32_t>(device_res);
+        auto gold_bf16 = unpack_vector<bfloat16, std::uint32_t>(packed_golden);
+        auto res_bf16 = unpack_vector<bfloat16, std::uint32_t>(device_res);
         auto it = std::mismatch(gold_bf16.begin(), gold_bf16.end(), res_bf16.begin(), [](bfloat16 a, bfloat16 b) {
             return is_close(a, b, 0.0f);
         });
@@ -241,29 +274,33 @@ bool check_is_close(
     TT_THROW("Testing infrastructure not setup for output data type {}", T_out);
 }
 
-auto CreateDramBuffer(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, tt::DataFormat dformat, uint32_t num_tiles) {
-    uint32_t single_tile_size = tile_size(dformat);
-    uint32_t dram_buffer_size = single_tile_size * num_tiles;
+auto CreateDramBuffer(distributed::MeshDevice& mesh_device, tt::DataFormat dformat, std::uint32_t num_tiles) {
+    std::uint32_t single_tile_size = tile_size(dformat);
+    std::uint32_t dram_buffer_size = single_tile_size * num_tiles;
     distributed::DeviceLocalBufferConfig dram_config{
         .page_size = single_tile_size, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
     distributed::ReplicatedBufferConfig buffer_config{.size = dram_buffer_size};
 
-    return distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
+    return distributed::MeshBuffer::create(buffer_config, dram_config, &mesh_device);
 }
 
 CBHandle CreateCircularBufferHelper(
-    distributed::MeshWorkload& workload, CoreCoord& core, uint32_t num_pages, tt::DataFormat dformat, uint32_t id) {
+    distributed::MeshWorkload& workload,
+    CoreCoord& core,
+    std::uint32_t num_pages,
+    tt::DataFormat dformat,
+    std::uint32_t id) {
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    uint32_t page_size = tile_size(dformat);
+    std::uint32_t page_size = tile_size(dformat);
     tt_metal::CircularBufferConfig l1_cb_config =
         tt_metal::CircularBufferConfig(num_pages * page_size, {{id, dformat}}).set_page_size(id, page_size);
     return tt_metal::CreateCircularBuffer(workload.get_programs().at(device_range), core, l1_cb_config);
 }
 
-static inline tt::tt_metal::TensorSpec make_flat_dram_tensor_spec(uint32_t entry_size, uint32_t total_entries) {
-    const uint32_t entry_size_words = entry_size / sizeof(uint32_t);
+static inline tt::tt_metal::TensorSpec make_flat_dram_tensor_spec(
+    std::uint32_t entry_size, std::uint32_t total_entries) {
+    const std::uint32_t entry_size_words = entry_size / sizeof(std::uint32_t);
     auto page_config = tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR);
     auto memory_config =
         tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
@@ -274,86 +311,112 @@ static inline tt::tt_metal::TensorSpec make_flat_dram_tensor_spec(uint32_t entry
 void get_packed_tilized_input_output_pair(
     tt::DataFormat in_t,
     tt::DataFormat out_t,
-    uint32_t num_tiles,
+    std::uint32_t num_tiles,
     BroadcastDim bcast_dim,
-    std::vector<uint32_t>& packed_tilized_input,
-    std::vector<uint32_t>& packed_tilized_output);
+    std::vector<std::uint32_t>& packed_tilized_input,
+    std::vector<std::uint32_t>& packed_tilized_output);
 
 void run_single_core_unary_broadcast_quasar(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const UnaryBroadcastConfig& test_config) {
-    auto* device = mesh_device->get_devices()[0];
-    const experimental::NodeCoord node{0, 0};
+    distributed::MeshDevice& mesh_device, const UnaryBroadcastConfig& test_config) {
+    const NodeCoord node{0, 0};
 
-    constexpr uint32_t num_tiles = 32;
-    constexpr uint32_t num_blocks = 4;
-    constexpr uint32_t block_size = num_tiles / num_blocks;
+    constexpr std::uint32_t num_tiles = 32;
+    // SyncHalf dest holds 8 tiles (16-bit) or 4 tiles (32-bit dest_acc).
+    const std::uint32_t block_size = test_config.fp32_dest_acc_en ? 4u : 8u;
+    const std::uint32_t num_blocks = num_tiles / block_size;
     const tt::DataFormat in_t = test_config.in_t;
     const tt::DataFormat out_t = test_config.out_t;
-    const uint32_t in_tile_size = tile_size(in_t);
-    const uint32_t out_tile_size = tile_size(out_t);
-    const uint32_t dfb_num_entries = block_size * 2;
+    const std::uint32_t in_tile_size = tile_size(in_t);
+    const std::uint32_t out_tile_size = tile_size(out_t);
+    const std::uint32_t dfb_num_entries = block_size * 2;
 
-    auto in_tensor = MeshTensor::allocate_on_device(
-        *mesh_device, make_flat_dram_tensor_spec(in_tile_size, num_tiles), TensorTopology{});
-    auto out_tensor = MeshTensor::allocate_on_device(
-        *mesh_device, make_flat_dram_tensor_spec(out_tile_size, num_tiles), TensorTopology{});
+    auto in_tensor = MeshTensor::allocate_on_device(mesh_device, make_flat_dram_tensor_spec(in_tile_size, num_tiles));
+    auto out_tensor = MeshTensor::allocate_on_device(mesh_device, make_flat_dram_tensor_spec(out_tile_size, num_tiles));
 
-    const experimental::DFBSpecName SRC_DFB{"src_dfb"};
-    const experimental::DFBSpecName DST_DFB{"dst_dfb"};
-    const experimental::KernelSpecName READER{"reader"};
-    const experimental::KernelSpecName WRITER{"writer"};
-    const experimental::KernelSpecName COMPUTE{"compute"};
-    const experimental::TensorParamName OUT_TENSOR{"out_tensor"};
+    const DFBSpecName SRC_DFB{"src_dfb"};
+    const DFBSpecName DST_DFB{"dst_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const TensorParamName IN_TENSOR{"in_tensor"};
+    const TensorParamName OUT_TENSOR{"out_tensor"};
 
-    experimental::DataflowBufferSpec src_dfb_spec{
+    DataflowBufferSpec src_dfb_spec{
         .unique_id = SRC_DFB,
         .entry_size = in_tile_size,
         .num_entries = dfb_num_entries,
         .data_format_metadata = in_t,
     };
-    experimental::DataflowBufferSpec dst_dfb_spec{
+    DataflowBufferSpec dst_dfb_spec{
         .unique_id = DST_DFB,
         .entry_size = out_tile_size,
         .num_entries = dfb_num_entries,
         .data_format_metadata = out_t,
     };
 
-    experimental::KernelSpec reader_spec{
+    DataMovementHardwareConfig reader_hw_config;
+    if (mesh_device.arch() == tt::ARCH::QUASAR) {
+        reader_hw_config = DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    } else {
+        reader_hw_config = DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = tt_metal::DataMovementProcessor::RISCV_1,
+                    .noc = tt_metal::NOC::RISCV_1_default,
+                },
+        };
+    }
+    KernelSpec reader_spec{
         .unique_id = READER,
-        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_push_n_2_0.cpp",
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_8bank_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ProducerOf(SRC_DFB, "out")},
-        .runtime_arg_schema =
-            {.runtime_arg_names = {"src_addr", "src_dram_bank_id", "num_tiles", "ublock_size_tiles", "reader_only"}},
-        .hw_config =
-            experimental::DataMovementHardwareConfig{
-                .gen1_config =
-                    experimental::DataMovementHardwareConfig::Gen1Config{
-                        .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default},
-                .gen2_config =
-                    experimental::DataMovementHardwareConfig::Gen2Config{.disable_dfb_implicit_sync_for_all = true}},
+        .dfb_bindings = {ProducerOf(SRC_DFB, "out_data")},
+        .tensor_bindings = {{.tensor_parameter_name = IN_TENSOR, .accessor_name = "src_tensor"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
+        .hw_config = reader_hw_config,
     };
 
-    experimental::KernelSpec writer_spec{
+    DataMovementHardwareConfig writer_hw_config;
+    if (mesh_device.arch() == tt::ARCH::QUASAR) {
+        writer_hw_config = DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    } else {
+        writer_hw_config = DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = tt_metal::DataMovementProcessor::RISCV_0,
+                    .noc = tt_metal::NOC::RISCV_0_default,
+                },
+        };
+    }
+    KernelSpec writer_spec{
         .unique_id = WRITER,
         .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_8bank_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ConsumerOf(DST_DFB, "in")},
+        .dfb_bindings = {ConsumerOf(DST_DFB, "in")},
         .tensor_bindings = {{.tensor_parameter_name = OUT_TENSOR, .accessor_name = "dst_tensor"}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
-        .hw_config =
-            experimental::DataMovementHardwareConfig{
-                .gen1_config =
-                    experimental::DataMovementHardwareConfig::Gen1Config{
-                        .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default},
-                .gen2_config =
-                    experimental::DataMovementHardwareConfig::Gen2Config{.disable_dfb_implicit_sync_for_all = true}},
+        .hw_config = writer_hw_config,
     };
 
-    experimental::KernelSpec::CompilerOptions::Defines compute_defines;
+    KernelSpec::CompilerOptions::Defines compute_defines;
     compute_defines.emplace("BCAST_DIM", broadcast_dim_to_type.at(test_config.broadcast_dim));
 
-    experimental::KernelSpec compute_spec{
+    ComputeHardwareConfig::ComputeUnpackModes unpack_modes{};
+    if (test_config.unpack_to_dest) {
+        unpack_modes = {{SRC_DFB, tt::tt_metal::UnpackMode::UnpackToDest}};
+    }
+
+    KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = "tests/tt_metal/tt_metal/test_kernels/compute/unary_bcast.cpp",
         .num_threads = 1,
@@ -362,67 +425,71 @@ void run_single_core_unary_broadcast_quasar(
             {{
                  .dfb_spec_name = SRC_DFB,
                  .accessor_name = "src",
-                 .endpoint_type = experimental::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = DST_DFB,
                  .accessor_name = "dst",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              }},
-        .compile_time_args = {{"per_core_block_cnt", num_blocks}, {"per_core_block_dim", block_size}},
-        .hw_config = experimental::ComputeHardwareConfig{},
+        .compile_time_args =
+            {{"per_core_block_cnt", num_blocks},
+             {"per_core_block_dim", block_size},
+             {"tiles_per_section", test_config.tiles_per_section}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .enable_32_bit_dest = test_config.fp32_dest_acc_en,
+                .double_buffer_dest = !test_config.dst_full_sync_en,
+                .unpack_modes = unpack_modes,
+            },
     };
 
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {READER, WRITER, COMPUTE},
         .target_nodes = node,
     };
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "unary_broadcast_quasar",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {src_dfb_spec, dst_dfb_spec},
-        .tensor_parameters = {{.unique_id = OUT_TENSOR, .spec = out_tensor.tensor_spec()}},
+        .tensor_parameters =
+            {{.unique_id = IN_TENSOR, .spec = in_tensor.tensor_spec()},
+             {.unique_id = OUT_TENSOR, .spec = out_tensor.tensor_spec()}},
         .work_units = {wu},
     };
 
-    Program program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+    Program program(mesh_device, spec);
 
-    const uint32_t src_dram_addr = static_cast<uint32_t>(in_tensor.mesh_buffer().get_reference_buffer()->address());
-
-    experimental::ProgramRunArgs params;
+    ProgramRunArgs params;
     params.kernel_run_args = {
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = READER,
-            .runtime_arg_values =
-                {{node,
-                  {{"src_addr", src_dram_addr},
-                   {"src_dram_bank_id", 0u},
-                   {"num_tiles", num_tiles},
-                   {"ublock_size_tiles", 1u},
-                   {"reader_only", 0u}}}},
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"num_tiles", num_tiles}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = WRITER,
-            .runtime_arg_values = {{node, {{"num_tiles", num_tiles}}}},
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"num_tiles", num_tiles}}),
         },
     };
-    params.tensor_args = {{OUT_TENSOR, experimental::ProgramRunArgs::TensorArgument{out_tensor}}};
-    experimental::SetProgramRunArgs(program, params);
+    params.tensor_args = {
+        {IN_TENSOR, ProgramRunArgs::TensorArgument{in_tensor}},
+        {OUT_TENSOR, ProgramRunArgs::TensorArgument{out_tensor}}};
+    program.set_program_run_args(params);
 
-    std::vector<uint32_t> packed_tilized_input;
-    std::vector<uint32_t> golden_packed_tilized_output;
+    std::vector<std::uint32_t> packed_tilized_input;
+    std::vector<std::uint32_t> golden_packed_tilized_output;
     get_packed_tilized_input_output_pair(
         in_t, out_t, num_tiles, test_config.broadcast_dim, packed_tilized_input, golden_packed_tilized_output);
-    tt_metal::detail::WriteToBuffer(*in_tensor.mesh_buffer().get_reference_buffer(), packed_tilized_input);
+    slow_dispatch::WriteToBuffer(in_tensor.mesh_buffer(), packed_tilized_input);
 
-    tt_metal::detail::LaunchProgram(device, program, /*wait_until_cores_done=*/true);
+    LaunchProgram(mesh_device, std::move(program));
 
-    std::vector<uint32_t> dest_buffer_data;
-    tt_metal::detail::ReadFromBuffer(*out_tensor.mesh_buffer().get_reference_buffer(), dest_buffer_data);
+    std::vector<std::uint32_t> dest_buffer_data;
+    slow_dispatch::ReadFromBuffer(out_tensor.mesh_buffer(), dest_buffer_data);
 
     ASSERT_TRUE(check_is_close(golden_packed_tilized_output, dest_buffer_data, out_t, "unary_broadcast_dram_out"));
 }
@@ -430,19 +497,19 @@ void run_single_core_unary_broadcast_quasar(
 void get_packed_tilized_input_output_pair(
     tt::DataFormat in_t,
     tt::DataFormat out_t,
-    uint32_t num_tiles,
+    std::uint32_t num_tiles,
     BroadcastDim bcast_dim,
-    std::vector<uint32_t>& packed_tilized_input,
-    std::vector<uint32_t>& packed_tilized_output) {
-    constexpr uint32_t tile_width = 32;
-    constexpr uint32_t tile_height = 32;
-    constexpr uint32_t num_single_tile_elem = tile_width * tile_height;
+    std::vector<std::uint32_t>& packed_tilized_input,
+    std::vector<std::uint32_t>& packed_tilized_output) {
+    constexpr std::uint32_t tile_width = 32;
+    constexpr std::uint32_t tile_height = 32;
+    constexpr std::uint32_t num_single_tile_elem = tile_width * tile_height;
     if (in_t == tt::DataFormat::Float16_b) {
         std::vector<bfloat16> input = generate_uniform_random_vector<bfloat16>(
             1.0f, 2.0f, num_tiles * num_single_tile_elem, std::chrono::system_clock::now().time_since_epoch().count());
 
         ::unit_tests::compute::GoldenConfig config = {.num_tiles_r_dim = num_tiles, .num_tiles_c_dim = 1};
-        auto packed_input = pack_vector<uint32_t, bfloat16>(input);
+        auto packed_input = pack_vector<std::uint32_t, bfloat16>(input);
         packed_tilized_input = ::unit_tests::compute::gold_standard_tilize(packed_input, config);
         packed_tilized_output =
             get_tilized_packed_golden_broadcast(input, {num_tiles, tile_width, tile_height}, bcast_dim, out_t);
@@ -451,47 +518,82 @@ void get_packed_tilized_input_output_pair(
         std::vector<float> input = unpack_bfp8_tiles_into_float_vec(packed_tilized_input, true, false);
         packed_tilized_output =
             get_tilized_packed_golden_broadcast(input, {num_tiles, tile_width, tile_height}, bcast_dim, out_t);
+    } else if (in_t == tt::DataFormat::Float32 || in_t == tt::DataFormat::Int32) {
+        // 32-bit formats: the broadcast is a datum copy, so the golden is built on the raw 32-bit words (bit-exact).
+        TT_FATAL(out_t == in_t, "32-bit unary broadcast expects in_t == out_t, got {} -> {}", in_t, out_t);
+        constexpr std::uint32_t seed = 42;
+        const std::size_t numel = num_tiles * num_single_tile_elem;
+        std::vector<std::uint32_t> input;
+        if (in_t == tt::DataFormat::Float32) {
+            input = pack_vector<std::uint32_t, float>(generate_uniform_random_vector<float>(-2.0f, 2.0f, numel, seed));
+        } else {
+            // Two's-complement Int32 incl. negatives, the tt-llk test's 0.9 * INT32_MAX range.
+            input = pack_vector<std::uint32_t, int32_t>(
+                generate_uniform_random_vector<int32_t>(-1932735283, 1932735283, numel, seed));
+        }
+        ::unit_tests::compute::GoldenConfig config = {
+            .num_tiles_r_dim = static_cast<int>(num_tiles), .num_tiles_c_dim = 1, .datum_bytes = 4};
+        packed_tilized_input = ::unit_tests::compute::gold_standard_tilize(input, config);
+        std::vector<std::uint32_t> bcast = get_broadcasted_vec(input, {num_tiles, tile_width, tile_height}, bcast_dim);
+        packed_tilized_output = ::unit_tests::compute::gold_standard_tilize(bcast, config);
+    } else if (in_t == tt::DataFormat::Int8 || in_t == tt::DataFormat::UInt8) {
+        // 8-bit integers round-trip losslessly through a 32-bit DEST, so the golden is the byte broadcast (bit-exact).
+        TT_FATAL(out_t == in_t, "8-bit unary broadcast expects in_t == out_t, got {} -> {}", in_t, out_t);
+        constexpr int seed = 42;
+        const std::size_t num_bytes = num_tiles * num_single_tile_elem;
+        const std::vector<std::uint32_t> input = (in_t == tt::DataFormat::Int8)
+                                                     ? tt::test_utils::create_random_vector_of_int8(num_bytes, seed)
+                                                     : tt::test_utils::create_random_vector_of_uint8(num_bytes, seed);
+        std::vector<std::uint8_t> input_bytes(num_bytes);
+        std::memcpy(input_bytes.data(), input.data(), num_bytes);
+        std::vector<std::uint8_t> bcast_bytes =
+            get_broadcasted_vec(input_bytes, {num_tiles, tile_width, tile_height}, bcast_dim);
+        std::vector<std::uint32_t> bcast(input.size());
+        std::memcpy(bcast.data(), bcast_bytes.data(), num_bytes);
+        ::unit_tests::compute::GoldenConfig config = {
+            .num_tiles_r_dim = static_cast<int>(num_tiles), .num_tiles_c_dim = 1, .datum_bytes = 1};
+        packed_tilized_input = ::unit_tests::compute::gold_standard_tilize(input, config);
+        packed_tilized_output = ::unit_tests::compute::gold_standard_tilize(bcast, config);
     }
 }
 
-void run_single_core_unary_broadcast(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const UnaryBroadcastConfig& test_config) {
+void run_single_core_unary_broadcast(distributed::MeshDevice& mesh_device, const UnaryBroadcastConfig& test_config) {
     if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
         run_single_core_unary_broadcast_quasar(mesh_device, test_config);
         return;
     }
 
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
-    Program program = tt_metal::CreateProgram();
+    Program program = tt_metal::CreateProgram(mesh_device);
     workload.add_program(device_range, std::move(program));
     auto& program_ = workload.get_programs().at(device_range);
     CoreCoord core = {0, 0};
 
-    constexpr uint32_t num_tiles = 32;
-    constexpr uint32_t num_blocks = 4;
-    constexpr uint32_t block_size = num_tiles / num_blocks;
+    constexpr std::uint32_t num_tiles = 32;
+    constexpr std::uint32_t num_blocks = 4;
+    constexpr std::uint32_t block_size = num_tiles / num_blocks;
     const tt::DataFormat in_t = test_config.in_t;
     const tt::DataFormat out_t = test_config.out_t;
 
     auto src_dram_buffer = CreateDramBuffer(mesh_device, in_t, num_tiles);
     auto dst_dram_buffer = CreateDramBuffer(mesh_device, out_t, num_tiles);
 
-    const uint32_t dfb_num_entries = block_size * 2;
+    const std::uint32_t dfb_num_entries = block_size * 2;
 
     KernelHandle reader_kernel;
     KernelHandle writer_kernel;
 
     // Mesh DRAM: TensorAccessorArgs + reader_unary_8bank / writer_unary_8bank.
-    std::vector<uint32_t> reader_compile_args;
+    std::vector<std::uint32_t> reader_compile_args;
     TensorAccessorArgs(src_dram_buffer).append_to(reader_compile_args);
 
     CreateCircularBufferHelper(workload, core, dfb_num_entries, in_t, 0);
     CreateCircularBufferHelper(workload, core, dfb_num_entries, out_t, 16);
 
-    std::vector<uint32_t> writer_compile_args = {static_cast<uint32_t>(tt::CBIndex::c_16)};
+    std::vector<std::uint32_t> writer_compile_args = {static_cast<std::uint32_t>(tt::CBIndex::c_16)};
     TensorAccessorArgs(dst_dram_buffer).append_to(writer_compile_args);
 
     reader_kernel = tt_metal::CreateKernel(
@@ -526,10 +628,10 @@ void run_single_core_unary_broadcast(
         reader_kernel,
         core,
         {
-            (uint32_t)(src_dram_buffer->address()),
-            (uint32_t)0,  // dram bank id
-            (uint32_t)0,  // unused; keeps num_tiles at index 3
-            (uint32_t)num_tiles,
+            (std::uint32_t)(src_dram_buffer->address()),
+            (std::uint32_t)0,  // dram bank id
+            (std::uint32_t)0,  // unused; keeps num_tiles at index 3
+            (std::uint32_t)num_tiles,
         });
 
     // writer_unary_8bank: arg 0 = base addr, arg 2 = num_tiles
@@ -538,13 +640,13 @@ void run_single_core_unary_broadcast(
         writer_kernel,
         core,
         {
-            (uint32_t)(dst_dram_buffer->address()),
-            (uint32_t)0,  // unused
-            (uint32_t)num_tiles,
+            (std::uint32_t)(dst_dram_buffer->address()),
+            (std::uint32_t)0,  // unused
+            (std::uint32_t)num_tiles,
         });
 
-    std::vector<uint32_t> packed_tilized_input;
-    std::vector<uint32_t> golden_packed_tilized_output;
+    std::vector<std::uint32_t> packed_tilized_input;
+    std::vector<std::uint32_t> golden_packed_tilized_output;
     get_packed_tilized_input_output_pair(
         in_t, out_t, num_tiles, test_config.broadcast_dim, packed_tilized_input, golden_packed_tilized_output);
     distributed::WriteShard(cq, src_dram_buffer, packed_tilized_input, zero_coord);
@@ -552,7 +654,7 @@ void run_single_core_unary_broadcast(
     distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
     distributed::Finish(cq);
 
-    std::vector<uint32_t> dest_buffer_data;
+    std::vector<std::uint32_t> dest_buffer_data;
     distributed::ReadShard(cq, dest_buffer_data, dst_dram_buffer, zero_coord);
 
     ASSERT_TRUE(check_is_close(golden_packed_tilized_output, dest_buffer_data, out_t, "unary_broadcast_dram_out"));
@@ -561,8 +663,7 @@ void run_single_core_unary_broadcast(
 
 using namespace unit_tests::compute::unary_broadcast;
 
-// FIXME: https://github.com/tenstorrent/tt-metal/issues/36142
-TEST_F(LLKMeshDeviceFixture, DISABLED_TensixComputeSingleTileUnaryBroadcast) {
+TEST_F(LLKMeshDeviceFixture, TensixComputeSingleTileUnaryBroadcast) {
     if (this->arch_ == tt::ARCH::QUASAR) {
         GTEST_SKIP() << "Quasar uses TensixComputeUnaryBroadcastQuasarDfb";
     }
@@ -576,43 +677,117 @@ TEST_F(LLKMeshDeviceFixture, DISABLED_TensixComputeSingleTileUnaryBroadcast) {
                     broadcast_dim_to_type.at(test_config.broadcast_dim),
                     test_config.in_t,
                     test_config.out_t);
-                run_single_core_unary_broadcast(this->devices_.at(0), test_config);
+                run_single_core_unary_broadcast(*this->devices_.at(0), test_config);
             }
         }
     }
 }
 
 // 32 tiles in 4 blocks of 8; single src→dst DFB path (Quasar). ROW/COL/SCALAR only (not NONE).
-TEST_F(QuasarMeshDeviceSingleCardFixture, TensixComputeUnaryBroadcastQuasarDfb) {
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeUnaryBroadcastQuasarDfb) {
     constexpr BroadcastDim k_quasar_dims[] = {BroadcastDim::ROW, BroadcastDim::COL, BroadcastDim::SCALAR};
     constexpr struct {
         tt::DataFormat in_t;
         tt::DataFormat out_t;
     } k_formats[] = {
         {tt::DataFormat::Float16_b, tt::DataFormat::Float16_b},
-        {tt::DataFormat::Bfp8_b, tt::DataFormat::Bfp8_b},
     };
     for (BroadcastDim bcast_dim : k_quasar_dims) {
         for (const auto& fmt : k_formats) {
-            // TODO (#38092): Remove when we can run back to back tests on Quasar
-            if (bcast_dim != BroadcastDim::SCALAR || fmt.in_t != tt::DataFormat::Float16_b) {
-                continue;
-            }
-            UnaryBroadcastConfig test_config = {
-                .broadcast_dim = bcast_dim,
-                .in_t = fmt.in_t,
-                .out_t = fmt.out_t,
-            };
+            for (bool fp32_dest_acc_en : {false, true}) {
+                UnaryBroadcastConfig test_config = {
+                    .broadcast_dim = bcast_dim,
+                    .in_t = fmt.in_t,
+                    .out_t = fmt.out_t,
+                    .fp32_dest_acc_en = fp32_dest_acc_en,
+                };
 
-            log_info(
-                tt::LogTest,
-                "Testing UNARY BROADCAST bcast={} in_t={} out_t={}",
-                broadcast_dim_to_type.at(test_config.broadcast_dim),
-                test_config.in_t,
-                test_config.out_t);
-            run_single_core_unary_broadcast(this->devices_.at(0), test_config);
+                log_info(
+                    tt::LogTest,
+                    "Testing UNARY BROADCAST bcast={} in_t={} out_t={} fp32_dest_acc_en={}",
+                    broadcast_dim_to_type.at(test_config.broadcast_dim),
+                    test_config.in_t,
+                    test_config.out_t,
+                    test_config.fp32_dest_acc_en);
+                run_single_core_unary_broadcast(this->device(), test_config);
+            }
         }
     }
+}
+
+// Broadcast from DEST (UnpackToDestEn): 32-bit operands on a 32-bit DEST, Float16_b on a 16-bit DEST. Int8 / UInt8 on
+// a 32-bit DEST do not fit and must still broadcast from SrcB under UnpackToDestEn.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeUnaryBroadcastQuasarDfbToDest) {
+    constexpr BroadcastDim k_quasar_dims[] = {BroadcastDim::ROW, BroadcastDim::COL, BroadcastDim::SCALAR};
+    struct SectionShape {
+        std::uint32_t tiles_per_section;
+        bool dst_full_sync_en;
+    };
+    constexpr SectionShape k_section_shapes[] = {{1, false}, {4, false}, {4, true}};
+    struct Operand {
+        tt::DataFormat fmt;
+        bool fp32_dest_acc_en;
+    };
+    constexpr Operand k_operands[] = {
+        {tt::DataFormat::Float32, true},
+        {tt::DataFormat::Int32, true},
+        {tt::DataFormat::Float16_b, false},
+        {tt::DataFormat::Int8, true},
+        {tt::DataFormat::UInt8, true}};
+    for (const SectionShape& shape : k_section_shapes) {
+        for (BroadcastDim bcast_dim : k_quasar_dims) {
+            for (const Operand& operand : k_operands) {
+                UnaryBroadcastConfig test_config = {
+                    .broadcast_dim = bcast_dim,
+                    .in_t = operand.fmt,
+                    .out_t = operand.fmt,
+                    .fp32_dest_acc_en = operand.fp32_dest_acc_en,
+                    .unpack_to_dest = true,
+                    .tiles_per_section = shape.tiles_per_section,
+                    .dst_full_sync_en = shape.dst_full_sync_en,
+                };
+                log_info(
+                    tt::LogTest,
+                    "Testing UNARY BROADCAST from DEST bcast={} in_t={} out_t={} fp32_dest_acc_en={} "
+                    "tiles_per_section={} dst_full_sync_en={}",
+                    broadcast_dim_to_type.at(test_config.broadcast_dim),
+                    test_config.in_t,
+                    test_config.out_t,
+                    test_config.fp32_dest_acc_en,
+                    test_config.tiles_per_section,
+                    test_config.dst_full_sync_en);
+                run_single_core_unary_broadcast(this->device(), test_config);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Id-free (2.0) unary_bcast (BroadcastType::ROW): broadcasts row 0 across all rows of a tile. The device reads
+// a TILED tile, so we feed it gold_standard_tilize(raw) and validate against gold_standard_tilize(broadcast(raw))
+// -- both operate on the same tilized data. Single Float16_b tile, exact compare. Runs on Blackhole (BH-only).
+// ============================================================================
+TEST_F(LLKBlackholeSingleCardFixture, TensixUnaryBcastRowIdFreeGolden) {
+    auto raw = create_random_vector_of_bfloat16(
+        tt::tile_size(tt::DataFormat::Float16_b), /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
+    auto raw_bf16 = unpack_vector<bfloat16, std::uint32_t>(raw);
+    auto bcast_bf16 = get_broadcasted_vec<bfloat16>(raw_bf16, {1, 32, 32}, BroadcastDim::ROW);
+    auto bcast_packed = pack_vector<std::uint32_t, bfloat16>(bcast_bf16);
+
+    ::unit_tests::compute::GoldenConfig config{
+        .num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .face_r_dim = 16, .face_c_dim = 16, .num_faces = 4};
+    auto device_input = ::unit_tests::compute::gold_standard_tilize(raw, config);
+    auto golden = ::unit_tests::compute::gold_standard_tilize(bcast_packed, config);
+
+    auto result = unit_tests::llk::single_core::run_unary(
+        this->device(),
+        tt::DataFormat::Float16_b,
+        tt::DataFormat::Float16_b,
+        device_input,
+        /*num_tiles=*/1,
+        /*fp32_dest_acc_en=*/false,
+        "tests/tt_metal/tt_metal/test_kernels/compute/unary_bcast_2_0.cpp");
+    EXPECT_EQ(golden, result);
 }
 
 }  // namespace tt::tt_metal

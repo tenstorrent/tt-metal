@@ -58,8 +58,8 @@ The host-side setup for this custom SFPI example follows the standard pattern: m
     auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
     // Submit work via the mesh command queue: uploads/downloads and program execution
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
-    Program program = CreateProgram();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
+    Program program = CreateProgram(*mesh_device);
 
     // A MeshWorkload is a collection of programs that will be executed on the mesh
     distributed::MeshWorkload workload;
@@ -149,7 +149,8 @@ The overall flow follows the standard pattern for unary compute kernels:
         // uses software floating-point. Constexpr making this evaluation compile-time
         constexpr float inv_delta = 1.0f / (edge1 - edge0);
 
-        init_sfpu(cb_in0, cb_out0);
+        compute_kernel_hw_startup(cb_in0, cb_out0);
+        copy_init(cb_in0);
 
         for (uint32_t i = 0; i < n_tiles; i++) {
             cb_wait_front(cb_in0, 1);

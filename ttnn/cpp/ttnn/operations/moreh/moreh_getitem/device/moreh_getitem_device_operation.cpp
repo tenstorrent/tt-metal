@@ -19,16 +19,18 @@ void MorehGetItemOperation::validate_inputs(
     const auto& index_tensors = tensor_args.index_tensors;
     const auto& output_tensor = tensor_args.output;
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to getitem need to be on device!");
-    TT_FATAL(input_tensor.buffer() != nullptr, "Operands to getitem need to be allocated in buffers on device!");
+    TT_FATAL(input_tensor.is_allocated(), "Operands to getitem need to be allocated in buffers on device!");
     auto dtype = input_tensor.dtype();
     TT_FATAL(
         dtype == DataType::INT32 || dtype == DataType::BFLOAT16, "Input tensor must be of type INT32 or BFLOAT16!");
+    const auto input_rank = input_tensor.logical_shape().rank();
+    TT_FATAL(input_rank <= 5, "getitem supports an input of rank 5 or less, got rank {}!", input_rank);
 
     // validate index tensors
     uint32_t index_size = index_tensors[0].logical_shape()[-1];
     for (const auto& index_tensor : index_tensors) {
         TT_FATAL(index_tensor.storage_type() == StorageType::DEVICE, "Operands to getitem need to be on device!");
-        TT_FATAL(index_tensor.buffer() != nullptr, "Operands to getitem need to be allocated in buffers on device!");
+        TT_FATAL(index_tensor.is_allocated(), "Operands to getitem need to be allocated in buffers on device!");
         TT_FATAL(index_tensor.dtype() == DataType::INT32, "Index tensor must be of type INT32!");
 
         auto index_shape = index_tensor.logical_shape();
@@ -45,8 +47,9 @@ void MorehGetItemOperation::validate_inputs(
     }
 
     if (input_layout == Layout::ROW_MAJOR) {
+        const uint32_t dim_offset = 5 - input_rank;
         for (auto dim : operation_attributes.index_dims) {
-            TT_FATAL(dim != 4, "getitem for ROW_MAJOR layout not support W index tensor!");
+            TT_FATAL(dim + dim_offset != 4, "getitem for ROW_MAJOR layout not support W index tensor!");
         }
     }
 
@@ -63,7 +66,7 @@ void MorehGetItemOperation::validate_inputs(
         // If the user decided to not use any optional output tensors, then this would be empty or would be a nullptr.
         return;
     }
-    TT_ASSERT(output_tensor->buffer() != nullptr, "Must have 1 output tensor.");
+    TT_ASSERT(output_tensor->is_allocated(), "Must have 1 output tensor.");
     TT_FATAL(dtype == output_tensor.value().dtype(), "Output tensor must have the same dtype as input tensor!");
 }
 MorehGetItemOperation::program_factory_t MorehGetItemOperation::select_program_factory(
@@ -101,7 +104,7 @@ MorehGetItemOperation::spec_return_value_t MorehGetItemOperation::compute_output
         // index_tensor: [(100), (100)]
         // index_dims = 1,2
         // output: (10, 1, 100, 40)
-        SmallVector<uint32_t> output_size_vec;
+        ttsl::SmallVector<uint32_t> output_size_vec;
         for (unsigned int dim : output_shape) {
             output_size_vec.push_back(dim);
         }
@@ -122,7 +125,7 @@ MorehGetItemOperation::spec_return_value_t MorehGetItemOperation::compute_output
         // index_tensor: [(100), (100)]
         // index_dims = 1,2
         // output: (10, 100, 40)
-        SmallVector<uint32_t> output_size_vec;
+        ttsl::SmallVector<uint32_t> output_size_vec;
 
         auto input_shape = input_tensor.logical_shape();
         uint32_t input_rank = input_shape.rank();
@@ -142,7 +145,7 @@ MorehGetItemOperation::spec_return_value_t MorehGetItemOperation::compute_output
 
         output_shape = ttnn::Shape(std::move(output_size_vec));
     }
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         output_shape,
         TensorLayout(
             tensor_args.input.dtype(), PageConfig(tensor_args.input.layout()), operation_attributes.memory_config));
@@ -164,7 +167,7 @@ namespace ttnn::prim {
 ttnn::operations::moreh::moreh_getitem::MorehGetItemOperation::tensor_return_value_t moreh_getitem(
     const Tensor& input,
     const std::vector<Tensor>& index_tensors,
-    const ttnn::SmallVector<uint32_t>& index_dims,
+    const ttsl::SmallVector<uint32_t>& index_dims,
     const std::optional<Tensor>& output,
     const std::optional<MemoryConfig>& memory_config) {
     using OperationType = ttnn::operations::moreh::moreh_getitem::MorehGetItemOperation;

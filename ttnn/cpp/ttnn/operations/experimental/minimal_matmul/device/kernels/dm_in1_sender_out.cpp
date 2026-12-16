@@ -2,72 +2,83 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// NOTE: A Metal 2.0 fork of this kernel lives beside it, as
+// dm_in1_sender_out_metal2.cpp. Ops ported to Metal 2.0 bind the fork; this file serves
+// the consumers still on the legacy API. Until the last of them migrates and
+// this file is retired, changes here likely belong in the fork too.
+
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
+#include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/endpoints.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "matmul_dataflow_common.hpp"
+#include "minimal_matmul_runtime_args.hpp"
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include "ttnn/operations/experimental/ccl/strided_all_gather_async/device/kernels/fused_receiver_utils.hpp"
 
 void kernel_main() {
     Noc noc;
-    constexpr uint32_t M_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t padded_M_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t K_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t padded_K_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t N_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t padded_N_tiles = get_compile_time_arg_val(5);
-    constexpr uint32_t M_block_tiles = get_compile_time_arg_val(6);
-    constexpr uint32_t K_block_tiles = get_compile_time_arg_val(7);
-    constexpr uint32_t N_block_tiles = get_compile_time_arg_val(8);
-    constexpr uint32_t M_blocks_per_core = get_compile_time_arg_val(9);
-    constexpr uint32_t N_blocks_per_core = get_compile_time_arg_val(10);
-    constexpr uint32_t in1_tile_size = get_compile_time_arg_val(11);
-    constexpr uint32_t out_tile_size = get_compile_time_arg_val(12);
-    constexpr uint32_t in2_tile_size = get_compile_time_arg_val(13);
-    uint32_t in1_sender_semaphore_addr = get_semaphore(get_compile_time_arg_val(14));
-    uint32_t in1_receiver_semaphore_addr = get_semaphore(get_compile_time_arg_val(15));
-    uint32_t in1_valid_semaphore_addr = get_semaphore(get_compile_time_arg_val(16));
-    constexpr uint32_t is_output_writer = get_compile_time_arg_val(17);
-    constexpr uint32_t is_injector_core = get_compile_time_arg_val(18);
-    constexpr uint32_t N_chunks = get_compile_time_arg_val(19);
-    constexpr uint32_t N_tiles_per_chunk = get_compile_time_arg_val(20);
+    constexpr uint32_t M_cores = get_compile_time_arg_val(0);
+    constexpr uint32_t K_tiles = get_compile_time_arg_val(1);
+    constexpr uint32_t padded_K_tiles = get_compile_time_arg_val(2);
+    constexpr uint32_t N_tiles = get_compile_time_arg_val(3);
+    constexpr uint32_t padded_N_tiles = get_compile_time_arg_val(4);
+    constexpr uint32_t M_block_tiles = get_compile_time_arg_val(5);
+    constexpr uint32_t K_block_tiles = get_compile_time_arg_val(6);
+    constexpr uint32_t N_block_tiles = get_compile_time_arg_val(7);
+    constexpr uint32_t N_blocks_per_core = get_compile_time_arg_val(8);
+    constexpr uint32_t in1_tile_size = get_compile_time_arg_val(9);
+    constexpr uint32_t out_tile_size = get_compile_time_arg_val(10);
+    constexpr uint32_t in2_tile_size = get_compile_time_arg_val(11);
+    Semaphore<> in1_sender_semaphore(get_compile_time_arg_val(12));
+    Semaphore<> in1_receiver_semaphore(get_compile_time_arg_val(13));
+    Semaphore<> in1_valid_semaphore(get_compile_time_arg_val(14));
+    constexpr uint32_t is_output_writer = get_compile_time_arg_val(15);
+    constexpr uint32_t is_injector_core = get_compile_time_arg_val(16);
+    constexpr uint32_t N_chunks = get_compile_time_arg_val(17);
+    constexpr uint32_t N_tiles_per_chunk = get_compile_time_arg_val(18);
 
-    // Load input/output addresses and range parameters
+    // The row count and every buffer address are common runtime args (one word per launch).
+    namespace Crta = ttnn::experimental::prim::minimal_matmul_common_args;
+    const uint32_t M_tiles = get_common_arg_val<uint32_t>(Crta::Dm::M_tiles);
+    const uint32_t in1_addr = get_common_arg_val<uint32_t>(Crta::Dm::in_addr);
+    const uint32_t in2_addr = get_common_arg_val<uint32_t>(Crta::Dm::in2_addr);
+
     uint32_t argidx = 0;
-    const uint32_t in1_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in2_addr = get_arg_val<uint32_t>(argidx++);
     const uint32_t is_sink_core = get_arg_val<uint32_t>(argidx++);
     const uint32_t in1_dest_noc_x = get_arg_val<uint32_t>(argidx++);
     const uint32_t in1_dest_noc_y = get_arg_val<uint32_t>(argidx++);
     const uint32_t in1_sender_noc_x = get_arg_val<uint32_t>(argidx++);
     const uint32_t in1_sender_noc_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t M_start_tile = get_arg_val<uint32_t>(argidx++);
-    const uint32_t M_end_tile = get_arg_val<uint32_t>(argidx++);
+    const uint32_t in0_idx = get_arg_val<uint32_t>(argidx++);
     const uint32_t N_start_tile = get_arg_val<uint32_t>(argidx++);
     const uint32_t N_end_tile = get_arg_val<uint32_t>(argidx++);
     const uint32_t defer_write_k_block = get_arg_val<uint32_t>(argidx++);
     const uint32_t max_defer_write_k_block = get_arg_val<uint32_t>(argidx++);
 
 #ifdef FUSE_TERNARY
-    // Fuse addcmul - read runtime addresses before setting out_addr_rt_arg_idx
-    const uint32_t ternary_a_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t ternary_b_addr = get_arg_val<uint32_t>(argidx++);
+    const uint32_t ternary_a_addr = get_common_arg_val<uint32_t>(Crta::Dm::ternary_a_addr);
+    const uint32_t ternary_b_addr = get_common_arg_val<uint32_t>(Crta::Dm::ternary_b_addr);
     const uint32_t broadcast_ternary_b = get_arg_val<uint32_t>(argidx++);
 #endif  // FUSE_TERNARY
 
-    const uint32_t out_addr_rt_arg_idx = argidx;  // Output addresses start here (after ternary if present)
+    // Uniform per-core row ranges (unclamped: trailing cores clip against M_tiles below) so every
+    // core walks the same block count as its forwarding neighbours.
+    const auto [M_tiles_per_core, M_blocks_per_core, padded_M_tiles, M_start_tile, M_end_tile] =
+        ttnn::runtime_length::uniform_split(M_tiles, M_cores, in0_idx, M_block_tiles);
 
     // Tensor accessor for input tensor
-    constexpr auto in1_args = TensorAccessorArgs<21>();
+    constexpr auto in1_args = TensorAccessorArgs<19>();
     const auto in1_reader = TensorAccessor(in1_args, in1_addr);
 
     // Always create tuple of output accessors (size = N_chunks)
     constexpr uint32_t out_tensor_args_cta_offset = in1_args.next_compile_time_args_offset();
     constexpr auto outputs_args = make_tensor_accessor_args_tuple<N_chunks, out_tensor_args_cta_offset>();
-    auto outputs_tuple = make_tensor_accessor_tuple_uniform_page_size(outputs_args, out_addr_rt_arg_idx, out_tile_size);
+    auto outputs_tuple = make_tensor_accessor_tuple_uniform_page_size(outputs_args, Crta::Dm::out_addr, out_tile_size);
 
 #ifdef FUSE_BIAS
     constexpr uint32_t in2_args_cta_offset =
@@ -98,12 +109,31 @@ void kernel_main() {
 #endif  // FUSE_TERNARY
 
     const TensorShape2D in1_shape(K_tiles, N_tiles, padded_K_tiles, padded_N_tiles);
+#ifdef MM_WINDOW_BLOCKS
+    // The output tensor holds only the window, so its height is the host-computed
+    // grid.y * MM_WINDOW_BLOCKS * M_block_tiles rather than the full M. Both the row bound and the
+    // row stride come from it. Width is untouched — windowing is purely along M.
+    const TensorShape2D out_shape(MM_WINDOW_TOTAL_M_TILES, N_tiles, MM_WINDOW_TOTAL_M_TILES, padded_N_tiles);
+#else
     const TensorShape2D out_shape(M_tiles, N_tiles, padded_M_tiles, padded_N_tiles);
+#endif
     const TensorShape2D out0_shape(M_tiles, N_tiles_per_chunk, padded_M_tiles, N_tiles_per_chunk);
 
     constexpr uint32_t K_num_blocks = padded_K_tiles / K_block_tiles;
     constexpr uint32_t in1_block_num_tiles = K_block_tiles * N_block_tiles;
     constexpr uint32_t out_block_num_tiles = M_block_tiles * N_block_tiles;
+
+#ifdef FUSE_SWIGLU
+    // SwiGLU emits one output tile per interleaved gate/up pair, so the output along N
+    // is half the matmul (weight) N. Compute the halved output geometry once here; the
+    // weight-space n ranges (n_tile, N_tiles, ...) are halved at each write call site.
+    constexpr uint32_t out_N_block_tiles = N_block_tiles / 2;
+    constexpr uint32_t out_block_num_tiles_swiglu = M_block_tiles * out_N_block_tiles;
+    const TensorShape2D out_shape_swiglu(M_tiles, N_tiles / 2, padded_M_tiles, padded_N_tiles / 2);
+    // Split (chunks>1): each output chunk is half the weight per-chunk width.
+    constexpr uint32_t out_N_tiles_per_chunk = N_tiles_per_chunk / 2;
+    const TensorShape2D out0_shape_swiglu(M_tiles, out_N_tiles_per_chunk, padded_M_tiles, out_N_tiles_per_chunk);
+#endif
 
     constexpr uint32_t cb_in1_id = tt::CBIndex::c_1;
     constexpr uint32_t cb_out_id = tt::CBIndex::c_2;
@@ -120,7 +150,7 @@ void kernel_main() {
 #ifdef FUSE_AG
     // Receiver for ccl fusing
     MinimalMatmulOpReceiver fused_op_receiver;
-    uint32_t fused_op_rt_args_idx = out_addr_rt_arg_idx + N_chunks;
+    uint32_t fused_op_rt_args_idx = argidx;
     uint32_t num_devices = get_arg_val<uint32_t>(fused_op_rt_args_idx);
     uint32_t num_k_blocks = get_arg_val<uint32_t>(fused_op_rt_args_idx + 1);
     uint8_t k_block_device_expected[num_k_blocks]{};
@@ -141,31 +171,41 @@ void kernel_main() {
 #endif
 
 #ifdef SRS_FUSE_OP_SIGNALER
-    // OpSignaler runtime args start after output addresses and optional FUSE_AG args
-    uint32_t srs_fuse_signaler_rt_args_idx = out_addr_rt_arg_idx + N_chunks;
+    // OpSignaler runtime args follow the fixed per-core args and the optional FUSE_AG args
+    uint32_t srs_fuse_signaler_rt_args_idx = argidx;
 #ifdef FUSE_AG
     srs_fuse_signaler_rt_args_idx += 12;  // Skip MinimalMatmulFusedOpSignaler::push_matmul_fused_op_rt_args (12 args)
 #endif
     OpSignaler srs_fuse_signaler;
+    uint32_t mm_progress_counters_base = 0;
+#ifdef MM_WINDOW_BLOCKS
+    uint32_t M_window_start_tile = 0;
+    uint32_t rs_credit_counters_base = 0;
+    uint32_t num_rs_readers = 0;
+#endif
     if constexpr (is_output_writer) {
-        srs_fuse_signaler = OpSignaler(srs_fuse_signaler_rt_args_idx);
+        srs_fuse_signaler = OpSignaler(srs_fuse_signaler_rt_args_idx, Crta::Dm::signaler_base(N_chunks));
+        // Per-core signaling: base L1 address of the RS cores' per-core progress counter array
+        mm_progress_counters_base = get_arg_val<uint32_t>(srs_fuse_signaler_rt_args_idx++);
+#ifdef MM_WINDOW_BLOCKS
+        M_window_start_tile = get_arg_val<uint32_t>(srs_fuse_signaler_rt_args_idx++);
+        rs_credit_counters_base = get_arg_val<uint32_t>(srs_fuse_signaler_rt_args_idx++);
+        num_rs_readers = get_arg_val<uint32_t>(srs_fuse_signaler_rt_args_idx++);
+        if constexpr (is_output_writer) {
+            // Clear stale credits from whatever used this L1 before us. Safe against the readers:
+            // their first credit only lands after they have consumed M block 0, which cannot happen
+            // until we have written it, long after this point.
+            volatile tt_l1_ptr uint32_t* credits =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rs_credit_counters_base);
+            for (uint32_t r = 0; r < num_rs_readers; r++) {
+                credits[r] = 0;
+            }
+        }
+#endif
     }
 #endif
 
-    volatile tt_l1_ptr uint32_t* in1_valid_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(in1_valid_semaphore_addr);
-    *(in1_valid_semaphore_addr_ptr) = VALID;
-    volatile tt_l1_ptr uint32_t* in1_receiver_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(in1_receiver_semaphore_addr);
-    volatile tt_l1_ptr uint32_t* in1_sender_semaphore_addr_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(in1_sender_semaphore_addr);
-    const uint64_t in1_sender_semaphore_noc_addr =
-        get_noc_addr(in1_sender_noc_x, in1_sender_noc_y, in1_sender_semaphore_addr);
-
-    const uint64_t in1_receiver_semaphore_noc_addr =
-        get_noc_addr(in1_dest_noc_x, in1_dest_noc_y, in1_receiver_semaphore_addr);
-
-    const uint64_t in1_unicast_data_base_addr = get_noc_addr(in1_dest_noc_x, in1_dest_noc_y, 0);
+    in1_valid_semaphore.set(VALID);
 
     constexpr uint32_t full_N_tiles_bytes = N_block_tiles * in1_tile_size;
 
@@ -180,6 +220,30 @@ void kernel_main() {
     for (uint32_t m_block_iter = 0; m_block_iter < M_blocks_per_core; m_block_iter++) {
         uint32_t m_tile = M_start_tile + m_block_iter * M_block_tiles;
         uint32_t m_tile_end = std::min(m_tile + M_block_tiles, M_end_tile);
+#ifdef MM_WINDOW_BLOCKS
+        // Fold this block's rows into window slot m_block_iter % MM_WINDOW_BLOCKS. Done here, at the
+        // single place m_tile is derived, so every downstream use (including the deferred write,
+        // which captures m_tile a block later) is already windowed.
+        if constexpr (is_output_writer) {
+            // Recycling this slot overwrites the block MM_WINDOW_BLOCKS earlier, so first wait until
+            // EVERY RS reader has finished reading it. The minimum is what matters, not a total: the
+            // readers stripe disjoint tiles and drift apart, so a fast one must not speak for a slow
+            // one.
+            if (m_block_iter >= MM_WINDOW_BLOCKS) {
+                const uint32_t blocks_released_needed = m_block_iter - MM_WINDOW_BLOCKS + 1;
+                volatile tt_l1_ptr uint32_t* credits =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rs_credit_counters_base);
+                for (uint32_t r = 0; r < num_rs_readers; r++) {
+                    if (credits[r] < blocks_released_needed) {
+                        noc_semaphore_wait_min(&credits[r], blocks_released_needed);
+                    }
+                }
+            }
+            const uint32_t rows_in_block = m_tile_end - m_tile;
+            m_tile = M_window_start_tile + (m_block_iter % MM_WINDOW_BLOCKS) * M_block_tiles;
+            m_tile_end = m_tile + rows_in_block;
+        }
+#endif
 #ifdef FUSE_AG
         if constexpr (is_injector_core) {
             fused_op_receiver.reset();
@@ -198,8 +262,34 @@ void kernel_main() {
             for (uint32_t k_block_iter = 0; k_block_iter < K_num_blocks; k_block_iter++) {
                 if (defer_write && k_block_iter == defer_write_k_block) {
                     if constexpr (is_output_writer) {
+#ifdef FUSE_SWIGLU
+                        cb_out.wait_front(out_block_num_tiles_swiglu);
+                        uint32_t out_read_ptr = cb_out.get_read_ptr();
+                        if constexpr (N_chunks == 1) {
+                            write_block_sync<M_block_tiles, out_N_block_tiles>(
+                                std::get<0>(outputs_tuple),
+                                out_shape_swiglu,
+                                out_read_ptr,
+                                out_tile_size,
+                                defer_write_m_tile,
+                                defer_write_m_tile_end,
+                                defer_write_n_tile / 2,
+                                defer_write_n_tile_end / 2);
+                        } else {
+                            write_block_sync_split<M_block_tiles, out_N_block_tiles, N_chunks, out_N_tiles_per_chunk>(
+                                outputs_tuple,
+                                out0_shape_swiglu,
+                                out_read_ptr,
+                                out_tile_size,
+                                defer_write_m_tile,
+                                defer_write_m_tile_end,
+                                defer_write_n_tile / 2,
+                                defer_write_n_tile_end / 2);
+                        }
+                        cb_out.pop_front(out_block_num_tiles_swiglu);
+#else
                         cb_out.wait_front(out_block_num_tiles);
-                        uint32_t out_read_ptr = get_read_ptr(cb_out_id);
+                        uint32_t out_read_ptr = cb_out.get_read_ptr();
 
                         // write_block_sync_split is more generic (support multiple output tensors)
                         // But for N_chunks == 1 (non-split minimal_matmul), write_block_sync should be faster
@@ -225,13 +315,14 @@ void kernel_main() {
                                 defer_write_n_tile_end);
                         }
                         cb_out.pop_front(out_block_num_tiles);
+#endif  // FUSE_SWIGLU
                     }
                 }
 
                 uint32_t k_block = k_forward ? k_block_iter : (K_num_blocks - 1) - k_block_iter;
                 cb_in1.reserve_back(in1_block_num_tiles);
 
-                uint32_t in1_start_address = get_write_ptr(cb_in1_id);
+                uint32_t in1_start_address = cb_in1.get_write_ptr();
                 if constexpr (is_injector_core) {
 #ifdef FUSE_AG
                     if (is_injector_core) {
@@ -249,9 +340,9 @@ void kernel_main() {
                         n_tile,
                         n_tile_end);
                 } else {
-                    noc_semaphore_set(in1_receiver_semaphore_addr_ptr, INVALID);
-                    noc_semaphore_inc(in1_sender_semaphore_noc_addr, 1);
-                    noc_semaphore_wait(in1_receiver_semaphore_addr_ptr, VALID);
+                    in1_receiver_semaphore.set(INVALID);
+                    in1_sender_semaphore.up(noc, in1_sender_noc_x, in1_sender_noc_y, 1);
+                    in1_receiver_semaphore.wait(VALID);
                 }
 
                 // Critical to performance for sender to push data to compute before mcasting
@@ -259,8 +350,8 @@ void kernel_main() {
                 cb_in1.push_back(in1_block_num_tiles);
 
                 if (!is_sink_core) {
-                    noc_semaphore_wait(in1_sender_semaphore_addr_ptr, 1);
-                    noc_semaphore_set(in1_sender_semaphore_addr_ptr, 0);
+                    in1_sender_semaphore.wait(1);
+                    in1_sender_semaphore.set(0);
 
                     /**
                      * in1 is K_block_tiles x N_block_tiles. When N block is partial, we don't need to write the
@@ -268,8 +359,12 @@ void kernel_main() {
                      * `current_N_tiles_bytes`.
                      */
                     for (uint32_t i = 0; i < K_block_tiles; i++) {
-                        uint64_t in1_unicast_data_addr = in1_unicast_data_base_addr | in1_start_address;
-                        noc_async_write(in1_start_address, in1_unicast_data_addr, current_N_tiles_bytes);
+                        noc.async_write(
+                            CoreLocalMem<uint32_t>(in1_start_address),
+                            UnicastEndpoint{},
+                            current_N_tiles_bytes,
+                            {},
+                            {.noc_x = in1_dest_noc_x, .noc_y = in1_dest_noc_y, .addr = in1_start_address});
                         in1_start_address += full_N_tiles_bytes;
                     }
 
@@ -277,7 +372,7 @@ void kernel_main() {
                     noc.async_writes_flushed();
 #endif
 
-                    noc_semaphore_set_remote(in1_valid_semaphore_addr, in1_receiver_semaphore_noc_addr);
+                    in1_valid_semaphore.relay_unicast(noc, in1_receiver_semaphore, in1_dest_noc_x, in1_dest_noc_y);
                 }
 #ifdef SRS_FUSE_OP_SIGNALER
                 if constexpr (is_output_writer) {
@@ -286,7 +381,7 @@ void kernel_main() {
                     // at the moment all cores are expected to be done writing their corresponding blocks.
                     if (not_first_block && k_block_iter == max_defer_write_k_block) {
                         noc.async_write_barrier();
-                        srs_fuse_signaler.synchronize_workers_and_signal_op(0);
+                        srs_fuse_signaler.signal_op_per_core(mm_progress_counters_base);
                     }
                 }
 #endif
@@ -295,7 +390,7 @@ void kernel_main() {
             if constexpr (!is_output_writer) {
                 cb_in2.reserve_back(N_block_tiles);
 
-                uint32_t l1_write_addr_in2 = get_write_ptr(cb_in2_id);
+                uint32_t l1_write_addr_in2 = cb_in2.get_write_ptr();
                 for (uint32_t n_tile_id = n_tile; n_tile_id < n_tile_end; n_tile_id++) {
                     noc.async_read(
                         in2_reader,
@@ -345,6 +440,33 @@ void kernel_main() {
 
             if (!defer_write) {
                 if constexpr (is_output_writer) {
+#ifdef FUSE_SWIGLU
+                    if constexpr (N_chunks == 1) {
+                        write_block_sync_granular<M_block_tiles, out_N_block_tiles>(
+                            std::get<0>(outputs_tuple),
+                            out_shape_swiglu,
+                            cb_out_id,
+                            out_tile_size,
+                            m_tile,
+                            m_tile_end,
+                            n_tile / 2,
+                            n_tile_end / 2);
+                    } else {
+                        write_block_sync_granular_split<
+                            M_block_tiles,
+                            out_N_block_tiles,
+                            N_chunks,
+                            out_N_tiles_per_chunk>(
+                            outputs_tuple,
+                            out0_shape_swiglu,
+                            cb_out_id,
+                            out_tile_size,
+                            m_tile,
+                            m_tile_end,
+                            n_tile / 2,
+                            n_tile_end / 2);
+                    }
+#else
                     // write_block_sync_granular_split is more generic (support multiple output tensors)
                     // But for N_chunks == 1 (non-split minimal_matmul), write_block_sync_granular should be faster
                     if constexpr (N_chunks == 1) {
@@ -368,10 +490,11 @@ void kernel_main() {
                             n_tile,
                             n_tile_end);
                     }
+#endif  // FUSE_SWIGLU
 #ifdef SRS_FUSE_OP_SIGNALER
                     if (is_last_block) {
                         noc.async_write_barrier();
-                        srs_fuse_signaler.synchronize_workers_and_signal_op(0);
+                        srs_fuse_signaler.signal_op_per_core(mm_progress_counters_base);
                     }
 #endif
                 }

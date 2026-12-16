@@ -9,6 +9,8 @@
 #include "api/tensor/tensor_binding_token.h"
 #include "internal/tensor/array_wrapper.h"
 #include "internal/tensor/dspec.h"
+#include "api/dataflow/buf_rw_note.h"
+#include "internal/tensor/transfer_noc_addr.h"
 #include "internal/tensor/helpers.h"
 #include "api/tensor/shard_pages_address_iterator.h"
 #include "api/tensor/pages_address_iterator.h"
@@ -17,6 +19,7 @@
 
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
 #include "internal/dataflow/dataflow_api_addrgen.h"
+#include "noc_address_backend.h"
 #endif
 
 // NOLINTBEGIN(misc-unused-parameters)
@@ -27,6 +30,20 @@ T get_arg_val(int arg_idx);
 
 namespace tensor_accessor {
 
+// DSpec of an accessor built from an absent tensor binding (see NullTensorBindingToken).
+//
+// This is a dummy DSpec only meant to allow instantiation of a TensorAccessor from a NullTensorBindingToken.
+// The details of these fields should not be accessed at runtime.
+using NullDSpec = DistributionSpec<
+    /* RankCT */ 1,
+    /* NumBanksCT */ 1,
+    /* TensorShapeWrapper */ ArrayStaticWrapperU32<1>,
+    /* ShardShapeWrapper */ ArrayStaticWrapperU32<1>,
+    /* BankCoordsWrapper */ ArrayStaticWrapperU16<0>,
+    /* IsInterleaved */ false,
+    /* IsDram */ false,
+    /* IsShardContiguous */ false>;
+
 // This helper gets proper additional offset from interleaved_addr_gen::get_bank_offset +
 //      Adds proper xy coordinates for NOC address
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
@@ -35,9 +52,7 @@ uint64_t get_dram_bank_base_offset(uint32_t bank_id, uint8_t noc) {
     uint32_t bank_offset_index = interleaved_addr_gen::get_bank_offset_index<true>(bank_id);
     uint32_t bank_index = interleaved_addr_gen::get_bank_index<true>(bank_id, bank_offset_index);
     uint32_t bank_offset = interleaved_addr_gen::get_bank_offset<true>(bank_index);
-    uint32_t noc_xy = interleaved_addr_gen::get_noc_xy<true>(bank_index, noc);
-    uint64_t noc_addr = get_noc_addr_helper(noc_xy, bank_offset);
-    return noc_addr;
+    return noc_address_backend::bank_address<true>(bank_index, bank_offset, noc);
 }
 #endif
 }  // namespace tensor_accessor
@@ -66,23 +81,31 @@ private:
         ConditionalField<!DSpec::has_static_rank, uint32_t[tensor_accessor::MAX_RANK]> _page_coord;
 
 public:
+    /// A page size passed by the kernel is the size of each page transfer (see get_aligned_page_size() and
+    /// get_bank_page_stride()).
     template <typename DSpec_ = DSpec, std::enable_if_t<std::is_same_v<std::decay_t<DSpec_>, DSpec>, int> = 0>
     constexpr explicit TensorAccessor(
         DSpec_&& dspec, const size_t bank_base_address_in, const uint32_t page_size_in = 0) :
         dspec_instance(std::forward<DSpec_>(dspec)),
         bank_base_address(bank_base_address_in),
-        aligned_page_size(page_size_in) {}
+        page_size(page_size_in),
+        bank_page_stride(align_to_bank(page_size_in)) {}
 
     template <typename DSpec_ = DSpec, std::enable_if_t<DSpec_::is_static, int> = 0>
     TensorAccessor(const size_t bank_base_address_in = 0, uint32_t page_size_in = 0) :
-        bank_base_address(bank_base_address_in), aligned_page_size(page_size_in) {}
+        bank_base_address(bank_base_address_in),
+        page_size(page_size_in),
+        bank_page_stride(align_to_bank(page_size_in)) {}
 
     template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
     TensorAccessor(
         const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args,
         const size_t bank_base_address_in,
         const uint32_t page_size_in = TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::AlignedPageSize) :
-        dspec_instance(args), bank_base_address(bank_base_address_in), aligned_page_size(page_size_in) {}
+        dspec_instance(args),
+        bank_base_address(bank_base_address_in),
+        page_size(page_size_in),
+        bank_page_stride(align_to_bank(page_size_in)) {}
 
     // Construct TensorAccessor directly from a Metal 2.0 binding token.
     // The token instance is emitted by host codegen into kernel_bindings_generated.h,
@@ -106,6 +129,22 @@ public:
             ADDR_CRTA_OFFSET % sizeof(uint32_t) == 0, "TensorBindingToken: ADDR_CRTA_OFFSET must be 4-byte aligned");
     }
 
+    // Construct from the "binding not present" token.
+    // Meant to be used with `get_token_if_present` to make the token-not-exist branch compile.
+    // Will not attempt to read any CTAs.
+    // This will never be run in runtime & NullTensorBindingToken is not constructible.
+    explicit TensorAccessor(const tensor_accessor::NullTensorBindingToken&) : TensorAccessor(size_t{0}, uint32_t{0}) {}
+
+    // Exists only to turn a "no matching constructor" error into an actionable one.
+    template <uint32_t CTA_OFFSET, uint32_t ADDR_RTA_OFFSET>
+    explicit TensorAccessor(tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET>) :
+        TensorAccessor(size_t{0}, uint32_t{0}) {
+        static_assert(
+            !std::is_same_v<DSpec, DSpec>,
+            "A per-node tensor binding cannot build a TensorAccessor: each node knows only its own address. "
+            "Use LocalTensorAccessor instead.");
+    }
+
     constexpr const auto& dspec() const {
         if constexpr (DSpec::is_static) {
             return StaticDspec::instance;
@@ -122,49 +161,107 @@ public:
         }
     }
 
+    /// The size of one page transfer: the page size the kernel passed, or the buffer's aligned page size by default.
+    /// Despite the name, a size passed by the kernel can be unaligned; step through a bank by get_bank_page_stride().
     FORCE_INLINE
-    const uint32_t get_aligned_page_size() const { return aligned_page_size; }
+    const uint32_t get_aligned_page_size() const { return page_size; }
 
-    // NOC APIs
+    /// Distance between consecutive pages in a bank: the page size rounded up to the allocator alignment. Equal to
+    /// get_aligned_page_size() unless the kernel passed an unaligned page size, such as a ROW_MAJOR row.
+    FORCE_INLINE
+    uint32_t get_bank_page_stride() const { return bank_page_stride; }
+
+    // Op-to-op R/W inference: the public address getters hand the kernel a raw address, which it can then use with any
+    // NoC call (noc_async_read/write, a UnicastEndpoint, ...) or none, so the access can't be attributed later. Each
+    // notes the tensor as both read and written (api/dataflow/buf_rw_note.h). The library's own transfer paths use the
+    // un-noted transfer_* members instead (private; reached through internal/tensor/transfer_noc_addr.h), since each
+    // path notes its exact access itself. NOC APIs
     FORCE_INLINE
     std::uint64_t get_noc_addr(const uint32_t page_id, const uint32_t offset = 0, uint8_t noc = noc_index) const {
-        return get_noc_addr(get_bank_and_offset(page_id), offset, noc);
+        tt_buf_rw::note_read_write<DSpec::binding_id>();
+        return transfer_noc_addr(page_id, offset, noc);
     }
 
     template <typename ArrType, std::enable_if_t<tensor_accessor::detail::has_subscript_operator_v<ArrType>, int> = 0>
     FORCE_INLINE std::uint64_t get_noc_addr(
         const ArrType page_coord, const uint32_t offset = 0, uint8_t noc = noc_index) const {
+        tt_buf_rw::note_read_write<DSpec::binding_id>();
         return get_noc_addr(get_bank_and_offset(page_coord), offset, noc);
+    }
+
+    // Contiguity APIs (host twins on BufferDistributionSpec)
+    // Page-id step between the pages of a run; depends only on shapes. 1 unless the shard is one page
+    // wide in the trailing dims, then the product of those tensor dims (tensor {4,6}, shard {4,1}: 6).
+    FORCE_INLINE
+    uint32_t contiguous_page_stride() const { return dspec().tensor_strides()[contiguous_page_dim()]; }
+
+    // Number of pages from page_id (inclusive) contiguous in memory: page ids page_id + k * contiguous_page_stride()
+    // at get_noc_addr(page_id) + k * get_aligned_page_size(). A run stops at a shard edge, even if the next shard
+    // follows in the same bank, and at the tensor edge. Use shard_pages() to cover a whole shard. If the page size is
+    // not aligned, pages are get_bank_page_stride() apart instead, so every run is 1 page.
+    FORCE_INLINE
+    uint32_t num_contiguous_pages(uint32_t page_id) const {
+        return num_contiguous_pages(page_id, dspec().tensor_volume());
+    }
+
+    // As above, but the run also stops before end_page_id, an exclusive page id (not a count).
+    uint32_t num_contiguous_pages(uint32_t page_id, uint32_t end_page_id) const {
+        ASSERT(page_id < end_page_id);
+        ASSERT(end_page_id <= dspec().tensor_volume());
+        if (page_size != bank_page_stride) {
+            return 1;
+        }
+
+        const int d = contiguous_page_dim();
+        const uint32_t stride = dspec().tensor_strides()[d];
+
+        // The shard is one page wide after d, so the walk starts at d. Dividing by stride drops the dims after d;
+        // skip it when d is the last dim (stride 1), so runtime shapes don't pay for a divide.
+        uint32_t coords = (d == static_cast<int>(dspec().rank()) - 1) ? page_id : page_id / stride;
+
+        uint32_t run = 1;
+        uint32_t block = 1;  // run entries per step of dim i
+        for (int i = d; i >= 0; --i) {
+            const uint32_t extent = dspec().tensor_shape()[i];
+            const uint32_t shard_extent = dspec().shard_shape()[i];
+            const uint32_t page_coord = coords % extent;
+            coords /= extent;
+
+            const uint32_t to_shard_edge = shard_extent - page_coord % shard_extent;
+            const uint32_t to_tensor_edge = extent - page_coord;
+            run += ((to_shard_edge < to_tensor_edge ? to_shard_edge : to_tensor_edge) - 1) * block;
+
+            // Carry outward only if the shard covers this dim exactly.
+            if (shard_extent != extent) {
+                break;
+            }
+            block *= extent;
+        }
+
+        // end_page_id is in page ids, the run steps by stride.
+        const uint32_t room = (end_page_id - page_id - 1) / stride + 1;
+        return run < room ? run : room;
     }
 
     // Shard NOC APIs
     FORCE_INLINE
     std::uint64_t get_shard_noc_addr(
         const uint32_t shard_id, const uint32_t offset = 0, uint8_t noc = noc_index) const {
-        const auto bank_shard = shard_to_bank(shard_id);
-        PageMapping page_mapping{
-            .bank_id = bank_shard.bank_id,
-            .bank_page_offset = bank_shard.shard_in_bank * dspec().shard_volume(),
-        };
-        return get_noc_addr(page_mapping, offset, noc);
+        tt_buf_rw::note_read_write<DSpec::binding_id>();
+        return transfer_shard_noc_addr(shard_id, offset, noc);
     }
 
     template <typename ArrType, std::enable_if_t<tensor_accessor::detail::has_subscript_operator_v<ArrType>, int> = 0>
     FORCE_INLINE std::uint64_t get_shard_noc_addr(
-        [[maybe_unused]] const ArrType shard_coord, const uint32_t offset = 0, uint8_t noc = noc_index) const {
+        const ArrType shard_coord, const uint32_t offset = 0, uint8_t noc = noc_index) const {
         uint32_t shard_id = 0;
         for (uint32_t i = 0; i < dspec().rank(); ++i) {
             // Check that shard_coord is within bounds
-            ASSERT(shard_coord[i] < dspec().shard_shape()[i]);
-            shard_id *= dspec().shard_grid_strides()[i];
+            ASSERT(shard_coord[i] < dspec().shard_grid()[i]);
+            shard_id += shard_coord[i] * dspec().shard_grid_strides()[i];
         }
         return get_shard_noc_addr(shard_id, offset, noc);
     }
-
-    // Returns the bank-relative base address (offset) used by this accessor.
-    // (For L1-sharded tensors, this is the local L1 base address of the shard region.)
-    FORCE_INLINE
-    constexpr uint32_t get_bank_base_address() const { return bank_base_address; }
 
     // Helpers
     struct PageMapping {
@@ -222,14 +319,12 @@ public:
     // Locality APIs
     FORCE_INLINE
     bool is_local_bank(uint32_t virtual_x, uint32_t virtual_y, uint8_t noc = noc_index) const {
-        return virtual_x == my_x[noc] && virtual_y == my_y[noc];
+        return noc_address_backend::is_local_coordinate(virtual_x, virtual_y, noc);
     }
 
     FORCE_INLINE
     bool is_local_addr(const uint64_t noc_addr, uint8_t noc = noc_index) const {
-        uint32_t x = NOC_UNICAST_ADDR_X(noc_addr);
-        uint32_t y = NOC_UNICAST_ADDR_Y(noc_addr);
-        return is_local_bank(x, y, noc);
+        return noc_address_backend::is_local(noc_addr, noc);
     }
 
     FORCE_INLINE
@@ -296,8 +391,35 @@ public:
     }
 
 private:
+    static constexpr uint32_t align_to_bank(const uint32_t size) {
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+        return align_power_of_2(size, interleaved_addr_gen::get_allocator_alignment<is_dram>());
+#else
+        // Host builds use the accessor's page mapping only; they have no allocator alignment.
+        return size;
+#endif
+    }
+
     const uint32_t bank_base_address = 0;
-    const uint32_t aligned_page_size = 0;
+    const uint32_t page_size = 0;
+    // Computed once, so that page addressing costs the same as with an aligned page size.
+    const uint32_t bank_page_stride = 0;
+
+    // get_noc_addr / get_shard_noc_addr without the note, for the library's transfer paths (see get_noc_addr).
+    FORCE_INLINE
+    std::uint64_t transfer_noc_addr(const uint32_t page_id, const uint32_t offset, uint8_t noc) const {
+        return get_noc_addr(get_bank_and_offset(page_id), offset, noc);
+    }
+
+    FORCE_INLINE
+    std::uint64_t transfer_shard_noc_addr(const uint32_t shard_id, const uint32_t offset, uint8_t noc) const {
+        const auto bank_shard = shard_to_bank(shard_id);
+        PageMapping page_mapping{
+            .bank_id = bank_shard.bank_id,
+            .bank_page_offset = bank_shard.shard_in_bank * dspec().shard_volume(),
+        };
+        return get_noc_addr(page_mapping, offset, noc);
+    }
     // NOC APIs
     FORCE_INLINE
     std::uint64_t get_noc_addr(
@@ -306,8 +428,8 @@ private:
         auto bank_x = get_bank_x(packed_xy_coords[page_mapping.bank_id]);
         auto bank_y = get_bank_y(packed_xy_coords[page_mapping.bank_id]);
         auto bank_start = DSpec::is_dram ? tensor_accessor::get_dram_bank_base_offset(bank_x, noc)
-                                         : NOC_XY_ADDR(DYNAMIC_NOC_X(noc, bank_x), DYNAMIC_NOC_Y(noc, bank_y), 0);
-        return bank_start + bank_base_address + (page_mapping.bank_page_offset * aligned_page_size) + offset;
+                                         : noc_address_backend::worker_address(bank_x, bank_y, 0, noc);
+        return bank_start + bank_base_address + (page_mapping.bank_page_offset * bank_page_stride) + offset;
     }
 
     struct BankShard {
@@ -363,6 +485,19 @@ private:
         return {bank_shard.bank_id, bank_page_offset};
     }
 
+    // Innermost dim the shard spans more than one page of (the last dim if none); runs walk this dim.
+    FORCE_INLINE
+    int contiguous_page_dim() const {
+        const int rank = static_cast<int>(dspec().rank());
+        ASSERT(rank > 0);
+        for (int i = rank - 1; i >= 0; --i) {
+            if (dspec().shard_shape()[i] > 1) {
+                return i;
+            }
+        }
+        return rank - 1;
+    }
+
     FORCE_INLINE
     uint16_t get_bank_x(uint16_t packed_xy_coord) const { return (packed_xy_coord >> 8) & 0xFF; }
 
@@ -372,8 +507,8 @@ private:
 public:
     friend class tensor_accessor::ShardPagesAddressIterator<TensorAccessor>;
     friend class tensor_accessor::StridedShardPagesIterator<TensorAccessor>;
-    friend class tensor_accessor::PagesAddressIteratorSharded<TensorAccessor>;
     friend class tensor_accessor::PagesAddressIteratorInterleaved<TensorAccessor>;
+    friend struct tensor_accessor::detail::TransferAccess;
 };
 
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
@@ -383,7 +518,8 @@ template <
     typename TensorShapeWrapper,
     typename ShardShapeWrapper,
     typename BankCoordsWrapper,
-    bool IsDram>
+    bool IsDram,
+    uint32_t BindingId>
 struct TensorAccessor<tensor_accessor::DistributionSpec<
     RankCT,
     NumBanksCT,
@@ -391,7 +527,9 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     ShardShapeWrapper,
     BankCoordsWrapper,
     /* IsInterleaved */ true,
-    IsDram>> : public InterleavedAddrGen<IsDram> {
+    IsDram,
+    /* IsShardContiguous */ false,
+    BindingId>> : public InterleavedAddrGen<IsDram> {
     using DSpec = tensor_accessor::DistributionSpec<
         RankCT,
         NumBanksCT,
@@ -399,13 +537,21 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
         ShardShapeWrapper,
         BankCoordsWrapper,
         /* IsInterleaved */ true,
-        IsDram>;
+        IsDram,
+        /* IsShardContiguous */ false,
+        BindingId>;
+
+    // Read the page size from `args`, not from a default-constructed TensorAccessorArgs: `args` may have been given its
+    // common runtime arg offset at runtime, which a default-constructed one doesn't know.
+    template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
+    TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, const uint32_t bank_base_address_in) :
+        TensorAccessor(args, bank_base_address_in, args.get_aligned_page_size()) {}
 
     template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
     TensorAccessor(
-        const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args,
+        const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& /*args*/,
         const uint32_t bank_base_address_in,
-        const uint32_t page_size_in = TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>{}.get_aligned_page_size()) :
+        const uint32_t page_size_in) :
         InterleavedAddrGen<IsDram>(
             {.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
         aligned_page_size(page_size_in) {}
@@ -433,6 +579,36 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
 
     FORCE_INLINE
     const uint32_t get_aligned_page_size() const { return aligned_page_size; }
+
+    // Op-to-op R/W inference: the public address getters hand the kernel a raw address, which it can then use with any
+    // NoC call (noc_async_read/write, a UnicastEndpoint, ...) or none, so the access can't be attributed later. Each
+    // notes the tensor as both read and written (api/dataflow/buf_rw_note.h). The library's own transfer paths use the
+    // un-noted transfer_* members instead (private; reached through internal/tensor/transfer_noc_addr.h), since each
+    // path notes its exact access itself. These hide InterleavedAddrGen's get_noc_addr, which raw kernels also use
+    // directly.
+    FORCE_INLINE
+    std::uint64_t get_noc_addr(const uint32_t id, const uint32_t offset = 0, uint8_t noc = noc_index) const {
+        tt_buf_rw::note_read_write<BindingId>();
+        return transfer_noc_addr(id, offset, noc);
+    }
+
+    // Contiguity APIs
+    // Pages round-robin across banks, so within a bank every num_banks'th page id is contiguous.
+    FORCE_INLINE
+    uint32_t contiguous_page_stride() const { return IsDram ? NUM_DRAM_BANKS : NUM_L1_BANKS; }
+
+    // As for the sharded accessor, but end_page_id is required and is the only run bound.
+    // Bank pages sit InterleavedAddrGen::aligned_page_size apart; if the ctor's page size is not
+    // aligned, they are not get_aligned_page_size() apart, so every run is 1 page.
+    FORCE_INLINE
+    uint32_t num_contiguous_pages(uint32_t page_id, uint32_t end_page_id) const {
+        ASSERT(page_id < end_page_id);
+        if (aligned_page_size != InterleavedAddrGen<IsDram>::aligned_page_size) {
+            return 1;
+        }
+        const uint32_t stride = contiguous_page_stride();
+        return (end_page_id - page_id - 1) / stride + 1;
+    }
 
     // Locality APIs
     FORCE_INLINE
@@ -466,11 +642,6 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
             "TensorAccessor::is_local_shard is not supported by the interleaved tensor accessor");
         return false;
     }
-
-    // Returns the bank-relative base address (offset) used by this accessor.
-    // (For L1-sharded tensors, this is the local L1 base address of the shard region.)
-    FORCE_INLINE
-    constexpr uint32_t get_bank_base_address() const { return this->bank_base_address; }
 
     // Returns a proxy for shard pages iterator
     tensor_accessor::ShardPages<TensorAccessor> shard_pages(
@@ -510,6 +681,14 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
 
 private:
     const uint32_t aligned_page_size = 0;
+
+    // get_noc_addr without the note, for the library's transfer paths (see get_noc_addr).
+    FORCE_INLINE
+    std::uint64_t transfer_noc_addr(const uint32_t id, const uint32_t offset, uint8_t noc) const {
+        return InterleavedAddrGen<IsDram>::get_noc_addr(id, offset, noc);
+    }
+
+    friend struct tensor_accessor::detail::TransferAccess;
 };
 #endif
 
@@ -564,7 +743,20 @@ TensorAccessor(tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>
         /* IsInterleaved */ !TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::is_sharded,
         /* IsDram */ TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::is_dram,
         /* IsShardContiguous */
-        TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::is_shard_contiguous>>;
+        TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::is_shard_contiguous,
+        /* BindingId (op-to-op R/W inference): the token's ADDR_CRTA_OFFSET -- the byte offset of this
+           binding's base-address word in the CRTA -- identifies the binding, threaded into the type so it
+           survives to the NoC call site (see api/dataflow/buf_rw_note.h). The host resolves it straight to
+           the bound buffer: the runtime wrote that buffer's address into this very CRTA word at enqueue. */
+        ADDR_CRTA_OFFSET>>;
+
+TensorAccessor(const tensor_accessor::NullTensorBindingToken&) -> TensorAccessor<tensor_accessor::NullDSpec>;
+
+// Lets the static_assert in the matching ctor fire: without a guide, deduction fails first with an
+// opaque "no matching function" error. NullDSpec is arbitrary; the ctor never compiles.
+template <uint32_t CTA_OFFSET, uint32_t ADDR_RTA_OFFSET>
+TensorAccessor(tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET>)
+    -> TensorAccessor<tensor_accessor::NullDSpec>;
 
 template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
 TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, size_t, uint32_t)
@@ -637,6 +829,31 @@ auto make_tensor_accessor_tuple(const std::tuple<Args...>& args, uint32_t addres
 }
 
 /**
+ * @brief Map a tensor sequence (tuple of TensorBindingToken) to a tuple of TensorAccessor.
+ *
+ * A tuple of TensorBindingTokens is obtained from a TensorBindingSequence: host codegen emits
+ * `tensor::<sequence_name>` as `std::tuple` of the named binding tokens. This helper
+ * maps that sequence into a std::tuple of TensorAccessors, one per token, in the same order.
+ *
+ * Usage (typed tuple — compile-time index):
+ *   auto accessor_tuple = make_tensor_accessors(tensor::inputs);
+ *   noc.async_read(std::get<0>(accessor_tuple), ...);
+ *
+ * Usage (type-erased array — runtime index):
+ *   auto accessor_tuple = make_tensor_accessors(tensor::inputs);
+ *   auto accessor_array = make_abstract_tensor_accessor_wrappers(accessor_tuple);
+ *   noc.async_read(accessor_array[i], ...);
+ *
+ * @param tokens constexpr tuple of TensorBindingTokens from a TensorBindingSequence
+ *               (tensor::<sequence_name>).
+ * @return std::tuple<TensorAccessor<...>, ...>, one per token, in sequence order.
+ */
+template <typename... Tokens>
+auto make_tensor_accessors(const std::tuple<Tokens...>& tokens) {
+    return std::apply([](const auto&... toks) { return std::make_tuple(TensorAccessor(toks)...); }, tokens);
+}
+
+/**
  * @brief AbstractTensorAccessorWrapper provides a unified interface over templated tensor accessors.
  *
  * The wrapper allows to use and iterate over different kinds of tensor accessors in a unified way.
@@ -650,17 +867,40 @@ public:
         accessor_ptr(&accessor),
         get_noc_addr_fn([](const void* accessor, uint32_t page_idx, uint32_t offset, uint8_t noc) {
             return static_cast<const Accessor*>(accessor)->get_noc_addr(page_idx, offset, noc);
-        }) {}
+        }),
+        generated_noc_addr_fn(
+            [](const void* accessor, bool write, bool may_push, uint32_t page_idx, uint32_t offset, uint8_t noc) {
+                using tensor_accessor::detail::generated_noc_addr;
+                using tensor_accessor::detail::TransferDir;
+                const auto& a = *static_cast<const Accessor*>(accessor);
+                if (write) {
+                    return may_push ? generated_noc_addr<TransferDir::Write, true>(a, page_idx, offset, noc)
+                                    : generated_noc_addr<TransferDir::Write>(a, page_idx, offset, noc);
+                }
+                return may_push ? generated_noc_addr<TransferDir::Read, true>(a, page_idx, offset, noc)
+                                : generated_noc_addr<TransferDir::Read>(a, page_idx, offset, noc);
+            }) {
+        // Op-to-op R/W inference: past this point the accessor's type is erased, so a NoC transfer through the wrapper
+        // can't name its tensor, and the wrapper can't tell which the kernel will do.
+        tt_buf_rw::note_read_write<tt_buf_rw::binding_of<Accessor>>();
+    }
 
     uint64_t get_noc_addr(uint32_t page_idx, uint32_t offset = 0, uint8_t noc = noc_index) const {
         return get_noc_addr_fn(accessor_ptr, page_idx, offset, noc);
     }
 
 private:
+    // The NoC traits' generated address for the wrapped accessor (tensor_accessor::detail::generated_noc_addr).
+    template <tensor_accessor::detail::TransferDir Dir, bool MayPush>
+    friend uint64_t tensor_accessor::detail::generated_noc_addr(
+        const AbstractTensorAccessorWrapper& wrapper, uint32_t page_id, uint32_t offset, uint8_t noc);
+
     using GetNocAddrFn = uint64_t (*)(const void*, uint32_t, uint32_t, uint8_t);
+    using GeneratedNocAddrFn = uint64_t (*)(const void*, bool, bool, uint32_t, uint32_t, uint8_t);
 
     const void* accessor_ptr = nullptr;
     GetNocAddrFn get_noc_addr_fn = nullptr;
+    GeneratedNocAddrFn generated_noc_addr_fn = nullptr;
 };
 
 namespace tensor_accessor::detail {
@@ -674,6 +914,9 @@ auto make_abstract_tensor_accessor_wrappers(
 
 // Wraps a tuple of templated tensor accessors into an array of AbstractTensorAccessorWrapper,
 // allowing for easy iteration and runtime dispatch.
+//
+// CAUTION: each wrapper stores a pointer into `accessors`. The tuple must outlive the returned
+// array; do not pass a temporary from make_tensor_accessors(...) straight through.
 template <typename... Accessors>
 auto make_abstract_tensor_accessor_wrappers(const std::tuple<Accessors...>& accessors) {
     return tensor_accessor::detail::make_abstract_tensor_accessor_wrappers(
@@ -691,6 +934,26 @@ struct PageView {
     }
 };
 
+template <typename T>
+struct noc_traits_t;
+template <typename Accessor>
+struct ShardView;
+
+namespace tensor_accessor::detail {
+// ShardView<Accessor>::ResolvedShard (see there). Only ShardView makes one and only the NoC traits read it.
+template <typename Accessor>
+class ShardEndpoint {
+    friend struct ShardView<Accessor>;
+    friend struct ::noc_traits_t<ShardEndpoint>;
+    ShardEndpoint(uint64_t noc_addr, uint8_t noc) : noc_addr_(noc_addr), noc_(noc) {}
+    uint64_t noc_addr_;
+    uint8_t noc_;
+};
+}  // namespace tensor_accessor::detail
+
+// Addresses a sharded tensor by shard: `{.shard_id, .offset_bytes}` names a byte range inside shard shard_id, which may
+// be part of a page or span pages (a shard is contiguous on its core). For kernels built around shard ownership
+// (gathering from or scattering to the shards' cores); kernels that work in pages address the tensor by page id.
 template <typename Accessor>
 struct ShardView {
     const Accessor& accessor;
@@ -700,5 +963,23 @@ struct ShardView {
     uint64_t get_noc_addr(uint32_t shard_id, uint32_t offset, uint8_t noc) const {
         return accessor.get_shard_noc_addr(shard_id, offset, noc);
     }
+
+    // The shard's resolved NoC address, looked up once. Transfers take `{.offset_bytes}` into the shard.
+    // A kernel that moves many pieces of one shard pays the shard lookup once per shard instead of once per transfer.
+    // Valid only on the NoC it was looked up for.
+    using ResolvedShard = tensor_accessor::detail::ShardEndpoint<Accessor>;
+    // The lookup is in software: it runs once per shard, so there is nothing for the address generator to walk.
+    ResolvedShard shard(uint32_t shard_id, uint8_t noc) const {
+        return ResolvedShard(tensor_accessor::detail::TransferAccess::shard(accessor, shard_id, 0, noc), noc);
+    }
+};
+
+// Addresses the tensor by allocator bank: `{.bank_id, .offset_bytes}` names offset_bytes into the tensor's region of
+// bank bank_id (an L1 bank's worker core, or a DRAM bank; the tensor's memory type picks which). Use it where the
+// kernel already works in banks (e.g. a host-computed bank id per transfer) rather than pages or shards.
+template <typename Accessor>
+struct BankView {
+    const Accessor& accessor;
+    explicit BankView(const Accessor& acc) : accessor(acc) {}
 };
 // NOLINTEND(misc-unused-parameters)

@@ -3,6 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 ///
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/endpoints.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "cpp/ttnn/operations/data_movement/common/kernels/common.hpp"
@@ -21,6 +26,7 @@
 using tt::data_movement::common::tt_memmove;
 
 inline void read_from_local(
+    const Noc& noc,
     uint32_t src_addr_l,
     uint32_t src_addr_s,
     uint32_t src_addr_m,
@@ -32,27 +38,42 @@ inline void read_from_local(
     uint32_t cb_id_in_m,  // compute cb for m
     uint32_t onetile,
     uint32_t input_num_tiles) {
+    CircularBuffer cb_in_l(cb_id_in_l);
+    CircularBuffer cb_in_s(cb_id_in_s);
+    CircularBuffer cb_in_m(cb_id_in_m);
     // read l, s, m data from own device and push it to compute cbs
-    cb_reserve_back(cb_id_in_l, input_num_tiles);
-    uint32_t l1_write_addr = get_write_ptr(cb_id_in_l);
-    uint64_t read_addr = get_noc_addr(core_noc_x, core_noc_y, src_addr_l);
-    noc_async_read(read_addr, l1_write_addr, input_num_tiles * page_bytes);
-    cb_push_back(cb_id_in_l, input_num_tiles);
+    cb_in_l.reserve_back(input_num_tiles);
+    uint32_t l1_write_addr = cb_in_l.get_write_ptr();
+    noc.async_read(
+        UnicastEndpoint{},
+        CoreLocalMem<uint32_t>(l1_write_addr),
+        input_num_tiles * page_bytes,
+        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = src_addr_l},
+        {});
+    cb_in_l.push_back(input_num_tiles);
 
     // for tensor s
-    cb_reserve_back(cb_id_in_s, onetile);
-    l1_write_addr = get_write_ptr(cb_id_in_s);
-    read_addr = get_noc_addr(core_noc_x, core_noc_y, src_addr_s);
-    noc_async_read(read_addr, l1_write_addr, onetile * page_bytes);
-    cb_push_back(cb_id_in_s, onetile);
+    cb_in_s.reserve_back(onetile);
+    l1_write_addr = cb_in_s.get_write_ptr();
+    noc.async_read(
+        UnicastEndpoint{},
+        CoreLocalMem<uint32_t>(l1_write_addr),
+        onetile * page_bytes,
+        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = src_addr_s},
+        {});
+    cb_in_s.push_back(onetile);
 
     // for tensor m
-    cb_reserve_back(cb_id_in_m, onetile);
-    l1_write_addr = get_write_ptr(cb_id_in_m);
-    read_addr = get_noc_addr(core_noc_x, core_noc_y, src_addr_m);
-    noc_async_read(read_addr, l1_write_addr, onetile * page_bytes);
-    noc_async_read_barrier();
-    cb_push_back(cb_id_in_m, onetile);
+    cb_in_m.reserve_back(onetile);
+    l1_write_addr = cb_in_m.get_write_ptr();
+    noc.async_read(
+        UnicastEndpoint{},
+        CoreLocalMem<uint32_t>(l1_write_addr),
+        onetile * page_bytes,
+        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = src_addr_m},
+        {});
+    noc.async_read_barrier();
+    cb_in_m.push_back(onetile);
 }
 
 void kernel_main() {
@@ -70,12 +91,21 @@ void kernel_main() {
     constexpr uint32_t page_size_bytes = get_compile_time_arg_val(11);
     constexpr uint32_t packet_size_bytes = get_compile_time_arg_val(12);
 
+    // Kernel-level circular buffers (reused across both device-1 and device-2 receive phases).
+    CircularBuffer packet_header_cb(packet_header_cb_id);
+    CircularBuffer packet_cb(packet_cb_id);
+    CircularBuffer receiver_cb_l(receiver_cb_id_l);
+    CircularBuffer receiver_cb_s(receiver_cb_id_s);
+    CircularBuffer receiver_cb_m(receiver_cb_id_m);
+
     constexpr size_t packet_header_size_bytes = sizeof(PACKET_HEADER_TYPE);
 
     constexpr uint8_t fabric_mux_num_buffers_per_channel = get_compile_time_arg_val(fabric_ct_idx);
     constexpr size_t fabric_mux_channel_buffer_size_bytes = get_compile_time_arg_val(fabric_ct_idx + 1);
-    constexpr size_t fabric_mux_status_address = get_compile_time_arg_val(fabric_ct_idx + 2);
-    constexpr size_t fabric_mux_termination_signal_address = get_compile_time_arg_val(fabric_ct_idx + 3);
+    // The muxes sit in program-local L1: their addresses here and in the runtime args are offsets from the map
+    // address each publishes in semaphore fabric_mux_l1_base_semaphore_id.
+    constexpr uint32_t fabric_mux_l1_base_semaphore_id = get_compile_time_arg_val(fabric_ct_idx + 2);
+    constexpr size_t fabric_mux_termination_signal_offset = get_compile_time_arg_val(fabric_ct_idx + 3);
     constexpr uint32_t num_mux_clients = get_compile_time_arg_val(fabric_ct_idx + 4);
 
     size_t arg_idx = 0;
@@ -96,14 +126,14 @@ void kernel_main() {
     const bool is_termination_master = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t fabric_mux_x = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t fabric_mux_y = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_channel_base_address = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_connection_info_address = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_connection_handshake_address = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_flow_control_address = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_buffer_index_address = get_arg_val<uint32_t>(arg_idx++);
+    const size_t fabric_mux_channel_base_offset = get_arg_val<uint32_t>(arg_idx++);
+    const size_t fabric_mux_connection_info_offset = get_arg_val<uint32_t>(arg_idx++);
+    const size_t fabric_mux_connection_handshake_offset = get_arg_val<uint32_t>(arg_idx++);
+    const size_t fabric_mux_flow_control_offset = get_arg_val<uint32_t>(arg_idx++);
+    const size_t fabric_mux_buffer_index_offset = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t fabric_mux_channel_id = get_arg_val<uint32_t>(arg_idx++);
 
-    uint32_t termination_sync_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
+    uint32_t termination_sync_id = get_arg_val<uint32_t>(arg_idx++);
     uint32_t local_fabric_mux_status_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_flow_control_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_teardown_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
@@ -116,30 +146,35 @@ void kernel_main() {
 
     tt::tt_fabric::WorkerToFabricMuxSender<fabric_mux_num_buffers_per_channel>* mux_connection_handle;
     tt::tt_fabric::WorkerToFabricMuxSender<fabric_mux_num_buffers_per_channel> mux_connection;
-    mux_connection = tt::tt_fabric::build_connection_to_fabric_endpoint<fabric_mux_num_buffers_per_channel>(
+    uint32_t fabric_mux_l1_base = 0;
+    // Waits for the mux to be ready to accept connections.
+    mux_connection = tt::tt_fabric::build_connection_to_program_local_fabric_mux<fabric_mux_num_buffers_per_channel>(
         fabric_mux_x,
         fabric_mux_y,
         fabric_mux_channel_id,
         fabric_mux_num_buffers_per_channel,
         fabric_mux_channel_buffer_size_bytes,
-        fabric_mux_channel_base_address,
-        fabric_mux_connection_info_address,
-        fabric_mux_connection_handshake_address,
-        fabric_mux_flow_control_address,
-        fabric_mux_buffer_index_address,
+        fabric_mux_l1_base_semaphore_id,
+        fabric_mux_channel_base_offset,
+        fabric_mux_connection_info_offset,
+        fabric_mux_connection_handshake_offset,
+        fabric_mux_flow_control_offset,
+        fabric_mux_buffer_index_offset,
         local_flow_control_address,
         local_teardown_address,
-        local_buffer_index_address);
+        local_buffer_index_address,
+        local_fabric_mux_status_address,
+        fabric_mux_l1_base);
     mux_connection_handle = &mux_connection;
-    tt::tt_fabric::wait_for_fabric_endpoint_ready(
-        fabric_mux_x, fabric_mux_y, fabric_mux_status_address, local_fabric_mux_status_address);
 
     tt::tt_fabric::fabric_client_connect(*mux_connection_handle);
 
-    cb_reserve_back(packet_header_cb_id, 1);
-    const uint32_t sem_header_addr = get_write_ptr(packet_header_cb_id);
-    cb_push_back(packet_header_cb_id, 1);
+    packet_header_cb.reserve_back(1);
+    const uint32_t sem_header_addr = packet_header_cb.get_write_ptr();
+    packet_header_cb.push_back(1);
 
+    // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address of a GlobalSemaphore for the
+    // fabric packet header.
     const uint64_t sender_sem_noc_addr = get_noc_addr(core_noc_x, core_noc_y, sender_semaphore_addr);
 
     auto* sem_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(sem_header_addr);
@@ -150,11 +185,12 @@ void kernel_main() {
     mux_connection.wait_for_empty_write_slot();
     mux_connection.send_payload_flush_blocking_from_address((uint32_t)sem_header_ptr, packet_header_size_bytes);
 
-    cb_reserve_back(packet_cb_id, 1);
-    uint32_t packet_l1_addr = get_write_ptr(packet_cb_id);
+    packet_cb.reserve_back(1);
+    uint32_t packet_l1_addr = packet_cb.get_write_ptr();
 
     // read local data from own device and push to compute cbs
     read_from_local(
+        noc,
         src_addr_l,
         src_addr_s,
         src_addr_m,
@@ -175,48 +211,54 @@ void kernel_main() {
     tt::tt_fabric::fabric_client_disconnect(*mux_connection_handle);
 
     if (is_termination_master) {
-        auto* termination_sync_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(termination_sync_address);
-        noc_semaphore_wait(termination_sync_ptr, num_mux_clients - 1);
-        tt::tt_fabric::fabric_endpoint_terminate(fabric_mux_x, fabric_mux_y, fabric_mux_termination_signal_address);
+        Semaphore<> termination_sync(termination_sync_id);
+        termination_sync.wait(num_mux_clients - 1);
+        tt::tt_fabric::fabric_endpoint_terminate(
+            fabric_mux_x, fabric_mux_y, fabric_mux_l1_base + fabric_mux_termination_signal_offset);
     } else {
-        uint64_t dest_addr =
-            safe_get_noc_addr(termination_master_noc_x, termination_master_noc_y, termination_sync_address, 0);
-        noc_semaphore_inc(dest_addr, 1);
-        noc_async_atomic_barrier();
+        Semaphore<> termination_sync(termination_sync_id);
+        termination_sync.up(noc, termination_master_noc_x, termination_master_noc_y, 1);
+        noc.async_atomic_barrier();
     }
 
     const uint32_t aligned_page_size_bytes = align(page_size_bytes, alignment);
     uint32_t packet_idx = 0;
 
-    cb_reserve_back(receiver_cb_id_l, input_num_tiles);
-    uint32_t dest_page_base_addr = get_write_ptr(receiver_cb_id_l);
+    receiver_cb_l.reserve_back(input_num_tiles);
+    uint32_t dest_page_base_addr = receiver_cb_l.get_write_ptr();
 
-    uint64_t packet_noc_addr = get_noc_addr(core_noc_x, core_noc_y, intermediate_base_addr);
-    noc_async_read(packet_noc_addr, packet_l1_addr, new_packet_size_bytes);
+    noc.async_read(
+        UnicastEndpoint{},
+        CoreLocalMem<uint32_t>(packet_l1_addr),
+        new_packet_size_bytes,
+        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = intermediate_base_addr},
+        {});
+    // Drain the inbound read before the tt_memmove consumers below: each tt_memmove is itself a NoC
+    // op whose SOURCE is packet_l1_addr, and on the weak NoC there is no read->read landing order, so
+    // the memmove could forward stale/partial packet data. Mirrors root2_receive_reader_kernel.cpp.
+    noc.async_read_barrier();
 
     // moving l tensor
     tt_memmove<true, false, false, 0>(noc, dest_page_base_addr, packet_l1_addr, packet_size_bytes);
-    cb_push_back(receiver_cb_id_l, input_num_tiles);
+    receiver_cb_l.push_back(input_num_tiles);
     //  now s and m
-    cb_reserve_back(receiver_cb_id_s, 1);
-    cb_reserve_back(receiver_cb_id_m, 1);
+    receiver_cb_s.reserve_back(1);
+    receiver_cb_m.reserve_back(1);
 
-    uint32_t dest_page_base_addr_s = get_write_ptr(receiver_cb_id_s);
+    uint32_t dest_page_base_addr_s = receiver_cb_s.get_write_ptr();
     tt_memmove<true, false, false, 0>(
         noc, dest_page_base_addr_s, packet_l1_addr + packet_size_bytes, aligned_page_size_bytes);
-    cb_push_back(receiver_cb_id_s, 1);
+    receiver_cb_s.push_back(1);
 
-    uint32_t dest_page_base_addr_m = get_write_ptr(receiver_cb_id_m);
+    uint32_t dest_page_base_addr_m = receiver_cb_m.get_write_ptr();
     tt_memmove<true, false, false, 0>(
         noc,
         dest_page_base_addr_m,
         packet_l1_addr + packet_size_bytes + aligned_page_size_bytes,
         aligned_page_size_bytes);
-    cb_push_back(receiver_cb_id_m, 1);
+    receiver_cb_m.push_back(1);
 
-    cb_push_back(packet_cb_id, 1);
-
-    noc_async_read_barrier();
+    packet_cb.push_back(1);
 
     // now the similar behaviour when device 2 is sending data to device 1
     // will be waiting on another semaphore, and fabric is for the other 2 muxes
@@ -224,14 +266,14 @@ void kernel_main() {
     const bool is_termination_master2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
     const uint8_t fabric_mux_x2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
     const uint8_t fabric_mux_y2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
-    const size_t fabric_mux_channel_base_address2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
-    const size_t fabric_mux_connection_info_address2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
-    const size_t fabric_mux_connection_handshake_address2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
-    const size_t fabric_mux_flow_control_address2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
-    const size_t fabric_mux_buffer_index_address2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
+    const size_t fabric_mux_channel_base_offset2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
+    const size_t fabric_mux_connection_info_offset2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
+    const size_t fabric_mux_connection_handshake_offset2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
+    const size_t fabric_mux_flow_control_offset2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
+    const size_t fabric_mux_buffer_index_offset2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
     const uint8_t fabric_mux_channel_id2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
 
-    uint32_t termination_sync_address2 = get_semaphore(get_arg_val<uint32_t>(fabric_idx_2_ref++));
+    uint32_t termination_sync_id2 = get_arg_val<uint32_t>(fabric_idx_2_ref++);
     uint32_t local_fabric_mux_status_address2 = get_semaphore(get_arg_val<uint32_t>(fabric_idx_2_ref++));
     uint32_t local_flow_control_address2 = get_semaphore(get_arg_val<uint32_t>(fabric_idx_2_ref++));
     uint32_t local_teardown_address2 = get_semaphore(get_arg_val<uint32_t>(fabric_idx_2_ref++));
@@ -243,30 +285,34 @@ void kernel_main() {
     tt::tt_fabric::WorkerToFabricMuxSender<fabric_mux_num_buffers_per_channel>* mux_connection_handle2;
     tt::tt_fabric::WorkerToFabricMuxSender<fabric_mux_num_buffers_per_channel> mux_connection2;
 
-    mux_connection2 = tt::tt_fabric::build_connection_to_fabric_endpoint<fabric_mux_num_buffers_per_channel>(
+    uint32_t fabric_mux_l1_base2 = 0;
+    mux_connection2 = tt::tt_fabric::build_connection_to_program_local_fabric_mux<fabric_mux_num_buffers_per_channel>(
         fabric_mux_x2,
         fabric_mux_y2,
         fabric_mux_channel_id2,
         fabric_mux_num_buffers_per_channel,
         fabric_mux_channel_buffer_size_bytes,
-        fabric_mux_channel_base_address2,
-        fabric_mux_connection_info_address2,
-        fabric_mux_connection_handshake_address2,
-        fabric_mux_flow_control_address2,
-        fabric_mux_buffer_index_address2,
+        fabric_mux_l1_base_semaphore_id,
+        fabric_mux_channel_base_offset2,
+        fabric_mux_connection_info_offset2,
+        fabric_mux_connection_handshake_offset2,
+        fabric_mux_flow_control_offset2,
+        fabric_mux_buffer_index_offset2,
         local_flow_control_address2,
         local_teardown_address2,
-        local_buffer_index_address2);
+        local_buffer_index_address2,
+        local_fabric_mux_status_address,
+        fabric_mux_l1_base2);
     mux_connection_handle2 = &mux_connection2;
 
-    tt::tt_fabric::wait_for_fabric_endpoint_ready(
-        fabric_mux_x2, fabric_mux_y2, fabric_mux_status_address, local_fabric_mux_status_address);
     tt::tt_fabric::fabric_client_connect(*mux_connection_handle2);
 
-    cb_reserve_back(packet_header_cb_id, 1);
-    const uint32_t sem_header_addr_2 = get_write_ptr(packet_header_cb_id);
-    cb_push_back(packet_header_cb_id, 1);
+    packet_header_cb.reserve_back(1);
+    const uint32_t sem_header_addr_2 = packet_header_cb.get_write_ptr();
+    packet_header_cb.push_back(1);
 
+    // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address of a GlobalSemaphore for the
+    // fabric packet header.
     const uint64_t sender_sem_noc_addr_2 = get_noc_addr(core_noc_x, core_noc_y, sender_semaphore_addr2);
     auto* sem_header_ptr_2 = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(sem_header_addr_2);
     fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)sem_header_ptr_2, sender_num_hops);
@@ -283,33 +329,39 @@ void kernel_main() {
     tt::tt_fabric::fabric_client_disconnect(*mux_connection_handle2);
 
     if (is_termination_master) {
-        auto* termination_sync_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(termination_sync_address2);
-        noc_semaphore_wait(termination_sync_ptr, num_mux_clients - 1);
-        tt::tt_fabric::fabric_endpoint_terminate(fabric_mux_x2, fabric_mux_y2, fabric_mux_termination_signal_address);
+        Semaphore<> termination_sync2(termination_sync_id2);
+        termination_sync2.wait(num_mux_clients - 1);
+        tt::tt_fabric::fabric_endpoint_terminate(
+            fabric_mux_x2, fabric_mux_y2, fabric_mux_l1_base2 + fabric_mux_termination_signal_offset);
     } else {
-        uint64_t dest_addr =
-            safe_get_noc_addr(termination_master_noc_x2, termination_master_noc_y2, termination_sync_address2, 0);
-        noc_semaphore_inc(dest_addr, 1);
-        noc_async_atomic_barrier();
+        Semaphore<> termination_sync2(termination_sync_id2);
+        termination_sync2.up(noc, termination_master_noc_x2, termination_master_noc_y2, 1);
+        noc.async_atomic_barrier();
     }
 
-    cb_reserve_back(packet_cb_id, 1);
-    packet_l1_addr = get_write_ptr(packet_cb_id);
+    packet_cb.reserve_back(1);
+    packet_l1_addr = packet_cb.get_write_ptr();
 
     packet_idx = 0;
 
-    cb_reserve_back(receiver_cb_id_l, input_num_tiles);
-    dest_page_base_addr = get_write_ptr(receiver_cb_id_l);
-    packet_noc_addr = get_noc_addr(core_noc_x, core_noc_y, intermediate_base_addr);
-    noc_async_read(packet_noc_addr, packet_l1_addr, new_packet_size_bytes);
+    receiver_cb_l.reserve_back(input_num_tiles);
+    dest_page_base_addr = receiver_cb_l.get_write_ptr();
+    noc.async_read(
+        UnicastEndpoint{},
+        CoreLocalMem<uint32_t>(packet_l1_addr),
+        new_packet_size_bytes,
+        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = intermediate_base_addr},
+        {});
+    // Drain the inbound read before the tt_memmove consumers (see first occurrence above).
+    noc.async_read_barrier();
 
     tt_memmove<true, false, false, 0>(noc, dest_page_base_addr, packet_l1_addr, packet_size_bytes);
-    cb_push_back(receiver_cb_id_l, input_num_tiles);
+    receiver_cb_l.push_back(input_num_tiles);
 
-    cb_reserve_back(receiver_cb_id_s, 1);
-    cb_reserve_back(receiver_cb_id_m, 1);
-    dest_page_base_addr_s = get_write_ptr(receiver_cb_id_s);
-    dest_page_base_addr_m = get_write_ptr(receiver_cb_id_m);
+    receiver_cb_s.reserve_back(1);
+    receiver_cb_m.reserve_back(1);
+    dest_page_base_addr_s = receiver_cb_s.get_write_ptr();
+    dest_page_base_addr_m = receiver_cb_m.get_write_ptr();
 
     tt_memmove<true, false, false, 0>(
         noc, dest_page_base_addr_s, packet_l1_addr + packet_size_bytes, aligned_page_size_bytes);
@@ -318,9 +370,7 @@ void kernel_main() {
         dest_page_base_addr_m,
         packet_l1_addr + packet_size_bytes + aligned_page_size_bytes,
         aligned_page_size_bytes);
-    cb_push_back(receiver_cb_id_s, 1);
-    cb_push_back(receiver_cb_id_m, 1);
-    cb_push_back(packet_cb_id, 1);
-
-    noc_async_read_barrier();
+    receiver_cb_s.push_back(1);
+    receiver_cb_m.push_back(1);
+    packet_cb.push_back(1);
 }

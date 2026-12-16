@@ -35,10 +35,32 @@ target_sources(
         TYPE HEADERS
         BASE_DIRS api ${CMAKE_CURRENT_BINARY_DIR}/api
         FILES ${TT_METAL_PUBLIC_API}
+        FILE_SET deprecated_api
+        TYPE HEADERS
+        BASE_DIRS api
+        FILES ${TT_METAL_DEPRECATED_API}
     PRIVATE
         ${TT_METAL_SOURCES}
         ${API_GENERATED_HEADERS}
 )
+
+# The forwarding headers warn when included (an error under -Werror): verify only the api set, one header at a time.
+set_target_properties(
+    tt_metal
+    PROPERTIES
+        INTERFACE_HEADER_SETS_TO_VERIFY
+            api
+)
+
+# clang-tidy reads configuration relative to the generated translation unit,
+# not the included header. Overlay the API checks only for this verification
+# target; the parent build directory's .clang-tidy supplies the normal checks.
+configure_file(
+    "${PROJECT_SOURCE_DIR}/cmake/clang-tidy.d/metalium-api/.clang-tidy"
+    "${CMAKE_CURRENT_BINARY_DIR}/tt_metal_verify_interface_header_sets/.clang-tidy"
+    COPYONLY
+)
+
 set_source_files_properties(
     api/tt-metalium/serialized_descriptors/mesh_coordinate.fbs
     PROPERTIES
@@ -58,10 +80,15 @@ set_target_properties(
 )
 
 file(GLOB_RECURSE COMPUTE_KERNEL_API include/*)
-file(GLOB_RECURSE FABRIC_HW_INC fabric/hw/inc/*)
+file(
+    GLOB_RECURSE FABRIC_HW_INC
+    fabric/hw/inc/*.hpp
+    fabric/hw/inc/*.h
+)
 file(
     GLOB_RECURSE TT_LLK_HEADERS
     tt-llk/common/*.h
+    tt-llk/tools/include/**/*.h
     tt-llk/tt_llk_wormhole_b0/**/*.h
     tt-llk/tt_llk_blackhole/**/*.h
     tt-llk/tt_llk_quasar/**/*.h
@@ -123,8 +150,6 @@ target_include_directories(
     PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/api>"
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/api>"
-    PRIVATE
-        api/tt-metalium # FIXME: Re-home the tests and remove this
 )
 target_compile_options(tt_metal PUBLIC -Wno-int-to-pointer-cast)
 
@@ -133,6 +158,9 @@ if(TT_METAL_USE_EMULE)
     # PRIVATE: only libtt_metal.so itself needs -rdynamic (to export TLS symbols
     # for dlopen'd JIT kernels). No need to propagate to all consumers.
     target_link_options(tt_metal PRIVATE -rdynamic)
+    # tt-emule::runtime is the emulation engine's OBJECT library; link its objects into
+    # libtt_metal.so so the -rdynamic export above promotes their dlsym surface.
+    target_link_libraries(tt_metal PRIVATE tt-emule::runtime)
 endif()
 
 add_dependencies(tt_metal hw_toolchain)
@@ -141,7 +169,7 @@ set_target_properties(
     tt_metal
     PROPERTIES
         INSTALL_RPATH
-            "/opt/openmpi-v5.0.7-ulfm/lib;${PROJECT_BINARY_DIR}/lib;$ORIGIN"
+            "/opt/openmpi-v5.0.7-ulfm/lib;$ORIGIN"
         ADDITIONAL_CLEAN_FILES
             "${PROJECT_BINARY_DIR}/lib;${PROJECT_BINARY_DIR}/obj"
 )
@@ -154,7 +182,6 @@ endif()
 # scoping that external consumers must use.  Scoping may still be used if desired.
 include_directories(
     api
-    api/tt-metalium
     ${CMAKE_CURRENT_BINARY_DIR}/api
 )
 
@@ -184,6 +211,10 @@ if(TT_INSTALL)
             COMPONENT metalium-runtime
         FILE_SET
         api
+            DESTINATION COMPONENT
+            metalium-dev
+        FILE_SET
+        deprecated_api
             DESTINATION COMPONENT
             metalium-dev
     )

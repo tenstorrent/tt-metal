@@ -4,8 +4,9 @@
 
 #include "interleaved_to_sharded_op.hpp"
 #include "ttnn/device_operation.hpp"
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <ttnn/operation.hpp>
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::prim {
@@ -19,11 +20,14 @@ std::pair<bool, std::string> InterleavedToShardedDeviceOperation::validate_input
     if (input_tensor.storage_type() != StorageType::DEVICE) {
         return {false, "Operands to shard need to be on device!"};
     }
-    if (input_tensor.buffer() == nullptr) {
+    if (!input_tensor.is_allocated()) {
         return {false, "Operands to shard need to be allocated in buffers on device!"};
     }
+    if (input_tensor.padded_shape()[-1] == 0) {
+        return {false, fmt::format("Input tensor width must be greater than 0, got shape {}", input_tensor.padded_shape())};
+    }
 
-    // Reject dtype/layout combinations that would hard-fail during TensorSpec construction in compute_output_specs().
+    // Reject dtype/layout combinations that would hard-fail during tt::tt_metal::TensorSpec construction in compute_output_specs().
     // These low-precision packed formats require tiled layout.
     const bool output_dtype_requires_tile =
         output_dtype == DataType::BFLOAT8_B || output_dtype == DataType::BFLOAT4_B;
@@ -31,11 +35,14 @@ std::pair<bool, std::string> InterleavedToShardedDeviceOperation::validate_input
         return {false, "Output dtype BFLOAT8_B/BFLOAT4_B requires TILE layout, but input tensor layout is ROW_MAJOR"};
     }
 
-    // TensorSpec construction normalizes ND shard specs to equivalent 2D layouts when possible.
+    // tt::tt_metal::TensorSpec construction normalizes ND shard specs to equivalent 2D layouts when possible.
     // Use the normalized memory config for validation so that convertible ND specs are accepted.
     auto resolved_output_mem_config = output_mem_config;
     if (output_mem_config.memory_layout() == tt::tt_metal::TensorMemoryLayout::ND_SHARDED) {
-        auto output_spec = compute_output_specs(operation_attributes, tensor_args);
+        // Normalize from the input alone: with a pre-allocated output, compute_output_specs just hands
+        // back the caller's own spec, so the checks below would end up testing that tensor against itself.
+        auto output_spec =
+            compute_output_specs(operation_attributes, tensor_args_t{input_tensor, /*output_tensor=*/std::nullopt});
         if (output_spec.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::ND_SHARDED) {
             return {
                 false,
@@ -58,7 +65,7 @@ std::pair<bool, std::string> InterleavedToShardedDeviceOperation::validate_input
         if (output_tensor.storage_type() != StorageType::DEVICE) {
             return {false, "Operands to shard need to be on device!"};
         }
-        if (output_tensor.buffer() == nullptr) {
+        if (!output_tensor.is_allocated()) {
             return {false, "Operands to shard need to be allocated in buffers on device!"};
         }
         if (output_tensor.device() != input_tensor.device()) {
@@ -81,14 +88,25 @@ std::pair<bool, std::string> InterleavedToShardedDeviceOperation::validate_input
         }
     }
     if (input_tensor.layout() == Layout::ROW_MAJOR) {
-        if ((*resolved_output_mem_config.shard_spec()).shape[1] * input_tensor.element_size() %
-                tt::tt_metal::hal::get_l1_alignment() != 0) {
+        const uint32_t l1_alignment =
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
+        if ((*resolved_output_mem_config.shard_spec()).shape[1] * input_tensor.element_size() % l1_alignment != 0) {
             return {false, "Shard page size must currently have L1 aligned page size"};
         }
     }
     if (input_tensor.dtype() != output_dtype) {
         if (input_tensor.layout() != Layout::TILE) {
             return {false, "Input tensor layout must be TILE when dtype conversion is needed"};
+        }
+        if (!ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
+                input_tensor.dtype(), output_dtype)) {
+            return {
+                false,
+                fmt::format(
+                    "interleaved_to_sharded: datacopy cannot convert {} -> {} (reinterprets bits); use "
+                    "ttnn.typecast.",
+                    input_tensor.dtype(),
+                    output_dtype)};
         }
     }
     if (input_tensor.layout() == Layout::TILE) {
@@ -119,7 +137,7 @@ InterleavedToShardedDeviceOperation::spec_return_value_t InterleavedToShardedDev
     }
 
     const auto& input_tensor = tensor_args.input_tensor;
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         input_tensor.logical_shape(),
         tt::tt_metal::TensorLayout(
             operation_attributes.output_dtype,
@@ -141,14 +159,21 @@ InterleavedToShardedDeviceOperation::tensor_return_value_t InterleavedToShardedD
 ttsl::hash::hash_t InterleavedToShardedDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input_tensor;
-    return tt::tt_metal::operation::hash_operation<InterleavedToShardedDeviceOperation>(
-        operation_attributes.output_mem_config,
-        operation_attributes.output_dtype,
-        operation_attributes.keep_l1_aligned,
-        input_tensor.dtype(),
-        input_tensor.memory_config(),
-        input_tensor.layout(),
-        input_tensor.padded_shape());
+    // keep_l1_aligned is deliberately absent: the factory hardcodes it to true and never reads the
+    // attribute, so keying on it would split the cache between byte-identical programs.
+    //
+    // Key on the whole TensorSpec instead of picking out fields: once this is ported to Metal 2.0, a
+    // cache hit is rejected outright if any spec field differs, and alignment is the one the old
+    // shape pair left free. The spec still covers the shapes that used to be hashed explicitly.
+    auto hash = tt::tt_metal::operation::hash_operation<InterleavedToShardedDeviceOperation>(
+        operation_attributes.output_mem_config, operation_attributes.output_dtype, input_tensor.tensor_spec());
+
+    // The factory reads its shard spec, core ranges and CB sizes off the output, so key that too --
+    // but only when the caller supplies one, since otherwise it's derived from what's already hashed.
+    if (tensor_args.output_tensor.has_value()) {
+        hash = ttsl::hash::hash_objects(hash, tensor_args.output_tensor->tensor_spec());
+    }
+    return hash;
 }
 
 Tensor interleaved_to_sharded(

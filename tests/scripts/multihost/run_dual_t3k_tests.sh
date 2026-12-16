@@ -15,7 +15,9 @@ run_dual_t3k_unit_tests() {
   echo "LOG_METAL: Running run_dual_t3k_unit_tests"
 
   local tcp_interface="cnx1"
-  local mpirun_args="--hostfile /etc/mpirun/hostfile --mca btl_tcp_if_exclude docker0,lo"
+  # --mca btl self,tcp: the transport line tt-run uses; the shared-memory layer leaks its segments on every killed
+  # job and changes what the survivors of a dead rank see (teardown plan P11, P15)
+  local mpirun_args="--hostfile /etc/mpirun/hostfile --mca btl self,tcp --mca btl_tcp_if_exclude docker0,lo"
   local hosts
   # Extract hostnames: skip comment lines (#), empty lines; take first column (hostname) from "host slots=N" format
   # Strip trailing 'e' from hostnames (e.g. f10cs04e -> f10cs04) for canonical hostname
@@ -31,7 +33,7 @@ run_dual_t3k_unit_tests() {
   mpirun $mpirun_args -x TT_METAL_HOME=$(pwd) -x LD_LIBRARY_PATH=$(pwd)/build/lib ./build/test/tt_metal/tt_fabric/test_physical_discovery ; fail+=$?
   # Physical discovery with launcher NOT in hosts (OpenMPI #11830 - would hang without P2P workaround)
   mpirun $mpirun_args -x TT_METAL_HOME=$(pwd) -x LD_LIBRARY_PATH=$(pwd)/build/lib ./build/tools/scaleout/run_cluster_validation  --print-connectivity --send-traffic --hard-fail ; fail+=$?
-  tt-run --tcp-interface $tcp_interface --mesh-graph-descriptor "$mesh_graph" --hosts "$hosts" ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config tests/tt_metal/tt_fabric/test_infra/test_yamls/test_dual_t3k.yaml ; fail+=$?
+  tt-run --tcp-interface $tcp_interface --mesh-graph-descriptor "$mesh_graph" --hosts "$hosts" ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_sanity_common.yaml ; fail+=$?
   tt-run --tcp-interface $tcp_interface --mesh-graph-descriptor "$mesh_graph" --hosts "$hosts" ./build/test/tt_metal/multi_host_fabric_tests ; fail+=$?
   tt-run --tcp-interface $tcp_interface --mesh-graph-descriptor "$mesh_graph" --hosts "$hosts" ./build/test/tt_metal/test_mesh_socket_main --test_config tests/tt_metal/multihost/fabric_tests/mesh_socket_dual_t3k.yaml ; fail+=$?
   tt-run --tcp-interface $tcp_interface --mesh-graph-descriptor "$strict_mesh_graph" --hosts "$hosts" ./build/test/tt_metal/multi_host_fabric_tests ; fail+=$?

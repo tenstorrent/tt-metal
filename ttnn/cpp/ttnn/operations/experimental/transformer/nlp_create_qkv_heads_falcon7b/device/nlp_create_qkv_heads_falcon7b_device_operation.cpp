@@ -5,7 +5,7 @@
 #include "nlp_create_qkv_heads_falcon7b_device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/device_operation.hpp"
 
 namespace ttnn::experimental::prim {
@@ -16,7 +16,7 @@ void NlpCreateHeadsFalcon7BDeviceOperation::validate_on_program_cache_miss(
     const auto& input_shape = input_tensor.padded_shape();
 
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to TM need to be on device!");
-    TT_FATAL(input_tensor.buffer() != nullptr, "Operands to TM need to be allocated in buffers on device!");
+    TT_FATAL(input_tensor.is_allocated(), "Operands to TM need to be allocated in buffers on device!");
     TT_FATAL(
         input_tensor.dtype() == tt::tt_metal::DataType::FLOAT32 ||
             input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
@@ -48,9 +48,9 @@ NlpCreateHeadsFalcon7BDeviceOperation::spec_return_value_t NlpCreateHeadsFalcon7
     tt::tt_metal::TensorLayout layout(
         input_tensor.dtype(), tt::tt_metal::PageConfig(Layout::TILE), operation_attributes.output_mem_config);
     return {
-        .q = TensorSpec(Shape({input_shape[0], 71, input_shape[2], 64}), layout),
-        .k = TensorSpec(Shape({input_shape[0], 1, input_shape[2], 64}), layout),
-        .v = TensorSpec(Shape({input_shape[0], 1, input_shape[2], 64}), layout)};
+        .q = tt::tt_metal::TensorSpec(Shape({input_shape[0], 71, input_shape[2], 64}), layout),
+        .k = tt::tt_metal::TensorSpec(Shape({input_shape[0], 1, input_shape[2], 64}), layout),
+        .v = tt::tt_metal::TensorSpec(Shape({input_shape[0], 1, input_shape[2], 64}), layout)};
 }
 
 NlpCreateHeadsFalcon7BDeviceOperation::tensor_return_value_t

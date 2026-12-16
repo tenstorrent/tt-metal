@@ -5,16 +5,16 @@
 #include "ttnn/operations/experimental/quasar/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/utilities/matmul_utilities.hpp"
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include "ttnn/operations/compute_throttle_utils.hpp"
@@ -22,16 +22,17 @@
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/shared_with_host/activation_type.hpp"
 
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/kernel_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/dataflow_buffer_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/semaphore_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/tensor_parameter.hpp>
-#include <tt-metalium/experimental/metal2_host_api/node_coord.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/workload/specification/dataflow_buffer_spec.hpp>
+#include <tt-metalium/workload/specification/semaphore_spec.hpp>
+#include <tt-metalium/workload/specification/tensor_parameter.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt;
-using namespace tt::tt_metal::experimental;
+using namespace tt::tt_metal;
 
 using ttnn::operations::unary::UnaryOpType;
 using ttnn::operations::unary::UnaryWithParam;
@@ -51,7 +52,7 @@ namespace reuse_mcast_1d_optimized_helpers {
 uint32_t get_preferred_noc(
     const ttnn::CoreCoord src,
     const ttnn::CoreCoord dst,
-    const tt_metal::IDevice* device,
+    const tt_metal::distributed::MeshDevice& device,
     const bool use_dedicated_noc = false) {
     /*
         NOC0: Preferred +x -> +y
@@ -61,8 +62,8 @@ uint32_t get_preferred_noc(
     uint32_t src_x = src.x, src_y = src.y;
     uint32_t dst_x = dst.x, dst_y = dst.y;
 
-    uint32_t MAX_X = device->grid_size().x;
-    uint32_t MAX_Y = device->grid_size().y;
+    uint32_t MAX_X = device.grid_size().x;
+    uint32_t MAX_Y = device.grid_size().y;
 
     // Get the wrapped distances
     uint32_t dist_right = src_x <= dst_x ? dst_x - src_x : MAX_X - src_x + dst_x;
@@ -85,9 +86,9 @@ uint32_t get_preferred_noc(
 
 MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_program_and_create_override_variables(
     tt_metal::Program& program,
-    const tt::tt_metal::Tensor& a,
-    tt_metal::IDevice* device,
-    MathFidelity math_fidelity,
+    const ttnn::Tensor& a,
+    const tt_metal::distributed::MeshDevice& device,
+    tt::tt_metal::MathFidelity math_fidelity,
     bool fp32_dest_acc_en,
     bool math_approx_mode,
     bool packer_l1_acc,
@@ -142,9 +143,8 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
     // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    tt::DataFormat interm0_data_format = operations::experimental::quasar::matmul::utilities::get_interm_data_format(
+        packer_l1_acc_en, fp32_dest_acc_en, output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
@@ -152,7 +152,10 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
-    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h);
+    // A sharded output can share its region with the partials only when the core computes a single output
+    // block: spill and reload advance the region's pointers by one block, which only wraps back to the start
+    // when the region holds exactly one block (#58046).
+    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h || per_core_N != out_block_w);
 
     uint32_t in0_block_h = out_block_h;
     uint32_t in1_block_w = out_block_w;
@@ -166,17 +169,16 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     if (B * num_blocks > 1) {
         in0_CB_tiles *= operations::experimental::quasar::matmul::utilities::MCAST_INPUT_BUFFERING_DEPTH;
     }
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on
-    // Blackhole's 64B alignment) are padded to it in DRAM. The interleaved reader copies tiles at
-    // the padded stride, so the in0/in1/bias CBs must hold pages at the aligned stride and the
-    // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
-    // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
-    // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
-    uint32_t in0_aligned_tile_size =
-        in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
-    uint32_t in1_aligned_tile_size =
-        in1_is_sharded ? in1_single_tile_size : tt::align(in1_single_tile_size, dram_alignment);
+    // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
+    // tensor-backed sharded operands keep their natural stride.
+    const uint32_t in0_aligned_tile_size =
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
+    const uint32_t in1_aligned_tile_size =
+        in1_is_sharded ? in1_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in1_single_tile_size);
     uint32_t in0_CB_size = in0_CB_tiles * in0_aligned_tile_size;
 
     uint32_t in2_block_tiles = 0;
@@ -301,11 +303,11 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
         in0_mcast_noc_y.reserve(in0_mcast_sender_cores_grid.y);
         for (uint32_t core_idx_x = 0; core_idx_x < in0_mcast_sender_cores_grid.x; ++core_idx_x) {
             in0_mcast_noc_x.push_back(
-                device->worker_core_from_logical_core({start_core_x + core_idx_x, start_core_y}).x);
+                device.worker_core_from_logical_core({start_core_x + core_idx_x, start_core_y}).x);
         }
         for (uint32_t core_idx_y = 0; core_idx_y < in0_mcast_sender_cores_grid.y; ++core_idx_y) {
             in0_mcast_noc_y.push_back(
-                device->worker_core_from_logical_core({start_core_x, start_core_y + core_idx_y}).y);
+                device.worker_core_from_logical_core({start_core_x, start_core_y + core_idx_y}).y);
         }
     } else {
         in0_mcast_cores_with_work_and_in_receiver_grid = CoreRangeSet({CoreRange(start_core, start_core)});
@@ -325,8 +327,8 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
 
     CoreCoord top_left_core = in0_mcast_receiver_cores_bounding_box.start_coord;
     CoreCoord bottom_right_core = in0_mcast_receiver_cores_bounding_box.end_coord;
-    auto top_left_core_physical = device->worker_core_from_logical_core(top_left_core);
-    auto bottom_right_core_physical = device->worker_core_from_logical_core(bottom_right_core);
+    auto top_left_core_physical = device.worker_core_from_logical_core(top_left_core);
+    auto bottom_right_core_physical = device.worker_core_from_logical_core(bottom_right_core);
 
     uint32_t in0_num_subblocks = (out_block_h / out_subblock_h);
     uint32_t in0_block_num_tiles = out_subblock_h * in0_block_w * in0_num_subblocks;
@@ -532,9 +534,9 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     }
 
     ttnn::operations::compute_throttle_utils::add_stagger_defines_if_needed(
-        device->arch(), num_cores, mm_kernel_defines);
+        device.arch(), num_cores, mm_kernel_defines);
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
-        device->arch(), num_cores, mm_kernel_defines, throttle_level);
+        device.arch(), num_cores, mm_kernel_defines, throttle_level);
 
     if (in1_is_sharded) {
         mm_kernel_in1_sender_writer_defines["IN1_SHARDED"] = "1";
@@ -580,14 +582,14 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     */
 
     // in1 is the reader of weights/output writer, and we choose to make it use the optimized reader noc
-    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch());
-    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
+    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
+    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
 
     if (fuse_op && fused_op_signaler->is_all_gather()) {
         // Create semaphores
         fused_op_signaler->init_fused_op(
             program,
-            device,
+            &device,
             in0_mcast_sender_cores,
             in0_is_sharded ? ttnn::experimental::ccl::FusedOpSignalerMode::SINGLE
                            : ttnn::experimental::ccl::FusedOpSignalerMode::MULTI);
@@ -937,7 +939,17 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
 
     CoreCoord start_core_noc = top_left_core_physical;
     CoreCoord end_core_noc = bottom_right_core_physical;
-    if (in0_noc == tt::tt_metal::NOC::NOC_1) {
+    // A multicast rectangle must be specified with start <= end. Two arch paths:
+    //  * WH/BH (2 NOCs, torus): a NOC_1 multicast runs high->low, so swap start/end (unchanged).
+    //  * Quasar (single NOC, non-torus): ascending regardless of NOC. in0_noc defaults to NOC_1 on Quasar
+    //    too, so the WH/BH swap would degenerate the rectangle to [max..min] and hang the sender on mcast
+    //    acks. Force ascending via component-wise min/max. (#48552)
+    if (device.arch() == tt::ARCH::QUASAR) {
+        CoreCoord lo = {std::min(start_core_noc.x, end_core_noc.x), std::min(start_core_noc.y, end_core_noc.y)};
+        CoreCoord hi = {std::max(start_core_noc.x, end_core_noc.x), std::max(start_core_noc.y, end_core_noc.y)};
+        start_core_noc = lo;
+        end_core_noc = hi;
+    } else if (in0_noc == tt::tt_metal::NOC::NOC_1) {
         std::swap(start_core_noc, end_core_noc);
     }
 
@@ -1071,7 +1083,8 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
                 mm_in1_sender_writer_args.push_back(0);
             }
 
-            mm_in1_sender_writer_args.push_back(bias_tensor.has_value() ? (std::uint32_t)bias_tensor->address() : 0);
+            mm_in1_sender_writer_args.push_back(
+                bias_tensor.has_value() ? (std::uint32_t)bias_tensor->address() : 0);  // smuggled-rta-ok
             mm_in1_sender_writer_args.push_back(
                 bias_tensor.has_value() ? (std::uint32_t)per_core_N * output_idx_x : 0);  // in3_tensor_start_tile_id
             if (!output_is_sharded) {
@@ -1103,9 +1116,9 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
 
 MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_program_and_create_override_variables(
     tt_metal::Program& program,
-    const tt::tt_metal::Tensor& a,
-    tt_metal::IDevice* device,
-    MathFidelity math_fidelity,
+    const ttnn::Tensor& a,
+    const tt_metal::distributed::MeshDevice& device,
+    tt::tt_metal::MathFidelity math_fidelity,
     bool fp32_dest_acc_en,
     bool math_approx_mode,
     bool packer_l1_acc,
@@ -1151,16 +1164,13 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     bool fuse_op = false;
 
     uint32_t num_blocks = K / in0_block_w;
-    // Only enable packer l1 accumulation when there are num_blocks > 2, otherwise
-    // unnecessary overhead for reconfigs are added. Last iteration of l1 accumulation
-    // does a spill and reload, so need more than 2 blocks to use l1 acc for packer
-    // For bias, last iteration of l1 acc remains in intermediate buffer, does not spill and reload
-    bool packer_l1_acc_en = packer_l1_acc && (((bias_tensor.has_value()) && num_blocks > 1) || (num_blocks > 2));
+    // Honor packer_l1_acc whenever partials are kept between K blocks. The partials CB takes the output
+    // format without it, which rounds partial sums through a block-float output (e.g. two K blocks).
+    bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
     // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    tt::DataFormat interm0_data_format = operations::experimental::quasar::matmul::utilities::get_interm_data_format(
+        packer_l1_acc_en, fp32_dest_acc_en, output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
@@ -1168,7 +1178,10 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
-    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h);
+    // A sharded output can share its region with the partials only when the core computes a single output
+    // block: spill and reload advance the region's pointers by one block, which only wraps back to the start
+    // when the region holds exactly one block (#58046).
+    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h || per_core_N != out_block_w);
 
     uint32_t in0_block_h = out_block_h;
     uint32_t in1_block_w = out_block_w;
@@ -1191,16 +1204,14 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     } else if (in0_B * num_blocks > 1) {
         in0_CB_tiles = in0_CB_tiles * 2;  // double buffer
     }
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on
-    // Blackhole's 64B alignment) are padded to it in DRAM. The interleaved reader copies tiles at
-    // the padded stride, so the in0/in1/bias CBs must hold pages at the aligned stride and the
-    // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
-    // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
-    // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
-    uint32_t in0_aligned_tile_size =
-        in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
-    uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
+    // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
+    // tensor-backed sharded operands keep their natural stride.
+    const uint32_t in0_aligned_tile_size =
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
+    const uint32_t in1_aligned_tile_size =
+        operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(device, in1_single_tile_size);
     uint32_t in0_CB_size = in0_CB_tiles * in0_aligned_tile_size;
 
     const auto& a_shape_logical =
@@ -1295,8 +1306,8 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
 
     CoreCoord top_left_core = in1_mcast_receiver_cores_bounding_box.start_coord;
     CoreCoord bottom_right_core = in1_mcast_receiver_cores_bounding_box.end_coord;
-    auto top_left_core_physical = device->worker_core_from_logical_core(top_left_core);
-    auto bottom_right_core_physical = device->worker_core_from_logical_core(bottom_right_core);
+    auto top_left_core_physical = device.worker_core_from_logical_core(top_left_core);
+    auto bottom_right_core_physical = device.worker_core_from_logical_core(bottom_right_core);
 
     const auto& a_padded_shape =
         operations::experimental::quasar::matmul::utilities::get_matmul_tensor_padded_shape(a, transpose_a);
@@ -1480,9 +1491,9 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     }
 
     ttnn::operations::compute_throttle_utils::add_stagger_defines_if_needed(
-        device->arch(), num_cores, mm_kernel_defines);
+        device.arch(), num_cores, mm_kernel_defines);
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
-        device->arch(), num_cores, mm_kernel_defines, throttle_level);
+        device.arch(), num_cores, mm_kernel_defines, throttle_level);
 
     if (in0_is_sharded) {
         mm_kernel_in0_sender_defines["IN0_SHARDED"] = "1";
@@ -1522,8 +1533,8 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     */
 
     // in1 is the reader of weights/output writer, and we choose to make it use the optimized reader noc
-    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch());
-    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
+    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
+    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
 
     auto mm_kernel_in0_sender_id = tt_metal::CreateKernel(
         program,
@@ -1798,9 +1809,32 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     uint32_t last_block_padded_block_tiles_h_skip =
         (out_block_h / out_subblock_h - last_block_num_nonzero_subblocks_h) * (out_block_w * out_subblock_h);
 
+    // W-dim padding parameters for the last block in X (ported from tt-metal PR #48923). Without these,
+    // the receiver-writer emits full per_core_N-wide writes for the last X block even when N is not
+    // divisible by per_core_N, sending pages past the tensor's logical extent -> OOB writes past the L1
+    // allocation on the far banks (can manifest as a hang). The 2D factory already handles this.
+    uint32_t last_per_core_N = N % per_core_N == 0 ? per_core_N : N % per_core_N;
+    uint32_t last_out_block_w = last_per_core_N % out_block_w == 0 ? out_block_w : last_per_core_N % out_block_w;
+    uint32_t last_block_num_nonzero_subblocks_w = ((last_out_block_w - 1) / out_subblock_w) + 1;
+    uint32_t last_subblock_of_last_block_w =
+        last_out_block_w % out_subblock_w == 0 ? out_subblock_w : last_out_block_w % out_subblock_w;
+    uint32_t last_block_padded_subblock_tiles_addr_skip =
+        output_single_tile_size * (out_subblock_w - last_subblock_of_last_block_w);
+    uint32_t last_block_padded_block_tiles_w_skip =
+        (out_subblock_w * out_subblock_h) * (out_block_w / out_subblock_w - last_block_num_nonzero_subblocks_w);
+
     CoreCoord start_core_noc = bottom_right_core_physical;
     CoreCoord end_core_noc = top_left_core_physical;
-    if (in1_noc == tt::tt_metal::NOC::NOC_0) {
+    // A multicast rectangle must be specified with start <= end. Two arch paths (see the in0 note above):
+    //  * WH/BH: an in1 NOC_0 multicast runs high->low, so swap start/end (unchanged).
+    //  * Quasar (single NOC, non-torus): force ascending via component-wise min/max regardless of NOC,
+    //    else the reversed [max..min] rectangle hangs the sender on mcast acks. (#48552)
+    if (device.arch() == tt::ARCH::QUASAR) {
+        CoreCoord lo = {std::min(start_core_noc.x, end_core_noc.x), std::min(start_core_noc.y, end_core_noc.y)};
+        CoreCoord hi = {std::max(start_core_noc.x, end_core_noc.x), std::max(start_core_noc.y, end_core_noc.y)};
+        start_core_noc = lo;
+        end_core_noc = hi;
+    } else if (in1_noc == tt::tt_metal::NOC::NOC_0) {
         std::swap(start_core_noc, end_core_noc);
     }
 
@@ -1845,7 +1879,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
                 (std::uint32_t)0};
 
             if (bias_tensor.has_value()) {
-                mm_in1_sender_writer_args.push_back((std::uint32_t)bias_tensor->address());
+                mm_in1_sender_writer_args.push_back((std::uint32_t)bias_tensor->address());  // smuggled-rta-ok
                 mm_in1_sender_writer_args.push_back(
                     (std::uint32_t)per_core_N * output_idx_x);  // in3_tensor_start_tile_id
             } else {
@@ -1874,28 +1908,22 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
                     (output_idx_y * per_core_M * N)  // out_tensor_start_tile_id
             };
 
-            if (output_idx_y == num_blocks_y - 1) {
-                // padding args (WRITER)
+            {
+                // padding args (WRITER): H-dim tail depends on output_idx_y == num_blocks_y - 1;
+                // W-dim tail depends on output_idx_x == num_blocks_x - 1. Independent (PR #48923).
+                bool last_y = (output_idx_y == num_blocks_y - 1);
+                bool last_x = (output_idx_x == num_blocks_x - 1);
                 mm_in1_receiver_writer_args.push_back(out_block_h / out_subblock_h);
-                mm_in1_receiver_writer_args.push_back(last_block_num_nonzero_subblocks_h);
-                mm_in1_receiver_writer_args.push_back(last_subblock_of_last_block_h);
-                mm_in1_receiver_writer_args.push_back(last_block_padded_block_tiles_h_skip);
+                mm_in1_receiver_writer_args.push_back(
+                    last_y ? last_block_num_nonzero_subblocks_h : out_block_h / out_subblock_h);
+                mm_in1_receiver_writer_args.push_back(last_y ? last_subblock_of_last_block_h : out_subblock_h);
+                mm_in1_receiver_writer_args.push_back(last_y ? last_block_padded_block_tiles_h_skip : 0);
                 mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(0);
-                mm_in1_receiver_writer_args.push_back(0);
-            } else {
-                // padding args (WRITER)
-                mm_in1_receiver_writer_args.push_back(out_block_h / out_subblock_h);
-                mm_in1_receiver_writer_args.push_back(out_block_h / out_subblock_h);
-                mm_in1_receiver_writer_args.push_back(out_subblock_h);
-                mm_in1_receiver_writer_args.push_back(0);
-                mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(0);
-                mm_in1_receiver_writer_args.push_back(0);
+                mm_in1_receiver_writer_args.push_back(
+                    last_x ? last_block_num_nonzero_subblocks_w : out_block_w / out_subblock_w);
+                mm_in1_receiver_writer_args.push_back(last_x ? last_subblock_of_last_block_w : out_subblock_w);
+                mm_in1_receiver_writer_args.push_back(last_x ? last_block_padded_subblock_tiles_addr_skip : 0);
+                mm_in1_receiver_writer_args.push_back(last_x ? last_block_padded_block_tiles_w_skip : 0);
             }
             if (!output_is_sharded) {
                 if (output_idx_y == num_blocks_y - 1) {
@@ -1945,10 +1973,10 @@ enum class CORE_TYPE : uint32_t { IDLE_CORE = 0, WORKER_CORE = 1, HOP_CORE = 2 }
 
 MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0_program_and_create_override_variables(
     tt_metal::Program& program,
-    const tt::tt_metal::Tensor& a,
-    const std::vector<tt::tt_metal::Tensor>& b_tensors,
-    tt_metal::IDevice* device,
-    MathFidelity math_fidelity,
+    const ttnn::Tensor& a,
+    const std::vector<ttnn::Tensor>& b_tensors,
+    const tt_metal::distributed::MeshDevice& device,
+    tt::tt_metal::MathFidelity math_fidelity,
     bool fp32_dest_acc_en,
     bool math_approx_mode,
     bool packer_l1_acc,
@@ -1996,9 +2024,9 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     CoreRangeSet non_idle_cores = all_worker_cores.merge(hop_cores);
     CoreRangeSet all_cores = non_idle_cores;
     std::vector<CoreRange> non_idle_cores_vec;
-    auto subdevice_cores = device->worker_cores(
+    auto subdevice_cores = device.worker_cores(
         tt::tt_metal::HalProgrammableCoreType::TENSIX,
-        sub_device_id.has_value() ? *sub_device_id : device->get_sub_device_ids().at(0));
+        sub_device_id.has_value() ? *sub_device_id : device.get_sub_device_ids().at(0));
     if (restricted_cores.has_value()) {
         subdevice_cores = subdevice_cores.subtract(restricted_cores.value());
     }
@@ -2040,9 +2068,8 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     bool use_global_cb = global_cb.has_value();
 
     // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    tt::DataFormat interm0_data_format = operations::experimental::quasar::matmul::utilities::get_interm_data_format(
+        packer_l1_acc_en, fp32_dest_acc_en, output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
@@ -2095,7 +2122,8 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     /* in2 */
     uint32_t in2_single_tile_size = in0_single_tile_size;
     uint32_t in2_CB_tiles = (ring_size - 1) * in0_CB_tiles;  // All shards except local
-    uint32_t in2_CB_size = in2_CB_tiles * in2_single_tile_size;
+    // A one-core ring has no remote shards, but a circular buffer cannot be zero-sized.
+    uint32_t in2_CB_size = std::max(in2_CB_tiles, 1u) * in2_single_tile_size;
 
     /* out */
     uint32_t out_block_tiles = per_core_M * per_core_N;
@@ -2177,12 +2205,12 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             .set_page_size(sync_cb2_index, sync_cb2_size_bytes);
     tt_metal::CreateCircularBuffer(program, all_cores, sync_cb2_config);
 
-    uint32_t output_cb_index = base_cb_index + 5;  // output operands start at index 16
-    uint32_t interm0_cb_index = base_cb_index + 6;
+    const uint32_t output_cb_index_base = base_cb_index + 5;  // output operands start at index 16
+    const uint32_t interm0_cb_index_base = base_cb_index + 6;
     tt_metal::CircularBufferConfig interm0_cb_config =
-        tt_metal::CircularBufferConfig(0, {{interm0_cb_index, interm0_data_format}});
+        tt_metal::CircularBufferConfig(0, {{interm0_cb_index_base, interm0_data_format}});
     tt_metal::CircularBufferConfig output_cb_config =
-        tt_metal::CircularBufferConfig(0, {{output_cb_index, output_data_format}});
+        tt_metal::CircularBufferConfig(0, {{output_cb_index_base, output_data_format}});
     std::vector<tt::tt_metal::CBHandle> cb_outputs;
     std::vector<tt::tt_metal::CBHandle> output_cb_indices;
     std::vector<tt::tt_metal::CBHandle> interm_cb_indices;
@@ -2190,17 +2218,17 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     if ((interm0_data_format != output_data_format) || (untilize_out && (in1_num_subblocks > 1))) {
         // interm0
         std::map<uint8_t, tt::DataFormat> interm0_cb_data_format_spec{
-            {interm0_cb_index, interm0_data_format},
+            {interm0_cb_index_base, interm0_data_format},
         };
         interm0_cb_config = tt_metal::CircularBufferConfig(interm0_CB_size, interm0_cb_data_format_spec)
-                                .set_page_size(interm0_cb_index, interm0_single_tile_size)
-                                .set_tile_dims(interm0_cb_index, output_tile);
+                                .set_page_size(interm0_cb_index_base, interm0_single_tile_size)
+                                .set_tile_dims(interm0_cb_index_base, output_tile);
 
         tt_metal::CreateCircularBuffer(program, all_cores, interm0_cb_config);
 
         for (uint32_t i = 0; i < out_buffers.size(); ++i) {
             const auto& out_buffer = out_buffers[i];
-            output_cb_index += i * 2;  // 5, 7, 9...
+            const uint32_t output_cb_index = output_cb_index_base + i * 2;  // 5, 7, 9...
             TT_FATAL(
                 output_cb_index <= tt::CBIndex::c_31,
                 "Output circular buffer index {} exceeds maximum value {}",
@@ -2217,13 +2245,13 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             auto cb_output = tt_metal::CreateCircularBuffer(program, all_cores, output_cb_config);
             cb_outputs.push_back(cb_output);
             output_cb_indices.push_back(output_cb_index);
-            interm_cb_indices.push_back(interm0_cb_index);
+            interm_cb_indices.push_back(interm0_cb_index_base);
         }
     } else {
         for (uint32_t i = 0; i < out_buffers.size(); ++i) {
             const auto& out_buffer = out_buffers[i];
-            output_cb_index += i * 2;   // 5, 7, 9...
-            interm0_cb_index += i * 2;  // 6, 8, 10...
+            const uint32_t output_cb_index = output_cb_index_base + i * 2;    // 5, 7, 9...
+            const uint32_t interm0_cb_index = interm0_cb_index_base + i * 2;  // 6, 8, 10...
             TT_FATAL(
                 output_cb_index <= tt::CBIndex::c_31,
                 "Output circular buffer index {} exceeds maximum value {}",
@@ -2349,13 +2377,13 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
         mm_kernel_defines["FP32_DEST_ACC_EN"] = "1";
     }
     ttnn::operations::compute_throttle_utils::add_stagger_defines_if_needed(
-        device->arch(), num_cores, mm_kernel_defines);
+        device.arch(), num_cores, mm_kernel_defines);
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
-        device->arch(), num_cores, mm_kernel_defines, throttle_level);
+        device.arch(), num_cores, mm_kernel_defines, throttle_level);
 
     // in1 is the reader of weights/output writer, and we choose to make it use the optimized reader noc
-    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch());
-    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
+    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
+    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
 
     bool use_dedicated_noc = true;
     tt_metal::NOC_MODE noc_mode =
@@ -2364,7 +2392,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     // Init the signaler
     if (fused_op_signaler.has_value()) {
         ttnn::experimental::ccl::MatmulFusedOpSignaler& signaler = fused_op_signaler.value();
-        signaler.init_llama_rs_cores_mm(all_cores, program, device, 0);
+        signaler.init_llama_rs_cores_mm(all_cores, program, &device, 0);
     }
     /* Create the kernels */
     auto mm_kernel_in0_id = tt_metal::CreateKernel(
@@ -2396,6 +2424,14 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
                 {"cb_sync2", sync_cb2_index},
                 {"cb_remote", remote_cb_index}}});
 
+    std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
+        NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+    if (fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32) {
+        for (const auto interm_cb_index : interm_cb_indices) {
+            unpack_to_dest_mode[interm_cb_index] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        }
+    }
+
     auto mm_kernel = tt_metal::CreateKernel(
         program,
         "ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/kernels/compute/"
@@ -2405,6 +2441,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             .math_fidelity = math_fidelity,
             .fp32_dest_acc_en = fp32_dest_acc_en,
             .dst_full_sync_en = dst_full_sync_en,
+            .unpack_to_dest_mode = unpack_to_dest_mode,
             .math_approx_mode = math_approx_mode,
             .compile_args = compute_kernel_args,
             .defines = mm_kernel_defines,
@@ -2435,7 +2472,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             mm_kernel_in1_sender_writer_args.push_back((std::uint32_t)core_type);
             if (fused_op_signaler.has_value()) {
                 ttnn::experimental::ccl::MatmulFusedOpSignaler& signaler = fused_op_signaler.value();
-                signaler.push_llama_rs_rt_args_for_mm(mm_kernel_in1_sender_writer_args, core, in1_noc, device);
+                signaler.push_llama_rs_rt_args_for_mm(mm_kernel_in1_sender_writer_args, core, in1_noc, &device);
             }
 
             tt_metal::SetRuntimeArgs(program, mm_kernel_in1_sender_writer_id, core, mm_kernel_in1_sender_writer_args);
@@ -2454,11 +2491,11 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     // On Blackhole: dynamically derived from optimal DRAM bank API; banks split at x <= 6.
     std::map<uint32_t, uint32_t> worker_y_to_dram_bank_first_col;
     std::map<uint32_t, uint32_t> worker_y_to_dram_bank_second_col;
-    uint32_t first_col_max_x = device->arch() == tt::ARCH::WORMHOLE_B0 ? 3 : 7;
+    uint32_t first_col_max_x = device.arch() == tt::ARCH::WORMHOLE_B0 ? 3 : 7;
     uint32_t num_receiver_cores_per_dram = 2;  // default to 2 for wormhole b0 and blackhole
     if (in1_is_dram_sharded) {
         num_receiver_cores_per_dram = ring_size / in1_tensor.shard_spec()->grid.num_cores();
-        if (device->arch() == tt::ARCH::WORMHOLE_B0) {
+        if (device.arch() == tt::ARCH::WORMHOLE_B0) {
             worker_y_to_dram_bank_first_col[0] = 1;
             worker_y_to_dram_bank_first_col[4] = 2;
             worker_y_to_dram_bank_first_col[5] = 3;
@@ -2474,7 +2511,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             worker_y_to_dram_bank_second_col[9] = 5;
         } else {
             // Dynamically derive mapping from optimal DRAM bank API
-            auto optimal_dram_workers = device->get_optimal_dram_bank_to_logical_worker_assignment(in1_noc);
+            auto optimal_dram_workers = device.get_optimal_dram_bank_to_logical_worker_assignment(in1_noc);
             uint32_t num_banks = optimal_dram_workers.size();
             uint32_t banks_in_first_col = num_banks / 2;
 
@@ -2514,7 +2551,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             };
 
             // Build complete maps for all possible y-coordinates (0 to max worker y)
-            auto compute_grid = device->compute_with_storage_grid_size();
+            auto compute_grid = device.compute_with_storage_grid_size();
             for (uint32_t y = 0; y < compute_grid.y; ++y) {
                 if (!first_col_anchors.empty()) {
                     worker_y_to_dram_bank_first_col[y] = find_nearest_bank(y, first_col_anchors);
@@ -2531,7 +2568,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     for (uint32_t i = 0; i < num_cores; ++i) {
         bool send_to_hop_core = i == 0 && use_hop_cores;
         const auto& core = worker_cores_vec[i];
-        const auto& core_noc = device->worker_core_from_logical_core(core);
+        const auto& core_noc = device.worker_core_from_logical_core(core);
 
         /* in0 */
         auto core_type = CORE_TYPE::WORKER_CORE;  // worker core
@@ -2542,7 +2579,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             uint32_t next_i = i == 0 ? num_cores - 1 : i - 1;
             next_core = worker_cores_vec[next_i % num_cores];
         }
-        const auto& next_core_noc = device->worker_core_from_logical_core(next_core);
+        const auto& next_core_noc = device.worker_core_from_logical_core(next_core);
         uint32_t noc = get_preferred_noc(core_noc, next_core_noc, device, use_dedicated_noc);
 
         std::vector<uint32_t> mm_in0_args = {
@@ -2568,31 +2605,19 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             // Look up bank_id based on core.y and which column group core.x belongs to
             if (core.x <= first_col_max_x) {
                 auto it = worker_y_to_dram_bank_first_col.find(core.y);
-                if (it == worker_y_to_dram_bank_first_col.end()) {
-                    log_info(
-                        tt::LogOp,
-                        "ERROR: Worker core ({}, {}) y={} NOT FOUND in first-col map! Available y values:",
-                        core.x,
-                        core.y,
-                        core.y);
-                    for (const auto& [y, bank] : worker_y_to_dram_bank_first_col) {
-                        log_info(tt::LogOp, "  y={}", y);
-                    }
-                }
+                TT_FATAL(
+                    it != worker_y_to_dram_bank_first_col.end(),
+                    "Worker core ({}, {}) NOT FOUND in first-col map",
+                    core.x,
+                    core.y);
                 bank_id = it->second;
             } else {
                 auto it = worker_y_to_dram_bank_second_col.find(core.y);
-                if (it == worker_y_to_dram_bank_second_col.end()) {
-                    log_info(
-                        tt::LogOp,
-                        "ERROR: Worker core ({}, {}) y={} NOT FOUND in second-col map! Available y values:",
-                        core.x,
-                        core.y,
-                        core.y);
-                    for (const auto& [y, bank] : worker_y_to_dram_bank_second_col) {
-                        log_info(tt::LogOp, "  y={}", y);
-                    }
-                }
+                TT_FATAL(
+                    it != worker_y_to_dram_bank_second_col.end(),
+                    "Worker core ({}, {}) NOT FOUND in second-col map",
+                    core.x,
+                    core.y);
                 bank_id = it->second;
             }
 
@@ -2604,7 +2629,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
              * increases by 1 for each core in the same row*/
             /* TODO: This logic should be removed once all usage of ring matmul asserts that the input core ranges are
              * arranged in row major order*/
-            if (device->arch() == tt::ARCH::WORMHOLE_B0) {
+            if (device.arch() == tt::ARCH::WORMHOLE_B0) {
                 if (core.x % 2 == 0) {
                     dram_read_offset = 1;
                 }
@@ -2627,7 +2652,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
         }
         if (fused_op_signaler.has_value()) {
             ttnn::experimental::ccl::MatmulFusedOpSignaler& signaler = fused_op_signaler.value();
-            signaler.push_llama_rs_rt_args_for_mm(mm_in1_args, core, in1_noc, device);
+            signaler.push_llama_rs_rt_args_for_mm(mm_in1_args, core, in1_noc, &device);
         }
         tt_metal::SetRuntimeArgs(program, mm_kernel_in1_sender_writer_id, core, mm_in1_args);
 
@@ -2650,11 +2675,11 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
 
         auto core_type = CORE_TYPE::HOP_CORE;  // hop core
         const auto& core = hop_cores_vec[i];
-        const auto& core_noc = device->worker_core_from_logical_core(core);
+        const auto& core_noc = device.worker_core_from_logical_core(core);
 
         /* in0 */
         CoreCoord next_core = end_of_hop ? worker_cores_vec[num_cores - 1] : hop_cores_vec[i + 1];
-        const auto& next_core_noc = device->worker_core_from_logical_core(next_core);
+        const auto& next_core_noc = device.worker_core_from_logical_core(next_core);
         uint32_t noc = get_preferred_noc(core_noc, next_core_noc, device, use_dedicated_noc);
 
         std::vector<uint32_t> mm_in0_args = {
@@ -2672,7 +2697,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
         mm_kernel_in1_sender_writer_args.push_back((std::uint32_t)core_type);
         if (fused_op_signaler.has_value()) {
             ttnn::experimental::ccl::MatmulFusedOpSignaler& signaler = fused_op_signaler.value();
-            signaler.push_llama_rs_rt_args_for_mm(mm_kernel_in1_sender_writer_args, core, in1_noc, device);
+            signaler.push_llama_rs_rt_args_for_mm(mm_kernel_in1_sender_writer_args, core, in1_noc, &device);
         }
         tt_metal::SetRuntimeArgs(program, mm_kernel_in1_sender_writer_id, core, mm_kernel_in1_sender_writer_args);
 
@@ -2913,9 +2938,9 @@ void override_program_parameters(
 // that the factory's create_descriptor entry has been ported to create_program_artifacts (Metal 2.0).
 // [[maybe_unused]] suppresses -Wunused-function until it is removed in a follow-up cleanup.
 [[maybe_unused]] static ProgramDescriptor create_program_mcast_in0_descriptor(
-    const tt::tt_metal::Tensor& a,
-    tt_metal::IDevice* device,
-    MathFidelity math_fidelity,
+    const ttnn::Tensor& a,
+    const tt_metal::distributed::MeshDevice& device,
+    tt::tt_metal::MathFidelity math_fidelity,
     bool fp32_dest_acc_en,
     bool math_approx_mode,
     bool packer_l1_acc,
@@ -2971,29 +2996,30 @@ void override_program_parameters(
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
     // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    tt::DataFormat interm0_data_format = operations::experimental::quasar::matmul::utilities::get_interm_data_format(
+        packer_l1_acc_en, fp32_dest_acc_en, output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
     uint32_t bias_single_tile_size = bias_tile.get_tile_size(bias_data_format);
 
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on
-    // Blackhole's 64B alignment) are padded to it in DRAM. The interleaved reader copies tiles at
-    // the padded stride, so the in0/in1/bias CBs must hold pages at the aligned stride and the
-    // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
-    // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
-    // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
-    uint32_t in0_aligned_tile_size =
-        in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
-    uint32_t in1_aligned_tile_size =
-        in1_is_sharded ? in1_single_tile_size : tt::align(in1_single_tile_size, dram_alignment);
+    // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
+    // tensor-backed sharded operands keep their natural stride.
+    const uint32_t in0_aligned_tile_size =
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
+    const uint32_t in1_aligned_tile_size =
+        in1_is_sharded ? in1_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in1_single_tile_size);
     uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
-    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h);
+    // A sharded output can share its region with the partials only when the core computes a single output
+    // block: spill and reload advance the region's pointers by one block, which only wraps back to the start
+    // when the region holds exactly one block (#58046).
+    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h || per_core_N != out_block_w);
 
     uint32_t in0_block_h = out_block_h;
     uint32_t in1_block_w = out_block_w;
@@ -3129,11 +3155,11 @@ void override_program_parameters(
         in0_mcast_noc_y.reserve(in0_mcast_sender_cores_grid.y);
         for (uint32_t core_idx_x = 0; core_idx_x < in0_mcast_sender_cores_grid.x; ++core_idx_x) {
             in0_mcast_noc_x.push_back(
-                device->worker_core_from_logical_core({start_core_x + core_idx_x, start_core_y}).x);
+                device.worker_core_from_logical_core({start_core_x + core_idx_x, start_core_y}).x);
         }
         for (uint32_t core_idx_y = 0; core_idx_y < in0_mcast_sender_cores_grid.y; ++core_idx_y) {
             in0_mcast_noc_y.push_back(
-                device->worker_core_from_logical_core({start_core_x, start_core_y + core_idx_y}).y);
+                device.worker_core_from_logical_core({start_core_x, start_core_y + core_idx_y}).y);
         }
     } else {
         in0_mcast_cores_with_work_and_in_receiver_grid = CoreRangeSet({CoreRange(start_core, start_core)});
@@ -3153,8 +3179,8 @@ void override_program_parameters(
 
     CoreCoord top_left_core = in0_mcast_receiver_cores_bounding_box.start_coord;
     CoreCoord bottom_right_core = in0_mcast_receiver_cores_bounding_box.end_coord;
-    auto top_left_core_physical = device->worker_core_from_logical_core(top_left_core);
-    auto bottom_right_core_physical = device->worker_core_from_logical_core(bottom_right_core);
+    auto top_left_core_physical = device.worker_core_from_logical_core(top_left_core);
+    auto bottom_right_core_physical = device.worker_core_from_logical_core(bottom_right_core);
 
     uint32_t in0_num_subblocks = (out_block_h / out_subblock_h);
     uint32_t in0_block_num_tiles = out_subblock_h * in0_block_w * in0_num_subblocks;
@@ -3360,9 +3386,9 @@ void override_program_parameters(
     }
 
     ttnn::operations::compute_throttle_utils::add_stagger_defines_if_needed(
-        device->arch(), num_cores, mm_kernel_defines);
+        device.arch(), num_cores, mm_kernel_defines);
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
-        device->arch(), num_cores, mm_kernel_defines, throttle_level);
+        device.arch(), num_cores, mm_kernel_defines, throttle_level);
 
     if (in1_is_sharded) {
         mm_kernel_in1_sender_writer_defines["IN1_SHARDED"] = "1";
@@ -3397,8 +3423,8 @@ void override_program_parameters(
     };
 
     // in1 is the reader of weights/output writer, and we choose to make it use the optimized reader noc
-    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch());
-    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
+    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
+    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Build Kernel Descriptors
@@ -3765,7 +3791,17 @@ void override_program_parameters(
 
     CoreCoord start_core_noc = top_left_core_physical;
     CoreCoord end_core_noc = bottom_right_core_physical;
-    if (in0_noc == tt::tt_metal::NOC::NOC_1) {
+    // A multicast rectangle must be specified with start <= end. Two arch paths:
+    //  * WH/BH (2 NOCs, torus): a NOC_1 multicast runs high->low, so swap start/end (unchanged).
+    //  * Quasar (single NOC, non-torus): ascending regardless of NOC. in0_noc defaults to NOC_1 on Quasar
+    //    too, so the WH/BH swap would degenerate the rectangle to [max..min] and hang the sender on mcast
+    //    acks. Force ascending via component-wise min/max. (#48552)
+    if (device.arch() == tt::ARCH::QUASAR) {
+        CoreCoord lo = {std::min(start_core_noc.x, end_core_noc.x), std::min(start_core_noc.y, end_core_noc.y)};
+        CoreCoord hi = {std::max(start_core_noc.x, end_core_noc.x), std::max(start_core_noc.y, end_core_noc.y)};
+        start_core_noc = lo;
+        end_core_noc = hi;
+    } else if (in0_noc == tt::tt_metal::NOC::NOC_1) {
         std::swap(start_core_noc, end_core_noc);
     }
 
@@ -3887,7 +3923,8 @@ void override_program_parameters(
                 mm_in1_sender_writer_args.push_back(0);
             }
 
-            mm_in1_sender_writer_args.push_back(bias_tensor.has_value() ? (std::uint32_t)bias_tensor->address() : 0);
+            mm_in1_sender_writer_args.push_back(
+                bias_tensor.has_value() ? (std::uint32_t)bias_tensor->address() : 0);  // smuggled-rta-ok
             mm_in1_sender_writer_args.push_back(
                 bias_tensor.has_value() ? (std::uint32_t)per_core_N * output_idx_x : 0);  // in3_tensor_start_tile_id
             if (!output_is_sharded) {
@@ -3937,9 +3974,9 @@ void override_program_parameters(
 // See note on create_program_mcast_in0_descriptor: legacy builder, no longer called after the
 // create_program_artifacts port. [[maybe_unused]] suppresses -Wunused-function pending removal.
 [[maybe_unused]] static ProgramDescriptor create_program_mcast_in1_descriptor(
-    const tt::tt_metal::Tensor& a,
-    tt_metal::IDevice* device,
-    MathFidelity math_fidelity,
+    const ttnn::Tensor& a,
+    const tt_metal::distributed::MeshDevice& device,
+    tt::tt_metal::MathFidelity math_fidelity,
     bool fp32_dest_acc_en,
     bool math_approx_mode,
     bool packer_l1_acc,
@@ -3985,35 +4022,33 @@ void override_program_parameters(
     bool fuse_op = false;
 
     uint32_t num_blocks = K / in0_block_w;
-    // Only enable packer l1 accumulation when there are num_blocks > 2, otherwise
-    // unnecessary overhead for reconfigs are added. Last iteration of l1 accumulation
-    // does a spill and reload, so need more than 2 blocks to use l1 acc for packer
-    // For bias, last iteration of l1 acc remains in intermediate buffer, does not spill and reload
-    bool packer_l1_acc_en = packer_l1_acc && (((bias_tensor.has_value()) && num_blocks > 1) || (num_blocks > 2));
+    // Honor packer_l1_acc whenever partials are kept between K blocks. The partials CB takes the output
+    // format without it, which rounds partial sums through a block-float output (e.g. two K blocks).
+    bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
     // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    tt::DataFormat interm0_data_format = operations::experimental::quasar::matmul::utilities::get_interm_data_format(
+        packer_l1_acc_en, fp32_dest_acc_en, output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
     uint32_t bias_single_tile_size = bias_tile.get_tile_size(bias_data_format);
 
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on
-    // Blackhole's 64B alignment) are padded to it in DRAM. The interleaved reader copies tiles at
-    // the padded stride, so the in0/in1/bias CBs must hold pages at the aligned stride and the
-    // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
-    // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
-    // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
-    uint32_t in0_aligned_tile_size =
-        in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
-    uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
+    // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
+    // tensor-backed sharded operands keep their natural stride.
+    const uint32_t in0_aligned_tile_size =
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
+    const uint32_t in1_aligned_tile_size =
+        operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(device, in1_single_tile_size);
     uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
-    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h);
+    // A sharded output can share its region with the partials only when the core computes a single output
+    // block: spill and reload advance the region's pointers by one block, which only wraps back to the start
+    // when the region holds exactly one block (#58046).
+    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h || per_core_N != out_block_w);
 
     uint32_t in0_block_h = out_block_h;
     uint32_t in1_block_w = out_block_w;
@@ -4116,8 +4151,8 @@ void override_program_parameters(
 
     CoreCoord top_left_core = in1_mcast_receiver_cores_bounding_box.start_coord;
     CoreCoord bottom_right_core = in1_mcast_receiver_cores_bounding_box.end_coord;
-    auto top_left_core_physical = device->worker_core_from_logical_core(top_left_core);
-    auto bottom_right_core_physical = device->worker_core_from_logical_core(bottom_right_core);
+    auto top_left_core_physical = device.worker_core_from_logical_core(top_left_core);
+    auto bottom_right_core_physical = device.worker_core_from_logical_core(bottom_right_core);
 
     const auto& a_padded_shape =
         operations::experimental::quasar::matmul::utilities::get_matmul_tensor_padded_shape(a, transpose_a);
@@ -4305,9 +4340,9 @@ void override_program_parameters(
     }
 
     ttnn::operations::compute_throttle_utils::add_stagger_defines_if_needed(
-        device->arch(), num_cores, mm_kernel_defines);
+        device.arch(), num_cores, mm_kernel_defines);
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
-        device->arch(), num_cores, mm_kernel_defines, throttle_level);
+        device.arch(), num_cores, mm_kernel_defines, throttle_level);
 
     if (in0_is_sharded) {
         mm_kernel_in0_sender_defines["IN0_SHARDED"] = "1";
@@ -4336,8 +4371,8 @@ void override_program_parameters(
     };
 
     // in1 is the reader of weights/output writer, and we choose to make it use the optimized reader noc
-    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch());
-    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
+    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
+    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Build Kernel Descriptors
@@ -4619,9 +4654,32 @@ void override_program_parameters(
     uint32_t last_block_padded_block_tiles_h_skip =
         (out_block_h / out_subblock_h - last_block_num_nonzero_subblocks_h) * (out_block_w * out_subblock_h);
 
+    // W-dim padding parameters for the last block in X (ported from tt-metal PR #48923). Without these,
+    // the receiver-writer emits full per_core_N-wide writes for the last X block even when N is not
+    // divisible by per_core_N, sending pages past the tensor's logical extent -> OOB writes past the L1
+    // allocation on the far banks (can manifest as a hang). The 2D factory already handles this.
+    uint32_t last_per_core_N = N % per_core_N == 0 ? per_core_N : N % per_core_N;
+    uint32_t last_out_block_w = last_per_core_N % out_block_w == 0 ? out_block_w : last_per_core_N % out_block_w;
+    uint32_t last_block_num_nonzero_subblocks_w = ((last_out_block_w - 1) / out_subblock_w) + 1;
+    uint32_t last_subblock_of_last_block_w =
+        last_out_block_w % out_subblock_w == 0 ? out_subblock_w : last_out_block_w % out_subblock_w;
+    uint32_t last_block_padded_subblock_tiles_addr_skip =
+        output_single_tile_size * (out_subblock_w - last_subblock_of_last_block_w);
+    uint32_t last_block_padded_block_tiles_w_skip =
+        (out_subblock_w * out_subblock_h) * (out_block_w / out_subblock_w - last_block_num_nonzero_subblocks_w);
+
     CoreCoord start_core_noc = bottom_right_core_physical;
     CoreCoord end_core_noc = top_left_core_physical;
-    if (in1_noc == tt::tt_metal::NOC::NOC_0) {
+    // A multicast rectangle must be specified with start <= end. Two arch paths (see the in0 note above):
+    //  * WH/BH: an in1 NOC_0 multicast runs high->low, so swap start/end (unchanged).
+    //  * Quasar (single NOC, non-torus): force ascending via component-wise min/max regardless of NOC,
+    //    else the reversed [max..min] rectangle hangs the sender on mcast acks. (#48552)
+    if (device.arch() == tt::ARCH::QUASAR) {
+        CoreCoord lo = {std::min(start_core_noc.x, end_core_noc.x), std::min(start_core_noc.y, end_core_noc.y)};
+        CoreCoord hi = {std::max(start_core_noc.x, end_core_noc.x), std::max(start_core_noc.y, end_core_noc.y)};
+        start_core_noc = lo;
+        end_core_noc = hi;
+    } else if (in1_noc == tt::tt_metal::NOC::NOC_0) {
         std::swap(start_core_noc, end_core_noc);
     }
 
@@ -4704,28 +4762,22 @@ void override_program_parameters(
                         (output_idx_y * per_core_M * N)  // out_tensor_start_tile_id
                 };
 
-            if (output_idx_y == num_blocks_y - 1) {
-                // padding args (WRITER)
+            {
+                // padding args (WRITER): H-dim tail depends on output_idx_y == num_blocks_y - 1;
+                // W-dim tail depends on output_idx_x == num_blocks_x - 1. Independent (PR #48923).
+                bool last_y = (output_idx_y == num_blocks_y - 1);
+                bool last_x = (output_idx_x == num_blocks_x - 1);
                 mm_in1_receiver_writer_args.push_back(out_block_h / out_subblock_h);
-                mm_in1_receiver_writer_args.push_back(last_block_num_nonzero_subblocks_h);
-                mm_in1_receiver_writer_args.push_back(last_subblock_of_last_block_h);
-                mm_in1_receiver_writer_args.push_back(last_block_padded_block_tiles_h_skip);
+                mm_in1_receiver_writer_args.push_back(
+                    last_y ? last_block_num_nonzero_subblocks_h : out_block_h / out_subblock_h);
+                mm_in1_receiver_writer_args.push_back(last_y ? last_subblock_of_last_block_h : out_subblock_h);
+                mm_in1_receiver_writer_args.push_back(last_y ? last_block_padded_block_tiles_h_skip : 0u);
                 mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(0u);
-                mm_in1_receiver_writer_args.push_back(0u);
-            } else {
-                // padding args (WRITER)
-                mm_in1_receiver_writer_args.push_back(out_block_h / out_subblock_h);
-                mm_in1_receiver_writer_args.push_back(out_block_h / out_subblock_h);
-                mm_in1_receiver_writer_args.push_back(out_subblock_h);
-                mm_in1_receiver_writer_args.push_back(0u);
-                mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(out_subblock_w);
-                mm_in1_receiver_writer_args.push_back(0u);
-                mm_in1_receiver_writer_args.push_back(0u);
+                mm_in1_receiver_writer_args.push_back(
+                    last_x ? last_block_num_nonzero_subblocks_w : out_block_w / out_subblock_w);
+                mm_in1_receiver_writer_args.push_back(last_x ? last_subblock_of_last_block_w : out_subblock_w);
+                mm_in1_receiver_writer_args.push_back(last_x ? last_block_padded_subblock_tiles_addr_skip : 0u);
+                mm_in1_receiver_writer_args.push_back(last_x ? last_block_padded_block_tiles_w_skip : 0u);
             }
             if (!output_is_sharded) {
                 if (output_idx_y == num_blocks_y - 1) {
@@ -4849,7 +4901,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t matmul_multi_core_
         bias_data_format = tt_metal::datatype_to_dataformat_converter(c.dtype());
     }
 
-    tt_metal::IDevice* device = a.device();
+    const tt_metal::distributed::MeshDevice& device = a.mesh_tensor().device();
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
@@ -4890,7 +4942,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t matmul_multi_core_
         in1_tile.get_width());
 
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
-        get_compute_kernel_config_args(device->arch(), compute_kernel_config);
+        get_compute_kernel_config_args(device.arch(), compute_kernel_config);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Matmul Parameters Setup
@@ -5001,7 +5053,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t matmul_multi_core_
     CoreCoord sub_device_start_core = {0, 0};
     if (sub_device_id.has_value()) {
         auto sd_worker_cores =
-            device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sub_device_id.value());
+            device.worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sub_device_id.value());
         auto bbox = sd_worker_cores.bounding_box();
         TT_FATAL(
             sd_worker_cores.num_cores() == bbox.size(),
@@ -5123,6 +5175,7 @@ void MatmulMultiCoreReuseMcast1DProgramFactory::override_runtime_arguments(
 }
 
 namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
 
 // ===========================================================================================
 // Metal 2.0 (ProgramArtifacts) port of the resnet50 mcast_1d paths.
@@ -5136,7 +5189,31 @@ namespace {
 // under unity builds; the StrongType string *values* are the plain accessor names the kernels expect.
 // ===========================================================================================
 
-namespace m2 = tt::tt_metal::experimental;
+namespace m2 = tt::tt_metal;
+
+namespace CMAKE_UNIQUE_NAMESPACE {
+// Create a generation-agnostic data movement hardware config: Gen1 (WH/BH) takes the given
+// processor & NOC; Gen2 (Quasar) uses the default config, optionally opting the kernel's DFBs
+// out of implicit-sync credit accounting (disable_dfb_implicit_sync_for_all) — a Gen2-only concept
+// ignored on Gen1.
+m2::DataMovementHardwareConfig make_datamovement_hardware_config(
+    tt::ARCH arch,
+    tt::tt_metal::DataMovementProcessor processor,
+    tt::tt_metal::NOC noc,
+    bool disable_dfb_implicit_sync_for_all = false) {
+    if (arch == tt::ARCH::QUASAR) {
+        return m2::DataMovementHardwareConfig{
+            .config_2xx =
+                m2::DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = disable_dfb_implicit_sync_for_all,
+                },
+        };
+    }
+    return m2::DataMovementHardwareConfig{
+        .config_1xx = m2::DataMovementHardwareConfig::DataMovement1XXConfig{.processor = processor, .noc = noc},
+    };
+}
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 
 const m2::DFBSpecName RO_IN0_DFB{"cb_in0"};
 const m2::DFBSpecName RO_IN1_DFB{"cb_in1"};
@@ -5156,7 +5233,6 @@ const m2::TensorParamName RO_IN0_TENSOR{"in0"};
 const m2::TensorParamName RO_IN1_TENSOR{"in1"};
 const m2::TensorParamName RO_OUT_TENSOR{"out"};
 const m2::TensorParamName RO_BIAS_TENSOR{"bias"};
-const m2::TensorParamName RO_SPARSITY_TENSOR{"sparsity"};
 
 const m2::SemaphoreSpecName RO_IN0_SENDER_SEM{"in0_sender"};
 const m2::SemaphoreSpecName RO_IN0_RECEIVER_SEM{"in0_receiver"};
@@ -5194,6 +5270,12 @@ constexpr const char* IN1_RECEIVER_WRITER_KERNEL_PATH =
 constexpr const char* COMPUTE_KERNEL_PATH =
     "ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/kernels/compute/"
     "bmm_large_block_zm_fused_bias_activation_metal2.cpp";
+// No-op kernels for the matmul's idle ("noop") cores, co-located with this op (the old
+// tt_metal/kernels/{dataflow,compute}/blank.cpp were moved to tests/ by #44980 and are not shipped).
+constexpr const char* NOOP_DM_KERNEL_PATH =
+    "ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/kernels/dataflow/blank.cpp";
+constexpr const char* NOOP_COMPUTE_KERNEL_PATH =
+    "ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/kernels/compute/blank.cpp";
 
 // std::map<string,string> defines -> Metal 2.0 Defines (Table<string,string>).
 m2::KernelSpec::CompilerOptions::Defines to_m2_defines(const std::map<std::string, std::string>& m) {
@@ -5228,7 +5310,6 @@ m2::KernelSpec make_compute_kernel(
     bool has_bias,
     uint32_t bias_ntiles,
     bool row_broadcast_bias,
-    const std::optional<UnaryWithParam>& fused_activation,
     const std::map<std::string, std::string>& mm_kernel_defines,
     const m2::ComputeHardwareConfig& compute_hw_config) {
     std::vector<m2::DFBBinding> dfb_bindings = {
@@ -5286,13 +5367,15 @@ m2::KernelSpec make_compute_kernel(
     if (has_bias) {
         cta.insert({"row_broadcast_bias", row_broadcast_bias ? 1u : 0u});
     }
-    if (fused_activation.has_value() && fused_activation.value().op_type != UnaryOpType::RELU) {
-        using ttnn::operations::experimental::quasar::matmul::utilities::get_activation_params;
-        const auto params = get_activation_params(fused_activation.value());
-        cta.insert({"activation_type", static_cast<uint32_t>(params.type)});
-        cta.insert({"activation_param0", params.param0});
-        cta.insert({"activation_param1", params.param1});
-        cta.insert({"activation_param2", params.param2});
+
+    // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
+    // With 32-bit Dest, Metal 2.0 needs an explicit unpack mode for each Float32 one, so state UnpackToSrc
+    // (the TT-1.x default) for all of them. emplace keeps the existing intermed0 entry.
+    auto hw_config = compute_hw_config;
+    for (const auto& binding : dfb_bindings) {
+        if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
+            hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
+        }
     }
 
     return m2::KernelSpec{
@@ -5301,7 +5384,7 @@ m2::KernelSpec make_compute_kernel(
         .compiler_options = {.defines = to_m2_defines(mm_kernel_defines)},
         .dfb_bindings = std::move(dfb_bindings),
         .compile_time_args = std::move(cta),
-        .hw_config = compute_hw_config,
+        .hw_config = std::move(hw_config),
     };
 }
 
@@ -5309,9 +5392,9 @@ m2::KernelSpec make_compute_kernel(
 // mcast_in0 (ProgramArtifacts). Mirrors create_program_mcast_in0_descriptor.
 // ---------------------------------------------------------------------------------------------------
 ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
-    const tt::tt_metal::Tensor& a,
-    tt_metal::IDevice* device,
-    MathFidelity math_fidelity,
+    const ttnn::Tensor& a,
+    const tt_metal::distributed::MeshDevice& device,
+    tt::tt_metal::MathFidelity math_fidelity,
     bool fp32_dest_acc_en,
     bool math_approx_mode,
     bool packer_l1_acc,
@@ -5363,23 +5446,30 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
     uint32_t num_blocks = K / in0_block_w;
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    tt::DataFormat interm0_data_format = operations::experimental::quasar::matmul::utilities::get_interm_data_format(
+        packer_l1_acc_en, fp32_dest_acc_en, output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
     uint32_t bias_single_tile_size = bias_tile.get_tile_size(bias_data_format);
 
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
-    uint32_t in0_aligned_tile_size =
-        in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
-    uint32_t in1_aligned_tile_size =
-        in1_is_sharded ? in1_single_tile_size : tt::align(in1_single_tile_size, dram_alignment);
+    // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
+    // tensor-backed sharded operands keep their natural stride.
+    const uint32_t in0_aligned_tile_size =
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
+    const uint32_t in1_aligned_tile_size =
+        in1_is_sharded ? in1_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in1_single_tile_size);
     uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
-    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h);
+    // A sharded output can share its region with the partials only when the core computes a single output
+    // block: spill and reload advance the region's pointers by one block, which only wraps back to the start
+    // when the region holds exactly one block (#58046).
+    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h || per_core_N != out_block_w);
 
     uint32_t in0_block_h = out_block_h;
     uint32_t in1_block_w = out_block_w;
@@ -5504,11 +5594,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         in0_mcast_noc_y.reserve(in0_mcast_sender_cores_grid.y);
         for (uint32_t core_idx_x = 0; core_idx_x < in0_mcast_sender_cores_grid.x; ++core_idx_x) {
             in0_mcast_noc_x.push_back(
-                device->worker_core_from_logical_core({start_core_x + core_idx_x, start_core_y}).x);
+                device.worker_core_from_logical_core({start_core_x + core_idx_x, start_core_y}).x);
         }
         for (uint32_t core_idx_y = 0; core_idx_y < in0_mcast_sender_cores_grid.y; ++core_idx_y) {
             in0_mcast_noc_y.push_back(
-                device->worker_core_from_logical_core({start_core_x, start_core_y + core_idx_y}).y);
+                device.worker_core_from_logical_core({start_core_x, start_core_y + core_idx_y}).y);
         }
     } else {
         in0_mcast_cores_with_work_and_in_receiver_grid = CoreRangeSet({CoreRange(start_core, start_core)});
@@ -5522,8 +5612,8 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
 
     CoreCoord top_left_core = in0_mcast_receiver_cores_bounding_box.start_coord;
     CoreCoord bottom_right_core = in0_mcast_receiver_cores_bounding_box.end_coord;
-    auto top_left_core_physical = device->worker_core_from_logical_core(top_left_core);
-    auto bottom_right_core_physical = device->worker_core_from_logical_core(bottom_right_core);
+    auto top_left_core_physical = device.worker_core_from_logical_core(top_left_core);
+    auto bottom_right_core_physical = device.worker_core_from_logical_core(bottom_right_core);
 
     uint32_t in0_num_subblocks = (out_block_h / out_subblock_h);
     uint32_t in0_block_num_tiles = out_subblock_h * in0_block_w * in0_num_subblocks;
@@ -5567,11 +5657,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         mm_kernel_in1_sender_writer_defines["FUSE_BIAS"] = "1";
     }
     if (fused_activation.has_value()) {
-        if (fused_activation.value().op_type == UnaryOpType::RELU) {
-            mm_kernel_defines["PACK_RELU"] = "1";
-        } else {
-            mm_kernel_defines["SFPU_ACTIVATION"] = "1";
-        }
+        TT_FATAL(
+            fused_activation.value().op_type == UnaryOpType::RELU,
+            "Quasar 1D matmul fused activation only supports RELU (packer); packer-thread SFPU "
+            "activations (SFPU_ACTIVATION) are not supported.");
+        mm_kernel_defines["PACK_RELU"] = "1";
     }
     if (packer_l1_acc_en) {
         mm_kernel_defines["PACKER_L1_ACC"] = "1";
@@ -5586,9 +5676,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         mm_kernel_defines["IN0_TRANSPOSE_TILE_PATH"] = "1";
     }
     ttnn::operations::compute_throttle_utils::add_stagger_defines_if_needed(
-        device->arch(), num_cores, mm_kernel_defines);
+        device.arch(), num_cores, mm_kernel_defines);
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
-        device->arch(), num_cores, mm_kernel_defines, throttle_level);
+        device.arch(), num_cores, mm_kernel_defines, throttle_level);
 
     if (in0_is_sharded) {
         mm_kernel_in0_sender_defines["IN0_SHARDED"] = "1";
@@ -5600,6 +5690,13 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         mm_kernel_in1_sender_writer_defines["BIAS_SHARDED"] = "1";
     }
     if (output_is_sharded) {
+        // The in1 writer pops batch * out_shard_tiles tiles in one wait_front/pop_front call, which takes a uint16_t.
+        TT_FATAL(
+            in0_B * out_shard_tiles <= std::numeric_limits<uint16_t>::max(),
+            "matmul_multicore_reuse_mcast_1d: a sharded output of {} tiles per core exceeds the maximum of {} "
+            "supported by this program factory",
+            in0_B * out_shard_tiles,
+            std::numeric_limits<uint16_t>::max());
         mm_kernel_in1_sender_writer_defines["OUT_SHARDED"] = "1";
     }
     if (in0_mcast_receiver_num_cores == 1) {
@@ -5608,13 +5705,10 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
     mm_kernel_in1_sender_writer_defines["SKIP_MCAST"] = "1";
 
     // ---- Tensor parameters (replace buffer-address RTAs + TensorAccessorArgs) ----
-    // The sparsity TensorParameter is inert for resnet50 (batchB == 0; never read); it aliases the
-    // in0 spec so the kernels' tensor::sparsity binding resolves and is supplied in0 at runtime.
     m2::Group<m2::TensorParameter> tensor_parameters = {
         m2::TensorParameter{.unique_id = RO_IN0_TENSOR, .spec = in0_tensor.tensor_spec()},
         m2::TensorParameter{.unique_id = RO_IN1_TENSOR, .spec = in1_tensor.tensor_spec()},
         m2::TensorParameter{.unique_id = RO_OUT_TENSOR, .spec = out_tensor.tensor_spec()},
-        m2::TensorParameter{.unique_id = RO_SPARSITY_TENSOR, .spec = in0_tensor.tensor_spec()},
     };
     if (bias_tensor.has_value()) {
         tensor_parameters.push_back(
@@ -5635,10 +5729,12 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
     }
     // Sparsity scratch DFBs are a single-kernel DMA-landing self-loop (PRODUCER+CONSUMER on one DM
     // kernel), rejected by the Metal 2.0 DM-kernel self-loop validator. This factory never enables
-    // sparsity (batchB hardcoded 0; the sparse path is a separate factory), so the sparsity DFBs/
-    // bindings and the kernels' SPARSITY-gated cb_sparsity usage are absent. When the sparse matmul
-    // is ported to Metal 2.0, flip sparsity_enabled, define SPARSITY on the senders, and replace the
-    // self-loop with a scratchpad/LocalTensorAccessor.
+    // sparsity (batchB hardcoded 0; sparse matmul runs through ttnn.sparse_matmul), so the sparsity DFBs/
+    // bindings, the sparsity TensorParameter, and the kernels' SPARSITY-gated cb_sparsity / tensor::sparsity
+    // usage are absent. To enable sparsity here, flip sparsity_enabled, define
+    // SPARSITY on the senders, declare a sparsity TensorParameter bound to the real sparsity tensor
+    // (never an alias of an io tensor: the mesh adapter resolves each binding to its own tensor slot),
+    // and replace the self-loop with a scratchpad/LocalTensorAccessor.
     const bool sparsity_enabled = false;
     if (sparsity_enabled) {
         dataflow_buffers.push_back(m2::DataflowBufferSpec{
@@ -5736,12 +5832,23 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         m2::SemaphoreSpec{.unique_id = RO_IN1_RECEIVER_SEM, .target_nodes = all_cores},
     };
 
-    m2::ComputeHardwareConfig compute_hw_config{
+    m2::ComputeHardwareConfig compute_hw_config = ttnn::to_compute_hardware_config(ttnn::ComputeKernelConfig{
         .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = false,
         .math_approx_mode = math_approx_mode,
-    };
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .dst_full_sync_en = false});
+    // With a 32-bit DST every consumed 32-bit DFB needs an explicit unpack mode, and cb_intermed0 holds 32-bit
+    // partials under fp32 accumulation. UnpackToDest reloads them between K blocks without the TF32 rounding of
+    // SrcA; the kernel wraps the copy in tile_regs_borrow/return. A fused bias add reads the partials as an FPU
+    // SrcA operand, which UnpackToDest cannot feed, so with a bias they stay UnpackToSrc (TF32 reload) until the
+    // bias path reads an alias DFB like the WH/BH factories (#50250, #67010).
+    const bool interm0_is_32bit = interm0_data_format == tt::DataFormat::Float32 ||
+                                  interm0_data_format == tt::DataFormat::Int32 ||
+                                  interm0_data_format == tt::DataFormat::UInt32;
+    if (fp32_dest_acc_en && interm0_is_32bit) {
+        compute_hw_config.unpack_modes.emplace(
+            RO_INTERM0_DFB, bias_tensor.has_value() ? m2::UnpackMode::UnpackToSrc : m2::UnpackMode::UnpackToDest);
+    }
 
     // ---- in0 sender kernel CTAs (named) ----
     auto make_in0_sender_cta = [&](uint32_t core_has_output_block_work,
@@ -5801,12 +5908,12 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         };
     };
 
-    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device->arch());
+    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
     // [#47797] in1 reader/writer must run on in1_noc (NOC0), the opposite NOC from the in0 mcast
     // (NOC1), exactly like legacy. Relying on the WRITER role hint instead lands it on NOC1 once in0
     // is explicitly pinned, so in1's writes contend with the in0 mcast on NOC1 and never drain
     // (npw_sent=0 -> hang at the final barrier).
-    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
+    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
 
     // in0 sender DFB / semaphore / tensor bindings (interleaved vs sharded).
     auto in0_dfb_bindings = [&]() -> std::vector<m2::DFBBinding> {
@@ -5879,7 +5986,6 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         .tensor_bindings =
             {
                 m2::TensorBinding{.tensor_parameter_name = RO_IN0_TENSOR, .accessor_name = "in0"},
-                m2::TensorBinding{.tensor_parameter_name = RO_SPARSITY_TENSOR, .accessor_name = "sparsity"},
             },
         .compile_time_args = make_in0_sender_cta(1, 1),
         .runtime_arg_schema = {.runtime_arg_names = in0_sender_rta_names},
@@ -5888,11 +5994,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         // issue on in0_noc; a READER hint resolves to NOC0, inverts the rectangle into a degenerate
         // multicast that never delivers VALID, and the whole grid hangs at receiver_sem.wait(VALID).
         // Matches the working mcast_2d factory.
-        .hw_config =
-            m2::DataMovementHardwareConfig{
-                .gen1_config =
-                    m2::DataMovementHardwareConfig::Gen1Config{
-                        .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = in0_noc}},
+        .hw_config = CMAKE_UNIQUE_NAMESPACE::make_datamovement_hardware_config(
+            device.arch(),
+            tt::tt_metal::DataMovementProcessor::RISCV_1,
+            in0_noc,
+            /*disable_dfb_implicit_sync_for_all=*/true),
     });
 
     const bool has_no_work_in_recv =
@@ -5913,16 +6019,15 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
             .tensor_bindings =
                 {
                     m2::TensorBinding{.tensor_parameter_name = RO_IN0_TENSOR, .accessor_name = "in0"},
-                    m2::TensorBinding{.tensor_parameter_name = RO_SPARSITY_TENSOR, .accessor_name = "sparsity"},
                 },
             .compile_time_args = make_in0_sender_cta(0, 1),
             .runtime_arg_schema = {.runtime_arg_names = in0_no_work_rta_names},
             // [#47797] Pin RISCV_1 + in0_noc (see in0 sender above); block-sharded mcast geometry.
-            .hw_config =
-                m2::DataMovementHardwareConfig{
-                    .gen1_config =
-                        m2::DataMovementHardwareConfig::Gen1Config{
-                            .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = in0_noc}},
+            .hw_config = CMAKE_UNIQUE_NAMESPACE::make_datamovement_hardware_config(
+                device.arch(),
+                tt::tt_metal::DataMovementProcessor::RISCV_1,
+                in0_noc,
+                /*disable_dfb_implicit_sync_for_all=*/true),
         });
     }
     if (has_no_work_not_in_recv) {
@@ -5939,16 +6044,15 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
             .tensor_bindings =
                 {
                     m2::TensorBinding{.tensor_parameter_name = RO_IN0_TENSOR, .accessor_name = "in0"},
-                    m2::TensorBinding{.tensor_parameter_name = RO_SPARSITY_TENSOR, .accessor_name = "sparsity"},
                 },
             .compile_time_args = make_in0_sender_cta(0, 0),
             .runtime_arg_schema = {.runtime_arg_names = in0_no_work_rta_names},
             // [#47797] Pin RISCV_1 + in0_noc (see in0 sender above); block-sharded mcast geometry.
-            .hw_config =
-                m2::DataMovementHardwareConfig{
-                    .gen1_config =
-                        m2::DataMovementHardwareConfig::Gen1Config{
-                            .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = in0_noc}},
+            .hw_config = CMAKE_UNIQUE_NAMESPACE::make_datamovement_hardware_config(
+                device.arch(),
+                tt::tt_metal::DataMovementProcessor::RISCV_1,
+                in0_noc,
+                /*disable_dfb_implicit_sync_for_all=*/true),
         });
     }
 
@@ -5982,11 +6086,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
             .runtime_arg_schema = {.runtime_arg_names = {"in0_mcast_sender_noc_x", "in0_mcast_sender_noc_y"}},
             // [#47797] Pin RISCV_1 + in0_noc for NOC parity with the in0 sender (the receiver's
             // sender_sem.up to the sender must use the same NOC as the mcast geometry).
-            .hw_config =
-                m2::DataMovementHardwareConfig{
-                    .gen1_config =
-                        m2::DataMovementHardwareConfig::Gen1Config{
-                            .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = in0_noc}},
+            .hw_config = CMAKE_UNIQUE_NAMESPACE::make_datamovement_hardware_config(
+                device.arch(),
+                tt::tt_metal::DataMovementProcessor::RISCV_1,
+                in0_noc,
+                /*disable_dfb_implicit_sync_for_all=*/true),
         });
     }
 
@@ -6013,7 +6117,6 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         std::vector<m2::TensorBinding> tb = {
             m2::TensorBinding{.tensor_parameter_name = RO_IN1_TENSOR, .accessor_name = "in1"},
             m2::TensorBinding{.tensor_parameter_name = RO_OUT_TENSOR, .accessor_name = "out"},
-            m2::TensorBinding{.tensor_parameter_name = RO_SPARSITY_TENSOR, .accessor_name = "sparsity"},
         };
         if (bias_tensor.has_value()) {
             b.push_back(m2::DFBBinding{
@@ -6037,6 +6140,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
             {"in1_mcast_num_cores", 0u},
             {"KtNt", K * N},
             {"batch", in0_B},
+            {"out_block_num_tiles", out_block_tiles},
             {"bcast_B", (uint32_t)bcast_batch},
             {"batchB", 0u},
             {"sparsity_pagesize", 0u},
@@ -6098,11 +6202,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
             // reads/output-writes run on the opposite NOC from the in0 mcast (NOC1) — legacy parity.
             // The bare WRITER hint resolves to NOC1 here and the writes never leave the NIU
             // (npw_sent=0), hanging the final barrier.
-            .hw_config =
-                m2::DataMovementHardwareConfig{
-                    .gen1_config =
-                        m2::DataMovementHardwareConfig::Gen1Config{
-                            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = in1_noc}},
+            .hw_config = CMAKE_UNIQUE_NAMESPACE::make_datamovement_hardware_config(
+                device.arch(),
+                tt::tt_metal::DataMovementProcessor::RISCV_0,
+                in1_noc,
+                /*disable_dfb_implicit_sync_for_all=*/true),
         });
     }
 
@@ -6128,7 +6232,6 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         bias_tensor.has_value(),
         in1_per_core_w,
         row_broadcast_bias,
-        fused_activation,
         mm_kernel_defines,
         compute_hw_config));
 
@@ -6202,7 +6305,17 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
 
     CoreCoord start_core_noc = top_left_core_physical;
     CoreCoord end_core_noc = bottom_right_core_physical;
-    if (in0_noc == tt::tt_metal::NOC::NOC_1) {
+    // A multicast rectangle must be specified with start <= end. Two arch paths:
+    //  * WH/BH (2 NOCs, torus): a NOC_1 multicast runs high->low, so swap start/end (unchanged).
+    //  * Quasar (single NOC, non-torus): ascending regardless of NOC. in0_noc defaults to NOC_1 on Quasar
+    //    too, so the WH/BH swap would degenerate the rectangle to [max..min] and hang the sender on mcast
+    //    acks. Force ascending via component-wise min/max. (#48552)
+    if (device.arch() == tt::ARCH::QUASAR) {
+        CoreCoord lo = {std::min(start_core_noc.x, end_core_noc.x), std::min(start_core_noc.y, end_core_noc.y)};
+        CoreCoord hi = {std::max(start_core_noc.x, end_core_noc.x), std::max(start_core_noc.y, end_core_noc.y)};
+        start_core_noc = lo;
+        end_core_noc = hi;
+    } else if (in0_noc == tt::tt_metal::NOC::NOC_1) {
         std::swap(start_core_noc, end_core_noc);
     }
 
@@ -6224,7 +6337,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         uint32_t output_idx_y = i / num_blocks_x;
 
         if (in0_is_sharded) {
-            m2::AdvancedKernelRunArgs::Varargs v;
+            m2::experimental::AdvancedKernelRunArgs::Varargs v;
             v.reserve(in0_sharded_num_varargs);
             for (auto x : in0_mcast_noc_x) {
                 v.push_back(x);
@@ -6232,92 +6345,103 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
             for (auto y : in0_mcast_noc_y) {
                 v.push_back(y);
             }
-            m2::KernelRunArgs::RuntimeArgValues leading = {
-                {"sender_id", i},
-                {"in0_mcast_dest_noc_start_x", (uint32_t)start_core_noc.x},
-                {"in0_mcast_dest_noc_start_y", (uint32_t)start_core_noc.y},
-                {"in0_mcast_dest_noc_end_x", (uint32_t)end_core_noc.x},
-                {"in0_mcast_dest_noc_end_y", (uint32_t)end_core_noc.y},
-            };
+            m2::KernelRunArgs* in0_sharded_run_args = nullptr;
             if (i < num_cores_with_work) {
-                in0_sender_run_args.runtime_arg_values.push_back(
-                    m2::KernelRunArgs::NodeRuntimeArgs{.node = core, .args = leading});
-                in0_sender_run_args.advanced_options.runtime_varargs.emplace(core, v);
+                in0_sharded_run_args = &in0_sender_run_args;
             } else if (i < in0_mcast_receiver_num_dests) {
-                in0_no_work_in_recv_run_args.runtime_arg_values.push_back(
-                    m2::KernelRunArgs::NodeRuntimeArgs{.node = core, .args = leading});
-                in0_no_work_in_recv_run_args.advanced_options.runtime_varargs.emplace(core, v);
+                in0_sharded_run_args = &in0_no_work_in_recv_run_args;
             } else {
-                in0_no_work_not_in_recv_run_args.runtime_arg_values.push_back(
-                    m2::KernelRunArgs::NodeRuntimeArgs{.node = core, .args = leading});
-                in0_no_work_not_in_recv_run_args.advanced_options.runtime_varargs.emplace(core, v);
+                in0_sharded_run_args = &in0_no_work_not_in_recv_run_args;
             }
+            m2::AddRuntimeArgsForNode(
+                in0_sharded_run_args->runtime_arg_values,
+                core,
+                {
+                    {"sender_id", i},
+                    {"in0_mcast_dest_noc_start_x", (uint32_t)start_core_noc.x},
+                    {"in0_mcast_dest_noc_start_y", (uint32_t)start_core_noc.y},
+                    {"in0_mcast_dest_noc_end_x", (uint32_t)end_core_noc.x},
+                    {"in0_mcast_dest_noc_end_y", (uint32_t)end_core_noc.y},
+                });
+            in0_sharded_run_args->advanced_options.runtime_varargs.emplace(core, v);
         } else if (core == start_core) {
-            in0_sender_run_args.runtime_arg_values.push_back(m2::KernelRunArgs::NodeRuntimeArgs{
-                .node = core,
-                .args =
-                    {
-                        {"in0_tensor_start_tile_id", (uint32_t)in0_tensor_start_tile_id_stride * output_idx_y},
-                        {"in0_mcast_dest_noc_start_x", (uint32_t)start_core_noc.x},
-                        {"in0_mcast_dest_noc_start_y", (uint32_t)start_core_noc.y},
-                        {"in0_mcast_dest_noc_end_x", (uint32_t)end_core_noc.x},
-                        {"in0_mcast_dest_noc_end_y", (uint32_t)end_core_noc.y},
-                        {"last_block_h", in0_last_out_block_h},
-                        {"sparsity_addr", 0u},
-                    },
-            });
+            m2::KernelRunArgs::RuntimeArgValues& in0_sender_rtas = in0_sender_run_args.runtime_arg_values;
+            m2::AddRuntimeArgsForNode(
+                in0_sender_rtas,
+                core,
+                {
+                    {"in0_tensor_start_tile_id", (uint32_t)in0_tensor_start_tile_id_stride * output_idx_y},
+                    {"in0_mcast_dest_noc_start_x", (uint32_t)start_core_noc.x},
+                    {"in0_mcast_dest_noc_start_y", (uint32_t)start_core_noc.y},
+                    {"in0_mcast_dest_noc_end_x", (uint32_t)end_core_noc.x},
+                    {"in0_mcast_dest_noc_end_y", (uint32_t)end_core_noc.y},
+                    {"last_block_h", in0_last_out_block_h},
+                    {"sparsity_addr", 0u},
+                });
         } else if (has_in0_receiver) {
-            in0_receiver_run_args.runtime_arg_values.push_back(m2::KernelRunArgs::NodeRuntimeArgs{
-                .node = core,
-                .args =
-                    {
-                        {"in0_mcast_sender_noc_x", (uint32_t)top_left_core_physical.x},
-                        {"in0_mcast_sender_noc_y", (uint32_t)top_left_core_physical.y},
-                    },
-            });
+            m2::KernelRunArgs::RuntimeArgValues& in0_receiver_rtas = in0_receiver_run_args.runtime_arg_values;
+            m2::AddRuntimeArgsForNode(
+                in0_receiver_rtas,
+                core,
+                {
+                    {"in0_mcast_sender_noc_x", (uint32_t)top_left_core_physical.x},
+                    {"in0_mcast_sender_noc_y", (uint32_t)top_left_core_physical.y},
+                });
         }
 
         if (i < num_cores_with_work) {
-            m2::KernelRunArgs::RuntimeArgValues args = {
-                {"in1_tensor_start_tile_id", (uint32_t)in1_tensor_start_tile_id_stride * output_idx_x},
-                {"in1_mcast_dest_noc_start_x", 0u},
-                {"in1_mcast_dest_noc_start_y", 0u},
-                {"in1_mcast_dest_noc_end_x", 0u},
-                {"in1_mcast_dest_noc_end_y", 0u},
-                {"sparsity_addr", 0u},
-                {"out_tensor_start_tile_id", ((uint32_t)output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
-            };
+            m2::KernelRunArgs::RuntimeArgValues& in1_sender_writer_rtas = in1_sender_writer_run_args.runtime_arg_values;
+            m2::AddRuntimeArgsForNode(
+                in1_sender_writer_rtas,
+                core,
+                {
+                    {"in1_tensor_start_tile_id", (uint32_t)in1_tensor_start_tile_id_stride * output_idx_x},
+                    {"in1_mcast_dest_noc_start_x", 0u},
+                    {"in1_mcast_dest_noc_start_y", 0u},
+                    {"in1_mcast_dest_noc_end_x", 0u},
+                    {"in1_mcast_dest_noc_end_y", 0u},
+                    {"sparsity_addr", 0u},
+                    {"out_tensor_start_tile_id",
+                     ((uint32_t)output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
+                });
             if (output_idx_x == num_blocks_x - 1) {
-                args.insert({"last_block_w", last_out_block_w});
-                args.insert({"out_num_nonzero_subblocks_h", in0_last_block_num_nonzero_subblocks_h});
-                args.insert({"out_last_subblock_h", in0_last_subblock_of_last_block_h});
-                args.insert({"padded_block_tiles_h_skip", in0_last_block_padded_block_tiles_h_skip});
-                args.insert({"out_num_nonzero_subblocks_w", out_block_w / out_subblock_w});
-                args.insert({"out_last_num_nonzero_subblocks_w", last_block_num_nonzero_subblocks_w});
-                args.insert({"out_last_subblock_w", last_subblock_of_last_block_w});
-                args.insert({"padded_subblock_tiles_addr_skip", last_block_padded_subblock_tiles_addr_skip});
-                args.insert({"padded_block_tiles_w_skip", last_block_padded_block_tiles_w_skip});
+                m2::AddRuntimeArgsForNode(
+                    in1_sender_writer_rtas,
+                    core,
+                    {
+                        {"last_block_w", last_out_block_w},
+                        {"out_num_nonzero_subblocks_h", in0_last_block_num_nonzero_subblocks_h},
+                        {"out_last_subblock_h", in0_last_subblock_of_last_block_h},
+                        {"padded_block_tiles_h_skip", in0_last_block_padded_block_tiles_h_skip},
+                        {"out_num_nonzero_subblocks_w", out_block_w / out_subblock_w},
+                        {"out_last_num_nonzero_subblocks_w", last_block_num_nonzero_subblocks_w},
+                        {"out_last_subblock_w", last_subblock_of_last_block_w},
+                        {"padded_subblock_tiles_addr_skip", last_block_padded_subblock_tiles_addr_skip},
+                        {"padded_block_tiles_w_skip", last_block_padded_block_tiles_w_skip},
+                    });
             } else {
-                args.insert({"last_block_w", out_block_w});
-                args.insert({"out_num_nonzero_subblocks_h", in0_last_block_num_nonzero_subblocks_h});
-                args.insert({"out_last_subblock_h", in0_last_subblock_of_last_block_h});
-                args.insert({"padded_block_tiles_h_skip", in0_last_block_padded_block_tiles_h_skip});
-                args.insert({"out_num_nonzero_subblocks_w", out_block_w / out_subblock_w});
-                args.insert({"out_last_num_nonzero_subblocks_w", out_block_w / out_subblock_w});
-                args.insert({"out_last_subblock_w", out_subblock_w});
-                args.insert({"padded_subblock_tiles_addr_skip", 0u});
-                args.insert({"padded_block_tiles_w_skip", 0u});
+                m2::AddRuntimeArgsForNode(
+                    in1_sender_writer_rtas,
+                    core,
+                    {
+                        {"last_block_w", out_block_w},
+                        {"out_num_nonzero_subblocks_h", in0_last_block_num_nonzero_subblocks_h},
+                        {"out_last_subblock_h", in0_last_subblock_of_last_block_h},
+                        {"padded_block_tiles_h_skip", in0_last_block_padded_block_tiles_h_skip},
+                        {"out_num_nonzero_subblocks_w", out_block_w / out_subblock_w},
+                        {"out_last_num_nonzero_subblocks_w", out_block_w / out_subblock_w},
+                        {"out_last_subblock_w", out_subblock_w},
+                        {"padded_subblock_tiles_addr_skip", 0u},
+                        {"padded_block_tiles_w_skip", 0u},
+                    });
             }
             if (bias_tensor.has_value()) {
-                args.insert({"in3_tensor_start_tile_id", (uint32_t)per_core_N * output_idx_x});
+                in1_sender_writer_rtas["in3_tensor_start_tile_id"][core] = (uint32_t)per_core_N * output_idx_x;
             }
             if (!output_is_sharded) {
-                args.insert(
-                    {"last_num_blocks_w_dim",
-                     output_idx_x == num_blocks_x - 1 ? last_out_num_blocks_w : out_num_blocks_x});
+                in1_sender_writer_rtas["last_num_blocks_w_dim"][core] =
+                    output_idx_x == num_blocks_x - 1 ? last_out_num_blocks_w : out_num_blocks_x;
             }
-            in1_sender_writer_run_args.runtime_arg_values.push_back(
-                m2::KernelRunArgs::NodeRuntimeArgs{.node = core, .args = std::move(args)});
         }
     }
 
@@ -6346,7 +6470,6 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
     run_args.tensor_args.emplace(RO_IN0_TENSOR, in0_tensor);
     run_args.tensor_args.emplace(RO_IN1_TENSOR, in1_tensor);
     run_args.tensor_args.emplace(RO_OUT_TENSOR, out_tensor);
-    run_args.tensor_args.emplace(RO_SPARSITY_TENSOR, in0_tensor);  // inert alias
     if (bias_tensor.has_value()) {
         run_args.tensor_args.emplace(RO_BIAS_TENSOR, *bias_tensor);
     }
@@ -6370,9 +6493,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
 // mcast_in1 (ProgramArtifacts). Mirrors create_program_mcast_in1_descriptor.
 // ---------------------------------------------------------------------------------------------------
 ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
-    const tt::tt_metal::Tensor& a,
-    tt_metal::IDevice* device,
-    MathFidelity math_fidelity,
+    const ttnn::Tensor& a,
+    const tt_metal::distributed::MeshDevice& device,
+    tt::tt_metal::MathFidelity math_fidelity,
     bool fp32_dest_acc_en,
     bool math_approx_mode,
     bool packer_l1_acc,
@@ -6417,24 +6540,32 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     const bool fuse_op = false;
 
     uint32_t num_blocks = K / in0_block_w;
-    bool packer_l1_acc_en = packer_l1_acc && (((bias_tensor.has_value()) && num_blocks > 1) || (num_blocks > 2));
+    // Honor packer_l1_acc whenever partials are kept between K blocks. The partials CB takes the output
+    // format without it, which rounds partial sums through a block-float output (e.g. two K blocks).
+    bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    tt::DataFormat interm0_data_format = operations::experimental::quasar::matmul::utilities::get_interm_data_format(
+        packer_l1_acc_en, fp32_dest_acc_en, output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
     uint32_t bias_single_tile_size = bias_tile.get_tile_size(bias_data_format);
 
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
-    uint32_t in0_aligned_tile_size =
-        in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
-    uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
+    // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
+    // tensor-backed sharded operands keep their natural stride.
+    const uint32_t in0_aligned_tile_size =
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
+    const uint32_t in1_aligned_tile_size =
+        operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(device, in1_single_tile_size);
     uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
-    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h);
+    // A sharded output can share its region with the partials only when the core computes a single output
+    // block: spill and reload advance the region's pointers by one block, which only wraps back to the start
+    // when the region holds exactly one block (#58046).
+    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h || per_core_N != out_block_w);
 
     uint32_t in0_block_h = out_block_h;
     uint32_t in1_block_w = out_block_w;
@@ -6469,7 +6600,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     if (in0_is_sharded) {
         in0_shard_height_in_tiles = in0_tensor.shard_spec()->shape[0] / in0_tile.get_height();
         in0_shard_width_in_tiles = in0_tensor.shard_spec()->shape[1] / in0_tile.get_width();
-        if (in0_shard_width_in_tiles / in0_block_w > 1) {
+        // Do a real per-block copy (not point the in0 buffer at L1) when K needs splitting, or when there's more
+        // than 1 row-block AND col-block: a row-block's data is needed twice, but advancing lands on the wrong one.
+        if (in0_shard_width_in_tiles / in0_block_w > 1 || (in0_num_blocks_y > 1 && in1_num_blocks_x > 1)) {
             extract_shard_sub_blocks = true;
         }
     }
@@ -6529,8 +6662,8 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
 
     CoreCoord top_left_core = in1_mcast_receiver_cores_bounding_box.start_coord;
     CoreCoord bottom_right_core = in1_mcast_receiver_cores_bounding_box.end_coord;
-    auto top_left_core_physical = device->worker_core_from_logical_core(top_left_core);
-    auto bottom_right_core_physical = device->worker_core_from_logical_core(bottom_right_core);
+    auto top_left_core_physical = device.worker_core_from_logical_core(top_left_core);
+    auto bottom_right_core_physical = device.worker_core_from_logical_core(bottom_right_core);
 
     const auto& a_padded_shape =
         operations::experimental::quasar::matmul::utilities::get_matmul_tensor_padded_shape(a, transpose_a);
@@ -6569,11 +6702,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         mm_kernel_in1_receiver_writer_defines["FUSE_BIAS"] = "1";
     }
     if (fused_activation.has_value()) {
-        if (fused_activation.value().op_type == UnaryOpType::RELU) {
-            mm_kernel_defines["PACK_RELU"] = "1";
-        } else {
-            mm_kernel_defines["SFPU_ACTIVATION"] = "1";
-        }
+        TT_FATAL(
+            fused_activation.value().op_type == UnaryOpType::RELU,
+            "Quasar 1D matmul fused activation only supports RELU (packer); packer-thread SFPU "
+            "activations (SFPU_ACTIVATION) are not supported.");
+        mm_kernel_defines["PACK_RELU"] = "1";
     }
     if (packer_l1_acc_en) {
         mm_kernel_defines["PACKER_L1_ACC"] = "1";
@@ -6588,9 +6721,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         mm_kernel_defines["IN0_TRANSPOSE_TILE_PATH"] = "1";
     }
     ttnn::operations::compute_throttle_utils::add_stagger_defines_if_needed(
-        device->arch(), num_cores, mm_kernel_defines);
+        device.arch(), num_cores, mm_kernel_defines);
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
-        device->arch(), num_cores, mm_kernel_defines, throttle_level);
+        device.arch(), num_cores, mm_kernel_defines, throttle_level);
 
     if (in0_is_sharded) {
         mm_kernel_in0_sender_defines["IN0_SHARDED"] = "1";
@@ -6602,6 +6735,13 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         mm_kernel_in0_sender_defines["EXTRACT_SHARD_SUB_BLOCKS"] = "1";
     }
     if (output_is_sharded) {
+        // The in1 writer pops batch * out_shard_tiles tiles in one wait_front/pop_front call, which takes a uint16_t.
+        TT_FATAL(
+            in0_B * out_shard_tiles <= std::numeric_limits<uint16_t>::max(),
+            "matmul_multicore_reuse_mcast_1d: a sharded output of {} tiles per core exceeds the maximum of {} "
+            "supported by this program factory",
+            in0_B * out_shard_tiles,
+            std::numeric_limits<uint16_t>::max());
         mm_kernel_in1_sender_writer_defines["OUT_SHARDED"] = "1";
         mm_kernel_in1_receiver_writer_defines["OUT_SHARDED"] = "1";
     }
@@ -6611,12 +6751,10 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     }
 
     // ---- Tensor parameters ----
-    // Sparsity TensorParameter is inert (batchB == 0); aliases the in0 spec so tensor::sparsity binds.
     m2::Group<m2::TensorParameter> tensor_parameters = {
         m2::TensorParameter{.unique_id = RO_IN0_TENSOR, .spec = in0_tensor.tensor_spec()},
         m2::TensorParameter{.unique_id = RO_IN1_TENSOR, .spec = in1_tensor.tensor_spec()},
         m2::TensorParameter{.unique_id = RO_OUT_TENSOR, .spec = out_tensor.tensor_spec()},
-        m2::TensorParameter{.unique_id = RO_SPARSITY_TENSOR, .spec = in0_tensor.tensor_spec()},
     };
     if (bias_tensor.has_value()) {
         tensor_parameters.push_back(
@@ -6640,10 +6778,12 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     }
     // Sparsity scratch DFBs are a single-kernel DMA-landing self-loop (PRODUCER+CONSUMER on one DM
     // kernel), rejected by the Metal 2.0 DM-kernel self-loop validator. This factory never enables
-    // sparsity (batchB hardcoded 0; the sparse path is a separate factory), so the sparsity DFBs/
-    // bindings and the kernels' SPARSITY-gated cb_sparsity usage are absent. When the sparse matmul
-    // is ported to Metal 2.0, flip sparsity_enabled, define SPARSITY on the senders, and replace the
-    // self-loop with a scratchpad/LocalTensorAccessor.
+    // sparsity (batchB hardcoded 0; sparse matmul runs through ttnn.sparse_matmul), so the sparsity DFBs/
+    // bindings, the sparsity TensorParameter, and the kernels' SPARSITY-gated cb_sparsity / tensor::sparsity
+    // usage are absent. To enable sparsity here, flip sparsity_enabled, define
+    // SPARSITY on the senders, declare a sparsity TensorParameter bound to the real sparsity tensor
+    // (never an alias of an io tensor: the mesh adapter resolves each binding to its own tensor slot),
+    // and replace the self-loop with a scratchpad/LocalTensorAccessor.
     const bool sparsity_enabled = false;
     if (sparsity_enabled) {
         dataflow_buffers.push_back(m2::DataflowBufferSpec{
@@ -6737,19 +6877,36 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
             .unique_id = RO_IN1_RECEIVER_SEM, .target_nodes = CoreRangeSet(in1_mcast_receiver_cores_bounding_box)},
     };
 
-    m2::ComputeHardwareConfig compute_hw_config{
+    m2::ComputeHardwareConfig compute_hw_config = ttnn::to_compute_hardware_config(ttnn::ComputeKernelConfig{
         .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = false,
         .math_approx_mode = math_approx_mode,
-    };
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .dst_full_sync_en = false});
+    // With a 32-bit DST every consumed 32-bit DFB needs an explicit unpack mode, and cb_intermed0 holds 32-bit
+    // partials under fp32 accumulation. UnpackToDest reloads them between K blocks without the TF32 rounding of
+    // SrcA; the kernel wraps the copy in tile_regs_borrow/return. A fused bias add reads the partials as an FPU
+    // SrcA operand, which UnpackToDest cannot feed, so with a bias they stay UnpackToSrc (TF32 reload) until the
+    // bias path reads an alias DFB like the WH/BH factories (#50250, #67010).
+    const bool interm0_is_32bit = interm0_data_format == tt::DataFormat::Float32 ||
+                                  interm0_data_format == tt::DataFormat::Int32 ||
+                                  interm0_data_format == tt::DataFormat::UInt32;
+    if (fp32_dest_acc_en && interm0_is_32bit) {
+        compute_hw_config.unpack_modes.emplace(
+            RO_INTERM0_DFB, bias_tensor.has_value() ? m2::UnpackMode::UnpackToSrc : m2::UnpackMode::UnpackToDest);
+    }
 
     // The in1 sender multicasts weights/bias over a dest rectangle whose start/end are swapped based
     // on in1_noc (below). The in1 sender/receiver writer kernels MUST issue NoC ops on that same NOC,
     // or the rectangle is inverted for the actual NOC and the multicast degenerates (delivering only
     // to the corner cores -> receivers never get VALID -> hang). The legacy descriptor pins
     // in1 writers to RISCV_0 + in1_noc; mirror that here instead of leaving the NOC to the role hint.
-    const tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
+    const tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
+    // in0 sender is pinned to RISCV_1 + in0_noc (below). Leaving it to a plain READER role hint resolves to
+    // NOC_0, which collides with the in1 sender/receiver writers (RISCV_0 + in1_noc == NOC_0 on WH): both
+    // become dedicated-NOC DM kernels on NOC_0 on the same core, which the program-spec validator rejects
+    // (noc_inserted) and which hangs the device. in0_noc (DRAM-write pref) is the opposite NOC of in1_noc
+    // (DRAM-read pref), so this gives them distinct NOCs. Mirrors the mcast_in0 factory / legacy descriptor.
+    const tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
 
     m2::Group<m2::KernelSpec> kernels;
 
@@ -6786,7 +6943,6 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
             .tensor_bindings =
                 {
                     m2::TensorBinding{.tensor_parameter_name = RO_IN0_TENSOR, .accessor_name = "in0"},
-                    m2::TensorBinding{.tensor_parameter_name = RO_SPARSITY_TENSOR, .accessor_name = "sparsity"},
                 },
             .compile_time_args =
                 {
@@ -6829,7 +6985,13 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
                          "last_block_h",
                          "sparsity_addr",
                      }},
-            .hw_config = m2::DataMovementHardwareConfig{.role = m2::DataMovementRoleHint::READER},
+            // Pin RISCV_1 + in0_noc (not a plain READER hint -> NOC_0) so this does not collide with the
+            // in1 sender writer on NOC_0. See the in0_noc comment above.
+            .hw_config = CMAKE_UNIQUE_NAMESPACE::make_datamovement_hardware_config(
+                device.arch(),
+                tt::tt_metal::DataMovementProcessor::RISCV_1,
+                in0_noc,
+                /*disable_dfb_implicit_sync_for_all=*/true),
         });
     }
 
@@ -6856,7 +7018,6 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         std::vector<m2::TensorBinding> tb = {
             m2::TensorBinding{.tensor_parameter_name = RO_IN1_TENSOR, .accessor_name = "in1"},
             m2::TensorBinding{.tensor_parameter_name = RO_OUT_TENSOR, .accessor_name = "out"},
-            m2::TensorBinding{.tensor_parameter_name = RO_SPARSITY_TENSOR, .accessor_name = "sparsity"},
         };
         if (bias_tensor.has_value()) {
             b.push_back(m2::DFBBinding{
@@ -6880,6 +7041,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
             {"in1_mcast_num_cores", in1_mcast_receiver_num_cores - 1},
             {"KtNt", K * N},
             {"batch", reuse_in0_in_CB ? in1_B : in0_B},
+            {"out_block_num_tiles", out_block_tiles},
             {"bcast_B", (uint32_t)bcast_batch},
             {"batchB", 0u},
             {"sparsity_pagesize", 0u},
@@ -6936,11 +7098,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
             .runtime_arg_schema = {.runtime_arg_names = std::move(rta_names)},
             // Pin RISCV_0 + in1_noc (legacy parity): the multicast dest rectangle was swapped for
             // in1_noc, so the mcast must issue on in1_noc or it inverts and degenerates.
-            .hw_config =
-                m2::DataMovementHardwareConfig{
-                    .gen1_config =
-                        m2::DataMovementHardwareConfig::Gen1Config{
-                            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = in1_noc}},
+            .hw_config = CMAKE_UNIQUE_NAMESPACE::make_datamovement_hardware_config(
+                device.arch(),
+                tt::tt_metal::DataMovementProcessor::RISCV_0,
+                in1_noc,
+                /*disable_dfb_implicit_sync_for_all=*/true),
         });
     }
 
@@ -6965,6 +7127,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
             {"num_blocks_w_dim", out_num_blocks_x},
             {"num_blocks_h_dim", out_num_blocks_y},
             {"batch", reuse_in0_in_CB ? in1_B : in0_B},
+            {"out_block_num_tiles", out_block_tiles},
             {"out_tensor_stride_w", 1u},
             {"out_tensor_stride_h", N},
             {"out_tensor_next_subblock_stride_w", out_subblock_w},
@@ -7018,11 +7181,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
             .runtime_arg_schema = {.runtime_arg_names = std::move(in1_recv_rta_names)},
             // Pin RISCV_0 + in1_noc (legacy parity) so the receiver's NoC ops use the same NOC as
             // the sender's multicast geometry.
-            .hw_config =
-                m2::DataMovementHardwareConfig{
-                    .gen1_config =
-                        m2::DataMovementHardwareConfig::Gen1Config{
-                            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = in1_noc}},
+            .hw_config = CMAKE_UNIQUE_NAMESPACE::make_datamovement_hardware_config(
+                device.arch(),
+                tt::tt_metal::DataMovementProcessor::RISCV_0,
+                in1_noc,
+                /*disable_dfb_implicit_sync_for_all=*/true),
         });
     }
 
@@ -7048,7 +7211,6 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         bias_tensor.has_value(),
         in1_per_core_w,
         row_broadcast_bias,
-        fused_activation,
         mm_kernel_defines,
         compute_hw_config));
 
@@ -7097,28 +7259,35 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         }
         kernels.push_back(m2::KernelSpec{
             .unique_id = RO_NOOP_BRISC_KERNEL,
-            .source = std::filesystem::path("tt_metal/kernels/dataflow/blank.cpp"),
+            .source = std::filesystem::path(NOOP_DM_KERNEL_PATH),
             .dfb_bindings = std::move(noop_dm_dfb),
-            .hw_config =
-                m2::DataMovementHardwareConfig{
-                    .gen1_config =
-                        m2::DataMovementHardwareConfig::Gen1Config{
-                            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = in1_noc}},
+            .hw_config = CMAKE_UNIQUE_NAMESPACE::make_datamovement_hardware_config(
+                device.arch(),
+                tt::tt_metal::DataMovementProcessor::RISCV_0,
+                in1_noc,
+                /*disable_dfb_implicit_sync_for_all=*/true),
         });
         kernels.push_back(m2::KernelSpec{
             .unique_id = RO_NOOP_NCRISC_KERNEL,
-            .source = std::filesystem::path("tt_metal/kernels/dataflow/blank.cpp"),
-            .hw_config =
-                m2::DataMovementHardwareConfig{
-                    .gen1_config =
-                        m2::DataMovementHardwareConfig::Gen1Config{
-                            .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = in1_noc}},
+            .source = std::filesystem::path(NOOP_DM_KERNEL_PATH),
+            // RISCV_1 + in0_noc (not in1_noc): the BRISC noop above is RISCV_0 + in1_noc (== NOC_0 on WH), so
+            // pinning both to in1_noc puts two dedicated-NOC DM kernels on NOC_0 on the same noop core, which
+            // the program-spec validator rejects (noc_inserted). in0_noc is the opposite NOC -> distinct.
+            // Mirrors the worker-core split (in0 reader on in0_noc, in1 writer on in1_noc).
+            .hw_config = CMAKE_UNIQUE_NAMESPACE::make_datamovement_hardware_config(
+                device.arch(),
+                tt::tt_metal::DataMovementProcessor::RISCV_1,
+                in0_noc,
+                /*disable_dfb_implicit_sync_for_all=*/true),
         });
+        // The noop compute does not bind the partials DFB, and unpack_modes may only name bound DFBs.
+        m2::ComputeHardwareConfig noop_compute_hw_config = compute_hw_config;
+        noop_compute_hw_config.unpack_modes.erase(RO_INTERM0_DFB);
         kernels.push_back(m2::KernelSpec{
             .unique_id = RO_NOOP_COMPUTE_KERNEL,
-            .source = std::filesystem::path("tt_metal/kernels/compute/blank.cpp"),
+            .source = std::filesystem::path(NOOP_COMPUTE_KERNEL_PATH),
             .dfb_bindings = std::move(noop_compute_dfb),
-            .hw_config = compute_hw_config,
+            .hw_config = std::move(noop_compute_hw_config),
         });
         work_units.push_back(m2::WorkUnitSpec{
             .name = "wu_noop",
@@ -7137,10 +7306,32 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     uint32_t last_block_padded_block_tiles_h_skip =
         (out_block_h / out_subblock_h - last_block_num_nonzero_subblocks_h) * (out_block_w * out_subblock_h);
 
+    // W-dim padding parameters for the last block in X (ported from tt-metal PR #48923). Without these,
+    // the receiver-writer emits full per_core_N-wide writes for the last X block when N % per_core_N != 0,
+    // -> OOB writes past the tensor extent on the far banks (can hang). The 2D factory already handles this.
+    uint32_t last_per_core_N = N % per_core_N == 0 ? per_core_N : N % per_core_N;
+    uint32_t last_out_block_w = last_per_core_N % out_block_w == 0 ? out_block_w : last_per_core_N % out_block_w;
+    uint32_t last_block_num_nonzero_subblocks_w = ((last_out_block_w - 1) / out_subblock_w) + 1;
+    uint32_t last_subblock_of_last_block_w =
+        last_out_block_w % out_subblock_w == 0 ? out_subblock_w : last_out_block_w % out_subblock_w;
+    uint32_t last_block_padded_subblock_tiles_addr_skip =
+        output_single_tile_size * (out_subblock_w - last_subblock_of_last_block_w);
+    uint32_t last_block_padded_block_tiles_w_skip =
+        (out_subblock_w * out_subblock_h) * (out_block_w / out_subblock_w - last_block_num_nonzero_subblocks_w);
+
     CoreCoord start_core_noc = bottom_right_core_physical;
     CoreCoord end_core_noc = top_left_core_physical;
     // in1_noc is defined above (hoisted before kernel creation so the in1 writers pin the same NOC).
-    if (in1_noc == tt::tt_metal::NOC::NOC_0) {
+    // A multicast rectangle must be specified with start <= end. Two arch paths (see the in0 note above):
+    //  * WH/BH: an in1 NOC_0 multicast runs high->low, so swap start/end (unchanged).
+    //  * Quasar (single NOC, non-torus): force ascending via component-wise min/max regardless of NOC,
+    //    else the reversed [max..min] rectangle hangs the sender on mcast acks. (#48552)
+    if (device.arch() == tt::ARCH::QUASAR) {
+        CoreCoord lo = {std::min(start_core_noc.x, end_core_noc.x), std::min(start_core_noc.y, end_core_noc.y)};
+        CoreCoord hi = {std::max(start_core_noc.x, end_core_noc.x), std::max(start_core_noc.y, end_core_noc.y)};
+        start_core_noc = lo;
+        end_core_noc = hi;
+    } else if (in1_noc == tt::tt_metal::NOC::NOC_0) {
         std::swap(start_core_noc, end_core_noc);
     }
 
@@ -7156,82 +7347,94 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         uint32_t output_idx_y = i % num_blocks_y;
 
         if (core == start_core) {
-            m2::KernelRunArgs::RuntimeArgValues args = {
-                {"in1_tensor_start_tile_id", (uint32_t)in1_tensor_start_tile_id_stride * output_idx_x},
-                {"in1_mcast_dest_noc_start_x", (uint32_t)start_core_noc.x},
-                {"in1_mcast_dest_noc_start_y", (uint32_t)start_core_noc.y},
-                {"in1_mcast_dest_noc_end_x", (uint32_t)end_core_noc.x},
-                {"in1_mcast_dest_noc_end_y", (uint32_t)end_core_noc.y},
-                {"sparsity_addr", 0u},
-                {"out_tensor_start_tile_id", ((uint32_t)output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
-                {"last_block_w", out_block_w},
-                {"out_num_nonzero_subblocks_h", out_block_h / out_subblock_h},
-                {"out_last_subblock_h", out_subblock_h},
-                {"padded_block_tiles_h_skip", 0u},
-                {"out_num_nonzero_subblocks_w", out_block_w / out_subblock_w},
-                {"out_last_num_nonzero_subblocks_w", out_block_w / out_subblock_w},
-                {"out_last_subblock_w", out_subblock_w},
-                {"padded_subblock_tiles_addr_skip", 0u},
-                {"padded_block_tiles_w_skip", 0u},
-            };
+            m2::KernelRunArgs::RuntimeArgValues& in1_sender_writer_rtas = in1_sender_writer_run_args.runtime_arg_values;
+            m2::AddRuntimeArgsForNode(
+                in1_sender_writer_rtas,
+                core,
+                {
+                    {"in1_tensor_start_tile_id", (uint32_t)in1_tensor_start_tile_id_stride * output_idx_x},
+                    {"in1_mcast_dest_noc_start_x", (uint32_t)start_core_noc.x},
+                    {"in1_mcast_dest_noc_start_y", (uint32_t)start_core_noc.y},
+                    {"in1_mcast_dest_noc_end_x", (uint32_t)end_core_noc.x},
+                    {"in1_mcast_dest_noc_end_y", (uint32_t)end_core_noc.y},
+                    {"sparsity_addr", 0u},
+                    {"out_tensor_start_tile_id",
+                     ((uint32_t)output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
+                    {"last_block_w", out_block_w},
+                    {"out_num_nonzero_subblocks_h", out_block_h / out_subblock_h},
+                    {"out_last_subblock_h", out_subblock_h},
+                    {"padded_block_tiles_h_skip", 0u},
+                    {"out_num_nonzero_subblocks_w", out_block_w / out_subblock_w},
+                    {"out_last_num_nonzero_subblocks_w", out_block_w / out_subblock_w},
+                    {"out_last_subblock_w", out_subblock_w},
+                    {"padded_subblock_tiles_addr_skip", 0u},
+                    {"padded_block_tiles_w_skip", 0u},
+                });
             if (bias_tensor.has_value()) {
-                args.insert({"in3_tensor_start_tile_id", (uint32_t)per_core_N * output_idx_x});
+                in1_sender_writer_rtas["in3_tensor_start_tile_id"][core] = (uint32_t)per_core_N * output_idx_x;
             }
             if (!output_is_sharded) {
-                args.insert({"last_num_blocks_w_dim", out_num_blocks_x});
+                in1_sender_writer_rtas["last_num_blocks_w_dim"][core] = out_num_blocks_x;
             }
-            in1_sender_writer_run_args.runtime_arg_values.push_back(
-                m2::KernelRunArgs::NodeRuntimeArgs{.node = core, .args = std::move(args)});
         } else if (has_in1_receiver) {
-            m2::KernelRunArgs::RuntimeArgValues args = {
-                {"in1_mcast_sender_noc_x", (uint32_t)top_left_core_physical.x},
-                {"in1_mcast_sender_noc_y", (uint32_t)top_left_core_physical.y},
-                {"out_tensor_start_tile_id", ((uint32_t)output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
-            };
-            if (output_idx_y == num_blocks_y - 1) {
-                args.insert({"out_num_nonzero_subblocks_h", out_block_h / out_subblock_h});
-                args.insert({"out_last_num_nonzero_subblocks_h", last_block_num_nonzero_subblocks_h});
-                args.insert({"out_last_subblock_h", last_subblock_of_last_block_h});
-                args.insert({"padded_block_tiles_h_skip", last_block_padded_block_tiles_h_skip});
-                args.insert({"out_num_nonzero_subblocks_w", out_block_w / out_subblock_w});
-                args.insert({"out_last_num_nonzero_subblocks_w", out_block_w / out_subblock_w});
-                args.insert({"out_last_subblock_w", out_subblock_w});
-                args.insert({"padded_subblock_tiles_addr_skip", 0u});
-                args.insert({"padded_block_tiles_w_skip", 0u});
-            } else {
-                args.insert({"out_num_nonzero_subblocks_h", out_block_h / out_subblock_h});
-                args.insert({"out_last_num_nonzero_subblocks_h", out_block_h / out_subblock_h});
-                args.insert({"out_last_subblock_h", out_subblock_h});
-                args.insert({"padded_block_tiles_h_skip", 0u});
-                args.insert({"out_num_nonzero_subblocks_w", out_block_w / out_subblock_w});
-                args.insert({"out_last_num_nonzero_subblocks_w", out_block_w / out_subblock_w});
-                args.insert({"out_last_subblock_w", out_subblock_w});
-                args.insert({"padded_subblock_tiles_addr_skip", 0u});
-                args.insert({"padded_block_tiles_w_skip", 0u});
+            m2::KernelRunArgs::RuntimeArgValues& in1_receiver_writer_rtas =
+                in1_receiver_writer_run_args.runtime_arg_values;
+            m2::AddRuntimeArgsForNode(
+                in1_receiver_writer_rtas,
+                core,
+                {
+                    {"in1_mcast_sender_noc_x", (uint32_t)top_left_core_physical.x},
+                    {"in1_mcast_sender_noc_y", (uint32_t)top_left_core_physical.y},
+                    {"out_tensor_start_tile_id",
+                     ((uint32_t)output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
+                });
+            {
+                // H-dim tail depends on output_idx_y == num_blocks_y - 1; W-dim tail depends on
+                // output_idx_x == num_blocks_x - 1. Independent (PR #48923).
+                bool last_y = (output_idx_y == num_blocks_y - 1);
+                bool last_x = (output_idx_x == num_blocks_x - 1);
+                m2::AddRuntimeArgsForNode(
+                    in1_receiver_writer_rtas,
+                    core,
+                    {
+                        {"out_num_nonzero_subblocks_h", out_block_h / out_subblock_h},
+                        {"out_last_num_nonzero_subblocks_h",
+                         last_y ? last_block_num_nonzero_subblocks_h : out_block_h / out_subblock_h},
+                        {"out_last_subblock_h", last_y ? last_subblock_of_last_block_h : out_subblock_h},
+                        {"padded_block_tiles_h_skip", last_y ? last_block_padded_block_tiles_h_skip : 0u},
+                        {"out_num_nonzero_subblocks_w", out_block_w / out_subblock_w},
+                        {"out_last_num_nonzero_subblocks_w",
+                         last_x ? last_block_num_nonzero_subblocks_w : out_block_w / out_subblock_w},
+                        {"out_last_subblock_w", last_x ? last_subblock_of_last_block_w : out_subblock_w},
+                        {"padded_subblock_tiles_addr_skip", last_x ? last_block_padded_subblock_tiles_addr_skip : 0u},
+                        {"padded_block_tiles_w_skip", last_x ? last_block_padded_block_tiles_w_skip : 0u},
+                    });
             }
             if (!output_is_sharded) {
-                args.insert(
-                    {"last_num_blocks_h_dim",
-                     output_idx_y == num_blocks_y - 1 ? last_out_num_blocks_h : out_num_blocks_y});
-                args.insert({"last_num_blocks_w_dim", out_num_blocks_x});
+                m2::AddRuntimeArgsForNode(
+                    in1_receiver_writer_rtas,
+                    core,
+                    {
+                        {"last_num_blocks_h_dim",
+                         output_idx_y == num_blocks_y - 1 ? last_out_num_blocks_h : out_num_blocks_y},
+                        {"last_num_blocks_w_dim", out_num_blocks_x},
+                    });
             }
-            in1_receiver_writer_run_args.runtime_arg_values.push_back(
-                m2::KernelRunArgs::NodeRuntimeArgs{.node = core, .args = std::move(args)});
         }
 
-        in0_sender_run_args.runtime_arg_values.push_back(m2::KernelRunArgs::NodeRuntimeArgs{
-            .node = core,
-            .args =
-                {
-                    {"in0_tensor_start_tile_id", (uint32_t)in0_tensor_start_tile_id_stride * output_idx_y},
-                    {"in0_mcast_dest_noc_start_x", 0u},
-                    {"in0_mcast_dest_noc_start_y", 0u},
-                    {"in0_mcast_dest_noc_end_x", 0u},
-                    {"in0_mcast_dest_noc_end_y", 0u},
-                    {"last_block_h", per_core_M},
-                    {"sparsity_addr", 0u},
-                },
-        });
+        m2::KernelRunArgs::RuntimeArgValues& in0_sender_rtas = in0_sender_run_args.runtime_arg_values;
+        m2::AddRuntimeArgsForNode(
+            in0_sender_rtas,
+            core,
+            {
+                {"in0_tensor_start_tile_id", (uint32_t)in0_tensor_start_tile_id_stride * output_idx_y},
+                {"in0_mcast_dest_noc_start_x", 0u},
+                {"in0_mcast_dest_noc_start_y", 0u},
+                {"in0_mcast_dest_noc_end_x", 0u},
+                {"in0_mcast_dest_noc_end_y", 0u},
+                {"last_block_h", per_core_M},
+                {"sparsity_addr", 0u},
+            });
     }
 
     run_args.kernel_run_args.push_back(std::move(in0_sender_run_args));
@@ -7243,7 +7446,6 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     run_args.tensor_args.emplace(RO_IN0_TENSOR, in0_tensor);
     run_args.tensor_args.emplace(RO_IN1_TENSOR, in1_tensor);
     run_args.tensor_args.emplace(RO_OUT_TENSOR, out_tensor);
-    run_args.tensor_args.emplace(RO_SPARSITY_TENSOR, in0_tensor);  // inert alias
     if (bias_tensor.has_value()) {
         run_args.tensor_args.emplace(RO_BIAS_TENSOR, *bias_tensor);
     }
@@ -7263,6 +7465,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     };
 }
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
 ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFactory::create_program_artifacts(
@@ -7329,10 +7532,10 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
         bias_data_format = tt_metal::datatype_to_dataformat_converter(c.dtype());
     }
 
-    tt_metal::IDevice* device = &in0_tensor.mutable_device();
+    const tt_metal::distributed::MeshDevice& device = in0_tensor.device();
 
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
-        get_compute_kernel_config_args(device->arch(), compute_kernel_config);
+        get_compute_kernel_config_args(device.arch(), compute_kernel_config);
     (void)dst_full_sync_en;
 
     const auto in0_B = fuse_batch ? 1 : get_batch_size(a_shape_padded);
@@ -7359,7 +7562,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
 
     CoreCoord sub_device_start_core = program_config.allowed_worker_cores.value().bounding_box().start_coord;
     if (operation_attributes.sub_device_id.has_value()) {
-        auto sd_worker_cores = device->worker_cores(
+        auto sd_worker_cores = device.worker_cores(
             tt::tt_metal::HalProgrammableCoreType::TENSIX, operation_attributes.sub_device_id.value());
         auto bbox = sd_worker_cores.bounding_box();
         TT_FATAL(
@@ -7380,7 +7583,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
     }
 
     if (mcast_in0) {
-        return create_program_mcast_in0_artifacts(
+        return CMAKE_UNIQUE_NAMESPACE::create_program_mcast_in0_artifacts(
             a,
             device,
             math_fidelity,
@@ -7425,7 +7628,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
             fused_matmul_bias_row_broadcastable(bias),
             sub_device_start_core);
     }
-    return create_program_mcast_in1_artifacts(
+    return CMAKE_UNIQUE_NAMESPACE::create_program_mcast_in1_artifacts(
         a,
         device,
         math_fidelity,
@@ -7562,7 +7765,7 @@ MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory::create_mesh_workload(
             }
             auto mesh_grid = pc.allowed_worker_cores.value().bounding_box().grid_size();
             DeviceComputeKernelConfig ckc = attributes.compute_kernel_config.value();
-            tt_metal::Program program{};
+            tt_metal::Program program = tt_metal::CreateProgram(*tensor_args.input_tensors.at(0).device());
             std::optional<ttnn::experimental::ccl::MatmulFusedOpSignaler> empty_signaler = std::nullopt;
             auto b_tensors =
                 std::vector<Tensor>{tensor_args.input_tensors.begin() + 1, tensor_args.input_tensors.end()};

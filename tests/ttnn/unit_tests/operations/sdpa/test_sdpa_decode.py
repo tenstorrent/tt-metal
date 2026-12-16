@@ -13,6 +13,8 @@ import numpy as np
 import pytest
 import ttnn
 
+from tests.ttnn.utils_for_testing import assert_with_pcc
+
 from tests.ttnn.unit_tests.operations.sdpa.sdpa_test_utils import (
     num_to_corerange,
     run_test_sdpa_decode_single_iter,
@@ -28,6 +30,48 @@ def reset_seeds():
     np.random.seed(213919)
     random.seed(213919)
     yield
+
+
+def test_sdpa_decode_fp32_half_sync_cross_core_reduction(device):
+    """#56171: merging two KV chunks used five DST slots, but FP32 half-sync has four."""
+    torch.manual_seed(0)
+    heads, kv_heads, head_dim, cache = 8, 2, 128, 128
+    q = torch.randn(1, 1, heads, head_dim)
+    k = torch.randn(1, kv_heads, cache, head_dim)
+    v = torch.randn(1, kv_heads, cache, head_dim)
+    tq, tk, tv = (ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for t in (q, k, v))
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(2, 2),
+        q_chunk_size=32,
+        k_chunk_size=32,
+        max_cores_per_head_batch=2,  # Two cores per KV head force cross-core correction at position 32.
+        exp_approx_mode=False,
+    )
+    compute_config = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+        dst_full_sync_en=False,
+    )
+    # Position 31 stays within one chunk; position 32 activates the second core
+    # and previously corrupted the result in the fused softmax correction.
+    for cur_pos in (31, 32):
+        out = ttnn.transformer.scaled_dot_product_attention_decode(
+            tq,
+            tk,
+            tv,
+            cur_pos=[cur_pos],
+            is_causal=True,
+            program_config=program_config,
+            compute_kernel_config=compute_config,
+        )
+        valid_k = k[:, :, : cur_pos + 1].repeat_interleave(heads // kv_heads, dim=1)
+        valid_v = v[:, :, : cur_pos + 1].repeat_interleave(heads // kv_heads, dim=1)
+        ref = torch.nn.functional.scaled_dot_product_attention(q.permute(0, 2, 1, 3), valid_k, valid_v)
+        actual = ttnn.to_torch(out)[:, :, :heads]
+        assert_with_pcc(ref.permute(0, 2, 1, 3), actual, 0.999)
+        ttnn.deallocate(out)
 
 
 @pytest.mark.parametrize(
@@ -74,7 +118,6 @@ def test_sdpa_decode(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, single
     "b, nh, nkv, s, d, grid_size, cur_pos_tensor",
     ([2, 20, 20, 512, 64, (8, 8), True],),  # Whisper-large (nh not multiple of 32; grid must give num_cores/b <= nkv)
 )
-@pytest.mark.timeout(120)
 def test_sdpa_decode_non_tile_aligned_heads(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, cur_pos_tensor):
     """Regression test for models with num_heads not a multiple of 32 (e.g. Whisper-large with 20 heads).
 
@@ -112,6 +155,42 @@ def test_sdpa_decode_non_causal(device, b, nh, nkv, s, d, dtype, grid_size, q_dt
             device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, sharded_in=False, sharded_out=False, causal=False
         )
     assert device.cache_entries_counter.total == 1
+
+
+@pytest.mark.parametrize("num_chunks", [1, 2, 3], ids=["inactive-core", "one-per-core", "multiple-per-core"])
+def test_sdpa_decode_non_causal_chunk_distribution(device, num_chunks):
+    """Exercise both sides of the single-local-chunk specialization with two cores per KV head."""
+    torch.manual_seed(1234)
+    heads, kv_heads, head_dim, chunk_size = 8, 2, 64, 32
+    q = torch.randn(1, 1, heads, head_dim)
+    k = torch.randn(1, kv_heads, num_chunks * chunk_size, head_dim)
+    v = torch.randn_like(k)
+    tq, tk, tv = (ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for t in (q, k, v))
+    out = ttnn.transformer.scaled_dot_product_attention_decode(
+        tq,
+        tk,
+        tv,
+        is_causal=False,
+        program_config=ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=(2, 2),
+            q_chunk_size=32,
+            k_chunk_size=chunk_size,
+            max_cores_per_head_batch=2,
+            exp_approx_mode=False,
+        ),
+        compute_kernel_config=ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=False,
+        ),
+    )
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q.permute(0, 2, 1, 3),
+        k.repeat_interleave(heads // kv_heads, dim=1),
+        v.repeat_interleave(heads // kv_heads, dim=1),
+    )
+    assert_with_pcc(ref.permute(0, 2, 1, 3), ttnn.to_torch(out), 0.999)
 
 
 @pytest.mark.parametrize(
@@ -205,7 +284,6 @@ def test_sdpa_decode_paged_attention(
     ],
     ids=["blackhole_b32_nkv8"],
 )
-@pytest.mark.timeout(120)
 def test_sdpa_decode_kv_head_core_divisibility(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype):
     """Regression test for github.com/tenstorrent/tt-metal/issues/40978.
 
@@ -240,6 +318,36 @@ def test_sdpa_decode_sharded(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype
     )
     run_test_sdpa_decode_single_iter(
         device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, sharded_in=False, sharded_out=True
+    )
+
+
+@pytest.mark.parametrize("dtype, q_dtype", [[ttnn.bfloat8_b, ttnn.bfloat16]], ids=["kv_bfp8_q_bf16"])
+@pytest.mark.parametrize("b, nh, nkv, s, d", ([32, 32, 8, 2048, 128], [8, 32, 8, 2048, 128]))
+def test_sdpa_decode_sharded_q_block_wide_grid(device, b, nh, nkv, s, d, dtype, q_dtype):
+    # The Q shard stays on the 8x4 block used by the model code while the op runs on the whole grid.
+    grid = device.compute_with_storage_grid_size()
+    if grid.x <= 8 or grid.y <= 4:
+        pytest.skip(f"needs a grid wider than 8 and taller than 4, got {grid}")
+    sub_core_grids = ttnn.CoreRangeSet(
+        [
+            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 3)),
+            ttnn.CoreRange(ttnn.CoreCoord(8, 0), ttnn.CoreCoord(grid.x - 1, 3)),
+            ttnn.CoreRange(ttnn.CoreCoord(0, 4), ttnn.CoreCoord(grid.x - 1, grid.y - 1)),
+        ]
+    )
+    run_test_sdpa_decode_single_iter(
+        device,
+        b,
+        nh,
+        nkv,
+        s,
+        d,
+        dtype,
+        (grid.x, grid.y),
+        q_dtype,
+        sharded_in=True,
+        sharded_out=False,
+        sub_core_grids=sub_core_grids,
     )
 
 
@@ -365,7 +473,6 @@ def test_sdpa_decode_program_cache(device, b, nh, nkv, s, d, dtype, reset_seeds)
     ],
 )
 @pytest.mark.parametrize("cur_pos_tensor", [True], ids=["cur_pos_tensor"])
-@pytest.mark.timeout(120)
 def test_sdpa_decode_sliding_window(
     device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, sliding_window_size, cur_pos_tensor
 ):
@@ -436,4 +543,24 @@ def test_sdpa_decode_broadcast_mask_batch(device, b, nh, nkv, s, d, dtype, grid_
         dtype=dtype,
         grid_size=grid_size,
         mask_dtype=mask_dtype,
+    )
+
+
+@pytest.mark.parametrize("d", [384], ids=["d384"])
+def test_sdpa_decode_head_dim_not_divisible_by_dst_size(device, d, reset_seeds):
+    # head_dim / 32 = 12 tiles is not a multiple of the 8-tile half-sync dest, exercising the output subblock split.
+    run_test_sdpa_decode_single_iter(
+        device,
+        1,
+        8,
+        1,
+        2048,
+        d,
+        ttnn.bfloat8_b,
+        (8, 4),
+        ttnn.bfloat16,
+        cur_pos_tensor=False,
+        sharded_in=False,
+        sharded_out=False,
+        override_k_chunk_size=128,
     )

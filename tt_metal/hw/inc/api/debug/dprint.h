@@ -30,7 +30,6 @@
  */
 
 #include <cstdint>
-#include <type_traits>
 #if defined(COMPILE_FOR_NCRISC) | defined(COMPILE_FOR_BRISC)
 // TODO(AP): this ifdef doesn't seem to make sense given we include risc_common.h
 // The issue is some files included inside risc_common.h only apply to NC/BRISCS
@@ -108,3 +107,4 @@ __attribute__((__noinline__)) OldStyleDevicePrint operator<<(OldStyleDevicePrint
 #define DPRINT_PACK(format, ...) DEVICE_PRINT_PACK(format, ##__VA_ARGS__)
 #define DPRINT_DATA0(format, ...) DEVICE_PRINT_DATA0(format, ##__VA_ARGS__)
 #define DPRINT_DATA1(format, ...) DEVICE_PRINT_DATA1(format, ##__VA_ARGS__)
+#define DPRINT_FORCE_NOINLINE DEVICE_PRINT_FORCE_NOINLINE

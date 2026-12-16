@@ -9,17 +9,18 @@
 #include "ttnn/common/constants.hpp"
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include "untilize_multi_core_program_factory.hpp"
 #include "ttnn/operations/experimental/quasar/untilize/device/untilize_device_operation.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim::qsr {
 
@@ -42,8 +43,8 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
     tt::DataFormat output_cb_data_format = datatype_to_dataformat_converter(output.dtype());
     uint32_t output_single_tile_size = tt::tile_size(output_cb_data_format);
 
-    IDevice* device = a.device();
-    Buffer* src0_buffer = a.buffer();
+    MeshDevice* device = a.device();
+    const auto* src0_buffer = &a.mesh_buffer();
 
     uint32_t tensor_width = a.padded_shape()[-1];
     uint32_t tensor_height = a.physical_volume() / tensor_width;
@@ -98,7 +99,8 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
         has_uneven_sharding = (height_remainder != 0) || (width_remainder != 0);
     }
 
-    const bool input_is_dram_sharded = input_is_sharded && src0_buffer->buffer_type() == BufferType::DRAM;
+    const bool input_is_dram_sharded =
+        input_is_sharded && src0_buffer->device_local_config().buffer_type == BufferType::DRAM;
     // Block reader: streams from L1/DRAM shard block-by-block (uneven or DRAM sharding).
     // Even sharding uses a zero-copy DFB borrowed from the shard buffer.
     bool use_block_reader = input_is_sharded && (has_uneven_sharding || input_is_dram_sharded);
@@ -168,7 +170,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
     reader.unique_id = READER;
     reader.dfb_bindings = {
         DFBBinding{.dfb_spec_name = IN_DFB, .accessor_name = "in", .endpoint_type = DFBEndpointType::PRODUCER}};
-    reader.hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER};
+    reader.hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true);
     if (use_block_reader) {
         reader.source = kdir / "reader_unary_sharded_blocks_metal2.cpp";
         reader.tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}};
@@ -206,20 +208,19 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
                   "num_unpadded_cols_per_input_block",
                   "width_wise_output_block_start_index",
                   "num_cols_already_processed_in_first_output_block"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     // ---- Compute KernelSpec(s) (common; full + optional interleaved cliff) ----
     KernelSpec::CompilerOptions::Defines compute_defines;
-    if (a.dtype() == DataType::INT32 || a.dtype() == DataType::UINT32 || a.dtype() == DataType::FLOAT32) {
-        compute_defines.emplace("DST_ACCUM_MODE", "1");
-    }
-    auto make_compute_hw = [&]() {
-        ComputeHardwareConfig hw{.fp32_dest_acc_en = fp32_dest_acc_en};
+    auto make_compute_hw = [&]() -> ComputeHardwareConfig {
+        ttnn::ComputeKernelConfig hw{
+            .math_fidelity = MathFidelity::HiFi4, .math_approx_mode = false, .fp32_dest_acc_en = fp32_dest_acc_en};
+        ComputeHardwareConfig compute_hw = ttnn::to_compute_hardware_config(hw);
         if (fp32_dest_acc_en) {
-            hw.unpack_to_dest_mode.emplace(IN_DFB, tt::tt_metal::UnpackToDestMode::UnpackToDestFp32);
+            compute_hw.unpack_modes.emplace(IN_DFB, tt::tt_metal::UnpackMode::UnpackToDest);
         }
-        return hw;
+        return compute_hw;
     };
     const std::filesystem::path compute_source(
         "ttnn/cpp/ttnn/operations/experimental/quasar/untilize/device/kernels/compute/"
@@ -259,10 +260,10 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
     }
 
     // ---- Per-core runtime args (mirrors legacy work-distribution loop verbatim) ----
-    Group<KernelRunArgs::NodeRuntimeArgs> reader_node_args;
-    Group<KernelRunArgs::NodeRuntimeArgs> writer_node_args;
-    Group<KernelRunArgs::NodeRuntimeArgs> compute_full_node_args;
-    Group<KernelRunArgs::NodeRuntimeArgs> compute_cliff_node_args;
+    KernelRunArgs::RuntimeArgValues reader_node_args;
+    KernelRunArgs::RuntimeArgValues writer_node_args;
+    KernelRunArgs::RuntimeArgValues compute_full_node_args;
+    KernelRunArgs::RuntimeArgValues compute_cliff_node_args;
 
     uint32_t tile_start_index = 0;
     bool is_row_major = input_is_sharded ? a.shard_spec().value().orientation == ShardOrientation::ROW_MAJOR : true;
@@ -275,14 +276,23 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
                                 uint32_t num_input_blocks_to_process,
                                 uint32_t num_tiles_to_read) {
         if (use_block_reader) {
-            reader_node_args.push_back(KernelRunArgs::NodeRuntimeArgs{
-                .node = core, .args = {{"start_shard_id", core_index}, {"num_blocks", num_input_blocks_to_process}}});
+            AddRuntimeArgsForNode(
+                reader_node_args,
+                core,
+                {
+                    {"start_shard_id", core_index},
+                    {"num_blocks", num_input_blocks_to_process},
+                });
         } else if (use_backed_cb) {
-            reader_node_args.push_back(
-                KernelRunArgs::NodeRuntimeArgs{.node = core, .args = {{"num_tiles_per_core", num_tiles_to_read}}});
+            reader_node_args["num_tiles_per_core"][core] = num_tiles_to_read;
         } else {
-            reader_node_args.push_back(KernelRunArgs::NodeRuntimeArgs{
-                .node = core, .args = {{"num_tiles", num_tiles_to_read}, {"start_page_id", tile_start_index}}});
+            AddRuntimeArgsForNode(
+                reader_node_args,
+                core,
+                {
+                    {"num_tiles", num_tiles_to_read},
+                    {"start_page_id", tile_start_index},
+                });
         }
     };
 
@@ -321,19 +331,19 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
         uint32_t width_wise_output_block_start_index = input_block_global_col_index / num_cols_per_output_block;
         uint32_t num_cols_already_processed_in_first_output_block =
             input_block_global_col_index % num_cols_per_output_block;
-        writer_node_args.push_back(KernelRunArgs::NodeRuntimeArgs{
-            .node = core,
-            .args = {
+        AddRuntimeArgsForNode(
+            writer_node_args,
+            core,
+            {
                 {"num_input_blocks_to_process", num_input_blocks_to_process},
                 {"height_wise_input_block_start_index", height_wise_input_block_start_index},
                 {"num_unpadded_cols_per_input_block", num_unpadded_cols_per_input_block},
                 {"width_wise_output_block_start_index", width_wise_output_block_start_index},
-                {"num_cols_already_processed_in_first_output_block",
-                 num_cols_already_processed_in_first_output_block}}});
+                {"num_cols_already_processed_in_first_output_block", num_cols_already_processed_in_first_output_block},
+            });
 
         if (has_full) {
-            compute_full_node_args.push_back(KernelRunArgs::NodeRuntimeArgs{
-                .node = core, .args = {{"per_core_block_cnt", num_input_blocks_to_process}}});
+            compute_full_node_args["per_core_block_cnt"][core] = num_input_blocks_to_process;
         }
 
         tile_start_index += num_tiles_per_input_block * num_input_blocks_per_full_core;
@@ -350,24 +360,29 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
         // Cliff core (interleaved only) always starts at the first output block, column 0.
         uint32_t width_wise_output_block_start_index = 0;
         uint32_t num_cols_already_processed_in_first_output_block = 0;
-        writer_node_args.push_back(KernelRunArgs::NodeRuntimeArgs{
-            .node = cliff_core,
-            .args = {
+        AddRuntimeArgsForNode(
+            writer_node_args,
+            cliff_core,
+            {
                 {"num_input_blocks_to_process", num_input_blocks_to_process},
                 {"height_wise_input_block_start_index", height_wise_input_block_start_index},
                 {"num_unpadded_cols_per_input_block", num_unpadded_cols_per_input_block},
                 {"width_wise_output_block_start_index", width_wise_output_block_start_index},
-                {"num_cols_already_processed_in_first_output_block",
-                 num_cols_already_processed_in_first_output_block}}});
+                {"num_cols_already_processed_in_first_output_block", num_cols_already_processed_in_first_output_block},
+            });
 
         uint32_t num_tiles_to_read = num_tiles_per_input_block * num_input_blocks_to_process;
         // Cliff core only exists for interleaved input.
-        reader_node_args.push_back(KernelRunArgs::NodeRuntimeArgs{
-            .node = cliff_core, .args = {{"num_tiles", num_tiles_to_read}, {"start_page_id", tile_start_index}}});
+        AddRuntimeArgsForNode(
+            reader_node_args,
+            cliff_core,
+            {
+                {"num_tiles", num_tiles_to_read},
+                {"start_page_id", tile_start_index},
+            });
 
         if (has_cliff) {
-            compute_cliff_node_args.push_back(KernelRunArgs::NodeRuntimeArgs{
-                .node = cliff_core, .args = {{"per_core_block_cnt", num_input_blocks_to_process}}});
+            compute_cliff_node_args["per_core_block_cnt"][cliff_core] = num_input_blocks_to_process;
         }
     }
 
@@ -381,6 +396,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreProgramFactory::create
 
     ProgramRunArgs run_args;
     std::vector<KernelRunArgs> kra;
+    kra.reserve(4);
     kra.push_back(KernelRunArgs{.kernel = READER, .runtime_arg_values = std::move(reader_node_args)});
     kra.push_back(KernelRunArgs{.kernel = WRITER, .runtime_arg_values = std::move(writer_node_args)});
     if (has_full) {

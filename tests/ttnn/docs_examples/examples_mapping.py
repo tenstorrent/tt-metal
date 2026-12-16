@@ -11,11 +11,13 @@ from . import test_complex_unary_examples as complex_unary
 from . import test_backward_examples as backward
 from . import test_pointwise_binary_examples as pointwise_binary
 from . import test_pointwise_ternary_examples as pointwise_ternary
+from . import test_quantization_examples as quantization
 from . import test_losses_examples as losses
 from . import test_reduction_examples as reduction
 from . import test_normalization_examples as normalization
 from . import test_embedding_examples as embedding
 from . import test_pooling_examples as pooling
+from . import test_ccl_examples as ccl
 
 FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     # Core
@@ -352,6 +354,10 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.addcdiv_bw": pointwise_ternary.test_addcdiv_bw,
     "ttnn.where_bw": pointwise_ternary.test_where_bw,
     "ttnn.lerp_bw": pointwise_ternary.test_lerp_bw,
+    # Quantization
+    "ttnn.quantize": quantization.test_quantize,
+    "ttnn.requantize": quantization.test_requantize,
+    "ttnn.dequantize": quantization.test_dequantize,
     # Losses
     "ttnn.l1_loss": losses.test_l1_loss,
     "ttnn.mse_loss": losses.test_mse_loss,
@@ -372,26 +378,52 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.moe": reduction.test_moe,
     "ttnn.manual_seed": reduction.test_manual_seed,
     # Data movement
+    "ttnn.unsqueeze_to_4D": data_movement.test_unsqueeze_to_4D,
+    "ttnn.view": data_movement.test_view,
     "ttnn.concat": data_movement.test_concat,
+    "ttnn.assign": data_movement.test_assign,
     "ttnn.nonzero": data_movement.test_nonzero,
+    "ttnn.roll": data_movement.test_roll,
     "ttnn.pad": data_movement.test_pad,
+    "ttnn.bcast": data_movement.test_bcast,
     "ttnn.permute": data_movement.test_permute,
+    "ttnn.reshape_on_device": data_movement.test_reshape_on_device,
     "ttnn.reshape": data_movement.test_reshape,
+    "ttnn.chunk": data_movement.test_chunk,
     "ttnn.scatter": data_movement.test_scatter,
+    "ttnn.tilize_with_zero_padding": data_movement.test_tilize_with_zero_padding,
     "ttnn.scatter_add": data_movement.test_scatter_add,
+    "ttnn.copy": data_movement.test_copy,
     "ttnn.repeat": data_movement.test_repeat,
+    "ttnn.move": data_movement.test_move,
     "ttnn.repeat_interleave": data_movement.test_repeat_interleave,
+    "ttnn.expand": data_movement.test_expand,
     "ttnn.slice": data_movement.test_slice,
+    "ttnn.transpose": data_movement.test_transpose,
     "ttnn.tilize": data_movement.test_tilize,
+    "ttnn.fill_implicit_tile_padding": data_movement.test_fill_implicit_tile_padding,
     "ttnn.tilize_with_val_padding": data_movement.test_tilize_with_val_padding,
+    "ttnn.sharded_to_interleaved": data_movement.test_sharded_to_interleaved,
+    "ttnn.sharded_to_interleaved_partial": data_movement.test_sharded_to_interleaved_partial,
     "ttnn.fill_rm": data_movement.test_fill_rm,
+    "ttnn.fold": data_movement.test_fold,
     "ttnn.fill_ones_rm": data_movement.test_fill_ones_rm,
+    "ttnn.moe_routing_remap": data_movement.test_moe_routing_remap,
     "ttnn.untilize": data_movement.test_untilize,
+    "ttnn.interleaved_to_sharded": data_movement.test_interleaved_to_sharded,
     "ttnn.untilize_with_unpadding": data_movement.test_untilize_with_unpadding,
+    "ttnn.stack": data_movement.test_stack,
+    "ttnn.split": data_movement.test_split,
     "ttnn.indexed_fill": data_movement.test_indexed_fill,
+    "ttnn.interleaved_to_sharded_partial": data_movement.test_interleaved_to_sharded_partial,
     "ttnn.gather": data_movement.test_gather,
+    "ttnn.reshard": data_movement.test_reshard,
     "ttnn.sort": data_movement.test_sort,
+    "ttnn.experimental.isin": data_movement.test_isin,
+    "ttnn.moe_expert_token_remap": data_movement.test_moe_expert_token_remap,
     "ttnn.narrow": data_movement.test_narrow,
+    "ttnn.squeeze": data_movement.test_squeeze,
+    "ttnn.unsqueeze": data_movement.test_unsqueeze,
     # Normalization
     "ttnn.group_norm": normalization.test_group_norm,
     "ttnn.layer_norm": normalization.test_layer_norm,
@@ -418,9 +450,16 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     # "ttnn.transformer.scaled_dot_product_attention": transformer.test_scaled_dot_product_attention, # Lack of example
     # "ttnn.transformer.scaled_dot_product_attention_decode": transformer.test_scaled_dot_product_attention_decode, # Lack of example
     # CCL
-    # "ttnn.all_gather": ccl.test_all_gather, # Non-working example
-    # "ttnn.reduce_scatter": ccl.test_reduce_scatter, # Non-working example
-    # "ttnn.all_reduce": ccl.test_all_reduce, # Non-working example
+    "ttnn.all_gather": ccl.test_all_gather,
+    "ttnn.all_broadcast": ccl.test_all_broadcast,
+    "ttnn.broadcast": ccl.test_broadcast,
+    "ttnn.all_reduce": ccl.test_all_reduce,
+    "ttnn.reduce_scatter": ccl.test_reduce_scatter,
+    "ttnn.reduce_to_root": ccl.test_reduce_to_root,
+    "ttnn.mesh_partition": ccl.test_mesh_partition,
+    "ttnn.point_to_point": ccl.test_point_to_point,
+    "ttnn.all_to_all_dispatch": ccl.test_all_to_all_dispatch,
+    "ttnn.all_to_all_combine": ccl.test_all_to_all_combine,
     # Embedding
     "ttnn.embedding": embedding.test_embedding,
     # Convolution

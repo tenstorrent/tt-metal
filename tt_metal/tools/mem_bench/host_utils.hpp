@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "tt_metal/impl/dispatch/memcpy.hpp"
-#include "vector_aligned.hpp"
+#include "tt_metal/impl/dispatch/vector_aligned.hpp"
 
 namespace tt::tt_metal::tools::mem_bench {
 

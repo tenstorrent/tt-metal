@@ -12,10 +12,10 @@
 #include "ttnn/core.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
 namespace ttnn::operations::ccl {
@@ -49,7 +49,7 @@ struct AllToAllCombineDeviceOperation {
         const std::optional<ttnn::Tensor> optional_output_tensor;
     };
 
-    using spec_return_value_t = ttnn::TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
 
     using tensor_return_value_t = ttnn::Tensor;
 
@@ -86,13 +86,6 @@ struct AllToAllCombineDeviceOperation {
 
     // Create the output tensors based on the operation attributes and tensor args
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
-
-    // Workaround for PR #44408 cache-hit-on-stale-RTA bug: hash the input
-    // buffer addresses so reallocated tensors force a fresh build (and thus
-    // refresh the baked-in semaphore addresses).  Trace replays reuse the
-    // same buffers so cache hits still happen.  Real fix is a ScalarBinding-
-    // style framework feature for non-Buffer RTAs (Metal 2.0 plan).
-    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 };
 }  // namespace ttnn::operations::ccl
 

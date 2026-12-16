@@ -8,7 +8,7 @@ from loguru import logger
 
 
 import ttnn
-from models.common.utility_functions import (
+from tt_py_test_utils_common.utility_functions import (
     comp_allclose_and_pcc,
 )
 from tests.ttnn.unit_tests.operations.test_utils import (
@@ -20,6 +20,9 @@ from tests.ttnn.unit_tests.operations.test_utils import (
     TILE_HEIGHT,
     TILE_WIDTH,
 )
+
+# Module-scoped device: opens once per file instead of once per test case.
+pytestmark = pytest.mark.use_module_device
 
 
 def is_npu_dtype_uint32(data_type):
@@ -40,6 +43,7 @@ def get_tensors(
     keepdim=False,
     npu_dtype=ttnn.bfloat16,
     cpu_dtype=torch.bfloat16,
+    int_range=None,
 ):
     npu_layout = ttnn.TILE_LAYOUT
     output_shape = input_shape.copy()
@@ -60,8 +64,11 @@ def get_tensors(
         tt_output_shape = filter_indices_with_last_two(output_shape, dim)
 
     if use_randint:
-        int_min = 0 if is_npu_dtype_uint32(npu_dtype) else -2
-        int_max = 10 if is_npu_dtype_uint32(npu_dtype) else 3
+        if int_range is not None:
+            int_min, int_max = int_range
+        else:
+            int_min = 0 if is_npu_dtype_uint32(npu_dtype) else -2
+            int_max = 10 if is_npu_dtype_uint32(npu_dtype) else 3
         requires_grad = True if is_npu_dtype_float(npu_dtype) else False
         torch_input = torch.randint(int_min, int_max, input_shape, dtype=cpu_dtype, requires_grad=requires_grad)
         torch_output = torch.randint(int_min, int_max, tt_output_shape, dtype=cpu_dtype)
@@ -116,7 +123,7 @@ def get_backward_tensors(
 
 
 def moreh_sum(input_shape, dim, keepdim, use_provide_output, compute_kernel_options, device, dtype=ttnn.bfloat16):
-    (tt_input, tt_output, _, _, torch_input) = get_tensors(input_shape, dim, device, keepdim=keepdim, npu_dtype=dtype)
+    tt_input, tt_output, _, _, torch_input = get_tensors(input_shape, dim, device, keepdim=keepdim, npu_dtype=dtype)
     torch_output = torch.sum(torch_input, dim, keepdim)
 
     if not use_provide_output:
@@ -252,6 +259,9 @@ def test_moreh_sum_rank_1_global(input_shape, dim, use_provide_output, device):
 )
 def test_moreh_sum_enable_cache(input_shape, dim, device):
     torch.manual_seed(3072)
+    # Asserts an absolute cache-entry count, so start from an empty cache: the
+    # module-scoped device carries entries over from earlier tests in this file.
+    device.clear_program_cache()
     keepdim = [True, False]
     use_provide_output = [True, False]
     for i in range(2):
@@ -282,7 +292,7 @@ def test_moreh_sum_fp32_dest_acc(input_shape, dim, compute_kernel_options, devic
 
     compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
 
-    (tt_input, tt_output, _, torch_output_shape, torch_input) = get_tensors(
+    tt_input, tt_output, _, torch_output_shape, torch_input = get_tensors(
         input_shape, dim, device, use_randint=False, keepdim=True
     )
     torch_input = torch_input.float()
@@ -312,10 +322,10 @@ def moreh_sum_backward(
 
     compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
 
-    (tt_input, _, tt_output_shape, torch_output_shape, torch_input) = get_tensors(
+    tt_input, _, tt_output_shape, torch_output_shape, torch_input = get_tensors(
         input_shape, dim, device, keepdim=keepdim, npu_dtype=dtype
     )
-    (tt_output_grad, tt_input_grad, torch_output_grad) = get_backward_tensors(
+    tt_output_grad, tt_input_grad, torch_output_grad = get_backward_tensors(
         tt_output_shape, torch_output_shape, input_shape, device, npu_dtype=dtype
     )
 
@@ -384,6 +394,13 @@ def test_moreh_sum_backward(input_shape, dim, keepdim, compute_kernel_options, d
     assert passing
 
 
+@pytest.mark.parametrize("dim", [0, None])
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_moreh_sum_backward_rank1(dim, keepdim, device):
+    passing = moreh_sum_backward([5], dim, keepdim, True, False, device)
+    assert passing
+
+
 @pytest.mark.parametrize(
     "input_shape",
     (([3, 2, TILE_HEIGHT * 10 - 1, TILE_WIDTH * 10 - 1]),),
@@ -425,6 +442,9 @@ def test_moreh_sum_backward_wo_input_grad(input_shape, dim, device):
 )
 def test_moreh_sum_backward_enable_cache(input_shape, dim, device):
     torch.manual_seed(3072)
+    # Asserts an absolute cache-entry count, so start from an empty cache: the
+    # module-scoped device carries entries over from earlier tests in this file.
+    device.clear_program_cache()
     keepdim = [True, False]
     use_provide_output = [True, False]
     num_cache_entires = [2, 2, 2]
@@ -454,10 +474,10 @@ def test_moreh_sum_backward_fp32_dest_acc(input_shape, dim, compute_kernel_optio
 
     compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
 
-    (tt_input, _, tt_output_shape, torch_output_shape, torch_input) = get_tensors(
+    tt_input, _, tt_output_shape, torch_output_shape, torch_input = get_tensors(
         input_shape, dim, device, use_randint=False
     )
-    (tt_output_grad, tt_input_grad, torch_output_grad) = get_backward_tensors(
+    tt_output_grad, tt_input_grad, torch_output_grad = get_backward_tensors(
         tt_output_shape, torch_output_shape, input_shape, device, use_randint=False
     )
 
@@ -521,7 +541,7 @@ def test_moreh_sum_integer(input_shape, dim, data_type, device):
     torch.manual_seed(3072)
 
     compute_kernel_config = get_compute_kernel_options(True)
-    (tt_input, tt_output, tt_output_shape, _, torch_input) = get_tensors(
+    tt_input, tt_output, tt_output_shape, _, torch_input = get_tensors(
         input_shape, dim, device, use_randint=True, keepdim=True, npu_dtype=data_type, cpu_dtype=torch.int64
     )
 
@@ -538,3 +558,111 @@ def test_moreh_sum_integer(input_shape, dim, data_type, device):
     logger.debug(f"{torch.equal(torch_output, tt_output_cpu)}")
 
     assert torch.equal(torch_output, tt_output_cpu)
+
+
+@pytest.mark.parametrize(
+    "input_shape",
+    [
+        [3, 1, TILE_HEIGHT - 1, TILE_WIDTH - 1],
+        [2, 2, 3, TILE_HEIGHT * 2, TILE_WIDTH * 2],
+    ],
+    ids=["3, 1, TILE_HEIGHT - 1, TILE_WIDTH - 1", "2, 2, 3, TILE_HEIGHT * 2, TILE_WIDTH * 2"],
+)
+@pytest.mark.parametrize(
+    "dim",
+    [-1, -2, 0],
+    ids=["dim-w", "dim-h", "dim-b0"],
+)
+def test_moreh_sum_large_integer_magnitude(input_shape, dim, device):
+    if (dim == 0 or dim == 1) and (len(input_shape) - dim <= 2):
+        pytest.skip(f"skip sum for batch-dim with this config. {input_shape} and {dim}")
+
+    torch.manual_seed(3072)
+
+    compute_kernel_config = get_compute_kernel_options(True)
+    tt_input, tt_output, tt_output_shape, _, torch_input = get_tensors(
+        input_shape,
+        dim,
+        device,
+        use_randint=True,
+        keepdim=True,
+        npu_dtype=ttnn.int32,
+        cpu_dtype=torch.int64,
+        int_range=(-(2**24), 2**24),
+    )
+
+    normalized_dim = dim if dim >= 0 else len(input_shape) + dim
+
+    torch_output = torch.sum(torch_input, normalized_dim, True)
+
+    tt_output_cpu = ttnn.to_torch(
+        ttnn.operations.moreh.sum(
+            tt_input, dim=normalized_dim, keepdim=True, output=tt_output, compute_kernel_config=compute_kernel_config
+        )
+    )
+
+    logger.debug(f"{torch.equal(torch_output, tt_output_cpu)}")
+
+    assert torch.equal(torch_output, tt_output_cpu)
+
+
+@pytest.mark.parametrize("output_dtype", [ttnn.bfloat16], ids=["bf16_output"])
+def test_moreh_sum_int32_rejects_other_output_dtype(device, output_dtype, expect_error):
+    # The int32 factories size every buffer from the output dtype, so a bf16 output reads int32 tiles as bf16.
+    x = ttnn.from_torch(
+        torch.randint(-50, 50, (1, 1, 64, 96), dtype=torch.int32),
+        dtype=ttnn.int32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+    )
+    out = ttnn.from_torch(torch.zeros(1, 1, 64, 1), dtype=output_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "must match the input dtype"):
+        ttnn.moreh_sum(x, dim=3, keepdim=True, output=out)
+
+
+@pytest.mark.parametrize(
+    "input_shape, dim",
+    [
+        ([1, 1, 32, 0], 3),
+        ([1, 1, 0, 32], 2),
+        ([2, 0, 32, 32], 1),
+        ([0, 2, 32, 32], 0),
+        ([2, 0, 32, 32], [0, 1]),
+        ([0, 2, 32, 64], [1, 3]),
+    ],
+    ids=["w", "h", "c", "n", "nc", "keeps_empty_dim"],
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.int32], ids=["bf16", "int32"])
+@pytest.mark.parametrize("use_provide_output", [False, True], ids=["new_output", "provided_output"])
+def test_moreh_sum_empty_dims(device, input_shape, dim, dtype, use_provide_output):
+    # The program factories divide by the empty dims; torch returns zeros for a sum over an empty dim.
+    torch_dtype = torch.int32 if dtype == ttnn.int32 else torch.bfloat16
+    torch_input = torch.ones(input_shape, dtype=torch_dtype)
+    torch_output = torch.sum(torch_input, dim, keepdim=True).to(torch_dtype)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_output = None
+    if use_provide_output:
+        tt_output = ttnn.from_torch(
+            torch.full(torch_output.shape, 7, dtype=torch_dtype), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+        )
+    result = ttnn.operations.moreh.sum(tt_input, dim=dim, keepdim=True, output=tt_output)
+    assert list(result.shape) == list(torch_output.shape)
+    assert torch.equal(ttnn.to_torch(result).to(torch_dtype), torch_output)
+
+
+@pytest.mark.parametrize(
+    "output_shape, output_dtype, message",
+    [
+        ([1, 1, 32, 1], ttnn.int32, "must match the input dtype"),
+        ([1, 1, 64, 1], ttnn.bfloat16, "must equal output dimension"),
+    ],
+    ids=["wrong_dtype", "wrong_shape"],
+)
+def test_moreh_sum_empty_input_still_validated(device, output_shape, output_dtype, message, expect_error):
+    # An empty input skips the program, but a provided output must still be checked.
+    tt_input = ttnn.from_torch(
+        torch.ones([1, 1, 32, 0], dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    tt_output = ttnn.from_torch(torch.zeros(output_shape), dtype=output_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, message):
+        ttnn.operations.moreh.sum(tt_input, dim=3, keepdim=True, output=tt_output)

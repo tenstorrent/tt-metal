@@ -6,22 +6,54 @@
 
 #include <algorithm>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
+#include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn::operations::data_movement::indexed_fill {
 
 namespace {
 
-const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const TensorSpec& tensor_spec) {
+const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const tt::tt_metal::TensorSpec& tensor_spec) {
     return tensor_spec.memory_config().shard_spec();
 }
 
 }  // namespace
 
-bool is_uneven(const TensorSpec& t) {
+uint32_t row_major_row_bytes(const tt::tt_metal::TensorSpec& tensor_spec) {
+    return tensor_spec.padded_shape()[-1] *
+           tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(tensor_spec.data_type()));
+}
+
+uint32_t row_major_shard_row_bytes(const tt::tt_metal::TensorSpec& input_a_spec) {
+    const auto& shard = *get_shard_spec(input_a_spec);
+    return shard.shape[1] * tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(input_a_spec.data_type()));
+}
+
+uint32_t packed_rows_l1_alignment() { return tt::tt_metal::hal::get_l1_alignment(); }
+
+uint32_t packed_rows_dram_alignment() { return tt::tt_metal::hal::get_dram_alignment(); }
+
+bool packed_rows_l1_aligned(uint32_t row_bytes) { return row_bytes % packed_rows_l1_alignment() == 0; }
+
+bool packed_rows_dram_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec) {
+    // A DRAM input_b page lands in the packed rows at an offset that is congruent with its source
+    // address only when the row is a multiple of the DRAM alignment, which the NoC requires.
+    return input_b_spec.memory_config().buffer_type() != tt::tt_metal::BufferType::DRAM ||
+           row_bytes % packed_rows_dram_alignment() == 0;
+}
+
+bool packed_shard_rows_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec) {
+    return packed_rows_l1_aligned(row_bytes) && packed_rows_dram_readable(row_bytes, input_b_spec);
+}
+
+bool is_uneven(const tt::tt_metal::TensorSpec& t) {
     if (!t.memory_config().is_sharded()) {
         return false;
     }
@@ -46,9 +78,9 @@ bool is_uneven(const TensorSpec& t) {
 }
 
 bool is_native_indexed_fill_sharding(
-    const TensorSpec& input_a_spec,
-    const TensorSpec& /*input_b_spec*/,
-    const TensorSpec& batch_id_spec,
+    const tt::tt_metal::TensorSpec& input_a_spec,
+    const tt::tt_metal::TensorSpec& input_b_spec,
+    const tt::tt_metal::TensorSpec& batch_id_spec,
     const tt::tt_metal::MemoryConfig& output_memory_config) {
     using tt::tt_metal::BufferType;
     using tt::tt_metal::TensorMemoryLayout;
@@ -89,6 +121,15 @@ bool is_native_indexed_fill_sharding(
         return false;
     }
 
+    // The native path always enumerates workers row-major and assigns `my_batch_id = i`
+    // directly to the i-th worker, but the actual buffer/shard-to-core mapping follows the
+    // shard's orientation. A COL_MAJOR grid would therefore write each logical batch to the
+    // wrong output core on a multi-row grid; fall back to the generic path in that case.
+    if (in_shard.orientation != tt::tt_metal::ShardOrientation::ROW_MAJOR ||
+        out_shard.orientation != tt::tt_metal::ShardOrientation::ROW_MAJOR) {
+        return false;
+    }
+
     // One batch per core: shard grid must cover exactly B = padded_shape()[0] cores,
     // and each shard must hold exactly H*W rows (= one whole batch slab).
     const auto& padded = input_a_spec.padded_shape();
@@ -107,12 +148,18 @@ bool is_native_indexed_fill_sharding(
         return false;
     }
 
+    // The data DFB is borrowed from the output, whose shard stores rows packed.
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        !packed_shard_rows_readable(row_major_row_bytes(input_a_spec), input_b_spec)) {
+        return false;
+    }
+
     return true;
 }
 
 bool is_shard_local_indexed_fill(
-    const TensorSpec& input_a_spec,
-    const TensorSpec& input_b_spec,
+    const tt::tt_metal::TensorSpec& input_a_spec,
+    const tt::tt_metal::TensorSpec& input_b_spec,
     const tt::tt_metal::MemoryConfig& output_memory_config) {
     using tt::tt_metal::BufferType;
     using tt::tt_metal::TensorMemoryLayout;
@@ -150,6 +197,52 @@ bool is_shard_local_indexed_fill(
         return false;
     }
 
+    // The shard-local kernel derives each core's shard/column index from its row-major
+    // position `i` in create_program_artifacts()'s core list (corerange_to_cores(..., row_wise
+    // = true)), which only matches the tensor's actual shard-to-core assignment when the shard
+    // is ROW_MAJOR-oriented. A COL_MAJOR shard would read/write the wrong shard on multi-row /
+    // multi-column grids, so fall back to the generic path in that case instead.
+    if (a_shard.orientation != tt::tt_metal::ShardOrientation::ROW_MAJOR ||
+        out_shard.orientation != tt::tt_metal::ShardOrientation::ROW_MAJOR) {
+        return false;
+    }
+
+    // The data DFB is borrowed from the output, whose shard stores rows packed.
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        !packed_shard_rows_readable(row_major_shard_row_bytes(input_a_spec), input_b_spec)) {
+        return false;
+    }
+
+    if (layout == TensorMemoryLayout::BLOCK_SHARDED) {
+        // The factory's shard_row = i / shard_n_x and cx = i % shard_n_x only match
+        // corerange_to_cores(row_wise = true) when the shard grid is a full rectangle.
+        // (WIDTH_SHARDED needs no such check: cx = i holds for any grid shape.)
+        if (a_shard.grid.num_cores() != a_shard.grid.bounding_box().size()) {
+            return false;
+        }
+
+        // The kernel gives each shard row B / n_y batches, so an indivisible B has no valid
+        // per-core batch count.
+        const auto& padded = input_a_spec.padded_shape();
+        if (padded.rank() < 1) {
+            return false;
+        }
+        const uint32_t B = padded[0];
+        const uint32_t n_y = a_shard.grid.bounding_box().grid_size().y;
+        if (n_y == 0 || B % n_y != 0) {
+            return false;
+        }
+        // The factory also assumes every grid row holds a shard row; a taller grid leaves rows
+        // without data and gives each used row too few batches.
+        uint64_t height = 1;
+        for (int i = 0; i < static_cast<int>(padded.rank()) - 1; ++i) {
+            height *= padded[i];
+        }
+        if (n_y != tt::div_up(height, a_shard.shape[0])) {
+            return false;
+        }
+    }
+
     // input_b: must be interleaved OR the same WIDTH_SHARDED layout (same grid, same shard
     // width). Direct L1 arithmetic works for WIDTH_SHARDED because every core has all `b`
     // input_b batches locally, so `replace_src` (a global index in [0, b)) always resolves
@@ -179,13 +272,16 @@ bool is_shard_local_indexed_fill(
         if (b_mem.shard_spec()->shape[1] != a_shard.shape[1]) {
             return false;
         }
+        if (b_mem.shard_spec()->orientation != tt::tt_metal::ShardOrientation::ROW_MAJOR) {
+            return false;
+        }
     }
     // INTERLEAVED input_b (L1 or DRAM) is always acceptable.
 
     return true;
 }
 
-CoreRangeSet get_indexed_fill_worker_grid(
+tt::tt_metal::CoreRangeSet get_indexed_fill_worker_grid(
     const Tensor& input_tensor_a,
     const Tensor& input_tensor_b,
     const Tensor& batch_id,
@@ -241,68 +337,52 @@ tt::tt_metal::ShardSpec adjust_to_shape(
     return ret;
 }
 
-tt::tt_metal::ShardSpec generate_shard_spec_all_cores(
+tt::tt_metal::ShardSpec generate_output_shard_spec(
     const Tensor& input_tensor,
     const ttnn::Shape& padded_out_shape,
     tt::tt_metal::TensorMemoryLayout memory_layout,
+    tt::tt_metal::BufferType buffer_type,
     bool is_tile) {
-    using namespace tt::tt_metal;
-    auto* device = input_tensor.device();
-    auto compute_grid_size = device->compute_with_storage_grid_size();
-    CoreRangeSet all_cores(CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1}));
-    uint32_t num_cores = all_cores.num_cores();
-
-    uint32_t tensor_height = 1;
-    for (int i = 0; i < static_cast<int>(padded_out_shape.rank()) - 1; ++i) {
-        tensor_height *= padded_out_shape[i];
-    }
-    uint32_t tensor_width = padded_out_shape[-1];
-
-    const uint32_t height_align = is_tile ? tt::constants::TILE_HEIGHT : 1u;
-    const uint32_t width_align = is_tile ? tt::constants::TILE_WIDTH : 1u;
-
-    // The div_up + round_up approach distributes pages as uniformly as possible.
-    // When tensor_height (or tensor_width for WIDTH_SHARDED) is less than num_cores,
-    // some cores receive shards that map entirely to padding and are handled by
-    // early-return guards in the reader/writer kernels.  Effective parallelism is
-    // therefore min(total_pages, num_cores), not num_cores.
-    std::array<uint32_t, 2> shard_shape = {0, 0};
-    if (memory_layout == TensorMemoryLayout::HEIGHT_SHARDED) {
-        auto height_padded = tt::round_up(tensor_height, num_cores * height_align);
-        auto shard_height = tt::round_up(tt::div_up(height_padded, num_cores), height_align);
-        shard_shape = {shard_height, tensor_width};
-    } else if (memory_layout == TensorMemoryLayout::WIDTH_SHARDED) {
-        auto shard_width = tt::round_up(tt::div_up(tensor_width, num_cores), width_align);
-        shard_shape = {tensor_height, shard_width};
-    } else {
-        CoreCoord grid_size = all_cores.bounding_box().grid_size();
-        auto height_padded = tt::round_up(tensor_height, grid_size.y * height_align);
-        auto shard_height = tt::round_up(tt::div_up(height_padded, grid_size.y), height_align);
-        auto shard_width = tt::round_up(tt::div_up(tensor_width, grid_size.x), width_align);
-        shard_shape = {shard_height, shard_width};
-    }
-    return ShardSpec(all_cores, shard_shape, ShardOrientation::ROW_MAJOR);
+    // IndexedFill: forced ROW_MAJOR — no input-orientation inheritance path (unlike Transpose/Repeat/Fold).
+    return common::synthesize_output_shard_spec(
+        common::shard_synthesis_grid(input_tensor.device(), buffer_type),
+        padded_out_shape,
+        memory_layout,
+        {.is_tile = is_tile,
+         .orientation_hint = tt::tt_metal::ShardOrientation::ROW_MAJOR,
+         .caller_tag = "IndexedFill"});
 }
 
 tt::tt_metal::MemoryConfig resolve_output_memory_config(
     const Tensor& input_tensor_a,
     const ttnn::Shape& padded_out_shape,
     const tt::tt_metal::MemoryConfig& output_mem_config) {
+    // indexed_fill preserves the output shape, so an ND-sharded output config already
+    // carries the authoritative shard distribution. Re-deriving a legacy shard_spec here
+    // is unnecessary and would rewrite an ND-origin config onto the legacy shard-spec path.
+    if (output_mem_config.created_with_nd_shard_spec() && output_mem_config.nd_shard_spec().has_value()) {
+        return output_mem_config;
+    }
+
     if (!output_mem_config.is_sharded() || output_mem_config.shard_spec().has_value()) {
         return output_mem_config;
     }
 
+    // Reuse input_a's grid only when its buffer type matches the output's; a buffer-type change
+    // (e.g. L1 → DRAM) synthesizes fresh so shards land on the output's grid.
     tt::tt_metal::ShardSpec derived_spec =
-        (input_tensor_a.is_sharded() && input_tensor_a.memory_config().shard_spec().has_value())
+        (input_tensor_a.is_sharded() && input_tensor_a.memory_config().shard_spec().has_value() &&
+         input_tensor_a.memory_config().buffer_type() == output_mem_config.buffer_type())
             ? adjust_to_shape(
                   *input_tensor_a.memory_config().shard_spec(),
                   input_tensor_a.padded_shape(),
                   padded_out_shape,
                   input_tensor_a.layout() == tt::tt_metal::Layout::TILE)
-            : generate_shard_spec_all_cores(
+            : generate_output_shard_spec(
                   input_tensor_a,
                   padded_out_shape,
                   output_mem_config.memory_layout(),
+                  output_mem_config.buffer_type(),
                   input_tensor_a.layout() == tt::tt_metal::Layout::TILE);
 
     return tt::tt_metal::MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), derived_spec);

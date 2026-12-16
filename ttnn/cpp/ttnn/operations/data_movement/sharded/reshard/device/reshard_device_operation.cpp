@@ -7,10 +7,10 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/tt_align.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 #include <enchantum/enchantum.hpp>
 
@@ -70,10 +70,9 @@ ReshardDeviceOperation::program_factory_t ReshardDeviceOperation::select_program
             out_mem_config.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
             if (out_mem_config.buffer_type() == BufferType::L1) {
                 bool has_padding = false;
-                CoreCoord input_shard_grid = input_tensor.buffer()->shard_spec().grid().ranges()[0].grid_size();
-                CoreCoord output_shard_grid = out_mem_config.shard_spec().value().grid.ranges()[0].grid_size();
-                uint32_t input_num_shard_cores = input_shard_grid.x == 1 ? input_shard_grid.y : input_shard_grid.x;
-                uint32_t output_num_shard_cores = output_shard_grid.x == 1 ? output_shard_grid.y : output_shard_grid.x;
+                // Width shards fill every core of the grid, so a 2D grid holds x * y of them, not x or y.
+                uint32_t input_num_shard_cores = input_tensor.buffer()->shard_spec().grid().num_cores();
+                uint32_t output_num_shard_cores = out_mem_config.shard_spec().value().grid.num_cores();
                 uint32_t input_shard_width = input_tensor.buffer()->shard_spec().shape()[1];
                 uint32_t output_shard_width = out_mem_config.shard_spec().value().shape[1];
                 has_padding = input_num_shard_cores * input_shard_width > input_tensor.logical_shape()[-1];
@@ -86,11 +85,19 @@ ReshardDeviceOperation::program_factory_t ReshardDeviceOperation::select_program
             }
             return ReshardSameHeightFactory</*local_is_output*/ false>{};
         }
-        return ReshardGenericFactory{};
+        // ReshardGenericFactory uses a legacy reader kernel (reshard_reader.cpp) that issues raw
+        // NOC reads against a single shard base address, which is correct only for L1-sharded
+        // buffers. When a DRAM buffer is involved on either side, fall through to the ND reshard
+        // path below, which addresses both DRAM banks and L1 cores uniformly via TensorAccessor.
+        const bool dram_involved = input_tensor.memory_config().buffer_type() == BufferType::DRAM ||
+                                   out_mem_config.buffer_type() == BufferType::DRAM;
+        if (!dram_involved) {
+            return ReshardGenericFactory{};
+        }
     }
     auto input_buffer_type = input_tensor.memory_config().buffer_type();
     auto output_buffer_type = out_mem_config.buffer_type();
-    auto input_page_size = input_tensor.buffer()->page_size();
+    auto input_page_size = input_tensor.mesh_buffer().page_size();
     auto output_page_size = output_tensor_spec.compute_page_size_bytes();
 
     TT_FATAL(
@@ -121,7 +128,7 @@ std::pair<bool, std::string> ReshardDeviceOperation::validate_inputs(
     if (input_tensor.storage_type() != StorageType::DEVICE) {
         return {false, "Operands to shard need to be on device!"};
     }
-    if (input_tensor.buffer() == nullptr) {
+    if (!input_tensor.is_allocated()) {
         return {false, "Operands to shard need to be allocated in buffers on device!"};
     }
     if (!input_tensor.is_sharded()) {
@@ -162,48 +169,70 @@ std::pair<bool, std::string> ReshardDeviceOperation::validate_inputs(
         return {false, "output must be sharded"};
     }
 
-    // All reshard program factories require L1-aligned row-major shard page sizes for correct NOC
-    // transfers. The height->height same-width path has partial unaligned handling, but it is
-    // incomplete -- it silently produces corrupt data for some widths and asserts on others -- so
-    // reject unaligned row-major shard widths here for every sharding scheme. Callers get a clear
-    // error instead of wrong results. (Aligned widths pass: page_size == aligned_page_size.)
+    // Legacy 2D-grid BLOCK_SHARDED on DRAM is unsupported across ttnn (interleaved_to_sharded,
+    // untilize, reduce_scatter all reject it): DRAM banks form a 1D grid, so a 2D block core-grid
+    // collides on bank id. Reject it here too rather than silently producing wrong data. Block-shaped
+    // shards on DRAM are supported via an ND shard spec (ND_SHARDED, 1D bank grid + round-robin),
+    // which is not caught here.
+    if ((input_tensor.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED &&
+         input_tensor.memory_config().buffer_type() == BufferType::DRAM) ||
+        (out_mem_config.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED &&
+         out_mem_config.buffer_type() == BufferType::DRAM)) {
+        return {false, "We don't support DRAM block sharding"};
+    }
+
+    // Two reshard paths handle unaligned shard widths and so don't need the alignment check:
+    //  1. The height->height same-width factory (selected when at least one buffer is in L1): its
+    //     reader path (L1 output) re-strides via a scratch buffer and its writer path (non-L1
+    //     output) re-strides row-by-row.
+    //  2. The DRAM->DRAM ND copy-pages factory (selected when both buffers are in DRAM): it copies
+    //     each page whole at aligned_page_size, so per-row padding is carried along transparently.
+    // Every other legacy/ND path requires L1-aligned shard widths for correct NOC transfers.
     if (input_tensor.layout() == Layout::ROW_MAJOR) {
-        const uint32_t alignment = hal::get_l1_alignment();
+        bool is_height_to_height = input_tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+                                   out_mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+        bool one_buffer_in_l1 = input_tensor.memory_config().buffer_type() == BufferType::L1 ||
+                                out_mem_config.buffer_type() == BufferType::L1;
+        bool both_in_dram = input_tensor.memory_config().buffer_type() == BufferType::DRAM &&
+                            out_mem_config.buffer_type() == BufferType::DRAM;
+        bool has_unaligned_handling = (is_height_to_height && one_buffer_in_l1) || both_in_dram;
 
-        const uint32_t input_shard_width =
-            input_tensor.memory_config().shard_spec().has_value()
-                ? input_tensor.memory_config().shard_spec().value().shape[1]
-                : input_tensor.memory_config().nd_shard_spec().value().shard_shape[-1];
+        if (!has_unaligned_handling) {
+            const uint32_t alignment =
+                tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
 
-        uint32_t input_page_size = input_tensor.buffer()->page_size();
-        uint32_t input_aligned_page_size = input_tensor.buffer()->aligned_page_size();
-        if (input_page_size != input_aligned_page_size) {
-            return {
-                false,
-                fmt::format(
-                    "Input row-major shard width {} with data type {} gives page size {} bytes, "
-                    "which must be aligned to {} bytes for reshard",
-                    input_shard_width,
-                    input_tensor.dtype(),
-                    input_page_size,
-                    alignment)};
-        }
+            uint32_t input_page_size = input_tensor.mesh_buffer().page_size();
+            uint32_t input_aligned_page_size = input_tensor.mesh_buffer().aligned_page_size();
+            if (input_page_size != input_aligned_page_size) {
+                return {
+                    false,
+                    fmt::format(
+                        "Input row-major shard width {} with data type {} gives page size {} bytes, "
+                        "which must be aligned to {} bytes for reshard",
+                        input_tensor.memory_config().shard_spec().has_value()
+                            ? input_tensor.memory_config().shard_spec().value().shape[1]
+                            : input_tensor.memory_config().nd_shard_spec().value().shard_shape[-1],
+                        input_tensor.dtype(),
+                        input_page_size,
+                        alignment)};
+            }
 
-        uint32_t output_shard_width = out_mem_config.shard_spec().has_value()
-                                          ? out_mem_config.shard_spec().value().shape[1]
-                                          : out_mem_config.nd_shard_spec().value().shard_shape[-1];
-        uint32_t output_page_size = output_shard_width * input_tensor.element_size();
-        uint32_t output_aligned_page_size = tt::align(output_page_size, alignment);
-        if (output_page_size != output_aligned_page_size) {
-            return {
-                false,
-                fmt::format(
-                    "Output row-major shard width {} with data type {} gives page size {} bytes, "
-                    "which must be aligned to {} bytes for reshard",
-                    output_shard_width,
-                    input_tensor.dtype(),
-                    output_page_size,
-                    alignment)};
+            uint32_t output_shard_width = out_mem_config.shard_spec().has_value()
+                                              ? out_mem_config.shard_spec().value().shape[1]
+                                              : out_mem_config.nd_shard_spec().value().shard_shape[-1];
+            uint32_t output_page_size = output_shard_width * input_tensor.element_size();
+            uint32_t output_aligned_page_size = tt::align(output_page_size, alignment);
+            if (output_page_size != output_aligned_page_size) {
+                return {
+                    false,
+                    fmt::format(
+                        "Output row-major shard width {} with data type {} gives page size {} bytes, "
+                        "which must be aligned to {} bytes for reshard",
+                        output_shard_width,
+                        input_tensor.dtype(),
+                        output_page_size,
+                        alignment)};
+            }
         }
     }
 
@@ -219,7 +248,8 @@ std::pair<bool, std::string> ReshardDeviceOperation::validate_inputs(
         }
 
         auto out_distribution_spec = output_tensor_spec.compute_buffer_sharding_args().buffer_distribution_spec();
-        auto input_distribution_spec = input_tensor.buffer()->buffer_distribution_spec();
+        auto input_distribution_spec =
+            input_tensor.mesh_buffer().device_local_config().sharding_args.buffer_distribution_spec();
 
         auto n_logical_input_pages = input_distribution_spec->tensor_shape_in_pages().volume();
         auto n_logical_output_pages = out_distribution_spec->tensor_shape_in_pages().volume();
@@ -277,7 +307,7 @@ void ReshardDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(valid, "{}", msg);
 }
 
-TensorSpec ReshardDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec ReshardDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     if (tensor_args.preallocated_output.has_value()) {
         return tensor_args.preallocated_output->tensor_spec();

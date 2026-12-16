@@ -117,13 +117,13 @@ jobs:
   # Compute tool image tags for pre-built dependencies
   # These are the same tags computed in build-docker-artifact.yaml
   check-tool-images:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       ccache-tag: ${{ steps.tags.outputs.ccache-tag }}
       sfpi-tag: ${{ steps.tags.outputs.sfpi-tag }}
     steps:
       - name: Checkout repo
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20
         with:
           fetch-depth: 1
@@ -148,7 +148,7 @@ jobs:
       evaluation-image-url: ${{ steps.docker-metadata.outputs.tags }}
     steps:
       - name: ⬇️ Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@789ec8278160fa0da06b8f2c0a397e5dd6ca6462 # cachew checkout
         timeout-minutes: 20
         with:
           submodules: recursive
@@ -202,7 +202,7 @@ jobs:
           nc -zv ${{ env.BUILDKIT_HOST }} ${{ env.BUILDKIT_PORT }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
         if: ${{ inputs.buildkit }}
         with:
           driver: remote

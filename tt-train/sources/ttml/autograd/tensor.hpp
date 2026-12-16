@@ -16,8 +16,9 @@ namespace ttml::autograd {
 class Tensor : public std::enable_shared_from_this<Tensor> {
 private:
     AutocastTensor m_value;
-    tt::tt_metal::Tensor m_grad;
+    ttnn::Tensor m_grad;
     bool m_requires_grad = false;
+    bool m_is_parameter = false;
     std::optional<NodeId> m_node_id;
 
 public:
@@ -26,19 +27,30 @@ public:
     Tensor(Tensor &&) noexcept = default;
     Tensor &operator=(const Tensor &) = default;
     Tensor &operator=(Tensor &&) noexcept = default;
-    explicit Tensor(const tt::tt_metal::Tensor &value, bool requires_grad = false);
+    explicit Tensor(const ttnn::Tensor &value, bool requires_grad = false);
     ~Tensor() = default;
 
-    void set_value(const tt::tt_metal::Tensor &value);
-    void set_grad(const tt::tt_metal::Tensor &grad);
+    void set_value(const ttnn::Tensor &value);
+    // Sets the value in the dtype this tensor is stored in, for loading values into it; see AutocastTensor::assign().
+    void assign(const ttnn::Tensor &value);
+    void set_grad(const ttnn::Tensor &grad);
     void set_node(const std::optional<NodeId> &node);
     void clean_node();
-    void add_grad(const tt::tt_metal::Tensor &grad);
+    // Stores the first gradient as it comes and adds every later one into it. The sum runs in fp32 when this tensor is
+    // a module parameter and the stored reduce dtype (AutoContext::get_gradient_reduce_dtype) is FLOAT32, or when the
+    // stored gradient is already fp32; otherwise it runs in the gradient's dtype.
+    void add_grad(const ttnn::Tensor &grad);
     void set_requires_grad(bool requires_grad);
+    // ModuleBase::register_tensor() and override_tensor() mark the tensors they register. Activations stay unmarked, so
+    // their gradients keep the dtype the backward kernels they feed take.
+    void mark_as_parameter();
+    [[nodiscard]] bool is_parameter() const;
 
-    const tt::tt_metal::Tensor &get_value(PreferredPrecision preferred_precision = PreferredPrecision::HALF) const;
-    const tt::tt_metal::Tensor &get_grad() const;
-    tt::tt_metal::Tensor &get_grad();
+    const ttnn::Tensor &get_value(PreferredPrecision preferred_precision = PreferredPrecision::HALF) const;
+    // The only way to update the value in place; see AutocastTensor.
+    [[nodiscard]] MutableTensorView get_value_for_update(PreferredPrecision precision = PreferredPrecision::NATIVE);
+    const ttnn::Tensor &get_grad() const;
+    ttnn::Tensor &get_grad();
     bool get_requires_grad() const;
     const std::optional<NodeId> &get_node() const;
     const ttnn::Shape &get_shape() const;

@@ -8,10 +8,12 @@
 
 #include <enchantum/enchantum.hpp>
 #include <stdexcept>
+#include <string>
 
 #include "autograd/auto_context.hpp"
 #include "autograd/graph_utils.hpp"
 #include "core/compute_kernel_config.hpp"
+#include "core/distributed/distributed.hpp"
 #include "metal/ops/select_target_logit/device/select_target_logit_device_operation.hpp"
 #include "metal/ops/subtract_at_target/device/subtract_at_target_device_operation.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
@@ -36,6 +38,25 @@ ttnn::Tensor fused_subtract_exp_fp32(const ttnn::Tensor& a, const ttnn::Tensor& 
         /*memory_config=*/std::nullopt,
         /*output=*/std::nullopt,
         post_activations);
+}
+
+void check_sharded_along_the_vocab(const ttnn::Tensor& logits, std::optional<uint32_t> cluster_axis) {
+    const auto placements = core::distributed::placements_per_axis(logits);
+    const auto mesh_shape = logits.device()->shape();
+    const int rank = static_cast<int>(logits.logical_shape().rank());
+    for (uint32_t axis = 0; axis < mesh_shape.dims(); ++axis) {
+        if (mesh_shape[axis] == 1 || (cluster_axis.has_value() && axis != *cluster_axis)) {
+            continue;
+        }
+        const auto dim = core::distributed::shard_dim(placements[axis], rank);
+        TT_FATAL(
+            dim == rank - 1,
+            "vocab_parallel_cross_entropy_loss takes logits sharded along the vocab (dim {}) across mesh axis {}, but "
+            "there they are {}. Logits that hold the whole vocab go to cross_entropy_loss.",
+            rank - 1,
+            axis,
+            dim.has_value() ? fmt::format("sharded along dim {}", *dim) : std::string("replicated"));
+    }
 }
 
 }  // namespace
@@ -63,6 +84,7 @@ autograd::TensorPtr vocab_parallel_cross_entropy_loss(
         throw std::logic_error(
             fmt::format("vocab_parallel_cross_entropy_loss: logits must be rank 4, got shape {}", logits_shape));
     }
+    check_sharded_along_the_vocab(logits->get_value(), cluster_axis);
     if (targets_shape.rank() != 2U && targets_shape.rank() != 4U) {
         throw std::logic_error(
             fmt::format("vocab_parallel_cross_entropy_loss: targets must be rank 2 or 4, got shape {}", targets_shape));
@@ -101,10 +123,10 @@ autograd::TensorPtr vocab_parallel_cross_entropy_loss(
     auto all_max_val = ttnn_fixed::distributed::all_gather(local_max, 3, cluster_axis);
     auto global_max = ttnn::max(all_max_val, 3, /* keepdim */ true);
 
-    // Step 3: fused (logits - global_max).exp() into FP32 — single binary_ng kernel,
-    // no intermediate [B,1,S,V/tp_size] FP32 tensor.
+    // Step 3: fused (logits - global_max).exp() into FP32 — single binary_ng kernel.
     auto local_exp = fused_subtract_exp_fp32(logits->get_value(), global_max);
     auto local_sum = ttnn::sum(local_exp, 3, /* keepdim */ true, std::nullopt, core::ComputeKernelConfig::precise());
+    local_exp.deallocate();
     auto global_sum = ttnn_fixed::distributed::all_reduce(local_sum, cluster_axis);
 
     // log_normalizer = global_max + log(global_sum)  [B,1,S,1]
@@ -169,11 +191,12 @@ autograd::TensorPtr vocab_parallel_cross_entropy_loss(
         if (!out->is_grad_initialized()) {
             return;
         }
+        auto scaled_inv_sum = ttnn::multiply(ttnn::reciprocal(global_sum), inv_N);  // [B,1,S,1] FP32
 
         auto local_exp = fused_subtract_exp_fp32(logits->get_value(), global_max);
-
-        auto softmax_k = ttnn::multiply(local_exp, ttnn::reciprocal(global_sum));
-        auto scaled_softmax = ttnn::multiply(softmax_k, inv_N, ttnn::DataType::BFLOAT16);
+        auto scaled_softmax = ttnn::multiply(local_exp, scaled_inv_sum, ttnn::DataType::BFLOAT16);
+        local_exp.deallocate();
+        scaled_inv_sum.deallocate();
 
         // Single mesh workload — the program factory derives each device's shard window
         // from its mesh coordinate, mirroring the forward-pass select_target_logit call.
@@ -186,7 +209,9 @@ autograd::TensorPtr vocab_parallel_cross_entropy_loss(
             scaled_softmax,
             /*subtract_value=*/inv_N);
 
-        logits->add_grad(ttnn::multiply(scaled_softmax, out->get_grad(), ttnn::DataType::BFLOAT16));
+        // grad = (softmax_k - onehot_k) * scale * upstream, written back into scaled_softmax.
+        ttnn::multiply_(scaled_softmax, out->get_grad());
+        logits->add_grad(scaled_softmax);
     };
 
     out->set_node(autograd::add_backward_node(std::move(grad_fn), out, logits));

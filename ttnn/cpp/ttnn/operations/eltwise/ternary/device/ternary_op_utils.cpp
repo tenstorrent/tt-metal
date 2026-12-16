@@ -11,13 +11,17 @@
 
 namespace ttnn::operations::ternary {
 
-const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const TensorSpec& tensor_spec) {
+const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const tt::tt_metal::TensorSpec& tensor_spec) {
     return tensor_spec.memory_config().shard_spec();
 }
 
-bool is_uneven(const TensorSpec& t) {
+bool is_uneven(const tt::tt_metal::TensorSpec& t) {
     if (not t.memory_config().is_sharded()) {
         return false;
+    }
+    // An ND-sharded tensor has no 2D shard spec, so it cannot take the native L1 sharding path.
+    if (not get_shard_spec(t).has_value()) {
+        return true;
     }
     const auto& shape = t.padded_shape();
     const auto& shard = get_shard_spec(t)->shape;
@@ -29,8 +33,31 @@ bool is_uneven(const TensorSpec& t) {
     return (volume_except_last % shard[0]) != 0 or (shape[-1] % shard[1]) != 0;
 }
 
+static bool has_empty_shards(const tt::tt_metal::TensorSpec& t, const tt::tt_metal::MemoryConfig& c) {
+    using namespace tt::tt_metal;
+    if (not c.shard_spec().has_value()) {
+        return false;
+    }
+    const auto& shape = t.padded_shape();
+    const auto& spec = *c.shard_spec();
+    uint64_t volume_except_last = 1;
+    for (int i = 0; i < static_cast<int>(shape.rank()) - 1; ++i) {
+        volume_except_last *= shape[i];
+    }
+    const uint64_t shards_h = (volume_except_last + spec.shape[0] - 1) / spec.shape[0];
+    const uint64_t shards_w = (shape[-1] + spec.shape[1] - 1) / spec.shape[1];
+    uint64_t num_shards = shards_h * shards_w;
+    if (c.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
+        num_shards = shards_h;
+    } else if (c.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
+        num_shards = shards_w;
+    }
+    return num_shards < spec.grid.num_cores();
+}
+
 // Check based on input specs and output memory config (two tensors, same shape and memory config).
-static bool is_native_L1_sharding(const TensorSpec& a, const TensorSpec& b, const tt::tt_metal::MemoryConfig& c) {
+static bool is_native_L1_sharding(
+    const tt::tt_metal::TensorSpec& a, const tt::tt_metal::TensorSpec& b, const tt::tt_metal::MemoryConfig& c) {
     using namespace tt::tt_metal;
     if (a.logical_shape() != b.logical_shape() || a.memory_config() != b.memory_config()) {
         return false;
@@ -60,19 +87,23 @@ static bool is_native_L1_sharding(const TensorSpec& a, const TensorSpec& b, cons
     if (b.memory_config().is_sharded() && b.memory_config().buffer_type() == BufferType::L1) {
         return true;
     }
-    if (c.is_sharded() && c.buffer_type() == BufferType::L1) {
+    if (c.is_sharded() && c.buffer_type() == BufferType::L1 && !has_empty_shards(a, c)) {
         return true;
     }
     return false;
 }
 
 bool is_native_L1_sharding(
-    const TensorSpec& predicate_spec,
-    const std::optional<TensorSpec>& true_spec,
-    const std::optional<TensorSpec>& false_spec,
+    const tt::tt_metal::TensorSpec& predicate_spec,
+    const std::optional<tt::tt_metal::TensorSpec>& true_spec,
+    const std::optional<tt::tt_metal::TensorSpec>& false_spec,
     const tt::tt_metal::MemoryConfig& output_memory_config) {
     using namespace tt::tt_metal;
     if (!output_memory_config.is_sharded()) {
+        return false;
+    }
+    // The native path writes 2D shards; an ND-sharded output without a 2D shard spec goes through TensorAccessor.
+    if (!output_memory_config.shard_spec().has_value()) {
         return false;
     }
     // TST: predicate + false_spec
@@ -125,7 +156,8 @@ bool is_native_L1_sharding(
         if (false_spec->memory_config().is_sharded() && false_spec->memory_config().buffer_type() == BufferType::L1) {
             return true;
         }
-        if (output_memory_config.buffer_type() == BufferType::L1) {
+        if (output_memory_config.buffer_type() == BufferType::L1 &&
+            !has_empty_shards(predicate_spec, output_memory_config)) {
             return true;
         }
     }
@@ -263,6 +295,53 @@ static const std::unordered_map<KernelLookupKey, KernelConfigEntry, KernelLookup
      {KernelName::ReaderRowBcastTTT, KernelName::ComputeNoBcastTTT, KernelName::WriterNoBcastTernary}},
     {{TernaryOpType::SNAKE_BETA, TernaryVariant::TTT, TernaryBroadcastType::OUTER_BCAST},
      {KernelName::ReaderOuterBcastTTT, KernelName::ComputeNoBcastTTT, KernelName::WriterNoBcastTernary}},
+
+    // TTT configurations for MAC - same kernels as LERP, different compute operation
+    {{TernaryOpType::MAC, TernaryVariant::TTT, TernaryBroadcastType::COL_BCAST},
+     {KernelName::ReaderColBcastTTT, KernelName::ComputeBcastTTT, KernelName::WriterNoBcastTernary}},
+    {{TernaryOpType::MAC, TernaryVariant::TTT, TernaryBroadcastType::OUTER_BCAST},
+     {KernelName::ReaderOuterBcastTTT, KernelName::ComputeNoBcastTTT, KernelName::WriterNoBcastTernary}},
+    {{TernaryOpType::MAC, TernaryVariant::TTT, TernaryBroadcastType::ROW_BCAST},
+     {KernelName::ReaderRowBcastTTT, KernelName::ComputeNoBcastTTT, KernelName::WriterNoBcastTernary}},
+    {{TernaryOpType::MAC, TernaryVariant::TTT, TernaryBroadcastType::SCALAR_BCAST},
+     {KernelName::ReaderScalarBcastTTT, KernelName::ComputeBcastTTT, KernelName::WriterNoBcastTernary}},
+    {{TernaryOpType::MAC, TernaryVariant::TTT, TernaryBroadcastType::NONE},
+     {KernelName::ReaderNoBcastTTT, KernelName::ComputeNoBcastTTT, KernelName::WriterNoBcastTernary}},
+    // TTT ROW_COL_BCAST for MAC
+    {{TernaryOpType::MAC, TernaryVariant::TTT, TernaryBroadcastType::ROW_COL_BCAST},
+     {KernelName::ReaderRowColBcastTTT, KernelName::ComputeBcastTTT, KernelName::WriterNoBcastTernary}},
+
+    // TTS configurations for MAC (a * b + scalar) - reuse same kernels as WHERE/LERP TTS
+    {{TernaryOpType::MAC, TernaryVariant::TTS, TernaryBroadcastType::COL_BCAST},
+     {KernelName::ReaderColBcastTTS, KernelName::ComputeBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TTS, TernaryBroadcastType::ROW_BCAST},
+     {KernelName::ReaderRowBcastTTS, KernelName::ComputeNoBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TTS, TernaryBroadcastType::OUTER_BCAST},
+     {KernelName::ReaderOuterBcastTTS, KernelName::ComputeNoBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TTS, TernaryBroadcastType::SCALAR_A_BCAST},
+     {KernelName::ReaderScalarBcastTTS, KernelName::ComputeBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TTS, TernaryBroadcastType::SCALAR_B_BCAST},
+     {KernelName::ReaderScalarBcastTTS, KernelName::ComputeBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TTS, TernaryBroadcastType::NONE},
+     {KernelName::ReaderNoBcastTTS, KernelName::ComputeNoBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TTS, TernaryBroadcastType::ROW_COL_BCAST},
+     {KernelName::ReaderRowColBcastTTS, KernelName::ComputeBcastTTS_TST, KernelName::WriterNoBcast}},
+
+    // TST configurations for MAC (a * scalar + c) - reuse same kernels as WHERE/LERP TST
+    {{TernaryOpType::MAC, TernaryVariant::TST, TernaryBroadcastType::COL_BCAST},
+     {KernelName::ReaderColBcastTST, KernelName::ComputeBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TST, TernaryBroadcastType::ROW_BCAST},
+     {KernelName::ReaderRowBcastTST, KernelName::ComputeNoBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TST, TernaryBroadcastType::OUTER_BCAST},
+     {KernelName::ReaderOuterBcastTST, KernelName::ComputeNoBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TST, TernaryBroadcastType::SCALAR_A_BCAST},
+     {KernelName::ReaderScalarBcastTST, KernelName::ComputeBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TST, TernaryBroadcastType::SCALAR_B_BCAST},
+     {KernelName::ReaderScalarBcastTST, KernelName::ComputeBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TST, TernaryBroadcastType::NONE},
+     {KernelName::ReaderNoBcastTST, KernelName::ComputeNoBcastTTS_TST, KernelName::WriterNoBcast}},
+    {{TernaryOpType::MAC, TernaryVariant::TST, TernaryBroadcastType::ROW_COL_BCAST},
+     {KernelName::ReaderRowColBcastTST, KernelName::ComputeBcastTTS_TST, KernelName::WriterNoBcast}},
 
     // TTS configurations for LERP
     {{TernaryOpType::LERP, TernaryVariant::TTS, TernaryBroadcastType::COL_BCAST},
@@ -422,6 +501,16 @@ std::map<std::string, std::string> make_dataflow_defines(
         defines["FILL_TILE_WITH_FIRST_ROW"] = "fill_tile_with_first_row";
         defines["FILL_TILE_WITH_FIRST_ELEMENT"] = "fill_tile_with_first_element<uint32_t>";
         defines["FILL_WITH_VALUE"] = "fill_with_val<1024, uint32_t>";
+    } else if (dtype == DataType::BFLOAT8_B) {
+        defines["FILL_TILE_WITH_FIRST_COLUMN"] = "fill_tile_with_first_column_bfp8";
+        defines["FILL_TILE_WITH_FIRST_ROW"] = "fill_tile_with_first_row_bfp8";
+        defines["FILL_TILE_WITH_FIRST_ELEMENT"] = "fill_tile_with_first_element_bfp8";
+        defines["FILL_WITH_VALUE"] = "fill_with_val_bfloat16";
+    } else if (dtype == DataType::BFLOAT4_B) {
+        defines["FILL_TILE_WITH_FIRST_COLUMN"] = "fill_tile_with_first_column_bfp4";
+        defines["FILL_TILE_WITH_FIRST_ROW"] = "fill_tile_with_first_row_bfp4";
+        defines["FILL_TILE_WITH_FIRST_ELEMENT"] = "fill_tile_with_first_element_bfp4";
+        defines["FILL_WITH_VALUE"] = "fill_with_val_bfloat16";
     } else {
         defines["FILL_TILE_WITH_FIRST_COLUMN"] = "fill_tile_with_first_column_bfloat16";
         defines["FILL_TILE_WITH_FIRST_ROW"] = "fill_tile_with_first_row_bfloat16";
@@ -445,6 +534,16 @@ std::map<std::string, std::string> make_dataflow_defines(
         defines["FILL_TILE_WITH_FIRST_ROW_B"] = "fill_tile_with_first_row";
         defines["FILL_TILE_WITH_FIRST_ELEMENT_B"] = "fill_tile_with_first_element<uint32_t>";
         defines["FILL_WITH_VALUE_B"] = "fill_with_val<1024, uint32_t>";
+    } else if (b_dtype == DataType::BFLOAT8_B) {
+        defines["FILL_TILE_WITH_FIRST_COLUMN_B"] = "fill_tile_with_first_column_bfp8";
+        defines["FILL_TILE_WITH_FIRST_ROW_B"] = "fill_tile_with_first_row_bfp8";
+        defines["FILL_TILE_WITH_FIRST_ELEMENT_B"] = "fill_tile_with_first_element_bfp8";
+        defines["FILL_WITH_VALUE_B"] = "fill_with_val_bfloat16";
+    } else if (b_dtype == DataType::BFLOAT4_B) {
+        defines["FILL_TILE_WITH_FIRST_COLUMN_B"] = "fill_tile_with_first_column_bfp4";
+        defines["FILL_TILE_WITH_FIRST_ROW_B"] = "fill_tile_with_first_row_bfp4";
+        defines["FILL_TILE_WITH_FIRST_ELEMENT_B"] = "fill_tile_with_first_element_bfp4";
+        defines["FILL_WITH_VALUE_B"] = "fill_with_val_bfloat16";
     } else {
         defines["FILL_TILE_WITH_FIRST_COLUMN_B"] = "fill_tile_with_first_column_bfloat16";
         defines["FILL_TILE_WITH_FIRST_ROW_B"] = "fill_tile_with_first_row_bfloat16";
@@ -468,6 +567,16 @@ std::map<std::string, std::string> make_dataflow_defines(
             defines["FILL_TILE_WITH_FIRST_ROW_C"] = "fill_tile_with_first_row";
             defines["FILL_TILE_WITH_FIRST_ELEMENT_C"] = "fill_tile_with_first_element<uint32_t>";
             defines["FILL_WITH_VALUE_C"] = "fill_with_val<1024, uint32_t>";
+        } else if (c_dtype == DataType::BFLOAT8_B) {
+            defines["FILL_TILE_WITH_FIRST_COLUMN_C"] = "fill_tile_with_first_column_bfp8";
+            defines["FILL_TILE_WITH_FIRST_ROW_C"] = "fill_tile_with_first_row_bfp8";
+            defines["FILL_TILE_WITH_FIRST_ELEMENT_C"] = "fill_tile_with_first_element_bfp8";
+            defines["FILL_WITH_VALUE_C"] = "fill_with_val_bfloat16";
+        } else if (c_dtype == DataType::BFLOAT4_B) {
+            defines["FILL_TILE_WITH_FIRST_COLUMN_C"] = "fill_tile_with_first_column_bfp4";
+            defines["FILL_TILE_WITH_FIRST_ROW_C"] = "fill_tile_with_first_row_bfp4";
+            defines["FILL_TILE_WITH_FIRST_ELEMENT_C"] = "fill_tile_with_first_element_bfp4";
+            defines["FILL_WITH_VALUE_C"] = "fill_with_val_bfloat16";
         } else {
             defines["FILL_TILE_WITH_FIRST_COLUMN_C"] = "fill_tile_with_first_column_bfloat16";
             defines["FILL_TILE_WITH_FIRST_ROW_C"] = "fill_tile_with_first_row_bfloat16";
@@ -479,7 +588,8 @@ std::map<std::string, std::string> make_dataflow_defines(
     return defines;
 }
 
-std::map<std::string, std::string> get_compute_defines(TernaryOpType op_type, DataType dtype) {
+std::map<std::string, std::string> get_compute_defines(
+    TernaryOpType op_type, DataType dtype, const bool fast_interpolate) {
     std::map<std::string, std::string> defines;
 
     switch (op_type) {
@@ -489,14 +599,23 @@ std::map<std::string, std::string> get_compute_defines(TernaryOpType op_type, Da
                 defines["TERNARY_SFPU_OP_FUNC"] = "where_tile<DataFormat::Float32>";
             } else if (dtype == DataType::INT32) {
                 defines["TERNARY_SFPU_OP_FUNC"] = "where_tile<DataFormat::Int32>";
+            } else if (dtype == DataType::UINT32) {
+                defines["TERNARY_SFPU_OP_FUNC"] = "where_tile<DataFormat::UInt32>";
             } else {
                 defines["TERNARY_SFPU_OP_FUNC"] = "where_tile<DataFormat::Float16_b>";
             }
             break;
         case TernaryOpType::LERP:
-            defines["TERNARY_SFPU_OP_INIT"] = "lerp_tile_init";
-            defines["TERNARY_SFPU_OP_FUNC"] =
-                (dtype == DataType::FLOAT32) ? "lerp_tile<DataFormat::Float32>" : "lerp_tile<DataFormat::Float16_b>";
+            if (fast_interpolate) {
+                defines["TERNARY_SFPU_OP_INIT"] = "lerp_tile_init<true>";
+                defines["TERNARY_SFPU_OP_FUNC"] = (dtype == DataType::FLOAT32)
+                                                      ? "lerp_tile<DataFormat::Float32, DST_ACCUM_MODE, true>"
+                                                      : "lerp_tile<DataFormat::Float16_b, DST_ACCUM_MODE, true>";
+            } else {
+                defines["TERNARY_SFPU_OP_INIT"] = "lerp_tile_init";
+                defines["TERNARY_SFPU_OP_FUNC"] = (dtype == DataType::FLOAT32) ? "lerp_tile<DataFormat::Float32>"
+                                                                               : "lerp_tile<DataFormat::Float16_b>";
+            }
             break;
         case TernaryOpType::ADDCMUL:
             defines["TERNARY_SFPU_OP_INIT"] = "addcmul_tile_init";
@@ -513,11 +632,30 @@ std::map<std::string, std::string> get_compute_defines(TernaryOpType op_type, Da
             defines["TERNARY_SFPU_OP_FUNC"] = (dtype == DataType::FLOAT32) ? "snake_beta_tile<DataFormat::Float32>"
                                                                            : "snake_beta_tile<DataFormat::Float16_b>";
             break;
+        case TernaryOpType::MAC:
+            defines["TERNARY_SFPU_OP_INIT"] = (dtype == DataType::FLOAT32) ? "mac_tile_init<DataFormat::Float32>"
+                                                                          : "mac_tile_init<DataFormat::Float16_b>";
+            defines["TERNARY_SFPU_OP_FUNC"] =
+                (dtype == DataType::FLOAT32) ? "mac_tile<DataFormat::Float32>" : "mac_tile<DataFormat::Float16_b>";
+            break;
         default: TT_FATAL(false, "Unsupported ternary operation type");
     }
 
     return defines;
 }
+
+namespace {
+
+// Size a broadcast dimension takes: the extent that is not 1, which may be 0.
+// Taking the max instead would turn an empty dimension broadcast against 1 into 1.
+template <typename... Dims>
+uint32_t broadcast_dim(Dims... dims) {
+    uint32_t out = 1;
+    ((out = (dims != 1) ? static_cast<uint32_t>(dims) : out), ...);
+    return out;
+}
+
+}  // namespace
 
 // 2-tensor broadcast compatibility (used by both TTS and TST variants)
 // For TTS: checks predicate vs true tensor (false is scalar)
@@ -554,12 +692,12 @@ TernaryBroadcastType get_broadcast_type(const ttnn::Shape& predicate_shape, cons
         auto pred_h = predicate_shape[-2];  // height (second-to-last dimension)
         auto b_h = tensor_shape[-2];
 
-        auto max_h = std::max({pred_h, b_h});
-        auto max_w = std::max({pred_w, b_w});
-        bool pred_row_bcast = (pred_h == 1 && max_h > 1);
-        bool b_row_bcast = (b_h == 1 && max_h > 1);
-        bool pred_col_bcast = (pred_w == 1 && max_w > 1);
-        bool b_col_bcast = (b_w == 1 && max_w > 1);
+        auto bcast_h = broadcast_dim(pred_h, b_h);
+        auto bcast_w = broadcast_dim(pred_w, b_w);
+        bool pred_row_bcast = (pred_h == 1 && bcast_h != 1);
+        bool b_row_bcast = (b_h == 1 && bcast_h != 1);
+        bool pred_col_bcast = (pred_w == 1 && bcast_w != 1);
+        bool b_col_bcast = (b_w == 1 && bcast_w != 1);
 
         if (b_row_bcast && b_col_bcast) {
             return TernaryBroadcastType::SCALAR_B_BCAST;
@@ -573,8 +711,8 @@ TernaryBroadcastType get_broadcast_type(const ttnn::Shape& predicate_shape, cons
         bool is_pred_col = (!pred_row_bcast && pred_col_bcast);
         bool is_b_row = (b_row_bcast && !b_col_bcast);
         bool is_b_col = (!b_row_bcast && b_col_bcast);
-        bool is_pred_full = (pred_h == max_h && pred_w == max_w);
-        bool is_b_full = (b_h == max_h && b_w == max_w);
+        bool is_pred_full = (pred_h == bcast_h && pred_w == bcast_w);
+        bool is_b_full = (b_h == bcast_h && b_w == bcast_w);
 
         bool pred_ok = is_pred_row || is_pred_col || is_pred_full;
         bool b_ok = is_b_row || is_b_col || is_b_full;
@@ -594,9 +732,9 @@ TernaryBroadcastType get_broadcast_type(const ttnn::Shape& predicate_shape, cons
 
     if (!same_width) {
         // Check for column broadcast patterns (width dimension differs, heights same)
-        auto max_w = std::max(pred_w, tensor_w);
-        bool pred_col_broadcasted = (pred_w == 1 && max_w > 1);
-        bool tensor_col_broadcasted = (tensor_w == 1 && max_w > 1);
+        auto bcast_w = broadcast_dim(pred_w, tensor_w);
+        bool pred_col_broadcasted = (pred_w == 1 && bcast_w != 1);
+        bool tensor_col_broadcasted = (tensor_w == 1 && bcast_w != 1);
 
         // Column broadcast case: at least one tensor is broadcasting in width and heights are same
         if ((pred_col_broadcasted || tensor_col_broadcasted) && same_height) {
@@ -609,9 +747,9 @@ TernaryBroadcastType get_broadcast_type(const ttnn::Shape& predicate_shape, cons
     // Check for row broadcast patterns (height dimension differs)
     if (!same_height) {
         // Check for row broadcast patterns: at least one tensor is broadcasting in height and widths are same
-        auto max_h = std::max(pred_h, tensor_h);
-        bool pred_row_broadcasted = (pred_h == 1 && max_h > 1);
-        bool tensor_row_broadcasted = (tensor_h == 1 && max_h > 1);
+        auto bcast_h = broadcast_dim(pred_h, tensor_h);
+        bool pred_row_broadcasted = (pred_h == 1 && bcast_h != 1);
+        bool tensor_row_broadcasted = (tensor_h == 1 && bcast_h != 1);
 
         log_debug(
             tt::LogOp,
@@ -664,24 +802,24 @@ TernaryBroadcastType get_broadcast_type(
         auto true_h = true_shape[-2];
         auto false_h = false_shape[-2];
 
-        auto max_h = std::max({pred_h, true_h, false_h});
-        auto max_w = std::max({pred_w, true_w, false_w});
+        auto bcast_h = broadcast_dim(pred_h, true_h, false_h);
+        auto bcast_w = broadcast_dim(pred_w, true_w, false_w);
 
-        bool pred_row_bcast = (pred_h == 1 && max_h > 1);
-        bool true_row_bcast = (true_h == 1 && max_h > 1);
-        bool false_row_bcast = (false_h == 1 && max_h > 1);
+        bool pred_row_bcast = (pred_h == 1 && bcast_h != 1);
+        bool true_row_bcast = (true_h == 1 && bcast_h != 1);
+        bool false_row_bcast = (false_h == 1 && bcast_h != 1);
 
-        bool pred_col_bcast = (pred_w == 1 && max_w > 1);
-        bool true_col_bcast = (true_w == 1 && max_w > 1);
-        bool false_col_bcast = (false_w == 1 && max_w > 1);
+        bool pred_col_bcast = (pred_w == 1 && bcast_w != 1);
+        bool true_col_bcast = (true_w == 1 && bcast_w != 1);
+        bool false_col_bcast = (false_w == 1 && bcast_w != 1);
 
         bool is_pred_scalar = (pred_row_bcast && pred_col_bcast);
         bool is_true_scalar = (true_row_bcast && true_col_bcast);
         bool is_false_scalar = (false_row_bcast && false_col_bcast);
 
-        bool is_pred_non_bcast = (pred_h == max_h && pred_w == max_w);
-        bool is_true_non_bcast = (true_h == max_h && true_w == max_w);
-        bool is_false_non_bcast = (false_h == max_h && false_w == max_w);
+        bool is_pred_non_bcast = (pred_h == bcast_h && pred_w == bcast_w);
+        bool is_true_non_bcast = (true_h == bcast_h && true_w == bcast_w);
+        bool is_false_non_bcast = (false_h == bcast_h && false_w == bcast_w);
 
         if ((is_pred_scalar || is_pred_non_bcast) && (is_true_scalar || is_true_non_bcast) &&
             (is_false_scalar || is_false_non_bcast)) {
@@ -718,10 +856,10 @@ TernaryBroadcastType get_broadcast_type(
 
     if (!same_height) {
         // Check for row broadcast patterns first (height dimension differs)
-        auto max_h = std::max({pred_h, true_h, false_h});
-        bool pred_row_broadcasted = (pred_h == 1 && max_h > 1);
-        bool true_row_broadcasted = (true_h == 1 && max_h > 1);
-        bool false_row_broadcasted = (false_h == 1 && max_h > 1);
+        auto bcast_h = broadcast_dim(pred_h, true_h, false_h);
+        bool pred_row_broadcasted = (pred_h == 1 && bcast_h != 1);
+        bool true_row_broadcasted = (true_h == 1 && bcast_h != 1);
+        bool false_row_broadcasted = (false_h == 1 && bcast_h != 1);
 
         // Row broadcast case: at least one tensor is broadcasting in height and widths are same
         if ((pred_row_broadcasted || true_row_broadcasted || false_row_broadcasted) &&
@@ -732,10 +870,10 @@ TernaryBroadcastType get_broadcast_type(
 
     if (!same_width) {
         // Check for column broadcast patterns (width dimension differs, heights same)
-        auto max_w = std::max({pred_w, true_w, false_w});
-        bool pred_col_broadcasted = (pred_w == 1 && max_w > 1);
-        bool true_col_broadcasted = (true_w == 1 && max_w > 1);
-        bool false_col_broadcasted = (false_w == 1 && max_w > 1);
+        auto bcast_w = broadcast_dim(pred_w, true_w, false_w);
+        bool pred_col_broadcasted = (pred_w == 1 && bcast_w != 1);
+        bool true_col_broadcasted = (true_w == 1 && bcast_w != 1);
+        bool false_col_broadcasted = (false_w == 1 && bcast_w != 1);
 
         // Column broadcast case: at least one tensor is broadcasting in width and heights are same
         if ((pred_col_broadcasted || true_col_broadcasted || false_col_broadcasted) &&
@@ -761,27 +899,9 @@ ttnn::Shape compute_broadcasted_output_ternary(
         auto dim_b = (i >= -rank_b) ? b_shape[i] : 1;
         auto dim_c = (i >= -rank_c) ? c_shape[i] : 1;
 
-        uint32_t max_dim = 1;
-        if (dim_a != 1) {
-            max_dim = std::max(max_dim, dim_a);
-        }
-        if (dim_b != 1) {
-            max_dim = std::max(max_dim, dim_b);
-        }
-        if (dim_c != 1) {
-            max_dim = std::max(max_dim, dim_c);
-        }
-
-        bool compatible = true;
-        if (dim_a != 1 && dim_a != max_dim) {
-            compatible = false;
-        }
-        if (dim_b != 1 && dim_b != max_dim) {
-            compatible = false;
-        }
-        if (dim_c != 1 && dim_c != max_dim) {
-            compatible = false;
-        }
+        const uint32_t out_dim = broadcast_dim(dim_a, dim_b, dim_c);
+        const bool compatible =
+            (dim_a == 1 || dim_a == out_dim) && (dim_b == 1 || dim_b == out_dim) && (dim_c == 1 || dim_c == out_dim);
 
         TT_FATAL(
             compatible,
@@ -804,7 +924,7 @@ ttnn::Shape compute_broadcasted_output_ternary(
                 dim_c);
         }
 
-        output_shape[i + largest_rank] = max_dim;
+        output_shape[i + largest_rank] = out_dim;
     }
     return ttnn::Shape(output_shape);
 }
@@ -818,14 +938,13 @@ tt::tt_metal::ShardSpec adjust_to_shape(
     uint32_t from_volume_except_width = 1;
     uint32_t to_volume_except_width = 1;
 
-    const int rank = std::max(from_shape.rank(), to_shape.rank());
-
-    // Accumulate all dimensions except the last
-    for (int i = 0; i < rank - 1; ++i) {
-        uint32_t from_dim = (i < from_shape.rank()) ? from_shape[i] : 1;
-        uint32_t to_dim = (i < to_shape.rank()) ? to_shape[i] : 1;
-        from_volume_except_width *= from_dim;
-        to_volume_except_width *= to_dim;
+    // Each shape over its own rank: the two can differ in rank, and a shared left-aligned loop would
+    // fold the shorter shape's width into its height volume.
+    for (int i = 0; i < static_cast<int>(from_shape.rank()) - 1; ++i) {
+        from_volume_except_width *= from_shape[i];
+    }
+    for (int i = 0; i < static_cast<int>(to_shape.rank()) - 1; ++i) {
+        to_volume_except_width *= to_shape[i];
     }
 
     // Get width dimensions
@@ -842,6 +961,10 @@ tt::tt_metal::ShardSpec adjust_to_shape(
 
 tt::tt_metal::MemoryConfig compute_mem_config_actual(
     const Tensor& input_tensor, const ttnn::Shape& output_logical_shape) {
+    // An ND_SHARDED config has no 2D shard spec to adjust; its nd_shard_spec applies to any shape as is.
+    if (!input_tensor.memory_config().shard_spec().has_value()) {
+        return input_tensor.memory_config();
+    }
     const auto& padded_a_shape = input_tensor.padded_shape();
     const auto& padded_out_shape =
         input_tensor.tensor_spec().tensor_layout().compute_padded_shape(output_logical_shape);

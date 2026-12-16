@@ -16,8 +16,8 @@ void DeepseekGroupedGateDeviceOperation::validate_on_program_cache_miss(
     // Basic validation
     TT_FATAL(scores.storage_type() == StorageType::DEVICE, "Scores tensor must be on device");
     TT_FATAL(bias.storage_type() == StorageType::DEVICE, "Bias tensor must be on device");
-    TT_FATAL(scores.buffer() != nullptr, "Scores tensor must be allocated");
-    TT_FATAL(bias.buffer() != nullptr, "Bias tensor must be allocated");
+    TT_FATAL(scores.is_allocated(), "Scores tensor must be allocated");
+    TT_FATAL(bias.is_allocated(), "Bias tensor must be allocated");
 
     TT_FATAL(scores.dtype() == DataType::BFLOAT16, "Scores tensor must be BFLOAT16");
     TT_FATAL(scores.layout() == Layout::TILE, "Scores tensor must be TILE layout");
@@ -51,12 +51,12 @@ DeepseekGroupedGateDeviceOperation::spec_return_value_t DeepseekGroupedGateDevic
     auto output_shape = shape;
     output_shape[-1] = attributes.n_activated_experts;
 
-    return std::array<TensorSpec, 2>{
-        TensorSpec(
+    return std::array<tt::tt_metal::TensorSpec, 2>{
+        tt::tt_metal::TensorSpec(
             output_shape,
             tt::tt_metal::TensorLayout(
                 scores.dtype(), tt::tt_metal::PageConfig(scores.layout()), attributes.output_mem_config)),
-        TensorSpec(
+        tt::tt_metal::TensorSpec(
             output_shape,
             tt::tt_metal::TensorLayout(
                 DataType::UINT16, tt::tt_metal::PageConfig(scores.layout()), attributes.output_mem_config))};

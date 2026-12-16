@@ -13,8 +13,6 @@
 #include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_pack_common.h"
-#include "lltt.h"
-#include "sanitizer/api.h"
 #include "sfpi.h"
 
 using namespace ckernel;
@@ -27,7 +25,7 @@ using namespace ckernel::packer;
  * between rows/faces for the selected layout.
  *
  * @tparam diagonal: True to configure for diagonal (per-packer split) untilize packing.
- * @tparam narrow_row: True when packing fewer than a full row of datums.
+ * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums.
  */
 template <bool diagonal = false, bool narrow_row = false>
 inline void _llk_pack_untilize_configure_addrmod_()
@@ -73,8 +71,8 @@ inline void _llk_pack_untilize_configure_addrmod_()
  * @tparam block_ct_dim: Number of input tiles per block.
  * @tparam full_ct_dim: Total number of input tiles across all blocks.
  * @tparam diagonal: True to configure for diagonal (per-packer split) untilize packing.
- * @tparam narrow_row: True when packing fewer than a full row of datums.
- * @tparam row_num_datums: Number of datums per output row.
+ * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums (row_num_datums).
+ * @tparam row_num_datums: Number of datums per output row; 1 to FACE_C_DIM when narrow_row is set.
  * @param face_r_dim: Number of rows per face.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  * @note @ref _llk_pack_untilize_configure_addrmod_ must have programmed the ADDR_MOD slots.
@@ -136,7 +134,7 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
         if (block_ct_dim != full_ct_dim)
         {
             const std::uint32_t replay_buf_len = 10;
-            lltt::record(ckernel::packer::replay_buf_offset, replay_buf_len);
+            TTI_REPLAY(ckernel::packer::replay_buf_offset, replay_buf_len, 0, 1);
             TTI_PACR(ADDR_MOD_3, 0, 0xf, 0, 0, 1, 1); // close block
             // update l1 address
             TTI_ADDDMAREG(0, p_gpr_pack::OUTPUT_ADDR, p_gpr_pack::OUTPUT_ADDR, p_gpr_pack::OUTPUT_ADDR_OFFSET);
@@ -162,8 +160,9 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
  * @tparam block_ct_dim: Number of input tiles per block.
  * @tparam full_ct_dim: Total number of input tiles across all blocks (must be divisible by block_ct_dim).
  * @tparam diagonal: True to configure for diagonal (per-packer split) untilize packing.
- * @tparam narrow_row: True when packing fewer than TILE_C_DIM datums per row.
- * @tparam row_num_datums: Number of datums per output row when narrow_row is set.
+ * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums (row_num_datums), from a single tile
+ *         column: block_ct_dim and full_ct_dim must be 1.
+ * @tparam row_num_datums: Number of datums per output row; 1 to FACE_C_DIM when narrow_row is set.
  * @param pack_dst_format: Destination (L1) data format.
  * @param face_r_dim: Number of rows per face.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
@@ -178,11 +177,13 @@ template <
     std::uint32_t row_num_datums = TILE_C_DIM>
 inline void _llk_pack_untilize_init_(const std::uint32_t pack_dst_format, const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
 {
+    static_assert(full_ct_dim % block_ct_dim == 0, "full_ct_dim must be divisible by block_ct_dim");
+    // Each narrow row is read from one face of the dest register, so it holds at most FACE_C_DIM datums.
+    static_assert(!narrow_row || (row_num_datums >= 1 && row_num_datums <= FACE_C_DIM), "row_num_datums must be 1 to FACE_C_DIM for narrow_row packing");
+    // The narrow-row MOP packs one tile: its outer loop is 1 and it has no INCADCZW, and the packer 1-3 start offsets
+    // scale by full_ct_dim, so a wider block would drop tiles and leave gaps between the packers.
+    static_assert(!narrow_row || (block_ct_dim == 1 && full_ct_dim == 1), "narrow_row packing needs block_ct_dim == full_ct_dim == 1");
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-
-    llk::san::pack_operand_check(
-        llk::san::IGNORE, llk::san::IGNORE, pack_dst_format, face_r_dim, llk::san::IGNORE, num_faces, llk::san::IGNORE, llk::san::IGNORE);
-    llk::san::operation_init<llk::san::Operation::PackUntilize>(block_ct_dim, full_ct_dim, narrow_row, row_num_datums, pack_dst_format, face_r_dim);
 
     _llk_pack_untilize_configure_addrmod_<diagonal, narrow_row>();
 
@@ -190,7 +191,8 @@ inline void _llk_pack_untilize_init_(const std::uint32_t pack_dst_format, const 
 
     if (block_ct_dim != full_ct_dim)
     {
-        const std::uint32_t output_addr_offset = SCALE_DATUM_SIZE(pack_dst_format, full_ct_dim * ((num_faces > 1) ? num_faces / 2 : 1) * FACE_C_DIM);
+        // Match BH: 2 face-cols per tile-row for num_faces>=2; old WH `num_faces/2` gave 1 only at num_faces==2 (#52175).
+        const std::uint32_t output_addr_offset = SCALE_DATUM_SIZE(pack_dst_format, full_ct_dim * ((num_faces == 1) ? 1 : 2) * FACE_C_DIM);
         TT_SETDMAREG(0, LOWER_HALFWORD(output_addr_offset / 16), 0, LO_16(p_gpr_pack::OUTPUT_ADDR_OFFSET)); // store 16B aligned row offset address
     }
 
@@ -219,7 +221,6 @@ inline void _llk_pack_untilize_init_(const std::uint32_t pack_dst_format, const 
  */
 inline void _llk_pack_untilize_uninit_()
 {
-    llk::san::operation_uninit<llk::san::Operation::PackUntilize>();
 }
 
 /**
@@ -231,8 +232,9 @@ inline void _llk_pack_untilize_uninit_()
  * @tparam block_ct_dim: Number of input tiles per block.
  * @tparam full_ct_dim: Total number of input tiles across all blocks.
  * @tparam diagonal: True to configure for diagonal (per-packer split) untilize packing.
- * @tparam narrow_row: True when packing fewer than TILE_C_DIM datums per row.
- * @tparam row_num_datums: Number of datums per output row when narrow_row is set.
+ * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums (row_num_datums), from a single tile
+ *         column: block_ct_dim and full_ct_dim must be 1.
+ * @tparam row_num_datums: Number of datums per output row; 1 to FACE_C_DIM when narrow_row is set.
  * @tparam tile_dst_ct_offset: Compile-time column-tile offset into the destination register.
  * @param address: L1 destination base address for the block.
  * @param pack_dst_format: Destination (L1) data format.
@@ -251,10 +253,6 @@ template <
 inline void _llk_pack_untilize_(
     const std::uint32_t address, const std::uint32_t pack_dst_format, const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t tile_dst_rt_offset = 0)
 {
-    llk::san::pack_operand_check(
-        llk::san::IGNORE, llk::san::IGNORE, pack_dst_format, face_r_dim, llk::san::IGNORE, llk::san::IGNORE, llk::san::IGNORE, llk::san::IGNORE);
-    llk::san::operation_check<llk::san::Operation::PackUntilize>(block_ct_dim, full_ct_dim, narrow_row, row_num_datums, pack_dst_format, face_r_dim);
-
     static_assert(full_ct_dim % block_ct_dim == 0, "full_ct_dim must be divisible by block_ct_dim");
 
     program_packer_untilized_destination<block_ct_dim, full_ct_dim, diagonal, row_num_datums>(address, pack_dst_format);
@@ -274,7 +272,7 @@ inline void _llk_pack_untilize_(
             TTI_ADDRCRXY(p_setadc::PAC, 0, 0, 1, 0, 0b0010); // Read new row in the tile
             if constexpr (block_ct_dim != full_ct_dim)
             {
-                lltt::replay(ckernel::packer::replay_buf_offset, 10); // update row address
+                TTI_REPLAY(ckernel::packer::replay_buf_offset, 10, 0, 0); // update row address
             }
         }
     }

@@ -7,7 +7,7 @@
 #include <cstdint>
 
 #include "internal/circular_buffer_interface.h"
-#include "tt-metalium/circular_buffer_constants.h"
+#include "api/circular_buffer_constants.h"
 #include "api/remote_circular_buffer.h"
 #include "internal/risc_attribs.h"
 
@@ -176,8 +176,13 @@ inline void setup_remote_cb_interfaces(
         uint32_t config_addr = circular_buffer_config_addr[0];
         uint32_t page_size = circular_buffer_config_addr[1];
         circular_buffer_config_addr += UINT32_WORDS_PER_REMOTE_CIRCULAR_BUFFER_CONFIG;
-        // Skip unconfigured remote CBs - config_addr will be 0 if no remote CB was configured at this index
+        // Unconfigured remote CB at this index on this core (config_addr == 0). Zero the interface's
+        // fifo_start_addr so a stale value from a prior program can't be picked up: the align define is
+        // emitted per-kernel and may run align_local_cbs_to_remote_cb for this index on a core that
+        // doesn't own the CB, which treats fifo_start_addr == 0 as "not present" (a real remote CB start
+        // is an L1 buffer address, never 0). sender and receiver views alias the same interface word.
         if (config_addr == 0) {
+            get_remote_receiver_cb_interface(cb_id).fifo_start_addr = 0;
             continue;
         }
         volatile tt_l1_ptr uint32_t* l1_remote_cb_config_addr =
@@ -188,10 +193,9 @@ inline void setup_remote_cb_interfaces(
         uint32_t fifo_ptr = l1_remote_cb_config_addr[4];
         uint32_t remote_noc_xy_addr = l1_remote_cb_config_addr[5];
         uint32_t aligned_pages_sent_addr = l1_remote_cb_config_addr[6];
-        // Canonical NoC target for the sender's pages_sent inc (on the receiver) or the
-        // receiver's pages_acked inc (on the sender). For a sharded GCB host writes the same
-        // L1 offset as slot 6; for a DRAM-sender GCB it points at the worker- or DRISC-side
-        // counter, since sender and receiver live in different L1 address spaces.
+        // NoC target for the sender's pages_sent inc (on the receiver) or the receiver's
+        // pages_acked inc (on the sender): the peer's copy of the counter slot 6 names, at the
+        // same L1 offset since sender and receivers share a layout.
         uint32_t remote_pages_addr_override = l1_remote_cb_config_addr[7];
         if (is_sender) {
             RemoteSenderCBInterface& sender_cb_interface = get_remote_sender_cb_interface(cb_id);

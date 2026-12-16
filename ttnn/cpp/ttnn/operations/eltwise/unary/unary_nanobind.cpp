@@ -15,6 +15,7 @@
 #include <nanobind/stl/variant.h>
 
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/eltwise/unary/unary_composite.hpp"
 #include "ttnn/types.hpp"
@@ -198,62 +199,6 @@ void bind_unary_operation_subcoregrids(
         nb::arg("sub_core_grids") = nb::none());
 }
 
-template <ttnn::unique_string OpName, typename FuncTensor, typename FuncComplex>
-void bind_unary_operation_overload_complex(
-    nb::module_& mod,
-    FuncTensor func_tensor,
-    FuncComplex func_complex,
-    const std::string& math,
-    const std::string& supported_dtype = "BFLOAT16",
-    const std::string& note = "") {
-    auto doc = fmt::format(
-        R"doc(
-        Applies {0} to :attr:`input_tensor` element-wise.
-
-        .. math::
-            {2}
-
-        Args:
-            input_tensor (ttnn.Tensor or ComplexTensor): the input tensor.
-
-        Keyword Args:
-            memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
-            output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
-
-        Returns:
-            ttnn.Tensor: the output tensor.
-
-        Note:
-            Supported dtypes and layouts:
-
-            .. list-table::
-               :header-rows: 1
-
-               * - Dtypes
-                 - Layouts
-               * - {3}
-                 - TILE, ROW_MAJOR
-
-            {4}
-        )doc",
-        std::string(OpName),
-        std::string("ttnn.") + std::string(OpName),
-        math,
-        supported_dtype,
-        note);
-
-    ttnn::bind_function<OpName>(
-        mod,
-        doc.c_str(),
-        ttnn::overload_t(
-            func_tensor,
-            nb::arg("input_tensor"),
-            nb::kw_only(),
-            nb::arg("memory_config") = nb::none(),
-            nb::arg("output_tensor") = nb::none()),
-        ttnn::overload_t(func_complex, nb::arg("input_tensor"), nb::kw_only(), nb::arg("memory_config")));
-}
-
 template <ttnn::unique_string OpName>
 void bind_unary_operation_overload_complex_return_complex(
     nb::module_& mod, const std::string& supported_dtype = "BFLOAT16", const std::string& info_doc = "") {
@@ -383,7 +328,15 @@ void bind_unary_operation_with_float_parameter(
     const std::string& parameter_doc,
     const std::string& info_doc,
     const std::string& supported_dtype = "BFLOAT16",
-    const std::string& note = "") {
+    const std::string& note = "",
+    const std::string& math_equation = "") {
+    const std::string math =
+        math_equation.empty()
+            ? fmt::format(
+                  R"doc(\mathrm{{output\_tensor}}_i = \verb|{0}|(\mathrm{{input\_tensor}}_i, \verb|{1}|))doc",
+                  std::string(OpName),
+                  parameter_name)
+            : math_equation;
     auto doc = fmt::format(
         R"doc(
         Applies {0} to :attr:`input_tensor` element-wise with {2}.
@@ -391,7 +344,7 @@ void bind_unary_operation_with_float_parameter(
         {4}
 
         .. math::
-            \mathrm{{output\_tensor}}_i = \verb|{0}|(\mathrm{{input\_tensor}}_i, \verb|{2}|)
+            {7}
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
@@ -424,7 +377,8 @@ void bind_unary_operation_with_float_parameter(
         parameter_doc,
         info_doc,
         supported_dtype,
-        note);
+        note,
+        math);
 
     ttnn::bind_function<OpName>(
         mod,
@@ -446,7 +400,15 @@ void bind_unary_operation_with_scalar_parameter(
     const std::string& parameter_doc,
     const std::string& info_doc,
     const std::string& supported_dtype = "BFLOAT16",
-    const std::string& note = "") {
+    const std::string& note = "",
+    const std::string& math_equation = "") {
+    const std::string math =
+        math_equation.empty()
+            ? fmt::format(
+                  R"(\mathrm{{output\_tensor}}_i = \verb|{0}|(\mathrm{{input\_tensor}}_i, \verb|{1}|))",
+                  std::string(OpName),
+                  parameter_name)
+            : math_equation;
     auto doc = fmt::format(
         R"doc(
         Applies {0} to :attr:`input_tensor` element-wise with {2}.
@@ -454,11 +416,11 @@ void bind_unary_operation_with_scalar_parameter(
         {4}
 
         .. math::
-            \mathrm{{output\_tensor}}_i = \verb|{0}|(\mathrm{{input\_tensor}}_i, \verb|{2}|)
+            {7}
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
-            {2} (float/int): {3}.
+            {2} (float or int): {3}.
 
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
@@ -487,7 +449,8 @@ void bind_unary_operation_with_scalar_parameter(
         parameter_doc,
         info_doc,
         supported_dtype,
-        note);
+        note,
+        math);
 
     ttnn::bind_function<OpName>(
         mod,
@@ -591,6 +554,7 @@ void bind_unary_operation_with_int_parameter(
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -700,6 +664,7 @@ void bind_softplus(nb::module_& mod) {
             threshold (float, optional): Used to switch to a linear function for large values to improve numerical stability. This avoids issues with floating-point representation for very large values. Defaults to `20`.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -750,6 +715,7 @@ void bind_xielu(nb::module_& mod) {
             alpha_n (float, optional): Alpha negative constant. Defaults to `0.8`.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -802,6 +768,7 @@ void bind_unary_rdiv(
             {4} (string): {5}. Can be  None, "trunc", "floor". Defaults to `None`.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -860,6 +827,7 @@ void bind_tanh_like(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
             fast_and_approximate_mode (Boolean, optional): Enables a performance-optimized approximation method. When True, the operation runs faster but may produce results with minor precision differences. Defaults to `False`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -893,12 +861,28 @@ void bind_tanh_like(nb::module_& mod) {
             nb::arg("sub_core_grids") = nb::none()});
 }
 
+// Warn Python callers, then call the deprecated C++ ttnn::sigmoid_accurate until its removal.
+Tensor sigmoid_accurate_with_deprecation_warning(
+    const Tensor& input,
+    bool fast_and_approximate_mode,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& optional_output_tensor,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    ttnn::warn_deprecated(
+        "ttnn.sigmoid_accurate",
+        "ttnn.sigmoid (with mode=ttnn.SigmoidMode.AccurateWithFastExp for fast_and_approximate_mode=True)");
+    return ttnn::sigmoid_accurate(
+        input, fast_and_approximate_mode, memory_config, optional_output_tensor, sub_core_grids);
+}
+
 void bind_sigmoid_accurate(nb::module_& mod) {
     auto doc = fmt::format(
         R"doc(
-        Deprecated in favor of ttnn.sigmoid.
-
         Applies {0} to :attr:`input_tensor` element-wise.
+
+        .. deprecated:: 0.84
+           Use ``ttnn.sigmoid`` instead. Callers that passed ``fast_and_approximate_mode=True``
+           use ``ttnn.sigmoid`` with ``mode=ttnn.SigmoidMode.AccurateWithFastExp``.
 
         .. math::
             \mathrm{{output\_tensor}}_i = \verb|{0}|(\mathrm{{input\_tensor}}_i)
@@ -910,6 +894,7 @@ void bind_sigmoid_accurate(nb::module_& mod) {
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -931,7 +916,7 @@ void bind_sigmoid_accurate(nb::module_& mod) {
     ttnn::bind_function<"sigmoid_accurate">(
         mod,
         doc.c_str(),
-        &ttnn::sigmoid_accurate,
+        &sigmoid_accurate_with_deprecation_warning,
         nb::arg("input_tensor"),
         nb::arg("fast_and_approximate_mode") = false,
         nb::kw_only(),
@@ -955,7 +940,7 @@ void bind_gelu(nb::module_& mod) {
             variant (ttnn.GeluVariant, optional): Select GELU implementation. Defaults to `GeluVariant.Accurate`.
                 - `Accurate`: piecewise CDF (BF16) or FP32 erf — matches torch.nn.functional.gelu (exact).
                 - `FastLut`: 6-segment piecewise-linear LUT — fastest, ~1% absolute error.
-                - `Tanh`: 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))) in FP32 — matches torch.nn.functional.gelu(approximate="tanh").
+                - `Tanh`: 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))), as torch.nn.functional.gelu(approximate="tanh"); FP32 on Wormhole and with FP32 DEST accumulation, a fitted BF16 kernel (below 1 BF16 ULP, except 0 at inputs at or below -10.0625 and results within 2^-12 above the smallest normal) on Blackhole with BF16 DEST, so Wormhole and Blackhole give different bits there.
             fast_and_approximate_mode (bool, optional): Legacy alias. `True` maps to `variant=FastLut`, `False` to `variant=Accurate`. Defaults to `False`.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
@@ -988,7 +973,11 @@ void bind_gelu(nb::module_& mod) {
             .value(
                 "Tanh",
                 GeluVariant::TANH,
-                "FP32 Hendrycks tanh approximation. Matches torch.nn.functional.gelu(approximate=\"tanh\").");
+                "Hendrycks tanh approximation, as torch.nn.functional.gelu(approximate=\"tanh\"). FP32 on Wormhole and "
+                "with FP32 DEST accumulation; a fitted BF16 kernel (below 1 BF16 ULP, except 0 at inputs at or below "
+                "-10.0625 "
+                "and results within 2^-12 above the smallest normal) on Blackhole with BF16 DEST, so "
+                "the two boards give different bits there.");
 
     ttnn::bind_function<"gelu">(
         mod,
@@ -1021,6 +1010,66 @@ void bind_gelu(nb::module_& mod) {
             nb::arg("sub_core_grids") = nb::none()));
 }
 
+// geglu is bound separately from the other GLU-family ops (glu/reglu/swiglu use
+// bind_unary_operation_with_dim_parameter) because it exposes the GELU variant selector.
+void bind_geglu(nb::module_& mod) {
+    static constexpr auto doc = R"doc(
+        Applies geglu to :attr:`input_tensor` element-wise.
+
+        Split the tensor into two parts, apply the GELU function on the second tensor, and then perform multiplication with the first tensor.
+
+        .. math::
+            \mathrm{output\_tensor}_i = \verb|geglu|(\mathrm{input\_tensor}_i)
+
+        Args:
+            input_tensor (ttnn.Tensor): the input tensor.
+            dim (int): Dimension to split input tensor. Supported only for last dimension (dim = -1 or 3). Defaults to `-1`.
+
+        Keyword Args:
+            memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
+            variant (ttnn.GeluVariant, optional): Select the GELU implementation used for the gate. Defaults to `GeluVariant.Accurate`.
+
+                - `Accurate`: piecewise Gaussian CDF in BF16, or erf-based evaluation in FP32. Most accurate.
+                - `FastLut`: 6-segment piecewise-linear lookup table. Fastest and least accurate; over the
+                  normal BF16 range the absolute error reaches 0.024 near zero, and every input at or below
+                  -3 returns exactly 0.
+                - `Tanh`: 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))), evaluated in FP32 on Wormhole and with FP32
+                  DEST accumulation. On Blackhole with BF16 DEST a fitted BF16 kernel computes it, below 1 BF16 ULP
+                  of the exact value except 0 at inputs at or below -10.0625 and results within 2^-12 above the
+                  smallest normal, so Wormhole and Blackhole give different bits there.
+
+        Returns:
+            ttnn.Tensor: the output tensor.
+
+        Note:
+            Supported dtypes and layouts:
+
+            .. list-table::
+               :header-rows: 1
+
+               * - Dtypes
+                 - Layouts
+               * - BFLOAT16, BFLOAT8_B
+                 - TILE, ROW_MAJOR
+
+            System memory is not supported.
+
+            Last dimension of input tensor should be divisible by 64.
+
+        )doc";
+
+    ttnn::bind_function<"geglu">(
+        mod,
+        doc,
+        nb::overload_cast<const Tensor&, int32_t, const std::optional<tt::tt_metal::MemoryConfig>&, GeluVariant>(
+            &ttnn::geglu),
+        nb::arg("input_tensor"),
+        nb::arg("dim") = -1,
+        nb::kw_only(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("variant") = GeluVariant::ACCURATE);
+}
+
 void bind_sigmoid(nb::module_& mod) {
     auto doc = fmt::format(
         R"doc(
@@ -1037,6 +1086,7 @@ void bind_sigmoid(nb::module_& mod) {
             mode (ttnn.SigmoidMode, optional): Select sigmoid mode to use. Defaults to `SigmoidMode.Accurate`.
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -1137,6 +1187,7 @@ void bind_identity(nb::module_& mod) {
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
+            sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -1213,70 +1264,6 @@ void bind_unary_composite_2param(
 
     ttnn::bind_function<OpName>(
         mod, doc.c_str(), Func, nb::arg("input_tensor"), nb::kw_only(), nb::arg("memory_config") = nb::none());
-}
-
-template <
-    ttnn::unique_string OpName,
-    Tensor (*Func)(
-        const Tensor&,
-        const std::optional<MemoryConfig>&,
-        const std::optional<Tensor>&,
-        const std::optional<CoreRangeSet>&)>
-void bind_unary_composite(
-    nb::module_& mod,
-    const std::string& description,
-    const std::string& range = "",
-    const std::string& supported_dtype = "BFLOAT16",
-    const std::string& supported_layout = "TILE",
-    const std::string& note = "") {
-    auto doc = fmt::format(
-        R"doc(
-        {2}
-
-        .. math::
-            \mathrm{{{{output\_tensor}}}}_i = \verb|{0}|(\mathrm{{{{input\_tensor}}}}_i)
-
-        Args:
-            input_tensor (ttnn.Tensor): the input tensor. {3}
-
-        Keyword Args:
-            memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
-            output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
-            sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
-
-        Returns:
-            ttnn.Tensor: the output tensor.
-
-        Note:
-            Supported dtypes and layouts:
-
-            .. list-table::
-               :header-rows: 1
-
-               * - Dtypes
-                 - Layouts
-               * - {4}
-                 - {5}
-
-            {6}
-        )doc",
-        std::string(OpName),
-        std::string("ttnn.") + std::string(OpName),
-        description,
-        range,
-        supported_dtype,
-        supported_layout,
-        note);
-
-    ttnn::bind_function<OpName>(
-        mod,
-        doc.c_str(),
-        Func,
-        nb::arg("input_tensor"),
-        nb::kw_only(),
-        nb::arg("memory_config") = nb::none(),
-        nb::arg("output_tensor") = nb::none(),
-        nb::arg("sub_core_grids") = nb::none());
 }
 
 // OpHandler_1int
@@ -1388,66 +1375,6 @@ void bind_unary_composite_int(
             nb::arg("memory_config") = nb::none()});
 }
 
-// OpHandler_threshold
-template <ttnn::unique_string OpName, auto Func>
-void bind_unary_threshold(
-    nb::module_& mod,
-    const std::string& parameter_name_a,
-    const std::string& parameter_a_doc,
-    const std::string& parameter_name_b,
-    const std::string& parameter_b_doc,
-    const std::string& description) {
-    auto doc = fmt::format(
-        R"doc(
-        {6}
-
-        .. math::
-            \mathrm{{{{output\_tensor}}}}_i = \verb|{0}|(\mathrm{{{{input\_tensor}}}}_i, \verb|{2}|, \verb|{4}|)
-
-        Args:
-            input_tensor (ttnn.Tensor): the input tensor.
-            {2} (float): {3}.
-            {4} (float): {5}.
-
-        Keyword args:
-            memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
-            output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
-
-        Returns:
-            ttnn.Tensor: the output tensor.
-
-        Note:
-            Supported dtypes and layouts:
-
-            .. list-table::
-               :header-rows: 1
-
-               * - Dtypes
-                 - Layouts
-               * - BFLOAT16
-                 - TILE, ROW_MAJOR
-        )doc",
-        std::string(OpName),
-        std::string("ttnn.") + std::string(OpName),
-        parameter_name_a,
-        parameter_a_doc,
-        parameter_name_b,
-        parameter_b_doc,
-        description);
-
-    ttnn::bind_function<OpName>(
-        mod,
-        doc.c_str(),
-        ttnn::overload_t{
-            Func,
-            nb::arg("input_tensor"),
-            nb::arg(parameter_name_a.c_str()),
-            nb::arg(parameter_name_b.c_str()),
-            nb::kw_only(),
-            nb::arg("memory_config") = nb::none(),
-            nb::arg("output_tensor") = nb::none()});
-}
-
 void bind_unary_logit(nb::module_& mod, const std::string& info_doc = "") {
     auto doc = fmt::format(
         R"doc(
@@ -1509,61 +1436,6 @@ void bind_unary_logit(nb::module_& mod, const std::string& info_doc = "") {
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
         nb::arg("sub_core_grids") = nb::none());
-}
-
-template <ttnn::unique_string OpName, auto Func>
-void bind_unary_composite_rpow(
-    nb::module_& mod,
-    const std::string& parameter_name_a,
-    const std::string& parameter_a_doc,
-    const std::string& description,
-    const std::string& range,
-    const std::string& supported_dtype = "BFLOAT16",
-    const std::string& info_doc = "") {
-    auto doc = fmt::format(
-        R"doc(
-        {4}
-
-        Args:
-            input_tensor (ttnn.Tensor): the input tensor. {5}
-            {2} (float): {3}
-
-        Keyword args:
-            memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
-
-        Returns:
-            ttnn.Tensor: the output tensor.
-
-        Note:
-            Supported dtypes and layouts:
-
-            .. list-table::
-               :header-rows: 1
-
-               * - Dtypes
-                 - Layouts
-               * - {6}
-                 - TILE, ROW_MAJOR
-
-            {7}
-        )doc",
-        std::string(OpName),
-        std::string("ttnn.") + std::string(OpName),
-        parameter_name_a,
-        parameter_a_doc,
-        description,
-        range,
-        supported_dtype,
-        info_doc);
-    ttnn::bind_function<OpName>(
-        mod,
-        doc.c_str(),
-        ttnn::overload_t{
-            Func,
-            nb::arg("input_tensor"),
-            nb::arg(parameter_name_a.c_str()),
-            nb::kw_only(),
-            nb::arg("memory_config") = nb::none()});
 }
 }  // namespace
 
@@ -1703,13 +1575,13 @@ void py_module(nb::module_& mod) {
         &ttnn::gez,
         R"doc(\mathrm{{output\_tensor}}_i = (\mathrm{{input\_tensor_i\ >= 0}}))doc",
         "",
-        R"doc(BFLOAT16, BFLOAT8_B, INT32)doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32)doc");
     bind_unary_operation_subcoregrids<"gtz">(
         mod,
         &ttnn::gtz,
         R"doc(\mathrm{{output\_tensor}}_i= (\mathrm{{input\_tensor_i\ > 0}}))doc",
         "",
-        R"doc(BFLOAT16, BFLOAT8_B, INT32)doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32)doc");
     bind_unary_operation_subcoregrids<"i0">(
         mod,
         &ttnn::i0,
@@ -1758,7 +1630,7 @@ void py_module(nb::module_& mod) {
         &ttnn::lez,
         R"doc(\mathrm{{output\_tensor}}_i = (\mathrm{{input\_tensor_i\ <= 0}}))doc",
         "",
-        R"doc(BFLOAT16, BFLOAT8_B, INT32)doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32)doc");
     bind_unary_operation_subcoregrids<"logical_not">(
         mod,
         &ttnn::logical_not,
@@ -1770,7 +1642,7 @@ void py_module(nb::module_& mod) {
         &ttnn::ltz,
         R"doc(\mathrm{{output\_tensor}}_i = (\mathrm{{input\_tensor_i\ < 0}}))doc",
         "",
-        R"doc(BFLOAT16, BFLOAT8_B, INT32)doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32)doc");
     bind_unary_operation_subcoregrids<"neg">(
         mod,
         &ttnn::neg,
@@ -1793,13 +1665,13 @@ void py_module(nb::module_& mod) {
         &ttnn::relu,
         R"doc(\mathrm{{output\_tensor}}_i = \verb|relu|(\mathrm{{input\_tensor}}_i))doc",
         "",
-        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32)doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32, UINT16, UINT8)doc");
     bind_unary_operation_subcoregrids<"relu6">(
         mod,
         &ttnn::relu6,
-        R"doc(\mathrm{{output\_tensor}}_i = \verb|relu6|(\mathrm{{input\_tensor}}_i))doc",
+        R"doc(\mathrm{{output\_tensor}}_i = \min(\max(\mathrm{{input\_tensor}}_i, 0), 6))doc",
         "",
-        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32)doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32, UINT16, UINT8)doc");
     bind_unary_operation_subcoregrids<"sign">(
         mod,
         &ttnn::sign,
@@ -1859,8 +1731,8 @@ void py_module(nb::module_& mod) {
         mod,
         &ttnn::alt_complex_rotate90,
         R"doc((\mathrm{{output\_tensor}}_{2i}, \mathrm{{output\_tensor}}_{2i+1}) = (-\mathrm{{input\_tensor}}_{2i+1}, \mathrm{{input\_tensor}}_{2i}))doc",
-        R"doc(FLOAT32, BFLOAT16, BFLOAT8_B, BFLOAT4_B)doc",
         "",
+        R"doc(FLOAT32, BFLOAT16, BFLOAT8_B, BFLOAT4_B)doc",
         R"doc(The last dimension of the input tensor must be even.)doc");
     bind_unary_operation_subcoregrids<"deg2rad">(
         mod,
@@ -1973,26 +1845,42 @@ void py_module(nb::module_& mod) {
         mod,
         "negative_slope",
         "The slope parameter for the Leaky ReLU function",
+        "Passes non-negative inputs through unchanged and scales negative inputs by negative_slope.",
+        R"doc(FLOAT32, BFLOAT16, BFLOAT8_B, UINT32, UINT16, UINT8)doc",
         "",
-        R"doc(FLOAT32, BFLOAT16, BFLOAT8_B)doc");
-    bind_unary_operation_with_float_parameter<"relu_max", &ttnn::relu_max>(
+        R"doc(\mathrm{output\_tensor}_i = \max(0, \mathrm{input\_tensor}_i) + \verb|negative_slope| \cdot \min(0, \mathrm{input\_tensor}_i))doc");
+    bind_unary_operation_with_scalar_parameter<"relu_max", &ttnn::relu_max>(
         mod,
         "upper_limit",
-        "The max value for ReLU function",
-        "This function caps off the input to a max value and a min value of 0",
-        R"doc(BFLOAT16, BFLOAT8_B)doc",
-        R"doc(System memory is not supported.)doc");
-    bind_unary_operation_with_float_parameter<"relu_min", &ttnn::relu_min>(
+        "The max value for ReLU function.",
+        "This function caps off the input to a max value and a min value of 0.",
+        R"doc(FLOAT32, BFLOAT16, BFLOAT8_B, INT32, UINT32, UINT16, UINT8)doc",
+        R"doc(System memory is not supported.)doc",
+        R"doc(\mathrm{output\_tensor}_i = \min(\max(\mathrm{input\_tensor}_i, 0), \verb|upper_limit|))doc");
+    bind_unary_operation_with_scalar_parameter<"relu_min", &ttnn::relu_min>(
         mod,
         "lower_limit",
-        "The min value for ReLU function",
-        "This will carry out ReLU operation at min value instead of the standard 0",
-        R"doc(BFLOAT16, FLOAT32)doc",
-        R"doc(System memory is not supported.)doc");
+        "The min value for ReLU function.",
+        "This will carry out ReLU operation at min value instead of the standard 0.",
+        R"doc(FLOAT32, BFLOAT16, BFLOAT8_B, INT32, UINT32, UINT16, UINT8)doc",
+        R"doc(System memory is not supported.)doc",
+        R"doc(\mathrm{output\_tensor}_i = \max(\mathrm{input\_tensor}_i, \verb|lower_limit|))doc");
     bind_unary_operation_with_float_parameter<"rpow", &ttnn::rpow>(
         mod, "exponent", "exponent value. Non-positive values are not supported.", "");
     bind_unary_operation_with_float_parameter_default<"celu", &ttnn::celu>(
         mod, "alpha", "The alpha parameter for the CELU function", 1.0f, "", R"doc(FLOAT32, BFLOAT16, BFLOAT8_B)doc");
+    // The up half of Moonshot's SiTU activation. No default beta: it is a model
+    // hyperparameter (Kimi K3 uses 25 for the up half).
+    bind_unary_operation_with_float_parameter<"softcap", &ttnn::softcap>(
+        mod,
+        "beta",
+        "The beta parameter. Bounds the output to +/-beta. Must be non-zero",
+        // No pipe-delimited absolute values here: Sphinx reads |x| as an rST substitution.
+        "Bounds the input smoothly to +/-beta: near-linear well inside beta, saturating at the limits. Known as "
+        "soft capping (e.g. Gemma logit softcapping); also the up half of Moonshot's SiTU activation.",
+        R"doc(BFLOAT16, BFLOAT8_B)doc",
+        "",
+        R"doc(\mathrm{output\_tensor}_i = \verb|beta| \cdot \tanh(\mathrm{input\_tensor}_i / \verb|beta|))doc");
 
     bind_unary_operation_with_scalar_parameter<"fill", &ttnn::fill>(
         mod,
@@ -2022,25 +1910,14 @@ void py_module(nb::module_& mod) {
         "Dimension to split input tensor. Supported only for last dimension (dim = -1 or 3)",
         "Split the tensor into two parts, apply the ReLU function on the second tensor, and then perform "
         "multiplication with the first tensor.",
-        R"doc(BFLOAT16, BFLOAT8_B)doc",
+        R"doc(BFLOAT16, BFLOAT8_B, UINT32, UINT16)doc",
         R"doc(System memory is not supported.
 
            Last dimension of input tensor should be divisible by 64.
 
         )doc");
 
-    bind_unary_operation_with_dim_parameter<"geglu", &ttnn::geglu>(
-        mod,
-        "dim",
-        "Dimension to split input tensor. Supported only for last dimension (dim = -1 or 3)",
-        "Split the tensor into two parts, apply the GELU function on the second tensor, and then perform "
-        "multiplication with the first tensor.",
-        R"doc(BFLOAT16, BFLOAT8_B)doc",
-        R"doc(System memory is not supported.
-
-           Last dimension of input tensor should be divisible by 64.
-
-        )doc");
+    bind_geglu(mod);
 
     bind_unary_operation_with_dim_parameter<"swiglu", &ttnn::swiglu>(
         mod,
@@ -2104,10 +1981,10 @@ void py_module(nb::module_& mod) {
         R"doc(BFLOAT16, BFLOAT8_B, FLOAT32)doc");
     bind_unary_composite_2param<"var_hw", &ttnn::var_hw>(
         mod,
-        R"doc(Computes the variance across the height (H) and width (W) dimensions for each batch and channel. The variance is calculated as :math:`\mathrm{Var}[X] = E[(X - \mu)^2]` where :math:`\mu` is the mean over H and W dimensions. Output shape: [N, C, 1, 1].)doc");
+        R"doc(Computes the population variance over the last two dimensions, height (H) and width (W), for every index of the leading dimensions. The variance is calculated as :math:`\mathrm{Var}[X] = E[(X - \mu)^2]` where :math:`\mu` is the mean over H and W. Both means divide by the logical H x W, so tile padding is not counted. The output keeps the input's rank with H and W reduced to 1, e.g. [N, C, 1, 1] for an [N, C, H, W] input and [1, 1] for an [H, W] input.)doc");
     bind_unary_composite_2param<"std_hw", &ttnn::std_hw>(
         mod,
-        R"doc(Computes the standard deviation across the height (H) and width (W) dimensions for each batch and channel. The standard deviation is calculated as :math:`\sigma = \sqrt{\mathrm{Var}[X]}` where the variance is computed over H and W dimensions. Output shape: [N, C, 1, 1].)doc");
+        R"doc(Computes the population standard deviation over the last two dimensions, height (H) and width (W), for every index of the leading dimensions. The standard deviation is calculated as :math:`\sigma = \sqrt{\mathrm{Var}[X]}` where the variance is computed over H and W, dividing by the logical H x W, so tile padding is not counted. The output keeps the input's rank with H and W reduced to 1, e.g. [N, C, 1, 1] for an [N, C, H, W] input and [1, 1] for an [H, W] input.)doc");
     bind_unary_composite_2param<"normalize_hw", &ttnn::normalize_hw>(
         mod,
         R"doc(Performs normalize_hw function on :attr:`input_tensor`.)doc",
@@ -2121,9 +1998,9 @@ void py_module(nb::module_& mod) {
         R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT16 (range: 0 - 65535), UINT32 (range: 0 - 4294967295))doc");
     bind_unary_composite_2param<"normalize_global", &ttnn::normalize_global>(
         mod,
-        R"doc(Performs normalize_global function on :attr:`input_tensor`.)doc",
+        R"doc(Normalizes :attr:`input_tensor` over all of its elements as :math:`(x - \mu) / \sigma`, where :math:`\mu` and :math:`\sigma` are the mean and the population standard deviation over N, C, H and W. Both divide by the logical element count, so tile padding is not counted. The input must be rank 4; the output has the input's shape and dtype, in TILE layout.)doc",
         "",
-        R"doc(BFLOAT16, FLOAT32)doc",
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32)doc",
         R"doc(ROW_MAJOR, TILE)doc");
 
     bind_unary_clip(mod);
@@ -2296,7 +2173,7 @@ void py_module(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
-            dtype (ttnn.DataType): output data type. Must have the same bit size as input dtype. Supported pairs: UINT16 <-> BFLOAT16 (both 16 bits), UINT32 <-> FLOAT32 (both 32 bits), UINT32 <-> INT32 (both 32 bits).
+            dtype (ttnn.DataType): output data type. Must have the same bit size as input dtype. Supported pairs: UINT16 <-> BFLOAT16 (both 16 bits), UINT32 <-> FLOAT32 (both 32 bits), INT32 <-> FLOAT32 (both 32 bits), UINT32 <-> INT32 (both 32 bits).
 
         Keyword args:
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.

@@ -9,7 +9,7 @@
 #include "ttnn/operations/core/core.hpp"
 
 #include "ttnn/device_operation.hpp"
-#include <tt-metalium/global_circular_buffer.hpp>
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
 #include "ttnn/operations/conv/conv2d/device/conv2d_device_operation_types.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/conv2d_op_sharded_program_factory.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/conv2d_op_width_sharded_program_factory.hpp"
@@ -28,9 +28,8 @@ namespace sliding_window = ttnn::operations::sliding_window;
 
 struct Conv2dDeviceOperation {
     using operation_attributes_t = Conv2dParams;
-    using hashable_operation_attributes_t = Conv2dHashableParams;
     using tensor_args_t = Conv2dInputs;
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
     using program_factory_t = std::variant<Conv2dShardedProgramFactory, Conv2dWidthShardedProgramFactory>;
 
@@ -41,23 +40,21 @@ struct Conv2dDeviceOperation {
     static tensor_return_value_t create_output_tensors(
         const operation_attributes_t& args, const tensor_args_t& tensor_args);
     static void validate_on_program_cache_miss(const operation_attributes_t& args, const tensor_args_t& tensor_args);
-    static ttsl::hash::hash_t compute_program_hash(
-        const operation_attributes_t& args, const tensor_args_t& tensor_args);
     static tt::tt_metal::operation::OpPerformanceModelGeneral<tensor_return_value_t> create_op_performance_model(
         const operation_attributes_t& args, const tensor_args_t& tensor_args, tensor_return_value_t& output_tensor);
 };
 
-// Only enable packer l1 accumulation when there are in0_num_blocks_w > 2, otherwise
-// unnecessary overhead for reconfigs are added. Last iteration of l1 accumulation
-// does a spill and reload, so need more than 2 blocks to use l1 acc for packer
-// For bias, last iteration of l1 acc remains in intermediate buffer, does not spill and reload
-bool determine_packer_l1_acc(bool packer_l1_acc, bool enable_bias, uint32_t in0_num_blocks_w);
+// NOTE: determine_packer_l1_acc is intentionally NOT declared here. The shared implementation lives
+// in ttnn::prim (ttnn/operations/conv/conv2d/conv2d_utils.cpp); the factories call that one directly.
+// A cloned qsr-namespace declaration here (with no definition) would hijack the unqualified call
+// under unity builds and produce an undefined ttnn::prim::qsr::determine_packer_l1_acc symbol.
 
 // L1 allocation is either for the output tensor or for Circular Buffers.
 // reader_indices_actual_page_size lets the program factory communicate the in-DRAM config tensor's
 // true per-core page size; auto-shard estimation passes std::nullopt and falls back to the worst
 // case (1 uint16 index per output row).
 conv_op_l1_usage calculate_L1_usage(
+    const tt::tt_metal::distributed::MeshDevice& device,
     const DeviceComputeKernelConfig& compute_kernel_config,
     const Conv2dBlockConfig& block_config,
     const Conv2dParallelizationConfig& pconfig,

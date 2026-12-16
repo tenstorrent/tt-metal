@@ -5,8 +5,8 @@
 #include "create_qkv_heads_device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "create_qkv_heads_program_factory.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/device_operation.hpp"
 
 using namespace tt::tt_metal;
@@ -16,7 +16,7 @@ void CreateQKVHeadsDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input;
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to TM need to be on device!");
-    TT_FATAL(input_tensor.buffer() != nullptr, "Operands to TM need to be allocated in buffers on device!");
+    TT_FATAL(input_tensor.is_allocated(), "Operands to TM need to be allocated in buffers on device!");
     TT_FATAL(
         input_tensor.dtype() == tt::tt_metal::DataType::FLOAT32 ||
             input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
@@ -39,9 +39,17 @@ void CreateQKVHeadsDeviceOperation::validate_on_program_cache_miss(
         input_tensor.memory_config().memory_layout());
     ShardOrientation shard_orientation = input_tensor.shard_spec().value().orientation;
     bool rm = shard_orientation == ShardOrientation::ROW_MAJOR;
-    uint32_t num_h_cores = rm ? bbox.end_coord.y + 1 : bbox.end_coord.x + 1;
-    uint32_t num_w_cores = rm ? bbox.end_coord.x + 1 : bbox.end_coord.y + 1;
+    // grid_size() is the rectangle's own width and height. end_coord + 1 counts from logical (0, 0)
+    // and overstates a grid whose bounding box does not start there.
+    const auto grid_extent = bbox.grid_size();
+    uint32_t num_h_cores = rm ? grid_extent.y : grid_extent.x;
+    uint32_t num_w_cores = rm ? grid_extent.x : grid_extent.y;
 
+    TT_FATAL(
+        args.num_q_heads > 0 && args.num_kv_heads > 0,
+        "num_q_heads ({}) and num_kv_heads ({}) must be greater than 0",
+        args.num_q_heads,
+        args.num_kv_heads);
     TT_FATAL(
         args.num_q_heads % args.num_kv_heads == 0,
         "Number of q heads {} must fit evenly into number of kv heads {}",
@@ -101,13 +109,13 @@ CreateQKVHeadsResultSpec CreateQKVHeadsDeviceOperation::compute_output_specs(
     auto mem_config_v = tt::tt_metal::MemoryConfig(
         args.output_mem_config.memory_layout(), args.output_mem_config.buffer_type(), v_spec);
 
-    TensorSpec out_tensor_q(
+    tt::tt_metal::TensorSpec out_tensor_q(
         q_shape,
         tt::tt_metal::TensorLayout(input_tensor.dtype(), tt::tt_metal::PageConfig(Layout::TILE), mem_config_q));
-    TensorSpec out_tensor_k(
+    tt::tt_metal::TensorSpec out_tensor_k(
         k_shape,
         tt::tt_metal::TensorLayout(input_tensor.dtype(), tt::tt_metal::PageConfig(Layout::TILE), mem_config_k));
-    TensorSpec out_tensor_v(
+    tt::tt_metal::TensorSpec out_tensor_v(
         v_shape,
         tt::tt_metal::TensorLayout(input_tensor.dtype(), tt::tt_metal::PageConfig(Layout::TILE), mem_config_v));
     return {out_tensor_q, out_tensor_k, out_tensor_v};
@@ -125,22 +133,6 @@ CreateQKVHeadsResult CreateQKVHeadsDeviceOperation::create_output_tensors(
         create_device_tensor(std::get<1>(specs), tensor_args.input.device()),
         create_device_tensor(std::get<2>(specs), tensor_args.input.device()),
     };
-}
-
-ttsl::hash::hash_t CreateQKVHeadsDeviceOperation::compute_program_hash(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    const auto& input_tensor = tensor_args.input;
-
-    operation::Hash hash = operation::hash_operation<CreateQKVHeadsDeviceOperation>(
-        args.num_q_heads,
-        args.num_kv_heads,
-        args.head_dim,
-        args.transpose_k_heads,
-        args.output_mem_config,
-        input_tensor,
-        input_tensor.device()->compute_with_storage_grid_size());
-
-    return hash;
 }
 
 }  // namespace ttnn::experimental::prim

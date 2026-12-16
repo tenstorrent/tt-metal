@@ -5,9 +5,9 @@
 #include "dummy_mesh_command_queue.hpp"
 #include <distributed/mesh_device_impl.hpp>
 #include "tt_metal/impl/threading/thread_pool.hpp"
-#include <mesh_device.hpp>
-#include <mesh_event.hpp>
-#include <mesh_workload.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 namespace tt::tt_metal::distributed {
 
@@ -32,7 +32,8 @@ bool DummyMeshCommandQueue::write_shard_to_device(
     const std::optional<BufferRegion>& /*region*/,
     ttsl::Span<const SubDeviceId> /*sub_device_ids*/,
     std::shared_ptr<experimental::PinnedMemory> /*pinned_memory*/,
-    const tt::tt_metal::CoreRangeSet* /*logical_core_filter*/) {
+    const tt::tt_metal::CoreRangeSet* /*logical_core_filter*/,
+    uint64_t /*host_page_stride*/) {
     // No-op for inactive rank; no pinned memory used
     return false;
 }
@@ -62,7 +63,7 @@ void DummyMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId> /*sub_de
 MeshEvent DummyMeshCommandQueue::enqueue_record_event_to_host_nolock(
     ttsl::Span<const SubDeviceId> /*sub_device_ids*/, const std::optional<MeshCoordinateRange>& device_range) {
     // Return dummy event for inactive rank
-    return MeshEvent(0, mesh_device_, id_, device_range.value_or(MeshCoordinateRange(mesh_device_->shape())));
+    return MeshEvent(0, *this, device_range.value_or(MeshCoordinateRange(mesh_device_->shape())));
 }
 
 void DummyMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& /*mesh_workload*/, bool /*blocking*/) {
@@ -72,7 +73,7 @@ void DummyMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& /*mesh_workload*
 MeshEvent DummyMeshCommandQueue::enqueue_record_event(
     ttsl::Span<const SubDeviceId> /*sub_device_ids*/, const std::optional<MeshCoordinateRange>& device_range) {
     // Return dummy event for inactive rank
-    return MeshEvent(0, mesh_device_, id_, device_range.value_or(MeshCoordinateRange(mesh_device_->shape())));
+    return MeshEvent(0, *this, device_range.value_or(MeshCoordinateRange(mesh_device_->shape())));
 }
 
 MeshEvent DummyMeshCommandQueue::enqueue_record_event_to_host(
@@ -100,7 +101,6 @@ void DummyMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> /*sub_device_id
 void DummyMeshCommandQueue::reset_worker_state(
     bool /*reset_launch_msg_state*/,
     uint32_t /*num_sub_devices*/,
-    const vector_aligned<uint32_t>& /*go_signal_noc_data*/,
     const std::vector<std::pair<CoreRangeSet, uint32_t>>& /*core_go_message_mapping*/,
     ttsl::Span<const uint32_t> /*workers_per_sub_device*/) {
     // No-op for inactive rank

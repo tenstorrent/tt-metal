@@ -4,12 +4,28 @@
 
 #include "ttnn/operations/creation/creation.hpp"
 
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 
 namespace ttnn {
+
+namespace {
+
+// Smallest tensor, in tile-padded bytes per device, that full_impl fills on the device. The device fill pays a fixed
+// program dispatch while the host fill and upload grow with the tensor, so below some size the host path is faster.
+// Measured warm on single-chip Wormhole n150 and Blackhole p150b (TILE, DRAM and L1, one call plus
+// synchronize_device), that size is about 128 KiB on Wormhole and between 128 KiB and 256 KiB on Blackhole, the same
+// in bytes for bfloat16 and float32. The gate follows Wormhole: that costs Blackhole a few microseconds per call
+// between 128 KiB and its crossover, while a 256 KiB gate would cost Wormhole over 10 microseconds just below it.
+// Below the gate the call stays a host write, which cannot run during trace capture. A bfloat8_b zero fill skips the
+// gate: its host path packs bfloat8_b on the CPU, which measured slower than the device fill at every size tried.
+constexpr std::size_t k_min_device_fill_bytes = 128 * 1024;
+
+}  // namespace
 
 namespace creation_detail {
 
@@ -41,7 +57,7 @@ Tensor arange_impl(
         }
     }
 
-    TensorSpec spec{
+    tt::tt_metal::TensorSpec spec{
         ttnn::Shape{static_cast<uint32_t>(size)}, TensorLayout{data_type, PageConfig{layout}, output_mem_config}};
 
     return Tensor::from_vector(
@@ -57,7 +73,7 @@ Tensor full_impl(
     const MemoryConfig& output_mem_config,
     std::optional<Tensor> optional_output_tensor) {
     constexpr DataType data_type = tt::tt_metal::convert_to_data_type<T>();
-    TensorSpec tensor_spec(shape, TensorLayout(data_type, PageConfig(layout), MemoryConfig{}));
+    tt::tt_metal::TensorSpec tensor_spec(shape, TensorLayout(data_type, PageConfig(layout), MemoryConfig{}));
     auto owned_buffer = std::vector<T>(tensor_spec.physical_shape().height() * tensor_spec.physical_shape().width());
     std::fill(std::begin(owned_buffer), std::end(owned_buffer), value);
 
@@ -130,6 +146,13 @@ template Tensor full_impl<uint32_t>(
     MeshDevice* device,
     const MemoryConfig& output_mem_config,
     std::optional<Tensor> optional_output_tensor);
+template Tensor full_impl<int8_t>(
+    const ttnn::Shape& shape,
+    int8_t value,
+    const Layout layout,
+    MeshDevice* device,
+    const MemoryConfig& output_mem_config,
+    std::optional<Tensor> optional_output_tensor);
 template Tensor full_impl<int32_t>(
     const ttnn::Shape& shape,
     int32_t value,
@@ -168,8 +191,9 @@ Tensor full_impl(
     DataType dtype_value = optional_output_tensor.has_value() ? optional_output_tensor.value().dtype()
                                                               : dtype.value_or(DataType::BFLOAT16);
     auto get_default_layout = [dtype_value]() {
-        return (dtype_value == DataType::BFLOAT4_B || dtype_value == DataType::BFLOAT8_B) ? ttnn::TILE_LAYOUT
-                                                                                          : ttnn::ROW_MAJOR_LAYOUT;
+        return (dtype_value == DataType::BFLOAT4_B || dtype_value == DataType::BFLOAT8_B || is_mx(dtype_value))
+                   ? ttnn::TILE_LAYOUT
+                   : ttnn::ROW_MAJOR_LAYOUT;
     };
 
     Layout layout_value = optional_output_tensor.has_value() ? optional_output_tensor.value().layout()
@@ -178,6 +202,36 @@ Tensor full_impl(
         optional_output_tensor.has_value() ? optional_output_tensor.value().logical_shape() : shape;
     MemoryConfig mem_cfg = optional_output_tensor.has_value() ? optional_output_tensor.value().memory_config()
                                                               : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
+
+    // Fast on-device fill, the same path full_like_impl takes: allocate the tensor on the device and fill it
+    // there instead of building it on the host and uploading it. The host path below stays for host tensors,
+    // row-major layouts, the other dtypes, sharded memory configs, a bfloat16 NaN fill value (the device fill stores
+    // that as inf, the host path as NaN), bfloat8_b fill values other than +0.0 (the device fill rounds them through
+    // bfloat16 first, the host path does not; zero is exact on both), and tensors smaller than k_min_device_fill_bytes
+    // unless they are a non-empty bfloat8_b zero fill.
+    const float float_value = static_cast<float>(fill_value);
+    const bool output_on_device =
+        !optional_output_tensor.has_value() || optional_output_tensor->storage_type() == StorageType::DEVICE;
+    const bool device_fill_dtype =
+        dtype_value == DataType::FLOAT32 || (dtype_value == DataType::BFLOAT16 && !std::isnan(float_value)) ||
+        (dtype_value == DataType::BFLOAT8_B && float_value == 0.0f && !std::signbit(float_value));
+    if (device_to_use != nullptr && output_on_device && device_fill_dtype && layout_value == Layout::TILE &&
+        !mem_cfg.is_sharded()) {
+        const tt::tt_metal::TensorSpec output_spec =
+            optional_output_tensor.has_value()
+                ? optional_output_tensor->tensor_spec()
+                : tt::tt_metal::TensorSpec(shape_value, TensorLayout(dtype_value, PageConfig(layout_value), mem_cfg));
+        if ((dtype_value == DataType::BFLOAT8_B && output_spec.logical_shape().volume() > 0) ||
+            output_spec.compute_packed_buffer_size_bytes() >= k_min_device_fill_bytes) {
+            Tensor output = optional_output_tensor.has_value() ? *optional_output_tensor
+                                                               : create_device_tensor(output_spec, device_to_use);
+            // Round to bfloat16 on the host (ties to even, as the host path does), so the device stores exactly the
+            // value the host path would have written.
+            const float value =
+                dtype_value == DataType::FLOAT32 ? float_value : static_cast<float>(::bfloat16(float_value));
+            return ttnn::fill(output, value, mem_cfg, output);
+        }
+    }
 
     auto concrete_full = [&]<typename BufferType>(BufferType fill_value) {
         return creation_detail::full_impl<BufferType>(
@@ -188,14 +242,29 @@ Tensor full_impl(
         case DataType::UINT8: return concrete_full.template operator()<uint8_t>(fill_value);
         case DataType::UINT16: return concrete_full.template operator()<uint16_t>(fill_value);
         case DataType::UINT32: return concrete_full.template operator()<uint32_t>(fill_value);
+        case DataType::INT8: return concrete_full.template operator()<int8_t>(fill_value);
         case DataType::INT32: return concrete_full.template operator()<int32_t>(fill_value);
         case DataType::FLOAT32: return concrete_full.template operator()<float>(fill_value);
         case DataType::BFLOAT16: return concrete_full.template operator()<::bfloat16>(static_cast<float>(fill_value));
         case DataType::BFLOAT4_B:
-        case DataType::BFLOAT8_B: {
-            TensorSpec tensor_spec(shape_value, TensorLayout(dtype_value, PageConfig(layout_value), mem_cfg));
+        case DataType::BFLOAT8_B:
+        case DataType::MXFP8_E4M3:
+        case DataType::MXFP8_E5M2:
+        case DataType::MXFP6_E2M3:
+        case DataType::MXFP6_E3M2:
+        case DataType::MXFP4:
+        case DataType::MXINT8:
+        case DataType::MXINT4:
+        case DataType::MXINT2: {
+            // Block formats are packed on the host from float, then moved to the device.
+            tt::tt_metal::TensorSpec tensor_spec(
+                shape_value, TensorLayout(dtype_value, PageConfig(layout_value), mem_cfg));
             std::vector<float> fill_value_vec(shape_value.volume(), static_cast<float>(fill_value));
-            auto output = tt::tt_metal::Tensor::from_vector(std::move(fill_value_vec), tensor_spec);
+            auto output = ttnn::Tensor::from_vector(std::move(fill_value_vec), tensor_spec);
+            if (optional_output_tensor.has_value()) {
+                copy_to_device(output, *optional_output_tensor);
+                return *optional_output_tensor;
+            }
             if (device_to_use != nullptr) {
                 output = output.to_device(device_to_use, mem_cfg);
             }
@@ -224,13 +293,16 @@ Tensor full_like_impl(
     DataType dtype_value =
         optional_output_tensor.has_value() ? optional_output_tensor.value().dtype() : dtype.value_or(tensor.dtype());
     const bool is_tile_layout = (tensor.layout() == Layout::TILE) && (layout_value == Layout::TILE);
-    if (tt::tt_metal::is_device_tensor(tensor)) {
-        // requires reference tensor to be in TILE for device operation fill - this will be changed later
+    if (ttnn::is_device_tensor(tensor)) {
+        // Fast on-device fill via SFPU kernel: only valid when the output dtype matches the input
+        // tensor's dtype. If the caller requested a dtype override, fall through to the host-side
+        // full_impl so that dtype conversion is applied correctly.
         if (is_tile_layout &&
             (dtype_value == DataType::BFLOAT8_B || dtype_value == DataType::BFLOAT16 ||
              dtype_value == DataType::FLOAT32) &&
-            tensor.storage_type() == StorageType::DEVICE) {
-            return ttnn::fill(tensor, fill_value, memory_config, optional_output_tensor);
+            tensor.storage_type() == StorageType::DEVICE && dtype_value == tensor.dtype()) {
+            // Gated on BFLOAT8_B / BFLOAT16 / FLOAT32 above, so float is lossless here.
+            return ttnn::fill(tensor, static_cast<float>(fill_value), memory_config, optional_output_tensor);
         }
         return full_impl(
             tensor.logical_shape(),
@@ -272,7 +344,7 @@ Tensor ones(
 }
 
 template <typename FillValueType>
-    requires std::is_same_v<FillValueType, int> or std::is_same_v<FillValueType, float>
+    requires std::integral<FillValueType> or std::is_same_v<FillValueType, float>
 Tensor full(
     const ttnn::Shape& shape,
     const FillValueType fill_value,
@@ -281,9 +353,11 @@ Tensor full(
     std::optional<std::reference_wrapper<MeshDevice>> device,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
+    // Widen integral fills to int64_t so uint32 values above INT32_MAX skip the lossy float path.
+    using ForwardType = std::conditional_t<std::is_same_v<FillValueType, float>, float, int64_t>;
     return full_impl(
         shape,
-        fill_value,
+        static_cast<ForwardType>(fill_value),
         dtype,
         layout,
         device.has_value() ? &device->get() : nullptr,
@@ -297,7 +371,8 @@ Tensor empty(
     const Layout& layout,
     MeshDevice* device,
     const MemoryConfig& memory_config) {
-    return create_device_tensor(TensorSpec(shape, TensorLayout(dtype, PageConfig(layout), memory_config)), device);
+    return create_device_tensor(
+        tt::tt_metal::TensorSpec(shape, TensorLayout(dtype, PageConfig(layout), memory_config)), device);
 }
 
 template <typename BufferType>
@@ -310,7 +385,7 @@ Tensor from_buffer(
     const std::optional<MemoryConfig>& memory_config) {
     // This is validated from the invoker, but we need to handle it just in case that the user wants to use it
     TT_ASSERT(dtype != DataType::BFLOAT4_B && dtype != DataType::BFLOAT8_B, "Unsupported DataType!");
-    TensorSpec spec(
+    tt::tt_metal::TensorSpec spec(
         shape,
         TensorLayout(
             dtype, PageConfig(layout.value_or(ttnn::ROW_MAJOR_LAYOUT)), memory_config.value_or(MemoryConfig{})));
@@ -327,7 +402,7 @@ Tensor from_buffer(
     const std::optional<MemoryConfig>& memory_config) {
     // This is validated from the invoker, but we need to handle it just in case that the user wants to use it
     TT_ASSERT(dtype != DataType::BFLOAT4_B && dtype != DataType::BFLOAT8_B, "Unsupported DataType!");
-    TensorSpec spec(
+    tt::tt_metal::TensorSpec spec(
         shape,
         TensorLayout(
             dtype, PageConfig(layout.value_or(ttnn::ROW_MAJOR_LAYOUT)), memory_config.value_or(MemoryConfig{})));
@@ -335,7 +410,7 @@ Tensor from_buffer(
 }
 
 template <typename FillValueType>
-    requires std::is_same_v<FillValueType, int> or std::is_same_v<FillValueType, float>
+    requires std::integral<FillValueType> or std::is_same_v<FillValueType, float>
 Tensor full_like(
     const Tensor& tensor,
     const FillValueType fill_value,
@@ -344,7 +419,9 @@ Tensor full_like(
     std::optional<std::reference_wrapper<MeshDevice>> device,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor) {
-    return full_like_impl(tensor, fill_value, dtype, layout, device, memory_config, optional_output_tensor);
+    using ForwardType = std::conditional_t<std::is_same_v<FillValueType, float>, float, int64_t>;
+    return full_like_impl(
+        tensor, static_cast<ForwardType>(fill_value), dtype, layout, device, memory_config, optional_output_tensor);
 }
 
 Tensor zeros_like(
@@ -377,6 +454,12 @@ Tensor empty_like(
     DataType dtype_value = dtype.value_or(tensor.dtype());
     MemoryConfig mem_cfg = memory_config.value_or(tensor.memory_config());
     MeshDevice* device_ptr = device.has_value() ? &device->get() : tensor.device();
+    tt::tt_metal::TensorSpec spec(tensor.logical_shape(), TensorLayout(dtype_value, PageConfig(layout_value), mem_cfg));
+
+    // A host input with no device requested stays on host, as full_like / zeros_like / ones_like do.
+    if (device_ptr == nullptr) {
+        return Tensor(tt::tt_metal::HostTensor::allocate_for_overwrite(spec));
+    }
 
     std::optional<tt::tt_metal::TensorTopology> topology = std::nullopt;
     if (is_device_tensor(tensor) &&
@@ -384,10 +467,7 @@ Tensor empty_like(
         topology = tensor.tensor_topology();
     }
 
-    return create_device_tensor(
-        TensorSpec(tensor.logical_shape(), TensorLayout(dtype_value, PageConfig(layout_value), mem_cfg)),
-        device_ptr,
-        std::move(topology));
+    return create_device_tensor(spec, device_ptr, std::move(topology));
 }
 
 Tensor arange(
@@ -433,9 +513,9 @@ template Tensor full_impl<float>(
     MeshDevice* device,
     const std::optional<MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor);
-template Tensor full_impl<int>(
+template Tensor full_impl<int64_t>(
     const ttnn::Shape& shape,
-    const int fill_value,
+    const int64_t fill_value,
     const std::optional<DataType>& dtype,
     const std::optional<Layout>& layout,
     MeshDevice* device,
@@ -450,9 +530,9 @@ template Tensor full_like_impl<float>(
     std::optional<std::reference_wrapper<MeshDevice>> device_arg,
     const std::optional<MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor);
-template Tensor full_like_impl<int>(
+template Tensor full_like_impl<int64_t>(
     const Tensor& tensor,
-    const int fill_value,
+    const int64_t fill_value,
     const std::optional<DataType>& dtype,
     const std::optional<Layout>& layout,
     std::optional<std::reference_wrapper<MeshDevice>> device_arg,
@@ -467,6 +547,15 @@ template Tensor full<int>(
     std::optional<std::reference_wrapper<MeshDevice>> device,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor);
+template Tensor full<int64_t>(
+    const ttnn::Shape& shape,
+    const int64_t fill_value,
+    const std::optional<DataType>& dtype,
+    const std::optional<Layout>& layout,
+    std::optional<std::reference_wrapper<MeshDevice>> device,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& optional_output_tensor);
+
 template Tensor full<float>(
     const ttnn::Shape& shape,
     const float fill_value,
@@ -484,6 +573,15 @@ template Tensor full_like<int>(
     std::optional<std::reference_wrapper<MeshDevice>> device,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& optional_output_tensor);
+template Tensor full_like<int64_t>(
+    const Tensor& tensor,
+    const int64_t fill_value,
+    const std::optional<DataType>& dtype,
+    const std::optional<Layout>& layout,
+    std::optional<std::reference_wrapper<MeshDevice>> device,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& optional_output_tensor);
+
 template Tensor full_like<float>(
     const Tensor& tensor,
     const float fill_value,
@@ -502,6 +600,20 @@ template Tensor from_buffer<uint8_t>(
     const std::optional<MemoryConfig>& memory_config);
 template Tensor from_buffer<uint8_t>(
     const std::vector<uint8_t>& buffer,
+    const Shape& shape,
+    const DataType dtype,
+    MeshDevice* device,
+    const std::optional<Layout>& layout,
+    const std::optional<MemoryConfig>& memory_config);
+template Tensor from_buffer<int8_t>(
+    std::vector<int8_t>&& buffer,
+    const Shape& shape,
+    const DataType dtype,
+    MeshDevice* device,
+    const std::optional<Layout>& layout,
+    const std::optional<MemoryConfig>& memory_config);
+template Tensor from_buffer<int8_t>(
+    const std::vector<int8_t>& buffer,
     const Shape& shape,
     const DataType dtype,
     MeshDevice* device,

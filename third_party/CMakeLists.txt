@@ -66,17 +66,12 @@ CPMAddPackage(
         "BOOST_ENABLE_CMAKE ON"
         "BOOST_SKIP_INSTALL_RULES ON"
         "BUILD_SHARED_LIBS OFF"
-        "BOOST_INCLUDE_LIBRARIES core\\\;container\\\;smart_ptr\\\;interprocess\\\;asio\\\;lockfree"
+        "BOOST_INCLUDE_LIBRARIES asio"
     FIND_PACKAGE_ARGUMENTS "CONFIG REQUIRED"
 )
 
 ensureboosttarget(algorithm)
 ensureboosttarget(asio)
-ensureboosttarget(lockfree)
-ensureboosttarget(core)
-ensureboosttarget(container)
-ensureboosttarget(smart_ptr)
-ensureboosttarget(interprocess)
 
 ############################################################################################################################
 # protobuf
@@ -161,8 +156,10 @@ CPMRegisterPackage("googletest" "1.13.0")
 # boost-ext reflect : https://github.com/boost-ext/reflect
 ############################################################################################################################
 
-CPMAddPackage(NAME reflect GITHUB_REPOSITORY boost-ext/reflect GIT_TAG v1.2.6)
-if(reflect_ADDED)
+if(NOT DEFINED reflect_SOURCE_DIR)
+    CPMAddPackage(NAME reflect GITHUB_REPOSITORY boost-ext/reflect GIT_TAG v1.2.6)
+endif()
+if(reflect_ADDED OR DEFINED reflect_SOURCE_DIR)
     add_library(reflect INTERFACE)
     add_library(Reflect::Reflect ALIAS reflect)
     target_include_directories(reflect SYSTEM INTERFACE "$<BUILD_INTERFACE:${reflect_SOURCE_DIR}>")
@@ -190,6 +187,7 @@ CPMAddPackage(
     GIT_TAG 8ca5b0eb7e7ebe0252e5bc6915083f1dd1b8294e
     OPTIONS
         "CMAKE_MESSAGE_LOG_LEVEL NOTICE"
+    FIND_PACKAGE_ARGUMENTS GLOBAL
 )
 
 ############################################################################################################################
@@ -199,30 +197,31 @@ CPMAddPackage(
 CPMAddPackage(NAME fmt GITHUB_REPOSITORY fmtlib/fmt GIT_TAG 11.1.4 OPTIONS "CMAKE_MESSAGE_LOG_LEVEL NOTICE")
 
 ############################################################################################################################
-# range-v3 : https://github.com/ericniebler/range-v3
-############################################################################################################################
-
-CPMAddPackage(
-    NAME range-v3
-    GITHUB_REPOSITORY ericniebler/range-v3
-    GIT_TAG 0.12.0
-    PATCHES
-        range-v3.patch
-    OPTIONS
-        "CMAKE_BUILD_TYPE Release"
-        "CMAKE_MESSAGE_LOG_LEVEL NOTICE"
-    CUSTOM_CACHE_KEY "0_12_0_patched"
-)
-
-############################################################################################################################
 # nanobind : https://github.com/wjakob/nanobind
 ############################################################################################################################
+
+# GTest's own CMake (googletest/cmake/internal_utils.cmake) already calls
+# find_package(Python COMPONENTS Interpreter), which defines a Python::Interpreter target but no
+# Python::Module target. nanobind >= 2.13 only self-detects Python when *both* Python::Interpreter
+# and Python::Module are missing (previously: *either*), so with a partial Python::Interpreter
+# target already in scope, nanobind skips its own find_package(Python) call and fails when
+# nanobind-config.cmake asserts that Python::Module also exists. Find both components explicitly
+# here so nanobind sees a complete target set.
+find_package(
+    Python
+    REQUIRED
+    COMPONENTS
+        Interpreter
+        Development.Module
+    OPTIONAL_COMPONENTS
+        Development.SABIModule
+)
 
 CPMAddPackage(
     NAME nanobind
     GITHUB_REPOSITORY wjakob/nanobind
     GIT_TAG
-        2a61ad2494d09fecb2e13322c1383342c299900d # 2.12.0
+        86e5626728fc282637a6c338597120913dded1bb # 2.14.0
     OPTIONS
         "CMAKE_MESSAGE_LOG_LEVEL NOTICE"
         "NB_USE_SUBMODULE_DEPS ON"
@@ -363,8 +362,10 @@ CPMAddPackage(
 # simd-everywhere/simde : https://github.com/simd-everywhere/simde
 ############################################################################################################################
 
-CPMAddPackage(NAME simd-everywhere GITHUB_REPOSITORY simd-everywhere/simde GIT_TAG v0.8.2)
-if(simd-everywhere_ADDED)
+if(NOT DEFINED simd-everywhere_SOURCE_DIR)
+    CPMAddPackage(NAME simd-everywhere GITHUB_REPOSITORY simd-everywhere/simde GIT_TAG v0.8.2)
+endif()
+if(simd-everywhere_ADDED OR DEFINED simd-everywhere_SOURCE_DIR)
     add_library(simde INTERFACE)
     add_library(simde::simde ALIAS simde)
     target_include_directories(simde SYSTEM INTERFACE ${simd-everywhere_SOURCE_DIR})
@@ -404,14 +405,16 @@ CPMAddPackage(
 # Upstream has no CMakeLists.txt; after CPM download we build STATIC from the same sources as makefile.in
 # (src/*.cpp minus cadical/mobical, plus src/*.c). NBUILD avoids generated build.hpp; patch fixes vivify.hpp.
 ####################################################################################################################
-CPMAddPackage(
-    NAME cadical
-    GITHUB_REPOSITORY arminbiere/cadical
-    GIT_TAG rel-2.2.1
-    DOWNLOAD_ONLY YES
-    PATCHES
-        cadical_vivify_include_tuple.patch
-)
+if(NOT DEFINED cadical_SOURCE_DIR)
+    CPMAddPackage(
+        NAME cadical
+        GITHUB_REPOSITORY arminbiere/cadical
+        GIT_TAG rel-2.2.1
+        DOWNLOAD_ONLY YES
+        PATCHES
+            cadical_vivify_include_tuple.patch
+    )
+endif()
 
 file(GLOB CADICAL_CXX CONFIGURE_DEPENDS "${cadical_SOURCE_DIR}/src/*.cpp")
 list(FILTER CADICAL_CXX EXCLUDE REGEX ".*/(cadical|mobical)\\.cpp$")
@@ -456,15 +459,11 @@ CPMAddPackage(
 )
 
 ############################################################################################################################
-# tt-emule (software emulation, header-only consumption)
+# tt-emule (software emulation runtime, sourced from a local TT_EMULE_PATH)
 ############################################################################################################################
 if(TT_METAL_USE_EMULE)
-    CPMAddPackage(
-        NAME tt_emule
-        GITHUB_REPOSITORY tenstorrent/tt-emule
-        GIT_TAG 67266c752b51e97d1c73a2abc5910a37901af4eb
-        EXCLUDE_FROM_ALL YES
-    )
+    # No public fetch: cmake/project_options.cmake requires TT_EMULE_PATH and points CPM at that checkout.
+    CPMAddPackage(NAME tt_emule EXCLUDE_FROM_ALL YES)
 endif()
 
 ############################################################################################################################
@@ -473,7 +472,7 @@ endif()
 CPMAddPackage(
     NAME ttexalens
     GITHUB_REPOSITORY tenstorrent/tt-exalens
-    GIT_TAG 6f5720240b7254b25cb3d78aef81769fc12a30f9
+    GIT_TAG 0e956c264eca3464a8f1974c7307d312a37d4b0c
     SOURCE_SUBDIR ttexalens/cpp/elf
     OPTIONS
         "CMAKE_MESSAGE_LOG_LEVEL NOTICE"

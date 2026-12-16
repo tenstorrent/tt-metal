@@ -4,6 +4,8 @@
 
 import contextlib
 import json
+import os
+import threading
 import traceback
 from typing import Callable, Union
 from loguru import logger
@@ -28,8 +30,9 @@ from ttnn._ttnn.graph import (
     disable_detailed_buffer_tracing,
     is_detailed_buffer_tracing_enabled,
     is_graph_capture_active,
-    track_function_start,
-    track_function_end,
+    track_function_start as _cpp_track_function_start,
+    track_function_end as _cpp_track_function_end,
+    unwind_open_functions as _cpp_unwind_open_functions,
 )
 
 from ttnn.graph_report import (
@@ -37,7 +40,6 @@ from ttnn.graph_report import (
     extract_total_duration_from_graph,
     extract_operation_durations,
 )
-
 
 # ---------------------------------------------------------------------------
 # Python-level I/O tracking
@@ -109,6 +111,51 @@ def disable_python_io_recording():
 def is_python_io_recording_enabled() -> bool:
     """Return whether Python I/O recording is currently enabled."""
     return _python_io_recording_enabled
+
+
+# ---------------------------------------------------------------------------
+# Python-level operation scopes
+# ---------------------------------------------------------------------------
+# The operation decorators wrap every ttnn operation in a function scope so that the C++
+# sub-operations it dispatches are nested under the name the user called.  The depth of those
+# scopes is what tells the next operation whether it is a top-level one; see
+# :func:`track_function_start`.  It is kept per thread to match the graph processor stack,
+# which is thread-local in C++: a capture only ever observes the thread that began it.
+
+
+class _OperationScopeDepth(threading.local):
+    value = 0
+
+
+_operation_scope_depth = _OperationScopeDepth()
+
+
+def track_function_start(function_name):
+    """Open a function scope for a Python-level operation in the active graph capture.
+
+    A top-level operation first unwinds whatever scopes the capture still holds open.  An
+    operation that raised from a call site with no scope guard never emitted its
+    ``function_end``, and leaving its scope open would record this operation — and every one
+    after it — as a child of an operation that is already dead, hiding them from the report.
+    Nothing can legitimately be open at this point: the decorators close
+    their scope in a ``finally``, so a depth of zero means no operation is in flight.
+
+    Args:
+        function_name: The operation name (e.g. ``"ttnn.conv2d"``)
+    """
+    if _operation_scope_depth.value == 0:
+        _cpp_unwind_open_functions(
+            f"Operation did not complete: its graph scope was still open when '{function_name}' started"
+        )
+    _cpp_track_function_start(function_name)
+    _operation_scope_depth.value += 1
+
+
+def track_function_end():
+    """Close the function scope opened by the matching :func:`track_function_start`."""
+    if _operation_scope_depth.value > 0:
+        _operation_scope_depth.value -= 1
+    _cpp_track_function_end()
 
 
 def _configure_python_stack_traces_for_outer_graph_capture(ttnn_mod) -> None:
@@ -206,7 +253,7 @@ def _collect_tensor_ids(value) -> list:
     return ids
 
 
-def begin_graph_capture(run_mode=None):
+def begin_graph_capture(run_mode=None, *, _internal=False):
     """Wrapper that clears Python I/O state before starting C++ capture.
 
     Automatically enables Python I/O recording so that
@@ -240,9 +287,15 @@ def begin_graph_capture(run_mode=None):
         import ttnn
 
         _python_io_data = []
-        # Preserve comparison records across per-op capture sessions (comparison mode
-        # without enable_graph_report). Only initialize once per test run.
-        if not _comparison_records_data:
+        # A user-initiated (non-internal) outermost capture starts a fresh comparison
+        # sidecar scope: any records left over from earlier comparison-mode activity
+        # in this process must not leak into this capture's sidecar. The per-op
+        # auto-capture inside the operation wrapper passes _internal=True so that
+        # comparison records still accumulate across per-op sessions (comparison mode
+        # without enable_graph_report, later drained by flush_comparison_records_to_db).
+        if not _internal:
+            _comparison_records_data = _new_comparison_records_data()
+        elif not _comparison_records_data:
             _comparison_records_data = _new_comparison_records_data()
         _python_io_recording_enabled = True
         _configure_python_stack_traces_for_outer_graph_capture(ttnn)
@@ -260,37 +313,83 @@ def begin_graph_capture(run_mode=None):
     return _cpp_begin_graph_capture(run_mode)
 
 
+def _end_python_session_if_outermost() -> bool:
+    """After a C++ capture has ended, successfully or not: when no capture is left active, stop Python I/O recording
+    and turn off the stack traces this session's begin turned on. Returns whether that was the outermost capture."""
+    global _python_io_recording_enabled, _python_stack_traces_auto_for_session
+    if is_graph_capture_active():
+        return False
+    _python_io_recording_enabled = False
+    if _python_stack_traces_auto_for_session:
+        disable_python_stack_traces()
+        _python_stack_traces_auto_for_session = False
+    return True
+
+
 def end_graph_capture():
     """End graph capture and return the captured graph.
 
     Automatically disables Python I/O recording when the outermost
     capture session ends.  If Python stack traces were enabled by auto-capture they are disabled again.
     """
-    global _python_io_recording_enabled, _python_stack_traces_auto_for_session
-    result = _cpp_end_graph_capture()
-    if not is_graph_capture_active():
-        _python_io_recording_enabled = False
-        if _python_stack_traces_auto_for_session:
-            disable_python_stack_traces()
-            _python_stack_traces_auto_for_session = False
+    try:
+        result = _cpp_end_graph_capture()
+    finally:
+        # The C++ capture ends even when finalizing it throws, so end the Python side on that path too.
+        _end_python_session_if_outermost()
     return result
 
 
 def end_graph_capture_to_file(report_path):
-    """Wrapper that appends Python I/O data to the JSON report."""
-    global _python_io_recording_enabled, _python_stack_traces_auto_for_session
-    result_str = _cpp_end_graph_capture_to_file(report_path)
-    if _python_io_data:
-        _write_python_io_sidecar(report_path)
-    if has_comparison_records():
-        _write_comparison_records_sidecar(report_path)
-        reset_comparison_records_data()
-    if not is_graph_capture_active():
-        _python_io_recording_enabled = False
-        if _python_stack_traces_auto_for_session:
-            disable_python_stack_traces()
-            _python_stack_traces_auto_for_session = False
+    """End graph capture, write the C++ report to *report_path* and the Python I/O and comparison records to sidecars
+    beside it, and return the captured graph.
+
+    The capture ends even when a write fails. When it was the outermost capture, the Python side ends with it: I/O
+    recording stops, the stack traces this capture turned on are turned off, and its I/O and comparison records are
+    dropped, whether they were written or not. A failed nested write leaves the records to the outer capture, which can
+    still write them.
+    """
+    global _python_io_data
+    try:
+        result_str = _cpp_end_graph_capture_to_file(report_path)
+        if _python_io_data:
+            _write_python_io_sidecar(report_path)
+        if has_comparison_records():
+            _write_comparison_records_sidecar(report_path)
+            if is_graph_capture_active():
+                # Written to this nested capture's sidecar; the outer capture's starts from what comes after.
+                reset_comparison_records_data()
+    finally:
+        if _end_python_session_if_outermost():
+            # Kept, the records of a report that may not exist would wait for the next capture, and the comparison
+            # records be stored by a later flush_comparison_records_to_db with another session's.
+            reset_comparison_records_data()
+            _python_io_data = []
     return json.loads(result_str)
+
+
+# Mesh coordinates listed one by one in a tensor summary before the rest are counted instead. Every tensor argument of
+# every operation carries the summary, in the Python I/O sidecar and the report DB, so a tensor spread over a
+# 16x8 multi-host mesh would otherwise add 128 coordinates to each.
+_MAX_MESH_COORDS_LISTED = 8
+# The two shortened forms, kept fixed so a tool can parse the count back out: the whole mesh, and the last entry after
+# the first few coordinates. The marker counts every coordinate, where _safe_arg_str's "... +N more" counts the sequence
+# elements it dropped: a different thing, and a different spelling, so a tool that treats "+N more" as a cut operand
+# list (the Quasar graph-ops generator does) doesn't skip every argument of a tensor spread over a large mesh.
+_MESH_COORDS_WHOLE_MESH_FORMAT = "all {count}"
+_MESH_COORDS_COUNT_MARKER_FORMAT = "... {count} in all"
+
+
+def _mesh_coords_summary(mesh_coords, device) -> list[str] | str:
+    """The tensor's mesh coordinates: a list of each one for a few; for more, the string ``all <n>`` when a device
+    tensor spans its whole mesh, else a list of the first few and a ``... <n> in all`` count. A host tensor has no mesh
+    to compare with, so it always gets the list form."""
+    listed = [str(c) for c in mesh_coords[:_MAX_MESH_COORDS_LISTED]]
+    if len(mesh_coords) <= _MAX_MESH_COORDS_LISTED:
+        return listed
+    if device is not None and len(mesh_coords) == device.get_num_devices():
+        return _MESH_COORDS_WHOLE_MESH_FORMAT.format(count=len(mesh_coords))
+    return listed + [_MESH_COORDS_COUNT_MARKER_FORMAT.format(count=len(mesh_coords))]
 
 
 def _ttnn_tensor_summary(t) -> str:
@@ -322,7 +421,7 @@ def _ttnn_tensor_summary(t) -> str:
     topology = t.tensor_topology()
     mesh_coords = topology.mesh_coords()
     if mesh_coords:
-        info["mesh_coords"] = [str(c) for c in mesh_coords]
+        info["mesh_coords"] = _mesh_coords_summary(mesh_coords, device)
     dist_shape = topology.distribution_shape()
     if dist_shape is not None:
         info["distribution_shape"] = str(dist_shape)
@@ -334,7 +433,51 @@ def _ttnn_tensor_summary(t) -> str:
     return f"ttnn.Tensor({', '.join(parts)})"
 
 
-def _safe_arg_str(v):
+# Cap on how many elements of a sequence argument are summarized individually. A captured
+# ttnn.concat takes as many operands as the model splits into -- 6 for a Qwen3-VL LM head -- so 32
+# records every sequence seen so far with room to spare, while bounding the cost of an argument
+# repr on a pathological call.
+_MAX_SEQUENCE_ELEMENTS = 32
+# How deep the element-wise walk goes. Every sequence argument observed in a capture so far is a
+# flat list of tensors (depth 1: ttnn.concat, the CCL ops); the limit exists to bound recursion on
+# an unexpected or self-referential structure, not to describe a shape we expect, so it is set a
+# few levels above the observed maximum. Crossing it is safe by construction: the walk elides
+# rather than falling back to str(), and _holds_tensor treats "too deep to search" as "assume a
+# tensor is in there".
+_MAX_SEQUENCE_DEPTH = 4
+
+
+def _tensor_types():
+    """(ttnn.Tensor, torch.Tensor) -- or just ttnn's when torch is not installed."""
+    import ttnn
+
+    try:
+        import torch
+
+        return (ttnn.Tensor, torch.Tensor)
+    except ImportError:
+        return (ttnn.Tensor,)
+
+
+def _holds_tensor(v, _depth=0):
+    """Is ``v`` a tensor, or a sequence holding one at any depth?
+
+    Mirrors ``_collect_tensor_ids``' recursive treatment: a tensor nested inside
+    ``[[tensor]]`` reaches ``str()`` just as readily as a top-level one.
+
+    The depth limit answers "maybe" as True: a sequence too deep to search cannot be
+    shown tensor-free, and summarizing one that turns out to hold only scalars is
+    harmless, where str()-ing one that holds a tensor is the device read this exists to
+    prevent.
+    """
+    if isinstance(v, _tensor_types()):
+        return True
+    if isinstance(v, (list, tuple)):
+        return True if _depth >= _MAX_SEQUENCE_DEPTH else any(_holds_tensor(e, _depth + 1) for e in v)
+    return False
+
+
+def _safe_arg_str(v, _depth=0):
     """Stringify a function argument without triggering graph-tracked operations."""
     import ttnn
 
@@ -347,29 +490,69 @@ def _safe_arg_str(v):
             return f"torch.Tensor(shape={list(v.shape)}, dtype={v.dtype})"
     except ImportError:
         pass
-    return str(v)
+    # A sequence holding tensors -- at any nesting depth -- must be summarized element-wise. str()
+    # on a list of ttnn.Tensors calls repr() on each one, which reads the whole tensor back to host
+    # (ttnn::to_string -> Tensor::cpu). That is expensive everywhere, dumps tensor contents into the
+    # report, and is outright fatal inside a device trace capture ("Reads are not supported during
+    # trace capture") -- which is how ttnn.concat, the one op taking a tensor list, killed capture
+    # runs. torch tensors in a sequence are summarized for the same no-dump reason (host-side, so
+    # noise rather than a fault).
+    if isinstance(v, (list, tuple)) and _holds_tensor(v):
+        open_, close = ("(", ")") if isinstance(v, tuple) else ("[", "]")
+        # Past the depth limit, elide rather than fall through to str(): the whole point is that a
+        # tensor below here must never be repr()'d.
+        if _depth >= _MAX_SEQUENCE_DEPTH:
+            return f"{open_}... {len(v)} element(s) below the summary depth limit{close}"
+        head = [_safe_arg_str(e, _depth + 1) for e in v[:_MAX_SEQUENCE_ELEMENTS]]
+        if len(v) > _MAX_SEQUENCE_ELEMENTS:
+            head.append(f"... +{len(v) - _MAX_SEQUENCE_ELEMENTS} more")
+        return f"{open_}{', '.join(head)}{close}"
+
+    # Recording arguments is diagnostic, so a value whose repr misbehaves (e.g. a binding whose
+    # std::string-returning __repr__ has no registered caster) must not take down the operation.
+    try:
+        return str(v)
+    except Exception as e:
+        return f"<unprintable {type(v).__name__}: {type(e).__name__}: {e}>"
 
 
-def record_python_operation(name, function_args, function_kwargs):
+def append_python_io_record(name):
+    """Reserve a ``python_io`` slot for this operation before argument capture.
+
+    The importer pairs records to ``function_start`` nodes by name, in order.
+    Appending first keeps that queue aligned if later setup raises: the failed
+    start consumes this slot instead of a later same-name operation's record.
+    """
+    record = {
+        "name": name,
+        "arguments": {},
+        "input_tensor_ids": [],
+    }
+    _python_io_data.append(record)
+    return record
+
+
+def record_python_operation(name, function_args, function_kwargs, *, record=None):
     """Record a Python-level operation's arguments and I/O tensor ids.
 
     Called from ``FastOperation.__call__`` and ``runtime_decorator.call_wrapper``
     to capture the Python-visible arguments (named kwargs + positional args)
     that the C++ graph trace does not see.
+
+    Decorators pass ``record`` from :func:`append_python_io_record` so the slot
+    exists even if argument capture raises. Direct callers may omit it.
     """
+    if record is None:
+        record = append_python_io_record(name)
+
     args_dict = {}
     for k, v in function_kwargs.items():
         args_dict[k] = _safe_arg_str(v)
     for idx, v in enumerate(function_args):
         args_dict[str(idx)] = _safe_arg_str(v)
 
-    input_tensor_ids = _collect_tensor_ids((*function_args, *function_kwargs.values()))
-
-    record = {
-        "name": name,
-        "arguments": args_dict,
-        "input_tensor_ids": input_tensor_ids,
-    }
+    record["arguments"] = args_dict
+    record["input_tensor_ids"] = _collect_tensor_ids((*function_args, *function_kwargs.values()))
 
     if _python_stack_traces_enabled:
         try:
@@ -377,7 +560,19 @@ def record_python_operation(name, function_args, function_kwargs):
         except Exception:
             record["python_stack_trace"] = []
 
-    _python_io_data.append(record)
+    return record
+
+
+def record_python_operation_error(record, error_type, error_message):
+    """Attach the exception to the python_io record created for this call.
+
+    ``record`` is the object returned by :func:`append_python_io_record` or
+    :func:`record_python_operation`. If no slot was reserved for this call, pass
+    ``None``; do not search older records by name.
+    """
+    if record is None or "error" in record:
+        return
+    record["error"] = {"type": error_type, "message": error_message}
 
 
 def store_output_tensor_ids(output_tensor_ids):
@@ -394,7 +589,7 @@ def store_captured_graph(captured_graph_json):
 
     Called from ``runtime_decorator.call_wrapper`` (slow dispatch) right after
     ``end_graph_capture()``.  ``[-1]`` is always the correct entry since
-    ``record_python_operation`` is called first for the same operation.
+    ``append_python_io_record`` is called first for the same operation.
     """
     if _python_io_data:
         _python_io_data[-1]["captured_graph"] = captured_graph_json
@@ -456,53 +651,78 @@ def _write_comparison_records_sidecar(report_path):
         json.dump(_comparison_records_data, f)
 
 
-def flush_comparison_records_to_db(report_dir):
-    """Write accumulated comparison-mode records into report_dir/db.sqlite.
+def _distributed_rank_and_size():
+    """(rank, world_size) of this process in the distributed context, or (0, 1) without one."""
+    try:
+        from ttnn._ttnn.multi_device import get_rank, get_size, is_initialized
+
+        if is_initialized():
+            return int(get_rank()), int(get_size())
+    except (ImportError, OSError):
+        pass
+    return 0, 1
+
+
+def flush_comparison_records_to_db(report_dir, *, rank=None, world_size=None):
+    """Write accumulated comparison-mode records into report_dir/db.sqlite, or on a multi-rank run into this rank's own
+    ``comparison_records_<r>_of_<N>.json`` for rank 0 to merge.
 
     Used when enable_comparison_mode is on without a full graph report import
     (enable_graph_report=false). PCC still runs during the model; this persists
     local/global_tensor_comparison_records for the visualizer.
+
+    On a multi-rank run every rank would write comparison_records.json and open the same db.sqlite at once, so each
+    rank writes only its own file and no database: a caller must then have rank 0 merge the files into db.sqlite with
+    ``graph_report.import_rank_comparison_records`` once every rank has written, as the pytest graph report fixture
+    does. ``rank`` and ``world_size`` are given together, or neither, for this process's place in the distributed
+    context.
+
+    Returns the file written (the database, or this rank's file), or None when there were no records to write.
     """
-    global _comparison_records_data
-
+    if (rank is None) != (world_size is None):
+        raise TypeError("flush_comparison_records_to_db takes rank and world_size together, or neither")
     if not has_comparison_records():
-        return
-
-    import sqlite3
+        return None
 
     from ttnn.graph_report import (
         COMPARISON_RECORDS_FALLBACK_NAME,
-        create_database_schema,
-        import_tensor_comparison_records,
-        save_database_schema_version,
+        rank_comparison_records_name,
+        write_comparison_records,
     )
 
     report_dir = pathlib.Path(report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
 
+    if rank is None:
+        rank, world_size = _distributed_rank_and_size()
+    if world_size > 1:
+        path = report_dir / rank_comparison_records_name(rank, world_size)
+        # Moved into place once complete, so a rank killed or out of space mid-write leaves no truncated file under the
+        # name rank 0 reads. (A process killed outright can leave this hidden partial file, which nothing reads.)
+        partial_path = path.with_name(f".{path.name}.partial.{os.getpid()}")
+        try:
+            with open(partial_path, "w") as f:
+                json.dump(_comparison_records_data, f)
+            os.replace(partial_path, path)
+        finally:
+            partial_path.unlink(missing_ok=True)
+            reset_comparison_records_data()
+        logger.info(
+            f"Comparison records of rank {rank} written to {path}; rank 0 merges them into db.sqlite "
+            "(graph_report.import_rank_comparison_records)"
+        )
+        return path
+
     sidecar_path = report_dir / COMPARISON_RECORDS_FALLBACK_NAME
     with open(sidecar_path, "w") as f:
         json.dump(_comparison_records_data, f)
 
-    rank = 0
+    db_path = report_dir / "db.sqlite"
     try:
-        from ttnn._ttnn.multi_device import get_rank, is_initialized
-
-        if is_initialized():
-            rank = int(get_rank())
-    except (ImportError, OSError):
-        pass
-
-    conn = sqlite3.connect(report_dir / "db.sqlite")
-    cursor = conn.cursor()
-    try:
-        create_database_schema(cursor)
-        save_database_schema_version(cursor)
-        import_tensor_comparison_records(cursor, _comparison_records_data, rank=rank)
-        conn.commit()
+        write_comparison_records(db_path, [(rank, _comparison_records_data)])
     finally:
-        conn.close()
         reset_comparison_records_data()
+    return db_path
 
 
 @contextlib.contextmanager
@@ -539,16 +759,23 @@ def full_graph_capture(report_path: str, *, run_mode=None, slow_dispatch: bool =
     if slow_dispatch:
         ttnn.CONFIG.enable_fast_runtime_mode = False
 
+    capture_open = False
     try:
         begin_graph_capture(run_mode if run_mode is not None else RunMode.NORMAL)
+        capture_open = True
         yield
+        # Ends this context's capture whether or not the report is written.
+        capture_open = False
         end_graph_capture_to_file(report_path)
     finally:
-        if is_graph_capture_active():
+        # Only when the body raised. Ending whatever capture is active instead would end an enclosing one (the graph
+        # report fixture's, say) after this context's own capture had already ended.
+        if capture_open:
             try:
-                _cpp_end_graph_capture()
-            except Exception:
-                pass
+                end_graph_capture()
+            except Exception as exception:
+                # Finalizing the capture threw. It has still ended; the body's own error is the one to raise.
+                logger.warning(f"full_graph_capture could not end its graph capture: {exception}")
         if not prev_buffer_tracing:
             disable_detailed_buffer_tracing()
         if not prev_stack_traces:
@@ -590,8 +817,19 @@ def pretty_format(captured_graph):
             node_string = format_string.format("Add Tensor: " + str(node["params"]["tensor_id"]))
         elif node["node_type"] == "circular_buffer_allocate":
             node_string = format_string.format("Allocate Circular Buffer")
+        elif node["node_type"] == "dataflow_buffer_allocate":
+            node_string = format_string.format("Allocate Dataflow Buffer")
+        elif node["node_type"] == "scratchpad_allocate":
+            node_string = format_string.format("Allocate Kernel Scratchpad")
         elif node["node_type"] == "circular_buffer_deallocate_all":
-            node_string = format_string.format("Deallocate All Circular Buffers")
+            node_string = format_string.format("Deallocate All Program-Scope L1")
+        elif node["node_type"] == "sub_device_manager":
+            node_string = format_string.format("Sub-Device Manager: " + str(node["params"]["sub_device_manager_id"]))
+        elif node["node_type"] == "program_execution":
+            sub_device_id = node["params"].get("sub_device_id")
+            node_string = format_string.format(
+                "Program Execution: sub-device " + (str(sub_device_id) if sub_device_id is not None else "unresolved")
+            )
         else:
             raise ValueError(f"Unknown node type: {node['node_type']}")
 

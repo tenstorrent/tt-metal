@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.tt_transformers.tt.common import Mode
+from models.common.utility_functions import copy_to_buffer
+from models.ttt_compat.tt.common import Mode
 
 TILE = 32
 SHARD_HEIGHT = TILE  # Current ttnn.rms_norm implementation requires shard height to be a single tile
@@ -58,9 +59,11 @@ class RMSNorm(LightweightModule):
         super().__init__()
         self.device = device
         self.eps = eps
+        self._short_prefill_configs = {}
         self.is_distributed = is_distributed
         self.ccl_topology = ccl_topology
         self.tt_ccl = tt_ccl
+        self.add_unit_offset = add_unit_offset
 
         if state_dict_prefix:
             weight_name = f"{state_dict_prefix}{weight_key}.weight"
@@ -119,6 +122,36 @@ class RMSNorm(LightweightModule):
             packer_l1_acc=True,
         )
 
+    def update(self, *, weight: ttnn.Tensor) -> None:
+        """In-place replace the RMSNorm gamma via ``ttnn.copy``.
+
+        HF-format input: ``weight`` is HF ``...norm.weight``, shape
+        ``(1, 1, 1, dim)``, bf16, TILE, DRAM-interleaved, replicated.
+
+        ``copy_to_buffer`` reshapes to the storage shape
+        ``(1, 1, dim // SHARD_HEIGHT, SHARD_HEIGHT)`` and TILE -> ROW_MAJOR to
+        match ``self.weight``. ``add_unit_offset`` is not supported (see
+        assert): the caller must ship a gamma that already includes the +1.
+
+        When ``self.weight_distributed`` (the column-sharded mirror) exists it's
+        kept in sync on device: project ``self.weight`` into the sharded layout
+        via ``ttnn.mesh_partition`` (the inverse of the constructor's
+        ``ShardTensor2dMesh(dims=(None, 2))``, hence ``dim=2, cluster_axis=1``)
+        and ``ttnn.copy`` into it. Both buffers keep their address, so captured
+        traces and the prefetcher's recorded addresses stay valid.
+        """
+        assert not self.add_unit_offset, "RMSNorm.update does not support add_unit_offset=True"
+        copy_to_buffer(weight, self.weight, self.weight.dtype)
+
+        if getattr(self, "weight_distributed", None) is not None:
+            partitioned = ttnn.mesh_partition(
+                self.weight,
+                memory_config=self.weight_distributed.memory_config(),
+                dim=2,
+                cluster_axis=1,
+            )
+            copy_to_buffer(partitioned, self.weight_distributed, self.weight_distributed.dtype)
+
     def forward(
         self,
         x: ttnn.Tensor,
@@ -138,12 +171,13 @@ class RMSNorm(LightweightModule):
         sharded_program_config = norm_config.get("sharded_program_config") if norm_config else None
         sharded_output_config = norm_config.get("sharded_output_config") if norm_config else None
         output_mem_config = norm_config.get("output_mem_config") if norm_config else None
+        # Optional L1 placement for the distributed 3-op outputs (pre/gather/post); None -> DRAM default.
+        distributed_out_mc = norm_config.get("distributed_output_mem_config") if norm_config else None
 
         # If input is sharded do sharded RMSNorm and optionally return sharded output
         program_config = sharded_program_config if in_sharded else None
         memory_config = sharded_output_config if out_sharded else None
         distributed = self.is_distributed and self.is_distributed(mode)
-        norm = self._distributed_rmsnorm if distributed else ttnn.rms_norm
         weight = self.weight_distributed if distributed else self.weight
 
         if in_sharded:
@@ -151,14 +185,38 @@ class RMSNorm(LightweightModule):
         else:
             assert not out_sharded, "Non-sharded version of RMSNorm cannot output a sharded tensor"
 
-        x = norm(
-            x,
-            epsilon=self.eps,
-            weight=weight,
-            program_config=program_config,
-            memory_config=memory_config,
-            compute_kernel_config=self.compute_kernel_config_hifi2,
-        )
+        if distributed:
+            x = self._distributed_rmsnorm(
+                x,
+                epsilon=self.eps,
+                weight=weight,
+                compute_kernel_config=self.compute_kernel_config_hifi2,
+                output_memory_config=distributed_out_mc,
+            )
+        elif mode == Mode.PREFILL and not in_sharded and (block_config := self._short_prefill_block_config(x)):
+            # The interleaved norm splits by tile rows only, so a short prompt runs on <= 4 cores.
+            block_mem_config, block_program_config = block_config
+            x_block = ttnn.to_memory_config(x, block_mem_config)
+            y_block = ttnn.rms_norm(
+                x_block,
+                epsilon=self.eps,
+                weight=weight,
+                program_config=block_program_config,
+                memory_config=block_mem_config,
+                compute_kernel_config=self.compute_kernel_config_hifi2,
+            )
+            ttnn.deallocate(x_block)
+            x = ttnn.to_memory_config(y_block, x.memory_config())
+            ttnn.deallocate(y_block)
+        else:
+            x = ttnn.rms_norm(
+                x,
+                epsilon=self.eps,
+                weight=weight,
+                program_config=program_config,
+                memory_config=memory_config,
+                compute_kernel_config=self.compute_kernel_config_hifi2,
+            )
 
         if in_sharded and not out_sharded:
             return ttnn.sharded_to_interleaved(x)
@@ -167,15 +225,62 @@ class RMSNorm(LightweightModule):
                 x = ttnn.to_memory_config(x, output_mem_config)
             return x
 
+    def _short_prefill_block_config(self, x):
+        if x.is_sharded() or x.layout != ttnn.TILE_LAYOUT or x.shape[0] * x.shape[1] != 1:
+            return None
+        key = (x.shape[-2], x.shape[-1])
+        if key not in self._short_prefill_configs:
+            self._short_prefill_configs[key] = self._build_short_prefill_block_config(x)
+        return self._short_prefill_configs[key]
+
+    def _build_short_prefill_block_config(self, x):
+        seq, dim = x.shape[-2], x.shape[-1]
+        if seq % ttnn.TILE_SIZE or dim % ttnn.TILE_SIZE or seq // ttnn.TILE_SIZE > 4:
+            return None
+        grid = x.device().compute_with_storage_grid_size()
+        rows, width_tiles = seq // ttnn.TILE_SIZE, dim // ttnn.TILE_SIZE
+        if rows > grid.y or width_tiles < 16:
+            return None
+        cols = max(c for c in range(1, min(8, grid.x) + 1) if width_tiles % c == 0)
+        if cols <= 1:
+            return None
+        block_w = width_tiles // cols
+        mem_config = ttnn.create_sharded_memory_config(
+            (seq, dim),
+            core_grid=ttnn.CoreGrid(y=rows, x=cols),
+            strategy=ttnn.ShardStrategy.BLOCK,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        )
+        program_config = ttnn.LayerNormShardedMultiCoreProgramConfig(
+            compute_with_storage_grid_size=(cols, rows),
+            subblock_w=max(b for b in range(1, 5) if block_w % b == 0),
+            block_h=1,
+            block_w=block_w,
+            inplace=False,
+        )
+        return mem_config, program_config
+
     def _distributed_rmsnorm(
-        self, inp, epsilon=None, weight=None, program_config=None, memory_config=None, compute_kernel_config=None
+        self,
+        inp,
+        epsilon=None,
+        weight=None,
+        program_config=None,
+        memory_config=None,
+        compute_kernel_config=None,
+        output_memory_config=None,
     ):
         assert program_config is None, "Distributed RMSNorm does not support sharded inputs"
         assert memory_config is None, "Distributed RMSNorm does not support sharded outputs"
         assert self.tt_ccl is not None, "Distributed RMSNorm requires tt_ccl"
 
+        # Interleaved output placement for the 3 ops; default DRAM (matches the prior hardcoded behavior).
+        mc = output_memory_config if output_memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
+
         # Run distributed rmsnorm part 1
-        tt_stats = ttnn.rms_norm_pre_all_gather(inp, compute_kernel_config=compute_kernel_config, dtype=ttnn.bfloat16)
+        tt_stats = ttnn.rms_norm_pre_all_gather(
+            inp, compute_kernel_config=compute_kernel_config, dtype=ttnn.bfloat16, memory_config=mc
+        )
         # AllGather stats
         tt_stats = ttnn.experimental.all_gather_async(
             tt_stats,
@@ -184,7 +289,7 @@ class RMSNorm(LightweightModule):
             multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(),
             num_links=1,
             topology=self.ccl_topology,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=mc,
             barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(),
             chunks_per_sync=10,
             num_workers_per_link=2,
@@ -197,6 +302,7 @@ class RMSNorm(LightweightModule):
             epsilon=epsilon,
             weight=weight,
             compute_kernel_config=compute_kernel_config,
+            memory_config=mc,
         )
         tt_stats.deallocate(True)
 

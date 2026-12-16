@@ -11,7 +11,7 @@ In this example, we will implement a basic TT-Metalium program for padding an in
 7. Dispatch program to device for execution.
 8. Close device.
 
-The code for this program can be found in [pad_multi_core.cpp](../../../tt_metal/programming_examples/pad/pad_multi_core.cpp).
+The code for this program can be found in [pad_multi_core.cpp](../../../tt_metal/programming_examples/pad_multi_core/pad_multi_core.cpp).
 
 ## Building and Running the Example
 
@@ -27,7 +27,7 @@ export TT_METAL_HOME=$(pwd)
 ``` cpp
 int device_id = 0;
 std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
-distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
 distributed::MeshWorkload workload;
 distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 ```
@@ -275,6 +275,10 @@ In the reader kernel, we specify the DRAM buffer address generators for the inpu
                     noc_async_read(read_noc_addr, get_write_ptr(cb_pad_align), stick_size_bytes);
                     noc_async_read_barrier();
                     noc_async_read(pad_align_noc_addr, l1_write_addr, stick_size_bytes);
+                    // Drain this loop-back read out of cb_pad_align before the next stick's read-in
+                    // overwrites that shared scratch, else the read-in can land while this read is still
+                    // sourcing from it (WAR on cb_pad_align).
+                    noc_async_read_barrier();
                 } else {
                     noc_async_read(read_noc_addr, l1_write_addr, stick_size_bytes);
                 }

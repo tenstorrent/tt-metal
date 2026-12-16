@@ -10,8 +10,7 @@
 #include "all_to_all_combine_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "cpp/ttnn/operations/data_movement/common/common.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt_stl/reflection.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 namespace ttnn::operations::ccl {
 
@@ -28,8 +27,8 @@ void AllToAllCombineDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16, "Input tensor must be bfloat16");
     TT_FATAL(metadata_tensor.dtype() == tt::tt_metal::DataType::UINT16, "Metadata tensor must be uint16");
 
-    TT_FATAL(mapping_tensor.dtype() == tt::tt_metal::DataType::UINT16, "Indices tensor must be uint32");
-    TT_FATAL(mapping_tensor.layout() == tt::tt_metal::Layout::ROW_MAJOR, "Metadata tensor must be in row major layout");
+    TT_FATAL(mapping_tensor.dtype() == tt::tt_metal::DataType::UINT16, "Mapping tensor must be uint16");
+    TT_FATAL(mapping_tensor.layout() == tt::tt_metal::Layout::ROW_MAJOR, "Mapping tensor must be in row major layout");
 
     TT_FATAL(!operation_attributes.output_mem_config.is_sharded(), "Output memory config must not be sharded");
 
@@ -59,12 +58,6 @@ void AllToAllCombineDeviceOperation::validate_on_program_cache_miss(
     const auto experts = mapping_shape[2];
 
     TT_FATAL(
-        experts % mesh_rows * mesh_cols == 0,
-        "Experts {} must be evenly divisible by devices",
-        experts,
-        mesh_rows * mesh_cols);
-
-    TT_FATAL(
         (input_shape.rank() == 4) && (metadata_shape.rank() == 4) && (mapping_shape.rank() == 4),
         "Input, metadata, and mapping tensors must all be rank 4");
 
@@ -79,15 +72,17 @@ void AllToAllCombineDeviceOperation::validate_on_program_cache_miss(
     if (operation_attributes.locally_reduced) {
         TT_FATAL(
             input_shape[0] == 1,
-            "Expecting input dim 0 equal to num devices: {}, got: {}",
-            num_devices,
+            "Expecting input dim 0 equal to 1 for a locally reduced input, got: {}",
             input_shape[0]);
     } else {
         TT_FATAL(
             input_shape[0] == experts / num_devices,
-            "Expected input shape dim 0: {} to be equal to expert mapping dim 2: {}",
+            "Expected input shape dim 0: {} to be equal to the experts per device: {} (expert mapping dim 2: {} / "
+            "devices: {})",
             input_shape[0],
-            mapping_shape[2]);
+            experts / num_devices,
+            experts,
+            num_devices);
     }
 
     TT_FATAL(operation_attributes.axis.has_value(), "Axis must be specified at the moment");
@@ -100,9 +95,9 @@ void AllToAllCombineDeviceOperation::validate_on_program_cache_miss(
         operation_attributes.output_shard_dim);
     uint32_t output_shard_dim = operation_attributes.output_shard_dim;
     if (output_shard_dim == 1) {
-        TT_FATAL(batch % axis_group == 0, "Batch {} must be divisible by axis group", batch, axis_group);
+        TT_FATAL(batch % axis_group == 0, "Batch {} must be divisible by axis group {}", batch, axis_group);
     } else if (output_shard_dim == 2) {
-        TT_FATAL(seq % axis_group == 0, "Sequence length {} must be divisible by axis group", seq, axis_group);
+        TT_FATAL(seq % axis_group == 0, "Sequence length {} must be divisible by axis group {}", seq, axis_group);
     }
 
     TT_FATAL(
@@ -113,24 +108,6 @@ void AllToAllCombineDeviceOperation::validate_on_program_cache_miss(
 
 void AllToAllCombineDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& /*tensor_args*/) {}
-
-ttsl::hash::hash_t AllToAllCombineDeviceOperation::compute_program_hash(
-    const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
-    // Workaround for PR #44408: the cross_device_semaphore and init_semaphore
-    // L1 addresses are baked into the cached program at first miss and never
-    // refreshed on cache hit (the descriptor framework only re-patches Buffer*
-    // slots).  Hash the input tensor buffer addresses so any allocation churn
-    // -- e.g. the failing test reallocating input tensors per iter -- forces
-    // a fresh build with current semaphore addresses.  Stable across trace
-    // replays that reuse the same buffers, so trace tests still cache-hit.
-    return ttsl::hash::hash_objects_with_default_seed(
-        ttsl::hash::type_hash<AllToAllCombineDeviceOperation>,
-        attrs,
-        tensor_args,
-        tensor_args.input_tensor.buffer()->address(),
-        tensor_args.mapping_tensor.buffer()->address(),
-        tensor_args.metadata_tensor.buffer()->address());
-}
 
 AllToAllCombineDeviceOperation::spec_return_value_t AllToAllCombineDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
@@ -164,7 +141,7 @@ AllToAllCombineDeviceOperation::spec_return_value_t AllToAllCombineDeviceOperati
         ttnn::Shape({selected_experts_k, total_batch_per_device_size, total_seq_per_device_size, hidden_size});
 
     auto mem_config = operation_attributes.output_mem_config;
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         Shape(output_shape),
         TensorLayout(tensor_args.input_tensor.dtype(), PageConfig(tensor_args.input_tensor.layout()), mem_config));
 }

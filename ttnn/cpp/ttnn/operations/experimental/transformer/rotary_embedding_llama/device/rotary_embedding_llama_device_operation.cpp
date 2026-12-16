@@ -8,7 +8,9 @@
 #include "rotary_embedding_llama_multi_core_prefill_sharded_program_factory.hpp"
 #include "rotary_embedding_llama_sharded_program_factory.hpp"
 #include "ttnn/device.hpp"
-#include <tt-metalium/constants.hpp>
+#include "ttnn/device_operation.hpp"  // ttnn::device_operation::launch
+#include "ttnn/operation.hpp"         // tt::tt_metal::operation::DEFAULT_OUTPUT_MEMORY_CONFIG
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 namespace ttnn::experimental::prim {
 
@@ -39,17 +41,16 @@ void RotaryEmbeddingLlamaDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         input_tensor.storage_type() == StorageType::DEVICE, "input tensor to rotary embedding need to be on device!");
     TT_FATAL(
-        input_tensor.buffer() != nullptr,
-        "input tensor to rotary embedding need to be allocated in buffers on device!");
+        input_tensor.is_allocated(), "input tensor to rotary embedding need to be allocated in buffers on device!");
     TT_FATAL((input_tensor.layout() == Layout::TILE), "input tensor to rotary embedding must be tilized");
 
     TT_FATAL(cos.storage_type() == StorageType::DEVICE, "cos tensor to rotary embedding need to be on device!");
-    TT_FATAL(cos.buffer() != nullptr, "cos tensor to rotary embedding need to be allocated in buffers on device!");
+    TT_FATAL(cos.is_allocated(), "cos tensor to rotary embedding need to be allocated in buffers on device!");
     TT_FATAL(cos.device() == ref_device, "cos tensor to rotary embedding need to be on same device!");
     TT_FATAL((cos.layout() == Layout::TILE), "cos tensor to rotary embedding must be tilized");
 
     TT_FATAL(sin.storage_type() == StorageType::DEVICE, "sin tensor to rotary embedding need to be on device!");
-    TT_FATAL(sin.buffer() != nullptr, "sin tensor to rotary embedding need to be allocated in buffers on device!");
+    TT_FATAL(sin.is_allocated(), "sin tensor to rotary embedding need to be allocated in buffers on device!");
     TT_FATAL(sin.device() == ref_device, "sin tensor to rotary embedding need to be on same device!");
     TT_FATAL((sin.layout() == Layout::TILE), "sin tensor to rotary embedding must be tilized");
 
@@ -57,7 +58,7 @@ void RotaryEmbeddingLlamaDeviceOperation::validate_on_program_cache_miss(
         trans_mat.storage_type() == StorageType::DEVICE,
         "transformation matrix to rotary embedding need to be on device!");
     TT_FATAL(
-        trans_mat.buffer() != nullptr,
+        trans_mat.is_allocated(),
         "transformation matrix to rotary embedding need to be allocated in buffers on device!");
     TT_FATAL(trans_mat.device() == ref_device, "transformation matrix to rotary embedding need to be on same device!");
     TT_FATAL((trans_mat.layout() == Layout::TILE), "transformation matrix to rotary embedding must be tilized");
@@ -211,7 +212,7 @@ RotaryEmbeddingLlamaDeviceOperation::spec_return_value_t RotaryEmbeddingLlamaDev
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input_tensor;
     const auto& shape = input_tensor.logical_shape();
-    return {TensorSpec(
+    return {tt::tt_metal::TensorSpec(
         shape,
         tt::tt_metal::TensorLayout(
             input_tensor.dtype(),
@@ -229,13 +230,13 @@ RotaryEmbeddingLlamaDeviceOperation::tensor_return_value_t RotaryEmbeddingLlamaD
 
 namespace ttnn::prim {
 
-tt::tt_metal::Tensor rotary_embedding_llama(
-    const tt::tt_metal::Tensor& input_tensor,
-    const tt::tt_metal::Tensor& cos_cache,
-    const tt::tt_metal::Tensor& sin_cache,
-    const tt::tt_metal::Tensor& trans_mat,
+ttnn::Tensor rotary_embedding_llama(
+    const ttnn::Tensor& input_tensor,
+    const ttnn::Tensor& cos_cache,
+    const ttnn::Tensor& sin_cache,
+    const ttnn::Tensor& trans_mat,
     bool is_decode_mode,
-    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::experimental::prim::RotaryEmbeddingLlamaDeviceOperation;
 

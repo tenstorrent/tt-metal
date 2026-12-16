@@ -4,7 +4,7 @@
 
 #include "hc_sum_reduce_device_operation.hpp"
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
@@ -20,8 +20,7 @@ void HCSumReduceDeviceOperation::validate_on_program_cache_miss(
     // TODO: Uplift to support mixed precision
     TT_FATAL(
         input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to ssm_1d_sum_reduce need to be on device!");
-    TT_FATAL(
-        input_tensor_a.buffer() != nullptr, "Operands to ssm_1d_sum_reduce need to be allocated in buffers on device!");
+    TT_FATAL(input_tensor_a.is_allocated(), "Operands to ssm_1d_sum_reduce need to be allocated in buffers on device!");
 
     TT_FATAL(
         input_tensor_a.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
@@ -45,13 +44,14 @@ void HCSumReduceDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(((ashape[3] / TILE_WIDTH) % latent == 0), "Final dim/TILE_SIZE must be a multiple of latent size!");
 }
 
-TensorSpec HCSumReduceDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec HCSumReduceDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     constexpr uint32_t latent = 32;
     const auto& input_tensor_a = tensor_args.input;
     const auto& shape_a = input_tensor_a.padded_shape();
     Shape output_shape({shape_a[0], shape_a[1], shape_a[2], shape_a[3] / latent});
-    return TensorSpec(output_shape, TensorLayout(args.dtype, PageConfig(Layout::TILE), args.memory_config));
+    return tt::tt_metal::TensorSpec(
+        output_shape, TensorLayout(args.dtype, PageConfig(Layout::TILE), args.memory_config));
 }
 
 Tensor HCSumReduceDeviceOperation::create_output_tensors(

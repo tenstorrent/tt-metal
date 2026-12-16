@@ -6,28 +6,139 @@
 #include "ttnn/operations/functions.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"  // for roofline calculation
+#include "ttnn/operations/experimental/ccl/reduce_scatter_common/reduce_scatter_program_utils.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 using namespace tt::tt_metal;
 
 namespace ttnn::experimental::prim {
 
+namespace {
+
+// True when this call stages through the chunk-paged contiguous intermediate, which additionally needs
+// the penult intermediate as a third output tensor.
+//
+// compute_output_specs, create_output_tensors and compute_output_topologies must agree exactly on the
+// output count (the framework TT_FATALs if the topology count and the tensor count differ), and the
+// ring program factory keys off the same answer to decide whether it has a penult intermediate to wire up.
+// Routing all four through this one predicate is what keeps them from disagreeing.
+bool uses_contiguous_staging(
+    const ReduceScatterMinimalAsyncParams& operation_attributes, const ReduceScatterMinimalAsyncInputs& tensor_args) {
+    return ttnn::experimental::ccl::reduce_scatter_use_contiguous_interm(
+        tensor_args.input_tensor,
+        tensor_args.optional_intermediate_tensor,
+        operation_attributes.topology,
+        operation_attributes.dim,
+        operation_attributes.ring_size,
+        ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config));
+}
+
+template <typename ProgramFactory>
+using DescriptorAdapter = ttnn::device_operation::MeshDeviceOperationAdapter<
+    ReduceScatterMinimalAsyncDeviceOperation>::DescriptorMeshWorkloadAdapter<ProgramFactory>;
+
+// The cache-hit re-application of the caller-owned semaphores depends on the adapter reaching these hooks.
+static_assert(DescriptorAdapter<RingReduceScatterProgramFactory>::has_override_runtime_arguments());
+static_assert(DescriptorAdapter<LineReduceScatterProgramFactory>::has_override_runtime_arguments());
+
+}  // unnamed namespace
+
 ReduceScatterMinimalAsyncDeviceOperation::program_factory_t
 ReduceScatterMinimalAsyncDeviceOperation::select_program_factory(
     const operation_attributes_t& operation_attributes, const tensor_args_t& /*tensor_args*/) {
     if (operation_attributes.topology == ttnn::ccl::Topology::Ring) {
-        return RingReduceScatterMeshWorkloadFactory{};
+        return RingReduceScatterProgramFactory{};
     }
     TT_FATAL(operation_attributes.topology == ttnn::ccl::Topology::Linear, "Topology must be Ring or Linear");
-    return LineReduceScatterMeshWorkloadFactory{};
+    return LineReduceScatterProgramFactory{};
+}
+
+bool ReduceScatterMinimalAsyncDeviceOperation::line_runtime_rows(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    const auto& input_tensor = tensor_args.input_tensor;
+    const auto& shape = input_tensor.padded_shape();
+    if (shape.rank() < 2) {
+        return false;
+    }
+    const auto [normalized_dim, input_tensor_C, input_tensor_B] =
+        shape.rank() == 2 ? ttnn::experimental::ccl::reduce_scatter_map_2d_to_4d(operation_attributes.dim)
+                          : ttnn::experimental::ccl::reduce_scatter_map_nd_to_4d(shape, operation_attributes.dim);
+    const auto sharded = [](const auto& optional) { return optional.has_value() && optional->is_sharded(); };
+    const bool tiled_interleaved = input_tensor.layout() == tt::tt_metal::Layout::TILE && !input_tensor.is_sharded() &&
+                                   !operation_attributes.output_mem_config.is_sharded() &&
+                                   !sharded(operation_attributes.optional_intermediate_mem_config) &&
+                                   !sharded(tensor_args.optional_intermediate_tensor) &&
+                                   !sharded(tensor_args.optional_output_tensor);
+    return ttnn::experimental::ccl::reduce_scatter_line_runtime_rows(
+        operation_attributes.topology,
+        normalized_dim,
+        input_tensor_B,
+        input_tensor_C,
+        tiled_interleaved,
+        operation_attributes.chunks_per_sync,
+        operation_attributes.num_workers_per_link);
+}
+
+ttsl::hash::hash_t ReduceScatterMinimalAsyncDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    if (!line_runtime_rows(operation_attributes, tensor_args)) {
+        return ttsl::hash::hash_objects_with_default_seed(operation_attributes, tensor_args);
+    }
+    using ttnn::operations::common::hash_spec_without_rows;
+    return ttsl::hash::hash_objects_with_default_seed(
+        operation_attributes.attribute_values(),
+        /*row_free=*/true,
+        hash_spec_without_rows(tensor_args.input_tensor),
+        hash_spec_without_rows(tensor_args.optional_intermediate_tensor),
+        hash_spec_without_rows(tensor_args.optional_output_tensor),
+        tensor_args.optional_penult_intermediate_tensor.has_value());
 }
 
 void ReduceScatterMinimalAsyncDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     // Lightweight validation for cache hits
     const auto& input_tensor = tensor_args.input_tensor;
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
-    TT_FATAL(input_tensor.buffer() != nullptr, "Input tensor must have a buffer");
+    TT_FATAL(input_tensor.is_allocated(), "Input tensor must have a buffer");
+
+    if (tensor_args.optional_intermediate_tensor.has_value()) {
+        TT_FATAL(
+            tensor_args.optional_intermediate_tensor->device() == input_tensor.device(),
+            "Persistent intermediate tensor must be allocated on the same mesh device as the input tensor");
+    }
+    if (tensor_args.optional_penult_intermediate_tensor.has_value()) {
+        TT_FATAL(
+            tensor_args.optional_penult_intermediate_tensor->device() == input_tensor.device(),
+            "Persistent penult intermediate tensor must be allocated on the same mesh device as the input tensor");
+    }
+    if (line_runtime_rows(operation_attributes, tensor_args)) {
+        const auto& shape = input_tensor.padded_shape();
+        TT_FATAL(
+            shape[-2] % tt::constants::TILE_HEIGHT == 0,
+            "reduce_scatter_minimal_async: input height {} must be a multiple of the tile height",
+            shape[-2]);
+        const auto input_pages = input_tensor.mesh_buffer().num_pages();
+        if (tensor_args.optional_intermediate_tensor.has_value()) {
+            TT_FATAL(
+                tensor_args.optional_intermediate_tensor->mesh_buffer().num_pages() >= 2 * input_pages,
+                "reduce_scatter_minimal_async: the intermediate ({} pages) must hold two copies of the input ({} "
+                "pages)",
+                tensor_args.optional_intermediate_tensor->mesh_buffer().num_pages(),
+                input_pages);
+        }
+        if (tensor_args.optional_output_tensor.has_value()) {
+            const auto& output_shape = tensor_args.optional_output_tensor->padded_shape();
+            TT_FATAL(
+                output_shape[-2] == shape[-2] && output_shape[-1] * operation_attributes.ring_size == shape[-1],
+                "reduce_scatter_minimal_async: output {} cannot take the dim-3 scatter of input {} over {} devices",
+                output_shape,
+                shape,
+                operation_attributes.ring_size);
+        }
+    }
 }
 
 void ReduceScatterMinimalAsyncDeviceOperation::validate_on_program_cache_miss(
@@ -44,12 +155,86 @@ void ReduceScatterMinimalAsyncDeviceOperation::validate_on_program_cache_miss(
         operation_attributes.output_mem_config,
         tensor_args.optional_output_tensor);
 
-    // Validate intermediate tensor if provided
+    // Validate intermediate tensor if provided.
+    //
+    // The ring path (scatter dim != 0) supports two intermediate layouts, and a caller-provided
+    // buffer selects between them by matching one of the two specs:
+    //   - the chunk-paged contiguous staging buffer (UINT8 row-major interleaved DRAM), or
+    //   - an input-shaped tiled intermediate.
+    // Anything matching neither is rejected here, so reduce_scatter_use_contiguous_interm can treat
+    // "does it match the staging spec" as a decision downstream.
+    const bool fp32_dest_acc_en = ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config);
+    const auto stage_spec = ttnn::experimental::ccl::reduce_scatter_ring_interm_staging_spec(
+        input_tensor,
+        operation_attributes.topology,
+        operation_attributes.dim,
+        operation_attributes.ring_size,
+        fp32_dest_acc_en);
+    const bool use_contiguous = uses_contiguous_staging(operation_attributes, tensor_args);
+
     if (tensor_args.optional_intermediate_tensor.has_value()) {
-        ttnn::experimental::ccl::validate_intermediate_tensor(
+        const auto& interm = tensor_args.optional_intermediate_tensor.value();
+        TT_FATAL(interm.storage_type() == StorageType::DEVICE, "Persistent intermediate tensor must be on device");
+        TT_FATAL(
+            interm.device() == input_tensor.device(),
+            "Persistent intermediate tensor must be allocated on the same mesh device as the input tensor");
+        if (!use_contiguous) {
+            if (stage_spec.has_value()) {
+                // The contiguous layout was available and this buffer is not it, so the caller must
+                // be asking for the tiled path. Report both options if it is neither.
+                TT_FATAL(
+                    interm.padded_shape() == input_tensor.padded_shape() && interm.layout() == input_tensor.layout() &&
+                        interm.dtype() == input_tensor.dtype(),
+                    "Persistent intermediate matches neither reduce-scatter intermediate layout. Expected either "
+                    "the contiguous chunk-paged staging buffer (shape {}, UINT8, row-major, interleaved DRAM; "
+                    "allocate it with reduce_scatter_minimal_async_create_intermediate_buffer) or an input-shaped "
+                    "tiled intermediate (padded shape {}, dtype {}, layout {}). Got padded shape {}, dtype {}, "
+                    "layout {}.",
+                    stage_spec->logical_shape(),
+                    input_tensor.padded_shape(),
+                    input_tensor.dtype(),
+                    input_tensor.layout(),
+                    interm.padded_shape(),
+                    interm.dtype(),
+                    interm.layout());
+            }
+            ttnn::experimental::ccl::validate_intermediate_tensor(
+                input_tensor, interm, operation_attributes.optional_intermediate_mem_config);
+        }
+    }
+
+    // Validate penult intermediate if provided. It only exists on the contiguous path, so it is invalid
+    // both where that path does not apply and where a tiled intermediate opted out of it.
+    if (tensor_args.optional_penult_intermediate_tensor.has_value()) {
+        const auto& penult_interm = tensor_args.optional_penult_intermediate_tensor.value();
+        TT_FATAL(
+            use_contiguous,
+            "A persistent penult intermediate was provided but this call does not use the contiguous "
+            "reduce-scatter "
+            "staging layout ({}); the penult intermediate is not applicable.",
+            stage_spec.has_value() ? "the provided persistent intermediate selects the tiled layout"
+                                   : "requires Ring topology and scatter dim != 0");
+        auto penult_intermediate_spec = ttnn::experimental::ccl::reduce_scatter_ring_penult_intermediate_staging_spec(
             input_tensor,
-            tensor_args.optional_intermediate_tensor.value(),
-            operation_attributes.optional_intermediate_mem_config);
+            operation_attributes.topology,
+            operation_attributes.dim,
+            operation_attributes.ring_size,
+            fp32_dest_acc_en);
+        TT_FATAL(
+            penult_intermediate_spec.has_value(),
+            "penult intermediate staging spec must apply whenever the contiguous path is used");
+        TT_FATAL(
+            penult_interm.storage_type() == StorageType::DEVICE, "Persistent penult intermediate must be on device");
+        TT_FATAL(
+            penult_interm.device() == input_tensor.device(),
+            "Persistent penult intermediate tensor must be allocated on the same mesh device as the input tensor");
+        TT_FATAL(
+            ttnn::experimental::ccl::reduce_scatter_tensor_matches_spec(penult_interm, *penult_intermediate_spec),
+            "Persistent penult intermediate does not match the contiguous reduce-scatter penult intermediate "
+            "staging layout "
+            "(expected shape {}, UINT8 row-major interleaved DRAM). Allocate it with "
+            "reduce_scatter_minimal_async_create_intermediate_buffer.",
+            penult_intermediate_spec->logical_shape());
     }
 
     // Validate semaphore count
@@ -61,9 +246,47 @@ void ReduceScatterMinimalAsyncDeviceOperation::validate_on_program_cache_miss(
         operation_attributes.semaphore.size());
 }
 
-std::vector<ttnn::TensorSpec> ReduceScatterMinimalAsyncDeviceOperation::compute_output_specs(
+std::vector<tt::tt_metal::TensorSpec> ReduceScatterMinimalAsyncDeviceOperation::compute_output_specs(
     const ReduceScatterMinimalAsyncParams& operation_attributes, const ReduceScatterMinimalAsyncInputs& tensor_args) {
     const auto& input_tensor = tensor_args.input_tensor;
+
+    auto output_shape = input_tensor.logical_shape();
+    output_shape[operation_attributes.dim] /= operation_attributes.ring_size;
+    TensorSpec output_spec(
+        output_shape,
+        TensorLayout(
+            input_tensor.dtype(), input_tensor.tensor_spec().page_config(), operation_attributes.output_mem_config));
+
+    // Contiguous ring fast path: the intermediate is a chunk-paged, row-major, interleaved-DRAM staging
+    // buffer (page = one chunk = tile_granularity tiles). This lets the writer send whole chunks with a
+    // single contiguous fused-unicast per packet instead of scatter-writes. The same spec is used to
+    // allocate caller-provided persistent buffers (reduce_scatter_ring_interm_staging_spec). A
+    // caller-provided input-shaped intermediate opts back into the tiled layout below.
+    //
+    // This path carries a third output: the smaller penult intermediate the 2nd-last ring
+    // iteration writes into.
+    const bool fp32_dest_acc_en = ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config);
+    if (uses_contiguous_staging(operation_attributes, tensor_args)) {
+        auto penult_intermediate_spec = ttnn::experimental::ccl::reduce_scatter_ring_penult_intermediate_staging_spec(
+            input_tensor,
+            operation_attributes.topology,
+            operation_attributes.dim,
+            operation_attributes.ring_size,
+            fp32_dest_acc_en);
+        TT_FATAL(
+            penult_intermediate_spec.has_value(),
+            "penult intermediate staging spec must apply whenever the contiguous path is used");
+        return {
+            *ttnn::experimental::ccl::reduce_scatter_ring_interm_staging_spec(
+                input_tensor,
+                operation_attributes.topology,
+                operation_attributes.dim,
+                operation_attributes.ring_size,
+                fp32_dest_acc_en),
+            output_spec,
+            *penult_intermediate_spec};
+    }
+
     auto inter_shape = input_tensor.padded_shape();
 
     MemoryConfig adjusted_intermediate_mem_config,
@@ -89,20 +312,12 @@ std::vector<ttnn::TensorSpec> ReduceScatterMinimalAsyncDeviceOperation::compute_
         adjusted_intermediate_mem_config = intermediate_mem_config;
     }
 
-    auto output_shape = input_tensor.logical_shape();
-    output_shape[operation_attributes.dim] /= operation_attributes.ring_size;
-
     return {
-        TensorSpec(
+        tt::tt_metal::TensorSpec(
             inter_shape,
             TensorLayout(
                 input_tensor.dtype(), input_tensor.tensor_spec().page_config(), adjusted_intermediate_mem_config)),
-        TensorSpec(
-            output_shape,
-            TensorLayout(
-                input_tensor.dtype(),
-                input_tensor.tensor_spec().page_config(),
-                operation_attributes.output_mem_config)),
+        output_spec,
     };
 }
 
@@ -119,54 +334,40 @@ std::vector<Tensor> ReduceScatterMinimalAsyncDeviceOperation::create_output_tens
                                      ? tensor_args.optional_output_tensor.value()
                                      : create_device_tensor(tensor_specs[1], input_tensor.device());
 
+    // Contiguous staging layout only (see compute_output_specs): the third spec is the penult
+    // intermediate. Like the main intermediate, a caller-provided persistent buffer takes priority — it
+    // was matched against this same spec in validate_on_program_cache_miss.
+    if (tensor_specs.size() > 2) {
+        ttnn::Tensor penult_intermediate_buffer = tensor_args.optional_penult_intermediate_tensor.has_value()
+                                                      ? tensor_args.optional_penult_intermediate_tensor.value()
+                                                      : create_device_tensor(tensor_specs[2], input_tensor.device());
+        return {intermediate_buffer, output_buffer, penult_intermediate_buffer};
+    }
+
     return {intermediate_buffer, output_buffer};
 }
 
 std::vector<tt::tt_metal::TensorTopology> ReduceScatterMinimalAsyncDeviceOperation::compute_output_topologies(
     const ReduceScatterMinimalAsyncParams& operation_attributes, const ReduceScatterMinimalAsyncInputs& tensor_args) {
-    // TODO(#48421): Enforce input invariants with TT_FATAL instead of sanitising malformed topologies.
-    // Output is sharded along `dim` across `cluster_axis`; intermediate keeps the input topology.
+    // Output is sharded along `dim` across `cluster_axis`; the intermediate keeps the input topology. The helper
+    // expands a collapsed 1-D label to one placement per mesh axis first, writes the normalised `dim`, and when
+    // another axis already shards `dim` returns the collapsed row-major label (that is the true layout; replicating
+    // the other axis, as this op used to, claimed identical rows and lost data on serialisation) or refuses a
+    // layout no label can express. `operation_attributes.dim` is already normalised by the host wrapper. No honest
+    // label (nullopt, already reported): the output keeps the input's label too. Returning {} would instead hand the
+    // framework the union over every tensor argument, the optional intermediate / output tensors' labels included.
     const auto& input_topology = tensor_args.input_tensor.tensor_topology();
-    auto output_placements = input_topology.placements();
+    auto output_topology =
+        ttnn::operations::ccl::common::reduce_scatter_output_topology(
+            tensor_args.input_tensor, operation_attributes.cluster_axis, static_cast<int32_t>(operation_attributes.dim))
+            .value_or(input_topology);
 
-    // Normalize `dim` so Shard placements are stored consistently (avoids [Shard(-1), Shard(3)]).
-    const int rank = static_cast<int>(tensor_args.input_tensor.logical_shape().rank());
-    const int dim = ((static_cast<int>(operation_attributes.dim) % rank) + rank) % rank;
-    const auto shard_placement = tt::tt_metal::distributed::MeshMapperConfig::Shard{dim};
-
-    // Replicate any other mesh axis still sharding the same tensor dim — concat_ndim requires unique dims.
-    auto clear_same_dim = [&](auto& placement) {
-        if (auto* shard = std::get_if<tt::tt_metal::distributed::MeshMapperConfig::Shard>(&placement)) {
-            if (((shard->dim % rank) + rank) % rank == dim) {
-                placement = tt::tt_metal::distributed::MeshMapperConfig::Replicate{};
-            }
-        }
-    };
-
-    if (operation_attributes.cluster_axis.has_value()) {
-        const auto axis = operation_attributes.cluster_axis.value();
-        if (axis < output_placements.size()) {
-            for (size_t i = 0; i < output_placements.size(); ++i) {
-                if (i != axis) {
-                    clear_same_dim(output_placements[i]);
-                }
-            }
-            output_placements[axis] = shard_placement;
-        }
-    } else {
-        // Whole-mesh reduce_scatter: shard only real (>1) axes on `dim`; replicate size-1 axes to keep dims unique.
-        const auto& mesh_shape = input_topology.distribution_shape();
-        for (size_t i = 0; i < output_placements.size(); ++i) {
-            if (i < mesh_shape.dims() && mesh_shape[static_cast<int>(i)] > 1) {
-                output_placements[i] = shard_placement;
-            } else {
-                output_placements[i] = tt::tt_metal::distributed::MeshMapperConfig::Replicate{};
-            }
-        }
+    // The count must match create_output_tensors exactly, so the contiguous staging path contributes a
+    // third entry for the penult intermediate. It is device-local scratch with no distribution semantics of
+    // its own, so it keeps the input topology — same as the intermediate at index 0.
+    if (uses_contiguous_staging(operation_attributes, tensor_args)) {
+        return {input_topology, std::move(output_topology), input_topology};
     }
-
-    auto output_topology = tt::tt_metal::TensorTopology(
-        input_topology.distribution_shape(), std::move(output_placements), input_topology.mesh_coords());
 
     return {input_topology, std::move(output_topology)};
 }
@@ -208,9 +409,11 @@ ReduceScatterMinimalAsyncDeviceOperation::create_op_performance_model(
     // --- Architecture and clock ---
     tt::ARCH arch = tt::ARCH::WORMHOLE_B0;
     int clock_rate_mhz = 1000;
+    auto fabric_config = tt::tt_fabric::FabricConfig::DISABLED;
     if (input_tensor.storage_type() == StorageType::DEVICE) {
         arch = input_tensor.device()->arch();
         clock_rate_mhz = input_tensor.device()->get_clock_rate_mhz();
+        fabric_config = tt::tt_fabric::GetFabricConfig(*input_tensor.device());
     }
 
     // --- Data sizes ---
@@ -250,7 +453,7 @@ ReduceScatterMinimalAsyncDeviceOperation::create_op_performance_model(
     }
     // Fabric bandwidth and its pipeline-fill latency are two independent floors — both compete in the final max().
     const auto [fabric_bw_cycles, fabric_fill_cycles] = ttnn::ccl::estimate_fabric_transfer_cycles(
-        arch, tt::tt_fabric::GetFabricConfig(), clock_rate_mhz, bottleneck_bytes, num_links, num_hops);
+        arch, fabric_config, clock_rate_mhz, bottleneck_bytes, num_links, num_hops);
 
     // =========================================================================
     // 2. LOCAL DATA MOVEMENT — first-principles minimum (algorithm-agnostic)
@@ -266,10 +469,10 @@ ReduceScatterMinimalAsyncDeviceOperation::create_op_performance_model(
     // take max(read_bw, write_bw) rather than summing them.
     // =========================================================================
     const auto& output_tensor = output_tensors[1];  // [0] is intermediate, [1] is output
-    const bool input_is_dram = input_tensor.buffer()->buffer_type() == BufferType::DRAM;
-    const bool output_is_dram = output_tensor.buffer()->buffer_type() == BufferType::DRAM;
-    const uint32_t read_page_size = input_tensor.buffer()->page_size();
-    const uint32_t write_page_size = output_tensor.buffer()->page_size();
+    const bool input_is_dram = input_tensor.memory_config().buffer_type() == BufferType::DRAM;
+    const bool output_is_dram = output_tensor.memory_config().buffer_type() == BufferType::DRAM;
+    const uint32_t read_page_size = input_tensor.mesh_buffer().page_size();
+    const uint32_t write_page_size = output_tensor.mesh_buffer().page_size();
     const uint32_t device_rows = input_tensor.device()->compute_with_storage_grid_size().x;
     const uint32_t device_cols = input_tensor.device()->compute_with_storage_grid_size().y;
     const uint32_t num_cores = device_rows * device_cols;
@@ -344,6 +547,7 @@ std::vector<Tensor> reduce_scatter_minimal_async(
     const ttnn::Tensor& input_tensor,
     const std::optional<ttnn::Tensor>& optional_intermediate_tensor,
     const std::optional<ttnn::Tensor>& optional_output_tensor,
+    const std::optional<ttnn::Tensor>& optional_penult_intermediate_tensor,
     uint32_t dim,
     uint32_t num_links,
     uint32_t ring_size,
@@ -377,8 +581,11 @@ std::vector<Tensor> reduce_scatter_minimal_async(
         chunks_per_sync,
         num_workers_per_link,
         num_buffers_per_channel,
-        compute_kernel_config};
-    auto tensor_args = OperationType::tensor_args_t{input_tensor, optional_intermediate_tensor, optional_output_tensor};
+        compute_kernel_config,
+        input_tensor.device()->shape(),
+        input_tensor.device()->get_view().get_fabric_node_ids()};
+    auto tensor_args = OperationType::tensor_args_t{
+        input_tensor, optional_intermediate_tensor, optional_output_tensor, optional_penult_intermediate_tensor};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

@@ -4,34 +4,34 @@
 
 #pragma once
 
-#include <circular_buffer.hpp>
-#include <device.hpp>
-#include <tt-metalium/program.hpp>
-#include <stdint.h>
-#include <vector_aligned.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <cstdint>
+#include "impl/dispatch/vector_aligned.hpp"
 #include <tt_stl/span.hpp>
-#include <array>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "core_coord.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "dispatch/dispatch_settings.hpp"
-#include "kernel_types.hpp"
+#include "tt-metalium/workload/legacy/kernel_types.hpp"
 #include "program_impl.hpp"
-#include "sub_device_types.hpp"
+#include "tt-metalium/mesh/sub_device_types.hpp"
 #include "dispatch/worker_config_buffer.hpp"
 #include "trace/trace_node.hpp"
 
-#include <umd/device/types/core_coordinates.hpp>
-
 namespace tt::tt_metal {
+class CommandSink;
 class Device;
 class IDevice;
+class LaunchMessageRingBufferState;
+class MetalContext;
 class Program;
 class Semaphore;
-class SystemMemoryManager;
+class HostCq;
 enum class ProgramBinaryStatus : uint8_t;
 struct KernelGroup;
 struct ProgramCommandSequence;
@@ -66,18 +66,21 @@ struct ExpectedNumWorkerUpdates {
 };
 
 uint32_t configure_rta_offsets_for_kernel_groups(
+    const MetalContext& metal_ctx,
     uint32_t programmable_core_type_index,
     std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>& kernels,
     std::vector<std::shared_ptr<KernelGroup>>& kernel_groups,
     uint32_t base_offset);
 
 uint32_t configure_crta_offsets_for_kernel_groups(
+    const MetalContext& metal_ctx,
     uint32_t programmable_core_type_index,
     std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>& kernels,
     std::vector<std::shared_ptr<KernelGroup>>& kernel_groups,
     uint32_t crta_base_offset);
 
 uint32_t finalize_rt_args(
+    const MetalContext& metal_ctx,
     std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>& kernels,
     std::vector<std::shared_ptr<KernelGroup>>& kernel_groups,
     uint32_t base_offset,
@@ -85,6 +88,7 @@ uint32_t finalize_rt_args(
     uint32_t& rta_offset);
 
 uint32_t finalize_sems(
+    const MetalContext& metal_ctx,
     uint32_t programmable_core_type_index,
     uint32_t sem_base_offset,
     const std::vector<Semaphore>& semaphores,
@@ -92,6 +96,7 @@ uint32_t finalize_sems(
     uint32_t& semaphore_size);
 
 uint32_t finalize_cbs(
+    const MetalContext& metal_ctx,
     uint32_t programmable_core_type_index,
     std::vector<std::shared_ptr<KernelGroup>>& kernel_groups,
     uint32_t base_offset,
@@ -99,12 +104,64 @@ uint32_t finalize_cbs(
     uint32_t& cb_size,
     uint32_t& local_cb_size);
 
-// On WH/BH, DFBs are initialised via setup_local_cb_read_write_interfaces and require
-// local_cb_mask to be a proper slot bitmask (one bit per DFB id).  Call this after
-// finalize_dfbs so the mask is set correctly for every kernel group.
+// Write each kernel group's DFBs into its launch message's local_cb_mask. On WH/BH, DFBs are initialised via
+// setup_local_cb_read_write_interfaces and need a slot bitmask (one bit per DFB device slot); on Quasar the firmware
+// reads the DFB count. Call this after finalize_cbs and finalize_dfbs: finalize_cbs sizes the CB config region from
+// local_cb_mask, which must not count DFBs.
 void finalize_dfb_masks(
+    const MetalContext& metal_ctx,
     std::vector<std::shared_ptr<KernelGroup>>& kernel_groups,
     const std::vector<std::shared_ptr<tt::tt_metal::experimental::dfb::detail::DataflowBufferImpl>>& dataflow_buffers);
+
+// Size the CrossNodeDFB dense kernel-config index from the workload-wide max slot count.
+// Each fixed entry is [absolute_config_buffer_addr, entry_size, relay_dfb_id].
+uint32_t finalize_cross_node_dfbs(
+    const MetalContext& metal_ctx,
+    uint32_t programmable_core_type_index,
+    ttsl::Span<detail::ProgramImpl*> programs,
+    uint32_t base_offset);
+
+uint32_t finalize_prefetcher_pipes(
+    const MetalContext& metal_ctx,
+    uint32_t programmable_core_type_index,
+    ttsl::Span<detail::ProgramImpl*> programs,
+    uint32_t base_offset);
+
+// Cores of a kernel group that share the same CrossNodeDFB kernel-config payload.
+// Each rectangle in `cores` can be covered by a single multicast.
+struct CrossNodeDFBCoreGroup {
+    // word[0]=num_slots, then num_slots x [config_page_addr, entry_size, relay_dfb_id].
+    std::vector<uint32_t> payload;
+    // Any core of the group; used to recover the participant records behind the payload.
+    CoreCoord representative_core;
+    CoreRangeSet cores;
+};
+
+struct PrefetcherPipeCoreGroup {
+    std::vector<uint32_t> payload;
+    CoreCoord representative_core;
+    CoreRangeSet cores;
+};
+
+// A kernel-group range is not necessarily homogeneous: non-participant cores can sit next to
+// participants, and relay_dfb_id differs between sender and receiver cores. Multicasting one
+// core's payload to the whole range would skip participants or overwrite others with the wrong
+// slot/relay config, so group by identical payload first. Non-participant cores are omitted.
+// Host participant records are sparse; num_program_slots sizes the dense device payload.
+std::vector<CrossNodeDFBCoreGroup> partition_cores_by_cross_node_dfb_payload(
+    const CoreRangeSet& kernel_group_cores,
+    const std::unordered_map<CoreCoord, std::vector<detail::ProgramImpl::CrossNodeDFBParticipant>>&
+        per_core_cross_node_dfbs,
+    uint8_t num_program_slots);
+
+// Dense per-core PrefetcherPipe slot payload. The relay word of each slot also carries the bound
+// pipe's credit lane count, which the participant record copied from the pipe at bind.
+std::vector<uint32_t> build_prefetcher_pipe_config_payload(
+    const detail::ProgramImpl& program,
+    const std::vector<detail::ProgramImpl::PrefetcherPipeParticipant>& sparse_participants);
+
+std::vector<PrefetcherPipeCoreGroup> partition_cores_by_prefetcher_pipe_payload(
+    const detail::ProgramImpl& program, const CoreRangeSet& kernel_group_cores);
 
 uint32_t finalize_kernel_bins(
     IDevice* device,
@@ -128,32 +185,28 @@ void reserve_space_in_kernel_config_buffer(
     ProgramBinaryStatus program_binary_status,
     uint32_t num_program_workers,
     uint32_t expected_num_workers_completed,
+    // Non-zero: stall before config writes until this many workers complete. Used to
+    // order re-launches of the same CrossNode program.
+    uint32_t program_ordering_sync_count,
     ProgramDispatchMetadata& dispatch_md);
+
+// Refresh cached CB payloads without reserving or submitting queue commands.
+void update_circular_buffer_configs(ProgramCommandSequence& cached_program_command_sequence);
 
 void update_program_dispatch_commands(
     detail::ProgramImpl& program,
     ProgramCommandSequence& cached_program_command_sequence,
     uint32_t multicast_cores_launch_message_wptr,
-    uint32_t unicast_cores_launch_message_wptr,
     uint32_t expected_num_workers_completed,
-    CoreCoord dispatch_core,
-    CoreType dispatch_core_type,
-    SubDeviceId sub_device_id,
     const ProgramDispatchMetadata& dispatch_md,
-    ProgramBinaryStatus program_binary_status,
-    std::pair<bool, int> unicast_go_signal_update = {false, -1});
+    ProgramBinaryStatus program_binary_status);
 
 void update_traced_program_dispatch_commands(
     const TraceNode& node,
     ProgramCommandSequence& cached_program_command_sequence,
     uint32_t multicast_cores_launch_message_wptr,
-    uint32_t unicast_cores_launch_message_wptr,
     uint32_t expected_num_workers_completed,
-    CoreCoord dispatch_core,
-    CoreType dispatch_core_type,
-    SubDeviceId sub_device_id,
-    ProgramBinaryStatus program_binary_status,
-    std::pair<bool, int> unicast_go_signal_update = {false, -1});
+    ProgramBinaryStatus program_binary_status);
 
 TraceNode create_trace_node(
     detail::ProgramImpl& program,
@@ -161,14 +214,62 @@ TraceNode create_trace_node(
     uint32_t num_workers,
     bool use_prefetcher_cache);
 
+// Serialize the same command fragments as write_program_command_sequence for reuse across devices.
+void pack_program_command_sequence(
+    const ProgramCommandSequence& program_command_sequence,
+    bool stall_first,
+    bool stall_before_program,
+    bool send_binary,
+    vector_aligned<uint32_t>& packed);
+
+// One command chunk as packed by pack_program_command_sequence: its bytes in the cached sequence and where they
+// start in the packed buffer.
+struct PackedCommandChunk {
+    const uint8_t* data;
+    uint32_t size_bytes;
+    uint32_t packed_offset;
+};
+
+// As above, also recording every packed chunk (to map a location in the cached sequence to its packed offset).
+void pack_program_command_sequence(
+    const ProgramCommandSequence& program_command_sequence,
+    bool stall_first,
+    bool stall_before_program,
+    bool send_binary,
+    vector_aligned<uint32_t>& packed,
+    std::vector<PackedCommandChunk>& chunks);
+
+// Byte offset in the packed buffer of `location` (inside one of the sequence's command buffers); fails if no packed
+// chunk holds it.
+uint32_t packed_offset_of(const std::vector<PackedCommandChunk>& chunks, const void* location, uint32_t size_bytes);
+
+// Visits the command chunks in their canonical device-execution order.
+void for_each_program_command_sequence_chunk(
+    const ProgramCommandSequence& sequence,
+    bool stall_first,
+    bool stall_before_program,
+    bool send_binary,
+    const std::function<void(const void*, uint32_t)>& process_chunk);
+
 void write_program_command_sequence(
     const ProgramCommandSequence& program_command_sequence,
-    SystemMemoryManager& manager,
-    uint32_t command_queue_id,
-    CoreType dispatch_core_type,
+    CommandSink& sink,
     bool stall_first,
     bool stall_before_program,
     bool send_binary = true);
+
+// As write_program_command_sequence, with per-device runtime args: each patch's words are written in place of the
+// sequence's words at patch.location (chunks holding a patch are copied and patched; the sequence is not written).
+// If `patch_write_offsets` is set, it receives, per patch, the issue-queue write pointer its first word was written
+// at (for a TraceCaptureBuffer: the byte offset in the recorded stream).
+void write_program_command_sequence(
+    const ProgramCommandSequence& program_command_sequence,
+    CommandSink& sink,
+    bool stall_first,
+    bool stall_before_program,
+    bool send_binary,
+    ttsl::Span<const RtaPatch> patches,
+    std::vector<uint32_t>* patch_write_offsets);
 
 KernelHandle get_device_local_kernel_handle(KernelHandle kernel_handle);
 
@@ -181,20 +282,14 @@ void reset_config_buf_mgrs_and_expected_workers(
 
 void reset_worker_dispatch_state_on_device(
     distributed::MeshDevice* mesh_device,
-    SystemMemoryManager& manager,
-    uint8_t cq_id,
-    CoreCoord dispatch_core,
+    HostCq& cq,
     const DispatchArray<uint32_t>& expected_num_workers_completed,
-    bool reset_launch_msg_state);
+    const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
+    bool reset_launch_msg_state,
+    ttsl::Span<const vector_aligned<uint32_t>> setup_commands);
 
 void set_num_worker_sems_on_dispatch(
-    SystemMemoryManager& manager,
-    uint8_t cq_id,
-    uint32_t num_worker_sems,
-    ttsl::Span<const uint32_t> workers_per_sub_device);
-
-void set_go_signal_noc_data_on_dispatch(
-    const vector_aligned<uint32_t>& go_signal_noc_data, SystemMemoryManager& manager, uint8_t cq_id);
+    HostCq& cq, uint32_t num_worker_sems, ttsl::Span<const uint32_t> workers_per_sub_device);
 
 // Wait for number of workers to complete and then reset the counter on the device
 void reset_expected_num_workers_completed_on_device(
@@ -207,11 +302,12 @@ void reset_expected_num_workers_completed_on_device(
 ExpectedNumWorkerUpdates get_expected_num_workers_completed_updates(
     uint32_t num_workers, uint32_t num_additional_workers);
 
-void set_core_go_message_mapping_on_device(
+// Immutable setup batches, each bounded by the device's maximum fetch size.
+std::vector<vector_aligned<uint32_t>> build_sub_device_setup_commands(
     Device* device,
+    ttsl::Span<const uint32_t> workers_per_sub_device,
     const std::vector<std::pair<CoreRangeSet, uint32_t>>& core_go_message_mapping,
-    SystemMemoryManager& manager,
-    uint8_t cq_id);
+    bool reset_launch_msg_state);
 
 // ProgramImpl version - does not support CQs
 uint32_t program_base_addr_on_core(detail::ProgramImpl& program, IDevice* device, HalProgrammableCoreType core_type);

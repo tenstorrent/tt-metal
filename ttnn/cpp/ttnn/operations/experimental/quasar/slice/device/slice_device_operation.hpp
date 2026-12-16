@@ -24,6 +24,10 @@ uint32_t get_rm_start_offset(const Tensor& tensor, const ttnn::Shape& slice_star
 uint32_t get_tiled_start_offset(const Tensor& input_tensor, const ttnn::Shape& slice_start, bool round_up = false);
 uint32_t get_tiled_start_offset(const ttnn::Shape& input_shape, const ttnn::Shape& slice_start, bool round_up = false);
 
+// Rejects a CONTIGUOUS_1D ND output spec whose shard count is not a multiple of its core count. Shared by the
+// device op and slice()'s composite fallback, which converts into the requested config without running the op.
+void validate_contiguous_nd_output_spec(const tt::tt_metal::TensorSpec& output_spec);
+
 }  // namespace ttnn::operations::experimental::quasar
 
 namespace ttnn::prim::qsr {
@@ -31,7 +35,7 @@ namespace ttnn::prim::qsr {
 struct SliceDeviceOperation {
     using operation_attributes_t = SliceParams;
     using tensor_args_t = SliceInputs;
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
     using program_factory_t = std::variant<
         SliceRmProgramFactory,
@@ -41,6 +45,9 @@ struct SliceDeviceOperation {
         SliceTileTensorArgsProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
+
+    // Port of tt-metal e517beb3f41 (#47602): custom hash to avoid false program-cache hits on colliding shapes.
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
 

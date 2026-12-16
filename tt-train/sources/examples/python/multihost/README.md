@@ -1,6 +1,6 @@
-# Multihost Training Examples
+# Multihost Examples
 
-This directory contains examples for running distributed training across multiple hosts using Tenstorrent hardware.
+This directory contains examples for running across multiple hosts using Tenstorrent hardware.
 
 ## Directory Structure
 
@@ -11,23 +11,12 @@ multihost/
 │   │   └── 2loudboxes/
 │   ├── example.py
 │   └── runner.sh
-├── hierarchical_parallel/
-│   ├── configurations/
-│   │   └── 5loudboxes/
-│   ├── trainer.py
-│   ├── training.py
-│   └── runner.sh
-└── pipeline_parallel_training/
-    ├── configurations/
-    │   └── 5loudboxes/
-    ├── trainer.py
-    ├── training.py
-    └── runner.sh
+└── all_machines_copy.sh        # copies the build to every host (the fabric_minimal_example runner calls it)
 ```
 
 ## Configurations Folder Structure
 
-Each example contains a `configurations/` folder that holds hardware-specific setup files. Configurations are organized by hardware setup name (e.g., `2loudboxes`, `5loudboxes`), where the name typically indicates the number of host machines or "loudboxes" in the cluster.
+Each example contains a `configurations/` folder that holds hardware-specific setup files. Configurations are organized by hardware setup name (e.g., `2loudboxes`), where the name typically indicates the number of host machines or "loudboxes" in the cluster.
 
 ### Configuration Directory Layout
 
@@ -59,21 +48,12 @@ metal-wh-01 slots=1
 metal-wh-04 slots=1
 ```
 
-**Example (`5loudboxes/hosts.txt`):**
-```
-metal-wh-01 slots=1
-metal-wh-03 slots=1
-metal-wh-04 slots=1
-metal-wh-05 slots=1
-metal-wh-06 slots=1
-```
-
 This file is used by MPI (via `mpirun --hostfile`) to distribute processes across the cluster.
 
 #### 2. `mgd.textproto` (Mesh Graph Descriptor)
 Defines the hardware topology and connectivity of the distributed system using the textproto format. The YAML format (MGD 1.0) has been deprecated.
 
-**Note:** If you have an existing `mgd.yaml` file, you need to convert it to `mgd.textproto` format. See the conversion guide in [`tt_metal/fabric/MGD_README.md`](../../../../tt_metal/fabric/MGD_README.md) (section: Converting from MGD 1.0 to MGD).
+**Note:** If you have an existing `mgd.yaml` file, you need to convert it to `mgd.textproto` format. See the conversion guide in [`tt_metal/fabric/MGD_README.md`](../../../../../tt_metal/fabric/MGD_README.md) (section: Converting from MGD 1.0 to MGD).
 
 **Key Sections:**
 
@@ -87,7 +67,7 @@ Defines the hardware topology and connectivity of the distributed system using t
 
 mesh_descriptors {
   name: "M0"
-  arch: WORMHOLE_B0
+  arch: BLACKHOLE
   device_topology { dims: [ 1, 8 ] }
   host_topology   { dims: [ 1, 1 ] }
   channels {
@@ -98,7 +78,7 @@ mesh_descriptors {
 
 mesh_descriptors {
   name: "M1"
-  arch: WORMHOLE_B0
+  arch: BLACKHOLE
   device_topology { dims: [ 1, 8 ] }
   host_topology   { dims: [ 1, 1 ] }
   channels {
@@ -133,7 +113,7 @@ top_level_instance { graph { graph_descriptor: "G0" graph_id: 0 } }
 - `channels.count` specifies the number of ethernet channels per direction
 - The `graph_descriptors` with `connections` defines which meshes can communicate and their connection bandwidth
 
-For more examples and detailed documentation, see [`tt_metal/fabric/MGD_README.md`](../../../../tt_metal/fabric/MGD_README.md).
+For more examples and detailed documentation, see [`tt_metal/fabric/MGD_README.md`](../../../../../tt_metal/fabric/MGD_README.md).
 
 #### 3. `rank_bindings.yaml`
 Maps MPI ranks to mesh IDs and sets global environment variables for the distributed execution.
@@ -192,7 +172,7 @@ To create a new configuration for your hardware setup:
    - Define mesh descriptors with architecture, device topology, and host topology
    - Create graph descriptors to define connectivity between meshes
    - Specify the top-level instance
-   - See [`tt_metal/fabric/MGD_README.md`](../../../../tt_metal/fabric/MGD_README.md) for detailed format documentation
+   - See [`tt_metal/fabric/MGD_README.md`](../../../../../tt_metal/fabric/MGD_README.md) for detailed format documentation
    - If you have an existing `mgd.yaml` file, see the conversion guide in the same README
 
 4. **Create `rank_bindings.yaml`** mapping ranks to meshes:
@@ -221,18 +201,12 @@ Each example includes a `runner.sh` script that accepts configuration parameters
 
 The runner script:
 1. Syncs code to all machines listed in `hosts.txt`
-2. Launches the training script using the **`tt-run`** CLI (`ttnn/ttnn/distributed/ttrun.py`, module/import name `ttrun`) under MPI
+2. Launches the example script using the **`tt-run`** CLI (`ttnn/ttnn/distributed/ttrun.py`, module/import name `ttrun`) under MPI
 3. Uses `rank_bindings.yaml` to assign ranks to specific hardware meshes
 
 For **`tt-run`**: [ttnn/ttnn/distributed/README_ttrun.md](../../../../../ttnn/ttnn/distributed/README_ttrun.md) documents **auto allocation** (`--mesh-graph-descriptor` + `--hosts` or `--mock-cluster-rank-binding`) and **legacy** mode (`--rank-binding`).
 
 ## Examples Overview
 
-### 1. Fabric Minimal Example
+### Fabric Minimal Example
 Located in `fabric_minimal_example/`, demonstrates basic distributed tensor operations using the fabric API with all-reduce synchronization.
-
-### 2. Hierarchical Parallel Training
-Located in `hierarchical_parallel/`, implements a 2-tier and 3-tier hierarchical parallelism strategy with workers, aggregators, and optimizers.
-
-### 3. Pipeline Parallel Training
-Located in `pipeline_parallel_training/`, demonstrates pipeline parallelism for training large models across multiple devices.

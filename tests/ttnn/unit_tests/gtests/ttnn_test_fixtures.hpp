@@ -10,18 +10,21 @@
 
 #include "gtest/gtest.h"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "tests/tt_metal/test_utils/env_vars.hpp"
 
 #include "ttnn/device.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 #include "hostdevcommon/common_values.hpp"
 #include "common/tt_backend_api_types.hpp"
 
 using namespace tt::tt_metal;  // For test
+using ttnn::Tensor;
 
 namespace ttnn {
 class TTNNFixtureBase : public ::testing::Test {

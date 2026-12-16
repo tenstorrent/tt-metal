@@ -4,7 +4,7 @@
 
 #define HAL_BUILD tt::tt_metal::quasar::tensix
 #include "hostdev/dev_msgs.h"
-#include "hostdev/fabric_telemetry_msgs.h"
+#include "hostdevcommon/fabric_telemetry_msgs.h"
 #include "hostdev/realtime_profiler_msgs.h"
 using namespace tt::tt_metal::quasar::tensix;
 
@@ -13,11 +13,12 @@ using namespace tt::tt_metal::quasar::tensix;
 #include "quasar/qa_hal.hpp"
 #include "quasar/qa_hal_tensix_asserts.hpp"
 #include "dev_mem_map.h"
-#include "hal_types.hpp"
+#include "llrt/hal_types.hpp"
 #include "llrt/hal.hpp"
 #include "noc/noc_parameters.h"
-#include "tensix.h"
-#include <umd/device/types/core_coordinates.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
+#include <tt_stl/assert.hpp>
+#include <enchantum/enchantum.hpp>
 
 #define GET_MAILBOX_ADDRESS_HOST(x) ((uint64_t)&(((mailboxes_t*)MEM_MAILBOX_BASE)->x))
 
@@ -36,11 +37,11 @@ namespace tensix_realtime_profiler_msgs {
 #include "hal/generated/realtime_profiler_msgs_impl.hpp"
 }
 
-HalCoreInfoType create_tensix_mem_map() {
+HalCoreInfoType create_tensix_mem_map(IpVariant variant) {
     uint32_t max_alignment = std::max(DRAM_ALIGNMENT, L1_ALIGNMENT);
 
     std::vector<DeviceAddr> mem_map_bases;
-    const uint32_t default_l1_kernel_config_size = 69 * 1024;
+    const uint32_t default_l1_kernel_config_size = MEM_KERNEL_CONFIG_SIZE;
 
     mem_map_bases.resize(static_cast<std::size_t>(HalL1MemAddrType::COUNT), 0);
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::BASE)] = MEM_L1_BASE;
@@ -59,8 +60,6 @@ HalCoreInfoType create_tensix_mem_map() {
         GET_MAILBOX_ADDRESS_HOST(launch_msg_rd_ptr);
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::LOCAL)] = MEM_LOCAL_BASE;
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::BANK_TO_NOC_SCRATCH)] = MEM_BANK_TO_NOC_SCRATCH;
-    mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::LOGICAL_TO_VIRTUAL_SCRATCH)] =
-        MEM_LOGICAL_TO_VIRTUAL_SCRATCH;
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::ROUTING_TABLE)] = MEM_TENSIX_ROUTING_TABLE_BASE;
     mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS)] =
         MEM_TENSIX_FABRIC_CONNECTIONS_BASE;
@@ -70,26 +69,36 @@ HalCoreInfoType create_tensix_mem_map() {
 
     std::vector<uint32_t> mem_map_sizes;
     mem_map_sizes.resize(static_cast<std::size_t>(HalL1MemAddrType::COUNT), 0);
-    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::BASE)] = MEM_L1_SIZE;
+    const uint32_t l1_size = get_l1_size(variant);
+    const DeviceAddr unreserved_base = mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::DEFAULT_UNRESERVED)];
+    TT_FATAL(
+        unreserved_base <= l1_size,
+        "Tensix L1 layout ends at {} but {} L1 is {} bytes",
+        unreserved_base,
+        enchantum::to_string(variant),
+        l1_size);
+    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::BASE)] = l1_size;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::BARRIER)] = sizeof(uint32_t);
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::MAILBOX)] = MEM_MAILBOX_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::LAUNCH)] = sizeof(launch_msg_t);
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::WATCHER)] = sizeof(watcher_msg_t);
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::DPRINT_BUFFERS)] = sizeof(DevicePrintMemoryLayout);
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::PROFILER)] = sizeof(profiler_msg_t);
-    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::GO_MSG)] = sizeof(go_msg_t) * go_message_num_entries;
+    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::GO_MSG)] = sizeof(go_ring_t) * go_message_num_entries;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::GO_MSG_INDEX)] = sizeof(std::uint32_t);
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::LAUNCH_MSG_BUFFER_RD_PTR)] = sizeof(uint32_t);
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::LOCAL)] =
         MEM_TRISC_LOCAL_SIZE;  // TRISC, BRISC, or NCRISC?
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::BANK_TO_NOC_SCRATCH)] = MEM_BANK_TO_NOC_SIZE;
-    mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::LOGICAL_TO_VIRTUAL_SCRATCH)] = MEM_LOGICAL_TO_VIRTUAL_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::ROUTING_TABLE)] = MEM_ROUTING_TABLE_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS)] =
         MEM_TENSIX_FABRIC_CONNECTIONS_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::FABRIC_CONNECTION_LOCK)] = MEM_FABRIC_CONNECTION_LOCK_SIZE;
     mem_map_sizes[static_cast<std::size_t>(HalL1MemAddrType::DEFAULT_UNRESERVED)] =
-        MEM_L1_SIZE - mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::DEFAULT_UNRESERVED)];
+        l1_size - mem_map_bases[static_cast<std::size_t>(HalL1MemAddrType::DEFAULT_UNRESERVED)];
+
+    assert_kernel_config_no_overlap(
+        mem_map_bases, default_l1_kernel_config_size, HalL1MemAddrType::DEFAULT_UNRESERVED, "Tensix");
 
     // Base FW api not supported on WH
     std::vector<uint32_t> fw_mailbox_addr(static_cast<std::size_t>(FWMailboxMsg::COUNT), 0);
@@ -141,12 +150,13 @@ HalCoreInfoType create_tensix_mem_map() {
         // COMPUTE
         {
             // NEO0
-            // TRISC0
+            // TRISC0 (has the vector unit)
             {.fw_base_addr = MEM_TRISC0_FIRMWARE_BASE,
              .local_init_addr = MEM_TRISC0_INIT_LOCAL_L1_BASE_SCRATCH,
              .fw_launch_addr = 0x0,
              .fw_launch_addr_value = MEM_TRISC0_FIRMWARE_BASE,
-             .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP},
+             .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP,
+             .supports_rvv = true},
             // TRISC1
             {.fw_base_addr = MEM_TRISC1_FIRMWARE_BASE,
              .local_init_addr = MEM_TRISC1_INIT_LOCAL_L1_BASE_SCRATCH,
@@ -166,12 +176,13 @@ HalCoreInfoType create_tensix_mem_map() {
              .fw_launch_addr_value = MEM_TRISC3_FIRMWARE_BASE,
              .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP},
             // NEO1
-            // TRISC0
+            // TRISC0 (has the vector unit)
             {.fw_base_addr = MEM_TRISC0_FIRMWARE_BASE,
              .local_init_addr = MEM_TRISC0_INIT_LOCAL_L1_BASE_SCRATCH,
              .fw_launch_addr = 0x0,
              .fw_launch_addr_value = MEM_TRISC0_FIRMWARE_BASE,
-             .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP},
+             .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP,
+             .supports_rvv = true},
             // TRISC1
             {.fw_base_addr = MEM_TRISC1_FIRMWARE_BASE,
              .local_init_addr = MEM_TRISC1_INIT_LOCAL_L1_BASE_SCRATCH,
@@ -191,12 +202,13 @@ HalCoreInfoType create_tensix_mem_map() {
              .fw_launch_addr_value = MEM_TRISC3_FIRMWARE_BASE,
              .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP},
             // NEO2
-            // TRISC0
+            // TRISC0 (has the vector unit)
             {.fw_base_addr = MEM_TRISC0_FIRMWARE_BASE,
              .local_init_addr = MEM_TRISC0_INIT_LOCAL_L1_BASE_SCRATCH,
              .fw_launch_addr = 0x0,
              .fw_launch_addr_value = MEM_TRISC0_FIRMWARE_BASE,
-             .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP},
+             .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP,
+             .supports_rvv = true},
             // TRISC1
             {.fw_base_addr = MEM_TRISC1_FIRMWARE_BASE,
              .local_init_addr = MEM_TRISC1_INIT_LOCAL_L1_BASE_SCRATCH,
@@ -216,12 +228,13 @@ HalCoreInfoType create_tensix_mem_map() {
              .fw_launch_addr_value = MEM_TRISC3_FIRMWARE_BASE,
              .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP},
             // NEO3
-            // TRISC0
+            // TRISC0 (has the vector unit)
             {.fw_base_addr = MEM_TRISC0_FIRMWARE_BASE,
              .local_init_addr = MEM_TRISC0_INIT_LOCAL_L1_BASE_SCRATCH,
              .fw_launch_addr = 0x0,
              .fw_launch_addr_value = MEM_TRISC0_FIRMWARE_BASE,
-             .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP},
+             .memory_load = ll_api::memory::Loading::CONTIGUOUS_XIP,
+             .supports_rvv = true},
             // TRISC1
             {.fw_base_addr = MEM_TRISC1_FIRMWARE_BASE,
              .local_init_addr = MEM_TRISC1_INIT_LOCAL_L1_BASE_SCRATCH,
@@ -293,5 +306,7 @@ HalCoreInfoType create_tensix_mem_map() {
         tensix_fabric_telemetry::create_factory(),
         tensix_realtime_profiler_msgs::create_factory()};
 }
+
+dev_msgs::Factory create_tensix_dev_msgs_factory() { return tensix_dev_msgs::create_factory(); }
 
 }  // namespace tt::tt_metal::quasar

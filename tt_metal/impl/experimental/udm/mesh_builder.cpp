@@ -6,8 +6,7 @@
 #include <tt-metalium/experimental/udm/mesh_utils.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <unordered_map>
 
 namespace tt::tt_metal::experimental::udm {
@@ -187,6 +186,7 @@ public:
         // 9. fabric_chip_ids[num_grids]
 
         auto dims = get_aligned_mesh_grid_dimensions();
+        compile_time_args.reserve(3 + 2 * (dims.mesh_num_dims + dims.grid_num_dims + grids_.size()));
 
         compile_time_args.push_back(dims.mesh_num_dims);
         for (uint32_t i = 0; i < dims.mesh_num_dims; ++i) {
@@ -224,6 +224,7 @@ public:
         // 2. fabric_mesh_ids[num_grids]
         // 3. fabric_chip_ids[num_grids]
 
+        compile_time_args.reserve(1 + 2 * grids_.size());
         compile_time_args.push_back(static_cast<uint32_t>(grids_.size()));
         for (size_t i = 0; i < grids_.size(); ++i) {
             compile_time_args.push_back(*grid_to_fabric_node_id_[i].mesh_id);
@@ -329,8 +330,6 @@ public:
         // Worker core to NOC coordinate mapping
         // This maps linearized worker core index (row-major) to packed NOC (x,y) coordinates
         // The mapping is the same for all devices in the mesh
-        // Get any device to query the core mapping (all devices have the same mapping)
-        auto* device = mesh_device_->get_devices()[0];
 
         // Compute total number of cores in grid
         uint32_t num_cores = 1;
@@ -360,7 +359,7 @@ public:
 
             // Get physical NOC coordinates from device
             CoreCoord logical_core(x, y);
-            CoreCoord physical_core = device->worker_core_from_logical_core(logical_core);
+            CoreCoord physical_core = mesh_device_->worker_core_from_logical_core(logical_core);
 
             if (idx > 0) {
                 noc_x_str += ", ";
@@ -639,6 +638,7 @@ MeshBuilder::MeshBuilder(const tt::tt_metal::distributed::MeshBuffer& mesh_buffe
 
     // Collect all mesh coordinates in row-major order
     std::vector<tt::tt_metal::distributed::MeshCoordinate> mesh_coords;
+    mesh_coords.reserve(mesh_shape.mesh_size());
     for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(mesh_shape)) {
         mesh_coords.push_back(coord);
     }

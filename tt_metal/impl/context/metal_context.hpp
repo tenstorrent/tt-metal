@@ -5,16 +5,19 @@
 #pragma once
 
 #include <tt_stl/indestructible.hpp>
+#include <atomic>
+#include <mutex>
+#include <optional>
+#include <string>
 #include <vector>
 #include <llrt/hal.hpp>  // Hal — full definition needed to call hal().get_*() via MetalContext
 #include <llrt/rtoptions.hpp>
 #include <impl/allocator/allocator_types.hpp>
-#include <tt-metalium/allocator.hpp>
 #include "impl/device/firmware/firmware_initializer.hpp"
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "context_types.hpp"
-#include <tt-metalium/experimental/context/metal_env.hpp>
-#include "hostdevcommon/api/hostdevcommon/common_values.hpp"
+#include <tt-metalium/discovery/metal_env.hpp>
+#include "hostdevcommon/common_values.hpp"
 namespace tt::tt_fabric {
 class ControlPlane;
 }  // namespace tt::tt_fabric
@@ -38,6 +41,7 @@ namespace inspector {
 class Data;
 }
 
+class BuildEnvManager;
 class ContextDescriptor;
 class DataCollector;
 class DeviceManager;
@@ -47,6 +51,7 @@ class DispatchQueryManager;
 class DPrintServer;
 class WatcherServer;
 class DispatchMemMap;
+class HostTransferStats;
 class NOCDebugState;
 
 // A class to manage one-time initialization and teardown (FW, dispatch, fabric, cluster) and access to related state.
@@ -77,27 +82,72 @@ public:
     // Check if a MetalContext for a given context id exists.
     static bool instance_exists(ContextId context_id = DEFAULT_CONTEXT_ID);
 
+    // Deprecated thread-local command queue selection (see Push/Pop/GetCurrentCommandQueueIdForThread in host_api.hpp).
+    // Returns the id on top of this thread's stack, or 0 if the stack is empty or the default context does not exist
+    // (never creates a context). Only consulted when a caller omits the queue id; Metal-internal code and TTNN always
+    // pass one. Removed together with the public API.
+    // TODO: https://github.com/tenstorrent/tt-metal/issues/39819 (make this work for non-default contexts)
+    static uint8_t current_command_queue_id_for_thread();
+
     // Returns the id of this instance. The ID cannot be used to uniquely identify the context.
     // IDs are recycled after instances are destroyed.
     ContextId get_context_id() const { return context_id_; }
 
-    [[deprecated("Use MetalEnv instead")]] Cluster& get_cluster();
-    [[deprecated("Use MetalEnv instead")]] llrt::RunTimeOptions& rtoptions();
-    [[deprecated("Use MetalEnv instead")]] const Cluster& get_cluster() const;
-    [[deprecated("Use MetalEnv instead")]] const llrt::RunTimeOptions& rtoptions() const;
-    [[deprecated("Use MetalEnv instead")]] const Hal& hal() const;
+    Cluster& get_cluster();
+    llrt::RunTimeOptions& rtoptions();
+    const Cluster& get_cluster() const;
+    const llrt::RunTimeOptions& rtoptions() const;
+    const Hal& hal() const;
 
     // Returns the MetalEnv instance assigned to this context.
-    [[deprecated(
-        "Use MetalEnv directly instead. This is a temporary workaround until all code is migrated to use "
-        "MetalEnv.")]] tt::tt_metal::MetalEnv&
-    get_env();
+    tt::tt_metal::MetalEnv& get_env();
 
     dispatch_core_manager& get_dispatch_core_manager();
+
+    // Snapshot of the dispatch-core partition used to build the currently live
+    // dispatch managers. Written only by initialize(); default-constructed
+    // (WORKER, unset axis) until then. Teardown does not clear it.
+    const DispatchCoreConfig& get_dispatch_core_config() const { return dispatch_core_config_; }
+
+    // TEMPORARY:
+    // Propose a complete dispatch-core config from the environment attached to
+    // this context, plus optional caller preferences.
+    //
+    // This is not a getter for get_dispatch_core_config(). That member is the
+    // snapshot stored by initialize(), describing how already-built dispatch
+    // state was partitioned. This method never reads that snapshot. It
+    // recomputes from live architecture, live fabric tensix config, optional
+    // type/axis arguments, and the TT_METAL_GTEST_ETH_DISPATCH override
+    // (explicit argument > env-var override > platform default).
+    //
+    // Call this when choosing the config to pass into a forthcoming
+    // initialize() / device open: no usable snapshot exists yet, or the caller
+    // is proposing a new partition. Call get_dispatch_core_config() when asking
+    // how live dispatch managers were built.
+    //
+    // The two agree only after initialize() has run and the last initialize
+    // used exactly what this method would produce from the same inputs now.
+    // They differ when initialize has not run, when initialize was given an
+    // explicit non-default that the no-argument call would not pick, or when
+    // fabric tensix config changed after the snapshot was stored.
+    //
+    // initialize() itself is not this method: it keeps the incoming type and
+    // only fills an unset axis. Calling resolve after initialize does not
+    // refresh the snapshot; it re-runs default policy against the live env.
+    //
+    // Temporary. Dispatch config is still a parameter to initialize() because
+    // MetalContext has no construct-with-settings step. The intended end state
+    // is to resolve (or accept an already-complete config) when the
+    // environment is set up, after fabric config is known, and to store that
+    // result for the context lifetime. This helper should then go away;
+    // remaining callers query the snapshot.
+    DispatchCoreConfig resolve_dispatch_core_config(
+        std::optional<DispatchCoreType> type = std::nullopt, std::optional<DispatchCoreAxis> axis = std::nullopt) const;
     internal::ServiceCoreManager& get_service_core_manager();
     DispatchQueryManager& get_dispatch_query_manager();
+
     const DispatchMemMap& dispatch_mem_map() const;  // DispatchMemMap for the core type we're dispatching on.
-    const DispatchMemMap& dispatch_mem_map(const CoreType& core_type) const;  // DispatchMemMap for specific core type.
+
     inspector::Data* get_inspector_data() const {
         return inspector_data_.get();
     }
@@ -106,10 +156,14 @@ public:
 
     std::unique_ptr<ProfilerStateManager>& profiler_state_manager() { return profiler_state_manager_; }
     std::unique_ptr<DataCollector>& data_collector() { return data_collector_; }
+    // Lives as long as the context; teardown logs and clears it.
+    HostTransferStats& host_transfer_stats() { return *host_transfer_stats_; }
     std::unique_ptr<DeviceManager>& device_manager() { return device_manager_; }
     bool is_device_manager_initialized() const { return device_manager_ != nullptr; }
 
     std::unique_ptr<NOCDebugState>& noc_debug_state() { return noc_debug_state_; }
+
+    BuildEnvManager& build_env_manager() { return *build_env_manager_; }
 
     void initialize_device_manager(
         const std::vector<ChipId>& device_ids,
@@ -166,7 +220,6 @@ public:
     tt_fabric::FabricReliabilityMode get_fabric_reliability_mode() const;
     const tt_fabric::FabricRouterConfig& get_fabric_router_config() const;
 
-    void set_fabric_tensix_config(tt_fabric::FabricTensixConfig fabric_tensix_config);
     tt_fabric::FabricTensixConfig get_fabric_tensix_config() const;
 
     tt_fabric::FabricUDMMode get_fabric_udm_mode() const;
@@ -184,6 +237,14 @@ public:
     // Hang detection
     void on_dispatch_timeout_detected();
 
+    // A device error the open cannot recover from, such as a Tensix BRISC halted on an L1 ECC error. Callable from any
+    // thread. Logs each message and keeps the first; until the next init, waits throw it at once, device close skips
+    // dispatch teardown and the next init tears the context down first.
+    void report_device_error(const std::string& message);
+    bool device_error_detected() const { return device_error_detected_.load(std::memory_order_acquire); }
+    std::string device_error_message() const;
+    void clear_device_error();
+
 private:
     friend class ttsl::Indestructible<MetalContext>;
 
@@ -198,7 +259,7 @@ private:
     static ContextId create_default_instance_implicit_locked();
 
     // Register handlers -- caller already holds the instance lock
-    static void register_handlers_locked();
+    static void register_handlers_locked(bool silicon_cluster_open);
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)
     // This updates cached dispatch/compute core allocations to match current dispatch mode
@@ -225,12 +286,20 @@ private:
     std::mutex dispatch_timeout_detection_mutex_;
     bool dispatch_timeout_detection_processed_ = false;
 
+    mutable std::mutex device_error_mutex_;
+    std::string device_error_message_;
+    std::atomic<bool> device_error_detected_{false};
+
     // The MetalEnv is normally owned by the user
     // For the legacy code, we will initialize it in the MetalContext constructor and own the env
     // This means MetalContext will delete the env in the MetalContext destructor.
     tt::tt_metal::MetalEnv* env_;
     bool env_owned_ = false;
     ContextId context_id_;
+
+    // Declared before the other components so it is destroyed after them: their teardown may still read build envs.
+    // Not reset by teardown(); build envs persist across re-initialization of this context.
+    std::unique_ptr<BuildEnvManager> build_env_manager_;
 
     std::unique_ptr<internal::ServiceCoreManager> service_core_manager_;
     std::unique_ptr<dispatch_core_manager> dispatch_core_manager_;
@@ -240,6 +309,7 @@ private:
     std::unique_ptr<WatcherServer> watcher_server_;
     std::unique_ptr<ProfilerStateManager> profiler_state_manager_;
     std::unique_ptr<DataCollector> data_collector_;
+    std::unique_ptr<HostTransferStats> host_transfer_stats_;
     std::unique_ptr<DeviceManager> device_manager_;
     std::unique_ptr<NOCDebugState> noc_debug_state_;
     // The context descriptor used for runtime components.
@@ -250,7 +320,7 @@ private:
     std::unique_ptr<RiscFirmwareInitializer> risc_firmware_initializer_;
     std::unordered_set<InitializerKey> risc_fw_init_done_;
 
-    std::array<std::unique_ptr<DispatchMemMap>, static_cast<size_t>(CoreType::COUNT)> dispatch_mem_map_;
+    std::unique_ptr<DispatchMemMap> dispatch_mem_map_;
 
     // We are using a thread_local to allow each thread to have its own command queue id stack.
     // This not only allows consumers to set active command queue for a thread

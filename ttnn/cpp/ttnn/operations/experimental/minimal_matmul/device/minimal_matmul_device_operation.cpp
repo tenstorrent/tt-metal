@@ -5,16 +5,156 @@
 #include "minimal_matmul_device_operation.hpp"
 #include "minimal_matmul_program_factory.hpp"
 
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
+#include "ttnn/operations/matmul/device/matmul_device_operation_types.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
 
 namespace ttnn::experimental::prim {
+
+namespace {
+
+// Full spec hash, for a sharded tensor: its accessor args compile the page count and the shard grid in.
+ttsl::hash::hash_t full_spec(const Tensor& tensor) {
+    return ttsl::hash::hash_objects_with_default_seed(tensor.tensor_spec());
+}
+
+// Spec hash of an optional tensor minus its row count (shape[-2]); presence is part of the hash. A sharded
+// tensor keeps its full spec.
+ttsl::hash::hash_t spec_without_rows(const std::optional<Tensor>& tensor) {
+    if (!tensor.has_value()) {
+        return ttsl::hash::hash_objects_with_default_seed(false);
+    }
+    return tensor->is_sharded() ? full_spec(*tensor)
+                                : operations::common::hash_spec_without_rows(tensor->tensor_spec());
+}
+
+using operations::common::folded_rows;
+
+// Shared by the miss and hit validators so a call that built the program is never refused on a later hit.
+// Logical rows as on the unfused op; folded rows because the kernels read the flat tile grid.
+void validate_fused_ternary_rows(const Tensor& act, const Tensor& ternary_a, const Tensor& ternary_b) {
+    const uint32_t M = folded_rows(act);
+    const uint32_t M_logical = act.logical_shape()[-2];
+    const uint32_t a_rows = folded_rows(ternary_a);
+    const uint32_t b_rows = folded_rows(ternary_b);
+    TT_FATAL(
+        ternary_a.logical_shape()[-2] == M_logical && a_rows == M,
+        "fused_ternary_input_a must hold the activation's rows (M={}, {} folded), got shape {} ({} folded)",
+        M_logical,
+        M,
+        ternary_a.logical_shape(),
+        a_rows);
+    if (ternary_b.logical_shape()[-2] == 1) {
+        // A [..., 1, N] gate is broadcast from tile row 0, so it cannot carry one gate per batch.
+        TT_FATAL(
+            b_rows == TILE_HEIGHT,
+            "fused_ternary_input_b broadcasts over the rows only when every upper dim is 1, got shape {}",
+            ternary_b.logical_shape());
+    } else {
+        // With M == 32 a full b is one tile row and the factory builds the broadcast program: the same one tile.
+        TT_FATAL(
+            ternary_b.logical_shape()[-2] == M_logical && b_rows == M,
+            "fused_ternary_input_b must be one row or the activation's rows (M={}, {} folded), got {} ({} folded)",
+            M_logical,
+            M,
+            ternary_b.logical_shape(),
+            b_rows);
+    }
+}
+
+// Every operand the kernels address must sit on the activation's device: the hash carries no device
+// identity, so the miss and the hit validator both run this.
+void validate_operands_on_device(const MinimalMatmulInputs& tensor_args) {
+    const auto& act_tensor = tensor_args.input_tensor;
+    const auto check = [&act_tensor](const Tensor& tensor, const char* name) {
+        TT_FATAL(tensor.storage_type() == StorageType::DEVICE, "minimal_matmul {} must be on device", name);
+        TT_FATAL(tensor.is_allocated(), "minimal_matmul {} must be allocated in a device buffer", name);
+        TT_FATAL(
+            tensor.device() == act_tensor.device(),
+            "minimal_matmul {} must be on the same device as the activation",
+            name);
+    };
+    check(act_tensor, "activation");
+    check(tensor_args.weight_tensor, "weight");
+    if (tensor_args.bias_tensor.has_value()) {
+        check(*tensor_args.bias_tensor, "bias");
+    }
+    if (tensor_args.optional_input_tensor.has_value()) {
+        check(*tensor_args.optional_input_tensor, "fused-concat second input");
+    }
+    if (tensor_args.fused_ternary_input_a.has_value()) {
+        check(*tensor_args.fused_ternary_input_a, "fused_ternary_input_a");
+    }
+    if (tensor_args.fused_ternary_input_b.has_value()) {
+        check(*tensor_args.fused_ternary_input_b, "fused_ternary_input_b");
+    }
+}
+
+}  // namespace
+
+ttsl::hash::hash_t MinimalMatmulDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    const auto& input = tensor_args.input_tensor;
+    const uint32_t M = input.physical_volume() / input.padded_shape()[-1];
+    const uint32_t N = tensor_args.weight_tensor.padded_shape()[-1];
+    const auto& b = tensor_args.fused_ternary_input_b;
+    // The grid orientation (M > N) and, without an explicit config, the default subblock choice
+    // (N >= M) are the only row-dependent program decisions; they enter the key as one bit.
+    const bool transpose_core_grid = M > N;
+    // A [..., 1, N] gate is broadcast (a full gate of up to 32 rows folds to one tile row too, so the logical rows
+    // decide, as in the validator).
+    const bool b_broadcast = b.has_value() && b->logical_shape()[-2] == 1;
+    // A sharded output's accessor args compile its page count and shard grid in, so an op-created sharded
+    // output pins M through the input's full spec.
+    const bool output_sharded = operation_attributes.output_mem_config.value_or(input.memory_config()).is_sharded();
+    return ttsl::hash::hash_objects_with_default_seed(
+        operation_attributes,
+        (input.is_sharded() || output_sharded) ? full_spec(input) : operations::common::hash_spec_without_rows(input),
+        tensor_args.weight_tensor.tensor_spec(),
+        spec_without_rows(tensor_args.bias_tensor),
+        spec_without_rows(tensor_args.optional_input_tensor),
+        spec_without_rows(tensor_args.fused_ternary_input_a),
+        spec_without_rows(tensor_args.fused_ternary_input_b),
+        transpose_core_grid,
+        b_broadcast);
+}
+
+// The invariants the hash does not cover: device affinity and the row-dependent checks; everything else
+// was checked on the miss that built the program.
+void MinimalMatmulDeviceOperation::validate_on_program_cache_hit(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    validate_operands_on_device(tensor_args);
+    const auto& act_tensor = tensor_args.input_tensor;
+    const uint32_t M = folded_rows(act_tensor);
+    TT_FATAL(M > 0 && M % TILE_HEIGHT == 0, "minimal_matmul activation rows ({}) must be a multiple of 32", M);
+    if (tensor_args.optional_input_tensor.has_value()) {
+        // Logical rows as on the miss path: two sources that only agree once padded would feed the
+        // suffix's padding to live activation rows.
+        const auto& second_input = tensor_args.optional_input_tensor.value();
+        TT_FATAL(
+            second_input.logical_shape()[-2] == act_tensor.logical_shape()[-2] && folded_rows(second_input) == M,
+            "minimal_matmul fused concat: second-input rows ({} logical, {} folded) must match the activation rows "
+            "({} logical, {} folded)",
+            second_input.logical_shape()[-2],
+            folded_rows(second_input),
+            act_tensor.logical_shape()[-2],
+            M);
+    }
+    if (operation_attributes.fused_ternary_scalar.has_value()) {
+        validate_fused_ternary_rows(
+            tensor_args.input_tensor,
+            tensor_args.fused_ternary_input_a.value(),
+            tensor_args.fused_ternary_input_b.value());
+    }
+}
+
 void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& act_tensor = tensor_args.input_tensor;
@@ -23,20 +163,10 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     const Tensor* bias_ptr = has_bias ? &tensor_args.bias_tensor.value() : nullptr;
     const auto& config = operation_attributes.config;
 
-    // Basic device/storage checks
-    TT_FATAL(
-        act_tensor.storage_type() == StorageType::DEVICE && weight_tensor.storage_type() == StorageType::DEVICE,
-        "minimal_matmul operands must be on device");
-    TT_FATAL(act_tensor.device() == weight_tensor.device(), "minimal_matmul inputs must reside on the same device");
-    TT_FATAL(
-        act_tensor.buffer() != nullptr && weight_tensor.buffer() != nullptr,
-        "minimal_matmul inputs must be allocated in device buffers");
-    if (has_bias) {
-        const auto& bias_tensor = *bias_ptr;
-        TT_FATAL(bias_tensor.storage_type() == StorageType::DEVICE, "minimal_matmul bias must be on device");
-        TT_FATAL(bias_tensor.device() == act_tensor.device(), "minimal_matmul bias must be on the same device");
-        TT_FATAL(bias_tensor.buffer() != nullptr, "minimal_matmul bias must be allocated in a device buffer");
+    if (operation_attributes.output_dtype.has_value()) {
+        ttnn::operations::matmul::validate_matmul_output_dtype(operation_attributes.output_dtype.value());
     }
+    validate_operands_on_device(tensor_args);
 
     // Layout requirements: all inputs must be TILE layout
     TT_FATAL(
@@ -77,7 +207,53 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     const uint32_t K_w = w_logical[-2];
     const uint32_t N = w_logical[-1];
 
-    TT_FATAL(K == K_w, "minimal_matmul inner dimensions must match, got K={} and K_w={}", K, K_w);
+    if (tensor_args.optional_input_tensor.has_value()) {
+        // Fused concat: in0's K = input_tensor (prefix) + optional_input_tensor (suffix); the split
+        // point is input_tensor's K width. The two sources must be concatenable on K (differ only on
+        // the last axis) and their K's must sum to the weight's K (weight stacked [W_prefix; W_suffix]).
+        const auto& second_input = tensor_args.optional_input_tensor.value();
+        // The suffix is read tile-by-tile through the same in0 path (in3), so it must be TILE layout
+        // and share the activation's dtype (the in0 reads use the activation's tile size for both
+        // sources — a differing dtype would read the wrong number of bytes per tile).
+        TT_FATAL(
+            second_input.layout() == Layout::TILE, "minimal_matmul fused concat requires TILE layout for second input");
+        TT_FATAL(
+            dtype_supported(second_input.dtype()),
+            "minimal_matmul fused concat supports only BFLOAT16, BFLOAT8_B, BFLOAT4_B, and FLOAT32 for second input");
+        TT_FATAL(
+            second_input.dtype() == act_tensor.dtype(),
+            "minimal_matmul fused concat: second-input dtype ({}) must match activation dtype ({})",
+            second_input.dtype(),
+            act_tensor.dtype());
+        const auto& opt_logical = second_input.logical_shape();
+        TT_FATAL(
+            opt_logical.rank() == a_logical.rank(),
+            "minimal_matmul fused concat: second-input rank ({}) must match input rank ({})",
+            opt_logical.rank(),
+            a_logical.rank());
+        for (int i = 0; i < static_cast<int>(a_logical.rank()) - 1; ++i) {
+            TT_FATAL(
+                opt_logical[i] == a_logical[i],
+                "minimal_matmul fused concat: inputs must differ only on the K (last) axis; dim {} "
+                "differs (input={}, second={})",
+                i,
+                a_logical[i],
+                opt_logical[i]);
+        }
+        // Seam lands at prefix's padded-K tile boundary: weight must be per-segment tile-padded.
+        const uint32_t prefix_padded_K = act_tensor.padded_shape()[-1];
+        const uint32_t suffix_padded_K = second_input.padded_shape()[-1];
+        const uint32_t weight_padded_K = weight_tensor.padded_shape()[-2];
+        TT_FATAL(
+            prefix_padded_K + suffix_padded_K == weight_padded_K,
+            "minimal_matmul fused concat: prefix_padded_K({}) + suffix_padded_K({}) must equal "
+            "weight_padded_K({}) — use prepare_weight_for_concatenated_input to build the weight.",
+            prefix_padded_K,
+            suffix_padded_K,
+            weight_padded_K);
+    } else {
+        TT_FATAL(K == K_w, "minimal_matmul inner dimensions must match, got K={} and K_w={}", K, K_w);
+    }
     TT_FATAL(M > 0 && K > 0 && N > 0, "minimal_matmul dimensions must be positive");
 
     // Validate chunks and dim parameters
@@ -85,6 +261,31 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     const int32_t dim = operation_attributes.dim;
     TT_FATAL(chunks >= 1, "minimal_matmul requires chunks >= 1, got chunks={}", chunks);
     TT_FATAL(dim == -1, "minimal_matmul currently only supports dim=-1, got dim={}", dim);
+
+    // Validate fused SwiGLU constraints. The weight packs gate/up tile-pairs along N, so
+    // its width must be an even number of tiles; the matmul output collapses each pair to
+    // one tile (silu(gate)*up).
+    if (operation_attributes.fuse_swiglu) {
+        TT_FATAL(
+            !operation_attributes.fused_activation.has_value(),
+            "minimal_matmul cannot combine fuse_swiglu with a unary fused_activation");
+        TT_FATAL(
+            !operation_attributes.fused_ternary_scalar.has_value(),
+            "minimal_matmul cannot combine fuse_swiglu with fused ternary (addcmul)");
+        TT_FATAL(
+            N % (2 * tt::constants::TILE_WIDTH) == 0,
+            "minimal_matmul fuse_swiglu requires weight width N={} to be a multiple of 2*TILE_WIDTH={}",
+            N,
+            2 * tt::constants::TILE_WIDTH);
+        // For chunked split each chunk must hold whole gate/up pairs, so the per-chunk weight
+        // width must be a multiple of 2 tiles (the output per-chunk width is a multiple of 1 tile).
+        TT_FATAL(
+            (N / chunks) % (2 * tt::constants::TILE_WIDTH) == 0,
+            "minimal_matmul fuse_swiglu requires per-chunk weight width N/chunks={} to be a multiple of "
+            "2*TILE_WIDTH={}",
+            N / chunks,
+            2 * tt::constants::TILE_WIDTH);
+    }
 
     if (chunks > 1) {
         // Validate N is divisible by chunks
@@ -140,13 +341,6 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
         const auto& ternary_a = tensor_args.fused_ternary_input_a.value();
         const auto& ternary_b = tensor_args.fused_ternary_input_b.value();
 
-        TT_FATAL(ternary_a.storage_type() == StorageType::DEVICE, "fused_ternary_input_a must be on device");
-        TT_FATAL(ternary_b.storage_type() == StorageType::DEVICE, "fused_ternary_input_b must be on device");
-        TT_FATAL(ternary_a.device() == act_tensor.device(), "fused_ternary_input_a must be on same device");
-        TT_FATAL(ternary_b.device() == act_tensor.device(), "fused_ternary_input_b must be on same device");
-        TT_FATAL(ternary_a.buffer() != nullptr, "fused_ternary_input_a must be allocated");
-        TT_FATAL(ternary_b.buffer() != nullptr, "fused_ternary_input_b must be allocated");
-
         TT_FATAL(ternary_a.layout() == Layout::TILE, "fused_ternary_input_a must be TILE layout");
         TT_FATAL(ternary_b.layout() == Layout::TILE, "fused_ternary_input_b must be TILE layout");
 
@@ -154,25 +348,18 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
             dtype_supported(ternary_a.dtype()) && dtype_supported(ternary_b.dtype()),
             "fused_ternary tensors must have supported dtypes");
 
-        const auto& ternary_a_logical = ternary_a.logical_shape();
-        const auto& ternary_b_logical = ternary_b.logical_shape();
-
-        // ternary_a matches output [M, N], ternary_b is broadcast [1, N]
+        // ternary_a matches the output [M, N]; ternary_b is broadcast [1, N] or full [M, N].
         TT_FATAL(
-            ternary_a_logical[-2] == M && ternary_a_logical[-1] == N,
-            "fused_ternary_input_a shape must match output [M={}, N={}], got [{}, {}]",
-            M,
-            N,
-            ternary_a_logical[-2],
-            ternary_a_logical[-1]);
+            ternary_a.logical_shape()[-1] == N,
+            "fused_ternary_input_a width ({}) must match the output width N ({})",
+            ternary_a.logical_shape()[-1],
+            N);
         TT_FATAL(
-            (ternary_b_logical[-2] == 1 || ternary_b_logical[-2] == M) && ternary_b_logical[-1] == N,
-            "fused_ternary_input_b shape must be [1, N={}] (broadcast) or [M={}, N={}] (full), got [{}, {}]",
-            N,
-            M,
-            N,
-            ternary_b_logical[-2],
-            ternary_b_logical[-1]);
+            ternary_b.logical_shape()[-1] == N,
+            "fused_ternary_input_b width ({}) must match the output width N ({})",
+            ternary_b.logical_shape()[-1],
+            N);
+        validate_fused_ternary_rows(act_tensor, ternary_a, ternary_b);
     }
 
     // Config constraints
@@ -191,10 +378,16 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
             cfg.N_block_size,
             cfg.subblock_w);
 
-        // Grid must be at least 1x1
+        // Grid must be at least 2x2 on WH/BH (the sender/receiver split assumes both axes span more
+        // than one core). Quasar: the factory declares only the regions/kernels that exist on the grid,
+        // so a 1xN / Nx1 / 1x1 grid (the single-core Quasar emulator) is accepted there.
+        const uint32_t min_grid_dim = act_tensor.device()->arch() == tt::ARCH::QUASAR ? 1 : 2;
         TT_FATAL(
-            cfg.compute_with_storage_grid_size.x >= 2 && cfg.compute_with_storage_grid_size.y >= 2,
-            "compute_with_storage_grid_size must be >= 2x2");
+            cfg.compute_with_storage_grid_size.x >= min_grid_dim &&
+                cfg.compute_with_storage_grid_size.y >= min_grid_dim,
+            "compute_with_storage_grid_size must be >= {}x{}",
+            min_grid_dim,
+            min_grid_dim);
 
         // Additional grid checks are performed when creating the program
         auto device_grid = act_tensor.device()->compute_with_storage_grid_size();
@@ -215,21 +408,24 @@ MinimalMatmulDeviceOperation::spec_return_value_t MinimalMatmulDeviceOperation::
     const auto& in1_input_tensor = tensor_args.weight_tensor;
     const auto& in0_input_tensor_shape = in0_input_tensor.logical_shape();
     const auto& in1_input_tensor_shape = in1_input_tensor.logical_shape();
-    const uint32_t N = in1_input_tensor_shape[-1];
+    // For SwiGLU the weight is a [gate|up] matrix of width 2*N; the op emits silu(gate)*up
+    // of width N, so the output along the last dim is half the weight width.
+    const uint32_t N = operation_attributes.fuse_swiglu ? (in1_input_tensor_shape[-1] / 2) : in1_input_tensor_shape[-1];
     const int32_t chunks = operation_attributes.chunks;
 
     const auto& memory_config = operation_attributes.output_mem_config.value_or(in0_input_tensor.memory_config());
     auto dtype = operation_attributes.output_dtype.value_or(in0_input_tensor.dtype());
 
     // Create specs for output tensors
-    std::vector<TensorSpec> output_specs;
+    std::vector<tt::tt_metal::TensorSpec> output_specs;
     output_specs.reserve(chunks);
 
     const uint32_t N_per_chunk = N / chunks;
     for (int32_t i = 0; i < chunks; ++i) {
         ttnn::Shape output_shape(in0_input_tensor_shape);
         output_shape[-1] = N_per_chunk;
-        output_specs.push_back(TensorSpec(output_shape, TensorLayout(dtype, PageConfig(Layout::TILE), memory_config)));
+        output_specs.push_back(
+            tt::tt_metal::TensorSpec(output_shape, TensorLayout(dtype, PageConfig(Layout::TILE), memory_config)));
     }
 
     return output_specs;
@@ -267,7 +463,9 @@ std::vector<Tensor> minimal_matmul(
     int32_t dim,
     std::optional<float> fused_ternary_scalar,
     const std::optional<Tensor>& fused_ternary_input_a,
-    const std::optional<Tensor>& fused_ternary_input_b) {
+    const std::optional<Tensor>& fused_ternary_input_b,
+    bool fuse_swiglu,
+    const std::optional<Tensor>& optional_input_tensor) {
     using OperationType = experimental::prim::MinimalMatmulDeviceOperation;
     const auto arch = input_tensor.device()->arch();
     auto kernel_config_val = init_device_compute_kernel_config(
@@ -288,12 +486,13 @@ std::vector<Tensor> minimal_matmul(
             .fused_ternary_scalar = fused_ternary_scalar,
             .compute_kernel_config = kernel_config_val,
             .chunks = chunks,
-            .dim = dim},
+            .dim = dim,
+            .fuse_swiglu = fuse_swiglu},
         OperationType::tensor_args_t{
             .input_tensor = input_tensor,
             .weight_tensor = weight_tensor,
             .bias_tensor = bias_tensor,
-            .optional_input_tensor = std::nullopt,
+            .optional_input_tensor = optional_input_tensor,
             .fused_ternary_input_a = fused_ternary_input_a,
             .fused_ternary_input_b = fused_ternary_input_b});
 }

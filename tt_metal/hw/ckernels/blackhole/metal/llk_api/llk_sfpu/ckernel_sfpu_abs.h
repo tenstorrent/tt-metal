@@ -6,14 +6,33 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "cmath_common.h"
 
 using namespace sfpi;
 
 namespace ckernel {
 namespace sfpu {
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+inline void abs_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
+
+}  // namespace sfpu
+}  // namespace ckernel
+
+#include "ckernel_sfpu_abs_bf16.h"
+
+namespace ckernel {
+namespace sfpu {
+
+// Whether BF16 DEST runs the generated abs kernel as one call over the whole tile.
+inline constexpr bool abs_bf16_whole_tile = true;
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_abs() {
+    if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
+        if (bf16_dest_abs()) {
+            calculate_abs_bf16<ITERATIONS>();
+            return;
+        }
+    }
     // SFPU microcode
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat v = dst_reg[0];
@@ -26,10 +45,14 @@ template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_abs_int32() {
     // SFPU microcode
     for (int d = 0; d < ITERATIONS; d++) {
-        TT_SFPLOAD(1, InstrModLoadStore::INT32_2S_COMP, ADDR_MOD_7, 0);
-        TTI_SFPABS(0, 1, 0, 0);
-        TTI_SFPSTORE(0, InstrModLoadStore::INT32_2S_COMP, ADDR_MOD_7, 0);
-        dst_reg++;
+        // sfpi::abs(vInt) lowers to the dedicated SFPABS integer instruction (mod 0),
+        // matching the raw TTI sequence (SFPLOAD + SFPABS + SFPSTORE = 3 SFPU ops).
+        // On Blackhole INT32_2S_COMP load/store is a no-op vs INT32, so I32 access is
+        // byte-for-byte equivalent to the previous mode-12 access. abs() yields a vMag,
+        // which stores through the M32 layout.
+        sfpi::vInt v = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
+        sfpi::dst_reg[0].mode<sfpi::DataLayout::M32>() = sfpi::abs(v);
+        sfpi::dst_reg++;
     }
 }
 

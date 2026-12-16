@@ -2,22 +2,21 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <boost/move/utility_core.hpp>
 #include <cstring>
 #include <fmt/base.h>
 #include <gtest/gtest.h>
 #include <cstdint>
-#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <cmath>
 #include <memory>
 #include <optional>
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/shape.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
 #include <tt_stl/small_vector.hpp>
 #include <tt_stl/strong_type.hpp>
 #include "ttnn/async_runtime.hpp"
@@ -25,14 +24,14 @@
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
-#include "ttnn/operations/moreh/moreh_sum/moreh_sum.hpp"
+#include "ttnn/operations/reduction/generic/generic_reductions.hpp"
 #include "ttnn/tensor/host_buffer/functions.hpp"
 #include "ttnn/tensor/layout/page_config.hpp"
 #include "ttnn/tensor/layout/tensor_layout.hpp"
+#include <tt_metal/impl/tensor/spec/layout/tensor_layout_impl.hpp>
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/tensor/storage.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include "ttnn/tensor/tensor_impl.hpp"
 #include "ttnn/tensor/tensor_spec.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn_test_fixtures.hpp"
@@ -61,8 +60,7 @@ TEST_F(MultiCommandQueueSingleDeviceFixture, TestAsyncPreallocatedOutputs) {
     }
     // Create golden data using tt_eager APIs
     Tensor np_tensor = ttnn::full(input_shape, static_cast<float>(1), DataType::BFLOAT16, Layout::TILE, *device_);
-    ttnn::SmallVector<int64_t> reduce_dims = {3};
-    Tensor np_out = ttnn::moreh_sum(np_tensor, reduce_dims, false, std::nullopt, std::nullopt, std::nullopt);
+    Tensor np_out = ttnn::sum(np_tensor, 3, /*keepdim=*/true);
     Tensor np_out_host = np_out.cpu();
     const Tensor reference_tensor = ttnn::distributed::get_device_tensors(np_out_host).front();
     auto golden_output = host_buffer::get_as<bfloat16>(reference_tensor);
@@ -70,12 +68,13 @@ TEST_F(MultiCommandQueueSingleDeviceFixture, TestAsyncPreallocatedOutputs) {
     // Running sum-reduce with preallocated output
     // Preallocate Input and Output Tensors on Device
     tt_metal::TensorLayout tensor_layout(DataType::BFLOAT16, PageConfig(Layout::TILE), mem_cfg);
-    ASSERT_EQ(input_buf_size_datums * datum_size_bytes, tensor_layout.compute_packed_buffer_size_bytes(input_shape));
+    ASSERT_EQ(
+        input_buf_size_datums * datum_size_bytes, tensor_layout.impl().compute_packed_buffer_size_bytes(input_shape));
     ASSERT_EQ(
         output_buf_size_datums * datum_size_bytes,
-        tensor_layout.compute_packed_buffer_size_bytes(np_out.padded_shape()));
-    auto input_tensor = create_device_tensor(TensorSpec(input_shape, tensor_layout), device);
-    auto output_tensor = create_device_tensor(TensorSpec(np_out.logical_shape(), tensor_layout), device);
+        tensor_layout.impl().compute_packed_buffer_size_bytes(np_out.padded_shape()));
+    auto input_tensor = ttnn::create_device_tensor(TensorSpec(input_shape, tensor_layout), device);
+    auto output_tensor = ttnn::create_device_tensor(TensorSpec(np_out.logical_shape(), tensor_layout), device);
     // Populate input_tensor with data
     ttnn::write_buffer(io_cq, input_tensor, {host_data});
     // Record the completion of the write event
@@ -83,7 +82,17 @@ TEST_F(MultiCommandQueueSingleDeviceFixture, TestAsyncPreallocatedOutputs) {
     // Host stalls until write is completed, before sending workload
     ttnn::event_synchronize(write_event);
     // Dispatch workload. Preallocated output_tensor is populated by op/
-    ttnn::moreh_sum(input_tensor, /*dim*/ 3, false, output_tensor, std::nullopt, std::nullopt);
+    ttnn::sum(
+        input_tensor,
+        3,
+        /*keepdim=*/true,
+        /*memory_config_arg=*/std::nullopt,
+        /*compute_kernel_config=*/std::nullopt,
+        /*scalar=*/1.0f,
+        /*sub_core_grids=*/std::nullopt,
+        /*fast_and_approximate_mode=*/false,
+        /*output_layout=*/std::nullopt,
+        output_tensor);
     // Record completion of workload
     auto workload_event = ttnn::record_event_to_host(device_->mesh_command_queue(*workload_dispatch_cq));
     ttnn::event_synchronize(workload_event);
@@ -122,8 +131,8 @@ TEST_F(MultiCommandQueueSingleDeviceFixture, TestAsyncRuntimeAllocatedBuffers) {
             }
 
             TensorLayout tensor_layout(DataType::BFLOAT16, PageConfig(Layout::TILE), mem_cfg);
-            ASSERT_EQ(buf_size_datums * datum_size_bytes, tensor_layout.compute_packed_buffer_size_bytes(shape));
-            auto input_tensor = create_device_tensor(TensorSpec(shape, tensor_layout), device_);
+            ASSERT_EQ(buf_size_datums * datum_size_bytes, tensor_layout.impl().compute_packed_buffer_size_bytes(shape));
+            auto input_tensor = ttnn::create_device_tensor(TensorSpec(shape, tensor_layout), device_);
             ttnn::write_buffer(io_cq, input_tensor, {host_data});            // Write using cq 1
             auto write_event = ttnn::record_event(device_->mesh_command_queue(*io_cq));  // Record write on cq 1
             // Wait until cq 1 write is complete
@@ -136,14 +145,12 @@ TEST_F(MultiCommandQueueSingleDeviceFixture, TestAsyncRuntimeAllocatedBuffers) {
             // #43725 diag: record sqrt's output buffer address before `neg` reassigns output_tensor.
             const uint64_t dbg_S = static_cast<uint64_t>(output_tensor.buffer()->address());
 
-            auto dummy_buffer_0 =
-                tt::tt_metal::tensor_impl::allocate_device_buffer(device_, TensorSpec(shape, tensor_layout));
+            auto dummy_tensor_0 = ttnn::create_device_tensor(TensorSpec(shape, tensor_layout), device_);
 
             ttnn::with_command_queue_id(workload_dispatch_cq, [&]() { output_tensor = ttnn::neg(output_tensor); });
 
             // Allocate this buffer to stress test async allocation across op execution and explicit allocation
-            auto dummy_buffer_1 =
-                tt::tt_metal::tensor_impl::allocate_device_buffer(device_, TensorSpec(shape, tensor_layout));
+            auto dummy_tensor_1 = ttnn::create_device_tensor(TensorSpec(shape, tensor_layout), device_);
             // Record cq 0 prog execution
             auto workload_event = ttnn::record_event(device_->mesh_command_queue(*workload_dispatch_cq));
             // Wait until cq 0 prog execution is done
@@ -152,9 +159,9 @@ TEST_F(MultiCommandQueueSingleDeviceFixture, TestAsyncRuntimeAllocatedBuffers) {
             // #43725 diag: capture the buffer addresses in play right before the CQ1 readback. output_tensor
             // now holds neg's output (N), which is also the buffer the read below sources from.
             const uint64_t dbg_input = static_cast<uint64_t>(input_tensor.buffer()->address());
-            const uint64_t dbg_D0 = static_cast<uint64_t>(dummy_buffer_0->address());
+            const uint64_t dbg_D0 = static_cast<uint64_t>(dummy_tensor_0.buffer()->address());
             const uint64_t dbg_N = static_cast<uint64_t>(output_tensor.buffer()->address());
-            const uint64_t dbg_D1 = static_cast<uint64_t>(dummy_buffer_1->address());
+            const uint64_t dbg_D1 = static_cast<uint64_t>(dummy_tensor_1.buffer()->address());
 
             // Read using cq 1
             ttnn::read_buffer(io_cq, output_tensor, {readback_data});
@@ -202,7 +209,7 @@ TEST_F(MultiCommandQueueSingleDeviceFixture, TestAsyncRuntimeBufferDestructor) {
     TensorLayout tensor_layout(DataType::BFLOAT16, PageConfig(Layout::TILE), mem_cfg);
     TensorSpec tensor_spec(shape, tensor_layout);
     for (int loop = 0; loop < 100000; loop++) {
-        auto input_buffer_dummy = tt::tt_metal::tensor_impl::allocate_device_buffer(device_, tensor_spec);
+        auto input_tensor_dummy = ttnn::create_device_tensor(tensor_spec, device_);
     }
 }
 }  // namespace

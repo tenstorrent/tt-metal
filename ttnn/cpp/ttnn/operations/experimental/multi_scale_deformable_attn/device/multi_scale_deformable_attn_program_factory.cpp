@@ -6,15 +6,15 @@
 #include <cstdint>
 #include <vector>
 
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "hostdevcommon/kernel_structs.h"
 
 #include "multi_scale_deformable_attn_device_operation.hpp"
@@ -25,10 +25,8 @@ using namespace tt::tt_metal;
 
 namespace {
 
-uint32_t aligned_page_size(uint32_t raw_bytes, BufferType buffer_type) {
-    const uint32_t alignment = buffer_type == BufferType::DRAM ? tt::tt_metal::hal::get_dram_alignment()
-                                                               : tt::tt_metal::hal::get_l1_alignment();
-    return tt::round_up(raw_bytes, alignment);
+uint32_t aligned_page_size(const Tensor& tensor, uint32_t raw_bytes) {
+    return tt::align(raw_bytes, tensor.mesh_buffer().alignment());
 }
 
 }  // namespace
@@ -57,6 +55,10 @@ ProgramDescriptor MSDAOperation::create_descriptor(
     const uint32_t reduction_size = 4 * P;
 
     constexpr uint32_t TILE_MAX_ROWS = 32;
+    constexpr uint32_t TILE_WIDTH = 32;
+    // Number of tiles a D-wide query row spans (trailing tile half-filled
+    // when D % 32 == 16). Kernels derive the same value from their D CT arg.
+    const uint32_t n_d_tiles = (D + TILE_WIDTH - 1) / TILE_WIDTH;
 
     // Build the list of output tiles: each tile holds up to 32 contiguous
     // queries from a single batch index n. Q is not required to divide 32 —
@@ -82,10 +84,10 @@ ProgramDescriptor MSDAOperation::create_descriptor(
     const uint32_t attn_stick_raw = P * attn.element_size();
     const uint32_t output_stick_raw = D * output.element_size();
 
-    const uint32_t value_stick_aligned = aligned_page_size(value_stick_raw, value.buffer()->buffer_type());
-    const uint32_t grid_stick_aligned = aligned_page_size(grid_stick_raw, grid.buffer()->buffer_type());
-    const uint32_t attn_stick_aligned = aligned_page_size(attn_stick_raw, attn.buffer()->buffer_type());
-    const uint32_t output_stick_aligned = aligned_page_size(output_stick_raw, output.buffer()->buffer_type());
+    const uint32_t value_stick_aligned = aligned_page_size(value, value_stick_raw);
+    const uint32_t grid_stick_aligned = aligned_page_size(grid, grid_stick_raw);
+    const uint32_t attn_stick_aligned = aligned_page_size(attn, attn_stick_raw);
+    const uint32_t output_stick_aligned = aligned_page_size(output, output_stick_raw);
 
     // Tile size (bf16): 32 * 32 * 2 = 2048 bytes.
     const auto data_format = datatype_to_dataformat_converter(DataType::BFLOAT16);
@@ -129,11 +131,11 @@ ProgramDescriptor MSDAOperation::create_descriptor(
     push_cb(value_scratch_cb, TILE_MAX_ROWS, value_stick_aligned, value_fmt);
     push_cb(grid_cb, TILE_MAX_ROWS * P, grid_stick_aligned, grid_fmt);
     push_cb(attn_cb, TILE_MAX_ROWS, attn_stick_aligned, attn_fmt);
-    // Reader -> compute pipes: double-buffered tiles.
-    push_cb(input_tile_cb, 2, tile_nbytes, data_format);
+    // Reader -> compute pipes: double-buffered blocks of n_d_tiles tiles.
+    push_cb(input_tile_cb, 2 * n_d_tiles, tile_nbytes, data_format);
     push_cb(scalar_tile_cb, 2, tile_nbytes, data_format);
-    // Compute -> writer pipe: double-buffered tiles.
-    push_cb(output_tile_cb, 2, tile_nbytes, output_fmt);
+    // Compute -> writer pipe: double-buffered blocks of n_d_tiles tiles.
+    push_cb(output_tile_cb, 2 * n_d_tiles, tile_nbytes, output_fmt);
     // Writer-only scratch: 1 page.
     push_cb(output_scratch_cb, 1, output_stick_aligned, output_fmt);
 
@@ -154,9 +156,9 @@ ProgramDescriptor MSDAOperation::create_descriptor(
         attn_stick_aligned,
         static_cast<uint32_t>(operation_attributes.align_corners),
     };
-    TensorAccessorArgs(*value.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*grid.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*attn.buffer()).append_to(reader_ct);
+    TensorAccessorArgs(value.mesh_tensor()).append_to(reader_ct);
+    TensorAccessorArgs(grid.mesh_tensor()).append_to(reader_ct);
+    TensorAccessorArgs(attn.mesh_tensor()).append_to(reader_ct);
 
     KernelDescriptor reader_desc;
     reader_desc.kernel_source =
@@ -172,7 +174,7 @@ ProgramDescriptor MSDAOperation::create_descriptor(
         "ttnn/cpp/ttnn/operations/experimental/multi_scale_deformable_attn/device/kernels/compute/msda_compute.cpp";
     compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute_desc.core_ranges = all_cores;
-    compute_desc.compile_time_args = {input_tile_cb, scalar_tile_cb, output_tile_cb, reduction_size};
+    compute_desc.compile_time_args = {input_tile_cb, scalar_tile_cb, output_tile_cb, reduction_size, n_d_tiles};
     compute_desc.config = ComputeConfigDescriptor{};
 
     // Writer kernel descriptor.
@@ -180,8 +182,9 @@ ProgramDescriptor MSDAOperation::create_descriptor(
         output_tile_cb,
         output_scratch_cb,
         output_stick_aligned,
+        D,
     };
-    TensorAccessorArgs(*output.buffer()).append_to(writer_ct);
+    TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct);
 
     KernelDescriptor writer_desc;
     writer_desc.kernel_source =
@@ -207,14 +210,14 @@ ProgramDescriptor MSDAOperation::create_descriptor(
 
         KernelDescriptor::RTArgList reader_args;
         reader_args.reserve(4 + tiles_here * 3);
-        reader_args.push_back(value.buffer());
-        reader_args.push_back(grid.buffer());
-        reader_args.push_back(attn.buffer());
+        reader_args.push_back(value.mesh_tensor());
+        reader_args.push_back(grid.mesh_tensor());
+        reader_args.push_back(attn.mesh_tensor());
         reader_args.push_back(tiles_here);
 
         KernelDescriptor::RTArgList writer_args;
         writer_args.reserve(2 + tiles_here * 2);
-        writer_args.push_back(output.buffer());
+        writer_args.push_back(output.mesh_tensor());
         writer_args.push_back(tiles_here);
 
         for (uint32_t i = 0; i < tiles_here; ++i) {

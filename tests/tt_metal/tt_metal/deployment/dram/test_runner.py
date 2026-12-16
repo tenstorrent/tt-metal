@@ -6,13 +6,13 @@ from typing import Optional, AsyncIterator, Iterator, TextIO
 from dataclasses import dataclass, asdict
 from argparse import ArgumentParser
 from asyncio import StreamReader
-from dateutil import parser
 from enum import Enum, auto
 from sys import stdout
 import fileinput
 import asyncio
 import pprint
 import json
+import sys
 import re
 import os
 
@@ -353,6 +353,7 @@ async def main():
 
     logpath = opts.l if opts.l else None
     logf = open(logpath, "w") if logpath else None
+    exit_status = 0
 
     if opts.q:
         global print_logs
@@ -369,13 +370,15 @@ async def main():
         program = "build/test/tt_metal/unit_tests_deployment"
         args = ["--gtest_filter=*DramDeployment_*"]
 
-        env = os.environ
+        env = os.environ.copy()
+        # testend parsing relies on gtest's "(N ms)" suffix; force it on regardless of the caller's env.
+        env["GTEST_PRINT_TIME"] = "1"
         if not opts.v:
             env["TT_LOGGER_TYPES"] = "Test"
 
         proc = await asyncio.create_subprocess_exec(program, *args, stdout=asyncio.subprocess.PIPE, env=env)
 
-        p, evs = await asyncio.gather(proc.wait(), parse_logs(proc.stdout, logf))
+        exit_status, evs = await asyncio.gather(proc.wait(), parse_logs(proc.stdout, logf))
 
     # pprint.pp(evs)
     bdfs = {}
@@ -392,8 +395,21 @@ async def main():
 
     runs_to_jsonf(logfile, runs, sort_keys=True, indent=4)
 
+    # gtest exits 0 on skipped or unmatched tests, so every selected test must have actually passed.
+    if not opts.i:
+        # Skip gtest's "[----------]" / "[==========]" summary lines, which also match testend.
+        statuses = [r.status for r in runs if r.status[:1] not in ("-", "=")]
+        if not statuses or any(s != "OK" for s in statuses):
+            msg = f"DRAM tests did not pass (statuses: {', '.join(statuses) or 'none run'})"
+            print(msg, file=sys.stderr)
+            if logf:
+                print(msg, file=logf)
+            exit_status = exit_status or 1
+
     if logf:
         logf.close()
+
+    exit(exit_status)
 
 
 if __name__ == "__main__":

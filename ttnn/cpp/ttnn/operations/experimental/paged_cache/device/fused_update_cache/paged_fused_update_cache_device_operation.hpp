@@ -14,7 +14,6 @@
 #include "paged_fused_update_cache_device_operation_types.hpp"
 #include "paged_tiled_fused_update_cache_program_factory.hpp"
 #include "paged_row_major_fused_update_cache_program_factory.hpp"
-#include <tt-metalium/experimental/program_descriptor_patching.hpp>
 #include "ttnn/distributed/types.hpp"
 
 namespace ttnn::experimental::prim {
@@ -44,16 +43,6 @@ struct PagedFusedUpdateCacheDeviceOperation {
 
     static ttsl::hash::hash_t compute_program_hash(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
-
-    // update_idxs is excluded from the program hash (so decode steps that differ only in position
-    // cache-hit). The cache-write offsets it determines (cache_start_id, tile_update_offset_B) are
-    // DYNAMIC and re-applied to the cached program on every dispatch. Returns empty in index-tensor
-    // mode (positions read on-device) and for coords excluded from a mesh dispatch.
-    static std::vector<tt::tt_metal::DynamicRuntimeArg> get_dynamic_runtime_args(
-        const operation_attributes_t& operation_attributes,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
 }  // namespace ttnn::experimental::prim
@@ -71,6 +60,7 @@ ttnn::experimental::prim::PagedFusedUpdateCacheResult paged_fused_update_cache(
     const std::optional<const Tensor>& page_table,
     uint32_t batch_offset,
     std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
-    const std::optional<const std::set<ttnn::MeshCoordinate>>& mesh_coords);
+    const std::optional<const std::set<ttnn::MeshCoordinate>>& mesh_coords,
+    uint32_t rows_per_user = 1);
 
 }  // namespace ttnn::prim

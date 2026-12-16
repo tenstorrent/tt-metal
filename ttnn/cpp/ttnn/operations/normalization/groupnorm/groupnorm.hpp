@@ -18,7 +18,6 @@ Tensor group_norm(
     const std::optional<Tensor>& input_mask = std::nullopt,
     const std::optional<Tensor>& weight = std::nullopt,
     const std::optional<Tensor>& bias = std::nullopt,
-    const std::optional<Tensor>& reciprocals = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     std::optional<DataType> dtype = std::nullopt,
     std::optional<CoreGrid> core_grid = std::nullopt,
@@ -27,6 +26,8 @@ Tensor group_norm(
     std::optional<int> num_out_blocks = std::nullopt,
     std::optional<DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
     const std::optional<Tensor>& negative_mask = std::nullopt,
-    bool use_welford = false);
+    bool use_welford = false,
+    const std::optional<Tensor>& mean = std::nullopt,
+    const std::optional<Tensor>& rstd = std::nullopt);
 
 }  // namespace ttnn

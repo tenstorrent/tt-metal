@@ -11,22 +11,23 @@
 
 #include "gtest/gtest.h"
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <ttnn/distributed/distributed_configs.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <internal/mesh_device.hpp>
 #include <tt_stl/small_vector.hpp>
 
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
@@ -46,11 +47,10 @@ using ::tt::tt_metal::DataType;
 using ::tt::tt_metal::Layout;
 using ::tt::tt_metal::MemoryConfig;
 using ::tt::tt_metal::PageConfig;
-using ::tt::tt_metal::Tensor;
 using ::tt::tt_metal::TensorLayout;
 using ::tt::tt_metal::TensorMemoryLayout;
-using ::tt::tt_metal::TensorSpec;
 using ::tt::tt_metal::distributed::MeshMapperConfig;
+using ttnn::Tensor;
 
 // The Bytes path runs the service's internal mapper on the borrowed input; the
 // Tensor path expects the caller to have already distributed via an equivalent mapper.
@@ -75,12 +75,12 @@ struct H2DServiceCase {
 tt::tt_metal::distributed::MeshWorkload build_worker_workload(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
     const tt::tt_metal::H2DStreamService& service,
-    const tt::tt_metal::Tensor& output_tensor,
-    const CoreRange& worker_cores,
+    const ttnn::Tensor& output_tensor,
+    const tt::tt_metal::CoreRange& worker_cores,
     uint32_t metadata_size_bytes,
     uint32_t metadata_input_addr,
     uint32_t metadata_output_addr) {
-    const tt::tt_metal::Tensor& input_tensor = service.get_backing_tensor();
+    const ttnn::Tensor& input_tensor = service.get_backing_tensor();
     auto* input_buf = input_tensor.buffer();
     auto* output_buf = output_tensor.buffer();
     TT_FATAL(input_buf != nullptr, "build_worker_workload: input tensor has no buffer");
@@ -117,15 +117,15 @@ tt::tt_metal::distributed::MeshWorkload build_worker_workload(
 
     tt::tt_metal::distributed::MeshWorkload worker_workload;
     for (const auto& coord : coords) {
-        auto* device = mesh_device->get_device(coord);
+        auto* device = tt::tt_metal::internal::get_device(*mesh_device, coord);
 
         // Service-core physical NoC coords and consumed-counter address both vary per device.
-        const CoreCoord service_logical = service.get_service_core(coord);
-        const CoreCoord service_phys = device->worker_core_from_logical_core(service_logical);
+        const tt::tt_metal::CoreCoord service_logical = service.get_service_core(coord);
+        const tt::tt_metal::CoreCoord service_phys = device->worker_core_from_logical_core(service_logical);
         const uint32_t consumed_counter_addr =
             static_cast<uint32_t>(service.get_consumed_counter_addr(coord));
 
-        auto program = tt::tt_metal::CreateProgram();
+        auto program = tt::tt_metal::CreateProgram(*mesh_device);
 
         auto cb_cfg = tt::tt_metal::CircularBufferConfig(
                           page_size, {{scratch_cb_index, tt::DataFormat::UInt32}})
@@ -160,7 +160,7 @@ tt::tt_metal::distributed::MeshWorkload build_worker_workload(
         uint32_t worker_idx = 0;
         for (uint32_t y = worker_cores.start_coord.y; y <= worker_cores.end_coord.y; ++y) {
             for (uint32_t x = worker_cores.start_coord.x; x <= worker_cores.end_coord.x; ++x) {
-                const CoreCoord core{x, y};
+                const tt::tt_metal::CoreCoord core{x, y};
                 const uint32_t start_page = worker_idx * pages_per_worker;
                 const uint32_t end_page = start_page + pages_per_worker;
                 tt::tt_metal::SetRuntimeArgs(
@@ -189,7 +189,7 @@ void run_h2d_stream_service_case(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
     const H2DServiceCase& cs,
     InputPath input_path,
-    std::optional<CoreRange> worker_cores = std::nullopt,
+    std::optional<tt::tt_metal::CoreRange> worker_cores = std::nullopt,
     uint32_t num_iterations = 2) {
     SCOPED_TRACE(
         ::testing::Message() << "global_shape=" << cs.global_shape
@@ -201,7 +201,7 @@ void run_h2d_stream_service_case(
         DataType::UINT32,
         PageConfig(Layout::ROW_MAJOR),
         MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM, std::nullopt});
-    const auto global_spec = TensorSpec(cs.global_shape, tensor_layout);
+    const auto global_spec = tt::tt_metal::TensorSpec(cs.global_shape, tensor_layout);
 
     tt::tt_metal::H2DStreamService::Config cfg{
         .global_spec = global_spec,
@@ -219,14 +219,14 @@ void run_h2d_stream_service_case(
     ASSERT_NE(service.get_backing_tensor().buffer(), nullptr);
     ASSERT_EQ(service.get_sockets().size(), mesh_device->num_devices());
 
-    std::optional<tt::tt_metal::Tensor> output_tensor;
+    std::optional<ttnn::Tensor> output_tensor;
     tt::tt_metal::distributed::MeshWorkload worker_workload;
     std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> metadata_output_buffer;
     tt::tt_metal::DeviceAddr metadata_output_addr = 0;
     if (worker_cores.has_value()) {
         const auto& backing = service.get_backing_tensor();
-        output_tensor.emplace(tt::tt_metal::create_device_tensor(
-            backing.tensor_spec(), mesh_device.get(), backing.tensor_topology()));
+        output_tensor.emplace(
+            ttnn::create_device_tensor(backing.tensor_spec(), mesh_device.get(), backing.tensor_topology()));
 
         if (cs.metadata_size_bytes > 0) {
             const uint32_t l1_align = tt::tt_metal::hal::get_l1_alignment();
@@ -285,8 +285,8 @@ void run_h2d_stream_service_case(
 
     auto consume_one = [&]() {
         tt::tt_metal::distributed::EnqueueMeshWorkload(
-            mesh_device->mesh_command_queue(), worker_workload, /*blocking=*/false);
-        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue());
+            mesh_device->mesh_command_queue(0), worker_workload, /*blocking=*/false);
+        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue(0));
     };
 
     auto verify = [&](const std::vector<uint32_t>& src, const std::vector<std::byte>& expected_meta) {
@@ -314,14 +314,14 @@ void run_h2d_stream_service_case(
             EXPECT_EQ(readback, expected) << "contents mismatch at coord " << coord;
 
             if (cs.metadata_size_bytes > 0) {
-                auto* d = mesh_device->get_device(coord);
+                auto* d = tt::tt_metal::internal::get_device(*mesh_device, coord);
                 const auto* exp_meta_u8 = reinterpret_cast<const uint8_t*>(expected_meta.data());
                 const std::vector<uint8_t> expected_meta_u8(exp_meta_u8, exp_meta_u8 + expected_meta.size());
 
                 // Read from the worker-owned output region, not the service-owned input region.
                 for (uint32_t y = worker_cores->start_coord.y; y <= worker_cores->end_coord.y; ++y) {
                     for (uint32_t x = worker_cores->start_coord.x; x <= worker_cores->end_coord.x; ++x) {
-                        const CoreCoord worker_logical{x, y};
+                        const tt::tt_metal::CoreCoord worker_logical{x, y};
                         std::vector<uint8_t> meta_readback(cs.metadata_size_bytes);
                         tt::tt_metal::detail::ReadFromDeviceL1(
                             d,
@@ -531,7 +531,7 @@ TEST_F(H2DStreamServiceTest, Replicated_WorkerSync_Sweep) {
     struct Row {
         uint32_t per_row_size;
         uint32_t N;  // tensor pages per device; must satisfy N % num_workers == 0
-        CoreRange worker_cores;
+        tt::tt_metal::CoreRange worker_cores;
         uint32_t num_iterations;
         uint32_t metadata_size_bytes;  // 0 = disabled; must be <= smallest socket_page_size in chunkings
         const char* label;
@@ -542,16 +542,46 @@ TEST_F(H2DStreamServiceTest, Replicated_WorkerSync_Sweep) {
         const char* label;
     };
     const Row rows[] = {
-        {640, 16, CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}, 20, 0, "4_workers_row"},
+        {640,
+         16,
+         tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{3, 0}},
+         20,
+         0,
+         "4_workers_row"},
         // Single worker exercises the num_workers==1 degenerate-multicast path.
-        {640, 16, CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}, 20, 0, "1_worker"},
+        {640,
+         16,
+         tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{0, 0}},
+         20,
+         0,
+         "1_worker"},
         // Full 12x10 grid = 120 cores; N bumped to 120 to keep divisibility.
-        {640, 120, CoreRange{CoreCoord{0, 0}, CoreCoord{11, 9}}, 100, 0, "120_workers_full_grid"},
+        {640,
+         120,
+         tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{11, 9}},
+         100,
+         0,
+         "120_workers_full_grid"},
 
-        {640, 16, CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}, 20, 16, "4_workers_meta_16B"},
-        {640, 16, CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}, 20, 256, "4_workers_meta_256B"},
+        {640,
+         16,
+         tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{3, 0}},
+         20,
+         16,
+         "4_workers_meta_16B"},
+        {640,
+         16,
+         tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{3, 0}},
+         20,
+         256,
+         "4_workers_meta_256B"},
         // Just under socket_page_size=2560 in max_coalesce_pages=1: host pads only 16 B of zeros.
-        {640, 16, CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}, 20, 2544, "4_workers_meta_near_page"},
+        {640,
+         16,
+         tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{3, 0}},
+         20,
+         2544,
+         "4_workers_meta_near_page"},
     };
     const Chunking chunkings[] = {
         {1, 1, "cb1_fifo1"},
@@ -603,7 +633,7 @@ TEST_F(H2DStreamServiceTest, Sharded_WorkerSync_Sweep) {
     struct Row {
         uint32_t per_row_size;
         uint32_t N;  // per-device page count; must satisfy N % num_workers == 0
-        CoreRange worker_cores;
+        tt::tt_metal::CoreRange worker_cores;
         uint32_t metadata_size_bytes;  // 0 = disabled; must be <= smallest socket_page_size in chunkings
         const char* label;
     };
@@ -613,15 +643,39 @@ TEST_F(H2DStreamServiceTest, Sharded_WorkerSync_Sweep) {
         const char* label;
     };
     const Row rows[] = {
-        Row{640, 16, CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}, 0, "4_workers_row"},
+        Row{640,
+            16,
+            tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{3, 0}},
+            0,
+            "4_workers_row"},
         // Single worker exercises the num_workers==1 degenerate-multicast path.
-        Row{640, 16, CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}, 0, "1_worker"},
+        Row{640,
+            16,
+            tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{0, 0}},
+            0,
+            "1_worker"},
         // Full 12x10 grid = 120 cores; N bumped to 120 to keep divisibility.
-        Row{640, 120, CoreRange{CoreCoord{0, 0}, CoreCoord{11, 9}}, 0, "120_workers_full_grid"},
+        Row{640,
+            120,
+            tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{11, 9}},
+            0,
+            "120_workers_full_grid"},
 
-        Row{640, 16, CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}, 16, "4_workers_meta_16B"},
-        Row{640, 16, CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}, 256, "4_workers_meta_256B"},
-        Row{640, 16, CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}, 2544, "4_workers_meta_near_page"},
+        Row{640,
+            16,
+            tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{3, 0}},
+            16,
+            "4_workers_meta_16B"},
+        Row{640,
+            16,
+            tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{3, 0}},
+            256,
+            "4_workers_meta_256B"},
+        Row{640,
+            16,
+            tt::tt_metal::CoreRange{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{3, 0}},
+            2544,
+            "4_workers_meta_near_page"},
     };
     const Chunking chunkings[] = {
         {1, 1, "cb1_fifo1"},
@@ -731,9 +785,9 @@ TEST_F(H2DStreamServiceTest, MultiThreadedHostPush_Sweep) {
     }
 
     // 4 workers; N=16 is divisible by 4.
-    const CoreRange worker_row{CoreCoord{0, 0}, CoreCoord{3, 0}};
+    const tt::tt_metal::CoreRange worker_row{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{3, 0}};
     struct Scenario {
-        std::optional<CoreRange> workers;
+        std::optional<tt::tt_metal::CoreRange> workers;
         uint32_t metadata_size_bytes;
         const char* label;
     };
@@ -861,7 +915,7 @@ TEST_F(H2DStreamServiceTest, Preprocessor_RingSDPAReshuffle) {
         DataType::UINT32,
         PageConfig(Layout::ROW_MAJOR),
         MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM, std::nullopt});
-    const auto global_spec = TensorSpec(global_shape, tensor_layout);
+    const auto global_spec = tt::tt_metal::TensorSpec(global_shape, tensor_layout);
 
     uint32_t current_chunk_P_aligned = 0;
     auto preprocessor = [N_C, &current_chunk_P_aligned](

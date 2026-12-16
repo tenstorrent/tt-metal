@@ -5,12 +5,14 @@
 #pragma once
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/sub_device_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include "tt-metalium/kernel_types.hpp"
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include "tt-metalium/workload/legacy/kernel_types.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include "tt_metal/test_utils/df/df.hpp"
 #include "tt_metal/test_utils/env_vars.hpp"
 
@@ -26,15 +28,14 @@
 #include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
 
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_device_view.hpp>
-#include <tt-metalium/tt_metal_profiler.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
 #include "ttnn/operations/experimental/reshape/view.hpp"
-#include <tt-metalium/system_mesh.hpp>
-#include <tt-metalium/tile.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
 
-#include <umd/device/types/arch.hpp>
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-umd/types/arch.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "gtest/gtest.h"
 #include "common/tt_backend_api_types.hpp"
 
@@ -48,6 +49,7 @@ using namespace tt;
 using namespace tt::tt_metal;
 using namespace tt::test_utils;
 using namespace tt::test_utils::df;
+using ttnn::Tensor;
 
 enum TwoInputReaderKernelWriteMode { LOCAL_WRITEBACK, FABRIC_UNICAST, FABRIC_MULTICAST };
 
@@ -306,18 +308,18 @@ inline void run_workloads(
     if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE")) {
         for (size_t i = 0; i < num_workloads; i++) {
             threads.emplace_back(std::thread([&] {
-                tt_metal::distributed::EnqueueMeshWorkload(devices.at(i)->mesh_command_queue(), workloads.at(i), true);
+                tt_metal::distributed::EnqueueMeshWorkload(devices.at(i)->mesh_command_queue(0), workloads.at(i), true);
             }));
         }
 
         std::ranges::for_each(threads, [](std::thread& t) { t.join(); });
     } else {
         for (size_t i = 0; i < num_workloads; i++) {
-            tt_metal::distributed::EnqueueMeshWorkload(devices.at(i)->mesh_command_queue(), workloads.at(i), false);
+            tt_metal::distributed::EnqueueMeshWorkload(devices.at(i)->mesh_command_queue(0), workloads.at(i), false);
         }
 
         for (size_t i = 0; i < num_workloads; i++) {
-            tt_metal::distributed::Finish(devices.at(i)->mesh_command_queue());
+            tt_metal::distributed::Finish(devices.at(i)->mesh_command_queue(0));
         }
     }
 }
@@ -382,13 +384,13 @@ bool RunPipelinedWorkersTest(
 
     const auto cb_index = tt::CB::c_in0;
 
-    Program program = tt::tt_metal::CreateProgram();
-
     MeshFabric1DFixture test_fixture;
     auto full_mesh_device = test_fixture.mesh_device_;
 
     std::shared_ptr<distributed::MeshDevice> mesh_device =
         full_mesh_device->create_submesh(MeshShape(1, 1), MeshCoordinate(0, 0));
+
+    Program program = tt::tt_metal::CreateProgram(*mesh_device);
 
     // General setup is as follows:
     // Worker 1 reads input tensor as a sequence of slices - it forwards to an output tensor and after each slice, it
@@ -411,10 +413,10 @@ bool RunPipelinedWorkersTest(
         TT_FATAL(num_workers_per_stage[i] < 8, "Must have at most 8 workers per stage");
     }
 
-    std::vector<TensorSpec> tensor_specs;
+    std::vector<tt::tt_metal::TensorSpec> tensor_specs;
     tensor_specs.reserve(num_stages + 1);
     for (size_t i = 0; i < num_stages + 1; ++i) {
-        tensor_specs.push_back(TensorSpec(
+        tensor_specs.push_back(tt::tt_metal::TensorSpec(
             tensor_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), mem_configs[i])));
     }
 
@@ -434,7 +436,8 @@ bool RunPipelinedWorkersTest(
     TT_FATAL(mem_configs.size() == num_tensors, "Must have a memory config for each tensor");
     for (size_t i = 0; i < num_tensors; i++) {
         device_tensors.push_back(host_tensors[i].to_device(mesh_device.get(), mem_configs[i]));
-        log_info(tt::LogTest, "Tensor[{}] allocated starting at address {}", i, device_tensors[i].buffer()->address());
+        log_info(
+            tt::LogTest, "Tensor[{}] allocated starting at address {}", i, device_tensors[i].mesh_buffer().address());
     }
     TT_FATAL(
         device_tensors.size() == num_tensors,
@@ -482,26 +485,18 @@ bool RunPipelinedWorkersTest(
         }
     }
 
-    constexpr size_t num_command_streams = 1;
     std::vector<KernelHandle> reader_kernels;
     std::vector<KernelHandle> writer_kernels;
     // Create the kernel handles for each pipeline stage
     for (size_t stage = 0; stage < num_stages; stage++) {
         auto reader_kernel = ttnn::ccl::worker_detail::generate_multi_command_stream_kernel_ct_args(
-            program,
-            {tt::CB::c_in0},
-            {&device_tensors[stage]},
-            pipeline_stage_worker_cores[stage],
-            tt_metal::ReaderDataMovementConfig{},
-            num_command_streams);
+            program, device_tensors[stage], pipeline_stage_worker_cores[stage], tt_metal::ReaderDataMovementConfig{});
         reader_kernels.push_back(reader_kernel);
         auto writer_kernel = ttnn::ccl::worker_detail::generate_multi_command_stream_kernel_ct_args(
             program,
-            {tt::CB::c_in0},
-            {&device_tensors[stage + 1]},
+            device_tensors[stage + 1],
             pipeline_stage_worker_cores[stage],
-            tt_metal::WriterDataMovementConfig{},
-            num_command_streams);
+            tt_metal::WriterDataMovementConfig{});
         writer_kernels.push_back(writer_kernel);
     }
 
@@ -605,29 +600,19 @@ bool RunPipelinedWorkersTest(
             ttnn::ccl::worker_detail::generate_multi_input_command_stream_kernel_rt_args(
                 program,
                 reader_kernels[stage],
-                {&device_tensors[stage]},
-                {page_size_bytes},
-                mesh_device->get_devices()[0],
-                0,  // link = 0, don't care, since we aren't specifying connections
+                device_tensors[stage],
+                page_size_bytes,
                 cb_packet_size_in_pages,
                 {worker_cores.at(worker)},
-                reader_cmd_stream,
-                std::nullopt,
-                std::nullopt,
-                std::nullopt);
+                reader_cmd_stream);
             ttnn::ccl::worker_detail::generate_multi_input_command_stream_kernel_rt_args(
                 program,
                 writer_kernels[stage],
-                {&device_tensors[stage + 1]},
-                {page_size_bytes},
-                mesh_device->get_devices()[0],
-                0,  // link = 0, don't care, since we aren't specifying connections
+                device_tensors[stage + 1],
+                page_size_bytes,
                 cb_packet_size_in_pages,
                 {worker_cores.at(worker)},
-                writer_cmd_stream,
-                std::nullopt,
-                std::nullopt,
-                std::nullopt);
+                writer_cmd_stream);
         }
     }
     std::vector<tt::tt_metal::distributed::MeshWorkload> mesh_workloads(1);

@@ -24,6 +24,11 @@ void DropoutDeviceOperation::validate_on_program_cache_miss(
     const auto& input_tensor = tensor_args.input;
     const auto& preallocated_output_tensor = tensor_args.preallocated_output;
 
+    // torch rejects a dropout probability outside [0, 1]. The program factory bakes
+    // (uint32_t)(INT_MAX * prob) as a compile-time arg, which wraps for out-of-range or NaN
+    // values, so a bad probability silently changes which elements are dropped.
+    TT_FATAL(args.prob >= 0.0f && args.prob <= 1.0f, "Dropout probability must be in [0, 1], got {}", args.prob);
+
     auto out_memory_config = args.output_memory_config;
     auto output_datatype = args.output_dtype;
     if (preallocated_output_tensor.has_value()) {
@@ -42,7 +47,7 @@ void DropoutDeviceOperation::validate_on_program_cache_miss(
         static_cast<int>(input_tensor.storage_type()));
 
     TT_FATAL(
-        input_tensor.buffer() != nullptr,
+        input_tensor.is_allocated(),
         "Operands to dropout need to be allocated in buffers on the device. Buffer is null.");
 
     TT_FATAL(
@@ -66,13 +71,13 @@ void DropoutDeviceOperation::validate_on_program_cache_miss(
     }
 
     if (preallocated_output_tensor.has_value()) {
-        const auto computed_output_shape = compute_output_specs(args, tensor_args).logical_shape();
-        const auto preallocated_output_shape = preallocated_output_tensor.value().logical_shape();
+        // Match the input. compute_output_specs returns the preallocated tensor.
+        const auto preallocated_output_shape = preallocated_output_tensor->logical_shape();
         TT_FATAL(
-            preallocated_output_shape == computed_output_shape,
-            "When preallocted output tensor is used, Dropout operation requires its shape to match the computed "
-            "shape. Computed shape: {}, Shape in preallocated output tensor: {}",
-            computed_output_shape,
+            preallocated_output_shape == input_tensor.logical_shape(),
+            "When preallocated output tensor is used, Dropout operation requires its shape to match the input "
+            "shape. Input shape: {}, Shape in preallocated output tensor: {}",
+            input_tensor.logical_shape(),
             preallocated_output_shape);
 
         if (!input_tensor.is_sharded()) {
@@ -83,7 +88,7 @@ void DropoutDeviceOperation::validate_on_program_cache_miss(
     }
 }
 
-TensorSpec DropoutDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec DropoutDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     if (tensor_args.preallocated_output.has_value()) {
         return tensor_args.preallocated_output->tensor_spec();
@@ -95,7 +100,8 @@ TensorSpec DropoutDeviceOperation::compute_output_specs(
     }
 
     const auto output_shape = tensor_args.input.logical_shape();
-    return TensorSpec(output_shape, TensorLayout(args.output_dtype, output_layout, args.output_memory_config));
+    return tt::tt_metal::TensorSpec(
+        output_shape, TensorLayout(args.output_dtype, output_layout, args.output_memory_config));
 }
 
 Tensor DropoutDeviceOperation::create_output_tensors(

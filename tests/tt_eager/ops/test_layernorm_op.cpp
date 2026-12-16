@@ -9,9 +9,9 @@
 #include <exception>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/shape.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
 #include "ttnn/operations/normalization/layernorm/layernorm.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -22,6 +22,7 @@ class IDevice;
 
 using namespace tt;
 using namespace tt::tt_metal;
+using ttnn::Tensor;
 using namespace constants;
 
 //////////////////////////////////////////////////////////////////////////////////////////

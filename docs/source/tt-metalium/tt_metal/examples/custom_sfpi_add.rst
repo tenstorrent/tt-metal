@@ -32,13 +32,13 @@ The host-side setup for this custom SFPI example follows the standard pattern: d
     auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
     // Submit work via the mesh command queue: uploads/downloads and program execution
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     // Allocate mesh buffers: two inputs + one output (replicated across mesh)
     auto src0_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_config, mesh_device.get());
     auto src1_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_config, mesh_device.get());
     auto dst_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_config, mesh_device.get());
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device);
 
     // Create mesh workload for program execution across the mesh
     distributed::MeshWorkload workload;
@@ -123,7 +123,8 @@ The overall flow follows the same pattern as other compute kernels:
         constexpr auto cb_in1 = tt::CBIndex::c_1;
         constexpr auto cb_out0 = tt::CBIndex::c_16;
 
-        init_sfpu(cb_in0, cb_out0);
+        compute_kernel_hw_startup(cb_in0, cb_out0);
+        copy_init(cb_in0);
 
         for (uint32_t i = 0; i < n_tiles; i++) {
             cb_wait_front(cb_in0, 1);

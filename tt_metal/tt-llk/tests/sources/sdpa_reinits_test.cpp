@@ -40,12 +40,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_unpack_hw_configure_<false>(unpack_a_src_format0, unpack_b_src_format0, unpack_a_dst_format0, unpack_b_dst_format0, 16, 16, 4, 4, 128, 128);
     for (std::uint32_t batch = 0; batch < 1; ++batch)
     {
-        _llk_unpack_AB_matmul_init_<>(false, 1, 1, 1, 16, 16);
+        _llk_unpack_AB_matmul_init_<>(false, 1, 1, 1);
         {
             const std::uint32_t mt = batch;
             for (std::uint32_t kt = 0; kt < 1; ++kt)
             {
-                _llk_unpack_AB_matmul_<>(L1_ADDRESS(buffer_A0[0]), L1_ADDRESS(buffer_B0[0]), mt * 1 + kt, kt * 1, 128, 128, false, false, 1, 1, 1);
+                _llk_unpack_AB_matmul_<>(
+                    L1_ADDRESS(buffer_A0[0]),
+                    L1_ADDRESS(buffer_B0[0]),
+                    mt * 1 + kt,
+                    kt * 1,
+                    128,
+                    128,
+                    ckernel::DEFAULT_TENSOR_SHAPE,
+                    ckernel::DEFAULT_TENSOR_SHAPE,
+                    1,
+                    1,
+                    1);
             }
         }
     }
@@ -62,7 +73,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     t6_semaphore_get<>(semaphore::PACK_DONE);
     for (std::uint32_t batch = 0; batch < 1; ++batch)
     {
-        _llk_unpack_AB_reduce_block_max_row_init_<1, false>();
+        _llk_unpack_AB_reduce_block_max_row_init_<1, false>(ckernel::DEFAULT_TENSOR_SHAPE);
         if ((batch * 1 + 0) % 1 == 0)
         {
             _llk_unpack_AB_reduce_block_max_row_(L1_ADDRESS(buffer_A1[batch * 1 + 0]), L1_ADDRESS(buffer_B1[batch * 1 + 0]));
@@ -98,12 +109,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
     t6_semaphore_get<>(semaphore::PACK_DONE);
     for (std::uint32_t batch = 0; batch < 1; ++batch)
     {
-        _llk_unpack_AB_matmul_init_<>(false, 1, 1, 1, 16, 16);
+        _llk_unpack_AB_matmul_init_<>(false, 1, 1, 1);
         {
             const std::uint32_t mt = batch;
             for (std::uint32_t kt = 0; kt < 1; ++kt)
             {
-                _llk_unpack_AB_matmul_<>(L1_ADDRESS(buffer_A3[0]), L1_ADDRESS(buffer_B3[0]), mt * 1 + kt, kt * 1, 128, 128, false, false, 1, 1, 1);
+                _llk_unpack_AB_matmul_<>(
+                    L1_ADDRESS(buffer_A3[0]),
+                    L1_ADDRESS(buffer_B3[0]),
+                    mt * 1 + kt,
+                    kt * 1,
+                    128,
+                    128,
+                    ckernel::DEFAULT_TENSOR_SHAPE,
+                    ckernel::DEFAULT_TENSOR_SHAPE,
+                    1,
+                    1,
+                    1);
             }
         }
     }
@@ -124,7 +146,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr DstSync dest_sync0     = DstSync::SyncHalf;
     _llk_math_hw_configure_<false>(math_format0, math_format0);
     _llk_math_pack_sync_init_<dest_sync0, false>();
-    _llk_math_reduce_block_max_row_init_<1, false>();
+    _llk_math_reduce_block_max_row_init_<1, false>(ckernel::DEFAULT_TENSOR_SHAPE);
 
     // Operation 0: Matmul FPU - Using experimental custom no-mop API
     _llk_math_matmul_init_no_mop_<ckernel::MathFidelity::LoFi, 0>(TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false, 0, 1, 1);
@@ -145,12 +167,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_math_pack_sync_init_<dest_sync1, false>();
 
     // Custom addr_mod reinit for reduce_block_max_row (full init done in Operation 0)
-    _llk_math_reduce_block_max_row_reinit_wrapper_<1 /* block_ct_dim */, false /* is_fp32_dest_acc_en */>();
+    _llk_math_reduce_block_max_row_reinit_wrapper_<1 /* block_ct_dim */, false /* is_fp32_dest_acc_en */>(ckernel::DEFAULT_TENSOR_SHAPE);
 
     for (std::uint32_t batch = 0; batch < 1; ++batch)
     {
         _llk_math_wait_for_dest_available_<dest_sync1>();
-        _llk_math_reduce_block_max_row_<1, false>(0);
+        _llk_math_reduce_block_max_row_<1, false>(0, ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_math_dest_section_done_<dest_sync1, false>();
     }
 
@@ -186,7 +208,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_math_pack_sync_init_<dest_sync3, false>();
 
     // Operation 3: Matmul FPU - Using experimental custom no-mop API
-    // _llk_math_matmul_init_<0, 0>(TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false, 0, 1, 1);
+    // _llk_math_matmul_init_<0, 0>(ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE, 0, 1, 1);
 
     matmul_configure_addrmod_reinit();
 

@@ -27,8 +27,14 @@ void validate_tensors(
     const auto& input = tensor_args.input;
     const auto& output = tensor_args.output;
 
-    check_tensor(input, "moreh_abs_pow", "input", {DataType::BFLOAT16, DataType::INT32});
-    check_tensor(output, "moreh_abs_pow", "output", {DataType::BFLOAT16, DataType::INT32});
+    check_tensor(input, "moreh_abs_pow", "input", {DataType::BFLOAT16});
+    // The program uses the input's data format for every buffer, including the output.
+    TT_FATAL(
+        !output.has_value() || output->dtype() == input.dtype(),
+        "moreh_abs_pow output dtype ({}) must match the input dtype ({})",
+        output.has_value() ? output->dtype() : input.dtype(),
+        input.dtype());
+    check_tensor(output, "moreh_abs_pow", "output", {DataType::BFLOAT16});
 }
 
 void MorehAbsPowOperation::validate_on_program_cache_miss(
@@ -42,7 +48,7 @@ MorehAbsPowOperation::spec_return_value_t MorehAbsPowOperation::compute_output_s
         return tensor_args.output->tensor_spec();
     }
     const auto& input = tensor_args.input;
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         input.logical_shape(),
         TensorLayout(input.dtype(), PageConfig(input.layout()), operation_attributes.memory_config));
 }

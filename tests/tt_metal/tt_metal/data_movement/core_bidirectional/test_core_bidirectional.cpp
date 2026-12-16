@@ -2,14 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "multi_device_fixture.hpp"
+#include "device_fixture.hpp"
 #include "tt_metal/test_utils/comparison.hpp"
 #include "tt_metal/test_utils/stimulus.hpp"
 #include "tt_metal/test_utils/print_helpers.hpp"
 #include "dm_common.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <distributed/mesh_device_impl.hpp>
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 namespace tt::tt_metal {
 
@@ -40,13 +41,11 @@ struct CoreBidirectionalConfig {
 /// @param mesh_device - MeshDevice to run the test on
 /// @param test_config - Configuration of the test -- see struct
 /// @return
-bool run_dm(const shared_ptr<distributed::MeshDevice>& mesh_device, const CoreBidirectionalConfig& test_config) {
-    // Get the actual device for this single-device test
-    IDevice* device = mesh_device->impl().get_device(0);
+bool run_dm(distributed::MeshDevice& mesh_device, const CoreBidirectionalConfig& test_config) {
     /* ================ SETUP ================ */
 
     // Program
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh_device);
 
     // Buffer Parameters
     const size_t bytes_per_transaction = test_config.pages_per_transaction * test_config.bytes_per_page;
@@ -67,7 +66,7 @@ bool run_dm(const shared_ptr<distributed::MeshDevice>& mesh_device, const CoreBi
     uint32_t l1_base_read_address = l1_base_write_address + (master_l1_info.size / 2);
 
     // Physical Core Coordinates
-    CoreCoord physical_subordinate_core = device->worker_core_from_logical_core(test_config.subordinate_core_coord);
+    CoreCoord physical_subordinate_core = mesh_device.worker_core_from_logical_core(test_config.subordinate_core_coord);
     uint32_t packed_subordinate_core_coordinates =
         physical_subordinate_core.x << 16 | (physical_subordinate_core.y & 0xFFFF);
 
@@ -75,7 +74,58 @@ bool run_dm(const shared_ptr<distributed::MeshDevice>& mesh_device, const CoreBi
 
     std::string kernels_dir = "tests/tt_metal/tt_metal/data_movement/core_bidirectional/kernels/";
 
-    if (test_config.same_kernel) {
+    if (mesh_device.arch() == tt::ARCH::QUASAR) {
+        // Quasar has no legacy kernels: the same kernels as a Metal 2.0 program, with named compile-time args.
+        Group<KernelSpec> kernels;
+        if (test_config.same_kernel) {
+            kernels.push_back(KernelSpec{
+                .unique_id = KernelSpecName{"sender_and_requestor"},
+                .source = kernels_dir + "sender_and_requestor_2_0.cpp",
+                .num_threads = 1,
+                .compile_time_args =
+                    {{"test_id", test_config.test_id},
+                     {"l1_local_write_addr", l1_base_write_address},
+                     {"l1_local_read_addr", l1_base_read_address},
+                     {"num_of_transactions", test_config.num_of_transactions},
+                     {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
+                     {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates},
+                     {"write_vc", test_config.write_vc}},
+                .hw_config = DataMovementHardwareConfig{},
+            });
+        } else {
+            kernels.push_back(KernelSpec{
+                .unique_id = KernelSpecName{"sender"},
+                .source = kernels_dir + "sender_2_0.cpp",
+                .num_threads = 1,
+                .compile_time_args =
+                    {{"test_id", test_config.test_id},
+                     {"l1_local_write_addr", l1_base_write_address},
+                     {"num_of_transactions", test_config.num_of_transactions},
+                     {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
+                     {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates},
+                     {"write_vc", test_config.write_vc}},
+                .hw_config = DataMovementHardwareConfig{},
+            });
+            kernels.push_back(KernelSpec{
+                .unique_id = KernelSpecName{"requestor"},
+                .source = kernels_dir + "requestor_2_0.cpp",
+                .num_threads = 1,
+                .compile_time_args =
+                    {{"test_id", test_config.test_id},
+                     {"l1_local_read_addr", l1_base_read_address},
+                     {"num_of_transactions", test_config.num_of_transactions},
+                     {"bytes_per_transaction", (uint32_t)bytes_per_transaction},
+                     {"packed_subordinate_core_coordinates", packed_subordinate_core_coordinates}},
+                .hw_config = DataMovementHardwareConfig{},
+            });
+        }
+        WorkUnitSpec work_unit{.name = "master_wu", .target_nodes = test_config.master_core_coord};
+        for (const auto& kernel : kernels) {
+            work_unit.kernels.push_back(kernel.unique_id);
+        }
+        program = Program(
+            mesh_device, ProgramSpec{.name = "core_bidirectional_test", .kernels = kernels, .work_units = {work_unit}});
+    } else if (test_config.same_kernel) {
         // Sender and Requestor Kernel
 
         std::string sender_and_requestor_kernel_filename = "sender_and_requestor.cpp";
@@ -158,9 +208,9 @@ bool run_dm(const shared_ptr<distributed::MeshDevice>& mesh_device, const CoreBi
     std::vector<uint32_t> packed_golden = packed_input;
 
     // Write Input to Master L1
-    tt_metal::detail::WriteToDeviceL1(device, test_config.master_core_coord, l1_base_write_address, packed_input);
-    tt_metal::detail::WriteToDeviceL1(device, test_config.subordinate_core_coord, l1_base_read_address, packed_input);
-    MetalContext::instance().get_cluster().l1_barrier(device->id());
+    slow_dispatch::WriteToL1(mesh_device, test_config.master_core_coord, l1_base_write_address, packed_input);
+    slow_dispatch::WriteToL1(mesh_device, test_config.subordinate_core_coord, l1_base_read_address, packed_input);
+    MetalContext::instance().get_cluster().l1_barrier(mesh_device.get_device_ids().front());
 
     auto mesh_workload = distributed::MeshWorkload();
     vector<uint32_t> coord_data = {0, 0};
@@ -168,17 +218,25 @@ bool run_dm(const shared_ptr<distributed::MeshDevice>& mesh_device, const CoreBi
         distributed::MeshCoordinateRange(distributed::MeshCoordinate(coord_data));  // Single device at (0,0)
     mesh_workload.add_program(target_devices, std::move(program));
 
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
     Finish(cq);
 
     // Record Output from Subordinate L1
     std::vector<uint32_t> packed_sender_output;
     std::vector<uint32_t> packed_requestor_output;
-    tt_metal::detail::ReadFromDeviceL1(
-        device, test_config.subordinate_core_coord, l1_base_write_address, bytes_per_transaction, packed_sender_output);
-    tt_metal::detail::ReadFromDeviceL1(
-        device, test_config.master_core_coord, l1_base_read_address, bytes_per_transaction, packed_requestor_output);
+    slow_dispatch::ReadFromL1(
+        mesh_device,
+        test_config.subordinate_core_coord,
+        l1_base_write_address,
+        bytes_per_transaction,
+        packed_sender_output);
+    slow_dispatch::ReadFromL1(
+        mesh_device,
+        test_config.master_core_coord,
+        l1_base_read_address,
+        bytes_per_transaction,
+        packed_requestor_output);
 
     // Compare output with golden vector
     bool is_equal;
@@ -200,7 +258,7 @@ bool run_dm(const shared_ptr<distributed::MeshDevice>& mesh_device, const CoreBi
 }
 
 void directed_ideal_test(
-    const shared_ptr<distributed::MeshDevice>& mesh_device,
+    distributed::MeshDevice& mesh_device,
     uint32_t test_id,
     CoreCoord master_core_coord = {0, 0},
     CoreCoord subordinate_core_coord = {0, 1},
@@ -232,7 +290,7 @@ void directed_ideal_test(
 }
 
 void same_vc_test(
-    const shared_ptr<distributed::MeshDevice>& mesh_device,
+    distributed::MeshDevice& mesh_device,
     uint32_t test_id,
     CoreCoord master_core_coord = {0, 0},
     CoreCoord subordinate_core_coord = {0, 1},
@@ -243,7 +301,7 @@ void same_vc_test(
 }
 
 void packet_sizes_test(
-    const shared_ptr<distributed::MeshDevice>& mesh_device,
+    distributed::MeshDevice& mesh_device,
     uint32_t test_id,
     CoreCoord master_core_coord = {0, 0},
     CoreCoord subordinate_core_coord = {1, 1},
@@ -253,10 +311,9 @@ void packet_sizes_test(
         tt::tt_metal::unit_tests::dm::compute_physical_constraints(mesh_device);
 
     // Parameters
-    IDevice* device = mesh_device->impl().get_device(0);
     uint32_t max_transactions = 256;
     uint32_t max_pages_per_transaction =
-        device->arch() == tt::ARCH::BLACKHOLE ? 1024 : 2048;  // Max total transaction size == 64 KB
+        mesh_device.arch() == tt::ARCH::BLACKHOLE ? 1024 : 2048;  // Max total transaction size == 64 KB
 
     for (uint32_t num_of_transactions = 1; num_of_transactions <= max_transactions; num_of_transactions *= 4) {
         for (uint32_t pages_per_transaction = 1; pages_per_transaction <= max_pages_per_transaction;
@@ -287,7 +344,7 @@ void packet_sizes_test(
 
 // ========== Directed Ideal Tests ==========
 
-TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalDirectedIdealSameKernel) {
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementCoreBidirectionalDirectedIdealSameKernel) {
     GTEST_SKIP() << "Skipping test";  // Timeout issue (#36428)
 
     // Test ID (Arbitrary)
@@ -298,10 +355,10 @@ TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalDirectedIdea
     uint32_t write_vc = 0;
 
     unit_tests::dm::core_to_and_from_core::directed_ideal_test(
-        get_mesh_device(), test_id, master_core_coord, subordinate_core_coord, write_vc, same_kernel);
+        this->device(), test_id, master_core_coord, subordinate_core_coord, write_vc, same_kernel);
 }
 
-TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalDirectedIdealDifferentKernels) {
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementCoreBidirectionalDirectedIdealDifferentKernels) {
     GTEST_SKIP() << "Skipping test";  // Timeout issue (#36428)
 
     // Test ID (Arbitrary)
@@ -312,12 +369,12 @@ TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalDirectedIdea
     uint32_t write_vc = 0;
 
     unit_tests::dm::core_to_and_from_core::directed_ideal_test(
-        get_mesh_device(), test_id, master_core_coord, subordinate_core_coord, write_vc, same_kernel);
+        this->device(), test_id, master_core_coord, subordinate_core_coord, write_vc, same_kernel);
 }
 
 // ========== Same VC Tests ==========
 
-TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalSameVCSameKernel) {
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementCoreBidirectionalSameVCSameKernel) {
     GTEST_SKIP() << "Skipping test";  // Timeout issue (#36428)
 
     // Test ID (Arbitrary)
@@ -327,10 +384,10 @@ TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalSameVCSameKe
     CoreCoord subordinate_core_coord = {0, 1};
 
     unit_tests::dm::core_to_and_from_core::same_vc_test(
-        get_mesh_device(), test_id, master_core_coord, subordinate_core_coord, same_kernel);
+        this->device(), test_id, master_core_coord, subordinate_core_coord, same_kernel);
 }
 
-TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalSameVCDifferentKernels) {
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementCoreBidirectionalSameVCDifferentKernels) {
     GTEST_SKIP() << "Skipping test";  // Timeout issue (#36428)
 
     // Test ID (Arbitrary)
@@ -340,12 +397,12 @@ TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalSameVCDiffer
     CoreCoord subordinate_core_coord = {0, 1};
 
     unit_tests::dm::core_to_and_from_core::same_vc_test(
-        get_mesh_device(), test_id, master_core_coord, subordinate_core_coord, same_kernel);
+        this->device(), test_id, master_core_coord, subordinate_core_coord, same_kernel);
 }
 
 // ========== Write VC Sweep Tests ==========
 
-TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalWriteVCSweepSameKernel) {
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementCoreBidirectionalWriteVCSweepSameKernel) {
     GTEST_SKIP() << "Skipping test";  // Timeout issue (#36428)
 
     // Test ID base
@@ -359,11 +416,11 @@ TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalWriteVCSweep
         uint32_t test_id = test_id_base + write_vc;
 
         unit_tests::dm::core_to_and_from_core::directed_ideal_test(
-            get_mesh_device(), test_id, master_core_coord, subordinate_core_coord, write_vc, same_kernel);
+            this->device(), test_id, master_core_coord, subordinate_core_coord, write_vc, same_kernel);
     }
 }
 
-TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalWriteVCSweepDifferentKernels) {
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementCoreBidirectionalWriteVCSweepDifferentKernels) {
     GTEST_SKIP() << "Skipping test";  // Timeout issue (#36428)
 
     // Test ID base
@@ -377,13 +434,13 @@ TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalWriteVCSweep
         uint32_t test_id = test_id_base + write_vc;
 
         unit_tests::dm::core_to_and_from_core::directed_ideal_test(
-            get_mesh_device(), test_id, master_core_coord, subordinate_core_coord, write_vc, same_kernel);
+            this->device(), test_id, master_core_coord, subordinate_core_coord, write_vc, same_kernel);
     }
 }
 
 // ========== Packet Sizes Tests ==========
 
-TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalPacketSizesSameKernel) {
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementCoreBidirectionalPacketSizesSameKernel) {
     // Test ID
     uint32_t test_id = 146;
     bool same_kernel = true;
@@ -391,10 +448,10 @@ TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalPacketSizesS
     CoreCoord subordinate_core_coord = {1, 1};
 
     unit_tests::dm::core_to_and_from_core::packet_sizes_test(
-        get_mesh_device(), test_id, master_core_coord, subordinate_core_coord, same_kernel);
+        this->device(), test_id, master_core_coord, subordinate_core_coord, same_kernel);
 }
 
-TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalPacketSizesDifferentKernels) {
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementCoreBidirectionalPacketSizesDifferentKernels) {
     // Test ID
     uint32_t test_id = 147;
     bool same_kernel = false;
@@ -402,12 +459,12 @@ TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalPacketSizesD
     CoreCoord subordinate_core_coord = {1, 1};
 
     unit_tests::dm::core_to_and_from_core::packet_sizes_test(
-        get_mesh_device(), test_id, master_core_coord, subordinate_core_coord, same_kernel);
+        this->device(), test_id, master_core_coord, subordinate_core_coord, same_kernel);
 }
 
 // ========== Custom Test Case ==========
 
-TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalCustom) {
+TEST_F(UnitMeshFastDispatchFixture, TensixDataMovementCoreBidirectionalCustom) {
     GTEST_SKIP() << "Skipping test";  // Timeout issue (#36428)
 
     // Test ID
@@ -418,7 +475,7 @@ TEST_F(GenericMeshDeviceFixture, TensixDataMovementCoreBidirectionalCustom) {
     uint32_t write_vc = 0;
 
     unit_tests::dm::core_to_and_from_core::directed_ideal_test(
-        get_mesh_device(), test_id, master_core_coord, subordinate_core_coord, write_vc, same_kernel);
+        this->device(), test_id, master_core_coord, subordinate_core_coord, write_vc, same_kernel);
 }
 
 }  // namespace tt::tt_metal

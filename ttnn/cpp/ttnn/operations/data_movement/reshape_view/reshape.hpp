@@ -21,12 +21,15 @@ std::pair<ttnn::Shape, ttnn::Shape> shape_corrector(
     const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, const ttnn::Shape& padded_shape);
 std::pair<ttnn::Shape, ttnn::Shape> tiling_reshape_corrector(
     const ttnn::Shape& logical_shape, const ttnn::Shape& padded_shape);
+// keep_input_tiles: a TILE tensor padded past the next tile multiple whose last two dims don't change keeps its
+// padded last two dims in the view, so the view reads the same tiles. Only view-style callers ask for it.
 ttnn::Tensor PerformView(
     const ttnn::Tensor& tensor,
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     uint32_t tile_first_dim,
-    uint32_t tile_second_dim);
+    uint32_t tile_second_dim,
+    bool keep_input_tiles = false);
 
 }  // namespace operations::data_movement
 
@@ -40,7 +43,7 @@ ttnn::Tensor reshape(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<PadValue>& pad_value = std::nullopt,
     TileReshapeMapMode reshape_map_mode = TileReshapeMapMode::CACHE,
-    const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grid = std::nullopt,
     bool skip_padding_fill = false);
 
 ttnn::Tensor reshape(
@@ -50,7 +53,7 @@ ttnn::Tensor reshape(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<PadValue>& pad_value = std::nullopt,
     TileReshapeMapMode reshape_map_mode = TileReshapeMapMode::CACHE,
-    const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grid = std::nullopt,
     bool skip_padding_fill = false);
 
 ttnn::Tensor reshape(
@@ -59,7 +62,7 @@ ttnn::Tensor reshape(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<PadValue>& pad_value = std::nullopt,
     TileReshapeMapMode reshape_map_mode = TileReshapeMapMode::CACHE,
-    const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grid = std::nullopt,
     bool skip_padding_fill = false);
 
 }  // namespace ttnn

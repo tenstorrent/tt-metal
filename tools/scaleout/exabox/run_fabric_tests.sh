@@ -10,14 +10,25 @@ show_help() {
     cat << EOF
 Usage: $0 --hosts <comma-separated-host-list> --image <docker-image> [OPTIONS]
 
-Run fabric tests on 4x8, 4x32, or 8x16 cluster configuration.
+Run fabric tests on 4x8, 4x8wh, 4x32, or 8x16 cluster configuration (optionally with express links).
 
 Required Options:
-    --hosts <host-list>                 Comma-separated list of hosts (single host for 4x8)
+    --hosts <host-list>                 Comma-separated list of hosts (single host for 4x8/4x8wh/4x8express)
     --image <docker-image>              Docker image to use ("none" to use local build)
 
 Optional:
-    --config <4x8|4x32|8x16|4x8z|2x4x4z|4x32z|<N>x32x4|8x4x4z>  Mesh configuration (default: 4x32)
+    --config <4x8|4x8wh|4x8express|4x32|4x32express|8x16|4x8z|2x4x4z|4x32z|<N>x32x4|<N>x4x32express|8x4x4z>
+                                        Mesh configuration (default: 4x32)
+                                        4x8   = single BlackHole galaxy as one 8x4 2D torus (single host).
+                                        4x8wh = single Wormhole (WORMHOLE_B0) galaxy as one 8x4 2D torus
+                                                (single host); same single-mesh launch as 4x8 but with the
+                                                Wormhole galaxy descriptor and the WH neighbor-exchange config.
+                                        4x8express  = 4x8 with dim-0 express links (start 2, step 4) layered
+                                                      on the 8x4 torus (single host).
+                                        4x32express = 4x32 with dim-0 express links (start 2 step 4, and
+                                                      start 0 step 8) layered on the 32x4 torus (4 hosts).
+                                        <N>x4x32express (N in 2..9) = <N>x32x4 where every 32x4 mesh carries
+                                                      the same express links as 4x32express (4*N hosts).
                                         <N>x32x4 (N in 2..9) is a multi-mesh config of N fully-connected
                                         32x4 torus meshes. Each 32x4 mesh is built from 4 BH galaxies
                                         (host_topology 4x1), one galaxy per host, so it needs 4*N hosts
@@ -35,6 +46,7 @@ Optional:
     --output <directory>                Output directory for log files (default: fabric_test_logs)
     --mesh-graph-desc-path <path>       Path to mesh graph descriptor file (overrides --config)
                                         4x8 default:   tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto
+                                        4x8wh default: tt_metal/fabric/mesh_graph_descriptors/single_galaxy_torus_xy_graph_descriptor.textproto
                                         4x32 default:  tt_metal/fabric/mesh_graph_descriptors/32x4_quad_bh_galaxy_torus_xy_graph_descriptor.textproto
                                         8x16 default:  tt_metal/fabric/mesh_graph_descriptors/16x8_quad_bh_galaxy_torus_xy_graph_descriptor.textproto
                                         4x8z default:  tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_4x4x2_z_graph_descriptor.textproto
@@ -45,12 +57,16 @@ Optional:
                                                        (4 galaxies as 4 Z-connected 8x4 torus meshes)
                                         <N>x32x4 default: tt_metal/fabric/mesh_graph_descriptors/<N>_quad_bh_galaxy_<N>x32x4_torus_graph_descriptor.textproto
                                                        (N fully-connected 32x4 torus meshes; each mesh = 4 galaxies/hosts; N in 2..9)
+                                        4x8express default:  tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_8x4_mesh_graph_descriptor.textproto
+                                        4x32express default: tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_32x4_mesh_graph_descriptor.textproto
+                                        <N>x4x32express default: tt_metal/fabric/mesh_graph_descriptors/<N>_quad_bh_galaxy_<N>x32x4_express_torus_graph_descriptor.textproto
                                         8x4x4z default: tt_metal/fabric/mesh_graph_descriptors/quad_bh_galaxy_8x4x4_z_graph_descriptor.textproto
                                                        (8 Z-connected 4x4 meshes across 4 galaxies; even single-host, odd split 2x1)
     --test-binary <path>                Path to test binary
                                         (default: ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric)
     --test-config <path>                Path to test configuration file
-                                        (default: tests/tt_metal/tt_fabric/test_infra/test_yamls/test_bh_glx_2d_torus_stability.yaml)
+                                        (default: tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_2d_torus_stability.yaml)
+                                        (4x8wh default: tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_sanity_neighbor_exchange.yaml)
                                         (4x8z/2x4x4z/4x32z/8x4x4z default: test_fabric_multi_mesh_sanity_common.yaml, whose
                                          neighbor_exchange/all_to_all patterns route across mesh boundaries / Z links)
     --filter <pattern>                  Filter pattern passed to test_tt_fabric --filter
@@ -61,13 +77,26 @@ Optional:
                                         reads the config's baseline counts and prints what fraction of the
                                         default per-sender packet volume you're running. e.g. 1000 for a
                                         quick run.
-    --mpi-if <interface>                Network interface for MPI TCP transport
-                                        (auto-detected if not specified)
+    --mpi-if <interface|none>           Network interface for MPI TCP transport
+                                        (auto-detected if not specified).
+                                        "none" disables interface pinning entirely: no probing
+                                        and no --mca btl_tcp_if_include. Use it when the host
+                                        launching the run is not itself a rank (e.g. CI driving
+                                        ttop workers), where a locally detected interface name
+                                        may not exist on the hosts that run the test.
+                                        Requires --image none.
     --mpi-args <args>                   Extra arguments passed directly to mpirun (quoted string)
                                         e.g. --mpi-args "--tag-output"
+    --cabling-descriptor-path <path>    Path to cabling descriptor (.textproto). When provided with
+                                        --deployment-descriptor-path, the descriptor-based ring resolver
+                                        is used instead of the hostname heuristic for multi-host configs.
+    --deployment-descriptor-path <path> Path to deployment descriptor (.textproto). Required with
+                                        --cabling-descriptor-path.
+    --fsd <path>                        Path to Factory System Descriptor (.textproto). Alternative to
+                                        cabling+deployment for ring order resolution.
     --skip-reorder                      Use --hosts exactly as given; skip the canonical ring
                                         reordering for the multi-host quad configs (8x4x4z, 4x32z,
-                                        <N>x32x4). Use this when the serpentine r<rack>u<unit>
+                                        <N>x32x4, <N>x4x32express). Use this when the serpentine r<rack>u<unit>
                                         ordering does not match your hosts' physical cabling and you
                                         want to pass them in your own ring order.
     --help                              Display this help message and exit
@@ -83,8 +112,13 @@ HOSTS=""
 DOCKER_IMAGE=""
 OUTPUT_DIR="fabric_test_logs"
 MESH_GRAPH_DESC_PATH_4x8="tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto"
+# 4x8wh: single Wormhole (WORMHOLE_B0) galaxy as one 8x4 2D torus, single host.
+MESH_GRAPH_DESC_PATH_4x8wh="tt_metal/fabric/mesh_graph_descriptors/single_galaxy_torus_xy_graph_descriptor.textproto"
 MESH_GRAPH_DESC_PATH_4x32="tt_metal/fabric/mesh_graph_descriptors/32x4_quad_bh_galaxy_torus_xy_graph_descriptor.textproto"
 MESH_GRAPH_DESC_PATH_8x16="tt_metal/fabric/mesh_graph_descriptors/16x8_quad_bh_galaxy_torus_xy_graph_descriptor.textproto"
+# Express-link variants of 4x8 / 4x32: same mesh shape and launch, plus intra-mesh express links.
+MESH_GRAPH_DESC_PATH_4x8express="tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_8x4_mesh_graph_descriptor.textproto"
+MESH_GRAPH_DESC_PATH_4x32express="tests/tt_metal/tt_fabric/custom_mesh_descriptors/express_links_32x4_mesh_graph_descriptor.textproto"
 MESH_GRAPH_DESC_PATH_4x8z="tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_4x4x2_z_graph_descriptor.textproto"
 # 2x4x4z: single galaxy split into 2 Z-connected 4x4 meshes (dual_4x4 layout).
 MESH_GRAPH_DESC_PATH_2x4x4z="tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_2x4x4_z_graph_descriptor.textproto"
@@ -94,12 +128,14 @@ MESH_GRAPH_DESC_PATH_4x32z="tt_metal/fabric/mesh_graph_descriptors/quad_bh_galax
 # 4*N hosts (4 ranks per mesh, one galaxy per host). The descriptor path is
 # derived from N below:
 #   tt_metal/fabric/mesh_graph_descriptors/<N>_quad_bh_galaxy_<N>x32x4_torus_graph_descriptor.textproto
+# <N>x4x32express is the same family with express links on every 32x4 mesh:
+#   tt_metal/fabric/mesh_graph_descriptors/<N>_quad_bh_galaxy_<N>x32x4_express_torus_graph_descriptor.textproto
 MESH_GRAPH_DESC_PATH_8x4x4z="tt_metal/fabric/mesh_graph_descriptors/quad_bh_galaxy_8x4x4_z_graph_descriptor.textproto"
 CONFIG="4x32"
 MESH_GRAPH_DESC_PATH=""
 MESH_GRAPH_DESC_PATH_EXPLICIT=false
 TEST_BINARY="./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric"
-TEST_CONFIG="tests/tt_metal/tt_fabric/test_infra/test_yamls/test_bh_glx_2d_torus_stability.yaml"
+TEST_CONFIG="tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_2d_torus_stability.yaml"
 TEST_CONFIG_EXPLICIT=false
 # Multi-mesh (Z) configs default to the multi-mesh sanity config, whose
 # neighbor_exchange/all_to_all patterns route across mesh boundaries (Z links).
@@ -107,11 +143,18 @@ TEST_CONFIG_EXPLICIT=false
 # with an inter-mesh Z fabric (its Linear/Ring/Torus setups trip the tensix
 # datamover buffer-index assert), so it must not be the default here.
 TEST_CONFIG_Z="tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_sanity_common.yaml"
+# 4x8wh uses the neighbor-exchange sanity config by default (single 8x4
+# torus mesh), unless the user explicitly passes --test-config. The config uses
+# num_links: all, which resolves to the platform's max usable links at runtime.
+TEST_CONFIG_4x8wh="tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_sanity_neighbor_exchange.yaml"
 FILTER=""
 NUM_PACKETS=""
 MPI_IF=""
 MPI_IF_EXPLICIT=false
 MPI_EXTRA_ARGS=()
+CABLING_DESCRIPTOR_PATH=""
+DEPLOYMENT_DESCRIPTOR_PATH=""
+FSD_PATH=""
 SKIP_REORDER=false
 
 while [[ $# -gt 0 ]]; do
@@ -138,9 +181,9 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             CONFIG="$2"
-            # The Nx32x4 family (2x32x4 .. 9x32x4) is matched by regex; everything else is an exact match.
-            if [[ "$CONFIG" != "4x8" && "$CONFIG" != "4x32" && "$CONFIG" != "8x16" && "$CONFIG" != "4x8z" && "$CONFIG" != "2x4x4z" && "$CONFIG" != "4x32z" && "$CONFIG" != "8x4x4z" && ! "$CONFIG" =~ ^[2-9]x32x4$ ]]; then
-                echo "Error: --config must be one of '4x8', '4x32', '8x16', '4x8z', '2x4x4z', '4x32z', '8x4x4z', or '<N>x32x4' (N in 2..9)"
+            # The Nx32x4 / Nx4x32express families (N in 2..9) are matched by regex; everything else is an exact match.
+            if [[ "$CONFIG" != "4x8" && "$CONFIG" != "4x8wh" && "$CONFIG" != "4x8express" && "$CONFIG" != "4x32" && "$CONFIG" != "4x32express" && "$CONFIG" != "8x16" && "$CONFIG" != "4x8z" && "$CONFIG" != "2x4x4z" && "$CONFIG" != "4x32z" && "$CONFIG" != "8x4x4z" && ! "$CONFIG" =~ ^[2-9]x32x4$ && ! "$CONFIG" =~ ^[2-9]x4x32express$ ]]; then
+                echo "Error: --config must be one of '4x8', '4x8wh', '4x8express', '4x32', '4x32express', '8x16', '4x8z', '2x4x4z', '4x32z', '8x4x4z', '<N>x32x4', or '<N>x4x32express' (N in 2..9)"
                 echo ""
                 show_help
                 exit 1
@@ -219,6 +262,30 @@ while [[ $# -gt 0 ]]; do
             MPI_EXTRA_ARGS+=("${_extra[@]}")
             shift 2
             ;;
+        --cabling-descriptor-path)
+            if [[ -z "$2" ]] || [[ "$2" == --* ]]; then
+                echo "Error: --cabling-descriptor-path requires a non-empty value"
+                exit 1
+            fi
+            CABLING_DESCRIPTOR_PATH="$2"
+            shift 2
+            ;;
+        --deployment-descriptor-path)
+            if [[ -z "$2" ]] || [[ "$2" == --* ]]; then
+                echo "Error: --deployment-descriptor-path requires a non-empty value"
+                exit 1
+            fi
+            DEPLOYMENT_DESCRIPTOR_PATH="$2"
+            shift 2
+            ;;
+        --fsd)
+            if [[ -z "$2" ]] || [[ "$2" == --* ]]; then
+                echo "Error: --fsd requires a non-empty value"
+                exit 1
+            fi
+            FSD_PATH="$2"
+            shift 2
+            ;;
         --skip-reorder)
             SKIP_REORDER=true
             shift
@@ -253,10 +320,25 @@ if [[ -z "$DOCKER_IMAGE" ]]; then
     exit 1
 fi
 
-# Validate/auto-detect MPI interface with first host from the list
+# Validate/auto-detect MPI interface with first host from the list.
+#
+# --mpi-if none turns interface pinning off entirely: no probing, and no
+# --mca btl_tcp_if_include on the launch. That is the right mode when the
+# launching host is not one of the ranks -- e.g. a CI runner driving ttop
+# workers, where detection would find a *runner* interface whose name may not
+# even exist on the worker hosts. tt-run pins nothing there for the same reason.
+MPI_IF_ARGS=()
 FIRST_HOST="${HOSTS%%,*}"
-if [[ "$MPI_IF_EXPLICIT" == "true" ]]; then
+if [[ "$MPI_IF" == "none" ]]; then
+    if [[ "$DOCKER_IMAGE" != "none" ]]; then
+        echo "Error: --mpi-if none is only supported with --image none" >&2
+        echo "(mpi-docker requires a concrete interface for its container networking)" >&2
+        exit 1
+    fi
+    echo "MPI interface pinning disabled (--mpi-if none); letting MPI pick its own transport."
+elif [[ "$MPI_IF_EXPLICIT" == "true" ]]; then
     validate_mpi_interface "$MPI_IF" "true" "$FIRST_HOST"
+    MPI_IF_ARGS=(--mca btl_tcp_if_include "$MPI_IF")
 else
     MPI_IF=$(validate_mpi_interface "" "false" "$FIRST_HOST")
     # Check if validation failed (command substitution only exits subshell, not parent)
@@ -264,20 +346,47 @@ else
         echo "Error: MPI interface auto-detection failed" >&2
         exit 1
     fi
+    MPI_IF_ARGS=(--mca btl_tcp_if_include "$MPI_IF")
 fi
 
-# For the Nx32x4 family, capture the mesh/host count N (empty for all other configs).
+# Launcher for the no-docker paths. Exabox hosts ship ULFM OpenMPI as
+# `mpirun-ulfm`, but some environments (e.g. the ttop worker images used by CI)
+# only provide the plain `mpirun`. Fall back to it the way tt-run does, instead
+# of dying with "mpirun-ulfm: command not found". The docker paths go through
+# mpi-docker, which picks its own launcher.
+if command -v mpirun-ulfm &> /dev/null; then
+    MPI_LAUNCHER="mpirun-ulfm"
+elif command -v mpirun &> /dev/null; then
+    echo "Note: mpirun-ulfm not found; falling back to mpirun."
+    MPI_LAUNCHER="mpirun"
+else
+    echo "Error: neither mpirun-ulfm nor mpirun found on PATH" >&2
+    exit 1
+fi
+
+# For the Nx32x4 / Nx4x32express families, capture the mesh count N (empty for all
+# other configs). Both share the same multi-host launch; only the descriptor differs.
 NX32X4_NUM_MESHES=""
+NX32X4_EXPRESS=false
 if [[ "$CONFIG" =~ ^([2-9])x32x4$ ]]; then
     NX32X4_NUM_MESHES="${BASH_REMATCH[1]}"
+elif [[ "$CONFIG" =~ ^([2-9])x4x32express$ ]]; then
+    NX32X4_NUM_MESHES="${BASH_REMATCH[1]}"
+    NX32X4_EXPRESS=true
 fi
 
 # Set mesh graph descriptor path based on config if not explicitly provided
 if [[ "$MESH_GRAPH_DESC_PATH_EXPLICIT" == false ]]; then
     if [[ "$CONFIG" == "4x8" ]]; then
         MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH_4x8"
+    elif [[ "$CONFIG" == "4x8wh" ]]; then
+        MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH_4x8wh"
+    elif [[ "$CONFIG" == "4x8express" ]]; then
+        MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH_4x8express"
     elif [[ "$CONFIG" == "4x32" ]]; then
         MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH_4x32"
+    elif [[ "$CONFIG" == "4x32express" ]]; then
+        MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH_4x32express"
     elif [[ "$CONFIG" == "8x16" ]]; then
         MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH_8x16"
     elif [[ "$CONFIG" == "4x8z" ]]; then
@@ -286,6 +395,8 @@ if [[ "$MESH_GRAPH_DESC_PATH_EXPLICIT" == false ]]; then
         MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH_2x4x4z"
     elif [[ "$CONFIG" == "4x32z" ]]; then
         MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH_4x32z"
+    elif [[ -n "$NX32X4_NUM_MESHES" && "$NX32X4_EXPRESS" == true ]]; then
+        MESH_GRAPH_DESC_PATH="tt_metal/fabric/mesh_graph_descriptors/${NX32X4_NUM_MESHES}_quad_bh_galaxy_${NX32X4_NUM_MESHES}x32x4_express_torus_graph_descriptor.textproto"
     elif [[ -n "$NX32X4_NUM_MESHES" ]]; then
         MESH_GRAPH_DESC_PATH="tt_metal/fabric/mesh_graph_descriptors/${NX32X4_NUM_MESHES}_quad_bh_galaxy_${NX32X4_NUM_MESHES}x32x4_torus_graph_descriptor.textproto"
     elif [[ "$CONFIG" == "8x4x4z" ]]; then
@@ -297,6 +408,12 @@ fi
 # multi-mesh sanity config unless the user explicitly passed --test-config.
 if [[ "$TEST_CONFIG_EXPLICIT" == false && ( "$CONFIG" == "4x8z" || "$CONFIG" == "2x4x4z" || "$CONFIG" == "4x32z" || -n "$NX32X4_NUM_MESHES" || "$CONFIG" == "8x4x4z" ) ]]; then
     TEST_CONFIG="$TEST_CONFIG_Z"
+fi
+
+# 4x8wh is a single Wormhole galaxy torus; default it to the WH neighbor-exchange
+# sanity config unless the user explicitly passed --test-config.
+if [[ "$TEST_CONFIG_EXPLICIT" == false && "$CONFIG" == "4x8wh" ]]; then
+    TEST_CONFIG="$TEST_CONFIG_4x8wh"
 fi
 
 # ---------------------------------------------------------------------------
@@ -381,16 +498,86 @@ sort_hosts_canonical_per_quad() {
     echo "${joined%,}"
 }
 
+# Descriptor-based ring resolver: calls resolve_host_ring_order.py with
+# --cabling/--deployment or --fsd to produce the physically correct order.
+# Returns the ordered CSV via stdout. Exits the script on failure.
+resolve_hosts_from_descriptors() {
+    local hosts_csv="$1"
+    local resolver="${SCRIPT_DIR}/resolve_host_ring_order.py"
+    local resolver_args=(--hosts "$hosts_csv")
+
+    if [[ -n "$FSD_PATH" ]]; then
+        resolver_args+=(--fsd "$FSD_PATH")
+    else
+        resolver_args+=(--cabling "$CABLING_DESCRIPTOR_PATH" --deployment "$DEPLOYMENT_DESCRIPTOR_PATH")
+    fi
+
+    local output
+    output="$(python3 "$resolver" "${resolver_args[@]}" 2>&1)"
+    local rc=$?
+    if [[ $rc -ne 0 ]]; then
+        echo "Error: resolve_host_ring_order.py failed (rc=$rc):"
+        echo "$output"
+        exit 1
+    fi
+    local ordered
+    ordered="$(echo "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin)["ordered_hosts"])')"
+    if [[ -z "$ordered" ]]; then
+        echo "Error: resolve_host_ring_order.py returned empty ordered_hosts"
+        echo "$output"
+        exit 1
+    fi
+    echo "$ordered"
+}
+
+HAS_DESCRIPTORS=false
+if [[ -n "$FSD_PATH" ]]; then
+    HAS_DESCRIPTORS=true
+elif [[ -n "$CABLING_DESCRIPTOR_PATH" && -n "$DEPLOYMENT_DESCRIPTOR_PATH" ]]; then
+    HAS_DESCRIPTORS=true
+fi
+
 # Only the multi-host quad configs need deterministic ring order; smaller and
 # single-host configs keep the user's --hosts order untouched. 8x4x4z/4x32z are
 # a single quad (one Z-ring) so they canonicalize the whole list; <N>x32x4 has
 # one quad per mesh, so it canonicalizes each group of 4 independently.
-# --skip-reorder bypasses this entirely: the serpentine r<rack>u<unit> heuristic
-# only matches the standard 2-racks-x-2-units galaxy layout, so for hosts cabled
-# differently the operator can pass their own ring order and keep it verbatim.
+#
+# When descriptor paths are provided, the resolver is used instead of the
+# hostname heuristic.  --skip-reorder bypasses both.
 if [[ "$SKIP_REORDER" == true ]]; then
     if [[ "$CONFIG" == "8x4x4z" || "$CONFIG" == "4x32z" || -n "$NX32X4_NUM_MESHES" ]]; then
         echo "Skipping canonical host reordering (--skip-reorder); using --hosts as given."
+    fi
+elif [[ "$HAS_DESCRIPTORS" == true ]] && [[ "$CONFIG" == "8x4x4z" || "$CONFIG" == "4x32z" ]]; then
+    HOSTS_ORIG="$HOSTS"
+    HOSTS="$(resolve_hosts_from_descriptors "$HOSTS")"
+    if [[ "$HOSTS" != "$HOSTS_ORIG" ]]; then
+        echo "Reordered hosts via descriptor-based ring resolver for $CONFIG:"
+        echo "  before: $HOSTS_ORIG"
+        echo "  after:  $HOSTS"
+    fi
+elif [[ "$HAS_DESCRIPTORS" == true ]] && [[ -n "$NX32X4_NUM_MESHES" ]]; then
+    HOSTS_ORIG="$HOSTS"
+    IFS=',' read -ra _all_hosts <<< "$HOSTS"
+    _total=${#_all_hosts[@]}
+    _out=()
+    for ((_i = 0; _i < _total; _i += 4)); do
+        _quad=()
+        for ((_j = _i; _j < _i + 4 && _j < _total; _j++)); do
+            _quad+=("${_all_hosts[$_j]}")
+        done
+        _quad_csv=$(printf '%s,' "${_quad[@]}")
+        _quad_csv="${_quad_csv%,}"
+        _sorted="$(resolve_hosts_from_descriptors "$_quad_csv")"
+        IFS=',' read -ra _quad <<< "$_sorted"
+        _out+=("${_quad[@]}")
+    done
+    printf -v _joined '%s,' "${_out[@]}"
+    HOSTS="${_joined%,}"
+    if [[ "$HOSTS" != "$HOSTS_ORIG" ]]; then
+        echo "Reordered each 4-host quad via descriptor-based ring resolver for $CONFIG:"
+        echo "  before: $HOSTS_ORIG"
+        echo "  after:  $HOSTS"
     fi
 elif [[ "$CONFIG" == "8x4x4z" || "$CONFIG" == "4x32z" ]]; then
     HOSTS_ORIG="$HOSTS"
@@ -413,8 +600,19 @@ fi
 # Create output directory if it doesn't exist
 mkdir -p "$OUTPUT_DIR"
 
+# test_tt_fabric resolves report paths against its own root_dir unless it is
+# given an absolute path, which under Docker is a container-internal directory
+# that --rm destroys on exit. Stage each run's reports under /tmp, which is
+# writable on every host and mounted by mpi-docker, then retrieve them below.
+OUTPUT_DIR_ABS="$(cd "$OUTPUT_DIR" && pwd)"
 RUN_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-LOG_FILE="$OUTPUT_DIR/fabric_tests_${RUN_TIMESTAMP}.log"
+REPORT_RUN_ID="${RUN_TIMESTAMP}_$$"
+SUMMARY_REPORT="/tmp/tt_fabric_pairwise_validation_summary_${REPORT_RUN_ID}.log"
+DETAIL_REPORT="/tmp/tt_fabric_pairwise_validation_detailed_${REPORT_RUN_ID}.log"
+SUMMARY_REPORT_NAME="pairwise_validation_summary_${RUN_TIMESTAMP}.log"
+DETAIL_REPORT_NAME="pairwise_validation_detailed_${RUN_TIMESTAMP}.log"
+
+LOG_FILE="$OUTPUT_DIR_ABS/fabric_tests_${RUN_TIMESTAMP}.log"
 Z_RANKFILE=""   # 4x32z OpenMPI rankfile; set below when CONFIG=4x32z
 
 echo "=========================================="
@@ -459,6 +657,8 @@ echo ""
 EXTRA_BINARY_ARGS=()
 if [[ "$TEST_BINARY" == *test_tt_fabric ]]; then
     EXTRA_BINARY_ARGS+=(--show-progress-detail --show-workers --progress-interval 1)
+    EXTRA_BINARY_ARGS+=(--validation-summary-file "$SUMMARY_REPORT")
+    EXTRA_BINARY_ARGS+=(--validation-detail-file "$DETAIL_REPORT")
 fi
 if [[ -n "$FILTER" ]]; then
     EXTRA_BINARY_ARGS+=(--filter "$FILTER")
@@ -471,14 +671,14 @@ fi
 # hosts; we launch one MPI rank per host and let OpenMPI round-robin the ranks
 # across the --host list. The rank count therefore equals the mesh's host count
 # (product of the descriptor's host_topology dims):
-#   4x32 -> host_topology 4x1 = 4 ranks
-#   8x16 -> host_topology 2x2 = 4 ranks
+#   4x32 / 4x32express -> host_topology 4x1 = 4 ranks
+#   8x16               -> host_topology 2x2 = 4 ranks
 NONZ_NUM_RANKS=4
 
 # mpirun --host treats each comma-separated entry as a single slot, so launching
 # NONZ_NUM_RANKS MPMD segments needs exactly that many hosts. Validate up-front to
 # fail with a clear message instead of an opaque mpirun "not enough slots" error.
-if [[ "$CONFIG" == "4x32" || "$CONFIG" == "8x16" ]]; then
+if [[ "$CONFIG" == "4x32" || "$CONFIG" == "4x32express" || "$CONFIG" == "8x16" ]]; then
     IFS=',' read -ra NONZ_HOSTS <<< "$HOSTS"
     if [[ "${#NONZ_HOSTS[@]}" -ne "$NONZ_NUM_RANKS" ]]; then
         echo "Error: --config $CONFIG requires exactly $NONZ_NUM_RANKS hosts in --hosts (got ${#NONZ_HOSTS[@]})"
@@ -489,13 +689,18 @@ fi
 # Assemble the ":"-separated MPMD segments for the non-Z multi-host launch,
 # shared by the docker and no-docker paths. Every rank drives the same single
 # mesh (TT_MESH_ID=0) and descriptor; OpenMPI places one rank per --host entry.
+# TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS matches the Z-config / full_rank_binding
+# path so slow ethernet handshakes after reset don't trip the default 10s sync.
 NONZ_SEGMENTS=()
+# Each rank runs in tt-run-rank (inside the container with docker), so a failed rank stops the others gracefully.
+RANK_WRAPPER=(./build/tools/scaleout/tt-run-rank --)
 for ((i = 0; i < NONZ_NUM_RANKS; i++)); do
     [[ $i -gt 0 ]] && NONZ_SEGMENTS+=(":")
     NONZ_SEGMENTS+=(-np 1)
     NONZ_SEGMENTS+=(-x TT_MESH_ID=0)
     NONZ_SEGMENTS+=(-x TT_MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH")
-    NONZ_SEGMENTS+=("$TEST_BINARY" --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}")
+    NONZ_SEGMENTS+=(-x TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=1000000)
+    NONZ_SEGMENTS+=("${RANK_WRAPPER[@]}" "$TEST_BINARY" --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}")
 done
 
 # Resolve TT_VISIBLE_DEVICES for single-host multi-mesh Z configs from tray discovery
@@ -726,11 +931,7 @@ write_quad_split_rankfile() {
     Z_GLOBAL_HOST=(--hostfile "$Z_RANKFILE" --map-by "rankfile:file=$Z_RANKFILE")
 }
 
-# Marker used to detect reports written during this run (vs. stale ones from a
-# previous run). We compare report mtimes against this file with bash's `-nt`.
-RUN_START_MARKER="$(mktemp)"
 cleanup_run_artifacts() {
-    rm -f "$RUN_START_MARKER"
     [[ -n "$Z_RANKFILE" ]] && rm -f "$Z_RANKFILE"
 }
 trap cleanup_run_artifacts EXIT
@@ -780,6 +981,9 @@ highlight_fabric_test_success() {
 }
 
 # After the run, summarize pass/fail from the log (one success line per MPI rank).
+# Returns 0 only when every rank reported success, so callers (CI in particular)
+# can key off the exit status instead of grepping this output -- the failure
+# banner quotes the success marker verbatim, so a naive grep for it false-greens.
 print_fabric_final_summary() {
     local log_file="$1"
     local success_count=0
@@ -828,6 +1032,7 @@ print_fabric_final_summary() {
         echo -e "\033[42m\033[1;30m                                                                                \033[0m"
         echo -e "\033[42m\033[1;30m                                                                                \033[0m"
         echo ""
+        return 0
     else
         echo -e "\033[1;31m================================================================================\033[0m"
         echo -e "\033[1;31m FABRIC TESTS DID NOT FULLY PASS \033[0m"
@@ -836,6 +1041,7 @@ print_fabric_final_summary() {
         echo -e "\033[1;31m See log: ${log_file}\033[0m"
         echo -e "\033[1;31m================================================================================\033[0m"
         echo ""
+        return 1
     fi
 }
 
@@ -971,7 +1177,7 @@ if [[ "$CONFIG" == "4x8z" || "$CONFIG" == "2x4x4z" || "$CONFIG" == "4x32z" || -n
         fi
         Z_SEGMENTS+=(-x TT_MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH")
         Z_SEGMENTS+=(-x TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=1000000)
-        Z_SEGMENTS+=("$TEST_BINARY" --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}")
+        Z_SEGMENTS+=("${RANK_WRAPPER[@]}" "$TEST_BINARY" --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}")
     done
 
     # Single-host and multi-rank-per-host Z configs via mpi-docker: one container
@@ -983,10 +1189,11 @@ if [[ "$CONFIG" == "4x8z" || "$CONFIG" == "2x4x4z" || "$CONFIG" == "4x32z" || -n
     fi
 
     if [[ "$DOCKER_IMAGE" == "none" ]]; then
-        mpirun-ulfm \
+        "$MPI_LAUNCHER" \
             --tag-output \
+            --mca mpi_ft_enable 1 \
             --mca plm_ssh_args "-o StrictHostKeyChecking=false -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" \
-            --mca btl_tcp_if_include "$MPI_IF" \
+            "${MPI_IF_ARGS[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
             --bind-to none \
             "${Z_GLOBAL_HOST[@]}" \
@@ -995,6 +1202,7 @@ if [[ "$CONFIG" == "4x8z" || "$CONFIG" == "2x4x4z" || "$CONFIG" == "4x32z" || -n
         ./tools/scaleout/exabox/mpi-docker --image "$DOCKER_IMAGE" \
             --empty-entrypoint \
             --mpi-interface "$MPI_IF" \
+            --mca mpi_ft_enable 1 \
             "${Z_DOCKER_MPI_ARGS[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
             --bind-to none \
@@ -1002,52 +1210,56 @@ if [[ "$CONFIG" == "4x8z" || "$CONFIG" == "2x4x4z" || "$CONFIG" == "4x32z" || -n
             "${Z_SEGMENTS[@]}" |& tee "$LOG_FILE" | highlight_fabric_test_success
     fi
 elif [[ "$DOCKER_IMAGE" == "none" ]]; then
-    # No-docker path: invoke mpirun-ulfm directly against the local build.
-    if [[ "$CONFIG" == "4x8" ]]; then
+    # No-docker path: invoke the MPI launcher directly against the local build.
+    if [[ "$CONFIG" == "4x8" || "$CONFIG" == "4x8wh" || "$CONFIG" == "4x8express" ]]; then
         SINGLE_HOST="${HOSTS%%,*}"
-        echo "Running single-host 4x8 on: $SINGLE_HOST (no docker)"
+        echo "Running single-host $CONFIG on: $SINGLE_HOST (no docker)"
         echo ""
 
-        mpirun-ulfm \
+        "$MPI_LAUNCHER" \
             --tag-output \
+            --mca mpi_ft_enable 1 \
             --mca plm_ssh_args "-o StrictHostKeyChecking=false -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" \
-            --mca btl_tcp_if_include "$MPI_IF" \
+            "${MPI_IF_ARGS[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
             --bind-to none \
             --host "$SINGLE_HOST" \
             -np 1 \
             -x TT_MESH_ID=0 \
             -x TT_MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH" \
-            "$TEST_BINARY" \
+            "${RANK_WRAPPER[@]}" "$TEST_BINARY" \
             --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}" |& tee "$LOG_FILE" | highlight_fabric_test_success
     else
         echo "Running single-mesh $CONFIG across $NONZ_NUM_RANKS hosts (no docker): $HOSTS"
         echo ""
 
-        mpirun-ulfm \
+        "$MPI_LAUNCHER" \
             --tag-output \
+            --mca mpi_ft_enable 1 \
             --mca plm_ssh_args "-o StrictHostKeyChecking=false -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" \
-            --mca btl_tcp_if_include "$MPI_IF" \
+            "${MPI_IF_ARGS[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
             --bind-to none \
             --host "$HOSTS" \
             "${NONZ_SEGMENTS[@]}" |& tee "$LOG_FILE" | highlight_fabric_test_success
     fi
-elif [[ "$CONFIG" == "4x8" ]]; then
+elif [[ "$CONFIG" == "4x8" || "$CONFIG" == "4x8wh" || "$CONFIG" == "4x8express" ]]; then
     SINGLE_HOST="${HOSTS%%,*}"
-    echo "Running single-host 4x8 on: $SINGLE_HOST"
+    echo "Running single-host $CONFIG on: $SINGLE_HOST"
     echo ""
 
     ./tools/scaleout/exabox/mpi-docker --image "$DOCKER_IMAGE" \
         --empty-entrypoint \
         --mpi-interface "$MPI_IF" \
+        --mca mpi_ft_enable 1 \
         "${MPI_EXTRA_ARGS[@]}" \
         --bind-to none \
         --host "$SINGLE_HOST" \
         -np 1 \
         -x TT_MESH_ID=0 \
         -x TT_MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH" \
-        "$TEST_BINARY" \
+        -x TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=1000000 \
+        "${RANK_WRAPPER[@]}" "$TEST_BINARY" \
         --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}" |& tee "$LOG_FILE" | highlight_fabric_test_success
 else
     echo "Running single-mesh $CONFIG across $NONZ_NUM_RANKS hosts: $HOSTS"
@@ -1056,6 +1268,7 @@ else
     ./tools/scaleout/exabox/mpi-docker --image "$DOCKER_IMAGE" \
         --empty-entrypoint \
         --mpi-interface "$MPI_IF" \
+        --mca mpi_ft_enable 1 \
         "${MPI_EXTRA_ARGS[@]}" \
         --bind-to none \
         --host "$HOSTS" \
@@ -1067,18 +1280,53 @@ echo "=========================================="
 echo "Tests completed at $(date)"
 echo "Results logged to: $LOG_FILE"
 
-# Copy any pairwise-validation reports written by test_tt_fabric (only rank 0
-# writes them, and only when a hang is detected) into the user's --output dir
-# so all artifacts for this run live in one place. Only copy reports that were
-# written during this run (newer than $RUN_START_MARKER) so we don't pick up
-# stale files from a previous invocation.
-REPORT_SRC_DIR="${TT_METAL_HOME:-.}/generated/fabric"
-for report in pairwise_validation_summary.log pairwise_validation_detailed.log; do
-    if [[ -f "$REPORT_SRC_DIR/$report" && "$REPORT_SRC_DIR/$report" -nt "$RUN_START_MARKER" ]]; then
-        cp "$REPORT_SRC_DIR/$report" "$OUTPUT_DIR/"
-        echo "Copied report: $OUTPUT_DIR/$report"
+# Rank 0 is the only rank that writes pairwise-validation reports, and only
+# when a hang is detected. The reports were staged at known, per-run /tmp paths
+# so they can be copied locally or fetched without parsing paths from log text.
+if [[ "$TEST_BINARY" == *test_tt_fabric ]] &&
+    grep -q "confirmed hung cluster-wide" "$LOG_FILE" 2>/dev/null; then
+    # --tag-output prefixes rank 0's lines with "[1,0]<stream>: [host:pid]".
+    RANK0_HOST="$(sed -nE 's/^\[1,0\]<std(out|err)>: \[([^]:]+):[0-9]+\].*/\2/p' "$LOG_FILE" 2>/dev/null | head -1)"
+    if [[ -n "$RANK0_HOST" ]]; then
+        echo "Rank 0 host (from tagged output): $RANK0_HOST"
+    else
+        RANK0_HOST="${HOSTS%%,*}"
+        echo "Rank 0 host not found in tagged output; assuming first configured host: $RANK0_HOST"
     fi
-done
+
+    # Same ssh options mpirun is launched with, plus BatchMode/ConnectTimeout
+    # so an unreachable rank 0 fails fast instead of prompting or blocking.
+    SCP_OPTS=(
+        -q
+        -o BatchMode=yes
+        -o StrictHostKeyChecking=false
+        -o UserKnownHostsFile=/dev/null
+        -o LogLevel=ERROR
+        -o ConnectTimeout=15
+    )
+    REPORT_SOURCES=("$SUMMARY_REPORT" "$DETAIL_REPORT")
+    REPORT_NAMES=("$SUMMARY_REPORT_NAME" "$DETAIL_REPORT_NAME")
+
+    for i in "${!REPORT_SOURCES[@]}"; do
+        report="${REPORT_SOURCES[$i]}"
+        dest="$OUTPUT_DIR_ABS/${REPORT_NAMES[$i]}"
+        if [[ -f "$report" ]] && cp "$report" "$dest"; then
+            rm -f "$report"
+            echo "Hang report: $dest"
+        elif scp "${SCP_OPTS[@]}" "$RANK0_HOST:$report" "$dest" 2>/dev/null; then
+            ssh "${SCP_OPTS[@]}" "$RANK0_HOST" rm -f -- "$report" 2>/dev/null || true
+            echo "Hang report: $dest (fetched from rank 0 host $RANK0_HOST)"
+        else
+            echo "WARNING: expected rank 0 ($RANK0_HOST) report could not be retrieved: $report" >&2
+            echo "         Retrieve it with: scp $RANK0_HOST:$report $dest" >&2
+        fi
+    done
+fi
 
 print_fabric_final_summary "$LOG_FILE"
+FABRIC_RESULT=$?
 echo "=========================================="
+
+# Exit non-zero when the run did not fully pass, so callers (CI, wrapper
+# scripts) fail on a failed run instead of having to parse the banner above.
+exit "$FABRIC_RESULT"

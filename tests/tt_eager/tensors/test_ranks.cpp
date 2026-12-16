@@ -6,14 +6,15 @@
 #include <functional>
 #include <random>
 
-#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include "ttnn/tensor/host_buffer/functions.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "ttnn/operations/functions.hpp"
 
 using namespace tt;
 using namespace tt_metal;
+using ttnn::Tensor;
 using namespace constants;
 
 bool test_2d_tensor(distributed::MeshDevice* device) {

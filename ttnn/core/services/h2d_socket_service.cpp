@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/services/h2d_socket_service.hpp"
+#include "ttnn/core.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -17,32 +18,35 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/data_types.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/host_buffer.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <internal/l1_ecc_halt.hpp>
 #include <internal/service/service_core_manager.hpp>
-#include <tt-metalium/memory_pin.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_align.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <umd/device/driver_atomics.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/memory/utils/memory_pin.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-umd/driver_atomics.hpp>
 
 #include "socket_service_common.hpp"
 #include "tensor/tensor_ops.hpp"
-#include "tt_metal/distributed/h2d_stream_service_descriptor.hpp"
-#include "tt_metal/distributed/hd_socket_descriptor.hpp"
-#include "tt_metal/distributed/named_shm.hpp"
-#include "tt_metal/distributed/shm_resource_tracker.hpp"
+#include <tt-metalium/experimental/sockets/h2d_stream_service_descriptor.hpp>
+#include <tt-metalium/experimental/sockets/hd_socket_descriptor.hpp>
+#include <tt-metalium/experimental/sockets/named_shm.hpp>
+#include <tt-metalium/experimental/sockets/shm_resource_tracker.hpp>
+#include <internal/mesh_device.hpp>
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/global_semaphore.hpp"
 
@@ -50,42 +54,53 @@ namespace tt::tt_metal {
 
 namespace {
 
-// Zero-copy wrap of caller-provided raw bytes into a host Tensor matching `spec`.
-Tensor make_borrowed_host_tensor(ttsl::Span<const std::byte> bytes, const TensorSpec& spec) {
+// Zero-copy wrap of caller-provided raw bytes into a host ttnn::Tensor matching `spec`.
+ttnn::Tensor make_borrowed_host_tensor(ttsl::Span<const std::byte> bytes, const TensorSpec& spec) {
     auto* raw = const_cast<std::byte*>(bytes.data());
     const auto& shape = spec.logical_shape();
     switch (spec.data_type()) {
         case DataType::BFLOAT16:
-            return Tensor::from_borrowed_data<bfloat16>(
+            return ttnn::Tensor::from_borrowed_data<bfloat16>(
                 ttsl::Span<bfloat16>(reinterpret_cast<bfloat16*>(raw), bytes.size() / sizeof(bfloat16)),
                 shape,
                 MemoryPin{});
         case DataType::FLOAT32:
-            return Tensor::from_borrowed_data<float>(
+            return ttnn::Tensor::from_borrowed_data<float>(
                 ttsl::Span<float>(reinterpret_cast<float*>(raw), bytes.size() / sizeof(float)), shape, MemoryPin{});
         case DataType::INT32:
-            return Tensor::from_borrowed_data<int32_t>(
+            return ttnn::Tensor::from_borrowed_data<int32_t>(
                 ttsl::Span<int32_t>(reinterpret_cast<int32_t*>(raw), bytes.size() / sizeof(int32_t)),
                 shape,
                 MemoryPin{});
+        case DataType::INT8:
+            return ttnn::Tensor::from_borrowed_data<int8_t>(
+                ttsl::Span<int8_t>(reinterpret_cast<int8_t*>(raw), bytes.size() / sizeof(int8_t)), shape, MemoryPin{});
         case DataType::UINT8:
-            return Tensor::from_borrowed_data<uint8_t>(
+            return ttnn::Tensor::from_borrowed_data<uint8_t>(
                 ttsl::Span<uint8_t>(reinterpret_cast<uint8_t*>(raw), bytes.size() / sizeof(uint8_t)),
                 shape,
                 MemoryPin{});
         case DataType::UINT16:
-            return Tensor::from_borrowed_data<uint16_t>(
+            return ttnn::Tensor::from_borrowed_data<uint16_t>(
                 ttsl::Span<uint16_t>(reinterpret_cast<uint16_t*>(raw), bytes.size() / sizeof(uint16_t)),
                 shape,
                 MemoryPin{});
         case DataType::BFLOAT4_B:
         case DataType::BFLOAT8_B:
         case DataType::UINT32:
-            return Tensor::from_borrowed_data<uint32_t>(
+            return ttnn::Tensor::from_borrowed_data<uint32_t>(
                 ttsl::Span<uint32_t>(reinterpret_cast<uint32_t*>(raw), bytes.size() / sizeof(uint32_t)),
                 shape,
                 MemoryPin{});
         case DataType::FP8_E4M3: TT_THROW("H2DStreamService: FP8_E4M3 is not supported");
+        case DataType::MXFP8_E4M3:
+        case DataType::MXFP8_E5M2:
+        case DataType::MXFP6_E2M3:
+        case DataType::MXFP6_E3M2:
+        case DataType::MXFP4:
+        case DataType::MXINT8:
+        case DataType::MXINT4:
+        case DataType::MXINT2: TT_THROW("H2DStreamService: {} is not supported", spec.data_type());
         case DataType::INVALID: TT_THROW("H2DStreamService: invalid global_spec data type");
     }
     TT_THROW("Unreachable");
@@ -329,6 +344,7 @@ volatile uint32_t* completion_word(void* base, uint32_t offset) {
 //   [13] completion_pcie_addr_hi          (uint32, high 32 bits of PCIe offset)
 //   [14] completion_src_l1_addr           (uint32, local service-core L1 scratch)
 Program build_persistent_h2d_program(
+    distributed::MeshDevice& mesh_device,
     const Buffer& device_buffer,
     const CoreCoord& recv_core,
     uint32_t socket_config_buffer_address,
@@ -339,7 +355,7 @@ Program build_persistent_h2d_program(
     const H2DWorkerSyncArgs& worker_sync,
     const MetadataArgs& metadata,
     const CompletionArgs& completion) {
-    auto program = CreateProgram();
+    auto program = CreateProgram(mesh_device);
 
     constexpr tt::CBIndex data_cb_index = tt::CBIndex::c_0;
     constexpr tt::CBIndex metadata_cb_index = tt::CBIndex::c_1;
@@ -454,14 +470,24 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
     const auto& per_shard_spec = distributed_dummy.tensor_spec();
     const auto& topology = distributed_dummy.tensor_topology();
 
-    device_tensor_ = create_device_tensor(per_shard_spec, mesh_device_.get(), topology);
+    device_tensor_ = ttnn::create_device_tensor(per_shard_spec, mesh_device_.get(), topology);
     per_shard_spec_ = device_tensor_.tensor_spec();
 
     // Each device may resolve a different free service core; record it per coord.
-    auto& svc = tt::tt_metal::internal::service_core_manager();
-    const auto& coords = topology.mesh_coords();
+    auto& svc = tt::tt_metal::internal::service_core_manager(*mesh_device_);
+    // A mesh that several hosts share: each host serves only the chips it owns (get_device would TT_FATAL on a
+    // remote coordinate). Every host builds its own service over its own coordinates; the producer attached to
+    // that host pushes those chips' shards.
+    std::vector<distributed::MeshCoordinate> local_coords;
+    for (const auto& coord : topology.mesh_coords()) {
+        if (mesh_device_->is_local(coord)) {
+            local_coords.push_back(coord);
+        }
+    }
+    TT_FATAL(!local_coords.empty(), "H2DStreamService: this host owns no chip of the mesh");
+    const auto& coords = local_coords;
     for (const auto& coord : coords) {
-        auto* d = mesh_device_->get_device(coord);
+        auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
         auto claimable = svc.get_claimable_cores(d);
         TT_FATAL(!claimable.empty(), "H2DStreamService: no claimable service core on device at coord {}", coord);
         const CoreCoord chosen = claimable.front();
@@ -478,7 +504,11 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
     // Aligned to max(L1, PCIe) so it satisfies both the CB and the reader's PCIe read.
     const uint32_t metadata_cb_page_size =
         cfg_.metadata_size_bytes > 0
-            ? tt::align(cfg_.metadata_size_bytes, std::max(hal::get_l1_alignment(), hal::get_pcie_alignment()))
+            ? tt::align(
+                  cfg_.metadata_size_bytes,
+                  std::max(
+                      tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment(),
+                      hal::get_pcie_alignment()))
             : 0u;
 
     // Derive the chunk plan BEFORE constructing sockets, so socket_page_size is known in time to
@@ -487,7 +517,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
     // socket config buffer and the post-plan scratch words are not yet subtracted; the reserve inside
     // service_core_cb_l1_budget (>> their combined size) covers them. L1 layout is uniform across
     // coords, so a representative service core suffices.
-    auto* rep_device = mesh_device_->get_device(coords.front());
+    auto* rep_device = tt::tt_metal::internal::get_device(*mesh_device_, coords.front());
     const uint64_t service_core_free_l1 = svc.bytes_available(rep_device, service_cores_.at(coords.front()));
     const uint64_t usable_cb_l1 = service_core_cb_l1_budget(service_core_free_l1, metadata_cb_page_size);
     const H2DChunkPlan plan =
@@ -566,7 +596,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
     // than via a GlobalSemaphore (which can't target per-coord service cores).
     std::vector<uint32_t> zero_word{0};
     for (const auto& coord : coords) {
-        auto* d = mesh_device_->get_device(coord);
+        auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
         const CoreCoord chosen = service_cores_.at(coord);
         const DeviceAddr sem_addr = svc.allocate_l1(d, chosen, sizeof(uint32_t));
         termination_addrs_.emplace(coord, sem_addr);
@@ -588,7 +618,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
 
         // Consumed counter: per-coord L1 word on the service core.
         for (const auto& coord : coords) {
-            auto* d = mesh_device_->get_device(coord);
+            auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
             const CoreCoord chosen = service_cores_.at(coord);
             const DeviceAddr addr = svc.allocate_l1(d, chosen, sizeof(uint32_t));
             consumed_addrs_.emplace(coord, addr);
@@ -599,7 +629,8 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
     // Mesh-wide L1-sharded Buffer across worker_cores: REPLICATED per device,
     // HEIGHT_SHARDED so each worker core gets one L1-aligned shard.
     if (cfg_.metadata_size_bytes > 0) {
-        const uint32_t l1_align = hal::get_l1_alignment();
+        const uint32_t l1_align =
+            tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment();
         const DeviceAddr aligned_shard_size =
             tt::align(static_cast<DeviceAddr>(cfg_.metadata_size_bytes), static_cast<DeviceAddr>(l1_align));
 
@@ -615,7 +646,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
             .bottom_up = std::nullopt,
             .sub_device_id = std::nullopt,
         };
-        distributed::MeshBufferConfig mesh_config = distributed::ReplicatedBufferConfig{
+        distributed::ReplicatedBufferConfig mesh_config{
             .size = aligned_shard_size * static_cast<DeviceAddr>(num_workers_),
         };
 
@@ -664,7 +695,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
     uint32_t completion_index = 0;
     for (auto& s : sockets_) {
         const auto core = s->get_active_cores()[0];
-        auto* d = mesh_device_->get_device(core.device_coord);
+        auto* d = tt::tt_metal::internal::get_device(*mesh_device_, core.device_coord);
         const Buffer* dbuf = device_tensor_.mesh_buffer().get_device_buffer(core.device_coord);
         TT_FATAL(dbuf != nullptr, "H2DStreamService: device buffer missing for coord {}", core.device_coord);
         const uint32_t term_addr = static_cast<uint32_t>(termination_addrs_.at(core.device_coord));
@@ -717,6 +748,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
         }
 
         auto program = build_persistent_h2d_program(
+            *mesh_device_,
             *dbuf,
             core.core_coord,
             s->get_config_buffer_address(),
@@ -731,7 +763,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
         ++completion_index;
     }
 
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload_, /*blocking=*/false);
+    EnqueueMeshWorkload(ttnn::core::current_mesh_command_queue(*mesh_device_), *workload_, /*blocking=*/false);
     start_host_push_workers();
 }
 
@@ -813,34 +845,32 @@ H2DStreamService::~H2DStreamService() {
         signal_termination();
 
         if (mesh_device_) {
-            distributed::Finish(mesh_device_->mesh_command_queue());
+            distributed::Finish(ttnn::core::current_mesh_command_queue(*mesh_device_));
         }
 
         // Wait for each kernel to actually return (RUN_MSG_DONE), not just for
         // dispatch to drain, or a later instance finds the service core occupied.
-        auto& svc = tt::tt_metal::internal::service_core_manager();
         if (mesh_device_) {
+            auto& svc = tt::tt_metal::internal::service_core_manager(*mesh_device_);
             for (const auto& [coord, core] : service_cores_) {
-                auto* d = mesh_device_->get_device(coord);
+                auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
                 svc.wait_done(d, core);
             }
-        }
 
-        if (mesh_device_) {
             for (const auto& [coord, addr] : termination_addrs_) {
-                auto* d = mesh_device_->get_device(coord);
+                auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
                 svc.deallocate_l1(d, service_cores_.at(coord), addr);
             }
             termination_addrs_.clear();
 
             for (const auto& [coord, addr] : consumed_addrs_) {
-                auto* d = mesh_device_->get_device(coord);
+                auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
                 svc.deallocate_l1(d, service_cores_.at(coord), addr);
             }
             consumed_addrs_.clear();
 
             for (const auto& [coord, addr] : completion_src_addrs_) {
-                auto* d = mesh_device_->get_device(coord);
+                auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
                 svc.deallocate_l1(d, service_cores_.at(coord), addr);
             }
             completion_src_addrs_.clear();
@@ -862,7 +892,7 @@ H2DStreamService::~H2DStreamService() {
             sockets_.clear();
 
             for (const auto& [coord, core] : service_cores_) {
-                auto* d = mesh_device_->get_device(coord);
+                auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
                 svc.release(d, {core});
             }
         }
@@ -1074,12 +1104,14 @@ void H2DStreamService::barrier() {
     TT_FATAL(completion_issued_ != nullptr, "H2DStreamService::barrier: completion issued counter unavailable");
     tt_driver_atomics::mfence();
     const uint32_t target = *completion_issued_;
+    tt::tt_metal::internal::DeviceErrorWatch error_watch(mesh_device_.get());
     for (auto* counter : completion_counters_) {
         while (true) {
             tt_driver_atomics::mfence();
             if (static_cast<uint32_t>(target - *counter) == 0) {
                 break;
             }
+            error_watch.poll();
         }
     }
 }
@@ -1090,7 +1122,7 @@ void H2DStreamService::signal_termination() {
     }
     std::vector<uint32_t> one_word{1};
     for (const auto& [coord, addr] : termination_addrs_) {
-        auto* d = mesh_device_->get_device(coord);
+        auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
         const CoreCoord chosen = service_cores_.at(coord);
         tt::tt_metal::detail::WriteToDeviceL1(d, chosen, static_cast<uint32_t>(addr), one_word);
     }
@@ -1134,6 +1166,10 @@ DeviceAddr H2DStreamService::get_data_ready_sem_addr() const {
     return data_ready_sem_->address();
 }
 
+bool H2DStreamService::has_coord(const distributed::MeshCoordinate& coord) const {
+    return service_cores_.contains(coord);
+}
+
 DeviceAddr H2DStreamService::get_consumed_counter_addr(const distributed::MeshCoordinate& coord) const {
     require_owner(is_owner_, "H2DStreamService::get_consumed_counter_addr");
     auto it = consumed_addrs_.find(coord);
@@ -1156,6 +1192,32 @@ CoreCoord H2DStreamService::get_service_core(const distributed::MeshCoordinate& 
     return it->second;
 }
 
+StreamInputCounters H2DStreamService::get_input_counters(const distributed::MeshCoordinate& coord) const {
+    require_owner(is_owner_, "H2DStreamService::get_input_counters");
+    for (const auto& s : sockets_) {
+        if (s->get_active_cores()[0].device_coord == coord) {
+            TT_FATAL(
+                s->get_fifo_size() % socket_page_size_ == 0,
+                "H2DStreamService::get_input_counters: fifo_size {} B is not a whole number of {} B socket pages, so "
+                "each wrap also adds the bytes past the last page to bytes_sent. Pass a multiple of the socket page "
+                "as fifo_size_bytes, or 0 to auto-size.",
+                s->get_fifo_size(),
+                socket_page_size_);
+            const CoreCoord core = get_service_core(coord);
+            // bytes_sent is the first word of the receiver's socket config; metadata takes one page.
+            const uint32_t pages = num_socket_pages_ + (cfg_.metadata_size_bytes > 0 ? 1 : 0);
+            return {
+                .arrived = {core, s->get_config_buffer_address(), pages * socket_page_size_},
+                .consumed = {core, get_consumed_counter_addr(coord), num_workers_},
+            };
+        }
+    }
+    TT_THROW(
+        "H2DStreamService::get_input_counters: no socket at coord {} (does this coord participate in this "
+        "service?).",
+        coord);
+}
+
 DeviceAddr H2DStreamService::get_metadata_addr() const {
     require_owner(is_owner_, "H2DStreamService::get_metadata_addr");
     TT_FATAL(
@@ -1170,7 +1232,7 @@ const TensorSpec& H2DStreamService::get_per_shard_spec() const {
     return *per_shard_spec_;
 }
 
-const Tensor& H2DStreamService::get_backing_tensor() const {
+const ttnn::Tensor& H2DStreamService::get_backing_tensor() const {
     require_owner(is_owner_, "H2DStreamService::get_backing_tensor");
     return device_tensor_;
 }
@@ -1294,7 +1356,7 @@ void H2DStreamService::forward_to_tensor(ttsl::Span<const std::byte> bytes, ttsl
     TT_FATAL(
         cfg_.global_spec.layout() == Layout::ROW_MAJOR,
         "H2DStreamService::forward_to_tensor(span): global_spec must be ROW_MAJOR (got {}). "
-        "Use the Tensor overload with a pre-distributed host tensor for other layouts.",
+        "Use the ttnn::Tensor overload with a pre-distributed host tensor for other layouts.",
         cfg_.global_spec.layout());
 
     ttsl::Span<const std::byte> mapper_input = bytes;
@@ -1304,14 +1366,14 @@ void H2DStreamService::forward_to_tensor(ttsl::Span<const std::byte> bytes, ttsl
         mapper_input = ttsl::Span<const std::byte>(preprocess_scratch_.data(), preprocess_scratch_.size());
     }
 
-    Tensor borrowed = make_borrowed_host_tensor(mapper_input, cfg_.global_spec);
-    Tensor distributed = (*mapper_)(borrowed);
+    ttnn::Tensor borrowed = make_borrowed_host_tensor(mapper_input, cfg_.global_spec);
+    ttnn::Tensor distributed = (*mapper_)(borrowed);
     forward_to_tensor(distributed, metadata);
 }
 
-void H2DStreamService::forward_to_tensor(const Tensor& host_tensor, ttsl::Span<const std::byte> metadata) {
+void H2DStreamService::forward_to_tensor(const ttnn::Tensor& host_tensor, ttsl::Span<const std::byte> metadata) {
     TT_FATAL(
-        host_tensor.storage_type() == StorageType::HOST,
+        host_tensor.storage_type() == ttnn::StorageType::HOST,
         "H2DStreamService::forward_to_tensor: expected host tensor, got storage_type={}",
         host_tensor.storage_type());
     TT_FATAL(

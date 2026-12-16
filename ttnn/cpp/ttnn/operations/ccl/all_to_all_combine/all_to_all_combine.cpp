@@ -6,7 +6,7 @@
 #include "device/all_to_all_combine_device_operation.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/ccl/ccl_host_types.hpp"
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -55,7 +55,7 @@ ttnn::Tensor all_to_all_combine(
                 .optional_output_tensor = optional_output_tensor,
             });
         // currently full only supports tile layout
-        ttnn::SmallVector<uint32_t> output_shape;
+        ttsl::SmallVector<uint32_t> output_shape;
         output_shape.reserve(output_spec.logical_shape().rank());
         for (size_t i = 0; i < output_spec.logical_shape().rank(); i++) {
             output_shape.push_back(output_spec.logical_shape()[i]);

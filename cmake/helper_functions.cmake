@@ -37,7 +37,6 @@ function(CREATE_EAGER_TEST_EXE TESTLIST)
                 ${PROJECT_SOURCE_DIR}/tt_metal
                 ${PROJECT_SOURCE_DIR}/ttnn/cpp
                 ${PROJECT_SOURCE_DIR}/ttnn/api
-                ${PROJECT_SOURCE_DIR}/tt_metal/common
                 ${PROJECT_SOURCE_DIR}/tests
                 ${CMAKE_CURRENT_SOURCE_DIR}
         )
@@ -68,7 +67,7 @@ function(CREATE_PGM_EXAMPLES_EXE TESTLIST SUBDIR)
         target_include_directories(${TEST_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
         if(TARGET TT::CommonPCH)
-            target_precompile_headers(${TEST_TARGET} REUSE_FROM TT::CommonPCH)
+            tt_reuse_precompile_headers(${TEST_TARGET} TT::CommonPCH)
         endif()
 
         set_target_properties(

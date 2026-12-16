@@ -37,12 +37,12 @@ install(
 
 # Install cluster descriptor YAML files for mock device testing.
 # These are required by configure_mock_mode(), which looks for files in:
-# get_root_dir() + "/tt_metal/third_party/umd/tests/cluster_descriptor_examples/"
+# get_root_dir() + "/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/"
 # Install the whole mock cluster descriptor examples directory (as all are fictional)
 install(
     DIRECTORY
-        ${PROJECT_SOURCE_DIR}/tt_metal/third_party/umd/tests/cluster_descriptor_examples/
-    DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/tt-metalium/tt_metal/third_party/umd/tests/cluster_descriptor_examples
+        ${PROJECT_SOURCE_DIR}/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/
+    DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/tt-metalium/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples
     COMPONENT metalium-validation
     FILES_MATCHING
     PATTERN
@@ -70,6 +70,7 @@ install(
         ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/blackhole_simulation_1x2_arch.yaml
         ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/quasar_simulation_1x3_arch.yaml
         ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/quasar_simulation_8x4_arch.yaml
+        ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/quasar_simulation_8x4_arch_tensix_dispatch.yaml
         ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/wormhole_b0_versim_1x1_arch.yaml
     DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/tt-metalium/tt_metal/core_descriptors
     COMPONENT metalium-validation

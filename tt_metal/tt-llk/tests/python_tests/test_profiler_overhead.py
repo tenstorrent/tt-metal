@@ -4,7 +4,7 @@
 import pytest
 from conftest import skip_for_coverage
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
-from helpers.perf import PerfConfig
+from helpers.perf.core import PerfConfig
 from helpers.profiler import Profiler
 from helpers.test_config import BuildMode, TestConfig
 
@@ -12,9 +12,9 @@ from helpers.test_config import BuildMode, TestConfig
 def get_expected_overhead():
     match get_chip_architecture():
         case ChipArchitecture.WORMHOLE:
-            return 29
+            return 20
         case ChipArchitecture.BLACKHOLE:
-            return 30
+            return 22
         case _:
             raise ValueError("Unsupported chip architecture")
 

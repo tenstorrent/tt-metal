@@ -20,15 +20,17 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/small_vector.hpp>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <internal/mesh_device.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "llrt/tt_cluster.hpp"
@@ -52,14 +54,13 @@ using ::tt::tt_metal::DataType;
 using ::tt::tt_metal::Layout;
 using ::tt::tt_metal::MemoryConfig;
 using ::tt::tt_metal::PageConfig;
-using ::tt::tt_metal::Tensor;
 using ::tt::tt_metal::TensorLayout;
 using ::tt::tt_metal::TensorMemoryLayout;
-using ::tt::tt_metal::TensorSpec;
 using ::tt::tt_metal::distributed::MeshCoordinateRange;
 using ::tt::tt_metal::distributed::MeshDevice;
 using ::tt::tt_metal::distributed::MeshMapperConfig;
 using ::tt::tt_metal::distributed::MeshWorkload;
+using ttnn::Tensor;
 
 constexpr uint32_t kMinWarmupIters = 4;
 constexpr uint32_t kWarmupSettlingIters = 2;
@@ -278,12 +279,12 @@ MeshWorkload build_producer_workload(
 
     MeshWorkload producer_workload;
     for (const auto& coord : coords) {
-        auto* device = mesh_device->get_device(coord);
+        auto* device = tt::tt_metal::internal::get_device(*mesh_device, coord);
         const CoreCoord service_logical = service.get_service_core(coord);
         const CoreCoord service_phys = device->worker_core_from_logical_core(service_logical);
         const uint32_t write_ack_counter_addr = static_cast<uint32_t>(service.get_write_ack_counter_addr(coord));
 
-        auto program = tt::tt_metal::CreateProgram();
+        auto program = tt::tt_metal::CreateProgram(*mesh_device);
 
         auto producer_kernel = tt::tt_metal::CreateKernel(
             program,
@@ -359,7 +360,7 @@ void run_d2h_stream_service_benchmark(benchmark::State& state, const BenchmarkCa
         DataType::UINT32,
         PageConfig(Layout::ROW_MAJOR),
         MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM, std::nullopt});
-    const auto global_spec = TensorSpec(global_shape, tensor_layout);
+    const auto global_spec = tt::tt_metal::TensorSpec(global_shape, tensor_layout);
 
     tt::tt_metal::D2HStreamService::Config cfg{
         .global_spec = global_spec,
@@ -427,7 +428,7 @@ void run_d2h_stream_service_benchmark(benchmark::State& state, const BenchmarkCa
         total_iters,
         coords.size());
     tt::tt_metal::distributed::EnqueueMeshWorkload(
-        g_mesh_device->mesh_command_queue(), producer_workload, /*blocking=*/false);
+        g_mesh_device->mesh_command_queue(0), producer_workload, /*blocking=*/false);
 
     std::vector<uint32_t> host_storage(global_shape.volume(), 0u);
     auto host_mapper =
@@ -439,7 +440,7 @@ void run_d2h_stream_service_benchmark(benchmark::State& state, const BenchmarkCa
     std::vector<uint32_t> latency_gate_word{1};
     auto release_latency_gate = [&]() {
         for (const auto& coord : coords) {
-            auto* device = g_mesh_device->get_device(coord);
+            auto* device = tt::tt_metal::internal::get_device(*g_mesh_device, coord);
             for (uint32_t y = kProducerCores.start_coord.y; y <= kProducerCores.end_coord.y; ++y) {
                 for (uint32_t x = kProducerCores.start_coord.x; x <= kProducerCores.end_coord.x; ++x) {
                     tt::tt_metal::detail::WriteToDeviceL1(
@@ -497,7 +498,7 @@ void run_d2h_stream_service_benchmark(benchmark::State& state, const BenchmarkCa
 
         log_info(tt::LogTest, "[{}] Starting final untimed producer Finish() tail", cs.label);
         const auto finish_t0 = std::chrono::steady_clock::now();
-        tt::tt_metal::distributed::Finish(g_mesh_device->mesh_command_queue());
+        tt::tt_metal::distributed::Finish(g_mesh_device->mesh_command_queue(0));
         const auto finish_t1 = std::chrono::steady_clock::now();
 
         const double elapsed_s = std::chrono::duration<double>(t1 - t0).count();

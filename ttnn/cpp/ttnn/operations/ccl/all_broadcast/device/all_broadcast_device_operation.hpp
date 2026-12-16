@@ -8,9 +8,9 @@
 #include "ttnn/operations/ccl/all_broadcast/device/all_broadcast_program_factory.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 
 #include <optional>
@@ -22,7 +22,7 @@ namespace ttnn::prim {
 struct AllBroadcastDeviceOperation {
     using operation_attributes_t = AllBroadcastParams;
     using tensor_args_t = Tensor;
-    using spec_return_value_t = std::vector<TensorSpec>;
+    using spec_return_value_t = std::vector<tt::tt_metal::TensorSpec>;
     using topology_return_value_t = std::vector<tt::tt_metal::TensorTopology>;
     using tensor_return_value_t = std::vector<Tensor>;
     using program_factory_t = std::variant<AllBroadcastProgramFactory>;

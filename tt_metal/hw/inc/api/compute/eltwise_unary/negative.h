@@ -8,14 +8,11 @@
 
 #include "api/compute/common_globals.h"
 #ifdef TRISC_MATH
-#ifndef ARCH_QUASAR
-#include "sfpu/ckernel_sfpu_negative.h"
-#endif
+#include "ckernel_sfpu_negative.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 
 namespace ckernel {
-#ifndef ARCH_QUASAR
 
 ALWI void negative_tile_init() { MATH(SFPU_UNARY_INIT(negative)); }
 // clang-format off
@@ -42,5 +39,4 @@ ALWI void negative_tile_int32(uint32_t idst) {
         DST_SYNC_MODE, DST_ACCUM_MODE, _calculate_negative_int_, (APPROX, 8 /*ITERATIONS*/), idst, VectorMode::RC));
 }
 
-#endif
 }  // namespace ckernel

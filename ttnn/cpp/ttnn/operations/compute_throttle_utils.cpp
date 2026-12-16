@@ -71,15 +71,15 @@ void throttle_mm_perf(
     mm_kernel_defines["MM_THROTTLE"] = std::to_string(uint_throttle_level);
 
     if (uint_throttle_level == 5) {
-        log_info(tt::LogOp, "Throttle matmul perf to max 33%");
+        log_debug(tt::LogOp, "Throttle matmul perf to max 33%");
     } else if (uint_throttle_level == 4) {
-        log_info(tt::LogOp, "Throttle matmul perf to max 40%");
+        log_debug(tt::LogOp, "Throttle matmul perf to max 40%");
     } else if (uint_throttle_level == 3) {
-        log_info(tt::LogOp, "Throttle matmul perf to max 50%");
+        log_debug(tt::LogOp, "Throttle matmul perf to max 50%");
     } else if (uint_throttle_level == 2) {
-        log_info(tt::LogOp, "Throttle matmul perf to max 67%");
+        log_debug(tt::LogOp, "Throttle matmul perf to max 67%");
     } else if (uint_throttle_level == 1) {
-        log_info(tt::LogOp, "Throttle matmul perf to max 73%");
+        log_debug(tt::LogOp, "Throttle matmul perf to max 73%");
     } else {
         mm_kernel_defines["MM_THROTTLE"] = std::to_string(0);
         log_error(
@@ -87,19 +87,6 @@ void throttle_mm_perf(
             "Throttle matmul perf ignored: invalid throttle level {} requested - only {{1,2,3,4,5}} are supported",
             uint_throttle_level);
     }
-}
-
-void add_dram_skip_defines_if_needed(
-    const tt::ARCH arch, std::map<std::string, std::string>& mm_in1_sender_writer_defines) {
-    const bool skip_in1_dram = std::getenv("TT_MM_SKIP_IN1_DRAM");
-    if (skip_in1_dram && (arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE)) {
-        mm_in1_sender_writer_defines["SKIP_IN1_DRAM"] = "1";
-    }
-}
-
-bool should_sync_after_in1_dram(const tt::ARCH arch) {
-    const bool sync_in1_dram = std::getenv("TT_MM_SYNC_AFTER_IN1_DRAM");
-    return sync_in1_dram && (arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE);
 }
 
 }  // namespace ttnn::operations::compute_throttle_utils

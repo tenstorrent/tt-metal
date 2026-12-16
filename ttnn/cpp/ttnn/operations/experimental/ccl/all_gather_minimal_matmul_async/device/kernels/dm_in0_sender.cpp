@@ -7,8 +7,11 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "matmul_dataflow_common.hpp"
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
@@ -20,54 +23,67 @@ using ttnn::ccl::Topology;
 ///////////////////////////////////////////////////
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
-constexpr uint32_t M_tiles = get_compile_time_arg_val(0);
-constexpr uint32_t padded_M_tiles = get_compile_time_arg_val(1);
-constexpr uint32_t K_tiles = get_compile_time_arg_val(2);
-constexpr uint32_t padded_K_tiles = get_compile_time_arg_val(3);
-constexpr uint32_t N_tiles = get_compile_time_arg_val(4);
-constexpr uint32_t padded_N_tiles = get_compile_time_arg_val(5);
-constexpr uint32_t M_block_tiles = get_compile_time_arg_val(6);
-constexpr uint32_t K_block_tiles = get_compile_time_arg_val(7);
-constexpr uint32_t N_block_tiles = get_compile_time_arg_val(8);
-constexpr uint32_t M_blocks_per_core = get_compile_time_arg_val(9);
-constexpr uint32_t N_blocks_per_core = get_compile_time_arg_val(10);
-constexpr uint32_t in0_tile_size = get_compile_time_arg_val(11);
-constexpr uint32_t out_tile_size = get_compile_time_arg_val(12);
-constexpr uint32_t in2_tile_size = get_compile_time_arg_val(13);
-constexpr uint32_t is_output_writer = get_compile_time_arg_val(14);
-constexpr uint32_t is_injector_core = get_compile_time_arg_val(15);
-constexpr uint32_t num_devices = get_compile_time_arg_val(16);
-constexpr uint32_t my_rank = get_compile_time_arg_val(17);
-constexpr uint32_t in3_tile_size = get_compile_time_arg_val(18);
-constexpr uint32_t num_tiles_to_write_per_packet = get_compile_time_arg_val(19);
-constexpr uint32_t num_targets_forward_direction = get_compile_time_arg_val(20);
-constexpr uint32_t num_targets_backward_direction = get_compile_time_arg_val(21);
-constexpr Topology topology = static_cast<Topology>(get_compile_time_arg_val(22));
+constexpr uint32_t K_tiles = get_compile_time_arg_val(0);
+constexpr uint32_t padded_K_tiles = get_compile_time_arg_val(1);
+constexpr uint32_t N_tiles = get_compile_time_arg_val(2);
+constexpr uint32_t padded_N_tiles = get_compile_time_arg_val(3);
+constexpr uint32_t M_block_tiles = get_compile_time_arg_val(4);
+constexpr uint32_t K_block_tiles = get_compile_time_arg_val(5);
+constexpr uint32_t N_block_tiles = get_compile_time_arg_val(6);
+constexpr uint32_t out_piece_tiles = get_named_compile_time_arg_val("out_piece_w");  // the compute's output pieces
+constexpr bool mcast = get_named_compile_time_arg_val("mcast");  // blocks go along the row in one multicast
+// The core grid and the in0 chain through it, from which each core computes its own position (AgmmCore).
+constexpr bool transpose_grid = get_named_compile_time_arg_val("transpose_grid");
+constexpr uint32_t grid_x = get_named_compile_time_arg_val("grid_x");
+constexpr uint32_t N_tiles_per_core = get_named_compile_time_arg_val("N_tiles_per_core");
+constexpr uint32_t k_blocks_per_core = get_named_compile_time_arg_val("k_blocks_per_core");
+constexpr uint32_t K_blocks = get_named_compile_time_arg_val("K_blocks");
+constexpr uint32_t in0_chain_len = get_named_compile_time_arg_val("in0_chain_len");
+constexpr bool in0_chain_increasing = get_named_compile_time_arg_val("in0_chain_increasing");
+constexpr uint32_t N_blocks_per_core = get_compile_time_arg_val(7);
+constexpr uint32_t in0_tile_size = get_compile_time_arg_val(8);
+constexpr uint32_t out_tile_size = get_compile_time_arg_val(9);
+constexpr uint32_t in2_tile_size = get_compile_time_arg_val(10);
+constexpr uint32_t is_output_writer = get_compile_time_arg_val(11);
+constexpr uint32_t is_injector_core = get_compile_time_arg_val(12);
+constexpr uint32_t num_devices = get_compile_time_arg_val(13);
+// Compile-time arg 14 is unused: the rank is a common runtime arg, after the outputs, so every device of a range runs
+// one program.
+constexpr uint32_t in3_tile_size = get_compile_time_arg_val(15);
+constexpr uint32_t num_tiles_to_write_per_packet = get_compile_time_arg_val(16);
+constexpr uint32_t num_targets_forward_direction = get_compile_time_arg_val(17);
+constexpr uint32_t num_targets_backward_direction = get_compile_time_arg_val(18);
+constexpr Topology topology = static_cast<Topology>(get_compile_time_arg_val(19));
 constexpr bool is_linear = (topology == Topology::Linear);
-constexpr uint32_t N_chunks = get_compile_time_arg_val(23);
-constexpr uint32_t N_tiles_per_chunk = get_compile_time_arg_val(24);
-constexpr uint32_t K_tiles_per_device = get_compile_time_arg_val(25);
-constexpr uint32_t K_block_tail_tiles = get_compile_time_arg_val(26);
+constexpr uint32_t N_chunks = get_compile_time_arg_val(20);
+constexpr uint32_t N_tiles_per_chunk = get_compile_time_arg_val(21);
+// Per-chunk tile widths + prefix-sum offsets (from CHUNK_TILE_WIDTHS/CHUNK_TILE_OFFSETS defines).
+constexpr uint32_t chunk_tile_widths[N_chunks] = {CHUNK_TILE_WIDTHS};
+constexpr uint32_t chunk_tile_offsets[N_chunks + 1] = {CHUNK_TILE_OFFSETS};
+#ifdef GROUPED_N
+// Output-space chunk table (the SwiGLU chunk is half its weight width).
+constexpr uint32_t chunk_tile_widths_out[N_chunks] = {CHUNK_TILE_WIDTHS_OUT};
+constexpr uint32_t chunk_tile_offsets_out[N_chunks + 1] = {CHUNK_TILE_OFFSETS_OUT};
+#endif
+constexpr uint32_t K_tiles_per_device = get_compile_time_arg_val(22);
+constexpr uint32_t K_block_tail_tiles = get_compile_time_arg_val(23);
+constexpr uint32_t in0_parallel_axis_cores = get_compile_time_arg_val(24);
 
 #ifdef USE_MUX
-constexpr uint8_t fabric_mux_num_buffers_per_channel = get_compile_time_arg_val(27);
-constexpr size_t fabric_mux_channel_buffer_size_bytes = get_compile_time_arg_val(28);
-constexpr size_t fabric_mux_status_address = get_compile_time_arg_val(29);
-constexpr size_t fabric_mux_termination_signal_address = get_compile_time_arg_val(30);
-constexpr uint32_t num_mux_clients = get_compile_time_arg_val(31);
+constexpr uint8_t fabric_mux_num_buffers_per_channel = get_compile_time_arg_val(25);
+constexpr size_t fabric_mux_channel_buffer_size_bytes = get_compile_time_arg_val(26);
+// The mux sits in program-local L1: its addresses here and in the runtime args are offsets from the map
+// address it publishes in semaphore fabric_mux_l1_base_semaphore_id.
+constexpr uint32_t fabric_mux_l1_base_semaphore_id = get_compile_time_arg_val(27);
+constexpr size_t fabric_mux_termination_signal_offset = get_compile_time_arg_val(28);
+constexpr uint32_t num_mux_clients = get_compile_time_arg_val(29);
 
-constexpr uint32_t mux_arg_count = 32;
+constexpr uint32_t mux_arg_count = 30;
 
-constexpr ccl_routing_utils::line_unicast_route_info_t unicast_route_info_forward =
-    ccl_routing_utils::get_line_unicast_route_info_from_args<mux_arg_count>();
-
-constexpr ccl_routing_utils::line_unicast_route_info_t unicast_route_info_backward =
-    ccl_routing_utils::get_line_unicast_route_info_from_args<
-        mux_arg_count + ccl_routing_utils::num_line_unicast_args>();
-
+// The unicast routes' compile-time slots are unused: the routes are common runtime args, after the rank.
 constexpr uint32_t ct_arg_count = mux_arg_count + 2 * ccl_routing_utils::num_line_unicast_args;
 #else
-constexpr uint32_t ct_arg_count = 27;
+constexpr uint32_t ct_arg_count = 25;
 #endif
 
 namespace detail {
@@ -105,6 +121,8 @@ void kernel_main() {
     const uint32_t in3_addr = get_common_arg_val<uint32_t>(cargidx++);
     size_t out_ready_sem_backward = get_common_arg_val<uint32_t>(cargidx++);
     size_t out_ready_sem_forward = get_common_arg_val<uint32_t>(cargidx++);
+    const uint32_t barrier_sem = get_common_arg_val<uint32_t>(cargidx++);
+    const uint32_t M_tiles = get_common_arg_val<uint32_t>(cargidx++);
 
 #ifdef FUSE_TERNARY
     const uint32_t ternary_a_addr = get_common_arg_val<uint32_t>(cargidx++);
@@ -114,33 +132,54 @@ void kernel_main() {
 
     // Output tensor addresses from common args
     const uint32_t out_addr_common_arg_start = cargidx;
+    // After the outputs, the values that differ per device: the rank, then the forward and backward unicast routes.
+    uint32_t device_arg_idx = out_addr_common_arg_start + N_chunks;
+    const uint32_t my_rank = get_common_arg_val<uint32_t>(device_arg_idx++);
+#ifdef USE_MUX
+    ccl_routing_utils::line_unicast_route_info_t unicast_route_info_forward;
+    unicast_route_info_forward.dst_mesh_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    unicast_route_info_forward.dst_chip_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    ccl_routing_utils::line_unicast_route_info_t unicast_route_info_backward;
+    unicast_route_info_backward.dst_mesh_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    unicast_route_info_backward.dst_chip_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+#else
+    device_arg_idx += 4;  // the unicast routes, used with the mux only
+#endif
+    // The relay semaphores, the same on every core.
+    const uint32_t in0_sender_semaphore_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    const uint32_t in0_receiver_semaphore_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    const uint32_t in0_valid_semaphore_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    // The in0 chain's fabric senders sit beside the mux at its far (high-coordinate) end.
+    constexpr uint32_t forward_in0_core_order_index = in0_chain_increasing ? in0_chain_len - 1 : 1;
+    constexpr uint32_t backward_in0_core_order_index = in0_chain_increasing ? in0_chain_len - 2 : 2;
 
-    // Load per-core runtime args
-    uint32_t argidx = 0;
-    const uint32_t is_sink_core = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_dest_noc_x = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_dest_noc_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_sender_noc_x = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_sender_noc_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_sender_semaphore_id = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_receiver_semaphore_id = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_valid_semaphore_id = get_arg_val<uint32_t>(argidx++);
+    // This core's position, in0 chain neighbours and N range. The common args end with the NoC coordinates of the
+    // grid's columns and rows.
+    const uint32_t noc_coords_arg = device_arg_idx;
+    const AgmmCore core = agmm_core<transpose_grid>();
+    const RelayChain in0_chain =
+        relay_chain<grid_x>(core, !transpose_grid, in0_chain_len, in0_chain_increasing, noc_coords_arg);
+    const uint32_t is_sink_core = in0_chain.is_sink;
+    const uint32_t in0_dest_noc_x = in0_chain.next_noc_x;
+    const uint32_t in0_dest_noc_y = in0_chain.next_noc_y;
+    const uint32_t in0_sender_noc_x = in0_chain.prev_noc_x;
+    const uint32_t in0_sender_noc_y = in0_chain.prev_noc_y;
     Semaphore<> in0_sender_sem(in0_sender_semaphore_id);
     Semaphore<> in0_receiver_sem(in0_receiver_semaphore_id);
     Semaphore<> in0_valid_sem(in0_valid_semaphore_id);
-    uint32_t in0_valid_semaphore_addr = get_semaphore(in0_valid_semaphore_id);
-    uint32_t in0_receiver_semaphore_addr = get_semaphore(in0_receiver_semaphore_id);
-    const uint32_t M_start_tile = get_arg_val<uint32_t>(argidx++);
-    const uint32_t M_end_tile = get_arg_val<uint32_t>(argidx++);
-    const uint32_t N_start_tile = get_arg_val<uint32_t>(argidx++);
-    const uint32_t N_end_tile = get_arg_val<uint32_t>(argidx++);
-    const uint32_t defer_write_k_block = get_arg_val<uint32_t>(argidx++);
-    const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(argidx++);
-    const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(argidx++);
-    const uint8_t out_ready_sem_injector_noc0_x = get_arg_val<uint32_t>(argidx++);
-    const uint8_t out_ready_sem_injector_noc0_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_core_order_index = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_core_order_size = get_arg_val<uint32_t>(argidx++);
+    const uint32_t in0_idx = core.in0_idx;
+    const uint32_t N_start_tile = N_tiles_per_core * core.in1_idx;
+    const uint32_t N_end_tile = N_start_tile + N_tiles_per_core;
+    // Defer the write to the K block with the same coordinate as the core
+    const uint32_t defer_write_k_block = std::min(core.y * k_blocks_per_core, K_blocks - 1);
+    const uint8_t out_ready_sem_noc0_x = get_common_arg_val<uint32_t>(noc_coords_arg + core.x);
+    const uint8_t out_ready_sem_noc0_y = get_common_arg_val<uint32_t>(noc_coords_arg + grid_x + core.y);
+    const uint8_t out_ready_sem_injector_noc0_x = in0_chain.injector_noc_x;
+    const uint8_t out_ready_sem_injector_noc0_y = in0_chain.injector_noc_y;
+    const uint32_t in0_core_order_index = in0_chain.index;
+
+    // Per-core runtime args: a fabric sender core's mux connection (and Fabric2D role)
+    [[maybe_unused]] uint32_t argidx = 0;
 
     // Tensor accessor for input tensor
     constexpr auto in0_args = TensorAccessorArgs<ct_arg_count>();
@@ -153,9 +192,6 @@ void kernel_main() {
         make_tensor_accessor_tuple_uniform_page_size_common(outputs_args, out_addr_common_arg_start, out_tile_size);
 
 #ifdef USE_MUX
-    uint32_t backward_in0_core_order_index = in0_core_order_size - 2;
-    uint32_t forward_in0_core_order_index = in0_core_order_size - 1;
-
     // Each fabric-sender core only parses + connects the SINGLE direction it actually uses.
     // The program factory pushes RT args for exactly one direction per core, so argidx alignment
     // stays correct. The unused-direction mux/handle is default-initialized (connection_valid=false)
@@ -169,13 +205,25 @@ void kernel_main() {
         mux_backward =
             parse_mux_connection_args<fabric_mux_num_buffers_per_channel, fabric_mux_channel_buffer_size_bytes>(
                 argidx, in0_core_order_index, backward_in0_core_order_index);
-        mux_connection_handle_backward = mux_backward.build_and_connect(fabric_mux_status_address);
+#ifndef FABRIC_2D  // Fabric2D connects before its first fabric write (join_fabric below)
+        mux_connection_handle_backward = mux_backward.build_and_connect(fabric_mux_l1_base_semaphore_id);
+#endif
     } else if (in0_core_order_index == forward_in0_core_order_index) {
         mux_forward =
             parse_mux_connection_args<fabric_mux_num_buffers_per_channel, fabric_mux_channel_buffer_size_bytes>(
                 argidx, in0_core_order_index, forward_in0_core_order_index);
-        mux_connection_handle_forward = mux_forward.build_and_connect(fabric_mux_status_address);
+#ifndef FABRIC_2D  // Fabric2D connects before its first fabric write (join_fabric below)
+        mux_connection_handle_forward = mux_forward.build_and_connect(fabric_mux_l1_base_semaphore_id);
+#endif
     }
+#ifdef FABRIC_2D
+    // Fabric2D role (append_fabric_2d_roles): whether this core sends (and waits for its target's entry), and to which
+    // fabric node it announces this device's entry.
+    const bool fabric_sends = get_arg_val<uint32_t>(argidx++);
+    const bool fabric_announces = get_arg_val<uint32_t>(argidx++);
+    const uint16_t announce_mesh_id = get_arg_val<uint32_t>(argidx++);
+    const uint8_t announce_chip_id = get_arg_val<uint32_t>(argidx++);
+#endif
 #endif
 
 #ifdef FUSE_BIAS
@@ -184,6 +232,9 @@ void kernel_main() {
     constexpr auto in2_args = TensorAccessorArgs<in2_args_cta_offset>();
     const auto in2_reader = TensorAccessor(in2_args, in2_addr);
 #endif
+
+    const auto [M_tiles_per_core, M_blocks_per_core, padded_M_tiles, M_start_tile, M_end_tile] =
+        ttnn::runtime_length::uniform_split(M_tiles, in0_parallel_axis_cores, in0_idx, M_block_tiles);
 
     const TensorShape2D in0_shape(M_tiles, K_tiles, padded_M_tiles, padded_K_tiles);
     const TensorShape2D out_shape(M_tiles, N_tiles, padded_M_tiles, padded_N_tiles);
@@ -196,6 +247,14 @@ void kernel_main() {
     constexpr uint32_t K_num_blocks = K_blocks_per_device * num_devices;
     constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
     constexpr uint32_t out_block_num_tiles = M_block_tiles * N_block_tiles;
+
+#ifdef FUSE_SWIGLU
+    // SwiGLU emits one output tile per interleaved gate/up pair -> output N is half the
+    // matmul (weight) N. Weight-space n ranges are halved at each write call site.
+    constexpr uint32_t out_N_block_tiles = N_block_tiles / 2;
+    constexpr uint32_t out_block_num_tiles_swiglu = M_block_tiles * out_N_block_tiles;
+    const TensorShape2D out_shape_swiglu(M_tiles, N_tiles / 2, padded_M_tiles, padded_N_tiles / 2);
+#endif
 
     constexpr uint32_t cb_id_in0 = tt::CBIndex::c_0;
     constexpr uint32_t cb_id_out = tt::CBIndex::c_2;
@@ -247,10 +306,18 @@ void kernel_main() {
     const auto ternary_b_reader = TensorAccessor(ternary_b_args, ternary_b_addr);
 #endif
 
-    in0_valid_sem.set(VALID);
+    // With multicast each in0 block goes along the row from its injector (x = 0) in one multicast write; the fabric
+    // cores receive it like any core and forward it from L1 below. Otherwise the channel is absent.
+    constexpr dataflow_kernel_lib::McastArgs<
+        get_named_compile_time_arg_val("in0_mcast_ct_offset"),
+        get_named_compile_time_arg_val("in0_mcast_rt_offset")>
+        in0_mcast_args;
+    auto in0_tx = in0_mcast_args.optional_sender(noc_obj);
+    auto in0_rx = in0_mcast_args.optional_receiver(noc_obj);
+    if constexpr (!mcast) {
+        in0_valid_sem.set(VALID);
+    }
 
-    const uint64_t in0_receiver_semaphore_noc_addr =
-        get_noc_addr(in0_dest_noc_x, in0_dest_noc_y, in0_receiver_semaphore_addr);
     // all gather
     volatile tt_l1_ptr uint32_t* out_ready_sem_backward_addr_ptr =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_ready_sem_backward);
@@ -277,6 +344,116 @@ void kernel_main() {
 
     auto pkt_hdrs_forward = allocate_and_init_packet_headers(
         detail::valid_targets(0), unicast_route_info_forward, in0_reader, num_tiles_to_write_per_packet, in3_tile_size);
+#ifdef FABRIC_2D
+    // Fabric2D: join the fabric at the first fabric write. Entry barrier: announce this device's entry to the device
+    // that writes into it, so a fast peer's next call never lands in a buffer still being read.
+    auto join_fabric = [&]() {
+        mux_connection_handle_backward = mux_backward.build_and_connect(fabric_mux_l1_base_semaphore_id);
+        mux_connection_handle_forward = mux_forward.build_and_connect(fabric_mux_l1_base_semaphore_id);
+        if (barrier_sem == 0 || !fabric_announces) {
+            return;
+        }
+        const bool far_fabric_core =
+            in0_core_order_index > std::min(forward_in0_core_order_index, backward_in0_core_order_index);
+        const uint64_t barrier_partner_noc_addr = safe_get_noc_addr(
+            far_fabric_core ? in0_sender_noc_x : in0_dest_noc_x,
+            far_fabric_core ? in0_sender_noc_y : in0_dest_noc_y,
+            barrier_sem,
+            0);
+        tt::tt_fabric::mesh::experimental::fabric_unicast_noc_unicast_atomic_inc(
+            in0_core_order_index == forward_in0_core_order_index ? mux_connection_handle_forward
+                                                                 : mux_connection_handle_backward,
+            PacketHeaderPool::allocate_header(),
+            announce_chip_id,
+            announce_mesh_id,
+            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{barrier_partner_noc_addr, 1});
+        noc_obj.async_writes_flushed();
+    };
+    // Whether the neighbour has entered (waiting for it if `wait`), consuming its announcement.
+    auto neighbour_entered = [&](bool wait) {
+        if (barrier_sem == 0 || !fabric_sends) {
+            return true;
+        }
+        auto* barrier_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem);
+        invalidate_l1_cache();
+        if (*barrier_ptr == 0) {
+            if (!wait) {
+                return false;
+            }
+            noc_semaphore_wait_min(barrier_ptr, 1);
+        }
+        noc_semaphore_inc(get_noc_addr(barrier_sem), uint32_t{0} - 1);
+        noc_obj.async_atomic_barrier();
+        return true;
+    };
+    // Every fabric core passes here at least once per call, so it joins, announces and closes its mux once per call.
+    bool joined_fabric = false;
+    bool fabric_open = false;
+    // Until the neighbour has entered, hold the forwards in the in0 buffer (up to in0_cb_blocks - 1 blocks).
+    struct HeldForward {
+        uint32_t m_tile, k_left_start, k_right_start, m_block_tiles, k_left_tiles, k_right_tiles, l1;
+    };
+    constexpr uint32_t max_held = get_named_compile_time_arg_val("in0_cb_blocks") - 1;
+    HeldForward held[max_held + 1];
+    uint32_t num_held = 0;
+    // Sends a held block on. The forward sender writes into rank - 1; the backward sender into rank + 1 (Ring, the
+    // other half of the block) or, on a Linear line, from rank 0 into the last rank (the whole block).
+    auto forward_held = [&](const HeldForward& b) {
+        const bool to_previous = in0_core_order_index == forward_in0_core_order_index;
+        const bool whole_or_left = to_previous || is_linear;
+        forward_half_block_to_fabric_neighbor(
+            noc_obj,
+            b.m_tile,
+            whole_or_left ? b.k_left_start : b.k_right_start,
+            b.m_block_tiles,
+            b.k_left_tiles,
+            b.k_right_tiles,
+            num_tiles_to_write_per_packet,
+            b.l1,
+            K_tiles,
+            in0_reader,
+            to_previous ? mux_connection_handle_forward : mux_connection_handle_backward,
+            to_previous ? pkt_hdrs_backward : pkt_hdrs_forward,
+            in0_tile_size,
+            whole_or_left ? out_ready_sem_injector_noc_addr_forward_in_pkt
+                          : out_ready_sem_injector_noc_addr_backward_in_pkt,
+            whole_or_left,
+            M_tiles,
+            true);
+    };
+#endif
+
+    // A following gather may reuse DRAM owned by the preceding collective. Its
+    // remote writes must wait until every rank has entered this program. Data
+    // readiness semaphores protect reads within this gather, not prior owners.
+    // This barrier covers the Ring activation gather; Linear and FSDP are unchanged.
+    // Every in0 core on every rank runs it symmetrically: out_ready_sem_noc0_x/y are
+    // this core's own coordinates, so each core signals its counterpart on the
+    // num_devices - 1 peers and waits for exactly that many arrivals in its own L1.
+#ifndef FABRIC_2D  // hop-range multicast is a 1D route; Fabric2D uses the announce barrier above
+    if constexpr (topology == Topology::Ring && num_devices > 1) {
+        if (barrier_sem != 0) {
+            auto* barrier_connection =
+                mux_backward.connection_valid ? mux_connection_handle_backward : mux_connection_handle_forward;
+            auto* barrier_header = PacketHeaderPool::allocate_header();
+            const uint64_t barrier_noc_addr =
+                safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, barrier_sem, 0);
+            fabric_multicast_noc_unicast_atomic_inc(
+                barrier_connection,
+                barrier_header,
+                tt::tt_fabric::NocUnicastAtomicIncCommandHeader{barrier_noc_addr, 1},
+                static_cast<uint8_t>(1),
+                static_cast<uint8_t>(num_devices - 1));
+            noc_obj.async_writes_flushed();
+            auto* barrier_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem);
+            noc_semaphore_wait_min(barrier_ptr, num_devices - 1);
+            // Consume this launch's arrivals rather than resetting: a faster rank's
+            // next-launch arrival may already be here, and a reset would drop it.
+            noc_semaphore_inc(get_noc_addr(barrier_sem), uint32_t{0} - (num_devices - 1));
+            noc_obj.async_atomic_barrier();
+        }
+    }
+#endif  // !FABRIC_2D
 #endif
 
     /**
@@ -305,10 +482,62 @@ void kernel_main() {
         for (uint32_t n_block_iter = 0; n_block_iter < N_blocks_per_core; n_block_iter++) {
             uint32_t n_tile = N_start_tile + n_block_iter * N_block_tiles;
             uint32_t n_tile_end = std::min(n_tile + N_block_tiles, N_end_tile);
+#ifdef GROUPED_N
+            // Blocks never straddle the A / B boundary (host-checked), so the whole block maps contiguously.
+            n_tile_end = grp_phys_n(n_tile) + (n_tile_end - n_tile);
+            n_tile = grp_phys_n(n_tile);
+#endif
 
             for (uint32_t k_block_iter = 0; k_block_iter < K_num_blocks; k_block_iter++) {
                 if (defer_write && k_block_iter == defer_write_k_block) {
                     if constexpr (is_output_writer) {
+#ifdef FUSE_SWIGLU
+                        cb_out.wait_front(out_block_num_tiles_swiglu);
+                        uint32_t out_read_ptr_swiglu = cb_out.get_read_ptr();
+                        write_block_sync<M_block_tiles, out_N_block_tiles>(
+                            noc_obj,
+                            std::get<0>(outputs_tuple),
+                            out_shape_swiglu,
+                            out_read_ptr_swiglu,
+                            out_tile_size,
+                            defer_write_m_tile,
+                            defer_write_m_tile_end,
+                            defer_write_n_tile / 2,
+                            defer_write_n_tile_end / 2);
+                        cb_out.pop_front(out_block_num_tiles_swiglu);
+#elif defined(GROUPED_N)
+                        if (defer_write_n_tile >= GRP_A_TILES) {  // SwiGLU block: half width
+                            cb_out.wait_front(out_block_num_tiles / 2);
+                            write_block_sync_split<M_block_tiles, N_block_tiles / 2, N_chunks>(
+                                noc_obj,
+                                outputs_tuple,
+                                out0_shape,
+                                chunk_tile_widths_out,
+                                chunk_tile_offsets_out,
+                                cb_out.get_read_ptr(),
+                                out_tile_size,
+                                defer_write_m_tile,
+                                defer_write_m_tile_end,
+                                grp_out_n(defer_write_n_tile),
+                                grp_out_n(defer_write_n_tile_end));
+                            cb_out.pop_front(out_block_num_tiles / 2);
+                        } else {
+                            cb_out.wait_front(out_block_num_tiles);
+                            write_block_sync_split<M_block_tiles, N_block_tiles, N_chunks>(
+                                noc_obj,
+                                outputs_tuple,
+                                out0_shape,
+                                chunk_tile_widths_out,
+                                chunk_tile_offsets_out,
+                                cb_out.get_read_ptr(),
+                                out_tile_size,
+                                defer_write_m_tile,
+                                defer_write_m_tile_end,
+                                defer_write_n_tile,
+                                defer_write_n_tile_end);
+                            cb_out.pop_front(out_block_num_tiles);
+                        }
+#else
                         cb_out.wait_front(out_block_num_tiles);
                         uint32_t out_read_ptr = cb_out.get_read_ptr();
 
@@ -326,10 +555,12 @@ void kernel_main() {
                                 defer_write_n_tile,
                                 defer_write_n_tile_end);
                         } else {
-                            write_block_sync_split<M_block_tiles, N_block_tiles, N_chunks, N_tiles_per_chunk>(
+                            write_block_sync_split<M_block_tiles, N_block_tiles, N_chunks>(
                                 noc_obj,
                                 outputs_tuple,
                                 out0_shape,
+                                chunk_tile_widths,
+                                chunk_tile_offsets,
                                 out_read_ptr,
                                 out_tile_size,
                                 defer_write_m_tile,
@@ -338,6 +569,7 @@ void kernel_main() {
                                 defer_write_n_tile_end);
                         }
                         cb_out.pop_front(out_block_num_tiles);
+#endif  // FUSE_SWIGLU
                     }
                 }
                 if (reuse_block && k_block_iter == 0) {
@@ -417,6 +649,8 @@ void kernel_main() {
                         k_block_right_tile,
                         k_block_right_tile + k_right_tiles,
                         k_right_tiles);
+                } else if constexpr (mcast) {
+                    in0_rx->receive();
                 } else {
                     // Get from previous device
                     in0_receiver_sem.set(INVALID);
@@ -427,26 +661,64 @@ void kernel_main() {
                 // Critical to performance for sender to push data to compute before mcasting
                 // This frees sender to start next read earlier
                 cb_in0.push_back(in0_block_num_tiles);
-                if (!is_sink_core) {
+                if constexpr (mcast) {
+                    if (is_injector_core) {
+                        in0_tx->send(in0_start_address, in0_start_address, current_block_bytes);
+                    }
+                } else if (!is_sink_core) {
                     in0_sender_sem.wait(1);
                     in0_sender_sem.set(0);
-
-                    uint64_t in0_unicast_data_addr = get_noc_addr(in0_dest_noc_x, in0_dest_noc_y, in0_start_address);
 
                     /**
                      * in0 is M_block_tiles x K_block_tiles. When M block is partial, we don't need to write the
                      * padded tiles. Use `current_block_bytes`.
                      */
-                    noc_async_write(in0_start_address, in0_unicast_data_addr, current_block_bytes);
+                    noc_obj.async_write(
+                        CoreLocalMem<uint32_t>(in0_start_address),
+                        UnicastEndpoint{},
+                        current_block_bytes,
+                        {},
+                        {.noc_x = in0_dest_noc_x, .noc_y = in0_dest_noc_y, .addr = in0_start_address});
 
 #ifdef ARCH_BLACKHOLE
                     noc_obj.async_writes_flushed();
 #endif
 
-                    noc_semaphore_set_remote(in0_valid_semaphore_addr, in0_receiver_semaphore_noc_addr);
+                    in0_valid_sem.relay_unicast(noc_obj, in0_receiver_sem, in0_dest_noc_x, in0_dest_noc_y);
                 }
 #ifdef USE_MUX
                 if (n_block_iter == 0) {
+#ifdef FABRIC_2D
+                    // Skip the last K_blocks_per_device iterations: by then every block has reached every device.
+                    if (k_block_iter < (K_num_blocks - K_blocks_per_device)) {
+                        if (fabric_sends) {
+                            held[num_held++] = {
+                                m_tile,
+                                k_block_left_tile,
+                                k_block_right_tile,
+                                current_M_block_tiles,
+                                k_left_tiles,
+                                k_right_tiles,
+                                in0_start_address};
+                        }
+                        if (!joined_fabric) {
+                            join_fabric();
+                            joined_fabric = true;
+                        }
+                        if (!fabric_open) {
+                            // Wait once the buffer is full, or before the first block from a peer: that one can only
+                            // arrive once the peer's forwards (held the same way) go out.
+                            fabric_open =
+                                neighbour_entered(num_held > max_held || k_block_iter + 1 >= K_blocks_per_device);
+                        }
+                        for (uint32_t h = 0; fabric_open && h < num_held; h++) {
+                            forward_held(held[h]);
+                        }
+                        if (fabric_open) {
+                            num_held = 0;
+                        }
+                    }
+#else
                     if constexpr (is_linear) {
                         // Linear uni-ring: every (non-skipped) iter, every device sends ONE full
                         // K-block to its predecessor in the virtual ring. Dev 0
@@ -464,8 +736,7 @@ void kernel_main() {
                         if constexpr (num_targets_backward_direction == 0) {
                             // Dev 0 (chain head): long send via mux_backward + pkt_hdrs_forward
                             if constexpr (num_targets_forward_direction > 0) {
-                                if (in0_core_order_index >= backward_in0_core_order_index &&
-                                    in0_core_order_index < forward_in0_core_order_index &&
+                                if (in0_core_order_index == backward_in0_core_order_index &&
                                     k_block_iter < (K_num_blocks - K_blocks_per_device)) {
                                     forward_half_block_to_fabric_neighbor(
                                         noc_obj,
@@ -489,7 +760,7 @@ void kernel_main() {
                             }
                         } else {
                             // Dev k > 0: short send via mux_forward + pkt_hdrs_backward
-                            if (in0_core_order_index >= forward_in0_core_order_index &&
+                            if (in0_core_order_index == forward_in0_core_order_index &&
                                 k_block_iter < (K_num_blocks - K_blocks_per_device)) {
                                 forward_half_block_to_fabric_neighbor(
                                     noc_obj,
@@ -517,7 +788,7 @@ void kernel_main() {
                         // all devices via wrap-around relay.
                         if (k_block_iter < (K_num_blocks - (K_num_blocks / num_devices))) {
                             if constexpr (num_targets_backward_direction > 0) {
-                                if (in0_core_order_index >= forward_in0_core_order_index) {
+                                if (in0_core_order_index == forward_in0_core_order_index) {
                                     forward_half_block_to_fabric_neighbor(
                                         noc_obj,
                                         m_tile,
@@ -539,8 +810,7 @@ void kernel_main() {
                                 }
                             }
                             if constexpr (num_targets_forward_direction > 0) {
-                                if (in0_core_order_index >= backward_in0_core_order_index &&
-                                    in0_core_order_index < forward_in0_core_order_index) {
+                                if (in0_core_order_index == backward_in0_core_order_index) {
                                     forward_half_block_to_fabric_neighbor(
                                         noc_obj,
                                         m_tile,
@@ -563,6 +833,7 @@ void kernel_main() {
                             }
                         }
                     }
+#endif
                 }
 #endif  // USE_MUX
             }
@@ -605,6 +876,7 @@ void kernel_main() {
             }
 #endif
 
+#ifndef K_FORWARD_ONLY
             if constexpr (!is_linear) {
                 k_forward = !k_forward;
             }
@@ -614,6 +886,7 @@ void kernel_main() {
             if constexpr (!is_linear) {
                 reuse_block = true;
             }
+#endif  // K_FORWARD_ONLY: every N block reads K forward from block 0 (no reuse), like Linear
 
             defer_write_m_tile = m_tile;
             defer_write_m_tile_end = m_tile_end;
@@ -628,10 +901,50 @@ void kernel_main() {
 
             if (!defer_write) {
                 if constexpr (is_output_writer) {
+#ifdef FUSE_SWIGLU
+                    write_block_sync_granular<M_block_tiles, out_N_block_tiles, out_piece_tiles>(
+                        noc_obj,
+                        std::get<0>(outputs_tuple),
+                        out_shape_swiglu,
+                        cb_out,
+                        out_tile_size,
+                        m_tile,
+                        m_tile_end,
+                        n_tile / 2,
+                        n_tile_end / 2);
+#elif defined(GROUPED_N)
+                    if (n_tile >= GRP_A_TILES) {  // SwiGLU block: compute pushes N_block / 2 tiles per row
+                        write_block_sync_granular_split<M_block_tiles, N_block_tiles / 2, N_chunks>(
+                            noc_obj,
+                            outputs_tuple,
+                            out0_shape,
+                            chunk_tile_widths_out,
+                            chunk_tile_offsets_out,
+                            cb_out,
+                            out_tile_size,
+                            m_tile,
+                            m_tile_end,
+                            grp_out_n(n_tile),
+                            grp_out_n(n_tile_end));
+                    } else {
+                        write_block_sync_granular_split<M_block_tiles, N_block_tiles, N_chunks>(
+                            noc_obj,
+                            outputs_tuple,
+                            out0_shape,
+                            chunk_tile_widths_out,
+                            chunk_tile_offsets_out,
+                            cb_out,
+                            out_tile_size,
+                            m_tile,
+                            m_tile_end,
+                            n_tile,
+                            n_tile_end);
+                    }
+#else
                     // write_block_sync_granular_split is more generic (support multiple output tensors)
                     // But for N_chunks == 1 (non-split minimal_matmul), write_block_sync_granular should be faster
                     if constexpr (N_chunks == 1) {
-                        write_block_sync_granular<M_block_tiles, N_block_tiles>(
+                        write_block_sync_granular<M_block_tiles, N_block_tiles, out_piece_tiles>(
                             noc_obj,
                             std::get<0>(outputs_tuple),
                             out_shape,
@@ -642,10 +955,12 @@ void kernel_main() {
                             n_tile,
                             n_tile_end);
                     } else {
-                        write_block_sync_granular_split<M_block_tiles, N_block_tiles, N_chunks, N_tiles_per_chunk>(
+                        write_block_sync_granular_split<M_block_tiles, N_block_tiles, N_chunks>(
                             noc_obj,
                             outputs_tuple,
                             out0_shape,
+                            chunk_tile_widths,
+                            chunk_tile_offsets,
                             cb_out,
                             out_tile_size,
                             m_tile,
@@ -653,6 +968,7 @@ void kernel_main() {
                             n_tile,
                             n_tile_end);
                     }
+#endif  // FUSE_SWIGLU
                 }
             }
         }
@@ -662,7 +978,7 @@ void kernel_main() {
     noc_obj.async_atomic_barrier();
 
 #ifdef USE_MUX
-    if (mux_backward.connection_valid) {
+    if (mux_connection_handle_backward != nullptr) {
         close_mux(
             noc_obj,
             mux_connection_handle_backward,
@@ -671,11 +987,11 @@ void kernel_main() {
             mux_backward.num_mux_clients,
             mux_backward.fabric_mux_x,
             mux_backward.fabric_mux_y,
-            fabric_mux_termination_signal_address,
+            mux_backward.fabric_mux_l1_base + fabric_mux_termination_signal_offset,
             mux_backward.termination_master_noc_x,
             mux_backward.termination_master_noc_y);
     }
-    if (mux_forward.connection_valid) {
+    if (mux_connection_handle_forward != nullptr) {
         close_mux(
             noc_obj,
             mux_connection_handle_forward,
@@ -684,7 +1000,7 @@ void kernel_main() {
             mux_forward.num_mux_clients,
             mux_forward.fabric_mux_x,
             mux_forward.fabric_mux_y,
-            fabric_mux_termination_signal_address,
+            mux_forward.fabric_mux_l1_base + fabric_mux_termination_signal_offset,
             mux_forward.termination_master_noc_x,
             mux_forward.termination_master_noc_y);
     }

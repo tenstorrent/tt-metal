@@ -19,7 +19,7 @@ kernel labels, and an output-source map — **no IO tensors or L1 buffers**. On 
 :class:`FusedOp` is constructed from the cached descriptor and the caller's
 current branch ops' tensors. This avoids pinning device buffers in the cache.
 
-The cache key includes **mesh identity** (:meth:`MeshDevice.id` when available,
+The cache key includes explicit output specs and **mesh identity** (:meth:`MeshDevice.id` when available,
 else Python ``id`` of the device object) from ``build(device=...)`` or inferred
 from branch tensors, so entries never cross different open meshes — required
 because the device program cache behind ``fusion_dispatch_op`` is tied to a
@@ -43,10 +43,11 @@ visible). Pass ``launch(*ops)`` to refresh from a different op tuple instead.
 **Steady state API:** :meth:`Sequential.run` and :meth:`Parallel.run` dispatch
 via :func:`_container_run`.  Persistent containers cache a ``_cached_entry``
 pointer to the shared ``_CacheEntry``; on call 2+ the C++
-``FusionDispatchState`` allocates ephemeral outputs, patches, and dispatches
-in a single call — zero L1 pinning between forward passes.  Inline
-containers (new each call) always use the lightweight warm path (3-arg
-``fusion_dispatch_op``, reused output tensors).
+``FusionDispatchState`` uses explicit live output bindings, allocates unbound
+outputs, patches, and dispatches
+in a single call — zero L1 pinning between forward passes. Inline containers
+(new each call) use the same dispatch state after a build-cache lookup;
+persistent containers bypass that lookup after their first call.
 """
 
 import os
@@ -59,15 +60,21 @@ import ttnn
 
 from models.experimental.ops.descriptors.op_descriptor import (
     OpDescriptor,
+    LazyOutputList,
     _DeferredOutput,
+    _BoundOutputSpec,
+    _fold_bound_output_specs,
     _clear_all_program_key_caches,
     is_op_descriptor,
 )
 from models.experimental.ops.descriptors.fusion.common import (
     _SemaphoreSpec,
+    _allocate_fusion_semaphore_bank,
+    _cb_has_backing,
     _get_risc_type,
+    _path_within,
+    _require_within_tt_metal_home,
 )
-
 
 # =============================================================================
 # Production-readiness guard
@@ -115,20 +122,20 @@ class _CacheEntry:
     """Stored in ``_BUILD_CACHE``.  Fully initialized at construction, immutable thereafter.
 
     Contains everything needed to dispatch a fused program on cache hit
-    without re-running codegen/merge.  No tensor references or live L1
-    buffers are held — barrier semaphores are stored as allocation specs
-    (``sem_specs``) and re-allocated ephemerally at each dispatch.
+    without re-running codegen/merge. No tensor references or live L1 buffers
+    are held—logical barrier words are stored as ``sem_specs`` and packed into
+    one command-lifetime bank at each dispatch.
 
     The cached ``ProgramDescriptor`` may have stale buffer/semaphore
     addresses (CB buffer pointers and runtime arg values) after the
-    original tensors/semaphores are freed.  ``address_slots`` (opaque C++
+    original tensors/build-time bank are freed. ``address_slots`` (opaque C++
     ``AddressSlots``) records every descriptor position that references an
     IO tensor or semaphore address so the dispatch path can refresh them
     from live objects before dispatch.
     """
 
     cached_descriptor: Any  # ProgramDescriptor — dispatched via fusion_dispatch_op on hit
-    sem_specs: Tuple[_SemaphoreSpec, ...]  # Allocation blueprints for ephemeral barrier semaphores
+    sem_specs: Tuple[_SemaphoreSpec, ...]  # Logical barrier word metadata
     kernel_labels: tuple  # For _apply_kernel_dir file naming
     # (op_idx, tensor_idx) per merged output; None when the fused op has no outputs.
     output_sources: Optional[Tuple[Tuple[int, int], ...]]
@@ -146,6 +153,8 @@ class _CacheEntry:
     # Cached output TensorSpecs (output_sources order) and shared_output_map
     # for the allocating fusion_dispatch_op overload.  Computed eagerly at build time.
     output_specs: Optional[List] = None
+    # TensorSpec equality omits these tile flags; freeze them once per entry.
+    output_tile_flags: Tuple[Tuple[bool, bool], ...] = ()
     shared_output_map: List = field(default_factory=list)
     # C++ FusionDispatchState — created eagerly at build time when output_specs
     # and device are available.  Used by both persistent and inline dispatch paths.
@@ -251,8 +260,8 @@ def _compute_address_slots(desc, io_tensors, sem_addrs=()):
     ``discover_address_slots`` in the program factory.
 
     If ``sem_addrs`` is provided, runtime arg positions matching those
-    semaphore addresses are also recorded so they can be patched with
-    fresh addresses on each dispatch (ephemeral semaphores).
+    semaphore-bank word addresses are also recorded so they can be patched
+    with fresh addresses on each dispatch.
     """
     return ttnn._ttnn.operations.experimental.compute_address_slots(desc, io_tensors, list(sem_addrs))
 
@@ -276,9 +285,9 @@ def _cache_build_result(
     already set on *fused_op*.  Stored in the cache so ``fusion_dispatch_op``
     can refresh all stale addresses from live IO tensors before dispatch.
 
-    ``sem_specs`` stores allocation blueprints for barrier semaphores.
-    No live ``GlobalSemaphore`` objects are held in the cache — semaphores
-    are allocated ephemerally at each dispatch from these specs.
+    ``sem_specs`` stores the geometry and initial value of each logical
+    barrier word. No live L1 object is held in the cache — one bank is
+    allocated for the duration of each dispatch from these specs.
     """
     desc = fused_op.descriptor
     if desc.custom_program_hash is None:
@@ -321,6 +330,9 @@ def _cache_build_result(
     elif fused_op.output_tensors:
         output_specs = [t.spec for t in fused_op.output_tensors if t is not None]
 
+    output_tile_flags = tuple(
+        (spec.tile.transpose_within_face, spec.tile.transpose_of_faces) for spec in output_specs or ()
+    )
     dispatch_state = None
     if output_specs is not None and device is not None:
         dispatch_state = ttnn._ttnn.operations.experimental.FusionDispatchState(
@@ -330,6 +342,8 @@ def _cache_build_result(
             desc,
             address_slots,
             device,
+            [spec.core_ranges for spec in sem_specs],
+            [spec.initial_value for spec in sem_specs],
         )
 
     return _CacheEntry(
@@ -341,6 +355,7 @@ def _cache_build_result(
         address_slots=address_slots,
         result_reorder=result_reorder,
         output_specs=output_specs,
+        output_tile_flags=output_tile_flags,
         shared_output_map=shared_output_map,
         dispatch_state=dispatch_state,
     )
@@ -536,6 +551,68 @@ def _gather_inputs(ops) -> List:
     return inputs
 
 
+def _has_output_bindings(ops):
+    """Inspect assignment flags and eager lists without reading tensor specs."""
+    lazy_type = LazyOutputList
+    for op in ops:
+        outputs = op.output_tensors
+        if outputs.__class__ is lazy_type or isinstance(outputs, lazy_type):
+            if outputs._any_explicit:
+                return True
+        else:
+            for tensor in outputs:
+                if isinstance(tensor, ttnn.Tensor):
+                    return True
+    return False
+
+
+def _gather_output_bindings(ops, entry):
+    """Read explicit bindings only; factory allocations remain ephemeral."""
+    sources = entry.output_sources or ()
+    if not sources:
+        return []
+    lazy_type = LazyOutputList
+    if len(sources) == 1:
+        outputs = ops[sources[0][0]].output_tensors
+        if outputs.__class__ is lazy_type and not outputs._any_explicit:
+            return []
+    elif not _has_output_bindings(ops):
+        return []
+    tensor_type = ttnn.Tensor
+    bindings = []
+    for index, (op_index, tensor_index) in enumerate(sources):
+        outputs = ops[op_index].output_tensors
+        if outputs.__class__ is lazy_type or isinstance(outputs, lazy_type):
+            if not outputs._any_explicit:
+                continue
+            slots = outputs._slots
+            explicit = outputs._explicit_bindings
+            if tensor_index >= len(slots) or tensor_index >= len(explicit) or not explicit[tensor_index]:
+                continue
+            tensor = slots[tensor_index]
+        else:
+            # Plain-list eager outputs are supplied by the caller.
+            tensor = outputs[tensor_index] if tensor_index < len(outputs) else None
+        if isinstance(tensor, tensor_type):
+            if not bindings:
+                bindings = [None] * len(sources)
+            bindings[index] = tensor
+    return bindings
+
+
+def _bound_output_specs(bindings, sources):
+    """Build a variant key only for explicitly bound returned outputs."""
+    specs = []
+    for (op_index, slot), tensor in zip(sources, bindings):
+        if tensor is not None:
+            if tensor.storage_type() == ttnn.StorageType.DEVICE and tensor.buffer_unique_id() is None:
+                continue
+            spec = tensor.spec
+            tile = spec.tile
+            specs.append((op_index, slot, _BoundOutputSpec(spec, tile.transpose_within_face, tile.transpose_of_faces)))
+    return tuple(specs)
+
+
 def _build_run_cache_key(container, ops, device):
     """Build fusion cache key from precomputed container values."""
     branch_keys = tuple(op.program_cache_key for op in ops)
@@ -545,14 +622,60 @@ def _build_run_cache_key(container, ops, device):
         dev_id = _fusion_mesh_runtime_id(ops[0].input_tensors[0].device())
     else:
         dev_id = 0
-    return (container._topo_fp, branch_keys, dev_id)
+    base = (container._topo_fp, branch_keys, dev_id, ())
+    if not _has_output_bindings(ops):
+        return base
+    # Predict deferred specialization without materializing or changing the op.
+    # Built descriptors already carry the folded key; never fold them twice.
+    branch_keys = tuple(
+        _fold_bound_output_specs(op.program_cache_key, op._snapshot_output_bindings(op.output_tensors))
+        if op.is_deferred
+        else op.program_cache_key
+        for op in ops
+    )
+    base = (container._topo_fp, branch_keys, dev_id, ())
+    entry = _build_cache_get(base)
+    if entry is None:
+        # The first compiled structure owns the base entry.
+        return base
+    lazy_type = LazyOutputList
+    tensor_type = ttnn.Tensor
+    for index, (op_index, slot) in enumerate(entry.output_sources or ()):
+        outputs = ops[op_index].output_tensors
+        if isinstance(outputs, lazy_type):
+            if (
+                not outputs._any_explicit
+                or slot >= len(outputs._slots)
+                or slot >= len(outputs._explicit_bindings)
+                or not outputs._explicit_bindings[slot]
+            ):
+                continue
+            tensor = outputs._slots[slot]
+        else:
+            tensor = outputs[slot] if slot < len(outputs) else None
+        if not isinstance(tensor, tensor_type):
+            continue
+        if tensor.storage_type() == ttnn.StorageType.DEVICE and tensor.buffer_unique_id() is None:
+            continue
+        spec = tensor.spec
+        tile = spec.tile
+        within_face, of_faces = entry.output_tile_flags[index]
+        if (
+            spec != entry.output_specs[index]
+            or tile.transpose_within_face != within_face
+            or tile.transpose_of_faces != of_faces
+        ):
+            bindings = _gather_output_bindings(ops, entry)
+            return (*base[:3], _bound_output_specs(bindings, entry.output_sources))
+    return base
 
 
 def _cleanup_persistent_ops(ops) -> None:
     """Clear updated activation slots after persistent dispatch.
 
     Sets activation inputs to ``None`` (zero L1 pinning between calls)
-    and clears ``_updated_indices`` / ``output_tensors``.  The next
+    and clears ``_updated_indices`` and factory outputs, retaining explicit
+    output bindings. The next
     ``run()`` requires ``update()`` on every descriptor whose activations
     were cleared; ``_gather_inputs`` enforces this with a ``RuntimeError``.
     """
@@ -562,23 +685,14 @@ def _cleanup_persistent_ops(ops) -> None:
             for idx in updated:
                 op.input_tensors[idx] = None
             updated.clear()
-            if op.output_tensors:
-                op.output_tensors = []
-
-
-def _allocate_ephemeral_semaphores(device, sem_specs):
-    """Allocate fresh barrier semaphores from specs, return (sem_refs, addresses).
-
-    The returned ``sem_refs`` list keeps the ``GlobalSemaphore`` objects alive
-    through the dispatch call.  After dispatch completes (command queue
-    ordering guarantees the program finishes before deallocation), the refs
-    go out of scope and L1 is freed.
-    """
-    if not sem_specs:
-        return [], []
-    sems = [ttnn.create_global_semaphore(device, spec.core_ranges, spec.initial_value) for spec in sem_specs]
-    addrs = [ttnn.get_global_semaphore_address(s) for s in sems]
-    return sems, addrs
+            outputs = op.output_tensors
+            if isinstance(outputs, LazyOutputList):
+                if outputs._any_explicit:
+                    for index in range(len(outputs._slots)):
+                        if index >= len(outputs._explicit_bindings) or not outputs._explicit_bindings[index]:
+                            outputs._slots[index] = None
+                elif outputs:
+                    outputs._slots[:] = [None] * len(outputs)
 
 
 def _container_run(container: Any, results, device=None, kernel_dir: Optional[str] = None):
@@ -587,8 +701,8 @@ def _container_run(container: Any, results, device=None, kernel_dir: Optional[st
     Three dispatch paths:
 
     **Persistent hot path** (call 2+ on the same container): ``_cached_entry``
-    points to the shared ``_CacheEntry`` whose ``dispatch_state`` allocates
-    ephemeral outputs, patches, and dispatches in C++.  Skips cache-key
+    points to the shared ``_CacheEntry`` whose ``dispatch_state`` uses explicit live output bindings, allocates
+    unbound outputs, patches, and dispatches in C++.  Skips cache-key
     computation entirely.  Guarded by ``_cached_entry_gen == _BUILD_CACHE_GEN``
     so that ``clear_build_cache()`` invalidates stale entries without
     needing to track live containers.  After dispatch, updated activation
@@ -612,8 +726,7 @@ def _container_run(container: Any, results, device=None, kernel_dir: Optional[st
         and getattr(container, "_cached_entry_gen", -1) == _BUILD_CACHE_GEN
     ):
         inputs = _gather_inputs(container._cached_ops)
-        _ephemeral_sems, sem_addrs = _allocate_ephemeral_semaphores(inputs[0].device(), entry.sem_specs)
-        outputs = entry.dispatch_state.dispatch(inputs, sem_addrs)
+        outputs = entry.dispatch_state.dispatch(inputs, _gather_output_bindings(container._cached_ops, entry))
         _cleanup_persistent_ops(container._cached_ops)
         return _filter_results(outputs, container._default_results, results)
 
@@ -625,27 +738,34 @@ def _container_run(container: Any, results, device=None, kernel_dir: Optional[st
     if entry is not None:
         if entry.dispatch_state is not None:
             inputs = _gather_inputs(ops)
-            _ephemeral_sems, sem_addrs = _allocate_ephemeral_semaphores(inputs[0].device(), entry.sem_specs)
-            outputs = entry.dispatch_state.dispatch(inputs, sem_addrs)
+            outputs = entry.dispatch_state.dispatch(inputs, _gather_output_bindings(ops, entry))
             _cleanup_persistent_ops(ops)
             container._cached_entry = entry
             container._cached_entry_gen = _BUILD_CACHE_GEN
             return _filter_results(outputs, container._default_results, results)
 
         # Fallback warm path (no dispatch_state — e.g. no device at build
-        # time): 3-arg dispatch reusing output tensors from branch ops.
+        # time): reuse branch outputs and patch fresh bank addresses directly.
         inputs = _gather_inputs(ops)
         if entry.output_sources:
             outputs = [ops[pi].output_tensors[ti] for pi, ti in entry.output_sources]
         else:
             outputs = list(ops[-1].output_tensors) if ops else []
         io_tensors = inputs + outputs
-        ttnn._ttnn.operations.experimental.fusion_dispatch_op(io_tensors, entry.cached_descriptor, entry.address_slots)
+        semaphore_bank = _allocate_fusion_semaphore_bank(inputs[0].device(), entry.sem_specs)
+        semaphore_addresses = [] if semaphore_bank is None else semaphore_bank.addresses
+        ttnn._ttnn.operations.experimental.fusion_dispatch_op(
+            io_tensors,
+            entry.cached_descriptor,
+            entry.address_slots,
+            semaphore_addresses,
+        )
     else:
         # Cold path: full build (populates _BUILD_CACHE), then launch.
         fused = container.build(device=device, kernel_dir=kernel_dir)
         fused.launch()
-        entry = _build_cache_get(cache_key)
+        # A factory may have specialized its key when it consumed a binding.
+        entry = _build_cache_get(_build_run_cache_key(container, ops, device))
 
     if results is None:
         results = container._default_results
@@ -672,10 +792,9 @@ class FusedOp:
     """Result of ``Sequential``/``Parallel``.``build()``.
 
     Holds a merged ``OpDescriptor`` (fused ``ProgramDescriptor`` + IO lists).
-    ``semaphores`` keeps build-time ``GlobalSemaphore`` refs alive for the
-    initial ``launch()``; ``sem_specs`` stores allocation blueprints so
-    subsequent launches can allocate fresh ephemeral semaphores (no persistent
-    L1 pinning).
+    ``sem_specs`` stores the metadata needed to allocate one command-lifetime
+    semaphore bank for each launch. No live L1 allocation is retained by the
+    ``FusedOp``.
 
     **Launch:** :meth:`launch` refreshes merged IO from the branch ops stored at
     ``build()`` time, then dispatches (in-place branch tensor updates are picked
@@ -687,7 +806,6 @@ class FusedOp:
 
     __slots__ = (
         "op",
-        "semaphores",
         "sem_specs",
         "kernel_labels",
         "_rebind_output_sources",
@@ -698,7 +816,6 @@ class FusedOp:
     def __init__(
         self,
         op: OpDescriptor,
-        semaphores: Tuple[Any, ...] = (),
         sem_specs: Tuple[_SemaphoreSpec, ...] = (),
         kernel_labels: Tuple[str, ...] = (),
         *,
@@ -707,7 +824,6 @@ class FusedOp:
         address_slots: Any = None,
     ):
         self.op = op
-        self.semaphores = semaphores
         self.sem_specs = sem_specs
         self.kernel_labels = kernel_labels
         # Empty tuple is not None but would skip outputs in refresh_merged_io (same bug as missing map).
@@ -741,7 +857,14 @@ class FusedOp:
         elif self._branch_ops is not None:
             self.refresh_merged_io(list(self._branch_ops))
         io_tensors = list(self.input_tensors) + list(self.output_tensors)
-        ttnn._ttnn.operations.experimental.fusion_dispatch_op(io_tensors, self.descriptor, self._address_slots)
+        semaphore_bank = _allocate_fusion_semaphore_bank(io_tensors[0].device(), self.sem_specs)
+        semaphore_addresses = [] if semaphore_bank is None else semaphore_bank.addresses
+        ttnn._ttnn.operations.experimental.fusion_dispatch_op(
+            io_tensors,
+            self.descriptor,
+            self._address_slots,
+            semaphore_addresses,
+        )
         return self.output_tensors
 
     def refresh_merged_io(self, ops: List) -> None:
@@ -768,7 +891,8 @@ class FusedOp:
             all_outputs = []
             for idx, (pi, ti) in enumerate(self._rebind_output_sources):
                 new_out = ops[pi].output_tensors[ti]
-                # None = deferred output alloc; keep existing (cached) output.
+                # Only None preserves the existing merged output here.
+                # This direct build/launch path does not allocate missing outputs.
                 all_outputs.append(new_out if new_out is not None else out_list[idx])
         else:
             if len(ops) != 1:
@@ -802,7 +926,8 @@ class FusedOp:
         include op names and core ranges, e.g.
         ``reader_rms_norm_matmul_cores_0x0-3x3.cpp``.
         """
-        os.makedirs(kernel_dir, exist_ok=True)
+        kernel_root = _require_within_tt_metal_home(kernel_dir)
+        os.makedirs(kernel_root, exist_ok=True)
 
         # Group kernels by RISC type: name -> [(global_idx, kernel)]
         by_type: dict[str, list] = {}
@@ -820,8 +945,12 @@ class FusedOp:
                     core_tag = _core_range_tag(kernel.core_ranges)
                     tag = f"{label}_{core_tag}" if label else core_tag
                     filename = f"{name}_{tag}.cpp"
-                filepath = os.path.join(kernel_dir, filename)
-                abspath = os.path.abspath(filepath)
+                if filename != os.path.basename(filename) or ".." in filename:
+                    raise ValueError(f"kernel filename {filename!r} must stay inside {kernel_root}")
+                filepath = os.path.join(kernel_root, filename)
+                abspath = _require_within_tt_metal_home(filepath)
+                if not _path_within(kernel_root, abspath):
+                    raise ValueError(f"kernel path {abspath} escapes {kernel_root}")
 
                 if not os.path.exists(abspath):
                     with open(abspath, "w") as f:
@@ -943,13 +1072,22 @@ class Sequential:
                 result._apply_kernel_dir(kernel_dir)
             return result
 
+        for op in ops:
+            op._validate_cold_outputs()
+        # Factory materialization may include caller output specs in its key.
+        cache_key = _build_run_cache_key(self, ops, cache_device)
+        entry = _build_cache_get(cache_key)
+        if entry is not None:
+            result = _fused_op_from_cache_entry(entry, ops)
+            if kernel_dir is not None:
+                result._apply_kernel_dir(kernel_dir)
+            return result
         r = self._build_internal(device)
         rebind_src = _make_rebind_output_sources(ops, r.output_source_map)
         fused = FusedOp(
             op=_coerce_mutable_io_opdescriptor(
                 OpDescriptor(r.descriptor, list(r.input_tensors), list(r.output_tensors))
             ),
-            semaphores=r.semaphores,
             sem_specs=r.sem_specs,
             kernel_labels=r.kernel_labels,
             rebind_output_sources=rebind_src,
@@ -989,14 +1127,13 @@ class Sequential:
 
         2. **Warm path** (``_BUILD_CACHE`` hit, first call on this container
            instance): gathers inputs from branch descriptors and dispatches
-           via the 3-arg ``fusion_dispatch_op`` using the branch ops'
-           pre-existing output tensors.  Also creates the C++
-           ``FusionDispatchState`` for the hot path and sets
-           ``_cached_entry`` on the container.
+           via the cached ``FusionDispatchState``, which uses explicit live
+           output bindings and allocates unbound outputs and a semaphore bank. Sets
+           ``_cached_entry`` on the container for subsequent hot-path calls.
 
         3. **Persistent hot path** (call 2+ on the same container): bypasses
            cache-key computation entirely.  ``_cached_entry.dispatch_state``
-           allocates ephemeral output tensors, patches the cached descriptor,
+           uses explicit live bindings, allocates unbound outputs, patches the descriptor,
            and dispatches — all in a single C++ call.  Updated activation
            slots are cleared after dispatch (zero L1 pinning between calls).
 
@@ -1117,13 +1254,22 @@ class Parallel:
                 result._apply_kernel_dir(kernel_dir)
             return result
 
+        for op in ops:
+            op._validate_cold_outputs()
+        # Factory materialization may include caller output specs in its key.
+        cache_key = _build_run_cache_key(self, ops, cache_device)
+        entry = _build_cache_get(cache_key)
+        if entry is not None:
+            result = _fused_op_from_cache_entry(entry, ops)
+            if kernel_dir is not None:
+                result._apply_kernel_dir(kernel_dir)
+            return result
         r = self._build_internal(device)
         rebind_src = _make_rebind_output_sources(ops, r.output_source_map)
         fused = FusedOp(
             op=_coerce_mutable_io_opdescriptor(
                 OpDescriptor(r.descriptor, list(r.input_tensors), list(r.output_tensors))
             ),
-            semaphores=r.semaphores,
             sem_specs=r.sem_specs,
             kernel_labels=r.kernel_labels,
             rebind_output_sources=rebind_src,
@@ -1282,7 +1428,7 @@ def _build_item(item, device):
         cb_source_map = []
         global_cb_source_map = []
         for cb_idx, cb in enumerate(item.descriptor.cbs):
-            if cb.has_buffer():
+            if _cb_has_backing(cb):
                 cb_source_map.append((cb_idx, item, cb_idx))
             if cb.has_global_circular_buffer():
                 global_cb_source_map.append((cb_idx, item, cb_idx))

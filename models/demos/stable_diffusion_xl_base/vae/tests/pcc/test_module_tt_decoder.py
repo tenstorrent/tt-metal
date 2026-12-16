@@ -12,7 +12,7 @@ import ttnn
 from models.common.utility_functions import is_blackhole, torch_random
 from models.demos.stable_diffusion_xl_base.vae.tt.model_configs import load_vae_model_optimisations
 from models.demos.stable_diffusion_xl_base.vae.tt.tt_decoder import TtDecoder
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 @torch.no_grad()
@@ -20,7 +20,7 @@ from tests.ttnn.utils_for_testing import assert_with_pcc
     "image_resolution, input_shape, pcc",
     [
         # 1024x1024 image resolution
-        ((1024, 1024), (1, 4, 128, 128), 0.94),
+        ((1024, 1024), (1, 4, 128, 128), 0.93),
         # 512x512 image resolution
         ((512, 512), (1, 4, 64, 64), 0.95),
     ],

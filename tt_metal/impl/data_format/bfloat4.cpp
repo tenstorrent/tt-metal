@@ -3,23 +3,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cmath>
-#include <tt-metalium/bfloat4.hpp>
+#include <tt-metalium/data_formats/bfloat4.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt_stl/span.hpp>
-#include <array>
-#include <functional>
-#include <random>
 #include <vector>
 #include <simde/x86/avx2.h>
 
 #include <tt_stl/assert.hpp>
 #include "blockfloat_common.hpp"
-#include "constants.hpp"
-#include "hal_types.hpp"
+#include "tt-metalium/data_formats/tile_constants.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
-#include "math.hpp"
-#include "tile.hpp"
-#include "tracy/Tracy.hpp"
-#include "tt_backend_api_types.hpp"
+#include "tt-metalium/utils/math.hpp"
+#include "tt-metalium/data_formats/tile.hpp"
+#include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
+#include <tt-metalium/data_formats/data_format.hpp>
 
 template <typename T>
 std::vector<uint32_t> pack_as_bfp4_tiles(
@@ -47,6 +45,8 @@ template std::vector<uint32_t> pack_as_bfp4_tiles<uint32_t>(
     bool row_major_input,
     bool is_exp_a,
     const std::optional<tt::tt_metal::Tile>& tile);
+template std::vector<uint32_t> pack_as_bfp4_tiles<int8_t>(
+    ttsl::Span<const int8_t> data, bool row_major_input, bool is_exp_a, const std::optional<tt::tt_metal::Tile>& tile);
 template std::vector<uint32_t> pack_as_bfp4_tiles<uint8_t>(
     ttsl::Span<const uint8_t> data,
     bool row_major_input,
@@ -63,7 +63,7 @@ std::vector<float> unpack_bfp4_tiles_into_float_vec(
     bool row_major_output,
     bool is_exp_a,
     const std::optional<tt::tt_metal::Tile>& tile) {
-    ZoneScoped;
+    TTZoneScopedD(DATA_FORMAT);
 
     uint32_t l1_alignment = tt::tt_metal::MetalContext::instance().hal().get_alignment(tt::tt_metal::HalMemType::L1);
 

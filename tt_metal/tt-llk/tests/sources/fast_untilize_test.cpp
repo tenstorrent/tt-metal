@@ -13,6 +13,7 @@
 #include <cstdint>
 
 #include "ckernel.h"
+#include "counters.h"
 #include "experimental/llk_fast_untilize_common.h"
 #include "llk_defs.h"
 #include "params.h"
@@ -35,7 +36,6 @@ constexpr auto FAST_UNTILIZE_INTERNAL_DEST_SYNC = ckernel::FAST_UNTILIZE_INTERNA
 static constexpr bool DST_ACCUM_MODE = is_fp32_dest_acc_en;
 #endif
 
-static_assert(PERF_RUN_TYPE != PerfRunType::L1_CONGESTION, "L1 congestion mode is not supported for fast_untilize");
 static_assert(BLOCK_CT_DIM == FULL_CT_DIM, "fast_untilize_test expects one full tile row per kernel instance");
 static_assert(FULL_CT_DIM >= 2, "fast_untilize_test supports ct>=2; ct=1 uses the standard fallback path");
 
@@ -47,12 +47,11 @@ static_assert(FULL_CT_DIM >= 2, "fast_untilize_test supports ct>=2; ct=1 uses th
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
 
     {
-        ZONE_SCOPED("INIT")
+        START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, 4, 4);
         ckernel::_llk_unpack_fast_untilize_init_<DST_ACCUM_MODE>(
@@ -60,19 +59,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
     {
-        ZONE_SCOPED("TILE_LOOP")
+        START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
-            return;
+            // Keep the measured body empty, but continue to UNINIT below.
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            _perf_unpack_loop_set_valid<true, is_fp32_dest_acc_en>(LOOP_FACTOR * FULL_RT_DIM * FULL_CT_DIM * 4);
-            PROFILER_SYNC();
-            return;
+            _perf_unpack_stream_set_valid<true, is_fp32_dest_acc_en, PERF_RUN_TYPE>(LOOP_FACTOR * FULL_RT_DIM * FULL_CT_DIM * 4);
         }
-
-        if constexpr (FAST_UNTILIZE_SINGLE_UNIT)
+        else if constexpr (FAST_UNTILIZE_SINGLE_UNIT)
         {
             constexpr std::uint32_t unit_dim = FULL_CT_DIM;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
@@ -143,30 +139,42 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
 
+    if constexpr (!CONFIGURE_REMAP)
     {
-        ZONE_SCOPED("INIT")
+        // Skip-remap callers (conv3d) rely on an earlier op having enabled the
+        // Dest remap. Stand in for that op here, outside the zones, so INIT
+        // measures only the skip-remap init.
+        _llk_math_reconfig_remap_(true /* remap_enable */);
+    }
+
+    {
+        START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<FAST_UNTILIZE_INTERNAL_DEST_SYNC, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        llk_math_fast_untilize_init();
+        if constexpr (CONFIGURE_REMAP)
+        {
+            llk_math_fast_untilize_init();
+        }
+        else
+        {
+            llk_math_fast_untilize_init_skip_remap();
+        }
         PROFILER_SYNC();
     }
     {
-        ZONE_SCOPED("TILE_LOOP")
+        START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
-            return;
+            // Keep the measured body empty, but continue to UNINIT below.
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            _perf_math_loop_clear_valid<true, is_fp32_dest_acc_en>(LOOP_FACTOR * FULL_RT_DIM * FULL_CT_DIM * 4);
+            _perf_math_stream_clear_valid<true, is_fp32_dest_acc_en, PERF_RUN_TYPE>(LOOP_FACTOR * FULL_RT_DIM * FULL_CT_DIM * 4);
             PROFILER_SYNC();
-            return;
         }
-
-        if constexpr (FAST_UNTILIZE_SINGLE_UNIT)
+        else if constexpr (FAST_UNTILIZE_SINGLE_UNIT)
         {
             constexpr std::uint32_t unit_dim = FULL_CT_DIM;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
@@ -177,13 +185,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         _llk_math_wait_for_dest_available_<FAST_UNTILIZE_INTERNAL_DEST_SYNC>();
                     }
-                    llk_math_fast_untilize_block(0, unit_dim);
+                    llk_math_fast_untilize_block<is_fp32_dest_acc_en>(0, unit_dim);
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_math_dest_section_done_<FAST_UNTILIZE_INTERNAL_DEST_SYNC, is_fp32_dest_acc_en>();
                     }
                 }
             }
+            PROFILER_SYNC();
         }
         else
         {
@@ -199,7 +208,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             _llk_math_wait_for_dest_available_<FAST_UNTILIZE_INTERNAL_DEST_SYNC>();
                         }
-                        llk_math_fast_untilize_block(0, unit_dims[u]);
+                        llk_math_fast_untilize_block<is_fp32_dest_acc_en>(0, unit_dims[u]);
                         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                         {
                             _llk_math_dest_section_done_<FAST_UNTILIZE_INTERNAL_DEST_SYNC, is_fp32_dest_acc_en>();
@@ -207,8 +216,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                 }
             }
+            PROFILER_SYNC();
         }
-        PROFILER_SYNC();
     }
 
     {
@@ -228,14 +237,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
 
-#ifdef LLK_PROFILER
-    constexpr std::uint32_t NUM_GUARD = 0;
-#else
+#ifndef SPEED_OF_LIGHT
     const std::uint32_t NUM_GUARD = params.NUM_GUARD_TILES;
+#else
+    constexpr std::uint32_t NUM_GUARD = NUM_GUARD_TILES;
 #endif
 
     const std::uint32_t total_tiles = FULL_RT_DIM * FULL_CT_DIM;
@@ -254,7 +262,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
 
     {
-        ZONE_SCOPED("INIT")
+        START_PERF_MEASURE("INIT")
         _llk_pack_dest_init_<FAST_UNTILIZE_INTERNAL_DEST_SYNC, is_fp32_dest_acc_en>();
         _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
             formats.pack_src, formats.pack_dst, SCALE_DATUM_SIZE(formats.pack_dst, TILE_C_DIM * TILE_R_DIM));
@@ -262,13 +270,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
     {
-        ZONE_SCOPED("TILE_LOOP")
+        START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            return;
+            // Keep the measured body empty, but continue to UNINIT below.
         }
-
-        if constexpr (FAST_UNTILIZE_SINGLE_UNIT)
+        else if constexpr (FAST_UNTILIZE_SINGLE_UNIT)
         {
             constexpr std::uint32_t unit_dim = FULL_CT_DIM;
             std::uint32_t prev_pack_unit_dim = 0;
@@ -290,12 +297,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                 }
             }
+            PROFILER_SYNC();
         }
         else
         {
             std::uint32_t unit_dims[MAX_UNITS_PER_ROW];
-            const std::uint32_t units_per_row = ckernel::fast_untilize_decompose_row(FULL_CT_DIM, unit_dims);
-            std::uint32_t prev_pack_unit_dim  = 0;
+            const std::uint32_t units_per_row         = ckernel::fast_untilize_decompose_row(FULL_CT_DIM, unit_dims);
+            std::uint32_t prev_pack_unit_dim          = 0;
             const std::uint32_t output_row_stride_16B = SCALE_DATUM_SIZE(formats.pack_dst, FULL_CT_DIM * TILE_C_DIM) / 16;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
@@ -324,19 +332,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                 }
             }
-        }
-        PROFILER_SYNC();
-        if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
-        {
-            if (NUM_GUARD == 0)
-            {
-                return;
-            }
+            PROFILER_SYNC();
         }
     }
     {
         ZONE_SCOPED("UNINIT")
-        ckernel::_llk_pack_fast_untilize_uninit_<ckernel::FAST_UNTILIZE_MAX_UNIT_DIM, FULL_CT_DIM>(formats.pack_src);
+        ckernel::_llk_pack_fast_untilize_uninit_(formats.pack_src);
     }
 
     if (NUM_GUARD > 1)

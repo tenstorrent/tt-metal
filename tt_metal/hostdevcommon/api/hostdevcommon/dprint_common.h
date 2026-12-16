@@ -14,15 +14,13 @@
 // But wait there's more, SW also includes tensix_types.h so there's both tt::DataFormat and DataFormat there. Use a
 // different name here so that this header can be included in both.
 #if !defined(KERNEL_BUILD) && !defined(FW_BUILD) && !defined(ENV_LLK_INFRA)  // SW
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 using CommonDataFormat = tt::DataFormat;
 #else
 #include "core_config.h"
 #include "tensix_types.h"
 using CommonDataFormat = DataFormat;
 #endif
-
-#include <cstddef>
 
 #if !defined(ENV_LLK_INFRA)
 // Deprecated buffer size from old DPRINT implementation. Used only to verify that buffers are still the same size.

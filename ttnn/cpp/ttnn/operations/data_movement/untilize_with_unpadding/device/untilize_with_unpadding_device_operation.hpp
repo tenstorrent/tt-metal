@@ -8,7 +8,6 @@
 #include "factories/untilize_with_unpadding_single_core_program_factory.hpp"
 #include "factories/untilize_with_unpadding_multi_core_interleaved_program_factory.hpp"
 #include "factories/untilize_with_unpadding_multi_core_sharded_program_factory.hpp"
-#include "factories/untilize_with_unpadding_multi_core_col_interleaved_program_factory.hpp"
 #include "factories/untilize_with_unpadding_multi_core_block_interleaved_program_factory.hpp"
 #include "factories/untilize_with_unpadding_multi_core_nd_sharded_program_factory.hpp"
 #include <variant>
@@ -19,14 +18,13 @@ namespace ttnn::prim {
 struct UntilizeWithUnpaddingDeviceOperation {
     using operation_attributes_t = UntilizeWithUnpaddingParams;
     using tensor_args_t = Tensor;
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
     using program_factory_t = std::variant<
         UntilizeWithUnpaddingSingleCoreProgramFactory,
         UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory,
         UntilizeWithUnpaddingMultiCoreShardedProgramFactory,
-        UntilizeWithUnpaddingMultiCoreColInterleavedProgramFactory,
         UntilizeWithUnpaddingMultiCoreBlockInterleavedProgramFactory,
         UntilizeWithUnpaddingMultiCoreNDShardedProgramFactory>;
 
@@ -53,5 +51,11 @@ Tensor untilize_with_unpadding(
     bool fp32_dest_acc_en,
     bool enough_space_height,
     const std::optional<CoreRangeSet>& sub_core_grids);
+
+// The data format to declare on a DFB of this op that holds elements of `dtype` on a device of `arch`.
+// Quasar rejects UInt16 as a DFB format, so there a UInt16 element is declared as Int16, which has the
+// same 2-byte tile layout. The compute kernels of this op unpack and pack each tile without computing on
+// the values, so the 16-bit values pass through unchanged.
+tt::DataFormat get_untilize_with_unpadding_dfb_data_format(tt::tt_metal::DataType dtype, tt::ARCH arch);
 
 }  // namespace ttnn::prim

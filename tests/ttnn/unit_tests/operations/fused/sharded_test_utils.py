@@ -2,11 +2,12 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
-from models.common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.unit_tests.operations.test_utils import TILE_HEIGHT, TILE_WIDTH
 
 
@@ -134,7 +135,17 @@ def to_poisoned_sharded(device, torch_tensor, mem_config, pad_value):
 
 
 def ttnn_layer_norm_sharded(
-    device, tt_input_tensor, use_welford, block_ht, block_wt, subblock_w=1, residual=None, weight=None, bias=None
+    device,
+    tt_input_tensor,
+    use_welford,
+    block_ht,
+    block_wt,
+    subblock_w=1,
+    residual=None,
+    weight=None,
+    bias=None,
+    provide_reciprocal=True,
+    compute_kernel_config=None,
 ):
     """
     Run layer norm sharded on a TTNN tensor.
@@ -148,6 +159,8 @@ def ttnn_layer_norm_sharded(
         residual: The residual tensor to add to the input tensor.
         weight: The weight tensor to use for the layer norm.
         bias: The bias tensor to use for the layer norm.
+        provide_reciprocal: Whether to create the reciprocal LUT when Welford is requested.
+        compute_kernel_config: Compute precision configuration, or None for the op default.
     Returns:
         The output tensor as a torch tensor.
     """
@@ -156,7 +169,7 @@ def ttnn_layer_norm_sharded(
 
     # Create reciprocal tensor for Welford algorithm if needed
     recip_tensor = None
-    if use_welford:
+    if use_welford and provide_reciprocal:
         shard_spec = tt_input_tensor.memory_config().shard_spec
         recip_tensor = ttnn.create_layer_norm_reciprocals(device, shard_spec.grid, shard_spec.shape[1])
 
@@ -176,6 +189,7 @@ def ttnn_layer_norm_sharded(
             inplace=False,
         ),
         recip_tensor=recip_tensor,
+        compute_kernel_config=compute_kernel_config,
     )
 
     output_ttnn = ttnn.from_device(output_ttnn)
@@ -254,11 +268,7 @@ def rms_norm_golden(input_tensor, weight=None, bias=None, epsilon=1e-5):
         The output tensor as a torch tensor.
     """
     golden_function = ttnn.get_golden_function(ttnn.rms_norm)
-    golden_rms = golden_function(input_tensor, weight)
-    if bias is not None:
-        golden_rms = golden_rms + bias
-
-    return golden_rms
+    return golden_function(input_tensor, weight=weight, bias=bias, epsilon=epsilon)
 
 
 def simple_size_params(two_stage):
@@ -681,3 +691,156 @@ def run_sharded_norm_logical_width_multicore(
         **_LOGICAL_WIDTH_NORM_BUDGET[dtype],
         check_pcc=False,  # PCC is scale-invariant; a padded-width normalization is a (near-)pure scale
     )
+
+
+# Non-rectangular shard grids, as (full_lines, cores_in_last_line, origin, line_length) for
+# non_rectangular_width_shard_config. A "line" is a row under ROW_MAJOR and a column under COL_MAJOR, so
+# the same case describes the shape that is natural for either orientation (see the helper). Every case
+# leaves holes in the grid's bounding box, which is what the reduction multicasts over. Beyond the
+# trailing-partial-line shape, two properties are varied independently and then together:
+#   - origin: a grid that does not start at (0, 0), so the op must apply a grid offset to the mcast
+#     ranges while the shard grid already carries it.
+#   - line_length: lines shorter than the device grid, so the grid does not take up an entire row/column
+#     and the holes are bounded by the grid's own edge rather than the device's.
+NON_RECTANGULAR_GRID_CASES = [
+    (1, 1, (0, 0), None),
+    (2, 3, (0, 0), None),
+    (4, 1, (0, 0), None),
+    (2, 3, (0, 0), 5),
+    (2, 3, (1, 1), None),
+    (1, 2, (2, 1), 4),
+]
+NON_RECTANGULAR_GRID_IDS = [
+    "1_line_plus_1",
+    "2_lines_plus_3",
+    "4_lines_plus_1",
+    "short_lines",
+    "offset_origin",
+    "offset_and_short",
+]
+
+LINE_GRID_1D_MCAST_CASES = [
+    ((1, 0), (1, 7), 32, 1024, ttnn.ShardOrientation.ROW_MAJOR),
+    ((2, 0), (2, 7), 128, 1024, ttnn.ShardOrientation.ROW_MAJOR),
+    ((0, 0), (7, 0), 32, 2048, ttnn.ShardOrientation.COL_MAJOR),
+    ((0, 0), (3, 0), 64, 1024, ttnn.ShardOrientation.COL_MAJOR),
+    ((0, 1), (1, 7), 224, 1792, ttnn.ShardOrientation.COL_MAJOR),
+]
+LINE_GRID_1D_MCAST_IDS = [
+    "column_x1_row_major",
+    "column_x2_row_major_h128",
+    "row_col_major",
+    "row_col_major_h64",
+    "column_pair_y1_col_major",
+]
+
+
+def line_width_shard_config(device, start, end, h, w, orientation):
+    device_grid = device.compute_with_storage_grid_size()
+    if end[0] >= device_grid.x or end[1] >= device_grid.y:
+        pytest.skip(f"{start}-{end} does not fit a {device_grid.x}x{device_grid.y} device grid")
+    num_cores = (end[0] - start[0] + 1) * (end[1] - start[1] + 1)
+    shard_spec = ttnn.ShardSpec(
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(*start), ttnn.CoreCoord(*end))}),
+        [h, w // num_cores],
+        orientation,
+    )
+    memory_config = ttnn.MemoryConfig(
+        memory_layout=ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        buffer_type=ttnn.BufferType.L1,
+        shard_spec=shard_spec,
+    )
+    return memory_config, (w // num_cores) // TILE_WIDTH
+
+
+def cores_of(core_range_set):
+    """Expand a CoreRangeSet into a set of (x, y) tuples."""
+    return {
+        (x, y)
+        for r in core_range_set.ranges()
+        for x in range(r.start.x, r.end.x + 1)
+        for y in range(r.start.y, r.end.y + 1)
+    }
+
+
+def non_rectangular_width_shard_config(
+    device,
+    full_lines,
+    cores_in_last_line,
+    h,
+    shard_width,
+    origin=(0, 0),
+    line_length=None,
+    orientation=ttnn.ShardOrientation.ROW_MAJOR,
+):
+    """A width-sharded config whose shard grid has a partially-filled trailing line, so it is not a
+    rectangle and its bounding box contains holes. Skips if the geometry does not fit the device grid.
+
+    The shape follows the orientation, matching how shards are laid out: under ROW_MAJOR the lines are
+    rows and the partial line is a short row along the bottom, and under COL_MAJOR they are columns and
+    the partial line is a short column along the right. So the holes always sit at the end of the
+    traversal order, which is the shape a partially-filled grid actually takes.
+
+    Args:
+        full_lines: Number of completely-filled lines before the partial one.
+        cores_in_last_line: Cores in the trailing partial line; the rest of that line are the holes.
+        origin: (x, y) of the top-left core, so the grid need not start at (0, 0).
+        line_length: Cores per full line. Defaults to filling to the far edge of the device grid; pass a
+            smaller value for a grid that does not span an entire row/column.
+        orientation: Shard orientation, which also selects the shape as described above.
+
+    Returns:
+        (grid, memory_config, w) where w is the resulting full tensor width.
+    """
+    device_grid = device.compute_with_storage_grid_size()
+    row_wise = orientation == ttnn.ShardOrientation.ROW_MAJOR
+    origin_x, origin_y = origin
+
+    # Work in (along, across) coordinates: "along" runs down a line, "across" steps between lines.
+    # For ROW_MAJOR that is (x, y); for COL_MAJOR it is (y, x).
+    origin_along, origin_across = (origin_x, origin_y) if row_wise else (origin_y, origin_x)
+    device_along, device_across = (device_grid.x, device_grid.y) if row_wise else (device_grid.y, device_grid.x)
+    if line_length is None:
+        line_length = device_along - origin_along
+
+    if (
+        origin_along + line_length > device_along
+        or origin_across + full_lines + 1 > device_across
+        or not 0 < cores_in_last_line < line_length
+    ):
+        pytest.skip(
+            f"{full_lines}x{line_length}+{cores_in_last_line} at {origin} ({orientation}) does not fit a "
+            f"{device_grid.x}x{device_grid.y} device grid"
+        )
+
+    def core(along, across):
+        return ttnn.CoreCoord(along, across) if row_wise else ttnn.CoreCoord(across, along)
+
+    ranges = []
+    if full_lines > 0:
+        ranges.append(
+            ttnn.CoreRange(
+                core(origin_along, origin_across),
+                core(origin_along + line_length - 1, origin_across + full_lines - 1),
+            )
+        )
+    ranges.append(
+        ttnn.CoreRange(
+            core(origin_along, origin_across + full_lines),
+            core(origin_along + cores_in_last_line - 1, origin_across + full_lines),
+        )
+    )
+    grid = ttnn.CoreRangeSet(ranges)
+
+    num_cores = full_lines * line_length + cores_in_last_line
+    assert grid.num_cores() == num_cores, f"expected {num_cores} cores, built {grid.num_cores()}"
+    assert cores_of(grid) != cores_of(
+        ttnn.CoreRangeSet([grid.bounding_box()])
+    ), "grid should not fill its own bounding box"
+
+    memory_config = ttnn.MemoryConfig(
+        memory_layout=ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        buffer_type=ttnn.BufferType.L1,
+        shard_spec=ttnn.ShardSpec(grid, [h, shard_width], orientation),
+    )
+    return grid, memory_config, num_cores * shard_width

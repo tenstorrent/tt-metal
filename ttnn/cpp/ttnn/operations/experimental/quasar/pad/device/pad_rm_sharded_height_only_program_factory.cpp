@@ -8,16 +8,17 @@
 #include <map>
 #include <utility>
 #include <vector>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::tt_metal;
 using namespace tt::constants;
-using namespace tt::tt_metal::experimental;
+using namespace tt::tt_metal;
 
 namespace ttnn::prim::qsr {
 using ttnn::operations::data_movement::float_to_uint16;
@@ -29,9 +30,11 @@ inline std::vector<std::vector<uint32_t>> group_contiguous_and_repeated_values(s
     if (values.empty()) {
         return chunks;
     }
+    chunks.reserve(values.size());
 
     // Initialize the first chunk
     std::vector<uint32_t> current_chunk;
+    current_chunk.reserve(values.size());
     current_chunk.push_back(values[0]);
 
     for (size_t i = 1; i < values.size(); ++i) {
@@ -53,13 +56,10 @@ inline std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_
     Tensor& output_tensor,
     const ttnn::Shape& input_tensor_start,
     uint32_t num_cores_padded,
-    bool row_major,
     uint32_t shard_height_padded,
     uint32_t shard_height_unpadded,
-    const CoreCoord& unpadded_grid_start,
-    uint32_t num_cores_x_unpadded,
-    uint32_t num_cores_y_unpadded) {
-    tt::tt_metal::IDevice* device = input_tensor.device();
+    const std::vector<CoreCoord>& unpadded_cores) {
+    tt::tt_metal::distributed::MeshDevice* device = input_tensor.device();
 
     auto input_shape = input_tensor.padded_shape();
     auto output_shape = output_tensor.padded_shape();
@@ -91,6 +91,7 @@ inline std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_
 
         // figure out the start read stick id for each core, and the start id for each dim
         std::vector<int> stick_ids_per_core;
+        stick_ids_per_core.reserve(num_sticks_per_core_padded);
         int front_pad_stick_id = -2;
         int pad_stick_id = -1;
         for (uint32_t j = 0; j < num_sticks_per_core_padded; ++j) {
@@ -121,39 +122,32 @@ inline std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_
         start_dim_offset = {0, curr_h, curr_c, curr_n};
 
         // figure out the stick id in a shard, and the core id for the stick.
-        std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> core_stick_map;
-        auto first_core = device->worker_core_from_logical_core(unpadded_grid_start);
-        std::pair<uint32_t, uint32_t> prev_xy_pair = std::make_pair(first_core.x, first_core.y);
+        // Kept in traversal (output-stick) order, since the reader consumes the chunks sequentially.
+        // A new entry is started whenever the source core changes.
+        using NocXY = std::pair<uint32_t, uint32_t>;  // (noc x, noc y)
+        std::vector<std::pair<NocXY, std::vector<uint32_t>>> core_stick_map;
+        auto first_core = device->worker_core_from_logical_core(unpadded_cores.front());
+        NocXY prev_xy_pair = {first_core.x, first_core.y};
+        auto append_stick = [&](const NocXY& xy, uint32_t value) {
+            if (core_stick_map.empty() || core_stick_map.back().first != xy) {
+                core_stick_map.push_back({xy, {}});
+            }
+            core_stick_map.back().second.push_back(value);
+        };
         for (uint32_t j = 0; j < num_sticks_per_core_padded; ++j) {
             int stick_id = stick_ids_per_core[j];
 
             // if it is pad stick, we need to leave a gap between the previous non-pad stick and next non-pad stick.
             if (stick_id == -2 || stick_id == -1) {  // front or end padding
-                core_stick_map[prev_xy_pair].push_back(stick_id);
+                append_stick(prev_xy_pair, stick_id);
             } else {
                 uint32_t shard_id = stick_id / num_sticks_per_core_unpadded;
                 uint32_t stick_id_in_shard = stick_id - (shard_id * num_sticks_per_core_unpadded);
 
-                uint32_t shard_grid_inner_dim = row_major ? num_cores_x_unpadded : num_cores_y_unpadded;
-                uint32_t shard_grid_outer_dim_id = shard_id / shard_grid_inner_dim;
-                uint32_t shard_grid_inner_dim_id = shard_id - (shard_grid_outer_dim_id * shard_grid_inner_dim);
-
-                uint32_t worker_y_logical =
-                    unpadded_grid_start.y + (row_major ? shard_grid_outer_dim_id : shard_grid_inner_dim_id);
-                uint32_t worker_x_logical =
-                    unpadded_grid_start.x + (row_major ? shard_grid_inner_dim_id : shard_grid_outer_dim_id);
-
-                // worker_*_logical are absolute logical coordinates. Compare against absolute unpadded-grid bounds.
-                uint32_t unpadded_grid_end_x = unpadded_grid_start.x + num_cores_x_unpadded;
-                uint32_t unpadded_grid_end_y = unpadded_grid_start.y + num_cores_y_unpadded;
-                if (worker_x_logical < unpadded_grid_end_x and worker_y_logical < unpadded_grid_end_y) {
-                    auto core_physical =
-                        device->worker_core_from_logical_core(CoreCoord{worker_x_logical, worker_y_logical});
-                    // save stick id in a shard, and core coord into a map
-                    std::pair<uint32_t, uint32_t> xy_pair = row_major
-                                                                ? std::make_pair(core_physical.y, core_physical.x)
-                                                                : std::make_pair(core_physical.x, core_physical.y);
-                    core_stick_map[xy_pair].push_back(stick_id_in_shard);
+                if (shard_id < unpadded_cores.size()) {
+                    auto core_physical = device->worker_core_from_logical_core(unpadded_cores[shard_id]);
+                    NocXY xy_pair = {core_physical.x, core_physical.y};
+                    append_stick(xy_pair, stick_id_in_shard);
                     prev_xy_pair = xy_pair;
                 }
             }
@@ -161,21 +155,19 @@ inline std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_
 
         // reader rt args
         std::vector<uint32_t> reader_kernel_args;
+        // num_cores + (noc x, noc y, num_chunks) per core + (start id, length) per chunk, where a chunk
+        // holds at least one stick
+        reader_kernel_args.reserve(1 + (3 * core_stick_map.size()) + (2 * num_sticks_per_core_padded));
         reader_kernel_args.push_back(core_stick_map.size());  // num_cores
 
         for (const auto& core_stick_pair : core_stick_map) {
-            auto xy_pair = core_stick_pair.first;
-            if (row_major) {
-                reader_kernel_args.push_back((std::uint32_t)xy_pair.second);  // noc x
-                reader_kernel_args.push_back((std::uint32_t)xy_pair.first);   // noc y
-            } else {
-                reader_kernel_args.push_back((std::uint32_t)xy_pair.first);   // noc x
-                reader_kernel_args.push_back((std::uint32_t)xy_pair.second);  // noc y
-            }
+            reader_kernel_args.push_back((std::uint32_t)core_stick_pair.first.first);   // noc x
+            reader_kernel_args.push_back((std::uint32_t)core_stick_pair.first.second);  // noc y
         }
 
         // coalesce the sticks into chunks
         std::vector<std::vector<std::vector<uint32_t>>> stick_chunks_per_core;
+        stick_chunks_per_core.reserve(core_stick_map.size());
         for (auto core_stick_pair : core_stick_map) {
             auto stick_chunks = group_contiguous_and_repeated_values(core_stick_pair.second);
             stick_chunks_per_core.push_back(stick_chunks);
@@ -188,7 +180,7 @@ inline std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> get_
             }
         }
 
-        ret_val[i] = {reader_kernel_args, writer_kernel_args};
+        ret_val[i] = {std::move(reader_kernel_args), std::move(writer_kernel_args)};
     }
 
     return ret_val;
@@ -244,12 +236,9 @@ ttnn::device_operation::ProgramArtifacts PadRmShardedHeightOnlyProgramFactory::c
     uint32_t shard_height_unpadded = shard_spec_unpadded.shape[0];
     bool row_major = shard_spec_unpadded.orientation == ShardOrientation::ROW_MAJOR;
 
-    auto bbox_unpadded = shard_spec_unpadded.grid.bounding_box();
-    CoreCoord grid_size_unpadded = {
-        bbox_unpadded.end_coord.x - bbox_unpadded.start_coord.x + 1,
-        bbox_unpadded.end_coord.y - bbox_unpadded.start_coord.y + 1};
-    uint32_t num_cores_x_unpadded = grid_size_unpadded.x;
-    uint32_t num_cores_y_unpadded = grid_size_unpadded.y;
+    // Real cores of the input shard grid, in shard order (not the bounding box, which may contain holes).
+    const std::vector<CoreCoord> unpadded_cores =
+        corerange_to_cores(shard_spec_unpadded.grid, shard_spec_unpadded.num_cores(), row_major);
 
     // output shard spec
     auto shard_spec_padded = output.shard_spec().value();
@@ -257,14 +246,12 @@ ttnn::device_operation::ProgramArtifacts PadRmShardedHeightOnlyProgramFactory::c
 
     auto& all_cores_padded = shard_spec_padded.grid;
     uint32_t num_cores_padded = shard_spec_padded.num_cores();
-    auto bbox_padded = shard_spec_padded.grid.bounding_box();
-    CoreCoord grid_size_padded = {
-        bbox_padded.end_coord.x - bbox_padded.start_coord.x + 1,
-        bbox_padded.end_coord.y - bbox_padded.start_coord.y + 1};
-    uint32_t num_cores_x_padded = grid_size_padded.x;
-    uint32_t num_cores_y_padded = grid_size_padded.y;
+    // Output shards are placed using the output's own orientation, which may differ from the input's.
+    const bool row_major_padded = shard_spec_padded.orientation == ShardOrientation::ROW_MAJOR;
+    const std::vector<CoreCoord> padded_cores =
+        corerange_to_cores(all_cores_padded, num_cores_padded, row_major_padded);
 
-    TT_ASSERT(output.buffer() != nullptr, "Output buffer should be allocated on device!");
+    TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
 
     // construct const buffer with the pad_value
     bool not_pad_by_zero = pad_value != 0;
@@ -326,7 +313,7 @@ ttnn::device_operation::ProgramArtifacts PadRmShardedHeightOnlyProgramFactory::c
              {"row_major_min_bytes", row_major_min_bytes},
              {"num_sticks_padded_read", static_cast<uint32_t>(stick_size_padded / row_major_min_bytes)}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_cores_read"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     // ------------------------------------------------------------------------
@@ -356,7 +343,7 @@ ttnn::device_operation::ProgramArtifacts PadRmShardedHeightOnlyProgramFactory::c
                   "start_dim_h",
                   "start_dim_c",
                   "start_dim_n"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     // ------------------------------------------------------------------------
@@ -365,16 +352,7 @@ ttnn::device_operation::ProgramArtifacts PadRmShardedHeightOnlyProgramFactory::c
     // num_cores_read and the per-core chunk counts), so trailing zeros are never accessed.
     // ------------------------------------------------------------------------
     auto all_runtime_args = get_pad_runtime_args_rm_sharded(
-        a,
-        output,
-        input_tensor_start,
-        num_cores_padded,
-        row_major,
-        shard_height_padded,
-        shard_height_unpadded,
-        bbox_unpadded.start_coord,
-        num_cores_x_unpadded,
-        num_cores_y_unpadded);
+        a, output, input_tensor_start, num_cores_padded, shard_height_padded, shard_height_unpadded, unpadded_cores);
 
     uint32_t max_reader_varargs = 0;
     for (uint32_t i = 0; i < num_cores_padded; i++) {
@@ -386,36 +364,32 @@ ttnn::device_operation::ProgramArtifacts PadRmShardedHeightOnlyProgramFactory::c
     KernelRunArgs writer_run{.kernel = WRITER_KERNEL};
 
     for (uint32_t i = 0; i < num_cores_padded; i++) {
-        CoreCoord core;
-        if (row_major) {
-            core = {
-                bbox_padded.start_coord.x + i % num_cores_x_padded, bbox_padded.start_coord.y + i / num_cores_x_padded};
-        } else {
-            core = {
-                bbox_padded.start_coord.x + i / num_cores_y_padded, bbox_padded.start_coord.y + i % num_cores_y_padded};
-        }
-        const NodeCoord node = core;
+        const NodeCoord node = padded_cores[i];
 
         const auto& reader_args = all_runtime_args[i].first;
         const auto& writer_args = all_runtime_args[i].second;
 
-        reader_run.runtime_arg_values.push_back({node, {{"num_cores_read", reader_args[0]}}});
+        reader_run.runtime_arg_values["num_cores_read"][node] = reader_args[0];
         std::vector<uint32_t> reader_varargs(reader_args.begin() + 1, reader_args.end());
         reader_varargs.resize(max_reader_varargs, 0);
         reader_run.advanced_options.runtime_varargs[node] = std::move(reader_varargs);
 
         // writer_args = {num_sticks_per_core, start_id, front_pad_n, front_pad_c, front_pad_h,
         //                start_dim_offset[0..3]} (start_dim_offset is always 4 elements: {0,h,c,n}).
-        writer_run.runtime_arg_values.push_back(
-            {node,
-             {{"num_sticks_per_core", writer_args[0]},
-              {"start_id", writer_args[1]},
-              {"front_pad_n", writer_args[2]},
-              {"front_pad_c", writer_args[3]},
-              {"front_pad_h", writer_args[4]},
-              {"start_dim_h", writer_args[6]},
-              {"start_dim_c", writer_args[7]},
-              {"start_dim_n", writer_args[8]}}});
+        KernelRunArgs::RuntimeArgValues& writer_rtas = writer_run.runtime_arg_values;
+        AddRuntimeArgsForNode(
+            writer_rtas,
+            node,
+            {
+                {"num_sticks_per_core", writer_args[0]},
+                {"start_id", writer_args[1]},
+                {"front_pad_n", writer_args[2]},
+                {"front_pad_c", writer_args[3]},
+                {"front_pad_h", writer_args[4]},
+                {"start_dim_h", writer_args[6]},
+                {"start_dim_c", writer_args[7]},
+                {"start_dim_n", writer_args[8]},
+            });
     }
 
     WorkUnitSpec wu{

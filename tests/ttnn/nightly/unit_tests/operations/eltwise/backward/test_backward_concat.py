@@ -212,3 +212,79 @@ def test_bw_concat_with_output(input_shapes, input_shapes_2, dimension, device, 
         if are_required_outputs[i]:
             status = status & compare_pcc([tt_output_tensor_on_device[i]], [golden_tensor[i]])
     assert status
+
+
+# Negative dims were not normalized, so neither branch of the dim chain matched and other_grad was
+# sliced from the start of grad (#57356).
+@pytest.mark.parametrize("dim, positive_dim", [(-1, 3), (-2, 2), (-3, 1), (-4, 0)])
+def test_bw_concat_negative_dim(device, dim, positive_dim):
+    shape = [1, 1, 32, 32]
+    shape[positive_dim] = 2 if positive_dim < 2 else 32
+    grad_shape = list(shape)
+    grad_shape[positive_dim] *= 2
+    torch.manual_seed(0)
+    a, b, g = torch.rand(shape), torch.rand(shape), torch.rand(grad_shape)
+    to_tt = lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    got_a, got_b = ttnn.concat_bw(to_tt(g), to_tt(a), to_tt(b), dim)
+
+    gq = ttnn.to_torch(to_tt(g)).float()
+    expect_a, expect_b = torch.split(gq, shape[positive_dim], dim=positive_dim)
+    assert torch.equal(ttnn.to_torch(got_a).float(), expect_a)
+    assert torch.equal(ttnn.to_torch(got_b).float(), expect_b)
+
+
+# The slicing indexes all four dims of grad and input and writes into an output shaped like other, so
+# every operand must be rank 4, not only grad.
+@pytest.mark.parametrize("which", ["input", "other"])
+def test_bw_concat_rejects_lower_rank_operand(device, which, expect_error):
+    to_tt = lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    full, low = torch.rand(1, 1, 32, 32), torch.rand(32, 32)
+    a, b = (low, full) if which == "input" else (full, low)
+    with expect_error(RuntimeError, "concat_bw expects rank-4 tensors"):
+        ttnn.concat_bw(to_tt(torch.rand(1, 1, 32, 64)), to_tt(a), to_tt(b), 3)
+
+
+# concat_bw writes input_a_grad (first half) before the second slice validates input_b_grad, so a
+# bad second grad used to raise only after input_a_grad was already overwritten. The op must reject
+# the bad grad before any device op runs.
+def test_bw_concat_bad_other_grad_leaves_input_grad_unwritten(device, expect_error):
+    to_tt = lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    torch.manual_seed(0)
+    input_grad = to_tt(torch.full((1, 1, 32, 32), 7.0))
+    bad_other_grad = to_tt(torch.full((1, 1, 64, 32), 1.0))
+
+    before = ttnn.to_torch(input_grad)
+    with expect_error(RuntimeError, "concat_bw requires the preallocated input_b_grad logical shape"):
+        ttnn.concat_bw(
+            to_tt(torch.rand(1, 1, 32, 64)),
+            to_tt(torch.rand(1, 1, 32, 32)),
+            to_tt(torch.rand(1, 1, 32, 32)),
+            3,
+            are_required_outputs=[True, True],
+            input_a_grad=input_grad,
+            input_b_grad=bad_other_grad,
+        )
+    assert torch.equal(before, ttnn.to_torch(input_grad)), "input_a_grad was written before the call raised"
+
+
+def test_bw_concat_preallocated_grads_valid_control(device):
+    to_tt = lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    torch.manual_seed(0)
+    a, b, g = torch.rand(1, 1, 32, 32), torch.rand(1, 1, 32, 32), torch.rand(1, 1, 32, 64)
+    input_grad, other_grad = to_tt(torch.full((1, 1, 32, 32), 7.0)), to_tt(torch.full((1, 1, 32, 32), 7.0))
+
+    got_a, got_b = ttnn.concat_bw(
+        to_tt(g),
+        to_tt(a),
+        to_tt(b),
+        3,
+        are_required_outputs=[True, True],
+        input_a_grad=input_grad,
+        input_b_grad=other_grad,
+    )
+
+    gq = ttnn.to_torch(to_tt(g)).float()
+    expect_a, expect_b = torch.split(gq, 32, dim=3)
+    assert torch.equal(ttnn.to_torch(got_a).float(), expect_a)
+    assert torch.equal(ttnn.to_torch(got_b).float(), expect_b)

@@ -11,6 +11,9 @@
 namespace ckernel
 {
 
+// The MOP loop-length registers are MOP_CONFIG_REGS__LOOP_LENGTH__LENGTH_bw bits wide: a longer loop silently truncates.
+constexpr std::uint32_t MOP_LOOP_LEN_MAX = MOP_CONFIG_REGS__LOOP_LENGTH__LENGTH_bm;
+
 class ckernel_template
 {
     // Here is the basic outline of a MOP loop and the definition of the
@@ -39,26 +42,27 @@ class ckernel_template
     // This means that in this case, last_inner_loop_instr will be replaced by the last_outer_loop_instr
 
 public:
-    ckernel_template(std::uint32_t outer_loop_len, std::uint32_t inner_loop_len, std::uint32_t loop_op);
-    ckernel_template(std::uint32_t outer_loop_len, std::uint32_t inner_loop_len, std::uint32_t loop_op0, std::uint32_t loop_op1);
-    void set_end_ops(std::uint32_t end_op0, std::uint32_t end_op1);
-    void set_end_op(std::uint32_t end_op0);
-    void set_start_op(std::uint32_t start_op0);
-    void set_last_inner_loop_instr(std::uint32_t op);
-    void set_last_outer_loop_instr(std::uint32_t op);
-    void set_outer_loop_len(std::uint32_t len);
-    void set_inner_loop_len(std::uint32_t len);
-    void set_loop_instr(std::uint32_t loop_op0, std::uint32_t loop_op1);
+    inline ckernel_template(std::uint32_t outer_loop_len, std::uint32_t inner_loop_len, std::uint32_t loop_op);
+    inline ckernel_template(std::uint32_t outer_loop_len, std::uint32_t inner_loop_len, std::uint32_t loop_op0, std::uint32_t loop_op1);
+    inline void set_end_ops(std::uint32_t end_op0, std::uint32_t end_op1);
+    inline void set_end_op(std::uint32_t end_op0);
+    inline void set_start_op(std::uint32_t start_op0);
+    inline void set_last_inner_loop_instr(std::uint32_t op);
+    inline void set_last_outer_loop_instr(std::uint32_t op);
+    inline void set_outer_loop_len(std::uint32_t len);
+    inline void set_inner_loop_len(std::uint32_t len);
+    inline void set_loop_instr(std::uint32_t loop_op0, std::uint32_t loop_op1);
 
-    void program(volatile std::uint32_t *instrn_buffer);                  // just programs the registers
-    void program_bank0_sw_cntl(volatile std::uint32_t *instrn_buffer);    // programs BANK0 in software control mode
-    void program_bank1_sw_cntl(volatile std::uint32_t *instrn_buffer);    // programs BANK1 in software control mode
-    static void run(volatile std::uint32_t *instrn_buffer);               // runs - assumes that registers were already programmed
-    static void run_and_finish(volatile std::uint32_t *instrn_buffer);    // runs and switches mop_config bank - assumes that registers were already programmed
-    static void run_bank0_sw_cntl(volatile std::uint32_t *instrn_buffer); // run bank 0 in SW control mode
-    static void run_bank1_sw_cntl(volatile std::uint32_t *instrn_buffer); // run bank 1 in SW control mode
-    void program_and_run(volatile std::uint32_t *instrn_buffer);          // calls program, then run
-    void program_and_run_and_finish(volatile std::uint32_t *instrn_buffer); // calls program, then runs and switches the mop_config bank
+    inline void program(volatile std::uint32_t *instrn_buffer);               // just programs the registers
+    inline void program_bank0_sw_cntl(volatile std::uint32_t *instrn_buffer); // programs BANK0 in software control mode
+    inline void program_bank1_sw_cntl(volatile std::uint32_t *instrn_buffer); // programs BANK1 in software control mode
+    inline static void run(volatile std::uint32_t *instrn_buffer);            // runs - assumes that registers were already programmed
+    inline static void run_and_finish(
+        volatile std::uint32_t *instrn_buffer); // runs and switches mop_config bank - assumes that registers were already programmed
+    inline static void run_bank0_sw_cntl(volatile std::uint32_t *instrn_buffer);   // run bank 0 in SW control mode
+    inline static void run_bank1_sw_cntl(volatile std::uint32_t *instrn_buffer);   // run bank 1 in SW control mode
+    inline void program_and_run(volatile std::uint32_t *instrn_buffer);            // calls program, then run
+    inline void program_and_run_and_finish(volatile std::uint32_t *instrn_buffer); // calls program, then runs and switches the mop_config bank
 };
 
 #if 0
@@ -156,6 +160,7 @@ public:
     //EMC1 static constexpr uint DEF_B_instr = TT_OP_UNPACR(1, 0b01, 0, 0, 0, 0, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     static constexpr std::uint32_t DEF_B_instr = TT_OP_UNPACR1(0, 0b01, 0, 0, 0, 1, 0, 0, 0, 0, 1);
     // MM Dec 28 2023 stupid compiler workaround until we decide what to do with the TDMA kernels
+    // See tenstorrent/tt-metal#67163.
     static constexpr std::uint32_t DEF_B_cntx_ovrd_instr = DEF_B_instr;
     static constexpr std::uint32_t DEF_B_cntx_ovrd_no_z_inc_instr = DEF_B_instr;
     static constexpr std::uint32_t DEF_B_rarefy_cntx_ovrd_instr = DEF_B_instr;
@@ -265,6 +270,12 @@ public:
 };
 #endif
 
+inline void assert_mop_loops_nonzero(const std::uint32_t outer_loop_len, const std::uint32_t inner_loop_len)
+{
+    LLK_ASSERT(outer_loop_len > 0, "MOP outer loop length must be non-zero");
+    LLK_ASSERT(inner_loop_len > 0, "MOP inner loop length must be non-zero");
+}
+
 ckernel_template::ckernel_template(std::uint32_t outer_loop_len, std::uint32_t inner_loop_len, std::uint32_t loop_op) :
     m_outer_loop_len(outer_loop_len),
     m_inner_loop_len(inner_loop_len),
@@ -276,8 +287,7 @@ ckernel_template::ckernel_template(std::uint32_t outer_loop_len, std::uint32_t i
 {
     m_loop0_last_instr = loop_op;
     m_loop1_last_instr = loop_op;
-    // MM Oct 14 2022: Seems like this assertion is unwanted, zero OUTER_LOOP_LEN is supported in HW
-    // FWASSERT("MOP OUTER LOOP LENGTH should be non-zero", (m_outer_loop_len > 0));
+    assert_mop_loops_nonzero(m_outer_loop_len, m_inner_loop_len);
 }
 
 ckernel_template::ckernel_template(std::uint32_t outer_loop_len, std::uint32_t inner_loop_len, std::uint32_t loop_op0, std::uint32_t loop_op1) :
@@ -291,17 +301,18 @@ ckernel_template::ckernel_template(std::uint32_t outer_loop_len, std::uint32_t i
 {
     m_loop0_last_instr = loop_op1;
     m_loop1_last_instr = loop_op1;
-    // MM Oct 14 2022: Seems like this assertion is unwanted, zero OUTER_LOOP_LEN is supported in HW
-    // FWASSERT("MOP OUTER LOOP LENGTH should be non-zero", (m_outer_loop_len > 0));
+    assert_mop_loops_nonzero(m_outer_loop_len, m_inner_loop_len);
 }
 
 void ckernel_template::set_outer_loop_len(std::uint32_t len)
 {
+    LLK_ASSERT(len > 0, "MOP outer loop length must be non-zero");
     m_outer_loop_len = len;
 }
 
 void ckernel_template::set_inner_loop_len(std::uint32_t len)
 {
+    LLK_ASSERT(len > 0, "MOP inner loop length must be non-zero");
     m_inner_loop_len = len;
 }
 
@@ -371,6 +382,7 @@ void ckernel_template::run_bank1_sw_cntl([[maybe_unused]] volatile std::uint32_t
 
 void ckernel_template::program([[maybe_unused]] volatile std::uint32_t *instrn_buffer)
 {
+    assert_mop_loops_nonzero(m_outer_loop_len, m_inner_loop_len);
     volatile mop_config_regs_t *mop_cfg = reinterpret_cast<volatile mop_config_regs_t *>(MOP_CFG_BASE);
 
     //  In hardware control mode, a write to a MOP Config bank that is
@@ -391,6 +403,7 @@ void ckernel_template::program([[maybe_unused]] volatile std::uint32_t *instrn_b
 
 void ckernel_template::program_bank0_sw_cntl([[maybe_unused]] volatile std::uint32_t *instrn_buffer)
 {
+    assert_mop_loops_nonzero(m_outer_loop_len, m_inner_loop_len);
     volatile mop_config_regs_t *mop_cfg = reinterpret_cast<volatile mop_config_regs_t *>(MOP_CFG_BASE);
 
     mop_sync(); // wait until previous mops have completed
@@ -410,6 +423,7 @@ void ckernel_template::program_bank0_sw_cntl([[maybe_unused]] volatile std::uint
 
 void ckernel_template::program_bank1_sw_cntl([[maybe_unused]] volatile std::uint32_t *instrn_buffer)
 {
+    assert_mop_loops_nonzero(m_outer_loop_len, m_inner_loop_len);
     volatile mop_config_regs_t *mop_cfg = reinterpret_cast<volatile mop_config_regs_t *>(MOP_CFG_BASE);
 
     mop_sync(); // wait until previous mops have completed

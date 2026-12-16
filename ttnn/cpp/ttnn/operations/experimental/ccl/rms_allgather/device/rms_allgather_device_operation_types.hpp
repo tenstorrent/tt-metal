@@ -7,7 +7,7 @@
 
 #include <optional>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -69,6 +69,7 @@ struct RMSAllGatherParams {
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;
+        attrs.reserve(10);
         attrs.emplace_back("eps", eps);
         attrs.emplace_back("subblock_wt", subblock_wt);
         attrs.emplace_back("block_wt", block_wt);

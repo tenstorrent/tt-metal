@@ -15,7 +15,7 @@ import torch
 
 import ttnn
 
-from models.common.utility_functions import run_for_blackhole
+from tt_py_test_utils_common.utility_functions import run_for_blackhole
 from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_msa_test_utils import (
     BLK_KV,
     SENTINEL,
@@ -443,8 +443,10 @@ def test_msa_indexed_kv_cache(device):
         out = _msa_op(device, q, k_tt, v_tt, indices, cache_batch_idx=cb)
         gold = sparse_attention_ref_msa(q, k_full[cb : cb + 1], v_full[cb : cb + 1], indices, _D**-0.5)
         assert pcc(out, gold) > 0.99, f"cache_batch_idx={cb}"
+        cached = _msa_op(device, q, k_tt, v_tt, indices, cache_batch_idx=cb, enable_kv_block_cache=True)
+        assert torch.equal(out, cached), f"block cache on the indexed path differs, cache_batch_idx={cb}"
     n = device.num_program_cache_entries()
-    assert n == 1, f"indexing a different slot recompiled: {n} entries (expected 1)"
+    assert n == 2, f"indexing a different slot recompiled: {n} entries (expected streamed + cached)"
 
 
 @run_for_blackhole()
@@ -473,6 +475,8 @@ def test_msa_indexed_nd_sharded_kv(device):
         out = _msa_op(device, q, k_tt, v_tt, indices, cache_batch_idx=cb)
         gold = sparse_attention_ref_msa(q, k_full[cb : cb + 1], v_full[cb : cb + 1], indices, _D**-0.5)
         assert pcc(out, gold) > 0.99, f"nd-sharded cache_batch_idx={cb}"
+        cached = _msa_op(device, q, k_tt, v_tt, indices, cache_batch_idx=cb, enable_kv_block_cache=True)
+        assert torch.equal(out, cached), f"block cache on the nd-sharded path differs, cache_batch_idx={cb}"
 
 
 # Changing T changes sharded K/V layout, so it must recompile.
@@ -537,7 +541,8 @@ def test_msa_hash_distinct_kv_dtype(device):
     [(ttnn.bfloat16, ttnn.bfloat16), (ttnn.fp8_e4m3, ttnn.bfloat8_b)],
     ids=["bf16", "fp8"],
 )
-def test_msa_native_determinism(device, q_dtype, kv_dtype):
+@pytest.mark.parametrize("enable_kv_block_cache", [False, True], ids=["stream", "kv_cache"])
+def test_msa_native_determinism(device, q_dtype, kv_dtype, enable_kv_block_cache):
     d, H, S, nblk, topk, iters = 128, 32, 128, 16, 16, 10  # multi-chunk; some cores process two tokens
     T = nblk * BLK_KV
     q, k, v, indices = make_msa_inputs(H, 1, S, T, topk, d, causal=False, seed=11)
@@ -563,7 +568,17 @@ def test_msa_native_determinism(device, q_dtype, kv_dtype):
 
     ref, marker = None, None
     for _ in range(iters):
-        cur = comparable(ttnn.transformer.sparse_sdpa_msa(tt_q, tt_k, tt_v, tt_idx, scale=d**-0.5, block_size=BLK_KV))
+        cur = comparable(
+            ttnn.transformer.sparse_sdpa_msa(
+                tt_q,
+                tt_k,
+                tt_v,
+                tt_idx,
+                scale=d**-0.5,
+                block_size=BLK_KV,
+                enable_kv_block_cache=enable_kv_block_cache,
+            )
+        )
         if ref is None:
             ref = cur
         else:
@@ -571,6 +586,23 @@ def test_msa_native_determinism(device, q_dtype, kv_dtype):
             marker = m if marker is None else ttnn.maximum(marker, m)
     mismatch = float(ttnn.to_torch(ttnn.from_device(marker)).max())  # one scalar to host, once
     assert mismatch == 0.0, "sparse_sdpa_msa output is not deterministic across repeated runs"
+
+
+# Causal chunk_start_idx is hash-excluded (only causal on/off is hashed), so it must be re-applied on cache
+# hits. cs=BLK_KV shifts every query one block forward, changing which selected blocks are masked; each
+# dispatch must match its own reference (a frozen offset fails the second) while reusing one cached program.
+@run_for_blackhole()
+def test_msa_native_causal_chunk_start_no_recompile(device):
+    d, H, n_kv, S, nblk = _D, 64, 4, 320, 16
+    T = nblk * BLK_KV
+    device.clear_program_cache()
+    q, k, v, indices = make_msa_inputs(H, n_kv, S, T, topk=nblk, d=d, causal=True, seed=31)
+    for cs in (0, BLK_KV):
+        gold = sparse_attention_ref_msa(q, k, v, indices, d**-0.5, causal=True, chunk_start_idx=cs)
+        out = run_op_msa_native(q, k, v, indices, device, chunk_start_idx=cs)
+        assert pcc(out, gold) > 0.99, f"chunk_start_idx={cs} pcc={pcc(out, gold)}"
+    n = device.num_program_cache_entries()
+    assert n == 1, f"changing chunk_start_idx recompiled: {n} entries (expected 1)"
 
 
 @pytest.mark.parametrize(

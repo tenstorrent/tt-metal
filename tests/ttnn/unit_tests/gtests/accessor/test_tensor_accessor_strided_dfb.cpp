@@ -16,15 +16,16 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include "impl/program/program_impl.hpp"
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "tests/tt_metal/tt_metal/common/device_fixture.hpp"
 #include "tests/tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
@@ -38,7 +39,7 @@ namespace {
 using namespace tt;
 using namespace tt::tt_metal;
 using namespace tt::tt_metal::experimental;
-using namespace tt::tt_metal::experimental::test_helpers;
+using namespace tt::tt_metal::test_helpers;
 using namespace ttnn;
 
 // ============================================================================
@@ -116,10 +117,9 @@ void run_strided_dfb_copy_test(
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     uint32_t num_dfb_entries,
     KernelBuilderFn kernel_builder_fn) {
-    auto* device = mesh_device->get_devices().at(0);
-
     MemoryConfig mem_config(TensorMemoryLayout::INTERLEAVED, params.buffer_type);
-    TensorSpec tensor_spec(params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), mem_config));
+    tt::tt_metal::TensorSpec tensor_spec(
+        params.tensor_shape, TensorLayout(params.dtype, PageConfig(params.layout), mem_config));
 
     const auto src = tt::test_utils::generate_uniform_random_vector<T>(0, UINT8_MAX, params.tensor_shape.volume());
     auto input_tensor = Tensor::from_vector(src, tensor_spec, mesh_device);
@@ -149,8 +149,8 @@ void run_strided_dfb_copy_test(
     const std::string output_cta_str = build_cta_define(output_accessor_args);
 
     // Placeholder kernel specs — filled in by the arch-specific builder lambda
-    KernelSpec reader = MakeMinimalDMKernel("reader");  // overwritten by builder
-    KernelSpec writer = MakeMinimalDMKernel("writer");  // overwritten by builder
+    KernelSpec reader = MakeMinimalGen2DMKernel("reader");  // overwritten by builder
+    KernelSpec writer = MakeMinimalGen2DMKernel("writer");  // overwritten by builder
 
     // Let the arch-specific caller configure kernel specs and DFB bindings
     kernel_builder_fn(reader, writer);
@@ -178,31 +178,31 @@ void run_strided_dfb_copy_test(
     // -----------------------------------------------------------------------
     // Create Program and set runtime args
     // -----------------------------------------------------------------------
-    Program program = MakeProgramFromSpec(*mesh_device, spec);
+    Program program(*mesh_device, spec);
 
     ProgramRunArgs run_params;
     run_params.kernel_run_args = {
         ProgramRunArgs::KernelRunArgs{
-            .kernel = experimental::KernelSpecName{"reader"},
+            .kernel = KernelSpecName{"reader"},
             .advanced_options =
                 AdvancedKernelRunArgs{
                     .runtime_varargs = {{node, {input_buffer->address(), total_pages}}},
                 },
         },
         ProgramRunArgs::KernelRunArgs{
-            .kernel = experimental::KernelSpecName{"writer"},
+            .kernel = KernelSpecName{"writer"},
             .advanced_options =
                 AdvancedKernelRunArgs{
                     .runtime_varargs = {{node, {output_buffer->address(), total_pages}}},
                 },
         },
     };
-    SetProgramRunArgs(program, run_params);
+    program.set_program_run_args(run_params);
 
     // -----------------------------------------------------------------------
     // Dispatch and verify
     // -----------------------------------------------------------------------
-    detail::LaunchProgram(device, program);
+    LaunchProgram(*mesh_device, std::move(program));
 
     const auto output_cpu = output_tensor.cpu(true);
     const auto output_shard = ttnn::distributed::get_device_tensors(output_cpu).front();
@@ -235,8 +235,8 @@ TEST_P(TensorAccessorStridedDFBTest, Gen1StridedPagesCopy) {
         reader = MakeMinimalGen1DMKernel("reader", DataMovementProcessor::RISCV_0);
         writer = MakeMinimalGen1DMKernel("writer", DataMovementProcessor::RISCV_1);
         // STRIDED with 1 thread: stride=1, each thread accesses all DFB entries
-        reader.dfb_bindings.push_back(ProducerOf(experimental::DFBSpecName{"staging_dfb"}, "my_dfb"));
-        writer.dfb_bindings.push_back(ConsumerOf(experimental::DFBSpecName{"staging_dfb"}, "my_dfb"));
+        reader.dfb_bindings.push_back(ProducerOf(DFBSpecName{"staging_dfb"}, "my_dfb"));
+        writer.dfb_bindings.push_back(ConsumerOf(DFBSpecName{"staging_dfb"}, "my_dfb"));
     };
 
     switch (params.dtype) {
@@ -304,11 +304,11 @@ TEST_P(TensorAccessorStridedDFBTest, QuasarStridedPagesCopy) {
     constexpr uint8_t kNumDMThreads = 3;
 
     auto kernel_builder = [&](KernelSpec& reader, KernelSpec& writer) {
-        reader = MakeMinimalDMKernel("reader", kNumDMThreads);
-        writer = MakeMinimalDMKernel("writer", kNumDMThreads);
+        reader = MakeMinimalGen2DMKernel("reader", kNumDMThreads);
+        writer = MakeMinimalGen2DMKernel("writer", kNumDMThreads);
         // STRIDED with 3 threads: each thread owns every 3rd DFB entry
-        reader.dfb_bindings.push_back(ProducerOf(experimental::DFBSpecName{"staging_dfb"}, "my_dfb"));
-        writer.dfb_bindings.push_back(ConsumerOf(experimental::DFBSpecName{"staging_dfb"}, "my_dfb"));
+        reader.dfb_bindings.push_back(ProducerOf(DFBSpecName{"staging_dfb"}, "my_dfb"));
+        writer.dfb_bindings.push_back(ConsumerOf(DFBSpecName{"staging_dfb"}, "my_dfb"));
     };
 
     // DFB depth: 2 entries per DM thread (double-buffer) × 3 threads = 6 entries

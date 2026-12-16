@@ -18,10 +18,12 @@
 #include <nanobind/stl/filesystem.h>
 #include <nlohmann/json.hpp>
 
+#include "ttnn-nanobind/deprecation.hpp"
 #include "ttnn/graph/graph_processor.hpp"
 #include "ttnn/graph/graph_trace_utils.hpp"
 #include "ttnn/graph/graph_consts.hpp"
-#include <tt-metalium/graph_tracking.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
+#include <internal/graph_function_abort.hpp>
 
 namespace ttnn::graph {
 
@@ -62,19 +64,12 @@ void py_graph_module(nb::module_& m) {
             std::stringstream ss;
             std::string type_str;
             switch (info.type) {
-                case tt::tt_metal::BufferType::DRAM:
-                    type_str = "DRAM";
-                    break;
-                case tt::tt_metal::BufferType::L1:
-                    type_str = "L1";
-                    break;
+                case tt::tt_metal::BufferType::DRAM: type_str = "DRAM"; break;
+                case tt::tt_metal::BufferType::L1: type_str = "L1"; break;
                 // Add more cases here as needed for other BufferType values
-                default:
-                    type_str = "UNKNOWN";
-                    break;
+                default: type_str = "UNKNOWN"; break;
             }
-            ss << "TensorInfo(shape=" << info.shape << ", size=" << info.size
-               << ", type=" << type_str << ")";
+            ss << "TensorInfo(shape=" << info.shape << ", size=" << info.size << ", type=" << type_str << ")";
             return ss.str();
         });
 
@@ -84,23 +79,34 @@ void py_graph_module(nb::module_& m) {
             "peak_cb", &ttnn::graph::PeakMemoryUsagePerCore::peak_cb, "Peak circular buffer usage per core in bytes")
         .def_ro("peak_l1", &ttnn::graph::PeakMemoryUsagePerCore::peak_l1, "Peak L1 buffer usage per core in bytes")
         .def_ro(
+            "peak_dataflow_buffer",
+            &ttnn::graph::PeakMemoryUsagePerCore::peak_dataflow_buffer,
+            "Peak Metal 2.0 dataflow buffer usage per core in bytes")
+        .def_ro(
+            "peak_scratchpad",
+            &ttnn::graph::PeakMemoryUsagePerCore::peak_scratchpad,
+            "Peak Metal 2.0 kernel scratchpad usage per core in bytes")
+        .def_ro(
             "peak_total",
             &ttnn::graph::PeakMemoryUsagePerCore::peak_total,
-            "Peak total memory (CB + L1) per core in bytes")
+            "Peak total memory per core in bytes: CB + L1 + dataflow buffers + scratchpads")
         .def(
             "__repr__",
             [](const ttnn::graph::PeakMemoryUsagePerCore& usage) {
                 std::stringstream ss;
                 ss << "PeakMemoryUsagePerCore(peak_cb=" << usage.peak_cb << ", peak_l1=" << usage.peak_l1
-                   << ", peak_total=" << usage.peak_total << ")";
+                   << ", peak_dataflow_buffer=" << usage.peak_dataflow_buffer
+                   << ", peak_scratchpad=" << usage.peak_scratchpad << ", peak_total=" << usage.peak_total << ")";
                 return ss.str();
             })
         .def("__str__", [](const ttnn::graph::PeakMemoryUsagePerCore& usage) {
             std::stringstream ss;
             ss << "Peak Memory Usage Per Core:\n"
-               << "  CB:    " << usage.peak_cb << " bytes\n"
-               << "  L1:    " << usage.peak_l1 << " bytes\n"
-               << "  Total: " << usage.peak_total << " bytes";
+               << "  CB:         " << usage.peak_cb << " bytes\n"
+               << "  L1:         " << usage.peak_l1 << " bytes\n"
+               << "  DFB:        " << usage.peak_dataflow_buffer << " bytes\n"
+               << "  Scratchpad: " << usage.peak_scratchpad << " bytes\n"
+               << "  Total:      " << usage.peak_total << " bytes";
             return ss.str();
         });
 
@@ -262,11 +268,9 @@ void py_graph_module(nb::module_& m) {
         "extract_resource_usage_per_core",
         [](const nb::object& py_trace, std::optional<size_t> interleaved_storage_cores) {
             if (interleaved_storage_cores.has_value()) {
-                PyErr_WarnEx(
-                    PyExc_DeprecationWarning,
-                    "interleaved_storage_cores is no longer used; call "
-                    "extract_resource_usage_per_core(trace) instead. Removal by 2026-06-07.",
-                    1);
+                ttnn::warn_deprecated(
+                    "the interleaved_storage_cores argument of ttnn.graph.extract_resource_usage_per_core",
+                    "a call without interleaved_storage_cores");
             }
             auto json_module = nb::module_::import_("json");
             auto trace_str = std::string{nb::str(json_module.attr("dumps")(py_trace)).c_str()};
@@ -287,7 +291,9 @@ void py_graph_module(nb::module_& m) {
             PeakMemoryUsagePerCore: Object with three fields:
                 - peak_cb: Peak circular buffer usage per core (bytes)
                 - peak_l1: Peak L1 buffer usage per core (bytes)
-                - peak_total: Peak total memory (CB + L1) per core (bytes)
+                - peak_dataflow_buffer: Peak Metal 2.0 dataflow buffer usage per core (bytes)
+                - peak_scratchpad: Peak Metal 2.0 kernel scratchpad usage per core (bytes)
+                - peak_total: Peak total memory per core (bytes), every kind above
 
         Example:
             >>> usage = ttnn.graph.extract_resource_usage_per_core(graph)
@@ -336,6 +342,24 @@ void py_graph_module(nb::module_& m) {
 
         Must be paired with a prior track_function_start() call.
         )doc");
+
+    m.def(
+        "unwind_open_functions",
+        [](const std::string& reason) { tt::tt_metal::internal::unwind_open_functions(std::string_view(reason)); },
+        R"doc(unwind_open_functions(reason: str = "") -> None
+
+        Close every function scope the active capture still holds open, marking each aborted.
+
+        An operation that throws from a call site with no scope guard never emits its
+        function_end, so the capture keeps recording inside a scope that is already dead.
+        Call this when a new top-level operation is about to start, where nothing can
+        legitimately still be open, to drop those scopes instead of nesting the rest of the
+        capture under them.
+
+        Args:
+            reason: Attached to each closed scope as its abort reason.
+        )doc",
+        nb::arg("reason") = "");
 
     m.def(
         "enable_detailed_buffer_tracing",

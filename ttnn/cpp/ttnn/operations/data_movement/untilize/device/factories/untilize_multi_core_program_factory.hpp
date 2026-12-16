@@ -4,17 +4,28 @@
 
 #pragma once
 
+#include <optional>
+
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+
 #include "ttnn/operation.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "../untilize_device_operation_types.hpp"
-#include <tt-metalium/program_descriptors.hpp>
 
 namespace ttnn::prim {
 
 struct UntilizeMultiCoreProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const UntilizeOperationAttributes& operation_attributes,
         const UntilizeTensorArgs& tensor_args,
-        const UntilizeTensorReturnValue& output);
+        UntilizeTensorReturnValue& output);
+
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const UntilizeOperationAttributes& operation_attributes,
+        const UntilizeTensorArgs& tensor_args,
+        UntilizeTensorReturnValue& output,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 }  // namespace ttnn::prim

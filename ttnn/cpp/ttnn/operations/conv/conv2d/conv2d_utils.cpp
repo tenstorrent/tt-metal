@@ -9,27 +9,28 @@
 #include <tuple>
 
 #include "conv2d_utils.hpp"
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "conv2d/conv2d_op_program_factory_common.hpp"
-#include "tt-metalium/constants.hpp"
-#include <tt-metalium/hal.hpp>
+#include "tt-metalium/data_formats/tile_constants.hpp"
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include "tt-metalium/math.hpp"
+#include "tt-metalium/utils/math.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/conv/conv2d/device/conv2d_device_operation_types.hpp"
 #include "ttnn/operations/conv/conv2d/device/conv2d_device_operation.hpp"
 #include "ttnn/operations/conv/conv2d/prepare_conv2d_weights.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/data_movement/fold/fold.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/move/move.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/types.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 namespace ttnn::operations::conv {
 using sliding_window::ParallelConfig;
@@ -94,7 +95,8 @@ uint32_t get_input_channels_alignment(
     Layout input_tensor_layout,
     bool sliced_op,
     bool is_mm_conv,
-    const std::optional<MemoryConfig>& input_memory_config) {
+    const std::optional<MemoryConfig>& input_memory_config,
+    uint32_t l1_alignment) {
     if (!is_mm_conv && input_tensor_memory_layout != TensorMemoryLayout::WIDTH_SHARDED &&
         (input_tensor_layout == Layout::ROW_MAJOR || sliced_op)) {
         if (input_memory_config.has_value() && input_memory_config->is_sharded()) {
@@ -117,7 +119,7 @@ uint32_t get_input_channels_alignment(
         // (2 bytes per element), we need at least 8 elements (8 * 2 bytes = 16 bytes) in the input channel
         // dimension. This ensures that one channel (or "stick") can be efficiently transferred over the NoC
         // (Network on Chip) in a single, aligned operation.
-        return tt::tt_metal::hal::get_l1_alignment() / 2;
+        return l1_alignment / 2;
     }
     return tt::constants::TILE_WIDTH;
 }
@@ -132,7 +134,7 @@ CoreCoord get_output_compute_grid_size(
             conv_config.core_grid.has_value(),
             "When override_output_sharding_config is set to true, core_grid must have a value.");
         TT_FATAL(
-            input_parallel_config.shard_scheme == ttnn::TensorMemoryLayout::BLOCK_SHARDED,
+            input_parallel_config.shard_scheme == tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED,
             "Output sharding config override is only supported for BLOCK_SHARDED layout.");
         auto override_compute_grid_size = conv_config.core_grid.value().bounding_box().grid_size();
         TT_FATAL(
@@ -190,6 +192,7 @@ ParallelConfig determine_parallel_config(
     uint32_t out_channels_ntiles = tt::div_up(output_channels, effective_tile_width);
     // In case non native activation block height is used, we need to ensure that the amount
     // of work per core in the height dimension is a multiple of the activation block height override.
+    validate_act_block_h_override(act_block_h_override);
     uint32_t act_block_h_override_ntiles =
         act_block_h_override == 0 ? 1 : act_block_h_override / tt::constants::TILE_HEIGHT;
 
@@ -245,13 +248,13 @@ ParallelConfig determine_output_parallel_config(
     ParallelConfig output_parallel_config = input_parallel_config;
     if (!is_mm_conv) {
         const uint32_t out_channels_ntiles = tt::div_up(out_channels, tt::constants::TILE_WIDTH);
-        if (input_parallel_config.shard_scheme == ttnn::TensorMemoryLayout::WIDTH_SHARDED) {
+        if (input_parallel_config.shard_scheme == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED) {
             uint32_t max_num_cores = compute_grid_size.x * compute_grid_size.y;
             output_parallel_config.grid = tt::tt_metal::num_cores_to_corerangeset(
                 find_closest_largest_divisor_with_num_padding(out_channels_ntiles, max_num_cores),
                 compute_grid_size,
                 true);
-        } else if (input_parallel_config.shard_scheme == ttnn::TensorMemoryLayout::BLOCK_SHARDED) {
+        } else if (input_parallel_config.shard_scheme == tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED) {
             const uint32_t start_divisor_c =
                 block_shard_orientation == ShardOrientation::COL_MAJOR ? compute_grid_size.y : compute_grid_size.x;
             uint32_t num_cores_c = find_closest_largest_divisor_with_num_padding(out_channels_ntiles, start_divisor_c);
@@ -268,12 +271,46 @@ ParallelConfig determine_output_parallel_config(
     return output_parallel_config;
 }
 
+void validate_stride(const std::array<uint32_t, 2>& stride) {
+    TT_FATAL(stride[0] > 0 && stride[1] > 0, "stride must be greater than 0, got ({}, {})", stride[0], stride[1]);
+}
+
+void validate_conv_params(
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t batch_size,
+    const std::array<uint32_t, 2>& kernel_size,
+    const std::array<uint32_t, 2>& stride,
+    uint32_t groups) {
+    validate_stride(stride);
+    TT_FATAL(
+        kernel_size[0] > 0 && kernel_size[1] > 0,
+        "kernel_size must be greater than 0, got ({}, {})",
+        kernel_size[0],
+        kernel_size[1]);
+    TT_FATAL(
+        in_channels > 0 && out_channels > 0,
+        "in_channels ({}) and out_channels ({}) must be greater than 0",
+        in_channels,
+        out_channels);
+    TT_FATAL(batch_size > 0, "batch_size must be greater than 0");
+    TT_FATAL(groups > 0, "groups must be greater than 0");
+}
+
+void validate_act_block_h_override(uint32_t act_block_h_override) {
+    TT_FATAL(
+        act_block_h_override % tt::constants::TILE_HEIGHT == 0,
+        "Config Error: act_block_h_override ({}) must be a multiple of 32 (tile height).",
+        act_block_h_override);
+}
+
 std::tuple<uint32_t, uint32_t> calculate_output_image_size(
     std::array<uint32_t, 2> input_image_size,
     std::array<uint32_t, 2> kernel_size,
     std::array<uint32_t, 2> stride,
     std::array<uint32_t, 4> padding,
     std::array<uint32_t, 2> dilation) {
+    validate_stride(stride);
     const uint32_t output_height = ((input_image_size[0] - kernel_size[0] - ((kernel_size[0] - 1) * (dilation[0] - 1)) +
                                      (padding[0] + padding[1])) /
                                     stride[0]) +
@@ -442,11 +479,7 @@ Conv2dBlockConfig determine_per_core_conv_block_config(
     bool enable_activation_reuse,
     bool is_1d_depthwise_conv,
     bool coalesce_1d_depthwise_kw_reads) {
-    if (act_block_h_override > 0) {
-        TT_ASSERT(
-            act_block_h_override % 32 == 0,
-            "Config Error: act_block_h_override must be a multiple of 32 (tile height).");
-    }
+    validate_act_block_h_override(act_block_h_override);
 
     uint32_t act_block_h_ntiles = conv_op_parallel_config.per_core_out_matrix_height_ntile;
 
@@ -495,6 +528,7 @@ Conv2dBlockConfig determine_per_core_conv_block_config(
             tt::constants::TILE_WIDTH);
 
     } else if (parallel_config.shard_scheme == TensorMemoryLayout::WIDTH_SHARDED) {
+        TT_FATAL(act_block_w_div > 0, "Config Error: act_block_w_div must be greater than 0.");
         TT_ASSERT(
             padded_in_channels % (32 * parallel_config.grid.num_cores() * act_block_w_div) == 0,
             "Padded In Channels = {}, num_cores = {}, act_block_w_div = {}",
@@ -551,7 +585,8 @@ bool should_coalesce_1d_depthwise_conv_reads(
     uint32_t input_channels_padded,
     uint32_t kernel_width,
     uint32_t dilation_w,
-    DataType input_datatype) {
+    DataType input_datatype,
+    tt::ARCH arch) {
     if (!is_1d_depthwise_conv || input_tensor_memory_layout != TensorMemoryLayout::HEIGHT_SHARDED ||
         kernel_width <= 1 || dilation_w != 1) {
         return false;
@@ -568,7 +603,7 @@ bool should_coalesce_1d_depthwise_conv_reads(
     const uint32_t conv_input_datum_size = input_datatype == DataType::FLOAT32 ? 4 : 2;
     const uint64_t coalesced_read_bytes =
         static_cast<uint64_t>(input_channels_padded) * conv_input_datum_size * kernel_width;
-    return coalesced_read_bytes <= get_conv_noc_max_burst_size(tt::tt_metal::hal::get_arch());
+    return coalesced_read_bytes <= get_conv_noc_max_burst_size(arch);
 }
 
 SkipMcast conv_skip_mcast(const Conv2dParallelizationConfig& parallelization_config, TensorMemoryLayout memory_layout) {
@@ -588,8 +623,13 @@ DeviceComputeKernelConfig get_conv_default_compute_kernel_config(
     MeshDevice* device, DataType input_dtype, DataType weight_dtype) {
     // Default fp32_dest_acc to true if both inputs are FP32, false otherwise
     bool default_fp32_acc = (input_dtype == DataType::FLOAT32 && weight_dtype == DataType::FLOAT32);
+    // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
+    // Use HiFi3 when fp32_dest_acc_en is True on Wormhole (less likely to give bad results).
+    const auto math_fidelity = (default_fp32_acc && device->arch() == tt::ARCH::WORMHOLE_B0)
+                                   ? tt::tt_metal::MathFidelity::HiFi3
+                                   : tt::tt_metal::MathFidelity::HiFi4;
     return init_device_compute_kernel_config(
-        device->arch(), std::nullopt, tt::tt_metal::MathFidelity::HiFi4, true, default_fp32_acc, false);
+        device->arch(), std::nullopt, math_fidelity, true, default_fp32_acc, false);
 }
 
 std::tuple<ttnn::Shape, ttnn::MemoryConfig> determine_input_memory_config(
@@ -602,13 +642,19 @@ std::tuple<ttnn::Shape, ttnn::MemoryConfig> determine_input_memory_config(
     CoreCoord compute_grid_size,
     Layout input_tensor_layout,
     BufferType input_tensor_buffer_type,
+    uint32_t l1_alignment,
     const std::optional<ParallelConfig>& input_tensor_parallel_config,
     std::optional<uint32_t> act_block_h_override,
     bool enable_channels_padding,
     bool is_shard_height_tile_multiple,
     bool is_shard_width_tile_multiple) {
     const uint32_t input_channels_alignment = get_input_channels_alignment(
-        shard_layout, input_tensor_layout, input_tensor_buffer_type == BufferType::DRAM, is_mm_conv, std::nullopt);
+        shard_layout,
+        input_tensor_layout,
+        input_tensor_buffer_type == BufferType::DRAM,
+        is_mm_conv,
+        std::nullopt,
+        l1_alignment);
     ParallelConfig parallel_config;
     if (input_tensor_parallel_config.has_value()) {
         parallel_config = input_tensor_parallel_config.value();
@@ -661,7 +707,7 @@ std::tuple<ttnn::Shape, ttnn::MemoryConfig, bool> get_conv_padded_input_shape_an
     uint32_t out_channels,
     bool is_mm_conv) {
     const ttnn::Tensor& input_tensor = input_tensor_;  // tensor to return
-    bool input_tensor_on_device = tt::tt_metal::is_device_tensor(input_tensor_);
+    bool input_tensor_on_device = ttnn::is_device_tensor(input_tensor_);
     bool needs_shard_or_reshard = false;
     if (conv_config.override_sharding_config && conv_config.reshard_if_not_optimal) {
         TT_ASSERT(
@@ -680,8 +726,9 @@ std::tuple<ttnn::Shape, ttnn::MemoryConfig, bool> get_conv_padded_input_shape_an
 
     const ttnn::MemoryConfig& input_memory_config = input_tensor_.memory_config();
     const tt::tt_metal::TensorMemoryLayout input_shard_scheme = input_memory_config.memory_layout();
+    const uint32_t l1_alignment = tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment();
     const uint32_t input_channels_alignment = get_input_channels_alignment(
-        input_shard_scheme, input_tensor_.layout(), false, is_mm_conv, input_memory_config);
+        input_shard_scheme, input_tensor_.layout(), false, is_mm_conv, input_memory_config, l1_alignment);
 
     ParallelConfig input_tensor_parallel_config;
     if (!input_tensor_on_device) {
@@ -791,6 +838,7 @@ std::tuple<ttnn::Shape, ttnn::MemoryConfig, bool> get_conv_padded_input_shape_an
             device->compute_with_storage_grid_size(),
             input_tensor.layout(),
             BufferType::L1,
+            l1_alignment,
             parallel_config,
             conv_config.act_block_h_override);
         return {input_padded_shape, input_tensor_sharded_memory_config, needs_shard_or_reshard};
@@ -817,7 +865,7 @@ std::tuple<ttnn::Tensor, ParallelConfig, ParallelConfig> shard_or_reshard_tensor
     bool is_mm_conv,
     bool auto_shard) {
     ttnn::Tensor input_tensor = input_tensor_;  // tensor to return
-    bool input_tensor_on_device = tt::tt_metal::is_device_tensor(input_tensor_);
+    bool input_tensor_on_device = ttnn::is_device_tensor(input_tensor_);
     auto compute_grid_size = device->compute_with_storage_grid_size();
 
     auto [input_padded_shape, input_tensor_sharded_memory_config, needs_shard_or_reshard] =
@@ -842,16 +890,6 @@ std::tuple<ttnn::Tensor, ParallelConfig, ParallelConfig> shard_or_reshard_tensor
     if (needs_shard_or_reshard) {
         uint32_t tensor_height = input_shape[2];
         uint32_t tensor_width = input_shape[3];
-        if (!input_tensor_on_device) {
-            if (input_padded_shape[-2] != tensor_height || input_padded_shape[-1] != tensor_width) {
-                input_tensor = ttnn::pad(
-                    input_tensor,
-                    tt::tt_metal::Array4D(
-                        {input_shape[0], input_shape[1], input_padded_shape[-2], input_padded_shape[-1]}),
-                    tt::tt_metal::Array4D({0, 0, 0, 0}),
-                    0);
-            }
-        }
 
         // In case we are in auto sharded codepath and convolution maps to matmul
         // Skip sharding of the input tensor and run the matmul out of interleaved tensor.
@@ -880,10 +918,10 @@ std::tuple<ttnn::Tensor, ParallelConfig, ParallelConfig> shard_or_reshard_tensor
                         tt::tt_metal::ShardSpec(shard_spec.grid, shard_spec.shape, shard_spec.orientation));
                     alignment = tt::tt_metal::Alignment{shard_spec.shape[0], shard_spec.shape[1]};
                 }
-                Tensor resharded_input_tensor = tt::tt_metal::create_device_tensor(
-                    TensorSpec(
+                Tensor resharded_input_tensor = ttnn::create_device_tensor(
+                    tt::tt_metal::TensorSpec(
                         input_tensor.logical_shape(),
-                        tt::tt_metal::TensorLayout(
+                        tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
                             input_tensor.dtype(),
                             tt::tt_metal::PageConfig(input_tensor.layout()),
                             input_tensor_sharded_memory_config_to_layout,
@@ -898,10 +936,81 @@ std::tuple<ttnn::Tensor, ParallelConfig, ParallelConfig> shard_or_reshard_tensor
                 input_tensor = resharded_input_tensor;
             }
         } else {
-            input_tensor = ttnn::to_device(
-                input_tensor, device, (auto_shard_mm ? ttnn::DRAM_MEMORY_CONFIG : input_tensor_sharded_memory_config));
+            auto pad_tensor = [&]() {
+                if (input_padded_shape[-2] != tensor_height || input_padded_shape[-1] != tensor_width) {
+                    const ttnn::Array4D padded_shape{
+                        input_shape[0], input_shape[1], input_padded_shape[-2], input_padded_shape[-1]};
+                    if (ttnn::is_device_tensor(input_tensor)) {
+                        input_tensor = ttnn::pad(input_tensor, padded_shape, ttnn::Array4D({0, 0, 0, 0}), 0);
+                    } else {
+                        // Physical padding only on host: the activation keeps its logical [1, 1, NHW, C] shape.
+                        input_tensor = input_tensor.pad(ttnn::Shape(padded_shape), ttnn::Shape{0, 0, 0, 0}, 0);
+                    }
+                }
+            };
+
+            // if the input is row-major and the shard configuration is width/block sharded AND the physical shape of
+            // the tensor is not aligned with the shard shape, it is necessary to create an on-device tensor with the
+            // target alignment on-device. This edge case is required because
+            //
+            // - Using `ttnn::pad` changes the alignment on the tensor to its physical size, and the tensor spec
+            //   validation requires that `physical_shard_width % width_alignment == 0`
+            // - `physical_size.width() % page_shape.width() == 0`
+            if (input_tensor.logical_shape()[-1] % input_tensor_sharded_memory_config.shard_spec()->shape[1] != 0 &&
+                input_tensor.layout() == Layout::ROW_MAJOR &&
+                input_tensor_sharded_memory_config.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
+                const auto& shard_spec = input_tensor_sharded_memory_config.shard_spec().value();
+                ttnn::MemoryConfig input_tensor_sharded_memory_config_to_layout = input_tensor_sharded_memory_config;
+                tt::tt_metal::Alignment alignment{shard_spec.shape[0], shard_spec.shape[1]};
+
+                input_tensor_sharded_memory_config_to_layout = tt::tt_metal::MemoryConfig(
+                    input_tensor_sharded_memory_config_to_layout.memory_layout(),
+                    input_tensor_sharded_memory_config_to_layout.buffer_type(),
+                    tt::tt_metal::ShardSpec(shard_spec.grid, shard_spec.shape, shard_spec.orientation));
+                alignment = tt::tt_metal::Alignment{shard_spec.shape[0], shard_spec.shape[1]};
+
+                Tensor resharded_input_tensor = ttnn::create_device_tensor(
+                    tt::tt_metal::TensorSpec(
+                        input_tensor.logical_shape(),
+                        tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
+                            input_tensor.dtype(),
+                            tt::tt_metal::PageConfig(input_tensor.layout()),
+                            input_tensor_sharded_memory_config_to_layout,
+                            alignment)),
+                    device);
+
+                input_tensor = ttnn::to_device(input_tensor, device, ttnn::DRAM_MEMORY_CONFIG);
+
+                ttnn::to_memory_config(
+                    input_tensor, input_tensor_sharded_memory_config_to_layout, std::nullopt, resharded_input_tensor);
+                input_tensor = resharded_input_tensor;
+            } else {
+                // if the result is height-sharded it is safe to perform the padding before the
+                // sharding operation
+                //
+                // if the result is width/block-sharded, the padding operation must be performed after --
+                // otherwise the padding might change alignment for row-major tensors, which would've caused
+                // the sharding failure, due to assertion in `RowMajorPageConfig::validate_alignment`
+                const bool can_pre_pad =
+                    input_tensor_sharded_memory_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED ||
+                    input_tensor.layout() == Layout::TILE;
+
+                if (can_pre_pad) {
+                    pad_tensor();
+                }
+
+                input_tensor = ttnn::to_device(
+                    input_tensor,
+                    device,
+                    (auto_shard_mm ? ttnn::DRAM_MEMORY_CONFIG : input_tensor_sharded_memory_config));
+
+                if (!can_pre_pad) {
+                    pad_tensor();
+                }
+            }
         }
     }
+
     return {input_tensor, parallel_config, output_parallel_config};
 }
 
@@ -946,6 +1055,7 @@ ttnn::operations::matmul::MatmulProgramConfig determine_matmul_op_config_from_co
 }
 
 core_count_and_size calculate_L1_usage_for_conv_op(
+    const MeshDevice& device,
     uint32_t batch_size,
     uint32_t in_channels,
     uint32_t out_channels,
@@ -983,8 +1093,10 @@ core_count_and_size calculate_L1_usage_for_conv_op(
     const bool conv_is_1d_depthwise =
         is_1d_depthwise_conv(groups, in_channels, out_channels, kernel_size[0], input_height, enable_bias);
 
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(device);
+    const uint32_t l1_alignment = device_props.node_local_mem_alignment();
     const uint32_t input_channels_alignment =
-        get_input_channels_alignment(shard_layout, input_layout, false, is_mm_conv, std::nullopt);
+        get_input_channels_alignment(shard_layout, input_layout, false, is_mm_conv, std::nullopt, l1_alignment);
     const uint32_t in_channels_aligned = tt::round_up(in_channels, input_channels_alignment);
     const uint32_t output_channels_padded = tt::round_up(out_channels, tt::constants::TILE_WIDTH);
     // Note: These are not exact shapes for weights as prepare_conv_weights will pad the weights depending on the
@@ -1041,11 +1153,13 @@ core_count_and_size calculate_L1_usage_for_conv_op(
             in_channels_padded,
             kernel_size[1],
             dilation[1],
-            input_datatype));
+            input_datatype,
+            device_props.arch()));
 
     SlidingWindowConfig sliding_window_config{
         .input_hw = {input_height, input_width}, .window_hw = {kernel_size[0], kernel_size[1]}};
     conv_op_l1_usage l1_usage = calculate_L1_usage(
+        device,
         compute_config,
         opt_conv_op_block_config,
         opt_conv_op_parallel_config,
@@ -1072,6 +1186,7 @@ core_count_and_size calculate_L1_usage_for_conv_op(
                                               compute_grid_size,
                                               input_layout,
                                               BufferType::L1,
+                                              l1_alignment,
                                               input_parallel_config,
                                               conv_config.act_block_h_override));
 
@@ -1115,6 +1230,7 @@ core_count_and_size calculate_L1_usage_for_conv_op(
 };
 
 Conv2dConfig determine_conv_config_for_auto_shard(
+    const MeshDevice& device,
     const Conv2dConfig& conv_config,
     bool is_mm_conv,
     uint32_t batch_size,
@@ -1159,6 +1275,7 @@ Conv2dConfig determine_conv_config_for_auto_shard(
 
     auto get_l1_usage_for_sharding = [&](TensorMemoryLayout shard_layout, const Conv2dConfig& conv_config) {
         return calculate_L1_usage_for_conv_op(
+            device,
             batch_size,
             in_channels,
             out_channels,
@@ -1265,6 +1382,7 @@ namespace ttnn::prim {
 using ttnn::operations::sliding_window::SlidingWindowConfig;
 
 conv_op_l1_usage calculate_L1_usage(
+    const tt::tt_metal::distributed::MeshDevice& device,
     const DeviceComputeKernelConfig& compute_kernel_config,
     const Conv2dBlockConfig& block_config,
     const Conv2dParallelizationConfig& pconfig,
@@ -1283,6 +1401,7 @@ conv_op_l1_usage calculate_L1_usage(
     // Input shard doesn't affect L1 usage calculation.
     std::array<uint32_t, 2> dummy_input_shard_shape = {0, 0};
     std::vector<CBInfo> cb_info = get_cb_info(
+        device,
         compute_kernel_config,
         block_config,
         pconfig,
@@ -1334,6 +1453,7 @@ bool auto_enable_kernel_folding(
     std::array<uint32_t, 2>& stride,
     std::array<uint32_t, 2>& dilation,
     std::array<uint32_t, 4>& padding_n4) {
+    validate_stride(stride);
     if (!enable_folding_.has_value()) {
         if (stride[0] != kernel_size[0] || stride[1] != kernel_size[1]) {
             return false;
@@ -1424,7 +1544,7 @@ ttnn::Tensor fold_tensor(
 
     // Move to device if needed
     ttnn::Tensor tensor_on_device = tensor;
-    if (!tt::tt_metal::is_device_tensor(tensor_on_device)) {
+    if (!ttnn::is_device_tensor(tensor_on_device)) {
         tensor_on_device = ttnn::to_device(tensor_on_device, device, ttnn::DRAM_MEMORY_CONFIG);
     }
 
@@ -1452,6 +1572,7 @@ KernelStrideFoldingResult compute_kernel_stride_folding_params(
     std::array<uint32_t, 2> stride,
     std::array<uint32_t, 4> padding_n4,
     const Conv2dConfig& /*conv_config*/) {
+    validate_stride(stride);
     // Calculate padded dimensions first - this is what the folding operation will see
     uint32_t padded_height = input_height + padding_n4[0] + padding_n4[1];
     uint32_t padded_width = input_width + padding_n4[2] + padding_n4[3];

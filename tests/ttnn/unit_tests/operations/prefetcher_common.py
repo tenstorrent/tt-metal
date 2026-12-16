@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
-import pytest
 import torch
 import ttnn
 import math
@@ -23,7 +22,11 @@ from tests.ttnn.nightly.unit_tests.operations.matmul.test_matmul_1d_gather_in0 i
     round_up,
 )
 from tracy import signpost
-from models.demos.llama3_70b_galaxy.tt.prefetcher_common import get_core_ranges
+from tests.ttnn.unit_tests.operations.llama_galaxy_fixtures import get_core_ranges
+
+# Re-exported so the existing callers keep importing them from here; they live in a leaf
+# module so tests that only need them can avoid this file's import chain.
+from tests.ttnn.unit_tests.operations.prefetcher_support import make_tensor_prefetcher_pipes, require_tensor_prefetcher
 
 
 def round_up(n, m):
@@ -40,7 +43,7 @@ def ring_grid_cols(num_dram_banks: int, ring_size: int) -> int:
     return max(c for c in range(min(num_dram_banks, ring_size), 0, -1) if ring_size % c == 0)
 
 
-def bank_receivers_strided(bank_idx: int, recv_per_bank: int, num_dram_banks: int, ring_cols: int):
+def bank_receivers_strided(bank_idx: int, recv_per_bank: int, num_dram_banks: int, ring_cols: int, row_offset: int = 0):
     """Strided receivers matching BufferDistributionSpec round-robin placement:
     bank b -> ring positions [b, b + num_dram_banks, b + 2*num_dram_banks, ...].
 
@@ -48,17 +51,21 @@ def bank_receivers_strided(bank_idx: int, recv_per_bank: int, num_dram_banks: in
     (s % num_dram_banks) at bank-local slab (s // num_dram_banks). Pairing that
     with this GCB topology means shard index == ring position, so the caller can
     store data in ring-position order without a permutation.
+
+    ``row_offset`` shifts the whole grid down, which is how a caller places two
+    targets on disjoint receivers for one prefetcher. Ring position is a property
+    of the (bank, slab) pairing above, so shifting rows does not renumber it.
     """
     cores = []
     for s in range(recv_per_bank):
         ring_pos = bank_idx + s * num_dram_banks
         col = ring_pos % ring_cols
-        row = ring_pos // ring_cols
+        row = ring_pos // ring_cols + row_offset
         cores.append(ttnn.CoreRange(ttnn.CoreCoord(col, row), ttnn.CoreCoord(col, row)))
     return ttnn.CoreRangeSet(cores)
 
 
-def bank_receivers_contiguous(bank_idx: int, recv_per_bank: int, ring_cols: int):
+def bank_receivers_contiguous(bank_idx: int, recv_per_bank: int, ring_cols: int, row_offset: int = 0):
     """Contiguous receiver arc matching BufferDistributionSpec CONTIGUOUS_1D (shard-contiguous)
     placement: bank b -> ring positions [b*recv_per_bank .. (b+1)*recv_per_bank - 1].
 
@@ -66,12 +73,14 @@ def bank_receivers_contiguous(bank_idx: int, recv_per_bank: int, ring_cols: int)
     (s // recv_per_bank) at bank-local slab (s % recv_per_bank). Pairing that with
     this GCB topology means shard index == ring position (no permutation), and each
     bank feeds a contiguous arc of the ring instead of a strided set.
+
+    ``row_offset`` shifts the whole grid down; see bank_receivers_strided.
     """
     cores = []
     for s in range(recv_per_bank):
         ring_pos = bank_idx * recv_per_bank + s
         col = ring_pos % ring_cols
-        row = ring_pos // ring_cols
+        row = ring_pos // ring_cols + row_offset
         cores.append(ttnn.CoreRange(ttnn.CoreCoord(col, row), ttnn.CoreCoord(col, row)))
     return ttnn.CoreRangeSet(cores)
 
@@ -99,31 +108,113 @@ def make_recv_contig_weight(
     from ``buffer_distribution_spec().num_shards()`` and takes the recv-contig
     path. The tensor keeps its (K, N) logical shape; only buffer placement changes.
     """
-    K = pt_weight.shape[-2]
-    N = pt_weight.shape[-1]
-    assert N % ring_size == 0, f"N={N} must divide ring_size={ring_size}"
+    mem_config = recv_contig_weight_memory_config(
+        pt_weight.shape[-2], pt_weight.shape[-1], num_dram_banks, ring_size, distribution_strategy
+    )
+    return ttnn.as_tensor(pt_weight, device=device, dtype=dtype, memory_config=mem_config, layout=ttnn.TILE_LAYOUT)
+
+
+def recv_contig_weight_memory_config(
+    K,
+    N,
+    num_dram_banks: int,
+    ring_size: int,
+    distribution_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+    shard_k=None,
+):
+    """The memory config ``make_recv_contig_weight`` allocates a (K, N) weight with. ``shard_k``
+    deepens each shard past K, as a gather ring whose last in0 shards are padded needs."""
+    assert N % ring_size == 0, f"N={N} must be divisible by ring_size={ring_size}"
     n_per_recv = N // ring_size
     dram_core_range_set = ttnn.CoreRangeSet(
         {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_dram_banks - 1, 0))}
     )
     nd_shard = ttnn.NdShardSpec(
-        ttnn.Shape([K, n_per_recv]),
+        ttnn.Shape([K if shard_k is None else shard_k, n_per_recv]),
         dram_core_range_set,
         ttnn.ShardOrientation.ROW_MAJOR,
         distribution_strategy,
     )
-    mem_config = ttnn.MemoryConfig(ttnn.BufferType.DRAM, nd_shard)
+    return ttnn.MemoryConfig(ttnn.BufferType.DRAM, nd_shard)
+
+
+def recv_contig_grouped_weight_memory_config(
+    num_groups,
+    K,
+    N,
+    num_dram_banks: int,
+    ring_size: int,
+    distribution_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+):
+    """The memory config of a grouped receiver-contiguous weight ((1, G, K, N), e.g. a fused MoE
+    expert stack): shard ``(G, K, N // ring_size)``, so every receiver's slab stacks all G groups and
+    the Tensor prefetcher can stream any subset of them to it."""
+    assert N % ring_size == 0, f"N={N} must be divisible by ring_size={ring_size}"
+    dram_core_range_set = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_dram_banks - 1, 0))}
+    )
+    nd_shard = ttnn.NdShardSpec(
+        ttnn.Shape([num_groups, K, N // ring_size]),
+        dram_core_range_set,
+        ttnn.ShardOrientation.ROW_MAJOR,
+        distribution_strategy,
+    )
+    return ttnn.MemoryConfig(ttnn.BufferType.DRAM, nd_shard)
+
+
+def make_recv_contig_grouped_weight(
+    device,
+    pt_weight,
+    num_dram_banks: int,
+    ring_size: int,
+    dtype,
+    distribution_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+):
+    """Allocate ``pt_weight`` ((1, G, K, N)) as a grouped receiver-contiguous weight (see
+    ``recv_contig_grouped_weight_memory_config``)."""
+    mem_config = recv_contig_grouped_weight_memory_config(
+        pt_weight.shape[-3], pt_weight.shape[-2], pt_weight.shape[-1], num_dram_banks, ring_size, distribution_strategy
+    )
     return ttnn.as_tensor(pt_weight, device=device, dtype=dtype, memory_config=mem_config, layout=ttnn.TILE_LAYOUT)
 
 
+def make_krow_major_weight(device, pt_weight, num_dram_banks: int, dtype):
+    """Allocate ``pt_weight`` ((1, 1, K, N)) in the legacy K-row-major layout: one
+    WIDTH_SHARDED ``(K, N // num_dram_banks)`` shard per DRAM bank, K-row-major
+    within the bank so one sender read serves every receiver on that bank.
+
+    The counterpart to ``make_recv_contig_weight``. Bank b owns N-columns
+    ``[b * N // num_dram_banks, (b + 1) * N // num_dram_banks)`` and hands its
+    receivers consecutive sub-slices of that range, so pair it with
+    ``bank_receivers_contiguous`` (bank b -> ring positions
+    ``[b * recv_per_bank, (b + 1) * recv_per_bank)``) to make shard index equal
+    ring position.
+    """
+    mem_config = krow_major_weight_memory_config(pt_weight.shape[-2], pt_weight.shape[-1], num_dram_banks)
+    return ttnn.as_tensor(pt_weight, device=device, dtype=dtype, memory_config=mem_config, layout=ttnn.TILE_LAYOUT)
+
+
+def krow_major_weight_memory_config(K, N, num_dram_banks: int):
+    """The memory config ``make_krow_major_weight`` allocates a (K, N) weight with."""
+    assert N % num_dram_banks == 0, f"N={N} must be divisible by num_dram_banks={num_dram_banks}"
+    dram_core_range_set = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_dram_banks - 1, 0))}
+    )
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(dram_core_range_set, [K, N // num_dram_banks], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+
 @contextlib.contextmanager
-def tensor_prefetcher_session(device, dual_senders_per_bank: bool = False):
+def tensor_prefetcher_session(device):
     """Open a Tensor prefetcher Start/Stop window. Stop (and a device sync)
     runs even on test failure so the next test sees a clean device, replacing the
     explicit ``start -> ... -> stop -> synchronize`` callers used to spell out at
     every test site.
     """
-    ttnn.experimental.start_tensor_prefetcher(device, dual_senders_per_bank=dual_senders_per_bank)
+    ttnn.experimental.start_tensor_prefetcher(device)
     try:
         yield
     finally:
@@ -419,7 +510,8 @@ def run_prefetcher_mm(
         )
         program_configs.append(program_config)
 
-    compute_kernel_config = ttnn.WormholeComputeKernelConfig(
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
         math_fidelity=ttnn.MathFidelity.LoFi,
         math_approx_mode=True,
         fp32_dest_acc_en=True,

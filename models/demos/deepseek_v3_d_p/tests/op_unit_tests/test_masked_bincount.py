@@ -14,6 +14,11 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    fabric2d_device_params,
+    torus_x_device_params,
+    torus_xy_device_params,
+)
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping, extract_mesh_config, get_ep_mesh_composer
 from models.demos.deepseek_v3_d_p.tt.moe.validation_helpers import compare_exact, validate_composed
 from models.demos.deepseek_v3_d_p.tt.moe.visualization_helpers import log_validation_results
@@ -42,54 +47,67 @@ def torch_masked_bincount(
     "sp_dim, topk, n_routed_experts",
     [
         (4096, 8, 256),
+        # Not tile-aligned: 40 logical rows in 64 padded ones. The split must cover only the logical rows,
+        # or the zero padding is counted as 24 extra picks of expert 0.
+        (40, 8, 256),
     ],
 )
 @pytest.mark.parametrize(
-    "mesh_device, device_params",
+    "mesh_device, device_params, sp_axis",
     [
         pytest.param(
             (1, 1),
-            {"fabric_config": ttnn.FabricConfig.FABRIC_1D},
+            {"fabric_config": ttnn.FabricConfig.DISABLED},
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 1), topology="linear"),
             id="single",
         ),
         pytest.param(
-            (1, 2),
-            {"fabric_config": ttnn.FabricConfig.FABRIC_1D},
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 2), topology="linear"),
-            id="linear-1x2",
-        ),
-        pytest.param(
             (1, 4),
-            {"fabric_config": ttnn.FabricConfig.FABRIC_1D},
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 4), topology="mesh-1x4"),
-            id="linear-1x4",
+            torus_x_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 4), topology="ring"),
+            id="torus-x-1x4",
         ),
         pytest.param(
             (2, 4),
-            {"fabric_config": ttnn.FabricConfig.FABRIC_1D},
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
-            id="mesh-4x2",
+            fabric2d_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
+            id="fabric2d-mesh-2x4",
+        ),
+        # One 4x4 prefill stage (a Galaxy tray half): the dispatch axis is mesh axis 0, a line.
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
 )
 def test_masked_bincount(
     mesh_device,
+    sp_axis,
     sp_dim,
     topk,
     n_routed_experts,
 ):
     """Test ttnn.masked_bincount against PyTorch reference on each device."""
-    mesh_config = extract_mesh_config(mesh_device)
-    sp_axis = mesh_config.sp_axis
+    mesh_config = extract_mesh_config(mesh_device, sp_axis)
     dispatch_group_size = mesh_config.dispatch_group_size
     num_dispatch_groups = mesh_config.num_dispatch_groups
 
-    assert sp_axis == 0
-
     logger.info(
-        f"Testing masked_bincount: {mesh_device.shape=}, {sp_dim=}, {topk=}, "
+        f"Testing masked_bincount: {mesh_device.shape=}, {sp_axis=}, {sp_dim=}, {topk=}, "
         f"{n_routed_experts=}, {num_dispatch_groups=}"
     )
     ttnn.visualize_mesh_device(mesh_device)
@@ -116,15 +134,10 @@ def test_masked_bincount(
             hist = torch_masked_bincount(chip_indices, dispatch_table[group], n_routed_experts)
             torch_histograms[(group, chip)] = hist
 
-    # Height-shard config matching the gate module pattern: 8x8 core grid
-    num_cores = 64
+    # masked_bincount consumes the gate's output directly: UINT16, TILE, L1-interleaved. The op
+    # untiles in-kernel and splits the token rows across a fixed 8-core row internally.
+    num_cores = 8
     assert sp_dim % num_cores == 0, f"sp_dim={sp_dim} must be divisible by {num_cores}"
-    sharded_mem_config = ttnn.create_sharded_memory_config(
-        shape=(sp_dim // num_cores, topk),
-        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 7))}),
-        strategy=ttnn.ShardStrategy.HEIGHT,
-        use_height_and_width_as_shard_shape=True,
-    )
 
     # Shard dim 0 across the dispatch axis, replicate across TP axis
     mesh_mapper = ttnn.ShardTensor2dMesh(
@@ -133,15 +146,15 @@ def test_masked_bincount(
         dims=(0, None) if sp_axis == 0 else (None, 0),
     )
 
-    # UINT16 as required by the kernel
+    # UINT16, TILE, L1-interleaved: mirrors the gate's actual indices output that the op consumes.
     tt_indices = ttnn.from_torch(
         indices.to(torch.int16),
         mesh_mapper=mesh_mapper,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
+        layout=ttnn.TILE_LAYOUT,
         device=mesh_device,
         dtype=ttnn.uint16,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
     )
-    tt_indices = ttnn.to_memory_config(tt_indices, sharded_mem_config)
 
     tt_dispatch_table = ttnn.from_torch(
         dispatch_table,
@@ -149,10 +162,11 @@ def test_masked_bincount(
         dtype=ttnn.int32,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         layout=ttnn.ROW_MAJOR_LAYOUT,
+        # One table row per dispatch group, sharded along the group axis (the one SP does not use).
         mesh_mapper=ttnn.ShardTensor2dMesh(
             mesh_device,
             mesh_shape=mesh_device.shape,
-            dims=(None, 0),
+            dims=(None, 0) if sp_axis == 0 else (0, None),
         ),
     )
 
@@ -169,7 +183,7 @@ def test_masked_bincount(
 
     # Compose TTNN output using EP mesh composer
     tt_histograms_4d = ttnn.unsqueeze_to_4D(tt_histograms)
-    composer = get_ep_mesh_composer(mesh_device)
+    composer = get_ep_mesh_composer(mesh_device, sp_axis)
     composed = ttnn.to_torch(tt_histograms_4d, mesh_composer=composer).squeeze(2).to(torch.int32)
 
     # Trim to n_routed_experts in case of padding
@@ -198,7 +212,7 @@ def test_masked_bincount(
     [
         pytest.param(
             (1, 1),
-            {"fabric_config": ttnn.FabricConfig.FABRIC_1D},
+            {"fabric_config": ttnn.FabricConfig.DISABLED},
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 1), topology="linear"),
             id="single",
         ),
@@ -207,20 +221,22 @@ def test_masked_bincount(
 )
 def test_masked_bincount_tree_reduction_race(mesh_device):
     """
-    Stress test for tree-reduction race condition in masked_bincount.
+    Stress test for the gather race in masked_bincount.
 
-    Crafts workload skew to maximize out-of-order child completion in the
-    binary-tree gather phase: one core's shard targets present experts (slow,
-    many atomic increments) while all other cores target absent experts (fast,
-    zero increments). This creates a timing gap where deeper subtrees signal
-    the root's gather_sem before the slow leaf finishes, exposing data races
-    where a parent reads a child's incomplete histogram.
+    Crafts workload skew to maximize out-of-order completion in the gather
+    phase: one core's shard targets present experts (slow, many increments)
+    while all other cores target absent experts (fast, zero increments). The
+    fast cores signal the collector's gather_sem well before the slow one
+    finishes, exposing a race where the collector reads an incomplete histogram.
     """
+    # sp_dim stays at 4096 rather than moving to the 640-token prefill ISL: this test exists to
+    # expose a gather_sem race, and the window it opens scales with per-core work (rows_per_core=512
+    # here, 80 at 640). Shrinking it would narrow the race window this test is built to catch.
     sp_dim = 4096
     topk = 8
     n_routed_experts = 256
-    num_cores = 64
-    rows_per_core = sp_dim // num_cores  # 64
+    num_cores = 8  # the op's fixed 8-core row
+    rows_per_core = sp_dim // num_cores  # 512
     num_iterations = 50
 
     # Custom dispatch table: only experts 0-7 are "present" (chip_id=0),
@@ -229,14 +245,6 @@ def test_masked_bincount_tree_reduction_race(mesh_device):
     num_present = 8
     for e in range(num_present):
         dispatch_table[0, e] = 0
-
-    # Height-shard config matching the gate module pattern: 8x8 core grid
-    sharded_mem_config = ttnn.create_sharded_memory_config(
-        shape=(rows_per_core, topk),
-        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 7))}),
-        strategy=ttnn.ShardStrategy.HEIGHT,
-        use_height_and_width_as_shard_shape=True,
-    )
 
     # Place dispatch table on device (static across iterations)
     tt_dispatch_table = ttnn.from_torch(
@@ -257,7 +265,7 @@ def test_masked_bincount_tree_reduction_race(mesh_device):
 
     for iteration in range(num_iterations):
         # Craft skewed indices:
-        # - Core 1 (rows 64-127): present experts 0..7 → many atomic increments (slow)
+        # - Core 1 (rows 512-1023): present experts 0..7 → many increments (slow)
         # - All other cores: absent experts 128..255 → zero increments (fast)
         indices = torch.randint(128, n_routed_experts, (sp_dim, topk), dtype=torch.int32)
         core1_start = 1 * rows_per_core
@@ -267,15 +275,15 @@ def test_masked_bincount_tree_reduction_race(mesh_device):
         # Torch reference
         reference = torch_masked_bincount(indices, dispatch_table[0], n_routed_experts)
 
-        # Place indices on device
+        # Place indices on device: UINT16, TILE, L1-interleaved (as the gate emits; untiled in-kernel)
         tt_indices = ttnn.from_torch(
             indices.to(torch.int16),
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(0, None)),
-            layout=ttnn.ROW_MAJOR_LAYOUT,
+            layout=ttnn.TILE_LAYOUT,
             device=mesh_device,
             dtype=ttnn.uint16,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
         )
-        tt_indices = ttnn.to_memory_config(tt_indices, sharded_mem_config)
 
         # Run TTNN op
         tt_hist = ttnn.experimental.deepseek_prefill.masked_bincount(
@@ -300,6 +308,6 @@ def test_masked_bincount_tree_reduction_race(mesh_device):
             )
 
     assert num_mismatches == 0, (
-        f"Tree-reduction race detected: {num_mismatches}/{num_iterations} iterations " f"produced incorrect histograms"
+        f"Gather race detected: {num_mismatches}/{num_iterations} iterations " f"produced incorrect histograms"
     )
     logger.info(f"All {num_iterations} iterations match torch reference (race test passed)")

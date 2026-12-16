@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "group_attn_matmul_device_operation.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include "ttnn/operations/matmul/device/matmul_device_operation_types.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
@@ -18,6 +19,8 @@ void GroupAttnMatmulDeviceOperation::validate_on_program_cache_miss(
     // intermediate: [q_heads, batch, batch, kv_len]
     // output: [q_len, q_heads, batch, kv_len]
 
+    ttnn::operations::matmul::validate_matmul_output_dtype(operation_attributes.output_dtype);
+
     const auto& input_tensor_a = tensor_args.input_tensor_a;
     const auto& input_tensor_b = tensor_args.input_tensor_b;
     TT_FATAL(
@@ -29,14 +32,14 @@ void GroupAttnMatmulDeviceOperation::validate_on_program_cache_miss(
         input_tensor_a.storage_type() == StorageType::DEVICE and input_tensor_b.storage_type() == StorageType::DEVICE,
         "Operands to matmul need to be on device!");
     TT_FATAL(
-        input_tensor_a.buffer() != nullptr and input_tensor_b.buffer() != nullptr,
+        input_tensor_a.is_allocated() and input_tensor_b.is_allocated(),
         "Operands to matmul need to be allocated in buffers on device!");
     TT_FATAL(input_tensor_a.device() == input_tensor_b.device(), "Operands to matmul need to be on the same device!");
 
     const auto& ashape = input_tensor_a.padded_shape();
     const auto& bshape = input_tensor_b.padded_shape();
     TT_FATAL((ashape[0] == 1), "Input q_len must be 1!");
-    TT_FATAL((ashape[1] % bshape[1] == 0), "Number of q_heads must be divisible by kv_heads!");
+    TT_FATAL(bshape[1] > 0 && ashape[1] % bshape[1] == 0, "Number of q_heads must be divisible by kv_heads!");
     TT_FATAL((ashape[2] == bshape[0]), "Num of users must match!");
     TT_FATAL((bshape[0] == 32), "Only batch 32 is supported for group attention matmul!");
 
@@ -82,6 +85,19 @@ void GroupAttnMatmulDeviceOperation::validate_on_program_cache_miss(
             input_tensor_b.shard_spec().value().orientation == shard_orientation,
             "Any sharded memory configs must have the same shard orientation as one another!");
         TT_FATAL(input_tensor_b.shard_spec().value().num_cores() == bshape[0], "KV heads must be sharded on batch!");
+        // The first 32 cores of the op's grid read their in1 shard in place and mcast it, so the shard
+        // grid must be exactly those cores, in the same order; an offset grid would be read from the wrong
+        // cores. The cores are compared in order, so an equivalent split into ranges is accepted.
+        TT_FATAL(
+            corerange_to_cores(
+                input_tensor_b.shard_spec().value().grid, std::nullopt, operation_attributes.row_major) ==
+                grid_to_cores(
+                    bshape[0],
+                    operation_attributes.compute_with_storage_grid_size.x,
+                    operation_attributes.compute_with_storage_grid_size.y,
+                    operation_attributes.row_major),
+            "Input tensor B shard grid must be the first {} cores of the compute grid, starting at core (0, 0)!",
+            bshape[0]);
         auto shard_shape = input_tensor_b.shard_spec().value().shape;
         TT_FATAL(
             shard_shape[0] == bshape[1] * bshape[2],
@@ -187,10 +203,10 @@ GroupAttnMatmulDeviceOperation::spec_return_value_t GroupAttnMatmulDeviceOperati
             output_mem_config = tt::tt_metal::MemoryConfig(
                 output_mem_config.memory_layout(), output_mem_config.buffer_type(), shard_spec);
         }
-        return TensorSpec(
+        return tt::tt_metal::TensorSpec(
             output_shape, TensorLayout(operation_attributes.output_dtype, PageConfig(Layout::TILE), output_mem_config));
     }
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         output_shape,
         TensorLayout(
             operation_attributes.output_dtype, PageConfig(Layout::TILE), operation_attributes.output_mem_config));

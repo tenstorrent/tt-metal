@@ -4,8 +4,9 @@
 
 #include "subtract_at_target_device_operation.hpp"
 
-#include <enchantum/enchantum.hpp>
+#include <limits>
 
+#include "metal/common/tensor_validation.hpp"
 #include "subtract_at_target_program_factory.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -13,42 +14,38 @@ namespace ttml::metal::ops::subtract_at_target::device {
 
 void SubtractAtTargetDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    auto check_tensor = [](const ttnn::Tensor& tensor,
-                           const std::string& name,
-                           tt::tt_metal::Layout required_layout,
-                           tt::tt_metal::DataType required_dtype) {
-        TT_FATAL(
-            tensor.storage_type() == tt::tt_metal::StorageType::DEVICE,
-            "SubtractAtTarget: '{}' must be on DEVICE, got '{}'",
-            name,
-            enchantum::to_string(tensor.storage_type()));
-        TT_FATAL(tensor.buffer() != nullptr, "SubtractAtTarget: '{}' buffer is null.", name);
-        TT_FATAL(
-            tensor.layout() == required_layout,
-            "SubtractAtTarget: '{}' must have layout '{}', got '{}'",
-            name,
-            enchantum::to_string(required_layout),
-            enchantum::to_string(tensor.layout()));
-        TT_FATAL(
-            tensor.dtype() == required_dtype,
-            "SubtractAtTarget: '{}' must have dtype '{}', got '{}'",
-            name,
-            enchantum::to_string(required_dtype),
-            enchantum::to_string(tensor.dtype()));
-        TT_FATAL(
-            tensor.memory_config().memory_layout() == ttnn::TensorMemoryLayout::INTERLEAVED,
-            "SubtractAtTarget: '{}' must use INTERLEAVED memory layout, got '{}'",
-            name,
-            enchantum::to_string(tensor.memory_config().memory_layout()));
-    };
-
-    check_tensor(tensor_args.input, "input", tt::tt_metal::Layout::TILE, tt::tt_metal::DataType::BFLOAT16);
-    check_tensor(tensor_args.target, "target", tt::tt_metal::Layout::ROW_MAJOR, tt::tt_metal::DataType::UINT32);
+    check_device_tensor(tensor_args.input, "SubtractAtTarget", "input");
+    check_device_tensor(
+        tensor_args.target,
+        "SubtractAtTarget",
+        "target",
+        {.dtypes = {tt::tt_metal::DataType::UINT32}, .layout = tt::tt_metal::Layout::ROW_MAJOR});
 
     TT_FATAL(
         tensor_args.input.logical_shape().rank() == 4U,
         "SubtractAtTarget: input must be rank 4, got rank {}",
         tensor_args.input.logical_shape().rank());
+
+    // The reader walks one row-major target page per batch-channel slice of the input
+    // (page = tile_row / Ht over NC * Ht rows) and sizes each page read from the target's
+    // inner dim. Pinning both the target's page width and its page count to the input keeps
+    // every page index the reader can form inside the target allocation.
+    const auto& target_shape = tensor_args.target.logical_shape();
+    TT_FATAL(
+        target_shape[-1] == tensor_args.input.logical_shape()[-2],
+        "SubtractAtTarget: target inner dim ({}) must equal input sequence dim ({})",
+        target_shape[-1],
+        tensor_args.input.logical_shape()[-2]);
+    const auto& input_padded_shape = tensor_args.input.padded_shape();
+    const uint64_t input_nc_pages =
+        input_padded_shape.volume() / (static_cast<uint64_t>(input_padded_shape[-2]) * input_padded_shape[-1]);
+    const uint64_t target_pages = target_shape.volume() / target_shape[-1];
+    TT_FATAL(
+        target_pages == input_nc_pages,
+        "SubtractAtTarget: target must supply one page per input batch-channel slice, got {} page(s) for {} "
+        "slice(s)",
+        target_pages,
+        input_nc_pages);
 
     TT_FATAL(args.local_V > 0U, "SubtractAtTarget: local_V must be > 0");
 
@@ -64,11 +61,7 @@ void SubtractAtTargetDeviceOperation::validate_on_program_cache_miss(
     }
 
     if (tensor_args.preallocated_output.has_value()) {
-        check_tensor(
-            tensor_args.preallocated_output.value(),
-            "preallocated_output",
-            tt::tt_metal::Layout::TILE,
-            tt::tt_metal::DataType::BFLOAT16);
+        check_device_tensor(tensor_args.preallocated_output.value(), "SubtractAtTarget", "preallocated_output");
     }
 }
 
@@ -85,15 +78,19 @@ SubtractAtTargetDeviceOperation::tensor_return_value_t SubtractAtTargetDeviceOpe
     if (tensor_args.preallocated_output.has_value()) {
         return tensor_args.preallocated_output.value();
     }
-    return create_device_tensor(compute_output_specs(args, tensor_args), tensor_args.input.device());
+    return ttnn::create_device_tensor(compute_output_specs(args, tensor_args), tensor_args.input.device());
 }
 
+// first_v, local_V and subtract_value are left out of the key: they reach the kernels only through the device's shard
+// window and the subtracted value, runtime args that SubtractAtTargetProgramFactory::override_runtime_arguments
+// re-applies on every cache hit, so e.g. MEAN (1/N) and NONE (1.0) share one program. cluster_axis and the full spec of
+// every tensor, including whether a preallocated output is passed, are keyed. value_or keeps nullopt distinct from
+// axis 0 (libc++'s std::hash maps an empty optional and a 0 payload to the same value); the sentinel can never be a
+// valid axis.
 ttsl::hash::hash_t SubtractAtTargetDeviceOperation::compute_program_hash(
-    const operation_attributes_t& /*args*/, const tensor_args_t& tensor_args) {
-    // first_v / local_V / cluster_axis / subtract_value only affect runtime args (they're patched
-    // by override_runtime_arguments per coord); they don't change the compiled kernel binary.
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     return tt::tt_metal::operation::hash_operation<SubtractAtTargetDeviceOperation>(
-        tensor_args.input.dtype(), tensor_args.input.logical_shape());
+        args.cluster_axis.value_or(std::numeric_limits<uint32_t>::max()), tensor_args);
 }
 
 }  // namespace ttml::metal::ops::subtract_at_target::device

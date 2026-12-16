@@ -6,6 +6,7 @@
 
 #include <enchantum/enchantum.hpp>
 
+#include "metal/common/tensor_validation.hpp"
 #include "sgd_program_factory.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -13,46 +14,37 @@ namespace ttml::metal::optimizers::sgd::device {
 
 void SGDDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    auto check_tensor = [](const ttnn::Tensor& tensor,
-                           const std::string& name,
-                           const tt::tt_metal::Layout required_layout,
-                           const tt::tt_metal::DataType required_dtype) {
-        TT_FATAL(
-            tensor.storage_type() == tt::tt_metal::StorageType::DEVICE,
-            "SGD optimizer requires '{}' to be on DEVICE. Got storage type: '{}'",
+    const auto& param = tensor_args.param;
+    auto check_tensor = [&param](
+                            const ttnn::Tensor& tensor,
+                            const std::string& name,
+                            const tt::tt_metal::Layout required_layout,
+                            const tt::tt_metal::DataType required_dtype) {
+        check_device_tensor(
+            tensor,
+            "SGD",
             name,
-            enchantum::to_string(tensor.storage_type()));
+            {.dtypes = {required_dtype}, .layout = required_layout, .buffer_type = tt::tt_metal::BufferType::DRAM});
 
-        TT_FATAL(tensor.buffer() != nullptr, "Tensor '{}' must be allocated on device (buffer is null).", name);
-
+        // Logical shapes must match for element-for-element correspondence with the parameter;
+        // padding alone cannot tell apart tensors that round up to the same tile extent.
         TT_FATAL(
-            tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM,
-            "Tensor '{}' must be in DRAM. Got buffer type: '{}'",
+            tensor.logical_shape() == param.logical_shape(),
+            "Tensor '{}' must match the parameter's logical shape. Expected {}, got {}",
             name,
-            enchantum::to_string(tensor.buffer()->buffer_type()));
+            param.logical_shape(),
+            tensor.logical_shape());
 
+        // Tile counts and reader/writer extents are derived solely from the parameter tensor, so any
+        // smaller companion tensor would be read or written past its allocation.
         TT_FATAL(
-            tensor.layout() == required_layout,
-            "Tensor '{}' must have layout '{}', but got '{}'",
+            tensor.padded_shape() == param.padded_shape(),
+            "Tensor '{}' must match the parameter's padded shape. Expected {}, got {}",
             name,
-            enchantum::to_string(required_layout),
-            enchantum::to_string(tensor.layout()));
-
-        TT_FATAL(
-            tensor.dtype() == required_dtype,
-            "Tensor '{}' must have data type '{}', but got '{}'",
-            name,
-            enchantum::to_string(required_dtype),
-            enchantum::to_string(tensor.dtype()));
-
-        TT_FATAL(
-            tensor.memory_config().memory_layout() == ttnn::TensorMemoryLayout::INTERLEAVED,
-            "Tensor '{}' must use INTERLEAVED memory layout, but got '{}'",
-            name,
-            enchantum::to_string(tensor.memory_config().memory_layout()));
+            param.padded_shape(),
+            tensor.padded_shape());
     };
 
-    const auto& param = tensor_args.param;
     const auto& grad = tensor_args.grad;
     const auto& momentum_buffer = tensor_args.momentum_buffer;
     check_tensor(param, "Parameter", tt::tt_metal::Layout::TILE, tt::tt_metal::DataType::BFLOAT16);
@@ -83,16 +75,23 @@ SGDDeviceOperation::tensor_return_value_t SGDDeviceOperation::create_output_tens
     return tensor_args.param;
 }
 
+std::vector<tt::tt_metal::TensorTopology> SGDDeviceOperation::compute_output_topologies(
+    const operation_attributes_t& /*args*/, const tensor_args_t& tensor_args) {
+    return {tensor_args.param.tensor_topology()};
+}
+
+// lr, momentum, dampening and weight_decay are left out of the key: they change between steps (lr schedules; dampening
+// is 0 on a momentum buffer's first update) and reach the kernels only through runtime args, which
+// SGDProgramFactory::override_runtime_arguments re-applies on every cache hit. Every other attribute and the full spec
+// of every tensor, including whether the momentum buffer is present, are keyed.
 ttsl::hash::hash_t SGDDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    const auto& param_tensor = tensor_args.param;
-    const auto& param_logical_shape = param_tensor.logical_shape();
-    auto nesterov = args.nesterov;
-    auto momentum_initialized = tensor_args.momentum_buffer.has_value();
-    auto hash = tt::tt_metal::operation::hash_operation<SGDDeviceOperation>(
-        nesterov, momentum_initialized, param_tensor.dtype(), param_logical_shape);
-
-    return hash;
+    operation_attributes_t keyed_args = args;
+    keyed_args.lr = 0.0F;
+    keyed_args.momentum = 0.0F;
+    keyed_args.dampening = 0.0F;
+    keyed_args.weight_decay = 0.0F;
+    return tt::tt_metal::operation::hash_operation<SGDDeviceOperation>(keyed_args, tensor_args);
 }
 
 }  // namespace ttml::metal::optimizers::sgd::device

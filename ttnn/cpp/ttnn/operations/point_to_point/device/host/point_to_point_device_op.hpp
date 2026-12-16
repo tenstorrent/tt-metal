@@ -6,13 +6,12 @@
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
 
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "ttnn/types.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn {
 namespace operations::point_to_point {
@@ -24,7 +23,7 @@ struct PointToPointOp {
         const ::ttnn::ccl::Topology topology;
 
         // put this in here to hash on tensor spec
-        const ttnn::TensorSpec _input_tensor_spec;
+        const tt::tt_metal::TensorSpec _input_tensor_spec;
 
         static constexpr auto attribute_names = std::forward_as_tuple("send_coord", "receive_coord", "topology");
         auto attribute_values() const { return std::forward_as_tuple(send_coord, receive_coord, topology); };
@@ -37,22 +36,22 @@ struct PointToPointOp {
     };
 
     // entry 0 is the intermediate. Entry 1 is the final output
-    using spec_return_value_t = std::array<ttnn::TensorSpec, 2>;
+    using spec_return_value_t = std::array<tt::tt_metal::TensorSpec, 2>;
     using tensor_return_value_t = std::array<ttnn::Tensor, 2>;
 
     struct SendReceive {
         // Builds the entire workload in one call (cache miss):
         //   1. Allocates the shared GlobalSemaphore used by both endpoint
         //      programs and runs the cross-device Synchronize barrier; the
-        //      semaphore is parked in `WorkloadDescriptor::semaphores` so it
+        //      semaphore is parked in `MeshWorkloadArtifacts::global_semaphores` so it
         //      outlives the cached workload.
-        //   2. Builds ProgramDescriptors for the send_coord (via
+        //   2. Builds the programs for the send_coord (via
         //      send_program_factory) and the receive_coord (via
         //      receive_program_factory) and pushes them as single-coord
         //      ranges into `programs`.  No program is emitted for any other
         //      mesh coord — matches the legacy create_mesh_workload that only
         //      added programs at the two endpoint coords.
-        static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+        static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value,
@@ -103,9 +102,17 @@ Fabric1DRoute fabric_1d_routing(
     const MeshCoordinate& receiver_coord,
     ::ttnn::ccl::Topology topology);
 
+// The fabric connection target for a peer: the peer itself on a 2D fabric; on a 1D fabric, the first direction, in
+// the order N, S, E, W, Z, in which the peer is an immediate neighbour (the resolution legacy
+// append_fabric_connection_rt_args used).
+tt::tt_metal::experimental::FabricTargets fabric_target(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    tt::tt_fabric::FabricNodeId peer);
+
 }  // namespace detail
 
-tt::tt_metal::ProgramDescriptor send_program_factory(
+ttnn::device_operation::ProgramArtifacts send_program_factory(
     const PointToPointOp::tensor_args_t& tensor_args,
     const PointToPointOp::operation_attributes_t& operation_attributes,
     const MeshCoordinate& send_coord,
@@ -113,10 +120,14 @@ tt::tt_metal::ProgramDescriptor send_program_factory(
     PointToPointOp::tensor_return_value_t& output_tensor,
     const tt::tt_metal::GlobalSemaphore& semaphore);
 
-tt::tt_metal::ProgramDescriptor receive_program_factory(
+ttnn::device_operation::ProgramArtifacts receive_program_factory(
     const PointToPointOp::operation_attributes_t& operation_attributes,
     PointToPointOp::tensor_return_value_t& output_tensor,
     const tt::tt_metal::GlobalSemaphore& semaphore);
+
+// Same-device (send_coord == receive_coord) local on-device copy — no fabric.
+ttnn::device_operation::ProgramArtifacts local_copy_program_factory(
+    const PointToPointOp::tensor_args_t& tensor_args, PointToPointOp::tensor_return_value_t& output_tensors);
 }  // namespace operations::point_to_point
 
 namespace prim {

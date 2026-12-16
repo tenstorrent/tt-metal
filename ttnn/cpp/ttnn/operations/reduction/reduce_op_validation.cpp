@@ -6,8 +6,10 @@
 
 #include "ttnn/tensor/tensor.hpp"
 
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 namespace ttnn::prim {
 
@@ -174,11 +176,11 @@ void validate_reduce_op_tensor(
     std::string_view op_name,
     std::string_view tensor_label,
     const ReduceOpDeviceGridValidationOptions* core_grids_within_device_grid,
-    std::optional<TensorSpec> tensor_spec_ref) {
+    std::optional<tt::tt_metal::TensorSpec> tensor_spec_ref) {
     const bool sharded_tensor_validation = tensor_spec_ref.has_value() || tensor_ref.is_sharded();
     if (sharded_tensor_validation) {
         if (tensor_spec_ref.has_value()) {
-            const TensorSpec& tensor_spec = tensor_spec_ref.value();
+            const tt::tt_metal::TensorSpec& tensor_spec = tensor_spec_ref.value();
             const MemoryConfig& memory_config = tensor_spec.memory_config();
             if (memory_config.nd_shard_spec().has_value()) {
                 const auto& nd_shard_shape = memory_config.nd_shard_spec().value().shard_shape;
@@ -210,6 +212,23 @@ void validate_reduce_op_tensor(
     if (core_grids_within_device_grid != nullptr) {
         validate_core_grids_within_device_grid(tensor_ref, op_name, *core_grids_within_device_grid);
     }
+}
+
+void validate_reduce_op_default_tile(
+    const ttnn::Tensor& tensor, std::string_view op_name, std::string_view tensor_label) {
+    if (tensor.layout() != Layout::TILE) {
+        return;
+    }
+    const auto tile_shape = tensor.tensor_spec().tile().get_tile_shape();
+    TT_FATAL(
+        tile_shape[0] == tt::constants::TILE_HEIGHT && tile_shape[1] == tt::constants::TILE_WIDTH,
+        "{} supports only {}x{} tiles, but {} has a {}x{} tile",
+        op_name,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        tensor_label,
+        tile_shape[0],
+        tile_shape[1]);
 }
 
 }  // namespace ttnn::prim

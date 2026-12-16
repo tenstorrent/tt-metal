@@ -11,6 +11,7 @@ from typing import Any
 
 import ttml
 from ttml.datasets import Batch
+from ttml.models.deepseek.moe import update_expert_biases
 from ttml.trainers import SFTTrainer, TrainerCallback
 
 import moe_activation_logger
@@ -21,24 +22,24 @@ MemoryUsageTracker = ttml.core.utils.MemoryUsageTracker
 class ThroughputCallback(TrainerCallback):
     """Print wall-clock TPS / TFLOPS / MFU every `log_interval` steps."""
 
-    def __init__(self, flops_per_token: float, peak_tflops: float, log_interval: int = 1) -> None:
+    def __init__(
+        self, flops_per_token: float, peak_tflops: float, token_shards: int = 1, log_interval: int = 1
+    ) -> None:
         self._flops_per_token = flops_per_token
         self._peak_tflops = peak_tflops
+        self._token_shards = max(1, int(token_shards))
         self._log_interval = max(1, int(log_interval))
         self._step_start: float | None = None
         self._tokens_in_step: int = 0
-        self._dp_size: int = 1
 
     def on_train_begin(self, trainer: SFTTrainer) -> None:
-        mesh = ttml.mesh()
-        self._dp_size = mesh.axis_size("dp") if mesh.has_axis("dp") else 1
         self._step_start = time.time()
         self._tokens_in_step = 0
 
     def on_after_forward(self, trainer: SFTTrainer, batch: Batch, loss: float) -> None:
         shape = batch.input_ids.shape()
-        # Per-rank micro-shard tokens × dp_size = global tokens processed this step.
-        self._tokens_in_step += int(shape[0]) * int(shape[-1]) * self._dp_size
+        # Per-device micro-shard tokens × the devices holding disjoint tokens (dp, fsdp, cp) = global tokens this step.
+        self._tokens_in_step += int(shape[0]) * int(shape[-1]) * self._token_shards
 
     def on_step_end(self, trainer: SFTTrainer, step: int, step_loss: float = 0.0, *args: Any, **kwargs: Any) -> None:
         if step % self._log_interval != 0 or self._step_start is None:
@@ -60,6 +61,24 @@ class ThroughputCallback(TrainerCallback):
         self._tokens_in_step = 0
 
 
+class EpochCallback(TrainerCallback):
+    """Print `Epoch N completed` each time training crosses a full pass over the corpus."""
+
+    def __init__(self, steps_per_epoch: float) -> None:
+        self._steps_per_epoch = steps_per_epoch
+        self._completed = 0
+
+    def on_train_begin(self, trainer: SFTTrainer) -> None:
+        # Baseline from the starting step so resuming mid-run doesn't replay past epochs.
+        self._completed = int(trainer.step / self._steps_per_epoch)
+
+    def on_step_end(self, trainer: SFTTrainer, step: int, *args: Any, **kwargs: Any) -> None:
+        completed = int(step / self._steps_per_epoch)
+        while self._completed < completed:
+            self._completed += 1
+            print(f"Epoch {self._completed} completed")
+
+
 class MemoryTrackerCallback(TrainerCallback):
     """In-loop FORWARD_PASS / BACKWARD_PASS / FIRST_ITERATION_COMPLETE snapshots over step 1, then deregister.
 
@@ -67,11 +86,20 @@ class MemoryTrackerCallback(TrainerCallback):
     snapshots are included); this callback only adds the per-step snapshots and closes the session.
     """
 
+    def __init__(self) -> None:
+        self._micro_step = 0
+
+    def _snapshot_name(self, trainer: SFTTrainer, name: str) -> str:
+        if trainer.config.gradient_accumulation_steps > 1:
+            return f"{name}_micro_{self._micro_step}"
+        return name
+
     def on_after_forward(self, trainer: SFTTrainer, batch: Batch, loss: float) -> None:
-        MemoryUsageTracker.snapshot("FORWARD_PASS")
+        MemoryUsageTracker.snapshot(self._snapshot_name(trainer, "FORWARD_PASS"))
 
     def on_after_backward(self, trainer: SFTTrainer, batch: Batch) -> None:
-        MemoryUsageTracker.snapshot("BACKWARD_PASS")
+        MemoryUsageTracker.snapshot(self._snapshot_name(trainer, "BACKWARD_PASS"))
+        self._micro_step += 1
 
     def on_step_end(self, trainer: SFTTrainer, step: int, *args: Any, **kwargs: Any) -> None:
         MemoryUsageTracker.end_capture("FIRST_ITERATION_COMPLETE")
@@ -90,12 +118,11 @@ class MoECallback(TrainerCallback):
         if not hasattr(trainer.model, "get_moe_layers"):
             return
         moe_layers = trainer.model.get_moe_layers()
-        # Log BEFORE update_expert_bias: update resets the underlying _token_counts buffer,
+        # Log BEFORE update_expert_biases: the update resets the underlying _token_counts buffer,
         # which the logger reads to compute activation probabilities.
         if self._log_path and moe_activation_logger.should_log_step(step):
             moe_activation_logger.log_step_expert_balance(self._log_path, step, moe_layers)
-        for layer in moe_layers:
-            layer.update_expert_bias()
+        update_expert_biases(moe_layers)
 
 
 class AverageLossCallback(TrainerCallback):

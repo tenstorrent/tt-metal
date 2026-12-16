@@ -10,18 +10,18 @@
 #include "tt_stl/reflection.hpp"
 
 #include "welford_reduce_device_operation_types.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include "ttnn/device_operation.hpp"
 
 namespace ttnn::prim::qsr {
 
 struct WelfordReduceDeviceOperation {
     using operation_attributes_t = WelfordReduceParams;
     using tensor_args_t = Tensor;
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
     struct WelfordReduceProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value);
@@ -51,7 +51,7 @@ ttnn::Tensor welford_reduce(
     const std::optional<tt::tt_metal::DataType>& output_dtype,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     bool correction,
-    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     uint32_t reduce_batch_size = 1);
 
 }  // namespace ttnn::prim::qsr

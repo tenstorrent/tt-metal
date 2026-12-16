@@ -24,12 +24,26 @@ void SplitFusedQKVAndSplitHeadsDeviceOperation::validate_on_program_cache_miss(
     const auto batch_size = input_tensor.padded_shape()[0];
 
     // TODO: See issue #1744
-    TT_FATAL(input_tensor.storage_type() == tt::tt_metal::StorageType::DEVICE, "Operands to TM need to be on device!");
-    TT_FATAL(input_tensor.buffer() != nullptr, "Operands to TM need to be allocated in buffers on device!");
+    TT_FATAL(input_tensor.storage_type() == ttnn::StorageType::DEVICE, "Operands to TM need to be on device!");
+    TT_FATAL(input_tensor.is_allocated(), "Operands to TM need to be allocated in buffers on device!");
     TT_FATAL(
         input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
             input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B,
         "Unsupported data format");
+
+    // The program factories bake in a per-head width of 64, so derive that width the way they do and
+    // reject anything else rather than writing two tiles per head for a wider head, which silently
+    // garbles every value past column 64.
+    constexpr uint32_t num_tensors = 3;  // one fused input carries Q, K and V
+    const uint32_t padded_hidden = input_tensor.padded_shape()[3];
+    const uint32_t head_dim = (padded_hidden / num_tensors) / operation_attributes.num_heads;
+    TT_FATAL(
+        head_dim == 64,
+        "split_query_key_value_and_split_heads requires a per-head width of 64, got {} (padded hidden {} / "
+        "num_heads {}). This op only supports the BERT-large layout.",
+        head_dim,
+        padded_hidden,
+        operation_attributes.num_heads);
 
     if (!input_tensor.is_sharded()) {
         TT_FATAL(batch_size >= 7 && batch_size <= 9, "Input batch size must be between 7 to 9 for bert large TM ops!");
@@ -67,6 +81,7 @@ SplitFusedQKVAndSplitHeadsDeviceOperation::compute_output_specs(
 
     const auto& input_tensor = tensor_args.input_tensor;
     const auto& output_tensors = tensor_args.output_tensors;
+    TT_FATAL(operation_attributes.num_heads > 0, "num_heads must be greater than 0");
 
     if (output_tensors.size() == 3 && output_tensors[0].has_value() && output_tensors[1].has_value() &&
         output_tensors[2].has_value()) {
@@ -87,8 +102,10 @@ SplitFusedQKVAndSplitHeadsDeviceOperation::compute_output_specs(
         CoreRangeSet all_cores = input_tensor.shard_spec().value().grid;
         tt::tt_metal::ShardOrientation shard_orientation = input_tensor.shard_spec().value().orientation;
         auto bbox = all_cores.bounding_box();
-        uint32_t num_M_cores = shard_orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR ? bbox.end_coord.x + 1
-                                                                                              : bbox.end_coord.y + 1;
+        // Width of the block grid. grid_size() measures the rectangle itself; end_coord + 1 counts from (0, 0).
+        const auto grid_extent = bbox.grid_size();
+        uint32_t num_M_cores = shard_orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR ? grid_extent.x
+                                                                                              : grid_extent.y;
         // shard spec
         uint32_t per_core_M_qv = (num_heads / num_M_cores) * M;  // 768
         uint32_t per_core_N_qv = K;                              // 64
@@ -105,13 +122,13 @@ SplitFusedQKVAndSplitHeadsDeviceOperation::compute_output_specs(
             operation_attributes.output_mem_config.memory_layout(),
             operation_attributes.output_mem_config.buffer_type(),
             shard_spec_k);
-        auto out_tensor_q = TensorSpec(
+        auto out_tensor_q = tt::tt_metal::TensorSpec(
             Shape({batch_size, num_heads, M, K}),
             TensorLayout(input_tensor.dtype(), PageConfig(Layout::TILE), mem_config_qv));
-        auto out_tensor_k = TensorSpec(
+        auto out_tensor_k = tt::tt_metal::TensorSpec(
             Shape({batch_size, num_heads, K, M}),
             TensorLayout(input_tensor.dtype(), PageConfig(Layout::TILE), mem_config_k));
-        auto out_tensor_v = TensorSpec(
+        auto out_tensor_v = tt::tt_metal::TensorSpec(
             Shape({batch_size, num_heads, M, K}),
             TensorLayout(input_tensor.dtype(), PageConfig(Layout::TILE), mem_config_qv));
         return {out_tensor_q, out_tensor_k, out_tensor_v};
@@ -119,9 +136,9 @@ SplitFusedQKVAndSplitHeadsDeviceOperation::compute_output_specs(
 
     TensorLayout layout(input_tensor.dtype(), PageConfig(Layout::TILE), operation_attributes.output_mem_config);
     return {
-        TensorSpec(Shape({batch_size, num_heads, M, K}), layout),
-        TensorSpec(Shape({batch_size, num_heads, K, M}), layout),
-        TensorSpec(Shape({batch_size, num_heads, M, K}), layout),
+        tt::tt_metal::TensorSpec(Shape({batch_size, num_heads, M, K}), layout),
+        tt::tt_metal::TensorSpec(Shape({batch_size, num_heads, K, M}), layout),
+        tt::tt_metal::TensorSpec(Shape({batch_size, num_heads, M, K}), layout),
     };
 }
 

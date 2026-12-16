@@ -94,7 +94,7 @@ void CombineDeviceOperation::validate_on_program_cache_miss(
         dispatched_shape[2],
         metadata_shape[2]);
     TT_FATAL(
-        counter_shape[-1] % operation_attributes.experts_per_chip == 0,
+        operation_attributes.experts_per_chip > 0 && counter_shape[-1] % operation_attributes.experts_per_chip == 0,
         "counter last dim (num_routed_experts={}) must be divisible by experts_per_chip={}",
         counter_shape[-1],
         operation_attributes.experts_per_chip);
@@ -124,7 +124,7 @@ CombineDeviceOperation::spec_return_value_t CombineDeviceOperation::compute_outp
     // with detail::create_tensor_cb(output_tensor, ...) will pick up the right dtype/page-size.
     auto output_dtype = operation_attributes.use_fp8_combine ? DataType::FP8_E4M3 : DataType::BFLOAT16;
 
-    auto output_spec = TensorSpec(
+    auto output_spec = tt::tt_metal::TensorSpec(
         Shape(output_shape), tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(layout), mem_config));
 
     return output_spec;

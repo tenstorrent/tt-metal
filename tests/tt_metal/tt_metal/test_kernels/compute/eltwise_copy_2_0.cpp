@@ -18,7 +18,8 @@
 void kernel_main() {
     constexpr uint32_t per_core_tile_cnt = get_arg(args::per_core_tile_cnt);
 
-    unary_op_init_common(0, 1);
+    compute_kernel_hw_startup(0, 1);
+    copy_init(0);
 
 #ifdef PACK_RELU
     pack_relu_config(ReluConfig::from_packed(get_arg(args::relu_config)));
@@ -32,7 +33,9 @@ void kernel_main() {
 
         dfb_in.wait_front(1);
         dfb_out.reserve_back(1);
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         copy_tile(dfb::in, 0, 0);
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         pack_tile(0, dfb::out);
         dfb_in.pop_front(1);
         dfb_out.push_back(1);

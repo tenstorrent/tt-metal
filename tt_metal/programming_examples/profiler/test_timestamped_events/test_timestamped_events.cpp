@@ -3,13 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
-#include <map>
 #include <string>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -17,51 +20,113 @@ using namespace tt::tt_metal;
 void RunFillUpAllBuffers(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, int loop_count, bool fast_dispatch) {
     CoreCoord compute_with_storage_size = mesh_device->compute_with_storage_grid_size();
-    CoreCoord start_core = {0, 0};
-    CoreCoord end_core = {compute_with_storage_size.x - 1, compute_with_storage_size.y - 1};
-    CoreRange all_cores(start_core, end_core);
+    const NodeRange all_nodes(
+        NodeCoord{0, 0}, NodeCoord{compute_with_storage_size.x - 1, compute_with_storage_size.y - 1});
 
     // Mesh workload + device range span the mesh; program encapsulates kernels
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-    tt_metal::Program program = tt_metal::CreateProgram();
 
     constexpr int loop_size = 200;
     constexpr int enqueue_times = 2;
-    std::map<std::string, std::string> kernel_defines = {
+    const KernelSpec::CompilerOptions::Defines defines = {
         {"LOOP_COUNT", std::to_string(loop_count)}, {"LOOP_SIZE", std::to_string(loop_size)}};
 
-    tt_metal::CreateKernel(
-        program,
-        "tt_metal/programming_examples/profiler/test_timestamped_events/kernels/timestamped_events.cpp",
-        all_cores,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .defines = kernel_defines});
-    tt_metal::CreateKernel(
-        program,
-        "tt_metal/programming_examples/profiler/test_timestamped_events/kernels/timestamped_events.cpp",
-        all_cores,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .defines = kernel_defines});
-    std::vector<uint32_t> trisc_kernel_args = {};
-    tt_metal::CreateKernel(
-        program,
-        "tt_metal/programming_examples/profiler/test_timestamped_events/kernels/timestamped_events_compute.cpp",
-        all_cores,
-        tt_metal::ComputeConfig{.compile_args = trisc_kernel_args, .defines = kernel_defines});
+    const std::string dm_src =
+        "tt_metal/programming_examples/profiler/test_timestamped_events/kernels/timestamped_events.cpp";
+    const std::string compute_src =
+        "tt_metal/programming_examples/profiler/test_timestamped_events/kernels/timestamped_events_compute.cpp";
+
+    std::vector<KernelSpec> kernel_specs;
+    std::vector<KernelSpecName> wu_kernels;
+    if (mesh_device->arch() == tt::ARCH::QUASAR) {
+        const KernelSpecName DM_KERNEL{"timestamped_events_dm"};
+        const KernelSpecName COMPUTE_KERNEL{"timestamped_events_compute"};
+        kernel_specs = {
+            KernelSpec{
+                .unique_id = DM_KERNEL,
+                .source = dm_src,
+                .num_threads = 6,
+                .compiler_options = {.defines = defines},
+                .hw_config = DataMovementHardwareConfig{},
+            },
+            KernelSpec{
+                .unique_id = COMPUTE_KERNEL,
+                .source = compute_src,
+                .num_threads = 4,
+                .compiler_options = {.defines = defines},
+                .hw_config = ComputeHardwareConfig{},
+            },
+        };
+        wu_kernels = {DM_KERNEL, COMPUTE_KERNEL};
+    } else {
+        const KernelSpecName BRISC_KERNEL{"timestamped_events_brisc"};
+        const KernelSpecName NCRISC_KERNEL{"timestamped_events_ncrisc"};
+        const KernelSpecName COMPUTE_KERNEL{"timestamped_events_compute"};
+        kernel_specs = {
+            KernelSpec{
+                .unique_id = BRISC_KERNEL,
+                .source = dm_src,
+                .num_threads = 1,
+                .compiler_options = {.defines = defines},
+                .hw_config =
+                    DataMovementHardwareConfig{
+                        .config_1xx =
+                            DataMovementHardwareConfig::DataMovement1XXConfig{
+                                .processor = DataMovementProcessor::RISCV_0,
+                                .noc = NOC::RISCV_0_default,
+                            },
+                    },
+            },
+            KernelSpec{
+                .unique_id = NCRISC_KERNEL,
+                .source = dm_src,
+                .num_threads = 1,
+                .compiler_options = {.defines = defines},
+                .hw_config =
+                    DataMovementHardwareConfig{
+                        .config_1xx =
+                            DataMovementHardwareConfig::DataMovement1XXConfig{
+                                .processor = DataMovementProcessor::RISCV_1,
+                                .noc = NOC::RISCV_1_default,
+                            },
+                    },
+            },
+            KernelSpec{
+                .unique_id = COMPUTE_KERNEL,
+                .source = compute_src,
+                .num_threads = 1,
+                .compiler_options = {.defines = defines},
+                .hw_config = ComputeHardwareConfig{},
+            },
+        };
+        wu_kernels = {BRISC_KERNEL, NCRISC_KERNEL, COMPUTE_KERNEL};
+    }
+
+    WorkUnitSpec wu{
+        .name = "timestamped_events",
+        .kernels = wu_kernels,
+        .target_nodes = all_nodes,
+    };
+    ProgramSpec spec{
+        .name = "timestamped_events",
+        .kernels = kernel_specs,
+        .work_units = {wu},
+    };
+
+    Program program(*mesh_device, spec);
+    ProgramRunArgs params;  // kernels take no runtime args
+    program.set_program_run_args(params);
 
     workload.add_program(device_range, std::move(program));
-    if (fast_dispatch) {
+    // One enqueue is enough to fill the L1 profiler buffer on Quasar
+    if (fast_dispatch && mesh_device->arch() != tt::ARCH::QUASAR) {
         for (int i = 0; i < enqueue_times; i++) {
             // Enqueue the same mesh workload multiple times to generate profiler events
-            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
         }
     } else {
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
     }
 }
 

@@ -29,16 +29,21 @@
 #include "ttnn-nanobind/bfloat_dtype_traits.hpp"
 #include "ttnn-nanobind/export_enum.hpp"
 #include "ttnn-nanobind/json_class.hpp"
+#include "ttnn-nanobind/py_buffer_borrow.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/tensor/serialization.hpp"
 #include "ttnn/tensor/overlapped_tensor.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 #include "ttnn/tensor/tensor_utils.hpp"
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/host_buffer.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include "ttnn/tensor/topology_check.hpp"
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt_stl/reflection.hpp>
 #include "ttnn/tensor/types.hpp"
 
 using namespace tt::tt_metal;
@@ -50,6 +55,37 @@ namespace ttnn::tensor {
 using tt::tt_metal::CoreCoord;
 using tt::tt_metal::CoreRange;
 using tt::tt_metal::CoreRangeSet;
+
+namespace {
+
+// Python needs objects that compare equal to hash equally. When both configs were created the same way, operator==
+// ignores what TensorSpec derives for a config (the other shard spec, and the 2D layout of a config created from an
+// nd_shard_spec), so hash the config without them. A hand-written config has none and keeps its hash, which names
+// files such as lazy_weight caches.
+//
+// Configs created from different specs (one from a shard_spec, one from an nd_shard_spec) can still compare equal,
+// when both carry both specs and the same layout, yet hash differently. That is accepted: it needs a tensor's config
+// compared against one created the other way, and hashing them equally would mean dropping the creation path, which
+// would change every existing hash.
+MemoryConfig without_derived_fields(const MemoryConfig& config) {
+    // An INTERLEAVED config can carry a shard spec that allocation ignores, as one loaded from an older tensor file
+    // does. Leave it out, so that rebuilding the config doesn't depend on the constructor accepting it.
+    MemoryConfig rebuilt = config.created_with_nd_shard_spec()
+                               ? MemoryConfig(config.buffer_type(), config.nd_shard_spec())
+                               : MemoryConfig(
+                                     config.memory_layout(),
+                                     config.buffer_type(),
+                                     config.is_sharded() ? config.shard_spec() : std::nullopt);
+    if (experimental::per_core_allocation::is_per_core_allocation(config)) {
+        experimental::per_core_allocation::set_per_core_allocation(rebuilt, true);
+    }
+    if (experimental::range_lockstep_allocation::is_range_lockstep_allocation(config)) {
+        experimental::range_lockstep_allocation::set_range_lockstep_allocation(rebuilt, true);
+    }
+    return rebuilt;
+}
+
+}  // namespace
 
 void tensor_mem_config_module_types(nb::module_& m_tensor) {
     export_enum<Layout>(m_tensor);
@@ -80,20 +116,20 @@ void tensor_mem_config_module_types(nb::module_& m_tensor) {
         .value("L1_SMALL", BufferType::L1_SMALL)
         .value("TRACE", BufferType::TRACE);
 
-    nb::enum_<TensorSpec::ShardShapeAlignment>(m_tensor, "ShardShapeAlignment")
+    nb::enum_<tt::tt_metal::TensorSpec::ShardShapeAlignment>(m_tensor, "ShardShapeAlignment")
         .value(
             "NONE",
-            TensorSpec::ShardShapeAlignment::NONE,
+            tt::tt_metal::TensorSpec::ShardShapeAlignment::NONE,
             "No shard shape alignment will be performed. If the shard shape is not following the alignment "
             "requirements, an exception will be thrown.")
         .value(
             "REQUIRED",
-            TensorSpec::ShardShapeAlignment::REQUIRED,
+            tt::tt_metal::TensorSpec::ShardShapeAlignment::REQUIRED,
             "Shard shape will be automatically aligned to the minimum required alignment. The Required alignment may "
             "cause higher memory usage and lower read/write performance for some use cases.")
         .value(
             "RECOMMENDED",
-            TensorSpec::ShardShapeAlignment::RECOMMENDED,
+            tt::tt_metal::TensorSpec::ShardShapeAlignment::RECOMMENDED,
             "Shard shape will be automatically aligned to the recommended alignment, trying to achieve optimal "
             "performance and memory usage.");
 
@@ -120,7 +156,7 @@ void tensor_mem_config_module_types(nb::module_& m_tensor) {
         Class defining tile dims
     )doc");
 
-    nb::class_<ttnn::TensorSpec>(m_tensor, "TensorSpec", R"doc(
+    nb::class_<tt::tt_metal::TensorSpec>(m_tensor, "TensorSpec", R"doc(
         Class defining the specification of Tensor
     )doc");
 
@@ -282,17 +318,33 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
             >>> ttnn.element_size(ttnn.float32)   # Returns 4
         )doc");
 
-    auto pyTensorSpec = static_cast<nb::class_<TensorSpec>>(m_tensor.attr("TensorSpec"));
+    auto pyTensorSpec = static_cast<nb::class_<tt::tt_metal::TensorSpec>>(m_tensor.attr("TensorSpec"));
     pyTensorSpec
         .def(
             "__init__",
-            [](TensorSpec* t,
+            [](tt::tt_metal::TensorSpec* t,
+               const ttnn::Shape& shape,
+               DataType dtype,
+               Layout layout,
+               const MemoryConfig& memory_config,
+               const std::optional<Tile>& tile) {
+                new (t) tt::tt_metal::TensorSpec(shape, TensorLayout(dtype, PageConfig(layout, tile), memory_config));
+            },
+            nb::arg("shape"),
+            nb::arg("dtype"),
+            nb::arg("layout"),
+            nb::arg("memory_config"),
+            nb::arg("tile") = nb::none(),
+            R"doc(Create a tensor specification preserving the complete memory configuration, including per-core placement.)doc")
+        .def(
+            "__init__",
+            [](tt::tt_metal::TensorSpec* t,
                const ttnn::Shape& shape,
                DataType dtype,
                Layout layout,
                BufferType buffer_type,
                const std::optional<Tile>& tile) {
-                new (t) TensorSpec(
+                new (t) tt::tt_metal::TensorSpec(
                     shape,
                     TensorLayout(
                         dtype, PageConfig(layout, tile), MemoryConfig(TensorMemoryLayout::INTERLEAVED, buffer_type)));
@@ -303,12 +355,12 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
             nb::arg("buffer_type") = BufferType::DRAM,
             nb::arg("tile") = nb::none(),
             R"doc(
-                Create TensorSpec class.
-                This constructor is used to create TensorSpec for tensors that are not sharded.
+                Create tt::tt_metal::TensorSpec class.
+                This constructor is used to create tt::tt_metal::TensorSpec for tensors that are not sharded.
             )doc")
         .def(
             "__init__",
-            [](TensorSpec* t,
+            [](tt::tt_metal::TensorSpec* t,
                const ttnn::Shape& shape,
                DataType dtype,
                Layout layout,
@@ -316,7 +368,7 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
                const std::optional<ShardSpec>& shard_spec,
                BufferType buffer_type,
                const std::optional<Tile>& tile) {
-                new (t) TensorSpec(
+                new (t) tt::tt_metal::TensorSpec(
                     shape,
                     TensorLayout(
                         dtype, PageConfig(layout, tile), MemoryConfig(memory_layout, buffer_type, shard_spec)));
@@ -329,19 +381,19 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
             nb::arg("buffer_type") = BufferType::DRAM,
             nb::arg("tile") = nb::none(),
             R"doc(
-                Create TensorSpec class.
-                This constructor is used to create TensorSpec for tensors that are sharded.
+                Create tt::tt_metal::TensorSpec class.
+                This constructor is used to create tt::tt_metal::TensorSpec for tensors that are sharded.
             )doc")
         .def(
             "__init__",
-            [](TensorSpec* t,
+            [](tt::tt_metal::TensorSpec* t,
                const ttnn::Shape& shape,
                DataType dtype,
                Layout layout,
                const NdShardSpec& nd_shard_spec,
                BufferType buffer_type,
                const std::optional<Tile>& tile) {
-                new (t) TensorSpec(
+                new (t) tt::tt_metal::TensorSpec(
                     shape, TensorLayout(dtype, PageConfig(layout, tile), MemoryConfig(buffer_type, nd_shard_spec)));
             },
             nb::arg("shape"),
@@ -351,13 +403,13 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
             nb::arg("buffer_type") = BufferType::DRAM,
             nb::arg("tile") = nb::none(),
             R"doc(
-                Create TensorSpec class.
-                This constructor is used to create TensorSpec for ND sharded tensors.
+                Create tt::tt_metal::TensorSpec class.
+                This constructor is used to create tt::tt_metal::TensorSpec for ND sharded tensors.
                 Currently, the support for ND sharding is experimental and may not work with all of the tensor operations.
             )doc")
         .def(
             "sharded_across_dims",
-            [](const TensorSpec& self,
+            [](const tt::tt_metal::TensorSpec& self,
                const std::vector<int32_t>& dims,
                CoreRangeSet grid,
                ShardOrientation orientation) {
@@ -367,103 +419,116 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
             nb::arg("grid"),
             nb::arg("orientation") = ShardOrientation::ROW_MAJOR,
             R"doc(
-                Shards TensorSpec across the specified dimensions.
+                Shards tt::tt_metal::TensorSpec across the specified dimensions.
                 This would result in the shard shape to be minimal (typically 1 or tile size) in the sharded dimensions.
                 Currently, the support for ND sharding is experimental and may not work with all of the tensor operations.
             )doc")
         .def(
             "sharded_across_dims_except",
-            [](const TensorSpec& self,
+            [](const tt::tt_metal::TensorSpec& self,
                const std::vector<int32_t>& dims,
                CoreRangeSet grid,
                ShardOrientation orientation) {
-                return self.sharded_across_dims_except(
-                    ttsl::Span<const int32_t>(dims), std::move(grid), orientation);
+                return self.sharded_across_dims_except(ttsl::Span<const int32_t>(dims), std::move(grid), orientation);
             },
             nb::arg("dims"),
             nb::arg("grid"),
             nb::arg("orientation") = ShardOrientation::ROW_MAJOR,
             R"doc(
-                Shards TensorSpec across all dimensions except for the specified ones.
+                Shards tt::tt_metal::TensorSpec across all dimensions except for the specified ones.
                 This would result in the shard shape to be minimal (typically 1 or tile size) in all dimensions except for the specified ones.
                 Currently, the support for ND sharding is experimental and may not work with all of the tensor operations.
             )doc")
         .def(
             "height_sharded",
-            &TensorSpec::height_sharded,
+            &tt::tt_metal::TensorSpec::height_sharded,
             nb::arg("grid"),
             nb::arg("orientation") = ShardOrientation::ROW_MAJOR,
             R"doc(
-                Performs 2D height sharding for TensorSpec.
+                Performs 2D height sharding for tt::tt_metal::TensorSpec.
                 This flattens the tensor into a 2D shape and splits it along the height to achieve as close to equal distribution as possible, while maintaining just 1 shard per core.
             )doc")
         .def(
             "width_sharded",
-            &TensorSpec::width_sharded,
+            &tt::tt_metal::TensorSpec::width_sharded,
             nb::arg("grid"),
             nb::arg("orientation") = ShardOrientation::ROW_MAJOR,
             R"doc(
-                Performs 2D width sharding for TensorSpec.
+                Performs 2D width sharding for tt::tt_metal::TensorSpec.
                 This flattens the tensor into a 2D shape and splits it along the width to achieve as close to equal distribution as possible, while maintaining just 1 shard per core.
             )doc")
         .def(
             "block_sharded",
-            &TensorSpec::block_sharded,
+            &tt::tt_metal::TensorSpec::block_sharded,
             nb::arg("grid"),
             nb::arg("orientation") = ShardOrientation::ROW_MAJOR,
             R"doc(
-                Performs 2D block sharding for TensorSpec.
+                Performs 2D block sharding for tt::tt_metal::TensorSpec.
                 This flattens the tensor into a 2D shape and splits it into 2D contiguous blocks, putting each block onto the corresponding core in the 2D grid.
             )doc")
         .def(
             "block_sharded",
-            [](const TensorSpec& self, const CoreRangeSet& grid, ShardOrientation orientation) {
+            [](const tt::tt_metal::TensorSpec& self, const CoreRangeSet& grid, ShardOrientation orientation) {
                 TT_FATAL(grid.ranges().size() == 1, "Block sharding requires a single CoreRange");
                 return self.block_sharded(grid.ranges()[0], orientation);
             },
             nb::arg("grid"),
             nb::arg("orientation") = ShardOrientation::ROW_MAJOR,
             R"doc(
-                Performs 2D block sharding for TensorSpec.
+                Performs 2D block sharding for tt::tt_metal::TensorSpec.
                 This flattens the tensor into a 2D shape and splits it into 2D contiguous blocks, putting each block onto the corresponding core in the 2D grid.
             )doc")
         .def(
             "sharded",
-            [](const TensorSpec& self,
+            [](const tt::tt_metal::TensorSpec& self,
                const Shape& shard_shape,
                const CoreRangeSet& grid,
-               TensorSpec::ShardShapeAlignment shard_alignment,
+               tt::tt_metal::TensorSpec::ShardShapeAlignment shard_alignment,
                ShardOrientation orientation,
                ShardDistributionStrategy shard_distribution_strategy) {
                 return self.sharded(shard_shape, grid, shard_alignment, orientation, shard_distribution_strategy);
             },
             nb::arg("shard_shape"),
             nb::arg("grid"),
-            nb::arg("shard_alignment") = TensorSpec::ShardShapeAlignment::RECOMMENDED,
+            nb::arg("shard_alignment") = tt::tt_metal::TensorSpec::ShardShapeAlignment::RECOMMENDED,
             nb::arg("orientation") = ShardOrientation::ROW_MAJOR,
             nb::arg("shard_distribution_strategy") = ShardDistributionStrategy::ROUND_ROBIN_1D,
             R"doc(
-                Performs arbitrary sharding for TensorSpec using the specified shard shape, grid, shard shape alignment, and other optional parameters.
+                Performs arbitrary sharding for tt::tt_metal::TensorSpec using the specified shard shape, grid, shard shape alignment, and other optional parameters.
                 Currently, the support for ND sharding is experimental and may not work with all of the tensor operations.
             )doc")
         .def(
             "sharded",
-            [](const TensorSpec& self,
+            [](const tt::tt_metal::TensorSpec& self,
                const NdShardSpec& nd_shard_spec,
-               TensorSpec::ShardShapeAlignment shard_alignment) {
+               tt::tt_metal::TensorSpec::ShardShapeAlignment shard_alignment) {
                 return self.sharded(nd_shard_spec, shard_alignment);
             },
             nb::arg("nd_shard_spec"),
-            nb::arg("shard_alignment") = TensorSpec::ShardShapeAlignment::RECOMMENDED,
+            nb::arg("shard_alignment") = tt::tt_metal::TensorSpec::ShardShapeAlignment::RECOMMENDED,
             R"doc(
-                Performs arbitrary sharding for TensorSpec using the specified shard spec and shard shape alignment.
+                Performs arbitrary sharding for tt::tt_metal::TensorSpec using the specified shard spec and shard shape alignment.
                 Currently, the support for ND sharding is experimental and may not work with all of the tensor operations.
             )doc")
-        .def_prop_ro("shape", &TensorSpec::logical_shape, "Logical shape of a tensor")
-        .def_prop_ro("layout", &TensorSpec::layout, "Layout of a tensor")
-        .def_prop_ro("dtype", &TensorSpec::data_type, "Dtype of a tensor")
-        .def_prop_ro("tile", &TensorSpec::tile, "Tile of a tensor")
-        .def_prop_ro("memory_config", &TensorSpec::memory_config, "Memory config of a tensor")
+        .def_prop_ro("shape", &tt::tt_metal::TensorSpec::logical_shape, "Logical shape of a tensor")
+        .def_prop_ro("layout", &tt::tt_metal::TensorSpec::layout, "Layout of a tensor")
+        .def_prop_ro("dtype", &tt::tt_metal::TensorSpec::data_type, "Dtype of a tensor")
+        .def_prop_ro("tile", &tt::tt_metal::TensorSpec::tile, "Tile of a tensor")
+        .def_prop_ro("memory_config", &tt::tt_metal::TensorSpec::memory_config, "Memory config of a tensor")
+        .def(
+            "compute_page_size_bytes",
+            &tt::tt_metal::TensorSpec::compute_page_size_bytes,
+            "Return the unaligned transfer page size.")
+        .def(
+            "compute_packed_buffer_size_bytes",
+            &tt::tt_metal::TensorSpec::compute_packed_buffer_size_bytes,
+            "Return the packed tensor size before device page alignment.")
+        .def(
+            "compute_consumed_memory_bytes_per_bank",
+            &tt::tt_metal::TensorSpec::compute_consumed_memory_bytes_per_bank,
+            nb::arg("page_alignment"),
+            nb::arg("num_banks"),
+            "Return the padded storage footprint per bank using the existing tensor layout calculation.")
         .def(nb::self == nb::self)
         .def(nb::self != nb::self);
 
@@ -512,7 +577,7 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
         .def(
             "__hash__",
             [](const MemoryConfig& memory_config) -> ttsl::hash::hash_t {
-                return ttsl::hash::detail::hash_object(memory_config);
+                return ttsl::hash::detail::hash_object(without_derived_fields(memory_config));
             })
         .def("is_sharded", &MemoryConfig::is_sharded, "Whether tensor data is sharded across multiple cores in L1")
         .def(
@@ -522,6 +587,23 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
             },
             nb::arg("enable"),
             "Enable or disable experimental per-core L1 allocation on this MemoryConfig.")
+        .def(
+            "experimental_is_per_core_allocation",
+            [](const MemoryConfig& self) {
+                // Read the placement policy without constructing a tensor.
+                return experimental::per_core_allocation::is_per_core_allocation(self);
+            },
+            "Return whether this MemoryConfig requests per-core SRAM allocation.")
+        .def(
+            "experimental_set_range_lockstep_allocation",
+            [](MemoryConfig& self, bool enable) {
+                experimental::range_lockstep_allocation::set_range_lockstep_allocation(self, enable);
+            },
+            nb::arg("enable"),
+            "Enable or disable experimental range lockstep L1 allocation on this MemoryConfig. The buffer still "
+            "takes one address, but the allocator only keeps it clear of per-core allocations on the cores the "
+            "buffer occupies, rather than every core. Only safe when nothing reaches the buffer on a core it was "
+            "not allocated on -- a multicast writes to every core in its rectangle, for instance.")
         .def_prop_ro(
             "interleaved",
             [](const MemoryConfig& memory_config) {
@@ -667,6 +749,7 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
             nb::arg("filename"),
             nb::arg("tensor"),
             nb::arg("mode") = DumpTensorMode::DISTRIBUTED_GATHER,
+            nb::call_guard<nb::gil_scoped_release>(),
             R"doc(
                 Dump tensor to file using FlatBuffer format with inline file storage.
             )doc")
@@ -675,8 +758,91 @@ void tensor_mem_config_module(nb::module_& m_tensor) {
             nb::overload_cast<const std::string&, MeshDevice*>(&load_tensor_flatbuffer),
             nb::arg("file_name"),
             nb::arg("device") = nullptr,
+            nb::call_guard<nb::gil_scoped_release>(),
             R"doc(
                 Load tensor to file using FlatBuffer format with inline file storage.
+            )doc")
+        .def(
+            "verify_shards_match_topology",
+            &ttnn::verify_shards_match_topology,
+            nb::arg("tensor"),
+            nb::arg("compare_replica_contents") = true,
+            nb::call_guard<nb::gil_scoped_release>(),
+            R"doc(
+                Check that a host tensor's topology label describes its shards: every populated shard is labelled,
+                every labelled coordinate holds a shard, and shards the label calls replicas of each other have the
+                same size and, unless compare_replica_contents is False, the same values (tile padding is not
+                compared). Raises RuntimeError naming
+                the coordinates and the label otherwise.
+            )doc")
+        .def(
+            "host_tensor_from_bytes",
+            // nb::ro: a read-only buffer (np.frombuffer over bytes, a memoryview of bytes) is accepted and borrowed;
+            // the tensor must then not be written through.
+            [](const nb::ndarray<nb::array_api, nb::ro>& buffer, const tt::tt_metal::TensorSpec& spec) -> Tensor {
+                using tt::tt_metal::HostBuffer;
+                // The buffer's memory becomes the host tensor's, so it must be CPU memory: a DLPack exporter of
+                // device memory (a CUDA tensor) would otherwise hand a device pointer to code that reads it on the
+                // host. Refused rather than copied, since this function never copies.
+                TT_FATAL(
+                    buffer.device_type() == nb::device::cpu::value,
+                    "host_tensor_from_bytes takes a buffer in CPU memory (got DLPack device type {})",
+                    buffer.device_type());
+                TT_FATAL(
+                    buffer.dtype() == nb::dtype<uint8_t>() && buffer.ndim() == 1 &&
+                        (buffer.size() == 0 || buffer.stride(0) == 1),
+                    "host_tensor_from_bytes takes a contiguous one-dimensional uint8 buffer (got ndim {}, itemsize {})",
+                    buffer.ndim(),
+                    buffer.itemsize());
+                const auto element_size = py_buffer::borrowable_element_size(spec.data_type());
+                TT_FATAL(
+                    element_size.has_value(),
+                    "host_tensor_from_bytes: unsupported data type {} (block-float and fp8 formats are sized by the "
+                    "device runtime)",
+                    spec.data_type());
+                // Sized from the spec's cached physical shape, not compute_packed_buffer_size_bytes(): that asks the
+                // Tile for its size, which initialises the device runtime, and a host-only constructor must not open
+                // devices. For the fixed-width types borrowable_element_size admits the two sizes are equal.
+                const auto& physical = spec.physical_shape();
+                const size_t elements = physical.height() * physical.width();
+                const size_t expected = elements * *element_size;
+                const size_t nbytes = buffer.size();
+                TT_FATAL(
+                    nbytes == expected,
+                    "host_tensor_from_bytes: the buffer holds {} bytes but a {} tensor of logical shape {} "
+                    "(physical shape {} x {}) needs {}",
+                    nbytes,
+                    spec.data_type(),
+                    spec.logical_shape(),
+                    physical.height(),
+                    physical.width(),
+                    expected);
+                // Borrowed, not copied: the HostBuffer pins the Python object and reads its memory in place.
+                HostBuffer host_buffer = py_buffer::borrow_py_buffer(buffer, spec.data_type(), elements);
+                return Tensor(std::move(host_buffer), spec);
+            },
+            nb::arg("buffer"),
+            nb::arg("tensor_spec"),
+            R"doc(
+                Wrap a Python byte buffer as a host tensor without copying or converting it.
+
+                ``buffer`` is a contiguous one-dimensional uint8 array (a numpy array, a memoryview over bytes, or
+                any DLPack exporter of CPU memory) holding exactly the bytes of ``tensor_spec``: its storage dtype,
+                in its layout, at its physical shape (tile padding included for TILE layouts), i.e.
+                ``physical_shape().height() * physical_shape().width()`` elements, starting at an address aligned to
+                the dtype's element size. Fixed-width dtypes only: block-float
+                and fp8 specs are refused, because sizing them needs the device runtime, which this function never
+                touches. The tensor
+                keeps the Python object alive and reads its memory in place, so the bytes must not change while the
+                tensor is in use. A read-only buffer (``np.frombuffer`` over ``bytes``, a ``memoryview`` of
+                ``bytes``) is accepted and borrowed just the same; the tensor must then not be written through. This
+                is the zero-copy way to build a bfloat16 host tensor from raw bytes, which the ndarray constructor
+                cannot do: numpy has no bfloat16 and the constructor converts values.
+
+                .. code-block:: python
+
+                    spec = ttnn.TensorSpec(ttnn.Shape([1, 1, 64, 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG)
+                    tensor = ttnn.host_tensor_from_bytes(np.frombuffer(raw_bf16_bytes, dtype=np.uint8), spec)
             )doc");
 
     nb::class_<OverlappedTensorView>(m_tensor, "OverlappedTensor", R"doc(

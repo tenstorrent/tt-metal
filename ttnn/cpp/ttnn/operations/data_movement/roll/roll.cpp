@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "roll.hpp"
+
+#include <algorithm>
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
@@ -13,12 +15,15 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <enchantum/enchantum.hpp>
+
 namespace ttnn {
 
 ttnn::Tensor roll(
     const ttnn::Tensor& input_tensor,
-    const ttnn::SmallVector<int>& shifts,
-    const ttnn::SmallVector<int>& input_dims,
+    const ttsl::SmallVector<int>& shifts,
+    const ttsl::SmallVector<int>& input_dims,
     const std::optional<MemoryConfig>& memory_config) {
     ttnn::Tensor result = input_tensor;
     auto size = result.logical_shape();
@@ -39,6 +44,11 @@ ttnn::Tensor roll(
             num_dims - 1);
     }
 
+    if (input_tensor.logical_volume() == 0) {
+        return memory_config.has_value() ? ttnn::to_memory_config(input_tensor, *memory_config, std::nullopt)
+                                         : input_tensor;
+    }
+
     std::vector<int> adjusted_shifts(shifts.begin(), shifts.end());
 
     for (size_t i = 0; i < adjusted_shifts.size(); ++i) {
@@ -49,7 +59,30 @@ ttnn::Tensor roll(
         adjusted_shifts[i] = ((shift % shift_size) + shift_size) % shift_size;
     }
 
-    const ttnn::SmallVector<int> stride_vector(num_dims, 1);
+    // A block-float (BFLOAT8_B or BFLOAT4_B) roll keeps its dtype and values only when it moves whole tiles in the
+    // last two dims. A dim whose shift is a multiple of its size moves nothing, so it needs no check.
+    if (is_block_float(input_tensor.dtype())) {
+        for (size_t i = 0; i < shifts.size(); ++i) {
+            const int dim = input_dims[i] < 0 ? input_dims[i] + num_dims : input_dims[i];
+            if (dim < num_dims - 2 || adjusted_shifts[i] == 0) {
+                continue;
+            }
+            const int tile_dim = static_cast<int>(
+                dim == num_dims - 1 ? tt::constants::TILE_WIDTH : tt::constants::TILE_HEIGHT);
+            const int dim_size = static_cast<int>(size[dim]);
+            TT_FATAL(
+                dim_size % tile_dim == 0 && adjusted_shifts[i] % tile_dim == 0,
+                "Roll of a {} tensor needs each rolled dimension among the last two to have a size and a shift "
+                "that are multiples of {}; got size {} and shift {} for dimension {}",
+                enchantum::to_string(input_tensor.dtype()),
+                tile_dim,
+                dim_size,
+                shifts[i],
+                input_dims[i]);
+        }
+    }
+
+    const ttsl::SmallVector<int> stride_vector(num_dims, 1);
 
     // Sharded inputs use the native sharded roll device op, applied one dim at a time. A
     // tilized roll is native only when shifts on the last two dims are tile-aligned (a
@@ -59,6 +92,16 @@ ttnn::Tensor roll(
     // Preserve input layout by default; caller may override with an explicit memory_config.
     const auto& native_mem_config = input_tensor.memory_config();
     const auto output_mem_config = memory_config.value_or(native_mem_config);
+
+    // A zero shift never reaches the device op below, so padding only matters for non-zero shifts.
+    const bool has_shift = std::any_of(adjusted_shifts.begin(), adjusted_shifts.end(), [](int s) { return s != 0; });
+    if (is_sharded && has_shift &&
+        (!input_tensor.shard_spec().has_value() || ttnn::prim::sharded_roll_input_has_padding(input_tensor))) {
+        // The native roll needs a 2D shard spec, which an ND shard spec does not always flatten to, and
+        // would move padding into real data, so roll the logical shape in DRAM.
+        const ttnn::Tensor interleaved = ttnn::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG, std::nullopt);
+        return ttnn::to_memory_config(roll(interleaved, shifts, input_dims), output_mem_config, std::nullopt);
+    }
 
     if (is_sharded) {
         bool native_ok = true;
@@ -70,6 +113,22 @@ ttnn::Tensor roll(
                     dim += num_dims;
                 }
                 if ((dim == num_dims - 1 || dim == num_dims - 2) && (adjusted_shifts[i] % tile_dim) != 0) {
+                    native_ok = false;
+                    break;
+                }
+            }
+        } else {
+            // DRAM RM reader stages sources in `src_base[2]`; higher-dim rolls whose shard band
+            // straddles an outer-dim period can need 3+ sources → route via interleaved.
+            for (size_t i = 0; i < adjusted_shifts.size(); ++i) {
+                int dim = input_dims[i];
+                if (dim < 0) {
+                    dim += num_dims;
+                }
+                if (ttnn::prim::dram_rm_roll_needs_extra_source_shards(
+                        input_tensor,
+                        static_cast<uint32_t>(adjusted_shifts[i]),
+                        static_cast<int32_t>(dim))) {
                     native_ok = false;
                     break;
                 }
@@ -97,15 +156,23 @@ ttnn::Tensor roll(
             return result;
         }
 
-        // Sub-tile rotation must move elements inside tiles: untilize, roll, tilize, all
-        // staying sharded in L1.
-        ttnn::Tensor rm = ttnn::untilize(input_tensor, native_mem_config);
-        ttnn::Tensor rolled = roll(rm, shifts, input_dims);
-        ttnn::Tensor retiled = ttnn::tilize(rolled, native_mem_config, input_tensor.dtype());
-        if (output_mem_config != native_mem_config) {
-            return ttnn::to_memory_config(retiled, output_mem_config, std::nullopt);
+        ttnn::Tensor rolled;
+        if (is_tile) {
+            // Sub-tile rotation must move elements inside tiles: untilize, roll, tilize, all
+            // staying sharded in L1.
+            ttnn::Tensor rm = ttnn::untilize(input_tensor, native_mem_config);
+            ttnn::Tensor rolled_rm = roll(rm, shifts, input_dims);
+            rolled = ttnn::tilize(rolled_rm, native_mem_config, input_tensor.dtype());
+        } else {
+            // RM sharded fallback: interleaved DRAM round-trip. Recurses into the interleaved
+            // slice+concat branch below, then reshards back to the caller's requested config.
+            ttnn::Tensor interleaved = ttnn::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG, std::nullopt);
+            rolled = roll(interleaved, shifts, input_dims);
         }
-        return retiled;
+        if (output_mem_config != rolled.memory_config()) {
+            return ttnn::to_memory_config(rolled, output_mem_config, std::nullopt);
+        }
+        return rolled;
     }
 
     for (size_t i = 0; i < adjusted_shifts.size(); ++i) {
@@ -121,8 +188,8 @@ ttnn::Tensor roll(
             continue;
         }
 
-        ttnn::SmallVector<int> start_left(num_dims, 0), end_left;
-        ttnn::SmallVector<int> start_right(num_dims, 0), end_right;
+        ttsl::SmallVector<int> start_left(num_dims, 0), end_left;
+        ttsl::SmallVector<int> start_right(num_dims, 0), end_right;
 
         for (int j = 0; j < num_dims; ++j) {
             end_left.push_back(size[j]);
@@ -147,13 +214,18 @@ ttnn::Tensor roll(
 }
 
 ttnn::Tensor roll(const ttnn::Tensor& input_tensor, const int shift, const std::optional<MemoryConfig>& memory_config) {
+    // Rolling the flattened tensor moves values across tile rows, which a block-float tensor can't keep.
+    TT_FATAL(
+        !is_block_float(input_tensor.dtype()),
+        "Roll of a {0} tensor needs dim; roll without dim does not support {0}",
+        enchantum::to_string(input_tensor.dtype()));
     // The flatten reshape to [1, total_elements] does not preserve sharding.
     TT_FATAL(
         !input_tensor.is_sharded(),
         "ttnn::roll without dims does not support sharded inputs. Convert to interleaved first.");
 
-    ttnn::SmallVector<int> shifts = {shift};
-    ttnn::SmallVector<int> dims = {1};  // Rolling will happen on dimension 1 after flattening
+    ttsl::SmallVector<int> shifts = {shift};
+    ttsl::SmallVector<int> dims = {1};  // Rolling will happen on dimension 1 after flattening
 
     auto original_shape = input_tensor.logical_shape();
 
@@ -178,8 +250,8 @@ ttnn::Tensor roll(
     const int shift,
     const int dim,
     const std::optional<MemoryConfig>& memory_config) {
-    ttnn::SmallVector<int> shifts = {shift};
-    ttnn::SmallVector<int> dims = {dim};
+    ttsl::SmallVector<int> shifts = {shift};
+    ttsl::SmallVector<int> dims = {dim};
 
     return roll(input_tensor, shifts, dims, memory_config);
 }

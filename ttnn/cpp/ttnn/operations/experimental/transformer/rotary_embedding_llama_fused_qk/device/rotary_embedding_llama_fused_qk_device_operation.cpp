@@ -5,7 +5,7 @@
 #include "ttnn/operations/experimental/transformer/rotary_embedding_llama_fused_qk/device/rotary_embedding_llama_fused_qk_device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/device_operation.hpp"
 
 using namespace tt::tt_metal;
@@ -24,7 +24,7 @@ void RotaryEmbeddingLlamaFusedQKDeviceOperation::validate_on_program_cache_miss(
 
     auto validate_tensor = [ref_device](const Tensor& tensor, const std::string& name) {
         TT_FATAL(tensor.storage_type() == StorageType::DEVICE, "{} tensor must be on device!", name);
-        TT_FATAL(tensor.buffer() != nullptr, "{} tensor must be allocated in buffers on device!", name);
+        TT_FATAL(tensor.is_allocated(), "{} tensor must be allocated in buffers on device!", name);
         TT_FATAL(tensor.device() == ref_device, "{} tensor must be on same device!", name);
         TT_FATAL(
             tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED,
@@ -120,10 +120,10 @@ RotaryEmbeddingLlamaFusedQkResultSpec RotaryEmbeddingLlamaFusedQKDeviceOperation
     const auto& q_shape = q_input_tensor.logical_shape();
     const auto& k_shape = k_input_tensor.logical_shape();
     return {
-        TensorSpec(
+        tt::tt_metal::TensorSpec(
             q_shape,
             TensorLayout(q_input_tensor.dtype(), PageConfig(q_input_tensor.layout()), args.q_output_mem_config)),
-        TensorSpec(
+        tt::tt_metal::TensorSpec(
             k_shape,
             TensorLayout(k_input_tensor.dtype(), PageConfig(k_input_tensor.layout()), args.k_output_mem_config))};
 }

@@ -5,14 +5,15 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/kernel/dataflow/moreh_common.hpp"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
-template <typename T>
+template <typename T, dfb::AccessPattern Pap, dfb::AccessPattern Cap>
 void write_mean_rstd(
     const Noc& noc,
-    uint32_t cb_id,
+    DFBBindingToken<Pap, Cap> dfb_token,
     uint32_t tile_offset,
     uint32_t num_inner,
     uint32_t normalized_dims,
@@ -25,13 +26,13 @@ void write_mean_rstd(
     using namespace tt::constants;
     constexpr uint32_t onetile = 1;
 
-    CircularBuffer cb(cb_id);
-    const uint32_t cb_tile_bytes = get_tile_size(cb_id);
+    DataflowBuffer dfb(dfb_token);
+    const uint32_t cb_tile_bytes = dfb.get_tile_size();
     const auto cb_dtype_bytes = cb_tile_bytes / (TILE_HEIGHT * TILE_WIDTH);
 
-    cb.wait_front(onetile);
+    dfb.wait_front(onetile);
 
-    uint32_t output_l1_write_addr = cb.get_read_ptr();
+    uint32_t output_l1_write_addr = dfb.get_read_ptr();
     CoreLocalMem<volatile uint16_t> l1_ptr(output_l1_write_addr);
 
     uint32_t output_tile_offset = tile_offset / num_inner;
@@ -55,7 +56,7 @@ void write_mean_rstd(
             auto src_idx = get_tilized_idx(0, src_h * FACE_WIDTH);
 
             noc.async_write(
-                cb,
+                dfb,
                 addrg,
                 cb_dtype_bytes * FACE_HEIGHT,
                 {.offset_bytes = src_idx * cb_dtype_bytes},
@@ -82,7 +83,7 @@ void write_mean_rstd(
         }
 
         noc.async_write(
-            cb,
+            dfb,
             addrg,
             cb_dtype_bytes,
             {.offset_bytes = tilized_idx * cb_dtype_bytes},
@@ -90,41 +91,35 @@ void write_mean_rstd(
         noc.async_write_barrier();
     }
 
-    cb.pop_front(onetile);
+    dfb.pop_front(onetile);
 }
 
 void kernel_main() {
     using namespace tt::constants;
-    const auto output_addr = get_arg_val<uint32_t>(0);
-    const auto mean_addr = get_arg_val<uint32_t>(1);
-    const auto rstd_addr = get_arg_val<uint32_t>(2);
-    const auto num_rows_per_core = get_arg_val<uint32_t>(3);
-    const auto num_inner = get_arg_val<uint32_t>(4);
-    const auto tile_offset = get_arg_val<uint32_t>(5);
-    const auto mean_rstd_height = get_arg_val<uint32_t>(6);
-    const auto mean_rstd_width = get_arg_val<uint32_t>(7);
-    const auto normalized_dims = get_arg_val<uint32_t>(8);
+    const auto num_rows_per_core = get_arg(args::num_rows_per_core);
+    const auto num_inner = get_arg(args::num_inner);
+    const auto tile_offset = get_arg(args::tile_offset);
+    const auto mean_rstd_height = get_arg(args::mean_rstd_height);
+    const auto mean_rstd_width = get_arg(args::mean_rstd_width);
+    const auto normalized_dims = get_arg(args::normalized_dims);
 
-    constexpr bool mean_has_value = get_compile_time_arg_val(0) == 1;
-    constexpr bool rstd_has_value = get_compile_time_arg_val(1) == 1;
-    constexpr uint32_t block_size = get_compile_time_arg_val(2);
-    constexpr auto output_args = TensorAccessorArgs<3>();
-    constexpr auto mean_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
-    constexpr auto rstd_args = TensorAccessorArgs<mean_args.next_compile_time_args_offset()>();
+    constexpr uint32_t block_size = get_arg(args::block_size);
 
-    constexpr uint32_t cb_id_output = tt::CBIndex::c_16;
-    constexpr uint32_t cb_id_mean = tt::CBIndex::c_17;
-    constexpr uint32_t cb_id_rstd = tt::CBIndex::c_18;
+    DataflowBuffer dfb_output(dfb::out);
 
     // output
-    const uint32_t output_tile_bytes = get_tile_size(cb_id_output);
-    const auto output_addrg = TensorAccessor(output_args, output_addr);
+    const uint32_t output_tile_bytes = dfb_output.get_tile_size();
+    const auto output_addrg = TensorAccessor(tensor::output);
 
+#ifdef MEAN_HAS_VALUE
     // mean
-    const auto mean_addrg = TensorAccessor(mean_args, mean_addr);
+    const auto mean_addrg = TensorAccessor(tensor::mean);
+#endif
 
+#ifdef RSTD_HAS_VALUE
     // rstd
-    const auto rstd_addrg = TensorAccessor(rstd_args, rstd_addr);
+    const auto rstd_addrg = TensorAccessor(tensor::rstd);
+#endif
 
     uint32_t offs = 0;
     constexpr uint32_t onetile = 1;
@@ -133,52 +128,51 @@ void kernel_main() {
     uint32_t Ht = (mean_rstd_height + TILE_HEIGHT - 1) / TILE_HEIGHT;
 
     Noc noc;
-    CircularBuffer cb_output(cb_id_output);
 
     for (uint32_t outer_idx = 0; outer_idx < num_rows_per_core; outer_idx++) {
-        if (mean_has_value) {
-            write_mean_rstd(
-                noc,
-                cb_id_mean,
-                tile_offset,
-                num_inner,
-                normalized_dims,
-                outer_idx,
-                mean_rstd_height,
-                mean_rstd_width,
-                Ht,
-                Wt,
-                mean_addrg);
-        }
+#ifdef MEAN_HAS_VALUE
+        write_mean_rstd(
+            noc,
+            dfb::mean,
+            tile_offset,
+            num_inner,
+            normalized_dims,
+            outer_idx,
+            mean_rstd_height,
+            mean_rstd_width,
+            Ht,
+            Wt,
+            mean_addrg);
+#endif
 
-        if (rstd_has_value) {
-            write_mean_rstd(
-                noc,
-                cb_id_rstd,
-                tile_offset,
-                num_inner,
-                normalized_dims,
-                outer_idx,
-                mean_rstd_height,
-                mean_rstd_width,
-                Ht,
-                Wt,
-                rstd_addrg);
-        }
+#ifdef RSTD_HAS_VALUE
+        write_mean_rstd(
+            noc,
+            dfb::rstd,
+            tile_offset,
+            num_inner,
+            normalized_dims,
+            outer_idx,
+            mean_rstd_height,
+            mean_rstd_width,
+            Ht,
+            Wt,
+            rstd_addrg);
+#endif
 
         // output
         for (uint32_t inner_idx = 0; inner_idx < num_inner; inner_idx += block_size) {
-            cb_output.wait_front(block_size);
+            dfb_output.wait_front(block_size);
             for (uint32_t r = 0; r < block_size; r++) {
                 noc.async_write(
-                    cb_output,
+                    dfb_output,
                     output_addrg,
                     output_tile_bytes,
                     {.offset_bytes = r * output_tile_bytes},
                     {.page_id = offs + inner_idx + r + tile_offset});
             }
             noc.async_write_barrier();
-            cb_output.pop_front(block_size);
+            dfb_output.pop_front(block_size);
         }  // num_inner loop
 
         offs += num_inner;

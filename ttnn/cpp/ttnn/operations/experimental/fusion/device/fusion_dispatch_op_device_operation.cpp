@@ -7,9 +7,10 @@
 
 #include <tt_stl/reflection.hpp>
 
-// Reuse the hash function from generic_op
+// Reuse the hash functions from generic_op
 namespace ttnn::operations::generic {
 ttsl::hash::hash_t compute_program_descriptor_hash(const tt::tt_metal::ProgramDescriptor& program_descriptor);
+ttsl::hash::hash_t compute_io_tensors_hash(const std::vector<Tensor>& io_tensors);
 }
 
 namespace ttnn::operations::experimental::fusion {
@@ -33,7 +34,7 @@ fusion_dispatch_tensor_return_value_t FusionDispatchOpDeviceOperation::create_ou
 }
 
 ttsl::hash::hash_t FusionDispatchOpDeviceOperation::compute_program_hash(
-    const operation_attributes_t& operation_attributes, const tensor_args_t&) {
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     // Must differ from GenericOpDeviceOperation::compute_program_hash — same descriptor would
     // otherwise hit the wrong cached_mesh_workload_t layout (segfault in override).
     size_t hash = ttsl::hash::type_hash<FusionDispatchOpDeviceOperation>;
@@ -41,6 +42,7 @@ ttsl::hash::hash_t FusionDispatchOpDeviceOperation::compute_program_hash(
         ttsl::hash::hash_combine(hash, mesh_coord_range);
         ttsl::hash::hash_combine(hash, ttnn::operations::generic::compute_program_descriptor_hash(program_descriptor));
     }
+    ttsl::hash::hash_combine(hash, ttnn::operations::generic::compute_io_tensors_hash(tensor_args.io_tensors));
     return hash;
 }
 
@@ -56,7 +58,19 @@ ProgramDescriptor FusionDispatchOpDeviceOperation::create_descriptor(
     // Python entry points in fusion_dispatch_op_nanobind.cpp).
     const auto& mesh_programs = operation_attributes.mesh_programs;
     TT_FATAL(!mesh_programs.empty(), "fusion_dispatch_op: mesh_programs must not be empty");
-    return mesh_programs.front().second;
+    ProgramDescriptor desc = mesh_programs.front().second;
+
+    // Sub-op descriptors stitched into the fused program may carry framework BufferBindings (declared
+    // via emplace_runtime_args({buffer, ...}) in the source ops). The fusion renumbers runtime args
+    // when stitching and patches every IO address itself via its own address_slots mechanism (see
+    // compute_address_slots / apply_*), so those inherited bindings are both redundant and carry a
+    // now-stale arg_idx. Left in place, resolve_bindings would validate a binding against the wrong
+    // slot and TT_FATAL. Drop them; address_slots remains the sole (correct) addressing mechanism.
+    for (auto& kd : desc.kernels) {
+        kd.buffer_bindings.clear();
+        kd.common_buffer_bindings.clear();
+    }
+    return desc;
 }
 
 }  // namespace ttnn::operations::experimental::fusion

@@ -11,15 +11,17 @@ indices) and the dispatch module (TtDispatchModule) which physically moves token
 This is a TTNN wrapper around two device operations executed in sequence:
 
   1. masked_bincount — Builds a per-expert histogram counting how many tokens each expert
-     receives from the local chip. Uses a height-sharded parallel algorithm where BRISC and
-     NCRISC cooperatively count on each core, followed by a binary-tree reduction across
-     cores. The expert_dispatch_table acts as a mask: experts with mask[e] < 0 are not
-     present on this device and are skipped.
+     receives from the local chip. It consumes the gate's expert-index output directly (TILE,
+     interleaved) and untiles in-kernel; internally it assigns each of a fixed 8x8 core grid
+     (64 cores) a contiguous range of token rows, where BRISC and NCRISC cooperatively count,
+     followed by a binary-tree reduction across cores. The expert_dispatch_table acts as a
+     mask: experts with mask[e] < 0 are not present on this device and are skipped.
 
      Input:  ttnn_top_k_experts_indices
-               Shape per device: (seq_len_per_chip, num_experts_per_tok), uint16, height-sharded
-               across an 8x8 core grid (64 cores). Padded to min width of 8 if
-               num_experts_per_tok < 8 (L1 alignment = 16 bytes / 2 bytes per uint16).
+               Shape per device: (seq_len_per_chip, num_experts_per_tok), uint16, TILE,
+               interleaved (the gate emits L1-interleaved). seq_len_per_chip must be a multiple
+               of 64. The op reads only columns [0, num_experts_per_tok); the TILE width padding
+               (up to 32) is ignored, so no explicit width padding is needed.
              experts_in_dispatch_group
                Shape per device: (num_routed_experts,), int32, interleaved DRAM
                Mask where values >= 0 indicate experts present on this device, -1 means absent.
@@ -28,7 +30,7 @@ This is a TTNN wrapper around two device operations executed in sequence:
                Token count per expert for this chip.
 
   2. offset_cumsum — First reshapes each device's histogram to (1, num_routed_experts) and
-     all-gathers along cluster_axis=0 (SP axis) to produce a gathered tensor of shape
+     all-gathers along the SP axis (sp_axis) to produce a gathered tensor of shape
      (dispatch_group_size, num_routed_experts) on every device. Then runs a device kernel
      that computes, for each source device, the starting token index in the destination
      device's local dispatch buffer where that source device must write its own tokens for
@@ -93,14 +95,43 @@ This is a TTNN wrapper around two device operations executed in sequence:
                all source devices in a dispatch group). Useful when callers need the
                destination-side expert region layout without the per-source-device local
                offset mixed in.
+             all_global_dispatch_offsets
+               Shape per device: (dispatch_group_size, num_routed_experts), uint32,
+               interleaved DRAM, replicated along the dispatch axis. Row k is device k's
+               global_dispatch_offsets, so any device in the group can read the length of any
+               run (the span of expert e's buffer that one source device writes).
+               Rows are absolute buffer positions and include expert_region_offsets. With
+               D = dispatch_group_size:
+                   count(k, e) = row[k+1][e] - row[k][e]                     for k < D-1
+                   count(D-1, e) = total_counts_per_expert[e]
+                                   + expert_region_offsets[e] - row[D-1][e]
+               Closing the last row with total_counts_per_expert alone is wrong wherever
+               expert_region_offsets[e] is nonzero.
 """
+
+from typing import NamedTuple
 
 import torch
 from loguru import logger
-from tracy import signpost
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.demos.deepseek_v3_d_p.tt.moe.debug_logging import DEBUG_LOGGING_ENABLED
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
+
+
+class MoERoutingOutputs(NamedTuple):
+    """Outputs of TtMoERoutingSetup.forward().
+
+    A NamedTuple so consumers can name a field: the five outputs share a dtype, so a mis-ordered
+    positional unpack would otherwise go unnoticed.
+    """
+
+    global_dispatch_offsets: ttnn.Tensor
+    total_counts_per_expert: ttnn.Tensor
+    expert_region_offsets: ttnn.Tensor
+    expert_histograms: ttnn.Tensor
+    all_global_dispatch_offsets: ttnn.Tensor
 
 
 class TtMoERoutingSetup(LightweightModule):
@@ -121,6 +152,7 @@ class TtMoERoutingSetup(LightweightModule):
         num_links: int = 1,
         experts_per_chip: int = 32,
         use_l1_small_for_semaphores: bool = False,
+        sp_axis: int = 0,
     ):
         """
         Initialize routing setup with the expert-to-chip mapping.
@@ -136,13 +168,16 @@ class TtMoERoutingSetup(LightweightModule):
                 always -1. masked_bincount only reads indices < num_routed_experts, so the extra
                 column is ignored here (it exists so the dispatch reader maps padded sentinel tokens
                 to -1).
-                Sharded across mesh with dims=(None, 0): replicated across rows (dispatch axis),
-                sharded on dim 0 across columns (dispatch groups).
+                Replicated across the dispatch (SP) axis and sharded on dim 0 across the other axis
+                (dispatch groups); see TtDispatchModule.shard_expert_dispatch_table.
                 Per-device shape after sharding: (1, num_routed_experts) (or +1 with the sentinel column)
             num_links: Number of fabric links to use for cross-chip communication in offset_cumsum
             experts_per_chip: Number of experts per chip (for expert region offset grouping in offset_cumsum)
+            sp_axis: Mesh axis the dispatch groups run along (the axis offset_cumsum gathers over).
         """
+        assert sp_axis in (0, 1), f"sp_axis must be 0 or 1, got {sp_axis}"
         self.mesh_device = mesh_device
+        self.sp_axis = sp_axis
         self.num_links = num_links
         self.experts_per_chip = experts_per_chip
         self.use_l1_small_for_semaphores = use_l1_small_for_semaphores
@@ -152,14 +187,15 @@ class TtMoERoutingSetup(LightweightModule):
             device=mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(None, 0)),
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                mesh_device, mesh_shape=mesh_device.shape, dims=mesh_shard_dims(0, 1 - sp_axis)
+            ),
         )
 
     def forward(
         self,
         ttnn_top_k_experts_indices: ttnn.Tensor | torch.Tensor,
         num_routed_experts: int,
-        seq_len_per_chip: int,
         num_experts_per_tok: int,
     ):
         """
@@ -168,11 +204,10 @@ class TtMoERoutingSetup(LightweightModule):
         Args:
             ttnn_top_k_experts_indices: Top-k expert indices from the gate.
                 Shape per device: (seq_len_per_chip, num_experts_per_tok), uint16
-                Can be a torch.Tensor (will be converted and sharded automatically) or
-                a pre-sharded ttnn.Tensor.
+                Passed to masked_bincount as-is: a UINT16, TILE, interleaved ttnn.Tensor (the gate's
+                direct output; no untilize/reshard). A torch.Tensor is also accepted and converted to
+                the same TILE, interleaved layout.
             num_routed_experts: Total number of routed experts across all chips (e.g. 64 or 256)
-            seq_len_per_chip: Number of tokens per chip. Must be divisible by 64 (the 8x8 core grid
-                used for height sharding in masked_bincount).
             num_experts_per_tok: Number of experts each token is routed to (e.g. 2 for top-2 routing)
 
         Returns:
@@ -190,92 +225,52 @@ class TtMoERoutingSetup(LightweightModule):
                 Shape per device: (1, num_routed_experts), uint32
             expert_histograms: Per-device token count per expert (before cross-chip aggregation).
                 Shape per device: (num_routed_experts,), uint32
+            all_global_dispatch_offsets: global_dispatch_offsets for every source device.
+                Shape per device: (dispatch_group_size, num_routed_experts), uint32, replicated
+                along the dispatch axis. Row k is what device k receives in
+                global_dispatch_offsets, so any chip in the group can size any source device's run.
+                See the module docstring for how to close the last row.
         """
-        signpost(header="MoERoutingSetup")
 
         if isinstance(ttnn_top_k_experts_indices, torch.Tensor):
+            # Standalone/test path: build the same UINT16, TILE, L1 interleaved tensor the gate emits.
             mesh_mapper = ttnn.ShardTensor2dMesh(
                 self.mesh_device,
                 mesh_shape=self.mesh_device.shape,
-                dims=(0, None),  # shard cols; replicate rows
+                dims=mesh_shard_dims(0, self.sp_axis),
             )
             ttnn_top_k_experts_indices = ttnn.from_torch(
                 ttnn_top_k_experts_indices,
                 device=self.mesh_device,
                 dtype=ttnn.uint16,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                layout=ttnn.TILE_LAYOUT,
                 mesh_mapper=mesh_mapper,
             )
-        else:
-            ttnn_top_k_experts_indices = ttnn.to_layout(ttnn_top_k_experts_indices, ttnn.ROW_MAJOR_LAYOUT)
 
-        L1_ALIGNMENT_BYTES = 16
-        UINT16_BYTES = 2
-        assert ttnn_top_k_experts_indices.dtype == ttnn.uint16, "Expected uint16 dtype for expert indices"
-
-        min_shard_width = L1_ALIGNMENT_BYTES // UINT16_BYTES  # 8
-
-        shard_width = num_experts_per_tok
-        if num_experts_per_tok < min_shard_width:
-            shard_width = min_shard_width
-            ttnn_top_k_experts_indices = ttnn.pad(
-                ttnn_top_k_experts_indices,
-                padding=((0, 0), (0, shard_width - num_experts_per_tok)),
-                value=(num_routed_experts + 1),
-            )
-
-        bincount_core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 7))})
-        num_cores = bincount_core_grid.num_cores()
-        assert (
-            seq_len_per_chip % num_cores == 0
-        ), f"seq_len_per_chip ({seq_len_per_chip}) must be divisible by num_cores ({num_cores}) for sharding to work correctly"
-
-        self.expert_index_sharded_mem_config = ttnn.create_sharded_memory_config(
-            shape=(seq_len_per_chip // num_cores, shard_width),
-            core_grid=bincount_core_grid,
-            strategy=ttnn.ShardStrategy.HEIGHT,
-            use_height_and_width_as_shard_shape=True,
-        )
-
-        ttnn_top_k_experts_indices = ttnn.to_memory_config(
-            ttnn_top_k_experts_indices, self.expert_index_sharded_mem_config
-        )
+        # The device gate (DEVICE_FP32 / HASH_DEVICE) emits TILE indices, so this is a no-op
+        # on the perf-critical path. The host-fallback gates (HOST_ALL / HASH_HOST) emit ROW_MAJOR
+        # indices; the tilize only ever runs on the (non-perf) host path.
+        if ttnn_top_k_experts_indices.layout != ttnn.TILE_LAYOUT:
+            ttnn_top_k_experts_indices = ttnn.to_layout(ttnn_top_k_experts_indices, ttnn.TILE_LAYOUT)
 
         if len(ttnn_top_k_experts_indices.shape) == 3:
             ttnn_top_k_experts_indices = ttnn.squeeze(ttnn_top_k_experts_indices, 0)
-        logger.debug(f"{ttnn_top_k_experts_indices.shape=}")
-
-        # Constraint imposed by masked_bincount
-        if len(self.experts_in_dispatch_group.shape) != 1:
-            assert (
-                self.experts_in_dispatch_group.shape[0] == 1
-            ), "Expected first dimension to be 1 after sharding expert dispatch table"
-        logger.debug(f"{self.experts_in_dispatch_group.shape=}")
+        if DEBUG_LOGGING_ENABLED:
+            logger.debug(f"{ttnn_top_k_experts_indices.shape=}")
 
         expert_histograms = ttnn.experimental.deepseek_prefill.masked_bincount(
             ttnn_top_k_experts_indices, self.experts_in_dispatch_group, num_routed_experts, num_experts_per_tok
         )
 
-        # offset_cumsum outputs are tiny UINT32 vectors placed in DRAM
-        # (downstream ops — ttnn::extract / ttnn::insert in the routed-expert
-        # moe composite, plus ttnn::combine — read them device-side, no perf
-        # impact). DRAM placement was originally needed to keep L1 clear of
-        # the unified routed-expert FFN's static CB region on the
-        # 256-expert / 32-per-chip configuration; the FFN no longer reads
-        # region_offsets directly, but DRAM placement is kept defensively.
-        #
-        # Contract: expert_region_offsets entries are TOKEN rows, tile-aligned
-        # (multiples of TILE_HEIGHT=32). ttnn::extract / ttnn::insert rely
-        # on this alignment when slicing dispatched_buffer into per-expert
-        # token tensors.
         (
             global_dispatch_offsets,
             total_counts_per_expert,
             expert_region_offsets,
+            all_global_dispatch_offsets,
         ) = ttnn.experimental.deepseek_prefill.offset_cumsum(
             expert_histograms,
-            cluster_axis=0,
+            cluster_axis=self.sp_axis,
             num_links=self.num_links,
             experts_per_chip=self.experts_per_chip,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -284,6 +279,11 @@ class TtMoERoutingSetup(LightweightModule):
             # device is opened with l1_small_size > 0 (e.g. the Kimi chunked test).
             use_l1_small_for_semaphores=self.use_l1_small_for_semaphores,
         )
-        signpost(header="moe_gate_calculate_global_dispatch_offsets")
 
-        return global_dispatch_offsets, total_counts_per_expert, expert_region_offsets, expert_histograms
+        return MoERoutingOutputs(
+            global_dispatch_offsets,
+            total_counts_per_expert,
+            expert_region_offsets,
+            expert_histograms,
+            all_global_dispatch_offsets,
+        )

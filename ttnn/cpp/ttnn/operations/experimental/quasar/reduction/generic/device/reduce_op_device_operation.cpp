@@ -6,7 +6,7 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/reduction/generic/device/common.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 namespace ttnn::prim::qsr {
 
@@ -19,7 +19,8 @@ ReduceDeviceOperation::program_factory_t ReduceDeviceOperation::select_program_f
         case ReduceOpParallelizationStrategy::MULTI_CORE_H:
             return ReduceDeviceOperation::ReduceMultiCoreHProgramFactory{};
         case ReduceOpParallelizationStrategy::MULTI_CORE_W:
-            return ReduceDeviceOperation::ReduceMultiCoreWProgramFactory{};
+            TT_THROW(
+                "The Quasar reduction copy has no W reduce; use ttnn.sum / ttnn.max / ttnn.mean, which run on Quasar");
         case ReduceOpParallelizationStrategy::MULTI_CORE_HW:
         case ReduceOpParallelizationStrategy::SINGLE_CORE_HW:
             return ReduceDeviceOperation::ReduceSingleCoreHwProgramFactory{};
@@ -34,7 +35,13 @@ void ReduceDeviceOperation::validate_on_program_cache_miss(
         tensor_args.storage_type() == StorageType::DEVICE,
         "Operands to reduce need to be on device! Got storage type: {}",
         tensor_args.storage_type());
-    TT_FATAL(tensor_args.buffer() != nullptr, "Operands to reduce need to be allocated in buffers on device!");
+    TT_FATAL(tensor_args.is_allocated(), "Operands to reduce need to be allocated in buffers on device!");
+    // MIN reduce is lowered to math_op=MAX + negate=true, whose fused compute kernels rely on the
+    // negative_tile LLK. That LLK is an unported empty stub on Quasar, so reject negate on ALL paths
+    // before any factory is selected.
+    TT_FATAL(
+        !operation_attributes.negate,
+        "Quasar reduction does not support negate (MIN reduce): negative_tile is unported on Quasar.");
     // Dense RM path is only selected on the host for ttnn.mean-style dispatch (AVG over W/H on 4D BF16/FLOAT32,
     // interleaved I/O). It is lowered to PoolType::SUM + scaler before launch; see reduce_op.cpp.
     TT_FATAL(
@@ -79,16 +86,18 @@ void ReduceDeviceOperation::validate_on_program_cache_miss(
             static_cast<int>(operation_attributes.output_mem_config.memory_layout()));
     } else {
         TT_FATAL((tensor_args.layout() == Layout::TILE), "Inputs to reduce must be tilized");
-        // INT32 MIN/MAX is supported via the SFPU reduce path (format deduced from input CB in
-        // compute_kernel_lib::reduce and reduce_{h,w}_neg; MIN uses the dedicated reduce_{h,w}_neg kernels).
-        const bool is_int32_max_reduce =
-            tensor_args.dtype() == DataType::INT32 && operation_attributes.math_op == ReduceOpMath::MAX;
+        // INT32 reduce routes to the sfpu_reduce path, which is an unported empty stub on Quasar.
+        // Reject INT32 explicitly before any factory is selected.
+        TT_FATAL(
+            tensor_args.dtype() != DataType::INT32,
+            "INT32 reduce uses the sfpu_reduce path which is unported on Quasar.");
+        // MX: unpacked to Float16_b, reduced on the FPU like bf16, packed back for an MX output.
         TT_FATAL(
             tensor_args.dtype() == DataType::BFLOAT16 || tensor_args.dtype() == DataType::FLOAT32 ||
                 tensor_args.dtype() == DataType::BFLOAT8_B || tensor_args.dtype() == DataType::UINT32 ||
-                is_int32_max_reduce,
-            "Only FLOAT32, BFLOAT16, BFLOAT8_B, and UINT32 are supported for generic reduction "
-            "(INT32 is supported for MAX/MIN) - got {}.",
+                is_mx(tensor_args.dtype()),
+            "Only FLOAT32, BFLOAT16, BFLOAT8_B, UINT32 and the MX formats are supported for generic reduction - got "
+            "{}.",
             tensor_args.dtype());
     }
     validate_reduce_sharded_buffer_types(tensor_args.memory_config(), operation_attributes.output_mem_config, "reduce");
@@ -139,8 +148,12 @@ void ReduceDeviceOperation::validate_on_program_cache_miss(
             tile_width);
     }
 
-    if (operation_attributes.output_mem_config.nd_shard_spec().has_value()) {
+    if (operation_attributes.output_mem_config.is_sharded()) {
         const auto out_spec = compute_output_specs(operation_attributes, tensor_args);
+        TT_FATAL(
+            out_spec.memory_config().nd_shard_spec().has_value(),
+            "Sharded reduce output spec must have an nd_shard_spec (output memory layout {})",
+            operation_attributes.output_mem_config.memory_layout());
         const auto& output_nd_shard_spec = *out_spec.memory_config().nd_shard_spec();
         const auto& output_shard_grid = output_nd_shard_spec.grid;
         const uint32_t output_tile_height = out_spec.tile().get_height();
@@ -187,6 +200,7 @@ ReduceDeviceOperation::spec_return_value_t ReduceDeviceOperation::compute_output
             output_shape[2] = 1;
             output_shape[3] = 1;
             break;
+        default: TT_THROW("Unsupported reduce dimension");
     }
 
     const tt::tt_metal::Layout output_layout =

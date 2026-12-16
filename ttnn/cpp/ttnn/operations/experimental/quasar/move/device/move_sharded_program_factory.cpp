@@ -6,36 +6,41 @@
 #include "move_sharded_program_factory.hpp"
 
 #include <cmath>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/kernel_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/dataflow_buffer_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/tensor_parameter.hpp>
-#include <tt-metalium/experimental/metal2_host_api/node_coord.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/workload/specification/dataflow_buffer_spec.hpp>
+#include <tt-metalium/workload/specification/tensor_parameter.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::prim::qsr {
 
 using namespace tt::tt_metal;
-namespace m2 = tt::tt_metal::experimental;
+namespace m2 = tt::tt_metal;
 
 namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
 
 // Metal 2.0 resource names (ProgramSpec scope).
 const m2::KernelSpecName READER{"reader"};
 const m2::TensorParamName INPUT{"input"};
 const m2::TensorParamName OUTPUT{"output"};
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
 ttnn::device_operation::ProgramArtifacts MoveShardedProgramFactory::create_program_artifacts(
     const MoveOperationAttributes& /*operation_attributes*/,
     const MoveTensorArgs& tensor_args,
     Tensor& tensor_return_value) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;  // resolve the file-local ids/helpers below
     using namespace tt::constants;
 
     const Tensor& input = tensor_args.input_tensor;
@@ -56,13 +61,13 @@ ttnn::device_operation::ProgramArtifacts MoveShardedProgramFactory::create_progr
 
     // total_size_bytes is derived from the tensor spec (aligned size per bank), not from any
     // storage address, so it is safe to send to the kernel as a runtime arg.
-    const uint32_t total_size_bytes = input.buffer()->aligned_size_per_bank();
+    const uint32_t total_size_bytes = input.mesh_buffer().aligned_size_per_bank();
 
     TT_FATAL(
-        input.buffer()->alignment() == output.buffer()->alignment(),
+        input.mesh_buffer().alignment() == output.mesh_buffer().alignment(),
         "Expected input buffer alignment ({} B) and output buffer alignment ({} B) to be equal",
-        input.buffer()->alignment(),
-        output.buffer()->alignment());
+        input.mesh_buffer().alignment(),
+        output.mesh_buffer().alignment());
 
     //
     // -------- Build the ProgramSpec --------
@@ -88,6 +93,19 @@ ttnn::device_operation::ProgramArtifacts MoveShardedProgramFactory::create_progr
     spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
     spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
 
+    // Preserve the legacy processor/NOC selection (RISCV_1 / NOC_1) via an explicit DataMovement1XXConfig.
+    m2::DataMovementHardwareConfig reader_hw;
+    if (input.device()->arch() == tt::ARCH::QUASAR) {
+        reader_hw = m2::DataMovementHardwareConfig{};
+    } else {
+        reader_hw = m2::DataMovementHardwareConfig{
+            .config_1xx =
+                m2::DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = DataMovementProcessor::RISCV_1,
+                    .noc = NOC::NOC_1,
+                },
+        };
+    }
     m2::KernelSpec reader{
         .unique_id = READER,
         .source =
@@ -98,14 +116,7 @@ ttnn::device_operation::ProgramArtifacts MoveShardedProgramFactory::create_progr
                 m2::TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
                 m2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"},
             },
-        // Preserve the legacy processor/NOC selection (RISCV_1 / NOC_1) via an explicit Gen1Config;
-        // the role hint is set UNSPECIFIED when an explicit Gen1Config is provided.
-        .hw_config =
-            m2::DataMovementHardwareConfig{
-                .role = m2::DataMovementRoleHint::UNSPECIFIED,
-                .gen1_config =
-                    m2::DataMovementHardwareConfig::Gen1Config{
-                        .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1}},
+        .hw_config = std::move(reader_hw),
     };
 
     reader.runtime_arg_schema.runtime_arg_names = m2::Group<std::string>{"total_size_bytes"};
@@ -128,8 +139,7 @@ ttnn::device_operation::ProgramArtifacts MoveShardedProgramFactory::create_progr
 
     const auto cores = corerange_to_cores(shard_grid, std::nullopt, true);
     for (const auto& core : cores) {
-        reader_run_args.runtime_arg_values.push_back(
-            m2::KernelRunArgs::NodeRuntimeArgs{.node = core, .args = {{"total_size_bytes", total_size_bytes}}});
+        reader_run_args.runtime_arg_values["total_size_bytes"][core] = total_size_bytes;
     }
 
     run_args.kernel_run_args.push_back(std::move(reader_run_args));

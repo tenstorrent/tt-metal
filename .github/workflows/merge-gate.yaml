@@ -51,8 +51,14 @@ permissions:
   pull-requests: write
   checks: write
   packages: write
+  # The producer downloads the artifact via REST; a called workflow only downgrades.
+  actions: read
 
 jobs:
+  # ===========================================================================
+  # Infrastructure (shared builds / images / change detection)
+  # ===========================================================================
+
   static-checks:
     # Workaround for https://github.com/orgs/community/discussions/46757?sort=old#discussioncomment-4909336
     # We must have this workflow trigger on PRs in order to allow us to require them in the merge queue.
@@ -83,10 +89,9 @@ jobs:
     with:
       runs-on: ${{ github.event_name == 'merge_group' && 'tt-ubuntu-light-prio' || 'tt-ubuntu-light' }}
 
-
   find-changes:
     if: github.event.action != 'destroyed' && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       any-code-changed: ${{ steps.find-changes.outputs.any-code-changed }}
       docs-changed: ${{ steps.find-changes.outputs.docs-changed }}
@@ -99,14 +104,17 @@ jobs:
       llk-blackhole-changed: ${{ steps.find-changes.outputs.llk-blackhole-changed }}
       llk-common-changed: ${{ steps.find-changes.outputs.llk-common-changed }}
       llk-sfpi-changed: ${{ steps.find-changes.outputs.llk-sfpi-changed }}
+      llk-quasar-changed: ${{ steps.find-changes.outputs.llk-quasar-changed }}
+      llk-perf-changed: ${{ steps.find-changes.outputs.llk-perf-changed }}
       llk-unit-tests-changed: ${{ steps.find-changes.outputs.llk-unit-tests-changed }}
       llk-ci-changed: ${{ steps.find-changes.outputs.llk-ci-changed }}
+      ttsim-ci-changed: ${{ steps.find-changes.outputs.ttsim-ci-changed }}
       tt-train-changed: ${{ steps.find-changes.outputs.tt-train-changed }}
       models-changed: ${{ steps.find-changes.outputs.models-changed }}
     steps:
       # Use the in-tree action (same as pr-gate.yaml) so the llk-* outputs above are
       # available; the previously-pinned @v0.63.0 predates the llk-unit-tests-changed flag.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20
         with:
           fetch-depth: 1
@@ -119,7 +127,8 @@ jobs:
             needs.find-changes.outputs.cmake-changed == 'true' ||
             needs.find-changes.outputs.any-code-changed == 'true' ||
             needs.find-changes.outputs.docs-changed == 'true' ||
-            needs.find-changes.outputs.build-workflows-changed == 'true'
+            needs.find-changes.outputs.build-workflows-changed == 'true' ||
+            needs.find-changes.outputs.ttsim-ci-changed == 'true'
         }}
     needs: [find-changes, docker-images, check-harbor]
     uses: ./.github/workflows/build-artifact.yaml
@@ -130,10 +139,13 @@ jobs:
     with:
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
       build-type: Release
-      build-wheel: true
+      build-inplace-wheel: true
       platform: "Ubuntu 22.04"
       enable-lto: false
       skip-tt-train: false
+      # CI-internal only: consumers of these packages all run in docker images that
+      # already stage SFPI, so skip the redundant download. Never set for release builds.
+      use-system-sfpi: true
       ci-build-docker-image: ${{ needs.docker-images.outputs.ubuntu-2204-ci-build-tag }}
       ci-test-docker-image: ${{ needs.docker-images.outputs.ubuntu-2204-ci-test-tag }}
       dev-docker-image: ${{ needs.docker-images.outputs.ubuntu-2204-dev-tag }}
@@ -142,6 +154,7 @@ jobs:
       manylinux-docker-image: ${{ needs.docker-images.outputs.manylinux-tag }}
       runs-on: ${{ github.event_name == 'merge_group' && 'tt-ubuntu-2204-large-prio-stable' || 'tt-ubuntu-2204-large-stable' }}
       fetch-depth: 1
+      checkout-filter: tree:0
 
   build-tsan:
     if: ${{ github.ref_name == 'main' ||
@@ -162,6 +175,9 @@ jobs:
       toolchain: cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
       skip-tt-train: false
       publish-artifact: false
+      # CI-internal only: consumers of these packages all run in docker images that
+      # already stage SFPI, so skip the redundant download. Never set for release builds.
+      use-system-sfpi: true
       ci-build-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-ci-build-tag }}
       ci-test-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-ci-test-tag }}
       dev-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-dev-tag }}
@@ -170,6 +186,39 @@ jobs:
       manylinux-docker-image: ${{ needs.docker-images.outputs.manylinux-tag }}
       runs-on: ${{ github.event_name == 'merge_group' && 'tt-ubuntu-2204-large-prio-stable' || 'tt-ubuntu-2204-large-stable' }}
       fetch-depth: 1
+      checkout-filter: tree:0
+
+  build-asan:
+    if: ${{ github.ref_name == 'main' ||
+            needs.find-changes.outputs.cmake-changed == 'true' ||
+            needs.find-changes.outputs.any-code-changed == 'true' ||
+            needs.find-changes.outputs.build-workflows-changed == 'true'
+        }}
+    needs: [find-changes, docker-images, check-harbor]
+    uses: ./.github/workflows/build-artifact.yaml
+    permissions:
+      contents: read
+      packages: write
+    secrets: inherit
+    with:
+      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
+      build-type: ASan
+      platform: "Ubuntu 24.04"
+      toolchain: cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
+      skip-tt-train: false
+      publish-artifact: false
+      # CI-internal only: consumers of these packages all run in docker images that
+      # already stage SFPI, so skip the redundant download. Never set for release builds.
+      use-system-sfpi: true
+      ci-build-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-ci-build-tag }}
+      ci-test-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-ci-test-tag }}
+      dev-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-dev-tag }}
+      basic-dev-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-basic-dev-tag }}
+      basic-ttnn-runtime-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-basic-ttnn-runtime-tag }}
+      manylinux-docker-image: ${{ needs.docker-images.outputs.manylinux-tag }}
+      runs-on: ${{ github.event_name == 'merge_group' && 'tt-ubuntu-2204-large-prio-stable' || 'tt-ubuntu-2204-large-stable' }}
+      fetch-depth: 1
+      checkout-filter: tree:0
 
   build-sweeps:
     if: ${{ github.ref_name == 'main' ||
@@ -193,115 +242,9 @@ jobs:
       runs-on: ${{ github.event_name == 'merge_group' && 'tt-ubuntu-2204-medium-prio-stable' || 'tt-ubuntu-2204-medium-stable' }}
       fetch-depth: 1
 
-  resolve-docker-pull-refs-tsan:
-    needs: [check-harbor, build-tsan]
-    uses: ./.github/workflows/resolve-docker-pull-refs.yaml
-    with:
-      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
-      dev-docker-image: ${{ needs.build-tsan.outputs.dev-docker-image }}
-
-  metalium-smoke-tests:
-    needs: [find-changes, resolve-docker-pull-refs-tsan, build-tsan, check-harbor]
-    if: ${{ github.ref_name == 'main' ||
-            needs.find-changes.outputs.cmake-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
-        }}
-    uses: ./.github/workflows/smoke.yaml
-    with:
-      docker-image: ${{ needs.resolve-docker-pull-refs-tsan.outputs.dev-docker-image }}
-      package-artifact-name: ${{ needs.build-tsan.outputs.packages-artifact-name }}
-      enabled-skus: ${{ github.event_name == 'merge_group' && 'wh_n300_civ2,wh_llmbox_civ2_prio,bh_p150b_civ2_viommu_prio' || 'wh_n300_civ2,wh_llmbox_civ2_viommu,bh_p150b_civ2_viommu' }}
-      per-test-timeout: 11 # TSan can be slow; relax the timeout somewhat
-      product: tt-metalium
-      enable-kernel-ccache: true
-
-  ttnn-smoke-tests:
-    needs: [find-changes, resolve-docker-pull-refs-tsan, build-tsan, check-harbor]
-    if: ${{ github.ref_name == 'main' ||
-            needs.find-changes.outputs.cmake-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-            needs.find-changes.outputs.tt-nn-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
-        }}
-    uses: ./.github/workflows/smoke.yaml
-    with:
-      docker-image: ${{ needs.resolve-docker-pull-refs-tsan.outputs.dev-docker-image }}
-      package-artifact-name: ${{ needs.build-tsan.outputs.packages-artifact-name }}
-      enabled-skus: ${{ github.event_name == 'merge_group' && 'wh_n300_civ2,wh_llmbox_civ2_prio,bh_p150b_civ2_viommu_prio' || 'wh_n300_civ2,wh_llmbox_civ2_viommu,bh_p150b_civ2_viommu' }}
-      per-test-timeout: 11 # TSan can be slow; relax the timeout somewhat
-      product: tt-nn
-      enable-kernel-ccache: true
-
-  build-asan:
-    if: ${{ github.ref_name == 'main' ||
-            needs.find-changes.outputs.cmake-changed == 'true' ||
-            needs.find-changes.outputs.any-code-changed == 'true' ||
-            needs.find-changes.outputs.build-workflows-changed == 'true'
-        }}
-    needs: [find-changes, docker-images, check-harbor]
-    uses: ./.github/workflows/build-artifact.yaml
-    permissions:
-      contents: read
-      packages: write
-    secrets: inherit
-    with:
-      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
-      build-type: ASan
-      platform: "Ubuntu 24.04"
-      toolchain: cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
-      skip-tt-train: false
-      publish-artifact: false
-      ci-build-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-ci-build-tag }}
-      ci-test-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-ci-test-tag }}
-      dev-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-dev-tag }}
-      basic-dev-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-basic-dev-tag }}
-      basic-ttnn-runtime-docker-image: ${{ needs.docker-images.outputs.ubuntu-2404-basic-ttnn-runtime-tag }}
-      manylinux-docker-image: ${{ needs.docker-images.outputs.manylinux-tag }}
-      runs-on: ${{ github.event_name == 'merge_group' && 'tt-ubuntu-2204-large-prio-stable' || 'tt-ubuntu-2204-large-stable' }}
-      fetch-depth: 1
-
-  resolve-docker-pull-refs-asan:
-    needs: [check-harbor, build-asan]
-    uses: ./.github/workflows/resolve-docker-pull-refs.yaml
-    with:
-      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
-      dev-docker-image: ${{ needs.build-asan.outputs.dev-docker-image }}
-
-  metalium-basic-tests:
-    if: ${{
-        github.ref_name == 'main' ||
-        needs.find-changes.outputs.cmake-changed == 'true' ||
-        needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-        needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
-      }}
-    needs: [build-asan, resolve-docker-pull-refs-asan, find-changes, check-harbor]
-    uses: ./.github/workflows/basic.yaml
-    with:
-      docker-image: ${{ needs.resolve-docker-pull-refs-asan.outputs.dev-docker-image }}
-      package-artifact-name: ${{ needs.build-asan.outputs.packages-artifact-name }}
-      enabled-skus: ${{ github.event_name == 'merge_group' && 'wh_n150_civ2,bh_p150b_civ2_viommu_prio' || 'wh_n150_civ2,bh_p150b_civ2_viommu' }}
-      per-test-timeout: 11
-      product: tt-metalium
-
-  ttnn-basic-tests:
-    needs: [build-asan, resolve-docker-pull-refs-asan, find-changes, check-harbor]
-    if: ${{ github.ref_name == 'main' ||
-            needs.find-changes.outputs.cmake-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
-            needs.find-changes.outputs.tt-nn-changed == 'true' ||
-            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
-        }}
-    uses: ./.github/workflows/basic.yaml
-    with:
-      docker-image: ${{ needs.resolve-docker-pull-refs-asan.outputs.dev-docker-image }}
-      package-artifact-name: ${{ needs.build-asan.outputs.packages-artifact-name }}
-      enabled-skus: ${{ github.event_name == 'merge_group' && 'wh_n150_civ2,bh_p150b_civ2_viommu_prio' || 'wh_n150_civ2,bh_p150b_civ2_viommu' }}
-      per-test-timeout: 11
-      product: tt-nn
-
   resolve-docker-pull-refs:
     needs: [check-harbor, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     uses: ./.github/workflows/resolve-docker-pull-refs.yaml
     with:
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
@@ -309,8 +252,211 @@ jobs:
       basic-dev-docker-image: ${{ needs.build.outputs.basic-dev-docker-image }}
       ci-test-docker-image: ${{ needs.build.outputs.ci-test-docker-image }}
 
+  resolve-docker-pull-refs-tsan:
+    needs: [check-harbor, build-tsan]
+    if: ${{ !cancelled() && needs.build-tsan.result == 'success' }}
+    uses: ./.github/workflows/resolve-docker-pull-refs.yaml
+    with:
+      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
+      dev-docker-image: ${{ needs.build-tsan.outputs.dev-docker-image }}
+
+  resolve-docker-pull-refs-asan:
+    needs: [check-harbor, build-asan]
+    if: ${{ !cancelled() && needs.build-asan.result == 'success' }}
+    uses: ./.github/workflows/resolve-docker-pull-refs.yaml
+    with:
+      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
+      dev-docker-image: ${{ needs.build-asan.outputs.dev-docker-image }}
+
+  # ===========================================================================
+  # Team: runtime
+  # test list: runtime_validation_merge_gate_tests.yaml,
+  #            runtime_validation_basic_tests.yaml
+  # ===========================================================================
+
+  build-runtime-smoke-image:
+    needs: [find-changes, docker-images, build-tsan]
+    if: ${{ github.ref_name == 'main' ||
+            needs.find-changes.outputs.cmake-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
+        }}
+    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    secrets: inherit
+    with:
+      artifact-name: ${{ needs.build-tsan.outputs.packages-artifact-name }}
+      # Canonical ref: the producer is GitHub-hosted and cannot reach Harbor.
+      base-image: ${{ needs.docker-images.outputs.ubuntu-2404-dev-tag }}
+      dockerfile: dockerfile/Dockerfile.prebuilt-tests-packages
+      build-args: PRODUCT=tt-metalium
+
+  runtime-smoke-tests:
+    needs: [find-changes, resolve-docker-pull-refs-tsan, build-tsan, check-harbor, docker-images, build-runtime-smoke-image]
+    if: ${{ !cancelled() && needs.build-tsan.result == 'success' && (github.ref_name == 'main' ||
+            needs.find-changes.outputs.cmake-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
+        ) }}
+    uses: ./.github/workflows/smoke.yaml
+    with:
+      # Empty on forks or a failed build, where smoke falls back to the artifact.
+      prebuilt-image: ${{ needs.build-runtime-smoke-image.outputs.image }}
+      docker-image: ${{ needs.resolve-docker-pull-refs-tsan.outputs.dev-docker-image }}
+      # Canonical (non-Harbor-prefixed) ref for the github_hosted_cpu leg, which runs
+      # on GitHub-hosted runners without Harbor access.
+      cpu-docker-image: ${{ needs.build-tsan.outputs.dev-docker-image }}
+      package-artifact-name: ${{ needs.build-tsan.outputs.packages-artifact-name }}
+      enabled-skus: ALL_SKUS_IN_TESTS
+      product: tt-metalium
+      enable-kernel-ccache: true
+
+  build-runtime-basic-image:
+    if: ${{
+        github.ref_name == 'main' ||
+        needs.find-changes.outputs.cmake-changed == 'true' ||
+        needs.find-changes.outputs.tt-metalium-changed == 'true' ||
+        needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
+      }}
+    needs: [build-asan, docker-images, find-changes]
+    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    secrets: inherit
+    with:
+      artifact-name: ${{ needs.build-asan.outputs.packages-artifact-name }}
+      # Canonical ref: the producer is GitHub-hosted and cannot reach Harbor.
+      base-image: ${{ needs.docker-images.outputs.ubuntu-2404-dev-tag }}
+      dockerfile: dockerfile/Dockerfile.prebuilt-tests-packages
+      build-args: PRODUCT=tt-metalium
+
+  runtime-basic-tests:
+    # Not !failure(): a failed image build must still let basic use the artifact.
+    if: ${{ !cancelled() && needs.build-asan.result == 'success' && (
+        github.ref_name == 'main' ||
+        needs.find-changes.outputs.cmake-changed == 'true' ||
+        needs.find-changes.outputs.tt-metalium-changed == 'true' ||
+        needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true')
+      }}
+    needs: [build-asan, resolve-docker-pull-refs-asan, find-changes, check-harbor, docker-images, build-runtime-basic-image]
+    uses: ./.github/workflows/basic.yaml
+    with:
+      # Empty on forks or a failed build; basic then uses the artifact.
+      prebuilt-image: ${{ needs.build-runtime-basic-image.outputs.image }}
+      docker-image: ${{ needs.resolve-docker-pull-refs-asan.outputs.dev-docker-image }}
+      package-artifact-name: ${{ needs.build-asan.outputs.packages-artifact-name }}
+      enabled-skus: ALL_SKUS_IN_TESTS
+      product: tt-metalium
+
+  # ===========================================================================
+  # Team: triage
+  # test list: triage_merge_gate_tests.yaml
+  # ===========================================================================
+
+  triage-tests:
+    needs: [build, resolve-docker-pull-refs, find-changes, check-harbor]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.resolve-docker-pull-refs.result == 'success' && needs.find-changes.result == 'success' }}
+    secrets: inherit
+    uses: ./.github/workflows/triage-tests-impl.yaml
+    with:
+      test-category: merge_gate
+      docker-image: ${{ needs.resolve-docker-pull-refs.outputs.dev-docker-image }}
+      wheel-artifact-name: ${{ needs.build.outputs.wheel-artifact-name }}
+      build-artifact-name: ${{ needs.build.outputs.build-artifact-name }}
+      enabled-skus: ALL_SKUS_IN_TESTS
+
+  # ===========================================================================
+  # Team: ttnn
+  # test list: ttnn_validation_merge_gate_tests.yaml,
+  #            ttnn_validation_basic_tests.yaml,
+  #            ttnn_merge_gate_tests.yaml
+  # ===========================================================================
+
+  build-ttnn-smoke-image:
+    needs: [find-changes, docker-images, build-tsan]
+    if: ${{ github.ref_name == 'main' ||
+            needs.find-changes.outputs.cmake-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
+            needs.find-changes.outputs.tt-nn-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
+        }}
+    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    secrets: inherit
+    with:
+      artifact-name: ${{ needs.build-tsan.outputs.packages-artifact-name }}
+      # Canonical ref: the producer is GitHub-hosted and cannot reach Harbor.
+      base-image: ${{ needs.docker-images.outputs.ubuntu-2404-dev-tag }}
+      dockerfile: dockerfile/Dockerfile.prebuilt-tests-packages
+      build-args: PRODUCT=tt-nn
+
+  ttnn-smoke-tests:
+    needs: [find-changes, resolve-docker-pull-refs-tsan, build-tsan, check-harbor, docker-images, build-ttnn-smoke-image]
+    if: ${{ !cancelled() && needs.build-tsan.result == 'success' && (github.ref_name == 'main' ||
+            needs.find-changes.outputs.cmake-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
+            needs.find-changes.outputs.tt-nn-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
+        ) }}
+    uses: ./.github/workflows/smoke.yaml
+    with:
+      # Empty on forks or a failed build, where smoke falls back to the artifact.
+      prebuilt-image: ${{ needs.build-ttnn-smoke-image.outputs.image }}
+      docker-image: ${{ needs.resolve-docker-pull-refs-tsan.outputs.dev-docker-image }}
+      package-artifact-name: ${{ needs.build-tsan.outputs.packages-artifact-name }}
+      enabled-skus: ALL_SKUS_IN_TESTS
+      product: tt-nn
+      enable-kernel-ccache: true
+
+  build-ttnn-basic-image:
+    needs: [build-asan, docker-images, find-changes]
+    if: ${{ github.ref_name == 'main' ||
+            needs.find-changes.outputs.cmake-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
+            needs.find-changes.outputs.tt-nn-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true'
+        }}
+    uses: ./.github/workflows/build-prebuilt-tests-image.yaml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    secrets: inherit
+    with:
+      artifact-name: ${{ needs.build-asan.outputs.packages-artifact-name }}
+      # Canonical ref: the producer is GitHub-hosted and cannot reach Harbor.
+      base-image: ${{ needs.docker-images.outputs.ubuntu-2404-dev-tag }}
+      dockerfile: dockerfile/Dockerfile.prebuilt-tests-packages
+      build-args: PRODUCT=tt-nn
+
+  ttnn-basic-tests:
+    needs: [build-asan, resolve-docker-pull-refs-asan, find-changes, check-harbor, docker-images, build-ttnn-basic-image]
+    # Not !failure(): a failed image build must still let basic use the artifact.
+    if: ${{ !cancelled() && needs.build-asan.result == 'success' && (github.ref_name == 'main' ||
+            needs.find-changes.outputs.cmake-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
+            needs.find-changes.outputs.tt-nn-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true')
+        }}
+    uses: ./.github/workflows/basic.yaml
+    with:
+      # Empty on forks or a failed build; basic then uses the artifact.
+      prebuilt-image: ${{ needs.build-ttnn-basic-image.outputs.image }}
+      docker-image: ${{ needs.resolve-docker-pull-refs-asan.outputs.dev-docker-image }}
+      package-artifact-name: ${{ needs.build-asan.outputs.packages-artifact-name }}
+      enabled-skus: ALL_SKUS_IN_TESTS
+      product: tt-nn
+
   ttnn-merge-gate-tests:
-    needs: [build, find-changes]
+    needs: [build, find-changes, check-harbor]
     if: ${{ github.ref_name == 'main' ||
             needs.find-changes.outputs.cmake-changed == 'true' ||
             needs.find-changes.outputs.tt-metalium-changed == 'true' ||
@@ -321,7 +467,13 @@ jobs:
     secrets: inherit
     with:
       docker-image: ${{ needs.build.outputs.dev-docker-image }}
+      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
       wheel-artifact-name: ${{ needs.build.outputs.wheel-artifact-name }}
+
+  # ===========================================================================
+  # Team: models
+  # test list: models_merge_gate_tests.yaml (currently empty)
+  # ===========================================================================
 
   models-smoke-tests:
     needs: [build, resolve-docker-pull-refs, find-changes, check-harbor]
@@ -334,14 +486,19 @@ jobs:
     secrets: inherit
     uses: ./.github/workflows/models-smoke-tests-impl.yaml
     with:
-      enabled-skus: wh_galaxy_merge_gate
+      enabled-skus: ALL_SKUS_IN_TESTS
       docker-image: ${{ needs.resolve-docker-pull-refs.outputs.dev-docker-image }}
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
       build-artifact-name: ${{ needs.build.outputs.build-artifact-name }}
       wheel-artifact-name: ${{ needs.build.outputs.wheel-artifact-name }}
 
-  tt-train-smoke-tests:
-    needs: [build, find-changes]
+  # ===========================================================================
+  # Team: train
+  # test list: train_merge_gate_tests.yaml
+  # ===========================================================================
+
+  train-merge-gate-tests:
+    needs: [build, find-changes, check-harbor]
     if: ${{ github.event_name == 'workflow_dispatch' ||
             github.ref_name == 'main' ||
             needs.find-changes.outputs.tt-train-changed == 'true' ||
@@ -353,11 +510,18 @@ jobs:
     uses: ./.github/workflows/tt-train-tests.yaml
     with:
       test-category: merge_gate
-      enabled-skus: "wh_n150_civ2"
+      enabled-skus: ALL_SKUS_IN_TESTS
       docker-image: ${{ needs.build.outputs.dev-docker-image }}
+      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
       build-artifact-name: ${{ needs.build.outputs.build-artifact-name }}
 
-  fabric-unit-tests:
+  # ===========================================================================
+  # Team: scaleout (fabric)
+  # test list: fabric_merge_gate_tests.yaml,
+  #            fabric_cpu_only_smoke_merge_gate_tests.yaml
+  # ===========================================================================
+
+  scaleout-unit-tests:
     needs: [build, resolve-docker-pull-refs, find-changes, check-harbor]
     if: ${{ github.ref_name == 'main' ||
             needs.find-changes.outputs.cmake-changed == 'true' ||
@@ -368,7 +532,6 @@ jobs:
     secrets: inherit
     uses: ./.github/workflows/fabric-build-and-unit-tests.yaml
     with:
-      test-category: merge_gate
       docker-image: ${{ needs.resolve-docker-pull-refs.outputs.dev-docker-image }}
       build-artifact-name: ${{ needs.build.outputs.build-artifact-name }}
       wheel-artifact-name: ${{ needs.build.outputs.wheel-artifact-name }}
@@ -376,34 +539,55 @@ jobs:
   # Fabric CPU-only tests removed from merge gate — https://github.com/tenstorrent/tt-metal/pull/47987
   # Scaffolding kept for a future smoke subset (fabric_cpu_only_smoke_merge_gate_tests.yaml).
   # When re-enabling: uncomment tests in that yaml, replace `if: false` with a real trigger,
-  # and add fabric-cpu-only-unit-tests back to workflow-status needs + optional-jobs below.
-  fabric-cpu-only-unit-tests:
+  # and add scaleout-cpu-only-unit-tests back to workflow-status needs + optional-jobs below.
+  scaleout-cpu-only-unit-tests:
     needs: [build, resolve-docker-pull-refs, find-changes, check-harbor]
     if: false
     secrets: inherit
     uses: ./.github/workflows/fabric-cpu-only-tests-impl.yaml
     with:
       tests-yaml-path: ./tests/pipeline_reorg/fabric_cpu_only_smoke_merge_gate_tests.yaml
-      test-category: smoke
-      runs-on-sku: ${{ github.event_name == 'merge_group' && 'cpu_medium_prio' || 'cpu_medium' }}
+      runs-on-sku: cpu_medium
       docker-image: ${{ needs.resolve-docker-pull-refs.outputs.dev-docker-image }}
       build-artifact-name: ${{ needs.build.outputs.build-artifact-name }}
       wheel-artifact-name: ${{ needs.build.outputs.wheel-artifact-name }}
 
-  triage-tests:
-    needs: [build, resolve-docker-pull-refs, find-changes, check-harbor]
-    secrets: inherit
-    uses: ./.github/workflows/triage-tests-impl.yaml
-    with:
-      test-category: merge_gate
-      docker-image: ${{ needs.resolve-docker-pull-refs.outputs.dev-docker-image }}
-      wheel-artifact-name: ${{ needs.build.outputs.wheel-artifact-name }}
-      build-artifact-name: ${{ needs.build.outputs.build-artifact-name }}
-      enabled-skus: ${{ github.event_name == 'merge_group' && 'wh_n150_civ2,bh_p150b_civ2_viommu_prio' || 'wh_n150_civ2,bh_p150b_civ2_viommu' }}
+  # ===========================================================================
+  # Team: llk
+  # test list: llk_merge_gate_tests.yaml
+  # ===========================================================================
 
   # Merge-gate LLK gtest matrix (tests/pipeline_reorg/llk_merge_gate_tests.yaml).
-  # SKU coverage is narrowed below based on find-changes outputs. L2 nightly uses
-  # tests/pipeline_reorg/llk_unit_tests.yaml.
+  # SKU coverage is narrowed via sku-allowlist from find-changes. L2 nightly uses
+  # tests/pipeline_reorg/llk_unit_tests.yaml. merge_group prio routing is via
+  # prepare_test_matrix --event + sku_config merge_queue_sku.
+  resolve-docker-pull-refs-llk:
+    if: github.event.action != 'destroyed' && github.event_name != 'pull_request'
+    needs: [check-harbor, docker-images]
+    uses: ./.github/workflows/resolve-docker-pull-refs.yaml
+    with:
+      harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
+      llk-ci-docker-image: ${{ needs.docker-images.outputs.llk-ci-tag }}
+
+  llk-build-quasar-perf:
+    name: Build Quasar Perf
+    needs: [docker-images, resolve-docker-pull-refs-llk, find-changes]
+    if: ${{
+        github.event.action != 'destroyed' &&
+        github.event_name != 'pull_request' &&
+        (github.ref_name == 'main' ||
+         needs.find-changes.outputs.llk-quasar-changed == 'true' ||
+         needs.find-changes.outputs.llk-common-changed == 'true' ||
+         needs.find-changes.outputs.llk-sfpi-changed == 'true' ||
+         needs.find-changes.outputs.llk-perf-changed == 'true' ||
+         needs.find-changes.outputs.llk-ci-changed == 'true')
+      }}
+    uses: ./.github/workflows/build-quasar-perf.yml
+    with:
+      docker_image: ${{ needs.resolve-docker-pull-refs-llk.outputs.llk-ci-docker-image }}
+      runs_on: ${{ github.event_name == 'merge_group' && 'tt-ubuntu-2204-large-prio-stable' || 'tt-ubuntu-2204-large-stable' }}
+      timeout_minutes: 15
+
   llk-unit-tests:
     needs: [build, resolve-docker-pull-refs, find-changes]
     if: ${{
@@ -423,10 +607,9 @@ jobs:
       test-category: merge_gate
       docker-image: ${{ needs.resolve-docker-pull-refs.outputs.dev-docker-image }}
       build-artifact-name: ${{ needs.build.outputs.build-artifact-name }}
-      # Prio runner pool is reserved for merge-queue traffic; any other trigger
-      # (pull_request, push, etc.) routes blackhole jobs to the non-prio viommu
-      # variant so PR runs don't starve the merge-group queue.
-      enabled-skus: ${{
+      enabled-skus: ALL_SKUS_IN_TESTS
+      # "*" = no allowlist filter; empty = skip all; else CSV of logical SKUs.
+      sku-allowlist: ${{
           (github.ref_name == 'main'
            || needs.find-changes.outputs.llk-common-changed == 'true'
            || needs.find-changes.outputs.llk-sfpi-changed == 'true'
@@ -434,10 +617,257 @@ jobs:
            || needs.find-changes.outputs.llk-ci-changed == 'true'
            || (needs.find-changes.outputs.llk-wormhole-changed == 'true'
                && needs.find-changes.outputs.llk-blackhole-changed == 'true'))
-          && (github.event_name == 'merge_group' && 'wh_n150_civ2,bh_p150b_civ2_viommu_prio' || 'wh_n150_civ2,bh_p150b_civ2_viommu')
+          && '*'
           || (needs.find-changes.outputs.llk-wormhole-changed == 'true' && 'wh_n150_civ2')
-          || (needs.find-changes.outputs.llk-blackhole-changed == 'true' && (github.event_name == 'merge_group' && 'bh_p150b_civ2_viommu_prio' || 'bh_p150b_civ2_viommu'))
+          || (needs.find-changes.outputs.llk-blackhole-changed == 'true' && 'bh_p150b_civ2_viommu')
           || '' }}
+
+  # LLK perf merge gate (tests/pipeline_reorg/llk_perf_merge_gate_tests.yaml): measure
+  # the queue head, non speed-of-light, L1_TO_L1, and compare it with the merge
+  # baseline at the queue's base. The base is the head of the entry in front, and
+  # that entry's gate uploaded its head as merge_baseline, so the next entry finds it.
+  llk-perf-merge-gate-changes:
+    name: LLK perf merge gate (changes)
+    if: ${{
+        github.event.action != 'destroyed' &&
+        (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch')
+      }}
+    runs-on: ubuntu-slim
+    outputs:
+      changed: ${{ steps.classify.outputs.changed }}
+      # The gate's thresholds, for the compare job and for stage 2 in the Blackhole legs.
+      thresholds: ${{ steps.policy.outputs.merge }}
+      accepted: ${{ steps.accept.outputs.accepted }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          fetch-depth: 0
+          filter: tree:0
+          sparse-checkout: |
+            .github
+            tt_metal/tt-llk/perf/gate_policy.json
+      - name: Read the gate policy
+        id: policy
+        run: echo "merge=$(python3 -c 'import json; print(json.dumps(json.load(open("tt_metal/tt-llk/perf/gate_policy.json"))["merge"]))')" >> "$GITHUB_OUTPUT"
+      # The label accepts a perf regression for this entry's PR only. Stage 2 in an entry queued
+      # behind it re-measures against a base that holds that PR, so there it does not reproduce.
+      - name: Read the llk-perf-accept-regression label
+        id: accept
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEAM_TOKEN: ${{ secrets.CODEOWNERS_GROUP_ANALYSIS_PAT }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+        # The queue branch is gh-readonly-queue/<base>/pr-<number>-<sha>.
+        run: .github/scripts/llk-perf-regression-accepted.sh "$(echo "$HEAD_REF" | sed -nE 's#.*/pr-([0-9]+)-[0-9a-f]+$#\1#p')"
+      - name: Classify this entry's own changes
+        id: classify
+        env:
+          # In the queue, base..head holds only this entry; the entries in front are in the base.
+          BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          BASE=${BASE:-$(git merge-base origin/main HEAD)}
+          CHANGED=$(git diff --name-only --diff-filter=ACMRT "$BASE" HEAD | .github/scripts/llk-perf-inputs-changed.sh)
+          echo "LLK perf inputs changed in ${BASE}..$(git rev-parse HEAD): ${CHANGED}"
+          echo "changed=${CHANGED}" >> "$GITHUB_OUTPUT"
+
+  llk-perf-merge-gate-measure:
+    name: LLK perf merge gate (measure)
+    needs: [llk-perf-merge-gate-changes]
+    if: needs.llk-perf-merge-gate-changes.outputs.changed == 'true'
+    uses: ./.github/workflows/llk-perf-impl.yaml
+    with:
+      architecture: all
+      tests-yaml: ./tests/pipeline_reorg/llk_perf_merge_gate_tests.yaml
+      compile-quasar: false
+      speed-of-light: false
+      perf-run-types: L1_TO_L1
+      pipeline: merge_baseline
+      upload-to-warehouse: true
+      stage2-baseline-ref: ${{ github.event.merge_group.base_sha || github.sha }}
+      stage2-thresholds: >-
+        ${{ format('{{"blackhole": {0}, "wormhole": {1}}}',
+            toJSON(fromJSON(needs.llk-perf-merge-gate-changes.outputs.thresholds).blackhole),
+            toJSON(fromJSON(needs.llk-perf-merge-gate-changes.outputs.thresholds).wormhole)) }}
+    secrets: inherit
+
+  llk-perf-merge-gate:
+    name: LLK perf merge gate (${{ matrix.arch }})
+    needs: [llk-perf-merge-gate-changes, llk-perf-merge-gate-measure]
+    if: always() && !cancelled() && needs.llk-perf-merge-gate-changes.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [blackhole, wormhole]
+    uses: ./.github/workflows/llk-perf-gate-impl.yaml
+    with:
+      arch: ${{ matrix.arch }}
+      gate_name: >-
+        ${{ needs.llk-perf-merge-gate-changes.outputs.accepted == 'true'
+            && 'LLK perf merge gate (regression accepted with the llk-perf-accept-regression label)'
+            || 'LLK perf merge gate' }}
+      baseline_pipeline: merge_baseline
+      baseline_match_ref: ${{ github.event.merge_group.base_sha || github.sha }}
+      # No wait, so the queue never waits for the warehouse: a missing baseline
+      # falls back to the newest older one in the base's history, marked stale.
+      baseline_wait_minutes: "0"
+      speed_of_light: "false"
+      run_types: L1_TO_L1
+      threshold: ${{ fromJSON(needs.llk-perf-merge-gate-changes.outputs.thresholds)[matrix.arch].threshold }}
+      module_thresholds: ${{ fromJSON(needs.llk-perf-merge-gate-changes.outputs.thresholds)[matrix.arch].module_thresholds }}
+      min_cycles: ${{ fromJSON(needs.llk-perf-merge-gate-changes.outputs.thresholds)[matrix.arch].min_cycles }}
+      measure_result: ${{ needs.llk-perf-merge-gate-measure.result }}
+      # Stage 2 and the gate compare against the same baseline read; without it, the gate reads the warehouse.
+      stage2_baseline_artifact: llk-perf-stage2-baseline
+      # A measurement that did not complete, a missing baseline or a comparison that did not finish
+      # fails the job, and blocks the merge. On Blackhole, so does a regression stage 2 confirms,
+      # unless a member of tenstorrent/regression-approve, not the PR author, gave the PR the
+      # llk-perf-accept-regression label (.github/scripts/llk-perf-regression-accepted.sh).
+      fail_on_regression: ${{ matrix.arch == 'blackhole' && needs.llk-perf-merge-gate-changes.outputs.accepted != 'true' }}
+      fail_without_baseline: true
+      # llk-perf-merge-gate-notify posts one message for both arches, so each arch does not post.
+      slack: false
+      slack_on_pass: false
+    secrets: inherit
+
+  # The only LLK perf gate that posts to the regressions channel, and only a regression or a skip.
+  # One message for both arches; a regression on one also shows the same points on the other.
+  # A manual Merge Gate run on a dev branch does not post.
+  llk-perf-merge-gate-notify:
+    name: LLK perf merge gate (Slack)
+    needs: [llk-perf-merge-gate-changes, llk-perf-merge-gate]
+    if: >-
+      always() && !cancelled() && github.event_name == 'merge_group'
+      && needs.llk-perf-merge-gate-changes.outputs.changed == 'true'
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          sparse-checkout: tt_metal/tt-llk/perf
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.10'
+      # One download per arch, each into a directory named after it. A pattern
+      # download puts a single match straight into the path, with no directory
+      # per artifact, so when one arch lost its job the other arch's verdict was
+      # not found either and the gate reported both as skipped. Naming the
+      # artifact makes the layout the same whether one arch wrote or both did.
+      - name: Download the blackhole verdict
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: llk-perf-gate-slack-blackhole
+          path: parts/blackhole
+      - name: Download the wormhole verdict
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: llk-perf-gate-slack-wormhole
+          path: parts/wormhole
+      - name: Download the blackhole report
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: llk-perf-gate-report-blackhole
+          path: reports/blackhole
+      - name: Download the wormhole report
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: llk-perf-gate-report-wormhole
+          path: reports/wormhole
+      - name: Build the Slack payload
+        id: slack
+        env:
+          SLACK_CHANNEL_ID: ${{ secrets.LLK_PERF_GATE_SLACK_CHANNEL_ID }}
+        run: |
+          ARGS=()
+          for arch in blackhole wormhole; do
+            part="parts/${arch}/slack_part.json"
+            points="reports/${arch}/perf_gate_report.points.csv"
+            if [ -f "$part" ]; then
+              ARGS+=(--part "$part")
+              echo "${arch}: verdict found"
+            else
+              echo "${arch}: no verdict; the gate reports it as skipped"
+            fi
+            if [ -f "$points" ]; then
+              ARGS+=(--points "${arch}=${points}")
+            fi
+          done
+          python3 tt_metal/tt-llk/perf/gate_slack_combine.py "${ARGS[@]}" \
+            --expect blackhole,wormhole \
+            --gate-name "LLK perf merge gate" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --channel "${SLACK_CHANNEL_ID:-unset}" \
+            --out slack_payload.json && exit 0
+          echo "::error::The gate could not build its Slack notification."
+          echo "should_post=false" >> "$GITHUB_OUTPUT"
+      - name: Notify Slack
+        if: steps.slack.outputs.should_post == 'true'
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.LLK_SLACK_REPORTING_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.LLK_PERF_GATE_SLACK_CHANNEL_ID }}
+        run: |
+          if [ -z "$SLACK_CHANNEL_ID" ]; then
+            echo "LLK_PERF_GATE_SLACK_CHANNEL_ID is unset. No notification is sent."
+            exit 0
+          fi
+          if [ -z "$SLACK_BOT_TOKEN" ]; then
+            echo "::error::LLK_SLACK_REPORTING_BOT_TOKEN is unset; the gate could not notify Slack."
+            exit 0
+          fi
+          RESPONSE=$(curl -sS -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer ${SLACK_BOT_TOKEN}" \
+            -H "Content-type: application/json; charset=utf-8" \
+            --data @slack_payload.json) || true
+          case "$RESPONSE" in
+            *'"ok":true'*) echo "Posted the gate verdict to Slack." ;;
+            *) echo "::error::Slack rejected the gate notification: ${RESPONSE}" ;;
+          esac
+
+  # ===========================================================================
+  # Team: ttsim
+  # test list: ttsim_merge_gate_tests.yaml
+  # ===========================================================================
+
+  # Wormhole, Blackhole and Quasar coverage on the ttsim simulator (sim_* SKUs, no hardware).
+  # The impl owns its test list (tests/pipeline_reorg/ttsim_merge_gate_tests.yaml), so adding
+  # or retiring a leg here is a change to that yaml alone. Its fetch-ttsim job downloads each
+  # SKU's libttsim and setup-ttsim installs it for the matrix's sim SKU.
+  ttsim-quasar-merge-gate-tests:
+    needs: [build, find-changes]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (
+            github.ref_name == 'main' ||
+            needs.find-changes.outputs.cmake-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-changed == 'true' ||
+            needs.find-changes.outputs.llk-quasar-changed == 'true' ||
+            needs.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed == 'true' ||
+            needs.find-changes.outputs.ttsim-ci-changed == 'true')
+        }}
+    secrets: inherit
+    uses: ./.github/workflows/ttsim-merge-gate-tests-impl.yaml
+    with:
+      # Canonical (non-Harbor-prefixed) ref: sim_quasar's runs_on is ubuntu-latest, a
+      # GitHub-hosted runner with no Harbor access.
+      docker-image: ${{ needs.build.outputs.ci-test-docker-image }}
+      build-artifact-name: ${{ needs.build.outputs.build-artifact-name }}
+      wheel-artifact-name: ${{ needs.build.outputs.wheel-artifact-name }}
+
+  # ===========================================================================
+  # Team: shield
+  # No merge-gate jobs yet.
+  # ===========================================================================
+
+  # ===========================================================================
+  # Team: blaze
+  # No merge-gate jobs yet.
+  # ===========================================================================
+
+  # ===========================================================================
+  # Status
+  # ===========================================================================
 
   # GitHub has so many design limitations it's not even funny.
   # This job is purely so we can capture the essence of the workflow as a whole in our status checks.
@@ -452,14 +882,20 @@ jobs:
         contains(join(needs.*.result, ','), 'success') ||
         contains(join(needs.*.result, ','), 'failure')
       }}
-    needs: [static-checks, docker-images, find-changes, build, build-tsan, build-sweeps, metalium-smoke-tests, ttnn-smoke-tests, ttnn-basic-tests, metalium-basic-tests, ttnn-merge-gate-tests, models-smoke-tests, tt-train-smoke-tests, triage-tests, fabric-unit-tests, llk-unit-tests]
-    runs-on: ubuntu-latest
+
+    # LLK perf merge gate: llk-perf-merge-gate fails when it did not measure and compare, or on a
+    # Blackhole regression stage 2 confirms; it is in optional-jobs. Skipped (no LLK perf input
+    # changed) is OK. The changes job is there too: when it fails, the gate skips.
+    # llk-perf-merge-gate-measure is not: the gate already fails on a measuring leg that did not
+    # complete, and a failed warehouse upload or report-only stage 2 must not block.
+    needs: [static-checks, docker-images, find-changes, build, build-tsan, build-sweeps, runtime-smoke-tests, runtime-basic-tests, triage-tests, ttnn-smoke-tests, ttnn-basic-tests, ttnn-merge-gate-tests, models-smoke-tests, train-merge-gate-tests, scaleout-unit-tests, llk-build-quasar-perf, llk-unit-tests, ttsim-quasar-merge-gate-tests, llk-perf-merge-gate-changes, llk-perf-merge-gate-measure, llk-perf-merge-gate]
+    runs-on: ubuntu-slim
     steps:
       - name: Check if all jobs passed
         uses: tenstorrent/tt-metal/.github/actions/workflow-status@main
         with:
           required-jobs: "static-checks, find-changes"
-          optional-jobs: "build, build-tsan, build-sweeps, metalium-smoke-tests, ttnn-smoke-tests, ttnn-basic-tests, metalium-basic-tests, ttnn-merge-gate-tests, models-smoke-tests, tt-train-smoke-tests, triage-tests, fabric-unit-tests, llk-unit-tests"
+          optional-jobs: "build, build-tsan, build-sweeps, runtime-smoke-tests, runtime-basic-tests, triage-tests, ttnn-smoke-tests, ttnn-basic-tests, ttnn-merge-gate-tests, models-smoke-tests, train-merge-gate-tests, scaleout-unit-tests, llk-build-quasar-perf, llk-unit-tests, ttsim-quasar-merge-gate-tests, llk-perf-merge-gate-changes, llk-perf-merge-gate"
         env:
           NEEDS_CONTEXT: "${{ toJSON(needs) }}"
       - if: (failure() && contains(join(needs.*.result, ','), 'failure') && github.event_name == 'merge_group')

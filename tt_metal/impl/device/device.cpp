@@ -5,25 +5,24 @@
 #include <tt_stl/fmt.hpp>
 #include <internal/service/service_core_manager.hpp>
 #include "impl/internal/service/service_core_manager_impl.hpp"
-#include "context/context_types.hpp"
 #include "context/metal_env_accessor.hpp"
 #include "device_impl.hpp"
 
 #include <core_descriptor.hpp>
-#include <host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <initializer_list>
-#include <sub_device.hpp>
-#include <sub_device_types.hpp>
-#include "impl/sub_device/sub_device_impl.hpp"
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "impl/device/mock_allocator.hpp"
-#include <tt-metalium/program_cache.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt_align.hpp>
-#include <tt_metal.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt_stl/span.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <map>
 #include <optional>
@@ -33,40 +32,47 @@
 #include <unordered_set>
 #include <vector>
 
-#include "allocator.hpp"
-#include "common/env_lib.hpp"
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/assert.hpp>
 #include "dispatch/command_queue_common.hpp"
 #include "common/core_assignment.hpp"
 #include "program/program_impl.hpp"
+#include "program/slow_dispatch.hpp"
 #include "memory_tracking/memory_stats_shm.hpp"
 #include "memory_tracking/shm_tracking_processor.hpp"
-#include <tt-metalium/graph_tracking.hpp>
-#include "core_coord.hpp"
-#include "device.hpp"
+#include <tt-metalium/observability/capture_hooks.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "dispatch/dispatch_settings.hpp"
 #include "dispatch/dispatch_query_manager.hpp"
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
+#include "impl/device/device_manager.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "lightmetal/lightmetal_capture.hpp"
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
-#include "tt-metalium/program.hpp"
-#include <tt_stl/strong_type.hpp>
-#include "dispatch/system_memory_manager.hpp"
+#include <tt-metalium/workload/program.hpp>
+#include "dispatch/cq_backing.hpp"
+#include "dispatch/host_cq.hpp"
 #include "tracy/Tracy.hpp"
 #include "tt_metal/impl/allocator/l1_banking_allocator.hpp"
 #include "tt_metal/impl/dispatch/hardware_command_queue.hpp"
 #include "tt_metal/impl/dispatch/topology.hpp"
 #include "tt_metal/impl/sub_device/sub_device_manager.hpp"
-#include "tt_metal/fabric/fabric_init.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include <umd/device/coordinates/coordinate_manager.hpp>
-#include <umd/device/types/core_coordinates.hpp>
-#include <umd/device/types/xy_pair.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "fabric/fabric_builder_context.hpp"
+#include "fabric/fabric_context.hpp"
+#include "fabric/fabric_host_utils.hpp"
+#include "fabric/fabric_tensix_builder.hpp"
+#include <tt-umd/coordinates/coordinate_manager.hpp>
+#include <tt-umd/tt_device/tt_device.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
+#include <tt-umd/types/xy_pair.hpp>
 #include <impl/debug/watcher_server.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
+#include <impl/dispatch/dispatch_telemetry.hpp>
 
 namespace tt::tt_metal {
 
@@ -91,6 +97,131 @@ Device::Device(
     TT_FATAL(env != nullptr, "env is nullptr");
     TT_FATAL(context != nullptr, "context is nullptr");
     this->initialize(num_hw_cqs, l1_small_size, trace_region_size, worker_l1_size, l1_bank_remap, minimal);
+}
+
+void Device::initialize_smc_dispatch_telemetry_control() {
+    // Versim has no firmware, so there is no SMC telemetry buffer to publish.
+    if (context_->rtoptions().get_dispatch_telemetry_disabled() || context_->rtoptions().get_simulator_enabled()) {
+        return;
+    }
+    auto* tt_device = [&]() -> tt::umd::TTDevice* {
+        const auto& driver = context_->get_cluster().get_driver();
+        if (driver == nullptr) {
+            return nullptr;
+        }
+        auto* chip = driver->get_chip(this->id_);
+        if (chip == nullptr) {
+            return nullptr;
+        }
+        return chip->get_tt_device();
+    }();
+    if (tt_device == nullptr) {
+        return;
+    }
+
+    smc_dispatch_telemetry_control_ = dispatch_telemetry_types::SMCDispatchTelemetryControl{};
+    // TODO: When dispatch telemetry is supported on Quasar, we'll need to pass in the command queue id(s) here.
+    smc_dispatch_telemetry_control_.dispatch_telemetry_addr =
+        context_->dispatch_mem_map().get_device_command_queue_addr(
+            CommandQueueDeviceAddrType::DISPATCH_TELEMETRY, /*cq_id=*/0);
+    smc_dispatch_telemetry_control_.num_hw_cqs = this->num_hw_cqs_;
+    const CoreCoord compute_grid = this->compute_with_storage_grid_size();
+    const size_t worker_core_count = compute_grid.x * compute_grid.y;
+    TT_FATAL(
+        worker_core_count <= std::numeric_limits<uint16_t>::max(),
+        "Compute grid has {} worker cores, which exceeds the uint16_t SMC num_worker_cores field",
+        worker_core_count);
+    smc_dispatch_telemetry_control_.num_worker_cores = static_cast<uint16_t>(worker_core_count);
+    write_smc_dispatch_telemetry_control(*tt_device, smc_dispatch_telemetry_control_);
+}
+
+void Device::invalidate_smc_dispatch_telemetry_control() {
+    if (context_->rtoptions().get_dispatch_telemetry_disabled() || context_->rtoptions().get_simulator_enabled()) {
+        return;
+    }
+
+    auto* tt_device = [&]() -> tt::umd::TTDevice* {
+        const auto& driver = context_->get_cluster().get_driver();
+        if (driver == nullptr) {
+            return nullptr;
+        }
+        auto* chip = driver->get_chip(this->id_);
+        if (chip == nullptr) {
+            return nullptr;
+        }
+        return chip->get_tt_device();
+    }();
+    if (tt_device == nullptr) {
+        return;
+    }
+    tt::tt_metal::invalidate_smc_dispatch_telemetry_control(*tt_device);
+}
+
+void Device::update_smc_dispatch_telemetry_for_fast_dispatch(
+    uint8_t cq_id, const dispatch_telemetry_types::SMCDispatchCoreCoords& coords) {
+    if (context_->rtoptions().get_dispatch_telemetry_disabled() || context_->rtoptions().get_simulator_enabled()) {
+        return;
+    }
+
+    auto* tt_device = [&]() -> tt::umd::TTDevice* {
+        const auto& driver = context_->get_cluster().get_driver();
+        if (driver == nullptr) {
+            return nullptr;
+        }
+        auto* chip = driver->get_chip(this->id_);
+        if (chip == nullptr) {
+            return nullptr;
+        }
+        return chip->get_tt_device();
+    }();
+    if (tt_device == nullptr) {
+        return;
+    }
+
+    TT_FATAL(
+        cq_id < dispatch_telemetry_types::RESERVED_CQ_SPACE,
+        "CQ id {} exceeds reserved SMC dispatch telemetry CQ space",
+        cq_id);
+
+    smc_dispatch_telemetry_control_.cq_dispatch_core_coords[cq_id] = coords;
+    write_smc_dispatch_telemetry_control(*tt_device, smc_dispatch_telemetry_control_);
+}
+
+void Device::set_smc_dispatch_telemetry_slow_dispatch_enabled(bool enabled) {
+    if (context_->rtoptions().get_dispatch_telemetry_disabled() || context_->rtoptions().get_simulator_enabled()) {
+        return;
+    }
+
+    auto* tt_device = [&]() -> tt::umd::TTDevice* {
+        const auto& driver = context_->get_cluster().get_driver();
+        if (driver == nullptr) {
+            return nullptr;
+        }
+        auto* chip = driver->get_chip(this->id_);
+        if (chip == nullptr) {
+            return nullptr;
+        }
+        return chip->get_tt_device();
+    }();
+    if (tt_device == nullptr) {
+        return;
+    }
+
+    bool slow_dispatch_currently_enabled =
+        (smc_dispatch_telemetry_control_.flags &
+         static_cast<uint32_t>(dispatch_telemetry_types::SMCDispatchTelemetryFlags::SLOW_DISPATCH_ENABLED)) != 0;
+    if (slow_dispatch_currently_enabled == enabled) {
+        return;
+    }
+
+    if (enabled) {
+        smc_dispatch_telemetry_control_.flags |=
+            static_cast<uint32_t>(dispatch_telemetry_types::SMCDispatchTelemetryFlags::SLOW_DISPATCH_ENABLED);
+    } else {
+        smc_dispatch_telemetry_control_.flags &=
+            ~static_cast<uint32_t>(dispatch_telemetry_types::SMCDispatchTelemetryFlags::SLOW_DISPATCH_ENABLED);
+    }
+    write_smc_dispatch_telemetry_control(*tt_device, smc_dispatch_telemetry_control_);
 }
 
 std::unordered_set<CoreCoord> Device::get_active_ethernet_cores(bool skip_reserved_tunnel_cores) const {
@@ -172,11 +303,9 @@ std::unique_ptr<AllocatorImpl> Device::initialize_allocator(
 // cores
 void Device::configure_command_queue_programs(DispatchTopology* dispatch_topology) {
     ChipId device_id = this->id();
-    ChipId mmio_device_id = MetalEnvAccessor(*env_).impl().get_cluster().get_associated_mmio_device(device_id);
 
     std::vector<uint32_t> zero = {0x0};  // Reset state in case L1 Clear is disabled.
     std::vector<uint32_t> pointers;
-    uint32_t cq_size = this->sysmem_manager().get_cq_size();
     TT_ASSERT(this->command_queue_programs_.size() == 1);
 
     Program& command_queue_program = *this->command_queue_programs_[0];
@@ -200,43 +329,18 @@ void Device::configure_command_queue_programs(DispatchTopology* dispatch_topolog
                 context_->dispatch_mem_map().get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED);
             pointers.resize(cq_start / sizeof(uint32_t));
             for (uint8_t cq_id = 0; cq_id < num_hw_cqs; cq_id++) {
-                // Reset the host manager's pointer for this command queue
-                this->sysmem_manager_->reset(cq_id);
+                HostCq& cq = host_cq(cq_id);
+                cq.reset();
 
-                const uint32_t cq_offset =
-                    this->sysmem_manager_->is_dram_backed()
-                        ? get_absolute_cq_offset(
-                              channel, cq_id, cq_size, this->sysmem_manager_->get_dram_region_base_addr())
-                        : get_absolute_cq_offset(channel, cq_id, cq_size);
-
+                const uint32_t cq_offset = cq_backing_->cq_base_addr(cq_id, channel);
                 pointers[host_issue_q_rd_ptr / sizeof(uint32_t)] = (cq_start + cq_offset) >> 4;
                 pointers[host_issue_q_wr_ptr / sizeof(uint32_t)] = (cq_start + cq_offset) >> 4;
                 pointers[host_completion_q_wr_ptr / sizeof(uint32_t)] =
-                    (cq_start + this->sysmem_manager_->get_issue_queue_size(cq_id) + cq_offset) >> 4;
+                    (cq_start + cq.issue_queue_size() + cq_offset) >> 4;
                 pointers[host_completion_q_rd_ptr / sizeof(uint32_t)] =
-                    (cq_start + this->sysmem_manager_->get_issue_queue_size(cq_id) + cq_offset) >> 4;
-
-                if (this->sysmem_manager_->is_dram_backed()) {
-                    // With DRAM-backed CQs, each device stores its command queue in its own DRAM. The CQ
-                    // pointers for a serviced device must therefore be written into that device's DRAM, not
-                    // the MMIO device's DRAM. Writing to this->id() left non-MMIO devices with an uninitialized
-                    // (zero) completion write pointer, causing completion_queue_wait_front to return spuriously.
-                    const uint32_t dram_channel =
-                        this->allocator_impl()->get_dram_channel_from_bank_id(this->sysmem_manager_->get_dram_region_bank_id());
-                    MetalEnvAccessor(*env_).impl().get_cluster().write_dram_vec(
-                        pointers.data(),
-                        pointers.size() * sizeof(uint32_t),
-                        serviced_device_id,
-                        dram_channel,
-                        cq_offset);
-                } else {
-                    MetalEnvAccessor(*env_).impl().get_cluster().write_sysmem(
-                        pointers.data(),
-                        pointers.size() * sizeof(uint32_t),
-                        cq_offset,
-                        mmio_device_id,
-                        get_umd_channel(channel));
-                }
+                    (cq_start + cq.issue_queue_size() + cq_offset) >> 4;
+                cq_backing_->write_cq_memory(
+                    serviced_device_id, channel, pointers.data(), pointers.size() * sizeof(uint32_t), cq_offset);
             }
         }
     }
@@ -249,22 +353,120 @@ void Device::configure_command_queue_programs(DispatchTopology* dispatch_topolog
 
     // Run the cq program
     command_queue_program.impl().finalize_offsets(this);
-    detail::ConfigureDeviceWithProgram(this, command_queue_program, true);
+    slow_dispatch::ConfigureDeviceWithProgram(*this, command_queue_program, /*force_slow_dispatch=*/true);
     MetalEnvAccessor(*env_).impl().get_cluster().l1_barrier(this->id());
 }
 
 void Device::init_command_queue_host() {
-    // SystemMemoryManager now has internal stubs for mock/emulated devices
-    sysmem_manager_ = std::make_unique<SystemMemoryManager>(context_->get_context_id(), this->id_, this->num_hw_cqs());
+    create_host_cqs();
 
-    // For mock/emulated devices, skip HWCommandQueue creation (they don't need real command queues)
-    if (MetalEnvAccessor(*env_).impl().get_cluster().is_mock_or_emulated()) {
+    // Devices without dispatch firmware get no HWCommandQueues
+    auto& env_impl = MetalEnvAccessor(*env_).impl();
+    if (!env_impl.get_cluster().runs_dispatch_firmware()) {
+        // The fast-dispatch paths read the live option; with no dispatch firmware behind them they would accept
+        // workloads and never run them, so a dispatch mode changed after the cluster opened is an error.
+        TT_FATAL(
+            env_impl.get_cluster().get_target_device_type() == tt::TargetDevice::Mock ||
+                !env_impl.get_rtoptions().get_fast_dispatch(),
+            "Device {}: fast dispatch was enabled after the emulated cluster opened in slow dispatch. Unset "
+            "TT_METAL_SLOW_DISPATCH_MODE before startup for fast dispatch.",
+            this->id_);
         return;
     }
 
     command_queues_.reserve(num_hw_cqs());
     for (size_t cq_id = 0; cq_id < num_hw_cqs(); cq_id++) {
         command_queues_.push_back(std::make_unique<HWCommandQueue>(this, cq_id, k_dispatch_downstream_noc));
+    }
+}
+
+std::unordered_set<CoreCoord> Device::dispatch_mode_worker_cores() {
+    MetalEnvImpl& env_impl = MetalEnvAccessor(*env_).impl();
+
+    // Claimed service cores and fabric mux cores run persistent kernels that outlive a dispatch mode switch. Their
+    // mailboxes belong to whoever launched them: a cleared go reads as done, and a launch message switched to DEV
+    // makes the kernel report to the dispatcher when it returns. Fabric launches its mux kernels itself, resetting
+    // the read pointer, so leaving them out is also safe while dispatch first comes up.
+    const auto& service_cores = context_->get_service_core_manager().impl();
+    std::unordered_set<CoreCoord> fabric_mux_cores;
+    if (tt::tt_fabric::is_tt_fabric_config(env_impl.get_fabric_config()) &&
+        env_impl.get_fabric_tensix_config() != tt::tt_fabric::FabricTensixConfig::DISABLED) {
+        const auto& builder_ctx = env_impl.get_control_plane().get_fabric_context().get_builder_context();
+        if (builder_ctx.has_tensix_config()) {
+            fabric_mux_cores = builder_ctx.get_tensix_config().get_translated_fabric_mux_cores();
+        }
+    }
+
+    std::unordered_set<CoreCoord> workers;
+    for (uint32_t y = 0; y < logical_grid_size().y; y++) {
+        for (uint32_t x = 0; x < logical_grid_size().x; x++) {
+            const CoreCoord logical_core(x, y);
+            const CoreCoord virtual_core = this->worker_core_from_logical_core(logical_core);
+            if (!service_cores.is_service_core(id_, logical_core) && !fabric_mux_cores.contains(virtual_core)) {
+                workers.insert(virtual_core);
+            }
+        }
+    }
+    return workers;
+}
+
+void Device::reset_worker_mailboxes(dev_msgs::dispatch_mode mode) {
+    MetalEnvImpl& env_impl = MetalEnvAccessor(*env_).impl();
+    auto& cluster = env_impl.get_cluster();
+    const auto& hal = env_impl.get_hal();
+    constexpr auto core_type = HalProgrammableCoreType::TENSIX;
+
+    // Every slot of the launch message ring gets an empty message, so a stale one cannot run again on the next GO.
+    std::vector<std::byte> launch_msg_ring;
+    auto launch_msg = hal.get_dev_msgs_factory(core_type).create<dev_msgs::launch_msg_t>();
+    launch_msg.view().kernel_config().mode() = mode;
+    for (size_t i = 0; i < dev_msgs::launch_msg_buffer_num_entries; ++i) {
+        launch_msg_ring.insert(launch_msg_ring.end(), launch_msg.data(), launch_msg.data() + launch_msg.size());
+    }
+    // Every go message in every row, so no slot holds a stale go.
+    const std::vector<uint32_t> go_messages_done(
+        hal.get_dev_size(core_type, HalL1MemAddrType::GO_MSG) / sizeof(uint32_t), 0);
+    const uint32_t zero = 0;
+
+    // Under FDS every Tensix takes every go on the FDS wire. A core outside the compute grid (a worker-grid override)
+    // is in no sub-device, so it gets the unused go message, as SubDeviceManager maps it: with index 0 it would run
+    // sub-device 0's gos and its dones would count toward that sub-device's workers.
+    const uint32_t unused_go_index = dev_msgs::go_message_num_entries - 1;
+    std::unordered_set<CoreCoord> outside_worker_grid;
+    if (mode == dev_msgs::DISPATCH_MODE_DEV && context_->get_dispatch_query_manager().fds_signalling_enabled()) {
+        const CoreCoord worker_grid = compute_with_storage_grid_size();
+        for (uint32_t y = 0; y < logical_grid_size().y; y++) {
+            for (uint32_t x = 0; x < logical_grid_size().x; x++) {
+                if (x >= worker_grid.x || y >= worker_grid.y) {
+                    outside_worker_grid.insert(this->worker_core_from_logical_core(CoreCoord(x, y)));
+                }
+            }
+        }
+    }
+
+    const auto workers = this->dispatch_mode_worker_cores();
+    std::optional<std::unique_lock<std::mutex>> watcher_lock;
+    if (env_impl.get_rtoptions().get_watcher_enabled() && context_->watcher_server()) {
+        watcher_lock = context_->watcher_server()->get_lock();
+    }
+    for (const CoreCoord& virtual_core : workers) {
+        const tt_cxy_pair core(id_, virtual_core);
+        cluster.write_core(
+            launch_msg_ring.data(), launch_msg_ring.size(), core, hal.get_dev_noc_addr(core_type, HalL1MemAddrType::LAUNCH));
+        cluster.write_core(
+            &zero, sizeof(zero), core, hal.get_dev_noc_addr(core_type, HalL1MemAddrType::LAUNCH_MSG_BUFFER_RD_PTR));
+        cluster.write_core(
+            go_messages_done.data(),
+            go_messages_done.size() * sizeof(uint32_t),
+            core,
+            hal.get_dev_noc_addr(core_type, HalL1MemAddrType::GO_MSG));
+        cluster.l1_barrier(id_);
+        const uint32_t& go_message_index = outside_worker_grid.contains(virtual_core) ? unused_go_index : zero;
+        cluster.write_core(
+            &go_message_index,
+            sizeof(go_message_index),
+            core,
+            hal.get_dev_noc_addr(core_type, HalL1MemAddrType::GO_MSG_INDEX));
     }
 }
 
@@ -292,26 +494,13 @@ void Device::init_command_queue_device_with_topology(DispatchTopology* topo) {
         auto programmable_core_type = get_programmable_core_type(virtual_core);
         reset_launch_message_rd_ptr_virtual(virtual_core, programmable_core_type);
     };
-    auto reset_go_message_index = [&](const CoreCoord& logical_core, const CoreType& core_type) {
-        CoreCoord virtual_core = cluster.get_virtual_coordinate_from_logical_coordinates(id_, logical_core, core_type);
-        auto programmable_core_type = get_programmable_core_type(virtual_core);
-        uint64_t go_message_addr = hal.get_dev_noc_addr(programmable_core_type, HalL1MemAddrType::GO_MSG);
-        uint32_t zero = 0;
-        cluster.write_core(&zero, sizeof(uint32_t), tt_cxy_pair(id_, virtual_core), go_message_addr);
-        cluster.l1_barrier(id_);
-        uint64_t go_message_index_addr = hal.get_dev_noc_addr(programmable_core_type, HalL1MemAddrType::GO_MSG_INDEX);
-        cluster.write_core(&zero, sizeof(uint32_t), tt_cxy_pair(id_, virtual_core), go_message_index_addr);
-    };
+    // Workers brought up under slow dispatch still hold DISPATCH_MODE_HOST launch messages, and a worker only reports
+    // done to the dispatcher when its launch message is DISPATCH_MODE_DEV.
+    this->reset_worker_mailboxes(dev_msgs::DISPATCH_MODE_DEV);
+
     std::optional<std::unique_lock<std::mutex>> watcher_lock;
     if (MetalEnvAccessor(*env_).impl().get_rtoptions().get_watcher_enabled() && context_->watcher_server()) {
         watcher_lock = context_->watcher_server()->get_lock();
-    }
-    for (uint32_t y = 0; y < logical_grid_size().y; y++) {
-        for (uint32_t x = 0; x < logical_grid_size().x; x++) {
-            CoreCoord logical_core(x, y);
-            reset_launch_message_rd_ptr(logical_core, CoreType::WORKER);
-            reset_go_message_index(logical_core, CoreType::WORKER);
-        }
     }
     for (const auto& logical_core : this->get_active_ethernet_cores()) {
         if (!has_flag(env_impl.get_fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC)) {
@@ -344,8 +533,8 @@ void Device::init_command_queue_device_with_topology(DispatchTopology* topo) {
             dev_msgs::launch_msg_t msg = kernel->launch_msg;  // copy
             dev_msgs::go_msg_t::ConstView go_msg = kernel->go_msg.view();
             CoreCoord virtual_core = this->virtual_core_from_logical_core(logical_dispatch_core, core_type);
-            tt::llrt::write_launch_msg_to_core(
-                this->id(),
+            slow_dispatch::WriteLaunchMsgToCore(
+                *this,
                 virtual_core,
                 msg.view(),
                 go_msg,
@@ -353,83 +542,21 @@ void Device::init_command_queue_device_with_topology(DispatchTopology* topo) {
         }
     }
 
-    // Precompute NOC data for go signals and set on dispatch command queues
     const auto& active_eth_cores = get_active_ethernet_cores(true);
-    std::vector<CoreRange> active_eth_core_ranges;
-    active_eth_core_ranges.reserve(active_eth_cores.size());
-    for (const auto& core : active_eth_cores) {
-        active_eth_core_ranges.emplace_back(core, core);
-    }
 
-    const NOC noc_index = context_->get_dispatch_query_manager().go_signal_noc();
-    uint32_t idx = 0U;
-    vector_aligned<uint32_t> noc_mcast_unicast_data;
-    for (uint32_t i = 0U; i < num_sub_devices(); ++i) {
-        for (const auto& core_range : active_eth_core_ranges) {
-            noc_mcast_unicast_data.resize(idx + core_range.size());
-            for (const auto& core : core_range) {
-                const auto virtual_core = virtual_core_from_logical_core(core, CoreType::ETH);
-                noc_mcast_unicast_data[idx++] = get_noc_unicast_encoding(noc_index, virtual_core);
-            }
-        }
-    }
-
-    // Set num_worker_sems and go_signal_noc_data on dispatch for the default sub device config
+    // Set num_worker_sems and dispatch sems on dispatch for the default sub device config
     const CoreCoord compute_grid_size = compute_with_storage_grid_size();
-    const uint32_t default_sub_device_worker_count =
-        compute_grid_size.x * compute_grid_size.y + static_cast<uint32_t>(active_eth_cores.size());
+    if (context_->get_dispatch_query_manager().fds_signalling_enabled()) {
+        TT_FATAL(active_eth_cores.empty(), "FDS worker signalling does not support ACTIVE_ETH cores");
+    }
+    const uint32_t default_sub_device_worker_count = compute_grid_size.x * compute_grid_size.y;
     std::vector<uint32_t> workers_per_sub_device(num_sub_devices(), default_sub_device_worker_count);
     for (auto& command_queue : command_queues_) {
-        command_queue->set_go_signal_noc_data_and_dispatch_sems(
-            num_sub_devices(), noc_mcast_unicast_data, workers_per_sub_device);
+        command_queue->set_dispatch_sems(num_sub_devices(), workers_per_sub_device);
     }
 }
 
 void Device::init_command_queue_device() { TT_FATAL(false, "Call init_command_queue_device_with_topology instead"); }
-
-bool Device::compile_fabric() {
-    fabric_program_ = tt::tt_fabric::create_and_compile_fabric_program(this);
-    return fabric_program_ != nullptr;
-}
-
-void Device::configure_fabric() {
-    if (fabric_program_ == nullptr) {
-        return;
-    }
-
-    tt::tt_fabric::configure_fabric_cores(this);
-
-    fabric_program_->impl().finalize_offsets(this);
-
-    detail::WriteRuntimeArgsToDevice(this, *fabric_program_, using_fast_dispatch_);
-    detail::ConfigureDeviceWithProgram(this, *fabric_program_, using_fast_dispatch_);
-
-    // Note: the l1_barrier below is needed to be sure writes to cores that
-    // don't get the GO mailbox have all landed
-    MetalEnvImpl& env_impl = MetalEnvAccessor(*env_).impl();
-    env_impl.get_cluster().l1_barrier(this->id());
-    std::vector<std::vector<CoreCoord>> logical_cores_used_in_program = fabric_program_->impl().logical_cores();
-    const auto& hal = env_impl.get_hal();
-    for (uint32_t programmable_core_type_index = 0; programmable_core_type_index < logical_cores_used_in_program.size();
-         programmable_core_type_index++) {
-        CoreType core_type = hal.get_core_type(programmable_core_type_index);
-        for (const auto& logical_core : logical_cores_used_in_program[programmable_core_type_index]) {
-            auto* kg = fabric_program_->impl().kernels_on_core(logical_core, programmable_core_type_index);
-            dev_msgs::launch_msg_t::View msg = kg->launch_msg.view();
-            dev_msgs::go_msg_t::ConstView go_msg = kg->go_msg.view();
-            msg.kernel_config().host_assigned_id() = fabric_program_->get_runtime_id();
-
-            auto physical_core = this->virtual_core_from_logical_core(logical_core, core_type);
-            tt::llrt::write_launch_msg_to_core(
-                this->id(),
-                physical_core,
-                msg,
-                go_msg,
-                hal.get_dev_addr(this->get_programmable_core_type(physical_core), HalL1MemAddrType::LAUNCH));
-        }
-    }
-    log_info(tt::LogMetal, "Fabric initialized on Device {}", this->id_);
-}
 
 bool Device::initialize(
     const uint8_t num_hw_cqs,
@@ -483,7 +610,7 @@ bool Device::initialize(
         return true;
     }
 
-    // Create shared memory stats provider (enabled by default, disable with TT_METAL_SHM_TRACKING_DISABLED=1).
+    // Create shared memory stats provider (disabled by default, enable with TT_METAL_SHM_TRACKING_DISABLED=0).
     // Snapshot the SHM rtoptions once here -- they are process-wide debug toggles, so capturing
     // them at construction time avoids the SHM helpers having to look up a MetalContext on every
     // allocation (and avoids any "find any context" walk that mock+silicon coexistence forced).
@@ -547,6 +674,8 @@ bool Device::initialize(
     }
 
     this->initialized_ = true;
+    this->initialize_smc_dispatch_telemetry_control();
+    host_capture::begin_run(MetalContext::instance(this->get_context_id()), *this);
 
     return true;
 }
@@ -557,7 +686,13 @@ bool Device::close() {
         TT_THROW("Cannot close device {} that has not been initialized!", this->id_);
     }
 
-    tt::tt_metal::MetalContext::instance().get_service_core_manager().impl().on_device_close(this->id_);
+    host_capture::end_run(MetalContext::instance(this->get_context_id()), *this);
+    this->invalidate_smc_dispatch_telemetry_control();
+
+    tt::tt_metal::MetalContext::instance(this->get_context_id())
+        .get_service_core_manager()
+        .impl()
+        .on_device_close(this->id_);
 
     this->disable_and_clear_program_cache();
     this->set_program_cache_misses_allowed(true);
@@ -567,10 +702,13 @@ bool Device::close() {
     this->ethernet_cores_.clear();
     this->command_queue_programs_.clear();
     this->command_queues_.clear();
-    this->sysmem_manager_.reset();
-    this->optimal_dram_bank_to_logical_worker_assignment_.clear();
-    this->optimal_dram_bank_to_logical_worker_assignment_noc_.reset();
-    this->optimal_dram_bank_to_logical_worker_assignment_grid_size_.reset();
+    destroy_host_cqs();
+    {
+        std::lock_guard<std::mutex> lock(optimal_dram_bank_to_logical_worker_assignment_mutex_);
+        this->optimal_dram_bank_to_logical_worker_assignment_.clear();
+        this->optimal_dram_bank_to_logical_worker_assignment_noc_.reset();
+        this->optimal_dram_bank_to_logical_worker_assignment_grid_size_.reset();
+    }
 
     // Clean up shared memory stats provider
     this->shm_stats_provider_.reset();
@@ -617,7 +755,10 @@ CoreCoord Device::compute_with_storage_grid_size() const {
     auto grid = tt::get_compute_grid_size(MetalEnvAccessor(*env_).impl(), id_, num_hw_cqs_, dispatch_core_config);
     // Cap to FD-mode grid when service cores are claimed — prevents SD workloads
     // from targeting dispatch-column cores running persistent service kernels.
-    if (auto safe = MetalContext::instance().get_service_core_manager().impl().get_safe_compute_grid(id_)) {
+    if (auto safe = MetalContext::instance(this->get_context_id())
+                        .get_service_core_manager()
+                        .impl()
+                        .get_safe_compute_grid(id_)) {
         grid.x = std::min(grid.x, safe->x);
         grid.y = std::min(grid.y, safe->y);
     }
@@ -642,6 +783,11 @@ CoreCoord Device::virtual_noc0_coordinate(uint8_t noc_index, CoreCoord coord) co
 CoreCoord Device::physical_worker_core_from_logical_core(const CoreCoord& logical_core) const {
     const metal_SocDescriptor& soc_desc = MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(this->id_);
     return soc_desc.get_physical_tensix_core_from_logical(logical_core);
+}
+
+CoreCoord Device::physical_eth_core_from_logical_core(const CoreCoord& logical_core) const {
+    const metal_SocDescriptor& soc_desc = MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(this->id_);
+    return soc_desc.get_physical_ethernet_core_from_logical(logical_core);
 }
 
 std::vector<CoreCoord> Device::worker_cores_from_logical_cores(const std::vector<CoreCoord>& logical_cores) const {
@@ -673,6 +819,13 @@ CoreCoord Device::virtual_core_from_physical_core(const CoreCoord& physical_coor
 
 CoreCoord Device::worker_core_from_logical_core(const CoreCoord& logical_core) const {
     return this->virtual_core_from_logical_core(logical_core, CoreType::WORKER);
+}
+
+CoreCoord Device::logical_core_from_worker_core(const CoreCoord& virtual_coord) const {
+    const auto& soc_desc = MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(this->id_);
+    tt::umd::CoreCoord coord{{virtual_coord.x, virtual_coord.y}, tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED};
+    auto logical = soc_desc.translate_coord_to(coord, tt::CoordSystem::LOGICAL);
+    return CoreCoord{logical.x, logical.y};
 }
 
 CoreCoord Device::ethernet_core_from_logical_core(const CoreCoord& logical_core) const {
@@ -755,23 +908,64 @@ std::optional<DeviceAddr> Device::lowest_occupied_compute_l1_address(
     return default_allocator_->get_lowest_occupied_l1_address(0);
 }
 
-HWCommandQueue& Device::command_queue(std::optional<uint8_t> cq_id) {
-    detail::DispatchStateCheck(using_fast_dispatch_);
+HWCommandQueue& Device::command_queue(uint8_t cq_id) {
+    MetalContext::instance(this->get_context_id()).device_manager()->check_dispatch_mode(using_fast_dispatch_);
     TT_FATAL(using_fast_dispatch_, "Fast dispatch must be enabled to use command_queue");
-    auto actual_cq_id = cq_id.value_or(GetCurrentCommandQueueIdForThread());
-    TT_FATAL(actual_cq_id < command_queues_.size(), "cq_id {} is out of range", actual_cq_id);
+    TT_FATAL(cq_id < command_queues_.size(), "cq_id {} is out of range", cq_id);
     TT_FATAL(this->is_initialized(), "Device has not been initialized, did you forget to call InitializeDevice?");
-    return *command_queues_[actual_cq_id];
+    return *command_queues_[cq_id];
 }
 
-SystemMemoryManager& Device::sysmem_manager() {
-    // SystemMemoryManager handles mock devices internally with stubs
-    // For mock devices, ensure lazy initialization if not already done
-    if (!sysmem_manager_) {
-        sysmem_manager_ = std::make_unique<SystemMemoryManager>(context_->get_context_id(), this->id_, 1);
+void Device::create_host_cqs() {
+    // A lazily created set may exist; its CQs must go before their backing.
+    destroy_host_cqs();
+    // Build locally so a throw leaves the device without CQs rather than with a partial set.
+    std::unique_ptr<CqBacking> backing =
+        CqBacking::create(MetalEnvAccessor(*env_).impl(), *context_, this->id_, this->num_hw_cqs());
+    const std::vector<SystemMemoryCQInterface> cq_interfaces = backing->make_cq_interfaces(this->num_hw_cqs());
+    std::vector<std::unique_ptr<HostCq>> cqs;
+    cqs.reserve(cq_interfaces.size());
+    for (size_t i = 0; i < cq_interfaces.size(); i++) {
+        cqs.push_back(std::make_unique<HostCq>(*backing, static_cast<uint8_t>(i), cq_interfaces[i]));
     }
-    return *sysmem_manager_;
+    cq_backing_ = std::move(backing);
+    host_cqs_ = std::move(cqs);
 }
+
+void Device::destroy_host_cqs() {
+    host_cqs_.clear();
+    cq_backing_.reset();
+}
+
+CqBacking& Device::cq_backing() {
+    // Mock and emulated devices skip init_command_queue_host, so theirs are created here on first use.
+    if (!cq_backing_) {
+        create_host_cqs();
+    }
+    return *cq_backing_;
+}
+
+HostCq& Device::host_cq(uint8_t cq_id) {
+    cq_backing();
+    TT_ASSERT(cq_id < host_cqs_.size(), "CQ {} is out of range: device {} has {} CQs", cq_id, id_, host_cqs_.size());
+    return *host_cqs_[cq_id];
+}
+
+SystemMemoryManager& Device::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
+
+namespace {
+
+Device& as_device(IDevice& device) {
+    auto* concrete = dynamic_cast<Device*>(&device);
+    TT_FATAL(concrete != nullptr, "Device {} has no host CQs; pass a single device", device.id());
+    return *concrete;
+}
+
+}  // namespace
+
+HostCq& host_cq(IDevice& device, uint8_t cq_id) { return as_device(device).host_cq(cq_id); }
+
+CqBacking& cq_backing(IDevice& device) { return as_device(device).cq_backing(); }
 
 void Device::enable_program_cache() {
     log_info(tt::LogMetal, "Enabling program cache on device {}", this->id_);
@@ -790,12 +984,6 @@ void Device::disable_and_clear_program_cache() {
     program_cache_.clear();
 }
 std::size_t Device::num_program_cache_entries() { return program_cache_.num_entries(); }
-
-// NOLINTNEXTLINE(readability-make-member-function-const)
-void Device::mark_allocations_unsafe() { this->allocator_impl()->mark_allocations_unsafe(); }
-
-// NOLINTNEXTLINE(readability-make-member-function-const)
-void Device::mark_allocations_safe() { this->allocator_impl()->mark_allocations_safe(); }
 
 CoreCoord Device::virtual_program_dispatch_core(uint8_t cq_id) const {
     if (cq_id >= this->command_queues_.size() || !this->command_queues_[cq_id]) {
@@ -852,20 +1040,24 @@ void Device::reset_sub_device_stall_group() {
     TT_FATAL(false, "reset_sub_device_stall_group is deprecated for device");
 }
 
-std::vector<CoreCoord> Device::get_optimal_dram_bank_to_logical_worker_assignment(NOC noc) {
+std::vector<CoreCoord> Device::get_optimal_dram_bank_to_logical_worker_assignment(NOC noc) const {
     // Top level function that users (ex: Op Writers) can use to assign Tensix Worker cores
     // as DRAM readers or writers. Returns logical coordinates of optimally placed workers.
     // This function queries Physical Coordinates (only exposed directly to the Device class)
     // and passes them to logic in core_assignment.cpp to derive the most optimal core placement
     // based on architecture specific logic and Physical Grid configuration.
     const auto noc_tag = static_cast<std::uint8_t>(noc);
-    auto compute_with_storage_grid_size = this->compute_with_storage_grid_size();
-    if (!this->optimal_dram_bank_to_logical_worker_assignment_.empty() &&
-        this->optimal_dram_bank_to_logical_worker_assignment_noc_ == noc_tag &&
-        this->optimal_dram_bank_to_logical_worker_assignment_grid_size_ == compute_with_storage_grid_size) {
-        return this->optimal_dram_bank_to_logical_worker_assignment_;
+    const auto compute_with_storage_grid_size = this->compute_with_storage_grid_size();
+    {
+        std::lock_guard<std::mutex> lock(optimal_dram_bank_to_logical_worker_assignment_mutex_);
+        if (!this->optimal_dram_bank_to_logical_worker_assignment_.empty() &&
+            this->optimal_dram_bank_to_logical_worker_assignment_noc_ == noc_tag &&
+            this->optimal_dram_bank_to_logical_worker_assignment_grid_size_ == compute_with_storage_grid_size) {
+            return this->optimal_dram_bank_to_logical_worker_assignment_;
+        }
     }
-    this->optimal_dram_bank_to_logical_worker_assignment_.clear();
+    // Build the assignment locally so a failure leaves the published cache intact, and so the mutex
+    // is not held across the grid walk.
 
     uint32_t full_grid_size_x = this->grid_size().x;
     uint32_t full_grid_size_y = this->grid_size().y;
@@ -885,6 +1077,7 @@ std::vector<CoreCoord> Device::get_optimal_dram_bank_to_logical_worker_assignmen
         noc_translation_enabled && (hal.get_virtualized_core_types().contains(dev_msgs::AddressableCoreType::DRAM));
     const metal_SocDescriptor& soc_d = MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(this->id());
     std::vector<CoreCoord> dram_phy_coords;
+    dram_phy_coords.reserve(num_dram_banks);
     for (int i = 0; i < num_dram_banks; ++i) {
         auto dram_core = this->dram_core_from_dram_channel(i, noc);
         if (dram_is_virtualized) {
@@ -915,6 +1108,8 @@ std::vector<CoreCoord> Device::get_optimal_dram_bank_to_logical_worker_assignmen
     // Do not use soc_desc.translate_coord_to(NOC0, LOGICAL): that numbers all Tensix cores including
     // dispatch columns. Also do not split x/y lookups via worker_phy_x/y alone: (phys_x, phys_y) must
     // match physical_worker_core_from_logical_core((lx, ly)) as a pair.
+    std::vector<CoreCoord> assignment;
+    assignment.reserve(physical_worker_cores.size());
     for (const auto& physical_worker_core : physical_worker_cores) {
         bool found = false;
         uint32_t logical_x = 0;
@@ -945,8 +1140,16 @@ std::vector<CoreCoord> Device::get_optimal_dram_bank_to_logical_worker_assignmen
             logical_y,
             num_cores_x,
             num_cores_y);
-        this->optimal_dram_bank_to_logical_worker_assignment_.push_back(CoreCoord(logical_x, logical_y));
+        assignment.push_back(CoreCoord(logical_x, logical_y));
     }
+    std::lock_guard<std::mutex> lock(optimal_dram_bank_to_logical_worker_assignment_mutex_);
+    // Another thread may have published this same key while we computed.
+    if (!this->optimal_dram_bank_to_logical_worker_assignment_.empty() &&
+        this->optimal_dram_bank_to_logical_worker_assignment_noc_ == noc_tag &&
+        this->optimal_dram_bank_to_logical_worker_assignment_grid_size_ == compute_with_storage_grid_size) {
+        return this->optimal_dram_bank_to_logical_worker_assignment_;
+    }
+    this->optimal_dram_bank_to_logical_worker_assignment_ = std::move(assignment);
     this->optimal_dram_bank_to_logical_worker_assignment_noc_ = noc_tag;
     this->optimal_dram_bank_to_logical_worker_assignment_grid_size_ = compute_with_storage_grid_size;
     return this->optimal_dram_bank_to_logical_worker_assignment_;
@@ -990,59 +1193,20 @@ void Device::unregister_program(detail::ProgramImpl* program) {
 uint64_t Device::get_total_cb_allocated() const {
     std::lock_guard<std::mutex> lock(active_programs_mutex_);
 
-    // For PHYSICAL CB tracking accounting for address reuse:
-    // Collect L1 regions per core and merge overlapping addresses
-    // This handles cached/traced programs that share the same physical L1 addresses on the same core
-
-    std::map<CoreCoord, std::vector<std::pair<uint64_t, uint64_t>>> device_regions_per_core;
-
+    // Merge identical core ranges before expanding their address unions to individual cores.
+    // Nonidentical overlapping ranges are still merged per core, preserving physical address reuse.
+    std::map<CoreRange, std::vector<std::pair<uint64_t, uint64_t>>> regions_per_range;
     for (const auto* program : active_programs_) {
-        size_t num_devices = program->get_num_cb_devices();
-
-        // Get L1 regions per core for this program on this device
-        auto program_regions = program->get_cb_l1_regions_per_core(this->id(), num_devices);
-
-        // Merge into device-wide map
-        for (const auto& [core, regions] : program_regions) {
-            auto& core_regions = device_regions_per_core[core];
-            core_regions.insert(core_regions.end(), regions.begin(), regions.end());
-        }
+        program->merge_cb_l1_regions_by_core_range(regions_per_range);
     }
+    const auto device_regions_per_core = detail::ProgramImpl::expand_cb_l1_regions_per_core(regions_per_range);
 
-    // Merge overlapping regions per core to get actual physical usage
     uint64_t total_physical = 0;
-
-    for (auto& [core, regions] : device_regions_per_core) {
-        if (regions.empty()) {
-            continue;
-        }
-
-        // Sort by start address
-        std::sort(regions.begin(), regions.end());
-
-        // Merge overlapping ranges
-        std::vector<std::pair<uint64_t, uint64_t>> merged;
-        merged.push_back(regions[0]);
-
-        for (size_t i = 1; i < regions.size(); i++) {
-            auto& last = merged.back();
-            const auto& current = regions[i];
-
-            if (current.first <= last.second) {
-                // Overlapping - merge
-                last.second = std::max(last.second, current.second);
-            } else {
-                // Non-overlapping - add new region
-                merged.push_back(current);
-            }
-        }
-
-        // Sum merged regions for this core
-        for (const auto& [start, end] : merged) {
+    for (const auto& [core, regions] : device_regions_per_core) {
+        for (const auto& [start, end] : regions) {
             total_physical += (end - start);
         }
     }
-
     return total_physical;
 }
 

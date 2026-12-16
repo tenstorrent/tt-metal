@@ -10,9 +10,10 @@
 #include <optional>
 #include <tt-metalium/experimental/lightmetal/lightmetal_binary.hpp>
 
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/circular_buffer.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer.hpp>
 
 #include "impl/kernels/kernel.hpp"
 
@@ -132,6 +133,7 @@ private:
     bool show_reads_ = false;
     bool disable_checking_ = false;
 
+    std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_device_owner_;
     tt::tt_metal::IDevice* device_ = nullptr;
 
     // Object maps for storing objects by global_id

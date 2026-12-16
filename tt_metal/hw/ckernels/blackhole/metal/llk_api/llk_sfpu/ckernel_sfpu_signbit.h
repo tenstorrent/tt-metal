@@ -6,11 +6,11 @@
 #pragma once
 
 #include "ckernel.h"
+#include "llk_math_eltwise_unary_sfpu.h"
 #include "sfpi.h"
 using namespace sfpi;
 
 namespace ckernel::sfpu {
-
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_signbit() {
     // This uses SFPLOADMACRO to achieve a throughput of 1 cycle per input row.
@@ -77,6 +77,7 @@ inline void calculate_signbit_int32() {
 }
 
 inline void signbit_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
     // InstructionTemplate[0]
     TTI_SFPSHFT2(-31 & 0xfff, 0, 12, sfpi::SFPSHFT2_MOD1_SHFT_IMM);
@@ -106,6 +107,7 @@ inline void signbit_init() {
 }
 
 inline void signbit_int32_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
     // InstructionTemplate[0]
     TTI_SFPSHFT2(-31 & 0xfff, 0, 12, sfpi::SFPSHFT2_MOD1_SHFT_IMM);

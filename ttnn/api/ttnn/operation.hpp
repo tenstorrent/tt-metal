@@ -8,9 +8,9 @@
 #include <ttnn/tensor/tensor.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt_stl/reflection.hpp>
 
 #include "ttnn/config.hpp"
@@ -21,13 +21,13 @@ namespace tt::tt_metal::operation {
 using Hash = ttsl::hash::hash_t;
 
 template <typename OperationType, typename... Types>
-static Hash hash_operation(const Types&... objects) {
+Hash hash_operation(const Types&... objects) {
     return ttsl::hash::hash_objects_with_default_seed(ttsl::hash::type_hash<OperationType>, objects...);
 }
 
-using Tensors = std::vector<Tensor>;
-using OptionalTensors = std::vector<std::optional<Tensor>>;
-using OptionalConstTensors = std::vector<std::optional<const Tensor>>;
+using Tensors = std::vector<ttnn::Tensor>;
+using OptionalTensors = std::vector<std::optional<ttnn::Tensor>>;
+using OptionalConstTensors = std::vector<std::optional<const ttnn::Tensor>>;
 
 template <typename... Args>
 struct last_type;
@@ -90,6 +90,9 @@ struct program_output_helper<ProgramType, false> {
 
 template <typename ProgramType>
 using ProgramOutputTensors = typename program_output_helper<ProgramType>::type;
+
+// Peak DRAM bandwidth in decimal GB/s (1e9 bytes/s) used by OpPerformanceModelGeneral.
+float peak_dram_bandwidth_gb_per_s(tt::ARCH arch);
 
 template <class OutputTensorsT = Tensors>
 struct OpPerformanceModelGeneral {

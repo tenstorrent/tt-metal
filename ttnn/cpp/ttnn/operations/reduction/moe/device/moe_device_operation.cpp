@@ -45,6 +45,14 @@ void MoeDeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(args.output_memory_config.is_sharded() == false, "Sharded implementation not supported yet");
     TT_FATAL(input_tensor.layout() == Layout::TILE, "The input must be in tiled format");
+    // The compute kernel unpacks every input as bfloat16; any other dtype hangs the device.
+    TT_FATAL(
+        input_tensor.dtype() == DataType::BFLOAT16 && expert_mask_tensor.dtype() == DataType::BFLOAT16 &&
+            topk_mask_tensor.dtype() == DataType::BFLOAT16,
+        "input, expert_mask and topk_mask must be BFLOAT16, got {}, {} and {}",
+        input_tensor.dtype(),
+        expert_mask_tensor.dtype(),
+        topk_mask_tensor.dtype());
 
     auto is_row_broadcastable_mask = [](const auto& shape, uint32_t expected_last_dim) {
         if (shape.rank() == 0 || shape[-1] != expected_last_dim) {
@@ -75,7 +83,7 @@ void MoeDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(expert_shape[-2] == 32, "Expert shape inner dim must be padded to 32, got {}", expert_shape[-2]);
 }
 
-TensorSpec MoeDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec MoeDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     if (tensor_args.preallocated_output.has_value()) {
         return tensor_args.preallocated_output->tensor_spec();
@@ -84,7 +92,7 @@ TensorSpec MoeDeviceOperation::compute_output_specs(
     const auto& input_tensor = tensor_args.input;
     auto output_shape = input_tensor.logical_shape();
     output_shape[-1] = 1;
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         output_shape, TensorLayout(input_tensor.dtype(), PageConfig(Layout::TILE), args.output_memory_config));
 }
 

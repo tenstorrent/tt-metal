@@ -19,7 +19,7 @@ struct MoveDeviceOperation {
     using operation_attributes_t = ttnn::prim::qsr::MoveOperationAttributes;
     using tensor_args_t = ttnn::prim::qsr::MoveTensorArgs;
     using tensor_return_value_t = Tensor;
-    using spec_return_value_t = ttnn::TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
 
     using program_factory_t = std::variant<MoveProgramFactory, MoveOverlapProgramFactory, MoveShardedProgramFactory>;
 
@@ -51,5 +51,6 @@ ttnn::prim::qsr::MoveDeviceOperation::tensor_return_value_t move(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const tt::tt_metal::MemoryConfig& output_mem_config,
-    const ttnn::prim::qsr::MoveOpParallelizationStrategy& move_op_parallelization_strategy);
+    const ttnn::prim::qsr::MoveOpParallelizationStrategy& move_op_parallelization_strategy,
+    bool src_and_dst_overlap = false);
 }  // namespace ttnn::prim::qsr

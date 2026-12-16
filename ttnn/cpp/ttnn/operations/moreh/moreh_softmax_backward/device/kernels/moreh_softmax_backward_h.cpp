@@ -6,92 +6,102 @@
 
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "ttnn/kernel/compute/moreh_common.hpp"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
     constexpr uint32_t onetile = 1;
 
-    constexpr auto cb_y = tt::CBIndex::c_0;
-    CircularBuffer cb_y_obj(cb_y);
-    constexpr auto cb_dy = tt::CBIndex::c_1;
-    CircularBuffer cb_dy_obj(cb_dy);
-    constexpr auto cb_bcast_scaler = tt::CBIndex::c_2;
-    constexpr auto cb_mask = tt::CBIndex::c_3;
-    CircularBuffer cb_mask_obj(cb_mask);
-    constexpr auto cb_dx = tt::CBIndex::c_16;
-    CircularBuffer cb_dx_obj(cb_dx);
+    DataflowBuffer dfb_y_obj(dfb::y);
+    DataflowBuffer dfb_dy_obj(dfb::dy);
 
-    constexpr auto cb_ydy = tt::CBIndex::c_24;  // y * dy
-    CircularBuffer cb_ydy_obj(cb_ydy);
-    constexpr auto cb_sum = tt::CBIndex::c_25;
-    CircularBuffer cb_sum_obj(cb_sum);
-    constexpr auto cb_inter2 = tt::CBIndex::c_26;
-    CircularBuffer cb_inter2_obj(cb_inter2);
+    DataflowBuffer dfb_sum_obj(dfb::sum);
+    DataflowBuffer dfb_mask_obj(dfb::mask);
+    DataflowBuffer dfb_scaler_obj(dfb::scaler);
+    DataflowBuffer dfb_ydy_obj(dfb::ydy);
+    DataflowBuffer dfb_dy_m_sum_obj(dfb::dy_m_sum);
+    DataflowBuffer dfb_dx_obj(dfb::dx);
 
-    binary_op_init_common(cb_y, cb_bcast_scaler, cb_dx);
+    compute_kernel_hw_startup(dfb::y, dfb::scaler, dfb::dx);
 
-    uint32_t N = get_compile_time_arg_val(0);
-    uint32_t Ht = get_compile_time_arg_val(1);
+    uint32_t N = get_arg(args::N);
+    uint32_t Ht = get_arg(args::Ht);
+
+    dfb_mask_obj.wait_front(onetile);
+    dfb_scaler_obj.wait_front(onetile);
 
     for (uint32_t n = 0; n < N; ++n) {
 #ifdef LOG
         // sum(dy)
         if (Ht == 1) {
             // apply mask
-            mask_tile_to_cb(cb_dy_obj, cb_mask_obj, cb_inter2_obj, /*itile=*/0, /*mtile=*/0, /*pop=*/0, /*popm=*/0);
+            mask_tile_to_dfb<dfb::dy, dfb::mask, dfb::dy_m_sum>(
+                dfb_dy_obj,
+                dfb_mask_obj,
+                dfb_dy_m_sum_obj,
+                /*itile=*/0,
+                /*mtile=*/0,
+                /*pop=*/0,
+                /*popm=*/0);
 
-            compute_kernel_lib::reduce<PoolType::SUM, ReduceDim::REDUCE_COL, cb_inter2, cb_bcast_scaler, cb_sum>(
-                compute_kernel_lib::ReduceInputBlockShape::single());
+            compute_kernel_lib::reduce<PoolType::SUM, ReduceDim::REDUCE_COL, dfb::dy_m_sum, dfb::scaler, dfb::sum>(
+                dfb_dy_m_sum_obj, dfb_scaler_obj, dfb_sum_obj, compute_kernel_lib::ReduceInputBlockShape::single());
         } else {
-            constexpr auto cb_inter0 = tt::CBIndex::c_24;
+            // On this path the y*dy and sum buffers hold two partial sums instead; the second
+            // names below are handle aliases for those same two FIFOs, not extra buffers.
+            static constexpr auto dfb_inter0_id = dfb::ydy;
             compute_kernel_lib::reduce<
                 PoolType::SUM,
                 ReduceDim::REDUCE_COL,
-                cb_dy,
-                cb_bcast_scaler,
-                cb_inter0,
+                dfb::dy,
+                dfb::scaler,
+                dfb_inter0_id,
                 compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
-                compute_kernel_lib::ReduceInputBlockShape::col(Ht - 1));
+                dfb_dy_obj, dfb_scaler_obj, dfb_ydy_obj, compute_kernel_lib::ReduceInputBlockShape::col(Ht - 1));
 
-            constexpr auto cb_inter1 = tt::CBIndex::c_25;
-            CircularBuffer cb_inter1_obj(cb_inter1);
-            mask_tile_to_cb(
-                cb_dy_obj, cb_mask_obj, cb_inter1_obj, /*itile=*/Ht - 1, /*mtile=*/0, /*pop=*/0, /*popm=*/0);
+            static constexpr auto dfb_inter1_id = dfb::sum;
+            mask_tile_to_dfb<dfb::dy, dfb::mask, dfb_inter1_id>(
+                dfb_dy_obj,
+                dfb_mask_obj,
+                dfb_sum_obj,
+                /*itile=*/Ht - 1,
+                /*mtile=*/0,
+                /*pop=*/0,
+                /*popm=*/0);
 
-            constexpr auto cb_inter2 = tt::CBIndex::c_26;
-            compute_kernel_lib::reduce<PoolType::SUM, ReduceDim::REDUCE_COL, cb_inter1, cb_bcast_scaler, cb_inter2>(
-                compute_kernel_lib::ReduceInputBlockShape::single());
+            compute_kernel_lib::reduce<PoolType::SUM, ReduceDim::REDUCE_COL, dfb_inter1_id, dfb::scaler, dfb::dy_m_sum>(
+                dfb_sum_obj, dfb_scaler_obj, dfb_dy_m_sum_obj, compute_kernel_lib::ReduceInputBlockShape::single());
 
-            CircularBuffer cb_inter0_obj(cb_inter0);
-            add_tiles_to_cb(cb_inter0_obj, cb_inter2_obj, cb_sum_obj);
+            add_tiles_to_dfb<dfb_inter0_id, dfb::dy_m_sum, dfb::sum>(dfb_ydy_obj, dfb_dy_m_sum_obj, dfb_sum_obj);
         }
 
         // dy - sum * exp(y)
-        constexpr auto cb_exp = tt::CBIndex::c_24;  // y * dy
-        CircularBuffer cb_exp_obj(cb_exp);
-
+        static constexpr auto dfb_exp_id = dfb::ydy;  // the y * dy buffer, reused to hold exp(y)
         for (uint32_t w = 0; w < Ht; w += onetile) {
             // exp(y)
-            exp_tile_to_cb(cb_y_obj, cb_exp_obj, w, /*dst=*/0, /*pop=*/0);
+            exp_tile_to_dfb<dfb::y, dfb_exp_id>(dfb_y_obj, dfb_ydy_obj, w, /*pop=*/0);
 
             // sum * exp(y)
-            mul_tiles_bcast_rows_to_cb(cb_exp_obj, cb_sum_obj, cb_inter2_obj, 0, 0, /*pop0=*/1, /*pop1=*/0);
+            mul_tiles_bcast_rows_to_dfb<dfb_exp_id, dfb::sum, dfb::dy_m_sum>(
+                dfb_ydy_obj, dfb_sum_obj, dfb_dy_m_sum_obj, 0, 0, /*pop0=*/1, /*pop1=*/0);
 
             // dy - sum * exp(y)
-            sub_tiles_to_cb(cb_dy_obj, cb_inter2_obj, cb_dx_obj, w, 0, /*pop0=*/0, /*pop1=*/1);
+            sub_tiles_to_dfb<dfb::dy, dfb::dy_m_sum, dfb::dx>(
+                dfb_dy_obj, dfb_dy_m_sum_obj, dfb_dx_obj, w, 0, /*pop0=*/0, /*pop1=*/1);
         }
 
-        cb_sum_obj.pop_front(onetile);
-        cb_y_obj.pop_front(Ht);
-        cb_dy_obj.pop_front(Ht);
+        dfb_sum_obj.pop_front(onetile);
+        dfb_y_obj.pop_front(Ht);
+        dfb_dy_obj.pop_front(Ht);
 #else
         // step 1, compute y * dy
         for (uint32_t h = 0; h < Ht; ++h) {
             if (h == Ht - 1) {
-                mul_tiles_and_mask_tile_to_cb(
-                    cb_y_obj, cb_dy_obj, cb_mask_obj, cb_ydy_obj, h, h, 0, /*pop0=*/0, /*pop1=*/0, /*popm=*/0);
+                mul_tiles_and_mask_tile_to_dfb<dfb::y, dfb::dy, dfb::mask, dfb::ydy>(
+                    dfb_y_obj, dfb_dy_obj, dfb_mask_obj, dfb_ydy_obj, h, h, 0, /*pop0=*/0, /*pop1=*/0, /*popm=*/0);
             } else {
-                mul_tiles_to_cb(cb_y_obj, cb_dy_obj, cb_ydy_obj, h, h, /*pop0=*/0, /*pop1=*/0);
+                mul_tiles_to_dfb<dfb::y, dfb::dy, dfb::ydy>(
+                    dfb_y_obj, dfb_dy_obj, dfb_ydy_obj, h, h, /*pop0=*/0, /*pop1=*/0);
             }
         }
 
@@ -99,28 +109,37 @@ void kernel_main() {
         compute_kernel_lib::reduce<
             PoolType::SUM,
             ReduceDim::REDUCE_COL,
-            cb_ydy,
-            cb_bcast_scaler,
-            cb_sum,
-            compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop>(compute_kernel_lib::ReduceInputBlockShape::col(Ht));
+            dfb::ydy,
+            dfb::scaler,
+            dfb::sum,
+            compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop>(
+            dfb_ydy_obj, dfb_scaler_obj, dfb_sum_obj, compute_kernel_lib::ReduceInputBlockShape::col(Ht));
 
         // step 3, compute final result
         for (uint32_t h = 0; h < Ht; ++h) {
             // dy - sum
-            sub_tiles_bcast_rows_to_cb(cb_dy_obj, cb_sum_obj, cb_inter2_obj, h, 0, /*pop0=*/0, /*pop1=*/0);
+            sub_tiles_bcast_rows_to_dfb<dfb::dy, dfb::sum, dfb::dy_m_sum>(
+                dfb_dy_obj, dfb_sum_obj, dfb_dy_m_sum_obj, h, 0, /*pop0=*/0, /*pop1=*/0);
 
 #ifdef SOFTMAX
             // (dy - sum) * y
-            mul_tiles_to_cb(cb_y_obj, cb_inter2_obj, cb_dx_obj, h, 0, /*pop0=*/0, /*pop1=*/1);
+            mul_tiles_to_dfb<dfb::y, dfb::dy_m_sum, dfb::dx>(
+                dfb_y_obj, dfb_dy_m_sum_obj, dfb_dx_obj, h, 0, /*pop0=*/0, /*pop1=*/1);
 #else
             // -(dy - sum) * y
-            mul_tiles_and_negative_to_cb(cb_y_obj, cb_inter2_obj, cb_dx_obj, h, 0, /*pop0=*/0, /*pop1=*/1);
+            mul_tiles_and_negative_to_dfb<dfb::y, dfb::dy_m_sum, dfb::dx>(
+                dfb_y_obj, dfb_dy_m_sum_obj, dfb_dx_obj, h, 0, /*pop0=*/0, /*pop1=*/1);
 #endif
         }
 
-        cb_sum_obj.pop_front(onetile);
-        cb_dy_obj.pop_front(Ht);
-        cb_y_obj.pop_front(Ht);
+        dfb_sum_obj.pop_front(onetile);
+        dfb_dy_obj.pop_front(Ht);
+        dfb_y_obj.pop_front(Ht);
 #endif
     }
+    // The mask and the reduce scaler are each a single tile pushed once by the reader and re-read on
+    // every iteration, so they are waited once up front. Pop them here to leave the buffers balanced:
+    // on Quasar the reader's DataflowBuffers wait for these pops when they go out of scope.
+    dfb_mask_obj.pop_front(onetile);
+    dfb_scaler_obj.pop_front(onetile);
 }

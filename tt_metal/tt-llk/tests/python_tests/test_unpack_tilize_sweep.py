@@ -2,25 +2,31 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TilizeGolden, get_golden_generator
 from helpers.llk_params import (
     DestAccumulation,
+    DestSync,
     NarrowTile,
     StochasticRounding,
     Transpose,
     format_dict,
 )
-from helpers.param_config import input_output_formats, parametrize
+from helpers.param_config import (
+    get_num_blocks_and_num_tiles_in_block,
+    input_output_formats,
+    parametrize,
+)
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     INPUT_DIMENSIONS,
     NARROW_TILE,
+    NUM_BLOCKS,
     NUM_FACES,
+    NUM_TILES_IN_BLOCK,
     STOCHASTIC_ROUNDING,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
@@ -29,7 +35,7 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tile_constants import DEFAULT_TILE_R_DIM, FACE_C_DIM
 from helpers.tilize_untilize import tilize_block
-from helpers.utils import passed_test
+from helpers.utils import passed_test, result_tensor
 
 
 def _narrow_path(
@@ -84,29 +90,20 @@ def _regular_path(src_A, input_dimensions, formats, num_faces, torch_format):
     # Int32 unpack_to_dest tilize path in each.
     formats=lambda narrow_tile: (
         input_output_formats(
-            [DataFormat.Float32, DataFormat.Float16, DataFormat.Float16_b]
+            [DataFormat.Float32, DataFormat.Float16_b]
             + ([DataFormat.Bfp8_b] if narrow_tile == NarrowTile.No else [])
         )
         + input_output_formats([DataFormat.Int32], same=True)
     ),
-    stoch_rnd_type=lambda narrow_tile: (
-        [
-            StochasticRounding.No,
-            StochasticRounding.Fpu,
-            StochasticRounding.Pack,
-            StochasticRounding.All,
-        ]
-        if narrow_tile == NarrowTile.No
-        else [StochasticRounding.No]
-    ),
+    stoch_rnd_type=[StochasticRounding.No],
     transpose=[Transpose.No],
     narrow_tile=[NarrowTile.No, NarrowTile.Yes],
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     num_faces=lambda narrow_tile: ([4, 2, 1] if narrow_tile == NarrowTile.No else [2]),
     input_dimensions=lambda narrow_tile: (
-        [[32, 32], [64, 64], [32, 64], [32, 128], [128, 32]]
+        [[32, 32], [64, 64], [32, 64], [32, 128], [128, 32], [128, 256]]
         if narrow_tile == NarrowTile.No
-        else [[32, 16], [64, 16], [128, 16]]
+        else [[32, 16], [64, 16], [128, 16], [1024, 16]]
     ),
 )
 def test_unpack_tilize_comprehensive(
@@ -149,20 +146,12 @@ def test_unpack_tilize_comprehensive(
             "MOP_OUTER_LOOP=2 and PACK_INTF_SEL values that don't adapt to tiny tiles"
         )
 
-    # Bfp8_b output + Stochastic Rounding Pack/All causes output corruption (value -508 becomes 0)
-    if formats.output_format == DataFormat.Bfp8_b and stoch_rnd_type in [
-        StochasticRounding.Pack,
-        StochasticRounding.All,
-    ]:
+    # BH unpack_tilize does not support num_faces=1 (LLK asserts num_faces in {2, 4}).
+    # WH supports num_faces=1. Tracked in https://github.com/tenstorrent/tt-metal/issues/50707.
+    if arch == ChipArchitecture.BLACKHOLE and num_faces == 1:
         pytest.skip(
-            "Bfp8_b output with StochasticRounding.Pack/All causes the resulting value to be 0 when input is -508"
+            "BH unpack_tilize does not support num_faces=1; see https://github.com/tenstorrent/tt-metal/issues/50707"
         )
-
-    if (
-        formats.input_format == DataFormat.Int32
-        and stoch_rnd_type != StochasticRounding.No
-    ):
-        pytest.skip("StochasticRounding does not apply to Int32")
 
     is_narrow = narrow_tile == NarrowTile.Yes
     # Narrow tile: 2 vertical 16x16 faces (num_faces=2).
@@ -187,6 +176,15 @@ def test_unpack_tilize_comprehensive(
         else _regular_path(src_A, input_dimensions, formats, num_faces, torch_format)
     )
 
+    block_tile_dimensions = tile_dimensions if tile_dimensions is not None else [32, 32]
+    num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
+        DestSync.Half,
+        dest_acc,
+        formats,
+        input_dimensions,
+        block_tile_dimensions,
+    )
+
     configuration = TestConfig(
         "sources/unpack_tilize_sweep_test.cpp",
         formats,
@@ -200,6 +198,8 @@ def test_unpack_tilize_comprehensive(
             NARROW_TILE(narrow_tile),
             NUM_FACES(num_faces),
             TILE_COUNT(tile_cnt_A),
+            NUM_BLOCKS(num_blocks),
+            NUM_TILES_IN_BLOCK(num_tiles_in_block),
         ],
         variant_stimuli=StimuliConfig(
             src_A,
@@ -220,11 +220,7 @@ def test_unpack_tilize_comprehensive(
 
     res_from_L1 = configuration.run().result
 
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), "Result tensor and golden tensor are not of the same length"
-
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"

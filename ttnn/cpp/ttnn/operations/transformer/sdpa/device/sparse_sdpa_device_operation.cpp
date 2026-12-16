@@ -3,50 +3,90 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/transformer/sdpa/device/sparse_sdpa_device_operation.hpp"
+#include "ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/device.hpp"
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <bit>
 
 namespace ttnn::prim {
 
 namespace {
 // All input invariants the program hash does NOT key on, so they can vary while hitting the same cached
-// program and must be re-checked on EVERY dispatch (miss AND hit). The hash keys only on q/indices shape+dtype
-// and kv dtype+memory_config — NOT on tensor layout, padding, q/indices buffer type/sharding, the kv logical
-// shape (its T rides on the kv TensorAccessor's RuntimeTensorShape runtime metadata, not a kernel scalar),
-// cache_batch_idx (a dynamic runtime arg), or device
-// placement. The accessors assume ROW_MAJOR, unpadded, DRAM, interleaved q/indices, so a cache hit with a
-// tiled/padded/L1/sharded/off-device tensor would otherwise run on wrong assumptions. K_DIM comes from q,
-// whose shape IS hashed, so it is pinned. Shared by validate_on_program_cache_miss and _hit.
+// program and must be re-checked on EVERY dispatch (miss AND hit). The hash keys only on q/indices shape+dtype,
+// q's buffer type, and kv dtype+memory_config — NOT on tensor layout, padding, indices buffer type, q/indices
+// sharding, the logical shape of a plain interleaved kv, cache_batch_idx (a dynamic runtime arg), or device
+// placement. The accessors assume ROW_MAJOR, unpadded, interleaved q/indices (q in DRAM or L1, indices in DRAM), so
+// a cache hit with a tiled/padded/sharded/L1-indices/off-device tensor would otherwise run on wrong assumptions. K_DIM
+// comes from q, whose shape IS hashed, so it is pinned. Shared by validate_on_program_cache_miss and _hit.
 void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
     const auto& q = t.q;
     const auto& kv = t.kv;
     const auto& idx = t.indices;
     TT_FATAL(
         q.device() == kv.device() && q.device() == idx.device(), "sparse_sdpa: all inputs must be on the same device");
-    // q and indices: ROW_MAJOR, DRAM, interleaved, unpadded (row-major paged-accessor assumptions).
+    // The hashed worker grid must still fit the first subdevice of whatever manager is active now.
+    auto* device = q.device();
+    const auto subdevice_cores =
+        device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().at(0));
+    TT_FATAL(attrs.worker_core_grid.num_cores() > 0, "sparse_sdpa requires at least one TENSIX worker core");
+    TT_FATAL(
+        subdevice_cores.contains(attrs.worker_core_grid),
+        "sparse_sdpa worker grid {} must be contained in the TENSIX cores {}",
+        attrs.worker_core_grid,
+        subdevice_cores);
+    if (t.attention_sink.has_value()) {
+        const auto& sink = t.attention_sink.value();
+        TT_FATAL(
+            sink.storage_type() == StorageType::DEVICE && sink.is_allocated(),
+            "Attention sink tensor must be on device");
+        TT_FATAL(sink.device() == q.device(), "Attention sink must be on the same device as Q");
+        TT_FATAL(sink.dtype() == DataType::BFLOAT16, "Attention sink must be BF16");
+        TT_FATAL(sink.layout() == Layout::ROW_MAJOR, "Attention sink must be ROW_MAJOR");
+        TT_FATAL(sink.memory_config().buffer_type() == BufferType::DRAM, "Attention sink must be in DRAM");
+        TT_FATAL(!sink.memory_config().is_sharded(), "Attention sink must be interleaved");
+        TT_FATAL(
+            sink.logical_shape() == ttnn::Shape({1, 1, 1, q.logical_shape()[1]}),
+            "Attention sink must have shape [1, 1, 1, H] matching Q heads");
+        TT_FATAL(sink.padded_shape() == sink.logical_shape(), "Attention sink must not be padded");
+    }
+
+    // q and indices: ROW_MAJOR, interleaved, unpadded (row-major paged-accessor assumptions). Indices live in
+    // DRAM; q may also sit in L1, where the reader's per-(head, token) row reads don't wait on DRAM latency.
+    TT_FATAL(
+        q.memory_config().buffer_type() == BufferType::DRAM || q.memory_config().buffer_type() == BufferType::L1,
+        "sparse_sdpa q must be in DRAM or L1");
+    TT_FATAL(idx.memory_config().buffer_type() == BufferType::DRAM, "sparse_sdpa indices must be in DRAM");
+    TT_FATAL(
+        attrs.output_mem_config.memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
+            (attrs.output_mem_config.buffer_type() == BufferType::DRAM ||
+             attrs.output_mem_config.buffer_type() == BufferType::L1),
+        "sparse_sdpa output must be interleaved in DRAM or L1, got {}",
+        attrs.output_mem_config);
     for (const Tensor* tp : {&q, &idx}) {
         TT_FATAL(tp->layout() == Layout::ROW_MAJOR, "sparse_sdpa q/indices must be ROW_MAJOR");
-        TT_FATAL(tp->memory_config().buffer_type() == BufferType::DRAM, "sparse_sdpa q/indices must be in DRAM");
         TT_FATAL(!tp->memory_config().is_sharded(), "sparse_sdpa q/indices must be interleaved");
         TT_FATAL(tp->padded_shape() == tp->logical_shape(), "sparse_sdpa q/indices must not be padded");
     }
     // kv: ROW_MAJOR and unpadded; may be interleaved OR ND-sharded DRAM (the accessor resolves the per-page
     // bank/shard either way — kv's DRAM/shard layout is pinned via the hashed kv.memory_config(), its
     // ROW_MAJOR layout and padding are not).
-    TT_FATAL(kv.layout() == Layout::ROW_MAJOR, "sparse_sdpa kv must be ROW_MAJOR");
-    TT_FATAL(kv.padded_shape() == kv.logical_shape(), "sparse_sdpa kv must not be padded");
+    TT_FATAL(kv.layout() == Layout::ROW_MAJOR, "sparse_sdpa KV cache must be ROW_MAJOR");
+    TT_FATAL(kv.padded_shape() == kv.logical_shape(), "sparse_sdpa KV cache must not be padded");
+    TT_FATAL(kv.memory_config().buffer_type() == BufferType::DRAM, "sparse_sdpa KV cache must be in DRAM");
     const uint32_t K_DIM = q.logical_shape()[3];
     const auto kvs = kv.logical_shape();
     // kv is [B,1,T,K_DIM]: B == 1 normally; when indexed (cache_batch_idx set) B is the cache's batch slots
     // and cache_batch_idx selects one. q is always batch-1, so the selected slot serves the whole query.
+    const uint32_t expected_kv_width =
+        attrs.has_scaled_kv() ? ::sparse_sdpa::packed_kv_payload_bytes(K_DIM, attrs.v_dim) : K_DIM;
     TT_FATAL(
-        kvs.rank() == 4 && kvs[1] == 1 && kvs[3] == K_DIM,
-        "kv must be [B,1,T,K_DIM] with K_DIM matching q ({})",
-        K_DIM);
+        kvs.rank() == 4 && kvs[1] == 1 && kvs[3] == expected_kv_width,
+        "kv must be [B,1,T,{}] (got {})",
+        expected_kv_width,
+        kvs);
     TT_FATAL(kvs[2] > 0, "kv T (cache length) must be > 0");
     const uint32_t B = kvs[0];
     if (attrs.cache_batch_idx.has_value()) {
@@ -70,7 +110,7 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     const auto& kv = t.kv;
     const auto& idx = t.indices;
 
-    TT_FATAL(tt::tt_metal::hal::get_arch() == tt::ARCH::BLACKHOLE, "sparse_sdpa is Blackhole-only");
+    TT_FATAL(q.device()->arch() == tt::ARCH::BLACKHOLE, "sparse_sdpa is Blackhole-only");
 
     // dtypes. q and kv may each be bf16 or fp8_e4m3 — fp8 halves that input's K/Q-gather bytes; the reader
     // gathers it row-major and compute tilizes fp8 -> bfp8_b cb_*_in (near-lossless, also halves the L1).
@@ -79,12 +119,29 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     const bool q_is_fp8 = (q.dtype() == DataType::FP8_E4M3);
     TT_FATAL(q.dtype() == DataType::BFLOAT16 || q_is_fp8, "q must be bf16 or fp8_e4m3");
     TT_FATAL(kv.dtype() == DataType::BFLOAT16 || kv_is_fp8, "kv must be bf16 or fp8_e4m3");
+    switch (attrs.kv_format) {
+        case transformer::SparseKVFormat::BF16:
+            TT_FATAL(kv.dtype() == DataType::BFLOAT16, "BF16 sparse KV format requires bfloat16 storage");
+            break;
+        case transformer::SparseKVFormat::FP8_E4M3:
+            TT_FATAL(kv_is_fp8, "FP8_E4M3 sparse KV format requires fp8_e4m3 storage");
+            break;
+        case transformer::SparseKVFormat::SCALED_FP8:
+            TT_FATAL(kv_is_fp8, "SCALED_FP8 sparse KV format requires fp8_e4m3 byte storage");
+            break;
+    }
+    if (attrs.has_scaled_kv()) {
+        TT_FATAL(
+            attrs.v_dim % ::sparse_sdpa::SCALE_BLOCK_WIDTH == 0,
+            "scaled KV v_dim must be divisible by {}",
+            ::sparse_sdpa::SCALE_BLOCK_WIDTH);
+        TT_FATAL(
+            ::sparse_sdpa::scaled_kv_rope_offset_is_aligned(attrs.v_dim),
+            "scaled KV scale/RoPE boundary must be {}-byte aligned (got v_dim={})",
+            ::sparse_sdpa::PACKED_FIELD_ADDRESS_UNIT_BYTES,
+            attrs.v_dim);
+    }
     TT_FATAL(idx.dtype() == DataType::UINT32, "indices must be uint32");
-
-    // kv DRAM residency is keyed by the hash (kv.memory_config()), so it is checked on miss only. The
-    // remaining layout/memory/padding/device invariants (q/indices layout+memory+padding, kv layout+padding,
-    // same-device) are NOT hashed and are checked in validate_non_hashed (called below, run on miss AND hit).
-    TT_FATAL(kv.memory_config().buffer_type() == BufferType::DRAM, "sparse_sdpa kv must be in DRAM");
 
     const auto qs = q.logical_shape();
     const auto is = idx.logical_shape();
@@ -97,6 +154,19 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     // scale with H — so a too-large H simply fails CB allocation at program creation rather than here.
     constexpr uint32_t tile_h = tt::constants::TILE_HEIGHT;
     TT_FATAL(H % tile_h == 0 && H >= tile_h, "sparse_sdpa: H must be a multiple of {} (got {})", tile_h, H);
+    // Validate v_dim before validate_non_hashed derives the packed mixed-format row width. In particular,
+    // reject v_dim > K_DIM before the unsigned RoPE-width subtraction.
+    TT_FATAL(attrs.v_dim > 0 && attrs.v_dim <= K_DIM, "v_dim must be in (0, K_DIM={}] (got {})", K_DIM, attrs.v_dim);
+    TT_FATAL(
+        attrs.v_dim % tt::constants::TILE_WIDTH == 0,
+        "v_dim must be a multiple of {} (got {})",
+        tt::constants::TILE_WIDTH,
+        attrs.v_dim);
+    TT_FATAL(
+        K_DIM % tt::constants::TILE_WIDTH == 0,
+        "K_DIM (q/kv last dim) must be a multiple of {} (got {})",
+        tt::constants::TILE_WIDTH,
+        K_DIM);
     // All non-hashed invariants (q/indices/kv layout+memory+padding, kv shape, cache_batch_idx, same-device).
     // kv may be oversized: a persistent max-size cache whose logical T far exceeds the keys any query attends
     // to. No valid-length bound is needed — reads are index-driven (indices < populated length, sentinels mark
@@ -123,19 +193,6 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     const uint32_t TOPK = is[3];
     TT_FATAL(S > 0 && TOPK > 0, "S/TOPK must be > 0");
 
-    // V is the leading v_dim cols of the K_DIM-wide KV cache.
-    TT_FATAL(attrs.v_dim > 0 && attrs.v_dim <= K_DIM, "v_dim must be in (0, K_DIM={}] (got {})", K_DIM, attrs.v_dim);
-    TT_FATAL(
-        attrs.v_dim % tt::constants::TILE_WIDTH == 0,
-        "v_dim must be a multiple of {} (got {})",
-        tt::constants::TILE_WIDTH,
-        attrs.v_dim);
-    TT_FATAL(
-        K_DIM % tt::constants::TILE_WIDTH == 0,
-        "K_DIM (q/kv last dim) must be a multiple of {} (got {})",
-        tt::constants::TILE_WIDTH,
-        K_DIM);
-
     // k_chunk_size: multiple of the tile width (it tiles the key axis), divides TOPK
     constexpr uint32_t tile_w = tt::constants::TILE_WIDTH;
     TT_FATAL(
@@ -149,13 +206,18 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     // Row-byte alignment: each Q/K/index/output row is a DRAM page the reader DMAs from / the writer DMAs
     // to (and tensors are unpadded, so the page == one row). The row byte count must be a multiple of the
     // DRAM access alignment; that also covers the in-L1 row offsets (DRAM alignment >= L1 alignment).
-    // Each Q/K row is one DRAM page in its native dtype (fp8 -> 1 byte, bf16 -> 2). The output dtype
-    // matches q (compute_output_specs), so its row width uses q's element size.
-    const uint32_t dram_align = tt::tt_metal::hal::get_dram_alignment();
+    // Each Q/K row is one DRAM page in its native dtype (fp8 -> 1 byte, bf16 -> 2). The output is BF16
+    // (compute_output_specs).
+    const uint32_t dram_align = tt::tt_metal::experimental::get_device_properties(*q.device()).dram_alignment();
     TT_FATAL((K_DIM * q.element_size()) % dram_align == 0, "Q row bytes must be {}B aligned", dram_align);
-    TT_FATAL((K_DIM * kv.element_size()) % dram_align == 0, "K row bytes must be {}B aligned", dram_align);
+    if (!attrs.has_scaled_kv()) {
+        TT_FATAL(
+            (kv.logical_shape()[3] * kv.element_size()) % dram_align == 0,
+            "K row bytes must be {}B aligned",
+            dram_align);
+    }
     TT_FATAL((TOPK * idx.element_size()) % dram_align == 0, "indices row bytes must be {}B aligned", dram_align);
-    TT_FATAL((attrs.v_dim * q.element_size()) % dram_align == 0, "output row bytes must be {}B aligned", dram_align);
+    TT_FATAL((attrs.v_dim * sizeof(uint16_t)) % dram_align == 0, "output row bytes must be {}B aligned", dram_align);
 
     // fp8 q/kv tilizes through a 32-bit dest accumulator (fp8 unpacks to fp32 in DEST, packs to bf16/bfp8),
     // so it requires fp32_dest_acc_en. The op factory defaults it on for fp8 inputs (see sparse_sdpa.cpp).
@@ -170,14 +232,13 @@ SparseSDPAOperation::spec_return_value_t SparseSDPAOperation::compute_output_spe
     const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
     auto shape = t.q.logical_shape();  // [1, H, S, K_DIM]
     shape[3] = attrs.v_dim;            // [1, H, S, v_dim]
-    // Output dtype matches q (bf16 -> bf16, fp8_e4m3 -> fp8_e4m3): the final untilize packs the bf16
-    // accumulator to the output dtype (fp8 is a regular float8, not block-float, so it untilizes fine).
-    // The output is always DRAM-interleaved ROW_MAJOR — the writer drains it with per-head-row paged
-    // noc writes, so no caller-supplied memory_config is exposed (it could only ever be this).
-    const tt::tt_metal::MemoryConfig out_mem{
-        tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
-    return TensorSpec(
-        shape, tt::tt_metal::TensorLayout(t.q.dtype(), tt::tt_metal::PageConfig(Layout::ROW_MAJOR), out_mem));
+    // BF16 output for BF16 and FP8 q alike: the normalized accumulator packs to it straight from DEST.
+    // ROW_MAJOR and interleaved (DRAM or L1): the writer drains it with per-head-row paged noc writes through a
+    // TensorAccessor.
+    return tt::tt_metal::TensorSpec(
+        shape,
+        tt::tt_metal::TensorLayout(
+            tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), attrs.output_mem_config));
 }
 
 SparseSDPAOperation::tensor_return_value_t SparseSDPAOperation::create_output_tensors(
@@ -186,9 +247,9 @@ SparseSDPAOperation::tensor_return_value_t SparseSDPAOperation::create_output_te
 }
 
 ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
-    // dtypes + compute_kernel_config MUST be in the hash: q/kv may be bf16 or fp8_e4m3 (different CB
-    // formats, row byte widths, fp32-dest/unpack modes, and output dtype), and fp32_dest_acc_en changes
-    // the program. Same-shape-different-dtype (or -config) calls otherwise alias to one program and the
+    // kv_format + dtypes + compute_kernel_config MUST be in the hash: q/kv may be bf16 or fp8_e4m3 (different CB
+    // formats, row byte widths, and unpack modes), scaled FP8 changes row interpretation, and fp32_dest_acc_en
+    // changes the program. Same-shape-different-dtype (or -config) calls otherwise alias to one program and the
     // second silently reuses the first's kernel (wrong results).
     //
     // kv's shape is hashed ONLY when kv is sharded. For an INTERLEAVED kv the per-page address is
@@ -197,74 +258,46 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
     // tensor shape (the shard-grid strides), which is baked into the accessor at create time and is NOT
     // re-emitted on a cache-hit fast path — so a sharded kv MUST recompile when its shape changes, else a hit
     // would reuse stale strides and read the wrong banks. (K_DIM is pinned via q's hashed shape regardless.)
+    const auto plan = SparseSDPAProgramFactory::select_plan(attrs, t);
     return tt::tt_metal::operation::hash_operation<SparseSDPAOperation>(
         std::bit_cast<uint32_t>(attrs.scale),
         attrs.v_dim,
+        attrs.kv_format,
         attrs.k_chunk_size,
         attrs.compute_kernel_config,
         t.q.logical_shape(),
         t.q.dtype(),
+        // q's buffer type: its TensorAccessor compile-time args differ between DRAM and L1.
+        t.q.memory_config().buffer_type(),
         t.kv.dtype(),
         // kv.memory_config(): an ND-sharded kv produces different TensorAccessor compile-time args than an
         // interleaved one, so they must be distinct programs.
         t.kv.memory_config(),
-        // kv.logical_shape() when sharded (see above) OR block-cyclic: the block-cyclic remap bakes BC_SHARD_STRIDE_GAP
-        // (= T/sp - chunk_local) as a compile-time define, so the cache length T must be in the hash (a
-        // different cache size is a distinct program). A plain interleaved kv keeps T out of the hash (sentinel
-        // shape) so changing T does not recompile.
+        // kv.logical_shape() when sharded (see above) OR block-cyclic: the block-cyclic remap bakes its
+        // T-dependent stride gap as a compile-time argument, so the cache length T must be in the hash (a
+        // different cache size is a distinct program). A plain interleaved kv keeps T out of the hash by using
+        // a sentinel shape, so changing only T does not recompile (unless it changes the plan below).
         (t.kv.memory_config().is_sharded() || attrs.has_block_cyclic()) ? t.kv.logical_shape() : tt::tt_metal::Shape{},
-        // Only whether kv is indexed (not which slot): cache_batch_idx's VALUE is a dynamic runtime arg
-        // (see get_dynamic_runtime_args), so indexing into a different slot reuses the same program.
+        // Only whether kv is indexed (not which slot): cache_batch_idx's VALUE is re-applied per dispatch
+        // (see override_runtime_arguments), so indexing into a different slot reuses the same program.
         attrs.has_indexed_kv_cache(),
-        // Block-cyclic remap: enable gates a compile-time #ifdef; sp, chunk_local and the two T-derived stride
-        // gaps are ALL compile-time defines (so distinct sp/chunk_local/cache-size are distinct programs — T is
-        // hashed above). No runtime remap arg.
+        // Block-cyclic remap configuration is compile-time; distinct sp/chunk_local/cache-size values produce
+        // distinct programs (T is hashed above). No runtime remap arg.
         attrs.has_block_cyclic(),
         attrs.block_cyclic.has_value() ? attrs.block_cyclic->sp : 0u,
         attrs.block_cyclic.has_value() ? attrs.block_cyclic->chunk_local : 0u,
         t.indices.logical_shape(),
-        t.indices.dtype());
-}
-
-std::vector<tt::tt_metal::DynamicRuntimeArg> SparseSDPAOperation::get_dynamic_runtime_args(
-    const SparseSDPAParams& attrs,
-    const SparseSDPAInputs& t,
-    Tensor& /*output*/,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // kv_batch_page_offset = cache_batch_idx*T depends on the runtime SLOT (and T, which is NOT hashed for an
-    // interleaved kv), so the same program is reused across slots/T — create_descriptor bakes it at build time
-    // and on a program-cache HIT it would be STALE, so re-apply it from the current slot/T every dispatch. The
-    // block-cyclic remap needs NOTHING here: all its constants are compile-time defines (T is hashed for that
-    // path, so a different cache size is a different program). Non-indexed programs have nothing to re-apply.
-    const bool indexed = attrs.has_indexed_kv_cache();
-    if (!indexed) {
-        return {};
-    }
-    const uint32_t T = t.kv.logical_shape()[2];
-    const uint32_t kv_batch_page_offset = attrs.cache_batch_idx.value() * T;
-    const tt::tt_metal::CoreCoord grid = t.q.device()->compute_with_storage_grid_size();
-    const uint32_t num_cores = grid.x * grid.y;
-    // Arg slots/kernel indices are defined once in sparse_sdpa_rt (header), shared with the program factory's
-    // emit order so a reorder can't silently desync this re-apply path from the factory. The value is the same
-    // on every core but the slot is per-core, so emit one entry per core per kernel.
-    std::vector<tt::tt_metal::DynamicRuntimeArg> args;
-    args.reserve(static_cast<size_t>(2) * num_cores);
-    for (uint32_t i = 0; i < num_cores; ++i) {
-        const tt::tt_metal::CoreCoord core = {i % grid.x, i / grid.x};
-        args.push_back(
-            {sparse_sdpa_rt::kReaderKernelIdx,
-             core,
-             sparse_sdpa_rt::kReaderBatchOffsetArg,
-             kv_batch_page_offset,
-             /*is_common=*/false});
-        args.push_back(
-            {sparse_sdpa_rt::kWriterKernelIdx,
-             core,
-             sparse_sdpa_rt::kWriterBatchOffsetArg,
-             kv_batch_page_offset,
-             /*is_common=*/false});
-    }
-    return args;
+        t.indices.dtype(),
+        t.attention_sink,
+        attrs.worker_core_grid,
+        // The writer's output accessor differs between DRAM and L1.
+        attrs.output_mem_config,
+        // The plan depends on the free L1 (live L1 tensors) and on T, which the fields above do not pin.
+        plan.split_k,
+        plan.num_used,
+        plan.k_slabs,
+        plan.stage_pages,
+        plan.block_shift);
 }
 
 Tensor sparse_sdpa(
@@ -273,24 +306,37 @@ Tensor sparse_sdpa(
     const Tensor& indices,
     float scale,
     uint32_t v_dim,
+    transformer::SparseKVFormat kv_format,
     uint32_t k_chunk_size,
     ttnn::DeviceComputeKernelConfig compute_kernel_config,
     std::optional<uint32_t> cache_batch_idx,
-    std::optional<BlockCyclicLayout> block_cyclic) {
+    std::optional<BlockCyclicLayout> block_cyclic,
+    const std::optional<Tensor>& attention_sink,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
+    // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
+    auto* device = q.device();
+    const auto worker_core_grid = sub_core_grids.value_or(
+        device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().at(0)));
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             .scale = scale,
             .v_dim = v_dim,
+            .kv_format = kv_format,
             .k_chunk_size = k_chunk_size,
             .compute_kernel_config = compute_kernel_config,
             .cache_batch_idx = cache_batch_idx,
             .block_cyclic = block_cyclic,
+            .worker_core_grid = worker_core_grid,
+            .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
+                tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),
         },
         OperationType::tensor_args_t{
             .q = q,
             .kv = kv,
             .indices = indices,
+            .attention_sink = attention_sink,
         });
 }
 

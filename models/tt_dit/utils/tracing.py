@@ -10,15 +10,64 @@ import weakref
 from types import NoneType
 from typing import TYPE_CHECKING, Any, overload
 
+import torch
 from loguru import logger
 
 import ttnn
+from models.tt_dit.utils import tensor
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from typing import ClassVar
 
 _OMITTED = object()
+
+_live: weakref.WeakSet[Tracer] = weakref.WeakSet()
+
+
+class StateTensor:
+    """A persistent device buffer refreshed in place under tracing.
+
+    A ttnn trace bakes its inputs' absolute addresses, so a traced input must keep the same buffer
+    and only update its contents; untraced, ``update`` rebinds to the new value.
+    """
+
+    def __init__(self) -> None:
+        self._data: ttnn.Tensor | None = None
+
+    @property
+    def data(self) -> ttnn.Tensor | None:
+        return self._data
+
+    @property
+    def value(self) -> ttnn.Tensor | None:
+        return self._data
+
+    def update(
+        self,
+        value: torch.Tensor | ttnn.Tensor,
+        traced: bool,
+        dtype: ttnn.DataType = ttnn.bfloat16,
+        mesh_axes: list[int] | None = None,
+        device: ttnn.Device | None = None,
+    ) -> None:
+        """Update the state tensor with a new value.
+           If the tensor is used during tracing, the value is copied to (or used to initalize) the underlying tensor.
+
+        Args:
+            value: The new value to update the state tensor with.
+            traced: Whether the tensor is used during tracing.
+            dtype: The data type of the value.
+            mesh_axes: The mesh axes of the value.
+            device: The device of the value.
+        """
+        if torch.is_tensor(value):
+            assert device is not None, "device must be provided if using torch tensor"
+            value = tensor.from_torch(value, device=device, mesh_axes=mesh_axes, dtype=dtype)
+        if self._data is None or not traced:
+            self._data = value
+        else:
+            ttnn.copy(value, self._data)
 
 
 class Tracer:
@@ -110,6 +159,18 @@ class Tracer:
         self._kwargs: dict[str, Any] = {}
         self._outputs: Any = None
         self._trace_ids: tuple[ttnn.MeshTraceId, ...] | None = None
+        _live.add(self)
+
+    @staticmethod
+    def release_all() -> None:
+        """Release the captured trace of every live tracer."""
+        for tracer in list(_live):
+            try:
+                tracer.release_trace()
+            except RuntimeError as e:
+                # e.g. the tracer's mesh was closed; release_trace cleared its state before throwing
+                _live.discard(tracer)
+                logger.warning(f"could not release a trace: {e}")
 
     def __call__(
         self,
@@ -194,6 +255,8 @@ class Tracer:
         kwargs = _tree_map(_verify_value, kwargs, path_label="kwargs")
         self._args = _tree_map(self._tensor_to_device, args, path_label="args")
         self._kwargs = _tree_map(self._tensor_to_device, kwargs, path_label="kwargs")
+        _tree_map(_force_copy_compile, self._args, path_label="args")
+        _tree_map(_force_copy_compile, self._kwargs, path_label="kwargs")
 
         if self._prep_run:
             if self._clone_prep_inputs:
@@ -290,6 +353,19 @@ class Tracer:
             Tracer._traces_live[d.id()] -= 1
             ttnn.release_trace(d, trace_id)
 
+    def release_inputs(self) -> None:
+        """Drop the references to the last call's inputs, freeing the device memory they hold.
+
+        Only meaningful before a trace has been captured: afterwards the stored inputs are the
+        trace's own input buffers, which every execution writes through.
+        """
+        if self._trace_ids is not None:
+            msg = "inputs cannot be released once the trace has been captured"
+            raise RuntimeError(msg)
+
+        self._args = ()
+        self._kwargs = {}
+
     def release_function(self) -> None:
         """Drop the reference to the wrapped function.
 
@@ -373,6 +449,15 @@ def _is_tracer_valid_value(value: Any) -> bool:
     return False
 
 
+def _force_copy_compile(value: Any, *, path_label: str) -> None:
+    """Compile the copy that replay uses to refresh a device input; capture itself never runs it."""
+    del path_label
+    if isinstance(value, ttnn.Tensor):
+        scratch = ttnn.allocate_tensor_on_device(value.spec, value.device())
+        ttnn.copy(value, scratch)
+        ttnn.deallocate(scratch)
+
+
 def _clone_tensor(value: Any, *, path_label: str) -> Any:
     """Clone a tensor, passing through non-tensor values unchanged."""
     del path_label
@@ -382,7 +467,7 @@ def _clone_tensor(value: Any, *, path_label: str) -> Any:
 def _tree_map(f: Callable[..., Any], x: Any, /, *xs: Any, path_label: str) -> Any:
     """Apply a function to leaves of nested data structures.
 
-    Recursively traverses nested structures (tuples, lists, dicts) and applies
+    Recursively traverses nested structures (tuples, named ones included, lists, dicts) and applies
     the given function to corresponding leaf elements across all input structures.
 
     Args:
@@ -408,17 +493,18 @@ def _tree_map(f: Callable[..., Any], x: Any, /, *xs: Any, path_label: str) -> An
             msg = f"types of '{path_label}' should be the same: {type(x)} != {type(y)}"
             raise TypeError(msg)
 
-    if isinstance(x, tuple):
+    if isinstance(x, tuple) and all(isinstance(y, tuple) for y in xs):
         for y in xs:
             if len(x) != len(y):
                 msg = f"tuple lengths of '{path_label}' should be the same: {len(x)} != {len(y)}"
                 raise ValueError(msg)
 
-        return tuple(
+        items = [
             _tree_map(f, *elts, path_label=f"{path_label}[{i}]") for i, elts in enumerate(zip(x, *xs, strict=True))
-        )
+        ]
+        return type(x)(*items) if hasattr(type(x), "_fields") else tuple(items)
 
-    if isinstance(x, list):
+    if isinstance(x, list) and all(isinstance(y, list) for y in xs):
         for y in xs:
             if len(x) != len(y):
                 msg = f"list lengths of '{path_label}' should be the same: {len(x)} != {len(y)}"
@@ -426,7 +512,7 @@ def _tree_map(f: Callable[..., Any], x: Any, /, *xs: Any, path_label: str) -> An
 
         return [_tree_map(f, *elts, path_label=f"{path_label}[{i}]") for i, elts in enumerate(zip(x, *xs, strict=True))]
 
-    if isinstance(x, dict):
+    if isinstance(x, dict) and all(isinstance(y, dict) for y in xs):
         for y in xs:
             if x.keys() != y.keys():
                 msg = f"dict keys of '{path_label}' should be the same: {x.keys()} != {y.keys()}"
@@ -524,6 +610,10 @@ def traced_function(
     ``tracer_execute_on_capture``) are forwarded to the ``Tracer`` when tracing
     and stripped before calling the original function in the untraced path.
 
+    A wrapper-only ``tracer_trace_key`` kwarg selects which trace to capture/replay for a
+    given context, so one instance can hold several traces (e.g. the same step method captured
+    at two input shapes). It defaults to ``None`` and is never forwarded to the function.
+
     Args:
         _fn: The function to wrap when used without parentheses (``@traced_function``).
         device: Device for tracing. For methods, pass a callable
@@ -577,6 +667,10 @@ def traced_function(
             raise ValueError(msg)
 
         _tracers: weakref.WeakKeyDictionary[Any, Tracer] = weakref.WeakKeyDictionary()
+        # Set only when ``tracer_trace_key`` is used: one context holding several traces keyed by it
+        # — e.g. one method captured at multiple input shapes. Keeps ``_tracers`` (the default,
+        # one-per-context store) unchanged for callers that don't key.
+        _tracers_keyed: weakref.WeakKeyDictionary[Any, dict[Any, Tracer]] = weakref.WeakKeyDictionary()
         _tracers_auto: dict[tuple[int, ...], Tracer] = {}
         _auto_bind_names: tuple[str, ...] | None = None  # frozen on the first traced call
 
@@ -586,6 +680,9 @@ def traced_function(
         @functools.wraps(fn)
         def wrapper(*args: Any, traced: bool = False, **kwargs: Any) -> Any:
             nonlocal _auto_bind_names
+
+            # Wrapper-only: selects the trace for this context; never forwarded to fn or the Tracer.
+            trace_key = kwargs.pop("tracer_trace_key", None)
 
             # When injecting, accept either name but only one at a time. The kwarg is consumed
             # by the wrapper in every path — it is never forwarded to the wrapped function.
@@ -654,18 +751,23 @@ def traced_function(
                     )
                 return _tracers_auto[key](*bound.args, **bound.kwargs, **tracer_call_kwargs)
 
-            # Context-bound path: first arg is a non-tracer-valid context (e.g. self);
-            # bind it away and track one Tracer per instance.
+            # Context-bound path: first arg is a non-tracer-valid context (e.g. self); bind it away.
+            # Default (no trace_key) is one Tracer per instance in _tracers; a trace_key selects
+            # among several per instance in _tracers_keyed.
             if args and not isinstance(args[0], _TRACER_VALID_INPUT_TYPES):
                 context, rest = args[0], args[1:]
-                if _needs_new_tracer(_tracers.get(context)):
-                    _tracers[context] = Tracer(
+                if trace_key is None:
+                    store, store_key = _tracers, context
+                else:
+                    store, store_key = _tracers_keyed.setdefault(context, {}), trace_key
+                if _needs_new_tracer(store.get(store_key)):
+                    store[store_key] = Tracer(
                         functools.partial(fn, context),
                         device=_resolve_device(context),
                         prep_run=prep_run,
                         clone_prep_inputs=clone_prep_inputs,
                     )
-                return _tracers[context](*rest, **kwargs)
+                return store[store_key](*rest, **kwargs)
 
             # device= was supplied but the first positional argument is a valid Tracer input
             # (or absent), so there's no context to bind. Standalone functions should omit
@@ -680,6 +782,7 @@ def traced_function(
             raise TypeError(msg)
 
         wrapper._tracers = _tracers  # type: ignore[attr-defined]
+        wrapper._tracers_keyed = _tracers_keyed  # type: ignore[attr-defined]
         wrapper._tracers_auto = _tracers_auto  # type: ignore[attr-defined]
         return wrapper
 

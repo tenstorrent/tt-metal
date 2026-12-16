@@ -7,15 +7,18 @@
 #include <cmath>
 #include <filesystem>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt_stl/assert.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/experimental/quasar/tilize_with_val_padding/device/factories/tilize_with_val_padding_factory_helper.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim::qsr {
 
@@ -36,8 +39,10 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     tt::DataFormat output_cb_data_format = datatype_to_dataformat_converter(output.dtype());
     uint32_t output_single_tile_size = tt::tile_size(output_cb_data_format);
 
+    // Quasar unpacks Int32 only to Dest (SrcA/SrcB hold no 32-bit integer), which needs a 32-bit Dest.
     bool fp32_llk_acc = a.dtype() == DataType::FLOAT32 || a.dtype() == DataType::FP8_E4M3 ||
-                        output.dtype() == DataType::FP8_E4M3 || output.dtype() == DataType::BFLOAT8_B;
+                        output.dtype() == DataType::FP8_E4M3 || output.dtype() == DataType::BFLOAT8_B ||
+                        a.dtype() == DataType::INT32;
 
     int32_t num_tiles = output.physical_volume() / TILE_HW;
 
@@ -98,7 +103,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     const uint32_t num_leftover_Y = input_y - (input_y / TILE_HEIGHT * TILE_HEIGHT);
 
     const uint32_t num_input_tiles = num_tiles_per_block;
-    assert(num_input_tiles > 0);
+    TT_FATAL(num_input_tiles > 0, "tilize_with_val_padding: a row must contain at least one tile");
     const uint32_t num_output_tiles = num_tiles_per_block;
 
     uint32_t packed_pad_value = detail::get_packed_value(a, operation_attributes.pad_value);
@@ -158,7 +163,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
                   "num_blocks_w_diff",
                   "block_row_size",
                   "block_row_leftover_size"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     // ---- Writer (Metal 2.0 fork of writer_unary_interleaved_start_id) ----
@@ -171,13 +176,24 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
             .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     // ---- Compute (Metal 2.0 fork of tilize) ----
-    ComputeHardwareConfig compute_hw{.fp32_dest_acc_en = fp32_llk_acc};
+    ttnn::ComputeKernelConfig compute_config{
+        .math_fidelity = MathFidelity::HiFi4, .math_approx_mode = false, .fp32_dest_acc_en = fp32_llk_acc};
+    ComputeHardwareConfig compute_hw = ttnn::to_compute_hardware_config(compute_config);
     if (fp32_llk_acc) {
-        compute_hw.unpack_to_dest_mode.emplace(IN, tt::tt_metal::UnpackToDestMode::UnpackToDestFp32);
+        compute_hw.unpack_modes.emplace(IN, tt::tt_metal::UnpackMode::UnpackToDest);
+    }
+    if (a.device()->arch() == tt::ARCH::QUASAR) {
+        if (ttnn::operations::data_movement::quasar_tilize_needs_32_bit_dest(a.dtype(), output.dtype())) {
+            compute_hw.enable_32_bit_dest = true;
+        }
+        // Quasar unpacks Int32 only into DEST.
+        if (a.dtype() == DataType::INT32) {
+            compute_hw.unpack_modes.emplace(IN, tt::tt_metal::UnpackMode::UnpackToDest);
+        }
     }
     KernelSpec compute{
         .unique_id = COMPUTE,
@@ -200,29 +216,28 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     // ---- Per-core runtime args (single core) ----
     KernelRunArgs reader_args{
         .kernel = READER,
-        .runtime_arg_values = {KernelRunArgs::NodeRuntimeArgs{
-            .node = core.start_coord,
-            .args = {
-                {"num_unpadded_W", static_cast<uint32_t>(input_w)},
-                {"padded_W_diff_blocks", padded_W_diff_blocks},
-                {"num_unpadded_Z", static_cast<uint32_t>(input_z)},
-                {"padded_Z_diff_blocks", padded_Z_diff_blocks},
-                {"num_unpadded_Y", static_cast<uint32_t>(input_y)},
-                {"padded_Y_diff_blocks", padded_Y_diff_blocks},
-                {"num_leftover_Y", num_leftover_Y},
-                {"num_unpadded_X", static_cast<uint32_t>(input_x)},
-                {"padded_X_size", padded_row_size_bytes},
-                {"pad_value", packed_pad_value},
-                {"num_blocks_w_input", num_blocks_w_input},
-                {"num_blocks_w_output", num_blocks_w_output},
-                {"num_blocks_w_diff", num_blocks_w_diff},
-                {"block_row_size", block_row_size},
-                {"block_row_leftover_size", block_row_leftover_size}}}}};
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            core.start_coord,
+            {{"num_unpadded_W", static_cast<uint32_t>(input_w)},
+             {"padded_W_diff_blocks", padded_W_diff_blocks},
+             {"num_unpadded_Z", static_cast<uint32_t>(input_z)},
+             {"padded_Z_diff_blocks", padded_Z_diff_blocks},
+             {"num_unpadded_Y", static_cast<uint32_t>(input_y)},
+             {"padded_Y_diff_blocks", padded_Y_diff_blocks},
+             {"num_leftover_Y", num_leftover_Y},
+             {"num_unpadded_X", static_cast<uint32_t>(input_x)},
+             {"padded_X_size", padded_row_size_bytes},
+             {"pad_value", packed_pad_value},
+             {"num_blocks_w_input", num_blocks_w_input},
+             {"num_blocks_w_output", num_blocks_w_output},
+             {"num_blocks_w_diff", num_blocks_w_diff},
+             {"block_row_size", block_row_size},
+             {"block_row_leftover_size", block_row_leftover_size}})};
 
     KernelRunArgs writer_args{
         .kernel = WRITER,
-        .runtime_arg_values = {KernelRunArgs::NodeRuntimeArgs{
-            .node = core.start_coord, .args = {{"num_pages", static_cast<uint32_t>(num_tiles)}, {"start_id", 0u}}}}};
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            core.start_coord, {{"num_pages", static_cast<uint32_t>(num_tiles)}, {"start_id", 0u}})};
 
     ProgramSpec spec{
         .name = "tilize_with_val_padding_single_core",

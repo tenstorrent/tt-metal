@@ -9,6 +9,7 @@
 #include "moe_routing_remap_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 namespace ttnn::operations::data_movement {
 
@@ -16,27 +17,57 @@ void MoeRoutingRemapDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& input_routing_weights = tensor_args.input_routing_weights;
     TT_FATAL(
+        input_routing_weights.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
+            input_routing_weights.dtype() == tt::tt_metal::DataType::FLOAT32,
+        "input tensor expected to be bfloat16 or float32, got {}",
+        input_routing_weights.dtype());
+    TT_FATAL(
         input_routing_weights.layout() == tt::tt_metal::Layout::ROW_MAJOR, "input tensor expected to be row major");
 
     const auto& input_routing_weights_shape = input_routing_weights.logical_shape();
     TT_FATAL(
         input_routing_weights_shape.rank() == 2 && input_routing_weights_shape[0] == 1, "expected input shape [1,E]");
     const auto num_cluster_experts = input_routing_weights_shape[1];
+    // The kernels index experts with uint16_t, so more experts would wrap onto the wrong ones.
+    TT_FATAL(num_cluster_experts <= 65536, "Number of experts ({}) must be at most 65536", num_cluster_experts);
+    // The writer writes the whole row as one page, which holds only for interleaved tensors.
+    TT_FATAL(!input_routing_weights.memory_config().is_sharded(), "routing_weights_tensor must be interleaved");
+    TT_FATAL(
+        !operation_attributes.output_mem_config.value_or(input_routing_weights.memory_config()).is_sharded(),
+        "The output memory configuration must be interleaved");
 
+    // A zero count reaches the factory as non_zero_per_device == 0, which builds the c_1 index CB
+    // with a zero page size and total size instead of failing here.
+    TT_FATAL(operation_attributes.non_zero_weight_size > 0, "Number of non zero weights must be non-zero");
     TT_FATAL(
         operation_attributes.non_zero_weight_size <= num_cluster_experts,
         "Number of non Zero weights must be less than or equal to weights");
 
     const auto& expert_parallel_size = operation_attributes.expert_parallel_size;
-    TT_FATAL(num_cluster_experts % expert_parallel_size == 0, "Number of experts must be evenly divisible by cluster");
+    TT_FATAL(expert_parallel_size > 0, "expert parallel size must be non-zero");
+    TT_FATAL(
+        num_cluster_experts % expert_parallel_size == 0,
+        "Number of experts ({}) must be evenly divisible by cluster ({})",
+        num_cluster_experts,
+        expert_parallel_size);
+    // The program factory divides these to get non_zero_per_device; a remainder would be truncated.
+    TT_FATAL(
+        operation_attributes.non_zero_weight_size % expert_parallel_size == 0,
+        "Number of non zero weights ({}) must be evenly divisible by expert parallel size ({})",
+        operation_attributes.non_zero_weight_size,
+        expert_parallel_size);
 
     const auto cluster_axis = operation_attributes.cluster_axis;
     TT_FATAL(cluster_axis == 0 || cluster_axis == 1, "Invalid cluster axis, should be 0 (rows), or 1 (cols)");
 
     const auto mesh_view = input_routing_weights.device()->get_view();
+    const auto cluster_axis_size = (cluster_axis == 0) ? mesh_view.num_rows() : mesh_view.num_cols();
     TT_FATAL(
-        expert_parallel_size == (cluster_axis == 0) ? mesh_view.num_cols() : mesh_view.num_rows(),
-        "expert parallel size should be the same as size of cluster axis");
+        expert_parallel_size == cluster_axis_size,
+        "expert parallel size ({}) should be the same as size of cluster axis {} ({})",
+        expert_parallel_size,
+        cluster_axis,
+        cluster_axis_size);
 
     const auto& optional_output_routing_weights = tensor_args.optional_output_routing_weights;
     if (optional_output_routing_weights.has_value()) {
@@ -55,7 +86,13 @@ MoeRoutingRemapDeviceOperation::spec_return_value_t MoeRoutingRemapDeviceOperati
 
     const auto mem_config = operation_attributes.output_mem_config.value_or(routing_weights.memory_config());
     const auto& old_spec = routing_weights.tensor_spec();
-    return TensorSpec(old_spec.logical_shape(), old_spec.tensor_layout().with_memory_config(mem_config));
+    return tt::tt_metal::TensorSpec(
+        old_spec.logical_shape(),
+        tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
+            old_spec.tensor_layout().get_data_type(),
+            old_spec.tensor_layout().get_page_config(),
+            mem_config,
+            old_spec.tensor_layout().get_alignment()));
 }
 
 MoeRoutingRemapDeviceOperation::tensor_return_value_t MoeRoutingRemapDeviceOperation::create_output_tensors(

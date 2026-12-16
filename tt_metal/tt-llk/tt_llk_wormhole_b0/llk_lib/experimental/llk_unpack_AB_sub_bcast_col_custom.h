@@ -14,18 +14,24 @@
 #include "cunpack_common.h"
 #include "llk_assert.h"
 #include "llk_unpack_common.h"
+#include "tensor_shape.h"
 
 using namespace ckernel;
 using namespace ckernel::unpacker;
 
 // Custom init for the blocked sub+bcast(col) unpack flow.
-inline void _llk_unpack_AB_sub_bcast_col_init_custom_()
+// @param tensor_shape Shape of the operand tile (2 faces for 16x32 tiny tiles, 4 faces for full 32x32 tiles).
+inline void _llk_unpack_AB_sub_bcast_col_init_custom_(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
+    LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
+
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(0); // transpose within the face
 
-    // Force both unpackers to unpack the full 32x32 tile for the blocked path.
-    TTI_SETADCXX(p_setadc::UNP0, 1023, 0x0);
-    TTI_SETADCXX(p_setadc::UNP1, 1023, 0x0);
+    // Force both unpackers to unpack all faces of the operand for the blocked path. Full 32x32
+    // tile = 4 faces = 1024 datums, 16x32 tiny tile = 2 faces = 512 datums.
+    const std::uint32_t x_end = tensor_shape.total_tensor_size() - 1;
+    TT_SETADCXX(p_setadc::UNP0, x_end, 0x0);
+    TT_SETADCXX(p_setadc::UNP1, x_end, 0x0);
 }
 
 // Custom blocked unpack: one SrcB tile + ct_dim SrcA tiles.
@@ -35,7 +41,7 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(const std::uint32_t address_a, 
     TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
 
     // Program SrcA and SrcB base addresses.
-    volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
+    volatile std::uint32_t tt_reg_ptr* cfg = get_cfg_pointer();
     // Wait for a free unpack config context before programming the next block.
     wait_for_next_context(2);
     _llk_unpack_configure_addresses_(address_a, address_b, cfg);
@@ -47,11 +53,11 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(const std::uint32_t address_a, 
     constexpr std::uint8_t ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0 = 0b00'00'00'00;
 
     // Load SrcB once and keep reusing it for all ct_dim SrcA tiles.
-    TTI_UNPACR(SrcB, ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    TTI_UNPACR(p_srcs::SrcB, ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 
     for (std::uint32_t tile = 0; tile < ct_dim; tile++)
     {
-        TTI_UNPACR(SrcA, ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcA, ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
         TTI_INCADCZW(p_setadc::UNP_A, 0, 0, 1, 0);
     }
 
@@ -64,4 +70,6 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(const std::uint32_t address_a, 
 
 inline void _llk_unpack_AB_sub_bcast_col_uninit_custom_()
 {
+    // No state to restore: the multi-face unpack X span set in the custom init is transient — every
+    // generic unpack op re-establishes its own X span (config_unpacker_x_end / SETADCXX) in its init.
 }

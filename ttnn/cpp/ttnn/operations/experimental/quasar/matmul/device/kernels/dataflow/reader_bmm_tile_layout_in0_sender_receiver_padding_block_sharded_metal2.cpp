@@ -29,7 +29,6 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
-#include "api/debug/dprint.h"  // [DEBUG #47797] in0 mcast handshake diagnosis
 
 void kernel_main() {
     constexpr bool core_has_output_block_work = (bool)get_arg(args::core_has_output_block_work);
@@ -121,35 +120,9 @@ void kernel_main() {
     }
     receiver_sem.set(VALID);
 
-    // ---- [DEBUG #47797] one-shot per-core dump of the in0 mcast handshake config. ----
-    // For block 0, block_id == 0, so the core whose sender_id == 0 must take the sender branch
-    // (line `if (block_id == sender_id)`). If NO core prints sender_id==0, nobody multicasts VALID
-    // and every receiver hangs at `receiver_sem.wait(VALID)`. Compare `sid` here against the host
-    // log_info "[in0bs-host]" line for the same core; they must agree (sid == core.x non-transpose).
-    DPRINT(
-        "[in0bs-dev] sid={} noc={} cir={} tm={} nbps={} nblk={} ndst={} ncore={} nx={} ny={}\n",
-        (uint32_t)sender_id,
-        (uint32_t)noc_index,  // [DEBUG #47797] actual NOC the framework launched this kernel on
-        (uint32_t)core_in_in0_receiver_mcast_grid,
-        (uint32_t)transpose_mcast,
-        (uint32_t)num_blocks_per_shard,
-        (uint32_t)num_blocks_inner_dim,
-        (uint32_t)in0_mcast_num_dests,
-        (uint32_t)in0_mcast_num_cores,
-        (uint32_t)num_x,
-        (uint32_t)num_y);
-    DPRINT(
-        "[in0bs-dev] dst_x[{}..{}] dst_y[{}..{}] remote_sender0=({},{})\n",
-        (uint32_t)in0_mcast_dest_noc_start_x,
-        (uint32_t)in0_mcast_dest_noc_end_x,
-        (uint32_t)in0_mcast_dest_noc_start_y,
-        (uint32_t)in0_mcast_dest_noc_end_y,
-        (uint32_t)remote_sender_noc_x[0],
-        (uint32_t)remote_sender_noc_y[0]);
-
     // The resident in0 shard is reached by L1 base address from a local TensorAccessor over the in0
     // tensor (no borrowed self-loop CB, which Metal 2.0 forbids on DM kernels).
-    uint32_t in0_tensor_shard_read_addr = (uint32_t)NOC_LOCAL_ADDR_OFFSET(TensorAccessor(tensor::in0).get_noc_addr(0));
+    uint32_t in0_tensor_shard_read_addr = noc_address_backend::extract_local_address(TensorAccessor(tensor::in0).get_noc_addr(0));
     uint32_t in0_tensor_read_addr = 0;
 
     MatmulOpReceiver fused_op_receiver;
@@ -178,14 +151,6 @@ void kernel_main() {
                     // LAST "enter" line per core file shows the block it is stuck on; the matching
                     // "SENT" line (below) for that block tells us whether its sender actually issued
                     // the multicast. Print only first batch/h/w slice to bound spam to <=num_blocks lines.
-                    if (b == 0 && bh == 0 && bw == 0) {
-                        DPRINT(
-                            "[in0bs-dev] enter block={} block_id={} sid={} role={}\n",
-                            (uint32_t)block,
-                            (uint32_t)block_id,
-                            (uint32_t)sender_id,
-                            (uint32_t)(block_id == sender_id));
-                    }
 
                     cb_in0.reserve_back(in0_block_num_tiles);
 
@@ -269,6 +234,14 @@ void kernel_main() {
                             }
                         }
 
+                        // [DEBUG #47797] SENDER pre-wait: marker 0x5E4D0001, noc, sender_sem value,
+                        // expected (num_dests[-1]). If the newest ring-buffer entry is this and the value
+                        // never reaches expected, receivers' sender_sem.up acks aren't arriving at the sender.
+                        // [DISABLED — handshake confirmed working (sems reach 7 & 3); these loop markers
+                        // flood the 32-entry ring buffer and hide the compute-side stall. Re-enable if the
+                        // handshake regresses.]
+#if 0
+#endif
                         if constexpr (core_in_in0_receiver_mcast_grid) {
                             // wait for every core in receiver grid EXCLUDING myself
                             sender_sem.wait(in0_mcast_num_dests - 1);
@@ -283,18 +256,16 @@ void kernel_main() {
                             // Mcast from/to same CB
                             if constexpr (extract_shard_sub_blocks) {
                                 if constexpr (in0_mcast_num_cores > 1) {
-                                    MulticastEndpoint mcast_dst;
                                     noc.async_write_multicast(
                                         CoreLocalMem<uint32_t>(in0_tensor_read_addr),
-                                        mcast_dst,
+                                        cb_in0,
                                         in0_block_size_bytes,
                                         in0_mcast_num_cores - 1,
                                         {},
                                         {.noc_x_start = in0_mcast_dest_noc_start_x,
                                          .noc_y_start = in0_mcast_dest_noc_start_y,
                                          .noc_x_end = in0_mcast_dest_noc_end_x,
-                                         .noc_y_end = in0_mcast_dest_noc_end_y,
-                                         .addr = in0_tensor_local_l1_write_addr},
+                                         .noc_y_end = in0_mcast_dest_noc_end_y},
                                         true);
                                 }
                             }
@@ -311,18 +282,16 @@ void kernel_main() {
                                          .noc_y = in0_mcast_dest_noc_start_y,
                                          .addr = in0_tensor_local_l1_write_addr});
                                 } else {
-                                    MulticastEndpoint mcast_dst;
                                     noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
                                         CoreLocalMem<uint32_t>(in0_tensor_read_addr),
-                                        mcast_dst,
+                                        cb_in0,
                                         in0_block_size_bytes,
                                         in0_mcast_num_cores,
                                         {},
                                         {.noc_x_start = in0_mcast_dest_noc_start_x,
                                          .noc_y_start = in0_mcast_dest_noc_start_y,
                                          .noc_x_end = in0_mcast_dest_noc_end_x,
-                                         .noc_y_end = in0_mcast_dest_noc_end_y,
-                                         .addr = in0_tensor_local_l1_write_addr},
+                                         .noc_y_end = in0_mcast_dest_noc_end_y},
                                         true);
                                 }
                             }
@@ -340,18 +309,16 @@ void kernel_main() {
                             }
                         } else {
                             // If we are not part of receiver grid, always do a regular mcast to all cores
-                            MulticastEndpoint mcast_dst;
                             noc.async_write_multicast(
                                 CoreLocalMem<uint32_t>(in0_tensor_read_addr),
-                                mcast_dst,
+                                cb_in0,
                                 in0_block_size_bytes,
                                 in0_mcast_num_cores,
                                 {},
                                 {.noc_x_start = in0_mcast_dest_noc_start_x,
                                  .noc_y_start = in0_mcast_dest_noc_start_y,
                                  .noc_x_end = in0_mcast_dest_noc_end_x,
-                                 .noc_y_end = in0_mcast_dest_noc_end_y,
-                                 .addr = in0_tensor_local_l1_write_addr},
+                                 .noc_y_end = in0_mcast_dest_noc_end_y},
                                 true);
 
                             // We should also multicast the flag to destinations
@@ -365,30 +332,45 @@ void kernel_main() {
                                 in0_mcast_num_cores);
                         }
 
-                        if constexpr (!(core_in_in0_receiver_mcast_grid && (in0_mcast_num_cores == 1))) {
+                        // Ordering and completion of the in0 block + VALID multicasts:
+                        //  - The data multicast and the semaphore multicast are issued on the same noc id and the
+                        //    same vc (VCs are static, NOC_CMD_STATIC_VC), even though the cmd bufs differ. So remote
+                        //    receivers see the block land before they see VALID, with no barrier between the two.
+                        //  - The semaphore multicast reads receiver_sem's L1 value as its source. The sender must not
+                        //    overwrite receiver_sem (INVALID on the next block) before the NoC has read VALID, or
+                        //    receivers would see INVALID and hang. A flush (requests have left this core) is enough
+                        //    to protect that source value.
+                        //  - If this sender is also in the receiver grid, it consumes its own looped-back copies of
+                        //    the block and of VALID. A flush does not show those have landed, so a late VALID could
+                        //    overwrite the next block's INVALID, or push_back could expose an unwritten block.
+                        //    Only write acks prove the landing, so a write barrier is required in that case.
+                        if constexpr (core_in_in0_receiver_mcast_grid) {
+                            noc.async_write_barrier();
+                        } else {
                             noc.async_writes_flushed();
                         }
                         // [DEBUG #47797] Sender finished issuing the in0 data + VALID multicast for
                         // this block on `noc`. If this prints for the stuck block but the receivers
                         // never advance past it, the multicast/flag is not landing (NOC/geometry),
                         // not an arg problem. (b==0,bh==0,bw==0 slice only, to bound spam.)
-                        if (b == 0 && bh == 0 && bw == 0) {
-                            DPRINT(
-                                "[in0bs-dev] SENT block={} noc={} ncore={} dst_x[{}..{}] dst_y[{}..{}]\n",
-                                (uint32_t)block,
-                                (uint32_t)noc_index,
-                                (uint32_t)in0_mcast_num_cores,
-                                (uint32_t)in0_mcast_dest_noc_start_x,
-                                (uint32_t)in0_mcast_dest_noc_end_x,
-                                (uint32_t)in0_mcast_dest_noc_start_y,
-                                (uint32_t)in0_mcast_dest_noc_end_y);
-                        }
                     } else if constexpr (core_in_in0_receiver_mcast_grid) {
+                        // [DEBUG #47797] RECEIVER ack: marker 0x5E4D0002, noc, block_id, the sender coords
+                        // this .up targets. If the sender is stuck at 0x5E4D0001, check these coords resolve
+                        // to the actual sender core.
+                        // [DISABLED — handshake confirmed working; see note at 0x5E4D0001 above.]
+#if 0
+#endif
                         // Increment remote sender's semaphore using pre-computed coordinates
                         sender_sem.up(noc, remote_sender_noc_x[block_id], remote_sender_noc_y[block_id], 1);
                     }
 
                     if constexpr (core_in_in0_receiver_mcast_grid) {
+                        // [DEBUG #47797] RECEIVER pre-wait: marker 0x5E4D0003, noc, receiver_sem value, VALID.
+                        // If the newest ring-buffer entry is this and the value never reaches VALID, the
+                        // sender's receiver_sem.set_multicast(VALID) isn't reaching this receiver.
+                        // [DISABLED — handshake confirmed working; see note at 0x5E4D0001 above.]
+#if 0
+#endif
                         // wait on in0 semaphore value to become VALID (set by mcast sender after it multicasts data)
                         receiver_sem.wait(VALID);
                     }
@@ -408,13 +390,9 @@ void kernel_main() {
     // If reads_issued is non-zero here (this kernel issues no source-level reads when
     // extract_shard_sub_blocks is false), a metal2 primitive over-incremented the issued counter.
     // reads_flushed / npw_sent == 0 means that category will block the barrier forever.
-    DPRINT(
-        "[in0bs-dev] PREBARRIER noc={} reads_issued={} npw_issued={} reads_flushed={} npw_sent={}\n",
-        (uint32_t)noc_index,
-        (uint32_t)noc_reads_num_issued[noc_index],
-        (uint32_t)noc_nonposted_writes_num_issued[noc_index],
-        (uint32_t)ncrisc_noc_reads_flushed(noc_index),
-        (uint32_t)ncrisc_noc_nonposted_writes_sent(noc_index));
+    // [DEBUG #47797] PREBARRIER counter ring-buffer dump REMOVED: the barrier isn't the hang
+    // (scmdbuf_tr_ack is stubbed to 0 in craq-sim, so async_full_barrier passes). The handshake dumps
+    // are now at the sender_sem.wait / receiver_sem.wait / sender_sem.up sites (markers 0x5E4D000{1,2,3}).
 
     noc.async_write_barrier();
     // [#47797] Fully drain this kernel's NOC transactions before completing. The metal2 firmware

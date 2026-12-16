@@ -9,10 +9,10 @@
 #include <cstdint>
 #include <vector>
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 
 namespace ttnn::operations::debug {
 
@@ -26,9 +26,9 @@ void apply_device_delay(
     SubDeviceId sd = subdevice_id.value_or(mesh_device.get_sub_device_ids().at(0));
     auto subdevice_core_range_set = mesh_device.worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd);
 
-    log_info(tt::LogAlways, "Starting delay primitive");
+    log_debug(tt::LogAlways, "Starting delay primitive");
     ttnn::prim::apply_device_delay(mesh_device, delays, subdevice_core_range_set);
-    log_info(tt::LogAlways, "Ending delay primitive");
+    log_debug(tt::LogAlways, "Ending delay primitive");
 }
 
 }  // namespace ttnn::operations::debug

@@ -16,15 +16,17 @@ void kernel_main() {
     DataflowBuffer cb_in(dfb::in);
     DataflowBuffer cb_out(dfb::out);
 
-    unary_op_init_common(dfb::in, dfb::out);
-    copy_tile_init(dfb::in);
+    compute_kernel_hw_startup(dfb::in, dfb::out);
+    copy_init(dfb::in);
     for (uint32_t b = 0; b < per_core_tile_cnt; ++b) {
         tile_regs_acquire();
 
         // Pop tile after tile, copy to DST and pack
         cb_in.wait_front(1);
         cb_out.reserve_back(1);
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         copy_tile(dfb::in, 0, 0);
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 
         tile_regs_commit();
         tile_regs_wait();

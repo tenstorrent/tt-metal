@@ -35,16 +35,50 @@ def test_manual_seed_different_argument_calls(device):
     ttnn.manual_seed(seeds=seed_tensor, device=device, user_ids=user_id_tensor)
 
 
-def test_manual_tensors_wrong_config(device):
+def test_manual_tensors_wrong_config(device, expect_error):
     """
     Test that manual_seed correctly rejects invalid argument combinations.
     """
     torch.manual_seed(0)
     seed_tensor = ttnn.from_torch(torch.Tensor([42]), dtype=ttnn.uint32, layout=ttnn.Layout.ROW_MAJOR, device=device)
-    with pytest.raises(
-        Exception, match="Seeds were provided as a tensor, so user_ids must not be provided as a scalar."
-    ):
+    with expect_error(Exception, "Seeds were provided as a tensor, so user_ids must not be provided as a scalar."):
         ttnn.manual_seed(seeds=seed_tensor, device=device, user_ids=7)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "layout", "shape", "message"),
+    [
+        (ttnn.uint32, ttnn.TILE_LAYOUT, (32,), "ROW_MAJOR layout"),
+        (ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (32,), "type UINT32"),
+        (ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (4, 8), "1-dimensional"),
+    ],
+    ids=["tile_layout", "bfloat16", "rank2"],
+)
+def test_manual_seed_scalar_seed_rejects_invalid_user_ids_tensor(device, expect_error, dtype, layout, shape, message):
+    user_id_tensor = ttnn.from_torch(
+        torch.arange(32, dtype=torch.float32).reshape(shape), dtype=dtype, layout=layout, device=device
+    )
+    with expect_error(RuntimeError, message):
+        ttnn.manual_seed(seeds=42, device=device, user_ids=user_id_tensor)
+
+
+@pytest.mark.parametrize("seeds_as_tensor", [False, True], ids=["scalar_seed", "seed_tensor"])
+def test_manual_seed_rejects_more_user_ids_than_one_tile(device, expect_error, seeds_as_tensor):
+    """The readers land every id in one 32x32 uint32 dataflow buffer entry, so more than 1024 would read past it."""
+    num_ids = 32 * 32 + 1
+    user_id_tensor = ttnn.from_torch(
+        torch.arange(num_ids, dtype=torch.int64), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    seeds = 42
+    if seeds_as_tensor:
+        seeds = ttnn.from_torch(
+            torch.full((num_ids,), 42, dtype=torch.int64),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+        )
+    with expect_error(RuntimeError, "at most 1024 user_ids, got 1025"):
+        ttnn.manual_seed(seeds=seeds, device=device, user_ids=user_id_tensor)
 
 
 def test_manual_seed_base_functionality(device):
@@ -123,7 +157,7 @@ def test_manual_seed_mapping_functionality(device):
 
     # Prepare seed and user_id tensors for mapping
     user_id_tensor = ttnn.arange(0, 32, dtype=ttnn.uint32, layout=ttnn.Layout.ROW_MAJOR, device=device)
-    seed_tensor = ttnn.rand([32], dtype=ttnn.uint32, layout=ttnn.Layout.ROW_MAJOR, device=device)
+    seed_tensor = ttnn.arange(1, 33, dtype=ttnn.uint32, layout=ttnn.Layout.ROW_MAJOR, device=device)
 
     # Get first sampling result with mapped seeds
     ttnn.manual_seed(seeds=seed_tensor, user_ids=user_id_tensor)
@@ -247,7 +281,7 @@ def test_manual_seed_mapping_functionality_sub_core_grids(device):
 
     # Prepare seed and user_id tensors for mapping
     user_id_tensor = ttnn.arange(0, 32, dtype=ttnn.uint32, layout=ttnn.Layout.ROW_MAJOR, device=device)
-    seed_tensor = ttnn.rand([32], dtype=ttnn.uint32, layout=ttnn.Layout.ROW_MAJOR, device=device)
+    seed_tensor = ttnn.arange(1, 33, dtype=ttnn.uint32, layout=ttnn.Layout.ROW_MAJOR, device=device)
 
     # Get first sampling result with mapped seeds
     ttnn.manual_seed(seeds=seed_tensor, user_ids=user_id_tensor, sub_core_grids=sub_core_grids)

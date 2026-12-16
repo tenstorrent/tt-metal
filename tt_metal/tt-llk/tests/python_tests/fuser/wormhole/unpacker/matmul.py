@@ -2,22 +2,23 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import List, Tuple
+from typing import List
 
-import torch
+from fuser.base_unpacker import Unpacker
 from fuser.block_data import BlockData
 from fuser.fpu_node import FpuNode
-from fuser.fused_loop import FusedLoop, LoopBlock
-from fuser.fused_operation import FusedOperation
-from fuser.fused_unpacker import Unpacker
 from fuser.fuser_config import GlobalConfig
-from helpers.golden_generators import TransposeGolden, get_golden_generator
-from helpers.llk_params import Transpose
+from fuser.golden.unpack.matmul import unpack_matmul_golden
+from fuser.indexing import InvocationGranularity
+from fuser.l1_operation import L1Operation
 
 
 class MatmulUnpacker(Unpacker):
-    loop: FusedLoop = LoopBlock()
+    granularity = InvocationGranularity.BLOCK
     per_block_init = True
+    reverse_operands = True
+
+    golden_fn = staticmethod(unpack_matmul_golden)
 
     def get_headers(self) -> List[str]:
         return [
@@ -27,85 +28,59 @@ class MatmulUnpacker(Unpacker):
 
     def perf_set_valid(
         self,
-        operation: FusedOperation,
+        operation: L1Operation,
         config: GlobalConfig,
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
         num_cols = compute_unit.src_a.tile_shape.total_col_dim()
         kt_dim = compute_unit.src_a.dimensions[1] // num_cols
-        rt_dim = block.block_tiles_y
-        ct_dim = block.block_tiles_x
-        return f"_perf_unpack_matmul_mock(1, {rt_dim}, {kt_dim}, {ct_dim});\n"
+        rt_dim = block.block_rows
+        ct_dim = block.block_cols
+        return f"_perf_unpack_matmul_mock<PerfRunType::L1_TO_L1>(1, {rt_dim}, {kt_dim}, {ct_dim});\n"
 
     def perf_clear_valid(
         self,
-        operation: FusedOperation,
+        operation: L1Operation,
         config: GlobalConfig,
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
         num_cols = compute_unit.src_a.tile_shape.total_col_dim()
         kt_dim = compute_unit.src_a.dimensions[1] // num_cols
-        rt_dim = block.block_tiles_y
-        ct_dim = block.block_tiles_x
-        return f"_perf_math_matmul_mock(1, {rt_dim}, {kt_dim}, {ct_dim});\n"
-
-    def golden(
-        self,
-        tensor_a: torch.Tensor,
-        tensor_b: torch.Tensor,
-        operation: FusedOperation,
-        config: GlobalConfig,
-        compute_unit: FpuNode,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        t_matrix = get_golden_generator(TransposeGolden)
-
-        if compute_unit.unpack_transpose_faces == Transpose.Yes:
-            tensor_b = t_matrix.transpose_faces_multi_tile(
-                tensor_b,
-                compute_unit.src_b.data_format,
-                compute_unit.src_b.tile_count,
-                tilize=True,
-                input_dimensions=compute_unit.src_b.dimensions,
-            )
-
-        if compute_unit.unpack_transpose_within_face == Transpose.Yes:
-            tensor_b = t_matrix.transpose_within_faces_multi_tile(
-                tensor_b,
-                compute_unit.src_b.data_format,
-                compute_unit.src_b.tile_count,
-                untilize=True,
-                input_dimensions=compute_unit.src_b.dimensions,
-            )
-
-        return tensor_a, tensor_b
+        rt_dim = block.block_rows
+        ct_dim = block.block_cols
+        return f"_perf_math_matmul_mock<PerfRunType::L1_TO_L1>(1, {rt_dim}, {kt_dim}, {ct_dim});\n"
 
     def init(
         self,
-        operation: FusedOperation,
+        operation: L1Operation,
         config: GlobalConfig,
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        face_r_dim = compute_unit.src_a.tile_shape.face_r_dim
-        rt_dim = block.block_tiles_y
-        ct_dim = block.block_tiles_x
+        in0_tensor_shape = compute_unit.src_a.tile_shape.cpp_value
+        in1_tensor_shape = compute_unit.src_b.tile_shape.cpp_value
+        rt_dim = block.block_rows
+        ct_dim = block.block_cols
         num_cols = compute_unit.src_a.tile_shape.total_col_dim()
         kt_dim = compute_unit.src_a.dimensions[1] // num_cols
-        transpose_faces = compute_unit.unpack_transpose_faces.cpp_enum_value
+        transpose = compute_unit.transpose_within_face.cpp_enum_value
 
-        return f"_llk_unpack_AB_matmul_init_<>({transpose_faces}, {ct_dim}, {rt_dim}, {kt_dim}, {face_r_dim}, {face_r_dim});\n"
+        return (
+            f"_llk_unpack_AB_matmul_init_<>({transpose}, {ct_dim}, {rt_dim}, {kt_dim}, "
+            f"{in0_tensor_shape}, {in1_tensor_shape});\n"
+        )
 
     def unpack(
         self,
-        operation: FusedOperation,
+        operation: L1Operation,
         config: GlobalConfig,
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        rt_dim = block.block_tiles_y
-        ct_dim = block.block_tiles_x
+        rt_dim = block.block_rows
+        ct_dim = block.block_cols
         num_cols = compute_unit.src_a.tile_shape.total_col_dim()
         kt_dim = compute_unit.src_a.dimensions[1] // num_cols
         unpack_tile_size_a = compute_unit.src_a.tile_size
@@ -114,24 +89,21 @@ class MatmulUnpacker(Unpacker):
             compute_unit.src_b.dimensions[1]
             // compute_unit.src_b.tile_shape.total_col_dim()
         )
-        output_ct_dim = compute_unit.src_a.tile_count_x
-        src_a_partial_face = compute_unit.src_a.partial_face.cpp_enum_value
-        src_b_partial_face = compute_unit.src_b.partial_face.cpp_enum_value
+        in0_tensor_shape = compute_unit.src_a.tile_shape.cpp_value
+        in1_tensor_shape = compute_unit.src_b.tile_shape.cpp_value
         buffer_a = compute_unit.src_a.cpp_name
         buffer_b = compute_unit.src_b.cpp_name
 
         return (
             f"    {{\n"
-            f"        std::uint32_t row = ({block.tile_id_global}) / {output_ct_dim};\n"
-            f"        std::uint32_t col = ({block.tile_id_global}) % {output_ct_dim};\n"
             f"        for (std::uint32_t kt = 0; kt < {kt_dim}; ++kt) {{\n"
-            f"            std::uint32_t srca_tile_idx = row * {kt_dim} + kt;\n"
-            f"            std::uint32_t srcb_tile_idx = kt * {full_ct_dim} + col;\n"
+            f"            std::uint32_t srca_tile_idx = ({block.tile_id_src_a}) + kt;\n"
+            f"            std::uint32_t srcb_tile_idx = ({block.tile_id_src_b}) + kt * {full_ct_dim};\n"
             f"            _llk_unpack_AB_matmul_<>(\n"
             f"                L1_ADDRESS({buffer_a}[0]), L1_ADDRESS({buffer_b}[0]),\n"
             f"                srca_tile_idx, srcb_tile_idx,\n"
             f"                {unpack_tile_size_a}, {unpack_tile_size_b},\n"
-            f"                {src_a_partial_face}, {src_b_partial_face},\n"
+            f"                {in0_tensor_shape}, {in1_tensor_shape},\n"
             f"                {ct_dim}, {rt_dim}, {kt_dim}\n"
             f"            );\n"
             f"        }}\n"
@@ -140,7 +112,7 @@ class MatmulUnpacker(Unpacker):
 
     def uninit(
         self,
-        operation: FusedOperation,
+        operation: L1Operation,
         config: GlobalConfig,
         compute_unit: FpuNode,
         block: BlockData,

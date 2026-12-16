@@ -4,15 +4,15 @@
 
 import pytest
 from loguru import logger
-from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
-from models.perf.device_perf_utils import run_device_perf_detailed
+from tt_py_test_utils_common.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
+from tt_py_test_utils_common.perf.device_perf_utils import run_device_perf_detailed
 
 
 @pytest.mark.models_device_performance_bare_metal
 @pytest.mark.parametrize(
     "warmup_iters, arch_type, perf_target_avg_max_us, perf_target_avg_min_us",
     [
-        (5, "T3K", 2500, 2200),
+        (5, "T3K", 2100, 1970),
     ],
     ids=["T3K_dit_perf"],
 )
@@ -22,15 +22,13 @@ def test_all_gather_minimal_perf_t3000(warmup_iters, arch_type, perf_target_avg_
     step_name = "all_gather_minimal_T3K_perf"
 
     subdir = "ag_perf"
-    file = "pytest tests/nightly/t3000/ccl/test_minimal_all_gather_async.py"
+    file = "pytest tests/nightly/t3000/ccl/test_all_gather.py"
 
-    # Target a single minimal all_gather case on T3K with specific ids
-    command = (
-        file + '::test_all_gather_async -k "dit_shape and perf and barrier_without_persistent_buffers and fabric_ring"'
-    )
+    # Target the coalesced production ttnn.all_gather DiT-shape perf case on T3K (ring fabric).
+    command = file + '::test_all_gather -k "dit_shape and perf and fabric_ring"'
 
     cols = ["DEVICE KERNEL"]
-    op_name = "AllGatherAsync"
+    op_name = "AllGatherDeviceOperation"
 
     profiler.start("run")
     profiler.start(step_name)

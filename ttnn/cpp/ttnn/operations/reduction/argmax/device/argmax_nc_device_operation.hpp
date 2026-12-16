@@ -5,10 +5,11 @@
 #pragma once
 
 #include <optional>
+#include <variant>
 
 #include "ttnn/tensor/tensor.hpp"
-#include "ttnn/device_operation.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/types.hpp"
 
 namespace ttnn::prim {
@@ -30,30 +31,14 @@ struct ArgMaxNCInputs {
 };
 
 struct ArgMaxNCProgramFactory {
-    struct shared_variables_t {
-        tt::tt_metal::KernelHandle reader_kernel_id{};
-        tt::tt_metal::KernelHandle writer_kernel_id{};
-        uint32_t num_cores_to_be_used{};
-        uint32_t num_cores_x{};
-        std::vector<tt::tt_metal::CoreCoord> ordered_cores;
-    };
-
-    using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
-
-    static cached_program_t create(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const ArgMaxNCParams& operation_attributes, const ArgMaxNCInputs& tensor_args, Tensor& tensor_return_value);
-
-    static void override_runtime_arguments(
-        cached_program_t& cached_program,
-        const ArgMaxNCParams& operation_attributes,
-        const ArgMaxNCInputs& tensor_args,
-        Tensor& tensor_return_value);
 };
 
 struct ArgMaxNCDeviceOperation {
     using operation_attributes_t = ArgMaxNCParams;
     using tensor_args_t = ArgMaxNCInputs;
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
     using program_factory_t = std::variant<ArgMaxNCProgramFactory>;
 

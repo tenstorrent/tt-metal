@@ -37,23 +37,34 @@ import ttml
 import ttml.common.muon_optimizer
 from ttml.common.config import DeviceConfig, SpeedrunSchedulerConfig, TrainingConfig as BaseTrainingConfig, load_config
 from ttml.common.data import CharTokenizer
+from ttml.common.performance import (
+    get_available_device_memory_in_bytes,
+    get_device_peak_tflops_bf16,
+)
 from ttml.common.schedulers import SpeedrunScheduler
 from ttml.common.utils import (
-    build_causal_mask,
     build_mesh,
     create_optimizer,
-    get_available_device_memory_in_bytes,
     get_tt_metal_runtime_root,
     round_up_to_tile,
     summary,
 )
-from ttml.datasets import InMemoryDataloader, causal_lm_collate_fn
+from ttml.datasets import InMemoryDataloader, causal_lm_collate_fn, causal_lm_cp_collate_fn
 from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
 
 from formatting import HEADER_WIDTH, print_footer, print_header, shorten_home
-from model_builders import FLOPS_REGISTRY, Model, ModelConfig, instantiate_model_from_config, parse_model_config
+from model_builders import (
+    FLOPS_REGISTRY,
+    LlamaSpec,
+    Model,
+    ModelConfig,
+    instantiate_model_from_config,
+    parse_model_config,
+)
+from ttml.parallel import TPStrategy
 from callbacks import (
     AverageLossCallback,
+    EpochCallback,
     MemoryTrackerCallback,
     MoECallback,
     ThroughputCallback,
@@ -76,6 +87,10 @@ MemoryUsageTracker = ttml.core.utils.MemoryUsageTracker
 
 # ── Training config ───────────────────────────────────────────────────────────
 
+# Defaults for the warmup_linear schedule; overridable via training_config.
+_WARMUP_LINEAR_WARMUP_FRACTION = 0.1
+_WARMUP_LINEAR_MIN_LR_FRACTION = 0.01
+
 
 class TrainingConfig(BaseTrainingConfig):
     """Base training config + NanoGPT-specific defaults + legacy field-name aliases."""
@@ -88,6 +103,15 @@ class TrainingConfig(BaseTrainingConfig):
         self.project_name = tc.get("project_name", "tt_train_nano_gpt")
         self.data_path = tc.get("data_path", "")
         self.scheduler_type = tc.get("scheduler_type", "identity")
+        # warmup_linear knobs: warmup_steps (absolute) overrides warmup_ratio (fraction of the
+        # schedule). Unset is None rather than 0 so an explicit 0 means "no warmup".
+        self.warmup_ratio = float(tc.get("warmup_ratio", _WARMUP_LINEAR_WARMUP_FRACTION))
+        warmup_steps = tc.get("warmup_steps")
+        self.warmup_steps = None if warmup_steps is None else int(warmup_steps)
+        self.min_lr_ratio = float(tc.get("min_lr_ratio", _WARMUP_LINEAR_MIN_LR_FRACTION))
+        # Steps the LR curve is shaped over; 0 = the run length. Set larger than max_steps to run
+        # only a prefix of a longer curve (e.g. max_steps=500, lr_schedule_steps=1000 = first half).
+        self.lr_schedule_steps = int(tc.get("lr_schedule_steps", 0))
         self.use_clip_grad_norm = tc.get("use_clip_grad_norm", False)
         self.clip_grad_norm_max_norm = float(tc.get("clip_grad_norm_max_norm", 1.0))
 
@@ -95,12 +119,36 @@ class TrainingConfig(BaseTrainingConfig):
         self.seed = int(tc.get("seed", 5489))
         self.max_steps = int(tc.get("max_steps", 5000))
 
-        # Legacy field names kept alive for callers that still read them.
-        self.num_epochs = self.epochs
+        # 0 = no epoch cap; max_steps controls the run. (A real epoch is one pass over the
+        # corpus's tokens; the epoch bound scales by that, not by overlapping window count.)
+        self.num_epochs = self.epochs = int(tc.get("num_epochs", 0))
+        # Legacy field name kept alive for callers that still read it.
         self.model_save_interval = self.save_every
 
 
+def resolve_effective_max_steps(training_cfg: TrainingConfig, steps_per_epoch: float) -> int:
+    """Run length: whichever of the `max_steps`/`num_epochs` caps comes first (0 disables a cap)."""
+    caps = []
+    if training_cfg.max_steps > 0:
+        caps.append(training_cfg.max_steps)
+    if training_cfg.num_epochs > 0:
+        # Round up, or the last fractional step of the requested epochs is dropped.
+        caps.append(max(1, math.ceil(training_cfg.num_epochs * steps_per_epoch)))
+    if not caps:
+        raise ValueError("No stop condition: set max_steps > 0 or num_epochs > 0 in training_config.")
+    return min(caps)
+
+
 # ── Mesh / device ─────────────────────────────────────────────────────────────
+
+
+def init_context_parallel(device_cfg: DeviceConfig, model_type: str) -> None:
+    """Turn on context parallelism. Runs before the model is built: RoPE tables and attention read the CP layout."""
+    if model_type != "llama":
+        raise NotImplementedError(f"Context parallelism is supported for llama only, not {model_type}")
+    ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
+        ttml.autograd.DistributedConfig(enable_tp=device_cfg.enable_tp, cp=device_cfg.cp_config)
+    )
 
 
 def _device_arch_name() -> str:
@@ -111,21 +159,6 @@ def _device_arch_name() -> str:
     if is_blackhole(device):
         return "blackhole"
     return "unknown"
-
-
-def get_device_peak_tflops_bf16() -> float:
-    """Per-device theoretical BF16 TFLOPS. Whole-mesh peak = this × num_devices."""
-    device = ttml.autograd.AutoContext.get_instance().get_device()
-    grid = device.compute_with_storage_grid_size()
-    num_cores = grid.x * grid.y
-    # Per-core BF16 TFLOPS for each supported TT architecture.
-    if is_wormhole_b0(device):
-        per_core = 1.0
-    elif is_blackhole(device):
-        per_core = 1.35
-    else:
-        raise ValueError(f"Unknown device: {device.arch()}")
-    return num_cores * per_core
 
 
 # ── Dataset ───────────────────────────────────────────────────────────────────
@@ -148,6 +181,16 @@ class CausalLMDataset:
             "input_ids": self.tokens[index : index + self.seq_length].tolist(),
             "labels": self.tokens[index + 1 : index + self.seq_length + 1].tolist(),
         }
+
+
+def _report_fsdp_replicated(model: Any, patterns: list[str]) -> None:
+    """Print how many params `fsdp_replicate_params` kept replicated, and any pattern that matched nothing."""
+    replicated = ttml.fsdp.replicated_parameters(model)
+    if replicated:
+        print(f"FSDP: {len(replicated)} parameter(s) kept replicated", flush=True)
+    unmatched = ttml.fsdp.unmatched_replicate_patterns(model, patterns)
+    if unmatched:
+        print(f"WARNING: fsdp_replicate_params: no parameter matches {unmatched}", flush=True)
 
 
 def build_dataset(data_path: str, seq_len: int, vocab_size: int) -> tuple[CausalLMDataset, CharTokenizer | None]:
@@ -182,30 +225,73 @@ def build_dataset(data_path: str, seq_len: int, vocab_size: int) -> tuple[Causal
     return CausalLMDataset(tokens, seq_len), tokenizer
 
 
+# ── Data parallelism ──────────────────────────────────────────────────────────
+
+
+def resolve_data_parallel_axes(mesh: Any) -> tuple[list[str], int]:
+    """Return the mesh axes the batch is sharded over and the total data-parallel size."""
+    data_axes = [a for a in ("dp", "fsdp") if mesh.has_axis(a) and mesh.axis_size(a) > 1]
+    return data_axes, int(np.prod([mesh.axis_size(a) for a in data_axes]))
+
+
+def build_collate(
+    mesh: Any, training_cfg: TrainingConfig, device_cfg: DeviceConfig, seq_len: int
+) -> tuple[Callable, int]:
+    """The batch collate for the mesh, and the data-parallel size it shards the batch over."""
+    if device_cfg.enable_cp:
+        return partial(causal_lm_cp_collate_fn, seq_len=seq_len), 1
+    # Shard the batch across the data-parallel axes (dp and/or fsdp): one axis → shard along it;
+    # HSDP (both) → each device gets a unique B/(D*F) slice; HSDP+TP is unsupported.
+    data_axes, data_parallel_size = resolve_data_parallel_axes(mesh)
+    if len(data_axes) == 1:
+        mapper = mesh.axis_mapper(data_axes[0], tdim=0)
+    elif len(data_axes) >= 2:
+        if mesh.has_axis("tp") and mesh.axis_size("tp") > 1:
+            raise NotImplementedError("HSDP + TP batch sharding is not supported.")
+        if training_cfg.batch_size % data_parallel_size != 0:
+            raise ValueError(
+                f"HSDP batch sharding requires batch_size ({training_cfg.batch_size}) to be "
+                f"divisible by D*F ({data_parallel_size}); got data_axes={data_axes}."
+            )
+        device = ttml.autograd.AutoContext.get_instance().get_device()
+        mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(device, 0, None)
+    else:
+        mapper = None
+    return partial(causal_lm_collate_fn, seq_len=seq_len, mapper=mapper), data_parallel_size
+
+
 # ── LR schedule ───────────────────────────────────────────────────────────────
 
-_WARMUP_LINEAR_WARMUP_FRACTION = 0.1
-_WARMUP_LINEAR_MIN_LR_FRACTION = 0.01
+
+def resolve_warmup_steps(training_cfg: TrainingConfig, total_steps: int) -> int:
+    """Absolute warmup length: explicit `warmup_steps` wins (0 = none), else `warmup_ratio`."""
+    warmup = (
+        round(total_steps * training_cfg.warmup_ratio)
+        if training_cfg.warmup_steps is None
+        else training_cfg.warmup_steps
+    )
+    return max(0, min(warmup, total_steps))
 
 
-def build_lr_schedule(training_cfg: TrainingConfig, optimizer: Any, max_steps: int) -> Callable[[int], float]:
-    """Return a `step -> lr` callable. `warmup_linear` runs warmup → linear decay; anything else is constant LR."""
-    base_lr = optimizer.get_lr()
+def build_lr_lambda(training_cfg: TrainingConfig, total_steps: int) -> Callable[[int], float]:
+    """Return a `step -> factor` callable that scales each param group's initial LR.
 
+    Training scheduler type `warmup_linear` runs warmup → linear decay; anything else is a constant factor of 1.0.
+    `total_steps` is the horizon the curve is shaped over — the run may stop before reaching it.
+    """
     if training_cfg.scheduler_type == "warmup_linear":
-        warmup_steps = int(max_steps * _WARMUP_LINEAR_WARMUP_FRACTION)
         sched = SpeedrunScheduler(
             SpeedrunSchedulerConfig(
-                max_lr=base_lr,
-                min_lr=base_lr * _WARMUP_LINEAR_MIN_LR_FRACTION,
-                warmup_steps=warmup_steps,
+                max_lr=1.0,
+                min_lr=training_cfg.min_lr_ratio,
+                warmup_steps=resolve_warmup_steps(training_cfg, total_steps),
                 hold_steps=0,
-                total_steps=max_steps,
+                total_steps=total_steps,
             )
         )
         return sched.lr_at
 
-    return lambda _step: base_lr
+    return lambda _step: 1.0
 
 
 # ── Inference ─────────────────────────────────────────────────────────────────
@@ -242,6 +328,11 @@ def _extract_last_step_logits(logits: ttml.autograd.Tensor) -> ttml.autograd.Ten
         flat = ttnn.slice(flat, [positions - 1, 0], [positions, vocab])  # last position → [1, vocab]
     last = ttnn.reshape(flat, [1, 1, 1, vocab])  # canonicalize to [1, 1, 1, vocab]
     return ttml.autograd.create_tensor(last, requires_grad=False)
+
+
+def _padded_vocab(model: Any, vocab_size: int) -> int:
+    """The vocab the model's embedding and head use: Llama and DeepSeek pad to a multiple of 32 * tp under TP."""
+    return getattr(model, "padded_vocab_size", round_up_to_tile(vocab_size, 32))
 
 
 def _vocab_pad_mask(padded_vocab: int, vocab_size: int) -> Any:
@@ -295,7 +386,6 @@ def generate(
     prompt: str,
     max_new_tokens: int,
     sequence_length: int,
-    mask: ttml.autograd.Tensor,
     temperature: float = 1.0,
     top_k: int = 0,
 ) -> tuple[str, float, float]:
@@ -329,15 +419,14 @@ def generate(
 
     vocab_size = tokenizer.vocab_size
     # Built lazily on the first step (the padded logit width is only known after a forward) and
-    # reused across steps; it survives the per-step reset_graph below like `mask` does.
+    # reused across steps; it is a plain ttnn tensor, so the per-step reset_graph below leaves it alone.
     pad_mask: Any | None = None
     start = time.time()
     first_token_s = 0.0
     for step in range(max_new_tokens):
         model_input = ttml.autograd.create_tensor(input_ttnn, requires_grad=False)
-        # Clone the mask each step; the autograd graph reset below invalidates prior tensors.
-        mask_for_model = ttml.autograd.create_tensor(ttnn.clone(mask.get_value()), requires_grad=False)
-        logits = model(model_input, mask_for_model)
+        # No mask: the fused SDPA applies the causal mask itself, and DeepSeek's MLA takes none.
+        logits = model(model_input, None)
 
         last_logits = _extract_last_step_logits(logits)
         if pad_mask is None and last_logits.get_value().shape[3] > vocab_size:
@@ -413,6 +502,8 @@ def run_training(
             resume_step, model_cfg = peek_checkpoint(resume_path)
         except Exception:
             resume_path = None
+    if device_cfg.enable_cp:
+        init_context_parallel(device_cfg, model_cfg.model_type)
 
     # model_cfg is now final (the checkpoint's on resume), so build the dataset from its
     # seq_len — dataset windowing must match the model and collate_fn(seq_len=...) below.
@@ -425,10 +516,13 @@ def run_training(
     if tokenizer is not None:
         model_cfg.vocab_size = tokenizer.vocab_size
 
+    # from_flags rejects enable_sp without enable_tp (sequence parallelism rides the tp axis).
+    tp_strategy = TPStrategy.from_flags(device_cfg.enable_tp, enable_sp=device_cfg.enable_sp)
+
     # Lazy alloc only helps when sharding, so default it on under FSDP (--no-lazy to disable).
     lazy_init = device_cfg.enable_fsdp and not args.no_lazy
     print("Building model...", flush=True)
-    model = instantiate_model_from_config(model_cfg, lazy_init=lazy_init, use_tp=device_cfg.enable_tp)
+    model = instantiate_model_from_config(model_cfg, lazy_init=lazy_init, tp_strategy=tp_strategy)
 
     flops_per_token = 0
     flops_fn = FLOPS_REGISTRY.get(model_cfg.model_type)
@@ -439,9 +533,11 @@ def run_training(
     # owns sharding, not the trainer).
     if device_cfg.enable_fsdp:
         print("Sharding model...", flush=True)
+        replicate = device_cfg.fsdp_replicate_params
         for block in model.blocks:
-            ttml.fsdp.fully_shard(block)
-        ttml.fsdp.fully_shard(model)
+            ttml.fsdp.fully_shard(block, replicate=replicate)
+        ttml.fsdp.fully_shard(model, replicate=replicate)
+        _report_fsdp_replicated(model, replicate)
 
     # Materialize after fully_shard rewrote the mappers, so weights allocate already-sharded.
     if lazy_init:
@@ -454,43 +550,29 @@ def run_training(
     if args.track_memory:
         MemoryUsageTracker.snapshot("MODEL_CREATION")
 
+    # Applies precision.master_dtype before building the optimizer; a resumed checkpoint loads into those tensors later.
     optimizer = create_optimizer(model, yaml_config)
     if args.track_memory:
         MemoryUsageTracker.snapshot("OPTIMIZER_CREATION")
 
-    # DeepSeek's composite SDPA needs the mask passed explicitly; gpt2/llama/qwen3 use a fused
-    # SDPA that materializes its own causal mask internally, so only build it for DeepSeek.
-    attn_mask_for_model = None
-    if model_cfg.model_type == "deepseek":
-        attn_mask_for_model = ttml.autograd.Tensor.from_numpy(
-            build_causal_mask(seq_len), layout=ttnn.Layout.TILE, new_type=ttnn.DataType.BFLOAT16
-        )
-
     mesh = ttml.mesh()
-    # Shard the batch across the data-parallel axes (dp and/or fsdp): one axis → shard along it;
-    # HSDP (both) → each device gets a unique B/(D*F) slice; HSDP+TP is unsupported.
-    data_axes = [a for a in ("dp", "fsdp") if mesh.has_axis(a) and mesh.axis_size(a) > 1]
-    if len(data_axes) == 1:
-        mapper = mesh.axis_mapper(data_axes[0], tdim=0)
-    elif len(data_axes) >= 2:
-        if mesh.has_axis("tp") and mesh.axis_size("tp") > 1:
-            raise NotImplementedError("HSDP + TP batch sharding is not supported.")
-        flat_size = int(np.prod([mesh.axis_size(a) for a in data_axes]))
-        if training_cfg.batch_size % flat_size != 0:
-            raise ValueError(
-                f"HSDP batch sharding requires batch_size ({training_cfg.batch_size}) to be "
-                f"divisible by D*F ({flat_size}); got data_axes={data_axes}."
-            )
-        device = ttml.autograd.AutoContext.get_instance().get_device()
-        mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(device, 0, None)
-    else:
-        mapper = None
-    collate = partial(causal_lm_collate_fn, seq_len=seq_len, mapper=mapper)
+    collate, data_parallel_size = build_collate(mesh, training_cfg, device_cfg, seq_len)
     dataloader = InMemoryDataloader(
         dataset, collate, batch_size=training_cfg.batch_size, shuffle=True, drop_last=True, seed=training_cfg.seed
     )
 
     peak_tflops = get_device_peak_tflops_bf16() * mesh.num_devices() if flops_per_token > 0 else 0.0
+
+    grad_accum = max(1, training_cfg.gradient_accumulation_steps)
+    # batch_size is already global: the dataloader draws that many samples and the collate mapper
+    # shards them across the data-parallel axes, so scaling by dp_size here would double-count.
+    global_batch = training_cfg.batch_size * grad_accum
+
+    corpus_tokens = len(dataset.tokens)
+    tokens_per_step = global_batch * seq_len
+    steps_per_epoch = corpus_tokens / tokens_per_step
+
+    effective_max_steps = resolve_effective_max_steps(training_cfg, steps_per_epoch)
 
     callbacks: list[TrainerCallback] = []
 
@@ -498,7 +580,10 @@ def run_training(
         callbacks.append(MoECallback(args.log_expert_activations))
 
     # Metrics.
-    callbacks.append(ThroughputCallback(flops_per_token, peak_tflops, log_interval=1))
+    cp_size = mesh.axis_size("cp") if mesh.has_axis("cp") else 1
+    callbacks.append(ThroughputCallback(flops_per_token, peak_tflops, data_parallel_size * cp_size, log_interval=1))
+    if steps_per_epoch > 0:
+        callbacks.append(EpochCallback(steps_per_epoch))
     avg_loss_cb = AverageLossCallback()
     callbacks.append(avg_loss_cb)
 
@@ -506,19 +591,12 @@ def run_training(
     if args.track_memory:
         callbacks.append(MemoryTrackerCallback())
 
-    if training_cfg.use_clip_grad_norm and (device_cfg.enable_tp or device_cfg.enable_fsdp):
-        raise ValueError("Clip grad norm is not supported with TP or FSDP")
-
     saver, loader = build_checkpoint_io(tokenizer, model_cfg)
 
-    # Match old train_nanogpt.py: training stops at min(max_steps, num_epochs × batches_per_epoch / grad_accum).
-    batches_per_epoch = len(dataloader)
-    grad_accum = max(1, training_cfg.gradient_accumulation_steps)
-    epoch_bound = (training_cfg.num_epochs * batches_per_epoch) // grad_accum
-    effective_max_steps = min(training_cfg.max_steps, epoch_bound) if epoch_bound > 0 else training_cfg.max_steps
-
-    # Schedule over the steps actually run, so warmup + decay complete by the end of training.
-    schedule = build_lr_schedule(training_cfg, optimizer, effective_max_steps)
+    # Shape the LR curve over lr_schedule_steps (default: the run length). A larger horizon runs only
+    # a prefix of a longer curve; warmup + decay otherwise complete exactly at the end of training.
+    schedule_horizon = training_cfg.lr_schedule_steps or effective_max_steps
+    lr_lambda = build_lr_lambda(training_cfg, schedule_horizon)
 
     sft_cfg = SFTConfig(
         max_steps=effective_max_steps,
@@ -531,11 +609,7 @@ def run_training(
     )
 
     def _causal_lm_loss(logits, batch):
-        if mesh.has_axis("tp") and mesh.axis_size("tp") > 1:
-            return ttml.ops.distributed.vocab_parallel_cross_entropy_loss(
-                logits, batch.labels, cluster_axis=mesh.axis_index("tp"), reduce=ttml.ops.ReduceType.MEAN
-            )
-        return ttml.ops.loss.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.MEAN)
+        return ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.MEAN)
 
     trainer = SFTTrainer(
         model=model,
@@ -543,9 +617,8 @@ def run_training(
         eval_dataloader=None,
         config=sft_cfg,
         optimizer=optimizer,
-        lr_schedule=schedule,
+        lr_lambda=lr_lambda,
         callbacks=callbacks,
-        attention_mask=attn_mask_for_model,
         checkpoint_saver=saver,
         checkpoint_loader=loader,
         compute_loss_func=_causal_lm_loss,
@@ -556,15 +629,21 @@ def run_training(
         trainer.load_checkpoint(resume_path)
 
     # ─ Build header sections ─
-    padded_vocab = round_up_to_tile(model_cfg.vocab_size, 32)
+    padded_vocab = _padded_vocab(model, model_cfg.vocab_size)
     if model_cfg.vocab_size != padded_vocab:
         vocab_str = f"{model_cfg.vocab_size} -> {padded_vocab} padded"
     else:
         vocab_str = f"{model_cfg.vocab_size}"
 
     if training_cfg.scheduler_type == "warmup_linear":
-        warmup = int(effective_max_steps * _WARMUP_LINEAR_WARMUP_FRACTION)
-        schedule_str = f"warmup_linear ; {warmup:,} warmup ; {effective_max_steps - warmup:,} decay"
+        warmup_steps = resolve_warmup_steps(training_cfg, schedule_horizon)
+        schedule_str = f"warmup_linear ; {warmup_steps:,} warmup ; {schedule_horizon - warmup_steps:,} decay"
+        if schedule_horizon > effective_max_steps:
+            # Run ends before the curve completes: only a prefix of a longer schedule.
+            schedule_str += f" ; horizon {schedule_horizon:,} (run stops early at {effective_max_steps:,})"
+        elif schedule_horizon < effective_max_steps:
+            # Curve reaches min_lr at the horizon; the run then continues flat at min_lr.
+            schedule_str += f" ; then {effective_max_steps - schedule_horizon:,} at min_lr"
     else:
         schedule_str = "constant"
 
@@ -582,9 +661,16 @@ def run_training(
 
     optimizer_fields: list[tuple[str, str]] = [
         ("name", optimizer.get_name()),
-        ("lr", f"{optimizer.get_lr():.2e}"),
+        ("lr", ", ".join(f"{lr:.2e}" for lr in optimizer.get_group_lrs())),
         ("schedule", schedule_str),
     ]
+    native = ttml.autograd.PreferredPrecision.NATIVE
+    master_dtypes = {
+        t.get_value(native).dtype.name.lower() for t in model.parameters().values() if t.get_requires_grad()
+    }
+    optimizer_fields.append(("master dtype", ", ".join(sorted(master_dtypes))))
+    reduce_dtype = ttml.autograd.AutoContext.get_instance().get_gradient_reduce_dtype()
+    optimizer_fields.append(("reduce dtype", reduce_dtype.name.lower() if reduce_dtype else "gradient's own"))
     if training_cfg.use_clip_grad_norm:
         optimizer_fields.append(("clip", f"max-norm {training_cfg.clip_grad_norm_max_norm}"))
 
@@ -592,15 +678,16 @@ def run_training(
     steps_str = f"{effective_max_steps:,}"
     if effective_max_steps < training_cfg.max_steps:
         steps_str += f" (epoch-capped from {training_cfg.max_steps:,})"
-    passes = effective_max_steps * grad_accum / batches_per_epoch if batches_per_epoch else 0.0
+    tokens_to_process = effective_max_steps * tokens_per_step
+    epochs = effective_max_steps / steps_per_epoch if steps_per_epoch else 0.0
+    epoch_cap = f"{training_cfg.num_epochs} cap" if training_cfg.num_epochs > 0 else "no cap"
     training_fields: list[tuple[str, str]] = [
         ("steps", steps_str),
-        ("epochs", f"{passes:.3g} ({training_cfg.num_epochs} configured)"),
+        ("tokens", f"{tokens_to_process:,}"),
+        ("epochs", f"{epochs:.3g} ({epoch_cap})"),
         ("seed", str(training_cfg.seed)),
     ]
 
-    dp_size = mesh.axis_size("dp") if mesh.has_axis("dp") else 1
-    global_batch = training_cfg.batch_size * grad_accum * dp_size
     batch_str = (
         f"size {training_cfg.batch_size} ; accum {training_cfg.gradient_accumulation_steps} "
         f"; global {global_batch:,} ; dropout {model_cfg.dropout_prob}"
@@ -632,7 +719,8 @@ def run_training(
             "data",
             [
                 ("path", shorten_home(data_path)),
-                ("samples", f"{len(dataset):,}"),
+                ("tokens", f"{corpus_tokens:,}"),
+                ("windows", f"{len(dataset):,}"),
                 ("vocab", vocab_str),
             ],
         ),
@@ -671,12 +759,8 @@ def run_inference(args: argparse.Namespace, seed: int) -> None:
     model, tokenizer, model_cfg, loaded_step = load_for_inference(args.model_path)
     seq_len = model_cfg.max_sequence_length
 
-    causal_mask = ttml.autograd.Tensor.from_numpy(
-        build_causal_mask(seq_len), layout=ttnn.Layout.TILE, new_type=ttnn.DataType.BFLOAT16
-    )
-
     total_params = sum(math.prod(p.shape()) for p in model.parameters().values())
-    padded_vocab = round_up_to_tile(model_cfg.vocab_size, 32)
+    padded_vocab = _padded_vocab(model, model_cfg.vocab_size)
     vocab_str = (
         f"{tokenizer.vocab_size} -> {padded_vocab} padded"
         if tokenizer.vocab_size != padded_vocab
@@ -730,7 +814,6 @@ def run_inference(args: argparse.Namespace, seed: int) -> None:
         args.prompt,
         args.max_new_tokens,
         seq_len,
-        causal_mask,
         temperature=args.temperature,
         top_k=args.top_k,
     )
@@ -779,19 +862,59 @@ def main() -> None:
     if args.max_steps is not None:
         training_cfg.max_steps = args.max_steps
     if args.epochs is not None:
-        training_cfg.num_epochs = args.epochs
+        training_cfg.num_epochs = training_cfg.epochs = args.epochs
     if args.max_grad_norm is not None:
         training_cfg.use_clip_grad_norm = True
         training_cfg.clip_grad_norm_max_norm = args.max_grad_norm
     if args.sequence_length is not None:
         model_cfg.max_sequence_length = args.sequence_length
+    device_cfg = DeviceConfig(yaml_config)
+
+    if args.embedding_placement is not None:
+        if not isinstance(model_cfg.spec, LlamaSpec):
+            raise SystemExit("error: --embedding-placement is only supported for model_type=llama")
+        try:
+            placement = ttml.models.EmbeddingPlacement.from_string(args.embedding_placement)
+        except ValueError as e:
+            raise SystemExit(f"error: {e}")
+        if placement != ttml.models.EmbeddingPlacement.Replicated and not device_cfg.enable_tp:
+            raise SystemExit(
+                f"error: --embedding-placement {args.embedding_placement} requires tensor parallelism "
+                "(enable_tp); the embedding table is only sharded under TP."
+            )
+        model_cfg.spec.embedding_placement = placement
 
     if args.checkpoint_dir:
         os.makedirs(args.checkpoint_dir, exist_ok=True)
 
-    device_cfg = DeviceConfig(yaml_config)
-
     mesh = build_mesh(device_cfg)
+
+    # Optional MoE-only expert-parallel axis (DeepSeek). device_cfg.moe_axis is an index
+    # into mesh_shape; rename that mesh axis to "moe_ep" (unless it already carries a
+    # parallelism name) and record it on the DeepSeek spec so SparseMoEEP partitions experts
+    # across it. When enable_tp is true, MoE uses the "tp" axis and this is ignored.
+    moe_ax = device_cfg.moe_axis
+    resolved_moe_axis: str | None = None
+    if moe_ax != -1:
+        shape = tuple(int(s) for s in device_cfg.mesh_shape)
+        if not (0 <= moe_ax < len(shape)):
+            raise ValueError(f"device_config.moe_axis ({moe_ax}) is out of range for mesh_shape of length {len(shape)}")
+        names = list(mesh.axis_names)
+        logical = names[moe_ax]
+        if logical.startswith("_"):
+            names[moe_ax] = "moe_ep"
+            mesh = ttml.Mesh(mesh.shape, tuple(names))
+            resolved_moe_axis = "moe_ep"
+        else:
+            resolved_moe_axis = logical
+
+    # Record the resolved MoE axis on the DeepSeek spec so sparse_ep partitions experts
+    # across it. No-op for non-DeepSeek models.
+    if model_cfg.model_type == "deepseek":
+        model_cfg.spec.moe_axis_name = resolved_moe_axis
+
+    if device_cfg.enable_ddp or device_cfg.enable_tp or device_cfg.enable_cp or moe_ax != -1:
+        print(f"Mesh: shape={mesh.shape}, axis_names={mesh.axis_names}")
     ttml.open_device_mesh(mesh, tuple(device_cfg.device_ids) if device_cfg.device_ids else None)
     ttml.autograd.AutoContext.get_instance().get_device()
     ttml.manual_seed(training_cfg.seed)

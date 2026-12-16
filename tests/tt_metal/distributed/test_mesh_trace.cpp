@@ -2,15 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <boost/move/utility_core.hpp>
 #include <fmt/base.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <cstdint>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include <tt_stl/indestructible.hpp>
 #include <array>
 #include <cstdlib>
@@ -23,30 +23,34 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/device.hpp>
-#include "env_lib.hpp"
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include "common/env_lib.hpp"
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "hostdevcommon/kernel_structs.h"
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_trace_id.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/vocabulary/mesh_trace_id.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include "tt_metal/distributed/mesh_trace.hpp"
 #include "tests/tt_metal/distributed/utils.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "tests/tt_metal/tt_metal/dispatch/sub_device_test_utils.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include "impl/sub_device/sub_device_impl.hpp"
+#include <tt-metalium/data_formats/data_format.hpp>
 
 namespace tt::tt_metal::distributed::test {
 namespace {
@@ -86,6 +90,12 @@ protected:
     MeshTraceTestSuite() : MeshDeviceFixtureBase(Config{.num_cqs = 1, .trace_region_size = (64 << 20)}) {}
 };
 
+// Two hardware CQs plus a trace region, so one CQ can capture while the other keeps dispatching.
+class MeshTraceMultiCQTestSuite : public MeshDeviceFixtureBase {
+protected:
+    MeshTraceMultiCQTestSuite() : MeshDeviceFixtureBase(Config{.num_cqs = 2, .trace_region_size = (16 << 20)}) {}
+};
+
 class MeshTraceTest2x4 : public MeshDeviceFixtureBase {
 protected:
     MeshTraceTest2x4() :
@@ -115,31 +125,31 @@ TEST_F(MeshTraceTestSuite, Sanity) {
         for (int i = 0; i < num_workloads_per_trace * num_traces; i++) {
             auto workload = std::make_shared<MeshWorkload>();
             auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-                1, mesh_device_->compute_with_storage_grid_size(), seed);
+                *this->mesh_device_, 1, mesh_device_->compute_with_storage_grid_size(), seed);
             workload->add_program(all_devices, std::move(*programs[0]));
-            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
             mesh_workloads.push_back(workload);
         }
 
         std::vector<MeshTraceId> trace_ids = {};
         for (int trace_idx = 0; trace_idx < num_traces; trace_idx++) {
-            auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
+            auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
             for (int workload_idx = 0; workload_idx < num_workloads_per_trace; workload_idx++) {
                 EnqueueMeshWorkload(
-                    mesh_device_->mesh_command_queue(),
+                    mesh_device_->mesh_command_queue(0),
                     *mesh_workloads[(trace_idx * num_workloads_per_trace) + workload_idx],
                     false);
             }
-            mesh_device_->end_mesh_trace(0, trace_id);
+            mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
             trace_ids.push_back(trace_id);
         }
 
         for (int i = 0; i < num_iters; i++) {
             for (auto trace_id : trace_ids) {
-                mesh_device_->replay_mesh_trace(0, trace_id, false);
+                mesh_device_->replay_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id, false);
             }
         }
-        Finish(mesh_device_->mesh_command_queue());
+        Finish(mesh_device_->mesh_command_queue(0));
 
         for (auto trace_id : trace_ids) {
             mesh_device_->release_mesh_trace(trace_id);
@@ -193,25 +203,25 @@ TEST_F(MeshTraceTest2x4, EltwiseBinaryMeshTrace) {
     for (std::size_t col_idx = 0; col_idx < worker_grid_size.x; col_idx++) {
         for (std::size_t row_idx = 0; row_idx < worker_grid_size.y; row_idx++) {
             EnqueueWriteMeshBuffer(
-                mesh_device_->mesh_command_queue(), src0_bufs[(col_idx * worker_grid_size.y) + row_idx], src0_vec);
+                mesh_device_->mesh_command_queue(0), src0_bufs[(col_idx * worker_grid_size.y) + row_idx], src0_vec);
             EnqueueWriteMeshBuffer(
-                mesh_device_->mesh_command_queue(), src1_bufs[(col_idx * worker_grid_size.y) + row_idx], src1_vec);
+                mesh_device_->mesh_command_queue(0), src1_bufs[(col_idx * worker_grid_size.y) + row_idx], src1_vec);
         }
     }
     // Compile workloads
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload_1, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload_2, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload_1, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload_2, false);
     // Capture trace
-    auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload_1, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload_2, false);
-    mesh_device_->end_mesh_trace(0, trace_id);
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload_1, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_workload_2, false);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
 
     // Run workload multiple times
     for (int i = 0; i < 1000; i++) {
-        mesh_device_->replay_mesh_trace(0, trace_id, false);
+        mesh_device_->replay_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id, false);
     }
     // Verify outputs
     std::vector<uint32_t> expected_values = {18, 18, 45, 12, 12, 12, 27, 6};
@@ -221,7 +231,7 @@ TEST_F(MeshTraceTest2x4, EltwiseBinaryMeshTrace) {
                 for (std::size_t row_idx = 0; row_idx < worker_grid_size.y; row_idx++) {
                     std::vector<bfloat16> dst_vec = {};
                     ReadShard(
-                        mesh_device_->mesh_command_queue(),
+                        mesh_device_->mesh_command_queue(0),
                         dst_vec,
                         output_bufs[(col_idx * worker_grid_size.y) + row_idx],
                         MeshCoordinate(logical_y, logical_x));
@@ -292,45 +302,45 @@ TEST_F(MeshTraceTestSuite, SyncWorkloadsOnSubDeviceTrace) {
     incrementer_2.add_program(all_devices, std::move(incrementer_program_2));
 
     // Compile all MeshWorkloads
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_0, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_0, false);
     mesh_device_->set_sub_device_stall_group({{SubDeviceId{0}}});
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_0, true);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_0, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_0, true);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_0, false);
     mesh_device_->reset_sub_device_stall_group();
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_1, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_1, false);
     mesh_device_->set_sub_device_stall_group({{SubDeviceId{0}}});
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_1, true);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_1, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_1, true);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_1, false);
     mesh_device_->reset_sub_device_stall_group();
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_2, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_2, false);
     mesh_device_->set_sub_device_stall_group({{SubDeviceId{0}}});
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_2, true);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_2, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_2, true);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_2, false);
     mesh_device_->reset_sub_device_stall_group();
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 
     // Capture trace
-    auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_0, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_0, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_0, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_1, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_1, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_1, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), waiter_2, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_2, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), incrementer_2, false);
-    mesh_device_->end_mesh_trace(0, trace_id);
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_0, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_0, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_0, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_1, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_1, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_1, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), waiter_2, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_2, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), incrementer_2, false);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
 
     // Run trace on all SubDevices in the Mesh
     for (uint32_t i = 0; i < num_iters; i++) {
-        mesh_device_->replay_mesh_trace(0, trace_id, false);
+        mesh_device_->replay_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id, false);
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
     mesh_device_->release_mesh_trace(trace_id);
 }
 
@@ -363,22 +373,22 @@ TEST_F(MeshTraceTestSuite, DataCopyOnSubDevicesTrace) {
     auto output_buf = MeshBuffer::create(global_buffer_config, per_device_buffer_config, mesh_device_.get());
 
     // Query coords for syncer, datacopy and addition workloads
-    auto syncer_coord = sub_device_1.cores(HalProgrammableCoreType::TENSIX).ranges().at(0).start_coord;
+    auto syncer_coord = sub_device_1.impl()->cores(HalProgrammableCoreType::TENSIX).ranges().at(0).start_coord;
     auto syncer_core = CoreRangeSet(CoreRange(syncer_coord, syncer_coord));
     auto syncer_core_phys = mesh_device_->worker_core_from_logical_core(syncer_coord);
-    auto datacopy_coord = sub_device_2.cores(HalProgrammableCoreType::TENSIX).ranges().at(0).start_coord;
+    auto datacopy_coord = sub_device_2.impl()->cores(HalProgrammableCoreType::TENSIX).ranges().at(0).start_coord;
     auto datacopy_core = CoreRangeSet(CoreRange(datacopy_coord, datacopy_coord));
     auto datacopy_core_phys = mesh_device_->worker_core_from_logical_core(datacopy_coord);
-    auto add_coord = sub_device_4.cores(HalProgrammableCoreType::TENSIX).ranges().at(0).start_coord;
+    auto add_coord = sub_device_4.impl()->cores(HalProgrammableCoreType::TENSIX).ranges().at(0).start_coord;
     auto add_core = CoreRangeSet(CoreRange(add_coord, add_coord));
     auto add_core_phys = mesh_device_->worker_core_from_logical_core(add_coord);
 
     // Create global semaphore for syncing between programs
     auto all_cores = syncer_core.merge(datacopy_core).merge(add_core);
-    auto global_sem = CreateGlobalSemaphore(mesh_device_.get(), all_cores, 0);
+    auto global_sem = GlobalSemaphore(*mesh_device_, all_cores, 0);
 
     // Program syncs with host and notifies downstream datacopy or addition program
-    Program sync_and_incr_program = CreateProgram();
+    Program sync_and_incr_program = CreateProgram(*this->mesh_device_);
     auto sync_kernel = CreateKernel(
         sync_and_incr_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/sub_device/sync_and_increment.cpp",
@@ -387,7 +397,7 @@ TEST_F(MeshTraceTestSuite, DataCopyOnSubDevicesTrace) {
     std::array<uint32_t, 3> sync_rt_args = {global_sem.address(), datacopy_core_phys.x, datacopy_core_phys.y};
     SetRuntimeArgs(sync_and_incr_program, sync_kernel, syncer_core, sync_rt_args);
     // Program copies data from dram once notified
-    Program datacopy_program = CreateProgram();
+    Program datacopy_program = CreateProgram(*this->mesh_device_);
     auto datacopy_kernel = CreateKernel(
         datacopy_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/sub_device/sync_and_datacopy.cpp",
@@ -402,7 +412,7 @@ TEST_F(MeshTraceTestSuite, DataCopyOnSubDevicesTrace) {
             .set_page_size(src0_cb_index, single_tile_size);
     CreateCircularBuffer(datacopy_program, datacopy_core, cb_src0_config);
     // Program copies data from DRAM, does addition in RISC once notified
-    Program add_program = CreateProgram();
+    Program add_program = CreateProgram(*this->mesh_device_);
     auto add_kernel = CreateKernel(
         add_program,
         "tests/tt_metal/tt_metal/test_kernels/misc/sub_device/sync_and_add.cpp",
@@ -422,7 +432,7 @@ TEST_F(MeshTraceTestSuite, DataCopyOnSubDevicesTrace) {
     CreateCircularBuffer(add_program, datacopy_core, cb_src0_config);
     // Same program as above, but runs on different SubDevice. Reads from DRAM, once
     // notified by previous program
-    Program add_program_2 = CreateProgram();
+    Program add_program_2 = CreateProgram(*this->mesh_device_);
     auto add_kernel_2 = CreateKernel(
         add_program_2,
         "tests/tt_metal/tt_metal/test_kernels/misc/sub_device/sync_and_add.cpp",
@@ -454,24 +464,24 @@ TEST_F(MeshTraceTestSuite, DataCopyOnSubDevicesTrace) {
 
     // Compile and load workloads
     mesh_device_->set_sub_device_stall_group({{SubDeviceId{2}}});
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_mesh_workload, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), datacopy_mesh_workload, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), add_mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), datacopy_mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), add_mesh_workload, false);
 
-    for (auto* device : mesh_device_->get_devices()) {
+    for (auto device_id : mesh_device_->get_device_ids()) {
         tt::tt_metal::MetalContext::instance().get_cluster().write_core(
-            device->id(), syncer_core_phys, std::vector<uint32_t>{1}, global_sem.address());
+            device_id, syncer_core_phys, std::vector<uint32_t>{1}, global_sem.address());
     }
 
     // Capture Trace
-    auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), syncer_mesh_workload, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), datacopy_mesh_workload, false);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), add_mesh_workload, false);
-    mesh_device_->end_mesh_trace(0, trace_id);
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), syncer_mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), datacopy_mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), add_mesh_workload, false);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
     // Run trace and verify outputs
     for (int i = 0; i < 50; i++) {
-        mesh_device_->replay_mesh_trace(0, trace_id, false);
+        mesh_device_->replay_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id, false);
 
         std::vector<uint32_t> src_vec(input_buf->size() / sizeof(uint32_t));
         std::iota(src_vec.begin(), src_vec.end(), i);
@@ -479,22 +489,22 @@ TEST_F(MeshTraceTestSuite, DataCopyOnSubDevicesTrace) {
         // program goes through an independent path (UMD) and can go out of order wrt the
         // buffer data
         mesh_device_->set_sub_device_stall_group({{SubDeviceId{2}}});
-        EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(), input_buf, src_vec, true);
+        EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(0), input_buf, src_vec, true);
 
-        for (auto* device : mesh_device_->get_devices()) {
+        for (auto device_id : mesh_device_->get_device_ids()) {
             tt::tt_metal::MetalContext::instance().get_cluster().write_core(
-                device->id(), syncer_core_phys, std::vector<uint32_t>{1}, global_sem.address());
+                device_id, syncer_core_phys, std::vector<uint32_t>{1}, global_sem.address());
         }
         mesh_device_->reset_sub_device_stall_group();
         for (const auto& device_coord : left_col) {
             std::vector<uint32_t> dst_vec;
-            ReadShard(mesh_device_->mesh_command_queue(), dst_vec, output_buf, device_coord);
+            ReadShard(mesh_device_->mesh_command_queue(0), dst_vec, output_buf, device_coord);
             EXPECT_EQ(dst_vec, src_vec);
         }
 
         for (const auto& device_coord : right_col) {
             std::vector<uint32_t> dst_vec;
-            ReadShard(mesh_device_->mesh_command_queue(), dst_vec, output_buf, device_coord);
+            ReadShard(mesh_device_->mesh_command_queue(0), dst_vec, output_buf, device_coord);
             for (int j = 0; j < dst_vec.size(); j++) {
                 EXPECT_EQ(dst_vec[j], src_vec[j] + 3);
             }
@@ -511,19 +521,19 @@ TEST_F(MeshTraceTestSuite, MeshTraceAsserts) {
     MeshCoordinateRange all_devices(mesh_device_->shape());
     auto workload = std::make_shared<MeshWorkload>();
     auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        1, mesh_device_->compute_with_storage_grid_size(), seed);
+        *this->mesh_device_, 1, mesh_device_->compute_with_storage_grid_size(), seed);
     workload->add_program(all_devices, std::move(*programs[0]));
-    auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
     try {
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, true);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, true);
         FAIL() << "Expected EnqueueMeshWorkload to fail while tracing uncached program binaries";
     } catch (const std::runtime_error& e) {
         const std::string error_message = e.what();
         EXPECT_NE(error_message.find("Cannot load new binaries during trace capture."), std::string::npos);
         EXPECT_NE(error_message.find("Warm up before capturing a trace."), std::string::npos);
     }
-    EXPECT_THROW(Finish(mesh_device_->mesh_command_queue()), std::runtime_error);
-    mesh_device_->end_mesh_trace(0, trace_id);
+    EXPECT_THROW(Finish(mesh_device_->mesh_command_queue(0)), std::runtime_error);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
 }
 
 TEST_F(MeshTraceTest2x4, NonConvexGridTrace) {
@@ -532,28 +542,52 @@ TEST_F(MeshTraceTest2x4, NonConvexGridTrace) {
     MeshCoordinateRange bottom_right_corner({1, 2}, {1, 3});  // Devices (1,2) to (1,3)
 
     auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        2, mesh_device_->compute_with_storage_grid_size(), 0);
+        *this->mesh_device_, 2, mesh_device_->compute_with_storage_grid_size(), 0);
 
     auto mesh_workload = std::make_shared<MeshWorkload>();
     mesh_workload->add_program(top_left_corner, std::move(*programs[0]));
     mesh_workload->add_program(bottom_right_corner, std::move(*programs[1]));
 
     // Compile workload first
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *mesh_workload, false);
-    Finish(mesh_device_->mesh_command_queue());
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *mesh_workload, false);
+    Finish(mesh_device_->mesh_command_queue(0));
 
     // Capture trace with non-convex grid
-    auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *mesh_workload, false);
-    mesh_device_->end_mesh_trace(0, trace_id);
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *mesh_workload, false);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
 
     // Replay trace multiple times to ensure it works correctly
     for (int i = 0; i < 100; i++) {
-        mesh_device_->replay_mesh_trace(0, trace_id, false);
+        mesh_device_->replay_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id, false);
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 
     // Cleanup
+    mesh_device_->release_mesh_trace(trace_id);
+}
+
+TEST_F(MeshTraceTest2x4, SingleDeviceTraceReplay) {
+    // Leaves out all other devices, including remote chips (#60338)
+    auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
+        *this->mesh_device_, 1, mesh_device_->compute_with_storage_grid_size(), 0);
+
+    auto mesh_workload = std::make_shared<MeshWorkload>();
+    mesh_workload->add_program(MeshCoordinateRange({0, 0}, {0, 0}), std::move(*programs[0]));
+
+    // Compile workload first
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *mesh_workload, false);
+    Finish(mesh_device_->mesh_command_queue(0));
+
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *mesh_workload, false);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
+
+    for (int i = 0; i < 100; i++) {
+        mesh_device_->replay_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id, false);
+    }
+    Finish(mesh_device_->mesh_command_queue(0));
+
     mesh_device_->release_mesh_trace(trace_id);
 }
 
@@ -575,22 +609,22 @@ void run_heterogenous_trace_sweep(
             auto workload = std::make_shared<MeshWorkload>();
             for (const auto& program_grid : workload_grid) {
                 auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-                    1, mesh_device->compute_with_storage_grid_size(), seed);
+                    *mesh_device, 1, mesh_device->compute_with_storage_grid_size(), seed);
                 workload->add_program(program_grid, std::move(*programs[0]));
             }
-            EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *workload, false);
+            EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *workload, false);
             mesh_workloads.push_back(workload);
         }
     }
-    auto trace_id = BeginTraceCapture(mesh_device.get(), 0);
+    auto trace_id = mesh_device->begin_mesh_trace(mesh_device->mesh_command_queue(0));
     for (auto& workload : mesh_workloads) {
-        EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *workload, false);
+        EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *workload, false);
     }
-    mesh_device->end_mesh_trace(0, trace_id);
+    mesh_device->end_mesh_trace(mesh_device->mesh_command_queue(0), trace_id);
     for (int i = 0; i < 50; i++) {
-        mesh_device->replay_mesh_trace(0, trace_id, false);
+        mesh_device->replay_mesh_trace(mesh_device->mesh_command_queue(0), trace_id, false);
     }
-    Finish(mesh_device->mesh_command_queue());
+    Finish(mesh_device->mesh_command_queue(0));
     mesh_device->release_mesh_trace(trace_id);
 }
 
@@ -784,24 +818,24 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, BasicTraceWithZeroTraceRegion) {
     for (uint32_t i = 0; i < num_workloads; i++) {
         auto workload = std::make_shared<MeshWorkload>();
         auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-            1, mesh_device_->compute_with_storage_grid_size(), 42);
+            *this->mesh_device_, 1, mesh_device_->compute_with_storage_grid_size(), 42);
         workload->add_program(all_devices, std::move(*programs[0]));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
         mesh_workloads.push_back(workload);
     }
 
     // Capture trace
-    auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
     for (auto& workload : mesh_workloads) {
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
     }
-    mesh_device_->end_mesh_trace(0, trace_id);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
 
     // Replay trace multiple times
     for (uint32_t i = 0; i < num_replays; i++) {
-        mesh_device_->replay_mesh_trace(0, trace_id, false);
+        mesh_device_->replay_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id, false);
     }
-    Finish(mesh_device_->mesh_command_queue());
+    Finish(mesh_device_->mesh_command_queue(0));
 
     mesh_device_->release_mesh_trace(trace_id);
 }
@@ -813,12 +847,12 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceWithSmallAllocationsDuringCaptu
     // Create a workload
     auto workload = std::make_shared<MeshWorkload>();
     auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        1, mesh_device_->compute_with_storage_grid_size(), 123);
+        *this->mesh_device_, 1, mesh_device_->compute_with_storage_grid_size(), 123);
     workload->add_program(all_devices, std::move(*programs[0]));
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
 
     // Begin trace capture
-    auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
 
     // Allocate a small DRAM buffer during trace (simulating tensor allocation)
     // Use a small size to ensure no overlap
@@ -831,17 +865,83 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceWithSmallAllocationsDuringCaptu
     };
     auto small_buffer = MeshBuffer::create(global_buffer_config, device_local_config, mesh_device_.get());
 
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
 
     // End trace capture (should succeed - no overlap)
-    mesh_device_->end_mesh_trace(0, trace_id);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
 
     // Deallocate buffer and replay trace
     small_buffer.reset();
-    mesh_device_->replay_mesh_trace(0, trace_id, false);
-    Finish(mesh_device_->mesh_command_queue());
+    mesh_device_->replay_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id, false);
+    Finish(mesh_device_->mesh_command_queue(0));
 
     mesh_device_->release_mesh_trace(trace_id);
+}
+
+TEST_F(MeshTraceDynamicAllocationTestSuite, MultipleLiveTracesValidateAgainstMaxHighWaterMark) {
+    MeshCoordinateRange all_devices(mesh_device_->shape());
+
+    MeshWorkload workload;
+    auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
+        *this->mesh_device_, 1, mesh_device_->compute_with_storage_grid_size(), 321);
+    workload.add_program(all_devices, std::move(*programs[0]));
+
+    const auto worker_grid_size = mesh_device_->compute_with_storage_grid_size();
+    SubDevice sub_device(std::array{CoreRangeSet(CoreRange({0, 0}, {worker_grid_size.x - 1, worker_grid_size.y - 1}))});
+    auto sub_device_manager = mesh_device_->create_sub_device_manager({sub_device}, 0);
+
+    // Warm up the workload under both managers before trace capture.
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false);
+    Finish(mesh_device_->mesh_command_queue(0));
+    mesh_device_->load_sub_device_manager(sub_device_manager);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false);
+    Finish(mesh_device_->mesh_command_queue(0));
+    mesh_device_->clear_loaded_sub_device_manager();
+
+    // First measure where an otherwise identical trace is placed and how much per-bank address space it occupies.
+    // Releasing this calibration trace restores the allocator to the state used by the traces under test.
+    auto calibration_trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false);
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), calibration_trace_id);
+    auto calibration_trace = mesh_device_->get_mesh_trace(calibration_trace_id);
+    const DeviceAddr trace_buffer_address = calibration_trace->mesh_buffer->address();
+    const DeviceAddr dram_alignment = calibration_trace->mesh_buffer->alignment();
+    mesh_device_->release_mesh_trace(calibration_trace_id);
+    calibration_trace.reset();
+
+    // Find the lowest allocatable DRAM address. The HWM buffer is sized to occupy the address range from this
+    // address up to, but not including, trace_buffer_address.
+    const uint32_t num_dram_banks = mesh_device_->allocator()->get_num_banks(BufferType::DRAM);
+    ReplicatedBufferConfig probe_config{.size = dram_alignment * num_dram_banks};
+    DeviceLocalBufferConfig lowest_address_config{
+        .page_size = dram_alignment, .buffer_type = BufferType::DRAM, .bottom_up = true};
+    auto probe = MeshBuffer::create(probe_config, lowest_address_config, mesh_device_.get());
+    const DeviceAddr dram_base_address = probe->address();
+    probe.reset();
+
+    const DeviceAddr hwm_size_per_bank = trace_buffer_address - dram_base_address;
+    ReplicatedBufferConfig hwm_buffer_config{.size = hwm_size_per_bank * num_dram_banks};
+
+    // Trace A records a high water mark at the start of its own top-down trace buffer. This is valid for A.
+    auto trace_a_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false);
+    auto hwm_buffer = MeshBuffer::create(hwm_buffer_config, lowest_address_config, mesh_device_.get());
+    hwm_buffer.reset();
+    mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_a_id);
+
+    // Trace B belongs to another manager and has no DRAM activity of its own. Its address is immediately lower than
+    // A's, inside A's replay footprint.
+    mesh_device_->load_sub_device_manager(sub_device_manager);
+    auto trace_b_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), workload, false);
+    EXPECT_THAT(
+        [&]() { mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_b_id); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("maximum live trace high water mark")));
+
+    mesh_device_->release_mesh_trace(trace_b_id);
+    mesh_device_->clear_loaded_sub_device_manager();
+    mesh_device_->release_mesh_trace(trace_a_id);
+    mesh_device_->remove_sub_device_manager(sub_device_manager);
 }
 
 TEST_F(MeshTraceDynamicAllocationTestSuite, TraceOverlapDetection) {
@@ -851,16 +951,16 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceOverlapDetection) {
     // Create a workload
     auto workload = std::make_shared<MeshWorkload>();
     auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        1, mesh_device_->compute_with_storage_grid_size(), 456);
+        *this->mesh_device_, 1, mesh_device_->compute_with_storage_grid_size(), 456);
     workload->add_program(all_devices, std::move(*programs[0]));
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
 
     // Begin trace capture - this starts high water mark tracking
-    auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
 
     // Record many command iterations to make the trace buffer larger
     for (uint32_t i = 0; i < 1000; i++) {
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
     }
 
     // Allocate as many buffers as possible DURING trace capture (bottom-up, like tensor allocations)
@@ -898,7 +998,7 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceOverlapDetection) {
 
     if (blocking_buffers.empty()) {
         // Could not allocate any buffer - fail test
-        mesh_device_->end_mesh_trace(0, trace_id);
+        mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
         mesh_device_->release_mesh_trace(trace_id);
         ASSERT_TRUE(false) << "Could not allocate any blocking buffers for overlap test";
     }
@@ -909,7 +1009,7 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceOverlapDetection) {
     // Try to end trace - this should detect overlap between trace buffer and high water mark
     bool overlap_detected = false;
     try {
-        mesh_device_->end_mesh_trace(0, trace_id);
+        mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
         // If we get here, no overlap was detected
     } catch (const std::runtime_error& e) {
         std::string error_msg = e.what();
@@ -931,16 +1031,16 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceWithTopDownAllocationsDetectsOv
     // Create a workload
     auto workload = std::make_shared<MeshWorkload>();
     auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        1, mesh_device_->compute_with_storage_grid_size(), 789);
+        *this->mesh_device_, 1, mesh_device_->compute_with_storage_grid_size(), 789);
     workload->add_program(all_devices, std::move(*programs[0]));
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
 
     // Begin trace capture - this starts high water mark tracking
-    auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
 
     // Record many command iterations to make the trace buffer large
     for (uint32_t i = 0; i < 1000; i++) {
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
     }
 
     // Allocate a large top-down DRAM buffer during trace capture
@@ -959,7 +1059,7 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceWithTopDownAllocationsDetectsOv
         top_down_buffer = MeshBuffer::create(global_buffer_config, top_down_config, mesh_device_.get());
     } catch (...) {
         // If we can't allocate the buffer, fail the test
-        mesh_device_->end_mesh_trace(0, trace_id);
+        mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
         mesh_device_->release_mesh_trace(trace_id);
         ASSERT_TRUE(false) << "Could not allocate large top-down buffer for overlap test";
     }
@@ -973,7 +1073,7 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceWithTopDownAllocationsDetectsOv
     // Try to end trace - the trace buffer (also top-down) should overlap with where the top-down buffer was
     bool overlap_detected = false;
     try {
-        mesh_device_->end_mesh_trace(0, trace_id);
+        mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
         // If we get here, no overlap was detected
     } catch (const std::runtime_error& e) {
         std::string error_msg = e.what();
@@ -994,9 +1094,9 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceOverlapDetectionWithAllocations
     // Create a workload
     auto workload = std::make_shared<MeshWorkload>();
     auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
-        1, mesh_device_->compute_with_storage_grid_size(), 999);
+        *this->mesh_device_, 1, mesh_device_->compute_with_storage_grid_size(), 999);
     workload->add_program(all_devices, std::move(*programs[0]));
-    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
 
     // Allocate buffers BEFORE trace capture starts
     // These will NOT be tracked initially since tracking hasn't started yet
@@ -1034,11 +1134,11 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceOverlapDetectionWithAllocations
     ASSERT_GT(total_allocated, 0);
 
     // Begin trace capture - this starts tracking at 0
-    auto trace_id = BeginTraceCapture(mesh_device_.get(), 0);
+    auto trace_id = mesh_device_->begin_mesh_trace(mesh_device_->mesh_command_queue(0));
 
     // Record many command iterations to make the trace buffer larger
     for (uint32_t i = 0; i < 1000; i++) {
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), *workload, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), *workload, false);
     }
 
     // Deallocate all buffers (both pre-existing and during-trace) BEFORE ending trace
@@ -1051,7 +1151,7 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceOverlapDetectionWithAllocations
     // was set from allocations made during trace (even though they're now deallocated)
     bool overlap_detected = false;
     try {
-        mesh_device_->end_mesh_trace(0, trace_id);
+        mesh_device_->end_mesh_trace(mesh_device_->mesh_command_queue(0), trace_id);
         // If we get here, no overlap was detected
     } catch (const std::runtime_error& e) {
         std::string error_msg = e.what();
@@ -1063,6 +1163,109 @@ TEST_F(MeshTraceDynamicAllocationTestSuite, TraceOverlapDetectionWithAllocations
         }
     }
     ASSERT_TRUE(overlap_detected) << "Overlap detected - trace buffer conflicted with allocations made during trace";
+}
+
+// A workload that bumps a per-core L1 counter once per launch, and the zeroed counters it bumps.
+struct CounterWorkload {
+    std::shared_ptr<MeshBuffer> counters;
+    MeshWorkload workload;
+};
+
+CounterWorkload make_counter_workload(MeshDevice& mesh_device, const CoreRange& cores) {
+    // One counter page per core: a height-sharded L1 buffer gives every core its counter at the same address.
+    const uint32_t num_cores = cores.size();
+    const uint32_t page_size = hal::get_l1_alignment();
+    const uint32_t page_words = page_size / sizeof(uint32_t);
+    ShardSpecBuffer shard_spec(
+        CoreRangeSet(cores),
+        /*shard_shape=*/{1, page_words},
+        ShardOrientation::ROW_MAJOR,
+        /*page_shape=*/{1, page_words},
+        /*tensor2d_shape_in_pages=*/{num_cores, 1});
+    auto counters = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = num_cores * page_size},
+        DeviceLocalBufferConfig{
+            .page_size = page_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED)},
+        &mesh_device);
+    EnqueueWriteMeshBuffer(
+        mesh_device.mesh_command_queue(0),
+        counters,
+        std::vector<uint32_t>(num_cores * page_words, 0),
+        /*blocking=*/true);
+
+    Program program = CreateProgram(mesh_device);
+    CreateKernel(
+        program,
+        "tests/tt_metal/tt_metal/test_kernels/misc/sub_device/local_counter_increment.cpp",
+        cores,
+        DataMovementConfig{
+            .processor = DataMovementProcessor::RISCV_0,
+            .noc = NOC::RISCV_0_default,
+            .compile_args = {static_cast<uint32_t>(counters->address())}});
+    MeshWorkload workload;
+    workload.add_program(MeshCoordinateRange(mesh_device.shape()), std::move(program));
+    return {std::move(counters), std::move(workload)};
+}
+
+void expect_counts(
+    MeshDevice& mesh_device, const std::shared_ptr<MeshBuffer>& counters, uint32_t num_cores, uint32_t expected) {
+    const uint32_t page_words = hal::get_l1_alignment() / sizeof(uint32_t);
+    for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
+        std::vector<uint32_t> pages;
+        ReadShard(mesh_device.mesh_command_queue(0), pages, counters, coord);
+        ASSERT_EQ(pages.size(), num_cores * page_words);
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            EXPECT_EQ(pages[i * page_words], expected) << "chip " << coord << " core " << i;
+        }
+    }
+}
+
+// While CQ 1 captures a trace, CQ 0 keeps dispatching live, and both keep working after the trace is replayed. The
+// first workload moves the workers off launch slot 0, so a CQ handed the trace's launch state would hang or rerun a
+// stale launch message, which the counters would show.
+TEST_F(MeshTraceMultiCQTestSuite, OtherCQDispatchesDuringCapture) {
+    const CoreRange cores({0, 0}, {1, 1});
+    auto [counters, workload] = make_counter_workload(*mesh_device_, cores);
+    auto& live_cq = mesh_device_->mesh_command_queue(0);
+    auto& trace_cq = mesh_device_->mesh_command_queue(1);
+    uint32_t expected = 0;
+
+    EnqueueMeshWorkload(live_cq, workload, /*blocking=*/true);
+    expected++;
+
+    auto trace_id = mesh_device_->begin_mesh_trace(trace_cq);
+    EnqueueMeshWorkload(trace_cq, workload, /*blocking=*/false);
+    EnqueueMeshWorkload(live_cq, workload, /*blocking=*/true);
+    expected++;
+    mesh_device_->end_mesh_trace(trace_cq, trace_id);
+
+    for (int i = 0; i < 2; i++) {
+        EnqueueMeshWorkload(live_cq, workload, /*blocking=*/true);
+        mesh_device_->replay_mesh_trace(trace_cq, trace_id, /*blocking=*/true);
+        expected += 2;
+    }
+    mesh_device_->release_mesh_trace(trace_id);
+    expect_counts(*mesh_device_, counters, cores.size(), expected);
+}
+
+// Closing the device while a CQ is capturing drops the trace, and the device opens and runs again afterwards.
+TEST_F(MeshTraceMultiCQTestSuite, CloseDuringCapture) {
+    const CoreRange cores({0, 0}, {1, 1});
+    {
+        auto [counters, workload] = make_counter_workload(*mesh_device_, cores);
+        auto& trace_cq = mesh_device_->mesh_command_queue(1);
+        EnqueueMeshWorkload(trace_cq, workload, /*blocking=*/false);
+        mesh_device_->begin_mesh_trace(trace_cq);
+        EnqueueMeshWorkload(trace_cq, workload, /*blocking=*/false);
+    }
+    TearDown();
+    SetUp();
+
+    auto [counters, workload] = make_counter_workload(*mesh_device_, cores);
+    EnqueueMeshWorkload(mesh_device_->mesh_command_queue(1), workload, /*blocking=*/true);
+    expect_counts(*mesh_device_, counters, cores.size(), 1);
 }
 
 }  // namespace

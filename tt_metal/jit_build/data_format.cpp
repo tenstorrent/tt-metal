@@ -4,14 +4,10 @@
 
 #include "data_format.hpp"
 
-#include <tt_stl/assert.hpp>  // for tt_throw, TT_FATAL
-#include <base_types.hpp>     // for tt::tt_metal::UnpackToDestMode
-#include <circular_buffer_constants.h>
-#include <functional>
-#include <iostream>       // for basic_ostream
-#include <set>            // for set
-#include <unordered_map>  // for unordered_map
-#include <utility>
+#include <tt_stl/assert.hpp>                                     // for tt_throw, TT_FATAL
+#include <tt-metalium/workload/specification/compute_modes.hpp>  // for tt::tt_metal::UnpackToDestMode
+#include <set>                                                   // for set
+#include <unordered_map>                                         // for unordered_map
 
 namespace tt {
 
@@ -68,10 +64,9 @@ ExpPrecision get_exp_precision(DataFormat data_format) {
 DataFormat check_consistent_format_across_buffers(std::span<const DataFormat> data_format) {
     DataFormat last_valid_format = DataFormat::Invalid;
     for (const auto& format : data_format) {
-        // Special case where Float32 can pair with any exponent precision, skip checking
-        if ((format == DataFormat::Float32) || (format == DataFormat::RawUInt32) || (format == DataFormat::UInt32) ||
-            (format == DataFormat::RawUInt16) || (format == DataFormat::RawUInt8) || (format == DataFormat::UInt16) ||
-            (format == DataFormat::UInt8) || (format == DataFormat::Int32)) {
+        // Float32 and the integer formats carry no exponent constraint, so they pair with either
+        // precision
+        if (format == DataFormat::Float32 || tt::is_integer_format(format)) {
             continue;
         }
 
@@ -124,6 +119,7 @@ ExpPrecision get_data_exp_precision(std::span<const DataFormat> data_formats) {
 
 std::vector<DataFormat> get_unpack_src_formats(std::span<const DataFormat> data_formats) {
     std::vector<DataFormat> unpack_src_format;
+    unpack_src_format.reserve(data_formats.size());
     for (auto src_format : data_formats) {
         if (src_format == DataFormat::RawUInt32 || src_format == DataFormat::RawUInt16 ||
             src_format == DataFormat::RawUInt8) {
@@ -139,10 +135,7 @@ std::vector<DataFormat> get_unpack_src_formats(std::span<const DataFormat> data_
 }
 
 DataFormat get_single_unpack_dst_format(
-    const DataFormat src_format,
-    const DataFormat /*pack_format*/,
-    const DataFormat unpack_conditional_dst_format,
-    const bool enable_2x_src_format) {
+    const DataFormat src_format, const DataFormat /*pack_format*/, const DataFormat unpack_conditional_dst_format) {
     // NOTE: DataFormat::UInt8 is intentionally not remapped to Int8 here. The unpacker's 4-bit
     // OutDataFormat register field has no UInt8 encoding; the LLK applies masked_data_format()
     // at the register-write site so UInt8 (=30) lands as INT8 (=14) in the bitfield. We preserve
@@ -159,11 +152,14 @@ DataFormat get_single_unpack_dst_format(
     }
 
     if (is_mx_format(src_format)) {
-        if (enable_2x_src_format && src_format == DataFormat::MxFp4) {
-            dst_format = DataFormat::MxFp4_2x_B;
-        } else {
-            dst_format = DataFormat::Float16_b;  // Default: MX formats unpack-expand to Float16_b in src regs.
-        }
+        // MX formats unpack-expand to Float16_b in src regs — the op-agnostic default. The 2x-packed
+        // MxFp4_2x_B src-register format is NOT decided here (this table can't see which op consumes
+        // the operand): matmul and column-reduce select it kernel-side in their LLK op init by
+        // overriding the unpacker OUT_DATA_FORMAT and the ALU src-format. Only the unpacker override
+        // is restored on exit (via mm_uninit / reduce_uninit); the ALU needs no restore because every FPU
+        // math init programs its own src formats. Keeping Float16_b here means plain MxFp4 consumed
+        // by any other op (datacopy/SFPU/eltwise/pack) still gets the correct bf16 expansion.
+        dst_format = DataFormat::Float16_b;
     }
 
     return dst_format;
@@ -183,8 +179,7 @@ std::vector<DataFormat> get_unpack_dst_formats(
     DataFormat unpack_conditional_dst_format,
     bool /*fp32_dest_acc_en*/,
     std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode,
-    bool int_fpu_en,
-    bool enable_2x_src_format) {
+    bool int_fpu_en) {
     if (!unpack_to_dest_mode.empty()) {
         TT_FATAL(
             // Allow size >= buf_formats.size() to support host-side allocations sized for
@@ -196,6 +191,7 @@ std::vector<DataFormat> get_unpack_dst_formats(
     }
 
     std::vector<DataFormat> unpack_dst_format;
+    unpack_dst_format.reserve(buf_formats.size());
 
     for (size_t i = 0; i < buf_formats.size(); i++) {
         DataFormat src_format = buf_formats[i];
@@ -212,15 +208,24 @@ std::vector<DataFormat> get_unpack_dst_formats(
         } else {
             if (src_format == DataFormat::Float32 && !unpack_to_dest_mode.empty() &&
                 unpack_to_dest_mode[i] != tt::tt_metal::UnpackToDestMode::Default) {
-                unpack_dst_format.push_back(get_single_unpack_dst_format(
-                    src_format, DataFormat::Invalid, DataFormat::Float32, enable_2x_src_format));
+                unpack_dst_format.push_back(
+                    get_single_unpack_dst_format(src_format, DataFormat::Invalid, DataFormat::Float32));
             } else {
-                unpack_dst_format.push_back(get_single_unpack_dst_format(
-                    src_format, DataFormat::Invalid, unpack_conditional_dst_format, enable_2x_src_format));
+                unpack_dst_format.push_back(
+                    get_single_unpack_dst_format(src_format, DataFormat::Invalid, unpack_conditional_dst_format));
             }
         }
     }
     return unpack_dst_format;
+}
+
+bool any_unpack_to_dest(const std::vector<tt::tt_metal::UnpackToDestMode>& unpack_to_dest_mode) {
+    for (const auto mode : unpack_to_dest_mode) {
+        if (mode != tt::tt_metal::UnpackToDestMode::Default) {
+            return true;
+        }
+    }
+    return false;
 }
 
 DataFormat get_single_pack_src_format(
@@ -231,7 +236,8 @@ DataFormat get_single_pack_src_format(
     bool int_fpu_en,
     tt::ARCH arch) {
     if (data_format == DataFormat::Fp8_e4m3) {
-        TT_FATAL(arch == tt::ARCH::BLACKHOLE, "Fp8 E4M3 mode only available in Blackhole");
+        TT_FATAL(
+            tt::is_data_format_supported(DataFormat::Fp8_e4m3, arch), "Fp8 E4M3 mode not supported on arch {}", arch);
     }
 
     DataFormat pack_src_format;
@@ -258,8 +264,20 @@ DataFormat get_single_pack_src_format(
     } else if (data_format == DataFormat::Fp8_e4m3) {
         pack_src_format = is_exp_b_format(unpack_conditional_dst_format) ? DataFormat::Float16_b : DataFormat::Float16;
     } else if (fp32_dest_acc_en) {
-        if (arch == tt::ARCH::QUASAR && !tt::is_integer_format(data_format)) {
-            pack_src_format = DataFormat::Float32;
+        if (arch == tt::ARCH::QUASAR) {
+            if (!tt::is_integer_format(data_format)) {
+                pack_src_format = DataFormat::Float32;
+            } else if (data_format == DataFormat::Int8 || data_format == DataFormat::UInt8) {
+                // A 32-bit Dest holds an 8-bit integer as a sign-magnitude word split across two rows,
+                // so the packer has to read it as Int32 and let the gasket narrow to the L1 datum.
+                // Naming the L1 format here reads a single row and loses the magnitude.
+                pack_src_format = DataFormat::Int32;
+            } else {
+                // The remaining integers are already as wide as the Dest datum. Int16 reaches here only
+                // on Quasar; this walks every CB, so ProgramSpec rejects a consumed Int16 input unless
+                // it unpacks to Dest.
+                pack_src_format = data_format;
+            }
         } else if (is_bfp_format(data_format)) {
             if (bfp8_pack_precise) {
                 pack_src_format = DataFormat::Float32;
@@ -367,6 +385,7 @@ std::vector<DataFormat> get_pack_src_formats(
     bool int_fpu_en,
     tt::ARCH arch) {
     std::vector<DataFormat> pack_src_formats;
+    pack_src_formats.reserve(data_formats.size());
     DataFormat pack_src_format;
     for (auto src_format : data_formats) {
         pack_src_format = get_single_pack_src_format(
@@ -379,6 +398,7 @@ std::vector<DataFormat> get_pack_src_formats(
 
 std::vector<DataFormat> get_pack_dst_formats(std::span<const DataFormat> buf_formats) {
     std::vector<DataFormat> pack_dst_format;
+    pack_dst_format.reserve(buf_formats.size());
     for (auto dst_format : buf_formats) {
         if (dst_format == DataFormat::RawUInt32 || dst_format == DataFormat::RawUInt16 ||
             dst_format == DataFormat::RawUInt8) {

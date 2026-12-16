@@ -10,7 +10,7 @@
 #include "api/compute/bcast.h"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils_common.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/compute/eltwise_utils.hpp"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 
 void kernel_main() {
     uint32_t num_tiles = get_arg_val<uint32_t>(0);
@@ -22,69 +22,65 @@ void kernel_main() {
     constexpr auto cb_in0 = tt::CBIndex::c_0;
     constexpr auto cb_in1 = tt::CBIndex::c_1;
     constexpr auto cb_out = tt::CBIndex::c_2;
-    CircularBuffer exp_cb_out(cb_out);
+    DataflowBuffer exp_dfb_out(cb_out);
 
+    // DEST slots per tile (stride 3): [0] condition, [1] true, [2] false; the scalar fills the other.
+#if WHERE_TTS
+    constexpr uint32_t tensor_dst_offset = 1;
+#else
+    constexpr uint32_t tensor_dst_offset = 2;
+#endif
 #if SRC_BCAST
+#if HAS_ACTIVATIONS(LHS)
+#error "LLK row broadcast of LHS does not support LHS activations"
+#endif
     constexpr auto cb_bcast = cb_in0;
-    constexpr auto cb_llk_post = tt::CBIndex::c_5;
-    constexpr auto cb_left = tt::CBIndex::c_5;
-    constexpr auto cb_right = cb_in1;
+    constexpr auto cb_plain = cb_in1;
+    constexpr uint32_t bcast_dst_offset = 0;
+    constexpr uint32_t plain_dst_offset = tensor_dst_offset;
 #endif
 #if SRC_BCAST_B
+#if HAS_ACTIVATIONS(RHS)
+#error "LLK row broadcast of RHS does not support RHS activations"
+#endif
     constexpr auto cb_bcast = cb_in1;
-    constexpr auto cb_llk_post = tt::CBIndex::c_6;
-    constexpr auto cb_left = cb_in0;
-    constexpr auto cb_right = tt::CBIndex::c_6;
+    constexpr auto cb_plain = cb_in0;
+    constexpr uint32_t bcast_dst_offset = tensor_dst_offset;
+    constexpr uint32_t plain_dst_offset = 0;
 #endif
 
-    CircularBuffer exp_cb_in0(cb_in0);
-    CircularBuffer exp_cb_in1(cb_in1);
-    CircularBuffer exp_cb_bcast(cb_bcast);
-    CircularBuffer exp_cb_llk_post(cb_llk_post);
-    CircularBuffer exp_cb_left(cb_left);
-    CircularBuffer exp_cb_right(cb_right);
+    DataflowBuffer exp_dfb_bcast(cb_bcast);
+    DataflowBuffer exp_dfb_plain(cb_plain);
 
-    unary_op_init_common(cb_in0, cb_out);
+    // SrcB stays on cb_bcast; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
+    compute_kernel_hw_startup(cb_in0, cb_out);
+    reconfig_data_format_srcb(cb_in0, cb_bcast);
+    copy_init(cb_in0);
     BINARY_SFPU_INIT
 
     for (uint32_t tile_id = 0; tile_id < num_tiles; ++tile_id) {
-        exp_cb_in0.wait_front(num_tiles_per_cycle);
-        exp_cb_in1.wait_front(num_tiles_per_cycle);
-
-        exp_cb_llk_post.reserve_back(num_tiles_per_cycle);
-        pack_reconfig_data_format(cb_out, cb_llk_post);
-        unary_bcast_init<BroadcastType::ROW>(cb_bcast, cb_llk_post);
+        exp_dfb_bcast.wait_front(num_tiles_per_cycle);
+        exp_dfb_plain.wait_front(num_tiles_per_cycle);
+        exp_dfb_out.reserve_back(num_tiles_per_cycle);
 
         tile_regs_acquire();
-        unary_bcast<BroadcastType::ROW>(cb_bcast, 0, 0);
-        tile_regs_commit();
-
-        tile_regs_wait();
-        pack_tile(0, cb_llk_post);
-        exp_cb_llk_post.push_back(num_tiles_per_cycle);
-        tile_regs_release();
-
-        exp_cb_bcast.pop_front(num_tiles_per_cycle);
-        // unary_bcast_uninit<BroadcastType::ROW>(cb_bcast);
-        pack_reconfig_data_format(cb_llk_post, cb_out);
-        PACK((llk_pack_hw_configure<DST_ACCUM_MODE>(cb_out)));
-
-        exp_cb_out.reserve_back(num_tiles_per_cycle);
-        exp_cb_llk_post.wait_front(num_tiles_per_cycle);
-
-        tile_regs_acquire();
-
-        copy_tile_to_dst_init_short(cb_left);
+        reconfig_data_format_srca(cb_in0, cb_bcast);
+        // where tests the condition's raw bits, so its -0.0 and subnormals must read as +0.0 (false).
+        unary_bcast_init<
+            BroadcastType::ROW,
+            DST_ACCUM_MODE,
+            false /*exact_col_bcast*/,
+            bcast_dst_offset != 0 /*keep_zero_sign*/>(cb_bcast);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
-            copy_tile(cb_left, i, i * 3);
+            unary_bcast<BroadcastType::ROW>(cb_bcast, i, i * 3 + bcast_dst_offset);
         }
-        copy_tile_to_dst_init_short(cb_right);
+        reconfig_data_format_srca(cb_bcast, cb_plain);
+        copy_init(cb_plain);
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
-// TTS: tensor is true value, goes to dst_reg 1
-#if WHERE_TTS
-            copy_tile(cb_right, i, i * 3 + 1);  // Copy true tensor to dst_reg 1
+            copy_tile(cb_plain, i, i * 3 + plain_dst_offset);
             fill_tile_init();
 // TTS: scalar is false value, goes to dst_reg 2
+#if WHERE_TTS
 #ifdef FILL_WITH_VALUE_FLOAT
             FILL_LLK(i * 3 + 2, *scalar_val);
 #endif
@@ -93,11 +89,8 @@ void kernel_main() {
 #endif
 #endif
 
-// TST: tensor is false value, goes to dst_reg 2
-#if WHERE_TST
-            copy_tile(cb_right, i, i * 3 + 2);  // Copy false tensor to dst_reg 2
-            fill_tile_init();
 // TST: scalar is true value, goes to dst_reg 1
+#if WHERE_TST
 #ifdef FILL_WITH_VALUE_FLOAT
             FILL_LLK(i * 3 + 1, *scalar_val);
 #endif
@@ -110,6 +103,7 @@ void kernel_main() {
         }
 
         tile_regs_commit();
+        reconfig_data_format_srca(cb_plain, cb_in0);
 
         tile_regs_wait();
         for (uint32_t i = 0; i < num_tiles_per_cycle; ++i) {
@@ -117,8 +111,8 @@ void kernel_main() {
         }
         tile_regs_release();
 
-        exp_cb_out.push_back(num_tiles_per_cycle);
-        exp_cb_left.pop_front(num_tiles_per_cycle);
-        exp_cb_right.pop_front(num_tiles_per_cycle);
+        exp_dfb_out.push_back(num_tiles_per_cycle);
+        exp_dfb_bcast.pop_front(num_tiles_per_cycle);
+        exp_dfb_plain.pop_front(num_tiles_per_cycle);
     }
 }

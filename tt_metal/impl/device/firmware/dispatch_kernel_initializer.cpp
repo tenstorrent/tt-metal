@@ -7,11 +7,10 @@
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <llrt/tt_cluster.hpp>
-#include <tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "common/executor.hpp"
 #include "device/firmware/firmware_initializer.hpp"
 #include "impl/context/context_descriptor.hpp"
-#include "impl/dispatch/dispatch_mem_map.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
 #include "device/device_impl.hpp"
 
@@ -21,7 +20,11 @@
 
 namespace tt::llrt::internal_ {
 void wait_until_cores_done(
-    ChipId device_id, int run_state, std::unordered_set<CoreCoord>& not_done_phys_cores, int timeout_ms);
+    tt::tt_metal::MetalContext& context,
+    ChipId device_id,
+    int run_state,
+    std::unordered_set<tt::tt_metal::CoreCoord>& not_done_phys_cores,
+    int timeout_ms);
 }  // namespace tt::llrt::internal_
 
 namespace tt::tt_metal {
@@ -32,14 +35,12 @@ DispatchKernelInitializer::DispatchKernelInitializer(
     DeviceManager* device_manager,
     const GetControlPlaneFn& get_control_plane,
     const GetDispatchQueryManagerFn& get_dispatch_query_manager,
-    const GetMaxNumEthCoresFn& get_max_num_eth_cores,
     const GetReadsDispatchCoresFn& get_reads_dispatch_cores) :
     FirmwareInitializer(std::move(descriptor)),
     dispatch_core_manager_(dispatch_core_manager),
     device_manager_(device_manager),
     get_control_plane_(get_control_plane),
     get_dispatch_query_manager_(get_dispatch_query_manager),
-    get_max_num_eth_cores_(get_max_num_eth_cores),
     get_reads_dispatch_cores_(get_reads_dispatch_cores) {
     dispatch_topology_ = std::make_unique<tt::tt_metal::DispatchTopology>(
         *descriptor_,
@@ -47,7 +48,6 @@ DispatchKernelInitializer::DispatchKernelInitializer(
         device_manager_,
         get_control_plane_,
         get_dispatch_query_manager_,
-        get_max_num_eth_cores_,
         get_reads_dispatch_cores_);
 }
 
@@ -66,26 +66,9 @@ void DispatchKernelInitializer::init(
 
     devices_ = devices;
 
-    bool is_galaxy_cluster = descriptor_->cluster().is_galaxy_cluster();
-    bool are_fd_kernels_on_same_core = descriptor_->cluster().arch() == tt::ARCH::QUASAR && descriptor_->num_cqs() == 1;
-    dispatch_mem_map_[enchantum::to_underlying(CoreType::WORKER)] = std::make_unique<tt::tt_metal::DispatchMemMap>(
-        CoreType::WORKER,
-        descriptor_->num_cqs(),
-        descriptor_->hal(),
-        is_galaxy_cluster,
-        are_fd_kernels_on_same_core,
-        descriptor_->rtoptions());
-    dispatch_mem_map_[enchantum::to_underlying(CoreType::ETH)] = std::make_unique<tt::tt_metal::DispatchMemMap>(
-        CoreType::ETH,
-        descriptor_->num_cqs(),
-        descriptor_->hal(),
-        is_galaxy_cluster,
-        /*are_fd_kernels_on_same_core=*/false,
-        descriptor_->rtoptions());
-
-    // Skip firmware initialization for mock devices
-    if (descriptor_->is_mock_device()) {
-        log_info(tt::LogMetal, "Skipping dispatch firmware initialization for mock devices");
+    // Mock devices and emulated chips in slow dispatch run no dispatch firmware
+    if (!cluster_.runs_dispatch_firmware()) {
+        log_info(tt::LogMetal, "Skipping dispatch firmware initialization: the devices run no dispatch firmware");
         return;
     }
 
@@ -116,16 +99,26 @@ void DispatchKernelInitializer::teardown(std::unordered_set<InitializerKey>& ini
         return;
     }
 
-    // Mock devices don't have sysmem_manager, skip FD teardown
-    if (descriptor_->is_mock_device()) {
+    // Mock devices have no dispatch firmware to tear down
+    if (!cluster_.runs_dispatch_firmware()) {
         init_done.erase(key);
         return;
     }
 
-    terminate_command_queues();
-    wait_for_dispatch_cores();
-
-    process_termination_signals();
+    // After a device error the dispatcher is stuck on the failed worker and never runs terminate; the RISC reset
+    // in RiscFirmwareInitializer::teardown stops the dispatch cores instead.
+    const bool dispatch_live = !descriptor_->metal_context().device_error_detected();
+    if (dispatch_live) {
+        terminate_command_queues();
+    }
+    // A dispatch core reports done only once every kernel on it has returned, so the dispatch kernels that exit on
+    // a termination signal get it before the wait. Routing kernels carry the CQ kernels' traffic until those exit,
+    // so theirs comes after.
+    process_termination_signals(FDKernelType::DISPATCH);
+    if (dispatch_live) {
+        wait_for_dispatch_cores();
+    }
+    process_termination_signals(FDKernelType::ROUTING);
 
     devices_.clear();
     initialized_ = false;
@@ -135,7 +128,7 @@ void DispatchKernelInitializer::teardown(std::unordered_set<InitializerKey>& ini
 bool DispatchKernelInitializer::is_initialized() const { return initialized_; }
 
 void DispatchKernelInitializer::compile_dispatch_kernels() {
-    if (descriptor_->is_mock_device()) {
+    if (!cluster_.runs_dispatch_firmware()) {
         return;
     }
 
@@ -186,11 +179,12 @@ void DispatchKernelInitializer::compile_dispatch_kernels() {
 void DispatchKernelInitializer::init_device_command_queues() {
     // Initialize device-side command queues (parallelized per MMIO device).
 
-    if (descriptor_->is_mock_device()) {
+    if (!cluster_.runs_dispatch_firmware()) {
         return;
     }
 
     std::vector<std::shared_future<void>> events;
+    events.reserve(devices_.size());
     for (auto* dev : devices_) {
         if (cluster_.get_associated_mmio_device(dev->id()) != dev->id()) {
             continue;
@@ -254,7 +248,11 @@ void DispatchKernelInitializer::wait_for_dispatch_cores() const {
                 std::chrono::duration_cast<std::chrono::milliseconds>(rtoptions_.get_timeout_duration_for_operations())
                     .count();
             tt::llrt::internal_::wait_until_cores_done(
-                dev->id(), dev_msgs::RUN_MSG_GO, dispatch_cores, static_cast<int>(teardown_timeout_ms));
+                descriptor_->metal_context(),
+                dev->id(),
+                dev_msgs::RUN_MSG_GO,
+                dispatch_cores,
+                static_cast<int>(teardown_timeout_ms));
         } catch (const std::exception& e) {
             log_warning(
                 LogMetal,
@@ -266,9 +264,9 @@ void DispatchKernelInitializer::wait_for_dispatch_cores() const {
     }
 }
 
-void DispatchKernelInitializer::process_termination_signals() const {
+void DispatchKernelInitializer::process_termination_signals(FDKernelType kernel_type) const {
     for (auto* dev : devices_) {
-        const auto& info = dispatch_topology_->get_registered_termination_cores(dev->id());
+        const auto& info = dispatch_topology_->get_registered_termination_cores(dev->id(), kernel_type);
         for (const auto& core_to_terminate : info) {
             std::vector<uint32_t> val{core_to_terminate.val};
             detail::WriteToDeviceL1(

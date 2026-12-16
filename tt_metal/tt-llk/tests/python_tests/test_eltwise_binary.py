@@ -3,6 +3,11 @@
 
 import pytest
 import torch
+from helpers.constraints import (
+    get_valid_dest_accumulation_modes,
+    get_valid_math_fidelities,
+)
+from helpers.data_format_inference import is_format_combination_outlier
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     BroadcastGolden,
@@ -11,51 +16,308 @@ from helpers.golden_generators import (
     get_golden_generator,
 )
 from helpers.llk_params import (
+    ALL_MATH_FIDELITIES,
     BlocksCalculationAlgorithm,
     BroadcastType,
     DestAccumulation,
     DestSync,
     EltwiseBinaryReuseDestType,
-    MathFidelity,
     MathOperation,
+    PerfRunType,
     Transpose,
-    format_dict,
 )
 from helpers.param_config import (
+    generate_perf_input_dimensions,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
     parametrize,
+    select_perf_tile_sizes,
 )
+from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
+    ACC_TO_DEST,
     BROADCAST_TYPE,
     DEST_SYNC,
-    EN_DEST_REUSE,
+    ENABLE_DIRECT_INDEXING,
+    IN_FACE_DIMS,
+    LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
     NUM_BLOCKS,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
+    PER_OPERAND_SRC_FORMATS,
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
+    TILE_COUNT,
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
+    generate_input_dim,
 )
 from helpers.tile_constants import FACE_C_DIM, SUPPORTED_TILE_SIZES, get_tile_params
+from helpers.tile_shape import construct_tile_shape
 from helpers.tilize_untilize import tilize_block
-from helpers.utils import passed_test
+from helpers.utils import passed_test, result_tensor
 
 ALL_TILE_DIMENSIONS = [list(td) for td in SUPPORTED_TILE_SIZES]
 
+BASE_MATH_OPS = [
+    MathOperation.Elwmul,
+    MathOperation.Elwadd,
+    MathOperation.Elwsub,
+]
+BASE_PERF_MATH_OPS = [MathOperation.Elwadd, MathOperation.Elwmul]
+BFP4_MATH_OPS = [MathOperation.Elwadd, MathOperation.Elwsub]
+# Elwadd is already in the base BFP4 perf sweep, so this list stays Elwsub-only.
+BFP4_PERF_MATH_OPS = [MathOperation.Elwsub]
+# Elwmul is left out: an Int8 product at LoFi keeps only the high multiplier bits.
+INT8_MATH_OPS = [MathOperation.Elwadd, MathOperation.Elwsub]
+# Int8 -> Int32 is the pair Quasar sweeps too; the packer copies the Int32 Dest unchanged.
+INT8_FORMATS = [
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int8),
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
+]
+# Operands in different L1 formats, as binary_ng and legacy eltwise feed them: the two
+# unpackers read differently sized tiles and the FPU pairs differing SrcA/SrcB formats.
+# input_format_B is its own axis because the formats id shows only A and the output.
+MIXED_INPUT_FORMATS = [
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Bfp8_b
+    ),
+    InputOutputFormat(
+        DataFormat.Bfp8_b, DataFormat.Bfp8_b, input_format_B=DataFormat.Float16_b
+    ),
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Float32
+    ),
+    # A Float32 output keeps SrcB's TF32 bits, so it shows which SrcB format math was given.
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float32, input_format_B=DataFormat.Float32
+    ),
+]
+# Float16_b +/- Float32 into a Float32 output: the FPU rounds the sum to about TF32 precision,
+# within 2**-10 of the golden for these operand magnitudes, while SrcB read as Float16_b
+# instead of TF32 drops 3 mantissa bits, up to 7 * 2**-11 on a SrcB in [0.5, 1).
+MIXED_FP32_ADD_ATOL = 2**-9
+MIXED_INPUT_FORMATS_B = list(
+    dict.fromkeys(formats.input_format_B for formats in MIXED_INPUT_FORMATS)
+)
+
+
+def mixed_fp32_mul_max_ulp(output_format, acc_to_dest, math_fidelity):
+    """ULP budget for a Float16_b x Float32 multiply.
+
+    The golden masks the bf16 SrcA and the TF32-truncated SrcB per fidelity phase and sums the
+    phases in fp32 as Dest does, so one tile's product packed as Float32 is bit-exact. With
+    acc_to_dest every phase of the second tile is a separate multiply that Dest adds onto the
+    first tile's sum, rounding after each phase, while the golden adds that tile's finished
+    product once. Each rounding is within half an ULP, so the two orders differ by at most
+    ceil((phases + 1) / 2) ULPs. A Float16_b output rounds exact fp32 -> bf16 ties away from
+    zero where the golden rounds to even: one step either way.
+    """
+    if output_format != DataFormat.Float32:
+        return 1
+    if not acc_to_dest:
+        return 0
+    phases = max(math_fidelity.value, 1)
+    return (phases + 2) // 2
+
+
+def get_mixed_input_formats(dest_acc, input_format_B):
+    """Mixed A/B pairs with this SrcB format; a Float32 operand or output needs a 32-bit Dest."""
+    return [
+        formats
+        for formats in MIXED_INPUT_FORMATS
+        if formats.input_format_B == input_format_B
+        and (
+            dest_acc == DestAccumulation.Yes
+            or not (
+                formats.input_format.is_32_bit()
+                or formats.input_format_B.is_32_bit()
+                or formats.output_format.is_32_bit()
+            )
+        )
+    ]
+
+
+def get_mixed_math_fidelities(formats, mathop):
+    """Fidelities either operand's format needs."""
+    formats_B = InputOutputFormat(formats.input_format_B, formats.output_format)
+    wanted = set(get_valid_math_fidelities(formats, mathop)) | set(
+        get_valid_math_fidelities(formats_B, mathop)
+    )
+    return [fidelity for fidelity in ALL_MATH_FIDELITIES if fidelity in wanted]
+
+
+def get_eltwise_binary_math_ops(formats, *, is_perf=False):
+    """Int8 is an exact integer add/sub. The base sweeps keep multiply."""
+    if formats.input_format == DataFormat.Int8:
+        return INT8_MATH_OPS
+    return BASE_PERF_MATH_OPS if is_perf else BASE_MATH_OPS
+
+
+def get_eltwise_binary_transpose(formats):
+    """Int8 coverage stays on the non-transposed path used by the integer test."""
+    if formats.input_format == DataFormat.Int8:
+        return [Transpose.No]
+    return [Transpose.Yes, Transpose.No]
+
+
+def _unique_dimensions(dimensions):
+    return [list(dim) for dim in dict.fromkeys(tuple(dim) for dim in dimensions)]
+
+
+# Fills SrcB past its own tile; one datum reaching math breaks the result.
+SRCB_POISON = 1024.0
+# Float32 mantissa bits 15..13 (TF32's lowest three) for the SrcB bf16-rounding regression.
+SRCB_BF16_ROUND_MASK = 0xE000
+SRCB_BF16_ROUND_BITS = 0x8000
+
+
+def _faces(tile, tile_dimensions):
+    """Split one tilized tile into its faces, keyed by (face row, face column)."""
+    face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dimensions)
+    face_size = face_r_dim * FACE_C_DIM
+    return {
+        (fr, fc): tile[
+            (fr * num_faces_c_dim + fc)
+            * face_size : (fr * num_faces_c_dim + fc + 1)
+            * face_size
+        ].reshape(face_r_dim, FACE_C_DIM)
+        for fr in range(num_faces_r_dim)
+        for fc in range(num_faces_c_dim)
+    }
+
+
+def _srcb_own_shape_operands(
+    src_B_tilized_flat, tile_cnt, tile_dimensions, tile_dimensions_B
+):
+    """SrcB tiles of their own shape in SrcA-tile-sized L1 slots, poisoned past each tile.
+
+    Returns the L1 stimuli and, for the broadcast golden, an SrcA-shaped copy of each SrcB tile:
+    each SrcB face in the SrcA face at the same position, cut to SrcA's face rows, and poison
+    elsewhere.
+    """
+    size_A = tile_dimensions[0] * tile_dimensions[1]
+    size_B = tile_dimensions_B[0] * tile_dimensions_B[1]
+    assert size_B <= size_A, "SrcB tile must fit in an SrcA tile slot"
+    face_r_dim_A = get_tile_params(tile_dimensions)[0]
+
+    stimuli, golden_view = [], []
+    for tile in range(tile_cnt):
+        tile_B = src_B_tilized_flat[tile * size_A : tile * size_A + size_B]
+        poison = torch.full((size_A - size_B,), SRCB_POISON, dtype=tile_B.dtype)
+        stimuli.append(torch.cat([tile_B, poison]))
+
+        view = torch.full((size_A,), SRCB_POISON, dtype=tile_B.dtype)
+        faces_A = _faces(view, tile_dimensions)
+        for position, face_B in _faces(tile_B, tile_dimensions_B).items():
+            if position in faces_A:
+                rows = min(face_r_dim_A, face_B.shape[0])
+                faces_A[position][:rows] = face_B[:rows]
+        golden_view.append(view)
+    return torch.cat(stimuli), torch.cat(golden_view)
+
+
+def get_eltwise_binary_tile_dimensions(transpose_srca, broadcast_type):
+    """Functional tile shapes, filtered by transpose and broadcast constraints."""
+    if transpose_srca == Transpose.Yes:
+        return [[32, 32]]
+    if broadcast_type in (BroadcastType.Column, BroadcastType.Row):
+        return [td for td in ALL_TILE_DIMENSIONS if td != [32, 16]]
+    return ALL_TILE_DIMENSIONS
+
+
+def get_eltwise_binary_perf_tile_dimensions(transpose_srca, broadcast_type):
+    return select_perf_tile_sizes(
+        get_eltwise_binary_tile_dimensions(transpose_srca, broadcast_type)
+    )
+
+
+def _dest_full_dimensions(dest_acc, dest_sync, formats, tile_dimensions):
+    return generate_perf_input_dimensions(
+        dest_acc,
+        dest_sync,
+        construct_tile_shape(tuple(tile_dimensions)),
+    )
+
+
+def get_eltwise_binary_input_dimensions(
+    dest_acc,
+    dest_sync,
+    formats,
+    tile_dimensions,
+    *,
+    existing_dimensions,
+):
+    """Keep established matrices and add dest-full tall/wide coverage."""
+    tile_rows, tile_cols = tile_dimensions
+    divisible_existing = [
+        dimensions
+        for dimensions in existing_dimensions
+        if dimensions[0] % tile_rows == 0 and dimensions[1] % tile_cols == 0
+    ]
+    return _unique_dimensions(
+        divisible_existing
+        + _dest_full_dimensions(dest_acc, dest_sync, formats, tile_dimensions)
+    )
+
+
+def get_eltwise_binary_perf_input_dimensions(
+    dest_acc, dest_sync, formats, tile_dimensions
+):
+    return _dest_full_dimensions(dest_acc, dest_sync, formats, tile_dimensions)
+
+
+def get_eltwise_binary_acc_to_dest(input_dimensions, tile_dimensions):
+    """Enable pairwise destination accumulation when at least two tiles exist."""
+    tile_rows, tile_cols = tile_dimensions
+    tile_count = (input_dimensions[0] // tile_rows) * (input_dimensions[1] // tile_cols)
+    return [False, True] if tile_count >= 2 and tile_count % 2 == 0 else [False]
+
+
+def get_eltwise_binary_perf_acc_to_dest(input_dimensions, tile_dimensions):
+    return get_eltwise_binary_acc_to_dest(input_dimensions, tile_dimensions)
+
+
+def _accumulated_output_dimensions(
+    input_dimensions, tile_dimensions, num_tiles_per_accumulation
+):
+    if num_tiles_per_accumulation == 1:
+        return input_dimensions
+
+    tile_rows, tile_cols = tile_dimensions
+    input_rt = input_dimensions[0] // tile_rows
+    input_ct = input_dimensions[1] // tile_cols
+    if input_rt % num_tiles_per_accumulation == 0:
+        return [
+            input_dimensions[0] // num_tiles_per_accumulation,
+            input_dimensions[1],
+        ]
+    if input_ct % num_tiles_per_accumulation == 0:
+        return [
+            input_dimensions[0],
+            input_dimensions[1] // num_tiles_per_accumulation,
+        ]
+    raise ValueError(
+        f"Input dimensions {input_dimensions} contain a tile count that cannot "
+        f"be grouped by {num_tiles_per_accumulation}"
+    )
+
+
+def _fp32_dest_pair(formats):
+    """32-bit DEST when either operand format or the output is Float32."""
+    return (
+        formats.input_format == DataFormat.Float32
+        or formats.output_format == DataFormat.Float32
+    )
+
 
 def _get_valid_formats(dest_acc):
-    """
-    Filter formats based on dest accumulation:
-    - If dest accumulation is enabled, input must be Float32
-    """
+    """Valid pairs for this dest_acc, minus the ones the packer cannot do."""
     all_formats = input_output_formats(
         [
             DataFormat.Bfp4_b,
@@ -65,89 +327,80 @@ def _get_valid_formats(dest_acc):
         ],
         same=False,
     )
+    selected = []
+    for formats in all_formats:
+        if dest_acc not in get_valid_dest_accumulation_modes(formats):
+            continue
+        if dest_acc == DestAccumulation.Yes:
+            if _fp32_dest_pair(formats) or is_format_combination_outlier(
+                formats.input_format, formats.output_format, DestAccumulation.No
+            ):
+                selected.append(formats)
+            continue
+        if formats.output_format != DataFormat.Float32:
+            selected.append(formats)
     if dest_acc == DestAccumulation.Yes:
-        return [f for f in all_formats if f.input_format == DataFormat.Float32]
-    return all_formats
+        # 16-bit I/O with a 32-bit Dest; Quasar sweeps it too.
+        pair = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+        if pair not in selected:
+            selected.append(pair)
+        selected.extend(INT8_FORMATS)
+    return selected
 
 
-def _get_valid_math_fidelity(formats, math_op=None):
-    """
-    Filter math fidelity based on input data format:
-    - Bfp8_b: LoFi only
-    - Float16_b: LoFi or HiFi2
-    - Float32: HiFi3 and HiFi4
-
-    Math fidelity > LoFi is only supported for Elwmul (hardware constraint),
-    so non-multiply ops are restricted to LoFi regardless of format.
-    """
-    if math_op is not None and math_op != MathOperation.Elwmul:
-        return [MathFidelity.LoFi]
-    input_format = formats.input_format
-    if input_format in [DataFormat.Bfp8_b, DataFormat.Bfp4_b]:
-        return [MathFidelity.LoFi]
-    elif input_format == DataFormat.Float16_b:
-        return [MathFidelity.LoFi, MathFidelity.HiFi2]
-    elif input_format == DataFormat.Float32:
-        return [MathFidelity.HiFi3, MathFidelity.HiFi4]
+def get_bfp4_formats():
     return [
-        MathFidelity.LoFi,
-        MathFidelity.HiFi2,
-        MathFidelity.HiFi3,
-        MathFidelity.HiFi4,
+        formats
+        for formats in input_output_formats(
+            [
+                DataFormat.Bfp4_b,
+                DataFormat.Float16_b,
+                DataFormat.Bfp8_b,
+                DataFormat.Float32,
+            ]
+        )
+        if formats.input_format == DataFormat.Bfp4_b
     ]
 
 
-def _get_valid_tile_dimensions(transpose_srca, broadcast_type):
-    """
-    Filter tile dimensions based on transpose and broadcast constraints:
-    - Transpose only works for 32x32 tiles
-    - 32x16 tiles are not supported for Column or Row broadcast
-    """
-    if transpose_srca == Transpose.Yes:
-        return [[32, 32]]
-
-    if broadcast_type in (BroadcastType.Column, BroadcastType.Row):
-        return [td for td in ALL_TILE_DIMENSIONS if td != [32, 16]]
-
-    return ALL_TILE_DIMENSIONS
-
-
-@parametrize(
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    formats=lambda dest_acc: _get_valid_formats(dest_acc),
-    broadcast_type=[
-        BroadcastType.None_,
-        BroadcastType.Row,
-        BroadcastType.Column,
-        BroadcastType.Scalar,
-    ],
-    math_op=[MathOperation.Elwmul, MathOperation.Elwadd, MathOperation.Elwsub],
-    math_fidelity=lambda formats, math_op: _get_valid_math_fidelity(formats, math_op),
-    transpose_srca=[Transpose.Yes, Transpose.No],
-    input_dimensions=[[256, 32]],
-    tile_dimensions=lambda transpose_srca, broadcast_type: _get_valid_tile_dimensions(
-        transpose_srca, broadcast_type
-    ),
-)
-def test_eltwise_binary(
+def _run_eltwise_binary_test(
     dest_acc,
+    dest_sync,
+    unpack_to_dest,
     formats,
     broadcast_type,
-    math_op,
+    mathop,
     math_fidelity,
     transpose_srca,
     input_dimensions,
     tile_dimensions,
+    acc_to_dest,
+    *,
+    tile_dimensions_B=None,
+    srcb_bf16_round_bits=False,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
 ):
     if transpose_srca == Transpose.Yes and broadcast_type == BroadcastType.Scalar:
         pytest.skip("SrcA transpose is not supported with scalar broadcast")
 
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dimensions)
     num_faces = num_faces_r_dim * num_faces_c_dim
+    # SrcB takes SrcA's shape unless tile_dimensions_B gives it its own.
+    face_r_dim_B, num_faces_r_dim_B, num_faces_c_dim_B = get_tile_params(
+        tile_dimensions_B or tile_dimensions
+    )
 
     tile_rows, tile_cols = tile_dimensions
     tile_cnt_A = (input_dimensions[0] // tile_rows) * (input_dimensions[1] // tile_cols)
     tile_cnt_B = tile_cnt_A
+    num_tiles_per_accumulation = 2 if acc_to_dest else 1
+    tile_cnt_output = tile_cnt_A // num_tiles_per_accumulation
+    output_dimensions = _accumulated_output_dimensions(
+        input_dimensions, tile_dimensions, num_tiles_per_accumulation
+    )
 
     # Generate stimuli with correct face dimensions for smaller tiles
     src_A, _, src_B, _ = generate_stimuli(
@@ -157,20 +410,35 @@ def test_eltwise_binary(
         input_dimensions_B=input_dimensions,
         tile_dimensions=tile_dimensions,
     )
+    mixed_formats = formats.input_format_B != formats.input_format
+    mixed_fp32_srcb = mixed_formats and formats.input_format_B == DataFormat.Float32
+    if srcb_bf16_round_bits:
+        # Set the TF32 mantissa's three bits below bf16 to 0b100 and keep the random bits
+        # under them: SrcB is never on the bf16 grid, and rounding it to bf16 would carry into
+        # the bits the fidelity phases read.
+        src_B = (
+            (src_B.view(torch.int32) & ~SRCB_BF16_ROUND_MASK) | SRCB_BF16_ROUND_BITS
+        ).view(torch.float32)
+    elif mixed_fp32_srcb and mathop != MathOperation.Elwmul:
+        # SrcB holds TF32 and the add/sub golden uses the Float32 operand as is: TF32-exact
+        # stimuli keep it equal to what the FPU reads. The multiply golden truncates SrcB to
+        # TF32 itself, so Elwmul keeps the random low bits.
+        src_B = (src_B.view(torch.int32) & ~0x1FFF).view(torch.float32)
+    int8_inputs = formats.input_format == DataFormat.Int8
+    if int8_inputs:
+        # Keep values in range so Int8 add/sub can be compared exactly.
+        src_A = (src_A % 101) - 50
+        src_B = (src_B % 101) - 50
 
-    effective_dest_acc = (
-        DestAccumulation.Yes
-        if formats.output_format == DataFormat.Float32
-        else dest_acc
-    )
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
-        DestSync.Half,
-        effective_dest_acc,
+        dest_sync,
+        dest_acc,
         formats,
-        input_dimensions,
+        output_dimensions,
         tile_dimensions,
         BlocksCalculationAlgorithm.Standard,
     )
+    input_num_tiles_in_block = num_tiles_in_block * num_tiles_per_accumulation
 
     binary_golden = get_golden_generator(EltwiseBinaryGolden)
 
@@ -185,7 +453,7 @@ def test_eltwise_binary(
     src_B_tilized = tilize_block(
         src_B,
         dimensions=input_dimensions,
-        stimuli_format=formats.input_format,
+        stimuli_format=formats.input_format_B,
         num_faces=num_faces,
         tile_dimensions=tile_dimensions,
         face_r_dim=face_r_dim,
@@ -196,6 +464,11 @@ def test_eltwise_binary(
 
     stimuli_A = src_A_tilized_flat
     stimuli_B = src_B_tilized_flat
+    golden_src_B = src_B_tilized_flat
+    if tile_dimensions_B is not None:
+        stimuli_B, golden_src_B = _srcb_own_shape_operands(
+            src_B_tilized_flat, tile_cnt_B, tile_dimensions, tile_dimensions_B
+        )
 
     # Prepare golden src_A: apply tile-level transpose if enabled
     # Hardware does transpose_faces then transpose_within_faces during unpack
@@ -219,7 +492,7 @@ def test_eltwise_binary(
             golden_src_A,
             (
                 DataFormat.Float16_b
-                if formats.input_format in [DataFormat.Bfp4_b, DataFormat.Bfp8_b]
+                if formats.input_format.is_block_float()
                 else formats.input_format
             ),
             num_tiles=tile_cnt_A,
@@ -229,13 +502,12 @@ def test_eltwise_binary(
         )
 
     # Prepare golden src_B: apply broadcast if enabled
-    golden_src_B = src_B_tilized_flat
     if broadcast_type != BroadcastType.None_:
         broadcast_golden = get_golden_generator(BroadcastGolden)
         golden_src_B = broadcast_golden(
             broadcast_type,
-            src_B_tilized_flat,
-            formats.input_format,
+            golden_src_B,
+            formats.input_format_B,
             num_faces=num_faces,
             tile_cnt=tile_cnt_A,
             face_r_dim=face_r_dim,
@@ -247,580 +519,68 @@ def test_eltwise_binary(
         None if transpose_srca == Transpose.Yes else formats.input_format
     )
     golden_input_format_B = (
-        None if broadcast_type != BroadcastType.None_ else formats.input_format
+        None if broadcast_type != BroadcastType.None_ else formats.input_format_B
     )
     golden_tensor = binary_golden(
-        math_op,
+        mathop,
         golden_src_A,
         golden_src_B,
         formats.output_format,
         math_fidelity,
         input_format=golden_input_format_A,
         input_format_B=golden_input_format_B,
+        acc_to_dest=acc_to_dest,
+        tile_shape=construct_tile_shape(tuple(tile_dimensions)),
+        num_tiles_per_accumulation=num_tiles_per_accumulation,
+        dest_acc=dest_acc,
     )
 
-    configuration = TestConfig(
-        "sources/eltwise_binary_test.cpp",
-        formats,
-        templates=[
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
+    if run_types is None:
+        run_types = [PerfRunType.L1_TO_L1]
+
+    test_config_kwargs = {
+        "test_name": "sources/eltwise_binary_test.cpp",
+        "formats": formats,
+        "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             BROADCAST_TYPE(broadcast_type),
-            MATH_OP(mathop=math_op),
-            DEST_SYNC(),
-        ],
-        runtimes=[
+            MATH_OP(mathop=mathop),
+            DEST_SYNC(dest_sync),
+            REUSE_DEST_TYPE(reuse_dest_type=EltwiseBinaryReuseDestType.NONE),
+            ACC_TO_DEST(acc_to_dest),
+            # Direct indexing is a Quasar-only feature; recorded as off so the perf CSV carries
+            # the same column as the Quasar side.
+            ENABLE_DIRECT_INDEXING(False),
+        ]
+        + ([PER_OPERAND_SRC_FORMATS()] if mixed_formats else []),
+        "runtimes": [
+            generate_input_dim(
+                input_dimensions,
+                input_dimensions,
+                tile_dimensions=tile_dimensions,
+            ),
             UNPACK_TRANS_FACES(transpose_srca),
             UNPACK_TRANS_WITHIN_FACE(transpose_srca),
-            NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            NUM_BLOCKS(num_blocks),
-            NUM_FACES_R_DIM(num_faces_r_dim),
-            NUM_FACES_C_DIM(num_faces_c_dim),
-            TEST_FACE_DIMS(face_r_dim=face_r_dim),
-        ],
-        variant_stimuli=StimuliConfig(
-            stimuli_A,
-            formats.input_format,
-            stimuli_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_B,
-            tile_count_res=tile_cnt_A,
-            num_faces=num_faces,
-            face_r_dim=face_r_dim,
-            tile_dimensions=tile_dimensions,
-            use_dense_tile_dimensions=True,
-        ),
-        dest_acc=dest_acc,
-        unpack_to_dest=False,
-    )
-
-    res_from_L1 = configuration.run().result
-
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), f"Result tensor ({len(res_from_L1)}) and golden tensor ({len(golden_tensor)}) are not of the same length"
-
-    torch_format = format_dict[formats.output_format]
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
-
-    assert passed_test(
-        golden_tensor, res_tensor, formats.output_format
-    ), "Assert against golden failed"
-
-
-@parametrize(
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    formats=[
-        fmt
-        for fmt in input_output_formats(
-            [
-                DataFormat.Bfp4_b,
-                DataFormat.Float16_b,
-                DataFormat.Bfp8_b,
-                DataFormat.Float32,
-            ]
-        )
-        if fmt.input_format == DataFormat.Bfp4_b
-        # or fmt.output_format == DataFormat.Bfp4_b
-    ],
-    broadcast_type=[
-        BroadcastType.None_,
-        BroadcastType.Row,
-        BroadcastType.Column,
-        BroadcastType.Scalar,
-    ],
-    math_fidelity=lambda formats: _get_valid_math_fidelity(formats),
-    transpose_srca=Transpose.No,
-    math_op=[MathOperation.Elwadd, MathOperation.Elwsub],
-    input_dimensions=[[32, 32], [64, 32], [32, 64], [256, 32]],
-    # tile_dimensions=[[32, 32], [16,32]],
-    tile_dimensions=lambda transpose_srca, broadcast_type: _get_valid_tile_dimensions(
-        transpose_srca, broadcast_type
-    ),
-)
-def test_eltwise_binary_bfp4_b(
-    dest_acc,
-    formats,
-    broadcast_type,
-    math_fidelity,
-    transpose_srca,
-    math_op,
-    input_dimensions,
-    tile_dimensions,
-):
-
-    face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dimensions)
-    num_faces = num_faces_r_dim * num_faces_c_dim
-
-    # Calculate tile count based on tile_dimensions (not hardcoded 32x32)
-    tile_rows, tile_cols = tile_dimensions
-    tile_cnt_A = (input_dimensions[0] // tile_rows) * (input_dimensions[1] // tile_cols)
-    tile_cnt_B = tile_cnt_A
-
-    # Generate stimuli with correct face dimensions for smaller tiles
-    src_A, _, src_B, _ = generate_stimuli(
-        stimuli_format_A=formats.input_format,
-        input_dimensions_A=input_dimensions,
-        stimuli_format_B=formats.input_format_B,  # Use different format for src_B
-        input_dimensions_B=input_dimensions,
-        tile_dimensions=tile_dimensions,
-    )
-
-    effective_dest_acc = (
-        DestAccumulation.Yes
-        if formats.output_format == DataFormat.Float32
-        else dest_acc
-    )
-    num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
-        DestSync.Half,
-        effective_dest_acc,
-        formats,
-        input_dimensions,
-        tile_dimensions,
-        BlocksCalculationAlgorithm.Standard,
-    )
-
-    # Compute element-wise subtraction in tilized format
-    binary_golden = get_golden_generator(EltwiseBinaryGolden)
-
-    # Tilize inputs for device and golden calculation
-    src_A_tilized = tilize_block(
-        src_A,
-        dimensions=input_dimensions,
-        stimuli_format=formats.input_format,
-        num_faces=num_faces,
-        tile_dimensions=tile_dimensions,
-        face_r_dim=face_r_dim,
-    )
-    src_B_tilized = tilize_block(
-        src_B,
-        dimensions=input_dimensions,
-        stimuli_format=formats.input_format,
-        num_faces=num_faces,
-        tile_dimensions=tile_dimensions,
-        face_r_dim=face_r_dim,
-    )
-
-    # Flatten tilized tensors
-    src_A_tilized_flat = src_A_tilized.flatten()
-    src_B_tilized_flat = src_B_tilized.flatten()
-
-    # Send tilized data to device (device handles transpose during unpack)
-    stimuli_A = src_A_tilized_flat
-    stimuli_B = src_B_tilized_flat
-
-    # Prepare golden src_A: apply tile-level transpose if enabled
-    # Hardware does transpose_faces then transpose_within_faces during unpack
-    golden_src_A = src_A_tilized_flat
-    if transpose_srca == Transpose.Yes:
-        transpose_golden = get_golden_generator(TransposeGolden)
-        # Apply face transpose (f0,f1,f2,f3 -> f0,f2,f1,f3)
-        golden_src_A = transpose_golden.transpose_faces_multi_tile(
-            src_A,
-            formats.input_format,
-            num_tiles=tile_cnt_A,
-            tilize=True,
-            untilize=False,  # Keep tilized
-            input_dimensions=tuple(input_dimensions),
-        )
-        # Apply within-face transpose (transpose each 16x16 face)
-        golden_src_A = transpose_golden.transpose_within_faces_multi_tile(
-            golden_src_A,
-            formats.input_format,
-            num_tiles=tile_cnt_A,
-            tilize=False,  # Already tilized
-            untilize=False,  # Keep tilized for golden comparison
-            input_dimensions=tuple(input_dimensions),
-        )
-
-    # Prepare golden src_B: apply broadcast if enabled
-    golden_src_B = src_B_tilized_flat
-    if broadcast_type != BroadcastType.None_:
-        broadcast_golden = get_golden_generator(BroadcastGolden)
-        golden_src_B = broadcast_golden(
-            broadcast_type,
-            src_B_tilized_flat,
-            formats.input_format,
-            num_faces=num_faces,
-            tile_cnt=tile_cnt_A,
-            face_r_dim=face_r_dim,
-        )
-
-    # Compute golden on tilized data
-    golden_tensor = binary_golden(
-        math_op,
-        golden_src_A,
-        golden_src_B,
-        formats.output_format,
-        math_fidelity,
-        input_format=formats.input_format,
-    )
-
-    configuration = TestConfig(
-        "sources/eltwise_binary_test.cpp",
-        formats,
-        templates=[
-            MATH_FIDELITY(math_fidelity),
-            BROADCAST_TYPE(broadcast_type),
-            MATH_OP(mathop=math_op),
-            DEST_SYNC(),
-        ],
-        runtimes=[
-            UNPACK_TRANS_FACES(transpose_srca),
-            UNPACK_TRANS_WITHIN_FACE(transpose_srca),
-            NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            NUM_BLOCKS(num_blocks),
-            NUM_FACES_R_DIM(num_faces_r_dim),
-            NUM_FACES_C_DIM(num_faces_c_dim),
-            TEST_FACE_DIMS(face_r_dim=face_r_dim),
-        ],
-        variant_stimuli=StimuliConfig(
-            stimuli_A,
-            formats.input_format,
-            stimuli_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_B,
-            tile_count_res=tile_cnt_A,
-            num_faces=num_faces,
-            face_r_dim=face_r_dim,
-            tile_dimensions=tile_dimensions,
-            use_dense_tile_dimensions=True,
-        ),
-        dest_acc=dest_acc,
-        unpack_to_dest=False,
-    )
-
-    res_from_L1 = configuration.run().result
-
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), "Result tensor and golden tensor are not of the same length"
-
-    torch_format = format_dict[formats.output_format]
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
-
-    assert passed_test(
-        golden_tensor, res_tensor, formats.output_format
-    ), "Assert against golden failed"
-
-
-@parametrize(
-    reuse_dest_type=[
-        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
-        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
-    ],
-    formats=lambda: input_output_formats(
-        [DataFormat.Float16_b, DataFormat.Float32, DataFormat.Bfp8_b],
-        same=True,
-    ),
-    math_fidelity=[MathFidelity.LoFi],
-    math_op=[MathOperation.Elwadd, MathOperation.Elwsub, MathOperation.Elwmul],
-    input_dimensions=[[512, 32]],
-    output_dimensions=[[128, 32]],
-    tile_dimensions=[[32, 32], [16, 32]],
-)
-def test_eltwise_binary_dest_reuse(
-    reuse_dest_type,
-    formats,
-    math_fidelity,
-    math_op,
-    input_dimensions,
-    output_dimensions,
-    tile_dimensions,
-):
-    face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dimensions)
-    num_faces = num_faces_r_dim * num_faces_c_dim
-
-    tile_rows, tile_cols = tile_dimensions
-    tile_cnt_input = (input_dimensions[0] // tile_rows) * (
-        input_dimensions[1] // tile_cols
-    )
-    tile_cnt_output = (output_dimensions[0] // tile_rows) * (
-        output_dimensions[1] // tile_cols
-    )
-
-    assert tile_cnt_input % tile_cnt_output == 0, (
-        f"Input tile count ({tile_cnt_input}) must be divisible by "
-        f"output tile count ({tile_cnt_output})"
-    )
-
-    src_A, _, src_B, _ = generate_stimuli(
-        stimuli_format_A=formats.input_format,
-        input_dimensions_A=input_dimensions,
-        stimuli_format_B=formats.input_format,
-        input_dimensions_B=input_dimensions,
-        tile_dimensions=tile_dimensions,
-    )
-
-    # Compute block/tile counts for output (determines dest register blocking)
-    effective_dest_acc = (
-        DestAccumulation.Yes
-        if formats.output_format == DataFormat.Float32
-        else DestAccumulation.No
-    )
-    output_num_blocks, output_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
-        DestSync.Half,
-        effective_dest_acc,
-        formats,
-        output_dimensions,
-        tile_dimensions,
-        BlocksCalculationAlgorithm.Standard,
-    )
-
-    # Input has the same block count, but more tiles per block
-    inner_dim = tile_cnt_input // tile_cnt_output
-    input_tiles_in_block = inner_dim * output_tiles_in_block
-    input_num_blocks = output_num_blocks
-
-    # Tilize inputs
-    src_A_tilized = tilize_block(
-        src_A,
-        dimensions=input_dimensions,
-        stimuli_format=formats.input_format,
-        num_faces=num_faces,
-        tile_dimensions=tile_dimensions,
-        face_r_dim=face_r_dim,
-    )
-    src_B_tilized = tilize_block(
-        src_B,
-        dimensions=input_dimensions,
-        stimuli_format=formats.input_format,
-        num_faces=num_faces,
-        tile_dimensions=tile_dimensions,
-        face_r_dim=face_r_dim,
-    )
-
-    src_A_tilized_flat = src_A_tilized.flatten()
-    src_B_tilized_flat = src_B_tilized.flatten()
-
-    stimuli_A = src_A_tilized_flat
-    stimuli_B = src_B_tilized_flat
-
-    # Golden: simulate dest reuse.
-    # move_d2a/move_d2b copies old_dest into srcA/srcB (replacing the unpacked value).
-    # ELWADD/ELWSUB: new_dest = srcA op srcB  (overwrites dest)
-    # ELWMUL:        new_dest = old_dest + srcA * srcB  (always accumulates)
-    tile_elements = num_faces * face_r_dim * FACE_C_DIM
-    torch_format = format_dict[formats.output_format]
-    golden_tensor = torch.zeros(tile_cnt_output * tile_elements, dtype=torch_format)
-
-    for out_t in range(tile_cnt_output):
-        block_idx = out_t // output_tiles_in_block
-        tile_in_block = out_t % output_tiles_in_block
-        dest = torch.zeros(tile_elements, dtype=torch_format)
-
-        for i in range(inner_dim):
-            input_tile_idx = (
-                block_idx * input_tiles_in_block
-                + i * output_tiles_in_block
-                + tile_in_block
-            )
-            start = input_tile_idx * tile_elements
-            end = start + tile_elements
-
-            a_tile = src_A_tilized_flat[start:end].to(torch_format)
-            b_tile = src_B_tilized_flat[start:end].to(torch_format)
-
-            if reuse_dest_type == EltwiseBinaryReuseDestType.DEST_TO_SRCA:
-                srcA, srcB = dest.clone(), b_tile
-            else:
-                srcA, srcB = a_tile, dest.clone()
-
-            if math_op == MathOperation.Elwadd:
-                dest = srcA + srcB
-            elif math_op == MathOperation.Elwsub:
-                dest = srcA - srcB
-            elif math_op == MathOperation.Elwmul:
-                dest = dest + srcA * srcB
-
-        out_start = out_t * tile_elements
-        golden_tensor[out_start : out_start + tile_elements] = dest
-
-    configuration = TestConfig(
-        "sources/eltwise_binary_test.cpp",
-        formats,
-        templates=[
-            MATH_FIDELITY(math_fidelity),
-            BROADCAST_TYPE(BroadcastType.None_),
-            MATH_OP(mathop=math_op),
-            DEST_SYNC(),
-            EN_DEST_REUSE(),
-            REUSE_DEST_TYPE(reuse_dest_type=reuse_dest_type),
-        ],
-        runtimes=[
-            UNPACK_TRANS_FACES(Transpose.No),
-            UNPACK_TRANS_WITHIN_FACE(Transpose.No),
+            TILE_COUNT(tile_cnt_A),
             NUM_TILES_IN_BLOCK(
-                output_tiles_in_block,
-                input_num_tiles_in_block=input_tiles_in_block,
-                output_num_tiles_in_block=output_tiles_in_block,
+                num_tiles_in_block,
+                input_num_tiles_in_block=input_num_tiles_in_block,
+                output_num_tiles_in_block=num_tiles_in_block,
             ),
             NUM_BLOCKS(
-                output_num_blocks,
-                input_num_blocks=input_num_blocks,
-                output_num_blocks=output_num_blocks,
+                num_blocks,
+                input_num_blocks=num_blocks,
+                output_num_blocks=num_blocks,
             ),
-            NUM_FACES_R_DIM(num_faces_r_dim),
-            NUM_FACES_C_DIM(num_faces_c_dim),
+            IN_FACE_DIMS(face_r_dim, FACE_C_DIM, face_r_dim_B, FACE_C_DIM),
+            NUM_FACES_R_DIM(num_faces_r_dim, num_faces_r_dim_B),
+            NUM_FACES_C_DIM(num_faces_c_dim, num_faces_c_dim_B),
             TEST_FACE_DIMS(face_r_dim=face_r_dim),
         ],
-        variant_stimuli=StimuliConfig(
-            stimuli_A,
-            formats.input_format,
-            stimuli_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_input,
-            tile_count_B=tile_cnt_input,
-            tile_count_res=tile_cnt_output,
-            num_faces=num_faces,
-            face_r_dim=face_r_dim,
-            tile_dimensions=tile_dimensions,
-            use_dense_tile_dimensions=True,
-        ),
-        dest_acc=DestAccumulation.No,
-        unpack_to_dest=False,
-    )
-
-    res_from_L1 = configuration.run().result
-
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), "Result tensor and golden tensor are not of the same length"
-
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
-
-    test_passed = passed_test(golden_tensor, res_tensor, formats.output_format)
-    assert test_passed, "Assert against golden failed"
-
-
-@parametrize(
-    dest_acc=[DestAccumulation.Yes],  # Dest accumulation is required for int8.
-    formats=InputOutputFormat(DataFormat.Int8, DataFormat.Int8),
-    broadcast_type=[
-        BroadcastType.None_,
-    ],
-    math_fidelity=MathFidelity.LoFi,
-    transpose_srca=Transpose.No,
-    math_op=[MathOperation.Elwadd, MathOperation.Elwsub],
-    input_dimensions=[[32, 32], [512, 32]],
-    tile_dimensions=lambda transpose_srca, broadcast_type: _get_valid_tile_dimensions(
-        transpose_srca, broadcast_type
-    ),
-)
-def test_eltwise_binary_int8_format(
-    dest_acc,
-    formats,
-    broadcast_type,
-    math_fidelity,
-    transpose_srca,
-    math_op,
-    input_dimensions,
-    tile_dimensions,
-):
-    face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dimensions)
-    num_faces = num_faces_r_dim * num_faces_c_dim
-
-    # Calculate tile count based on tile_dimensions (not hardcoded 32x32)
-    tile_rows, tile_cols = tile_dimensions
-    tile_cnt_A = (input_dimensions[0] // tile_rows) * (input_dimensions[1] // tile_cols)
-    tile_cnt_B = tile_cnt_A
-
-    # Generate stimuli with correct face dimensions for smaller tiles
-    src_A, _, src_B, _ = generate_stimuli(
-        stimuli_format_A=formats.input_format,
-        input_dimensions_A=input_dimensions,
-        stimuli_format_B=formats.input_format_B,  # Use different format for src_B
-        input_dimensions_B=input_dimensions,
-        tile_dimensions=tile_dimensions,
-    )
-
-    # Use modulo to get even distribution in range -50 to +50 (avoids bunching at boundaries and avoid overflow so we can test exact results against golden)
-    src_A = (src_A % 101) - 50
-    src_B = (src_B % 101) - 50
-
-    effective_dest_acc = (
-        DestAccumulation.Yes
-        if formats.output_format == DataFormat.Float32
-        else dest_acc
-    )
-    num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
-        DestSync.Half,
-        effective_dest_acc,
-        formats,
-        input_dimensions,
-        tile_dimensions,
-        BlocksCalculationAlgorithm.Standard,
-    )
-
-    # Compute eltwise binary operation (add and sub) in tilized format
-    binary_golden = get_golden_generator(EltwiseBinaryGolden)
-
-    # Tilize inputs for device and golden calculation
-    src_A_tilized = tilize_block(
-        src_A,
-        dimensions=input_dimensions,
-        stimuli_format=formats.input_format,
-        num_faces=num_faces,
-        tile_dimensions=tile_dimensions,
-        face_r_dim=face_r_dim,
-    )
-    src_B_tilized = tilize_block(
-        src_B,
-        dimensions=input_dimensions,
-        stimuli_format=formats.input_format,
-        num_faces=num_faces,
-        tile_dimensions=tile_dimensions,
-        face_r_dim=face_r_dim,
-    )
-
-    # Flatten tilized tensors
-    src_A_tilized_flat = src_A_tilized.flatten()
-    src_B_tilized_flat = src_B_tilized.flatten()
-
-    # Send tilized data to device (device handles transpose during unpack)
-    stimuli_A = src_A_tilized_flat
-    stimuli_B = src_B_tilized_flat
-
-    # Prepare golden src_A: apply tile-level transpose if enabled
-    # Hardware does transpose_faces then transpose_within_faces during unpack
-    golden_src_A = src_A_tilized_flat
-
-    # Prepare golden src_B: apply broadcast if enabled
-    golden_src_B = src_B_tilized_flat
-
-    # Compute golden on tilized data
-    golden_tensor = binary_golden(
-        math_op,
-        golden_src_A,
-        golden_src_B,
-        formats.output_format,
-        math_fidelity,
-        input_format=formats.input_format,
-    )
-
-    configuration = TestConfig(
-        "sources/eltwise_binary_test.cpp",
-        formats,
-        templates=[
-            MATH_FIDELITY(math_fidelity),
-            BROADCAST_TYPE(broadcast_type),
-            MATH_OP(mathop=math_op),
-            DEST_SYNC(),
-        ],
-        runtimes=[
-            UNPACK_TRANS_FACES(transpose_srca),
-            UNPACK_TRANS_WITHIN_FACE(transpose_srca),
-            NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            NUM_BLOCKS(num_blocks),
-            NUM_FACES_R_DIM(num_faces_r_dim),
-            NUM_FACES_C_DIM(num_faces_c_dim),
-            TEST_FACE_DIMS(face_r_dim=face_r_dim),
-        ],
-        variant_stimuli=StimuliConfig(
+        "variant_stimuli": StimuliConfig(
             stimuli_A,
             formats.input_format,
             stimuli_B,
@@ -828,27 +588,215 @@ def test_eltwise_binary_int8_format(
             formats.output_format,
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
-            tile_count_res=tile_cnt_A,
+            tile_count_res=tile_cnt_output,
             num_faces=num_faces,
             face_r_dim=face_r_dim,
             tile_dimensions=tile_dimensions,
             use_dense_tile_dimensions=True,
         ),
-        dest_acc=dest_acc,
-        unpack_to_dest=False,
+        "dest_acc": dest_acc,
+        "unpack_to_dest": unpack_to_dest,
+    }
+
+    configuration = create_test_or_perf_config(
+        is_perf=is_perf,
+        run_types=run_types,
+        test_config_kwargs=test_config_kwargs,
     )
+    if is_perf:
+        configuration.run(perf_report)
+        return
 
     res_from_L1 = configuration.run().result
 
-    assert len(res_from_L1) == len(
-        golden_tensor
-    ), "Result tensor and golden tensor are not of the same length"
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
-    torch_format = format_dict[formats.output_format]
-    res_tensor = torch.tensor(res_from_L1, dtype=torch_format)
+    check_kwargs = {"print_errors": False} if int8_inputs else {}
+    if (
+        mixed_formats
+        and formats.output_format == DataFormat.Float32
+        and mathop in (MathOperation.Elwadd, MathOperation.Elwsub)
+    ):
+        # Tight enough to tell which SrcB format math was configured with.
+        check_kwargs = {"custom_atol": MIXED_FP32_ADD_ATOL, "custom_rtol": 0}
+    elif mixed_fp32_srcb and mathop == MathOperation.Elwmul:
+        check_kwargs = {
+            "max_ulp": mixed_fp32_mul_max_ulp(
+                formats.output_format, acc_to_dest, math_fidelity
+            )
+        }
+    assert passed_test(
+        golden_tensor,
+        res_tensor,
+        formats.output_format,
+        **check_kwargs,
+    ), "Assert against golden failed"
 
-    # Compare in tilized format
-    test_passed = passed_test(
-        golden_tensor, res_tensor, formats.output_format, print_errors=False
+
+@parametrize(
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dest_sync=[DestSync.Half],
+    unpack_to_dest=[False],
+    formats=lambda dest_acc: _get_valid_formats(dest_acc),
+    mathop=lambda formats: get_eltwise_binary_math_ops(formats),
+    math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
+    transpose_srca=get_eltwise_binary_transpose,
+    tile_dimensions=lambda transpose_srca: get_eltwise_binary_tile_dimensions(
+        transpose_srca, BroadcastType.None_
+    ),
+    input_dimensions=lambda dest_acc, dest_sync, formats, tile_dimensions: get_eltwise_binary_input_dimensions(
+        dest_acc,
+        dest_sync,
+        formats,
+        tile_dimensions,
+        existing_dimensions=[[256, 32]],
+    ),
+    acc_to_dest=get_eltwise_binary_acc_to_dest,
+)
+def test_eltwise_binary(
+    dest_acc,
+    dest_sync,
+    unpack_to_dest,
+    formats,
+    mathop,
+    math_fidelity,
+    transpose_srca,
+    input_dimensions,
+    tile_dimensions,
+    acc_to_dest,
+):
+    _run_eltwise_binary_test(
+        dest_acc,
+        dest_sync,
+        unpack_to_dest,
+        formats,
+        BroadcastType.None_,
+        mathop,
+        math_fidelity,
+        transpose_srca,
+        input_dimensions,
+        tile_dimensions,
+        acc_to_dest,
     )
-    assert test_passed, "Assert against golden failed"
+
+
+@parametrize(
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_format_B=MIXED_INPUT_FORMATS_B,
+    formats=get_mixed_input_formats,
+    mathop=lambda formats: get_eltwise_binary_math_ops(formats),
+    math_fidelity=lambda formats, mathop: get_mixed_math_fidelities(formats, mathop),
+    transpose_srca=get_eltwise_binary_transpose,
+    tile_dimensions=lambda transpose_srca: get_eltwise_binary_tile_dimensions(
+        transpose_srca, BroadcastType.None_
+    ),
+    input_dimensions=lambda dest_acc, formats, tile_dimensions: get_eltwise_binary_input_dimensions(
+        dest_acc,
+        DestSync.Half,
+        formats,
+        tile_dimensions,
+        existing_dimensions=[[256, 32]],
+    ),
+    acc_to_dest=get_eltwise_binary_acc_to_dest,
+)
+def test_eltwise_binary_mixed_formats(
+    dest_acc,
+    input_format_B,
+    formats,
+    mathop,
+    math_fidelity,
+    transpose_srca,
+    input_dimensions,
+    tile_dimensions,
+    acc_to_dest,
+):
+    _run_eltwise_binary_test(
+        dest_acc,
+        DestSync.Half,
+        False,
+        formats,
+        BroadcastType.None_,
+        mathop,
+        math_fidelity,
+        transpose_srca,
+        input_dimensions,
+        tile_dimensions,
+        acc_to_dest,
+    )
+
+
+@parametrize(
+    formats=[
+        formats
+        for formats in MIXED_INPUT_FORMATS
+        if formats.input_format_B == DataFormat.Float32
+    ],
+    math_fidelity=ALL_MATH_FIDELITIES,
+)
+def test_eltwise_binary_mixed_fp32_srcb_bf16_round_bits(formats, math_fidelity):
+    """Float16_b x Float32 multiply with SrcB bits a bf16 rounding would change.
+
+    Functional-only regression: the FPU reads the Float32 SrcB as truncated TF32 in every
+    fidelity phase. A golden that rounds SrcB to bf16 misses those bits.
+    """
+    _run_eltwise_binary_test(
+        dest_acc=DestAccumulation.Yes,
+        dest_sync=DestSync.Half,
+        unpack_to_dest=False,
+        formats=formats,
+        broadcast_type=BroadcastType.None_,
+        mathop=MathOperation.Elwmul,
+        math_fidelity=math_fidelity,
+        transpose_srca=Transpose.No,
+        input_dimensions=[64, 32],
+        tile_dimensions=[32, 32],
+        acc_to_dest=False,
+        srcb_bf16_round_bits=True,
+    )
+
+
+@parametrize(
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dest_sync=[DestSync.Half],
+    unpack_to_dest=[False],
+    formats=get_bfp4_formats(),
+    math_fidelity=lambda formats: get_valid_math_fidelities(formats),
+    transpose_srca=Transpose.No,
+    mathop=BFP4_MATH_OPS,
+    tile_dimensions=lambda transpose_srca: get_eltwise_binary_tile_dimensions(
+        transpose_srca, BroadcastType.None_
+    ),
+    input_dimensions=lambda dest_acc, dest_sync, formats, tile_dimensions: get_eltwise_binary_input_dimensions(
+        dest_acc,
+        dest_sync,
+        formats,
+        tile_dimensions,
+        existing_dimensions=[[32, 32], [64, 32], [32, 64], [256, 32]],
+    ),
+    acc_to_dest=get_eltwise_binary_acc_to_dest,
+)
+def test_eltwise_binary_bfp4_b(
+    dest_acc,
+    dest_sync,
+    unpack_to_dest,
+    formats,
+    math_fidelity,
+    transpose_srca,
+    mathop,
+    input_dimensions,
+    tile_dimensions,
+    acc_to_dest,
+):
+    return _run_eltwise_binary_test(
+        dest_acc,
+        dest_sync,
+        unpack_to_dest,
+        formats,
+        BroadcastType.None_,
+        mathop,
+        math_fidelity,
+        transpose_srca,
+        input_dimensions,
+        tile_dimensions,
+        acc_to_dest,
+    )

@@ -34,10 +34,11 @@ namespace ttnn_dtype_traits::detail {
 // uint16        -> N/A
 // int16         -> uint16
 // uint8         -> uint8
-// int8          -> N/A
+// int8          -> int8
 
 // ttnn label    -> torch convert egress
 // uint8         -> uint8
+// int8          -> int8
 // uint16        -> int16
 // int32         -> int32
 // uint32        -> int32
@@ -56,10 +57,11 @@ namespace ttnn_dtype_traits::detail {
 // uint16        -> N/A
 // int16         -> uint16
 // uint8         -> ubyte
-// int8          -> N/A
+// int8          -> byte
 
 // ttnn label    -> numpy convert egress
 // uint8         -> ubyte
+// int8          -> byte
 // uint16        -> int16
 // int32         -> int32
 // uint32        -> int32
@@ -150,6 +152,11 @@ struct py_to_<DtypeID::INT32> {
 template <>
 struct py_to_<DtypeID::INT16> {
     constexpr static auto ttnn_DataType = DataType::UINT16;
+};
+
+template <>
+struct py_to_<DtypeID::INT8> {
+    constexpr static auto ttnn_DataType = DataType::INT8;
 };
 
 template <>
@@ -248,6 +255,14 @@ struct ttnn_datatype_traits<DataType::UINT8> {
 };
 
 template <>
+struct ttnn_datatype_traits<DataType::INT8> {
+    using underlying_type = std::int8_t;
+    static constexpr nbdlp::dtype value{
+        .code = static_cast<std::uint8_t>(nbdlp::dtype_code::Int), .bits = 8, .lanes = 1};
+    static constexpr auto name = nbd::const_name("INT8");
+};
+
+template <>
 struct ttnn_datatype_traits<DataType::UINT16> {
     using underlying_type = std::uint16_t;
     static constexpr nbdlp::dtype value{
@@ -271,6 +286,53 @@ struct ttnn_datatype_traits<DataType::FP8_E4M3> {
     static constexpr auto name = nbd::const_name("FP8_E4M3");
 };
 
+// MX formats are treated as float32 on the host side, like bfloat8/4_b
+struct mx_host_float_traits {
+    using underlying_type = float;
+    static constexpr nbdlp::dtype value{
+        .code = static_cast<std::uint8_t>(nbdlp::dtype_code::Float), .bits = 32, .lanes = 1};
+};
+
+template <>
+struct ttnn_datatype_traits<DataType::MXFP8_E4M3> : mx_host_float_traits {
+    static constexpr auto name = nbd::const_name("MXFP8_E4M3");
+};
+
+template <>
+struct ttnn_datatype_traits<DataType::MXFP8_E5M2> : mx_host_float_traits {
+    static constexpr auto name = nbd::const_name("MXFP8_E5M2");
+};
+
+template <>
+struct ttnn_datatype_traits<DataType::MXFP6_E2M3> : mx_host_float_traits {
+    static constexpr auto name = nbd::const_name("MXFP6_E2M3");
+};
+
+template <>
+struct ttnn_datatype_traits<DataType::MXFP6_E3M2> : mx_host_float_traits {
+    static constexpr auto name = nbd::const_name("MXFP6_E3M2");
+};
+
+template <>
+struct ttnn_datatype_traits<DataType::MXFP4> : mx_host_float_traits {
+    static constexpr auto name = nbd::const_name("MXFP4");
+};
+
+template <>
+struct ttnn_datatype_traits<DataType::MXINT8> : mx_host_float_traits {
+    static constexpr auto name = nbd::const_name("MXINT8");
+};
+
+template <>
+struct ttnn_datatype_traits<DataType::MXINT4> : mx_host_float_traits {
+    static constexpr auto name = nbd::const_name("MXINT4");
+};
+
+template <>
+struct ttnn_datatype_traits<DataType::MXINT2> : mx_host_float_traits {
+    static constexpr auto name = nbd::const_name("MXINT2");
+};
+
 [[nodiscard]]
 constexpr nbdlp::dtype get_dtype_from_ttnn_datatype(DataType dt) noexcept {
     switch (dt) {
@@ -280,9 +342,18 @@ constexpr nbdlp::dtype get_dtype_from_ttnn_datatype(DataType dt) noexcept {
         case DataType::BFLOAT8_B: return ttnn_datatype_traits<DataType::BFLOAT8_B>::value;
         case DataType::BFLOAT4_B: return ttnn_datatype_traits<DataType::BFLOAT4_B>::value;
         case DataType::UINT8: return ttnn_datatype_traits<DataType::UINT8>::value;
+        case DataType::INT8: return ttnn_datatype_traits<DataType::INT8>::value;
         case DataType::UINT16: return ttnn_datatype_traits<DataType::UINT16>::value;
         case DataType::INT32: return ttnn_datatype_traits<DataType::INT32>::value;
         case DataType::FP8_E4M3: return ttnn_datatype_traits<DataType::FP8_E4M3>::value;
+        case DataType::MXFP8_E4M3:
+        case DataType::MXFP8_E5M2:
+        case DataType::MXFP6_E2M3:
+        case DataType::MXFP6_E3M2:
+        case DataType::MXFP4:
+        case DataType::MXINT8:
+        case DataType::MXINT4:
+        case DataType::MXINT2: return mx_host_float_traits::value;
         case DataType::INVALID: [[fallthrough]];
         default: TT_THROW("get_dtype_from_ttnn_datatype: got INVALID or unhandled DataType.");
     }

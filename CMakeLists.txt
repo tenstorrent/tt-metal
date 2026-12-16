@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24...4.2)
+cmake_minimum_required(VERSION 3.25...4.2)
 
 # Forgetting to clone submodules is a common omission and results in a poor error message
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tt_metal/third_party/umd/CMakeLists.txt")
@@ -36,6 +36,10 @@ project(
 )
 message(STATUS "Metalium version: ${PROJECT_VERSION}")
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
+GenerateVersionHeader()
+AddVersionHeaderTarget()
+
+include(project_options)
 
 # Augment CMake's built-in per-config flags rather than replacing them wholesale.
 # Using set(CMAKE_CXX_FLAGS_<CONFIG> ...) overwrites the variable entirely, silently
@@ -51,6 +55,7 @@ add_compile_options(
     "$<$<CONFIG:Debug,RelWithDebInfo>:-ggnu-pubnames>"
     # Keep frame pointers for profiling and stack unwinding in non-Release builds
     "$<$<CONFIG:Debug,RelWithDebInfo>:-fno-omit-frame-pointer>"
+    "$<$<BOOL:${ENABLE_TRACY}>:-fno-omit-frame-pointer>"
     # Non-standard DEBUG macro (CMake convention is absence of NDEBUG, but this preserves
     # existing behaviour for code that gates on #ifdef DEBUG).
     # Restricted to CXX: the original set(CMAKE_CXX_FLAGS_DEBUG …) never applied to C, and
@@ -79,7 +84,6 @@ else()
     message(STATUS "CMAKE_TOOLCHAIN_FILE is not set.")
 endif()
 
-include(project_options)
 include(unity)
 include(clang-tidy)
 
@@ -160,13 +164,10 @@ endif()
 add_custom_target(all_generated_files)
 
 include(CPM)
-if(CMAKE_VERSION VERSION_LESS 3.25)
-    # FIXME(14681): `SYSTEM` was introduced in v3.25; remove this when we can require v3.25
-    add_subdirectory(third_party)
-    add_subdirectory(tt_metal/third_party)
-else()
-    add_subdirectory(third_party SYSTEM)
-    add_subdirectory(tt_metal/third_party SYSTEM)
+add_subdirectory(third_party SYSTEM)
+add_subdirectory(tt_metal/third_party SYSTEM)
+if(TARGET umd_all_generated_files)
+    add_dependencies(all_generated_files umd_all_generated_files)
 endif()
 
 option(TT_METAL_SKIP_LINKING "Replace the linker with a no-op touch for clang-tidy builds" OFF)
@@ -196,15 +197,30 @@ if(NOT DEFINED CMAKE_COMPILE_WARNING_AS_ERROR)
     set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
 endif()
 
+set(TT_X86_MARCH "x86-64-v3" CACHE STRING "x86_64 architecture passed to -march")
+
+# TT_METAL_DEPRECATION_WARNINGS=ON reports deprecated calls as warnings that never become errors,
+# so the full project still builds with CMAKE_COMPILE_WARNING_AS_ERROR on.
+if(TT_METAL_DEPRECATION_WARNINGS)
+    # The same pair tt-train uses for its own target.
+    set(_deprecated_declarations_flags
+        -Wdeprecated-declarations
+        -Wno-error=deprecated-declarations
+    )
+else()
+    set(_deprecated_declarations_flags -Wno-deprecated-declarations)
+endif()
+
 add_compile_options(
-    "$<$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},x86_64>:-march=x86-64-v3>"
+    "$<$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},x86_64>:-march=${TT_X86_MARCH}>"
     -fPIC
     -pipe # use pipes instead of tmp files
     -fvisibility-inlines-hidden
     -Wall
     "$<$<CXX_COMPILER_ID:Clang>:-Wconditional-uninitialized>"
     # The following list is not indicative of what we _desire_ only the status quo to build.
-    -Wno-deprecated-declarations
+    # Deprecated-declaration diagnostics are suppressed unless TT_METAL_DEPRECATION_WARNINGS is ON.
+    ${_deprecated_declarations_flags}
     "$<$<CXX_COMPILER_ID:Clang>:SHELL:-Xclang -fno-pch-timestamp>" # ccache-friendly PCH flag
     "$<$<CXX_COMPILER_ID:GNU>:-fpch-preprocess>" # ccache-friendly PCH flag
     "$<$<CXX_COMPILER_ID:GNU>:-Wno-array-bounds>"
@@ -256,6 +272,18 @@ if(ENABLE_CODE_TIMERS)
     add_compile_definitions(TT_ENABLE_CODE_TIMERS)
 endif()
 
+# Descriptor cache-hit fast-path parity check: on every fast-path hit, rebuild the descriptor and
+# assert the patched runtime args + CB addresses match a full rebuild. A debug/CI regression net for
+# incomplete in-place re-application (SDXL silu / MorehAdamW). OFF by default (per-hit rebuild cost).
+# The check is compiled only in ttnn (mesh_device_operation_adapter.hpp), so the
+# TT_DESCRIPTOR_PATCHING_PARITY_CHECK definition is scoped to the ttnn target in ttnn/CMakeLists.txt
+# rather than applied globally.
+option(
+    ENABLE_DESCRIPTOR_PATCHING_PARITY_CHECK
+    "Assert descriptor cache-hit fast-path parity against a full rebuild (debug/CI)."
+    OFF
+)
+
 add_library(metal_common_pch STATIC)
 add_library(TT::CommonPCH ALIAS metal_common_pch)
 file(GENERATE OUTPUT metal_common_pch.cpp CONTENT "/*dummy pch file*/\n")
@@ -268,13 +296,22 @@ target_precompile_headers(
         <fmt/format.h>
         <nlohmann/json.hpp>
         <algorithm>
+        <array>
+        <chrono>
         <cstddef>
         <cstdint>
+        <fstream>
         <functional>
         <map>
         <memory>
+        <mutex>
+        <optional>
+        <set>
+        <sstream>
+        <thread>
         <tuple>
         <unordered_map>
+        <unordered_set>
         <variant>
         <vector>
 )
@@ -285,8 +322,8 @@ target_link_libraries(
         nlohmann_json::nlohmann_json
         fmt::fmt-header-only
 )
-if(COMMAND tt_disable_ccache_for_pch)
-    tt_disable_ccache_for_pch(metal_common_pch)
+if(COMMAND tt_configure_ccache_for_pch)
+    tt_configure_ccache_for_pch(metal_common_pch)
 endif()
 
 ############################################################################################################################
@@ -301,6 +338,41 @@ add_subdirectory(tt_metal)
 add_subdirectory(ttnn)
 if(TT_METAL_BUILD_TESTS OR TTNN_BUILD_TESTS)
     add_subdirectory(${PROJECT_SOURCE_DIR}/tests)
+endif()
+
+# Generate unified host + device compile_commands.json and symlink to repo root for clangd
+if(CMAKE_EXPORT_COMPILE_COMMANDS)
+    get_property(_clangd_sfpi_dir GLOBAL PROPERTY TT_SFPI_DIR)
+    get_property(_clangd_sfpi_gcc_version GLOBAL PROPERTY TT_SFPI_GCC_VERSION)
+    if(NOT _clangd_sfpi_dir OR NOT _clangd_sfpi_gcc_version)
+        message(FATAL_ERROR "TT_SFPI_DIR/TT_SFPI_GCC_VERSION not exported by tt_metal/hw")
+    endif()
+    set(_clangd_arch "${ARCH_NAME}")
+    if(NOT _clangd_arch)
+        set(_clangd_arch "wormhole_b0")
+    endif()
+    set(_clangd_cdb "${CMAKE_BINARY_DIR}/compile_commands_clangd.json")
+    file(RELATIVE_PATH _clangd_cdb_rel "${PROJECT_SOURCE_DIR}" "${_clangd_cdb}")
+    if(_clangd_cdb_rel MATCHES "^\\.\\.")
+        set(_clangd_cdb_target "${_clangd_cdb}")
+    else()
+        set(_clangd_cdb_target "${_clangd_cdb_rel}")
+    endif()
+    add_custom_target(
+        clangd_setup
+        COMMAND
+            python3 "${PROJECT_SOURCE_DIR}/scripts/generate_clangd_compile_commands.py" --repo-root
+            "${PROJECT_SOURCE_DIR}" --host-cdb "${CMAKE_BINARY_DIR}/compile_commands.json" --output "${_clangd_cdb}"
+            --compiler "${CMAKE_CXX_COMPILER}" --sfpi-dir "${_clangd_sfpi_dir}" --sfpi-gcc-version
+            "${_clangd_sfpi_gcc_version}" --arch "${_clangd_arch}"
+        COMMAND
+            ${CMAKE_COMMAND} -E rm -f "${PROJECT_SOURCE_DIR}/compile_commands.json"
+        COMMAND
+            ${CMAKE_COMMAND} -E create_symlink "${_clangd_cdb_target}" "${PROJECT_SOURCE_DIR}/compile_commands.json"
+        DEPENDS
+            all_generated_files
+        COMMENT "Generating clangd compile_commands.json -> ${_clangd_cdb_target}"
+    )
 endif()
 
 ############################################################################################################################

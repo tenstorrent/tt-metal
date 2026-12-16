@@ -52,10 +52,15 @@ def _fused_base_addr(t):
     ``experimental_per_core_buffer_address`` on any core in the shard grid; per-core
     addresses are asserted to be uniform across the grid at allocation time
     (``assert_uniform_per_core_addresses``), so any core returns the same base.
+
+    The address is per (device, core), so a device must be named as well. This takes the
+    tensor's first device and uses that base for the whole mesh. Nothing verifies the
+    devices agree: ``assert_uniform_per_core_addresses`` checks cores within a device,
+    not devices against each other. So this is an assumption, not a guarantee.
     """
     if hasattr(t, "is_per_core_allocated") and t.is_per_core_allocated():
         core = t.memory_config().shard_spec.grid.bounding_box().start
-        return t.experimental_per_core_buffer_address(core)
+        return t.experimental_per_core_buffer_address(t.device_coords()[0], core)
     return t.buffer_address()
 
 
@@ -633,7 +638,7 @@ class MoeRoutedExpertOp:
         # K-split: num_subblocks_k_local = num_subblocks_k / k_parallel; each core's fmt
         # covers only its K-slice. With k_parallel=1, num_subblocks_k_local == num_subblocks_k.
         num_subblocks_k_local = num_subblocks_k // k_parallel_per_bank
-        _DRAM_ALIGNMENT = ttnn._ttnn.bfp_utils.get_dram_alignment()
+        _DRAM_ALIGNMENT = ttnn.get_dram_alignment(mesh_device)
         tiles_per_block = subblock_k * subblock_n
         num_iterations_local = num_subblocks_k_local * (per_core_n // subblock_n)
         fmt_words_per_expert = num_iterations_local * _meta_words_for_tiles(tiles_per_block)
@@ -6193,7 +6198,7 @@ class MoeOp:
                             break
                     fabric_rt_args_ref = program.kernels[fc_kernel_idx].runtime_args[fc.x][fc.y]
                     fabric_conn_args = ttnn.setup_fabric_connection(
-                        fabric_node_id, dest_fabric_node_id, link_idx, program, fc
+                        mesh_device, fabric_node_id, dest_fabric_node_id, link_idx, program, fc
                     )
                     fabric_rt_args_ref.extend(fabric_conn_args)
 
@@ -6214,7 +6219,7 @@ class MoeOp:
                     break
             if fc_kernel_idx is not None:
                 persistent_fabric_rt_args = ttnn.setup_fabric_connection(
-                    src_fabric_node_id, dst_fabric_node_id, 0, program, fc_core
+                    mesh_device, src_fabric_node_id, dst_fabric_node_id, 0, program, fc_core
                 )
                 program.kernels[fc_kernel_idx].runtime_args[fc_core.x][fc_core.y].extend(persistent_fabric_rt_args)
 
@@ -6234,7 +6239,7 @@ class MoeOp:
                     payload = []
                     for dst_node in self.bcast_dst_nodes:
                         setup_args = ttnn.setup_fabric_connection(
-                            self.bcast_fabric_node_id, dst_node, 0, program, bcast_worker_core
+                            ctx.mesh_device, self.bcast_fabric_node_id, dst_node, 0, program, bcast_worker_core
                         )
                         payload.extend(setup_args)
                     for dst_node in self.bcast_dst_nodes:

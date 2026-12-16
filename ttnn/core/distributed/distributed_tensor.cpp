@@ -4,19 +4,21 @@
 
 #include <tt_stl/reflection.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/distributed_host_buffer.hpp>
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/experimental/tensor/tensor_apis.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
 
 #include <tt_stl/small_vector.hpp>
 #include <tt_stl/overloaded.hpp>
 #include "tensor/host_buffer/functions.hpp"
 #include "tensor/storage.hpp"
 #include "tensor/tensor_impl.hpp"
+#include <tt-metalium/experimental/host_bfp_conversion.hpp>
 #include <algorithm>
 #include <optional>
+#include <cstring>
 #include "ttnn/core.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
@@ -31,19 +33,35 @@
 #include "ttnn/distributed/tensor_topology.hpp"
 #include "ttnn/distributed/host_ccl.hpp"
 #include "distribution_mode.hpp"
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 
 namespace ttnn::distributed {
 namespace {
 
-// Returns a function that remaps a mesh coordinates from the mesh mapper / composer distribution shape to the device
-// shape. `global_range` must outlive the use of the returned function.
-auto get_remap_fn(DistributionMode distribution_mode, const MeshCoordinateRange* global_range) {
-    return [distribution_mode, row_major_dst = global_range->begin()](const MeshCoordinate& src_coord) mutable {
+bool is_zero_mesh_offset(const MeshCoordinate& offset) {
+    return std::all_of(offset.coords().begin(), offset.coords().end(), [](uint32_t v) { return v == 0; });
+}
+
+// Remaps distribution-shape coords onto the device. `global_range` must outlive the returned function.
+// In SUBMESH mode, adds `offset` so (0,...,0) maps to `offset`. All-zero (incl. default origin) is a no-op.
+auto get_remap_fn(
+    DistributionMode distribution_mode, const MeshCoordinateRange* global_range, const MeshCoordinate& offset) {
+    return [distribution_mode, offset, row_major_dst = global_range->begin()](const MeshCoordinate& src_coord) mutable {
         switch (distribution_mode) {
             case DistributionMode::ROW_MAJOR: return *(row_major_dst++);
-            case DistributionMode::SUBMESH: return src_coord;
+            case DistributionMode::SUBMESH: {
+                if (is_zero_mesh_offset(offset)) {
+                    return src_coord;
+                }
+                ttsl::SmallVector<uint32_t> result;
+                result.reserve(src_coord.dims());
+                for (size_t i = 0; i < src_coord.dims(); ++i) {
+                    result.push_back(src_coord[i] + offset[i]);
+                }
+                return MeshCoordinate(result);
+            }
         }
         TT_THROW("Unreachable");
     };
@@ -60,16 +78,55 @@ bool increment_indices(const ttsl::SmallVector<int>& limits, ttsl::SmallVector<i
     return false;
 }
 
+// Validates `mesh_offset_override`: SUBMESH-only; same dims as the device; sub-rectangle must fit.
+// All-zero offsets (including the default origin) are a no-op and skip checks, regardless of rank.
+void validate_mesh_offset(
+    const MeshCoordinate& mesh_offset_override,
+    DistributionMode distribution_mode,
+    const MeshShape& distribution_shape,
+    const MeshShape& device_shape) {
+    if (is_zero_mesh_offset(mesh_offset_override)) {
+        return;
+    }
+    TT_FATAL(
+        distribution_mode == DistributionMode::SUBMESH,
+        "mesh_offset_override is only supported when the distribution fits within the mesh device per-dimension "
+        "(SUBMESH mode); the supplied mesh_shape_override {} requires a row-major reshape of device shape {}",
+        distribution_shape,
+        device_shape);
+    TT_FATAL(
+        mesh_offset_override.dims() == device_shape.dims(),
+        "The offset {} must have the same dimensionality as the mesh device shape {}",
+        mesh_offset_override,
+        device_shape);
+    TT_FATAL(
+        distribution_shape.dims() == device_shape.dims(),
+        "mesh_offset_override requires the distribution shape {} to have the same dimensionality as the mesh "
+        "device shape {}",
+        distribution_shape,
+        device_shape);
+    for (size_t i = 0; i < device_shape.dims(); ++i) {
+        TT_FATAL(
+            mesh_offset_override[i] <= device_shape[i] - distribution_shape[i],
+            "The sub-rectangle anchored at offset {} with shape {} does not fit within the mesh device shape {} "
+            "(dimension {})",
+            mesh_offset_override,
+            distribution_shape,
+            device_shape,
+            i);
+    }
+}
+
 // Computes tensor spec for shards supplied in `xtensor_shards_views`.
 // Note the shapes of all shards must be the same; resulting in a uniform tensor spec.
-TensorSpec compute_tensor_spec_for_shards(
+tt::tt_metal::TensorSpec compute_tensor_spec_for_shards(
     const auto& xtensor_shards_views, const tt::tt_metal::TensorLayout& global_layout) {
     std::optional<Shape> shard_shape;
     for (const auto& [_, xtensor_view] : xtensor_shards_views) {
         if (!xtensor_view.has_value()) {
             continue;
         }
-        auto xtensor_shard_shape = tt::tt_metal::experimental::xtensor::get_shape_from_xarray(xtensor_view->get());
+        auto xtensor_shard_shape = ttnn::experimental::xtensor::get_shape_from_xarray(xtensor_view->get());
         if (shard_shape.has_value()) {
             TT_FATAL(
                 shard_shape.value() == xtensor_shard_shape,
@@ -81,7 +138,7 @@ TensorSpec compute_tensor_spec_for_shards(
         }
     }
     TT_FATAL(shard_shape.has_value(), "No shards were produced");
-    return TensorSpec(*shard_shape, global_layout);
+    return tt::tt_metal::TensorSpec(*shard_shape, global_layout);
 }
 
 // Creates a host buffer from a span, with the following optimizations:
@@ -89,7 +146,10 @@ TensorSpec compute_tensor_spec_for_shards(
 // - Otherwise, a copy of the data is created.
 template <typename T>
 tt::tt_metal::HostBuffer create_host_buffer_from_span(
-    ttsl::Span<T> span, const tt::tt_metal::MemoryPin& buffer_pin, const TensorSpec& tensor_spec, T pad_value) {
+    ttsl::Span<T> span,
+    const tt::tt_metal::MemoryPin& buffer_pin,
+    const tt::tt_metal::TensorSpec& tensor_spec,
+    T pad_value) {
     if constexpr (!std::is_const_v<T>) {
         if (tensor_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
             tensor_spec.physical_shape() == tensor_spec.logical_2d_shape() &&
@@ -150,7 +210,7 @@ public:
     }
 
     Tensor operator()(const Tensor& tensor) const {
-        auto extract_logical_data = [this]<typename T>(const tt::tt_metal::Tensor& tensor) -> Tensor {
+        auto extract_logical_data = [this]<typename T>(const ttnn::Tensor& tensor) -> Tensor {
             const bool data_viewable = tensor.tensor_spec().layout() == tt::tt_metal::Layout::ROW_MAJOR &&
                                        tensor.tensor_spec().physical_shape() == tensor.tensor_spec().logical_2d_shape();
             tt::tt_metal::HostBuffer host_buffer = data_viewable ? tt::tt_metal::host_buffer::get_host_buffer(tensor)
@@ -165,6 +225,14 @@ public:
         switch (tensor.tensor_spec().data_type()) {
             case tt::tt_metal::DataType::BFLOAT8_B:
             case tt::tt_metal::DataType::BFLOAT4_B:
+            case tt::tt_metal::DataType::MXFP8_E4M3:
+            case tt::tt_metal::DataType::MXFP8_E5M2:
+            case tt::tt_metal::DataType::MXFP6_E2M3:
+            case tt::tt_metal::DataType::MXFP6_E3M2:
+            case tt::tt_metal::DataType::MXFP4:
+            case tt::tt_metal::DataType::MXINT8:
+            case tt::tt_metal::DataType::MXINT4:
+            case tt::tt_metal::DataType::MXINT2:
             case tt::tt_metal::DataType::FLOAT32: return extract_logical_data.template operator()<float>(tensor);
             case tt::tt_metal::DataType::BFLOAT16: return extract_logical_data.template operator()<bfloat16>(tensor);
             case tt::tt_metal::DataType::UINT32: return extract_logical_data.template operator()<uint32_t>(tensor);
@@ -172,6 +240,7 @@ public:
             case tt::tt_metal::DataType::UINT8: return extract_logical_data.template operator()<uint8_t>(tensor);
             case tt::tt_metal::DataType::UINT16: return extract_logical_data.template operator()<uint16_t>(tensor);
             case tt::tt_metal::DataType::INT32: return extract_logical_data.template operator()<int32_t>(tensor);
+            case tt::tt_metal::DataType::INT8: return extract_logical_data.template operator()<int8_t>(tensor);
             case tt::tt_metal::DataType::INVALID: TT_THROW("Invalid data type: {}", tensor.tensor_spec().data_type());
         }
         TT_THROW("Unreachable");
@@ -208,30 +277,31 @@ public:
 
         // Optimize a fully replicated path, which can use the same buffer for all shards.
         if (shard_dims.empty()) {
-            const TensorSpec tensor_spec(shape, layout);
+            const tt::tt_metal::TensorSpec tensor_spec(shape, layout);
             auto replicated_buffer = create_host_buffer_from_span<T>(span, buffer_pin, tensor_spec, pad_value);
 
             auto distributed_buffer = make_distributed_host_buffer();
-            auto remap_fn = get_remap_fn(distribution_mode_, &global_range_);
+            auto remap_fn = get_remap_fn(distribution_mode_, &global_range_, config_.mesh_offset_override);
             std::vector<MeshCoordinate> buffer_coords;
+            buffer_coords.reserve(distribution_shape_.mesh_size());
             for (const auto& coord : MeshCoordinateRange(distribution_shape_)) {
                 const auto mapped_coord = remap_fn(coord);
                 buffer_coords.push_back(mapped_coord);
                 distributed_buffer.emplace_shard(mapped_coord, [&b = replicated_buffer]() { return b; });
             }
 
-            const auto tensor_topology =
-                tt::tt_metal::TensorTopology(distribution_shape_, config_.placements, buffer_coords);
+            auto tensor_topology =
+                tt::tt_metal::TensorTopology(distribution_shape_, config_.placements, std::move(buffer_coords));
 
-            return Tensor(
-                tt::tt_metal::HostTensor::from_buffer(std::move(distributed_buffer), tensor_spec, tensor_topology));
+            return Tensor(tt::tt_metal::host_tensor_from_buffer_with_topology(
+                std::move(distributed_buffer), tensor_spec, std::move(tensor_topology)));
         }
 
         // Otherwise, use xtensor to chunk the data into shards.
         auto input_xtensor =
-            tt::tt_metal::experimental::xtensor::adapt(span, std::vector<size_t>(shape.cbegin(), shape.cend()));
+            ttnn::experimental::xtensor::adapt(span, std::vector<size_t>(shape.cbegin(), shape.cend()));
 
-        auto chunks = tt::tt_metal::experimental::xtensor::chunk_ndim(input_xtensor, num_chunks_per_dim, tensor_dims);
+        auto chunks = ttnn::experimental::xtensor::chunk_ndim(input_xtensor, num_chunks_per_dim, tensor_dims);
         TT_FATAL(chunks.size() >= 1, "No chunks were produced");
         TT_FATAL(
             distribution_shape_.dims() == 1 || chunks.size() == sharded_mesh_size,
@@ -240,7 +310,7 @@ public:
             sharded_mesh_size);
 
         using StridedViewRef =
-            std::reference_wrapper<tt::tt_metal::experimental::xtensor::StridedView<decltype(input_xtensor)>>;
+            std::reference_wrapper<ttnn::experimental::xtensor::StridedView<decltype(input_xtensor)>>;
         tt::tt_metal::distributed::MeshContainer<std::optional<StridedViewRef>> sharded_xtensor_views(
             distribution_shape_, std::nullopt);
 
@@ -299,7 +369,7 @@ private:
         T pad_value,
         const tt::tt_metal::MemoryPin& buffer_pin,
         const ttsl::SmallVector<int>& shard_dims) const {
-        const TensorSpec shard_spec = compute_tensor_spec_for_shards(sharded_xtensor_views, layout);
+        const tt::tt_metal::TensorSpec shard_spec = compute_tensor_spec_for_shards(sharded_xtensor_views, layout);
 
         // Determine whether we can borrow directly from the source buffer instead of copying.
         // Requirements:
@@ -315,7 +385,8 @@ private:
             if (buffer_pin == nullptr) {
                 return false;
             }
-            if (!tt::tt_metal::logical_matches_physical(shard_spec)) {
+            if (shard_spec.layout() != tt::tt_metal::Layout::ROW_MAJOR ||
+                shard_spec.logical_2d_shape() != shard_spec.physical_shape()) {
                 return false;
             }
             if (tt::tt_metal::convert_to_data_type<std::remove_const_t<T>>() != shard_spec.data_type()) {
@@ -338,13 +409,14 @@ private:
         }();
 
         auto distributed_buffer = make_distributed_host_buffer();
-        auto remap_fn = get_remap_fn(distribution_mode_, &global_range_);
+        auto remap_fn = get_remap_fn(distribution_mode_, &global_range_, config_.mesh_offset_override);
 
         // Deduplicate processing of replicated buffers, by keeping a cache of already converted buffers.
         using XTensorViewKey = decltype(&sharded_xtensor_views.values().front()->get());
         std::unordered_map<XTensorViewKey, tt::tt_metal::HostBuffer> converted_buffers;
 
         std::vector<MeshCoordinate> buffer_coords;
+        buffer_coords.reserve(sharded_xtensor_views.size());
         size_t num_views_with_value = 0;
         for (const auto& [coord, xtensor_view] : sharded_xtensor_views) {
             if (!xtensor_view.has_value()) {
@@ -369,14 +441,79 @@ private:
                             shard_spec.logical_shape(),
                             buffer_pin);
                     } else {
-                        std::vector<std::remove_const_t<T>> data_vec(
-                            xtensor_view->get().begin(), xtensor_view->get().end());
-                        shard_tensor = Tensor::from_vector(
-                            std::move(data_vec),
-                            shard_spec,
-                            /*device=*/nullptr,
-                            std::nullopt,
-                            pad_value);
+                        const auto& view = xtensor_view->get();
+                        using U = std::remove_const_t<T>;
+                        TT_FATAL(
+                            view.size() == shard_spec.logical_shape().volume(),
+                            "Shard view size {} differs from tensor logical volume {}",
+                            view.size(),
+                            shard_spec.logical_shape().volume());
+                        // A mesh chunk is a rectangular view of row-major source
+                        // storage. Copy its contiguous suffix in blocks, rather
+                        // than incrementing a dynamic xtensor iterator per value.
+                        size_t block_size = 1;
+                        size_t outer_rank = view.dimension();
+                        while (outer_rank > 0) {
+                            const size_t axis = outer_rank - 1;
+                            if (view.shape()[axis] != 1 && view.strides()[axis] != static_cast<ptrdiff_t>(block_size)) {
+                                break;
+                            }
+                            block_size *= view.shape()[axis];
+                            --outer_rank;
+                        }
+                        const U* source = view.data() + view.data_offset();
+                        // from_vector uses the shared BFP encoder for contiguous
+                        // inputs. A strided mesh view needs its row stride here
+                        // to avoid first copying it into a vector.
+                        std::optional<tt::tt_metal::HostTensor> packed;
+                        if constexpr (std::is_same_v<U, float> || std::is_same_v<U, bfloat16>) {
+                            if (view.dimension() >= 2 && view.size() != 0 && view.strides().back() == 1) {
+                                const auto row_stride = view.strides()[view.dimension() - 2];
+                                bool matrix_view = row_stride >= static_cast<ptrdiff_t>(view.shape().back());
+                                auto expected_stride = row_stride;
+                                for (size_t axis = view.dimension() - 1; axis-- > 0;) {
+                                    if (view.shape()[axis] != 1 && view.strides()[axis] != expected_stride) {
+                                        matrix_view = false;
+                                        break;
+                                    }
+                                    expected_stride *= view.shape()[axis];
+                                }
+                                if (matrix_view) {
+                                    // Bound the span by the source view, independently of the destination spec.
+                                    const size_t width = view.shape().back();
+                                    const size_t height = view.size() / width;
+                                    const size_t extent = (height - 1) * row_stride + width;
+                                    packed = tt::tt_metal::experimental::try_create_bfp_host_tensor(
+                                        std::span<const U>(source, extent), shard_spec, row_stride);
+                                }
+                            }
+                        }
+                        if (packed.has_value()) {
+                            shard_tensor = Tensor(std::move(*packed));
+                        } else if (outer_rank == 0) {
+                            // from_span owns its result when conversion is needed;
+                            // the existing can_borrow branch handles aliasing.
+                            shard_tensor = Tensor::from_span(
+                                ttsl::Span<const U>(source, view.size()), shard_spec, nullptr, std::nullopt, pad_value);
+                        } else {
+                            std::vector<U> data_vec(view.size());
+                            if (block_size > 1) {
+                                for (size_t output = 0; output < view.size(); output += block_size) {
+                                    size_t index = output / block_size;
+                                    ptrdiff_t offset = 0;
+                                    for (size_t axis = outer_rank; axis-- > 0;) {
+                                        offset +=
+                                            static_cast<ptrdiff_t>(index % view.shape()[axis]) * view.strides()[axis];
+                                        index /= view.shape()[axis];
+                                    }
+                                    std::memcpy(data_vec.data() + output, source + offset, block_size * sizeof(U));
+                                }
+                            } else {
+                                std::copy(view.begin(), view.end(), data_vec.begin());
+                            }
+                            shard_tensor =
+                                Tensor::from_vector(std::move(data_vec), shard_spec, nullptr, std::nullopt, pad_value);
+                        }
                     }
                     auto buffer = tt::tt_metal::host_buffer::get_host_buffer(shard_tensor);
                     converted_buffers.emplace(&xtensor_view->get(), buffer);
@@ -393,11 +530,11 @@ private:
         const auto actual_distribution_shape =
             (distribution_shape_.dims() == 1) ? MeshShape(num_views_with_value) : distribution_shape_;
 
-        const auto tensor_topology =
-            tt::tt_metal::TensorTopology(actual_distribution_shape, config_.placements, buffer_coords);
+        auto tensor_topology =
+            tt::tt_metal::TensorTopology(actual_distribution_shape, config_.placements, std::move(buffer_coords));
 
-        return Tensor(
-            tt::tt_metal::HostTensor::from_buffer(std::move(distributed_buffer), shard_spec, tensor_topology));
+        return Tensor(tt::tt_metal::host_tensor_from_buffer_with_topology(
+            std::move(distributed_buffer), shard_spec, std::move(tensor_topology)));
     }
 
     // Mesh parameters. `mesh_device_view_` is empty when constructed from a `MeshShape` only.
@@ -429,7 +566,7 @@ public:
         auto all_gather_tensor = host_ccl::all_gather(cpu_tensor);
         const auto& src_buffer = all_gather_tensor.host_storage().buffer();
 
-        auto remap_fn = get_remap_fn(distribution_mode_, &global_range_);
+        auto remap_fn = get_remap_fn(distribution_mode_, &global_range_, config_.mesh_offset_override);
         auto dst_buffer = tt::tt_metal::DistributedHostBuffer::create(distribution_shape_);
 
         for (const auto& dst_coord : MeshCoordinateRange(dst_buffer.shape())) {
@@ -445,12 +582,16 @@ public:
         // is never reached. Guard explicitly so a future regression fails loudly instead of
         // silently skipping the conversion.
         if constexpr (std::is_same_v<T, float8_e4m3>) {
+            const auto& tensor_spec = tensor.tensor_spec();
             TT_FATAL(
-                tt::tt_metal::logical_matches_physical(tensor.tensor_spec()),
+                tensor_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+                    tensor_spec.logical_2d_shape() == tensor_spec.physical_shape(),
                 "float8_e4m3 tensors must have logical layout matching physical (row-major-only); "
                 "logical-to-physical conversion is not supported for FP8");
         } else {
-            if (!tt::tt_metal::logical_matches_physical(tensor.tensor_spec())) {
+            const auto& tensor_spec = tensor.tensor_spec();
+            if (tensor_spec.layout() != tt::tt_metal::Layout::ROW_MAJOR ||
+                tensor_spec.logical_2d_shape() != tensor_spec.physical_shape()) {
                 dst_buffer = dst_buffer.transform(
                     [&tensor](const tt::tt_metal::HostBuffer& shard) {
                         return tt::tt_metal::HostBuffer(Tensor(shard, tensor.tensor_spec()).to_vector<T>());
@@ -460,11 +601,11 @@ public:
         }
 
         // Convert shards into a linear buffer of xtensor views.
-        std::vector<tt::tt_metal::experimental::xtensor::AdaptedView<const T>> xtensor_views;
+        std::vector<ttnn::experimental::xtensor::AdaptedView<const T>> xtensor_views;
         xtensor_views.reserve(distribution_shape_.mesh_size());
         std::vector<size_t> shard_shape(tensor.logical_shape().cbegin(), tensor.logical_shape().cend());
         dst_buffer.apply([&xtensor_views, &shard_shape](const tt::tt_metal::HostBuffer& shard) {
-            xtensor_views.push_back(tt::tt_metal::experimental::xtensor::adapt(shard.view_as<const T>(), shard_shape));
+            xtensor_views.push_back(ttnn::experimental::xtensor::adapt(shard.view_as<const T>(), shard_shape));
         });
 
         ttsl::SmallVector<int> num_chunks;
@@ -485,22 +626,29 @@ public:
             }
         }
 
-        auto xtensor_adapter =
-            tt::tt_metal::experimental::xtensor::concat_ndim(xtensor_views, num_chunks, config_.dims);
-        auto&& shape = tt::tt_metal::experimental::xtensor::get_shape_from_xarray(xtensor_adapter.expr());
+        auto xtensor_adapter = ttnn::experimental::xtensor::concat_ndim(xtensor_views, num_chunks, config_.dims);
+        auto&& shape = ttnn::experimental::xtensor::get_shape_from_xarray(xtensor_adapter.expr());
         return {std::move(xtensor_adapter).data(), std::move(shape)};
     }
 
     Tensor compose(const Tensor& tensor) const {
         auto dispatch_to_concrete = [this]<typename T>(const Tensor& tensor) {
             auto [data, shape] = compose<T>(tensor);
-            TensorSpec spec(shape, tensor.tensor_spec().tensor_layout());
+            tt::tt_metal::TensorSpec spec(shape, tensor.tensor_spec().tensor_layout());
             return Tensor::from_vector(std::move(data), spec);
         };
 
         switch (tensor.dtype()) {
             case tt::tt_metal::DataType::BFLOAT8_B:
             case tt::tt_metal::DataType::BFLOAT4_B:
+            case tt::tt_metal::DataType::MXFP8_E4M3:
+            case tt::tt_metal::DataType::MXFP8_E5M2:
+            case tt::tt_metal::DataType::MXFP6_E2M3:
+            case tt::tt_metal::DataType::MXFP6_E3M2:
+            case tt::tt_metal::DataType::MXFP4:
+            case tt::tt_metal::DataType::MXINT8:
+            case tt::tt_metal::DataType::MXINT4:
+            case tt::tt_metal::DataType::MXINT2:
             case tt::tt_metal::DataType::FLOAT32: return dispatch_to_concrete.template operator()<float>(tensor);
             case tt::tt_metal::DataType::BFLOAT16: return dispatch_to_concrete.template operator()<bfloat16>(tensor);
             case tt::tt_metal::DataType::UINT32: return dispatch_to_concrete.template operator()<uint32_t>(tensor);
@@ -509,6 +657,7 @@ public:
             case tt::tt_metal::DataType::UINT8: return dispatch_to_concrete.template operator()<uint8_t>(tensor);
             case tt::tt_metal::DataType::UINT16: return dispatch_to_concrete.template operator()<uint16_t>(tensor);
             case tt::tt_metal::DataType::INT32: return dispatch_to_concrete.template operator()<int32_t>(tensor);
+            case tt::tt_metal::DataType::INT8: return dispatch_to_concrete.template operator()<int8_t>(tensor);
             case tt::tt_metal::DataType::INVALID: TT_THROW("Invalid data type: {}", tensor.dtype());
         }
         TT_THROW("Unreachable");
@@ -554,11 +703,10 @@ TensorToMesh TensorToMesh::create(const MeshShape& mesh_shape, const MeshMapperC
         distributed_shape,
         config);
 
-    return TensorToMesh(std::make_unique<TensorToMesh::Impl>(
-        mesh_shape,
-        compute_distribution_mode(config.mesh_shape_override, mesh_shape),
-        distributed_shape,
-        config));
+    const auto distribution_mode = compute_distribution_mode(config.mesh_shape_override, mesh_shape);
+    validate_mesh_offset(config.mesh_offset_override, distribution_mode, distributed_shape, mesh_shape);
+
+    return TensorToMesh(std::make_unique<TensorToMesh::Impl>(mesh_shape, distribution_mode, distributed_shape, config));
 }
 
 TensorToMesh TensorToMesh::create(const MeshDevice& mesh_device, const MeshMapperConfig& config) {
@@ -575,11 +723,11 @@ TensorToMesh TensorToMesh::create(const MeshDevice& mesh_device, const MeshMappe
         distributed_shape,
         config);
 
-    return TensorToMesh(std::make_unique<TensorToMesh::Impl>(
-        mesh_device,
-        compute_distribution_mode(config.mesh_shape_override, mesh_device.shape()),
-        distributed_shape,
-        config));
+    const auto distribution_mode = compute_distribution_mode(config.mesh_shape_override, mesh_device.shape());
+    validate_mesh_offset(config.mesh_offset_override, distribution_mode, distributed_shape, mesh_device.shape());
+
+    return TensorToMesh(
+        std::make_unique<TensorToMesh::Impl>(mesh_device, distribution_mode, distributed_shape, config));
 }
 
 MeshToTensor::MeshToTensor(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -607,11 +755,10 @@ MeshToTensor MeshToTensor::create(const MeshDevice& mesh_device, const MeshCompo
         distributed_shape,
         config);
 
-    return MeshToTensor(std::make_unique<Impl>(
-        mesh_device,
-        compute_distribution_mode(config.mesh_shape_override, mesh_device.shape()),
-        distributed_shape,
-        config));
+    const auto distribution_mode = compute_distribution_mode(config.mesh_shape_override, mesh_device.shape());
+    validate_mesh_offset(config.mesh_offset_override, distribution_mode, distributed_shape, mesh_device.shape());
+
+    return MeshToTensor(std::make_unique<Impl>(mesh_device, distribution_mode, distributed_shape, config));
 }
 
 const MeshMapperConfig& TensorToMesh::config() const { return impl_->config(); }
@@ -669,7 +816,7 @@ Tensor distribute_tensor(
     std::optional<std::reference_wrapper<MeshDevice>> mesh_device,
     std::optional<ttnn::QueueId> cq_id) {
     TT_FATAL(
-        tensor.storage_type() == tt::tt_metal::StorageType::HOST,
+        tensor.storage_type() == ttnn::StorageType::HOST,
         "TensorToMesh only supports host tensors; got storage type: {}",
         tensor.storage_type());
     Tensor output = mapper(tensor);
@@ -735,6 +882,7 @@ Tensor create_distributed_tensor(
 INSTANTIATE_CREATE_DISTRIBUTED_TENSOR(bfloat16)
 INSTANTIATE_CREATE_DISTRIBUTED_TENSOR(float)
 INSTANTIATE_CREATE_DISTRIBUTED_TENSOR(int32_t)
+INSTANTIATE_CREATE_DISTRIBUTED_TENSOR(int8_t)
 INSTANTIATE_CREATE_DISTRIBUTED_TENSOR(uint8_t)
 INSTANTIATE_CREATE_DISTRIBUTED_TENSOR(uint16_t)
 INSTANTIATE_CREATE_DISTRIBUTED_TENSOR(uint32_t)
@@ -747,6 +895,7 @@ template std::pair<std::vector<uint32_t>, Shape> MeshToTensor::compose<uint32_t>
 template std::pair<std::vector<float>, Shape> MeshToTensor::compose<float>(const Tensor& tensor) const;
 template std::pair<std::vector<bfloat16>, Shape> MeshToTensor::compose<bfloat16>(const Tensor& tensor) const;
 template std::pair<std::vector<int32_t>, Shape> MeshToTensor::compose<int32_t>(const Tensor& tensor) const;
+template std::pair<std::vector<int8_t>, Shape> MeshToTensor::compose<int8_t>(const Tensor& tensor) const;
 template std::pair<std::vector<uint8_t>, Shape> MeshToTensor::compose<uint8_t>(const Tensor& tensor) const;
 template std::pair<std::vector<uint16_t>, Shape> MeshToTensor::compose<uint16_t>(const Tensor& tensor) const;
 template std::pair<std::vector<float8_e4m3>, Shape> MeshToTensor::compose<float8_e4m3>(const Tensor& tensor) const;

@@ -69,44 +69,94 @@ def make_hidden(seq_len, hidden_size, seed=42, input_path=None):
     return torch.randn(1, seq_len, hidden_size, dtype=torch.bfloat16)
 
 
-def run_cpu_reference(config, weights, hidden_states, seq_len, cache_dir, cache_tag):
-    """Single-shot sparse-MLA CPU truth (indexer active). Disk-cached (output + KVPE) under `cache_dir`.
+def _semantics_tag(config) -> str:
+    """Reference semantics a config selects beyond the weights tag, so a cached truth is never reused across them.
 
-    Returns (ref_output [1, seq, dim], ref_kvpe [1, 1, seq, kv_lora_rank + rope]).
+    Empty for the DS-V3.2 / GLM defaults, which keeps their existing cache entries valid.
     """
-    cache_path = Path(cache_dir) / f"{cache_tag}_seq{seq_len}.pt"
+    eps = getattr(config, "index_k_norm_eps", None)
+    return "" if eps is None else f"_knormeps{eps:g}"
+
+
+def run_cpu_reference(config, weights, hidden_states, seq_len, cache_dir, cache_tag):
+    """Single-shot sparse-MLA CPU truth (indexer active). Disk-cached (output + KVPE + index) under `cache_dir`.
+
+    Returns (ref_output [1, seq, dim], ref_kvpe [1, 1, seq, kv_lora_rank + rope],
+    ref_index [1, seq, index_head_dim]).
+    """
+    cache_path = Path(cache_dir) / f"{cache_tag}{_semantics_tag(config)}_seq{seq_len}.pt"
     if cache_path.exists():
         logger.info(f"Loading cached CPU reference from {cache_path}")
         cached = torch.load(cache_path, weights_only=True)
-        return cached["ref_output"], cached["ref_kvpe"]
+        if "ref_index" in cached:  # pre-index caches lack it — fall through and recompute
+            return cached["ref_output"], cached["ref_kvpe"], cached["ref_index"]
+        logger.info(f"Cached reference at {cache_path} predates the index cache; recomputing")
 
     ref = SparseMLAReference(config, weights, seq_len=seq_len)
     ref_output = ref.forward(hidden_states)
     ref_kvpe = ref.kvpe_cache  # device layout [1, 1, seq, kv_lora_rank + rope]
+    ref_index = ref.index_cache  # [1, seq, index_head_dim]
 
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
-    torch.save({"ref_output": ref_output, "ref_kvpe": ref_kvpe}, cache_path)
+    torch.save({"ref_output": ref_output, "ref_kvpe": ref_kvpe, "ref_index": ref_index}, cache_path)
     logger.info(f"Saved CPU reference to {cache_path}")
-    return ref_output, ref_kvpe
+    return ref_output, ref_kvpe, ref_index
+
+
+def run_cpu_reference_ragged(config, weights, hidden_states, seq_len, bounds, cache_dir, cache_tag):
+    """Chunk-loop sparse-MLA CPU truth for a RAGGED chunk schedule. Disk-cached.
+
+    ``bounds`` is a list of (actual_start, actual_end) covering the POPULATED prefix [0, bounds[-1][1]),
+    which is shorter than ``seq_len`` when the schedule is ragged. A chunk may carry
+    FEWER real tokens than the device's fixed chunk width. Each call passes only that chunk's real rows,
+    so the reference never sees the device's pad tail -- which is the point: the device output is sliced
+    to the same real rows before comparing, and anything the pad rows did must not have changed them.
+
+    Returns (ref_output [1, seq, dim], ref_kvpe [1, seq, kv_lora_rank + rope],
+    ref_index [1, seq, index_head_dim]).
+    """
+    shape_key = "-".join(f"{a}:{b}" for a, b in bounds[:2]) + f"-x{len(bounds)}"
+    cache_path = Path(cache_dir) / f"ragged_{cache_tag}{_semantics_tag(config)}_seq{seq_len}_{shape_key}.pt"
+    if cache_path.exists():
+        logger.info(f"Loading cached ragged CPU reference from {cache_path}")
+        cached = torch.load(cache_path, weights_only=True)
+        if "ref_index" in cached:
+            return cached["ref_output"], cached["ref_kvpe"], cached["ref_index"]
+        logger.info(f"Cached ragged reference at {cache_path} predates the index cache; recomputing")
+
+    ref = SparseMLAReference(config, weights, seq_len=seq_len)
+    outs = [ref.forward(hidden_states[:, a:b], actual_start=a) for a, b in bounds]
+    ref_output = torch.cat(outs, dim=1)
+    ref_kvpe = ref.kvpe_cache.squeeze(1)
+    ref_index = ref.index_cache
+
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    torch.save({"ref_output": ref_output, "ref_kvpe": ref_kvpe, "ref_index": ref_index}, cache_path)
+    logger.info(f"Saved ragged CPU reference to {cache_path}")
+    return ref_output, ref_kvpe, ref_index
 
 
 def run_cpu_reference_chunked(config, weights, hidden_states, seq_len, chunk, cache_dir, cache_tag):
     """Chunk-loop sparse-MLA CPU truth (decode branch via actual_start). Disk-cached.
 
-    Returns (ref_output [1, seq, dim], ref_kvpe [1, seq, kv_lora_rank + rope]).
+    Returns (ref_output [1, seq, dim], ref_kvpe [1, seq, kv_lora_rank + rope],
+    ref_index [1, seq, index_head_dim]).
     """
-    cache_path = Path(cache_dir) / f"chunked_{cache_tag}_seq{seq_len}_c{chunk}.pt"
+    cache_path = Path(cache_dir) / f"chunked_{cache_tag}{_semantics_tag(config)}_seq{seq_len}_c{chunk}.pt"
     if cache_path.exists():
         logger.info(f"Loading cached chunked CPU reference from {cache_path}")
         cached = torch.load(cache_path, weights_only=True)
-        return cached["ref_output"], cached["ref_kvpe"]
+        if "ref_index" in cached:  # pre-index caches lack it — fall through and recompute
+            return cached["ref_output"], cached["ref_kvpe"], cached["ref_index"]
+        logger.info(f"Cached chunked reference at {cache_path} predates the index cache; recomputing")
 
     ref = SparseMLAReference(config, weights, seq_len=seq_len)
     outs = [ref.forward(hidden_states[:, s : s + chunk], actual_start=s) for s in range(0, seq_len, chunk)]
     ref_output = torch.cat(outs, dim=1)
     ref_kvpe = ref.kvpe_cache.squeeze(1)  # [1, seq, kv_lora_rank + rope] (chunked KVPE comparison layout)
+    ref_index = ref.index_cache  # [1, seq, index_head_dim]
 
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
-    torch.save({"ref_output": ref_output, "ref_kvpe": ref_kvpe}, cache_path)
+    torch.save({"ref_output": ref_output, "ref_kvpe": ref_kvpe, "ref_index": ref_index}, cache_path)
     logger.info(f"Saved chunked CPU reference to {cache_path}")
-    return ref_output, ref_kvpe
+    return ref_output, ref_kvpe, ref_index

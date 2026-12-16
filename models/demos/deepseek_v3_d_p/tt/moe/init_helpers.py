@@ -20,15 +20,191 @@ from tqdm import tqdm
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
 # Fabric packet payload limits (conservative round values below hardware maximums).
 MAX_PAYLOAD_SIZE_BH = 14 * 1024  # Blackhole hardware max ~15232 B
 MAX_PAYLOAD_SIZE_WH = 7 * 1024  # Wormhole hardware max ~7616 B
+CMB_FABRIC2D_ROUTING_INFO_BYTES = 64
 
 
 def get_max_payload_size() -> int:
     """Return the arch-appropriate fabric payload size. Deferred to avoid probing hardware at import time."""
-    return MAX_PAYLOAD_SIZE_BH if is_blackhole() else MAX_PAYLOAD_SIZE_WH
+    return (MAX_PAYLOAD_SIZE_BH if is_blackhole() else MAX_PAYLOAD_SIZE_WH) + CMB_FABRIC2D_ROUTING_INFO_BYTES
+
+
+def combine_overlap_payload_size(routed_emb_dim: int) -> int:
+    """The fabric payload the routed expert / combine_fabric2d overlap needs: combine_fabric2d sends a bfloat16
+    token that does not fit one packet as two halves, the routing tail riding on the second."""
+    return routed_emb_dim + CMB_FABRIC2D_ROUTING_INFO_BYTES
+
+
+def dispatch_fabric2d_packet_bytes(routed_emb_dim: int) -> int:
+    """The fabric payload dispatch_fabric2d needs to send a whole bfloat16 token, padded to the 64 B DRAM
+    alignment, with its routing tail in one packet."""
+    token_page_bytes = -(-routed_emb_dim * 2 // 64) * 64
+    return token_page_bytes + CMB_FABRIC2D_ROUTING_INFO_BYTES
+
+
+def dispatch_fabric2d_min_payload_bytes(routed_emb_dim: int) -> int:
+    """The smallest fabric payload dispatch_fabric2d runs with. Below dispatch_fabric2d_packet_bytes it sends each
+    token as two packets, split at the 64 B-aligned half (first_packet_bytes in the kernel interface), the routing
+    tail riding on the second."""
+    token_page_bytes = -(-routed_emb_dim * 2 // 64) * 64
+    first_packet = (token_page_bytes // 2) & ~63
+    return max(first_packet, token_page_bytes - first_packet + CMB_FABRIC2D_ROUTING_INFO_BYTES)
+
+
+def routed_expert_combine_overlap_enabled(model_cfg) -> bool:
+    """Whether the model opts into TtMoe's routed expert / combine_fabric2d overlap. Off unless the config names
+    ROUTED_EXPERT_COMBINE_OVERLAP = True (Kimi K2.7, GLM 5.3 and Mistral Small 4 today)."""
+    return getattr(model_cfg, "ROUTED_EXPERT_COMBINE_OVERLAP", False)
+
+
+def routed_expert_combine_overlap_arg(model_cfg):
+    """TtMoe's overlap_routed_expert_with_combine for ``model_cfg``: None (on wherever it fits) for a model that
+    opts in, False (the separate ops) for every other. Every TtMoe builder passes this, tests included, so a model
+    is measured the way it runs."""
+    return None if routed_expert_combine_overlap_enabled(model_cfg) else False
+
+
+def moe_fabric2d_transport_enabled(model_cfg) -> bool:
+    """Whether the model opts into TtMoe's fabric2d transport (dispatch_fabric2d / combine_fabric2d). Off unless the
+    config names MOE_FABRIC2D_TRANSPORT = True (Kimi K2.7 and GLM 5.3 today)."""
+    return getattr(model_cfg, "MOE_FABRIC2D_TRANSPORT", False)
+
+
+def moe_fabric2d_split_tokens(model_cfg) -> bool:
+    """Whether a model on the fabric2d transport opens its mesh with only the payload a split token needs, so
+    dispatch_fabric2d sends each token as two half-size packets. Off unless the config names
+    MOE_FABRIC2D_SPLIT_TOKENS = True; no config does today.
+
+    Meant as a mitigation for the Blackhole fabric router hangs in #64573 (hangs #1 and #3), where routers writing
+    a whole ~12 KB GLM 5.3 token into DRAM on NOC1 wedged the DRAM endpoint. Splitting costs dispatch_fabric2d
+    ~2.5% at the GLM width and the GLM 5.3 prefill ~0-0.5% end to end."""
+    return getattr(model_cfg, "MOE_FABRIC2D_SPLIT_TOKENS", False)
+
+
+def moe_transport_arg(model_cfg):
+    """TtMoe's moe_transport for ``model_cfg``: None (fabric2d wherever it fits) for a model that opts in, "direct"
+    for every other."""
+    return None if moe_fabric2d_transport_enabled(model_cfg) else "direct"
+
+
+def moe_fabric_payload_size(model_cfg) -> int:
+    """The fabric payload to open a mesh with for a model whose MoE is TtMoe.
+
+    On Blackhole a model that opts into the overlap (routed_expert_combine_overlap_enabled) overlaps the routed
+    expert with combine_fabric2d, so the mesh needs room for half a bf16 token plus combine's routing tail, and one
+    that opts into the fabric2d transport (moe_fabric2d_transport_enabled) needs room for a whole routed token,
+    which dispatch_fabric2d then sends in one packet, or for half of one if the model also opts into
+    moe_fabric2d_split_tokens, in which case it sends two. Everywhere else the model's own FABRIC_PAYLOAD_SIZE stands. TtMoe
+    reads the payload back to decide whether to use either, so a mesh opened any other way simply runs without
+    them. No larger than needed: a larger max packet can leave the fabric routers fewer buffer slots, which every
+    fabric op pays for. Deferred to avoid probing hardware at import time.
+    """
+    payload = model_cfg.FABRIC_PAYLOAD_SIZE
+    if not is_blackhole():
+        return payload
+    if routed_expert_combine_overlap_enabled(model_cfg):
+        payload = max(payload, combine_overlap_payload_size(model_cfg.EMB_SIZE))
+    if moe_fabric2d_transport_enabled(model_cfg):
+        routed_emb_dim = getattr(model_cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None) or model_cfg.EMB_SIZE
+        if moe_fabric2d_split_tokens(model_cfg):
+            payload = max(payload, dispatch_fabric2d_min_payload_bytes(routed_emb_dim))
+        else:
+            payload = max(payload, dispatch_fabric2d_packet_bytes(routed_emb_dim))
+    return payload
+
+
+# Values of TtMoe's moe_transport: dispatch and combine (TtDispatchModule, TtCombineModule), or dispatch_fabric2d
+# and combine_fabric2d (TtDispatch2dModule, TtCombine2dModule).
+MOE_TRANSPORTS = ("direct", "fabric2d")
+# Largest top-k dispatch_fabric2d accepts (validated in dispatch_fabric2d_device_operation.cpp).
+# combine_fabric2d has no such limit.
+DISPATCH_FABRIC2D_MAX_TOPK = 16
+
+
+def fabric2d_setup_error(
+    mesh_device, cluster_axis: int, emb_dim: int, op: str, num_experts_per_tok: int | None = None
+) -> str | None:
+    """Why `op` ("dispatch" or "combine", for dispatch_fabric2d or combine_fabric2d) cannot run on this mesh and
+    fabric, or None if it can.
+
+    Both ops send bf16 tokens one hop at a time around a ring on `cluster_axis`, and both check the ring size and
+    the packet size when they launch. dispatch_fabric2d sends a whole token in one packet; combine_fabric2d splits
+    one that does not fit into two halves. Whether the fabric came up with the ring wired needs a device tensor,
+    so axis_wired_into_ring checks that separately. `num_experts_per_tok` is checked for dispatch only.
+    """
+    if op not in ("dispatch", "combine"):
+        raise ValueError(f"op must be 'dispatch' or 'combine', got {op!r}")
+    if op == "dispatch" and num_experts_per_tok is not None and num_experts_per_tok > DISPATCH_FABRIC2D_MAX_TOPK:
+        return (
+            f"dispatch_fabric2d supports top-k up to {DISPATCH_FABRIC2D_MAX_TOPK}, "
+            f"got num_experts_per_tok={num_experts_per_tok}"
+        )
+    extent = mesh_device.shape[cluster_axis]
+    # Even, because the ops split the traffic to the opposite chip across both directions.
+    if extent < 4 or extent % 2 != 0:
+        return (
+            f"fabric2d dispatch/combine need an even ring of at least 4 chips on cluster_axis {cluster_axis}, "
+            f"got {extent}"
+        )
+    fabric_config = ttnn.get_fabric_config(mesh_device)
+    # FABRIC_1D_RING wraps axis 0 too, but the ops build 2D fabric routes, so it does not work.
+    wraps = (
+        fabric_config != ttnn.FabricConfig.FABRIC_1D_RING
+        and per_axis_topology(fabric_config)[cluster_axis] == ttnn.Topology.Ring
+    )
+    if not wraps:
+        return (
+            f"fabric2d dispatch/combine need a 2D fabric that wraps cluster_axis {cluster_axis} into a ring, "
+            f"got {fabric_config}"
+        )
+    if op == "dispatch":
+        packet_bytes = dispatch_fabric2d_min_payload_bytes(emb_dim)
+        what = f"dispatch_fabric2d sends a {emb_dim}-wide bf16 token as two halves at most"
+    else:
+        packet_bytes = combine_overlap_payload_size(emb_dim)
+        what = f"combine_fabric2d sends a {emb_dim}-wide bf16 token as two halves at most"
+    max_payload = ttnn.get_tt_fabric_max_payload_size_bytes()
+    if max_payload < packet_bytes:
+        return (
+            f"{what}, the last with a {CMB_FABRIC2D_ROUTING_INFO_BYTES} B routing tail ({packet_bytes} B), but "
+            f"the fabric max payload is {max_payload} B. Open the mesh with moe_fabric_payload_size for a model "
+            f"that opts in, or raise it with create_fabric_router_config(max_payload_size=...) in device_params."
+        )
+    return None
+
+
+def check_fabric2d_setup(
+    mesh_device, cluster_axis: int, emb_dim: int, op: str, num_experts_per_tok: int | None = None
+) -> None:
+    """Raise ValueError if `op` cannot run on this mesh and fabric; see fabric2d_setup_error."""
+    error = fabric2d_setup_error(mesh_device, cluster_axis, emb_dim, op, num_experts_per_tok)
+    if error is not None:
+        raise ValueError(error)
+
+
+def axis_wired_into_ring(tensor, cluster_axis: int) -> bool:
+    """Whether the fabric wired `cluster_axis` of the mesh `tensor` lives on into a ring.
+
+    The fabric config alone does not say: auto-discovery falls back TORUS_XY -> TORUS_Y -> TORUS_X -> MESH behind a
+    log warning when a wrap link is missing, and get_fabric_config() still reports the request. get_usable_topology
+    keeps Ring exactly when the closing link of every line along the axis is wired, the check dispatch_fabric2d
+    makes when it launches. combine_fabric2d does not check, and runs on such an axis unchecked.
+    """
+    return ttnn.get_usable_topology(tensor, ttnn.Topology.Ring, cluster_axis) == ttnn.Topology.Ring
+
+
+def check_axis_wired_into_ring(tensor, cluster_axis: int) -> None:
+    """Raise ValueError unless axis_wired_into_ring."""
+    if not axis_wired_into_ring(tensor, cluster_axis):
+        raise ValueError(
+            f"fabric2d dispatch/combine need cluster_axis {cluster_axis} wired into a ring, but the fabric "
+            f"{ttnn.get_fabric_config(tensor.device())} came up without a wrap link on that axis; "
+            "check the wrap cabling"
+        )
 
 
 @dataclass
@@ -39,30 +215,43 @@ class MeshConfig:
     dispatch_group_size: int
     num_dispatch_groups: int
 
+    @property
+    def tp_axis(self) -> int:
+        return 1 - self.sp_axis
 
-def extract_mesh_config(mesh_device) -> MeshConfig:
+
+def extract_mesh_config(mesh_device, sp_axis: int = 0) -> MeshConfig:
     """
     Extract dispatch configuration from mesh device shape.
 
-    For 2D meshes (both dimensions > 1):
-      - sp_axis = 0 (sequence parallel along rows)
-      - dispatch_group_size = number of rows
-      - num_dispatch_groups = number of columns (EP ranks)
-
-    For 1D meshes:
-      - dispatch_group_size = total number of devices
-      - num_dispatch_groups = 1
-      - sp_axis = whichever dimension has size > 1
+    The dispatch groups run along `sp_axis` (sequence parallel), one group per index of the other
+    (TP / EP) axis:
+      - dispatch_group_size = mesh extent along sp_axis
+      - num_dispatch_groups = mesh extent along the other axis
     """
-    sp_axis = 0
-    dispatch_group_size = mesh_device.shape[sp_axis]
-    num_dispatch_groups = mesh_device.shape[1]
-
+    assert sp_axis in (0, 1), f"sp_axis must be 0 or 1, got {sp_axis}"
     return MeshConfig(
         sp_axis=sp_axis,
-        dispatch_group_size=dispatch_group_size,
-        num_dispatch_groups=num_dispatch_groups,
+        dispatch_group_size=mesh_device.shape[sp_axis],
+        num_dispatch_groups=mesh_device.shape[1 - sp_axis],
     )
+
+
+def ep_mesh_dims(sp_axis: int = 0) -> tuple[int, int]:
+    """ShardTensor2dMesh / MeshComposerConfig dims for a tensor laid out (group, chip, ...).
+
+    The chip-within-group dim goes on the SP mesh axis and the group dim on the other axis:
+    (1, 0) for sp_axis=0, (0, 1) for sp_axis=1.
+    """
+    assert sp_axis in (0, 1), f"sp_axis must be 0 or 1, got {sp_axis}"
+    return (1, 0) if sp_axis == 0 else (0, 1)
+
+
+def mesh_shard_dims(dim: int, axis: int) -> tuple:
+    """ShardTensor2dMesh dims that shard tensor dim ``dim`` over mesh axis ``axis`` and replicate over
+    the other axis: (None, dim) for axis=1, (dim, None) for axis=0."""
+    assert axis in (0, 1), f"axis must be 0 or 1, got {axis}"
+    return (None, dim) if axis == 1 else (dim, None)
 
 
 class ExpertMapping:
@@ -96,12 +285,12 @@ class ExpertMapping:
         Get global expert index for a given (group, chip, local_expert) position.
 
         Args:
-            group: Dispatch group index (corresponds to mesh column)
-            chip: Chip index within dispatch group (corresponds to mesh row)
+            group: Dispatch group index (the mesh coordinate off the SP axis)
+            chip: Chip index within dispatch group (the mesh coordinate along the SP axis)
             local_expert: Local expert index on the chip
             experts_per_chip: Number of experts per chip
-            dispatch_group_size: Number of chips per dispatch group (mesh rows)
-            num_dispatch_groups: Number of dispatch groups (mesh columns)
+            dispatch_group_size: Number of chips per dispatch group (mesh extent along the SP axis)
+            num_dispatch_groups: Number of dispatch groups (mesh extent off the SP axis)
             is_col_major: If True, column-major (group-first): experts 0-N in group 0
                          If False, row-major (chip-first): experts interleaved across groups
 
@@ -141,6 +330,29 @@ class ExpertMapping:
         return logical_chip_id * num_dispatch_groups + dispatch_group_idx
 
     @staticmethod
+    def metadata_source_for_sp_axis(
+        metadata: torch.Tensor,
+        num_dispatch_groups: int,
+        dispatch_group_size: int,
+        sp_axis: int,
+    ) -> torch.Tensor:
+        """
+        Re-encode the source field (metadata[..., 0]) of reference dispatch metadata as the device does.
+
+        The reference writes `compute_linearized_mesh_coord`, which is the device's row-major mesh index
+        only when SP runs along mesh rows. The dispatch op writes, and the combine op reads, the row-major
+        index, so at sp_axis=1 (chip on the column, group on the row) it is group * dispatch_group_size +
+        chip. Unfilled slots (negative) are left as they are. Returns `metadata` itself at sp_axis=0.
+        """
+        if sp_axis == 0:
+            return metadata
+        src = metadata[..., 0]
+        chip, group = src // num_dispatch_groups, src % num_dispatch_groups
+        out = metadata.clone()
+        out[..., 0] = torch.where(src >= 0, group * dispatch_group_size + chip, src)
+        return out
+
+    @staticmethod
     def gather_weights_for_mesh_distribution(
         torch_weights: list[dict],
         local_expert_idx: int,
@@ -148,6 +360,7 @@ class ExpertMapping:
         mesh_cols: int,
         experts_per_chip: int,
         is_col_major: bool = True,
+        sp_axis: int = 0,
     ) -> tuple[list, list, list]:
         """
         Gather gate/up/down weights for a local expert, ordered for mesh distribution.
@@ -160,28 +373,33 @@ class ExpertMapping:
         Args:
             torch_weights: List of weight dicts indexed by global expert ID
             local_expert_idx: Local expert index on each chip (0 to experts_per_chip-1)
-            mesh_rows: Number of mesh rows (= dispatch_group_size = chips per group)
-            mesh_cols: Number of mesh cols (= num_dispatch_groups)
+            mesh_rows: Number of mesh rows
+            mesh_cols: Number of mesh cols
             experts_per_chip: Number of experts per chip
             is_col_major: Expert ordering (True=column-major, False=row-major)
+            sp_axis: Mesh axis the dispatch groups run along. At 0 the chip within a group is the
+                mesh row and the group is the column; at 1 they swap.
 
         Returns:
             (gate_weights, up_weights, down_weights) - each a list of tensors in mesh order
         """
+        assert sp_axis in (0, 1), f"sp_axis must be 0 or 1, got {sp_axis}"
         gate_weights = []
         up_weights = []
         down_weights = []
 
+        dispatch_group_size, num_dispatch_groups = (mesh_rows, mesh_cols) if sp_axis == 0 else (mesh_cols, mesh_rows)
         # Row-major iteration matches mesh mapper dims=(0, 1)
         for row in range(mesh_rows):
             for col in range(mesh_cols):
+                group, chip = (col, row) if sp_axis == 0 else (row, col)
                 global_idx = ExpertMapping.get_global_expert_idx(
-                    group=col,
-                    chip=row,
+                    group=group,
+                    chip=chip,
                     local_expert=local_expert_idx,
                     experts_per_chip=experts_per_chip,
-                    dispatch_group_size=mesh_rows,
-                    num_dispatch_groups=mesh_cols,
+                    dispatch_group_size=dispatch_group_size,
+                    num_dispatch_groups=num_dispatch_groups,
                     is_col_major=is_col_major,
                 )
                 gate_weights.append(torch_weights[global_idx]["gate_proj"])
@@ -336,7 +554,8 @@ def get_gate_outputs(
     to a group are zeroed out.
 
     Args:
-        indices: Expert indices tensor (dispatch_group_size, seq_len_per_chip, num_experts_per_tok)
+        indices: Expert indices tensor (dispatch_group_size, seq_len_per_chip, num_experts_per_tok).
+            An entry equal to num_routed_experts marks a padded token and is not counted.
         dispatch_group_size: Number of chips in each dispatch group
         num_routed_experts: Total number of routed experts across all chips
         experts_per_chip: Number of experts per chip
@@ -379,7 +598,9 @@ def get_gate_outputs(
         for token in range(seq_len_per_chip):
             for topk_idx in range(num_experts_per_tok):
                 routed_expert = indices[chip, token, topk_idx]
-                expert_counter_dense[chip, routed_expert] += 1
+                # num_routed_experts marks a padded token, which goes to no expert.
+                if routed_expert != num_routed_experts:
+                    expert_counter_dense[chip, routed_expert] += 1
 
     # Create group masks from dispatch table: (num_dispatch_groups, 1, num_routed_experts)
     group_masks = (expert_dispatch_table >= 0).unsqueeze(1).to(torch.int32)
@@ -439,6 +660,8 @@ def compute_constants(
     dispatch_group_size,
     dispatch_buffer_capacity_factor,
     experts_per_chip_override: int | None = None,
+    emb_dim: int | None = None,
+    fp8_scaled_input: bool = False,
 ):
     """
     Compute derived constants for MoE configuration.
@@ -452,12 +675,17 @@ def compute_constants(
         dispatch_buffer_capacity_factor: Multiplier for the flat dispatch
             buffer; callers must pick the smallest integer such that
             dgs*seq*factor is not smaller than the theoretical worst-case
-            required buffer size.
+            raw token count. The returned buffer also reserves the tile
+            padding required by each local expert region.
         experts_per_chip_override: If not None, bypass the
             num_routed_experts // num_devices derivation and use this value.
             Required when simulating one Galaxy column on a single-column LB
             mesh: the table indexes 256 global expert IDs but only 8 of them
             physically live on each chip (not 256/8=32).
+        emb_dim: Embedding (hidden) dimension. Only required when fp8_scaled_input
+            is True, to size the per-token fp32 scale tail in the metadata.
+        fp8_scaled_input: If True, each token appends its emb_dim/128 fp32 scales
+            (bit-cast int32) after the 3 routing fields, growing metadata_len.
 
     Returns:
         experts_per_chip: Number of experts per chip
@@ -468,6 +696,7 @@ def compute_constants(
     assert (
         seq_len_per_chip % ttnn.TILE_SIZE == 0
     ), f"seq_len_per_chip ({seq_len_per_chip}) must be a multiple of TILE_SIZE ({ttnn.TILE_SIZE})"
+    assert dispatch_buffer_capacity_factor > 0, "dispatch_buffer_capacity_factor must be positive"
 
     if experts_per_chip_override is not None:
         assert (
@@ -476,12 +705,25 @@ def compute_constants(
         experts_per_chip = experts_per_chip_override
     else:
         experts_per_chip = num_routed_experts // num_devices
-    metadata_len = 5  # chip, token, topk_idx, routed_expert, weight
+    metadata_len = 3  # chip, token, topk_idx
+    if fp8_scaled_input:
+        # Each token appends its emb_dim/128 fp32 scales (bit-cast int32) after the 3 routing fields.
+        assert emb_dim is not None, "emb_dim is required when fp8_scaled_input is True"
+        metadata_len += emb_dim // 128
 
     # TODO: For now, we are ignoring the num_experts_per_tok, but it will be needed once
     # we support replicated experts (See Issue #41293)
     max_dispatched_tokens_per_expert = dispatch_group_size * seq_len_per_chip
-    max_dispatch_buffer_token_size = max_dispatched_tokens_per_expert * dispatch_buffer_capacity_factor
+    raw_dispatch_buffer_token_capacity = max_dispatched_tokens_per_expert * dispatch_buffer_capacity_factor
+
+    # `offset_cumsum` lays out each nonempty local expert in a TILE_SIZE-aligned
+    # region. With a raw capacity of B tokens spread across E local experts,
+    # the alignment overhead is at most (min(B, E) - 1) complete tiles: reserve
+    # it here so dispatch, the routed FFN, and combine share a safe buffer size.
+    max_active_local_experts = min(raw_dispatch_buffer_token_capacity, experts_per_chip)
+    max_dispatch_buffer_token_size = raw_dispatch_buffer_token_capacity + ttnn.TILE_SIZE * (
+        max_active_local_experts - 1
+    )
 
     return experts_per_chip, metadata_len, max_dispatch_buffer_token_size, max_dispatched_tokens_per_expert
 
@@ -637,6 +879,7 @@ def load_captured_routing(
     num_experts_per_tok: int,
     layer: int,
     col: int,
+    model: str,
     captured_indices_path: str = None,
 ):
     """Load real captured Galaxy gate indices, remapped to run one Galaxy column on LB 8x1.
@@ -644,59 +887,70 @@ def load_captured_routing(
     What the capture contains
     -------------------------
     `expert_routing.safetensors[expert_ids_layer_<L>]` holds one tensor per MoE layer
-    of shape `(total_tokens=25600, top_k=8)` int32, with values in `[0, num_routed_experts=256)`.
+    of shape `(total_tokens=<chunk>, top_k=num_experts_per_tok)` int32, with values in `[0, num_routed_experts)`.
     Those are **Galaxy-global expert IDs**. We `view` it into the worker's expected
-    `(dispatch_group_size=8, seq_len_per_chip=3200, top_k=8)` layout.
+    `(dispatch_group_size=8, seq_len_per_chip=640, top_k=num_experts_per_tok)` layout.
 
-    Galaxy 8x4 owns 256 experts split across 4 dispatch columns × 8 chips:
+    Galaxy 8x4 owns num_routed_experts experts split across 4 dispatch columns × 8 chips:
 
-        col 0:  expert IDs [  0,  64), 8 experts per chip (chips 0..7 = ids 0..7, 8..15, ...)
-        col 1:  expert IDs [ 64, 128)
-        col 2:  expert IDs [128, 192)
-        col 3:  expert IDs [192, 256)
+        offset = num_routed_experts / 4
+        col 0:  expert IDs [  0,  offset), num_routed_experts/32 experts per chip (chip 0 = ids [0, num_routed_experts/32), chip 1 = [num_routed_experts/32, 2*num_routed_experts/32), ...)
+        col 1:  expert IDs [ offset, 2*offset)
+        col 2:  expert IDs [2*offset, 3*offset)
+        col 3:  expert IDs [3*offset, 4*offset)
 
-    LB 8x1 has only one column, 8 chips, 8 experts/chip = 64 physical experts.
+    LB 8x1 has only one column, 8 chips, num_routed_experts/32 experts/chip = num_routed_experts/4 physical experts.
     The LB combine kernel hard-codes `first_expert_id=0`, so every expert ID it
-    sees in metadata must fit in `[0, num_routed_experts_per_col=64)` or be a
-    skip-sentinel — anything in `[64, 256)` would index past the per-chip
+    sees in metadata must fit in `[0, num_routed_experts_per_col)` or be a
+    skip-sentinel — anything in `[num_routed_experts_per_col, num_routed_experts)` would index past the per-chip
     `expert_token_counts` array and silently corrupt outputs.
 
     The remap
     ---------
     For a chosen Galaxy column `k`, we transform every captured value `v`:
 
-        in-col routes (v in [k*64, (k+1)*64))   →  v - k*64      (shifts into [0, 64))
-        out-of-col routes (everything else)     →  255           (sentinel)
+        in-col routes (v in [k*num_routed_experts_per_col, (k+1)*num_routed_experts_per_col))   →  v - k*num_routed_experts_per_col      (shifts into [0, num_routed_experts_per_col))
+        out-of-col routes (everything else)     →  num_routed_experts - 1           (sentinel)
 
-    We then build the dispatch table.  `ExpertMapping.create_dispatch_table(256, 8, 4)`
-    returns the full Galaxy 4-row table of shape `(4, 256)`; we slice `[0:1]` to get a
-    `(1, 256)` tensor — one row, to match LB's single-col mesh.  The slice's contents:
+    We then build the dispatch table.  `ExpertMapping.create_dispatch_table(num_routed_experts, 8, 4)`
+    returns the full Galaxy 4-row table of shape `(4, num_routed_experts)`; we slice `[0:1]` to get a
+    `(1, num_routed_experts)` tensor — one row, to match LB's single-col mesh.  The slice's contents:
 
-        table[0,  0..63]   = [0,0,0,0,0,0,0,0, 1,1,...,1, ..., 7,7,7,7,7,7,7,7]   (chip ids, 8 per chip)
-        table[0, 64..255]  = -1                                                    (kernel reads -1 → skip)
-        table[0, 255]      = -1                                                    (== sentinel target)
+        table[0,  0..num_routed_experts_per_col-1]   = [0,0,0,0,0,0,0,0, 1,1,...,1, ..., 7,7,7,7,7,7,7,7]   (chip ids 0..7, experts_per_chip = num_routed_experts/32 per chip)
+        table[0, num_routed_experts_per_col..num_routed_experts-1]  = -1                                                    (kernel reads -1 → skip)
+        table[0, num_routed_experts-1]      = -1                                                    (== sentinel target)
 
-    The chip-assignment function `chip_id = local_id // 8` is identical across every
+    The chip-assignment function `chip_id = local_id // experts_per_chip` is identical across every
     Galaxy column's row, so using row 0 against remapped (in-col-shifted) indices
     routes each expert to the same chip Galaxy would have:
 
         Galaxy expert 135 (col 2 local 7)  →  Galaxy table[2, 135] = chip 0
         After remap:        value becomes 7  →  LB table[0,   7]   = chip 0   (match)
 
-    Out-of-col routes (sentinel 255) hit `table[0, 255] = -1` and the kernel skips
+    Out-of-col routes (sentinel num_routed_experts-1) hit `table[0, num_routed_experts-1] = -1` and the kernel skips
     them — preserving Galaxy col k's true per-col routing share 1:1 with no spurious
-    work on the other 192 globals.
+    work on the other X globals.
 
-    Worked example: longbook L27 token 0, captured-col=2
-    ----------------------------------------------------
-    The 8 picks for chip 0 token 0 in longbook_qa_eng_25600 L27 are::
+    Worked example: captured column k = 2
+    -------------------------------------
+    Symbols: E = experts_per_col = num_routed_experts // 4; G = dispatch_group_size = 8
+    (chips per column); experts_per_chip = E // G (8 for dsv3, 12 for kimi26);
+    sentinel = num_routed_experts - 1. Column k owns global IDs [k*E, (k+1)*E); the remap
+    shifts an in-col pick v to v - k*E and sends everything else to the sentinel. Its chip
+    is then (v - k*E) // experts_per_chip.
+
+    dsv3 (num_routed_experts=256 → E=64, sentinel=255), one token's 8 picks::
 
         raw   :  [138, 147,  79,  30, 150, 120,  72, 154]
         in-col:  [ ✓,   ✓,   ✗,   ✗,   ✓,   ✗,   ✗,   ✓ ]    (col 2 range = [128, 192))
-        remap :  [ 10,  19, 255, 255,  22, 255, 255,  26]
+        remap :  [ 10,  19, 255, 255,  22, 255, 255,  26]    (out-of-col → sentinel 255)
         route :  [ch1, ch2, skip, skip, ch2, skip, skip, ch3]   (chip_id = remap_value // 8)
 
-    Verification — Galaxy would have routed the same picks via its col-2 row::
+    kimi26 (num_routed_experts=384 → E=96, experts_per_chip=12, sentinel=383) is the same
+    mechanic with a wider column: col 2 range = [192, 288); in-col pick 200 → 200-192 = 8
+    → 8 // 12 = chip 0; out-of-col pick 138 → sentinel 383 → skip.
+
+    Verification — Galaxy would have routed the dsv3 picks the same way via its own col-2 row::
 
         table[2, 138] = (138 - 128)//8 = chip 1   (same as our remapped 10 // 8)
         table[2, 147] = (147 - 128)//8 = chip 2   (same as our remapped 19 // 8)
@@ -707,16 +961,18 @@ def load_captured_routing(
     ---------------------------------------------
         layer:                  int, MoE layer index (e.g. 27)
         col:                    int, Galaxy column [0, 4) to simulate
-        captured_indices_path:  optional path override for the safetensors;
-                                defaults to LONGBOOK_QA_ENG_25600/expert_routing.safetensors
+        model:                  str, model name ("dsv3", "kimi26", "glm53"); selects the per-model
+                                capture file when captured_indices_path is unset
+        captured_indices_path:  path to the capture safetensors; if falsy, falls back to
+                                CODE_DEBUG_5K_CHUNKED / "expert_routing_MODELNAME.safetensors"
 
     Returns
     -------
     (indices, expert_dispatch_table) where:
         indices                 (dispatch_group_size, seq_len_per_chip, num_experts_per_tok)
-                                int32, values in [0, 64) ∪ {255}.
-        expert_dispatch_table   (1, 256) int32 — col 0's row of the Galaxy 4-col table,
-                                with chip IDs [0, 8) for [0, 64) and -1 elsewhere.
+                                int32, values in [0, experts_per_col) ∪ {num_routed_experts-1}.
+        expert_dispatch_table   (1, num_routed_experts) int32 — col 0's row of the Galaxy 4-col
+                                table, with chip IDs [0, 8) for [0, experts_per_col) and -1 elsewhere.
     """
     from pathlib import Path
 
@@ -724,23 +980,31 @@ def load_captured_routing(
 
     if not 0 <= col < GALAXY_NUM_DISPATCH_GROUPS:
         raise ValueError(f"col must be in [0, {GALAXY_NUM_DISPATCH_GROUPS}), got {col}")
-    if num_routed_experts != 256:
-        raise ValueError(
-            f"Captured indices require num_routed_experts=256, got {num_routed_experts}. "
-            "Use a parametrize entry with the matching kernel config (perf_real_indices)."
-        )
 
     if captured_indices_path:
         path = Path(captured_indices_path)
+        # Capture file must be named expert_routing_<model>.safetensors; model comes from the
+        # test_dispatch_combine_perf parametrization.
+        expected = f"expert_routing_{model}.safetensors"
+        if path.name != expected:
+            raise ValueError(
+                f"TT_DS_USE_CAPTURED_INDICES={path} does not match model={model!r} "
+                f"(expected a file named {expected!r}). Point at the matching capture, "
+                f"or unset the env var to use the per-model default."
+            )
     else:
-        # Lazy import: transformer_helpers itself imports from this module in places.
-        from models.demos.deepseek_v3_d_p.utils.transformer_helpers import LONGBOOK_QA_ENG_25600
+        # Lazy import: transformer_helpers imports from this module in places.
+        from models.demos.deepseek_v3_d_p.utils.transformer_helpers import CODE_DEBUG_5K_CHUNKED
 
-        path = LONGBOOK_QA_ENG_25600 / "expert_routing.safetensors"
+        # "kimi26" not "kimi27": https://github.com/tenstorrent/tt-metal/issues/54972
+        if model not in {"dsv3", "kimi26", "glm53"}:
+            raise ValueError(f"Unknown model {model!r}; expected one of dsv3, kimi26, glm53")
+
+        # Keep naming in this convention in order for other models to be consistent.
+        path = CODE_DEBUG_5K_CHUNKED / f"expert_routing_{model}.safetensors"
     if not path.exists():
         raise FileNotFoundError(
-            f"Captured indices file not found at {path}. "
-            "Pass captured_indices_path to override, or configure DEEPSEEK_V3_TRACE_DIR."
+            f"Captured indices file not found at {path} (set TT_DS_USE_CAPTURED_INDICES to override)"
         )
 
     from safetensors import safe_open
@@ -765,13 +1029,15 @@ def load_captured_routing(
     if max_idx >= num_routed_experts:
         raise ValueError(f"Captured indices contain expert ID {max_idx} >= num_routed_experts={num_routed_experts}")
 
-    # Remap captured Galaxy-global expert IDs [0, 256) → LB-local [0, 64) ∪ {sentinel}.
-    # LB's combine kernel uses first_expert_id=0 on a single-col mesh, so metadata expert
-    # IDs must fit in [0, num_routed_experts_per_col=64). In-col routings get shifted to
-    # [0, 64); out-of-col routings get sentinel 255 which maps to -1 in col 0's dispatch
-    # table → kernel skips (preserving the per-col routing share 1:1 with Galaxy col k).
-    SENTINEL = 255
+    # Remap captured Galaxy-global expert IDs [0, num_routed_experts) → LB-local
+    # [0, experts_per_col) ∪ {sentinel}. LB's combine kernel uses first_expert_id=0 on a
+    # single-col mesh, so metadata expert IDs must fit in [0, num_routed_experts_per_col).
+    # In-col routings get shifted to [0, experts_per_col); out-of-col routings get the
+    # sentinel num_routed_experts-1 — the last dispatch-table column, which is always -1 in
+    # col 0's table (it is above experts_per_col) → kernel skips, preserving the per-col
+    # routing share 1:1 with Galaxy col k. It is model-dependent.
     experts_per_col = num_routed_experts // GALAXY_NUM_DISPATCH_GROUPS
+    SENTINEL = num_routed_experts - 1
     in_col_mask = (indices >= col * experts_per_col) & (indices < (col + 1) * experts_per_col)
     in_col_share = in_col_mask.float().mean().item() * 100.0
     indices = torch.where(
@@ -780,8 +1046,8 @@ def load_captured_routing(
         torch.tensor(SENTINEL, dtype=indices.dtype),
     ).contiguous()
 
-    # Always use col 0's row of the (4, 256) Galaxy dispatch table — chip IDs [0, 8) for
-    # experts [0, 64), and -1 for [64, 256). Combined with the remap above, this routes
+    # Always use col 0's row of the (4, num_routed_experts) Galaxy dispatch table — chip IDs [0, 8) for
+    # experts [0, num_routed_experts_per_col), and -1 for [num_routed_experts_per_col, num_routed_experts). Combined with the remap above, this routes
     # in-col indices correctly and skips out-of-col (sentinel) ones.
     galaxy_table = ExpertMapping.create_dispatch_table(
         num_routed_experts=num_routed_experts,
@@ -818,7 +1084,8 @@ def get_dispatch_input_mesh_mapper(mesh_device, sp_axis: int):
     """
     Create mesh mapper for dispatch input tensors (x, weights, indices).
 
-    These tensors are sharded across the SP axis and replicated across EP ranks.
+    These tensors are sharded across the SP axis and replicated across EP ranks: tensor dim 0
+    (dispatch_group_size) goes on mesh axis `sp_axis`.
 
     Args:
         mesh_device: TTNN mesh device
@@ -827,83 +1094,76 @@ def get_dispatch_input_mesh_mapper(mesh_device, sp_axis: int):
     Returns:
         ShardTensor2dMesh mapper configured for dispatch inputs
     """
-    return ttnn.ShardTensor2dMesh(
-        mesh_device,
-        mesh_shape=mesh_device.shape,
-        dims=(sp_axis, None),
-    )
+    return ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=mesh_shard_dims(0, sp_axis))
 
 
-def get_ep_mesh_mapper(mesh_device):
+def get_ep_mesh_mapper(mesh_device, sp_axis: int = 0):
     """
-    Create mesh mapper for expert-parallel tensors.
+    Create mesh mapper for expert-parallel tensors laid out (num_dispatch_groups, dispatch_group_size, ...).
 
-    Shards tensor dim 1 across mesh rows (dispatch_group_size),
-    tensor dim 0 across mesh cols (num_dispatch_groups).
+    Shards tensor dim 1 (dispatch_group_size) across the SP mesh axis and
+    tensor dim 0 (num_dispatch_groups) across the other axis.
     """
     return ttnn.ShardTensor2dMesh(
         mesh_device,
         mesh_shape=mesh_device.shape,
-        dims=(1, 0),
+        dims=ep_mesh_dims(sp_axis),
     )
 
 
-def get_expert_token_counts_mesh_mapper(mesh_device):
+def get_expert_token_counts_mesh_mapper(mesh_device, sp_axis: int = 0):
     """
     Create mesh mapper for expert_token_counts tensor.
 
     Shape: [num_dispatch_groups, dispatch_group_size, num_routed_experts]
 
-    Shards dimension 1 (dispatch_group_size) across mesh rows and
-    dimension 0 (num_dispatch_groups) across mesh columns.
+    Shards dimension 1 (dispatch_group_size) across the SP mesh axis and
+    dimension 0 (num_dispatch_groups) across the other axis.
     Each device receives [1, 1, num_routed_experts].
     """
-    return ttnn.ShardTensor2dMesh(
-        mesh_device,
-        mesh_shape=mesh_device.shape,
-        dims=(1, 0),  # Shard dim 1 across rows, shard dim 0 across cols
-    )
+    return get_ep_mesh_mapper(mesh_device, sp_axis)
 
 
-def get_tp_mesh_composer(mesh_device):
+def get_tp_mesh_composer(mesh_device, sp_axis: int = 0):
     """
-    Create mesh composer for TP sharded tensors; TP embedding dim over columns
+    Create mesh composer for TP sharded tensors: sequence over the SP axis, embedding dim over the TP axis.
     """
     return ttnn.create_mesh_composer(
         mesh_device,
         ttnn.MeshComposerConfig(
-            dims=[0, -1],
+            dims=[0, -1] if sp_axis == 0 else [-1, 0],
         ),
     )
 
 
-def get_sp_mesh_composer(mesh_device):
+def get_sp_mesh_composer(mesh_device, sp_axis: int = 0, concat_dim: int = 0):
     """
-    Create mesh composer for tensors replicated across TP columns.
+    Create mesh composer for tensors replicated across the TP axis.
 
-    Composes along SP axis (column) only, taking column 0 from each row.
+    Composes along the SP axis only, concatenating the SP shards on tensor dim ``concat_dim`` and taking
+    TP index 0 (the override shape spans the SP axis, so only one TP replica is read back).
     Use for gate outputs that are replicated across TP after all_reduce_async
-    (e.g., logits, topk_indices, topk_weights).
+    (e.g., logits, topk_indices, topk_weights), or with concat_dim=2 for a TP-replicated KV cache.
     """
-    return ttnn.create_mesh_composer(
-        mesh_device,
-        ttnn.MeshComposerConfig(
-            [0, 1],
-            ttnn.MeshShape(mesh_device.shape[0], 1),
-        ),
-    )
+    assert sp_axis in (0, 1), f"sp_axis must be 0 or 1, got {sp_axis}"
+    # The size-1 TP axis concatenates nothing; it only needs a dim distinct from concat_dim.
+    dims = [1 if concat_dim == 0 else 0] * 2
+    dims[sp_axis] = concat_dim
+    override = [1, 1]
+    override[sp_axis] = mesh_device.shape[sp_axis]
+    return ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(dims, ttnn.MeshShape(*override)))
 
 
-def get_ep_mesh_composer(mesh_device):
+def get_ep_mesh_composer(mesh_device, sp_axis: int = 0):
     """
     Create mesh composer for expert-parallel tensors.
 
-    Composes tensor dim 1 from mesh rows (dispatch_group_size),
-    tensor dim 0 from mesh cols (num_dispatch_groups).
+    Composes tensor dim 1 from the SP mesh axis (dispatch_group_size),
+    tensor dim 0 from the other axis (num_dispatch_groups).
     """
     return ttnn.create_mesh_composer(
         mesh_device,
-        ttnn.MeshComposerConfig(dims=[1, 0]),
+        ttnn.MeshComposerConfig(dims=list(ep_mesh_dims(sp_axis))),
     )
 
 
@@ -939,18 +1199,38 @@ def create_gate_weights(
     }
 
 
+# HF key template for the MoE gate, per checkpoint family. ``{layer_idx}`` is substituted.
+#
+# DeepSeek-V3 and Kimi-K2.6/K2.7 nest the router under ``mlp.gate``. Kimi-K3 renames the MoE module
+# to ``block_sparse_moe`` AND lives under a ``language_model.`` prefix (it is a multimodal
+# checkpoint), so it needs its own template rather than a tweak to the default.
+GATE_KEY_PREFIX_DEEPSEEK = "model.layers.{layer_idx}.mlp.gate."
+GATE_KEY_PREFIX_KIMI_K3 = "language_model.model.layers.{layer_idx}.block_sparse_moe.gate."
+
+
 def load_gate_weights_from_hf(
     model_id: str,
     layer_idx: int,
     dtype: torch.dtype = torch.bfloat16,
+    key_prefix_template: str = GATE_KEY_PREFIX_DEEPSEEK,
 ) -> dict:
     """
     Load MoE gate (router) weights from a HuggingFace checkpoint.
 
+    Only the gate is read, through a prefix-filtered ``safe_open``, so this is cheap even against a
+    multi-terabyte checkpoint (Kimi-K3's gate is ~12.8 MB out of 1.5 TB) and it never touches the
+    dequantization path -- the router is not in a quantized group in any supported checkpoint.
+
     Args:
         model_id: HuggingFace model ID or local checkpoint path
         layer_idx: Transformer layer index (must be an MoE layer, i.e. >= 3 for DeepSeek-V3)
-        dtype: Target dtype for the returned tensors
+        dtype: Target dtype for the returned weight AND for ``e_score_correction_bias``. The
+            checkpoints store the bias as fp32, but it is downcast here on purpose: the device gate
+            (``moe_grouped_topk``) requires a bf16 bias, so keeping it wider
+            on the host would only put the reference and the device on different precisions at the
+            top-k tie-break.
+        key_prefix_template: HF key prefix with a ``{layer_idx}`` placeholder. Defaults to the
+            DeepSeek/Kimi-K2.x layout; pass ``GATE_KEY_PREFIX_KIMI_K3`` for Kimi-K3.
 
     Returns dict matching MoEGate / ``create_gate_weights`` format:
         "weight": (n_routed_experts, dim) — HF convention
@@ -962,11 +1242,11 @@ def load_gate_weights_from_hf(
     """
     from models.tt_transformers.tt.load_checkpoints import load_hf_state_dict_filtered
 
-    prefix = f"model.layers.{layer_idx}.mlp.gate."
+    prefix = key_prefix_template.format(layer_idx=layer_idx)
     state_dict = load_hf_state_dict_filtered(model_id, [prefix])
 
-    weight_key = f"model.layers.{layer_idx}.mlp.gate.weight"
-    bias_key = f"model.layers.{layer_idx}.mlp.gate.e_score_correction_bias"
+    weight_key = f"{prefix}weight"
+    bias_key = f"{prefix}e_score_correction_bias"
 
     if weight_key not in state_dict:
         raise KeyError(f"Gate weight not found at {weight_key}. Layer {layer_idx} may not be an MoE layer.")
@@ -1040,6 +1320,35 @@ def create_shared_expert_weights(
         "gate_proj": torch.randn(hidden_dim, emb_dim, dtype=torch.float32, generator=gen) * 0.02,
         "up_proj": torch.randn(hidden_dim, emb_dim, dtype=torch.float32, generator=gen) * 0.02,
         "down_proj": torch.randn(emb_dim, hidden_dim, dtype=torch.float32, generator=gen) * 0.02,
+    }
+
+
+def create_latent_weights(
+    emb_dim: int,
+    routed_emb_dim: int,
+    seed: int | None = None,
+) -> dict:
+    """
+    Create random LatentMoE projection weights: emb_dim -> latent before dispatch, latent -> emb_dim
+    after the reduce.
+
+    Args:
+        emb_dim: Model embedding dimension
+        routed_emb_dim: Latent (routed-side) dimension the experts run at
+        seed: When provided, weights are drawn from a local ``torch.Generator``
+            seeded with this value, making the output independent of the global
+            RNG state / call order (required for stable shape-keyed weight caches).
+
+    Returns:
+        Dict with down_proj (routed_emb_dim, emb_dim) and up_proj (emb_dim, routed_emb_dim) in HF
+        format, plus norm (routed_emb_dim,). The norm gamma is drawn around 1.0 rather than set to
+        ones, so a dropped or mis-sharded norm weight cannot pass as identity.
+    """
+    gen = torch.Generator().manual_seed(seed) if seed is not None else None
+    return {
+        "down_proj": torch.randn(routed_emb_dim, emb_dim, dtype=torch.float32, generator=gen) * 0.02,
+        "up_proj": torch.randn(emb_dim, routed_emb_dim, dtype=torch.float32, generator=gen) * 0.02,
+        "norm": 1.0 + torch.randn(routed_emb_dim, dtype=torch.float32, generator=gen) * 0.02,
     }
 
 

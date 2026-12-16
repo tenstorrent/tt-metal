@@ -7,7 +7,7 @@ add_library(Metalium::Metal::LLRT ALIAS llrt)
 
 # Enable unity builds for faster compilation
 TT_ENABLE_UNITY_BUILD(llrt)
-target_precompile_headers(llrt REUSE_FROM metal_common_pch)
+tt_reuse_precompile_headers(llrt metal_common_pch)
 
 add_subdirectory(hal)
 add_dependencies(llrt hal_generate_dev_msgs_header)
@@ -30,6 +30,8 @@ target_link_libraries(
         Metalium::Metal::Hardware
 )
 target_include_directories(llrt PUBLIC .)
+# rtoptions.cpp reads the router counter option layout from the shared tt-llk header
+target_include_directories(llrt PRIVATE ${PROJECT_SOURCE_DIR}/tt_metal/tt-llk/tools/include)
 target_compile_options(llrt PRIVATE -Wno-int-to-pointer-cast)
 
 include(GNUInstallDirs)

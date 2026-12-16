@@ -6,7 +6,8 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device.hpp"
 #include "ttnn/operation.hpp"
-#include <tt-metalium/constants.hpp>
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 using namespace tt::tt_metal;
 
@@ -14,14 +15,19 @@ namespace ttnn::prim {
 
 static void validate_tensor(const Tensor& t, const std::string& name) {
     TT_FATAL(t.storage_type() == StorageType::DEVICE, "{} must be on device", name);
-    TT_FATAL(t.buffer() != nullptr, "{} must be allocated", name);
-    TT_FATAL(t.buffer()->buffer_type() == BufferType::DRAM, "{} must be in DRAM", name);
+    TT_FATAL(t.is_allocated(), "{} must be allocated", name);
+    TT_FATAL(t.memory_config().buffer_type() == BufferType::DRAM, "{} must be in DRAM", name);
     TT_FATAL(t.layout() == Layout::TILE, "{} must be tiled", name);
     TT_FATAL(t.dtype() == DataType::FLOAT32, "{} must be float32, got {}", name, t.dtype());
 }
 
 void GatedDeltaAttnSeqDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& in) {
+    // The kernel and every DFB are Float32, and the unpack modes in the program factory assume a 32-bit Dest.
+    const bool fp32_dest_acc_en =
+        std::get<2>(ttnn::get_compute_kernel_config_args(in.L_unit.device()->arch(), attrs.compute_kernel_config));
+    TT_FATAL(fp32_dest_acc_en, "gated_delta_attn_seq requires compute_kernel_config.fp32_dest_acc_en = true");
+
     validate_tensor(in.L_unit, "L_unit");
     validate_tensor(in.v_beta_sc, "v_beta_sc");
     validate_tensor(in.k_bd_sc, "k_bd_sc");
@@ -87,8 +93,10 @@ GatedDeltaAttnSeqDeviceOperation::spec_return_value_t GatedDeltaAttnSeqDeviceOpe
     const uint32_t Dv = attrs.val_dim;
     const auto& mc = attrs.output_mem_config;
 
-    TensorSpec out_spec(ttnn::Shape({BH, NC, C, Dv}), TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), mc));
-    TensorSpec state_spec(ttnn::Shape({BH, Dk, Dv}), TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), mc));
+    tt::tt_metal::TensorSpec out_spec(
+        ttnn::Shape({BH, NC, C, Dv}), TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), mc));
+    tt::tt_metal::TensorSpec state_spec(
+        ttnn::Shape({BH, Dk, Dv}), TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), mc));
     return {out_spec, state_spec};
 }
 
@@ -99,30 +107,6 @@ GatedDeltaAttnSeqDeviceOperation::tensor_return_value_t GatedDeltaAttnSeqDeviceO
         create_device_tensor(specs[0], in.L_unit.device()),
         create_device_tensor(specs[1], in.L_unit.device()),
     };
-}
-
-ttsl::hash::hash_t GatedDeltaAttnSeqDeviceOperation::compute_program_hash(
-    const operation_attributes_t& attrs, const tensor_args_t& in) {
-    return operation::hash_operation<GatedDeltaAttnSeqDeviceOperation>(
-        attrs.num_heads,
-        attrs.num_chunks,
-        attrs.chunk_size,
-        attrs.key_dim,
-        attrs.val_dim,
-        attrs.output_mem_config,
-        attrs.compute_kernel_config,
-        in.L_unit,
-        in.v_beta_sc,
-        in.k_bd_sc,
-        in.intra_attn,
-        in.q_decay,
-        in.k_decay_t,
-        in.dl_exp,
-        // L_inv and initial_state bake TensorAccessorArgs into the reader, so they must be hashed:
-        // otherwise a cache hit can reuse a reader compiled for a different L_inv layout or for absent
-        // initial_state. Hashing the optional also distinguishes state present vs. absent.
-        in.L_inv,
-        in.initial_state);
 }
 
 std::vector<Tensor> gated_delta_attn_seq(

@@ -3,17 +3,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
-#include "chlkc_list.h"
+#include <cstdint>
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "tensor_shape.h"
 #include "ckernel_template.h"
 #include "cpack_common.h"
+#include "llk_assert.h"
 #include "llk_defs.h"
 #include "llk_io.h"
 #include "llk_outputs.h"
 #include "llk_pack.h"
 #include "llk_pack_common.h"
+#include "llk_pack_common_api.h"
 #include "llk_pack_untilize.h"
 #include "api/dataflow/dataflow_buffer.h"
 
@@ -28,6 +30,7 @@
  * @tparam block_ct_dim  Width of a single block in tiles.
  * @tparam full_ct_dim   Total width of the tensor row in tiles (default = block_ct_dim).
  * @param pack_output    Output DataFlow Buffer identifier.
+ * @note Use a non-MX output format for tiles other than 32x32.
  */
 template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim = block_ct_dim>
 inline void llk_pack_untilize_init(std::uint32_t pack_output) {
@@ -35,7 +38,19 @@ inline void llk_pack_untilize_init(std::uint32_t pack_output) {
 
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
 
-    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(output_id, tensor_shape);
+    // PACR_STRIDE cannot pack MX output formats.
+    LLK_ASSERT(
+        !_llk_pack_untilize_is_strided_(tensor_shape) ||
+            !is_mx_format(static_cast<DataFormat>(pack_dst_format[output_id])),
+        "Strided pack untilize does not support MX output formats");
+
+    // Strided pack untilize (every tile shape but 32x32) needs a buffer descriptor that indexes L1 rows.
+    if (_llk_pack_untilize_is_strided_(tensor_shape)) {
+        llk_pack_program_bfd<ckernel::trisc::L1AccessMode::Strided>(output_id);
+    } else {
+        llk_pack_program_bfd(output_id);
+    }
+    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, tensor_shape);
 }
 
 /**
@@ -61,6 +76,12 @@ inline void llk_pack_untilize(
     std::uint32_t pack_output,
     const std::uint32_t block_c_index = 0,
     const std::uint32_t tile_dst_rt_offset = 0) {
+    static_assert(full_ct_dim % block_ct_dim == 0, "full_ct_dim must be divisible by block_ct_dim");
+    LLK_TDMA_GUARD_NOTE_TDMA(pack_output);  // TEN-4746: real pack (PACR) disarms this dfb
+    LLK_REINIT_GUARD_ASSERT_MATCHES(
+        ckernel::trisc::BFD_ID_PACK0,
+        pack_output,
+        "pack_untilize pack_output DFB differs from the one llk_pack_untilize_init programmed");
     const std::uint32_t output_id = get_output_id(pack_output);
 
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
@@ -70,12 +91,20 @@ inline void llk_pack_untilize(
 
     const std::uint32_t y_stride = full_ct_dim * tensor_shape.num_faces_r_dim * tensor_shape.face_r_dim;
     const LocalDFBInterface& local_dfb_interface = get_local_dfb_interface(output_id);
-    const std::uint32_t base_l1 = local_dfb_interface.tc_slots[local_dfb_interface.tc_idx].wr_entry_idx *
-                                  tensor_shape.num_faces_r_dim * tensor_shape.face_r_dim;
+    LLK_DFB_ASSERT_MY_PRODUCER(local_dfb_interface, "pack_untilize");
+
+    // Compute how many l1_index units fit in one DFB entry
+    const std::uint32_t entry_size_16B = local_dfb_interface.entry_size;  // DFB entry size in 16B
+    const std::uint32_t face_row_16B =                                    // Buffer Descriptor granularity in 16B
+        SCALE_DATUM_SIZE(pack_dst_format[output_id], ckernel::trisc::FACE_C_DIM) >> 4;
+    const std::uint32_t l1_index_per_entry =  // l1_index steps per entry
+        entry_size_16B / (face_row_16B * tensor_shape.num_faces_c_dim);
+    const std::uint32_t base_l1 =
+        local_dfb_interface.tc_slots[local_dfb_interface.tc_idx].wr_entry_idx * l1_index_per_entry;
 
     for (std::uint32_t block_rt = 0; block_rt < block_rt_dim; block_rt++) {
         const std::uint32_t dest_idx = block_rt * block_ct_dim + tile_dst_rt_offset;
         const std::uint32_t l1_tile_idx = base_l1 + block_rt * y_stride + block_c_index * block_ct_dim;
-        _llk_pack_untilize_(dest_idx, l1_tile_idx);
+        _llk_pack_untilize_(dest_idx, l1_tile_idx, tensor_shape);
     }
 }

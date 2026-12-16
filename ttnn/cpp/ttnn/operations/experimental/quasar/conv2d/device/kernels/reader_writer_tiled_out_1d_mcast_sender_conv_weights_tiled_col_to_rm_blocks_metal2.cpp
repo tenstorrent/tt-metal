@@ -25,10 +25,8 @@
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
 #include "conv_reader_common.hpp"
-#include "api/debug/dprint.h"  // DEBUG: conv2d layer3 hang localization (remove after)
 
 void kernel_main() {
-    DPRINT("WS start\n");  // DEBUG: conv2d layer3 hang
     constexpr uint32_t num_blocks_weight_h = get_arg(args::num_blocks_weight_h);
     constexpr uint32_t weight_block_num_tiles = get_arg(args::weight_block_num_tiles);
 
@@ -95,9 +93,8 @@ void kernel_main() {
         get_arg(args::mcast_dest_noc_end_y)};
     const uint32_t weights_mcast_num_dests = get_arg(args::weights_mcast_num_dests);
     const uint32_t weights_mcast_num_cores = get_arg(args::weights_mcast_num_cores);
-    Semaphore<> weights_mcast_sender_sem(sem::weights_mcast_sender);
-    Semaphore<> weights_mcast_receiver_sem(sem::weights_mcast_receiver);
-    MulticastEndpoint mcast_ep;
+    Semaphore weights_mcast_sender_sem(sem::weights_mcast_sender);
+    Semaphore weights_mcast_receiver_sem(sem::weights_mcast_receiver);
     DataflowBuffer cb_weight_obj(dfb::weights);
 #ifdef SPLIT_READER
     DataflowBuffer cb_reader_indices_obj(dfb::reader_indices);
@@ -106,13 +103,6 @@ void kernel_main() {
 #ifdef FUSE_BIAS
     DataflowBuffer cb_bias_obj(dfb::bias);
 #endif
-    // Pre-built mcast destination; .addr is updated per mcast call
-    McastDst mcast_dst = {
-        .noc_x_start = mcast_rect.noc_x_start,
-        .noc_y_start = mcast_rect.noc_y_start,
-        .noc_x_end = mcast_rect.noc_x_end,
-        .noc_y_end = mcast_rect.noc_y_end,
-        .addr = 0};
 
 #ifdef SPLIT_READER
     const uint32_t remaining_tiles_to_push =
@@ -177,7 +167,7 @@ void kernel_main() {
         if constexpr (split_reader_enabled) {
             if constexpr (activation_reuse_enabled) {
                 l1_write_addr_act = cb_start_addr;
-                get_local_cb_interface(dfb::act_second_reader).fifo_wr_ptr = l1_write_addr_act;
+                cb_act_second_obj.evil_set_write_ptr(l1_write_addr_act);
             }
             reader_offset = act_l1_read_addr;
         }
@@ -255,7 +245,6 @@ void kernel_main() {
                     uint32_t weight_tile_id = weight_row_start_tile_id;
                     // loop over weight block tiles along w
                     for (uint32_t weight_tile_w_i = 0; weight_tile_w_i < weight_block_width_ntiles; ++weight_tile_w_i) {
-                        // DPRINT("weight_tile_id={}\n", weight_tile_id);
                         noc.async_read(
                             s_weight,
                             cb_weight_obj,
@@ -279,14 +268,16 @@ void kernel_main() {
 
                 // Now we have the block in the CB address, we can mcast to dests!
                 // num_dests must not include source, since we are NOT really doing a local copy!
-                mcast_dst.addr = cb_weight_obj.get_write_ptr();
                 noc.async_write_multicast(
                     CoreLocalMem<uint32_t>(cb_weight_obj.get_write_ptr()),
-                    mcast_ep,
+                    cb_weight_obj,
                     weights_block_size_bytes,
                     weights_mcast_num_cores,
                     {},
-                    mcast_dst,
+                    {.noc_x_start = mcast_rect.noc_x_start,
+                     .noc_y_start = mcast_rect.noc_y_start,
+                     .noc_x_end = mcast_rect.noc_x_end,
+                     .noc_y_end = mcast_rect.noc_y_end},
                     true);
 
                 // Note: no need for write barrier, since these two multicasts are done on the same noc id and
@@ -340,14 +331,16 @@ void kernel_main() {
 
                 // Now we have the block in the CB address, we can mcast to dests!
                 // num_dests must not include source, since we are NOT really doing a local copy!
-                mcast_dst.addr = cb_bias_obj.get_write_ptr();
                 noc.async_write_multicast(
                     CoreLocalMem<uint32_t>(cb_bias_obj.get_write_ptr()),
-                    mcast_ep,
+                    cb_bias_obj,
                     bias_block_size_bytes,
                     weights_mcast_num_cores,
                     {},
-                    mcast_dst,
+                    {.noc_x_start = mcast_rect.noc_x_start,
+                     .noc_y_start = mcast_rect.noc_y_start,
+                     .noc_x_end = mcast_rect.noc_x_end,
+                     .noc_y_end = mcast_rect.noc_y_end},
                     true);
 
                 // Note: no need for write barrier, since these two multicasts are done on the same noc id and same vc
@@ -379,5 +372,4 @@ void kernel_main() {
     }  // out_num_blocks_h
     // Drain outstanding NOC writes AND atomics before returning (Metal 2.0 FW epilogue does not).
     noc.async_full_barrier();
-    DPRINT("WS end\n");  // DEBUG: conv2d layer3 hang
 }

@@ -4,10 +4,11 @@
 
 #include "prefix_scan_device_operation.hpp"
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
 
@@ -48,12 +49,12 @@ void PrefixScanDeviceOperation::validate_on_program_cache_miss(
         "Expected h tensor to be row major orientation");
 }
 
-TensorSpec PrefixScanDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec PrefixScanDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& a = tensor_args.a;
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         a.logical_shape(),
-        TensorLayout::fromPaddedShape(
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             args.dtype, PageConfig(Layout::TILE), args.memory_config, a.logical_shape(), a.padded_shape()));
 }
 

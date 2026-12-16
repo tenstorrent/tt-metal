@@ -30,23 +30,19 @@ run_python_model_tests_wormhole_b0() {
     MESH_DEVICE=AUTO pytest models/demos/deepseek_v3/tests/unit --timeout 60 --durations=0
 
     # Generalized MoE gate op (ungrouped top-k + DeepSeek grouped)
-    pytest models/common/tests/modules/moe/test_generalized_moe_gate.py
+    pytest models/common/tests/moe/test_generalized_moe_gate.py
 
     pytest models/demos/vision/classification/resnet50/wormhole/tests/test_resnet50_functional.py -k "pretrained_weight_false"
 
     # Mobilenetv2git
     pytest -svv models/demos/vision/classification/mobilenetv2/tests/pcc/test_mobilenetv2.py
 
-    # ViT-base
-    pytest -svv models/demos/vision/classification/vit/wormhole/tests/test_ttnn_optimized_sharded_vit_wh.py
-
-
     # Llama3.1-8B
     llama8b=meta-llama/Llama-3.1-8B-Instruct
 
     # Run all Llama3 tests for 8B - dummy weights with tight PCC check
     tt_cache=$TT_CACHE_HOME/$llama8b
-    HF_MODEL=$llama8b TT_CACHE_PATH=$tt_cache pytest models/tt_transformers/tests/test_model.py -k "quick" ; fail+=$?
+    HF_MODEL=$llama8b TT_CACHE_PATH=$tt_cache pytest models/ttt_compat/tests/test_model.py -k "quick" ; fail+=$?
     echo "LOG_METAL: Llama3 tests for $llama8b completed"
 
 }
@@ -63,7 +59,7 @@ run_python_model_tests_blackhole() {
     # Run all Llama3 tests for 8B - dummy weights with tight PCC check
     for hf_model in "$llama8b"; do
         tt_cache=$TT_CACHE_HOME/$hf_model
-        HF_MODEL=$hf_model TT_CACHE_PATH=$tt_cache pytest models/tt_transformers/tests/test_model.py -k "quick" --timeout 360 ; fail+=$?
+        HF_MODEL=$hf_model TT_CACHE_PATH=$tt_cache pytest models/ttt_compat/tests/test_model.py -k "quick" --timeout 360 ; fail+=$?
         echo "LOG_METAL: Llama3 tests for $hf_model completed"
     done
 

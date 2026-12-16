@@ -34,7 +34,7 @@ constexpr std::uint32_t replay_buf_offset = 16; // split replay buffer usage bet
 // Word-2 layout matches THCON_SEC[01]_REG1. The REG8 banks differ: bits 17-23 are not
 // implemented as below (no All_pack_disable_zero_compress/_ovrd; Add_tile_header_size is
 // at bit 17 per cfg_defines.h), so REG8 readback can't be interpreted with this struct.
-typedef struct
+struct pack_config_t
 {
     // word 0
     std::uint32_t row_ptr_section_size : 16;
@@ -65,19 +65,18 @@ typedef struct
     std::uint32_t pack_l1_acc_disable_pack_zero_flag : 2;
     std::uint32_t reserved_2                         : 1;
     std::uint32_t exp_threshold                      : 8;
-
-} pack_config_t;
+};
 
 static_assert(sizeof(pack_config_t) == (sizeof(std::uint32_t) * 4));
 
-typedef union
+union pack_config_u
 {
     std::uint32_t val[4];
     pack_config_t f;
-} pack_config_u;
+};
 
 // Relu Config
-typedef struct
+struct relu_config_t
 {
     std::uint32_t ALU_ACC_CTRL_Zero_Flag_disabled_src      : 1;
     std::uint32_t ALU_ACC_CTRL_Zero_Flag_disabled_dst      : 1;
@@ -89,33 +88,63 @@ typedef struct
     std::uint32_t DISABLE_RISC_BP_Disable_bmp_clear_main   : 1;
     std::uint32_t DISABLE_RISC_BP_Disable_bmp_clear_trisc  : 3;
     std::uint32_t DISABLE_RISC_BP_Disable_bmp_clear_ncrisc : 1;
-} relu_config_t;
+};
 
 static_assert(sizeof(relu_config_t) == (sizeof(std::uint32_t)));
 
-typedef union
+union relu_config_u
 {
     std::uint32_t val[1];
     relu_config_t r;
-} relu_config_u;
+};
 
 // Dest rd control
-typedef struct
+struct dest_rd_ctrl_t
 {
     std::uint32_t PCK_DEST_RD_CTRL_Read_32b_data  : 1;
     std::uint32_t PCK_DEST_RD_CTRL_Read_unsigned  : 1;
     std::uint32_t PCK_DEST_RD_CTRL_Read_int8      : 1;
     std::uint32_t PCK_DEST_RD_CTRL_Round_10b_mant : 1;
     std::uint32_t PCK_DEST_RD_CTRL_Reserved       : 28;
-} dest_rd_ctrl_t;
+};
 
 static_assert(sizeof(dest_rd_ctrl_t) == (sizeof(std::uint32_t)));
 
-typedef union
+union dest_rd_ctrl_u
 {
     std::uint32_t val;
     dest_rd_ctrl_t f;
-} dest_rd_ctrl_u;
+};
+
+// RMW mask over every non-reserved field of dest_rd_ctrl_t. A packer data-format reconfig writes the
+// whole field set with it, as the full configure does with a word write.
+constexpr std::uint32_t PCK_DEST_RD_CTRL_FIELDS_MASK =
+    PCK_DEST_RD_CTRL_Read_32b_data_MASK | PCK_DEST_RD_CTRL_Read_unsigned_MASK | PCK_DEST_RD_CTRL_Read_int8_MASK | PCK_DEST_RD_CTRL_Round_10b_mant_MASK;
+// dest_rd_ctrl_t is four 1-bit fields at consecutive bit positions followed by the reserved bits; the
+// mask must be exactly that run of bits. (Checked arithmetically: clang cannot constant-evaluate a
+// bit cast of a bit-field struct.)
+static_assert(
+    PCK_DEST_RD_CTRL_Read_32b_data_MASK == (1u << PCK_DEST_RD_CTRL_Read_32b_data_SHAMT) &&
+        PCK_DEST_RD_CTRL_Read_unsigned_MASK == (1u << PCK_DEST_RD_CTRL_Read_unsigned_SHAMT) &&
+        PCK_DEST_RD_CTRL_Read_int8_MASK == (1u << PCK_DEST_RD_CTRL_Read_int8_SHAMT) &&
+        PCK_DEST_RD_CTRL_Round_10b_mant_MASK == (1u << PCK_DEST_RD_CTRL_Round_10b_mant_SHAMT),
+    "PCK_DEST_RD_CTRL fields must be single bits");
+static_assert(
+    PCK_DEST_RD_CTRL_Read_unsigned_SHAMT == PCK_DEST_RD_CTRL_Read_32b_data_SHAMT + 1 &&
+        PCK_DEST_RD_CTRL_Read_int8_SHAMT == PCK_DEST_RD_CTRL_Read_unsigned_SHAMT + 1 &&
+        PCK_DEST_RD_CTRL_Round_10b_mant_SHAMT == PCK_DEST_RD_CTRL_Read_int8_SHAMT + 1,
+    "PCK_DEST_RD_CTRL fields must be consecutive bits, as laid out in dest_rd_ctrl_t");
+// The constant stays on the right-hand side: the cross-thread config checker (infra/check_cross_thread_cfg.py)
+// reads `<name>_MASK =` as a definition and would resolve the mask to this assert instead.
+static_assert(
+    (((1u << (PCK_DEST_RD_CTRL_Round_10b_mant_SHAMT - PCK_DEST_RD_CTRL_Read_32b_data_SHAMT + 1)) - 1) << PCK_DEST_RD_CTRL_Read_32b_data_SHAMT) ==
+        PCK_DEST_RD_CTRL_FIELDS_MASK,
+    "PCK_DEST_RD_CTRL_FIELDS_MASK must cover every non-reserved field of dest_rd_ctrl_t");
+static_assert(
+    PCK_DEST_RD_CTRL_Read_32b_data_ADDR32 == PCK_DEST_RD_CTRL_Read_unsigned_ADDR32 &&
+        PCK_DEST_RD_CTRL_Read_32b_data_ADDR32 == PCK_DEST_RD_CTRL_Read_int8_ADDR32 &&
+        PCK_DEST_RD_CTRL_Read_32b_data_ADDR32 == PCK_DEST_RD_CTRL_Round_10b_mant_ADDR32,
+    "PCK_DEST_RD_CTRL fields must share one ADDR32 for a combined RMW");
 
 // PACK_EDGE_OFFSET_SEC[0:3] register structure
 //
@@ -126,7 +155,7 @@ typedef union
 // TILE_ROW_SET_MAPPING[0:3] have 2 bits for each row inside a face that determine which PACK_EDGE_OFFSET_SEC[0:3] mask is used.
 // Only PACK_EDGE_OFFSET_SEC0 register has higher 16b configured to determine TILE_ROW_SET_MAPPING[0:3] registers used for each packer.
 // Other PACK_EDGE_OFFSET_SEC[1:3] registers are used only for the masks in the lower 16b.
-typedef struct
+struct pck_edge_offset_t
 {
     std::uint32_t mask                      : 16;
     std::uint32_t mode                      : 1;
@@ -135,33 +164,33 @@ typedef struct
     std::uint32_t tile_row_set_select_pack2 : 2;
     std::uint32_t tile_row_set_select_pack3 : 2;
     std::uint32_t reserved                  : 7;
-} pck_edge_offset_t;
+};
 
 static_assert(sizeof(pck_edge_offset_t) == (sizeof(std::uint32_t)));
 
-typedef union
+union pck_edge_offset_u
 {
     std::uint32_t val;
     pck_edge_offset_t f;
-} pck_edge_offset_u;
+};
 
 // Pack counters
-typedef struct
+struct pack_counters_t
 {
     std::uint32_t pack_per_xy_plane        : 8;
     std::uint32_t pack_reads_per_xy_plane  : 8;
     std::uint32_t pack_xys_per_til         : 7;
     std::uint32_t pack_yz_transposed       : 1;
     std::uint32_t pack_per_xy_plane_offset : 8;
-} pack_counters_t;
+};
 
 static_assert(sizeof(pack_counters_t) == (sizeof(std::uint32_t)));
 
-typedef union
+union pack_counters_u
 {
     std::uint32_t val;
     pack_counters_t f;
-} pack_counters_u;
+};
 
 // Set unpacker offsets to 0, except for unpacker 0, channel 1, X, which is the tile X dimension
 inline void packer_addr_counter_init()
@@ -309,6 +338,60 @@ __attribute__((noinline)) bool is_packer_to_L1_conversion_supported(const DataFo
     return is_packer_to_L1_early_conversion_supported(in_reg, out_l1) || is_packer_to_L1_late_conversion_supported(in_reg, out_l1);
 }
 
+/**
+ * @brief Per-packer BFP Exp_section_size (the THCON_SEC*_REG*_Exp_section_size cfg field), in 16-byte chunks.
+ *
+ * Chosen so a packer's data-stream Addr equals face `idx`'s datum address in the tile the unpacker reads.
+ * Per OutputAddressGenerator.md, a BFP packer computes its data-stream Addr (in 16B chunks) as
+ *     Addr = L1_Dest_addr + !Sub_l1_tile_header_size  (+ Packer0InitialAddr for idx >= 1)  + Exp_section_size
+ * Take the tile base as 0 so the values below are just offsets within the tile. Packer 0's L1_Dest_addr is
+ * the tile base, so the terms in its Addr before adding Exp_section_size sum to 0 + 1 (own header) = 1, saved
+ * as Packer0InitialAddr. For idx >= 1, set_packer_l1_offset programs L1_Dest_addr = idx * l1_offset - 1 =
+ * idx - 1 (BFP l1_offset == 1); the own header (+1) and the shared Packer0InitialAddr (+1) are then added:
+ * (idx - 1) + 1 + 1 = idx + 1. Packer 0 is 0 + 1 = 1, also idx + 1, so the terms before Exp_section_size
+ * always sum to idx + 1.
+ *
+ * Per UNPACR_Regular.md, face `idx`'s datums sit at, in 16B chunks from the tile base:
+ *     (1 + DigestSize)                        tile header             (DigestSize == 0 -> 1)
+ *   + ceil(NumExponents/16) == num_faces      exponent section        (one exponent chunk per face)
+ *   + idx * datum_bytes                       datums of the idx preceding faces
+ *
+ * Equating Addr to that datum address and solving for Exp_section_size:
+ *     Exp_section_size = (1 + num_faces + idx * datum_bytes) - (idx + 1) = num_faces + idx * (datum_bytes - 1)
+ *
+ * @param idx: Packer index 0..3 (SEC0_REG1 / SEC0_REG8 / SEC1_REG1 / SEC1_REG8). Only called with idx 1..3 —
+ *             packer 0's value (EXP0 / the partial_face case) is written separately.
+ * @param datum_bytes: Per-face data size in 16B chunks (Bfp8 16, Bfp4 8, Bfp2 4; == 16 * the ISA DatumSizeBytes 1 / 0.5 / 0.25).
+ * @param num_faces: Number of faces in the tile (1, 2, or 4).
+ * @return Exp_section_size for packer `idx`, in 16-byte chunks.
+ *
+ * @note Packers 2 and 3 write faces 2 and 3, which exist only in a 4-face tile, so num_faces is 4 whenever they
+ *       fire; the code uses 4 for idx >= 2 unconditionally. This is also needed for correctness: EXP2/EXP3 are
+ *       not re-cached on a data-format reconfig (only EXP0/EXP1 are), so a config at num_faces < 4 must not
+ *       leave them holding a smaller value that a later 4-face pack would read. Packers 0 and 1 are re-cached
+ *       every reconfig, so they use the actual num_faces.
+ * @note Wormhole only — Blackhole uses a single Exp_section_size value. Centralizes the {1*D, 2*D, 3*D} triple
+ *       hand-expanded in @ref cache_exponential_section_sizes_in_gprs and @ref set_packer_config.
+ *
+ * @see https://github.com/tenstorrent/tt-isa-documentation/tree/main/WormholeB0/TensixTile/TensixCoprocessor/Packers/OutputAddressGenerator.md
+ * @see https://github.com/tenstorrent/tt-isa-documentation/tree/main/WormholeB0/TensixTile/TensixCoprocessor/UNPACR_Regular.md
+ */
+constexpr std::uint32_t bfp_exp_section_size(const std::uint32_t idx, const std::uint32_t datum_bytes, const std::uint32_t num_faces)
+{
+    // idx >= 2 packers only ever fire at num_faces == 4 and are not re-cached on reconfig; use 4 for them.
+    const std::uint32_t effective_num_faces = (idx >= 2) ? 4 : num_faces;
+    // face idx datum address (1 + effective_num_faces + idx*datum_bytes, UNPACR_Regular.md)
+    //   minus Addr's terms before Exp_section_size (idx + 1, OutputAddressGenerator.md; see above)
+    return 1 + effective_num_faces + idx * datum_bytes - (idx + 1);
+}
+
+// Mantissa bytes for one face row (16 datums = FACE_C_DIM) of each BFP format, i.e. the `datum_bytes`
+// @ref bfp_exp_section_size expects: 16 datums * per-datum mantissa size (Bfp8 = 1 B, Bfp4 = 1/2 B,
+// Bfp2 = 1/4 B). Named once here so the packer exp-section-size call sites carry no bare 16/8/4.
+constexpr std::uint32_t bfp8_row_bytes = 16;
+constexpr std::uint32_t bfp4_row_bytes = 8;
+constexpr std::uint32_t bfp2_row_bytes = 4;
+
 // This function saves the exponential section size/required offsets to GPR for reconfiguring
 // of data format for packer. These registers are not explicitly used by the packer during
 // operation, thus we do not need to use a semaphore to wait for the packer to finish before
@@ -318,28 +401,28 @@ inline void cache_exponential_section_sizes_in_gprs(const std::uint32_t num_face
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     regfile[p_gpr_pack::EXP0_SEC_SIZE_BFP]  = (partial_face ? 1 : num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
-    regfile[p_gpr_pack::EXP1_SEC_SIZE_BFP8] = (1 + ((num_faces > 2) ? 2 : 0) + 16) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
+    regfile[p_gpr_pack::EXP1_SEC_SIZE_BFP8] = bfp_exp_section_size(1 /* index */, bfp8_row_bytes, num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
 
     if constexpr (!reconfiguring)
     {
-        regfile[p_gpr_pack::EXP2_SEC_SIZE_BFP8] = (1 + 1 + 32) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
-        regfile[p_gpr_pack::EXP3_SEC_SIZE_BFP8] = (1 + 0 + 48) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
+        regfile[p_gpr_pack::EXP2_SEC_SIZE_BFP8] = bfp_exp_section_size(2 /* index */, bfp8_row_bytes, num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
+        regfile[p_gpr_pack::EXP3_SEC_SIZE_BFP8] = bfp_exp_section_size(3 /* index */, bfp8_row_bytes, num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
     }
 
-    regfile[p_gpr_pack::EXP1_SEC_SIZE_BFP4] = (1 + ((num_faces > 2) ? 2 : 0) + 8) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
+    regfile[p_gpr_pack::EXP1_SEC_SIZE_BFP4] = bfp_exp_section_size(1 /* index */, bfp4_row_bytes, num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
 
     if constexpr (!reconfiguring)
     {
-        regfile[p_gpr_pack::EXP2_SEC_SIZE_BFP4] = (1 + 1 + 16) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
-        regfile[p_gpr_pack::EXP3_SEC_SIZE_BFP4] = (1 + 0 + 24) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
+        regfile[p_gpr_pack::EXP2_SEC_SIZE_BFP4] = bfp_exp_section_size(2 /* index */, bfp4_row_bytes, num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
+        regfile[p_gpr_pack::EXP3_SEC_SIZE_BFP4] = bfp_exp_section_size(3 /* index */, bfp4_row_bytes, num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
     }
 
-    regfile[p_gpr_pack::EXP1_SEC_SIZE_BFP2] = (1 + ((num_faces > 2) ? 2 : 0) + 4) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
+    regfile[p_gpr_pack::EXP1_SEC_SIZE_BFP2] = bfp_exp_section_size(1 /* index */, bfp2_row_bytes, num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
 
     if constexpr (!reconfiguring)
     {
-        regfile[p_gpr_pack::EXP2_SEC_SIZE_BFP2] = (1 + 1 + 8) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
-        regfile[p_gpr_pack::EXP3_SEC_SIZE_BFP2] = (1 + 0 + 12) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
+        regfile[p_gpr_pack::EXP2_SEC_SIZE_BFP2] = bfp_exp_section_size(2 /* index */, bfp2_row_bytes, num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
+        regfile[p_gpr_pack::EXP3_SEC_SIZE_BFP2] = bfp_exp_section_size(3 /* index */, bfp2_row_bytes, num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT;
         sync_regfile_write(p_gpr_pack::EXP3_SEC_SIZE_BFP2);
     }
     else
@@ -471,33 +554,32 @@ inline void set_packer_config(
 
     if (IS_BFP_FORMAT(pack_dst_format))
     {
-        // Override exp section size for packers 1,2,3
-        // Tile header + exp size + datum size
+        // Override exp section size for packers 1,2,3 (see bfp_exp_section_size)
         if ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp8) || (pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp8_b))
         {
-            config.f.exp_section_size                              = 1 + ((num_faces > 2) ? 2 : 0) + 16;
+            config.f.exp_section_size                              = bfp_exp_section_size(1 /* index */, bfp8_row_bytes, num_faces);
             cfg[THCON_SEC0_REG8_Row_start_section_size_ADDR32 + 0] = config.val[0];
-            config.f.exp_section_size                              = 1 + 1 + 32;
+            config.f.exp_section_size                              = bfp_exp_section_size(2 /* index */, bfp8_row_bytes, num_faces);
             cfg[THCON_SEC1_REG1_Row_start_section_size_ADDR32 + 0] = config.val[0];
-            config.f.exp_section_size                              = 1 + 0 + 48;
+            config.f.exp_section_size                              = bfp_exp_section_size(3 /* index */, bfp8_row_bytes, num_faces);
             cfg[THCON_SEC1_REG8_Row_start_section_size_ADDR32 + 0] = config.val[0];
         }
         else if ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp4) || (pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp4_b))
         {
-            config.f.exp_section_size                              = 1 + ((num_faces > 2) ? 2 : 0) + 8;
+            config.f.exp_section_size                              = bfp_exp_section_size(1 /* index */, bfp4_row_bytes, num_faces);
             cfg[THCON_SEC0_REG8_Row_start_section_size_ADDR32 + 0] = config.val[0];
-            config.f.exp_section_size                              = 1 + 1 + 16;
+            config.f.exp_section_size                              = bfp_exp_section_size(2 /* index */, bfp4_row_bytes, num_faces);
             cfg[THCON_SEC1_REG1_Row_start_section_size_ADDR32 + 0] = config.val[0];
-            config.f.exp_section_size                              = 1 + 0 + 24;
+            config.f.exp_section_size                              = bfp_exp_section_size(3 /* index */, bfp4_row_bytes, num_faces);
             cfg[THCON_SEC1_REG8_Row_start_section_size_ADDR32 + 0] = config.val[0];
         }
         else if ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp2) || (pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp2_b))
         {
-            config.f.exp_section_size                              = 1 + ((num_faces > 2) ? 2 : 0) + 4;
+            config.f.exp_section_size                              = bfp_exp_section_size(1 /* index */, bfp2_row_bytes, num_faces);
             cfg[THCON_SEC0_REG8_Row_start_section_size_ADDR32 + 0] = config.val[0];
-            config.f.exp_section_size                              = 1 + 1 + 8;
+            config.f.exp_section_size                              = bfp_exp_section_size(2 /* index */, bfp2_row_bytes, num_faces);
             cfg[THCON_SEC1_REG1_Row_start_section_size_ADDR32 + 0] = config.val[0];
-            config.f.exp_section_size                              = 1 + 0 + 12;
+            config.f.exp_section_size                              = bfp_exp_section_size(3 /* index */, bfp2_row_bytes, num_faces);
             cfg[THCON_SEC1_REG8_Row_start_section_size_ADDR32 + 0] = config.val[0];
         }
     }
@@ -633,10 +715,10 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     {
         dest_rd_ctrl.f.PCK_DEST_RD_CTRL_Round_10b_mant = 1;
     }
-    cfg_reg_rmw_tensix<
-        PCK_DEST_RD_CTRL_Read_32b_data_ADDR32,
-        PCK_DEST_RD_CTRL_Read_32b_data_SHAMT,
-        PCK_DEST_RD_CTRL_Read_32b_data_MASK | PCK_DEST_RD_CTRL_Read_unsigned_MASK | PCK_DEST_RD_CTRL_Round_10b_mant_MASK>(dest_rd_ctrl.val);
+    // Read_int8 is what makes an Int8/UInt8 pack read 16-bit Dest datums as 8-bit integers, so a
+    // reconfig onto or away from Int8/UInt8 must write it like the full configure does: the RMW
+    // covers every dest_rd_ctrl field.
+    cfg_reg_rmw_tensix<PCK_DEST_RD_CTRL_Read_32b_data_ADDR32, PCK_DEST_RD_CTRL_Read_32b_data_SHAMT, PCK_DEST_RD_CTRL_FIELDS_MASK>(dest_rd_ctrl.val);
 
     if (IS_BFP_FORMAT(pack_dst_format))
     {
@@ -646,7 +728,6 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
         TTI_STALLWAIT(p_stall::STALL_THCON, p_stall::TRISC_CFG);
 
         // Override exp section size for packers 1,2,3
-        // Tile header + exp size + datum size
         TTI_REG2FLOP(1, 0, 0, 0, THCON_SEC0_REG1_Row_start_section_size_ADDR32 + 0 - THCON_CFGREG_BASE_ADDR32, p_gpr_pack::EXP0_SEC_SIZE_BFP);
         if ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp8) || (pack_dst_format & 0x1F) == to_underlying(DataFormat::Bfp8_b))
         {
@@ -713,11 +794,13 @@ inline void configure_pack(
     // Get pointer to registers for current state ID
     volatile std::uint32_t* cfg = get_cfg_pointer();
 
-    if (pack_src_format != pack_dst_format)
-    {
-        TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::PACK);
-        tensix_sync();
-    }
+    // Drain the packer before any of the configuration below is rewritten, whatever the formats. The raw
+    // cfg[] stores in this function and in set_packer_config are RISC MMIO, which no STALLWAIT can hold
+    // back: the STALLWAIT only keeps new packer instructions out, and tensix_sync() blocks this RISC until
+    // the packer has gone idle, which is what orders those stores behind a pack still in flight. Without
+    // it the pack samples the new format/width mid-tile.
+    TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::PACK);
+    tensix_sync();
 
     set_packer_strides(pack_src_format);
 
@@ -726,6 +809,14 @@ inline void configure_pack(
     const std::uint32_t alu_dst_format = pack_src_format;
 
     cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG2_Dstacc_RMW>(alu_dst_format);
+
+    // Establish the no-override baseline for the Dstacc ALU format-select fields (ADDR32=0), consumed
+    // by the packer: clear Dstacc_val/override so the base REG2_Dstacc format programmed above is
+    // used. The SrcA/SrcB override fields in the same word are owned by the math thread
+    // (_llk_math_hw_configure_); the two writers touch disjoint bits and rely on per-byte RMWCIB
+    // atomicity, so this write does not depend on the surrounding REG_RMW mutex for cross-thread safety.
+    constexpr std::uint32_t dstacc_fmt_override_mask = ALU_FORMAT_SPEC_REG_Dstacc_val_MASK | ALU_FORMAT_SPEC_REG_Dstacc_override_MASK;
+    cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_Dstacc_val_ADDR32, 0, dstacc_fmt_override_mask>(0);
 
     // Config RELU
     relu_config_u hw_relu_config;
@@ -899,29 +990,12 @@ inline void program_packer_dest_offset_registers(std::uint32_t dest_tile_offset)
 
 inline void reconfigure_packer_l1_acc(const std::uint32_t pack_l1_acc)
 {
-    // Stall to avoid clobbering current packer configuration
+    // Stall to avoid clobbering current packer configuration, then enable/disable L1 accumulation
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
-
-    // While packing, if all datums of a face are 0s, the packer will automatically set the zflags. For L1 accumulation mode, even if we pack out an entire face
-    // of 0s, because the data we are accumulating with is unknown, we don't want to set the zflags.
-    const std::uint32_t pack_l1_acc_disable_pack_zero_flag = pack_l1_acc ? (0b11) : (0b00);
-
-    cfg_reg_rmw_tensix<
-        THCON_SEC0_REG1_Pack_L1_Acc_ADDR32,
-        THCON_SEC0_REG1_Pack_L1_Acc_SHAMT,
-        THCON_SEC0_REG1_Disable_pack_zero_flags_MASK | THCON_SEC0_REG1_Pack_L1_Acc_MASK>(pack_l1_acc_disable_pack_zero_flag);
-    cfg_reg_rmw_tensix<
-        THCON_SEC0_REG8_Pack_L1_Acc_ADDR32,
-        THCON_SEC0_REG8_Pack_L1_Acc_SHAMT,
-        THCON_SEC0_REG8_Disable_pack_zero_flags_MASK | THCON_SEC0_REG8_Pack_L1_Acc_MASK>(pack_l1_acc_disable_pack_zero_flag);
-    cfg_reg_rmw_tensix<
-        THCON_SEC1_REG1_Pack_L1_Acc_ADDR32,
-        THCON_SEC1_REG1_Pack_L1_Acc_SHAMT,
-        THCON_SEC1_REG1_Disable_pack_zero_flags_MASK | THCON_SEC1_REG1_Pack_L1_Acc_MASK>(pack_l1_acc_disable_pack_zero_flag);
-    cfg_reg_rmw_tensix<
-        THCON_SEC1_REG8_Pack_L1_Acc_ADDR32,
-        THCON_SEC1_REG8_Pack_L1_Acc_SHAMT,
-        THCON_SEC1_REG8_Disable_pack_zero_flags_MASK | THCON_SEC1_REG8_Pack_L1_Acc_MASK>(pack_l1_acc_disable_pack_zero_flag);
+    cfg_reg_rmw_tensix<THCON_SEC0_REG1_Pack_L1_Acc_RMW>(pack_l1_acc);
+    cfg_reg_rmw_tensix<THCON_SEC0_REG8_Pack_L1_Acc_RMW>(pack_l1_acc);
+    cfg_reg_rmw_tensix<THCON_SEC1_REG1_Pack_L1_Acc_RMW>(pack_l1_acc);
+    cfg_reg_rmw_tensix<THCON_SEC1_REG8_Pack_L1_Acc_RMW>(pack_l1_acc);
 }
 
 // READERS FOR CONFIG STRUCTS

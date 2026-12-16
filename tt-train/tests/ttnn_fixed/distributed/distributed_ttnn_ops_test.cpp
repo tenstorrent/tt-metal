@@ -5,7 +5,6 @@
 #include <gtest/gtest.h>
 
 #include <memory>
-#include <umd/device/cluster.hpp>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -13,33 +12,16 @@
 #include "core/device.hpp"
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
-#include "ttnn_fixed/distributed/tt_metal.hpp"
+#include "test_utils/mesh_utils.hpp"
 #include "ttnn_fixed/distributed/ttnn_ops.hpp"
 
 namespace {
 
-auto check_board_is_n300() {
-    return tt::umd::Cluster::create_cluster_descriptor()->get_board_type(0) == tt::BoardType::N300;
-}
-
-class TrivialTnnFixedDistributedTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-        if (!check_board_is_n300()) {
-            GTEST_SKIP() << "Skipping N300 specific tests";
-        }
-        ttml::ttnn_fixed::distributed::enable_fabric(2U);
-        ttml::autograd::ctx().open_device(tt::tt_metal::distributed::MeshShape(1, 2));
-    }
-
-    void TearDown() override {
-        ttml::autograd::ctx().close_device();
-    }
-};
+class Mesh1x2TrivialTnnFixedTest : public ttml::test_utils::Mesh1x2Fixture {};
 
 }  // namespace
 
-TEST_F(TrivialTnnFixedDistributedTest, TestCustomScatterDim0) {
+TEST_F(Mesh1x2TrivialTnnFixedTest, TestCustomScatterDim0) {
     // Test failing with watcher enabled, github issue #29556
     SKIP_FOR_WATCHER();
 
@@ -68,7 +50,7 @@ TEST_F(TrivialTnnFixedDistributedTest, TestCustomScatterDim0) {
     }
 }
 
-TEST_F(TrivialTnnFixedDistributedTest, TestCustomScatterDim1) {
+TEST_F(Mesh1x2TrivialTnnFixedTest, TestCustomScatterDim1) {
     // Test failing with watcher enabled, github issue #29556
     SKIP_FOR_WATCHER();
 
@@ -97,7 +79,7 @@ TEST_F(TrivialTnnFixedDistributedTest, TestCustomScatterDim1) {
     }
 }
 
-TEST_F(TrivialTnnFixedDistributedTest, TestCustomScatterDim2) {
+TEST_F(Mesh1x2TrivialTnnFixedTest, TestCustomScatterDim2) {
     // Test failing with watcher enabled, github issue #29556
     SKIP_FOR_WATCHER();
 
@@ -126,7 +108,7 @@ TEST_F(TrivialTnnFixedDistributedTest, TestCustomScatterDim2) {
     }
 }
 
-TEST_F(TrivialTnnFixedDistributedTest, TestCustomScatterDim3) {
+TEST_F(Mesh1x2TrivialTnnFixedTest, TestCustomScatterDim3) {
     auto* device = &ttml::autograd::ctx().get_device();
 
     uint32_t size = 64U;

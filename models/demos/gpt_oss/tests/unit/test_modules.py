@@ -607,14 +607,16 @@ def setup_decoder_layer(setup, reference_layer, local_batch_size, seq_len, layer
     config = setup["config"]
     # Convert HF QKV weights to Meta format for RoPE compatibility
     reference_state_swizzled = convert_hf_qkv_to_meta_format(reference_state, config.head_dim)
-    max_seq_len = getattr(config, "max_position_embeddings", 131072)
     rope_scaling = rope_scaling_model_factory(config.rope_scaling)
     rope_theta = getattr(config, "rope_theta", None) or getattr(config, "default_theta", 10000.0)
     rope_setup = RotarySetup(
         device=setup["mesh_device"],
         batch_size=1,
         head_dim=config.head_dim,
-        max_seq_len=max_seq_len,
+        # Only the context-independent transformation matrices are used below.
+        # Actual position cos/sin tensors are generated separately in test_decoder.
+        # Avoid constructing four unused full-context tables during layer setup.
+        max_seq_len=1,
         rope_theta=rope_theta,
         rope_scaling=rope_scaling,
         datatype=ttnn.bfloat16,
@@ -650,7 +652,10 @@ def setup_decoder_layer(setup, reference_layer, local_batch_size, seq_len, layer
     return decoder_layer
 
 
-@parametrize_mesh_with_fabric([(1, 1), (1, 8), (4, 8)])
+# (1x4 not on a Galaxy: a 1x4 ring submesh does not come up there and breaks the session's fabric, test_factory.py)
+@parametrize_mesh_with_fabric(
+    [shape for shape in [(1, 1), (1, 4), (1, 8), (4, 8)] if shape != (1, 4) or ttnn.get_num_devices() <= 8]
+)
 @parametrize_batch_seq(
     [
         (1, 1),  # decode
@@ -706,6 +711,18 @@ def test_decoder(
         pytest test_modules.py --test-modules=attention
         pytest test_modules.py --test-modules=attention,mlp
     """
+    # The paged/unpaged dimension only changes behavior for components that touch
+    # the kv cache (attention + the full decoder layer). Skip non-kv-only paged
+    # variants before constructing the reference model and device tensors.
+    modules_to_test = set(test_modules.split(","))
+    run_all = "all" in modules_to_test
+    KV_USING_MODULES = {"attention", "decoder"}
+    if paged and not run_all and not (modules_to_test & KV_USING_MODULES):
+        pytest.skip(
+            f"paged variant only exercises kv-cache-using components ({sorted(KV_USING_MODULES)}); "
+            f"requested modules {sorted(modules_to_test)} don't touch the kv cache"
+        )
+
     mesh_shape = tuple(mesh_device.shape)
     if mesh_shape[0] == 1 and batch_size > 1:
         pytest.skip(
@@ -721,6 +738,11 @@ def test_decoder(
 
     assert batch_size == 1 or seq_len == 1, "Only single user prefill or single token decode is supported"
     is_decode = seq_len == 1
+    if is_decode and mesh_shape == (1, 4):
+        # 1x4 runs here for the prefill cases (the prefill gate's unit stage). Its decode layers are the fused batch-1
+        # path and the batched dense batch-32 path (tests/unit/test_fused_decode.py, the demos); this generic-layer
+        # setup (tokens_per_device=32) selects the dense batch-32 experts and feeds them one token.
+        pytest.skip("1x4 decode is covered by test_fused_decode.py and the 1x4 demos")
     mode = "decode" if is_decode else "prefill"
 
     setup = TestFactory.setup_test(mesh_device, use_real_weights=False)
@@ -872,23 +894,6 @@ def test_decoder(
         layout=ttnn.ROW_MAJOR_LAYOUT,
         dtype=ttnn.int32,
     )
-
-    # Parse test_modules (supports comma-separated values)
-    modules_to_test = set(test_modules.split(","))
-    run_all = "all" in modules_to_test
-
-    # The paged/unpaged dimension only changes behavior for components that touch
-    # the kv cache (attention + the full decoder layer). Skip the paged variant
-    # for runs that ask for only non-kv components — and inside ``should_test``,
-    # gate non-kv components on ``not paged`` so an "all" invocation doesn't run
-    # router / experts / mlp / rms_norm twice with identical inputs. The kv-using
-    # components still execute under both paged settings.
-    KV_USING_MODULES = {"attention", "decoder"}
-    if paged and not run_all and not (modules_to_test & KV_USING_MODULES):
-        pytest.skip(
-            f"paged variant only exercises kv-cache-using components ({sorted(KV_USING_MODULES)}); "
-            f"requested modules {sorted(modules_to_test)} don't touch the kv cache"
-        )
 
     logger.info(f"Running tests: {test_modules} (paged={paged})")
 

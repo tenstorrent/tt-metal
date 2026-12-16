@@ -3,9 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/span.hpp>
-#include <device.hpp>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include "impl/buffers/buffer_impl.hpp"
 #include <algorithm>
+#include <limits>
+#include <mutex>
 #include <optional>
 #include <stack>
 #include <type_traits>
@@ -13,32 +16,35 @@
 
 #include <tt_stl/assert.hpp>
 #include "allocator/allocator.hpp"
-#include "buffer_types.hpp"
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
 #include "dispatch.hpp"
 #include "device/device_manager.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/context/metal_env_impl.hpp"
 #include "dispatch/kernels/cq_commands.hpp"
 #include "dispatch/dispatch_settings.hpp"
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include "math.hpp"
+#include "tt-metalium/utils/math.hpp"
 #include <tt_stl/strong_type.hpp>
-#include "sub_device_types.hpp"
-#include "tt_align.hpp"
+#include "tt-metalium/mesh/sub_device_types.hpp"
 #include "tt_metal/impl/dispatch/device_command.hpp"
 #include "tt_metal/impl/dispatch/device_command_calculator.hpp"
 #include "tt_metal/impl/dispatch/topology.hpp"
 #include "tt_metal/impl/event/dispatch.hpp"
 #include "tt_metal/impl/device/dispatch.hpp"
-#include <tt-metalium/graph_tracking.hpp>
-#include <tracy/Tracy.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
+#include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
 #include <tt_stl/overloaded.hpp>
-#include "tt_metal/api/tt-metalium/experimental/pinned_memory.hpp"
-#include <umd/device/types/core_coordinates.hpp>
+#include <tt-metalium/experimental/pinned_memory.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
 
 namespace tt::tt_metal::buffer_dispatch {
+
+using experimental::per_core_allocation::get_shard_base_address;
 
 // ====== Utility Functions for Writes ======
 
@@ -86,6 +92,8 @@ public:
     uint32_t dst_page_index = 0;
     // Number of bytes to copy on the CPU at the start of the write to align the write to the host memory alignment.
     size_t alignment_prefix_bytes = 0;
+    // Bytes from one page to the next in the source; 0 means the pages are contiguous.
+    uint64_t src_page_stride = 0;
 
     InterleavedBufferWriteDispatchParams(
         const Buffer& buffer,
@@ -108,7 +116,8 @@ public:
         this->cq_id = cq_id;
         this->expected_num_workers_completed = expected_num_workers_completed;
         if (src_pinned) {
-            const uint64_t relay_alignment = MetalContext::instance().hal().get_alignment(HalMemType::HOST);
+            const uint64_t relay_alignment =
+                MetalContext::instance(extract_context_id(buffer.device())).hal().get_alignment(HalMemType::HOST);
             const uint64_t alignment_offset = src_addr % relay_alignment;
             if (alignment_offset != 0) {
                 this->alignment_prefix_bytes = relay_alignment - alignment_offset;
@@ -278,12 +287,12 @@ private:
     std::vector<uint32_t> curr_full_pages_curr_addresses;
 
     bool were_full_pages_written_in_last_write_transaction() const {
-        const int32_t page_size = this->address - this->curr_full_pages_start_address;
+        const uint32_t page_size = this->address - this->curr_full_pages_start_address;
         return page_size == this->buffer.aligned_page_size();
     }
 
     bool will_full_pages_be_written_in_next_write_transaction() const {
-        const int32_t page_size = this->address + this->page_size_to_write - this->curr_full_pages_start_address;
+        const uint32_t page_size = this->address + this->page_size_to_write - this->curr_full_pages_start_address;
         return page_size == (this->num_partial_pages_in_single_full_page * this->page_size_to_write);
     }
 
@@ -344,8 +353,8 @@ public:
     void reset_params_for_core(const CoreCoord& core, const BufferCorePageMapping& core_page_mapping) {
         this->core = core;
         this->core_page_mapping_it = core_page_mapping.begin();
-        this->address =
-            this->buffer->address() + core_page_mapping.device_start_page * this->buffer->aligned_page_size();
+        this->address = get_shard_base_address(*this->buffer, core) +
+                        core_page_mapping.device_start_page * this->buffer->aligned_page_size();
         if (this->buffer->is_dram()) {
             this->address += this->buffer->device()->allocator()->get_bank_offset(
                 BufferType::DRAM, this->buffer->device()->dram_channel_from_logical_core(core));
@@ -424,9 +433,9 @@ int32_t calculate_num_pages_available_in_cq(
     const BufferWriteDispatchParams& dispatch_params,
     const BufferDispatchConstants& dispatch_constants,
     uint32_t byte_offset_in_cq) {
-    SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
     uint32_t space_availableB = std::min(
-        dispatch_constants.issue_queue_cmd_limit - sysmem_manager.get_issue_queue_write_ptr(dispatch_params.cq_id),
+        dispatch_constants.issue_queue_cmd_limit -
+            host_cq(*dispatch_params.device, dispatch_params.cq_id).issue_queue_write_ptr(),
         dispatch_constants.max_prefetch_cmd_size);
     int32_t num_pages_available =
         (int32_t(space_availableB) - int32_t(byte_offset_in_cq)) / int32_t(dispatch_params.page_size_to_write);
@@ -434,16 +443,20 @@ int32_t calculate_num_pages_available_in_cq(
 }
 
 bool are_pages_larger_than_max_prefetch_cmd_size(const Buffer& buffer, uint32_t num_subdevices) {
-    const CoreType dispatch_core_type = MetalContext::instance().get_dispatch_core_manager().get_dispatch_core_type();
-    const uint32_t max_data_size = calculate_max_prefetch_data_size_bytes(dispatch_core_type, num_subdevices);
+    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(buffer.device()));
+    const CoreType dispatch_core_type = metal_ctx.get_dispatch_core_manager().get_dispatch_core_type();
+    const uint32_t max_data_size =
+        calculate_max_prefetch_data_size_bytes(metal_ctx, dispatch_core_type, num_subdevices);
     return buffer.aligned_page_size() > max_data_size;
 }
 
 uint32_t calculate_partial_page_size(const Buffer& buffer) {
-    const HalMemType buffer_mem_type = buffer.memory_type();
+    const HalMemType buffer_mem_type = buffer.impl().memory_type();
     const uint32_t partial_page_size = tt::align(
         DispatchSettings::BASE_PARTIAL_PAGE_SIZE_DISPATCH,
-        MetalContext::instance().hal().get_common_alignment_with_pcie(buffer_mem_type));
+        MetalContext::instance(extract_context_id(buffer.device()))
+            .hal()
+            .get_common_alignment_with_pcie(buffer_mem_type));
     return partial_page_size;
 }
 
@@ -456,21 +469,21 @@ PartialPageSpec calculate_partial_page_spec(const Buffer& buffer) {
 }
 
 // Generate dispatch constants
-BufferDispatchConstants generate_buffer_dispatch_constants(
-    const SystemMemoryManager& sysmem_manager, CoreType /*dispatch_core_type*/, uint32_t cq_id) {
+BufferDispatchConstants generate_buffer_dispatch_constants(const HostCq& cq) {
     BufferDispatchConstants buf_dispatch_constants;
 
-    buf_dispatch_constants.issue_queue_cmd_limit = sysmem_manager.get_issue_queue_limit(cq_id);
+    buf_dispatch_constants.issue_queue_cmd_limit = cq.issue_queue_limit();
     buf_dispatch_constants.max_prefetch_cmd_size =
-        MetalContext::instance().dispatch_mem_map().max_prefetch_command_size();
+        cq.backing().context().dispatch_mem_map().max_prefetch_command_size();
 
     return buf_dispatch_constants;
 }
 
-void update_offset_on_issue_wait_cmd(uint32_t& byte_offset, bool issue_wait, uint32_t num_sub_devices) {
+void update_offset_on_issue_wait_cmd(
+    const MetalContext& metal_ctx, uint32_t& byte_offset, bool issue_wait, uint32_t num_sub_devices) {
     if (issue_wait) {
         // commands prefixed with CQ_PREFETCH_CMD_RELAY_INLINE + CQ_DISPATCH_CMD_WAIT
-        byte_offset += (MetalContext::instance().hal().get_alignment(HalMemType::HOST) * num_sub_devices);
+        byte_offset += (metal_ctx.hal().get_alignment(HalMemType::HOST) * num_sub_devices);
     }
 }
 
@@ -586,16 +599,19 @@ void populate_interleaved_buffer_write_dispatch_cmds(
                 num_partial_pages_written_curr_txn += 1;
             }
         } else {
-            DeviceAddr src_address_offset = DeviceAddr(dispatch_params.total_pages_written) * buffer.page_size();
-            if (buffer.page_size() % buffer.alignment() != 0 and buffer.page_size() != buffer.size()) {
-                // If page size is not aligned, we cannot do a contiguous write
+            const uint64_t src_page_stride =
+                dispatch_params.src_page_stride != 0 ? dispatch_params.src_page_stride : buffer.page_size();
+            DeviceAddr src_address_offset = DeviceAddr(dispatch_params.total_pages_written) * src_page_stride;
+            if ((buffer.page_size() % buffer.alignment() != 0 and buffer.page_size() != buffer.size()) or
+                src_page_stride != buffer.page_size()) {
+                // If page size is not aligned, or the source pages are not contiguous, we cannot do a contiguous write
                 for (uint32_t sysmem_address_offset = 0; sysmem_address_offset < data_size_bytes;
                      sysmem_address_offset += dispatch_params.page_size_to_write) {
                     command_sequence.add_data(
                         static_cast<const char*>(src) + src_address_offset,
                         dispatch_params.data_size_to_copy,
                         dispatch_params.page_size_to_write);
-                    src_address_offset += dispatch_params.data_size_to_copy;
+                    src_address_offset += src_page_stride;
                 }
             } else {
                 command_sequence.add_data(
@@ -683,13 +699,14 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
     const BufferCorePageMapping& core_page_mapping,
     const CoreCoord& core,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
-    ZoneScoped;
+    TTZoneScopedD(DISPATCH);
     ContextId context_id = tt::tt_metal::extract_context_id(buffer.device());
-    const auto& hal = tt::tt_metal::MetalContext::instance(context_id).hal();
+    MetalContext& metal_ctx = tt::tt_metal::MetalContext::instance(context_id);
+    const auto& hal = metal_ctx.hal();
     const uint32_t pcie_alignment = hal.get_alignment(HalMemType::HOST);
     const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
 
-    SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
+    HostCq& cq = host_cq(*dispatch_params.device, dispatch_params.cq_id);
     uint32_t num_worker_counters = sub_device_ids.size();
 
     const uint8_t* src_ptr = static_cast<const uint8_t*>(src);
@@ -698,14 +715,17 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
 
     // Build sub-commands on the fly with coalescing
     std::vector<CQDispatchWritePackedLargeUnicastSubCmd> write_sub_cmds;
+    write_sub_cmds.reserve(CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_MAX_SUB_CMDS);
     std::vector<CQPrefetchRelayLinearPackedSubCmd> relay_sub_cmds;
+    relay_sub_cmds.reserve(CQ_PREFETCH_CMD_RELAY_LINEAR_PACKED_MAX_SUB_CMDS);
     uint32_t relay_stream_offset = 0;
 
     const CoreCoord virtual_core = buffer.device()->virtual_core_from_logical_core(core, buffer.core_type());
     const uint32_t noc_xy_addr = buffer.device()->get_noc_unicast_encoding(k_dispatch_downstream_noc, virtual_core);
 
     // Calculate base destination address for this core
-    uint32_t dst_base_address = buffer.address() + (core_page_mapping.device_start_page * buffer.aligned_page_size());
+    uint32_t dst_base_address =
+        get_shard_base_address(buffer, core) + (core_page_mapping.device_start_page * buffer.aligned_page_size());
     if (buffer.is_dram()) {
         dst_base_address += buffer.device()->allocator()->get_bank_offset(
             BufferType::DRAM, buffer.device()->dram_channel_from_logical_core(core));
@@ -713,21 +733,21 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
 
     // Issue wait commands once at the beginning if needed
     if (dispatch_params.issue_wait && num_worker_counters > 0) {
-        DeviceCommandCalculator calculator;
+        DeviceCommandCalculator calculator(metal_ctx);
         for (int i = 0; i < num_worker_counters; ++i) {
             calculator.add_dispatch_wait();
         }
 
         const uint32_t cmd_sequence_sizeB = calculator.write_offset_bytes();
-        void* cmd_region = sysmem_manager.issue_queue_reserve(cmd_sequence_sizeB, dispatch_params.cq_id);
-        HugepageDeviceCommand command_sequence(cmd_region, cmd_sequence_sizeB);
+        void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
+        HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
 
         for (const auto& sub_device_id : sub_device_ids) {
             auto offset_index = *sub_device_id;
             command_sequence.add_dispatch_wait(
                 CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_STREAM,
                 0,
-                MetalContext::instance().dispatch_mem_map().get_dispatch_stream_index(offset_index),
+                metal_ctx.dispatch_mem_map().get_dispatch_stream_index(offset_index),
                 dispatch_params.expected_num_workers_completed[offset_index]);
         }
 
@@ -737,9 +757,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
             cmd_sequence_sizeB,
             command_sequence.write_offset_bytes());
 
-        sysmem_manager.issue_queue_push_back(cmd_sequence_sizeB, dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_write(cmd_sequence_sizeB, dispatch_params.cq_id);
+        cq.publish(cmd_sequence_sizeB);
     }
 
     // Update total_pages_written to prevent redundant wait commands on subsequent cores
@@ -757,10 +775,10 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
         }
 
         // Use calculator to compute command sequence size
-        DeviceCommandCalculator calculator;
+        DeviceCommandCalculator calculator(metal_ctx);
         calculator.add_dispatch_write_packed_large_unicast(write_sub_cmds.size());
-        void* cmd_region = sysmem_manager.issue_queue_reserve(calculator.write_offset_bytes(), dispatch_params.cq_id);
-        HugepageDeviceCommand command_sequence(cmd_region, calculator.write_offset_bytes());
+        void* cmd_region = cq.issue_queue_reserve(calculator.write_offset_bytes());
+        HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, calculator.write_offset_bytes());
 
         // Add write packed large unicast command
         command_sequence.add_dispatch_write_packed_large_unicast(
@@ -772,9 +790,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
             calculator.write_offset_bytes(),
             command_sequence.write_offset_bytes());
 
-        sysmem_manager.issue_queue_push_back(calculator.write_offset_bytes(), dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_write(calculator.write_offset_bytes(), dispatch_params.cq_id);
+        cq.publish(calculator.write_offset_bytes());
 
         calculator.clear();
 
@@ -786,8 +802,8 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
             calculator.add_prefetch_relay_linear_packed(relay_sub_cmds.size());
         }
 
-        cmd_region = sysmem_manager.issue_queue_reserve(calculator.write_offset_bytes(), dispatch_params.cq_id);
-        HugepageDeviceCommand prefetch_command_sequence(cmd_region, calculator.write_offset_bytes());
+        cmd_region = cq.issue_queue_reserve(calculator.write_offset_bytes());
+        HugepageDeviceCommand prefetch_command_sequence(metal_ctx, cmd_region, calculator.write_offset_bytes());
 
         // Add relay linear packed command
         if (dispatch_params.remote_chip) {
@@ -804,9 +820,7 @@ void issue_sharded_buffer_pinned_dispatch_command_sequence(
             calculator.write_offset_bytes(),
             prefetch_command_sequence.write_offset_bytes());
 
-        sysmem_manager.issue_queue_push_back(calculator.write_offset_bytes(), dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_write(calculator.write_offset_bytes(), dispatch_params.cq_id);
+        cq.publish(calculator.write_offset_bytes());
 
         // Clear for next batch
         write_sub_cmds.clear();
@@ -932,13 +946,15 @@ void issue_buffer_dispatch_command_sequence(
     T& dispatch_params,
     ttsl::Span<const SubDeviceId> sub_device_ids,
     CoreType /*dispatch_core_type*/) {
+    TTZoneScopedD(DISPATCH);
     uint32_t num_worker_counters = sub_device_ids.size();
     bool use_pinned_memory = dispatch_params.use_pinned_transfer;
     uint32_t num_pages_to_write =
         use_pinned_memory ? dispatch_params.total_pages_to_write : dispatch_params.pages_per_txn;
     uint64_t data_size_bytes = uint64_t(num_pages_to_write) * dispatch_params.page_size_to_write;
 
-    tt::tt_metal::DeviceCommandCalculator calculator;
+    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(dispatch_params.device));
+    tt::tt_metal::DeviceCommandCalculator calculator(metal_ctx);
     if (dispatch_params.issue_wait) {
         for (int i = 0; i < num_worker_counters; ++i) {
             calculator.add_dispatch_wait();
@@ -962,10 +978,10 @@ void issue_buffer_dispatch_command_sequence(
     }
 
     const uint32_t cmd_sequence_sizeB = calculator.write_offset_bytes();
-    SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
-    void* cmd_region = sysmem_manager.issue_queue_reserve(cmd_sequence_sizeB, dispatch_params.cq_id);
+    HostCq& cq = host_cq(*dispatch_params.device, dispatch_params.cq_id);
+    void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
 
-    HugepageDeviceCommand command_sequence(cmd_region, cmd_sequence_sizeB);
+    HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
 
     if (dispatch_params.issue_wait) {
         for (const auto& sub_device_id : sub_device_ids) {
@@ -973,7 +989,7 @@ void issue_buffer_dispatch_command_sequence(
             command_sequence.add_dispatch_wait(
                 CQ_DISPATCH_CMD_WAIT_FLAG_WAIT_STREAM,
                 0,
-                MetalContext::instance().dispatch_mem_map().get_dispatch_stream_index(offset_index),
+                metal_ctx.dispatch_mem_map().get_dispatch_stream_index(offset_index),
                 dispatch_params.expected_num_workers_completed[offset_index]);
         }
     }
@@ -988,9 +1004,7 @@ void issue_buffer_dispatch_command_sequence(
         cmd_sequence_sizeB,
         command_sequence.write_offset_bytes());
 
-    sysmem_manager.issue_queue_push_back(cmd_sequence_sizeB, dispatch_params.cq_id);
-    sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-    sysmem_manager.fetch_queue_write(cmd_sequence_sizeB, dispatch_params.cq_id);
+    cq.publish(cmd_sequence_sizeB);
 
     if (use_pinned_memory) {
         // Send CQ_PREFETCH_CMD_RELAY_LINEAR command in a separate fetch Q entry to ensure it will be processed in
@@ -1002,8 +1016,7 @@ void issue_buffer_dispatch_command_sequence(
         uint64_t relay_data_size = (uint64_t)dispatch_params.total_pages_to_write * dispatch_params.page_size_to_write;
         if constexpr (std::is_same_v<T, InterleavedBufferWriteDispatchParams>) {
             TT_ASSERT(
-                dispatch_params.alignment_prefix_bytes % MetalContext::instance().hal().get_alignment(HalMemType::L1) ==
-                    0,
+                dispatch_params.alignment_prefix_bytes % metal_ctx.hal().get_alignment(HalMemType::L1) == 0,
                 "Alignment prefix is not aligned to L1");
             relay_src_addr += dispatch_params.alignment_prefix_bytes;
             relay_data_size -= dispatch_params.alignment_prefix_bytes;
@@ -1016,8 +1029,8 @@ void issue_buffer_dispatch_command_sequence(
             calculator.add_prefetch_relay_linear();
         }
         const uint32_t cmd_sequence_sizeB = calculator.write_offset_bytes();
-        void* cmd_region = sysmem_manager.issue_queue_reserve(cmd_sequence_sizeB, dispatch_params.cq_id);
-        HugepageDeviceCommand command_sequence(cmd_region, cmd_sequence_sizeB);
+        void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
+        HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
 
         if (dispatch_params.remote_chip) {
             command_sequence.add_prefetch_relay_linear_h(
@@ -1026,9 +1039,7 @@ void issue_buffer_dispatch_command_sequence(
             command_sequence.add_prefetch_relay_linear(
                 dispatch_params.pinned_src_noc_xy, relay_data_size, relay_src_addr);
         }
-        sysmem_manager.issue_queue_push_back(cmd_sequence_sizeB, dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-        sysmem_manager.fetch_queue_write(cmd_sequence_sizeB, dispatch_params.cq_id);
+        cq.publish(cmd_sequence_sizeB);
     }
 }
 
@@ -1040,13 +1051,15 @@ void write_interleaved_buffer_to_device(
     const BufferDispatchConstants& buf_dispatch_constants,
     ttsl::Span<const SubDeviceId> sub_device_ids,
     CoreType dispatch_core_type) {
+    TTZoneScopedD(DISPATCH);
     bool use_pinned_memory = dispatch_params.use_pinned_transfer;
 
+    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(dispatch_params.device));
     // data appended after CQ_PREFETCH_CMD_RELAY_INLINE + CQ_DISPATCH_CMD_WRITE_PAGED
-    uint32_t byte_offset_in_cq = MetalContext::instance().hal().get_alignment(HalMemType::HOST);
+    uint32_t byte_offset_in_cq = metal_ctx.hal().get_alignment(HalMemType::HOST);
 
     dispatch_params.calculate_issue_wait();
-    update_offset_on_issue_wait_cmd(byte_offset_in_cq, dispatch_params.issue_wait, sub_device_ids.size());
+    update_offset_on_issue_wait_cmd(metal_ctx, byte_offset_in_cq, dispatch_params.issue_wait, sub_device_ids.size());
 
     if (use_pinned_memory) {
         if (dispatch_params.is_page_offset_out_of_bounds()) {
@@ -1064,8 +1077,7 @@ void write_interleaved_buffer_to_device(
             const int32_t num_pages_available_in_cq =
                 calculate_num_pages_available_in_cq(dispatch_params, buf_dispatch_constants, byte_offset_in_cq);
             if (num_pages_available_in_cq <= 0) {
-                SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
-                sysmem_manager.wrap_issue_queue_wr_ptr(dispatch_params.cq_id);
+                host_cq(*dispatch_params.device, dispatch_params.cq_id).wrap_issue_queue_wr_ptr();
                 continue;
             }
 
@@ -1089,6 +1101,7 @@ void write_sharded_buffer_to_core(
     ttsl::Span<const SubDeviceId> sub_device_ids,
     const CoreCoord core,
     CoreType dispatch_core_type) {
+    TTZoneScopedD(DISPATCH);
     // Skip writing the padded pages along the bottom
     // Currently since writing sharded tensors uses write_linear, we write the padded pages on width
     // Alternative write each page row into separate commands, or have a strided linear write
@@ -1107,17 +1120,18 @@ void write_sharded_buffer_to_core(
         issue_sharded_buffer_pinned_dispatch_command_sequence(
             src, buffer, dispatch_params, core_page_mapping, core, sub_device_ids);
     } else {
-        DeviceCommandCalculator calculator;
+        MetalContext& metal_ctx = MetalContext::instance(extract_context_id(buffer.device()));
+        DeviceCommandCalculator calculator(metal_ctx);
         calculator.add_dispatch_write_linear<true, false>(0);
         uint32_t data_offset_bytes = calculator.write_offset_bytes();
-        update_offset_on_issue_wait_cmd(data_offset_bytes, dispatch_params.issue_wait, sub_device_ids.size());
+        update_offset_on_issue_wait_cmd(
+            metal_ctx, data_offset_bytes, dispatch_params.issue_wait, sub_device_ids.size());
 
         while (dispatch_params.core_num_pages_remaining_to_write != 0) {
             const int32_t num_pages_available_in_cq =
                 calculate_num_pages_available_in_cq(dispatch_params, buf_dispatch_constants, data_offset_bytes);
             if (num_pages_available_in_cq <= 0) {
-                SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
-                sysmem_manager.wrap_issue_queue_wr_ptr(dispatch_params.cq_id);
+                host_cq(*dispatch_params.device, dispatch_params.cq_id).wrap_issue_queue_wr_ptr();
                 continue;
             }
 
@@ -1139,8 +1153,9 @@ bool write_to_device_buffer(
     CoreType dispatch_core_type,
     ttsl::Span<const SubDeviceId> sub_device_ids,
     const std::shared_ptr<experimental::PinnedMemory>& pinned_memory,
-    const CoreRangeSet* logical_core_filter) {
-    SystemMemoryManager& sysmem_manager = buffer.device()->sysmem_manager();
+    const CoreRangeSet* logical_core_filter,
+    uint64_t src_page_stride) {
+    TTZoneScopedD(DISPATCH);
     ContextId context_id = tt::tt_metal::extract_context_id(buffer.device());
     const auto& hal = tt::tt_metal::MetalContext::instance(context_id).hal();
 
@@ -1149,44 +1164,61 @@ bool write_to_device_buffer(
     }
 
     const BufferDispatchConstants buf_dispatch_constants =
-        generate_buffer_dispatch_constants(sysmem_manager, dispatch_core_type, cq_id);
+        generate_buffer_dispatch_constants(host_cq(*buffer.device(), cq_id));
 
     // TODO: When writing to L1, modify this function to use enqueue_write_to_core
     // Determine whether pinned direct read is feasible, and derive src noc params
     const bool is_unpadded = (buffer.page_size() == buffer.aligned_page_size());
+    TT_FATAL(
+        src_page_stride == 0 || (!is_sharded(buffer.buffer_layout()) && pinned_memory == nullptr),
+        "A source page stride is supported for unpinned writes to interleaved buffers only");
     const bool has_pinned_inputs = (src != nullptr && pinned_memory != nullptr);
+    // The pinned interleaved path sends the whole buffer in one write_paged command, whose byte length the dispatcher
+    // computes in 32 bits.
+    const bool fits_in_one_paged_write = buffer.size() <= std::numeric_limits<uint32_t>::max();
     uint32_t pinned_src_noc_xy = 0;
     uint64_t pinned_src_addr = 0;
     bool use_pinned_transfer = false;
     bool remote_chip = false;
-    if (has_pinned_inputs && is_unpadded && !is_sharded(buffer.buffer_layout())) {
+    if (has_pinned_inputs && is_unpadded && fits_in_one_paged_write && !is_sharded(buffer.buffer_layout())) {
         auto device_id = buffer.device()->id();
         auto noc_addr_pair_opt = pinned_memory->get_noc_addr(device_id);
         if (noc_addr_pair_opt.has_value()) {
             remote_chip = noc_addr_pair_opt->device_id != device_id;
             const uint64_t pinned_noc_base = noc_addr_pair_opt->addr;
             const uint8_t* pinned_host_base = static_cast<const uint8_t*>(pinned_memory->get_host_ptr());
-            const uint8_t* src_ptr = static_cast<const uint8_t*>(src);
             const uint64_t pinned_size = pinned_memory->get_buffer_size();
-            auto region = buffer.root_buffer_region();
-            const uint8_t* src_region_start = src_ptr + region.offset;
-            const uint8_t* src_region_end = src_region_start + region.size;
+            // ``src`` holds this buffer's bytes only, as in the copy path: byte 0 of a view is ``src[0]``, wherever
+            // the view sits in its root buffer.
+            const uint8_t* src_region_start = static_cast<const uint8_t*>(src);
+            const uint8_t* src_region_end = src_region_start + buffer.size();
             // Check against L1 alignment because we need the copy from the prefetcher to the dispatcher to be aligned.
-            if (reinterpret_cast<uintptr_t>(src_region_start) % hal.get_read_alignment(HalMemType::L1) != 0) {
-                log_info(
-                    tt::LogMetal,
-                    "Pinned source memory start address {:#x} must be aligned {} B",
-                    reinterpret_cast<uintptr_t>(src_region_start),
-                    hal.get_read_alignment(HalMemType::HOST));
+            const uint32_t pinned_src_alignment = hal.get_read_alignment(HalMemType::L1);
+            if (reinterpret_cast<uintptr_t>(src_region_start) % pinned_src_alignment != 0) {
+                // Once per process: buffer writes run inside per-step model loops.
+                static std::once_flag unaligned_pinned_src_warned;
+                std::call_once(unaligned_pinned_src_warned, [&] {
+                    log_info(
+                        tt::LogMetal,
+                        "Pinned source memory start address {:#x} must be aligned to {} B to be read directly by the "
+                        "device; copying through the command queue instead. This message is emitted once per process.",
+                        reinterpret_cast<uintptr_t>(src_region_start),
+                        pinned_src_alignment);
+                });
             } else if ((src_region_start < pinned_host_base) or (pinned_host_base + pinned_size < src_region_end)) {
-                log_info(
-                    tt::LogMetal,
-                    "Pinned memory region must contain source buffer region: pinned region start:{:#X} end:{:#X} src "
-                    "start:{:#X} end:{:#X}",
-                    reinterpret_cast<uintptr_t>(pinned_host_base),
-                    reinterpret_cast<uintptr_t>(pinned_host_base + pinned_size),
-                    reinterpret_cast<uintptr_t>(src_region_start),
-                    reinterpret_cast<uintptr_t>(src_region_end));
+                // Once per process: buffer writes run inside per-step model loops.
+                static std::once_flag pinned_src_out_of_region_warned;
+                std::call_once(pinned_src_out_of_region_warned, [&] {
+                    log_info(
+                        tt::LogMetal,
+                        "Pinned memory region must contain source buffer region: pinned region start:{:#X} end:{:#X} "
+                        "src start:{:#X} end:{:#X}; copying through the command queue instead. This message is "
+                        "emitted once per process.",
+                        reinterpret_cast<uintptr_t>(pinned_host_base),
+                        reinterpret_cast<uintptr_t>(pinned_host_base + pinned_size),
+                        reinterpret_cast<uintptr_t>(src_region_start),
+                        reinterpret_cast<uintptr_t>(src_region_end));
+                });
             } else {
                 const uint64_t src_offset_base = static_cast<uintptr_t>(src_region_start - pinned_host_base);
                 pinned_src_addr = pinned_noc_base + src_offset_base;
@@ -1236,8 +1268,8 @@ bool write_to_device_buffer(
                         for (const BufferCorePageMapping& core_page_mapping :
                              buffer_page_mapping->core_page_mappings[core_id]) {
                             // Check destination L1 address alignment
-                            uint32_t dst_address =
-                                buffer.address() + (core_page_mapping.device_start_page * buffer.aligned_page_size());
+                            uint32_t dst_address = get_shard_base_address(buffer, cores[core_id]) +
+                                                   (core_page_mapping.device_start_page * buffer.aligned_page_size());
                             if (buffer.is_dram()) {
                                 dst_address += buffer.device()->allocator()->get_bank_offset(
                                     BufferType::DRAM, buffer.device()->dram_channel_from_logical_core(cores[core_id]));
@@ -1330,8 +1362,8 @@ bool write_to_device_buffer(
         // Empty filter -> no-op (consistent with the sharded path); nothing was actually written.
         return false;
     }
-    auto root_buffer = buffer.root_buffer();
-    auto region = buffer.root_buffer_region();
+    auto root_buffer = buffer.impl().root_buffer(buffer);
+    auto region = buffer.impl().root_buffer_region();
     InterleavedBufferWriteDispatchParamsVariant dispatch_params_variant = initialize_interleaved_buf_dispatch_params(
         *root_buffer,
         cq_id,
@@ -1351,6 +1383,12 @@ bool write_to_device_buffer(
         },
         dispatch_params_variant);
     TT_ASSERT(dispatch_params != nullptr);
+    TT_FATAL(
+        src_page_stride == 0 || (src_page_stride >= buffer.page_size() && !dispatch_params->write_large_pages()),
+        "Source page stride {} must be at least the page size {}, and the pages must fit one prefetch command",
+        src_page_stride,
+        buffer.page_size());
+    dispatch_params->src_page_stride = src_page_stride;
 
     write_interleaved_buffer_to_device(
         src, *dispatch_params, *root_buffer, buf_dispatch_constants, sub_device_ids, dispatch_core_type);
@@ -1381,8 +1419,8 @@ ShardedBufferReadDispatchParams initialize_sharded_buf_read_dispatch_params(
 
 BufferReadDispatchParams initialize_interleaved_buf_read_dispatch_params(
     Buffer& buffer, uint32_t cq_id, ttsl::Span<const uint32_t> expected_num_workers_completed) {
-    auto root_buffer = buffer.root_buffer();
-    const BufferRegion region = buffer.root_buffer_region();
+    auto root_buffer = buffer.impl().root_buffer(buffer);
+    const BufferRegion region = buffer.impl().root_buffer_region();
     IDevice* device = root_buffer->device();
 
     BufferReadDispatchParams dispatch_params;
@@ -1403,21 +1441,19 @@ BufferReadDispatchParams initialize_interleaved_buf_read_dispatch_params(
 // Issue dispatch commands for forwarding device buffer data to the Completion Queue
 template <typename T>
 void issue_read_buffer_dispatch_command_sequence(
-    Buffer& buffer,
-    T& dispatch_params,
-    ttsl::Span<const SubDeviceId> sub_device_ids,
-    CoreType /*dispatch_core_type*/) {
+    Buffer& buffer, T& dispatch_params, ttsl::Span<const SubDeviceId> sub_device_ids, CoreType /*dispatch_core_type*/) {
     if (tt::tt_metal::GraphTracker::instance().hook_read_from_device(&buffer)) {
         return;
     }
 
     ContextId context_id = tt::tt_metal::extract_context_id(buffer.device());
-    const auto& hal = tt::tt_metal::MetalContext::instance(context_id).hal();
+    MetalContext& metal_ctx = tt::tt_metal::MetalContext::instance(context_id);
+    const auto& hal = metal_ctx.hal();
 
-    SystemMemoryManager& sysmem_manager = dispatch_params.device->sysmem_manager();
+    HostCq& cq = host_cq(*dispatch_params.device, dispatch_params.cq_id);
 
-    // Mock/emulated devices don't have real hardware to read from, skip actual dispatch
-    if (tt::tt_metal::MetalContext::instance(sysmem_manager.get_context_id()).get_cluster().is_mock_or_emulated()) {
+    // Devices without dispatch firmware have no completion queue to read from
+    if (!cq.backing().env().get_cluster().runs_dispatch_firmware()) {
         return;
     }
 
@@ -1425,7 +1461,10 @@ void issue_read_buffer_dispatch_command_sequence(
 
     // Precompute whether pinned direct write is feasible, and derive dst noc params
     const bool is_unpadded = (buffer.page_size() == dispatch_params.padded_page_size);
-    const bool has_pinned_inputs = (dispatch_params.dst != nullptr && dispatch_params.pinned_memory != nullptr);
+    // A direct D2H transfer writes the host mapping, so device-read-only mappings must use the regular host path.
+    const bool has_pinned_inputs =
+        dispatch_params.dst != nullptr && dispatch_params.pinned_memory != nullptr &&
+        dispatch_params.pinned_memory->get_device_access() == experimental::PinnedMemoryDeviceAccess::ReadWrite;
     const uint64_t xfer_bytes = static_cast<uint64_t>(dispatch_params.pages_per_txn) * dispatch_params.padded_page_size;
     bool use_pinned_transfer = false;
     uint32_t pinned_dst_noc_xy = 0;
@@ -1452,7 +1491,7 @@ void issue_read_buffer_dispatch_command_sequence(
     }
 
     // Build calculator with the chosen path
-    tt::tt_metal::DeviceCommandCalculator calculator;
+    tt::tt_metal::DeviceCommandCalculator calculator(metal_ctx);
     for (uint32_t i = 0; i < num_worker_counters; ++i) {
         calculator.add_dispatch_wait();
     }
@@ -1473,8 +1512,8 @@ void issue_read_buffer_dispatch_command_sequence(
     }
     const uint32_t cmd_sequence_sizeB = calculator.write_offset_bytes();
 
-    void* cmd_region = sysmem_manager.issue_queue_reserve(cmd_sequence_sizeB, dispatch_params.cq_id);
-    HugepageDeviceCommand command_sequence(cmd_region, cmd_sequence_sizeB);
+    void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
+    HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
 
     uint32_t last_index = num_worker_counters - 1;
     // We only need the write barrier + prefetch stall for the last wait cmd
@@ -1521,9 +1560,7 @@ void issue_read_buffer_dispatch_command_sequence(
     // Mark whether completion read is needed
     dispatch_params.requires_completion_read = !use_pinned_transfer;
 
-    sysmem_manager.issue_queue_push_back(cmd_sequence_sizeB, dispatch_params.cq_id);
-    sysmem_manager.fetch_queue_reserve_back(dispatch_params.cq_id);
-    sysmem_manager.fetch_queue_write(cmd_sequence_sizeB, dispatch_params.cq_id);
+    cq.publish(cmd_sequence_sizeB);
 }
 
 // Top level functions to copy device buffers into the completion queue
@@ -1535,7 +1572,7 @@ void copy_sharded_buffer_from_core_to_completion_queue(
     ttsl::Span<const SubDeviceId> sub_device_ids,
     const CoreCoord core,
     CoreType dispatch_core_type) {
-    auto address = buffer.address();
+    auto address = get_shard_base_address(buffer, core);
 
     if (buffer.is_dram()) {
         address += buffer.device()->allocator()->get_bank_offset(
@@ -1580,26 +1617,26 @@ void copy_interleaved_buffer_to_completion_queue(
 }
 
 // Functions used to copy buffer data from completion queue into user space
-std::shared_ptr<tt::tt_metal::CompletionReaderVariant> generate_sharded_buffer_read_descriptor(
+ReadBufferDescriptor generate_sharded_buffer_read_descriptor(
     void* dst, ShardedBufferReadDispatchParams& dispatch_params, Buffer& buffer) {
     // Increment the src_page_index after the Read Buffer Descriptor has been populated
     // for the current core/txn
     dispatch_params.src_page_index += dispatch_params.pages_per_txn;
-    return std::make_shared<tt::tt_metal::CompletionReaderVariant>(
-        std::in_place_type<tt::tt_metal::ReadBufferDescriptor>,
+    // Not owning: the caller makes the last descriptor of a read own the mapping.
+    return ReadBufferDescriptor(
         buffer.page_size(),
         dispatch_params.padded_page_size,
         dst,
         dispatch_params.unpadded_dst_offset,
         dispatch_params.pages_per_txn,
-        dispatch_params.buffer_page_mapping,
+        std::shared_ptr<const BufferPageMapping>(
+            std::shared_ptr<const void>(), dispatch_params.buffer_page_mapping.get()),
         dispatch_params.core_page_mapping);
 }
 
-std::shared_ptr<tt::tt_metal::CompletionReaderVariant> generate_interleaved_buffer_read_descriptor(
+ReadBufferDescriptor generate_interleaved_buffer_read_descriptor(
     void* dst, const BufferReadDispatchParams& dispatch_params, Buffer& buffer) {
-    return std::make_shared<tt::tt_metal::CompletionReaderVariant>(
-        std::in_place_type<tt::tt_metal::ReadBufferDescriptor>,
+    return ReadBufferDescriptor(
         buffer.page_size(),
         dispatch_params.padded_page_size,
         dst,
@@ -1607,37 +1644,9 @@ std::shared_ptr<tt::tt_metal::CompletionReaderVariant> generate_interleaved_buff
         dispatch_params.total_pages_read);
 }
 
-void read_completion_queue(
-    void* dst,
-    uint32_t size_bytes,
-    ChipId device_id,
-    uint16_t channel,
-    uint32_t completion_q_read_ptr,
-    uint32_t completion_q_data_offset,
-    const SystemMemoryManager& sysmem_manager) {
-    if (sysmem_manager.is_dram_backed()) {
-        const uint32_t dram_channel = tt::tt_metal::MetalContext::instance(sysmem_manager.get_context_id())
-                                          .device_manager()
-                                          ->get_active_device(device_id)
-                                          ->allocator_impl()
-                                          ->get_dram_channel_from_bank_id(sysmem_manager.get_dram_region_bank_id());
-        tt::tt_metal::MetalContext::instance(sysmem_manager.get_context_id())
-            .get_cluster()
-            .read_dram_vec(dst, size_bytes, device_id, dram_channel, completion_q_read_ptr + completion_q_data_offset);
-    } else {
-        tt::tt_metal::MetalContext::instance(sysmem_manager.get_context_id())
-            .get_cluster()
-            .read_sysmem(dst, size_bytes, completion_q_read_ptr + completion_q_data_offset, device_id, channel);
-    }
-}
-
 void copy_completion_queue_data_into_user_space(
-    const ReadBufferDescriptor& read_buffer_descriptor,
-    ChipId mmio_device_id,
-    uint16_t channel,
-    uint32_t cq_id,
-    SystemMemoryManager& sysmem_manager,
-    std::atomic<bool>& exit_condition) {
+    const ReadBufferDescriptor& read_buffer_descriptor, HostCq& cq, std::atomic<bool>& exit_condition) {
+    TTZoneScopedD(DISPATCH);
     const auto& [page_size, padded_page_size, buffer_page_mapping, core_page_mapping, dst, dst_offset, num_pages_read] =
         read_buffer_descriptor;
     const DeviceAddr padded_num_bytes = ((DeviceAddr)num_pages_read * padded_page_size) + sizeof(CQDispatchCmd);
@@ -1657,8 +1666,7 @@ void copy_completion_queue_data_into_user_space(
     }
 
     while (remaining_bytes_to_read != 0) {
-        uint32_t completion_queue_write_ptr_and_toggle =
-            sysmem_manager.completion_queue_wait_front(cq_id, exit_condition);
+        uint32_t completion_queue_write_ptr_and_toggle = cq.completion_queue_wait_front(exit_condition);
 
         if (exit_condition) {
             break;
@@ -1666,8 +1674,8 @@ void copy_completion_queue_data_into_user_space(
 
         uint32_t completion_q_write_ptr = (completion_queue_write_ptr_and_toggle & 0x7fffffff) << 4;
         uint32_t completion_q_write_toggle = completion_queue_write_ptr_and_toggle >> (31);
-        uint32_t completion_q_read_ptr = sysmem_manager.get_completion_queue_read_ptr(cq_id);
-        uint32_t completion_q_read_toggle = sysmem_manager.get_completion_queue_read_toggle(cq_id);
+        uint32_t completion_q_read_ptr = cq.completion_queue_read_ptr();
+        uint32_t completion_q_read_toggle = cq.completion_queue_read_toggle();
 
         uint32_t bytes_avail_in_completion_queue;
         if (completion_q_write_ptr > completion_q_read_ptr and completion_q_write_toggle == completion_q_read_toggle) {
@@ -1675,7 +1683,7 @@ void copy_completion_queue_data_into_user_space(
         } else {
             // Completion queue write pointer on device wrapped but read pointer is lagging behind.
             //  In this case read up until the end of the completion queue first
-            bytes_avail_in_completion_queue = sysmem_manager.get_completion_queue_limit(cq_id) - completion_q_read_ptr;
+            bytes_avail_in_completion_queue = cq.completion_queue_limit() - completion_q_read_ptr;
         }
 
         // completion queue write ptr on device could have wrapped but our read ptr is lagging behind
@@ -1689,14 +1697,8 @@ void copy_completion_queue_data_into_user_space(
             void* contiguous_dst = (void*)(uint64_t(dst) + contig_dst_offset);
             if (page_size == padded_page_size) {
                 uint32_t data_bytes_xfered = bytes_xfered - offset_in_completion_q_data;
-                read_completion_queue(
-                    contiguous_dst,
-                    data_bytes_xfered,
-                    mmio_device_id,
-                    channel,
-                    completion_q_read_ptr,
-                    offset_in_completion_q_data,
-                    sysmem_manager);
+                cq.backing().read_cq_memory(
+                    contiguous_dst, data_bytes_xfered, completion_q_read_ptr + offset_in_completion_q_data);
                 contig_dst_offset += data_bytes_xfered;
                 offset_in_completion_q_data = 0;
             } else {
@@ -1740,14 +1742,10 @@ void copy_completion_queue_data_into_user_space(
                         num_bytes_to_copy = page_size;
                     }
 
-                    read_completion_queue(
+                    cq.backing().read_cq_memory(
                         (char*)(uint64_t(contiguous_dst) + dst_offset_bytes),
                         num_bytes_to_copy,
-                        mmio_device_id,
-                        channel,
-                        completion_q_read_ptr,
-                        src_offset_bytes,
-                        sysmem_manager);
+                        completion_q_read_ptr + src_offset_bytes);
 
                     src_offset_bytes += src_offset_increment;
                     dst_offset_bytes += num_bytes_to_copy;
@@ -1815,26 +1813,21 @@ void copy_completion_queue_data_into_user_space(
                     }
                 }
 
-                read_completion_queue(
+                cq.backing().read_cq_memory(
                     (char*)(uint64_t(dst) + dst_offset_bytes),
                     num_bytes_to_copy,
-                    mmio_device_id,
-                    channel,
-                    completion_q_read_ptr,
-                    src_offset_bytes,
-                    sysmem_manager);
+                    completion_q_read_ptr + src_offset_bytes);
 
                 src_offset_bytes += src_offset_increment;
             }
             dst_offset_bytes += num_bytes_to_copy;
             contig_dst_offset = dst_offset_bytes;
         }
-        sysmem_manager.completion_queue_pop_front(num_pages_xfered, cq_id);
+        cq.completion_queue_pop_front(num_pages_xfered);
     }
 }
 
-ttsl::Span<const SubDeviceId> select_sub_device_ids(
-    IDevice* device, ttsl::Span<const SubDeviceId> sub_device_ids) {
+ttsl::Span<const SubDeviceId> select_sub_device_ids(IDevice* device, ttsl::Span<const SubDeviceId> sub_device_ids) {
     if (sub_device_ids.empty()) {
         return device->get_sub_device_stall_group();
     }

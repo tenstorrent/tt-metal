@@ -12,7 +12,7 @@ from transformers import AutoConfig
 import ttnn
 from models.demos.deepseek_v3.tt.ccl import CCL
 from models.demos.deepseek_v3.utils.test_utils import get_valid_system_names, load_state_dict, system_name_to_mesh_shape
-from tests.scripts.common import get_updated_device_params
+from tt_py_test_utils_common.device_params import get_updated_device_params
 
 RESET_WEIGHT_CACHE_OPTION = "--recalculate-weights"
 
@@ -173,20 +173,21 @@ def state_dict(model_path):
     yield load_state_dict(model_path, "")
 
 
+def _clear_requested_state_dict_cache(request):
+    if "state_dict" in request.fixturenames:
+        request.getfixturevalue("state_dict").clear_cache()
+
+
 @pytest.fixture(scope="function", autouse=True)
 def clear_state_dict_cache(request):
     """
     Clear the LazyStateDict cache after each test to prevent memory accumulation.
     This preserves file handles (mmap benefits) while freeing tensor memory.
     """
-    # Check if state_dict is requested by this test
-    if "state_dict" not in request.fixturenames:
-        yield
-        return
-
-    state_dict = request.getfixturevalue("state_dict")
     yield
-    state_dict.clear_cache()
+
+    # Check after the test because it may request state_dict dynamically.
+    _clear_requested_state_dict_cache(request)
 
 
 @pytest.fixture(scope="session")

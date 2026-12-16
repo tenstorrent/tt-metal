@@ -9,6 +9,8 @@
 #include <variant>
 
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/types.hpp"
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "padded_slice_device_operation_types.hpp"
 #include "padded_slice_rm_program_factory.hpp"
 #include "padded_slice_tile_program_factory.hpp"
@@ -18,7 +20,7 @@ namespace ttnn::experimental::prim {
 struct PaddedSliceDeviceOperation {
     using operation_attributes_t = PaddedSliceParams;
     using tensor_args_t = PaddedSliceInputs;
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
     using program_factory_t = std::variant<PaddedSliceRMProgramFactory, PaddedSliceTileProgramFactory>;
 
@@ -42,6 +44,7 @@ ttnn::experimental::prim::PaddedSliceDeviceOperation::tensor_return_value_t padd
     const ttnn::Shape& padded_slice_end,
     const ttnn::Shape& step,
     const MemoryConfig& output_mem_config,
-    const std::optional<Tensor>& preallocated_output = std::nullopt);
+    const std::optional<Tensor>& preallocated_output = std::nullopt,
+    const std::optional<float>& pad_value = std::nullopt);
 
 }  // namespace ttnn::prim

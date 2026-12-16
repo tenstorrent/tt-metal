@@ -14,15 +14,14 @@ void MorehNllLossStep1DeviceOperation::validate_inputs(
     const auto& weight_tensor = tensor_args.weight_tensor;
 
     TT_FATAL(target_tensor.storage_type() == StorageType::DEVICE, "Operands to nll_loss need to be on device!");
-    TT_FATAL(target_tensor.buffer() != nullptr, "Operands to nll_loss need to be allocated in buffers on device!");
+    TT_FATAL(target_tensor.is_allocated(), "Operands to nll_loss need to be allocated in buffers on device!");
     TT_FATAL((target_tensor.layout() == Layout::TILE), "target_tensor to nll_loss must be tilized");
 
     if (weight_tensor.has_value()) {
         TT_FATAL(
             weight_tensor.value().storage_type() == StorageType::DEVICE, "Operands to nll_loss need to be on device!");
         TT_FATAL(
-            weight_tensor.value().buffer() != nullptr,
-            "Operands to nll_loss need to be allocated in buffers on device!");
+            weight_tensor.value().is_allocated(), "Operands to nll_loss need to be allocated in buffers on device!");
         TT_FATAL(weight_tensor.value().dtype() == DataType::BFLOAT16, "weight tensor dtype must be bfloat16");
     }
 }
@@ -35,7 +34,7 @@ void MorehNllLossStep1DeviceOperation::validate_on_program_cache_miss(
 MorehNllLossStep1DeviceOperation::spec_return_value_t MorehNllLossStep1DeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& target_tensor = tensor_args.target_tensor;
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         target_tensor.logical_shape(),
         tt::tt_metal::TensorLayout(
             operation_attributes.dtype, tt::tt_metal::PageConfig(Layout::TILE), operation_attributes.memory_config));

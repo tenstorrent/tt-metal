@@ -8,40 +8,47 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/addcmul.h"
 #include "api/compute/eltwise_unary/addcdiv.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
-    uint32_t scalar_arg = get_arg_val<uint32_t>(3);
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);  // set to 1
+    compute_kernel_hw_startup(dfb::in_a, dfb::out);
 
-    CircularBuffer cb_in0(tt::CBIndex::c_0);  // input_a
-    CircularBuffer cb_in1(tt::CBIndex::c_1);  // input_b
-    CircularBuffer cb_in2(tt::CBIndex::c_2);  // input_c
-    CircularBuffer cb_out(tt::CBIndex::c_3);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    uint32_t scalar_arg = get_arg(args::scalar_arg);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);  // set to 1
 
-    unary_op_init_common(cb_in0.get_cb_id(), cb_out.get_cb_id());
+    DataflowBuffer dfb_in0(dfb::in_a);  // input_a
+    DataflowBuffer dfb_in1(dfb::in_b);  // input_b
+    DataflowBuffer dfb_in2(dfb::in_c);  // input_c
+    DataflowBuffer dfb_out(dfb::out);
+
+    copy_init(dfb::in_a);
 
     for (uint32_t tile_id = 0; tile_id < num_tiles; ++tile_id) {
-        cb_in0.wait_front(num_tiles_per_cycle);
-        cb_in1.wait_front(num_tiles_per_cycle);
-        cb_in2.wait_front(num_tiles_per_cycle);
+        dfb_in0.wait_front(num_tiles_per_cycle);
+        dfb_in1.wait_front(num_tiles_per_cycle);
+        dfb_in2.wait_front(num_tiles_per_cycle);
 
-        cb_out.reserve_back(num_tiles_per_cycle);
+        dfb_out.reserve_back(num_tiles_per_cycle);
 
         tile_regs_acquire();
 
-        copy_tile_init(cb_in0.get_cb_id());
-        copy_tile(cb_in0.get_cb_id(), 0 /*in_tile_index*/, 0 /*dst_tile_index*/);
+        copy_init(dfb::in_a);
+        copy_tile(dfb::in_a, 0 /*in_tile_index*/, 0 /*dst_tile_index*/);
 
-        copy_tile_init(cb_in1.get_cb_id());
-        copy_tile(cb_in1.get_cb_id(), 0 /*in_tile_index*/, 1 /*dst_tile_index*/);
+        reconfig_data_format_srca(dfb::in_a, dfb::in_b);
+        copy_init(dfb::in_b);
+        copy_tile(dfb::in_b, 0 /*in_tile_index*/, 1 /*dst_tile_index*/);
 
-        copy_tile_init(cb_in2.get_cb_id());
-        copy_tile(cb_in2.get_cb_id(), 0 /*in_tile_index*/, 2 /*dst_tile_index*/);
+        reconfig_data_format_srca(dfb::in_b, dfb::in_c);
+        copy_init(dfb::in_c);
+        copy_tile(dfb::in_c, 0 /*in_tile_index*/, 2 /*dst_tile_index*/);
+        reconfig_data_format_srca(dfb::in_c, dfb::in_a);
 
         TERNARY_SFPU_OP_INIT();
         TERNARY_SFPU_OP_FUNC(0, 1, 2, 0, scalar_arg);
@@ -49,13 +56,13 @@ void kernel_main() {
         tile_regs_commit();
         tile_regs_wait();
 
-        pack_tile(0, cb_out.get_cb_id());
+        pack_tile(0, dfb::out);
 
         tile_regs_release();
 
-        cb_out.push_back(num_tiles_per_cycle);
-        cb_in0.pop_front(num_tiles_per_cycle);
-        cb_in1.pop_front(num_tiles_per_cycle);
-        cb_in2.pop_front(num_tiles_per_cycle);
+        dfb_out.push_back(num_tiles_per_cycle);
+        dfb_in0.pop_front(num_tiles_per_cycle);
+        dfb_in1.pop_front(num_tiles_per_cycle);
+        dfb_in2.pop_front(num_tiles_per_cycle);
     }
 }

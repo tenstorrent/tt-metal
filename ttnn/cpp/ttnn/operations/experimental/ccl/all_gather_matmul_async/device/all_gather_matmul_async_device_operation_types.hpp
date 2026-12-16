@@ -14,7 +14,7 @@
 #include <tuple>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt_stl/reflection.hpp>
 
 namespace ttnn::experimental::prim {
@@ -41,6 +41,6 @@ struct AllGatherMatmulAsyncInputs {
 };
 
 using AllGatherMatmulAsyncResult = std::vector<Tensor>;
-using AllGatherMatmulAsyncResultSpec = std::vector<ttnn::TensorSpec>;
+using AllGatherMatmulAsyncResultSpec = std::vector<tt::tt_metal::TensorSpec>;
 
 }  // namespace ttnn::experimental::prim

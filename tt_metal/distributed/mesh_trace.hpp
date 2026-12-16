@@ -4,8 +4,8 @@
 
 #pragma once
 
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_trace_id.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 #include "trace/trace_buffer.hpp"
 
 namespace tt::tt_metal::distributed {
@@ -21,6 +21,13 @@ namespace tt::tt_metal::distributed {
 struct MeshTraceData {
     MeshCoordinateRange device_range = MeshCoordinateRange(MeshShape(0, 0));
     std::vector<uint32_t> data;
+    // Per-device runtime args: words of `data` that differ on one device of the range (byte offset in `data`).
+    struct DevicePatch {
+        MeshCoordinate device;
+        uint32_t byte_offset;
+        std::vector<uint32_t> words;
+    };
+    std::vector<DevicePatch> device_patches;
 };
 
 // Wrapper around the MeshTraceData. Captures the complete state of a MeshTrace
@@ -45,6 +52,8 @@ struct MeshTraceBuffer {
     // The MeshBuffer this trace will be serialized to, before being run on a
     // MeshDevice
     std::shared_ptr<MeshBuffer> mesh_buffer = nullptr;
+    // Highest DRAM address that may be accessed when this trace is replayed.
+    DeviceAddr dram_high_water_mark = 0;
 
     ~MeshTraceBuffer();
 };
@@ -65,7 +74,8 @@ public:
         MeshCommandQueue& mesh_cq,
         std::shared_ptr<MeshTraceBuffer>& trace_buffer,
         DeviceAddr dram_allocation_high_water_mark = 0,
-        DeviceAddr dram_deletion_high_water_mark = 0);
+        DeviceAddr dram_deletion_high_water_mark = 0,
+        DeviceAddr max_live_trace_high_water_mark = 0);
 };
 
 }  // namespace tt::tt_metal::distributed

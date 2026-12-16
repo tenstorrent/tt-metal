@@ -10,14 +10,14 @@
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #include "llk_math_eltwise_unary_sfpu.h"
 
-// Quasar keeps the same macro surface as BH/WH. DST_SYNC and DST_ACCUM are
-// unused until Quasar has an equivalent of get_dest_max_tiles<...>.
+// Quasar keeps the same macro surface as BH/WH.
 
 namespace ckernel {
 
-template <DstSync /*DST_SYNC*/, bool /*DST_ACCUM*/>
-inline __attribute__((always_inline)) void _sfpu_check_(
-    [[maybe_unused]] std::uint32_t dst_index, VectorMode vector_mode) {
+template <DstSync DST_SYNC, bool DST_ACCUM, trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+inline __attribute__((always_inline)) void _sfpu_check_(std::uint32_t dst_index, VectorMode vector_mode) {
+    LLK_ASSERT(
+        (dst_index < trisc::get_dest_max_tiles<DST_SYNC, DST_ACCUM, TILE_SHAPE>()), "dst_index exceeds max dest tiles");
     LLK_ASSERT(
         vector_mode == VectorMode::R || vector_mode == VectorMode::C || vector_mode == VectorMode::RC ||
             vector_mode == VectorMode::None || vector_mode == VectorMode::RC_custom,
@@ -35,6 +35,12 @@ inline __attribute__((always_inline)) void _sfpu_check_(
 #define SFPU_UNARY_CALL(DST_SYNC, DST_ACCUM, FN, TEMPLATES, DST_IDX, VECTOR_MODE, ...) \
     (::ckernel::_sfpu_check_<DST_SYNC, DST_ACCUM>(DST_IDX, VECTOR_MODE),               \
      _llk_math_eltwise_unary_sfpu_params_(                                             \
+         ::ckernel::sfpu::FN<_SFPU_EXPAND TEMPLATES>, DST_IDX, VECTOR_MODE, ##__VA_ARGS__))
+
+// Templated functor in `ckernel::sfpu` operating on a non-default Dest tile shape.
+#define SFPU_UNARY_CALL_TINY_TILE(DST_SYNC, DST_ACCUM, TILE_SHAPE, FN, TEMPLATES, DST_IDX, VECTOR_MODE, ...) \
+    (::ckernel::_sfpu_check_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(DST_IDX, VECTOR_MODE),                         \
+     _llk_math_eltwise_unary_sfpu_params_<TILE_SHAPE>(                                                       \
          ::ckernel::sfpu::FN<_SFPU_EXPAND TEMPLATES>, DST_IDX, VECTOR_MODE, ##__VA_ARGS__))
 
 // Non-templated functor in `ckernel::sfpu`.
@@ -64,3 +70,27 @@ inline __attribute__((always_inline)) void _sfpu_check_(
 //   SFPU_UNARY_INIT_FN_ARGS(exponential, sfpu::exp_init, (APPROX), scale, clamp_neg);
 #define SFPU_UNARY_INIT_FN_ARGS(OP, INIT_FN, TEMPLATES, ...) \
     ::ckernel::llk_math_eltwise_unary_sfpu_init<::ckernel::SfpuType::OP>(INIT_FN<_SFPU_EXPAND TEMPLATES>, ##__VA_ARGS__)
+
+#ifdef TRISC_PACK
+// Quasar has no pack-thread SFPU. The Compute API's *_tile_pack / *_init_pack entry points keep one
+// signature on every arch and reach these macros only on the pack thread (PACK(...)), so on Quasar
+// the pack-thread forms reject the call instead of emitting SFPU code there.
+namespace ckernel {
+inline __attribute__((always_inline)) void _sfpu_unary_on_pack_thread_() {
+    LLK_ASSERT(false, "Quasar has no pack-thread SFPU; use the math-thread entry point");
+}
+}  // namespace ckernel
+
+#undef SFPU_UNARY_CALL
+#undef SFPU_UNARY_CALL_TINY_TILE
+#undef SFPU_UNARY_CALL_NO_TEMPLATE_ARGS
+#undef SFPU_UNARY_INIT
+#undef SFPU_UNARY_INIT_FN
+#undef SFPU_UNARY_INIT_FN_ARGS
+#define SFPU_UNARY_CALL(...) ::ckernel::_sfpu_unary_on_pack_thread_()
+#define SFPU_UNARY_CALL_TINY_TILE(...) ::ckernel::_sfpu_unary_on_pack_thread_()
+#define SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(...) ::ckernel::_sfpu_unary_on_pack_thread_()
+#define SFPU_UNARY_INIT(...) ::ckernel::_sfpu_unary_on_pack_thread_()
+#define SFPU_UNARY_INIT_FN(...) ::ckernel::_sfpu_unary_on_pack_thread_()
+#define SFPU_UNARY_INIT_FN_ARGS(...) ::ckernel::_sfpu_unary_on_pack_thread_()
+#endif  // TRISC_PACK

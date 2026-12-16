@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "matmul_wo_ring_common.h"
-#include "tt-metalium/constants.hpp"
+#include "api/tile_constants.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/common.h"
 #include "api/compute/matmul.h"
@@ -101,7 +101,7 @@ void kernel_main() {
         tile_regs_wait();
 
         cb_c2w_out.reserve_back(num_n_tiles_per_iter);
-        pack_tile_block(0, cb_c2w_out_id, num_n_tiles_per_iter);
+        pack_block(0, cb_c2w_out_id, num_n_tiles_per_iter);
         cb_c2w_out.push_back(num_n_tiles_per_iter);
         tile_regs_release();
     }

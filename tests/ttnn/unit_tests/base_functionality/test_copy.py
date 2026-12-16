@@ -11,7 +11,28 @@ import torch
 import ttnn
 import math
 
-from tests.ttnn.utils_for_testing import assert_equal, assert_allclose, assert_with_pcc
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_quasar
+from tests.ttnn.utils_for_testing import (
+    assert_equal,
+    assert_allclose,
+    assert_with_pcc,
+    make_full_dram_core_range_set,
+    resolve_dram_grid,
+)
+from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+    check_readable,
+    docstring_blackhole_dtype_layout_params,
+    docstring_chip_dtype_layout_params,
+    docstring_dtype_conversion_params,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    interleaved_memory_config,
+)
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    convertible_input,
+    full_range_input,
+)
 
 pytestmark = pytest.mark.use_module_device
 
@@ -47,6 +68,42 @@ def test_copy_uint16(shape, device):
     ttnn.copy(input_tensor, output_tensor)
     assert output_tensor.shape == input_tensor.shape
     assert_equal(ttnn.to_torch(input_tensor), ttnn.to_torch(output_tensor))
+
+
+def test_copy_fp8_e4m3_row_major_sharded_to_interleaved(device):
+    """FP8 copy is an opaque row-page move; compare exactly after widening both sides to BF16."""
+    if not is_blackhole():
+        pytest.skip("FP8_E4M3 is Blackhole-only")
+
+    torch.manual_seed(2005)
+    shape = [1, 1, 32, 64]
+    source = torch.randn(shape, dtype=torch.bfloat16)
+    shard_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+    shard_spec = ttnn.ShardSpec(shard_grid, (32, 64), ttnn.ShardOrientation.ROW_MAJOR)
+    sharded_memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+    source_bf16 = ttnn.from_torch(
+        source,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=sharded_memory_config,
+    )
+    source_fp8 = ttnn.typecast(source_bf16, ttnn.fp8_e4m3)
+    destination_bf16 = ttnn.from_torch(
+        torch.zeros_like(source),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    destination_fp8 = ttnn.typecast(destination_bf16, ttnn.fp8_e4m3)
+
+    ttnn.copy(source_fp8, destination_fp8)
+
+    expected = ttnn.to_torch(ttnn.typecast(source_fp8, ttnn.bfloat16))
+    actual = ttnn.to_torch(ttnn.typecast(destination_fp8, ttnn.bfloat16))
+    assert_equal(expected, actual)
 
 
 # Test for block sharding
@@ -366,30 +423,47 @@ def test_copy_rm_interleaved_to_nd_sharded(device, tensor_shape, shard_shape, gr
     "tensor_shape, shard_shape, grid",
     [
         # 3-D tensor, single DRAM bank
-        ([1, 32, 64], [1, 32, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})),
+        pytest.param(
+            [1, 32, 64],
+            [1, 32, 64],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
+            id="1x32x64-1bank",
+        ),
         # 3-D tensor sharded across first dim → 3 shards on 3 DRAM banks
-        ([6, 32, 64], [2, 32, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))})),
+        pytest.param(
+            [6, 32, 64],
+            [2, 32, 64],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))}),
+            id="6x32x64-3banks",
+        ),
         # 3-D tensor sharded across first two dims → 6 shards on 6 DRAM banks
-        ([6, 8, 64], [2, 4, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(5, 0))})),
+        pytest.param(
+            [6, 8, 64],
+            [2, 4, 64],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(5, 0))}),
+            id="6x8x64-6banks",
+        ),
         # 4-D tensor sharded across batch dim → 4 shards on 4 DRAM banks
-        (
+        pytest.param(
             [4, 1, 32, 64],
             [1, 1, 32, 64],
             ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+            id="4x1x32x64-4banks",
         ),
-        # 4-D tensor → 6 shards on disjoint DRAM banks (banks 0-1 and 4-7)
-        (
+        # 4-D tensor → 6 shards on disjoint DRAM banks
+        pytest.param(
             [4, 3, 16, 32],
             [2, 1, 16, 32],
-            ttnn.CoreRangeSet(
-                {
-                    ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0)),
-                    ttnn.CoreRange(ttnn.CoreCoord(4, 0), ttnn.CoreCoord(7, 0)),
-                }
-            ),
+            "disjoint_dram",
+            id="4x3x16x32-disjoint_dram",
         ),
-        # 3-D tensor with uneven shards → 3 shards, more DRAM banks than shards (8 banks)
-        ([5, 32, 64], [2, 32, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})),
+        # 3-D tensor with uneven shards → 3 shards, more DRAM banks than shards
+        pytest.param(
+            [5, 32, 64],
+            [2, 32, 64],
+            "full_dram",
+            id="5x32x64-full_dram",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -398,6 +472,8 @@ def test_copy_rm_interleaved_to_nd_sharded(device, tensor_shape, shard_shape, gr
 )
 def test_copy_rm_interleaved_to_nd_sharded_dram(device, tensor_shape, shard_shape, grid, shard_orientation):
     torch.manual_seed(0)
+
+    grid = resolve_dram_grid(grid, device)
 
     num_dram_banks = device.dram_grid_size().x
     num_cores_in_grid = grid.num_cores()
@@ -1111,32 +1187,54 @@ def test_copy_tilized_interleaved_to_nd_sharded_dtype_conversion(
     "tensor_shape, shard_shape, grid",
     [
         # 3-D tensor, single DRAM bank
-        ([1, 32, 64], [1, 32, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})),
+        pytest.param(
+            [1, 32, 64],
+            [1, 32, 64],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
+            id="1x32x64-1bank",
+        ),
         # 3-D tensor sharded across first dim → 3 shards on 3 DRAM banks
-        ([6, 32, 64], [2, 32, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))})),
+        pytest.param(
+            [6, 32, 64],
+            [2, 32, 64],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))}),
+            id="6x32x64-3banks",
+        ),
         # 3-D tensor sharded across first two dims → 4 shards on 4 DRAM banks
-        ([4, 64, 64], [2, 32, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})),
+        pytest.param(
+            [4, 64, 64],
+            [2, 32, 64],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+            id="4x64x64-4banks",
+        ),
         # 4-D tensor sharded across batch dim → 4 shards on 4 DRAM banks
-        (
+        pytest.param(
             [4, 1, 32, 64],
             [1, 1, 32, 64],
             ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+            id="4x1x32x64-4banks",
         ),
-        # 4-D tensor → 6 shards on disjoint DRAM banks (banks 0-1 and 4-7)
-        (
+        # 4-D tensor → 6 shards on disjoint DRAM banks
+        pytest.param(
             [4, 3, 32, 64],
             [2, 1, 32, 64],
-            ttnn.CoreRangeSet(
-                {
-                    ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0)),
-                    ttnn.CoreRange(ttnn.CoreCoord(4, 0), ttnn.CoreCoord(7, 0)),
-                }
-            ),
+            "disjoint_dram",
+            id="4x3x32x64-disjoint_dram",
         ),
-        # 3-D tensor with uneven shards → 3 shards, more DRAM banks than shards (8 banks)
-        ([5, 32, 64], [2, 32, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})),
-        # 3-D tensor sharded across all dims → 8 shards on 8 DRAM banks
-        ([4, 64, 64], [2, 32, 32], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})),
+        # 3-D tensor with uneven shards → 3 shards, more DRAM banks than shards
+        pytest.param(
+            [5, 32, 64],
+            [2, 32, 64],
+            "full_dram",
+            id="5x32x64-full_dram",
+        ),
+        # 3-D tensor sharded across all dims → 8 shards on the full DRAM bank grid
+        pytest.param(
+            [4, 64, 64],
+            [2, 32, 32],
+            "full_dram",
+            id="4x64x64-full_dram",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -1145,6 +1243,8 @@ def test_copy_tilized_interleaved_to_nd_sharded_dtype_conversion(
 )
 def test_copy_tilized_interleaved_to_nd_sharded_dram(device, tensor_shape, shard_shape, grid, shard_orientation):
     torch.manual_seed(0)
+
+    grid = resolve_dram_grid(grid, device)
 
     num_dram_banks = device.dram_grid_size().x
     num_cores_in_grid = grid.num_cores()
@@ -1174,27 +1274,39 @@ def test_copy_tilized_interleaved_to_nd_sharded_dram(device, tensor_shape, shard
     "tensor_shape, shard_shape, grid",
     [
         # 3-D tensor, single DRAM bank
-        ([1, 32, 64], [1, 32, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})),
+        pytest.param(
+            [1, 32, 64],
+            [1, 32, 64],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
+            id="1x32x64-1bank",
+        ),
         # 3-D tensor sharded across first dim → 3 shards on 3 DRAM banks
-        ([6, 32, 64], [2, 32, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))})),
+        pytest.param(
+            [6, 32, 64],
+            [2, 32, 64],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))}),
+            id="6x32x64-3banks",
+        ),
         # 4-D tensor sharded across batch dim → 4 shards on 4 DRAM banks
-        (
+        pytest.param(
             [4, 1, 32, 64],
             [1, 1, 32, 64],
             ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+            id="4x1x32x64-4banks",
         ),
-        # 3-D tensor with uneven shards → 3 shards, more DRAM banks than shards (8 banks)
-        ([5, 32, 64], [2, 32, 64], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})),
+        # 3-D tensor with uneven shards → 3 shards, more DRAM banks than shards
+        pytest.param(
+            [5, 32, 64],
+            [2, 32, 64],
+            "full_dram",
+            id="5x32x64-full_dram",
+        ),
         # 3-D tensor sharded across all dims → disjoint DRAM banks
-        (
+        pytest.param(
             [3, 160, 160],
             [2, 64, 64],
-            ttnn.CoreRangeSet(
-                {
-                    ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0)),
-                    ttnn.CoreRange(ttnn.CoreCoord(4, 0), ttnn.CoreCoord(7, 0)),
-                }
-            ),
+            "disjoint_dram",
+            id="3x160x160-disjoint_dram",
         ),
     ],
 )
@@ -1215,6 +1327,8 @@ def test_copy_tilized_interleaved_to_nd_sharded_dram_dtype_conversion(
     device, tensor_shape, shard_shape, grid, input_dtype, output_dtype, pcc, shard_orientation
 ):
     torch.manual_seed(0)
+
+    grid = resolve_dram_grid(grid, device)
 
     num_dram_banks = device.dram_grid_size().x
     num_cores_in_grid = grid.num_cores()
@@ -2024,16 +2138,17 @@ def test_copy_rm_legacy_2d_sharded_to_interleaved(
         ([160, 131072], [32, 131072], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))})),
         ([160, 131072], [32, 65536], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))})),
         ([160, 65536], [32, 131072], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))})),
+        # Multi-subblock rows (512 KiB pages) with a partial last shard column of 98304 elements (1.5 subblocks).
         (
-            [160, 5210112],
+            [96, 229376],
             [32, 131072],
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))}),
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))}),
         ),
         # Test for uneven sharding and unaligned shard width
         (
-            [160, 5210112],
-            [96, 1302529],
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))}),
+            [48, 393216],
+            [32, 98305],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))}),
         ),
     ],
 )
@@ -2042,8 +2157,6 @@ def test_copy_rm_legacy_2d_sharded_to_interleaved(
 def test_copy_rm_interleaved_to_nd_sharded_large_row(
     device, tensor_shape, shard_shape, grid, shard_orientation, buffer_type
 ):
-    if os.environ.get("TT_METAL_SIMULATOR"):
-        pytest.skip("Skipping large row test on ttsim to avoid timeout")
     num_device_dram_banks = device.dram_grid_size().x
     required_banks = grid.num_cores()
     if required_banks > num_device_dram_banks:
@@ -2069,10 +2182,11 @@ def test_copy_rm_interleaved_to_nd_sharded_large_row(
 @pytest.mark.parametrize(
     "tensor_shape, shard_shape, grid",
     [
+        # Width-sharded shards of 1.5 subblocks.
         (
-            [160, 5210112],
-            [160, 434176],
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))}),
+            [32, 393216],
+            [32, 98304],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
         ),
     ],
 )
@@ -2081,8 +2195,6 @@ def test_copy_rm_interleaved_to_nd_sharded_large_row(
 def test_copy_rm_interleaved_to_legacy_2D_sharded_large_row(
     device, tensor_shape, shard_shape, grid, shard_orientation, buffer_type
 ):
-    if os.environ.get("TT_METAL_SIMULATOR"):
-        pytest.skip("Skipping large row test on ttsim to avoid timeout")
     num_device_dram_banks = device.dram_grid_size().x
     required_banks = grid.num_cores()
     if required_banks > num_device_dram_banks:
@@ -2111,16 +2223,17 @@ def test_copy_rm_interleaved_to_legacy_2D_sharded_large_row(
         ([160, 131072], [32, 131072], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))})),
         ([160, 131072], [32, 65536], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))})),
         ([160, 65536], [32, 131072], ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))})),
+        # Multi-subblock rows (512 KiB pages) with a partial last shard column of 98304 elements (1.5 subblocks).
         (
-            [160, 5210112],
+            [96, 229376],
             [32, 131072],
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))}),
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))}),
         ),
         # Test for uneven sharding and unaligned shard width
         (
-            [160, 5210112],
-            [96, 1302529],
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(11, 0))}),
+            [48, 393216],
+            [32, 98305],
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))}),
         ),
     ],
 )
@@ -2129,8 +2242,6 @@ def test_copy_rm_interleaved_to_legacy_2D_sharded_large_row(
 def test_copy_rm_nd_sharded_to_interleaved_large_row(
     device, tensor_shape, shard_shape, grid, shard_orientation, buffer_type
 ):
-    if os.environ.get("TT_METAL_SIMULATOR"):
-        pytest.skip("Skipping large row test on ttsim to avoid timeout")
     num_device_dram_banks = device.dram_grid_size().x
     required_banks = grid.num_cores()
     if required_banks > num_device_dram_banks:
@@ -2514,6 +2625,145 @@ def test_copy_rm_preallocated_output(device, tensor_shape, shard_shape, grid, bu
     assert_equal(torch_input, output_torch)
 
 
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.assign))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.assign))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.assign))
+def test_assign_docstring_supported_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Runs every dtype, layout and interleaved buffer type the ttnn.assign docstring lists, for the input and the
+    output: into a new tensor, into ``output_tensor``, and into ``input_b`` through the second overload. The same
+    buffer type for both and different ones run different programs."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    shape = (2, 3, 50, 70)  # neither of the last two dims is a multiple of 32
+    memory_config = interleaved_memory_config(output_buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=interleaved_memory_config(input_buffer_type),
+    )
+    expected = ttnn.to_torch(input_tensor)
+
+    output = ttnn.assign(input_tensor, memory_config=memory_config)
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == memory_config
+    assert_exact(expected, ttnn.to_torch(output))
+
+    # Every value differs from the input's, so the test sees each one overwritten.
+    other_values = torch.where(expected == 1, 2, 1).to(expected.dtype)
+
+    def destination():
+        return ttnn.from_torch(other_values, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+
+    output_tensor = destination()
+    output = ttnn.assign(input_tensor, memory_config=memory_config, output_tensor=output_tensor)
+    assert output.buffer_address() == output_tensor.buffer_address()
+    assert_exact(expected, ttnn.to_torch(output_tensor))
+
+    input_b = destination()
+    output = ttnn.assign(input_tensor, input_b)
+    assert output.buffer_address() == input_b.buffer_address()
+    assert_exact(expected, ttnn.to_torch(input_b))
+
+
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.assign))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.assign))
+@pytest.mark.parametrize("dtype, layout", docstring_blackhole_dtype_layout_params(ttnn.assign))
+def test_assign_docstring_blackhole_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Runs the dtypes the ttnn.assign docstring lists for Blackhole, for the input and the output in every
+    interleaved buffer type: into a new tensor, into ``output_tensor``, and into ``input_b`` through the second
+    overload. Values are compared after a conversion to FLOAT32 on host, which holds every FP8_E4M3 value."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    if not is_blackhole():
+        pytest.skip("the docstring lists these dtypes for Blackhole")
+
+    def read(tensor):
+        return ttnn.to_torch(ttnn.to_dtype(tensor.cpu(), ttnn.float32))
+
+    shape = (2, 3, 50, 70)
+    memory_config = interleaved_memory_config(output_buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=interleaved_memory_config(input_buffer_type),
+    )
+    expected = read(input_tensor)
+
+    output = ttnn.assign(input_tensor, memory_config=memory_config)
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == memory_config
+    assert_exact(expected, read(output))
+
+    # Every value differs from the input's, so the test sees each one overwritten.
+    other_values = torch.where(expected == 1, 2, 1).to(expected.dtype)
+
+    def destination():
+        return ttnn.from_torch(other_values, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+
+    output_tensor = destination()
+    output = ttnn.assign(input_tensor, memory_config=memory_config, output_tensor=output_tensor)
+    assert output.buffer_address() == output_tensor.buffer_address()
+    assert_exact(expected, read(output_tensor))
+
+    input_b = destination()
+    output = ttnn.assign(input_tensor, input_b)
+    assert output.buffer_address() == input_b.buffer_address()
+    assert_exact(expected, read(input_b))
+
+
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.assign))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.assign))
+@pytest.mark.parametrize("dtype, layout", docstring_chip_dtype_layout_params(ttnn.assign, "Quasar"))
+def test_assign_docstring_quasar_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Runs the MX dtypes the ttnn.assign docstring lists for Quasar, for the input and the output in every
+    interleaved buffer type: into a new tensor, into ``output_tensor``, and into ``input_b`` through the second
+    overload. A copy moves whole MX tiles, so the values must come back exactly."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    if not is_quasar():
+        pytest.skip("the docstring lists these dtypes for Quasar")
+    shape = (2, 3, 50, 70)  # neither of the last two dims is a multiple of 32
+    memory_config = interleaved_memory_config(output_buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=interleaved_memory_config(input_buffer_type),
+    )
+    expected = ttnn.to_torch(input_tensor)
+
+    output = ttnn.assign(input_tensor, memory_config=memory_config)
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == memory_config
+    assert_exact(expected, ttnn.to_torch(output))
+
+    def destination():
+        tensor = ttnn.from_torch(
+            full_range_input(shape, dtype, seed=1),
+            dtype=dtype,
+            layout=layout,
+            device=device,
+            memory_config=memory_config,
+        )
+        assert not torch.equal(expected, ttnn.to_torch(tensor)), "the destination must start with other values"
+        return tensor
+
+    output_tensor = destination()
+    output = ttnn.assign(input_tensor, memory_config=memory_config, output_tensor=output_tensor)
+    assert output.buffer_address() == output_tensor.buffer_address()
+    assert_exact(expected, ttnn.to_torch(output_tensor))
+
+    input_b = destination()
+    output = ttnn.assign(input_tensor, input_b)
+    assert output.buffer_address() == input_b.buffer_address()
+    assert_exact(expected, ttnn.to_torch(input_b))
+
+
 # ---------------------------------------------------------------------------
 # Program cache callback (override_runtime_arguments) tests
 # ---------------------------------------------------------------------------
@@ -2611,12 +2861,13 @@ def test_copy_tilized_override_runtime_arguments(
 
 def test_copy_tile_interleaved_to_width_sharded_bf8(device):
     torch.manual_seed(0)
-    shape = [1, 1, 8192, 2048]
+    num_dram_banks = device.dram_grid_size().x
+    shape = [1, 1, 8192, 256 * num_dram_banks]
     torch_input = torch.randn(shape, dtype=torch.bfloat16)
 
     input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
 
-    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    shard_grid = make_full_dram_core_range_set(device)
     shard_shape = (8192, 256)
     shard_spec = ttnn.ShardSpec(shard_grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
     output_mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
@@ -2625,3 +2876,244 @@ def test_copy_tile_interleaved_to_width_sharded_bf8(device):
 
     output_torch = ttnn.to_torch(output_tensor)
     assert_allclose(torch_input, output_torch, rtol=0.05, atol=0.025)
+
+
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.copy))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.copy))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.copy))
+def test_copy_docstring_supported_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Runs every dtype, layout and interleaved buffer type the ttnn.copy docstring lists, for ``input_a`` and
+    ``input_b``. The same buffer type for both and different ones run different programs."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    shape = (2, 3, 50, 70)  # neither of the last two dims is a multiple of 32
+    input_a = ttnn.from_torch(
+        full_range_input(shape, dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=interleaved_memory_config(input_buffer_type),
+    )
+    expected = ttnn.to_torch(input_a)
+    # Every value of input_b differs from input_a's, so the test sees each one overwritten.
+    other_values = torch.where(expected == 1, 2, 1).to(expected.dtype)
+    memory_config = interleaved_memory_config(output_buffer_type)
+    input_b = ttnn.from_torch(other_values, dtype=dtype, layout=layout, device=device, memory_config=memory_config)
+    output = ttnn.copy(input_a, input_b)
+
+    assert output.buffer_address() == input_b.buffer_address()
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == memory_config
+    assert_exact(expected, ttnn.to_torch(input_b))
+
+
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.copy))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.copy))
+@pytest.mark.parametrize("dtype, layout", docstring_blackhole_dtype_layout_params(ttnn.copy))
+def test_copy_docstring_blackhole_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Runs the dtypes the ttnn.copy docstring lists for Blackhole, for ``input_a`` and ``input_b`` in every
+    interleaved buffer type, with every FP8_E4M3 value but subnormals. Values are compared after a conversion to
+    FLOAT32 on host, which holds every FP8_E4M3 value."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    if not is_blackhole():
+        pytest.skip("the docstring lists these dtypes for Blackhole")
+    shape = (2, 3, 50, 70)
+
+    def device_tensor(values, buffer_type):
+        return ttnn.from_torch(
+            values, dtype=dtype, layout=layout, device=device, memory_config=interleaved_memory_config(buffer_type)
+        )
+
+    def read(tensor):
+        return ttnn.to_torch(ttnn.to_dtype(tensor.cpu(), ttnn.float32))
+
+    input_a = device_tensor(full_range_input(shape, dtype), input_buffer_type)
+    expected = read(input_a)
+    # Every value of input_b differs from input_a's, so the test sees each one overwritten.
+    input_b = device_tensor(torch.where(expected == 1, 2, 1).to(torch.float32), output_buffer_type)
+    output = ttnn.copy(input_a, input_b)
+
+    assert output.buffer_address() == input_b.buffer_address()
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == interleaved_memory_config(output_buffer_type)
+    assert_exact(expected, read(input_b))
+
+
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.copy))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.copy))
+@pytest.mark.parametrize("dtype, layout", docstring_chip_dtype_layout_params(ttnn.copy, "Quasar"))
+def test_copy_docstring_quasar_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Runs the MX dtypes the ttnn.copy docstring lists for Quasar, for ``input_a`` and ``input_b`` in every
+    interleaved buffer type. A copy moves whole MX tiles, so the values must come back exactly."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    if not is_quasar():
+        pytest.skip("the docstring lists these dtypes for Quasar")
+    shape = (2, 3, 50, 70)  # neither of the last two dims is a multiple of 32
+
+    def device_tensor(values, buffer_type):
+        return ttnn.from_torch(
+            values, dtype=dtype, layout=layout, device=device, memory_config=interleaved_memory_config(buffer_type)
+        )
+
+    input_a = device_tensor(full_range_input(shape, dtype), input_buffer_type)
+    expected = ttnn.to_torch(input_a)
+    input_b = device_tensor(full_range_input(shape, dtype, seed=1), output_buffer_type)
+    assert not torch.equal(expected, ttnn.to_torch(input_b)), "input_b must start with other values"
+    output = ttnn.copy(input_a, input_b)
+
+    assert output.buffer_address() == input_b.buffer_address()
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == interleaved_memory_config(output_buffer_type)
+    assert_exact(expected, ttnn.to_torch(input_b))
+
+
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype",
+    [(ttnn.mxfp8_e5m2, ttnn.bfloat16), (ttnn.bfloat16, ttnn.mxfp8_e5m2), (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3)],
+)
+def test_assign_mx_dtype_change_refused(input_dtype, output_dtype, device, expect_error):
+    """A copy that changes the dtype to or from MX would need the compute kernel, which has no MX support, so
+    ttnn.assign refuses it."""
+    if not is_quasar():
+        pytest.skip("MX dtypes are Quasar only")
+    input_tensor = ttnn.from_torch(torch.randn(32, 32), dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "cannot change the dtype to or from an MX dtype"):
+        ttnn.assign(input_tensor, memory_config=ttnn.L1_MEMORY_CONFIG, dtype=output_dtype)
+
+
+@pytest.mark.parametrize("dtype", ttnn.MX_DTYPES, ids=lambda d: d.name)
+@pytest.mark.parametrize(
+    "source, destination",
+    [(ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG), (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG)],
+    ids=["DRAM-to-L1", "L1-to-DRAM"],
+)
+def test_to_memory_config_mx_interleaved(dtype, source, destination, device):
+    """Moves an MX tensor between interleaved DRAM and L1 with ttnn.to_memory_config, which runs ttnn.copy, and back
+    again. Values come back exactly."""
+    if not is_quasar():
+        pytest.skip("MX dtypes are Quasar only")
+    shape = (2, 3, 50, 70)  # neither of the last two dims is a multiple of 32
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=source
+    )
+    expected = ttnn.to_torch(input_tensor)
+
+    moved = ttnn.to_memory_config(input_tensor, destination)
+    assert moved.dtype == dtype
+    assert moved.memory_config() == destination
+    assert_exact(expected, ttnn.to_torch(moved))
+
+    back = ttnn.to_memory_config(moved, source)
+    assert back.memory_config() == source
+    assert_exact(expected, ttnn.to_torch(back))
+
+
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype", [(ttnn.mxfp8_e5m2, ttnn.bfloat16), (ttnn.bfloat16, ttnn.mxfp8_e5m2)]
+)
+def test_to_memory_config_mx_dtype_change_refused(input_dtype, output_dtype, device, expect_error):
+    """ttnn.to_memory_config refuses a dtype change to or from MX through ttnn.copy and points at ttnn.typecast."""
+    if not is_quasar():
+        pytest.skip("MX dtypes are Quasar only")
+    input_tensor = ttnn.from_torch(torch.randn(32, 32), dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "cannot change the dtype to or from an MX dtype .* Use ttnn.typecast"):
+        ttnn.to_memory_config(input_tensor, ttnn.L1_MEMORY_CONFIG, dtype=output_dtype)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.mxfp8_e5m2, ttnn.mxint4])
+@pytest.mark.parametrize(
+    "strategy", [ttnn.ShardStrategy.HEIGHT, ttnn.ShardStrategy.WIDTH, ttnn.ShardStrategy.BLOCK], ids=lambda s: s.name
+)
+def test_copy_mx_sharded(dtype, strategy, device):
+    """Moves an MX tensor through the sharded memory configurations the copy docstring lists: from interleaved DRAM
+    into L1 shards, into another tensor with the same shards, into ND shards in L1 and then in DRAM, and back to
+    interleaved DRAM. Each step copies between different memory configurations but the second, and values come back
+    exactly."""
+    if not is_quasar():
+        pytest.skip("MX dtypes are Quasar only")
+    shape = (1, 1, 128, 128)
+    input_tensor = ttnn.from_torch(full_range_input(shape, dtype), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    expected = ttnn.to_torch(input_tensor)
+
+    sharded = ttnn.create_sharded_memory_config(shape, core_grid=ttnn.CoreGrid(y=2, x=2), strategy=strategy)
+    shards = ttnn.assign(input_tensor, memory_config=sharded)
+    assert shards.memory_config() == sharded
+    assert_exact(expected, ttnn.to_torch(shards))
+
+    other_shards = ttnn.from_torch(
+        full_range_input(shape, dtype, seed=1),
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=sharded,
+    )
+    ttnn.copy(shards, other_shards)
+    assert_exact(expected, ttnn.to_torch(other_shards))
+
+    l1_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))])
+    nd_l1 = ttnn.MemoryConfig(ttnn.BufferType.L1, ttnn.NdShardSpec(ttnn.Shape([1, 1, 64, 64]), l1_grid))
+    nd_l1_shards = ttnn.assign(other_shards, memory_config=nd_l1)
+    assert nd_l1_shards.memory_config() == nd_l1
+    assert_exact(expected, ttnn.to_torch(nd_l1_shards))
+
+    nd_dram = ttnn.MemoryConfig(
+        ttnn.BufferType.DRAM, ttnn.NdShardSpec(ttnn.Shape([1, 1, 64, 64]), make_full_dram_core_range_set(device))
+    )
+    nd_dram_shards = ttnn.assign(nd_l1_shards, memory_config=nd_dram)
+    assert nd_dram_shards.memory_config() == nd_dram
+    assert_exact(expected, ttnn.to_torch(nd_dram_shards))
+
+    output = ttnn.assign(nd_dram_shards, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+    assert_exact(expected, ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype", docstring_dtype_conversion_params(ttnn.copy, "`input_a`", "`input_b`")
+)
+def test_copy_docstring_dtype_conversions(input_dtype, output_dtype, device):
+    """Copies between each pair of dtypes the ttnn.copy docstring lists for an ``input_b`` of another dtype, in TILE
+    layout, with values that both dtypes hold exactly and no NaN; a block-float ``input_a`` has blocks with different
+    shared exponents. ``input_b`` is in L1 and ``input_a`` in DRAM, and ``input_b`` must keep its dtype, layout and
+    memory configuration. Zeros are compared by value."""
+    check_readable(input_dtype, output_dtype)
+    shape = (2, 3, 50, 70)
+    input_a = ttnn.from_torch(
+        convertible_input(shape, input_dtype, output_dtype), dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    expected = ttnn.to_torch(input_a)
+    # Every value of input_b differs from input_a's, so the test sees each one overwritten.
+    other_values = torch.where(expected == 1, 2, 1).to(torch.float32)
+    memory_config = ttnn.L1_MEMORY_CONFIG
+    input_b = ttnn.from_torch(
+        other_values, dtype=output_dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+    output = ttnn.copy(input_a, input_b)
+
+    assert output.buffer_address() == input_b.buffer_address()
+    assert output.dtype == output_dtype
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert output.memory_config() == memory_config
+    assert_exact(expected, ttnn.to_torch(input_b), signed_zeros=False)
+
+
+@pytest.mark.parametrize("input_dtype, output_dtype", docstring_dtype_conversion_params(ttnn.assign, "input", "output"))
+def test_assign_docstring_dtype_conversions(input_dtype, output_dtype, device):
+    """Assigns into each output dtype the ttnn.assign docstring lists for an input of another dtype, in TILE layout,
+    with values that both dtypes hold exactly and no NaN; a block-float input has blocks with different shared
+    exponents. The output goes to L1 from a DRAM input and must have the requested memory configuration. Zeros are
+    compared by value."""
+    check_readable(input_dtype, output_dtype)
+    shape = (2, 3, 50, 70)
+    input_tensor = ttnn.from_torch(
+        convertible_input(shape, input_dtype, output_dtype), dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    memory_config = ttnn.L1_MEMORY_CONFIG
+    output = ttnn.assign(input_tensor, memory_config=memory_config, dtype=output_dtype)
+
+    assert output.dtype == output_dtype
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert output.memory_config() == memory_config
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output), signed_zeros=False)

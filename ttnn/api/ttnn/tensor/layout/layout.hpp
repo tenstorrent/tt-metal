@@ -4,4 +4,4 @@
 
 #pragma once
 
-#include <tt-metalium/experimental/tensor/spec/layout/layout.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/layout.hpp>

@@ -4,9 +4,9 @@
 
 #include "minimal_matmul_split.hpp"
 #include "device/minimal_matmul_device_operation.hpp"
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 using namespace tt::tt_metal;
@@ -24,7 +24,8 @@ std::vector<ttnn::Tensor> minimal_matmul_split(
     const std::optional<const ttnn::experimental::prim::MinimalMatmulConfig>& config,
     const std::optional<MemoryConfig>& memory_config,
     std::optional<const DataType> dtype,
-    std::optional<DeviceComputeKernelConfig> compute_kernel_config) {
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
+    bool fuse_swiglu) {
     // Validate chunks
     TT_FATAL(chunks >= 1, "minimal_matmul_split requires chunks >= 1, got chunks={}", chunks);
 
@@ -55,7 +56,11 @@ std::vector<ttnn::Tensor> minimal_matmul_split(
         dtype,
         compute_kernel_config,
         chunks,
-        dim);
+        dim,
+        /*fused_ternary_scalar=*/std::nullopt,
+        /*fused_ternary_input_a=*/std::nullopt,
+        /*fused_ternary_input_b=*/std::nullopt,
+        fuse_swiglu);
 }
 
 }  // namespace ttnn::experimental

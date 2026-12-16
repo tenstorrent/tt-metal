@@ -7,10 +7,10 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "llk_math_eltwise_unary_sfpu.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
-
 sfpi_inline void load_value_param_float(uint value) { sfpi::vConstIntPrgm0 = value; }
 
 template <bool IS_MAX_OP>
@@ -163,6 +163,7 @@ inline void calculate_unary_max_min_int32(uint value) {
 
 template <bool IS_MAX_OP = true>
 inline void unary_max_min_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
     // InstructionTemplate[0]
     TTI_SFPSWAP(
@@ -194,6 +195,7 @@ inline void unary_max_min_init() {
 
 template <bool IS_MAX_OP = true, bool IS_UNSIGNED = false>
 inline void unary_max_min_int32_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
     // InstructionTemplate[0]
     TTI_SFPSWAP(

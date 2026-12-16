@@ -5,7 +5,7 @@
 #pragma once
 
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/base_types.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
 
 namespace ttnn::operations::experimental::topk_router_gpt {
 
@@ -21,6 +21,6 @@ struct tensor_args_t {
 };
 
 using tensor_return_value_t = std::tuple<Tensor, Tensor>;
-using spec_return_value_t = std::tuple<TensorSpec, TensorSpec>;
+using spec_return_value_t = std::tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;
 
 }  // namespace ttnn::operations::experimental::topk_router_gpt

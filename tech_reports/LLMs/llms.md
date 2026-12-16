@@ -94,18 +94,19 @@ The cos/sin matrices, are generated in two slightly different ways, depending on
 
 The following code sample shows how `RotarySetup` can be used in decode mode:
 ```py
-from models.tt_transformers.rope import RotarySetup
+from models.ttt_compat.tt.rope import RotarySetup
 
 # Step 1: Create the setup object
 rope_setup_decode = RotarySetup(
     mesh_device,
+    batch,
     head_dim,
     max_seq_len,
     rope_theta,
-    use_scaled_rope
+    rope_scaling=None,  # or a RopeScaling config from models.ttt_compat.tt.common
 )
 
-transformation_mats_decode = rope_setup_decode.get_trans_mats()
+transformation_mats_decode = rope_setup_decode.get_both_trans_mats()["decode"]
 
 
 # Step 2: Get user position ids
@@ -121,7 +122,7 @@ cos_matrix, sin_matrix = cos_sin_matrices
 # Step 4: Perform the RoPE operation
 out = ttnn.experimental.rotary_embedding_llama(
     x,  # example input
-    cos_matrix
+    cos_matrix,
     sin_matrix,
     transformation_mats_decode,
     is_decode_mode=True
@@ -351,7 +352,7 @@ The attention module in prefill mode expects input shape `(1, bsz=1, seqlen, hid
 > [!NOTE]
 > `bsz=1` is required. For multiple batches, run prefill iteratively and populate the KV cache at `batch_id`.
 
-An end-to-end example of the prefill attention module is in the [attention.py](../../models/tt_transformers/tt/attention.py) file, under the `forward_prefill` method. In short, we break down the attention module in prefill mode into the following steps:
+An end-to-end example of the prefill attention module is in the [attention.py](../../models/ttt_compat/tt/attention.py) file, under the `forward_prefill` method. In short, we break down the attention module in prefill mode into the following steps:
 1. QKV projections matmuls.
    - We combine the QKV projection weights into a single tensor, and perform standard `ttnn.linear`. For example:
      ```python
@@ -392,9 +393,11 @@ An end-to-end example of the prefill attention module is in the [attention.py](.
      - `q`: Query tensor of shape `(1, n_q_heads, seqlen, head_dim)`.
      - `k`: Key tensor of shape `(1, n_kv_heads, cache_len, head_dim)`.
      - `v`: Value tensor of shape `(1, n_kv_heads, cache_len, head_dim)`.
-     - `attn_mask`: Defaults to `None`. [b x 1 x cache_len x seqlen]. Head broadcasting is implied.
-     - `is_causal`: bool, defaults to `true`. Whether to apply causal masking.
+     - `attn_mask`: Defaults to `None`. Shape `(bsz or 1, n_q_heads or 1, seqlen, cache_len)`, where a `1` in dim 0 or dim 1 broadcasts. Batch is `1` in this prefill flow, but the OP takes the full batch too. Dims 2 and 3 must match Q's and K's sequence lengths exactly. Must be on device, `TILE_LAYOUT`, in DRAM, and `bfloat16`, `bfloat8_b` or `bfloat4_b`.
+     - `is_causal`: bool, defaults to `true`. Whether to apply causal masking. Mutually exclusive with `attn_mask` and with `sliding_window_size`. Since the default is `true`, passing `attn_mask` without also setting `is_causal=False` raises.
      - `scale`: float, defaults to `None`.
+     - `sliding_window_size`: int, defaults to `None`. With `is_causal=True`, attends only to the last `sliding_window_size` tokens; with `is_causal=False`, to a window centred on the current position. Generated on device, so it cannot be combined with `attn_mask`.
+     - `cu_window_seqlens`: Defaults to `None`. 1D `int32`/`uint32` ROW_MAJOR tensor of cumulative window boundaries, giving block-diagonal attention with the mask built on device. Non-causal, and mutually exclusive with `attn_mask`, `is_causal` and `sliding_window_size`.
      - `program_config`: Defaults to `None`.
      - `compute_kernel_config`: Defaults to `None`.
 
@@ -422,7 +425,7 @@ An end-to-end example of the prefill attention module is in the [attention.py](.
 ### 2.4.2 Attention Decode
 The attention module in decode mode expects input shape `(1, seqlen=1, bsz, hidden_dim)` and outputs a tensor of the same shape. Decode mode expects sequence length of one and parallelizes over batch size due to the auto-regressive nature of decoding.
 
-An end-to-end example of the decode attention module is in the [attention.py](../../models/tt_transformers/tt/attention.py) file, under the `forward_decode` method. The decode mode is broken down into the following steps:
+An end-to-end example of the decode attention module is in the [attention.py](../../models/ttt_compat/tt/attention.py) file, under the `forward_decode` method. The decode mode is broken down into the following steps:
 
 1. **QKV Projections Matmuls**
    - This works the same as in prefill mode, using `ttnn.linear`. Note that the input shape is `(1, 1, bsz, dim)` instead of `(1, 1, seqlen, dim)`.
@@ -473,10 +476,11 @@ An end-to-end example of the decode attention module is in the [attention.py](..
      - `k`: Key tensor of shape `(1, bsz, cache_len, head_dim)`.
      - `v`: Value tensor of shape `(1, bsz, cache_len, head_dim)`.
      - `is_causal`: Bool, defaults to `true`. Whether to apply causal masking.
-     - `attn_mask`: Optional attention mask tensor. Defaults to `None` and only used if `is_causal=False`.
+     - `attn_mask`: Defaults to `None`, and only valid with `is_causal=False`. Shape `(1, bsz, nh, cache_len)`: dim 2 is the per-device Q head count, not a sequence length, and must match `q`'s dim 2 in both the logical and the padded shape. Dim 3 must match `k`'s `cache_len` and be a multiple of `k_chunk_size`. Unpaged decode defaults the chunk size to `min(512, largest power-of-two divisor of cache_len)`. Paged decode uses `32` when `program_config` is omitted; a custom config for paged non-causal attention must set a positive `k_chunk_size`. For a reference construction, see the `tt_xattn_mask` reshape in [models/tt_transformers/tt/multimodal/llama_vision_model.py](../../models/tt_transformers/tt/multimodal/llama_vision_model.py), which sets logical dim 2 to the per-device head count and pads it to 32.
      - `cur_pos`: (Required for is_causal=True) List of current positions in the sequence for each batch. Defaults to `None`. Must be provided if `cur_pos_tensor` is not provided.
      - `cur_pos_tensor`: (Required for is_causal=True) Optional current position tensor. Defaults to `None`. Must be provided if `cur_pos` is not provided.
      - `scale`: Optional scale factor. Defaults to `None`.
+     - `sliding_window_size`: int, defaults to `None`. Restricts attention to the last `sliding_window_size` tokens, generated on device.
      - `program_config`: Optional program configuration. Defaults to `None`.
      - `compute_kernel_config`: Optional compute kernel configuration. Defaults to `None`.
      - `memory_config`: Optional memory configuration for output tensor. Defaults to `None`.
@@ -487,7 +491,7 @@ An end-to-end example of the decode attention module is in the [attention.py](..
      ```
    - For non-causal attention, `attn_mask` must be provided. An example is in the cross attention case in visual language models. For example:
      ```python
-     attn_output = ttnn.transformer.paged_scaled_dot_product_at tention_decode(Q, K, V, attn_mask=mask, is_causal=False)
+     attn_output = ttnn.transformer.paged_scaled_dot_product_attention_decode(Q, K, V, attn_mask=mask, is_causal=False)
      ```
 
 6. **Output Reshape and Output Matmul**
@@ -501,7 +505,68 @@ An end-to-end example of the decode attention module is in the [attention.py](..
      (1, bsz, n_q_heads, head_dim) -> (1, 1, bsz, hidden_dim) -> (1, 1, bsz, hidden_dim)
      ```
 
-### 2.4.3 Miscellaneous Facts
+### 2.4.3 Attention Masks
+
+The steps above take a mask as given, but a tokenizer does not produce one in a form any attention OP accepts.
+
+For purely causal attention you do not need this section: prefer `is_causal=True` as described in [2.4.1](#241-attention-prefill) and [2.4.2](#242-attention-decode), which builds causality on device with no mask tensor at all. What follows applies when you do need an explicit mask.
+
+#### Three kinds of mask
+
+| Kind | Origin | Shape |
+| --- | --- | --- |
+| Causal | Structural, derivable from shape alone | `[1, 1, q_len, kv_len]`, upper triangle blocked |
+| Padding | The tokenizer, when batching variable-length inputs | `[batch, seq]`, expanded to 4D |
+| Tile padding | KV length padded up to a multiple of 32 | the padded columns must be masked |
+
+The third is specific to tile-based hardware, and who handles it depends on the path. `scaled_dot_product_attention` keeps the unpadded KV length: the mask's logical width must match K's, and the op masks the tile padding itself, so don't widen that mask. When a path stores the padded length in its logical shape instead, the padding is yours to mask: a `kv_len` of 100 becomes 128 columns, and unless the extra 28 are blocked they add to the softmax denominator and silently change the result. See the decode path in [models/demos/ttnn_falcon7b/tt/common.py](../../models/demos/ttnn_falcon7b/tt/common.py), which rounds `kv_len` up to a multiple of 32 and fills the added columns with the blocking value.
+
+#### Converting a 2D mask to a 4D additive mask
+
+A tokenizer returns `[batch, seq]`, where `1` marks a real token and `0` marks padding. Attention scores are `[batch, heads, q_len, kv_len]`. Two things must change: the mask gains two axes, and it becomes **additive** — `0` to attend, a large negative value to block — because it is added to the scores before the softmax.
+
+Combine the two halves as booleans first, then convert to additive **once**. Summing two masks that are already additive can overflow the dtype and produce `-inf`, which the fill-value rules below explain how to avoid.
+
+```python
+# Causal half: block j > i.                       -> [q_len, kv_len]
+causal_block = torch.ones(q_len, kv_len, dtype=torch.bool).triu(diagonal=1)
+
+# Padding half: block positions the tokenizer marked as padding.  -> [batch, 1, kv_len]
+padding_block = (attention_mask_2d == 0)[:, None, :]
+
+# Combine, then apply a single fill value.        -> [batch, 1, q_len, kv_len]
+blocked = causal_block[None, None, :, :] | padding_block[:, :, None, :]
+mask_4d = blocked.to(torch.bfloat16) * -1e3
+
+tt_mask = ttnn.from_torch(mask_4d, layout=ttnn.TILE_LAYOUT, device=device, dtype=ttnn.bfloat16)
+```
+
+This yields `[batch, 1, q_len, kv_len]`, which prefill `scaled_dot_product_attention` accepts directly. Interleaved `scale_mask_softmax` takes it only when `q_len` is `1` or `32`; otherwise reshape it as described below. Decode needs `[1, b, nh, s]` instead — see the table below.
+
+Dim 1 is left at `1` so the mask broadcasts across heads; expand it only if the OP requires an explicit head dimension. If you need the causal half alone, `AttentionMaskConverter(is_causal=True).to_causal_4d(...)` from `transformers.modeling_attn_mask_utils` produces it in one call, using `torch.finfo(dtype).min` as its fill value.
+
+#### Fill values
+
+Use a large finite negative number. This codebase uses `-1e3`, and `-1e5` on the sharded softmax path. Avoid `float('-inf')`: a numerically stable softmax subtracts the row maximum, so a fully masked row computes `-inf - (-inf)` and yields `NaN`. Rows can become fully masked in ordinary situations — a padded-out batch entry, or a tile-padded block that falls entirely outside the real sequence. A large finite value keeps those rows well defined. HuggingFace applies the same reasoning, filling with `torch.finfo(dtype).min` rather than `-inf`.
+
+#### Which OP accepts which shape
+
+Mask shapes are enforced with hard asserts, so a mismatch is a crash rather than a silent error.
+
+| OP | Mask shape | Constraint |
+| --- | --- | --- |
+| `scaled_dot_product_attention` | none, with `is_causal=True` | `attn_mask` and `is_causal` are mutually exclusive |
+| `scaled_dot_product_attention` | `(bsz or 1, n_q_heads or 1, seqlen, cache_len)` | dims 2 and 3 must match Q and K exactly |
+| `scaled_dot_product_attention_decode` | `[1, b, nh, s]` | dim 2 matches Q's head count, logical and padded; dim 3 is the KV length and must be a multiple of `k_chunk_size` |
+| `scale_mask_softmax`, interleaved | height (dim -2) `1` or the tile height (32) | intermediate dims must all be `1`; inner dim and batch must match the input |
+| `scale_mask_softmax`, sharded | equal to the input's padded shape | mask must be in `TILE` layout |
+| `ttnn.add` then `ttnn.softmax` | anything broadcastable | unfused, so slower |
+
+Two consequences of the interleaved `scale_mask_softmax` row. A full causal mask of `[batch, 1, q_len, kv_len]` is rejected unless `q_len` is `1` or `32`, so callers on that path reshape to `(batch, 1, -1, 32)`. And since every intermediate dimension must be `1`, it accepts only **head-uniform** masks: a per-head bias — ALiBi, or any learned relative-position bias — needs a separate `ttnn.add` before `ttnn.softmax`, forgoing the fusion.
+
+These constraints are defined in [softmax_device_operation.cpp](../../ttnn/cpp/ttnn/operations/normalization/softmax/device/softmax_device_operation.cpp) and [sdpa_decode_device_operation.cpp](../../ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/sdpa_decode_device_operation.cpp); the [softmax OP documentation](../../ttnn/cpp/ttnn/operations/normalization/softmax/docs/Softmax.md) covers the full set of softmax variants.
+
+### 2.4.4 Miscellaneous Facts
 Flash attention and flash decode are the major OPs for attention. They are optimized for latency and throughput, and perform better than vanilla implementations. For more information see: [Flash Attention Tech Report](https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/FlashAttention/FlashAttention.md).
 
 Here are some useful details regarding attention OPs for efficient and bug-free code writing:
@@ -1077,7 +1142,7 @@ The intermediate activations in prefill mode are kept in DRAM, due to the large 
 
 ##### 3.2.1.1 Reshaping for Large Matrix Multiplications
 
-Please see the [attention source code](/../../models/tt_transformers/tt/attention.py) for reference.
+Please see the [attention source code](../../models/ttt_compat/tt/attention.py) for reference.
 
 In prefill mode, when the input sequence length is very large, the model reshapes its input tensors to process sequences in smaller chunks in parallel for larger matmuls, such as `wqkv`, `wo` in the attention module, and `w1`, `w2`, `w3` in the MLP module. This reshaping prevents running out of memory in cases of long prefill sequence lengths. For example:
 
@@ -1354,15 +1419,15 @@ Where K and N are height and width of the weight tensor, DF is the data format m
 
 ##### 3.3.10 Exemplary parallelization scheme: Llama3
 
-For our [Llama3 family of models](/../../models/tt_transformers) we are using the following sharding schemes in our multi-device architectures:
+For our [Llama3 family of models](../../models/ttt_compat) we are using the following sharding schemes in our multi-device architectures:
 
 | Matmul            | N300            | T3000           | TG              |
 |-------------------|-----------------|-----------------|-----------------|
-| [_QKV projection_](/../../models/tt_transformers/tt/llama_attention.py) | Column Parallel | Column Parallel | 2D              |
-| [_Dense out_](/../../models/tt_transformers/tt/llama_attention.py)  | Row Parallel    | Row Parallel    | 2D              |
-| [_FF1_](/../../models/tt_transformers/tt/llama_mlp.py)             | Column Parallel | Column Parallel | 2D              |
-| [_FF3_](/../../models/tt_transformers/tt/llama_mlp.py)             | Column Parallel | Column Parallel | 2D              |
-| [_FF2_](/../../models/tt_transformers/tt/llama_mlp.py)             | Row Parallel    | Row Parallel    | 2D              |
+| [_QKV projection_](../../models/ttt_compat/tt/attention.py) | Column Parallel | Column Parallel | 2D              |
+| [_Dense out_](../../models/ttt_compat/tt/attention.py)  | Row Parallel    | Row Parallel    | 2D              |
+| [_FF1_](../../models/ttt_compat/tt/mlp.py)             | Column Parallel | Column Parallel | 2D              |
+| [_FF3_](../../models/ttt_compat/tt/mlp.py)             | Column Parallel | Column Parallel | 2D              |
+| [_FF2_](../../models/ttt_compat/tt/mlp.py)             | Row Parallel    | Row Parallel    | 2D              |
 
 
 ### 3.4 Continuous Batching
@@ -1388,11 +1453,11 @@ The above image from anyscale (https://www.anyscale.com/blog/continuous-batching
 Continuous batching improves TTFT by reducing wait times for incoming users. It also increases total throughput by keeping the decode batch full of useful work.
 
 Continuous batching is an LLM serving optimization but it requires some support in the model. The model has to support single user prefill so that when a slot is open, the model can prefill a new request into a specific slot of the batch. The model also has to support batched decode where position IDs can be different for each user in the batch, to avoid context contamination.
-Implementing continuous batching requires that the serving code track data for each slot of the batch. An example of our continuous batching demo can be found [here](../../models/demos/t3000/llama2_70b/demo/demo_continuous_batching.py). In production deployment, vLLM handles continuous batching for the LLM service.
+Implementing continuous batching requires that the serving code track data for each slot of the batch. In production deployment, vLLM handles continuous batching for the LLM service; see the [vLLM Integration Tech Report](./vLLM_integration.md).
 
 ### 3.5 vLLM Integration
 
-vLLM is an [open-source LLM serving library](https://github.com/vllm-project/vllm). Tenstorrent maintains a [fork of vLLM](https://github.com/tenstorrent/vllm/tree/dev) for serving models in production on Tenstorrent hardware. For more information about vLLM and the instructions on integrating Tenstorrent models into vLLM, please see the [vLLM Integration Tech Report](./vLLM_integration.md).
+vLLM is an [open-source LLM serving library](https://github.com/vllm-project/vllm). Tenstorrent integrates TT hardware through the standalone [vLLM TT plugin](https://github.com/tenstorrent/vllm-tt-plugin). For model integration instructions, see the [vLLM Integration Tech Report](./vLLM_integration.md).
 
 ## 4. Best Practices and Optimizations
 ### 4.1 Tracing
@@ -1434,7 +1499,7 @@ See [Matrix Engine](../matrix_engine/matrix_engine.md) for background on `comput
 #### 4.3.1 Memory Configs
 For the LLM context, memory configs are not as important in prefill mode, where activations are large due to the long sequence lengths. Memory configs should generally be DRAM interleaved; otherwise it wouldn't fit on L1. In prefill mode, each OP should consume DRAM interleaved inputs and produce DRAM interleaved outputs.
 
-Memory configs are most important in decode mode. For an operation like `ttnn.matmul`, both the activation and the output will be sharded according to their memory configs. Decode mode activations are of shape `[batch_size, hidden_size]` and should be width-sharded in L1 (sharding the `hidden_size` dimension). By keeping activations and outputs width-sharded in L1 we reduce DRAM traffic for better performance. The TT-Transformers codebase has examples of how to create a width-sharded memory config (see [model config](/../../models/tt_transformers/tt/model_config.py)).
+Memory configs are most important in decode mode. For an operation like `ttnn.matmul`, both the activation and the output will be sharded according to their memory configs. Decode mode activations are of shape `[batch_size, hidden_size]` and should be width-sharded in L1 (sharding the `hidden_size` dimension). By keeping activations and outputs width-sharded in L1 we reduce DRAM traffic for better performance. The TT-Transformers codebase has examples of how to create a width-sharded memory config (see [model config](../../models/ttt_compat/tt/model_config.py)).
 
 ```python
 input_memcfg = ttnn.create_sharded_memory_config(
@@ -1706,10 +1771,10 @@ torch_tok = ttnn.to_torch(tt_tok)
 
 #### 4.5.4 Device Dispatch and OP Performance
 
-A bit of preparation is required to get started. First, metal must be compiled with `-p` to enable device profiling:
+A bit of preparation is required to get started. Device profiling is enabled by default, so build metal as usual (do not pass `--disable-profiler`):
 
 ```bash
-./build_metal -p
+./build_metal.sh
 ```
 
 Then we can record an OP performance CSV file with Tracy. For the pytests, run the following:
@@ -1795,14 +1860,17 @@ If OPs are reading from the fastest memory they can, sharded if possible, what m
 
 * **Unnecessary `ShardedToInterleaved` and `InterleavedToSharded` calls**. The fastest work is work that you don’t have to do. These calls are pure data movement and it is often better to have some OPs using fewer cores if it means they can use the same sharding of their input data as the previous and subsequent OPs. Always avoid data movement!
 * **Always use `ScaledDotProductAttention` (SDPA) OPs if possible**. These implement FlashAttention / FlashDecode and are much faster than writing attention using individual operations.
-* **Cross-device communication OPs**. `AllGather`, `ReduceScatter` etc. Avoid these where possible, try using `bfp8` inputs instead of `bf16` if you can. There is an `AllGatherMatmul` OP that overlaps `AllGather` with a `Matmul` that you can investigate further too - see `ttnn.experimental.all_gather_matmul` with an [example of its use](https://github.com/tenstorrent/tt-metal/blob/79ff70b0e115ac50e70a72391dde3c4a4a6fab7f/models/demos/llama3/tt/llama_attention.py#L329) looking like this:
+* **Cross-device communication OPs**. `AllGather`, `ReduceScatter` etc. Avoid these where possible, try using `bfp8` inputs instead of `bf16` if you can. There is an `AllGatherMatmul` OP that overlaps `AllGather` with a `Matmul` that you can investigate further too - see `ttnn.experimental.all_gather_matmul_async` with an [example of its use](https://github.com/tenstorrent/tt-metal/blob/e39e42718ca4fe5d1f5cb26a323de54dfe8a7438/models/demos/qwen3_vl/tt/attention.py#L526) looking like this:
 
 ```python
-_, dense_out_sharded, _ = ttnn.experimental.all_gather_matmul(
+_, dense_out_sharded = ttnn.experimental.all_gather_matmul_async(
     input_tensor,
     weights,
+    persistent_output_buffer=None,
     dim=3,
+    multi_device_global_semaphore=ag_semaphore_handles,
     all_gather_core_grid_offset=(0, 4),
+    barrier_semaphore=barrier_semaphore_handle,
     num_links=1,
     memory_config_ag=all_gather_memcfg,
     memory_config_mm=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,

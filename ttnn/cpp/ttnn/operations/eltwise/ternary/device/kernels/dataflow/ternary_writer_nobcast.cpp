@@ -6,34 +6,33 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t dst_num_tiles = get_arg_val<uint32_t>(1);
-    const uint32_t start_tile_id = get_arg_val<uint32_t>(2);
+    const uint32_t dst_num_tiles = get_arg(args::dst_num_tiles);
+    const uint32_t start_tile_id = get_arg(args::start_tile_id);
     // Additional arguments for width sharding support
-    const uint32_t dst_shard_width = get_arg_val<uint32_t>(3);
-    const uint32_t D = get_arg_val<uint32_t>(4);
-    const uint32_t N = get_arg_val<uint32_t>(5);
-    const uint32_t C = get_arg_val<uint32_t>(6);
-    const uint32_t Ht = get_arg_val<uint32_t>(7);
-    const uint32_t Wt = get_arg_val<uint32_t>(8);
-    const uint32_t cND = get_arg_val<uint32_t>(9);
-
-    constexpr uint32_t cb_id_out = get_compile_time_arg_val(0);
-    constexpr auto dst_args = TensorAccessorArgs<1, 0>();
+    const uint32_t dst_shard_width = get_arg(args::dst_shard_width);
+    const uint32_t D = get_arg(args::D);
+    const uint32_t N = get_arg(args::N);
+    const uint32_t C = get_arg(args::C);
+    const uint32_t Ht = get_arg(args::Ht);
+    const uint32_t Wt = get_arg(args::Wt);
+    const uint32_t cND = get_arg(args::cND);
 
     Noc noc;
-    CircularBuffer cb_out(cb_id_out);
 
 #if !DST_SHARDED
+    // dfb::out exists only when the output is not natively sharded: a sharded output is packed
+    // straight into its shard, and the host does not bind out to the writer.
+    DataflowBuffer dfb_out(dfb::out);
     constexpr uint32_t onetile = 1;
-    const uint32_t tile_bytes = cb_out.get_tile_size();
-    const auto s = TensorAccessor(dst_args, dst_addr);
+    const uint32_t tile_bytes = dfb_out.get_entry_size();
+    const auto s = TensorAccessor(tensor::dst);
 
-    constexpr bool has_sharding = get_compile_time_arg_val(dst_args.next_compile_time_args_offset()) == 1;
+    constexpr bool has_sharding = get_arg(args::has_sharding) == 1;
     const uint32_t HtWt = Ht * Wt;
 
     const uint32_t tiles_per_n = C * HtWt;
@@ -61,11 +60,11 @@ void kernel_main() {
                     for (uint32_t th = start_th; th < Ht && num_tiles_written < dst_num_tiles; ++th) {
                         for (uint32_t tw = start_tw; tw < end_tw && num_tiles_written < dst_num_tiles;
                              ++tw, ++num_tiles_written) {
-                            cb_out.wait_front(onetile);
+                            dfb_out.wait_front(onetile);
                             noc.async_write(
-                                cb_out, s, tile_bytes, {}, {.page_id = dst_tile_offset + num_tiles_written});
+                                dfb_out, s, tile_bytes, {}, {.page_id = dst_tile_offset + num_tiles_written});
                             noc.async_write_barrier();
-                            cb_out.pop_front(onetile);
+                            dfb_out.pop_front(onetile);
                         }
                         if constexpr (has_sharding) {
                             // adjust the output tile offset since we had to skip parts of the row

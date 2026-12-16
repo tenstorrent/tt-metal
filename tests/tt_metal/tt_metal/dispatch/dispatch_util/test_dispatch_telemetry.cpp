@@ -5,18 +5,30 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
+#include <spawn.h>
+#include <string>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include <tt-metalium/experimental/dispatch_telemetry.hpp>
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/sub_device_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-umd/tt_device/protocol/pcie_interface.hpp>
+#include <tt-umd/tt_device/tt_device.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
 
 #include "command_queue_fixture.hpp"
 #include "multi_command_queue_fixture.hpp"
@@ -26,13 +38,51 @@
 #include "impl/dispatch/dispatch_mem_map.hpp"
 #include "impl/dispatch/dispatch_query_manager.hpp"
 #include "distributed/mesh_trace.hpp"
+#include "llrt/core_descriptor.hpp"
+#include "distributed/mesh_device_impl.hpp"
+
+// Clang TSan sets __has_feature(thread_sanitizer) but not always __SANITIZE_THREAD__.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer) && !defined(__SANITIZE_THREAD__)
+#define __SANITIZE_THREAD__ 1
+#endif
+#endif
 
 namespace tt::tt_metal {
 namespace {
 
+constexpr const char* kObserverChildEnv = "TT_METAL_DISPATCH_TELEMETRY_OBSERVER_PCI_DEVICE_ID";
+
+// Environment SetUp runs after test registration and before any test, so this only sees a MetalContext
+// created during registration. The observer child runs the same registration and would block on the
+// CHIP_IN_USE lock held by the parent if one were created there.
+bool metal_context_created_during_registration = false;
+
+class RecordRegistrationMetalContext : public ::testing::Environment {
+public:
+    void SetUp() override { metal_context_created_during_registration = MetalContext::instance_exists(); }
+};
+
+[[maybe_unused]] const auto* const record_registration_metal_context =
+    ::testing::AddGlobalTestEnvironment(new RecordRegistrationMetalContext);
+
+// Copies environ, replacing an existing KEY= if present. Pointers alias `observer_env`.
+std::vector<char*> envp_with_observer_pci_id(std::string& observer_env) {
+    const std::string prefix = std::string(kObserverChildEnv) + "=";
+    std::vector<char*> envp;
+    for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
+        if (std::strncmp(*entry, prefix.c_str(), prefix.size()) != 0) {
+            envp.push_back(*entry);
+        }
+    }
+    envp.push_back(observer_env.data());
+    envp.push_back(nullptr);
+    return envp;
+}
+
 template <typename TCoreType>
-Program create_blank_program(const TCoreType& core) {
-    Program program = CreateProgram();
+Program create_blank_program(distributed::MeshDevice& mesh_device, const TCoreType& core) {
+    Program program = CreateProgram(mesh_device);
     CreateKernel(
         program,
         "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
@@ -52,11 +102,28 @@ void for_each_worker_core(const CoreRangeSet& worker_cores, Func func) {
     }
 }
 
+std::optional<std::string> smc_runtime_telemetry_unavailable_reason(tt::umd::TTDevice& tt_device) {
+    try {
+        // Throws when the device has no device firmware (ex: simulators)
+        auto* firmware = tt_device.get_device_firmware();
+        if (!firmware->get_runtime_telemetry_buffer_size().has_value()) {
+            return "SMC runtime telemetry buffer is unavailable";
+        }
+        if (!firmware->get_runtime_telemetry_buffer_address().has_value()) {
+            return "SMC runtime telemetry buffer address is unavailable or invalid";
+        }
+        return std::nullopt;
+    } catch (const std::exception& e) {
+        return std::string("DeviceFirmware is unavailable: ") + e.what();
+    }
+}
+
 }  // namespace
 
 class DispatchTelemetryReadApiTest : public UnitMeshCQFixture {
 protected:
     void SetUp() override {
+        // Run setup early to instantiate mesh device
         UnitMeshCQFixture::SetUp();
         if (IsSkipped()) {
             return;
@@ -65,9 +132,17 @@ protected:
         if (MetalContext::instance().rtoptions().get_dispatch_telemetry_disabled()) {
             GTEST_SKIP() << "Dispatch telemetry is disabled";
         }
+
+        if (auto skip_reason = smc_runtime_telemetry_unavailable_reason(tt_device()); skip_reason.has_value()) {
+            GTEST_SKIP() << *skip_reason;
+        }
     }
 
-    IDevice* device() const { return devices_.at(0)->get_devices().front(); }
+    auto* device() const { return devices_.at(0)->impl().get_devices().front(); }
+
+    tt::umd::TTDevice& tt_device() const {
+        return *MetalContext::instance().get_cluster().get_driver()->get_tt_device(device()->id());
+    }
 
     bool worker_dispatch_enabled() const {
         return MetalContext::instance().get_dispatch_core_manager().get_dispatch_core_type() == CoreType::WORKER;
@@ -89,8 +164,10 @@ protected:
 
     template <typename TelemetryType>
     void write_telemetry(CoreType core_type, const CoreCoord& core, const TelemetryType& telemetry) {
+        // write to cq_id 0's slot to match the cq_id=0 default that read_dispatch_core_telemetry() uses at every call
+        // site in this file.
         auto telemetry_addr = MetalContext::instance().dispatch_mem_map().get_device_command_queue_addr(
-            CommandQueueDeviceAddrType::DISPATCH_TELEMETRY);
+            CommandQueueDeviceAddrType::DISPATCH_TELEMETRY, /*cq_id=*/0);
         auto bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&telemetry), sizeof(TelemetryType));
         ASSERT_TRUE(detail::WriteToDeviceL1(device(), core, telemetry_addr, bytes, core_type));
     }
@@ -138,6 +215,7 @@ protected:
 class DispatchTelemetryMultiCQReadApiTest : public UnitMeshMultiCQSingleDeviceFixture {
 protected:
     void SetUp() override {
+        // Run setup early to instantiate mesh device
         UnitMeshMultiCQSingleDeviceFixture::SetUp();
         if (IsSkipped()) {
             return;
@@ -146,9 +224,17 @@ protected:
         if (MetalContext::instance().rtoptions().get_dispatch_telemetry_disabled()) {
             GTEST_SKIP() << "Dispatch telemetry is disabled";
         }
+
+        if (auto skip_reason = smc_runtime_telemetry_unavailable_reason(tt_device()); skip_reason.has_value()) {
+            GTEST_SKIP() << *skip_reason;
+        }
     }
 
-    IDevice* device() const { return device_->get_devices().front(); }
+    auto* device() const { return device_->impl().get_devices().front(); }
+
+    tt::umd::TTDevice& tt_device() const {
+        return *MetalContext::instance().get_cluster().get_driver()->get_tt_device(device()->id());
+    }
 
     std::optional<CoreCoord> dispatch_s_virtual_core(uint8_t cq_id = 0) const {
         if (!MetalContext::instance().get_dispatch_query_manager().dispatch_s_enabled()) {
@@ -201,6 +287,10 @@ protected:
         }
 
         mesh_device_ = distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
+
+        if (auto skip_reason = smc_runtime_telemetry_unavailable_reason(tt_device()); skip_reason.has_value()) {
+            GTEST_SKIP() << *skip_reason;
+        }
     }
 
     void TearDown() override {
@@ -210,7 +300,11 @@ protected:
         }
     }
 
-    IDevice* device() const { return mesh_device_->get_devices().front(); }
+    auto* device() const { return mesh_device_->impl().get_devices().front(); }
+
+    tt::umd::TTDevice& tt_device() const {
+        return *MetalContext::instance().get_cluster().get_driver()->get_tt_device(device()->id());
+    }
 
     std::shared_ptr<distributed::MeshDevice> mesh_device_;
 };
@@ -227,9 +321,20 @@ protected:
         started_addr_ = release_addr_ + sizeof(uint32_t);
     }
 
+    void TearDown() override {
+        // Defensively release every compute core before tearing down so close() can always drain,
+        // regardless of how a test exited.
+        if (release_addr_ != 0 && !devices_.empty() && devices_.at(0) != nullptr) {
+            const CoreCoord grid_size = device()->compute_with_storage_grid_size();
+            const CoreRangeSet all_cores{CoreRange(CoreCoord{0, 0}, CoreCoord{grid_size.x - 1, grid_size.y - 1})};
+            release_worker(all_cores);
+        }
+        DispatchTelemetryReadApiTest::TearDown();
+    }
+
     template <typename TCoreType>
     Program create_l1_wait_program(const TCoreType& core) {
-        Program program = CreateProgram();
+        Program program = CreateProgram(*devices_.at(0));
         auto kernel = CreateKernel(
             program,
             "tests/tt_metal/tt_metal/test_kernels/dataflow/wait_for_host_l1_write.cpp",
@@ -243,7 +348,7 @@ protected:
     void release_core_and_finish(const TCoreType& core) {
         std::vector<uint32_t> release_word{release_value_};
         EXPECT_TRUE(detail::WriteToDeviceL1(device(), core, release_addr_, release_word));
-        Finish(devices_.at(0)->mesh_command_queue());
+        Finish(devices_.at(0)->mesh_command_queue(0));
     }
 
     void reset_worker_l1_state(const CoreCoord& core) {
@@ -315,16 +420,246 @@ protected:
     uint32_t started_addr_ = 0;
 };
 
+TEST_F(DispatchTelemetryReadApiTest, SMCControlIsInitialized) {
+    // Initialization of the mesh device should have written the default SMC control block to the device already
+    auto control = read_smc_dispatch_telemetry_control(tt_device());
+    ASSERT_TRUE(control.has_value());
+
+    // TODO: When dispatch telemetry is supported on Quasar, we'll need to pass in the command queue id(s) here.
+    auto expected_addr = MetalContext::instance().dispatch_mem_map().get_device_command_queue_addr(
+        CommandQueueDeviceAddrType::DISPATCH_TELEMETRY, /*cq_id=*/0);
+    const uint32_t control_version = control->version;
+    const uint32_t control_signature = control->signature;
+    const uint8_t control_flags = control->flags;
+    const uint32_t dispatch_telemetry_addr = control->dispatch_telemetry_addr;
+    const uint8_t num_hw_cqs = control->num_hw_cqs;
+    const uint16_t num_worker_cores = control->num_worker_cores;
+    EXPECT_EQ(control_version, dispatch_telemetry_types::DISPATCH_TELEMETRY_VERSION);
+    EXPECT_EQ(control_signature, dispatch_telemetry_types::SMC_TELEMETRY_SIGNATURE);
+    EXPECT_EQ(control_flags, 0);
+    EXPECT_EQ(dispatch_telemetry_addr, expected_addr);
+    EXPECT_EQ(num_hw_cqs, device()->num_hw_cqs());
+    ASSERT_LE(num_hw_cqs, dispatch_telemetry_types::RESERVED_CQ_SPACE);
+    const CoreCoord compute_grid = device()->compute_with_storage_grid_size();
+    EXPECT_EQ(num_worker_cores, compute_grid.x * compute_grid.y);
+    EXPECT_GT(num_worker_cores, 0u);
+
+    {
+        auto& metal_context = MetalContext::instance();
+        auto& dcm = metal_context.get_dispatch_core_manager();
+        const ChipId chip = device()->id();
+        const uint16_t channel = metal_context.get_cluster().get_assigned_channel_for_device(chip);
+        const CoreType core_type = dcm.get_dispatch_core_type();
+
+        const auto dispatch_core_to_virtual_core = [&](const tt_cxy_pair& dispatch_core) {
+            return device()->virtual_core_from_logical_core(CoreCoord{dispatch_core.x, dispatch_core.y}, core_type);
+        };
+
+        const auto expect_smc_coord_matches_virtual_core = [&](uint32_t smc_xy, const CoreCoord& virtual_core) {
+            EXPECT_EQ(dispatch_telemetry_types::smc_dispatch_core_x(smc_xy), virtual_core.x);
+            EXPECT_EQ(dispatch_telemetry_types::smc_dispatch_core_y(smc_xy), virtual_core.y);
+        };
+
+        const auto expect_prefetch_coord = [&](uint32_t smc_xy, uint8_t cq_id) {
+            if (dcm.is_prefetcher_core_allocated(chip, channel, cq_id)) {
+                expect_smc_coord_matches_virtual_core(
+                    smc_xy, dispatch_core_to_virtual_core(dcm.prefetcher_core(chip, channel, cq_id)));
+            } else if (dcm.is_prefetcher_d_core_allocated(chip, channel, cq_id)) {
+                expect_smc_coord_matches_virtual_core(
+                    smc_xy, dispatch_core_to_virtual_core(dcm.prefetcher_d_core(chip, channel, cq_id)));
+            } else {
+                FAIL() << "Expected CQ " << static_cast<uint32_t>(cq_id) << " to have an allocated prefetch core";
+            }
+        };
+
+        const auto expect_dispatch_coord = [&](uint32_t smc_xy, uint8_t cq_id) {
+            if (dcm.is_dispatcher_core_allocated(chip, channel, cq_id)) {
+                expect_smc_coord_matches_virtual_core(
+                    smc_xy, dispatch_core_to_virtual_core(dcm.dispatcher_core(chip, channel, cq_id)));
+            } else if (dcm.is_dispatcher_d_core_allocated(chip, channel, cq_id)) {
+                expect_smc_coord_matches_virtual_core(
+                    smc_xy, dispatch_core_to_virtual_core(dcm.dispatcher_d_core(chip, channel, cq_id)));
+            } else {
+                FAIL() << "Expected CQ " << static_cast<uint32_t>(cq_id) << " to have an allocated dispatch core";
+            }
+        };
+
+        for (uint32_t cq = 0; cq < num_hw_cqs; ++cq) {
+            SCOPED_TRACE(cq);
+            const auto cq_id = static_cast<uint8_t>(cq);
+            const auto smc_coords = control->cq_dispatch_core_coords[cq];
+
+            expect_prefetch_coord(smc_coords.prefetch_xy, cq_id);
+            expect_dispatch_coord(smc_coords.dispatch_xy, cq_id);
+
+            if (dcm.is_dispatcher_s_core_allocated(chip, channel, cq_id)) {
+                expect_smc_coord_matches_virtual_core(
+                    smc_coords.dispatch_s_xy,
+                    dispatch_core_to_virtual_core(dcm.dispatcher_s_core(chip, channel, cq_id)));
+            } else {
+                const uint32_t dispatch_s_xy = smc_coords.dispatch_s_xy;
+                EXPECT_EQ(dispatch_s_xy, dispatch_telemetry_types::INVALID_SMC_DISPATCH_CORE_COORDS);
+            }
+        }
+    }
+
+    // Validate cq_dispatch_core_coords for inactive CQs are invalid.
+    for (uint32_t cq = num_hw_cqs; cq < dispatch_telemetry_types::RESERVED_CQ_SPACE; ++cq) {
+        const auto smc_coords = control->cq_dispatch_core_coords[cq];
+        const uint32_t prefetch_xy = smc_coords.prefetch_xy;
+        const uint32_t dispatch_xy = smc_coords.dispatch_xy;
+        const uint32_t dispatch_s_xy = smc_coords.dispatch_s_xy;
+        EXPECT_EQ(prefetch_xy, dispatch_telemetry_types::INVALID_SMC_DISPATCH_CORE_COORDS);
+        EXPECT_EQ(dispatch_xy, dispatch_telemetry_types::INVALID_SMC_DISPATCH_CORE_COORDS);
+        EXPECT_EQ(dispatch_s_xy, dispatch_telemetry_types::INVALID_SMC_DISPATCH_CORE_COORDS);
+    }
+}
+
+TEST_F(DispatchTelemetrySlowDispatchTest, SMCControlIsInitialized) {
+    auto control = read_smc_dispatch_telemetry_control(tt_device());
+    ASSERT_TRUE(control.has_value());
+
+    // TODO: When dispatch telemetry is supported on Quasar, we'll need to pass in the command queue id(s) here.
+    auto expected_addr = MetalContext::instance().dispatch_mem_map().get_device_command_queue_addr(
+        CommandQueueDeviceAddrType::DISPATCH_TELEMETRY, /*cq_id=*/0);
+    const uint32_t control_version = control->version;
+    const uint32_t control_signature = control->signature;
+    const uint8_t control_flags = control->flags;
+    const uint32_t dispatch_telemetry_addr = control->dispatch_telemetry_addr;
+    const uint8_t num_hw_cqs = control->num_hw_cqs;
+    const uint16_t num_worker_cores = control->num_worker_cores;
+    EXPECT_EQ(control_version, dispatch_telemetry_types::DISPATCH_TELEMETRY_VERSION);
+    EXPECT_EQ(control_signature, dispatch_telemetry_types::SMC_TELEMETRY_SIGNATURE);
+    EXPECT_TRUE(
+        control_flags &
+        static_cast<uint32_t>(dispatch_telemetry_types::SMCDispatchTelemetryFlags::SLOW_DISPATCH_ENABLED));
+    EXPECT_EQ(dispatch_telemetry_addr, expected_addr);
+    EXPECT_EQ(num_hw_cqs, device()->num_hw_cqs());
+    ASSERT_LE(num_hw_cqs, dispatch_telemetry_types::RESERVED_CQ_SPACE);
+    const CoreCoord compute_grid = device()->compute_with_storage_grid_size();
+    EXPECT_EQ(num_worker_cores, compute_grid.x * compute_grid.y);
+    EXPECT_GT(num_worker_cores, 0u);
+
+    for (auto smc_coords : control->cq_dispatch_core_coords) {
+        const uint32_t prefetch_xy = smc_coords.prefetch_xy;
+        const uint32_t dispatch_xy = smc_coords.dispatch_xy;
+        const uint32_t dispatch_s_xy = smc_coords.dispatch_s_xy;
+        EXPECT_EQ(prefetch_xy, dispatch_telemetry_types::INVALID_SMC_DISPATCH_CORE_COORDS);
+        EXPECT_EQ(dispatch_xy, dispatch_telemetry_types::INVALID_SMC_DISPATCH_CORE_COORDS);
+        EXPECT_EQ(dispatch_s_xy, dispatch_telemetry_types::INVALID_SMC_DISPATCH_CORE_COORDS);
+    }
+}
+
+// Only meant to be run as a child process within ReadInfoFromSeparateProcessWhileDeviceInUse
+TEST(DispatchTelemetryObserverChild, ReadInfoFromDeviceOwnedByAnotherProcess) {
+    const char* pci_device_id_env = std::getenv(kObserverChildEnv);
+    if (pci_device_id_env == nullptr) {
+        GTEST_SKIP() << "Observer child test only runs when " << kObserverChildEnv << " is set";
+    }
+
+    char* parse_end = nullptr;
+    const long pci_device_id = std::strtol(pci_device_id_env, &parse_end, 10);
+    ASSERT_NE(parse_end, pci_device_id_env);
+    ASSERT_EQ(*parse_end, '\0');
+    ASSERT_GE(pci_device_id, 0);
+
+    std::unique_ptr<tt::umd::TTDevice> tt_device = tt::umd::TTDevice::create(static_cast<int>(pci_device_id));
+    tt_device->init_tt_device();
+    if (auto skip_reason = smc_runtime_telemetry_unavailable_reason(*tt_device); skip_reason.has_value()) {
+        GTEST_SKIP() << *skip_reason;
+    }
+    DispatchTelemetry telemetry(*tt_device);
+
+    EXPECT_EQ(telemetry.version(), dispatch_telemetry_types::DISPATCH_TELEMETRY_VERSION);
+    auto info = telemetry.read_info();
+    ASSERT_TRUE(info.has_value());
+    EXPECT_FALSE(info->info_cqs.empty());
+}
+
+TEST_F(DispatchTelemetryHostL1WaitTest, ReadInfoFromSeparateProcessWhileDeviceInUse) {
+#ifdef __SANITIZE_THREAD__
+    GTEST_SKIP() << "TSan has no happens-before across processes when a child attaches to a live "
+                    "device the parent still owns; posix_spawn only avoids fork-from-multithreaded-parent";
+#endif
+
+    constexpr const char* observerChildFilter =
+        "DispatchTelemetryObserverChild.ReadInfoFromDeviceOwnedByAnotherProcess";
+
+    if (tt_device().get_pcie_interface() == nullptr) {
+        GTEST_SKIP() << "Requires a PCIe-backed TTDevice";
+    }
+    const int pci_device_num = tt_device().get_communication_device_id();
+
+    ASSERT_FALSE(metal_context_created_during_registration)
+        << "A MetalContext was created during test registration (e.g. by an INSTANTIATE_TEST_SUITE_P generator); "
+           "the observer child would block on the CHIP_IN_USE lock this process holds";
+
+    auto& cq = devices_.at(0)->mesh_command_queue(0);
+    const CoreCoord worker_core{0, 0};
+    reset_worker_l1_state(worker_core);
+
+    distributed::MeshWorkload waiting_workload;
+    waiting_workload.add_program(device_range_, create_l1_wait_program(worker_core));
+    distributed::EnqueueMeshWorkload(cq, waiting_workload, false);
+
+    const bool worker_started = worker_reached_l1_wait(device(), worker_core);
+    if (!worker_started) {
+        release_core_and_finish(worker_core);
+    }
+    ASSERT_TRUE(worker_started);
+
+    // posix_spawn is the POSIX way to start a process from a multi-threaded parent
+    // (fork()+execv() is unsafe once the CQ reader / executor pool exist).
+    std::string observer_env = std::string(kObserverChildEnv) + "=" + std::to_string(pci_device_num);
+    std::vector<char*> envp = envp_with_observer_pci_id(observer_env);
+    const std::string filter_arg = std::string("--gtest_filter=") + observerChildFilter;
+    char* const argv[] = {const_cast<char*>("/proc/self/exe"), const_cast<char*>(filter_arg.c_str()), nullptr};
+
+    pid_t pid = 0;
+    const int spawn_ret = posix_spawn(&pid, argv[0], nullptr, nullptr, argv, envp.data());
+    if (spawn_ret != 0) {
+        release_core_and_finish(worker_core);
+        FAIL() << "posix_spawn() failed: " << std::strerror(spawn_ret);
+    }
+
+    // A child that blocks (e.g. on the CHIP_IN_USE lock this process holds) must fail the test
+    // rather than hang the job until its timeout.
+    constexpr auto observer_child_timeout = std::chrono::seconds(60);
+    const auto deadline = std::chrono::steady_clock::now() + observer_child_timeout;
+    int status = 0;
+    pid_t wait_result = 0;
+    do {
+        wait_result = waitpid(pid, &status, WNOHANG);
+        if (wait_result == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    } while ((wait_result == 0 && std::chrono::steady_clock::now() < deadline) || (wait_result < 0 && errno == EINTR));
+    const bool timed_out = wait_result == 0;
+    if (timed_out) {
+        kill(pid, SIGKILL);
+        do {
+            wait_result = waitpid(pid, &status, 0);
+        } while (wait_result < 0 && errno == EINTR);
+    }
+    release_core_and_finish(worker_core);
+
+    ASSERT_FALSE(timed_out) << "Observer child did not exit within " << observer_child_timeout.count()
+                            << "s and was killed";
+    ASSERT_EQ(wait_result, pid) << "waitpid failed";
+    ASSERT_TRUE(WIFEXITED(status)) << "Child terminated abnormally";
+    EXPECT_EQ(WEXITSTATUS(status), 0) << "Child exited with code " << WEXITSTATUS(status);
+}
+
 TEST_F(DispatchTelemetryReadApiTest, ReadDispatchCoreTelemetryFromWorkerL1) {
     const CoreCoord core{0, 0};
-    DispatchCoreTelemetry telemetry;
+    dispatch_telemetry_types::DispatchCoreTelemetry telemetry;
     telemetry.upstream_blocked_count = 17;
     telemetry.upstream_unblocked_count = 19;
     telemetry.program_count = 21;
     write_telemetry(CoreType::WORKER, core, telemetry);
 
     const CoreCoord virtual_core = device()->virtual_core_from_logical_core(core, CoreType::WORKER);
-    auto actual = read_dispatch_core_telemetry(device()->id(), virtual_core);
+    auto actual = read_dispatch_core_telemetry(tt_device(), virtual_core);
 
     ASSERT_TRUE(actual.has_value());
     EXPECT_EQ(actual->upstream_blocked_count, telemetry.upstream_blocked_count);
@@ -338,14 +673,14 @@ TEST_F(DispatchTelemetryReadApiTest, ReadDispatchCoreTelemetryFromEthL1) {
         GTEST_SKIP() << "No ethernet cores available for L1 telemetry test";
     }
 
-    DispatchCoreTelemetry telemetry;
+    dispatch_telemetry_types::DispatchCoreTelemetry telemetry;
     telemetry.upstream_blocked_count = 17;
     telemetry.upstream_unblocked_count = 19;
     telemetry.program_count = 21;
     write_telemetry(CoreType::ETH, *core, telemetry);
 
     const CoreCoord virtual_core = device()->virtual_core_from_logical_core(*core, CoreType::ETH);
-    auto actual = read_dispatch_core_telemetry(device()->id(), virtual_core);
+    auto actual = read_dispatch_core_telemetry(tt_device(), virtual_core);
 
     ASSERT_TRUE(actual.has_value());
     EXPECT_EQ(actual->upstream_blocked_count, telemetry.upstream_blocked_count);
@@ -355,38 +690,38 @@ TEST_F(DispatchTelemetryReadApiTest, ReadDispatchCoreTelemetryFromEthL1) {
 
 TEST_F(DispatchTelemetryReadApiTest, ReadDispatchCoreTelemetryRejectsBadSignature) {
     const CoreCoord core{0, 0};
-    DispatchCoreTelemetry telemetry;
-    telemetry.signature = INVALID_TELEMETRY_SIGNATURE;
+    dispatch_telemetry_types::DispatchCoreTelemetry telemetry;
+    telemetry.signature = dispatch_telemetry_types::INVALID_TELEMETRY_SIGNATURE;
     write_telemetry(CoreType::WORKER, core, telemetry);
 
     const CoreCoord virtual_core = device()->virtual_core_from_logical_core(core, CoreType::WORKER);
-    auto actual = read_dispatch_core_telemetry(device()->id(), virtual_core);
+    auto actual = read_dispatch_core_telemetry(tt_device(), virtual_core);
 
     EXPECT_FALSE(actual.has_value());
 }
 
 TEST_F(DispatchTelemetryReadApiTest, ReadDispatchCoreTelemetryRejectsBadVersion) {
     const CoreCoord core{0, 0};
-    DispatchCoreTelemetry telemetry;
-    telemetry.version = DISPATCH_TELEMETRY_VERSION + 1;
+    dispatch_telemetry_types::DispatchCoreTelemetry telemetry;
+    telemetry.version = dispatch_telemetry_types::DISPATCH_TELEMETRY_VERSION + 1;
     write_telemetry(CoreType::WORKER, core, telemetry);
 
     const CoreCoord virtual_core = device()->virtual_core_from_logical_core(core, CoreType::WORKER);
-    auto actual = read_dispatch_core_telemetry(device()->id(), virtual_core);
+    auto actual = read_dispatch_core_telemetry(tt_device(), virtual_core);
 
     EXPECT_FALSE(actual.has_value());
 }
 
 TEST_F(DispatchTelemetryReadApiTest, ReadPrefetchTelemetryFromWorkerL1) {
     const CoreCoord core{0, 0};
-    PrefetchCoreTelemetry telemetry;
+    dispatch_telemetry_types::PrefetchCoreTelemetry telemetry;
     telemetry.upstream_blocked_count = 23;
     telemetry.upstream_unblocked_count = 29;
     telemetry.command_count = 31;
     write_telemetry(CoreType::WORKER, core, telemetry);
 
     const CoreCoord virtual_core = device()->virtual_core_from_logical_core(core, CoreType::WORKER);
-    auto actual = read_prefetch_core_telemetry(device()->id(), virtual_core);
+    auto actual = read_prefetch_core_telemetry(tt_device(), virtual_core);
 
     ASSERT_TRUE(actual.has_value());
     EXPECT_EQ(actual->upstream_blocked_count, telemetry.upstream_blocked_count);
@@ -400,14 +735,14 @@ TEST_F(DispatchTelemetryReadApiTest, ReadPrefetchTelemetryFromEthL1) {
         GTEST_SKIP() << "No ethernet cores available for L1 telemetry test";
     }
 
-    PrefetchCoreTelemetry telemetry;
+    dispatch_telemetry_types::PrefetchCoreTelemetry telemetry;
     telemetry.upstream_blocked_count = 17;
     telemetry.upstream_unblocked_count = 19;
     telemetry.command_count = 21;
     write_telemetry(CoreType::ETH, *core, telemetry);
 
     const CoreCoord virtual_core = device()->virtual_core_from_logical_core(*core, CoreType::ETH);
-    auto actual = read_prefetch_core_telemetry(device()->id(), virtual_core);
+    auto actual = read_prefetch_core_telemetry(tt_device(), virtual_core);
 
     ASSERT_TRUE(actual.has_value());
     EXPECT_EQ(actual->upstream_blocked_count, telemetry.upstream_blocked_count);
@@ -417,54 +752,53 @@ TEST_F(DispatchTelemetryReadApiTest, ReadPrefetchTelemetryFromEthL1) {
 
 TEST_F(DispatchTelemetryReadApiTest, ReadPrefetchTelemetryRejectsBadSignature) {
     const CoreCoord core{0, 0};
-    PrefetchCoreTelemetry telemetry;
-    telemetry.signature = INVALID_TELEMETRY_SIGNATURE;
+    dispatch_telemetry_types::PrefetchCoreTelemetry telemetry;
+    telemetry.signature = dispatch_telemetry_types::INVALID_TELEMETRY_SIGNATURE;
     write_telemetry(CoreType::WORKER, core, telemetry);
 
     const CoreCoord virtual_core = device()->virtual_core_from_logical_core(core, CoreType::WORKER);
-    auto actual = read_prefetch_core_telemetry(device()->id(), virtual_core);
+    auto actual = read_prefetch_core_telemetry(tt_device(), virtual_core);
 
     EXPECT_FALSE(actual.has_value());
 }
 
 TEST_F(DispatchTelemetryReadApiTest, ReadPrefetchTelemetryRejectsBadVersion) {
     const CoreCoord core{0, 0};
-    PrefetchCoreTelemetry telemetry;
-    telemetry.version = DISPATCH_TELEMETRY_VERSION + 1;
+    dispatch_telemetry_types::PrefetchCoreTelemetry telemetry;
+    telemetry.version = dispatch_telemetry_types::DISPATCH_TELEMETRY_VERSION + 1;
     write_telemetry(CoreType::WORKER, core, telemetry);
 
     const CoreCoord virtual_core = device()->virtual_core_from_logical_core(core, CoreType::WORKER);
-    auto actual = read_prefetch_core_telemetry(device()->id(), virtual_core);
+    auto actual = read_prefetch_core_telemetry(tt_device(), virtual_core);
 
     EXPECT_FALSE(actual.has_value());
 }
 
 TEST_F(DispatchTelemetrySlowDispatchTest, ReadInfoReturnsNulloptButVersionIsValid) {
-    DispatchTelemetry telemetry(*device());
+    DispatchTelemetry telemetry(tt_device());
 
     auto info = telemetry.read_info();
     EXPECT_FALSE(info.has_value());
 
-    EXPECT_EQ(telemetry.version(), DISPATCH_TELEMETRY_VERSION);
+    EXPECT_EQ(telemetry.version(), dispatch_telemetry_types::DISPATCH_TELEMETRY_VERSION);
 }
 
 TEST_F(DispatchTelemetryReadApiTest, DispatchCoreProgramCount) {
-    IDevice* device = this->device();
-    auto& cq = devices_.at(0)->mesh_command_queue();
+    auto& cq = devices_.at(0)->mesh_command_queue(0);
     constexpr size_t total_runs = 10;
     constexpr size_t num_blank_programs = 16;
 
     // Verify it increments per program regardless of core count
     const CoreRangeSet worker_cores{CoreRange(CoreCoord{0, 0}, CoreCoord{1, 1})};
 
-    DispatchTelemetry telemetry(*device);
+    DispatchTelemetry telemetry(tt_device());
     auto initial = telemetry.read_info();
     ASSERT_TRUE(initial.has_value());
     ASSERT_FALSE(initial->info_cqs.empty());
 
     // Check a single program run
     distributed::MeshWorkload workload;
-    workload.add_program(device_range_, create_blank_program(worker_cores));
+    workload.add_program(device_range_, create_blank_program(*this->devices_.at(0), worker_cores));
     distributed::EnqueueMeshWorkload(cq, workload, false);
     Finish(cq);
 
@@ -477,7 +811,7 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchCoreProgramCount) {
     for (size_t run = 0; run < total_runs; ++run) {
         for (size_t i = 0; i < num_blank_programs; ++i) {
             distributed::MeshWorkload workload;
-            workload.add_program(device_range_, create_blank_program(worker_cores));
+            workload.add_program(device_range_, create_blank_program(*this->devices_.at(0), worker_cores));
             distributed::EnqueueMeshWorkload(cq, workload, false);
         }
         Finish(cq);
@@ -494,31 +828,30 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchCoreProgramCountForTraceReplay) {
         GTEST_SKIP() << "Requires dispatch_s to be enabled";
     }
 
-    IDevice* device = this->device();
     auto mesh_device = devices_.at(0);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     int num_programs = 0;
     const CoreRangeSet worker_cores{CoreRange(CoreCoord{0, 0}, CoreCoord{1, 1})};
 
-    DispatchTelemetry telemetry(*device);
+    DispatchTelemetry telemetry(tt_device());
     auto initial = telemetry.read_info();
     ASSERT_TRUE(initial.has_value());
     ASSERT_FALSE(initial->info_cqs.empty());
 
     distributed::MeshWorkload workload;
-    workload.add_program(device_range_, create_blank_program(worker_cores));
+    workload.add_program(device_range_, create_blank_program(*this->devices_.at(0), worker_cores));
 
     // Load binaries and generate dispatch commands before trace capture; capture does not allow writes.
     distributed::EnqueueMeshWorkload(cq, workload, true);
     num_programs++;
 
     constexpr uint32_t num_traced_programs = 16;
-    auto trace_id = distributed::BeginTraceCapture(mesh_device.get(), cq.id());
+    auto trace_id = mesh_device->begin_mesh_trace(cq);
     for (uint32_t i = 0; i < num_traced_programs; ++i) {
         distributed::EnqueueMeshWorkload(cq, workload, false);
         num_programs++;
     }
-    mesh_device->end_mesh_trace(cq.id(), trace_id);
+    mesh_device->end_mesh_trace(cq, trace_id);
 
     auto trace = mesh_device->get_mesh_trace(trace_id);
     ASSERT_NE(trace, nullptr);
@@ -527,7 +860,7 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchCoreProgramCountForTraceReplay) {
     const auto& trace_descriptor = trace->desc->descriptors.begin()->second;
     ASSERT_EQ(trace_descriptor.num_traced_programs_needing_go_signal_multicast, num_traced_programs);
 
-    mesh_device->replay_mesh_trace(cq.id(), trace_id, true);
+    mesh_device->replay_mesh_trace(cq, trace_id, true);
 
     auto info = telemetry.read_info();
     ASSERT_TRUE(info.has_value());
@@ -542,19 +875,18 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchCoreProgramCountForTraceReplay) {
 }
 
 TEST_F(DispatchTelemetryReadApiTest, PrefetchCommandCountIncrementsAfterProgramRuns) {
-    IDevice* device = this->device();
-    auto& cq = devices_.at(0)->mesh_command_queue();
+    auto& cq = devices_.at(0)->mesh_command_queue(0);
     constexpr size_t num_blank_programs = 4;
     const CoreRangeSet worker_cores{CoreRange(CoreCoord{0, 0}, CoreCoord{1, 1})};
 
-    DispatchTelemetry telemetry(*device);
+    DispatchTelemetry telemetry(tt_device());
     auto initial = telemetry.read_info();
     ASSERT_TRUE(initial.has_value());
     ASSERT_FALSE(initial->info_cqs.empty());
 
     for (size_t i = 0; i < num_blank_programs; ++i) {
         distributed::MeshWorkload workload;
-        workload.add_program(device_range_, create_blank_program(worker_cores));
+        workload.add_program(device_range_, create_blank_program(*this->devices_.at(0), worker_cores));
         distributed::EnqueueMeshWorkload(cq, workload, false);
     }
     Finish(cq);
@@ -571,11 +903,10 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchCoreEfficiencyIsNulloptWhenWorkerDi
     }
 
     // Create the device, single-core stream, blank program, and telemetry object.
-    IDevice* device = this->device();
-    auto& cq = devices_.at(0)->mesh_command_queue();
+    auto& cq = devices_.at(0)->mesh_command_queue(0);
     const CoreRangeSet worker_core{CoreRange(CoreCoord{0, 0})};
-    Program program = create_blank_program(worker_core);
-    DispatchTelemetry telemetry(*device);
+    Program program = create_blank_program(*this->devices_.at(0), worker_core);
+    DispatchTelemetry telemetry(tt_device());
 
     // Run the blank program.
     distributed::MeshWorkload workload;
@@ -595,11 +926,10 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchUtilizationIsEmptyWhenWorkerDispatc
     }
 
     // Create the device, single-core stream, blank program, and telemetry object.
-    IDevice* device = this->device();
-    auto& cq = devices_.at(0)->mesh_command_queue();
+    auto& cq = devices_.at(0)->mesh_command_queue(0);
     const CoreRangeSet worker_core{CoreRange(CoreCoord{0, 0})};
-    Program program = create_blank_program(worker_core);
-    DispatchTelemetry telemetry(*device);
+    Program program = create_blank_program(*this->devices_.at(0), worker_core);
+    DispatchTelemetry telemetry(tt_device());
 
     // Run the blank program.
     distributed::MeshWorkload workload;
@@ -617,11 +947,11 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchUtilizationIsEmptyWhenWorkerDispatc
 
 TEST_F(DispatchTelemetryHostL1WaitTest, WorkerWaitReportsUpstreamBlockedState) {
     IDevice* device = this->device();
-    auto& cq = devices_.at(0)->mesh_command_queue();
+    auto& cq = devices_.at(0)->mesh_command_queue(0);
     const CoreCoord worker_core{0, 0};
     reset_worker_l1_state(worker_core);
 
-    DispatchTelemetry telemetry(*device);
+    DispatchTelemetry telemetry(tt_device());
     auto initial = telemetry.read_info();
     ASSERT_TRUE(initial.has_value());
     ASSERT_FALSE(initial->info_cqs.empty());
@@ -648,7 +978,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, WorkerWaitReportsUpstreamBlockedState) {
     constexpr size_t num_blank_programs = 4;
     for (size_t i = 0; i < num_blank_programs; ++i) {
         distributed::MeshWorkload workload;
-        workload.add_program(device_range_, create_blank_program(worker_core));
+        workload.add_program(device_range_, create_blank_program(*this->devices_.at(0), worker_core));
         distributed::EnqueueMeshWorkload(cq, workload, false);
     }
 
@@ -687,10 +1017,10 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchSTelemetryCurrentTimestampAdvances)
         GTEST_SKIP() << "Requires worker dispatch and dispatch_s to be enabled";
     }
 
-    auto first = read_dispatch_core_telemetry(device()->id(), *dispatch_s_core);
+    auto first = read_dispatch_core_telemetry(tt_device(), *dispatch_s_core);
     ASSERT_TRUE(first.has_value());
 
-    auto second = read_dispatch_core_telemetry(device()->id(), *dispatch_s_core);
+    auto second = read_dispatch_core_telemetry(tt_device(), *dispatch_s_core);
     ASSERT_TRUE(second.has_value());
     EXPECT_GT(second->current_timestamp, first->current_timestamp);
 }
@@ -701,7 +1031,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryTracksWorkerRuntime) {
         GTEST_SKIP() << "Requires worker dispatch and dispatch_s to be enabled";
     }
 
-    auto& cq = devices_.at(0)->mesh_command_queue();
+    auto& cq = devices_.at(0)->mesh_command_queue(0);
     const CoreCoord worker_core{0, 0};
     reset_worker_l1_state(worker_core);
 
@@ -716,7 +1046,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryTracksWorkerRuntime) {
 
     EXPECT_TRUE(worker_reached_l1_wait(device(), worker_core));
     {
-        auto info = read_dispatch_core_telemetry(device()->id(), *dispatch_s_core);
+        auto info = read_dispatch_core_telemetry(tt_device(), *dispatch_s_core);
         ASSERT_TRUE(info.has_value());
         EXPECT_GT(info->workers_per_sub_device[0], 0);
         EXPECT_GT(info->current_timestamp, 0);
@@ -727,7 +1057,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryTracksWorkerRuntime) {
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     {
-        auto info = read_dispatch_core_telemetry(device()->id(), *dispatch_s_core);
+        auto info = read_dispatch_core_telemetry(tt_device(), *dispatch_s_core);
         ASSERT_TRUE(info.has_value());
         EXPECT_GT(info->workers_per_sub_device[0], 0);
         EXPECT_GT(info->current_timestamp, 0);
@@ -766,7 +1096,7 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchTelemetryTracksWorkersPerSubDeviceC
     auto sub_device_manager = mesh_device->create_sub_device_manager({sub_devices[0], sub_devices[1]}, 3200);
     mesh_device->load_sub_device_manager(sub_device_manager);
 
-    auto info = read_dispatch_core_telemetry(device()->id(), *dispatch_telemetry_core);
+    auto info = read_dispatch_core_telemetry(tt_device(), *dispatch_telemetry_core);
     EXPECT_TRUE(info.has_value());
     if (info.has_value()) {
         for (size_t sub_device_index = 0; sub_device_index < num_sub_devices; ++sub_device_index) {
@@ -835,7 +1165,7 @@ TEST_F(DispatchTelemetryMultiCQReadApiTest, DispatchTelemetryTracksWorkersPerSub
         3200);
     mesh_device->load_sub_device_manager(sub_device_manager);
 
-    auto first_info = read_dispatch_core_telemetry(device()->id(), *first_dispatch_telemetry_core);
+    auto first_info = read_dispatch_core_telemetry(tt_device(), *first_dispatch_telemetry_core);
     EXPECT_TRUE(first_info.has_value());
     if (first_info.has_value()) {
         EXPECT_EQ(
@@ -846,7 +1176,7 @@ TEST_F(DispatchTelemetryMultiCQReadApiTest, DispatchTelemetryTracksWorkersPerSub
             sub_device_core_counts[cq_1_second_sub_device_index]);
     }
 
-    auto second_info = read_dispatch_core_telemetry(device()->id(), *second_dispatch_telemetry_core);
+    auto second_info = read_dispatch_core_telemetry(tt_device(), *second_dispatch_telemetry_core);
     EXPECT_TRUE(second_info.has_value());
     if (second_info.has_value()) {
         EXPECT_EQ(
@@ -862,18 +1192,18 @@ TEST_F(DispatchTelemetryMultiCQReadApiTest, DispatchTelemetryTracksWorkersPerSub
 }
 
 TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryDoesNotOvercountCompletionsOnStreamReset) {
-    if (!dispatch_s_virtual_core().has_value()) {
+    const auto dispatch_s_core = dispatch_s_virtual_core();
+    if (!worker_dispatch_enabled() || !dispatch_s_core.has_value()) {
         GTEST_SKIP() << "Requires dispatch_s to be enabled";
     }
 
-    auto& cq = devices_.at(0)->mesh_command_queue();
+    auto& cq = devices_.at(0)->mesh_command_queue(0);
     auto mesh_device = devices_.at(0);
     const CoreCoord worker_core{0, 0};
-    const auto dispatch_s_core = dispatch_s_virtual_core().value();
 
-    const auto completion_counts_are_bounded = [](const DispatchCoreTelemetry& telemetry) {
+    const auto completion_counts_are_bounded = [](const dispatch_telemetry_types::DispatchCoreTelemetry& telemetry) {
         bool has_active_sub_device = false;
-        for (size_t i = 0; i < MAX_SUB_DEVICES; ++i) {
+        for (size_t i = 0; i < dispatch_telemetry_types::MAX_SUB_DEVICES; ++i) {
             if (telemetry.workers_per_sub_device[i] == 0) {
                 continue;
             }
@@ -898,7 +1228,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryDoesNotOvercountComple
             return std::nullopt;
         }
 
-        auto while_working = read_dispatch_core_telemetry(device()->id(), dispatch_s_core);
+        auto while_working = read_dispatch_core_telemetry(tt_device(), dispatch_s_core.value());
         if (!while_working.has_value() || while_working->workers_per_sub_device[0] == 0 ||
             while_working->completion_count[0] >= while_working->workers_per_sub_device[0] ||
             while_working->last_work_launch_timestamp[0] == 0) {
@@ -924,7 +1254,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryDoesNotOvercountComple
     Finish(cq);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    auto after_reset = read_dispatch_core_telemetry(device()->id(), dispatch_s_core);
+    auto after_reset = read_dispatch_core_telemetry(tt_device(), dispatch_s_core.value());
     ASSERT_TRUE(after_reset.has_value()) << "Telemetry was not readable after reset";
     ASSERT_TRUE(completion_counts_are_bounded(*after_reset))
         << "Telemetry completion count exceeded worker semaphore count after reset";
@@ -937,7 +1267,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryDoesNotOvercountComple
     Finish(cq);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    auto after_second_batch = read_dispatch_core_telemetry(device()->id(), dispatch_s_core);
+    auto after_second_batch = read_dispatch_core_telemetry(tt_device(), dispatch_s_core.value());
     ASSERT_TRUE(after_second_batch.has_value()) << "Telemetry was not readable after the second batch of work";
     ASSERT_TRUE(completion_counts_are_bounded(*after_second_batch))
         << "Telemetry completion count exceeded worker semaphore count after the second batch of work";
@@ -952,7 +1282,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryTracksMultipleSubDevic
     }
 
     auto mesh_device = devices_.at(0);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const CoreCoord grid_size = device()->compute_with_storage_grid_size();
     if (grid_size.x * grid_size.y < 2) {
         GTEST_SKIP() << "Requires at least two worker cores";
@@ -979,7 +1309,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryTracksMultipleSubDevic
     }
     ASSERT_TRUE(first_started);
 
-    auto first_while_working = read_dispatch_core_telemetry(device()->id(), *dispatch_s_core);
+    auto first_while_working = read_dispatch_core_telemetry(tt_device(), dispatch_s_core.value());
 
     release_worker(first_worker);
     Finish(cq);
@@ -990,7 +1320,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryTracksMultipleSubDevic
     EXPECT_GT(first_while_working->last_work_launch_timestamp[0], 0);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    auto after_first_finish = read_dispatch_core_telemetry(device()->id(), *dispatch_s_core);
+    auto after_first_finish = read_dispatch_core_telemetry(tt_device(), dispatch_s_core.value());
     ASSERT_TRUE(after_first_finish.has_value());
     EXPECT_GT(after_first_finish->workers_per_sub_device[0], 0);
     EXPECT_EQ(after_first_finish->completion_count[0], after_first_finish->workers_per_sub_device[0]);
@@ -1007,7 +1337,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryTracksMultipleSubDevic
     }
     ASSERT_TRUE(second_started);
 
-    auto second_while_working = read_dispatch_core_telemetry(device()->id(), *dispatch_s_core);
+    auto second_while_working = read_dispatch_core_telemetry(tt_device(), dispatch_s_core.value());
 
     release_worker(second_worker);
     Finish(cq);
@@ -1018,7 +1348,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchSTelemetryTracksMultipleSubDevic
     EXPECT_GT(second_while_working->last_work_launch_timestamp[1], 0);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    auto after_second_finish = read_dispatch_core_telemetry(device()->id(), *dispatch_s_core);
+    auto after_second_finish = read_dispatch_core_telemetry(tt_device(), dispatch_s_core.value());
     ASSERT_TRUE(after_second_finish.has_value());
     EXPECT_GT(after_second_finish->workers_per_sub_device[0], 0);
     EXPECT_GT(after_second_finish->workers_per_sub_device[1], 0);
@@ -1035,7 +1365,7 @@ TEST_F(DispatchTelemetryReadApiTest, LastWorkLaunchTimestampIncrementsPerSubDevi
     }
 
     auto mesh_device = devices_.at(0);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const CoreRangeSet all_worker_cores = [&] {
         const CoreCoord grid_size = device()->compute_with_storage_grid_size();
         return CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{grid_size.x - 1, grid_size.y - 1}));
@@ -1069,7 +1399,7 @@ TEST_F(DispatchTelemetryReadApiTest, LastWorkLaunchTimestampIncrementsPerSubDevi
     }
 
     const auto read_timestamps = [&]() {
-        auto info = read_dispatch_core_telemetry(device()->id(), *dispatch_s_core);
+        auto info = read_dispatch_core_telemetry(tt_device(), *dispatch_s_core);
         EXPECT_TRUE(info.has_value());
         std::array<uint64_t, num_sub_devices> timestamps = {};
         if (info.has_value()) {
@@ -1082,7 +1412,7 @@ TEST_F(DispatchTelemetryReadApiTest, LastWorkLaunchTimestampIncrementsPerSubDevi
 
     const auto run_blank_program = [&](const CoreRangeSet& program_cores) {
         distributed::MeshWorkload workload;
-        workload.add_program(device_range_, create_blank_program(program_cores));
+        workload.add_program(device_range_, create_blank_program(*this->devices_.at(0), program_cores));
         distributed::EnqueueMeshWorkload(cq, workload, false);
         Finish(cq);
     };
@@ -1143,7 +1473,7 @@ TEST_F(DispatchTelemetryReadApiTest, InactiveWorkersIncrementCompleteSem) {
 
     IDevice* device = this->device();
     auto mesh_device = devices_.at(0);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const CoreRangeSet all_worker_cores = [&] {
         const CoreCoord grid_size = device->compute_with_storage_grid_size();
         return CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{grid_size.x - 1, grid_size.y - 1}));
@@ -1175,7 +1505,7 @@ TEST_F(DispatchTelemetryReadApiTest, InactiveWorkersIncrementCompleteSem) {
     ASSERT_EQ(loaded_second_sub_device_cores.num_cores(), sub_device_core_count);
 
     const auto expect_completion_count_for_sub_device = [&](size_t sub_device_index, const char* case_name) {
-        auto info = read_dispatch_core_telemetry(device->id(), *dispatch_s_core);
+        auto info = read_dispatch_core_telemetry(tt_device(), *dispatch_s_core);
         ASSERT_TRUE(info.has_value());
         EXPECT_EQ(info->workers_per_sub_device[0], sub_device_core_count);
         EXPECT_EQ(info->workers_per_sub_device[1], sub_device_core_count);
@@ -1184,20 +1514,21 @@ TEST_F(DispatchTelemetryReadApiTest, InactiveWorkersIncrementCompleteSem) {
     };
 
     // Create a blank program.
-    const auto run_blank_program_and_expect_complete =
-        [&](const CoreRangeSet& first_program_cores, const CoreRangeSet& second_program_cores, const char* case_name) {
-            distributed::MeshWorkload first_workload;
-            first_workload.add_program(device_range_, create_blank_program(first_program_cores));
-            distributed::EnqueueMeshWorkload(cq, first_workload, false);
-            Finish(cq);
-            expect_completion_count_for_sub_device(0, case_name);
+    const auto run_blank_program_and_expect_complete = [&](const CoreRangeSet& first_program_cores,
+                                                           const CoreRangeSet& second_program_cores,
+                                                           const char* case_name) {
+        distributed::MeshWorkload first_workload;
+        first_workload.add_program(device_range_, create_blank_program(*this->devices_.at(0), first_program_cores));
+        distributed::EnqueueMeshWorkload(cq, first_workload, false);
+        Finish(cq);
+        expect_completion_count_for_sub_device(0, case_name);
 
-            distributed::MeshWorkload second_workload;
-            second_workload.add_program(device_range_, create_blank_program(second_program_cores));
-            distributed::EnqueueMeshWorkload(cq, second_workload, false);
-            Finish(cq);
-            expect_completion_count_for_sub_device(1, case_name);
-        };
+        distributed::MeshWorkload second_workload;
+        second_workload.add_program(device_range_, create_blank_program(*this->devices_.at(0), second_program_cores));
+        distributed::EnqueueMeshWorkload(cq, second_workload, false);
+        Finish(cq);
+        expect_completion_count_for_sub_device(1, case_name);
+    };
 
     const size_t half_sub_device_core_count = sub_device_core_count / 2;
     ASSERT_GT(half_sub_device_core_count, 0);
@@ -1229,7 +1560,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchCoreEfficiencyAndUtilization) {
 
     IDevice* device = this->device();
     auto mesh_device = devices_.at(0);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const CoreRangeSet all_worker_cores = [&] {
         const CoreCoord grid_size = device->compute_with_storage_grid_size();
         return CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{grid_size.x - 1, grid_size.y - 1}));
@@ -1256,7 +1587,7 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchCoreEfficiencyAndUtilization) {
     const CoreRangeSet loaded_second_sub_device_cores =
         mesh_device->worker_cores(HalProgrammableCoreType::TENSIX, SubDeviceId{1});
 
-    DispatchTelemetry telemetry(*device);
+    DispatchTelemetry telemetry(tt_device());
 
     EXPECT_EQ(
         loaded_first_sub_device_cores.num_cores() + loaded_second_sub_device_cores.num_cores(),
@@ -1313,8 +1644,8 @@ TEST_F(DispatchTelemetryHostL1WaitTest, DispatchCoreEfficiencyAndUtilization) {
         auto info = telemetry.read_info();
         ASSERT_TRUE(info.has_value());
         ASSERT_TRUE(info->device_core_efficiency_since_last_read.has_value());
-        // Since we're only putting work on the tensix cores and not the eth cores, core efficiency will not be
-        // exactly 1.0
+        // Dispatch tensix tiles are excluded from the worker-core denominator, so a
+        // wait covering the full compute grid should report near-1.0 efficiency.
         EXPECT_GT(info->device_core_efficiency_since_last_read.value(), 0.9f);
         ASSERT_TRUE(info->info_cqs.front().utilization_since_last_read.has_value());
         EXPECT_FLOAT_EQ(info->info_cqs.front().utilization_since_last_read.value(), 1.0f);

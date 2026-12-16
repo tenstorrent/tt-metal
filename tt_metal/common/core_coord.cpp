@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/assert.hpp>
-#include <core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <nlohmann/json.hpp>
 #include <tt_stl/reflection.hpp>
 #include <tt_stl/span.hpp>
@@ -11,15 +11,14 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
-#include <map>
 #include <optional>
 #include <ostream>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
-#include "tracy/Tracy.hpp"
 #include "common/core_coord.hpp"
 
 namespace tt::tt_metal {
@@ -167,13 +166,33 @@ CoreRangeSet::CoreRangeSet(const std::set<CoreRange>& core_ranges) : ranges_(cor
 CoreRangeSet::CoreRangeSet(const CoreRange& core_range) : ranges_{core_range} {}
 
 CoreRangeSet::CoreRangeSet(ttsl::Span<const CoreCoord> core_coords) {
-    std::vector<CoreRange> core_ranges;
-    core_ranges.reserve(core_coords.size());
-    for (const auto& core_coord : core_coords) {
-        core_ranges.push_back(CoreRange(core_coord));
+    // Gives the same ranges, in the same order, as merge_ranges() over single-core ranges, without its std::set churn
+    // or the O(n^2) validate_no_overlap(). Row-major order puts duplicates side by side and each row's x runs together.
+    const auto row_major = [](const CoreCoord& a, const CoreCoord& b) {
+        return std::tie(a.y, a.x) < std::tie(b.y, b.x);
+    };
+    std::vector<CoreCoord> cores(core_coords.begin(), core_coords.end());
+    if (!std::is_sorted(cores.begin(), cores.end(), row_major)) {
+        std::sort(cores.begin(), cores.end(), row_major);
     }
-    CoreRangeSet unmerged_set(std::move(core_ranges));
-    *this = unmerged_set.merge_ranges();
+    if (const auto dup = std::adjacent_find(cores.begin(), cores.end()); dup != cores.end()) {
+        TT_THROW("Cannot create CoreRangeSet because core {} is listed more than once", dup->str());
+    }
+    const auto run_breaks = [](const CoreCoord& a, const CoreCoord& b) { return b.y != a.y || b.x != a.x + 1; };
+    for (auto first = cores.begin(); first != cores.end();) {
+        const auto last = std::min(std::adjacent_find(first, cores.end(), run_breaks), std::prev(cores.end()));
+        // A run extends the rectangle ending on the row above with the same x span (CoreRange::merge's vertical rule).
+        const auto above = std::find_if(ranges_.begin(), ranges_.end(), [&](const CoreRange& r) {
+            return r.end_coord.y + 1 == first->y && r.start_coord.x == first->x && r.end_coord.x == last->x;
+        });
+        if (above != ranges_.end()) {
+            above->end_coord.y = first->y;
+        } else {
+            ranges_.emplace_back(*first, *last);
+        }
+        first = std::next(last);
+    }
+    std::sort(ranges_.begin(), ranges_.end());
 }
 
 void swap(CoreRangeSet& first, CoreRangeSet& second) noexcept { std::swap(first.ranges_, second.ranges_); }
@@ -217,9 +236,11 @@ CoreRangeSet CoreRangeSet::merge(const T& other) const {
     }
 
     crs.clear();
+    std::vector<CoreRange> ranges;
+    ranges.reserve(max_x - min_x + 1);
     for (unsigned y = min_y; y <= max_y; y++) {
         std::set<CoreRange> filter_set, tmp, new_crs;
-        std::vector<CoreRange> ranges;
+        ranges.clear();
         for (unsigned x = min_x; x <= max_x + 1; x++) {
             if (grid[y][x]) {
                 unsigned x_start = x;
@@ -286,6 +307,9 @@ bool CoreRangeSet::intersects(const CoreRangeSet& other) const {
 
 CoreRangeSet CoreRangeSet::intersection(const CoreRangeSet& other) const {
     std::vector<CoreRange> intersection;
+    // Only estimate the likely result size: the Cartesian-product upper bound would over-allocate
+    // heavily for sparse or disjoint range sets.
+    intersection.reserve(std::max(this->ranges_.size(), other.ranges().size()));
     for (const auto& local_cr : this->ranges_) {
         for (const auto& other_cr : other.ranges()) {
             if (auto intersect = local_cr.intersection(other_cr); intersect.has_value()) {
@@ -420,12 +444,14 @@ CoreRangeSet CoreRangeSet::subtract(const CoreRangeSet& other) const {
     }
 
     std::vector<CoreRange> result_ranges;
+    result_ranges.reserve(this_merged.ranges_.size());
 
     for (const auto& current_range : this_merged.ranges_) {
         std::vector<CoreRange> current_remaining = {current_range};
 
         for (const auto& subtract_range : other_merged.ranges_) {
             std::vector<CoreRange> new_remaining;
+            new_remaining.reserve(current_remaining.size());
 
             for (const auto& remaining : current_remaining) {
                 auto intersection_opt = remaining.intersection(subtract_range);
@@ -466,7 +492,7 @@ CoreRangeSet CoreRangeSet::subtract(const CoreRangeSet& other) const {
                     new_remaining.push_back(top);
                 }
             }
-            current_remaining = new_remaining;
+            current_remaining = std::move(new_remaining);
         }
         result_ranges.insert(result_ranges.end(), current_remaining.begin(), current_remaining.end());
     }
@@ -491,7 +517,7 @@ bool operator==(const CoreRangeSet& a, const CoreRangeSet& b) {
 std::vector<CoreCoord> grid_to_cores(uint32_t num_cores, uint32_t grid_size_x, uint32_t grid_size_y, bool row_wise) {
     std::vector<CoreCoord> cores;
     cores.reserve(num_cores);
-    TT_ASSERT(
+    TT_FATAL(
         num_cores <= grid_size_x * grid_size_y,
         "Number of cores {} exceeds grid size {}x{}",
         num_cores,
@@ -541,8 +567,8 @@ std::vector<CoreCoord> grid_to_cores_with_noop(
     const bool row_wise) {
     std::vector<CoreCoord> cores;
     cores.reserve(grid_size_x * grid_size_y);
-    TT_ASSERT(bbox_x < grid_size_x);
-    TT_ASSERT(bbox_y < grid_size_y);
+    TT_FATAL(bbox_x < grid_size_x, "Bounding box x {} is outside grid width {}", bbox_x, grid_size_x);
+    TT_FATAL(bbox_y < grid_size_y, "Bounding box y {} is outside grid height {}", bbox_y, grid_size_y);
     const uint32_t box_size_x = bbox_x + 1;
     const uint32_t box_size_y = bbox_y + 1;
 
@@ -624,10 +650,11 @@ CoreRangeSet select_from_corerangeset(
     const CoreRangeSet& crs, uint32_t start_index, uint32_t end_index, bool row_wise) {
     auto all_cores = corerange_to_cores(crs, end_index + 1, row_wise);
     std::vector<CoreRange> selected_cores;
+    selected_cores.reserve(end_index - start_index + 1);
     for (uint32_t i = start_index; i <= end_index; i++) {
         selected_cores.push_back(CoreRange(all_cores[i], all_cores[i]));
     }
-    return CoreRangeSet(selected_cores);
+    return CoreRangeSet(std::move(selected_cores));
 }
 std::optional<CoreRange> select_contiguous_range_from_corerangeset(const CoreRangeSet& crs, uint32_t x, uint32_t y) {
     for (const auto& core_range : crs.ranges()) {
@@ -646,22 +673,22 @@ bool operator!=(const CoreRangeSet& a, const CoreRangeSet& b) { return !(a == b)
 
 }  // namespace tt::tt_metal
 
-auto fmt::formatter<CoreCoord>::format(const CoreCoord& core_coord, format_context& ctx) const
+auto fmt::formatter<tt::tt_metal::CoreCoord>::format(const tt::tt_metal::CoreCoord& core_coord, format_context& ctx) const
     -> format_context::iterator {
     std::stringstream ss;
     ss << core_coord.str();
     return fmt::format_to(ctx.out(), "{}", ss.str());
 }
 
-auto fmt::formatter<CoreRange>::format(const CoreRange& core_range, format_context& ctx) const
-    -> format_context::iterator {
+auto fmt::formatter<tt::tt_metal::CoreRange>::format(
+    const tt::tt_metal::CoreRange& core_range, format_context& ctx) const -> format_context::iterator {
     std::stringstream ss;
     ss << core_range.str();
     return fmt::format_to(ctx.out(), "{}", ss.str());
 }
 
-auto fmt::formatter<CoreRangeSet>::format(const CoreRangeSet& core_range_set, format_context& ctx) const
-    -> format_context::iterator {
+auto fmt::formatter<tt::tt_metal::CoreRangeSet>::format(
+    const tt::tt_metal::CoreRangeSet& core_range_set, format_context& ctx) const -> format_context::iterator {
     std::stringstream ss;
     ss << core_range_set.str();
     return fmt::format_to(ctx.out(), "{}", ss.str());
@@ -673,29 +700,27 @@ using tt::tt_metal::RelativeCoreCoord;
 
 std::size_t hash<RelativeCoreCoord>::operator()(const RelativeCoreCoord& o) const {
     std::size_t seed = 0;
-    seed ^= std::hash<std::size_t>()(o.x) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-    seed ^= std::hash<std::size_t>()(o.y) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
+    ttsl::hash::hash_combine(seed, o.x);
+    ttsl::hash::hash_combine(seed, o.y);
     return seed;
 }
 
-std::size_t hash<CoreRange>::operator()(const CoreRange& core_range) const {
-    // Hash x and y components individually using boost-style hash combine to avoid
-    // collisions from the weak std::hash<CoreCoord> (x ^ (y << 1)) in UMD.
-    // E.g. CoreCoord(3,0) and CoreCoord(1,1) both hash to 3 with the weak hash.
-    // TODO: Roll back to std::hash<CoreCoord> once we have a strong hash for xy_pair in UMD.
+std::size_t hash<tt::tt_metal::CoreRange>::operator()(const tt::tt_metal::CoreRange& core_range) const {
+    // Hash x/y, not CoreCoord: UMD's std::hash<CoreCoord> is x ^ (y << 1)
     std::size_t seed = 0;
-    seed ^= std::hash<std::size_t>{}(core_range.start_coord.x) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-    seed ^= std::hash<std::size_t>{}(core_range.start_coord.y) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-    seed ^= std::hash<std::size_t>{}(core_range.end_coord.x) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-    seed ^= std::hash<std::size_t>{}(core_range.end_coord.y) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
+    ttsl::hash::hash_combine(seed, core_range.start_coord.x);
+    ttsl::hash::hash_combine(seed, core_range.start_coord.y);
+    ttsl::hash::hash_combine(seed, core_range.end_coord.x);
+    ttsl::hash::hash_combine(seed, core_range.end_coord.y);
     return seed;
 }
 
-std::size_t hash<CoreRangeSet>::operator()(const CoreRangeSet& core_range_set) const {
+std::size_t hash<tt::tt_metal::CoreRangeSet>::operator()(const tt::tt_metal::CoreRangeSet& core_range_set) const {
     std::size_t seed = 0;
-    for (const auto& core_range : core_range_set.ranges()) {
-        seed = std::hash<CoreRange>{}(core_range) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-    }
+    ttsl::hash::hash_combine(seed, core_range_set.ranges().size());
+    std::for_each(core_range_set.ranges().begin(), core_range_set.ranges().end(), [&](const auto& core_range) {
+        ttsl::hash::hash_combine(seed, core_range);
+    });
     return seed;
 }
 
@@ -703,11 +728,11 @@ std::size_t hash<CoreRangeSet>::operator()(const CoreRangeSet& core_range_set) c
 
 namespace ttsl::json {
 
-nlohmann::json to_json_t<CoreCoord>::operator()(const CoreCoord& core_coord) noexcept {
+nlohmann::json to_json_t<tt::tt_metal::CoreCoord>::operator()(const tt::tt_metal::CoreCoord& core_coord) noexcept {
     return {{"x", to_json(core_coord.x)}, {"y", to_json(core_coord.y)}};
 }
 
-CoreCoord from_json_t<CoreCoord>::operator()(const nlohmann::json& json) noexcept {
+tt::tt_metal::CoreCoord from_json_t<tt::tt_metal::CoreCoord>::operator()(const nlohmann::json& json) noexcept {
     return {from_json<uint32_t>(json.at("x")), from_json<uint32_t>(json.at("y"))};
 }
 
@@ -721,26 +746,27 @@ tt::tt_metal::RelativeCoreCoord from_json_t<tt::tt_metal::RelativeCoreCoord>::op
     return {from_json<int32_t>(json.at("x")), from_json<int32_t>(json.at("y"))};
 }
 
-nlohmann::json to_json_t<CoreRange>::operator()(const CoreRange& core_range) noexcept {
+nlohmann::json to_json_t<tt::tt_metal::CoreRange>::operator()(const tt::tt_metal::CoreRange& core_range) noexcept {
     return {{"start", to_json(core_range.start_coord)}, {"end", to_json(core_range.end_coord)}};
 }
 
-CoreRange from_json_t<CoreRange>::operator()(const nlohmann::json& json) noexcept {
-    return {from_json<CoreCoord>(json.at("start")), from_json<CoreCoord>(json.at("end"))};
+tt::tt_metal::CoreRange from_json_t<tt::tt_metal::CoreRange>::operator()(const nlohmann::json& json) noexcept {
+    return {from_json<tt::tt_metal::CoreCoord>(json.at("start")), from_json<tt::tt_metal::CoreCoord>(json.at("end"))};
 }
 
-nlohmann::json to_json_t<CoreRangeSet>::operator()(const CoreRangeSet& core_range_set) noexcept {
+nlohmann::json to_json_t<tt::tt_metal::CoreRangeSet>::operator()(
+    const tt::tt_metal::CoreRangeSet& core_range_set) noexcept {
     nlohmann::json core_range_set_json = nlohmann::json::array();
     return to_json(core_range_set.ranges());
 }
 
-CoreRangeSet from_json_t<CoreRangeSet>::operator()(const nlohmann::json& json) noexcept {
-    return CoreRangeSet(from_json<std::vector<CoreRange>>(json));
+tt::tt_metal::CoreRangeSet from_json_t<tt::tt_metal::CoreRangeSet>::operator()(const nlohmann::json& json) noexcept {
+    return tt::tt_metal::CoreRangeSet(from_json<std::vector<tt::tt_metal::CoreRange>>(json));
 }
 
 }  // namespace ttsl::json
 
-std::ostream& operator<<(std::ostream& os, const CoreRangeSet& core_range_set) {
+std::ostream& operator<<(std::ostream& os, const tt::tt_metal::CoreRangeSet& core_range_set) {
     ttsl::reflection::operator<<(os, core_range_set);
     return os;
 }

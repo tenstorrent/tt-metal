@@ -5,7 +5,9 @@
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
 #include "ttnn/types.hpp"
+#include <algorithm>
 #include <ranges>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::operations::matmul {
 
@@ -132,29 +134,53 @@ std::vector<uint32_t> get_multi_dim_per_core_factor(
         }
     }
 
-    // Find what fits, going from largest to smallest m*n. Have k in outer loop to
-    // try to maintain per_core_factor_k.
+    // Find what fits, going from largest to smallest m*n.
+    // When adjust_in0_block_w is true (all-DRAM 2D path), prefer keeping the output
+    // block large and shrinking in0_block_w first — this matches hand-tuned configs
+    // that stream K in smaller chunks rather than chopping out_block.
+    // Otherwise keep k in the outer loop to preserve in0_block_w when possible.
+    // factors is keyed by per_core_factor_m * per_core_factor_n, so reverse iteration
+    // visits larger output blocks first for maximizing L1 utilization.
     uint32_t min_per_core_factor_k = adjust_in0_block_w ? 1 : in0_block_w;
-    for (uint32_t per_core_factor_k = in0_block_w; per_core_factor_k >= min_per_core_factor_k; per_core_factor_k--) {
-        if (in0_block_w % per_core_factor_k != 0) {
-            continue;
-        }
+    auto fits_in_l1 = [&](uint32_t per_core_factor_m, uint32_t per_core_factor_n, uint32_t per_core_factor_k) {
+        return utilities::get_estimated_size_of_cbs(
+                   per_core_factor_m,
+                   per_core_factor_n,
+                   per_core_factor_k,
+                   input_tensor_a,
+                   input_tensor_b,
+                   transpose_a,
+                   transpose_b,
+                   interm_cb_size,
+                   bias_single_tile_size) < max_l1_space;
+    };
+
+    if (adjust_in0_block_w) {
         for (const auto& factor : std::ranges::reverse_view(factors)) {
             uint32_t per_core_factor_m = std::get<0>(factor.second);
             uint32_t per_core_factor_n = std::get<1>(factor.second);
-
-            size = utilities::get_estimated_size_of_cbs(
-                per_core_factor_m,
-                per_core_factor_n,
-                per_core_factor_k,
-                input_tensor_a,
-                input_tensor_b,
-                transpose_a,
-                transpose_b,
-                interm_cb_size,
-                bias_single_tile_size);
-            if (size < max_l1_space) {
-                return {per_core_factor_m, per_core_factor_n, per_core_factor_k};
+            for (uint32_t per_core_factor_k = in0_block_w; per_core_factor_k >= min_per_core_factor_k;
+                 per_core_factor_k--) {
+                if (in0_block_w % per_core_factor_k != 0) {
+                    continue;
+                }
+                if (fits_in_l1(per_core_factor_m, per_core_factor_n, per_core_factor_k)) {
+                    return {per_core_factor_m, per_core_factor_n, per_core_factor_k};
+                }
+            }
+        }
+    } else {
+        for (uint32_t per_core_factor_k = in0_block_w; per_core_factor_k >= min_per_core_factor_k;
+             per_core_factor_k--) {
+            if (in0_block_w % per_core_factor_k != 0) {
+                continue;
+            }
+            for (const auto& factor : std::ranges::reverse_view(factors)) {
+                uint32_t per_core_factor_m = std::get<0>(factor.second);
+                uint32_t per_core_factor_n = std::get<1>(factor.second);
+                if (fits_in_l1(per_core_factor_m, per_core_factor_n, per_core_factor_k)) {
+                    return {per_core_factor_m, per_core_factor_n, per_core_factor_k};
+                }
             }
         }
     }
@@ -410,7 +436,8 @@ MatmulProgramConfig create_matmul_program_config(
     const std::optional<unary::UnaryWithParam>& fused_activation,
     const std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     const MemoryConfig& mem_config,
-    const tt::tt_metal::DataType output_dtype) {
+    const tt::tt_metal::DataType output_dtype,
+    const bool split_by_batch = false) {
     using namespace tt;
     const auto a_shape = utilities::get_matmul_tensor_logical_shape(input_tensor_a, transpose_a);
     const auto b_shape = utilities::get_matmul_tensor_logical_shape(input_tensor_b, transpose_b);
@@ -457,6 +484,29 @@ MatmulProgramConfig create_matmul_program_config(
             n_tiles_per_core = div_up(n_size, ttnn::TILE_SIZE);
             k_tiles_per_core = 1;  // TODO(arakhmati): Can it be more than 1 without
                                    // running out of memory?
+            // Preserve the simple config's K block to avoid extra partial-sum rounding.
+            if (split_by_batch) {
+                auto simple_config = create_simple_matmul_program_config(
+                    input_tensor_a,
+                    input_tensor_b,
+                    transpose_a,
+                    transpose_b,
+                    bias_single_tile_size,
+                    compute_kernel_config,
+                    core_coord,
+                    mem_config,
+                    output_dtype);
+                if (const auto* mcast_config =
+                        std::get_if<MatmulMultiCoreReuseMultiCastProgramConfig>(&simple_config)) {
+                    k_tiles_per_core = mcast_config->in0_block_w;
+                } else if (
+                    const auto* mcast_1d_config =
+                        std::get_if<MatmulMultiCoreReuseMultiCast1DProgramConfig>(&simple_config)) {
+                    k_tiles_per_core = mcast_1d_config->in0_block_w;
+                } else {
+                    return simple_config;
+                }
+            }
             if (!can_cbs_fit_in_l1(
                     input_tensor_a,
                     input_tensor_b,
@@ -622,7 +672,8 @@ MatmulProgramConfig get_matmul_program_config(
     // TODO: allow overwriting of grid size by user_core_coord after allowing
     // support of arbitrary compute grid and more generic sharded output tensor
     // creation
-    auto grid_size = input_tensor_a.shard_spec().value().grid.bounding_box().grid_size();
+    const auto grid_bbox = input_tensor_a.shard_spec().value().grid.bounding_box();
+    auto grid_size = grid_bbox.grid_size();
 
     const auto& a_shape_padded = utilities::get_matmul_tensor_padded_shape(input_tensor_a, transpose_a);
     const auto& b_shape_padded = utilities::get_matmul_tensor_padded_shape(input_tensor_b, transpose_b);
@@ -635,9 +686,8 @@ MatmulProgramConfig get_matmul_program_config(
             input_tensor_b.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
             "Input tensor B must have INTERLEAVED memory layout, got: {}",
             input_tensor_b.memory_config().memory_layout());
-        if ((input_tensor_a.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED or
-             input_tensor_a.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) and
-            (grid_size.x > 1 or grid_size.y > 1)) {
+        if (input_tensor_a.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED or
+            input_tensor_a.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
             TT_FATAL(
                 input_tensor_a.shard_spec().value().orientation == ShardOrientation::ROW_MAJOR,
                 "Input tensor A must have ROW_MAJOR shard orientation, got: {}",
@@ -697,6 +747,10 @@ MatmulProgramConfig get_matmul_program_config(
                 /*adjust_in0_block_w=*/false);
             uint32_t out_block_h = mutlti_dim_per_core_factor[0];
             uint32_t out_block_w = mutlti_dim_per_core_factor[1];
+            // Sharded output requires out_block_h == 1 unless out_block_w == per_core_N.
+            if (per_core_N_equals_subblock_w_constraint && out_block_w != per_core_N) {
+                out_block_h = 1;
+            }
 
             auto subblock_hw = bmm_op_utils::get_matmul_subblock_params(
                 out_block_h, out_block_w, false, per_core_N_equals_subblock_w_constraint, fp32_dest_acc_en);
@@ -715,6 +769,7 @@ MatmulProgramConfig get_matmul_program_config(
                 .fuse_batch = true,
                 .fused_activation = fused_activation,
                 .mcast_in0 = mcast_in0,
+                .allowed_worker_cores = CoreRangeSet(grid_bbox),
             };
         }
         if (input_tensor_a.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED and
@@ -881,6 +936,61 @@ MatmulProgramConfig get_matmul_program_config(
         output_dtype);
 }
 
+// Tile equality ignores the transpose flags, so check them separately.
+inline bool is_plain_tile(const tt::tt_metal::Tile& tile) {
+    return tile == tt::tt_metal::Tile() && !tile.get_transpose_within_face() && !tile.get_transpose_of_faces();
+}
+
+// The simple config splits one batch's output over the cores and loops over the batches, so a small output leaves
+// most cores idle. The batched branch of create_matmul_program_config gives each core whole batches instead.
+inline bool should_split_by_batch(
+    const Tensor& input_tensor_a,
+    const Tensor& input_tensor_b,
+    const bool transpose_a,
+    const bool transpose_b,
+    const uint32_t bias_single_tile_size,
+    const MemoryConfig& mem_config,
+    const std::optional<unary::UnaryWithParam>& fused_activation,
+    const bool untilize_out,
+    const CoreCoord& compute_with_storage_grid_size) {
+    // Measured only for plain matmuls on interleaved DRAM; with L1 inputs the simple config already uses every core.
+    const auto is_dram_interleaved = [](const MemoryConfig& config) {
+        return config.is_dram() && !config.is_sharded();
+    };
+    const bool all_dram_interleaved = is_dram_interleaved(input_tensor_a.memory_config()) &&
+                                      is_dram_interleaved(input_tensor_b.memory_config()) &&
+                                      is_dram_interleaved(mem_config);
+    // untilize_out is only supported by the 1D mcast config.
+    const bool plain_matmul = bias_single_tile_size == 0 && !fused_activation.has_value() && !untilize_out &&
+                              is_plain_tile(input_tensor_a.tensor_spec().tile()) &&
+                              is_plain_tile(input_tensor_b.tensor_spec().tile());
+    // The batched factory places work on the full grid, outside a loaded sub-device's cores.
+    const auto* device = input_tensor_a.device();
+    const bool default_sub_devices =
+        device->get_active_sub_device_manager_id() == device->get_default_sub_device_manager_id();
+    if (!all_dram_interleaved || !plain_matmul || !default_sub_devices) {
+        return false;
+    }
+
+    const auto& a_shape = utilities::get_matmul_tensor_padded_shape(input_tensor_a, transpose_a);
+    const auto& b_shape = utilities::get_matmul_tensor_padded_shape(input_tensor_b, transpose_b);
+    const uint32_t num_batches = utilities::get_output_batch_size(a_shape, b_shape);
+    const uint32_t n_tiles = b_shape[-1] / ttnn::TILE_SIZE;
+    const uint32_t tiles_per_batch = (a_shape[-2] / ttnn::TILE_SIZE) * n_tiles;
+    const uint32_t num_cores = compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
+
+    // The batched branch needs a batched B; a batch-1 A is broadcast by the Reuse readers.
+    const bool both_batched = num_batches > 1 && get_batch_size(b_shape) > 1;
+    // The simple config keeps at most tiles_per_batch cores busy; splitting by batch keeps min(num_batches, num_cores).
+    const bool small_output_many_batches = tiles_per_batch < num_cores && num_batches >= tiles_per_batch;
+    // Wormhole sweep: with K > 1024 and more than 8 tiles per batch, splitting by batch was up to 31% slower.
+    const bool long_k_slowdown = a_shape[-1] > 1024 && tiles_per_batch > 8;
+    // Wormhole sweep: with more than 16 output tiles per row, splitting by batch was up to 2.3x slower than the
+    // 1D mcast config.
+    const bool wide_output_slowdown = n_tiles > 16;
+    return both_batched && small_output_many_batches && !long_k_slowdown && !wide_output_slowdown;
+}
+
 inline MatmulProgramConfig generate_matmul_program_config(
     const Tensor& input_tensor_a,
     const Tensor& input_tensor_b,
@@ -892,49 +1002,72 @@ inline MatmulProgramConfig generate_matmul_program_config(
     const std::optional<const CoreCoord> user_core_coord,
     const std::optional<unary::UnaryWithParam>& user_fused_activation,
     const bool user_run_batched,
+    const bool untilize_out,
     const tt::tt_metal::DataType output_dtype) {
-    const bool has_user_grid = user_core_coord.has_value();
-    if (has_user_grid || !input_tensor_a.is_sharded()) {
-        CoreCoord core_coord;
-        if (has_user_grid) {
-            core_coord = user_core_coord.value();
-            return create_matmul_program_config(
-                input_tensor_a,
-                input_tensor_b,
-                transpose_a,
-                transpose_b,
-                bias_single_tile_size,
-                user_core_coord,
-                user_fused_activation,
-                compute_kernel_config,
-                mem_config,
-                output_dtype);
-        }
-        tt::tt_metal::IDevice* device = input_tensor_a.device();
-        auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
-        return create_simple_matmul_program_config(
+    // For sharded A, derive config from the tensor's shard_spec (not user core_grid).
+    if (input_tensor_a.is_sharded()) {
+        bool bmm = user_run_batched;
+        return get_matmul_program_config(
             input_tensor_a,
             input_tensor_b,
             transpose_a,
             transpose_b,
             bias_single_tile_size,
+            mem_config,
+            std::nullopt,
+            !bmm,
+            user_core_coord,
             compute_kernel_config,
-            compute_with_storage_grid_size,
+            output_dtype);
+    }
+    const bool has_user_grid = user_core_coord.has_value();
+    if (has_user_grid) {
+        return create_matmul_program_config(
+            input_tensor_a,
+            input_tensor_b,
+            transpose_a,
+            transpose_b,
+            bias_single_tile_size,
+            user_core_coord,
+            user_fused_activation,
+            compute_kernel_config,
             mem_config,
             output_dtype);
     }
-    bool bmm = user_run_batched;
-    return get_matmul_program_config(
+    tt::tt_metal::distributed::MeshDevice* device = input_tensor_a.device();
+    auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
+    if (should_split_by_batch(
+            input_tensor_a,
+            input_tensor_b,
+            transpose_a,
+            transpose_b,
+            bias_single_tile_size,
+            mem_config,
+            user_fused_activation,
+            untilize_out,
+            compute_with_storage_grid_size)) {
+        return create_matmul_program_config(
+            input_tensor_a,
+            input_tensor_b,
+            transpose_a,
+            transpose_b,
+            bias_single_tile_size,
+            /*user_core_coord=*/std::nullopt,
+            /*fused_activation=*/std::nullopt,
+            compute_kernel_config,
+            mem_config,
+            output_dtype,
+            /*split_by_batch=*/true);
+    }
+    return create_simple_matmul_program_config(
         input_tensor_a,
         input_tensor_b,
         transpose_a,
         transpose_b,
         bias_single_tile_size,
-        mem_config,
-        std::nullopt,
-        !bmm,
-        user_core_coord,
         compute_kernel_config,
+        compute_with_storage_grid_size,
+        mem_config,
         output_dtype);
 }
 
@@ -1003,6 +1136,7 @@ MatmulProgramConfig get_program_config(
         attributes.user_core_coord,
         attributes.user_fused_activation,
         attributes.user_run_batched,
+        attributes.untilize_out,
         attributes.output_dtype.value_or(input_tensor_a.dtype()));
     log_debug(tt::LogOp, "Auto generated program config: {}", config);
 
@@ -1082,10 +1216,14 @@ MatmulProgramConfig create_simple_matmul_program_config(
     auto in0_tile = utilities::get_matmul_tile(input_tensor_a, transpose_a);
     auto in1_tile = utilities::get_matmul_tile(input_tensor_b, transpose_b);
 
-    // Parameters for large matmul with reuse
-    const auto Mt = utilities::get_M_dim(a_shape_padded, in0_tile, /*fuse_batch=*/false);
+    // Parameters for large matmul with reuse.
+    // get_M_dim/get_N_dim floor-divide the padded dim by the tile height/width, so a sub-tile
+    // dim (e.g. M=4 with a 32-row tile) yields 0 here rather than the 1 tile it actually
+    // occupies. Mt/Nt then feed unsigned (Mt - 1)/(Nt - 1) expressions below, so a 0 would
+    // underflow to a huge block count instead of the single block the shape needs; floor to 1.
+    const auto Mt = std::max(utilities::get_M_dim(a_shape_padded, in0_tile, /*fuse_batch=*/false), 1u);
     const auto Kt = utilities::get_K_dim(a_shape_padded, in0_tile);
-    const auto Nt = utilities::get_N_dim(b_shape_padded, in1_tile);
+    const auto Nt = std::max(utilities::get_N_dim(b_shape_padded, in1_tile), 1u);
     uint32_t in0_block_w = 2;
 
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "input tensor needs to be on device");
@@ -1125,6 +1263,10 @@ MatmulProgramConfig create_simple_matmul_program_config(
         compute_kernel_config,
         output_dtype);
     per_core_N = per_core_M;
+    // get_per_core_factor() always returns >= 1, and Mt/Nt are now floored to >= 1 above, so
+    // std::min keeps per_core_M/N in [1, Mt]/[1, Nt] without a separate lower-bound clamp.
+    per_core_M = std::min(per_core_M, Mt);
+    per_core_N = std::min(per_core_N, Nt);
 
     // Calculate number of blocks along x and y; tensor dims are padded up to 512
     num_blocks_y = (Mt - 1) / per_core_M + 1;
@@ -1182,24 +1324,26 @@ MatmulProgramConfig create_simple_matmul_program_config(
             }
         }
 
-        // A batch=1, B batch>1: force mcast_in0=false so in0_reuse can keep A in L1 across all
-        // B batches. mcast_in0=true has no batch-reuse path and would FATAL in the validator.
-        const bool a_batch_broadcast =
-            all_interleaved and get_batch_size(a_shape_padded) == 1 and get_batch_size(b_shape_padded) > 1;
-
         bool use_mcast_1d_in0_config =
-            (is_wide and not a_batch_broadcast) or
+            is_wide or
             (core_range.y == 0 and mem_config.is_sharded() and
              (mem_config.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED or block_sharded_on_1d_row_grid));
         bool use_mcast_1d_in1_config =
-            is_tall or a_batch_broadcast or
+            is_tall or
             (core_range.y == 0 and mem_config.is_sharded() and
              (mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED or block_sharded_on_1d_column_grid));
         bool use_mcast_2d_config =
             all_dram_interleaved or (core_range.y == 0 and mem_config.is_sharded() and
                                      mem_config.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED and
                                      not block_sharded_on_1d_column_grid and not block_sharded_on_1d_row_grid);
-        if ((core_range.y == 1 and not a_batch_broadcast) or use_mcast_1d_in0_config) {
+        // For all-DRAM interleaved matmuls, do not treat a provisional single-row/column
+        // block grid (core_range.y/x == 1) as a 1D signal. That heuristic is based on a
+        // fixed per_core_factor (~16) and mis-routes non-narrow shapes such as
+        // 512x1024x1024 onto 1D mcast instead of the preferred 2D path. Narrow shapes
+        // still take 1D via is_wide / is_tall above.
+        const bool single_row_blocks_prefer_1d = core_range.y == 1 and not all_dram_interleaved;
+        const bool single_col_blocks_prefer_1d = core_range.x == 1 and not all_dram_interleaved;
+        if (single_row_blocks_prefer_1d or use_mcast_1d_in0_config) {
             // Pass user's shard_spec when BLOCK_SHARDED on 1D row grid
             std::optional<tt::tt_metal::ShardSpec> user_shard_spec =
                 (block_sharded_on_1d_row_grid && mem_config.shard_spec().has_value())
@@ -1225,7 +1369,7 @@ MatmulProgramConfig create_simple_matmul_program_config(
                 all_dram_interleaved,
                 user_shard_spec);
         }
-        if (core_range.x == 1 or use_mcast_1d_in1_config) {
+        if (single_col_blocks_prefer_1d or use_mcast_1d_in1_config) {
             // Pass user's shard_spec when BLOCK_SHARDED on 1D column grid
             std::optional<tt::tt_metal::ShardSpec> user_shard_spec =
                 (block_sharded_on_1d_column_grid && mem_config.shard_spec().has_value())
@@ -1257,10 +1401,24 @@ MatmulProgramConfig create_simple_matmul_program_config(
                 input_tensor_a.shard_spec().value().orientation == ShardOrientation::COL_MAJOR;
             uint32_t out_block_h = per_core_M;
             uint32_t out_block_w = per_core_N;
-            out_subblock_h = 4;
-            out_subblock_w = 2;
-            if (out_subblock_w != per_core_N) {
-                out_subblock_h = 1;
+            const bool fp32_dest_acc_en = get_fp32_dest_acc_en(compute_kernel_config);
+            auto subblock_hw =
+                bmm_op_utils::get_matmul_subblock_params(per_core_M, per_core_N, false, false, fp32_dest_acc_en);
+            out_subblock_h = std::get<0>(subblock_hw);
+            out_subblock_w = std::get<1>(subblock_hw);
+            // Sharded output additionally requires out_subblock_w == per_core_N or out_subblock_h == 1.
+            if (out_subblock_h != 1 and out_subblock_w != per_core_N) {
+                for (const auto& subblock_hw : SUBBLOCK_HW_CHOICES) {
+                    out_subblock_h = std::get<0>(subblock_hw);
+                    out_subblock_w = std::get<1>(subblock_hw);
+                    if (fp32_dest_acc_en and (out_subblock_h * out_subblock_w) > 4) {
+                        continue;
+                    }
+                    if ((out_subblock_h == 1 or out_subblock_w == per_core_N) and per_core_M % out_subblock_h == 0 and
+                        per_core_N % out_subblock_w == 0) {
+                        break;
+                    }
+                }
             }
             if (all_dram_interleaved) {
                 in0_block_w = !transpose_mcast ? (Kt % num_cores_x == 0 ? Kt / num_cores_x : 1)
@@ -1283,8 +1441,7 @@ MatmulProgramConfig create_simple_matmul_program_config(
                 out_block_w = mutlti_dim_per_core_factor[1];
                 in0_block_w = mutlti_dim_per_core_factor[2];
 
-                bool fp32_dest_acc_en = get_fp32_dest_acc_en(compute_kernel_config);
-                auto subblock_hw =
+                subblock_hw =
                     bmm_op_utils::get_matmul_subblock_params(out_block_h, out_block_w, false, false, fp32_dest_acc_en);
                 out_subblock_h = std::get<0>(subblock_hw);
                 out_subblock_w = std::get<1>(subblock_hw);
@@ -1300,7 +1457,10 @@ MatmulProgramConfig create_simple_matmul_program_config(
                 .per_core_N = per_core_N,
                 .transpose_mcast = transpose_mcast,
                 .fused_activation = std::nullopt,
-                .fuse_batch = false,
+                // Sharded out CB cannot hold a batch loop. Fold A's batch into M when B is
+                // unbatched (fuse_batch requires B batch == 1).
+                .fuse_batch = mem_config.is_sharded() and get_batch_size(a_shape_padded) > 1 and
+                              get_batch_size(b_shape_padded) == 1,
             };
         }
     }

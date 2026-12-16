@@ -17,15 +17,17 @@ using address_t = uint32_t;
 ///////////////////////////////////////////////////
 constexpr uint32_t cb0_id = get_compile_time_arg_val(0);
 constexpr uint32_t input_page_size = get_compile_time_arg_val(1);
-constexpr uint32_t current_device_id = get_compile_time_arg_val(2);
-constexpr uint32_t num_devices = get_compile_time_arg_val(3);
-constexpr uint32_t split_dim_size = get_compile_time_arg_val(4);
-constexpr uint32_t inner_dims_size = get_compile_time_arg_val(5);
-constexpr uint32_t last_dim_size = get_compile_time_arg_val(6);
-constexpr uint32_t has_reader_tail = get_compile_time_arg_val(7);
-constexpr uint32_t has_writer_tail = get_compile_time_arg_val(8);
-constexpr uint32_t concat_num_tiles = get_compile_time_arg_val(9);
-constexpr uint32_t dst_inner_dims_size = get_compile_time_arg_val(10);
+// This chip's index on the axis: common runtime arg 1 (per device), set at kernel start.
+uint32_t current_device_id = 0;
+constexpr uint32_t num_devices = get_compile_time_arg_val(2);
+constexpr uint32_t split_dim_size = get_compile_time_arg_val(3);
+constexpr uint32_t inner_dims_size = get_compile_time_arg_val(4);
+constexpr uint32_t last_dim_size = get_compile_time_arg_val(5);
+constexpr uint32_t has_reader_tail = get_compile_time_arg_val(6);
+constexpr uint32_t has_writer_tail = get_compile_time_arg_val(7);
+constexpr uint32_t concat_num_tiles = get_compile_time_arg_val(8);
+constexpr uint32_t dst_inner_dims_size = get_compile_time_arg_val(9);
+constexpr uint32_t max_pages_per_packet = get_compile_time_arg_val(10);
 
 template <typename AddrGenType>
 void read_data(
@@ -95,24 +97,32 @@ void kernel_main() {
     // ARGS
     ///////////////////////////////////////////////////
     size_t arg_idx = 0;
-    address_t input_address = get_arg_val<address_t>(arg_idx++);
+    address_t input_address = get_common_arg_val<address_t>(0);
+    current_device_id = get_common_arg_val<uint32_t>(1);
     uint32_t local_num_devices = get_arg_val<uint32_t>(arg_idx++);
     constexpr auto input_tensor_args = TensorAccessorArgs<11>();
     auto input_addrgen = TensorAccessor(input_tensor_args, input_address);
     constexpr uint32_t split_num_half_tiles = split_dim_size * 2 / num_devices;
     constexpr uint32_t split_num_tiles = (split_num_half_tiles + 1) / 2;
-    constexpr bool has_pre_half_tile = has_writer_tail && current_device_id % 2 == 1;
-    constexpr bool has_post_half_tile = has_writer_tail && current_device_id % 2 == 0;
+    const bool has_pre_half_tile = has_writer_tail && current_device_id % 2 == 1;
+    const bool has_post_half_tile = has_writer_tail && current_device_id % 2 == 0;
 
     Noc noc_obj;
     CircularBuffer cb0(cb0_id);
 
+    // Packets are read in pairs: the reader reserves two CB pages (one packet each), issues both packets' reads and
+    // waits once, so one DRAM round trip covers two packets. Pairs run on across destination ranges, so every pair
+    // starts on an even page and, with the host's even CB depth, never crosses the CB's end. Only the last packet
+    // this core reads can be alone.
+    constexpr uint32_t kPacketsPerPair = 2;
+    constexpr uint32_t packet_bytes = max_pages_per_packet * input_page_size;  // one CB page
+    uint32_t packets_in_pair = 0;
+    address_t pair_write_addr = 0;
+
     for (uint32_t did = 0; did < local_num_devices; ++did) {
-        int32_t device_offset = get_arg_val<int32_t>(arg_idx++);
-        uint32_t device_id = (current_device_id + device_offset + num_devices) % num_devices;
-
+        const int32_t device_offset = get_arg_val<int32_t>(arg_idx++);
+        const uint32_t device_id = (current_device_id + device_offset + num_devices) % num_devices;
         const uint32_t device_read_offset = (split_num_half_tiles * device_id) / 2;
-
         auto calculate_tile = [&](int b) {
             const uint32_t o = b / (split_num_tiles * inner_dims_size);
             const uint32_t s = (b / inner_dims_size) % split_num_tiles;
@@ -127,44 +137,66 @@ void kernel_main() {
         };
 
         uint32_t block_idx = get_arg_val<uint32_t>(arg_idx++);
-        uint32_t block_end_id = get_arg_val<uint32_t>(arg_idx++);
-        cb0.reserve_back(1);
-        address_t l1_write_addr = cb0.get_write_ptr();
-        uint32_t current_package_payload = 0;
-        uint32_t current_tile = 0;
-
-        while (block_idx < block_end_id) {
-            auto [split_idx, inner_idx, concat_idx, tile_id, payload_size] = calculate_tile(block_idx);
-
-            // If package is full, flush and start new package
-            if (current_tile == 4 || current_package_payload + payload_size > 2 * input_page_size) {
-                noc_obj.async_read_barrier();
-                cb0.push_back(1);
-                cb0.reserve_back(1);
-                l1_write_addr = cb0.get_write_ptr();
-                current_package_payload = 0;
-                current_tile = 0;
+        const uint32_t block_end_id = get_arg_val<uint32_t>(arg_idx++);
+        const uint32_t block_stride = get_arg_val<uint32_t>(arg_idx++);
+#ifdef TILIZE_INPUT
+        // Row-major input: fetch each tile row (32 input rows) for the tilize kernel, which fills the packet buffer.
+        // The host keeps every range on whole tile rows with stride 1.
+        constexpr uint32_t tile_height = 32;
+        CircularBuffer cb_rows(ROWS_CB);
+        const auto rows = TensorAccessor(input_tensor_args, input_address, ROW_BYTES);
+        for (; block_idx < block_end_id; block_idx += TILES_PER_ROW) {
+            const auto [split_idx, inner_idx, concat_idx, tile_id, payload_size] = calculate_tile(block_idx);
+            const uint32_t first_row = tile_id / TILES_PER_ROW * tile_height;
+            cb_rows.reserve_back(TILES_PER_ROW);
+            const uint32_t rows_l1 = cb_rows.get_write_ptr();
+            for (uint32_t row = 0; row < tile_height; ++row) {
+                noc_async_read(rows.get_noc_addr(first_row + row), rows_l1 + row * ROW_BYTES, ROW_BYTES);
             }
-
-            read_data(
-                noc_obj,
-                device_id,
-                tile_id,
-                l1_write_addr,
-                input_addrgen,
-                concat_idx,
-                split_idx == split_num_tiles - 1,
-                payload_size);
-
-            current_package_payload += payload_size;
-            current_tile++;
-            block_idx++;
+            noc_async_read_barrier();
+            cb_rows.push_back(TILES_PER_ROW);
         }
+#else
+        while (block_idx < block_end_id) {
+            if (packets_in_pair == 0) {
+                cb0.reserve_back(kPacketsPerPair);
+                pair_write_addr = cb0.get_write_ptr();
+            }
+            address_t l1_write_addr = pair_write_addr + packets_in_pair * packet_bytes;
+            uint32_t current_package_payload = 0;
+            uint32_t current_tile = 0;
+            while (current_tile < max_pages_per_packet) {
+                if (block_idx >= block_end_id) {
+                    break;
+                }
 
-        // Flush remaining tiles in the last package
-        if (current_tile > 0) {
-            noc_obj.async_read_barrier();
+                auto [split_idx, inner_idx, concat_idx, tile_id, payload_size] = calculate_tile(block_idx);
+                if (current_package_payload + payload_size > max_pages_per_packet * input_page_size) {
+                    break;
+                }
+                read_data(
+                    noc_obj,
+                    device_id,
+                    tile_id,
+                    l1_write_addr,
+                    input_addrgen,
+                    concat_idx,
+                    split_idx == split_num_tiles - 1,
+                    payload_size);
+                current_package_payload += payload_size;
+                current_tile++;
+                block_idx += block_stride;
+            }
+            if (++packets_in_pair == kPacketsPerPair) {
+                noc_obj.async_read_barrier();
+                cb0.push_back(kPacketsPerPair);
+                packets_in_pair = 0;
+            }
         }
-        cb0.push_back(1);
+#endif
+    }
+    if (packets_in_pair > 0) {
+        noc_obj.async_read_barrier();
+        cb0.push_back(packets_in_pair);
     }
 }

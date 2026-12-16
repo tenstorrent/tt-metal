@@ -7,14 +7,20 @@
 #include <cstdlib>
 #include <string>
 #include <gtest/gtest.h>
-#include "profiler_state_manager.hpp"
+#include "impl/profiler/profiler_state_manager.hpp"
 #include "tt_metal/tt_metal/common/mesh_dispatch_fixture.hpp"
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <impl/context/metal_context.hpp>
 #include <impl/debug/noc_debugging.hpp>
-#include <tt-metalium/tt_metal_profiler.hpp>
-
+#include "llrt/get_platform_architecture.hpp"
+#include <tt-metalium/workload/specification/data_movement_hardware_config.hpp>
 namespace tt::tt_metal {
+
+inline DataMovementHardwareConfig make_data_movement_config(DataMovementProcessor processor, NOC noc) {
+    return DataMovementHardwareConfig{
+        .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{.processor = processor, .noc = noc},
+    };
+}
 
 class NOCDebuggingFixture : public MeshDispatchFixture {
 public:
@@ -22,6 +28,15 @@ public:
 #if !defined(TRACY_ENABLE)
         return;
 #endif
+        if (getenv("TT_METAL_SLOW_DISPATCH_MODE")) {
+            return;
+        }
+        // Not get_umd_arch_name(): it builds MetalContext, which reads TT_METAL_NOC_DEBUG_DUMP before it is set below.
+        is_quasar_ = tt::tt_metal::get_platform_architecture(tt::llrt::RunTimeOptions{}) == tt::ARCH::QUASAR;
+        if (is_quasar_) {
+            return;
+        }
+
         // NOC debugging requires profiler + NOC event infrastructure, which is
         // created during MetalContext::initialize_impl() only when profiler_enabled
         // is true at that time.  Setting the env var before create_shared_devices()
@@ -40,6 +55,9 @@ public:
 #if !defined(TRACY_ENABLE)
         return;
 #endif
+        if (is_quasar_) {
+            return;
+        }
         MeshDispatchFixture::destroy_shared_devices();
         if (had_prev_env_) {
             setenv("TT_METAL_NOC_DEBUG_DUMP", prev_env_value_.c_str(), 1);
@@ -78,6 +96,17 @@ public:
                 NOCDebugIssueType(NOCDebugIssueBaseType::UNFLUSHED_WRITE_AT_END, /*mcast=*/true, /*semaphore=*/true));
     }
 
+    bool has_unflushed_semaphore_issue(ChipId chip_id, CoreCoord virtual_core, int processor_id) const {
+        auto& noc_debug_state = tt::tt_metal::MetalContext::instance().noc_debug_state();
+        if (!noc_debug_state) {
+            return false;
+        }
+        tt_cxy_pair core{chip_id, {virtual_core.x, virtual_core.y}};
+        return noc_debug_state->get_issues(core, processor_id)
+            .has_issue(
+                NOCDebugIssueType(NOCDebugIssueBaseType::UNFLUSHED_WRITE_AT_END, /*mcast=*/false, /*semaphore=*/true));
+    }
+
     bool has_unflushed_write_mcast_issue(ChipId chip_id, CoreCoord virtual_core, int processor_id) const {
         auto& noc_debug_state = tt::tt_metal::MetalContext::instance().noc_debug_state();
         if (!noc_debug_state) {
@@ -89,6 +118,17 @@ public:
                 NOCDebugIssueType(NOCDebugIssueBaseType::UNFLUSHED_WRITE_AT_END, /*mcast=*/true, /*semaphore=*/false));
     }
 
+    bool has_unflushed_write_issue(ChipId chip_id, CoreCoord virtual_core, int processor_id) const {
+        auto& noc_debug_state = tt::tt_metal::MetalContext::instance().noc_debug_state();
+        if (!noc_debug_state) {
+            return false;
+        }
+        tt_cxy_pair core{chip_id, {virtual_core.x, virtual_core.y}};
+        return noc_debug_state->get_issues(core, processor_id)
+            .has_issue(
+                NOCDebugIssueType(NOCDebugIssueBaseType::UNFLUSHED_WRITE_AT_END, /*mcast=*/false, /*semaphore=*/false));
+    }
+
     bool has_write_to_locked_issue(ChipId chip_id, CoreCoord virtual_core, int processor_id) const {
         auto& noc_debug_state = tt::tt_metal::MetalContext::instance().noc_debug_state();
         if (!noc_debug_state) {
@@ -97,7 +137,29 @@ public:
         tt_cxy_pair core{chip_id, {virtual_core.x, virtual_core.y}};
         const NOCDebugIssue& issue = noc_debug_state->get_issues(core, processor_id);
         return issue.has_base_issue(NOCDebugIssueBaseType::WRITE_TO_LOCKED_CORE_LOCAL_MEM) ||
-               issue.has_base_issue(NOCDebugIssueBaseType::WRITE_TO_LOCKED_CB);
+               issue.has_base_issue(NOCDebugIssueBaseType::WRITE_TO_LOCKED_CB) ||
+               issue.has_base_issue(NOCDebugIssueBaseType::WRITE_TO_LOCKED_DFB);
+    }
+
+    bool has_write_to_unlocked_dfb_issue(ChipId chip_id, CoreCoord virtual_core, int processor_id) const {
+        auto& noc_debug_state = tt::tt_metal::MetalContext::instance().noc_debug_state();
+        if (!noc_debug_state) {
+            return false;
+        }
+        tt_cxy_pair core{chip_id, {virtual_core.x, virtual_core.y}};
+        const NOCDebugIssue& issue = noc_debug_state->get_issues(core, processor_id);
+        return issue.has_base_issue(NOCDebugIssueBaseType::WRITE_TO_UNLOCKED_DFB);
+    }
+
+    std::vector<NOCDebugIssueType> get_write_to_unlocked_dfb_issues(
+        ChipId chip_id, CoreCoord virtual_core, int processor_id) const {
+        auto& noc_debug_state = tt::tt_metal::MetalContext::instance().noc_debug_state();
+        if (!noc_debug_state) {
+            return {};
+        }
+        tt_cxy_pair core{chip_id, {virtual_core.x, virtual_core.y}};
+        const NOCDebugIssue& issue = noc_debug_state->get_issues(core, processor_id);
+        return issue.get_issues_by_base(NOCDebugIssueBaseType::WRITE_TO_UNLOCKED_DFB);
     }
 
     std::vector<NOCDebugIssueType> get_write_to_locked_issues(
@@ -111,8 +173,10 @@ public:
         const NOCDebugIssue& issue = noc_debug_state->get_issues(core, processor_id);
         auto mem_issues = issue.get_issues_by_base(NOCDebugIssueBaseType::WRITE_TO_LOCKED_CORE_LOCAL_MEM);
         auto cb_issues = issue.get_issues_by_base(NOCDebugIssueBaseType::WRITE_TO_LOCKED_CB);
+        auto dfb_issues = issue.get_issues_by_base(NOCDebugIssueBaseType::WRITE_TO_LOCKED_DFB);
         result.insert(result.end(), mem_issues.begin(), mem_issues.end());
         result.insert(result.end(), cb_issues.begin(), cb_issues.end());
+        result.insert(result.end(), dfb_issues.begin(), dfb_issues.end());
         return result;
     }
 
@@ -133,22 +197,28 @@ public:
 protected:
     static inline bool had_prev_env_{false};
     static inline std::string prev_env_value_{};
+    static inline bool is_quasar_{false};
 
     void SetUp() override {
 #if !defined(TRACY_ENABLE)
         GTEST_SKIP() << "NOC debugging tests require a Tracy-enabled build (build with ENABLE_TRACY=ON)";
 #endif
-        MeshDispatchFixture::SetUp();
-
-        if (this->IsSlowDispatch()) {
+        if (getenv("TT_METAL_SLOW_DISPATCH_MODE")) {
             GTEST_SKIP() << "NOC debugging tests require fast dispatch mode";
         }
+        if (is_quasar_) {
+            GTEST_SKIP() << "NOC debugging is currently not supported on Quasar";
+        }
+
+        MeshDispatchFixture::SetUp();
 
         if (tt::tt_metal::MetalContext::instance().rtoptions().get_watcher_enabled() ||
             tt::tt_metal::MetalContext::instance().rtoptions().get_feature_enabled(
                 tt::llrt::RunTimeDebugFeatureDprint)) {
             GTEST_SKIP() << "NOC debugging tests require Watcher and DPRINT to be disabled";
         }
+        ASSERT_TRUE(tt::tt_metal::MetalContext::instance().rtoptions().get_experimental_noc_debug_dump_enabled())
+            << "TT_METAL_NOC_DEBUG_DUMP must be set before MetalContext initializes";
 
         if (auto& noc_debug_state = tt::tt_metal::MetalContext::instance().noc_debug_state()) {
             noc_debug_state->reset_state();
@@ -159,6 +229,9 @@ protected:
 #if !defined(TRACY_ENABLE)
         return;
 #endif
+        if (IsSkipped()) {
+            return;
+        }
         if (auto& noc_debug_state = tt::tt_metal::MetalContext::instance().noc_debug_state()) {
             noc_debug_state->reset_state();
         }

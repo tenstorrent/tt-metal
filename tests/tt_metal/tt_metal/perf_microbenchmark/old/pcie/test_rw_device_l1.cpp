@@ -8,10 +8,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <algorithm>
 #include <cstring>
 #include <exception>
@@ -20,9 +20,10 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "test_common.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -67,7 +68,7 @@ int main(int argc, char** argv) {
 
         {
             auto begin = std::chrono::steady_clock::now();
-            pass &= tt_metal::detail::WriteToDeviceL1(device->get_devices()[0], core, target_cb_addr, src_vec);
+            pass &= slow_dispatch::WriteToL1(*device, core, target_cb_addr, src_vec);
             auto end = std::chrono::steady_clock::now();
             auto elapsed_us = duration_cast<microseconds>(end - begin).count();
             auto bw = (buffer_size / 1024.0 / 1024.0 / 1024.0) / (elapsed_us / 1000.0 / 1000.0);
@@ -77,7 +78,7 @@ int main(int argc, char** argv) {
         std::vector<uint32_t> result_vec;
         {
             auto begin = std::chrono::steady_clock::now();
-            tt_metal::detail::ReadFromDeviceL1(device->get_devices()[0], core, target_cb_addr, buffer_size, result_vec);
+            slow_dispatch::ReadFromL1(*device, core, target_cb_addr, buffer_size, result_vec);
             auto end = std::chrono::steady_clock::now();
 
             auto elapsed_us = duration_cast<microseconds>(end - begin).count();

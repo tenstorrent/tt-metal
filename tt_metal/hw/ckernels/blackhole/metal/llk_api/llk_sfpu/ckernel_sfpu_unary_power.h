@@ -6,10 +6,12 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "cmath_common.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_conversions.h"
 #include "sfpu/ckernel_sfpu_converter.h"
-#include "sfpu/ckernel_sfpu_polyval.h"
+#include "ckernel_sfpu_polyval.h"
+#include "ckernel_sfpu_pow_df.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -24,11 +26,12 @@ namespace sfpu {
  *
  * @param base The base value (sfpi::vFloat vector), can be any floating point number
  * @param pow The exponent/power value (sfpi::vFloat vector), can be any floating point number
- * @tparam IS_POSITIVE_EXPONENT If true, assumes exponent >= 0 (skips zero-base check for optimization)
+ * @tparam IS_POSITIVE_EXPONENT If true, assumes exponent >= 0 (zero base maps to 0 rather than NaN)
  *
  * @return sfpi::vFloat Result of base**pow
  *
  * Special Cases:
+ * - base = 0, pow > 0: Returns 0
  * - base = 0, pow < 0: Returns NaN (undefined)
  * - base < 0, pow = integer: Returns proper signed result (negative if odd power)
  * - base < 0, pow = non-integer: Returns NaN (complex result)
@@ -111,14 +114,6 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
 
     sfpi::vFloat y = sfpi::as<sfpi::vFloat>(zii);
 
-    // Division by 0 when base is 0 and pow is negative => set to NaN (only for negative exponents)
-    if constexpr (!IS_POSITIVE_EXPONENT) {
-        v_if(abs_base == 0.f) {
-            y = sfpi::vConstFloatPrgm2;  // negative powers of 0 are NaN, e.g. pow(0, -1.5)
-        }
-        v_endif;
-    }
-
     // Negative base handling (for both positive and negative exponents)
     v_if(base < 0.0f) {
         // Post-processing: ensure that special values (e.g. 0**0, -1**0.5, ...) are handled correctly
@@ -139,6 +134,20 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
     }
     v_endif;
 
+    // setexp/exexp map 0 to log2 = -127, so 0**p evaluates as 2**(-127p).
+    // Must follow the sign branch: SFPU `<` is sign-bit based, so v_if(base < 0)
+    // fires on -0 and would replace the 0 result with NaN for non-integer p.
+    // pow == 0 falls through the guard and keeps 1.
+    if constexpr (IS_POSITIVE_EXPONENT) {
+        v_if(abs_base == 0.f && pow > 0.f) { y = 0.0f; }
+        v_endif;
+    } else {
+        v_if(abs_base == 0.f) {
+            y = sfpi::vConstFloatPrgm2;  // negative powers of 0 are NaN, e.g. pow(0, -1.5)
+        }
+        v_endif;
+    }
+
     // LRegs work on float32 data. If DST is bfloat16 then SFPSTORE will truncate it.
     // This can reduce accuracy: for instance, 9**2 = 80.8 gets round to 80.5
     // rather than 81 (which would have been correct).
@@ -148,86 +157,14 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
     return y;
 }
 
-sfpi_inline sfpi::vFloat _sfpu_pow2_f32_accurate_(sfpi::vFloat z) {
-    // Handle underflow
-    z = sfpi::max(z, -0x7e.ffff8p0f);
-
-    sfpi::vInt k_int;
-    sfpi::vFloat k = _sfpu_round_to_nearest_int32_(z, k_int);
-
-    // Compute val = z * ln(2), then r = val - k*ln(2) in extended precision.
-    constexpr float LN2 = 0.693147180559945309f;
-    constexpr float LN2_HI = -0.6931152343750000f;
-    constexpr float LN2_LO = -3.19461832987e-05f;
-
-    sfpi::vFloat val = z * LN2;
-    sfpi::vFloat r_hi = k * LN2_HI + val;
-    sfpi::vFloat r = k * LN2_LO + r_hi;
-
-    sfpi::vFloat p = PolynomialEvaluator::eval(
-        r, 1.0f, 1.0f, 0.5f, 1.0f / 6.0f, 1.0f / 24.0f, 1.0f / 120.0f, 1.0f / 720.0f, 1.0f / 5040.0f);
-
-    sfpi::vFloat result = sfpi::setexp(p, sfpi::exexp(p, sfpi::ExponentMode::Biased) + k_int);
-
-    // Handle overflow
-    v_if(z >= 128.0f) { result = std::numeric_limits<float>::infinity(); }
-    v_endif;
-
-    return result;
-}
-
 template <bool IS_POSITIVE_EXPONENT>
 sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base, const sfpi::vFloat& pow) {
-    // The algorithm works in two steps:
-    // 1) Compute log2(base)
-    // 2) Compute base**pow = 2**(pow * log2(base))
-
-    // Step 1: Compute log2(base) using improved log
-    // Normalize base to calculation range
+    // Same double-float core as the binary path (ckernel_sfpu_pow_df.h).
+    sfpi::vFloat z_hi, z_lo;
+    _sfpu_pow_z_df_(sfpi::abs(base), pow, z_hi, z_lo);
+    sfpi::vFloat y = _sfpu_pow2_df_<false>(z_hi, z_lo);  // pow is finite, see _sfpu_unary_power_fp32_
+    // |base| is recomputed here rather than kept live across the core.
     sfpi::vFloat abs_base = sfpi::abs(base);
-    sfpi::vFloat m = sfpi::setexp(abs_base, 127);
-    sfpi::vInt exp = sfpi::exexp(abs_base);
-
-    // Range reduction: ensure m in [sqrt(2)/2, sqrt(2)] ≈ [0.707, 1.414]
-    constexpr float SQRT2 = 1.4142135381698608f;
-    v_if(m >= SQRT2) {
-        m = sfpi::addexp(m, -1);
-        exp = exp + 1;
-    }
-    v_endif;
-
-    // Transform to z = (m - 1) / (m + 1)
-    sfpi::vFloat m_plus_1 = m + 1.0f;  // t in [1.707, 2.414] since m in [sqrt(2)/2, sqrt(2)]
-    sfpi::vFloat m_minus_1 = m - 1.0f;
-    // 1/t: initial guess 1.003f - 0.244f*t (linear interp on [1.7,2.4]), then Newton-Raphson y = y*(2 - t*y).
-    sfpi::vFloat recip = 1.003f - 0.244f * m_plus_1;
-    recip = recip * (2.0f - m_plus_1 * recip);  // 1st NR
-    recip = recip * (2.0f - m_plus_1 * recip);  // 2nd NR for float32
-    sfpi::vFloat z = m_minus_1 * recip;
-
-    // Compute z**2 for polynomial evaluation
-    sfpi::vFloat z2 = z * z;
-    // Polynomial approximation using odd powers
-    sfpi::vFloat p = PolynomialEvaluator::eval(
-        z2, 1.0f, 0.3333333333333333f, 0.2f, 0.14285714285714285f, 0.1111111111111111f, 0.09090909090909091f);
-    sfpi::vFloat ln_m = 2.0f * (z * p);
-
-    sfpi::vFloat exp_f32 = sfpi::convert<sfpi::vFloat>(sfpi::convert<sfpi::vSMag>(exp), sfpi::RoundMode::Nearest);
-
-    // log2(base) = ln(base)/ln(2) = exp + ln_m/ln(2)
-    const sfpi::vFloat vConst1Ln2 = sfpi::vConstFloatPrgm0;
-    sfpi::vFloat log2_result = exp_f32 + ln_m * vConst1Ln2;
-
-    // Step 2: base**pow = 2**(pow*log2(base))
-    sfpi::vFloat y = _sfpu_pow2_f32_accurate_(pow * log2_result);
-
-    // Division by 0 when base is 0 and pow is negative => set to NaN (only for negative exponents)
-    if constexpr (!IS_POSITIVE_EXPONENT) {
-        v_if(abs_base == 0.f) {
-            y = sfpi::vConstFloatPrgm2;  // negative powers of 0 are NaN, e.g. pow(0, -1.5)
-        }
-        v_endif;
-    }
 
     v_if(base < 0.0f) {  // negative base
         // Post-processing: ensure that special values (e.g. 0**0, -1**0.5, ...) are handled correctly
@@ -248,6 +185,20 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
         v_endif;
     }
     v_endif;
+
+    // The pow_df reduction maps 0 to log2 = -127 (as setexp/exexp did), so 0**p evaluates as 2**(-127p).
+    // Must follow the sign branch: SFPU `<` is sign-bit based, so v_if(base < 0)
+    // fires on -0 and would replace the 0 result with NaN for non-integer p.
+    // pow == 0 falls through the guard and keeps 1.
+    if constexpr (IS_POSITIVE_EXPONENT) {
+        v_if(abs_base == 0.f && pow > 0.f) { y = 0.0f; }
+        v_endif;
+    } else {
+        v_if(abs_base == 0.f) {
+            y = sfpi::vConstFloatPrgm2;  // negative powers of 0 are NaN, e.g. pow(0, -1.5)
+        }
+        v_endif;
+    }
 
     return y;
 }
@@ -277,8 +228,10 @@ inline void _sfpu_unary_power_bf16_(const uint32_t exponent) {
 
 template <int ITERATIONS>
 inline void _sfpu_unary_power_fp32_(const uint32_t exponent) {
-    // Convert exponent to float
-    const float pow_scalar = Converter::as_float(exponent);
+    // Convert exponent to float. An infinite exponent goes in as +-FLT_MAX (its bits minus one): every base gives
+    // the same result with both, and the core then needs no per-row check for an infinite pow.
+    const bool pow_is_inf = (exponent & 0x7fffffffu) == 0x7f800000u;
+    const float pow_scalar = Converter::as_float(pow_is_inf ? exponent - 1 : exponent);
     const sfpi::vFloat pow = pow_scalar;
 
     if (pow_scalar >= 0.0f) {
@@ -297,6 +250,8 @@ inline void _sfpu_unary_power_fp32_(const uint32_t exponent) {
         }
     }
 }
+
+inline void power_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 /**
  * @brief Compute power operation

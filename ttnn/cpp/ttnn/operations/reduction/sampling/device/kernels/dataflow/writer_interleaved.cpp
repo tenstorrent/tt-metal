@@ -7,12 +7,14 @@
 #include <type_traits>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/dataflow/dataflow_common.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
-#include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
+#include "ttnn/kernel/dataflow/generate_bcast_scalar_metal2.hpp"
 /* This kernel does:
 Top-p Cumulative Probability Filtering:
 Iteratively accumulates probabilities, comparing them against the nucleus threshold p to determine the smallest set of
@@ -29,123 +31,127 @@ constexpr uint32_t FACE_HEIGHT = 16;
 // Widen bf16 to float32 — exact since bf16 is a subset of float32.
 // Uses soft-float on the data-movement RISC-V core.
 FORCE_INLINE float bf16_to_f32(uint16_t bf16) {
-    uint32_t bits = (uint32_t)bf16 << 16;
+    uint32_t bits = static_cast<uint32_t>(bf16) << 16;
     float result;
     __builtin_memcpy(&result, &bits, sizeof(float));
     return result;
 }
 
 void kernel_main() {
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t temp_addr = get_arg_val<uint32_t>(1);
-    uint32_t k_addr = get_arg_val<uint32_t>(2);
-    uint32_t p_addr = get_arg_val<uint32_t>(3);
-
-    uint32_t arg_id = 0;
-    constexpr auto dst_args = TensorAccessorArgs<0>();
-    constexpr auto temp_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
-    constexpr auto k_args = TensorAccessorArgs<temp_args.next_compile_time_args_offset()>();
-    constexpr auto p_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
-
-    constexpr uint32_t args_base = p_args.next_compile_time_args_offset();
-    constexpr uint32_t cb_id_out = get_compile_time_arg_val(args_base + 0);
-    constexpr uint32_t cb_id_mask = get_compile_time_arg_val(args_base + 1);
-    constexpr uint32_t scaler_max_cb_id = get_compile_time_arg_val(args_base + 2);
-    constexpr uint32_t scaler_sum_cb_id = get_compile_time_arg_val(args_base + 3);
-    constexpr uint32_t output_final_indices_rm_cb_index = get_compile_time_arg_val(args_base + 4);
-    constexpr uint32_t output_local_values_cb_index = get_compile_time_arg_val(args_base + 5);
-    constexpr uint32_t output_local_indices_cb_index = get_compile_time_arg_val(args_base + 6);
-    constexpr uint32_t final_indices_stick_size = get_compile_time_arg_val(args_base + 7);
-    // args_base + 8: out_stick_size (passed from factory, unused in kernel)
-    constexpr uint32_t rand_tile_index = get_compile_time_arg_val(args_base + 9);
-    constexpr uint32_t cb_id_k = get_compile_time_arg_val(args_base + 10);
-    constexpr uint32_t cb_id_p = get_compile_time_arg_val(args_base + 11);
-    constexpr uint32_t cb_id_temp = get_compile_time_arg_val(args_base + 12);
-    constexpr uint32_t core_id = get_compile_time_arg_val(args_base + 13);
-    constexpr uint32_t ids_per_batch = get_compile_time_arg_val(args_base + 14);
-    constexpr uint32_t num_cores = get_compile_time_arg_val(args_base + 15);
-    // Local sort-index width must match the index CB format / fp32_dest_acc_en chosen by the host:
-    // 32-bit (Int32) on Quasar, 16-bit (UInt16) on WH/BH.
-    constexpr bool use_32bit_index = get_compile_time_arg_val(args_base + 16) == 1;
-    // Number of running cores / users. The final-indices CB holds one stick per user (no longer
+    constexpr auto final_indices_stick_size = get_arg(args::final_indices_stick_size);
+    // The host also supplies out_stick_size; this kernel does not read it.
+    constexpr auto core_id = get_arg(args::core_id);
+    constexpr auto ids_per_batch = get_arg(args::ids_per_batch);
+    constexpr auto num_cores = get_arg(args::num_cores);
+    // Local sort-index width must match the index buffer format / fp32 dest accumulation chosen by
+    // the host: 32-bit (Int32) on Quasar, 16-bit (UInt16) on WH/BH.
+    constexpr bool use_32bit_index = get_arg(args::use_32bit_index) == 1;
+    // Number of running cores / users. The final-indices buffer holds one stick per user (no longer
     // hard-coded to 32), so this kernel waits/pops exactly `num_users` sticks.
-    constexpr uint32_t num_users = get_compile_time_arg_val(args_base + 17);
+    constexpr auto num_users = get_arg(args::num_users);
     constexpr uint32_t k_chunk_size = num_cores * sizeof(uint32_t);     // 4 bytes per uint32_t
     constexpr uint32_t p_chunk_size = num_cores * sizeof(uint16_t);     // 2 bytes per uint16_t
     constexpr uint32_t temp_chunk_size = num_cores * sizeof(uint16_t);  // 2 bytes per uint16_t
     constexpr uint32_t out_chunk_size = num_cores * sizeof(uint32_t);   // 4 bytes per uint32_t
+    DataflowBuffer dfb_scaler_max(dfb::scaler_max);
+    DataflowBuffer dfb_scaler_sum(dfb::scaler_sum);
     dataflow_kernel_lib::
-        calculate_and_prepare_reduce_scaler<scaler_max_cb_id, ckernel::PoolType::MAX, ckernel::ReduceDim::REDUCE_ROW>();
+        calculate_and_prepare_reduce_scaler<dfb::scaler_max, ckernel::PoolType::MAX, ckernel::ReduceDim::REDUCE_ROW>(
+            dfb_scaler_max);
     dataflow_kernel_lib::
-        calculate_and_prepare_reduce_scaler<scaler_sum_cb_id, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>();
+        calculate_and_prepare_reduce_scaler<dfb::scaler_sum, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(
+            dfb_scaler_sum);
     // read k, p, temp
 
-    Noc noc;
-    CircularBuffer cb_k(cb_id_k);
-    CircularBuffer cb_p(cb_id_p);
-    CircularBuffer cb_temp(cb_id_temp);
-    CircularBuffer cb_rand(rand_tile_index);
-    CircularBuffer cb_final_indices(output_final_indices_rm_cb_index);
-    CircularBuffer cb_local_values(output_local_values_cb_index);
-    CircularBuffer cb_local_indices(output_local_indices_cb_index);
-    CircularBuffer cb_out(cb_id_out);
+    const Noc noc;
+    const Scratchpad<volatile uint32_t> k_chunk(scratch::k);
+    const Scratchpad<volatile uint16_t> p_chunk(scratch::p);
+    DataflowBuffer dfb_temp(dfb::temp);
+    DataflowBuffer dfb_rand(dfb::rand);
+    DataflowBuffer dfb_final_indices(dfb::final_indices);
+    DataflowBuffer dfb_local_values(dfb::local_values);
+    DataflowBuffer dfb_local_indices(dfb::local_indices);
+    const Scratchpad<volatile uint32_t> index_out(scratch::out);
 
-    const auto addrg_k = TensorAccessor(k_args, k_addr);
-    cb_k.reserve_back(1);
-    uint32_t cb_id_k_ptr = cb_k.get_write_ptr();
+    const auto addrg_k = TensorAccessor(tensor::k);
     // Read the entire aligned chunk to avoid NOC alignment issues
-    noc.async_read(addrg_k, cb_k, k_chunk_size, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(addrg_k, k_chunk, k_chunk_size, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
-    cb_k.push_back(1);
-    CoreLocalMem<volatile uint32_t> k_ptr(cb_id_k_ptr);
     // Index into the chunk to get this core's value
-    uint32_t k = k_ptr[core_id];
+    uint32_t k;
+    {
+        const auto k_lock = k_chunk.scoped_lock(core_id, 1);
+        k = k_chunk[core_id];
+    }
 
-    const auto addrg_p = TensorAccessor(p_args, p_addr);
-    cb_p.reserve_back(1);
-    uint32_t cb_id_p_ptr = cb_p.get_write_ptr();
+    const auto addrg_p = TensorAccessor(tensor::p);
     // Read the entire aligned chunk to avoid NOC alignment issues
-    noc.async_read(addrg_p, cb_p, p_chunk_size, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(addrg_p, p_chunk, p_chunk_size, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
-    cb_p.push_back(1);
-    CoreLocalMem<volatile uint16_t> p_ptr(cb_id_p_ptr);
     // Index into the chunk to get this core's value
-    uint32_t p = p_ptr[core_id];
+    uint32_t p;
+    {
+        const auto p_lock = p_chunk.scoped_lock(core_id, 1);
+        p = p_chunk[core_id];
+    }
 
-    const auto addrg_temp = TensorAccessor(temp_args, temp_addr);
-    // cb_temp.reserve_back(1);
-    uint32_t cb_id_temp_ptr = cb_temp.get_write_ptr();
+    const auto addrg_temp = TensorAccessor(tensor::temp);
+    // dfb_temp.reserve_back(1);
+    const uint32_t dfb_temp_ptr = dfb_temp.get_write_ptr();
     // Read the entire aligned chunk to avoid NOC alignment issues
-    noc.async_read(addrg_temp, cb_temp, temp_chunk_size, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(addrg_temp, dfb_temp, temp_chunk_size, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
-    // cb_temp.push_back(1);
+    // dfb_temp.push_back(1);
 
-    CoreLocalMem<volatile uint16_t> temp_ptr(cb_id_temp_ptr);
+    const CoreLocalMem<volatile uint16_t> temp_ptr(dfb_temp_ptr);
     // Index into the chunk to get this core's value
-    uint16_t temp = temp_ptr[core_id];
-    uint32_t temp_packed = (static_cast<uint32_t>(temp) << 16) + static_cast<uint32_t>(temp);
-    generate_bcast_unary_scalar(CircularBuffer(cb_id_temp), temp_packed);
+    const uint16_t temp = temp_ptr[core_id];
+    const uint32_t temp_packed = (static_cast<uint32_t>(temp) << 16) + static_cast<uint32_t>(temp);
+    generate_bcast_unary_scalar(dfb_temp, temp_packed);
     // generate the top-k mask
     constexpr uint32_t one = 1;
-    generate_mask<cb_id_mask, one>(one, ids_per_batch / 32, k - 1);
+    generate_mask<dfb::mask, one>(one, ids_per_batch / 32, k - 1);
     // get random number
-    cb_rand.wait_front(1);
-    CoreLocalMem<volatile uint16_t> rand_values(cb_rand.get_read_ptr());
-    uint16_t rand = rand_values[0];
+    dfb_rand.wait_front(1);
+    const CoreLocalMem<volatile uint16_t> rand_values(dfb_rand.get_read_ptr());
+    // Three independent digits, each uniform on {0, ..., 255}, become one threshold
+    // (d0 * 2^16 + d1 * 2^8 + d2) / 2^24. Every such multiple of 2^-24 is an exact FP32 value,
+    // and 2^-24 is the FP32 ulp on [0.5, 1). The largest threshold is 1 - 2^-24, so the draw is
+    // not capped at 255/256 the way a single packed BF16 uniform is.
+    // Elements 0, 1 and 2 are three different draws of the tile's first row: element 0 is lane 0
+    // of rand_tile's first SFPU store, element 1 is lane 0 of its second store (it lands because
+    // rand() programs its dest address mode on every call), and element 2 is lane 1 of the first
+    // store. A dead digit would put the threshold back on a coarser grid
+    // (test_sampling_low_digit_reaches_the_tail).
+    // The digits stay in float: every partial value below is an integer under 2^24, so each step is
+    // exact in FP32. This core has no FPU, and int/float conversions pull extra soft-float routines
+    // into the kernel, which measurably slowed decode at W=256. A draw of exactly 256 (rand_tile's
+    // range is inclusive) is clamped so it cannot carry into the next digit.
+    constexpr uint32_t RAND_DIGIT_0 = 0;
+    constexpr uint32_t RAND_DIGIT_1 = 1;
+    constexpr uint32_t RAND_DIGIT_2 = 2;
+    constexpr float RAND_DIGIT_MAX = 255.0f;
+    constexpr float RAND_DIGIT_BASE = 256.0f;
+    constexpr float RAND_GRID_SCALE = 1.0f / 16777216.0f;  // 2^-24
+    float digit_0 = bf16_to_f32(rand_values[RAND_DIGIT_0]);
+    float digit_1 = bf16_to_f32(rand_values[RAND_DIGIT_1]);
+    float digit_2 = bf16_to_f32(rand_values[RAND_DIGIT_2]);
+    digit_0 = digit_0 > RAND_DIGIT_MAX ? RAND_DIGIT_MAX : digit_0;
+    digit_1 = digit_1 > RAND_DIGIT_MAX ? RAND_DIGIT_MAX : digit_1;
+    digit_2 = digit_2 > RAND_DIGIT_MAX ? RAND_DIGIT_MAX : digit_2;
+    const float rand_f = ((digit_0 * RAND_DIGIT_BASE + digit_1) * RAND_DIGIT_BASE + digit_2) * RAND_GRID_SCALE;
     // wait for compute kernel
-    cb_final_indices.wait_front(num_users);
-    cb_local_values.wait_front(1);
-    cb_local_indices.wait_front(1);
-    // Read producer-written compute outputs from these CBs in L1.
-    CoreLocalMem<volatile uint16_t> local_values(cb_local_values.get_read_ptr());
+    dfb_final_indices.wait_front(num_users);
+    dfb_local_values.wait_front(1);
+    dfb_local_indices.wait_front(1);
+    // Read producer-written compute outputs from these buffers in SRAM.
+    const CoreLocalMem<volatile uint16_t> local_values(dfb_local_values.get_read_ptr());
 
     using local_index_t = std::conditional_t<use_32bit_index, uint32_t, uint16_t>;
-    CoreLocalMem<volatile local_index_t> local_indices(cb_local_indices.get_read_ptr());
+    const CoreLocalMem<volatile local_index_t> local_indices(dfb_local_indices.get_read_ptr());
 
-    CoreLocalMem<volatile uint32_t> final_indices(cb_final_indices.get_read_ptr() + core_id * final_indices_stick_size);
-
-    uint32_t out_addr = cb_out.get_write_ptr();
-    CoreLocalMem<volatile uint32_t> index_out(out_addr);
+    const CoreLocalMem<volatile uint32_t> final_indices(
+        dfb_final_indices.get_read_ptr() + (core_id * final_indices_stick_size));
 
     uint32_t start_id_local_phase_0 = core_id * FACE_WIDTH;
     // each user is on 1 core, so core_id = user_id
@@ -155,7 +161,7 @@ void kernel_main() {
         start_id_local_phase_0 = 2 * FACE_WIDTH * FACE_HEIGHT + (core_id - FACE_WIDTH) * FACE_WIDTH;
     }
     uint32_t end_id_local_phase_0 = start_id_local_phase_0 + FACE_WIDTH;
-    uint32_t start_id_local_phase_1 = FACE_WIDTH * FACE_HEIGHT + start_id_local_phase_0;
+    uint32_t start_id_local_phase_1 = (FACE_WIDTH * FACE_HEIGHT) + start_id_local_phase_0;
     uint32_t end_id_local_phase_1 = start_id_local_phase_1 + (k - FACE_WIDTH);
     if (k <= FACE_WIDTH) {
         end_id_local_phase_0 = start_id_local_phase_0 + k;
@@ -164,7 +170,7 @@ void kernel_main() {
     }
 
     // Top-p filtering in float32 for precision
-    float p_f = bf16_to_f32(static_cast<uint16_t>(p & 0xFFFF));
+    const float p_f = bf16_to_f32(static_cast<uint16_t>(p & 0xFFFF));
     float cum_prob_f = 0.0f;
     uint32_t kept_tokens = 0;
     bool cutoff_found_in_phase_0 = false;
@@ -205,16 +211,15 @@ void kernel_main() {
         end_id_local_phase_1 = start_id_local_phase_1 + (kept_tokens - FACE_WIDTH);
     }
 
-    // Stochastic sampling in float32
-    float rand_f = bf16_to_f32(rand);
+    // Stochastic sampling in float32. rand_f is the k/2^24 threshold assembled above.
     float cum_sum_f = 0.0f;
-    index_out[core_id] = final_indices[local_indices[start_id_local_phase_0]];
+    uint32_t sampled_index = final_indices[local_indices[start_id_local_phase_0]];
     bool index_found = false;
 
     for (uint32_t i = start_id_local_phase_0; i < end_id_local_phase_0; ++i) {
         cum_sum_f += bf16_to_f32(local_values[i]) / cum_prob_f;
         if (cum_sum_f > rand_f) {
-            index_out[core_id] = final_indices[local_indices[i]];
+            sampled_index = final_indices[local_indices[i]];
             index_found = true;
             break;
         }
@@ -223,26 +228,24 @@ void kernel_main() {
         for (uint32_t i = start_id_local_phase_1; i < end_id_local_phase_1; ++i) {
             cum_sum_f += bf16_to_f32(local_values[i]) / cum_prob_f;
             if (cum_sum_f > rand_f) {
-                index_out[core_id] = final_indices[local_indices[i]];
-                index_found = true;
+                sampled_index = final_indices[local_indices[i]];
                 break;
             }
         }
     }
+    {
+        const auto out_lock = index_out.scoped_lock(core_id, 1);
+        index_out[core_id] = sampled_index;
+    }
 
-    // Release consumed CBs
-    cb_rand.pop_front(1);
-    cb_local_values.pop_front(1);
-    cb_local_indices.pop_front(1);
-    cb_final_indices.pop_front(num_users);
+    // Release consumed buffers
+    dfb_rand.pop_front(1);
+    dfb_local_values.pop_front(1);
+    dfb_local_indices.pop_front(1);
+    dfb_final_indices.pop_front(num_users);
 
-    const auto s_out = TensorAccessor(dst_args, dst_addr);
+    const auto s_out = TensorAccessor(tensor::output);
     // Write individual core result - output buffer should handle alignment
-    noc.async_write(
-        use<CircularBuffer::AddrSelector::WRITE_PTR>(cb_out),
-        s_out,
-        4,
-        {.offset_bytes = core_id * 4},
-        {.page_id = 0, .offset_bytes = core_id * 4});
+    noc.async_write(index_out, s_out, 4, {.offset_bytes = core_id * 4}, {.page_id = 0, .offset_bytes = core_id * 4});
     noc.async_write_barrier();
 }

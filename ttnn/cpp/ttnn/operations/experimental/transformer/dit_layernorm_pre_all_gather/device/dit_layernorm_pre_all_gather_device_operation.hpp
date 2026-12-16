@@ -7,15 +7,15 @@
 #include <optional>
 #include <variant>
 
-#include <tt-metalium/program_descriptors.hpp>
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
 #include "dit_layernorm_pre_all_gather_device_operation_types.hpp"
 
 namespace ttnn::experimental::prim {
 
 struct PreAllGatherWelfordProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const DitLayernormPreAllGatherParams& operation_attributes,
         const DitLayernormPreAllGatherInputs& tensor_args,
         Tensor& output);
@@ -24,7 +24,7 @@ struct PreAllGatherWelfordProgramFactory {
 struct PreAllGatherDeviceOperation {
     using operation_attributes_t = DitLayernormPreAllGatherParams;
     using tensor_args_t = DitLayernormPreAllGatherInputs;
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
     using program_factory_t = std::variant<PreAllGatherWelfordProgramFactory>;
 

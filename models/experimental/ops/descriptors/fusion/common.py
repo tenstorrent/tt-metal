@@ -9,13 +9,13 @@ This module contains foundation types and utility functions used by multiple
 fusion submodules (codegen, cb_allocator, composition, graph).
 """
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import ttnn
 
 from models.experimental.ops.descriptors.op_descriptor import OpDescriptor
-
 
 # =============================================================================
 # Data Classes
@@ -26,11 +26,11 @@ from models.experimental.ops.descriptors.op_descriptor import OpDescriptor
 class BarrierConfig:
     """Configuration for the two-level barrier between phases.
 
-    Holds GlobalSemaphore references (to prevent GC) and their L1 addresses,
-    plus physical core coordinates for the global barrier.
+    Holds L1 bank-word addresses and physical core coordinates for the
+    cross-core barrier.
     """
 
-    # L1 addresses of per-core flags (from GlobalSemaphore.address())
+    # L1 addresses of per-core bank words
     compute_done_addr: int = 0
     writer_done_addr: int = 0
     global_arrive_addr: int = 0
@@ -44,21 +44,18 @@ class BarrierConfig:
     # Physical (x, y) of every core EXCEPT core 0, for unicast release
     other_core_phys_coords: List[Tuple[int, int]] = field(default_factory=list)
 
-    # GlobalSemaphore references (prevent GC)
-    _sem_refs: List[Any] = field(default_factory=list)
-
 
 @dataclass
 class BarrierSegment:
     """A barrier scope covering a range of phase transitions.
 
-    Each segment has its own ``global_arrive`` / ``global_release``
-    GlobalSemaphore pair and physical core coordinates for NOC unicast.
+    Each segment has its own ``global_arrive`` / ``global_release`` bank words
+    and physical core coordinates for NOC unicast.
     """
 
     config: BarrierConfig  # Physical core coords + mcast params
-    arrive_addr: int = 0  # GlobalSemaphore L1 address for arrive
-    release_addr: int = 0  # GlobalSemaphore L1 address for release
+    arrive_addr: int = 0  # L1 bank-word address for arrive
+    release_addr: int = 0  # L1 bank-word address for release
 
 
 @dataclass
@@ -79,22 +76,66 @@ class MultiBarrierSpec:
     math_drained_addr: int = 0
     # Map: phase_transition_index -> (segment_index, call_index_within_segment)
     transition_map: Dict[int, Tuple[int, int]] = field(default_factory=dict)
-    _sem_refs: List[Any] = field(default_factory=list)
 
 
 @dataclass
 class _SemaphoreSpec:
-    """Blueprint for allocating a barrier GlobalSemaphore at dispatch time.
+    """Blueprint for one logical word in a fusion semaphore bank.
 
-    Stored in ``_CacheEntry`` instead of live ``GlobalSemaphore`` objects so
-    that no L1 is pinned between dispatches.  At each dispatch, fresh
-    semaphores are allocated from these specs, their addresses are patched
-    into the cached ``ProgramDescriptor``'s runtime args, and they are freed
-    after dispatch completes (via command queue ordering).
+    Stored in ``_CacheEntry`` so no L1 is pinned between dispatches. At each
+    dispatch, one bank is allocated from all specs, its word addresses are
+    patched into the cached ``ProgramDescriptor`` runtime args, and the bank
+    is released after dispatch submission via command-queue-safe lifetime.
     """
 
     core_ranges: Any  # CoreRangeSet
     initial_value: int = 0
+
+
+def _allocate_fusion_semaphore_bank(device, sem_specs):
+    """Allocate one command-lifetime L1 bank for all fusion barrier words."""
+    if not sem_specs:
+        return None
+    return ttnn._ttnn.operations.experimental.FusionSemaphoreBank(
+        device,
+        [spec.core_ranges for spec in sem_specs],
+        [spec.initial_value for spec in sem_specs],
+    )
+
+
+def _cb_has_backing(cb_descriptor) -> bool:
+    """True if a CBDescriptor has Buffer* or tensor backing."""
+    try:
+        if isinstance(cb_descriptor, ttnn.CBDescriptor):
+            return ttnn._ttnn.operations.experimental.cb_has_backing(cb_descriptor)
+    except TypeError:
+        pass
+    has_buffer = getattr(cb_descriptor, "has_buffer", False)
+    return has_buffer() if callable(has_buffer) else bool(has_buffer)
+
+
+def _cb_backing_address(cb_descriptor):
+    """L1 address of a CBDescriptor's Buffer* or tensor backing, or None."""
+    try:
+        if isinstance(cb_descriptor, ttnn.CBDescriptor):
+            return ttnn._ttnn.operations.experimental.cb_backing_address(cb_descriptor)
+    except TypeError:
+        pass
+    buffer_address = getattr(cb_descriptor, "buffer_address", None)
+    return buffer_address() if callable(buffer_address) else None
+
+
+def _copy_cb_backing(dst, src) -> None:
+    """Copy Buffer* and tensor backing from one CBDescriptor to another."""
+    try:
+        if isinstance(dst, ttnn.CBDescriptor) and isinstance(src, ttnn.CBDescriptor):
+            ttnn._ttnn.operations.experimental.copy_cb_backing(dst, src)
+            return
+    except TypeError:
+        pass
+    set_buffer = getattr(dst, "set_buffer_from_cb", None)
+    if callable(set_buffer):
+        set_buffer(src)
 
 
 class _BuildResult:
@@ -108,7 +149,6 @@ class _BuildResult:
         "descriptor",
         "input_tensors",
         "output_tensors",
-        "semaphores",
         "kernel_labels",
         "kernel_phase_map",
         "cb_source_map",
@@ -124,7 +164,6 @@ class _BuildResult:
         descriptor,
         input_tensors,
         output_tensors,
-        semaphores=(),
         kernel_labels=(),
         kernel_phase_map=(),
         cb_source_map=(),
@@ -137,7 +176,6 @@ class _BuildResult:
         self.descriptor = descriptor
         self.input_tensors = input_tensors
         self.output_tensors = output_tensors
-        self.semaphores = semaphores
         self.kernel_labels = kernel_labels
         self.kernel_phase_map = kernel_phase_map
         self.cb_source_map = cb_source_map
@@ -279,13 +317,63 @@ _NOOP_OP = OpDescriptor(
 )
 
 
+def _checkout_root_from_here() -> str:
+    """Directory that contains this file and both ttnn/ and tt_metal/, or raise."""
+    directory = os.path.dirname(os.path.abspath(__file__))
+    while True:
+        if os.path.isdir(os.path.join(directory, "ttnn")) and os.path.isdir(os.path.join(directory, "tt_metal")):
+            return os.path.realpath(directory)
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            raise RuntimeError(
+                "Could not find the tt-metal checkout (a directory containing ttnn/ and tt_metal/) "
+                f"above {__file__}; set TT_METAL_HOME"
+            )
+        directory = parent
+
+
+def _tt_metal_home() -> str:
+    """Real path kernel sources must stay inside.
+
+    TT_METAL_HOME when it is set. Otherwise the checkout that contains this module,
+    so a process that never exported the variable still has a root.
+    """
+    home = os.environ.get("TT_METAL_HOME")
+    if home:
+        return os.path.realpath(home)
+    return _checkout_root_from_here()
+
+
+def _path_within(root: str, path: str) -> bool:
+    """True when realpath(path) is root or a file under it. Rejects prefix tricks like /tt-metal-other."""
+    root_real = os.path.realpath(root)
+    path_real = os.path.realpath(path)
+    try:
+        return os.path.commonpath([root_real, path_real]) == root_real
+    except ValueError:
+        return False
+
+
+def _require_within_tt_metal_home(path: str) -> str:
+    """Return the real path, or raise if it is not inside TT_METAL_HOME."""
+    home = _tt_metal_home()
+    resolved = os.path.realpath(path)
+    if not _path_within(home, resolved):
+        raise ValueError(f"kernel path {path!r} resolves to {resolved}, outside the tt-metal checkout ({home})")
+    return resolved
+
+
 __all__ = [
     "BarrierConfig",
     "BarrierSegment",
     "MultiBarrierSpec",
     "_BuildResult",
     "_NOOP_OP",
+    "_path_within",
+    "_require_within_tt_metal_home",
+    "_tt_metal_home",
     "_SemaphoreSpec",
+    "_allocate_fusion_semaphore_bank",
     "_core_range_set_to_coords",
     "_core_ranges_key",
     "_coords_to_core_range_set",

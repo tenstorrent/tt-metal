@@ -4,15 +4,15 @@
 
 #include "llama_reduce_scatter_create_heads_device_op.hpp"
 #include "ttnn/distributed/types.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <vector>
 #include "ttnn/operations/experimental/ccl/llama_common.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/shared_with_host/sharded_tensor_addr_gen.hpp"
 #include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 
 namespace ttnn::operations::experimental::ccl {
@@ -20,7 +20,7 @@ namespace ttnn::operations::experimental::ccl {
 namespace detail::rs_heads_fusion {
 
 std::string device_order_array_string(uint32_t ring_size, uint32_t ring_index, tt::tt_fabric::Topology topology) {
-    ttnn::SmallVector<uint32_t> device_order;
+    ttsl::SmallVector<uint32_t> device_order;
     device_order.reserve(ring_size - 1);
     // Add all indices except ring_index
     for (uint32_t i = 0; i < ring_size; i++) {
@@ -196,6 +196,11 @@ uint32_t find_atomic_inc_core(std::vector<std::vector<ReadRequest>> schedule) {
 std::vector<ReadRequest> flatten_schedule(const std::vector<std::vector<ReadRequest>>& schedule) {
     // create a flattened schedule
     std::vector<ReadRequest> schedule_flattened;
+    size_t total_num_requests = 0;
+    for (const auto& chunk : schedule) {
+        total_num_requests += chunk.size();
+    }
+    schedule_flattened.reserve(total_num_requests);
     for (const auto& chunk : schedule) {
         schedule_flattened.insert(schedule_flattened.end(), chunk.begin(), chunk.end());
     }
@@ -287,7 +292,6 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
     // uint32_t num_devices = ring_size;
 
     const auto& input_tensor = tensor_args.input_tensor;
-    // tt::tt_metal::IDevice* device = input_tensor.device();
     uint32_t num_links = operation_attributes.num_links;
 
     auto* mesh_device = input_tensor.device();
@@ -296,16 +300,12 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
         (operation_attributes.cluster_axis == 0) ? mesh_view.num_rows() : mesh_view.num_cols();
     TT_FATAL(ring_devices > 1, "reduce_scatter async op will only work for ring_devices > 1, but has {}", ring_devices);
 
-    auto* target_device = mesh_device->get_device(mesh_coordinate);
-
     const uint32_t ring_size = operation_attributes.ring_devices;
     const uint32_t num_devices = ring_size;
 
     uint32_t ring_index = 0;  // Initialize device index
 
-    std::vector<IDevice*> devices = (operation_attributes.cluster_axis == 0)
-                                        ? mesh_view.get_devices_on_column(mesh_coordinate[1])
-                                        : mesh_view.get_devices_on_row(mesh_coordinate[0]);
+    const uint32_t coord_index = mesh_coordinate[operation_attributes.cluster_axis];
     const auto fabric_node_ids = (operation_attributes.cluster_axis == 0)
                                      ? mesh_view.get_fabric_node_ids_on_column(mesh_coordinate[1])
                                      : mesh_view.get_fabric_node_ids_on_row(mesh_coordinate[0]);
@@ -313,7 +313,7 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
     std::optional<tt::tt_fabric::FabricNodeId> forward_fabric_node_id = std::nullopt;
     std::optional<tt::tt_fabric::FabricNodeId> backward_fabric_node_id = std::nullopt;
     for (uint32_t i = 0; i < ring_size; ++i) {
-        if (devices.at(i) == target_device) {
+        if (i == coord_index) {
             ring_index = i;
             if (i != 0) {
                 backward_fabric_node_id = fabric_node_ids.at(i - 1);
@@ -362,11 +362,11 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
 
     uint32_t output_cores_per_device = ncores_output;
 
-    auto* input_tensor_buffer = input_tensor.buffer();
+    const auto& input_tensor_tensor = input_tensor.mesh_tensor();
 
-    uint32_t q_base_addr = q_output_tensor.buffer()->address();
-    uint32_t k_base_addr = k_output_tensor.buffer()->address();
-    uint32_t v_base_addr = v_output_tensor.buffer()->address();
+    uint32_t q_base_addr = q_output_tensor.mesh_buffer().address();
+    uint32_t k_base_addr = k_output_tensor.mesh_buffer().address();
+    uint32_t v_base_addr = v_output_tensor.mesh_buffer().address();
 
     // cores for q
     const uint32_t q_num_cores = q_output_grid.num_cores();  // number of cores of the output
@@ -387,7 +387,7 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
         k_num_cores,
         v_num_cores);
 
-    auto* packet_buffer = tensor_args.intermediate_packet_buffer.buffer();
+    const auto& packet_tensor = tensor_args.intermediate_packet_buffer.mesh_tensor();
     tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
 
     uint32_t input_block_size = input_sticks_per_device * input_shard_width * input_tensor.element_size();
@@ -406,9 +406,9 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
         tt::tt_metal::HalProgrammableCoreType::TENSIX,
         operation_attributes.subdevice_id.value_or(mesh_device->get_sub_device_ids().at(0)));
 
-    tt::tt_metal::Program program{};
+    tt::tt_metal::Program program = tt::tt_metal::CreateProgram(*mesh_device);
 
-    auto fabric_max_packet_size = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes();
+    auto fabric_max_packet_size = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(*mesh_device);
     size_t packet_size_bytes =
         input_tensor.dtype() == DataType::BFLOAT16 ? std::bit_floor(fabric_max_packet_size) : fabric_max_packet_size;
     uint32_t num_blocks_per_packet = packet_size_bytes / input_block_size;
@@ -461,7 +461,7 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
     tt::tt_metal::CircularBufferConfig cb_input_tensor_config =
         tt::tt_metal::CircularBufferConfig(1 * input_block_size, {{input_tensor_cb_id, cb_data_format}})
             .set_page_size(input_tensor_cb_id, input_block_size)
-            .set_globally_allocated_address(*input_tensor_buffer);
+            .set_globally_allocated_address(input_tensor_tensor);
 
     constexpr uint32_t buffering_factor = 2;
     // Allocate space for the client interface
@@ -546,7 +546,7 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
         tt::tt_metal::CircularBufferConfig(
             num_blocks_per_packet * num_devices * input_block_size, {{fabric_receiver_cb_index, cb_data_format}})
             .set_page_size(fabric_receiver_cb_index, input_block_size)
-            .set_globally_allocated_address(*packet_buffer);
+            .set_globally_allocated_address(packet_tensor);
 
     // After reduction, the data will be packed into the accumulator cb
     /*
@@ -596,6 +596,7 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
                                std::optional<uint32_t> num_max_cores = std::nullopt) -> std::vector<CoreCoord> {
         std::vector<CoreCoord> worker_cores;
         auto num_cores = num_max_cores.has_value() ? num_max_cores.value() : cores.size();
+        worker_cores.reserve(num_cores);
         for (uint32_t i = 0; i < num_cores; ++i) {
             const auto& core = cores[i];
             worker_cores.push_back(mesh_device->worker_core_from_logical_core(core));
@@ -786,6 +787,7 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
             if (forward_fabric_connection) {
                 const auto target_device_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
                 tt::tt_fabric::append_fabric_connection_rt_args(
+                    *mesh_device,
                     target_device_fabric_node_id,
                     forward_fabric_node_id.value(),
                     link_idx,
@@ -798,6 +800,7 @@ LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads::cre
             if (backward_fabric_connection) {
                 const auto target_device_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
                 tt::tt_fabric::append_fabric_connection_rt_args(
+                    *mesh_device,
                     target_device_fabric_node_id,
                     backward_fabric_node_id.value(),
                     link_idx,
@@ -867,19 +870,19 @@ void LlamaReduceScatterCreateHeadsDeviceOperation::LlamaReduceScatterCreateHeads
         auto& output_tensor_k = output_tensors.at(1);
         auto& output_tensor_v = output_tensors.at(2);
 
-        uint32_t q_base_addr = output_tensor_q.buffer()->address();
-        uint32_t k_base_addr = output_tensor_k.buffer()->address();
-        uint32_t v_base_addr = output_tensor_v.buffer()->address();
+        uint32_t q_base_addr = output_tensor_q.mesh_buffer().address();
+        uint32_t k_base_addr = output_tensor_k.mesh_buffer().address();
+        uint32_t v_base_addr = output_tensor_v.mesh_buffer().address();
 
-        auto* input_tensor_buffer = input_tensor.buffer();
-        auto* packet_buffer = intermediate_packet_buffer.buffer();
+        const auto& input_tensor_tensor = input_tensor.mesh_tensor();
+        const auto& packet_tensor = intermediate_packet_buffer.mesh_tensor();
 
         const auto& all_cores_grid = shared_variables.core_range;
 
         auto cores = corerange_to_cores(all_cores_grid, std::nullopt);
 
-        UpdateDynamicCircularBufferAddress(program, shared_variables.cb_handles[0], *input_tensor_buffer);
-        UpdateDynamicCircularBufferAddress(program, shared_variables.cb_handles[1], *packet_buffer);
+        UpdateDynamicCircularBufferAddress(program, shared_variables.cb_handles[0], input_tensor_tensor);
+        UpdateDynamicCircularBufferAddress(program, shared_variables.cb_handles[1], packet_tensor);
 
         for (const auto& core : cores) {
             auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, unary_writer_kernel_id, core);

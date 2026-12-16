@@ -2,14 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <hal.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include "common/tt_backend_api_types.hpp"
-#include <umd/device/types/arch.hpp>
+#include <tt-umd/types/arch.hpp>
 #include <cstdint>
 #include <string>
 
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
 
 // NOLINTBEGIN(misc-unused-using-decls)
@@ -27,16 +26,15 @@ std::string get_arch_name() {
     return tt::get_string_lowercase(arch_enum);
 }
 
-uint32_t get_l1_size() {
-    return tt::tt_metal::MetalContext::instance().hal().get_dev_size(
-        HalProgrammableCoreType::TENSIX, HalL1MemAddrType::BASE);
-}
-
 uint32_t get_dram_alignment() { return tt::tt_metal::MetalContext::instance().hal().get_alignment(HalMemType::DRAM); }
 
 uint32_t get_l1_alignment() { return tt::tt_metal::MetalContext::instance().hal().get_alignment(HalMemType::L1); }
 
 uint32_t get_pcie_alignment() { return tt::tt_metal::MetalContext::instance().hal().get_alignment(HalMemType::HOST); }
+
+uint32_t get_noc_max_burst_size_bytes() {
+    return tt::tt_metal::MetalContext::instance().hal().get_noc_max_burst_size_bytes();
+}
 
 uint32_t get_erisc_l1_unreserved_base() {
     const auto& hal_ref = tt::tt_metal::MetalContext::instance().hal();
@@ -61,8 +59,8 @@ float get_nan() { return tt::tt_metal::MetalContext::instance().hal().get_nan();
 
 float get_inf() { return tt::tt_metal::MetalContext::instance().hal().get_inf(); }
 
-uint32_t get_arch_num_circular_buffers() {
-    return tt::tt_metal::MetalContext::instance().hal().get_arch_num_circular_buffers();
-}
+uint32_t get_num_dataflow_buffers() { return tt::tt_metal::MetalContext::instance().hal().get_num_dataflow_buffers(); }
+
+uint32_t get_arch_num_circular_buffers() { return get_num_dataflow_buffers(); }
 
 }  // namespace tt::tt_metal::hal

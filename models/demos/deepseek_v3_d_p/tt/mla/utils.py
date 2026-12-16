@@ -1,7 +1,50 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import math
+
 import torch
+
+import ttnn
+
+
+def l1_if_fits(shape, bytes_per_element: float, limit_bytes: int) -> ttnn.MemoryConfig:
+    """L1 interleaved for a short-lived activation of `shape` up to `limit_bytes` per chip, else DRAM: the small
+    prefill chunks (GLM-5.3: 640 local rows) keep it in L1, larger sequences don't run L1 out."""
+    nbytes = math.prod(shape) * bytes_per_element
+    return ttnn.L1_MEMORY_CONFIG if nbytes <= limit_bytes else ttnn.DRAM_MEMORY_CONFIG
+
+
+# Largest per-core block (tiles) block_norm_program_config hands the sharded program; it holds several block-sized
+# buffers per core.
+_BLOCK_NORM_MAX_TILES = 32
+
+
+def block_norm_program_config(shape, grid: ttnn.CoreCoord) -> "ttnn.LayerNormShardedMultiCoreProgramConfig | None":
+    """Sharded-program layer/RMS norm config for an interleaved [.., rows, width] TILE tensor: its tile grid split into
+    blocks over up to grid.y rows x 8 columns of cores, read and written in place by tile id. The interleaved program
+    splits only rows, one core per row tile (5 cores for 160 rows); this spreads the width as well. None (the
+    interleaved program) for rows that are not whole tiles, or blocks too large for L1."""
+    shape = list(shape)
+    if len(shape) < 2:
+        return None
+    rows, width = math.prod(shape[:-1]), shape[-1]
+    # Whole tiles per [rows, width] slice: the op pads each dimension, not their product.
+    if shape[-2] % ttnn.TILE_SIZE or width % ttnn.TILE_SIZE:
+        return None
+    mt, wt = rows // ttnn.TILE_SIZE, width // ttnn.TILE_SIZE
+    gy = max(d for d in range(1, min(mt, grid.y) + 1) if mt % d == 0)
+    gx = max(d for d in range(1, min(wt, grid.x, 8) + 1) if wt % d == 0)
+    block_w = wt // gx
+    if (mt // gy) * block_w > _BLOCK_NORM_MAX_TILES:
+        return None
+    return ttnn.LayerNormShardedMultiCoreProgramConfig(
+        compute_with_storage_grid_size=(gx, gy),
+        subblock_w=max(w for w in range(1, 5) if block_w % w == 0),
+        block_h=mt // gy,
+        block_w=block_w,
+        inplace=False,
+    )
 
 
 def create_balanced_chunk_order(sp_factor: int) -> list[int]:
@@ -85,7 +128,7 @@ def rotated_chip_positions(kv_actual_isl: int, sp: int, chunk_local: int) -> lis
     mirroring the writer kernel EXACTLY. positions[c][r] is the global token position carried by
     chip c's r-th rotated row.
 
-    Slab-aware: each chip writes chunk_local rows starting at update_idxt, and the cache cell at
+    Chunk-aware: each chip writes chunk_local rows starting at update_idxt, and the cache cell at
     local row lr on chip c holds global position (lr // chunk_local)*chunk_size_global +
     c*chunk_local + (lr % chunk_local). The union over all (c, r) tiles
     [kv_actual_isl, kv_actual_isl + chunk_size_global) exactly, so the first new_actual_isl
@@ -93,22 +136,127 @@ def rotated_chip_positions(kv_actual_isl: int, sp: int, chunk_local: int) -> lis
     separate new_actual_isl plumbing needed.
     """
     chunk_size_global = sp * chunk_local
-    boundary_slab = kv_actual_isl // chunk_size_global
-    boundary_chip = (kv_actual_isl // chunk_local) % sp
-    boundary_offset = kv_actual_isl % chunk_local
+    split_chunk = kv_actual_isl // chunk_size_global
+    split_chip = (kv_actual_isl // chunk_local) % sp
+    split_offset = kv_actual_isl % chunk_local
 
     positions = [[0] * chunk_local for _ in range(sp)]
     for c in range(sp):
-        if c < boundary_chip:
-            update_idxt = (boundary_slab + 1) * chunk_local
-        elif c == boundary_chip:
-            update_idxt = boundary_slab * chunk_local + boundary_offset
+        if c < split_chip:
+            update_idxt = (split_chunk + 1) * chunk_local
+        elif c == split_chip:
+            update_idxt = split_chunk * chunk_local + split_offset
         else:
-            update_idxt = boundary_slab * chunk_local
+            update_idxt = split_chunk * chunk_local
         for r in range(chunk_local):
             lr = update_idxt + r
             positions[c][r] = (lr // chunk_local) * chunk_size_global + c * chunk_local + (lr % chunk_local)
     return positions
+
+
+def llama4_scale_host(
+    kv_actual_isl: int,
+    sp: int,
+    chunk_local: int,
+    heads_local: int,
+    width: int,
+    beta: float,
+    orig_max: int,
+) -> torch.Tensor:
+    """Mistral's per-position query temperature for one chunk: [1, heads_local, sp*chunk_local, width].
+
+    ``1 + beta*ln(1 + floor(pos/orig_max))``, where the row -> position map is
+    ``rotated_chip_positions``, NOT ``kv_actual_isl + row``: a rotated chunk's rows are scattered
+    across chips, and the two coincide only when kv_actual_isl is chunk-aligned. Chip-major flatten, to
+    match an SP shard over dim 2. fp32 -- the term sits just above 1.0 and adjacent windows are ~0.01
+    apart by 50k. Callers cast.
+    """
+    positions = rotated_chip_positions(kv_actual_isl, sp, chunk_local)
+    flat = torch.tensor(
+        [positions[c][r] for c in range(sp) for r in range(chunk_local)],
+        dtype=torch.float32,
+    )
+    scale = 1.0 + beta * torch.log(1.0 + torch.floor(flat / orig_max))
+    return scale.view(1, 1, sp * chunk_local, 1).expand(1, heads_local, -1, width)
+
+
+def rotated_chip_real_token_counts(kv_actual_isl: int, actual_isl: int, sp: int, chunk_local: int) -> list[int]:
+    """Per-chip count of REAL (non-pad) rows carried by a rotated chunk, keyed off
+    rotated_chip_positions so it cannot drift from the writer kernel.
+
+    A rotated chunk's `chunk_size_global` rows tile [kv_actual_isl, kv_actual_isl + chunk_size_global)
+    but are spread across chips by the KV-pad-aware rotation, so a chip's real-row count is NOT
+    ``min(chunk_local, actual_isl - c * chunk_local)`` -- that formula only holds for the SEQUENTIAL
+    layout (which is the degenerate kv_actual_isl == 0 / chunk-aligned case, where this function
+    reduces to it exactly).
+
+    Positions increase monotonically with the chip-local row (a chunk step adds chunk_size_global
+    while the within-chunk offset rewinds by at most chunk_local < chunk_size_global), so each chip's
+    real rows are a contiguous PREFIX of its local rows. That is what lets a single count per chip
+    describe the split, and why the consumers' RIGHT-padding contract still holds under rotation.
+    """
+    valid_end = kv_actual_isl + actual_isl
+    return [
+        sum(1 for p in row if kv_actual_isl <= p < valid_end)
+        for row in rotated_chip_positions(kv_actual_isl, sp, chunk_local)
+    ]
+
+
+def rotated_row_of_position(kv_actual_isl: int, sp: int, chunk_local: int, global_pos: int) -> int | None:
+    """The chip-major flat row ``chip * chunk_local + local`` carrying ``global_pos``, or None.
+
+    Inverse of ``rotated_chip_positions``: only chip ``(global_pos % (sp * chunk_local)) // chunk_local`` can
+    carry it, at the row :func:`rotated_chip_row` gives.
+    """
+    chip = (global_pos % (sp * chunk_local)) // chunk_local
+    row = rotated_chip_row(kv_actual_isl, sp, chunk_local, chip, global_pos)
+    return None if row is None else chip * chunk_local + row
+
+
+def rotated_chip_row(kv_actual_isl: int, sp: int, chunk_local: int, chip: int, global_pos: int) -> int | None:
+    """The row of ``rotated_chip_positions(...)[chip]`` that carries ``global_pos``, or None."""
+    chunk_size_global = sp * chunk_local
+    if (global_pos % chunk_size_global) // chunk_local != chip:
+        return None
+    first = rotated_chip_position(kv_actual_isl, sp, chunk_local, chip, 0)
+    first_lr = (first // chunk_size_global) * chunk_local + first % chunk_local
+    lr = (global_pos // chunk_size_global) * chunk_local + global_pos % chunk_local
+    row = lr - first_lr
+    return row if 0 <= row < chunk_local else None
+
+
+def rotated_chip_position(kv_actual_isl: int, sp: int, chunk_local: int, chip: int, row: int) -> int:
+    """``rotated_chip_positions(kv_actual_isl, sp, chunk_local)[chip][row]`` without building the table."""
+    chunk_size_global = sp * chunk_local
+    split_chunk = kv_actual_isl // chunk_size_global
+    split_chip = (kv_actual_isl // chunk_local) % sp
+    if chip < split_chip:
+        update_idxt = (split_chunk + 1) * chunk_local
+    elif chip == split_chip:
+        update_idxt = split_chunk * chunk_local + kv_actual_isl % chunk_local
+    else:
+        update_idxt = split_chunk * chunk_local
+    lr = update_idxt + row
+    return (lr // chunk_local) * chunk_size_global + chip * chunk_local + (lr % chunk_local)
+
+
+def mtp_lookahead_positions(
+    kv_actual_isl: int, sp: int, chunk_local: int, actual_end: int, num_levels: int
+) -> list[list[int]]:
+    """Per chip, the global positions carried by its MTP lookahead slots, which follow its trunk rows:
+    the ``num_levels`` positions after its last one, every later slot pad. A split chip whose second run lies at
+    or past ``actual_end`` carries the next chip's first ``num_levels`` positions instead."""
+
+    def position(chip, row):
+        return rotated_chip_position(kv_actual_isl, sp, chunk_local, chip, row)
+
+    slots = [[position(c, chunk_local - 1) + 1 + k for k in range(num_levels)] for c in range(sp)]
+    split_row = chunk_local - kv_actual_isl % chunk_local
+    if sp > 1 and split_row < chunk_local:
+        split_chip = (kv_actual_isl // chunk_local) % sp
+        if position(split_chip, split_row) >= actual_end:
+            slots[split_chip] = [position(split_chip, split_row - 1) + 1 + k for k in range(num_levels)]
+    return slots
 
 
 def blockcyclic_positions(sp: int, chunk_size_global: int, seq_len_cache: int) -> torch.Tensor:
@@ -123,14 +271,14 @@ def blockcyclic_positions(sp: int, chunk_size_global: int, seq_len_cache: int) -
     chunk_local = chunk_size_global // sp
     c = torch.arange(sp).repeat_interleave(seq_len_local)
     lr = torch.arange(seq_len_local).repeat(sp)
-    slab, off = lr // chunk_local, lr % chunk_local
-    return slab * chunk_size_global + c * chunk_local + off
+    chunk, off = lr // chunk_local, lr % chunk_local
+    return chunk * chunk_size_global + c * chunk_local + off
 
 
 def blockcyclic_cache_host(
     kv_natural: torch.Tensor, sp: int, chunk_size_global: int, seq_len_cache: int, kvpe_dim: int
 ) -> torch.Tensor:
-    """Arrange a natural-order [seq, kvpe] KV tensor into the device cache's block-cyclic slab-major
+    """Arrange a natural-order [seq, kvpe] KV tensor into the device cache's block-cyclic chunk-major
     layout so that an SP-contiguous shard of dim 2 gives each chip its own rows. Rows whose global
     position is beyond the provided KV (e.g. the not-yet-written new chunk) stay zero. Returns
     [1, 1, seq_len_cache, kvpe_dim].
@@ -152,7 +300,8 @@ def global_to_local_token_id(
     """Convert a global token ID to a device ID and local token ID.
 
     Args:
-        global_token_id: The global token position across the full sequence.
+        global_token_id: Index into the sequence ``seq_len`` describes -- a global position for a
+            whole sequence, a chip-major flat ROW for one chunk (see ``rotated_row_of_position``).
         sp_factor: Number of devices in the sequence parallel group.
         seq_len: Total sequence length across all devices.
         is_balanced: If True (default), uses zigzag (striped) attention where the sequence

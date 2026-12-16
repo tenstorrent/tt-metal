@@ -6,7 +6,7 @@
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -47,10 +47,17 @@ void EmbeddingBackwardDeviceOperation::validate_on_program_cache_miss(
         "Output and input gradient tensors must have the same dtype");
 
     TT_FATAL(
-        grad_tensor.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED or
-            index_tensor.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED or
-            operation_attributes.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
-        "Embedding b/w does not currently support sharding");
+        grad_tensor.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+        "Embedding b/w does not currently support sharding: gradient tensor is {}",
+        grad_tensor.memory_config().memory_layout());
+    TT_FATAL(
+        index_tensor.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+        "Embedding b/w does not currently support sharding: index tensor is {}",
+        index_tensor.memory_config().memory_layout());
+    TT_FATAL(
+        operation_attributes.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
+        "Embedding b/w does not currently support sharding: output memory config is {}",
+        operation_attributes.output_mem_config.memory_layout());
 
     TT_FATAL(
         grad_tensor_shape[0] == 1 && grad_tensor_shape[1] == 1,
@@ -73,7 +80,7 @@ EmbeddingBackwardDeviceOperation::spec_return_value_t EmbeddingBackwardDeviceOpe
     auto embedding_dim = grad_tensor.logical_shape()[-1];
 
     ttnn::Shape output_shape({1, 1, operation_attributes.num_embeddings, embedding_dim});
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         output_shape,
         TensorLayout(
             operation_attributes.output_dtype, PageConfig(Layout::TILE), operation_attributes.output_mem_config));

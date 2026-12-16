@@ -9,8 +9,9 @@
 namespace ttnn::prim {
 
 struct FillPadParams {
-    tt::tt_metal::PadValue fill_value;
+    ttnn::PadValue fill_value;
     tt::tt_metal::MemoryConfig output_mem_config;
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
 };
 
 struct FillPadInputs {

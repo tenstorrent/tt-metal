@@ -4,60 +4,86 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "api/tensor/tensor_accessor.h"
+#include "experimental/kernel_args.h"
+#include "experimental/idma_copy_rows.h"
+
+// The NoC-with-state includes hide get_arg from ADL on the args:: accessors.
+using experimental::get_arg;
 
 void kernel_main() {
-    constexpr uint32_t num_hw_blocks_per_core = get_compile_time_arg_val(0);
-    constexpr uint32_t Ht = get_compile_time_arg_val(1);
-    constexpr uint32_t Wt = get_compile_time_arg_val(2);
-    constexpr uint32_t W_per_tile = get_compile_time_arg_val(3);
-    constexpr uint32_t W_per_tile_last = get_compile_time_arg_val(4);
-    constexpr uint32_t H_size_bytes = get_compile_time_arg_val(5);
-    constexpr uint32_t l1_read_offset_bytes = get_compile_time_arg_val(6);
-
-    constexpr auto cb_out = tt::CBIndex::c_27;
-    constexpr auto cb_out0 = tt::CBIndex::c_16;
+    constexpr uint32_t num_hw_blocks_per_core = get_arg(args::num_hw_blocks_per_core);
+    constexpr uint32_t Ht = get_arg(args::Ht);
+    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t W_per_tile = get_arg(args::W_per_tile);
+    constexpr uint32_t W_per_tile_last = get_arg(args::W_per_tile_last);
+    constexpr uint32_t H_size_bytes = get_arg(args::H_size_bytes);
+    constexpr uint32_t output_row_pitch_bytes = get_arg(args::output_row_pitch_bytes);
+    constexpr uint32_t l1_read_offset_bytes = get_arg(args::l1_read_offset_bytes);
 
     const uint32_t stick_size_bytes = H_size_bytes;
 
     Noc noc;
-    CircularBuffer cb_src(cb_out);
-    CircularBuffer cb_dst(cb_out0);
+#ifdef OUT_STAGING
+    DataflowBuffer dfb_src(dfb::out_staging);  // transposed columns packed by the compute kernel
 
-    uint32_t dst_addr = cb_dst.get_write_ptr();
+    // The output shard is resident in this core's L1, at the same offset on every core.
+    const auto s = TensorAccessor(tensor::output);
+    uint32_t dst_addr = noc_address_backend::extract_local_address(s.get_noc_addr(0));
+#endif
 
-    // temporary fix until pack_untilze is fully fixed
-    if constexpr (Ht > 8) {
-        noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-            UnicastEndpoint{},
-            stick_size_bytes,
-            {.noc_x = (uint32_t)my_x[noc.get_noc_id()], .noc_y = (uint32_t)my_y[noc.get_noc_id()], .addr = dst_addr});
-
-        for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
-            for (uint32_t w = 0; w < Wt; ++w) {
-                cb_src.wait_front(Ht);
-                uint32_t l1_read_addr = cb_src.get_read_ptr();
-                uint32_t W_curr = w == Wt - 1 ? W_per_tile_last : W_per_tile;
-                for (uint32_t w_datum = 0; w_datum < W_curr; ++w_datum) {
-                    CoreLocalMem<uint32_t> src(l1_read_addr);
-                    noc.async_write_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                        src,
-                        UnicastEndpoint{},
-                        stick_size_bytes,
-                        {.offset_bytes = 0},
-                        {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
-                         .noc_y = (uint32_t)my_y[noc.get_noc_id()],
-                         .addr = dst_addr});
-                    l1_read_addr += l1_read_offset_bytes;
-                    dst_addr += stick_size_bytes;
-                }
-                noc.async_writes_flushed();
-                cb_src.pop_front(Ht);
-            }
+    // The host binds the staging buffer (and defines OUT_STAGING) whenever the compute kernel cannot
+    // pack straight into the output shard, which is always on Quasar; otherwise there is nothing for this
+    // kernel to move. Each output row is H_size_bytes of data at the shard's row pitch.
+#if defined(OUT_STAGING) && defined(ARCH_QUASAR)
+    for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
+        for (uint32_t w = 0; w < Wt; ++w) {
+            dfb_src.wait_front(Ht);
+            uint32_t W_curr = w == Wt - 1 ? W_per_tile_last : W_per_tile;
+            experimental::idma_copy_rows_strided(
+                dfb_src.get_read_ptr(),
+                l1_read_offset_bytes,
+                dst_addr,
+                output_row_pitch_bytes,
+                stick_size_bytes,
+                W_curr);
+            dst_addr += W_curr * output_row_pitch_bytes;
+            dfb_src.pop_front(Ht);
         }
-        noc.async_write_barrier();
     }
+#elif defined(OUT_STAGING)
+    // Each write moves one row of H_size_bytes: one NoC packet when that fits in a burst, several otherwise.
+    noc.set_async_write_state<NocOptions::DEFAULT, H_size_bytes>(
+        UnicastEndpoint{},
+        stick_size_bytes,
+        {.noc_x = (uint32_t)my_x[noc.get_noc_id()], .noc_y = (uint32_t)my_y[noc.get_noc_id()], .addr = dst_addr});
+
+    for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
+        for (uint32_t w = 0; w < Wt; ++w) {
+            dfb_src.wait_front(Ht);
+            uint32_t l1_read_addr = dfb_src.get_read_ptr();
+            uint32_t W_curr = w == Wt - 1 ? W_per_tile_last : W_per_tile;
+            for (uint32_t w_datum = 0; w_datum < W_curr; ++w_datum) {
+                CoreLocalMem<uint32_t> src(l1_read_addr);
+                noc.async_write_with_state<NocOptions::DEFAULT, H_size_bytes>(
+                    src,
+                    UnicastEndpoint{},
+                    stick_size_bytes,
+                    {.offset_bytes = 0},
+                    {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
+                     .noc_y = (uint32_t)my_y[noc.get_noc_id()],
+                     .addr = dst_addr});
+                l1_read_addr += l1_read_offset_bytes;
+                dst_addr += output_row_pitch_bytes;
+            }
+            noc.async_writes_flushed();
+            dfb_src.pop_front(Ht);
+        }
+    }
+    noc.async_write_barrier();
+#endif
 }

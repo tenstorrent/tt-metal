@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+from tt_py_test_utils_common.minimal_reduce_scatter import create_global_semaphores, run_reduce_scatter_impl
+
 import torch
 import pytest
 import math
@@ -9,247 +11,6 @@ from loguru import logger
 import ttnn
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc, comp_equal
 from models.common.utility_functions import skip_for_blackhole
-
-
-def create_global_semaphores(mesh_device, cores, initial_value):
-    # create global semaphore handles
-    ccl_semaphore_handles = [ttnn.create_global_semaphore(mesh_device, cores, initial_value) for _ in range(3)]
-    return ccl_semaphore_handles
-
-
-def run_reduce_scatter_impl(
-    mesh_device,
-    num_devices,
-    rs_input_shape,
-    dim,
-    num_links,
-    rs_input_dtype,
-    layout,
-    mem_config_input,
-    mem_config_rs,
-    rs_topology,
-    num_iters=1,
-    enable_trace=True,
-    ones_tensor=False,
-    mem_config_intermediate=None,
-    cluster_axis=None,
-    use_barrier=False,
-    use_persistent_buffers=True,
-    chunks_per_sync=None,
-    num_workers_per_link=None,
-    num_buffers_per_channel=None,
-    verify_output=True,
-    use_new=False,
-):
-    use_sub_devices = False
-    torch.manual_seed(0)
-
-    tile = (32, 32)
-
-    ##### Fabric setup #####
-    compute_grid_size = mesh_device.compute_with_storage_grid_size()
-    ccl_sub_device_crs = ttnn.CoreRangeSet(
-        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(compute_grid_size.x - 1, compute_grid_size.y - 1))}
-    )
-    worker_sub_device = ttnn.SubDevice(
-        [
-            ccl_sub_device_crs,
-        ]
-    )
-    worker_sub_device_id = ttnn.SubDeviceId(0)
-    sub_device_stall_group = [worker_sub_device_id]
-
-    if use_sub_devices:
-        sub_device_manager = mesh_device.create_sub_device_manager([worker_sub_device], 0)
-        mesh_device.load_sub_device_manager(sub_device_manager)
-    mesh_device.set_sub_device_stall_group(sub_device_stall_group)
-
-    # create global semaphore handles
-    ccl_semaphore_handles = [create_global_semaphores(mesh_device, ccl_sub_device_crs, 0) for _ in range(num_iters)]
-
-    barrier_semaphore_handles = [
-        ttnn.create_global_semaphore(mesh_device, ccl_sub_device_crs, 0) for _ in range(num_iters)
-    ]
-
-    ### Create persistent output buffers
-    logger.info("Creating persistent buffers")
-    intermediate_shape = rs_input_shape[:]
-    if rs_topology == ttnn.Topology.Linear:
-        # Line RS requires double-sized input for forward/backward
-        intermediate_shape.insert(0, 2)
-    if use_persistent_buffers:
-        persistent_intermediate_buffers = [
-            ttnn.from_torch(
-                torch.zeros(intermediate_shape),
-                device=mesh_device,
-                layout=ttnn.TILE_LAYOUT,
-                dtype=rs_input_dtype,
-                memory_config=mem_config_intermediate,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-            )
-            for _ in range(num_iters)
-        ]
-    rs_output_shape = rs_input_shape[:]
-    rs_output_shape[dim] //= num_devices
-    if use_persistent_buffers:
-        persistent_output_buffers = [
-            ttnn.from_torch(
-                torch.zeros(rs_output_shape),
-                device=mesh_device,
-                layout=ttnn.TILE_LAYOUT,
-                dtype=rs_input_dtype,
-                memory_config=mem_config_rs,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-            )
-            for _ in range(num_iters)
-        ]
-
-    logger.info("Done creating persistent buffers")
-
-    ##### All gather input setup #####
-    logger.info(f"Reduce scatter shape: {rs_input_shape}")
-    logger.info(f"Reduce scatter dim: {dim}")
-    logger.info(f"input mem config: {mem_config_input}")
-    logger.info(f"Reduce input mem config: {mem_config_rs}")
-    logger.info(f"intermediate mem config: {mem_config_intermediate}")
-    logger.info(f"topology: {rs_topology}")
-
-    tt_input_tensor_mesh_list = []
-    torch_input_tensor_list = []
-
-    for i in range(num_iters):
-        rs_global_input_shape = rs_input_shape[:]
-        rs_global_input_shape[dim] *= num_devices
-        if ones_tensor:
-            rs_input_tensor = torch.ones(rs_global_input_shape).bfloat16()
-        else:
-            rs_input_tensor = torch.rand(rs_global_input_shape).bfloat16()
-        input_tensors = torch.chunk(rs_input_tensor, num_devices, dim)
-        torch_input_tensor_list.append(input_tensors)
-
-        input_tensor_mesh = ttnn.from_torch(
-            rs_input_tensor,
-            device=mesh_device,
-            layout=layout,
-            dtype=rs_input_dtype,
-            memory_config=mem_config_input,
-            mesh_mapper=ttnn.create_mesh_mapper(
-                mesh_device,
-                ttnn.MeshMapperConfig(
-                    [ttnn.PlacementReplicate(), ttnn.PlacementShard(dim)], ttnn.MeshShape(1, num_devices)
-                ),
-            ),
-        )
-
-        tt_input_tensor_mesh_list.append(input_tensor_mesh)
-
-    ##### Perform torch ops #####
-    torch_reduce_scatter_output_list = []
-    for i in range(num_iters):
-        reduce_output = torch.sum(torch.stack(torch_input_tensor_list[i]), dim=0)
-        scatter_output = torch.chunk(reduce_output, num_devices, dim)
-        torch_reduce_scatter_output_list.append(scatter_output)
-
-    ##### Perform the TT ops #####
-    tt_reduce_scatter_output_list = []
-
-    def run_op(i):
-        if use_new:
-            logger.info(f"Using new reduce scatter")
-            tt_reduce_scatter_output_tensor = ttnn.reduce_scatter(
-                tt_input_tensor_mesh_list[i],
-                dim=dim,
-                num_links=num_links,
-                memory_config=mem_config_rs,
-                intermediate_memory_config=mem_config_intermediate,
-                topology=rs_topology,
-                subdevice_id=worker_sub_device_id,
-                cluster_axis=cluster_axis,
-                chunks_per_sync=chunks_per_sync,
-                num_workers_per_link=num_workers_per_link,
-                num_buffers_per_channel=num_buffers_per_channel,
-            )
-        else:
-            logger.info(f"Using experimental reduce scatter")
-            tt_reduce_scatter_output_tensor = ttnn.experimental.reduce_scatter_minimal_async(
-                tt_input_tensor_mesh_list[i],
-                persistent_output_buffers=[persistent_intermediate_buffers[i], persistent_output_buffers[i]]
-                if use_persistent_buffers
-                else None,
-                dim=dim,
-                multi_device_global_semaphore=ccl_semaphore_handles[i],
-                barrier_semaphore=barrier_semaphore_handles[i] if use_barrier else None,
-                num_links=num_links,
-                memory_config=mem_config_rs,
-                intermediate_memory_config=mem_config_intermediate,
-                topology=rs_topology,
-                subdevice_id=worker_sub_device_id,
-                cluster_axis=cluster_axis,
-                chunks_per_sync=chunks_per_sync,
-                num_workers_per_link=num_workers_per_link,
-                num_buffers_per_channel=num_buffers_per_channel,
-            )
-
-        return tt_reduce_scatter_output_tensor
-
-    if enable_trace:
-        # Compile the op
-        tt_reduce_scatter_output_trace_list = []
-        for i in range(num_iters):
-            tt_reduce_scatter_output_tensor = run_op(i)
-        logger.info(f"Done compiling Op")
-
-        # Capture the trace
-        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-        for i in range(num_iters):
-            tt_reduce_scatter_output_tensor = run_op(i)
-            tt_reduce_scatter_output_trace_list.append(tt_reduce_scatter_output_tensor)
-        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
-        logger.info(f"Done capturing trace")
-
-        # Execute trace
-        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
-        logger.info(f"Done executing trace")
-
-        # Synchronize the devices
-        ttnn.synchronize_device(mesh_device, sub_device_ids=sub_device_stall_group)
-        for tt_tensor in tt_reduce_scatter_output_trace_list:
-            tt_rs_out = ttnn.from_device(tt_tensor)
-            tt_rs_out = ttnn.to_torch(tt_rs_out, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=dim))
-            tt_tensor.deallocate(True)
-            tt_reduce_scatter_output_list.append(tt_rs_out)
-    else:
-        for i in range(num_iters):
-            tt_reduce_scatter_output_tensor = run_op(i)
-            tt_rs_out = ttnn.from_device(tt_reduce_scatter_output_tensor)
-            tt_rs_out = ttnn.to_torch(tt_rs_out, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=dim))
-            tt_reduce_scatter_output_tensor.deallocate(True)
-            tt_reduce_scatter_output_list.append(tt_rs_out)
-
-            logger.info(f"Waiting for op")
-            ttnn.synchronize_device(mesh_device, sub_device_ids=sub_device_stall_group)
-            logger.info(f"Done op")
-
-            logger.info(f"Done iteration {i}")
-
-    if verify_output:
-        for i in range(num_iters):
-            tt_rs_out = tt_reduce_scatter_output_list[i]
-            torch_rs_out_tensor = torch_reduce_scatter_output_list[i]
-
-            torch_rs_out = torch.cat(torch_rs_out_tensor, dim)
-
-            if ones_tensor:
-                eq, output = comp_equal(tt_rs_out, torch_rs_out)
-            else:
-                eq, output = comp_pcc(tt_rs_out, torch_rs_out)
-
-            logger.info(f"{output}, iteration {i}")
-            assert eq, f"{i} FAILED ag: {output}"
-
-    mesh_device.reset_sub_device_stall_group()
-    if use_sub_devices:
-        mesh_device.clear_loaded_sub_device_manager()
 
 
 @skip_for_blackhole("Requires wormhole_b0 to run")
@@ -663,16 +424,7 @@ def test_reduce_scatter_async(
         # Scatter on dim 1
         ([1, 16, 8, 8], 1, ttnn.TILE_LAYOUT, ttnn.bfloat16, False, True, 10),  # perf
         ([16, 16, 128, 128], 1, ttnn.TILE_LAYOUT, ttnn.bfloat16, False, False, 1),  # check
-        pytest.param(
-            [16, 8, 8, 8],
-            1,
-            ttnn.TILE_LAYOUT,
-            ttnn.bfloat16,
-            True,
-            True,
-            10,
-            marks=pytest.mark.skip(reason="Disabled: see #45699"),
-        ),  # perf
+        ([16, 8, 8, 8], 1, ttnn.TILE_LAYOUT, ttnn.bfloat16, True, True, 10),  # perf
         # Scatter on dim 2
         ([1, 16, 512, 8], 2, ttnn.TILE_LAYOUT, ttnn.bfloat16, False, False, 1),  # check
         ([16, 1, 512, 128], 2, ttnn.TILE_LAYOUT, ttnn.bfloat16, False, True, 10),  # perf
@@ -1436,3 +1188,201 @@ def test_reduce_scatter_async_2x4_non_flat_mesh(mesh_device, input_shape):
     assert torch.allclose(
         torch_reference, torch_output, atol=1e-1, rtol=1e-2
     ), "Output mismatch between torch and ttnn reduce-scatter"
+
+
+# The ring path (scatter dim != 0) supports two intermediate staging layouts, and the op picks between
+# them from the intermediate it is handed: a chunk-paged contiguous staging buffer, or an input-shaped
+# tiled one. With no persistent intermediate the op allocates the contiguous buffer itself. The kernels
+# select the matching addressing scheme through the `contiguous_interm` compile-time arg, so both
+# layouts need coverage to stay correct.
+@skip_for_blackhole("Requires wormhole_b0 to run")
+@pytest.mark.parametrize("num_links", [1], ids=["1link"])
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
+@pytest.mark.parametrize(
+    "rs_input_shape, dim, layout, rs_input_dtype",
+    [
+        ([1, 1, 128, 2048], 3, ttnn.TILE_LAYOUT, ttnn.bfloat16),
+        ([1, 1, 512, 1024], 2, ttnn.TILE_LAYOUT, ttnn.bfloat16),
+        ([2, 1, 256, 1024], 3, ttnn.TILE_LAYOUT, ttnn.bfloat8_b),
+        ([1, 8, 128, 512], 1, ttnn.TILE_LAYOUT, ttnn.bfloat8_b),
+    ],
+    ids=["dim3", "dim2", "batch2_dim3", "dim1"],
+)
+@pytest.mark.parametrize(
+    "use_persistent_buffers, contiguous_staging",
+    [
+        (False, None),
+        (True, True),
+        (True, False),
+    ],
+    ids=["no_persistent_interm", "persistent_contiguous_interm", "persistent_tiled_interm"],
+)
+@pytest.mark.parametrize(
+    "mem_config_input, mem_config_rs",
+    [
+        (
+            ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+            ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+        )
+    ],
+)
+@pytest.mark.parametrize(
+    "device_params, rs_topology",
+    [
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 1540000}, ttnn.Topology.Ring),
+    ],
+    indirect=["device_params"],
+    ids=["fabric_ring"],
+)
+def test_reduce_scatter_async_ring_intermediate_staging(
+    mesh_device,
+    num_links,
+    rs_input_shape,
+    dim,
+    layout,
+    rs_input_dtype,
+    use_persistent_buffers,
+    contiguous_staging,
+    mem_config_input,
+    mem_config_rs,
+    rs_topology,
+):
+    run_reduce_scatter_impl(
+        mesh_device,
+        mesh_device.get_num_devices(),
+        rs_input_shape,
+        dim,
+        num_links,
+        rs_input_dtype,
+        layout,
+        mem_config_input,
+        mem_config_rs,
+        rs_topology=rs_topology,
+        enable_trace=False,
+        num_iters=2,
+        use_persistent_buffers=use_persistent_buffers,
+        contiguous_staging=contiguous_staging,
+    )
+
+
+# Linear needs a 2x intermediate: the backward half is pages [P, 2P). It was sized from the logical shape,
+# so [7, 7168] doubled to [14, 7168] and padded back to one tile row: 1x. A free hole is left that fits the
+# output plus a 1x intermediate, with a sentinel right after it. A 1x buffer lands in the hole and its
+# backward half overwrites the sentinel; a 2x one does not fit there.
+@skip_for_blackhole("Requires wormhole_b0 to run")
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
+@pytest.mark.parametrize("input_shape", [[7, 7168], [16, 7168]])
+def test_reduce_scatter_linear_rank2_intermediate_size(mesh_device, input_shape):
+    torch.manual_seed(0)
+    num_devices = mesh_device.shape[1]
+    output_shape = [input_shape[0], input_shape[1] // num_devices]
+
+    def to_mesh(t):
+        return ttnn.from_torch(
+            t,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
+            device=mesh_device,
+        )
+
+    torch_inputs = [torch.rand(input_shape, dtype=torch.bfloat16) for _ in range(num_devices)]
+    tt_input = to_mesh(torch.cat(torch_inputs, dim=0))
+
+    # Hole = output + 1x intermediate (same spec as the input), then the sentinel.
+    hole_output = to_mesh(torch.zeros([num_devices * output_shape[0], output_shape[1]], dtype=torch.bfloat16))
+    hole_intermediate = to_mesh(torch.zeros([num_devices * input_shape[0], input_shape[1]], dtype=torch.bfloat16))
+    torch_sentinel = torch.full([num_devices * input_shape[0], input_shape[1]], 7.0, dtype=torch.bfloat16)
+    tt_sentinel = to_mesh(torch_sentinel)
+    ttnn.deallocate(hole_output)
+    ttnn.deallocate(hole_intermediate)
+
+    tt_output = ttnn.reduce_scatter(tt_input, dim=-1, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear)
+
+    torch_reference = torch.sum(torch.stack(torch_inputs), dim=0)
+    torch_output = ttnn.to_torch(tt_output, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=1))
+    sentinel_after = ttnn.to_torch(tt_sentinel, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+
+    assert torch.equal(sentinel_after, torch_sentinel), "reduce_scatter wrote past its intermediate buffer"
+    eq, mess = comp_pcc(torch_reference, torch_output)
+    assert eq, mess
+
+
+# The cache entry is built with the input passed as the persistent intermediate, so the bindings resolved on the miss
+# point the intermediate slot at the input. A hit with distinct buffers must still read the right intermediate.
+@skip_for_blackhole("Requires wormhole_b0 to run")
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
+@pytest.mark.parametrize("per_device_shape, dim", [([1, 1, 256, 1024], 3)])
+def test_reduce_scatter_async_ring_aliased_miss_cache_hit(mesh_device, per_device_shape, dim):
+    torch.manual_seed(0)
+    num_devices = mesh_device.get_num_devices()
+    global_shape = per_device_shape[:]
+    global_shape[dim] *= num_devices
+    output_global_shape = per_device_shape[:]
+
+    def to_mesh(t):
+        return ttnn.from_torch(
+            t,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=dim),
+            device=mesh_device,
+        )
+
+    compute_grid_size = mesh_device.compute_with_storage_grid_size()
+    ccl_sub_device_crs = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(compute_grid_size.x - 1, compute_grid_size.y - 1))}
+    )
+
+    # One fresh set per call, all kept alive for the whole test.
+    semaphores = [create_global_semaphores(mesh_device, ccl_sub_device_crs, 0) for _ in range(2)]
+    barrier_semaphores = [ttnn.create_global_semaphore(mesh_device, ccl_sub_device_crs, 0) for _ in range(2)]
+
+    def run_op(call_index, tt_input, persistent_buffers):
+        output = ttnn.experimental.reduce_scatter_minimal_async(
+            tt_input,
+            persistent_output_buffers=persistent_buffers,
+            dim=dim,
+            multi_device_global_semaphore=semaphores[call_index],
+            barrier_semaphore=barrier_semaphores[call_index],
+            num_links=1,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            topology=ttnn.Topology.Ring,
+        )
+        ttnn.synchronize_device(mesh_device)
+        return output
+
+    mesh_device.enable_program_cache()
+    mesh_device.clear_program_cache()
+
+    # Miss: the input doubles as the persistent intermediate, so its output is not meaningful and is not checked.
+    miss_input = to_mesh(torch.rand(global_shape, dtype=torch.bfloat16))
+    miss_output_buffer = to_mesh(torch.zeros(output_global_shape, dtype=torch.bfloat16))
+    entries_before_miss = mesh_device.num_program_cache_entries()
+    miss_output = run_op(0, miss_input, [miss_input, miss_output_buffer])
+    entries_after_miss = mesh_device.num_program_cache_entries()
+    assert (
+        entries_after_miss > entries_before_miss
+    ), f"aliased reduce_scatter_minimal_async added no cache entry ({entries_before_miss} -> {entries_after_miss})"
+
+    # Hit: distinct buffers of the same specs, allocated while the miss tensors are alive so no address is reused.
+    torch_input = torch.rand(global_shape, dtype=torch.bfloat16)
+    hit_input = to_mesh(torch_input)
+    hit_intermediate = to_mesh(torch.zeros(global_shape, dtype=torch.bfloat16))
+    hit_output_buffer = to_mesh(torch.zeros(output_global_shape, dtype=torch.bfloat16))
+    entries_before_hit = mesh_device.num_program_cache_entries()
+    hit_output = run_op(1, hit_input, [hit_intermediate, hit_output_buffer])
+    entries_after_hit = mesh_device.num_program_cache_entries()
+    assert (
+        entries_after_hit == entries_before_hit
+    ), f"distinct-buffer reduce_scatter_minimal_async missed the cache ({entries_before_hit} -> {entries_after_hit})"
+    logger.info(f"retained miss-path tensors: input {miss_input.shape}, output {miss_output.shape}")
+
+    torch_reference = torch.sum(torch.stack(torch.chunk(torch_input, num_devices, dim)), dim=0)
+    torch_output = ttnn.to_torch(hit_output, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=dim))
+    eq, mess = comp_pcc(torch_reference, torch_output)
+    assert eq, f"reduce_scatter_minimal_async cache hit after an aliased miss failed PCC: {mess}"

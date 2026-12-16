@@ -4,18 +4,17 @@
 
 from typing import TYPE_CHECKING, List
 
-import torch
-
 if TYPE_CHECKING:
-    from .fused_operation import FusedOperation
+    from .l1_operation import L1Operation
     from .fuser_config import GlobalConfig
 
-from helpers.golden_generators import PackGolden
-from helpers.llk_params import L1Accumulation, PackerReluType
+from helpers.llk_params import L1Accumulation, PackerReluType, PerfRunType
 
+from .arch_common import pack_common
+from .base_packer import Packer
 from .block_data import BlockData
-from .fused_operand import Operand
-from .fused_packer import Packer
+from .indexing import KernelInvocation
+from .operand import Operand
 
 
 class PackNode:
@@ -27,6 +26,9 @@ class PackNode:
     independent relu or L1 accumulation configs.
     """
 
+    block_tiles_x = None
+    block_tiles_y = None
+
     def __init__(
         self,
         packer: Packer,
@@ -34,65 +36,66 @@ class PackNode:
         pack_relu: PackerReluType = PackerReluType.NoRelu,
         relu_threshold: float = 0.0,
         pack_l1_accumulation: L1Accumulation = L1Accumulation.No,
+        index_spec=None,
     ):
         self.packer = packer
+        self.pack_src_format = self.pack_dst_format = None
         self.output = output
+        self.index_spec = index_spec
         self.pack_relu = pack_relu
         self.relu_threshold = relu_threshold
         self.pack_l1_accumulation = pack_l1_accumulation
 
-    def _relu_config(self, config: "GlobalConfig") -> str:
-        pack_src_format = config.sentinel._pack_src
-
-        relu_config = PackGolden.generate_relu_config(
-            self.pack_relu, self.relu_threshold, pack_src_format
+    def pack_changed(self, previous) -> bool:
+        return (
+            self.pack_src_format,
+            self.pack_dst_format,
+            self.output.tile_shape,
+        ) != (
+            previous.pack_src_format,
+            previous.pack_dst_format,
+            previous.output.tile_shape,
         )
-        return f"_llk_pack_relu_config_(ReluConfig::from_packed({relu_config}));\n"
 
-    def _l1_accumulation_config(self) -> str:
-        l1_acc = self.pack_l1_accumulation.cpp_enum_value
-        return f"_llk_pack_reconfig_l1_acc_({l1_acc});\n"
+    def configure_pack(self, config, operation, previous=None):
+        if previous is None:
+            return pack_common.hw_configure_pack(config, operation, self)
+        return pack_common.configure_pack(config, self, previous)
 
-    def reconfig(
+    def init(
         self,
-        operation: "FusedOperation",
-        config: "GlobalConfig",
-    ) -> str:
-        return config.sentinel.configure_pack(config, operation, self)
-
-    def configure(
-        self,
-        operation: "FusedOperation",
+        operation: "L1Operation",
         config: "GlobalConfig",
         block: BlockData,
     ) -> str:
         code = self.packer.init(self, operation, config, block)
-        code += self._relu_config(config)
-        code += self._l1_accumulation_config()
+        code += pack_common.relu_config(config, operation, self)
+        code += pack_common.l1_accumulation_config(config, operation, self)
         return code
 
-    def pack_loop(
+    def pack_call(
         self,
-        operation: "FusedOperation",
+        operation: "L1Operation",
         config: "GlobalConfig",
         block: BlockData,
+        call: KernelInvocation,
     ) -> str:
-        return self.packer.loop.pack_loop(operation, config, self, block)
+        if config.perf_run_type in (
+            PerfRunType.UNPACK_ISOLATE,
+            PerfRunType.MATH_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
+        ):
+            return ""
+        block.tile_id_dest = call.dest
+        block.tile_id_out = call.out
+        return self.packer.pack(self, operation, config, block)
 
     def uninit(
         self,
-        operation: "FusedOperation",
+        operation: "L1Operation",
         config: "GlobalConfig",
     ) -> str:
         return self.packer.uninit(self, operation, config, None)
-
-    def golden(
-        self,
-        tensor: torch.Tensor,
-        operation: "FusedOperation",
-        config: "GlobalConfig",
-    ) -> torch.Tensor:
-        return self.packer.golden(tensor, self, operation, config)
 
     def get_headers(self) -> List[str]:
         return self.packer.get_headers()

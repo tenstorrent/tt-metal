@@ -23,7 +23,7 @@
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/sqrt.h"
 #include "api/compute/tile_move_copy.h"
-#include "tt-train/sources/ttml/metal/common/compute_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/sfpu_reduce_utils.hpp"
 
 constexpr auto cb_input = tt::CBIndex::c_0;
 constexpr auto cb_sq_acc = tt::CBIndex::c_1;
@@ -43,12 +43,6 @@ inline void drain_padding_tiles() {
     }
 }
 
-inline void sfpu_reduce_sum_fp32(uint32_t dst_idx) {
-    sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(dst_idx);
-    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(dst_idx);
-}
-
 void kernel_main() {
     uint32_t runtime_args_counter = 0;
     const uint32_t eps_u32 = get_arg_val<uint32_t>(runtime_args_counter++);
@@ -56,8 +50,8 @@ void kernel_main() {
     constexpr uint32_t accum_reg = 0;
     constexpr uint32_t work_reg = 1;
 
-    init_sfpu(cb_input, cb_output);
-    binary_op_init_common(cb_input, cb_input, cb_output);
+    compute_kernel_hw_startup(cb_input, cb_input, cb_output);
+    copy_init(cb_input);
 
     // =========================================================================
     // Phase 1: Square and accumulate all input tiles into one FP32 tile
@@ -68,7 +62,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < num_tiles_per_core; ++i) {
                 cb_wait_front(cb_input, 1);
                 const auto reg = (i == 0) ? accum_reg : work_reg;
-                copy_tile_init(cb_input);
+                copy_init(cb_input);
                 copy_tile(cb_input, 0, reg);
                 mul_binary_tile_init();
                 mul_binary_tile(reg, reg, reg);
@@ -89,21 +83,7 @@ void kernel_main() {
     // =========================================================================
     // Phase 2: sfpu_reduce → scalar. Pack to cb_sq_partial for reader to write to origin.
     // =========================================================================
-    {
-        cb_wait_front(cb_sq_acc, 1);
-
-        init_sfpu(cb_sq_acc, cb_sq_partial);
-
-        tile_regs_acquire();
-        copy_tile_init(cb_sq_acc);
-        copy_tile(cb_sq_acc, 0, 0);
-        cb_pop_front(cb_sq_acc, 1);
-
-        sfpu_reduce_sum_fp32(0);
-
-        tile_regs_commit();
-        pack_and_push(0, cb_sq_partial);
-    }
+    sum_tile_to_scalar_fp32(cb_sq_acc, cb_sq_partial);
 
     // =========================================================================
     // Phase 3 (origin only): sfpu_reduce the reduction tile (all partials summed
@@ -111,30 +91,15 @@ void kernel_main() {
     // =========================================================================
     {
 #ifdef IS_ORIGIN
-        {
-            // cb_recv has one tile with all partials at positions 0, 4, 8, ...
-            // sfpu_reduce sums all the partials
-            cb_wait_front(cb_recv, 1);
-
-            tile_regs_acquire();
-            copy_tile_init(cb_recv);
-            copy_tile(cb_recv, 0, 0);
-            cb_pop_front(cb_recv, 1);
-
-            sfpu_reduce_sum_fp32(0);
-
+        // cb_recv has one tile with every core's partial in its first words and zeros after them
+        sum_tile_to_scalar_fp32(cb_recv, cb_norm, [eps_u32]() {
             sqrt_tile_init();
             sqrt_tile(0);
-
             binop_with_scalar_tile_init();
             add_unary_tile(0, eps_u32);
-
-            recip_tile_init<false>();
-            recip_tile<false>(0);
-
-            tile_regs_commit();
-            pack_and_push(0, cb_norm);
-        }
+            recip_tile_init();
+            recip_tile(0);
+        });
 #endif
     }
 
@@ -146,9 +111,15 @@ void kernel_main() {
         const uint32_t norm_u32 = read_tile_value(cb_norm, 0, 0);
         cb_pop_front(cb_norm, 1);
 
-        init_sfpu(cb_input, cb_output);
+        // Mid-kernel phase switch (hw startup already done at kernel top): reconfig Pack for the new
+        // output, then re-point SrcA + copy_init for the final scaled copy of the input.
+        pack_reconfig_data_format(cb_output);
 
-        copy_tile_to_dst_init_short_with_dt(cb_output, cb_input);
+        // SrcA currently holds the FP32 reduce operand, so set it to the input format unconditionally: a
+        // format-conditional reconfig keyed on the output CB would skip when input and output share a format
+        // and leave SrcA reading the input as FP32.
+        reconfig_data_format_srca(cb_input);
+        copy_init(cb_input);
         binop_with_scalar_tile_init();
 
         for (uint32_t tile_idx = 0; tile_idx < num_tiles_per_core; tile_idx += block_size) {

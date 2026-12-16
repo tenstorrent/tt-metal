@@ -5,21 +5,22 @@
 #pragma once
 
 #include "gtest/gtest.h"
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <hostdevcommon/common_values.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "common/tt_backend_api_types.hpp"
 #include <llrt/tt_cluster.hpp>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include "impl/program/program_impl.hpp"
 #include "test_host_kernel_common.hpp"
+
+#include <unordered_map>
 
 namespace tt::tt_fabric::fabric_router_tests {
 
@@ -41,6 +42,12 @@ class ControlPlaneFixture : public ::testing::Test {
        }
 
        void TearDown() override {
+           // Reset the process-wide fabric config to DISABLED so the next test starts clean. set_fabric_config is
+           // one-shot per process (metal_env.cpp: non-DISABLED -> non-DISABLED is a TT_FATAL), and tearing down to
+           // DISABLED is always allowed. Without this, a test that set e.g. FABRIC_2D would make a subsequent test
+           // that sets a different config (TORUS_Y / MGD_DEFAULT / per-mesh heterogeneous) abort with
+           // "Tried to override previous value of fabric config".
+           tt::tt_metal::MetalContext::instance().set_fabric_config(tt::tt_fabric::FabricConfig::DISABLED);
            tt::tt_metal::MetalContext::instance().get_cluster().configure_ethernet_cores_for_fabric_routers(
                tt::tt_fabric::FabricConfig::DISABLED);
        }
@@ -62,6 +69,9 @@ public:
     inline static std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>> devices_;
     inline static bool slow_dispatch_;
 
+    std::unordered_map<tt::tt_metal::distributed::MeshDevice*, std::vector<tt::tt_metal::distributed::MeshWorkload>>
+        pending_async_workloads_;
+
     const std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshDevice>>& get_devices() const { return devices_; }
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& get_device(ChipId id) const {
         return devices_map_.at(id);
@@ -79,7 +89,8 @@ public:
         tt_fabric::FabricConfig fabric_config,
         std::optional<uint8_t> num_routing_planes = std::nullopt,
         tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED,
-        tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED) {
+        tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED,
+        size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE) {
         slow_dispatch_ = getenv("TT_METAL_SLOW_DISPATCH_MODE");
         if (slow_dispatch_) {
             log_info(tt::LogTest, "Running fabric api tests with slow dispatch");
@@ -102,6 +113,12 @@ public:
         // Set up all available devices
         arch_ = tt::get_arch_from_string(tt::test_utils::get_umd_arch_name());
         auto num_devices = tt::tt_metal::GetNumAvailableDevices();
+        // Fabric cannot be run if we have < 2 devices
+        if (num_devices < 2) {
+            log_info(tt::LogTest, "Skipping fabric tests as fabric requires > 2 devices, but only saw {} devices", num_devices);
+            GTEST_SKIP();
+        }
+
         std::vector<ChipId> ids;
         ids.reserve(num_devices);
         for (unsigned int id = 0; id < num_devices; id++) {
@@ -109,10 +126,9 @@ public:
         }
         tt::tt_fabric::SetFabricConfig(
             fabric_config, reliability_mode, num_routing_planes, fabric_tensix_config, fabric_udm_mode);
-        const auto& dispatch_core_config =
-            tt::tt_metal::MetalContext::instance().rtoptions().get_dispatch_core_config();
+        const auto& dispatch_core_config = tt::tt_metal::MetalContext::instance().resolve_dispatch_core_config();
         devices_map_ = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(
-            ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dispatch_core_config, {}, DEFAULT_WORKER_L1_SIZE);
+            ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dispatch_core_config, {}, worker_l1_size);
         for (auto& [id, device] : devices_map_) {
             devices_.push_back(device);
         }
@@ -133,33 +149,14 @@ public:
 
     // NOLINTNEXTLINE(readability-make-member-function-const)
     void RunProgramNonblocking(
-        const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& device, tt::tt_metal::Program& program) {
-        if (this->slow_dispatch_) {
-            tt::tt_metal::detail::LaunchProgram(device->get_devices()[0], program, false);
-        } else {
-            tt::tt_metal::distributed::MeshCommandQueue& cq = device->mesh_command_queue();
-            // Create a mesh workload from the program
-            auto& program_copy = program;
-            auto mesh_workload = tt::tt_metal::distributed::MeshWorkload();
-            mesh_workload.add_program(
-                tt::tt_metal::distributed::MeshCoordinateRange(
-                    tt::tt_metal::distributed::MeshCoordinate(0, 0), tt::tt_metal::distributed::MeshCoordinate(0, 0)),
-                std::move(program_copy));
-            tt::tt_metal::distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
-        }
+        const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& device, tt::tt_metal::Program&& program) {
+        pending_async_workloads_[device.get()].push_back(tt_metal::LaunchProgramAsync(*device, std::move(program)));
     }
 
     // NOLINTNEXTLINE(readability-make-member-function-const)
-    void WaitForSingleProgramDone(
-        const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& device, tt::tt_metal::Program& program) {
-        if (this->slow_dispatch_) {
-            // Wait for the program to finish
-            tt::tt_metal::detail::WaitProgramDone(device->get_devices()[0], program);
-        } else {
-            // Wait for all programs on cq to finish
-            tt::tt_metal::distributed::MeshCommandQueue& cq = device->mesh_command_queue();
-            tt::tt_metal::distributed::Finish(cq);
-        }
+    void WaitForSingleProgramDone(const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& device) {
+        tt::tt_metal::distributed::Finish(device->mesh_command_queue(0));
+        pending_async_workloads_.erase(device.get());
     }
 
     // Utility function reused across tests to get address params
@@ -204,8 +201,7 @@ private:
 
 protected:
     static void SetUpTestSuite() {
-        if (tt::tt_metal::MetalContext::instance().get_cluster().is_ubb_galaxy() ||
-            tt::tt_metal::MetalContext::instance().get_cluster().is_galaxy_cluster()) {
+        if (tt::tt_metal::MetalContext::instance().get_cluster().is_ubb_galaxy()) {
             should_skip_ = true;
             return;
         }
@@ -256,9 +252,8 @@ protected:
     static void SetUpTestSuite() {
         // Check specifically for Wormhole Galaxy
         arch_ = tt::get_arch_from_string(tt::test_utils::get_umd_arch_name());
-        bool is_wormhole_galaxy = (arch_ == tt::ARCH::WORMHOLE_B0) &&
-                                  (tt::tt_metal::MetalContext::instance().get_cluster().is_ubb_galaxy() ||
-                                   tt::tt_metal::MetalContext::instance().get_cluster().is_galaxy_cluster());
+        bool is_wormhole_galaxy =
+            (arch_ == tt::ARCH::WORMHOLE_B0) && tt::tt_metal::MetalContext::instance().get_cluster().is_ubb_galaxy();
 
         if (is_wormhole_galaxy) {
             should_skip_ = true;
@@ -287,10 +282,28 @@ protected:
 };
 
 class NightlyFabric2DUDMModeFixture : public Fabric2DUDMModeFixture {
+private:
+    inline static bool insufficient_devices_ = false;
+
 protected:
+    static void SetUpTestSuite() {
+        insufficient_devices_ = tt::tt_metal::GetNumAvailableDevices() < 8;
+        if (insufficient_devices_) {
+            return;
+        }
+        Fabric2DUDMModeFixture::SetUpTestSuite();
+    }
+
+    static void TearDownTestSuite() {
+        if (!insufficient_devices_) {
+            Fabric2DUDMModeFixture::TearDownTestSuite();
+        }
+    }
+
     void SetUp() override {
-        if (devices_.size() < 8) {
-            GTEST_SKIP() << "Test requires at least 8 devices (2x4 mesh), found " << devices_.size();
+        if (insufficient_devices_) {
+            GTEST_SKIP() << "Test requires at least 8 devices (2x4 mesh), found "
+                         << tt::tt_metal::GetNumAvailableDevices();
         }
         Fabric2DUDMModeFixture::SetUp();
     }
@@ -422,7 +435,7 @@ void UDMFabricUnicastCommon(
         std::tuple<RoutingDirection, uint32_t /*num_hops*/>,
         std::tuple<uint32_t /*src_node*/, uint32_t /*dest_node*/>>& routing_info,
     std::optional<RoutingDirection> override_initial_direction = std::nullopt,
-    std::optional<std::vector<std::pair<CoreCoord, CoreCoord>>> worker_coords_list = std::nullopt,
+    std::optional<std::vector<std::pair<tt::tt_metal::CoreCoord, tt::tt_metal::CoreCoord>>> worker_coords_list = std::nullopt,
     bool dual_risc = false);
 
 void UDMFabricUnicastAllToAllCommon(BaseFabricFixture* fixture, NocPacketType noc_packet_type, bool dual_risc = false);

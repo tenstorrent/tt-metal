@@ -5,8 +5,8 @@
 #include "ttnn/operations/experimental/transformer/nlp_create_qkv_heads_segformer/device/nlp_create_qkv_heads_segformer_device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 namespace ttnn::experimental::prim {
 void NlpCreateHeadsSegformerDeviceOperation::validate_on_program_cache_miss(
@@ -15,7 +15,7 @@ void NlpCreateHeadsSegformerDeviceOperation::validate_on_program_cache_miss(
     const auto& input_shape = input_tensor.padded_shape();
 
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to TM need to be on device!");
-    TT_FATAL(input_tensor.buffer() != nullptr, "Operands to TM need to be allocated in buffers on device!");
+    TT_FATAL(input_tensor.is_allocated(), "Operands to TM need to be allocated in buffers on device!");
     TT_FATAL(
         input_tensor.dtype() == tt::tt_metal::DataType::FLOAT32 ||
             input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
@@ -24,6 +24,7 @@ void NlpCreateHeadsSegformerDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         input_tensor.layout() == Layout::TILE, "Input tensor layout must be TILE but got {}", input_tensor.layout());
 
+    TT_FATAL(input_shape[1] == 1, "Input shape[1] must be 1 but got {}", input_shape[1]);
     TT_FATAL(
         input_shape[2] % tt::constants::TILE_HEIGHT == 0,
         "Input shape[2] ({}) must be divisible by TILE_HEIGHT ({})",
@@ -56,7 +57,7 @@ NlpCreateQkvHeadsSegformerResultSpec NlpCreateHeadsSegformerDeviceOperation::com
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     if (args.output_mem_config.is_sharded()) {
         TT_FATAL(false, "Sharded output memory config is not supported for nlp_create_qkv_heads_segformer");
-        TensorSpec spec(
+        tt::tt_metal::TensorSpec spec(
             ttnn::Shape({}),
             tt::tt_metal::TensorLayout(
                 tt::tt_metal::DataType::INVALID,
@@ -69,7 +70,7 @@ NlpCreateQkvHeadsSegformerResultSpec NlpCreateHeadsSegformerDeviceOperation::com
     const auto& input_shape = input_tensor.padded_shape();
     const auto head_dim = 32;                                      // head_dim is hard-coded = 32
     auto num_heads = input_shape[3] / tt::constants::TILE_HEIGHT;  // head_dim is hard-coded = 32
-    TensorSpec spec(
+    tt::tt_metal::TensorSpec spec(
         ttnn::Shape({input_shape[0], num_heads, input_shape[2], head_dim}),
         tt::tt_metal::TensorLayout(
             input_tensor.dtype(), tt::tt_metal::PageConfig(Layout::TILE), args.output_mem_config));

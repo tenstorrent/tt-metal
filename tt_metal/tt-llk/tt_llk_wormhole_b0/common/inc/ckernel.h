@@ -113,8 +113,8 @@ inline volatile void *memcpy_blocking(volatile void *dst, const volatile void *s
     // - memory clobber
     //     - prevents the COMPILER from reordering memory accesses across this boundary
 
-    volatile char *dstc       = reinterpret_cast<volatile char *>(dst);
-    const volatile char *srcc = reinterpret_cast<const volatile char *>(src);
+    volatile char *dstc       = static_cast<volatile char *>(dst);
+    const volatile char *srcc = static_cast<const volatile char *>(src);
 
     for (std::size_t i = 0; i < len; i++)
     {
@@ -141,14 +141,14 @@ inline volatile void *memcpy_blocking(volatile void *dst, const volatile void *s
 
 /**
  * @brief Issues a load transaction that will block the core until the transaction is completed.
- * @tparam T 32-bit type to load
+ * @tparam T 16-bit or 32-bit type to load
  * @param ptr address to read from
  * @return value read from the address
  */
 template <typename T, typename = std::enable_if_t<std::is_trivially_copyable_v<T>>>
 inline T load_blocking(volatile T *ptr)
 {
-    static_assert(sizeof(T) == sizeof(std::uint32_t), "load_blocking: operand must be 32-bit");
+    static_assert(sizeof(T) == sizeof(std::uint16_t) || sizeof(T) == sizeof(std::uint32_t), "load_blocking: operand must be 16-bit or 32-bit");
 
     // https://github.com/tenstorrent/tt-isa-documentation/tree/main/WormholeB0/TensixTile/BabyRISCV/MemoryOrdering.md
 
@@ -156,7 +156,7 @@ inline T load_blocking(volatile T *ptr)
     //
     // this code provides a blocking load by doing the following:
     // - issue a LOAD transaction to the address
-    //     - actual load that was requested
+    //     - actual load that was requested (lw for 32-bit, lhu for 16-bit)
     // - issue an instruction that requires the data from the LOAD transaction
     //     - block the pipeline until the LOAD transaction completes
     // - memory clobber
@@ -164,12 +164,24 @@ inline T load_blocking(volatile T *ptr)
 
     std::uint32_t raw;
 
-    asm volatile(
-        "lw %[raw], (%[ptr])\n\t"
-        "and %[raw], %[raw], %[raw]"
-        : [raw] "=r"(raw)
-        : [ptr] "r"(ptr)
-        : "memory");
+    if constexpr (sizeof(T) == sizeof(std::uint16_t))
+    {
+        asm volatile(
+            "lhu %[raw], (%[ptr])\n\t"
+            "and %[raw], %[raw], %[raw]"
+            : [raw] "=r"(raw)
+            : [ptr] "r"(ptr)
+            : "memory");
+    }
+    else
+    {
+        asm volatile(
+            "lw %[raw], (%[ptr])\n\t"
+            "and %[raw], %[raw], %[raw]"
+            : [raw] "=r"(raw)
+            : [ptr] "r"(ptr)
+            : "memory");
+    }
 
     T val;
     std::memcpy(&val, &raw, sizeof(T)); // trickery to return T loaded into register
@@ -231,7 +243,7 @@ inline void sync_regfile_write(const std::uint32_t index);
 
 // Field value overflow check
 template <typename T>
-static constexpr bool is_valid(const T val, const std::uint8_t wid)
+constexpr bool is_valid(const T val, const std::uint8_t wid)
 {
     const T mask = (1 << wid) - 1;
     return (val & mask) == val;
@@ -239,7 +251,7 @@ static constexpr bool is_valid(const T val, const std::uint8_t wid)
 
 inline void mmio_register_write(register_space_e space, std::uint32_t addr, std::uint32_t data)
 {
-    const std::uint32_t regaddr = (space << 6) | (addr & 0x3F);
+    const std::uint32_t regaddr = (to_underlying(space) << 6) | (addr & 0x3F);
     reg_base[regaddr]           = data;
 }
 
@@ -543,20 +555,20 @@ inline void cfg_reg_rmw_tensix(std::uint32_t val)
     }
 }
 
-inline void mailbox_write(const std::uint8_t thread, const std::uint32_t data)
+inline void mailbox_write(const ThreadId thread, const std::uint32_t data)
 {
-    mailbox_base[thread][0] = data;
+    mailbox_base[to_underlying(thread)][0] = data;
 }
 
-// Blocking read
-inline std::uint32_t mailbox_read(const std::uint8_t thread)
+// Blocking read: returns only once the message has arrived, even when the caller never uses the value.
+[[nodiscard]] inline std::uint32_t mailbox_read(const ThreadId thread)
 {
-    return mailbox_base[thread][0];
+    return load_blocking(&mailbox_base[to_underlying(thread)][0]);
 }
 
-inline bool mailbox_not_empty(const std::uint8_t thread)
+inline bool mailbox_not_empty(const ThreadId thread)
 {
-    return mailbox_base[thread][1] > 0;
+    return mailbox_base[to_underlying(thread)][1] > 0;
 }
 
 template <class T>
@@ -630,7 +642,7 @@ inline void init_prng_seed(const std::uint32_t seed)
 
 inline constexpr bool is_valid_instruction_mode(InstrModLoadStore mode)
 {
-    return mode == InstrModLoadStore::INT32_2S_COMP || mode == InstrModLoadStore::INT32 || mode == InstrModLoadStore::LO16;
+    return mode == InstrModLoadStore::INT32_2S_COMP || mode == InstrModLoadStore::INT32 || mode == InstrModLoadStore::UINT16;
 }
 
 constexpr std::uint32_t DstTileSizeLog2[3] = {
@@ -664,6 +676,21 @@ constexpr std::uint32_t get_dest_max_tiles()
 }
 
 /**
+ * @brief Runtime variant of get_dest_max_tiles for assert sites. Reads dest
+ *        accumulation mode from llk_assert_fp32_dest_acc_en rather than a
+ *        template parameter. Only ever evaluated inside LLK_ASSERT (compiled
+ *        out in production via sizeof).
+ */
+template <DstSync SYNC_MODE, DstTileShape TILE_SHAPE>
+inline std::uint32_t get_dest_max_tiles_rt()
+{
+    const bool accum_mode                  = llk_assert_fp32_dest_acc_en;
+    const std::uint32_t dest_register_size = SYNC_MODE == DstSync::SyncHalf ? (accum_mode ? DEST_REGISTER_HALF_SIZE >> 1 : DEST_REGISTER_HALF_SIZE)
+                                                                            : (accum_mode ? DEST_REGISTER_FULL_SIZE >> 1 : DEST_REGISTER_FULL_SIZE);
+    return dest_register_size >> DstTileSizeLog2[static_cast<int>(TILE_SHAPE)];
+}
+
+/**
  * @brief Returns the maximum number of tiles that fit in the packer's dest region
  *        based on the currently configured W-stride (read from the hardware config register).
  *
@@ -672,11 +699,11 @@ constexpr std::uint32_t get_dest_max_tiles()
  * even when kernels reconfigure the stride for non-standard tile dimensions (e.g. 8x32).
  *
  * Byte capacity of the dest sync region (DEST_REGISTER_{HALF,FULL}_SIZE_BYTES) is constant
- * regardless of ACCUM_MODE because FP32 halves the row count but doubles the datum size,
+ * regardless of dest accumulation mode because FP32 halves the row count but doubles the datum size,
  * which cancels out against the doubled x_stride already baked into the configured W-stride.
  * W-stride from the packer config is in the same byte-oriented addressing units.
  */
-template <DstSync SYNC_MODE, bool ACCUM_MODE>
+template <DstSync SYNC_MODE>
 __attribute__((noinline)) std::uint32_t get_pack_dest_max_tiles()
 {
     constexpr std::uint32_t dest_sync_region_size_bytes = SYNC_MODE == DstSync::SyncHalf ? DEST_REGISTER_HALF_SIZE_BYTES : DEST_REGISTER_FULL_SIZE_BYTES;

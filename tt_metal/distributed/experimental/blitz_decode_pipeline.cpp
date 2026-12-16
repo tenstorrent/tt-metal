@@ -2,29 +2,26 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "tt-metalium/experimental/internal/blitz_decode_pipeline.hpp"
+#include "internal/blitz_decode_pipeline.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <optional>
 #include <set>
-#include <string>
 #include <utility>
 #include <unordered_set>
 #include <vector>
 
 #include <fmt/format.h>
 
-#include <tt-metalium/distributed_context.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper_utils.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
+#include "tt_metal/fabric/topology_mapper_utils.hpp"
 
 #include "tt_metal/impl/context/metal_context.hpp"
 
@@ -304,6 +301,7 @@ ResolvedBlitzDecodePipelineAllocation build_pipeline_allocation_from_topology(bo
     // Collect ALL unclaimed nodes; the directly-connected pair may not be the first ones found.
     auto mesh_0_coord_range = mesh_graph.get_coord_range(mesh_ids[0]);
     std::vector<tt::tt_fabric::FabricNodeId> unclaimed_mesh_0_nodes;
+    unclaimed_mesh_0_nodes.reserve(mesh_0_coord_range.shape().mesh_size());
     for (const auto& coord : mesh_0_coord_range) {
         auto chip_id = mesh_graph.coordinate_to_chip(mesh_ids[0], coord);
         tt::tt_fabric::FabricNodeId fn(mesh_ids[0], chip_id);

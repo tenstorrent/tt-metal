@@ -9,33 +9,8 @@
 
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "api/scratchpad_binding_token.h"
 #include "experimental/kernel_args.h"
-
-// Opaque handle for a Program-scope scratchpad binding (declared in kernel_bindings_generated.h).
-// The user will never directly interact with this type.
-//
-// The user's host code declares an accessor_name when binding a scratchpad to a kernel.
-// The user then uses that accessor_name to construct a Scratchpad in the kernel code.
-//
-// Usage example:
-//   // (Host code declares "my_scratchpad_name" as the scratchpad accessor name for this kernel.)
-//   // In the kernel code:
-//   Scratchpad<int32_t> my_pad(scratch::my_scratchpad_name);
-//
-// Here my_scratchpad_name is a constexpr ScratchpadAccessor, auto-included in
-// kernel_bindings_generated.h.
-class ScratchpadAccessor {
-public:
-    explicit constexpr ScratchpadAccessor(uint32_t crta_offset, uint32_t size_in_bytes) noexcept :
-        crta_offset_(crta_offset), size_in_bytes_(size_in_bytes) {}
-
-private:
-    template <typename T>
-    friend class Scratchpad;
-
-    uint32_t crta_offset_;    // word index of the base-address slot in the CRTA buffer
-    uint32_t size_in_bytes_;  // static per-node size
-};
 
 /**
  * @brief Kernel-side typed span over a Program-scope scratchpad.
@@ -43,7 +18,7 @@ private:
  * A Scratchpad is the device-side counterpart to the host ScratchpadSpec: it provides indexed
  * access to the scratchpad region reserved in per-node SRAM ("L1") for the duration of a Program.
  *
- * Construct one from the accessor your host code declared on the kernel's scratchpad binding:
+ * Construct one from the binding token your host code declared on the kernel's scratchpad binding:
  * @code
  *   // Host code declares the accessor name "my_scratchpad_name" for this kernel.
  *   // In the kernel:
@@ -56,6 +31,7 @@ private:
  * 1. Reading uninitialized data.
  * 2. Data races across threads in multi-threaded kernels.
  * 3. Data races across pipeline stages (Unpack/Math/Pack) in compute kernels.
+ * 4. Data races across kernels when ScratchpadSpec::advanced_options.allow_instance_multi_binding is enabled.
  *
  * Indexed access via operator[] is bounds-checked with ASSERT (see api/debug/assert.h for when it's activated).
  *
@@ -75,16 +51,12 @@ public:
     using reference = T&;
     using const_reference = const T&;
 
-    // Resolve a scratchpad from its accessor token: read the per-node base SRAM (L1) address from the CRTA
-    // slot at the accessor token's CRTA word offset; size is the static spec value.
-    [[nodiscard]] explicit Scratchpad(const ScratchpadAccessor& accessor) noexcept :
-        Scratchpad(pointer{get_common_arg_val<uint32_t>(accessor.crta_offset_)}, accessor.size_in_bytes_) {}
-
-    [[nodiscard]] Scratchpad(pointer base_addr, size_type size_in_bytes) noexcept :
-        start_addr_(base_addr), sentinel_addr_(pointer{base_addr.get_address() + uintptr_t{size_in_bytes}}) {
-        ASSERT(base_addr.get_address() % alignof(T) == 0);
-        ASSERT(size_in_bytes % sizeof(T) == 0);
-    }
+    // Metal 2.0 ctor: Create a Scratchpad from its binding token:
+    [[nodiscard]] explicit Scratchpad(const ScratchpadBindingToken& token) noexcept :
+        Scratchpad(
+            pointer{get_common_arg_val<uint32_t>(token.crta_offset_)},
+            token.size_in_bytes_,
+            static_cast<DataFormat>(token.llk_metadata_.format)) {}
 
     /** @brief Get the element at the given index
      *
@@ -115,19 +87,29 @@ public:
      * @return size of the scratchpad in bytes.
      */
     [[nodiscard]] size_type size_in_bytes() const noexcept {
-        // get_address() returns uintptr_t (64-bit on Gen2); narrow explicitly (always safe).
-        return static_cast<size_type>(sentinel_addr_.get_address() - start_addr_.get_address());
+        // Addresses are uintptr_t (64-bit on Gen2); narrow explicitly (always safe).
+        return static_cast<size_type>(
+            local_mem::detail::AddressAccess::address(sentinel_addr_) -
+            local_mem::detail::AddressAccess::address(start_addr_));
     }
 
-    /** @brief L1 base address of the scratchpad, as a raw uint32_t byte address.
+    /** @brief Get the LLK data format configured for this scratchpad.
      *
-     * This is the form most kernel-side APIs consume (NOC transfers, CB/LLK configuration, ...).
-     *
-     * @return the base address of the scratchpad (as uint32_t)
+     * Returns DataFormat::Invalid when the host ScratchpadSpec did not provide data format metadata.
      */
-    [[nodiscard]] uint32_t get_base_address() const noexcept {
-        return static_cast<uint32_t>(start_addr_.get_address());
+    [[nodiscard]] constexpr DataFormat get_dataformat() const noexcept { return data_format_; }
+
+#if defined(COMPILE_FOR_TRISC)
+    // Returns the LLKOperand pointing to the base address of the scratchpad
+    // Functionalities meant to be used with LLKOperand for LLK 2.0
+    //
+    // Parameters:
+    // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<scratchpad::token>)
+    template <typename Operand>
+    [[nodiscard]] Operand operand() const noexcept {
+        return Operand{(static_cast<uint32_t>(local_mem::detail::AddressAccess::address(start_addr_)) >> 4) - 1};
     }
+#endif
 
     // begin/end pair to enable range-based-for over the entire scratchpad region.
     // NOTE: This does not support standard-library algorithms that require a conforming iterator:
@@ -137,21 +119,43 @@ public:
     [[nodiscard]] iterator end() const noexcept { return sentinel_addr_; }
 
     /** @brief The underlying typed L1 view, for callers wanting the full CoreLocalMem<T> surface
-     * (pointer arithmetic, scoped_lock, comparisons, ...).
+     * (pointer arithmetic, comparisons, ...).
      *
-     * For element access, prefer operator[] (bounds-checked); reach for this only when you need the
-     * raw underlying handle (e.g. local_mem().get_unsafe_ptr()).
+     * For element access, prefer operator[] (bounds-checked) within a scoped_lock() scope. Reach
+     * for this only when you need the underlying handle (e.g. pointer arithmetic, or a helper's CoreLocalMem
+     * overload).
      */
     // Returned by value: CoreLocalMem<T> is trivially copyable and pointer-sized (matches begin()/end()).
     [[nodiscard]] pointer local_mem() const noexcept { return start_addr_; }
 
+    /** @brief Lock num_elements elements starting at element `offset`.
+     *
+     * @param offset       Index of the first element to lock.
+     * @param num_elements Number of T elements to lock.
+     */
+    [[nodiscard]] auto scoped_lock(uint32_t offset, uint32_t num_elements) const {
+        ASSERT(start_addr_ + offset + num_elements <= sentinel_addr_);
+        return (start_addr_ + offset).scoped_lock(num_elements);
+    }
+
 private:
+    // Create a Scratchpad from an SRAM (L1) base address and size in bytes.
+    // This ctor is private because a Scratchpad represents an allocated SRAM (L1) region.
+    // A user may NOT construct a Scratchpad from an arbitrary address/size. (Use CoreLocalMem for that use case.)
+    [[nodiscard]] Scratchpad(pointer base_addr, size_type size_in_bytes, DataFormat data_format) noexcept :
+        start_addr_(base_addr),
+        sentinel_addr_(pointer{local_mem::detail::AddressAccess::address(base_addr) + uintptr_t{size_in_bytes}}),
+        data_format_(data_format) {
+        ASSERT(local_mem::detail::AddressAccess::address(base_addr) % alignof(T) == 0);
+        ASSERT(size_in_bytes % sizeof(T) == 0);
+    }
+
     // constexpr note:
     // The following members could be `constexpr` if `CoreLocalMem<T>` supported constexpr
-    // construction/copy and a constexpr `get_address()`:
-    //   - Scratchpad(pointer, size_type)
+    // construction/copy and constexpr address access:
+    //   - Scratchpad(pointer, size_type, DataFormat)
     //   - size(), size_in_bytes()
-    //   - get_base_address(), local_mem()
+    //   - local_mem()
     //   - begin(), end()
     // They are currently runtime-only because `CoreLocalMem<T>` does not provide constexpr support
     // for those operations.
@@ -163,4 +167,9 @@ private:
     // Note:
     // sentinel_addr_ could be omitted in class layout if we inject the size information as a template parameter.
     pointer start_addr_, sentinel_addr_;
+    DataFormat data_format_;
 };
+
+// A scratchpad is a node-local SRAM (L1) allocation, so it can be either endpoint of a NoC transaction (DM kernels
+// only): see internal/local_mem/noc_traits.h.
+#include "internal/local_mem/noc_traits.h"

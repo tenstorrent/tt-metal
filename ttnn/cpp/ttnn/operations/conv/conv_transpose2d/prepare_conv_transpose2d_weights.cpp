@@ -20,6 +20,8 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 using namespace ttnn::operations::sliding_window;
 
@@ -128,20 +130,20 @@ ttnn::Tensor _transform_weights_for_conv_transpose2d(const Tensor& conv_weight_t
         return tt::tt_metal::HostBuffer(std::move(owned_buffer));
     };
 
-    const TensorSpec output_spec(
+    const tt::tt_metal::TensorSpec output_spec(
         output_shape,
         tt::tt_metal::TensorLayout(
             conv_weight_tensor.dtype(), tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
 
     auto transformed_buffer = conv_weight_tensor.host_storage().buffer().transform(
         compute, tt::tt_metal::DistributedHostBuffer::ProcessShardExecutionPolicy::PARALLEL);
-    return Tensor(tt::tt_metal::HostTensor::from_buffer(
+    return Tensor(tt::tt_metal::host_tensor_from_buffer_with_topology(
         std::move(transformed_buffer), output_spec, conv_weight_tensor.tensor_topology()));
 }
 
 Tensor transform_weights_for_conv_transpose2d(const Tensor& conv_weight_tensor, bool mirror_kernel) {
     Tensor to_mirror_tensor;
-    if (tt::tt_metal::is_device_tensor(conv_weight_tensor)) {
+    if (ttnn::is_device_tensor(conv_weight_tensor)) {
         log_warning(
             tt::LogOp,
             "Prepare Weights for ConvTranspose2D needs weights on host, but they are already on device. The op will "
@@ -184,6 +186,7 @@ ttnn::Tensor prepare_conv_transpose2d_weights(
     const std::optional<const DeviceComputeKernelConfig>& compute_config_,
     const std::optional<const Conv2dSliceConfig>& dram_slice_config_,
     bool mirror_kernel) {
+    validate_conv_params(in_channels, out_channels, batch_size, kernel_size, stride, groups);
     auto padding_n4 = sliding_window::get_pair_n4_padding(padding);
     DataType conv_output_dtype = output_dtype.value_or(input_dtype);
     Conv2dConfig conv_config = conv_config_.value_or(Conv2dConfig());
@@ -272,8 +275,8 @@ ttnn::Tensor prepare_conv_transpose2d_weights(
     }
 
     // Determine execution path based on configuration and input properties
-    ConvT2dExecutionPath path = determine_conv_transpose2d_execution_path(
-        tt::tt_metal::StorageType::DEVICE, input_memory_config, actual_slice_config);
+    ConvT2dExecutionPath path =
+        determine_conv_transpose2d_execution_path(ttnn::StorageType::DEVICE, input_memory_config, actual_slice_config);
 
     Tensor mirrored_weight_tensor = transform_weights_for_conv_transpose2d(weight_for_transform, mirror_kernel);
     if (path == ConvT2dExecutionPath::L1) {
@@ -432,6 +435,7 @@ ttnn::Tensor prepare_conv_transpose2d_bias(
     const std::optional<const Conv2dConfig>& conv_config_,
     const std::optional<const DeviceComputeKernelConfig>& compute_config_,
     const std::optional<const Conv2dSliceConfig>& dram_slice_config_) {
+    validate_conv_params(in_channels, out_channels, batch_size, kernel_size, stride, groups);
     // For transposed conv2d, the conv2d micro-op always uses stride=1x1 and operates on
     // full_input dimensions. Calculate these dimensions for bias preparation.
     // Note: bias preparation doesn't receive output_padding, so we assume output_padding = 0

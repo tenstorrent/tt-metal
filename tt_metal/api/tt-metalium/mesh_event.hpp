@@ -1,38 +1,15 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-#include <cstdint>
-#include <ostream>
+// DEPRECATED-FORWARDING-HEADER: <tt-metalium/mesh_event.hpp> moved to <tt-metalium/execution/mesh_event.hpp>.
+// This forwarding header will be removed after 2027-03-05.
+#ifndef TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS
+// NOLINTNEXTLINE(clang-diagnostic-#warnings,clang-diagnostic-#pragma-messages)
+#warning \
+    "<tt-metalium/mesh_event.hpp> is deprecated and will be removed after 2027-03-05; include <tt-metalium/execution/mesh_event.hpp> instead (define TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS to silence this message)"
+#endif
 
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-
-namespace tt::tt_metal::distributed {
-class MeshDevice;
-}  // namespace tt::tt_metal::distributed
-
-namespace tt::tt_metal::distributed {
-
-class MeshEvent {
-public:
-    MeshEvent(uint32_t id, MeshDevice* device, uint32_t mesh_cq_id, const MeshCoordinateRange& device_range);
-
-    // Returns references to the event data.
-    uint32_t id() const;
-    MeshDevice* device() const;
-    uint32_t mesh_cq_id() const;
-    const MeshCoordinateRange& device_range() const;
-
-    friend std::ostream& operator<<(std::ostream& os, const MeshEvent& event);
-
-private:
-    uint32_t id_ = 0;
-    MeshDevice* device_ = nullptr;
-    uint32_t mesh_cq_id_ = 0;
-    MeshCoordinateRange device_range_;
-};
-
-}  // namespace tt::tt_metal::distributed
+#include <tt-metalium/execution/mesh_event.hpp>  // IWYU pragma: export

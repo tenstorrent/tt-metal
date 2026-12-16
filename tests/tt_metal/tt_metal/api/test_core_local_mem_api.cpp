@@ -3,32 +3,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <fmt/base.h>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <vector>
 #include <random>
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "command_queue_fixture.hpp"
 #include "context/metal_context.hpp"
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "gtest/gtest.h"
-#include "mesh_device.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 
 namespace {
 
 void RunTest(tt::tt_metal::distributed::MeshDevice* mesh_device) {
-    const CoreCoord core = {0, 0};
-    tt::tt_metal::Program program = tt::tt_metal::CreateProgram();
+    const tt::tt_metal::CoreCoord core = {0, 0};
+    tt::tt_metal::Program program = tt::tt_metal::CreateProgram(*mesh_device);
     tt::tt_metal::distributed::MeshWorkload workload;
 
     auto zero_coord = tt::tt_metal::distributed::MeshCoordinate(0, 0);
@@ -49,7 +49,7 @@ void RunTest(tt::tt_metal::distributed::MeshDevice* mesh_device) {
     uint32_t num_iterations = 1000;
 
     // Try using the memory API with the NoC API to send random data to the neighbor core
-    CoreCoord neighbor_core{core.x + 1, core.y};
+    tt::tt_metal::CoreCoord neighbor_core{core.x + 1, core.y};
     auto neighbor_virtual_core = mesh_device->worker_core_from_logical_core(neighbor_core);
 
     std::random_device rd;
@@ -77,18 +77,18 @@ void RunTest(tt::tt_metal::distributed::MeshDevice* mesh_device) {
             .compile_args = compile_args});
     workload.add_program(device_range, std::move(program));
 
-    tt::tt_metal::distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, true);
+    tt::tt_metal::distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, true);
 
     uint64_t cycles_elapsed = 0;
-    auto* device = mesh_device->get_devices()[0];
-    auto virtual_core = device->worker_core_from_logical_core(core);
-    mc.get_cluster().read_core(&cycles_elapsed, sizeof(uint64_t), tt_cxy_pair(device->id(), virtual_core), cycles_addr);
+    auto virtual_core = mesh_device->worker_core_from_logical_core(core);
+    const auto device_id = mesh_device->get_device_ids()[0];
+    mc.get_cluster().read_core(&cycles_elapsed, sizeof(uint64_t), tt_cxy_pair(device_id, virtual_core), cycles_addr);
 
     uint64_t cycles_elapsed_legacy_api = 0;
     mc.get_cluster().read_core(
         &cycles_elapsed_legacy_api,
         sizeof(uint64_t),
-        tt_cxy_pair(device->id(), virtual_core),
+        tt_cxy_pair(device_id, virtual_core),
         cycles_addr + sizeof(uint64_t));
 
     uint64_t total_bytes = (uint64_t)num_bytes * num_iterations;
@@ -114,11 +114,11 @@ void RunTest(tt::tt_metal::distributed::MeshDevice* mesh_device) {
     std::vector<uint32_t> data(num_bytes / sizeof(uint32_t), 0);
     std::vector<uint32_t> expected_data(num_bytes / sizeof(uint32_t));
     std::iota(expected_data.begin(), expected_data.end(), pattern);
-    mc.get_cluster().read_core(data.data(), num_bytes, tt_cxy_pair(device->id(), virtual_core), src_addr);
+    mc.get_cluster().read_core(data.data(), num_bytes, tt_cxy_pair(device_id, virtual_core), src_addr);
     ASSERT_EQ(data, expected_data);
 
     // Verify neighbor core received the data
-    mc.get_cluster().read_core(data.data(), num_bytes, tt_cxy_pair(device->id(), neighbor_virtual_core), src_addr);
+    mc.get_cluster().read_core(data.data(), num_bytes, tt_cxy_pair(device_id, neighbor_virtual_core), src_addr);
     ASSERT_EQ(data, expected_data);
 }
 

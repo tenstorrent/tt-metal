@@ -9,8 +9,14 @@
 namespace ttnn::experimental {
 
 Tensor outbound_socket_service_sync(
-    const tt::tt_metal::D2DStreamServiceSender& service, const Tensor& input, const std::optional<Tensor>& metadata) {
+    const ttnn::D2DStreamServiceSender& service, const Tensor& input, const std::optional<Tensor>& metadata) {
     return ttnn::prim::outbound_socket_service_sync(service, input, metadata);
+}
+std::vector<Tensor> outbound_socket_service_sync(
+    const ttnn::D2DStreamServiceSender& service,
+    const std::vector<Tensor>& inputs,
+    const std::optional<Tensor>& metadata) {
+    return ttnn::prim::outbound_socket_service_sync(service, inputs, metadata);
 }
 Tensor outbound_socket_service_sync(
     const tt::tt_metal::D2HStreamService& service,

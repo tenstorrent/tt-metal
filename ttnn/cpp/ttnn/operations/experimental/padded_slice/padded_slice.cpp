@@ -24,7 +24,7 @@ ttnn::Tensor padded_slice(
     ttsl::Span<const T> step,
     const MemoryConfig& memory_config,
     const std::optional<Tensor>& optional_output_tensor,
-    const std::optional<float>& /*pad_value*/) {
+    const std::optional<float>& pad_value) {
     // Ensure start and end vectors have matching sizes and correct tensor rank
 
     const auto& input_shape = input_tensor.logical_shape();
@@ -73,9 +73,9 @@ ttnn::Tensor padded_slice(
     }
 
     // Create modified vectors with wrapped indices and adjust them to match the tensor's rank
-    ttnn::SmallVector<uint32_t> modified_begins(input_rank, 0);
-    ttnn::SmallVector<uint32_t> modified_ends(input_rank, 0);
-    ttnn::SmallVector<uint32_t> modified_step(input_rank, 1);
+    ttsl::SmallVector<uint32_t> modified_begins(input_rank, 0);
+    ttsl::SmallVector<uint32_t> modified_ends(input_rank, 0);
+    ttsl::SmallVector<uint32_t> modified_step(input_rank, 1);
 
     // Wrap indices and adjust begins, ends, and step
     for (size_t i = 0; i < begins.size(); ++i) {
@@ -90,13 +90,13 @@ ttnn::Tensor padded_slice(
         }
     }
 
-    auto output_dim_i = [&modified_begins, &modified_step](size_t i, const ttnn::SmallVector<uint32_t>& modified_ends) {
+    auto output_dim_i = [&modified_begins, &modified_step](size_t i, const ttsl::SmallVector<uint32_t>& modified_ends) {
         return (modified_ends[i] - modified_begins[i] + modified_step[i] - 1) / modified_step[i];
     };
 
-    ttnn::SmallVector<uint32_t> padded_ends = modified_ends;
+    ttsl::SmallVector<uint32_t> padded_ends = modified_ends;
 
-    ttnn::SmallVector<uint32_t> actual_shape_vec, final_padded_shape_vec;
+    ttsl::SmallVector<uint32_t> actual_shape_vec, final_padded_shape_vec;
     actual_shape_vec.reserve(input_rank);
     final_padded_shape_vec.reserve(input_rank);
     bool empty = false;
@@ -132,7 +132,8 @@ ttnn::Tensor padded_slice(
         ttnn::Shape(padded_ends),
         ttnn::Shape(modified_step),
         memory_config,
-        optional_output_tensor);
+        optional_output_tensor,
+        pad_value);
 
     // If padded_slice should return a sharded tensor, then the op must created the sharded tensor in the requested
     // memory config

@@ -4,8 +4,7 @@
 
 // Metal 2.0 fork of writer_unary_interleaved_start_id.cpp (reduction op copy). Identical dataflow; the
 // output CB index → dfb:: binding, the destination TensorAccessor → tensor:: binding (dst_addr runtime
-// arg gone), count/start → named RTAs. OUT_SHARDED / BACKWARDS defines preserved. The legacy copy is
-// retained for not-yet-ported reduce factories.
+// arg gone), count/start → named RTAs. OUT_SHARDED / BACKWARDS defines preserved.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -18,11 +17,12 @@ void kernel_main() {
     const uint32_t num_pages = get_arg(args::num_pages);
     const uint32_t start_id = get_arg(args::start_id);
 
-    // Get page size from CB interface (works for both TILE and ROW_MAJOR layouts)
-    const uint32_t page_bytes = get_local_cb_interface(dfb::out).fifo_page_size;
-
     Noc noc;
     DataflowBuffer cb(dfb::out);
+
+    // QSR: read entry size from the DFB object; the legacy get_local_cb_interface().fifo_page_size is stale for
+    // Metal-2.0 DFBs.
+    const uint32_t page_bytes = cb.get_entry_size();
 
 #ifdef OUT_SHARDED
     cb.wait_front(num_pages);

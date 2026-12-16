@@ -14,13 +14,13 @@
 #include "ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
 #include "ttnn/operations/ccl/common/host/command_backend_runtime_args_overrider.hpp"
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include <algorithm>
 #include <sstream>
@@ -49,14 +49,14 @@ CoreRangeSet cores_to_corerangeset(const std::vector<CoreCoord>& cores) {
 std::tuple<CoreRangeSet, std::vector<CoreCoord>> choose_worker_cores_fuse(
     size_t num_links,
     size_t num_workers_per_link,
-    IDevice* device,
+    const MeshDevice& device,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
     const std::optional<CoreRangeSet>& reserved_core_range = std::nullopt) {
     CoreRangeSet sender_worker_core_range;
     const size_t num_workers_preferred = num_workers_per_link * num_links;
-    auto available_cores = device->worker_cores(
+    auto available_cores = device.worker_cores(
         tt::tt_metal::HalProgrammableCoreType::TENSIX,
-        sub_device_id.has_value() ? *sub_device_id : device->get_sub_device_ids().at(0));
+        sub_device_id.has_value() ? *sub_device_id : device.get_sub_device_ids().at(0));
     if (reserved_core_range.has_value()) {
         available_cores = available_cores.subtract(*reserved_core_range);
     }
@@ -120,10 +120,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
     auto* mesh_device = input_tensor.device();
     const auto& mesh_view = mesh_device->get_view();
 
-    auto* const target_device = mesh_device->get_device(mesh_coord);
-    std::vector<IDevice*> devices = (operation_attributes.cluster_axis == 0)
-                                        ? mesh_view.get_devices_on_column(mesh_coord[1])
-                                        : mesh_view.get_devices_on_row(mesh_coord[0]);
+    const uint32_t coord_index = mesh_coord[operation_attributes.cluster_axis];
     const auto fabric_node_ids = (operation_attributes.cluster_axis == 0)
                                      ? mesh_view.get_fabric_node_ids_on_column(mesh_coord[1])
                                      : mesh_view.get_fabric_node_ids_on_row(mesh_coord[0]);
@@ -132,7 +129,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
     std::optional<tt::tt_fabric::FabricNodeId> backward_fabric_node_id = std::nullopt;
     uint32_t device_index = 0;
     for (uint32_t i = 0; i < operation_attributes.ring_size; ++i) {
-        if (devices.at(i) == target_device) {
+        if (i == coord_index) {
             device_index = i;
             if (i != 0) {
                 backward_fabric_node_id = fabric_node_ids.at(i - 1);
@@ -210,7 +207,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
     tt::DataFormat cb_batch_offset_data_format =
         tt::tt_metal::datatype_to_dataformat_converter(batch_offset_tensor.dtype());
     uint32_t single_batch_offset_tile_size = tt::tile_size(cb_batch_offset_data_format);
-    batch_offset_index_stick_size = batch_offset_tensor.buffer()->aligned_page_size();
+    batch_offset_index_stick_size = batch_offset_tensor.mesh_buffer().aligned_page_size();
 
     desc.cbs.push_back(CBDescriptor{
         .total_size = single_batch_offset_tile_size,
@@ -222,9 +219,9 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
         }}},
     });
 
-    uint32_t q_base_addr = q_output_tensor.buffer()->address();
-    uint32_t k_base_addr = k_output_tensor.buffer()->address();
-    uint32_t v_base_addr = v_output_tensor.buffer()->address();
+    uint32_t q_base_addr = q_output_tensor.mesh_buffer().address();
+    uint32_t k_base_addr = k_output_tensor.mesh_buffer().address();
+    uint32_t v_base_addr = v_output_tensor.mesh_buffer().address();
 
     // cores for q
     const uint32_t q_num_cores = q_cores.num_cores();  // number of cores of the output
@@ -281,11 +278,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
     [[maybe_unused]] bool is_first_chip = device_index == 0;
     [[maybe_unused]] bool is_last_chip = device_index == operation_attributes.ring_size - 1;
     log_trace(
-        tt::LogOp,
-        "DEBUG: device: {}, is_first_chip: {}, is_last_chip: {}",
-        target_device->id(),
-        is_first_chip,
-        is_last_chip);
+        tt::LogOp, "DEBUG: device: {}, is_first_chip: {}, is_last_chip: {}", mesh_coord, is_first_chip, is_last_chip);
 
     // Get OP Config, topology config
     std::vector<Tensor> input_tensors_ccl = {input_tensor};
@@ -309,13 +302,13 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
     }
 
     // Tensor Info
-    const auto input_tensor_num_pages = input_tensor.buffer()->num_pages();
+    const auto input_tensor_num_pages = input_tensor.mesh_buffer().num_pages();
     const auto input_tensor_cores = input_tensor.memory_config().shard_spec()->grid;
     const auto input_tensor_shard_shape = input_tensor.memory_config().shard_spec()->shape;
     const auto input_tensor_shard_num_pages =
         input_tensor_shard_shape[0] * input_tensor_shard_shape[1] / tt::constants::TILE_HW;
     const auto num_input_cores = input_tensor_cores.num_cores();
-    const auto output_tensor_num_pages = output_tensor.buffer()->num_pages();
+    const auto output_tensor_num_pages = output_tensor.mesh_buffer().num_pages();
     const auto output_tensor_cores = output_tensor.memory_config().shard_spec()->grid;
     const auto output_tensor_shard_shape = output_tensor.memory_config().shard_spec()->shape;
     const auto output_tensor_shard_num_pages =
@@ -328,7 +321,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
     const auto [sender_worker_core_range, sender_worker_cores] = choose_worker_cores_fuse(
         operation_attributes.num_links,
         num_workers_per_link,
-        mesh_device,
+        *mesh_device,
         operation_attributes.sub_device_id,
         reserved_cores);
 
@@ -341,7 +334,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
     log_debug(tt::LogOp, "output_tensor_shard_num_pages: {}", output_tensor_shard_num_pages);
 
     // L1 Scratch CB Creation
-    const size_t packet_size_bytes = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes();
+    const size_t packet_size_bytes = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(*mesh_device);
     uint32_t l1_scratch_cb_page_size_bytes = op_config.get_page_size();
     uint32_t num_pages_per_packet = packet_size_bytes / l1_scratch_cb_page_size_bytes;
     uint32_t cb_num_pages = input_tensor_num_pages;  // TODO: Reduce this to double-buffer packet-size?
@@ -381,6 +374,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
     // Create output tensor splits
     // TODO: Currently does not support output shards being split across multiple links
     std::vector<CoreRangeSet> output_corerangeset_per_link;
+    output_corerangeset_per_link.reserve(operation_attributes.num_links);
     std::vector<uint32_t> num_output_cores_in_link(operation_attributes.num_links, 0);
     uint32_t output_cores_per_link = tt::div_up(output_tensor_cores.num_cores(), operation_attributes.num_links);
     uint32_t num_assigned_cores = 0;
@@ -492,7 +486,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
             .data_format = df,
             .page_size = reduction_CB_single_tile_size,
         }}},
-        .buffer = buffer_tensor.buffer(),
+        .tensor = &buffer_tensor.mesh_tensor(),
     });
 
     /* out cb */
@@ -509,7 +503,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
             .data_format = output_df,
             .page_size = out_CB_single_tile_size,
         }}},
-        .buffer = output_tensor.buffer(),  // TODO: Remove once new cb attached for output
+        .tensor = &output_tensor.mesh_tensor(),  // TODO: Remove once new cb attached for output
     });
 
     // Create reduction dataflow kernel
@@ -530,7 +524,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
         batch_offset_cb_index_reader,
         out_cb_index,
     };
-    tt::tt_metal::TensorAccessorArgs(batch_offset_tensor.buffer()).append_to(reader_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(batch_offset_tensor.mesh_tensor()).append_to(reader_compile_time_args);
 
     std::vector<uint32_t> writer_compile_time_args = {
         reduction_cb_index,
@@ -548,7 +542,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
         batch_offset_cb_index_reader,
         out_cb_index,
     };
-    tt::tt_metal::TensorAccessorArgs(batch_offset_tensor.buffer()).append_to(writer_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(batch_offset_tensor.mesh_tensor()).append_to(writer_compile_time_args);
 
     KernelDescriptor reduction_reader_kernel_desc;
     reduction_reader_kernel_desc.kernel_source =
@@ -614,7 +608,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
         q_base_addr,
         k_base_addr,
         v_base_addr,
-        batch_offset_tensor.buffer()->address(),
+        batch_offset_tensor.mesh_buffer().address(),
         0,
         output_tensor_shard_num_pages};
     reader_writer_runtime_args_template.insert(
@@ -692,10 +686,16 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
         uint32_t input_first_core_tile_start_offset = input_tensor_tile_offset_per_link[link];
         uint32_t output_first_core_tile_start_offset = 0;
 
+        const uint32_t num_input_cores_in_link =
+            input_cores_idx_per_link[link].second - input_cores_idx_per_link[link].first;
         std::vector<uint32_t> input_tensor_cores_x;
+        input_tensor_cores_x.reserve(num_input_cores_in_link);
         std::vector<uint32_t> input_tensor_cores_y;
+        input_tensor_cores_y.reserve(num_input_cores_in_link);
         std::vector<uint32_t> output_tensor_cores_x;
+        output_tensor_cores_x.reserve(num_output_cores_in_link[link]);
         std::vector<uint32_t> output_tensor_cores_y;
+        output_tensor_cores_y.reserve(num_output_cores_in_link[link]);
         for (uint32_t i = input_cores_idx_per_link[link].first; i < input_cores_idx_per_link[link].second; i++) {
             auto this_core = mesh_device->worker_core_from_logical_core(input_cores_vec[i]);
             input_tensor_cores_x.push_back(this_core.x);
@@ -713,7 +713,7 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
         // pushed as Buffer* so the framework records a BufferBinding for the
         // cache-hit fast path.
         KernelDescriptor::RTArgList reader_rt_args;
-        reader_rt_args.push_back(input_tensor.buffer());                               // tensor_address0
+        reader_rt_args.push_back(input_tensor.mesh_tensor());                          // tensor_address0
         reader_rt_args.push_back(input_tensor_shard_num_pages);                        // num_tiles_per_core
         reader_rt_args.push_back(worker_num_tiles_to_read);                            // num_tiles_to_read
         reader_rt_args.push_back(input_first_core_tile_start_offset);                  // first_core_tile_start_offset
@@ -728,10 +728,15 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
         desc.kernels[worker_sender_reader_kernel_id].emplace_runtime_args(core, reader_rt_args);
 
         // Set writer runtime args
+        const size_t num_mcast_ranges = output_corerangeset_per_link[link].ranges().size();
         std::vector<uint32_t> mcast_start_x;
+        mcast_start_x.reserve(num_mcast_ranges);
         std::vector<uint32_t> mcast_start_y;
+        mcast_start_y.reserve(num_mcast_ranges);
         std::vector<uint32_t> mcast_end_x;
+        mcast_end_x.reserve(num_mcast_ranges);
         std::vector<uint32_t> mcast_end_y;
+        mcast_end_y.reserve(num_mcast_ranges);
 
         uint32_t num_mcast_cores = 0;
         for (const auto& range : output_corerangeset_per_link[link].ranges()) {
@@ -784,14 +789,26 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
         if (forward_fabric_node_id.has_value()) {
             const auto target_device_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coord);
             tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-                target_device_fabric_node_id, forward_fabric_node_id.value(), link, desc, core, writer_rt_args);
+                *mesh_device,
+                target_device_fabric_node_id,
+                forward_fabric_node_id.value(),
+                link,
+                desc,
+                core,
+                writer_rt_args);
         }
 
         writer_rt_args.push_back(backward_fabric_node_id.has_value());
         if (backward_fabric_node_id.has_value()) {
             const auto target_device_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coord);
             tt::tt_fabric::append_fabric_connection_rt_args<ProgramDescriptor>(
-                target_device_fabric_node_id, backward_fabric_node_id.value(), link, desc, core, writer_rt_args);
+                *mesh_device,
+                target_device_fabric_node_id,
+                backward_fabric_node_id.value(),
+                link,
+                desc,
+                core,
+                writer_rt_args);
         }
 
         // Promote writer RT args to the descriptor.  None of the indices in this
@@ -822,13 +839,13 @@ ProgramDescriptor AllReduceCreateQkvHeadsMeshWorkloadFactory::create_descriptor(
             KernelDescriptor::RTArgList out;
             out.reserve(src.size());
             // Index 0: q buffer addr -- Buffer*
-            out.push_back(q_output_tensor.buffer());
+            out.push_back(q_output_tensor.mesh_tensor());
             // Index 1: k buffer addr -- Buffer*
-            out.push_back(k_output_tensor.buffer());
+            out.push_back(k_output_tensor.mesh_tensor());
             // Index 2: v buffer addr -- Buffer*
-            out.push_back(v_output_tensor.buffer());
+            out.push_back(v_output_tensor.mesh_tensor());
             // Index 3: batch_offset buffer addr -- Buffer*
-            out.push_back(batch_offset_tensor.buffer());
+            out.push_back(batch_offset_tensor.mesh_tensor());
             // Remaining indices stay as uint32_t.
             for (size_t i = 4; i < src.size(); ++i) {
                 out.push_back(src[i]);

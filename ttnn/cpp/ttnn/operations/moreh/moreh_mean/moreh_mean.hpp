@@ -13,9 +13,10 @@
 
 namespace ttnn {
 
+[[deprecated("moreh_mean is deprecated and will be removed after 2026-12-19. Use ttnn::mean instead.")]]
 Tensor moreh_mean(
     const Tensor& input,
-    const std::optional<std::variant<int64_t, ttnn::SmallVector<int64_t>>>& dim = std::nullopt,
+    const std::optional<std::variant<int64_t, ttsl::SmallVector<int64_t>>>& dim = std::nullopt,
     bool keepdim = false,
     const std::optional<uint32_t>& divisor = std::nullopt,
     const std::optional<Tensor>& output = std::nullopt,

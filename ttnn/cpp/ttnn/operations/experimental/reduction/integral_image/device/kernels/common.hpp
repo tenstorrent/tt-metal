@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 
 constexpr uint32_t ONE_TILE{1};
 constexpr uint32_t FIRST_TILE{0};
@@ -31,10 +31,13 @@ struct df_to_std<DataFormat::Int32> {
     using std_type = uint32_t;
 };
 
+// Quasar has no UInt32 DataFormat (and intimg only runs bf16/fp32 there).
+#ifndef ARCH_QUASAR
 template <>
 struct df_to_std<DataFormat::UInt32> {
     using std_type = uint32_t;
 };
+#endif
 
 template <>
 struct df_to_std<DataFormat::UInt16> {
@@ -50,37 +53,38 @@ template <DataFormat df>
 using std_type_t = typename df_to_std<df>::std_type;
 
 /**
- * @brief RAII guard for safely reading from a Circular Buffer (CB).
+ * @brief RAII guard for safely reading from a Dataflow Buffer (DFB).
  *
- * `ReadCBGuard` automatically manages CB read synchronization in a scoped manner.
- * When constructed, it waits for `tiles` tiles to be available at the CB front
- * (`cb_wait_front`), ensuring data readiness before access. Upon destruction,
- * it automatically pops those tiles from the CB front (`cb_pop_front`),
+ * `ReadCBGuard` automatically manages DFB read synchronization in a scoped manner.
+ * When constructed, it waits for `tiles` tiles to be available at the DFB front
+ * (`wait_front`), ensuring data readiness before access. Upon destruction,
+ * it automatically pops those tiles from the DFB front (`pop_front`),
  * signaling that the tiles have been consumed.
  *
- * This guarantees balanced `cb_wait_front`/`cb_pop_front` calls, even in the
- * presence of early returns or exceptions, preventing CB underflows and race
+ * This guarantees balanced `wait_front`/`pop_front` calls, even in the
+ * presence of early returns or exceptions, preventing DFB underflows and race
  * conditions.
  *
  * @note This class is strictly non-copyable and non-movable to prevent any
- *       double-pop or premature release of CB resources.
+ *       double-pop or premature release of DFB resources.
  *
  * Example usage:
  * @code
  * {
- *     ReadCBGuard guard(cb_id, num_tiles);
- *     // Safely read from CB: data is guaranteed ready.
+ *     ReadCBGuard guard(dfb, num_tiles);
+ *     // Safely read from DFB: data is guaranteed ready.
  *     // ...
  * } // Automatically pops the tiles on scope exit.
  * @endcode
  */
+template <typename DFB>
 class ReadCBGuard {
-    uint32_t cb;
+    DFB& dfb;
     uint32_t tiles;
 
 public:
-    ReadCBGuard(uint32_t cb, uint32_t tiles) : cb{cb}, tiles{tiles} { CircularBuffer(cb).wait_front(tiles); }
-    ~ReadCBGuard() { CircularBuffer(cb).pop_front(tiles); }
+    ReadCBGuard(DFB& dfb, uint32_t tiles) : dfb{dfb}, tiles{tiles} { dfb.wait_front(tiles); }
+    ~ReadCBGuard() { dfb.pop_front(tiles); }
 
     ReadCBGuard(const ReadCBGuard&) = delete;  // can not allow to touch the object anyhow
     ReadCBGuard(ReadCBGuard&&) = delete;
@@ -91,36 +95,37 @@ public:
 };
 
 /**
- * @brief RAII guard for safely writing to a Circular Buffer (CB).
+ * @brief RAII guard for safely writing to a Dataflow Buffer (DFB).
  *
- * `WriteCBGuard` automatically manages CB write synchronization in a scoped manner.
- * When constructed, it reserves space for `tiles` tiles at the CB back
- * (`cb_reserve_back`), ensuring sufficient room for writing. Upon destruction,
- * it automatically pushes those tiles to the CB back (`cb_push_back`),
+ * `WriteCBGuard` automatically manages DFB write synchronization in a scoped manner.
+ * When constructed, it reserves space for `tiles` tiles at the DFB back
+ * (`reserve_back`), ensuring sufficient room for writing. Upon destruction,
+ * it automatically pushes those tiles to the DFB back (`push_back`),
  * making them visible to downstream consumers.
  *
- * This ensures balanced `cb_reserve_back`/`cb_push_back` calls and prevents
+ * This ensures balanced `reserve_back`/`push_back` calls and prevents
  * buffer overflows or mismatched producer-consumer behavior.
  *
  * @note Like `ReadCBGuard`, this class is non-copyable and non-movable to ensure
- *       one-to-one ownership of the CB reservation.
+ *       one-to-one ownership of the DFB reservation.
  *
  * Example usage:
  * @code
  * {
- *     WriteCBGuard guard(cb_id, num_tiles);
- *     // Safely write to CB: space is guaranteed reserved.
+ *     WriteCBGuard guard(dfb, num_tiles);
+ *     // Safely write to DFB: space is guaranteed reserved.
  *     // ...
- * } // Automatically pushes tiles to the CB on scope exit.
+ * } // Automatically pushes tiles to the DFB on scope exit.
  * @endcode
  */
+template <typename DFB>
 class WriteCBGuard {
-    uint32_t cb;
+    DFB& dfb;
     uint32_t tiles;
 
 public:
-    WriteCBGuard(uint32_t cb, uint32_t tiles) : cb{cb}, tiles{tiles} { CircularBuffer(cb).reserve_back(tiles); }
-    ~WriteCBGuard() { CircularBuffer(cb).push_back(tiles); }
+    WriteCBGuard(DFB& dfb, uint32_t tiles) : dfb{dfb}, tiles{tiles} { dfb.reserve_back(tiles); }
+    ~WriteCBGuard() { dfb.push_back(tiles); }
 
     WriteCBGuard(const WriteCBGuard&) = delete;  // can not allow to touch the object anyhow
     WriteCBGuard(WriteCBGuard&&) = delete;
@@ -149,8 +154,8 @@ FORCE_INLINE uint32_t get_tile_id(
     const uint32_t tensor_face_block_size = channels_blocks_num * height_blocks_num;
     const uint32_t tensor_face_thickness = tensor_face_block_size * generic_block_depth;
     const uint32_t block_first_tile_id =
-        tensor_face_thickness * column_block_i + row_block_i * channels_blocks_num + channels_slice_i;
-    const uint32_t tile_id = block_first_tile_id + inner_tile_stride * tensor_face_block_size;
+        (tensor_face_thickness * column_block_i) + (row_block_i * channels_blocks_num) + channels_slice_i;
+    const uint32_t tile_id = block_first_tile_id + (inner_tile_stride * tensor_face_block_size);
     return tile_id;
 }
 

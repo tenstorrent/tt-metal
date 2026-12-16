@@ -16,6 +16,7 @@
 #include <functional>
 #include <unordered_set>
 #include <fmt/base.h>
+#include <fmt/ranges.h>
 #include <google/protobuf/text_format.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/caseless_comparison.hpp>
@@ -81,6 +82,19 @@ cabling_generator::proto::ClusterDescriptor load_cluster_descriptor(const std::s
 
 deployment::proto::DeploymentDescriptor load_deployment_descriptor(const std::string& file_path) {
     return load_descriptor_from_textproto<deployment::proto::DeploymentDescriptor>(file_path);
+}
+
+// Load a factory system descriptor and return hostname -> instance_path segments. Used by
+// build_nested_aggregate to recover a child's intra-cluster hierarchy (which a flattened cabling
+// descriptor no longer carries) when composing aggregated instance paths.
+std::unordered_map<std::string, std::vector<std::string>> load_fsd_instance_paths(const std::string& file_path) {
+    auto fsd = load_descriptor_from_textproto<tt::scaleout_tools::fsd::proto::FactorySystemDescriptor>(file_path);
+    std::unordered_map<std::string, std::vector<std::string>> out;
+    for (const auto& host : fsd.hosts()) {
+        out.emplace(
+            host.hostname(), std::vector<std::string>(host.instance_path().begin(), host.instance_path().end()));
+    }
+    return out;
 }
 
 // Build endpoint map for node template inter-board connections (validates conflicts per port type)
@@ -211,26 +225,6 @@ void validate_inter_board_connections(
     }
 }
 
-// Helper: Merge inter_board_connections with deduplication
-void merge_inter_board_connections(Node& target_template, const Node& source_template) {
-    for (const auto& [port_type, source_conns] : source_template.inter_board_connections) {
-        auto& target_conns = target_template.inter_board_connections[port_type];
-
-        // Use set to deduplicate connections
-        std::set<Node::BoardConnection> connection_set;
-        for (const auto& conn : target_conns) {
-            connection_set.insert(normalize_node_connection(conn));
-        }
-        for (const auto& conn : source_conns) {
-            connection_set.insert(normalize_node_connection(conn));
-        }
-
-        // Write back deduplicated connections
-        target_conns.clear();
-        target_conns.assign(connection_set.begin(), connection_set.end());
-    }
-}
-
 // Helper: Build normalized set of node-level board connections
 std::set<Node::BoardConnection> build_normalized_board_connection_set(
     const std::vector<Node::BoardConnection>& connections) {
@@ -248,65 +242,6 @@ std::set<PortConnection> build_normalized_graph_connection_set(const std::vector
         normalized_set.insert(normalize_graph_connection(conn));
     }
     return normalized_set;
-}
-
-// Helper: Check if two nodes (by template key) are torus-compatible for merging
-bool are_torus_compatible_for_merge(const std::string& desc_name_a, const std::string& desc_name_b) {
-    auto node_type_a = get_node_type_from_string(desc_name_a);
-    auto node_type_b = get_node_type_from_string(desc_name_b);
-
-    if (!is_torus(node_type_a) || !is_torus(node_type_b)) {
-        return false;
-    }
-
-    auto node_a = create_node_instance(node_type_a);
-    auto node_b = create_node_instance(node_type_b);
-
-    return node_a->get_architecture() == node_b->get_architecture();
-}
-
-// Helper to find a torus-compatible template descriptor name (returns empty optional if not found)
-std::optional<std::string> find_torus_compatible_template(
-    const std::unordered_map<std::string, Node>& templates_to_search, const std::string& missing_node_desc_name) {
-    // Look for torus-compatible template (same architecture and both torus)
-    for (const auto& [desc_name, template_node] : templates_to_search) {
-        if (are_torus_compatible_for_merge(missing_node_desc_name, desc_name)) {
-            return desc_name;  // Found compatible template
-        }
-    }
-
-    return std::nullopt;
-}
-
-// Helper: Try to find and merge torus-compatible template
-bool try_merge_torus_compatible_template(
-    std::unordered_map<std::string, Node>& this_node_desc_name_to_node,
-    const std::string& missing_node_desc_name,
-    const Node& missing_template,
-    const std::string& existing_source_file,
-    const std::string& new_source_file) {
-    // Find a compatible template
-    auto compatible_desc_name = find_torus_compatible_template(this_node_desc_name_to_node, missing_node_desc_name);
-
-    if (!compatible_desc_name) {
-        return false;  // No compatible template found
-    }
-
-    // Found compatible template - merge connections
-    log_info(
-        tt::LogDistributed,
-        "Merging torus-compatible node templates '{}' (from {}) with '{}' (from {})",
-        missing_node_desc_name,
-        get_source_description(new_source_file),
-        *compatible_desc_name,
-        get_source_description(existing_source_file));
-
-    merge_inter_board_connections(this_node_desc_name_to_node[*compatible_desc_name], missing_template);
-
-    // Add the missing template as an alias
-    this_node_desc_name_to_node[missing_node_desc_name] = this_node_desc_name_to_node[*compatible_desc_name];
-
-    return true;
 }
 
 // All boards in a valid node share an architecture, so the first board is sufficient.
@@ -332,13 +267,6 @@ void validate_and_merge_node_templates(
             validate_node_structure(this_template, other_template, node_desc_name, new_source_file);
             validate_inter_board_connections(
                 this_template, other_template, node_desc_name, existing_source_file, new_source_file);
-        } else if (try_merge_torus_compatible_template(
-                       this_node_desc_name_to_node,
-                       node_desc_name,
-                       other_template,
-                       existing_source_file,
-                       new_source_file)) {
-            // Folded into an existing torus variant (e.g. X_TORUS + Y_TORUS -> XY_TORUS).
         } else {
             auto other_arch = get_template_architecture(other_template);
             if (other_arch.has_value()) {
@@ -576,6 +504,21 @@ HostId resolve_path_from_proto(
     throw std::runtime_error("Subgraph " + subgraph_name + " is not a graph instance");
 }
 
+// Reject instance names that break instance-path addressing: '/' and ',' are reserved (they delimit
+// the FSD instance_path field and the --include/--exclude filter paths).
+void validate_instance_name(const std::string& name, const std::string& template_name) {
+    if (name.empty()) {
+        throw std::runtime_error(fmt::format("Empty child instance name in graph template '{}'", template_name));
+    }
+    if (name.find('/') != std::string::npos || name.find(',') != std::string::npos) {
+        throw std::runtime_error(fmt::format(
+            "Instance name '{}' in graph template '{}' contains a reserved delimiter ('/' or ','); these are "
+            "used for the FSD instance_path field and --include/--exclude addressing",
+            name,
+            template_name));
+    }
+}
+
 // Builds a resolved graph instance from a graph instance and deployment descriptor.
 // Recursively build tree structure from protobuf graph instance
 // deployment_descriptor is optional - if nullptr, no validation is performed.
@@ -599,6 +542,7 @@ std::unique_ptr<ResolvedGraphInstance> build_graph_instance_impl(
     // Build children based on template + instance mapping
     for (const auto& child_def : template_def.children()) {
         const std::string& child_name = child_def.name();
+        validate_instance_name(child_name, graph_instance.template_name());
         if (!graph_instance.child_mappings().contains(child_name)) {
             throw std::runtime_error(fmt::format(
                 "Child mapping not found: '{}' in instance '{}'", child_name, graph_instance.template_name()));
@@ -1149,11 +1093,11 @@ static Node create_base_node_from_template(
     // (template only has ports marked as used for inter-board connections from node descriptor)
     Node base_node = template_node;
     base_node.host_id = source_node.host_id;
-    // Preserve the per-child binding so output emits the original template name even if the
-    // templates table aliases two names to the same Node (e.g. after a torus merge).
+    // Preserve the per-child binding so output emits the original template name even if several
+    // template names resolve to identical Nodes (e.g. BH_GALAXY and BH_GALAXY_REV_AB).
     base_node.node_descriptor_name =
         source_node.node_descriptor_name.empty() ? *template_key : source_node.node_descriptor_name;
-    // Copy inter_board_connections from source (they may have been merged from multiple files)
+    // Copy inter_board_connections from source
     base_node.inter_board_connections = source_node.inter_board_connections;
     // Re-mark ports as used for the merged inter-board connections
     mark_ports_used_for_connections(base_node);
@@ -1200,13 +1144,9 @@ static void merge_resolved_graph_instances(
                         target.nodes[name].host_id.get(),
                         get_source_description(new_source_file)));
                 }
-                // Validate inter_board_connections match or are torus-compatible
-                // For torus-compatible nodes, we merge the connections
-                // For non-torus nodes, we only merge internal_connections, not inter_board_connections
-
-                // Check if this is a torus-compatible merge scenario. Prefer the descriptor names
-                // each side was bound to in its source file; fall back to shape-based lookup when
-                // a binding is missing.
+                // Only internal_connections are merged; inter_board_connections must match exactly.
+                // Prefer the descriptor names each side was bound to in its source file; fall back
+                // to shape-based lookup when a binding is missing.
                 auto resolve_key = [&](const Node& n) -> std::optional<std::string> {
                     if (!n.node_descriptor_name.empty() && node_templates.contains(n.node_descriptor_name)) {
                         return n.node_descriptor_name;
@@ -1220,8 +1160,7 @@ static void merge_resolved_graph_instances(
                 // WH_GALAXY in one and BH_GALAXY in another) - real conflict; fail with a clear
                 // message instead of a downstream inter_board_connections mismatch.
                 if (target_template_key && source_template_key &&
-                    *target_template_key != *source_template_key &&
-                    !are_torus_compatible_for_merge(*target_template_key, *source_template_key)) {
+                    *target_template_key != *source_template_key) {
                     throw std::runtime_error(fmt::format(
                         "Node '{}' has conflicting node types across cabling descriptors: "
                         "'{}' from {} vs '{}' from {} - structural mismatch",
@@ -1232,70 +1171,48 @@ static void merge_resolved_graph_instances(
                         get_source_description(new_source_file)));
                 }
 
-                bool is_torus_merge =
-                    (target_template_key && source_template_key &&
-                     are_torus_compatible_for_merge(*target_template_key, *source_template_key));
+                // Build normalized sets for comparison (build once per node, not per port type)
+                std::map<PortType, std::set<Node::BoardConnection>> target_sets, source_sets;
 
-                if (is_torus_merge) {
-                    // Torus-compatible merge: combine inter_board_connections
-                    if (existing_source_file.empty() && new_source_file.empty()) {
-                        throw std::runtime_error(
-                            "At least one source file name must be provided for merge error messages");
-                    }
-                    log_info(
-                        tt::LogDistributed,
-                        "Merging torus-compatible node '{}' inter_board_connections from {} and {}",
-                        name,
-                        get_source_description(existing_source_file),
-                        get_source_description(new_source_file));
+                // Pre-build all sets for both target and source
+                for (const auto& [port_type, connections] : target.nodes[name].inter_board_connections) {
+                    target_sets[port_type] = build_normalized_board_connection_set(connections);
+                }
+                for (const auto& [port_type, connections] : source_node.inter_board_connections) {
+                    source_sets[port_type] = build_normalized_board_connection_set(connections);
+                }
 
-                    // Merge connections from both nodes using helper function
-                    merge_inter_board_connections(target.nodes[name], source_node);
-                } else {
-                    // Non-torus: validate inter_board_connections match exactly
-                    // Build normalized sets for comparison (build once per node, not per port type)
-                    std::map<PortType, std::set<Node::BoardConnection>> target_sets, source_sets;
-
-                    // Pre-build all sets for both target and source
-                    for (const auto& [port_type, connections] : target.nodes[name].inter_board_connections) {
-                        target_sets[port_type] = build_normalized_board_connection_set(connections);
-                    }
-                    for (const auto& [port_type, connections] : source_node.inter_board_connections) {
-                        source_sets[port_type] = build_normalized_board_connection_set(connections);
+                // Now compare the sets
+                for (const auto& [port_type, target_set] : target_sets) {
+                    if (!source_sets.contains(port_type)) {
+                        throw std::runtime_error(fmt::format(
+                            "Node '{}' has port type {} in {} but not in {} - inconsistent "
+                            "inter_board_connections usage",
+                            name,
+                            enchantum::to_string(port_type),
+                            get_source_description(existing_source_file),
+                            get_source_description(new_source_file)));
                     }
 
-                    // Now compare the sets
-                    for (const auto& [port_type, target_set] : target_sets) {
-                        if (!source_sets.contains(port_type)) {
-                            throw std::runtime_error(fmt::format(
-                                "Node '{}' has port type {} in {} but not in {} - inconsistent "
-                                "inter_board_connections usage",
-                                name,
-                                enchantum::to_string(port_type),
-                                get_source_description(existing_source_file),
-                                get_source_description(new_source_file)));
-                        }
-
-                        if (target_set != source_sets[port_type]) {
-                            throw std::runtime_error(fmt::format(
-                                "Node '{}' has conflicting inter_board_connections: {} and {} have different "
-                                "inter-board connections (we only merge inter-node connections, not "
-                                "inter_board_connections)",
-                                name,
-                                get_source_description(existing_source_file),
-                                get_source_description(new_source_file)));
-                        }
+                    if (target_set != source_sets[port_type]) {
+                        throw std::runtime_error(fmt::format(
+                            "Node '{}' has conflicting inter_board_connections: {} and {} have different "
+                            "inter-board connections (we only merge inter-node connections, not "
+                            "inter_board_connections)",
+                            name,
+                            get_source_description(existing_source_file),
+                            get_source_description(new_source_file)));
                     }
-                    // Also check for port types in source that don't exist in target
-                    for (const auto& [port_type, connections] : source_node.inter_board_connections) {
-                        if (!target.nodes[name].inter_board_connections.contains(port_type)) {
-                            throw std::runtime_error(fmt::format(
-                                "Node '{}' has inter_board_connections for port type {} in {} but not in {}",
-                                name,
-                                enchantum::to_string(port_type),
-                                get_source_description(new_source_file),
-                                get_source_description(existing_source_file)));
-                        }
+                }
+                // Also check for port types in source that don't exist in target
+                for (const auto& [port_type, connections] : source_node.inter_board_connections) {
+                    if (!target.nodes[name].inter_board_connections.contains(port_type)) {
+                        throw std::runtime_error(fmt::format(
+                            "Node '{}' has inter_board_connections for port type {} in {} but not in {}",
+                            name,
+                            enchantum::to_string(port_type),
+                            get_source_description(new_source_file),
+                            get_source_description(existing_source_file)));
                     }
                 }
             } else {
@@ -1472,6 +1389,291 @@ void CablingGenerator::merge(
     merge_other(other, new_file_path, existing_sources);
 }
 
+// Shift every host_id in a resolved graph (nodes + connections) by `base` so that independently
+// resolved child graphs occupy disjoint host_id ranges before a global DFS reassignment.
+static void offset_host_ids(ResolvedGraphInstance& graph, uint32_t base) {
+    for (auto& [name, node] : graph.nodes) {
+        node.host_id = HostId(*node.host_id + base);
+    }
+    for (auto& [port_type, connections] : graph.internal_connections) {
+        for (auto& conn : connections) {
+            std::get<0>(conn.first) = HostId(*std::get<0>(conn.first) + base);
+            std::get<0>(conn.second) = HostId(*std::get<0>(conn.second) + base);
+        }
+    }
+    // Rebuild derived lookups against the shifted ids.
+    graph.endpoint_to_dest.clear();
+    graph.connection_pairs.clear();
+    for (const auto& [port_type, connections] : graph.internal_connections) {
+        for (const auto& conn : connections) {
+            graph.endpoint_to_dest[conn.first] = conn.second;
+            graph.endpoint_to_dest[conn.second] = conn.first;
+            graph.connection_pairs.insert(normalize_graph_connection(conn));
+        }
+    }
+    for (auto& [name, subgraph] : graph.subgraphs) {
+        offset_host_ids(*subgraph, base);
+    }
+}
+
+CablingGenerator CablingGenerator::build_nested_aggregate(
+    const std::string& composite_name,
+    const std::vector<AggregateChild>& children,
+    const std::vector<std::string>& glue_descriptor_paths,
+    const std::string& deployment_descriptor_path) {
+    if (children.empty()) {
+        throw std::runtime_error("build_nested_aggregate requires at least one child");
+    }
+    auto full_deployment = load_deployment_descriptor(deployment_descriptor_path);
+
+    CablingGenerator agg;
+    agg.root_instance_ = std::make_unique<ResolvedGraphInstance>();
+    agg.root_instance_->template_name = composite_name;
+    agg.root_instance_->instance_name = "";
+
+    std::unordered_map<std::string, Host> all_hosts;
+    // Leaf Node* -> hostname. Node objects live in the (re)nested subgraphs owned by agg, so their
+    // addresses stay valid until deployment_hosts_ is rebuilt below.
+    std::unordered_map<const Node*, std::string> node_to_hostname;
+    uint32_t base = 0;
+
+    // Get-or-create a subgraph child by instance name, maintaining children_order.
+    auto get_or_create_subgraph =
+        [](ResolvedGraphInstance& parent, const std::string& key, const std::string& tmpl) -> ResolvedGraphInstance& {
+        if (auto it = parent.subgraphs.find(key); it != parent.subgraphs.end()) {
+            return *it->second;
+        }
+        auto sub = std::make_unique<ResolvedGraphInstance>();
+        sub->template_name = tmpl;
+        sub->instance_name = key;
+        ResolvedGraphInstance& ref = *sub;
+        parent.subgraphs.emplace(key, std::move(sub));
+        parent.children_order.emplace_back(key, false);
+        return ref;
+    };
+
+    std::set<std::string> aggregate_instance_names;
+    for (const auto& [inst_name, cabling_path, fsd_path, deployment_path] : children) {
+        validate_instance_name(inst_name, composite_name);
+        if (!aggregate_instance_names.insert(inst_name).second) {
+            throw std::runtime_error("Duplicate aggregate child instance name: " + inst_name);
+        }
+        // Load each child against its own deployment when provided (host_id-positional). This is what
+        // lets a hierarchical child (whose leaf nodes are instance-named, e.g. "node_0", rather than
+        // hostname-named) load at all, since the composite deployment can only be sliced by hostname.
+        // Fall back to slicing the composite deployment by hostname for flat, hostname-named children.
+        auto load_child = [&]() -> CablingGenerator {
+            if (!deployment_path.empty()) {
+                return CablingGenerator(cabling_path, deployment_path);
+            }
+            auto cluster = load_cluster_descriptor(cabling_path);
+            auto child_deployment = filter_deployment_for_cabling(cluster, full_deployment, cabling_path);
+            return CablingGenerator(cabling_path, child_deployment);
+        };
+        CablingGenerator child = load_child();
+        if (!child.root_instance_) {
+            throw std::runtime_error("Child cabling descriptor produced no root_instance: " + cabling_path);
+        }
+
+        for (const auto& [key, node_template] : child.node_templates_) {
+            agg.node_templates_.emplace(key, node_template);
+        }
+        for (const auto& name : child.explicit_node_descriptors_) {
+            agg.explicit_node_descriptors_.insert(name);
+        }
+        for (const auto& host : child.deployment_hosts_) {
+            all_hosts[host.hostname] = host;
+        }
+
+        uint32_t child_leaf_count = static_cast<uint32_t>(child.host_id_to_node_.size());
+
+        // The child's own intra-cluster hierarchy (e.g. sp4/sp2_0/bh_galaxy_sp_0/...) lives in its
+        // FSD's per-host instance_path; a flattened cabling descriptor no longer carries it. When the
+        // FSD is available we rebuild that hierarchy under the composite, uniquifying the top segment
+        // with the child's directory name. Otherwise we fall back to nesting the child's resolved tree
+        // directly under its directory name (directory hierarchy only).
+        std::unordered_map<std::string, std::vector<std::string>> fsd_paths;
+        if (!fsd_path.empty()) {
+            fsd_paths = load_fsd_instance_paths(fsd_path);
+        }
+
+        if (fsd_paths.empty()) {
+            auto record_hostnames = [&](auto& self, const ResolvedGraphInstance& graph) -> void {
+                for (const auto& [name, node] : graph.nodes) {
+                    if (*node.host_id < child.deployment_hosts_.size()) {
+                        node_to_hostname[&node] = child.deployment_hosts_[*node.host_id].hostname;
+                    }
+                }
+                for (const auto& [name, subgraph] : graph.subgraphs) {
+                    self(self, *subgraph);
+                }
+            };
+            record_hostnames(record_hostnames, *child.root_instance_);
+            offset_host_ids(*child.root_instance_, base);
+            base += child_leaf_count;
+            child.root_instance_->instance_name = inst_name;
+            agg.root_instance_->children_order.emplace_back(inst_name, false);
+            agg.root_instance_->subgraphs.emplace(inst_name, std::move(child.root_instance_));
+            continue;
+        }
+
+        // Collect every leaf node (capturing its hostname before shifting host_ids) and flatten all
+        // connections, offsetting host_ids so each child occupies a disjoint range before the global
+        // DFS reassignment below.
+        std::vector<std::pair<std::string, Node>> leaves;  // (hostname, node with offset host_id)
+        leaves.reserve(child_leaf_count);
+        std::vector<std::pair<PortType, PortConnection>> conns;
+        auto collect = [&](auto& self, ResolvedGraphInstance& graph) -> void {
+            for (auto& [name, node] : graph.nodes) {
+                std::string hostname = (*node.host_id < child.deployment_hosts_.size())
+                                           ? child.deployment_hosts_[*node.host_id].hostname
+                                           : std::string{};
+                node.host_id = HostId(*node.host_id + base);
+                leaves.emplace_back(std::move(hostname), std::move(node));
+            }
+            for (const auto& [port_type, connections] : graph.internal_connections) {
+                for (const auto& conn : connections) {
+                    PortConnection shifted = conn;
+                    std::get<0>(shifted.first) = HostId(*std::get<0>(shifted.first) + base);
+                    std::get<0>(shifted.second) = HostId(*std::get<0>(shifted.second) + base);
+                    conns.emplace_back(port_type, shifted);
+                }
+            }
+            for (const auto& [name, subgraph] : graph.subgraphs) {
+                self(self, *subgraph);
+            }
+        };
+        collect(collect, *child.root_instance_);
+        base += child_leaf_count;
+
+        // Rebuild the nested structure from the FSD instance paths. The top segment is uniquified with
+        // the child's directory name (e.g. "sp4" -> "sp4-120-a29") so identical intra-cluster roots
+        // from different clusters do not collide; a segment already equal to the directory name (a
+        // re-aggregated composite whose root == its own name) is left as-is.
+        std::set<std::string> child_top_keys;
+        for (auto& [hostname, node] : leaves) {
+            auto pit = fsd_paths.find(hostname);
+            // A missing instance_path used to be a hard error, but that breaks backward compatibility with
+            // older FSDs that do not emit one. Downgrade to a warning and fall back to a flat instance path
+            // ("<inst_name>/<hostname>") so aggregation still succeeds.
+            std::vector<std::string> fallback_path;
+            if (pit == fsd_paths.end() || pit->second.empty()) {
+                log_warning(
+                    tt::LogDistributed,
+                    "Child '{}' FSD ({}) is missing an instance_path for host '{}'; falling back to a flat "
+                    "instance path. Please regenerate the FSD with an up-to-date tool.",
+                    inst_name,
+                    fsd_path,
+                    hostname);
+                fallback_path = {inst_name, hostname};
+            }
+            const std::vector<std::string>& path = fallback_path.empty() ? pit->second : fallback_path;
+            std::string key0 = (path.front() == inst_name) ? path.front() : (path.front() + "-" + inst_name);
+            child_top_keys.insert(key0);
+            ResolvedGraphInstance* cur = &get_or_create_subgraph(*agg.root_instance_, key0, path.front());
+            for (size_t i = 1; i + 1 < path.size(); ++i) {
+                cur = &get_or_create_subgraph(*cur, path[i], path[i]);
+            }
+            const std::string& leaf_name = path.back();
+            cur->nodes.emplace(leaf_name, std::move(node));
+            cur->children_order.emplace_back(leaf_name, true);
+            node_to_hostname[&cur->nodes.at(leaf_name)] = hostname;
+        }
+
+        // Attach the child's connections at its single top instance so relative connection paths in the
+        // hierarchical descriptor resolve within the child; fall back to the composite root if a child
+        // unexpectedly spans multiple top segments.
+        ResolvedGraphInstance* conn_target = (child_top_keys.size() == 1)
+                                                 ? agg.root_instance_->subgraphs.at(*child_top_keys.begin()).get()
+                                                 : agg.root_instance_.get();
+        for (const auto& [port_type, conn] : conns) {
+            conn_target->add_connection(port_type, conn);
+        }
+    }
+
+    // Pack host_ids densely in DFS order, remap child connections, and repopulate host_id_to_node_.
+    agg.reassign_host_ids_dfs();
+
+    // Rebuild deployment_hosts_ indexed by the final (DFS) host_id.
+    agg.deployment_hosts_.assign(base, Host{});
+    auto fill_hosts = [&](auto& self, const ResolvedGraphInstance& graph) -> void {
+        for (const auto& [name, is_node] : graph.children_order) {
+            if (is_node) {
+                auto it = graph.nodes.find(name);
+                if (it == graph.nodes.end()) {
+                    continue;
+                }
+                auto hn = node_to_hostname.find(&it->second);
+                if (hn == node_to_hostname.end()) {
+                    throw std::runtime_error("Aggregate leaf missing a hostname mapping: " + name);
+                }
+                auto host_it = all_hosts.find(hn->second);
+                if (host_it == all_hosts.end()) {
+                    throw std::runtime_error("Aggregate host not found in deployment: " + hn->second);
+                }
+                agg.deployment_hosts_[*it->second.host_id] = host_it->second;
+            } else if (auto sit = graph.subgraphs.find(name); sit != graph.subgraphs.end()) {
+                self(self, *sit->second);
+            }
+        }
+    };
+    fill_hosts(fill_hosts, *agg.root_instance_);
+
+    // Wire glue (inter-child) connections at the composite root, mapping hostname -> final host_id.
+    std::unordered_map<std::string, HostId> hostname_to_hid;
+    for (size_t i = 0; i < agg.deployment_hosts_.size(); ++i) {
+        hostname_to_hid[agg.deployment_hosts_[i].hostname] = HostId(static_cast<uint32_t>(i));
+    }
+    for (const auto& glue_path : glue_descriptor_paths) {
+        auto glue_cluster = load_cluster_descriptor(glue_path);
+        auto glue_deployment = filter_deployment_for_cabling(glue_cluster, full_deployment, glue_path);
+        CablingGenerator glue(glue_path, glue_deployment);
+        for (const auto& [key, node_template] : glue.node_templates_) {
+            agg.node_templates_.emplace(key, node_template);
+        }
+        for (const auto& name : glue.explicit_node_descriptors_) {
+            agg.explicit_node_descriptors_.insert(name);
+        }
+        if (!glue.root_instance_) {
+            continue;
+        }
+        auto remap_endpoint = [&](const PortEndpoint& ep) -> PortEndpoint {
+            HostId ghid = std::get<0>(ep);
+            if (*ghid >= glue.deployment_hosts_.size()) {
+                throw std::runtime_error("Glue connection references an unknown host_id in: " + glue_path);
+            }
+            const std::string& hostname = glue.deployment_hosts_[*ghid].hostname;
+            auto it = hostname_to_hid.find(hostname);
+            if (it == hostname_to_hid.end()) {
+                throw std::runtime_error(
+                    "Glue file '" + glue_path + "' references host '" + hostname +
+                    "' that is not part of the aggregated children");
+            }
+            return std::make_tuple(it->second, std::get<1>(ep), std::get<2>(ep));
+        };
+        auto add_glue = [&](auto& self, const ResolvedGraphInstance& graph) -> void {
+            for (const auto& [port_type, connections] : graph.internal_connections) {
+                for (const auto& conn : connections) {
+                    agg.root_instance_->add_connection(
+                        port_type, PortConnection(remap_endpoint(conn.first), remap_endpoint(conn.second)));
+                }
+            }
+            for (const auto& [name, subgraph] : graph.subgraphs) {
+                self(self, *subgraph);
+            }
+        };
+        add_glue(add_glue, *glue.root_instance_);
+    }
+
+    // Reset port availability, then regenerate channel-level connections across the whole tree.
+    agg.recreate_nodes_from_templates(*agg.root_instance_);
+    agg.populate_host_id_to_node();
+    agg.generate_logical_chip_connections();
+    agg.validate_host_id_uniqueness();
+
+    return agg;
+}
+
 // Getters for all data
 const std::vector<Host>& CablingGenerator::get_deployment_hosts() const { return deployment_hosts_; }
 
@@ -1479,15 +1681,34 @@ const std::vector<LogicalChannelConnection>& CablingGenerator::get_chip_connecti
     return chip_connections_;
 }
 
+// Collect host_id -> instance path segments (root..host) by walking the resolved graph.
+static void collect_instance_paths(
+    const ResolvedGraphInstance& graph,
+    const std::vector<std::string>& prefix,
+    std::map<HostId, std::vector<std::string>>& out) {
+    for (const auto& [name, node] : graph.nodes) {
+        auto path = prefix;
+        path.push_back(name);
+        out[node.host_id] = std::move(path);
+    }
+    for (const auto& [name, subgraph] : graph.subgraphs) {
+        auto child_prefix = prefix;
+        child_prefix.push_back(name);
+        collect_instance_paths(*subgraph, child_prefix, out);
+    }
+}
+
 // Helper function to build factory system descriptor protobuf (shared between emit and generate_string methods)
 static tt::scaleout_tools::fsd::proto::FactorySystemDescriptor build_factory_system_descriptor(
     const std::vector<Host>& deployment_hosts,
     const std::map<HostId, Node*>& host_id_to_node,
-    const std::vector<LogicalChannelConnection>& chip_connections) {
+    const std::vector<LogicalChannelConnection>& chip_connections,
+    const std::map<HostId, std::vector<std::string>>& host_id_to_instance_path) {
     tt::scaleout_tools::fsd::proto::FactorySystemDescriptor fsd;
 
-    // Add host information from deployment hosts (indexed by host_id)
-    for (const auto& deployment_host : deployment_hosts) {
+    // Add host information from deployment hosts (indexed by host_id: the i-th entry is host_id i)
+    for (size_t i = 0; i < deployment_hosts.size(); ++i) {
+        const auto& deployment_host = deployment_hosts[i];
         auto* host = fsd.add_hosts();
         host->set_hostname(deployment_host.hostname);
         host->set_hall(deployment_host.hall);
@@ -1495,6 +1716,14 @@ static tt::scaleout_tools::fsd::proto::FactorySystemDescriptor build_factory_sys
         host->set_rack(deployment_host.rack);
         host->set_shelf_u(deployment_host.shelf_u);
         host->set_motherboard(deployment_host.motherboard);
+        if (auto it = host_id_to_node.find(HostId(i)); it != host_id_to_node.end()) {
+            host->set_node_type(it->second->node_descriptor_name);
+        }
+        if (auto it = host_id_to_instance_path.find(HostId(i)); it != host_id_to_instance_path.end()) {
+            for (const auto& segment : it->second) {
+                host->add_instance_path(segment);
+            }
+        }
     }
 
     // Only include board types and connections for hosts present in the deployment.
@@ -1536,7 +1765,12 @@ static tt::scaleout_tools::fsd::proto::FactorySystemDescriptor build_factory_sys
 
 // Method to emit textproto factory system descriptor
 void CablingGenerator::emit_factory_system_descriptor(const std::string& output_path) const {
-    auto fsd = build_factory_system_descriptor(deployment_hosts_, host_id_to_node_, chip_connections_);
+    std::map<HostId, std::vector<std::string>> host_id_to_instance_path;
+    if (root_instance_) {
+        collect_instance_paths(*root_instance_, {root_instance_->template_name}, host_id_to_instance_path);
+    }
+    auto fsd = build_factory_system_descriptor(
+        deployment_hosts_, host_id_to_node_, chip_connections_, host_id_to_instance_path);
 
     // Create parent directory if it doesn't exist
     std::filesystem::path output_file_path(output_path);
@@ -1569,7 +1803,32 @@ void CablingGenerator::emit_factory_system_descriptor(const std::string& output_
 
 // Method to generate factory system descriptor as protobuf object (uses shared helper)
 tt::scaleout_tools::fsd::proto::FactorySystemDescriptor CablingGenerator::generate_factory_system_descriptor() const {
-    return build_factory_system_descriptor(deployment_hosts_, host_id_to_node_, chip_connections_);
+    std::map<HostId, std::vector<std::string>> host_id_to_instance_path;
+    if (root_instance_) {
+        collect_instance_paths(*root_instance_, {root_instance_->template_name}, host_id_to_instance_path);
+    }
+    return build_factory_system_descriptor(
+        deployment_hosts_, host_id_to_node_, chip_connections_, host_id_to_instance_path);
+}
+
+// Resolve the node_descriptor key for a node: prefer the descriptor name the child was bound to in
+// its source file, then fall back to a shape-based lookup.
+static std::string node_descriptor_key_for(
+    const std::string& node_name, const Node& node, const std::unordered_map<std::string, Node>& node_templates) {
+    std::optional<std::string> template_key;
+    if (!node.node_descriptor_name.empty() && node_templates.contains(node.node_descriptor_name)) {
+        template_key = node.node_descriptor_name;
+    } else {
+        template_key = find_template_key_for_node(node, node_templates);
+    }
+    if (!template_key) {
+        throw std::runtime_error(fmt::format(
+            "Could not find node descriptor for node '{}' with motherboard '{}' and {} boards",
+            node_name,
+            node.motherboard,
+            node.boards.size()));
+    }
+    return *template_key;
 }
 
 // Helper to convert ResolvedGraphInstance back to GraphTemplate protobuf
@@ -1589,23 +1848,7 @@ static void resolved_graph_to_protobuf(
         const auto& node = it->second;
         auto* child = template_proto->add_children();
         child->set_name(name);
-        auto* node_ref = child->mutable_node_ref();
-
-        // Prefer the descriptor name the child was bound to in its source file.
-        std::optional<std::string> template_key;
-        if (!node.node_descriptor_name.empty() && node_templates.contains(node.node_descriptor_name)) {
-            template_key = node.node_descriptor_name;
-        } else {
-            template_key = find_template_key_for_node(node, node_templates);
-        }
-        if (!template_key) {
-            throw std::runtime_error(fmt::format(
-                "Could not find node descriptor for node '{}' with motherboard '{}' and {} boards",
-                name,
-                node.motherboard,
-                node.boards.size()));
-        }
-        node_ref->set_node_descriptor(*template_key);
+        child->mutable_node_ref()->set_node_descriptor(node_descriptor_key_for(name, node, node_templates));
     }
 
     // Add internal_connections
@@ -1653,6 +1896,195 @@ static void resolved_graph_to_protobuf(
     }
 }
 
+// Flatten a nested ResolvedGraphInstance tree into a single-level GraphTemplate (the shape produced
+// by the CableGen web tool / "extracted_topology" descriptors): every leaf node becomes a direct
+// node_ref child named by its deployment hostname, and every graph-level connection from any depth is
+// rewritten with single-segment (hostname) paths. Connections at every level already reference global
+// HostIds (see reassign_host_ids_dfs), so flattening is a straight collect-and-rename. Children and
+// child_mappings are emitted in host_id order so the DFS host_id reassignment on reload is a no-op.
+static void flatten_resolved_graph_to_protobuf(
+    const ResolvedGraphInstance& root,
+    const std::vector<Host>& deployment_hosts,
+    const std::unordered_map<std::string, Node>& node_templates,
+    cabling_generator::proto::GraphTemplate* template_proto,
+    cabling_generator::proto::GraphInstance* root_inst) {
+    // Stable, unique, delimiter-safe flat name for a leaf: its deployment hostname (fallback host_<id>).
+    auto flat_name_for = [&](HostId hid) -> std::string {
+        if (*hid < deployment_hosts.size() && !deployment_hosts[*hid].hostname.empty()) {
+            return deployment_hosts[*hid].hostname;
+        }
+        return "host_" + std::to_string(*hid);
+    };
+
+    // Collect every leaf node across the whole tree, keyed (and thus ordered) by global host_id.
+    std::map<HostId, const Node*> leaves;
+    auto collect_leaves = [&](auto& self, const ResolvedGraphInstance& graph) -> void {
+        for (const auto& [name, node] : graph.nodes) {
+            leaves[node.host_id] = &node;
+        }
+        for (const auto& [name, subgraph] : graph.subgraphs) {
+            self(self, *subgraph);
+        }
+    };
+    collect_leaves(collect_leaves, root);
+
+    // Emit one node_ref child + one flat child_mapping per leaf, in host_id order.
+    for (const auto& [hid, node_ptr] : leaves) {
+        const std::string name = flat_name_for(hid);
+        auto* child = template_proto->add_children();
+        child->set_name(name);
+        child->mutable_node_ref()->set_node_descriptor(node_descriptor_key_for(name, *node_ptr, node_templates));
+        (*root_inst->mutable_child_mappings())[name].set_host_id(*hid);
+    }
+
+    // Collect internal (graph-level) connections from every level of the tree, grouped by port type.
+    std::map<PortType, std::vector<PortConnection>> all_connections;
+    auto gather_connections = [&](auto& self, const ResolvedGraphInstance& graph) -> void {
+        for (const auto& [port_type, connections] : graph.internal_connections) {
+            auto& dst = all_connections[port_type];
+            dst.insert(dst.end(), connections.begin(), connections.end());
+        }
+        for (const auto& [name, subgraph] : graph.subgraphs) {
+            self(self, *subgraph);
+        }
+    };
+    gather_connections(gather_connections, root);
+
+    for (const auto& [port_type, connections] : all_connections) {
+        std::string port_type_str;
+        switch (port_type) {
+            case PortType::QSFP_DD: port_type_str = "QSFP_DD"; break;
+            case PortType::WARP100: port_type_str = "WARP100"; break;
+            case PortType::WARP400: port_type_str = "WARP400"; break;
+            default: continue;
+        }
+
+        auto* port_conns = (*template_proto->mutable_internal_connections())[port_type_str].mutable_connections();
+        for (const auto& conn : connections) {
+            auto* conn_proto = port_conns->Add();
+
+            const auto& [host_a, tray_a, port_a_id] = conn.first;
+            auto* port_a = conn_proto->mutable_port_a();
+            port_a->add_path(flat_name_for(host_a));
+            port_a->set_tray_id(*tray_a);
+            port_a->set_port_id(*port_a_id);
+
+            const auto& [host_b, tray_b, port_b_id] = conn.second;
+            auto* port_b = conn_proto->mutable_port_b();
+            port_b->add_path(flat_name_for(host_b));
+            port_b->set_tray_id(*tray_b);
+            port_b->set_port_id(*port_b_id);
+        }
+    }
+}
+
+// Find the relative instance path (child instance names) from `graph` down to the leaf node with
+// `target` host_id. Returns true and fills `out` (root..leaf, e.g. {"sp2_0","bh_galaxy_node_0","node_0"})
+// on success. Used to render multi-segment connection paths when emitting a nested descriptor.
+static bool relative_path_to_host(const ResolvedGraphInstance& graph, HostId target, std::vector<std::string>& out) {
+    for (const auto& [name, node] : graph.nodes) {
+        if (node.host_id == target) {
+            out.push_back(name);
+            return true;
+        }
+    }
+    for (const auto& [name, subgraph] : graph.subgraphs) {
+        out.push_back(name);
+        if (relative_path_to_host(*subgraph, target, out)) {
+            return true;
+        }
+        out.pop_back();
+    }
+    return false;
+}
+
+// Recursively serialize a resolved graph instance into a nested ClusterDescriptor, preserving the
+// hierarchy. Each graph instance gets its own graph_template (keyed by its instance path so keys are
+// unique; templates are expanded rather than shared). `inst` is the GraphInstance proto (root_instance
+// or a sub_instance) to populate. Returns the template key assigned to this graph.
+static std::string emit_graph_template_recursive(
+    const ResolvedGraphInstance& graph,
+    const std::vector<std::string>& path,
+    const std::string& root_template_name,
+    cabling_generator::proto::ClusterDescriptor& cluster_desc,
+    cabling_generator::proto::GraphInstance* inst,
+    const std::unordered_map<std::string, Node>& node_templates) {
+    // Root uses the composite/root template name (drives instance_path[0]); deeper graphs use their
+    // unique instance path as the key. '/' is safe here: only child *instance* names are validated.
+    std::string template_key;
+    if (path.empty()) {
+        template_key = root_template_name;
+    } else {
+        for (const auto& seg : path) {
+            template_key += template_key.empty() ? seg : "/" + seg;
+        }
+    }
+    inst->set_template_name(template_key);
+    auto& template_proto = (*cluster_desc.mutable_graph_templates())[template_key];
+
+    for (const auto& [name, is_node] : graph.children_order) {
+        auto* child = template_proto.add_children();
+        child->set_name(name);
+        if (is_node) {
+            auto it = graph.nodes.find(name);
+            if (it == graph.nodes.end()) {
+                continue;
+            }
+            child->mutable_node_ref()->set_node_descriptor(node_descriptor_key_for(name, it->second, node_templates));
+            (*inst->mutable_child_mappings())[name].set_host_id(*it->second.host_id);
+        } else {
+            auto it = graph.subgraphs.find(name);
+            if (it == graph.subgraphs.end()) {
+                continue;
+            }
+            std::vector<std::string> child_path = path;
+            child_path.push_back(name);
+            auto* sub_inst = (*inst->mutable_child_mappings())[name].mutable_sub_instance();
+            std::string sub_key = emit_graph_template_recursive(
+                *it->second, child_path, root_template_name, cluster_desc, sub_inst, node_templates);
+            child->mutable_graph_ref()->set_graph_template(sub_key);
+        }
+    }
+
+    // Emit this level's internal connections with paths relative to this graph.
+    for (const auto& [port_type, connections] : graph.internal_connections) {
+        std::string port_type_str;
+        switch (port_type) {
+            case PortType::QSFP_DD: port_type_str = "QSFP_DD"; break;
+            case PortType::WARP100: port_type_str = "WARP100"; break;
+            case PortType::WARP400: port_type_str = "WARP400"; break;
+            default: continue;
+        }
+
+        auto* port_conns = (*template_proto.mutable_internal_connections())[port_type_str].mutable_connections();
+        for (const auto& conn : connections) {
+            auto* conn_proto = port_conns->Add();
+
+            const auto& [host_a, tray_a, port_a_id] = conn.first;
+            auto* port_a = conn_proto->mutable_port_a();
+            std::vector<std::string> path_a;
+            relative_path_to_host(graph, host_a, path_a);
+            for (const auto& seg : path_a) {
+                port_a->add_path(seg);
+            }
+            port_a->set_tray_id(*tray_a);
+            port_a->set_port_id(*port_a_id);
+
+            const auto& [host_b, tray_b, port_b_id] = conn.second;
+            auto* port_b = conn_proto->mutable_port_b();
+            std::vector<std::string> path_b;
+            relative_path_to_host(graph, host_b, path_b);
+            for (const auto& seg : path_b) {
+                port_b->add_path(seg);
+            }
+            port_b->set_tray_id(*tray_b);
+            port_b->set_port_id(*port_b_id);
+        }
+    }
+
+    return template_key;
+}
+
 // Method to emit deployment descriptor (one host per node in host_id order)
 void CablingGenerator::emit_deployment_descriptor(const std::string& output_path) const {
     deployment::proto::DeploymentDescriptor deployment_desc;
@@ -1696,7 +2128,7 @@ void CablingGenerator::emit_deployment_descriptor(const std::string& output_path
 }
 
 // Method to emit merged cabling descriptor
-void CablingGenerator::emit_cabling_descriptor(const std::string& output_path) const {
+void CablingGenerator::emit_cabling_descriptor(const std::string& output_path, bool hierarchical) const {
     cabling_generator::proto::ClusterDescriptor cluster_desc;
 
     // Only emit node descriptors that were explicitly present in source files
@@ -1717,16 +2149,33 @@ void CablingGenerator::emit_cabling_descriptor(const std::string& output_path) c
 
     // Convert root_instance to graph template
     if (root_instance_) {
-        auto& template_proto = (*cluster_desc.mutable_graph_templates())[root_instance_->template_name];
-        resolved_graph_to_protobuf(*root_instance_, &template_proto, node_templates_);
-
-        // Add root_instance with child_mappings
         auto* root_inst = cluster_desc.mutable_root_instance();
-        root_inst->set_template_name(root_instance_->template_name);
 
-        // Add child_mappings for all nodes (map node name -> host_id)
-        for (const auto& [name, node] : root_instance_->nodes) {
-            (*root_inst->mutable_child_mappings())[name].set_host_id(*node.host_id);
+        if (hierarchical) {
+            // Preserve the nested structure faithfully (one graph_template per graph instance).
+            // Single-level trees naturally produce the same output as the legacy path below.
+            emit_graph_template_recursive(
+                *root_instance_, {}, root_instance_->template_name, cluster_desc, root_inst, node_templates_);
+        } else if (root_instance_->subgraphs.empty()) {
+            // Single-level topology: emit node instance names directly (unchanged legacy behavior).
+            auto& template_proto = (*cluster_desc.mutable_graph_templates())[root_instance_->template_name];
+            root_inst->set_template_name(root_instance_->template_name);
+            resolved_graph_to_protobuf(*root_instance_, &template_proto, node_templates_);
+
+            // Add child_mappings for all nodes (map node name -> host_id)
+            for (const auto& [name, node] : root_instance_->nodes) {
+                (*root_inst->mutable_child_mappings())[name].set_host_id(*node.host_id);
+            }
+        } else {
+            // Nested topology: flatten the whole tree into a single-level, hostname-keyed descriptor.
+            // The legacy path above only serializes the root's direct leaf children, which for a deep
+            // hierarchy (e.g. a SuperPod template) yields an empty/invalid descriptor. Use the same
+            // "extracted_topology" template key that the CableGen web tool emits for flat descriptors.
+            static constexpr const char* kFlatTemplateName = "extracted_topology";
+            auto& template_proto = (*cluster_desc.mutable_graph_templates())[kFlatTemplateName];
+            root_inst->set_template_name(kFlatTemplateName);
+            flatten_resolved_graph_to_protobuf(
+                *root_instance_, deployment_hosts_, node_templates_, &template_proto, root_inst);
         }
     }
 
@@ -2123,9 +2572,8 @@ static bool compare_resolved_graph_instances(const ResolvedGraphInstance& lhs, c
 // Equality comparison operator
 bool CablingGenerator::operator==(const CablingGenerator& other) const {
     // Compare node_templates_
-    // NOTE: When merging torus types (e.g., X_TORUS + Y_TORUS), we create aliases,
-    // so we might have 2 keys (WH_GALAXY_X_TORUS, WH_GALAXY_Y_TORUS) pointing to the same merged template,
-    // while the reference has 1 key (WH_GALAXY_XY_TORUS). We need to compare the unique templates, not the keys.
+    // NOTE: Different keys can name identical templates (e.g. BH_GALAXY and BH_GALAXY_REV_AB),
+    // so compare the unique templates, not the keys.
 
     // Collect unique templates by content (using motherboard + boards + connections as key)
     auto get_unique_templates = [](const std::unordered_map<std::string, Node>& templates) {
@@ -2235,18 +2683,8 @@ void CablingGenerator::emit_cabling_guide_csv(const std::string& output_path, bo
 
         const auto& host1 = deployment_hosts_[host_id1];
         const auto& host2 = deployment_hosts_[host_id2];
-
-        // Create node_type strings with "_DEFAULT" suffix removed if present;
-        //  all the default connections are enumerated
-        const std::string suffix = "_DEFAULT";
-        std::string host1_node_type = host1.node_type;
-        if (host1_node_type.size() >= suffix.size() && host1_node_type.ends_with(suffix)) {
-            host1_node_type = host1_node_type.substr(0, host1_node_type.size() - suffix.size());
-        }
-        std::string host2_node_type = host2.node_type;
-        if (host2_node_type.size() >= suffix.size() && host2_node_type.ends_with(suffix)) {
-            host2_node_type = host2_node_type.substr(0, host2_node_type.size() - suffix.size());
-        }
+        const std::string& host1_node_type = host1.node_type;
+        const std::string& host2_node_type = host2.node_type;
 
         // Get arch from node
         // Assume arch for start and end are the same
@@ -2456,6 +2894,270 @@ void CablingGenerator::recreate_nodes_from_templates(ResolvedGraphInstance& grap
     for (auto& [subgraph_name, subgraph] : graph.subgraphs) {
         recreate_nodes_from_templates(*subgraph);
     }
+}
+
+namespace {
+
+// True if `suffix` matches the trailing segments of `instance_path` (relative match). An empty suffix
+// or one containing an empty segment matches nothing (rejects malformed filter paths).
+bool path_is_suffix(const std::vector<std::string>& suffix, const std::vector<std::string>& instance_path) {
+    if (suffix.empty() ||
+        std::any_of(suffix.begin(), suffix.end(), [](const std::string& segment) { return segment.empty(); }) ||
+        suffix.size() > instance_path.size()) {
+        return false;
+    }
+    size_t offset = instance_path.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (suffix[i] != instance_path[offset + i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string join_instance_path(const std::vector<std::string>& path) {
+    std::string joined;
+    for (const auto& key : path) {
+        joined += joined.empty() ? key : "/" + key;
+    }
+    return joined;
+}
+
+}  // namespace
+
+void CablingGenerator::apply_instance_filter(
+    const std::vector<std::vector<std::string>>& include_paths,
+    const std::vector<std::vector<std::string>>& exclude_paths) {
+    if (!root_instance_ || (include_paths.empty() && exclude_paths.empty())) {
+        return;
+    }
+
+    const auto& includes = include_paths;
+    const auto& excludes = exclude_paths;
+
+    std::set<HostId> kept_host_ids;
+    std::vector<bool> include_used(includes.size(), false);
+    std::vector<bool> exclude_used(excludes.size(), false);
+    // Full instance paths each filter matched (for logging + nested-lineage ambiguity detection).
+    std::vector<std::vector<std::vector<std::string>>> include_matches(includes.size());
+    std::vector<std::vector<std::vector<std::string>>> exclude_matches(excludes.size());
+
+    // A suffix-matched filter applies to its instance's whole subtree (carried via
+    // included/excluded_by_ancestor). Keep a leaf iff base-selected (or no include) and not excluded.
+    auto walk = [&](auto& self,
+                    const ResolvedGraphInstance& graph,
+                    std::vector<std::string>& prefix,
+                    bool included_by_ancestor,
+                    bool excluded_by_ancestor) -> void {
+        for (const auto& [name, is_node] : graph.children_order) {
+            prefix.push_back(name);
+            bool included_here = included_by_ancestor;
+            bool excluded_here = excluded_by_ancestor;
+            for (size_t i = 0; i < includes.size(); ++i) {
+                if (path_is_suffix(includes[i], prefix)) {
+                    include_used[i] = true;
+                    include_matches[i].push_back(prefix);
+                    included_here = true;
+                }
+            }
+            for (size_t i = 0; i < excludes.size(); ++i) {
+                if (path_is_suffix(excludes[i], prefix)) {
+                    exclude_used[i] = true;
+                    exclude_matches[i].push_back(prefix);
+                    excluded_here = true;
+                }
+            }
+            if (is_node) {
+                auto it = graph.nodes.find(name);
+                bool in_base = includes.empty() || included_here;
+                if (it != graph.nodes.end() && in_base && !excluded_here) {
+                    kept_host_ids.insert(it->second.host_id);
+                }
+            } else if (auto sit = graph.subgraphs.find(name); sit != graph.subgraphs.end()) {
+                self(self, *sit->second, prefix, included_here, excluded_here);
+            }
+            prefix.pop_back();
+        }
+    };
+    std::vector<std::string> prefix{root_instance_->template_name};
+    walk(walk, *root_instance_, prefix, false, false);
+
+    // A filter path that matched no instance (typo / wrong level) is an error.
+    std::vector<std::string> unmatched;
+    for (size_t i = 0; i < includes.size(); ++i) {
+        if (!include_used[i]) {
+            unmatched.push_back("include " + join_instance_path(includes[i]));
+        }
+    }
+    for (size_t i = 0; i < excludes.size(); ++i) {
+        if (!exclude_used[i]) {
+            unmatched.push_back("exclude " + join_instance_path(excludes[i]));
+        }
+    }
+    if (!unmatched.empty()) {
+        std::string msg = "Filter path(s) did not match any instance: " + unmatched[0];
+        for (size_t i = 1; i < unmatched.size(); ++i) {
+            msg += ", " + unmatched[i];
+        }
+        throw std::runtime_error(msg);
+    }
+    if (kept_host_ids.empty()) {
+        throw std::runtime_error("Instance filter selected no nodes");
+    }
+
+    // Log each filter's matches, and warn on nested-lineage ambiguity: a name matching both an instance and
+    // a descendant of it (e.g. 'node_0' -> 'sp_0/node_0' and 'sp_0/node_0/node_0'). Fan-out across distinct
+    // parents ('sp_0/node_0' and 'sp_1/node_0') is intended, not ambiguous.
+    auto report_filter = [](const char* kind,
+                            const std::vector<std::vector<std::string>>& filters,
+                            const std::vector<std::vector<std::vector<std::string>>>& matches) {
+        for (size_t i = 0; i < filters.size(); ++i) {
+            std::vector<std::string> joined_paths;
+            for (const auto& path : matches[i]) {
+                joined_paths.push_back(join_instance_path(path));
+            }
+            log_info(
+                tt::LogDistributed,
+                "Instance filter {} '{}' matched {} instance(s): {}",
+                kind,
+                join_instance_path(filters[i]),
+                joined_paths.size(),
+                fmt::join(joined_paths, ", "));
+            // Ambiguous iff one match is a strict path prefix of another (same lineage, name recurs).
+            bool nested = false;
+            for (size_t a = 0; a < matches[i].size() && !nested; ++a) {
+                for (size_t b = 0; b < matches[i].size(); ++b) {
+                    const auto& ancestor = matches[i][a];
+                    const auto& descendant = matches[i][b];
+                    if (a != b && ancestor.size() < descendant.size() &&
+                        std::equal(ancestor.begin(), ancestor.end(), descendant.begin())) {
+                        nested = true;
+                        break;
+                    }
+                }
+            }
+            if (nested) {
+                log_warning(
+                    tt::LogDistributed,
+                    "Instance filter {} '{}' is ambiguous: it matches nested instances on the same path (a match "
+                    "and a descendant of it), so a subtree is selected at more than one depth. Use a longer path "
+                    "to disambiguate. Matches: {}",
+                    kind,
+                    join_instance_path(filters[i]),
+                    fmt::join(joined_paths, ", "));
+            }
+        }
+    };
+    report_filter("include", includes, include_matches);
+    report_filter("exclude", excludes, exclude_matches);
+    log_info(tt::LogDistributed, "Instance filter selected {} node(s)", kept_host_ids.size());
+
+    // Prune structure: keep nodes whose host_id survived, and subgraphs with any surviving node.
+    auto prune = [&](auto& self, ResolvedGraphInstance& graph) -> bool {
+        std::vector<std::pair<std::string, bool>> new_order;
+        for (const auto& [name, is_node] : graph.children_order) {
+            if (is_node) {
+                auto it = graph.nodes.find(name);
+                if (it != graph.nodes.end() && kept_host_ids.contains(it->second.host_id)) {
+                    new_order.emplace_back(name, true);
+                } else {
+                    graph.nodes.erase(name);
+                }
+            } else if (auto sit = graph.subgraphs.find(name); sit != graph.subgraphs.end()) {
+                if (self(self, *sit->second)) {
+                    new_order.emplace_back(name, false);
+                } else {
+                    graph.subgraphs.erase(name);
+                }
+            }
+        }
+        graph.children_order = std::move(new_order);
+        return !graph.children_order.empty();
+    };
+    prune(prune, *root_instance_);
+
+    // Drop connections that cross out of the selection (keep only both-endpoints-selected).
+    auto prune_connections = [&](auto& self, ResolvedGraphInstance& graph) -> void {
+        for (auto& [port_type, connections] : graph.internal_connections) {
+            std::vector<PortConnection> kept;
+            for (const auto& conn : connections) {
+                if (kept_host_ids.contains(std::get<0>(conn.first)) &&
+                    kept_host_ids.contains(std::get<0>(conn.second))) {
+                    kept.push_back(conn);
+                }
+            }
+            connections = std::move(kept);
+        }
+        for (auto& [name, subgraph] : graph.subgraphs) {
+            self(self, *subgraph);
+        }
+    };
+    prune_connections(prune_connections, *root_instance_);
+
+    // Dense remap old_id -> 0..M-1. Host_ids are already dense in DFS order (reassign_host_ids_dfs ran
+    // at construction), so ascending kept_host_ids iteration preserves it. survivor_old_ids[new] = old.
+    std::map<HostId, HostId> remap;
+    std::vector<HostId> survivor_old_ids(kept_host_ids.begin(), kept_host_ids.end());
+    for (size_t new_id = 0; new_id < survivor_old_ids.size(); ++new_id) {
+        remap[survivor_old_ids[new_id]] = HostId(new_id);
+    }
+
+    // Apply the remap to nodes and connections, then rebuild per-instance lookups.
+    auto apply_remap = [&](auto& self, ResolvedGraphInstance& graph) -> void {
+        for (auto& [name, node] : graph.nodes) {
+            node.host_id = remap.at(node.host_id);
+        }
+        for (auto& [port_type, connections] : graph.internal_connections) {
+            for (auto& conn : connections) {
+                std::get<0>(conn.first) = remap.at(std::get<0>(conn.first));
+                std::get<0>(conn.second) = remap.at(std::get<0>(conn.second));
+            }
+        }
+        graph.endpoint_to_dest.clear();
+        graph.connection_pairs.clear();
+        for (const auto& [port_type, connections] : graph.internal_connections) {
+            for (const auto& conn : connections) {
+                graph.endpoint_to_dest[conn.first] = conn.second;
+                graph.endpoint_to_dest[conn.second] = conn.first;
+                graph.connection_pairs.insert(normalize_graph_connection(conn));
+            }
+        }
+        for (auto& [name, subgraph] : graph.subgraphs) {
+            self(self, *subgraph);
+        }
+    };
+    apply_remap(apply_remap, *root_instance_);
+
+    // Rebuild deployment_hosts_ to the survivors, indexed by the new dense host_id. The pre-filter
+    // list is host_id-indexed, so new id i is the old deployment_hosts_[survivor_old_ids[i]].
+    std::vector<Host> filtered_hosts;
+    filtered_hosts.reserve(survivor_old_ids.size());
+    for (const auto& old_id : survivor_old_ids) {
+        if (*old_id < deployment_hosts_.size()) {
+            filtered_hosts.push_back(deployment_hosts_[*old_id]);
+        }
+    }
+    deployment_hosts_ = std::move(filtered_hosts);
+
+    // Filter the already-computed channel connections to the kept set (both endpoints) and remap to
+    // the new host_ids, keeping chip_connections_ sorted.
+    std::vector<LogicalChannelConnection> kept_connections;
+    for (auto conn : chip_connections_) {
+        if (kept_host_ids.contains(conn.first.host_id) && kept_host_ids.contains(conn.second.host_id)) {
+            conn.first.host_id = remap.at(conn.first.host_id);
+            conn.second.host_id = remap.at(conn.second.host_id);
+            kept_connections.push_back(conn);
+        }
+    }
+    std::sort(kept_connections.begin(), kept_connections.end());
+    chip_connections_ = std::move(kept_connections);
+
+    populate_host_id_to_node();
+
+    log_info(
+        tt::LogDistributed,
+        "Instance filter selected {} node(s) from the cabling descriptor",
+        deployment_hosts_.size());
 }
 
 void CablingGenerator::reassign_host_ids_dfs() {

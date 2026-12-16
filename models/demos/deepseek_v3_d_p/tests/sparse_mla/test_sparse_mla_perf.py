@@ -1,327 +1,453 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""
-Tracy perf harness for the DeepSeek V3.2 MLA (DSA) chunked-prefill layer.
+"""Sparse MLA (DSA) chunked-prefill perf: host-observed time, untraced and traced. No device-side profiling:
+sparse MLA overlaps the indexer top-k and the KV gather on separate sub-devices, which per-program device times
+don't capture.
 
-Production scenario (defaults): process one **5k-token chunk** with **50k tokens already cached**,
-on the Galaxy **SP=8 × TP=4** mesh.
+Scenarios (Galaxy sizes; LoudBox and QuietBox scale the chunk and cache by SP/8 so each chip does Galaxy's work):
+  * warm: one chunk over a 50k cache.
+  * cold: every chunk from an empty cache up to the warm step, with real forwards that fill the caches.
+  * long: one chunk over a 500k cache.
 
-The test can also run on smaller Blackhole boxes by profiling a per-chip Galaxy slice:
-  * Galaxy   (32 chips): SP=8 × TP=4, chunk=5120, heads=128
-  * LoudBox  (8 chips):  SP=2 × TP=4, chunk=1280, heads=128
-  * QuietBox (4 chips):  SP=1 × TP=4, chunk=640,  heads=128
+Boxes and gate cases: perf_cases.py.
 
-That keeps the per-chip COMPUTE shapes equal to Galaxy: local query rows/chip (640), MLA heads/chip
-(32), indexer heads/chip (16). The indexer K-cache is replicated full-depth (50k) on every chip and the
-sparse SDPA is top-k-gated, so kernel timing is a faithful Galaxy proxy. CAVEAT: the KVPE cache is
-SP-sharded, so its per-chip depth is 50k/SP (50k on QuietBox, 25k on LoudBox, 6.25k on Galaxy) — per-chip
-KVPE footprint and any op that scales with KVPE depth are heavier on smaller boxes.
-No reference values: this just runs the real device forward and reports per-op device-kernel time.
-Multi-chip rows are device-collapsed (compute=max, collectives=avg across chips) via merge_device_rows
-so the reported time is per-step critical path, not the ~8× over-count of summing parallel device rows.
+test_sparse_mla_perf: the CI gate. Warm and long with the production scaled-FP8 KVPE cache (SPxTP-sharded), for
+GATE_CASES, each at its model's fabric packet size: K3.1 (last DSA layer's slot of 24), GLM-5.3 (last full indexer
+layer) and a GLM-5.3 shared layer (no indexer; reuses that layer's top-k). On LoudBox the cache is filled with
+distinct seeded synthetic chunks before timing so that the indexer scores the historical prefix. Untraced: fastest of
+10 after 10 warm-up (tests/measure). Traced: one timed replay of the captured trace. Each (case, box, scenario, mode)
+is gated two-sided against PERF_TARGETS_MS ± MARGIN[mode] (a case without targets only reports). Traced and untraced
+outputs must match (one extra untimed run of each, for triage). GLM-5.3 layers run inside a stage, as in the model, with the
+sparse KV plan and the next layer's prefix dispatch where the mesh supports the dispatch; one layer is timed.
 
-Two-test pattern (mirrors tests/nightly/blackhole/sdpa):
-  * test_mla_chunked_perf_impl  — the work to profile. Builds the v32 ttMLA, populates the index/KV
-    caches directly to stand in for the cached prefix (no warm-up forwards), then wraps a SINGLE
-    `chunk`-token forward in signpost("start"/"stop"). Run this under tracy.
-  * test_mla_chunked_perf       — the driver. Spawns the impl under tracy via run_device_profiler,
-    reads the device ops log for the signposted region, prints a per-op table, and writes a CSV.
+test_sparse_mla_real_data_perf: GLM-5.3 full and shared layers and Kimi-K3.1 DSA layers on a captured prompt. Galaxy
+8x4 gates 64K and 512K and reports 128K and 256K; its 4x4 subtorus reports all four. LoudBox reports 64K and 128K when
+the capture and checkpoint are available. All use the same absolute prompt positions and pretrained indexer layers (the
+median and maximum distinct KV rows on Galaxy at long context). A full layer runs the model's path: from its model's
+cutoff, top-k then the dispatch instead of top-k beside the gather, decided on device and checked against the
+host-decided path.
 
-Run (Blackhole Galaxy/LoudBox/QuietBox):
-    pytest -m perf models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_mla_chunked_perf -s
-
-Knobs (env): DS_PERF_CACHE (default 51200), DS_PERF_CHUNK (default 5120), DS_PERF_CSV.
-DS_PERF_CHUNK is the Galaxy-global target chunk; smaller boxes scale the measured chunk by SP/8.
-
-NOTE: caches are POPULATED directly (random index keys; KVPE left at init) rather than warmed with
-real chunks — only op shapes/timing matter here, not values. The indexer rope now scales from the HF
-config (mla.py), so `config.max_seq_len = total` is enough for a 50k+ context (no manual rope bump).
+test_mla_chunked_perf: the exploration matrix (QuietBox, LoudBox, Galaxy; skipped on CI), reports only.
+GLM-5.3 (last full indexer layer, as a stage) and K3.1 x warm/cold/long x sparse with a BF16 or
+scaled-FP8 cache / dense ring-MLA baseline. Narrow with -k, e.g. -k "glm_5_3 and cold and kv_scaled_fp8".
 """
 
-import copy
 import os
-from dataclasses import dataclass
-from unittest import mock
+import time
 
-import pandas as pd
 import pytest
-from loguru import logger
-from ttnn.device import is_blackhole
+import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_plugin import is_marker_explicitly_selected
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import make_hidden
-from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
-from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
-from models.demos.deepseek_v3_d_p.utils.test_utils import WH_WORKER_L1_SIZE
-
-CACHE_TOKENS = int(os.environ.get("DS_PERF_CACHE", 51200))  # 50 * 1024 already cached
-CHUNK_TOKENS = int(os.environ.get("DS_PERF_CHUNK", 5120))  # 5 * 1024 processed this step
-SUBDIR = "deepseek_v32_sparse_mla_perf"
-CSV_OUT = os.environ.get("DS_PERF_CSV", "deepseek_v32_sparse_mla_perf.csv")
-
-pytestmark = pytest.mark.perf
-
-GALAXY_SP = 8
-GALAXY_TP = 4
-GALAXY_NUM_HEADS = 128
-GALAXY_INDEX_HEADS = 64
-INDEX_HEAD_DIM = 128
-
-
-@dataclass(frozen=True)
-class PerfWorkload:
-    system_name: str
-    num_devices: int
-    mesh_shape: tuple[int, int]
-    cache_tokens: int
-    chunk_tokens: int
-    num_attention_heads: int
-    index_n_heads: int
-
-    @property
-    def sp(self) -> int:
-        return self.mesh_shape[0]
-
-    @property
-    def tp(self) -> int:
-        return self.mesh_shape[1]
-
-    @property
-    def id(self) -> str:
-        return f"{self.system_name.lower()}_sp{self.sp}xtp{self.tp}"
-
-
-_SYSTEM_BY_DEVICE_COUNT = {
-    4: ("QuietBox", (1, 4)),
-    8: ("LoudBox", (2, 4)),
-    32: ("Galaxy", (8, 4)),
-}
-
-
-def _exact_div(numerator: int, denominator: int, label: str) -> int:
-    if numerator % denominator != 0:
-        raise ValueError(f"{label}={numerator} must be divisible by {denominator}")
-    return numerator // denominator
-
-
-def _detect_perf_workload() -> tuple[PerfWorkload, str | None]:
-    num_devices = detect_num_devices()
-    system = _SYSTEM_BY_DEVICE_COUNT.get(num_devices)
-    if system is None:
-        placeholder = PerfWorkload("unsupported", num_devices, (1, 1), CACHE_TOKENS, CHUNK_TOKENS, 32, 16)
-        return placeholder, (
-            "DeepSeek V3.2 sparse MLA perf supports Blackhole QuietBox/LoudBox/Galaxy only "
-            f"(detected {num_devices} chips)"
-        )
-
-    system_name, mesh_shape = system
-    sp, tp = mesh_shape
-    local_chunk = _exact_div(CHUNK_TOKENS, GALAXY_SP, "DS_PERF_CHUNK")
-    local_heads = _exact_div(GALAXY_NUM_HEADS, GALAXY_TP, "GALAXY_NUM_HEADS")
-    local_index_heads = _exact_div(GALAXY_INDEX_HEADS, GALAXY_TP, "GALAXY_INDEX_HEADS")
-    workload = PerfWorkload(
-        system_name=system_name,
-        num_devices=num_devices,
-        mesh_shape=mesh_shape,
-        cache_tokens=CACHE_TOKENS,
-        chunk_tokens=local_chunk * sp,
-        num_attention_heads=local_heads * tp,
-        index_n_heads=local_index_heads * tp,
-    )
-    return workload, None
-
-
-PERF_WORKLOAD, PERF_SKIP_REASON = _detect_perf_workload()
-
-
-@pytest.fixture(autouse=True, scope="module")
-def _require_perf(request):
-    if is_marker_explicitly_selected(request.config, "perf"):
-        return
-    pytest.skip("sparse MLA perf tests require explicit marker selection: pytest -m perf")
-
-
-# ============================================================================
-# Inner: the work to profile (run under tracy by the driver below)
-# ============================================================================
-@pytest.mark.parametrize("mesh_device", [PERF_WORKLOAD.mesh_shape], ids=[PERF_WORKLOAD.id], indirect=True)
-@pytest.mark.parametrize(
-    "device_params",
-    [
-        {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-            "worker_l1_size": ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE if is_blackhole() else WH_WORKER_L1_SIZE,
-        }
-    ],
-    ids=["line"],
-    indirect=True,
+from models.common.utility_functions import comp_pcc, skip_with_llk_assert, skip_with_watcher
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.timing import time_untraced
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, time_traced
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
+    BOX,
+    GATE_CASES,
+    LONG_CACHE_TOKENS,
+    REAL_DATA_CASES,
+    SCENARIO_CACHE_TOKENS,
+    WARM_CACHE_TOKENS,
+    build_sparse_perf_case,
+    detect_box,
+    gate_params,
+    real_data_for,
+    real_data_params,
 )
-@pytest.mark.parametrize("variant", ["deepseek_v32"], indirect=True, ids=["deepseek_v32"])
-@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test — skip on CI")
-@pytest.mark.timeout(0)
-def test_mla_chunked_perf_impl(mesh_device, device_params, variant, config_only):
-    from tracy import signpost
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
+from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
-    if PERF_SKIP_REASON:
-        pytest.skip(PERF_SKIP_REASON)
+MODES = ("untraced", "traced")
+# Host time in ms through device synchronization for one chunk. Each tuple contains
+# warm untraced, warm traced, long untraced and long traced times, in that order.
+# Untraced uses the fastest sample. Traced uses the replay time.
+_TARGETS_MS = {
+    "Galaxy": {
+        "kimi_k3_1": (1.84, 1.61, 3.55, 3.38),
+        "glm_5_3": (1.84, 1.62, 3.36, 3.22),
+        "glm_5_3-no_indexer": (1.39, 1.06, 1.39, 1.06),
+    },
+    "Galaxy 4x4": {
+        "kimi_k3_1": (1.91, 1.69, 3.82, 3.65),
+        "glm_5_3": (2.49, 2.16, 3.97, 3.56),
+        "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
+    },
+    "Galaxy 4x4 subtorus": {
+        "kimi_k3_1": (2.42, 2.24, 4.05, 3.85),
+        "glm_5_3": (1.65, 1.55, 3.32, 3.43),
+        "glm_5_3-no_indexer": (1.23, 0.99, 1.25, 1.02),
+    },
+    "LoudBox": {
+        # With a populated, seeded synthetic prefix.
+        "kimi_k3_1": (1.65, 1.60, 2.96, 2.89),
+        "glm_5_3": (1.68, 1.48, 3.02, 2.84),
+        "glm_5_3-no_indexer": (1.24, 1.23, 2.16, 2.16),
+    },
+}
+# Subtorus cases with host or run variation above the default margin, keyed by
+# (case, box, scenario, mode).
+MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untraced"): 0.10} | {
+    ("glm_5_3", "Galaxy 4x4 subtorus", scenario, mode): 0.08 for scenario in ("warm", "long") for mode in MODES
+}
+# Galaxy 8x4 gates (untraced, traced) at 64k and 512k. The other lengths and subtorus only report.
+REAL_GATED = ("64k", "512k")
+_REAL_TARGETS_MS = {
+    "glm_5_3": {
+        "L58-median": (2.03, 1.82, 4.00, 3.80),
+        "L42-max": (2.15, 1.91, 5.24, 5.07),
+    },
+    "glm_5_3-no_indexer": {
+        "L58-median": (1.47, 1.11, 1.68, 1.21),
+        "L42-max": (1.59, 1.22, 2.28, 1.93),
+    },
+    "kimi_k3_1": {
+        "L31-median": (2.04, 1.84, 4.03, 3.82),
+        "L11-max": (2.07, 1.89, 4.47, 4.26),
+    },
+}
+PERF_TARGETS_MS = {
+    (case, box, scenario, mode): ms
+    for box, rows in _TARGETS_MS.items()
+    for case, row in rows.items()
+    for (scenario, mode), ms in zip([(s, m) for s in SCENARIO_CACHE_TOKENS for m in MODES], row)
+} | {
+    (case, "Galaxy", f"real_{layer}_{data}", mode): ms
+    for case, layers in _REAL_TARGETS_MS.items()
+    for layer, row in layers.items()
+    for (data, mode), ms in zip([(d, m) for d in REAL_GATED for m in MODES], row)
+}
+# Traced output must match the untraced output of the same forward.
+TRACE_PCC = 0.9999
+CI_RUN = os.environ.get("CI") == "true"
 
-    cache, chunk = PERF_WORKLOAD.cache_tokens, PERF_WORKLOAD.chunk_tokens
-    total = cache + chunk
-    sp_axis, tp_axis = 0, 1
-    sp, tp = mesh_device.shape
-    assert (sp, tp) == PERF_WORKLOAD.mesh_shape, f"expected mesh {PERF_WORKLOAD.mesh_shape}, got {(sp, tp)}"
-    assert cache % chunk == 0, f"cache {cache} must be a whole number of {chunk}-token chunks"
-    assert total % sp == 0 and (total // sp) % 32 == 0, f"total {total} must be tile-aligned per SP={sp} chip"
-    assert (
-        PERF_WORKLOAD.num_attention_heads // tp == GALAXY_NUM_HEADS // GALAXY_TP
-    ), "local MLA heads/chip must match Galaxy"
 
-    config = copy.deepcopy(config_only)
-    config.max_seq_len = total  # rope-table / buffer length (same hack as the correctness tests)
-    config.num_attention_heads = PERF_WORKLOAD.num_attention_heads
-    if hasattr(config, "num_key_value_heads"):
-        config.num_key_value_heads = PERF_WORKLOAD.num_attention_heads
-    config.index_n_heads = PERF_WORKLOAD.index_n_heads
-    config.index_head_dim = getattr(config, "index_head_dim", INDEX_HEAD_DIM)
-    config.index_topk = getattr(config, "index_topk", 2048)
-    config.index_rope_interleave = getattr(config, "index_rope_interleave", False)
-    weights = random_mla_weights(config)
+def _device_tensors(tensor):
+    return [ttnn.to_torch(t) for t in ttnn.get_device_tensors(tensor)]
 
-    # Indexer rope now scales from config.max_seq_len (set above) — no manual bump needed.
-    mla = ttMLA(
-        config,
-        dict(weights),
-        mesh_device,
-        layer_idx=0,
-        seq_len=total,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        is_chunked=True,
-        layer_num=1,
-    )
 
-    rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(total, chunk)
-    kvpe_cache = init_kvpe_cache(
-        kvpe_cache_head_dim=config.kv_lora_rank + config.qk_rope_head_dim,
-        mesh_device=mesh_device,
-        seq_len=total,
-        mesh_shape=list(mesh_device.shape),
-        sp_axis=sp_axis,
-        num_kvpe_cache_layers=1,
-    )
-
-    # Block-cyclic indexer key cache: allocated externally (same ownership as the KVPE cache) and passed
-    # into forward. Left at its zero init — for a profiling proxy the cache CONTENTS don't affect op
-    # shapes/timing (the gather + score always cover the full `total`-length prefix), so representing the
-    # `cache` already-processed tokens needs no warm-up write. The KVPE cache is likewise left at init.
-    index_kv_cache = init_kvpe_cache(
-        kvpe_cache_head_dim=mla._indexer.index_args.index_head_dim,
-        mesh_device=mesh_device,
-        seq_len=total,
-        mesh_shape=list(mesh_device.shape),
-        sp_axis=sp_axis,
-        num_kvpe_cache_layers=1,
-        num_users=1,
-        dtype=ttnn.bfloat8_b,
-    )
-
-    hidden = make_hidden(chunk, config.hidden_size, seed=42)  # only the measured chunk
-    shard_dims = [None, None]
-    shard_dims[tp_axis], shard_dims[sp_axis] = -1, -2
-    tt_x = ttnn.from_torch(
-        hidden[:, :chunk].unsqueeze(0),
+def _metadata_scalar(mesh_device, value):
+    """A replicated 1-element uint32 DRAM tensor, as the runtime's per-chunk metadata."""
+    return ttnn.from_torch(
+        torch.tensor([value], dtype=torch.int64).reshape(1, 1, 1, 1),
         device=mesh_device,
-        dtype=ttnn.bfloat16,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        layout=ttnn.TILE_LAYOUT,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
     )
 
-    logger.info(
-        f"profiling {PERF_WORKLOAD.system_name} proxy: one {chunk}-token chunk @ {cache}-token cache "
-        f"(end_pos={total}) on SP={sp}×TP={tp}; local chunk={chunk // sp}, "
-        f"local MLA heads={config.num_attention_heads // tp}, local indexer heads={config.index_n_heads // tp}"
-    )
-    signpost("start")
-    out = mla.forward(tt_x, rope, kvpe_cache, actual_start=cache, index_kv_cache=index_kv_cache)
+
+def _time_untraced(mesh_device, case, start, repeat=None):
+    """Untraced samples (ms) and the last timed forward's per-device output; appends one more, untimed forward's
+    output to `repeat`, if given."""
+    samples, out = time_untraced(lambda: case.forward(start), lambda: ttnn.synchronize_device(mesh_device))
+    reference = _device_tensors(out)
     ttnn.deallocate(out)
-    ttnn.synchronize_device(mesh_device)
-    signpost("stop")
+    if repeat is not None:
+        out = case.forward(start)
+        repeat.append(_device_tensors(out))
+        ttnn.deallocate(out)
+    return samples, reference
+
+
+def _time_traced(mesh_device, case, start, repeat=None):
+    """One timed replay (ms) and the trace's per-device output; replays once more, untimed, into `repeat`, if given."""
+    with TracedStep(
+        mesh_device,
+        lambda: case.forward(start),
+        attach=case.mla.set_trace_controller,
+        detach=lambda: case.mla.set_trace_controller(None),
+    ) as traced:
+        traced.capture()
+        samples = time_traced(traced)
+        out = _device_tensors(traced.output)
+        if repeat is not None:
+            traced.replay()
+            repeat.append(_device_tensors(traced.output))
+        return samples, out
+
+
+@skip_with_llk_assert("LLK assertions perturb kernel timing")
+@skip_with_watcher("Watcher perturbs kernel timing")
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(
+    "mesh_device, device_params, variant, case_name",
+    gate_params(),
+    indirect=["mesh_device", "device_params", "variant"],
+)
+@pytest.mark.parametrize("scenario", list(SCENARIO_CACHE_TOKENS))
+def test_sparse_mla_perf(request, mesh_device, device_params, variant, case_name, config_only, scenario):
+    box = BOX.name
+    shared_layer = GATE_CASES[case_name][1]
+    label = f"{case_name} sparse MLA {box} {scenario}"
+    if box.startswith("Galaxy"):
+        require_high_power(f"{label} perf")
+    chunk = BOX.chunk
+    cache = BOX.cache_tokens(SCENARIO_CACHE_TOKENS[scenario])
+    case = build_sparse_perf_case(
+        mesh_device,
+        variant,
+        config_only,
+        cache=cache,
+        chunk=chunk,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        shared_layer=shared_layer,
+        sp_axis=BOX.sp_axis,
+        fill_synthetic_prefix=box == "LoudBox",
+    )
+    _measure_and_gate(
+        request,
+        mesh_device,
+        device_params,
+        variant,
+        case,
+        case_name=case_name,
+        label=label,
+        scenario=scenario,
+        cache=cache,
+        weights="random",
+    )
+
+
+def _measure_and_gate(
+    request, mesh_device, device_params, variant, case, *, case_name, label, scenario, cache, weights
+):
+    """Times the chunk after `cache` untraced and traced, reports both, and gates them against PERF_TARGETS_MS (a
+    (case, box, scenario, mode) without a target only reports) and the traced output against the untraced one."""
+    box, chunk = BOX.name, BOX.chunk
+    clock = hold_full_cpu_clock()
+    request.addfinalizer(clock.restore)
+    print(f"{label} host: {clock.status}")
+    samples = {}
+    eager_repeat, traced_repeat = [], []
+    samples["untraced"], eager_out = _time_untraced(mesh_device, case, cache, eager_repeat)
+    samples["traced"], traced_out = _time_traced(mesh_device, case, cache, traced_repeat)
+
+    def min_pcc(xs, ys):
+        return min(comp_pcc(a, b, TRACE_PCC)[1] for a, b in zip(xs, ys))
+
+    trace_pcc = min_pcc(eager_out, traced_out)
+    results = {}
+    for mode in MODES:
+        measured, target = min(samples[mode]), PERF_TARGETS_MS.get((case_name, box, scenario, mode))
+        margin = MARGIN_OVERRIDES.get((case_name, box, scenario, mode), MARGIN[mode])
+        results[mode] = (samples[mode], measured, target, margin)
+        emit_perf_metrics(
+            f"{case_name.replace('-', '_')}_sparse_mla_{box.lower().replace(' ', '_')}_{scenario}_{mode}",
+            f"{label} ({mode})",
+            {
+                "box": box,
+                "mesh": f"{BOX.mesh[0]}x{BOX.mesh[1]}",
+                "sp_axis": BOX.sp_axis,
+                "scenario": scenario,
+                "mode": mode,
+                "chunk_tokens": chunk,
+                "cache_tokens": cache,
+                "fabric": device_params["fabric_config"].name,
+                "fabric_payload_bytes": model_fabric_payload(variant.name),
+                "kv_cache_format": "scaled_fp8",
+                "weights": weights,
+                **(
+                    {"distinct_historical_rows_chip0": case.distinct_historical_rows_chip0}
+                    if case.distinct_historical_rows_chip0 is not None
+                    else {}
+                ),
+                "samples_ms": samples[mode],
+                "measured_ms": measured,
+                "target_ms": target,
+                "margin_pct": margin * 100.0,
+                "within_band": target is not None and band_failure(mode, measured, target, margin) is None,
+            },
+        )
+    correctness = []
+    if trace_pcc < TRACE_PCC:
+        # Within-mode repeatability, for triage: if both pairs match, that suggests a consistent eager/trace
+        # discrepancy; a pair that does not match means that mode failed this repeatability check.
+        correctness.append(
+            f"traced output differs from untraced: min per-device PCC {trace_pcc:.6f} (eager vs eager "
+            f"{min_pcc(eager_repeat[0], eager_out):.6f}, replay vs replay {min_pcc(traced_repeat[0], traced_out):.6f})"
+        )
+    gate(label, results, correctness=correctness)
+
+
+@skip_with_llk_assert("LLK assertions perturb kernel timing")
+@skip_with_watcher("Watcher perturbs kernel timing")
+@pytest.mark.timeout(3600)  # 512k fills its caches with 100 untraced chunk forwards first
+@pytest.mark.parametrize(
+    "mesh_device, device_params, variant, case_name, layer, data",
+    real_data_params(),
+    indirect=["mesh_device", "device_params", "variant"],
+)
+def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant, case_name, layer, data, config_only):
+    real_data = real_data_for(variant.name, layer)
+    if reason := real_data.missing():
+        # Galaxy CI gates the real prompt. LoudBox always gates the filled synthetic prefix.
+        (pytest.fail if CI_RUN and BOX.name == "Galaxy" else pytest.skip)(reason)
+    cache, shared_layer = REAL_DATA_CASES[data], GATE_CASES[case_name][1]
+    label = f"{case_name} sparse MLA {BOX.name} real {layer} {data}"
+    if BOX.name == "Galaxy":
+        require_high_power(f"{label} perf")
+    case = build_sparse_perf_case(
+        mesh_device,
+        variant,
+        config_only,
+        cache=cache,
+        chunk=BOX.chunk,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        shared_layer=shared_layer,
+        sp_axis=BOX.sp_axis,
+        real_data=real_data,
+    )
+    cutoff = case.mla._full_layers_from
+    if cutoff is not None:
+        # The model's path: a forward with a chunk at or past the cutoff runs the gated path, whose gather, plan and
+        # dispatch read the chunk start on device (metadata); it must match the host-decided path.
+        reference = case.forward(cache)  # (no metadata: gather before the cutoff, top-k then dispatch from it)
+        reference_out = _device_tensors(reference)
+        ttnn.deallocate(reference)
+        case.mla._dispatch.full_layers_dispatch = cache >= cutoff
+        case.metadata = tuple(_metadata_scalar(mesh_device, v) for v in (0, cache, cache + BOX.chunk))
+        out = case.forward(cache)
+        pcc = min(comp_pcc(a, b, TRACE_PCC)[1] for a, b in zip(reference_out, _device_tensors(out)))
+        ttnn.deallocate(out)
+        assert pcc >= TRACE_PCC, f"{label}: on-device path differs from the host-decided one: min PCC {pcc:.6f}"
+    _measure_and_gate(
+        request,
+        mesh_device,
+        device_params,
+        variant,
+        case,
+        case_name=case_name,
+        label=label,
+        scenario=f"real_{layer}_{data}",
+        cache=cache,
+        weights="random, reusing a pretrained full layer's top-k" if shared_layer else "pretrained",
+    )
 
 
 # ============================================================================
-# Outer: drive the impl under tracy, post-process, print + write CSV
+# Exploration matrix: every variant x scenario x cache/attention case, host time only, no gate.
 # ============================================================================
-@pytest.mark.skipif(os.environ.get("CI") == "true", reason="perf test — run locally with tracy")
-@pytest.mark.timeout(0)
-def test_mla_chunked_perf():
-    from tracy.process_model_log import run_device_profiler
+# cold: forward every chunk start=0,chunk,...,cache from empty caches (the last is the warm step); the region
+# spans all chunks, so it is the whole cold-start prefill cost.
+COLD_CACHE_TOKENS = WARM_CACHE_TOKENS
+MATRIX_SCENARIOS = {"warm": WARM_CACHE_TOKENS, "cold": COLD_CACHE_TOKENS, "long": LONG_CACHE_TOKENS}
+MATRIX_VARIANTS = ("glm_5_3", "kimi_k3_1")
+# (id, attn_mode, kv_cache_format, tp_shard_kv). Dense ring MLA keeps its tiled BFP8 cache and has no dedup.
+MATRIX_CASES = (
+    ("sparse-kv_bf16", "sparse", MlaKvCacheFormat.BF16_RM, True),
+    ("sparse-kv_scaled_fp8", "sparse", MlaKvCacheFormat.SCALED_FP8, True),
+    ("dense", "dense", MlaKvCacheFormat.BF16_RM, False),
+)
+_MATRIX_BOX = detect_box(detect_num_devices(), matrix=True)
 
-    if PERF_SKIP_REASON:
-        pytest.skip(PERF_SKIP_REASON)
 
-    # merge_device_rows: the deepseek_v3_d_p / tt_transformers convention for collapsing the device
-    # dimension of a multi-chip Tracy ops log (see models/demos/deepseek_v3_d_p/utils/perf_utils.py).
-    from models.tt_transformers.tests.test_utils import merge_device_rows
-    from tests.nightly.sdpa_perf_utils import post_process_ops_log
+def _matrix_case_runs(variant: str, scenario: str, case_id: str) -> bool:
+    """Kimi-K3.1 runs its production cache (scaled FP8) everywhere; its comparison points only in long."""
+    return variant != "kimi_k3_1" or case_id == "sparse-kv_scaled_fp8" or scenario == "long"
 
-    # The impl is skipif(CI=="true"); CI=false in the subprocess lets it run there (mirrors the
-    # tests/nightly/blackhole/sdpa perf pattern). The driver itself opens no device, so when the gate is
-    # run by node-id only the tracy subprocess opens the board — no parent CHIP_IN_USE lock contention.
-    command = (
-        "pytest -m perf models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py"
-        "::test_mla_chunked_perf_impl"
-    )
-    with mock.patch.dict(os.environ, {"CI": "false"}):
-        run_device_profiler(command, SUBDIR, device_analysis_types=["device_kernel_duration"])
 
-    dur_col = "DEVICE KERNEL DURATION [ns]"
-    # Rows between signpost("start") and signpost("stop") = the measured chunk's device ops, with ONE
-    # ROW PER (op call × mesh chip). On the selected SP×TP mesh every op runs across chips in parallel,
-    # so the raw rows must NOT be summed — that over-counts wall-clock by ~num_devices. Collapse
-    # the device dimension to one row per logical op call with the standard merge_device_rows rule:
-    #   * compute ops -> MAX duration across chips (the slowest chip gates the step = critical path)
-    #   * collectives -> AVG duration across chips (all chips run the same collective together)
-    df = post_process_ops_log(SUBDIR, has_signposts=True)
-    df[dur_col] = pd.to_numeric(df[dur_col], errors="coerce")
-    df = merge_device_rows(df)  # filters to tt_dnn_device rows internally
-    assert len(df), "no device ops in the signposted region — was the impl skipped (wrong device count)?"
-
-    total_ns = df[dur_col].sum()
-    by_op = (
-        df.groupby("OP CODE")[dur_col]
-        .agg(count="count", total_ns="sum", avg_ns="mean")
-        .sort_values("total_ns", ascending=False)
-    )
-    by_op["pct"] = 100.0 * by_op["total_ns"] / total_ns
-
-    # Manual formatting (pandas to_string can truncate long tables) — print every op.
-    header = f"{'OP CODE':<44}{'count':>7}{'total_ms':>12}{'avg_us':>12}{'pct':>8}"
-    rows = [
-        f"{op:<44}{int(r['count']):>7}{r['total_ns']/1e6:>12.3f}{r['avg_ns']/1e3:>12.1f}{r['pct']:>7.1f}%"
-        for op, r in by_op.iterrows()
-    ]
-    table = "\n".join(
-        [
-            f"DeepSeek V3.2 MLA chunked perf — {PERF_WORKLOAD.system_name} proxy "
-            f"{PERF_WORKLOAD.chunk_tokens}-tok chunk @ {PERF_WORKLOAD.cache_tokens}-tok cache, "
-            f"SP={PERF_WORKLOAD.sp}×TP={PERF_WORKLOAD.tp}",
-            f"Galaxy target: {CHUNK_TOKENS}-tok chunk @ {CACHE_TOKENS}-tok cache, SP=8×TP=4; "
-            f"local chunk={CHUNK_TOKENS // GALAXY_SP}, local MLA heads={GALAXY_NUM_HEADS // GALAXY_TP}",
-            f"critical-path device-kernel time over the chunk (device-collapsed: compute=max, "
-            f"collectives=avg across chips): {total_ns/1e6:.3f} ms across {int(by_op['count'].sum())} op calls",
-            header,
-            "-" * len(header),
-            *rows,
+def _matrix_params():
+    if _MATRIX_BOX is None:
+        return [
+            pytest.param(
+                (8, 4),
+                {},
+                "glm_5_3",
+                "warm",
+                "sparse",
+                MlaKvCacheFormat.SCALED_FP8,
+                True,
+                marks=pytest.mark.skip(reason="sparse MLA perf runs on Blackhole QuietBox, LoudBox and Galaxy only"),
+            )
         ]
-    )
-    logger.info("\n" + table)
-    print("\n" + table)  # ensure full table reaches stdout even if logging is filtered
+    params = []
+    for variant in MATRIX_VARIANTS:
+        dp = _MATRIX_BOX.device_params(
+            fabric_payload_size=model_fabric_payload(variant),
+            worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
+            trace_region_size=16 * 1024 * 1024,
+        )
+        for scenario in MATRIX_SCENARIOS:
+            for case_id, attn_mode, kv_cache_format, tp_shard_kv in MATRIX_CASES:
+                if _matrix_case_runs(variant, scenario, case_id):
+                    params.append(
+                        pytest.param(
+                            _MATRIX_BOX.mesh,
+                            dp,
+                            variant,
+                            scenario,
+                            attn_mode,
+                            kv_cache_format,
+                            tp_shard_kv,
+                            id=f"{_MATRIX_BOX.id}-{variant}-{scenario}-{case_id}",
+                        )
+                    )
+    return params
 
-    by_op.reset_index().to_csv(CSV_OUT, index=False)
-    logger.info(f"per-op CSV written to {os.path.abspath(CSV_OUT)}")
+
+@skip_with_llk_assert("LLK assertions perturb kernel timing")
+@skip_with_watcher("Watcher perturbs kernel timing")
+@pytest.mark.skipif(CI_RUN, reason="exploration matrix; CI runs test_sparse_mla_perf")
+@pytest.mark.timeout(0)
+@pytest.mark.parametrize(
+    "mesh_device, device_params, variant, scenario, attn_mode, kv_cache_format, tp_shard_kv",
+    _matrix_params(),
+    indirect=["mesh_device", "device_params", "variant"],
+)
+def test_mla_chunked_perf(
+    mesh_device, device_params, variant, config_only, scenario, attn_mode, kv_cache_format, tp_shard_kv
+):
+    """Host time of one chunk (warm, long) or of the whole cold fill, untraced and traced. Reports only."""
+    chunk = _MATRIX_BOX.chunk
+    cache = _MATRIX_BOX.cache_tokens(MATRIX_SCENARIOS[scenario])
+    case = build_sparse_perf_case(
+        mesh_device,
+        variant,
+        config_only,
+        cache=cache,
+        chunk=chunk,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        attn_mode=attn_mode,
+        kv_cache_format=kv_cache_format,
+        tp_shard_kv=tp_shard_kv,
+        sp_axis=_MATRIX_BOX.sp_axis,
+    )
+    label = f"{_MATRIX_BOX.name} {variant.name} {scenario} {attn_mode}"
+    if attn_mode == "sparse":
+        label += f" {kv_cache_format.name} {'tp-sharded' if tp_shard_kv else 'tp-replicated'} KV"
+
+    if scenario != "cold":
+        untraced, _ = _time_untraced(mesh_device, case, cache)
+        traced, _ = _time_traced(mesh_device, case, cache)
+        print(f"\n{label}: untraced {min(untraced):.3f} ms (fastest of {len(untraced)}), traced {traced[0]:.3f} ms")
+        return
+
+    # cold: one untimed fill compiles every start; then one timed untraced fill, then each chunk traced.
+    starts = list(range(0, cache + chunk, chunk))
+    for start in starts:
+        ttnn.deallocate(case.forward(start))
+    ttnn.synchronize_device(mesh_device)
+    untraced_rows = []
+    for start in starts:
+        t0 = time.perf_counter()
+        out = case.forward(start)
+        ttnn.synchronize_device(mesh_device)
+        untraced_rows.append((time.perf_counter() - t0) * 1e3)
+        ttnn.deallocate(out)
+    traced_rows = [_time_traced(mesh_device, case, start)[0][0] for start in starts]
+    rows = list(zip(starts, untraced_rows, traced_rows))
+    print(
+        f"\n{label}: {len(starts)} chunks, untraced {sum(r[1] for r in rows):.3f} ms, "
+        f"traced {sum(r[2] for r in rows):.3f} ms"
+    )
+    for start, untraced_ms, traced_ms in rows:
+        print(f"  cache depth {start:>7}: untraced {untraced_ms:.3f} ms, traced {traced_ms:.3f} ms")

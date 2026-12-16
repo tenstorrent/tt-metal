@@ -85,7 +85,7 @@ TEST_F(MatmulsTest, MatMulNoTranspose) {
     auto t_b = core::from_xtensor(b, &autograd::ctx().get_device());
 
     // Compute the result using the ttnn op.
-    auto t_y = matmul(t_a, t_b, false, false);
+    auto t_y = ttnn_fixed::matmul(t_a, t_b, false, false);
     xt::xarray<float> y = core::to_xtensor(t_y);
 
     // Compute the expected result using xtensor goldens.
@@ -101,7 +101,7 @@ TEST_F(MatmulsTest, MatMulTransposeA) {
     auto t_b = core::from_xtensor(b, &autograd::ctx().get_device());
 
     // Use transpose_a = true.
-    auto t_y = matmul(t_a, t_b, true, false);
+    auto t_y = ttnn_fixed::matmul(t_a, t_b, true, false);
     xt::xarray<float> y = core::to_xtensor(t_y);
 
     // Expected: (a^T) * b.
@@ -117,7 +117,7 @@ TEST_F(MatmulsTest, MatMulTransposeB) {
     auto t_b = core::from_xtensor(b, &autograd::ctx().get_device());
 
     // Use transpose_b = true.
-    auto t_y = matmul(t_a, t_b, false, true);
+    auto t_y = ttnn_fixed::matmul(t_a, t_b, false, true);
     xt::xarray<float> y = core::to_xtensor(t_y);
 
     // Expected: a * (b^T).
@@ -133,7 +133,7 @@ TEST_F(MatmulsTest, MatMulTransposeBoth) {
     auto t_b = core::from_xtensor(b, &autograd::ctx().get_device());
 
     // Use both transpositions.
-    auto t_y = matmul(t_a, t_b, true, true);
+    auto t_y = ttnn_fixed::matmul(t_a, t_b, true, true);
     xt::xarray<float> y = core::to_xtensor(t_y);
 
     // Expected: (a^T) * (b^T).
@@ -154,8 +154,8 @@ TEST_F(MatmulsTest, MatMulBackwardNoTranspose) {
 
     // Compute the backward pass.
     auto grads = matmul_backward(t_a, t_b, t_out_grad, false, false);
-    xt::xarray<float> grad_a = core::to_xtensor(grads.first);
-    xt::xarray<float> grad_b = core::to_xtensor(grads.second);
+    xt::xarray<float> grad_a = core::to_xtensor(grads.first.value());
+    xt::xarray<float> grad_b = core::to_xtensor(grads.second.value());
 
     // Expected gradients:
     // grad_a = out_grad * (b^T) and grad_b = (a^T) * out_grad.
@@ -177,8 +177,8 @@ TEST_F(MatmulsTest, MatMulBackwardTransposeA) {
     auto t_out_grad = core::from_xtensor(out_grad, &autograd::ctx().get_device());
 
     auto grads = matmul_backward(t_a, t_b, t_out_grad, true, false);
-    xt::xarray<float> grad_a = core::to_xtensor(grads.first);
-    xt::xarray<float> grad_b = core::to_xtensor(grads.second);
+    xt::xarray<float> grad_a = core::to_xtensor(grads.first.value());
+    xt::xarray<float> grad_b = core::to_xtensor(grads.second.value());
 
     // For y = (a^T) * b:
     // Expected gradients:
@@ -201,8 +201,8 @@ TEST_F(MatmulsTest, MatMulBackwardTransposeB) {
     auto t_out_grad = core::from_xtensor(out_grad, &autograd::ctx().get_device());
 
     auto grads = matmul_backward(t_a, t_b, t_out_grad, false, true);
-    xt::xarray<float> grad_a = core::to_xtensor(grads.first);
-    xt::xarray<float> grad_b = core::to_xtensor(grads.second);
+    xt::xarray<float> grad_a = core::to_xtensor(grads.first.value());
+    xt::xarray<float> grad_b = core::to_xtensor(grads.second.value());
 
     // For y = a * (b^T):
     // Expected gradients:
@@ -225,8 +225,8 @@ TEST_F(MatmulsTest, MatMulBackwardTransposeBoth) {
     auto t_out_grad = core::from_xtensor(out_grad, &autograd::ctx().get_device());
 
     auto grads = matmul_backward(t_a, t_b, t_out_grad, true, true);
-    xt::xarray<float> grad_a = core::to_xtensor(grads.first);
-    xt::xarray<float> grad_b = core::to_xtensor(grads.second);
+    xt::xarray<float> grad_a = core::to_xtensor(grads.first.value());
+    xt::xarray<float> grad_b = core::to_xtensor(grads.second.value());
 
     // For y = (a^T) * (b^T):
     // Expected gradients:

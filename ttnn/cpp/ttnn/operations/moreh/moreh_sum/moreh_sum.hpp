@@ -13,9 +13,10 @@
 
 namespace ttnn {
 
+[[deprecated("moreh_sum is deprecated and will be removed after 2026-12-19. Use ttnn::sum instead.")]]
 Tensor moreh_sum(
     const Tensor& input,
-    const std::optional<std::variant<int64_t, ttnn::SmallVector<int64_t>>>& dim = std::nullopt,
+    const std::optional<std::variant<int64_t, ttsl::SmallVector<int64_t>>>& dim = std::nullopt,
     bool keepdim = false,
     const std::optional<Tensor>& output = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,

@@ -4,18 +4,19 @@
 #include "transpose_wh_sharded_program_factory.hpp"
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include <algorithm>
 #include <vector>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim::qsr {
 
@@ -35,7 +36,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedProgramFactory::creat
     const auto& input_tensor = tensor_args.input;
 
     TT_ASSERT(input_tensor.storage_type() == StorageType::DEVICE, "Operand to transpose_wh needs to be on device!");
-    TT_ASSERT(input_tensor.buffer() != nullptr, "Operand to transpose_wh needs to be allocated in a buffer on device!");
+    TT_ASSERT(input_tensor.is_allocated(), "Operand to transpose_wh needs to be allocated in a buffer on device!");
 
     const tt::DataFormat src0_cb_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
     const uint32_t src0_single_tile_size = tt::tile_size(src0_cb_data_format);
@@ -120,7 +121,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedProgramFactory::creat
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = CB_IN0, .accessor_name = "cb_in0", .endpoint_type = DFBEndpointType::PRODUCER}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     KernelSpec writer_spec{
@@ -131,12 +132,14 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedProgramFactory::creat
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = CB_OUT0, .accessor_name = "cb_out0", .endpoint_type = DFBEndpointType::CONSUMER}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_units"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
-    ComputeHardwareConfig compute_cfg{.fp32_dest_acc_en = fp32_dest_acc_en};
+    ttnn::ComputeKernelConfig compute_cfg{
+        .math_fidelity = MathFidelity::HiFi4, .math_approx_mode = false, .fp32_dest_acc_en = fp32_dest_acc_en};
+    ComputeHardwareConfig compute_hw = ttnn::to_compute_hardware_config(compute_cfg);
     if (src0_cb_data_format == tt::DataFormat::Float32) {
-        compute_cfg.unpack_to_dest_mode = {{CB_IN0, tt::tt_metal::UnpackToDestMode::UnpackToDestFp32}};
+        compute_hw.unpack_modes.emplace(CB_IN0, tt::tt_metal::UnpackMode::UnpackToDest);
     }
 
     KernelSpec compute_spec{
@@ -148,7 +151,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedProgramFactory::creat
              DFBBinding{
                  .dfb_spec_name = CB_OUT0, .accessor_name = "cb_out0", .endpoint_type = DFBEndpointType::PRODUCER}},
         .runtime_arg_schema = {.runtime_arg_names = {"NHtWt", "HtWt", "N", "Ht", "Wt"}},
-        .hw_config = compute_cfg,
+        .hw_config = compute_hw,
     };
 
     std::vector<KernelSpec> kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec)};
@@ -163,19 +166,20 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedProgramFactory::creat
     KernelRunArgs compute_run{.kernel = COMPUTE_KERNEL};
 
     const std::vector<NodeCoord> cores = corerange_to_cores(all_cores, std::nullopt, row_major);
-    reader_run.runtime_arg_values.reserve(cores.size());
-    writer_run.runtime_arg_values.reserve(cores.size());
-    compute_run.runtime_arg_values.reserve(cores.size());
     for (const NodeCoord& node : cores) {
-        reader_run.runtime_arg_values.push_back({node, {{"num_tiles", num_blocks}}});
-        writer_run.runtime_arg_values.push_back({node, {{"num_units", num_blocks}}});
-        compute_run.runtime_arg_values.push_back(
-            {node,
-             {{"NHtWt", num_blocks},
-              {"HtWt", HtWt_tile_size},
-              {"N", num_hw_blocks_per_shard},
-              {"Ht", Ht_per_shard},
-              {"Wt", Wts}}});
+        reader_run.runtime_arg_values["num_tiles"][node] = num_blocks;
+        writer_run.runtime_arg_values["num_units"][node] = num_blocks;
+        KernelRunArgs::RuntimeArgValues& compute_rtas = compute_run.runtime_arg_values;
+        AddRuntimeArgsForNode(
+            compute_rtas,
+            node,
+            {
+                {"NHtWt", num_blocks},
+                {"HtWt", HtWt_tile_size},
+                {"N", num_hw_blocks_per_shard},
+                {"Ht", Ht_per_shard},
+                {"Wt", Wts},
+            });
     }
 
     WorkUnitSpec wu{

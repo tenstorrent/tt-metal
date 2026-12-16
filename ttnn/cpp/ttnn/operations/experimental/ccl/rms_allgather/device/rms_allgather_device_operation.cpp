@@ -10,8 +10,10 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
 using namespace tt::constants;
@@ -23,6 +25,25 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
     const auto& b = tensor_args.residual_input_tensor;
     const auto& gamma = tensor_args.weight;
 
+    TT_FATAL(
+        tensor_args.stats.has_value(),
+        "fused_rms_minimal requires a pre-allocated stats tensor; passing stats=None is not supported. It backs "
+        "an internal globally-allocated circular buffer.");
+
+    {
+        const bool fp32_dest_acc_en =
+            std::get<2>(get_compute_kernel_config_args(a.device()->arch(), args.compute_kernel_config));
+        const auto expected_stats_dtype = fp32_dest_acc_en ? DataType::FLOAT32 : DataType::BFLOAT16;
+        TT_FATAL(
+            tensor_args.stats->dtype() == expected_stats_dtype,
+            "fused_rms_minimal: stats tensor dtype ({}) must match the compute accumulation format; with "
+            "fp32_dest_acc_en={} the stats tensor must be {}. Allocate the stats tensor with that dtype (this is "
+            "required for correct circular-buffer sizing and the internal all-gather handshake).",
+            tensor_args.stats->dtype(),
+            fp32_dest_acc_en,
+            expected_stats_dtype);
+    }
+
     TT_FATAL(a.padded_shape().rank() == 4, "Input shape must be rank 4");
     TT_FATAL(
         a.logical_shape()[0] == 1 && a.logical_shape()[1] == 1 && a.logical_shape()[2] <= 32 &&
@@ -31,11 +52,41 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
         "where "
         "M <= 32 and N is a multiple of 32");
     TT_FATAL(
-        (tt::tt_metal::hal::get_arch_name() != "blackhole") || (a.memory_config().buffer_type() != BufferType::DRAM),
+        (a.device()->arch() != tt::ARCH::BLACKHOLE) || (a.memory_config().buffer_type() != BufferType::DRAM),
         "This kernel does not support blackhole dram as it does not use an accessor to get the noc address as needed "
         "by the fabric api");
+
+    // Input layout contract (see the fused_rms_minimal docstring). The op is width-sharded in L1 and does not reshard
+    // internally, so reject anything that would otherwise dereference an empty shard spec below with a bad optional.
+    TT_FATAL(
+        a.is_sharded(),
+        "fused_rms_minimal requires a width-sharded L1 input; an interleaved input is not supported. Reshard to "
+        "width-sharded L1 first.");
+    TT_FATAL(
+        a.memory_config().buffer_type() == BufferType::L1,
+        "fused_rms_minimal requires the input in L1 but got buffer type {}.",
+        a.memory_config().buffer_type());
+    TT_FATAL(
+        a.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED,
+        "fused_rms_minimal requires a width-sharded input but got memory layout {}.",
+        a.memory_config().memory_layout());
+    // The all-gather addresses the input on the same cores the caller built the global_semaphore on, so the input
+    // shard grid must be covered by the semaphore's core range.
+    // Copy by value: attribute_values() returns a temporary tuple, so a reference into it would dangle.
+    const auto semaphore_cores = std::get<0>(args.semaphore.attribute_values());
+    TT_FATAL(
+        semaphore_cores.contains(a.shard_spec().value().grid),
+        "fused_rms_minimal requires the input to be sharded on the grid the global_semaphore was created on; the "
+        "input shard grid {} is not contained within the semaphore grid {}.",
+        a.shard_spec().value().grid,
+        semaphore_cores);
+
     uint32_t input_width = a.tensor_spec().tile().get_tile_shape()[1];
     uint32_t input_height = a.tensor_spec().tile().get_tile_shape()[0];
+    TT_FATAL(
+        args.output_mem_config.shard_spec().has_value(),
+        "fused_rms_minimal requires a sharded output memory config (width-sharded in L1); an interleaved output "
+        "memory config is not supported.");
     TT_FATAL(
         args.output_mem_config.shard_spec().value().orientation == ShardOrientation::ROW_MAJOR,
         "Minimal version requires row major sharding orientation");
@@ -48,17 +99,17 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
         "Input tensor dtype must be FLOAT32, BFLOAT16, or BFLOAT8_B but got {}",
         a.dtype());
     TT_FATAL(a.storage_type() == StorageType::DEVICE, "Operands to frmsnorm need to be on device!");
-    TT_FATAL(a.buffer() != nullptr, "Operands to frmsnorm need to be allocated in buffers on device!");
+    TT_FATAL(a.is_allocated(), "Operands to frmsnorm need to be allocated in buffers on device!");
 
     if (b.has_value()) {
         TT_FATAL(b.value().layout() == Layout::TILE, "layout is not tile!");
         TT_FATAL(a.padded_shape() == b.value().padded_shape(), "shape is not same!");
-        TT_FATAL(b.value().buffer() != nullptr, "Operands to frmsnorm need to be allocated in buffers on device!");
+        TT_FATAL(b.value().is_allocated(), "Operands to frmsnorm need to be allocated in buffers on device!");
         TT_FATAL(a.device() == b.value().device(), "device is not same!");
     }
     TT_FATAL(
-        gamma.has_value() and gamma.value().layout() == Layout::ROW_MAJOR,
-        "RMS all gather requires a weight which is row major");
+        gamma.has_value(), "fused_rms_minimal requires a weight (gamma) tensor; passing weight=None is not supported.");
+    TT_FATAL(gamma.value().layout() == Layout::ROW_MAJOR, "RMS all gather requires a weight which is row major");
 
     if (gamma.has_value()) {
         if (gamma.value().layout() == Layout::TILE) {
@@ -67,8 +118,7 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
                 "{} != {}",
                 a.padded_shape()[-1],
                 gamma.value().padded_shape()[-1]);
-            TT_FATAL(
-                gamma.value().buffer() != nullptr, "Operands to frmsnorm need to be allocated in buffers on device!");
+            TT_FATAL(gamma.value().is_allocated(), "Operands to frmsnorm need to be allocated in buffers on device!");
             TT_FATAL(a.device() == gamma.value().device(), "Input tensor device must match gamma tensor device");
             TT_FATAL(
                 gamma.value().padded_shape()[-2] == input_height,
@@ -86,8 +136,7 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
                 "Gamma tensor width ({}) must equal input width ({}) and physical volume / width must match",
                 gamma.value().padded_shape()[-1],
                 input_width);
-            TT_FATAL(
-                gamma.value().buffer() != nullptr, "Operands to frmsnorm need to be allocated in buffers on device!");
+            TT_FATAL(gamma.value().is_allocated(), "Operands to frmsnorm need to be allocated in buffers on device!");
             TT_FATAL(a.device() == gamma.value().device(), "Input tensor device must match gamma tensor device");
             TT_FATAL(
                 gamma.value().dtype() == DataType::FLOAT32 or gamma.value().dtype() == DataType::BFLOAT16,
@@ -141,7 +190,11 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
     // block
     const auto shard_spec = a.shard_spec().value();
     // check dims
+    // Cache hits also reach these checks only because this op has no validate_on_program_cache_hit; one added
+    // later must keep the two zero-divisor checks below.
+    TT_FATAL(args.subblock_wt > 0, "subblock_w must be greater than 0.");
     TT_FATAL(args.block_wt % args.subblock_wt == 0, "block_w must be divisible by subblock_w.");
+    TT_FATAL(args.num_links > 0, "num_links must be greater than 0.");
     TT_FATAL(M % input_height == 0, "M must be divisible by tile height.");
     TT_FATAL(K % input_width == 0, "K must be divisible by tile width.");
     const auto bbox = shard_spec.grid.bounding_box();
@@ -168,7 +221,7 @@ void RMSAllGatherDeviceOperation::validate_on_program_cache_miss(
         shard_spec.shape[1]);
 }
 
-TensorSpec RMSAllGatherDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec RMSAllGatherDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input;
     if (args.inplace) {
@@ -182,21 +235,22 @@ TensorSpec RMSAllGatherDeviceOperation::compute_output_specs(
     auto output_shape = input_tensor.logical_shape();
     auto output_padded_shape = input_tensor.padded_shape();
 
-    auto output_shard_spec = args.output_mem_config.shard_spec().value();
-    auto input_shard_spec = input_tensor.shard_spec().value();
-    if (output_shard_spec != input_shard_spec) {
-        output_padded_shape[3] = output_shard_spec.shape[1] * output_shard_spec.num_cores();
-    }
+    // This runs before validate_on_program_cache_miss (create_output_tensors is called ahead of validation in
+    // device_operation::launch), so guard the dereference here too rather than relying on the check in validate.
+    TT_FATAL(
+        args.output_mem_config.shard_spec().has_value(),
+        "fused_rms_minimal requires a sharded output memory config (width-sharded in L1); an interleaved output "
+        "memory config is not supported.");
+    // Keep the input's padded width even when the output shard grid is wider than the tensor (e.g. 24 x 96 over
+    // 2048): that grid padding is not tensor padding, and consumers such as the gather_in0 ring matmul derive it from
+    // the shard spec. Since tensor_layout_from_padded_shape keeps a 2D-sharded TILE tensor's given width padding,
+    // padding to shard width x cores here would make the output's padded K (2304) disagree with the weight's (2048).
 
     auto mem_config = args.output_mem_config;
-    if (!mem_config.shard_spec().has_value()) {
-        mem_config =
-            tt::tt_metal::MemoryConfig(mem_config.memory_layout(), mem_config.buffer_type(), input_tensor.shard_spec());
-    }
 
-    return ttnn::TensorSpec(
+    return tt::tt_metal::TensorSpec(
         output_shape,
-        TensorLayout::fromPaddedShape(
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             args.dtype.value_or(input_tensor.dtype()),
             PageConfig(Layout::TILE),
             mem_config,
@@ -221,6 +275,9 @@ ttsl::hash::hash_t RMSAllGatherDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     log_trace(tt::LogOp, "RMSAllGatherDeviceOperation::compute_program_hash is called");
 
+    // The caller-supplied semaphore is excluded from the key so per-call semaphores share one program;
+    // RMSAllGatherProgramFactory::override_runtime_arguments re-applies its address on every cache hit.
+    // sub_device_id is keyed through the worker core range set it resolves to.
     auto subdevice_id = args.sub_device_id;
     auto* mesh_device = tensor_args.input.device();
     auto sd_id = subdevice_id.value_or(mesh_device->get_sub_device_ids().at(0));

@@ -152,13 +152,11 @@ Tensor gelu(
 
 DECLARE_UNARY_OP_WITH_FLOAT_PARAM(heaviside)
 DECLARE_UNARY_OP_WITH_FLOAT_PARAM(leaky_relu)
-DECLARE_UNARY_OP_WITH_FLOAT_PARAM(relu_max)
-DECLARE_UNARY_OP_WITH_FLOAT_PARAM(relu_min)
-DECLARE_UNARY_OP_WITH_FLOAT_PARAM(unary_remainder)
 DECLARE_UNARY_OP_WITH_FLOAT_PARAM(celu)
 DECLARE_UNARY_OP_WITH_FLOAT_PARAM(rpow)
 DECLARE_UNARY_OP_WITH_FLOAT_PARAM(unary_fmod)
 DECLARE_UNARY_OP_WITH_FLOAT_PARAM(prelu_sfpu)
+DECLARE_UNARY_OP_WITH_FLOAT_PARAM(softcap)
 
 #undef DECLARE_UNARY_OP_WITH_FLOAT_PARAM
 
@@ -222,6 +220,9 @@ Tensor selu(
         const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
 DECLARE_UNARY_OP_SCALAR_VARIANT(fill)
+DECLARE_UNARY_OP_SCALAR_VARIANT(unary_remainder)
+DECLARE_UNARY_OP_SCALAR_VARIANT(relu_max)
+DECLARE_UNARY_OP_SCALAR_VARIANT(relu_min)
 DECLARE_UNARY_OP_SCALAR_VARIANT(power)
 DECLARE_UNARY_OP_SCALAR_VARIANT(gt_unary)
 DECLARE_UNARY_OP_SCALAR_VARIANT(lt_unary)
@@ -304,6 +305,14 @@ Tensor where_tss(
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
+Tensor mac_tss(
+    const Tensor& input_tensor_a,
+    float value1,
+    float value2,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
+    const std::optional<Tensor>& optional_output_tensor = std::nullopt,
+    const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
+
 Tensor bitcast(
     const Tensor& input_tensor,
     const tt::tt_metal::DataType& output_dtype,
@@ -334,6 +343,9 @@ Tensor sigmoid(
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
+[[deprecated(
+    "ttnn::sigmoid_accurate is deprecated and will be removed. Replace with ttnn::sigmoid; for "
+    "fast_and_approximate_mode=true pass SigmoidMode::ACCURATE_FAST_EXP.")]]
 Tensor sigmoid_accurate(
     const Tensor& input,
     bool fast_and_approximate_mode = false,
@@ -348,23 +360,22 @@ Tensor unary_chain(
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
-template <typename T>
 Tensor rsub_sfpu(
     const Tensor& input_tensor,
-    T param,
+    operations::unary::ScalarVariant param,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
 Tensor add_sfpu(
     const Tensor& input_tensor,
-    float param,
+    operations::unary::ScalarVariant param,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
 Tensor add_sfpu(
-    float param,
+    operations::unary::ScalarVariant param,
     const Tensor& input_tensor,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
@@ -372,13 +383,13 @@ Tensor add_sfpu(
 
 Tensor mul_sfpu(
     const Tensor& input_tensor,
-    float param,
+    operations::unary::ScalarVariant param,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
 Tensor mul_sfpu(
-    float param,
+    operations::unary::ScalarVariant param,
     const Tensor& input_tensor,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
@@ -386,13 +397,13 @@ Tensor mul_sfpu(
 
 Tensor sub_sfpu(
     const Tensor& input_tensor,
-    float param,
+    operations::unary::ScalarVariant param,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt);
 
 Tensor sub_sfpu(
-    float param,
+    operations::unary::ScalarVariant param,
     const Tensor& input_tensor,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& optional_output_tensor = std::nullopt,

@@ -8,27 +8,43 @@
 #include <set>
 #include <vector>
 
+#include <tt_stl/overloaded.hpp>
 #include <ttnn/tensor/layout/layout.hpp>
 #include <ttnn/distributed/types.hpp>
-#include "tt-metalium/mesh_coord.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
 
 #include "ttnn/tensor/storage.hpp"
+#include "storage_checks.hpp"
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 
-namespace tt::tt_metal {
+#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+
+namespace ttnn {
+
+using tt::tt_metal::Buffer;
+using tt::tt_metal::DistributedHostBuffer;
+using tt::tt_metal::HostBuffer;
+using tt::tt_metal::HostTensor;
+using tt::tt_metal::MeshTensor;
+using tt::tt_metal::TensorSpec;
+using tt::tt_metal::TensorTopology;
+
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
-std::vector<distributed::MeshCoordinate> get_all_mesh_coordinates(const distributed::MeshDevice& device) {
-    std::vector<distributed::MeshCoordinate> coordinates;
+std::vector<tt::tt_metal::distributed::MeshCoordinate> get_all_mesh_coordinates(
+    const tt::tt_metal::distributed::MeshDevice& device) {
+    std::vector<tt::tt_metal::distributed::MeshCoordinate> coordinates;
     coordinates.reserve(device.num_devices());
-    for (const auto& coord : distributed::MeshCoordinateRange(device.shape())) {
+    for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(device.shape())) {
         coordinates.push_back(coord);
     }
     return coordinates;
 }
 
 void validate_mesh_coordinates(
-    const std::vector<distributed::MeshCoordinate>& coords, const distributed::MeshDevice& device) {
-    const distributed::MeshCoordinateRange valid_range(device.shape());
+    const std::vector<tt::tt_metal::distributed::MeshCoordinate>& coords,
+    const tt::tt_metal::distributed::MeshDevice& device) {
+    const tt::tt_metal::distributed::MeshCoordinateRange valid_range(device.shape());
     for (const auto& coord : coords) {
         TT_FATAL(
             valid_range.contains(coord),
@@ -36,6 +52,11 @@ void validate_mesh_coordinates(
             coord,
             device.shape());
     }
+}
+
+MeshTensor reject_per_core_source(const DeviceStorage& owning_storage, MeshTensor reinterpreted_mesh_tensor) {
+    validate_reinterpretable(owning_storage);
+    return reinterpreted_mesh_tensor;
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
@@ -86,8 +107,8 @@ struct DeviceStorage::MeshTensorHolder {
         if (auto* allocated = std::get_if<Allocated>(&state_)) {
             // Capture spec/topology, then replace the Allocated state. The MeshTensor is destroyed by this
             // assignment, and its destructor releases the underlying device memory.
-            state_ =
-                DeallocatedTombStone{allocated->mesh_tensor_.tensor_spec(), allocated->mesh_tensor_.tensor_topology()};
+            state_ = DeallocatedTombStone{
+                allocated->mesh_tensor_.tensor_spec(), tt::tt_metal::get_tensor_topology(allocated->mesh_tensor_)};
         }
     }
 };
@@ -97,16 +118,20 @@ DeviceStorage::DeviceStorage() : mesh_tensor_holder_(std::make_shared<MeshTensor
 DeviceStorage::DeviceStorage(DeviceStorage&& other) noexcept :
     mesh_tensor_holder_(std::move(other.mesh_tensor_holder_)),
     coords_(std::move(other.coords_)),
+    tensor_topology_(std::move(other.tensor_topology_)),
     root_mesh_tensor_holder_(std::move(other.root_mesh_tensor_holder_)) {
     other.mesh_tensor_holder_ = std::make_shared<MeshTensorHolder>();
+    other.tensor_topology_.reset();
 }
 
 DeviceStorage& DeviceStorage::operator=(DeviceStorage&& other) noexcept {
     if (this != &other) {
         mesh_tensor_holder_ = std::move(other.mesh_tensor_holder_);
         coords_ = std::move(other.coords_);
+        tensor_topology_ = std::move(other.tensor_topology_);
         root_mesh_tensor_holder_ = std::move(other.root_mesh_tensor_holder_);
         other.mesh_tensor_holder_ = std::make_shared<MeshTensorHolder>();
+        other.tensor_topology_.reset();
     }
     return *this;
 }
@@ -115,21 +140,45 @@ DeviceStorage::DeviceStorage(MeshTensor mesh_tensor) :
     mesh_tensor_holder_(std::make_shared<MeshTensorHolder>(std::move(mesh_tensor))),
     coords_(CMAKE_UNIQUE_NAMESPACE::get_all_mesh_coordinates(get_mesh_tensor().device())) {}
 
-DeviceStorage::DeviceStorage(MeshTensor mesh_tensor_, std::vector<distributed::MeshCoordinate> coords) :
+DeviceStorage::DeviceStorage(MeshTensor mesh_tensor_, std::vector<tt::tt_metal::distributed::MeshCoordinate> coords) :
     DeviceStorage(std::make_shared<MeshTensorHolder>(std::move(mesh_tensor_)), std::move(coords), nullptr) {}
 
-DeviceStorage::DeviceStorage(const DeviceStorage& other, std::vector<distributed::MeshCoordinate> coords) :
-    DeviceStorage(other.mesh_tensor_holder_, std::move(coords), other.root_mesh_tensor_holder_) {}
+DeviceStorage::DeviceStorage(
+    const DeviceStorage& other, std::vector<tt::tt_metal::distributed::MeshCoordinate> coords) :
+    DeviceStorage(other.mesh_tensor_holder_, std::move(coords), other.root_mesh_tensor_holder_) {
+    if (coords_ == other.coords_) {
+        tensor_topology_ = other.tensor_topology_;
+    }
+}
+
+DeviceStorage DeviceStorage::single_shard(
+    const DeviceStorage& other, const tt::tt_metal::distributed::MeshCoordinate& coord) {
+    DeviceStorage shard(other, std::vector<tt::tt_metal::distributed::MeshCoordinate>{coord});
+    shard.tensor_topology_ = TensorTopology(
+        tt::tt_metal::distributed::MeshShape(1),
+        {tt::tt_metal::distributed::MeshMapperConfig::Replicate{}},
+        std::vector<tt::tt_metal::distributed::MeshCoordinate>{coord});
+    return shard;
+}
+
+void validate_reinterpretable(const DeviceStorage& storage) {
+    TT_FATAL(
+        !(storage.is_allocated() && tt::tt_metal::experimental::per_core_allocation::is_per_core_allocation(
+                                        storage.get_mesh_buffer().device_local_config().sharding_args)),
+        "Cannot reinterpret (view / reshape / narrow) a per-core allocated tensor: its shards have per-core "
+        "addresses, which the reinterpreted buffer cannot carry");
+}
 
 DeviceStorage::DeviceStorage(const DeviceStorage& owning_storage, MeshTensor reinterpreted_mesh_tensor) :
     DeviceStorage(
-        std::make_shared<MeshTensorHolder>(std::move(reinterpreted_mesh_tensor)),
+        std::make_shared<MeshTensorHolder>(
+            CMAKE_UNIQUE_NAMESPACE::reject_per_core_source(owning_storage, std::move(reinterpreted_mesh_tensor))),
         owning_storage.coords_,
         owning_storage.get_root_mesh_tensor()) {}
 
 DeviceStorage::DeviceStorage(
     std::shared_ptr<MeshTensorHolder> mesh_tensor_holder,
-    std::vector<distributed::MeshCoordinate> coords,
+    std::vector<tt::tt_metal::distributed::MeshCoordinate> coords,
     std::shared_ptr<MeshTensorHolder> root_mesh_tensor_holder) :
     mesh_tensor_holder_(std::move(mesh_tensor_holder)),
     coords_(std::move(coords)),
@@ -139,16 +188,34 @@ DeviceStorage::DeviceStorage(
     }
 }
 
-Buffer* DeviceStorage::get_buffer() const { return get_mesh_buffer().get_reference_buffer(); }
+Buffer* DeviceStorage::get_buffer() const {
+    const auto& mesh_buffer = get_mesh_buffer();
+    // A storage on one device (a get_device_tensors() shard) gives that device's buffer. A per-core buffer can sit
+    // at a different address on each device, so the reference buffer's address need not be this device's.
+    if (coords_.size() == 1 && mesh_buffer.device()->is_local(coords_.front())) {
+        return mesh_buffer.get_device_buffer(coords_.front());
+    }
+    return mesh_buffer.get_reference_buffer();
+}
 
-const distributed::MeshBuffer& DeviceStorage::get_mesh_buffer() const {
+const tt::tt_metal::distributed::MeshBuffer& DeviceStorage::get_mesh_buffer() const {
     return std::visit(
         ttsl::overloaded{
-            [](const MeshTensorHolder::Allocated& allocated) -> const distributed::MeshBuffer& {
+            [](const MeshTensorHolder::Allocated& allocated) -> const tt::tt_metal::distributed::MeshBuffer& {
                 return allocated.mesh_tensor_.mesh_buffer();
             },
-            [](const auto&) -> const distributed::MeshBuffer& { TT_THROW("Tensor is not allocated"); }},
+            [](const auto&) -> const tt::tt_metal::distributed::MeshBuffer& { TT_THROW("Tensor is not allocated"); }},
         mesh_tensor_holder_->state_);
+}
+
+const tt::tt_metal::distributed::MeshBuffer& DeviceStorage::get_root_mesh_buffer() const {
+    return std::visit(
+        ttsl::overloaded{
+            [](const MeshTensorHolder::Allocated& allocated) -> const tt::tt_metal::distributed::MeshBuffer& {
+                return allocated.mesh_tensor_.mesh_buffer();
+            },
+            [](const auto&) -> const tt::tt_metal::distributed::MeshBuffer& { TT_THROW("Tensor is not allocated"); }},
+        get_root_mesh_tensor()->state_);
 }
 
 bool DeviceStorage::is_sole_owner_of_device_memory() const {
@@ -199,9 +266,11 @@ void DeviceStorage::deallocate() {
 
 bool DeviceStorage::is_allocated() const { return mesh_tensor_holder_->is_allocated(); }
 
+bool DeviceStorage::is_root_allocated() const { return get_root_mesh_tensor()->is_allocated(); }
+
 bool DeviceStorage::is_uniform_storage() const { return coords_.size() == get_mesh_tensor().device().num_devices(); }
 
-std::span<const distributed::MeshCoordinate> DeviceStorage::get_coords() const {
+std::span<const tt::tt_metal::distributed::MeshCoordinate> DeviceStorage::get_coords() const {
     TT_FATAL(is_allocated(), "DeviceStorage is not allocated");
     return coords_;
 }
@@ -225,14 +294,14 @@ DeviceStorage DeviceStorage::combine_device_storages(
             }),
         "tensor shards must be allocated on the same mesh buffer.");
 
-    std::set<distributed::MeshCoordinate> seen_coords;
+    std::set<tt::tt_metal::distributed::MeshCoordinate> seen_coords;
     for (const auto& storage : storages) {
         for (const auto& coord : storage.get().get_coords()) {
             auto [_, coord_is_new] = seen_coords.insert(coord);
             TT_FATAL(coord_is_new, "Found a tensor shard at duplicate coordinate {}", coord);
         }
     }
-    std::vector<distributed::MeshCoordinate> vec_coords(seen_coords.begin(), seen_coords.end());
+    std::vector<tt::tt_metal::distributed::MeshCoordinate> vec_coords(seen_coords.begin(), seen_coords.end());
 
     const int tensor_rank = static_cast<int>(model_storage.get_tensor_spec().logical_shape().rank());
     TT_FATAL(
@@ -242,11 +311,11 @@ DeviceStorage DeviceStorage::combine_device_storages(
         tensor_rank,
         tensor_rank);
 
-    TensorTopology topology =
-        TensorTopology::create_sharded_tensor_topology(distributed::MeshShape(vec_coords.size()), shard_dim);
+    TensorTopology topology = TensorTopology::create_sharded_tensor_topology(
+        tt::tt_metal::distributed::MeshShape(vec_coords.size()), shard_dim);
 
     DeviceStorage res(model_storage, std::move(vec_coords));
-    res.get_mesh_tensor().update_tensor_topology(topology);
+    res.update_tensor_topology(std::move(topology));
     return res;
 }
 
@@ -264,10 +333,13 @@ const TensorSpec& DeviceStorage::get_tensor_spec() const {
 }
 
 const TensorTopology& DeviceStorage::get_tensor_topology() const {
+    if (tensor_topology_.has_value()) {
+        return *tensor_topology_;
+    }
     return std::visit(
         ttsl::overloaded{
             [](const MeshTensorHolder::Allocated& allocated) -> const TensorTopology& {
-                return allocated.mesh_tensor_.tensor_topology();
+                return tt::tt_metal::get_tensor_topology(allocated.mesh_tensor_);
             },
             [](const MeshTensorHolder::DeallocatedTombStone& tombstone) -> const TensorTopology& {
                 return tombstone.tensor_topology_;
@@ -276,4 +348,12 @@ const TensorTopology& DeviceStorage::get_tensor_topology() const {
         mesh_tensor_holder_->state_);
 }
 
-}  // namespace tt::tt_metal
+void DeviceStorage::update_tensor_topology(TensorTopology tensor_topology) {
+    if (tensor_topology_.has_value()) {
+        tensor_topology_ = std::move(tensor_topology);
+        return;
+    }
+    tt::tt_metal::update_tensor_topology(get_mesh_tensor(), std::move(tensor_topology));
+}
+
+}  // namespace ttnn

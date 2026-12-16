@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections import namedtuple
-from enum import Enum, auto
+from enum import Enum, IntFlag, auto
 
 import torch
 
@@ -22,6 +22,8 @@ format_dict = {
     DataFormat.UInt16: torch.int32,
     DataFormat.Int8: torch.int8,
     DataFormat.UInt8: torch.uint8,
+    DataFormat.Int4: torch.int8,
+    DataFormat.UInt4: torch.uint8,
     DataFormat.MxFp8R: torch.bfloat16,
     DataFormat.MxFp8P: torch.bfloat16,
     DataFormat.MxFp4: torch.bfloat16,
@@ -77,22 +79,40 @@ class MathOperation(Enum):
     Acosh = OpSpec("acosh", MathOpType.SFPU_UNARY)
     Celu = OpSpec("celu", MathOpType.SFPU_UNARY)
     Cos = OpSpec("cosine", MathOpType.SFPU_UNARY)
+    # Whole-tile column-wise cumulative sum; not element-wise, so its golden works on the
+    # tilized tensor rather than per datum.
+    Cumsum = OpSpec("cumsum", MathOpType.SFPU_UNARY)
+    Dropout = OpSpec("dropout", MathOpType.SFPU_UNARY)
     Elu = OpSpec("elu", MathOpType.SFPU_UNARY)
+    # Whole-tile column-wise EMA; its golden works on the tilized tensor.
+    Ema = OpSpec("ema", MathOpType.SFPU_UNARY)
     Exp = OpSpec("exponential", MathOpType.SFPU_UNARY)
     Exp2 = OpSpec("exp2", MathOpType.SFPU_UNARY)
+    # b^x via the SCALE_EN path of calculate_exponential; dispatched with a bf16
+    # scale of 0.5 so the op computes exp(0.5*x).
+    ExpWithBase = OpSpec("exp_with_base", MathOpType.SFPU_UNARY)
     Fill = OpSpec("fill", MathOpType.SFPU_UNARY)
     Gelu = OpSpec("gelu", MathOpType.SFPU_UNARY)
+    # LUT approximation of gelu (the APPROXIMATION_MODE branch of calculate_gelu).
+    GeluAppx = OpSpec("gelu_appx", MathOpType.SFPU_UNARY)
     GeluTanh = OpSpec("gelu_tanh", MathOpType.SFPU_UNARY)
+    GeluDerivative = OpSpec("gelu_derivative", MathOpType.SFPU_UNARY)
     Hardsigmoid = OpSpec("hardsigmoid", MathOpType.SFPU_UNARY)
     Log = OpSpec("log", MathOpType.SFPU_UNARY)
+    # log_base(x); dispatched with base_scale = fp16a(1/ln 2) -> log2(x).
+    LogWithBase = OpSpec("log_with_base", MathOpType.SFPU_UNARY)
+    # log_with_base with the log10 scale; Quasar only.
+    Log10 = OpSpec("log10", MathOpType.SFPU_UNARY)
     Log1p = OpSpec("log1p", MathOpType.SFPU_UNARY)
     Neg = OpSpec("negative", MathOpType.SFPU_UNARY)
     Reciprocal = OpSpec("reciprocal", MathOpType.SFPU_UNARY)
     Relu = OpSpec("relu", MathOpType.SFPU_UNARY)
+    ReshuffleRows = OpSpec("reshuffle_rows", MathOpType.SFPU_UNARY)
     Rsqrt = OpSpec("rsqrt", MathOpType.SFPU_UNARY)
     Sigmoid = OpSpec("sigmoid", MathOpType.SFPU_UNARY)
     Sin = OpSpec("sine", MathOpType.SFPU_UNARY)
     Silu = OpSpec("silu", MathOpType.SFPU_UNARY)
+    Signbit = OpSpec("signbit", MathOpType.SFPU_UNARY)
     Sqrt = OpSpec("sqrt", MathOpType.SFPU_UNARY)
     Square = OpSpec("square", MathOpType.SFPU_UNARY)
     Erfinv = OpSpec("erfinv", MathOpType.SFPU_UNARY)
@@ -105,6 +125,26 @@ class MathOperation(Enum):
     Rdiv = OpSpec("rdiv", MathOpType.SFPU_UNARY)
     Clamp = OpSpec("clamp", MathOpType.SFPU_UNARY)
     Hardtanh = OpSpec("hardtanh", MathOpType.SFPU_UNARY)
+    Tanhshrink = OpSpec("tanhshrink", MathOpType.SFPU_UNARY)
+    Floor = OpSpec("floor", MathOpType.SFPU_UNARY)
+    Ceil = OpSpec("ceil", MathOpType.SFPU_UNARY)
+    Trunc = OpSpec("trunc", MathOpType.SFPU_UNARY)
+    Frac = OpSpec("frac", MathOpType.SFPU_UNARY)
+    # Trigonometric / inverse / hyperbolic unary SFPU ops (shared harness).
+    # cpp_enum_value must match the SfpuType enumerator name exactly.
+    Tan = OpSpec("tan", MathOpType.SFPU_UNARY)
+    Atan = OpSpec("atan", MathOpType.SFPU_UNARY)
+    Asin = OpSpec("asin", MathOpType.SFPU_UNARY)
+    Acos = OpSpec("acos", MathOpType.SFPU_UNARY)
+    Sinh = OpSpec("sinh", MathOpType.SFPU_UNARY)
+    Cosh = OpSpec("cosh", MathOpType.SFPU_UNARY)
+    # round-half-to-even to integer (decimals = 0).
+    Round = OpSpec("round", MathOpType.SFPU_UNARY)
+    # Uniform [from, from + scale] generator from the per-lane PRNG; ignores its input.
+    QuickGelu = OpSpec("quick_gelu", MathOpType.SFPU_UNARY)
+    Rand = OpSpec("rand", MathOpType.SFPU_UNARY)
+    # Comparison-to-zero unary SFPU ops. cpp_enum_value must exactly match the
+    # SfpuType enumerator name so SFPU_UNARY_OPERATION = SfpuType::{value} resolves.
     EqualZero = OpSpec("equal_zero", MathOpType.SFPU_UNARY)
     NotEqualZero = OpSpec("not_equal_zero", MathOpType.SFPU_UNARY)
     LessThanZero = OpSpec("less_than_zero", MathOpType.SFPU_UNARY)
@@ -128,11 +168,95 @@ class MathOperation(Enum):
     ReluMax = OpSpec("relu_max", MathOpType.SFPU_UNARY)
     ReluMin = OpSpec("relu_min", MathOpType.SFPU_UNARY)
     Lrelu = OpSpec("lrelu", MathOpType.SFPU_UNARY)
+    Erf = OpSpec("erf", MathOpType.SFPU_UNARY)
+    Erfc = OpSpec("erfc", MathOpType.SFPU_UNARY)
+    Expm1 = OpSpec("expm1", MathOpType.SFPU_UNARY)
+    Cbrt = OpSpec("cbrt", MathOpType.SFPU_UNARY)
+    I1 = OpSpec("i1", MathOpType.SFPU_UNARY)
+    Sign = OpSpec("sign", MathOpType.SFPU_UNARY)
+    TanhDerivative = OpSpec("tanh_derivative", MathOpType.SFPU_UNARY)
+    # Legacy LUT variant of tanh'(x): 1 - tanh(x)^2 with tanh from the piecewise
+    # LUT (distinct kernel path from the accurate sech2 TanhDerivative above).
+    TanhDerivativeLut = OpSpec("tanh_derivative_lut", MathOpType.SFPU_UNARY)
+    # Component-wise expm1 shared helper (used by ELU/CELU/SELU); distinct from the
+    # standalone Expm1 kernel.
+    Expm1Cw = OpSpec("expm1_cw", MathOpType.SFPU_UNARY)
+    Hardmish = OpSpec("hardmish", MathOpType.SFPU_UNARY)
+    Lgamma = OpSpec("lgamma", MathOpType.SFPU_UNARY)
+    Digamma = OpSpec("digamma", MathOpType.SFPU_UNARY)
+    Identity = OpSpec("identity", MathOpType.SFPU_UNARY)
+    Prelu = OpSpec("prelu", MathOpType.SFPU_UNARY)
+    Rpow = OpSpec("rpow", MathOpType.SFPU_UNARY)
+    UnaryPower = OpSpec("power", MathOpType.SFPU_UNARY)
+    UnaryPowerIterative = OpSpec("power_iterative", MathOpType.SFPU_UNARY)
+    Fmod = OpSpec("fmod", MathOpType.SFPU_UNARY)
+    Remainder = OpSpec("remainder", MathOpType.SFPU_UNARY)
+    # calculate_remainder_uint32_scalar: unsigned x mod a fixed scalar. cpp_enum_value matches the
+    # SfpuType enumerator.
+    RemainderUint32 = OpSpec("remainder_uint32", MathOpType.SFPU_UNARY)
+    # Tile-structural unary kernels: their result mixes a tile's elements in the pattern the SFPU
+    # lane layout dictates (int_sum's partial column / row sums, tiled_prod's per-lane running
+    # product). cpp_enum_value matches the SfpuType enumerator.
+    SumIntCol = OpSpec("sum_int_col", MathOpType.SFPU_UNARY)
+    SumIntRow = OpSpec("sum_int_row", MathOpType.SFPU_UNARY)
+    TiledProd = OpSpec("tiled_prod", MathOpType.SFPU_UNARY)
+    # (re, im) -> (-im, re) over interleaved complex values (even / odd columns).
+    AltComplexRotate90 = OpSpec("alt_complex_rotate90", MathOpType.SFPU_UNARY)
+    # softcap(x) = beta * tanh(x / beta). cpp_enum_value matches the SfpuType enumerator.
+    Softcap = OpSpec("softcap", MathOpType.SFPU_UNARY)
+    UnaryGt = OpSpec("unary_gt", MathOpType.SFPU_UNARY)
+    UnaryLt = OpSpec("unary_lt", MathOpType.SFPU_UNARY)
+    UnaryGe = OpSpec("unary_ge", MathOpType.SFPU_UNARY)
+    UnaryLe = OpSpec("unary_le", MathOpType.SFPU_UNARY)
+    # Equality/inequality against threshold 0.5 (see dedicated crafted-stimuli test).
+    UnaryNe = OpSpec("unary_ne", MathOpType.SFPU_UNARY)
+    UnaryEq = OpSpec("unary_eq", MathOpType.SFPU_UNARY)
+    UnaryMax = OpSpec("unary_max", MathOpType.SFPU_UNARY)
+    UnaryMin = OpSpec("unary_min", MathOpType.SFPU_UNARY)
+    Polygamma = OpSpec("polygamma", MathOpType.SFPU_UNARY)
+    Xielu = OpSpec("xielu", MathOpType.SFPU_UNARY)
+    Hardshrink = OpSpec("hardshrink", MathOpType.SFPU_UNARY)
+    Softplus = OpSpec("softplus", MathOpType.SFPU_UNARY)
+    SigmoidAppx = OpSpec("sigmoid_appx", MathOpType.SFPU_UNARY)
+    SqrtCustom = OpSpec("sqrt_custom", MathOpType.SFPU_UNARY)
+    Add1 = OpSpec("add1", MathOpType.SFPU_UNARY)
+    CastFp32ToFp16a = OpSpec("cast_fp32_to_fp16a", MathOpType.SFPU_UNARY)
+    # isinf/isnan family: cpp_enum_value must match the SfpuType enumerator name
+    # so SFPU_UNARY_OPERATION = SfpuType::{value} resolves.
+    Isinf = OpSpec("isinf", MathOpType.SFPU_UNARY)
+    Isposinf = OpSpec("isposinf", MathOpType.SFPU_UNARY)
+    Isneginf = OpSpec("isneginf", MathOpType.SFPU_UNARY)
+    Isnan = OpSpec("isnan", MathOpType.SFPU_UNARY)
+    Isfinite = OpSpec("isfinite", MathOpType.SFPU_UNARY)
     AddInt32 = OpSpec("add_int32", MathOpType.SFPU_UNARY)
     SubInt32 = OpSpec("sub_int32", MathOpType.SFPU_UNARY)
+    AbsInt32 = OpSpec("abs_int32", MathOpType.SFPU_UNARY)
+    # Integer unary ops (int32/uint32/uint16). cpp_enum_value must match the
+    # SfpuType enumerator name so SFPU_UNARY_OPERATION = SfpuType::{value} resolves.
+    # Exercised through the dedicated integer harness (test_eltwise_unary_sfpu_int).
+    LeftShift = OpSpec("left_shift", MathOpType.SFPU_UNARY)
+    RightShift = OpSpec("right_shift", MathOpType.SFPU_UNARY)
+    UnaryMaxInt32 = OpSpec("unary_max_int32", MathOpType.SFPU_UNARY)
+    UnaryMinInt32 = OpSpec("unary_min_int32", MathOpType.SFPU_UNARY)
+    UnaryMaxUint32 = OpSpec("unary_max_uint32", MathOpType.SFPU_UNARY)
+    UnaryMinUint32 = OpSpec("unary_min_uint32", MathOpType.SFPU_UNARY)
+    BitwiseNot = OpSpec("bitwise_not", MathOpType.SFPU_UNARY)
+    # Unary bitwise with a fixed scalar (calculate_sfpu_unary_bitwise) and scalar - x
+    # (calculate_rsub_scalar_int32), Int32. cpp_enum_value matches the SfpuType enumerator.
+    UnaryBitwiseAnd = OpSpec("bitwise_and", MathOpType.SFPU_UNARY)
+    UnaryBitwiseOr = OpSpec("bitwise_or", MathOpType.SFPU_UNARY)
+    UnaryBitwiseXor = OpSpec("bitwise_xor", MathOpType.SFPU_UNARY)
+    RsubScalarInt32 = OpSpec("rsub_scalar_int32", MathOpType.SFPU_UNARY)
+    # logical_not(x) = (x == 0) ? 1 : 0, exercised on the float (DEFAULT-layout)
+    # path. cpp_enum_value must match the SfpuType enumerator name.
+    # NOTE: main added `LogicalNot` with the same cpp value; keep both so
+    # references to either name resolve (equal values alias in Python enums).
+    LogicalNot = OpSpec("logical_not_unary", MathOpType.SFPU_UNARY)
+    LogicalNotUnary = OpSpec("logical_not_unary", MathOpType.SFPU_UNARY)
     TopKLocalSort = OpSpec("topk_local_sort", MathOpType.SFPU_UNARY)
     TopKMerge = OpSpec("topk_merge", MathOpType.SFPU_UNARY)
     TopKRebuild = OpSpec("topk_rebuild", MathOpType.SFPU_UNARY)
+    TopKDefuse = OpSpec("topk_defuse", MathOpType.SFPU_UNARY)
     # =============================================================================
     # SFPU BINARY OPERATIONS
     # =============================================================================
@@ -147,6 +271,10 @@ class MathOperation(Enum):
     SfpuElwdiv = OpSpec("DIV", MathOpType.SFPU_BINARY)
     SfpuElwrsub = OpSpec("RSUB", MathOpType.SFPU_BINARY)
     SfpuElwpow = OpSpec("POW", MathOpType.SFPU_BINARY)
+    SfpuLogaddexp = OpSpec("LOGADDEXP", MathOpType.SFPU_BINARY)
+    SfpuLogaddexp2 = OpSpec("LOGADDEXP2", MathOpType.SFPU_BINARY)
+    # Fuser-only binary form of reshuffle_rows with a fixed mask (in1 = in0 + 1, out = in1).
+    SfpuReshuffleRows = OpSpec("RESHUFFLE_ROWS", MathOpType.SFPU_BINARY)
     SfpuElwmulInt = OpSpec("MUL", MathOpType.SFPU_BINARY_INT)
     SfpuGtInt = OpSpec("GT_INT", MathOpType.SFPU_BINARY_INT)
     SfpuLtInt = OpSpec("LT_INT", MathOpType.SFPU_BINARY_INT)
@@ -158,16 +286,89 @@ class MathOperation(Enum):
     SfpuElwGe = OpSpec("GE", MathOpType.SFPU_BINARY)
     SfpuElwEq = OpSpec("EQ", MathOpType.SFPU_BINARY)
     SfpuElwNe = OpSpec("NE", MathOpType.SFPU_BINARY)
+    # Binary SFPU kernels wired up for functional coverage (no dedicated production
+    # BinaryOp; the enum values live at the end of ckernel::BinaryOp).
+    SfpuBinaryMax = OpSpec("MAX", MathOpType.SFPU_BINARY)
+    SfpuBinaryMin = OpSpec("MIN", MathOpType.SFPU_BINARY)
+    SfpuBinaryFmod = OpSpec("FMOD", MathOpType.SFPU_BINARY)
+    SfpuBinaryRemainder = OpSpec("REMAINDER", MathOpType.SFPU_BINARY)
+    SfpuBitwiseAnd = OpSpec("BITWISE_AND", MathOpType.SFPU_BINARY)
+    SfpuBitwiseOr = OpSpec("BITWISE_OR", MathOpType.SFPU_BINARY)
+    SfpuBitwiseXor = OpSpec("BITWISE_XOR", MathOpType.SFPU_BINARY)
+    SfpuDivInt32 = OpSpec("DIV_INT32", MathOpType.SFPU_BINARY)
+    SfpuDivInt32Floor = OpSpec("DIV_INT32_FLOOR", MathOpType.SFPU_BINARY)
+    # add_int of ckernel_sfpu_int_sum.h: Dest tile in0 += the tile after it, in place.
+    SfpuIntSumAdd = OpSpec("INT_SUM_ADD", MathOpType.SFPU_BINARY)
+    # Fused GLU activations over (gate, up): silu(min(gate, limit)) * clamp(up, -limit, limit) and
+    # SiTU-GLU (softcapped gate * sigmoid(gate) * softcapped up).
+    SfpuClampedSiluGlu = OpSpec("CLAMPED_SILU_GLU", MathOpType.SFPU_BINARY)
+    SfpuSiluGlu = OpSpec("SILU_GLU", MathOpType.SFPU_BINARY)
+    SfpuSituGlu = OpSpec("SITU_GLU", MathOpType.SFPU_BINARY)
+    SfpuGcd = OpSpec("GCD", MathOpType.SFPU_BINARY)
+    SfpuLcm = OpSpec("LCM", MathOpType.SFPU_BINARY)
+    SfpuRsubInt32 = OpSpec("RSUB_INT32", MathOpType.SFPU_BINARY)
+    SfpuMask = OpSpec("MASK", MathOpType.SFPU_BINARY)
+    # The other two entry points of ckernel_sfpu_mask.h: calculate_mask_posinf fills +inf
+    # where the float mask is zero, calculate_int_mask zeroes Int32 data where the mask is 0.
+    SfpuMaskPosinf = OpSpec("MASK_POSINF", MathOpType.SFPU_BINARY)
+    SfpuGegluTanh = OpSpec("GEGLU_TANH", MathOpType.SFPU_BINARY)
+    # DeepSeek-V4 MoE gate: key = sqrt(softplus(x)) + bias, x = in0, bias = in1. The kernel writes
+    # the score over in0 and the key over in1, whatever the out index says.
+    SfpuMoeGateSqrtSoftplusAddBias = OpSpec(
+        "MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS", MathOpType.SFPU_BINARY
+    )
+    SfpuIntMask = OpSpec("INT_MASK", MathOpType.SFPU_BINARY)
+    SfpuAtan2 = OpSpec("ATAN2", MathOpType.SFPU_BINARY)
+    SfpuCopyDest = OpSpec("COPY_DEST", MathOpType.SFPU_BINARY)
+    SfpuMulInt32 = OpSpec("MUL_INT32", MathOpType.SFPU_BINARY)
+    SfpuMulSmShift23 = OpSpec("MUL_SM_SHIFT23", MathOpType.SFPU_BINARY)
+    SfpuIsclose = OpSpec("ISCLOSE", MathOpType.SFPU_BINARY)
+    SfpuIscloseEqualNan = OpSpec("ISCLOSE_EQNAN", MathOpType.SFPU_BINARY)
+    SfpuLogsigmoid = OpSpec("LOGSIGMOID", MathOpType.SFPU_BINARY)
+    SfpuQuant = OpSpec("QUANT", MathOpType.SFPU_BINARY)
+    SfpuRequant = OpSpec("REQUANT", MathOpType.SFPU_BINARY)
+    SfpuDequant = OpSpec("DEQUANT", MathOpType.SFPU_BINARY)
+    # The 8-bit quant entry points of quantization.h: uint8 / int8 output and int8 input.
+    # Named after the compute-API *_tile_init wrapper each one mirrors.
+    SfpuQuantUint8 = OpSpec("QUANT_UINT8", MathOpType.SFPU_BINARY)
+    SfpuQuantInt8 = OpSpec("QUANT_INT8", MathOpType.SFPU_BINARY)
+    SfpuRequantUint8 = OpSpec("REQUANT_UINT8", MathOpType.SFPU_BINARY)
+    SfpuRequantInt8 = OpSpec("REQUANT_INT8", MathOpType.SFPU_BINARY)
+    SfpuRequantInt8In = OpSpec("REQUANT_INT8_IN", MathOpType.SFPU_BINARY)
+    SfpuRequantInt8InUint8Out = OpSpec(
+        "REQUANT_INT8_IN_UINT8_OUT", MathOpType.SFPU_BINARY
+    )
+    SfpuRequantInt8InInt8Out = OpSpec(
+        "REQUANT_INT8_IN_INT8_OUT", MathOpType.SFPU_BINARY
+    )
+    SfpuDequantInt8 = OpSpec("DEQUANT_INT8", MathOpType.SFPU_BINARY)
+    SfpuFloatToInt32Positive = OpSpec("FLOAT_TO_INT32_POSITIVE", MathOpType.SFPU_BINARY)
+    # Integer / format-typed binary SFPU ops. cpp_enum_value matches the BinaryOp
+    # enumerator (and, lowercased, the SfpuType) so both the dispatch and the coverage
+    # guard resolve.
+    SfpuEqInt = OpSpec("EQ_INT", MathOpType.SFPU_BINARY)
+    SfpuNeInt = OpSpec("NE_INT", MathOpType.SFPU_BINARY)
+    SfpuMaxInt32 = OpSpec("MAX_INT32", MathOpType.SFPU_BINARY)
+    SfpuMinInt32 = OpSpec("MIN_INT32", MathOpType.SFPU_BINARY)
+    SfpuMaxUint32 = OpSpec("MAX_UINT32", MathOpType.SFPU_BINARY)
+    SfpuMinUint32 = OpSpec("MIN_UINT32", MathOpType.SFPU_BINARY)
+    SfpuRemainderInt32 = OpSpec("REMAINDER_INT32", MathOpType.SFPU_BINARY)
+    SfpuRemainderUint32 = OpSpec("REMAINDER_UINT32", MathOpType.SFPU_BINARY)
+    SfpuLgammaStirlingFp32 = OpSpec("LGAMMA_STIRLING_FP32", MathOpType.SFPU_BINARY)
+    SfpuFmodInt32 = OpSpec("FMOD_INT32", MathOpType.SFPU_BINARY)
 
     # =============================================================================
     # SFPU TERNARY OPERATIONS
     # =============================================================================
-    SfpuWhere = OpSpec("WHERE", MathOpType.SFPU_TERNARY)
+    SfpuWhere = OpSpec("where", MathOpType.SFPU_TERNARY)
     TTNNWhere = SfpuWhere
     SfpuAddcmul = OpSpec("addcmul", MathOpType.SFPU_TERNARY)
     SfpuAddcdiv = OpSpec("addcdiv", MathOpType.SFPU_TERNARY)
     SfpuLerp = OpSpec("lerp", MathOpType.SFPU_TERNARY)
+    SfpuMac = OpSpec("mac", MathOpType.SFPU_TERNARY)
     SfpuSnakeBeta = OpSpec("snake_beta", MathOpType.SFPU_TERNARY)
+    # lgamma_adjusted_tile: reflection step of ttnn.lgamma (SfpuType::lgamma, ternary arm).
+    SfpuLgammaAdjusted = OpSpec("lgamma", MathOpType.SFPU_TERNARY)
 
     # =============================================================================
     # SFPU FLOAT UNARY-WITH-SCALAR BINOPS
@@ -263,6 +464,15 @@ class ReducePool(Enum):
         return f"PoolType::{self.value}"
 
 
+class ReduceOrder(Enum):
+    """Order of the chained SFPU reduce passes in sources/sfpu_reduce_multidim_test.cpp, all under one
+    shared init_reduce. Mirrors the REDUCE_ORDER_* constants there."""
+
+    ColRow = 0  # column, then row: the multi-axis lowering (ttir.max dim=[1,2])
+    RowCol = 1  # row, then column: a column reduce after a row reduce (MAX/MIN only)
+    ColRowCol = 2  # column, row, column: both transitions in one kernel (MAX/MIN only)
+
+
 class DestAccumulation(Enum):
     Yes = True
     No = False
@@ -270,6 +480,9 @@ class DestAccumulation(Enum):
     @property
     def cpp_enum_value(self):
         return str(self.value).lower()
+
+
+DEST_ACC_MODES = [DestAccumulation.No, DestAccumulation.Yes]
 
 
 class L1Accumulation(Enum):
@@ -281,11 +494,31 @@ class L1Accumulation(Enum):
         return str(self.value)
 
 
+class PackL1AccDst(Enum):
+    """L1 tile each Dest tile of a block packs into (the C++ ``PackL1AccDst`` mirrors the Python enum).
+
+    PerTile packs every Dest tile into its own L1 tile. SameTile packs every Dest tile of a block
+    into the block's one L1 tile: the first pack overwrites it, the rest accumulate into it.
+    """
+
+    PerTile = "PerTile"
+    SameTile = "SameTile"
+
+
 class StochasticRounding(Enum):
     No = "StochRndType::None"
     Fpu = "StochRndType::Fpu"
     Pack = "StochRndType::Pack"
     All = "StochRndType::All"
+
+
+class PackReconfig(Enum):
+    """Packer state rewritten before every block of a pack loop; L1Acc also runs functionally (test_pack_l1_acc_reconfig)."""
+
+    No = "No"
+    DataFormat = "DataFormat"
+    L1Acc = "L1Acc"
+    Relu = "Relu"
 
 
 class PackerReluType(Enum):
@@ -343,6 +576,25 @@ class ApproximationMode(Enum):
         return str(self.value).lower()
 
 
+class SfpuImpl(Enum):
+    """Which implementation runs an SFPU op (ckernel::sfpu::SfpuImpl); never changes the math."""
+
+    Sfpi = "Sfpi"
+    LoadMacro = "LoadMacro"
+
+
+class DstRoundingMode(Enum):
+    """Mirrors ckernel::DstRoundingMode — how a float32 SFPU result is narrowed
+    on store into a bf16 DEST."""
+
+    Default = "Default"
+    NearestEven = "NearestEven"
+
+    @property
+    def cpp_enum_value(self):
+        return f"ckernel::DstRoundingMode::{self.value}"
+
+
 class Transpose(Enum):
     Yes = True
     No = False
@@ -363,6 +615,14 @@ class MathFidelity(Enum):
         return f"ckernel::MathFidelity::{self.name}"
 
 
+ALL_MATH_FIDELITIES = [
+    MathFidelity.LoFi,
+    MathFidelity.HiFi2,
+    MathFidelity.HiFi3,
+    MathFidelity.HiFi4,
+]
+
+
 class DestSync(Enum):
     Half = "SyncHalf"
     Full = "SyncFull"
@@ -370,6 +630,30 @@ class DestSync(Enum):
     @property
     def cpp_enum_value(self):
         return f"DstSync::{self.value}"
+
+
+class CustomMmDestLayout(Enum):
+    """Where custom_mm puts its output tiles in DEST; the values of ckernel::CustomMmDestLayout."""
+
+    Default = 0
+    DefaultSplitAcc = 1
+    Dense = 2
+    DenseSplitAcc = 3
+    Compact = 4
+
+    @property
+    def split_acc(self):
+        return self in (
+            CustomMmDestLayout.DefaultSplitAcc,
+            CustomMmDestLayout.DenseSplitAcc,
+        )
+
+    @property
+    def tile_rows(self):
+        """DEST rows from one output tile to the next, as custom_mm_tile_rows."""
+        if self in (CustomMmDestLayout.Dense, CustomMmDestLayout.DenseSplitAcc):
+            return 32
+        return 16 if self == CustomMmDestLayout.Compact else 64
 
 
 class NarrowTile(Enum):
@@ -457,26 +741,27 @@ class StableSort(Enum):
         return str(self.value).lower()
 
 
+class FusedSort(Enum):
+    """Fused-key stable topk: [bf16|u16] packed keys sorted by the unstable network."""
+
+    Yes = True
+    No = False
+
+    @property
+    def cpp_enum_value(self):
+        return str(self.value).lower()
+
+
 class Mailboxes(Enum):
     Unpacker = 0x1FFB8
     Math = Unpacker + 4
     Packer = Unpacker + 8
-    BriscCommand0 = Unpacker + 12
-    BriscCommand1 = Unpacker + 16
-    BriscCounter = Unpacker + 20
-    BriscBread0 = Unpacker + 24
-    BriscBread1 = Unpacker + 28
 
 
 class MailboxesCoverage(Enum):
     Unpacker = 0x6DFB8
     Math = Unpacker + 4
     Packer = Unpacker + 8
-    BriscCommand0 = Unpacker + 12
-    BriscCommand1 = Unpacker + 16
-    BriscCounter = Unpacker + 20
-    BriscBread0 = Unpacker + 24
-    BriscBread1 = Unpacker + 28
 
 
 class MailboxesQuasar(Enum):
@@ -493,13 +778,6 @@ class MailboxesCoverageQuasar(Enum):
     Sfpu = Unpacker + 12
 
 
-class BriscCmd(Enum):
-    IDLE_STATE = 0
-    START_TRISCS = 1
-    RESET_TRISCS = 2
-    UPDATE_START_ADDR_CACHE_AND_START = 3
-
-
 format_tile_sizes = {
     DataFormat.Bfp8_b: 1088,
     DataFormat.Bfp4_b: 576,
@@ -514,6 +792,8 @@ format_tile_sizes = {
     DataFormat.UInt16: 2048,
     DataFormat.Int8: 1024,  # 1 byte * 1024 elements
     DataFormat.UInt8: 1024,  # 1 byte * 1024 elements
+    DataFormat.Int4: 512,  # 0.5 byte * 1024 elements
+    DataFormat.UInt4: 512,  # 0.5 byte * 1024 elements
     # MX formats: 1 byte per element + 1 scale (8 bits) per 32 elements
     # 1024 elements = 32 blocks × (1 scale + 32 elements) = 1056 bytes
     DataFormat.MxFp8R: 1056,
@@ -582,20 +862,43 @@ class BlocksCalculationAlgorithm(Enum):
     Untilize = "UNTILIZE"
 
 
+class PackUntilizeBenchmark(str, Enum):
+    Functional = "functional"
+    Standard = "standard"
+    FastUntilizeBaseline = "fast_untilize_baseline"
+
+    def __str__(self):
+        return self.value
+
+
 class PerfRunType(Enum):
     L1_TO_L1 = 1
     UNPACK_ISOLATE = 2
     MATH_ISOLATE = 3
     PACK_ISOLATE = 4
-    L1_CONGESTION = 5
+    SFPU_ISOLATE = 5
+
+
+# Single pytest case runs every PerfRunType so the module CSV has one
+# homogeneous schema (mean/TEXT_SIZE columns for all modes in each row).
+# Pass as a nested list so @parametrize yields one value: the full mode list.
+PERF_RUN_TYPES_QUASAR = [
+    [
+        PerfRunType.L1_TO_L1,
+        PerfRunType.UNPACK_ISOLATE,
+        PerfRunType.MATH_ISOLATE,
+        PerfRunType.PACK_ISOLATE,
+    ],
+]
+
+# 4-TRISC tests also measure SFPU_ISOLATE. Keep separate so 3-TRISC schemas stay unchanged.
+PERF_RUN_TYPES_QUASAR_4_TRISC = [
+    PERF_RUN_TYPES_QUASAR[0] + [PerfRunType.SFPU_ISOLATE],
+]
+PERF_LOOP_FACTOR_QUASAR = 32
 
 
 # ******** QUASAR specific ********
-class ImpliedMathFormat(Enum):
-    No = "false"
-    Yes = "true"
-
-
 class UnpackerEngine(Enum):
     """
     Enum for unpacker engine selection.
@@ -612,9 +915,59 @@ class ReluConfig(Enum):
     ZeroRelu = 1
 
 
+class GatedReduceScale(IntFlag):
+    """Independent input/output scaling flags for gated-reduce tests."""
+
+    None_ = 0
+    Gate = 1
+    Up = 2
+    Out = 4
+    All = Gate | Up | Out
+
+
+class SdpaOp(Enum):
+    """Selects which body of llk_sfpu/ckernel_sfpu_sdpa.h the sfpu_sdpa test drives."""
+
+    RecipIter = (
+        1  # calculate_recip_first_column<is_fp32_dest_acc_en>, sfpu_reciprocal_iter
+    )
+    ExpAccurate = 2  # calculate_exponential_first_column<true,  scale>
+    ExpPoly = 3  # calculate_exponential_first_column<false, scale>
+    Softplus = 4  # calculate_softplus_first_column
+    Correction = 5  # calculate_fused_max_sub_exp_add_tile
+
+
+class SdpaFwOp(Enum):
+    """Selects which body of llk_sfpu/ckernel_sfpu_sdpa_fw.h the sfpu_sdpa_fw test drives."""
+
+    Recip = 0  # calculate_sdpa_fw_recip_first_column, sfpu_reciprocal_iter<2> or <1> plus bf16 round
+    Exp = 1  # calculate_exponential_first_column<scale>, _ckernel_sfpu_exp_accurate_
+
+
 class TopKSortDirection(Enum):
     Descending = 0
     Ascending = 1
+
+
+class TopKXLIndexOp(Enum):
+    RowMajor = 0
+    Separate = 1
+    RemoveMsb = 2
+
+
+class TopKXLChunkBaseMode(Enum):
+    Static = 0
+    UpperStatic = 1
+    Runtime = 2
+
+
+class TopKXLSortMode(Enum):
+    """Which local-sort entry point the topk_xl kernel calls."""
+
+    Dispatch = 0
+    Generic = 1
+    EarlyExitK64 = 2
+    Columns = 3
 
 
 class VectorMode(Enum):

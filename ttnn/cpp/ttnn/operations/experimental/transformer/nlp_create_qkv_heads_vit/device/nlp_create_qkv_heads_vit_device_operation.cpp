@@ -13,7 +13,7 @@ void NlpCreateHeadsVitDeviceOperation::validate_on_program_cache_miss(
     const auto& input_shape = input_tensor.padded_shape();
 
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to TM need to be on device!");
-    TT_FATAL(input_tensor.buffer() != nullptr, "Operands to TM need to be allocated in buffers on device!");
+    TT_FATAL(input_tensor.is_allocated(), "Operands to TM need to be allocated in buffers on device!");
     TT_FATAL(
         input_tensor.dtype() == tt::tt_metal::DataType::FLOAT32 ||
             input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
@@ -56,7 +56,7 @@ NlpCreateHeadsVitDeviceOperation::spec_return_value_t NlpCreateHeadsVitDeviceOpe
     }
     const auto& input_tensor = tensor_args.input_tensor;
     const auto& input_shape = input_tensor.padded_shape();
-    TensorSpec spec(
+    tt::tt_metal::TensorSpec spec(
         Shape({input_shape[0], 12, input_shape[2], 64}),
         tt::tt_metal::TensorLayout(
             input_tensor.dtype(), tt::tt_metal::PageConfig(Layout::TILE), args.output_mem_config));

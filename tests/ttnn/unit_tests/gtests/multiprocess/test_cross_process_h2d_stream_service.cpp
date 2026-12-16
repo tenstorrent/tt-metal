@@ -12,17 +12,18 @@
 
 #include "gtest/gtest.h"
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/distributed_context.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <internal/mesh_device.hpp>
 
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
 
@@ -41,10 +42,10 @@ using ::tt::tt_metal::DataType;
 using ::tt::tt_metal::Layout;
 using ::tt::tt_metal::MemoryConfig;
 using ::tt::tt_metal::PageConfig;
-using ::tt::tt_metal::Tensor;
 using ::tt::tt_metal::TensorLayout;
 using ::tt::tt_metal::TensorMemoryLayout;
 using ::tt::tt_metal::TensorSpec;
+using ttnn::Tensor;
 
 int g_world_rank = -1;
 int g_world_size = -1;
@@ -63,9 +64,9 @@ std::vector<uint32_t> make_iter_data(uint32_t iter, size_t volume) {
 tt::tt_metal::distributed::MeshWorkload build_worker_workload(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
     const tt::tt_metal::H2DStreamService& service,
-    const tt::tt_metal::Tensor& output_tensor,
+    const ttnn::Tensor& output_tensor,
     const CoreRange& worker_cores) {
-    const tt::tt_metal::Tensor& input_tensor = service.get_backing_tensor();
+    const ttnn::Tensor& input_tensor = service.get_backing_tensor();
     auto* input_buf = input_tensor.buffer();
     auto* output_buf = output_tensor.buffer();
     TT_FATAL(input_buf != nullptr, "build_worker_workload: input tensor has no buffer");
@@ -99,13 +100,13 @@ tt::tt_metal::distributed::MeshWorkload build_worker_workload(
 
     tt::tt_metal::distributed::MeshWorkload worker_workload;
     for (const auto& coord : coords) {
-        auto* device = mesh_device->get_device(coord);
+        auto* device = tt::tt_metal::internal::get_device(*mesh_device, coord);
 
         const CoreCoord service_logical = service.get_service_core(coord);
         const CoreCoord service_phys = device->worker_core_from_logical_core(service_logical);
         const uint32_t consumed_counter_addr = static_cast<uint32_t>(service.get_consumed_counter_addr(coord));
 
-        auto program = tt::tt_metal::CreateProgram();
+        auto program = tt::tt_metal::CreateProgram(*mesh_device);
 
         auto cb_cfg = tt::tt_metal::CircularBufferConfig(page_size, {{scratch_cb_index, tt::DataFormat::UInt32}})
                           .set_page_size(scratch_cb_index, page_size);
@@ -194,7 +195,7 @@ void run_owner(
 
     const auto& backing = service.get_backing_tensor();
     auto output_tensor =
-        tt::tt_metal::create_device_tensor(backing.tensor_spec(), mesh_device.get(), backing.tensor_topology());
+        ttnn::create_device_tensor(backing.tensor_spec(), mesh_device.get(), backing.tensor_topology());
 
     auto worker_workload = build_worker_workload(mesh_device, service, output_tensor, cs.worker_cores);
 
@@ -209,8 +210,8 @@ void run_owner(
         SCOPED_TRACE(::testing::Message() << "iter=" << iter);
 
         tt::tt_metal::distributed::EnqueueMeshWorkload(
-            mesh_device->mesh_command_queue(), worker_workload, /*blocking=*/false);
-        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue());
+            mesh_device->mesh_command_queue(0), worker_workload, /*blocking=*/false);
+        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue(0));
 
         auto data = make_iter_data(iter, volume);
         auto distributed_host =

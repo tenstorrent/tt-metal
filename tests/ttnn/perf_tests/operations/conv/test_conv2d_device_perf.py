@@ -8,7 +8,7 @@ import re
 import torch
 import ttnn
 from loguru import logger
-from models.perf.benchmarking_utils import BenchmarkProfiler
+from tt_py_test_utils_common.perf.benchmarking_utils import BenchmarkProfiler
 from tracy import signpost
 from tracy.common import clear_profiler_runtime_artifacts
 from tracy.process_model_log import get_latest_ops_log_filename, run_device_profiler
@@ -45,7 +45,7 @@ CONV_PERF_CONFIGS = [
         "act_block_h_override": 0, "act_block_w_div": 1,
         "enable_activation_reuse": True, "enable_act_double_buffer": True,
         "enable_weights_double_buffer": False, "fp32_accum": False,
-        "perf_targets": {"wh": 87, "bh_p150": 32},
+        "perf_targets": {"wh": 81, "bh_p150": 32},
     },
     # BLOCK SHARDED, SDXL
     {

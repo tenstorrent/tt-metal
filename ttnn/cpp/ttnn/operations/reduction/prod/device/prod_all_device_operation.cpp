@@ -2,19 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "prod_all_device_operation.hpp"
+#include "ttnn/operations/reduction/reduce_op_validation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::prim {
 void ProdAllDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& /*args*/, const tensor_args_t& tensor_args) {
+    ttnn::prim::validate_reduce_op_default_tile(tensor_args.input, "Prod", "the input");
     const auto& input = tensor_args.input;
 
     TT_FATAL(
-        input.storage_type() == tt::tt_metal::StorageType::DEVICE,
+        input.storage_type() == ttnn::StorageType::DEVICE,
         "Operands need to be on device! Got storage type: {}",
         input.storage_type());
-    TT_FATAL(input.buffer() != nullptr, "Operands need to be allocated in buffers on device!");
+    TT_FATAL(input.is_allocated(), "Operands need to be allocated in buffers on device!");
     TT_FATAL(
         input.layout() == tt::tt_metal::Layout::TILE, "Input Layout must be tilized, got layout: {}", input.layout());
     TT_FATAL(
@@ -35,7 +37,7 @@ ProdAllDeviceOperation::spec_return_value_t ProdAllDeviceOperation::compute_outp
         (input.dtype() == tt::tt_metal::DataType::FLOAT32 || tt::tt_metal::is_block_float(input.dtype()))
             ? tt::tt_metal::DataType::FLOAT32
             : input.dtype();
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         ttnn::Shape({1, 1, 1, input.tensor_spec().tile().get_tile_hw()}),
         tt::tt_metal::TensorLayout(
             output_dtype, tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE), args.output_mem_config));

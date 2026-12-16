@@ -9,6 +9,7 @@
 #include <limits>
 
 #include "ckernel_sfpu_exp.h"
+#include "cmath_common.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -48,18 +49,15 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_fp32_accurate_(sfpi::vFloat x) {
     v_if(abs_x >= 0.0f) {
         sfpi::vInt e = sfpi::exexp(r, sfpi::ExponentMode::Biased);
         e += i;
-        // e < 255
-        v_block {
-            sfpi::vInt e_lt_255 = __builtin_rvtt_sfpiadd_i(e.get(), -255, sfpi::SFPIADD_MOD1_CC_LT0);
+        v_if(sfpi::nearby(e < 255)) {
             y = sfpi::setexp(r, e);
-            // e < 1
-            v_if(e_lt_255 < -254) {
+            v_if(sfpi::nearby(e < 1)) {
                 // Underflow, including subnormals.
                 y = 0.0f;
             }
             v_endif;
         }
-        v_endblock;
+        v_endif;
     }
     v_endif;
 
@@ -76,7 +74,13 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_fp32_accurate_(sfpi::vFloat x) {
 // tensor ever reaches the SFPU (see the "NaN is packed as inf for ttnn.bfloat16"
 // xfails on fmod / remainder / where / rdiv), so a device-side NaN guard here
 // would be dead code.
-sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x) {
+//
+// The overload taking c0, c1 and c2 is for a caller that evaluates it once per element
+// (logaddexp2): as with _sfpu_exp_21f_bf16_unsafe_, it can load the fractional-part
+// coefficients once, before its loop, and pass the registers. Each may be a float or a
+// vFloat, so the one-argument form below, which passes floats, compiles as before.
+template <typename C0, typename C1, typename C2>
+sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2) {
     // Map x → xlog2 such that 2^x has biased exponent floor(xlog2) and the
     // fractional mantissa supplies the (xlog2 - floor) refinement.
     sfpi::vFloat xlog2 = x + 127.f;
@@ -97,7 +101,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x) {
 
     // Refine 2^x_f on x_f to [0, 2^23). Same minimax coefficients as the
     // production exp_21f kernel (≤ 3 fp32 ULP, well under 1 bf16 ULP).
-    frac = PolynomialEvaluator::eval(frac, 1.0017248f, 7.839635491371155e-08f, 4.791750143340323e-15f);
+    frac = PolynomialEvaluator::eval(frac, c0, c1, c2);
 
     // Recombine: 2^x = (1.frac_mantissa) * 2^(exponential_part - 127).
     sfpi::vFloat y = sfpi::setexp(frac, exponential_part);
@@ -109,23 +113,49 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x) {
     return sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
+sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x) {
+    return _sfpu_exp2_bf16_(x, EXP_21F_BF16_C0, EXP_21F_BF16_C1, EXP_21F_BF16_C2);
+}
+
+}  // namespace ckernel::sfpu
+
+#include "ckernel_sfpu_exp2_bf16.h"
+
+namespace ckernel::sfpu {
+
+// Whether BF16 DEST runs the generated exp2 kernel as one call over the whole tile.
+inline constexpr bool exp2_bf16_whole_tile = true;
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_exp2() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
-
-        if constexpr (is_fp32_dest_acc_en) {
-            sfpi::dst_reg[0] = _sfpu_exp2_fp32_accurate_(v);
-        } else {
-            sfpi::dst_reg[0] = _sfpu_exp2_bf16_(v);
+    if constexpr (!is_fp32_dest_acc_en && APPROXIMATION_MODE == true && ITERATIONS == 32) {
+        if (bf16_dest_exp2()) {
+            calculate_exp2_bf16<ITERATIONS>();
+            return;
         }
-
-        sfpi::dst_reg++;
+    }
+    if constexpr (is_fp32_dest_acc_en) {
+        // fp32 path is a hand-scheduled ILP-interleaved body — leave it rolled so
+        // the compiler keeps its per-row schedule (unrolling only bloats it).
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat v = sfpi::dst_reg[0];
+            sfpi::dst_reg[0] = _sfpu_exp2_fp32_accurate_(v);
+            sfpi::dst_reg++;
+        }
+    } else {
+        // bf16 body is a dependent format-conversion chain (convert/exexp/setexp);
+        // unrolling overlaps independent iterations to hide that latency.
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat v = sfpi::dst_reg[0];
+            sfpi::dst_reg[0] = _sfpu_exp2_bf16_(v);
+            sfpi::dst_reg++;
+        }
     }
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = false>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void exp2_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
     if constexpr (is_fp32_dest_acc_en) {
         // Coefficients for minimax polynomial.
         sfpi::vConstFloatPrgm0 = 0x1.62e42ep-1f;

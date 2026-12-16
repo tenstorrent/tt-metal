@@ -4,15 +4,20 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "device_fixture.hpp"
 #include "mesh_dispatch_fixture.hpp"
 #include "tt_metal/test_utils/env_vars.hpp"
+#include <tt-metalium/discovery/cluster.hpp>
 
 namespace tt::tt_metal {
 
@@ -29,15 +34,15 @@ namespace tt::tt_metal {
 namespace detail {
 
 // Per-fixture-chain shared MeshDevice state. Two distinct instances exist across
-// the file — one for LLKMeshDeviceFixture (all chips), one for
-// LLKMeshDeviceSingleCardFixture (MMIO chips only). Derived variants
+// the file — one for LLKMeshDeviceFixture (up to two MMIO chips), one for
+// LLKMeshDeviceSingleCardFixture (one MMIO chip). Derived variants
 // (LLKMeshDeviceFixtureSlowDispatchOnly, LLKBlackholeSingleCardFixture,
 // LLKQuasarMeshDeviceSingleCardFixture) inherit shared_state() without
 // overriding it, so they reuse their base class's handles.
 struct LLKSharedDevices {
     std::vector<std::shared_ptr<distributed::MeshDevice>> devices;
     tt::ARCH arch{tt::ARCH::Invalid};
-    uint32_t max_cbs{};
+    uint32_t max_dfbs{};
     bool initialized{false};
 
     void reset() {
@@ -60,6 +65,42 @@ inline bool detect_slow_dispatch() { return getenv("TT_METAL_SLOW_DISPATCH_MODE"
 // Host architecture from UMD (works before SetUp() fills arch_ on the fixture).
 inline tt::ARCH detect_arch() { return tt::get_arch_from_string(tt::test_utils::get_umd_arch_name()); }
 
+// Tests ttsim cannot run even alone in a fresh process (not ones that fail only after another
+// test). `test` is "<suite>.<name>" as gtest prints it; a trailing '*' matches by prefix.
+struct TtsimUnsupportedTest {
+    std::string_view test;
+    std::string_view reason;
+};
+
+inline constexpr TtsimUnsupportedTest kTtsimUnsupportedTests[] = {
+    // ttsim exits the process (UnsupportedFunctionality).
+    {"LLKMeshDeviceFixture.TensixComputeDropout", "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
+    {"LLKMeshDeviceFixture.TensixComputeDropoutAfterFpuAdd", "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
+    {"SingleCoreSfpuCompute/SingleCoreSingleMeshDeviceSfpuRandomParameterizedFixture.*",
+     "tensix_cfg_wr32 reg=80/82: the PRNG is out of scope"},
+};
+
+// Reason the current test cannot run on ttsim, or empty when it can (or the target is not ttsim).
+inline std::string_view ttsim_unsupported_reason() {
+    if (!tt::tt_metal::MetalContext::instance().rtoptions().is_ttsim_simulator()) {
+        return {};
+    }
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+    if (info == nullptr) {
+        return {};
+    }
+    const std::string full_name = std::string(info->test_suite_name()) + "." + info->name();
+    for (const auto& entry : kTtsimUnsupportedTests) {
+        const bool matches = entry.test.ends_with('*')
+                                 ? std::string_view(full_name).starts_with(entry.test.substr(0, entry.test.size() - 1))
+                                 : full_name == entry.test;
+        if (matches) {
+            return entry.reason;
+        }
+    }
+    return {};
+}
+
 inline void log_dispatch_mode(bool slow_dispatch) {
     if (slow_dispatch) {
         log_info(tt::LogTest, "Running test using Slow Dispatch");
@@ -70,7 +111,7 @@ inline void log_dispatch_mode(bool slow_dispatch) {
 
 inline void populate_shared_state(LLKSharedDevices& s, const std::vector<ChipId>& ids) {
     s.arch = detect_arch();
-    const auto& dispatch_core_config = tt::tt_metal::MetalContext::instance().rtoptions().get_dispatch_core_config();
+    const auto& dispatch_core_config = tt::tt_metal::MetalContext::instance().resolve_dispatch_core_config();
     auto id_to_device = distributed::MeshDevice::create_unit_meshes(
         ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dispatch_core_config);
     s.devices.clear();
@@ -78,7 +119,7 @@ inline void populate_shared_state(LLKSharedDevices& s, const std::vector<ChipId>
     for (auto& [_, device] : id_to_device) {
         s.devices.push_back(std::move(device));
     }
-    s.max_cbs = tt::tt_metal::MetalContext::instance().hal().get_arch_num_circular_buffers();
+    s.max_dfbs = tt::tt_metal::MetalContext::instance().hal().get_num_dataflow_buffers();
     s.initialized = true;
 }
 
@@ -89,8 +130,7 @@ void apply_shared_state(Fixture& f, const LLKSharedDevices& s) {
     f.slow_dispatch_ = slow_dispatch;
     f.arch_ = s.arch;
     f.devices_ = s.devices;
-    f.max_cbs_ = s.max_cbs;
-    f.num_devices_ = s.devices.size();
+    f.max_dfbs_ = s.max_dfbs;
 }
 
 }  // namespace detail
@@ -110,10 +150,7 @@ protected:
 
         // Limit to 2 chips for CI throughput; same rationale as MeshDeviceFixture.
         // Use MMIO (host) chips only — same id source as the single-card LLK fixture.
-        size_t num_devices = tt::tt_metal::GetNumAvailableDevices();
-        if (num_devices > 2) {
-            num_devices = 2;
-        }
+        size_t num_devices = std::min<size_t>(tt::tt_metal::GetNumAvailableDevices(), 2);
         const auto& mmio = tt::tt_metal::MetalContext::instance().get_cluster().mmio_chip_ids();
         std::vector<ChipId> ids(mmio.begin(), mmio.end());
         if (ids.size() > num_devices) {
@@ -128,6 +165,9 @@ protected:
     static void TearDownTestSuite() { shared_state().reset(); }
 
     void SetUp() override {
+        if (const auto reason = detail::ttsim_unsupported_reason(); !reason.empty()) {
+            GTEST_SKIP() << "Not supported on ttsim: " << reason;
+        }
         auto& s = shared_state();
         if (!s.initialized) {
             // Defensive — should never happen because SetUpTestSuite runs first.
@@ -157,6 +197,9 @@ protected:
 };
 
 class LLKMeshDeviceSingleCardFixture : public MeshDeviceSingleCardFixture {
+public:
+    distributed::MeshDevice& device() { return *devices_.front(); }
+
 protected:
     template <class F>
     friend void detail::apply_shared_state(F&, const detail::LLKSharedDevices&);
@@ -170,15 +213,17 @@ protected:
         if (s.initialized) {
             return;
         }
-        const auto& mmio = tt::tt_metal::MetalContext::instance().get_cluster().mmio_chip_ids();
-        std::vector<ChipId> ids(mmio.begin(), mmio.end());
-        detail::populate_shared_state(s, ids);
+        const ChipId mmio_device_id = *tt::tt_metal::MetalContext::instance().get_cluster().mmio_chip_ids().begin();
+        detail::populate_shared_state(s, {mmio_device_id});
     }
 
     // Per-suite cleanup; keep the static shared state empty at process shutdown.
     static void TearDownTestSuite() { shared_state().reset(); }
 
     void SetUp() override {
+        if (const auto reason = detail::ttsim_unsupported_reason(); !reason.empty()) {
+            GTEST_SKIP() << "Not supported on ttsim: " << reason;
+        }
         auto& s = shared_state();
         if (!s.initialized) {
             // Defensive — should never happen because SetUpTestSuite runs first.

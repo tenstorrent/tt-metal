@@ -2,18 +2,42 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/shape2d.hpp>
-#include <tt-metalium/float8.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/vocabulary/shape2d.hpp>
+#include <tt-metalium/data_formats/float8.hpp>
 
-#include <tt-metalium/experimental/tensor/impl/tensor_impl.hpp>
+#include "tensor_impl.hpp"
+#include "tt_metal/distributed/mesh_device_view_impl.hpp"
 
+#include <algorithm>
+#include <type_traits>
 #include <vector>
 
 #include <tt_stl/span.hpp>
 
 namespace tt::tt_metal::tensor_impl {
+
+LocalHostShards select_local_host_shards(
+    const DistributedHostBuffer& host_buffer, const distributed::MeshDevice& mesh_device) {
+    LocalHostShards local;
+    local.shards.reserve(host_buffer.shard_coords().size());
+    const auto& view = mesh_device.get_view();
+    for (const auto& coord : host_buffer.shard_coords()) {
+        if (!view.impl().is_local(coord)) {
+            continue;
+        }
+        if (auto shard = host_buffer.get_shard(coord)) {
+            local.size_bytes += shard->view_bytes().size();
+            local.max_shard_bytes = std::max(local.max_shard_bytes, shard->view_bytes().size());
+            local.shards.push_back({.coord = coord, .buffer = std::move(*shard)});
+        }
+    }
+    return local;
+}
 
 // ======================================================================================
 //                           Data reader, writer, and initializers
@@ -43,12 +67,21 @@ HostBuffer allocate_host_buffer(const TensorSpec& tensor_spec) {
     switch (tensor_spec.data_type()) {
         case DataType::BFLOAT16: return HostBuffer(std::vector<bfloat16>(size_bytes / sizeof(bfloat16)));
         case DataType::FLOAT32: return HostBuffer(std::vector<float>(size_bytes / sizeof(float)));
+        case DataType::INT8: return HostBuffer(std::vector<int8_t>(size_bytes / sizeof(int8_t)));
         case DataType::INT32: return HostBuffer(std::vector<int32_t>(size_bytes / sizeof(int32_t)));
         case DataType::FP8_E4M3: return HostBuffer(std::vector<float8_e4m3>(size_bytes / sizeof(float8_e4m3)));
         case DataType::UINT8: return HostBuffer(std::vector<uint8_t>(size_bytes / sizeof(uint8_t)));
         case DataType::UINT16: return HostBuffer(std::vector<uint16_t>(size_bytes / sizeof(uint16_t)));
         case DataType::BFLOAT4_B:
         case DataType::BFLOAT8_B:
+        case DataType::MXFP8_E4M3:
+        case DataType::MXFP8_E5M2:
+        case DataType::MXFP6_E2M3:
+        case DataType::MXFP6_E3M2:
+        case DataType::MXFP4:
+        case DataType::MXINT8:
+        case DataType::MXINT4:
+        case DataType::MXINT2:
         case DataType::UINT32: return HostBuffer(std::vector<uint32_t>(size_bytes / sizeof(uint32_t)));
         case DataType::INVALID: TT_THROW("Invalid data type");
     }
@@ -262,6 +295,8 @@ template std::vector<float> encode_tensor_data<float>(
     ttsl::Span<const float> logical_data, const TensorSpec& tensor_spec, float pad_value);
 template std::vector<int32_t> encode_tensor_data<int32_t>(
     ttsl::Span<const int32_t> logical_data, const TensorSpec& tensor_spec, int32_t pad_value);
+template std::vector<int8_t> encode_tensor_data<int8_t>(
+    ttsl::Span<const int8_t> logical_data, const TensorSpec& tensor_spec, int8_t pad_value);
 template std::vector<uint32_t> encode_tensor_data<uint32_t>(
     ttsl::Span<const uint32_t> logical_data, const TensorSpec& tensor_spec, uint32_t pad_value);
 template std::vector<uint16_t> encode_tensor_data<uint16_t>(
@@ -276,6 +311,8 @@ template std::vector<float> to_tile_major_layout<float>(
     const Shape2D& shape, const Tile& tile, ttsl::Span<const float> data_to_convert);
 template std::vector<int32_t> to_tile_major_layout<int32_t>(
     const Shape2D& shape, const Tile& tile, ttsl::Span<const int32_t> data_to_convert);
+template std::vector<int8_t> to_tile_major_layout<int8_t>(
+    const Shape2D& shape, const Tile& tile, ttsl::Span<const int8_t> data_to_convert);
 template std::vector<uint32_t> to_tile_major_layout<uint32_t>(
     const Shape2D& shape, const Tile& tile, ttsl::Span<const uint32_t> data_to_convert);
 template std::vector<uint16_t> to_tile_major_layout<uint16_t>(
@@ -341,11 +378,40 @@ template std::vector<float> decode_tensor_data<float>(
     ttsl::Span<const float> physical_data, const TensorSpec& tensor_spec);
 template std::vector<int32_t> decode_tensor_data<int32_t>(
     ttsl::Span<const int32_t> physical_data, const TensorSpec& tensor_spec);
+template std::vector<int8_t> decode_tensor_data<int8_t>(
+    ttsl::Span<const int8_t> physical_data, const TensorSpec& tensor_spec);
 template std::vector<uint32_t> decode_tensor_data<uint32_t>(
     ttsl::Span<const uint32_t> physical_data, const TensorSpec& tensor_spec);
 template std::vector<uint16_t> decode_tensor_data<uint16_t>(
     ttsl::Span<const uint16_t> physical_data, const TensorSpec& tensor_spec);
 template std::vector<uint8_t> decode_tensor_data<uint8_t>(
     ttsl::Span<const uint8_t> physical_data, const TensorSpec& tensor_spec);
+
+void validate_host_tensor_matches(const HostTensor& host_tensor, const MeshTensor& device_tensor) {
+    TT_FATAL(host_tensor.logical_shape() == device_tensor.logical_shape(), "Host tensor has different shape");
+    TT_FATAL(host_tensor.dtype() == device_tensor.dtype(), "Host tensor has different dtype");
+    TT_FATAL(
+        host_tensor.tensor_spec().page_config() == device_tensor.tensor_spec().page_config(),
+        "Host tensor has different page config");
+    TT_FATAL(
+        host_tensor.padded_shape() == device_tensor.padded_shape(),
+        "Host tensor has padded shape {}, but the device tensor has {}",
+        host_tensor.padded_shape(),
+        device_tensor.padded_shape());
+}
+
+HostTensor to_padding_of(const HostTensor& tensor, const TensorSpec& spec) {
+    return dispatch(tensor.dtype(), [&]<typename T>() {
+        if constexpr (std::is_same_v<T, bfloat8_b> || std::is_same_v<T, bfloat4_b>) {
+            // Block-float data is re-encoded through float, which to_tensor_spec requires.
+            return to_tensor_spec<float>(tensor, spec);
+        } else if constexpr (std::is_same_v<T, float8_e4m3> || std::is_same_v<T, mx_tiles>) {
+            TT_THROW("Re-padding a {} host tensor is not supported", tensor.dtype());
+            return tensor;
+        } else {
+            return to_tensor_spec<T>(tensor, spec);
+        }
+    });
+}
 
 }  // namespace tt::tt_metal::tensor_impl

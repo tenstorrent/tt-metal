@@ -5,29 +5,137 @@
 #include <tt_stl/fmt.hpp>
 #include "mesh_command_queue_base.hpp"
 
-#include <mesh_device.hpp>
-#include <mesh_event.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include <api/tt-metalium/experimental/pinned_memory.hpp>
+#include <api/tt-metalium/experimental/shard_data_transfer.hpp>
+#include <algorithm>
 #include <optional>
+#include <tt-logger/tt-logger.hpp>
+#include <utility>
 
-#include "buffer.hpp"
-#include "mesh_coord.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
 #include "tt_metal/distributed/mesh_workload_utils.hpp"
 #include "tt_metal/impl/buffers/dispatch.hpp"
 #include "tt_metal/impl/program/dispatch.hpp"
 #include "tt_metal/impl/trace/dispatch.hpp"
-#include "tt_metal/impl/dispatch/dispatch_query_manager.hpp"
+#include "tt_metal/impl/tensor/pinned_upload.hpp"
 #include "tt_metal/impl/threading/thread_pool.hpp"
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include "tt_cluster.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::distributed {
 
+namespace {
+
+// The smallest range holding every shard's device.
+std::optional<MeshCoordinateRange> shard_device_range(const std::vector<ShardDataTransfer>& shard_data_transfers) {
+    if (shard_data_transfers.empty()) {
+        return std::nullopt;
+    }
+    MeshCoordinate start = shard_data_transfers.front().shard_coord();
+    MeshCoordinate end = start;
+    for (const auto& shard_data_transfer : shard_data_transfers) {
+        const MeshCoordinate coord = shard_data_transfer.shard_coord();
+        for (int32_t dim = 0; dim < static_cast<int32_t>(coord.dims()); ++dim) {
+            start[dim] = std::min(start[dim], coord[dim]);
+            end[dim] = std::max(end[dim], coord[dim]);
+        }
+    }
+    return MeshCoordinateRange(start, end);
+}
+
+}  // namespace
+
+MeshCommandQueueBase::MeshCommandQueueBase(
+    MeshDevice* mesh_device,
+    uint32_t id,
+    std::shared_ptr<ThreadPool> dispatch_thread_pool,
+    std::function<std::lock_guard<std::mutex>()> lock_api_function) :
+    MeshCommandQueue(mesh_device, id),
+    dispatch_thread_pool_(std::move(dispatch_thread_pool)),
+    lock_api_function_(std::move(lock_api_function)),
+    host_transfer_stats_(&mesh_device->impl().metal_context().host_transfer_stats()) {}
+
+MeshCommandQueueBase::ScopedTransferStats::ScopedTransferStats(
+    MeshCommandQueueBase& cq,
+    HostTransferCategory category,
+    std::optional<MeshCoordinateRange> device_range,
+    ttsl::Span<const SubDeviceId> sub_device_ids,
+    uint64_t bytes) :
+    category_(
+        category == HostTransferCategory::BufferWriteFastDispatch && ScopedProgramBinaryUpload::active()
+            ? HostTransferCategory::ProgramBinariesFastDispatch
+            : category),
+    device_range_(std::move(device_range)),
+    sub_device_ids_(sub_device_ids),
+    bytes_(bytes) {
+    if (!cq.host_transfer_stats_->enabled()) {
+        return;
+    }
+    cq_ = &cq;
+    cq_->transfer_bytes_.store(0, std::memory_order_relaxed);
+    cq_->begin_transfer_stats(category_, device_range_, sub_device_ids_);
+}
+
+MeshCommandQueueBase::ScopedTransferStats::~ScopedTransferStats() {
+    try {
+        close();
+    } catch (const std::exception& e) {
+        log_warning(tt::LogMetal, "Failed to record a host transfer for TT_METAL_HOST_TRANSFER_STATS: {}", e.what());
+    }
+}
+
+void MeshCommandQueueBase::ScopedTransferStats::close() {
+    if (cq_ == nullptr) {
+        return;
+    }
+    auto* cq = std::exchange(cq_, nullptr);
+    cq->end_transfer_stats(
+        category_, bytes_ + cq->transfer_bytes_.exchange(0, std::memory_order_relaxed), device_range_, sub_device_ids_);
+}
+
+uint64_t MeshCommandQueueBase::host_bytes_written(
+    Buffer& shard_view, uint64_t region_size, const tt::tt_metal::CoreRangeSet* logical_core_filter) {
+    if (logical_core_filter == nullptr) {
+        return region_size;
+    }
+    // Filtered writes are sharded only; an interleaved one writes nothing or fails.
+    if (!is_sharded(shard_view.buffer_layout())) {
+        return 0;
+    }
+    const auto& mapping = *shard_view.get_buffer_page_mapping();
+    uint64_t pages = 0;
+    for (uint32_t core_id = 0; core_id < mapping.all_cores.size(); ++core_id) {
+        if (!logical_core_filter->contains(mapping.all_cores[core_id])) {
+            continue;
+        }
+        for (const auto& core_mapping : mapping.core_page_mappings[core_id]) {
+            for (const auto& host_range : core_mapping.host_ranges) {
+                pages += host_range.num_pages;
+            }
+        }
+    }
+    return pages * shard_view.page_size();
+}
+
+bool MeshCommandQueueBase::should_pin_write(
+    const MeshBuffer& /*buffer*/, size_t local_bytes, size_t /*max_shard_bytes*/) const {
+    return local_bytes > pinned_upload::k_pin_write_threshold_bytes;
+}
+
 tt::TargetDevice MeshCommandQueueBase::get_target_device_type() const {
     return tt::tt_metal::MetalContext::instance(this->device()->impl().get_context_id())
         .get_cluster()
         .get_target_device_type();
+}
+
+bool MeshCommandQueueBase::runs_dispatch_firmware() const {
+    return tt::tt_metal::MetalContext::instance(this->device()->impl().get_context_id())
+        .get_cluster()
+        .runs_dispatch_firmware();
 }
 
 void MeshCommandQueueBase::write_sharded_buffer(const MeshBuffer& buffer, const void* src) {
@@ -134,6 +242,7 @@ void MeshCommandQueueBase::read_sharded_buffer(MeshBuffer& buffer, void* dst) {
     uint32_t device_y = 0;
 
     std::vector<uint32_t> shard_data = std::vector<uint32_t>(total_write_size_per_shard / sizeof(uint32_t), 0);
+    this->prepare_shard_reads();
     for (std::size_t shard_y = 0; shard_y < num_shards_y; shard_y++) {
         for (std::size_t shard_x = 0; shard_x < num_shards_x; shard_x++) {
             std::unordered_map<IDevice*, uint32_t> num_txns_per_device = {};
@@ -179,24 +288,34 @@ void MeshCommandQueueBase::enqueue_write_shard_to_sub_grid(
     bool blocking,
     std::optional<BufferRegion> region) {
     auto lock = lock_api_function_();
+    // The graph-capture hook is per-thread (see GraphTracker's threading contract), and the shard
+    // writes below run on dispatch_thread_pool_ workers, which never see it. So decide here, on the
+    // calling thread: under a NO_DISPATCH capture the buffer's allocation was intercepted and given
+    // the placeholder address 0, and letting a worker write it would put the data at address 0 of
+    // every bank -- for an L1 buffer, over the firmware and mailboxes, which wedges the device.
+    if (tt::tt_metal::GraphTracker::instance().hook_write_to_device(&buffer)) {
+        return;
+    }
+    ScopedTransferStats transfer_stats(*this, HostTransferCategory::BufferWriteFastDispatch, device_range);
     if (buffer.global_layout() == MeshBufferLayout::REPLICATED) {
         // Multi-Threaded writes supported for Replicated buffers.
         // Currently not supported when doing TT-Mesh Native sharding, since we
         // rely on TTNN to perform sharding and call enqueue_write_shards
-        auto dispatch_lambda = [this, &buffer, host_data, &region](const MeshCoordinate& coord) {
-            this->write_shard_to_device(buffer, coord, host_data, region, {}, nullptr);
-        };
+        std::vector<MeshCoordinate> coords;
+        std::vector<uint32_t> device_ids;
         for (const auto& coord : device_range) {
             if (mesh_device_->impl().is_local(coord)) {
-                dispatch_thread_pool_->enqueue(
-                    [&dispatch_lambda, coord]() { dispatch_lambda(coord); },
-                    mesh_device_->impl().get_device(coord)->id());
+                coords.push_back(coord);
+                device_ids.push_back(mesh_device_->impl().get_device(coord)->id());
             }
         }
-        dispatch_thread_pool_->wait();
+        dispatch_thread_pool_->parallel_for(device_ids, [this, &buffer, host_data, &region, &coords](size_t i) {
+            this->write_shard_to_device(buffer, coords[i], host_data, region, {}, nullptr);
+        });
     } else {
         this->write_sharded_buffer(buffer, host_data);
     }
+    transfer_stats.close();
 
     if (blocking) {
         this->finish_nolock();
@@ -218,11 +337,11 @@ void MeshCommandQueueBase::enqueue_read_mesh_buffer(
         blocking, "Non-Blocking reads are not supported through {}. Use enqueue_read_shards_instead.", __FUNCTION__);
     if (buffer->global_layout() == MeshBufferLayout::SHARDED) {
         auto lock = lock_api_function_();
+        ScopedTransferStats transfer_stats(*this, HostTransferCategory::BufferReadFastDispatch, std::nullopt);
         this->read_sharded_buffer(*buffer, host_data);
     } else {
-        std::vector<distributed::ShardDataTransfer> shard_data_transfers = {
-            distributed::ShardDataTransfer{MeshCoordinate::zero_coordinate(buffer->device()->shape().dims())}.host_data(
-                host_data)};
+        std::vector<ShardDataTransfer> shard_data_transfers = {
+            ShardDataTransfer{MeshCoordinate::zero_coordinate(buffer->device()->shape().dims())}.host_data(host_data)};
         // enqueue_read_shards will call lock_api_function_(), no need to call it here
         this->enqueue_read_shards(shard_data_transfers, buffer, blocking);
     }
@@ -230,11 +349,19 @@ void MeshCommandQueueBase::enqueue_read_mesh_buffer(
 
 void MeshCommandQueueBase::enqueue_write_shards_nolock(
     MeshBuffer& buffer,
-    const std::vector<distributed::ShardDataTransfer>& shard_data_transfers,
+    const std::vector<ShardDataTransfer>& shard_data_transfers,
     bool blocking,
     const tt::tt_metal::CoreRangeSet* logical_core_filter) {
     // TODO: #17215 - this API is used by TTNN, as it currently implements rich ND sharding API for multi-devices.
     // In the long run, the multi-device sharding API in Metal will change, and this will most likely be replaced.
+
+    // Same as enqueue_write_shard_to_sub_grid: the graph-capture hook is per-thread, and the shard
+    // writes below run on dispatch_thread_pool_ workers, so check it on the calling thread.
+    if (tt::tt_metal::GraphTracker::instance().hook_write_to_device(&buffer)) {
+        return;
+    }
+    ScopedTransferStats transfer_stats(
+        *this, HostTransferCategory::BufferWriteFastDispatch, shard_device_range(shard_data_transfers));
 
     // Track if any transfer actually used pinned memory
     std::atomic<bool> any_pinned_used = false;
@@ -249,25 +376,29 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
                 shard_data_transfer.region(),
                 {},
                 experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer),
-                logical_core_filter);
+                logical_core_filter,
+                experimental::ShardDataTransferGetHostPageStride(shard_data_transfer));
             if (pinned_used) {
                 any_pinned_used.store(true, std::memory_order_relaxed);
             }
         };
 
+    std::vector<uint32_t> local_shards;
+    std::vector<uint32_t> device_ids;
     for (std::size_t shard_idx = 0; shard_idx < shard_data_transfers.size(); shard_idx++) {
         auto shard_coord = shard_data_transfers[shard_idx].shard_coord();
         if (mesh_device_->impl().is_local(shard_coord)) {
-            dispatch_thread_pool_->enqueue(
-                [&dispatch_lambda, shard_idx]() { dispatch_lambda(shard_idx); },
-                mesh_device_->impl().get_device(shard_coord)->id());
+            local_shards.push_back(static_cast<uint32_t>(shard_idx));
+            device_ids.push_back(mesh_device_->impl().get_device(shard_coord)->id());
         }
     }
-    dispatch_thread_pool_->wait();
+    dispatch_thread_pool_->parallel_for(
+        device_ids, [&dispatch_lambda, &local_shards](size_t i) { dispatch_lambda(local_shards[i]); });
 
     if (any_pinned_used.load(std::memory_order_relaxed)) {
         this->invalidate_prefetcher_cache_after_pinned_write();
     }
+    transfer_stats.close();
 
     if (blocking) {
         this->finish_nolock();
@@ -287,7 +418,7 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
 
 void MeshCommandQueueBase::enqueue_write_shards(
     const std::shared_ptr<MeshBuffer>& mesh_buffer,
-    const std::vector<distributed::ShardDataTransfer>& shard_data_transfers,
+    const std::vector<ShardDataTransfer>& shard_data_transfers,
     bool blocking) {
     auto lock = lock_api_function_();
     this->enqueue_write_shards_nolock(*mesh_buffer, shard_data_transfers, blocking, nullptr);
@@ -305,11 +436,12 @@ void MeshCommandQueueBase::enqueue_write_with_core_filter(
     const tt::tt_metal::CoreRangeSet* logical_core_filter) {
     auto lock = lock_api_function_();
     // Iterate over global coordinates; skip host-remote coordinates, as per `host_buffer` configuration.
-    std::vector<distributed::ShardDataTransfer> shard_data_transfers;
+    std::vector<ShardDataTransfer> shard_data_transfers;
+    shard_data_transfers.reserve(host_buffer.shard_coords().size());
     for (const auto& host_buffer_coord : host_buffer.shard_coords()) {
         auto buf = host_buffer.get_shard(host_buffer_coord);
         if (buf.has_value()) {
-            auto shard_data_transfer = distributed::ShardDataTransfer{MeshCoordinate(host_buffer_coord)}
+            auto shard_data_transfer = ShardDataTransfer{MeshCoordinate(host_buffer_coord)}
                                            .host_data(buf->view_bytes().data())
                                            .region(BufferRegion(0, buf->view_bytes().size()));
             experimental::ShardDataTransferSetPinnedMemory(
@@ -322,28 +454,81 @@ void MeshCommandQueueBase::enqueue_write_with_core_filter(
 }
 
 void MeshCommandQueueBase::enqueue_read_shards_nolock(
-    const std::vector<distributed::ShardDataTransfer>& shard_data_transfers,
+    const std::vector<ShardDataTransfer>& shard_data_transfers,
     const std::shared_ptr<MeshBuffer>& buffer,
     bool blocking,
     std::vector<MemoryPin> memory_pins) {
     // TODO: #17215 - this API is used by TTNN, as it currently implements rich ND sharding API for multi-devices.
     // In the long run, the multi-device sharding API in Metal will change, and this will most likely be replaced.
-    std::unordered_map<IDevice*, uint32_t> num_txns_per_device = {};
+
+    // Same as enqueue_write_shard_to_sub_grid: the graph-capture hook is per-thread, and sharded
+    // reads below run on dispatch_thread_pool_ workers, so check it on the calling thread.
+    if (tt::tt_metal::GraphTracker::instance().hook_read_from_device(buffer.get())) {
+        return;
+    }
+    ScopedTransferStats transfer_stats(
+        *this, HostTransferCategory::BufferReadFastDispatch, shard_device_range(shard_data_transfers));
+
+    // A sharded read issues a command sequence per core; an interleaved one issues one per device, too few to pay for
+    // the workers on small meshes.
+    const bool fan_out = is_sharded(buffer->device_local_config().sharding_args.buffer_layout());
     bool has_pinned_memory = false;
-    for (const auto& shard_data_transfer : shard_data_transfers) {
+    std::vector<uint32_t> local_shards;
+    local_shards.reserve(shard_data_transfers.size());
+    std::vector<uint32_t> device_ids;
+    for (std::size_t shard_idx = 0; shard_idx < shard_data_transfers.size(); shard_idx++) {
+        const auto& shard_data_transfer = shard_data_transfers[shard_idx];
+        TT_FATAL(
+            experimental::ShardDataTransferGetHostPageStride(shard_data_transfer) == 0,
+            "A host page stride is supported for writes only");
         if (mesh_device_->impl().is_local(shard_data_transfer.shard_coord())) {
-            auto pinned_memory = experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer);
-            has_pinned_memory = has_pinned_memory || pinned_memory != nullptr;
-            this->read_shard_from_device(
-                *buffer,
-                shard_data_transfer.shard_coord(),
-                shard_data_transfer.host_data(),
-                pinned_memory,
-                shard_data_transfer.region(),
-                num_txns_per_device);
+            has_pinned_memory =
+                has_pinned_memory || experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer) != nullptr;
+            local_shards.push_back(static_cast<uint32_t>(shard_idx));
+            if (fan_out) {
+                device_ids.push_back(mesh_device_->impl().get_device(shard_data_transfer.shard_coord())->id());
+            }
         }
     }
-    this->submit_memcpy_request(num_txns_per_device, blocking, std::move(memory_pins));
+    if (!local_shards.empty()) {
+        this->prepare_shard_reads();
+    }
+
+    const auto read_shard = [this, &shard_data_transfers, &buffer](
+                                uint32_t shard_idx, std::unordered_map<IDevice*, uint32_t>& num_txns) {
+        const auto& shard_data_transfer = shard_data_transfers[shard_idx];
+        this->read_shard_from_device(
+            *buffer,
+            shard_data_transfer.shard_coord(),
+            shard_data_transfer.host_data(),
+            experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer),
+            shard_data_transfer.region(),
+            num_txns);
+    };
+    std::unordered_map<IDevice*, uint32_t> num_txns_per_device = {};
+    if (fan_out) {
+        // One count per call, so that the workers don't share a map.
+        std::vector<std::unordered_map<IDevice*, uint32_t>> num_txns_per_call(local_shards.size());
+        dispatch_thread_pool_->parallel_for(device_ids, [&read_shard, &local_shards, &num_txns_per_call](size_t i) {
+            read_shard(local_shards[i], num_txns_per_call[i]);
+        });
+        for (const auto& num_txns : num_txns_per_call) {
+            for (const auto& [device, count] : num_txns) {
+                num_txns_per_device[device] += count;
+            }
+        }
+    } else {
+        for (uint32_t shard_idx : local_shards) {
+            read_shard(shard_idx, num_txns_per_device);
+        }
+    }
+    // With stats on, the end event has to be issued before the wait.
+    const bool wait_after_stats = blocking && host_transfer_stats_->enabled();
+    this->submit_memcpy_request(num_txns_per_device, blocking && !wait_after_stats, std::move(memory_pins));
+    transfer_stats.close();
+    if (wait_after_stats) {
+        this->finish_nolock();
+    }
 
     if (!blocking && has_pinned_memory) {
         auto event = this->enqueue_record_event_to_host_nolock();
@@ -359,7 +544,7 @@ void MeshCommandQueueBase::enqueue_read_shards_nolock(
 }
 
 void MeshCommandQueueBase::enqueue_read_shards(
-    const std::vector<distributed::ShardDataTransfer>& shard_data_transfers,
+    const std::vector<ShardDataTransfer>& shard_data_transfers,
     const std::shared_ptr<MeshBuffer>& mesh_buffer,
     bool blocking) {
     auto lock = lock_api_function_();
@@ -372,12 +557,16 @@ void MeshCommandQueueBase::enqueue_read(
     const std::optional<std::unordered_set<MeshCoordinate>>& shards,
     bool blocking) {
     auto lock = lock_api_function_();
-    std::vector<distributed::ShardDataTransfer> shard_data_transfers;
+    std::vector<ShardDataTransfer> shard_data_transfers;
+    shard_data_transfers.reserve(buffer->device()->shape().mesh_size());
     // For non-blocking reads, capture a MemoryPin for each shard so the host
     // buffer stays alive until the async reader thread finishes the memcpy
     // (fixes use-after-free, issue #43638). For blocking reads finish_nolock()
     // ensures the copy is complete before we return, so no pin is needed.
     std::vector<MemoryPin> memory_pins;
+    if (!blocking) {
+        memory_pins.reserve(buffer->device()->shape().mesh_size());
+    }
     for (const auto& coord : MeshCoordinateRange(buffer->device()->shape())) {
         if (shards.has_value() && !shards->contains(coord)) {
             continue;
@@ -388,7 +577,7 @@ void MeshCommandQueueBase::enqueue_read(
             if (!blocking) {
                 memory_pins.push_back(buf->pin());
             }
-            auto xfer = distributed::ShardDataTransfer{coord}
+            auto xfer = ShardDataTransfer{coord}
                             .host_data(buf->view_bytes().data())
                             .region(BufferRegion(0, buf->view_bytes().size()));
             experimental::ShardDataTransferSetPinnedMemory(xfer, experimental::HostBufferGetPinnedMemory(*buf));
@@ -397,34 +586,6 @@ void MeshCommandQueueBase::enqueue_read(
     }
 
     this->enqueue_read_shards_nolock(shard_data_transfers, buffer, blocking, std::move(memory_pins));
-}
-
-void MeshCommandQueue::enqueue_write_shards(
-    const std::shared_ptr<MeshBuffer>& mesh_buffer,
-    const std::vector<ShardDataTransfer>& shard_data_transfers,
-    bool blocking) {
-    std::vector<distributed::ShardDataTransfer> distributed_shard_data_transfers;
-    distributed_shard_data_transfers.reserve(shard_data_transfers.size());
-    for (const auto& shard_data_transfer : shard_data_transfers) {
-        distributed_shard_data_transfers.push_back(distributed::ShardDataTransfer{shard_data_transfer.shard_coord}
-                                                       .host_data(shard_data_transfer.host_data)
-                                                       .region(shard_data_transfer.region));
-    }
-    this->enqueue_write_shards(mesh_buffer, distributed_shard_data_transfers, blocking);
-}
-
-void MeshCommandQueue::enqueue_read_shards(
-    const std::vector<ShardDataTransfer>& shard_data_transfers,
-    const std::shared_ptr<MeshBuffer>& mesh_buffer,
-    bool blocking) {
-    std::vector<distributed::ShardDataTransfer> distributed_shard_data_transfers;
-    distributed_shard_data_transfers.reserve(shard_data_transfers.size());
-    for (const auto& shard_data_transfer : shard_data_transfers) {
-        distributed_shard_data_transfers.push_back(distributed::ShardDataTransfer{shard_data_transfer.shard_coord}
-                                                       .host_data(shard_data_transfer.host_data)
-                                                       .region(shard_data_transfer.region));
-    }
-    this->enqueue_read_shards(distributed_shard_data_transfers, mesh_buffer, blocking);
 }
 
 }  // namespace tt::tt_metal::distributed

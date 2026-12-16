@@ -9,10 +9,11 @@
 #include <tuple>
 
 #include "gtest/gtest.h"
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
 #include "ttnn/device.hpp"
 #include "ttnn/graph/graph_query_op_runtime.hpp"
@@ -24,12 +25,8 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/types.hpp"
-#include <umd/device/types/arch.hpp>
+#include <tt-umd/types/arch.hpp>
 #include "common/tt_backend_api_types.hpp"
-
-namespace tt::tt_metal {
-class IDevice;
-}  // namespace tt::tt_metal
 
 namespace ttnn::operations::binary::test {
 
@@ -55,22 +52,24 @@ protected:
     void TearDown() override { ttnn::close_device(*device_); }
 
 public:
-    static const ttnn::TensorSpec m_interleaved_1_3_1024_1024_tiled;
+    static const tt::tt_metal::TensorSpec m_interleaved_1_3_1024_1024_tiled;
 };
 
-const ttnn::TensorSpec TTNNFixtureWithTraceEnabledDevice::m_interleaved_1_3_1024_1024_tiled = ttnn::TensorSpec(
-    ttnn::Shape({1, 3, 1024, 1024}),
-    tt::tt_metal::TensorLayout(
-        tt::tt_metal::DataType::BFLOAT16,
-        tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
-        ttnn::L1_MEMORY_CONFIG));
+const tt::tt_metal::TensorSpec TTNNFixtureWithTraceEnabledDevice::m_interleaved_1_3_1024_1024_tiled =
+    tt::tt_metal::TensorSpec(
+        ttnn::Shape({1, 3, 1024, 1024}),
+        tt::tt_metal::TensorLayout(
+            tt::tt_metal::DataType::BFLOAT16,
+            tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
+            ttnn::L1_MEMORY_CONFIG));
 
 // ============================================================================
 // Binary Eltwise Op tests
 // ============================================================================
 
-class BinaryOpTraceRuntime : public TTNNFixtureWithTraceEnabledDevice,
-                             public testing::WithParamInterface<std::tuple<ttnn::TensorSpec, ttnn::TensorSpec>> {};
+class BinaryOpTraceRuntime
+    : public TTNNFixtureWithTraceEnabledDevice,
+      public testing::WithParamInterface<std::tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>> {};
 
 TEST_P(BinaryOpTraceRuntime, Add) {
     const auto& [input_spec_a, input_spec_b] = GetParam();

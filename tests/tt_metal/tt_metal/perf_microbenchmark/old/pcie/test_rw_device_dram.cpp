@@ -8,10 +8,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "impl/context/metal_context.hpp"
 #include <algorithm>
 #include <cstring>
@@ -25,6 +25,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "test_common.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 namespace tt::tt_metal {
 class IDevice;
@@ -79,8 +80,7 @@ int main(int argc, char** argv) {
 
             for (int i = 0; i < iter; i++) {
                 begin = std::chrono::steady_clock::now();
-                pass &= tt_metal::detail::WriteToDeviceDRAMChannel(
-                    device->get_devices()[0], dram_channel, dram_addr, src_vec);
+                pass &= slow_dispatch::WriteToDRAMChannel(*device, dram_channel, dram_addr, src_vec);
                 end = std::chrono::steady_clock::now();
                 elapsed_sum += end - begin;
             }
@@ -98,8 +98,7 @@ int main(int argc, char** argv) {
 
             for (int i = 0; i < iter; i++) {
                 begin = std::chrono::steady_clock::now();
-                tt_metal::detail::ReadFromDeviceDRAMChannel(
-                    device->get_devices()[0], dram_channel, dram_addr, buffer_size, result_vec);
+                slow_dispatch::ReadFromDRAMChannel(*device, dram_channel, dram_addr, buffer_size, result_vec);
                 end = std::chrono::steady_clock::now();
                 elapsed_sum += end - begin;
             }

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "barrier.h"
 #include "ckernel.h"
 
 // Logic to convert zone name -> 16bit numeric id
@@ -63,20 +64,10 @@ enum class EntryType : std::uint32_t
     ZONE_END       = 0b1011
 };
 
-// Initialize id of the core executing the kernel
-#if defined(LLK_TRISC_UNPACK)
-constexpr std::uint32_t TRISC_ID = 0;
-#elif defined(LLK_TRISC_MATH)
-constexpr std::uint32_t TRISC_ID = 1;
-#elif defined(LLK_TRISC_PACK)
-constexpr std::uint32_t TRISC_ID = 2;
-#elif defined(LLK_TRISC_ISOLATE_SFPU)
-constexpr std::uint32_t TRISC_ID = 3;
-#else
-#error "Profiler can only be used on TRISC cores"
-#endif
+constexpr std::uint32_t TRISC_ID = llk_barrier::THREAD_ID;
 
 constexpr std::uint32_t BUFFER_LENGTH = 0x400; // 1024 entries per core
+constexpr std::uint32_t ZONE_WORDS    = 4;     // words a zone writes on scope exit: its ZONE_START and ZONE_END
 // Quasar: 4 TRISCs (UNPACK, MATH, PACK, SFPU); Wormhole/Blackhole: 3 TRISCs
 #if defined(ARCH_QUASAR)
 constexpr std::uint32_t NUM_CORES   = 4;
@@ -85,45 +76,33 @@ constexpr std::uint32_t BUFFERS_END = 0x16F000;
 constexpr std::uint32_t NUM_CORES   = 3;
 constexpr std::uint32_t BUFFERS_END = 0x16E000;
 #endif
+static_assert(llk_barrier::NUM_THREADS == NUM_CORES, "llk_barrier::NUM_THREADS disagrees with llk_profiler::NUM_CORES");
+
 constexpr std::uint32_t BUFFERS_START = BUFFERS_END - (NUM_CORES * BUFFER_LENGTH * sizeof(std::uint32_t));
 
-constexpr std::uint32_t BARRIER_END   = BUFFERS_START;
-constexpr std::uint32_t BARRIER_START = BARRIER_END - (NUM_CORES * sizeof(std::uint32_t));
+constexpr std::uint32_t EPOCH_ADDR = BUFFERS_START - sizeof(std::uint32_t);
 
-using barrier_ptr_t = volatile std::uint32_t (*)[NUM_CORES];
-using buffer_ptr_t  = std::uint32_t (*)[BUFFER_LENGTH];
+using buffer_ptr_t = std::uint32_t (*)[BUFFER_LENGTH];
+using epoch_ptr_t  = volatile std::uint32_t*;
 
-extern barrier_ptr_t barrier_ptr;
 extern buffer_ptr_t buffer;
+extern epoch_ptr_t epoch_ptr;
 extern std::uint32_t write_idx;
-extern std::uint32_t open_zone_cnt;
+extern std::uint32_t reserved_words_count;
 
 __attribute__((always_inline)) inline void sync_threads()
 {
-    auto& barrier = *barrier_ptr;
-
-    // wait for all the threads to set the barrier
-    barrier[TRISC_ID] = 1;
-    ckernel::invalidate_data_cache();
-    for (std::uint32_t i = 0; i < NUM_CORES; ++i)
-    {
-        if (i == TRISC_ID)
-        {
-            continue;
-        }
-        while (barrier[i] != 1)
-        {
-            ckernel::invalidate_data_cache();
-        }
-    }
+    llk_barrier::rendezvous(llk_barrier::is_action_thread());
 }
 
 __attribute__((always_inline)) inline void reset()
 {
-    barrier_ptr   = reinterpret_cast<barrier_ptr_t>(BARRIER_START);
-    buffer        = reinterpret_cast<buffer_ptr_t>(BUFFERS_START);
-    write_idx     = 0;
-    open_zone_cnt = 0;
+    buffer               = reinterpret_cast<buffer_ptr_t>(BUFFERS_START);
+    epoch_ptr            = reinterpret_cast<epoch_ptr_t>(EPOCH_ADDR);
+    write_idx            = 0;
+    reserved_words_count = 0;
+
+    *epoch_ptr = 0;
 
     memset(buffer[TRISC_ID], 0, BUFFER_LENGTH * sizeof(buffer[TRISC_ID][0]));
 }
@@ -134,12 +113,11 @@ __attribute__((always_inline)) inline bool is_buffer_full()
     // - timestamp with data (TIMESTAMP_DATA_ENTRY) (size = 16B)
     // - new zone (ZONE_START_ENTRY + ZONE_END_ENTRY) (size = 16B)
     // after closing all of the currently open zones
-    return (BUFFER_LENGTH - (write_idx + open_zone_cnt)) < 4;
+    return (BUFFER_LENGTH - (write_idx + reserved_words_count)) < 4;
 }
 
-__attribute__((always_inline)) inline void write_entry(EntryType type, std::uint16_t id16)
+__attribute__((always_inline)) inline void write_entry(EntryType type, std::uint16_t id16, std::uint64_t timestamp)
 {
-    std::uint64_t timestamp      = ckernel::read_wall_clock();
     std::uint32_t timestamp_high = static_cast<std::uint32_t>(timestamp >> 32);
 
     std::uint32_t type_numeric = static_cast<std::uint32_t>(type);
@@ -159,7 +137,8 @@ template <std::uint16_t id16>
 class zone_scoped
 {
 private:
-    bool is_opened = false;
+    bool is_opened                = false;
+    std::uint64_t start_timestamp = 0;
 
 public:
     zone_scoped(const zone_scoped&)            = delete;
@@ -173,8 +152,9 @@ public:
         if (!is_buffer_full())
         {
             is_opened = true;
-            write_entry(EntryType::ZONE_START, id16);
-            ++open_zone_cnt;
+            reserved_words_count += ZONE_WORDS;
+            ckernel::fence_compiler(); // the bookkeeping stores stay before the start read
+            start_timestamp = ckernel::read_wall_clock();
         }
         ckernel::fence_compiler();
     }
@@ -184,10 +164,12 @@ public:
         ckernel::fence_compiler();
         if (is_opened)
         {
-            write_entry(EntryType::ZONE_END, id16);
-            --open_zone_cnt;
+            const std::uint64_t end_timestamp = ckernel::read_wall_clock();
+            ckernel::fence_compiler(); // both records are written after the end read, so no store lands in the window
+            reserved_words_count -= ZONE_WORDS;
+            write_entry(EntryType::ZONE_START, id16, start_timestamp);
+            write_entry(EntryType::ZONE_END, id16, end_timestamp);
         }
-        ckernel::fence_compiler();
     }
 };
 
@@ -195,7 +177,7 @@ __attribute__((always_inline)) inline void write_timestamp(std::uint16_t id16)
 {
     if (!is_buffer_full())
     {
-        write_entry(EntryType::TIMESTAMP, id16);
+        write_entry(EntryType::TIMESTAMP, id16, ckernel::read_wall_clock());
     }
 }
 
@@ -203,21 +185,12 @@ __attribute__((always_inline)) inline void write_timestamp(std::uint16_t id16, s
 {
     if (!is_buffer_full())
     {
-        write_entry(EntryType::TIMESTAMP_DATA, id16);
+        write_entry(EntryType::TIMESTAMP_DATA, id16, ckernel::read_wall_clock());
         write_data(data);
     }
 }
 
 } // namespace llk_profiler
-
-// WC build: emit only metadata; NC build: full wall_clock tracking. Mutually exclusive with MEASURE_PERF_COUNTERS.
-#ifdef PERF_COUNTERS_COMPILED
-
-#define ZONE_SCOPED(marker)          PROFILER_META(MARKER_FULL(marker))
-#define TIMESTAMP(marker)            PROFILER_META(MARKER_FULL(marker))
-#define TIMESTAMP_DATA(marker, data) PROFILER_META(MARKER_FULL(marker))
-
-#else // !PERF_COUNTERS_COMPILED
 
 #define ZONE_SCOPED(marker)            \
     PROFILER_META(MARKER_FULL(marker)) \
@@ -230,8 +203,6 @@ __attribute__((always_inline)) inline void write_timestamp(std::uint16_t id16, s
 #define TIMESTAMP_DATA(marker, data)   \
     PROFILER_META(MARKER_FULL(marker)) \
     llk_profiler::write_timestamp(MARKER_ID(marker), data);
-
-#endif // PERF_COUNTERS_COMPILED
 
 #define PROFILER_SYNC() tensix_sync()
 

@@ -10,7 +10,7 @@
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/core.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "selective_reduce_combine_device_operation_types.hpp"
@@ -18,11 +18,18 @@
 
 namespace ttnn::experimental::prim {
 
+namespace detail {
+// The combine writer, and moe_compute's dm1 on a cluster axis of extent 1, write the row-major [k, T, H] output one
+// token row per TensorAccessor page (plus the column offset of the writer's slice), so the output needs one-row pages.
+void validate_combine_output_memory_config(
+    const tt::tt_metal::MemoryConfig& memory_config, uint32_t num_rows, uint32_t hidden_size, const char* what);
+}  // namespace detail
+
 struct SelectiveReduceCombineDeviceOperation {
     using operation_attributes_t = SelectiveReduceCombineParams;
     using tensor_args_t = SelectiveReduceCombineTensors;
 
-    using spec_return_value_t = ttnn::TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
 
     using tensor_return_value_t = ttnn::Tensor;
 

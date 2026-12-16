@@ -33,22 +33,27 @@ void LayerNormPostAllGatherDeviceOperation::validate_on_program_cache_miss(
     const auto& beta = tensor_args.beta;
     const uint32_t tile_height = a.tensor_spec().tile().get_height();
     const uint32_t tile_width = a.tensor_spec().tile().get_width();
+    TT_FATAL(
+        a.padded_shape()[-1] > 0 && a.padded_shape()[-2] > 0,
+        "Input must have non-zero height and width, got shape {}",
+        a.padded_shape());
 
     TT_FATAL(a.layout() == Layout::TILE, "Input tensor must have TILE layout, got: {}", a.layout());
     TT_FATAL(
-        a.dtype() == DataType::BFLOAT16 || a.dtype() == DataType::BFLOAT8_B,
-        "Input tensor must be BFLOAT16 or BFLOAT8_B, got: {}",
+        a.dtype() == DataType::BFLOAT16 || a.dtype() == DataType::BFLOAT8_B || a.dtype() == DataType::FLOAT32,
+        "Input tensor must be BFLOAT16, BFLOAT8_B, or FLOAT32, got: {}",
         a.dtype());
     TT_FATAL(a.storage_type() == StorageType::DEVICE, "Operands to layernorm need to be on device!");
-    TT_FATAL(a.buffer() != nullptr, "Operands to layernorm need to be allocated in buffers on device!");
+    TT_FATAL(a.is_allocated(), "Operands to layernorm need to be allocated in buffers on device!");
 
     TT_FATAL(stats.layout() == Layout::TILE, "Stats tensor must have TILE layout, got: {}", stats.layout());
     TT_FATAL(
-        stats.dtype() == DataType::BFLOAT16 || stats.dtype() == DataType::BFLOAT8_B,
-        "Stats tensor must be BFLOAT16 or BFLOAT8_B, got: {}",
+        stats.dtype() == DataType::BFLOAT16 || stats.dtype() == DataType::BFLOAT8_B ||
+            stats.dtype() == DataType::FLOAT32,
+        "Stats tensor must be BFLOAT16, BFLOAT8_B, or FLOAT32, got: {}",
         stats.dtype());
     TT_FATAL(stats.storage_type() == StorageType::DEVICE, "Operands to layernorm need to be on device!");
-    TT_FATAL(stats.buffer() != nullptr, "Operands to layernorm need to be allocated in buffers on device!");
+    TT_FATAL(stats.is_allocated(), "Operands to layernorm need to be allocated in buffers on device!");
 
     // stats has 2 or 1 tile columns per device if layernorm or rmsnorm
     TT_FATAL(
@@ -74,6 +79,10 @@ void LayerNormPostAllGatherDeviceOperation::validate_on_program_cache_miss(
 
     if (gamma.has_value()) {
         const auto& gamma_tensor = gamma.value();
+        TT_FATAL(
+            gamma_tensor.dtype() == DataType::BFLOAT16 || gamma_tensor.dtype() == DataType::FLOAT32,
+            "Gamma tensor must be BFLOAT16 or FLOAT32, got: {}",
+            gamma_tensor.dtype());
 
         if (gamma_tensor.layout() == Layout::TILE) {
             TT_FATAL(
@@ -85,8 +94,7 @@ void LayerNormPostAllGatherDeviceOperation::validate_on_program_cache_miss(
                 a.padded_shape()[-1],
                 gamma_tensor.logical_shape()[-1],
                 gamma_tensor.padded_shape()[-1]);
-            TT_FATAL(
-                gamma_tensor.buffer() != nullptr, "Operands to layernorm need to be allocated in buffers on device!");
+            TT_FATAL(gamma_tensor.is_allocated(), "Operands to layernorm need to be allocated in buffers on device!");
             TT_FATAL(a.device() == gamma_tensor.device(), "Input and gamma tensors must be on same device");
             TT_FATAL(
                 gamma_tensor.padded_shape()[-2] == tile_height,
@@ -107,18 +115,17 @@ void LayerNormPostAllGatherDeviceOperation::validate_on_program_cache_miss(
                 gamma_tensor.physical_volume(),
                 a.padded_shape()[-1],
                 tile_width);
-            TT_FATAL(
-                gamma_tensor.buffer() != nullptr, "Operands to layernorm need to be allocated in buffers on device!");
+            TT_FATAL(gamma_tensor.is_allocated(), "Operands to layernorm need to be allocated in buffers on device!");
             TT_FATAL(a.device() == gamma_tensor.device(), "Input and gamma tensors must be on same device");
-            TT_FATAL(
-                gamma_tensor.dtype() == DataType::BFLOAT16,
-                "Gamma tensor must be BFLOAT16, got: {}",
-                gamma_tensor.dtype());
         }
     }
 
     if (beta.has_value()) {
         const auto& beta_tensor = beta.value();
+        TT_FATAL(
+            beta_tensor.dtype() == DataType::BFLOAT16 || beta_tensor.dtype() == DataType::FLOAT32,
+            "Beta tensor must be BFLOAT16 or FLOAT32, got: {}",
+            beta_tensor.dtype());
         if (beta_tensor.layout() == Layout::TILE) {
             TT_FATAL(
                 a.logical_shape()[-1] == beta_tensor.logical_shape()[-1] &&
@@ -129,8 +136,7 @@ void LayerNormPostAllGatherDeviceOperation::validate_on_program_cache_miss(
                 a.padded_shape()[-1],
                 beta_tensor.logical_shape()[-1],
                 beta_tensor.padded_shape()[-1]);
-            TT_FATAL(
-                beta_tensor.buffer() != nullptr, "Operands to layernorm need to be allocated in buffers on device!");
+            TT_FATAL(beta_tensor.is_allocated(), "Operands to layernorm need to be allocated in buffers on device!");
             TT_FATAL(a.device() == beta_tensor.device(), "Input and beta tensors must be on same device");
             TT_FATAL(
                 beta_tensor.padded_shape()[-2] == tile_height,
@@ -151,29 +157,27 @@ void LayerNormPostAllGatherDeviceOperation::validate_on_program_cache_miss(
                 beta_tensor.physical_volume(),
                 a.padded_shape()[-1],
                 tile_width);
-            TT_FATAL(
-                beta_tensor.buffer() != nullptr, "Operands to layernorm need to be allocated in buffers on device!");
+            TT_FATAL(beta_tensor.is_allocated(), "Operands to layernorm need to be allocated in buffers on device!");
             TT_FATAL(a.device() == beta_tensor.device(), "Input and beta tensors must be on same device");
-            TT_FATAL(
-                beta_tensor.dtype() == DataType::BFLOAT16,
-                "Beta tensor must be BFLOAT16, got: {}",
-                beta_tensor.dtype());
         }
     }
 
-    // Additional validation for Welford - it doesn't support rmsnorm
+    // Additional validation for Welford - it doesn't support rmsnorm or the 2D core grid
     if (std::holds_alternative<LayerNormDefaultProgramConfig>(args.program_config)) {
         const auto& program_config = std::get<LayerNormDefaultProgramConfig>(args.program_config);
         TT_FATAL(
             !(program_config.use_welford && args.norm_type == LayerNormDistributedType::RMSNORM),
             "RMS norm is not compatible with Welford algorithm. Please disable use_welford flag.");
+        TT_FATAL(
+            !(program_config.use_welford && args.use_2d_core_grid.value_or(false)),
+            "Welford layernorm variation does not support 2D core grid.");
     }
 }
 
 LayerNormPostAllGatherDeviceOperation::spec_return_value_t LayerNormPostAllGatherDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input;
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         input_tensor.logical_shape(),
         TensorLayout(args.dtype.value_or(input_tensor.dtype()), PageConfig(Layout::TILE), args.memory_config));
 }
@@ -206,7 +210,7 @@ Tensor layer_norm_post_all_gather(
             .norm_type = norm_type,
             .eps = eps,
             .memory_config = memory_config,
-            .compute_kernel_config = compute_kernel_config,
+            .compute_kernel_config = without_unsupported_compute_config_fields(compute_kernel_config),
             .dtype = dtype,
             .use_2d_core_grid = use_2d_core_grid,
             .program_config = program_config,

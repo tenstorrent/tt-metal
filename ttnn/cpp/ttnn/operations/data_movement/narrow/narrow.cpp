@@ -4,39 +4,59 @@
 
 #include "narrow.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt_stl/fmt.hpp>
 
 namespace ttnn {
 
 ttnn::Tensor narrow(
     const ttnn::Tensor& input_tensor, const int32_t narrow_dim, const int32_t narrow_start, const uint32_t length) {
     const auto& input_tensor_shape = input_tensor.padded_shape();
-    uint32_t dim = input_tensor_shape.get_normalized_index(narrow_dim);
-    uint32_t start = operations::data_movement::wrap_index(narrow_start, input_tensor_shape[dim]);
+    const auto& input_logical_shape = input_tensor.logical_shape();
+    uint32_t dim = input_logical_shape.get_normalized_index(narrow_dim);
+    // Check the raw start before wrapping: wrap_index returns uint32_t, so a start below -size would underflow
+    // and the error would report a garbage index.
+    TT_FATAL(
+        narrow_start >= -static_cast<int64_t>(input_logical_shape[dim]),
+        "Narrow start index {} out of bounds for dimension {} with size {}",
+        narrow_start,
+        dim,
+        input_logical_shape[dim]);
+    uint32_t start = operations::data_movement::wrap_index(narrow_start, input_logical_shape[dim]);
 
     // Early return if no narrowing needed
-    if (start == 0 && length == input_tensor_shape[dim]) {
+    if (start == 0 && length == input_logical_shape[dim]) {
         return input_tensor;
     }
 
-    // Validate input parameters
+    // Validate input parameters against the logical shape so the window never extends into tile padding
     TT_FATAL(
-        start < input_tensor_shape[dim],
+        start < input_logical_shape[dim],
         "Narrow start index {} out of bounds for dimension {} with size {}",
         start,
         dim,
-        input_tensor_shape[dim]);
+        input_logical_shape[dim]);
     TT_FATAL(
-        length > 0 && start + length <= input_tensor_shape[dim],
+        length > 0 && start + length <= input_logical_shape[dim],
         "Narrow length {} out of bounds for dimension {} with start index {} and size {}",
         length,
         dim,
         start,
-        input_tensor_shape[dim]);
+        input_logical_shape[dim]);
 
     TT_FATAL(
         input_tensor.storage_type() == StorageType::DEVICE,
         "NarrowOperation currently only supports DEVICE tensors, got {}",
         input_tensor.storage_type());
+
+    // A rank-1 TILE tensor has a rank-2 padded shape. dim is normalized against the logical rank, but the checks and
+    // offsets below index the padded shape, so they would read the wrong dimension and return a wrong view.
+    TT_FATAL(
+        input_tensor_shape.size() == input_logical_shape.size(),
+        "Narrow does not support tensors whose padded rank ({}) differs from the logical rank ({}), such as a rank-1 "
+        "TILE tensor",
+        input_tensor_shape.size(),
+        input_logical_shape.size());
 
     auto output_tensor_shape = input_tensor.logical_shape();
     output_tensor_shape[dim] = length;
@@ -62,25 +82,22 @@ ttnn::Tensor narrow(
         start,
         length);
     TT_FATAL(
-        input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT || !narrow_width || start % buffer->alignment() == 0,
-        "Narrowing on width for ROW_MAJOR layout requires start ({}) to be aligned to buffer alignment ({})",
-        start,
-        buffer->alignment());
-
-    // Update global config for narrowed tensor
-    // Note: ShardedBufferConfig variant is not supported due to lack of examples
-    TT_FATAL(
-        storage.get_mesh_buffer().global_layout() == tt::tt_metal::distributed::MeshBufferLayout::REPLICATED,
-        "NarrowOperation currently only supports REPLICATED global layouts");
-
-    tt::tt_metal::distributed::ReplicatedBufferConfig replicated_config =
-        std::get<tt::tt_metal::distributed::ReplicatedBufferConfig>(storage.get_mesh_buffer().global_config());
-    replicated_config.size = replicated_config.size / input_tensor_shape[dim] * length;
-    tt::tt_metal::distributed::MeshBufferConfig narrowed_global_config = replicated_config;
+        input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT || !narrow_width ||
+            input_tensor.memory_config().buffer_type() != ttnn::BufferType::DRAM ||
+            input_tensor.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
+        "Narrowing on the last dimension is not supported for ROW_MAJOR DRAM INTERLEAVED tensors, since each page "
+        "holds a full row. Got dimension {} of a rank-{} tensor.",
+        dim,
+        input_tensor_shape.size());
+    // Update global config for narrowed tensor. Only replicated MeshBuffers are supported:
+    // replicated_config() fails for one created with the deprecated ShardedBufferConfig.
+    tt::tt_metal::distributed::ReplicatedBufferConfig narrowed_global_config =
+        storage.get_mesh_buffer().replicated_config();
+    narrowed_global_config.size = narrowed_global_config.size / input_tensor_shape[dim] * length;
 
     // Handle INTERLEAVED DRAM buffers
     if (input_tensor.memory_config().buffer_type() == ttnn::BufferType::DRAM &&
-        input_tensor.memory_config().memory_layout() == ttnn::TensorMemoryLayout::INTERLEAVED) {
+        input_tensor.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
         // For DRAM interleaved, narrowing is only supported on the first non-trivial dimension
         // (dimensions with size > 1). All preceding dimensions must be of size 1.
         bool all_preceding_dims_trivial = true;
@@ -125,22 +142,28 @@ ttnn::Tensor narrow(
             storage.get_mesh_buffer().device(),
             storage.get_mesh_buffer().address() + offset_bytes);
 
-        TensorSpec subtensor_spec = TensorSpec(
+        tt::tt_metal::TensorSpec subtensor_spec = tt::tt_metal::TensorSpec(
             output_tensor_shape,
             tt::tt_metal::TensorLayout(
                 input_tensor.dtype(),
                 input_tensor.tensor_spec().page_config(),
                 input_tensor.tensor_spec().memory_config()));
 
-        tt::tt_metal::DeviceStorage subtensor_storage(
+        ttnn::DeviceStorage subtensor_storage(
             storage,
-            tt::tt_metal::MeshTensor::from_buffer(
+            tt::tt_metal::mesh_tensor_from_buffer_with_topology(
                 std::move(*subtensor_mesh), subtensor_spec, input_tensor.tensor_topology()));
         return Tensor(std::move(subtensor_storage));
     }
 
     // Handle sharded L1 buffers
     if (input_tensor.memory_config().buffer_type() == ttnn::BufferType::L1 && input_tensor.is_sharded()) {
+        TT_FATAL(
+            input_tensor.shard_spec().has_value(),
+            "Narrowing is not supported for ND-sharded L1 tensors (memory layout {}); only HEIGHT, WIDTH and BLOCK "
+            "sharded tensors with a 2D shard spec are supported",
+            input_tensor.memory_config().memory_layout());
+
         // Compute internal block size for non-last dimensions
         uint64_t elements_per_row = 1;
         for (uint32_t i = dim + 1; i < input_tensor_shape.size() - 1; ++i) {
@@ -160,6 +183,15 @@ ttnn::Tensor narrow(
         // Process narrowing based on dimension
         if (narrow_width) {
             // Narrowing on last dimension
+            TT_FATAL(
+                input_tensor.layout() != ttnn::ROW_MAJOR_LAYOUT ||
+                    (start % current_shard_shape[1] == 0 && length % current_shard_shape[1] == 0),
+                "Narrowing on last dimension for ROW_MAJOR L1 sharded tensor only supports full shards, since each "
+                "page holds a full shard row. Got start {} and length {} with shard shape ({}, {})",
+                start,
+                length,
+                current_shard_shape[0],
+                current_shard_shape[1]);
             if (current_shard_shape[0] == page_shape[0] &&
                 (start % current_shard_shape[1] + length) <= current_shard_shape[1]) {
                 // Splitting shard on last dimension
@@ -238,8 +270,12 @@ ttnn::Tensor narrow(
         }
 
         // Create new core grid
+        // Block sharding requires a single rectangular grid, so merge the cores for it. Height/width sharding keeps
+        // one range per core for COL_MAJOR: merging would change the core order the shard spec walks.
+        // Data placement is driven by filtered_cores via BufferDistributionSpec.
         CoreRangeSet new_core_grid;
-        if (shard_spec_buffer.orientation() == ShardOrientation::ROW_MAJOR) {
+        if (shard_spec_buffer.orientation() == ShardOrientation::ROW_MAJOR ||
+            sharding_args.buffer_layout() == TensorMemoryLayout::BLOCK_SHARDED) {
             new_core_grid = CoreRangeSet(filtered_cores);
         } else {
             std::vector<CoreRange> core_ranges;
@@ -260,7 +296,8 @@ ttnn::Tensor narrow(
         }
 
         // Create new shard specifications
-        tt::tt_metal::ShardSpec narrowed_shard_spec(new_core_grid, narrowed_shard_shape, ShardOrientation::ROW_MAJOR);
+        tt::tt_metal::ShardSpec narrowed_shard_spec(
+            new_core_grid, narrowed_shard_shape, shard_spec_buffer.orientation());
         tt::tt_metal::ShardSpecBuffer narrowed_shard_spec_buffer =
             tt::tt_metal::ShardSpecBuffer(narrowed_shard_spec, shard_spec_buffer.page_shape, narrowed_pages_shape);
 
@@ -288,14 +325,14 @@ ttnn::Tensor narrow(
         auto narrowed_memory_config =
             MemoryConfig(input_tensor.memory_config().memory_layout(), BufferType::L1, narrowed_shard_spec);
 
-        TensorSpec subtensor_spec = TensorSpec(
+        tt::tt_metal::TensorSpec subtensor_spec = tt::tt_metal::TensorSpec(
             output_tensor_shape,
             tt::tt_metal::TensorLayout(
                 input_tensor.dtype(), input_tensor.tensor_spec().page_config(), narrowed_memory_config));
 
-        tt::tt_metal::DeviceStorage subtensor_storage(
+        ttnn::DeviceStorage subtensor_storage(
             storage,
-            tt::tt_metal::MeshTensor::from_buffer(
+            tt::tt_metal::mesh_tensor_from_buffer_with_topology(
                 std::move(*subtensor_mesh), subtensor_spec, input_tensor.tensor_topology()));
         return Tensor(std::move(subtensor_storage));
     }

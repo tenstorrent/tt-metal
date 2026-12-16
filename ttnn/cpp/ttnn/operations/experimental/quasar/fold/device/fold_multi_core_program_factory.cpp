@@ -4,19 +4,20 @@
 
 #include "fold_device_op.hpp"
 
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/tt_align.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/math.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+
 namespace ttnn::operations::experimental::quasar {
 
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 ttnn::device_operation::ProgramArtifacts Fold::MultiCore::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
@@ -43,8 +44,10 @@ ttnn::device_operation::ProgramArtifacts Fold::MultiCore::create_program_artifac
     uint32_t num_dst_rows = num_pixels / (width * stride_h);
     uint32_t pixels_per_dst_row = stride_h * width;
 
-    const uint32_t aligned_pixel_size = tt::align(pixel_size, hal::get_l1_alignment());
-    const uint32_t aligned_dst_pixel_size = tt::align(dst_pixel_size, hal::get_l1_alignment());
+    const uint32_t l1_alignment = tt::tt_metal::experimental::get_device_properties(*tensor_args.input_tensor.device())
+                                      .node_local_mem_alignment();
+    const uint32_t aligned_pixel_size = tt::align(pixel_size, l1_alignment);
+    const uint32_t aligned_dst_pixel_size = tt::align(dst_pixel_size, l1_alignment);
 
     // ---- Resource names ----
     const TensorParamName INPUT{"input"};
@@ -119,7 +122,9 @@ ttnn::device_operation::ProgramArtifacts Fold::MultiCore::create_program_artifac
                 DFBBinding{.dfb_spec_name = DST0, .accessor_name = "dst0", .endpoint_type = DFBEndpointType::PRODUCER},
             },
         .compile_time_args = make_cta(/*is_reader=*/1),
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+        // Quasar: reader/writer co-write the borrowed SRC0/DST0 DFBs with sub-tile stick copies; implicit
+        // sync mis-credits per NOC op and stalls (reader NARW / writer WFW). Revert to explicit credits.
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     KernelSpec reader{
@@ -132,7 +137,7 @@ ttnn::device_operation::ProgramArtifacts Fold::MultiCore::create_program_artifac
                 DFBBinding{.dfb_spec_name = DST0, .accessor_name = "dst0", .endpoint_type = DFBEndpointType::CONSUMER},
             },
         .compile_time_args = make_cta(/*is_reader=*/0),
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     // ---- Assemble the spec ----

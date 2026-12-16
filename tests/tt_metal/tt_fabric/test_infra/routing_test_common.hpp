@@ -5,7 +5,7 @@
 #pragma once
 
 #include <nlohmann/json.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
 #include "llrt.hpp"
@@ -51,7 +51,6 @@ inline tt::tt_metal::CoreCoord get_active_ethernet_core(tt::tt_metal::IDevice* d
             tt::LogTest,
             "No active ethernet link found on device {}. Need 1 active ethernet link for this test.",
             device->id());
-        tt::tt_metal::CloseDevice(device);
         throw std::runtime_error("Test cannot run on specified device.");
     }
 

@@ -4,17 +4,16 @@
 
 """Qwen3 HF <-> ttml weight conversion and loading.
 
-This module is the single source of truth for the Qwen3 weight helpers that the
-``examples/qwen3`` and ``examples/grpo`` examples both need; it lives beside the
-Qwen3 model implementation (``ttml.models.qwen3``) so neither example has to
-vendor a private copy or depend on the other's import layout.
+This module holds the Qwen3 weight helpers that the GRPO trainer and its
+checkpoint converter use; it lives beside the Qwen3 model implementation
+(``ttml.models.qwen3``).
 
 Contents:
 
   - Weight permutation / inverse-permutation helpers (HF <-> ttml layout)
   - ``build_weight_mapping_single``: HF -> ttml parameter name mapping
-  - ``torch_to_ttml``: torch tensor -> bfloat16 TILE ttml tensor, with an
-    optional ``mapper`` for FSDP-distributed upload
+  - ``torch_to_ttml``: torch tensor -> TILE ttml tensor (bfloat16 unless ``dtype``
+    says otherwise), with an optional ``mapper`` for FSDP-distributed upload
   - ``load_weights_from_hf``: HF state-dict -> ttml Qwen3 model, supporting both
     the single-device / replicated path (``sharded=False``) and the
     FSDP-sharded, already-materialized path (``sharded=True``)
@@ -33,8 +32,8 @@ import torch
 import ttnn
 
 import ttml
+from ttml.common.utils import resolve_padded_load_shape
 from ttml.sharding import Sharding
-
 
 # =====================================================================
 # Weight permutation utilities (HF -> ttml)
@@ -137,12 +136,18 @@ def build_weight_mapping_single(config, root_prefix, tie_word_embeddings):
             "unpermute_proj",
             config.num_attention_heads,
         )
-        mapping[f"{hp}.self_attn.k_proj.weight"] = f"{tp}/self_attn/k_proj/weight"
+        # Fused KV: the single ttml kv_proj weight is built from the two HF weights
+        # k_proj and v_proj. The mapping key is the K weight; the "combine_kv"
+        # transform pulls v_proj from the state-dict and concatenates
+        # [unpermute_proj(k) ; v] on the row axis (K rows first, then V rows) to
+        # match the [K | V] output layout grouped_heads_creation expects. v_proj is
+        # NOT permuted (only K carries the RoPE-permute, mirroring q_proj/k_proj).
+        mapping[f"{hp}.self_attn.k_proj.weight"] = f"{tp}/self_attn/kv_proj/weight"
         transforms[f"{hp}.self_attn.k_proj.weight"] = (
-            "unpermute_proj",
+            "combine_kv",
             config.num_key_value_heads,
+            f"{hp}.self_attn.v_proj.weight",
         )
-        mapping[f"{hp}.self_attn.v_proj.weight"] = f"{tp}/self_attn/v_proj/weight"
         mapping[f"{hp}.self_attn.o_proj.weight"] = f"{tp}/self_attn/o_proj/weight"
 
         if config.attention_bias:
@@ -151,12 +156,12 @@ def build_weight_mapping_single(config, root_prefix, tie_word_embeddings):
                 "unpermute_proj",
                 config.num_attention_heads,
             )
-            mapping[f"{hp}.self_attn.k_proj.bias"] = f"{tp}/self_attn/k_proj/bias"
+            mapping[f"{hp}.self_attn.k_proj.bias"] = f"{tp}/self_attn/kv_proj/bias"
             transforms[f"{hp}.self_attn.k_proj.bias"] = (
-                "unpermute_proj",
+                "combine_kv",
                 config.num_key_value_heads,
+                f"{hp}.self_attn.v_proj.bias",
             )
-            mapping[f"{hp}.self_attn.v_proj.bias"] = f"{tp}/self_attn/v_proj/bias"
             mapping[f"{hp}.self_attn.o_proj.bias"] = f"{tp}/self_attn/o_proj/bias"
 
         mapping[f"{hp}.self_attn.q_norm.weight"] = f"{tp}/self_attn/q_norm/weight"
@@ -174,28 +179,73 @@ def build_weight_mapping_single(config, root_prefix, tie_word_embeddings):
     return mapping, transforms
 
 
+def expected_fused_load_shape(config, hf_name: str, tie_word_embeddings: bool = False):
+    """GLOBAL LOGICAL (un-tile-padded) shape of an HF tensor AS LOADED into the
+    fused-KV ttml Qwen3 model, or ``None`` if unknown.
+
+    ``load_weights_from_hf`` checks the checkpoint against this config-derived
+    shape before tile-padding, on both its single-device and FSDP paths. The HF
+    ``k_proj`` key is the fused-KV mapping key, so it returns
+    the POST-fuse ``kv_proj`` shape (rows = ``2 * num_key_value_heads * head_dim``);
+    ``v_proj`` is consumed by the fuse (never a mapping key) so it has no entry.
+    Shapes are global -- the caller reconstructs any per-device (FSDP) scaling of
+    the destination target itself.
+    """
+    h = config.hidden_size
+    q_dim = config.num_attention_heads * config.head_dim
+    kv_dim = config.num_key_value_heads * config.head_dim
+    inter = config.intermediate_size
+    hd = config.head_dim
+    vocab = config.vocab_size
+    if hf_name.endswith("embed_tokens.weight") or hf_name == "lm_head.weight":
+        return (vocab, h)
+    if hf_name.endswith(".self_attn.q_proj.weight"):
+        return (q_dim, h)
+    if hf_name.endswith(".self_attn.q_proj.bias"):
+        return (q_dim,)
+    if hf_name.endswith(".self_attn.k_proj.weight"):  # fused kv_proj (post-combine)
+        return (2 * kv_dim, h)
+    if hf_name.endswith(".self_attn.k_proj.bias"):
+        return (2 * kv_dim,)
+    if hf_name.endswith(".self_attn.o_proj.weight"):
+        return (h, q_dim)
+    if hf_name.endswith(".self_attn.o_proj.bias"):
+        return (h,)
+    if hf_name.endswith(".self_attn.q_norm.weight") or hf_name.endswith(".self_attn.k_norm.weight"):
+        return (hd,)
+    if hf_name.endswith(".input_layernorm.weight") or hf_name.endswith(".post_attention_layernorm.weight"):
+        return (h,)
+    if hf_name.endswith(".mlp.gate_proj.weight") or hf_name.endswith(".mlp.up_proj.weight"):
+        return (inter, h)
+    if hf_name.endswith(".mlp.down_proj.weight"):
+        return (h, inter)
+    if hf_name == "model.norm.weight":
+        return (h,)
+    return None
+
+
 # =====================================================================
 # torch -> ttml tensor upload
 # =====================================================================
 
 
-def torch_to_ttml(t: torch.Tensor, mapper: Any = None) -> "ttml.autograd.Tensor":
-    """Convert a torch tensor to a bfloat16 TILE tensor on the active device.
+def torch_to_ttml(
+    t: torch.Tensor, mapper: Any = None, dtype: ttnn.DataType = ttnn.DataType.BFLOAT16
+) -> "ttml.autograd.Tensor":
+    """Convert a torch tensor to a TILE tensor of ``dtype`` (bfloat16 by default) on the active device.
 
     When ``mapper`` is ``None`` the tensor is uploaded to a single device (or
     replicated by the default mesh behaviour) -- the original eager path. When a
     ``mapper`` (a ``ttnn`` mesh mapper) is provided the full host tensor is
     distributed across the mesh according to the mapper's placements, so an
     FSDP-sharded parameter only ever lands on device as its per-device slice
-    (the full weight stays in host RAM). This mirrors how
-    ``ttml.fsdp._shard_replicated_param`` redistributes via
-    ``Tensor.from_numpy(full_np, TILE, dtype, mapper)``.
+    (the full weight stays in host RAM).
     """
     if mapper is not None:
         full_np = t.float().numpy()
-        return ttml.autograd.Tensor.from_numpy(full_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper)
+        return ttml.autograd.Tensor.from_numpy(full_np, ttnn.Layout.TILE, dtype, mapper)
     device = ttml.autograd.AutoContext.get_instance().get_device()
-    ttnn_host = ttnn.from_torch(t, dtype=ttnn.bfloat16)
+    ttnn_host = ttnn.from_torch(t, dtype=dtype)
     ttnn_dev = ttnn.to_device(ttnn_host, device)
     ttnn_tiled = ttnn.tilize_with_zero_padding(ttnn_dev)
     return ttml.autograd.create_tensor(ttnn_tiled)
@@ -225,13 +275,13 @@ def load_weights_from_hf(
       runs serially in the main thread (concurrent device ops race on the
       program-cache binary commit -- same as the sharded path below).
 
-    - ``sharded=True`` (lazy + FSDP path): the model has already been
-      ``fully_shard``-ed and materialized, so each parameter is allocated
-      already-sharded. Each HF weight is uploaded distributed to match the
+    - ``sharded=True`` (FSDP path): the model has already been
+      ``fully_shard``-ed (and materialized, if built lazily), so each parameter
+      is already sharded. Each HF weight is uploaded distributed to match the
       destination parameter's existing placements, so the full unsharded weight
       never lands on a single device (only its per-device slice does; the full
-      tensor stays in host RAM). The materialized parameter's value is swapped
-      in place via ``set_value`` so any FSDP markers attached to the autograd
+      tensor stays in host RAM). The materialized parameter's value is loaded
+      in place via ``assign`` so any FSDP markers attached to the autograd
       tensor at materialize time are preserved. The device transfer runs
       serially in the main thread (concurrent device ops race on the
       program-cache binary commit), so only the CPU prep is threaded.
@@ -250,7 +300,7 @@ def load_weights_from_hf(
     mapping, transforms = build_weight_mapping_single(config, root_prefix, tie_word_embeddings)
 
     # For a materialized FSDP-sharded parameter, ``.shape()`` returns the LOCAL
-    # per-device shape, not the global tensor shape. ``_prepare`` pads each HF
+    # per-device shape, not the global tensor shape. ``_prepare_hf_weights`` pads each HF
     # weight to ``ttml_shapes[name]`` and (in the sharded path) hands the result
     # to ``Tensor.from_numpy(full_np, ..., mapper)``, where the mapper expects
     # the GLOBAL tensor and slices the per-device shards itself. So in the
@@ -268,27 +318,21 @@ def load_weights_from_hf(
     sharded_mappers: dict = {}
     if sharded:
         device = ttml.autograd.AutoContext.get_instance().get_device()
-        replicate_mapper = ttml.core.distributed.replicate_tensor_to_mesh_mapper(device)
+        replicate_mapper = ttml.core.distributed.replicate_to_mesh_mapper(device)
         for name in ttml_params:
             sharding = Sharding.from_tensor(ttml_params[name])
             mapper = sharding.derive_mapper()
             if mapper is not None and not sharding.is_fully_replicated:
-                # The param is genuinely sharded on some mesh axis. Scale the
-                # local per-device shape back up to the global shape on each
-                # sharded dim using the live distribution shape, writing it back
-                # into ``ttml_shapes`` so ``_prepare`` pads to the global shape
-                # (the mapper re-slices the per-device shards). Then reuse the
-                # mapper Sharding built from that same topology.
-                for axis_idx, placement in enumerate(sharding.placements):
-                    if isinstance(placement, ttnn.PlacementShard):
-                        ttml_shapes[name][placement.dim] *= sharding.dist_shape[axis_idx]
+                # Sharded on some mesh axis: ``_prepare_hf_weights`` pads to the global shape and the mapper
+                # slices out each device's shard.
+                ttml_shapes[name] = sharding.global_shape
                 sharded_mappers[name] = mapper
             else:
                 # Replicated (any param fully_shard leaves un-sharded) or
                 # single-device: global == local shape, fan the full host copy out.
                 sharded_mappers[name] = replicate_mapper
 
-    def _prepare(hf_name, ttml_name):
+    def _prepare_hf_weights(hf_name, ttml_name):
         # CPU-only prep (float cast, permutation, padding). The device transfer
         # (torch_to_ttml) is done serially in the main loop below for BOTH
         # paths: running those device ops concurrently across worker threads
@@ -306,24 +350,40 @@ def load_weights_from_hf(
                 weight = unpermute_proj_rows(weight, num_heads=tr[1])
             elif tr[0] == "unpermute_norm":
                 weight = unpermute_norm_weights(weight)
+            elif tr[0] == "combine_kv":
+                # tr = ("combine_kv", num_kv_heads, v_hf_name). Build the fused
+                # kv_proj weight: unpermute K (RoPE row-permute), leave V as-is,
+                # then concatenate [K ; V] on the row axis (dim 0) so the fused
+                # projection outputs K features first, then V.
+                num_kv_heads, v_hf_name = tr[1], tr[2]
+                if v_hf_name not in hf_state_dict:
+                    return None
+                k_w = unpermute_proj_rows(weight, num_heads=num_kv_heads)
+                v_w = hf_state_dict[v_hf_name].float()
+                weight = torch.cat([k_w, v_w], dim=0)
 
+        # ttml_shape is already the GLOBAL tile-padded target (scaled up on sharded
+        # dims for the FSDP path above; == local for single-device). Verify the
+        # checkpoint against the config-implied logical shape and pad UP -- never
+        # crop -- via the shared policy helper.
         ttml_shape = ttml_shapes[ttml_name]
+        expected = expected_fused_load_shape(config, hf_name, tie_word_embeddings)
         if weight.dim() == 2:
+            tgt_rows, tgt_cols = resolve_padded_load_shape(
+                weight.shape, (ttml_shape[2], ttml_shape[3]), expected, name=hf_name
+            )
             rows, cols = weight.shape
-            tgt_rows, tgt_cols = ttml_shape[2], ttml_shape[3]
             if rows != tgt_rows or cols != tgt_cols:
                 padded = torch.zeros(tgt_rows, tgt_cols, dtype=weight.dtype)
-                padded[: min(rows, tgt_rows), : min(cols, tgt_cols)] = weight[
-                    : min(rows, tgt_rows), : min(cols, tgt_cols)
-                ]
+                padded[:rows, :cols] = weight  # pad-up only (helper guaranteed tgt >= src)
                 weight = padded
             weight = weight.unsqueeze(0).unsqueeze(0)
         elif weight.dim() == 1:
+            (tgt_dim,) = resolve_padded_load_shape(weight.shape, (ttml_shape[-1],), expected, name=hf_name)
             dim = weight.shape[0]
-            tgt_dim = ttml_shape[-1]
             if dim != tgt_dim:
                 padded = torch.zeros(tgt_dim, dtype=weight.dtype)
-                padded[: min(dim, tgt_dim)] = weight[: min(dim, tgt_dim)]
+                padded[:dim] = weight
                 weight = padded
             weight = weight.unsqueeze(0).unsqueeze(0).unsqueeze(0)
 
@@ -336,7 +396,9 @@ def load_weights_from_hf(
     skipped: List[str] = []
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [(hf_name, ttml_name, pool.submit(_prepare, hf_name, ttml_name)) for hf_name, ttml_name in items]
+        futures = [
+            (hf_name, ttml_name, pool.submit(_prepare_hf_weights, hf_name, ttml_name)) for hf_name, ttml_name in items
+        ]
         for hf_name, ttml_name, future in futures:
             prepared = future.result()
             if prepared is None:
@@ -346,15 +408,15 @@ def load_weights_from_hf(
                 continue
             # ``prepared`` is a padded host torch weight from the worker thread;
             # the device transfer below runs serially in the main thread (TTNN
-            # device ops are not thread-safe -- see the note in ``_prepare``).
+            # device ops are not thread-safe -- see the note in ``_prepare_hf_weights``).
             param = ttml_params[ttml_name]
-            if sharded:
-                # ``prepared`` is the padded GLOBAL-shape host weight (see above).
-                # Distribute it with the param's precomputed mapper (FSDP-shard or
-                # replicate), then swap the value in place to preserve FSDP markers.
-                param.set_value(torch_to_ttml(prepared, mapper=sharded_mappers[ttml_name]).get_value())
-            else:
-                param.assign(torch_to_ttml(prepared))
+            # Built in the dtype the param is stored in, so an fp32 param keeps the exact values.
+            dtype = param.dtype()
+            # When sharded, ``prepared`` is the padded GLOBAL-shape host weight (see above), distributed with the
+            # param's precomputed mapper (FSDP-shard or replicate). assign() swaps the value in place, which keeps
+            # the FSDP markers.
+            mapper = sharded_mappers[ttml_name] if sharded else None
+            param.assign(torch_to_ttml(prepared, mapper=mapper, dtype=dtype))
             loaded += 1
 
     print(f"  Qwen3 weight loading: {loaded} loaded, {len(skipped)} skipped")

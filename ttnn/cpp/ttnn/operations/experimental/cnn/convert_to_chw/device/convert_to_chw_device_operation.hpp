@@ -17,7 +17,7 @@ namespace ttnn::experimental::prim {
 struct ConvertToCHWDeviceOperation {
     using operation_attributes_t = ConvertToCHWParams;
     using tensor_args_t = Tensor;
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
     using program_factory_t = std::variant<ConvertToCHWProgramFactory>;
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
@@ -29,6 +29,6 @@ struct ConvertToCHWDeviceOperation {
 
 namespace ttnn::prim {
 
-Tensor convert_to_chw(const Tensor& input, const std::optional<DataType>& dtype);
+Tensor convert_to_chw(const Tensor& input, const std::optional<tt::tt_metal::DataType>& dtype);
 
 }  // namespace ttnn::prim

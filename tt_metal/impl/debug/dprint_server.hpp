@@ -8,9 +8,10 @@
 
 #pragma once
 
-#include <umd/device/types/cluster_descriptor_types.hpp>
-#include <umd/device/soc_descriptor.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
+#include <tt-umd/soc_arch_descriptor.hpp>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace tt::tt_metal {
@@ -33,6 +34,9 @@ struct DPrintBufferInfo {
 
 class DPrintServer {
 public:
+    // With firmware tagging on (TT_METAL_DPRINT_TAG_FIRMWARE), each line that firmware printed starts with this tag.
+    static constexpr std::string_view kFirmwareLineTag = "[FW] ";
+
     // Constructor/destructor, reads dprint options from RTOptions.
     DPrintServer(
         MetalContext* context, MetalEnv& env, uint8_t num_hw_cqs, const DispatchCoreConfig& dispatch_core_config);
@@ -53,6 +57,10 @@ public:
 
     // Clears the log file of a currently-running print server.
     void clear_log_file();
+
+    // Prepares a long-lived print server to serve a fresh run (i.e. the next test in a suite that
+    // shares one set of open devices).
+    void reset_for_new_run();
 
     bool reads_dispatch_cores(ChipId device_id);
 

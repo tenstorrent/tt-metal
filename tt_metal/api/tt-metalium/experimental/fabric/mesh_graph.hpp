@@ -4,23 +4,25 @@
 
 #pragma once
 
+#include <filesystem>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt_stl/indestructible.hpp>
-#include <umd/device/types/arch.hpp>  // tt::ARCH
-#include <tt-metalium/device_types.hpp>
+#include <tuple>
+#include <tt-umd/types/arch.hpp> // tt::ARCH
+#include <tt-metalium/vocabulary/device_types.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
 
-#include <memory>
+#include <optional>
 #include <vector>
 
 namespace tt {
@@ -51,6 +53,12 @@ enum class RoutingDirection {
     Z = 4,
     C = 5,     // Centre, means that destination is same as source
     NONE = 6,  // No direction, means that destination is not reachable
+};
+
+// The axis a protected ring family runs along. X is the E/W dimension, Y the N/S one.
+enum class RoutingDimension : std::uint8_t {
+    X = 0,
+    Y = 1,
 };
 
 struct RouterEdge {
@@ -99,7 +107,7 @@ using IntraMeshConnectivity = std::vector<std::vector<std::unordered_map<ChipId,
 // by reverse-looking-up the peer's possibly-reassigned port_id), which silently mis-pairs
 // cables when the same chip has cables to multiple peer chips.
 using AnnotatedIntermeshConnections = std::vector<
-    std::tuple<std::pair<uint32_t, port_id_t>, std::pair<uint32_t, port_id_t>, std::size_t /*connection_hash*/>>;
+    std::tuple<std::pair<MeshId, port_id_t>, std::pair<MeshId, port_id_t>, std::size_t /*connection_hash*/>>;
 
 // Parsed from the Mesh Graph Descriptor. The user can specify the number of channels between meshes (relaxed mode)
 // or pin connectiosn to specific exit nodes (strict mode).
@@ -113,6 +121,10 @@ using RequestedIntermeshPorts =
 
 class MeshGraph {
 public:
+    // Per-mesh fabric config resolution, identical on every rank: per_mesh_fabric_config[mesh] governs that mesh or
+    // switch (the owning ranks gather the map so every rank sees every mesh's config); entries must be concrete (not
+    // MGD_DEFAULT), and no entry means it takes its own declared dim_types. The file-path constructors apply their one
+    // fabric_config to every mesh, resolving MGD_DEFAULT per mesh.
     explicit MeshGraph(
         tt::tt_metal::ClusterType cluster_type,
         const std::string& mesh_graph_desc_file_path,
@@ -122,6 +134,11 @@ public:
         const tt::Cluster& cluster,
         const std::string& mesh_graph_desc_file_path,
         std::optional<FabricConfig> fabric_config = std::nullopt);
+
+    explicit MeshGraph(
+        const MeshGraphDescriptor& mesh_graph_descriptor,
+        const std::map<MeshId, FabricConfig>& per_mesh_fabric_config = {},
+        bool is_ubb_galaxy = false);
     ~MeshGraph() = default;
 
     void print_connectivity() const;
@@ -178,7 +195,8 @@ public:
         const std::string& root_dir,
         tt::tt_fabric::FabricType fabric_type = tt::tt_fabric::FabricType::MESH);
 
-    // Generate a mesh graph of a specific shape (used by topology mapper)
+    // Generate a mesh graph of a specific shape (used by topology mapper). Builds the MGD via
+    // MeshGraphDescriptor::generate_mesh_graph_descriptor_of_shape, then initializes connectivity.
     static MeshGraph generate_mesh_graph_of_shape(
         MeshShape mesh_shape,
         tt::tt_fabric::FabricType fabric_type,
@@ -204,19 +222,26 @@ public:
     bool is_intra_mesh_policy_relaxed(MeshId mesh_id) const;
 
     // Check if the graph topology policy (for inter-mesh connections) is relaxed
-    // Returns false (STRICT) if MeshGraphDescriptor is not available or if graph topology policy is STRICT
+    // Returns false (STRICT) if MeshGraphDescriptor is not available or if graph topology policy is STRICT, or
+    // if the descriptor does not specify inter-mesh policy (in that case use is_inter_mesh_policy_specified()).
     bool is_inter_mesh_policy_relaxed() const;
 
-    // Get the MeshGraphDescriptor instance (if available)
-    // Returns nullptr if MeshGraph was created via generate_mesh_graph_of_shape()
+    // True if inter-mesh policy was read from FABRIC connection(s) or from graph-level graph_topology.channels
+    // in the top-level graph (same sources as is_inter_mesh_policy_relaxed()). If false, the MGD has no
+    // explicit inter-mesh policy; multi-MGD rank binding should not treat it as STRICT when merging.
+    bool is_inter_mesh_policy_specified() const;
+
+    bool has_mesh_graph_descriptor() const { return mesh_graph_descriptor_.has_value(); }
+
     const MeshGraphDescriptor& get_mesh_graph_descriptor() const {
         TT_FATAL(mesh_graph_descriptor_.has_value(), "MeshGraphDescriptor not available");
         return mesh_graph_descriptor_.value();
     }
 
-    // Get the Mesh Graph Descriptor file path (if available)
-    // Returns empty path if MeshGraph was created via generate_mesh_graph_of_shape()
-    std::optional<std::filesystem::path> get_mesh_graph_descriptor_path() const { return mesh_graph_desc_file_path_; }
+    // File path when the graph was loaded from textproto; unset for programmatic / auto-discovered MGDs.
+    std::optional<std::filesystem::path> get_mesh_graph_descriptor_path() const {
+        return mesh_graph_descriptor_.has_value() ? mesh_graph_descriptor_->get_file_path() : std::nullopt;
+    }
 
 private:
     MeshGraph() = default;
@@ -227,7 +252,9 @@ private:
         const MeshCoordinateRange& mesh_coord_range,
         FabricType fabric_type) const;
     void initialize_from_mgd(
-        const MeshGraphDescriptor& mgd, std::optional<FabricConfig> fabric_config, bool is_ubb_galaxy);
+        const MeshGraphDescriptor& mgd,
+        bool is_ubb_galaxy,
+        const std::map<MeshId, FabricConfig>& per_mesh_fabric_config);
 
     void add_to_connectivity(
         MeshId src_mesh_id,
@@ -258,12 +285,11 @@ private:
     std::unordered_map<MeshId, std::vector<MeshId>> switch_to_connected_meshes_;
     std::unordered_map<MeshId, bool> intra_mesh_relaxed_policy_;
     bool inter_mesh_relaxed_policy_ = false;  // Default to STRICT (false = not relaxed)
+    // Set true in initialize_from_mgd when policy is read from the descriptor (vs implicit default)
+    bool inter_mesh_policy_specified_ = false;
 
     // Store the MeshGraphDescriptor instance if created from a descriptor file
     std::optional<MeshGraphDescriptor> mesh_graph_descriptor_;
-
-    // Store the file path if MeshGraph was created from a descriptor file
-    std::optional<std::filesystem::path> mesh_graph_desc_file_path_;
 };
 
 }  // namespace tt::tt_fabric

@@ -6,8 +6,9 @@
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "reduce_to_root_op.hpp"
 
 #include "ttnn/operations/creation/creation.hpp"
@@ -85,8 +86,13 @@ inline void fabric_mux_ct_args(
     std::vector<uint32_t>& worker_ct_args) {
     worker_ct_args.push_back(mux_kernel_config.get_num_buffers(channel_type));  // fabric_mux_num_buffers_per_channel
     worker_ct_args.push_back(
-        mux_kernel_config.get_buffer_size_bytes(channel_type));        // fabric_mux_channel_buffer_size_bytes
-    worker_ct_args.push_back(mux_kernel_config.get_status_address());  // fabric_mux_status_address
+        mux_kernel_config.get_buffer_size_bytes(channel_type));  // fabric_mux_channel_buffer_size_bytes
+    // A mux in program-local L1 publishes its map's address in a semaphore, which its clients wait on in place of the
+    // status word; every other mux address is then an offset from that address.
+    worker_ct_args.push_back(
+        mux_kernel_config.is_in_program_local_l1()
+            ? mux_kernel_config.get_l1_base_semaphore_id()
+            : mux_kernel_config.get_status_address());  // fabric_mux_status_address or l1_base_semaphore_id
     worker_ct_args.push_back(
         mux_kernel_config.get_termination_signal_address());  // fabric_mux_termination_signal_address
     worker_ct_args.push_back(num_workers_per_direction);      // num_mux_clients
@@ -136,7 +142,7 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
     std::optional<ttnn::MeshCoordinate>& backward_coord,
     ReduceToRootOp::tensor_return_value_t& output_tensors,
     std::vector<tt::tt_metal::GlobalSemaphore>& semaphores) {
-    auto* mesh_device = dynamic_cast<MeshDevice*>(tensor_args.input_tensor_l.device());
+    auto* mesh_device = tensor_args.input_tensor_l.device();
     const auto& input_tensor_l = tensor_args.input_tensor_l;
     const auto& input_tensor_s = tensor_args.input_tensor_s;
     const auto& input_tensor_m = tensor_args.input_tensor_m;
@@ -184,6 +190,7 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
 
     // Get all cores from the shard grid
     std::vector<CoreCoord> all_coord_cores;
+    all_coord_cores.reserve(shard_grid.num_cores());
     for (const auto& core_range : shard_grid.ranges()) {
         auto cores = corerange_to_cores(core_range, std::nullopt);
         all_coord_cores.insert(all_coord_cores.end(), cores.begin(), cores.end());
@@ -196,11 +203,12 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
     const uint32_t input_num_tiles = input_l_num_pages;
 
     const uint32_t input_page_size_bytes = input_tensor_l.tensor_spec().compute_page_size_bytes();
-    const uint32_t l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment();
 
     uint32_t packet_size_bytes = input_num_tiles * input_page_size_bytes;
 
-    tt::tt_metal::Program program{};
+    tt::tt_metal::Program program = tt::tt_metal::CreateProgram(*mesh_device);
 
     // sdpa compute values
     const auto tile_width = input_tensor_l.tensor_spec().tile().get_width();
@@ -211,7 +219,7 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
     uint32_t head_dim_v = input_num_tiles * tile_width;
     // auto q_shape = {1, 1, 8, 512} ; //{1, B, PNH, DH};
     // auto k_shape = {1, 8, 256, 512}; //{B, NKV, S, DH};
-    uint32_t PNH = 8;  // q_shape[2],
+    uint32_t PNH = 8;                            // q_shape[2],
     uint32_t DH = input_num_tiles * tile_width;  // k_shape[3];
     uint32_t DHt = DH / tile_width;
     uint32_t vDHt = use_mla ? head_dim_v / tile_width : DHt;
@@ -275,7 +283,20 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
             .set_page_size(packet_header_cb_id, packet_header_size_bytes)
             .set_tile_dims(packet_header_cb_id, stats_tile);
 
-    auto total_pkt_size = packet_size_bytes + 1024;
+    // The writers append the s and m pages after the l payload, so a packet is 2 aligned pages larger than the payload.
+    const uint32_t total_pkt_size = packet_size_bytes + (2 * aligned_input_page_size_bytes);
+
+    const uint32_t fabric_max_payload_size_bytes = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
+    TT_FATAL(
+        total_pkt_size <= fabric_max_payload_size_bytes,
+        "ReduceToRoot needs to send {} B per shard core ({} B of l payload plus 2 x {} B for the s and m pages), which "
+        "exceeds the fabric maximum payload of {} B. Use a narrower l shard or a smaller page size, or raise "
+        "max_packet_payload_size_bytes in FabricRouterConfig.",
+        total_pkt_size,
+        packet_size_bytes,
+        aligned_input_page_size_bytes,
+        fabric_max_payload_size_bytes);
+
     constexpr auto packet_cb_id = tt::CBIndex::c_7;
     tt::tt_metal::CircularBufferConfig cb_packet_config =
         tt::tt_metal::CircularBufferConfig(2 * total_pkt_size, {{packet_cb_id, input_dataformat}})
@@ -355,8 +376,8 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
 
     constexpr auto packet_cb_id_2 = tt::CBIndex::c_18;
     tt::tt_metal::CircularBufferConfig cb_packet_config_2 =
-        tt::tt_metal::CircularBufferConfig(packet_size_bytes, {{packet_cb_id_2, input_dataformat}})
-            .set_page_size(packet_cb_id_2, packet_size_bytes)
+        tt::tt_metal::CircularBufferConfig(total_pkt_size, {{packet_cb_id_2, input_dataformat}})
+            .set_page_size(packet_cb_id_2, total_pkt_size)
             .set_tile_dims(packet_cb_id_2, stats_tile);
 
     constexpr auto cb_s_temp = tt::CBIndex::c_19;
@@ -454,11 +475,9 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
     std::vector<uint32_t> compute_ct_args;
 
     // 1. Setup muxes for each device type
-    const uint32_t l1_unreserved_base_address =
-        mesh_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    const size_t mux_base_l1_address = l1_unreserved_base_address;
     const uint32_t num_workers_per_direction = 4;
-    const auto buffer_size_bytes_full_size_channel = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes();
+    const auto buffer_size_bytes_full_size_channel =
+        tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(*mesh_device);
 
     std::vector<CoreCoord> mux_cores = {
         CoreCoord(2, 0), CoreCoord(2, 1), CoreCoord(2, 2), CoreCoord(2, 3)};  // to be modified based on device type
@@ -473,8 +492,11 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
 
     CoreRangeSet mux_core_range_set = CoreRangeSet(mux_cores);
 
+    // The mux's map goes in program-local L1 (a circular buffer on the mux cores), so it stays clear of persistent
+    // L1 there; its addresses are offsets until the mux publishes the map's base.
     tt::tt_fabric::FabricMuxConfig mux_kernel_config = tt::tt_fabric::FabricMuxConfig(
-        num_workers_per_direction, 0, 2, 0, buffer_size_bytes_full_size_channel, mux_base_l1_address);
+        *mesh_device, num_workers_per_direction, 0, 2, 0, buffer_size_bytes_full_size_channel, /*base_l1_address=*/0);
+    mux_kernel_config.place_in_program_local_l1(program, mux_core_range_set);
 
     auto mux_kernel_id = tt::tt_metal::CreateKernel(
         program,
@@ -645,6 +667,7 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
     // Split cores into links - divide all cores evenly between links
     constexpr auto num_links = 2;
     std::vector<CoreCoord> cores;
+    cores.reserve(num_shard_cores);
     std::vector<CoreRangeSet> cores_per_link;
 
     // Split cores evenly: first half to link 1, second half to link 2
@@ -689,7 +712,7 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
                 const auto src_node_id = mesh_device->get_fabric_node_id(send_coord);
                 const auto dst_node_id = mesh_device->get_fabric_node_id(receive_coord);
                 mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                    src_node_id, dst_node_id, link_idx, program, {mux_logical_core});
+                    *mesh_device, src_node_id, dst_node_id, link_idx, program, {mux_logical_core});
                 tt::tt_metal::SetRuntimeArgs(program, mux_kernel_id, {mux_logical_core}, mux_rt_args);
             }
         }
@@ -705,15 +728,15 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
 
             if (is_sender_device) {
                 reader_runtime_args = {
-                    input_tensor_l.buffer()->address(),
-                    input_tensor_s.buffer()->address(),
-                    input_tensor_m.buffer()->address(),
+                    input_tensor_l.mesh_buffer().address(),
+                    input_tensor_s.mesh_buffer().address(),
+                    input_tensor_m.mesh_buffer().address(),
                     core_noc_x,
                     core_noc_y};
                 tt::tt_metal::SetRuntimeArgs(program, reader_kernel, c, reader_runtime_args);
 
                 writer_runtime_args = {
-                    intermediate_tensor.buffer()->address(),
+                    intermediate_tensor.mesh_buffer().address(),
                     semaphore_round1.address(),
                     core_noc_x,
                     core_noc_y,
@@ -737,10 +760,10 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
                     mesh_device->worker_core_from_logical_core(all_mux_cores[start_idx + 1]);
                 reader_runtime_args = {
                     0,  // fabric_2_idx,
-                    input_tensor_l.buffer()->address(),
-                    input_tensor_s.buffer()->address(),
-                    input_tensor_m.buffer()->address(),
-                    intermediate_tensor.buffer()->address(),
+                    input_tensor_l.mesh_buffer().address(),
+                    input_tensor_s.mesh_buffer().address(),
+                    input_tensor_m.mesh_buffer().address(),
+                    intermediate_tensor.mesh_buffer().address(),
                     semaphore_round1.address(),
                     semaphore_round2.address(),
                     core_noc_x,
@@ -774,9 +797,9 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
 
                 tt::tt_metal::SetRuntimeArgs(program, reader_kernel, c, reader_runtime_args);
                 writer_runtime_args = {
-                    output_tensor_l.buffer()->address(),
-                    output_tensor_s.buffer()->address(),
-                    output_tensor_m.buffer()->address(),
+                    output_tensor_l.mesh_buffer().address(),
+                    output_tensor_s.mesh_buffer().address(),
+                    output_tensor_m.mesh_buffer().address(),
                     core_noc_x,
                     core_noc_y};
                 tt::tt_metal::SetRuntimeArgs(program, writer_kernel, c, writer_runtime_args);
@@ -785,10 +808,10 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
                 CoreCoord mux_virtual_core_bwd =
                     mesh_device->worker_core_from_logical_core(all_mux_cores[start_idx + 1]);
                 reader_runtime_args = {
-                    input_tensor_l.buffer()->address(),
-                    input_tensor_s.buffer()->address(),
-                    input_tensor_m.buffer()->address(),
-                    intermediate_tensor.buffer()->address(),
+                    input_tensor_l.mesh_buffer().address(),
+                    input_tensor_s.mesh_buffer().address(),
+                    input_tensor_m.mesh_buffer().address(),
+                    intermediate_tensor.mesh_buffer().address(),
                     semaphore_round1.address(),
                     core_noc_x,
                     core_noc_y};
@@ -806,7 +829,7 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
 
                 tt::tt_metal::SetRuntimeArgs(program, reader_kernel, c, reader_runtime_args);
                 writer_runtime_args = {
-                    intermediate_tensor.buffer()->address(), semaphore_round2.address(), core_noc_x, core_noc_y};
+                    intermediate_tensor.mesh_buffer().address(), semaphore_round2.address(), core_noc_x, core_noc_y};
                 fabric_mux_rt_args(
                     c == termination_master,
                     tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL,
@@ -830,7 +853,7 @@ ttnn::device_operation::CachedProgram<ReduceToRootOp::ReduceToRoot::shared_varia
         ReduceToRootOp::ReduceToRoot::shared_variables_t{
             .send_unary_reader_kernel_id = is_sender_device ? reader_kernel : 0,
             .send_unary_writer_kernel_id = is_sender_device ? writer_kernel : 0,
-            .cores = cores,
+            .cores = std::move(cores),
             .root1_reader_kernel_id = is_root_device ? reader_kernel : 0,
             .root1_writer_kernel_id = is_root_device ? writer_kernel : 0,
             .root2_reader_kernel_id = is_root2_device ? reader_kernel : 0,
@@ -870,13 +893,13 @@ void ReduceToRootOp::ReduceToRoot::override_runtime_arguments(
             for (const auto& core : shared_variables.cores) {
                 // Update reader runtime args - input tensor addresses
                 auto& reader_runtime_args = reader_runtime_args_by_core[core.x][core.y];
-                reader_runtime_args[0] = input_tensor_l.buffer()->address();
-                reader_runtime_args[1] = input_tensor_s.buffer()->address();
-                reader_runtime_args[2] = input_tensor_m.buffer()->address();
+                reader_runtime_args[0] = input_tensor_l.mesh_buffer().address();
+                reader_runtime_args[1] = input_tensor_s.mesh_buffer().address();
+                reader_runtime_args[2] = input_tensor_m.mesh_buffer().address();
 
                 // Update writer runtime args - intermediate tensor address and semaphore
                 auto& writer_runtime_args = writer_runtime_args_by_core[core.x][core.y];
-                writer_runtime_args[0] = intermediate_tensors_l[0].buffer()->address();
+                writer_runtime_args[0] = intermediate_tensors_l[0].mesh_buffer().address();
                 writer_runtime_args[1] = shared_variables.semaphores[0].address();
             }
         }
@@ -891,18 +914,18 @@ void ReduceToRootOp::ReduceToRoot::override_runtime_arguments(
             for (const auto& core : shared_variables.cores) {
                 // Update reader runtime args
                 auto& reader_runtime_args = reader_runtime_args_by_core[core.x][core.y];
-                reader_runtime_args[1] = input_tensor_l.buffer()->address();
-                reader_runtime_args[2] = input_tensor_s.buffer()->address();
-                reader_runtime_args[3] = input_tensor_m.buffer()->address();
-                reader_runtime_args[4] = intermediate_tensors_l[0].buffer()->address();
+                reader_runtime_args[1] = input_tensor_l.mesh_buffer().address();
+                reader_runtime_args[2] = input_tensor_s.mesh_buffer().address();
+                reader_runtime_args[3] = input_tensor_m.mesh_buffer().address();
+                reader_runtime_args[4] = intermediate_tensors_l[0].mesh_buffer().address();
                 reader_runtime_args[5] = shared_variables.semaphores[0].address();
                 reader_runtime_args[6] = shared_variables.semaphores[1].address();
 
                 // Update writer runtime args - output tensor addresses
                 auto& writer_runtime_args = writer_runtime_args_by_core[core.x][core.y];
-                writer_runtime_args[0] = output_tensors_l[0].buffer()->address();
-                writer_runtime_args[1] = output_tensors_l[1].buffer()->address();
-                writer_runtime_args[2] = output_tensors_l[2].buffer()->address();
+                writer_runtime_args[0] = output_tensors_l[0].mesh_buffer().address();
+                writer_runtime_args[1] = output_tensors_l[1].mesh_buffer().address();
+                writer_runtime_args[2] = output_tensors_l[2].mesh_buffer().address();
             }
         }
 
@@ -916,15 +939,15 @@ void ReduceToRootOp::ReduceToRoot::override_runtime_arguments(
             for (const auto& core : shared_variables.cores) {
                 // Update reader runtime args
                 auto& reader_runtime_args = reader_runtime_args_by_core[core.x][core.y];
-                reader_runtime_args[0] = input_tensor_l.buffer()->address();
-                reader_runtime_args[1] = input_tensor_s.buffer()->address();
-                reader_runtime_args[2] = input_tensor_m.buffer()->address();
-                reader_runtime_args[3] = intermediate_tensors_l[0].buffer()->address();
+                reader_runtime_args[0] = input_tensor_l.mesh_buffer().address();
+                reader_runtime_args[1] = input_tensor_s.mesh_buffer().address();
+                reader_runtime_args[2] = input_tensor_m.mesh_buffer().address();
+                reader_runtime_args[3] = intermediate_tensors_l[0].mesh_buffer().address();
                 reader_runtime_args[4] = shared_variables.semaphores[0].address();
 
                 // Update writer runtime args - intermediate and output tensor addresses
                 auto& writer_runtime_args = writer_runtime_args_by_core[core.x][core.y];
-                writer_runtime_args[0] = intermediate_tensors_l[0].buffer()->address();
+                writer_runtime_args[0] = intermediate_tensors_l[0].mesh_buffer().address();
                 writer_runtime_args[1] = shared_variables.semaphores[1].address();
             }
         }

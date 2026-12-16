@@ -19,14 +19,15 @@
 
 #include <enchantum/enchantum.hpp>
 #include <enchantum/scoped.hpp>
-#include "device/device_impl.hpp"
 #include "impl/data_format/blockfloat_common.hpp"
+#include "impl/data_format/hw_data_format.hpp"
 #include <tt_stl/assert.hpp>
 
 #include "fmt/base.h"
 #include "hostdevcommon/dprint_common.h"
+#include "hostdevcommon/kernel_structs.h"
 #include "hostdev/device_print_structures.h"
-#include "tt_backend_api_types.hpp"
+#include <tt-metalium/data_formats/data_format.hpp>
 
 #include "elf_file.hpp"
 #include "dwarf_die.hpp"
@@ -246,7 +247,11 @@ typename DevicePrintParserImpl<PointerSize>::ParsedStringInfo* DevicePrintParser
                         placeholder.enum_info = get_enum_info(placeholder.enum_type_name);
                     }
                     parsed_info.argument_types[placeholder.arg_id] = serialization_type;
-                    parsed_info.arguments_size += get_argument_size_from_type_id(serialization_type);
+                }
+                // Count each argument once: with {N}, several placeholders can print the same argument, but the
+                // device serializes it only once.
+                for (char argument_type : parsed_info.argument_types) {
+                    parsed_info.arguments_size += get_argument_size_from_type_id(argument_type);
                 }
             }
         }
@@ -297,8 +302,22 @@ void DevicePrintParserImpl<PointerSize>::read_arguments_from_payload(
 template <uint8_t PointerSize>
 std::pair<std::vector<std::string>, std::vector<typename DevicePrintParserImpl<PointerSize>::FormatPlaceholderInfo>>
 DevicePrintParserImpl<PointerSize>::parse_format_string(std::string_view format_str) {
+    // Upper bound on the placeholder count: every unescaped '{' starts at most one placeholder.
+    size_t placeholder_count = 0;
+    for (size_t i = 0; i < format_str.size(); i++) {
+        if (format_str[i] == '{') {
+            if (i + 1 < format_str.size() && format_str[i + 1] == '{') {
+                i++;  // Escaped '{', not a placeholder.
+                continue;
+            }
+            placeholder_count++;
+        }
+    }
+
     std::vector<std::string> plain_text_parts;
+    plain_text_parts.reserve(placeholder_count + 1);
     std::vector<FormatPlaceholderInfo> placeholders;
+    placeholders.reserve(placeholder_count);
     fmt::memory_buffer current_text;
     for (size_t i = 0; i < format_str.size(); i++) {
         if (format_str[i] == '{' && i + 1 < format_str.size() && format_str[i + 1] == '{') {
@@ -578,7 +597,7 @@ std::string_view DevicePrintParserImpl<PointerSize>::format_message(
                         continue;
                     }
                     case DPrintErrorUnsupportedFormat: {
-                        tt::DataFormat data_format = static_cast<tt::DataFormat>(tile_slice.header.data_format);
+                        const tt::DataFormat data_format = hw_data_format_to_host(tile_slice.header.data_format);
                         fmt::format_to(
                             std::back_inserter(buffer.buffer),
                             "Tried printing {}: Unsupported data format ({})\n",
@@ -604,7 +623,9 @@ std::string_view DevicePrintParserImpl<PointerSize>::format_message(
                         continue;
                 }
 
-                // No error codes, print the TileSlice
+                // The device copies a hardware code; hw_data_format_to_host maps the Quasar UInt8 and Fp8P collisions.
+                const uint8_t raw_format = tile_slice.header.data_format;
+                const tt::DataFormat data_format = hw_data_format_to_host(raw_format);
                 const uint8_t* data = tile_slice.data.data();
                 uint32_t i = 0;
                 bool count_exceeded = false;
@@ -619,7 +640,6 @@ std::string_view DevicePrintParserImpl<PointerSize>::format_message(
                             count_exceeded = true;
                             break;
                         }
-                        tt::DataFormat data_format = static_cast<tt::DataFormat>(tile_slice.header.data_format);
                         switch (data_format) {
                             case tt::DataFormat::Float16_b: {
                                 const uint16_t* float16_b_ptr = reinterpret_cast<const uint16_t*>(data);
@@ -668,7 +688,15 @@ std::string_view DevicePrintParserImpl<PointerSize>::format_message(
                                 fmt::format_to(std::back_inserter(buffer.buffer), format, (unsigned int)data_ptr[i]);
                                 break;
                             }
-                            default: break;
+                            default:
+                                fmt::format_to(
+                                    std::back_inserter(buffer.buffer),
+                                    "Unsupported data format ({})\n",
+                                    static_cast<unsigned>(raw_format));
+                                // The switch is inside the element loops. End the slice after one message.
+                                h = tile_slice.header.slice_range.h1;
+                                w = tile_slice.header.slice_range.w1;
+                                break;
                         }
                         if (w + tile_slice.header.slice_range.ws < tile_slice.header.slice_range.w1) {
                             buffer.buffer.append(" "sv);

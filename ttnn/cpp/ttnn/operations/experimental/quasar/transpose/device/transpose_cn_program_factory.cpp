@@ -6,19 +6,21 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim::qsr {
 
 namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
 
 // DFB / kernel / tensor names for the CN factory's ProgramSpec.
 const DFBSpecName CN_CB{"cn_cb"};
@@ -27,10 +29,12 @@ const KernelSpecName CN_WRITER{"cn_writer"};
 const TensorParamName INPUT{"input"};
 const TensorParamName OUTPUT{"output"};
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
 ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_program_artifacts(
     const TransposeParams& /*operation_attributes*/, const TransposeInputs& tensor_args, Tensor& output_tensor) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;  // resolve the file-local ids/helpers below
     const auto& input_tensor = tensor_args.input;
     const auto& input_mesh_tensor = input_tensor.mesh_tensor();
     const auto& output_mesh_tensor = output_tensor.mesh_tensor();
@@ -39,7 +43,7 @@ ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_progr
     bool row_major = input_tensor.layout() == Layout::ROW_MAJOR;
 
     TT_ASSERT(input_tensor.storage_type() == StorageType::DEVICE, "Operand to transpose_cn needs to be on device!");
-    TT_ASSERT(input_tensor.buffer() != nullptr, "Operand to transpose_cn needs to be allocated in a buffer on device!");
+    TT_ASSERT(input_tensor.is_allocated(), "Operand to transpose_cn needs to be allocated in a buffer on device!");
 
     tt::DataFormat cb_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
     uint32_t page_shape[2] = {TILE_WIDTH, TILE_HEIGHT};
@@ -50,8 +54,14 @@ ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_progr
     uint32_t page_size = page_shape[0] * page_shape[1];
     uint32_t stick_size = (row_major) ? page_shape[1] * input_tensor.element_size() : tt::tile_size(cb_data_format);
 
-    Buffer* src0_buffer = input_tensor.buffer();
-    IDevice* device = input_tensor.device();
+    const auto* src0_buffer = &input_tensor.mesh_buffer();
+    MeshDevice* device = input_tensor.device();
+
+    // An MX tile (1056 B for the 8-bit formats) is not a multiple of the 64 B DRAM alignment, so its aligned
+    // page is larger than the DFB entry. Move exactly one tile per NOC transaction so a read cannot overrun
+    // the next ring entry. Every other format keeps the aligned page size.
+    const bool mx_tiles = tt::tt_metal::is_mx(input_tensor.dtype());
+    auto move_size = [&](uint32_t aligned_page_size) { return mx_tiles ? stick_size : aligned_page_size; };
 
     uint32_t num_tensor_pages = input_tensor.physical_volume() / page_size;
 
@@ -64,7 +74,7 @@ ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_progr
     auto [num_cores, all_cores, core_group_1, core_group_2, num_pages_per_core_group_1, num_pages_per_core_group_2] =
         split_work_to_cores(compute_with_storage_grid_size, num_tensor_pages);
 
-    Buffer* dst_buffer = output_tensor.buffer();
+    const auto* dst_buffer = &output_tensor.mesh_buffer();
     TT_ASSERT(dst_buffer != nullptr, "Output buffer should be allocated on device!");
 
     uint32_t num_input_pages = 2;
@@ -90,12 +100,12 @@ ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_progr
     spec.tensor_parameters.push_back(TensorParameter{
         .unique_id = INPUT,
         .spec = input_tensor.tensor_spec(),
-        .advanced_options = {.dynamic_tensor_shape = true},
+        .relaxations = {.dynamic_tensor_shape = true},
     });
     spec.tensor_parameters.push_back(TensorParameter{
         .unique_id = OUTPUT,
         .spec = output_tensor.tensor_spec(),
-        .advanced_options = {.dynamic_tensor_shape = true},
+        .relaxations = {.dynamic_tensor_shape = true},
     });
 
     // Defines (CN_RM define preserved verbatim).
@@ -123,12 +133,12 @@ ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_progr
             },
         .compile_time_args =
             {
-                {"page_size", src0_buffer->aligned_page_size()},
+                {"page_size", move_size(src0_buffer->aligned_page_size())},
                 {"read_size", stick_size},
             },
         .runtime_arg_schema =
             {.runtime_arg_names = {"N", "C", "HtWt", "batch_step", "channel_step", "num_pages", "start_id", "hw", "n"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     // Writer KernelSpec.
@@ -148,11 +158,11 @@ ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_progr
             },
         .compile_time_args =
             {
-                {"page_size", dst_buffer->aligned_page_size()},
+                {"page_size", move_size(dst_buffer->aligned_page_size())},
                 {"write_size", stick_size},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     spec.kernels.push_back(std::move(reader));
@@ -182,8 +192,6 @@ ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_progr
 
     KernelRunArgs reader_run{.kernel = CN_READER};
     KernelRunArgs writer_run{.kernel = CN_WRITER};
-    reader_run.runtime_arg_values.reserve(num_cores_total);
-    writer_run.runtime_arg_values.reserve(num_cores_total);
 
     for (uint32_t i = 0, num_pages_read = 0; i < num_cores_total; i++) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
@@ -199,29 +207,29 @@ ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_progr
         uint32_t n = curr_c % N;
         uint32_t start_tile = num_pages_read + (curr_c * batch_step) - (curr_c / N * channel_step);
 
-        reader_run.runtime_arg_values.push_back(KernelRunArgs::NodeRuntimeArgs{
-            .node = core,
-            .args =
-                {
-                    {"N", N},
-                    {"C", C},
-                    {"HtWt", HtWt},
-                    {"batch_step", batch_step},
-                    {"channel_step", channel_step},
-                    {"num_pages", num_pages_per_core},
-                    {"start_id", start_tile},
-                    {"hw", hw},
-                    {"n", n},
-                },
-        });
-        writer_run.runtime_arg_values.push_back(KernelRunArgs::NodeRuntimeArgs{
-            .node = core,
-            .args =
-                {
-                    {"num_pages", num_pages_per_core},
-                    {"start_id", num_pages_read},
-                },
-        });
+        KernelRunArgs::RuntimeArgValues& reader_rtas = reader_run.runtime_arg_values;
+        KernelRunArgs::RuntimeArgValues& writer_rtas = writer_run.runtime_arg_values;
+        AddRuntimeArgsForNode(
+            reader_rtas,
+            core,
+            {
+                {"N", N},
+                {"C", C},
+                {"HtWt", HtWt},
+                {"batch_step", batch_step},
+                {"channel_step", channel_step},
+                {"num_pages", num_pages_per_core},
+                {"start_id", start_tile},
+                {"hw", hw},
+                {"n", n},
+            });
+        AddRuntimeArgsForNode(
+            writer_rtas,
+            core,
+            {
+                {"num_pages", num_pages_per_core},
+                {"start_id", num_pages_read},
+            });
 
         num_pages_read += num_pages_per_core;
     }

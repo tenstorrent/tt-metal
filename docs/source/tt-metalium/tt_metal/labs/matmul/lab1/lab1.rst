@@ -600,8 +600,8 @@ The compute kernel uses circular buffers ``c_0`` and ``c_1`` for the two input t
 There are 32 circular buffers in total (0-31), and the exact indices used are up to programmer's discretion, provided they are used consistently
 (i.e. reader and writer kernels must use the corresponding indices as the compute kernel).
 
-The kernel initializes the Tensix Engine for elementwise binary operations, first calling ``binary_op_init_common``
-to set up the general binary operation hardware infrastructure, followed by ``add_tiles_init`` to configure the FPU
+The kernel initializes the Tensix Engine for elementwise binary operations, first calling ``compute_kernel_hw_startup``
+to set up the general hardware infrastructure, followed by ``add_init`` to configure the FPU
 specifically for addition.
 This initialization only needs to be done once before the main loop, since all tiles use the same operation.
 
@@ -678,7 +678,7 @@ However, some host-side objects contain information about data and code on the d
   but actual tensor data is stored in device DRAM.
 
 * ``TensorAccessorArgs`` objects exist on both host and device, but they are different underlying types,
-  defined in different headers (``tt_metal/api/tt-metalium/tensor_accessor_args.hpp`` for host-side
+  defined in different headers (``tt_metal/api/tt-metalium/workload/legacy/tensor_accessor_args.hpp`` for host-side
   and ``tt_metal/hw/inc/api/tensor/tensor_accessor_args.h`` for device-side).
 
 * Integers ``src0_addr``, ``src1_addr``, and ``dst_addr`` in the ``eltwise_add_tensix()`` function
@@ -788,7 +788,7 @@ A simplified example of printing a full tile from an output CB in a writer kerne
 
    #include "api/dataflow/dataflow_api.h"
    #include "api/debug/dprint.h"
-   #include "tt-metalium/constants.hpp"
+   #include "tt-metalium/data_formats/tile_constants.hpp"
 
    void kernel_main() {
        // Assume this circular buffer holds output tiles from a compute kernel.
@@ -1145,7 +1145,7 @@ Then, adjust the code to perform matrix multiplication, by making the following 
    * Tiles will be square with dimensions ``TILE_HEIGHTxTILE_WIDTH`` (i.e. ``TILE_HEIGHT == TILE_WIDTH``).
 
    * All matrices will have dimensions that are divisible by the tile size.
-     Note that constants ``TILE_HEIGHT`` and ``TILE_WIDTH`` are defined in the ``tt_metal/api/tt-metalium/constants.hpp`` header in the ``tt::constants`` namespace,
+     Note that constants ``TILE_HEIGHT`` and ``TILE_WIDTH`` are defined in the ``tt_metal/api/tt-metalium/data_formats/tile_constants.hpp`` header in the ``tt::constants`` namespace,
      and height is equal to width for all existing Tenstorrent devices.
      You should add assertions (using ``TT_FATAL``) that check these assumptions.
 
@@ -1161,9 +1161,12 @@ Then, adjust the code to perform matrix multiplication, by making the following 
    so your code only needs to generate indices in the right order.
 
 #. Update the compute kernel to perform matrix multiplication rather than elementwise addition.
-   To initialize the Tensix Engine for matrix multiplication, you will need to use the ``mm_init`` function provided in ``tt_metal/hw/inc/api/compute/matmul.h``.
-   Do not use any other initialization functions for matrix multiplication (specifically do **not** use ``binary_op_init_common``, because that function is only
-   applicable to elementwise operations, not to matrix multiplication).
+   To initialize the Tensix Engine for matrix multiplication, you will need to call ``compute_kernel_hw_startup<SrcOrder::Reverse>`` once (declared in ``tt_metal/hw/inc/api/compute/compute_kernel_hw_startup.h``)
+   followed by ``matmul_init`` (in ``tt_metal/hw/inc/api/compute/matmul.h``). The ``SrcOrder::Reverse`` template argument to
+   ``compute_kernel_hw_startup`` ensures that CBs are mapped to internal hardware registers in the manner required for matrix multiplication.
+   Do not use any other initialization functions for matrix multiplication (in particular, do **not** use the default
+   ``compute_kernel_hw_startup(icb0, icb1, ocb)`` without ``SrcOrder::Reverse``, because its operand-to-register mapping
+   is for elementwise operations, not matrix multiplication).
    To multiply two tiles, you will need to use the ``matmul_tiles`` function provided in ``tt_metal/hw/inc/api/compute/matmul.h``.
    This function accumulates the result into the destination register; i.e. it adds to the existing values in the register rather than overwriting existing content.
    By judiciously choosing when to call ``tile_regs_acquire``, which initializes all tiles in the destination register array to zero, and when to call

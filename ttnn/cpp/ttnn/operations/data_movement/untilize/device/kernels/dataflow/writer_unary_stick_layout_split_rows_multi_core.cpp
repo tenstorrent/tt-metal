@@ -5,43 +5,45 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
-#include "ttnn/operations/ccl/kernel_common/sharding_addrgen.hpp"
+#include "api/kernel_thread_globals.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
     // run-time args
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t num_input_blocks_to_process = get_arg_val<uint32_t>(1);
-    const uint32_t height_wise_input_block_start_index = get_arg_val<uint32_t>(2);
-    const uint32_t num_unpadded_cols_per_input_block = get_arg_val<uint32_t>(3);
-    const uint32_t width_wise_output_block_start_index = get_arg_val<uint32_t>(4);
-    const uint32_t num_cols_already_processed_in_first_output_block = get_arg_val<uint32_t>(5);
+    const auto num_input_blocks_to_process = get_arg(args::num_input_blocks_to_process);
+    const auto height_wise_input_block_start_index = get_arg(args::height_wise_input_block_start_index);
+    const auto num_unpadded_cols_per_input_block = get_arg(args::num_unpadded_cols_per_input_block);
+    const auto width_wise_output_block_start_index = get_arg(args::width_wise_output_block_start_index);
+    const auto num_cols_already_processed_in_first_output_block =
+        get_arg(args::num_cols_already_processed_in_first_output_block);
 
     // compile-time args
-    constexpr uint32_t cb_id_out0 = get_compile_time_arg_val(0);
-    constexpr uint32_t tile_height = get_compile_time_arg_val(2);
-    constexpr uint32_t num_tiles_per_input_block = get_compile_time_arg_val(3);
-    constexpr uint32_t num_output_blocks_across_width = get_compile_time_arg_val(4);
-    constexpr uint32_t output_element_size = get_compile_time_arg_val(5);
-    constexpr uint32_t num_cols_per_input_block = get_compile_time_arg_val(6);
-    constexpr uint32_t num_cols_per_output_block = get_compile_time_arg_val(7);
+    constexpr auto tile_height = get_arg(args::tile_height);
+    constexpr auto num_tiles_per_input_block = get_arg(args::num_tiles_per_input_block);
+    constexpr auto num_output_blocks_across_width = get_arg(args::num_output_blocks_across_width);
+    constexpr auto output_element_size = get_arg(args::output_element_size);
+    constexpr auto num_cols_per_input_block = get_arg(args::num_cols_per_input_block);
+    constexpr auto num_cols_per_output_block = get_arg(args::num_cols_per_output_block);
 
-    constexpr auto dst_args = TensorAccessorArgs<8>();
-    const auto s = TensorAccessor(dst_args, dst_addr);
+    const auto s = TensorAccessor(tensor::dst);
 
     Noc noc;
-    CircularBuffer cb_out(cb_id_out0);
+    DataflowBuffer dfb_out(dfb::out);
 
     auto write_tiles_in_current_block = [&](uint32_t block_height_index) {
-        cb_out.wait_front(num_tiles_per_input_block);
+        dfb_out.wait_front(num_tiles_per_input_block);
 
         // Base address of the row of elements we are going to be writing.
-        uint32_t base_l1_read_addr = cb_out.get_read_ptr();
+        uint32_t base_l1_read_addr = dfb_out.get_read_ptr();
 
-        // Process each row of elements in the input block
-        for (uint32_t j = 0; j < tile_height; ++j) {
+        // Process each row of elements in the input block that this thread owns. A kernel with several threads
+        // has every thread wait for and pop every block (ALL consumer pattern), and thread t writes the rows j
+        // with j % num_threads == t. On WH/BH both calls are the constants 0 and 1, and they are called here and
+        // not held in locals because only this form compiles to the binary the plain row loop gave.
+        for (uint32_t j = get_my_thread_id(); j < tile_height; j += get_num_threads()) {
             uint32_t current_l1_read_addr = base_l1_read_addr + j * num_cols_per_input_block * output_element_size;
 
             // Output page_id that we are going to be writing to
@@ -81,7 +83,7 @@ void kernel_main() {
         }
 
         noc.async_write_barrier();
-        cb_out.pop_front(num_tiles_per_input_block);
+        dfb_out.pop_front(num_tiles_per_input_block);
     };
 
     // Each input block processed separately

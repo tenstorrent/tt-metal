@@ -7,17 +7,19 @@
 #include <array>
 #include <bitset>
 #include <map>
+#include <unordered_set>
 #include <utility>
 #include <limits>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <ttnn/global_semaphore.hpp>
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 
@@ -25,11 +27,13 @@ namespace ttnn::operations::experimental::deepseek_prefill::combine {
 
 namespace detail {
 
-uint32_t get_num_pages(const ttnn::Tensor& tensor) { return (uint32_t)tensor.buffer()->num_pages(); }
+uint32_t get_num_pages(const ttnn::Tensor& tensor) { return (uint32_t)tensor.mesh_buffer().num_pages(); }
 
-uint32_t get_page_size(const ttnn::Tensor& tensor) { return (uint32_t)tensor.buffer()->page_size(); }
+uint32_t get_page_size(const ttnn::Tensor& tensor) { return (uint32_t)tensor.mesh_buffer().page_size(); }
 
-uint32_t get_aligned_page_size(const ttnn::Tensor& tensor) { return (uint32_t)tensor.buffer()->aligned_page_size(); }
+uint32_t get_aligned_page_size(const ttnn::Tensor& tensor) {
+    return (uint32_t)tensor.mesh_buffer().aligned_page_size();
+}
 
 uint32_t get_num_rows(const ttnn::Tensor& tensor) {
     auto logical_volume = tensor.logical_shape().volume();
@@ -83,6 +87,41 @@ void create_tensor_cb(
 
 namespace {
 
+// Pick a routing-plane link index that is VALID for each combine-axis neighbor's own forwarding
+// direction. get_forwarding_link_indices resolves the forwarding direction first and returns links in
+// that direction, so on a ring the wrap-direction neighbor may not share the line direction's valid
+// link index. Broadcasting a single {core_link} to every connection would land the wrap connection on
+// an EDM plane that never services it -> the worker hangs in open_finish. Indexing core_link into each
+// neighbor's own valid-link set keeps the choice valid for that direction while still spreading sender
+// cores across links where more than one plane exists. (Kept file-local because the natural shared
+// home, ccl/common, is outside this op's code ownership.)
+std::vector<uint32_t> compute_per_neighbor_forwarding_links(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const tt::tt_fabric::FabricNodeId& src_fabric_node_id,
+    const std::vector<tt::tt_fabric::FabricNodeId>& dst_nodes,
+    uint32_t core_link,
+    const char* axis_label) {
+    std::vector<uint32_t> per_conn_links;
+    per_conn_links.reserve(dst_nodes.size());
+    for (const auto& dst_node : dst_nodes) {
+        const auto links = tt::tt_fabric::get_forwarding_link_indices(mesh_device, src_fabric_node_id, dst_node);
+        TT_FATAL(
+            !links.empty(), "No forwarding links from {} to {} neighbor {}", src_fabric_node_id, axis_label, dst_node);
+        log_debug(
+            tt::LogOp,
+            "FABRIC_2D {} link select: src={} dst={} dir={} core_link={} valid_links={} -> {}",
+            axis_label,
+            src_fabric_node_id,
+            dst_node,
+            tt::tt_fabric::get_eth_forwarding_direction(mesh_device, src_fabric_node_id, dst_node).value(),
+            core_link,
+            links.size(),
+            links[core_link % links.size()]);
+        per_conn_links.push_back(links[core_link % links.size()]);
+    }
+    return per_conn_links;
+}
+
 // Per-coord ProgramDescriptor builder.  The cross-device GlobalSemaphores are
 // allocated once at workload scope in create_workload_descriptor() and passed
 // down by const-reference so every per-coord program references the same
@@ -117,6 +156,18 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
 
     auto num_links = operation_attributes.num_links;
     auto topology = operation_attributes.topology;
+    const bool local_only = num_links == 0;
+    TT_FATAL(
+        !local_only || ((mesh_device->shape().mesh_size() == 1 ||
+                         (operation_attributes.axis.has_value() && *operation_attributes.axis <= 1 &&
+                          mesh_device->shape()[*operation_attributes.axis] == 1)) &&
+                        operation_attributes.dispatch_group_size == 1 && topology == tt::tt_fabric::Topology::Linear),
+        "Zero-link prefill combine requires a singleton communication domain, dispatch_group_size=1, and Linear "
+        "topology");
+    TT_FATAL(
+        !local_only || (operation_attributes.experts_per_chip > 0 &&
+                        expert_token_counts.logical_shape()[-1] == operation_attributes.experts_per_chip),
+        "Local prefill combine requires all routed experts on its only chip");
 
     log_debug(
         tt::LogOp,
@@ -132,16 +183,21 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         topology,
         num_links);
 
-    auto fabric_max_packet_size = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
-    auto l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+    auto fabric_max_packet_size = local_only ? 0 : tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
+    auto l1_alignment = tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment();
 
     const auto [neighbors, directions] =
-        ccl::common::get_neighbors(mesh_view, mesh_coordinate, topology, operation_attributes.axis);
+        local_only ? std::pair<std::vector<ttnn::MeshCoordinate>, std::array<bool, 4>>{}
+                   : ccl::common::get_neighbors(mesh_view, mesh_coordinate, topology, operation_attributes.axis);
 
-    // FABRIC_2D uses the portable RoutingPlaneConnectionManager (per-destination connection +
-    // multicast handshake) for multi-hop combine-axis forwarding; FABRIC_1D keeps the legacy
+    // FABRIC_2D uses the portable RoutingPlaneConnectionManager (one connection per required physical
+    // first-hop direction) for multi-hop combine-axis forwarding; FABRIC_1D keeps the legacy
     // per-direction array connection. Must match the writer kernel's #ifdef FABRIC_2D gating.
-    const bool is_2d_fabric = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig());
+    const bool is_2d_fabric = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device));
+    TT_FATAL(
+        !is_2d_fabric || (operation_attributes.axis.has_value() && operation_attributes.axis.value() < 2),
+        "FABRIC_2D combine requires cluster_axis 0 or 1; got {}",
+        operation_attributes.axis.value_or(2));
 
     auto dispatched_shape = dispatched_buffer.logical_shape();
     auto hidden_size = dispatched_shape[-1];
@@ -155,7 +211,8 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     constexpr uint32_t SLOTS_PER_UNTILIZER = 16;
     // Maximum worker cores: one per fabric link.
     constexpr uint32_t MAX_WORKER_CORES = 4;
-    uint32_t effective_num_links = std::min(num_links, MAX_WORKER_CORES);
+    // Local NoC work still needs a sender group for mailboxes, drains, and sentinels.
+    uint32_t effective_num_links = local_only ? 1 : std::min(num_links, MAX_WORKER_CORES);
     TT_FATAL(
         subdevice_cores.size() >= effective_num_links,
         "Not enough cores {} for {} links",
@@ -276,7 +333,9 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     constexpr uint32_t MAX_UNTILIZERS_PER_SENDER = 4;
     {
         std::vector<CoreCoord> trimmed_all_untilizer_cores;
+        trimmed_all_untilizer_cores.reserve(num_cores * MAX_UNTILIZERS_PER_SENDER);
         std::vector<uint32_t> trimmed_untilizer_sender_map;
+        trimmed_untilizer_sender_map.reserve(num_cores * MAX_UNTILIZERS_PER_SENDER);
         for (uint32_t s = 0; s < num_cores; s++) {
             if (sender_untilizer_groups[s].size() > MAX_UNTILIZERS_PER_SENDER) {
                 sender_untilizer_groups[s].resize(MAX_UNTILIZERS_PER_SENDER);
@@ -573,11 +632,11 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     compile_time_args.push_back((uint32_t)max_dispatch_buffer_token_size);
 
     // Append TensorAccessorArgs for all 5 tensors (starting at index 39)
-    tt::tt_metal::TensorAccessorArgs(dispatched_buffer.buffer()).append_to(compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(dispatched_metadata.buffer()).append_to(compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(expert_token_counts.buffer()).append_to(compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(expert_region_offsets.buffer()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(dispatched_buffer.mesh_tensor()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(dispatched_metadata.mesh_tensor()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(expert_token_counts.mesh_tensor()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(expert_region_offsets.mesh_tensor()).append_to(compile_time_args);
 
     // Both reader and writer get fabric defines so the reader can compute routes
     std::map<std::string, std::string> fabric_defines;
@@ -763,12 +822,17 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         }
     }
 
-    // counter_offset mirrors the constexpr calculation in reader_combine.cpp
+    // A local TP column owns all experts: its count page has no column displacement.
+    // Preserve the existing networked partition calculation.
     uint32_t mesh_row_coord = linearized_mesh_coord / mesh_cols;
     uint32_t mesh_col_coord = linearized_mesh_coord % mesh_cols;
-    uint32_t experts_per_dispatch_group = operation_attributes.experts_per_chip * mesh_rows;
+    const bool sp_on_axis_1 = operation_attributes.axis.value_or(0) == 1;
+    uint32_t sp_coord = sp_on_axis_1 ? mesh_col_coord : mesh_row_coord;
+    uint32_t group_coord = sp_on_axis_1 ? mesh_row_coord : mesh_col_coord;
+    uint32_t experts_per_dispatch_group =
+        operation_attributes.experts_per_chip * (sp_on_axis_1 ? mesh_cols : mesh_rows);
     uint32_t counter_offset =
-        mesh_col_coord * experts_per_dispatch_group + mesh_row_coord * operation_attributes.experts_per_chip;
+        local_only ? 0 : group_coord * experts_per_dispatch_group + sp_coord * operation_attributes.experts_per_chip;
 
     // reader_untilize runs on untilizer cores for BOTH layouts: TILE reads tiles into c_0 (for the
     // compute kernel), ROW_MAJOR reads rows straight into c_2 (no compute).  The compute kernel
@@ -828,8 +892,8 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 // wait the entire CB, not just the counter slice.
                 per_core_args.push_back(detail::get_num_pages(expert_token_counts) + 1);  // cb_counter_total_pages
                 // 18+: TensorAccessorArgs for dispatched_buffer + dispatched_metadata
-                tt::tt_metal::TensorAccessorArgs(dispatched_buffer.buffer()).append_to(per_core_args);
-                tt::tt_metal::TensorAccessorArgs(dispatched_metadata.buffer()).append_to(per_core_args);
+                tt::tt_metal::TensorAccessorArgs(dispatched_buffer.mesh_tensor()).append_to(per_core_args);
+                tt::tt_metal::TensorAccessorArgs(dispatched_metadata.mesh_tensor()).append_to(per_core_args);
 
                 CoreRangeSet single_untilizer_core({CoreRange(untilizer_row_cores[global_untilizer_idx])});
                 tt::tt_metal::KernelDescriptor reader_untilize_kd;
@@ -908,7 +972,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             init_zeros ? num_cores : 0u,
             init_zeros ? static_cast<uint32_t>(tt::CBIndex::c_6) : 0u,
         };
-        tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_untilize_compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_untilize_compile_time_args);
 
         // Compile-time args for the untilized-data send loop, which now runs for BOTH layouts
         // (writer_untilize forwards cb_untilize_id rows to the sender regardless of layout).
@@ -1056,6 +1120,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
 
     // Pre-compute NOC coordinates for all sender cores (for inter-core barrier signaling)
     std::vector<std::pair<uint32_t, uint32_t>> sender_noc_coords;
+    sender_noc_coords.reserve(sender_cores.size());
     for (const auto& sc : sender_cores) {
         auto noc_coord = mesh_device->virtual_core_from_logical_core(sc, tt::CoreType::WORKER);
         sender_noc_coords.emplace_back(noc_coord.x, noc_coord.y);
@@ -1109,7 +1174,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             // Push output_tensor's buffer first as Buffer* so the framework records
             // a BufferBinding for the cache-hit fast path.
             tt::tt_metal::KernelDescriptor::RTArgList writer_untilize_runtime_args;
-            writer_untilize_runtime_args.push_back(output_tensor.buffer());
+            writer_untilize_runtime_args.push_back(output_tensor.mesh_tensor());
 
             if (init_zeros) {
                 uint32_t row_idx = num_cores + untilizer_idx;
@@ -1169,11 +1234,11 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         // Reader RT args.  Tensor buffer addresses are pushed as Buffer* so the
         // framework records BufferBindings for the O(1) cache-hit fast path.
         tt::tt_metal::KernelDescriptor::RTArgList reader_runtime_args;
-        reader_runtime_args.push_back(dispatched_buffer.buffer());
-        reader_runtime_args.push_back(dispatched_metadata.buffer());
-        reader_runtime_args.push_back(expert_token_counts.buffer());
-        reader_runtime_args.push_back(expert_region_offsets.buffer());
-        reader_runtime_args.push_back(output_tensor.buffer());
+        reader_runtime_args.push_back(dispatched_buffer.mesh_tensor());
+        reader_runtime_args.push_back(dispatched_metadata.mesh_tensor());
+        reader_runtime_args.push_back(expert_token_counts.mesh_tensor());
+        reader_runtime_args.push_back(expert_region_offsets.mesh_tensor());
+        reader_runtime_args.push_back(output_tensor.mesh_tensor());
         reader_runtime_args.push_back(output_init_complete_semaphore_id);
         reader_runtime_args.push_back(output_init_barrier_semaphore_id);
         reader_runtime_args.push_back(num_cores);
@@ -1211,11 +1276,11 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         // std::vector — then promote to the RTArgList builder (replacing the
         // buffer-address slots with Buffer* entries) before emplace.
         std::vector<uint32_t> writer_runtime_args_raw = {
-            dispatched_buffer.buffer()->address(),
-            dispatched_metadata.buffer()->address(),
-            expert_token_counts.buffer()->address(),
-            expert_region_offsets.buffer()->address(),
-            output_tensor.buffer()->address(),
+            dispatched_buffer.mesh_buffer().address(),
+            dispatched_metadata.mesh_buffer().address(),
+            expert_token_counts.mesh_buffer().address(),
+            expert_region_offsets.mesh_buffer().address(),
+            output_tensor.mesh_buffer().address(),
             output_init_complete_semaphore_id,
             (uint32_t)init_semaphore.address(),
             (uint32_t)exit_semaphore.address(),
@@ -1232,28 +1297,57 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         }
 
         if (num_links > 0) {
-            // Combine-axis neighbors (each a distinct fabric direction) as fabric nodes.
+            // Fabric nodes used to open sender connections. Fabric2D hybrid routing to all peers in
+            // the logical combine group can require more physical first-hop directions than the two
+            // logical axis neighbors when the group turns through the physical mesh. Open one
+            // connection per physical direction used by any combine-group peer.
             std::vector<tt::tt_fabric::FabricNodeId> dst_nodes;
-            for (const auto& neighbor_coordinate : neighbors) {
-                if (neighbor_coordinate[0] == mesh_coordinate[0] && neighbor_coordinate[1] == mesh_coordinate[1]) {
-                    continue;
+            if (is_2d_fabric) {
+                std::unordered_set<tt::tt_fabric::eth_chan_directions> used_directions;
+                for (const auto& peer_coordinate : ttnn::MeshCoordinateRange(mesh_view.shape())) {
+                    if (peer_coordinate == mesh_coordinate) {
+                        continue;
+                    }
+                    const bool same_combine_group = operation_attributes.axis.value() == 0
+                                                        ? peer_coordinate[1] == mesh_coordinate[1]
+                                                        : peer_coordinate[0] == mesh_coordinate[0];
+                    if (!same_combine_group) {
+                        continue;
+                    }
+                    const auto peer_node = mesh_device->get_fabric_node_id(peer_coordinate);
+                    const auto direction =
+                        tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_fabric_node_id, peer_node);
+                    TT_FATAL(
+                        direction.has_value(),
+                        "No Fabric2D forwarding direction from combine source {} to peer {}",
+                        src_fabric_node_id,
+                        peer_node);
+                    if (used_directions.insert(direction.value()).second) {
+                        dst_nodes.push_back(peer_node);
+                    }
                 }
-                dst_nodes.push_back(mesh_device->get_fabric_node_id(neighbor_coordinate));
+            } else {
+                dst_nodes.reserve(neighbors.size());
+                for (const auto& neighbor_coordinate : neighbors) {
+                    if (neighbor_coordinate == mesh_coordinate) {
+                        continue;
+                    }
+                    dst_nodes.push_back(mesh_device->get_fabric_node_id(neighbor_coordinate));
+                }
             }
             const uint32_t core_link = core_idx % num_links;
             if (is_2d_fabric) {
-                // Portable RoutingPlaneConnectionManager path: one connection per combine-axis neighbor
-                // so traffic forwards across MULTIPLE hops (the legacy fixed-link array connection only
-                // forwards a single hop, deadlocking multi-hop FABRIC_2D — e.g. the 4-device column of a
-                // 4x2 mesh). The writer reads num_connections first, then builds the manager from the
-                // appended args. {core_link} (= core_idx % num_links) is one link index applied to all of
-                // this sender core's connections, spreading sender cores across links (matches the
-                // FABRIC_1D path & broadcast).
+                // Portable RoutingPlaneConnectionManager path: one connection per physical first-hop
+                // direction used by the combine group, so traffic forwards across MULTIPLE hops. The
+                // writer reads num_connections first, then builds the manager from the appended args.
+                const std::vector<uint32_t> per_conn_links = compute_per_neighbor_forwarding_links(
+                    *mesh_device, src_fabric_node_id, dst_nodes, core_link, "combine-axis");
                 writer_runtime_args_raw.push_back(static_cast<uint32_t>(dst_nodes.size()));
                 tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
+                    *mesh_device,
                     src_fabric_node_id,
                     dst_nodes,
-                    {core_link},
+                    per_conn_links,
                     desc,
                     writer_kernel_id,
                     sender_core,
@@ -1268,7 +1362,13 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 // Legacy per-direction array connection (FABRIC_1D linear/ring — never deadlocked).
                 for (const auto& dst_node : dst_nodes) {
                     tt::tt_fabric::append_fabric_connection_rt_args<tt::tt_metal::ProgramDescriptor>(
-                        src_fabric_node_id, dst_node, core_link, desc, sender_core, writer_runtime_args_raw);
+                        *mesh_device,
+                        src_fabric_node_id,
+                        dst_node,
+                        core_link,
+                        desc,
+                        sender_core,
+                        writer_runtime_args_raw);
                 }
             }
         }
@@ -1280,11 +1380,11 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         // uint32_t.
         tt::tt_metal::KernelDescriptor::RTArgList writer_runtime_args;
         writer_runtime_args.reserve(writer_runtime_args_raw.size());
-        writer_runtime_args.push_back(dispatched_buffer.buffer());
-        writer_runtime_args.push_back(dispatched_metadata.buffer());
-        writer_runtime_args.push_back(expert_token_counts.buffer());
-        writer_runtime_args.push_back(expert_region_offsets.buffer());
-        writer_runtime_args.push_back(output_tensor.buffer());
+        writer_runtime_args.push_back(dispatched_buffer.mesh_tensor());
+        writer_runtime_args.push_back(dispatched_metadata.mesh_tensor());
+        writer_runtime_args.push_back(expert_token_counts.mesh_tensor());
+        writer_runtime_args.push_back(expert_region_offsets.mesh_tensor());
+        writer_runtime_args.push_back(output_tensor.mesh_tensor());
         for (size_t i = 5; i < writer_runtime_args_raw.size(); ++i) {
             writer_runtime_args.push_back(writer_runtime_args_raw[i]);
         }
@@ -1324,10 +1424,10 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             // cache-hit fast path.
             tt::tt_metal::KernelDescriptor::RTArgList untilizer_rt_args;
             untilizer_rt_args.push_back(counter_ready_semaphore_id);
-            untilizer_rt_args.push_back(dispatched_buffer.buffer());
+            untilizer_rt_args.push_back(dispatched_buffer.mesh_tensor());
             untilizer_rt_args.push_back(expert_start);
             untilizer_rt_args.push_back(expert_end);
-            untilizer_rt_args.push_back(dispatched_metadata.buffer());
+            untilizer_rt_args.push_back(dispatched_metadata.mesh_tensor());
             untilizer_rt_args.push_back(untilizer_global_pos[j]);  // global batch start
             untilizer_rt_args.push_back(num_untilizer_cores);      // global batch stride (G)
             desc.kernels[reader_untilize_kernel_ids[j]].emplace_runtime_args(
@@ -1375,7 +1475,7 @@ tt::tt_metal::WorkloadDescriptor CombineProgramFactory::create_workload_descript
         mesh_device, operation_attributes.worker_core_range_set, 0, sem_buffer_type);
     // Cross-device barrier: ensure every device's GlobalSemaphores have been allocated
     // before any kernel reads them.  Mirrors the previous prepare_resources hook.
-    tt::tt_metal::distributed::Synchronize(mesh_device, std::nullopt, {});
+    tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, {});
 
     tt::tt_metal::WorkloadDescriptor workload_descriptor;
     workload_descriptor.semaphores.push_back(init_barrier_semaphore);

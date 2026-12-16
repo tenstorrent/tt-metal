@@ -10,9 +10,8 @@
 #include "ckernel_addrmod.h"
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
-#include "ckernel_sfpu_exp.h"
-#include "ckernel_sfpu_recip.h"
-#include "lltt.h"
+#include "llk_sfpu/ckernel_sfpu_exp.h"
+#include "llk_sfpu/ckernel_sfpu_recip.h"
 #include "sfpi.h"
 #include "sfpu/ckernel_sfpu_load_config.h"
 
@@ -26,6 +25,16 @@ constexpr std::uint32_t scores_offset   = 0;
 constexpr std::uint32_t indices_offset  = scores_offset + dst_tile_offset;
 constexpr std::uint32_t bias_offset     = indices_offset + dst_tile_offset;
 constexpr std::uint32_t interm_offset   = bias_offset + dst_tile_offset;
+
+// Counterpart of _init_sfpu_config_reg(): set LaneConfig.ENABLE_DEST_INDEX so an SFPSWAP on LREG0-3 also swaps
+// the companion lanes in LREG4-7 (the idx|score concat follows the bias keys). _init_sfpu_config_reg() (the
+// LLK-level SFPU init) clears it again; op-level inits do not, hence the explicit clears in the tails.
+// SFPCONFIG with instr_mod1 = 1 writes imm16_math itself (not an LREG) to config_dest; 0xF is LaneConfig and
+// bit 2 of it is ENABLE_DEST_INDEX.
+inline void _gmg_enable_index_tracking()
+{
+    TTI_SFPCONFIG(0x4 /*imm16_math*/, 0xF /*config_dest*/, 1 /*instr_mod1*/);
+}
 
 template <bool is_fp32_dest_acc_en, std::uint32_t offset = 0>
 inline void bitonic_topk_load16_concat_indices_single_face()
@@ -159,7 +168,7 @@ template <bool dir, bool end_transpose>
 inline void bitonic_top8_ph3_st4_to_1()
 {
     // TODO: Use replay buffer for these instructions
-    if constexpr (dir == (bool)SortDir::ArgMax)
+    if constexpr (dir == static_cast<bool>(SortDir::ArgMax))
     {
         // Step 4
         TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpswap::ALL_ROWS_MAX);
@@ -212,14 +221,14 @@ inline void bitonic_top8_ph0_to_ph3()
 {
     // Phase 0
     {
-        constexpr bool start_transpose   = true;
-        constexpr bool end_transpose     = false;
+        constexpr bool start_transpose = true;
+        constexpr bool end_transpose   = false;
         bitonic_topk_ph0_st1_to_1_single_face<start_transpose, end_transpose>();
     }
     // Phase 1
     {
-        constexpr bool start_transpose   = false;
-        constexpr bool end_transpose     = true;
+        constexpr bool start_transpose = false;
+        constexpr bool end_transpose   = true;
         // Odd Columns
         bitonic_topk_ph1_st2_to_1_single_face<start_transpose, end_transpose>();
     }
@@ -247,14 +256,10 @@ inline void reverse_sort_order()
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void _generalized_moe_gate_sum_top2()
 {
-    constexpr bool idir                   = false; // Sort descending order
-    constexpr int load_store_replay_count = 8;
-    constexpr int load_replay_offset      = 0;
-    constexpr int store_replay_offset     = load_replay_offset + load_store_replay_count;
-    constexpr int phase_replay_offset     = store_replay_offset + load_store_replay_count;
+    constexpr bool idir = false; // Sort descending order
 
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-    TTI_SFPCONFIG(0x4, 0xF, 1);
+    _gmg_enable_index_tracking();
 
     // Phase 0-3 Even Columns
     bitonic_topk_load16_concat_indices_single_face<is_fp32_dest_acc_en, 0>();
@@ -289,6 +294,7 @@ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void _generalized_moe_gate_sort_top4_groups()
 {
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    _gmg_enable_index_tracking();
     // Sort top4
     // Load the top2 sums and concat indices
     TTI_SFPLOAD(p_sfpu::LREG0, 0, ADDR_MOD_3, interm_offset + 0);
@@ -328,6 +334,7 @@ inline void _gmg_merge4_runs_raw()
     // Even Columns sorted Top8 in LREG0 and LREG1. `base` selects which 4-run block to read
     // (0 = groups in cols +0/+2/+4/+6; 8 = the next block at +8/+10/+12/+14, if step1 filled it).
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    _gmg_enable_index_tracking();
 
     // Reverse order of sort for top8 values in odd columns
     TTI_SFPLOAD(p_sfpu::LREG2, 0, ADDR_MOD_3, bias_offset + base + 6);
@@ -353,12 +360,12 @@ inline void _gmg_merge4_runs_raw()
     TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG3, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     // There is a hardware bug that affects operations on LREG4-7 while this is enabled
-    TTI_SFPCONFIG(0, 0xF, 1);
+    _init_sfpu_config_reg();
     TTI_SFPSHFT2(0, p_sfpu::LREG4, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG6, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
 
     // Re-enable index tracking
-    TTI_SFPCONFIG(0x4, 0xF, 1);
+    _gmg_enable_index_tracking();
     reverse_sort_order();
     bitonic_topk_load8_even_cols_concatted_indices_single_face<is_fp32_dest_acc_en>();
 
@@ -371,8 +378,8 @@ inline void _gmg_merge4_runs_raw()
     TTI_SFPSTORE(p_sfpu::LREG5, InstrModLoadStore::HI16_ONLY, ADDR_MOD_3, scores_offset + 4);
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
-inline void _generalized_moe_gate_top8(std::uint32_t eps, std::uint32_t scale)
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool do_extra_scale = false>
+inline void _generalized_moe_gate_top8(std::uint32_t eps, std::uint32_t scale, std::uint32_t extra_scale = 0x3f800000)
 {
     // Merge the 4 runs into the raw top-8 (idx -> indices+0/+4, score -> scores+0/+4).
     _gmg_merge4_runs_raw<is_fp32_dest_acc_en, 0>();
@@ -397,13 +404,18 @@ inline void _generalized_moe_gate_top8(std::uint32_t eps, std::uint32_t scale)
     TTI_SFPSTORE(p_sfpu::LREG0, 0, ADDR_MOD_3, interm_offset + 0);
     // Technically we only need to reprogram a single constant here, instead of all 3 used by reciprocal init
     sfpu_reciprocal_init<APPROXIMATION_MODE>();
-    TTI_SFPCONFIG(0, 0xF, 1);
+    _init_sfpu_config_reg();
     TTI_SFPLOAD(p_sfpu::LREG0, 0, ADDR_MOD_3, interm_offset + 0);
-    sfpi::vFloat l0                 = sfpi::l_reg[sfpi::LRegs::LReg0];
-    sfpi::vFloat eps_value          = Converter::as_float(eps);
-    l0                              = l0 + eps_value;
-    l0                              = sfpu_reciprocal<APPROXIMATION_MODE>(l0);
-    sfpi::vFloat scale_value        = Converter::as_float(scale);
+    sfpi::vFloat l0          = sfpi::l_reg[sfpi::LRegs::LReg0];
+    sfpi::vFloat eps_value   = Converter::as_float(eps);
+    l0                       = l0 + eps_value;
+    l0                       = sfpu_reciprocal<APPROXIMATION_MODE>(l0);
+    sfpi::vFloat scale_value = Converter::as_float(scale);
+    if constexpr (do_extra_scale)
+    {
+        // Fold the deferred normalization scale in before applying it to the winners.
+        scale_value = scale_value * Converter::as_float(extra_scale);
+    }
     l0                              = l0 * scale_value;
     sfpi::l_reg[sfpi::LRegs::LReg0] = l0;
     TTI_SFPNOP;
@@ -433,13 +445,16 @@ inline void _generalized_moe_gate_top8(std::uint32_t eps, std::uint32_t scale)
  * @note Resets the Dst RWC counter at entry (TTI_SETRWC SET_D): a preceding FPU MOP (e.g. copy4rows) leaves
  *       it advanced by +64/tile, which would bias the SFPLOAD offsets — so run this after any such MOP.
  *       Reads bias(mode 0)/indices(LO16)/scores(HI16) at the read columns and writes the same convention at
- *       the store columns; clobbers LREG0-7. @ref _gmg_merge16_to_run is the full-16 (two-run) variant.
+ *       the store columns; clobbers LREG0-7. Enables SFPU index tracking at entry (_init_sfpu_config_reg() clears it,
+ *       and the idx|score concat in LREG4-7 follows the bias swaps only while it is on) and leaves it on at
+ *       exit. @ref _gmg_merge16_to_run is the full-16 (two-run) variant.
  */
 template <bool is_fp32_dest_acc_en, std::uint32_t read_base, std::uint32_t store_lo, std::uint32_t store_hi>
 inline void _gmg_merge4_top8()
 {
     constexpr bool idir = false; // descending
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    _gmg_enable_index_tracking();
 
     // Odd columns (read_base+6, read_base+2), reversed to form a bitonic sequence.
     TTI_SFPLOAD(p_sfpu::LREG2, 0, ADDR_MOD_3, bias_offset + read_base + 6);
@@ -464,10 +479,10 @@ inline void _gmg_merge4_top8()
     // _generalized_moe_gate_top8 lines for the second merge stage).
     TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG3, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG2, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
-    TTI_SFPCONFIG(0, 0xF, 1);
+    _init_sfpu_config_reg();
     TTI_SFPSHFT2(0, p_sfpu::LREG4, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG6, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
-    TTI_SFPCONFIG(0x4, 0xF, 1);
+    _gmg_enable_index_tracking();
     reverse_sort_order();
     bitonic_topk_load8_even_cols_concatted_indices_single_face<is_fp32_dest_acc_en>();
     TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpswap::ALL_ROWS_MAX);
@@ -527,7 +542,9 @@ inline void _gmg_copy_topk_run()
 template <std::uint32_t field, std::uint32_t src_lo, std::uint32_t src_hi, std::uint32_t dst_lo, std::uint32_t dst_hi>
 inline void _gmg_place_field_from_interm()
 {
-    constexpr std::uint32_t mode = (field == 0) ? 0 : (field == 1) ? (std::uint32_t)InstrModLoadStore::LO16_ONLY : (std::uint32_t)InstrModLoadStore::HI16_ONLY;
+    constexpr std::uint32_t mode   = (field == 0)   ? 0
+                                     : (field == 1) ? static_cast<std::uint32_t>(InstrModLoadStore::LO16_ONLY)
+                                                    : static_cast<std::uint32_t>(InstrModLoadStore::HI16_ONLY);
     constexpr std::uint32_t region = (field == 0) ? bias_offset : (field == 1) ? indices_offset : scores_offset;
     // Reset Dst RWC: the copy_tile (FPU) that filled intermediate leaves it advanced; without this the
     // SFPLOAD/SFPSTORE offsets below are biased and hit the wrong rows.
@@ -552,7 +569,7 @@ inline void _gmg_merge16_core()
 {
     constexpr bool idir = false; // descending -> top-8
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-    TTI_SFPCONFIG(0x4, 0xF, 1); // enable index tracking (idx|score in LREG4-7 follow the bias swaps)
+    _gmg_enable_index_tracking();
 
     TTI_SFPLOAD(p_sfpu::LREG0, 0, ADDR_MOD_3, bias_offset + 0);
     TTI_SFPLOAD(p_sfpu::LREG1, 0, ADDR_MOD_3, bias_offset + 2);
@@ -582,33 +599,43 @@ inline void _gmg_merge16_core()
  * @tparam store_lo: DEST column for the run's low half.
  * @tparam store_hi: DEST column for the run's high half.
  * @tparam idx_offset: per-block expert-id base (b*256) added to the run's indices to make them GLOBAL; 0 = none.
+ *         Must be < 2048 (SFPIADD's sign-extended 12-bit immediate); static_asserted.
  * @note Calls @ref _gmg_merge16_core, which resets the Dst RWC counter and enables SFPU index tracking, and
  *       reads the two input runs at columns {0,2} and {4,6}; clobbers LREG0-7 (and LREG14 via the core). When
- *       idx_offset != 0 it adds it to the idx (LO16) of the concat with a raw SFPIADD (idx + offset <= 511
- *       never carries into the score HI16). Produces a RUN, not a normalized output — @ref
+ *       idx_offset != 0 the id store comes from LREG2/LREG3. Produces a RUN, not a normalized output — @ref
  *       _generalized_moe_gate_finalize_ungrouped is the normalizing terminal variant.
  */
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, std::uint32_t store_lo, std::uint32_t store_hi, std::uint32_t idx_offset = 0>
 inline void _gmg_merge16_to_run()
 {
     _gmg_merge16_core<APPROXIMATION_MODE, is_fp32_dest_acc_en>();
-    // Add the block's expert-id base offset (b*256) to the run's indices so they become GLOBAL ids.
-    // idx lives in the LO16 of the LREG4/5 concat (score in HI16); idx+offset <= 511 never carries into
-    // bit 16, so an int add to the whole concat shifts only the index, leaving the score untouched.
+
+    // idx_offset turns the run's local ids into global ones by adding the block's expert-id base
+    // (b*256). The add reads the idx|score concat in LREG4/5 but writes LREG2/3 to work around
+    // a hardware erratum (TEN-2932): when index tracking is enabled (merge16_core), a result
+    // written into LRegs 4-7 is replaced by the tracked index. LRegs 2 and 3 are free once the sort
+    // is finished, so they can be used here.
+    //
+    // Only the id (LO16) store reads the sum; the score half is stored from the untouched concat.
+    // Must use TTI, not sfpi l_reg[]: sfpi's SSA register model does not write back to the physical
+    // LREG the raw stores read.
+    constexpr std::uint32_t ids_lo = (idx_offset != 0) ? p_sfpu::LREG2 : p_sfpu::LREG4;
+    constexpr std::uint32_t ids_hi = (idx_offset != 0) ? p_sfpu::LREG3 : p_sfpu::LREG5;
     if constexpr (idx_offset != 0)
     {
-        // Raw integer add of the 12-bit immediate to LREG4/5 (the idx|score concat). Must use TTI (not
-        // sfpi l_reg[]): sfpi's SSA register model doesn't write back to the physical LREG that the
-        // surrounding raw TTI_SFPSTOREs read, so an sfpi add here is a no-op. SFPIADD with ARG_IMM does
-        // lreg_dest = lreg_c + imm; idx (LO16) + offset <= 511 never carries into HI16 (score).
-        TTI_SFPIADD(idx_offset, p_sfpu::LREG4, p_sfpu::LREG4, sfpi::SFPIADD_MOD1_CC_NONE | sfpi::SFPIADD_MOD1_ARG_IMM);
-        TTI_SFPIADD(idx_offset, p_sfpu::LREG5, p_sfpu::LREG5, sfpi::SFPIADD_MOD1_CC_NONE | sfpi::SFPIADD_MOD1_ARG_IMM);
+        // SFPIADD's immediate is a sign-extended 12-bit field and TT_OP does not mask the payload, so
+        // an offset of 2048 or more would subtract, and 4096 or more would run into the opcode byte.
+        // A local id is at most 255, so id + offset cannot carry out of the concat's low half.
+        static_assert(idx_offset < 2048, "idx_offset must fit SFPIADD's sign-extended 12-bit immediate");
+
+        TTI_SFPIADD(idx_offset, p_sfpu::LREG4, ids_lo, sfpi::SFPIADD_MOD1_CC_NONE | sfpi::SFPIADD_MOD1_ARG_IMM);
+        TTI_SFPIADD(idx_offset, p_sfpu::LREG5, ids_hi, sfpi::SFPIADD_MOD1_CC_NONE | sfpi::SFPIADD_MOD1_ARG_IMM);
         TTI_SFPNOP;
     }
     TTI_SFPSTORE(p_sfpu::LREG0, 0, ADDR_MOD_3, bias_offset + store_lo);
     TTI_SFPSTORE(p_sfpu::LREG1, 0, ADDR_MOD_3, bias_offset + store_hi);
-    TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::LO16_ONLY, ADDR_MOD_3, indices_offset + store_lo);
-    TTI_SFPSTORE(p_sfpu::LREG5, InstrModLoadStore::LO16_ONLY, ADDR_MOD_3, indices_offset + store_hi);
+    TTI_SFPSTORE(ids_lo, InstrModLoadStore::LO16_ONLY, ADDR_MOD_3, indices_offset + store_lo);
+    TTI_SFPSTORE(ids_hi, InstrModLoadStore::LO16_ONLY, ADDR_MOD_3, indices_offset + store_hi);
     TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::HI16_ONLY, ADDR_MOD_3, scores_offset + store_lo);
     TTI_SFPSTORE(p_sfpu::LREG5, InstrModLoadStore::HI16_ONLY, ADDR_MOD_3, scores_offset + store_hi);
 }
@@ -710,9 +737,14 @@ inline void _generalized_moe_gate_finalize_ungrouped(std::uint32_t eps, std::uin
         // addr 8 and left scores+4 untouched -> full top-8). Reset Dst RWC first so the dst_reg base
         // lines up with the TTI ADDR_MOD_3 base. Zero the dropped slots' idx too (matches the topk<=4
         // path), same read-modify-write the scores use: load the row, zero the dropped lanes in-register,
-        // store all lanes back (kept lanes round-trip exactly). NOTE: the idx row must be read/written as
-        // vFloat (the default mod-0 SrcB raw-bit passthrough), NOT vUInt -- a vUInt dst_reg store here
-        // simply did not land. The mod-0 passthrough preserves the kept ids (e.g. 337/75) bit-for-bit.
+        // store all lanes back. The idx row holds RAW uint16 ids and must move through a 16-bit integer
+        // layout (DataLayout::U16 = SFPLOAD/SFPSTORE UINT16: the Dst16b word zero-extended on load, its low
+        // 16 bits on store), the same raw transfer the LO16_ONLY stores above use. The mod-0 float path is
+        // NOT a passthrough: the load reads the word's low byte as a bf16 exponent and the store flushes an
+        // exponent of zero to zero, so an id whose low byte is 0 -- 256, 512, ... (the >256-expert path
+        // carries global ids b*256+i) -- comes back as 0 and the token is routed to expert 0. A Default-
+        // layout vUInt store (INT32, Dst32b-addressed) does not land in this row, which is why the integer
+        // path has to name its 16-bit layout explicitly.
         constexpr int drop_thr = 16 * (static_cast<int>(topk) - 4); // tileid >= drop_thr -> rank >= topk
         constexpr int sc4_dreg = (scores_offset + 4) / 2;           // scores+4 (TTI addr 4)  -> dst_reg 2
         constexpr int ix4_dreg = (indices_offset + 4) / 2;          // indices+4 (TTI addr 68) -> dst_reg 34
@@ -724,13 +756,13 @@ inline void _generalized_moe_gate_finalize_ungrouped(std::uint32_t eps, std::uin
         }
         v_endif;
         sfpi::dst_reg[sc4_dreg] = sc;
-        sfpi::vFloat ix         = sfpi::dst_reg[ix4_dreg];
+        sfpi::vUInt ix          = sfpi::dst_reg[ix4_dreg].mode<sfpi::DataLayout::U16>();
         v_if (sfpi::vConstTileId >= drop_thr)
         {
-            ix = 0.0f;
+            ix = 0;
         }
         v_endif;
-        sfpi::dst_reg[ix4_dreg] = ix;
+        sfpi::dst_reg[ix4_dreg].mode<sfpi::DataLayout::U16>() = ix;
     }
 
     // ---- normalization tail (same as _generalized_moe_gate_top8) ----
@@ -747,7 +779,7 @@ inline void _generalized_moe_gate_finalize_ungrouped(std::uint32_t eps, std::uin
     TTI_SFPNOP;
     TTI_SFPSTORE(p_sfpu::LREG0, 0, ADDR_MOD_3, interm_offset + 0);
     sfpu_reciprocal_init<APPROXIMATION_MODE>();
-    TTI_SFPCONFIG(0, 0xF, 1);
+    _init_sfpu_config_reg();
     TTI_SFPLOAD(p_sfpu::LREG0, 0, ADDR_MOD_3, interm_offset + 0);
     sfpi::vFloat l0                 = sfpi::l_reg[sfpi::LRegs::LReg0];
     sfpi::vFloat eps_value          = Converter::as_float(eps);

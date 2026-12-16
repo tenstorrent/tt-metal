@@ -6,11 +6,12 @@
 #include <cstddef>
 #include <limits>
 #include <numeric>
+#include <optional>
 
 #include <tt_stl/assert.hpp>
 #include "core_assignment.hpp"
-#include <umd/device/types/arch.hpp>
-#include <umd/device/types/xy_pair.hpp>
+#include <tt-umd/types/arch.hpp>
+#include <tt-umd/types/xy_pair.hpp>
 
 namespace tt::tt_metal {
 
@@ -185,6 +186,44 @@ void reassign_dram_interface_cores_for_blackhole(
     }
 }
 
+// Moves a Blackhole DRAM interface worker that an earlier bank already holds to the nearest worker row
+// in its column that no earlier bank holds, preferring the row below on a tie. Rows 0 and 1 hold no
+// Tensix on Blackhole, so an endpoint there gets the worker on row 2, the same worker as an endpoint on
+// row 2 of that column. The SYS-4948 relocated endpoints put NOC1 on both rows in the east column.
+// Callers take one core per bank, so two banks must not share one.
+void separate_colliding_dram_interface_cores_for_blackhole(
+    std::vector<CoreCoord>& dram_interface_workers, const std::vector<uint32_t>& worker_phy_y) {
+    for (size_t bank = 0; bank < dram_interface_workers.size(); ++bank) {
+        const auto held_by_earlier_bank = [&](const CoreCoord& core) {
+            const auto earlier_end = dram_interface_workers.begin() + bank;
+            return std::find(dram_interface_workers.begin(), earlier_end, core) != earlier_end;
+        };
+        CoreCoord& worker = dram_interface_workers[bank];
+        if (!held_by_earlier_bank(worker)) {
+            continue;
+        }
+        std::optional<uint32_t> nearest_free_y;
+        uint32_t nearest_distance = std::numeric_limits<uint32_t>::max();
+        for (const uint32_t y : worker_phy_y) {
+            if (held_by_earlier_bank(CoreCoord(worker.x, y))) {
+                continue;
+            }
+            const uint32_t distance = y > worker.y ? y - worker.y : worker.y - y;
+            if (distance < nearest_distance || (distance == nearest_distance && y > *nearest_free_y)) {
+                nearest_free_y = y;
+                nearest_distance = distance;
+            }
+        }
+        TT_FATAL(
+            nearest_free_y.has_value(),
+            "DRAM bank {} has no free worker in physical column {}: earlier banks hold all {} worker rows",
+            bank,
+            worker.x,
+            worker_phy_y.size());
+        worker.y = *nearest_free_y;
+    }
+}
+
 std::vector<CoreCoord> get_optimal_dram_to_physical_worker_assignment(
     ARCH arch,
     const std::vector<CoreCoord>& dram_phy_coords,
@@ -199,6 +238,8 @@ std::vector<CoreCoord> get_optimal_dram_to_physical_worker_assignment(
     uint32_t min_worker_y_physical = std::numeric_limits<uint32_t>::max();
     // For WH, rows are harvested. Track non-worker rows and non-worker columns (e.g. dispatch columns).
     if (arch == ARCH::WORMHOLE_B0) {
+        non_worker_rows.reserve(full_grid_size_y);
+        non_worker_cols.reserve(full_grid_size_x);
         for (int y_coord = 0; y_coord < full_grid_size_y; ++y_coord) {
             if (std::find(worker_phy_y.begin(), worker_phy_y.end(), y_coord) == worker_phy_y.end()) {
                 non_worker_rows.push_back(y_coord);
@@ -214,12 +255,34 @@ std::vector<CoreCoord> get_optimal_dram_to_physical_worker_assignment(
     }
     std::vector<CoreCoord> dram_interface_workers;
     uint32_t num_dram_banks = dram_phy_coords.size();
+    dram_interface_workers.reserve(num_dram_banks);
+
+    if (arch == ARCH::QUASAR) {
+        // Quasar DRAM controllers sit outside the Tensix rows (e.g. y=0 and y=7 on the 32-core
+        // part), so the WH/BH "walk right from the DRAM core" heuristic below does not produce a
+        // worker. Until a NOC-distance-aware placement exists for Quasar, hand out worker cores
+        // round-robin in row-major order over the worker grid. Each bank gets a distinct worker
+        // as long as there are at least as many workers as DRAM banks.
+        TT_FATAL(
+            !worker_phy_x.empty() && !worker_phy_y.empty(),
+            "Cannot assign DRAM interface workers on Quasar with an empty worker grid");
+        const uint32_t num_worker_cols = worker_phy_x.size();
+        const uint32_t num_worker_rows = worker_phy_y.size();
+        for (uint32_t i = 0; i < num_dram_banks; ++i) {
+            const uint32_t col = i % num_worker_cols;
+            const uint32_t row = (i / num_worker_cols) % num_worker_rows;
+            dram_interface_workers.push_back(CoreCoord(worker_phy_x[col], worker_phy_y[row]));
+        }
+        return dram_interface_workers;
+    }
+
     // Get the optimal dram -> worker configuration here.
     // For WH and BH, worker cores are placed to the right of the DRAM Controller.
     // Need to shift down if the row is a non-tensix row (0 or 6 on WH and 0 or 1 on BH)
     TT_ASSERT(
-        arch == ARCH::WORMHOLE_B0 or arch == ARCH::BLACKHOLE,
-        "Only Wormhole and Blackhole are supported to get optimal worker placement for interfacing with DRAM");
+        arch == ARCH::WORMHOLE_B0 or arch == ARCH::BLACKHOLE or arch == ARCH::QUASAR,
+        "Only Wormhole, Blackhole and Quasar are supported to get optimal worker placement for interfacing with "
+        "DRAM");
     for (int i = 0; i < num_dram_banks; ++i) {
         auto dram_core = dram_phy_coords[i];
         uint32_t dram_core_y;
@@ -264,12 +327,14 @@ std::vector<CoreCoord> get_optimal_dram_to_physical_worker_assignment(
     if (arch == ARCH::BLACKHOLE) {
         // Reassign worker cores based on harvesting for BH.
         // Need to account for column harvesting here.
+        non_worker_cols.reserve(full_grid_size_x);
         for (int x_coord = 0; x_coord < full_grid_size_x; ++x_coord) {
             if (std::find(worker_phy_x.begin(), worker_phy_x.end(), x_coord) == worker_phy_x.end()) {
                 non_worker_cols.push_back(x_coord);
             }
         }
         reassign_dram_interface_cores_for_blackhole(non_worker_cols, dram_interface_workers, full_grid_size_x);
+        separate_colliding_dram_interface_cores_for_blackhole(dram_interface_workers, worker_phy_y);
         return dram_interface_workers;
     }
     TT_THROW("Invalid Arch Name specified");

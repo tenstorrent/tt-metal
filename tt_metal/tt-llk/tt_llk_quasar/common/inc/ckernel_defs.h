@@ -25,20 +25,42 @@ constexpr auto to_underlying(T t) noexcept
     return static_cast<std::underlying_type_t<T>>(t);
 }
 
-enum register_space_e
+// Source register selector, written into instruction fields (e.g. UNPACR Unpack_block_selection).
+// Plain integer constants rather than an enum class so they can be used directly as encoding values.
+struct p_srcs
+{
+    constexpr static std::uint32_t SrcA = 0;
+    constexpr static std::uint32_t SrcB = 1;
+    constexpr static std::uint32_t SrcC = 2;
+};
+
+enum class register_space_e
 {
     TDMA_REGS     = 0x0,
     LOCAL_REGS    = 0x1,
     ADDR_COUNTERS = 0x2
 };
 
-// TODO: AM; rename enum values, issue #1275
-enum ThreadId
+// Mailbox slot index per Quasar Neo-cluster TRISC role: 0=unpack, 1=math, 2=pack, 3=isolate-sfpu.
+// The ground truth for this numbering is the mailbox aperture itself -- TENSIX_MAILBOX0..3_BASE in
+// quasar/tt_t6_trisc_map.h, which backs mailbox_base[4] in ckernel.h. Note hal_2xx_common.cpp's
+// COMPILE_FOR_TRISC=<processor_id> is the cluster-GLOBAL id (NEO_n_COMPUTE_m = n*4 + m, see
+// QuasarComputeProcessor in impl/kernels/kernel.hpp); it only agrees with this enum modulo 4.
+enum class ThreadId
 {
-    BriscThreadId  = 0,
-    UnpackThreadId = 1,
-    MathThreadId   = 2,
-    PackThreadId   = 3
+    UnpackThreadId      = 0,
+    MathThreadId        = 1,
+    PackThreadId        = 2,
+    IsolateSfpuThreadId = 3
+};
+
+// Selects how a float32 SFPU result is narrowed when it is stored back into a
+// bf16 DEST. Ignored when fp32 DEST accumulation is enabled, since no narrowing
+// happens in that case.
+enum class DstRoundingMode : std::uint8_t
+{
+    Default     = 0, // SFPSTORE truncates fp32->bf16 on all architectures; no software rounding
+    NearestEven = 1, // IEEE 754 round-to-nearest-even, applied in software before the store
 };
 
 enum class BinaryOp : std::uint8_t
@@ -53,6 +75,78 @@ enum class BinaryOp : std::uint8_t
     GE,
     MAX,
     MIN,
+    QUANT,
+    REQUANT,
+    DEQUANT,
+    ATAN2,
+    COPY_DEST,
+    LOGSIGMOID,
+    ISCLOSE,
+    MASK,
+    MASK_POSINF,
+    INT_MASK,
+    FMOD,
+    REMAINDER,
+    POW,
+    BITWISE_AND,
+    BITWISE_OR,
+    BITWISE_XOR,
+    FMOD_INT32,
+    REMAINDER_INT32,
+    RSUB_INT32,
+    DIV_INT32,
+    DIV_INT32_FLOOR,
+    INT_SUM_ADD,
+    CLAMPED_SILU_GLU,
+    SITU_GLU,
+    REMAINDER_UINT32,
+    LGAMMA_STIRLING_FP32,
+    ADD_TOP_ROW,
+    RSHFT,
+    LSHFT,
+    LOGICAL_RSHFT,
+    LOGADDEXP,
+    LOGADDEXP2,
+    GCD,
+    LCM,
+    RESHUFFLE_ROWS,
+    RSUB,
+    MUL_SM_SHIFT23,
+    GEGLU_TANH,
+    MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS,
+    // The 8-bit quantization.h entry points (UInt8 / Int8 output, int8 input), named as on Blackhole.
+    // QUANT / REQUANT / DEQUANT above are the Int32 ones.
+    QUANT_UINT8,
+    QUANT_INT8,
+    REQUANT_UINT8,
+    REQUANT_INT8,
+    REQUANT_INT8_IN,
+    REQUANT_INT8_IN_UINT8_OUT,
+    REQUANT_INT8_IN_INT8_OUT,
+    DEQUANT_INT8,
+};
+
+enum class DataLayout
+{
+    TILE      = 0,
+    ROW_MAJOR = 1
+};
+
+enum class ActivationType
+{
+    Celu        = 0,
+    Elu         = 1,
+    Gelu        = 2,
+    Hardtanh    = 3,
+    Hardsigmoid = 4,
+};
+
+// Rounding applied to an SFPU float result (rdiv), as on Blackhole.
+enum class RoundingMode : std::uint8_t
+{
+    None  = 0,
+    Trunc = 1,
+    Floor = 2,
 };
 
 // For instructions that address lower/upper 16 bits of a register

@@ -25,17 +25,15 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
+#include "api/scratchpad.h"
 #include "conv_reader_common.hpp"
 #include "noc/noc_parameters.h"
 #define ENABLE_DEBUG 0
 
-#include "api/debug/dprint.h"  // [#47797] act-mcast handshake DPRINT trace (run with DPRINT on)
 #if ENABLE_DEBUG
 #include "api/debug/dprint_pages.h"
 #endif
 
-#include "api/debug/ring_buffer.h"
-// DEBUG: block-sharded conv2d act-mcast deadlock localization via watcher ring buffer (remove after).
 // Marker layout: 0xRP_IIII  R=role/kernel(A=act-reader), P=phase, IIII=(nbh<<8)|act_w_outer_i.
 #define RB_ITER(nbh, awo) ((((uint32_t)(nbh)) << 8) | ((uint32_t)(awo) & 0xff))
 
@@ -45,20 +43,20 @@
 //   is_receiver_core && act_mcast_num_cores == 0: local self-write (mcast loopback hangs with 0 destinations)
 //   !is_receiver_core:                            standard mcast EXCLUDE_SRC (even when act_mcast_num_cores == 0,
 //                                                 because the sender still needs to send to the output core)
-template <uint32_t act_mcast_num_cores>
+template <uint32_t act_mcast_num_cores, typename SrcDFB, typename DstDFB>
 void multicast_data(
     Noc noc,
-    MulticastEndpoint mcast_ep,
     bool is_receiver_core,
-    DataflowBuffer src_cb,
+    SrcDFB& src_cb,
     uint32_t src_offset,
-    McastDst& dst,
+    DstDFB& dst_cb,
+    const noc_dst_args_mcast_t<DstDFB>& dst,
     uint32_t total_bytes) {
     auto& src = src_cb;  // DataflowBuffer src -> read_ptr (was use<READ_PTR> on CircularBuffer)
     if (is_receiver_core) {
         if constexpr (act_mcast_num_cores > 0) {
             noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
-                src, mcast_ep, total_bytes, act_mcast_num_cores + 1, {.offset_bytes = src_offset}, dst, true);
+                src, dst_cb, total_bytes, act_mcast_num_cores + 1, {.offset_bytes = src_offset}, dst, true);
         } else {
             // Sender is the only receiver — can't use multicast loopback (hangs with 0 destinations)
             noc.async_write(
@@ -66,11 +64,13 @@ void multicast_data(
                 UnicastEndpoint{},
                 total_bytes,
                 {.offset_bytes = src_offset},
-                {.noc_x = my_x[noc.get_noc_id()], .noc_y = my_y[noc.get_noc_id()], .addr = dst.addr});
+                {.noc_x = my_x[noc.get_noc_id()],
+                 .noc_y = my_y[noc.get_noc_id()],
+                 .addr = dst_cb.get_write_ptr() + dst.offset_bytes});
         }
     } else {
         noc.async_write_multicast(
-            src, mcast_ep, total_bytes, act_mcast_num_cores + 1, {.offset_bytes = src_offset}, dst, true);
+            src, dst_cb, total_bytes, act_mcast_num_cores + 1, {.offset_bytes = src_offset}, dst, true);
     }
 }
 
@@ -88,15 +88,12 @@ template <
     uint32_t act_mcast_num_dest_cores,
     uint32_t mcast_noc_burst_size,
     uint32_t block_tile_count,
-    uint32_t tile_size>
+    uint32_t tile_size,
+    typename SrcDFB,
+    typename DstDFB>
 void mcast_block_chunked(
-    Noc noc,
-    MulticastEndpoint mcast_ep,
-    DataflowBuffer src_cb_obj,
-    bool is_receiver_core,
-    DataflowBuffer dst_cb_obj,
-    const McastRect& rect) {
-    // Build mcast dst once; only .addr is updated per burst
+    Noc noc, SrcDFB& src_cb_obj, bool is_receiver_core, DstDFB& dst_cb_obj, const McastRect& rect) {
+    // Build mcast dst once; only .offset_bytes is updated per burst
     // number of full bursts
     constexpr uint32_t mcast_full_burst_cnt = block_tile_count * tile_size / mcast_noc_burst_size;
     // size of the leftover burst, if 0 means we have no leftover burst
@@ -116,21 +113,21 @@ void mcast_block_chunked(
     constexpr uint32_t wait_tile_full_iter_cnt = (wait_tile_full_done / wait_tile_full_cnt) - 1;
 
     uint32_t src_offset = 0;
-    McastDst dst = {
+    noc_dst_args_mcast_t<DstDFB> dst = {
         .noc_x_start = rect.noc_x_start,
         .noc_y_start = rect.noc_y_start,
         .noc_x_end = rect.noc_x_end,
         .noc_y_end = rect.noc_y_end,
-        .addr = dst_cb_obj.get_write_ptr()};
+    };
 
     constexpr uint32_t wait_tile_start_cnt = std::min(block_tile_count, wait_tile_full_cnt);
     uint32_t wait_tile_curr = wait_tile_start_cnt;
     for (uint32_t i = 0; i < mcast_full_burst_cnt; i++) {
         src_cb_obj.wait_front(wait_tile_curr);
         multicast_data<act_mcast_num_dest_cores>(
-            noc, mcast_ep, is_receiver_core, src_cb_obj, src_offset, dst, mcast_noc_burst_size);
+            noc, is_receiver_core, src_cb_obj, src_offset, dst_cb_obj, dst, mcast_noc_burst_size);
         src_offset += mcast_noc_burst_size;
-        dst.addr += mcast_noc_burst_size;
+        dst.offset_bytes += mcast_noc_burst_size;
 
         if constexpr (no_need_partial_wait_tile) {
             wait_tile_curr += wait_tile_full_cnt;
@@ -146,7 +143,7 @@ void mcast_block_chunked(
     if constexpr (mcast_leftover_burst_size > 0) {
         src_cb_obj.wait_front(block_tile_count);
         multicast_data<act_mcast_num_dest_cores>(
-            noc, mcast_ep, is_receiver_core, src_cb_obj, src_offset, dst, mcast_leftover_burst_size);
+            noc, is_receiver_core, src_cb_obj, src_offset, dst_cb_obj, dst, mcast_leftover_burst_size);
     }
 
     // In case we only do local l1 writes, we need to wait for the barrier to complete
@@ -176,8 +173,12 @@ void kernel_main() {
     constexpr uint32_t act_mcast_tile_size_bytes = get_arg(args::act_mcast_tile_size_bytes);
     constexpr bool transpose_mcast = get_arg(args::transpose_mcast) == 1;
     constexpr bool needs_act_block_zero_out = get_arg(args::needs_act_block_zero_out) == 1;
+#ifndef SKIP_MCAST
+    // With the act mcast skipped the factory binds neither ACT nor ACT_TILIZED here: compute matmuls the
+    // tilized block itself.
     constexpr uint32_t cb_id_act = dfb::act;
     constexpr uint32_t tilized_in0_cb_id = dfb::act_tilized;
+#endif
     constexpr uint32_t cb_id_act_row_major_bfloat16 = dfb::act_row_major;
     constexpr bool split_reader_enabled = get_arg(args::split_reader_enabled);
 
@@ -185,10 +186,11 @@ void kernel_main() {
     Noc noc;
     Semaphore act_mcast_sender_sem(sem::act_mcast_sender);
     Semaphore act_mcast_receiver_sem(sem::act_mcast_receiver);
-    MulticastEndpoint mcast_ep;
+#ifndef SKIP_MCAST
     DataflowBuffer cb_act_obj(cb_id_act);
-    DataflowBuffer cb_act_rm_obj(cb_id_act_row_major_bfloat16);
     DataflowBuffer cb_tilized_in0_obj(tilized_in0_cb_id);
+#endif
+    DataflowBuffer cb_act_rm_obj(cb_id_act_row_major_bfloat16);
 
     if constexpr (needs_act_block_zero_out) {
         zero_out_tiles<cb_id_act_row_major_bfloat16>(noc, cb_act_rm_obj);
@@ -205,31 +207,34 @@ void kernel_main() {
     const bool is_sender_core = get_arg(args::is_sender_core) > 0;
     uint32_t dram_config_reader_index = get_arg(args::dram_config_reader_index);
     // DEBUG: act-mcast entry config -> ring buffer. 0xA0_SSFF  SS=sender_id, F=snd, F=rcv.
-    WATCHER_RING_BUFFER_PUSH(
-        0xA0000000u | ((act_mcast_sender_id & 0xff) << 8) | ((is_sender_core ? 1u : 0u) << 4) |
-        (is_receiver_core ? 1u : 0u));
 
     // The act-mcast sender NoC-coord lookup table for the mcast dimension is supplied as positional
     // runtime varargs; get_vararg(act_w_outer_i) is the physical coord of sender act_w_outer_i.
 
     // Reader-indices base. On the resident (L1) path the config slice already lives in L1, reached by
     // base address from a local TensorAccessor (tensor::reader_indices) — no borrowed CB. On the
-    // DRAM-config path it is DMA'd into a fresh L1 DFB (dfb::reader_indices) first.
+    // DRAM-config path it is DMA'd into a private L1 scratchpad (scratch::reader_indices_scratch) first.
     volatile tt_l1_ptr uint32_t* packed_reader_indices_ptr;
 #ifdef CONFIG_TENSOR_IN_DRAM
-    DataflowBuffer cb_reader_indices_obj(dfb::reader_indices);
-    packed_reader_indices_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_reader_indices_obj.get_write_ptr());
+    Scratchpad<uint32_t> reader_idx_scratch(scratch::reader_indices_scratch);
     {
         const auto config_accessor = TensorAccessor(tensor::reader_indices);
         constexpr uint32_t config_page_size = get_arg(args::config_page_size);
         noc.async_read(
-            config_accessor, cb_reader_indices_obj, config_page_size, {.page_id = dram_config_reader_index}, {});
+            config_accessor,
+            reader_idx_scratch,
+            config_page_size,
+            {.page_id = dram_config_reader_index},
+            {.offset_bytes = 0});
         noc.async_read_barrier();
-        cb_reader_indices_obj.push_back(1);
     }
+    // The indices were written by the NoC, so the CPU must not read them from its caches. The lock drops the
+    // cached lines when taken and lasts until kernel_main returns; the indices are read-only.
+    const auto reader_idx_lock = reader_idx_scratch.scoped_lock(0, reader_idx_scratch.size());
+    packed_reader_indices_ptr = &reader_idx_scratch[0];
 #else
     packed_reader_indices_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        (uint32_t)NOC_LOCAL_ADDR_OFFSET(TensorAccessor(tensor::reader_indices).get_noc_addr(0)));
+        noc_address_backend::extract_local_address(TensorAccessor(tensor::reader_indices).get_noc_addr(0)));
     (void)dram_config_reader_index;
 #endif
 
@@ -246,7 +251,7 @@ void kernel_main() {
 
     // Fully create act matrix and tilize it before mcast. The resident activation shard is reached by
     // L1 base address from a local TensorAccessor (tensor::act_sharded), not a borrowed self-loop CB.
-    uint32_t act_l1_read_addr = (uint32_t)NOC_LOCAL_ADDR_OFFSET(TensorAccessor(tensor::act_sharded).get_noc_addr(0));
+    uint32_t act_l1_read_addr = noc_address_backend::extract_local_address(TensorAccessor(tensor::act_sharded).get_noc_addr(0));
 
     experimental::set_read_state<coalesced_read_bytes>(noc, act_l1_read_addr);
 
@@ -296,27 +301,19 @@ void kernel_main() {
                     // wait until all act mcast destinations have atomically incremented the act semaphore_addr
                     // (i.e. its value should be act_mcast_num_dests), then reset the semaphore_addr value back to
                     // zero for the next block
-                    WATCHER_RING_BUFFER_PUSH(0xA1000000u | RB_ITER(nbh, act_w_outer_i));  // sender: pre sem.wait
-                    DPRINT("RDR Ssem nbh={} awo={}\n", (uint32_t)nbh, (uint32_t)act_w_outer_i);  // [#47797]
                     act_mcast_sender_sem.wait(act_mcast_num_dests + (is_receiver_core ? 0 : 1));
                     act_mcast_sender_sem.set(0);
 
                     act_mcast_receiver_sem.set(INVALID);
 
-                    WATCHER_RING_BUFFER_PUSH(
-                        0xA2000000u | RB_ITER(nbh, act_w_outer_i));  // sender: got bumps, pre mcast (waits tilized)
                     // [#47797] Sender got all bumps; about to mcast cb_tilized_in0. If this is the LAST
                     // reader line on a sender core, the compute never produced this nbh's tilized act.
-                    DPRINT("RDR Smc nbh={} awo={}\n", (uint32_t)nbh, (uint32_t)act_w_outer_i);
                     mcast_block_chunked<
                         act_mcast_num_cores,
                         NOC_MAX_BURST_SIZE,
                         act_block_num_tiles,
                         act_mcast_tile_size_bytes>(
-                        noc, mcast_ep, cb_tilized_in0_obj, is_receiver_core, cb_act_obj, act_mcast_rect);
-
-                    WATCHER_RING_BUFFER_PUSH(0xA3000000u | RB_ITER(nbh, act_w_outer_i));  // sender: mcast data done
-                    DPRINT("RDR Sdone nbh={} awo={}\n", (uint32_t)nbh, (uint32_t)act_w_outer_i);  // [#47797]
+                        noc, cb_tilized_in0_obj, is_receiver_core, cb_act_obj, act_mcast_rect);
 
                     // Note: no need for write barrier, since these two multicasts are done on the same noc id and
                     // same vc even though cmd bufs are different Also, this only works because we are setting VCs
@@ -358,13 +355,8 @@ void kernel_main() {
                         act_mcast_sender_sem.up(noc, get_vararg(act_w_outer_i), act_mcast_sender_noc_x, 1);
                     }
 
-                    WATCHER_RING_BUFFER_PUSH(
-                        0xA5000000u | RB_ITER(nbh, act_w_outer_i));  // recv: bumped, pre wait VALID
-                    DPRINT("RDR Rval nbh={} awo={}\n", (uint32_t)nbh, (uint32_t)act_w_outer_i);  // [#47797]
                     // wait on act semaphore value to become VALID (set by mcast sender after it multicasts data)
                     act_mcast_receiver_sem.wait(VALID);
-                    WATCHER_RING_BUFFER_PUSH(0xA6000000u | RB_ITER(nbh, act_w_outer_i));  // recv: got VALID
-                    DPRINT("RDR Rgot nbh={} awo={}\n", (uint32_t)nbh, (uint32_t)act_w_outer_i);  // [#47797]
                 }
                 cb_act_obj.push_back(act_block_num_tiles);
             }  // act_w_num_outer

@@ -9,7 +9,6 @@
 # Team names are currently assigned to tests by best guess.
 #   Please message #tt-metal-infra if there are any concerns.
 
-# Example:
 metal_infra:
   pr_gate:
     wh_n150_civ2: 0
@@ -23,7 +22,7 @@ metal_infra:
     wh_llmbox_civ2: 0
     bh_p150b_civ2_viommu: 0
     bh_p150b_civ2: 0
-  sanity: # APC and BHPC will be renamed to sanity
+  sanity:
     CPU: 0
     N150: 0
     N300: 0
@@ -68,71 +67,85 @@ metal_infra:
     wh_galaxy: 0
     bh_galaxy: 0
 
-# Current time budgets are based on sums of existing tests.
-# No official decision has been made yet for division of budgets per team.
 ttnn:
   pr_gate:
-    wh_n150_civ2: 15
+    wh_n150_civ2: 30
   merge_gate:
     wh_n150_civ2: 45
     wh_n300_civ2: 55
     wh_llmbox_civ2_viommu: 15
-    wh_llmbox_civ2_prio: 15
     bh_p150b_civ2_viommu: 45
-    bh_p150b_civ2_viommu_prio: 45
-    sim_wormhole_b0: 40
-    sim_blackhole: 40
+    sim_wh_n150: 40
+    sim_bh_p150: 40
+    sim_quasar: 27
   sanity:
-    wh_n300_civ2: 545
+    wh_n300_civ2: 290
     bh_p100: 545
-    bh_p150b_civ2: 545
-    bh_quietbox_2: 35
-    bh_quietbox_2_iommu: 20 # sdpa nightly tests moved here from bh_quietbox_2 (IOMMU-enabled QB2)
+    bh_p150b_civ2: 570
+    bh_quietbox_2: 65
     bh_p300: 15
-    wh_llmbox: 25
-    sim_wormhole_b0: 680
-    sim_blackhole: 680
+    wh_llmbox_civ2: 40
+    sim_wh_n150: 755
+    sim_bh_p150: 740
+    sim_quasar: 75
   unit:
     wh_llmbox: 50
-    wh_galaxy: 35
-    bh_p100: 780
-    bh_p150b_civ2: 1045
-    wh_n150_civ2: 1185
-    wh_n300_civ2: 1175
-    bh_p150b_civ2_viommu: 115
+    wh_galaxy: 125
+    bh_galaxy: 40
+    bh_p100: 815
+    bh_p150b_civ2: 900  # data_movement leg 80 -> 100 min (#61862)
+    wh_n150_civ2: 1055  # graph report test in its own nightly job (#60436)
+    wh_n300_civ2: 1475  # graph report test in its own nightly job (#60436)
+    bh_p150b_civ2_viommu: 125
+    bh_p300: 60
+    bh_quietbox_2: 60
+  package_and_release:
+    wh_n150_civ2: 205
+    bh_p150b_civ2: 205
   e2e:
     wh_llmbox: 90
-    wh_galaxy: 120
-    bh_galaxy: 70
+    wh_galaxy: 0
+    bh_galaxy: 30
     bh_p150b_civ2: 55
-    bh_loudbox: 145
-    bh_p300: 145
-    bh_quietbox_2: 145
+    bh_loudbox: 85
+    bh_p300: 85
+    bh_quietbox_2: 85
+  e2e_tier1:
+    wh_n150: 8
+    wh_llmbox_perf: 6
+  unit_tier1:
+    wh_n150: 20
+    wh_llmbox: 8
+  e2e_tier3:
+    wh_n150: 21
+  unit_tier3:
+    wh_n150: 4
+  device_perf:
+    bh_p150b_civ2: 14
+    wh_n150: 10
+    wh_llmbox_perf: 8
   integration:
     wh_llmbox: 30
-    wh_galaxy: 340
+    wh_galaxy: 100
     wh_n150_civ2: 60
     bh_p100: 30
     bh_p150b_civ2_viommu: 30
-  # Profiler budgets are kept under their own subheading for now while team /
-  # test-framework assignment is being settled. Tracked in
-  # https://github.com/tenstorrent/tt-metal/issues/44285
   profiler:
-    wh_llmbox: 150
-    wh_galaxy: 50
-    wh_n150_civ2: 60
-    wh_n300_civ2: 60
-    bh_p100a_civ2_viommu: 60
-    bh_p150b_civ2_viommu: 60
-  # Sweep budgets: per-SKU caps for the ttnn-run-sweeps and sweep-validation
-  # workflows. Budget planning uses a 30-min figure per job (the verify step
-  # passes --timeout-minutes 30); actual job timeout is 60 min.
+    wh_llmbox: 30
+    wh_n150_civ2: 8
+    wh_n300_civ2: 8
+    bh_p100a_civ2_viommu: 8
+    bh_p150b_civ2_viommu: 8
+  demo:
+    bh_sc1_high_power: 20
   sweep:
-    wh_n150: 900        # ~30 jobs × 30 min
-    wh_n300: 900
-    bh_p150b_civ2: 900
-    wh_galaxy: 900      # lead-models + model-traced Galaxy sweeps
-    bh_loudbox: 300
+    wh_galaxy: 640
+    wh_n150_civ2: 1100
+    wh_n300_civ2: 990
+    wh_llmbox: 920
+    bh_p100a_civ2_viommu: 660
+    bh_p150b_civ2_viommu: 640
+    bh_p300_viommu: 720
   sweep_validation:
     wh_n150: 120
     wh_n300: 120
@@ -141,44 +154,72 @@ ttnn:
 
 train:
   merge_gate:
-    wh_n150_civ2: 20
+    bh_p150b_civ2_viommu: 90
+  pr_gate:
+    bh_p150b_civ2_viommu: 10
   unit:
-    wh_n150_civ2: 90
-    wh_n300_civ2: 90
-    bh_p100: 90
+    bh_p100: 145
     bh_p150b_civ2: 90
+    bh_quietbox_2: 60
+    bh_galaxy: 20
   perf:
-    wh_n150_civ2: 160
-    wh_n300_civ2: 160
-    bh_p100: 160
-    bh_p150b_civ2: 400
+    bh_p100: 70
+    bh_p150b_civ2: 265
+  e2e_tier3:
+    bh_sc1_high_power: 330
 
 ttsim:
+  merge_gate:
+    sim_wh_n150: 5
+    sim_bh_p150: 5
+    sim_quasar: 15
   unit:
-    sim_wormhole_b0: 15
-    sim_blackhole: 15
+    sim_wh_n150: 15
+    sim_bh_p150: 15
   sanity:
-    sim_wormhole_b0: 30
-    sim_blackhole: 30
+    sim_wh_n150: 30
+    sim_bh_p150: 30
+    sim_quasar: 45
 
 shield:
-  e2e:
-    wh_llmbox: 110
-  unit:
-    wh_n150_civ2: 90
-    wh_n300_civ2: 115
-    bh_p150b_civ2: 125
+  e2e_tier2:
+    wh_n150: 150
+    wh_n300: 30
+    bh_p150b_civ2: 120
+  e2e_tier3:
+    bh_p150b_civ2: 36
+  unit_tier2:
+    wh_n150: 220
+    wh_n300: 220
+    bh_p150: 100
+    bh_p150b_civ2: 90
+  unit_tier3:
+    bh_p150b_civ2: 70
+    bh_p150: 2
+  device_perf:
+    wh_n150: 180
+    wh_n300_civ2: 10
+    bh_p150: 60
+  demo:
+    bh_sc4: 380
+    bh_sc1: 120
+    # SC1 model perf jobs: GLM-5.3 MTP 2x[4,4] (100) + Kimi-K3 L24 (60) + Kimi-K3.1 L24 (70)
+    # + GLM-5.4 SC1 1M@5k (62) = 292.
+    bh_sc1_high_power: 292
 
-# Former fabric + scaleout budgets merged under team scaleout (see tests/pipeline_reorg).
 scaleout:
   merge_gate:
     cpu_medium: 10
-    cpu_medium_prio: 10
     wh_n300_civ2: 10
   unit:
-    cpu_medium: 100 # 5 fabric CPU-only shards × 15 min + bh-blitz-decode × 25 min (grown suite)
+    cpu_medium: 335
     wh_llmbox: 60
-    wh_galaxy: 25
+    wh_galaxy: 75
+    wh_n300_civ2: 15
+    wh_llmbox_civ2: 65
+    bh_loudbox: 240
+    bh_p300: 195
+    bh_quietbox_2: 195
   stress:
     wh_galaxy_perf: 120
   integration:
@@ -188,168 +229,238 @@ scaleout:
     bh_galaxy: 10
   sanity:
     wh_galaxy: 20
+    wh_llmbox_civ2: 30
     bh_quietbox_2: 15
     bh_p300: 15
-    wh_llmbox: 20
+    wh_n300_perf: 5
+    bh_p150_perf: 5
+  perf:
+    wh_llmbox_perf: 185
+    bh_quietbox_2: 45
   e2e:
     wh_llmbox: 185
     wh_galaxy: 100
-    bh_galaxy: 60
-    bh_spsg: 20 # single galaxy
-    bh_sp1: 90
-    bh_sp1-blitz: 90 #blitz specific mgd sku
-    bh_sp1-mgd: 90 #general mgd sku
-    bh_sp4: 150
+    bh_galaxy: 175
+    bh_sc1: 20
+    bh_sc4: 200
+    bh_sc16: 150
     bh_loudbox: 80
     bh_p300: 80
     bh_quietbox_2: 80
+  e2e_tier1:
+    bh_sc1: 20
+    bh_sc4: 90
+    bh_sc16: 150
 
 runtime:
   pr_gate:
-    wh_n150_civ2: 15
+    wh_n150_civ2: 30
+    github_hosted_cpu: 15
+    bh_loudbox: 5  # Required host AVX-512 BFP parity coverage.
   merge_gate:
     wh_n150_civ2: 45
     wh_n300_civ2: 15
     wh_llmbox_civ2_viommu: 15
-    wh_llmbox_civ2_prio: 15
     bh_p150b_civ2_viommu: 45
-    bh_p150b_civ2_viommu_prio: 45
+    github_hosted_cpu: 15
   sanity:
     wh_n150_civ2: 13
     bh_p150b_civ2: 13
     bh_loudbox: 5
-    sim_wormhole_b0: 30
-    sim_blackhole: 30
-    sim_wormhole_b0_galaxy: 10
-    sim_blackhole_galaxy: 10
+    wh_n150: 10
+    bh_p150: 10
+    sim_wh_n150: 30
+    sim_bh_p150: 30
+    sim_wh_galaxy: 10
+    sim_bh_galaxy: 15
   unit:
-    wh_n150_civ2: 226
-    wh_n300_civ2: 74
-    bh_p150b_civ2: 210
-    bh_p150b_civ2_viommu: 5
-    bh_p100a_civ2_viommu: 74
+    wh_n150_civ2: 232
+    wh_n300_civ2: 139
+    wh_llmbox: 25
+    bh_p150b_civ2: 214
+    bh_p300: 69
+    bh_p150b_civ2_viommu: 16
+    bh_p100a_civ2_viommu: 79
     bh_loudbox: 20
-    wh_galaxy: 35
+    wh_galaxy: 39
   integration:
     wh_n150_civ2: 360
     bh_p150b_civ2: 360
     bh_loudbox: 25
+    wh_galaxy: 15
+    bh_galaxy: 17
+  profiler:
+    wh_llmbox: 60
+    wh_galaxy: 50
+    wh_n150_civ2: 52
+    wh_n300_civ2: 52
+    bh_p100a_civ2_viommu: 60
+    bh_p150b_civ2_viommu: 60
+    bh_loudbox: 20
+    cpu_medium: 3
   perf:
-    wh_n300_civ2: 55
-    bh_p150_perf: 40
+    wh_n300_civ2: 35
+    wh_n300_perf: 35
+    bh_p150_perf: 35
+    bh_p150_perf_high_core_count: 20
+    bh_p150b_civ2_viommu: 10
+  perf_profiler:
+    wh_n300_civ2: 5
+    wh_n300_perf: 20
+    bh_p150_perf: 25
 
 triage:
   merge_gate:
     wh_n150_civ2: 11
-    bh_p150b_civ2_viommu_prio: 11
     bh_p150b_civ2_viommu: 11
   unit:
     wh_n150_civ2: 16
-    bh_p150b_civ2_viommu_prio: 16
     bh_p150b_civ2_viommu: 16
 
 llk:
   pr_gate:
+    wh_n150_civ2: 45  # +15: the SFPU ULP PR check (llk_pr_gate_tests.yaml)
+    bh_p150b_civ2_viommu: 60  # +15: the SFPU ULP PR check (llk_pr_gate_tests.yaml)
+    sim_quasar_xl: 30
+    cpu_medium: 10
+  sanity:
     wh_n150_civ2: 40
-    bh_p150b_civ2: 40
+    bh_p150b_civ2_viommu: 45
+    sim_quasar_xl: 30
   unit:
     wh_n150_civ2: 40
     wh_n300_civ2: 40
     bh_p150: 40
     bh_p150b_civ2_viommu: 110
-    bh_p150b_civ2_viommu_prio: 70
     bh_p100: 40
+    sim_quasar: 50
   e2e:
     wh_n150_civ2: 1800
     bh_p150b_civ2: 1800
   perf:
     wh_n150_civ2: 1200
     bh_p150b_civ2: 1200
+  # Stage 2 of the LLK perf gate (llk-perf-gate.yaml): runs only when stage 1 finds a regression.
+  perf_placement:
+    wh_n150_civ2: 60
+    bh_p150b_civ2: 60
+  bit_exact:
+    wh_n150_civ2: 90
+    bh_p150b_civ2: 180
+  # /llk-sfpu-test (llk-sfpu-report.yaml): on demand, one leg per arch per command.
+  on_demand:
+    wh_n150_civ2: 60
+    bh_p150b_civ2: 60
+  ttnop:
+    wh_n150_civ2: 21600
+    bh_p150b_civ2: 21600
   merge_gate:
     wh_n150_civ2: 300
-    bh_p150b_civ2: 160
-    bh_p150b_civ2_viommu: 70
-    bh_p150b_civ2_viommu_prio: 70
+    bh_p150b_civ2_viommu: 100
+  weekly:
+    sim_wh_n150_xl: 75
+    sim_bh_p150_xl: 240
+    sim_quasar_xl: 180
 
 models:
+  agentic_research_tier3:
+    bh_quietbox_2: 202
+    bh_p150: 30
   merge_gate:
     wh_galaxy_merge_gate: 5
   sanity:
-    wh_galaxy_perf: 10
-    wh_n300_civ2: 5
+    wh_galaxy_perf: 8
     bh_p150b_civ2_viommu: 110
     bh_p300: 10
   stress:
     wh_galaxy_perf: 500
   e2e:
-    wh_llmbox: 198
-    bh_p150b_civ2: 63
+    bh_p150b_civ2: 8
     bh_p300: 20
-    bh_loudbox: 190
-    bh_quietbox_2: 80
-  # Per-tier e2e budgets, consumed by the tiered model pipelines;
-  # The plain `e2e` key is used for the non-tiered pipelines (blackhole-e2e, t3000-e2e).
+    bh_loudbox: 227
+    bh_quietbox_2: 90
+    bh_sc1: 20
+    bh_galaxy: 43
   e2e_tier1:
     wh_n150: 28
-    wh_galaxy_perf: 120
+    wh_galaxy_perf: 215
     bh_p150: 27
-    bh_quietbox_2: 180
+    bh_quietbox_2: 450
     bh_galaxy: 78
+    bh_sc1: 540  # +280 GLM-5.3-Flash (PR #64931): 8x4 megakernel e2e 180 (the first run fills the store's checkpoint and tile cache) + e2e 100 (the mesh cache loads in ~80 min from the store)
+    bh_sc1_high_power: 185
+    bh_sc4: 75
+    bh_sc4_high_power: 125
   e2e_tier2:
-    wh_llmbox_perf: 266
-    wh_n150: 30
-    bh_p150: 26
+    wh_llmbox_perf: 197
+    wh_n150: 56
+    wh_n300: 6
+    bh_p150: 35
     bh_p300: 42
-    bh_quietbox_2: 186
+    bh_quietbox_2: 167  # +6 for the gpt-oss-20b batched DFlash test, +18 for its e2e leg with the release settings (32 -> 50 min)
   e2e_tier3:
-    wh_llmbox_perf: 64
-    wh_n150: 42
-    wh_n300: 15
-    bh_p150: 7
-    bh_p300: 8
-    bh_quietbox_2: 30
-  unit:
-    wh_llmbox: 100
-    wh_galaxy_perf: 10
-  # Per-tier unit budgets. Consumed by the tiered model pipelines; the plain `unit`
-  # key is used for the non-tiered pipelines (galaxy-unit, t3000-unit).
+    wh_llmbox_perf: 273
+    wh_galaxy_perf: 55
+    wh_n150: 108
+    wh_n300: 60
+    bh_p150: 51  # Command-R7B (PR #61253)
+    bh_p150b_civ2: 30  # VibeVoice-1.5B (PR #51447)
+    bh_p300: 13
+    bh_quietbox_2: 110
   unit_tier1:
-    wh_llmbox: 61
-    wh_n150: 110
-    wh_galaxy: 45
-    wh_galaxy_perf: 45
-    bh_p150: 20
-    bh_quietbox_2: 237  # GPT-OSS-120B 15->22 (host-variance headroom)
-    bh_galaxy: 70
+    wh_llmbox: 347  # TT-DiT encoder unit leg 45 -> 60 min (PR #61849)
+    wh_n150: 133
+    wh_galaxy: 260
+    wh_galaxy_perf: 65
+    bh_p150: 187  # MiniMax-M3 vision (PR #66232); +45, +40 and +75 TT-DiT VBench device port vs CPU reference: 480p, 720p and I2V sizes (PR #68772)
+    bh_p150b_civ2: 5  # GLM-5.3-Flash host suites (PR #64931)
+    bh_quietbox_2: 502
+    bh_galaxy: 85
+    bh_sc1: 410
+    bh_sc4: 50
+    bh_qb2: 20
   unit_tier2:
-    wh_llmbox: 114
-    wh_llmbox_perf: 172
-    wh_n150: 55
-    bh_p150: 20
-    bh_quietbox_2: 50
+    wh_llmbox: 107
+    wh_llmbox_perf: 151
+    wh_n150: 91
+    wh_n300: 30
+    wh_galaxy_perf: 85
+    bh_p150: 60  # +5: GPT-OSS 20B unit tests 10 -> 15 min (the one-copy prefill tests)
+    bh_quietbox_2: 15  # +5: GPT-OSS 20B unit tests 10 -> 15 min (the suite takes ~10 min)
   unit_tier3:
-    wh_llmbox_perf: 58
-    wh_n150: 33
-    wh_n300: 15
-    bh_p150: 20
+    wh_llmbox: 97
+    wh_galaxy: 80
+    wh_llmbox_perf: 120
+    wh_n150: 121  # Command-R7B (PR #61253)
+    wh_n150_civ2: 12
+    wh_n300: 43
+    bh_p150: 30
+    bh_p150b_civ2: 8  # VibeVoice-1.5B (PR #51447)
     bh_p300: 30
-    bh_quietbox_2: 21
+    bh_quietbox_2: 85
   integration:
-    wh_llmbox: 422
-  perf:
-    wh_llmbox_perf: 685
-    wh_galaxy: 280
-    wh_galaxy_perf: 150
+    wh_llmbox: 0
   device_perf:
-    wh_n150: 20
-    bh_p150: 20
+    # Llama 3.1-8B device perf: the two profiled cases plus tracy post-processing need ~19 min on a slow
+    # N150 VM episode (vm-109 2026-10-01); 20 cut the leg off after both cases had passed.
+    wh_n150: 30
+    wh_galaxy_perf: 70
+    # Llama 3.1-8B device perf on P150 timed out at 20 on 3 of 10 nights (10-25..11-03) on 3 different VMs.
+    bh_p150: 30
+    bh_galaxy: 25  # GLM-5.3-Flash layer decode profiles on a (2,4) block (PR #64931)
     bh_p300: 20
     bh_quietbox_2: 80
   demo:
-    wh_llmbox_perf: 1290
-    wh_galaxy: 345
-    wh_galaxy_perf: 150
-    bh_galaxy: 440
+    bh_galaxy: 470
+    # 2385 -> 2463 (+78, PR #64830): K3.1 synthetic suite 47 (traced DSA replay 12 of it), K3.1 L24 / L24-128k
+    # depth 45, K3 / K3.1 KV table rows 2 (94 min, 16 of it from existing headroom).
+    # +6: the Kimi-K3 KDA section bound 18 -> 24 min (18.1 min measured with an empty kernel cache).
+    # +2: Kimi-K3 MoonViT-V2 module job adds full-model small-image accuracy and traced perf (10 -> 12).
+    # +20 (PR #67237): the Kimi-K3 / K3.1 long-context accuracy 1M job (nightly and on dispatch with
+    # k3_accuracy_suite).
+    bh_sc1: 2445
+    bh_sc1_high_power: 534
+    bh_sc4: 60
     wh_n150: 500
     wh_n150_civ2: 300
     wh_n300: 600
@@ -357,26 +468,39 @@ models:
     wh_n300_perf: 200
     bh_p150: 250
     bh_p150_perf: 420
-    bh_p150b_civ2: 130
+    bh_p150b_civ2: 92
     bh_p150b_civ2_viommu: 50
     bh_loudbox: 1200
     bh_p300: 800
-    bh_quietbox_2: 280
+  # Request-behavior additions reserve declared job timeouts, not measured usage.
+  # See tests/model_behavior/README.md#ci-runtime-accounting for each delta.
+  # Trace allocation sweeps reserve twice the source e2e job time for diagnostics.
   sweep_tier1:
-    wh_n150: 30
-    wh_galaxy: 30
-    bh_p150: 30
+    wh_llmbox: 131
+    wh_n150: 52
+    wh_n150_civ2: 45
+    wh_galaxy: 40
+    wh_galaxy_perf: 265
+    bh_p150: 52
+    bh_p150b_civ2: 45
+    bh_quietbox_2: 609
+    bh_galaxy: 200  # +50: GLM-5.3-Flash seqlen sweep (PR #64931; two mesh-model loads from the shared cache)
   sweep_tier2:
     wh_n150: 30
-    wh_llmbox_perf: 60
-    bh_quietbox_2: 30
+    wh_llmbox_perf: 271
+    bh_quietbox_2: 75
     bh_p150: 30
+  vllm:
+    wh_galaxy_perf: 430
+    bh_quietbox_2: 310
+    wh_llmbox: 370
+    bh_loudbox: 320
+    bh_galaxy: 150  # Qwen3-32B 65 + GLM-5.3-Flash 85 (PR #64931)
+    wh_n150: 65
 umd:
   unit:
     wh_galaxy_perf: 35
   sanity:
-    wh_n150_civ2: 15
-    wh_n300_civ2: 15
     bh_p100a_civ2_viommu: 15
     bh_p150b_civ2_viommu: 15
 
@@ -384,5 +508,11 @@ syseng:
   integration:
     wh_n150_civ2: 34
     wh_n300_civ2: 36
-    bh_p100: 18
-    bh_p150b_civ2: 18
+    bh_p100: 20
+    bh_p150b_civ2: 30
+    bh_p300: 10
+
+gtm:
+  e2e:
+    wh_galaxy: 135
+    bh_galaxy: 135

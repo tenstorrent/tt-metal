@@ -2,18 +2,20 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tile.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
+#include "impl/buffers/circular_buffer.hpp"
 #include "impl/buffers/semaphore.hpp"
+#include "impl/experimental/blaze/named_kernel_args_impl.hpp"
 #include "tt_stl/overloaded.hpp"
 #include <tt_stl/reflection.hpp>
 
-#include <tt-metalium/experimental/tensor/mesh_tensor.hpp>
-#include <tt-metalium/experimental/tensor/tensor_types.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <bitset>
 
 namespace tt::tt_metal {
 
@@ -47,6 +49,12 @@ namespace {
 // (different kernels like reader/writer/compute can legitimately run on the same cores)
 std::vector<CoreRange> collect_all_kernel_core_ranges(const ProgramDescriptor& desc) {
     std::vector<CoreRange> all_ranges;
+    size_t total_ranges = 0;
+    for (const auto& kernel : desc.kernels) {
+        total_ranges += kernel.core_ranges.ranges().size();
+    }
+    all_ranges.reserve(total_ranges);
+
     for (const auto& kernel : desc.kernels) {
         for (const auto& range : kernel.core_ranges.ranges()) {
             all_ranges.push_back(range);
@@ -115,6 +123,9 @@ ProgramDescriptor merge_program_descriptors(const std::vector<ProgramDescriptor>
         for (const auto& cb : other.cbs) {
             result.cbs.push_back(cb);
         }
+
+        // One launch message per merged program, so one reload table; two different ones is an error.
+        result.reload_table = internal::merge_reload_tables(result.reload_table, other.reload_table);
     }
 
     // Custom program hash is invalidated after merge
@@ -136,6 +147,9 @@ static inline ttsl::hash::hash_t hash_kernel_descriptor(const KernelDescriptor& 
         kernel.compiler_include_paths,
         kernel.common_runtime_args.size(),
         kernel.runtime_args.size(),
+        // Blaze-only experimental named args (issue #50953): hash compile-time names/values
+        // and the runtime-arg schema. Runtime values do not affect the JIT build.
+        experimental::blaze::hash_named_args_schema(kernel.blaze_named_args),
         kernel.config.index(),
         kernel.config);
 }
@@ -162,7 +176,9 @@ static inline ttsl::hash::hash_t hash_cb_descriptor(const CBDescriptor& cb) {
     for (const auto& format_descriptor : cb.remote_format_descriptors) {
         ttsl::hash::hash_combine(hash, hash_cb_format_descriptor(format_descriptor));
     }
-    ttsl::hash::hash_combine(hash, cb.buffer != nullptr);
+    // Whether a buffer backs the CB, not which: it is bound at launch.
+    ttsl::hash::hash_combine(
+        hash, cb.buffer != nullptr || cb.tensor != nullptr || cb.experimental_options.globally_allocated_bound_later);
     ttsl::hash::hash_combine(hash, cb.global_circular_buffer != nullptr);
     return hash;
 }
@@ -173,6 +189,11 @@ static inline ttsl::hash::hash_t hash_semaphore_descriptor(const SemaphoreDescri
 }
 
 void apply_descriptor_runtime_args(Program& program, const ProgramDescriptor& desc) {
+    // Compare every merged count, including empty and omitted cores, before writing any arg.
+    for (uint32_t k = 0; k < desc.kernels.size(); ++k) {
+        experimental::blaze::validate_cached_runtime_arg_counts(program, desc.kernels[k], k);
+    }
+
     for (uint32_t k = 0; k < desc.kernels.size(); ++k) {
         const auto& kernel = desc.kernels[k];
         for (const auto& [core, args] : kernel.runtime_args) {
@@ -193,19 +214,43 @@ void apply_descriptor_runtime_args(Program& program, const ProgramDescriptor& de
                 common_args[i] = kernel.common_runtime_args[i];
             }
         }
+
+        ////////////////////////////////////////////////////////////
+        // Blaze-only experimental named args
+        // Removal is tracked by issue #50953
+        // process_named_args merged the named VALUES into the program's runtime
+        // args at construction, but they live outside the descriptor-visible
+        // runtime_args/common_runtime_args copied above, and the descriptor
+        // hashers intentionally exclude them from the cache key.  Re-apply the
+        // current descriptor's named values or a same-schema/different-values
+        // cache hit silently executes with the first invocation's values.
+        if (!kernel.blaze_named_args.empty()) {
+            experimental::blaze::apply_named_runtime_args(program, kernel, k);
+        }
+        ////////////////////////////////////////////////////////////
     }
 
     auto program_cbs = program.circular_buffers();
     for (uint32_t ci = 0; ci < static_cast<uint32_t>(desc.cbs.size()); ++ci) {
         const auto& cb_desc = desc.cbs[ci];
+        validate_cb_descriptor_backing(cb_desc);
+        const bool backed = cb_descriptor_is_backed(cb_desc);
         TT_FATAL(
-            !(cb_desc.buffer && cb_desc.tensor),
-            "CBDescriptor cannot specify both buffer and tensor as the globally-allocated backing storage");
+            backed == program_cbs[ci]->globally_allocated(),
+            "CB {} is {}backed by a buffer in the descriptor but {}in the program",
+            ci,
+            backed ? "" : "not ",
+            program_cbs[ci]->globally_allocated() ? "" : "not ");
         if (cb_desc.tensor) {
             Buffer* buf = cb_desc.tensor->mesh_buffer().get_reference_buffer();
             UpdateDynamicCircularBufferAddress(program, program_cbs[ci]->id(), *buf, cb_desc.address_offset);
         } else if (cb_desc.buffer) {
             UpdateDynamicCircularBufferAddress(program, program_cbs[ci]->id(), *cb_desc.buffer, cb_desc.address_offset);
+        } else {
+            TT_FATAL(
+                !cb_desc.experimental_options.globally_allocated_bound_later,
+                "CB {} is bound later but the descriptor names no buffer",
+                ci);
         }
     }
 }

@@ -4,7 +4,7 @@
 
 #include "conv2d_op_program_factory_common.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
-#include <umd/device/types/arch.hpp>
+#include <tt-umd/types/arch.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <optional>
@@ -12,9 +12,10 @@
 #include <unordered_map>
 #include <vector>
 #include <tt_stl/assert.hpp>
-#include "tt-metalium/constants.hpp"
-#include "tt-metalium/hal.hpp"
-#include "tt-metalium/tt_backend_api_types.hpp"
+#include <tt-metalium/utils/math.hpp>
+#include "tt-metalium/data_formats/tile_constants.hpp"
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include "tt-metalium/data_formats/data_format.hpp"
 #include "ttnn/operations/cb_utils.hpp"
 #include "ttnn/tensor/types.hpp"
 
@@ -52,6 +53,7 @@ uint32_t calculate_act_cb_size_with_reuse(
 }
 
 std::vector<CBInfo> get_cb_info(
+    const tt::tt_metal::distributed::MeshDevice& device,
     const DeviceComputeKernelConfig& compute_kernel_config,
     const Conv2dBlockConfig& block_config,
     const Conv2dParallelizationConfig& pconfig,
@@ -69,6 +71,8 @@ std::vector<CBInfo> get_cb_info(
     bool skip_act_cb_create,
     uint32_t input_channels_padded,
     std::optional<uint32_t> reader_indices_actual_page_size) {
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(device);
+    const tt::ARCH arch = device_props.arch();
     const uint32_t num_cbs = static_cast<uint32_t>(Conv2dCb::COUNT);
     std::vector<CBInfo> cb_info;
     cb_info.reserve(num_cbs);
@@ -87,7 +91,7 @@ std::vector<CBInfo> get_cb_info(
     const uint32_t input_tile_size = tt::tile_size(datatype_to_dataformat_converter(conv_input_dtype));
 
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
-        get_compute_kernel_config_args(tt::tt_metal::hal::get_arch(), compute_kernel_config);
+        get_compute_kernel_config_args(arch, compute_kernel_config);
 
     TT_FATAL(conv_config.weights_dtype.has_value(), "get_cb_info expects conv_config.weights_dtype to be already set");
     const tt::DataFormat weights_df = datatype_to_dataformat_converter(conv_config.weights_dtype.value());
@@ -107,23 +111,28 @@ std::vector<CBInfo> get_cb_info(
     const uint32_t padded_in_channels = weights_shape[2] / (kernel_size[0] * kernel_size[1]);
     const uint32_t num_blocks_act_h = per_core_out_matrix_height_ntiles / block_config.act_block_h_ntiles;
 
+    // is_split_reader_viable is only called when force_split_reader is unset: its tilize-cycle table has no
+    // entries for some output types (e.g. MX formats) and throws for them.
     const bool split_reader_enabled =
         is_split_reader_supported(sharding_scheme, is_1d_depthwise_conv, block_config.act_block_h_ntiles) &&
-        conv_config.force_split_reader.value_or(is_split_reader_viable(
-            sharding_scheme,
-            block_config.act_block_h_ntiles,
-            input_channels_padded,
-            kernel_size[1],
-            tt::tt_metal::hal::get_arch(),
-            input_datatype,
-            per_core_out_matrix_width_ntiles * block_config.act_block_w_ntiles,
-            weights_tile_size,
-            dilation[1],
-            num_blocks_act_h,
-            block_config.act_block_w_ntiles,
-            fp32_dest_acc_en,
-            output_datatype,
-            conv_config.enable_activation_reuse));
+        (conv_config.force_split_reader.has_value()
+             ? *conv_config.force_split_reader
+             : is_split_reader_viable(
+                   sharding_scheme,
+                   block_config.act_block_h_ntiles,
+                   input_channels_padded,
+                   kernel_size[1],
+                   arch,
+                   device_props.node_local_mem_alignment(),
+                   input_datatype,
+                   per_core_out_matrix_width_ntiles * block_config.act_block_w_ntiles,
+                   weights_tile_size,
+                   dilation[1],
+                   num_blocks_act_h,
+                   block_config.act_block_w_ntiles,
+                   fp32_dest_acc_en,
+                   output_datatype,
+                   conv_config.enable_activation_reuse));
 
     // Block dims
     if (!split_reader_enabled || is_1d_depthwise_conv) {
@@ -164,7 +173,13 @@ std::vector<CBInfo> get_cb_info(
         pconfig.per_core_out_matrix_height_ntile * pconfig.per_core_out_matrix_width_ntile;
 
     const bool coalesce_1d_depthwise_kw_reads = should_coalesce_1d_depthwise_conv_reads(
-        is_1d_depthwise_conv, sharding_scheme, input_channels_padded, kernel_size[1], dilation[1], input_datatype);
+        is_1d_depthwise_conv,
+        sharding_scheme,
+        input_channels_padded,
+        kernel_size[1],
+        dilation[1],
+        input_datatype,
+        arch);
     const uint32_t num_blocks_act_w = is_1d_depthwise_conv
                                           ? (coalesce_1d_depthwise_kw_reads ? 1 : kernel_size[0] * kernel_size[1])
                                           : weight_matrix_height_ntiles / block_config.act_block_w_ntiles;
@@ -212,19 +227,32 @@ std::vector<CBInfo> get_cb_info(
 
     // Matmul partials CB. 1D depthwise compute uses dest-reuse accumulation.
     //  - Single height block: it reuses out_cb directly for the read-back, so no partials CB
-    //    (0-page entry; allocate_cbs skips the device allocation).
+    //    (the 0-page entry is not emitted).
     //  - Multiple height blocks, non-coalesced: out_cb is the persistent sharded output and cannot
     //    double as the dest-reuse scratch across blocks, so allocate a dedicated scratch CB in the
     //    output data format.
     const bool depthwise_dest_reuse_scratch = is_1d_depthwise_conv &&
                                               sharding_scheme == TensorMemoryLayout::HEIGHT_SHARDED &&
                                               !coalesce_1d_depthwise_kw_reads && num_blocks_act_h > 1;
+    const bool partials_use_output_cb =
+        !untilize_out && partial_dtype == output_datatype && !is_1d_depthwise_conv && arch != tt::ARCH::QUASAR;
+    // This must match the compute kernel's out_block_num_tiles. Both factories pass one full per-core output-width
+    // block to compute, so dedicated partials storage is exactly one output block reused through ordinary CB FIFO
+    // wraparound. When formats allow output aliasing, only the final block of the existing output allocation is used.
+    const uint32_t output_block_num_tiles = block_config.act_block_h_ntiles * per_core_out_matrix_width_ntiles;
+    TT_FATAL(
+        is_1d_depthwise_conv || output_block_num_tiles <= per_core_out_ntiles,
+        "Conv2d output block size {} exceeds the per-core output size {}",
+        output_block_num_tiles,
+        per_core_out_ntiles);
     cb_info.emplace_back(CBInfo{
         .name = Conv2dCb::MATMUL_PARTIALS,
         .num_pages =
-            depthwise_dest_reuse_scratch ? act_block_num_tiles : (is_1d_depthwise_conv ? 0 : per_core_out_ntiles),
+            depthwise_dest_reuse_scratch ? act_block_num_tiles : (is_1d_depthwise_conv ? 0 : output_block_num_tiles),
         .page_size = depthwise_dest_reuse_scratch ? output_tile_size : partial_tile_size,
-        .is_globally_allocated = (!untilize_out && partial_dtype == output_datatype && !is_1d_depthwise_conv),
+        .is_globally_allocated = partials_use_output_cb,
+        .address_offset =
+            partials_use_output_cb ? (per_core_out_ntiles - output_block_num_tiles) * output_tile_size : 0,
         .data_format = depthwise_dest_reuse_scratch ? output_df : partial_df});
 
     const bool overlap_im2col_cb =
@@ -348,58 +376,6 @@ std::vector<CBInfo> get_cb_info(
     return cb_info;
 }
 
-void allocate_cbs(
-    std::vector<CBInfo>& cb_info,
-    tt::tt_metal::Program& program,
-    const std::variant<CoreCoord, CoreRange, CoreRangeSet>& all_cores,
-    const Tensor& input_tensor,
-    const Tensor& output_tensor,
-    const Tensor& l1_indices_tensor) {
-    uint32_t cb_index = 0;
-    for (auto& cb : cb_info) {
-        if (cb.num_pages == 0) {
-            // Skip circular buffers with zero pages
-            continue;
-        }
-
-        // cbs for sharded tensors.
-        Buffer* buffer = nullptr;
-        if (cb.is_globally_allocated) {
-            if (cb.name == Conv2dCb::ACT_SHARDED) {
-                buffer = input_tensor.buffer();
-            } else if (cb.name == Conv2dCb::OUT || cb.name == Conv2dCb::MATMUL_PARTIALS) {
-                buffer = output_tensor.buffer();
-            } else if (cb.name == Conv2dCb::READER_INDICES) {
-                buffer = l1_indices_tensor.buffer();
-            } else {
-                TT_THROW(
-                    "Unexpected circular buffer name {}. Expected one of: SHARDED_ACT_CB, OUT0_CB, READER_INDICES_CB",
-                    enchantum::to_string(cb.name));
-            }
-        }
-
-        std::tie(cb.index, cb.handle) =
-            tt::tt_metal::create_cb(cb_index++, program, all_cores, cb.page_size, cb.num_pages, cb.data_format, buffer);
-        log_trace(
-            tt::LogOp,
-            "Allocated circular buffer {} with index {}, num pages {}, page size {}, globally allocated: {}",
-            enchantum::to_string(cb.name),
-            cb.index,
-            cb.num_pages,
-            cb.page_size,
-            cb.is_globally_allocated);
-    }
-
-    for (auto& cb : cb_info) {
-        if (cb.overlapped_by_cb.has_value()) {
-            // If this CB is overlapped by another CB, set the handle to the overlapped CB's handle
-            const CBInfo& overlapped_cb = get_cb_info_by_name(cb_info, cb.overlapped_by_cb.value());
-            cb.handle = overlapped_cb.handle;
-            cb.index = overlapped_cb.index;
-        }
-    }
-}
-
 const CBInfo& get_cb_info_by_name(const std::vector<CBInfo>& cb_info, Conv2dCb cb_name) {
     auto it = std::find_if(cb_info.begin(), cb_info.end(), [cb_name](const CBInfo& cb) { return cb.name == cb_name; });
     return *it;
@@ -416,9 +392,9 @@ CBInfo& access_cb_info_by_name(const std::vector<CBInfo>& cb_info, Conv2dCb cb_n
  * - Linear growth until reaching peak performance
  * - Constant peak rate for larger transfers
  */
-static float get_local_l1_noc_transfer_rate(uint32_t transfer_size_bytes, tt::ARCH arch) {
+static float get_local_l1_noc_transfer_rate(uint32_t transfer_size_bytes, tt::ARCH arch, uint32_t l1_alignment) {
     // Minimum NOC transfer size that was benchmarked
-    const uint32_t min_transfer_size_bytes = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t min_transfer_size_bytes = l1_alignment;
 
     // Architecture-specific performance characteristics
     struct NocPerformanceParams {
@@ -454,9 +430,9 @@ static float get_local_l1_noc_transfer_rate(uint32_t transfer_size_bytes, tt::AR
  * - Linear growth until reaching peak performance
  * - Constant peak rate for larger transfers
  */
-static float get_all_dram_noc_transfer_rate(uint32_t transfer_size_bytes, tt::ARCH arch) {
+static float get_all_dram_noc_transfer_rate(uint32_t transfer_size_bytes, tt::ARCH arch, uint32_t l1_alignment) {
     // Minimum NOC transfer size that was benchmarked
-    const uint32_t min_transfer_size_bytes = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t min_transfer_size_bytes = l1_alignment;
 
     // Architecture-specific performance characteristics
     struct NocPerformanceParams {
@@ -492,9 +468,10 @@ static float get_all_dram_noc_transfer_rate(uint32_t transfer_size_bytes, tt::AR
  * - Linear growth until reaching peak performance
  * - Constant peak rate for larger transfers
  */
-static float get_mcast_many_l1_linked_noc_transfer_rate(uint32_t transfer_size_bytes, tt::ARCH arch) {
+static float get_mcast_many_l1_linked_noc_transfer_rate(
+    uint32_t transfer_size_bytes, tt::ARCH arch, uint32_t l1_alignment) {
     // Minimum NOC transfer size that was benchmarked
-    const uint32_t min_transfer_size_bytes = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t min_transfer_size_bytes = l1_alignment;
 
     // Architecture-specific performance characteristics
     struct NocPerformanceParams {
@@ -630,6 +607,7 @@ bool is_split_reader_viable(
     uint32_t input_channels_padded,
     uint32_t kernel_width,
     tt::ARCH arch,
+    uint32_t l1_alignment,
     DataType input_datatype,
     uint32_t weights_block_ntiles,
     uint32_t weights_tile_size,
@@ -659,7 +637,8 @@ bool is_split_reader_viable(
     const uint32_t noc_transfer_unit_bytes = input_bytes_per_element * input_channels_padded * coallesced_read_channels;
 
     // Get transfer rate in GB/s for local L1-to-L1 NoC transfers
-    const float noc_local_l1_transfer_rate_gbps = get_local_l1_noc_transfer_rate(noc_transfer_unit_bytes, arch);
+    const float noc_local_l1_transfer_rate_gbps =
+        get_local_l1_noc_transfer_rate(noc_transfer_unit_bytes, arch, l1_alignment);
 
     // Calculate total activation data size in bytes
     const uint32_t activation_data_bytes = input_bytes_per_element * act_block_h_ntiles * tt::constants::TILE_HEIGHT *
@@ -673,8 +652,8 @@ bool is_split_reader_viable(
     const uint32_t weight_data_bytes = weights_tile_size * weights_block_ntiles;
 
     // Get transfer rates in GB/s for DRAM-to-L1 and L1-to-L1 multicast
-    const float noc_mcast_rate_gbps = get_mcast_many_l1_linked_noc_transfer_rate(weight_data_bytes, arch);
-    const float noc_dram_rate_gbps = get_all_dram_noc_transfer_rate(weights_tile_size, arch);
+    const float noc_mcast_rate_gbps = get_mcast_many_l1_linked_noc_transfer_rate(weight_data_bytes, arch, l1_alignment);
+    const float noc_dram_rate_gbps = get_all_dram_noc_transfer_rate(weights_tile_size, arch, l1_alignment);
 
     // Weight transfer involves both DRAM read and multicast (sequential operations)
     // Convert to cycles: bytes * (1/dram_rate + 1/mcast_rate) * GHz = cycles
@@ -743,6 +722,7 @@ static conv_op_l1_usage predicted_conv2d_l1_usage(
     const std::array<uint32_t, 2> shard_shape = input_tensor_a.shard_spec().value().shape;
     const uint32_t input_channels_padded = shard_shape[1];
     return calculate_L1_usage(
+        *input_tensor_a.device(),
         compute_kernel_config,
         block_config,
         parallelization_config,
@@ -779,7 +759,6 @@ void emit_cb_descriptors(
     uint32_t cb_index = 0;
     for (auto& cb : cb_info) {
         if (cb.num_pages == 0) {
-            // Skip circular buffers with zero pages (matches allocate_cbs behavior).
             continue;
         }
 
@@ -800,7 +779,7 @@ void emit_cb_descriptors(
 
         cb.index = cb_index++;
         desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-            .total_size = cb.num_pages * cb.page_size,
+            .total_size = cb.cb_size_per_core(),
             .core_ranges = all_cores_set,
             .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
                 .buffer_index = static_cast<uint8_t>(cb.index),
@@ -808,6 +787,7 @@ void emit_cb_descriptors(
                 .page_size = cb.page_size,
             }}},
             .buffer = buffer,
+            .address_offset = cb.address_offset,
         });
     }
 

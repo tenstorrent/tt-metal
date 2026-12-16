@@ -7,8 +7,8 @@
 #include <optional>
 #include <variant>
 
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operation.hpp"
@@ -22,7 +22,7 @@ namespace ttnn::prim {
 struct RingDistributedSdpaDeviceOperation {
     using operation_attributes_t = RingDistributedSDPAParams;
     using tensor_args_t = RingDistributedSDPAInputs;
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
     struct RingDistributedSdpaProgramFactory {

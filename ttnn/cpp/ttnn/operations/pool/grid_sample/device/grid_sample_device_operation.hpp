@@ -6,12 +6,12 @@
 
 #include <optional>
 #include <variant>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/core/core.hpp"
 
 #include "ttnn/device_operation.hpp"
-#include <tt-metalium/global_circular_buffer.hpp>
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
 #include "ttnn/operations/pool/grid_sample/device/grid_sample_device_operation_types.hpp"
 
 namespace ttnn::prim {
@@ -33,7 +33,7 @@ struct GridSampleNearestProgramFactory {
 struct GridSampleOperation {
     using operation_attributes_t = GridSampleParams;
     using tensor_args_t = GridSampleInputs;
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
     using program_factory_t = std::variant<GridSampleBilinearProgramFactory, GridSampleNearestProgramFactory>;
 

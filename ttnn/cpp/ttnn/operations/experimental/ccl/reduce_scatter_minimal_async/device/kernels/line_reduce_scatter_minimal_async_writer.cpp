@@ -2,7 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/noc_semaphore.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "cpp/ttnn/operations/ccl/kernel_common/sharding_addrgen.hpp"
@@ -11,13 +16,14 @@
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp"
-#include "tt_metal/tools/profiler/kernel_profiler.hpp"
+#include "api/debug/kernel_profiler.hpp"
 #include "tt_metal/fabric/hw/inc/linear/addrgen_api.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
 #include <cstdint>
 #include <utility>
+#include "api/tensor/noc_traits.h"
 
 using address_t = uint32_t;
 using ttnn::ccl::Topology;
@@ -33,11 +39,11 @@ constexpr uint32_t cb_reader_output_id = get_compile_time_arg_val(2);
 constexpr uint32_t tile_granularity = get_compile_time_arg_val(3);
 constexpr uint32_t page_size = get_compile_time_arg_val(4);
 constexpr uint32_t contig_pages_advanced = get_compile_time_arg_val(5);
-constexpr uint32_t input_num_pages = get_compile_time_arg_val(6);
-constexpr uint32_t input_batch_num_pages = get_compile_time_arg_val(7);
-constexpr uint32_t input_channel_num_pages = get_compile_time_arg_val(8);
-constexpr uint32_t output_batch_num_pages = get_compile_time_arg_val(9);
-constexpr uint32_t output_channel_num_pages = get_compile_time_arg_val(10);
+constexpr uint32_t ct_input_num_pages = get_compile_time_arg_val(6);
+constexpr uint32_t ct_input_batch_num_pages = get_compile_time_arg_val(7);
+constexpr uint32_t ct_input_channel_num_pages = get_compile_time_arg_val(8);
+constexpr uint32_t ct_output_batch_num_pages = get_compile_time_arg_val(9);
+constexpr uint32_t ct_output_channel_num_pages = get_compile_time_arg_val(10);
 constexpr uint32_t input_tensor_B = get_compile_time_arg_val(11);
 constexpr uint32_t input_tensor_Wt = get_compile_time_arg_val(12);
 constexpr uint32_t slice_C = get_compile_time_arg_val(13);
@@ -47,11 +53,15 @@ constexpr uint32_t dim = get_compile_time_arg_val(16);
 constexpr bool sync_with_other_direction = get_compile_time_arg_val(17);
 constexpr uint8_t fabric_mux_num_buffers_per_channel = get_compile_time_arg_val(18);
 constexpr size_t fabric_mux_channel_buffer_size_bytes = get_compile_time_arg_val(19);
-constexpr size_t fabric_mux_status_address = get_compile_time_arg_val(20);
-constexpr size_t fabric_mux_termination_signal_address = get_compile_time_arg_val(21);
+// The mux sits in program-local L1: its addresses here and in the runtime args are offsets from the map
+// address it publishes in semaphore fabric_mux_l1_base_semaphore_id.
+constexpr uint32_t fabric_mux_l1_base_semaphore_id = get_compile_time_arg_val(20);
+constexpr size_t fabric_mux_termination_signal_offset = get_compile_time_arg_val(21);
 constexpr uint32_t num_mux_clients = get_compile_time_arg_val(22);
+constexpr uint32_t barrier_target_count = get_compile_time_arg_val(23);
+constexpr bool runtime_rows = get_compile_time_arg_val(24);
 
-constexpr uint32_t num_ct_args = 23;
+constexpr uint32_t num_ct_args = 25;
 
 constexpr ccl_routing_utils::line_unicast_route_info_t forward_unicast_route_info =
     ccl_routing_utils::get_line_unicast_route_info_from_args<num_ct_args>();
@@ -81,16 +91,16 @@ void kernel_main() {
     ///////////////////////////////////////////////////
 
     uint32_t arg_idx = 0;
-    address_t intermediate_address = get_arg_val<address_t>(arg_idx++);
-    address_t output_address = get_arg_val<address_t>(arg_idx++);
+    address_t intermediate_address = get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::intermediate);
+    address_t output_address = get_common_arg_val<address_t>(ttnn::ccl::ReduceScatterCommonArgs::output);
     const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    size_t out_ready_sem = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t fwd_bwd_sem_addr = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
+    size_t out_ready_sem = get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::semaphore_0);
+    Semaphore<> fwd_bwd_sem(get_arg_val<uint32_t>(arg_idx++));
     uint32_t opposite_core_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
     uint32_t opposite_core_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
     bool use_barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    size_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);
+    size_t barrier_sem = get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::barrier);
     const bool is_forward = get_arg_val<uint32_t>(arg_idx++);
     const bool is_first_device_in_direction = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t num_targets_in_direction = get_arg_val<uint32_t>(arg_idx++);
@@ -100,17 +110,20 @@ void kernel_main() {
     const uint32_t start_row_offset = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t start_tiles_read = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t start_tiles_to_read = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t worker_id = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t num_workers = get_arg_val<uint32_t>(arg_idx++);
     bool mux_connection_valid = get_arg_val<uint32_t>(arg_idx++) == 1;
     const bool is_termination_master = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t fabric_mux_x = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t fabric_mux_y = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_channel_base_address = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_connection_info_address = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_connection_handshake_address = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_flow_control_address = get_arg_val<uint32_t>(arg_idx++);
-    const size_t fabric_mux_buffer_index_address = get_arg_val<uint32_t>(arg_idx++);
+    const size_t fabric_mux_channel_base_offset = get_arg_val<uint32_t>(arg_idx++);
+    const size_t fabric_mux_connection_info_offset = get_arg_val<uint32_t>(arg_idx++);
+    const size_t fabric_mux_connection_handshake_offset = get_arg_val<uint32_t>(arg_idx++);
+    const size_t fabric_mux_flow_control_offset = get_arg_val<uint32_t>(arg_idx++);
+    const size_t fabric_mux_buffer_index_offset = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t fabric_mux_channel_id = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t termination_sync_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
+    uint32_t termination_sync_id = get_arg_val<uint32_t>(arg_idx++);
+    uint32_t termination_sync_address = get_semaphore(termination_sync_id);
     uint32_t local_fabric_mux_status_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_flow_control_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_teardown_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
@@ -119,7 +132,8 @@ void kernel_main() {
     uint32_t termination_master_noc_y = get_arg_val<uint32_t>(arg_idx++);
 
     const auto& unicast_route_info = (is_forward) ? forward_unicast_route_info : backward_unicast_route_info;
-    const auto& multicast_route_info = (is_forward) ? forward_multicast_route_info : backward_multicast_route_info;
+    [[maybe_unused]] const auto& multicast_route_info =
+        (is_forward) ? forward_multicast_route_info : backward_multicast_route_info;
 
     constexpr uint32_t ct_idx =
         num_ct_args + 2 * (ccl_routing_utils::num_line_unicast_args + ccl_routing_utils::num_line_multicast_args);
@@ -174,30 +188,33 @@ void kernel_main() {
 
     tt::tt_fabric::WorkerToFabricMuxSender<fabric_mux_num_buffers_per_channel>* mux_connection_handle;
     tt::tt_fabric::WorkerToFabricMuxSender<fabric_mux_num_buffers_per_channel> mux_connection;
+    uint32_t fabric_mux_l1_base = 0;
     if (mux_connection_valid) {
-        mux_connection = tt::tt_fabric::build_connection_to_fabric_endpoint<fabric_mux_num_buffers_per_channel>(
-            fabric_mux_x,
-            fabric_mux_y,
-            fabric_mux_channel_id,
-            fabric_mux_num_buffers_per_channel,
-            fabric_mux_channel_buffer_size_bytes,
-            fabric_mux_channel_base_address,
-            fabric_mux_connection_info_address,
-            fabric_mux_connection_handshake_address,
-            fabric_mux_flow_control_address,
-            fabric_mux_buffer_index_address,
-            local_flow_control_address,
-            local_teardown_address,
-            local_buffer_index_address);
+        // Waits for the mux to be ready to accept connections.
+        mux_connection =
+            tt::tt_fabric::build_connection_to_program_local_fabric_mux<fabric_mux_num_buffers_per_channel>(
+                fabric_mux_x,
+                fabric_mux_y,
+                fabric_mux_channel_id,
+                fabric_mux_num_buffers_per_channel,
+                fabric_mux_channel_buffer_size_bytes,
+                fabric_mux_l1_base_semaphore_id,
+                fabric_mux_channel_base_offset,
+                fabric_mux_connection_info_offset,
+                fabric_mux_connection_handshake_offset,
+                fabric_mux_flow_control_offset,
+                fabric_mux_buffer_index_offset,
+                local_flow_control_address,
+                local_teardown_address,
+                local_buffer_index_address,
+                local_fabric_mux_status_address,
+                fabric_mux_l1_base);
         mux_connection_handle = &mux_connection;
     } else {
         mux_connection_handle = nullptr;
     }
 
     if (mux_connection_valid) {
-        // need to wait for fabric mux to be ready to accept connections
-        tt::tt_fabric::wait_for_fabric_endpoint_ready(
-            fabric_mux_x, fabric_mux_y, fabric_mux_status_address, local_fabric_mux_status_address);
         tt::tt_fabric::fabric_client_connect_start(*mux_connection_handle);
     }
 
@@ -205,42 +222,39 @@ void kernel_main() {
         tt::tt_fabric::fabric_client_connect_finish(*mux_connection_handle);
     }
 
+    Noc noc_obj;
+    CircularBuffer cb_compute_output(cb_compute_output_id);
+    CircularBuffer cb_reader_output(cb_reader_output_id);
+
     auto pkt_scatter_hdr = PacketHeaderPool::allocate_header();
     auto pkt_unicast_hdr = PacketHeaderPool::allocate_header();
     auto pkt_hdr_seminc = PacketHeaderPool::allocate_header();
 
     if (use_barrier_sem) {
         if (num_targets_in_direction) {
-            ccl_routing_utils::fabric_set_line_multicast_route(pkt_hdr_seminc, multicast_route_info);
-            fabric_multicast_noc_unicast_atomic_inc_set_state<
+            // Use neighbor unicast instead of multicast to support reshaped 'logical linear' mesh devices
+            ccl_routing_utils::fabric_set_line_unicast_route(pkt_hdr_seminc, unicast_route_info);
+            fabric_unicast_noc_unicast_atomic_inc_set_state<
                 UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
                 pkt_hdr_seminc,
-                static_cast<uint8_t>(multicast_route_info.start_distance_in_hops),
-                static_cast<uint8_t>(multicast_route_info.range_hops),
+                static_cast<uint8_t>(unicast_route_info.distance_in_hops),
                 tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
                     0,                           // ignore
                     static_cast<uint32_t>(1)});  // increment 1
 
-            // multicast to both the forward and backward worker on all devices in your line that your write to
-            // device going in the same direction
-            uint64_t same_direction_barrier_sem_noc_addr_in_pkt =
-                safe_get_noc_addr(out_ready_sem_noc0_x, out_ready_sem_noc0_y, barrier_sem, 0);
-            fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
-                mux_connection_handle,
-                pkt_hdr_seminc,
-                tt::tt_fabric::NocUnicastAtomicIncCommandHeader{same_direction_barrier_sem_noc_addr_in_pkt, 0});
-
-            // device going in the opposite direction
             uint64_t opposite_direction_barrier_sem_noc_addr_in_pkt =
                 safe_get_noc_addr(opposite_core_sem_noc0_x, opposite_core_sem_noc0_y, barrier_sem, 0);
-            fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
+            fabric_unicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
                 mux_connection_handle,
                 pkt_hdr_seminc,
                 tt::tt_fabric::NocUnicastAtomicIncCommandHeader{opposite_direction_barrier_sem_noc_addr_in_pkt, 0});
-        }
 
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), ring_size - 1);
-        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 0);
+            // Exactly one increment arrives: the two workers sharing a link (Dk forward and Dk+1
+            // backward) handshake with each other, so the target is structurally 1 and does not
+            // depend on barrier_target_count.
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 1);
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), 0);
+        }
     }
 
     uint64_t out_ready_sem_noc_addr_in_pkt =
@@ -271,7 +285,31 @@ void kernel_main() {
                 static_cast<uint32_t>(1)});  // increment 1
     }
 
-    const uint32_t intermediate_full_offset = is_forward ? 0 : input_num_pages;
+    uint32_t input_num_pages = ct_input_num_pages;
+    uint32_t input_batch_num_pages = ct_input_batch_num_pages;
+    uint32_t input_channel_num_pages = ct_input_channel_num_pages;
+    uint32_t output_batch_num_pages = ct_output_batch_num_pages;
+    uint32_t output_channel_num_pages = ct_output_channel_num_pages;
+    uint32_t tiles_read_begin = start_tiles_read;
+    uint32_t tiles_read_end = start_tiles_to_read;
+    uint32_t pages_in_row_begin = start_pages_read_in_row;
+    uint32_t row_offset_begin = start_row_offset;
+    uint32_t intermediate_full_offset = is_forward ? 0 : input_num_pages;
+    if constexpr (runtime_rows) {
+        const uint32_t input_Ht = get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::input_Ht);
+        const uint32_t intermediate_half_pages =
+            get_common_arg_val<uint32_t>(ttnn::ccl::ReduceScatterCommonArgs::intermediate_half_pages);
+        input_num_pages = input_Ht * input_tensor_Wt;
+        input_batch_num_pages = input_num_pages;
+        input_channel_num_pages = input_num_pages;
+        output_channel_num_pages = input_Ht * slice_Wt;
+        output_batch_num_pages = output_channel_num_pages;
+        tiles_read_begin = ttnn::runtime_length::balanced_start(worker_id, output_channel_num_pages, num_workers);
+        tiles_read_end = ttnn::runtime_length::balanced_end(worker_id, output_channel_num_pages, num_workers);
+        pages_in_row_begin = tiles_read_begin % slice_Wt;
+        row_offset_begin = tiles_read_begin / slice_Wt * input_tensor_Wt;
+        intermediate_full_offset = is_forward ? 0 : intermediate_half_pages;
+    }
 
     uint32_t chunk_count = 0;
     for (uint32_t b = 0; b < input_tensor_B; b++) {
@@ -279,7 +317,7 @@ void kernel_main() {
 
         uint32_t batch_offset = input_batch_num_pages * b;
         for (uint32_t iter = 0; iter < num_targets_in_direction; ++iter) {
-            const uint32_t cb_output_id = is_first_device_in_direction ? cb_reader_output_id : cb_compute_output_id;
+            CircularBuffer& cb_output = is_first_device_in_direction ? cb_reader_output : cb_compute_output;
             chunk_count = 0;
 
             uint32_t intermediate_tile_id_start;
@@ -294,19 +332,19 @@ void kernel_main() {
                 ASSERT(false);
             }
             for (uint32_t c = 0; c < slice_C; ++c) {
-                uint32_t intermediate_pages_read_in_row = start_pages_read_in_row;
-                uint32_t intermediate_row_offset = start_row_offset;
+                uint32_t intermediate_pages_read_in_row = pages_in_row_begin;
+                uint32_t intermediate_row_offset = row_offset_begin;
 
-                uint32_t tiles_read = start_tiles_read;
-                uint32_t tiles_to_read = start_tiles_to_read;
+                uint32_t tiles_read = tiles_read_begin;
+                uint32_t tiles_to_read = tiles_read_end;
 
                 // Write to remote intermediate buffer
                 while (tiles_read < tiles_to_read) {
                     uint32_t tiles_remaining_to_read = tiles_to_read - tiles_read;
                     uint32_t num_pages_to_read = std::min(tiles_remaining_to_read, tile_granularity);
 
-                    cb_wait_front(cb_output_id, tile_granularity);
-                    size_t l1_read_addr = get_read_ptr(cb_output_id);
+                    cb_output.wait_front(tile_granularity);
+                    size_t l1_read_addr = cb_output.get_read_ptr();
                     for (uint32_t j = 0; j < num_pages_to_read; j += contig_pages_advanced) {
                         uint32_t num_pages_to_write = std::min(contig_pages_advanced, num_pages_to_read - j);
 
@@ -349,10 +387,10 @@ void kernel_main() {
                         } else {
                             ASSERT(false);
                         }
-                        noc_async_writes_flushed();
+                        noc_obj.async_writes_flushed();
                         tiles_read += num_pages_to_write;
                     }
-                    cb_pop_front(cb_output_id, tile_granularity);
+                    cb_output.pop_front(tile_granularity);
 
                     chunk_count++;
                     if (chunk_count % chunks_per_sync == 0) {
@@ -387,60 +425,59 @@ void kernel_main() {
             // Write output
             uint32_t output_tile_id_start = b * output_batch_num_pages;
             for (uint32_t c = 0; c < slice_C; ++c) {
-                uint32_t tiles_read = start_tiles_read;
-                uint32_t tiles_to_read = start_tiles_to_read;
+                uint32_t tiles_read = tiles_read_begin;
+                uint32_t tiles_to_read = tiles_read_end;
 
                 while (tiles_read < tiles_to_read) {
                     uint32_t tiles_remaining_to_read = tiles_to_read - tiles_read;
                     uint32_t num_pages_to_read = std::min(tiles_remaining_to_read, tile_granularity);
 
-                    cb_wait_front(cb_compute_output_id, tile_granularity);
-                    size_t l1_read_addr = get_read_ptr(cb_compute_output_id);
+                    cb_compute_output.wait_front(tile_granularity);
+                    uint32_t l1_read_addr = cb_compute_output.get_read_ptr();
                     for (uint32_t j = 0; j < num_pages_to_read; ++j) {
                         uint32_t output_tile_id = output_tile_id_start + tiles_read;
-                        uint64_t local_noc_addr = output_addrgen.get_noc_addr(output_tile_id);
-                        noc_async_write(l1_read_addr, local_noc_addr, page_size);
+                        uint64_t noc_write_addr = output_addrgen.get_noc_addr(output_tile_id);
+                        noc_async_write(l1_read_addr, noc_write_addr, page_size);
                         l1_read_addr += page_size;
                         tiles_read++;
                     }
 
                     if (detail::do_forward_sync(is_forward)) {
-                        noc_async_write_barrier();
+                        noc_obj.async_write_barrier();
                     } else {
-                        noc_async_writes_flushed();
+                        noc_obj.async_writes_flushed();
                     }
-                    cb_pop_front(cb_compute_output_id, tile_granularity);
+                    cb_compute_output.pop_front(tile_granularity);
                     if (detail::do_forward_sync(is_forward)) {
                         // Tell local backwards reader that it can proceed
-                        uint64_t fwd_bwd_sem_noc_addr =
-                            safe_get_noc_addr(opposite_core_sem_noc0_x, opposite_core_sem_noc0_y, fwd_bwd_sem_addr, 0);
-                        noc_semaphore_inc(fwd_bwd_sem_noc_addr, 1);
+                        fwd_bwd_sem.up(noc_obj, opposite_core_sem_noc0_x, opposite_core_sem_noc0_y, 1);
                     }
                 }
                 output_tile_id_start += output_channel_num_pages;
             }
-            noc_async_write_barrier();
+            noc_obj.async_write_barrier();
         }
     }
 
-    noc_async_write_barrier();
-    noc_async_atomic_barrier();
+    noc_obj.async_write_barrier();
+    noc_obj.async_atomic_barrier();
 
     if (mux_connection_valid) {
         tt::tt_fabric::fabric_client_disconnect(*mux_connection_handle);
 
         if (is_termination_master) {
-            auto* termination_sync_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(termination_sync_address);
-            noc_semaphore_wait(termination_sync_ptr, num_mux_clients - 1);
-            tt::tt_fabric::fabric_endpoint_terminate(fabric_mux_x, fabric_mux_y, fabric_mux_termination_signal_address);
+            Semaphore<> termination_sync(termination_sync_id);
+            termination_sync.wait(num_mux_clients - 1);
+            tt::tt_fabric::fabric_endpoint_terminate(
+                fabric_mux_x, fabric_mux_y, fabric_mux_l1_base + fabric_mux_termination_signal_offset);
         } else {
             uint64_t dest_addr =
                 safe_get_noc_addr(termination_master_noc_x, termination_master_noc_y, termination_sync_address, 0);
             noc_semaphore_inc(dest_addr, 1);
-            noc_async_atomic_barrier();
+            noc_obj.async_atomic_barrier();
         }
     }
 
-    noc_async_write_barrier();
-    noc_async_atomic_barrier();
+    noc_obj.async_write_barrier();
+    noc_obj.async_atomic_barrier();
 }

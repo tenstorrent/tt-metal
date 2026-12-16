@@ -5,18 +5,20 @@
 #include <vector>
 #include <gtest/gtest.h>
 
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "debug_tools_fixture.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 namespace tt::tt_metal {
 
@@ -28,7 +30,6 @@ protected:
     bool is_quasar{false};
     uint32_t l1_unreserved_base{0};
     std::shared_ptr<distributed::MeshDevice> mesh_device;
-    IDevice* device{nullptr};
     uint32_t num_dms_{0};
 
     void SetUp() override {
@@ -38,7 +39,6 @@ protected:
         }
         MeshWatcherFixture::SetUp();
         mesh_device = devices_[0];
-        device = mesh_device->get_devices()[0];
         num_dms_ = MetalContext::instance().hal().get_processor_types_count(HalProgrammableCoreType::TENSIX, 0);
         is_quasar = arch_ == tt::ARCH::QUASAR;
         // On Quasar, DM0/DM1 are reserved for internal use; user kernels can only land on DM2..DM7.
@@ -46,7 +46,7 @@ protected:
             constexpr uint32_t kQuasarReservedDmCores = 2;
             num_dms_ -= kQuasarReservedDmCores;
         }
-        l1_unreserved_base = device->allocator()->get_base_allocator_addr(HalMemType::L1);
+        l1_unreserved_base = mesh_device->allocator()->get_base_allocator_addr(HalMemType::L1);
     }
     // Common test data
     const std::vector<uint32_t> default_rtas{0xAAAAAAAA, 0xBBBBBBBB, 0xCCCCCCCC, 0xDDDDDDDD, 0xEEEEEEEE};
@@ -63,7 +63,7 @@ protected:
         const uint32_t total_size = (2 + expected_rtas.size() + expected_crtas.size()) * sizeof(uint32_t);
         std::vector<uint32_t> read_result;
 
-        tt::tt_metal::detail::ReadFromDeviceL1(device, core, l1_unreserved_base, total_size, read_result);
+        slow_dispatch::ReadFromL1(*mesh_device, core, l1_unreserved_base, total_size, read_result);
 
         // Validate counts
         EXPECT_EQ(read_result[0], expected_rtas.size());
@@ -136,42 +136,45 @@ TEST_F(RTATestFixture, SentinelPatternHandlingAndMissingRTADetection) {
         // Zero-init the L1 scratch space on all cores (both DM and compute regions)
         std::vector<uint32_t> zero_init(4, 0);  // 2 words for DM + 2 words for TRISC0
         for (const auto& core : core_range) {
-            tt::tt_metal::detail::WriteToDeviceL1(device, core, l1_unreserved_base, zero_init);
-            tt::tt_metal::detail::WriteToDeviceL1(device, core, compute_scratch_addr, zero_init);
+            slow_dispatch::WriteToL1(*mesh_device, core, l1_unreserved_base, zero_init);
+            slow_dispatch::WriteToL1(*mesh_device, core, compute_scratch_addr, zero_init);
         }
 
-        const experimental::KernelSpecName DM_KERNEL_NAME{"zero_arg_dm"};
-        const experimental::KernelSpecName COMPUTE_KERNEL_NAME{"zero_arg_compute"};
+        const KernelSpecName DM_KERNEL_NAME{"zero_arg_dm"};
+        const KernelSpecName COMPUTE_KERNEL_NAME{"zero_arg_compute"};
 
-        experimental::KernelSpec dm_spec{
+        KernelSpec dm_spec{
             .unique_id = DM_KERNEL_NAME,
             .source = rta_crta_kernel_path,
             .num_threads = 1,
             .compile_time_args = {{"l1_scratch_addr", l1_unreserved_base}},
             .hw_config =
-                experimental::DataMovementHardwareConfig{
-                    .gen1_config =
-                        experimental::DataMovementHardwareConfig::Gen1Config{
-                            .processor = DataMovementProcessor::RISCV_0}},
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = DataMovementProcessor::RISCV_0,
+                            .noc = NOC::NOC_0,
+                        },
+                },
         };
-        experimental::KernelSpec compute_spec{
+        KernelSpec compute_spec{
             .unique_id = COMPUTE_KERNEL_NAME,
             .source = rta_crta_kernel_path,
             .num_threads = 1,
             .compile_time_args = {{"l1_scratch_addr", compute_scratch_addr}},
-            .hw_config = experimental::ComputeHardwareConfig{},
+            .hw_config = ComputeHardwareConfig{},
         };
-        experimental::WorkUnitSpec wu{
+        WorkUnitSpec wu{
             .name = "main",
             .kernels = {DM_KERNEL_NAME, COMPUTE_KERNEL_NAME},
-            .target_nodes = experimental::NodeRangeSet{core_range_set},
+            .target_nodes = NodeRangeSet{core_range_set},
         };
-        experimental::ProgramSpec spec{
+        ProgramSpec spec{
             .name = "zero_arg_schema",
             .kernels = {dm_spec, compute_spec},
             .work_units = {wu},
         };
-        Program program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+        Program program(*mesh_device, spec);
 
         distributed::MeshWorkload workload;
         workload.add_program(device_range, std::move(program));
@@ -181,20 +184,20 @@ TEST_F(RTATestFixture, SentinelPatternHandlingAndMissingRTADetection) {
         for (const auto& core : core_range) {
             // DM: verify rta_count = 0, crta_count = 0
             read_result.clear();
-            tt::tt_metal::detail::ReadFromDeviceL1(device, core, l1_unreserved_base, total_read_size, read_result);
+            slow_dispatch::ReadFromL1(*mesh_device, core, l1_unreserved_base, total_read_size, read_result);
             EXPECT_EQ(read_result[0], 0);  // rta_count
             EXPECT_EQ(read_result[1], 0);  // crta_count
 
             // TRISC0: verify rta_count = 0, crta_count = 0
             read_result.clear();
-            tt::tt_metal::detail::ReadFromDeviceL1(device, core, compute_scratch_addr, total_read_size, read_result);
+            slow_dispatch::ReadFromL1(*mesh_device, core, compute_scratch_addr, total_read_size, read_result);
             EXPECT_EQ(read_result[0], 0);  // rta_count
             EXPECT_EQ(read_result[1], 0);  // crta_count
         }
     }
 
     // Part B: Accessing unset RTAs on a subset of cores should trigger assert.
-    // Uses the legacy host API because Metal 2.0's SetProgramRunArgs validates that every
+    // Uses the legacy host API because Metal 2.0's Program::set_program_run_args validates that every
     // targeted node has its varargs bound and rejects partial bindings up front — i.e. it
     // structurally prevents the bug class this sub-test exercises. The legacy dispatcher instead
     // writes a 0xBEEF#### sentinel on unbound cores, which the device interprets as
@@ -208,7 +211,7 @@ TEST_F(RTATestFixture, SentinelPatternHandlingAndMissingRTADetection) {
         CoreRangeSet core_range_set(std::vector{cores_with_rtas, cores_without_rtas});
 
         distributed::MeshWorkload workload;
-        Program program;
+        Program program = CreateProgram(*mesh_device);
 
         auto kernel = CreateKernel(
             program,
@@ -220,7 +223,7 @@ TEST_F(RTATestFixture, SentinelPatternHandlingAndMissingRTADetection) {
         // cores_without_rtas has NO RTAs set — 0xBEEF#### pattern -> rta_count = 0 -> assert
 
         workload.add_program(device_range, std::move(program));
-        RunProgram(mesh_device, workload);
+        RunProgramExpectingWatcherError(mesh_device, workload);
         ExpectWatcherException("unique runtime arg index out of bounds");
     }
 }
@@ -244,17 +247,17 @@ TEST_F(RTATestFixture, CorrectArgDispatchAndPayloadValidation) {
     // Zero-init the L1 scratch space on all cores before running
     std::vector<uint32_t> zero_init(total_word_count, 0);
     for (const auto& core : core_range1) {
-        tt::tt_metal::detail::WriteToDeviceL1(device, core, l1_unreserved_base, zero_init);
+        slow_dispatch::WriteToL1(*mesh_device, core, l1_unreserved_base, zero_init);
     }
     if (!is_quasar) {
         for (const auto& core : core_range2) {
-            tt::tt_metal::detail::WriteToDeviceL1(device, core, l1_unreserved_base, zero_init);
+            slow_dispatch::WriteToL1(*mesh_device, core, l1_unreserved_base, zero_init);
         }
     }
 
     distributed::MeshWorkload workload;
-    Program program;
-    const experimental::KernelSpecName DM_KERNEL_NAME{"rta_dm"};
+    Program program = CreateProgram(*mesh_device);
+    const KernelSpecName DM_KERNEL_NAME{"rta_dm"};
 
     // Pad to match default_rtas.size() (== num_runtime_varargs in the schema).
     // Metal 2.0 enforces a uniform per-node RTA count across all NodeCoords in a kernel run, so
@@ -262,14 +265,21 @@ TEST_F(RTATestFixture, CorrectArgDispatchAndPayloadValidation) {
     std::vector<uint32_t> rtas_range2 = {0x1000, 0x1001, 0x1002, 0x1003, 0x1004};
 
     // Build a Metal 2.0 KernelSpec that works on both gen1 (single BRISC) and gen2 (all Quasar user DMs).
-    // Provide both gen1 and gen2 configs so the runtime selects the one matching the current arch.
-    experimental::DataMovementHardwareConfig dm_cfg{
-        .gen1_config =
-            experimental::DataMovementHardwareConfig::Gen1Config{.processor = DataMovementProcessor::RISCV_0},
-        .gen2_config = experimental::DataMovementHardwareConfig::Gen2Config{},
-    };
+    // Pick the DM config for the current arch: Quasar needs no 1xx pins; WH/BH pins them in config_1xx.
+    DataMovementHardwareConfig dm_cfg;
+    if (is_quasar) {
+        dm_cfg = DataMovementHardwareConfig{};
+    } else {
+        dm_cfg = DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = DataMovementProcessor::RISCV_0,
+                    .noc = NOC::NOC_0,
+                },
+        };
+    }
 
-    experimental::KernelSpec dm_spec{
+    KernelSpec dm_spec{
         .unique_id = DM_KERNEL_NAME,
         .source = rta_crta_kernel_path,
         .num_threads = is_quasar ? num_dms_ : 1u,
@@ -285,38 +295,38 @@ TEST_F(RTATestFixture, CorrectArgDispatchAndPayloadValidation) {
     } else {
         dm_spec.compile_time_args = {{"l1_scratch_addr", l1_unreserved_base}};
     }
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {DM_KERNEL_NAME},
-        .target_nodes = experimental::NodeRangeSet{core_range_set},
+        .target_nodes = NodeRangeSet{core_range_set},
     };
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "rta_validation",
         .kernels = {dm_spec},
         .work_units = {wu},
     };
-    program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+    program = Program(*mesh_device, spec);
 
     // Note: Quasar uses only core_range1; gen1 also covers core_range2 with a different RTA payload.
     auto set_metal2_runtime_args = [&](Program& prog) {
-        experimental::ProgramRunArgs params;
-        experimental::ProgramRunArgs::KernelRunArgs krp{
+        ProgramRunArgs params;
+        ProgramRunArgs::KernelRunArgs krp{
             .advanced_options =
                 experimental::AdvancedKernelRunArgs{
                     .common_runtime_varargs = default_crtas,
                 },
         };
         for (const auto& c : core_range1) {
-            krp.advanced_options.runtime_varargs.emplace(experimental::NodeCoord{c}, default_rtas);
+            krp.advanced_options.runtime_varargs.emplace(NodeCoord{c}, default_rtas);
         }
         if (!is_quasar) {
             for (const auto& c : core_range2) {
-                krp.advanced_options.runtime_varargs.emplace(experimental::NodeCoord{c}, rtas_range2);
+                krp.advanced_options.runtime_varargs.emplace(NodeCoord{c}, rtas_range2);
             }
         }
         krp.kernel = DM_KERNEL_NAME;
         params.kernel_run_args = {krp};
-        experimental::SetProgramRunArgs(prog, params);
+        prog.set_program_run_args(params);
     };
 
     set_metal2_runtime_args(program);
@@ -337,11 +347,11 @@ TEST_F(RTATestFixture, CorrectArgDispatchAndPayloadValidation) {
 
     // Zero-init again before second run
     for (const auto& core : core_range1) {
-        tt::tt_metal::detail::WriteToDeviceL1(device, core, l1_unreserved_base, zero_init);
+        slow_dispatch::WriteToL1(*mesh_device, core, l1_unreserved_base, zero_init);
     }
     if (!is_quasar) {
         for (const auto& core : core_range2) {
-            tt::tt_metal::detail::WriteToDeviceL1(device, core, l1_unreserved_base, zero_init);
+            slow_dispatch::WriteToL1(*mesh_device, core, l1_unreserved_base, zero_init);
         }
     }
 
@@ -364,7 +374,6 @@ TEST_P(RTAAssertTest, OutOfBoundsArgAccessDetection) {
     const auto& params = GetParam();
 
     // Dispatch mode validation:
-    // - Quasar: SD only (FD not yet available)
     // - Other archs: FD only
     if (IsSlowDispatch() && !is_quasar) {
         GTEST_SKIP() << "This test requires fast dispatch mode (except on Quasar)";
@@ -378,11 +387,11 @@ TEST_P(RTAAssertTest, OutOfBoundsArgAccessDetection) {
     auto mesh_device = devices_[0];
 
     distributed::MeshWorkload workload;
-    Program program;
+    Program program = CreateProgram(*mesh_device);
 
-    const experimental::KernelSpecName OOB_KERNEL_NAME{"rta_oob"};
+    const KernelSpecName OOB_KERNEL_NAME{"rta_oob"};
 
-    experimental::KernelSpec::CompilerOptions::Defines m2_defines;
+    KernelSpec::CompilerOptions::Defines m2_defines;
     if (params.test_rta) {
         m2_defines.emplace("MAX_RTA_IDX", std::to_string(default_rtas.size()));
     } else {
@@ -398,59 +407,62 @@ TEST_P(RTAAssertTest, OutOfBoundsArgAccessDetection) {
         adv_opts.num_common_runtime_varargs = default_crtas.size();
     }
 
-    experimental::KernelSpec kspec{
+    KernelSpec kspec{
         .unique_id = OOB_KERNEL_NAME,
         .source = rta_crta_kernel_path,
         .compiler_options = {.defines = m2_defines},
         .advanced_options = adv_opts,
     };
     if (params.processor_class == HalProcessorClassType::DM) {
+        // Configure the KernelSpec per arch so it runs on either.
         if (is_quasar) {
             kspec.num_threads = num_dms_;
             kspec.compile_time_args = {{"dm_id", 0}};
+            kspec.hw_config = DataMovementHardwareConfig{};
         } else {
             kspec.num_threads = 1;
+            kspec.hw_config = DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0,
+                        .noc = NOC::NOC_0,
+                    },
+            };
         }
-        // Provide both gen1 and gen2 configs so the same KernelSpec runs on either arch.
-        kspec.hw_config = experimental::DataMovementHardwareConfig{
-            .gen1_config =
-                experimental::DataMovementHardwareConfig::Gen1Config{.processor = DataMovementProcessor::RISCV_0},
-            .gen2_config = experimental::DataMovementHardwareConfig::Gen2Config{},
-        };
     } else if (params.processor_class == HalProcessorClassType::COMPUTE) {
         kspec.num_threads = 1;  // On Quasar, only 1 NEO Cluster; gen1 has a single compute group.
-        kspec.hw_config = experimental::ComputeHardwareConfig{};
+        kspec.hw_config = ComputeHardwareConfig{};
     } else {
         TT_THROW("Unsupported processor class");
     }
 
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {OOB_KERNEL_NAME},
-        .target_nodes = experimental::NodeRangeSet{core_range_set},
+        .target_nodes = NodeRangeSet{core_range_set},
     };
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "rta_oob",
         .kernels = {kspec},
         .work_units = {wu},
     };
-    program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+    program = Program(*mesh_device, spec);
 
-    experimental::ProgramRunArgs params_m2;
-    experimental::ProgramRunArgs::KernelRunArgs krp{};
+    ProgramRunArgs params_m2;
+    ProgramRunArgs::KernelRunArgs krp{};
     if (params.test_rta) {
         for (const auto& c : core_range) {
-            krp.advanced_options.runtime_varargs.emplace(experimental::NodeCoord{c}, default_rtas);
+            krp.advanced_options.runtime_varargs.emplace(NodeCoord{c}, default_rtas);
         }
     } else {
         krp.advanced_options.common_runtime_varargs = default_crtas;
     }
     krp.kernel = OOB_KERNEL_NAME;
     params_m2.kernel_run_args = {krp};
-    experimental::SetProgramRunArgs(program, params_m2);
+    program.set_program_run_args(params_m2);
 
     workload.add_program(device_range, std::move(program));
-    RunProgram(mesh_device, workload);
+    RunProgramExpectingWatcherError(mesh_device, workload);
 
     ExpectWatcherException(params.expected_message);
 }
@@ -467,52 +479,50 @@ TEST_F(RTATestFixture, QuasarMultiDMOutOfBoundsArgDetection) {
     CoreRangeSet core_range_set(std::vector{core_range});
 
     distributed::MeshWorkload workload;
-    Program program;
+    Program program = CreateProgram(*mesh_device);
 
-    const experimental::KernelSpecName MULTI_DM_KERNEL_NAME{"multi_dm_oob"};
-    experimental::KernelSpec dm_spec{
+    const KernelSpecName MULTI_DM_KERNEL_NAME{"multi_dm_oob"};
+    KernelSpec dm_spec{
         .unique_id = MULTI_DM_KERNEL_NAME,
         .source = rta_crta_kernel_path,
         .num_threads = num_dms_,
         .compiler_options =
             {.defines = {{"MAX_RTA_IDX", std::to_string(default_rtas.size())}, {"TEST_MULTI_DM_RTA", "1"}}},
         .compile_time_args = {{"num_dms", num_dms_}, {"l1_sync_addr", l1_unreserved_base}},
-        .hw_config =
-            experimental::DataMovementHardwareConfig{
-                .gen2_config = experimental::DataMovementHardwareConfig::Gen2Config{}},
+        .hw_config = DataMovementHardwareConfig{},
         .advanced_options =
             experimental::KernelAdvancedOptions{
                 .num_runtime_varargs = default_rtas.size(),
             },
     };
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {MULTI_DM_KERNEL_NAME},
-        .target_nodes = experimental::NodeRangeSet{core_range_set},
+        .target_nodes = NodeRangeSet{core_range_set},
     };
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "multi_dm_oob",
         .kernels = {dm_spec},
         .work_units = {wu},
     };
-    program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+    program = Program(*mesh_device, spec);
 
-    experimental::ProgramRunArgs params;
-    experimental::ProgramRunArgs::KernelRunArgs krp{};
+    ProgramRunArgs params;
+    ProgramRunArgs::KernelRunArgs krp{};
     for (const auto& c : core_range) {
-        krp.advanced_options.runtime_varargs.emplace(experimental::NodeCoord{c}, default_rtas);
+        krp.advanced_options.runtime_varargs.emplace(NodeCoord{c}, default_rtas);
     }
     krp.kernel = MULTI_DM_KERNEL_NAME;
     params.kernel_run_args = {krp};
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     workload.add_program(device_range, std::move(program));
 
     // Zero out sync counter before launch
     std::vector<uint32_t> zero_sync = {0, 0};
-    tt::tt_metal::detail::WriteToDeviceL1(device, core_range.start_coord, l1_unreserved_base, zero_sync);
+    slow_dispatch::WriteToL1(*mesh_device, core_range.start_coord, l1_unreserved_base, zero_sync);
 
-    RunProgram(mesh_device, workload);
+    RunProgramExpectingWatcherError(mesh_device, workload);
 
     // Any DM can report the error; just verify the bounds-check message appears
     ExpectWatcherException("unique runtime arg index out of bounds");

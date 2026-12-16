@@ -4,10 +4,13 @@
 
 #pragma once
 
+#include <cstdint>
+#include <map>
 #include <string>
 #include <set>
 #include <optional>
 #include <cabling_generator/cabling_generator.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <vector>
 #include <tuple>
 
@@ -28,6 +31,12 @@ bool check_min_connection_count_satisfied(
     const std::set<std::pair<PhysicalChannelEndpoint, PhysicalChannelEndpoint>>& generated_connections,
     uint32_t min_connections,
     std::vector<std::pair<std::pair<AsicId, AsicId>, uint32_t>>& insufficient_connections);
+
+// Extract all golden Ethernet connections from a Factory System Descriptor (FSD) proto.
+// Returns the full set of expected physical channel connections (sorted endpoint pairs),
+// independent of whether the links were discovered/trained. Duplicate connections in the
+// FSD collapse into a single set entry.
+std::set<PhysicalChannelConnection> get_all_fsd_connections(const fsd::proto::FactorySystemDescriptor& fsd_proto);
 
 // Common utility function for validating FSD against discovered GSD
 // Validates that the Factory System Descriptor (FSD) matches the Global System Descriptor (GSD)
@@ -87,5 +96,14 @@ std::set<PhysicalChannelConnection> validate_cabling_descriptor_against_gsd(
 // along with a mapping file that maps each rank to its corresponding cluster descriptor file.
 std::string generate_cluster_descriptor_from_fsd(
     const std::string& fsd_filename, const std::string& output_dir, const std::string& base_filename);
+
+// (host_id, tray_id, asic_location)
+using FsdAsicKey = std::tuple<uint32_t, uint32_t, uint32_t>;
+
+// Per-host chip ids generate_cluster_descriptor_from_fsd assigns: every ASIC on the host's boards, in
+// (tray_id, asic_location) order.
+std::map<FsdAsicKey, ChipId> fsd_local_chip_ids(const fsd::proto::FactorySystemDescriptor& fsd);
+
+bool is_bh_galaxy_rev_c_node_type(const std::string& node_type);
 
 }  // namespace tt::scaleout_tools

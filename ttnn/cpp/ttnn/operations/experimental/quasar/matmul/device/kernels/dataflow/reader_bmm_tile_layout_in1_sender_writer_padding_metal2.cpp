@@ -29,10 +29,8 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "experimental/kernel_args.h"
-#include "api/debug/dprint.h"  // DEBUG: matmul mcast hang diagnosis (remove after)
 
 void kernel_main() {
-    DPRINT("WSM enter\n");  // DEBUG: matmul pre-kernel_main confirmation (remove after)
     // READER
     uint32_t rt_args_idx = 0;
     // in1 tensor args (in1_tensor_addr is now the tensor::in1 binding)
@@ -149,12 +147,12 @@ void kernel_main() {
 
     constexpr uint32_t cb_id_in1 = dfb::cb_in1;
     constexpr uint32_t in1_single_tile_size_bytes = get_tile_size(cb_id_in1);
-    // Tiles whose size is not a multiple of the DRAM alignment are padded to it in DRAM, and the
-    // interleaved in1 CB pages are sized to match (see the program factory). The NOC reads the
-    // unpadded tile of data into each padded slot and tiles are laid out / multicast at the padded
-    // stride. No-op when already aligned. The sharded path keeps the natural (unpadded) stride.
-    constexpr uint32_t in1_aligned_tile_size_bytes =
-        (in1_single_tile_size_bytes + (DRAM_ALIGNMENT - 1)) & ~(DRAM_ALIGNMENT - 1);
+    // Interleaved tiles are laid out in L1 at their DRAM page stride rounded up to the NOC DRAM read alignment,
+    // the entry size the program factory set (get_interleaved_tile_stride): 576 B for a 544 B bfp8 32x16 tile on
+    // Blackhole, the tile size itself on Wormhole and on Quasar (whose NOC reads at any offset and whose unpacker
+    // walks the ring at the format's own stride, e.g. 1056 B for an 8-bit MX tile).
+    constexpr uint32_t in1_aligned_tile_size_bytes = (in1_single_tile_size_bytes + NOC_DRAM_READ_ALIGNMENT_BYTES - 1) /
+                                                     NOC_DRAM_READ_ALIGNMENT_BYTES * NOC_DRAM_READ_ALIGNMENT_BYTES;
 #if !defined(IN1_SHARDED)
     constexpr uint32_t in1_block_size_bytes = in1_block_num_tiles * in1_aligned_tile_size_bytes;
 #else
@@ -168,16 +166,6 @@ void kernel_main() {
     // DEBUG: matmul mcast hang — the sender reports its NoC coords, expected ack count, and the
     // multicast rectangle it sets receiver_sem=VALID over. If the rectangle doesn't cover every
     // receiver (ragged/L-shaped grid), uncovered receivers hang at their in1 wait.
-    DPRINT(
-        "SEND core x={} y={} num_dests={} num_cores={} mcast=[{},{}]..[{},{}]\n",
-        (uint32_t)my_x[noc.get_noc_id()],
-        (uint32_t)my_y[noc.get_noc_id()],
-        in1_mcast_num_dests,
-        in1_mcast_num_cores,
-        in1_mcast_dest_noc_start_x,
-        in1_mcast_dest_noc_start_y,
-        in1_mcast_dest_noc_end_x,
-        in1_mcast_dest_noc_end_y);
     DataflowBuffer cb_in1(dfb::cb_in1);
     DataflowBuffer cb_out(dfb::cb_out);
     Semaphore sender_sem(sem::in1_sender);
@@ -195,15 +183,18 @@ void kernel_main() {
 #endif  // IN1_SHARDED
 
     //  WRITER
-    const auto s = TensorAccessor(tensor::out);
+    // Used only when the output-write path below is compiled in (some mcast configs write via DFB
+    // instead), so mark maybe_unused to avoid -Wunused-but-set-variable.
+    [[maybe_unused]] const auto s = TensorAccessor(tensor::out);
 
     // sparsity accessor. cb_sparsity is an inert DMA-landing scratch used only when sparsity is
     // enabled (batchB > 0). As a single-kernel self-loop DFB (PRODUCER+CONSUMER) it is rejected by
     // the Metal 2.0 DM-kernel self-loop validator, so it is gated behind SPARSITY — never defined by
     // the non-sparse mcast factories that build this kernel (batchB is always 0 here). tensor::sparsity
-    // stays referenced so the factory's inert sparsity tensor binding remains valid.
-    [[maybe_unused]] const auto s_sparsity = TensorAccessor(tensor::sparsity);
+    // is gated with it: those factories declare no sparsity tensor binding, so the token only exists
+    // when a factory that defines SPARSITY also binds a real sparsity tensor.
 #ifdef SPARSITY
+    const auto s_sparsity = TensorAccessor(tensor::sparsity);
     constexpr uint32_t cb_id_sparsity = dfb::cb_sparsity;
     DataflowBuffer cb_sparsity(cb_id_sparsity);
 #endif
@@ -295,29 +286,29 @@ void kernel_main() {
                         sender_sem.wait(in1_mcast_num_dests);
                         sender_sem.set(0);
                         // DEBUG: matmul mcast hang — reached iff all in1 acks received (first block).
-                        if (b == 0 && bh == 0 && bw == 0 && block == 0) {
-                            DPRINT("SEND in1 acked (got {} dests)\n", in1_mcast_num_dests);
-                        }
 
                         // Now we have the block in the CB address, we can mcast to dests!
-                        MulticastEndpoint mcast_dst;
                         // num_dests must not include source, since we are NOT really doing a local copy!
                         noc.async_write_multicast(
                             CoreLocalMem<uint32_t>(static_cast<uint32_t>(in1_start_address)),
-                            mcast_dst,
+                            cb_in1,
                             in1_block_size_bytes,
                             in1_mcast_num_cores,
                             {},
                             {.noc_x_start = in1_mcast_dest_noc_start_x,
                              .noc_y_start = in1_mcast_dest_noc_start_y,
                              .noc_x_end = in1_mcast_dest_noc_end_x,
-                             .noc_y_end = in1_mcast_dest_noc_end_y,
-                             .addr = static_cast<uint32_t>(in1_start_address)},
+                             .noc_y_end = in1_mcast_dest_noc_end_y},
                             true);
 
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
+                        // Flush the DATA multicast before the VALID-semaphore multicast. On Quasar, without this
+                        // barrier the back-to-back in1-then-bias mcasts let the bias VALID semaphore write
+                        // race/drop on the NoC -> the receiver's bias wait(VALID) hangs (flaky: 1x1 256->128
+                        // flaked, bottleneck conv2 hung deterministically). Sender sends+acks bias but the
+                        // receiver never sees bias VALID. Matches the BH ordering requirement.
                         noc.async_writes_flushed();
-#endif  // ARCH_BLACKHOLE
+#endif  // ARCH_BLACKHOLE || ARCH_QUASAR
 
                         // We should also multicast the flag to destinations
                         receiver_sem.set_multicast(
@@ -369,26 +360,26 @@ void kernel_main() {
                         // DEBUG: matmul mcast hang — reached iff all BIAS acks received (first block).
                         // If "SEND in1 acked" prints but this does not, the bias mcast handshake is the
                         // stuck point (receivers never reached the bias up() because in1 VALID didn't reach them).
-                        if (b == 0 && bh == 0 && bw == 0) {
-                            DPRINT("SEND bias acked (got {} dests)\n", in1_mcast_num_dests);
-                        }
 
-                        MulticastEndpoint mcast_dst;
                         noc.async_write_multicast(
                             CoreLocalMem<uint32_t>(static_cast<uint32_t>(in3_start_address)),
-                            mcast_dst,
+                            cb_in3,
                             in3_block_size_bytes,
                             in1_mcast_num_cores,
                             {},
                             {.noc_x_start = in1_mcast_dest_noc_start_x,
                              .noc_y_start = in1_mcast_dest_noc_start_y,
                              .noc_x_end = in1_mcast_dest_noc_end_x,
-                             .noc_y_end = in1_mcast_dest_noc_end_y,
-                             .addr = static_cast<uint32_t>(in3_start_address)},
+                             .noc_y_end = in1_mcast_dest_noc_end_y},
                             true);
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
+                        // Flush the DATA multicast before the VALID-semaphore multicast. On Quasar, without this
+                        // barrier the back-to-back in1-then-bias mcasts let the bias VALID semaphore write
+                        // race/drop on the NoC -> the receiver's bias wait(VALID) hangs (flaky: 1x1 256->128
+                        // flaked, bottleneck conv2 hung deterministically). Sender sends+acks bias but the
+                        // receiver never sees bias VALID. Matches the BH ordering requirement.
                         noc.async_writes_flushed();
-#endif  // ARCH_BLACKHOLE
+#endif  // ARCH_BLACKHOLE || ARCH_QUASAR
 
                         receiver_sem.set_multicast(
                             noc,
@@ -500,22 +491,20 @@ void kernel_main() {
     }
 
 #if OUT_SHARDED
-    cb_out.wait_front(
-        batch * out_num_nonzero_subblocks_h * out_num_nonzero_subblocks_w * out_subblock_w * out_subblock_h);
+    // The sharded output stays in place, so this kernel only waits for compute to finish it. Pop what it
+    // waited for so the buffer is left balanced.
+    // Compute pushes out_block_num_tiles tiles for each of the num_blocks_h_dim * num_blocks_w_dim output
+    // blocks per batch, so this kernel pops the same number.
+    constexpr uint32_t out_block_num_tiles = get_arg(args::out_block_num_tiles);
+    const uint32_t out_sharded_num_tiles = batch * num_blocks_h_dim * num_blocks_w_dim * out_block_num_tiles;
+    cb_out.wait_front(out_sharded_num_tiles);
+    cb_out.pop_front(out_sharded_num_tiles);
 #endif
     // [DEBUG #47797] Dump SW NoC issued-counters vs HW completion just before the drain. in1 hangs
     // in the nonposted-writes-sent wait (NIU_MST_NONPOSTED_WR_REQ_SENT == noc_nonposted_writes_num_issued).
     // If npw_issued exceeds the actual HW sends (npw_sent==0), a metal2 primitive (likely the in1
     // multicast wrapper counting issued += num_dests while the NIU counts one request) over-incremented.
-    DPRINT(
-        "[in1-dev] PREBARRIER noc={} reads_issued={} npw_issued={} reads_flushed={} npw_sent={}\n",
-        (uint32_t)noc_index,
-        (uint32_t)noc_reads_num_issued[noc_index],
-        (uint32_t)noc_nonposted_writes_num_issued[noc_index],
-        (uint32_t)ncrisc_noc_reads_flushed(noc_index),
-        (uint32_t)ncrisc_noc_nonposted_writes_sent(noc_index));
 
     // Drain outstanding NOC writes AND atomics before returning (Metal 2.0 FW epilogue does not).
     noc.async_full_barrier();
-    DPRINT("WSM end\n");  // DEBUG: matmul layer3 hang
 }

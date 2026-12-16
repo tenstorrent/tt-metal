@@ -5,6 +5,7 @@
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
@@ -12,13 +13,18 @@
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/core/core.hpp"
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 
 namespace ttnn {
 
 namespace detail {
 
-inline bool is_rm_bw_sharded(const tt::tt_metal::MemoryConfig& mc) {
+// Sharded output specs are 2D (flattened height x width), so spec rescaling needs at least height and width dims.
+constexpr uint32_t kMinRankForShardSpecRescale = 2;
+
+// Layout-neutral: only inspects memory_layout. Used by both RM and TILE predicates.
+inline bool is_bw_sharded(const tt::tt_metal::MemoryConfig& mc) {
     const auto layout = mc.memory_layout();
     return mc.is_sharded() && (layout == tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED ||
                                layout == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED);
@@ -40,16 +46,20 @@ inline bool has_nontile_w(const ttnn::Tensor& input) {
     return s.rank() >= 1 && s[-1] % tt::constants::TILE_WIDTH != 0;
 }
 
-// Route RM sharded input through composite when native isn't safe: nontile-aligned B/W,
-// B/W with non-zero width-begin, or nontile-aligned HEIGHT outside the sharded fast path.
+using ttnn::operations::data_movement::has_subaligned_shard_row;
+
+// Route RM sharded input through composite when native isn't safe: nontile-aligned B/W, B/W with a
+// sub-aligned shard row or non-zero width-begin, or nontile-aligned HEIGHT outside the sharded fast
+// path.
 inline bool needs_rm_composite_input(
     const ttnn::Tensor& input, const tt::tt_metal::MemoryConfig& output_mc, bool no_step, bool width_begin_nonzero) {
     if (input.layout() != Layout::ROW_MAJOR || !input.is_sharded()) {
         return false;
     }
-    if (is_rm_bw_sharded(input.memory_config())) {
+    if (is_bw_sharded(input.memory_config())) {
         // Only W misalignment breaks the per-shard page split; irregular H is fine.
-        return has_nontile_w(input) || width_begin_nonzero;
+        return has_nontile_w(input) || width_begin_nonzero ||
+               has_subaligned_shard_row(input, input.memory_config(), input.element_size());
     }
     // Require a spec: no-spec HEIGHT output triggers needs_sharded_output_reshard → composite anyway.
     const bool stays_on_sharded_fast_path =
@@ -58,12 +68,14 @@ inline bool needs_rm_composite_input(
     return has_nontile_hw(input) && !stays_on_sharded_fast_path;
 }
 
-// Compose RM B/W-sharded output only on nontile-aligned W (irregular H is fine natively).
+// Compose RM B/W-sharded output on nontile-aligned W or a sub-aligned shard row (irregular H is
+// fine natively). Callers must pass the post-rescale config, since the implicit-inheritance rescale
+// can turn an aligned inherited shard row into a sub-aligned one.
 inline bool needs_rm_composite_output(const ttnn::Tensor& input, const tt::tt_metal::MemoryConfig& output_mc) {
-    if (input.layout() != Layout::ROW_MAJOR || !is_rm_bw_sharded(output_mc)) {
+    if (input.layout() != Layout::ROW_MAJOR || !is_bw_sharded(output_mc)) {
         return false;
     }
-    return has_nontile_w(input);
+    return has_nontile_w(input) || has_subaligned_shard_row(input, output_mc, input.element_size());
 }
 
 // Sharded-no-spec output that can't seed from the input (not sharded, or layout differs);
@@ -76,6 +88,14 @@ inline bool needs_sharded_output_reshard(const ttnn::Tensor& input, const tt::tt
         return true;
     }
     return input.memory_config().memory_layout() != output_mc.memory_layout();
+}
+
+// TILE B/W-sharded + rm_only downgrade hits the RM shard-width padding + view reshard trap.
+// TODO: root cause = page_config.cpp:create_default_alignment_rm + tensor_ops.cpp Tensor::view shard rewrite.
+inline bool needs_tile_sharded_composite_fallback(
+    const ttnn::Tensor& input, const tt::tt_metal::MemoryConfig& output_mc, bool rm_only) {
+    return rm_only && input.layout() == Layout::TILE &&
+           (is_bw_sharded(input.memory_config()) || is_bw_sharded(output_mc));
 }
 
 }  // namespace detail
@@ -107,6 +127,7 @@ ttnn::Tensor slice(
         "Step {} must have the same size as start {} and end",
         step.size(),
         begins.size());
+    TT_FATAL(std::ranges::all_of(step, [](T s) { return s > 0; }), "Slice step must be greater than 0 in every dim");
 
     bool no_step = std::ranges::all_of(step, [](uint32_t s) { return s == 1; });
     bool starts_zero = std::ranges::all_of(begins, [](uint32_t s) { return s == 0; });
@@ -131,7 +152,11 @@ ttnn::Tensor slice(
     auto resolve_mc = [&](const ttnn::Tensor& source,
                           std::optional<tt::tt_metal::ShardOrientation> orientation_hint = std::nullopt) {
         auto resolved_mc = output_memory_config;
-        if (resolved_mc.is_sharded() && !resolved_mc.shard_spec().has_value()) {
+        // A populated nd_shard_spec (true ND sharding, e.g. CONTIGUOUS_1D) is already fully specified;
+        // only synthesize a fresh legacy spec below for configs with neither shard_spec nor
+        // nd_shard_spec, so we don't clobber an already-correct ND result.
+        if (resolved_mc.is_sharded() && !resolved_mc.shard_spec().has_value() &&
+            !resolved_mc.nd_shard_spec().has_value()) {
             const auto& in_mc = source.memory_config();
             if (in_mc.is_sharded() && in_mc.memory_layout() == resolved_mc.memory_layout() &&
                 in_mc.shard_spec().has_value()) {
@@ -139,7 +164,11 @@ ttnn::Tensor slice(
                     ttnn::MemoryConfig(resolved_mc.memory_layout(), resolved_mc.buffer_type(), in_mc.shard_spec());
             } else {
                 auto spec = operations::data_movement::transpose::generate_transpose_shard_spec(
-                    source, source.padded_shape(), resolved_mc.memory_layout(), orientation_hint);
+                    source,
+                    source.padded_shape(),
+                    resolved_mc.memory_layout(),
+                    resolved_mc.buffer_type(),
+                    orientation_hint);
                 resolved_mc = ttnn::MemoryConfig(resolved_mc.memory_layout(), resolved_mc.buffer_type(), spec);
             }
         }
@@ -183,38 +212,10 @@ ttnn::Tensor slice(
         return finalize_into_preallocated(ret_adjustment(input_tensor));
     }
 
-    // Composite hop: unshard to L1 interleaved if needed, slice, then convert to the requested mc.
-    const bool width_begin_nonzero = !begins.empty() && begins.back() != 0;
-    const bool rm_in_bad =
-        detail::needs_rm_composite_input(input_tensor, output_memory_config, no_step, width_begin_nonzero);
-    const bool rm_out_bad = detail::needs_rm_composite_output(input_tensor, output_memory_config);
-    const bool out_no_spec = detail::needs_sharded_output_reshard(input_tensor, output_memory_config);
-    if (rm_in_bad || rm_out_bad || out_no_spec) {
-        // Snapshot orientation before the L1-interleaved staging hop strips it.
-        std::optional<tt::tt_metal::ShardOrientation> input_orientation_hint;
-        if (input_tensor.shard_spec().has_value()) {
-            input_orientation_hint = input_tensor.shard_spec()->orientation;
-        }
-        const auto interleaved_l1 =
-            tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::L1);
-        Tensor x = rm_in_bad ? ttnn::to_memory_config(input_tensor, interleaved_l1, std::nullopt) : input_tensor;
-        // Intermediate lives in L1 interleaved; to_memory_config lands the result in the caller's
-        // buffer. sub_core_grids is threaded through to bound the recursive slice's work split.
-        auto sliced = ttnn::slice<T>(x, begins, ends, step, interleaved_l1, std::nullopt, pad_value, sub_core_grids);
-        // slice preserves layout and to_memory_config doesn't change it — no trailing to_layout needed.
-        // sliced is L1-interleaved so resolve_mc falls through to generate_transpose_shard_spec.
-        const auto final_mc = resolve_mc(sliced, input_orientation_hint);
-        if (sliced.memory_config() == final_mc) {
-            return finalize_into_preallocated(sliced);
-        }
-        const auto target = can_land_in_preallocated(sliced) ? optional_output_tensor : std::nullopt;
-        return finalize_into_preallocated(ttnn::to_memory_config(sliced, final_mc, std::nullopt, target));
-    }
-
     // Create modified vectors with wrapped indices and adjust them to match the tensor's rank
-    ttnn::SmallVector<uint32_t> modified_begins(input_rank, 0);
-    ttnn::SmallVector<uint32_t> modified_ends(input_rank, 0);
-    ttnn::SmallVector<uint32_t> modified_step(input_rank, 1);
+    ttsl::SmallVector<uint32_t> modified_begins(input_rank, 0);
+    ttsl::SmallVector<uint32_t> modified_ends(input_rank, 0);
+    ttsl::SmallVector<uint32_t> modified_step(input_rank, 1);
 
     // Wrap indices and adjust begins, ends, and step
     for (size_t i = 0; i < begins.size(); ++i) {
@@ -229,7 +230,7 @@ ttnn::Tensor slice(
         }
     }
 
-    auto output_dim_i = [&modified_begins, &modified_step](size_t i, const ttnn::SmallVector<uint32_t>& modified_ends) {
+    auto output_dim_i = [&modified_begins, &modified_step](size_t i, const ttsl::SmallVector<uint32_t>& modified_ends) {
         return (modified_ends[i] - modified_begins[i] + modified_step[i] - 1) / modified_step[i];
     };
 
@@ -239,27 +240,27 @@ ttnn::Tensor slice(
             modified_begins[input_rank - 2] % tile_shape[0] == 0);
     };
 
-    bool rm_only = false;
     bool one_dimensional = input_rank == 1;
     bool handled_tile_alignment = one_dimensional ? true : check_handled_tile_alignment();
 
-    Tensor input = input_tensor;
     // Use the RM path when input isn't TILE, or TILE input has strided/1D/non-tile-aligned begins
     // (ends are padded downstream, so only begin alignment matters).
-    rm_only = (input_tensor.layout() != Layout::TILE) || (!no_step || one_dimensional || !handled_tile_alignment);
+    bool rm_only = (input_tensor.layout() != Layout::TILE) || (!no_step || one_dimensional || !handled_tile_alignment);
 
     // Implicit inheritance from a sharded input: rescale the shard spec to the sliced shape so the
     // output doesn't reuse the input's (oversized) spec. Covers HEIGHT/WIDTH/BLOCK. (Issue #38016)
-    if (!memory_config_arg.has_value() && !optional_output_tensor.has_value() && input_tensor.is_sharded() &&
-        input_rank >= 2) {
+    // Runs before the composite decision below so both that decision and the composite path's own
+    // resolve_mc see the final spec — rescaling can turn an aligned shard row into a sub-aligned one.
+    if (!memory_config_arg.has_value() && !optional_output_tensor.has_value() && input_tensor.is_sharded()) {
         const auto& mem_layout = output_memory_config.memory_layout();
-        if (mem_layout == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED ||
-            mem_layout == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED ||
-            mem_layout == tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED) {
+        if (input_rank >= detail::kMinRankForShardSpecRescale &&
+            (mem_layout == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED ||
+             mem_layout == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED ||
+             mem_layout == tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED)) {
             const auto& shard_spec_val = output_memory_config.shard_spec().value();
 
             // Compute output dimensions, tile-aligned if using TILE path
-            ttnn::SmallVector<uint32_t> output_dims(input_rank);
+            ttsl::SmallVector<uint32_t> output_dims(input_rank);
             for (size_t i = 0; i < input_rank; i++) {
                 output_dims[i] = output_dim_i(i, modified_ends);
             }
@@ -303,8 +304,11 @@ ttnn::Tensor slice(
                     shard_spec_val.num_cores(),
                     grid_h,
                     grid_w);
-                uint32_t new_shard_h = tt::div_up(output_height, grid_h);
-                uint32_t new_shard_w = tt::div_up(output_width, grid_w);
+                // A ROW_MAJOR grid splits height over its rows and width over its columns; a COL_MAJOR
+                // grid the other way round, as TensorSpec::block_sharded lays it out.
+                const bool col_major = shard_spec_val.orientation == tt::tt_metal::ShardOrientation::COL_MAJOR;
+                uint32_t new_shard_h = tt::div_up(output_height, col_major ? grid_w : grid_h);
+                uint32_t new_shard_w = tt::div_up(output_width, col_major ? grid_h : grid_w);
                 if (!rm_only) {
                     new_shard_h = std::max(tt::round_up(new_shard_h, tile_shape[0]), tile_shape[0]);
                     new_shard_w = std::max(tt::round_up(new_shard_w, tile_shape[1]), tile_shape[1]);
@@ -318,23 +322,119 @@ ttnn::Tensor slice(
                 output_memory_config = MemoryConfig(
                     output_memory_config.memory_layout(), output_memory_config.buffer_type(), new_shard_spec);
             }
+        } else if (
+            mem_layout == tt::tt_metal::TensorMemoryLayout::ND_SHARDED &&
+            output_memory_config.nd_shard_spec().has_value()) {
+            // True ND sharding (e.g. CONTIGUOUS_1D) has no legacy 2D equivalent, so the HEIGHT/WIDTH/
+            // BLOCK rescale above can't apply; rescale the ND shard shape to the sliced output dims
+            // instead, preserving the caller's grid/distribution strategy. (Issue #46954)
+            const auto& nd_shard_spec_val = output_memory_config.nd_shard_spec().value();
+            const auto& input_padded_shape = input_tensor.padded_shape();
+            if (nd_shard_spec_val.shard_shape.rank() <= input_rank && input_padded_shape.rank() == input_rank) {
+                ttsl::SmallVector<uint32_t> output_dims(input_rank);
+                for (size_t i = 0; i < input_rank; i++) {
+                    output_dims[i] = output_dim_i(i, modified_ends);
+                }
+                if (!rm_only) {
+                    output_dims[input_rank - 2] =
+                        std::max(tt::round_up(output_dims[input_rank - 2], tile_shape[0]), tile_shape[0]);
+                    output_dims[input_rank - 1] =
+                        std::max(tt::round_up(output_dims[input_rank - 1], tile_shape[1]), tile_shape[1]);
+                }
+
+                auto new_nd_spec = ttnn::operations::data_movement::common::rescale_nd_shard_spec_for_output(
+                    nd_shard_spec_val,
+                    input_padded_shape,
+                    ttnn::Shape(output_dims),
+                    input_tensor.dtype(),
+                    PageConfig(rm_only ? Layout::ROW_MAJOR : Layout::TILE, input_tensor.tensor_spec().tile()),
+                    output_memory_config.buffer_type());
+
+                if (new_nd_spec != nd_shard_spec_val) {
+                    const bool was_range_lockstep =
+                        tt::tt_metal::experimental::range_lockstep_allocation::is_range_lockstep_allocation(
+                            output_memory_config);
+                    output_memory_config = MemoryConfig(output_memory_config.buffer_type(), new_nd_spec);
+                    tt::tt_metal::experimental::range_lockstep_allocation::set_range_lockstep_allocation(
+                        output_memory_config, was_range_lockstep);
+                }
+            }
         }
     }
 
-    if (rm_only) {
-        if (!no_step) {
-            TT_FATAL(input.dtype() != DataType::BFLOAT8_B, "Strided slice is not supported for BFLOAT8 tensors");
+    // Strided BFLOAT8_B has no supported path; fail now so the composite below doesn't stage work.
+    if (!no_step) {
+        TT_FATAL(input_tensor.dtype() != DataType::BFLOAT8_B, "Strided slice is not supported for BFLOAT8 tensors");
+    }
+
+    // Zero-size output short-circuits below in the empty branch; skip the composite so a 0-dim
+    // rescale (shard_w = 0 etc.) can't trip a downstream to_memory_config.
+    bool any_empty = false;
+    for (size_t i = 0; i < input_rank; ++i) {
+        if (output_dim_i(i, modified_ends) == 0) {
+            any_empty = true;
+            break;
         }
+    }
+
+    // Composite hop: unshard to L1 interleaved if needed, slice, then convert to the requested mc.
+    const bool width_begin_nonzero = !begins.empty() && begins.back() != 0;
+    const bool rm_in_bad =
+        detail::needs_rm_composite_input(input_tensor, output_memory_config, no_step, width_begin_nonzero);
+    const bool rm_out_bad = detail::needs_rm_composite_output(input_tensor, output_memory_config);
+    const bool out_no_spec = detail::needs_sharded_output_reshard(input_tensor, output_memory_config);
+    const bool tile_sharded_bad =
+        detail::needs_tile_sharded_composite_fallback(input_tensor, output_memory_config, rm_only);
+    if (rm_in_bad || rm_out_bad || out_no_spec || (tile_sharded_bad && !any_empty)) {
+        // Snapshot orientation before the L1-interleaved staging hop strips it.
+        std::optional<tt::tt_metal::ShardOrientation> input_orientation_hint;
+        if (input_tensor.shard_spec().has_value()) {
+            input_orientation_hint = input_tensor.shard_spec()->orientation;
+        }
+        const auto interleaved_l1 =
+            tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::L1);
+        // Only unshard when the input is actually sharded; a DRAM-interleaved input doesn't need an
+        // L1 copy before the recursive slice.
+        const bool stage_input = rm_in_bad || (tile_sharded_bad && input_tensor.is_sharded());
+        Tensor x = stage_input ? ttnn::to_memory_config(input_tensor, interleaved_l1, std::nullopt) : input_tensor;
+        // Tile-align only the inherited rescaled spec (same gate as the rescale block); an explicit
+        // non-tile spec is caller intent and fatals downstream as today.
+        const bool rescaled_inherited_spec = !memory_config_arg.has_value() && !optional_output_tensor.has_value();
+        if (tile_sharded_bad && rescaled_inherited_spec && output_memory_config.shard_spec().has_value()) {
+            const auto& spec = output_memory_config.shard_spec().value();
+            const uint32_t h = std::max(tt::round_up(spec.shape[0], tile_shape[0]), tile_shape[0]);
+            const uint32_t w = std::max(tt::round_up(spec.shape[1], tile_shape[1]), tile_shape[1]);
+            if (h != spec.shape[0] || w != spec.shape[1]) {
+                output_memory_config = MemoryConfig(
+                    output_memory_config.memory_layout(),
+                    output_memory_config.buffer_type(),
+                    tt::tt_metal::ShardSpec(spec.grid, {h, w}, spec.orientation));
+            }
+        }
+        // Intermediate lives in L1 interleaved; to_memory_config lands the result in the caller's
+        // buffer. sub_core_grids is threaded through to bound the recursive slice's work split.
+        auto sliced = ttnn::slice<T>(x, begins, ends, step, interleaved_l1, std::nullopt, pad_value, sub_core_grids);
+        // sliced is L1-interleaved so resolve_mc falls through to generate_transpose_shard_spec.
+        const auto final_mc = resolve_mc(sliced, input_orientation_hint);
+        if (sliced.memory_config() == final_mc) {
+            return finalize_into_preallocated(sliced);
+        }
+        const auto target = can_land_in_preallocated(sliced) ? optional_output_tensor : std::nullopt;
+        return finalize_into_preallocated(ttnn::to_memory_config(sliced, final_mc, std::nullopt, target));
+    }
+
+    Tensor input = input_tensor;
+    if (rm_only) {
         input = ttnn::to_layout(input, Layout::ROW_MAJOR, std::nullopt, memory_config);
     }
 
-    ttnn::SmallVector<uint32_t> padded_ends = modified_ends;
+    ttsl::SmallVector<uint32_t> padded_ends = modified_ends;
     if (input.layout() == Layout::TILE) {
         padded_ends[input_rank - 2] = std::max(tt::round_up(padded_ends[input_rank - 2], tile_shape[0]), tile_shape[0]);
         padded_ends[input_rank - 1] = std::max(tt::round_up(padded_ends[input_rank - 1], tile_shape[1]), tile_shape[1]);
     }
 
-    ttnn::SmallVector<uint32_t> actual_shape_vec, final_padded_shape_vec;
+    ttsl::SmallVector<uint32_t> actual_shape_vec, final_padded_shape_vec;
     actual_shape_vec.reserve(input_rank);
     final_padded_shape_vec.reserve(input_rank);
     bool empty = false;
@@ -369,6 +469,13 @@ ttnn::Tensor slice(
             input_tensor.device(),
             memory_config_arg.value_or(input_tensor.memory_config()));
     }
+    // prim::slice writes into the caller's buffer verbatim, so it can only be the destination when the
+    // buffer's page geometry matches the output the op computes for `input`. rm_only downgrades a TILE
+    // input to ROW_MAJOR, which leaves the caller's TILE tensor tile-paged while the RM factories page
+    // it by row; hand it over only when the layouts agree and let ret_adjustment retilize into it via
+    // finalize_into_preallocated's copy otherwise.
+    const auto prim_output =
+        (optional_output_tensor.has_value() && can_land_in_preallocated(input)) ? optional_output_tensor : std::nullopt;
     auto res = ttnn::prim::slice(
         input,
         ttnn::Shape(modified_begins),
@@ -381,7 +488,7 @@ ttnn::Tensor slice(
         std::nullopt,
         std::nullopt,
         sub_core_grids,
-        optional_output_tensor);
+        prim_output);
     res = ttnn::experimental::view(res, actual_shape, final_padded_shape);
 
     auto dim_needs_fill = [&input_shape, &actual_shape, &final_padded_shape](int i) {
@@ -418,7 +525,7 @@ ttnn::Tensor slice(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& output_tensor_start,
     const ttnn::Tensor& output_tensor_end,
-    const std::optional<ttnn::SmallVector<T>>& step,
+    const std::optional<ttsl::SmallVector<T>>& step,
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,
@@ -474,8 +581,8 @@ ttnn::Tensor slice(
 
         // Create dummy shapes for SliceDeviceOperation (will be ignored when use_tensor_args=true)
         uint32_t input_rank = input_tensor.logical_shape().rank();
-        ttnn::SmallVector<uint32_t> dummy_shape(input_rank, 0);
-        ttnn::SmallVector<uint32_t> dummy_step_shape(input_rank, 1);
+        ttsl::SmallVector<uint32_t> dummy_shape(input_rank, 0);
+        ttsl::SmallVector<uint32_t> dummy_step_shape(input_rank, 1);
         ttnn::Shape dummy_start(dummy_shape);
         ttnn::Shape dummy_end(dummy_shape);
         ttnn::Shape dummy_step(dummy_step_shape);
@@ -484,6 +591,9 @@ ttnn::Tensor slice(
         std::optional<Tensor> start_opt = output_tensor_start;
         std::optional<Tensor> end_opt = output_tensor_end;
 
+        // No caller-supplied memory_config / output tensor: the config is inherited from the input, so
+        // the device op may rescale an ND shard shape to the sliced output (Issue #46954).
+        const bool output_mem_config_inherited = !memory_config_arg.has_value() && !optional_output_tensor.has_value();
         auto res = ttnn::prim::slice(
             input_tensor,
             dummy_start,
@@ -496,7 +606,8 @@ ttnn::Tensor slice(
             slice_dim,
             num_devices,
             sub_core_grids,
-            optional_output_tensor);
+            optional_output_tensor,
+            output_mem_config_inherited);
         return res;
     }  // convert the Tensor to Vector
     std::vector<T> output_tensor_start_vector = output_tensor_start.to_vector<T>();
@@ -507,7 +618,7 @@ ttnn::Tensor slice(
     ttsl::Span<const T> output_tensor_end_span(output_tensor_end_vector.data(), output_tensor_end_vector.size());
 
     // generate the step value if it is not provided
-    ttnn::SmallVector<T> step_value = step.value_or(ttnn::SmallVector<T>(output_tensor_start_span.size(), 1));
+    ttsl::SmallVector<T> step_value = step.value_or(ttsl::SmallVector<T>(output_tensor_start_span.size(), 1));
 
     return ttnn::slice<T>(
         input_tensor,
@@ -567,7 +678,7 @@ template ttnn::Tensor slice<uint32_t>(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& output_tensor_start,
     const ttnn::Tensor& output_tensor_end,
-    const std::optional<ttnn::SmallVector<uint32_t>>& step,
+    const std::optional<ttsl::SmallVector<uint32_t>>& step,
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,

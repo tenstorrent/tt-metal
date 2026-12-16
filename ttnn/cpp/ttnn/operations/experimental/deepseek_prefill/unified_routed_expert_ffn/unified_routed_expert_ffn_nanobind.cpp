@@ -4,9 +4,13 @@
 
 #include "unified_routed_expert_ffn_nanobind.hpp"
 
+#include <limits>
+
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/vector.h>
+
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 #include "ttnn-nanobind/bind_function.hpp"
 #include "unified_routed_expert_ffn.hpp"
@@ -14,88 +18,34 @@
 namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::detail {
 
 void bind_unified_routed_expert_ffn(nb::module_& mod) {
-    ttnn::bind_function<"unified_routed_expert_ffn", "ttnn.experimental.deepseek_prefill.">(
-        mod,
-        R"doc(
-        Single-op fused per-expert FFN for DeepSeek V3 prefill (Blackhole).
+    // Activation variant for the fused routed-expert FFN. Registered before the
+    // function bindings so it can serve as a default kwarg value.
+    nb::enum_<RoutedExpertActivation>(mod, "RoutedExpertActivation")
+        .value("Silu", RoutedExpertActivation::Silu)
+        .value("SwiGluOai", RoutedExpertActivation::SwiGluOai)
+        .value("SituGlu", RoutedExpertActivation::SituGlu)
+        .value("ClampedSiluGlu", RoutedExpertActivation::ClampedSiluGlu);
 
-        Computes the entire SwiGLU FFN sequence in ONE device program:
-            gate = matmul(x, gate_proj)
-            up   = matmul(x, up_proj)
-            y    = matmul(silu(gate) * up, down_proj)
-
-        The kernel reads the device-resident token count
-        ``counts[global_expert_idx_table[local_expert_id]]`` at runtime and
-        skips M-chunks beyond that count. x is the already-extracted per-expert
-        tokens tensor (rows start at 0); use ``unified_routed_expert_moe`` below
-        if you need the extract/insert glue.
-
-        Tensor requirements (enforced in validate_on_program_cache_miss):
-            * dtype: x must be BFLOAT8_B (BFLOAT16 path is untested and
-              rejected host-side; reintroduce when a real caller + PCC test
-              lands); gate/up/down any matmul-compatible weight dtype.
-            * layout: all tensors TILE.
-            * memory_config: all tensors DRAM-interleaved.
-            * Blackhole-only — host expects 11x8 compute grid.
-
-        PCC target: >= 0.97 vs PyTorch reference (matches the sibling
-        routed_expert_ffn subsystem norm; the existing test_unified_routed_expert
-        cases land at ~0.98 on DS-V3 dims with LoFi math fidelity).
-
-        Args:
-            x (ttnn.Tensor): (M_max, K=emb) DRAM-interleaved tile-layout input.
-            gate_proj (ttnn.Tensor): (K=emb, N=hidden).
-            up_proj (ttnn.Tensor): (K=emb, N=hidden).
-            down_proj (ttnn.Tensor): (K=hidden, N=emb).
-            counts (ttnn.Tensor): UINT32, per-global-expert token counts.
-            global_expert_idx_table (ttnn.Tensor): UINT32, maps local id -> global.
-            local_expert_id (int): index into global_expert_idx_table.
-
-        Keyword Args:
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional)
-            output (ttnn.Tensor, optional): pre-allocated output buffer.
-                Must match x.dtype() and x.shape() unless expert_region_offsets
-                is set (direct-write mode), in which case it is the larger
-                shared destination buffer.
-            expert_region_offsets (ttnn.Tensor, optional): UINT32
-                per-global-expert region start offsets. When set, the writer
-                places this expert's output directly into ``output`` at
-                start[global_id]/TILE tile-rows (direct-write mode), fusing the
-                ttnn::insert step. Requires ``output`` to be set. Defaults to
-                None (standalone per-expert output, rows start at 0).
-
-        Returns:
-            ttnn.Tensor: (M_max, K=emb).
-        )doc",
-        &unified_routed_expert_ffn,
-        nb::arg("x").noconvert(),
-        nb::arg("gate_proj").noconvert(),
-        nb::arg("up_proj").noconvert(),
-        nb::arg("down_proj").noconvert(),
-        nb::arg("counts").noconvert(),
-        nb::arg("global_expert_idx_table").noconvert(),
-        nb::arg("local_expert_id"),
-        nb::kw_only(),
-        nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("output") = nb::none(),
-        nb::arg("expert_region_offsets") = nb::none());
+    // The worker rectangle this op fixes regardless of device grid. Exported so a hybrid forward can
+    // pass moe_fused_swiglu the same grid -- that op defaults to the whole device instead -- without
+    // a second copy of the numbers on the Python side.
+    mod.attr("UNIFIED_ROUTED_EXPERT_CORE_GRID") = CoreCoord{kCoreGridX, kCoreGridY};
 
     ttnn::bind_function<"unified_routed_expert_moe", "ttnn.experimental.deepseek_prefill.">(
         mod,
         R"doc(
-        MoE-level composite: takes the full dispatched buffer + ALL local
-        experts' weights and loops over local experts in C++, launching one
-        ``unified_routed_expert_ffn`` device program per expert preceded by
-        ``ttnn::extract`` (input slice). The FFN runs in direct-write mode:
-        its writer places each expert's output straight into the shared
-        output buffer at the expert's region offset, so NO separate
-        ``ttnn::insert`` op (and no per-expert temp-buffer DRAM round-trip)
-        is needed. This is NOT a single fused device op across experts —
-        per-expert FFN entries still appear in tt-perf-report.
+        Single-op fused routed-expert MoE FFN (Blackhole). Takes the dispatched
+        buffer + ALL local experts' weights and runs in ONE device program. The
+        reader/compute/writer kernels loop over the local experts: each expert
+        reads its slice of the shared dispatched buffer at its region offset
+        (fusing ``ttnn::extract``), runs gate/up/down, and writes its output
+        straight into the shared output buffer at that offset (fusing
+        ``ttnn::insert``). NO per-expert temp buffer, no per-expert dispatch, and
+        no inter-expert dispatch gap.
 
-        The unified FFN reads device-resident counts/idx and bounds its
-        chunk loop to the actually-occupied chunks per expert. The host
-        does NOT sync to read counts.
+        The kernels read device-resident counts/idx and bound each expert's
+        chunk loop to the actually-occupied chunks. The host does NOT sync to
+        read counts.
 
         Args:
             dispatched_buffer (ttnn.Tensor): (max_dispatch, emb).
@@ -105,10 +55,33 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
             gate_projs (list[ttnn.Tensor]): one (emb, hidden) per local expert.
             up_projs (list[ttnn.Tensor]): one (emb, hidden) per local expert.
             down_projs (list[ttnn.Tensor]): one (hidden, emb) per local expert.
+                The weights may be stored in transposed tiles (ttnn.Tile(..., transpose_tile=True), all of them
+                alike): the matmuls transpose each tile back as they unpack it, as ttnn.matmul does. A block-float
+                weight then shares one exponent per 16 consecutive input rows of one output column.
             max_dispatched_tokens_per_expert (int): rows extract gives back.
 
         Keyword Args:
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional)
+            activation (ttnn.RoutedExpertActivation, optional):
+                Silu (default, DeepSeek), SwiGluOai (clamped, MiniMax-M3 / gpt-oss),
+                SituGlu (tanh-capped, Kimi K3; Blackhole only), or ClampedSiluGlu
+                (silu(min(gate,10)) * clamp(up,+/-10), DeepSeek V4; Blackhole only).
+
+            l1_end (int, optional): L1 address the op's circular buffers must end below; 0 (default)
+                uses the whole L1. Pass the lowest address of buffers kept resident in L1
+                (MeshDevice.lowest_occupied_compute_l1_address()) to fit the blocking around them.
+            x_row_index (ttnn.Tensor, optional): UINT32 ROW_MAJOR row of one entry per buffer row. With it,
+                dispatched_buffer is the token-ordered ROW_MAJOR input and buffer row r reads its row
+                x_row_index[r] (no dispatch gather); the output has one row per entry. An entry past the
+                input's last row is not read (that output row is garbage).
+            output_row_major (bool, optional): ROW_MAJOR bf16 output instead of TILE bf8 (ROW_MAJOR
+                dispatched_buffer only). Rows outside every expert region stay uninitialized.
+            zero_output_row (int, optional): with output_row_major, one output row the op sets to zeros.
+                It must not hold a routed token (it is never written with expert output).
+
+        Each per-expert FFN picks its chunk_M_tiles / per_core_M / num_chunks at
+        RUNTIME from the device-resident token count, so there is no expected-token
+        argument — the work scales to each expert's actual load automatically.
 
         Returns:
             ttnn.Tensor: expert outputs, same shape as dispatched_buffer.
@@ -123,7 +96,17 @@ void bind_unified_routed_expert_ffn(nb::module_& mod) {
         nb::arg("down_projs").noconvert(),
         nb::arg("max_dispatched_tokens_per_expert"),
         nb::kw_only(),
-        nb::arg("compute_kernel_config") = nb::none());
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("activation") = RoutedExpertActivation::Silu,
+        nb::arg("gate_biases") = nb::none(),
+        nb::arg("up_biases") = nb::none(),
+        nb::arg("down_biases") = nb::none(),
+        nb::arg("min_active_tokens") = 0,
+        nb::arg("max_active_tokens") = std::numeric_limits<uint32_t>::max(),
+        nb::arg("l1_end") = 0,
+        nb::arg("x_row_index") = nb::none(),
+        nb::arg("output_row_major") = false,
+        nb::arg("zero_output_row") = std::numeric_limits<uint32_t>::max());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::detail

@@ -7,7 +7,7 @@
 #include <string>
 #include <tuple>
 #include <variant>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/device_operation.hpp"
 
 namespace ttnn::operations::rotate {
@@ -26,7 +26,7 @@ struct RotateDeviceOperation {
         const Tensor& input;
     };
 
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
     struct NearestProgramFactory {

@@ -6,7 +6,12 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
-from ..format_config import MX_FORMAT_MAX_NORMAL, MX_FORMAT_MIN_MAGNITUDE, DataFormat
+from ..format_config import (
+    FOUR_BIT_INTEGER_RANGE,
+    MX_FORMAT_MAX_NORMAL,
+    MX_FORMAT_MIN_MAGNITUDE,
+    DataFormat,
+)
 from ..llk_params import format_dict
 from ..tile_constants import (
     DEFAULT_TILE_C_DIM,
@@ -49,6 +54,8 @@ def _get_integer_bounds(stimuli_format: DataFormat) -> tuple[int, int]:
     integer paths use sign-magnitude encoding, and the INT_MIN bit pattern cannot
     be represented correctly in that scheme.
     """
+    if stimuli_format in FOUR_BIT_INTEGER_RANGE:
+        return FOUR_BIT_INTEGER_RANGE[stimuli_format]
     if stimuli_format not in _INTEGER_FORMAT_DTYPE:
         raise ValueError(f"Unsupported integer format: {stimuli_format}")
 
@@ -102,6 +109,56 @@ def integer_face_bounds_or_constant(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def resolve_intervals(
+    included: List[Tuple[float, float]],
+    excluded: Optional[List[Tuple[float, float]]] = None,
+) -> List[Tuple[float, float]]:
+    """Subtract closed exclusions from a union of finite, closed intervals."""
+    if not included:
+        raise ValueError("included intervals must be non-empty")
+    for low, high in excluded or []:
+        if low == high:
+            raise ValueError(
+                "excluded intervals must have positive width; "
+                "exclude a neighbourhood around the value instead"
+            )
+
+    def _normalize(intervals):
+        normalized = []
+        for low, high in sorted(intervals):
+            if not math.isfinite(low) or not math.isfinite(high):
+                raise ValueError("interval bounds must be finite")
+            if low > high:
+                raise ValueError(
+                    f"interval lower bound {low} exceeds upper bound {high}"
+                )
+            if normalized and low <= normalized[-1][1]:
+                normalized[-1] = (normalized[-1][0], max(normalized[-1][1], high))
+            else:
+                normalized.append((low, high))
+        return normalized
+
+    remaining = _normalize(included)
+    for excluded_low, excluded_high in _normalize(excluded or []):
+        next_remaining = []
+        for low, high in remaining:
+            if excluded_high < low or excluded_low > high:
+                next_remaining.append((low, high))
+                continue
+            # Represent the remaining domain without the excluded endpoints.
+            if excluded_low > low:
+                next_remaining.append((low, math.nextafter(excluded_low, -math.inf)))
+            if excluded_high < high:
+                next_remaining.append((math.nextafter(excluded_high, math.inf), high))
+        remaining = next_remaining
+
+    if not remaining:
+        raise ValueError(
+            f"excluded intervals {excluded or []} remove all included intervals {included}"
+        )
+    return remaining
+
+
 def _in_intervals(
     values: torch.Tensor, intervals: List[Tuple[float, float]]
 ) -> torch.Tensor:
@@ -149,9 +206,23 @@ def _sample_uniform_intervals(
     """
     if not intervals:
         raise ValueError("intervals must be a non-empty list")
-    lows = torch.tensor([lo for lo, _ in intervals], dtype=torch.float32)
-    highs = torch.tensor([hi for _, hi in intervals], dtype=torch.float32)
+    lows = torch.tensor([lo for lo, _ in intervals], dtype=torch.float64)
+    highs = torch.tensor([hi for _, hi in intervals], dtype=torch.float64)
     lengths = torch.clamp(highs - lows, min=0.0)
+    rounded_lows, rounded_highs = lows.to(dtype), highs.to(dtype)
+    rounded_lows = torch.where(
+        (lengths > 0) & (rounded_lows.double() < lows),
+        torch.nextafter(rounded_lows, torch.full_like(rounded_lows, math.inf)),
+        rounded_lows,
+    )
+    rounded_highs = torch.where(
+        (lengths > 0) & (rounded_highs.double() > highs),
+        torch.nextafter(rounded_highs, torch.full_like(rounded_highs, -math.inf)),
+        rounded_highs,
+    )
+    if (rounded_lows > rounded_highs).any():
+        raise ValueError(f"No representable {dtype} value in an interval: {intervals}")
+    lengths = torch.where(lengths == 0, 1.0, lengths)
     total = lengths.sum()
     if total <= 0:
         raise ValueError("Total interval length must be positive")
@@ -159,9 +230,10 @@ def _sample_uniform_intervals(
     u = torch.rand(size, dtype=torch.float32, generator=generator)
     idx = torch.searchsorted(cdf, u, right=False)
     u_inner = torch.rand(size, dtype=torch.float32, generator=generator)
-    lo_sel = lows[idx]
-    hi_sel = highs[idx]
-    return (lo_sel + u_inner * (hi_sel - lo_sel)).to(dtype)
+    lo_sel = rounded_lows[idx]
+    hi_sel = rounded_highs[idx]
+    values = (lo_sel.double() + u_inner * (hi_sel.double() - lo_sel.double())).to(dtype)
+    return values.clamp(min=lo_sel, max=hi_sel)
 
 
 def _sample_log_uniform_intervals(
@@ -220,13 +292,10 @@ def _sample_integer_intervals(
             clamped.append((lo_i, hi_i))
             counts.append(hi_i - lo_i + 1)
     if not clamped:
-        fallback = max(int_min, min((int_min + int_max) // 2, int_max))
-        warnings.warn(
+        raise ValueError(
             f"No valid integer exists in any interval after clamping to "
-            f"[{int_min}, {int_max}]. Returning constant tensor filled with {fallback}.",
-            stacklevel=3,
+            f"[{int_min}, {int_max}]: {intervals}"
         )
-        return torch.full((size,), fallback, dtype=dtype)
     lengths = torch.tensor(counts, dtype=torch.float32)
     cdf = (lengths / lengths.sum()).cumsum(dim=0)
     u = torch.rand(size, dtype=torch.float32, generator=generator)
@@ -491,7 +560,7 @@ def _clamp_mx_tensors(
 def _mask_tile(
     tile: torch.Tensor,
     num_faces: int,
-    is_matrix_B: bool,
+    wide_tile: bool,
     face_r_dim: int = MAX_FACE_R_DIM,
 ) -> torch.Tensor:
     masked = tile.clone()
@@ -500,8 +569,8 @@ def _mask_tile(
         masked[:MAX_FACE_R_DIM, FACE_C_DIM:] = 0  # Zero f1
         masked[face_r_dim:, :] = 0  # Zero f2, f3 and part of f0
     elif num_faces == 2:
-        if is_matrix_B:
-            # matrix B (In1/SrcA): keep partial f0, f2
+        if not wide_tile:
+            # 16-wide tile (e.g. 32x16): keep partial f0, f2
             if face_r_dim < MAX_FACE_R_DIM:
                 masked[face_r_dim:MAX_FACE_R_DIM, :FACE_C_DIM] = 0  # Zero part of f0
                 masked[MAX_FACE_R_DIM + face_r_dim :, :FACE_C_DIM] = (
@@ -510,7 +579,7 @@ def _mask_tile(
             masked[:MAX_FACE_R_DIM, FACE_C_DIM:] = 0  # Zero f1
             masked[MAX_FACE_R_DIM:, FACE_C_DIM:] = 0  # Zero f3
         else:
-            # matrix A (In0/SrcB): keep f0, f1
+            # 32-wide tile (e.g. 16x32, 8x32): keep f0, f1
             masked[face_r_dim:, :] = 0  # Zero part of f0 and f1
     return masked
 
@@ -519,7 +588,7 @@ def generate_face_matmul_data(
     num_faces: int,
     stimuli_format: DataFormat,
     input_dimensions=[DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM],
-    is_matrix_A=True,  # True for matrix A (SrcB), False for matrix B (SrcA)
+    wide_tile=True,  # 2-face layout only: True for a 32-wide tile (f0,f1), False for a 16-wide one (f0,f2)
     face_r_dim=MAX_FACE_R_DIM,
 ) -> torch.Tensor:
 
@@ -542,7 +611,7 @@ def generate_face_matmul_data(
     mask = _mask_tile(
         torch.ones(DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM, dtype=dtype),
         num_faces,
-        not is_matrix_A,
+        wide_tile,
         face_r_dim,
     )
     out *= mask
@@ -784,3 +853,19 @@ def apply_log_uniform_magnitudes(
     values = signs * magnitudes
     values = torch.clamp(values, -max_magnitude, max_magnitude)
     return values.to(format_dict[cast_to_format])
+
+
+def signed_cancelling_operands(
+    src_A: torch.Tensor, src_B: torch.Tensor, seed: int = 0
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Flip the sign of a random half of each operand's lanes, then set a random half of
+    *src_B*'s lanes to ``-src_A``, so ``src_A + src_B`` covers same-sign, partly cancelling
+    and exactly cancelling lanes. Negation keeps every value exactly representable."""
+    generator = torch.Generator().manual_seed(seed)
+
+    def random_half(tensor: torch.Tensor) -> torch.Tensor:
+        return torch.rand(tensor.shape, generator=generator) < 0.5
+
+    src_A = torch.where(random_half(src_A), -src_A, src_A)
+    src_B = torch.where(random_half(src_B), -src_B, src_B)
+    return src_A, torch.where(random_half(src_B), -src_A, src_B)

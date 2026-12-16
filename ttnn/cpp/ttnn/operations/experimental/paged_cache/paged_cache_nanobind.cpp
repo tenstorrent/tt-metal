@@ -23,7 +23,7 @@ namespace ttnn::operations::experimental::paged_cache::detail {
 void bind_experimental_paged_cache_operations(nb::module_& mod) {
     const auto* paged_update_cache_doc =
         R"doc(
-         Paged update cache operation. This operation expects the following inputs: cache_tensor of shape [B, 1, kv_len, head_dim] and input_tensor of shape [1, B, 1[32], head_dim] where input_tensor is height sharded on B cores. update_idxs will specify for each batch element which token to update in the cache.
+         Paged update cache operation. This operation expects the following inputs: cache_tensor of shape [B, 1, kv_len, head_dim] and input_tensor of shape [1, B, 1[32], head_dim] where input_tensor is height sharded on B cores. update_idxs will specify for each batch element which token to update in the cache. Without a page table, each position in ``update_idxs`` must be less than kv_len.
 
          ``head_dim`` is read from ``input_tensor.padded_shape[-1]``. ``block_size``
          defaults to ``cache_tensor.padded_shape[2]``; pass the kwarg to override it for
@@ -35,6 +35,12 @@ void bind_experimental_paged_cache_operations(nb::module_& mod) {
          input is height-sharded with the kv-heads dim padded to TILE_HEIGHT so the
          logical count can't be inferred from the tensor.
          ``num_kv_heads * block_size * head_dim`` must be preserved across views.
+         Input tensors must be FLOAT32 or BFLOAT16 even when the destination cache is
+         BFLOAT8_B/BFLOAT4_B or an MX format (Quasar). This op updates one token row inside an existing cache
+         tile and owns the final repack into the cache dtype; do not pre-cast decode
+         K/V updates to the low-precision cache dtype. In contrast,
+         ``paged_fill_cache`` performs a raw tile copy and requires matching input
+         and cache dtypes.
          ``cache_position_modulo`` (optional, paged mode only) makes the kernel
          compute ``update_idx %= cache_position_modulo`` before resolving the
          page_table entry — i.e. treats the cache as a circular buffer of that
@@ -81,6 +87,19 @@ void bind_experimental_paged_cache_operations(nb::module_& mod) {
                 batch_offset (int): Offset for batching updates. Defaults to 0.
                 compute_kernel_config (DeviceComputeKernelConfig, Optional): Optional configuration for the device compute kernel. Defaults to None.
                 mesh_coords (Set[MeshCoordinate], optional): Set of mesh coordinates to execute on.
+                rows_per_user (int): Rows each user writes in this call (default 1). With rows_per_user = T > 1, each
+                    input is [1, users, T*32, head_dim] TILE, height sharded one user per core (shard [T*32, head_dim]);
+                    tile j of user u carries that user's row j (head h on tile row h), written at
+                    update_idxs_tensor[u*T + j] (-1 skips the row, and so does a position past the user's page
+                    table). update_idxs_tensor is required and holds users*T
+                    positions. All T rows of a user go out in one program: one read-modify-write per distinct cache
+                    tile they land in (tile and page-block straddles included), and the cache bytes equal T
+                    sequential single-row calls. Rows of DIFFERENT users must not share a cache tile.
+
+            Input tensors must be FLOAT32 or BFLOAT16 even when the destination
+            caches are BFLOAT8_B/BFLOAT4_B or an MX format (Quasar); this op repacks into each cache dtype.
+            In contrast, ``paged_fill_cache`` performs a raw tile copy and requires
+            matching input and cache dtypes.
 
             Returns:
                 ttnn.Tensor, ttnn.Tensor: Tensors representing the updated cache states.
@@ -101,7 +120,8 @@ void bind_experimental_paged_cache_operations(nb::module_& mod) {
         nb::arg("page_table").noconvert() = nb::none(),
         nb::arg("batch_offset") = 0,
         nb::arg("compute_kernel_config").noconvert() = nb::none(),
-        nb::arg("mesh_coords").noconvert() = nb::none());
+        nb::arg("mesh_coords").noconvert() = nb::none(),
+        nb::arg("rows_per_user") = 1);
 
     const auto* paged_fill_cache_doc =
         R"doc(
@@ -117,12 +137,23 @@ void bind_experimental_paged_cache_operations(nb::module_& mod) {
         ``head_dim`` is read from ``input_tensor.padded_shape[-1]``. ``block_size``
         defaults to ``cache_tensor.padded_shape[2]``; pass the kwarg to override it (see
         ``paged_update_cache`` for details). Per-block byte count must be preserved.
+        ``paged_fill_cache`` does not perform dtype conversion; it copies prefill K/V
+        tiles into the cache. ``input_tensor.dtype`` must match ``cache_tensor.dtype``.
+        Cast prefill K/V to the cache dtype before calling this op. In contrast,
+        ``paged_update_cache`` and ``paged_fused_update_cache`` accept FLOAT32 or
+        BFLOAT16 decode inputs and repack them into the cache dtype.
         ``cache_position_modulo`` (optional) treats the cache as a circular buffer of
         that many tokens: each tile write computes ``seq_tile_id %=
         cache_position_modulo / TILE_HEIGHT`` before the page_table lookup. Lets
         prefill writes longer than the bounded sliding-window capacity land correctly
         (only the last ``cache_position_modulo`` tokens survive). Must be a multiple
         of the effective ``block_size`` and ≤ ``page_table.shape[1] * block_size``.
+        ``valid_seq_len_tensor`` (optional, bounded mode only) is a 1-element int
+        device tensor giving the block-aligned real fill length (in tokens). The
+        writer restricts the surviving ring window to end there instead of the padded
+        input end, so a captured prefill trace (which can't slice the padded input on
+        the host per request) still avoids wrapping the prompt's padding tail over the
+        real recent window. Refresh its contents per request outside the trace.
         )doc";
 
     ttnn::bind_function<"paged_fill_cache", "ttnn.experimental.">(
@@ -138,7 +169,8 @@ void bind_experimental_paged_cache_operations(nb::module_& mod) {
         nb::arg("compute_kernel_config").noconvert() = nb::none(),
         nb::arg("mesh_coords").noconvert() = nb::none(),
         nb::arg("block_size") = nb::none(),
-        nb::arg("cache_position_modulo") = nb::none());
+        nb::arg("cache_position_modulo") = nb::none(),
+        nb::arg("valid_seq_len_tensor").noconvert() = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::paged_cache::detail

@@ -9,7 +9,7 @@
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::operations::experimental::multi_scale_deformable_attn {
 
@@ -28,7 +28,7 @@ struct MSDAOperation {
         const Tensor& attn;
     };
 
-    using spec_return_value_t = TensorSpec;
+    using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
     // Single-descriptor program factory: build a ProgramDescriptor declaratively.

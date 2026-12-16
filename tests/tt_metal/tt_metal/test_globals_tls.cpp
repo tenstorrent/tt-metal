@@ -8,11 +8,14 @@
 #include <cstring>
 #include <set>
 
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "impl/program/program_impl.hpp"
 
 #ifndef OVERRIDE_KERNEL_PREFIX
 #define OVERRIDE_KERNEL_PREFIX ""
@@ -29,47 +32,32 @@ constexpr uint32_t FIRST_USER_DM = 2;
 constexpr uint32_t NUM_USER_DMS = 6;
 constexpr uint32_t TOTAL_RESULT_BYTES = NUM_DM_CORES * TLS_CHECK_RESULT_SLOT_BYTES;
 
-// This test requires simulator environment
 TEST_F(QuasarMeshDeviceSingleCardFixture, GlobalsAndTLS) {
-    auto mesh_device = devices_[0];
-    IDevice* device = mesh_device->get_devices()[0];
-
     const uint32_t signal_address = 100 * 1024;
     const uint32_t l1_result_addr = 200 * 1024;
     const uint32_t dram_address = 30000 * 1024;
 
-    char* env_var = std::getenv("TT_METAL_SIMULATOR");
-    if (env_var == nullptr) {
-        GTEST_SKIP() << "This test can only be run using a simulator. Set TT_METAL_SIMULATOR environment variable.";
-    }
-
     constexpr CoreCoord core = {0, 0};
-    const uint32_t dram_channel = mesh_device->dram_channel_from_virtual_core(core);
+    constexpr uint32_t dram_channel = 0;
 
     // Initialize L1 signal so hart FIRST_USER_DM (2) can proceed first; the simple_tls_check
     // kernel chains the signal forward (signal_addr := hartid + 1) so hartids 2..7 run in order.
     std::vector<uint32_t> init_signal = {FIRST_USER_DM};
-    tt_metal::detail::WriteToDeviceL1(
-        device,
+    slow_dispatch::WriteToL1(
+        this->device(),
         core,
         signal_address,
         std::span(reinterpret_cast<const uint8_t*>(init_signal.data()), sizeof(uint32_t)),
         CoreType::WORKER);
 
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
-    distributed::MeshWorkload workload;
-    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
-
-    const experimental::KernelSpecName DM_KERNEL_1{"dm_kernel_1"};
-    const experimental::KernelSpecName DM_KERNEL_2{"dm_kernel_2"};
-    const experimental::KernelSpecName DM_KERNEL_3{"dm_kernel_3"};
+    const KernelSpecName DM_KERNEL_1{"dm_kernel_1"};
+    const KernelSpecName DM_KERNEL_2{"dm_kernel_2"};
+    const KernelSpecName DM_KERNEL_3{"dm_kernel_3"};
 
     // Three kernels split 6 user DMs as 3 + 2 + 1 to mirror the original 4 + 3 + 1 split
     // (preserving the "shared kernel binary across multiple DMs" + "single-DM kernel" mix).
-    auto make_dm_kernel_spec = [](const experimental::KernelSpecName& unique_id,
-                                  uint32_t kernel_id,
-                                  uint32_t num_threads) {
-        return experimental::KernelSpec{
+    auto make_dm_kernel_spec = [](const KernelSpecName& unique_id, uint32_t kernel_id, uint32_t num_threads) {
+        return KernelSpec{
             .unique_id = unique_id,
             .source =
 
@@ -80,9 +68,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GlobalsAndTLS) {
                 {
                     .runtime_arg_names = {"signal_address", "dram_dst_address", "dram_dst_bank_id", "l1_result_addr"},
                 },
-            .hw_config =
-                experimental::DataMovementHardwareConfig{
-                    .gen2_config = experimental::DataMovementHardwareConfig::Gen2Config{}},
+            .hw_config = DataMovementHardwareConfig{},
         };
     };
 
@@ -90,34 +76,34 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GlobalsAndTLS) {
     auto k2 = make_dm_kernel_spec(DM_KERNEL_2, /*kernel_id=*/2, /*num_threads=*/2);
     auto k3 = make_dm_kernel_spec(DM_KERNEL_3, /*kernel_id=*/3, /*num_threads=*/1);
 
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
 
-    experimental::WorkUnitSpec main_wu{
+    WorkUnitSpec main_wu{
         .name = "main",
         .kernels = {DM_KERNEL_1, DM_KERNEL_2, DM_KERNEL_3},
         .target_nodes = node,
     };
 
     // Total user-DM threads = 3 + 2 + 1 = 6, fitting within the default DM2..DM7 cap.
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "globals_and_tls",
         .kernels = {k1, k2, k3},
         .work_units = {main_wu},
     };
-    Program program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+    Program program(this->device(), spec);
 
     auto make_kernel_run_params = [&]() {
-        return experimental::ProgramRunArgs::KernelRunArgs{
-            .runtime_arg_values =
-                {{node,
-                  {{"signal_address", signal_address},
-                   {"dram_dst_address", dram_address},
-                   {"dram_dst_bank_id", dram_channel},
-                   {"l1_result_addr", l1_result_addr}}}},
+        return ProgramRunArgs::KernelRunArgs{
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"signal_address", signal_address},
+                 {"dram_dst_address", dram_address},
+                 {"dram_dst_bank_id", dram_channel},
+                 {"l1_result_addr", l1_result_addr}}),
         };
     };
 
-    experimental::ProgramRunArgs params;
+    ProgramRunArgs params;
     auto kra1 = make_kernel_run_params();
     kra1.kernel = DM_KERNEL_1;
     auto kra2 = make_kernel_run_params();
@@ -125,14 +111,12 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, GlobalsAndTLS) {
     auto kra3 = make_kernel_run_params();
     kra3.kernel = DM_KERNEL_3;
     params.kernel_run_args = {kra1, kra2, kra3};
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
-    workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(cq, workload, true);
-    distributed::Finish(mesh_device->mesh_command_queue());
+    LaunchProgram(this->device(), std::move(program));
 
     std::vector<uint32_t> dram_data;
-    tt_metal::detail::ReadFromDeviceDRAMChannel(device, dram_channel, dram_address, TOTAL_RESULT_BYTES, dram_data);
+    slow_dispatch::ReadFromDRAMChannel(this->device(), dram_channel, dram_address, TOTAL_RESULT_BYTES, dram_data);
 
     // Reference global addresses: DM 2-4 share one binary, DM 5-6 share another, DM 7 alone.
     auto slot_global_addr = [&dram_data](uint32_t dm) {
@@ -279,43 +263,31 @@ static constexpr uint32_t NUM_COMPUTE_SLOTS =
 static constexpr uint32_t QUASAR_FIRST_COMPUTE_HARTID = 8;  // DM 0-7, compute 8-23
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarComputeKernelTLS) {
-    auto mesh_device = devices_[0];
-    IDevice* device = mesh_device->get_devices()[0];
-
-    char* env_var = std::getenv("TT_METAL_SIMULATOR");
-    if (env_var == nullptr) {
-        GTEST_SKIP() << "This test can only be run using a simulator. Set TT_METAL_SIMULATOR environment variable.";
-    }
-
     constexpr CoreCoord core = {0, 0};
     const uint32_t signal_address = 100 * 1024;
     constexpr uint32_t l1_result_addr = 200 * 1024;
     constexpr uint32_t total_result_bytes = NUM_COMPUTE_SLOTS * TLS_CHECK_RESULT_SLOT_BYTES;
 
     std::vector<uint32_t> init_signal = {QUASAR_FIRST_COMPUTE_HARTID};
-    tt_metal::detail::WriteToDeviceL1(
-        device,
+    slow_dispatch::WriteToL1(
+        this->device(),
         core,
         signal_address,
         std::span(reinterpret_cast<const uint8_t*>(init_signal.data()), sizeof(uint32_t)),
         CoreType::WORKER);
 
     std::vector<uint32_t> init_data(total_result_bytes / sizeof(uint32_t), 0);
-    tt_metal::detail::WriteToDeviceL1(
-        device,
+    slow_dispatch::WriteToL1(
+        this->device(),
         core,
         l1_result_addr,
         std::span(reinterpret_cast<const uint8_t*>(init_data.data()), total_result_bytes),
         CoreType::WORKER);
 
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
-    distributed::MeshWorkload workload;
-    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
+    const KernelSpecName COMPUTE_KERNEL{"compute_tls"};
+    const NodeCoord node{0, 0};
 
-    const experimental::KernelSpecName COMPUTE_KERNEL{"compute_tls"};
-    const experimental::NodeCoord node{0, 0};
-
-    experimental::KernelSpec compute_kernel_spec{
+    KernelSpec compute_kernel_spec{
         .unique_id = COMPUTE_KERNEL,
         .source =
 
@@ -325,35 +297,34 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarComputeKernelTLS) {
             {
                 .runtime_arg_names = {"signal_address", "l1_result_addr"},
             },
-        .hw_config = experimental::ComputeHardwareConfig{},
+        .hw_config = ComputeHardwareConfig{},
     };
 
-    experimental::WorkUnitSpec main_wu{
+    WorkUnitSpec main_wu{
         .name = "main",
         .kernels = {COMPUTE_KERNEL},
         .target_nodes = node,
     };
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "compute_kernel_tls",
         .kernels = {compute_kernel_spec},
         .work_units = {main_wu},
     };
-    Program program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+    Program program(this->device(), spec);
 
-    experimental::ProgramRunArgs params;
-    params.kernel_run_args = {experimental::ProgramRunArgs::KernelRunArgs{
+    ProgramRunArgs params;
+    params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
         .kernel = COMPUTE_KERNEL,
-        .runtime_arg_values = {{node, {{"l1_result_addr", l1_result_addr}, {"signal_address", signal_address}}}},
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            node, {{"l1_result_addr", l1_result_addr}, {"signal_address", signal_address}}),
     }};
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
-    workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(cq, workload, true);
-    distributed::Finish(mesh_device->mesh_command_queue());
+    LaunchProgram(this->device(), std::move(program));
 
     std::vector<uint32_t> l1_data;
-    tt_metal::detail::ReadFromDeviceL1(device, core, l1_result_addr, total_result_bytes, l1_data, CoreType::WORKER);
+    slow_dispatch::ReadFromL1(this->device(), core, l1_result_addr, total_result_bytes, l1_data, CoreType::WORKER);
 
     auto slot_global_addr = [&l1_data](uint32_t slot) {
         const uint32_t offset = slot * TLS_CHECK_RESULT_SLOT_WORDS;

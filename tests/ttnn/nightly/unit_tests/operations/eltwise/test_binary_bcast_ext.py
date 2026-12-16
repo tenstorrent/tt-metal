@@ -9,9 +9,9 @@ import ttnn
 from tests.ttnn.nightly.unit_tests.operations.eltwise.backward.utility_funcs import (
     compare_pcc,
 )
-from models.common.utility_functions import torch_random
-from models.common.utility_functions import divup
-from models.common.utility_functions import comp_pcc
+from tt_py_test_utils_common.utility_functions import torch_random
+from tt_py_test_utils_common.utility_functions import divup
+from tt_py_test_utils_common.utility_functions import comp_pcc
 from itertools import product as parameters
 from functools import partial
 from tests.tt_eager.python_api_testing.sweep_tests.generation_funcs import gen_func_with_cast_tt
@@ -51,7 +51,7 @@ binary_fns = {
 )
 @pytest.mark.parametrize(
     "ttnn_fn",
-    binary_fns,
+    sorted(binary_fns),
 )
 def test_binary_scalar_ops_invalid_bcast(a_shape, b_shape, ttnn_fn, device, expect_error):
     torch.manual_seed(0)
@@ -75,7 +75,7 @@ def test_binary_scalar_ops_invalid_bcast(a_shape, b_shape, ttnn_fn, device, expe
 )
 @pytest.mark.parametrize(
     "ttnn_fn",
-    binary_fns,
+    sorted(binary_fns),
 )
 def test_binary_opt_output_invalid_bcast(a_shape, b_shape, out_shape, ttnn_fn, device, expect_error):
     torch.manual_seed(0)
@@ -162,7 +162,7 @@ def rand_bf16_gen(shape, device, *, min=0, max=1, memory_config=ttnn.DRAM_MEMORY
     return pt, tt
 
 
-def assert_inplace_binary_matches(torch_output_tensor, output_tensor, *, pcc_threshold=0.99):
+def assert_inplace_binary_matches(torch_output_tensor, output_tensor, *, pcc_threshold=0.99, uniform_ulp_threshold=4):
     # Contract: both tensors must have the same shape.
     assert (
         torch_output_tensor.shape == output_tensor.shape
@@ -181,7 +181,9 @@ def assert_inplace_binary_matches(torch_output_tensor, output_tensor, *, pcc_thr
                 f"device={output_tensor.flatten()[0]}"
             )
             return
-        assert_with_ulp(torch_output_tensor, output_tensor, ulp_threshold=4)
+        assert_with_ulp(
+            expected_result=torch_output_tensor, actual_result=output_tensor, ulp_threshold=uniform_ulp_threshold
+        )
         return
 
     # If one tensor is constant (or neither), comp_pcc falls back to allclose.
@@ -199,30 +201,32 @@ def assert_inplace_binary_matches(torch_output_tensor, output_tensor, *, pcc_thr
 )
 @pytest.mark.parametrize(
     "ttnn_fn, activations",
-    {
-        *parameters(
-            binary_fns,
-            {
-                no_activations,
-                square_lhs,
-                sin_rhs,
-                floor_lhs_ceil_rhs_cos_post,
-                exp_floor_lhs_exp_rhs,
-                log_lhs_sqrt_abs_post,
-            },
-        ),
-        *parameters({"add"}, {((), (), (op,)) for op in activation_fns.keys()}),
-    }.difference(
-        parameters({"eq", "ne"}, {square_lhs, sin_rhs, exp_floor_lhs_exp_rhs, log_lhs_sqrt_abs_post}),
-        parameters({"logaddexp", "logaddexp2"}, {floor_lhs_ceil_rhs_cos_post}),
-        parameters({"ge", "lt", "le"}, {exp_floor_lhs_exp_rhs, log_lhs_sqrt_abs_post}),
-        parameters({"logical_and", "logical_or", "logical_xor", "bias_gelu"}, {log_lhs_sqrt_abs_post}),
-        parameters({"divide"}, {exp_post, tanh_post, exp2_post, expm1_post, i0_post, tan_post}),
-        parameters({"sub"}, {log_post, log2_post, log10_post}),
-        parameters({"ldexp"}, {erfinv_post, tan_post, floor_post, ceil_post}),
-        parameters({"squared_difference"}, {erfinv_post, i0_post}),
-        parameters({"add"}, {tan_post, tanh_post}),
-        {("mul", log_lhs_sqrt_abs_post)},
+    sorted(
+        {
+            *parameters(
+                binary_fns,
+                {
+                    no_activations,
+                    square_lhs,
+                    sin_rhs,
+                    floor_lhs_ceil_rhs_cos_post,
+                    exp_floor_lhs_exp_rhs,
+                    log_lhs_sqrt_abs_post,
+                },
+            ),
+            *parameters({"add"}, {((), (), (op,)) for op in activation_fns.keys()}),
+        }.difference(
+            parameters({"eq", "ne"}, {square_lhs, sin_rhs, exp_floor_lhs_exp_rhs, log_lhs_sqrt_abs_post}),
+            parameters({"logaddexp", "logaddexp2"}, {floor_lhs_ceil_rhs_cos_post}),
+            parameters({"ge", "lt", "le"}, {exp_floor_lhs_exp_rhs, log_lhs_sqrt_abs_post}),
+            parameters({"logical_and", "logical_or", "logical_xor", "bias_gelu"}, {log_lhs_sqrt_abs_post}),
+            parameters({"divide"}, {exp_post, tanh_post, exp2_post, expm1_post, i0_post, tan_post}),
+            parameters({"sub"}, {log_post, log2_post, log10_post}),
+            parameters({"ldexp"}, {erfinv_post, tan_post, floor_post, ceil_post}),
+            parameters({"squared_difference"}, {erfinv_post, i0_post}),
+            parameters({"add"}, {tan_post, tanh_post}),
+            {("mul", log_lhs_sqrt_abs_post)},
+        )
     ),
 )
 def test_binary_scalar_ops(a_shape, b_shape, ttnn_fn, activations, device):
@@ -618,24 +622,26 @@ binary_inplace_fns = {
 )
 @pytest.mark.parametrize(
     "ttnn_fn, activations",
-    {
-        *parameters(
-            binary_inplace_fns,
-            {
-                no_activations,
-                square_lhs,
-                sin_rhs,
-                floor_lhs_ceil_rhs_cos_post,
-                exp_floor_lhs_exp_rhs,
-                log_lhs_sqrt_abs_post,
-            },
+    sorted(
+        {
+            *parameters(
+                binary_inplace_fns,
+                {
+                    no_activations,
+                    square_lhs,
+                    sin_rhs,
+                    floor_lhs_ceil_rhs_cos_post,
+                    exp_floor_lhs_exp_rhs,
+                    log_lhs_sqrt_abs_post,
+                },
+            )
+        }.difference(
+            parameters({"eq_", "ne_"}, {square_lhs, sin_rhs, exp_floor_lhs_exp_rhs}),
+            parameters({"lt_", "ge_"}, {exp_floor_lhs_exp_rhs}),
+            parameters({"le_"}, {sin_rhs, log_lhs_sqrt_abs_post}),
+            parameters({"bias_gelu_"}, {log_lhs_sqrt_abs_post}),
+            parameters({"mul_"}, {log_lhs_sqrt_abs_post}),
         )
-    }.difference(
-        parameters({"eq_", "ne_"}, {square_lhs, sin_rhs, exp_floor_lhs_exp_rhs}),
-        parameters({"lt_", "ge_"}, {exp_floor_lhs_exp_rhs}),
-        parameters({"le_"}, {sin_rhs, log_lhs_sqrt_abs_post}),
-        parameters({"bias_gelu_"}, {log_lhs_sqrt_abs_post}),
-        parameters({"mul_"}, {log_lhs_sqrt_abs_post}),
     ),
 )
 def test_inplace_binary_ops_with_tensor(a_shape, b_shape, ttnn_fn, activations, device):
@@ -692,7 +698,17 @@ def test_inplace_binary_ops_with_tensor(a_shape, b_shape, ttnn_fn, activations, 
         *parameters({"gt_", "le_", "ge_", "lt_"}, {sin_rhs, square_lhs}),
     }
     pcc_threshold = 0.98 if (ttnn_fn, activations) in imprecise_cases else 0.999
-    assert_inplace_binary_matches(torch_output_tensor, output_tensor, pcc_threshold=pcc_threshold)
+    # With a in [0, 1), floor(a) is 0 and exp(floor(a)) is exactly 1, so against a scalar b the output is the
+    # single value (1 - exp(b))^2 and is graded in ULP rather than PCC. bf16 exp is accurate to 1 ULP, and
+    # the squared difference amplifies that by 2x / (x - 1), about 5.7x at exp(b) ~ 1.55 (b = 0.4375 here):
+    # a correct 1-ULP exp lands 5 ULP from the golden once the square rounds to nearest (#57421).
+    uniform_ulp_threshold = 6 if (ttnn_fn, activations) == ("squared_difference_", exp_floor_lhs_exp_rhs) else 4
+    assert_inplace_binary_matches(
+        torch_output_tensor,
+        output_tensor,
+        pcc_threshold=pcc_threshold,
+        uniform_ulp_threshold=uniform_ulp_threshold,
+    )
 
 
 @pytest.mark.parametrize(
@@ -706,7 +722,7 @@ def test_inplace_binary_ops_with_tensor(a_shape, b_shape, ttnn_fn, activations, 
 )
 @pytest.mark.parametrize(
     "ttnn_fn",
-    binary_inplace_fns,
+    sorted(binary_inplace_fns),
 )
 def test_inplace_binary_ops_fp32(input_shapes, ttnn_fn, device):
     torch.manual_seed(0)

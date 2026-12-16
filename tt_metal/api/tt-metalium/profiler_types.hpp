@@ -1,21 +1,15 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
 
-#include <cstdint>
-#include <tt-metalium/device_types.hpp>
+// DEPRECATED-FORWARDING-HEADER: <tt-metalium/profiler_types.hpp> moved to
+// <tt-metalium/observability/profiler/profiler_types.hpp>. This forwarding header will be removed after 2027-03-05.
+#ifndef TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS
+// NOLINTNEXTLINE(clang-diagnostic-#warnings,clang-diagnostic-#pragma-messages)
+#warning \
+    "<tt-metalium/profiler_types.hpp> is deprecated and will be removed after 2027-03-05; include <tt-metalium/observability/profiler/profiler_types.hpp> instead (define TT_METALIUM_SUPPRESS_DEPRECATED_HEADER_WARNINGS to silence this message)"
+#endif
 
-namespace tt::tt_metal {
-
-enum class ProfilerReadState { NORMAL, ONLY_DISPATCH_CORES, LAST_FD_READ };
-enum class ProfilerSyncState { INIT, CLOSE_DEVICE };
-enum class ProfilerDataBufferSource { L1, DRAM, DRAM_AND_L1 };
-
-struct DeviceProgramId {
-    uint32_t base_program_id = 0;
-    ChipId device_id = 0;
-    bool is_host_fallback_op = false;
-};
-}  // namespace tt::tt_metal
+#include <tt-metalium/observability/profiler/profiler_types.hpp>  // IWYU pragma: export

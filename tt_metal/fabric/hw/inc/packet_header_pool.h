@@ -5,26 +5,27 @@
 #pragma once
 
 #include <cstdint>
-#include "fabric/fabric_edm_packet_header.hpp"
+#include "hostdev/fabric_edm_packet_header.hpp"
 #include "dev_mem_map.h"
 #include "api/debug/assert.h"
 #include "api/debug/dprint.h"
 #include "noc_nonblocking_api.h"
 #include "core_config.h"
 
-static_assert(
-    proc_type == static_cast<uint8_t>(TensixProcessorTypes::DM0) ||
-        proc_type == static_cast<uint8_t>(TensixProcessorTypes::DM1),
-    "PacketHeaderPool is only supported for TensixProcessorTypes::DM0 or TensixProcessorTypes::DM1");
+static_assert(proc_type < MaxDMProcessorsPerCoreType, "PacketHeaderPool: proc_type must be a valid DM processor index");
 
 // Simple packet header pool manager for fabric networking
 // This class manages allocation of packet headers from a fixed pool
-// located at MEM_PACKET_HEADER_POOL_BASE in L1 memory.
+// located at the packet header pool base in L1 memory.
 // Thread (multiple risc access) safe allocation
 class PacketHeaderPool {
 private:
     static uint32_t current_offset_;
+#if defined(COMPILE_FOR_DISPATCH_ENGINE)
+    static constexpr uint32_t POOL_BASE = MEM_DISPATCH_PACKET_HEADER_POOL_BASE;
+#else
     static constexpr uint32_t POOL_BASE = MEM_PACKET_HEADER_POOL_BASE;
+#endif
     static constexpr uint32_t POOL_SIZE = MEM_PACKET_HEADER_POOL_SIZE;
     static constexpr uint32_t HEADER_SIZE = PACKET_HEADER_MAX_SIZE;
     static constexpr uint32_t POOL_SIZE_PER_RISC = POOL_SIZE / MaxDMProcessorsPerCoreType;

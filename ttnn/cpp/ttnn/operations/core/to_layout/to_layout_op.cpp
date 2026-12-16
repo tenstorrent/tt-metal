@@ -18,6 +18,7 @@
 #include "ttnn/operations/experimental/reshape/view.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/types.hpp"
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 
 namespace ttnn::operations::core::CMAKE_UNIQUE_NAMESPACE {
 namespace {
@@ -33,8 +34,8 @@ bool requires_padding_change(const ttnn::Tensor& tensor, ttnn::Layout layout) {
         page_config = tt::tt_metal::PageConfig(layout, tensor.tensor_spec().tile());
     }
 
-    // Padded shape only (dtype-independent). Use TensorLayout, not a TensorSpec: TensorSpec rejects
-    // FP8_E4M3 + TILE (fp8 is ROW_MAJOR-only) though fp8 is a valid tilize input.
+    // Padded shape only (dtype-independent). Use TensorLayout, not a tt::tt_metal::TensorSpec: tt::tt_metal::TensorSpec
+    // rejects FP8_E4M3 + TILE (fp8 is ROW_MAJOR-only) though fp8 is a valid tilize input.
     const auto padded_shape = tt::tt_metal::TensorLayout(tensor.dtype(), page_config, tensor.memory_config())
                                   .compute_padded_shape(tensor.padded_shape());
     return tensor.padded_shape() != padded_shape;
@@ -45,12 +46,14 @@ bool is_allowed_row_major_dtype(ttnn::DataType tensor_dtype, std::optional<ttnn:
         return true;
     }
     // untilize / untilize_with_unpadding convert BFLOAT8_B -> BFLOAT16 natively as part of de-tiling.
-    return tensor_dtype == ttnn::DataType::BFLOAT8_B && requested_dtype.value() == ttnn::DataType::BFLOAT16;
+    // MX (Quasar) tiles are expanded to Float16_b by the unpacker, so MX -> BFLOAT16 goes the same way.
+    return (tensor_dtype == ttnn::DataType::BFLOAT8_B || tt::tt_metal::is_mx(tensor_dtype)) &&
+           requested_dtype.value() == ttnn::DataType::BFLOAT16;
 }
 
 constexpr std::string_view kRowMajorDtypeErrorMessage =
     "dtype cannot be different from tensor dtype when converting to ROW_MAJOR_LAYOUT on device "
-    "(allowed exception: BFLOAT8_B -> BFLOAT16, which untilize handles natively)!";
+    "(allowed exception: BFLOAT8_B / MX -> BFLOAT16, which untilize handles natively)!";
 
 Tensor to_layout_impl(
     const ttnn::Tensor& tensor_arg,
@@ -67,7 +70,10 @@ Tensor to_layout_impl(
                 "dtype "
                 "won't be changed!");
         }
-        if (memory_config.has_value() and memory_config.value() != get_memory_config(tensor_arg).value()) {
+        // Host and deallocated tensors have no memory config.
+        const auto current_mem_config = get_memory_config(tensor_arg);
+        if (memory_config.has_value() and current_mem_config.has_value() and
+            memory_config.value() != current_mem_config.value()) {
             log_warning(
                 tt::LogOp,
                 "ttnn::to_layout: memory_config is specified but the tensor is already in the requested layout! "
@@ -95,9 +101,9 @@ Tensor to_layout_impl(
     if (tensor_arg.layout() == Layout::TILE) {
         page_config = tt::tt_metal::PageConfig(Layout::TILE, tensor_arg.tensor_spec().tile());
     }
-    // Padded shape only (dtype-independent). Use TensorLayout, not a TensorSpec: TensorSpec rejects
-    // FP8_E4M3 + TILE (fp8 is ROW_MAJOR-only) though fp8 is a valid tilize input; the real output dtype
-    // flows through `dtype` into tilize()/untilize() below.
+    // Padded shape only (dtype-independent). Use TensorLayout, not a tt::tt_metal::TensorSpec: tt::tt_metal::TensorSpec
+    // rejects FP8_E4M3 + TILE (fp8 is ROW_MAJOR-only) though fp8 is a valid tilize input; the real output dtype flows
+    // through `dtype` into tilize()/untilize() below.
     auto padded_output_shape = tt::tt_metal::TensorLayout(tensor_arg.dtype(), page_config, output_memory_config)
                                    .compute_padded_shape(tensor_arg.logical_shape());
     auto original_rank = tensor_arg.logical_shape().rank();
@@ -112,13 +118,14 @@ Tensor to_layout_impl(
                 "produces a shard height of 1. Move to interleaved first, then tilize.",
                 tensor.padded_shape().size());
             const bool is_scalar = tensor.padded_shape().size() == 0;
-            SmallVector<uint32_t> new_padded_shape =
-                is_scalar ? SmallVector<uint32_t>{1, 1} : SmallVector<uint32_t>{1, tensor.padded_shape()[-1]};
+            ttsl::SmallVector<uint32_t> new_padded_shape =
+                is_scalar ? ttsl::SmallVector<uint32_t>{1, 1}
+                          : ttsl::SmallVector<uint32_t>{1, tensor.padded_shape()[-1]};
             tensor = ttnn::experimental::view(tensor, tensor.logical_shape(), Shape(new_padded_shape));
         }
     }
 
-    if (tt::tt_metal::is_device_tensor(tensor_arg)) {
+    if (ttnn::is_device_tensor(tensor_arg)) {
         bool use_multicore_untilize = true;
         bool use_multicore_tilize = true;
 
@@ -127,9 +134,9 @@ Tensor to_layout_impl(
                 TT_FATAL(is_allowed_row_major_dtype(tensor_arg.dtype(), dtype), "{}", kRowMajorDtypeErrorMessage);
                 return ttnn::untilize(tensor, output_memory_config, use_multicore_untilize, sub_core_grids);
             }
+            tt::tt_metal::Tile tensor_tile = tt::tt_metal::Tile();
             if (layout == ttnn::TILE_LAYOUT) {
                 if (tensor.is_sharded()) {
-                    tt::tt_metal::Tile tensor_tile = tt::tt_metal::Tile();
                     if (tensor.layout() == ttnn::TILE_LAYOUT) {
                         tensor_tile = tensor.tensor_spec().tile();
                     }
@@ -157,6 +164,7 @@ Tensor to_layout_impl(
                     dtype,
                     use_multicore_tilize,
                     false /* low perf mode */,
+                    tensor_tile,
                     sub_core_grids);
             }
             throw std::runtime_error("ttnn::to_layout: Unsupported layout!");
@@ -168,7 +176,7 @@ Tensor to_layout_impl(
                 output_memory_config =
                     memory_config.value_or(ttnn::get_memory_config(tensor).value_or(ttnn::DRAM_MEMORY_CONFIG));
             }
-            Shape output_tensor_end(SmallVector<uint32_t>(tensor.logical_shape().rank(), 0));
+            Shape output_tensor_end(ttsl::SmallVector<uint32_t>(tensor.logical_shape().rank(), 0));
             int logical_rank = tensor.logical_shape().rank();
             for (int index = -1; index >= -logical_rank; --index) {
                 output_tensor_end[index] = tensor.logical_shape()[index] - 1;
@@ -180,14 +188,21 @@ Tensor to_layout_impl(
             if (tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
                 // ttnn::tilize_with_val_padding doesn't support height sharded tensors
                 // workaround by applying padding and then tilizing
-                SmallVector<std::array<uint32_t, 2>> padding = {
-                    {0, 0},
-                    {0, 0},
-                    {0, padded_output_shape[2] - output_shape[2]},
-                    {0, padded_output_shape[3] - output_shape[3]}};
+                // Pad only the last two dims (height/width), sized to the tensor's rank.
+                int padding_rank = padded_output_shape.rank();
+                // Unreachable below rank 2 -- a rank <2 sharded tensor is (1, N) once promoted, so its
+                // shard height of 1 fails the tile-alignment check upstream. Assert rather than rely on
+                // that: at rank 1 the indexing below would be padding[-1].
+                TT_FATAL(padding_rank >= 2, "Height-sharded tilize needs rank >= 2, got {}", padding_rank);
+                ttsl::SmallVector<std::array<uint32_t, 2>> padding(padding_rank, {0, 0});
+                padding[padding_rank - 2] = {0, padded_output_shape[-2] - output_shape[-2]};
+                padding[padding_rank - 1] = {0, padded_output_shape[-1] - output_shape[-1]};
                 TT_FATAL(!sub_core_grids.has_value(), "Pad OP does not currently support sub core grid");
                 tensor = ttnn::pad(tensor, padding, pad_value, true, std::nullopt);
-                return ttnn::tilize(tensor, output_memory_config, dtype, use_multicore_tilize);
+                tensor = ttnn::tilize(tensor, output_memory_config, dtype, use_multicore_tilize);
+                // ttnn::pad grows the logical shape to the padded height/width, so restore the tensor's
+                // logical shape to the true (unpadded) output shape while keeping the tile-aligned padded shape.
+                return ttnn::experimental::view(tensor, output_shape, padded_output_shape);
             } else {
                 PadValue pad_value_variant;
                 if (tensor.dtype() == ttnn::DataType::BFLOAT16 or tensor.dtype() == ttnn::DataType::FLOAT32) {
@@ -245,7 +260,7 @@ Tensor to_layout_impl(
             sub_core_grids);
     }
     if (layout == ttnn::TILE_LAYOUT) {
-        SmallVector<uint32_t> padded_input_start;
+        ttsl::SmallVector<uint32_t> padded_input_start;
         for (int index = 0; index < padded_output_shape.rank(); ++index) {
             padded_input_start.push_back(0);
         }

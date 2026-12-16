@@ -7,9 +7,9 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/device_operation.hpp"
 
 namespace ttnn::experimental::prim {
@@ -28,7 +28,7 @@ void AllReduceCreateQkvHeadsDeviceOperation::validate_on_program_cache_miss(
             tensor_name,
             tensor.storage_type());
         TT_FATAL(
-            tensor.buffer() != nullptr,
+            tensor.is_allocated(),
             "Operand {} needs to be allocated in buffers on device, but buffer is null",
             tensor_name);
     };
@@ -37,12 +37,12 @@ void AllReduceCreateQkvHeadsDeviceOperation::validate_on_program_cache_miss(
     validate_tensor_on_device(input_tensor, "input_tensor");
     validate_tensor_on_device(buffer_tensor, "buffer_tensor");
 
-    const auto& page_size = input_tensor.buffer()->page_size();
+    const auto& page_size = input_tensor.mesh_buffer().page_size();
     TT_FATAL(
-        page_size % input_tensor.buffer()->alignment() == 0,
+        page_size % input_tensor.mesh_buffer().alignment() == 0,
         "All Gather currently requires aligned pages. page_size={}, alignment={}",
         page_size,
-        input_tensor.buffer()->alignment());
+        input_tensor.mesh_buffer().alignment());
 
     TT_FATAL(
         operation_attributes.ring_size % 2 == 0,
@@ -196,7 +196,7 @@ AllReduceCreateQkvHeadsDeviceOperation::compute_output_specs(
         operation_attributes.dtype,
         input_tensor.tensor_spec().page_config(),
         operation_attributes.all_reduce_mem_config);
-    auto all_reduce_tensor_spec = TensorSpec(input_shape, output_tensor_layout);
+    auto all_reduce_tensor_spec = tt::tt_metal::TensorSpec(input_shape, output_tensor_layout);
 
     auto batch = input_shape[2];
     if (operation_attributes.slice_size.has_value()) {
@@ -254,15 +254,15 @@ AllReduceCreateQkvHeadsDeviceOperation::compute_output_specs(
 
     return {
         .all_reduce = all_reduce_tensor_spec,
-        .q = TensorSpec(
+        .q = tt::tt_metal::TensorSpec(
             q_output_shape,
             tt::tt_metal::TensorLayout(
                 operation_attributes.dtype, tt::tt_metal::PageConfig(input_tensor.layout()), q_mem_config)),
-        .k = TensorSpec(
+        .k = tt::tt_metal::TensorSpec(
             k_output_shape,
             tt::tt_metal::TensorLayout(
                 operation_attributes.dtype, tt::tt_metal::PageConfig(input_tensor.layout()), k_mem_config)),
-        .v = TensorSpec(
+        .v = tt::tt_metal::TensorSpec(
             v_output_shape,
             tt::tt_metal::TensorLayout(
                 operation_attributes.dtype, tt::tt_metal::PageConfig(input_tensor.layout()), v_mem_config))};

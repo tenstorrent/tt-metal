@@ -10,7 +10,8 @@
 // what a freshly constructed tensor would hold.
 //
 // Plus dedicated tests for the special dtypes whose to_layout behavior is not a generic conversion:
-// BFLOAT8_B / BFLOAT4_B are no-ops, and FP8_E4M3 is ROW_MAJOR-only (throws when asked to tilize).
+// BFLOAT8_B / BFLOAT4_B are no-ops, FP8_E4M3 is ROW_MAJOR-only (throws when asked to tilize), and the MX
+// formats are TILE-only (throw when asked to row-major-ize).
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
@@ -23,14 +24,17 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/experimental/tensor/host_tensor.hpp>
-#include <tt-metalium/experimental/tensor/tensor_apis.hpp>
-#include <tt-metalium/experimental/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/experimental/tensor/spec/layout/tensor_layout.hpp>
-#include <tt-metalium/experimental/tensor/spec/layout/page_config.hpp>
-#include <tt-metalium/host_buffer.hpp>
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/tile.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+
+#include "common_tensor_test_utils.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -80,6 +84,7 @@ std::string dtype_to_str(DataType dtype) {
         case DataType::UINT32: return "UINT32";
         case DataType::UINT16: return "UINT16";
         case DataType::UINT8: return "UINT8";
+        case DataType::INT8: return "INT8";
         default: return "UNKNOWN";
     }
 }
@@ -126,6 +131,7 @@ TEST_P(HostTensorToLayoutMatrix, MatchesFreshConstruction) {
         case DataType::UINT32: check_matches_fresh_construction.operator()<uint32_t>(); break;
         case DataType::UINT16: check_matches_fresh_construction.operator()<uint16_t>(); break;
         case DataType::UINT8: check_matches_fresh_construction.operator()<uint8_t>(); break;
+        case DataType::INT8: check_matches_fresh_construction.operator()<int8_t>(); break;
         default: FAIL() << "Unhandled dtype in matrix: " << dtype_to_str(dtype);
     }
 }
@@ -142,6 +148,7 @@ INSTANTIATE_TEST_SUITE_P(
             DataType::FLOAT32,
             DataType::BFLOAT16,
             DataType::INT32,
+            DataType::INT8,
             DataType::UINT32,
             DataType::UINT16,
             DataType::UINT8)),
@@ -258,6 +265,37 @@ TEST(HostTensorToLayout, Fp8E4m3CannotConvertToTile) {
 
     EXPECT_ANY_THROW(std::ignore = to_layout(source, Layout::TILE));
 }
+
+// MX formats are TILE-only. Unlike BFP (see G2), asking for ROW_MAJOR is a hard error, and asking for TILE
+// returns the packed tiles unchanged.
+class HostTensorToLayoutMx : public ::testing::TestWithParam<DataType> {};
+
+TEST_P(HostTensorToLayoutMx, ToRowMajorThrows) {
+    const Shape shape{32, 32};
+    const auto data = make_ramp<float>(shape.volume());
+    const auto source = HostTensor::from_vector<float>(data, make_spec(shape, GetParam(), Layout::TILE));
+
+    EXPECT_ANY_THROW(std::ignore = to_layout(source, Layout::ROW_MAJOR));
+}
+
+TEST_P(HostTensorToLayoutMx, ToTileIsNoOp) {
+    const Shape shape{32, 32};
+    const auto data = make_ramp<float>(shape.volume());
+    const auto source = HostTensor::from_vector<float>(data, make_spec(shape, GetParam(), Layout::TILE));
+
+    const auto result = to_layout(source, Layout::TILE);
+
+    EXPECT_EQ(result.tensor_spec(), source.tensor_spec());
+    EXPECT_THAT(
+        host_buffer::get_as<uint32_t>(result),
+        ::testing::Pointwise(::testing::Eq(), host_buffer::get_as<uint32_t>(source)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    HostTensorToLayout,
+    HostTensorToLayoutMx,
+    ::testing::ValuesIn(::test_utils::kMxDataTypes),
+    ::test_utils::dtype_param_name);
 
 }  // namespace
 }  // namespace tt::tt_metal

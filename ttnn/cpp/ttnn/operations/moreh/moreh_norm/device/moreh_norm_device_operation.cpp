@@ -23,10 +23,7 @@ std::tuple<uint32_t, float, bool> get_floored_p_and_decimal_and_p_is_negative(fl
 
 inline void validate_input_tensor_with_dim(const Tensor& input, int64_t dim) {
     const auto input_rank = input.logical_shape().rank();
-    TT_FATAL(
-        (dim >= 0 && dim <= tt::tt_metal::MAX_NUM_DIMENSIONS),
-        "dim must be between 0 and {}.",
-        tt::tt_metal::MAX_NUM_DIMENSIONS);
+    TT_FATAL((dim >= 0 && dim <= ttnn::MAX_NUM_DIMENSIONS), "dim must be between 0 and {}.", ttnn::MAX_NUM_DIMENSIONS);
     TT_FATAL((dim < input_rank), "dim must be smaller than input tensor rank {}.", input_rank);
 }
 
@@ -38,6 +35,7 @@ void MorehNormOperation::validate_inputs(
     check_tensor(input, "moreh_norm", "input");
     check_tensor(output, "moreh_norm", "output");
     validate_input_tensor_with_dim(input, dim);
+    TT_FATAL(input.logical_volume() > 0, "moreh_norm: input must be non-empty, got shape {}", input.logical_shape());
     if (output.has_value()) {
         validate_output_with_keepdim(input, output.value(), dim, operation_attributes.keepdim);
     }
@@ -75,12 +73,12 @@ MorehNormOperation::spec_return_value_t MorehNormOperation::compute_output_specs
     if (operation_attributes.keepdim) {
         auto shape = input_shape;
         shape[dim] = 1;
-        return TensorSpec(
+        return tt::tt_metal::TensorSpec(
             shape,
             TensorLayout(tensor_args.input.dtype(), PageConfig(Layout::TILE), operation_attributes.memory_config));
     }
 
-    ttnn::SmallVector<uint32_t> shape;
+    ttsl::SmallVector<uint32_t> shape;
     for (int i = 0; i < input_rank; ++i) {
         bool is_reduced_dim = (i == dim);
         if (is_reduced_dim && !is_tile_dim) {
@@ -88,7 +86,7 @@ MorehNormOperation::spec_return_value_t MorehNormOperation::compute_output_specs
         }
         shape.push_back((is_reduced_dim && is_tile_dim) ? 1 : input_shape[i]);
     }
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         ttnn::Shape(shape),
         TensorLayout(tensor_args.input.dtype(), PageConfig(Layout::TILE), operation_attributes.memory_config));
 };

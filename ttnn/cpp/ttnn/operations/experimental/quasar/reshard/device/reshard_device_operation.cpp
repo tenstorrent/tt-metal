@@ -7,10 +7,10 @@
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/tt_align.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 #include <enchantum/enchantum.hpp>
 
@@ -18,6 +18,7 @@ using namespace tt::tt_metal;
 
 namespace ttnn::prim::qsr {
 
+namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 bool is_valid_for_legacy_reshard(const Tensor& input_tensor, const MemoryConfig& out_mem_config) {
     auto inp_mem_layout = input_tensor.memory_config().memory_layout();
@@ -50,6 +51,7 @@ bool is_valid_for_legacy_reshard(const Tensor& input_tensor, const MemoryConfig&
     return true;
 }
 }  // namespace CMAKE_UNIQUE_NAMESPACE
+}  // namespace
 
 ReshardDeviceOperation::program_factory_t ReshardDeviceOperation::select_program_factory(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
@@ -90,7 +92,7 @@ ReshardDeviceOperation::program_factory_t ReshardDeviceOperation::select_program
     }
     auto input_buffer_type = input_tensor.memory_config().buffer_type();
     auto output_buffer_type = out_mem_config.buffer_type();
-    auto input_page_size = input_tensor.buffer()->page_size();
+    auto input_page_size = input_tensor.mesh_buffer().page_size();
     auto output_page_size = output_tensor_spec.compute_page_size_bytes();
 
     TT_FATAL(
@@ -121,7 +123,7 @@ std::pair<bool, std::string> ReshardDeviceOperation::validate_inputs(
     if (input_tensor.storage_type() != StorageType::DEVICE) {
         return {false, "Operands to shard need to be on device!"};
     }
-    if (input_tensor.buffer() == nullptr) {
+    if (!input_tensor.is_allocated()) {
         return {false, "Operands to shard need to be allocated in buffers on device!"};
     }
     if (!input_tensor.is_sharded()) {
@@ -169,10 +171,11 @@ std::pair<bool, std::string> ReshardDeviceOperation::validate_inputs(
                                    out_mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
 
         if (!is_height_to_height) {
-            const uint32_t alignment = hal::get_l1_alignment();
+            const uint32_t alignment =
+                tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
 
-            uint32_t input_page_size = input_tensor.buffer()->page_size();
-            uint32_t input_aligned_page_size = input_tensor.buffer()->aligned_page_size();
+            uint32_t input_page_size = input_tensor.mesh_buffer().page_size();
+            uint32_t input_aligned_page_size = input_tensor.mesh_buffer().aligned_page_size();
             if (input_page_size != input_aligned_page_size) {
                 return {
                     false,
@@ -218,7 +221,8 @@ std::pair<bool, std::string> ReshardDeviceOperation::validate_inputs(
         }
 
         auto out_distribution_spec = output_tensor_spec.compute_buffer_sharding_args().buffer_distribution_spec();
-        auto input_distribution_spec = input_tensor.buffer()->buffer_distribution_spec();
+        auto input_distribution_spec =
+            input_tensor.mesh_buffer().device_local_config().sharding_args.buffer_distribution_spec();
 
         auto n_logical_input_pages = input_distribution_spec->tensor_shape_in_pages().volume();
         auto n_logical_output_pages = out_distribution_spec->tensor_shape_in_pages().volume();
@@ -276,7 +280,7 @@ void ReshardDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(valid, "{}", msg);
 }
 
-TensorSpec ReshardDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec ReshardDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     if (tensor_args.preallocated_output.has_value()) {
         return tensor_args.preallocated_output->tensor_spec();

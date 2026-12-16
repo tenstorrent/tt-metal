@@ -3,17 +3,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <fmt/base.h>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/shape.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
 #include "ttnn/operation.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
@@ -33,7 +33,7 @@ using tt::tt_metal::DataType;
 using tt::tt_metal::distributed::MeshDevice;
 
 using tt::tt_metal::Layout;
-using tt::tt_metal::Tensor;
+using ttnn::Tensor;
 
 namespace detail {
 float sqrt(float x) { return std::sqrt(x); }
@@ -129,11 +129,12 @@ void test_operation_infrastructure() {
         ttnn::random::uniform(bfloat16(0), bfloat16(1), shape).to_layout(Layout::TILE).to_device(device);
 
     auto mem_config = tt::tt_metal::MemoryConfig{};
+    const std::vector<EltwiseUnaryWithParam> op_chain = {EltwiseUnaryWithParam{UnaryOpType::SQRT}};
     auto worker_grid = ttnn::operations::unary::get_worker_grid(
-        input_tensor, std::nullopt, std::optional<tt::tt_metal::MemoryConfig>(mem_config), std::nullopt, mem_config);
+        op_chain, input_tensor, std::nullopt, std::optional<tt::tt_metal::MemoryConfig>(mem_config), std::nullopt);
 
     Op::operation_attributes_t op_args{
-        .op_chain = {EltwiseUnaryWithParam{UnaryOpType::SQRT}},
+        .op_chain = op_chain,
         .output_dtype = DataType::BFLOAT16,
         .memory_config = mem_config,
         .fp32_dest_acc_en = false,
@@ -166,10 +167,10 @@ void test_shape_padding() {
     ttnn::SetDefaultDevice(device);
 
     ttnn::Shape input_shape({1, 1, 13, 18});
-    tt::tt_metal::Array4D padded_input_shape = {1, 1, TILE_HEIGHT, TILE_WIDTH};
+    ttnn::Array4D padded_input_shape = {1, 1, TILE_HEIGHT, TILE_WIDTH};
     auto input_tensor = ttnn::random::uniform(bfloat16(0), bfloat16(1), input_shape);
 
-    auto padded_input_tensor = ttnn::pad(input_tensor, padded_input_shape, tt::tt_metal::Array4D({0, 0, 0, 0}), 0);
+    auto padded_input_tensor = ttnn::pad(input_tensor, padded_input_shape, ttnn::Array4D({0, 0, 0, 0}), 0);
 
     padded_input_tensor = padded_input_tensor.to_layout(Layout::TILE);
     padded_input_tensor = padded_input_tensor.to_device(device);
@@ -183,7 +184,7 @@ void test_shape_padding() {
 namespace tt::tt_metal {
 template <bool approx_value = false>
 struct exp_with_param {
-    static Tensor fn(const tt::tt_metal::Tensor& t) {
+    static Tensor fn(const ttnn::Tensor& t) {
         return ttnn::exp(t, approx_value, tt::tt_metal::operation::DEFAULT_OUTPUT_MEMORY_CONFIG);
     }
 };

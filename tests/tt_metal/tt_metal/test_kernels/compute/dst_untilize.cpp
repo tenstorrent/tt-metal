@@ -34,7 +34,7 @@ void kernel_main() {
     constexpr uint32_t full_ct_dim = per_core_block_tile_cnt;
 
     compute_kernel_hw_startup(dfb::in, dfb::out);
-    copy_tile_to_dst_init_short(dfb::in);
+    copy_init(dfb::in);
     pack_untilize_dest_init<block_ct_dim, full_ct_dim>(dfb::out);
 
     for (uint32_t r = 0; r < per_core_block_cnt; ++r) {
@@ -42,9 +42,11 @@ void kernel_main() {
         for (uint32_t b = 0; b < num_blocks_per_col; ++b) {
             dfb_in0.wait_front(block_ct_dim);
             tile_regs_acquire();
+            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
             for (uint32_t i = 0; i < block_ct_dim; ++i) {
                 copy_tile(dfb::in, i, i);
             }
+            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
             tile_regs_commit();
             tile_regs_wait();
             pack_untilize_dest<block_ct_dim, full_ct_dim>(dfb::out, 1, b);

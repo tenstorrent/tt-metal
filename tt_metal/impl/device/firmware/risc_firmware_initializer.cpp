@@ -4,10 +4,13 @@
 
 #include "risc_firmware_initializer.hpp"
 
+#include "impl/emulation/emule_hooks.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <chrono>
 #include <future>
+#include <map>
 #include <set>
 #include <thread>
 
@@ -17,63 +20,65 @@
 #include <tt_stl/assert.hpp>
 
 #include "context/metal_context.hpp"
+#include "debug/l1_ecc_halt.hpp"
+#include "device/device_event_listener.hpp"
 #include "impl/context/context_descriptor.hpp"
-#include "core_coord.hpp"
-#include "hal.hpp"
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "allocator/l1_banking_allocator.hpp"
 #include "debug/noc_logging.hpp"
-#include "dispatch/dispatch_core_common.hpp"
 #include "dispatch/dispatch_core_manager.hpp"
 #include "dispatch/topology.hpp"
+#include "impl/dispatch/dispatch_engine_cores.hpp"
+#include "impl/buffers/dram_sender_topology.hpp"
+#include "impl/dispatch/kernel_config/tensor_prefetcher.hpp"
+#include "impl/dispatch/host_transfer_stats.hpp"
 #include "jit_build/build.hpp"
 #include "jit_build/build_env_manager.hpp"
+#include "jit_build/jit_device_config.hpp"
 #include "llrt/llrt.hpp"
 #include "common/executor.hpp"
-#include <experimental/fabric/control_plane.hpp>
-#include <experimental/fabric/fabric_types.hpp>
-#include "fabric/fabric_builder_context.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "fabric/fabric_context.hpp"
 #include "hostdevcommon/common_values.hpp"
-#include "tt_align.hpp"
-#include <umd/device/types/blackhole_eth.hpp>
-#include <umd/device/types/xy_pair.hpp>
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-umd/types/blackhole_eth.hpp>
+#include <tt-umd/types/xy_pair.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 
 namespace tt::tt_metal {
 
 namespace {
 
-// Mock devices reuse the on-disk firmware sources of a real arch's package.
-// We only ship sources for Wormhole and Blackhole today; Quasar mock has
-// no `tt-2xx/trisc.cc` etc. installed at the expected path, so calling
-// build_firmware() against a Quasar mock blows up in cc1plus with
-// "No such file or directory". Real silicon devices always have sources
-// available and bypass this check.
-bool mock_firmware_sources_available_for(tt::ARCH arch) {
-    switch (arch) {
-        case tt::ARCH::WORMHOLE_B0:
-        case tt::ARCH::BLACKHOLE: return true;
-        default: return false;
-    }
-}
-
-int firmware_wait_timeout_ms() {
+int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
     // Default timeout for real silicon.
     constexpr int kDefaultTimeoutMs = 10'000;
     // Functional sim (.so) is slower than silicon; sometimes 10s is not enough, so use half a minute.
     constexpr int kFunctionalSimTimeoutMs = 30'000;
 
-    const auto& rtoptions = MetalContext::instance().rtoptions();
     if (rtoptions.get_simulator_enabled()) {
         // RTL sim directory backends are event-driven and much slower than functional ttsim (.so).
-        // llrt treats timeout_ms==0 on sim as infinite wait.
+        // llrt treats timeout_ms==0 on sim as infinite wait; TT_METAL_OPERATION_TIMEOUT_SECONDS bounds it.
         if (rtoptions.get_simulator_path().extension() != ".so") {
-            return 0;
+            const auto bound = rtoptions.get_timeout_duration_for_operations();
+            return bound.count() > 0.0f
+                       ? static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(bound).count())
+                       : 0;
         }
         return kFunctionalSimTimeoutMs;
     }
     return kDefaultTimeoutMs;
+}
+
+// The handler of every device event type tt-metal handles. A new type adds its handler here; see
+// tech_reports/Blackhole/DeviceEvents.md.
+std::vector<internal::DeviceEventHandler> device_event_handlers(MetalContext& ctx) {
+    std::vector<internal::DeviceEventHandler> handlers;
+    if (auto handler = internal::l1_ecc_halt_event_handler(ctx)) {
+        handlers.push_back(std::move(*handler));
+    }
+    return handlers;
 }
 
 }  // namespace
@@ -116,6 +121,7 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
     l1_bank_to_noc_xy_.reserve(device_ids.size());
     worker_logical_col_to_virtual_col_.reserve(device_ids.size());
     worker_logical_row_to_virtual_row_.reserve(device_ids.size());
+    tensor_prefetcher_signal_noc_xy_.reserve(device_ids.size());
     for (tt::ChipId device_id : device_ids) {
         dram_bank_offset_map_[device_id].reserve(num_hw_cqs_);
         l1_bank_offset_map_[device_id].reserve(num_hw_cqs_);
@@ -135,6 +141,7 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
         std::vector<uint16_t>* l1_bank_to_noc_xy;
         std::vector<uint8_t>* worker_logical_col_to_virtual_col;
         std::vector<uint8_t>* worker_logical_row_to_virtual_row;
+        std::vector<uint32_t>* tensor_prefetcher_signal_noc_xy;
     };
     std::vector<PerDeviceTableRefs> table_refs;
     table_refs.reserve(device_ids.size());
@@ -146,11 +153,16 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
              &dram_bank_to_noc_xy_[device_id],
              &l1_bank_to_noc_xy_[device_id],
              &worker_logical_col_to_virtual_col_[device_id],
-             &worker_logical_row_to_virtual_row_[device_id]});
+             &worker_logical_row_to_virtual_row_[device_id],
+             &tensor_prefetcher_signal_noc_xy_[device_id]});
     }
 
+    MetalContext& metal_context = descriptor_->metal_context();
+    BuildEnvManager& build_env_manager = metal_context.build_env_manager();
     for (auto refs : table_refs) {
-        futures.emplace_back(detail::async([this, refs]() {
+        // Built here rather than in the task: create_jit_device_config() may write rtoptions.
+        JitDeviceConfig jit_device_config = create_jit_device_config(refs.device_id, num_hw_cqs_, metal_context);
+        futures.emplace_back(detail::async([this, refs, jit_device_config, &metal_context, &build_env_manager]() {
             tt::ChipId device_id = refs.device_id;
             // Clear L1/DRAM if requested - skip for mock devices (no memory), but do for emulated (memory-backed)
             if (cluster_.get_target_device_type() != tt::TargetDevice::Mock) {
@@ -169,28 +181,29 @@ void RiscFirmwareInitializer::run_async_build_phase(const std::set<tt::ChipId>& 
                 *refs.l1_bank_offset_map,
                 *refs.dram_bank_to_noc_xy,
                 *refs.l1_bank_to_noc_xy);
-            generate_worker_logical_to_virtual_map(
-                device_id, *refs.worker_logical_col_to_virtual_col, *refs.worker_logical_row_to_virtual_row);
+            // Quasar FW never loads the logical→virtual scratch table (WH/BH brisc/ncrisc only).
+            if (cluster_.arch() != ARCH::QUASAR) {
+                generate_worker_logical_to_virtual_map(
+                    device_id, *refs.worker_logical_col_to_virtual_col, *refs.worker_logical_row_to_virtual_row);
+            }
+            // Only BH brisc/ncrisc and Quasar DM FW load the Tensor prefetcher signal table; elsewhere it stays
+            // empty and nothing is written.
+            if (cluster_.arch() == ARCH::BLACKHOLE || cluster_.arch() == ARCH::QUASAR) {
+                generate_tensor_prefetcher_signal_table(
+                    device_id, refs.dram_bank_offset_map->size(), *refs.tensor_prefetcher_signal_noc_xy);
+            }
 
             // Register the build env unconditionally so JIT compilation (CompileProgram) works on mock
             // and emulated devices too. The build env is HAL/arch-derived and does not probe hardware.
-            const ContextId ctx_id = descriptor_->metal_context().get_context_id();
-            BuildEnvManager::get_instance(ctx_id).add_build_env(device_id, num_hw_cqs_, ctx_id);
+            build_env_manager.add_build_env(device_id, jit_device_config, metal_context.rtoptions());
             // build_firmware() is a pure compile/link step that doesn't touch hardware, and the
             // resulting ELFs export symbols (e.g. __fw_export_text_end) that kernel linker scripts
             // depend on -- without them, JIT-compiling kernels on a mock device fails with
             // "non constant or forward reference address expression". So we run it for mock as
-            // well as real devices, with two exceptions:
-            //   1. Mock devices whose arch has no firmware sources packaged (currently Quasar).
-            //      cc1plus would fatal on missing source files; mock kernel JIT on Quasar is not
-            //      yet supported and would require a separate sources fix.
-            //   2. Emule devices on any arch. Emule's kernel JIT uses an x86 toolchain, so the
-            //      riscv firmware ELFs are never linked or consumed.
-            const bool skip_fw_build = cluster_.get_target_device_type() == tt::TargetDevice::Emule ||
-                                       (cluster_.get_target_device_type() == tt::TargetDevice::Mock &&
-                                        !mock_firmware_sources_available_for(cluster_.arch()));
-            if (!skip_fw_build) {
-                BuildEnvManager::get_instance(ctx_id).build_firmware(device_id);
+            // well as real devices. Emule is the exception: its kernel JIT uses an x86 toolchain, so
+            // the riscv firmware ELFs are never linked or consumed.
+            if (cluster_.get_target_device_type() != tt::TargetDevice::Emule) {
+                build_env_manager.build_firmware(device_id);
             }
             if (!cluster_.is_mock_or_emulated()) {
                 // Clear the entire launch message ring buffer on ethernet cores before application firmware is
@@ -215,6 +228,9 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
     if (!cluster_.is_mock_or_emulated()) {
         terminate_active_ethernet_cores_on_all_chips();
 
+        // Before any firmware starts, since a reader sees only the events that arrive after it.
+        device_events_ = std::make_unique<internal::DeviceEventListener>(
+            *cluster_.get_driver(), device_ids, device_event_handlers(descriptor_->metal_context()));
         for (tt::ChipId device_id : device_ids) {
             ClearNocData(descriptor_->env_impl(), device_id);
             // Wait for base FW to finish its eth_init() on all idle ETH cores before
@@ -230,8 +246,25 @@ void RiscFirmwareInitializer::run_launch_phase(const std::set<tt::ChipId>& devic
                         virtual_core.y);
                 }
             }
+            // 1. Find BRISCs an earlier process left in an interrupt handler, before their halt records are cleared.
+            const std::vector<internal::LatchedBrisc> released_briscs =
+                internal::find_latched_briscs(descriptor_->metal_context(), device_id);
+            internal::clear_l1_ecc_halt_records(descriptor_->metal_context(), device_id);
+            // 2. With every core held in reset, point those interrupts at code that returns from the handler.
             reset_cores(device_id);
-            initialize_and_launch_firmware(device_id);
+            internal::release_latched_briscs(descriptor_->metal_context(), device_id, released_briscs);
+            // 3. Load firmware and release the cores. A latched BRISC returns from the handler first, then boots.
+            try {
+                initialize_and_launch_firmware(device_id);
+            } catch (const std::exception&) {
+                // A BRISC that stayed in its interrupt handler is the likelier cause of a firmware init timeout.
+                internal::check_briscs_released(descriptor_->metal_context(), device_id, released_briscs);
+                throw;
+            }
+        }
+    } else if (cluster_.get_target_device_type() == tt::TargetDevice::Emule) {
+        for (tt::ChipId device_id : device_ids) {
+            initialize_emulated_firmware_state(device_id);
         }
     }
     initialized_ = true;
@@ -243,8 +276,10 @@ void RiscFirmwareInitializer::teardown_simulator_ethernet_cores() {
     // If simulator is enabled, force a teardown of active ethernet cores for WH
     if (rtoptions_.get_simulator_enabled()) {
         if (hal_.get_eth_fw_is_cooperative()) {
-            auto all_devices = cluster_.all_chip_ids();
-            for (tt::ChipId device_id : all_devices) {
+            // A remote simulator chip is reached through its active Ethernet firmware. Asking that
+            // core to stop over its own remote-I/O path prevents the request from being flushed.
+            // Keep remote routing firmware alive until the shared simulator backend shuts down.
+            for (tt::ChipId device_id : cluster_.mmio_chip_ids()) {
                 for (const auto& logical_core : this->get_control_plane_().get_active_ethernet_cores(device_id)) {
                     CoreCoord virtual_core = cluster_.get_virtual_coordinate_from_logical_coordinates(
                         device_id, logical_core, CoreType::ETH);
@@ -258,21 +293,55 @@ void RiscFirmwareInitializer::teardown_simulator_ethernet_cores() {
 }
 
 void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*init_done*/) {
+    device_events_.reset();
     auto all_devices = cluster_.all_chip_ids();
 
-    teardown_simulator_ethernet_cores();
-
     if (!cluster_.is_mock_or_emulated()) {
+        // Teardown runs from ~MetalContext and from the atexit handler, both of which cannot let an
+        // exception escape (a throw from a noexcept destructor is std::terminate). When a device has
+        // already failed (for example a PCIe MMIO timeout during init), asserting its cores throws
+        // again here; log and move on so the process still exits cleanly instead of aborting under
+        // a profiler or crash handler and holding the CI step open.
         for (tt::ChipId device_id : all_devices) {
-            assert_cores(device_id);
-            cluster_.l1_barrier(device_id);
+            try {
+                assert_cores(device_id);
+                cluster_.l1_barrier(device_id);
+            } catch (const std::runtime_error& e) {
+                log_warning(
+                    tt::LogMetal, "Skipping RISC reset on device {} during teardown: {}", device_id, e.what());
+            }
+            try {
+                internal::report_l1_ecc_at_close(descriptor_->metal_context(), device_id);
+            } catch (const std::runtime_error& e) {
+                log_warning(
+                    tt::LogMetal, "Skipping L1 ECC report on device {} during teardown: {}", device_id, e.what());
+            }
         }
         // Set internal routing to false to exit active ethernet FW & go back to base FW
         // Must be last
         if (get_control_plane_) {
-            cluster_.set_internal_routing_info_for_ethernet_cores(this->get_control_plane_(), false);
+            try {
+                cluster_.set_internal_routing_info_for_ethernet_cores(this->get_control_plane_(), false);
+            } catch (const std::runtime_error& e) {
+                log_warning(tt::LogMetal, "Skipping ethernet routing reset during teardown: {}", e.what());
+            }
         }
     }
+
+#ifdef TT_METAL_USE_EMULE
+    if (cluster_.get_target_device_type() == tt::TargetDevice::Emule) {
+        // Resets the emulated cores, stopping the firmware boot_core_firmware started. Teardown must not throw
+        // (see above): a run left parked on a wait nothing feeds makes the drain throw, so log and move on.
+        try {
+            emule::reset_core_firmware(std::vector<int>(all_devices.begin(), all_devices.end()));
+        } catch (const std::exception& e) {
+            log_warning(tt::LogMetal, "Skipping emulated core reset during teardown: {}", e.what());
+        }
+    }
+#endif
+
+    // Keep simulator routing firmware alive until all cleanup that may access remote chips is done.
+    teardown_simulator_ethernet_cores();
 
     initialized_ = false;
 }
@@ -295,13 +364,19 @@ void RiscFirmwareInitializer::clear_l1_state(tt::ChipId device_id) {
         }
     }
 
-    for (const auto& eth_core : this->get_control_plane_().get_active_ethernet_cores(device_id)) {
-        static uint32_t zero_vec_size = hal::get_erisc_l1_unreserved_size();
-        auto zero_vec_addr = hal::get_erisc_l1_unreserved_base();
-        static std::vector<uint32_t> zero_vec(zero_vec_size / sizeof(uint32_t), 0);
-        CoreCoord virtual_core =
-            cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, eth_core, CoreType::ETH);
-        cluster_.write_core(device_id, virtual_core, zero_vec, zero_vec_addr);
+    const auto active_eth_cores = this->get_control_plane_().get_active_ethernet_cores(device_id);
+    if (!active_eth_cores.empty()) {
+        // Resolved from this context's HAL, once per call (not cached across contexts).
+        const uint32_t eth_zero_vec_size =
+            hal_.get_dev_size(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED);
+        const uint32_t eth_zero_vec_addr =
+            hal_.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED);
+        const std::vector<uint32_t> eth_zero_vec(eth_zero_vec_size / sizeof(uint32_t), 0);
+        for (const auto& eth_core : active_eth_cores) {
+            CoreCoord virtual_core =
+                cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, eth_core, CoreType::ETH);
+            cluster_.write_core(device_id, virtual_core, eth_zero_vec, eth_zero_vec_addr);
+        }
     }
 
     bool has_dram_fw = hal_.has_programmable_core_type(HalProgrammableCoreType::DRAM);
@@ -372,7 +447,8 @@ void RiscFirmwareInitializer::assert_active_ethernet_cores_to_reset(tt::ChipId d
         CoreCoord virtual_core =
             cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, logical_core, CoreType::ETH);
         if (rtoptions_.get_enable_2_erisc_mode()) {
-            llrt::internal_::return_to_base_firmware_and_wait_for_heartbeat(device_id, virtual_core);
+            llrt::internal_::return_to_base_firmware_and_wait_for_heartbeat(
+                descriptor_->env_impl(), device_id, virtual_core);
         }
         tt::umd::RiscType reset_val = tt::umd::RiscType::ALL_TENSIX & ~tt::umd::RiscType::ERISC0;
         cluster_.assert_risc_reset_at_core(tt_cxy_pair(device_id, virtual_core), reset_val);
@@ -406,6 +482,19 @@ void RiscFirmwareInitializer::assert_dram_cores(tt::ChipId device_id) {
         for (const auto& virtual_core : soc_d.get_metal_dram_cores(CoordSystem::TRANSLATED)) {
             cluster_.assert_risc_reset_at_core(tt_cxy_pair(device_id, virtual_core), tt::umd::RiscType::BRISC);
         }
+    }
+}
+
+void RiscFirmwareInitializer::assert_dispatch_cores(tt::ChipId device_id) {
+    if (!hal_.has_programmable_core_type(HalProgrammableCoreType::DISPATCH) ||
+        rtoptions_.get_use_quasar_tensix_dispatch_cores()) {
+        return;
+    }
+    for (const CoreCoord& logical_dispatch_core :
+         detail::get_quasar_soc_dispatch_engine_logical_cores(cluster_.get_soc_desc(device_id))) {
+        CoreCoord virtual_core = cluster_.get_virtual_coordinate_from_logical_coordinates(
+            device_id, logical_dispatch_core, CoreType::DISPATCH);
+        cluster_.assert_risc_reset_at_core(tt_cxy_pair(device_id, virtual_core), tt::umd::RiscType::ALL);
     }
 }
 
@@ -467,11 +556,15 @@ void RiscFirmwareInitializer::reset_cores(tt::ChipId device_id) {
     }
 
     for (auto& id_and_cores : device_to_early_exit_cores) {
-        const int timeout_ms = firmware_wait_timeout_ms();
+        const int timeout_ms = firmware_wait_timeout_ms(rtoptions_);
         if (!id_and_cores.second.empty()) {
             try {
                 llrt::internal_::wait_until_cores_done(
-                    id_and_cores.first, dev_msgs::RUN_MSG_GO, id_and_cores.second, timeout_ms);
+                    descriptor_->metal_context(),
+                    id_and_cores.first,
+                    dev_msgs::RUN_MSG_GO,
+                    id_and_cores.second,
+                    timeout_ms);
             } catch (std::runtime_error&) {
                 log_warning(
                     tt::LogAlways,
@@ -483,6 +576,7 @@ void RiscFirmwareInitializer::reset_cores(tt::ChipId device_id) {
 
     assert_tensix_workers_impl(device_id);
     assert_dram_cores(device_id);
+    assert_dispatch_cores(device_id);
     if (has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC)) {
         assert_inactive_ethernet_cores(device_id);
     }
@@ -496,6 +590,7 @@ void RiscFirmwareInitializer::assert_cores(tt::ChipId device_id) {
     }
     assert_inactive_ethernet_cores(device_id);
     assert_dram_cores(device_id);
+    assert_dispatch_cores(device_id);
 }
 
 CoreCoord RiscFirmwareInitializer::virtual_noc0_coordinate(tt::ChipId device_id, uint8_t noc_index, CoreCoord coord) {
@@ -570,8 +665,7 @@ void RiscFirmwareInitializer::generate_device_bank_to_noc_tables(
                 noc_x = hal_.noc_coordinate(noc, soc_d.grid_size.x, dram_noc_coord.x);
                 noc_y = hal_.noc_coordinate(noc, soc_d.grid_size.y, dram_noc_coord.y);
             }
-            uint16_t xy = ((noc_y << hal_.get_noc_addr_node_id_bits()) | noc_x) << hal_.get_noc_coord_reg_offset();
-            dram_bank_to_noc_xy.push_back(xy);
+            dram_bank_to_noc_xy.push_back(static_cast<uint16_t>(pack_bank_noc_xy(noc_x, noc_y)));
         }
     }
 
@@ -582,10 +676,13 @@ void RiscFirmwareInitializer::generate_device_bank_to_noc_tables(
             auto l1_noc_coords = virtual_noc0_coordinate(device_id, noc, noc_coord);
             uint16_t noc_x = l1_noc_coords.x;
             uint16_t noc_y = l1_noc_coords.y;
-            uint16_t xy = ((noc_y << hal_.get_noc_addr_node_id_bits()) | noc_x) << hal_.get_noc_coord_reg_offset();
-            l1_bank_to_noc_xy.push_back(xy);
+            l1_bank_to_noc_xy.push_back(static_cast<uint16_t>(pack_bank_noc_xy(noc_x, noc_y)));
         }
     }
+}
+
+uint32_t RiscFirmwareInitializer::pack_bank_noc_xy(uint32_t noc_x, uint32_t noc_y) const {
+    return ((noc_y << hal_.get_noc_addr_node_id_bits()) | noc_x) << hal_.get_noc_coord_reg_offset();
 }
 
 void RiscFirmwareInitializer::generate_worker_logical_to_virtual_map(tt::ChipId device_id) {
@@ -624,6 +721,31 @@ void RiscFirmwareInitializer::generate_worker_logical_to_virtual_map(
     // indexes by logical col/row only, so the trailing zero bytes are never read.
     worker_logical_col_to_virtual_col.resize(tt::round_up(tensix_grid_size.x, 4), 0);
     worker_logical_row_to_virtual_row.resize(tt::round_up(tensix_grid_size.y, 4), 0);
+}
+
+void RiscFirmwareInitializer::generate_tensor_prefetcher_signal_table(
+    tt::ChipId device_id, size_t num_dram_banks, std::vector<uint32_t>& tensor_prefetcher_signal_noc_xy) const {
+    tensor_prefetcher_signal_noc_xy.assign(num_dram_banks, 0);
+    const auto placement = dram_sender_placement(descriptor_->metal_context(), num_hw_cqs_);
+    if (!placement.has_value()) {
+        return;
+    }
+    if (*placement == DramSenderPlacement::DispatchEngine) {
+        // The engine keeps one table of counters for every bank, so every bank names it.
+        const CoreCoord xy = cluster_.get_virtual_coordinate_from_logical_coordinates(
+            device_id, tensor_prefetcher_dispatch_engine(dispatch_core_manager_, device_id), CoreType::DISPATCH);
+        tensor_prefetcher_signal_noc_xy.assign(num_dram_banks, pack_bank_noc_xy(xy.x, xy.y));
+        return;
+    }
+    const auto& soc_desc = cluster_.get_soc_desc(device_id);
+    for (uint32_t bank_id = 0; bank_id < num_dram_banks; ++bank_id) {
+        // The bank's free subchannel: its NIUs are in stream mode on both NoCs, so a signal reaches its L1 from
+        // either. Blackhole virtualizes DRAM coords identically on both NoCs, so one coord serves both.
+        const CoreCoord signal_core = pick_unused_dram_logical_core(soc_desc, bank_id, device_id);
+        const CoreCoord xy =
+            cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, signal_core, CoreType::DRAM);
+        tensor_prefetcher_signal_noc_xy[bank_id] = pack_bank_noc_xy(xy.x, xy.y);
+    }
 }
 
 void RiscFirmwareInitializer::initialize_device_bank_to_noc_tables(
@@ -665,9 +787,16 @@ void RiscFirmwareInitializer::initialize_device_bank_to_noc_tables(
     const uint64_t mem_bank_to_noc_addr = hal_.get_dev_noc_addr(core_type, HalL1MemAddrType::BANK_TO_NOC_SCRATCH);
     const uint32_t mem_bank_to_noc_size = hal_.get_dev_size(core_type, HalL1MemAddrType::BANK_TO_NOC_SCRATCH);
 
+    // Only Tensix firmware loads the Tensor prefetcher signal table (Blackhole only; empty elsewhere), and Tensix
+    // always takes the multicast path below.
+    const uint32_t tensor_prefetcher_sz_in_bytes =
+        core_type == HalProgrammableCoreType::TENSIX
+            ? tensor_prefetcher_signal_noc_xy_[device_id].size() * sizeof(uint32_t)
+            : 0;
+
     TT_ASSERT(
-        (dram_to_noc_sz_in_bytes + l1_to_noc_sz_in_bytes + dram_offset_sz_in_bytes + l1_offset_sz_in_bytes) <=
-            mem_bank_to_noc_size,
+        (dram_to_noc_sz_in_bytes + l1_to_noc_sz_in_bytes + dram_offset_sz_in_bytes + l1_offset_sz_in_bytes +
+         tensor_prefetcher_sz_in_bytes) <= mem_bank_to_noc_size,
         "Size of bank_to_noc table is greater than available space");
 
     if (end_core.has_value()) {
@@ -696,6 +825,16 @@ void RiscFirmwareInitializer::initialize_device_bank_to_noc_tables(
             start_core,
             end_core.value(),
             l1_offset_addr);
+
+        if (tensor_prefetcher_sz_in_bytes > 0) {
+            cluster_.noc_multicast_write(
+                tensor_prefetcher_signal_noc_xy_[device_id].data(),
+                tensor_prefetcher_sz_in_bytes,
+                device_id,
+                start_core,
+                end_core.value(),
+                l1_offset_addr + l1_offset_sz_in_bytes);
+        }
     } else {
         cluster_.write_core(
             dram_noc_data, dram_to_noc_sz_in_bytes, tt_cxy_pair(device_id, virtual_core), mem_bank_to_noc_addr);
@@ -786,7 +925,8 @@ void RiscFirmwareInitializer::erisc_send_exit_signal(tt::ChipId device_id, CoreC
         launch_msg.data(), launch_msg.size(), {static_cast<size_t>(device_id), virtual_core}, launch_addr);
 
     launch_msg.view().kernel_config().exit_erisc_kernel() = 1;
-    llrt::write_launch_msg_to_core(device_id, virtual_core, launch_msg.view(), go_msg.view(), false);
+    llrt::write_launch_msg_to_core(
+        descriptor_->env_impl(), device_id, virtual_core, launch_msg.view(), go_msg.view(), false);
 
     if (!is_idle_eth) {
         std::vector<uint32_t> clear_flag_data = {0};
@@ -885,6 +1025,8 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
         core_info.core_magic_number() = dev_msgs::CoreMagicNumber::ACTIVE_ETH;
     } else if (programmable_core_type == HalProgrammableCoreType::DRAM) {
         core_info.core_magic_number() = dev_msgs::CoreMagicNumber::DRAM;
+    } else if (programmable_core_type == HalProgrammableCoreType::DISPATCH) {
+        core_info.core_magic_number() = dev_msgs::CoreMagicNumber::DISPATCH;
     } else {
         core_info.core_magic_number() = dev_msgs::CoreMagicNumber::IDLE_ETH;
     }
@@ -905,10 +1047,15 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
     }
 
     const std::vector<tt::umd::CoreCoord>& eth_cores = soc_d.get_cores(CoreType::ETH, CoordSystem::NOC0);
+    const std::vector<tt::umd::CoreCoord> dispatch_cores =
+        hal_.has_programmable_core_type(HalProgrammableCoreType::DISPATCH)
+            ? soc_d.get_cores(CoreType::DISPATCH, CoordSystem::NOC0)
+            : std::vector<tt::umd::CoreCoord>{};
 
     TT_ASSERT(
-        pcie_cores.size() + dram_cores.size() + eth_cores.size() <= core_info.non_worker_cores().size(),
-        "Detected more pcie/dram/eth cores than fit in the device mailbox.");
+        pcie_cores.size() + dram_cores.size() + eth_cores.size() + dispatch_cores.size() <=
+            core_info.non_worker_cores().size(),
+        "Detected more pcie/dram/eth/dispatch cores than fit in the device mailbox.");
     TT_ASSERT(
         eth_cores.size() <= core_info.virtual_non_worker_cores().size(),
         "Detected more eth cores (virtual non-workers) than can fit in device mailbox.");
@@ -931,7 +1078,8 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
             dev_msgs::AddressableCoreType::UNKNOWN);
     }
     int non_worker_cores_idx = 0;
-    bool skip_physical = cluster_.arch() == ARCH::BLACKHOLE and hal_.is_coordinate_virtualization_enabled();
+    const bool virtualizes_non_worker_cores = hal_.virtualizes_non_worker_cores();
+    bool skip_physical = hal_.is_coordinate_virtualization_enabled() and virtualizes_non_worker_cores;
     if (not skip_physical) {
         for (tt::umd::CoreCoord core : pcie_cores) {
             set_addressable_core(
@@ -946,8 +1094,20 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
                 core_info.non_worker_cores()[non_worker_cores_idx++], core, dev_msgs::AddressableCoreType::ETH);
         }
     }
+    // DISPATCH cores (Quasar-only) are never virtualized, so always register them in the physical list.
+    for (tt::umd::CoreCoord core : dispatch_cores) {
+        set_addressable_core(
+            core_info.non_worker_cores()[non_worker_cores_idx++], core, dev_msgs::AddressableCoreType::DISPATCH);
+    }
 
     if (hal_.is_coordinate_virtualization_enabled()) {
+        const size_t num_virtual_non_worker_cores =
+            eth_cores.size() + (virtualizes_non_worker_cores ? pcie_cores.size() + dram_cores.size() : 0);
+        TT_FATAL(
+            num_virtual_non_worker_cores <= core_info.virtual_non_worker_cores().size(),
+            "Virtual non-worker cores ({}) exceed the mailbox capacity ({}) for this architecture",
+            num_virtual_non_worker_cores,
+            core_info.virtual_non_worker_cores().size());
         uint32_t virtual_non_worker_cores_idx = 0;
         for (tt::umd::CoreCoord core : eth_cores) {
             auto virtual_core = cluster_.get_virtual_coordinate_from_physical_coordinates(device_id, {core.x, core.y});
@@ -957,7 +1117,7 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
                 dev_msgs::AddressableCoreType::ETH);
         }
 
-        if (cluster_.arch() == ARCH::BLACKHOLE) {
+        if (virtualizes_non_worker_cores) {
             for (const CoreCoord& core : pcie_cores) {
                 auto virtual_core =
                     cluster_.get_virtual_coordinate_from_physical_coordinates(device_id, {core.x, core.y});
@@ -984,6 +1144,7 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
         cluster_.get_soc_desc(device_id).arch, cluster_.get_harvesting_mask(device_id));
     uint32_t max_along_axis =
         hal_.get_tensix_harvest_axis() == HalTensixHarvestAxis::ROW ? soc_d.grid_size.y : soc_d.grid_size.x;
+    harvested_axis_coord.reserve(max_along_axis);
     for (uint32_t idx = 0; idx < max_along_axis; idx++) {
         bool harvested_axis = (harvested_noc_coords >> idx) & 0x1;
         if (harvested_axis) {
@@ -1000,7 +1161,7 @@ dev_msgs::core_info_msg_t RiscFirmwareInitializer::populate_core_info_msg(
             uint32_t end_virtual_grid;
             if (hal_.get_tensix_harvest_axis() == HalTensixHarvestAxis::ROW) {
                 end_virtual_grid = hal_.get_virtual_worker_start_y() + logical_grid_size.y;
-            } else if (cluster_.arch() == ARCH::BLACKHOLE) {
+            } else if (cluster_.arch() != ARCH::WORMHOLE_B0) {
                 end_virtual_grid = max_along_axis - 1;
             } else {
                 end_virtual_grid = hal_.get_virtual_worker_start_x() + logical_grid_size.x;
@@ -1028,14 +1189,16 @@ void RiscFirmwareInitializer::initialize_firmware(
     std::optional<CoreCoord> end_core) {
     ZoneScoped;
 
-    const ContextId ctx_id = descriptor_->metal_context().get_context_id();
+    BuildEnvManager& build_env_manager = descriptor_->metal_context().build_env_manager();
+    auto* transfer_stats = &descriptor_->metal_context().host_transfer_stats();
 
     TT_FATAL(
         core_type != HalProgrammableCoreType::TENSIX or end_core.has_value(),
         "Tensix cores require end_core to be specified for bank to noc table initialization.");
 
     initialize_device_bank_to_noc_tables(device_id, core_type, virtual_core, end_core);
-    if (core_type == HalProgrammableCoreType::TENSIX) {
+    // Quasar FW never loads the logical→virtual scratch table (WH/BH brisc/ncrisc only).
+    if (core_type == HalProgrammableCoreType::TENSIX && cluster_.arch() != ARCH::QUASAR) {
         initialize_worker_logical_to_virtual_tables(device_id, core_type, virtual_core, end_core.value());
     }
 
@@ -1057,7 +1220,7 @@ void RiscFirmwareInitializer::initialize_firmware(
         }
     };
     const auto write_initial_go_launch_msg = [&]() {
-        auto programmable_core_type = llrt::get_core_type(device_id, virtual_core);
+        auto programmable_core_type = llrt::get_core_type(descriptor_->env_impl(), device_id, virtual_core);
         uint32_t launch_addr = hal_.get_dev_addr(programmable_core_type, HalL1MemAddrType::LAUNCH);
         uint32_t go_addr = hal_.get_dev_addr(programmable_core_type, HalL1MemAddrType::GO_MSG);
         uint64_t launch_msg_buffer_read_ptr_addr =
@@ -1111,18 +1274,21 @@ void RiscFirmwareInitializer::initialize_firmware(
     switch (core_type) {
         case HalProgrammableCoreType::TENSIX: {
             for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
-                auto [_, num_build_states] = BuildEnvManager::get_instance(ctx_id).get_build_index_and_state_count(
-                    core_type_idx, processor_class, true);
+                auto [_, num_build_states] =
+                    build_env_manager.get_build_index_and_state_count(core_type_idx, processor_class, true);
                 for (uint32_t riscv_id = 0; riscv_id < num_build_states; riscv_id++) {
-                    auto fw_path = BuildEnvManager::get_instance(ctx_id).get_firmware_binary_path(
-                        device_id, core_type_idx, processor_class, riscv_id);
+                    auto fw_path =
+                        build_env_manager.get_firmware_binary_path(device_id, core_type_idx, processor_class, riscv_id);
                     const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
                     uint32_t fw_size = binary_mem.get_text_size();
                     hal_.set_iram_text_size(
                         launch_msg, core_type, static_cast<HalProcessorClassType>(processor_class), riscv_id, fw_size);
 
                     if (not rtoptions_.get_skip_loading_fw()) {
+                        ScopedHostTransfer firmware_upload(
+                            transfer_stats, HostTransferCategory::Firmware, binary_mem.get_packed_size());
                         llrt::test_load_multicast_write_risc_binary(
+                            descriptor_->env_impl(),
                             binary_mem,
                             device_id,
                             start_core,
@@ -1147,7 +1313,8 @@ void RiscFirmwareInitializer::initialize_firmware(
                 for (const auto& logical_core : dispatch_core_manager_.get_all_logical_dispatch_cores(device_id)) {
                     auto virtual_dispatch_core = cluster_.get_virtual_coordinate_from_logical_coordinates(
                         device_id, logical_core, CoreType::WORKER);
-                    auto programmable_core_type = llrt::get_core_type(device_id, virtual_dispatch_core);
+                    auto programmable_core_type =
+                        llrt::get_core_type(descriptor_->env_impl(), device_id, virtual_dispatch_core);
                     cluster_.write_core(
                         init_launch_msg_data.data(),
                         init_launch_msg_data.size(),
@@ -1184,11 +1351,19 @@ void RiscFirmwareInitializer::initialize_firmware(
                 for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
                     auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
                     for (uint32_t eriscv_id = 0; eriscv_id < num_build_states; eriscv_id++) {
-                        auto fw_path = BuildEnvManager::get_instance(ctx_id).get_firmware_binary_path(
+                        auto fw_path = build_env_manager.get_firmware_binary_path(
                             device_id, core_type_idx, processor_class, eriscv_id);
                         const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                        ScopedHostTransfer firmware_upload(
+                            transfer_stats, HostTransferCategory::Firmware, binary_mem.get_packed_size());
                         llrt::test_load_write_read_risc_binary(
-                            binary_mem, device_id, virtual_core, core_type_idx, processor_class, eriscv_id);
+                            descriptor_->env_impl(),
+                            binary_mem,
+                            device_id,
+                            virtual_core,
+                            core_type_idx,
+                            processor_class,
+                            eriscv_id);
                     }
                 }
             }
@@ -1197,6 +1372,22 @@ void RiscFirmwareInitializer::initialize_firmware(
                                                     : dev_msgs::DISPATCH_MODE_DEV;
             prepare_initial_launch_msg();
             write_initial_go_launch_msg();
+            // Initialize the always-on ethernet firmware stage breadcrumb to UNKNOWN (0) before the core
+            // starts. The Metal application FW stamps its own stage as it runs, so an erisc that never reaches
+            // application FW reads back as UNKNOWN. Only the slots of the eriscs Metal FW runs on are cleared: in single-erisc mode base FW keeps
+            // running on erisc0 and stamps its own stages into slot 0.
+            if (hal_.get_dev_size(core_type, HalL1MemAddrType::FW_STAGE) != 0) {
+                const DeviceAddr fw_stage_addr = hal_.get_dev_addr(core_type, HalL1MemAddrType::FW_STAGE);
+                const uint32_t unknown_stage = 0;
+                for (uint32_t processor = 0; processor < hal_.get_num_risc_processors(core_type); processor++) {
+                    const uint32_t slot = llrt::eth_fw_stage_slot(hal_, core_type, processor);
+                    cluster_.write_core(
+                        &unknown_stage,
+                        sizeof(unknown_stage),
+                        tt_cxy_pair(device_id, virtual_core),
+                        fw_stage_addr + (slot * sizeof(uint32_t)));
+                }
+            }
             if (core_type == HalProgrammableCoreType::ACTIVE_ETH) {
                 DeviceAddr mailbox_addr = hal_.get_dev_addr(core_type, HalL1MemAddrType::MAILBOX);
                 auto factory = hal_.get_dev_msgs_factory(core_type);
@@ -1220,6 +1411,7 @@ void RiscFirmwareInitializer::initialize_firmware(
             } else {
                 constexpr uint32_t mailbox_index = 0;
                 tt::llrt::internal_::send_msg_to_eth_mailbox(
+                    descriptor_->env_impl(),
                     device_id,
                     virtual_core,
                     tt_metal::FWMailboxMsg::ETH_MSG_RELEASE_CORE,
@@ -1236,11 +1428,19 @@ void RiscFirmwareInitializer::initialize_firmware(
                 for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
                     auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
                     for (uint32_t drisc_id = 0; drisc_id < num_build_states; drisc_id++) {
-                        auto fw_path = BuildEnvManager::get_instance(ctx_id).get_firmware_binary_path(
+                        auto fw_path = build_env_manager.get_firmware_binary_path(
                             device_id, core_type_idx, processor_class, drisc_id);
                         const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                        ScopedHostTransfer firmware_upload(
+                            transfer_stats, HostTransferCategory::Firmware, binary_mem.get_packed_size());
                         llrt::test_load_write_read_risc_binary(
-                            binary_mem, device_id, virtual_core, core_type_idx, processor_class, drisc_id);
+                            descriptor_->env_impl(),
+                            binary_mem,
+                            device_id,
+                            virtual_core,
+                            core_type_idx,
+                            processor_class,
+                            drisc_id);
                     }
                 }
             }
@@ -1270,10 +1470,78 @@ void RiscFirmwareInitializer::initialize_firmware(
                 jit_build_config.fw_launch_addr);
             break;
         }
+        case HalProgrammableCoreType::DISPATCH: {
+            cluster_.assert_risc_reset_at_core(tt_cxy_pair(device_id, virtual_core), tt::umd::RiscType::ALL);
+            if (not rtoptions_.get_skip_loading_fw()) {
+                for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
+                    auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
+                    for (uint32_t dm_id = 0; dm_id < num_build_states; dm_id++) {
+                        auto fw_path = build_env_manager.get_firmware_binary_path(
+                            device_id, core_type_idx, processor_class, dm_id);
+                        const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
+                        uint32_t fw_size = binary_mem.get_text_size();
+                        hal_.set_iram_text_size(
+                            launch_msg,
+                            core_type,
+                            static_cast<HalProcessorClassType>(processor_class),
+                            dm_id,
+                            fw_size);
+                        ScopedHostTransfer firmware_upload(
+                            transfer_stats, HostTransferCategory::Firmware, binary_mem.get_packed_size());
+                        llrt::test_load_write_read_risc_binary(
+                            descriptor_->env_impl(),
+                            binary_mem,
+                            device_id,
+                            virtual_core,
+                            core_type_idx,
+                            processor_class,
+                            dm_id);
+                    }
+                }
+            }
+            launch_msg.kernel_config().mode() = dev_msgs::DISPATCH_MODE_HOST;
+            prepare_initial_launch_msg();
+            write_initial_go_launch_msg();
+            cluster_.write_reg(
+                &jit_build_config.fw_launch_addr_value,
+                tt_cxy_pair(device_id, virtual_core),
+                jit_build_config.fw_launch_addr);
+            break;
+        }
         default:
             TT_THROW(
                 "Unsupported programable core type {} to initialize build states", enchantum::to_string(core_type));
     }
+}
+
+void RiscFirmwareInitializer::initialize_emulated_firmware_state(tt::ChipId device_id) {
+    // Each core's core_info message and the reset jump word at the firmware launch address, as
+    // initialize_and_launch_firmware writes them; the watcher and kernels read both. As there, core_info is built
+    // once per core type and only the coordinates change per core.
+    std::map<HalProgrammableCoreType, dev_msgs::core_info_msg_t> core_infos;
+    auto write_core_state = [&](HalProgrammableCoreType core_type,
+                                const CoreCoord& logical_core,
+                                const CoreCoord& virtual_core) {
+        auto it = core_infos.find(core_type);
+        if (it == core_infos.end()) {
+            it = core_infos.emplace(core_type, populate_core_info_msg(device_id, core_type)).first;
+        }
+        auto& core_info = it->second;
+        core_info.view().absolute_logical_x() = logical_core.x;
+        core_info.view().absolute_logical_y() = logical_core.y;
+        cluster_.write_core_immediate(
+            core_info.data(),
+            core_info.size(),
+            {static_cast<size_t>(device_id), virtual_core},
+            hal_.get_dev_addr(core_type, HalL1MemAddrType::CORE_INFO));
+        const auto jit_build_config = hal_.get_jit_build_config(hal_.get_programmable_core_type_index(core_type), 0, 0);
+        cluster_.write_core_immediate(
+            &jit_build_config.fw_launch_addr_value,
+            sizeof(uint32_t),
+            {static_cast<size_t>(device_id), virtual_core},
+            jit_build_config.fw_launch_addr);
+    };
+    emule::initialize_firmware_state(device_id, *descriptor_->metal_context().get_context_id(), write_core_state);
 }
 
 void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_id) {
@@ -1300,7 +1568,8 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
                 core_info.data(),
                 core_info.size(),
                 {static_cast<size_t>(device_id), worker_core},
-                hal_.get_dev_addr(llrt::get_core_type(device_id, worker_core), HalL1MemAddrType::CORE_INFO));
+                hal_.get_dev_addr(
+                    llrt::get_core_type(descriptor_->env_impl(), device_id, worker_core), HalL1MemAddrType::CORE_INFO));
             not_done_cores.insert(worker_core);
         }
     }
@@ -1310,6 +1579,38 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         device_id, CoreCoord(logical_grid_size.x - 1, logical_grid_size.y - 1), CoreType::WORKER);
     initialize_firmware(
         device_id, HalProgrammableCoreType::TENSIX, start_core, launch_msg.view(), go_msg.view(), end_core);
+
+    std::unordered_set<CoreCoord> dispatch_not_done_cores;
+    if (hal_.has_programmable_core_type(HalProgrammableCoreType::DISPATCH) &&
+        !rtoptions_.get_use_quasar_tensix_dispatch_cores() &&
+        cluster_.get_soc_desc(device_id).get_num_dispatch_engine_cores() > 0) {
+        log_debug(tt::LogMetal, "Initializing dispatch-engine cores");
+        auto dispatch_dev_msgs_factory = hal_.get_dev_msgs_factory(HalProgrammableCoreType::DISPATCH);
+        auto dispatch_core_info = populate_core_info_msg(device_id, HalProgrammableCoreType::DISPATCH);
+        auto dispatch_launch_msg = dispatch_dev_msgs_factory.create<dev_msgs::launch_msg_t>();
+        auto dispatch_go_msg = dispatch_dev_msgs_factory.create<dev_msgs::go_msg_t>();
+        dispatch_go_msg.view().signal() = dev_msgs::RUN_MSG_INIT;
+
+        for (const CoreCoord& logical_dispatch_core :
+             detail::get_quasar_soc_dispatch_engine_logical_cores(cluster_.get_soc_desc(device_id))) {
+            CoreCoord virtual_dispatch_core = cluster_.get_virtual_coordinate_from_logical_coordinates(
+                device_id, logical_dispatch_core, CoreType::DISPATCH);
+            dispatch_core_info.view().absolute_logical_x() = logical_dispatch_core.x;
+            dispatch_core_info.view().absolute_logical_y() = logical_dispatch_core.y;
+            cluster_.write_core_immediate(
+                dispatch_core_info.data(),
+                dispatch_core_info.size(),
+                {static_cast<size_t>(device_id), virtual_dispatch_core},
+                hal_.get_dev_addr(HalProgrammableCoreType::DISPATCH, HalL1MemAddrType::CORE_INFO));
+            initialize_firmware(
+                device_id,
+                HalProgrammableCoreType::DISPATCH,
+                virtual_dispatch_core,
+                dispatch_launch_msg.view(),
+                dispatch_go_msg.view());
+            dispatch_not_done_cores.insert(virtual_dispatch_core);
+        }
+    }
 
     for (const auto& eth_core : this->get_control_plane_().get_active_ethernet_cores(device_id)) {
         static std::vector<uint32_t> zero_vec_erisc_init(
@@ -1343,7 +1644,8 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
             core_info.data(),
             core_info.size(),
             {static_cast<size_t>(device_id), virtual_core},
-            hal_.get_dev_addr(llrt::get_core_type(device_id, virtual_core), HalL1MemAddrType::CORE_INFO));
+            hal_.get_dev_addr(
+                llrt::get_core_type(descriptor_->env_impl(), device_id, virtual_core), HalL1MemAddrType::CORE_INFO));
         initialize_firmware(
             device_id, HalProgrammableCoreType::ACTIVE_ETH, virtual_core, launch_msg.view(), go_msg.view());
         if (!hal_.get_eth_fw_is_cooperative()) {
@@ -1367,15 +1669,15 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
             core_info.data(),
             core_info.size(),
             {static_cast<size_t>(device_id), virtual_core},
-            hal_.get_dev_addr(llrt::get_core_type(device_id, virtual_core), HalL1MemAddrType::CORE_INFO));
+            hal_.get_dev_addr(
+                llrt::get_core_type(descriptor_->env_impl(), device_id, virtual_core), HalL1MemAddrType::CORE_INFO));
         initialize_firmware(
             device_id, HalProgrammableCoreType::IDLE_ETH, virtual_core, launch_msg.view(), go_msg.view());
         not_done_cores.insert(virtual_core);
     }
 
     std::unordered_set<CoreCoord> dram_not_done_cores;
-    bool has_dram_fw =
-        hal_.get_programmable_core_type_index(HalProgrammableCoreType::DRAM) < hal_.get_programmable_core_type_count();
+    bool has_dram_fw = hal_.has_programmable_core_type(HalProgrammableCoreType::DRAM);
     if (has_dram_fw) {
         log_debug(tt::LogMetal, "Initializing DRAM cores");
         auto dram_dev_msgs_factory = hal_.get_dev_msgs_factory(HalProgrammableCoreType::DRAM);
@@ -1384,11 +1686,14 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         auto dram_go_msg = dram_dev_msgs_factory.create<dev_msgs::go_msg_t>();
         dram_go_msg.view().signal() = dev_msgs::RUN_MSG_INIT;
         const metal_SocDescriptor& soc_d = cluster_.get_soc_desc(device_id);
+        const uint64_t core_info_addr =
+            hal_.get_dev_noc_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::CORE_INFO);
 
         for (const auto& virtual_dram_core : soc_d.get_metal_dram_cores(CoordSystem::TRANSLATED)) {
             dram_core_info.view().absolute_logical_x() = virtual_dram_core.x;
             dram_core_info.view().absolute_logical_y() = virtual_dram_core.y;
-            uint64_t core_info_addr = hal_.get_dev_noc_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::CORE_INFO);
+            // Firmware keeps these NIUs in NOC2AXI and puts the rest in stream mode.
+            dram_core_info.view().noc2axi_niu_mask() = soc_d.get_dram_endpoint_noc_mask(virtual_dram_core);
             cluster_.write_core(
                 dram_core_info.data(),
                 dram_core_info.size(),
@@ -1425,11 +1730,15 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
     for (const auto& dram_core : dram_not_done_cores) {
         cluster_.deassert_risc_reset_at_core(tt_cxy_pair(device_id, dram_core), tt::umd::RiscType::BRISC);
     }
+    for (const auto& dispatch_core : dispatch_not_done_cores) {
+        cluster_.deassert_risc_reset_at_core(tt_cxy_pair(device_id, dispatch_core), tt::umd::RiscType::ALL);
+    }
 
     log_debug(LogDevice, "Waiting for firmware init complete");
-    const int timeout_ms = firmware_wait_timeout_ms();
+    const int timeout_ms = firmware_wait_timeout_ms(rtoptions_);
     try {
-        llrt::internal_::wait_until_cores_done(device_id, dev_msgs::RUN_MSG_INIT, not_done_cores, timeout_ms);
+        llrt::internal_::wait_until_cores_done(
+            descriptor_->metal_context(), device_id, dev_msgs::RUN_MSG_INIT, not_done_cores, timeout_ms);
     } catch (std::runtime_error&) {
         TT_THROW("Device {} init: failed to initialize FW! Try resetting the board.", device_id);
     }
@@ -1438,11 +1747,23 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
     if (!dram_not_done_cores.empty()) {
         log_debug(LogDevice, "Waiting for DRAM firmware init complete");
         try {
-            llrt::internal_::wait_until_cores_done(device_id, dev_msgs::RUN_MSG_INIT, dram_not_done_cores, timeout_ms);
+            llrt::internal_::wait_until_cores_done(
+                descriptor_->metal_context(), device_id, dev_msgs::RUN_MSG_INIT, dram_not_done_cores, timeout_ms);
         } catch (std::runtime_error&) {
             TT_THROW("Device {} init: failed to initialize DRAM FW!", device_id);
         }
         log_debug(LogDevice, "DRAM firmware init complete");
+    }
+
+    if (!dispatch_not_done_cores.empty()) {
+        log_info(LogDevice, "Waiting for dispatch-engine firmware init complete ({} cores)", dispatch_not_done_cores.size());
+        try {
+            llrt::internal_::wait_until_cores_done(
+                descriptor_->metal_context(), device_id, dev_msgs::RUN_MSG_INIT, dispatch_not_done_cores, timeout_ms);
+        } catch (std::runtime_error&) {
+            TT_THROW("Device {} init: failed to initialize dispatch-engine FW!", device_id);
+        }
+        log_info(LogDevice, "Dispatch-engine firmware init complete");
     }
 }
 

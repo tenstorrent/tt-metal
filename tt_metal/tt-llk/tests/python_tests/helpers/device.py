@@ -11,9 +11,9 @@ from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from ttexalens.context import Context
 from ttexalens.coordinate import OnChipCoordinate
 from ttexalens.debug_tensix import TensixDebug
-from ttexalens.hardware.risc_debug import CallstackEntry
+from ttexalens.elf import CallstackEntry
 from ttexalens.tt_exalens_lib import (
-    ParsedElfFile,
+    ElfFile,
     TTException,
     arc_msg,
     callstack,
@@ -25,8 +25,7 @@ from ttexalens.tt_exalens_lib import (
     write_words_to_device,
 )
 
-from .llk_params import BriscCmd
-from .logger import logger
+from .target_config import TestTargetConfig
 
 
 class _UninitializedMailboxes:
@@ -47,9 +46,6 @@ class LLKAssertException(Exception):
 
 
 KERNEL_COMPLETE = 0xFF
-
-# Must match BRISC_BOOT_READY_SENTINEL in tests/helpers/src/brisc.cpp.
-BRISC_BOOT_READY_SENTINEL = 0xB001CAFE
 
 
 class BootMode(Enum):
@@ -112,6 +108,72 @@ def get_all_cores(trisc_only: bool = False):
 # Constant - list of all valid cores on the chip
 ALL_CORES = get_all_cores()
 TRISC_CORES = get_all_cores(trisc_only=True)
+
+
+# Successful enumerations only. A miss must not stick: pytest_configure used to
+# call this before silicon/RTL Exalens init, and caching an empty tuple pinned
+# the session to a fake 8-wide grid.
+_functional_tensix_locations: dict[int, tuple] = {}
+
+
+def get_functional_tensix_locations(device_id: int = 0) -> tuple:
+    """Logical coordinates of every Tensix this card actually has, in a stable order.
+
+    "functional_workers" is the post-harvesting list, so this is what is really on
+    the part rather than what the architecture nominally provides. Logical
+    coordinates are already dense over that set and print as "x,y", which is the
+    form TENSIX_LOCATION carries and OnChipCoordinate.create parses back.
+
+    Raises if Exalens cannot answer. Compile-producer never calls this; a miss
+    here is a device-backed run that failed to find its cores.
+    """
+    cached = _functional_tensix_locations.get(device_id)
+    if cached is not None:
+        return cached
+    try:
+        device = check_context().devices[device_id]
+        locations = [
+            coordinate.to_str("logical")
+            for coordinate in device.get_block_locations("functional_workers")
+        ]
+    except Exception as err:
+        raise RuntimeError(
+            f"Could not enumerate Tensix cores from Exalens: "
+            f"{type(err).__name__}: {err}"
+        ) from err
+    # Every worker derives its own core from this list independently, so the order
+    # has to come out identical in each process; get_block_locations promises none.
+    result = tuple(
+        sorted(locations, key=lambda loc: tuple(int(v) for v in loc.split(",")))
+    )
+    if not result:
+        raise RuntimeError(
+            "Exalens reported no functional Tensix workers on this device."
+        )
+    _functional_tensix_locations[device_id] = result
+    return result
+
+
+def tensix_location_for_worker(worker_index: int, device_id: int = 0) -> str:
+    """The Tensix a worker owns on one shared device.
+
+    Two workers sharing a core would silently corrupt each other's results, so
+    running wider than the card is fatal rather than wrapped. ttsim is outside
+    that map: each xdist process hosts its own chip, and
+    ``resolve_worker_tensix_location`` asks for core 0. Call after Exalens has a
+    context; an enumeration failure is not a reason to invent cores.
+    """
+    locations = get_functional_tensix_locations(device_id)
+    if worker_index >= len(locations):
+        # Also reachable without over-subscribing: xdist numbers a replacement for
+        # a crashed worker above every existing one, so a run that keeps losing
+        # cores climbs into this eventually.
+        raise RuntimeError(
+            f"worker {worker_index} has no Tensix to run on: the card has "
+            f"{len(locations)} functional core(s). Lower --device-jobs, or stop "
+            f"replacing wedged workers, so the total stays under that."
+        )
+    return locations[worker_index]
 
 
 def get_register_store(location="0,0", device_id=0, neo_id=0):
@@ -191,62 +253,87 @@ def commit_tensix_soft_reset(
     )
 
 
-common_counter = 0
+# SOFT_RESET_0 bits of the Tensix pipeline units to reset after a hang:
+#   bits  0-1: unpackers 0-1
+#   bits  2-5: packers 0-3
+#   bits  6-10: mover, search, glue, THCON (bit 9 zeroes the THCON config), FPU (bit 10 resets SFPU LReg/LaneConfig)
+#   bits 15-17: SrcA/SrcB/Dest register banks
+# Bits 11-14 and 18 (the RISCs) are excluded: they are held in reset by the caller via get_soft_reset_mask(ALL_CORES).
+_PIPELINE_RESET_MASK = 0x7FF | (0x7 << 15)
+_SRCA_SRCB = 0b11  # SETDVALID/CLEARDVALID: satisfy and clear both SrcA and SrcB
+_CLOCK_KEEPALIVE_READS = (
+    16  # thread-0 reads that keep unit clocks running while the stall drains
+)
 
 
-def commit_brisc_command(
-    location="0,0", command: BriscCmd = BriscCmd.IDLE_STATE, timeout=1
-):
-    global common_counter
-
-    if common_counter & 1:
-        write_words_to_device(location, Mailboxes.BriscCommand1.value, [command.value])
-    else:
-        write_words_to_device(location, Mailboxes.BriscCommand0.value, [command.value])
-
-    common_counter += 1
-    end_time = time.time() + timeout
-    while time.time() < end_time:
-        temp_value = read_word_from_device(location, Mailboxes.BriscCounter.value, 0)
-        if temp_value == common_counter:
-            return
-
-    logger.error(f"{command.name} -> {hex(Mailboxes.BriscCommand0.value)}")
-
-    raise TimeoutError(
-        (
-            f"Polling brisc command timed out | Python counter: {common_counter} | Brisc Counter: {temp_value} | "
-            f"Start counter: 0x{read_from_device(location, Mailboxes.BriscBread0.value, 0)} | "
-            f"Reset counter: 0x{read_from_device(location, Mailboxes.BriscBread1.value, 0)} | "
-            f"Reset register: 0x{get_register_store(location, 0).read_register('RISCV_DEBUG_REG_SOFT_RESET_0')}"
-        )
-    )
-
-
-def wait_brisc_boot_ready(location: str = "0,0", timeout: float = 1.0):
-    """Block until BRISC firmware has signalled it is in the polling loop.
-
-    On silicon this returns in microseconds. On TTSim, each read advances the
-    simulator clock, so this loop is what actually drives BRISC through its
-    init sequence to the point where it is safe for the host to write the
-    first command.
+def recover_tensix_core(location: str = "0,0", device_id=0):
+    """After a hang: a math op stuck waiting for SrcA/SrcB survives the TRISC soft reset (#64272), so satisfy the wait
+    from thread 0, then clear the flags and reset the pipeline units.
     """
-    end_time = time.time() + timeout
-    while time.time() < end_time:
-        if (
-            read_word_from_device(location, Mailboxes.BriscCounter.value, 0)
-            == BRISC_BOOT_READY_SENTINEL
-        ):
-            return
+    store = get_register_store(location, device_id)
+    debug_tensix = None
+    if get_chip_architecture() != ChipArchitecture.QUASAR:
+        debug_tensix = TensixDebug(
+            OnChipCoordinate.create(location, device=check_context().devices[device_id])
+        )
+    held = store.read_register("RISCV_DEBUG_REG_SOFT_RESET_0") | get_soft_reset_mask(
+        ALL_CORES
+    )
+    store.write_register("RISCV_DEBUG_REG_SOFT_RESET_0", held)
+    if debug_tensix is not None:
+        ops = debug_tensix.device.instructions
+        debug_tensix.inject_instruction(ops.TT_OP_SETDVALID(_SRCA_SRCB), 0)  # thread 0
+        debug_tensix.inject_instruction(
+            ops.TT_OP_CLEARDVALID(_SRCA_SRCB, 0), 0
+        )  # thread 0
+    # Unit clocks are gated when idle: reads keep them running while the wait drains and the reset is asserted.
+    for _ in range(_CLOCK_KEEPALIVE_READS):
+        store.read_register("RISCV_DEBUG_REG_SOFT_RESET_0")
+    store.write_register("RISCV_DEBUG_REG_SOFT_RESET_0", held | _PIPELINE_RESET_MASK)
+    for _ in range(_CLOCK_KEEPALIVE_READS):
+        store.read_register("RISCV_DEBUG_REG_SOFT_RESET_0")
+    store.write_register("RISCV_DEBUG_REG_SOFT_RESET_0", held)
 
-    last_value = read_word_from_device(location, Mailboxes.BriscCounter.value, 0)
-    soft_reset = get_register_store(location, 0).read_register(
-        "RISCV_DEBUG_REG_SOFT_RESET_0"
-    )
-    raise TimeoutError(
-        f"BRISC firmware did not signal boot-ready within {timeout}s | "
-        f"BriscCounter=0x{last_value:08x} | Reset register=0x{soft_reset:08x}"
-    )
+
+def soft_reset_bits(location: str = "0,0") -> int:
+    """RISCV_DEBUG_REG_SOFT_RESET_0, a register: the host reads it while a kernel runs without touching L1."""
+    return get_register_store(location, 0).read_register("RISCV_DEBUG_REG_SOFT_RESET_0")
+
+
+# Quasar kernels mirror their completion flags into cluster control scratch registers (host_signal in boot.h), so
+# waiting on a kernel never reads its L1. ttsim keeps the L1 path.
+_QUASAR_HOST_SIGNAL_BASE = 0x030000B0  # TT_CLUSTER_CTRL_SCRATCH_28
+
+
+# boot.h host_signal on Wormhole and Blackhole: STREAM_SCRATCH_0 of overlay stream 0, where BRISC marks a launch done.
+_NOC_OVERLAY_START_ADDR = 0xFFB40000
+_HOST_SIGNAL_SCRATCH_INDEX = {
+    ChipArchitecture.WORMHOLE: 248,
+    ChipArchitecture.BLACKHOLE: 36,
+}
+HOST_SIGNAL_MASK = 0xFFFFFF
+
+
+def launch_done_address() -> int | None:
+    """Wormhole and Blackhole: the overlay register BRISC marks a launch done in (None on ttsim, which waits on L1)."""
+    index = _HOST_SIGNAL_SCRATCH_INDEX.get(get_chip_architecture())
+    target = TestTargetConfig._instance
+    if index is None or (target is not None and target.runs_on_ttsim()):
+        return None
+    return _NOC_OVERLAY_START_ADDR + index * 4
+
+
+def host_signal_address(slot: int) -> int | None:
+    """Quasar emulator and RTL simulator: the cluster control register the TRISC at mailbox word `slot` signals done
+    in. None elsewhere: ttsim keeps the L1 mailboxes, and Wormhole and Blackhole use launch_done_address().
+    """
+    if get_chip_architecture() != ChipArchitecture.QUASAR:
+        return None
+    # The emulator models the cluster control registers; ttsim (a shared library) does not
+    target = TestTargetConfig._instance
+    if target is not None and target.runs_on_ttsim():
+        return None
+    return _QUASAR_HOST_SIGNAL_BASE + slot * 4
 
 
 def assert_if_all_in_reset(location: str = "0,0", place: str = ""):
@@ -314,11 +401,21 @@ def _print_callstack(risc_name: str, callstack: list[CallstackEntry]) -> str:
     for idx, entry in enumerate(callstack):
         # Format PC hex like Rust does
         pc = f"0x{entry.pc:016x}" if entry.pc is not None else "0x????????????????"
-        file_path = (TESTS_DIR / Path(entry.file)).resolve()
         # first line: idx, pc, function
         temp_str += f"{idx:>4}: {pc} - {entry.function_name}\n"
-        # second line: file, line, column
-        temp_str += f"{' '*25}| at {file_path}:{entry.line}:{entry.column}\n"
+        # second line: file, line, column. ttexalens >= 0.3.29 moved these onto a nullable
+        # CallstackEntry.file_info (DwarfFileLine); older versions exposed them directly on the
+        # entry. Support both, and tolerate frames with no DWARF line info at all -- an
+        # AttributeError here would mask the LLK assertion we are trying to report.
+        file_info = getattr(entry, "file_info", entry)
+        source_file = (
+            getattr(file_info, "file", None) if file_info is not None else None
+        )
+        if source_file is None:
+            temp_str += f"{' '*25}| at <no line info>\n"
+            continue
+        file_path = (TESTS_DIR / Path(source_file)).resolve()
+        temp_str += f"{' '*25}| at {file_path}:{file_info.line}:{file_info.column}\n"
 
     return temp_str
 
@@ -343,24 +440,25 @@ def reset_mailboxes(location: str = "0,0"):
     """Reset all core mailboxes (Unpacker, Math, Packer, Sfpu for Quasar, Unpacker, Math, Packer for Wormhole/Blackhole) before each test."""
 
     # Use 0xA3, because it's a non-zero value that we don't use anywhere else - it's good for triaging hangs.
+    MAILBOX_RESET = 0xA3
     MAILBOX_START_BLOCK = Mailboxes.Unpacker.value
-    if get_chip_architecture() == ChipArchitecture.QUASAR:
-        write_words_to_device(
-            location=location,
-            addr=MAILBOX_START_BLOCK,
-            data=[0xA3] * len(Mailboxes),  # All 4 TRISC mailboxes on Quasar
-        )
-    else:
-        write_words_to_device(
-            location=location,
-            addr=MAILBOX_START_BLOCK,
-            data=[0xA3, 0xA3, 0xA3],  # All 3 TRISC mailboxes on Wormhole/Blackhole
-        )
+    # All 4 TRISC mailboxes on Quasar, all 3 on Wormhole/Blackhole
+    write_words_to_device(
+        location=location,
+        addr=MAILBOX_START_BLOCK,
+        data=[MAILBOX_RESET] * len(Mailboxes),
+    )
+    for slot in range(len(Mailboxes)):
+        addr = host_signal_address(slot)
+        if addr is not None:
+            write_words_to_device(
+                location=location, addr=addr, data=[MAILBOX_RESET], safe_mode=False
+            )
 
 
 def pull_coverage_stream_from_tensix(
     location: str | OnChipCoordinate,
-    elf: str | ParsedElfFile,
+    elf: str | ElfFile,
     stream_path: str,
     device_id: int = 0,
     context: Context | None = None,

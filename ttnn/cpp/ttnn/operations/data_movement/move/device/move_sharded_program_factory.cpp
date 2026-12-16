@@ -3,29 +3,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "move_sharded_program_factory.hpp"
+#include "ttnn/operations/data_movement/move/device/move_device_operation.hpp"
 
-#include <cmath>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/workload/specification/tensor_parameter.hpp>
 
 namespace ttnn::prim {
 
 using namespace tt::tt_metal;
+namespace m2 = tt::tt_metal;
 
-ProgramDescriptor MoveShardedProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts MoveShardedProgramFactory::create_program_artifacts(
     const MoveOperationAttributes& /*operation_attributes*/,
     const MoveTensorArgs& tensor_args,
     Tensor& tensor_return_value) {
-    using namespace tt::constants;
     const Tensor& input = tensor_args.input_tensor;
     Tensor& output = tensor_return_value;
 
-    const tt::DataFormat cb_data_format = datatype_to_dataformat_converter(input.dtype());
     const auto shard_spec = input.shard_spec().value();
     const auto shard_shape = shard_spec.shape;
     const auto shard_grid = shard_spec.grid;
@@ -36,83 +33,51 @@ ProgramDescriptor MoveShardedProgramFactory::create_descriptor(
         input_layout == output.layout() && input_dtype == output.dtype() &&
             shard_shape == output.shard_spec().value().shape && input_shape == output.logical_shape(),
         "Error");
-    const uint32_t src_cb_sharded = tt::CBIndex::c_0;
-    const uint32_t dst_cb_sharded = tt::CBIndex::c_1;
 
-    const uint32_t total_size_bytes = input.buffer()->aligned_size_per_bank();
-    const uint32_t page_size_bytes = input.buffer()->aligned_page_size();
+    const uint32_t total_size_bytes = input.mesh_buffer().aligned_size_per_bank();
 
-    Buffer* src_buffer = input.buffer();
-    Buffer* dst_buffer = output.buffer();
+    const m2::KernelSpecName READER{"reader"};
+    const m2::TensorParamName INPUT{"input"};
+    const m2::TensorParamName OUTPUT{"output"};
 
-    const uint32_t input_buffer_address = src_buffer->address();
-    const uint32_t output_buffer_address = dst_buffer->address();
+    m2::ProgramSpec spec;
+    spec.name = "move_sharded";
+    spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
+    spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
 
-    const uint32_t move_chunk_size_bytes = output_buffer_address - input_buffer_address;
-    TT_FATAL(
-        src_buffer->alignment() == dst_buffer->alignment(),
-        "Expected input buffer alignment ({} B) and output buffer alignment ({} B) to be equal",
-        src_buffer->alignment(),
-        dst_buffer->alignment());
-    TT_FATAL(
-        move_chunk_size_bytes % src_buffer->alignment() == 0,
-        "Expected chunk size bytes to move to be {} byte aligned.",
-        src_buffer->alignment());
-    const uint32_t num_chunks = total_size_bytes / move_chunk_size_bytes;
-    const uint32_t remainder_chunk_size_bytes = total_size_bytes % move_chunk_size_bytes;
+    m2::KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/data_movement/move/device/kernels/dataflow/"
+            "reader_unary_local_l1_copy_backwards.cpp",
+        .tensor_bindings =
+            {
+                m2::TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"},
+                m2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"},
+            },
+        .hw_config =
+            m2::DataMovementHardwareConfig{
+                .config_1xx =
+                    m2::DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1},
+            },
+    };
+    reader.runtime_arg_schema.runtime_arg_names = {"total_size_bytes"};
+    spec.kernels.push_back(std::move(reader));
 
-    ProgramDescriptor desc;
+    spec.work_units.push_back(m2::WorkUnitSpec{.name = "main", .kernels = {READER}, .target_nodes = shard_grid});
 
-    // Sharded src CB: dynamic globally-allocated; framework rebinds on cache hit.
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = total_size_bytes,
-        .core_ranges = shard_grid,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(src_cb_sharded),
-            .data_format = cb_data_format,
-            .page_size = page_size_bytes,
-        }}},
-        .buffer = src_buffer,
-    });
-
-    // Sharded dst CB: dynamic globally-allocated; framework rebinds on cache hit.
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = total_size_bytes,
-        .core_ranges = shard_grid,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(dst_cb_sharded),
-            .data_format = cb_data_format,
-            .page_size = page_size_bytes,
-        }}},
-        .buffer = dst_buffer,
-    });
-
-    std::vector<uint32_t> reader_compile_time_args = {src_cb_sharded, dst_cb_sharded};
-
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/data_movement/move/device/kernels/dataflow/reader_unary_local_l1_copy_backwards.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = shard_grid;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1};
-
-    // Runtime args derive from the address arithmetic (output_addr - input_addr) and
-    // therefore must be recomputed every call.  We deliberately emit them as plain
-    // scalars (no Buffer* / BufferBinding) so the adapter's resolved bindings stay
-    // empty and the slow cache-hit path runs create_descriptor() again — which
-    // recomputes move_chunk_size_bytes, num_chunks, remainder_chunk_size_bytes
-    // from the freshly-allocated buffer addresses.  CB addresses are still patched
-    // via desc.cbs[*].buffer in apply_descriptor_runtime_args().
-    const auto cores = corerange_to_cores(shard_grid, std::nullopt, true);
-    for (const auto& core : cores) {
-        reader_desc.emplace_runtime_args(
-            core, {total_size_bytes, num_chunks, move_chunk_size_bytes, remainder_chunk_size_bytes});
+    m2::KernelRunArgs reader_run_args{.kernel = READER};
+    for (const auto& core : corerange_to_cores(shard_grid, std::nullopt, true)) {
+        reader_run_args.runtime_arg_values["total_size_bytes"][core] = total_size_bytes;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
+    m2::ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.tensor_args.emplace(INPUT, m2::TensorArgument{input.mesh_tensor()});
+    run_args.tensor_args.emplace(OUTPUT, m2::TensorArgument{output.mesh_tensor()});
 
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim

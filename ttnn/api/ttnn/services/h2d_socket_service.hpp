@@ -21,15 +21,16 @@
 
 #include <map>
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 #include "ttnn/distributed/distributed_tensor.hpp"
+#include "ttnn/services/stream_counter.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace tt::tt_metal::distributed {
@@ -122,7 +123,7 @@ public:
     // `tensor_spec() == get_per_shard_spec()` and a populated shard at every
     // covered coord. Streams the per-coord shards through the sockets verbatim;
     // `metadata` follows the same per-call contract as the bytes overload.
-    void forward_to_tensor(const Tensor& host_tensor, ttsl::Span<const std::byte> metadata = {});
+    void forward_to_tensor(const ttnn::Tensor& host_tensor, ttsl::Span<const std::byte> metadata = {});
 
     // Block until every in-flight transfer has fully landed in the backing tensor.
     // The reader acks each socket page as soon as it is staged in L1 (recycling the
@@ -132,7 +133,7 @@ public:
     // the backing tensor afterward from the owner.
     void barrier();
 
-    const Tensor& get_backing_tensor() const;
+    const ttnn::Tensor& get_backing_tensor() const;
 
     // The per-shard TensorSpec produced by the mapper; same as
     // `get_backing_tensor().tensor_spec()`.
@@ -165,6 +166,9 @@ public:
     // core. Workers poll it; the service kernel multicasts an inc each transfer.
     DeviceAddr get_data_ready_sem_addr() const;
 
+    // True if this coord has a service core here. On a mesh that hosts share, each host serves only its own chips.
+    bool has_coord(const distributed::MeshCoordinate& coord) const;
+
     // L1 address of the consumed-counter on this coord's service core. Workers
     // atomic-inc it once per consumed iteration; the kernel polls it locally.
     // Per-coord because each device's service core may differ.
@@ -173,6 +177,13 @@ public:
     // Logical CoreCoord of the service core on this coord's device. Combine with
     // get_consumed_counter_addr to build the NoC destination workers inc into.
     CoreCoord get_service_core(const distributed::MeshCoordinate& coord) const;
+
+    // This coord's input counters. arrived is the bytes_sent word on its service core: the host adds every page
+    // it pushes, data and metadata alike (one step per transfer). consumed is the consumed-counter: one step is
+    // every worker's inc for a transfer.
+    // Owner-only; TT_FATALs in connector mode, or when the FIFO isn't whole socket pages, since each wrap would
+    // then also add the bytes past the last page.
+    StreamInputCounters get_input_counters(const distributed::MeshCoordinate& coord) const;
 
     // L1 address of the metadata destination, uniform across every worker core.
     DeviceAddr get_metadata_addr() const;
@@ -259,7 +270,7 @@ private:
     Config cfg_;
 
     std::unique_ptr<ttnn::distributed::TensorToMesh> mapper_;
-    Tensor device_tensor_;
+    ttnn::Tensor device_tensor_;
 
     // Per-shard tensor spec produced by the mapper. Cached so owner and
     // connector run the same Tensor-overload validation.

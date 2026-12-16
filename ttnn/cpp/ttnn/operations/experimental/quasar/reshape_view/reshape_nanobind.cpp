@@ -22,7 +22,7 @@ namespace detail {
 
 ttnn::Tensor reshape_shape_vector_wrapper(
     const ttnn::Tensor& input_tensor,
-    const ttnn::SmallVector<int32_t>& shape,
+    const ttsl::SmallVector<int32_t>& shape,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<PadValue>& pad_value,
     const TileReshapeMapMode reshape_tile_mode,
@@ -34,6 +34,9 @@ ttnn::Tensor reshape_shape_vector_wrapper(
 
 void bind_reshape_view_operation(nb::module_& mod) {
     const auto* doc = R"doc(
+            Note: MX tensors (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``) support only 0 cost views (below); a reshape that
+            changes the tile structure is rejected.
+
             Note: for a 0 cost view, the following conditions must be met:
                 * the last dimension must not change
                 * In Tiled the second last two dimensions must not change OR there is no padding on the second last dimension
@@ -98,7 +101,7 @@ void bind_reshape_view_operation(nb::module_& mod) {
             nb::arg("sub_core_grids") = nb::none(),
             nb::arg("skip_padding_fill") = false),
 
-        // Overload 3: shape vector (SmallVector<int32_t>)
+        // Overload 3: shape vector (ttsl::SmallVector<int32_t>)
         ttnn::overload_t(
             &reshape_shape_vector_wrapper,
             nb::arg("input_tensor"),

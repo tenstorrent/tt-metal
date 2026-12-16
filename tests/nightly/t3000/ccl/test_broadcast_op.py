@@ -152,7 +152,10 @@ def run_broadcast_impl(
 
     for i in range(num_iters):
         # Create sender tensor
-        if rand_tensor:
+        if input_dtype in (ttnn.uint32, ttnn.int32):
+            # Integer rows are checked exactly; keep values below 2**31 so they survive the int32 round trip.
+            sender_tensor = torch.randint(0, 2**31 - 1, output_shape, dtype=torch.int32)
+        elif rand_tensor:
             sender_tensor = torch.rand(output_shape, dtype=torch.bfloat16)
         else:
             sender_tensor = torch.arange(1, 1 + torch.prod(torch.tensor(output_shape)), dtype=torch.bfloat16).reshape(
@@ -230,7 +233,7 @@ def run_broadcast_impl(
             assert (
                 received.shape == sender_tensor.shape
             ), f"Shape mismatch: received {received.shape}, expected {sender_tensor.shape}"
-            if input_dtype == ttnn.bfloat16:
+            if input_dtype in (ttnn.bfloat16, ttnn.uint32, ttnn.int32):
                 eq, output = comp_equal(received, sender_tensor)
             else:
                 eq, output = comp_pcc(received, sender_tensor)
@@ -239,9 +242,11 @@ def run_broadcast_impl(
                 passed = False
                 assert eq, f"{i} FAILED: {output}"
 
+    # Every iteration uses a different input and output buffer, so one entry means that
+    # calls 2..num_iters hit the cache and still produced the right outputs (checked above).
     assert (
-        mesh_device.num_program_cache_entries() == 1 or mesh_device.num_program_cache_entries() == num_iters
-    ), f"Device has {mesh_device.num_program_cache_entries()} program cache entries"
+        mesh_device.num_program_cache_entries() == 1
+    ), f"Expected 1 program cache entry over {num_iters} iterations, got {mesh_device.num_program_cache_entries()}"
     mesh_device.reset_sub_device_stall_group()
     mesh_device.clear_loaded_sub_device_manager()
     if not passed:
@@ -318,6 +323,17 @@ def run_broadcast_impl(
             ttnn.bfloat16,
             ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
         ),
+        # Non-bf16 row-major row longer than the fabric max payload (5120 B > 4352 B): the row is split
+        # across packets, and each packet must still leave room for its header in the router slot.
+        (
+            8,
+            0,
+            1,
+            [1, 1, 1, 1280],
+            ttnn.ROW_MAJOR_LAYOUT,
+            ttnn.uint32,
+            ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
+        ),
     ],
     ids=[
         "2-dev-DRAM",
@@ -330,6 +346,7 @@ def run_broadcast_impl(
         "2-dev-L1-2",
         "4-dev-DRAM-3",
         "4-dev-DRAM-5D",
+        "8-dev-DRAM-uint32-row-over-payload",
     ],
 )
 @pytest.mark.parametrize("num_iters", [3])
@@ -689,3 +706,54 @@ def test_broadcast_2d(
         mem_config=mem_config,
         cluster_axis=1,
     )
+
+
+# The writer addresses the output with the input's page size and, for row-major width/block-sharded tensors, the
+# input's pages per row. broadcast rejects an output memory config whose pages would differ.
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "per_device_shape, mem_config, output_mem_config, error",
+    [
+        (
+            [1, 1, 32, 64],
+            ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(
+                    ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))}),
+                    (32, 32),
+                    ttnn.ShardOrientation.ROW_MAJOR,
+                ),
+            ),
+            ttnn.L1_MEMORY_CONFIG,
+            "width- or block-sharded",
+        ),
+        # 48-byte rows: aligned to the DRAM alignment in DRAM, but not in L1.
+        ([1, 1, 32, 24], ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG, "aligned page size"),
+    ],
+    ids=["width_sharded_to_interleaved", "dram_to_l1_48B_rows"],
+)
+def test_broadcast_rejects_mismatched_output_pages(
+    mesh_device, expect_error, per_device_shape, mem_config, output_mem_config, error
+):
+    num_devices = 4
+    input_tensor = ttnn.from_torch(
+        torch.rand(per_device_shape[:-1] + [per_device_shape[-1] * num_devices]).bfloat16(),
+        device=mesh_device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=mem_config,
+        mesh_mapper=ttnn.create_mesh_mapper(
+            mesh_device,
+            ttnn.MeshMapperConfig([ttnn.PlacementReplicate(), ttnn.PlacementShard(-1)], ttnn.MeshShape(1, num_devices)),
+        ),
+    )
+    with expect_error(RuntimeError, error):
+        ttnn.broadcast(
+            input_tensor,
+            ttnn.MeshCoordinate((0, 0)),
+            num_links=1,
+            memory_config=output_mem_config,
+            topology=ttnn.Topology.Linear,
+        )

@@ -21,7 +21,16 @@
 #include "hostdevcommon/common_values.hpp"
 #include "ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include "ttnn/operations/kernel_helper_functions/pad_tile.hpp"
+#if !defined(ARCH_QUASAR)
+// ckernel.h provides mailbox_write/mailbox_base for the batch-sparsity is_batch_valid handoff below.
+// On Quasar it is compute-only (pulls ckernel_addrmod.h -> ckernel_trisc_id.h, which #errors unless
+// COMPILE_FOR_TRISC is set) and cannot be included from this DM kernel. The handoff it feeds is disabled
+// on Quasar anyway (see the guarded mailbox_write block) — the DM-writer -> TRISC-reader mailbox sync is
+// broken there (compute reads its OWN slot -> 0x19 loopback), an ops-owned redesign flagged in
+// rtawfik/quasar-cb-l1-read-api-watcher-test (add51617651). ckernel_defs.h (ThreadId) is self-contained
+// and DM-safe, so it stays unguarded.
 #include "ckernel.h"
+#endif
 #include "ckernel_defs.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
@@ -31,10 +40,8 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "experimental/kernel_args.h"
-#include "api/debug/dprint.h"  // DEBUG: matmul layer3 hang localization (remove after)
 
 void kernel_main() {
-    DPRINT("IN0 start\n");  // DEBUG: matmul layer3 hang
     uint32_t rt_args_idx = 0;
     // in0 tensor args (in0_tensor_addr is now the tensor::in0 binding)
     uint32_t in0_tensor_start_tile_id = get_arg(args::in0_tensor_start_tile_id);
@@ -109,12 +116,12 @@ void kernel_main() {
 
     constexpr uint32_t cb_id_in0 = dfb::cb_in0;
     constexpr uint32_t in0_single_tile_size_bytes = get_tile_size(cb_id_in0);
-    // Tiles whose size is not a multiple of the DRAM alignment are padded to it in DRAM, and the
-    // interleaved in0 CB pages are sized to match (see the program factory). The NOC reads the
-    // unpadded tile of data into each padded slot, and tiles are laid out / multicast at the padded
-    // stride. No-op when already aligned. The sharded path keeps the natural (unpadded) stride.
-    constexpr uint32_t in0_aligned_tile_size_bytes =
-        (in0_single_tile_size_bytes + (DRAM_ALIGNMENT - 1)) & ~(DRAM_ALIGNMENT - 1);
+    // Interleaved tiles are laid out in L1 at their DRAM page stride rounded up to the NOC DRAM read alignment,
+    // the entry size the program factory set (get_interleaved_tile_stride): 576 B for a 544 B bfp8 32x16 tile on
+    // Blackhole, the tile size itself on Wormhole and on Quasar (whose NOC reads at any offset and whose unpacker
+    // walks the ring at the format's own stride, e.g. 1056 B for an 8-bit MX tile).
+    constexpr uint32_t in0_aligned_tile_size_bytes = (in0_single_tile_size_bytes + NOC_DRAM_READ_ALIGNMENT_BYTES - 1) /
+                                                     NOC_DRAM_READ_ALIGNMENT_BYTES * NOC_DRAM_READ_ALIGNMENT_BYTES;
 #ifdef IN0_SHARDED
     constexpr uint32_t in0_block_size_bytes = in0_block_num_tiles * in0_single_tile_size_bytes;
 #else
@@ -138,7 +145,7 @@ void kernel_main() {
 #ifdef EXTRACT_SHARD_SUB_BLOCKS
     // The resident in0 shard is reached by L1 base address from a local TensorAccessor over the in0
     // tensor (no borrowed self-loop CB, which Metal 2.0 forbids on DM kernels).
-    noc_shard_read_start_addr = (uint32_t)NOC_LOCAL_ADDR_OFFSET(TensorAccessor(tensor::in0).get_noc_addr(0));
+    noc_shard_read_start_addr = noc_address_backend::extract_local_address(TensorAccessor(tensor::in0).get_noc_addr(0));
 #endif
 
 #else
@@ -149,9 +156,10 @@ void kernel_main() {
     // enabled (batchB > 0). As a single-kernel self-loop DFB (PRODUCER+CONSUMER) it is rejected by
     // the Metal 2.0 DM-kernel self-loop validator, so it is gated behind SPARSITY — never defined by
     // the non-sparse mcast factories that build this kernel (batchB is always 0 here). tensor::sparsity
-    // stays referenced so the factory's inert sparsity tensor binding remains valid.
-    [[maybe_unused]] const auto s_sparsity = TensorAccessor(tensor::sparsity);
+    // is gated with it: those factories declare no sparsity tensor binding, so the token only exists
+    // when a factory that defines SPARSITY also binds a real sparsity tensor.
 #ifdef SPARSITY
+    const auto s_sparsity = TensorAccessor(tensor::sparsity);
     constexpr uint32_t cb_id_sparsity = dfb::cb_sparsity;
     DataflowBuffer cb_sparsity(cb_id_sparsity);
 #endif
@@ -177,7 +185,20 @@ void kernel_main() {
 
     [[maybe_unused]] uint32_t num_valid_batches = 0;
 
-    for (uint32_t b = 0; b < in0_B; ++b) {
+    // Broadcast-A reuse (in0_B == 1, in1_B > 1): the in0 buffer holds one per-core copy of A
+    // (per_core_M * K tiles, i.e. num_blocks_h_dim * num_blocks_inner_dim blocks), but compute consumes
+    // num_blocks_h_dim * num_blocks_w_dim * num_blocks_inner_dim blocks per batch. Batch 0 leaves the
+    // buffer in exactly the order compute re-reads it only when one outer block count is 1: with
+    // h == 1 each W block is the same K pass again, and with w == 1 the buffer is the whole M x K image
+    // filled once. Then the extra batches just replay pointer credits. With both > 1 later W blocks
+    // overwrite earlier M blocks, so the extra batches re-read A from DRAM instead.
+    // See https://github.com/tenstorrent/tt-metal/issues/57183.
+    constexpr bool in0_replay_in_buffer = in0_reuse_in_CB && (num_blocks_h_dim == 1 || num_blocks_w_dim == 1);
+    constexpr bool in0_reread_per_batch = in0_reuse_in_CB && !in0_replay_in_buffer;
+    constexpr uint32_t in0_num_batches_read = in0_reread_per_batch ? in1_B : in0_B;
+
+    for (uint32_t b = 0; b < in0_num_batches_read; ++b) {
+        [[maybe_unused]] const uint32_t in0_batch_start_tile_id = in0_tensor_start_tile_id;
 #ifdef SPARSITY
         if constexpr (batchB > 0) {
             noc.async_read(s_sparsity, cb_sparsity, sparsity_pagesize, {.page_id = b}, {.offset_bytes = 0});
@@ -209,9 +230,18 @@ void kernel_main() {
 #endif  // SKIP_MCAST
 
                     // We need to pass the value to compute cores regardless of the value of is_batch_valid
+#if !defined(ARCH_QUASAR)
                     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, is_batch_valid);
                     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, is_batch_valid);
                     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, is_batch_valid);
+#else
+                    // Quasar: the DM-writer -> TRISC-reader is_batch_valid mailbox handoff is broken (the
+                    // compute reader reads its own mailbox slot -> 0x19 loopback IB-interrupt). Disabled
+                    // until the ops-owned mailbox-sync redesign lands (see rtawfik/quasar-cb-l1-read-api-
+                    // watcher-test add51617651, which static_asserts the matching read side). This
+                    // batch-sparsity / get_batch_from_reader path is not exercised by resnet.
+                    (void)is_batch_valid;
+#endif
                 }
 
                 if (!is_batch_valid) {
@@ -388,6 +418,46 @@ void kernel_main() {
                             in0_mcast_num_cores);
 #endif  // SKIP_MCAST
 
+#if defined(ARCH_QUASAR) && defined(IN0_SHARDED) && defined(SKIP_MCAST) && !defined(EXTRACT_SHARD_SUB_BLOCKS)
+                        // TEN-4746 / #48552: on this exact config the per-block body degenerates to a
+                        // BARE cb_in0.reserve_back(...) -> cb_in0.push_back(...) pair with NOTHING in
+                        // between, and Quasar HW traps on a bare CB pointer-update pair (it expects TDMA
+                        // activity between the two updates; symptom = "DM2 tripped an assert", waypoint
+                        // stalls right after RBD). All the usual intervening work is gated out here:
+                        //   - IN0_SHARDED: the borrowed shard is already resident, so there is no
+                        //     interleaved NOC read (#ifndef IN0_SHARDED block skipped), and
+                        //     EXTRACT_SHARD_SUB_BLOCKS is off on this path (shard_w == in0_block_w and
+                        //     at most one of the row-block / col-block counts exceeds 1), so
+                        //     the sub-block self-read is skipped too;
+                        //   - SKIP_MCAST (mcast_in1): the in0 mcast/sem block is elided;
+                        //   - in0_last_ktile_w == 0 (K % 32 == 0): pad_last_ktile is skipped.
+                        // Break the bare pair with a real-but-harmless TDMA: a tiny (16B) NOC loopback
+                        // read FROM the resident shard block base INTO an off-shard scratch. This mirrors
+                        // the EXTRACT_SHARD_SUB_BLOCKS read idiom above. It reads (does not write) the
+                        // shard, and lands the bytes in a private scratch (dst addr != src addr, so it is
+                        // NOT the src==dst self-copy that the craq-sim can_post gate/HW would drop), so
+                        // the borrowed shard contents compute consumes are untouched. The kernel already
+                        // sets disable_dfb_implicit_sync_for_all, so the loopback read does not stall on
+                        // the DFB producer credit. Runs once per in0 block (each bare pair needs it).
+                        {
+                            static uint32_t ten4746_tdma_scratch[8] __attribute__((aligned(16)));
+                            // Convert the scratch's L1 symbol address to a uint32_t L1 offset via uintptr_t:
+                            // a direct (uint32_t)ptr is a pointer->smaller-int cast (rejected under
+                            // -fpermissive on this 64-bit-pointer target); (uint32_t)(uintptr_t)ptr is an
+                            // integer narrowing, which is allowed. The .bss scratch lives in L1 so the
+                            // truncated 32-bit offset is the correct NOC-addressable address.
+                            const uint32_t ten4746_scratch_addr = (uint32_t)(uintptr_t)ten4746_tdma_scratch;
+                            UnicastEndpoint ten4746_ep;
+                            noc.async_read(
+                                ten4746_ep,
+                                CoreLocalMem<uint32_t>(ten4746_scratch_addr),
+                                16,
+                                {.noc_x = my_x[0], .noc_y = my_y[0], .addr = cb_in0.get_write_ptr()},
+                                {});
+                            noc.async_read_barrier();
+                        }
+#endif  // ARCH_QUASAR && IN0_SHARDED && SKIP_MCAST && !EXTRACT_SHARD_SUB_BLOCKS
+
                         // Common for sharded and interleaved paths
                         cb_in0.push_back(in0_block_num_tiles);
                     }
@@ -408,13 +478,17 @@ void kernel_main() {
         }
 
         // in0 reuse-in-CB optimization for [1,1,M,K] x [1,H,K,N]
-        if (in0_reuse_in_CB) {
+        if constexpr (in0_replay_in_buffer) {
             for (uint32_t fake_batch = 0; fake_batch < in1_B - in0_B; ++fake_batch) {
-                for (uint32_t blk = 0; blk < num_blocks_inner_dim; ++blk) {
+                for (uint32_t blk = 0; blk < num_blocks_h_dim * num_blocks_w_dim * num_blocks_inner_dim; ++blk) {
                     cb_in0.reserve_back(in0_block_num_tiles);
                     cb_in0.push_back(in0_block_num_tiles);
                 }
             }
+        }
+        if constexpr (in0_reread_per_batch) {
+            // Every weight batch reads the same A slice.
+            in0_tensor_start_tile_id = in0_batch_start_tile_id;
         }
     }
     noc.async_write_barrier();
@@ -432,5 +506,4 @@ void kernel_main() {
 #endif
     // Drain outstanding NOC writes AND atomics before returning (Metal 2.0 FW epilogue does not).
     noc.async_full_barrier();
-    DPRINT("IN0 end\n");  // DEBUG: matmul layer3 hang
 }

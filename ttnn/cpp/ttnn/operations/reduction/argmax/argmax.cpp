@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "device/argmax_device_operation.hpp"
+#include "ttnn/operations/reduction/reduce_op_validation.hpp"
 #include "device/argmax_nc_device_operation.hpp"
 #include "device/argmax_utils.hpp"
 #include "ttnn/operations/reduction/argmax/argmax.hpp"
 #include "ttnn/operations/creation/creation.hpp"
-#include "ttnn/tensor/tensor_impl.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/core/to_layout/to_layout_op.hpp"
@@ -44,6 +44,20 @@ bool should_row_major_h_via_tile(
         return false;
     }
     return true;
+}
+
+// Returns true if a ROW_MAJOR reduction over dim == rank-2 can be turned into a non-HW reduction by
+// splitting the last dim W into (W/32, 32). The reduced dim then sits before the two innermost dims, so the
+// multi-core NC path applies instead of the single-core TILE path. The split is a pure view of contiguous
+// ROW_MAJOR data, and per-element argmax indices along the reduced dim are unchanged.
+bool should_split_w_for_nc(
+    const Tensor& input, const std::optional<int>& dim, const MemoryConfig& output_memory_config) {
+    if (!should_row_major_h_via_tile(input, dim, output_memory_config)) {
+        return false;
+    }
+    const auto& shape = input.logical_shape();
+    const uint32_t width = shape[-1];
+    return width != 0 && width % 32 == 0;
 }
 
 // Returns true if we should dispatch the reduction to the register-based NC
@@ -112,7 +126,7 @@ Tensor run_argmax_nc(
         const auto& logical_shape = row_major_out.logical_shape();
         const int32_t rank = static_cast<int32_t>(logical_shape.rank());
         const int32_t normalized_dim = dim < 0 ? dim + rank : dim;
-        ttnn::SmallVector<uint32_t> new_shape;
+        ttsl::SmallVector<uint32_t> new_shape;
         new_shape.reserve(rank - 1);
         for (int32_t i = 0; i < rank; ++i) {
             if (i == normalized_dim) {
@@ -154,11 +168,9 @@ static Tensor zero_volume_argmax(
 
     // Creating result tensor on host and copying to device (there is no direct way to write
     // to a device tensor with a scalar value).
-    const TensorSpec& tensor_spec = preallocated_tensor.tensor_spec();
-    // Note that allocate_host_buffer() doesn't allow specifying initial value, but that doesn't matter
-    // here because the tensor is 0-volume (i.e., it has no elements).
-    auto host_buffer = tt::tt_metal::tensor_impl::allocate_host_buffer(tensor_spec);
-    Tensor host_tensor(std::move(host_buffer), output_shape, tensor_spec.data_type(), tensor_spec.layout());
+    // Unspecified contents are fine here because the tensor is 0-volume (i.e., it has no elements).
+    const tt::tt_metal::TensorSpec& tensor_spec = preallocated_tensor.tensor_spec();
+    Tensor host_tensor(tt::tt_metal::HostTensor::allocate_for_overwrite(tensor_spec));
     copy_to_device(host_tensor, preallocated_tensor);
 
     return preallocated_tensor;
@@ -170,10 +182,15 @@ Tensor argmax(
     bool keepdim,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<MemoryConfig>& memory_config,
-    std::optional<Tensor> optional_output_tensor) {
+    std::optional<Tensor> optional_output_tensor,
+    std::optional<bool> enable_secondary_dm) {
     auto output_memory_config = memory_config.value_or(input_tensor.memory_config());
 
     TT_FATAL(is_device_tensor(input_tensor), "Input tensor must be on device");
+    ttnn::prim::validate_reduce_op_default_tile(input_tensor, "ttnn.argmax", "the input");
+    if (optional_output_tensor.has_value()) {
+        ttnn::prim::validate_reduce_op_default_tile(*optional_output_tensor, "ttnn.argmax", "the output");
+    }
     TT_FATAL(
         !optional_output_tensor.has_value() || is_device_tensor(optional_output_tensor.value()),
         "Preallocated output tensor must be on device");
@@ -196,6 +213,15 @@ Tensor argmax(
                 "argmax: Dimension out of range for scalar tensor (expected 0 or -1, but got {})",
                 dim.value());
         }
+    }
+
+    // Only the ROW_MAJOR multicore factory reads this, so anywhere else it would be a silent no-op.
+    if (enable_secondary_dm.has_value()) {
+        const int32_t r = static_cast<int32_t>(rank);
+        const bool last_dim = !dim.has_value() || (dim.value() < 0 ? dim.value() + r : dim.value()) == r - 1;
+        TT_FATAL(
+            input_tensor.layout() == Layout::ROW_MAJOR && last_dim,
+            "enable_secondary_dm applies only to ROW_MAJOR argmax over the last dim (or dim=None)");
     }
 
     if (input_tensor.logical_volume() == 0) [[unlikely]] {
@@ -221,7 +247,7 @@ Tensor argmax(
             input_shape);
         // Creating result tensor on host and copying to device (there is no direct way to write
         // to a device tensor with a scalar value).
-        const TensorSpec& preallocated_spec = preallocated_tensor.tensor_spec();
+        const tt::tt_metal::TensorSpec& preallocated_spec = preallocated_tensor.tensor_spec();
         TT_FATAL(
             preallocated_spec.data_type() == DataType::UINT32,
             "Preallocated output tensor must be UINT32 for rank 0 input tensor");
@@ -248,6 +274,32 @@ Tensor argmax(
         return nc_result;
     }
 
+    // ROW_MAJOR reduction over dim == rank-2 with W % 32 == 0: view (..., H, W) as (..., H, W/32, 32) so the
+    // reduced dim is a non-HW dim and the multi-core NC path can be used (the TILE path below is single-core).
+    if (should_split_w_for_nc(input_tensor, dim, output_memory_config)) {
+        const int32_t r = static_cast<int32_t>(rank);
+        const int32_t reduce_dim = dim.value() < 0 ? dim.value() + r : dim.value();
+
+        ttsl::SmallVector<uint32_t> split_shape;
+        split_shape.reserve(rank + 1);
+        for (size_t i = 0; i < rank; ++i) {
+            split_shape.push_back(input_shape[i]);
+        }
+        split_shape.back() /= 32;
+        split_shape.push_back(32);
+
+        const Tensor split_input = ttnn::reshape(input_tensor, ttnn::Shape(split_shape));
+        // keepdim=true here; the final reshape below applies the user-visible keepdim/shape.
+        Tensor nc_result =
+            run_argmax_nc(split_input, reduce_dim, /*keepdim=*/true, output_memory_config, sub_core_grids);
+        nc_result = ttnn::reshape(nc_result, ttnn::Shape(ttnn::prim::get_output_shape(input_tensor, dim, keepdim)));
+        if (optional_output_tensor.has_value()) {
+            ttnn::copy(nc_result, optional_output_tensor.value());
+            return optional_output_tensor.value();
+        }
+        return nc_result;
+    }
+
     if (should_row_major_h_via_tile(input_tensor, dim, output_memory_config)) {
         const Tensor tiled_input = ttnn::to_layout(input_tensor, Layout::TILE);
         return prim::argmax(
@@ -257,7 +309,8 @@ Tensor argmax(
             keepdim,
             sub_core_grids,
             output_memory_config,
-            std::move(optional_output_tensor));
+            std::move(optional_output_tensor),
+            enable_secondary_dm);
     }
 
     return prim::argmax(
@@ -267,7 +320,8 @@ Tensor argmax(
         keepdim,
         sub_core_grids,
         output_memory_config,
-        std::move(optional_output_tensor));
+        std::move(optional_output_tensor),
+        enable_secondary_dm);
 }
 
 }  // namespace ttnn

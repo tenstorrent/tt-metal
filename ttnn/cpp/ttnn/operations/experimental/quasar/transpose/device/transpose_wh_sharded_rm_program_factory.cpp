@@ -2,20 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "transpose_wh_sharded_rm_program_factory.hpp"
+#include "ttnn/operations/data_movement/transpose/device/transpose_wh_sharded_rm_program_factory.hpp"
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include <vector>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim::qsr {
 
@@ -24,7 +26,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     // Metal 2.0 named resource handles (locals to avoid unity-build name collisions).
     const DFBSpecName CB_IN{"cb_in"};                // legacy c_24: reader -> compute tile staging
     const DFBSpecName CB_TILIZE{"cb_tilize"};        // legacy c_25: tilize self-loop intermediate
-    const DFBSpecName CB_OUT_STAGE{"cb_out_stage"};  // legacy c_27: compute -> writer staging (ht>8)
+    const DFBSpecName CB_OUT_STAGE{"cb_out_stage"};  // legacy c_27: compute -> writer staging
     const DFBSpecName CB_OUT0{"cb_out0"};            // legacy c_16: output shard (borrowed)
 
     const TensorParamName INPUT_TENSOR{"input"};
@@ -37,7 +39,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     const auto& input_tensor = tensor_args.input;
 
     TT_ASSERT(input_tensor.storage_type() == StorageType::DEVICE, "Operand to transpose_wh needs to be on device!");
-    TT_ASSERT(input_tensor.buffer() != nullptr, "Operand to transpose_wh needs to be allocated in a buffer on device!");
+    TT_ASSERT(input_tensor.is_allocated(), "Operand to transpose_wh needs to be allocated in a buffer on device!");
 
     const tt::DataFormat src0_cb_data_format = datatype_to_dataformat_converter(input_tensor.dtype());
     const uint32_t src0_single_tile_size = tt::tile_size(src0_cb_data_format);
@@ -78,7 +80,15 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     const bool fp32_dest_acc_en = src0_cb_data_format == tt::DataFormat::Float32;
     const auto& all_cores = shard_spec.grid;
 
-    const bool ht_gt_8 = ht > 8;
+    // The output path is the one the data_movement factory and transpose's L1 preflight pick (see
+    // select_output_path there), so the three can't drift apart. Quasar has no narrow-row pack, so it always
+    // stages: compute packs whole tiles and the writer copies each output row out of the padded tile rows.
+    const uint32_t output_row_bytes = H * output_tensor.element_size();
+    const uint32_t output_row_pitch = static_cast<uint32_t>(output_tensor.mesh_buffer().aligned_page_size());
+    const auto output_path =
+        ttnn::prim::TransposeWHShardedRMProgramFactory::select_output_path(input_tensor, output_tensor.element_size());
+    const bool use_narrow_row = output_path.use_narrow_row;
+    const bool use_out_staging = output_path.use_out_staging;
 
     // Reader/writer geometry (CTAs), verbatim from legacy.
     const uint32_t H_per_tile = H > TILE_HEIGHT ? TILE_HEIGHT : H % TILE_HEIGHT;
@@ -94,9 +104,10 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     // ------------------------------------------------------------------------
     // DataflowBufferSpecs. cb_in0 / cb_out0 are borrowed-memory DFBs aliasing the input/output shard
     // buffers (legacy CBDescriptor::buffer); cb_in / cb_tilize are program-scope L1 intermediates;
-    // cb_out_stage exists only on the ht>8 path (compute -> writer staging).
+    // cb_out_stage exists only on the staging path (compute -> writer).
     // ------------------------------------------------------------------------
     std::vector<DataflowBufferSpec> dfbs;
+    dfbs.reserve(3);
     // cb_in0 is gone: the reader reads the resident input shard via tensor::input (local TensorAccessor),
     // not a borrowed self-loop fake-CB.
     dfbs.push_back(DataflowBufferSpec{
@@ -111,8 +122,8 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
         .num_entries = ht * wt,
         .data_format_metadata = src0_cb_data_format,
     });
-    if (!ht_gt_8) {
-        // ht<=8: compute writes the output shard in place via a borrowed INTRA self-loop DFB.
+    if (!use_out_staging) {
+        // No staging: compute writes the output shard in place via a borrowed INTRA self-loop DFB.
         dfbs.push_back(DataflowBufferSpec{
             .unique_id = CB_OUT0,
             .entry_size = output_page_size,
@@ -121,7 +132,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
             .borrowed_from = OUTPUT_TENSOR,
         });
     } else {
-        // ht>8: compute drains to a staging DFB; the writer scatters it to the output shard, which it
+        // Staging: compute drains to a staging DFB; the writer scatters it to the output shard, which it
         // reaches via tensor::output (local TensorAccessor), not a borrowed self-loop fake-CB.
         dfbs.push_back(DataflowBufferSpec{
             .unique_id = CB_OUT_STAGE,
@@ -141,7 +152,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     // ------------------------------------------------------------------------
     // Kernels. reader gathers rows from the borrowed input shard (cb_in0, read by address) into the
     // tile-staging cb_in; compute tilizes + transposes + pack-untilizes into cb_out (mapped to the
-    // borrowed output shard on ht<=8, or to cb_out_stage on ht>8); the ht>8 writer drains cb_out_stage
+    // borrowed output shard, or to cb_out_stage when staging); the staging writer drains cb_out_stage
     // into the borrowed output shard (cb_out0, written by address).
     // ------------------------------------------------------------------------
     KernelSpec reader_spec{
@@ -161,19 +172,25 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
              {"Wt", wt},
              {"W_size_bytes", stick_size_bytes},
              {"l1_write_offset_bytes", wt * input_tensor.element_size() * TILE_WIDTH}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER},
+        // QSR: CB_IN (cb_dst) uses normal DFB implicit sync. The reader now fills it with a plain CPU
+        // local copy (no NOC read into the producer DFB), so there is no sim auto-post double-count to
+        // work around, and CB_IN is a real reader->compute handshake (reserve_back/push_back vs the
+        // compute's wait_front/pop_front) that needs the credits. (The earlier disable_implicit_sync_for
+        // was a workaround for the self/loopback NOC-read auto-post bug, removed with that read.)
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
-    ComputeHardwareConfig compute_cfg{.fp32_dest_acc_en = fp32_dest_acc_en};
+    ttnn::ComputeKernelConfig compute_cfg{
+        .math_fidelity = MathFidelity::HiFi4, .math_approx_mode = false, .fp32_dest_acc_en = fp32_dest_acc_en};
+    ComputeHardwareConfig compute_hw = ttnn::to_compute_hardware_config(compute_cfg);
     if (src0_cb_data_format == tt::DataFormat::Float32) {
         // Keep both the tilize input (cb_in) and its output (cb_tilize, which feeds the transpose)
         // in full Float32 on the unpack-to-dest path; otherwise the unpacker falls back to tf32.
-        compute_cfg.unpack_to_dest_mode = {
-            {CB_IN, tt::tt_metal::UnpackToDestMode::UnpackToDestFp32},
-            {CB_TILIZE, tt::tt_metal::UnpackToDestMode::UnpackToDestFp32}};
+        compute_hw.unpack_modes.emplace(CB_IN, tt::tt_metal::UnpackMode::UnpackToDest);
+        compute_hw.unpack_modes.emplace(CB_TILIZE, tt::tt_metal::UnpackMode::UnpackToDest);
     }
 
-    // Output binding: ht<=8 -> compute self-loops the borrowed output shard directly; ht>8 -> compute
+    // Output binding: no staging -> compute self-loops the borrowed output shard directly; staging -> compute
     // is PRODUCER-only of the staging DFB (the compute kernel's producer-side wait_front does not make
     // it a consumer; the writer is the real consumer).
     std::vector<DFBBinding> compute_bindings = {
@@ -182,7 +199,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
             .dfb_spec_name = CB_TILIZE, .accessor_name = "cb_tilize", .endpoint_type = DFBEndpointType::PRODUCER},
         DFBBinding{
             .dfb_spec_name = CB_TILIZE, .accessor_name = "cb_tilize", .endpoint_type = DFBEndpointType::CONSUMER}};
-    if (ht_gt_8) {
+    if (use_out_staging) {
         compute_bindings.push_back(DFBBinding{
             .dfb_spec_name = CB_OUT_STAGE, .accessor_name = "cb_out", .endpoint_type = DFBEndpointType::PRODUCER});
     } else {
@@ -203,19 +220,24 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
              {"HtWt", ht * wt},
              {"num_hw_blocks_per_core", num_hw_blocks_per_core},
              {"last_output_row_num_datums", last_output_row_num_datums},
+             {"use_narrow_row", static_cast<uint32_t>(use_narrow_row)},
              {"pack_num_pages_last_col", pack_num_pages_last_col},
-             {"pack_num_pages_last_row_col", pack_num_pages_last_row_col}},
-        .hw_config = compute_cfg,
+             {"pack_num_pages_last_row_col", pack_num_pages_last_row_col},
+             // No staging: compute holds both ends of the output shard DFB and must pop what it pushes.
+             {"out_is_self_loop", static_cast<uint32_t>(!use_out_staging)}},
+        .hw_config = compute_hw,
     };
 
     std::vector<KernelSpec> kernels;
+    kernels.reserve(3);
     std::vector<KernelSpecName> wu_kernels;
+    wu_kernels.reserve(3);
     kernels.push_back(std::move(reader_spec));
     kernels.push_back(std::move(compute_spec));
     wu_kernels.push_back(READER_KERNEL);
     wu_kernels.push_back(COMPUTE_KERNEL);
 
-    if (ht_gt_8) {
+    if (use_out_staging) {
         KernelSpec writer_spec{
             .unique_id = WRITER_KERNEL,
             .source =
@@ -232,9 +254,10 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
                  {"Wt", wt},
                  {"W_per_tile", W_per_tile},
                  {"W_per_tile_last", W_per_tile_last},
-                 {"H_size_bytes", H * output_tensor.element_size()},
+                 {"H_size_bytes", output_row_bytes},
+                 {"output_row_pitch_bytes", output_row_pitch},
                  {"l1_read_offset_bytes", ht * output_tensor.element_size() * TILE_HEIGHT}},
-            .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+            .hw_config = ttnn::create_writer_datamovement_config(),
         };
         kernels.push_back(std::move(writer_spec));
         wu_kernels.push_back(WRITER_KERNEL);

@@ -13,6 +13,7 @@
 #include <random>
 #include <ranges>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -20,7 +21,7 @@
 #include "core/random.hpp"
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
-#include "ops/losses.hpp"
+#include "xtensor/core/xmath.hpp"
 
 namespace ttml::ops::tests {
 
@@ -62,6 +63,37 @@ void load_random_data_from_os(std::span<float> data) {
     });
 }
 
+// GELU-related constants (compare to the ones in sfpu kernels)
+constexpr float kSqrt2 = 1.41421356237309504880F;
+constexpr float kInvSqrt2Pi = 0.3989422804014327F;   // 1 / sqrt(2 * pi)
+constexpr float kSqrt2OverPi = 0.7978845608028654F;  // sqrt(2 / pi)
+constexpr float kGeluTanhK = 0.044715F;
+
+// Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2)))
+xt::xarray<float> gelu_exact_reference(const xt::xarray<float>& x) {
+    return 0.5F * x * (1.0F + xt::erf(x / kSqrt2));
+}
+
+// d/dx of exact GELU: Phi(x) + x * phi(x)
+xt::xarray<float> gelu_exact_grad_reference(const xt::xarray<float>& x) {
+    xt::xarray<float> phi_cdf = 0.5F * (1.0F + xt::erf(x / kSqrt2));
+    xt::xarray<float> phi_pdf = kInvSqrt2Pi * xt::exp(-0.5F * x * x);
+    return phi_cdf + x * phi_pdf;
+}
+
+// Hendrycks tanh approximation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+xt::xarray<float> gelu_tanh_reference(const xt::xarray<float>& x) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654F;  // sqrt(2 / pi)
+    xt::xarray<float> t = xt::tanh(kSqrt2OverPi * (x + 0.044715F * x * x * x));
+    return 0.5F * x * (1.0F + t);
+}
+
+// d/dx of the tanh approximation: 0.5*(1 + t) + 0.5*x*(1 - t^2)*sqrt(2/pi)*(1 + 3*0.044715*x^2)
+xt::xarray<float> gelu_tanh_grad_reference(const xt::xarray<float>& x) {
+    xt::xarray<float> t = xt::tanh(kSqrt2OverPi * (x + kGeluTanhK * x * x * x));
+    return 0.5F * (1.0F + t) + 0.5F * x * (1.0F - t * t) * kSqrt2OverPi * (1.0F + 3.0F * kGeluTanhK * x * x);
+}
+
 }  // namespace
 
 class UnaryOpsTest : public ::testing::Test {
@@ -94,6 +126,29 @@ TEST_F(UnaryOpsTest, GlobalMean) {
     ASSERT_EQ(tensor_grad.size(), test_data.size());
     for (float it : tensor_grad) {
         EXPECT_FLOAT_EQ(it, 0.125F);
+    }
+}
+
+TEST_F(UnaryOpsTest, GlobalMeanLowerRank) {
+    std::vector<float> test_data = {1.F, 2.F, 3.F, 4.F, 1.F, 2.F, 3.F, 4.F};
+
+    for (const auto& shape : {ttnn::Shape({2, 4}), ttnn::Shape({2, 1, 4})}) {
+        SCOPED_TRACE(shape.rank());
+        auto tensor = core::from_vector(test_data, shape, &autograd::ctx().get_device());
+        auto tensor_ptr = autograd::create_tensor(tensor, /* requires_grad */ true);
+
+        auto result = mean(tensor_ptr);
+        EXPECT_EQ(result->get_value().logical_shape(), ttnn::Shape({1, 1, 1, 1}));
+        auto result_data = core::to_vector(result->get_value());
+        ASSERT_EQ(result_data.size(), 1);
+        EXPECT_FLOAT_EQ(result_data[0], 2.5F);
+
+        result->backward();
+        auto tensor_grad = core::to_vector(tensor_ptr->get_grad());
+        ASSERT_EQ(tensor_grad.size(), test_data.size());
+        for (float it : tensor_grad) {
+            EXPECT_FLOAT_EQ(it, 0.125F);
+        }
     }
 }
 
@@ -157,48 +212,44 @@ TEST_F(UnaryOpsTest, Clip) {
     EXPECT_TRUE(xt::allclose(grad, expected_grad));
 }
 
-TEST_F(UnaryOpsTest, Silu) {
+TEST_F(UnaryOpsTest, Gelu) {
+    auto* device = &autograd::ctx().get_device();
+
     auto N = 4;
     auto C = 1;
     auto H = 20;
     auto W = 5;
 
     // Load random data from OS using getrandom and copy into tensor
-    xt::xarray<float> a = xt::empty<float>({N, C, H, W});
-    load_random_data_from_os(std::span{a.data(), a.size()});
+    xt::xarray<float> data = xt::empty<float>({N, C, H, W});
+    load_random_data_from_os(std::span{data.data(), data.size()});
 
-    // Create two input tensors - one for kernel implementation, one for composite
-    auto a_kernel =
-        autograd::create_tensor(core::from_xtensor(a, &autograd::ctx().get_device()), /* requires_grad */ true);
-    auto a_composite =
-        autograd::create_tensor(core::from_xtensor(a, &autograd::ctx().get_device()), /* requires_grad */ true);
+    auto tensor_ptr = autograd::create_tensor(core::from_xtensor(data, device), /* requires_grad */ true);
+    auto result = gelu(tensor_ptr);
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(result->get_value()), gelu_exact_reference(data), 8e-3F, 2e-2F));
 
-    // Forward pass - both use same forward implementation (ttnn::silu)
-    // but will use different backward implementations
-    auto result_kernel = silu(a_kernel);                                   // Default: uses metal kernel backward
-    auto result_composite = silu(a_composite, /*use_composite_bw=*/true);  // Uses composite backward
+    result->backward();
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(tensor_ptr->get_grad()), gelu_exact_grad_reference(data), 8e-3F, 2e-2F));
+}
 
-    // Compare forward results - should be identical since forward is the same
-    auto kernel_xtensor = core::to_xtensor(result_kernel->get_value());
-    auto composite_xtensor = core::to_xtensor(result_composite->get_value());
-    EXPECT_TRUE(xt::allclose(kernel_xtensor, composite_xtensor, 8e-3F, 4e-2F));
+TEST_F(UnaryOpsTest, GeluTanh) {
+    auto* device = &autograd::ctx().get_device();
 
-    // Backward pass - create zero targets for MSE loss
-    auto target_kernel = autograd::create_tensor(core::zeros_like(result_kernel->get_value()));
-    auto target_composite = autograd::create_tensor(core::zeros_like(result_composite->get_value()));
+    auto N = 4;
+    auto C = 1;
+    auto H = 20;
+    auto W = 5;
 
-    // Compute MSE loss: mean((output - 0)^2) = mean(output^2)
-    auto loss_kernel = mse_loss(result_kernel, target_kernel);
-    auto loss_composite = mse_loss(result_composite, target_composite);
+    // Load random data from OS using getrandom and copy into tensor
+    xt::xarray<float> data = xt::empty<float>({N, C, H, W});
+    load_random_data_from_os(std::span{data.data(), data.size()});
 
-    // Execute backward pass - this triggers different backward implementations
-    loss_kernel->backward();     // Uses metal::silu_bw()
-    loss_composite->backward();  // Uses ttnn::silu_bw()
+    auto tensor_ptr = autograd::create_tensor(core::from_xtensor(data, device), /* requires_grad */ true);
+    auto result = gelu(tensor_ptr, GeluVariant::TANH);
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(result->get_value()), gelu_tanh_reference(data), 8e-3F, 2e-2F));
 
-    // Compare backward gradients - both implementations should produce same gradients
-    auto grad_kernel = core::to_xtensor(a_kernel->get_grad());
-    auto grad_composite = core::to_xtensor(a_composite->get_grad());
-    EXPECT_TRUE(xt::allclose(grad_kernel, grad_composite, 8e-3F, 4e-2F));
+    result->backward();
+    EXPECT_TRUE(xt::allclose(core::to_xtensor(tensor_ptr->get_grad()), gelu_tanh_grad_reference(data), 8e-3F, 3e-2F));
 }
 
 }  // namespace ttml::ops::tests

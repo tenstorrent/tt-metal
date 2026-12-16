@@ -4,10 +4,11 @@
 
 #pragma once
 
+#include <tt_stl/move_only_function.hpp>
 #include <tt_stl/span.hpp>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -18,35 +19,41 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 #include <hostdevcommon/common_values.hpp>
-#include "context/context_types.hpp"
-#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/dispatch_core_common.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/mesh_config.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device_view.hpp>
-#include <tt-metalium/mesh_trace_id.hpp>
+#include "impl/context/context_types.hpp"
+#include "impl/device/device_impl.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/mesh/mesh_config.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 #include <tt_stl/small_vector.hpp>
-#include <tt-metalium/sub_device_types.hpp>
-#include <umd/device/types/arch.hpp>
-#include <umd/device/types/core_coordinates.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-umd/types/arch.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
 
 namespace tt::tt_metal {
 class Allocator;
 class HWCommandQueue;
 class MetalEnv;
+class MetalEnvImpl;
+class MetalContext;
 class SubDevice;
 class SystemMemoryManager;
 
 namespace experimental {
 class DispatchContext;
+class HostRegion;
 }  // namespace experimental
+
+namespace internal {
+class ServiceCoreManagerImpl;
+}  // namespace internal
 
 namespace program_cache::detail {
 struct ProgramCache;
@@ -60,13 +67,17 @@ class FabricNodeId;
 namespace tt::tt_metal {
 
 class SubDeviceManagerTracker;
+class AllocatorImpl;
 class ThreadPool;
 struct TraceDescriptor;
 class DriscL1Arena;
+enum class DramSenderPlacement : uint8_t;
+namespace streaming_profiler {
+class Receiver;
+}
 
 namespace distributed {
 
-class D2HSocket;
 class MeshCommandQueue;
 class MeshDeviceView;
 struct MeshTraceBuffer;
@@ -86,8 +97,8 @@ private:
     // Resource management class / RAII wrapper for *physical devices* of the mesh
     class ScopedDevices {
     private:
-        std::vector<MaybeRemote<IDevice*>> devices_;
-        std::map<ChipId, IDevice*> opened_local_devices_;
+        std::vector<MaybeRemote<Device*>> devices_;
+        std::map<ChipId, Device*> opened_local_devices_;
         ContextId context_id_ = DEFAULT_CONTEXT_ID;
 
     public:
@@ -115,31 +126,68 @@ private:
         ScopedDevices(const ScopedDevices&) = delete;
         ScopedDevices& operator=(const ScopedDevices&) = delete;
 
-        // Returns the list of devices opened by the root mesh device (i.e. not submeshes).
-        [[deprecated("This function is deprecated. Use opened_local_devices() instead.")]]
-        const std::vector<IDevice*>& local_root_devices() const;
+        const std::map<ChipId, Device*>& opened_local_devices() const;
 
-        const std::map<ChipId, IDevice*>& opened_local_devices() const;
-
-        const std::vector<MaybeRemote<IDevice*>>& root_devices() const;
+        const std::vector<MaybeRemote<Device*>>& root_devices() const;
     };
 
     // THREAD SAFETY: Enqueueing work on the device should be thread safe. Operations that modify state should be
     // protected by api_mutex_. Operations that reconfigure global state (e.g. setting subdevices or enabling tracing)
     // on the device may not be thread safe.
     std::mutex api_mutex_;
+    bool command_list_builder_active_ = false;
+    // Traces and command lists may both be used on a MeshDevice, but never at the same time.
+    // Traces are the legacy pre-recorded dispatch path (supported today, slated for deprecation);
+    // command lists are the Metal 2.0 replacement. This counter, and the trace checks that use it
+    // and command_list_builder_active_, can be removed once traces are retired.
+    // Atomic rather than guarded by api_mutex_ so CommandList teardown never takes the API lock. Lists are
+    // only registered while a builder is active, so begin_mesh_trace, which checks both under api_mutex_,
+    // cannot miss a newly built list.
+    std::atomic<uint32_t> num_command_lists_ = 0;
     bool is_internal_state_initialized = false;
     // Which MetalContext instance this MeshDevice uses
     // To be removed in favor of directly passing around the MetalContext reference.
     ContextId context_id_ = DEFAULT_CONTEXT_ID;
+    // Handles to the runtime this MeshDevice belongs to, resolved once at construction.
+    // context_id_ is retained while thread pools, DriscL1Arena, and context teardown still take an id.
+    MetalContext* metal_context_ = nullptr;
+    MetalEnvImpl* metal_env_ = nullptr;
     // Legacy path (MeshDevice::create): the MetalContext instance is managed externally and is
     // not destroyed when the MeshDevice closes.
-    // New path (MetalEnv::create_mesh_device): a MetalContext instance is created for the
+    // New path (MeshDevice::open_mesh_device): a MetalContext instance is created for the
     // MeshDevice, and when the MeshDevice closes it also destroys the associated MetalContext.
     bool destroy_metal_context_instance_on_close_ = false;
     std::shared_ptr<ScopedDevices> scoped_devices_;
     int mesh_id_;
     std::unique_ptr<MeshDeviceView> view_;
+    // The view's local devices, which the view fixes when it is constructed. Held here because the
+    // accessors that cross-check a property against every device would otherwise rebuild this list
+    // on every call. Rewritten when a reshape swaps the view, under the api lock.
+    std::vector<Device*> local_devices_;
+    // Filled on first use per range and cleared by reshape, both under the api lock, which the
+    // dispatch path also holds while it reads an entry by reference.
+    mutable std::unordered_map<MeshCoordinateRange, std::vector<Device*>> local_devices_by_range_;
+    // The mesh-wide properties that are fixed once the devices are open. Each is otherwise answered
+    // by a cross-device agreement check that walks the whole mesh, and the dispatch path asks for
+    // several of them once per program on every enqueue. Established as a unit (see
+    // establish_device_property_caches) so that the accessors below never write, which is what lets
+    // ttnn call them from many threads without holding the api lock. Initialization and reshape are
+    // the only writers; reshape takes the api lock, so it cannot rewrite these under the dispatch
+    // path, but it is still the caller's job not to reshape a mesh other threads are reading. Each
+    // accessor keeps the agreement check as its unestablished path, which covers the window before
+    // initialization runs and a remote-only mesh, where there is no local device to agree with and
+    // the check raises as it always did.
+    struct MeshProperties {
+        uint8_t num_hw_cqs = 0;
+        CoreCoord compute_with_storage_grid_size;
+        CoreCoord grid_size;
+        CoreCoord logical_grid_size;
+        CoreCoord dram_grid_size;
+        uint32_t l1_size_per_core = 0;
+        uint32_t dram_size_per_channel = 0;
+        std::set<CoreCoord> ethernet_cores;
+    };
+    std::optional<MeshProperties> mesh_properties_;
     // Submesh keeps the parent mesh alive. Parent_mesh_ is null if the current mesh is the parent mesh.
     std::shared_ptr<MeshDevice> parent_mesh_;
     std::vector<std::weak_ptr<MeshDevice>> submeshes_;
@@ -151,8 +199,6 @@ private:
     uint32_t max_num_eth_cores_ = 0;
     std::shared_ptr<ThreadPool> dispatch_thread_pool_;
     std::shared_ptr<ThreadPool> reader_thread_pool_;
-    // Num Virtual Eth Cores == Max Number of Eth Cores across all opened devices (Issue #19729)
-    std::size_t num_virtual_eth_cores_ = 0;
     std::unique_ptr<program_cache::detail::ProgramCache> program_cache_;
 
     // Owns the real-time profiler subsystem (per-device sockets, receiver thread, Tracy
@@ -160,20 +206,38 @@ private:
     // before the rest of the mesh shutdown so its receiver thread observes a live device.
     std::unique_ptr<RealtimeProfilerManager> realtime_profiler_;
 
-    // DRISC L1 arena for DRAM-sender GlobalCircularBuffer pages_sent allocations.
+    // Constructed by init_streaming_profiler() when TT_METAL_STREAMING_PROFILER is set; torn down in
+    // close_impl().
+    std::unique_ptr<streaming_profiler::Receiver> streaming_profiler_;
+
+    // DRISC L1 arena for DRAM-sender PrefetcherPipe sender config pages.
     // Constructed eagerly in initialize_impl() when the HAL exposes programmable
     // DRAM cores; torn down in close_impl(). Held as a shared_ptr so
     // DriscL1Allocation handles can hold a weak_ptr back and become safe no-ops
-    // if the MeshDevice closes before their owning GCBs are destroyed (mirrors
+    // if the MeshDevice closes before their owning pipes are destroyed (mirrors
     // the MeshBuffer / weak_ptr<MeshDevice> pattern).
     std::shared_ptr<::tt::tt_metal::DriscL1Arena> drisc_l1_arena_;
+    // Where this mesh runs DRAM-sender endpoints, or nullopt when it runs none. Set by initialize_impl().
+    std::optional<::tt::tt_metal::DramSenderPlacement> dram_sender_placement_;
+    // Under DramSenderPlacement::DispatchEngine an endpoint names a role of its bank rather than a DRAM
+    // core. TT_FATALs unless `bank_id` is one of `device`'s DRAM banks.
+    void check_dram_bank(const IDevice* device, uint32_t bank_id) const;
 
     // Owns the Tensor prefetcher (DRISC) subsystem. Lazily constructed on first call
     // to experimental::StartTensorPrefetcher; torn down in close_impl() before the
     // rest of the mesh shutdown so any in-flight kernel completes against live resources.
     std::unique_ptr<TensorPrefetcherManager> tensor_prefetcher_;
+
+    // The one pinned host region backing this mesh's D2H2H2D's D2H sockets. Lazily constructed on the
+    // first host_region() call; released in close_impl() so the pin is dropped while the
+    // cluster is still live, which a process-lifetime singleton could not guarantee.
+    // SHARED, not unique: every RingAlias holds a handle and calls clear_aliases() from its
+    // destructor, which may run after this mesh is closed or gone. close_impl() releases the
+    // pin but keeps this reference, so there is only ever one region per mesh; the object
+    // lives until its last holder does.
+    std::shared_ptr<experimental::HostRegion> host_region_;
     // This is a reference device used to query properties that are the same for all devices in the mesh.
-    IDevice* reference_device() const;
+    Device* reference_device() const;
     // Recursively quiesce all submeshes.
     void quiesce_internal();
 
@@ -182,11 +246,6 @@ private:
     // Check if the mesh device or any of its children have a CQ in use, and returns one of the child mesh IDs if found.
     std::optional<int> get_child_mesh_id_with_in_use_cq(uint32_t cq_id) const;
 
-    // NOLINTNEXTLINE(readability-make-member-function-const)
-    void mark_allocations_unsafe();
-    // NOLINTNEXTLINE(readability-make-member-function-const)
-    void mark_allocations_safe();
-
     std::shared_ptr<MeshTraceBuffer>& create_mesh_trace(const MeshTraceId& trace_id);
 
     std::lock_guard<std::mutex> lock_api() { return std::lock_guard<std::mutex>(api_mutex_); }
@@ -194,20 +253,37 @@ private:
     // Validates that the sub_device_manager_tracker_ is initialized before accessing it.
     // Throws if the tracker is null (e.g., on remote-only MeshDevices).
     void validate_sub_device_manager_tracker() const;
+    std::vector<AllocatorImpl*> trace_allocators() const;
+    std::vector<AllocatorImpl*> trace_allocators(SubDeviceManagerId manager_id) const;
+    // Resolves the mesh-wide device properties that are fixed once the devices are open. Called
+    // during initialization and again after a reshape swaps the view.
+    void establish_device_property_caches();
+    // One sub-device spanning the current compute grid, the shape of the default sub-device manager.
+    std::vector<SubDevice> full_grid_sub_devices() const;
+    // Re-derives the property caches and the default sub-device from the devices' current compute grid.
+    // Manual fast dispatch calls it on entry and exit, since the dispatch cores leave and rejoin the grid. The service
+    // core manager calls it when the last claim on a chip is released and the chip's grid grows back.
+    void refresh_compute_grid();
 
     // Distributed context used to synchronize operations done by all ranks on the given mesh device.
     std::shared_ptr<distributed::multihost::DistributedContext> distributed_context_;
     // Active distributed context used by mesh command queues (split from distributed_context_).
     std::shared_ptr<distributed::multihost::DistributedContext> active_distributed_context_;
+    // Lazily computed; see coowner_ranks() / coowner_context(). Both die with the mesh, so a
+    // carved submesh does not leave a communicator behind.
+    mutable std::mutex coowner_mutex_;
+    mutable std::optional<std::vector<int>> coowner_ranks_;
+    mutable std::shared_ptr<distributed::multihost::DistributedContext> coowner_context_;
 
     friend class ::tt::tt_metal::experimental::DispatchContext;
+    friend class ::tt::tt_metal::internal::ServiceCoreManagerImpl;
 
 public:
     MeshDeviceImpl(
         std::shared_ptr<ScopedDevices> mesh_handle,
         std::unique_ptr<MeshDeviceView> mesh_device_view,
         std::shared_ptr<MeshDevice> parent_mesh,
-        ContextId context_id);
+        MetalContext& metal_context);
     ~MeshDeviceImpl() override;
 
     MeshDeviceImpl(const MeshDeviceImpl&) = delete;
@@ -217,12 +293,37 @@ public:
     MeshDeviceImpl& operator=(MeshDeviceImpl&&) = delete;
 
     ContextId get_context_id() const { return context_id_; }
+    MetalContext& metal_context() const;
+    MetalEnvImpl& metal_env() const;
     // The MeshDevice will call MetalContext::destroy_instance on close when this is set to true.
     // This was added to cleanup the MetalContext after MeshDevice closes.
     // It needs to be removed to enable https://github.com/tenstorrent/tt-metal/issues/21500.
     void set_destroy_metal_context_instance_on_close(bool destroy) {
         destroy_metal_context_instance_on_close_ = destroy;
     }
+
+    // Trace allocation safety lifecycle.
+    // NOLINTNEXTLINE(readability-make-member-function-const)
+    void register_active_trace(const MeshTraceId& trace_id);
+    // NOLINTNEXTLINE(readability-make-member-function-const)
+    void unregister_active_trace(const MeshTraceId& trace_id);
+
+    // Unsafe allocation tracking
+    std::unordered_map<size_t, std::string> get_unsafe_tracked_ids(const MeshTraceId& trace_id) const;
+    std::unordered_map<size_t, std::string> get_unsafe_tracked_ids(
+        SubDeviceManagerId manager_id, const MeshTraceId& trace_id) const;
+    void remove_unsafe_tracked_id(size_t buffer_unique_id);
+    void push_corruptible_allocation_scope();
+    void pop_corruptible_allocation_scope();
+
+    // Command List builder lifecycle. The reservation is device-wide; the active
+    // SubDeviceManagerId is captured separately by the builder for validation.
+    SubDeviceManagerId acquire_command_list_builder();
+    void release_command_list_builder();
+
+    // Tracks live CommandLists so trace capture can be rejected while any exist; see num_command_lists_.
+    void register_command_list();
+    void unregister_command_list() noexcept;
 
     // IDevice interface implementation
     tt::ARCH arch() const override;
@@ -244,9 +345,12 @@ public:
     std::vector<CoreCoord> worker_cores_from_logical_cores(const std::vector<CoreCoord>& logical_cores) const override;
     std::vector<CoreCoord> ethernet_cores_from_logical_cores(
         const std::vector<CoreCoord>& logical_cores) const override;
-    std::vector<CoreCoord> get_optimal_dram_bank_to_logical_worker_assignment(NOC noc) override;
+    std::vector<CoreCoord> get_optimal_dram_bank_to_logical_worker_assignment(NOC noc) const override;
+    std::unordered_map<uint32_t, CoreCoord> get_optimal_dram_bank_to_logical_worker_assignment(
+        NOC noc, const MeshCoordinate& coord) const;
     CoreCoord virtual_core_from_logical_core(const CoreCoord& logical_coord, const CoreType& core_type) const override;
     CoreCoord worker_core_from_logical_core(const CoreCoord& logical_core) const override;
+    CoreCoord logical_core_from_worker_core(const CoreCoord& virtual_coord) const override;
     CoreCoord ethernet_core_from_logical_core(const CoreCoord& logical_core) const override;
     CoreCoord logical_core_from_ethernet_core(const CoreCoord& ethernet_core) const override;
     std::unordered_set<CoreCoord> get_active_ethernet_cores(bool skip_reserved_tunnel_cores = false) const override;
@@ -255,7 +359,6 @@ public:
     std::tuple<ChipId, CoreCoord> get_connected_ethernet_core(CoreCoord eth_core) const override;
     std::vector<CoreCoord> get_ethernet_sockets(ChipId connected_chip_id) const override;
     bool is_inactive_ethernet_core(CoreCoord logical_core) const override;
-    uint32_t num_virtual_eth_cores(SubDeviceId sub_device_id) const;
     CoreCoord compute_with_storage_grid_size() const override;
     CoreRangeSet worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const override;
     uint32_t num_worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const override;
@@ -270,13 +373,11 @@ public:
     std::optional<DeviceAddr> lowest_occupied_compute_l1_address(
         ttsl::Span<const SubDeviceId> sub_device_ids) const override;
     const std::set<CoreCoord>& ethernet_cores() const override;
-    const std::set<CoreCoord>& storage_only_cores() const override;
     uint32_t get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord& core) const override;
     uint32_t get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const override;
     SystemMemoryManager& sysmem_manager() override;
 
     // MeshTrace Internal APIs - these should be used to deprecate the single device backed trace APIs
-    // If cq_id is not provided, the current command queue is returned from the current thread
     MeshTraceId begin_mesh_trace(uint8_t cq_id);
     void begin_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id);
     void end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id);
@@ -303,37 +404,59 @@ public:
         ttsl::Span<const std::uint32_t> l1_bank_remap = {},
         bool minimal = false);
     void init_realtime_profiler_socket(const std::shared_ptr<MeshDevice>& mesh_device);
+    void init_streaming_profiler(const std::shared_ptr<MeshDevice>& mesh_device);
     void trigger_realtime_profiler_sync_check();
-    D2HSocket* get_realtime_profiler_socket() const;
+    RealtimeProfilerManager* get_realtime_profiler() const;
 
-    // DRISC L1 arena. Consumed by the DRAM-sender GlobalCircularBuffer ctor for
-    // pages_sent allocations. Constructed eagerly in initialize_impl() when the
+    // DRISC L1 arena. Consumed by the DRAM-sender PrefetcherPipe factory for its
+    // sender config pages. Constructed eagerly in initialize_impl() when the
     // HAL exposes programmable DRAM cores; TT_FATAL otherwise.
-    ::tt::tt_metal::DriscL1Arena& drisc_l1_arena();
+    ::tt::tt_metal::DriscL1Arena& drisc_l1_arena() const;
+
+    // Where this mesh runs the sender endpoints of DRAM-sender PrefetcherPipes, or nullopt when it can run
+    // none (impl/buffers/dram_sender_topology.hpp). Fixed for the mesh's lifetime.
+    std::optional<::tt::tt_metal::DramSenderPlacement> dram_sender_placement() const { return dram_sender_placement_; }
 
     // Lazily-constructed Tensor prefetcher (DRISC) subsystem. The first call materializes
     // the manager bound to this mesh device; subsequent calls return the same instance.
     // experimental::StartTensorPrefetcher / StopTensorPrefetcher delegate here.
     TensorPrefetcherManager& tensor_prefetcher(MeshDevice* mesh_device);
+    // WaitForCqOnTensorPrefetcher(cq) if a Tensor prefetcher is running on this mesh, deciding
+    // under the API lock. Returns false, having done nothing, if none is. Does not create the manager.
+    bool wait_for_cq_on_tensor_prefetcher_if_active(MeshCommandQueue& cq) const;
+    // Created on first use. One per mesh: the region is provisioned against this device's
+    // PCIe endpoint, so two meshes cannot share one. A handle, so a holder that may outlive
+    // this mesh (RingAlias) keeps the object valid; see host_region_. After close() it
+    // returns the released region, or TT_FATALs if none was ever created.
+    std::shared_ptr<experimental::HostRegion> host_region();
 
-    // Returns the logical DRAM core for `bank_id` whose physical NoC coord isn't already
-    // claimed by the SOC descriptor as a worker_endpoint or eth_endpoint — i.e. one
-    // safe for a DRISC kernel to occupy. Throws if no free subchannel exists, or
-    // TT_FATALs if bank_id is out of range. Used by the DRAM-sender GCB factory.
-    CoreCoord pick_unused_dram_logical_core(uint32_t bank_id) const;
+    // tt::tt_metal::pick_unused_dram_logical_core (impl/buffers/dram_sender_topology.hpp) against
+    // `device`'s SoC descriptor.
+    CoreCoord pick_unused_dram_logical_core(const IDevice* device, uint32_t bank_id) const;
 
-    // Returns the ordered list of DRISC logical cores that drive a bank's DRAM-sender
-    // prefetcher: element 0 is the free non-endpoint subchannel
-    // (pick_unused_dram_logical_core), element 1 is the bank's NOC1 worker-endpoint
-    // subchannel (idle for NOC0 during matmul). Both run their kernels on NOC0; the
-    // pair lets two DRISC cores share a bank's receiver set. Indices are derived
-    // per-bank from the SOC descriptor (they are not fixed across banks). Used by both
-    // the DRAM-sender GCB factory and the TensorPrefetcherManager so their sender
-    // cores always agree.
-    std::vector<CoreCoord> dram_sender_logical_cores(uint32_t bank_id) const;
+    // tt::tt_metal::dram_sender_logical_cores (impl/buffers/dram_sender_topology.hpp) against
+    // `device`'s SoC descriptor: the DRISC cores that drive a bank's DRAM-sender prefetcher. Both run
+    // their kernels on NOC0 (the NOC1 endpoint is idle for NOC0 during matmul); the pair lets two DRISC
+    // cores share a bank's receiver set. Under DramSenderPlacement::DispatchEngine a bank has one
+    // endpoint, so the list has one element.
+    //
+    // The result names endpoint roles (see metal_SocDescriptor::dram_bank_endpoint_coords), so a
+    // well-formed descriptor set returns the same coords for every `device` in a mesh; the
+    // `device` argument exists because that is a property of the descriptors rather than one this
+    // function can guarantee, and because the physical subchannel each role resolves to does vary
+    // with the device's DRAM harvest mask. Callers addressing hardware must translate the returned
+    // coords through the device they mean.
+    std::vector<CoreCoord> dram_sender_logical_cores(const IDevice* device, uint32_t bank_id) const;
 
     bool close() override;
     bool close_impl(MeshDevice* pimpl_wrapper);
+    static uint64_t close_count();  // MeshDevice closes so far.
+    /// A handle that expires when this MeshDevice's devices close: every MeshDevice that holds them, such as a submesh
+    /// and its parent, has released them.
+    std::weak_ptr<const void> devices_lifetime() const { return scoped_devices_; }
+    /// Whether close_impl() has closed this MeshDevice, which releases its allocations. Unlike devices_lifetime(), this
+    /// is true for a closed submesh even while its parent keeps the devices open.
+    bool is_closed() const { return scoped_devices_ == nullptr; }
     void enable_program_cache() override;
     void clear_program_cache() override;
     void disable_and_clear_program_cache() override;
@@ -342,8 +465,6 @@ public:
     HalProgrammableCoreType get_programmable_core_type(CoreCoord virtual_core) const override;
     HalMemType get_mem_type_of_core(CoreCoord virtual_core) const override;
     bool has_noc_mcast_txns(SubDeviceId sub_device_id) const;
-    uint8_t num_noc_unicast_txns(SubDeviceId sub_device_id) const;
-    uint8_t noc_data_start_index(SubDeviceId sub_device_id, bool unicast_data = true) const;
     SubDeviceManagerId get_active_sub_device_manager_id() const override;
     SubDeviceManagerId get_default_sub_device_manager_id() const override;
     SubDeviceManagerId create_sub_device_manager(
@@ -370,10 +491,25 @@ public:
     // The type parameter allows the caller to specify how to linearize the devices in the mesh.
 
     // Returns the devices in the mesh in row-major order.
-    std::vector<IDevice*> get_devices() const;
-    IDevice* get_device(ChipId physical_device_id) const;
-    IDevice* get_device(const MeshCoordinate& coord) const;
+    std::vector<Device*> get_devices() const;
+    const std::vector<Device*>& get_local_devices(const MeshCoordinateRange& range) const;
+    Device* get_device(ChipId physical_device_id) const;
+    Device* get_device(const MeshCoordinate& coord) const;
     tt_fabric::FabricNodeId get_fabric_node_id(const MeshCoordinate& coord) const;
+
+    // The MPI ranks driving at least one device of this mesh, sorted; empty when this rank drives
+    // all of them. Computed once -- the walk costs one control-plane lookup per device.
+    const std::vector<int>& coowner_ranks() const;
+
+    // The MPI rank driving the device at `coord`, in the rank space of coowner_ranks(). Answers for
+    // devices other ranks drive too, without communicating.
+    int owner_rank(const MeshCoordinate& coord) const;
+
+    // Sub-context over coowner_ranks(), or null when this mesh is not co-owned. Created on first
+    // use, since building one per carved submesh up front would create communicators for the many
+    // slots that never allocate. All co-owners reach their first co-owned allocation together,
+    // which is what makes the lazy (collective) creation safe.
+    const std::shared_ptr<distributed::multihost::DistributedContext>& coowner_context() const;
 
     DeviceIds get_device_ids() const;
 
@@ -383,7 +519,7 @@ public:
     // TODO: #17477 - Remove the methods that assume 2D mesh.
     size_t num_rows() const;
     size_t num_cols() const;
-    IDevice* get_device(size_t row_idx, size_t col_idx) const;
+    Device* get_device(size_t row_idx, size_t col_idx) const;
 
     // Returns true if the coordinate is local to this mesh device.
     // Throws if the coordinate is out of bounds of this mesh device.
@@ -436,16 +572,17 @@ public:
 
     // This method will get removed once in favour of the ones in IDevice* and TT-Mesh bringup
     // These are prefixed with "mesh_" to avoid conflicts with the IDevice* methods
-    // If cq_id is not provided, the current command queue is returned from the current thread
-    MeshCommandQueue& mesh_command_queue(std::optional<uint8_t> cq_id = std::nullopt) const;
+    // The command queue id is always explicit; the deprecated thread-local selection is only consulted by the
+    // deprecated MeshDevice::mesh_command_queue(std::optional<uint8_t>) when no id is given.
+    MeshCommandQueue& mesh_command_queue(uint8_t cq_id) const;
 
-    // Same queue as mesh_command_queue() but returned as the internal
+    // Same queue as mesh_command_queue(cq_id) but returned as the internal
     // MeshCommandQueueBase, exposing dispatch-implementation methods (e.g.
     // enqueue_write_dram_core_counter) without a downcast.
-    MeshCommandQueueBase& mesh_command_queue_base(std::optional<uint8_t> cq_id = std::nullopt) const;
+    MeshCommandQueueBase& mesh_command_queue_base(uint8_t cq_id) const;
 
     // Currently expose users to the dispatch thread pool through the MeshDevice
-    void enqueue_to_thread_pool(std::function<void()>&& f);
+    void enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f);
     void wait_for_thread_pool();
     static std::shared_ptr<MeshDevice> create(
         const MeshDeviceConfig& config,

@@ -10,15 +10,15 @@
 #include <tt_stl/assert.hpp>
 #include <cstdint>
 #include <tt-logger/tt-logger.hpp>
-#include "tt-metalium/buffer_types.hpp"
-#include "tt-metalium/constants.hpp"
-#include "tt-metalium/host_buffer.hpp"
-#include "tt-metalium/math.hpp"
-#include "tt-metalium/shape.hpp"
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
+#include "tt-metalium/data_formats/tile_constants.hpp"
+#include "tt-metalium/memory/buffer/host_buffer.hpp"
+#include "tt-metalium/utils/math.hpp"
+#include "tt-metalium/vocabulary/shape.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include <optional>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/tensor/host_buffer/functions.hpp"
@@ -29,8 +29,10 @@
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/bfloat4.hpp>
-#include <tt-metalium/bfloat8.hpp>
+#include <tt-metalium/data_formats/bfloat4.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 namespace ttnn::operations::conv {
 using namespace tt;
@@ -145,11 +147,11 @@ static tt::tt_metal::HostBuffer create_host_buffer_for_conv_weight(
 }
 
 template <typename T, typename Fn>
-Tensor convert_tensor(const Tensor& input_tensor, const Fn& compute, const TensorSpec& output_spec) {
+Tensor convert_tensor(const Tensor& input_tensor, const Fn& compute, const tt::tt_metal::TensorSpec& output_spec) {
     TT_FATAL(is_cpu_tensor(input_tensor), "convert_tensor only supports cpu tensors");
     auto transformed_buffer = input_tensor.host_storage().buffer().transform(
         compute, tt::tt_metal::DistributedHostBuffer::ProcessShardExecutionPolicy::PARALLEL);
-    return Tensor(tt::tt_metal::HostTensor::from_buffer(
+    return Tensor(tt::tt_metal::host_tensor_from_buffer_with_topology(
         std::move(transformed_buffer), output_spec, input_tensor.tensor_topology()));
 }
 
@@ -259,7 +261,7 @@ Tensor to_weight_special_padding_tile_layout(
                 tt::tt_metal::HostBuffer(std::move(output_buffer)), output_dtype, output_shape);
         };
 
-    const TensorSpec output_spec(
+    const tt::tt_metal::TensorSpec output_spec(
         output_shape, tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
     return convert_tensor<T>(conv_weight_tensor, compute, output_spec);
 }
@@ -322,7 +324,7 @@ Tensor to_weight_interleaved_mm_layout(const Tensor& conv_weight_tensor, DataTyp
             tt::tt_metal::HostBuffer(std::move(output_buffer)), output_dtype, output_shape);
     };
 
-    const TensorSpec output_spec(
+    const tt::tt_metal::TensorSpec output_spec(
         output_shape, tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
 
     return convert_tensor<T>(conv_weight_tensor, compute, output_spec);
@@ -381,7 +383,7 @@ Tensor to_weight_tile_layout(
             tt::tt_metal::HostBuffer(std::move(output_buffer)), output_dtype, output_shape);
     };
 
-    const TensorSpec output_spec(
+    const tt::tt_metal::TensorSpec output_spec(
         output_shape, tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
 
     return convert_tensor<T>(conv_weight_tensor, compute, output_spec);
@@ -538,7 +540,7 @@ Tensor to_weight_tile_layout_block_sharded(
             tt::tt_metal::HostBuffer(std::move(output_buffer)), output_dtype, output_shape);
     };
 
-    const TensorSpec output_spec(
+    const tt::tt_metal::TensorSpec output_spec(
         output_shape, tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
     return convert_tensor<T>(conv_weight_tensor, compute, output_spec);
 }
@@ -601,7 +603,7 @@ Tensor to_bias_tile_layout_block_sharded(
             tt::tt_metal::HostBuffer(std::move(output_buffer)), output_dtype, output_shape);
     };
 
-    const TensorSpec output_spec(
+    const tt::tt_metal::TensorSpec output_spec(
         output_shape, tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
     return convert_tensor<T>(conv_bias_tensor, compute, output_spec);
 }
@@ -673,13 +675,13 @@ static Tensor conv_group_weight_zero_pad_helper(
                     for (int m = 0; m < original_weight_shape[3]; m++) {
                         // Get value from original weight tensor
                         auto value_flat_input_index = tt::tt_metal::compute_flat_indices(
-                            ttnn::SmallVector<uint32_t>{curr_batch_idx, j, k, m}, original_strides);
+                            ttsl::SmallVector<uint32_t>{curr_batch_idx, j, k, m}, original_strides);
                         auto value = conv_weight_tensor_buffer[value_flat_input_index];
 
                         // Copy value to output tensor at the adjusted position
                         auto new_channel_idx = new_channel_start_idx + j;
                         auto output_flat_input_index = tt::tt_metal::compute_flat_indices(
-                            ttnn::SmallVector<uint32_t>{new_batch_idx, new_channel_idx, k, m}, output_strides);
+                            ttsl::SmallVector<uint32_t>{new_batch_idx, new_channel_idx, k, m}, output_strides);
                         output_buffer[output_flat_input_index] = value;
                     }
                 }
@@ -688,7 +690,7 @@ static Tensor conv_group_weight_zero_pad_helper(
         return tt::tt_metal::HostBuffer(std::move(output_buffer));
     };
 
-    const TensorSpec output_spec(
+    const tt::tt_metal::TensorSpec output_spec(
         output_weight_shape,
         tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
     return convert_tensor<T>(weight, pad_weight, output_spec);
@@ -741,10 +743,10 @@ static Tensor conv_depthwise_weight_bcast_helper(
                         const uint32_t k = tap_index / window_w;
                         const uint32_t l = tap_index % window_w;
                         auto value_flat_input_index = tt::tt_metal::compute_flat_indices(
-                            ttnn::SmallVector<uint32_t>{i, 0, k, l}, original_strides);
+                            ttsl::SmallVector<uint32_t>{i, 0, k, l}, original_strides);
                         auto value = conv_weight_tensor_buffer[value_flat_input_index];
                         auto output_flat_input_index = tt::tt_metal::compute_flat_indices(
-                            ttnn::SmallVector<uint32_t>{i, j, 0u, 0u}, output_strides);
+                            ttsl::SmallVector<uint32_t>{i, j, 0u, 0u}, output_strides);
                         output_buffer[output_flat_input_index] = value;
                     }
                 }
@@ -752,7 +754,7 @@ static Tensor conv_depthwise_weight_bcast_helper(
 
         return tt::tt_metal::HostBuffer(std::move(output_buffer));
     };
-    const TensorSpec output_spec(
+    const tt::tt_metal::TensorSpec output_spec(
         output_weight_shape,
         tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
     return convert_tensor<T>(conv_weight_tensor, compute, output_spec);
@@ -788,15 +790,15 @@ Tensor convert_conv_weight_tensor_to_grouped_layout(
                 {DataType::BFLOAT4_B, &conv_group_weight_zero_pad_helper<uint32_t>},
             };
 
-    if (tt_metal::is_device_tensor(conv_weight_tensor)) {
+    if (ttnn::is_device_tensor(conv_weight_tensor)) {
         log_warning(
             tt::LogOp,
             "Prepare weights for Conv2D with groups > 1 expects weights on host, but they are on device. The op will "
             "move them back to host.");
     }
     return convert_tensor_to_tiled_layout_common(
-        tt_metal::is_device_tensor(conv_weight_tensor) ? ttnn::operations::core::from_device(conv_weight_tensor)
-                                                       : conv_weight_tensor,
+        ttnn::is_device_tensor(conv_weight_tensor) ? ttnn::operations::core::from_device(conv_weight_tensor)
+                                                   : conv_weight_tensor,
         output_dtype,
         to_w_tile_layout_map,
         original_conv_weight_tensor_shape,
@@ -844,12 +846,12 @@ static Tensor conv_transpose2d_group_weight_zero_pad_helper(
                     for (int w = 0; w < original_weight_shape[3]; w++) {
                         // Get value from original weight tensor
                         auto value_flat_input_index = tt::tt_metal::compute_flat_indices(
-                            ttnn::SmallVector<uint32_t>{i, c, h, w}, original_weight_strides);
+                            ttsl::SmallVector<uint32_t>{i, c, h, w}, original_weight_strides);
                         auto value = conv_weight_tensor_buffer[value_flat_input_index];
 
                         // Copy value to output tensor at the adjusted position
                         auto output_flat_input_index = tt::tt_metal::compute_flat_indices(
-                            ttnn::SmallVector<uint32_t>{i, global_out_channel, h, w}, output_weight_strides);
+                            ttsl::SmallVector<uint32_t>{i, global_out_channel, h, w}, output_weight_strides);
                         output_buffer[output_flat_input_index] = value;
                     }
                 }
@@ -858,7 +860,7 @@ static Tensor conv_transpose2d_group_weight_zero_pad_helper(
         return tt::tt_metal::HostBuffer(std::move(output_buffer));
     };
 
-    const TensorSpec output_spec(
+    const tt::tt_metal::TensorSpec output_spec(
         output_weight_shape,
         tt::tt_metal::TensorLayout(output_dtype, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
     return convert_tensor<T>(weight, pad_weight, output_spec);
@@ -895,15 +897,15 @@ Tensor convert_conv_weight_tensor_to_grouped_layout_for_conv_transpose2d(
                 {DataType::BFLOAT4_B, &conv_transpose2d_group_weight_zero_pad_helper<uint32_t>},
             };
 
-    if (tt_metal::is_device_tensor(conv_weight_tensor)) {
+    if (ttnn::is_device_tensor(conv_weight_tensor)) {
         log_warning(
             tt::LogOp,
             "Prepare weights for ConvTranspose2D with groups > 1 expects weights on host, but they are on device. The "
             "op will move them back to host.");
     }
     return convert_tensor_to_tiled_layout_common(
-        tt_metal::is_device_tensor(conv_weight_tensor) ? ttnn::operations::core::from_device(conv_weight_tensor)
-                                                       : conv_weight_tensor,
+        ttnn::is_device_tensor(conv_weight_tensor) ? ttnn::operations::core::from_device(conv_weight_tensor)
+                                                   : conv_weight_tensor,
         output_dtype,
         to_w_tile_layout_map,
         original_conv_weight_tensor_shape,
@@ -941,15 +943,15 @@ Tensor convert_conv_weight_tensor_to_depthwise_layout(
         };
     output_dtype = ((output_dtype == DataType::BFLOAT8_B) || (output_dtype == DataType::BFLOAT4_B)) ? DataType::FLOAT32
                                                                                                     : output_dtype;
-    if (tt_metal::is_device_tensor(conv_weight_tensor)) {
+    if (ttnn::is_device_tensor(conv_weight_tensor)) {
         log_warning(
             tt::LogOp,
             "Prepare weights for Depthwise Conv1D expects weights on host, but they are on device. The op will move "
             "them back to host.");
     }
     return convert_tensor_to_tiled_layout_common(
-        tt_metal::is_device_tensor(conv_weight_tensor) ? ttnn::operations::core::from_device(conv_weight_tensor)
-                                                       : conv_weight_tensor,
+        ttnn::is_device_tensor(conv_weight_tensor) ? ttnn::operations::core::from_device(conv_weight_tensor)
+                                                   : conv_weight_tensor,
         output_dtype,
         to_w_tile_layout_map,
         original_conv_weight_tensor_shape,
@@ -975,7 +977,7 @@ static Tensor to_folded_weight_layout(const Tensor& conv_weight_tensor, std::arr
     ttnn::Shape output_shape = ttnn::Shape(
         {out_channels, in_channels * stride[0] * stride[1], padded_kernel_h / stride[0], padded_kernel_w / stride[1]});
 
-    auto fold_weights = [&]<typename T>(const tt::tt_metal::HostStorage& storage) {
+    auto fold_weights = [&]<typename T>(const ttnn::HostStorage& storage) {
         auto folded_buffer = storage.buffer().transform(
             [&](const tt::tt_metal::HostBuffer& input_host_buffer) {
                 auto input_buffer = tt::tt_metal::host_buffer::get_as<T>(input_host_buffer);
@@ -1024,9 +1026,9 @@ static Tensor to_folded_weight_layout(const Tensor& conv_weight_tensor, std::arr
                 return tt::tt_metal::HostBuffer(std::move(output_buffer));
             },
             tt::tt_metal::DistributedHostBuffer::ProcessShardExecutionPolicy::PARALLEL);
-        return Tensor(tt::tt_metal::HostTensor::from_buffer(
+        return Tensor(tt::tt_metal::host_tensor_from_buffer_with_topology(
             std::move(folded_buffer),
-            TensorSpec(
+            tt::tt_metal::TensorSpec(
                 output_shape,
                 tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
             conv_weight_tensor.tensor_topology()));
@@ -1131,8 +1133,10 @@ static Conv2dBlockConfig get_opt_block_config(
     const MemoryConfig& input_memory_config,
     const bool has_bias) {
     auto compute_grid_size = device->compute_with_storage_grid_size();
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
 
     conv_config = determine_conv_config_for_auto_shard(
+        *device,
         conv_config,
         mm_conv,
         batch_size,
@@ -1164,7 +1168,8 @@ static Conv2dBlockConfig get_opt_block_config(
         input_layout,
         input_memory_config.buffer_type() == BufferType::DRAM,
         mm_conv,
-        input_memory_config);
+        input_memory_config,
+        device_props.node_local_mem_alignment());
 
     ParallelConfig parallel_config;
     if (input_memory_config.shard_spec().has_value() && !conv_config.reshard_if_not_optimal) {
@@ -1230,7 +1235,8 @@ static Conv2dBlockConfig get_opt_block_config(
         in_channels_padded,
         kernel_size[1],
         dilation[1],
-        input_dtype);
+        input_dtype,
+        device_props.arch());
 
     return determine_per_core_conv_block_config(
         parallel_config,
@@ -1274,6 +1280,7 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
     DataType input_dtype,
     const std::optional<const DataType>& output_dtype,
     const std::optional<const Conv2dSliceConfig>& dram_slice_config_ = std::nullopt) {
+    validate_conv_params(in_channels, out_channels, batch_size, kernel_size, stride, groups);
     DataType conv_output_dtype = output_dtype.value_or(input_dtype);
 
     std::array<uint32_t, 4> padding_n4 = sliding_window::get_pair_n4_padding(padding);
@@ -1312,7 +1319,7 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
     bool is_dram_conv = (conv_execution_path == Conv2dExecutionPath::DRAM) && !is_conv1d;
 
     if (is_dram_conv && !mm_conv /*DRAM with Matmul doesn't need slicing*/) {
-        Tensor dummy_weight_tensor = tt::tt_metal::create_device_tensor(
+        Tensor dummy_weight_tensor = ttnn::create_device_tensor(
             tt::tt_metal::TensorSpec(
                 ttnn::Shape({out_channels, in_channels / groups, kernel_size[0], kernel_size[1]}),
                 tt::tt_metal::TensorLayout(
@@ -1325,7 +1332,7 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
             device);
         std::optional<Tensor> dummy_bias_tensor = std::nullopt;
         if (has_bias) {
-            dummy_bias_tensor = tt::tt_metal::create_device_tensor(
+            dummy_bias_tensor = ttnn::create_device_tensor(
                 tt::tt_metal::TensorSpec(
                     ttnn::Shape({1, 1, 1, out_channels}),
                     tt::tt_metal::TensorLayout(
@@ -1437,8 +1444,14 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
         conv_config.shard_layout = input_memory_config.memory_layout();
     }
 
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
     uint32_t input_channels_alignment = get_input_channels_alignment(
-        conv_config.shard_layout.value(), input_layout, is_dram_conv, mm_conv, input_memory_config);
+        conv_config.shard_layout.value(),
+        input_layout,
+        is_dram_conv,
+        mm_conv,
+        input_memory_config,
+        device_props.node_local_mem_alignment());
 
     ParallelConfig parallel_config;
     if (input_memory_config.shard_spec().has_value() && !conv_config.reshard_if_not_optimal) {
@@ -1475,6 +1488,7 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
             device->compute_with_storage_grid_size(),
             input_layout,
             is_dram_conv ? BufferType::DRAM : BufferType::L1,
+            device_props.node_local_mem_alignment(),
             parallel_config,
             conv_config.act_block_h_override);
 
@@ -1502,7 +1516,12 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
             has_bias);
 
         input_channels_alignment = get_input_channels_alignment(
-            conv_config.shard_layout.value(), input_layout, false, mm_conv, input_tensor_sharded_memory_config);
+            conv_config.shard_layout.value(),
+            input_layout,
+            false,
+            mm_conv,
+            input_tensor_sharded_memory_config,
+            device_props.node_local_mem_alignment());
     }
 
     auto output_compute_grid_size =
@@ -1520,7 +1539,8 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
         in_channels_padded,
         kernel_size[1],
         dilation[1],
-        input_dtype);
+        input_dtype,
+        device_props.arch());
 
     const bool auto_shard = !input_memory_config.is_sharded() && !conv_config.shard_layout.has_value();
     return Conv2dWeightsBiasPrepConfig(
@@ -1622,8 +1642,8 @@ static ttnn::Tensor prepare_conv_weights_internal(
         out_channel_padding = out_channels_padded - out_channels;
         ttnn::Shape weights_channels_padded_shape({out_channels_padded, in_channels_padded, window_h, window_w});
 
-        weight_tensor_ = ttnn::pad(
-            weight_tensor_, weights_channels_padded_shape.to_array_4D(), tt::tt_metal::Array4D({0, 0, 0, 0}), 0);
+        weight_tensor_ =
+            ttnn::pad(weight_tensor_, weights_channels_padded_shape.to_array_4D(), ttnn::Array4D({0, 0, 0, 0}), 0);
 
         if (input_parallel_config.shard_scheme == TensorMemoryLayout::HEIGHT_SHARDED) {
             // 1D depthwise can either feed each kernel tap separately or one coalesced kernel-width
@@ -1681,7 +1701,7 @@ std::optional<ttnn::Tensor> prepare_conv_bias_internal(
     }
 
     ttnn::Tensor bias_tensor_ = bias_tensor.value();
-    bool is_bias_tensor_is_on_device = tt::tt_metal::is_device_tensor(bias_tensor_);
+    bool is_bias_tensor_is_on_device = ttnn::is_device_tensor(bias_tensor_);
     if (!is_bias_tensor_is_on_device) {
         TT_FATAL(bias_tensor_.logical_shape()[3] == out_channels, "Bias must have the same length as output channels");
         uint32_t out_channels_padded = tt::round_up(out_channels, constants::TILE_WIDTH);
@@ -1692,8 +1712,8 @@ std::optional<ttnn::Tensor> prepare_conv_bias_internal(
         validate_host_conv_bias(bias_tensor_);
         ttnn::Shape bias_channels_padded_shape(
             {1, 1, 32, round_up(out_channels_padded, params.weight_block_w_ntiles * 32)});
-        bias_tensor_ =
-            ttnn::pad(bias_tensor_, bias_channels_padded_shape.to_array_4D(), tt::tt_metal::Array4D{0, 0, 0, 0}, 0);
+        // Physical padding only: the bias must keep logical height 1 so matmul broadcasts it across rows.
+        bias_tensor_ = bias_tensor_.pad(bias_channels_padded_shape, ttnn::Shape{0, 0, 0, 0}, 0);
         bias_tensor_ = ttnn::to_layout(bias_tensor_, Layout::TILE);
         if (bias_tensor_.dtype() != weight_dtype) {
             bias_tensor_ = ttnn::to_dtype(bias_tensor_, weight_dtype);

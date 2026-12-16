@@ -12,6 +12,7 @@
 #include "api/debug/assert.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/binary_max_min.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
@@ -51,8 +52,8 @@ void max_block_inplace(uint32_t in0, uint32_t in1) {
     CircularBuffer cb_in0(in0);
     CircularBuffer cb_in1(in1);
     // inputs come in full, outputs go out full
-    copy_tile_to_dst_init_short(in0);
-    copy_tile_to_dst_init_short(in1);
+    copy_init(in0);
+    copy_init(in1);
     binary_max_tile_init();
     constexpr uint32_t dst_reg_0 = 0;
     constexpr uint32_t dst_reg_1 = 1;
@@ -73,6 +74,62 @@ void max_block_inplace(uint32_t in0, uint32_t in1) {
     cb_in0.push_back(num_tiles);
 }
 
+#ifdef TRISC_MATH
+inline void sdpa_max_sfpi(const std::uint32_t in0, const std::uint32_t in1, const std::uint32_t out) {
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+#pragma GCC unroll 8
+    for (int d = 0; d < 8; d++) {
+        sfpi::vFloat a = sfpi::dst_reg[in0 * dst_tile_size_sfpi];
+        const sfpi::vFloat b = sfpi::dst_reg[in1 * dst_tile_size_sfpi];
+        v_if(b > a) { a = b; }
+        v_endif;
+        sfpi::dst_reg[out * dst_tile_size_sfpi] = a;
+        sfpi::dst_reg++;
+    }
+}
+#endif
+
+// max_block without SFPLOADMACRO, whose state races the pack thread's exp when a merge follows the K loop.
+void max_block_sfpi(uint32_t in0, uint32_t in1, uint32_t out_cb, uint32_t num_tiles) {
+    CircularBuffer cb_in0(in0);
+    CircularBuffer cb_in1(in1);
+    CircularBuffer cb_out(out_cb);
+    copy_init(in0);
+    add_binary_tile_init();
+    cb_in0.wait_front(num_tiles);
+    cb_in1.wait_front(num_tiles);
+    cb_out.reserve_back(num_tiles);
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        tile_regs_acquire();
+        copy_tile(in0, i, 0);
+        copy_tile(in1, i, 1);
+        MATH((_llk_math_eltwise_binary_sfpu_params_(sdpa_max_sfpi, 0, 1, 0, VectorMode::RC)));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, out_cb, i);
+        tile_regs_release();
+    }
+    cb_out.push_back(num_tiles);
+}
+
+// Pushes num_tiles zero tiles to out_cb, made as x - x from the front tile of like_cb (which stays).
+void zero_block(uint32_t like_cb, uint32_t out_cb, uint32_t num_tiles) {
+    CircularBuffer cb_like(like_cb);
+    CircularBuffer cb_out(out_cb);
+    sub_init(like_cb, like_cb);
+    cb_like.wait_front(1);
+    cb_out.reserve_back(num_tiles);
+    tile_regs_acquire();
+    sub_tiles(like_cb, like_cb, 0, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        pack_tile(0, out_cb);
+    }
+    tile_regs_release();
+    cb_out.push_back(num_tiles);
+}
+
 /**
  * out_cb = eltwise_max(in0, in1)
  */
@@ -82,7 +139,7 @@ void max_block(uint32_t in0, uint32_t in1, uint32_t out_cb, uint32_t num_tiles) 
     CircularBuffer cb_in1(in1);
     CircularBuffer cb_out(out_cb);
     // inputs come in full, outputs go out full
-    copy_tile_to_dst_init_short(in0);
+    copy_init(in0);
     binary_max_tile_init();
 
     constexpr uint32_t dst_reg_0 = 0;
@@ -127,8 +184,6 @@ void reduce_c(uint32_t out_cb, uint32_t prev_cb, bool do_eltwise_max = false) {
     // Postcondition: out_cb has rows produced
     // If do_eltwise_max == true, prev_cb has rows produced.
 
-    constexpr uint32_t num_tiles = rows * cols;
-
 #if defined REDUCE_GRANULARITY
     constexpr uint32_t dst_tiles = (rows < REDUCE_GRANULARITY) ? rows : REDUCE_GRANULARITY;
     constexpr uint32_t granularity = (rows >= REDUCE_GRANULARITY) ? (rows / REDUCE_GRANULARITY) : 1;
@@ -155,17 +210,19 @@ void reduce_c(uint32_t out_cb, uint32_t prev_cb, bool do_eltwise_max = false) {
              * Note that this special invocation of copy_tile is necessary to produce
              * tiles in DST with transposed faces, as `reduce_block_max_row` expects.
              */
+            reconfig_data_format_srca(prev_cb);
             sdpa_reduce_copy_tile_to_dst_init_short(prev_cb);
             for (uint32_t i = 0; i < dst_tiles; i++) {
                 const uint32_t cur_max_dst_idx = i;
                 copy_tile(prev_cb, (row_start_idx + i), cur_max_dst_idx);
             }
+            reconfig_data_format_srca(in0_cb);
         }
 
         /**
          * For `dst_tiles` number of rows, compute the max into the even indices of the DST register.
          */
-        reduce_block_max_row_init<cols>(out_cb);
+        reduce_block_max_row_init<cols>(in0_cb, scale_cb, out_cb);
         for (uint32_t i = 0; i < dst_tiles; i++) {
             const uint32_t reduce_dst_idx = i;
             reduce_block_max_row<cols>(in0_cb, scale_cb, (row_start_idx + i) * cols, reduce_dst_idx);
@@ -174,6 +231,7 @@ void reduce_c(uint32_t out_cb, uint32_t prev_cb, bool do_eltwise_max = false) {
 
         tile_regs_commit();
         tile_regs_wait();
+        pack_reconfig_data_format(out_cb);
         for (uint32_t i = 0; i < dst_tiles; i++) {
             const uint32_t cur_max_dst_idx = i;
             pack_tile<true>(cur_max_dst_idx, out_cb, (row_start_idx + i));
@@ -215,11 +273,14 @@ void reduce_c(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool do_eltwise_
     cb_in0.wait_front(num_tiles);
     cb_out.reserve_back(rows);
 
+    pack_reconfig_data_format(out_cb);
+
     binary_max_tile_init();
     constexpr uint32_t reduce_dst_idx = 0;
     constexpr uint32_t prev_max_dst_idx = 1;
 
     for (uint32_t i = 0; i < rows; i++) {
+        reconfig_data_format_srca(in0_cb);
         tile_regs_acquire();
         reduce_init<pool_type, reduce_dim>(in0_cb, scale_cb, out_cb);
         for (uint32_t j = 0; j < cols; j++) {
@@ -227,7 +288,8 @@ void reduce_c(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool do_eltwise_
         }
         reduce_uninit();
         if (do_eltwise_max) {
-            copy_tile_to_dst_init_short(prev_cb);
+            reconfig_data_format_srca(prev_cb);
+            copy_init(prev_cb);
             copy_tile(prev_cb, i, prev_max_dst_idx);
             binary_max_tile(reduce_dst_idx, prev_max_dst_idx, reduce_dst_idx, vector_mode);
         }
@@ -241,10 +303,62 @@ void reduce_c(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool do_eltwise_
     cb_out.push_back(rows);
 }
 
+/**
+ * out_cb = max(in0_cb, dim=-1), and eltwise_max(prev_cb, ...) if do_eltwise_max.
+ *
+ * The FPU max reduce keeps only 8 significant bits, so for an fp32 in0_cb its row max can miss the
+ * row's peak by far more than exp's range once scaled. This folds and reduces on the SFPU instead, so
+ * the max equals the peak as the FPU later reads it from in0_cb and (in0 - max) peaks at exactly 0.
+ * out_cb gets the max in column 0 of each tile, as reduce_c does.
+ */
+template <uint32_t in0_cb, uint32_t rows>
+void reduce_max_row_fp32(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool do_eltwise_max = false) {
+    CircularBuffer cb_in0(in0_cb);
+    CircularBuffer cb_out(out_cb);
+    // Precondition: in0_cb has rows*cols produced, in row-major order
+    // Precondition: out_cb has rows free
+    // Precondition: if do_eltwise_max, prev_cb has rows produced
+    // Postcondition: in0_cb has rows*cols produced
+    // Postcondition: out_cb has rows produced
+    cb_in0.wait_front(rows * cols);
+    cb_out.reserve_back(rows);
+    pack_reconfig_data_format(out_cb);
+
+    constexpr uint32_t max_dst_idx = 0;
+    constexpr uint32_t in_dst_idx = 1;
+    for (uint32_t i = 0; i < rows; i++) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(in0_cb);
+        copy_init(in0_cb);
+        binary_max_tile_init();
+        copy_tile(in0_cb, i * cols, max_dst_idx);
+        for (uint32_t j = 1; j < cols; j++) {
+            copy_tile(in0_cb, i * cols + j, in_dst_idx);
+            binary_max_tile(max_dst_idx, in_dst_idx, max_dst_idx);
+        }
+        sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
+        sfpu_reduce<PoolType::MAX, DataFormat::Float32, ReduceDim::REDUCE_ROW>(max_dst_idx);
+        if (do_eltwise_max) {
+            reconfig_data_format_srca(prev_cb);
+            copy_init(prev_cb);
+            copy_tile(prev_cb, i, in_dst_idx);
+            binary_max_tile_init();
+            binary_max_tile(max_dst_idx, in_dst_idx, max_dst_idx, VectorMode::C);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(max_dst_idx, out_cb);
+        tile_regs_release();
+    }
+
+    cb_out.push_back(rows);
+}
+
 #ifdef TRISC_MATH
-template <bool legacy_compat = true>
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 void recip_tile_first_column(uint32_t idst) {
-    SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_recip_first_column, (legacy_compat), idst, VectorMode::C);
+    SFPU_UNARY_CALL(
+        DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_recip_first_column, (is_fp32_dest_acc_en), idst, VectorMode::C);
 }
 #endif
 
@@ -255,9 +369,10 @@ void recip_block_inplace(uint32_t in_cb, uint32_t num_tiles) {
     CircularBuffer cb_in(in_cb);
     // Precondition: in_cb has num_tiles produced
     // Postcondition: in_cb has num_tiles produced
-    copy_tile_to_dst_init_short(in_cb);
-    recip_tile_init();
     reconfig_data_format_srca(in_cb);
+    copy_init(in_cb);
+    // The first-column helper uses SFPI, not full-tile LOADMACRO/replay state.
+    MATH(SFPU_UNARY_INIT_FN(reciprocal, sfpu::sfpu_reciprocal_init, (APPROX)));
     pack_reconfig_data_format(in_cb);
 
     cb_in.wait_front(num_tiles);
@@ -293,12 +408,18 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
     // Precondition: in1_cb has rows produced
     // Postcondition: in0_cb has rows*cols produced
     // Postcondition: in1_cb has rows produced
-    sub_bcast_cols_init_short(in0_cb, in1_cb);
+    // llk_unpack_AB_init (inside sub_bcast_cols_init) validates the live
+    // unpacker configuration.  Reconfigure first: qk_im can be FP32 while the
+    // row maximum is BF16, notably after applying a windowed BF16 mask.
+    reconfig_data_format(in0_cb, in1_cb);
+    sub_bcast_cols_init(in0_cb, in1_cb);
 
-    // The exponential function uses InputClamping::None for better performance. This version
-    // produces incorrect outputs for inputs <~ -88, but those outputs are guaranteed to be negative.
-    // Enable packer ReLU to zero any negative values produced by the exponential approximation.
-    exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
+    // Approximate exp skips negative-input clamping for speed. Inputs below about -88 can
+    // produce negative outputs, which packer ReLU clears. Keep this path for partial faces.
+    // The accurate branch below handles full RC tiles.
+    if constexpr (EXP_APPROX_MODE || vector_mode != VectorMode::RC) {
+        exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
+    }
     PACK((llk_pack_relu_config(ReluConfig::zero())));
 
     cb_in0.wait_front(rows * cols);
@@ -320,9 +441,22 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
             tile_regs_acquire();
             for (uint32_t j = 0; j < dst_tiles; ++j) {
                 sub_tiles_bcast_cols(in0_cb, in1_cb, j, i, j);
+                // A 32x32 tile has four 16x16 faces, each requiring eight SFPU iterations.
+                // None visits the full tile in 32 iterations; R/C traverse faces with eight each.
                 constexpr int iterations = (vector_mode == VectorMode::RC) ? 32 /*ITER*/ : 8 /*ITER*/;
                 constexpr VectorMode vector_mode_exp = (vector_mode == VectorMode::RC) ? VectorMode::None : vector_mode;
-                exp_tile<true /* approx */, false /* scale_en */, InputClamping::None, iterations>(j, vector_mode_exp);
+                if constexpr (EXP_APPROX_MODE || vector_mode != VectorMode::RC) {
+                    exp_tile<true /* approx */, false /* scale_en */, InputClamping::None, iterations>(
+                        j, vector_mode_exp);
+                } else {
+                    // Apply the full FP32 attention scale once before accurate exponentiation.
+                    // The init scale 0x3F800000 is the IEEE-754 encoding of 1.0f.
+                    // Negative clamping protects masked/large-negative scores in accurate BF16 exp.
+                    binop_with_scalar_tile_init();
+                    mul_unary_tile(j, scale_fp32);
+                    exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative>();
+                    exp_tile<false, false, InputClamping::ClampToNegative, iterations>(j, vector_mode_exp);
+                }
             }
             tile_regs_commit();
 
@@ -334,6 +468,7 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
             tile_regs_wait();
 
             if constexpr (write_result_inplace) {
+                pack_reconfig_data_format(in0_cb);
                 for (uint32_t j = 0; j < dst_tiles; ++j) {
                     pack_tile(j, in0_cb);
                 }
@@ -342,6 +477,7 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
             }
 
             if constexpr (do_reduce) {
+                pack_reconfig_data_format(reduce_cb);
                 // While we have results in DST, take advantage of L1 accumulation
                 // to reduce row x cols tiles to rows x 1 tiles.
                 if (u > 0) {
@@ -393,7 +529,9 @@ void mul_block_bcast_cols(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb) {
 
     constexpr uint32_t num_tiles = rows * cols;
 
-    mul_bcast_cols_init_short(in0_cb, in1_cb);
+    reconfig_data_format(in0_cb, in1_cb);
+    pack_reconfig_data_format(out_cb);
+    mul_bcast_cols_init(in0_cb, in1_cb);
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(rows);
 
@@ -476,7 +614,9 @@ void mul_block_bcast_cols_inplace(uint32_t in0_cb, uint32_t in1_cb) {
     constexpr uint32_t granularity = cols;
 #endif
 
-    mul_bcast_cols_init_short(in0_cb, in1_cb);
+    reconfig_data_format(in0_cb, in1_cb);
+    mul_bcast_cols_init(in0_cb, in1_cb);
+    pack_reconfig_data_format(in0_cb);
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(rows);
     for (uint32_t i = 0; i < rows; ++i) {
@@ -497,6 +637,7 @@ void mul_block_bcast_cols_inplace(uint32_t in0_cb, uint32_t in1_cb) {
         }
     }
     cb_in1.pop_front(rows);
+    reconfig_data_format_srcb(in0_cb);
 }
 
 template <uint32_t in1_scalar_cb, uint32_t num_tiles>
@@ -517,7 +658,7 @@ void mul_block_bcast_scalar_inplace(uint32_t in0_cb) {
 #endif
 
     reconfig_data_format(in0_cb, in1_scalar_cb);
-    mul_tiles_bcast_scalar_init_short(in0_cb, in1_scalar_cb);
+    mul_bcast_scalar_init(in0_cb, in1_scalar_cb);
     cb_in0.wait_front(num_tiles);
     cb_in1_scalar.wait_front(1);
     uint32_t in0_index = 0;
@@ -550,7 +691,9 @@ void add_block_inplace(uint32_t in0_cb, uint32_t in1_cb, uint32_t num_tiles) {
     // Postcondition: in0_cb has num_tiles produced
     // Postcondition: in1_cb has num_tiles consumed
 
-    add_tiles_init(in0_cb, in1_cb);
+    reconfig_data_format(in0_cb, in1_cb);
+    pack_reconfig_data_format(in0_cb);
+    add_init(in0_cb, in1_cb);
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(num_tiles);
     for (uint32_t i = 0; i < num_tiles; i++) {
@@ -581,7 +724,9 @@ void mul_tiles_bcast_cols_inplace(uint32_t in0_cb, uint32_t in1_cb, uint32_t num
     // Postcondition: in0_cb has num_tiles produced
     // Postcondition: in1_cb has num_tiles produced
 
-    mul_bcast_cols_init_short(in0_cb, in1_cb);
+    reconfig_data_format(in0_cb, in1_cb);
+    mul_bcast_cols_init(in0_cb, in1_cb);
+    pack_reconfig_data_format(in0_cb);
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(num_tiles);
     for (uint32_t i = 0; i < num_tiles; i++) {
@@ -607,7 +752,7 @@ void mul_block_inplace(uint32_t in0_cb, uint32_t in1_cb, uint32_t num_tiles) {
     // Postcondition: in0_cb has num_tiles produced
     // Postcondition: in1_cb has num_tiles produced
 
-    mul_tiles_init(in0_cb, in1_cb);
+    mul_init(in0_cb, in1_cb);
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(num_tiles);
     for (uint32_t i = 0; i < num_tiles; i++) {
@@ -626,13 +771,13 @@ void mul_block_inplace(uint32_t in0_cb, uint32_t in1_cb, uint32_t num_tiles) {
 
 #if defined(TRISC_MATH) || defined(TRISC_PACK)
 
-template <bool SDPA_EXP_APPROX_MODE, uint16_t scale_bf16>
+template <bool SDPA_EXP_APPROX_MODE, uint16_t scale_bf16, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 void exp_tile_first_column(uint32_t idst) {
     SFPU_UNARY_CALL(
         DST_SYNC_MODE,
-        DST_ACCUM_MODE,
+        is_fp32_dest_acc_en,
         calculate_exponential_first_column,
-        (SDPA_EXP_APPROX_MODE, scale_bf16),
+        (SDPA_EXP_APPROX_MODE, scale_bf16, is_fp32_dest_acc_en),
         idst,
         VectorMode::C);
 }
@@ -650,7 +795,7 @@ void sub_exp_block(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t n
     // Postcondition: out_cb has num_tiles produced
     // Postcondition: in0_cb and in1_cb has num_tiles produced
 
-    sub_tiles_init(in0_cb, in1_cb);
+    sub_init(in0_cb, in1_cb);
     exp_tile_init<EXP_APPROX_MODE>();
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(num_tiles);
@@ -673,10 +818,17 @@ void sub_exp_block(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t n
 }
 
 #ifdef TRISC_MATH
-template <VectorMode vector_mode = VectorMode::C>
+template <VectorMode vector_mode = VectorMode::C, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 void fused_max_sub_exp_add_tile(uint32_t idst, int scale_bf16) {
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_fused_max_sub_exp_add_tile, idst, vector_mode, scale_bf16);
+    constexpr bool reuse_cur_max_tile = is_fp32_dest_acc_en && DST_SYNC_MODE == DstSync::SyncHalf;
+    SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        calculate_fused_max_sub_exp_add_tile,
+        (is_fp32_dest_acc_en, reuse_cur_max_tile),
+        idst,
+        vector_mode,
+        scale_bf16);
 }
 #endif
 
@@ -711,21 +863,27 @@ void correction_block(
 
     constexpr uint32_t dst_reg_0 = 0;  // dst_reg_0 is used for prev_max
     constexpr uint32_t dst_reg_1 = 1;  // dst_reg_1 is used for worker_max
-    constexpr uint32_t dst_reg_2 = 2;  // dst_reg_2 is used for cur_max
+    constexpr uint32_t dst_reg_2 = 2;  // cur_max output; also worker_sum input in FP32 half-sync
     constexpr uint32_t dst_reg_3 = 3;  // dst_reg_3 is used for prev_sum, returns cur_sum
-    constexpr uint32_t dst_reg_4 = 4;  // dst_reg_4 is used for worker_sum
+    constexpr uint32_t dst_reg_4 = 4;  // worker_sum in the five-tile layout
+    // #56171: FP32 half-sync only has slots 0..3. Reuse the cur_max output
+    // slot for worker_sum, which the SFPU loads before writing cur_max.
+    constexpr uint32_t worker_sum_dst = (DST_ACCUM_MODE && DST_SYNC_MODE == DstSync::SyncHalf) ? dst_reg_2 : dst_reg_4;
+    static_assert(
+        worker_sum_dst < compute_kernel_lib::DEST_AUTO_LIMIT,
+        "correction_block DST layout exceeds DEST capacity for this sync/accum mode");
 
     // convert scale from fp32 to bf16
     constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
 
     for (uint32_t i = 0; i < num_head_tiles; i++) {
         tile_regs_acquire();
-        copy_tile_to_dst_init_short(cb_worker_max);
+        copy_init(cb_worker_max);
         exp_tile_init<EXP_APPROX_MODE>();
         copy_tile(cb_prev_max, i, dst_reg_0);
         copy_tile(cb_worker_max, i, dst_reg_1);
         copy_tile(cb_prev_sum, i, dst_reg_3);
-        copy_tile(cb_worker_sum, i, dst_reg_4);
+        copy_tile(cb_worker_sum, i, worker_sum_dst);
         MATH((fused_max_sub_exp_add_tile<vector_mode>(0, scale_bf16)));
         tile_regs_commit();
         tile_regs_wait();
@@ -755,7 +913,7 @@ void move_block(uint32_t in_cb, uint32_t out_cb, uint32_t num_tiles) {
     // Postcondition: in_cb has num_tiles consumed
     // Postcondition: out_cb has num_tiles produced
 
-    copy_tile_to_dst_init_short(in_cb);
+    copy_init(in_cb);
 
     cb_in.wait_front(num_tiles);
     cb_out.reserve_back(num_tiles);
@@ -782,7 +940,7 @@ void copy_block(uint32_t in_cb, uint32_t out_cb, uint32_t num_tiles) {
     // Precondition: out_cb has num_tiles free
     // Postcondition: in_cb has num_tiles consumed
     // Postcondition: out_cb has num_tiles produced
-    copy_tile_to_dst_init_short(in_cb);
+    copy_init(in_cb);
     cb_in.wait_front(num_tiles);
     cb_out.reserve_back(num_tiles);
 #pragma GCC unroll 0
@@ -799,9 +957,11 @@ void copy_block(uint32_t in_cb, uint32_t out_cb, uint32_t num_tiles) {
 }
 
 void log_block(uint32_t in_cb, uint32_t out_cb, uint32_t num_tiles) {
+    reconfig_data_format_srca(in_cb);
+    pack_reconfig_data_format(out_cb);
     CircularBuffer cb_in(in_cb);
     CircularBuffer cb_out(out_cb);
-    copy_tile_to_dst_init_short(in_cb);
+    copy_init(in_cb);
     log_tile_init();
     cb_in.wait_front(num_tiles);
     cb_out.reserve_back(num_tiles);
@@ -832,9 +992,9 @@ void sigmoid_sub(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t num
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(num_tiles);
     cb_out.reserve_back(num_tiles);
-    sub_tiles_init(in0_cb, in1_cb);
+    sub_init(in0_cb, in1_cb);
     exp_tile_init<false>();
-    // recip_tile_first_column<false>() calls the scalar sfpu_reciprocal_iter path, so initialize exactly
+    // recip_tile_first_column() calls the scalar sfpu_reciprocal_iter path, so initialize exactly
     // that SFPU state here. Blackhole needs vConstFloatPrgm0 = 2.0 for Newton-Raphson; Wormhole
     // needs vConstFloatPrgm0/1/2 loaded with reciprocal polynomial coefficients.
     // This init programs persistent SFPU constants, not per-tile data. It intentionally comes after
@@ -842,11 +1002,18 @@ void sigmoid_sub(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t num
     // whose polynomial implementation loads the constants it consumes into LREGs in the tile body; it
     // does not depend on vConstFloatPrgm* state from exp_tile_init. Conversely, that exp body also
     // does not clobber the reciprocal constants, so one reciprocal init before the tile loop is enough.
+    // That holds for exp_tile_first_column only. The regular exp_tile (the commented-out call in the
+    // loop) takes its constants from the programmable registers exp_tile_init sets (vConstFloatPrgm0..1
+    // on a bf16 DEST, 0..2 on a Blackhole fp32 DEST; see the note on exp_tile), and exp_tile_init
+    // overwrites the reciprocal constant set here. Restoring that call needs exp_tile_init and
+    // sfpu_reciprocal_init re-run inside the loop, each directly before its tile call.
     MATH((ckernel::sfpu::sfpu_reciprocal_init<false>()));
 
     for (uint32_t i = 0; i < num_tiles; i++) {
         tile_regs_acquire();
         sub_tiles(in0_cb, in1_cb, i, i, 0);
+        // Restoring this exp_tile call needs exp_tile_init and sfpu_reciprocal_init re-run per iteration;
+        // see the sfpu_reciprocal_init comment above the loop.
         // exp_tile<false, true /*SCALE_EN*/>(0, (int)VectorMode::C, (uint16_t)0xBF80 /*bf16(-1.0) scale*/);
         MATH((exp_tile_first_column<false /*APPROX_MODE*/, (uint16_t)0xBF80 /*bf16(-1.0) scale*/>(0)));
         // add_unary_tile(0 /*dst_index*/, 0x3F800000); // Call the macro directly to get access to VectorMode argument
@@ -854,12 +1021,11 @@ void sigmoid_sub(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t num
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_binop_with_scalar,
-            (APPROX, ADD_UNARY, 8 /* ITERATIONS */),
+            (APPROX, ADD_UNARY, 8 /* ITERATIONS */, DST_ACCUM_MODE),
             0 /*dst_index*/,
             VectorMode::C,
             0x3F800000 /*scalar*/));
-        // recip_tile<false>(0, (int)VectorMode::C);
-        MATH((recip_tile_first_column<false>(0 /*dst_index*/)));
+        MATH((recip_tile_first_column(0 /*dst_index*/)));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, out_cb);
@@ -869,11 +1035,13 @@ void sigmoid_sub(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t num
 }
 
 #ifdef TRISC_MATH
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 void softplus_tile_first_column(uint32_t idst, uint beta, uint beta_reciprocal, uint threshold) {
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+    SFPU_UNARY_CALL(
         DST_SYNC_MODE,
-        DST_ACCUM_MODE,
+        is_fp32_dest_acc_en,
         calculate_softplus_first_column,
+        (is_fp32_dest_acc_en),
         idst,
         VectorMode::C,
         beta,
@@ -891,7 +1059,7 @@ void logsigmoid_sub(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t 
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(num_tiles);
     cb_out.reserve_back(num_tiles);
-    sub_tiles_init(in0_cb, in1_cb);
+    sub_init(in0_cb, in1_cb);
     softplus_tile_init();
     constexpr uint32_t const_1_fp32 = 0x3F800000;
     constexpr uint32_t const_20_fp32 = 0x41A00000;
@@ -930,7 +1098,7 @@ __attribute__((optimize("Os"))) void sub_block(uint32_t in0_cb, uint32_t in1_cb,
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(num_tiles);
     cb_out.reserve_back(num_tiles);
-    sub_tiles_init(in0_cb, in1_cb);
+    sub_init(in0_cb, in1_cb);
 
     for (uint32_t i = 0; i < num_tiles; i++) {
         tile_regs_acquire();
@@ -953,7 +1121,6 @@ ALWI void matmul_blocks(
     const uint32_t& M,
     const uint32_t& N,
     const uint32_t& K,
-    const uint32_t& num_blocks,
     const uint32_t& in0_num_subblocks,
     const uint32_t& in1_num_subblocks,
     const uint32_t& in0_block_w,
@@ -1010,7 +1177,7 @@ ALWI void matmul_blocks(
                 cb_mask.wait_front(out_subblock_num_tiles);
                 cb_zero.wait_front(1);
                 reconfig_data_format(zero_cb, mask_cb);
-                add_tiles_init(zero_cb, mask_cb, true);
+                add_init(zero_cb, mask_cb, true);
                 for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
                     add_tiles(zero_cb, mask_cb, 0, i, i);
                 }
@@ -1064,13 +1231,13 @@ void matmul_reduce(uint32_t in1_cb, const uint32_t& out_cb) {
      * Use matmul on Mx1 input to reduce rows within tile to produce Mx1 output.
      */
 
+    // matmul_block_init validates the live reverse-order unpacker setup
+    // (in1_cb -> SrcA, out_cb -> SrcB), so establish it before init.
+    reconfig_data_format(in1_cb, out_cb);
     matmul_block_init(
         out_cb, in1_cb, 0 /*transpose*/, subblock_w /*ct_dim*/, subblock_h /*rt_dim*/, in0_block_w /*kt_dim*/);
 
-    constexpr uint32_t output_num_tiles = M * N;
-    constexpr uint32_t out_subblock_num_tiles = subblock_h * subblock_w;
-
-    reconfig_data_format(in1_cb, out_cb);
+    pack_reconfig_data_format(out_cb);
     cb_in1.wait_front(N);
     cb_out.wait_front(M);
 
@@ -1097,7 +1264,7 @@ void matmul_reduce(uint32_t in1_cb, const uint32_t& out_cb) {
 
 /**
  * Batch-stamp a single tile onto a range of positions in out_cb using L1 accumulate.
- * Caller must have already called copy_tile_to_dst_init_short and llk_pack_reconfig_l1_acc(1).
+ * Caller must have already called copy_init and llk_pack_reconfig_l1_acc(1).
  *
  * @tparam dst_batch  Max tiles per DST cycle (DST register capacity, typically 8 for fp16b half-sync).
  */
@@ -1130,7 +1297,9 @@ void apply_padded_mask_lightweight_runtime(
     uint32_t row_base = 0) {  // first out_cb tile-row of this query band; nonzero when heads span >1 DEST band
     uint32_t start = num_cols - num_padded;
 
-    copy_tile_to_dst_init_short(neginf_cb);
+    reconfig_data_format_srca(neginf_cb);
+    pack_reconfig_data_format(out_cb);
+    copy_init(neginf_cb);
     PACK((llk_pack_reconfig_l1_acc(1)));
 
     for (uint32_t row = 0; row < num_rows; row++) {
@@ -1160,7 +1329,9 @@ void apply_partial_mask_lightweight(
     uint32_t num_cols,
     uint32_t num_rows,
     uint32_t row_base = 0) {  // first out_cb tile-row of this query band; nonzero when heads span >1 DEST band
-    copy_tile_to_dst_init_short(mask_cb);
+    reconfig_data_format_srca(mask_cb);
+    pack_reconfig_data_format(out_cb);
+    copy_init(mask_cb);
     PACK((llk_pack_reconfig_l1_acc(1)));
 
     for (uint32_t row = 0; row < num_rows; row++) {
@@ -1196,7 +1367,9 @@ void apply_causal_mask_lightweight(
     uint32_t num_cols,
     uint32_t straddle_col = 0,
     uint32_t straddle_jump = 0) {
-    copy_tile_to_dst_init_short(mask_cb);
+    reconfig_data_format_srca(mask_cb);
+    pack_reconfig_data_format(out_cb);
+    copy_init(mask_cb);
     PACK((llk_pack_reconfig_l1_acc(1)));
 
     for (uint32_t row = 0; row < num_rows; row++) {
@@ -1423,13 +1596,11 @@ enum SDPAType {
  * @param qk_subblock_h - QK matmul subblock height
  * @param qk_in0_num_subblocks - QK input0 subblocks
  * @param qk_in1_num_subblocks - QK input1 subblocks
- * @param qk_num_blocks - QK number of blocks
  * @param out_in0_block_w - Output matmul block width
  * @param out_subblock_w - Output matmul subblock width
  * @param out_subblock_h - Output matmul subblock height
  * @param out_in0_num_subblocks - Output input0 subblocks
  * @param out_in1_num_subblocks - Output input1 subblocks
- * @param out_num_blocks - Output number of blocks
  * @param iter_q_start - Query iteration start
  * @param iter_q_end - Query iteration end
  * @param q_num_chunks - Total query chunks
@@ -1492,7 +1663,10 @@ template <
     bool lightweight_mask_enabled = false,
     bool chunked_enabled = false,
     uint32_t chunked_q_local_padded_Nt = 0,
-    uint32_t chunked_chunk_size_t = 0>
+    uint32_t chunked_chunk_size_t = 0,
+    bool use_windowed_narrowing = false,
+    uint32_t cb_windowed_k_range = 0,
+    bool padded_q_slots_enabled = true>
 void sdpa_inner_loop(
     const uint32_t Skt,
     const uint32_t qk_in0_block_w,
@@ -1500,13 +1674,11 @@ void sdpa_inner_loop(
     const uint32_t qk_subblock_h,
     const uint32_t qk_in0_num_subblocks,
     const uint32_t qk_in1_num_subblocks,
-    const uint32_t qk_num_blocks,
     const uint32_t out_in0_block_w,
     const uint32_t out_subblock_w,
     const uint32_t out_subblock_h,
     const uint32_t out_in0_num_subblocks,
     const uint32_t out_in1_num_subblocks,
-    const uint32_t out_num_blocks,
     const uint32_t iter_q_start,
     const uint32_t iter_q_end,
     const uint32_t q_num_chunks,
@@ -1553,7 +1725,9 @@ void sdpa_inner_loop(
     const bool is_balanced = false,
     const bool use_zigzag_balancing = false,
     const bool is_last_ring_iter = true,
-    const ChunkedContext& chunked = {}) {
+    const ChunkedContext& chunked = {},
+    // RING only: padded multicast slots the reader runs after this core's Q chunks; their K/V are drained.
+    [[maybe_unused]] const uint32_t padded_q_slots = 0) {
     // Parameter-stable CB locals. Aliases (cb_sum_A/B, cb_max_A/B, cb_out_im_A/B) are
     // std::swap-mutated below, so they use inline CircularBuffer(alias).method() at the call
     // sites instead. cb_out is constructed conditionally near its consumer (cur.out target).
@@ -1567,6 +1741,15 @@ void sdpa_inner_loop(
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
     uint32_t KV_chunks_processed_in_iter = 0;
     const uint32_t q_per_core = iter_q_end - iter_q_start;
+    // RING: absolute K-tile index of a local K chunk's start. Chunked: non-monotonic local->abs map.
+    auto ring_kv_global_start_tile = [&](uint32_t k_chunk) -> uint32_t {
+        if constexpr (chunked_enabled) {
+            return kv_global_tile_for_local<true, 0, chunked_chunk_size_t, chunked_q_local_padded_Nt>(
+                ring_id, k_chunk * Sk_chunk_t);
+        } else {
+            return local_padded_Nt * ring_id + k_chunk * Sk_chunk_t;
+        }
+    };
 
     for (uint32_t q_iter = iter_q_start; q_iter < iter_q_end; ++q_iter) {
         uint32_t q_start_tile = 0;    // First tile of Q chunk (tile units, both STANDARD and RING)
@@ -1623,20 +1806,26 @@ void sdpa_inner_loop(
             k_chunk_end = iter_k_chunk_end;
         }
 
+        // Windowed K-range narrowing: this Q chunk's [k_lo, k_hi) comes from the reader's ctrl CB —
+        // read via the UNPACK mailbox so all three TRISCs agree — and overrides BOTH bounds. The
+        // reader streams exactly this many K/V chunks and the writer produces exactly this many mask
+        // chunks; any disagreement deadlocks the CBs.
+        uint32_t k_chunk_start = iter_k_chunk_start;
+        if constexpr (use_windowed_narrowing) {
+            CircularBuffer cb_k_range_obj(cb_windowed_k_range);
+            cb_k_range_obj.wait_front(1);
+            k_chunk_start = ckernel::read_tile_value(cb_windowed_k_range, 0, 0);
+            k_chunk_end = ckernel::read_tile_value(cb_windowed_k_range, 0, 1);
+            cb_k_range_obj.pop_front(1);
+        }
+
         uint32_t processed_k_chunks = 0;
 
-        for (uint32_t k_chunk = iter_k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {
+        for (uint32_t k_chunk = k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {
             uint32_t kv_global_start_tile = 0;  // RING only: abs K-tile index of this k_chunk's start
             if constexpr (sdpa_type == RING) {
                 const bool kv_chunk_is_joint = k_chunk >= num_local_k_chunks;
-                // Global index into the padded KV tensor. Chunked: non-monotonic local→abs map.
-                if constexpr (chunked_enabled) {
-                    kv_global_start_tile =
-                        kv_global_tile_for_local<true, 0, chunked_chunk_size_t, chunked_q_local_padded_Nt>(
-                            ring_id, k_chunk * Sk_chunk_t);
-                } else {
-                    kv_global_start_tile = local_padded_Nt * ring_id + k_chunk * Sk_chunk_t;
-                }
+                kv_global_start_tile = ring_kv_global_start_tile(k_chunk);
                 if (!kv_chunk_is_joint && (kv_global_start_tile >= logical_nt)) {
                     // This is a KV chunk on spatial input beyond the logical N, and not joint KV. Skip it.
                     continue;
@@ -1670,7 +1859,6 @@ void sdpa_inner_loop(
                 Sq_chunk_t,
                 Sk_chunk_t,
                 DHt,
-                qk_num_blocks,
                 qk_in0_num_subblocks,
                 qk_in1_num_subblocks,
                 qk_in0_block_w,
@@ -1798,10 +1986,20 @@ void sdpa_inner_loop(
              *  cur_max = eltwise_max(prev_max, max(qk, dim=-1))
              * else:
              *  cur_max = max(qk, dim=-1)
+             *
+             * Use the reduce_c overload with cols as a runtime arg which uses standard
+             * reduce_tile + binary_max_tile. The overload with cols as a template arg
+             * is bf16-only but cb_qk_im could be fp32.
              */
+#ifdef SDPA_EXACT_FP32_ROW_MAX
+            // cb_qk_im and the max CBs are fp32 with fp32 dest accumulation.
+            reduce_max_row_fp32<cb_qk_im, Sq_chunk_t>(
+                alias_cur_max, alias_prev_max, Sk_chunk_t, processed_k_chunks > 0);
+#else
             reconfig_data_format(cb_qk_im, cb_identity_scale_in);
-            reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, cb_qk_im, cb_identity_scale_in, Sq_chunk_t, Sk_chunk_t>(
-                alias_cur_max, alias_prev_max, processed_k_chunks > 0);
+            reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, cb_qk_im, cb_identity_scale_in, Sq_chunk_t>(
+                alias_cur_max, alias_prev_max, Sk_chunk_t, processed_k_chunks > 0);
+#endif
 
             /**
              * sub_exp fuses a few operations.
@@ -1829,7 +2027,6 @@ void sdpa_inner_loop(
                 Sq_chunk_t,
                 vDHt,
                 Sk_chunk_t,
-                out_num_blocks,
                 out_in0_num_subblocks,
                 out_in1_num_subblocks,
                 out_in0_block_w,
@@ -1903,6 +2100,9 @@ void sdpa_inner_loop(
                 alias_cur_max, alias_prev_max, true);
 
             // 2. Compute exp((prev_max - cur_max) * scale) to rescale previous statistics
+            //    The max CBs can be fp32 while exp_max_diff stays at the stats format.
+            reconfig_data_format(alias_prev_max, alias_cur_max);
+            pack_reconfig_data_format(cb_exp_max_diff);
             sub_exp_block<scale_fp32>(alias_prev_max, alias_cur_max, cb_exp_max_diff, Sq_chunk_t);
             CircularBuffer(alias_prev_max).pop_front(Sq_chunk_t);
 
@@ -2016,6 +2216,28 @@ void sdpa_inner_loop(
     }
 
     if constexpr (sdpa_type == RING) {
+        // Padded multicast slots: the reader pushes every K/V entry it receives so this core's CBs advance with
+        // the injector's. Drain them with the same skips as a real Q chunk, before the phase-alignment dummy.
+        // Compiled only when the factory can schedule padded slots, so configs without them keep their text size.
+        if constexpr (padded_q_slots_enabled) {
+            for (uint32_t slot = 0; slot < padded_q_slots; ++slot) {
+                const uint32_t q_flat = padded_slot_flat_q<false>({}, iter_q_start, q_per_core, q_per_core + slot, 1);
+                const uint32_t q_chunk = remap_q_index(q_flat, q_num_chunks, use_zigzag_balancing) % q_num_chunks;
+                if (is_balanced && (q_chunk < q_num_chunks / 2)) {
+                    continue;
+                }
+                for (uint32_t k_chunk = iter_k_chunk_start; k_chunk < iter_k_chunk_end; ++k_chunk) {
+                    if (k_chunk < num_local_k_chunks && ring_kv_global_start_tile(k_chunk) >= logical_nt) {
+                        continue;
+                    }
+                    KV_chunks_processed_in_iter++;
+                    cb_k_in_obj.wait_front(k_chunk_tiles);
+                    cb_v_in_obj.wait_front(v_chunk_tiles);
+                    cb_k_in_obj.pop_front(k_chunk_tiles);
+                    cb_v_in_obj.pop_front(v_chunk_tiles);
+                }
+            }
+        }
         if (KV_chunks_processed_in_iter % 2 == 0) {
             cb_k_in_obj.wait_front(k_chunk_tiles);
             cb_v_in_obj.wait_front(v_chunk_tiles);
@@ -2047,7 +2269,9 @@ template <
     bool is_chunked,
     uint32_t scale_fp32,
     uint32_t sliding_window_size,
-    bool lightweight_mask_enabled = false>
+    bool lightweight_mask_enabled = false,
+    bool use_windowed_narrowing = false,
+    uint32_t cb_windowed_k_range = 0>
 void sdpa_standard(
     const uint32_t Skt,
     const uint32_t qk_in0_block_w,
@@ -2055,13 +2279,11 @@ void sdpa_standard(
     const uint32_t qk_subblock_h,
     const uint32_t qk_in0_num_subblocks,
     const uint32_t qk_in1_num_subblocks,
-    const uint32_t qk_num_blocks,
     const uint32_t out_in0_block_w,
     const uint32_t out_subblock_w,
     const uint32_t out_subblock_h,
     const uint32_t out_in0_num_subblocks,
     const uint32_t out_in1_num_subblocks,
-    const uint32_t out_num_blocks,
     const uint32_t iter_q_start,
     const uint32_t iter_q_end,
     const uint32_t q_num_chunks,
@@ -2106,20 +2328,23 @@ void sdpa_standard(
         is_chunked,
         scale_fp32,
         sliding_window_size,
-        lightweight_mask_enabled>(
+        lightweight_mask_enabled,
+        false,  // chunked_enabled (not used)
+        0,      // chunked_q_local_padded_Nt (not used)
+        0,      // chunked_chunk_size_t (not used)
+        use_windowed_narrowing,
+        cb_windowed_k_range>(
         Skt,
         qk_in0_block_w,
         qk_subblock_w,
         qk_subblock_h,
         qk_in0_num_subblocks,
         qk_in1_num_subblocks,
-        qk_num_blocks,
         out_in0_block_w,
         out_subblock_w,
         out_subblock_h,
         out_in0_num_subblocks,
         out_in1_num_subblocks,
-        out_num_blocks,
         iter_q_start,
         iter_q_end,
         q_num_chunks,
@@ -2185,13 +2410,11 @@ void sdpa_joint(
     const uint32_t qk_subblock_h,
     const uint32_t qk_in0_num_subblocks,
     const uint32_t qk_in1_num_subblocks,
-    const uint32_t qk_num_blocks,
     const uint32_t out_in0_block_w,
     const uint32_t out_subblock_w,
     const uint32_t out_subblock_h,
     const uint32_t out_in0_num_subblocks,
     const uint32_t out_in1_num_subblocks,
-    const uint32_t out_num_blocks,
     const uint32_t local_q_start,
     const uint32_t local_q_end,
     const uint32_t k_num_chunks,
@@ -2238,13 +2461,11 @@ void sdpa_joint(
         qk_subblock_h,
         qk_in0_num_subblocks,
         qk_in1_num_subblocks,
-        qk_num_blocks,
         out_in0_block_w,
         out_subblock_w,
         out_subblock_h,
         out_in0_num_subblocks,
         out_in1_num_subblocks,
-        out_num_blocks,
         local_q_start,  // iter_q_start
         local_q_end,    // iter_q_end
         0,              // q_num_chunks (not used)
@@ -2304,20 +2525,19 @@ template <
     bool lightweight_mask_enabled = false,
     bool chunked_enabled = false,
     uint32_t chunked_q_local_padded_Nt = 0,
-    uint32_t chunked_chunk_size_t = 0>
+    uint32_t chunked_chunk_size_t = 0,
+    bool padded_q_slots_enabled = true>
 void sdpa_ring(
     const uint32_t qk_in0_block_w,
     const uint32_t qk_subblock_w,
     const uint32_t qk_subblock_h,
     const uint32_t qk_in0_num_subblocks,
     const uint32_t qk_in1_num_subblocks,
-    const uint32_t qk_num_blocks,
     const uint32_t out_in0_block_w,
     const uint32_t out_subblock_w,
     const uint32_t out_subblock_h,
     const uint32_t out_in0_num_subblocks,
     const uint32_t out_in1_num_subblocks,
-    const uint32_t out_num_blocks,
     const uint32_t global_q_start,
     const uint32_t global_q_end,
     const uint32_t q_num_chunks,
@@ -2360,7 +2580,8 @@ void sdpa_ring(
     const bool skip_first_half_q,
     const bool is_last_ring_iter,
     const bool use_zigzag_balancing = false,
-    const ChunkedContext& chunked = {}) {
+    const ChunkedContext& chunked = {},
+    const uint32_t padded_q_slots = 0) {
     sdpa_inner_loop<
         RING,
         cb_qk_im,
@@ -2382,20 +2603,21 @@ void sdpa_ring(
         lightweight_mask_enabled,
         chunked_enabled,
         chunked_q_local_padded_Nt,
-        chunked_chunk_size_t>(
+        chunked_chunk_size_t,
+        false,  // use_windowed_narrowing (not used)
+        0,      // cb_windowed_k_range (not used)
+        padded_q_slots_enabled>(
         0,  // Skt (not used)
         qk_in0_block_w,
         qk_subblock_w,
         qk_subblock_h,
         qk_in0_num_subblocks,
         qk_in1_num_subblocks,
-        qk_num_blocks,
         out_in0_block_w,
         out_subblock_w,
         out_subblock_h,
         out_in0_num_subblocks,
         out_in1_num_subblocks,
-        out_num_blocks,
         global_q_start,  // iter_q_start
         global_q_end,    // iter_q_end
         q_num_chunks,    // q_num_chunks (total per-head chunks: local + joint)
@@ -2442,5 +2664,6 @@ void sdpa_ring(
         skip_first_half_q,
         use_zigzag_balancing,
         is_last_ring_iter,
-        chunked);
+        chunked,
+        padded_q_slots);
 }

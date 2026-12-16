@@ -8,6 +8,8 @@
 namespace ttnn::prim {
 void ProdNcDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    ttnn::prim::validate_reduce_op_default_tile(tensor_args.input, "Prod", "the input");
+    ttnn::prim::validate_reduce_op_default_tile(tensor_args.output, "Prod", "the output");
     TT_FATAL((args.dim >= 0 && args.dim <= 3), "dim should be 0 - 3");
     const auto& input = tensor_args.input;
     const auto& output = tensor_args.output;
@@ -36,6 +38,12 @@ void ProdNcDeviceOperation::validate_on_program_cache_miss(
             input.dtype() == tt::tt_metal::DataType::BFLOAT8_B,
         "Error - unsupported data type for prod, expected BFLOAT16, FLOAT32 or BFLOAT8_B but got {}.",
         input.dtype());
+
+    TT_FATAL(
+        input.dtype() == output.dtype(),
+        "Error - prod requires input and output dtypes to match, got input: {} vs output: {}.",
+        input.dtype(),
+        output.dtype());
 
     const auto& out_memory_config = output.memory_config();
     ReduceOpDeviceGridValidationOptions prod_nc_grid_opts;

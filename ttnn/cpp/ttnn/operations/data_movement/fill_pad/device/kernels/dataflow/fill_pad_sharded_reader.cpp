@@ -3,23 +3,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Reads border tiles from the local L1 shard into cb_data_in using NOC
- * reads addressed to this core's own L1. No cross-core NOC access.
+ * Reads border tiles from the local L1 shard into dfb::data_in using NOC
+ * reads addressed to this core's own L1 (on Quasar the RISC copies each tile
+ * instead, see read_shard_tile). No cross-core NOC access.
  *
- * CT args:
- *   [0] W_tiles         – width of the shard in tiles (= full tensor width for HEIGHT_SHARDED)
- *   [1] has_right_pad   – 1 if tensor width % 32 != 0
- *   [2] elem_size       – 2 or 4 bytes per element
- *   [3] cb_data_in_idx  – CB index for data-in (= 0)
- *
- * RT args:
- *   [0] shard_l1_base_addr  – L1 base address of this core's shard buffer
- *   [1] shard_H_tiles       – active height tiles in this shard
- *   [2] has_bottom_pad_core – 1 if this is the last active shard and tensor has bottom padding
- *   [3] num_work            – 0 → no border tiles on this core; >0 → work to do
- *   [4] local_right_col     – local column index of the right-border tile within this shard
- *                             (= W_tiles-1 for fully-packed shards; may be smaller for the
- *                              rightmost shard when W_tiles_tensor % pages_per_shard_x != 0)
+ * Metal 2.0 named resources:
+ *   CTAs:  W_tiles (shard width in tiles), has_right_pad, elem_size (elem_size unused).
+ *   DFB:   dfb::data_in (this reader is its PRODUCER).
+ *   tensor: tensor::src — this core's L1 shard, read via a LocalTensorAccessor as the
+ *           loopback NOC source (byte offsets into the shard are unchanged).
+ *   RTAs:  shard_H_tiles, has_bottom_pad_core, num_work (num_work is inert in the reader),
+ *          local_right_col.
  *
  * Tile ordering matches fill_pad_compute.cpp exactly:
  *   Mode A (has_bottom_pad_core == 0):
@@ -29,78 +23,88 @@
  *     bottom row:       (shard_H_tiles-1, col) for col = 0..local_right_col
  */
 
+#include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
-#include "api/tensor/noc_traits.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
+
+/**
+ * Copy one tile of this core's shard, starting `shard_offset_bytes` into the shard, into the entry that the
+ * caller reserved in `dfb`.
+ *
+ * Wormhole / Blackhole: a NOC read whose source is this core's own SRAM (a loopback).
+ * Quasar: on the Quasar emulator a NOC transfer from a core to itself can stall or lose the data (see
+ * local_l1_copy.hpp), so the RISC copies the tile. The scoped locks keep the copy coherent with the data cache and
+ * order the stores before the caller's push_back.
+ */
+template <typename DFB_T>
+FORCE_INLINE void read_shard_tile(
+    [[maybe_unused]] const Noc& noc,
+    const LocalTensorAccessor<std::uint32_t>& shard,
+    DFB_T& dfb,
+    std::uint32_t shard_offset_bytes,
+    std::uint32_t tile_bytes) {
+#ifdef ARCH_QUASAR
+    const std::uint32_t first_word = shard_offset_bytes / sizeof(std::uint32_t);
+    const std::uint32_t num_words = tile_bytes / sizeof(std::uint32_t);
+    const auto shard_lock = shard.scoped_lock(first_word, num_words);
+    const auto entry_lock = dfb.scoped_write_lock(1);
+    const auto entry = entry_lock.template get_ptr<std::uint32_t>();
+    for (std::uint32_t i = 0; i < num_words; i++) {
+        entry[i] = shard[first_word + i];
+    }
+#else
+    noc.async_read(shard, dfb, tile_bytes, {.offset_bytes = shard_offset_bytes}, {.offset_bytes = 0});
+    noc.async_read_barrier();
+#endif
+}
 
 void kernel_main() {
-    constexpr uint32_t W_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t has_right_pad = get_compile_time_arg_val(1);
-    constexpr uint32_t elem_size = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_data_in_idx = get_compile_time_arg_val(3);
+    constexpr auto W_tiles = get_arg(args::W_tiles);
+    constexpr auto has_right_pad = get_arg(args::has_right_pad);
+    [[maybe_unused]] constexpr auto elem_size = get_arg(args::elem_size);
 
-    constexpr uint32_t tile_bytes = get_tile_size(cb_data_in_idx);
+    const auto shard_H_tiles = get_arg(args::shard_H_tiles);
+    const auto has_bottom_pad_core = get_arg(args::has_bottom_pad_core);
+    [[maybe_unused]] const auto num_work = get_arg(args::num_work);
+    const auto local_right_col = get_arg(args::local_right_col);
 
-    const uint32_t shard_l1_base = get_arg_val<uint32_t>(0);
-    const uint32_t shard_H_tiles = get_arg_val<uint32_t>(1);
-    const uint32_t has_bottom_pad_core = get_arg_val<uint32_t>(2);
-    const uint32_t num_work = get_arg_val<uint32_t>(3);
-    const uint32_t local_right_col = get_arg_val<uint32_t>(4);
-
-    // get_noc_addr(addr) encodes the local core's physical NOC coordinates
-    // automatically — no need to call my_x[]/my_y[] directly.
-
-    constexpr uint32_t row_stride_bytes = W_tiles * tile_bytes;
+    // This core's shard; the self-read byte-offset arithmetic below is unchanged from the legacy kernel.
+    const LocalTensorAccessor<std::uint32_t> s(tensor::src);
 
     Noc noc;
-    CircularBuffer cb_data_in(cb_data_in_idx);
+    DataflowBuffer dfb_data_in(dfb::data_in);
+    const std::uint32_t tile_bytes = dfb_data_in.get_entry_size();
 
-    // Local-L1 self-read: no address-generator trait is applicable, so fall back
-    // to raw noc_async_read(get_noc_addr(addr), ...). CB reservations and the
-    // read barrier still go through the experimental API.
+    const std::uint32_t row_stride_bytes = W_tiles * tile_bytes;
 
     if (has_bottom_pad_core) {
         // ---- Mode B: right non-corner tiles, then full bottom row ----
 
         // Right non-corner tiles: rows 0..shard_H_tiles-2, col local_right_col.
-        // addr steps by row_stride_bytes each iter.
+        // offset steps by row_stride_bytes each iter.
         if constexpr (has_right_pad) {
-            uint32_t addr = shard_l1_base + local_right_col * tile_bytes;
-            for (uint32_t r = 0; r < shard_H_tiles - 1u; r++) {
-                cb_data_in.reserve_back(1);
-                noc.async_read(
-                    UnicastEndpoint{},
-                    cb_data_in,
-                    tile_bytes,
-                    {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
-                     .noc_y = (uint32_t)my_y[noc.get_noc_id()],
-                     .addr = addr},
-                    {.offset_bytes = 0});
-                noc.async_read_barrier();
-                cb_data_in.push_back(1);
-                addr += row_stride_bytes;
+            std::uint32_t offset = local_right_col * tile_bytes;
+            for (std::uint32_t r = 0; r < shard_H_tiles - 1u; r++) {
+                dfb_data_in.reserve_back(1);
+                read_shard_tile(noc, s, dfb_data_in, offset, tile_bytes);
+                dfb_data_in.push_back(1);
+                offset += row_stride_bytes;
             }
         }
 
         // Bottom row: all valid columns (including corner at col local_right_col).
-        // addr steps by tile_bytes each iter.
+        // offset steps by tile_bytes each iter.
         {
-            uint32_t addr = shard_l1_base + (shard_H_tiles - 1u) * row_stride_bytes;
-            for (uint32_t c = 0; c <= local_right_col; c++) {
-                cb_data_in.reserve_back(1);
-                noc.async_read(
-                    UnicastEndpoint{},
-                    cb_data_in,
-                    tile_bytes,
-                    {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
-                     .noc_y = (uint32_t)my_y[noc.get_noc_id()],
-                     .addr = addr},
-                    {.offset_bytes = 0});
-                noc.async_read_barrier();
-                cb_data_in.push_back(1);
-                addr += tile_bytes;
+            std::uint32_t offset = (shard_H_tiles - 1u) * row_stride_bytes;
+            for (std::uint32_t c = 0; c <= local_right_col; c++) {
+                dfb_data_in.reserve_back(1);
+                read_shard_tile(noc, s, dfb_data_in, offset, tile_bytes);
+                dfb_data_in.push_back(1);
+                offset += tile_bytes;
             }
         }
 
@@ -108,20 +112,12 @@ void kernel_main() {
         // ---- Mode A: right-column tiles only ----
 
         if constexpr (has_right_pad) {
-            uint32_t addr = shard_l1_base + local_right_col * tile_bytes;
-            for (uint32_t r = 0; r < shard_H_tiles; r++) {
-                cb_data_in.reserve_back(1);
-                noc.async_read(
-                    UnicastEndpoint{},
-                    cb_data_in,
-                    tile_bytes,
-                    {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
-                     .noc_y = (uint32_t)my_y[noc.get_noc_id()],
-                     .addr = addr},
-                    {.offset_bytes = 0});
-                noc.async_read_barrier();
-                cb_data_in.push_back(1);
-                addr += row_stride_bytes;
+            std::uint32_t offset = local_right_col * tile_bytes;
+            for (std::uint32_t r = 0; r < shard_H_tiles; r++) {
+                dfb_data_in.reserve_back(1);
+                read_shard_tile(noc, s, dfb_data_in, offset, tile_bytes);
+                dfb_data_in.push_back(1);
+                offset += row_stride_bytes;
             }
         }
     }

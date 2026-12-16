@@ -4,19 +4,19 @@
 #include "transpose_hc_tiled_program_factory.hpp"
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <tt-logger/tt-logger.hpp>
 
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include <vector>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim::qsr {
 
@@ -42,7 +42,7 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledProgramFactory::create_
     const auto& input_tensor = tensor_args.input;
 
     TT_ASSERT(input_tensor.storage_type() == StorageType::DEVICE, "Operand to transpose_hc needs to be on device!");
-    TT_ASSERT(input_tensor.buffer() != nullptr, "Operand to transpose_hc needs to be allocated in a buffer on device!");
+    TT_ASSERT(input_tensor.is_allocated(), "Operand to transpose_hc needs to be allocated in a buffer on device!");
 
     uint32_t sub_tile_line_bytes = 16 * input_tensor.element_size();
     uint32_t num_tensor_tiles = input_tensor.physical_volume() / TILE_HW;
@@ -55,7 +55,7 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledProgramFactory::create_
     log_debug(tt::LogOp, "cb_data_format: {}", cb_data_format);
     log_debug(tt::LogOp, "single_tile_size: {}", single_tile_size);
 
-    IDevice* device = input_tensor.device();
+    MeshDevice* device = input_tensor.device();
     auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
     uint32_t num_cores_x = compute_with_storage_grid_size.x;
     uint32_t num_cores_y = compute_with_storage_grid_size.y;
@@ -65,7 +65,7 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledProgramFactory::create_
     auto [num_cores, all_cores, core_group_1, core_group_2, num_tiles_per_core_group_1, num_tiles_per_core_group_2] =
         split_work_to_cores(compute_with_storage_grid_size, num_tensor_tiles);
 
-    Buffer* dst_buffer = output_tensor.buffer();
+    const auto* dst_buffer = &output_tensor.mesh_buffer();
     TT_ASSERT(dst_buffer != nullptr, "Output buffer should be allocated on device!");
 
     // check if we need to allocate a scratch buffer
@@ -108,12 +108,12 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledProgramFactory::create_
     TensorParameter input_param{
         .unique_id = INPUT_TENSOR,
         .spec = input_tensor.tensor_spec(),
-        .advanced_options = {.dynamic_tensor_shape = true},
+        .relaxations = {.dynamic_tensor_shape = true},
     };
     TensorParameter output_param{
         .unique_id = OUTPUT_TENSOR,
         .spec = output_tensor.tensor_spec(),
-        .advanced_options = {.dynamic_tensor_shape = true},
+        .relaxations = {.dynamic_tensor_shape = true},
     };
 
     // ------------------------------------------------------------------------
@@ -155,7 +155,7 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledProgramFactory::create_
                   "ct",
                   "ctoffs",
                   "wt"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
     // ------------------------------------------------------------------------
@@ -169,7 +169,7 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledProgramFactory::create_
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "dst"}},
         .compile_time_args = {{"page_size", single_tile_size}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
     // ------------------------------------------------------------------------
@@ -188,8 +188,6 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledProgramFactory::create_
 
     KernelRunArgs reader_run{.kernel = READER_KERNEL};
     KernelRunArgs writer_run{.kernel = WRITER_KERNEL};
-    reader_run.runtime_arg_values.reserve(num_cores_total);
-    writer_run.runtime_arg_values.reserve(num_cores_total);
 
     for (uint32_t i = 0, num_tiles_read = 0; i < num_cores_total; i++) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
@@ -207,23 +205,33 @@ ttnn::device_operation::ProgramArtifacts TransposeHCTiledProgramFactory::create_
         uint32_t ct = num_tiles_read / Wt % Ct;
 
         const NodeCoord node = core;
-        reader_run.runtime_arg_values.push_back(
-            {node,
-             {{"WT", Wt},
-              {"H", H},
-              {"CT", Ct},
-              {"HW_bytes", HW_bytes},
-              {"CHW_bytes", CHW_bytes},
-              {"start_id", num_tiles_read},
-              {"num_tiles", num_tiles_per_core},
-              {"batch_addr", num_tiles_read / CtHWt * CHW_bytes},
-              {"h", h},
-              {"htWT", h / TILE_HEIGHT * Wt},
-              {"ct", ct},
-              {"ctoffs", ct * TILE_HEIGHT * HW_bytes},
-              {"wt", num_tiles_read % Wt}}});
-        writer_run.runtime_arg_values.push_back(
-            {node, {{"num_pages", num_tiles_per_core}, {"start_id", num_tiles_read}}});
+        KernelRunArgs::RuntimeArgValues& reader_rtas = reader_run.runtime_arg_values;
+        KernelRunArgs::RuntimeArgValues& writer_rtas = writer_run.runtime_arg_values;
+        AddRuntimeArgsForNode(
+            reader_rtas,
+            node,
+            {
+                {"WT", Wt},
+                {"H", H},
+                {"CT", Ct},
+                {"HW_bytes", HW_bytes},
+                {"CHW_bytes", CHW_bytes},
+                {"start_id", num_tiles_read},
+                {"num_tiles", num_tiles_per_core},
+                {"batch_addr", num_tiles_read / CtHWt * CHW_bytes},
+                {"h", h},
+                {"htWT", h / TILE_HEIGHT * Wt},
+                {"ct", ct},
+                {"ctoffs", ct * TILE_HEIGHT * HW_bytes},
+                {"wt", num_tiles_read % Wt},
+            });
+        AddRuntimeArgsForNode(
+            writer_rtas,
+            node,
+            {
+                {"num_pages", num_tiles_per_core},
+                {"start_id", num_tiles_read},
+            });
 
         num_tiles_read += num_tiles_per_core;
     }

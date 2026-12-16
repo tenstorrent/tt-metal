@@ -15,6 +15,7 @@
 //      - Two buffers at distinct positions in the same kernel
 //      - Error path: buffer not enumerated in tensor_buffers
 
+#include "impl/buffers/buffer_impl.hpp"
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -22,23 +23,24 @@
 #include <memory>
 #include <vector>
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/runtime_args_data.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/workload/legacy/runtime_args_data.hpp>
 #include <tt-metalium/experimental/program_descriptor_patching.hpp>
-#include <tt-metalium/experimental/tensor/mesh_tensor.hpp>
-#include <tt-metalium/experimental/tensor/spec/layout/page_config.hpp>
-#include <tt-metalium/experimental/tensor/spec/layout/tensor_layout.hpp>
-#include <tt-metalium/experimental/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/experimental/tensor/topology/tensor_topology.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "multi_device_fixture.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -59,27 +61,25 @@ KernelDescriptor MakeBlankReaderKernel(CoreCoord core = {0, 0}) {
 }
 
 std::shared_ptr<Buffer> MakeDramBuffer(IDevice* device, uint32_t size = 2048) {
-    InterleavedBufferConfig cfg{.device = device, .size = size, .page_size = size, .buffer_type = BufferType::DRAM};
-    return CreateBuffer(cfg);
+    return BufferImpl::create(device, size, size, BufferType::DRAM);
 }
 
 std::shared_ptr<Buffer> MakeL1Buffer(IDevice* device, uint32_t size = 2048) {
-    InterleavedBufferConfig cfg{.device = device, .size = size, .page_size = size, .buffer_type = BufferType::L1};
-    return CreateBuffer(cfg);
+    return BufferImpl::create(device, size, size, BufferType::L1);
 }
 
 MeshTensor MakeSingleTileL1MeshTensor(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     auto tensor_layout = TensorLayout(
         DataType::BFLOAT16, PageConfig(Layout::TILE), MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1});
     auto spec = TensorSpec(Shape{32, 32}, tensor_layout);
-    return MeshTensor::allocate_on_device(*mesh_device, spec, TensorTopology());
+    return MeshTensor::allocate_on_device(*mesh_device, spec);
 }
 
 // ============================================================================
 // SECTION 1: Pure unit tests — no device required
 // ============================================================================
 
-TEST(DescriptorPatching, EmplaceRuntimeArgs_AllUint32_NoBufferBindings) {
+TEST(DescriptorPatching, CPU_EmplaceRuntimeArgs_AllUint32_NoBufferBindings) {
     KernelDescriptor kd;
     kd.emplace_runtime_args({0, 0}, {10u, 20u, 30u});
 
@@ -89,7 +89,7 @@ TEST(DescriptorPatching, EmplaceRuntimeArgs_AllUint32_NoBufferBindings) {
     EXPECT_TRUE(kd.buffer_bindings.empty());
 }
 
-TEST(DescriptorPatching, EmplaceRuntimeArgs_MultipleCores_AllUint32) {
+TEST(DescriptorPatching, CPU_EmplaceRuntimeArgs_MultipleCores_AllUint32) {
     KernelDescriptor kd;
     kd.emplace_runtime_args({0, 0}, {1u, 2u});
     kd.emplace_runtime_args({1, 0}, {3u, 4u});
@@ -100,7 +100,7 @@ TEST(DescriptorPatching, EmplaceRuntimeArgs_MultipleCores_AllUint32) {
     EXPECT_TRUE(kd.buffer_bindings.empty());
 }
 
-TEST(DescriptorPatching, EmplaceCommonRuntimeArgs_AllUint32_NoBindings) {
+TEST(DescriptorPatching, CPU_EmplaceCommonRuntimeArgs_AllUint32_NoBindings) {
     KernelDescriptor kd;
     kd.emplace_common_runtime_args({100u, 200u, 300u});
 
@@ -111,7 +111,7 @@ TEST(DescriptorPatching, EmplaceCommonRuntimeArgs_AllUint32_NoBindings) {
 // Regression: emplace_runtime_args must accept nullptr Buffer* as a placeholder for
 // an absent optional tensor.  It emits 0u into the runtime arg slot and registers no
 // binding, so the cache-hit fast path stays valid for ops with optional inputs.
-TEST(DescriptorPatching, EmplaceRuntimeArgs_NullBuffer_EmitsZero_NoBinding) {
+TEST(DescriptorPatching, CPU_EmplaceRuntimeArgs_NullBuffer_EmitsZero_NoBinding) {
     KernelDescriptor kd;
     Buffer* null_buf = nullptr;
     kd.emplace_runtime_args({0, 0}, {1u, null_buf, 3u});
@@ -121,7 +121,7 @@ TEST(DescriptorPatching, EmplaceRuntimeArgs_NullBuffer_EmitsZero_NoBinding) {
     EXPECT_TRUE(kd.buffer_bindings.empty());
 }
 
-TEST(DescriptorPatching, EmplaceCommonRuntimeArgs_NullBuffer_EmitsZero_NoBinding) {
+TEST(DescriptorPatching, CPU_EmplaceCommonRuntimeArgs_NullBuffer_EmitsZero_NoBinding) {
     KernelDescriptor kd;
     Buffer* null_buf = nullptr;
     kd.emplace_common_runtime_args({7u, null_buf, 9u});
@@ -130,7 +130,7 @@ TEST(DescriptorPatching, EmplaceCommonRuntimeArgs_NullBuffer_EmitsZero_NoBinding
     EXPECT_TRUE(kd.common_buffer_bindings.empty());
 }
 
-TEST(DescriptorPatching, RTArgList_Uint32Only_NoBufferBindings) {
+TEST(DescriptorPatching, CPU_RTArgList_Uint32Only_NoBufferBindings) {
     KernelDescriptor kd;
     KernelDescriptor::RTArgList args;
     args.push_back(7u);
@@ -143,7 +143,7 @@ TEST(DescriptorPatching, RTArgList_Uint32Only_NoBufferBindings) {
     EXPECT_TRUE(kd.buffer_bindings.empty());
 }
 
-TEST(DescriptorPatching, RTArgList_Append_ConcatenatesUint32s) {
+TEST(DescriptorPatching, CPU_RTArgList_Append_ConcatenatesUint32s) {
     KernelDescriptor kd;
     KernelDescriptor::RTArgList args;
     args.push_back(1u);
@@ -153,18 +153,18 @@ TEST(DescriptorPatching, RTArgList_Append_ConcatenatesUint32s) {
     EXPECT_EQ(kd.runtime_args[0].second, (std::vector<uint32_t>{1u, 2u, 3u, 4u}));
 }
 
-TEST(DescriptorPatching, ResolvedBindings_DefaultIsEmpty) {
+TEST(DescriptorPatching, CPU_ResolvedBindings_DefaultIsEmpty) {
     ResolvedBindings b;
     EXPECT_TRUE(b.empty());
 }
 
-TEST(DescriptorPatching, ResolvedBindings_EmptyAfterAddingRtArg_IsFalse) {
+TEST(DescriptorPatching, CPU_ResolvedBindings_EmptyAfterAddingRtArg_IsFalse) {
     ResolvedBindings b;
     b.rt_args.push_back({});
     EXPECT_FALSE(b.empty());
 }
 
-TEST(DescriptorPatching, ResolvedBindings_EmptyAfterAddingCb_IsFalse) {
+TEST(DescriptorPatching, CPU_ResolvedBindings_EmptyAfterAddingCb_IsFalse) {
     ResolvedBindings b;
     b.cbs.push_back({});
     EXPECT_FALSE(b.empty());
@@ -176,7 +176,7 @@ TEST(DescriptorPatching, ResolvedBindings_EmptyAfterAddingCb_IsFalse) {
 
 class DescriptorPatchingDeviceTest : public GenericMeshDeviceFixture {
 protected:
-    IDevice* device() { return get_mesh_device()->get_devices()[0]; }
+    auto* device() { return get_mesh_device()->impl().get_devices()[0]; }
 };
 
 // resolve_bindings correctly maps a single per-core buffer arg.
@@ -192,7 +192,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_PerCoreBuffer_Correc
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get()});
 
     ASSERT_EQ(resolved.rt_args.size(), 1u);
@@ -218,7 +218,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_BufferAtNonZeroArgId
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get()});
 
     ASSERT_EQ(resolved.rt_args.size(), 1u);
@@ -239,7 +239,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_TwoBuffers_CorrectIn
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get(), buf_b.get()});
 
     ASSERT_EQ(resolved.rt_args.size(), 2u);
@@ -261,7 +261,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_CommonBuffer_IsCommo
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get()});
 
     ASSERT_EQ(resolved.rt_args.size(), 1u);
@@ -283,7 +283,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_PerCoreMeshTensorArg
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{tensor_buffer});
 
     ASSERT_EQ(resolved.rt_args.size(), 1u);
@@ -306,7 +306,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_CommonMeshTensorArg_
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{tensor_buffer});
 
     ASSERT_EQ(resolved.rt_args.size(), 1u);
@@ -339,7 +339,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_CbTensor_ResolvesToT
         .tensor = &tensor,
     });
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{tensor_buffer});
 
     ASSERT_EQ(resolved.rt_args.size(), 1u);
@@ -367,7 +367,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ProgramConstruction_CbWithBothBuffer
         .tensor = &tensor,
     });
 
-    EXPECT_ANY_THROW((void)Program{desc});
+    EXPECT_ANY_THROW((void)Program(*get_mesh_device(), desc));
 }
 
 TEST_F(DescriptorPatchingDeviceTest, Tensix_ApplyDescriptorRuntimeArgs_CbTensor_UpdatesAddress) {
@@ -395,7 +395,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ApplyDescriptorRuntimeArgs_CbTensor_
         .tensor = &tensor_a,
     });
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
 
     auto cbs = program.circular_buffers();
     ASSERT_EQ(cbs.size(), 1u);
@@ -436,7 +436,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ApplyDescriptorRuntimeArgs_CbBothBuf
         }}},
         .tensor = &tensor,
     });
-    Program program{valid_desc};
+    Program program{*get_mesh_device(), valid_desc};
 
     // Now pass a malformed descriptor (both fields set) to apply_descriptor_runtime_args.
     ProgramDescriptor bad_desc = valid_desc;
@@ -452,7 +452,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_NoBufferArgs_Returns
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{});
 
     EXPECT_TRUE(resolved.empty());
@@ -469,7 +469,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ApplyResolvedBindings_PatchesPerCore
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get()});
 
     // Pre-apply: arg[0] should be buf_a's address.
@@ -496,7 +496,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ApplyResolvedBindings_PatchesCommonA
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get()});
 
     // Pre-apply: common arg[1] should be buf_a's address.
@@ -524,7 +524,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ApplyResolvedBindings_RepeatedApplic
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get()});
 
     apply_resolved_bindings(program, resolved, std::vector<Buffer*>{buf_b.get()});
@@ -565,7 +565,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_CbOnly_PopulatesCbs_
         .buffer = buf_l1.get(),
     });
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{buf_l1.get()});
 
     // resolve_bindings is policy-free: every CB `.buffer = ...` binding is
@@ -600,7 +600,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_DuplicateBuffer_Retu
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     // tensor_buffers reflects "X used twice" — the same Buffer* appears at
     // both slots.  resolve_bindings must report empty so the adapter takes
     // the slow path.
@@ -609,6 +609,116 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_DuplicateBuffer_Retu
     EXPECT_TRUE(resolved.empty());
     EXPECT_TRUE(resolved.rt_args.empty());
     EXPECT_TRUE(resolved.cbs.empty());
+}
+
+// #48928: an OUTPUT buffer that aliases an INPUT (in-place op writing back into its input) is a
+// same-buffer-by-construction alias, not the ambiguous matmul(X, X) case.  With num_input_buffers
+// marking the input/output boundary, resolve_bindings must KEEP the fast path (non-empty bindings).
+TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_OutputAliasesInput_KeepsFastPath) {
+    auto buf_a = MakeDramBuffer(device());
+
+    KernelDescriptor kd = MakeBlankReaderKernel({0, 0});
+    kd.emplace_runtime_args({0, 0}, {buf_a.get()});
+
+    ProgramDescriptor desc;
+    desc.kernels = {kd};
+
+    Program program{*get_mesh_device(), desc};
+    // [input=buf_a, output=buf_a]; first entry is the input, the second is the in-place output.
+    ResolvedBindings resolved =
+        resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get(), buf_a.get()}, /*num_input_buffers=*/1);
+
+    EXPECT_FALSE(resolved.empty());
+    ASSERT_EQ(resolved.rt_args.size(), 1u);
+    EXPECT_EQ(resolved.rt_args[0].tensor_buffer_idx, 0u);
+}
+
+// #48928: a duplicate purely WITHIN the input region (two distinct input operands that coincide,
+// matmul(X, X)) must still bail even when num_input_buffers is given.
+TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_InputRegionDuplicate_ReturnsEmpty) {
+    auto buf_a = MakeDramBuffer(device());
+
+    KernelDescriptor kd = MakeBlankReaderKernel({0, 0});
+    kd.emplace_runtime_args({0, 0}, {buf_a.get(), buf_a.get()});
+
+    ProgramDescriptor desc;
+    desc.kernels = {kd};
+
+    Program program{*get_mesh_device(), desc};
+    // Both entries are inputs (no output region); the repeat is ambiguous → bail.
+    ResolvedBindings resolved =
+        resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get(), buf_a.get()}, /*num_input_buffers=*/2);
+
+    EXPECT_TRUE(resolved.empty());
+}
+
+// #48928: op(X, X, out=X) — X at two genuine input positions plus the in-place output_tensor slot.
+// Even with the in-place opt-in ON, the output-alias skip is granted ONCE; the extra input
+// occurrence still bails, so a later same-shape op(X, Y, out=X) cache hit can't patch input-b to X.
+TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_OutputAliasRepeatedInInputs_ReturnsEmpty) {
+    auto buf_a = MakeDramBuffer(device());
+
+    KernelDescriptor kd = MakeBlankReaderKernel({0, 0});
+    kd.emplace_runtime_args({0, 0}, {buf_a.get()});
+
+    ProgramDescriptor desc;
+    desc.kernels = {kd};
+
+    Program program{*get_mesh_device(), desc};
+    // [input_a=X, input_b=X, output_tensor=X | return=X]; num_input_buffers=3 (tensor_args), 1 output.
+    ResolvedBindings resolved = resolve_bindings(
+        program,
+        desc,
+        std::vector<Buffer*>{buf_a.get(), buf_a.get(), buf_a.get(), buf_a.get()},
+        /*num_input_buffers=*/3,
+        /*allow_inplace_output_tensor_alias=*/true);
+
+    EXPECT_TRUE(resolved.empty());
+}
+
+// #48928/#49573: an in-place op's output_tensor carried INSIDE tensor_args (input region) aliasing
+// an input — [input=X, output_tensor=X | return=X].  This is the SDXL-silu / MorehAdamW shape.
+//   - Default (opt-out): treated as an ambiguous input-region duplicate → BAIL to slow-path rebuild.
+//     This is the safe behavior for ops whose get_dynamic_runtime_args is incomplete.
+TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_InplaceOutputTensorInInputs_Default_ReturnsEmpty) {
+    auto buf_a = MakeDramBuffer(device());
+
+    KernelDescriptor kd = MakeBlankReaderKernel({0, 0});
+    kd.emplace_runtime_args({0, 0}, {buf_a.get()});
+
+    ProgramDescriptor desc;
+    desc.kernels = {kd};
+
+    Program program{*get_mesh_device(), desc};
+    // num_input_buffers=2 (input + output_tensor), 1 output (return). Default opt-in (false) → bail.
+    ResolvedBindings resolved = resolve_bindings(
+        program, desc, std::vector<Buffer*>{buf_a.get(), buf_a.get(), buf_a.get()}, /*num_input_buffers=*/2);
+
+    EXPECT_TRUE(resolved.empty());
+}
+
+//   - Opt-in (allow_inplace_output_tensor_alias=true): the op re-applies every cache-hit-varying arg
+//     itself (binary_ng), so the output_tensor is a safe in-place alias → KEEP the fast path.
+TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_InplaceOutputTensorInInputs_OptIn_KeepsFastPath) {
+    auto buf_a = MakeDramBuffer(device());
+
+    KernelDescriptor kd = MakeBlankReaderKernel({0, 0});
+    kd.emplace_runtime_args({0, 0}, {buf_a.get()});
+
+    ProgramDescriptor desc;
+    desc.kernels = {kd};
+
+    Program program{*get_mesh_device(), desc};
+    ResolvedBindings resolved = resolve_bindings(
+        program,
+        desc,
+        std::vector<Buffer*>{buf_a.get(), buf_a.get(), buf_a.get()},
+        /*num_input_buffers=*/2,
+        /*allow_inplace_output_tensor_alias=*/true);
+
+    EXPECT_FALSE(resolved.empty());
+    ASSERT_EQ(resolved.rt_args.size(), 1u);
+    EXPECT_EQ(resolved.rt_args[0].tensor_buffer_idx, 0u);
 }
 
 // resolve_bindings fires TT_FATAL when a runtime-arg binding buffer is not in
@@ -625,7 +735,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_RtArgBufferNotInTens
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
 
     // buf_a is not in the tensor list — should throw.
     EXPECT_ANY_THROW(resolve_bindings(program, desc, std::vector<Buffer*>{buf_other.get()}));
@@ -668,7 +778,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_CbBufferNotInTensorL
         .buffer = buf_l1_in_args.get(),
     });
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
 
     // tensor_buffers contains only buf_l1_in_args.  buf_l1_pegged is the
     // workload-scoped resource — must NOT throw, just skip.
@@ -707,7 +817,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_ScalarMatchingBuffer
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     EXPECT_NO_THROW(resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get()}));
 }
 
@@ -722,7 +832,7 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ResolveBindings_CommonScalarMatching
     ProgramDescriptor desc;
     desc.kernels = {kd};
 
-    Program program{desc};
+    Program program{*get_mesh_device(), desc};
     EXPECT_NO_THROW(resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get()}));
 }
 

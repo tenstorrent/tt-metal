@@ -6,10 +6,11 @@
 #include "tt_fabric_test_config.hpp"
 #include "tt_fabric_test_constants.hpp"
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <variant>
 #include "tt_fabric_test_common_types.hpp"
-#include "tt-metalium/core_coord.hpp"
+#include "tt-metalium/vocabulary/core_coord.hpp"
 
 namespace tt::tt_fabric::fabric_tests {
 
@@ -87,15 +88,23 @@ ParsedDestinationConfig YamlConfigParser::parse_destination_config(const YAML::N
         config.core = parse_core_coord(dest_yaml["core"]);
     }
     if (dest_yaml["hops"]) {
-        TT_FATAL(dest_yaml["hops"].IsMap(), "Expected 'hops' to be a map.");
-        std::unordered_map<RoutingDirection, uint32_t> hops_map;
-        for (const auto& it : dest_yaml["hops"]) {
-            std::string dir_str = parse_scalar<std::string>(it.first);
-            RoutingDirection dir = detail::routing_direction_mapper.from_string(dir_str, "RoutingDirection");
-            uint32_t num_hops = parse_scalar<uint32_t>(it.second);
-            hops_map[dir] = num_hops;
+        if (dest_yaml["hops"].IsScalar()) {
+            TT_FATAL(
+                parse_scalar<std::string>(dest_yaml["hops"]) == "full_mcast",
+                "Scalar 'hops' only supports the value 'full_mcast'.");
+            config.full_mcast_hops = true;
+        } else {
+            TT_FATAL(dest_yaml["hops"].IsMap(), "Expected 'hops' to be a map or the scalar 'full_mcast'.");
+            std::unordered_map<RoutingDirection, uint32_t> hops_map;
+            for (const auto& it : dest_yaml["hops"]) {
+                std::string dir_str = parse_scalar<std::string>(it.first);
+                RoutingDirection dir = detail::routing_direction_mapper.from_string(dir_str, "RoutingDirection");
+                uint32_t num_hops =
+                    (parse_scalar<std::string>(it.second) == "max") ? kHopsMax : parse_scalar<uint32_t>(it.second);
+                hops_map[dir] = num_hops;
+            }
+            config.hops = hops_map;
         }
-        config.hops = hops_map;
     }
     if (dest_yaml["target_address"]) {
         config.target_address = parse_scalar<uint32_t>(dest_yaml["target_address"]);
@@ -115,8 +124,7 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
             detail::chip_send_type_mapper.from_string(parse_scalar<std::string>(pattern_yaml["ftype"]), "ftype");
     }
     if (pattern_yaml["ntype"]) {
-        config.ntype =
-            detail::noc_send_type_mapper.from_string(parse_scalar<std::string>(pattern_yaml["ntype"]), "ntype");
+        config.ntype = parse_noc_send_type_spec(pattern_yaml["ntype"]);
     }
     if (pattern_yaml["size"]) {
         config.size = parse_scalar<uint32_t>(pattern_yaml["size"]);
@@ -139,6 +147,10 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
             config.vc_id.value() == 0 || config.vc_id.value() == 2,
             "vc_id must be 0 or 2, got {}",
             config.vc_id.value());
+    }
+    if (pattern_yaml["source"]) {
+        config.source =
+            detail::traffic_source_mapper.from_string(parse_scalar<std::string>(pattern_yaml["source"]), "source");
     }
 
     return config;
@@ -170,6 +182,10 @@ ParsedSenderConfig YamlConfigParser::parse_sender_config(
             config.vc_id.value() == 0 || config.vc_id.value() == 2,
             "vc_id must be 0 or 2, got {}",
             config.vc_id.value());
+    }
+    if (sender_yaml["source"]) {
+        config.source =
+            detail::traffic_source_mapper.from_string(parse_scalar<std::string>(sender_yaml["source"]), "source");
     }
 
     const auto& patterns_yaml = sender_yaml["patterns"];
@@ -395,11 +411,18 @@ CoreAllocationConfig YamlConfigParser::parse_core_allocation_config(
 }
 
 TestFabricSetup YamlConfigParser::parse_fabric_setup(const YAML::Node& fabric_setup_yaml) {
-    TT_FATAL(fabric_setup_yaml.IsMap(), "Expected fabric setup to be a map");
-    TT_FATAL(fabric_setup_yaml["topology"], "Fabric setup missing Topolgy key");
+    TT_FATAL(fabric_setup_yaml.IsMap() || fabric_setup_yaml.IsNull(), "Expected fabric setup to be a map");
     TestFabricSetup fabric_setup;
-    auto topology_str = parse_scalar<std::string>(fabric_setup_yaml["topology"]);
-    fabric_setup.topology = detail::topology_mapper.from_string(topology_str, "Topology");
+
+    // No topology -> hand FabricConfig::MGD_DEFAULT to SetFabricConfig and let the control plane resolve this rank's
+    // config from its mesh's dim_types. apply_mgd_default_fabric_setup then fills in topology/torus_config per rank
+    // (from the resolved config) for the test's own traffic logic.
+    if (!fabric_setup_yaml["topology"]) {
+        fabric_setup.fabric_config_from_mgd = true;
+    } else {
+        auto topology_str = parse_scalar<std::string>(fabric_setup_yaml["topology"]);
+        fabric_setup.topology = detail::topology_mapper.from_string(topology_str, "Topology");
+    }
 
     if (fabric_setup_yaml["fabric_tensix_config"]) {
         auto fabric_type_str = parse_scalar<std::string>(fabric_setup_yaml["fabric_tensix_config"]);
@@ -420,7 +443,13 @@ TestFabricSetup YamlConfigParser::parse_fabric_setup(const YAML::Node& fabric_se
     }
 
     if (fabric_setup_yaml["num_links"]) {
-        fabric_setup.num_links = parse_scalar<uint32_t>(fabric_setup_yaml["num_links"]);
+        if (parse_scalar<std::string>(fabric_setup_yaml["num_links"]) == "max") {
+            fabric_setup.num_links_max = true;
+        } else {
+            fabric_setup.num_links = parse_scalar<uint32_t>(fabric_setup_yaml["num_links"]);
+            // 0 is reserved as the kNumLinksAll sentinel; reject it as an explicit value.
+            TT_FATAL(fabric_setup.num_links >= 1, "num_links must be >= 1, got {}.", fabric_setup.num_links);
+        }
     } else {
         fabric_setup.num_links = 1;
     }
@@ -454,6 +483,10 @@ TestFabricSetup YamlConfigParser::parse_fabric_setup(const YAML::Node& fabric_se
         fabric_setup.use_vc2 = parse_scalar<bool>(fabric_setup_yaml["use_vc2"]);
     }
 
+    if (fabric_setup_yaml["host_rdma"]) {
+        fabric_setup.host_rdma = parse_scalar<bool>(fabric_setup_yaml["host_rdma"]);
+    }
+
     return fabric_setup;
 }
 
@@ -462,7 +495,7 @@ std::vector<ParsedTestConfig> expand_channel_trimming(std::vector<ParsedTestConf
     expanded.reserve(configs.size() * 2);
 
     for (auto& config : configs) {
-        if (config.fabric_setup.enable_channel_trimming) {
+        if (config.fabric_setup.enable_channel_trimming.value_or(false)) {
             auto capture_config = config;
             capture_config.channel_trimming_mode = ChannelTrimmingMode::CAPTURE;
             capture_config.parametrized_name = config.name + "_capture";
@@ -549,6 +582,20 @@ static bool fine_grained_contains_string(
     return std::find(vec.begin(), vec.end(), value) != vec.end();
 }
 
+// Returns true if the fine-grained ntype parametrization contains `ntype`.
+static bool fine_grained_contains_ntype(const ParsedTestConfig& test_config, const NocSendTypeSpec& ntype) {
+    if (!test_config.parametrization_params.has_value() || test_config.parametrization_params.value().empty()) {
+        return false;
+    }
+    const auto& params = test_config.parametrization_params.value();
+    auto it = params.find("ntype");
+    if (it == params.end() || !std::holds_alternative<std::vector<NocSendTypeSpec>>(it->second)) {
+        return false;
+    }
+    const auto& vec = std::get<std::vector<NocSendTypeSpec>>(it->second);
+    return std::find(vec.begin(), vec.end(), ntype) != vec.end();
+}
+
 static bool check_topology_filter(const ParsedTestConfig& test_config, const std::optional<std::string>& filter_value) {
     if (filter_value == "TorusX") {
         return test_config.fabric_setup.topology == tt::tt_fabric::Topology::Torus &&
@@ -607,24 +654,35 @@ static bool check_sync_filter(const ParsedTestConfig& test_config, const std::op
 
 static bool check_num_links_filter(
     const ParsedTestConfig& test_config, const std::optional<std::string>& filter_value, bool fine_grained) {
-    if (fine_grained && fine_grained_contains_uint(test_config, "num_links", stoi(filter_value.value()))) {
-        return true;
+    if (fine_grained) {
+        // num_links: max / all are resolved during build-time expansion; defer to the post-expansion
+        // filter, which compares against the resolved value.
+        if (test_config.fabric_setup.num_links_max ||
+            fine_grained_contains_uint(test_config, "num_links", kNumLinksAll)) {
+            return true;
+        }
+        if (fine_grained_contains_uint(test_config, "num_links", stoi(filter_value.value()))) {
+            return true;
+        }
     }
     return test_config.fabric_setup.num_links == stoi(filter_value.value());
 }
 
 static bool check_ntype_filter(
     ParsedTestConfig& test_config, const std::optional<std::string>& filter_value, bool fine_grained) {
-    if (fine_grained && fine_grained_contains_string(test_config, "ntype", filter_value.value())) {
+    // A filter value is a plain ntype name, so it matches that type without options.
+    const NocSendTypeSpec filter_ntype{.type = detail::noc_send_type_mapper.from_string(filter_value.value(), "ntype")};
+    if (fine_grained && fine_grained_contains_ntype(test_config, filter_ntype)) {
         return true;
     }
     // soft filter
-    std::optional<tt::tt_fabric::NocSendType> ntype =
-        detail::noc_send_type_mapper.from_string(filter_value.value(), "ntype");
+    const auto matches = [&](const ParsedTrafficPatternConfig& pattern) {
+        return pattern.ntype.has_value() && pattern.ntype.value() == filter_ntype;
+    };
     bool checker = false;
     for (const auto& sender : test_config.senders) {
         for (const auto& pattern : sender.patterns) {
-            if (pattern.ntype.has_value() && pattern.ntype.value() == ntype.value()) {
+            if (matches(pattern)) {
                 checker = true;
                 break;
             }
@@ -636,12 +694,12 @@ static bool check_ntype_filter(
                 std::remove_if(
                     sender.patterns.begin(),
                     sender.patterns.end(),
-                    [&](const auto& pattern) { return pattern.ntype.has_value() && pattern.ntype.value() != ntype; }),
+                    [&](const auto& pattern) { return pattern.ntype.has_value() && !matches(pattern); }),
                 sender.patterns.end());
         }
     }
     if (!checker && test_config.defaults.has_value() && test_config.defaults.value().ntype.has_value()) {
-        checker = test_config.defaults.value().ntype.value() == ntype.value();
+        checker = matches(test_config.defaults.value());
     }
     return checker;
 }
@@ -783,13 +841,44 @@ static bool check_mesh_scope_filter(ParsedTestConfig& test_config, const std::op
     return checker;
 }
 
+// gtest-style glob match: '*' matches any (possibly empty) sequence, '?' matches any single
+// character. Used for --filter name.<glob> when the value contains a '*'; otherwise callers do an
+// exact string comparison so e.g. `name.Mesh` never silently matches `MeshLooped_short`.
+static bool name_glob_match(const std::string& pattern, const std::string& str) {
+    size_t p = 0, s = 0;
+    size_t star = std::string::npos, s_after_star = 0;
+    while (s < str.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == str[s])) {
+            ++p;
+            ++s;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            s_after_star = s;
+        } else if (star != std::string::npos) {
+            p = star + 1;
+            s = ++s_after_star;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') {
+        ++p;
+    }
+    return p == pattern.size();
+}
+
 bool CmdlineParser::check_filter(ParsedTestConfig& test_config, bool fine_grained) {
     if (!filter_type.has_value()) {
         return true;
     }
     const std::string& type = filter_type.value();
     if (type == "name" || type == "Name") {
-        return test_config.name == filter_value;
+        // Exact match unless the filter value contains an explicit '*' (gtest-style glob).
+        const std::string& value = filter_value.value();
+        if (value.find('*') != std::string::npos) {
+            return name_glob_match(value, test_config.name);
+        }
+        return test_config.name == value;
     }
     if (type == "topology" || type == "Topology") {
         return check_topology_filter(test_config, filter_value);
@@ -918,7 +1007,11 @@ void CmdlineParser::print_help() {
         LogTest,
         "  --built-tests-dump-file <filename>           Specify the filename for the dumped tests. Default: "
         "built_tests.yaml.");
-    log_info(LogTest, "  --filter <testname>           Specify a filter for the test suite");
+    log_info(
+        LogTest,
+        "  --filter <type>.<value>                      Filter tests, e.g. name.LinearLooped_short, "
+        "topology.Mesh. For 'name', <value> is an exact match unless it contains a '*' (gtest-style "
+        "glob), e.g. name.'*_short', name.'FlowControl*'.");
     log_info(LogTest, "");
     log_info(LogTest, "Display Options:");
     log_info(
@@ -1025,17 +1118,220 @@ ParametrizationOptionsMap YamlConfigParser::parse_parametrization_params(const Y
     for (const auto& it : params_yaml) {
         std::string key = parse_scalar<std::string>(it.first);
         const auto& node = it.second;
+
+        // num_links: all expands to [1 .. platform max] at build time. The IsScalar() check
+        // routes the scalar form here; the sequence form (e.g. [1, 2, 4]) falls through below.
+        if (key == "num_links" && node.IsScalar()) {
+            const auto value = parse_scalar<std::string>(node);
+            TT_FATAL(
+                value == "all",
+                "Parametrization option 'num_links' scalar value must be 'all', got '{}'. Use a sequence "
+                "(e.g. [1, 2, 4]) for explicit values.",
+                value);
+            options[key] = std::vector<uint32_t>{kNumLinksAll};
+            continue;
+        }
+
         TT_FATAL(node.IsSequence(), "Parametrization option '{}' must be a sequence of values.", key);
 
-        if (key == "ftype" || key == "ntype") {
+        if (key == "ftype") {
             options[key] = parse_scalar_sequence<std::string>(node);
+        } else if (key == "ntype") {
+            std::vector<NocSendTypeSpec> values;
+            for (const auto& entry : node) {
+                for (auto& spec : parse_noc_send_type_specs(entry)) {
+                    TT_FATAL(
+                        std::find(values.begin(), values.end(), spec) == values.end(),
+                        "Parametrization option 'ntype' lists ntype '{}' more than once.",
+                        noc_send_type_label(spec));
+                    values.push_back(std::move(spec));
+                }
+            }
+            options[key] = std::move(values);
         } else if (key == "size" || key == "num_packets" || key == "num_links") {
-            options[key] = parse_scalar_sequence<uint32_t>(node);
+            auto values = parse_scalar_sequence<uint32_t>(node);
+            if (key == "num_links") {
+                // 0 is reserved as the kNumLinksAll sentinel; reject it as an explicit value so a
+                // literal [0] cannot silently collide with the "all" marker.
+                for (uint32_t value : values) {
+                    TT_FATAL(value >= 1, "Parametrization option 'num_links' values must be >= 1, got {}.", value);
+                }
+            }
+            options[key] = std::move(values);
         } else {
             TT_THROW("Unsupported parametrization parameter: {}", key);
         }
     }
     return options;
+}
+
+// An ntype option given as a list of values sweeps over them. 'chunk_weights' is a list itself, so it sweeps only
+// when given as a list of lists.
+static bool is_ntype_option_sweep(const std::string& key, const YAML::Node& value) {
+    if (!value.IsSequence()) {
+        return false;
+    }
+    return key != "chunk_weights" || (value.size() > 0 && value[0].IsSequence());
+}
+
+std::vector<NocSendTypeSpec> YamlConfigParser::parse_noc_send_type_specs(const YAML::Node& ntype_yaml) {
+    if (!ntype_yaml.IsMap()) {
+        return {parse_noc_send_type_spec(ntype_yaml)};
+    }
+
+    // Expand every option given as a list into one map per combination of values
+    std::vector<YAML::Node> combinations{YAML::Node(YAML::NodeType::Map)};
+    for (const auto& it : ntype_yaml) {
+        const auto key = parse_scalar<std::string>(it.first);
+        std::vector<YAML::Node> values;
+        if (key != "type" && is_ntype_option_sweep(key, it.second)) {
+            TT_FATAL(it.second.size() > 0, "ntype option '{}' lists no values.", key);
+            for (const auto& value : it.second) {
+                values.push_back(static_cast<const YAML::Node&>(value));
+            }
+        } else {
+            values.push_back(it.second);
+        }
+
+        std::vector<YAML::Node> expanded;
+        expanded.reserve(combinations.size() * values.size());
+        for (const auto& combination : combinations) {
+            for (const auto& value : values) {
+                YAML::Node next = YAML::Clone(combination);
+                next[key] = value;
+                expanded.push_back(std::move(next));
+            }
+        }
+        combinations = std::move(expanded);
+    }
+
+    std::vector<NocSendTypeSpec> specs;
+    specs.reserve(combinations.size());
+    for (const auto& combination : combinations) {
+        specs.push_back(parse_noc_send_type_spec(combination));
+    }
+    return specs;
+}
+
+NocSendTypeSpec YamlConfigParser::parse_noc_send_type_spec(const YAML::Node& ntype_yaml) {
+    if (ntype_yaml.IsScalar()) {
+        return NocSendTypeSpec{
+            .type = detail::noc_send_type_mapper.from_string(parse_scalar<std::string>(ntype_yaml), "ntype")};
+    }
+    TT_FATAL(
+        ntype_yaml.IsMap() && ntype_yaml["type"],
+        "An ntype must be a name or a map with a 'type' key, e.g. {{type: unicast_scatter_write, atomic_inc: true}}.");
+    for (const auto& it : ntype_yaml) {
+        const auto key = parse_scalar<std::string>(it.first);
+        TT_FATAL(
+            !is_ntype_option_sweep(key, it.second),
+            "ntype option '{}' lists several values; lists of option values are only supported in a "
+            "parametrization_params ntype sweep.",
+            key);
+    }
+
+    const auto type_name = parse_scalar<std::string>(ntype_yaml["type"]);
+    NocSendTypeSpec spec{.type = detail::noc_send_type_mapper.from_string(type_name, "ntype")};
+    const auto unsupported = [&](const std::string& key) {
+        TT_THROW("ntype option '{}' is not supported for ntype '{}'.", key, type_name);
+    };
+
+    if (spec.type == NocSendType::NOC_UNICAST_SCATTER_WRITE) {
+        ScatterWriteOptions options;
+        std::optional<uint32_t> chunks;
+        for (const auto& it : ntype_yaml) {
+            const auto key = parse_scalar<std::string>(it.first);
+            if (key == "type") {
+                continue;
+            }
+            if (key == "atomic_inc") {
+                options.atomic_inc = parse_scalar<bool>(it.second);
+            } else if (key == "flush") {
+                options.flush = parse_scalar<bool>(it.second);
+            } else if (key == "chunks") {
+                chunks = parse_scalar<uint32_t>(it.second);
+            } else if (key == "chunk_weights") {
+                TT_FATAL(it.second.IsSequence(), "ntype '{}': 'chunk_weights' must be a list.", type_name);
+                options.chunk_weights = parse_scalar_sequence<uint32_t>(it.second);
+            } else {
+                unsupported(key);
+            }
+        }
+
+        TT_FATAL(
+            !chunks.has_value() || options.chunk_weights.empty(),
+            "ntype '{}': set either 'chunks' or 'chunk_weights', not both.",
+            type_name);
+        if (chunks.has_value()) {
+            TT_FATAL(
+                chunks.value() >= NOC_SCATTER_WRITE_MIN_CHUNKS && chunks.value() <= NOC_SCATTER_WRITE_MAX_CHUNKS,
+                "ntype '{}': a scatter write has {} to {} chunks, got {}.",
+                type_name,
+                NOC_SCATTER_WRITE_MIN_CHUNKS,
+                NOC_SCATTER_WRITE_MAX_CHUNKS,
+                chunks.value());
+            options.chunk_weights.assign(chunks.value(), 1);
+        }
+        const auto num_chunks =
+            options.chunk_weights.empty() ? kDefaultScatterWriteChunks : options.chunk_weights.size();
+        TT_FATAL(
+            num_chunks >= NOC_SCATTER_WRITE_MIN_CHUNKS && num_chunks <= NOC_SCATTER_WRITE_MAX_CHUNKS,
+            "ntype '{}': a scatter write has {} to {} chunks, got {}.",
+            type_name,
+            NOC_SCATTER_WRITE_MIN_CHUNKS,
+            NOC_SCATTER_WRITE_MAX_CHUNKS,
+            num_chunks);
+        TT_FATAL(
+            std::all_of(
+                options.chunk_weights.begin(), options.chunk_weights.end(), [](uint32_t weight) { return weight > 0; }),
+            "ntype '{}': 'chunk_weights' must be positive.",
+            type_name);
+        // The fused header carries exactly two write chunks before the increment.
+        TT_FATAL(
+            !options.atomic_inc || num_chunks == NOC_SCATTER_WRITE_ATOMIC_INC_FUSED_WRITE_CHUNKS,
+            "ntype '{}': 'atomic_inc' supports exactly {} write chunks, got {}.",
+            type_name,
+            NOC_SCATTER_WRITE_ATOMIC_INC_FUSED_WRITE_CHUNKS,
+            num_chunks);
+        // The scatter flush applies to the trailing semaphore increment, so there is nothing to flush without it.
+        TT_FATAL(!options.flush || options.atomic_inc, "ntype '{}': 'flush' requires 'atomic_inc: true'.", type_name);
+
+        // The default chunk count with equal weights is the plain ntype, so it compares equal to it.
+        const bool equal_weights =
+            std::all_of(options.chunk_weights.begin(), options.chunk_weights.end(), [&](uint32_t weight) {
+                return weight == options.chunk_weights.front();
+            });
+        if (equal_weights) {
+            options.chunk_weights.assign(num_chunks == kDefaultScatterWriteChunks ? 0 : num_chunks, 1);
+        }
+        if (options != ScatterWriteOptions{}) {
+            spec.options = std::move(options);
+        }
+    } else if (spec.type == NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC) {
+        FusedAtomicIncOptions options;
+        for (const auto& it : ntype_yaml) {
+            const auto key = parse_scalar<std::string>(it.first);
+            if (key == "type") {
+                continue;
+            }
+            if (key == "flush") {
+                options.flush = parse_scalar<bool>(it.second);
+            } else {
+                unsupported(key);
+            }
+        }
+        if (options != FusedAtomicIncOptions{}) {
+            spec.options = options;
+        }
+    } else {
+        for (const auto& it : ntype_yaml) {
+            const auto key = parse_scalar<std::string>(it.first);
+            if (key != "type") {
+                unsupported(key);
+            }
+        }
+    }
+    return spec;
 }
 
 HighLevelPatternConfig YamlConfigParser::parse_high_level_pattern_config(const YAML::Node& pattern_yaml) {
@@ -1064,6 +1360,14 @@ HighLevelPatternConfig YamlConfigParser::parse_high_level_pattern_config(const Y
             "Unsupported mesh_scope: '{}'. Supported values are: all, intra_mesh, inter_mesh.",
             mesh_scope_str);
         config.mesh_scope = detail::mesh_scope_mapper.to_enum.at(mesh_scope_str);
+    }
+
+    if (pattern_yaml["vc_id"]) {
+        config.vc_id = parse_scalar<uint8_t>(pattern_yaml["vc_id"]);
+        TT_FATAL(
+            config.vc_id.value() == 0 || config.vc_id.value() == 2,
+            "vc_id must be 0 or 2, got {}",
+            config.vc_id.value());
     }
 
     return config;
@@ -1176,6 +1480,7 @@ SenderConfig TestConfigBuilder::resolve_sender_config(const ParsedSenderConfig& 
     resolved_sender.noc_id = parsed_sender.noc_id;
     resolved_sender.link_id = parsed_sender.link_id.value_or(0);
     resolved_sender.vc_id = parsed_sender.vc_id;
+    resolved_sender.source = parsed_sender.source;
 
     resolve_core_config(parsed_sender, resolved_sender);
 
@@ -1382,6 +1687,23 @@ std::vector<TestConfig> TestConfigBuilder::expand_high_level_patterns(ParsedTest
             }
         }
 
+        // The traffic source is a property of the whole sender: one a pattern (or the test defaults) names applies to
+        // the sender that pattern belongs to.
+        for (auto& sender : iteration_test.senders) {
+            for (const auto& pattern : sender.patterns) {
+                if (!sender.source.has_value() && pattern.source.has_value()) {
+                    sender.source = pattern.source;
+                }
+            }
+            if (!sender.source.has_value() && p_config.defaults.has_value()) {
+                sender.source = p_config.defaults->source;
+            }
+        }
+
+        // Resolve destination hop sentinels (max / full_mcast) from the global mesh shape now that the
+        // cluster is available, before any step that reads concrete hop values.
+        resolve_hop_sentinels(iteration_test);
+
         // After patterns are expanded, duplicate senders for different links if specified
         if (!expand_link_duplicates(iteration_test)) {
             // Test was skipped due to insufficient routing planes, continue to next iteration
@@ -1517,8 +1839,24 @@ std::vector<ParsedTestConfig> TestConfigBuilder::expand_parametrizations(const P
     std::vector<ParsedTestConfig> parametrized_configs;
     parametrized_configs.push_back(raw_config);
 
+    // Resolve fabric_setup.num_links: max now that the cluster is available.
+    if (parametrized_configs.back().fabric_setup.num_links_max) {
+        parametrized_configs.back().fabric_setup.num_links = route_manager_.get_max_num_links();
+    }
+
     if (raw_config.parametrization_params.has_value()) {
-        for (const auto& [param_name, values_variant] : raw_config.parametrization_params.value()) {
+        // Resolve parametrization_params.num_links: all to [1 .. platform max] now that the cluster is available.
+        ParametrizationOptionsMap resolved_params = raw_config.parametrization_params.value();
+        if (auto it = resolved_params.find("num_links"); it != resolved_params.end()) {
+            auto& values = std::get<std::vector<uint32_t>>(it->second);
+            if (values.size() == 1 && values.front() == kNumLinksAll) {
+                values.clear();
+                for (uint32_t n = 1; n <= route_manager_.get_max_num_links(); ++n) {
+                    values.push_back(n);
+                }
+            }
+        }
+        for (const auto& [param_name, values_variant] : resolved_params) {
             std::vector<ParsedTestConfig> next_level_configs;
 
             // Pre-calculate total size to avoid reallocations
@@ -1552,9 +1890,30 @@ std::vector<ParsedTestConfig> TestConfigBuilder::expand_parametrizations(const P
                         ParsedTrafficPatternConfig param_default;
                         if (param_name == "ftype") {
                             param_default.ftype = detail::chip_send_type_mapper.from_string(value, "ftype");
-                        } else if (param_name == "ntype") {
-                            param_default.ntype = detail::noc_send_type_mapper.from_string(value, "ntype");
                         }
+                        next_config.defaults = merge_patterns(
+                            current_config.defaults.value_or(ParsedTrafficPatternConfig{}), param_default);
+                    }
+                }
+                // Handle ntype parameters (plain names or maps with options)
+                else if (std::holds_alternative<std::vector<NocSendTypeSpec>>(values_variant)) {
+                    const auto& values = std::get<std::vector<NocSendTypeSpec>>(values_variant);
+                    for (const auto& value : values) {
+                        next_level_configs.emplace_back(current_config);
+                        auto& next_config = next_level_configs.back();
+                        // Explicitly preserve performance_test_mode
+                        next_config.performance_test_mode = current_config.performance_test_mode;
+
+                        // Initialize parametrized_name with original name if empty
+                        if (next_config.parametrized_name.empty()) {
+                            next_config.parametrized_name = next_config.name;
+                        }
+                        // Update parametrized name to include parameter name and value
+                        detail::append_with_separator(
+                            next_config.parametrized_name, "_", param_name, detail::noc_send_type_spec_name(value));
+
+                        ParsedTrafficPatternConfig param_default;
+                        param_default.ntype = value;
                         next_config.defaults = merge_patterns(
                             current_config.defaults.value_or(ParsedTrafficPatternConfig{}), param_default);
                     }
@@ -1599,7 +1958,8 @@ std::vector<ParsedTestConfig> TestConfigBuilder::expand_parametrizations(const P
     return parametrized_configs;
 }
 
-void TestConfigBuilder::validate_pattern(const TrafficPatternConfig& pattern, const TestConfig& test) const {
+void TestConfigBuilder::validate_pattern(
+    const TrafficPatternConfig& pattern, const SenderConfig& sender, const TestConfig& test) const {
     // 1. Validate destination ambiguity
     TT_FATAL(
         pattern.destination.has_value(),
@@ -1616,15 +1976,52 @@ void TestConfigBuilder::validate_pattern(const TrafficPatternConfig& pattern, co
         test.name);
 
     // 2. Validate atomic-related fields
-    if (pattern.ntype.has_value() && pattern.ntype.value() == NocSendType::NOC_UNICAST_WRITE) {
+    if (pattern.ntype.has_value() && pattern.ntype->type == NocSendType::NOC_UNICAST_WRITE) {
         TT_FATAL(
             !pattern.atomic_inc_val.has_value(),
             "Test '{}': 'atomic_inc_val' should not be specified for 'unicast_write' ntype.",
             test.name);
     }
+    if (pattern.ntype.has_value()) {
+        const auto& ntype = pattern.ntype.value();
+        const bool options_match_type = std::holds_alternative<std::monostate>(ntype.options) ||
+                                        (std::holds_alternative<ScatterWriteOptions>(ntype.options) &&
+                                         ntype.type == NocSendType::NOC_UNICAST_SCATTER_WRITE) ||
+                                        (std::holds_alternative<FusedAtomicIncOptions>(ntype.options) &&
+                                         ntype.type == NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC);
+        TT_FATAL(
+            options_match_type,
+            "Test '{}': ntype options '{}' do not belong to ntype {}.",
+            test.name,
+            noc_send_type_label(ntype),
+            ntype.type);
+    }
+    const bool fused_write_atomic_inc =
+        pattern.ntype.has_value() && (pattern.ntype->type == NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC ||
+                                      (pattern.ntype->type == NocSendType::NOC_UNICAST_SCATTER_WRITE &&
+                                       pattern.ntype->options_or_default<ScatterWriteOptions>().atomic_inc));
+    if (fused_write_atomic_inc && pattern.atomic_inc_val.has_value()) {
+        // The receiver validates a packet once the semaphore reaches its expected value, which a zero increment
+        // satisfies before any payload arrives.
+        TT_FATAL(
+            pattern.atomic_inc_val.value() > 0,
+            "Test '{}': 'atomic_inc_val' must be positive for a fused write + atomic inc.",
+            test.name);
+    }
+    if (pattern.ntype.has_value() && pattern.ntype->type == NocSendType::NOC_UNICAST_SCATTER_WRITE &&
+        pattern.ntype->options_or_default<ScatterWriteOptions>().atomic_inc && pattern.atomic_inc_val.has_value()) {
+        // The fused scatter header carries the increment in a 16-bit chunk-size field.
+        TT_FATAL(
+            pattern.atomic_inc_val.value() <= std::numeric_limits<uint16_t>::max(),
+            "Test '{}': 'atomic_inc_val' {} does not fit the 16-bit increment of a scatter write with 'atomic_inc'.",
+            test.name,
+            pattern.atomic_inc_val.value());
+    }
 
-    // 3. Validate payload size
-    if (pattern.size.has_value()) {
+    // 3. Validate payload size. The host_rdma service splits a request into packets itself.
+    if (sender.is_host_rdma()) {
+        validate_host_rdma_pattern(pattern, sender, test);
+    } else if (pattern.size.has_value()) {
         const uint32_t max_payload_size = this->device_info_provider_.get_max_payload_size_bytes();
         TT_FATAL(
             pattern.size.value() <= max_payload_size,
@@ -1633,6 +2030,59 @@ void TestConfigBuilder::validate_pattern(const TrafficPatternConfig& pattern, co
             pattern.size.value(),
             max_payload_size);
     }
+}
+
+void TestConfigBuilder::validate_host_rdma_pattern(
+    const TrafficPatternConfig& pattern, const SenderConfig& sender, const TestConfig& test) const {
+    TT_FATAL(
+        test.fabric_setup.host_rdma,
+        "Test '{}': 'source: host_rdma' on device {} needs 'host_rdma: true' in fabric_setup.",
+        test.name,
+        sender.device);
+    TT_FATAL(
+        pattern.ftype.has_value() && pattern.ftype.value() == ChipSendType::CHIP_UNICAST,
+        "Test '{}': 'source: host_rdma' on device {} supports 'ftype: unicast' only.",
+        test.name,
+        sender.device);
+    // One request is one receiver packet: a write whose completion adds to the receiver's counter.
+    TT_FATAL(
+        pattern.ntype.has_value() && pattern.ntype->type == NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC,
+        "Test '{}': 'source: host_rdma' on device {} supports 'ntype: fused_atomic_inc' only.",
+        test.name,
+        sender.device);
+    TT_FATAL(
+        pattern.size.has_value() && pattern.size.value() > 0 && pattern.size.value() % 16 == 0,
+        "Test '{}': a host_rdma request size must be a positive multiple of 16 bytes, got {}.",
+        test.name,
+        pattern.size.value_or(0));
+    // 'skip_packet_validation' is supported: it builds the receiver without its payload check and measures nothing.
+    TT_FATAL(
+        test.performance_test_mode == PerformanceTestMode::NONE,
+        "Test '{}': 'source: host_rdma' is not supported in benchmark or latency mode.",
+        test.name);
+    TT_FATAL(
+        !test.global_sync,
+        "Test '{}': 'source: host_rdma' is not supported with 'sync: true'.",
+        test.name);
+    TT_FATAL(
+        !sender.use_vc2(), "Test '{}': 'source: host_rdma' requests travel on VC0, not 'vc_id: 2'.", test.name);
+    // The service picks the router toward a destination itself, so a flow cannot be put on a chosen link.
+    TT_FATAL(
+        test.fabric_setup.num_links == 1 && sender.link_id == 0,
+        "Test '{}': 'source: host_rdma' supports 'num_links: 1' and link 0 only (got num_links {}, link {}).",
+        test.name,
+        test.fabric_setup.num_links,
+        sender.link_id);
+    // The host counts completed requests in the receiver's 32-bit counter, which every request adds atomic_inc_val
+    // to (1 when unset).
+    const uint32_t atomic_inc_val = pattern.atomic_inc_val.value_or(1);
+    const uint64_t total_increment = static_cast<uint64_t>(pattern.num_packets.value_or(0)) * atomic_inc_val;
+    TT_FATAL(
+        total_increment <= std::numeric_limits<uint32_t>::max(),
+        "Test '{}': {} host_rdma requests with 'atomic_inc_val: {}' overflow the receiver's 32-bit counter.",
+        test.name,
+        pattern.num_packets.value_or(0),
+        atomic_inc_val);
 }
 
 void TestConfigBuilder::validate_chip_unicast(
@@ -1701,7 +2151,7 @@ void TestConfigBuilder::validate_sync_pattern(
     }
 
     TT_FATAL(
-        pattern.ntype.has_value() && pattern.ntype.value() == NocSendType::NOC_UNICAST_ATOMIC_INC,
+        pattern.ntype.has_value() && pattern.ntype->type == NocSendType::NOC_UNICAST_ATOMIC_INC,
         "Test '{}': Line sync pattern for sender on device {} must use NOC_UNICAST_ATOMIC_INC.",
         test.name,
         sender.device);
@@ -1722,7 +2172,7 @@ void TestConfigBuilder::validate_sync_pattern(
 void TestConfigBuilder::validate_test(const TestConfig& test) const {
     for (const auto& sender : test.senders) {
         for (const auto& pattern : sender.patterns) {
-            validate_pattern(pattern, test);
+            validate_pattern(pattern, sender, test);
 
             if (pattern.ftype.value() == ChipSendType::CHIP_UNICAST) {
                 validate_chip_unicast(pattern, sender, test);
@@ -1759,24 +2209,32 @@ void TestConfigBuilder::validate_test(const TestConfig& test) const {
 
 void TestConfigBuilder::expand_patterns_into_test(
     ParsedTestConfig& test, const std::vector<HighLevelPatternConfig>& patterns, uint32_t iteration_idx) {
-    const auto& defaults = test.defaults.value_or(ParsedTrafficPatternConfig{});
+    const auto& test_defaults = test.defaults.value_or(ParsedTrafficPatternConfig{});
 
     for (const auto& pattern : patterns) {
         if (pattern.iterations.has_value() && iteration_idx >= pattern.iterations.value()) {
             continue;
         }
 
+        // Fold per-pattern overrides into the config passed to expanders.
+        ParsedTrafficPatternConfig defaults = test_defaults;
+        if (pattern.vc_id.has_value()) {
+            defaults.vc_id = pattern.vc_id;
+        }
+
         if (pattern.type == "all_to_all") {
             if (defaults.ftype == ChipSendType::CHIP_UNICAST) {
                 expand_one_or_all_to_all_unicast(test, defaults, HighLevelTrafficPattern::AllToAll, pattern.mesh_scope);
             } else {
-                expand_one_or_all_to_all_multicast(test, defaults, HighLevelTrafficPattern::AllToAll);
+                expand_one_or_all_to_all_multicast(
+                    test, defaults, HighLevelTrafficPattern::AllToAll, pattern.mesh_scope);
             }
         } else if (pattern.type == "one_to_all") {
             if (defaults.ftype == ChipSendType::CHIP_UNICAST) {
                 expand_one_or_all_to_all_unicast(test, defaults, HighLevelTrafficPattern::OneToAll, pattern.mesh_scope);
             } else {
-                expand_one_or_all_to_all_multicast(test, defaults, HighLevelTrafficPattern::OneToAll);
+                expand_one_or_all_to_all_multicast(
+                    test, defaults, HighLevelTrafficPattern::OneToAll, pattern.mesh_scope);
             }
         } else if (pattern.type == "all_to_one") {
             expand_all_to_one_unicast(test, defaults, iteration_idx);
@@ -2029,7 +2487,7 @@ bool TestConfigBuilder::should_skip_test_for_disabled_mesh_passthrough(const Par
 void TestConfigBuilder::expand_all_devices_uniform_pattern(
     ParsedTestConfig& test, const ParsedTrafficPatternConfig& base_pattern) {
     log_debug(LogTest, "Expanding all_devices_uniform_pattern for test: {}", test.name);
-    std::vector<FabricNodeId> devices = device_info_provider_.get_local_node_ids();
+    std::vector<FabricNodeId> devices = device_info_provider_.get_global_node_ids();
     TT_FATAL(!devices.empty(), "Cannot expand all_devices_uniform_pattern because no devices were found.");
 
     for (const auto& src_node : devices) {
@@ -2039,9 +2497,21 @@ void TestConfigBuilder::expand_all_devices_uniform_pattern(
 }
 
 void TestConfigBuilder::expand_one_or_all_to_all_multicast(
-    ParsedTestConfig& test, const ParsedTrafficPatternConfig& base_pattern, HighLevelTrafficPattern pattern_type) {
+    ParsedTestConfig& test,
+    const ParsedTrafficPatternConfig& base_pattern,
+    HighLevelTrafficPattern pattern_type,
+    MeshTrafficScope mesh_scope) {
     const char* pattern_name = (pattern_type == HighLevelTrafficPattern::OneToAll) ? "one_to_all" : "all_to_all";
     log_debug(LogTest, "Expanding {}_multicast pattern for test: {}", pattern_name, test.name);
+    if (mesh_scope == MeshTrafficScope::INTER_MESH) {
+        log_warning(
+            LogTest,
+            "{}_multicast requested with mesh_scope 'inter_mesh'; multicast cannot cross mesh boundaries, so no "
+            "traffic will be generated.",
+            pattern_name);
+        return;
+    }
+
     std::vector<FabricNodeId> devices = device_info_provider_.get_global_node_ids();
     TT_FATAL(!devices.empty(), "Cannot expand {}_multicast because no devices were found.", pattern_name);
 
@@ -2196,8 +2666,9 @@ void TestConfigBuilder::expand_full_or_half_ring_unicast_or_multicast(
             }
         } else {
             for (uint32_t dim = 0; dim < this->route_manager_.get_num_mesh_dims(); ++dim) {
-                // Skip dimensions with only one device
-                if (this->route_manager_.get_mesh_shape()[dim] < 2) {
+                // A collapsed torus axis has no distinct wrap peer, so it cannot carry a ring multicast.
+                if (this->route_manager_.get_mesh_shape()[dim] < 2 ||
+                    this->route_manager_.is_degenerate_torus_axis(dim)) {
                     continue;
                 }
 
@@ -2261,11 +2732,12 @@ std::pair<std::vector<TrafficPatternConfig>, uint32_t> TestConfigBuilder::create
     // patterns separately
     base_sync_pattern.ftype = topology == tt::tt_fabric::Topology::NeighborExchange
                                   ? ChipSendType::CHIP_UNICAST
-                                  : ChipSendType::CHIP_MULTICAST;   // Global sync across devices
-    base_sync_pattern.ntype = NocSendType::NOC_UNICAST_ATOMIC_INC;  // Sync signal via atomic increment
-    base_sync_pattern.size = 0;                                     // No payload, just sync signal
-    base_sync_pattern.num_packets = 1;                              // Single sync signal
-    base_sync_pattern.atomic_inc_val = 1;                           // Increment by 1
+                                  : ChipSendType::CHIP_MULTICAST;  // Global sync across devices
+    // Sync signal via atomic increment
+    base_sync_pattern.ntype = NocSendTypeSpec{.type = NocSendType::NOC_UNICAST_ATOMIC_INC};
+    base_sync_pattern.size = 0;            // No payload, just sync signal
+    base_sync_pattern.num_packets = 1;     // Single sync signal
+    base_sync_pattern.atomic_inc_val = 1;  // Increment by 1
 
     // Cardinal-direction sync (N/S/E/W). Z-link sync is appended below because
     // the cardinal hop map is keyed by direction and would collapse multi-Z.
@@ -2446,6 +2918,7 @@ void TestConfigBuilder::split_senders_by_direction_for_benchmark(ParsedTestConfi
                 split_sender.noc_id = sender.noc_id;
                 split_sender.link_id = sender.link_id;
                 split_sender.vc_id = sender.vc_id;
+                split_sender.source = sender.source;
                 split_sender.patterns = std::move(patterns);
                 new_senders.push_back(std::move(split_sender));
             }
@@ -2453,6 +2926,33 @@ void TestConfigBuilder::split_senders_by_direction_for_benchmark(ParsedTestConfi
     }
 
     test.senders = std::move(new_senders);
+}
+
+void TestConfigBuilder::resolve_hop_sentinels(ParsedTestConfig& test) {
+    for (auto& sender : test.senders) {
+        FabricNodeId src_node = resolve_device_identifier(sender.device, device_info_provider_);
+        for (auto& pattern : sender.patterns) {
+            if (!pattern.destination.has_value()) {
+                continue;
+            }
+            auto& dest = pattern.destination.value();
+            if (dest.full_mcast_hops) {
+                dest.hops = route_manager_.get_full_mcast_hops(src_node);
+                dest.full_mcast_hops = false;
+            } else if (dest.hops.has_value()) {
+                for (auto& [dir, count] : dest.hops.value()) {
+                    if (count == kHopsMax) {
+                        TT_FATAL(
+                            dir == RoutingDirection::N || dir == RoutingDirection::S || dir == RoutingDirection::E ||
+                                dir == RoutingDirection::W,
+                            "destination.hops: 'max' is only supported for N/S/E/W (got {})",
+                            enchantum::to_string(dir));
+                        count = route_manager_.get_full_line_mcast_hops(dir);
+                    }
+                }
+            }
+        }
+    }
 }
 
 bool TestConfigBuilder::expand_link_duplicates(ParsedTestConfig& test) {
@@ -2493,8 +2993,9 @@ void TestConfigBuilder::resolve_missing_params(ParsedTestConfig& test) {
                         get_random_choice<ChipSendType>({ChipSendType::CHIP_UNICAST, ChipSendType::CHIP_MULTICAST});
                 }
                 if (!pattern.ntype.has_value()) {
-                    pattern.ntype = get_random_choice<NocSendType>(
-                        {NocSendType::NOC_UNICAST_WRITE, NocSendType::NOC_UNICAST_ATOMIC_INC});
+                    pattern.ntype = NocSendTypeSpec{
+                        .type = get_random_choice<NocSendType>(
+                            {NocSendType::NOC_UNICAST_WRITE, NocSendType::NOC_UNICAST_ATOMIC_INC})};
                 }
                 if (!pattern.size.has_value()) {
                     pattern.size = get_random_in_range(64, 2048);
@@ -2527,7 +3028,7 @@ void TestConfigBuilder::resolve_missing_params(ParsedTestConfig& test) {
                     pattern.ftype = ChipSendType::CHIP_UNICAST;
                 }
                 if (!pattern.ntype.has_value()) {
-                    pattern.ntype = NocSendType::NOC_UNICAST_WRITE;
+                    pattern.ntype = NocSendTypeSpec{.type = NocSendType::NOC_UNICAST_WRITE};
                 }
                 if (!pattern.size.has_value()) {
                     pattern.size = 1024;  // Default from cmdline parser
@@ -2644,6 +3145,31 @@ std::string YamlTestConfigSerializer::to_string(NocSendType ntype) {
     return detail::noc_send_type_mapper.to_string(ntype, "NocSendType");
 }
 
+void YamlTestConfigSerializer::to_yaml(YAML::Emitter& out, const NocSendTypeSpec& spec) {
+    if (std::holds_alternative<std::monostate>(spec.options)) {
+        out << to_string(spec.type);
+        return;
+    }
+    out << YAML::Flow << YAML::BeginMap;
+    out << YAML::Key << "type" << YAML::Value << to_string(spec.type);
+    if (const auto* scatter = std::get_if<ScatterWriteOptions>(&spec.options)) {
+        if (!scatter->chunk_weights.empty()) {
+            out << YAML::Key << "chunk_weights" << YAML::Value << YAML::Flow << scatter->chunk_weights;
+        }
+        if (scatter->atomic_inc) {
+            out << YAML::Key << "atomic_inc" << YAML::Value << true;
+        }
+        if (scatter->flush) {
+            out << YAML::Key << "flush" << YAML::Value << true;
+        }
+    } else if (const auto* fused = std::get_if<FusedAtomicIncOptions>(&spec.options)) {
+        if (fused->flush) {
+            out << YAML::Key << "flush" << YAML::Value << true;
+        }
+    }
+    out << YAML::EndMap;
+}
+
 std::string YamlTestConfigSerializer::to_string(RoutingDirection dir) {
     return detail::routing_direction_mapper.to_string(dir, "RoutingDirection");
 }
@@ -2669,7 +3195,8 @@ void YamlTestConfigSerializer::to_yaml(YAML::Emitter& out, const TrafficPatternC
     }
     if (config.ntype) {
         out << YAML::Key << "ntype";
-        out << YAML::Value << to_string(config.ntype.value());
+        out << YAML::Value;
+        to_yaml(out, config.ntype.value());
     }
     if (config.size) {
         out << YAML::Key << "size";
@@ -2713,6 +3240,11 @@ void YamlTestConfigSerializer::to_yaml(YAML::Emitter& out, const SenderConfig& c
 
     if (config.vc_id.has_value() && config.vc_id.value() != 0) {
         out << YAML::Key << "vc_id" << YAML::Value << static_cast<int>(config.vc_id.value());
+    }
+
+    if (config.is_host_rdma()) {
+        out << YAML::Key << "source" << YAML::Value
+            << detail::traffic_source_mapper.to_string(TrafficSource::HostRdma, "TrafficSource");
     }
 
     out << YAML::Key << "patterns";
@@ -2819,8 +3351,11 @@ void YamlTestConfigSerializer::to_yaml(YAML::Emitter& out, const AllocatorPolici
     out << YAML::Key << "receiver";
     out << YAML::Value;
     to_yaml(out, policies.receiver_config);
-    out << YAML::Key << "default_payload_chunk_size";
-    out << YAML::Value << policies.default_payload_chunk_size;
+    // Only a yaml-set chunk size round-trips: a computed one would pin the rings on re-read instead of filling L1.
+    if (policies.payload_chunk_size_from_yaml) {
+        out << YAML::Key << "default_payload_chunk_size";
+        out << YAML::Value << policies.default_payload_chunk_size;
+    }
     out << YAML::EndMap;
 }
 
@@ -2842,11 +3377,14 @@ void YamlTestConfigSerializer::to_yaml(YAML::Emitter& out, const TestFabricSetup
     }
     out << YAML::Key << "num_links";
     out << YAML::Value << config.num_links;
-    if (config.enable_channel_trimming) {
-        out << YAML::Key << "enable_channel_trimming" << YAML::Value << true;
+    if (config.enable_channel_trimming.has_value()) {
+        out << YAML::Key << "enable_channel_trimming" << YAML::Value << *config.enable_channel_trimming;
     }
     if (config.use_vc2) {
         out << YAML::Key << "use_vc2" << YAML::Value << true;
+    }
+    if (config.host_rdma) {
+        out << YAML::Key << "host_rdma" << YAML::Value << true;
     }
     out << YAML::EndMap;
 }

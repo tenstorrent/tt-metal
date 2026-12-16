@@ -6,10 +6,10 @@
 
 # C++ bindings from _ttml.modules
 # Use _ttml directly (compiled .so has no __path__, so .._ttml fails)
-from _ttml.modules import InferenceMode, ModuleBase, RunMode
+from _ttml.modules import ModuleBase, RunMode
 
 # Python implementations
-from .embedding import Embedding
+from .embedding import Embedding, FeatureParallelEmbedding, VocabParallelEmbedding
 from .linear import LinearLayer, ColumnParallelLinear, RowParallelLinear
 from .lora import LoraConfig, LoraLinear, LoraColumnParallelLinear, LoraRowParallelLinear, LoraModel
 from .module_base import AbstractModuleBase, ModuleDict, ModuleList
@@ -17,7 +17,6 @@ from .parameter import Buffer, Parameter, TensorMetadata
 
 __all__ = [
     # C++ bindings
-    "InferenceMode",
     "ModuleBase",
     "RunMode",
     # Python classes
@@ -26,6 +25,7 @@ __all__ = [
     "AbstractModuleBase",
     "Buffer",
     "Embedding",
+    "FeatureParallelEmbedding",
     "LinearLayer",
     "LoraColumnParallelLinear",
     "LoraConfig",
@@ -36,4 +36,5 @@ __all__ = [
     "ModuleList",
     "Parameter",
     "TensorMetadata",
+    "VocabParallelEmbedding",
 ]

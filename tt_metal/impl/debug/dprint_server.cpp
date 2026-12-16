@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -29,16 +30,15 @@
 #include "context/metal_env_accessor.hpp"
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
-#include <umd/device/types/core_coordinates.hpp>
-#include <umd/device/soc_descriptor.hpp>
-#include <umd/device/types/xy_pair.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
+#include <tt-umd/types/xy_pair.hpp>
 
-#include "core_coord.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "debug_helpers.hpp"
 #include "dprint_server.hpp"
 #include "dprint_parser.hpp"
 #include "fmt/base.h"
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "hostdev/device_print_common.h"
 #include "hostdev/device_print_structures.h"
 #include "hostdevcommon/dprint_common.h"
@@ -90,16 +90,16 @@ namespace {
 string logfile_path = "generated/dprint/";
 
 string GetRiscName(
-    const tt::Cluster& cluster,
-    const tt_metal::Hal& hal,
+    tt_metal::MetalEnvImpl& env,
     ChipId device_id,
     const umd::CoreDescriptor& logical_core,
     int risc_id,
     bool abbreviated = false) {
-    CoreCoord virtual_core =
+    const auto& cluster = env.get_cluster();
+    tt::tt_metal::CoreCoord virtual_core =
         cluster.get_virtual_coordinate_from_logical_coordinates(device_id, logical_core.coord, logical_core.type);
-    auto programmable_core_type = llrt::get_core_type(device_id, virtual_core);
-    return hal.get_processor_class_name(programmable_core_type, risc_id, abbreviated);
+    auto programmable_core_type = llrt::get_core_type(env, device_id, virtual_core);
+    return env.get_hal().get_processor_class_name(programmable_core_type, risc_id, abbreviated);
 }
 
 inline bool RiscEnabled(
@@ -107,6 +107,12 @@ inline bool RiscEnabled(
     const auto& processors = rtoptions.get_feature_processors(tt::llrt::RunTimeDebugFeatureDprint);
     return processors.contains(core_type, risc_index);
 }
+
+// Quasar DevicePrintMemoryLayout (tt_metal/hw/inc/internal/tt-2xx/quasar/device_print_mem.h) lays out two
+// contiguous sub-buffers: buffer_triscs (buffer_size_triscs) then buffer_dms (buffer_size_dms). The host
+// DPRINT server must use the same split when locating compute vs DM print regions in L1.
+constexpr uint16_t kQuasarDprintComputeSubbufferSize = 3264;  // buffer_size_triscs
+constexpr uint16_t kQuasarDprintDmSubbufferSize = 1632;       // buffer_size_dms
 
 // A null stream for when the print server is muted.
 class NullBuffer : public std::streambuf {
@@ -121,7 +127,7 @@ std::ostream null_stream(&null_buffer);
 void WriteInitMagic(
     tt::Cluster& cluster,
     ChipId device_id,
-    const CoreCoord& virtual_core,
+    const tt::tt_metal::CoreCoord& virtual_core,
     const tt::tt_metal::DPrintBufferInfo& buffer_info,
     bool enabled) {
     // TODO(AP): this could use a cleanup - need a different mechanism to know if a kernel is running on device.
@@ -167,6 +173,7 @@ public:
     void attach_devices();
     void detach_devices();
     void clear_log_file();
+    void reset_for_new_run();
     bool reads_dispatch_cores(ChipId device_id) { return device_reads_dispatch_cores_[device_id]; }
     bool hang_detected() { return server_killed_due_to_hang_; }
 
@@ -189,7 +196,7 @@ public:
         const auto& hal = env_.get_hal();
         auto virtual_core =
             cluster.get_virtual_coordinate_from_logical_coordinates(device_id, print_core.coord, print_core.type);
-        auto programmable_core_type = llrt::get_core_type(device_id, virtual_core);
+        auto programmable_core_type = llrt::get_core_type(env_, device_id, virtual_core);
         const uint64_t structure_address =
             hal.get_dev_noc_addr(programmable_core_type, HalL1MemAddrType::DPRINT_BUFFERS);
         const uint32_t structure_size = hal.get_dev_size(programmable_core_type, HalL1MemAddrType::DPRINT_BUFFERS);
@@ -202,9 +209,14 @@ public:
         // uint8_t risc_state[processor_count]; // Rounded up to nearest word
         // uint32_t lock;
         // byte print_buffer[remaining buffer];
-        auto make_buffer = [](uint64_t address, uint16_t size, uint16_t processor_count, uint16_t processor_offset) {
+        const bool quasar_layout = hal.get_arch() == tt::ARCH::QUASAR;
+        auto make_buffer = [quasar_layout](
+                               uint64_t address, uint16_t size, uint16_t processor_count, uint16_t processor_offset) {
             const uint16_t risc_state_bytes = ((processor_count + 3) / 4) * 4;
-            const uint16_t buffer_offset = 8u + risc_state_bytes + sizeof(uint32_t);
+            // Quasar isolates the lock on its own 64-byte line.
+            const uint16_t buffer_offset = quasar_layout
+                                               ? static_cast<uint16_t>(DEVICE_PRINT_QUASAR_AUX_BYTES)
+                                               : static_cast<uint16_t>(8u + risc_state_bytes + sizeof(uint32_t));
             const uint16_t buffer_size = size - buffer_offset;
             return DPrintBufferInfo{address, size, 0, buffer_offset, buffer_size, processor_count, processor_offset};
         };
@@ -217,17 +229,21 @@ public:
                 programmable_core_type, static_cast<uint32_t>(HalProcessorClassType::DM)));
             const uint16_t compute_count = static_cast<uint16_t>(hal.get_processor_types_count(
                 programmable_core_type, static_cast<uint32_t>(HalProcessorClassType::COMPUTE)));
-            const uint16_t compute_size = 3264;
-            const uint16_t dm_size = 1632;
             TT_FATAL(
-                static_cast<uint32_t>(compute_size) + dm_size == structure_size,
+                static_cast<uint32_t>(kQuasarDprintComputeSubbufferSize) + kQuasarDprintDmSubbufferSize ==
+                    structure_size,
                 "Quasar TENSIX DPRINT buffer split (compute {} + DM {}) doesn't match region size {}",
-                compute_size,
-                dm_size,
+                kQuasarDprintComputeSubbufferSize,
+                kQuasarDprintDmSubbufferSize,
                 structure_size);
             return {
-                make_buffer(structure_address, compute_size, compute_count, dm_count),
-                make_buffer(structure_address + compute_size, dm_size, dm_count, 0),
+                make_buffer(
+                    structure_address, kQuasarDprintComputeSubbufferSize, compute_count, dm_count),
+                make_buffer(
+                    structure_address + kQuasarDprintComputeSubbufferSize,
+                    kQuasarDprintDmSubbufferSize,
+                    dm_count,
+                    0),
             };
         }
 
@@ -247,9 +263,12 @@ private:
         std::shared_ptr<DevicePrintParser> firmware_elf_parser;
         std::string kernel_elf_path;
         std::shared_ptr<DevicePrintParser> kernel_elf_parser;
+        // The kernel's and the firmware's unfinished lines, kept apart so that neither splits a line of the other.
         std::string message_buffer;
+        std::string firmware_message_buffer;
         std::optional<std::string> line_prefix;
         int last_loaded_kernel_id = -1;
+        bool warned_missing_parser = false;
     };
 
     std::map<RiscKey, RiscData, RiscKeyComparator> risc_data_;
@@ -290,6 +309,11 @@ private:
 
     ofstream* outfile_ = nullptr;  // non-cout
     ostream* stream_ = nullptr;    // either == outfile_ or is &cout
+    std::mutex print_state_lock_;
+
+    // Opens (or re-opens) the output stream(s) per the current RTOptions.
+    // REQUIRES print_state_lock_ to be held.
+    void reconfigure_output();
 
     // For printing each risc's dprint to a separate file, a map from {device id, core, risc index} to files.
     std::map<RiscKey, ofstream*, RiscKeyComparator> risc_to_file_stream_;
@@ -317,6 +341,10 @@ private:
     // Direct per-core L1 polling. Used as the fallback when dispatch_s aggregation is unavailable.
     bool poll_device_print_data_l1(ChipId device_id, const std::vector<umd::CoreDescriptor>& logical_cores);
 
+    // Waits until each running dispatch_s aggregator has finished two full passes, so whatever
+    // the kernels left in L1 has reached DRAM. Throws if one hasn't by the deadline.
+    void await_dispatch_full_passes(std::chrono::steady_clock::time_point deadline);
+
     // Returns the stream that the dprint data should be output to. Can be auto-generated files, the user-selected file,
     // stdout, or nothing.
     ostream* get_output_stream(const RiscKey& risc_key);
@@ -341,7 +369,7 @@ void DPrintServer::Impl::print_buffer_data(
     const auto& hal = env_.get_hal();
     auto virtual_core =
         cluster.get_virtual_coordinate_from_logical_coordinates(device_id, logical_core.coord, logical_core.type);
-    auto programmable_core_type = llrt::get_core_type(device_id, virtual_core);
+    auto programmable_core_type = llrt::get_core_type(env_, device_id, virtual_core);
     uint32_t risc_count = env_.get_hal().get_num_risc_processors(programmable_core_type);
     uint32_t programmable_core_type_idx = hal.get_programmable_core_type_index(programmable_core_type);
     DevicePrintParser::FormatMessageBuffer format_message_buffer;
@@ -433,12 +461,11 @@ void DPrintServer::Impl::print_buffer_data(
                     // Find firmware elf path from BuildEnvManager.
                     auto [processor_class, processor_type_idx] =
                         hal.get_processor_class_and_type_from_index(programmable_core_type, header->risc_id);
-                    auto firmware_elf_path = BuildEnvManager::get_instance(context_->get_context_id())
-                                                 .get_firmware_binary_path(
-                                                     device_id,
-                                                     programmable_core_type_idx,
-                                                     static_cast<uint32_t>(processor_class),
-                                                     processor_type_idx);
+                    auto firmware_elf_path = context_->build_env_manager().get_firmware_binary_path(
+                        device_id,
+                        programmable_core_type_idx,
+                        static_cast<uint32_t>(processor_class),
+                        processor_type_idx);
 
                     risc_data.firmware_elf_path = firmware_elf_path;
                     risc_data.firmware_elf_parser = DevicePrintParser::get_parser_for_elf(firmware_elf_path);
@@ -468,8 +495,9 @@ void DPrintServer::Impl::print_buffer_data(
                 auto formatted_message =
                     elf_parser->format_message(header->info_id, payload_bytes, format_message_buffer);
                 if (!formatted_message.empty()) {
-                    // Append onto any buffered partial line and work in message_buffer;
-                    std::string& buffer = risc_data.message_buffer;
+                    // Append onto any buffered partial line of the same source (kernel or firmware) and work there;
+                    std::string& buffer =
+                        header->is_kernel ? risc_data.message_buffer : risc_data.firmware_message_buffer;
                     buffer.append(formatted_message);
 
                     // DEVICE_PRINT will output '\r' when it wants to open a new line without
@@ -496,12 +524,16 @@ void DPrintServer::Impl::print_buffer_data(
                                 const string& device_id_str = to_string(device_id);
                                 const string& core_coord_str = logical_core.coord.str();
                                 const string& risc_name =
-                                    GetRiscName(cluster, hal, device_id, logical_core, header->risc_id, true);
+                                    GetRiscName(env_, device_id, logical_core, header->risc_id, true);
                                 line_prefix = fmt::format("{}:{}:{}: ", device_id_str, core_coord_str, risc_name);
                             }
                             risc_data.line_prefix = line_prefix;
                         } else {
                             line_prefix = risc_data.line_prefix.value();
+                        }
+                        if (!header->is_kernel &&
+                            env_.get_rtoptions().get_feature_tag_firmware(tt::llrt::RunTimeDebugFeatureDprint)) {
+                            line_prefix.insert(0, DPrintServer::kFirmwareLineTag);
                         }
 
                         // Are we printing the whole string, or we need to split it into multiple lines because of
@@ -525,6 +557,21 @@ void DPrintServer::Impl::print_buffer_data(
                         }
                     }
                 }
+            } else if (!risc_data.warned_missing_parser) {
+                risc_data.warned_missing_parser = true;
+                log_warning(
+                    tt::LogMetal,
+                    "DEVICE_PRINT: dropping messages from device {} core ({},{}) risc {}: no {} ELF "
+                    "parser resolved (info_id={}). {}",
+                    device_id,
+                    logical_core.coord.x,
+                    logical_core.coord.y,
+                    header->risc_id,
+                    header->is_kernel ? "kernel" : "firmware",
+                    header->info_id,
+                    header->is_kernel ? "The core is printing but never announced its kernel id; its firmware may be "
+                                        "missing DEVICE_PRINT_KERNEL_FINISHED()."
+                                      : "The firmware ELF could not be found for this risc.");
             }
 
             // Move to the next message
@@ -541,11 +588,19 @@ bool DPrintServer::Impl::poll_print_buffer(
     auto print_buffer_address = buffer_info.structure_address + buffer_info.buffer_offset;
     auto print_buffer_size = buffer_info.buffer_size;
     auto read_write_pointer_address = buffer_info.get_read_write_pointer_address();
-    constexpr uint32_t eightbytes = 8;
-    auto from_dev = cluster.read_core(device_id, virtual_core, read_write_pointer_address, eightbytes);
-    uint32_t wpos = from_dev[0], rpos = from_dev[1];
+    // Reads rpos, then wpos. The device ends a reset by storing wpos and then rpos, so once rpos shows the reset done,
+    // a later read of wpos shows it too. One read of both can return the new rpos with the old wpos, and the host then
+    // reads data that the device is rewriting from the start of the buffer.
+    uint32_t wpos = 0, rpos = 0;
+    auto read_positions = [&]() {
+        rpos = cluster.read_core(
+            device_id, virtual_core, read_write_pointer_address + sizeof(uint32_t), sizeof(uint32_t))[0];
+        wpos = cluster.read_core(device_id, virtual_core, read_write_pointer_address, sizeof(uint32_t))[0];
+    };
+    read_positions();
 
-    if (wpos == DEBUG_PRINT_SERVER_DISABLED_MAGIC || wpos == DEBUG_PRINT_SERVER_STARTING_MAGIC || wpos == rpos) {
+    if (wpos == DEBUG_PRINT_SERVER_DISABLED_MAGIC || wpos == DEBUG_PRINT_SERVER_STARTING_MAGIC ||
+        rpos == DEVICE_PRINT_RESET_BUFFER_MAGIC || wpos == rpos) {
         return false;
     }
 
@@ -555,13 +610,30 @@ bool DPrintServer::Impl::poll_print_buffer(
         // Clear stall bit to get actual wpos value
         wpos = wpos & ~DEVICE_PRINT_WRITE_STALL_FLAG;
 
-        if (rpos > wpos) {
-            // Read until end of buffer and then from beginning until wpos
-            auto data =
-                cluster.read_core(device_id, virtual_core, print_buffer_address + rpos, print_buffer_size - rpos);
+        // Both pointers are word offsets into the data ring; skip anything else instead of issuing a
+        // wrapped or sub-word read.
+        if (wpos > print_buffer_size || rpos > print_buffer_size || ((wpos | rpos) & 3) != 0) {
+            log_warning(
+                tt::LogMetal,
+                "DPRINT buffer header out of range on device {} virtual core {}: wpos={} rpos={} size={}; skipping",
+                device_id,
+                virtual_core.str(),
+                wpos,
+                rpos,
+                print_buffer_size);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            return false;
+        }
 
-            // Process buffer data
-            print_buffer_data(device_id, logical_core, data);
+        if (rpos > wpos) {
+            // Read until end of buffer (nothing to read when rpos is at the end) and then from beginning until wpos
+            if (rpos < print_buffer_size) {
+                auto data =
+                    cluster.read_core(device_id, virtual_core, print_buffer_address + rpos, print_buffer_size - rpos);
+
+                // Process buffer data
+                print_buffer_data(device_id, logical_core, data);
+            }
 
             // Update rpos, so that device knows it can use rest of the buffer
             rpos = 0;
@@ -585,9 +657,13 @@ bool DPrintServer::Impl::poll_print_buffer(
 
             // We should probably drain while core is in stall state.
             // Read wpos and rpos again and repeat
-            from_dev = cluster.read_core(device_id, virtual_core, read_write_pointer_address, eightbytes);
-            wpos = from_dev[0];
-            rpos = from_dev[1];
+            read_positions();
+
+            // Device should be much faster than host, but in case we are running simulation,
+            // we should check if device has reset buffer and we have caught up to it.
+            if (rpos == DEVICE_PRINT_RESET_BUFFER_MAGIC) {
+                return false;
+            }
             continue;
         }
 
@@ -609,7 +685,7 @@ bool DPrintServer::Impl::poll_one_core(
 
 void DPrintServer::Impl::init_print_buffers_for_core(ChipId device_id, const umd::CoreDescriptor& logical_core) {
     auto& cluster = env_.get_cluster();
-    CoreCoord virtual_core =
+    tt::tt_metal::CoreCoord virtual_core =
         cluster.get_virtual_coordinate_from_logical_coordinates(device_id, logical_core.coord, logical_core.type);
     for (auto& buffer_info : get_core_buffers(device_id, logical_core)) {
         WriteInitMagic(cluster, device_id, virtual_core, buffer_info, false);
@@ -618,9 +694,9 @@ void DPrintServer::Impl::init_print_buffers_for_core(ChipId device_id, const umd
 
 void DPrintServer::Impl::enable_print_buffers_for_core(ChipId device_id, const umd::CoreDescriptor& logical_core) {
     auto& cluster = env_.get_cluster();
-    CoreCoord virtual_core =
+    tt::tt_metal::CoreCoord virtual_core =
         cluster.get_virtual_coordinate_from_logical_coordinates(device_id, logical_core.coord, logical_core.type);
-    auto programmable_core_type = llrt::get_core_type(device_id, virtual_core);
+    auto programmable_core_type = llrt::get_core_type(env_, device_id, virtual_core);
     for (auto& buffer_info : get_core_buffers(device_id, logical_core)) {
         WriteInitMagic(cluster, device_id, virtual_core, buffer_info, true);
 
@@ -666,23 +742,17 @@ bool DPrintServer::Impl::poll_device_print_data(
     auto& cluster = env_.get_cluster();
 
     try {
-        // Read 5 words from the rw-pointer cell:
-        //   [0] wpos/magic       kernel writes; host reads (current write position).
-        //   [1] rpos             host writes; kernel reads (host's consumed position).
-        //   [2] provided_size    kernel writes alongside DISABLED_MAGIC.
-        //   [3] required_size    kernel writes alongside DISABLED_MAGIC.
-        //   [4] finished_flag    kernel writes 1 in shutdown() right before exiting.
-        std::array<uint32_t, 5> rw = {0u, 0u, 0u, 0u, 0u};
-        cluster.read_dram_vec(rw.data(), sizeof(rw), device_id, data.dram_view, data.rw_pointers_address);
-        const uint32_t wpos = rw[0];
-        const uint32_t rpos = rw[1];
-        const bool dispatcher_finished = rw[4] != 0;
+        device_print_dispatch::DramRWHeader rw{};
+        cluster.read_dram_vec(&rw, sizeof(rw), device_id, data.dram_view, data.rw_pointers_address);
+        const uint32_t wpos = rw.wpos;
+        const uint32_t rpos = rw.rpos;
+        const bool dispatcher_finished = rw.finished_flag != 0;
 
         // Check if it dispatch disabled itself due to insufficient buffer
         if (wpos == DEBUG_PRINT_SERVER_DISABLED_MAGIC) {
             data.disabled = true;
-            const uint32_t provided = rw[2];
-            const uint32_t required = rw[3];
+            const uint32_t provided = rw.provided_size;
+            const uint32_t required = rw.required_size;
             log_warning(
                 tt::LogMetal,
                 "DPRINT: dispatch DRAM aggregation self-disabled on device {} — L1 cache buffer was {} bytes but "
@@ -758,7 +828,7 @@ bool DPrintServer::Impl::poll_device_print_data(
         while (pos + header_size <= payload.size()) {
             DramStreamMessageHeader header;
             std::memcpy(&header, payload.data() + pos, header_size);
-            const uint32_t align = header.align;
+            const uint32_t align = header.align * sizeof(uint32_t);
             const uint32_t length = header.length;
             const bool buffer_wrapped = header.buffer_wrapped != 0;
 
@@ -881,7 +951,7 @@ bool DPrintServer::Impl::poll_device_print_data(
             sizeof(uint32_t),
             device_id,
             data.dram_view,
-            data.rw_pointers_address + sizeof(uint32_t));
+            data.rw_pointers_address + offsetof(device_print_dispatch::DramRWHeader, rpos));
 
         if (dispatcher_finished) {
             // Dispatcher exited and we just drained its final batch. Also do one
@@ -933,12 +1003,7 @@ DPrintServer::Impl::Impl(
     }
 
     // Set the output stream according to RTOptions, either a file name or stdout if none specified.
-    std::filesystem::path output_dir(env_.get_rtoptions().get_logs_dir() + logfile_path);
-    std::filesystem::create_directories(output_dir);
-    if (!file_name.empty() && !one_file_per_risc) {
-        outfile_ = new ofstream(file_name);
-    }
-    stream_ = outfile_ ? outfile_ : &std::cout;
+    reconfigure_output();
 
     // Spin off the thread that runs the print server.
     print_server_thread_ = new std::thread([this] { poll_print_data(); });
@@ -968,15 +1033,58 @@ DPrintServer::Impl::~Impl() {
     // Parser instances are automatically cleaned up via unique_ptr
 }  // Impl::~Impl
 
-void DPrintServer::Impl::await() {
-    // Wait for dispatch to collect all data into DRAM.
-    // Since this happens during full dispatch pass, we need to wait for it to happen.
-    if (!server_killed_due_to_hang_) {
-        const uint32_t full_us = env_.get_rtoptions().get_device_print_dispatch_full_us();
-        // 2 full-dispatch windows (full_us is in microseconds → divide by 1000 for ms), just in case.
-        const uint32_t initial_wait_ms = 2 * ((full_us + 999) / 1000);
-        std::this_thread::sleep_for(std::chrono::milliseconds(initial_wait_ms));
+void DPrintServer::Impl::await_dispatch_full_passes(std::chrono::steady_clock::time_point deadline) {
+    // Only devices whose dispatch_s aggregator is set up and hasn't disabled itself or finished.
+    std::vector<std::tuple<ChipId, int, uint64_t>> cells;
+    {
+        std::lock_guard lock(dispatch_dram_data_lock_);
+        for (const auto& [device_id, data] : dispatch_dram_data_) {
+            if (!data.disabled) {
+                cells.emplace_back(device_id, data.dram_view, data.rw_pointers_address);
+            }
+        }
     }
+    if (cells.empty()) {
+        return;
+    }
+
+    // Polls rather than sleeps: the full pass runs on device time, and a simulator's device time
+    // only moves when the host accesses it.
+    auto& cluster = env_.get_cluster();
+    std::map<ChipId, uint32_t> first_pass_count;
+    while (!server_killed_due_to_hang_) {
+        std::optional<ChipId> waiting_device;
+        for (const auto& [device_id, dram_view, rw_pointers_address] : cells) {
+            device_print_dispatch::DramRWHeader rw{};
+            cluster.read_dram_vec(&rw, sizeof(rw), device_id, dram_view, rw_pointers_address);
+            // Skip an aggregator that hasn't booted, disabled itself, or finished.
+            if (rw.wpos == DEBUG_PRINT_SERVER_STARTING_MAGIC || rw.wpos == DEBUG_PRINT_SERVER_DISABLED_MAGIC ||
+                rw.finished_flag != 0) {
+                continue;
+            }
+            // Two passes: the second started after the first was read here.
+            const uint32_t first = first_pass_count.try_emplace(device_id, rw.pass_count).first->second;
+            if (!waiting_device.has_value() && rw.pass_count - first < 2) {
+                waiting_device = device_id;
+            }
+        }
+        if (!waiting_device.has_value()) {
+            return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            TT_THROW(
+                "Timed out waiting for dispatch_s print aggregation on device {} to finish two full passes.",
+                *waiting_device);
+        }
+    }
+}  // await_dispatch_full_passes
+
+void DPrintServer::Impl::await() {
+    const int await_timeout_sec = debug_server_wait_timeout_sec(env_.get_rtoptions());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(await_timeout_sec);
+    // Wait for dispatch to collect all data into DRAM. Since this happens during a full dispatch pass,
+    // we need to wait for it to happen.
+    await_dispatch_full_passes(deadline);
     auto poll_until_no_new_data = [&]() {
         // Simply poll the flag every few ms to check whether new data is still being processed,
         // or whether any cores are waiting for a signal to be raised.
@@ -996,16 +1104,16 @@ void DPrintServer::Impl::await() {
         } while (num_riscs_waiting > 0 || new_data_last_iter_ || wait_loop_iterations_ < 2);
     };
     auto future = std::async(std::launch::async, poll_until_no_new_data);
-    const int await_timeout_sec = debug_server_wait_timeout_sec(env_.get_rtoptions());
-    if (future.wait_for(std::chrono::seconds(await_timeout_sec)) == std::future_status::timeout) {
+    if (future.wait_until(deadline) == std::future_status::timeout) {
         TT_THROW("Timed out waiting on debug print server to read data ({}s).", await_timeout_sec);
     }
+    future.get();
 }  // await
 
 void DPrintServer::Impl::init_device(ChipId device_id) {
     auto& cluster = env_.get_cluster();
     auto& control_plane = env_.get_control_plane();
-    CoreDescriptorSet all_cores = GetAllCores(cluster, control_plane, device_id);
+    CoreDescriptorSet all_cores = GetAllCores(env_.get_hal(), cluster, control_plane, device_id);
     // Initialize all print buffers on all cores on the device to have print disabled magic. We
     // will then write print enabled magic for only the cores the user has specified to monitor.
     // This way in the kernel code (dprint.h) we can detect whether the magic value is present and
@@ -1041,7 +1149,8 @@ void DPrintServer::Impl::attach_device(ChipId device_id) {
     // here are virtual.
     auto& cluster = env_.get_cluster();
     auto& control_plane = env_.get_control_plane();
-    tt::tt_metal::CoreDescriptorSet all_cores = tt::tt_metal::GetAllCores(cluster, control_plane, device_id);
+    tt::tt_metal::CoreDescriptorSet all_cores =
+        tt::tt_metal::GetAllCores(env_.get_hal(), cluster, control_plane, device_id);
     tt::tt_metal::CoreDescriptorSet dispatch_cores =
         tt::tt_metal::GetDispatchCores(env_, device_id, num_hw_cqs_, dispatch_core_config_);
 
@@ -1057,14 +1166,41 @@ void DPrintServer::Impl::attach_device(ChipId device_id) {
 
     // Core range depends on whether dprint_all_cores flag is set.
     std::vector<umd::CoreDescriptor> print_cores_sanitized;
+    print_cores_sanitized.reserve(all_cores.size() + dispatch_cores.size());
     const auto& hal = env_.get_hal();
     std::vector<CoreType> core_types_to_check = {CoreType::WORKER, CoreType::ETH};
     if (hal.has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
         core_types_to_check.push_back(CoreType::DRAM);
     }
+    // Quasar dispatch-engine cores are a distinct CoreType::DISPATCH (DM-only firmware/kernels).
+    if (hal.has_programmable_core_type(HalProgrammableCoreType::DISPATCH)) {
+        core_types_to_check.push_back(CoreType::DISPATCH);
+    }
+    // TT_METAL_DPRINT_CORES=dispatch records its "dispatch" selection under CoreType::WORKER. On the Quasar
+    // dispatch-engine path the cores returned by GetDispatchCores() are CoreType::DISPATCH and would never
+    // match the WORKER loop, so reroute that selection to the DISPATCH iteration (and clear it from WORKER)
+    // to match without double counting. On WH/BH and the Quasar interim Tensix path the dispatch cores are
+    // WORKER-typed and the original WORKER-loop handling is unchanged.
+    const bool dispatch_cores_are_dispatch_type =
+        !dispatch_cores.empty() && dispatch_cores.begin()->type == CoreType::DISPATCH;
+    const bool worker_selects_dispatch =
+        rtoptions.get_feature_all_cores(tt::llrt::RunTimeDebugFeatureDprint, CoreType::WORKER) ==
+        tt::llrt::RunTimeDebugClassDispatch;
     for (CoreType core_type : core_types_to_check) {
-        if (rtoptions.get_feature_all_cores(tt::llrt::RunTimeDebugFeatureDprint, core_type) ==
-            tt::llrt::RunTimeDebugClassAll) {
+        int cores_class = rtoptions.get_feature_all_cores(tt::llrt::RunTimeDebugFeatureDprint, core_type);
+        if (dispatch_cores_are_dispatch_type && worker_selects_dispatch) {
+            if (core_type == CoreType::WORKER) {
+                // The "dispatch" selection is rerouted to the DISPATCH iteration below. Skip the WORKER
+                // iteration entirely: matching a class name (e.g. "dispatch") makes ParseFeatureCoreRange
+                // return without populating cores[WORKER], so falling through to the explicit-cores branch
+                // would throw map::at on get_feature_cores(...).at(CoreType::WORKER).
+                continue;
+            }
+            if (core_type == CoreType::DISPATCH) {
+                cores_class = tt::llrt::RunTimeDebugClassDispatch;
+            }
+        }
+        if (cores_class == tt::llrt::RunTimeDebugClassAll) {
             // Print from all cores of the given type, cores returned here are guaranteed to be valid.
             for (umd::CoreDescriptor logical_core : all_cores) {
                 if (logical_core.type == core_type) {
@@ -1076,9 +1212,7 @@ void DPrintServer::Impl::attach_device(ChipId device_id) {
                 "DPRINT enabled on device {}, all {} cores.",
                 device_id,
                 tt::tt_metal::get_core_type_name(core_type));
-        } else if (
-            rtoptions.get_feature_all_cores(tt::llrt::RunTimeDebugFeatureDprint, core_type) ==
-            tt::llrt::RunTimeDebugClassDispatch) {
+        } else if (cores_class == tt::llrt::RunTimeDebugClassDispatch) {
             for (umd::CoreDescriptor logical_core : dispatch_cores) {
                 if (logical_core.type == core_type) {
                     print_cores_sanitized.push_back(logical_core);
@@ -1089,9 +1223,7 @@ void DPrintServer::Impl::attach_device(ChipId device_id) {
                 "DPRINT enabled on device {}, {} dispatch cores.",
                 device_id,
                 tt::tt_metal::get_core_type_name(core_type));
-        } else if (
-            rtoptions.get_feature_all_cores(tt::llrt::RunTimeDebugFeatureDprint, core_type) ==
-            tt::llrt::RunTimeDebugClassWorker) {
+        } else if (cores_class == tt::llrt::RunTimeDebugClassWorker) {
             // For worker cores, take all cores and remove dispatch cores.
             for (umd::CoreDescriptor logical_core : all_cores) {
                 if (!dispatch_cores.contains(logical_core)) {
@@ -1107,14 +1239,14 @@ void DPrintServer::Impl::attach_device(ChipId device_id) {
                 tt::tt_metal::get_core_type_name(core_type));
         } else {
             // No "all cores" option provided, which means print from the cores specified by the user
-            const std::vector<CoreCoord>& print_cores =
+            const std::vector<tt::tt_metal::CoreCoord>& print_cores =
                 rtoptions.get_feature_cores(tt::llrt::RunTimeDebugFeatureDprint).at(core_type);
 
             // We should also validate that the cores the user specified are valid worker cores.
             for (const auto& logical_core : print_cores) {
                 // Need to convert user-specified logical cores to virtual cores, this can throw
                 // if the user gave bad coords.
-                CoreCoord virtual_core;
+                tt::tt_metal::CoreCoord virtual_core;
                 bool valid_logical_core = true;
                 try {
                     virtual_core = env_.get_cluster().get_virtual_coordinate_from_logical_coordinates(
@@ -1162,8 +1294,11 @@ void DPrintServer::Impl::attach_device(ChipId device_id) {
     }
     log_info(tt::LogMetal, "DPRINT Server attached device {}", device_id);
 
-    // Set up dispatch_s DRAM aggregation for this device (when dispatch_s is enabled).
-    if (!context_->get_dispatch_query_manager().dispatch_s_enabled()) {
+    // Set up dispatch_s DRAM aggregation for this device (when fast dispatch runs dispatch_s). Under an
+    // ATT map dispatch_s is built without the aggregator (see DispatchSKernel), so the server polls the
+    // per-core L1 buffers directly.
+    if (!env_.get_rtoptions().get_fast_dispatch() || !context_->get_dispatch_query_manager().dispatch_s_enabled() ||
+        env_.get_rtoptions().get_noc_att_map().has_value()) {
         return;
     }
 
@@ -1189,8 +1324,9 @@ void DPrintServer::Impl::attach_device(ChipId device_id) {
     }
 
     // Initialize read/write pointers
-    std::array<uint32_t, 5> rw_init = {DEBUG_PRINT_SERVER_STARTING_MAGIC, 0u, 0u, 0u, 0u};
-    cluster.write_dram_vec(rw_init.data(), sizeof(rw_init), device_id, data.dram_view, data.rw_pointers_address);
+    device_print_dispatch::DramRWHeader rw_init{};
+    rw_init.wpos = DEBUG_PRINT_SERVER_STARTING_MAGIC;
+    cluster.write_dram_vec(&rw_init, sizeof(rw_init), device_id, data.dram_view, data.rw_pointers_address);
 
     // Store dispatch DRAM data for this device so that we can use it in poll_device_print_data.
     // There is race condition between poll_device_print_data and attach_device, so adding dispatch
@@ -1235,24 +1371,64 @@ void DPrintServer::Impl::detach_device(ChipId device_id) {
     log_info(LogMetal, "DPRINT Server detached device {}", device_id);
 
     // When detaching a device, disable prints on it.
-    tt::tt_metal::CoreDescriptorSet all_cores = tt::tt_metal::GetAllCores(cluster, control_plane, device_id);
+    tt::tt_metal::CoreDescriptorSet all_cores =
+        tt::tt_metal::GetAllCores(env_.get_hal(), cluster, control_plane, device_id);
     for (const auto& logical_core : all_cores) {
         init_print_buffers_for_core(device_id, logical_core);
     }
 }  // detach_device
 
 void DPrintServer::Impl::clear_log_file() {
+    std::lock_guard lock(print_state_lock_);
+    reconfigure_output();
+}  // clear_log_file
+
+void DPrintServer::Impl::reconfigure_output() {
+    // Close previous file
     if (outfile_) {
-        auto& rtoptions = env_.get_rtoptions();
-        // Just close the file and re-open it (without append) to clear it.
         outfile_->close();
         delete outfile_;
-
-        string file_name = rtoptions.get_feature_file_name(tt::llrt::RunTimeDebugFeatureDprint);
-        outfile_ = new ofstream(file_name);
-        stream_ = outfile_ ? outfile_ : &std::cout;
+        outfile_ = nullptr;
     }
-}  // clear_log_file
+
+    // Configure for new state
+    auto& rtoptions = env_.get_rtoptions();
+    const bool one_file_per_risc = rtoptions.get_feature_one_file_per_risc(tt::llrt::RunTimeDebugFeatureDprint);
+    string file_name = rtoptions.get_feature_file_name(tt::llrt::RunTimeDebugFeatureDprint);
+    std::filesystem::path output_dir(rtoptions.get_logs_dir() + logfile_path);
+    std::filesystem::create_directories(output_dir);
+
+    if (!file_name.empty() && !one_file_per_risc) {
+        outfile_ = new ofstream(file_name);
+    }
+    stream_ = outfile_ ? outfile_ : &std::cout;
+}  // reconfigure_output
+
+void DPrintServer::Impl::reset_for_new_run() {
+    std::lock_guard lock(print_state_lock_);
+
+    reconfigure_output();
+
+    // Clean up existing per-risc file streams.
+    for (auto& [risc_key, risc_stream] : risc_to_file_stream_) {
+        if (risc_stream != nullptr) {
+            risc_stream->close();
+            delete risc_stream;
+        }
+    }
+    risc_to_file_stream_.clear();
+
+    // Reset per-risc decode state.
+    for (auto& [risc_key, risc_data] : risc_data_) {
+        risc_data.message_buffer.clear();
+        risc_data.firmware_message_buffer.clear();
+        risc_data.line_prefix.reset();
+        risc_data.kernel_elf_path.clear();
+        risc_data.kernel_elf_parser.reset();
+        risc_data.last_loaded_kernel_id = -1;
+        risc_data.warned_missing_parser = false;
+    }
+}  // reset_for_new_run
 
 void DPrintServer::Impl::poll_print_data() {
     // Give the print server thread a reasonable name.
@@ -1275,13 +1451,16 @@ void DPrintServer::Impl::poll_print_data() {
 
         // Flag for whether any new print data was found in this round of polling.
         bool new_data_this_iter = false;
-        for (auto& device_and_cores : device_to_core_range_copy) {
-            ChipId device_id = device_and_cores.first;
-            new_data_this_iter |= poll_device_print_data(device_id, device_and_cores.second);
+        {
+            std::lock_guard state_lock(print_state_lock_);
+            for (auto& device_and_cores : device_to_core_range_copy) {
+                ChipId device_id = device_and_cores.first;
+                new_data_this_iter |= poll_device_print_data(device_id, device_and_cores.second);
 
-            // If this read detected a print hang, stop processing prints.
-            if (server_killed_due_to_hang_) {
-                return;
+                // If this read detected a print hang, stop processing prints.
+                if (server_killed_due_to_hang_) {
+                    return;
+                }
             }
         }
 
@@ -1342,8 +1521,6 @@ void DPrintServer::Impl::flush_output_streams() {
 
 ostream* DPrintServer::Impl::get_output_stream(const RiscKey& risc_key) {
     ostream* output_stream = stream_;
-    auto& cluster = env_.get_cluster();
-    const auto& hal = env_.get_hal();
     const auto& rtoptions = env_.get_rtoptions();
     if (rtoptions.get_feature_one_file_per_risc(tt::llrt::RunTimeDebugFeatureDprint)) {
         if (!risc_to_file_stream_[risc_key]) {
@@ -1357,7 +1534,7 @@ ostream* DPrintServer::Impl::get_output_stream(const RiscKey& risc_key) {
                 tt::tt_metal::get_core_type_name(logical_core.type),
                 logical_core.coord.x,
                 logical_core.coord.y,
-                GetRiscName(cluster, hal, chip_id, logical_core, risc_id));
+                GetRiscName(env_, chip_id, logical_core, risc_id));
             risc_to_file_stream_[risc_key] = new ofstream(filename);
         }
         output_stream = risc_to_file_stream_[risc_key];
@@ -1381,6 +1558,7 @@ void DPrintServer::await() { impl_->await(); }
 void DPrintServer::attach_devices() { impl_->attach_devices(); }
 void DPrintServer::detach_devices() { impl_->detach_devices(); }
 void DPrintServer::clear_log_file() { impl_->clear_log_file(); }
+void DPrintServer::reset_for_new_run() { impl_->reset_for_new_run(); }
 bool DPrintServer::reads_dispatch_cores(ChipId device_id) { return impl_->reads_dispatch_cores(device_id); }
 bool DPrintServer::hang_detected() { return impl_->hang_detected(); }
 std::vector<umd::CoreDescriptor> DPrintServer::get_print_cores(ChipId device_id) const {

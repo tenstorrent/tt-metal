@@ -10,13 +10,14 @@
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_unary/where.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 /**
  * Register-based argmax along a non-HW (N or C) dim for TILE-layout inputs.
  *
  * For each output tile, the reader pushes `num_reduce_tiles` value tiles into
- * cb_in0 (fp32 / bf16). Indices are NOT staged through a CB — we materialize
+ * dfb::val (fp32 / bf16). Indices are NOT staged through a DFB — we materialize
  * them as uint32 scalars directly inside DST via fill_tile_int<UInt32>. This
  * matters because tt-metal's host-side unpack-to-dest plumbing only honors
  * UnpackToDestFp32 for Float32 CBs (see jit_build/data_format.cpp); a UInt32 CB
@@ -41,18 +42,18 @@
  * `where_tile` checks the condition slot with SFPSETCC's LREG_EQ0 modifier —
  * any nonzero bit pattern is true, all-zero is false — so the raw output of
  * `gt_binary_tile` feeds it directly without conversion. Strict `>` keeps the
- * first matching index on ties, matching PyTorch.
+ * first matching index on ties, matching PyTorch. NaN handling does not match PyTorch.
  */
 void kernel_main() {
-    constexpr uint32_t num_output_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t num_reduce_tiles = get_compile_time_arg_val(1);
+    constexpr uint32_t num_output_tiles = get_arg(args::num_output_tiles);
+    constexpr uint32_t num_reduce_tiles = get_arg(args::num_reduce_tiles);
 
-    constexpr auto cb_val = tt::CBIndex::c_0;
-    constexpr auto cb_out = tt::CBIndex::c_16;
+    constexpr uint32_t dfb_val = dfb::val;
+    constexpr uint32_t dfb_out = dfb::out;
     constexpr uint32_t onetile = 1;
 
-    CircularBuffer cb_val_obj(cb_val);
-    CircularBuffer cb_out_obj(cb_out);
+    DataflowBuffer dfb_val_obj(dfb_val);
+    DataflowBuffer dfb_out_obj(dfb_out);
 
     // Slot layout inside DST (32-bit mode):
     //   slot 0: max_val       (fp value)
@@ -64,7 +65,8 @@ void kernel_main() {
     constexpr uint32_t dst_scratch_a = 2;
     constexpr uint32_t dst_scratch_b = 3;
 
-    init_sfpu(cb_val, cb_out);
+    compute_kernel_hw_startup(dfb_val, dfb_out);
+    copy_init(dfb_val);
     // SFPU op inits. `where_tile_init` and `binary_max_min_init` BOTH install
     // SFPCONFIG macros 0 and 1 with different semantics, so they cannot be
     // active simultaneously. We sidestep the collision by using `where_tile`
@@ -79,9 +81,9 @@ void kernel_main() {
 
         // --- Initialize running accumulators from tile k=0 ---
         // max_val <- val[0]
-        cb_val_obj.wait_front(onetile);
-        copy_tile(cb_val, 0, dst_max);
-        cb_val_obj.pop_front(onetile);
+        dfb_val_obj.wait_front(onetile);
+        copy_tile(dfb_val, 0, dst_max);
+        dfb_val_obj.pop_front(onetile);
 
         // argmax <- 0 (uint32, materialized in-place via SFPU)
         fill_tile_int<DataFormat::UInt32>(dst_argmax, 0u);
@@ -89,9 +91,9 @@ void kernel_main() {
         // --- Reduce over remaining tiles k=1 .. num_reduce_tiles-1 ---
         for (uint32_t k = 1; k < num_reduce_tiles; ++k) {
             // new_val -> scratch_a
-            cb_val_obj.wait_front(onetile);
-            copy_tile(cb_val, 0, dst_scratch_a);
-            cb_val_obj.pop_front(onetile);
+            dfb_val_obj.wait_front(onetile);
+            copy_tile(dfb_val, 0, dst_scratch_a);
+            dfb_val_obj.pop_front(onetile);
 
             // mask (raw 0 / 1) = (new_val > max_val) -> scratch_b
             gt_binary_tile(dst_scratch_a, dst_max, dst_scratch_b);
@@ -100,7 +102,7 @@ void kernel_main() {
             where_tile<DataFormat::Float32>(dst_scratch_b, dst_scratch_a, dst_max, dst_max);
 
             // Overwrite scratch_a with new_idx = k (uint32) directly via SFPU,
-            // bypassing the CB / SrcA unpack path entirely.
+            // bypassing the DFB / SrcA unpack path entirely.
             fill_tile_int<DataFormat::UInt32>(dst_scratch_a, k);
 
             // argmax = mask ? new_idx : argmax   (int32 ternary; in-place)
@@ -109,10 +111,10 @@ void kernel_main() {
 
         tile_regs_commit();
 
-        cb_out_obj.reserve_back(onetile);
+        dfb_out_obj.reserve_back(onetile);
         tile_regs_wait();
-        pack_tile(dst_argmax, cb_out);
+        pack_tile(dst_argmax, dfb_out);
         tile_regs_release();
-        cb_out_obj.push_back(onetile);
+        dfb_out_obj.push_back(onetile);
     }
 }

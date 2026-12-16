@@ -23,127 +23,215 @@
 #include "cunpack_common.h"
 #include "llk_assert.h"
 #include "llk_unpack_common.h"
-#include "lltt.h"
 #include "tensor_shape.h"
+#include "tensor_shape_coverage_unpack.h"
 
 using namespace ckernel;
 using namespace ckernel::unpacker;
 
 /**
- * @brief Configures the unpacker MOP for reduction operations. Handles both tiny tiles (face_r_dim < 16) and standard tiles.
+ * @brief Whether the reduce unpacks the scaler into SrcA and the data into SrcB.
+ *
+ * True for SUM/AVG REDUCE_ROW, whose MVMUL takes the scaler from SrcA.
  *
  * @tparam pool_type: Type of pooling operation, values = <SUM/AVG/MAX>
  * @tparam reduce_dim: Dimension along which to reduce, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
- * @param tensor_shape: Shape of the tensor, including face_r_dim and num_faces.
- *
- * @note For tiny tiles (face_r_dim < 16), padding is applied to prevent incorrect outputs.
- * @note For REDUCE_SCALAR operations, SrcA is cleared before unpacking because SrcA is clobbered in the Math kernel.
  */
 template <PoolType pool_type, ReduceDim reduce_dim>
-inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape &tensor_shape)
+constexpr bool _llk_unpack_AB_reduce_swaps_operands_()
 {
-    // Validate tensor shape for tile-dependent operations
-    LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
+    return (reduce_dim == ReduceDim::REDUCE_ROW) && (pool_type != PoolType::MAX);
+}
 
-    // Data valid for clear instructions is set to 0 since the MATH kernel should not process this data.
-    // pool_type == PoolType::MAX sets the clear value to neginf if the pool-type is MAX and 0 if the pool-type is AVG/SUM
-    static constexpr std::uint32_t clear_pool_dep_srca =
-        TT_OP_UNPACR_NOP(p_unpacr_nop::UNP0, (pool_type == PoolType::MAX) ? p_unpacr_nop::UNP_NEGINFSRC : p_unpacr_nop::UNP_ZEROSRC);
-    static constexpr std::uint32_t clear_pool_dep_srcb =
-        TT_OP_UNPACR_NOP(p_unpacr_nop::UNP1, (pool_type == PoolType::MAX) ? p_unpacr_nop::UNP_NEGINFSRC : p_unpacr_nop::UNP_ZEROSRC);
-    static constexpr std::uint32_t clear_zero_srca = TT_OP_UNPACR_NOP(p_unpacr_nop::UNP0, p_unpacr_nop::UNP_ZEROSRC);
+/**
+ * @brief Whether the swapped path reads one row per scaler face, into a zeroed SrcA.
+ *
+ * True for a scaler shorter than a face, e.g. [1,32]; the zeros keep the result's other columns zero. A full-height
+ * scaler face is read whole, so its rows past the first must be zero, as in a standard reduce scaler tile.
+ *
+ * @param tensor_shape_scaler: Shape of the scaler operand.
+ */
+inline bool _llk_unpack_AB_reduce_scaler_row_only_(const ckernel::TensorShape tensor_shape_scaler)
+{
+    return tensor_shape_scaler.face_r_dim < FACE_R_DIM;
+}
 
-    constexpr std::uint32_t REPLAY_BUF_LEN = 2;
+/**
+ * @brief Whether the swapped path reads a 32x32 scaler in one UNPACR, like the data.
+ *
+ * @param tensor_shape: Shape of the data operand.
+ * @param tensor_shape_scaler: Shape of the scaler operand.
+ */
+inline bool _llk_unpack_AB_reduce_scaler_whole_tile_(const ckernel::TensorShape tensor_shape, const ckernel::TensorShape tensor_shape_scaler)
+{
+    return tensor_shape.total_num_faces() == MAX_NUM_FACES && tensor_shape_scaler.total_num_faces() == MAX_NUM_FACES &&
+           !_llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler);
+}
 
-    // Configure unpacker instruction for Src{A,B}. These instructions always increment L1 by 1 face.
-    lltt::record<lltt::NoExec>(0, REPLAY_BUF_LEN);
-    TTI_UNPACR(Srcs::SrcA, 0b01, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1); // Unpack SrcA
-    TTI_UNPACR(Srcs::SrcB, 0b01, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1); // Unpack SrcB
+/**
+ * @brief Configures the unpacker MOP for reduction operations.
+ *
+ * The data is unpacked face by face, or in one UNPACR for a 4-face SUM/AVG REDUCE_ROW. The scaler gives the first
+ * row of one of its faces per data face, cycling through its faces when it has fewer than the data. The swapped
+ * path can read scaler faces whole (see @ref _llk_unpack_AB_reduce_scaler_row_only_).
+ *
+ * @tparam pool_type: Type of pooling operation, values = <SUM/AVG/MAX>
+ * @tparam reduce_dim: Dimension along which to reduce, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
+ * @param tensor_shape: Shape of the data operand.
+ * @param tensor_shape_scaler: Shape of the scaler operand.
+ *
+ * @note For faces shorter than 16 rows, the data bank is cleared before each face.
+ * @note For REDUCE_SCALAR operations, SrcA is cleared before unpacking because SrcA is clobbered in the Math kernel.
+ * @note With a short scaler on the swapped path, SrcA is zeroed before each tile.
+ */
+template <PoolType pool_type, ReduceDim reduce_dim>
+inline void _llk_unpack_AB_reduce_mop_config_(const ckernel::TensorShape tensor_shape, const ckernel::TensorShape tensor_shape_scaler)
+{
+    LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_reduce_mop_config_", tensor_shape);
+    LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_reduce_mop_config_", tensor_shape_scaler);
 
-    // MOP constants
-    constexpr std::uint32_t outerloop = 1;
-    const std::uint32_t innerloop     = tensor_shape.total_num_faces();
+    constexpr bool is_max        = pool_type == PoolType::MAX;
+    constexpr bool is_scalar     = reduce_dim == ReduceDim::REDUCE_SCALAR;
+    constexpr bool swap_operands = _llk_unpack_AB_reduce_swaps_operands_<pool_type, reduce_dim>();
 
-    constexpr bool swap_operands = (reduce_dim == ReduceDim::REDUCE_ROW) && (pool_type != PoolType::MAX);
+    constexpr std::uint32_t data_unpacker  = swap_operands ? p_unpacr_nop::UNP1 : p_unpacr_nop::UNP0;
+    constexpr std::uint32_t scaler_adc     = swap_operands ? p_setadc::UNP_A : p_setadc::UNP_B;
+    constexpr std::uint32_t data_clear_val = is_max ? p_unpacr_nop::UNP_NEGINFSRC : p_unpacr_nop::UNP_ZEROSRC;
 
-    // Padding should only be done when using tiny tiles otherwise the entire face overwrites the data read in Math
-    if (tensor_shape.face_r_dim < FACE_R_DIM) // Using tiny faces
+    const std::uint32_t num_faces        = tensor_shape.total_num_faces();
+    const std::uint32_t num_scaler_faces = tensor_shape_scaler.total_num_faces();
+
+    if (swap_operands && num_faces == MAX_NUM_FACES)
     {
-        // Swapped REDUCE_ROW: data is in SrcB, pad SrcB; otherwise data is in SrcA, pad SrcA
-        if constexpr (swap_operands)
+        // One handoff per tile: the whole data tile, and scaler faces 0 and 1 into the SrcA faces MVMUL reads.
+        LLK_ASSERT(tensor_shape_scaler.num_faces_c_dim == tensor_shape.num_faces_c_dim, "The scaler needs a face for every column of data faces");
+        const bool clear_scaler = _llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler);
+        if (_llk_unpack_AB_reduce_scaler_whole_tile_(tensor_shape, tensor_shape_scaler))
         {
-            ckernel_template tmp(outerloop, innerloop, clear_pool_dep_srcb, lltt::replay_insn(0, REPLAY_BUF_LEN));
+            constexpr std::uint32_t whole_tile_replay_len = 2;
+            TTI_REPLAY(0, whole_tile_replay_len, 0, 1);
+            TTI_UNPACR(p_srcs::SrcA, 0b0, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_UNPACR(p_srcs::SrcB, 0b0, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            ckernel_template tmp(1, 1, TT_OP_REPLAY(0, whole_tile_replay_len, 0, 0));
             tmp.program();
+            return;
         }
-        else
+        const std::uint32_t replay_len = (clear_scaler ? 1 : 0) + 3;
+        TTI_REPLAY(0, replay_len, 0, 1);
+        if (clear_scaler)
         {
-            ckernel_template tmp(outerloop, innerloop, clear_pool_dep_srca, lltt::replay_insn(0, REPLAY_BUF_LEN));
-            tmp.program();
+            TTI_UNPACR_NOP(p_unpacr_nop::UNP0, p_unpacr_nop::UNP_ZEROSRC);
         }
+        TTI_UNPACR(p_srcs::SrcA, 0b00010001 /*ch0_z+=1, ch1_z+=1*/, 0, 0, 0, 1, 0 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcA, 0b0, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcB, 0b0, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+
+        ckernel_template tmp(1, 1, TT_OP_REPLAY(0, replay_len, 0, 0));
+        tmp.program();
+        return;
     }
-    else // Using standard faces (face_r_dim = FACE_R_DIM)
+
+    // One handoff per data face; the scaler wraps when it has fewer faces.
+    const bool wrap_scaler = num_scaler_faces < num_faces;
+    LLK_ASSERT(
+        !wrap_scaler || tensor_shape_scaler.num_faces_c_dim == tensor_shape.num_faces_c_dim,
+        "A scaler with fewer faces than the data needs a face for every column of data faces");
+    const std::uint32_t outerloop = wrap_scaler ? num_faces / num_scaler_faces : 1;
+    const std::uint32_t innerloop = wrap_scaler ? num_scaler_faces : num_faces;
+    const bool clear_data         = is_scalar || tensor_shape.face_r_dim < FACE_R_DIM;
+    const bool clear_scaler       = swap_operands && _llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler);
+
+    const std::uint32_t replay_len = (clear_data ? 1 : 0) + (clear_scaler ? 1 : 0) + 2;
+    TT_REPLAY(0, replay_len, 0, 1);
+    if (clear_data)
     {
-        if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR)
-        {
-            // For scalar reduction, clear SrcA to zero before unpacking. SrcA is clobbered in Math kernel.
-            ckernel_template tmp(outerloop, innerloop, clear_zero_srca, lltt::replay_insn(0, REPLAY_BUF_LEN));
-            tmp.program();
-        }
-        else
-        {
-            // For row/column reduction, no clearing needed
-            ckernel_template tmp(outerloop, innerloop, lltt::replay_insn(0, REPLAY_BUF_LEN));
-            tmp.program();
-        }
+        TTI_UNPACR_NOP(data_unpacker, data_clear_val);
     }
+    if (clear_scaler)
+    {
+        TTI_UNPACR_NOP(p_unpacr_nop::UNP0, p_unpacr_nop::UNP_ZEROSRC);
+    }
+    TTI_UNPACR(p_srcs::SrcA, 0b01 /*ch0_z+=1*/, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    TTI_UNPACR(p_srcs::SrcB, 0b01 /*ch0_z+=1*/, 0, 0, 0, 1, 1 /*SetDatValid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+
+    ckernel_template tmp(outerloop, innerloop, TT_OP_REPLAY(0, replay_len, 0, 0));
+    if (wrap_scaler)
+    {
+        tmp.set_end_op(TT_OP_SETADCZW(scaler_adc, 0, 0, 0, 0, 0b0001));
+    }
+    tmp.program();
 }
 
 /**
  * @brief Initialize the unpacker for reduce operations
  *
- * Configures the unpacker hardware registers and MOP settings
- * for reduction operations. This includes:
- * - Setting up haloize mode for row reductions (transpose)
- * - Configuring unpacker X dimension endpoints
- * - Calling the MOP configuration routine
+ * Configures haloize (transpose) for row reductions and each unpacker's datum count, then programs the MOP.
  *
  * @tparam pool_type: Type of pooling operation, values = <SUM/AVG/MAX>
  * @tparam reduce_dim: Dimension along which to reduce, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
- * @param tensor_shape: Shape of the tensor, including face_r_dim and num_faces.
+ * @param tensor_shape: Shape of the data operand (operand A).
+ * @param tensor_shape_scaler: Shape of the scaler operand (operand B), e.g. [1,32].
  *
- * @note For SUM/AVG REDUCE_ROW, operands are swapped: scaler→SrcA, data→SrcB.
+ * @note For SUM/AVG REDUCE_ROW, operands are swapped: scaler→SrcA, data→SrcB. Configure unpacker 0 for the scaler
+ *       and unpacker 1 for the data before this init, face geometry as well as formats.
  * @note For MAX REDUCE_ROW, original layout is kept: data→SrcA (transposed via haloize), scaler→SrcB.
- * @note For REDUCE_COL/REDUCE_SCALAR: Unpacker 0 (SrcA) reads face_r_dim*FACE_R_DIM datums,
- *       Unpacker 1 (SrcB) reads one row (FACE_R_DIM datums).
  * @ref _llk_unpack_AB_reduce_ is the matching execute call.
  * @ref _llk_math_reduce_init_ is the matching init on the math thread (this is the scaler operand unpack pairing).
  */
 template <PoolType pool_type, ReduceDim reduce_dim>
-inline void _llk_unpack_AB_reduce_init_(const ckernel::TensorShape &tensor_shape)
+inline void _llk_unpack_AB_reduce_init_(const ckernel::TensorShape tensor_shape, const ckernel::TensorShape tensor_shape_scaler)
 {
-    // Validate tensor shape for tile-dependent operations
-    LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
+    // The partial-face clear picks UNP_NEGINFSRC only for MAX, so MIN would pad SrcA with zero where it needs +inf.
+    static_assert(
+        pool_type != PoolType::MIN,
+        "The FPU reduce has no MIN: the hardware provides GMPOOL (max) and GAPOOL (average) only. "
+        "Use the SFPU reduce instead (ckernel_sfpu_reduce.h::calculate_reduce).");
 
-    // SUM/AVG REDUCE_ROW swaps operands (scaler→SrcA, data→SrcB), no transpose needed.
-    // MAX REDUCE_ROW keeps original layout (data→SrcA transposed, scaler→SrcB) — GMPOOL only reads SrcA.
-    constexpr bool swap_operands = (reduce_dim == ReduceDim::REDUCE_ROW) && (pool_type != PoolType::MAX);
+    // Validate tensor shape for tile-dependent operations
+    LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_reduce_init_", tensor_shape);
+    LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_reduce_init_", tensor_shape_scaler);
+
+    constexpr bool swap_operands       = _llk_unpack_AB_reduce_swaps_operands_<pool_type, reduce_dim>();
+    constexpr std::uint32_t data_adc   = swap_operands ? p_setadc::UNP_B : p_setadc::UNP_A;
+    constexpr std::uint32_t scaler_adc = swap_operands ? p_setadc::UNP_A : p_setadc::UNP_B;
+
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>((reduce_dim == ReduceDim::REDUCE_ROW));
 
-    config_unpacker_x_end<p_setadc::UNP_A>(tensor_shape.face_r_dim);
-
-    // UNP_B reads data faces (face_r_dim rows) in swapped mode, or a single
-    // scaler row in the non-swapped (MAX / COL / SCALAR) mode.
-    if constexpr (swap_operands)
+    if (swap_operands && tensor_shape.total_num_faces() == MAX_NUM_FACES)
     {
-        config_unpacker_x_end<p_setadc::UNP_B>(tensor_shape.face_r_dim);
+        TT_SETADCXX(data_adc, MAX_NUM_FACES * FACE_R_DIM * FACE_C_DIM - 1, 0x0);
     }
     else
     {
-        config_unpacker_x_end<p_setadc::UNP_B>(1);
+        config_unpacker_x_end<data_adc>(tensor_shape.face_r_dim);
+    }
+    // The scaler reads one row per face, unless the swapped path reads it whole.
+    if (swap_operands && _llk_unpack_AB_reduce_scaler_whole_tile_(tensor_shape, tensor_shape_scaler))
+    {
+        TT_SETADCXX(scaler_adc, MAX_NUM_FACES * FACE_R_DIM * FACE_C_DIM - 1, 0x0);
+    }
+    else
+    {
+        config_unpacker_x_end<scaler_adc>(swap_operands && !_llk_unpack_AB_reduce_scaler_row_only_(tensor_shape_scaler) ? FACE_R_DIM : 1);
     }
 
-    // Configure unpack MOP
-    _llk_unpack_AB_reduce_mop_config_<pool_type, reduce_dim>(tensor_shape);
+    _llk_unpack_AB_reduce_mop_config_<pool_type, reduce_dim>(tensor_shape, tensor_shape_scaler);
+}
+
+/**
+ * @brief Initialize the unpacker for reduce operations with a scaler shaped like the data.
+ *
+ * Forwards to the two-shape init with the scaler's shape equal to the data's.
+ *
+ * @tparam pool_type: Type of pooling operation, values = <SUM/AVG/MAX>
+ * @tparam reduce_dim: Dimension along which to reduce, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
+ * @param tensor_shape: Shape of both the data and the scaler.
+ * @ref _llk_unpack_AB_reduce_ is the matching execute call.
+ */
+template <PoolType pool_type, ReduceDim reduce_dim>
+inline void _llk_unpack_AB_reduce_init_(const ckernel::TensorShape tensor_shape)
+{
+    _llk_unpack_AB_reduce_init_<pool_type, reduce_dim>(tensor_shape, tensor_shape);
 }
 
 /**
@@ -178,17 +266,13 @@ inline void _llk_unpack_AB_reduce_(const std::uint32_t address_a, const std::uin
     // Wait for free context
     wait_for_next_context(2);
 
-    // SUM/AVG REDUCE_ROW: swap operands so scaler→SrcA, data→SrcB
-    // MAX REDUCE_ROW: keep original order (data→SrcA, scaler→SrcB)
-    constexpr bool swap_operands = (reduce_dim == ReduceDim::REDUCE_ROW) && (pool_type != PoolType::MAX);
-    if constexpr (swap_operands)
-    {
-        _llk_unpack_configure_addresses_(address_b, address_a, cfg);
-    }
-    else
-    {
-        _llk_unpack_configure_addresses_(address_a, address_b, cfg);
-    }
+    constexpr bool swap_operands = _llk_unpack_AB_reduce_swaps_operands_<pool_type, reduce_dim>();
+
+    // SUM/AVG REDUCE_ROW swaps operands (scaler→SrcA, data→SrcB), no transpose needed.
+    // MAX REDUCE_ROW keeps original layout (data→SrcA transposed, scaler→SrcB) — GMPOOL only reads SrcA.
+    const std::uint32_t addr_unp_a = swap_operands ? address_b : address_a;
+    const std::uint32_t addr_unp_b = swap_operands ? address_a : address_b;
+    _llk_unpack_configure_addresses_(addr_unp_a, addr_unp_b, cfg);
 
     // Trisc::SEMPOST for context acquire
     semaphore_post(semaphore::UNPACK_SYNC);

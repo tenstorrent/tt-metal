@@ -4,14 +4,13 @@
 
 #pragma once
 
-#include <cstddef>
 #include <optional>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <hal_types.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 
 namespace tt::tt_metal::allocator {
 
@@ -71,6 +70,8 @@ public:
     virtual void dump_blocks(std::ostream& out) const = 0;
 
     virtual MemoryBlockTable get_memory_block_table() const = 0;
+
+    virtual void validate_shrink_size(DeviceAddr shrink_size, bool bottom_up = true) const = 0;
 
     virtual void shrink_size(DeviceAddr shrink_size, bool bottom_up = true) = 0;
 

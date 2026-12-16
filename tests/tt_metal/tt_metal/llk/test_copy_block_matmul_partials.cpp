@@ -13,27 +13,29 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <random>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include "tt_metal/test_utils/comparison.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/test_utils/stimulus.hpp"
-#include <umd/device/types/arch.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-
-namespace tt::tt_metal {
-class IDevice;
-}  // namespace tt::tt_metal
+#include <tt-umd/types/arch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "single_core_compute_runners.hpp"
 
 namespace tt::tt_metal {
 
@@ -44,23 +46,25 @@ using namespace tt::test_utils;
 namespace unit_tests::compute::matmul_partials {
 
 struct CopyBlockMatmulPartialsConfig {
-    uint32_t single_tile_size = 2 * 32 * 32;
-    uint32_t num_tiles = 1;
+    std::uint32_t num_tiles = 1;
     // *_ublock defines no. of tiles finished with single LLK API call:
-    uint32_t reader_ublock = 1;
-    uint32_t writer_ublock = 1;
-    uint32_t compute_ublock = 1;
-    uint32_t src0_cb_index = 0;
-    uint32_t ouput_cb_index = 16;
+    std::uint32_t reader_ublock = 1;
+    std::uint32_t writer_ublock = 1;
+    std::uint32_t compute_ublock = 1;
+    std::uint32_t src0_cb_index = 0;
+    std::uint32_t ouput_cb_index = 16;
     // Whether or not we want the result to be stored in DST in FP32:
     bool fp32_dest_acc_en = false;
     // Whether or not to sync full/half DST between MATH and PACK:
     bool dst_full_sync_en = false;
+    // Compute kernel exercised by the test. Defaults to the kernel that loops copy_block per tile with
+    // a single pack_block; the single-copy_block variant points this at eltwise_copy_pack_block.cpp.
+    std::string compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_block_matmul_partials.cpp";
 };
 
-static std::vector<uint32_t> generate_copy_block_stimulus(
-    uint32_t dram_buffer_size, const CopyBlockMatmulPartialsConfig& test_config) {
-    std::vector<uint32_t> src_vec = create_random_vector_of_bfloat16(dram_buffer_size, 100, 0);
+static std::vector<std::uint32_t> generate_copy_block_stimulus(
+    std::uint32_t dram_buffer_size, const CopyBlockMatmulPartialsConfig& test_config) {
+    std::vector<std::uint32_t> src_vec = create_random_vector_of_bfloat16(dram_buffer_size, 100, 0);
 
     if (test_config.fp32_dest_acc_en) {
         auto src_vec_float = generate_uniform_random_vector<float>(-100, 100, dram_buffer_size / sizeof(float), 0);
@@ -74,15 +78,15 @@ static std::vector<uint32_t> generate_copy_block_stimulus(
 
 void run_single_core_copy_block_matmul_partials(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const CopyBlockMatmulPartialsConfig& test_config) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
-    const experimental::NodeCoord node{0, 0};
-
-    uint32_t single_tile_size = test_config.single_tile_size;
-    uint32_t num_tiles = test_config.num_tiles;
-    uint32_t dram_buffer_size = single_tile_size * num_tiles;
+    const NodeCoord node{0, 0};
 
     tt::DataFormat data_format = test_config.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+
+    std::uint32_t single_tile_size = tt::tile_size(data_format);
+    std::uint32_t num_tiles = test_config.num_tiles;
+    std::uint32_t dram_buffer_size = single_tile_size * num_tiles;
 
     distributed::DeviceLocalBufferConfig dram_local_config{
         .page_size = dram_buffer_size, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
@@ -90,162 +94,187 @@ void run_single_core_copy_block_matmul_partials(
     auto src_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_local_config, mesh_device.get());
     auto dst_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_local_config, mesh_device.get());
 
-    uint32_t num_input_tiles = test_config.reader_ublock;
-    uint32_t num_output_tiles = test_config.writer_ublock;
+    std::uint32_t num_input_tiles = test_config.reader_ublock;
+    std::uint32_t num_output_tiles = test_config.writer_ublock;
 
-    const experimental::DFBSpecName SRC0_DFB{"src0_dfb"};
-    const experimental::DFBSpecName DST_DFB{"dst_dfb"};
-    const experimental::KernelSpecName READER{"reader"};
-    const experimental::KernelSpecName WRITER{"writer"};
-    const experimental::KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName SRC0_DFB{"src0_dfb"};
+    const DFBSpecName DST_DFB{"dst_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-    experimental::DataflowBufferSpec src0_dfb_spec{
+    DataflowBufferSpec src0_dfb_spec{
         .unique_id = SRC0_DFB,
         .entry_size = single_tile_size,
         .num_entries = num_input_tiles,
         .data_format_metadata = data_format,
     };
-    experimental::DataflowBufferSpec dst_dfb_spec{
+    DataflowBufferSpec dst_dfb_spec{
         .unique_id = DST_DFB,
         .entry_size = single_tile_size,
         .num_entries = num_output_tiles,
         .data_format_metadata = data_format,
     };
 
-    experimental::KernelSpec reader_spec{
+    DataMovementHardwareConfig reader_hw_config;
+    if (mesh_device->arch() == tt::ARCH::QUASAR) {
+        reader_hw_config = DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    } else {
+        reader_hw_config = DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = tt_metal::DataMovementProcessor::RISCV_1,
+                    .noc = tt_metal::NOC::RISCV_1_default,
+                },
+        };
+    }
+    KernelSpec reader_spec{
         .unique_id = READER,
         .source =
 
             "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_push_n_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ProducerOf(SRC0_DFB, "out")},
+        .dfb_bindings = {ProducerOf(SRC0_DFB, "out")},
         .runtime_arg_schema =
             {.runtime_arg_names = {"src_addr", "src_dram_bank_id", "num_tiles", "ublock_size_tiles", "reader_only"}},
-        .hw_config =
-            experimental::DataMovementHardwareConfig{
-                .gen1_config =
-                    experimental::DataMovementHardwareConfig::Gen1Config{
-                        .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default},
-                .gen2_config =
-                    experimental::DataMovementHardwareConfig::Gen2Config{.disable_dfb_implicit_sync_for_all = true}},
+        .hw_config = reader_hw_config,
     };
 
-    experimental::KernelSpec writer_spec{
+    DataMovementHardwareConfig writer_hw_config;
+    if (mesh_device->arch() == tt::ARCH::QUASAR) {
+        writer_hw_config = DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    } else {
+        writer_hw_config = DataMovementHardwareConfig{
+            .config_1xx =
+                DataMovementHardwareConfig::DataMovement1XXConfig{
+                    .processor = tt_metal::DataMovementProcessor::RISCV_0,
+                    .noc = tt_metal::NOC::RISCV_0_default,
+                },
+        };
+    }
+    KernelSpec writer_spec{
         .unique_id = WRITER,
         .source =
 
             "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_pop_n.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ConsumerOf(DST_DFB, "in")},
+        .dfb_bindings = {ConsumerOf(DST_DFB, "in")},
         .runtime_arg_schema =
             {.runtime_arg_names = {"dst_addr", "dst_dram_bank_id", "num_tiles", "ublock_size_tiles", "writer_only"}},
-        .hw_config =
-            experimental::DataMovementHardwareConfig{
-                .gen1_config =
-                    experimental::DataMovementHardwareConfig::Gen1Config{
-                        .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default},
-                .gen2_config =
-                    experimental::DataMovementHardwareConfig::Gen2Config{.disable_dfb_implicit_sync_for_all = true}},
+        .hw_config = writer_hw_config,
     };
 
-    experimental::KernelSpec::CompilerOptions::Defines compute_defines;
-    if (test_config.fp32_dest_acc_en) {
-        compute_defines.emplace("DST_ACCUM_MODE", "1");
+    KernelSpec::CompilerOptions::Defines compute_defines;
+
+    ComputeHardwareConfig compute_hw_config;
+    {
+        // When fp32_dest_acc_en is true the src DFB is Float32 and the compute kernel
+        // consumes it, so the Metal 2.0 host API requires an explicit unpack_modes entry.
+        // UnpackToSrc is unpack via SrcA/B, ~19-bit precision.
+        ComputeHardwareConfig::ComputeUnpackModes unpack_modes{};
+        if (test_config.fp32_dest_acc_en) {
+            unpack_modes = {{SRC0_DFB, tt::tt_metal::UnpackMode::UnpackToSrc}};
+        }
+        compute_hw_config = ComputeHardwareConfig{
+            .enable_32_bit_dest = test_config.fp32_dest_acc_en,
+            .double_buffer_dest = !test_config.dst_full_sync_en,
+            .unpack_modes = unpack_modes,
+        };
     }
-
-    experimental::KernelSpec compute_spec{
+    KernelSpec compute_spec{
         .unique_id = COMPUTE,
-        .source =
-
-            "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_block_matmul_partials.cpp",
+        .source = test_config.compute_kernel,
         .num_threads = 1,
         .compiler_options = {.defines = compute_defines},
         .dfb_bindings =
             {{
                  .dfb_spec_name = SRC0_DFB,
                  .accessor_name = "in",
-                 .endpoint_type = experimental::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = DST_DFB,
                  .accessor_name = "out",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              }},
         .compile_time_args = {{"num_tiles", num_tiles}, {"num_single_transfer", test_config.compute_ublock}},
-        .hw_config =
-            experimental::ComputeHardwareConfig{
-                .fp32_dest_acc_en = test_config.fp32_dest_acc_en,
-                .dst_full_sync_en = test_config.dst_full_sync_en,
-                // When fp32_dest_acc_en is true the src DFB is Float32 and the compute kernel
-                // consumes it, so the Metal 2.0 host API requires an explicit unpack_to_dest_mode entry.
-                // Default is unpack via SrcA/B, ~19-bit precision.
-                .unpack_to_dest_mode = test_config.fp32_dest_acc_en
-                                           ? experimental::ComputeHardwareConfig::
-                                                 UnpackToDestModes{{SRC0_DFB, tt::tt_metal::UnpackToDestMode::Default}}
-                                           : experimental::ComputeHardwareConfig::UnpackToDestModes{},
-            },
+        .hw_config = compute_hw_config,
     };
 
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {READER, WRITER, COMPUTE},
         .target_nodes = node,
     };
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "single_core_copy_block_matmul_partials",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {src0_dfb_spec, dst_dfb_spec},
         .work_units = {wu},
     };
 
-    Program program = experimental::MakeProgramFromSpec(*mesh_device, spec);
+    Program program(*mesh_device, spec);
 
     distributed::MeshWorkload workload;
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     workload.add_program(device_range, std::move(program));
     auto& program_run = workload.get_programs().at(device_range);
 
-    std::vector<uint32_t> src_vec = generate_copy_block_stimulus(dram_buffer_size, test_config);
+    std::vector<std::uint32_t> src_vec = generate_copy_block_stimulus(dram_buffer_size, test_config);
     distributed::WriteShard(cq, src_dram_buffer, src_vec, zero_coord);
 
-    experimental::ProgramRunArgs params;
+    ProgramRunArgs params;
     params.kernel_run_args = {
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = READER,
-            .runtime_arg_values =
-                {{node,
-                  {{"src_addr", src_dram_buffer->address()},
-                   {"src_dram_bank_id", 0u},
-                   {"num_tiles", num_tiles},
-                   {"ublock_size_tiles", test_config.reader_ublock},
-                   {"reader_only", 0u}}}},
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"src_addr", src_dram_buffer->address()},
+                 {"src_dram_bank_id", 0u},
+                 {"num_tiles", num_tiles},
+                 {"ublock_size_tiles", test_config.reader_ublock},
+                 {"reader_only", 0u}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = WRITER,
-            .runtime_arg_values =
-                {{node,
-                  {{"dst_addr", dst_dram_buffer->address()},
-                   {"dst_dram_bank_id", 0u},
-                   {"num_tiles", num_tiles},
-                   {"ublock_size_tiles", test_config.writer_ublock},
-                   {"writer_only", 0u}}}},
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node,
+                {{"dst_addr", dst_dram_buffer->address()},
+                 {"dst_dram_bank_id", 0u},
+                 {"num_tiles", num_tiles},
+                 {"ublock_size_tiles", test_config.writer_ublock},
+                 {"writer_only", 0u}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
     };
-    experimental::SetProgramRunArgs(program_run, params);
+    program_run.set_program_run_args(params);
 
     distributed::EnqueueMeshWorkload(cq, workload, false);
     distributed::Finish(cq);
 
-    std::vector<uint32_t> result_vec;
+    std::vector<std::uint32_t> result_vec;
     distributed::ReadShard(cq, result_vec, dst_dram_buffer, zero_coord);
 
     EXPECT_EQ(src_vec.size(), result_vec.size());
     EXPECT_EQ(src_vec, result_vec);
 }
+
+// Compute kernel exercising the uniform copy_block + pack_block surface (shared by the
+// TensixComputeCopyPackBlock* cases below); the default kernel is the struct member initializer.
+constexpr const char* kBlockKernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_pack_block.cpp";
 
 }  // namespace unit_tests::compute::matmul_partials
 
@@ -253,8 +282,8 @@ void run_single_core_copy_block_matmul_partials(
 //                             Test Description
 // ------------------------------------------------------------------------
 // These tests aim to cover usage of these API calls:
-// - copy_block_matmul_partials
-// - pack_tile_block
+// - copy_block
+// - pack_block
 ////////////////////////////////////////////////////////////////////////////
 
 TEST_F(LLKMeshDeviceFixture, DISABLED_TensixComputeCopyBlockSingle) {
@@ -281,9 +310,6 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeCopyBlockMultiple) {
                 .dst_full_sync_en = dst_full_sync_en};
             unit_tests::compute::matmul_partials::run_single_core_copy_block_matmul_partials(
                 this->devices_.at(0), test_config);
-            if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-                return;
-            }
         }
     }
 }
@@ -301,11 +327,128 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeCopyBlockComputeBottleneck) {
                 .dst_full_sync_en = dst_full_sync_en};
             unit_tests::compute::matmul_partials::run_single_core_copy_block_matmul_partials(
                 this->devices_.at(0), test_config);
-            if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-                return;
-            }
         }
     }
+}
+
+// Same coverage as TensixComputeCopyBlockMultiple, but issues one copy_block call per ublock instead
+// of a loop of single-tile copy_block calls (pack_block is one call per ublock in both). The golden is an identity
+// copy, so results must match bit-for-bit.
+TEST_F(LLKMeshDeviceFixture, TensixComputeCopyPackBlockMultiple) {
+    for (bool fp32_dest_acc_en : {true, false}) {
+        for (bool dst_full_sync_en : {true, false}) {
+            log_info(LogTest, "FP32DestAcc = {}, DstSyncFull = {}", fp32_dest_acc_en, dst_full_sync_en);
+            unit_tests::compute::matmul_partials::CopyBlockMatmulPartialsConfig test_config = {
+                .num_tiles = 8,
+                .reader_ublock = 8,
+                .writer_ublock = 8,
+                .compute_ublock = 4,  // compute_ublock must be <= get_dest_max_tiles (4 for SyncHalf+FP32)
+                .fp32_dest_acc_en = fp32_dest_acc_en,
+                .dst_full_sync_en = dst_full_sync_en,
+                .compute_kernel = unit_tests::compute::matmul_partials::kBlockKernel};
+            unit_tests::compute::matmul_partials::run_single_core_copy_block_matmul_partials(
+                this->devices_.at(0), test_config);
+        }
+    }
+}
+
+// copy_block + pack_block with a single tile per block (compute bottleneck shape).
+TEST_F(LLKMeshDeviceFixture, TensixComputeCopyPackBlockComputeBottleneck) {
+    for (bool fp32_dest_acc_en : {true, false}) {
+        for (bool dst_full_sync_en : {true, false}) {
+            log_info(LogTest, "FP32DestAcc = {}, DstSyncFull = {}", fp32_dest_acc_en, dst_full_sync_en);
+            unit_tests::compute::matmul_partials::CopyBlockMatmulPartialsConfig test_config = {
+                .num_tiles = 8,
+                .reader_ublock = 8,
+                .writer_ublock = 8,
+                .compute_ublock = 1,
+                .fp32_dest_acc_en = fp32_dest_acc_en,
+                .dst_full_sync_en = dst_full_sync_en,
+                .compute_kernel = unit_tests::compute::matmul_partials::kBlockKernel};
+            unit_tests::compute::matmul_partials::run_single_core_copy_block_matmul_partials(
+                this->devices_.at(0), test_config);
+        }
+    }
+}
+
+// ============================================================================
+// Id-free (2.0) copy_block / copy_init / pack_block: each is a pure Float16_b -> Float16_b
+// datacopy, so the host golden is the identity (device output == input, bit-for-bit). Validated against the
+// input, not a legacy kernel. Runs on Blackhole (the id-free API is BH-only).
+// ============================================================================
+TEST_F(LLKBlackholeSingleCardFixture, TensixCopyBlockIdFreeIdentity) {
+    constexpr std::uint32_t num_tiles = 64;  // multiple of the 4-tile block
+    auto src_vec = create_random_vector_of_bfloat16(
+        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
+    auto result = unit_tests::llk::single_core::run_unary(
+        *this->devices_.at(0),
+        tt::DataFormat::Float16_b,
+        tt::DataFormat::Float16_b,
+        src_vec,
+        num_tiles,
+        /*fp32_dest_acc_en=*/false,
+        "tests/tt_metal/tt_metal/test_kernels/compute/copy_block_2_0.cpp",
+        /*cb_depth_tiles=*/num_tiles);
+    EXPECT_EQ(src_vec, result);
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, TensixPackBlockIdFreeIdentity) {
+    constexpr std::uint32_t num_tiles = 64;  // multiple of the 4-tile block
+    auto src_vec = create_random_vector_of_bfloat16(
+        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
+    auto result = unit_tests::llk::single_core::run_unary(
+        *this->devices_.at(0),
+        tt::DataFormat::Float16_b,
+        tt::DataFormat::Float16_b,
+        src_vec,
+        num_tiles,
+        /*fp32_dest_acc_en=*/false,
+        "tests/tt_metal/tt_metal/test_kernels/compute/pack_block_2_0.cpp",
+        /*cb_depth_tiles=*/num_tiles);
+    EXPECT_EQ(src_vec, result);
+}
+
+// Id-free (2.0) copy_block over a MULTI-TILE window of block-float (Bfp8_b) tiles. This guards the block-float
+// branch of tile_stride_words (internal/llk_descriptor.h): copy_block reads the 4-tile input window at
+// in.l1_address + c * tile_stride_words(Bfp8_b, 32x32) and packs each DST slot back out. A Bfp8_b tile carries a
+// shared-exponent section that a plain datum-count size omits, so if the per-tile stride is wrong, tiles c=1..3
+// are read from the wrong L1 offset and the decoded output diverges from the input. Bfp8_b in AND out => identity
+// copy (golden = the input, is_close within Bfp8 requant). NOTE: only FULL 32x32 block-float tiles are exercised
+// here -- the BH compute datapath does not support partial (sub-32-row) block-float tiles, so the partial-BFP
+// stride (correct in tile_stride_words, matching tt_metal Tile::get_tile_size) cannot be validated on device.
+TEST_F(LLKBlackholeSingleCardFixture, TensixCopyBlockBfp8IdFree) {
+    constexpr std::uint32_t num_tiles = 4;  // exactly one copy_block window
+    const tt::tt_metal::Tile tile({tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH});
+    const std::uint32_t datums_per_tile = tt::constants::TILE_HEIGHT * tt::constants::TILE_WIDTH;
+
+    std::vector<float> src_floats(num_tiles * datums_per_tile);
+    std::mt19937 gen(42);
+    std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+    for (float& v : src_floats) {
+        v = dist(gen);
+    }
+    auto src_bfp8 =
+        pack_as_bfp8_tiles(ttsl::make_const_span(src_floats), /*row_major_input=*/true, /*is_exp_a=*/false, tile);
+
+    auto result = unit_tests::llk::single_core::run_unary_tiled(
+        *this->devices_.at(0),
+        tt::DataFormat::Bfp8_b,
+        tt::DataFormat::Bfp8_b,
+        tile,
+        src_bfp8,
+        num_tiles,
+        /*fp32_dest_acc_en=*/false,
+        "tests/tt_metal/tt_metal/test_kernels/compute/copy_block_2_0.cpp",
+        /*cb_depth_tiles=*/num_tiles);
+
+    auto result_floats = unpack_bfp8_tiles_into_float_vec(
+        ttsl::make_const_span(result), /*row_major_output=*/true, /*is_exp_a=*/false, tile);
+
+    ASSERT_EQ(result_floats.size(), src_floats.size());
+    EXPECT_TRUE(tt::test_utils::is_close_vectors<float>(src_floats, result_floats, [](float a, float b) {
+        return tt::test_utils::is_close(a, b, /*rtol=*/0.3f, /*atol=*/0.3f);
+    }));
+    EXPECT_TRUE(tt::test_utils::check_pcc(src_floats, result_floats, /*min_pcc=*/0.9999));
 }
 
 }  // namespace tt::tt_metal

@@ -14,14 +14,17 @@
 #include <variant>
 #include <vector>
 
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/offline_kernel_compile.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tile.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include "impl/program/program_impl.hpp"
 #include "device_fixture.hpp"
+#include "impl/context/metal_context.hpp"
 #include "jit_build/build.hpp"
 #include "llrt/rtoptions.hpp"
 #include "tt_metal/jit_build/build_cache_telemetry.hpp"
@@ -44,6 +47,17 @@ using CBCompileConfig = experimental::OfflineKernelCompileParams::CBCompileConfi
 // (or locate) firmware for the simulator build_key.
 bool offline_compile_unsupported_under_simulator() { return llrt::RunTimeOptions{}.is_simulator_or_emulated(); }
 
+// CreateKernel injects ControlPlane::get_fabric_kernel_defines() (ROUTING_MODE,
+// FABRIC_1D_PKT_HDR_EXTENSION_WORDS, ...) into every data-movement and ethernet kernel whenever a
+// fabric config is active.
+// CompileKernelOffline cannot reproduce them: the values derive from live cluster topology (hop
+// counts feed the packet-header sizing) and it has no ControlPlane by construction.
+// TODO(#53160): emit fabric-define variants offline, or stop keying non-fabric kernels on fabric
+// defines, then drop this skip.
+bool offline_compile_unsupported_with_fabric_defines() {
+    return !MetalContext::instance().get_control_plane().get_fabric_kernel_defines().empty();
+}
+
 struct ScopedTempDir {
     explicit ScopedTempDir(const std::string& tag) {
         const auto timestamp_ns = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -60,9 +74,17 @@ struct ScopedTempDir {
 
 class OfflineKernelCompileMockFixture : public ::testing::Test {
 protected:
-    void SetUp() override { experimental::configure_mock_mode(tt::ARCH::WORMHOLE_B0, 1); }
+    void SetUp() override {
+        experimental::configure_mock_mode(tt::ARCH::WORMHOLE_B0, 1);
+        mesh_device_ = distributed::MeshDevice::create_unit_mesh(0);
+    }
 
-    void TearDown() override { experimental::disable_mock_mode(); }
+    void TearDown() override {
+        mesh_device_.reset();
+        experimental::disable_mock_mode();
+    }
+
+    std::shared_ptr<distributed::MeshDevice> mesh_device_;
 };
 
 constexpr const char* kReaderKernelPath = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_push_4.cpp";
@@ -78,9 +100,10 @@ experimental::PrecompiledKernelConfig make_precompiled_config(const std::string&
 }
 
 Program create_precompiled_program(
+    distributed::MeshDevice& mesh_device,
     const experimental::PrecompiledKernelConfig& precompiled_config,
     const std::string& kernel_path = kReaderKernelPath) {
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh_device);
     experimental::CreateKernelFromPrecompiled(
         program, kernel_path, CoreCoord{0, 0}, kReaderDmConfig, precompiled_config);
     return program;
@@ -88,7 +111,7 @@ Program create_precompiled_program(
 
 // Snapshot of the process-wide srcs counter, which advances on every JitBuildState::compile()
 // call (the shared hot path of every jit_build* entry point). delta() > 0 after a
-// CompileProgram call means the JIT pipeline ran. Snapshotting (instead of resetting the
+// program.impl().compile call means the JIT pipeline ran. Snapshotting (instead of resetting the
 // telemetry singleton) keeps other tests sharing the same process unaffected.
 struct JitSrcsBaseline {
     uint32_t baseline = BuildCacheTelemetry::inst().get_srcs_count();
@@ -114,8 +137,8 @@ void seed_precompiled_root(
     experimental::CompileKernelOffline(kernel_path, kernel_config, params);
 }
 
-TEST_F(OfflineKernelCompileMockFixture, MetadataFromProgramDerivesConfiguredCbMetadata) {
-    Program program = CreateProgram();
+TEST_F(OfflineKernelCompileMockFixture, CPU_MetadataFromProgramDerivesConfiguredCbMetadata) {
+    Program program = CreateProgram(*mesh_device_);
     const Tile tile({16, 32});
     const auto page_size = tile.get_tile_size(DataFormat::Float16_b);
     CircularBufferConfig cb_config(page_size, {{CBIndex::c_0, DataFormat::Float16_b}});
@@ -131,8 +154,8 @@ TEST_F(OfflineKernelCompileMockFixture, MetadataFromProgramDerivesConfiguredCbMe
     EXPECT_EQ(*cb_compile_configs[0].tile, tile);
 }
 
-TEST_F(OfflineKernelCompileMockFixture, CBCompileConfigsFromProgramDeduplicatesOverlappingCbIndex) {
-    Program program = CreateProgram();
+TEST_F(OfflineKernelCompileMockFixture, CPU_CBCompileConfigsFromProgramDeduplicatesOverlappingCbIndex) {
+    Program program = CreateProgram(*mesh_device_);
     const CoreRange left_core(CoreCoord{0, 0}, CoreCoord{0, 0});
     const CoreRange right_core(CoreCoord{1, 0}, CoreCoord{1, 0});
     const CoreRangeSet kernel_cores(std::vector<CoreRange>{left_core, right_core});
@@ -155,7 +178,7 @@ TEST_F(OfflineKernelCompileMockFixture, CBCompileConfigsFromProgramDeduplicatesO
     EXPECT_EQ(cb_compile_configs[0].cb_index, 0);
 }
 
-TEST_F(OfflineKernelCompileMockFixture, CompileKernelOfflineRejectsInvalidExplicitCbMetadata) {
+TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineRejectsInvalidExplicitCbMetadata) {
     using Params = experimental::OfflineKernelCompileParams;
     Params params{
         .mode = Params::AllSupportedProducts{},
@@ -170,7 +193,7 @@ TEST_F(OfflineKernelCompileMockFixture, CompileKernelOfflineRejectsInvalidExplic
     EXPECT_THROW(experimental::CompileKernelOffline(kReaderKernelPath, kReaderDmConfig, params), std::invalid_argument);
 }
 
-TEST_F(OfflineKernelCompileMockFixture, CompileKernelOfflineRejectsEmptyOutputDir) {
+TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineRejectsEmptyOutputDir) {
     using Params = experimental::OfflineKernelCompileParams;
     Params params{
         .mode = Params::AllSupportedProducts{},
@@ -210,7 +233,7 @@ bool contains_nonempty_elf(const fs::path& dir) {
     return false;
 }
 
-TEST_F(OfflineKernelCompileMockFixture, CompileKernelOfflineEmitsExpectedSubtreeForReaderKernel) {
+TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineEmitsExpectedSubtreeForReaderKernel) {
     if (offline_compile_unsupported_under_simulator()) {
         GTEST_SKIP() << "CompileKernelOffline has no precompiled firmware for the simulator build_key "
                         "(multi-erisc disabled); skipping under TT_METAL_SIMULATOR.";
@@ -240,29 +263,40 @@ TEST_F(OfflineKernelCompileMockFixture, CompileKernelOfflineEmitsExpectedSubtree
 
 }  // namespace
 
-TEST_F(MeshDeviceFixture, RuntimePrecompiledHitLoadsWithoutJit) {
+// AnyDispatchMeshDeviceFixture (not MeshDeviceFixture) so these tests run under
+// fast dispatch, including TT_METAL_GTEST_ETH_DISPATCH=1. MeshDeviceFixture
+// requires slow dispatch, which always resolves to WORKER and cannot catch an
+// offline/runtime ETH build-key mismatch (#53160).
+TEST_F(AnyDispatchMeshDeviceFixture, RuntimePrecompiledHitLoadsWithoutJit) {
     if (offline_compile_unsupported_under_simulator()) {
         GTEST_SKIP() << "CompileKernelOffline has no precompiled firmware for the simulator build_key "
                         "(multi-erisc disabled); skipping under TT_METAL_SIMULATOR.";
     }
-    auto* device = this->devices_.at(0)->get_devices().at(0);
+    if (offline_compile_unsupported_with_fabric_defines()) {
+        GTEST_SKIP() << "Fabric is active, so CreateKernel injects fabric defines that CompileKernelOffline "
+                        "cannot reproduce; the offline bucket is keyed on a different compile hash.";
+    }
 
     ScopedTempDir precompiled_root("tt_metal_precompiled_seed_hit");
     seed_precompiled_root(precompiled_root.path_, kReaderKernelPath, kReaderDmConfig);
 
     const auto precompiled_config = make_precompiled_config(precompiled_root.path_.string(), BinaryPolicy::Error);
-    Program program = create_precompiled_program(precompiled_config);
+    Program program = create_precompiled_program(*this->devices_[0], precompiled_config);
 
     jit_build_cache_clear();
     JitSrcsBaseline jit_srcs;
-    EXPECT_NO_THROW(detail::CompileProgram(device, program));
+    EXPECT_NO_THROW(program.impl().compile(this->devices_.at(0).get()));
     EXPECT_EQ(jit_srcs.delta(), 0u);
 }
 
-TEST_F(MeshDeviceFixture, RuntimePrecompiledHitWithCbMetadataLoadsWithoutJit) {
+TEST_F(AnyDispatchMeshDeviceFixture, RuntimePrecompiledHitWithCbMetadataLoadsWithoutJit) {
     if (offline_compile_unsupported_under_simulator()) {
         GTEST_SKIP() << "CompileKernelOffline has no precompiled firmware for the simulator build_key "
                         "(multi-erisc disabled); skipping under TT_METAL_SIMULATOR.";
+    }
+    if (offline_compile_unsupported_with_fabric_defines()) {
+        GTEST_SKIP() << "Fabric is active, so CreateKernel injects fabric defines that CompileKernelOffline "
+                        "cannot reproduce; the offline bucket is keyed on a different compile hash.";
     }
     // Verifies the CBCompileConfigsFromProgram + CompileKernelOffline path produces a
     // bucket whose hash inputs (build_key + hlk_desc CB metadata + kernel compute hash)
@@ -270,14 +304,13 @@ TEST_F(MeshDeviceFixture, RuntimePrecompiledHitWithCbMetadataLoadsWithoutJit) {
     // hlk_desc contributions diverge, this test fails as `jit_srcs.delta() > 0` (runtime
     // falls through to JIT) rather than as a layout assertion, which is exactly the
     // failure mode that justifies surfacing CBCompileConfigsFromProgram in the public API.
-    auto* device = this->devices_.at(0)->get_devices().at(0);
 
     constexpr uint32_t kPageSize = 2048;
     constexpr DataFormat kCbFormat = DataFormat::Float16_b;
 
     // Reference program: built only to derive CB compile configs that mirror the runtime
     // CB layout. CBCompileConfigsFromProgram does not require the program to be compiled.
-    Program metadata_program = CreateProgram();
+    Program metadata_program = CreateProgram(*this->devices_[0]);
     CircularBufferConfig metadata_cb_config(kPageSize, {{CBIndex::c_0, kCbFormat}});
     metadata_cb_config.set_page_size(CBIndex::c_0, kPageSize);
     CreateCircularBuffer(metadata_program, CoreCoord{0, 0}, metadata_cb_config);
@@ -294,7 +327,7 @@ TEST_F(MeshDeviceFixture, RuntimePrecompiledHitWithCbMetadataLoadsWithoutJit) {
     // Runtime program: same CB layout + precompiled kernel. Hash inputs must match offline
     // emission for the load-without-JIT contract to hold.
     const auto precompiled_config = make_precompiled_config(precompiled_root.path_.string(), BinaryPolicy::Error);
-    Program runtime_program = CreateProgram();
+    Program runtime_program = CreateProgram(*this->devices_[0]);
     CircularBufferConfig runtime_cb_config(kPageSize, {{CBIndex::c_0, kCbFormat}});
     runtime_cb_config.set_page_size(CBIndex::c_0, kPageSize);
     CreateCircularBuffer(runtime_program, CoreCoord{0, 0}, runtime_cb_config);
@@ -303,30 +336,28 @@ TEST_F(MeshDeviceFixture, RuntimePrecompiledHitWithCbMetadataLoadsWithoutJit) {
 
     jit_build_cache_clear();
     JitSrcsBaseline jit_srcs;
-    EXPECT_NO_THROW(detail::CompileProgram(device, runtime_program));
+    EXPECT_NO_THROW(runtime_program.impl().compile(this->devices_.at(0).get()));
     EXPECT_EQ(jit_srcs.delta(), 0u);
 }
 
-TEST_F(MeshDeviceFixture, RuntimeMissingPrecompiledFallsBackToJit) {
+TEST_F(AnyDispatchMeshDeviceFixture, RuntimeMissingPrecompiledFallsBackToJit) {
     const auto precompiled_config = make_precompiled_config(kMissingPrecompiledRoot, BinaryPolicy::JitCompile);
-    Program program = create_precompiled_program(precompiled_config);
-    auto* device = this->devices_.at(0)->get_devices().at(0);
+    Program program = create_precompiled_program(*this->devices_[0], precompiled_config);
 
     jit_build_cache_clear();
     JitSrcsBaseline jit_srcs;
-    EXPECT_NO_THROW(detail::CompileProgram(device, program));
+    EXPECT_NO_THROW(program.impl().compile(this->devices_.at(0).get()));
     EXPECT_GT(jit_srcs.delta(), 0u);
 }
 
-TEST_F(MeshDeviceFixture, RuntimeMissingPrecompiledErrorsOnPolicyError) {
+TEST_F(AnyDispatchMeshDeviceFixture, RuntimeMissingPrecompiledErrorsOnPolicyError) {
     const auto precompiled_config = make_precompiled_config(kMissingPrecompiledRoot, BinaryPolicy::Error);
-    Program program = create_precompiled_program(precompiled_config);
-    auto* device = this->devices_.at(0)->get_devices().at(0);
+    Program program = create_precompiled_program(*this->devices_[0], precompiled_config);
 
     jit_build_cache_clear();
     JitSrcsBaseline jit_srcs;
     try {
-        detail::CompileProgram(device, program);
+        program.impl().compile(this->devices_.at(0).get());
         FAIL() << "Expected PrecompiledKernelNotFoundError";
     } catch (const experimental::PrecompiledKernelNotFoundError& ex) {
         EXPECT_EQ(ex.kernel_name(), kReaderKernelName);

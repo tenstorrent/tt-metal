@@ -7,18 +7,19 @@
 #include <algorithm>
 #include <filesystem>
 #include <vector>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::tt_metal;
 using namespace tt::constants;
-using namespace tt::tt_metal::experimental;
+using namespace tt::tt_metal;
 
 namespace ttnn::prim::qsr {
 using ttnn::operations::data_movement::get_num_pages;
@@ -63,7 +64,7 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
     const auto& a_shape = a.logical_shape();
     uint32_t num_pages = get_num_pages(output);
 
-    IDevice* device = a.device();
+    MeshDevice* device = a.device();
 
     auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
     const auto& sub_core_grids = operation_attributes.sub_core_grids;
@@ -75,10 +76,10 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
     auto cores_in_order = corerange_to_cores(all_cores, num_cores, true);
 
     tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(a.dtype());
-    uint32_t page_size = output.buffer()->page_size();
+    uint32_t page_size = output.mesh_buffer().page_size();
     uint32_t multi_buffering_size = 2;
 
-    TT_ASSERT(output.buffer() != nullptr, "Output buffer should be allocated on device!");
+    TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
 
     uint32_t packed_pad_value;
     bfloat16 bfloat_pad_value = bfloat16(pad_value);
@@ -94,6 +95,18 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
                  ttnn::operations::data_movement::float_to_uint16(pad_value)});
             break;
         case DataType::FLOAT32: packed_pad_value = std::bit_cast<uint32_t>(pad_value); break;
+        case DataType::MXFP8_E4M3:
+        case DataType::MXFP8_E5M2:
+        case DataType::MXFP6_E2M3:
+        case DataType::MXFP6_E3M2:
+        case DataType::MXFP4:
+        case DataType::MXINT8:
+        case DataType::MXINT4:
+        case DataType::MXINT2:
+            // Validated to be 0: a zero-filled page is the MX zero tile.
+            TT_FATAL(pad_value == 0.0f, "MX pad tiles can only be zero-filled");
+            packed_pad_value = 0;
+            break;
         default:
             packed_pad_value = 0;
             TT_ASSERT(
@@ -133,7 +146,7 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "src"}},
         .compile_time_args = {{"num_dims", num_dims}, {"page_size", page_size}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_pages_to_write", "start_offset"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
     reader_spec.advanced_options.num_runtime_varargs = 4 * num_dims;
 
@@ -150,9 +163,9 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
             {{"num_dims", num_dims},
              {"page_size", page_size},
              {"pad_value", packed_pad_value},
-             {"element_size", static_cast<uint32_t>(output.element_size())}},
+             {"element_size", tt::tt_metal::is_mx(output.dtype()) ? 1u : static_cast<uint32_t>(output.element_size())}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_pages_to_write", "start_offset"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
     writer_spec.advanced_options.num_runtime_varargs = 4 * num_dims;
 
@@ -206,12 +219,24 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
             varargs.push_back(v);
         }
 
-        reader_run.runtime_arg_values.push_back(
-            {node, {{"num_pages_to_write", num_pages_per_core}, {"start_offset", input_page_offset}}});
+        KernelRunArgs::RuntimeArgValues& reader_rtas = reader_run.runtime_arg_values;
+        AddRuntimeArgsForNode(
+            reader_rtas,
+            node,
+            {
+                {"num_pages_to_write", num_pages_per_core},
+                {"start_offset", input_page_offset},
+            });
         reader_run.advanced_options.runtime_varargs[node] = varargs;
 
-        writer_run.runtime_arg_values.push_back(
-            {node, {{"num_pages_to_write", num_pages_per_core}, {"start_offset", output_page_offset}}});
+        KernelRunArgs::RuntimeArgValues& writer_rtas = writer_run.runtime_arg_values;
+        AddRuntimeArgsForNode(
+            writer_rtas,
+            node,
+            {
+                {"num_pages_to_write", num_pages_per_core},
+                {"start_offset", output_page_offset},
+            });
         writer_run.advanced_options.runtime_varargs[node] = varargs;
 
         // Advance the running per-dim indices by this core's page count (input id only advances while

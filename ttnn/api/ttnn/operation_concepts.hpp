@@ -11,15 +11,18 @@
 #include <utility>
 #include <variant>
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/graph_tracking.hpp>
-#include <tt-metalium/program_cache.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include <cstdint>
 
 #include "ttnn/distributed/types.hpp"
 
 namespace ttnn::device_operation {
+
+struct RangeRunArgs;  // ttnn/metal_v2_artifacts.hpp
 
 template <typename T>
 concept ProgramFactoryConcept = requires {
@@ -72,11 +75,12 @@ template <typename T>
 concept ProgramDescriptorFactoryConcept = (requires { &T::create_descriptor; } || WorkloadDescriptorConcept<T>) &&
                                           !ProgramFactoryConcept<T> && !MeshWorkloadFactoryConcept<T>;
 
-// Metal 2.0 op-porting stepping-stone factory concept: factories that return
+// Metal 2.0 factory concept: factories that return
 // ProgramArtifacts (a ProgramSpec + ProgramRunArgs + any op-owned tensors) from
-// create_program_artifacts. The framework adapter stamps a Program from the spec onto
-// each mesh coordinate range on cache miss, and patches every TensorArg (io and
-// op-owned alike) via experimental::UpdateTensorArgs on cache hit.
+// create_program_artifacts. The framework adapter maps that same ProgramSpec onto
+// tensor_coords via the MeshWorkload constructor on cache miss, and
+// patches every TensorArg (io and op-owned alike) via Program::update_tensor_args
+// on cache hit.
 //
 // NOTE: Each TensorArgument in ProgramRunArgs MUST reference a MeshTensor reachable from
 // the factory's `tensor_args` / `tensor_return_value` parameters, OR one of the
@@ -84,12 +88,96 @@ concept ProgramDescriptorFactoryConcept = (requires { &T::create_descriptor; } |
 // matches by pointer identity. Referencing a copy or any other MeshTensor will TT_FATAL
 // at runtime.
 //
-// NOTE: This is a stepping-stone concept for incremental migration of operations to
-// Metal 2.0. It is not designed for production use — the cache-hit fast path re-patches
-// op-owned tensors redundantly rather than skipping them.
+// NOTE: On cache hit, the adapter also re-patches op-owned tensors, although their
+// addresses do not change.
+//
+namespace detail {
+template <typename F>
+struct static_fn_return {};
+template <typename R, typename... A>
+struct static_fn_return<R (*)(A...)> {
+    using type = R;
+};
+// noexcept-qualified static override: its pointer type is a distinct type, so it needs its own
+// specialization or a noexcept override would be silently misclassified (base instead of custom).
+template <typename R, typename... A>
+struct static_fn_return<R (*)(A...) noexcept> {
+    using type = R;
+};
+
+// True iff T has a single static override_runtime_arguments returning ProgramRunArgs. Keyed on the
+// return type, not presence, so the legacy void-returning override_runtime_arguments (some matmul
+// factories) doesn't match. The requires-wrap makes any ill-formed step leave it unsatisfied.
 template <typename T>
-concept MetalV2FactoryConcept = requires { &T::create_program_artifacts; } && !ProgramFactoryConcept<T> &&
-                                !MeshWorkloadFactoryConcept<T> && !ProgramDescriptorFactoryConcept<T>;
+concept HasSpecRuntimeArgsOverride = requires {
+    requires std::same_as<
+        typename static_fn_return<decltype(&T::override_runtime_arguments)>::type,
+        tt::tt_metal::ProgramRunArgs>;
+};
+
+// True iff T has a single static override_runtime_arguments returning RangeRunArgs: the cache-hit form of a
+// MeshWorkloadSpecFactoryConcept factory with per-device run args. Kept apart from HasSpecRuntimeArgsOverride, which
+// also routes SPMD spec factories, so a mis-typed SPMD factory cannot land in the mesh adapter.
+template <typename T>
+concept HasRangeRunArgsOverride = requires {
+    requires std::same_as<
+        typename static_fn_return<decltype(&T::override_runtime_arguments)>::type,
+        ttnn::device_operation::RangeRunArgs>;
+};
+
+// True iff T maps its TTNN command-list parameters, which a recording binds through the cache miss's tensor bindings.
+template <typename T>
+concept MapsCmdListParameters = requires { &T::map_cmd_list_parameters; };
+}  // namespace detail
+
+// A factory whose programs vary across the mesh: one call returns the workload-scoped resources
+// plus a ProgramSpec and ProgramRunArgs per coordinate range.
+//   static MeshWorkloadArtifacts create_mesh_workload_artifacts(
+//       const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&,
+//       const ttnn::MeshCoordinateRangeSet& tensor_coords);
+// Optionally, to refresh run args on a cache hit:
+//   static ProgramRunArgs override_runtime_arguments(
+//       const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&,
+//       const ttnn::MeshCoordinateRange& range);
+// One Program backs a whole range, so the override is called once per range and takes the range
+// rather than a coordinate: what it returns applies to every device the range covers.
+// A factory whose devices differ only in a few named kernel run args declares
+//   static constexpr bool uses_per_device_run_args = true;
+// returns per-device values in PerCoordProgram::per_device_run_params, and overrides with
+//   static RangeRunArgs override_runtime_arguments(..., const ttnn::MeshCoordinateRange& range);
+// or, if its per-device values depend only on the coordinate and the hashed attributes, opts out of the override with
+//   static constexpr bool fixed_per_device_run_args = true;
+// (see MeshWorkloadSpecFactoryAdapter).
+template <typename T>
+concept MeshWorkloadSpecFactoryConcept = requires {
+    &T::create_mesh_workload_artifacts;
+} && !ProgramFactoryConcept<T> && !MeshWorkloadFactoryConcept<T> && !ProgramDescriptorFactoryConcept<T>;
+
+// Base spec factory: cache hit refreshes only tensor, PrefetcherPipe and GlobalSemaphore bindings. SPMD-shaped -- one
+// ProgramSpec, replicated across the mesh. A factory whose programs differ per device is a
+// MeshWorkloadSpecFactoryConcept instead. Every spec factory's PrefetcherPipeArguments must name pipes
+// in operation_attributes_t::prefetcher_pipes, which the cache hit rebinds them from. Likewise its
+// GlobalSemaphoreArguments name GlobalSemaphores in operation_attributes_t::global_semaphores (a
+// std::vector<GlobalSemaphore>), or, for a MeshWorkloadSpecFactoryConcept factory only, ones it allocates
+// in MeshWorkloadArtifacts::global_semaphores, which the program cache keeps allocated. A factory whose
+// override_runtime_arguments supplies its run args on every hit (as generic_op does) may bind others.
+template <typename T>
+concept ProgramSpecFactoryConcept =
+    requires { &T::create_program_artifacts; } && !ProgramFactoryConcept<T> && !MeshWorkloadFactoryConcept<T> &&
+    !ProgramDescriptorFactoryConcept<T> && !MeshWorkloadSpecFactoryConcept<T> && !detail::HasSpecRuntimeArgsOverride<T>;
+
+// Spec factory that additionally re-applies per-dispatch runtime args on every cache hit: its
+// override_runtime_arguments returns a ProgramRunArgs applied via Program::update_program_run_args (the
+// spec-path analog of the ProgramDescriptor path's get_dynamic_runtime_args). Args it omits are
+// retained from the cache-miss Program::set_program_run_args, so they must be enqueue-loop invariant. Full
+// signature (only the return type is concept-enforced):
+//   static ProgramRunArgs override_runtime_arguments(
+//       const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&,
+//       const std::optional<ttnn::MeshCoordinate>& = std::nullopt);
+template <typename T>
+concept CustomProgramSpecFactoryConcept =
+    requires { &T::create_program_artifacts; } && detail::HasSpecRuntimeArgsOverride<T> && !ProgramFactoryConcept<T> &&
+    !MeshWorkloadFactoryConcept<T> && !ProgramDescriptorFactoryConcept<T> && !MeshWorkloadSpecFactoryConcept<T>;
 
 // Detect operations that put create_descriptor directly on the operation struct
 // (no program_factory_t wrapper needed for single-descriptor operations).
@@ -128,7 +216,7 @@ concept HasSelectProgramFactory = requires(
 
 // Validate that all variant alternatives in a program_factory_t satisfy exactly one of
 // ProgramFactoryConcept, MeshWorkloadFactoryConcept, ProgramDescriptorFactoryConcept,
-// or MetalV2FactoryConcept.
+// ProgramSpecFactoryConcept, CustomProgramSpecFactoryConcept, or MeshWorkloadSpecFactoryConcept.
 namespace detail {
 template <typename Variant, std::size_t... Is>
 consteval bool all_factories_valid(std::index_sequence<Is...>) {
@@ -136,7 +224,9 @@ consteval bool all_factories_valid(std::index_sequence<Is...>) {
         ((ProgramFactoryConcept<std::variant_alternative_t<Is, Variant>> +
           MeshWorkloadFactoryConcept<std::variant_alternative_t<Is, Variant>> +
           ProgramDescriptorFactoryConcept<std::variant_alternative_t<Is, Variant>> +
-          MetalV2FactoryConcept<std::variant_alternative_t<Is, Variant>>) == 1) &&
+          ProgramSpecFactoryConcept<std::variant_alternative_t<Is, Variant>> +
+          CustomProgramSpecFactoryConcept<std::variant_alternative_t<Is, Variant>> +
+          MeshWorkloadSpecFactoryConcept<std::variant_alternative_t<Is, Variant>>) == 1) &&
         ...);
 }
 }  // namespace detail
@@ -185,5 +275,31 @@ concept HasSkipLaunch = requires(
         device_operation_t::skip_launch(operation_attributes, tensor_args, tensor_return_value)
     } -> std::convertible_to<bool>;
 };
+
+// Opt-in marker for per-core L1 allocation.
+//
+// A per-core allocated buffer has an independent L1 address on every core, but ops address a
+// buffer by a single value -- Buffer::address() is the first core's address, and CB binding,
+// runtime-arg patching and the host write/read all resolve through it (#51354). An op that has
+// not been taught to resolve `get_per_core_address()` per core would therefore address every
+// core as though it shared the first core's allocation, which is silently wrong whenever those
+// addresses differ.
+//
+// launch() refuses per-core allocated tensors in tensor_args unless the op declares support:
+//
+//     struct MyDeviceOperation {
+//         static constexpr bool supports_per_core_allocation = true;
+//         ...
+//     };
+//
+// Declaring it is a promise that the op resolves per-core addresses at every point it binds the
+// buffer -- circular buffers, runtime args, and any borrowed-memory attachment.
+//
+// Satisfied only when the member is present *and* true, so an op can opt back out with
+// `= false` without removing the declaration.
+template <typename device_operation_t>
+concept SupportsPerCoreAllocation = requires {
+    { device_operation_t::supports_per_core_allocation } -> std::convertible_to<bool>;
+} && device_operation_t::supports_per_core_allocation;
 
 }  // namespace ttnn::device_operation

@@ -7,21 +7,31 @@
 
 #include <optional>
 #include <vector>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
+using tt::tt_metal::experimental::AdvancedKernelRunArgs;
 
 namespace ttnn::operations::experimental::quasar {
 
 namespace {
 
 constexpr uint32_t MAX_READ_SIZE = 4096;
+
+// Per-stick CB page/stride: must cover the reader's `unpadded + misalignment` byte read or it spills
+// into the next ring page (#57382). May be smaller than the old `round_up(unpadded, 2*align)` and that
+// is fine. Single source of truth for the host stride and the CB page so the two cannot drift apart.
+inline uint32_t aligned_stick_stride(uint32_t unpadded_row_size_bytes, uint32_t misalignment, uint32_t alignment) {
+    return tt::round_up(unpadded_row_size_bytes + misalignment, alignment);
+}
 
 // Per-core runtime args computed by the host. The fixed reader fields shared by all cores
 // (src_addr, reader_page_size, unpadded_row_size_bytes, stick_size_offset, misalignment) are
@@ -86,28 +96,18 @@ SliceRmRuntimeArgs get_slice_runtime_args_rm(
         accumulated_total_per_dim[i] = num_total_dim * accumulated_total_per_dim[i - 1];
     }
 
-    auto src_buffer_alignment = input_tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? ::hal::get_dram_alignment()
-                                    : ::hal::get_l1_alignment();
-    auto dst_buffer_alignment = output_tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? ::hal::get_dram_alignment()
-                                    : ::hal::get_l1_alignment();
+    auto src_buffer_alignment = input_tensor.mesh_buffer().alignment();
+    auto dst_buffer_alignment = output_tensor.mesh_buffer().alignment();
     auto alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
     uint32_t begins_bytes = output_tensor_start[-1] * input_tensor.element_size();
     uint32_t misalignment = begins_bytes % src_buffer_alignment;
-    uint32_t unpadded_row_size_bytes_offset = tt::round_up(unpadded_row_size_bytes, alignment);
+    uint32_t unpadded_row_size_bytes_offset = aligned_stick_stride(unpadded_row_size_bytes, misalignment, alignment);
 
-    // shard_W * elem_size for B/W-sharded (splits row across shards); full row otherwise.
-    // Fallback is padded for the reader tensor, unpadded for the writer tensor.
-    const auto per_shard_page_size_bytes = [&](const Tensor& t, uint32_t row_bytes) -> uint32_t {
-        const auto& mc = t.memory_config();
-        if (mc.is_sharded() && (mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED ||
-                                mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED)) {
-            const auto& spec = mc.shard_spec().value();
-            return spec.shape[1] * t.element_size();
-        }
-        return row_bytes;
-    };
+    // A sharded RM page is one shard row, which an ND shard narrower than the tensor makes shorter than a
+    // tensor row. HEIGHT and ND sharded tensors take the buffer's aligned page size; BLOCK and WIDTH sharded
+    // tensors take the unaligned shard_W * element_size. Interleaved falls back to the row: padded for the
+    // reader tensor, unpadded for the writer tensor.
+    using ttnn::operations::data_movement::per_shard_page_size_bytes;
     const uint32_t reader_page_size = per_shard_page_size_bytes(input_tensor, padded_row_size_bytes);
 
     SliceRmRuntimeArgs ret;
@@ -180,24 +180,17 @@ std::tuple<uint32_t, uint32_t, uint32_t> compute_cb_size(
     const Shape& output_tensor_start,
     const uint32_t num_sticks_per_core_group_1,
     const uint32_t num_sticks_per_core_group_2) {
-    auto src_buffer_alignment = input.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? ::hal::get_dram_alignment()
-                                    : ::hal::get_l1_alignment();
-    auto dst_buffer_alignment = output.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? ::hal::get_dram_alignment()
-                                    : ::hal::get_l1_alignment();
+    auto src_buffer_alignment = input.mesh_buffer().alignment();
+    auto dst_buffer_alignment = output.mesh_buffer().alignment();
     const auto single_alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
-    auto alignment = single_alignment;
 
     uint32_t begins_bytes = output_tensor_start[-1] * input.element_size();
     uint32_t misalignment = begins_bytes % src_buffer_alignment;
 
-    if (misalignment != 0) {
-        alignment *= 2;
-    }
     const uint32_t unpadded_row_size_bytes = output.padded_shape()[-1] * input.element_size();
-    const uint32_t cb_page_size = tt::round_up(unpadded_row_size_bytes, alignment);
-    const uint32_t stick_stride_for_merge = tt::round_up(unpadded_row_size_bytes, single_alignment);
+    const uint32_t cb_page_size = aligned_stick_stride(unpadded_row_size_bytes, misalignment, single_alignment);
+    // Must match the host's per-stick stride so `num_read_per_barrier` agrees and the ring is sized right.
+    const uint32_t stick_stride_for_merge = cb_page_size;
     const uint32_t num_input_pages = num_sticks_per_core_group_1 > num_sticks_per_core_group_2
                                          ? num_sticks_per_core_group_1
                                          : num_sticks_per_core_group_2;
@@ -221,7 +214,7 @@ namespace ttnn::prim::qsr {
 ttnn::device_operation::ProgramArtifacts SliceRmProgramFactory::create_program_artifacts(
     const SliceParams& args, const SliceInputs& tensor_args, Tensor& output) {
     const auto& input = tensor_args.input;
-    tt::tt_metal::IDevice* device = input.device();
+    tt::tt_metal::distributed::MeshDevice* device = input.device();
 
     uint32_t num_unpadded_sticks = output.physical_volume() / output.padded_shape()[-1];
 
@@ -231,7 +224,7 @@ ttnn::device_operation::ProgramArtifacts SliceRmProgramFactory::create_program_a
             ? tt::tt_metal::split_work_to_cores(args.sub_core_grids.value(), num_unpadded_sticks)
             : tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, num_unpadded_sticks);
 
-    tt::tt_metal::Buffer* dst_buffer = output.buffer();
+    const auto* dst_buffer = &output.mesh_buffer();
     TT_FATAL(dst_buffer != nullptr, "Output buffer should be allocated on device!");
 
     tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
@@ -296,7 +289,7 @@ ttnn::device_operation::ProgramArtifacts SliceRmProgramFactory::create_program_a
                  {"start_id", "num_sticks_per_core", "num_sticks_per_core_read", "num_read_per_barrier"},
              .common_runtime_arg_names =
                  {"addr_offset", "padded_stick_size", "unpadded_stick_size", "stick_size_offset", "misalignment"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
         .advanced_options = {.num_runtime_varargs = num_dims, .num_common_runtime_varargs = 2 * num_dims},
     };
 
@@ -319,35 +312,39 @@ ttnn::device_operation::ProgramArtifacts SliceRmProgramFactory::create_program_a
                   "num_read_per_barrier",
                   "start_id",
                   "page_size_override"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     // --- Per-core runtime args ---
-    Group<KernelRunArgs::NodeRuntimeArgs> reader_node_args;
-    Group<KernelRunArgs::NodeRuntimeArgs> writer_node_args;
+    KernelRunArgs::RuntimeArgValues reader_node_args;
+    KernelRunArgs::RuntimeArgValues writer_node_args;
     AdvancedKernelRunArgs reader_run_advanced;
 
     for (size_t i = 0; i < all_cores_vec.size(); ++i) {
         const auto& core = all_cores_vec[i];
-        reader_node_args.push_back(
-            {.node = core,
-             .args = {
-                 {"start_id", rt.start_id[i]},
-                 {"num_sticks_per_core", rt.num_sticks_per_core[i]},
-                 {"num_sticks_per_core_read", rt.num_sticks_per_core_read[i]},
-                 {"num_read_per_barrier", rt.num_read_per_barrier[i]}}});
+        AddRuntimeArgsForNode(
+            reader_node_args,
+            core,
+            {
+                {"start_id", rt.start_id[i]},
+                {"num_sticks_per_core", rt.num_sticks_per_core[i]},
+                {"num_sticks_per_core_read", rt.num_sticks_per_core_read[i]},
+                {"num_read_per_barrier", rt.num_read_per_barrier[i]},
+            });
         reader_run_advanced.runtime_varargs.emplace(core, rt.id_per_dim[i]);
 
-        writer_node_args.push_back(
-            {.node = core,
-             .args = {
-                 {"stick_size", rt.unpadded_row_size_bytes},
-                 {"stick_size_offset", rt.unpadded_row_size_bytes_offset},
-                 {"num_sticks_per_core", rt.num_sticks_per_core[i]},
-                 {"num_sticks_per_core_read", rt.num_sticks_per_core_read[i]},
-                 {"num_read_per_barrier", rt.num_read_per_barrier[i]},
-                 {"start_id", rt.num_sticks_written[i]},
-                 {"page_size_override", rt.writer_page_size}}});
+        AddRuntimeArgsForNode(
+            writer_node_args,
+            core,
+            {
+                {"stick_size", rt.unpadded_row_size_bytes},
+                {"stick_size_offset", rt.unpadded_row_size_bytes_offset},
+                {"num_sticks_per_core", rt.num_sticks_per_core[i]},
+                {"num_sticks_per_core_read", rt.num_sticks_per_core_read[i]},
+                {"num_read_per_barrier", rt.num_read_per_barrier[i]},
+                {"start_id", rt.num_sticks_written[i]},
+                {"page_size_override", rt.writer_page_size},
+            });
     }
 
     // --- TensorParameters ---

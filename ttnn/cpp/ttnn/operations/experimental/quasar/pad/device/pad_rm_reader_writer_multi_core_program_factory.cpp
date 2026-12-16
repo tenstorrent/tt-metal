@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "pad_rm_reader_writer_multi_core_program_factory.hpp"
+#include "ttnn/core.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/tensor/tensor_apis.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
 
 #include <cmath>
 #include <filesystem>
@@ -18,9 +19,9 @@
 #include <vector>
 
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 using namespace tt::constants;
 
 namespace ttnn::prim::qsr {
@@ -28,6 +29,7 @@ using ttnn::operations::data_movement::float_to_uint16;
 using ttnn::operations::data_movement::pack_two_uint16_into_uint32;
 
 namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
 
 // This is currently mostly hardcoded for resnet shapes
 inline std::tuple<uint32_t, uint32_t, uint32_t, CoreRangeSet, CoreRangeSet, uint32_t, uint32_t, uint32_t, uint32_t>
@@ -117,7 +119,11 @@ split_across_cores(CoreCoord grid_size, uint32_t nbatch, uint32_t ntiles_h, uint
             // supported in multicore version for now."); TT_ASSERT(ntiles_w == 64, "Only Resnet50 shapes are supported
             // in multicore version for now.");
 
-            TT_ASSERT(nbatch <= grid_size.y, "Unsupported case with nbatch > grid_size.y!");
+            TT_FATAL(
+                nbatch <= grid_size.y,
+                "nbatch ({}) should be at most grid_size.y ({}) but isn't",
+                nbatch,
+                grid_size.y);
 
             if (nbatch_per_core_h == 0) {
                 // there are multiple cores along h per batch
@@ -179,16 +185,18 @@ MeshTensor build_pad_value_const_mesh_tensor(const PadInputs& tensor_args, float
         ttnn::Shape({1, 1, 1, pad_value_const_buffer_size}),
         DataType::BFLOAT16,
         Layout::ROW_MAJOR);
-    auto& cq = device->mesh_command_queue();
+    auto& cq = ttnn::core::current_mesh_command_queue(*device);
     // NOTE: The const buffer is always in L1 (mirrors the legacy factory).
     const MemoryConfig mem_cfg{TensorMemoryLayout::INTERLEAVED, BufferType::L1};
-    return tt::tt_metal::enqueue_write_tensor(cq, host_pad.host_tensor(), *device, mem_cfg);
+    return cq.enqueue_write_tensor(host_pad.host_tensor(), mem_cfg);
 }
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
 ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreProgramFactory::create_program_artifacts(
     const PadParams& operation_attributes, const PadInputs& tensor_args, Tensor& output) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;  // resolve the file-local ids/helpers below
     // Metal 2.0 named resource handles (locals to avoid unity-build name collisions).
     const DFBSpecName CB_IN0{"cb_in0"};  // legacy c_0: input stream (reader produces, writer consumes)
 
@@ -214,8 +222,11 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreProgramFactor
 
     uint32_t unpadded_row_size_nbytes = a.padded_shape()[3] * a.element_size();
     uint32_t padded_row_size_nbytes = output_shape[3] * a.element_size();  // Assuming output is same datatype as input
-    TT_ASSERT(
-        unpadded_row_size_nbytes <= padded_row_size_nbytes, "Padded output tensor size should be >= input tensor size");
+    TT_FATAL(
+        unpadded_row_size_nbytes <= padded_row_size_nbytes,
+        "padded row size ({} bytes) should be at least the unpadded row size ({} bytes) but isn't",
+        padded_row_size_nbytes,
+        unpadded_row_size_nbytes);
 
     distributed::MeshDevice* device = a.device();
 
@@ -240,8 +251,8 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreProgramFactor
     [[maybe_unused]] int32_t src_nbytes_per_core_w = ntiles_per_core_w * TILE_WIDTH * a.element_size();
     int32_t dst_nbytes_per_core_w = ntiles_per_core_w * TILE_WIDTH * output.element_size();
 
-    Buffer* src0_buffer = a.buffer();
-    Buffer* dst_buffer = output.buffer();
+    const auto* src0_buffer = &a.mesh_buffer();
+    const auto* dst_buffer = &output.mesh_buffer();
     TT_ASSERT(dst_buffer != nullptr, "Output buffer should be allocated on device!");
 
     // ------------------------------------------------------------------------
@@ -325,7 +336,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreProgramFactor
                   "num_local_unpadded_Y",
                   "full_unpadded_X_nbytes",
                   "num_local_W"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::READER},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     // ------------------------------------------------------------------------
@@ -351,7 +362,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreProgramFactor
                   "full_padded_X_nbytes",
                   "dst_stick_offset",
                   "num_local_W"}},
-        .hw_config = DataMovementHardwareConfig{.role = DataMovementRoleHint::WRITER},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
     log_debug(tt::LogOp, "ncores: {}", ncores);
@@ -412,40 +423,48 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreProgramFactor
                 }
 
                 const NodeCoord node = core;
-                reader_run.runtime_arg_values.push_back(
-                    {node,
-                     {{"num_unpadded_W", static_cast<uint32_t>(a.padded_shape()[0])},
-                      {"num_total_W", static_cast<uint32_t>(output_shape[0])},
-                      {"num_unpadded_Z", static_cast<uint32_t>(a.padded_shape()[1])},
-                      {"num_total_Z", static_cast<uint32_t>(output_shape[1])},
-                      {"num_unpadded_Y", static_cast<uint32_t>(a.padded_shape()[2])},
-                      {"num_total_Y", static_cast<uint32_t>(output_shape[2])},
-                      {"unpadded_X_nbytes", curr_stick_size_nbytes},
-                      {"padded_X_nbytes", static_cast<uint32_t>(dst_nbytes_per_core_w)},
-                      {"padded_X_diff_nbytes", static_cast<uint32_t>(curr_stick_diff_nbytes)},
-                      {"pad_value_packed", packed_pad_value},
-                      {"start_src_stick_id", start_src_stick_id},
-                      {"start_src_stick_wi", start_src_stick_wi},
-                      {"start_src_stick_offset", start_src_stick_wi * a.element_size()},
-                      {"num_local_Y", static_cast<uint32_t>(local_nsticks)},
-                      {"num_local_unpadded_Y", num_local_unpadded_nsticks},
-                      {"full_unpadded_X_nbytes", unpadded_row_size_nbytes},
-                      {"num_local_W", nbatch_per_core_h}}});
+                KernelRunArgs::RuntimeArgValues& reader_rtas = reader_run.runtime_arg_values;
+                AddRuntimeArgsForNode(
+                    reader_rtas,
+                    node,
+                    {
+                        {"num_unpadded_W", static_cast<uint32_t>(a.padded_shape()[0])},
+                        {"num_total_W", static_cast<uint32_t>(output_shape[0])},
+                        {"num_unpadded_Z", static_cast<uint32_t>(a.padded_shape()[1])},
+                        {"num_total_Z", static_cast<uint32_t>(output_shape[1])},
+                        {"num_unpadded_Y", static_cast<uint32_t>(a.padded_shape()[2])},
+                        {"num_total_Y", static_cast<uint32_t>(output_shape[2])},
+                        {"unpadded_X_nbytes", curr_stick_size_nbytes},
+                        {"padded_X_nbytes", static_cast<uint32_t>(dst_nbytes_per_core_w)},
+                        {"padded_X_diff_nbytes", static_cast<uint32_t>(curr_stick_diff_nbytes)},
+                        {"pad_value_packed", packed_pad_value},
+                        {"start_src_stick_id", start_src_stick_id},
+                        {"start_src_stick_wi", start_src_stick_wi},
+                        {"start_src_stick_offset", start_src_stick_wi * a.element_size()},
+                        {"num_local_Y", static_cast<uint32_t>(local_nsticks)},
+                        {"num_local_unpadded_Y", num_local_unpadded_nsticks},
+                        {"full_unpadded_X_nbytes", unpadded_row_size_nbytes},
+                        {"num_local_W", nbatch_per_core_h},
+                    });
 
-                writer_run.runtime_arg_values.push_back(
-                    {node,
-                     {{"num_total_W", static_cast<uint32_t>(output_shape[0])},
-                      {"num_total_Z", static_cast<uint32_t>(output_shape[1])},
-                      {"num_total_Y", static_cast<uint32_t>(output_shape[2])},
-                      {"num_total_X", static_cast<uint32_t>(output_shape[3])},
-                      {"padded_X_nbytes", static_cast<uint32_t>(dst_nbytes_per_core_w)},
-                      {"start_dst_stick_id", start_dst_stick_id},
-                      {"start_dst_stick_wi", start_dst_stick_wi},
-                      {"num_local_Y", static_cast<uint32_t>(local_nsticks)},
-                      {"num_local_unpadded_Y", num_local_unpadded_nsticks},
-                      {"full_padded_X_nbytes", padded_row_size_nbytes},
-                      {"dst_stick_offset", start_dst_stick_wi * output.element_size()},
-                      {"num_local_W", nbatch_per_core_h}}});
+                KernelRunArgs::RuntimeArgValues& writer_rtas = writer_run.runtime_arg_values;
+                AddRuntimeArgsForNode(
+                    writer_rtas,
+                    node,
+                    {
+                        {"num_total_W", static_cast<uint32_t>(output_shape[0])},
+                        {"num_total_Z", static_cast<uint32_t>(output_shape[1])},
+                        {"num_total_Y", static_cast<uint32_t>(output_shape[2])},
+                        {"num_total_X", static_cast<uint32_t>(output_shape[3])},
+                        {"padded_X_nbytes", static_cast<uint32_t>(dst_nbytes_per_core_w)},
+                        {"start_dst_stick_id", start_dst_stick_id},
+                        {"start_dst_stick_wi", start_dst_stick_wi},
+                        {"num_local_Y", static_cast<uint32_t>(local_nsticks)},
+                        {"num_local_unpadded_Y", num_local_unpadded_nsticks},
+                        {"full_padded_X_nbytes", padded_row_size_nbytes},
+                        {"dst_stick_offset", start_dst_stick_wi * output.element_size()},
+                        {"num_local_W", nbatch_per_core_h},
+                    });
 
                 start_src_stick_wi += ntiles_per_core_w * TILE_WIDTH;
                 start_dst_stick_wi += ntiles_per_core_w * TILE_WIDTH;

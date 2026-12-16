@@ -3,12 +3,12 @@
 
 #pragma once
 
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/global_circular_buffer.hpp>
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -38,7 +38,7 @@ using tt::tt_metal::Layout;
 static constexpr auto ROW_MAJOR_LAYOUT = Layout::ROW_MAJOR;
 static constexpr auto TILE_LAYOUT = Layout::TILE;
 
-using tt::tt_metal::StorageType;
+using ttnn::StorageType;
 static constexpr auto DEVICE_STORAGE_TYPE = StorageType::DEVICE;
 static constexpr auto HOST_STORAGE_TYPE = StorageType::HOST;
 

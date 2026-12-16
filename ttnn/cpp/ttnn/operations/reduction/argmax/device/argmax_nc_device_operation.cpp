@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "argmax_nc_device_operation.hpp"
+#include "ttnn/operations/reduction/reduce_op_validation.hpp"
 #include "argmax_utils.hpp"
 
 #include "ttnn/device_operation.hpp"
@@ -12,6 +13,10 @@ namespace ttnn::prim {
 
 void ArgMaxNCDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    ttnn::prim::validate_reduce_op_default_tile(tensor_args.input, "ArgMax", "the input");
+    if (tensor_args.preallocated_output.has_value()) {
+        ttnn::prim::validate_reduce_op_default_tile(*tensor_args.preallocated_output, "ArgMax", "the output");
+    }
     const auto& input = tensor_args.input;
 
     TT_FATAL(
@@ -58,7 +63,7 @@ void ArgMaxNCDeviceOperation::validate_on_program_cache_miss(
     }
 }
 
-TensorSpec ArgMaxNCDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec ArgMaxNCDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     if (tensor_args.preallocated_output.has_value()) {
         return tensor_args.preallocated_output->tensor_spec();
@@ -77,7 +82,7 @@ TensorSpec ArgMaxNCDeviceOperation::compute_output_specs(
     auto output_shape = input_shape;
     output_shape[normalized_dim] = 1;
 
-    return TensorSpec(
+    return tt::tt_metal::TensorSpec(
         output_shape,
         tt::tt_metal::TensorLayout(
             tt::tt_metal::DataType::UINT32,
