@@ -36,6 +36,8 @@
 #include "impl/kernels/kernel.hpp"
 #include "llrt/hal.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 using namespace tt;
 using namespace tt::test_utils;
@@ -792,3 +794,57 @@ TEST_F(BlackholeSingleCardFixture, DramKernelDriscWritesTensixStreamReg) {
 }
 
 }  // namespace tt::tt_metal
+
+// AIHWE-6410: NOC API V1 issues legacy NIU cmdbuf traffic, which underflows the overlay's per-TR_ID transaction
+// counters and hangs the RTL.
+// Checks that V1 is refused on Quasar silicon and on the emulator, and allowed only on ttsim.
+// Opens its own device, so the env var TT_METAL_QUASAR_NOC_API_VERSION=1 must be set for the process; without it the
+// test skips.
+TEST(NOC, QuasarNocApiV1OnlyOnTtsimAihwe6410) {
+    if (tt::get_arch_from_string(get_umd_arch_name()) != tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Quasar-only check";
+    }
+    const auto& rtoptions = MetalContext::instance().rtoptions();
+    if (rtoptions.get_quasar_noc_api_version() != 1 || rtoptions.get_noc_att_map().has_value()) {
+        GTEST_SKIP() << "Run with TT_METAL_QUASAR_NOC_API_VERSION=1 and no TT_METAL_NOC_ATT map";
+    }
+    auto open_and_run_blank_kernel = []() {
+        const ChipId id = *MetalContext::instance().get_cluster().all_chip_ids().begin();
+        auto mesh_device = distributed::MeshDevice::create_unit_mesh(
+            id,
+            DEFAULT_L1_SMALL_SIZE,
+            DEFAULT_TRACE_REGION_SIZE,
+            1,
+            MetalContext::instance().resolve_dispatch_core_config());
+        const KernelSpecName kernel{"blank"};
+        const NodeCoord node{CoreCoord{0, 0}};
+        ProgramSpec spec{
+            .name = "noc_api_v1",
+            .kernels = {KernelSpec{
+                .unique_id = kernel,
+                .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+                .num_threads = 1,
+                .hw_config = DataMovementHardwareConfig{},
+            }},
+            .work_units = {WorkUnitSpec{.name = "main", .kernels = {kernel}, .target_nodes = node}},
+        };
+        Program program(*mesh_device, spec);
+        distributed::MeshWorkload workload;
+        const distributed::MeshCoordinate zero_coord(0, 0);
+        workload.add_program(distributed::MeshCoordinateRange(zero_coord, zero_coord), std::move(program));
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, true);
+        mesh_device->close();
+    };
+    const bool on_ttsim = rtoptions.get_target_device() == tt::TargetDevice::Simulator &&
+                          rtoptions.get_simulator_path().extension() == ".so";
+    if (!on_ttsim) {
+        try {
+            open_and_run_blank_kernel();
+            ADD_FAILURE() << "NOC API V1 was not refused off ttsim";
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find("is supported only on ttsim"), std::string::npos) << e.what();
+        }
+    } else {
+        EXPECT_NO_THROW(open_and_run_blank_kernel());
+    }
+}

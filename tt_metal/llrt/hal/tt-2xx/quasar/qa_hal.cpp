@@ -401,6 +401,15 @@ public:
                 defines.push_back("ATT_PROGRAM_FOR_TEST");
             }
         } else {
+            // NOC API V1 issues legacy NIU cmdbuf traffic, which underflows the overlay's per-TR_ID counters and
+            // hangs the RTL (AIHWE-6410), so V1 is allowed only on ttsim. The emulator is also a Simulator target;
+            // its path is a directory, ttsim's a shared library.
+            TT_FATAL(
+                params.rtoptions.get_quasar_noc_api_version() != 1 ||
+                    (params.rtoptions.get_target_device() == tt::TargetDevice::Simulator &&
+                     params.rtoptions.get_simulator_path().extension() == ".so"),
+                "TT_METAL_QUASAR_NOC_API_VERSION=1 is supported only on ttsim, not on Quasar-based silicon or the "
+                "emulator: use the default NOC API V2");
             defines.push_back("NOC_API_V" + std::to_string(params.rtoptions.get_quasar_noc_api_version()));
         }
         return defines;

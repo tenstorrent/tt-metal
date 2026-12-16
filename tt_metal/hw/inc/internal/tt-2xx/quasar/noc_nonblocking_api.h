@@ -18,6 +18,8 @@
 //   Uses memory-mapped NOC register writes (NOC_CMD_BUF_WRITE_REG / NOC_CMD_BUF_READ_REG),
 //   same mechanism as Wormhole and Blackhole.
 //   Kept for compatibility and bringup; not recommended for production as it is slow and prone to race conditions.
+//   Its legacy cmdbuf traffic underflows the overlay's per-TR_ID transaction counters, which hangs the RTL
+//   (AIHWE-6410), so the host allows V1 only on ttsim (qa_hal.cpp).
 //
 // V2 (noc_nonblocking_api_v2.h) - Custom Instruction Path (Default)
 //   Uses RISC-V custom instructions (RoCC) to program the Quasar overlay's command buffers
