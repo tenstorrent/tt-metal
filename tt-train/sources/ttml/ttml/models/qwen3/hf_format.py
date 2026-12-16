@@ -94,6 +94,12 @@ def patch_hf_config(config: Qwen3Config, hf_config: dict[str, Any]) -> None:
         del hf_config["layer_types"]
     if hf_config.get("rms_norm_eps", 1e-6) != config.rms_norm_eps:
         hf_config["rms_norm_eps"] = config.rms_norm_eps
+    # Qwen3's default rope_theta differs between transformers v4 (1_000_000.0) and v5 (10_000.0), so write it
+    # explicitly whenever the legacy schema (absent rope_parameters or dict rope_scaling) is used.
+    if (
+        not isinstance(hf_config.get("rope_parameters"), dict) or isinstance(hf_config.get("rope_scaling"), dict)
+    ) and hf_config.get("rope_theta") != config.rope_theta:
+        hf_config["rope_theta"] = config.rope_theta
     sync_rope_config(config, hf_config)
 
 

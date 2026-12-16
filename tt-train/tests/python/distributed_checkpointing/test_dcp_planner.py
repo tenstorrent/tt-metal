@@ -633,3 +633,55 @@ def test_save_planning_is_cached_per_label_and_shape(expect_error):
     assert (
         after.misses - before.misses == 1 and after.hits - before.hits == 1
     ), "model/b reuses model/a's cached failure"
+
+
+def test_legacy_padded_identity_checkpoint_loads_into_logical_extent_model_and_optimizer(expect_error):
+    """A DCP checkpoint saved before a model declared ``logical_extent`` (stored with ``Identity()`` and tile-padded
+    vocab rows, including AdamW optimizer moments) still loads cleanly into a model whose ``Pad`` transform declares
+    that logical extent, zero-filling destination padding rows and supporting cross-TP resharding, while genuinely
+    mismatched vocab sizes remain refused."""
+    # Same-TP resume across all three newly-padded model families (untied Qwen3, untied NanoGPT, DeepSeek tok_emb &
+    # head) plus associated optimizer moments, with non-zero stale padding rows in the legacy checkpoint.
+    logical, padded, hidden = 120, 128, 32
+    keys = (
+        "model/Qwen3/tok_emb/weight",
+        "optimizer/exp_avg/model/Qwen3/tok_emb/weight",
+        "optimizer/exp_avg_sq/model/Qwen3/tok_emb/weight",
+        "model/NanoGPT/tok_emb/weight",
+        "optimizer/exp_avg/model/NanoGPT/tok_emb/weight",
+        "model/DeepSeek/tok_emb/weight",
+        "model/DeepSeek/head/weight",
+        "optimizer/exp_avg/model/DeepSeek/head/weight",
+    )
+    saved_arrays = {}
+    ckpt = FakeCheckpoint()
+    for idx, key in enumerate(keys):
+        arr = arange((1, 1, padded, hidden)) + (idx + 1) * 1000.0
+        arr[:, :, logical:, :] = -77.0  # stale non-zero legacy padding rows must not leak into destination
+        saved_arrays[key] = arr
+    ckpt.save({key: (arr, SINGLE, Identity()) for key, arr in saved_arrays.items()})
+
+    dest_pad = Pad(2, logical=logical, padded=padded)
+    plan, shards = ckpt.load({key: (SINGLE, dest_pad, (1, 1, padded, hidden)) for key in keys})
+    assert plan.missing == [] and plan.unexpected == []
+    for key in keys:
+        loaded = shards[key][()]
+        np.testing.assert_array_equal(loaded[:, :, :logical, :], saved_arrays[key][:, :, :logical, :])
+        assert not loaded[:, :, logical:, :].any(), f"{key}: destination padding rows must be zero-filled"
+
+    # Cross-TP resharding from a legacy TP=1 Identity checkpoint (logical=130 -> saved 160) into TP=2 (padded 192).
+    tp2_rows = world([R(), S(2)], (1, 2))
+    legacy_160 = arange((1, 1, 160, 16))
+    legacy_160[:, :, 130:, :] = -99.0
+    ckpt_cross = FakeCheckpoint()
+    ckpt_cross.save({"model/DeepSeek/head/weight": (legacy_160, SINGLE, Identity())})
+    _, cross_shards = ckpt_cross.load({"model/DeepSeek/head/weight": (tp2_rows, Pad(2, 130, 192), (1, 1, 192, 16))})
+    rebuilt = np.concatenate([cross_shards["model/DeepSeek/head/weight"][(r,)] for r in range(2)], axis=2)
+    np.testing.assert_array_equal(rebuilt[:, :, :130, :], legacy_160[:, :, :130, :])
+    assert not rebuilt[:, :, 130:, :].any()
+
+    # Genuinely mismatched vocab size (256 saved rows vs logical=120 -> expected padded=128) must still be refused.
+    ckpt_wrong = FakeCheckpoint()
+    ckpt_wrong.save({"model/Qwen3/tok_emb/weight": (arange((1, 1, 256, hidden)), SINGLE, Identity())})
+    with expect_error(ShapeMismatchError, "canonical shape"):
+        ckpt_wrong.load({"model/Qwen3/tok_emb/weight": (SINGLE, dest_pad, (1, 1, padded, hidden))})

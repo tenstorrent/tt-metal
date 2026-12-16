@@ -212,7 +212,7 @@ def test_hf_spec_guards_shim_and_prepare_load(tmp_path, monkeypatch, expect_erro
         assert set(plan.allow_row_padding) == {"NanoGPT/tok_emb/weight", "NanoGPT/fc/weight"}
 
 
-def test_patch_hf_config_branches():
+def test_patch_hf_config_branches(tmp_path, expect_error):
     # Untied source -> tied model flips tie_word_embeddings to True, updates n_positions + n_ctx and architecture dims.
     hf_config = {
         "tie_word_embeddings": False,
@@ -243,10 +243,15 @@ def test_patch_hf_config_branches():
     patch_hf_config(nanogpt_config(block_size=1024), default_pos)
     assert "n_positions" not in default_pos
 
-    # Fixed positional embeddings leave existing n_positions/n_ctx untouched.
-    fixed_pos = {"n_positions": 512, "n_ctx": 512}
-    patch_hf_config(nanogpt_config(block_size=32, positional_embedding_type="fixed"), fixed_pos)
-    assert fixed_pos["n_positions"] == 512 and fixed_pos["n_ctx"] == 512
+    # Fixed positional embeddings are refused on export (both patch_hf_config and hf.write) because HF GPT-2 has no
+    # fixed sinusoidal mode, while loading remains supported.
+    fixed_cfg = nanogpt_config(block_size=32, positional_embedding_type="fixed")
+    with expect_error(ValueError, "no fixed sinusoidal positional embedding mode"):
+        patch_hf_config(fixed_cfg, {"n_positions": 512, "n_ctx": 512})
+    fixed_out = tmp_path / "fixed_write"
+    with expect_error(ValueError, "no fixed sinusoidal positional embedding mode"):
+        hf.write([], NanoGPT.hf_spec(fixed_cfg), fixed_out, dtype=np.float32)
+    assert not fixed_out.exists()
     assert NanoGPT.hf_spec(nanogpt_config()).ignored_key_suffixes == (".attn.bias", ".attn.masked_bias")
 
 
@@ -423,18 +428,21 @@ def test_tied_checkpoint_with_identical_lm_head_loads(tmp_path):
 
 
 @pytest.mark.requires_device
-def test_fixed_positional_embedding_loads_and_exports(tmp_path):
+def test_fixed_positional_embedding_loads_and_refuses_export(tmp_path, expect_error):
     source = tmp_path / "source"
     hf_gpt2(source)
     model = NanoGPT(nanogpt_config(positional_embedding_type="fixed"))
     result = load_gpt2_from_safetensors(model, source, model.config)
     assert result.left_at_init == ()
     assert "transformer.wpe.weight" in result.unused
-    out = hf.export(model, tmp_path / "export", hf_source_dir=source)
-    exported = read_safetensors_dir(out)
-    assert "transformer.wpe.weight" not in exported
-    expected = {k: v for k, v in saved_weights(read_safetensors_dir(source)).items() if k != "transformer.wpe.weight"}
-    assert_same_tensors(exported, expected)
+    src_wte = read_safetensors_dir(source)["transformer.wte.weight"].astype(np.float32)
+    loaded_wte = model.parameters()["NanoGPT/fc/weight"].to_numpy(ttnn.DataType.FLOAT32).reshape(VOCAB, EMBD)
+    assert np.array_equal(loaded_wte, src_wte)
+
+    for out, src_arg in ((tmp_path / "export_with_src", source), (tmp_path / "export_no_src", None)):
+        with expect_error(ValueError, "no fixed sinusoidal positional embedding mode"):
+            hf.export(model, out, hf_source_dir=src_arg)
+        assert not out.exists()
 
 
 @pytest.mark.requires_device
