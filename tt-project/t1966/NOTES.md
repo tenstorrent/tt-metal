@@ -27,3 +27,10 @@ Rows: luma fit (frames 0, 8, 24, 120, last; raw clips), sharpness of frames 0-24
 - Key: ref-sample words card 1/6 clips (4 fwd), hybrid 0/6; card 2.3-3.4 dB quieter on short prompt (loudest block 3-4 dB lower, peaks equal, speech share equal); extra words card 4/6, hybrid 2/6; line in full 24/24; voice B card 6/6, hybrid long 0/3 short 3/3; pictures: card holds luma 6/6, hybrid dips on long s43/s44.
 - loud1966.py committed (tp-commit 35dcfc559c6e). Data: data/t1966/rows/a4/loud.jsonl.
 - Job P: chain1966b (pid 303063) retries blx04 submit every 30 s (refused: live stream, try 21 at 06:58 PST). Next when it ends (chain-steps.log gets a 'p try' line): stage clips to yyz2-c31u02 (stage-a4.sh pattern), sound read (read1966.py, keep wav + whisper lists for #1973), picture reads, post 'ROWS card file plain' (say whether each plain prompt holds the spoken line), receipt milestone card-file-plain-first-last (deadline 08:00 PST; post an honest update if late), then 'FACTS card file hand-over', length job (len/ chain1966l), box-hours for job 049, ledger, tp-commit --check, result.json (no_push).
+## Job P picture read (12-16 07:20 PST, written before any clip is opened)
+Same pass line as above, on plain first + last (no voice), card against hybrid, long prompt, seeds 43/46/44, 4 forwards: the card file is not worse than the hybrid on any row beyond the spread between seeds and shows no visible artifact.
+
+## 07:40 PST 12-16 (run 7927)
+- 'ROWS card file plain' posted 07:27, 'FACTS card file hand-over' posted 07:35 (FACTS-card-file-handover.txt); receipt card-file-plain-first-last recorded. Job P sound files kept in data/t1966/keep/plain4/ (#1973 told).
+- Length job: old chain1966l was stopped (rc 137) before it submitted; relaunched as `chain1966l2` (same cells, tries 2), waiting for blx04's one FastH3 place. Next: when state/runs/7927/chain1966l2.rc exists, bash len/stage-measure1966l.sh, table1966l.py, post 'ROWS length job' ('one clip per cell'), box-hours, tp-commit --check, result.json.
+- Open: plain job on seeds 42, 45, 47 proposed (not started).
