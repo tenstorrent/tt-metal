@@ -95,7 +95,7 @@ def test_matmul_padded_operand_on_offset_sub_device(device):
     torch.manual_seed(0)
     torch_a = torch.randn([1, 1, 64, 96]).bfloat16()
     torch_b = torch.randn([96, 64]).bfloat16()
-    expected = ttnn.to_torch(ttnn.matmul(_plain(device, torch_a), _plain(device, torch_b)))
+    plain_a = _plain(device, torch_a)
     a = _padded(device, torch_a, [1, 1, 128, 128])
     b = _plain(device, torch_b)
 
@@ -109,10 +109,9 @@ def test_matmul_padded_operand_on_offset_sub_device(device):
     device.load_sub_device_manager(manager)
     device.set_sub_device_stall_group([ttnn.SubDeviceId(0), ttnn.SubDeviceId(1)])
     try:
-        result = ttnn.matmul(
-            a, b, core_grid=ttnn.CoreGrid(x=grid.x, y=grid.y - skip_rows), sub_device_id=ttnn.SubDeviceId(1)
-        )
-        result = ttnn.to_torch(result)
+        on_sub_device = dict(core_grid=ttnn.CoreGrid(x=grid.x, y=grid.y - skip_rows), sub_device_id=ttnn.SubDeviceId(1))
+        expected = ttnn.to_torch(ttnn.matmul(plain_a, b, **on_sub_device))
+        result = ttnn.to_torch(ttnn.matmul(a, b, **on_sub_device))
     finally:
         device.reset_sub_device_stall_group()
         device.clear_loaded_sub_device_manager()
