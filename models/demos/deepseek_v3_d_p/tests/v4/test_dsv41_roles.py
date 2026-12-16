@@ -13,20 +13,6 @@ import pytest
 from models.demos.deepseek_v3_d_p.tt.v4.dsv41_roles import PrefillRole, prefill_roles
 
 
-@pytest.fixture
-def text_config():
-    return {
-        "model_type": "deepseek_v41_text",
-        "num_hidden_layers": 40,
-        "num_nextn_predict_layers": 3,
-        "candidate_source_layer_id": 20,
-        "compress_ratios": [0] * 2 + [2] * 18 + [1] * 20 + [0] * 3,
-        "kv_source_layer_ids": [2, 8, 14, 20],
-        "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
-        "engram_layer_ids": [1, 14],
-    }
-
-
 def _check_flash(roles: tuple[PrefillRole, ...]) -> None:
     # Frozen 554541d6bae, ds41_ref.Config and serving_contract.md KV cache table,
     # restricted to tt/model.py's prefill load (the last layer is a KV head).

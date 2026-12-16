@@ -29,6 +29,11 @@ class PrefillSegment:
             raise ValueError("Expected real uint32 token IDs without PAD_ID")
         object.__setattr__(self, "token_ids", ids)
 
+    @property
+    def cap(self) -> int:
+        """End of the last complete KV block, in absolute token coordinates."""
+        return self.replay.chunk.actual_end // KV_BLOCK * KV_BLOCK
+
     def _split(self, end: int) -> tuple[PrefillSegment, PrefillSegment]:
         r = self.replay
         count = end - r.chunk.actual_start
@@ -98,7 +103,7 @@ class PackedPrefill:
         offset = 0
         for segment in self.segments:
             c = segment.replay.chunk
-            cap = c.actual_end // KV_BLOCK * KV_BLOCK
+            cap = segment.cap
             if cap <= c.actual_start:
                 continue
             if cap < c.actual_end:

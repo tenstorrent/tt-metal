@@ -45,6 +45,11 @@ class WindowCache:
         self._tails.pop(slot_id, None)
         self._pins.pop(slot_id, None)
 
+    def has_snapshot(self, slot_id: int, end: int) -> bool:
+        """Whether the live ring can supply the snapshot at this exact boundary."""
+        tail = self._tails.get(slot_id)
+        return tail is not None and tail.end == end
+
     def snapshot(self, slot_id: int) -> torch.Tensor:
         """Independent ring at the last real end, position p in row p % 128."""
         tail = self._tails[slot_id]
