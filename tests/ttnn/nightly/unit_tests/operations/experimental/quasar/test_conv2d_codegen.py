@@ -310,14 +310,29 @@ def resnet_call(
 
 
 def yolo_call(
-    device, h, w, c_in, c_out, kernel, stride=1, *, n=1, padding=None, activation=None, fp32_dest_acc_en=False, seed=0
+    device,
+    h,
+    w,
+    c_in,
+    c_out,
+    kernel,
+    stride=1,
+    *,
+    n=1,
+    padding=None,
+    activation=None,
+    fp32_dest_acc_en=False,
+    weight_scale=1.0,
+    seed=0,
 ):
     """A convolution of YOLOv8l as its op tests call it: a bfloat16 input `[N, H, W, C_in]` on the host, a
     `kernel` x `kernel` window (3 with a padding of 1, or 1 with none, unless `padding` says otherwise) at `stride`,
     bfloat16 weight and bias on the host, a `Conv2dConfig` that states the weights' dtype and leaves the sharding to
-    the op, and the tests' compute config (LoFi, a 16-bit accumulator). Returns `(arguments, input, weight, bias)`,
-    the last three as torch tensors."""
-    x, weight, bias = random_values(n, h, w, c_in, c_out, (kernel, kernel), nhwc=True, seed=seed)
+    the op, and the tests' compute config (LoFi, a 16-bit accumulator). `weight_scale` scales the weight's values (the
+    bias stays standard normal). Returns `(arguments, input, weight, bias)`, the last three as torch tensors."""
+    x, weight, bias = random_values(
+        n, h, w, c_in, c_out, (kernel, kernel), nhwc=True, weight_scale=weight_scale, seed=seed
+    )
     if padding is None:
         padding = 1 if kernel == 3 else 0
     fields = {"weights_dtype": ttnn.bfloat16}
@@ -424,6 +439,10 @@ CASES = {
 # The calls after them no model makes: they need that device, where a NEO takes many tile-rows, in several passes.
 GRID_ENV = "TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE"
 GRID_CASES_GRID = "3,2"
+# The weight's scale of the cases that deal cells: over their hundreds of input channels the sums are then no larger
+# than the bias, so a bias tile at the wrong accumulators (or at none) fails the comparison.
+CELLS_WEIGHT_SCALE = 1.0 / 16.0
+
 GRID_CASES = {
     "resnet50_layer1_conv2_lofi": (_resnet(56, 56, 64, 64, (3, 3), (1, 1), (1, 1), n=1), "Pad"),
     "resnet50_layer2_conv2_lofi": (
@@ -439,12 +458,15 @@ GRID_CASES = {
     "inplace_1x1_128_64_8x44": (lambda device, seed=0: yolo_call(device, 8, 44, 128, 64, 1, seed=seed), "Base"),
     # A 1x1 window in place that deals cells, nine a NEO, over four channel tiles: seventeen tile-rows, nine in the
     # first cluster; the second cluster's last NEO has five cells of its nine, so its passes lack some of theirs;
-    "cells_1x1_64_128_8x68": (lambda device, seed=0: yolo_call(device, 8, 68, 64, 128, 1, seed=seed), "Base"),
-    # over two channel tiles, 33 tile-rows, eighteen in the first cluster: the last NEO has three cells of its nine;
-    "cells_1x1_64_64_8x132": (lambda device, seed=0: yolo_call(device, 8, 132, 64, 64, 1, seed=seed), "Base"),
+    "cells_1x1_256_128_8x68": (
+        lambda device, seed=0: yolo_call(device, 8, 68, 256, 128, 1, weight_scale=CELLS_WEIGHT_SCALE, seed=seed),
+        "Base",
+    ),
     # and with a 32-bit accumulator, where a pass holds four cells: seven cells a NEO, three for the last one.
-    "cells_1x1_64_128_8x52_fp32": (
-        lambda device, seed=0: yolo_call(device, 8, 52, 64, 128, 1, fp32_dest_acc_en=True, seed=seed),
+    "cells_1x1_512_128_8x52_fp32": (
+        lambda device, seed=0: yolo_call(
+            device, 8, 52, 512, 128, 1, fp32_dest_acc_en=True, weight_scale=CELLS_WEIGHT_SCALE, seed=seed
+        ),
         "Base",
     ),
     # PLANES on two clusters, 65 tile-rows: clusters of 32 and of 33 tile-rows, NEOs of 8 and of 9. Passes of two
@@ -467,9 +489,9 @@ GRID_CASES = {
 SHAPE_CASES = {
     # A 1x1 window in place over three tile-rows: one cluster, a tile-row for each of three NEOs, none for the fourth.
     "inplace_1x1_128_64_8x12": (lambda device, seed=0: yolo_call(device, 8, 12, 128, 64, 1, seed=seed), "Base"),
-    # A 1x1 window in place that deals cells, nine a NEO, on four clusters: the last cluster holds six of the 33
-    # tile-rows, nine cells for each of two NEOs, six for the third, none for the fourth.
-    "cells_1x1_64_128_8x132": (lambda device, seed=0: yolo_call(device, 8, 132, 64, 128, 1, seed=seed), "Base"),
+    # A 1x1 window in place that deals cells, thirteen a NEO, on 31 clusters: the last cluster holds two of the 392
+    # tile-rows, eight cells for its first NEO, none for the other three.
+    "cells_1x1_256_128_112": (_yolo(112, 256, 128, 1), "Base"),
     # NEO_CHANNELS dealing single tile-rows, three a cluster: a last cluster of one tile-row, idle cores in the
     # group's box, two pass groups a NEO.
     "neo_channels_3_rows_512": (_yolo(40, 64, 512, 1, width=68), "NeoChannels"),
@@ -770,7 +792,7 @@ CACHE_CASES = [
     "resnet50_layer3_conv3_full",  # NEO_CHANNELS with two N groups: the clusters of the second send their output
     "yolov8l_1x1_768_128_80",  # the base design with its window in place: the ring is the new input's shard
     "spans_4x4_16_64_12x115",  # the base design's TAPS with spans
-    "cells_1x1_64_128_8x132",  # and dealing cells
+    "cells_1x1_256_128_112",  # and dealing cells
     "resnet50_layer2_conv2_full",
     "slots_3x3_32_256_28",
     "resnet50_layer3_conv1_b16",
@@ -1996,7 +2018,7 @@ EXPECTED_PLANS = {
         "pass_rows": 2,
         "n_sub": 3,
     },
-    "cells_1x1_64_128_8x68": {
+    "cells_1x1_256_128_8x68": {
         "design": "Plan",
         "g_m": 2,
         "g_n": 1,
@@ -2012,23 +2034,7 @@ EXPECTED_PLANS = {
         "pass_rows": 3,
         "n_sub": 2,
     },
-    "cells_1x1_64_64_8x132": {
-        "design": "Plan",
-        "g_m": 2,
-        "g_n": 1,
-        "rounds_per_group": 3,
-        "m_b": 2,
-        "out_dram": False,
-        "weight_mcast": True,
-        "taps_regime": False,
-        "host_upload": "l1_shards",
-        "in_shard_rows": 576,
-        "window_in_place": True,
-        "group_rows": 18,
-        "pass_rows": 3,
-        "n_sub": 2,
-    },
-    "cells_1x1_64_128_8x52_fp32": {
+    "cells_1x1_512_128_8x52_fp32": {
         "design": "Plan",
         "g_m": 2,
         "g_n": 1,
@@ -2044,9 +2050,9 @@ EXPECTED_PLANS = {
         "pass_rows": 2,
         "n_sub": 2,
     },
-    "cells_1x1_64_128_8x132": {
+    "cells_1x1_256_128_112": {
         "design": "Plan",
-        "g_m": 4,
+        "g_m": 31,
         "g_n": 1,
         "rounds_per_group": 2,
         "m_b": 2,
@@ -2054,10 +2060,10 @@ EXPECTED_PLANS = {
         "weight_mcast": True,
         "taps_regime": False,
         "host_upload": "l1_shards",
-        "in_shard_rows": 288,
+        "in_shard_rows": 416,
         "window_in_place": True,
-        "group_rows": 9,
-        "pass_rows": 3,
+        "group_rows": 13,
+        "pass_rows": 4,
         "n_sub": 2,
     },
     "inplace_1x1_128_64_8x44": {

@@ -55,6 +55,9 @@ constexpr double kWAdd = 1.0;
 constexpr double kKsplitFixedTiles = 218.0;
 constexpr double kPadgridFixedTiles = 47.0;
 constexpr double kWNocWrite = 6.0 / 32.0;
+// A window dealt in place by cells (Plan::cells_dealt): what a pass of a NEO's run costs beyond a pass of whole
+// tile-rows (its walk is chosen and its bias loaded pass by pass, and its hand-over is longer for it).
+constexpr double kWCellPass = 96.0 / 32.0;
 
 // NEO_CHANNELS deals a cluster's tile-rows in row-pairs, or one by one (kNeoChannelsSingleTileRows) where that leaves
 // its busiest cluster fewer of them: its passes are then two channel tiles wide and hold more than a row-pair, and the
@@ -1131,6 +1134,9 @@ LimitTerms Plan::limit_terms() const {
                 terms.engine =
                     static_cast<double>((window_in_place() ? neo_cells() : neo_tile_rows() * n_b()) * g.k_t()) *
                     kWMmSnake;
+                if (cells_dealt()) {
+                    terms.engine += static_cast<double>(cell_passes()) * kWCellPass;
+                }
             } else {
                 terms.engine = static_cast<double>(rounds_per_group * m_b * g.k_t()) *
                                    (static_cast<double>(n_b()) * kWMm + kWTilize) +
@@ -2027,10 +2033,11 @@ bool window_fits_in_place(const Plan& plan) {
     // A group that is not a whole number of tile-rows for each NEO deals cells (Plan::cells_dealt): the NEOs' runs are
     // the same whole number of cells, each with a cut into passes whose walks keep both unpackers in step
     // (conv2d_cell_runs.hpp). A run of one pass is not dealt so: its NEO takes every K tile as the wave's share of it
-    // lands, and is no sooner done for fewer cells.
+    // lands, and is no sooner done for fewer cells. Nor is a cluster of a single strip of channel tiles: the engines'
+    // term is not the limit of its plans (choose_unit_plans).
     if (plan.cells_dealt()) {
         if (plan.group_rows_dealt * plan.n_b() % plan.C() || plan.neo_cells() <= dest_tiles(g.fp32_dest_acc_en) ||
-            !cell_cuts(plan).found) {
+            plan.n_b() <= static_cast<i64>(conv2d_cells::kStripColumns) || !cell_cuts(plan).found) {
             return false;
         }
     }
@@ -2088,16 +2095,17 @@ std::optional<std::string> choose_unit_plans(
             if (k_ring * n_b * geo.tile_bytes > kRingCap) {
                 continue;
             }
-            // A plan that passes the unit's checks takes the unit's slot where its key is smaller than the slot's.
+            // A plan that passes the unit's checks (offer returns whether it does) takes the unit's slot where its key
+            // is smaller than the slot's.
             auto offer = [&](const Plan& plan) {
                 if (mb == 2 && !plan.mb2()) {
-                    return;
+                    return false;
                 }
                 if (plan.band_rows_entries() * geo.tile_bytes > kRingCap) {
-                    return;
+                    return false;
                 }
                 if (plan.footprint_bytes() > budget) {
-                    return;
+                    return false;
                 }
                 const BaseKey key{plan.limit(), plan.clusters(), -n_b};
                 Slot* slot = find_slot(geo.taps_regime, mb);
@@ -2107,15 +2115,21 @@ std::optional<std::string> choose_unit_plans(
                     slot->key = key;
                     slot->plan = plan;
                 }
+                return true;
             };
             // The plans that deal tile-rows (their window in place), before the plans of whole rounds: of two plans
             // with the same key the first stays, and a group of tile-rows is never larger than the rounds that hold
             // them. A group is as many tile-rows for each of the cluster's NEOs, a NEO's run one block of the group's
             // output shard; then the groups of the fewest tile-rows that are as many cells for each NEO
             // (Plan::cells_dealt), which leave the busiest NEO fewer tiles where the first are more than a cluster's
-            // share of the call.
+            // share of the call. A plan that deals cells is offered only against the best of those that deal
+            // tile-rows, where its groups are smaller, its limit is lower and that limit is its engines' term (which
+            // counts the run's passes, kWCellPass: a few cells fewer over a short window do not pay for them): more
+            // clusters at work for a term the engines do not set, or fewer clusters with more cells a NEO, is not what
+            // cells are dealt for.
             if (mb == 2 && g_n == 1) {
                 std::set<i64> seen_rows;
+                std::optional<Plan> best_rows;                             // the best plan that deals tile-rows
                 const i64 cell_rows = kCompute / std::gcd(kCompute, n_b);  // the tile-rows of whole cells a NEO
                 for (const i64 unit : {kCompute, cell_rows}) {
                     for (i64 g = 1; g <= num_clusters; ++g) {
@@ -2133,8 +2147,22 @@ std::optional<std::string> choose_unit_plans(
                             weight_mcast,
                             grid_x);
                         plan.group_rows_dealt = rows;
-                        if (window_fits_in_place(plan)) {
-                            offer(plan);
+                        if (!window_fits_in_place(plan)) {
+                            continue;
+                        }
+                        if (plan.cells_dealt()) {
+                            const LimitTerms terms = plan.limit_terms();
+                            if (best_rows && rows < best_rows->group_rows_dealt && terms.engine >= terms.max() &&
+                                plan.limit() < best_rows->limit()) {
+                                offer(plan);
+                            }
+                        } else if (offer(plan)) {
+                            const auto key_of = [&](const Plan& of) {
+                                return BaseKey{of.limit(), of.clusters(), -n_b};
+                            };
+                            if (!best_rows || key_of(plan) < key_of(*best_rows)) {
+                                best_rows = plan;
+                            }
                         }
                     }
                 }
