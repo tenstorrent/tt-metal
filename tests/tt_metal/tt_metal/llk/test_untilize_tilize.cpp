@@ -911,7 +911,9 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixComputeUnpackTilizeTinyTile16x32) {
 TEST_F(LLKMeshDeviceFixture, TensixComputeFastTilize) {
     vector<vector<std::uint32_t>> num_tiles = {{1, 1}, {1, 2}, {2, 1}, {1, 4}, {2, 2}, {4, 1}};
     for (auto num_tile : num_tiles) {
-        for (bool fp32_dest_acc_en : {false}) {
+        // fp32_dest_acc_en = true: Float16_b -> Float32 through the compute API, compared bit for bit
+        // (the bf16 -> fp32 widen is exact).
+        for (bool fp32_dest_acc_en : {false, true}) {
             for (bool dst_full_sync_en : {false}) {
                 unit_tests::compute::tilize::TestConfig test_config = {
                     .dst_full_sync_en = dst_full_sync_en,
