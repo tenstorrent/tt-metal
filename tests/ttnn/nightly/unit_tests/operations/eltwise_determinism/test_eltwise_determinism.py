@@ -422,7 +422,7 @@ BINARY_BW = [
     ("rsub_bw", "range"),
     ("squared_difference_bw", "range"),
     ("sub_bw", "range"),
-    ("xlogy_bw", "range"),
+    ("xlogy_bw", ("range", "range", "positive")),  # log of the last operand; a NaN golden would pass PCC as 0
 ]
 
 BACKWARD_OPS = [
@@ -606,7 +606,21 @@ def test_eltwise_deterministic_and_correct(device, spec, dtype):
         got_torch = ttnn.to_torch(got)
         stats.golden_compares += 1
         try:
-            if want.dtype == torch.bool or got_torch.dtype == torch.bool:
+            # PCC would pass an integer op that is consistently off (-x for ~x) or a nextafter that returns its
+            # input, so those compare exactly: nextafter where the source and the result are finite and normal.
+            if want.dtype == torch.int32:
+                assert torch.equal(got_torch, want), "differs from the golden"
+            elif spec.name == "nextafter":
+                source = torch_operands[0]
+                smallest_normal = torch.finfo(torch.float32).tiny
+                in_scope = (
+                    torch.isfinite(source)
+                    & torch.isfinite(want)
+                    & (source.abs().float() >= smallest_normal)
+                    & (want.abs().float() >= smallest_normal)
+                )
+                assert torch.equal(got_torch[in_scope], want[in_scope]), "differs from the golden"
+            elif want.dtype == torch.bool or got_torch.dtype == torch.bool:
                 assert torch.equal(got_torch.to(torch.float32), want.to(torch.float32)), "differs from the golden"
             else:
                 assert_with_pcc(want, got_torch, spec.pcc)
