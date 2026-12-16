@@ -57,4 +57,6 @@ The 0.1 and 0.2 are the recogniser's spelling ('going to' for 'gonna', 'know' fo
 
 One short job would settle that and make this row mean something (I did not run it; yyz2-c21u08 no longer holds ErosMax, so it goes to blx04's broker, one job of about 4 minutes): hybrid, plain woman scene, voice B as recorded, one pass, all clips in one driver (the kit of task #1956): seeds 42-47 at 4 forwards, seeds 43 and 46 at 8 forwards, and seed 43 at 8 forwards in task #1946's request form; similarity to voice B and to the wrong voice on each.
 
+**My pick.** None of A to C fixes the case that was reported (a prompt with acting or voice words), so I would not change serving on these rows. I would run the short job first: it says whether plain-prompt voice jobs are safe at one pass of 4 forwards at all. A is worth its 82 GB only if you want the stronger voice on plain and described-speaker prompts and accept the sample's words leaking in more often.
+
 I sent sulphur the rows and the load route only, and a correction dropping 'softer' (notes 38011330d069574f and 7ddd74e3241c26a2); no recommendation to serve the file. The card's file and its cache stay on blx04 in /home/smarton/fasth3/data/t1952 (82 GB) until you decide.
