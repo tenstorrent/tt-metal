@@ -780,8 +780,13 @@ TEST(InterDomainCleanup, CleanupAfterReceiverStall) {
         // The exit the first run opened is still open: the cleanup named no handler.
         const uint32_t late = d.start_senders(cable, 1, false, {.open_exit = false});
         EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "senders into a router in DRAIN never finished";
+        const uint32_t expected = was[cable].sender_drained_packets + late;
+        const auto counted = d.control_when(d.ports[cable], [expected](const InterDomainRouterControl& c) {
+            return c.sender_drained_packets == expected;
+        });
         const auto moved = get_inter_domain_control(d.ports[cable]);
-        EXPECT_EQ(moved.sender_drained_packets, was[cable].sender_drained_packets + late);
+        EXPECT_TRUE(counted.has_value())
+            << "dropped " << moved.sender_drained_packets - was[cable].sender_drained_packets << " of " << late;
         EXPECT_THAT(
             error_of([&] { d.connect_all({cable}, std::chrono::seconds(5)); }),
             HasSubstr("dropped packets after its drain was confirmed"));
