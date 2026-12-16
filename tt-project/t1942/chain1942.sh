@@ -10,7 +10,7 @@ Q=/home/smarton/fasth3/data/t1942; D=$Q/job
 M=$Q/$NAME.done; rm -f "$M"
 CHAIN_STATE=$Q/$NAME.state; CHAIN_LOG=$Q/chain.log; CHAIN_SSH=
 CHAIN_BOX=blx04; CHAIN_TASK=1942
-CHAIN_SUBMIT_WAIT=60; CHAIN_SUBMIT_TRIES=150
+CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 R=0; trap 'echo $R > "$M"' EXIT
 for step in "$@"; do
   IFS=: read -r L PARMS VARMS TRIES <<< "$step"
