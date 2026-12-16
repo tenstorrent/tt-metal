@@ -819,7 +819,9 @@ void py_module(nb::module_& mod) {
             R"doc(
             Create a MetalEnv for the physical cluster, or for a mock cluster.
 
-            Only one MetalEnv for the physical cluster may exist at a time. Any number of mock MetalEnvs may exist.
+            Only one physical MetalEnv (including the process-default context) may exist at a time; creating a second
+            physical MetalEnv while one is already active blocks waiting for UMD's device lock rather than raising.
+            Any number of mock MetalEnvs may exist.
 
             Args:
                 mock_cluster_desc_path (str, optional): A cluster descriptor path, or a bare filename such as
@@ -827,7 +829,7 @@ void py_module(nb::module_& mod) {
                     ``None`` selects the physical cluster. An empty string is not a mock cluster.
 
             Raises:
-                RuntimeError: If the cluster cannot be initialized, or a physical MetalEnv already exists.
+                RuntimeError: If the cluster cannot be initialized.
             )doc")
         .def_prop_ro(
             "is_mock_device",
