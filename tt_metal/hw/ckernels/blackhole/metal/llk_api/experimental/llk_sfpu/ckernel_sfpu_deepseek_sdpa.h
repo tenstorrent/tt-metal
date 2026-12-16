@@ -59,16 +59,15 @@ inline void calculate_fused_max_sub_exp_add_tile() {
             sfpi::dst_reg[cur_max_base_idx] = cur_max;
         }
 
-        constexpr float scale = __builtin_bit_cast(float, scale_fp32);
-        sfpi::vFloat diff_prev = (prev_max_vec - cur_max) * scale;
-        sfpi::vFloat diff_worker = (worker_max_vec - cur_max) * scale;
+        sfpi::vFloat diff_prev = prev_max_vec - cur_max;
+        sfpi::vFloat diff_worker = worker_max_vec - cur_max;
 
-        sfpi::vFloat exp_prev =
-            ckernel::sfpu::_ckernel_sfpu_exp_accurate_<false /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
-                diff_prev, 0);
-        sfpi::vFloat exp_worker =
-            ckernel::sfpu::_ckernel_sfpu_exp_accurate_<false /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
-                diff_worker, 0);
+        sfpi::vFloat exp_prev = ckernel::sfpu::
+            _ckernel_sfpu_exp_accurate_fp32_scale_<true /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
+                diff_prev, scale_fp32);
+        sfpi::vFloat exp_worker = ckernel::sfpu::
+            _ckernel_sfpu_exp_accurate_fp32_scale_<true /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
+                diff_worker, scale_fp32);
 
         if constexpr (!final_norm) {
             sfpi::dst_reg[cur_sum_base_idx] = exp_worker * worker_sum_vec + exp_prev * prev_sum_vec;

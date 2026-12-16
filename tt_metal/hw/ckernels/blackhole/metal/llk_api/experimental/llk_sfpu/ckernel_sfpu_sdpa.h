@@ -193,8 +193,8 @@ inline void calculate_exponential_polynomial() {
 template <bool is_fp32_dest_acc_en, std::uint32_t scale_fp32>
 sfpi_inline sfpi::vFloat sdpa_exp_accurate_scaled(sfpi::vFloat val, std::uint32_t scale_bf16) {
     if constexpr (scale_fp32 != 0) {
-        constexpr float scale = __builtin_bit_cast(float, scale_fp32);
-        return ckernel::sfpu::_ckernel_sfpu_exp_accurate_<false /*SCALE_EN*/, is_fp32_dest_acc_en>(val * scale, 0);
+        return ckernel::sfpu::_ckernel_sfpu_exp_accurate_fp32_scale_<true /*SCALE_EN*/, is_fp32_dest_acc_en>(
+            val, scale_fp32);
     } else {
         return ckernel::sfpu::_ckernel_sfpu_exp_accurate_<true /*SCALE_EN*/, is_fp32_dest_acc_en>(val, scale_bf16);
     }
