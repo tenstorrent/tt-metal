@@ -1974,6 +1974,7 @@
       models/tt_dit/tests/models/minimax_h3/test_length_classes_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_adaln_tilerow_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_h3_adapter_loader_minimax_h3.py \
+      models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py \
       "$VSA[blackhole-vsa_vs_dense-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]" \
       "$VSA[blackhole-vsa_vs_dense-perf_only-ref2va-l-15s-4x8sp1tp0nl2_ring_is_fsdp0]"
     run models/tt_dit/tests/models/minimax_h3/test_transformer_minimax_h3.py \
