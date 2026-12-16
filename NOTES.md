@@ -88,3 +88,17 @@
   gave "no verdict (exit 1)" on both sides (run folder `checks-compare.json`); cause not found yet.
 - Left: review lane (ponytail), `ttp slop --diff`, `ttp checks`, land 53e40f096f53 from a land branch, `landed:` note,
   gap row, note to sulphur (never `MINIMAX_H3_AUDIO_T_SHARD=1` on 54bc1bd94258), result.json with `message`.
+
+### 05:05 PST 12-16 (run 7861, after the 7th compaction): review passed, voice process done
+
+- Land branch `ttp/t1957-short-condition-buffer-for-voice-and-pic-land`, head 7e0d7e11c5af = origin/ltx-rt 30858a50f7c5 +
+  bf22c029ac1b (the change) + 7e0d7e11c5af (the two tests clear the off switch first). +12 -6 in 4 files.
+- Review (opus subagent, tt-ponytail-review): Ship on 7e0d7e11c5af; its one note (tests did not clear the key) is fixed.
+  Run folder 7861 `ponytail.json`. Its unchecked point: the cap's buffer is now allocated later in a server's life.
+- Test proof by hand (`ttp checks --tests` cannot narrow the H3 host check): the flash test fails on 408bea6357c3 with
+  `assert (<object>, 149632) == (<object>, 8192)` and passes on the head.
+- Job 022 (blx04 broker, started 04:59:18 PST): voice process done (15 clips). Partial rows: off set-up 0.213 s
+  (0.208-0.217), first request on the short buffer 0.108 s; s41 pair pictures and sound byte-equal.
+- Next: `python3 /home/smarton/fasth3/data/t1957/job/table1957.py /home/smarton/fasth3/data/t1957/out/run1`; when lx is
+  done and all pairs are equal: `ttp push --detach` from the land branch, `landed:` note, `fasth3-gap-row ref2va-setup`,
+  one note to sulphur (never `MINIMAX_H3_AUDIO_T_SHARD=1` on 54bc1bd94258), result.json with `message`.
