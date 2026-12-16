@@ -15,11 +15,13 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <map>
 #include <optional>
 
 #include "internal/tt-2xx/quasar/noc/att/temporary_programming/grendel_qsr1_att_data.h"
 #include "internal/tt-2xx/quasar/noc/att/temporary_programming/quasar_aether_2x3_att_data.h"
 #include "internal/tt-2xx/quasar/noc/att/temporary_programming/quasar_aether_2x3_uncapped_att_data.h"
+#include "internal/tt-2xx/quasar/noc/att/temporary_programming/quasar_ttsim_8x4_att_data.h"
 
 namespace {
 
@@ -75,6 +77,19 @@ void expect_mask_slot_matches_window(
     ASSERT_TRUE(bar_lo.has_value());
     ASSERT_TRUE(bar_hi.has_value());
     EXPECT_EQ((std::uint64_t{*bar_hi} << 32) | *bar_lo, expected_bar);
+}
+
+// The endpoint rows a compact program writes, row -> word. No row may be written twice.
+std::map<std::uint32_t, std::uint32_t> programmed_rows(const noc_att::Program& program) {
+    std::map<std::uint32_t, std::uint32_t> rows;
+    for (std::uint32_t i = 0; i < program.endpoint_run_count; ++i) {
+        const noc_att::EndpointRun& run = program.endpoint_runs[i];
+        for (std::uint32_t row = 0; row < run.count; ++row) {
+            EXPECT_TRUE(rows.emplace(run.first_index + row, run.words[row]).second)
+                << "row " << run.first_index + row << " programmed twice";
+        }
+    }
+    return rows;
 }
 
 // ---------------------------------------------------------------------------
@@ -161,25 +176,32 @@ TEST(QuasarAttImageAether, MaskEntriesMatchTheConfigWindows) {
     EXPECT_EQ(program.masks[1].bar, 0u);
 }
 
-TEST(QuasarAttImageAether, EndpointEntriesMatchTheConfigTable) {
+TEST(QuasarAttImageAether, EndpointRowsMatchTheConfigTable) {
     const noc_att::Program& program = quasar_aether_2x3_att_program::PROGRAM_IMAGE;
     const std::uint16_t remote_offset = quasar_aether_2x3_att_config::REMOTE_WINDOW.endpoint_table_offset;
+    constexpr std::uint32_t full_tile_count =
+        sizeof(quasar_aether_2x3_att_config::ATT_FULL_TILE_ENDPOINT_WORDS) / sizeof(std::uint16_t);
 
-    ASSERT_EQ(
-        program.endpoint_count,
-        sizeof(quasar_aether_2x3_att_config::ATT_FULL_TILE_ENDPOINT_WORDS) / sizeof(std::uint16_t));
-    for (std::uint32_t i = 0; i < program.endpoint_count; ++i) {
-        const noc_att::EndpointEntry& entry = program.endpoints[i];
-        ASSERT_GE(entry.index, remote_offset);
-        const std::uint32_t selector = entry.index - remote_offset;
-        // Endpoint words encode (y << 6) | x.
-        EXPECT_EQ(
-            (std::uint32_t{entry.y} << 6) | entry.x,
-            quasar_aether_2x3_att_config::ATT_FULL_TILE_ENDPOINT_WORDS[selector])
+    const std::map<std::uint32_t, std::uint32_t> rows = programmed_rows(program);
+    ASSERT_EQ(rows.size(), full_tile_count);
+    for (const auto& [row, word] : rows) {
+        ASSERT_GE(row, remote_offset);
+        const std::uint32_t selector = row - remote_offset;
+        ASSERT_LT(selector, full_tile_count);
+        EXPECT_EQ(word, quasar_aether_2x3_att_config::ATT_FULL_TILE_ENDPOINT_WORDS[selector])
             << "remote selector " << selector;
     }
 
+    // The tiles themselves, independent of the configuration's table. Endpoint words encode (y << 6) | x.
+    EXPECT_EQ(rows.at(1), (1u << 6) | 0u);  // selector 0: left Tensix
+    EXPECT_EQ(rows.at(2), (1u << 6) | 1u);  // selector 1: right Tensix
+    EXPECT_EQ(rows.at(3), (0u << 6) | 0u);  // selector 2: left DRAM
+    EXPECT_EQ(rows.at(4), (0u << 6) | 1u);  // selector 3: right DRAM
+    EXPECT_EQ(rows.at(5), (2u << 6) | 0u);  // selector 4: dispatch in 2x3_DISPATCH RTL
+    EXPECT_EQ(rows.at(6), (2u << 6) | 1u);  // selector 5: NOC2AXI in 2x3_DISPATCH RTL
+
     // Selector zero of the translating local window resolves through the per-initiator entry 0.
+    EXPECT_EQ(program.local_endpoint_index, 0u);
     EXPECT_EQ(program.local_endpoint_index, quasar_aether_2x3_att_config::LOCAL_WINDOW.endpoint_table_offset);
 }
 
@@ -217,7 +239,7 @@ TEST(QuasarAttImageAetherUncapped, MaskEntriesAreTheBaseProgramsPlusTheDramWindo
     EXPECT_EQ(program.local_endpoint_index, quasar_aether_2x3_uncapped_att_config::LOCAL_WINDOW.endpoint_table_offset);
 }
 
-TEST(QuasarAttImageAetherUncapped, EndpointEntriesMatchTheConfigTables) {
+TEST(QuasarAttImageAetherUncapped, EndpointRowsMatchTheConfigTables) {
     const noc_att::Program& program = quasar_aether_2x3_uncapped_att_program::PROGRAM_IMAGE;
     const std::uint16_t remote_offset = quasar_aether_2x3_uncapped_att_config::REMOTE_WINDOW.endpoint_table_offset;
     const std::uint16_t dram_offset = quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW.endpoint_table_offset;
@@ -226,20 +248,19 @@ TEST(QuasarAttImageAetherUncapped, EndpointEntriesMatchTheConfigTables) {
     constexpr std::uint32_t dram_count =
         sizeof(quasar_aether_2x3_uncapped_att_config::ATT_DRAM_ENDPOINT_WORDS) / sizeof(std::uint16_t);
 
-    ASSERT_EQ(program.endpoint_count, full_tile_count + dram_count);
+    const std::map<std::uint32_t, std::uint32_t> rows = programmed_rows(program);
+    ASSERT_EQ(rows.size(), full_tile_count + dram_count);
     std::uint32_t seen_full_tile = 0, seen_dram = 0;
-    for (std::uint32_t i = 0; i < program.endpoint_count; ++i) {
-        const noc_att::EndpointEntry& entry = program.endpoints[i];
-        const std::uint32_t word = (std::uint32_t{entry.y} << 6) | entry.x;
-        ASSERT_GE(entry.index, remote_offset);
-        if (entry.index < dram_offset) {
-            const std::uint32_t selector = entry.index - remote_offset;
+    for (const auto& [row, word] : rows) {
+        ASSERT_GE(row, remote_offset);
+        if (row < dram_offset) {
+            const std::uint32_t selector = row - remote_offset;
             ASSERT_LT(selector, full_tile_count);
             EXPECT_EQ(word, quasar_aether_2x3_att_config::ATT_FULL_TILE_ENDPOINT_WORDS[selector])
                 << "remote selector " << selector;
             ++seen_full_tile;
         } else {
-            const std::uint32_t selector = entry.index - dram_offset;
+            const std::uint32_t selector = row - dram_offset;
             ASSERT_LT(selector, dram_count);
             EXPECT_EQ(word, quasar_aether_2x3_uncapped_att_config::ATT_DRAM_ENDPOINT_WORDS[selector])
                 << "dram selector " << selector;
@@ -248,6 +269,103 @@ TEST(QuasarAttImageAetherUncapped, EndpointEntriesMatchTheConfigTables) {
     }
     EXPECT_EQ(seen_full_tile, full_tile_count);
     EXPECT_EQ(seen_dram, dram_count);
+
+    // The remote rows are the base program's.
+    for (const auto& [row, word] : programmed_rows(quasar_aether_2x3_att_program::PROGRAM_IMAGE)) {
+        EXPECT_EQ(rows.at(row), word) << "row " << row;
+    }
+    // The DRAM tiles themselves, independent of the configuration's table.
+    EXPECT_EQ(rows.at(7), (0u << 6) | 0u);  // DRAM selector 0: bank 0
+    EXPECT_EQ(rows.at(8), (0u << 6) | 1u);  // DRAM selector 1: bank 1
+}
+
+// ---------------------------------------------------------------------------
+// ttsim 8x4 compact program vs the QSR1 generated image and its configuration
+// ---------------------------------------------------------------------------
+
+TEST(QuasarAttImageTtsim8x4, MaskEntriesAreTheQsr1ImagesExceptThatDramTranslates) {
+    const noc_att::Program& program = quasar_ttsim_8x4_att_program::PROGRAM_IMAGE;
+    const Window* const windows[] = {
+        &quasar_ttsim_8x4_att_config::WORKER_WINDOW,
+        &quasar_ttsim_8x4_att_config::DRAM_WINDOW,
+        &quasar_ttsim_8x4_att_config::LOOPBACK_SCRATCH_WINDOW,
+        &quasar_ttsim_8x4_att_config::TILE_WINDOW,
+    };
+    constexpr std::uint32_t slots[] = {4, 5, 13, 14};
+    ASSERT_EQ(program.mask_count, 4u);
+    for (std::uint32_t i = 0; i < program.mask_count; ++i) {
+        const noc_att::MaskEntry& entry = program.masks[i];
+        SCOPED_TRACE(static_cast<int>(entry.slot));
+        EXPECT_EQ(entry.slot, slots[i]);
+        EXPECT_EQ(noc_att::mask_entry_control_word(entry.window), noc_att::mask_entry_control_word(*windows[i]));
+        EXPECT_EQ(entry.window.compare, windows[i]->compare);
+        EXPECT_EQ(entry.bar, 0u);
+
+        // Against the registers the QSR1 image leaves in the same slot.
+        const auto image_control = replayed_value(
+            noc_att::mask_register_address(entry.slot, NOC_ADDRESS_TRANSLATION_TABLE_A_MASK_TABLE_ENTRY_REG_OFFSET));
+        const auto image_compare_lo = replayed_value(
+            noc_att::mask_register_address(entry.slot, NOC_ADDRESS_TRANSLATION_TABLE_A_MASK_TABLE_EP_LO_REG_OFFSET));
+        const auto image_compare_hi = replayed_value(
+            noc_att::mask_register_address(entry.slot, NOC_ADDRESS_TRANSLATION_TABLE_A_MASK_TABLE_EP_HI_REG_OFFSET));
+        ASSERT_TRUE(image_control.has_value());
+        ASSERT_TRUE(image_compare_lo.has_value());
+        ASSERT_TRUE(image_compare_hi.has_value());
+        EXPECT_EQ(entry.window.compare, (std::uint64_t{*image_compare_hi} << 32) | *image_compare_lo);
+        NOC_ADDRESS_TRANSLATION_TABLE_MASK_TABLE_ENTRY_reg_u expected;
+        expected.val = *image_control;
+        if (entry.slot == 5) {
+            // The image passes the DRAM address through; a ttsim DRAM tile takes the bare offset.
+            EXPECT_EQ(expected.f.translate_addr, 0u);
+            expected.f.translate_addr = 1;
+        }
+        EXPECT_EQ(noc_att::mask_entry_control_word(entry.window), expected.val);
+    }
+    // The self row is the image's, ep256.
+    EXPECT_EQ(
+        noc_att::endpoint_register_address(program.local_endpoint_index),
+        grendel_qsr1_att_program::PROGRAM_IMAGE.local_endpoint_address);
+}
+
+// Worker rows 128..159 and full-tile rows 256..315 are the image's rows with its (2,2) frame offset taken off;
+// DRAM rows 96..97 are ttsim's two tiles.
+TEST(QuasarAttImageTtsim8x4, EndpointRowsAreTheQsr1ImagesInTheDescriptorsFrame) {
+    const noc_att::Program& program = quasar_ttsim_8x4_att_program::PROGRAM_IMAGE;
+    ASSERT_EQ(program.endpoint_run_count, 3u);
+    const std::map<std::uint32_t, std::uint32_t> rows = programmed_rows(program);
+    ASSERT_EQ(rows.size(), 2u + 32u + 60u);
+    std::uint32_t worker_rows = 0;
+    std::uint32_t tile_rows = 0;
+    for (const auto& [row, word] : rows) {
+        SCOPED_TRACE(row);
+        if (row == 96 || row == 97) {
+            EXPECT_EQ(word, quasar_ttsim_8x4_att_config::ATT_DRAM_ENDPOINT_WORDS[row - 96]);
+            continue;
+        }
+        const bool worker_row = row >= 128 && row < 160;
+        const bool tile_row = row >= 256 && row < 316;
+        ASSERT_TRUE(worker_row || tile_row);
+        worker_rows += worker_row;
+        tile_rows += tile_row;
+        EXPECT_EQ(
+            word,
+            worker_row ? quasar_ttsim_8x4_att_config::ATT_WORKER_ENDPOINT_WORDS[row - 128]
+                       : quasar_ttsim_8x4_att_config::ATT_FULL_TILE_ENDPOINT_WORDS[row - 256]);
+        const auto image_word = replayed_value(noc_att::endpoint_register_address(row));
+        ASSERT_TRUE(image_word.has_value());
+        EXPECT_EQ(*image_word & 0x3f, (word & 0x3f) + grendel_qsr1_att_config::ATT_NODE_ID_OFFSET_X);
+        EXPECT_EQ(*image_word >> 6, (word >> 6) + grendel_qsr1_att_config::ATT_NODE_ID_OFFSET_Y);
+    }
+    EXPECT_EQ(worker_rows, 32u);
+    EXPECT_EQ(tile_rows, 60u);
+
+    // Spot checks against quasar_32_arch.yaml, independent of the configuration's tables.
+    EXPECT_EQ(rows.at(128), (2u << 6) | 2u);        // worker 2-2
+    EXPECT_EQ(rows.at(159), (5u << 6) | 9u);        // worker 9-5
+    EXPECT_EQ(rows.at(256 + 57), (1u << 6) | 10u);  // dispatch 10-1
+    EXPECT_EQ(rows.at(256 + 58), (6u << 6) | 1u);   // dispatch 1-6
+    EXPECT_EQ(rows.at(96), (7u << 6) | 2u);         // dram 2-7
+    EXPECT_EQ(rows.at(97), (0u << 6) | 4u);         // dram 4-0
 }
 
 }  // namespace

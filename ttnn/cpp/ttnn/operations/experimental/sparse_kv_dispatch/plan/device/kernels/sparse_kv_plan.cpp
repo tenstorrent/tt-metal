@@ -42,12 +42,6 @@ constexpr uint32_t cores = get_named_compile_time_arg_val("cores");
 constexpr uint32_t total_chunks = get_named_compile_time_arg_val("total_chunks");  // 512-row chunks of the bitmap
 constexpr auto split_source = static_cast<PlanSplitSource>(get_named_compile_time_arg_val("split_source"));
 constexpr bool has_split = split_source != kPlanNoSplit;
-// The plan runs only for chunks starting at or after this row (0: always), read from the chunk start.
-constexpr uint32_t active_from = get_named_compile_time_arg_val("active_from");
-static_assert(active_from == 0 || has_split, "active_from needs the chunk start");
-// Only the table (for a natural_landing dispatch): steps 0-2 and the owner slots, no ranks, compact indices or rank
-// table.
-constexpr bool table_only = get_named_compile_time_arg_val("table_only") != 0;
 constexpr uint32_t bitmap_words = get_named_compile_time_arg_val("bitmap_words");
 constexpr uint32_t bucket_cap = get_named_compile_time_arg_val("bucket_cap");  // indices per (from, to) scatter bucket
 constexpr uint32_t range_blocks =
@@ -76,16 +70,6 @@ constexpr uint32_t kCoordsPerCore = 2;              // common args: (x, y) per c
 constexpr uint32_t kZeroSeedBytes = 8192;           // zero(): zeroed from MEM_ZEROS, then copied over the rest
 constexpr uint32_t array_words = plan_dirty_array_words(cores);
 constexpr uint32_t bitmap_off = kPlanTableBitmapOff;
-// Circular buffers (the program factory's PlanCb).
-constexpr uint32_t cb_table_image = get_named_compile_time_arg_val("cb_table_image");
-constexpr uint32_t cb_idx = get_named_compile_time_arg_val("cb_idx");
-constexpr uint32_t cb_dirty_chunks = get_named_compile_time_arg_val("cb_dirty_chunks");
-constexpr uint32_t cb_dirty_maps = get_named_compile_time_arg_val("cb_dirty_maps");
-constexpr uint32_t cb_scratch = get_named_compile_time_arg_val("cb_scratch");
-constexpr uint32_t cb_partials = get_named_compile_time_arg_val("cb_partials");
-constexpr uint32_t cb_misc = get_named_compile_time_arg_val("cb_misc");
-constexpr uint32_t cb_buckets = get_named_compile_time_arg_val("cb_buckets");
-constexpr uint32_t cb_word_ranks = get_named_compile_time_arg_val("cb_word_ranks");
 
 // Per-core buffers and arguments used by both data movement processors.
 struct PlanWorker {
@@ -121,12 +105,12 @@ struct PlanWorker {
     decltype(TensorAccessor(compact_args, 0u, 0u)) compact =
         TensorAccessor(compact_args, compact_addr, topk * sizeof(uint32_t));
 
-    const uint32_t table_image_l1 = get_write_ptr(cb_table_image);
-    const uint32_t idx_l1 = get_write_ptr(cb_idx);
-    const uint32_t dirty_chunks_l1 = get_write_ptr(cb_dirty_chunks);
-    const uint32_t dirty_maps_l1 = get_write_ptr(cb_dirty_maps);
-    const uint32_t scratch_l1 = get_write_ptr(cb_scratch);
-    const uint32_t misc_l1 = get_write_ptr(cb_misc);
+    const uint32_t table_image_l1 = get_write_ptr(kPlanTableImage);
+    const uint32_t idx_l1 = get_write_ptr(kPlanIdx);
+    const uint32_t dirty_chunks_l1 = get_write_ptr(kPlanDirtyChunks);
+    const uint32_t dirty_maps_l1 = get_write_ptr(kPlanDirtyMaps);
+    const uint32_t scratch_l1 = get_write_ptr(kPlanScratch);
+    const uint32_t misc_l1 = get_write_ptr(kPlanMisc);
     // Plain pointers: every NOC transfer into these buffers is followed by a barrier, and every worker hand-off by a
     // fence (post / wait_at_least).
     uint32_t* table_image = reinterpret_cast<uint32_t*>(
@@ -136,17 +120,17 @@ struct PlanWorker {
     uint8_t* dirty_chunks = reinterpret_cast<uint8_t*>(dirty_chunks_l1);  // [chunk]: 1 if this core set a bit in it
     uint32_t* dirty_maps = reinterpret_cast<uint32_t*>(dirty_maps_l1);    // the PlanDirtyMap arrays
     uint32_t* scratch = reinterpret_cast<uint32_t*>(scratch_l1);  // as a reducer: the chunk copies other cores pushed
-    const uint32_t partials_l1 = get_write_ptr(cb_partials);
+    const uint32_t partials_l1 = get_write_ptr(kPlanPartials);
     uint32_t* partials = reinterpret_cast<uint32_t*>(partials_l1);  // [range][owner]: owner's needed rows in the range
-    const uint32_t word_ranks_l1 = get_write_ptr(cb_word_ranks);
+    const uint32_t word_ranks_l1 = get_write_ptr(kPlanWordRanks);
     // [word]: this owner's needed rows before the word, within its range (16 bits: plan_word_ranks_fit).
     uint16_t* word_ranks = reinterpret_cast<uint16_t*>(word_ranks_l1);
     uint32_t* misc = reinterpret_cast<uint32_t*>(misc_l1);  // words shared between the workers (kPlanMisc*)
-    uint32_t* buckets = reinterpret_cast<uint32_t*>(get_write_ptr(cb_buckets));
+    uint32_t* buckets = reinterpret_cast<uint32_t*>(get_write_ptr(kPlanBuckets));
     uint32_t* copies = misc + kPlanMiscCopies;
 
-    // Intra-core sync: words of cb_misc (the TRISCs have no semaphore API), which BRISC zeroes and then releases with
-    // a push of cb_misc (CB counters restart every launch, the words do not).
+    // Intra-core sync: words of kPlanMisc (the TRISCs have no semaphore API), which BRISC zeroes and then releases with
+    // a push of the kPlanMisc CB (CB counters restart every launch, the words do not).
     const uint32_t sem_step = misc_l1 + kPlanMiscSync * word_bytes;
     // Waits until BRISC has started step `step`.
     void wait_for_step(uint32_t step) { wait_at_least(sem_step, step); }
@@ -159,14 +143,14 @@ struct PlanWorker {
     // Release the helpers only after BRISC has cleared the previous invocation's synchronization words.
     void initialize_workers() {
         if constexpr (is_helper) {
-            cb_wait_front(cb_misc, 1);
+            cb_wait_front(kPlanMisc, 1);
         } else {
             for (uint32_t w = 0; w < kPlanMiscSyncWords; ++w) {
                 misc[kPlanMiscSync + w] = 0;
             }
             local_semaphore::fence();
-            cb_reserve_back(cb_misc, 1);
-            cb_push_back(cb_misc, 1);
+            cb_reserve_back(kPlanMisc, 1);
+            cb_push_back(kPlanMisc, 1);
         }
     }
 
@@ -280,11 +264,11 @@ struct PlanWorker {
         noc_async_write_barrier();
     }
 
-    // The rank pages: this core's share of the active blocks, one page each, staged by every worker at cb_buckets
+    // The rank pages: this core's share of the active blocks, one page each, staged by every worker at kPlanBuckets
     // (free since step 2) in bases_and_rewrite; core 0 also stages page 0, the owners' run bases, after them.
     static constexpr uint32_t page_words = get_named_compile_time_arg_val("rank_page_words");
     static constexpr uint32_t page_bytes = page_words * word_bytes;
-    const uint32_t stage_l1 = get_write_ptr(cb_buckets);
+    const uint32_t stage_l1 = get_write_ptr(kPlanBuckets);
     uint32_t* stage = reinterpret_cast<uint32_t*>(stage_l1);
     // Writes this core's staged pages [first, end) (once every worker staged its share).
     void write_rank_pages(uint32_t first, uint32_t end) {
@@ -313,9 +297,6 @@ struct PlanWorker {
 
         // 1. Scatter, map the dirty chunks and push the second half of the dirty copies.
         wait_for_step(kStepScatter);
-        if (plan_skipped(sem_step)) {
-            return;
-        }
         scatter_and_map(worker);
         push(brisc_reducers, cores);
         post(sem_done(worker), kPushed);  // report only: BRISC waits for it
@@ -326,10 +307,8 @@ struct PlanWorker {
 
         // 3. Ranks; then, while BRISC is in exchange 3, owner core_idx's slot (with the TRISCs), written from here.
         wait_for_step(kStepRanks);
-        if constexpr (!table_only) {
-            ranks(worker);
-            post(sem_done(worker), kRanked);  // report only: BRISC waits for it
-        }
+        ranks(worker);
+        post(sem_done(worker), kRanked);  // report only: BRISC waits for it
         if (core_idx < num_devices) {
             const uint32_t active_blocks = misc[kPlanMiscActiveBlocks];
             const uint32_t owner_words =
@@ -356,10 +335,6 @@ struct PlanWorker {
                 scratch[w] = 0;  // (the write is whole 64 B: a deterministic tail)
             }
             noc_async_write(scratch_l1, table.get_noc_addr(core_idx), padded * word_bytes);
-        }
-        if constexpr (table_only) {
-            noc_async_write_barrier();
-            return;
         }
 
         // 4. Bases and 5. rewrite; then write back the second half of the indices and of the rank pages.
@@ -426,25 +401,17 @@ struct PlanWorker {
     // BRISC (worker 0): drives the steps, the NoC loads, the cross-core exchanges and the table writes.
     void run_driver() {
         constexpr uint32_t worker = 0;
+        // Load indices while the NoC clears the bitmap. Workers can bucket indices before the clears finish.
+        for_each_run([&](uint32_t index_row, uint32_t col, uint32_t pos, uint32_t len) {
+            noc_async_read(
+                indices.get_noc_addr(index_row) + col * index_bytes, idx_l1 + pos * index_bytes, len * index_bytes);
+        });
         if constexpr (split_source == kPlanSplitTensor) {
             const auto split = TensorAccessor(split_args, split_arg);
             noc_async_read(split.get_noc_addr(0), misc_l1 + kPlanMiscSplit * word_bytes, sizeof(uint32_t));
         } else if constexpr (split_source == kPlanSplitValue) {
             misc[kPlanMiscSplit] = split_arg;
         }
-        if constexpr (active_from != 0) {
-            // A chunk before active_from needs no plan: release the workers to return.
-            noc_async_read_barrier();
-            if (*reinterpret_cast<volatile uint32_t*>(misc_l1 + kPlanMiscSplit * word_bytes) < active_from) {
-                post(sem_step, kStepSkip);
-                return;
-            }
-        }
-        // Load indices while the NoC clears the bitmap. Workers can bucket indices before the clears finish.
-        for_each_run([&](uint32_t index_row, uint32_t col, uint32_t pos, uint32_t len) {
-            noc_async_read(
-                indices.get_noc_addr(index_row) + col * index_bytes, idx_l1 + pos * index_bytes, len * index_bytes);
-        });
         zero(table_image_l1 + bitmap_off * word_bytes, bitmap_words * word_bytes);
         zero(dirty_chunks_l1, l1_transfer_bytes(total_chunks));  // one byte per chunk
         zero(column_l1, array_words * word_bytes);
@@ -491,10 +458,6 @@ struct PlanWorker {
         const uint32_t ranges = div_up(active_blocks, range_blocks);
         misc[kPlanMiscRanges] = ranges;
         post(sem_step, kStepRanks);
-        if constexpr (table_only) {
-            noc_async_write_barrier();  // (exchange 2's multicasts) NCRISC and the TRISCs build the owner slot
-            return;
-        }
         ranks(worker);
         wait_workers(kRanked);
         for_my_ranges([&](uint32_t range, uint32_t first_block, uint32_t end_block) {

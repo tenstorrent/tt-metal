@@ -1015,6 +1015,7 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-two_slots]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-scaled_fp8]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_dispatch[blackhole-8x4-torus-xy]" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_dispatch.py::test_glm54_two_bank_dispatch_matches_dense_gather" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_loop_device.py::test_glm54_stack_free_running_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_stage_device.py::test_glm54_stages_on_device[blackhole-torus-xy-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_glm54_loop_handoff.py::test_glm54_loop_handoff[blackhole-fabric2d-8x4]" \
@@ -1059,6 +1060,38 @@
   test_group: module
   skus:
     bh_sc1:
+      timeout: 20
+      tier: 2
+      release_ready: false
+  owner_id: U0AC4LTJH1P # Jaksa Jovicic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+# GLM-5.4 loop pass 2 on a 14 kW Galaxy. Time MLA for both full roles and shared layers
+# with and without a pre-send. GLM-5.3 supplies weights and captures (L58 median, L42 max)
+# at 64K-512K and staged 1M top-k (L14, L62) for dispatch. Decoder block timing stays local.
+- name: "(GLM-5.4-744B) two-bank MLA perf 5k@50k, 5k@500k, real 64k-512k + joint list perf + two-bank dispatch perf 1M + damp gate perf 5k"
+  fabric_profile: torus_xy
+  cmd: |
+    export MESH_DEVICE=TG
+    export LOGURU_LEVEL=ERROR
+    export GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4
+    export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/vllm-glm53-indexer-kcache-55k
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      export OMP_NUM_THREADS=$(nproc)
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_mla_perf.py -vvv --tb=short || exit $?
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_index_perf.py models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate_perf.py -vvv --tb=short || exit $?
+      # (the staged 1M top-k must be there: both layers must run, none skip)
+      set -o pipefail  # (pytest | tee keeps the pytest status)
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_dispatch.py::test_glm54_two_bank_dispatch_perf -q -s -rs 2>&1 | tee /tmp/glm54_dispatch_perf.out || exit 1
+      grep -qE "(^|[^0-9])2 passed" /tmp/glm54_dispatch_perf.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm54_dispatch_perf.out || exit 1
+    '
+  test_type: glm54_perf_suite
+  test_tags: [glm_5_4, mla, sparse_kv_dispatch]
+  test_group: module
+  skus:
+    bh_sc1_high_power:
       timeout: 20
       tier: 2
       release_ready: false
@@ -1817,7 +1850,7 @@
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc
-  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed]
+  test_tags: [glm_5_3, runner, kv_cache, mtp, glm_mtp_kv_share, glm53_trace, glm_packed, glm53_sc1_runner]
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:
@@ -1976,8 +2009,7 @@
   sp_config: sc1
 
 
-# Kimi-K3.1, as Kimi-K3 above: PCCs its golden's 8192-token prompt, batch 1 at kimi_k3_1.json's 100 slots, batch 4 at
-# kimi_k3_1_packed.json's 90 (stage 6 of the full pipeline runs out of DRAM at 95).
+# Kimi-K3.1 checks its 8192-token golden prompt at the SC4 slot counts from the plain and packed manifests.
 - name: "(Kimi-K3.1) disaggregated prefill L24 2x[4,4] KV accuracy 8k@2.5k + perf 1M@2.5k, batch 1 + batch 4, SC1"
   cmd: |
     set -euo pipefail
