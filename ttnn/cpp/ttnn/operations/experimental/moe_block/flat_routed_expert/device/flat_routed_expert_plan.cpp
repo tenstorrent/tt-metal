@@ -70,10 +70,10 @@ constexpr uint32_t kMinGateUpReadPieceBytes = 6 * 1024;
 // x super-blocks: the most K tiles of 32 / 16 / 8 that divide H (set with the op: 32 tiles, 1024 columns, is one
 // feeder read segment of 2 KB a row).
 constexpr std::array<uint32_t, 3> kSuperBlockTiles = {32, 16, 8};
-// The down split: at most 32 down cores (the rest of the grid is the combine's; the measurement: the comment where
+// The down split: normally at most 32 down cores (the rest of the grid is the combine's; the measurement: the comment where
 // the plan splits), at most 16 output columns a core, and a down weight block of the most K tiles of 8 / 4 / 2 / 1 with
 // at most 16 tiles (K tiles x columns).
-constexpr uint32_t kMaxDownCores = 32;
+constexpr uint32_t kDefaultMaxDownCores = 32;
 constexpr uint32_t kMaxDownColumns = 16;
 constexpr std::array<uint32_t, 4> kDownKBlockTiles = {8, 4, 2, 1};
 constexpr uint32_t kMaxDownBlockTiles = 16;
@@ -721,11 +721,15 @@ FlatRoutedExpertPlan make_plan(
     // each gate/up core writes its h slice to every chain head, the chains forward it
     p.down_chains = D_CHAINS;
     p.down_output_columns = p.hidden_tiles;
-    // even split: the output tile columns over at most 32 down cores, the fewest cores with the fewest columns a core
-    // (GLM-5.3 / M3 32 x 6, K2.7 32 x 7, GLM-5.3-Flash 32 x 4, V4.1-Flash 32 x 5, K3 28 x 4; K3 at M 2048, us per
-    // expert: 26 down 5 columns max 409, 28 / 30 at 4 384, 32 at 4 400); the rest of the cores are left to the combine
+    // Use the fewest cores that achieve the minimum maximum width, leaving the rest for combine.
+    // On Kimi's 4x4 packed stage, going from 28 to 32 cores would still require four columns on some cores.
+    // At 38, the 112 columns split into 36 x 3 and 2 x 2. Keep the same split for packing and execution.
     if (!p.down_cores.empty()) {
-        const uint32_t n = std::min<uint32_t>(kMaxDownCores, p.down_cores.size());
+        const bool kimi_packed = p.hidden == 3584 && p.intermediate == 3072 && p.global_experts == 896 &&
+                                 p.experts_per_chip == 56 && p.max_tokens_per_expert == 10240 &&
+                                 !cfg.weights_bf8 && grid.x >= 12;
+        const uint32_t cap = kimi_packed ? 38u : kDefaultMaxDownCores;
+        const uint32_t n = std::min<uint32_t>(cap, p.down_cores.size());
         const uint32_t per = (p.down_output_columns + n - 1) / n;
         p.down_cores.resize(std::min<size_t>(p.down_cores.size(), (p.down_output_columns + per - 1) / per));
         ND = p.down_cores.size();
