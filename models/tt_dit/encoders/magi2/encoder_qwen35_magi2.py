@@ -92,6 +92,8 @@ class Qwen35TextEncoderMagi2:
         args = Qwen36ModelArgs(mesh_device=mesh_device, max_batch_size=1, max_seq_len=max_seq_len, enable_mtp=False)
         args.n_layers -= skip_layer
         assert args.n_layers > 0, f"skip_layer {skip_layer} leaves no layers"
+        # the norms' statistics gathered over the TP axis only (qwen36 needs it on a mesh with several rows)
+        args.prefill_fused_dist_norm = True
         # Also keeps the checkpoint weight cache apart from qwen36's block-float one (tensor_cache_bf16 suffix).
         args.weight_dtype = ttnn.bfloat16
         if hf_state_dict is None:
