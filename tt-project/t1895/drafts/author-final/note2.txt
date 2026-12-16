@@ -1,0 +1,8 @@
+ROWS a-fl acceptance author, 2 of 4: LOSSLESS (D and A yuv420p frames against R's 8-bit RGB PNG frames; one chroma subsampling on our side, not normalized). A minus D against R, 243 frames, mean / min: rgb PSNR dB; luma PSNR dB; luma PCC. [dense: rgb PSNR mean / min, PCC mean]. Below 0 = MISS at epsilon 0.
+ex4-s45: -1.324 / -0.184; -1.289 / -0.172; -0.0072 / -0.0038 [28.14 / 21.23, 0.9779] MISS 6/6
+ex4-s46: -0.656 / -0.185; -0.654 / -0.151; -0.0051 / -0.0037 [25.63 / 20.64, 0.9571] MISS 6/6
+ex2-s45: -0.359 / +0.025; -0.347 / +0.046; -0.0024 / +0.0036 [21.36 / 14.68, 0.9382] MISS 3/6
+ex2-s46: -0.011 / -0.006; -0.015 / -0.003; +0.0019 / +0.0008 [19.77 / 14.04, 0.9085] MISS 4/6
+ex5-s45: -0.191 / -0.176; -0.193 / -0.180; -0.0038 / -0.0111 [19.94 / 16.57, 0.8428] MISS 6/6
+ex5-s46: -0.400 / -0.191; -0.401 / -0.170; -0.0036 / -0.0080 [22.31 / 18.56, 0.9265] MISS 6/6
+[Authored by AI]

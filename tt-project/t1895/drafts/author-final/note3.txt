@@ -1,0 +1,8 @@
+ROWS a-fl acceptance author, 3 of 4: DELIVERED, apart from lossless (our export mp4 against R's own mp4; lossy on each side, unequal encoders, not normalized). A minus D against R, 243 frames, mean / min: rgb PSNR dB; luma PSNR dB; luma PCC. [dense: rgb PSNR mean / min, PCC mean]. Below 0 = MISS at epsilon 0.
+ex4-s45: -1.297 / -0.188; -1.330 / -0.187; -0.0071 / -0.0038 [28.00 / 21.21, 0.9775] MISS 6/6
+ex4-s46: -0.635 / -0.184; -0.673 / -0.154; -0.0050 / -0.0036 [25.55 / 20.64, 0.9568] MISS 6/6
+ex2-s45: -0.359 / +0.021; -0.369 / +0.037; -0.0024 / +0.0036 [21.30 / 14.69, 0.9381] MISS 3/6
+ex2-s46: +0.004 / -0.008; -0.014 / -0.007; +0.0019 / +0.0008 [19.73 / 14.07, 0.9086] MISS 3/6
+ex5-s45: -0.180 / -0.182; -0.188 / -0.189; -0.0038 / -0.0116 [19.89 / 16.58, 0.8425] MISS 6/6
+ex5-s46: -0.384 / -0.208; -0.395 / -0.195; -0.0036 / -0.0080 [22.26 / 18.59, 0.9264] MISS 6/6
+[Authored by AI]

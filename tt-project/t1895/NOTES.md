@@ -1262,3 +1262,29 @@ hold only if task 1940 no longer needs it (else update its note).
   Expected: eps.json about 13:25 PST, FINAL.txt about 13:45-14:15 PST.
 - Wait: `tt-project/t1895/probe1895b.sh 1797462000` (15:00 PST 12-16; the probe now names rcopy3 of run 8070).
 - Next wake: steps 1-6 of the 12:30 PST section, with `state/runs/8070/rcopy3.log` in place of rcopy2.log.
+
+## State at 13:35 PST 12-16 (run 8078, hand-off done; this section wins over the ones above)
+
+- Step 2 of the 12:30 PST section: `after_the_restart.clip_R` of ex2-s45: export sha256
+  70802b3e3d99454227264d74f7aae8cdae270725cc2548d6500201d50a7843e4, 243 frames (line 244 of rows/ex2-s45/R.sha256; the
+  manifest key `ex2_s45_restart_1` stays as bound, the file is not rewritten). `state/ex2-s45/CLIP-SEEN` touched 13:16 PST.
+- Helpers ended well: rcopy3 (run 8070; leg 2 done 13:00 PST, calibration of ex2-s45 three identical runs, eps.json here
+  13:03 PST) and finalwait3 (run 8036; freeze over the six controls 13:05:12 PST, six case records, FINAL.txt 13:11 PST).
+- Author rows are final: `/home/smarton/fasth3/data/t1895-author/rows/final/` (FINAL.txt 142 lines, sha256
+  25e990bdbc02951b10f6b62a1379313f16ca2cc005e9e85807be34ab56153017; `sha256sum -c SHA256` 7 OK). Rule
+  RULE-v2-author.json sha256 a8215c79ca75c89e75ef723d3091dc1fe91c6828219c6ef976e240f346310743, epsilon 0 on every gate.
+  The tool's result, gates missed of 12 (3 metrics x mean, min x lossless, delivered): ex4-s45 MISS 12, ex4-s46 MISS 12,
+  ex2-s45 MISS 6 (the six means), ex2-s46 MISS 7, ex5-s45 MISS 12, ex5-s46 MISS 12. No verdict of ours.
+- Sent to ltx-rt-mac 13:27 PST as replies to 5bcf94692d604a20 (texts in `drafts/author-final/note1..4.txt`):
+  de4f31051462d49a (rule, epsilons, result per case), 92200fef60d10954 (lossless rows), e8e402d23e3e410c (delivered
+  rows), 47dd8d35ccf83ef3 (what the rows rest on, what is missing). `ROWS a-fl acceptance author:` note written;
+  `LIST a-fl cohort:` note repeated; receipt on o937 recorded 13:28 PST.
+- Updates of 13:18 PST: o1077 (tasks 1971, 1998): here only that the flicker row stands beside the Sol rows (done in the
+  hand-off's message). o1081: no new device job here; the cohort is frozen.
+- Nothing of this task runs: process reads at 13:33 PST on yyz2-c21u08, yyz2-d26u08, yyz2-c31u02 (no ref1517, acc1895,
+  calib1895 or final1895 process) and on the project host. Ledger entries 10612 and 10785 (renders that ended) closed.
+  Kept on purpose, they hold the evidence of the rows: 10480 and 10826 (yyz2-c21u08), 10538 (yyz2-c31u02), 10481 and
+  10825 (yyz2-d26u08).
+- Still missing, not this task's to make: VBench rows (the list is `/home/smarton/fasth3/data/flash-sol/
+  a-fl-acceptance/scorer/LIST-a-fl-cohort.txt`, 15 lines, nothing scored), the faster claim (protocol row 5, after
+  ltx-rt-mac's quality reading), playback and sound reviews, ltx-rt-mac's verdict.
