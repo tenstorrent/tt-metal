@@ -83,7 +83,8 @@ inline void calculate_sfpu_binary_two_row(
  *   - 0 / 0 -> NaN
  *   - x / 0 -> ±inf, sign of x
  *   - x / x -> 1.0 (forced exact, regardless of reciprocal rounding)
- * @note XLOGY is in0 * ln(in1): NaN for a negative or NaN in1, in0 * -inf for +-0 and denormal in1.
+ * @note XLOGY is in0 * ln(in1): NaN for a negative (also negative denormal) or NaN in1, in0 * -inf for +-0 and
+ *       positive denormal in1.
  * @note NEXTAFTER / NEXTAFTER_BF16 step in0 one fp32 / bfloat16 ULP toward in1 (in1 when they are equal); a
  *       subnormal result is flushed to zero by the store, and a NaN operand gives NaN.
  *
@@ -213,8 +214,8 @@ inline void calculate_sfpu_binary(
             result = sfpi::as<sfpi::vFloat>(bits + step);
             // Zeros: neither zero reaches its neighbour by stepping its own pattern, and the answer's sign
             // comes from in1. Tested on the magnitudes so that -0.0 takes the same path as +0.0.
-            sfpi::vFloat mag_a = sfpi::setsgn(in0, 0);
-            sfpi::vFloat mag_b = sfpi::setsgn(in1, 0);
+            sfpi::vFloat mag_a = sfpi::setsgn(in0, 0 /*sign*/);
+            sfpi::vFloat mag_b = sfpi::setsgn(in1, 0 /*sign*/);
             sfpi::vFloat tiny = sfpi::as<sfpi::vFloat>(sfpi::vInt(kUlpStep));
             v_if(mag_a == 0.0f && in1 > 0.0f) { result = tiny; }
             v_endif;
