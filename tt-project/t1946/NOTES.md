@@ -52,3 +52,8 @@
 - Sulphur scorer reply sent (note b5fb42fa4935b0b6; 'ROWS sulphur' line written). Disk of c21u08 done earlier (214 G free, ledger 10923 closed).
 - Live: broker job 974 (o-1213 6f-af,1p-af) queued behind sulphur's job 973; chain-b2 waits on it; chain-c (served 1p-af resend, fixed PYTHONPATH) starts after chain-b2 ends (state/runs/7799/t1946-chain-b2.rc).
 - Next: after each job read out/<label>/voice, copy audio-*.npy to c31u02 clips/e1946<x>/wav, scripts/run1946m.sh, ROWS + sulphur notes, rows page, box-hours, result.json.
+
+## 00:52 PST 12-16 (run 7807)
+- Job 974 (o-1213) failed in 68 s: driver read pme.WARMUP_SPLIT_VOICE_ENV, absent in the 12-13 tree. Fixed with getattr (commit 5a39a02258c8). Job 972 (served) failed earlier on import path (fixed).
+- Live: chain-c (served 1p-af, resending; blx04 submit refused while another owner's jobs wait), then chain-e (o-1213 6f-af,1p-af; state/runs/7807/t1946-chain-e.rc, waits for data/t1946/chain-c.done). Disk of c21u08: 214 G (checked 00:51 PST); o960 received.
+- Next: when each job ends read its rc/log at once (a failed start is never waited on), copy audio-*.npy to c31u02 clips/e1946<x>/wav, scripts/run1946m.sh, ROWS + sulphur notes, rows page, box-hours, result.json.
