@@ -315,3 +315,46 @@ Box-hours: send.sh and the chain each booked jobs a1, b1 and c1: task 1940's dev
   6,850 s: ends about 19:30 PST; told for 21:00 PST). Both watchers alive (pids 1019360, 3886772).
 - Disk: yyz2-c21u08 /mnt/raid 220 G free (mine 4 G + 6 G; task 1936's 12 G + 38 G, all go when the run ends);
   yyz2-c31u02 187 G free after the text encoder's removal.
+
+## 19:05 PST 12-15: run 7736, state saved after the 3rd compaction
+
+Done since the 18:55 PST block:
+- Recipe run rec-s42-r4 on yyz2-c21u08 (python pid 2125568, cores 4-31, 28 threads, nice 19, default sliced
+  attention, peak 142.9 G) since 18:44:33 PST: 89 s a block (block 8 at 711 s), about 4,450 s (74 min) a small
+  forward. Forward 1 ends about 19:59 PST, the small pass about 22:30 PST. Full-size forward estimated at 3.85 to
+  5.06 small forwards (4.75-6.25 h): ends about 03:25-04:55 PST; then the tail decode on yyz2-c31u02 (about 35 min)
+  and the full decode (about 1 h 54 min). Told times kept: small-pass row 23:00 PST, end-pose row 05:30 PST,
+  full clip 07:30 PST; 05:30 PST is tight at the slow end: the first 8 blocks of the full-size forward (about
+  23:15 PST) say, and a slip goes into a ROWS note before it passes.
+- ROWS note with the start time and the row times sent 18:57 PST (913 characters: keep later ones under 900, check
+  with `echo -n "$N" | wc -c`). `ttp obligation progress o948` sent 18:58 PST: next by 20:58 PST.
+- Quad's hold on yyz2-c21u08 19:00-19:45 PST: my run stays on 28 cores, no widening after it either (said in the note).
+- Reference save points (checked on the tiny try-out): the callback runs after forward n+1 computes; `p1-x-in-<n>`
+  is the state into forward n+1, `p1-x0-<n>` its denoised prediction; `p1-x-in-0` is the start noise; `p1-x0-2`
+  equals `p1-latent-video`; `p2-x-in-0 = 0.71875 * noise + 0.28125 * p2-up`. After forward 1 the file to compare is
+  `p1-x0-0-video.npy` (pcc1940.py derives the device's from its states).
+- pcc1940.py on the device files alone: denoised 1 / denoised 2 / small-pass end std 1.1437 / 1.1071 / 1.0933;
+  PCC d1-d2 0.9864, d2-end 0.9958, d1-end 0.9821; noise against state 1 0.99887 (the noise file pairs with the
+  device's states).
+- Full decode of the device latents on yyz2-c31u02 (pid 735547) since 17:34:33 PST; at the tail's rate 6,850 s:
+  ends about 19:30 PST (told 21:00 PST). 15 % line: `decode_seconds` in xdec.json above 7,880 s.
+
+In work at 19:05 PST (temp copies, not yet renamed over the originals):
+- `watch1940.sh.new`: NAME, CLIP, DN, L1940 from the environment (defaults: the running watcher's values), a watcher
+  takes only its own NAME's decodes. `post1940.sh.new`: L from L1940. Rename both over the originals (the running
+  watcher pid 3886772 keeps its old copy; post1940.sh with no L1940 behaves as before).
+- To write: `refdec1940.sh` (once `rec/s42/done-latents.json` is home: `p2-latent-video.npy` to rows (72576, 96) +
+  json with `decode_geometry` [72, 48, 84, 0], push to yyz2-c31u02 `in/ref-s42.lat.npy` / `.json`, then run the
+  watcher with NAME=ref-s42 CLIP=ref DN=refdec L1940=/home/smarton/fasth3/data/t1940/c31ref TAILS="22 0"); check
+  which json keys xdec1940.py reads; test the conversion on the device rows (round trip).
+- To rewrite: `probe1940.sh` (it exits 0 now on STARTS-s42 >= 2 lines; it has 4): wake on the latest wake time,
+  blx04 restarted, `runs/7728/t1940-rec.rc`, STARTS-s42 above 4 lines, `rec/s42/p1-x0-0-video.npy` home, 2 unique
+  lines in `c31/PULLED`.
+
+Next wake (about 20:00-20:20 PST): the full-decode row of the device latents (POST line in
+`runs/7720/t1940-watch.log`; clip `c31/exp/dev-s42/em4_refvae_s42_cpu-k25.mp4` to em4 as `em4_refvae_s42_cpu.mp4`
+with a README entry); PCC of forward 1 (`pcc1940.py rec/s42 c21/out/s42c/lat/base-s42-f243-jc1-c1`); ROWS notes;
+obligation progress by 20:58 PST. About 22:35 PST: forwards 2 and 3, small-pass end and upscale rows (told 23:00 PST).
+About 23:15 PST: the full-size block rate. End: box-claim release on yyz2-c21u08, removal of my and task 1936's
+files there (ledgers 10871, 10881, 10854) under the rule of message id 5106, ledgers 10872 and 10873 when done.
+Box-hours: jobs a1, b1, c1 were booked twice (say so in the hand-off).
