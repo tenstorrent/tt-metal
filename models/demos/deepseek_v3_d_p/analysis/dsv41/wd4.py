@@ -6,7 +6,9 @@
 
 import json
 import sys
+from math import isfinite
 
+from models.demos.deepseek_v3_d_p.analysis.dsv41.ops import Work
 from models.demos.deepseek_v3_d_p.analysis.dsv41.reference import reference, stage_ns
 
 ROLES = {
@@ -40,43 +42,52 @@ PROJECTIONS = {
 OLD = {"block_keys", "block_max_bf16", "block_gather", "topk_large_indices"}
 
 
+def match(rows: list, prefix: int) -> tuple[list[tuple[str, str, Work, float]], dict[str, list[float]]]:
+    """Pair WD.4 rows with reference calls and retain other, retired and full model ms by role."""
+    layers = reference(2048, prefix, lanes=4)
+    outside = {"embedding": layers[0].pop("embedding")}
+    groups = {role: {f"L{i}": layers[i] for i in indices} for role, indices in ROLES.items()}
+    groups["outside"] = {"embed": outside, "prologue": {}, "end": {}}
+    owners = {label: role for role, group in groups.items() for label in group}
+    direct = set(MATCH.values()) | set(PROJECTIONS.values())
+    expected = {
+        (label, key) for group in groups.values() for label, layer in group.items() for key in direct & layer.keys()
+    }
+    matched = []
+    totals = {role: [0.0, 0.0, stage_ns(list(group.values())) / 1e6] for role, group in groups.items()}
+    for label, section, op, shape, count, ms, cores in rows:
+        name = op.split(".")[-1]
+        key = MATCH.get(name)
+        if name in ("linear", "grouped_matmul"):
+            key = PROJECTIONS[shape.split(" · ")[1].split()[0]]
+        bucket = totals[owners[label]]
+        if key:
+            if count != 1:
+                raise ValueError(f"unexpected multiplicity for {label} {name}")
+            if (label, key) not in expected or not isfinite(ms) or ms <= 0:
+                raise ValueError(f"unexpected or invalid WD.4 row {label} {key}: {ms}")
+            expected.remove((label, key))
+            role = owners[label]
+            matched.append((role, key, groups[role][label][key], ms))
+        elif prefix == 1024000 and name in OLD:
+            bucket[1] += ms
+        else:
+            bucket[0] += ms
+    if expected:
+        raise ValueError(f"missing WD.4 rows {expected}")
+    return matched, totals
+
+
 def reconcile(records: dict) -> None:
     for prefix in (131072, 1024000):
         rows = records[f"4x2k|steady|{prefix}"]
-        layers = reference(2048, prefix, lanes=4)
         print(prefix, len(rows), "rows", sum(row[4] for row in rows), "calls")
         print("role matched_ms matched_model_ms delta_ms other_ms retired_ms full_model_ms")
-        outside = {"embedding": layers[0].pop("embedding")}
-        groups = {role: {f"L{i}": layers[i] for i in indices} for role, indices in ROLES.items()}
-        groups["outside"] = {"embed": outside, "prologue": {}, "end": {}}
-        owners = {label: role for role, group in groups.items() for label in group}
-        direct = set(MATCH.values()) | set(PROJECTIONS.values())
-        expected = {
-            (label, key) for group in groups.values() for label, layer in group.items() for key in direct & layer.keys()
-        }
-        totals = {role: [0.0, 0.0, 0.0] for role in groups}
-        for label, section, op, shape, count, ms, cores in rows:
-            name = op.split(".")[-1]
-            key = MATCH.get(name)
-            if name in ("linear", "grouped_matmul"):
-                key = PROJECTIONS[shape.split(" · ")[1].split()[0]]
-            bucket = totals[owners[label]]
-            if key:
-                if count != 1:
-                    raise ValueError(f"unexpected multiplicity for {label} {name}")
-                expected.remove((label, key))
-                bucket[0] += ms
-            elif prefix == 1024000 and name in OLD:
-                bucket[2] += ms
-            else:
-                bucket[1] += ms
-        if expected:
-            raise ValueError(f"missing WD.4 rows {expected}")
-        for role, group in groups.items():
-            measured, other, retired = totals[role]
-            full = list(group.values())
-            model = stage_ns([{k: v for k, v in layer.items() if k in direct} for layer in full]) / 1e6
-            values = measured, model, measured - model, other, retired, stage_ns(full) / 1e6
+        matched, totals = match(rows, prefix)
+        for role, (other, retired, full) in totals.items():
+            measured = sum(ms for owner, _, _, ms in matched if role == owner)
+            model = sum(work.bounds().ideal_ns for owner, _, work, _ in matched if role == owner) / 1e6
+            values = measured, model, measured - model, other, retired, full
             print(role, *(f"{value:.3f}" for value in values))
 
 
