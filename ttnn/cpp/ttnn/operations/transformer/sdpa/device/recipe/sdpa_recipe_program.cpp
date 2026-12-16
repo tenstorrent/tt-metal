@@ -914,7 +914,7 @@ ProgramDescriptor recipe_program(
     }
     for (const auto& segment : segments) {
         for (uint32_t i = 0; i < (v_is_k ? 2u : 3u); ++i) {
-            TensorAccessorArgs(segment[i].buffer()).append_to(reader.compile_time_args);
+            TensorAccessorArgs(segment[i].mesh_tensor()).append_to(reader.compile_time_args);
         }
     }
     if (attn_mask) {
@@ -958,7 +958,7 @@ ProgramDescriptor recipe_program(
         .config = WriterConfigDescriptor{}};
     auto& writer_args = writer.named_compile_time_args;
     for (const auto& tensor : outputs) {
-        TensorAccessorArgs(tensor.buffer()).append_to(writer.compile_time_args);
+        TensorAccessorArgs(tensor.mesh_tensor()).append_to(writer.compile_time_args);
     }
     // Key ranges: the reader streams each Q chunk's K range; the writer sends compute the range and generates the
     // edge masks (dataflow/recipe_key_range.hpp). Both read the Q offset and cu_window_seqlens tensors; the reader
@@ -1008,7 +1008,7 @@ ProgramDescriptor recipe_program(
             set_named_arg(reader_args, "page_table_offset", 2 * key_range_scratch_half(key_range));
         }
         for (const auto& tensor : key_tensors) {
-            TensorAccessorArgs(tensor.buffer()).append_to(reader.compile_time_args);
+            TensorAccessorArgs(tensor.mesh_tensor()).append_to(reader.compile_time_args);
         }
         for (const auto& tensor : {key_range.q_offset_tensor, key_range.segments}) {
             if (tensor) {
