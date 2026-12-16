@@ -24,7 +24,20 @@
   (with its picture offset, which this driver ties to the seed) at 4 forwards.
 - Local copies: /home/smarton/fasth3/data/t1956/c21/{out,jobs}, /home/smarton/fasth3/data/t1956/spk/.
 
+## Sulphur's ack - in at 04:17
+- Note 3e6fd8121e8793b6 (reply to b725db21c1962afd): 'The pin stays at 0 on 54bc1bd94258 ... The split comes with the
+  H3 tree move to c43101b15110, f201 first, with its five-job proof plus the shape that hung.'
+- Notes and receipts written: 'sulphur ack: ...', o1004 (milestone sulphur-ack and final), o996 final.
+- Replies from other projects are in /home/smarton/.tt-project/upstream.jsonl (project sulphur, to FastH3).
+
+## Part B, second job: pictures not offset (sent 04:23)
+- Why: job 260 ties the picture offset (16 px x n) to the seed. Cells u:43:0,u:46:0 (label nv, tag nv1) separate them.
+- Detached sender t1956-c21b (run dir 7855), broker state /home/smarton/fasth3/data/t1956/c21/broker/nv1.*.
+- Folder on the box staged again: ledger entry 10988 (10987 closed after the first removal).
+- Then: fetch (rsync out/ and jobs/), copy out/nv1/voice8/audio-*.npy to yyz2-c31u02 clips/e1956b/wav/ as
+  v18u0-s43.npy and v18u0-s46.npy, run work/run1949n.sh e1956b, read work/measures-e1956b.jsonl.
+
 ## Left
-- ROWS shifted voice note; sulphur ack note and o1004 receipt; remove /mnt/raid/smarton/fasth3-c21u08/t1956 on
-  yyz2-c21u08 and close ledger entry 10987; box-hours row for job 260; result.json with the chat message.
+- Second job's rows and a second ROWS note; remove the folder on yyz2-c21u08 and close ledger entry 10988;
+  notes 'c21 job sent <id>' and 'c21 jobs done'; result.json with the chat message.
 - Order 6556 (task 1952) changes nothing here.
