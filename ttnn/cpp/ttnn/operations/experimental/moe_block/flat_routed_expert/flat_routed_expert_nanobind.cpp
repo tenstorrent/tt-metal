@@ -107,16 +107,34 @@ void bind_flat_routed_expert(nb::module_& mod) {
     )doc")
         .def(
             "__init__",
-            [](FlatLayoutOptions* self, int32_t arena_bytes, bool x_bf16, bool h_bf16) {
-                new (self) FlatLayoutOptions{.arena_bytes = arena_bytes, .x_bf16 = x_bf16, .h_bf16 = h_bf16};
+            [](FlatLayoutOptions* self,
+               int32_t arena_bytes,
+               bool x_bf16,
+               bool h_bf16,
+               int32_t row0,
+               int32_t row1,
+               bool x_noc1) {
+                new (self) FlatLayoutOptions{
+                    .arena_bytes = arena_bytes,
+                    .x_bf16 = x_bf16,
+                    .h_bf16 = h_bf16,
+                    .row0 = row0,
+                    .row1 = row1,
+                    .x_noc1 = x_noc1};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
-            nb::arg("h_bf16") = false)
+            nb::arg("h_bf16") = false,
+            nb::arg("row0") = -1,
+            nb::arg("row1") = -1,
+            nb::arg("x_noc1") = false)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
+        .def_rw("row0", &FlatLayoutOptions::row0)
+        .def_rw("row1", &FlatLayoutOptions::row1)
+        .def_rw("x_noc1", &FlatLayoutOptions::x_noc1)
         .def("key", &FlatLayoutOptions::key)
         .def("__repr__", [](const FlatLayoutOptions& o) { return "FlatLayoutOptions(" + o.str() + ")"; })
         .def("__eq__", [](const FlatLayoutOptions& a, const FlatLayoutOptions& b) { return a == b; });
@@ -238,6 +256,31 @@ void bind_flat_routed_expert(nb::module_& mod) {
         nb::arg("math_fidelity") = 0,
         nb::arg("layout") = FlatLayoutOptions{},
         nb::arg("output") = nb::none());
+
+    // RESEARCH (expert streams)
+    mod.def(
+        "flat_routed_expert_streams",
+        &flat_routed_expert_streams,
+        nb::arg("dispatched_buffer").noconvert(),
+        nb::arg("expert_token_counts").noconvert(),
+        nb::arg("expert_region_offsets").noconvert(),
+        nb::arg("global_expert_ids").noconvert(),
+        nb::arg("gate_up_weights").noconvert(),
+        nb::arg("down_weights").noconvert(),
+        nb::arg("done_words").noconvert(),
+        nb::arg("global_expert_ids_b").noconvert(),
+        nb::arg("gate_up_weights_b").noconvert(),
+        nb::arg("down_weights_b").noconvert(),
+        nb::arg("done_words_b").noconvert(),
+        nb::arg("intermediate"),
+        nb::arg("max_tokens_per_expert"),
+        nb::kw_only(),
+        nb::arg("activation") = 0,
+        nb::arg("pin") = 1,
+        nb::arg("y_row_major") = false,
+        nb::arg("math_fidelity") = 0,
+        nb::arg("layout") = FlatLayoutOptions{},
+        nb::arg("layout_b") = FlatLayoutOptions{});
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::flat_routed_expert

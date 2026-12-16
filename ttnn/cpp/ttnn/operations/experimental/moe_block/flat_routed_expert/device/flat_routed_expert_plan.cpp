@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
 #include "flat_routed_expert_plan.hpp"
+#include "flat_features.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,16 +40,23 @@ using Core = tt::tt_metal::CoreCoord;
 // Row tiles a gate/up sub-block at most (128 rows): the plan tries them first and halves them only when nothing fits
 // (make_flat_routed_expert_plan: GLM-5.3 128 rows + 2 h buffers 531.5 / 540.2 us uniform / hot, 64 rows + 3 532.0 /
 // 563.2).
-constexpr uint32_t MT_MAX = 4;
+// RESEARCH: MOE_FLAT_MT_MAX / MOE_FLAT_D_CHAINS override the tuned values (lingbot-moe investigation)
+static uint32_t env_u32(const char* n, uint32_t d) {
+    const char* v = std::getenv(n);
+    return v ? static_cast<uint32_t>(std::atoi(v)) : d;
+}
+static const uint32_t MT_MAX = env_u32("MOE_FLAT_MT_MAX", 4);
 // the down cores' h chains: 4 on every shape (flat us at Galaxy loads: GLM-5.3 4 / 7 / 10 chains 533.2 / 532.0 / 531.2,
 // K3 3 / 4 / 7 1294.1 / 1294.1 / 1294.3, V4.1-Flash 4 / 7 634.6 / 639.0)
-constexpr uint32_t D_CHAINS = 4;
+static const uint32_t D_CHAINS = env_u32("MOE_FLAT_D_CHAINS", 4);
 // The gate/up cores' x ring in K-blocks of a sub-block's rows, the largest that fits the arena beside the weight ring
 // (set with the op; row passes need a ring of a sub-block's K-blocks: 24 holds GLM-5.3's).
 constexpr std::array<uint32_t, 3> kXRingBlocks = {24, 16, 12};
 // The gate/up split: at most 8 weight tiles a K row a core, over at most 64 gate/up cores (the fixed rectangles' 4 x 10
 // + 3 x 8); the fewest tiles a core that split evenly (the models' splits: the search's comment below).
-constexpr uint32_t kMaxGateUpTilesPerCore = 8;
+static const uint32_t kMaxGateUpTilesPerCore = std::getenv("MOE_FLAT_MAX_PER")
+                                                   ? static_cast<uint32_t>(std::atoi(std::getenv("MOE_FLAT_MAX_PER")))
+                                                   : 8;  // RESEARCH
 constexpr uint32_t kMaxGateUpCores = 64;
 // The gate/up weight ring holds two experts' gate/up weights (with pinning: the pinned expert's and one cycling), or
 // where two do not fit (I 6144 at H 6144) the largest of these: the next expert's blocks then land in the ring's
@@ -70,7 +79,8 @@ constexpr std::array<uint32_t, 3> kSuperBlockTiles = {32, 16, 8};
 // The down split: at most 32 down cores (the rest of the grid is the combine's; the measurement: the comment where
 // the plan splits), at most 16 output columns a core, and a down weight block of the most K tiles of 8 / 4 / 2 / 1 with
 // at most 16 tiles (K tiles x columns).
-constexpr uint32_t kMaxDownCores = 32;
+static const uint32_t kMaxDownCores =
+    std::getenv("MOE_FLAT_MAX_DN") ? static_cast<uint32_t>(std::atoi(std::getenv("MOE_FLAT_MAX_DN"))) : 32;  // RESEARCH
 constexpr uint32_t kMaxDownColumns = 16;
 constexpr std::array<uint32_t, 4> kDownKBlockTiles = {8, 4, 2, 1};
 constexpr uint32_t kMaxDownBlockTiles = 16;
@@ -351,8 +361,10 @@ FlatRoutedExpertPlan make_plan(
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     const FlatRoutedExpertConfig& cfg,
     uint32_t budget,
-    uint32_t mt_max,
+    uint32_t mt_max_in,
     uint32_t hbuf_max) {
+    const uint32_t mt_max =
+        getenv("FLAT_MT_MAX") ? std::min<uint32_t>(mt_max_in, atoi(getenv("FLAT_MT_MAX"))) : mt_max_in;
     auto* device = &mesh_device;
     FlatRoutedExpertPlan p;
     p.hidden = cfg.hidden;
@@ -379,7 +391,11 @@ FlatRoutedExpertPlan make_plan(
 
     const auto grid = device->compute_with_storage_grid_size();
     TT_FATAL(grid.y >= Layout::kRows, "flat_routed_expert: laid out for a 10-row Blackhole grid (got {} rows)", grid.y);
-    constexpr uint32_t row0 = Layout::kRow0, row1 = Layout::kRow1, nrows = Layout::kRows;
+    // RESEARCH (expert streams): layout.row0 / row1 confine the plan to those rows
+    const uint32_t row0 = cfg.layout.row0 >= 0 ? static_cast<uint32_t>(cfg.layout.row0) : Layout::kRow0;
+    const uint32_t row1 = cfg.layout.row1 >= 0 ? static_cast<uint32_t>(cfg.layout.row1) : Layout::kRow1;
+    TT_FATAL(row0 <= row1 && row1 < grid.y, "flat_routed_expert: rows {}..{} on a {}-row grid", row0, row1, grid.y);
+    const uint32_t nrows = row1 - row0 + 1;
     // The banks' anchors: each DRAM bank's optimal worker core, in columns 0 and E (E = 6 on a p150's 11 x 10, 7 on
     // a Galaxy chip's 12 x 10). Queried before the rectangles are sized: the rectangles stay off the anchor columns
     // and the columns east of them (1, E + 1: the x relays).
@@ -419,7 +435,8 @@ FlatRoutedExpertPlan make_plan(
         grid.x > b_x0,
         "flat_routed_expert: no column east of the east anchor and relay columns on a {}-wide grid",
         grid.x);
-    const uint32_t hb_max = std::min(nrows, Layout::kEastRows);
+    const uint32_t hb_max =
+        std::min(nrows, getenv("FLAT_EAST_ROWS") ? (uint32_t)atoi(getenv("FLAT_EAST_ROWS")) : Layout::kEastRows);
     p.gate_up_rectangles = {
         {Layout::kWestX0, Layout::kWestX1, row0, row1}, {Layout::kEastX0, Layout::kEastX1, row0, row0 + hb_max - 1}};
     // even split: the 2 It weight tiles a K row ([gate | up] 16-column units) over at most 64 gate/up cores, the fewest
@@ -431,7 +448,8 @@ FlatRoutedExpertPlan make_plan(
     bool found = false;
     const uint32_t tiles = 2 * p.intermediate_tiles, slots = p.dram_banks;
     TT_FATAL(slots >= 1, "flat_routed_expert: no DRAM banks");
-    for (uint32_t per = (tiles + kMaxGateUpCores - 1) / kMaxGateUpCores; per <= kMaxGateUpTilesPerCore && !found;
+    for (uint32_t per = std::max((tiles + kMaxGateUpCores - 1) / kMaxGateUpCores, env_u32("MOE_FLAT_MIN_PER", 1));
+         per <= kMaxGateUpTilesPerCore && !found;  // RESEARCH
          ++per) {
         if (tiles % per != 0 || (tiles / per) % slots != 0) {
             continue;
@@ -492,11 +510,11 @@ FlatRoutedExpertPlan make_plan(
                                        : p.intermediate_tiles / p.gate_up_pairs_per_core;
     // A split of fewer gate/up cores than the fixed rectangles' 64 (V4.1-Flash: 48), or units not exactly 64: shape the
     // rectangles to the split, so the cores left over do down work
-    const bool auto_shape =
-        p.column_groups < kMaxGateUpCores || (p.units_per_core && p.column_groups != kMaxGateUpCores);
+    const bool auto_shape = p.column_groups != kMaxGateUpCores;
     if (auto_shape) {  // rectangles of exactly the split's cores (aw columns x hA + bw columns x hB)
-        const uint32_t aw_max = east0 - a_x0,
-                       bw_cap = std::min<uint32_t>(Layout::kMaxEastWidth, uint32_t(grid.x) - b_x0);
+        const uint32_t aw_max = east0 - a_x0 + (getenv("FLAT_AW_EXTRA") ? (uint32_t)atoi(getenv("FLAT_AW_EXTRA")) : 0),
+                       be_extra = getenv("FLAT_BE_EXTRA") ? (uint32_t)atoi(getenv("FLAT_BE_EXTRA")) : 0u,
+                       bw_cap = std::min<uint32_t>(Layout::kMaxEastWidth, uint32_t(grid.x) - b_x0 + be_extra);
         const uint32_t want = p.column_groups;
         bool shaped = false;
         int best = kNoCandidate;
@@ -514,8 +532,8 @@ FlatRoutedExpertPlan make_plan(
                         // west anchored against the east anchor column; east in p150 columns (shifted by E - 6 below)
                         p.gate_up_rectangles = {
                             {east0 - aw, east0 - 1, row0, row0 + ha - 1},
-                            {b_x0 - (east0 - Layout::kP150EastAnchorColumn),
-                             b_x0 - (east0 - Layout::kP150EastAnchorColumn) + bw - 1,
+                            {b_x0 - be_extra - (east0 - Layout::kP150EastAnchorColumn),
+                             b_x0 - be_extra - (east0 - Layout::kP150EastAnchorColumn) + bw - 1,
                              row0,
                              row0 + hb - 1}};
                         shaped = true;
@@ -524,6 +542,18 @@ FlatRoutedExpertPlan make_plan(
             }
         }
         TT_FATAL(shaped, "flat_routed_expert: no rectangle pair of {} gate/up cores in {} rows", want, nrows);
+    }
+    if (getenv("FLAT_PLAN_LOG")) {
+        fprintf(
+            stderr,
+            "PLAN gu groups %u units %u pairs %u rects:",
+            p.column_groups,
+            p.units_per_core,
+            p.gate_up_pairs_per_core);
+        for (auto& [x0, x1, y0, y1] : p.gate_up_rectangles) {
+            fprintf(stderr, " [%u-%u]x[%u-%u]", x0, x1, y0, y1);
+        }
+        fprintf(stderr, "\n");
     }
     std::tie(p.gate_up_dst_tiles, p.gate_up_row_passes) =
         gu_dst((p.gate_up_weight_tiles_per_row + 1) / 2, p.hidden_tiles, p.x_ring_blocks, p.units_per_core != 0);
@@ -541,6 +571,7 @@ FlatRoutedExpertPlan make_plan(
             break;
         }
     }
+    p.gate_up_block_pieces = env_u32("MOE_FLAT_GU_PIECES", p.gate_up_block_pieces);  // RESEARCH
     // wide gate/up blocks (gwt > 4) with row passes: gate/up in a full-sync DST
     p.gate_up_full_sync = p.gate_up_weight_tiles_per_row > kDstFp32HalfSyncTiles && p.gate_up_row_passes &&
                           p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row > kDstFp32HalfSyncTiles;
@@ -654,6 +685,59 @@ FlatRoutedExpertPlan make_plan(
         p.relay_cores.push_back(b);
         taken.insert({a.x, a.y});
         taken.insert({b.x, b.y});
+    }
+    // (Galaxy A/B, flat_features noc1: x snakes on NOC1, mirrored - each starts on its rectangle's east column, on the
+    // primary's row. Each primary one NOC1 hop (north / west first) from its snake head: just east of the rectangle on
+    // its row, or, at the grid's east edge, just south of the rectangle's south-east corner; each helper one NOC0 hop
+    // (east / south first) from its primary: north of it, else west of it. GLM-5.3 4x4 on a p150: primaries (6, 4)
+    // (10, 8), helpers (6, 3) (9, 8).)
+    if (flat_features::on("noc1") || cfg.layout.x_noc1) {
+        const uint32_t nr = p.gate_up_rectangles.size();
+        for (uint32_t k = 0; k < nr; ++k) {
+            const auto [x0, x1, y0, y1] = p.gate_up_rectangles[k];
+            (void)x0;
+            auto free_at = [&](uint32_t x, uint32_t y) {
+                return x < grid.x && y >= row0 && y <= row1 && !taken.contains({x, y});
+            };
+            Core& prim = p.relay_cores[k];
+            Core& help = p.relay_cores[nr + k];
+            taken.erase({prim.x, prim.y});
+            taken.erase({help.x, help.y});
+            const uint32_t yr = std::clamp<uint32_t>(prim.y, y0, y1);
+            bool placed = false;
+            for (uint32_t d = 0; d <= y1 - y0 && !placed; ++d) {  // (east of the rectangle: the relay's row first)
+                for (const int32_t y : {int32_t(yr) - int32_t(d), int32_t(yr) + int32_t(d)}) {
+                    if (!placed && y >= int32_t(y0) && y <= int32_t(y1) && free_at(x1 + 1, y)) {
+                        prim = Core(x1 + 1, y);
+                        placed = true;
+                    }
+                }
+            }
+            if (!placed && free_at(x1, y1 + 1)) {
+                prim = Core(x1, y1 + 1);
+                placed = true;
+            }
+            TT_FATAL(placed, "flat_features noc1: no core one NOC1 hop from rectangle {}'s snake head", k);
+            taken.insert({prim.x, prim.y});
+            if (prim.y > row0 && free_at(prim.x, prim.y - 1)) {
+                help = Core(prim.x, prim.y - 1);
+            } else if (prim.x > 0 && free_at(prim.x - 1, prim.y)) {
+                help = Core(prim.x - 1, prim.y);
+            }
+            TT_FATAL(!taken.contains({help.x, help.y}), "flat_features noc1: no helper core next to primary {}", k);
+            taken.insert({help.x, help.y});
+        }
+        log_info(
+            tt::LogOp,
+            "flat_routed_expert noc1: primaries ({}, {}) ({}, {}), helpers ({}, {}) ({}, {})",
+            p.relay_cores[0].x,
+            p.relay_cores[0].y,
+            p.relay_cores[1].x,
+            p.relay_cores[1].y,
+            p.relay_cores[2].x,
+            p.relay_cores[2].y,
+            p.relay_cores[3].x,
+            p.relay_cores[3].y);
     }
     for (uint32_t y = row0; y <= row1; ++y) {
         for (uint32_t x = 0; x < grid.x; ++x) {
@@ -895,6 +979,15 @@ FlatRoutedExpertPlan make_plan(
     const uint32_t three_h_bytes =
         p.down_h_offset + al(3 * p.down_h_buffer_tiles * p.h_tile_bytes) + out_bytes + kDownOutMarginBytes;
     p.down_h_buffers = hbuf_max >= 3 && three_h_bytes <= budget ? 3 : 2;
+    if (p.down_h_buffers == 3) {  // RESEARCH: MOE_FLAT_HBUF h buffers (4..6) where they fit
+        for (uint32_t hb = std::min<uint32_t>(env_u32("MOE_FLAT_HBUF", 3), 6); hb > 3; --hb) {
+            if (p.down_h_offset + al(hb * p.down_h_buffer_tiles * p.h_tile_bytes) + out_bytes + kDownOutMarginBytes <=
+                budget) {
+                p.down_h_buffers = hb;
+                break;
+            }
+        }
+    }
     p.down_output_offset = p.down_h_offset + al(p.down_h_buffers * p.down_h_buffer_tiles * p.h_tile_bytes);
     const uint32_t dn_bytes = std::min(p.down_output_offset + out_bytes + kDownOutMarginBytes, budget);
     TT_FATAL(

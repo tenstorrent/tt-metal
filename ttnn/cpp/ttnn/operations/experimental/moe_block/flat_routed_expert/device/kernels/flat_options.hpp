@@ -99,6 +99,9 @@ constexpr uint32_t h_buffers = get_named_compile_time_arg_val("h_buffers");
 constexpr uint32_t h_gather_sem_0 = get_named_compile_time_arg_val("h_gather_sem_0");
 constexpr uint32_t h_gather_sem_1 = get_named_compile_time_arg_val("h_gather_sem_1");
 constexpr uint32_t h_gather_sem_2 = get_named_compile_time_arg_val("h_gather_sem_2");
+constexpr uint32_t h_gather_sem_3 = get_named_compile_time_arg_val("h_gather_sem_3");
+constexpr uint32_t h_gather_sem_4 = get_named_compile_time_arg_val("h_gather_sem_4");
+constexpr uint32_t h_gather_sem_5 = get_named_compile_time_arg_val("h_gather_sem_5");
 // a gate/up core's go semaphore (the down cores' coordinator releases the next h with it)
 constexpr uint32_t go_sem = get_named_compile_time_arg_val("go_sem");
 // gate/up weights interleaved at 16 columns (half tiles) instead of 32: the activation works on faces (glu_faces.hpp)
@@ -136,6 +139,8 @@ constexpr uint32_t down_blocks_per_expert =
 // y is written row major (bf16 rows), not as bfp8 tiles: the down compute pack-untilizes, and down_weight_reader
 // (NCRISC, NoC 0) writes the rows (y_row_major.hpp) - not down_core_writer (BRISC), whose NoC 1 carries the h chain
 constexpr bool y_row_major = get_named_compile_time_arg_val("y_row_major") != 0;
+// the combine hand-off issues a row without a division or a NoC address build (y_row_major.hpp; FLAT_FEATURES lean)
+constexpr bool lean_handoff = get_named_compile_time_arg_val("lean_handoff") != 0;
 // row tiles of y in flight per down core (the row-major out CB's capacity)
 constexpr uint32_t y_row_major_rows = get_named_compile_time_arg_val("y_row_major_rows");
 // DRAM banks the down weight blocks are spread over (block k of a core in the bank of its pattern's entry k % banks)

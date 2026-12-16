@@ -35,6 +35,10 @@ struct FlatLayoutOptions {
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
     // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
     bool h_bf16 = false;
+    // RESEARCH (expert streams): the grid rows the plan lays its cores in (-1: the layout's rows 0..9)
+    int32_t row0 = -1, row1 = -1;
+    // RESEARCH (expert streams): this stream's x snakes on NOC1 (flat_features noc1, per plan)
+    bool x_noc1 = false;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }
@@ -70,6 +74,10 @@ struct FlatRoutedExpertParams {
     // combine overlap: the y writers' L1 hand-off args after the report args (y_row_major.hpp combine_handoff)
     bool y_l1 = false;
     FlatLayoutOptions layout;
+    // RESEARCH (expert streams): a second stream of experts_b local experts laid out by layout_b (its rows), in the
+    // same program on its own cores (0: one stream)
+    uint32_t experts_b = 0;
+    FlatLayoutOptions layout_b;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "hidden",
@@ -85,7 +93,9 @@ struct FlatRoutedExpertParams {
         "math_fidelity",
         "cmb_rt",
         "y_l1",
-        "layout");
+        "layout",
+        "experts_b",
+        "layout_b");
     auto attribute_values() const {
         return std::make_tuple(
             hidden,
@@ -101,7 +111,9 @@ struct FlatRoutedExpertParams {
             math_fidelity,
             cmb_rt,
             y_l1,
-            layout);
+            layout,
+            experts_b,
+            layout_b);
     }
 };
 
@@ -122,6 +134,8 @@ struct FlatRoutedExpertInputs {
     // indexed mode: [1, rows] uint32 row-major DRAM; flat row r reads x row token_index[r] (x = e.g. all-gathered
     // tokens instead of a dispatch buffer)
     std::optional<Tensor> token_index;
+    // RESEARCH (expert streams): stream B's own tensors (x, counts, regions, output, arena shared)
+    std::optional<Tensor> global_expert_ids_b, gate_up_weights_b, down_weights_b, done_words_b, words_b;
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::flat_routed_expert

@@ -2,11 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
 #include <set>
 #include <tracy/Tracy.hpp>
 #include "flat_routed_expert_program_factory.hpp"
 
 #include "flat_routed_expert_plan.hpp"
+#include "flat_features.hpp"
 #include "ttnn/operations/experimental/moe_block/common/chip_program.hpp"
 #include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 
@@ -37,6 +39,10 @@ using tt::tt_metal::CoreCoord;
 using Options = std::map<std::string, uint32_t>;
 using tt::constants::TILE_HEIGHT;
 
+static uint32_t env_u32_pf(const char* n, uint32_t d) {
+    const char* v = std::getenv(n);
+    return v ? static_cast<uint32_t>(std::atoi(v)) : d;
+}  // RESEARCH
 constexpr uint32_t XRD_BATCH = 2, DW_BATCH = 2;
 // semaphore ids (16 created in order on every role core)
 constexpr uint32_t DATA = 4, HARR = 5, GO = 6, DONE = 7, GATH = 8, XARR = 9, SFREE = 10, HSFREE = 12, GATH1 = 14,
@@ -225,6 +231,11 @@ FlatProgramHandles add_flat_routed_expert_program(
     };
     std::vector<XLink> xlink(ngu);
     std::vector<uint32_t> x_head(NR, 0);  // each rectangle's snake head (gate/up index)
+    // (Galaxy A/B, flat_features noc1) the snakes on NOC1 (north / west first): mirrored - from the relay's row up a
+    // column (wrapping inside the rectangle), one column west, from the rectangle's east edge. The gate/up NCRISC
+    // forwards x on NOC1, the BRISC on NOC0 reads the gate/up weights and sends h; the primaries inject from their
+    // BRISC on NOC1, placed one NOC1 hop from the head (the plan, flat_features noc1)
+    const bool noc1 = flat_features::on("noc1") || cfg.layout.x_noc1;
     for (uint32_t k = 0; k < NR; ++k) {
         const auto [x0, x1, y0, y1] = p.gate_up_rectangles[k];
         std::map<std::pair<uint32_t, uint32_t>, uint32_t> at;
@@ -240,8 +251,8 @@ FlatProgramHandles add_flat_routed_expert_program(
         uint32_t row = yr;
         for (uint32_t i = 0; i < W; ++i) {
             for (uint32_t r = 0; r < H; ++r) {
-                const uint32_t y = y0 + (row - y0 + r) % H;
-                seq.push_back(at.at({x0 + i, y}));
+                const uint32_t y = noc1 ? y0 + (row - y0 + H - r) % H : y0 + (row - y0 + r) % H;
+                seq.push_back(at.at({noc1 ? x1 - i : x0 + i, y}));
                 if (r + 1 == H) {
                     row = y;  // the next column starts on this row
                 }
@@ -320,7 +331,27 @@ FlatProgramHandles add_flat_routed_expert_program(
     constexpr uint32_t kOneReadMinExperts = 16;
     const uint32_t gu_rif =
         E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
-    options["gate_up_reads_in_flight"] = gu_rif;
+    log_info(
+        tt::LogOp,
+        "RESEARCH plan: E {} upc {} gwt {} mt {} xring {} dst {} row_passes {} full_sync {} half_width {} k_blocks {} "
+        "wring {} pieces {} rif {} col_pass {} pairs {} gu_cores {}",
+        E,
+        p.units_per_core,
+        p.gate_up_weight_tiles_per_row,
+        p.row_tiles_per_sub_block,
+        p.x_ring_blocks,
+        p.gate_up_dst_tiles,
+        p.gate_up_row_passes,
+        p.gate_up_full_sync,
+        p.half_width_gate_up,
+        p.gate_up_k_blocks,
+        p.gate_up_weight_ring_blocks,
+        p.gate_up_block_pieces,
+        gu_rif,
+        p.gate_up_col_pass_units,
+        p.gate_up_pairs_per_core,
+        p.gate_up_cores.size());                                                 // RESEARCH
+    options["gate_up_reads_in_flight"] = env_u32_pf("MOE_FLAT_GU_RIF", gu_rif);  // RESEARCH (at most 8: trids 8..15)
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
     options["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
     options["gate_up_mailbox_sem"] = 0;
@@ -341,6 +372,9 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["h_gather_sem_0"] = GATH;
     options["h_gather_sem_1"] = GATH1;
     options["h_gather_sem_2"] = GATH2;
+    options["h_gather_sem_3"] = 11;  // RESEARCH: free on the down cores
+    options["h_gather_sem_4"] = 13;
+    options["h_gather_sem_5"] = 9;
     options["go_sem"] = GO;
     options["half_width_gate_up"] = p.half_width_gate_up ? 1 : 0;
     options["gate_up_units"] = p.units_per_core;
@@ -349,6 +383,27 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["x_ring_xblocks"] = p.x_ring_blocks * (MT / XR);  // (the plan's ring in x blocks of XR row tiles)
     options["x_row_tiles"] = XR;
     options["y_row_major"] = cfg.y_row_major ? 1 : 0;
+    // (Galaxy A/B, flat_features.hpp - all off by default) gate/up matmul on custom_mm with full [32, 32] in0 tiles
+    // (LoFi only, bit-identical to matmul_block_k); the down matmul on the Blackhole row MOP (matmul_block_k<true>,
+    // with row-major y); the combine hand-off's per-row diet
+    const bool lofi = cfg.math_fidelity == static_cast<uint32_t>(MathFidelity::LoFi);
+    options["gate_up_custom_mm"] = lofi && flat_features::on("cmm") ? 1u : 0u;
+    options["down_row_mop"] = flat_features::on("rowmop") ? 1u : 0u;
+    options["lean_handoff"] = flat_features::on("lean") ? 1u : 0u;
+    options["gate_up_w_brisc"] = noc1 ? 1u : 0u;  // (noc1: the gate/up weights from the BRISC)
+    {
+        std::string active;
+        for (const char* key : {"cmm", "rowmop", "lean", "trailers", "noc1"}) {
+            if (flat_features::on(key)) {
+                active += active.empty() ? key : std::string(",") + key;
+            }
+        }
+        log_info(
+            tt::LogOp,
+            "flat_routed_expert: features [{}]{}",
+            active.empty() ? "none" : active,
+            flat_features::on("cmm") && !lofi ? " (cmm asked, not taken: not LoFi)" : "");
+    }
     options["y_row_major_rows"] = 0;  // (the down kernels': their column width's)
     options["down_core_count"] = ND;
     options["h_arrived_sem"] = HARR;
@@ -363,7 +418,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["combine_report_arg"] = 0;
     options["combine_handoff_arg"] = 0;
     // h pieces per sub-block down the chains
-    constexpr uint32_t H_PIECES = 32;
+    const uint32_t H_PIECES = env_u32_pf("MOE_FLAT_H_PIECES", 32);  // RESEARCH
 
     // ---- kernels + runtime args ----
     // combine overlap (cfg.cmb_rt): a writer's own args end with its writer index (option combine_writer_index_arg),
@@ -514,8 +569,8 @@ FlatProgramHandles add_flat_routed_expert_program(
             k_x_injectors.push_back(
                 dm("x_injector_writer.cpp",
                    {p.relay_cores[q]},
-                   DataMovementProcessor::RISCV_1,
-                   NOC::NOC_0,
+                   noc1 ? DataMovementProcessor::RISCV_0 : DataMovementProcessor::RISCV_1,
+                   noc1 ? NOC::NOC_1 : NOC::NOC_0,
                    with(options, {{"x_credit_sem", 5 + q}})));
         }
         // one kernel per helper k: its arrivals are semaphore {4, 7}[k] on both primaries, its credits come back on 5
@@ -592,13 +647,17 @@ FlatProgramHandles add_flat_routed_expert_program(
             x_pieces,
             x_bytes,
             l1_align);
-        const KernelHandle kr = dm(
-            "gate_up_core_reader.cpp", p.gate_up_cores, DataMovementProcessor::RISCV_0, NOC::NOC_1, gu_reader_options);
+        const KernelHandle kr =
+            dm("gate_up_core_reader.cpp",
+               p.gate_up_cores,
+               DataMovementProcessor::RISCV_0,
+               noc1 ? NOC::NOC_0 : NOC::NOC_1,
+               gu_reader_options);
         const KernelHandle k_x_forwarder =
             dm("gate_up_x_forwarder.cpp",
                p.gate_up_cores,
                DataMovementProcessor::RISCV_1,
-               NOC::NOC_0,
+               noc1 ? NOC::NOC_1 : NOC::NOC_0,
                with_added(
                    options,
                    {{"x_forward_depth", X_FWD_DEPTH},
@@ -692,6 +751,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                    {{"h_all_cb", 2},
                     {"h_all_tiles", p.down_h_buffer_tiles},
                     {"h_pieces", H_PIECES},
+                    {"h_link_depth", env_u32_pf("MOE_FLAT_H_LINK_DEPTH", 3)},
                     {"out_cb", 16},
                     {"out_tiles", out}}));
         const auto kw = dm(
@@ -905,6 +965,11 @@ void set_flat_combine_report(
         for (uint32_t j = 0; j < report.l1_args.size(); ++j) {
             a[r + kFlatReportArgs + j] = report.l1_args[j];
         }
+        // (Galaxy A/B, flat_features trailers) the trailers spread over the writers: writer w writes rows r % W == w
+        // (y_row_major.hpp kArgTrailerWriters; the combine's l1 arg there is an unused 0)
+        if (cfg.y_l1 && report.l1_args.size() > 4 && flat_features::on("trailers")) {
+            a[r + kFlatReportArgs + 4] = static_cast<uint32_t>(handles.y_writers.size());
+        }
         if (cfg.y_l1 && !report.l1_args.empty()) {
             a[r + kFlatReportArgs + kTrailerWritersArg] = static_cast<uint32_t>(handles.y_writers.size());
             a[handles.y_widx_arg] = widx++;
@@ -926,6 +991,35 @@ std::vector<tt::tt_metal::CoreCoord> flat_y_writers(const FlatRoutedExpertPlan& 
     return out;
 }
 
+namespace streams_detail {
+// RESEARCH (expert streams): stream B's config and inputs, and every source address of both streams (B's after A's)
+FlatRoutedExpertConfig stream_b_config(const FlatRoutedExpertConfig& cfg) {
+    FlatRoutedExpertConfig b = cfg;
+    b.experts_per_chip = cfg.experts_b;
+    b.layout = cfg.layout_b;
+    b.experts_b = 0;
+    return b;
+}
+FlatRoutedExpertInputs stream_b_inputs(const FlatRoutedExpertInputs& t) {
+    FlatRoutedExpertInputs b = t;
+    b.global_expert_ids = *t.global_expert_ids_b;
+    b.gate_up_weights = *t.gate_up_weights_b;
+    b.down_weights = *t.down_weights_b;
+    b.done_words = *t.done_words_b;
+    b.words = *t.words_b;
+    return b;
+}
+std::vector<uint32_t> all_sources(const FlatRoutedExpertParams& cfg, const FlatRoutedExpertInputs& t) {
+    const auto a = flat_source_addresses(t);
+    std::vector<uint32_t> out(a.begin(), a.end());
+    if (cfg.experts_b) {
+        const auto b = flat_source_addresses(stream_b_inputs(t));
+        out.insert(out.end(), b.begin(), b.end());
+    }
+    return out;
+}
+}  // namespace streams_detail
+
 FlatRoutedExpertProgramFactory::cached_mesh_workload_t FlatRoutedExpertProgramFactory::create_mesh_workload(
     const FlatRoutedExpertParams& cfg,
     const ttnn::MeshCoordinateRangeSet& tensor_coords,
@@ -941,18 +1035,31 @@ FlatRoutedExpertProgramFactory::cached_mesh_workload_t FlatRoutedExpertProgramFa
             add_flat_routed_expert_program(desc, mesh_device, cfg, *flat_routed_expert_plan(mesh_device, cfg), t);
         // (the args stay runtime args: every address arg is rewritten on a hit, the descriptor holds offsets only)
         ProgramAddresses addresses;
-        for (const auto& patch : handles.patches) {
-            addresses.args.push_back(ProgramAddresses::AddressArg{
-                .kernel = patch.kernel,
-                .common = false,
-                .core = patch.core,
-                .index = patch.index,
-                .source = static_cast<uint32_t>(patch.src),
-                .offset = patch.offset});
+        auto add_patches = [&](const FlatProgramHandles& h, uint32_t source_base) {
+            for (const auto& patch : h.patches) {
+                addresses.args.push_back(ProgramAddresses::AddressArg{
+                    .kernel = patch.kernel,
+                    .common = false,
+                    .core = patch.core,
+                    .index = patch.index,
+                    .source = source_base + static_cast<uint32_t>(patch.src),
+                    .offset = patch.offset});
+            }
+        };
+        add_patches(handles, 0);
+        if (cfg.experts_b) {  // RESEARCH (expert streams): stream B on its own rows, its sources after A's
+            const auto cfg_b = streams_detail::stream_b_config(cfg);
+            const auto handles_b = add_flat_routed_expert_program(
+                desc,
+                mesh_device,
+                cfg_b,
+                *flat_routed_expert_plan(mesh_device, cfg_b),
+                streams_detail::stream_b_inputs(t));
+            add_patches(handles_b, static_cast<uint32_t>(FlatAddr::Count));
         }
         addresses.arena_cbs = arena_backed_cbs(desc, t.arena.buffer());
         tt::tt_metal::Program program(mesh_device, desc);
-        write_program_addresses(program, addresses, flat_source_addresses(t), t.arena.buffer());
+        write_program_addresses(program, addresses, streams_detail::all_sources(cfg, t), t.arena.buffer());
         workload.add_program(range, std::move(program));
         shared.emplace(range, std::move(addresses));
     }
@@ -960,8 +1067,8 @@ FlatRoutedExpertProgramFactory::cached_mesh_workload_t FlatRoutedExpertProgramFa
 }
 
 void FlatRoutedExpertProgramFactory::override_runtime_arguments(
-    cached_mesh_workload_t& cached, const FlatRoutedExpertParams&, const FlatRoutedExpertInputs& t, Tensor&) {
-    const auto sources = flat_source_addresses(t);
+    cached_mesh_workload_t& cached, const FlatRoutedExpertParams& cfg, const FlatRoutedExpertInputs& t, Tensor&) {
+    const auto sources = streams_detail::all_sources(cfg, t);
     for (auto& [range, sv] : cached.shared_variables) {
         write_program_addresses(cached.workload.get_programs().at(range), sv, sources, t.arena.buffer());
     }

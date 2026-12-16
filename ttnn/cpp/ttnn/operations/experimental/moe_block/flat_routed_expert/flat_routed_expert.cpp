@@ -168,6 +168,87 @@ ttnn::Tensor flat_routed_expert(
     return y;
 }
 
+ttnn::Tensor flat_routed_expert_streams(
+    const ttnn::Tensor& dispatched_buffer,
+    const ttnn::Tensor& expert_token_counts,
+    const ttnn::Tensor& expert_region_offsets,
+    const ttnn::Tensor& global_expert_ids,
+    const ttnn::Tensor& gate_up_weights,
+    const ttnn::Tensor& down_weights,
+    const ttnn::Tensor& done_words,
+    const ttnn::Tensor& global_expert_ids_b,
+    const ttnn::Tensor& gate_up_weights_b,
+    const ttnn::Tensor& down_weights_b,
+    const ttnn::Tensor& done_words_b,
+    uint32_t intermediate,
+    uint32_t max_tokens_per_expert,
+    uint32_t activation,
+    uint32_t pin,
+    bool y_row_major,
+    uint32_t math_fidelity,
+    const FlatLayoutOptions& layout,
+    const FlatLayoutOptions& layout_b) {
+    using namespace tt::tt_metal;
+    auto* device = dispatched_buffer.device();
+    FlatRoutedExpertConfig cfg = make_flat_routed_expert_config(
+        dispatched_buffer.logical_shape()[-1],
+        intermediate,
+        static_cast<uint32_t>(global_expert_ids.logical_volume()),
+        expert_token_counts.logical_shape()[-1],
+        max_tokens_per_expert,
+        gate_up_weights.dtype() == DataType::BFLOAT8_B,
+        pin,
+        layout);
+    cfg.activation = activation;
+    cfg.y_row_major = y_row_major;
+    cfg.math_fidelity = math_fidelity;
+    cfg.experts_b = static_cast<uint32_t>(global_expert_ids_b.logical_volume());
+    cfg.layout_b = layout_b;
+    FlatRoutedExpertConfig cfg_b = cfg;
+    cfg_b.experts_per_chip = cfg.experts_b;
+    cfg_b.layout = layout_b;
+    cfg_b.experts_b = 0;
+    const auto plan_a = flat_routed_expert_plan(*device, cfg);
+    const auto plan_b = flat_routed_expert_plan(*device, cfg_b);
+    // one arena over both streams' cores (disjoint rows), as deep as the deeper plan's
+    auto cores = plan_a->arena_cores();
+    const auto cores_b = plan_b->arena_cores();
+    cores.insert(cores.end(), cores_b.begin(), cores_b.end());
+    const uint32_t tiles = std::max(plan_a->arena_tiles, plan_b->arena_tiles);
+    ttnn::Tensor arena = create_device_tensor(host_detail::l1_sharded_spec(cores, tiles * 32), device);
+    ttnn::Tensor words = create_device_tensor(host_detail::scratch_specs(*plan_a).second, device);
+    ttnn::Tensor words_b = create_device_tensor(host_detail::scratch_specs(*plan_b).second, device);
+    const ttnn::Tensor y_output = ttnn::empty(
+        ttnn::Shape({dispatched_buffer.logical_shape()[-2], cfg.hidden}),
+        y_row_major ? DataType::BFLOAT16 : DataType::BFLOAT8_B,
+        y_row_major ? Layout::ROW_MAJOR : Layout::TILE,
+        device,
+        MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM});
+    auto y = ttnn::prim::moe_block_flat_routed_expert(
+        cfg,
+        FlatRoutedExpertInputs{
+            .x = dispatched_buffer,
+            .counts = expert_token_counts,
+            .regions = expert_region_offsets,
+            .global_expert_ids = global_expert_ids,
+            .gate_up_weights = gate_up_weights,
+            .down_weights = down_weights,
+            .done_words = done_words,
+            .arena = arena,
+            .words = words,
+            .output = y_output,
+            .token_index = std::nullopt,
+            .global_expert_ids_b = global_expert_ids_b,
+            .gate_up_weights_b = gate_up_weights_b,
+            .down_weights_b = down_weights_b,
+            .done_words_b = done_words_b,
+            .words_b = words_b});
+    arena.deallocate(true);
+    words.deallocate(true);
+    words_b.deallocate(true);
+    return y;
+}
+
 FlatRoutedExpertResources ensure_flat_routed_expert_resources(
     MoEBlockResources& resources, const FlatRoutedExpertConfig& config) {
     auto& mesh_device = resources.mesh_device();

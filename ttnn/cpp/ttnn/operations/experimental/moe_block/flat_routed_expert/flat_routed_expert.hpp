@@ -71,6 +71,29 @@ ttnn::Tensor flat_routed_expert(
 
 // What a caller composing the flat expert into its own program (flat_program.hpp) takes from the MoE block's
 // resources: the plan and the persistent done words and relay words (holding the x-ready word).
+// RESEARCH (expert streams): two streams of local experts in one program, stream A laid out by `layout` (its rows),
+// stream B by `layout_b`; x, counts, regions and y shared (each expert writes its own rows), one arena over both.
+ttnn::Tensor flat_routed_expert_streams(
+    const ttnn::Tensor& dispatched_buffer,
+    const ttnn::Tensor& expert_token_counts,
+    const ttnn::Tensor& expert_region_offsets,
+    const ttnn::Tensor& global_expert_ids,
+    const ttnn::Tensor& gate_up_weights,
+    const ttnn::Tensor& down_weights,
+    const ttnn::Tensor& done_words,
+    const ttnn::Tensor& global_expert_ids_b,
+    const ttnn::Tensor& gate_up_weights_b,
+    const ttnn::Tensor& down_weights_b,
+    const ttnn::Tensor& done_words_b,
+    uint32_t intermediate,
+    uint32_t max_tokens_per_expert,
+    uint32_t activation,
+    uint32_t pin,
+    bool y_row_major,
+    uint32_t math_fidelity,
+    const FlatLayoutOptions& layout,
+    const FlatLayoutOptions& layout_b);
+
 struct FlatRoutedExpertResources {
     std::shared_ptr<const FlatRoutedExpertPlan> plan;
     ttnn::Tensor done_words;
