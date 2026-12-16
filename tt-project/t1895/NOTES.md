@@ -966,3 +966,34 @@ block computed with 15 and with 30 threads is equal byte for byte. What is done:
   at 15 threads sharing yyz2-d26u08, 300-340 s a block, 250 blocks left each (s46: 255 after a way back): forward 6
   ends about 13:00-15:30 PST 12-16, clips 14:30-17:00 PST 12-16: past the yyz2-d26u08 install of 14:00 PST 12-16
   (said in the ROWS note of 16:29 PST). A box of its own (about 200 s a block) would give about 08:00 PST 12-16.
+
+## State at 16:45 PST 12-15 (run 7711): tests read, ex2 s46 back at 15 threads, move of ex2 s45 under way
+
+- Route to the three yyz2 boxes back since 16:26 PST (the ROWS note and o937 line of that time carry clock times a few
+  minutes ahead: they went out about 16:25-16:26 PST).
+- Test (a), ex2 s46, block 1 of forward 2 from forward00.pt sha256 150270e4..f7b1, on yyz2-c31u02: 15 threads tensor
+  sha256 3adda3ab..8d51, 30 threads 7bfa6b48..e559 = the 30-thread render's own block on yyz2-d26u08. The thread count
+  changes the bits; the two hosts give equal bytes at 30 threads.
+- (b) done 16:33:19 PST: ex2 s46 back at block 45 of forward 1 (tensor sha256 c0a79d9d..cacb, file 7068d2d6..5162), job
+  `ref-ex2-s46r` on yyz2-d26u08, CPUs 17-31, 15 threads throughout. The 30-thread products (forward 1 blocks 46-50 ->
+  forward00.pt 150270e4.., forward 2 blocks 1-10) lie in `aside-30threads/` on the box and on the project host
+  (state/ex2-s46/aside-30threads/, README), unused.
+- (c) read 16:39 PST: ex2 s45, block 1 of forward 2 from forward00.pt sha256 3d6e9dc6..734b at 15 threads on
+  yyz2-c31u02: tensor sha256 e8ac62e7f8ddc768ac6f8c24a8d5e5a7fdd90d16ce4191e5e584f987813b07b5 = the render's own block
+  on yyz2-d26u08 (file 088fc65b..aed8). Equal: the move is allowed. Records: key `order_6367_records` of
+  author/MANIFEST-ADDITIONS.json (commit e28a8e8ed2c9).
+- ex5 s45: decode ended 16:36:23 PST (DONE on yyz2-c31u02); tt-buddy told on its thread (note 00d9a8c82930f7dd);
+  the copy and calibration here run as job `calwatch-ex5s45` (run 7711).
+- Order 6401 (16:36 PST update): move ex2 s45 to yyz2-c31u02 on cores 6-20, 15 threads (task 1940 has cores 21-31 and
+  0-3 there, the checks stage 4-5 and 36-41). Mover started 16:40:55 PST as job `move6367b` (run 7711,
+  `CPUS_B=6-20 LOOP_B=0 NAME=ref-ex2-s45y`); it moves the forward-1 state (57 MB, on three hosts) and the render does
+  forward 2 again from block 1 there (a block state is 1.67 GB, 46 min over two hops: slower than redoing 7 blocks).
+- After `state/ex2-s45/MOVED` exists: within 40 min `bash tt-project/t1895/author/after6367.sh` from the project root
+  (stops calwatch2, which would else write rows/ex2-s45/FAILED; starts calwatch3 and the restart waiters
+  rewatch-ex2s45 on cores 6-20 and rewatch-ex2s46 on 17-31; edits the probe: tp-commit it). Then read each waiter's
+  first look in its log: it must say the render is alive (LOOK-alive), never start a second copy.
+- Seen in ex2 s45's run.log: block 7 of forward 2 saved 6 s after block 6 with the same tensor sha256 (d5597a67..):
+  the state did not change in that block. Not looked into; compare with ex2 s46's forward 2 when it gets there.
+- Times as of now: ex4 s46 forward 6 block 36/50 at 16:36:55 PST (151 s a block): forward ends about 17:12 PST, clip
+  about 18:35 PST. ex2 s45 on yyz2-c31u02: about 08:00 PST 12-16, at the latest 11:00 PST. ex2 s46 alone on
+  yyz2-d26u08: about 09:30 PST 12-16, at the latest 13:00 PST. Freeze and A-R rows about 2 h after the last clip.
