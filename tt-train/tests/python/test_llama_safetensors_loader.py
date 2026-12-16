@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import ml_dtypes
 import numpy as np
@@ -187,17 +188,6 @@ class TestFuseGateUp:
         got_gate, got_up = unfuse(fused, [intermediate, intermediate], tp_size)
         assert np.array_equal(got_gate, gate), "gate rows scrambled"
         assert np.array_equal(got_up, up), "up rows scrambled"
-
-
-class HeadersOnly:
-    """A fake checkpoint with shapes but no data, so any attempt to read a tensor fails."""
-
-    def __init__(self, shapes: dict[str, tuple[int, ...]]) -> None:
-        self._shapes = shapes
-        self.names = frozenset(shapes)
-
-    def shape(self, name: str) -> tuple[int, ...]:
-        return self._shapes[name]
 
 
 class TestHelpers:
@@ -539,24 +529,23 @@ class TestSources:
 
     def test_a_missing_source_names_its_parameter(self, expect_error):
         spec = self.spec(WeightTyingType.Disabled)
-        headers = HeadersOnly(dict.fromkeys(set(spec.target_names) - {"model.layers.0.mlp.up_proj.weight"}, (1, 1)))
+        present = frozenset(spec.target_names) - {"model.layers.0.mlp.up_proj.weight"}
         with expect_error(RuntimeError, r"blocks/0/mlp/w_gate_up/weight: the checkpoint has no .*up_proj.weight"):
             _check_missing_sources(
-                headers, spec.rules, lambda n: n if n in headers.names else None, tied_embeddings=spec.tied_embeddings
+                spec.rules, lambda n: n if n in present else None, tied_embeddings=spec.tied_embeddings
             )
 
     def test_tied_checkpoint_on_an_untied_model_says_to_tie_and_alias_resolves_it(self, expect_error):
         spec = self.spec(WeightTyingType.Disabled)
-        headers = HeadersOnly(dict.fromkeys(set(spec.target_names) - {"lm_head.weight"}, (1, 1)))
+        present = frozenset(spec.target_names) - {"lm_head.weight"}
         with expect_error(RuntimeError, "weight_tying=Enabled.*aliases"):
             _check_missing_sources(
-                headers, spec.rules, lambda n: n if n in headers.names else None, tied_embeddings=spec.tied_embeddings
+                spec.rules, lambda n: n if n in present else None, tied_embeddings=spec.tied_embeddings
             )
         aliases = {"lm_head.weight": "model.embed_tokens.weight"}
         resolved = _check_missing_sources(
-            headers,
             spec.rules,
-            lambda n: n if n in headers.names else (aliases.get(n) if aliases.get(n) in headers.names else None),
+            lambda n: n if n in present else (aliases.get(n) if aliases.get(n) in present else None),
             tied_embeddings=spec.tied_embeddings,
         )
         assert resolved["lm_head.weight"] == "model.embed_tokens.weight"
@@ -1580,6 +1569,8 @@ class TestLoad:
         *,
         dtypes: dict[str, str] | None = None,
         tied_aliases: dict[str, tuple[str, ...]] | None = None,
+        tp_splits: dict[str, tuple[int, ...]] | None = None,
+        transforms: dict[str, Any] | None = None,
         spec_fn=None,
         has_hf_spec: bool = True,
     ):
@@ -1605,8 +1596,8 @@ class TestLoad:
                 layout="TILE",
                 label=label,
                 local_shape=shape,
-                transform=dcp.Identity(),
-                tp_split=(1,) * len(shape),
+                transform=(transforms or {}).get(name, dcp.Identity()),
+                tp_split=(tp_splits or {}).get(name, (1,) * len(shape)),
                 live_keys=live_keys,
             )
             live_tensors.append(LiveTensor(key=f"model/{name}", tensor=None, info=tinfo, fused_name=False))
@@ -1764,7 +1755,7 @@ class TestLoad:
         )
         assert hf_format.load(model, tmp_path, spec=override_rules_spec).loaded == ("p1",)
 
-        # slice_rows rejects non-1-to-1 / transformed / 1-D / short checkpoint; allow_row_padding rejects 1-D.
+        # slice_rows rejects non-1-to-1 / stack_dim0 / transformed / 1-D / short / col-mismatch; allow_row_padding rejects 1-D.
         d_guards = tmp_path / "guards"
         d_guards.mkdir()
         save_checkpoint(
@@ -1772,27 +1763,73 @@ class TestLoad:
             {
                 "v1d": np.ones(4, np.float32),
                 "short2d": np.ones((2, 2), np.float32),
+                "badcol2d": np.ones((6, 3), np.float32),
                 "tr2d": np.ones((2, 4), np.float32),
+                "s3d": np.ones((1, 4, 2), np.float32),
+                "f0": np.ones((2, 2), np.float32),
+                "f1": np.ones((2, 2), np.float32),
             },
         )
         m_g, _, _, _ = self._stub_model(
-            monkeypatch, {"p1d": (1, 1, 1, 4), "p2d": (1, 1, 4, 2), "ptr": (1, 1, 4, 2)}, has_hf_spec=False
+            monkeypatch,
+            {
+                "p1d": (1, 1, 1, 4),
+                "p2d": (1, 1, 4, 2),
+                "ptr": (1, 1, 4, 2),
+                "pcol": (1, 1, 4, 2),
+                "pfused": (1, 1, 4, 2),
+            },
+            has_hf_spec=False,
         )
         g_spec = HfSpec(
             rules=(
                 WeightRule.one_to_one("p1d", "v1d", (4,)),
                 WeightRule.one_to_one("p2d", "short2d", (4, 2)),
                 WeightRule.one_to_one("ptr", "tr2d", (2, 4), transforms=(Transpose(),)),
+                WeightRule.one_to_one("pcol", "badcol2d", (4, 2)),
+                WeightRule.fuse("pfused", (TensorRef("f0", (2, 2)), TensorRef("f1", (2, 2)))),
             )
         )
         with expect_error(ValueError, "1-to-1 untransformed 2-D"):
             hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("p1d",))
         with expect_error(ValueError, "1-to-1 untransformed 2-D"):
             hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("ptr",))
+        with expect_error(ValueError, "1-to-1 untransformed 2-D"):
+            hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("pfused",))
         with expect_error(RuntimeError, r"implies \[>= 4, 2\]"):
             hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("p2d",))
+        with expect_error(RuntimeError, r"badcol2d: has shape \[6, 3\]; the model's config implies \[>= 4, 2\]"):
+            hf_format.load(
+                m_g,
+                d_guards,
+                spec=HfSpec(rules=(WeightRule.one_to_one("pcol", "badcol2d", (4, 2)),)),
+                slice_rows=("pcol",),
+            )
         with expect_error(ValueError, "supports only 2-D"):
             hf_format.load(m_g, d_guards, spec=g_spec, allow_row_padding=("p1d",))
+
+        # stack_dim0 single-ref rule changes rank (2-D <-> 3-D) and must be refused by slice_rows before placement.
+        m_stack, _, reshard_stack, _ = self._stub_model(monkeypatch, {"p2d": (1, 1, 4, 2)}, has_hf_spec=False)
+        stack_rule = WeightRule(
+            ttml=GroupLayout((TensorRef("p2d", (4, 2)),), "stack_dim0"),
+            target=GroupLayout((TensorRef("s3d", (1, 4, 2)),), "single"),
+        )
+        with expect_error(ValueError, "1-to-1 untransformed 2-D"):
+            hf_format.load(m_stack, d_guards, spec=HfSpec(rules=(stack_rule,)), slice_rows=("p2d",))
+        assert reshard_stack[0] == 0
+
+        # check_fused_layout refusal inside hf.load runs after reshard and BEFORE clearing _cached_shards or writing.
+        m_fused, placed_fused, reshard_fused, cached_fused = self._stub_model(
+            monkeypatch,
+            {"pfused": (1, 1, 4, 2)},
+            tp_splits={"pfused": (1, 1, 2, 1)},
+            transforms={"pfused": dcp.Identity()},
+            has_hf_spec=False,
+        )
+        fused_spec = HfSpec(rules=(WeightRule.fuse("pfused", (TensorRef("f0", (2, 2)), TensorRef("f1", (2, 2)))),))
+        with expect_error(ValueError, "fused_segments and the model's HF spec disagree"):
+            hf_format.load(m_fused, d_guards, spec=fused_spec)
+        assert reshard_fused[0] == 1 and cached_fused and not placed_fused
 
     def test_loads_n_to_1_split_rule_and_nm_repack_through_hf_load(self, tmp_path, monkeypatch):
         """``hf.load`` streams target-fused (N TTML <-> 1 HF) and N <-> M rules directly through DCP."""
@@ -1950,7 +1987,7 @@ class TestLoad:
             hf_format.load(model, tmp_path, spec=dup_spec)
 
     def test_validation_errors_reshard_ordering_and_write_nothing(self, tmp_path, monkeypatch, expect_error):
-        # Non-float tensor via HfCheckpoint(..., allowed_dtypes=None) is still refused before reshard.
+        # Non-float tensor via HfCheckpoint(..., allowed_dtypes=None) is still refused before reshard (both mapped and tied head).
         save_checkpoint(tmp_path, {"a": np.zeros((4, 2), np.int8)})
         spec = HfSpec(rules=(WeightRule.one_to_one("p1", "a", (4, 2)),))
         model, placed, reshard_calls, cached_shards = self._stub_model(
@@ -1960,6 +1997,31 @@ class TestLoad:
             with expect_error(RuntimeError, "stored as I8"):
                 hf_format.load(model, ckpt)
         assert reshard_calls[0] == 0 and cached_shards and not placed
+
+        d_tied_i8 = tmp_path / "tied_i8"
+        d_tied_i8.mkdir()
+        save_checkpoint(d_tied_i8, {"embed": np.ones((4, 2), np.float32), "head": np.zeros((4, 2), np.int8)})
+        tied_i8_spec = HfSpec(rules=(WeightRule.one_to_one("p1", "embed", (4, 2)),), tied_embeddings=("embed", "head"))
+        with HfCheckpoint(d_tied_i8, allowed_dtypes=None) as ckpt:
+            with expect_error(RuntimeError, "stored as I8"):
+                hf_format.load(model, ckpt, spec=tied_i8_spec)
+        assert reshard_calls[0] == 0 and cached_shards and not placed
+
+        # Direct checkpoint hit wins over aliases, and tied aliases work in allow_row_padding / slice_rows.
+        d_alias_prio = tmp_path / "alias_prio"
+        d_alias_prio.mkdir()
+        w_direct = np.full((6, 2), 7.0, np.float32)
+        w_fallback = np.full((6, 2), 9.0, np.float32)
+        save_checkpoint(d_alias_prio, {"direct": w_direct, "fallback": w_fallback})
+        m_ap, placed_ap, _, _ = self._stub_model(
+            monkeypatch,
+            {"emb": (1, 1, 8, 2)},
+            tied_aliases={"emb": ("head_alias",)},
+            has_hf_spec=False,
+        )
+        ap_spec = HfSpec(rules=(WeightRule.one_to_one("emb", "direct", (4, 2)),), aliases={"direct": "fallback"})
+        hf_format.load(m_ap, d_alias_prio, spec=ap_spec, allow_row_padding=("head_alias",), slice_rows=("head_alias",))
+        assert np.all(placed_ap["emb"].reshape(8, 2)[:4] == 7.0) and np.all(placed_ap["emb"].reshape(8, 2)[4:] == 0.0)
 
         # Unsupported live parameter dtype (I32) fails after reshard and BEFORE clearing _cached_shards.
         d_f32 = tmp_path / "f32"
@@ -2002,11 +2064,13 @@ class TestLoad:
 
     def test_multirank_loopback_happy_path_and_disagreement(self, tmp_path, monkeypatch):
         """Two-rank in-process Group exercises multi-rank agreement, content CRC, symlinks, CustomTransform,
-        coordinated phase failures, and single-rank ``ranks=[0]`` loading (GRPO remote rollout)."""
+        coordinated phase failures, partial-load notes, and single-rank ``ranks=[0]`` loading (GRPO remote rollout)."""
+        import dataclasses
+        import functools
         import threading
-        from thread_ranks import _run_ranks
+        from thread_ranks import run_ranks
         from ttml.distributed_checkpointing import _canonical as canonical_mod
-        from ttml.distributed_checkpointing._state_dict import LiveTensor
+        from ttml.formats import TensorTransform
         from ttml.formats.hf import _reader as reader_mod
 
         d1 = tmp_path / "d1"
@@ -2024,60 +2088,27 @@ class TestLoad:
                 WeightRule.one_to_one("p2", "b", (4, 2)),
             )
         )
-        label = dcp.Label.normalized([dcp.Placement.replicate()], [1], [(0,)], rank=4)
-        live_tensors = [
-            LiveTensor(
-                key=f"model/{n}",
-                tensor=None,
-                info=dcp.TensorInfo(
-                    key=f"model/{n}",
-                    role="param",
-                    dtype="F32",
-                    layout="TILE",
-                    label=label,
-                    local_shape=(1, 1, 4, 2),
-                    transform=dcp.Identity(),
-                    tp_split=(1, 1, 1, 1),
-                    live_keys=(f"model/{n}",),
-                ),
-                fused_name=False,
-            )
-            for n in ("p1", "p2")
-        ]
+        model, _, _, _ = self._stub_model(
+            monkeypatch, {"p1": (1, 1, 4, 2), "p2": (1, 1, 4, 2)}, spec_fn=lambda _n: spec
+        )
         tls = threading.local()
         reshards = [0, 0]
 
         monkeypatch.setattr(canonical_mod, "current_group", lambda: tls.group)
         monkeypatch.setattr(
             canonical_mod,
-            "collect_model_names",
-            lambda _m, include_buffers=False: (("p1", "p2"), {"p1": "p1", "p2": "p2"}),
-        )
-        monkeypatch.setattr(
-            canonical_mod,
             "reshard_fsdp_modules",
             lambda _m: (reshards.__setitem__(tls.rank, reshards[tls.rank] + 1), [])[1],
         )
-        monkeypatch.setattr(canonical_mod, "collect_model", lambda _m: live_tensors)
-        monkeypatch.setattr(canonical_mod, "mesh_device", lambda: SimpleNamespace(shape=(1,)))
-        monkeypatch.setattr(canonical_mod, "local_coords", lambda: [(0,)])
         monkeypatch.setattr(canonical_mod, "_place", lambda lt, shards, dev, loc: None)
-        monkeypatch.setattr(canonical_mod, "check_label_unchanged", lambda lt, when: None)
 
-        class M:
-            config = SimpleNamespace()
-
-            @classmethod
-            def hf_spec(cls, _cfg, names=None):
-                return spec
-
-        def run_two(dirs):
+        def run_two(dirs, *, override_spec=None):
             def body(group, _fake):
                 tls.rank = group.rank
                 tls.group = group
-                return hf_format.load(M(), dirs[group.rank])
+                return hf_format.load(model, dirs[group.rank], spec=override_spec)
 
-            return _run_ranks(2, body)
+            return run_ranks(2, body)
 
         ok_res, ok_err = run_two([d1, d1])
         assert not ok_err and all(val.loaded == ("p1", "p2") for val in ok_res.values()), (ok_res, ok_err)
@@ -2085,7 +2116,10 @@ class TestLoad:
         # Ranks disagreeing on checkpoint directory stop BEFORE FSDP reshard.
         reshards[:] = [0, 0]
         _, dis_err = run_two([d1, d2])
-        assert set(dis_err) == {0, 1} and all(isinstance(v, dcp.CheckpointError) for v in dis_err.values()), dis_err
+        assert set(dis_err) == {0, 1} and all(
+            isinstance(v, dcp.CheckpointError) and "the HF checkpoint and load options" in str(v)
+            for v in dis_err.values()
+        ), dis_err
         assert reshards == [0, 0]
 
         # Same logical path with different tensor bytes (stale local copy on rank 1) is caught by post-place CRC.
@@ -2094,9 +2128,9 @@ class TestLoad:
             tls.group = group
             with HfCheckpoint(d1 if group.rank == 0 else d2) as ckpt:
                 ckpt._directory = "/shared/logical/ckpt"
-                return hf_format.load(M(), ckpt)
+                return hf_format.load(model, ckpt)
 
-        _, crc_err = _run_ranks(2, same_path_diff_bytes)
+        _, crc_err = run_ranks(2, same_path_diff_bytes)
         assert set(crc_err) == {0, 1} and all(
             isinstance(v, dcp.CheckpointError) and "streamed tensor contents" in str(v) for v in crc_err.values()
         ), crc_err
@@ -2115,38 +2149,95 @@ class TestLoad:
             tls.group = group
             with HfCheckpoint(d1 if group.rank == 0 else d1_copy) as ckpt:
                 ckpt._directory = str(link_dir)
-                return hf_format.load(M(), ckpt)
+                return hf_format.load(model, ckpt)
 
-        sym_res, sym_err = _run_ranks(2, symlink_same_logical)
+        sym_res, sym_err = run_ranks(2, symlink_same_logical)
         assert not sym_err and all(val.loaded == ("p1", "p2") for val in sym_res.values()), (sym_res, sym_err)
 
-        # CustomTransform agreement sig is process-stable (including functools.partial wrapping callables & containers).
-        import functools
-
+        # Process-stable transform & arg signatures: CustomTransform (with partial, Mapping, circular list, big ndarray),
+        # dataclass transform holding a callable, plain non-dataclass TensorTransform, and 2-rank hf.load with CustomTransform.
         def make_ct():
             def helper(x):
                 return x
 
-            def fwd(fn, bag, x, *, opts):
+            def fwd(fn, bag, x, *, opts, mapping):
                 return fn(x)
 
             def inv(x):
                 return x
 
-            return CustomTransform(functools.partial(fwd, helper, [helper], opts={1, "a", helper}), inv)
+            return CustomTransform(
+                functools.partial(fwd, helper, [helper], opts={1, "a", helper}, mapping={"k": helper, 1: 2}), inv
+            )
 
         r_a = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(make_ct(),))
         r_b = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(make_ct(),))
         assert reader_mod._rule_agreement_sig(r_a) == reader_mod._rule_agreement_sig(r_b)
         assert "0x" not in str(reader_mod._rule_agreement_sig(r_a))
 
+        @dataclasses.dataclass(frozen=True)
+        class _DcTransform(TensorTransform):
+            fn: Any
+
+            def forward_np(self, x):
+                return self.fn(x)
+
+            def inverse_np(self, x):
+                return self.fn(x)
+
+        class _PlainTransform(TensorTransform):
+            def forward_np(self, x):
+                return x
+
+            def inverse_np(self, x):
+                return x
+
+        assert "0x" not in str(reader_mod._transform_sig(_DcTransform(make_ct().to_target)))
+        assert reader_mod._transform_sig(_PlainTransform()) == reader_mod._transform_sig(_PlainTransform())
+        cyc: list[Any] = []
+        cyc.append(cyc)
+        assert "cycle" in str(reader_mod._arg_sig(cyc))
+        big1 = np.zeros(2000, dtype=np.float32)
+        big2 = big1.copy()
+        big2[1000] = 999.0
+        assert reader_mod._arg_sig(big1) != reader_mod._arg_sig(big2)
+
+        def run_two_custom(group, _fake):
+            tls.rank = group.rank
+            tls.group = group
+            ct_spec = HfSpec(
+                rules=(
+                    WeightRule.one_to_one("p1", "a", (4, 2), transforms=(make_ct(),)),
+                    WeightRule.one_to_one("p2", "b", (4, 2)),
+                )
+            )
+            return hf_format.load(model, d1, spec=ct_spec)
+
+        ct_res, ct_err = run_ranks(2, run_two_custom)
+        assert not ct_err and all(val.loaded == ("p1", "p2") for val in ct_res.values()), (ct_res, ct_err)
+
         # Coordinated phase failure: rank 1 failing in prepare stops rank 0 too as CheckpointError.
         reshards[:] = [0, 0]
         _, phase_err = run_two([d1, tmp_path / "missing_rank1"])
         assert set(phase_err) == {0, 1} and all(
-            isinstance(v, dcp.CheckpointError) for v in phase_err.values()
+            isinstance(v, dcp.CheckpointError) and "FileNotFoundError" in str(v) for v in phase_err.values()
         ), phase_err
         assert reshards == [0, 0]
+
+        # Multi-rank mid-placement failure reports hf.load wording in placed_note on every rank.
+        def fail_rank1_p2(lt, shards, dev, loc):
+            if tls.rank == 1 and lt.key == "model/p2":
+                raise RuntimeError("rank1 device fault")
+
+        monkeypatch.setattr(canonical_mod, "_place", fail_rank1_p2)
+        _, part_err = run_two([d1, d1])
+        assert set(part_err) == {0, 1} and all(
+            isinstance(v, dcp.CheckpointError)
+            and "hf.load failed at p2 after 1 of 2 parameters were loaded" in str(v)
+            and "rank 0 had loaded 2 of 2 parameters" in str(v)
+            for v in part_err.values()
+        ), part_err
+        monkeypatch.setattr(canonical_mod, "_place", lambda lt, shards, dev, loc: None)
 
         # GRPO remote-rollout regression: 2-rank world where only rank 0 loads via load_from_safetensors(..., ranks=[0])
         # then sends handshake, while rank 1 blocks on recv_bytes without calling load.
@@ -2154,12 +2245,12 @@ class TestLoad:
             tls.rank = group.rank
             tls.group = group
             if group.rank == 0:
-                res = load_from_safetensors(M(), d1, ranks=[0])
+                res = load_from_safetensors(model, d1, ranks=[0])
                 group.transport.send_bytes(b"ready", 1)
                 return res.loaded
             return group.transport.recv_bytes(5, 0)
 
-        grpo_res, grpo_err = _run_ranks(2, grpo_remote_rollout)
+        grpo_res, grpo_err = run_ranks(2, grpo_remote_rollout)
         assert not grpo_err and grpo_res == {0: ("p1", "p2"), 1: b"ready"}, (grpo_res, grpo_err)
 
 
