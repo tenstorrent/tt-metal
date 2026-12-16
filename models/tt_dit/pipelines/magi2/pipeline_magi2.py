@@ -187,6 +187,20 @@ class Magi2Pipeline:
         self.audio_decoder = None
         self.timings: dict[str, float] = {}
 
+    def load(self, *, refine: bool = True, audio: bool = True) -> None:
+        """Every model a call needs that is not loaded yet, before any runs, in the order their transient load peaks
+        need: the audio decoder (its conv weights are prepared on device, up to 3 GiB at a time) and the VAE while
+        most of DRAM is free, then the DiTs."""
+        loads = [(self.text_encoder, self.load_text_encoder)]
+        if audio:
+            loads.append((self.audio_decoder, self.load_audio_decoder))
+        loads += [(self.vae, self.load_vae), (self.transformer, self.load_transformer)]
+        if refine:
+            loads.append((self.refiner, self.load_refiner))
+        for model, load in loads:
+            if model is None:
+                load()
+
     def _tokenizer(self):
         from tokenizers import Regex, pre_tokenizers
         from transformers import AutoTokenizer
@@ -390,9 +404,9 @@ class Magi2Pipeline:
             height_parallel=ParallelFactor(factor=shape[0], mesh_axis=0),
             width_parallel=ParallelFactor(factor=shape[1], mesh_axis=1),
         )
-        ccl = CCLManager(self.mesh_device, topology=ttnn.Topology.Linear)
+        self.vae_ccl = CCLManager(self.mesh_device, topology=ttnn.Topology.Linear)
         self.vae = TurboVAEDDecoder.from_config(self.vae_config, mesh_device=self.mesh_device,
-                                                parallel_config=parallel, ccl_manager=ccl)  # fmt: skip
+                                                parallel_config=parallel, ccl_manager=self.vae_ccl)  # fmt: skip
         if self.low_precision:
             self.vae.set_low_precision()
         ckpt = torch.load(os.path.join(d, "checkpoint.ckpt"), map_location="cpu", weights_only=False)
@@ -433,13 +447,19 @@ class Magi2Pipeline:
         total = sum(hi - lo for _, _, lo, hi in calls)
         video = torch.empty(total, z.shape[3] * 8 * p, z.shape[4] * 8 * p, self.vae.out_channels, dtype=torch.uint8)
         finishes, futures, off = [], [], 0  # `finishes` frees each chunk's device output on this thread
-        with ThreadPoolExecutor(max_workers=VAE_COPY_THREADS) as copy_pool, ThreadPoolExecutor(max_workers=2) as pool:
+        # the decode's neighbor-pad buffers are freed at its end: made again on the next call
+        with (
+            self.vae_ccl.transient_ping_pong_buffers(),
+            ThreadPoolExecutor(max_workers=VAE_COPY_THREADS) as copy_pool,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
             for zc, is_first, lo, hi in calls:
                 finishes.append(self.vae.start_async(zc, is_first_chunk=is_first, keep=(lo, hi)))
                 futures.append(pool.submit(finishes[-1], video[off : off + hi - lo], copy_pool))
                 off += hi - lo
             for f in futures:
                 f.result()
+            ttnn.synchronize_device(self.mesh_device)  # nothing in flight reads the buffers the scope frees
         if pad:
             video = video[: -pad * 4]
         self.timings["vae_decode_s"] = time.time() - t0
@@ -484,26 +504,19 @@ class Magi2Pipeline:
         """prompt -> {"video": uint8 (T, H, W, 3) at "fps", "video_latent", "audio_latent"[, "preview_latent"]
         [, "audio" float32 (samples, 2), "audio_sample_rate"]}. With `refine` (the production run) the video is the
         refiner's 1920x1088 at twice the preview frame rate and `preview_latent` holds the preview's latent; without,
-        the preview's 896x512. Models not loaded yet are loaded and stay loaded for the next call."""
+        the preview's 896x512. Models not loaded yet are loaded first (`load`) and stay loaded for the next call."""
+        self.load(refine=refine, audio=decode_audio)
         if self.null_text is None:
             text, self.null_text = self.encode_prompts([prompt, NEGATIVE_PROMPT])
         else:
             (text,) = self.encode_prompts([prompt])
         null_text = self.null_text
-        if self.transformer is None:
-            self.load_transformer()
         latent, audio = self.sample(text, null_text, seed=seed)
         result = {"fps": self.config.fps, "audio_latent": audio}
         if refine:
-            if self.refiner is None:
-                self.load_refiner()
             result["preview_latent"], latent = latent, self.refine(latent, text, null_text, seed=seed)
             result["fps"] = 2 * self.config.fps
-        if self.vae is None:
-            self.load_vae()
         result["video"], result["video_latent"] = self.decode_video(latent), latent
         if decode_audio:
-            if self.audio_decoder is None:
-                self.load_audio_decoder()
             result["audio"], result["audio_sample_rate"] = self.decode_audio(audio), self.audio_sample_rate
         return result
