@@ -7995,6 +7995,24 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
   1D +0.14 %; native-sharded 0); 18 picks change configuration (none mode): the 20 of before less glx
   q27_gateup_p4k prep and glx sub84_m1024 inplace, which PRV's pricing already moved. Job B's trees (269f / cd20)
   predate the merge.
+- **Item 4 options priced (offline, study hooks, default prices unchanged: 830-run identity against `krn/out_p/mrg`).**
+  `RD1_IN0N0=1` (option (a)): the 1D in0 pages read whole on NoC0 by the sender core's RISCV_0, which also issues that
+  core's in1 reads (iss0 += IL_ISS0 + IL_ISS x ibw x pcn, or the strip reader's iss1), handed to RISCV_1 through the in0
+  CB after one poll (C_ISS_FLOOR), multicast on NoC1; the in0 pages join every bank's NoC0 door slots (the busiest
+  bank's share of Mt x Kt). `RD1_IN0N0=2`: a bound, the sender's own in1 issue left out (a sender core with no weight
+  columns). `RD1_ILH=1` (option (c)): each cross-door tile as two halves (544 + 544 B). With `1D_ILDOOR=1` and
+  IL_DOORSLOT the per-door bound charges each read max(door_read_floor(bytes), bytes at CH_GBPS). Under the bit
+  (RD1_SPLIT 2, RD1_WS 28, RD1_IL, IL_DOORSLOT; `krn/out_p/i4_*`), il_q27_inproj_m128 inplace, QB2 / Galaxy us:
+  default 55.59 / 76.11; bit 64.88 / 82.87; (a) 63.05 / 80.51 (QB2 bound by the cross door's 1024 + 64 pieces in the
+  slot model, 61.70 with the cross tiles whole; Galaxy by RISCV_0's in0 + in1 issue, 3.7 k against 2.3 k cycles per
+  block); (c) 64.88 / 82.87 (no change: in the slot model a half costs a slot like the 64 B piece; under the measured
+  floor 544 + 544 is ~35.7 cycles against ~37.6 for 1024 + 64, but the cross door then does not bind; RDP 285845 measured
+  1024 + 64 at ~42 cycles a tile at one door, the slot model's 42.9; 544 B is not measured); (a) with a dedicated
+  sender (bound) 63.05 / 76.99. Projected over tt with INT4's ratios: (a) 1.040 / 1.037, (c) 1.070 / 1.067: neither
+  brings the cell under tt; release-wide only this cell newly crosses (margin.py, min of bit and (a): 1D max +13.4 %).
+  Per-core map for (a): sender RISCV_0 NoC0 (in1 + in0 reads, EP_NOC0 doors), RISCV_1 NoC1 (multicast, credits, posted
+  writes + fence; no DRAM read inside the open multicast); receivers RISCV_0 NoC0 (own-side il), RISCV_1 NoC1 (in0
+  receive, cross reads <= 1 KiB, posted writes + fence); TRISCs none: no two RISCs of a core on one NoC.
 
 ### 2.42 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
 
