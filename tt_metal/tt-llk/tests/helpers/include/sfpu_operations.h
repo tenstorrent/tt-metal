@@ -1753,7 +1753,7 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     {
         // BinaryOps without a dedicated SfpuType use the baseline binary init
         // (config reg + counter reset).
-        SFPU_BINARY_INIT_FN(add1, sfpu_binary_init, (APPROXIMATION_MODE, BINOP));
+        SFPU_BINARY_INIT_FN(add1, sfpu_binary_init, (APPROXIMATION_MODE, BINOP, DST_ACCUM_MODE));
     }
     else if constexpr (BINOP == BinaryOp::POW)
     {

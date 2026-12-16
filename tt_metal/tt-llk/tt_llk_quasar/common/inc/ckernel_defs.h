@@ -124,6 +124,7 @@ enum class BinaryOp : std::uint8_t
     REQUANT_INT8_IN_UINT8_OUT,
     REQUANT_INT8_IN_INT8_OUT,
     DEQUANT_INT8,
+    XLOGY,
 };
 
 enum class DataLayout
