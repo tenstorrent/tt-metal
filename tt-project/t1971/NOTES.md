@@ -851,3 +851,45 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
 - Wake probe: `bash tt-project/t1971/probe-8065.sh` (0 once out/j17/done-fl6s exists or chain c9 or the poster ended).
 - Left after that: VERDICT fl6; the picker cells' sound rows; CPU rows of list b once a route exists; blind
   (label-free) sheets for any later look; the final per-cell table and the chat message.
+
+## State 14:41 PST 12-16 (run 8115): urgent update of 14:33 PST (stall of the CPU motion rows)
+
+- Cause of the stall: one `fasth3-score --list` run scores its clips one after another by design (the script: "A call
+  never starts clips in parallel"), so list run `t1971-cpu-blx04` (run 8065) used one of the project host's four
+  scoring places. No place was lost, no clip failed, and the reader `cpurows1971.py` misses no row.
+- Seconds a clip, measured in tt-project/state/runs/8065/t1971-cpu-blx04.log (one process, 2 threads, nice 19):
+  motion_smoothness on a 10 s clip 968, 964, 845, 782, 793, 770 s; background_consistency on a 15 s clip 40-108 s.
+  Estimates: motion on a 6 s clip about 500 s, on a 15 s clip about 1250 s, on a 5 s clip about 450 s.
+- Clips scored per cell at 14:40 PST (motion_smoothness, six clips a cell):
+  | cell | scored | row |
+  |---|---|---|
+  | fl10p4 | 6 of 6 | posted 14:38 PST ('ROWS lcm cells CPU rescore, 4'): off 0.99372, on 0.99368, bar 0.99350: pass |
+  | st6 | 0 of 6, first clip started 14:38 PST | serial: about 15:30 PST; with four places: about 20 min after the gate opens |
+  | fl15 | 0 of 6 (background 6 of 6, posted, pass) | serial: about 17:35 PST; four places from st6's end: about 45 min after |
+  | tx5 | 0 of 6 | after fl15 |
+  | st5 | 2 of 6 (off s42, s43) | after tx5 |
+- Fix started 14:35 PST: three more list runs on the same list file (a list run skips a clip that is scored or that
+  another list run holds, so the four runs share the list in its order: fl10p4, st6 motion, fl15 background, fl15
+  motion, tx5, st5):
+  `ttp detach t1971-cpu-blx04-{b,c,d} --cores 2 -- tt-project/harness/bin/fasth3-score --blx04 "<reason>" --local
+  --list /home/smarton/fasth3/data/t1971/score/list-blx04-a.txt` (run 8115; logs and .rc in
+  tt-project/state/runs/8115/). They have not started a clip yet: `ttp detach`'s users-first gate
+  (`ttp occupancy --wait --step test`) holds them while a real user's stream runs on blx04 (stream clip 16633 at
+  14:35 PST, still live at 14:39 PST). The gate is left as it is; each run looks again every 15 s and starts by itself.
+- No other route at 14:39 PST: `fasth3-score-bean up` exits 75 (yyz2-d26u08, yyz2-c31u02 and yyz2-c21u08 do not
+  answer, rc 255: the route through f201 is down), and harness/bin/fasth3-score-nodes.txt lists no exabox node.
+- Chain c9 (unchanged by this run): j18 done 13:29 PST (job 195); j17 try 1 (job 202) ended 14:01 PST with exit 7
+  after st6s and fl15s; the submit of j17.2 (fl6s, the loudness re-read) has been refused 68 times through 14:39 PST
+  ("blx04 held by a live stream"); it retries by itself. j19 follows.
+- Poster `t1971-post` (pid 290548, run 8065) alive; posted so far: snd-fl10p4s 13:30, snd-st6s 13:58, snd-fl15s 14:02,
+  cpu-fl10p4 14:38 PST, all with code 0.
+- `finish-nine.sh` rerun 14:34 PST (t1971-dev-nine ended): /home/smarton/fasth3/data/t1971/read/digest-nine.txt now
+  has the device-backend VBench lines of seeds 45-50, 12 of 12 a cell (the 12:58 PST digest, without them, is
+  read/digest-nine-1258.txt). New: fl5p4 dynamic_degree on 0.8333 under its bar 1.0000 (miss); every other VBench
+  line of fl6, fl5p4, st5p4, st10p4 and tx10p4 passes on the device backend; the lines within 0.002 of their bar
+  (motion_smoothness in all five, background_consistency in fl5p4 and st5p4) need a CPU row and have no route.
+- Obligations o1030 and o1045: both show `received`.
+- Next: when st6's and fl15's motion rows are in, the poster sends them ('STOP fl15' if under its bar). After
+  out/j17/done-fl6s: `tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t1971/sound1971.py j17`,
+  check the `LOAD j17: refine_sound` line, then 'VERDICT fl6: go' or 'miss' by the written lines; the picker cells'
+  loudness from j18 and j19; 'VERDICT tx10p4: proposal' or 'miss'; the final table and the chat message.
