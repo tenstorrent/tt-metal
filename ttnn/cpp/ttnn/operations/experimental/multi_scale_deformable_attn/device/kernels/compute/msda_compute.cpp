@@ -31,23 +31,21 @@
 #include "api/compute/bcast.h"
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
-constexpr uint32_t input_cb_index = get_compile_time_arg_val(0);
-constexpr uint32_t scalar_cb_index = get_compile_time_arg_val(1);
-constexpr uint32_t output_cb_index = get_compile_time_arg_val(2);
-constexpr uint32_t reduction_size = get_compile_time_arg_val(3);  // = 4 * P
-constexpr uint32_t n_d_tiles = get_compile_time_arg_val(4);       // = ceil(D / 32)
+constexpr uint32_t reduction_size = get_arg(args::reduction_size);  // = 4 * P
+constexpr uint32_t n_d_tiles = get_arg(args::n_d_tiles);            // = ceil(D / 32)
 
 void kernel_main() {
-    const uint32_t num_output_tiles = get_arg_val<uint32_t>(0);
+    const uint32_t num_output_tiles = get_arg(args::num_output_tiles);
 
-    CircularBuffer input_cb(input_cb_index);
-    CircularBuffer scalar_cb(scalar_cb_index);
-    CircularBuffer output_cb(output_cb_index);
+    DataflowBuffer input_cb(dfb::input_tile);
+    DataflowBuffer scalar_cb(dfb::scalar_tile);
+    DataflowBuffer output_cb(dfb::output_tile);
 
-    compute_kernel_hw_startup(input_cb_index, scalar_cb_index, output_cb_index);
-    bcast_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL>(input_cb_index, scalar_cb_index);
+    compute_kernel_hw_startup(dfb::input_tile, dfb::scalar_tile, dfb::output_tile);
+    bcast_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL>(dfb::input_tile, dfb::scalar_tile);
 
     for (uint32_t out = 0; out < num_output_tiles; ++out) {
         // Reserve the block's output tiles; we accumulate into them via L1 acc.
@@ -65,7 +63,7 @@ void kernel_main() {
 
             for (uint32_t k = 0; k < n_d_tiles; ++k) {
                 tile_regs_acquire();
-                mul_tiles_bcast<BroadcastType::COL>(input_cb_index, scalar_cb_index, k, 0, 0);
+                mul_tiles_bcast<BroadcastType::COL>(dfb::input_tile, dfb::scalar_tile, k, 0, 0);
                 tile_regs_commit();
 
                 tile_regs_wait();
@@ -74,7 +72,7 @@ void kernel_main() {
                 // (pack_reconfig_l1_acc) then decides between overwrite and
                 // accumulate. Default (=false) would auto-advance the write
                 // pointer and clobber out-of-range L1 after the first group.
-                pack_tile<true>(0, output_cb_index, k);
+                pack_tile<true>(0, dfb::output_tile, k);
                 tile_regs_release();
             }
 

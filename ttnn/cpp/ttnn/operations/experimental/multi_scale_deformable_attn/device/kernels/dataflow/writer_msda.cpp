@@ -13,24 +13,22 @@
 //   row r ∈ [16, 32): BL[1024+(r-16)*32..] + BR[1536+(r-16)*32..]
 // D-tile k holds value columns [k*32, k*32+31] of each query row.
 //
-// Per-tile runtime args (2 per tile): (start_stick_id, v_rows).
+// Per-tile runtime args (2 per tile, in the tile_args array): (start_stick_id, v_rows).
 // start_stick_id_t = n_t * Q + q_start_t; rows 0..v_rows-1 are written
 // to consecutive sticks starting at that id.
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/operations/experimental/multi_scale_deformable_attn/device/kernels/msda_tile_layout.hpp"
 
-constexpr uint32_t output_tile_cb_index = get_compile_time_arg_val(0);
-constexpr uint32_t output_scratch_cb_index = get_compile_time_arg_val(1);
-constexpr uint32_t output_stick_nbytes = get_compile_time_arg_val(2);
-constexpr uint32_t D = get_compile_time_arg_val(3);
-
-constexpr auto output_args = TensorAccessorArgs<4>();
+constexpr uint32_t output_stick_nbytes = get_arg(args::output_stick_nbytes);
+constexpr uint32_t D = get_arg(args::D);
 
 constexpr uint32_t HALF_STICK_NBYTES = 32;
 constexpr uint32_t HALF_WORDS = HALF_STICK_NBYTES / sizeof(uint32_t);
@@ -42,23 +40,32 @@ constexpr uint32_t WORDS_PER_TILE_ROW = 2 * HALF_WORDS;
 constexpr uint32_t N_D_TILES = (STICK_WORDS + WORDS_PER_TILE_ROW - 1) / WORDS_PER_TILE_ROW;
 static_assert(D % 16 == 0 && D > 0, "D must be a positive multiple of 16");
 
-void kernel_main() {
-    const uint32_t output_addr = get_arg_val<uint32_t>(0);
-    const uint32_t num_output_tiles = get_arg_val<uint32_t>(1);
+// The CPU fills the scratchpad that the NoC then writes out: on Quasar DM use the uncached L1 alias, as
+// DataflowBuffer::get_write_ptr() does.
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+constexpr uint32_t L1_UNCACHED_OFFSET = MEM_L1_UNCACHED_BASE;
+#else
+constexpr uint32_t L1_UNCACHED_OFFSET = 0;
+#endif
 
-    const auto output_acc = TensorAccessor(output_args, output_addr, output_stick_nbytes);
+void kernel_main() {
+    const uint32_t num_output_tiles = get_arg(args::num_output_tiles);
+    const auto tile_args = get_arg(args::tile_args);
+
+    const auto output_acc = TensorAccessor(tensor::output);
 
     Noc noc;
-    CircularBuffer output_tile_cb(output_tile_cb_index);
-    CircularBuffer output_scratch_cb(output_scratch_cb_index);
+    DataflowBuffer output_tile_cb(dfb::output_tile);
+    Scratchpad<uint32_t> output_scratch(scratch::output_scratch);
 
-    output_scratch_cb.reserve_back(1);
-    const uint32_t scratch_l1 = output_scratch_cb.get_write_ptr();
+    const uint32_t scratch_l1 =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(output_scratch.local_mem())) +
+        L1_UNCACHED_OFFSET;
 
-    uint32_t arg_idx = 2;
+    uint32_t arg_idx = 0;
     for (uint32_t t = 0; t < num_output_tiles; ++t) {
-        const uint32_t start_id = get_arg_val<uint32_t>(arg_idx++);
-        const uint32_t v_rows = get_arg_val<uint32_t>(arg_idx++);
+        const uint32_t start_id = tile_args[arg_idx++];
+        const uint32_t v_rows = tile_args[arg_idx++];
 
         output_tile_cb.wait_front(N_D_TILES);
         const uint32_t tile_l1 = output_tile_cb.get_read_ptr();
