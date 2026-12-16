@@ -36,6 +36,7 @@ __attribute__((noinline)) void llk_pack_untilize_init(const std::uint32_t l1_bas
         ckernel::experimental::llk_block_fits_dest<is_fp32_dest_acc_en, block_ct_dim>(),
         "pack_untilize: block_ct_dim exceeds the Dest section.");
     namespace qd = ckernel::experimental::llk_detail;
+    qd::pack_mode_reset();
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
         OUT_DESC.shape, l1_base, static_cast<std::uint32_t>(OUT_DESC.format));
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(

@@ -28,6 +28,7 @@ set(UNIT_TESTS_LLK_SRC
     test_compute_api_2_0_eltwise_binary.cpp
     test_compute_api_2_0_matmul.cpp
     test_compute_api_2_0_tilize.cpp
+    test_compute_api_2_0_reduce.cpp
     test_rand_sfpu_compute.cpp
     test_reconfig.cpp
     test_reduce.cpp
