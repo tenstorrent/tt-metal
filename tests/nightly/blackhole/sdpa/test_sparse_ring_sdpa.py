@@ -27,7 +27,7 @@ from tests.nightly.blackhole.sdpa.test_ring_joint_sdpa import (
     open_ring_joint_sdpa_runtime,
 )
 
-BLOCK = 64  # tokens per (square) mask block, passed as block_size; also the q chunk
+BLOCK = 64  # the op's compute block and q chunk; mask block sizes (block_size) are multiples of it
 HEADS_PER_DEVICE = 14  # MiniMax-H3 at TP=4
 D = 128
 KEEP_ALL = 1.0
@@ -54,8 +54,9 @@ CI_SUBSET = {
     "test_balance[r1024k256-prefix-kept_only]",
     "test_balance_masks_per_call",
     "test_dynamic_local_n_one_program[block_counts-one_pass-kept_only-r1184k256]",
-    "test_mask_block_factor[r1184k256-block_counts-prefix-2]",
-    "test_dynamic_local_n_mask_block_factor[block_counts-2]",
+    "test_block_size[r1184k256-block_counts-prefix-2]",
+    "test_dynamic_local_n_block_size[block_counts-2]",
+    "test_dynamic_local_n_one_slot_capacity[block_counts]",
     "test_derived_k_chunk_one_program[dynamic_capacity]",
 }
 
@@ -1236,7 +1237,10 @@ def test_production_vsa_15s(runtime, pooled):
 
 # One invalid argument per call: the op rejects it before running (TT_FATAL raises RuntimeError).
 INVALID = {  # id: (the one invalid argument, the TT_FATAL text it must raise)
-    "block_size_32": (dict(block_size=32), "block_size must be"),
+    "block_size_32": (dict(block_size=32), "block_size must be a multiple of 64"),
+    "block_size_96": (dict(block_size=96), "block_size must be a multiple of 64"),
+    "block_size_192": (dict(block_size=192), "block_size 192 is not 64, 128 or 256"),
+    "block_size_128_pooled": (dict(block_size=128, pooled=ttnn.bfloat16), "needs kept-blocks-only attention"),
     "pooled_k_only": (dict(pooled="k_only"), "pooled_k and pooled_v must be passed together"),
     "pooled_bf8": (dict(pooled=ttnn.bfloat8_b), "pooled_k / pooled_v must be tile in the dtype of k / v"),
     "q_bf8_kv_bf16": (dict(q_dtype=ttnn.bfloat8_b), "q must be bf16 or the dtype of k / v"),
@@ -1250,8 +1254,6 @@ INVALID = {  # id: (the one invalid argument, the TT_FATAL text it must raise)
     "q_blocks_per_pass_0": (dict(q_blocks_per_pass=0), "q_blocks_per_pass must be in"),
     "q_blocks_per_pass_33": (dict(q_blocks_per_pass=33), "q_blocks_per_pass must be in"),
     "batch_2": (dict(batch=2), "batch 1 only"),
-    "mask_block_factor_3": (dict(mask_block_factor=3), "mask_block_factor must be 1, 2 or 4"),
-    "mask_block_factor_pooled": (dict(mask_block_factor=2, pooled=ttnn.bfloat16), "needs kept-blocks-only attention"),
     "k_chunk_unset_pooled_tensor": (
         dict(k_chunk_size=None, pooled=ttnn.bfloat16, length_tensor=True),
         r"k_chunk_size unset \(derived per call\) needs kept-blocks-only attention",
@@ -1305,10 +1307,10 @@ def test_invalid_args(runtime, expect_error, bad):
         case.call(q, k, v, t_mask, pk, pv, **bufs, **spec)
 
 
-# mask_block_factor F: a mask entry per F x F blocks (VSA's 128- / 256-token tiles), checked bit for bit against
-# F = 1 on the same mask expanded to blocks.
+# block_size F x 64: a mask entry per F x F blocks (VSA's 128- / 256-token tiles), checked bit for bit against
+# block_size 64 on the same mask expanded to blocks.
 def factor_inputs(geo, S, H, factor, *, structure, counts, seed):
-    """(coarse mask, its expansion to blocks, block_counts or None) for mask_block_factor `factor`: [S, H, words,
+    """(coarse mask, its expansion to blocks, block_counts or None) for block_size `factor` x 64: [S, H, words,
     S * words] with words = round_up(ceil(nb / factor), 32) entries per shard, i.e. words * factor blocks per shard.
     prefix: the first two entry rows of shard 0 keep everything (dense rows the load balancing spreads)."""
     words = _pad32(-(-geo.nb() // factor))
@@ -1326,7 +1328,7 @@ def factor_inputs(geo, S, H, factor, *, structure, counts, seed):
 
 
 def run_factor(case, q, k, v, mask, given, factor, **kwargs):
-    """The kept-only op at mask_block_factor `factor`, its output to logical_n."""
+    """The kept-only op at block_size `factor` x 64, its output to logical_n."""
     t_mask = case._upload(mask, case.dims(0, 1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
     t_counts = (
         None
@@ -1336,7 +1338,7 @@ def run_factor(case, q, k, v, mask, given, factor, **kwargs):
         )
     )
     tq, tk, tv = (case._upload(x, case.seq_dims) for x in (q, k, v))
-    out = case.call(tq, tk, tv, t_mask, block_counts=t_counts, mask_block_factor=factor, **kwargs)
+    out = case.call(tq, tk, tv, t_mask, block_counts=t_counts, block_size=factor * BLOCK, **kwargs)
     return ttnn.to_torch(out, mesh_composer=case.composer).float()[:, :, : case.geo.logical_n]
 
 
@@ -1344,7 +1346,7 @@ def run_factor(case, q, k, v, mask, given, factor, **kwargs):
 @pytest.mark.parametrize("structure", ["random", "prefix"])
 @pytest.mark.parametrize("counts", [False, True], ids=["geometric", "block_counts"])
 @pytest.mark.parametrize("geom", ["r1024k256", "r1184k256"])
-def test_mask_block_factor(runtime, geom, counts, structure, factor):
+def test_block_size(runtime, geom, counts, structure, factor):
     """A mask entry per factor x factor blocks equals factor 1 on the mask expanded to blocks, bit for bit."""
     case = Case(runtime, GEOMETRIES[geom])
     S = case.S
@@ -1353,13 +1355,13 @@ def test_mask_block_factor(runtime, geom, counts, structure, factor):
     out = run_factor(case, q, k, v, coarse, given, factor)
     want = run_factor(case, q, k, v, fine, given, 1)
     diff = (out - want).abs().max().item()
-    logger.info(f"[mask_block_factor {factor} {geom} {structure}] max |diff| to factor 1 {diff:.3e}")
+    logger.info(f"[block_size {factor * BLOCK} {geom} {structure}] max |diff| to factor 1 {diff:.3e}")
     assert torch.equal(out, want), f"max |diff| to factor 1 {diff:.3e}"
 
 
 @pytest.mark.parametrize("factor", [2, 4])
 @pytest.mark.parametrize("counts", [False, True], ids=["geometric", "block_counts"])
-def test_dynamic_local_n_mask_block_factor(runtime, counts, factor):
+def test_dynamic_local_n_block_size(runtime, counts, factor):
     """Runtime rows with a mask entry per factor x factor blocks: several row counts on one cached program, each
     bit-identical to factor 1 on the expanded mask (also runtime rows)."""
     case = _dynamic_case(runtime)
@@ -1380,7 +1382,7 @@ def test_dynamic_local_n_mask_block_factor(runtime, counts, factor):
         added.append(dev.num_program_cache_entries() - before)
         want = run_factor(case, q, k, v, fine, given, 1, logical_n=placeholder, logical_n_tensor=t_len)
         diff = (out - want).abs().max().item()
-        logger.info(f"[runtime rows mask_block_factor {factor}] rows {rows}: max |diff| to factor 1 {diff:.3e}")
+        logger.info(f"[runtime rows block_size {factor * BLOCK}] rows {rows}: max |diff| to factor 1 {diff:.3e}")
         assert torch.equal(out, want), f"rows {rows}: max |diff| to factor 1 {diff:.3e}"
     assert added[1:] == [0] * (len(added) - 1), f"program cache entries added per call {added}"
 
@@ -1547,10 +1549,25 @@ def test_dynamic_local_n_one_program(runtime, counts, passes, pooled, capacity):
         pytest.skip("more than 64 K pieces: kept blocks only, one pass")
     capacity_geo, lengths = (PIECES_88[capacity], PIECES_88_LENGTHS) if big else (DYNAMIC_CAPACITY, DYNAMIC_LENGTHS)
     case = _dynamic_case(runtime, capacity_geo, lengths, PIECES_88_HEADS_PER_DEVICE if big else HEADS_PER_DEVICE)
-    S, dev = case.S, runtime.mesh_device
-    q_blocks_per_pass = 2 if passes == 2 else None
-    t_len = case.length_tensor(lengths[0][1])
     tag = f"runtime rows {capacity} {'block_counts' if counts else 'geometric'} {passes} pass(es) {_mode(pooled)}"
+    counts_for = (lambda geo, S: vsa_counts(geo, S, grid=(8, 8, 16), prefix=(300,))) if counts else None
+    _check_one_program(
+        case,
+        lengths,
+        tag,
+        counts_for=counts_for,
+        pooled=pooled,
+        q_blocks_per_pass=2 if passes == 2 else None,
+        want_ref="slice" if big else True,
+    )
+
+
+def _check_one_program(case, lengths, tag, *, counts_for, pooled, q_blocks_per_pass=None, want_ref=True):
+    """Every (rows, logical_n) of `lengths` on ONE runtime-rows program, each bit-identical to the program built at
+    that row count and matching the reference. counts_for(geo, S): the block_counts input, or None."""
+    capacity_geo = case.geo
+    S, dev = case.S, case.rt.mesh_device
+    t_len = case.length_tensor(lengths[0][1])
 
     def run(i, tensor=True, **kwargs):
         geo, q, k, v, mask, given = inputs[i]
@@ -1572,8 +1589,8 @@ def test_dynamic_local_n_one_program(runtime, counts, passes, pooled, capacity):
     inputs = []
     for rows, n in lengths:
         geo = Geometry(rows, n, capacity_geo.k_chunk)
-        given = vsa_counts(geo, S, grid=(8, 8, 16), prefix=(300,)) if counts else None
-        mask = make_mask(geo, S, case.H, density=0.2, seed=rows, keep_block0=not counts, counts=given)
+        given = counts_for(geo, S) if counts_for else None
+        mask = make_mask(geo, S, case.H, density=0.2, seed=rows, keep_block0=counts_for is None, counts=given)
         case.geo = geo
         inputs.append((geo, *case.inputs(rows), mask, given))
     static = [run(i, tensor=False, want_ref=False)["sparse"] for i in range(len(inputs))]
@@ -1587,7 +1604,7 @@ def test_dynamic_local_n_one_program(runtime, counts, passes, pooled, capacity):
     for i in [0, 1, 2, 1, 0]:
         geo, _, _, _, mask, given = inputs[i]
         before = dev.num_program_cache_entries()
-        r = run(i, host_logical_n=S * capacity_geo.rows, want_ref="slice" if big else True)
+        r = run(i, host_logical_n=S * capacity_geo.rows, want_ref=want_ref)
         added.append(dev.num_program_cache_entries() - before)
         same = torch.equal(r["sparse"], fresh[i])
         diff = (r["sparse"] - fresh[i]).abs().max().item()
@@ -1600,6 +1617,20 @@ def test_dynamic_local_n_one_program(runtime, counts, passes, pooled, capacity):
         _check(f"{tag} rows {geo.rows}", r, _density(mask, geo, S, given), dense_min=None, ref_min=0.999)
         assert same, f"rows {geo.rows}: differs from the program built at these rows, max |diff| {diff:.3e}"
     assert added == [1, 0, 0, 0, 0], f"program cache entries added per call {added}: expected one program in all"
+
+
+# A capacity with fewer Q blocks than cores (4 blocks x 14 heads per device): one resident Q block per core and pass.
+ONE_SLOT_CAPACITY = Geometry(256, 256 * MESH_CONFIG.sp_size, 256)
+ONE_SLOT_LENGTHS = [(rows, rows * MESH_CONFIG.sp_size) for rows in (256, 128, 64)]
+
+
+@pytest.mark.parametrize("counts", [False, True], ids=["geometric", "block_counts"])
+def test_dynamic_local_n_one_slot_capacity(runtime, counts):
+    """Runtime rows at a capacity that gives every core at most one Q block: the CBs hold one slot, which is enough."""
+    case = _dynamic_case(runtime, ONE_SLOT_CAPACITY, ONE_SLOT_LENGTHS)
+    tag = f"one-slot capacity {'block_counts' if counts else 'geometric'}"
+    counts_for = (lambda geo, S: random_counts(geo, S, seed=geo.rows)) if counts else None
+    _check_one_program(case, ONE_SLOT_LENGTHS, tag, counts_for=counts_for, pooled=False)
 
 
 def test_dynamic_local_n_balance(runtime):

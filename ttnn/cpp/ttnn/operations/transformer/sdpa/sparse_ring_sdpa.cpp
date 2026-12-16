@@ -35,8 +35,7 @@ ttnn::Tensor sparse_ring_sdpa(
     uint32_t block_size,
     std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
-    const std::optional<ttnn::Tensor>& logical_n_tensor,
-    uint32_t mask_block_factor) {
+    const std::optional<ttnn::Tensor>& logical_n_tensor) {
     auto output_tensors = ttnn::prim::sparse_ring_sdpa(
         input_tensor_q,
         input_tensor_k,  // AllGather input
@@ -62,8 +61,7 @@ ttnn::Tensor sparse_ring_sdpa(
         block_size,
         q_blocks_per_pass,
         block_counts,
-        logical_n_tensor,
-        mask_block_factor);
+        logical_n_tensor);
     return output_tensors[prim::SPARSE_RING_SDPA_OUTPUT_IDX];
 }
 

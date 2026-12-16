@@ -113,9 +113,9 @@ struct SparseRingSDPAParams {
 };
 
 // Q / K / V are sequence-sharded along the ring; the fused all-gather fills gathered_k / gathered_v.
-//   block_mask    uint32 row-major [1, NH, nqb_pad / F, n_blocks_pad / F] (F = mask_block_factor): != 0 computes
-//                 (local Q block, global K block) exactly; global block s * nb_pad + b is block b of shard s, and
-//                 entry (qb / F, g / F) covers Q block qb and global block g.
+//   block_mask    uint32 row-major [1, NH, nqb_pad / F, n_blocks_pad / F] (F = mask_block_factor, the caller's
+//                 block_size / 64): != 0 computes (local Q block, global K block) exactly; global block s * nb_pad + b
+//                 is block b of shard s, and entry (qb / F, g / F) covers Q block qb and global block g.
 //   pooled_k / v  optional, tile, [1, NH, n_blocks_pad, DH]: per-block mean K / V. Present: dropped blocks enter the
 //                 softmax as pooled entries. Absent: the softmax covers the kept blocks only.
 //   block_counts  optional, uint32 row-major [1, 1, 1, n_blocks_pad]: real tokens per global block. Absent: the

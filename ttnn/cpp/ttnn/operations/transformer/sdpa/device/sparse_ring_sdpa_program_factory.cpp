@@ -1510,11 +1510,12 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         usable_l1,
         Sk_chunk_t * tt::constants::TILE_HEIGHT);
     // dynamic_local_n: the kernels split each call's blocks into the passes they need at fit_slots per pass. With at
-    // least two slots that never exceeds the blocks of a working core, so no pass is empty.
+    // least two slots that never exceeds the blocks of a working core, so no pass is empty. Two are needed only when
+    // the largest call can give a core more than one block: at one block per core every call is one pass of one slot.
     TT_FATAL(
-        !dynamic_local_n || fit_slots >= 2,
+        !dynamic_local_n || fit_slots >= std::min(2u, sizing_max_q_per_core),
         "SparseRingSDPA dynamic_local_n: the CBs fit {} Q block per core per pass for the largest call; at least 2 are "
-        "needed (reduce k_chunk_size)",
+        "needed when a core can hold more than one (reduce k_chunk_size)",
         fit_slots);
     const uint32_t num_q_passes = dynamic_local_n ? tt::div_up(max_q_per_core, fit_slots) : passes_for(fit_slots);
     // Every working core holds base or base + 1 blocks (all hold one when there are fewer blocks than cores).

@@ -20,18 +20,18 @@ namespace ttnn::transformer {
 // non-causal, no joint tokens, batch 1. Per (head, local Q block), block_mask names the global K blocks computed
 // exactly. With pooled_k / pooled_v (Sol-Attn) every other block enters the softmax as one pooled entry weighted by
 // its token count; without them the softmax covers the kept blocks only. See the Python docstring for details.
-// block_size: only 64; q_chunk_size == block_size; k_chunk_size a multiple of it; dim must be 2 (sequence).
-// nb_pad = round_up(ceil(N/ring_size / block_size), 32).
+// block_size: 64, 128 or 256 rows per mask entry. The kernels compute in 64-row blocks; a mask entry covers
+// (block_size / 64)^2 of them, block_size / 64 consecutive Q blocks by as many consecutive K blocks of one shard (VSA's
+// 128- / 256-token tiles). block_size > 64 is kept blocks only (no pooled K / V). q_chunk_size == 64; k_chunk_size a
+// multiple of 64; dim must be 2 (sequence). nb_pad = round_up(ceil(N/ring_size / 64), 32), F = block_size / 64.
 //   q, k, v       [1, H, N/ring_size, D]  TILE, bf16 / bf8 / bf4; k, v one dtype, q that or bf16
-//   block_mask    [1, H, nqb_pad, ring_size * nb_pad]  uint32 ROW_MAJOR
+//   block_mask    [1, H, nqb_pad / F, ring_size * nb_pad / F]  uint32 ROW_MAJOR
 //   pooled_k / v  optional [1, H, ring_size * nb_pad, D]  TILE, k's dtype
-//   block_counts  optional [1, 1, 1, ring_size * nb_pad]  uint32 ROW_MAJOR, real tokens per block
+//   block_counts  optional [1, 1, 1, ring_size * nb_pad]  uint32 ROW_MAJOR, real tokens per 64-row block (they mask
+//                 the tail inside a partial tile)
 //   logical_n_tensor  optional [1, 1, 1, 1]  uint32 DRAM, the logical length read on device (replaces logical_n); the
 //                     per-device rows N/ring_size are then a runtime quantity too: one program serves every row count
 //                     up to the gathered buffers' capacity (see validate_dynamic_local_n).
-// mask_block_factor F (1, 2 or 4): each mask entry covers F x F blocks, F consecutive Q blocks by F consecutive K
-// blocks of one shard (VSA's 128- / 256-token tiles); the mask is [1, H, nqb_pad / F, ring_size * nb_pad / F] and
-// block_counts stay per block. Kept blocks only (no pooled K / V).
 // Returns [1, H, N/ring_size, D], same layout as q.
 ttnn::Tensor sparse_ring_sdpa(
     const ttnn::Tensor& input_tensor_q,
@@ -58,7 +58,6 @@ ttnn::Tensor sparse_ring_sdpa(
     uint32_t block_size = 64,
     std::optional<uint32_t> q_blocks_per_pass = std::nullopt,
     const std::optional<ttnn::Tensor>& block_counts = std::nullopt,
-    const std::optional<ttnn::Tensor>& logical_n_tensor = std::nullopt,
-    uint32_t mask_block_factor = 1);
+    const std::optional<ttnn::Tensor>& logical_n_tensor = std::nullopt);
 
 }  // namespace ttnn::transformer

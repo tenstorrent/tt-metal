@@ -38,7 +38,8 @@ using sparse_ring_k_chunk::kMaxPieces;
 
 namespace ag_dyn = ttnn::experimental::prim::ring_attention_all_gather_async_dynamic;
 
-// The kernels take block_size as a compile-time arg; only 64 is implemented.
+// The kernels' compute block, a compile-time arg; only 64 is implemented. A caller's larger block_size is a mask
+// entry per (block_size / 64)^2 of these blocks (the attribute mask_block_factor).
 constexpr uint32_t kSupportedBlockSize = 64;
 
 void validate_all_gather_on_program_cache_miss(
@@ -212,8 +213,7 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
     const uint32_t block_size = args.block_size;
     TT_FATAL(
         block_size == kSupportedBlockSize,
-        "SparseRingSDPA: block_size must be {} (only {} is supported for now), got {}",
-        kSupportedBlockSize,
+        "SparseRingSDPA: the stored block_size is the {}-row compute block, got {}",
         kSupportedBlockSize,
         block_size);
     TT_FATAL(
@@ -238,12 +238,13 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
     const uint32_t factor = args.mask_block_factor;
     TT_FATAL(
         factor == 1 || factor == 2 || factor == 4,
-        "SparseRingSDPA: mask_block_factor must be 1, 2 or 4, got {}",
-        factor);
+        "SparseRingSDPA: block_size {} is not 64, 128 or 256",
+        factor * kSupportedBlockSize);
     TT_FATAL(
         factor == 1 || !tensor_args.pooled_route(),
-        "SparseRingSDPA: mask_block_factor {} needs kept-blocks-only attention (no pooled_k / pooled_v)",
-        factor);
+        "SparseRingSDPA: block_size {} > {} needs kept-blocks-only attention (no pooled_k / pooled_v)",
+        factor * kSupportedBlockSize,
+        kSupportedBlockSize);
     TT_FATAL(
         !args.q_blocks_per_pass.has_value() || (*args.q_blocks_per_pass >= 1 && *args.q_blocks_per_pass <= 32),
         "SparseRingSDPA: q_blocks_per_pass must be in [1, 32], got {}",
@@ -657,13 +658,17 @@ SparseRingSDPAResult sparse_ring_sdpa(
     const uint32_t block_size,
     const std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
-    const std::optional<ttnn::Tensor>& logical_n_tensor,
-    const uint32_t mask_block_factor) {
+    const std::optional<ttnn::Tensor>& logical_n_tensor) {
     using OperationType = ttnn::prim::SparseRingSDPADeviceOperation;
     // Checked before the launch: a cache hit skips the miss-path validation.
     TT_FATAL(
         pooled_k.has_value() == pooled_v.has_value(),
         "pooled_k and pooled_v must be passed together (Sol-Attn) or both omitted (kept blocks only)");
+    TT_FATAL(
+        block_size >= kSupportedBlockSize && block_size % kSupportedBlockSize == 0,
+        "SparseRingSDPA: block_size must be a multiple of {} (64, 128 or 256), got {}",
+        kSupportedBlockSize,
+        block_size);
 
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
@@ -721,17 +726,17 @@ SparseRingSDPAResult sparse_ring_sdpa(
         std::move(all_gather_operation_attributes),
         std::move(all_gather_tensor_args),
         ccl_core_grid_offset,
-        block_size,
+        /*block_size=*/kSupportedBlockSize,
         q_blocks_per_pass,
         /*dynamic_local_n=*/logical_n_tensor.has_value(),
-        mask_block_factor);
+        /*mask_block_factor=*/block_size / kSupportedBlockSize);
     // Unset: derived from the per-device rows, or with the tensor from the gathered capacity's (the per-call ceiling).
     const std::size_t k_chunk_rows = logical_n_tensor.has_value()
                                          ? persistent_output_buffer_k.logical_shape()[2] / num_devices
                                          : input_tensor_k.logical_shape()[2];
     operation_attributes.k_chunk_size =
         operation_attributes.derived_k_chunk()
-            ? sparse_ring_k_chunk::derived_k_chunk(static_cast<uint32_t>(k_chunk_rows), block_size)
+            ? sparse_ring_k_chunk::derived_k_chunk(static_cast<uint32_t>(k_chunk_rows), kSupportedBlockSize)
             : static_cast<uint32_t>(operation_attributes.program_config.k_chunk_size);
 
     auto tensor_args = OperationType::tensor_args_t{

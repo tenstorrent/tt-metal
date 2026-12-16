@@ -58,7 +58,6 @@ SparseRingSDPAResult sparse_ring_sdpa(
     uint32_t block_size = 64,
     std::optional<uint32_t> q_blocks_per_pass = std::nullopt,
     const std::optional<ttnn::Tensor>& block_counts = std::nullopt,
-    const std::optional<ttnn::Tensor>& logical_n_tensor = std::nullopt,
-    uint32_t mask_block_factor = 1);
+    const std::optional<ttnn::Tensor>& logical_n_tensor = std::nullopt);
 
 }  // namespace ttnn::prim
