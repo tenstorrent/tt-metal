@@ -930,3 +930,39 @@ block computed with 15 and with 30 threads is equal byte for byte. What is done:
   records of point d in `author/MANIFEST-ADDITIONS.json` (its line "ex2-s45 from forward 2 (after its move...)" is
   not true yet); the stale s46 line of probe1895.sh; ex5 s45 decode's end (about 16:40 PST): tt-buddy line
   (`--reply 3970f5017938a2c3`), box-list entry on yyz2-c31u02.
+
+## State at 16:32 PST 12-15 (run 7711): first test result, route down, waiting
+
+- Route to yyz2-c31u02, yyz2-d26u08 and yyz2-c21u08 is down since about 16:15 PST ("loopback forward refused";
+  outage list: Mac bridge route down since 16:19 PST, owner ttproject). Not ours to fix: no tunnel, no retry loop.
+  The renders, the decode and the test arm on the boxes go on by themselves; watchers and the driver wait.
+- `state/ex2-s46/GONE` (16:20 PST) is blockwatch's "the box gave no answer on 3 looks": NOT a dead render. Start
+  nothing before the box has been read (never two copies).
+- Test (a), first arm: block 1 of forward 2 of ex2 s46 from forward00.pt (sha256 150270e4..): 15 threads on
+  yyz2-c31u02 tensor sha256 3adda3ab..; the render's own block with 30 threads on yyz2-d26u08 7bfa6b48..: differ.
+  The 30-thread arm on yyz2-c31u02 (`$T/test6367/ex2-s46-t30/RESULT`, started 16:14:30 PST) is unread; driver
+  `test6367b` (run 7711) polls for it until about 17:04 PST, then goes on to OWN 46, STATE/arm/OWN of s45.
+- Sent 16:29 PST: ROWS note (decode end expected 16:40, at the latest 16:55 PST, unconfirmed; hold the 17:15 PST
+  install on yyz2-c31u02 until ref-ex5-s45/DONE is seen; first test result; times; the 7 processes on yyz2-d26u08 are
+  push-check workers).
+- Exact next step, once `tt-project/t1895/probe6367.sh <epoch>` passes (route back and a t30 line in
+  `/home/smarton/fasth3/data/t1895-author/test6367/RESULTS`):
+  1. `grep -E '^(OK|FAIL|OWN)' RESULTS`. A FAIL line from the outage: read the RESULT on the box, or start the
+     driver again under a new name (`ttp detach test6367c --idle-ok "waits on test blocks on yyz2-c31u02" --step none
+     -- bash tt-project/t1895/author/test6367.sh`; an existing RESULT is reused).
+  2. t30 on c31u02 = t15 (3adda3ab..): threads do not change the numbers (a): s46 goes on as it is; the host does,
+     so (c) is expected to differ and s45 stays on yyz2-d26u08. t30 != t15: (b) `ttp detach back6367 --idle-ok "waits
+     on a block save on yyz2-d26u08" --step none -- bash tt-project/t1895/author/back6367.sh`, then the s46 line of
+     probe1895.sh -> `yyz2-d26u08 7711 ref-ex2-s46r ex2-s46`.
+  3. (c) s45 t15 on c31u02 against OWN ex2-s45: equal -> `LOOP_B=0 CPUS_B=<15 real cores> move6367.sh`, then within
+     40 min after6367.sh; differ -> nothing moves.
+  4. `python3 tt-project/t1895/author/records6367.py`, tp-commit it with MANIFEST-ADDITIONS.json.
+  5. Reply to ltx-rt-mac (`ttp note --reply facac4c1c6baf89c`, a few lines, a/b/c with the sha256 proofs,
+     `[Authored by AI]`), then a ROWS note (under 900 characters) with the new times.
+  6. ex5 s45 decode: check DONE on the box and the copy here (`calwatch-ex5s45`), one line to tt-buddy
+     (`ttp note --reply 3970f5017938a2c3`), release or extend FastH3's entry for yyz2-c31u02 in the box list.
+  7. o937: progress at least every 2 h (last 16:3x PST); receipt when the six clips, the freeze and the A-R rows exist.
+- Times as measured: ex4 s46 (yyz2-c21u08) forward 6 block 24/50 at 16:07 PST -> clip about 18:00-19:00 PST. ex2 pair
+  at 15 threads sharing yyz2-d26u08, 300-340 s a block, 250 blocks left each (s46: 255 after a way back): forward 6
+  ends about 13:00-15:30 PST 12-16, clips 14:30-17:00 PST 12-16: past the yyz2-d26u08 install of 14:00 PST 12-16
+  (said in the ROWS note of 16:29 PST). A box of its own (about 200 s a block) would give about 08:00 PST 12-16.
