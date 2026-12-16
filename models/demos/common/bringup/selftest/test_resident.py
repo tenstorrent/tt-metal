@@ -449,7 +449,7 @@ def test_unaccounted_ram_and_the_reserve_before_a_device_open():
     gib = 1 << 30
     mi = {k: 0 for k in H.UNACCOUNTED} | {"MemTotal": 566 * gib, "MemFree": 200 * gib, "AnonPages": 40 * gib}
     assert H.unaccounted(mi) == 326.0
-    ok, line = H.reserve_check({}, dict(mi, MemAvailable=230 * gib))  # 230 - 200.2 (215 GB) < 40 GiB (owner)
+    ok, line = H.reserve_check({}, dict(mi, MemAvailable=215 * gib))  # 215 - 200.2 (215 GB) < 20 GiB (owner 2026-12-16)
     assert not ok and line.startswith(H.INFRA_TAG) and "REBOOT" in line and "326.0 GiB" in line
     assert H.reserve_check({}, dict(mi, MemAvailable=350 * gib))[0]  # the node at 163 GiB unaccounted: fine
     assert H.reserve_check({H.LOAD_ENV: "10"}, dict(mi, MemAvailable=170 * gib))[0]

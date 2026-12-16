@@ -3612,3 +3612,11 @@ unit re-runs only when the code it runs changed. `gate.run_units` now keys `<tas
 every kept / delta-record / --status site. Selftest: selftest/test_determinism_own_key.py.
 Lesson: the overseer's uncommitted framework edit, left in the tree while an agent ran, was charged to the agent
 ("changed files outside the allowed paths (revert them)"); commit framework edits at a pause before resuming.
+
+## F367: the host-memory reserve before a device open is 20 GiB (owner 2026-12-16; was 40, F284 owner 2026-11-19)
+
+DeepSeek-V4.1 DL.1: 89 GiB leaked in the driver by earlier device opens left MemAvailable 231.6 GiB; with the expected
+model load (215 GB) that left 31.3 GiB, under the 40 GiB reserve, and the gate stopped (infrastructure: reboot). The
+owner lowered the reserve to 20 GiB. core/hostmem.RESERVE_GB_DEFAULT = 20; BRINGUP_HOST_MEM_RESERVE_GB still overrides.
+Selftests: test_resident.test_unaccounted_ram_and_the_reserve_before_a_device_open,
+test_cpu_task_hostmem.test_device_and_unmarked_tasks_keep_the_reserve (the refused case now 215 GiB available).

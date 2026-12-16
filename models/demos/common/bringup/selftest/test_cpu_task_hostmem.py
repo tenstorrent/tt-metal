@@ -18,7 +18,7 @@ def test_cpu_task_gate_skips_the_device_reserve():
 
 
 def test_device_and_unmarked_tasks_keep_the_reserve():
-    mi = {"MemAvailable": int(237 * GB)}
+    mi = {"MemAvailable": int(215 * GB)}
     for task in ({"device": True}, {"step": "perf"}):  # unmarked perf tasks count as device (ledger.py)
         env = G.cpu_task_env(task)
         assert env == {}
