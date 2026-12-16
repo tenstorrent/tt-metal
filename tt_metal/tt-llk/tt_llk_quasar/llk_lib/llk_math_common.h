@@ -118,8 +118,8 @@ inline void _build_alu_words_(const DataFormat srca, const DataFormat srcb, alu_
     words.f.ALU_ACC_CTRL_Fp32_enabled      = EN_32BIT_DEST;
     words.f.ALU_ACC_CTRL_INT8_math_enabled = int8_math;
 
-    // Dest keeps its implied (saved per-bank) format; only the 32-bit MOV path pins it, because
-    // MOVD2B/MOVB2D would otherwise pick the hi16 datum mux from a stale saved format.
+    // Dest keeps its implied (saved per-bank) format except in the two cases below. The 32-bit MOV path
+    // pins it, because MOVD2B/MOVB2D would otherwise pick the hi16 datum mux from a stale saved format.
     if constexpr (mov_ops && EN_32BIT_DEST)
     {
         const std::uint8_t DSTACC_FORMAT_MASKED = masked_data_format(to_underlying(DataFormat::Float32));
@@ -127,6 +127,16 @@ inline void _build_alu_words_(const DataFormat srca, const DataFormat srcb, alu_
         words.f.ALU_FORMAT_SPEC_REG_Dstacc_val      = DSTACC_FORMAT_MASKED;
         words.f.ALU_FORMAT_SPEC_REG_Dstacc_override = 1;
         words.f.ALU_FORMAT_SPEC_REG2_Dstacc         = DSTACC_FORMAT_MASKED;
+    }
+    else if constexpr (!EN_32BIT_DEST)
+    {
+        // The SFPU reads the implied format of the Dest bank its dvalid bank id selects, which the semaphore sync
+        // scheme leaves at bank 0 while it works on either half: pin the 16-bit float format Dest follows SrcA in.
+        if (srca == DataFormat::Float16 || srca == DataFormat::Float16_b)
+        {
+            words.f.ALU_FORMAT_SPEC_REG_Dstacc_val      = SRCA_FORMAT_MASKED;
+            words.f.ALU_FORMAT_SPEC_REG_Dstacc_override = 1;
+        }
     }
 }
 
@@ -195,7 +205,8 @@ inline void _configure_alu_cfg_(const DataFormat srca, const DataFormat srcb)
  * @param srcB_format: Input srcB format, used to set ALU configs
  * values = Dataformat enum, ex: <Float16/Float16_b/Tf32/Int8/Int16/UInt8>
  * @note Implied SrcA/SrcB formats are always disabled: the ALU reads ALU_FORMAT_SPEC_REG0/1. Implied Dest
- *       format is always enabled - Dest follows SrcA, and Dstacc_override is set only by the MOV-ops path.
+ *       format is always enabled - Dest follows SrcA. Dstacc_override is set by the 32-bit MOV-ops path, and
+ *       for a 16-bit Dest with a Float16/Float16_b SrcA (@ref _build_alu_words_).
  */
 template <bool EN_32BIT_DEST>
 inline void _llk_math_srcAB_hw_configure_(DataFormat srcA_format, DataFormat srcB_format)
