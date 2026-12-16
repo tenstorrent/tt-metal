@@ -432,6 +432,8 @@ def _write(
     written = _export_dtype(dtype, set())
     if not isinstance(spec, HfSpec):
         raise TypeError(f"spec must be an HfSpec, got {type(spec).__name__}")
+    if spec.check_export is not None:
+        spec.check_export()
     resolved_patch = chain_config_patchers(spec.patch_hf_config, patch_hf_config)
 
     rules = spec.rules
@@ -698,10 +700,13 @@ def _export_from_entries(
 ) -> Path:
     param_names = tuple(key for key, entry in entries.items() if entry.role == "param")
     resolved = resolve_spec(spec, param_names, model=model)
+    if resolved.check_export is not None:
+        resolved.check_export()
     written, has_buffers = _validate_export(resolved.rules, entries, dtype, source=source, caller=caller)
     ordered_spec = HfSpec(
         rules=_order_rules(resolved.rules),
         patch_hf_config=resolved.patch_hf_config,
+        check_export=resolved.check_export,
     )
     return _write(
         make_stream(ordered_spec.ttml_names, has_buffers),

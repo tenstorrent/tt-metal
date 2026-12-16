@@ -98,7 +98,8 @@ def test_create_qwen3_config_from_hf_and_patch_hf_config(expect_error):
     assert dual_q3["rope_scaling"] is None
     assert transformers.Qwen3Config(**dual_q3).rope_parameters["rope_theta"] == 500000.0
 
-    # Omitted attention_bias matching HF's False default must not be injected.
+    # Omitted attention_bias matching HF's False default is not injected; rope_theta is always written explicitly
+    # for legacy/dual-key configs because transformers v4 (1_000_000) and v5 (10_000) disagree on its default.
     minimal_cfg: dict = {}
     scaled = dataclasses.replace(
         cfg,
@@ -109,6 +110,20 @@ def test_create_qwen3_config_from_hf_and_patch_hf_config(expect_error):
     assert minimal_cfg["rope_theta"] == ROPE_THETA
     assert minimal_cfg["rope_scaling"]["rope_type"] == "llama3"
     assert minimal_cfg["rope_scaling"]["factor"] == 8.0
+    assert transformers.Qwen3Config(**minimal_cfg).rope_parameters["rope_theta"] == ROPE_THETA
+
+    legacy_theta_10k: dict = {}
+    patch_hf_config(dataclasses.replace(cfg, rope_theta=10000.0), legacy_theta_10k)
+    assert legacy_theta_10k["rope_theta"] == 10000.0
+    assert transformers.Qwen3Config(**legacy_theta_10k).rope_parameters["rope_theta"] == 10000.0
+
+    dual_theta_10k = {
+        "rope_parameters": {"rope_type": "default", "rope_theta": 500000.0},
+        "rope_scaling": {"rope_type": "default"},
+    }
+    patch_hf_config(dataclasses.replace(cfg, rope_theta=10000.0, rope_scaling=scaled.rope_scaling), dual_theta_10k)
+    assert dual_theta_10k["rope_theta"] == 10000.0
+    assert transformers.Qwen3Config(**dual_theta_10k).rope_parameters["rope_theta"] == 10000.0
 
     # attention_bias=True and non-default rms_norm_eps must be synced.
     biased_cfg = dataclasses.replace(ttml_config(tied=False, bias=True), rms_norm_eps=1e-5)

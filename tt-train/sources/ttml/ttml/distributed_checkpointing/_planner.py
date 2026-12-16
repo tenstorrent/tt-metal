@@ -23,7 +23,7 @@ key, after which a shard's reads cannot overlap and only their total volume is l
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import product
 from math import prod
@@ -40,7 +40,7 @@ from ._errors import (
     TopologyError,
 )
 from ._index import FORMAT, VERSION, ChunkRecord, Entry, Index, _gc_paused
-from ._layouts import Transform
+from ._layouts import Identity, Pad, Transform
 from ._safetensors import ITEMSIZE, build_header
 from ._topology import (
     Chunk,
@@ -359,6 +359,29 @@ class _Layout:
     fills: tuple[tuple[Box, tuple[int, ...]], ...]  # (dst, group)
 
 
+def _legacy_pad_transform(entry: Entry, info: TensorInfo) -> Pad | None:
+    """Compatibility transform for checkpoints saved before a model declared ``logical_extent``:
+    an ``Identity`` entry whose dim-*d* extent equals the tile-padded size ``round_up(logical, 32 * tp_split[d])``
+    of the destination's ``Pad`` transform (covering both parameters and their optimizer state)."""
+    if not isinstance(entry.transform, Identity) or not isinstance(info.transform, Pad):
+        return None
+    dim = info.transform.dim
+    dest_canonical = info.transform.canonical_shape(info.global_shape)
+    saved = tuple(entry.canonical_shape)
+    if len(saved) != len(dest_canonical) or len(entry.tp_split) != len(saved):
+        return None
+    if any(saved[i] != dest_canonical[i] for i in range(len(saved)) if i != dim):
+        return None
+    tp_shards = entry.tp_split[dim]
+    if tp_shards <= 0:
+        return None
+    tile_align = 32 * tp_shards
+    expected_padded = ((info.transform.logical + tile_align - 1) // tile_align) * tile_align
+    if saved[dim] != expected_padded:
+        return None
+    return Pad(dim, info.transform.logical, saved[dim])
+
+
 def _plan_layout(
     entry: Entry, info: TensorInfo, boxes: Mapping[tuple[int, ...], Box], same_layout: bool, dest_global
 ) -> _Layout:
@@ -421,13 +444,18 @@ def plan_key(
         raise DtypeMismatchError(f"{info.key}: checkpoint holds {entry.dtype} but the live tensor is {info.dtype}")
     dest_global = info.global_shape
     dest_canonical = info.transform.canonical_shape(dest_global)
-    if tuple(entry.canonical_shape) != tuple(dest_canonical):
+    legacy_pad = _legacy_pad_transform(entry, info)
+    effective_entry = replace(entry, transform=legacy_pad) if legacy_pad is not None else entry
+    src_canonical = effective_entry.transform.canonical_shape(entry.global_shape)
+    if tuple(src_canonical) != tuple(dest_canonical):
         raise ShapeMismatchError(
             f"{info.key}: canonical shape {list(entry.canonical_shape)} in the checkpoint vs {list(dest_canonical)} in the "
             f"model (global {list(dest_global)} through {info.transform.to_json()}); a different model configuration, "
             f"or a missing layout declaration"
         )
-    same_layout = entry.transform == info.transform and tuple(entry.global_shape) == tuple(dest_global)
+    same_layout = (
+        legacy_pad is None and entry.transform == info.transform and tuple(entry.global_shape) == tuple(dest_global)
+    )
     groups = _checked_groups(info)
     if local_coords is not None:
         groups = {g: cs for g, cs in groups.items() if any(c.mesh_coord in local_coords for c in cs)}
@@ -440,7 +468,7 @@ def plan_key(
     layout_key = (
         tuple(c.box for c in entry.chunks),
         tuple(entry.global_shape),
-        entry.transform,
+        effective_entry.transform,
         info.transform,
         info.label,
         tuple(info.local_shape),
@@ -448,7 +476,7 @@ def plan_key(
     )
     layout = layouts.get(layout_key) if layouts is not None else None
     if layout is None:
-        layout = _plan_layout(entry, info, boxes, same_layout, dest_global)
+        layout = _plan_layout(effective_entry, info, boxes, same_layout, dest_global)
         if layouts is not None:
             layouts[layout_key] = layout
     chunks = entry.chunks
