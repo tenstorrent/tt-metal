@@ -328,7 +328,7 @@ jobs:
           info = os.path.join(os.environ["RUNNER_TEMP"], "cache_info.json")
           model_info = [sys.executable, "scripts/prebuilt_artifacts.py", "model-info"]
           asked = [*model_info, "--model", os.environ["MODEL"], "--device", os.environ["DEVICE_TYPE"], "--dev-mode"]
-          reason = commit = ""
+          reason = commit = need = ""
           if not os.path.isdir(cache):
               reason = "the folder is not on this runner"
           elif "--host-hf-cache" not in subprocess.run([*model_info, "--help"], capture_output=True, text=True).stdout:
@@ -337,6 +337,8 @@ jobs:
               reason = "model-info could not read it"
           else:
               held = json.load(open(info))["hf_cache"]
+              # The free disk space the model's spec asks for, in GB. An older tool does not give it.
+              need = held.get("min_disk_gb")
               repos = [held["checkpoint"], *held["extra_files"]]
               if held["complete"]:
                   commit = held["checkpoint"]["commit"]
@@ -352,16 +354,45 @@ jobs:
               print(f"::notice::the checkpoint is downloaded, not copied from {cache}: {reason}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
               outputs.write(f"commit={commit}\n")
+              outputs.write(f"min-disk-gb={need if type(need) is int else ''}\n")
           EOF
 
       # The upload publishes the weights the server converts in this run and no others, and nothing
       # stays on the runner: the server gets a folder that this job makes and, at its end, removes.
       - name: Make the folder of this run
         id: volume
+        env:
+          PULLED_IMAGE_ID: ${{ steps.pull.outputs.image-id }}
+          MIN_DISK_GB: ${{ steps.checkpoint.outputs.min-disk-gb }}
         run: |
           set -euo pipefail
           base="${MODEL_SERVER_WORK_DIR:-$RUNNER_TEMP}"
           folder="$base/model-server-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          # A runner that died in a job leaves the folder of that run. One older than a day is removed:
+          # a day is longer than the timeout of this job, so no run still uses it.
+          run_folder_re='^model-server-run-[0-9]+-[0-9]+$'
+          for old in "$base"/model-server-run-*; do
+            [[ "${old##*/}" =~ $run_folder_re && "$old" != "$folder" ]] || continue
+            [ -n "$(find "$old" -maxdepth 0 -type d -mmin +1440)" ] || continue
+            echo "Removing $old: a run left it more than a day ago"
+            # The server's user wrote in it: a root container gives its files back, as in the cleanup.
+            if [ -n "$PULLED_IMAGE_ID" ]; then
+              docker run --rm --network none --user 0:0 --entrypoint chown --volume "$old:/out" \
+                "$PULLED_IMAGE_ID" -hR "$(id -u):$(id -g)" /out || true
+            fi
+            rm -rf "$old" || true
+            [ ! -e "$old" ] || echo "::warning::$old could not be removed: it stays on the runner"
+          done
+          # The spec of the model says how much free space a run needs. Host setup checks it before a
+          # download and counts it this way. Without a number only the checks of the tool apply.
+          if [[ "$MIN_DISK_GB" =~ ^[0-9]+$ && -d "$base" ]]; then
+            free_gb="$(python3 -c 'import shutil, sys; print(shutil.disk_usage(sys.argv[1]).free // 1024**3)' "$base")"
+            if [ "$free_gb" -lt "$MIN_DISK_GB" ]; then
+              echo "::error::$base has $free_gb GB free, the model needs $MIN_DISK_GB GB (min_disk_gb of its spec):" \
+                "the optional repository variable MODEL_SERVER_WORK_DIR can name a folder on a disk with more room"
+              exit 1
+            fi
+          fi
           # Without --parents: a folder that is already there was not made by this job.
           if ! mkdir "$folder"; then
             echo "::error::$folder could not be made: it is there already, or $base is no folder of this runner"
