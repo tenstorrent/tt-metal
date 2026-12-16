@@ -12,6 +12,9 @@ import ttnn
 
 from ...layers.linear import RowParallelLinear
 from ...models.transformers.ltx.transformer_ltx import LTXTransformerBlock
+from ...models.transformers.minimax_h3 import attention_minimax_h3
+from ...models.transformers.wan2_2 import attention_wan
+from ...parallel.config import DiTParallelConfig
 from ...parallel.manager import _2D_FABRICS, CCLManager, CCLOp
 from ...utils import tensor
 from ...utils.check import assert_quality
@@ -140,6 +143,32 @@ def test_block_takes_the_unfused_path_on_a_linear_reduce_scatter(monkeypatch, re
     block.ff_compute_kernel_config = None
     monkeypatch.setattr(ttnn, "addcmul", lambda a, b, c: b)
     assert block._modulated_ffn(_FeedForward(), lambda x: x, "x", "shift", "scale", "gate") == path
+
+
+@pytest.mark.parametrize(("sp_axis", "use_exp"), [(Ring, True), (Linear, False)], ids=["ring", "linear"])
+@pytest.mark.parametrize("module", [attention_wan, attention_minimax_h3], ids=["wan", "minimax_h3"])
+def test_exp_ring_sdpa_needs_a_ring_sequence_parallel_axis(monkeypatch, module, sp_axis, use_exp) -> None:
+    """TP 4 x SP 32 takes the exp ring SDPA only when its sequence-parallel axis rings, since that op runs Ring only."""
+    # No device needed: the layers, tensors and configs the constructors build are stubs.
+    stubs = ["ColParallelLinear", "DistributedRMSNorm", "bf16_tensor"]
+    if module is attention_wan:
+        stubs.append("LoRAColParallelLinear")
+    for name in stubs:
+        monkeypatch.setattr(module, name, lambda *args, **kwargs: object())
+    monkeypatch.setattr(module, "is_blackhole", lambda: True)
+    monkeypatch.setattr(ttnn, "SDPAProgramConfig", lambda **kwargs: object())
+    monkeypatch.setattr(ttnn, "init_device_compute_kernel_config", lambda *args, **kwargs: object())
+    mesh_device = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=12, y=10), arch=lambda: None)
+    kwargs = dict(
+        mesh_device=mesh_device,
+        ccl_manager=_manager([Ring, sp_axis], shape=(4, 32), topology=Ring),
+        parallel_config=DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(32, 1), tp=(4, 0)),
+    )
+    if module is attention_wan:
+        attention = attention_wan.WanAttention(dim=5120, num_heads=40, **kwargs)
+    else:
+        attention = attention_minimax_h3.MiniMaxH3Attention(hidden_size=7168, num_heads=56, head_dim=128, **kwargs)
+    assert attention.use_exp_ring_sdpa is use_exp
 
 
 # A Galaxy and its submeshes. An axis rings only if it spans the whole Galaxy axis, since only then is the wrap link
