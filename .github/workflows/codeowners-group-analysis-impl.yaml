@@ -233,7 +233,8 @@ jobs:
           echo "Checkbox request on PR #$REQUESTED_PR by $REQUESTER accepted"
 
   # A manual run finds its PR from the branch, here rather than in the codeowners job, so the job's per-PR
-  # concurrency group can use the PR number.
+  # concurrency group can use the PR number. Without one (no open PR, or a failed lookup) the manual run stops: it
+  # would otherwise rewrite the summary outside the PR's lock.
   dispatch-pr:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-slim
@@ -254,14 +255,19 @@ jobs:
                   -H "Accept: application/vnd.github+json" \
                   --data-urlencode "head=${GITHUB_REPOSITORY_OWNER}:$BRANCH" \
                   --data-urlencode "state=open" \
-                  "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls") || PRS="[]"
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls") || {
+            echo "::error::Could not look up the PR for branch $BRANCH"
+            exit 1
+          }
           echo "pr-number=$(echo "$PRS" | jq -r '.[0].number // empty')" >> "$GITHUB_OUTPUT"
 
   codeowners:
     needs: [checkbox-gate, dispatch-pr]
     if: >-
       !cancelled() && (
-        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'workflow_dispatch' &&
+         needs.dispatch-pr.result == 'success' &&
+         needs.dispatch-pr.outputs.pr-number != '') ||
         (github.event_name == 'issue_comment' &&
          github.event.issue.pull_request &&
          github.event.comment.user.type != 'Bot' &&
