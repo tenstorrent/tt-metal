@@ -58,7 +58,6 @@ show_help() {
     echo "  --configure-only                 Only configure the project, do not build."
     echo "  --without-distributed            Disable distributed compute support (OpenMPI dependency). Enabled by default."
     echo "  --without-python-bindings        Disable Python bindings (ttnncpp will be available as standalone library, otherwise ttnn will include the cpp backend and the python bindings), Enabled by default"
-    echo "  --enable-fake-kernels-target     Enable fake kernels target, to enable generation of compile_commands.json for the kernels to enable IDE support."
     echo "  --enable-lto                     Enable Link Time Optimization (LTO) for Release/RelWithDebInfo builds."
     echo "  --disable-warnings-as-errors     Disable treating warnings as errors (CMAKE_COMPILE_WARNING_AS_ERROR=OFF)."
     echo "  --enable-deprecation-warnings    Report uses of deprecated declarations as warnings, never errors (TT_METAL_DEPRECATION_WARNINGS=ON)."
@@ -112,7 +111,6 @@ host_march="x86-64-v3"
 configure_only="OFF"
 enable_distributed="ON"
 with_python_bindings="ON"
-enable_fake_kernels_target="OFF"
 enable_lto="OFF"
 warnings_as_errors="ON"
 deprecation_warnings="OFF"
@@ -158,7 +156,6 @@ host-march:
 configure-only
 without-distributed
 without-python-bindings
-enable-fake-kernels-target
 enable-lto
 disable-warnings-as-errors
 enable-deprecation-warnings
@@ -232,8 +229,6 @@ while true; do
             configure_only="ON";;
         --without-python-bindings)
             with_python_bindings="OFF";;
-        --enable-fake-kernels-target)
-            enable_fake_kernels_target="ON";;
         --enable-lto)
             enable_lto="ON";;
         --disable-warnings-as-errors)
@@ -490,12 +485,6 @@ if [ "$enable_distributed" = "ON" ]; then
     cmake_args+=("-DENABLE_DISTRIBUTED=ON")
 else
     cmake_args+=("-DENABLE_DISTRIBUTED=OFF")
-fi
-
-if [ "$enable_fake_kernels_target" = "ON" ]; then
-    cmake_args+=("-DENABLE_FAKE_KERNELS_TARGET=ON")
-else
-    cmake_args+=("-DENABLE_FAKE_KERNELS_TARGET=OFF")
 fi
 
 if [ "$enable_lto" = "ON" ]; then
