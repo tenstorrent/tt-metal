@@ -3039,10 +3039,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         # A low-res first stage runs on a frame job only when the request names it (`LOWRES_DEFAULTS` are text cells).
         forwards = scheduler.num_inference_steps
-        lowres = (
-            bool(keyframes)
-            and LOWRES_STEPS_ENV in os.environ
-            and self._lowres_stage(forwards, num_latent_frames, latent_height, latent_width)
+        lowres = (not keyframes or LOWRES_STEPS_ENV in os.environ) and self._lowres_stage(
+            forwards, num_latent_frames, latent_height, latent_width
         )
 
         # 2. Text (plus the vision block, for fl2va). A request that sends its prompt as text alone
@@ -3066,33 +3064,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # function is what makes that order testable without a mesh.
         # It hangs on the seed and the request's shape alone: a host thread draws it, and after it the rows a
         # low-res first stage starts from, while the device encodes the prompt.
-        beside = ThreadPoolExecutor(1, "h3_request_noise")
-        request_noise = beside.submit(
-            draw_request_latents,
-            torch.Generator().manual_seed(seed),
-            condition_latent_shapes=((1, latent_height, latent_width),) * len(keyframes),
-            latent_channels=self.vae_config.latent_channels,
-            num_latent_frames=num_latent_frames,
-            latent_height=latent_height,
-            latent_width=latent_width,
-            num_audio_latents=num_audio_latents,
-            audio_latent_channels=self.audio_config["latent_channels"],
-            patch_size=self.patch_size,
+        request_noise, lowres_noise = self._draw_request_noise_beside(
+            seed,
+            ((1, latent_height, latent_width),) * len(keyframes),
+            num_latent_frames,
+            latent_height,
+            latent_width,
+            num_audio_latents,
+            lowres,
         )
-        lowres_noise = None
-        if isinstance(lowres, tuple):
-            lowres_noise = beside.submit(
-                lambda: lowres_noise_rows(
-                    request_noise.result()[1],
-                    num_latent_frames,
-                    latent_height,
-                    latent_width,
-                    self.vae_config.latent_channels,
-                    self.patch_size,
-                    *lowres[1:],
-                )
-            )
-        beside.shutdown(wait=False)  # the thread ends with the draws
         with self._track_cache_misses(on_event, "encoder"):
             prompt_embeds, text_token_tags = self._encode_request_prompt(
                 "t2va" if text_only else flavor, prompt, [] if text_only else keyframes
@@ -3177,6 +3157,47 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
 
     @torch.no_grad()
+    def _draw_request_noise_beside(
+        self,
+        seed: int,
+        condition_latent_shapes: tuple[tuple[int, int, int], ...],
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        num_audio_latents: int,
+        lowres,
+    ) -> tuple[Future, Future | None]:
+        """Start the request's noise on a host thread: `draw_request_latents` off the seed, and, when `lowres` is a
+        stage, the rows it starts from, cut from that draw's video rows. The thread ends with the draws."""
+        beside = ThreadPoolExecutor(1, "h3_request_noise")
+        request_noise = beside.submit(
+            draw_request_latents,
+            torch.Generator().manual_seed(seed),
+            condition_latent_shapes=condition_latent_shapes,
+            latent_channels=self.vae_config.latent_channels,
+            num_latent_frames=num_latent_frames,
+            latent_height=latent_height,
+            latent_width=latent_width,
+            num_audio_latents=num_audio_latents,
+            audio_latent_channels=self.audio_config["latent_channels"],
+            patch_size=self.patch_size,
+        )
+        lowres_noise = None
+        if isinstance(lowres, tuple):
+            lowres_noise = beside.submit(
+                lambda: lowres_noise_rows(
+                    request_noise.result()[1],
+                    num_latent_frames,
+                    latent_height,
+                    latent_width,
+                    self.vae_config.latent_channels,
+                    self.patch_size,
+                    *lowres[1:],
+                )
+            )
+        beside.shutdown(wait=False)
+        return request_noise, lowres_noise
+
     def _call_ref2va(
         self,
         prompt: str,
@@ -3238,13 +3259,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         self._log(f"ref2va: reference prepare {prepare_seconds:.2f} s")
 
-        # 2. Text, plus one vision block per image reference and one per merged frame pair of a video.
-        with self._track_cache_misses(on_event, "encoder"):
-            shown = prompt_references(os.environ, prepared)
-            if len(shown) < len(prepared):
-                self._log("text-only anchored pictures: they condition the clip through their VAE rows alone")
-            prompt_embeds, text_token_tags = self._encode_request_prompt("ref2va", prompt, [], shown)
-
         scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
 
         # A low-res first stage the request's keys ask for runs on a request with a soundtrack, which has no size,
@@ -3256,6 +3270,25 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             and all(reference.kind == "audio" or reference.anchor for reference in prepared)
             and self._lowres_stage(scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width)
         )
+
+        # The request's noise hangs on the seed and the shapes alone. An anchored picture is prepared onto the target
+        # canvas, so its latent shape is known before the encode and the draws start now, beside the prompt encode; a
+        # free picture or video reference has its shape from the encode and its draw waits for it (the check below).
+        visual = [reference for reference in prepared if reference.kind != "audio"]
+        guessed = ((1, latent_height, latent_width),) * len(visual) if all(r.anchor for r in visual) else None
+        request_noise = lowres_noise = None
+        if guessed is not None:
+            request_noise, lowres_noise = self._draw_request_noise_beside(
+                seed, guessed, num_latent_frames, latent_height, latent_width, num_audio_latents, lowres
+            )
+
+        # 2. Text, plus one vision block per image reference and one per merged frame pair of a video.
+        with self._track_cache_misses(on_event, "encoder"):
+            shown = prompt_references(os.environ, prepared)
+            if len(shown) < len(prepared):
+                self._log("text-only anchored pictures: they condition the clip through their VAE rows alone")
+            prompt_embeds, text_token_tags = self._encode_request_prompt("ref2va", prompt, [], shown)
+
         small = {}
         if isinstance(lowres, tuple):
             low_height, low_width = lowres[1] * ratio, lowres[2] * ratio
@@ -3299,19 +3332,23 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         # 4. All the noise for the request, off one generator, in the reference's draw order:
         # conditioning first (one draw per VISUAL reference, at its own resolved shape), then video,
-        # then audio. Drawn after the encode because only the encode knows those shapes.
-        generator = torch.Generator().manual_seed(seed)
-        condition_noise, video_rows, audio_rows = draw_request_latents(
-            generator,
-            condition_latent_shapes=reference_condition_shapes(prepared),
-            latent_channels=self.vae_config.latent_channels,
-            num_latent_frames=num_latent_frames,
-            latent_height=latent_height,
-            latent_width=latent_width,
-            num_audio_latents=num_audio_latents,
-            audio_latent_channels=self.audio_config["latent_channels"],
-            patch_size=self.patch_size,
-        )
+        # then audio. A free reference's shape is known only after the encode, so its draw waits for it.
+        shapes = reference_condition_shapes(prepared)
+        if request_noise is not None and shapes == guessed:
+            condition_noise, video_rows, audio_rows = request_noise.result()
+        else:
+            lowres_noise = None
+            condition_noise, video_rows, audio_rows = draw_request_latents(
+                torch.Generator().manual_seed(seed),
+                condition_latent_shapes=shapes,
+                latent_channels=self.vae_config.latent_channels,
+                num_latent_frames=num_latent_frames,
+                latent_height=latent_height,
+                latent_width=latent_width,
+                num_audio_latents=num_audio_latents,
+                audio_latent_channels=self.audio_config["latent_channels"],
+                patch_size=self.patch_size,
+            )
 
         # 5. Noise-augment the VISUAL condition rows to t = 0.999. The audio rows are left clean and
         # run at a literal t = 1.0 for every step -- see `references.py`.
@@ -3394,6 +3431,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             on_audio=on_audio,
             lowres_condition_rows=lowres_condition_rows,
             lowres_job=lowres_job,
+            lowres_noise=lowres_noise,
             sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
             seed=seed,
         )
