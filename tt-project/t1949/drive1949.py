@@ -40,7 +40,7 @@ VOICE = Path(os.environ["T1949_VOICE"])
 PROC = os.environ["T1949_PROC"]  # plain | voice
 DEADLINE = float(os.environ.get("T1949_DEADLINE") or 0)
 ARMS_ON = os.environ["T1949_ARMS"].split(",")
-PLAN = os.environ["T1949_PLAN"].split(",")
+PLAN = [p for p in os.environ["T1949_PLAN"].split(",") if p]
 FRAMES, H, W = 243, 768, 1344
 
 K = "MINIMAX_H3_"

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Task 1949 chain on the project host:
-#   bash chain1949.sh <name> <label>:<plain arms or ->:<voice arms or ->:<tries>[:<voice file>[:<run1949.sh's 5th argument>]] ...
+#   bash chain1949.sh <name> <label>:<plain arms or ->:<voice arms or ->:<tries>:<voice file or empty>:<check or plan=<letters>> ...
 # A step is a label; it is sent again while its job ends with 7 (stopped or out of time), at most <tries> times (a
 # timing step, plan=..., measures every arm again in a folder of the new job's own). Jobs go through the blx04 broker
 # by blx04-submit.sh, one at a time, each ending by itself inside 600 s.
@@ -29,6 +29,10 @@ first_note() {  # <chain key>: model-free, ends with the chain
     sleep 10
   done
 }
+for step in "$@"; do  # no job is sent for a step run1949.sh would refuse
+  IFS=: read -r L _ _ _ _ MODE <<< "$step"
+  case $MODE in check | plan=*) ;; *) echo "chain1949: step $L needs check or plan=<letters> as its 6th field"; R=2; exit 2 ;; esac
+done
 n=0
 for step in "$@"; do
   IFS=: read -r L PARMS VARMS TRIES VF MODE <<< "$step"
@@ -36,7 +40,7 @@ for step in "$@"; do
   for t in $(seq 1 "$TRIES"); do
     SPEC=$D/job-$L-$t.spec
     printf '%s\n' "ID=woman-t1949-$L-$t" TASK=t1949 "CONFIG=woman-t1949-$L-$t" TIMEOUT=600 WORKDIR=$Q ENV=$D/env1949.yaml \
-      "CMD=bash $D/run1949.sh 570 $L $PARMS $VARMS ${MODE:--} $VF" "# blx04 reason: $REASON" > $SPEC
+      "CMD=bash $D/run1949.sh 570 $L $PARMS $VARMS $MODE $VF" "# blx04 reason: $REASON" > $SPEC
     n=$((n + 1)); [ $n = 1 ] && { first_note $L.$t & }
     chain_job $L.$t $D/blx04-submit.sh $SPEC || true
     echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $L try $t: job ${CHAIN_JOB_ID:-none} exit ${CHAIN_JOB_EXIT:-none}" | tee -a $Q/chain-steps.log

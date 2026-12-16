@@ -9,7 +9,7 @@
 # section exactly and the stages add up to the wall with "other" as the named residue.
 # The headers take the box and the ladder from the load rows and the forward count from the timed clips' step ends.
 # With a quiet rows log (a broker box's QUIET lines, one per job) the table and the note say per job whether its
-# window was clean; without one, a 1-minute load over 8 marks the box as not quiet.
+# window was clean (a job with no line there says so); without one, a 1-minute load over 8 marks the box as not quiet.
 # Writes time.md and note.txt (the ROWS note's text) in <out dir>.
 import json
 import re
@@ -119,7 +119,7 @@ def quiet_rows(folder, log):
         m = QUIET.search(line)
         if m and m.group(1) in jobs:
             found[m.group(1)] = m.groups()[1:]
-    return [(job, jobs[job], found[job]) for job in jobs if job in found]
+    return [(job, jobs[job], found.get(job)) for job in jobs] if log else []
 
 
 def main(folder, out, log=None):
@@ -155,7 +155,11 @@ def main(folder, out, log=None):
         elif r.get("kind") in ("cut", "stopped", "failed"):
             text.append("%s %s: %s" % (r["folder"], r["kind"], json.dumps({k: r[k] for k in r if k != "folder"})[:300]))
     quiet = quiet_rows(folder, log)
-    for name, procs, (start, end, n, clean, window, verdict) in quiet:
+    for name, procs, row in quiet:
+        if not row:
+            text.append("QUIET %s (%s): no row in the log" % (name, " + ".join(procs)))
+            continue
+        start, end, n, clean, window, verdict = row
         text.append(
             "QUIET %s (%s): clean %s, %s of %s clips clean, load1 %s at the start and %s at the end, window %s"
             % (name, " + ".join(procs), verdict, clean, n, start, end, window)
@@ -290,9 +294,13 @@ def main(folder, out, log=None):
         )
         text += ["", host]
         if quiet:  # the box's own verdict per job, not the load rule
-            for name, procs, (start, end, n, clean, window, verdict) in quiet:
+            for name, procs, row in quiet:
+                if not row:
+                    host += "; QUIET %s: no row" % name
+                    continue
+                start, end, n, clean, window, verdict = row
                 host += "; QUIET %s clean: %s (%s of %s clips, load1 %s to %s)" % (name, verdict, clean, n, start, end)
-            if any(q[2][5] != "yes" for q in quiet):
+            if any(q[2] and q[2][5] != "yes" for q in quiet):
                 host += " (box not quiet)"
         elif max(load) > 8:
             host += " (box not quiet)"

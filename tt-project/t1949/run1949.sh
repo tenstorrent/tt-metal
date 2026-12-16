@@ -45,7 +45,7 @@ trap 'STOP=1; for p in plain voice voice8; do touch $Q/out/$L/$p/stop 2>/dev/nul
 run_proc() {  # <proc> <arms> <deadline>
   local P=$1 A=$2 D=$3 O=$Q/out/$L/$1
   [ "$A" = - ] && return 0
-  mkdir -p $O
+  mkdir -p $O; rm -f $O/stop $O/failed $O/done
   local left=$((D - $(date +%s)))
   [ $left -ge 120 ] || { touch $O/stopped; return 7; }
   echo "T1949 $L/$P: arms $A, tree $(cat $W/COMMIT), job $JOB, $left s, load1 $(cut -d' ' -f1 /proc/loadavg), $(TZ=America/Los_Angeles date '+%H:%M:%S PST')"
