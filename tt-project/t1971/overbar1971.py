@@ -17,8 +17,11 @@ for cell in sys.argv[1:]:
         if line.startswith("VB "):
             m = re.search(r"off mean ([\d.]+) sd ([\d.]+) \| on mean ([\d.]+) \| bar ([\d.]+)", line)
             off, sd, on, bar = map(float, m.groups())
-            print("%s | %s | seeds mean | on %.4f | bar %.4f | %.2f SD under off's mean (bar at 1 SD)%s"
-                  % (cell, name, on, bar, (off - on) / sd, " [device row: CPU rescore]" if "NEAR" in line else ""))
+            # off's seed SD can be 0 (dynamic_degree 1.0 on every seed): then the bar is off's mean itself
+            under = "%.2f SD under off's mean (bar at 1 SD)" % ((off - on) / sd) if sd else \
+                "%.4f under off's mean (off's SD is 0, the bar is off's mean)" % (off - on)
+            print("%s | %s | seeds mean | on %.4f | bar %.4f | %s%s"
+                  % (cell, name, on, bar, under, " [device row: CPU rescore]" if "NEAR" in line else ""))
             continue
         miss = [int(s) for s in re.findall(r"s(\d+)", line.split("MISS")[1])]
         if line.startswith("background ratio"):
