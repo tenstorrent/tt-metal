@@ -174,3 +174,27 @@ Exact next step:
    encoder on c31u02 after; stage venv + ComfyUI + upscaler on c21u08 (ledger entry); start the recipe detached once
    pid 2093622 (task 1895's render) has ended; watcher on blx04 pulls saves.
 5. Tail decode row when `/home/smarton/fasth3/data/t1940/c31/exp/dev-s42-tail22/shim-k25.txt` exists.
+
+## State 17:42 PST 12-15 (run 7728, after its 5th compaction)
+
+Done since 17:32 PST:
+- **Step 2, end-pose row (tail decode, done)**: the device's seed 42 final latents, last 22 latent frames, through the
+  authors' VAE decode on yyz2-c31u02 (13 threads fp32, 2,093 s), exported as the device clip (k25), window 215-242:
+  **sweater 0.949, mouth 0.394, wall 0.085** against the device clip's 0.978 / 0.398 / 0.088 (u00 export: 0.820 /
+  0.367 / 0.087). Mean |diff| to the device clip in the end window 2.0 / 1.6 / 0.6 grey levels. So the device's VAE
+  decode is not where the shimmer enters: it is in the latents. Files: `/home/smarton/fasth3/data/t1940/c31/exp/dev-s42-tail22/`
+  (`refvae_s42_tail22-k25.mp4`, `shim-k25.txt`). The full decode (clip `em4_refvae_s42_cpu.mp4`) is queued by the chain
+  on c31u02; the run-7720 watcher `t1940-watch` pulls and measures it.
+- `noise1940.py` written and run: `/home/smarton/fasth3/data/t1940/rec/noise/` holds `p1/p2-noise-video.npy`,
+  `p1/p2-noise-audio.npy`, `noise.json`, `noise-device.json` (p1 video sha b909a4ab8ec036eb, p2 e20b8cf88a54dc23).
+  Mapping confirmed by the device's `index.json` (p1 = `06`, p2 = `05`, sound `03` / `07`).
+- yyz2-c21u08: 566 G RAM, 32 cores x 2, /mnt/raid 186 G free, python3.10 there, the low-step file
+  `/mnt/raid/smarton/fasth3-t1936/v1t.safetensors` has the public file's sha256 (204b9a5d...). Task 1895's render is
+  pid 2093622 on CPUs 0,3-31 (30 threads): start the recipe only when it has ended. Recipe: CPUS=4-31, 28 threads,
+  `--split-attn`, `--no-decode`.
+- ref1495.py (base of ref1940.py): stages `stage_noise` (skipped when noise.json exists), `stage_text`, `stage_guides`
+  (skipped when cond-p1.pt, cond-p2.pt, guides.json exist), `run_pass(tag, latent, sigmas)` (reads `cond-<tag>.pt`),
+  `stage_upscale` (upscale1094 from `--up-code`), block checkpoint through `REF1495_DEADLINE` (exit 8 -> rerun).
+
+Exact next step: write `bean/ref1940.py` (see the plan in the 17:32 block), add `cond` and `rec` to `bean/rig1940.sh`,
+stage, `scale:` note, cond on c31u02, rig on c21u08 (ledger entry), recipe once pid 2093622 has ended.
