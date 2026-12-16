@@ -382,3 +382,31 @@ State 09:18 PST 12-16 (run 7971, 2 compactions):
   judge1971.py st10 / tx10 / fl5 / st5 / tx5 -> 'ROWS lcm cells' notes; after after-fw ends:
   judge1971.py w62a --forwards --vb-left '.../score/fl10-off-s%s.log' --vb-right '.../score/j8-w62a-s%s.log'
   (same for w42a) -> 'ROWS web default forwards' by 11:45 PST; ttp obligation progress o1045; hand-off.
+
+## State 09:40 PST 12-16 (run 7971, after the 5th compaction)
+
+- Commits: judge1971.py luma guard 72b15824f524; kit 47670667f4c7 (j4, j5 now off, on: ABA did not fit 600 s;
+  on-first, seconds-only jobs j9 (fl5r st5r tx5r fl5p4r st5p4r), j10 (fl10p4r st10p4r tx10p4r), j11 (fl15 off, on
+  exported + fl6r), j12 (fl15r, st6r); run1971.sh takes j1..j12; readers write `read/<cell>/judge-<cell>.txt` and
+  `read/secs-<job>.txt`).
+- 09:33 PST I stopped t1971-c3, t1971-after-rest2, t1971-after-fw (the chain had j8, due 11:30, ahead of j5, due
+  10:00; j8 was never submitted). 09:35 PST relaunched, all detached in run 7971:
+  `t1971-c4` = chain c2 `j5:2:1000 j9:2:1000 j8:2:1130 j4:2:1130 j10:2:1130 j11:2:1230 j12:2:1230`;
+  `t1971-after-rest3` = after-rest.sh <c4 rc> j5 j9 j4 j10 j11 j12; `t1971-after-fw2` = after-fw.sh (waits on j8).
+- Orders run: job 067 (j1) off first; 072 (j2) off first; 074 (j6) on first (tx10r, st10r); 076 (j3) off, on, off in
+  one process = off first only; 085 (j7) on first (fl10). j9, j10, j12 and the r cells of j11 begin with the switch on.
+- Done and posted: fl10 rows both orders, 'VERDICT fl10: both orders, 0.77 s'.
+- st10, tx10 (job 072 pairs, 074 on-first seconds): seconds in both orders (st10 0.757 / 0.863 s, tx10 0.715 / 0.818 s);
+  VBench, background, look pass; by the letter st10 misses |luma - picture| at frames 0 and 8 (seed 42 +0.38 / +0.39,
+  seed 43 +0.09 at frame 0), tx10 misses loudness seed 44 (1.88 LU), Laplacian frame 0 seed 43 and frame 24 seed 44,
+  flicker seed 43 (+0.099): no VERDICT line from me, the coordinator's call.
+- j3 (job 076) judged 09:38 PST, files `read/{fl5,st5,tx5}/judge-*.txt`:
+  fl5 MISS: VBench subject 0.9736 under bar 0.9746 (near: CPU rescore), background ratio 2.08 / 1.01 / 2.53 (bar 1.25),
+  flicker seed 44 +0.373, luma frame 24 seed 42 +4.39, head shift seeds 42, 43. st5: VBench and background pass
+  (1.035, 0.987, 1.125); misses luma frame 24 seed 42 +1.08, head shift seed 44 +0.19 (bar 0.19), loudness seed 42
+  +2.02 LU. tx5: VBench and background pass (1.19, 1.03, 1.14); miss flicker seed 42 +0.084 (bar 0.025).
+  Look of the three cells: subagent, result in the next block.
+- Next: post 'ROWS lcm cells' for job 072 and job 076; when after-fw2 ends judge w62a / w42a
+  (`read/<arm>/judge-<arm>.txt`, `read/secs-j8.txt`), look at sheets under
+  /home/smarton/fasth3/private/web-default-forwards/, post 'ROWS web default forwards' (due 11:45 PST); then the
+  per-job rows of j5, j9, j4, j10, j11, j12, the table and VERDICT lines for cells with both orders and passing lines.
