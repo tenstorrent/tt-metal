@@ -11,16 +11,19 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.gemma4.tt.generator_vllm import (
+from models.demos.gemma4.tt.kv_pair_shard import KV_PAIR_SHARD_ENV
+from models.demos.gemma4.tt.warmup_isls import plan_prefill_pieces
+from models.ttt_compat.tt.generator import Generator
+
+pytest.importorskip("vllm")
+
+from models.demos.gemma4.tt.generator_vllm import (  # noqa: E402
     Gemma4ForCausalLM,
     Gemma4UnifiedVisionForConditionalGeneration,
     Gemma4VisionForConditionalGeneration,
     gemma4_mm_items_to_restore,
     gemma4_mm_restart_outside_vision_items,
 )
-from models.demos.gemma4.tt.kv_pair_shard import KV_PAIR_SHARD_ENV
-from models.demos.gemma4.tt.warmup_isls import plan_prefill_pieces
-from models.ttt_compat.tt.generator import Generator
 
 
 class _FakeDevice:
@@ -207,6 +210,26 @@ def test_hma_sliding_window_retains_full_window_for_d_restart(
     first_required_key = max(0, restart - model_window + 1)
     assert first_allocated_key <= first_required_key
     assert first_transferred_key <= first_required_key
+
+
+def test_hma_sliding_window_unbounded_without_prefix_caching_vs_bounded(monkeypatch):
+    """Unbounded HMA retains rewind headroom even with prefix caching off; bounded ring mode keeps base 1024."""
+    monkeypatch.delenv(KV_PAIR_SHARD_ENV, raising=False)
+    monkeypatch.setattr(Gemma4ForCausalLM, "_HYBRID_KV_CACHE_GROUPS_ENABLED", True)
+    monkeypatch.setattr(
+        Gemma4ForCausalLM,
+        "model_capabilities",
+        {**Gemma4ForCausalLM.model_capabilities, "supports_prefix_caching": False},
+    )
+    monkeypatch.setattr(ttnn, "get_num_devices", lambda: 4, raising=False)
+
+    monkeypatch.setenv("GEMMA4_BOUNDED_SLIDING_KV_CACHE", "0")
+    specs_unbounded = Gemma4ForCausalLM.get_kv_cache_spec(_gemma4_31b_vllm_config(128))
+    assert specs_unbounded["model.layers.0.self_attn"].sliding_window == 1280
+
+    monkeypatch.setenv("GEMMA4_BOUNDED_SLIDING_KV_CACHE", "1")
+    specs_bounded = Gemma4ForCausalLM.get_kv_cache_spec(_gemma4_31b_vllm_config(128))
+    assert specs_bounded["model.layers.0.self_attn"].sliding_window == 1024
 
 
 def test_e2b_kv_shared_sink_layers_declare_empty_parts():

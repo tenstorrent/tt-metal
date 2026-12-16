@@ -1939,16 +1939,19 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         block_size = cache_config.block_size
 
         spec_sliding_window = sliding_window
-        if (
-            cls._HYBRID_KV_CACHE_GROUPS_ENABLED
-            and sliding_window is not None
-            and cls.model_capabilities.get("supports_prefix_caching")
-        ):
-            # A resumed prefill (prefix hit or NIXL decode tail) rewinds start_pos to the LCM of
-            # SDPA_CHUNK_ALIGN and every group's unified block size. Extending SlidingWindowSpec's
-            # retention window by that rewind alignment makes SlidingWindowManager and NIXL keep
-            # and transfer the full model sliding_window of keys for the earliest recomputed query,
-            # while TT's SDPA kernel still masks strictly to hf_config.sliding_window.
+        bounded_env = os.environ.get("GEMMA4_BOUNDED_SLIDING_KV_CACHE", os.environ.get("GEMMA4_BOUNDED_SLIDING"))
+        unbounded_sliding = (
+            bool(cls.model_capabilities.get("supports_prefix_caching"))
+            or getattr(vllm_config, "kv_transfer_config", None) is not None
+            or (bounded_env is not None and bounded_env.lower() not in ("1", "true", "yes"))
+        )
+        if cls._HYBRID_KV_CACHE_GROUPS_ENABLED and sliding_window is not None and unbounded_sliding:
+            # A resumed prefill (prefix hit, unaligned chunked prefill, or NIXL decode tail)
+            # rewinds start_pos to the LCM of SDPA_CHUNK_ALIGN and every group's unified block
+            # size. Extending SlidingWindowSpec's retention window by that rewind alignment
+            # makes SlidingWindowManager and NIXL keep and transfer the full model sliding_window
+            # of keys for the earliest recomputed query, while TT's SDPA kernel still masks
+            # strictly to hf_config.sliding_window. Bounded ring mode keeps the base window.
             sliding_page = sliding_kv_heads_per_dev * sliding_head_dim
             full_page = full_kv_heads_per_dev * full_spec_head_size
             target_page = math.lcm(sliding_page, full_page)
