@@ -61,6 +61,10 @@ MM_BIG_CFG: dict[tuple, tuple] = {
     (288, 20, *_BF): (*_MM_GRID, 8, 8, 8, 2, 2),  # modality expert fc1, K-concatenated
     (64, 96, *_BF): (*_MM_GRID, 8, 8, 4, 1, 4),  # MoE output, K-concatenated
     (384, 2, *_F32): (*_MM_GRID, 8, 8, 2, 2, 2),  # post-adapter fp32
+    (128, 48, *_BF): (*_MM_GRID, 16, 8, 4, 1, 4),  # refiner multi-modality qkv, video rows
+    (128, 172, *_BF): (*_MM_GRID, 8, 8, 8, 2, 2),  # refiner multi-modality up_gate, video rows
+    (32, 128, *_BF): (*_MM_GRID, 16, 8, 4, 1, 4),  # refiner multi-modality projection, video rows
+    (86, 128, *_BF): (*_MM_GRID, 16, 8, 4, 1, 4),  # refiner multi-modality down, video rows
 }
 # The multi-modality linears' audio / text row-tiles (MagiLinear._modsplit), 512 .. BIG_ROWS rows
 MM_TAIL_CFG: dict[tuple, tuple] = {
@@ -276,29 +280,58 @@ class MeshLayout:
         lins = (lin, *small)
         if not (self.tp > 1 and all(li.num_modality == 1 and li.bias is None for li in lins)):
             return None
-        from ....utils.matmul import get_agmm_config
-
-        ccl, w = self.ccl_manager, lin.weight.data
+        w = lin.weight.data
         outs = []
         for s in small:
             gl = matmul(xn, self.gathered_weight(s.weight.data, 3), compute=s.compute, dtype=ttnn.bfloat16)
             outs.append(self.tp_all_to_all(gl, 3, 2))  # [1, 1, R, N_local]
             ttnn.deallocate(gl)
         xc = self.tp_all_to_all(xn, 3, 2)  # [1, 1, R, C / tp]
+        y, _ = self.ag_matmul(xc, w, lin.compute)
+        lin._gathered = (xc, y)
+        for s, o in zip(small, outs):
+            s._gathered = (xc, o)
+        return xc
+
+    def ag_matmul(self, xc: ttnn.Tensor, w: ttnn.Tensor, compute) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """x @ w for x split along its columns over TP (xc [1, 1, R, K / tp]) and w [K, N] (bf16 out): the fused
+        all-gather matmul. Returns (x @ w, the gathered x [1, 1, R, K]: a ping-pong buffer, valid until the next
+        all-gather matmul of the same shape but one)."""
+        from ....utils.matmul import get_agmm_config
+
+        ccl = self.ccl_manager
         m, k, n = xc.padded_shape[-2], w.padded_shape[-2], w.padded_shape[-1]
         _, cfg, workers = get_agmm_config(m, k, n, full_grid=self.mesh_device.compute_with_storage_grid_size(),
                                           cluster_size=self.tp, num_links=ccl.num_links, force_transpose=True)  # fmt: skip
         buf = ccl.get_ag_ping_pong_buffer(xc.shape, -1, self.tp_axis, dtype=xc.dtype)
         y = ttnn.experimental.all_gather_minimal_matmul_async(
-            input_tensor=xc, weight_tensor=w, bias_tensor=None, config=cfg, compute_kernel_config=lin.compute,
+            input_tensor=xc, weight_tensor=w, bias_tensor=None, config=cfg, compute_kernel_config=compute,
             persistent_output_buffer=buf, multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(self.tp_axis),
             num_links=ccl.num_links, topology=ccl.topology, cluster_axis=self.tp_axis, barrier_semaphore=None,
             force_transpose=True, num_workers_per_link=workers, num_buffers_per_channel=24, chunks=1,
             dtype=ttnn.bfloat16)[0]  # fmt: skip
-        lin._gathered = (xc, y)
-        for s, o in zip(small, outs):
-            s._gathered = (xc, o)
-        return xc
+        return y, buf
+
+    def matmul_reduce_scatter(self, x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
+        """Sum over TP of x @ w (x [1, 1, R, K_local], w this device's [K_local, N] rows of a row-parallel weight),
+        scattered along the columns: [1, 1, R, N / tp] bf16, by the fused matmul + reduce-scatter (as
+        `RowParallelLinear.forward_fused_addcmul`, without the addcmul; exact-size output)."""
+        from ....utils.matmul import get_fused_mmrs_config
+
+        ccl, dram = self.ccl_manager, ttnn.DRAM_MEMORY_CONFIG
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        params = get_fused_mmrs_config(x.padded_shape[-2], x.padded_shape[-1], w.padded_shape[-1], grid, ccl.num_links)
+        l1_handoff = params["mm_window_blocks"] is not None
+        _, out = ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
+            input_tensor=x, weight_tensor=w, dim=3, multi_device_global_semaphore=ccl.get_rs_ping_pong_semaphore(
+                self.tp_axis), **params, memory_config_mm=ttnn.L1_MEMORY_CONFIG if l1_handoff else dram,
+            rs_intermediate_mem_config=dram, rs_output_mem_config=dram, topology=ccl.topology,
+            cluster_axis=self.tp_axis, compute_kernel_config=compute,
+            barrier_semaphore=ccl.get_barrier_semaphore(self.tp_axis), using_persistent_buffers=False,
+            dtype=ttnn.bfloat16, mm_progress_counters=ccl.get_mm_progress_counters_buffer(),
+            mm_credit_counters=ccl.get_mm_credit_counters_buffer() if l1_handoff else None,
+        )  # fmt: skip
+        return out
 
     def a2a_ok(self, x: ttnn.Tensor) -> bool:
         """matmul_sum by the all-to-all + full-K matmul: on the row-split residual, up to A2A_MAX_K K tiles."""
