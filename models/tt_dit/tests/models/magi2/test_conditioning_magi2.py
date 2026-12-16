@@ -30,7 +30,7 @@ from models.tt_dit.models.transformers.magi2.transformer_magi2 import preview_la
 from models.tt_dit.pipelines.magi2 import conditioning_magi2 as cond
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import LATENT_MEAN, LATENT_STD, ReferenceImages, load_tokenizer
 from models.tt_dit.tests.models.magi2 import reference_shim_magi2 as shim
-from models.tt_dit.tests.models.magi2.reference_shim_vae_magi2 import code_dir, import_reference
+from models.tt_dit.tests.models.magi2.reference_shim_vae_magi2 import _torch_compile_disabled, code_dir
 
 PREVIEW_HW = (512, 896)  # the preview's generation size (height, width)
 VIDEO_1S, AUDIO_1S = (4, 32, 56), 25  # 1 s clip latent, audio latent frames
@@ -181,7 +181,9 @@ def test_image_encoding_matches_reference():
     ckpt = os.environ.get("MAGI2_CKPT")
     if not ckpt:
         pytest.skip("set MAGI2_CKPT (vae/Wan2.2_VAE.pth)")
-    vae2_2 = import_reference("vae2_2")
+    # by file: the preview shim (other tests here) replaces the `inference.model` package with a stub
+    with _torch_compile_disabled():
+        vae2_2 = shim._load("magi2_reference_vae2_2", os.path.join(code_dir(), "inference/model/vae2_2.py"))
     ref_vae = vae2_2.get_vae2_2(os.path.join(ckpt, "vae", "Wan2.2_VAE.pth"), device="cpu")
     offload = SimpleNamespace(maybe_load=lambda *a: None, maybe_offload=lambda *a: None)
     ref = engine_defs(["_encode_image", "resizepad"], load_image=load_image, OffloadUtils=offload)

@@ -10,6 +10,7 @@ Run: MAGI2_FULL_SIZE=1 MAGI2_CKPT=<dir> MAGI2_TEXT_ENCODER=<dir> MAGI2_DIT_CACHE
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -328,6 +329,7 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
                          "after_call": round(view.total_bytes_allocated_per_bank * view.num_banks / 2**30, 3),
                          "largest_free": round(view.largest_contiguous_bytes_free_per_bank * view.num_banks / 2**30, 3)},
             "programs": dict(counts), "clip_score": round(mean, 2), "frames": list(frames.shape),
+            "latent_sha1": hashlib.sha1(result["video_latent"].numpy().tobytes()).hexdigest()[:16],
             "mp4": os.path.join(out_dir, "magi2_t2v_av.mp4"),
         }  # fmt: skip
         logger.info(f"MAGI2 RESULT {json.dumps(line)}")
