@@ -21,10 +21,10 @@ void bind_untilize(nb::module_& mod) {
         R"doc(
             Changes the layout of the input tensor from TILE to ROW_MAJOR.
 
-            The output has the input's logical shape. For an interleaved input, the tile padding of a tensor whose last
-            two dimensions are not multiples of 32 is left out. The output of a sharded input keeps that padding, so a
-            sharded output's shards must cover the input's padded shape; ``ttnn.untilize_with_unpadding`` gives an output
-            without it.
+            The output has the input's logical shape. For an interleaved input, its padded shape is the logical shape
+            too: the tile padding of a tensor whose last two dimensions are not multiples of 32 is left out. For a
+            sharded input, the output keeps the input's padded shape, so a sharded output's shards must cover that
+            padded shape; ``ttnn.untilize_with_unpadding`` gives an output without the padding.
 
             Args:
                 input_tensor (ttnn.Tensor): the input tensor, on device, in TILE layout with 32x32 tiles.
