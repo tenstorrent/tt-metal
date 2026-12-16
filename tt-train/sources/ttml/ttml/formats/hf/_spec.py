@@ -184,8 +184,7 @@ class HfSpecProvider(Protocol):
     """Protocol implemented by model classes that expose ``@classmethod def hf_spec(cls, config, parameter_names=None)``."""
 
     @classmethod
-    def hf_spec(cls, config: Any, parameter_names: Iterable[str] | None = None) -> HfSpec:
-        ...
+    def hf_spec(cls, config: Any, parameter_names: Iterable[str] | None = None) -> HfSpec: ...
 
 
 HfSpecLike = HfSpec | tuple[type[HfSpecProvider], Any] | Callable[[tuple[str, ...]], HfSpec]
@@ -476,4 +475,25 @@ def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]
             f"{name}: dcp orders its {axis_label} as {transform.to_json()}, but the HF spec cuts them into "
             f"{target_names} of {list(sizes)} {axis_label}, which over {shards} TP shards is {expected.to_json()}; "
             f"the layer's fused_segments and the model's HF spec disagree"
+        )
+
+
+def check_parameter_coverage(
+    parameter_names: AbstractSet[str],
+    rules: Sequence[WeightRule],
+    *,
+    model_name: str,
+    source_file: str,
+) -> None:
+    """Refuse a load when *rules* leaves any model parameter (``role == 'param'``) uncovered.
+
+    Unknown rule targets (including mapped ``role == 'buffer'`` entries) are checked separately against the full
+    parameter + buffer alias table by :func:`~ttml.formats.hf.load`.
+    """
+    targets = {ref.name for rule in rules for ref in rule.ttml.tensors}
+    if uncovered := sorted(parameter_names - targets):
+        detail = "".join(f"\n  {'no rule feeds':<20}{name}" for name in uncovered)
+        raise RuntimeError(
+            f"the loader and this {model_name} disagree about its parameters:{detail}\n"
+            f"Update _build_hf_spec() in {source_file} (or pass a matching config) to match the model."
         )

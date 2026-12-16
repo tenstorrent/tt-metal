@@ -7,8 +7,12 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+if TYPE_CHECKING:
+    from ttml.formats.hf import LoadResult
+
+from . import hf_format
 from .hf_format import load_from_safetensors, load_gpt2_from_safetensors, patch_hf_config
 
 warnings.warn(
@@ -27,8 +31,10 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
-    if name == "LoadResult":
-        from ttml.formats.hf import LoadResult
-
-        return LoadResult
+    if name in __all__:
+        return getattr(hf_format, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})

@@ -21,7 +21,14 @@ from ttml.formats import hf
 from ttml.fsdp import _ShardedState
 from ttml.models.qwen3 import Qwen3, load_from_safetensors
 
-from test_qwen3_hf_io import LOGITS_MAX_ULP, LOGITS_P99_ULP, SEQ, VOCAB, hf_qwen3, ttml_config
+from hf_io_test_helpers import (
+    QWEN3_LOGITS_MAX_ULP as LOGITS_MAX_ULP,
+    QWEN3_LOGITS_P99_ULP as LOGITS_P99_ULP,
+    QWEN3_SEQ as SEQ,
+    QWEN3_VOCAB as VOCAB,
+    hf_qwen3,
+    ttml_qwen3_config as ttml_config,
+)
 
 pytestmark = pytest.mark.requires_device
 
@@ -42,6 +49,7 @@ def test_load_hf_reshards_gathered_fsdp_and_clears_cached_shards(fsdp_mesh, tmp_
     model(prompt, mask)
     ttml.autograd.AutoContext.get_instance().reset_graph()
     assert all(b._fsdp_state.sharded_state == _ShardedState.UNSHARDED for b in model.blocks), "precondition"
+    assert all(b._fsdp_state._cached_shards for b in model.blocks), "precondition: unshard populates _cached_shards"
 
     result = load_from_safetensors(model, source, model.config)
     assert result.left_at_init == () and result.unused == ()
