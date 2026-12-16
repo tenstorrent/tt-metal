@@ -168,8 +168,9 @@ constexpr uint32_t OUT_SEQ_B = UNBOUND;  // -> reader
 
 #if (defined(KERNEL_BUILD) || defined(FW_BUILD)) && !defined(COMPILE_FOR_TRISC)
 // A tensor binding's accessor at the page size the kernel is given (the tensor's buffer page size, not the binding's
-// aligned page size), and its base address word. An absent binding (tensor::get_token_if_present) builds an accessor
-// that is never used.
+// aligned page size), and its base address word. An optional binding is passed as tensor::get_token_if_present's
+// pointer: an absent one (a null NullTensorBindingToken pointer) builds an accessor that is never used, without
+// dereferencing it.
 template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
 FORCE_INLINE auto tensor_accessor_of(
     tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>, uint32_t page_bytes) {
@@ -178,8 +179,13 @@ FORCE_INLINE auto tensor_accessor_of(
         static_cast<size_t>(get_common_arg_val<uint32_t>(ADDR_CRTA_OFFSET / sizeof(uint32_t))),
         page_bytes);
 }
-FORCE_INLINE auto tensor_accessor_of(const tensor_accessor::NullTensorBindingToken& token, uint32_t /*page_bytes*/) {
-    return TensorAccessor(token);
+template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
+FORCE_INLINE auto tensor_accessor_of(
+    const tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>* token, uint32_t page_bytes) {
+    return tensor_accessor_of(*token, page_bytes);
+}
+FORCE_INLINE auto tensor_accessor_of(const tensor_accessor::NullTensorBindingToken*, uint32_t /*page_bytes*/) {
+    return TensorAccessor<tensor_accessor::NullDSpec>(size_t{0}, uint32_t{0});
 }
 template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
 FORCE_INLINE uint32_t tensor_base_address(tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>) {

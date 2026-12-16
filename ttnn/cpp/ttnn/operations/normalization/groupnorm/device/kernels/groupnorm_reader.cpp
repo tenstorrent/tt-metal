@@ -345,9 +345,9 @@ void kernel_main() {
     const auto in_acc = gn_args::tensor_accessor_of(tensor::in, IN_PAGE_BYTES);
     [[maybe_unused]] const auto out_acc = gn_args::tensor_accessor_of(tensor::out, OUT_PAGE_BYTES);
     [[maybe_unused]] const auto gamma_acc =
-        gn_args::tensor_accessor_of(*tensor::get_token_if_present<"gamma">(), AFF_PAGE_BYTES);
+        gn_args::tensor_accessor_of(tensor::get_token_if_present<"gamma">(), AFF_PAGE_BYTES);
     [[maybe_unused]] const auto beta_acc =
-        gn_args::tensor_accessor_of(*tensor::get_token_if_present<"beta">(), AFF_PAGE_BYTES);
+        gn_args::tensor_accessor_of(tensor::get_token_if_present<"beta">(), AFF_PAGE_BYTES);
 #endif
 
     const uint32_t num_chunks = (rows_core + CHUNK_HT - 1) / CHUNK_HT;
