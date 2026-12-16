@@ -639,3 +639,38 @@ nine1971.py st10p4, the looks of the 12 new pairs, then 'ROWS lcm cells nine see
 as they come under 'ROWS lcm cells CPU rescore' (st5, tx5, fl10p4 first; fl5's subject row decides VERDICT fl5).
 (3) after job 147: nine1971.py tx10p4 and fl6, 'ROWS lcm cell fl6, nine seeds', VERDICT fl6 pass or miss. (4) after j16:
 fl5p4 nine seeds by the rule above.
+
+## State 11:40 PST 12-16 (run 7999, hand-off after its 8th compaction)
+
+Done since the 11:27 block:
+- 'VERDICT fl15: both orders, 0.79 s' posted. 'ROWS lcm cells CPU rescore: fl10 and st10 motion' posted (both pass).
+- Beanfield route (yyz2-c31u02, yyz2-d26u08) down or flapping since about 11:22 PST: copies cut (rsync 255), `fasth3-score`
+  answers route none. Not ours to repair. Two detached waiters restart the work when it answers:
+  `t1971-rescore` (rescore.sh: the four CPU lists score/list-{fast,motion}-{a,b}.txt, only while `fasth3-score-bean up`
+  passes) and `t1971-reread` (reread.sh: waits for c6, c7, c8, after-j14, read-st, then `after-job.sh` for j14, j15, j16
+  until every cell has rows, a judge file and VBench lines). Possible leftovers of stopped scoring runs:
+  yyz2-c21u08 /mnt/raid/smarton/fasth3-score/runs/1797448582-884097, yyz2-d26u08 /home/smarton/fasth3-score/runs/1797448940-3985327.
+- `cpurows1971.py [cell ...]`: the CPU rows (logs score/cpu{n,f,m}-*) with off's SD, bar, pass or MISS; <cell> + <cell>n as nine seeds.
+- `overbar1971.py <cell> ...`: each miss by the letter with bar and value over bar (call 4 of 11:22 PST).
+- fl5: no VERDICT line. Posted 'ROWS lcm cell fl5: misses by the letter over nine seeds; no VERDICT line': four misses at
+  1.5 times their bar or more (head shift s43 1.58, lap f0 s49 1.80, luma f24 s42 2.63 and s45 1.76), CPU subject row not
+  in. Proposal: six more seeds (51-56), not a go. The same note flags that st5, tx5, fl10p4 and st6 (VERDICT lines posted
+  before call 4) also have single-seed misses at 1.5 times their bar or more: the coordinator's call.
+- Misses at 1.5 times the bar on seeds 42-44 of the nine-seed cells (their rules are the nine-seed ones, written before):
+  st10p4 head shift s42 1.83; tx10p4 lap f24 s42 3.20, s43 1.80, loudness s42 2.12; fl6 flicker s44 1.76, luma f24 s43 3.36;
+  fl5p4 luma f8 s43 2.69, luma f24 s44 1.69, head shift s44 1.90; st5p4 luma f24 s42 2.84, head shift s44 3.67.
+
+Jobs: j14 try 1 = 142 (st5p4n, st10p4n: 24 clips, read cut by the route), j14 try 2 = 147 (tx10p4n, fl6n; queued 11:21 PST),
+j16 (fl5p4n) goes right behind through `t1971-c8` (fall-back j15 = fl6n + fl5p4n through `t1971-c7`).
+
+Next run (wake on `ttp detach --check tt-project/state/runs/7999/t1971-reread.rc`):
+1. `python3 tt-project/t1971/cpurows1971.py`: post each cell's line under 'ROWS lcm cells CPU rescore' ('STOP fl15' if an
+   fl15 CPU row is under its bar; fl5's subject row decides nothing alone any more: fl5 waits for more seeds).
+   tx10p4n's CPU background row is in no list yet: add its 12 clips to a list and run `fasth3-score --list`.
+2. `secs1971.py out/j14/clips.jsonl`, `nine1971.py st5p4`, `nine1971.py st10p4`, `nine1971.py tx10p4`, looks of every new
+   pair (judged before the lines) -> 'ROWS lcm cells nine seeds st10p4, st5p4, tx10p4', each miss with bar and value over
+   bar (overbar1971.py <cell> <cell>n); a VERDICT line only where the written rule is met.
+3. `nine1971.py fl6`, looks, background per seed -> 'ROWS lcm cell fl6, nine seeds' + 'VERDICT fl6: pass' or 'miss'.
+   Never write to /home/smarton/relayer-momo/fl6/.
+4. fl5p4 nine seeds (j16): median of the nine ratios at most 1.25, lamps counted blind (lampsheets1971.sh), looks.
+5. Final table in the hand-off; `tp-commit --check` clean.
