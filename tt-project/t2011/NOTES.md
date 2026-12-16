@@ -63,3 +63,17 @@ Risk: pipe.py _is_sol_dense_step returns dense for a ref2va job with no _sol_ref
 H3_SOL_ATTN=1 max_frames should be None. The dispatch table of the job answers it; all dense there = a finding to report.
 Next step: write drive2011.py, job2011.sh, blx04-submit.sh, env2011.yaml, chain2011.sh here and unset.inc in /home/smarton/fasth3/data/t2011;
 tp-commit; ttp obligation progress o1081; scale note; identity reply on thread 301cc257529f9b3f; ttp detach the chain; hand off waiting (by 14:55 PST).
+
+## State after compaction 7 (14:13 PST)
+Done: drive2011.py (sha256 3852cf8299f9...), job2011.sh, chain2011.sh, env2011.yaml, blx04-submit.sh written here; killscan clean;
+device-lint dry run rc 0; /home/smarton/fasth3/data/t2011/{job,tmp,unset.inc} made. Nothing rendered yet.
+Pilot cells: D:42 M234:42 N:42 NE:42 (C = D: Flash's 6-forward form has no Sol preset, dense unless H3_SOL_ATTN=1).
+Held stage later: chain2011.sh held D:51,52 <at most 2 passing arms>:51,52.
+Output layout: /home/smarton/fasth3/data/t2011/out/<arm>/results.jsonl, <arm>/s<seed>/{frames.yuv,done}, <arm>/masks.npz,
+out/setup.jsonl, out/dref/results.jsonl, out/done-<stage>, out/run-<stage>-*.log; chain: /home/smarton/fasth3/data/t2011/chain-<stage>.done,
+chain-steps.log, chain.log.
+Fallback if a request cannot switch Sol on (sparse arm table shows no 'S'): touch /home/smarton/fasth3/data/t2011/load-sol,
+rm out/<arm>/failed, send the chain again.
+Next step: tp-commit; ttp obligation progress o1081; scale note; identity reply on thread 301cc257529f9b3f;
+ttp detach t2011-pilot --idle-ok "waits on the blx04 broker" -- bash tt-project/t2011/chain2011.sh pilot D:42 M234:42 N:42 NE:42;
+hand off waiting on chain-pilot.done. Then read rows, freeze masks, F rows, lamp traces, scoring, ROWS note (promised 16:00 PST).
