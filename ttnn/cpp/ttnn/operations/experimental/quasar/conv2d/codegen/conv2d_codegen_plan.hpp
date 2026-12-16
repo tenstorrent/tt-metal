@@ -49,6 +49,9 @@ inline constexpr i64 kOutDepthSubblocks = 2;
 inline constexpr i64 kWindowTilesDepth = 1;
 inline constexpr i64 kWindowDepthUnits = 2;
 inline constexpr i64 kTapsWindowDepthUnits = 3;
+// TAPS with spans: a NEO's units of padded taps come two in a row and each takes several times a spans unit's gather,
+// so its reader thread gathers them ahead while the NEO is in its spans units: the NEO's unit, the two, and one more.
+inline constexpr i64 kSpansWindowDepthUnits = 4;
 inline constexpr i64 kBandStageInflight = 8192;
 inline constexpr i64 kBandStageBatchMin = 8;
 inline constexpr i64 kBandStageBatchMax = 256;
