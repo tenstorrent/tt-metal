@@ -220,6 +220,7 @@ def test_isolate_sfpu_add_int_quasar(formats, dest_acc, input_dimensions):
             tile_count_B=tile_cnt_A,
             tile_count_res=tile_cnt_A,
             num_faces=num_faces,
+            twos_complement=True,
         ),
         unpack_to_srcs=True,
         dest_acc=dest_acc,

@@ -432,7 +432,7 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                     bitwise_shift_data_format_str(op_type, input_dtype),
                     idst,
                     scalar((uint)params[0]))};
-        case UnaryOpType::REMAINDER:
+        case UnaryOpType::REMAINDER: {
             if (input_dtype == DataType::UINT32) {
                 if constexpr (std::is_floating_point_v<T>) {
                     TT_FATAL(false, "Expected integer scalar divisor (uint32 or int32)");
@@ -443,19 +443,17 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                     "remainder_tile_uint32_init();",
                     fmt::format("remainder_tile_uint32({}, {});", idst, scalar(static_cast<uint32_t>(param0_raw)))};
             }
+            // Named, so the two scalars take their indices in this order whatever the compiler's argument order.
+            const std::string value = scalar(std::bit_cast<uint32_t>(param0));
+            const std::string recip = scalar(std::bit_cast<uint32_t>(1.0f / param0));
             return {
-                fmt::format(
-                    "remainder_tile_init({}, {});",
-                    scalar(std::bit_cast<uint32_t>(param0)),
-                    scalar(std::bit_cast<uint32_t>(1.0f / param0))),
-                fmt::format("remainder_tile({});", idst)};
-        case UnaryOpType::FMOD:
-            return {
-                fmt::format(
-                    "fmod_tile_init({}, {});",
-                    scalar(std::bit_cast<uint32_t>(param0)),
-                    scalar(std::bit_cast<uint32_t>(1.0f / param0))),
-                fmt::format("fmod_tile({});", idst)};
+                fmt::format("remainder_tile_init({}, {});", value, recip), fmt::format("remainder_tile({});", idst)};
+        }
+        case UnaryOpType::FMOD: {
+            const std::string value = scalar(std::bit_cast<uint32_t>(param0));
+            const std::string recip = scalar(std::bit_cast<uint32_t>(1.0f / param0));
+            return {fmt::format("fmod_tile_init({}, {});", value, recip), fmt::format("fmod_tile({});", idst)};
+        }
         case UnaryOpType::EXP:
             return {
                 fmt::format("exp_tile_init<{}u>();", (uint32_t)param0),
@@ -1487,11 +1485,254 @@ EltwiseUnaryWithParam without_runtime_scalars(const EltwiseUnaryWithParam& op) {
 
 std::string unary_runtime_scalar_name(uint32_t index) { return fmt::format("sfpu_scalar{}", index); }
 
+std::optional<QuasarSfpuOp> get_quasar_sfpu_op(const EltwiseUnaryWithParam& op, DataType dtype) {
+    // The dtypes whose tiles are float in Dest (every MX format is unpacked to Float16_b), and INT32.
+    const bool is_float = dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || is_mx(dtype);
+    if (!is_float && dtype != DataType::INT32) {
+        return std::nullopt;
+    }
+    // Parameter `index` of the op, or none.
+    const auto param = [&](size_t index) {
+        return std::visit(
+            [&](auto params) -> std::optional<float> {
+                if (index < params.size()) {
+                    return static_cast<float>(params[index]);
+                }
+                return std::nullopt;
+            },
+            op.get_params());
+    };
+    // The tag on float tiles and the tag on INT32 tiles; an empty tag is none.
+    const auto tags =
+        [&](std::string float_tag, std::string int32_tag = {}, std::string values = {}) -> std::optional<QuasarSfpuOp> {
+        std::string& tag = is_float ? float_tag : int32_tag;
+        if (tag.empty()) {
+            return std::nullopt;
+        }
+        return QuasarSfpuOp{.tag = std::move(tag), .values = std::move(values)};
+    };
+    // One tag for float and for INT32 tiles.
+    const auto both = [&](const std::string& tag, std::string values = {}) {
+        return tags(tag, tag, std::move(values));
+    };
+    // A float op whose parameter is the template flag of its tag: none or 0 is false, 1 is true.
+    const auto with_flag = [&](std::string_view name) -> std::optional<QuasarSfpuOp> {
+        const float flag = param(0).value_or(0.0f);
+        if (flag != 0.0f && flag != 1.0f) {
+            return std::nullopt;
+        }
+        return tags(fmt::format("{}<{}>", name, flag == 1.0f));
+    };
+    switch (op.type()) {
+        case UnaryOpType::ABS: return tags("op::Abs");
+        case UnaryOpType::ABS_INT32: return tags("", "op::Abs");
+        case UnaryOpType::NEG: return both("op::Negative");
+        case UnaryOpType::SIGN: return tags("op::Sign");
+        case UnaryOpType::SIGNBIT: return both("op::Signbit");
+        case UnaryOpType::SQUARE: return tags("op::Square");
+        // APPROX is the kernel's approximation mode, which the *_tile call passes.
+        case UnaryOpType::RECIP: return tags("op::Recip<APPROX>");
+        case UnaryOpType::SQRT:
+            // A parameter other than 0 asks for the fast variant, which has no tag.
+            return param(0).value_or(0.0f) == 0.0f ? tags("op::Sqrt") : std::nullopt;
+        case UnaryOpType::RSQRT: return param(0).value_or(0.0f) == 0.0f ? tags("op::Rsqrt<APPROX>") : std::nullopt;
+        case UnaryOpType::CBRT: return tags("op::Cbrt");
+        case UnaryOpType::FLOOR: return tags("op::Floor");
+        case UnaryOpType::CEIL: return tags("op::Ceil");
+        case UnaryOpType::TRUNC: return tags("op::Trunc");
+        case UnaryOpType::FRAC: return tags("op::Frac");
+        case UnaryOpType::ROUND: return tags("op::Round");
+
+        case UnaryOpType::EXP: return with_flag("op::Exp");
+        case UnaryOpType::EXP2: return tags("op::Exp2");
+        case UnaryOpType::EXPM1: return tags("op::Expm1");
+        case UnaryOpType::LOG: return with_flag("op::Log");
+        case UnaryOpType::LOG10: return with_flag("op::LogWithBase");
+        case UnaryOpType::LOG2: return with_flag("op::Log2");
+        // log1p_tile ignores its flag on Quasar.
+        case UnaryOpType::LOG1P: return tags("op::Log1p");
+        case UnaryOpType::POWER_ITERATIVE: return tags("op::UnaryPowerIterative");
+        case UnaryOpType::RPOW: return tags("op::Rpow");
+
+        case UnaryOpType::SIN: return tags("op::Sine");
+        case UnaryOpType::COS: return tags("op::Cosine");
+        case UnaryOpType::TAN: return tags("op::Tangent");
+        case UnaryOpType::ASIN: return tags("op::Asin");
+        case UnaryOpType::ACOS: return tags("op::Acos");
+        case UnaryOpType::ATAN: return tags("op::Atan");
+        case UnaryOpType::SINH: return tags("op::Sinh");
+        case UnaryOpType::COSH: return tags("op::Cosh");
+        // tanh_tile ignores its flag on Quasar.
+        case UnaryOpType::TANH: return tags("op::Tanh");
+        case UnaryOpType::ASINH: return tags("op::Asinh");
+        case UnaryOpType::ACOSH: return tags("op::Acosh");
+        case UnaryOpType::ATANH: return tags("op::Atanh");
+
+        // relu_tile is max(x, 0); the tag takes the 0 as a value.
+        case UnaryOpType::RELU: return both("op::UnaryMax", "0u");
+        case UnaryOpType::RELU6:
+        case UnaryOpType::RELU_MAX: return tags("op::ReluMax");
+        case UnaryOpType::RELU_MIN: return both("op::UnaryMax");
+        case UnaryOpType::LEAKY_RELU:
+        case UnaryOpType::PRELU_SFPU: return tags("op::LeakyRelu");
+        case UnaryOpType::ELU: return tags("op::Elu");
+        case UnaryOpType::CELU: return tags("op::Celu");
+        case UnaryOpType::SELU: return tags("op::Selu");
+        case UnaryOpType::GELU: return with_flag("op::Gelu");
+        case UnaryOpType::SIGMOID:
+            // The parameters are the vector mode and a flag Quasar ignores; a mode other than RC keeps the call.
+            return param(0).value_or(static_cast<float>(VecMode::RC)) == static_cast<float>(VecMode::RC)
+                       ? tags("op::Sigmoid")
+                       : std::nullopt;
+        case UnaryOpType::HARDSIGMOID: return tags("op::Hardsigmoid");
+        case UnaryOpType::SILU: return tags("op::Silu");
+        case UnaryOpType::MISH: return with_flag("op::Mish");
+        case UnaryOpType::HARDMISH: return tags("op::Hardmish");
+        case UnaryOpType::SOFTPLUS: return tags("op::Softplus");
+        case UnaryOpType::SOFTSIGN: return tags("op::Softsign<APPROX>");
+        case UnaryOpType::SOFTCAP: return tags("op::Softcap");
+        case UnaryOpType::SOFTSHRINK: return tags("op::Softshrink");
+        case UnaryOpType::HARDSHRINK: return tags("op::Hardshrink");
+        case UnaryOpType::TANHSHRINK: return tags("op::Tanhshrink");
+        case UnaryOpType::XIELU: return tags("op::Xielu");
+        case UnaryOpType::THRESHOLD: return tags("op::Threshold");
+        case UnaryOpType::HEAVISIDE: return tags("op::Heaviside");
+        case UnaryOpType::CLAMP_TSS:
+        case UnaryOpType::HARDTANH: return tags("op::Clamp");
+        case UnaryOpType::MAXIMUM: return both("op::UnaryMax");
+        case UnaryOpType::MINIMUM: return both("op::UnaryMin");
+
+        case UnaryOpType::ERF: return with_flag("op::Erf");
+        case UnaryOpType::ERFC: return tags("op::Erfc");
+        case UnaryOpType::ERFINV: return tags("op::Erfinv");
+        case UnaryOpType::DIGAMMA: return tags("op::Digamma");
+        case UnaryOpType::POLYGAMMA: return tags("op::Polygamma<APPROX>");
+        case UnaryOpType::I0: return tags("op::I0");
+        case UnaryOpType::I1: return tags("op::I1<APPROX>");
+
+        case UnaryOpType::ADD_UNARY_SFPU: return both("op::BinopWithScalar<sfpu::ADD>");
+        case UnaryOpType::SUB_UNARY_SFPU: return both("op::BinopWithScalar<sfpu::SUB>");
+        case UnaryOpType::MUL_UNARY_SFPU: return tags("op::BinopWithScalar<sfpu::MUL>");
+        case UnaryOpType::DIV_UNARY_SFPU: return tags("op::BinopWithScalar<sfpu::DIV>");
+        case UnaryOpType::RSUB: return tags("op::BinopWithScalar<sfpu::RSUB>", "op::RsubScalarInt");
+        case UnaryOpType::RDIV: {
+            // The second parameter is the rounding mode, a template argument of rdiv_tile.
+            static constexpr const char* rounding_modes[] = {"None", "Trunc", "Floor"};
+            const auto mode = param(1);
+            if (mode != 0.0f && mode != 1.0f && mode != 2.0f) {
+                return std::nullopt;
+            }
+            return tags(
+                fmt::format("op::Rdiv<APPROX, ckernel::RoundingMode::{}>", rounding_modes[static_cast<int>(*mode)]));
+        }
+        case UnaryOpType::REMAINDER: return tags("op::Remainder");
+        case UnaryOpType::FMOD: return tags("op::Fmod");
+
+        case UnaryOpType::BITWISE_NOT: return tags("", "op::BitwiseNot");
+        case UnaryOpType::BITWISE_AND: return tags("", "op::UnaryBitwise<sfpu::UnaryBitwiseOp::AND>");
+        case UnaryOpType::BITWISE_OR: return tags("", "op::UnaryBitwise<sfpu::UnaryBitwiseOp::OR>");
+        case UnaryOpType::BITWISE_XOR: return tags("", "op::UnaryBitwise<sfpu::UnaryBitwiseOp::XOR>");
+        case UnaryOpType::LEFT_SHIFT: return tags("", "op::LeftShift");
+        case UnaryOpType::RIGHT_SHIFT: return tags("", "op::RightShift");
+
+        case UnaryOpType::EQZ: return both("op::ZeroComp<SfpuType::equal_zero>");
+        case UnaryOpType::NEZ: return both("op::ZeroComp<SfpuType::not_equal_zero>");
+        case UnaryOpType::LTZ: return both("op::ZeroComp<SfpuType::less_than_zero>");
+        case UnaryOpType::GTZ: return both("op::ZeroComp<SfpuType::greater_than_zero>");
+        case UnaryOpType::LEZ: return both("op::ZeroComp<SfpuType::less_than_equal_zero>");
+        case UnaryOpType::GEZ: return both("op::ZeroComp<SfpuType::greater_than_equal_zero>");
+        case UnaryOpType::UNARY_EQ:
+            return tags("op::UnaryCompFloat<SfpuType::unary_eq>", "op::CompUnaryInt<SfpuType::unary_eq>");
+        case UnaryOpType::UNARY_NE:
+            return tags("op::UnaryCompFloat<SfpuType::unary_ne>", "op::CompUnaryInt<SfpuType::unary_ne>");
+        case UnaryOpType::UNARY_GT:
+            return tags("op::UnaryCompFloat<SfpuType::unary_gt>", "op::CompUnaryInt<SfpuType::unary_gt>");
+        case UnaryOpType::UNARY_LT:
+            return tags("op::UnaryCompFloat<SfpuType::unary_lt>", "op::CompUnaryInt<SfpuType::unary_lt>");
+        case UnaryOpType::UNARY_GE:
+            return tags("op::UnaryCompFloat<SfpuType::unary_ge>", "op::CompUnaryInt<SfpuType::unary_ge>");
+        case UnaryOpType::UNARY_LE:
+            return tags("op::UnaryCompFloat<SfpuType::unary_le>", "op::CompUnaryInt<SfpuType::unary_le>");
+        case UnaryOpType::ISFINITE: return tags("op::IsinfIsnan<SfpuType::isfinite>");
+        case UnaryOpType::ISINF: return tags("op::IsinfIsnan<SfpuType::isinf>");
+        case UnaryOpType::ISPOSINF: return tags("op::IsinfIsnan<SfpuType::isposinf>");
+        case UnaryOpType::ISNEGINF: return tags("op::IsinfIsnan<SfpuType::isneginf>");
+        case UnaryOpType::ISNAN: return tags("op::IsinfIsnan<SfpuType::isnan>");
+        case UnaryOpType::LOGICAL_NOT_UNARY: return both("op::LogicalNot");
+
+        case UnaryOpType::FILL: return tags("op::FillBitcast", "op::Fill");
+        default: return std::nullopt;
+    }
+}
+
+// The arguments of the one call `text` holds, written `name<...>(arguments);`.
+static std::string call_arguments(const std::string& text) {
+    const auto open = text.find('(');
+    TT_FATAL(
+        open != std::string::npos && text.ends_with(");") && text.find(';') == text.size() - 1,
+        "Expected one call, got \"{}\"",
+        text);
+    return text.substr(open + 1, text.size() - open - 3);
+}
+
 std::map<std::string, std::string> get_unary_chain_defines(
-    const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype, std::vector<uint32_t>& scalars) {
+    const std::vector<EltwiseUnaryWithParam>& op_chain,
+    DataType input_dtype,
+    std::vector<uint32_t>& scalars,
+    bool quasar_sfpu_op_types) {
     RuntimeScalars runtime_scalars{.arg_format = "get_arg(args::sfpu_scalar{})"};
     auto defines = get_block_defines(op_chain, "0", "0", input_dtype, &runtime_scalars);
     scalars = std::move(runtime_scalars.values);
+    if (!quasar_sfpu_op_types) {
+        return defines;
+    }
+    // The Dest tiles keep the input's dtype up to the first cast.
+    std::vector<std::optional<QuasarSfpuOp>> sfpu_ops(op_chain.size());
+    for (size_t i = 0; i < op_chain.size(); ++i) {
+        if (op_chain[i].type() == UnaryOpType::TYPECAST || op_chain[i].type() == UnaryOpType::BITCAST) {
+            break;
+        }
+        sfpu_ops[i] = get_quasar_sfpu_op(op_chain[i], input_dtype);
+    }
+    // Dest<in_id> takes the layout of float tiles from the input DFB; INT32 tiles are two's complement in Dest.
+    const std::string_view dest = input_dtype == DataType::INT32 ? "Dest<sfpi::DataLayout::I32>" : "Dest<in_id>";
+    for (size_t i = 0; i < op_chain.size(); ++i) {
+        if (!sfpu_ops[i]) {
+            continue;
+        }
+        std::string& init = defines.at(fmt::format("SFPU_OP_CHAIN_0_INIT_{}", i));
+        std::string& func = defines.at(fmt::format("SFPU_OP_CHAIN_0_FUNC_{}", i));
+        const std::string init_values = call_arguments(init);
+        // The *_tile call takes the tile index, then the values.
+        const std::string tile_arguments = call_arguments(func);
+        TT_FATAL(
+            tile_arguments == "0" || tile_arguments.starts_with("0, "), "Expected a call on tile 0, got \"{}\"", func);
+        std::string values = tile_arguments == "0" ? "" : tile_arguments.substr(3);
+        if (!sfpu_ops[i]->values.empty()) {
+            values += (values.empty() ? "" : ", ") + sfpu_ops[i]->values;
+        }
+        // The SFPU TRISC borrows Dest for the op, init() included. Ops in a row share one loan.
+        const bool opens_loan = i == 0 || !sfpu_ops[i - 1];
+        const bool closes_loan = i + 1 == op_chain.size() || !sfpu_ops[i + 1];
+        const std::string sfpu_op = fmt::format("SfpuOp<{}, SfpuReg::Dest, {}>", sfpu_ops[i]->tag, dest);
+        init = fmt::format(
+            "{}{}::init({});",
+            opens_loan ? "tile_regs_borrow<DstClient::MATH, DstClient::SFPU>(); " : "",
+            sfpu_op,
+            init_values);
+        func = fmt::format(
+            "{}::tile(0{}{});{}",
+            sfpu_op,
+            values.empty() ? "" : ", VectorMode::RC, ",
+            values,
+            closes_loan ? " tile_regs_return<DstClient::MATH, DstClient::SFPU>();" : "");
+        if (op_chain.size() == 1) {
+            // The SrcS route reads the op and its values from these.
+            defines["SFPU_OP_TAG_0"] = sfpu_ops[i]->tag;
+            defines["SFPU_OP_INIT_VALUES_0"] = init_values;
+            defines["SFPU_OP_VALUES_0"] = values;
+        }
+    }
     return defines;
 }
 

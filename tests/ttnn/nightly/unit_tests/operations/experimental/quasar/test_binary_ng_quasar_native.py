@@ -18,11 +18,13 @@ Every TTNN_QSR_* tuning knob left unset takes the rule's value (resolve_native_c
 binary_ng_utils.cpp): 4 compute threads; where the operands move over the NoC, a reader thread per compute
 thread and the writer threads that the 6 DM cores leave, and one of each where they are borrowed. The batch size is
 the max batch size, the tiles that a DST section holds: 8 on the FPU kernel, 4 on the SFPU kernel (2 in fp32) and 2 on
-its where branch. The DM kernels move one batch per barrier, in rings of two batches per thread, and the compute runs
-batches of that size where each compute thread owns one tile counter of each ring. Every compute batch is exact. The
-tests in this process use DRAM tensors unless a case names L1. Each test predicts its output from its
-configuration: the tests in this process from the invocation's knobs, the arms from their own. A test that predicts
-wrong output is a strict expected failure, and it passes only on exactly the predicted wrong tiles.
+its where branch. An SFPU op type on SrcS runs one tile per cycle, and with one operand in DST (the mixed route) 8, or
+4 in fp32. The DM kernels move one batch per barrier, in rings of two batches per thread, and the compute runs
+batches of that size where each compute thread owns one tile counter of each ring. On the mixed route the compute
+takes its batch one tile at a time. Every compute batch is exact. The tests in this process use DRAM tensors unless a
+case names L1. Each test predicts its output from its configuration: the tests in this process from the invocation's
+knobs, the arms from their own. A test that predicts wrong output is a strict expected failure, and it passes only on
+exactly the predicted wrong tiles.
 """
 
 import json
@@ -71,7 +73,9 @@ _RULE_COMPUTE_THREADS = 4
 # The FPU kernel's rule batch is 8, the tiles that a 16-bit DST section holds, at every ring stride.
 _RULE_TILES_PER_CYCLE = 8
 # The SFPU kernel's rule batch is 4: it holds a tile in two DST slots, so 4 tiles fill a 16-bit DST section. In fp32
-# the rule runs it at 2; no prediction reads that batch, as SFPU batches are exact, and the log test checks it.
+# the rule runs it at 2; no prediction reads that batch, as SFPU batches are exact, and the log test checks it. An SFPU
+# op type runs at 1 on SrcS, and with one operand in DST (the mixed route) at 8, or at 4 in fp32, which the compute
+# takes one tile at a time.
 _RULE_SFPU_TILES_PER_CYCLE = 4
 _USER_DM_CORES = 6
 
@@ -609,19 +613,29 @@ _GUARD_ARMS = [
         "R + W must be <= 6 (Quasar has 6 user DM cores), got R=6 (TTNN_QSR_READER_THREADS) + W=1 (rule)",
     ),
     (
-        # A batch must fit one DST section: the SFPU kernel runs at most 4 tiles in a 16-bit DST, so a set batch of 8
-        # is refused for multiply.
+        # A batch must fit one DST section: with both operands in DST the SFPU kernel runs at most 4 tiles in a 16-bit
+        # DST, so a set batch of 8 is refused for multiply with a RELU on the result, which runs on the Dest route.
+        # Plain multiply runs on SrcS, at a batch of 1 whatever is set.
         "sfpu-batch",
         {"TTNN_QSR_TILES_PER_CYCLE": "8"},
         "tiles_per_cycle=8 (TTNN_QSR_TILES_PER_CYCLE) exceeds 4, the most the SFPU kernel runs in a 16-bit DST",
-        [("dram_128/multiply", "dram", None, None, (4 * 32, 32 * 32), {"op": "multiply"})],
+        [("dram_128/multiply/relu", "dram", None, None, (4 * 32, 32 * 32), {"op": "multiply", "act": "relu"})],
     ),
     (
-        # In a 32-bit DST the SFPU kernel runs at most 2 tiles, so a set batch of 4 is refused for fp32 add.
+        # In a 32-bit DST it runs at most 2 tiles, so a set batch of 4 is refused for the same op in fp32.
         "sfpu-batch-fp32",
         {"TTNN_QSR_TILES_PER_CYCLE": "4"},
         "tiles_per_cycle=4 (TTNN_QSR_TILES_PER_CYCLE) exceeds 2, the most the SFPU kernel runs in a 32-bit DST",
-        [("dram_128/fp32", "dram", None, None, (4 * 32, 32 * 32), {"dtype": "float32"})],
+        [
+            (
+                "dram_128/fp32/multiply/relu",
+                "dram",
+                None,
+                None,
+                (4 * 32, 32 * 32),
+                {"dtype": "float32", "op": "multiply", "act": "relu"},
+            )
+        ],
     ),
 ]
 
@@ -1840,8 +1854,8 @@ def test_native_mixed_layouts_match_the_prediction(name, knobs):
 # run the SFPU kernel. Each op runs one mix of each kind: the output's shard walked by the reader, the inputs' shard
 # walked by the writer, the bank walk in the reader and in the writer, pad slots in the reader and in the writer, all
 # three borrowed as slices with partial tiles, all three borrowed as shards with 4 tiles per compute thread, and the
-# NoC path beside DRAM. Under the rule, the shards hold 4 tiles per compute thread, so the SFPU kernel runs one full
-# batch per thread. Every output is exact.
+# NoC path beside DRAM. Under the rule, the shards hold 4 tiles per compute thread; multiply and divide run as SFPU op
+# types on SrcS, one tile per cycle. Every output is exact.
 # maximum and minimum run the SFPU kernel too, in bf16 and in fp32, on two of those mixes: the NoC path with partial
 # tiles, and borrowed inputs beside an output that moves. A and b are two normal draws, so they differ in sign and size
 # at almost every element, and a swap of maximum and minimum fails every case.
@@ -1889,8 +1903,8 @@ def test_native_other_ops_match_the_prediction(name, knobs):
 
 
 # Borrowed shards that 4 does not divide, so that their last tiles go through the tail rings: block_6 has a borrowed
-# part and a tail, height1 only a tail. At 1,1,1 height_5 runs a full SFPU batch and a short one; at the rule height_67
-# runs full batches before its tail block (test_native_prediction_tables_cover_their_cases checks it).
+# part and a tail, height1 only a tail. At 1,1,1 multiply and divide run height_5 on SrcS, one tile per cycle; at the
+# rule height_67 runs full batches before its tail block (test_native_prediction_tables_cover_their_cases checks it).
 _OP_TAIL_SHARDS = [
     _with_op(entry, op)
     for op in _OTHER_OPS
@@ -1950,7 +1964,8 @@ _ACT_CASES = (
 )
 
 # The activations change only the compute side: one compute thread at the rule's batch, four at batch 1, and the
-# rule, which batches the SFPU kernel at 4 and the FPU kernel at 8, both exact.
+# rule, which batches the FPU kernel at 8 and the SFPU kernel at 4, or at 8 on its mixed route (multiply with an
+# activation on one operand), all exact.
 _ACT_CONFIGS = {name: _MIXED_CONFIGS[name] for name in ("R1C1W1", "rule-n1", "rule")}
 
 
@@ -1967,9 +1982,11 @@ def test_native_activations_match_the_prediction(name, knobs):
     _check_arm(p, f"activations, {name}", expect_wrong=_expect_wrong(_ACT_CASES, knobs))
 
 
-# fp32: add, subtract, multiply and divide all run the SFPU kernel, in a 32-bit DST, where the rule's compute batch is 2.
-# They run the op mixes, the shards whose last tiles go through the tail rings, and three activations: SQUARE on a and
-# SQUARE on b, which run the Float32 activation rings of a and of b, and a lone RELU on the result, in the packer.
+# fp32: add, subtract, multiply and divide all run the SFPU kernel.
+# They run the op mixes, the shards whose last tiles go through the tail rings, and three activations: SQUARE on a,
+# SQUARE on b, and a lone RELU on the result, in the packer.
+# Each op takes its op type's routes: SrcS at a batch of 1; mixed with SQUARE on one operand, whose chain runs in DST
+# with no activation ring; and Dest with the RELU, in a 32-bit DST, where the rule's compute batch is 2.
 # maximum and minimum run the SFPU kernel too, on their two mixes (_MINMAX_MIXES), and nowhere else in this section.
 _FP32_OPS = ("add", "subtract", "multiply", "divide")
 
@@ -2002,7 +2019,7 @@ _FP32_ACT_CASES = [
 ]
 _FP32_CONFIGS = {name: _MIXED_CONFIGS[name] for name in ("R1C1W1", "rule-n1", "rule")}
 # The configurations that have tail rings: at C = 1 every shard divides, and R4C4W2-n1 builds rule-n1's program. At the
-# rule, height_67 runs eight full batches of 2 in each compute thread before its tail block.
+# rule, height_67 runs sixteen batches of 1 in each compute thread before its tail block: the four ops run on SrcS.
 _FP32_TAIL_CONFIGS = {name: _BORROWED_CONFIGS_C2[name] for name in ("rule-n1", "R1C2W1-n1", "rule")}
 
 
@@ -2255,7 +2272,7 @@ _OUTER = [
         "outer_b/multiply_fast", _OUTER_SHAPE, [1, 3, 64, 160], _modes(b_outer=True), op="multiply_fast", walk=_NOC_WALK
     ),
 ]
-# fp32: all four ops run the SFPU kernel, in L1, at the rule's batch of 2.
+# fp32: all four ops run the SFPU kernel, in L1, on SrcS, at a batch of 1.
 _OUTER_FP32 = [
     _bcast(
         f"outer_b/fp32/{op}",
@@ -2934,7 +2951,8 @@ def test_native_tensor_scalar_matches_the_oracle(name, knobs):
 
 
 # fp32 ROW, COL, SCALAR and mixed: unary_bcast takes no 32-bit operand on Quasar, so the reader expands the tile in
-# software and the SFPU kernel, at a batch of 2, copies it. col_b_split and the _full_batches and _slabs cases have a
+# software. A COL or SCALAR operand is held, and the SFPU kernel, at a batch of 2, copies it; a ROW operand beside a
+# full one runs on SrcS, at a batch of 1. col_b_split and the _full_batches and _slabs cases have a
 # fill at entry 1 of a batch, so a fill must step one ring stride per entry: more than one entry where C >= 2.
 _FILLED = [
     _bcast(

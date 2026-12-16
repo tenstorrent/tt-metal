@@ -409,7 +409,7 @@ private:
 // clang-format off
 /**
  * OP on the SrcS pipeline, on the SFPU thread (TRISC3), every input from L1. Call init() first. Per tile: unpack() and
- * pack() take the L1 tiles, then tile() runs the op on them. Int32 tiles are sign-magnitude in SrcS.
+ * pack() take the L1 tiles, then tile() runs the op on them. Int32 tiles are two's complement in SrcS, as in the DFB.
  *
  * | Template Parameter | Description                                                         | Type   | Valid Range                                     | Required |
  * |--------------------|---------------------------------------------------------------------|--------|-------------------------------------------------|----------|
@@ -424,7 +424,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     ALWI static void init([[maybe_unused]] VALUES... values) {
         SFPU((Op::init()));
         SFPU((detail::sfpu_op_note_init<Op>()));
-        SFPU((detail::sfpu_op_init_program<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>(values...)));
+        SFPU((detail::sfpu_op_init_program<sfpu::math_for_t<OP, layout>>(values...)));
     }
 
     // The tiles unpacker 2 unpacks into SrcS: the front entry of each DFB of Unpack<>, in that order.
@@ -471,22 +471,26 @@ private:
     static_assert(detail::sfpu_l1_same_format<IN_DFB_IDS...>, "the DFBs of Unpack<> must have the same L1 format");
     static constexpr DataFormat l1_in_format = detail::sfpu_l1_first_format<IN_DFB_IDS...>;
     static constexpr sfpi::DataLayout layout = sfpu::srcs_layout<l1_in_format>();
+    static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
     static_assert(
-        sfpu::op_takes_layout<OP, sfpu::srcs_math_layout<layout>>, "this op does not take tiles of this format");
-    static_assert(
-        sizeof...(IN_DFB_IDS) == sfpu::math_arity<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>,
+        sizeof...(IN_DFB_IDS) == sfpu::math_arity<sfpu::math_for_t<OP, layout>>,
         "Unpack<> names one DFB per input of the op");
     // SrcS layout of the result: the input layout unless the op changes it (a typecast).
-    static constexpr sfpi::DataLayout out_layout = sfpu::srcs_out_layout<OP, sfpu::srcs_math_layout<layout>>;
+    static constexpr sfpi::DataLayout out_layout = sfpu::srcs_out_layout<OP, layout>;
     static_assert(
         detail::sfpu_l1_out_packs_from<out_layout, OUT_DFB_ID>,
         "the packer does not convert the SrcS format of this op to the L1 format of the DFB of Pack<>");
+    // The packer narrows an Int32 word to Int8 from its MSB and its 7 LSBs: a sign-magnitude word. An I32 result is
+    // two's complement, unless the op stores that word itself (op::Typecast to SM8, out_is_word).
+    static_assert(
+        detail::sfpu_l1_out_format<OUT_DFB_ID> != DataFormat::Int8 || out_layout != sfpi::DataLayout::I32 ||
+            sfpu::detail::out_is_word_of<sfpu::math_for<OP, layout>>,
+        "an I32 result is two's complement, and the packer narrows a sign-magnitude word to Int8");
     static_assert(
         detail::sfpu_tiles_32x32<IN_DFB_IDS...> && detail::sfpu_l1_out_tiles_32x32<OUT_DFB_ID>,
         "SfpuOp: SrcS takes DFBs of 32x32 tiles");
     template <typename... VALUES>
-    static constexpr bool takes_values =
-        detail::sfpu_math_takes_values<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>, VALUES...>;
+    static constexpr bool takes_values = detail::sfpu_math_takes_values<sfpu::math_for_t<OP, layout>, VALUES...>;
     using Op = sfpu::srcs_op_t<OP, layout>;
 #endif
 };
@@ -558,7 +562,7 @@ private:
     static_assert(
         std::is_same_v<sfpu::layout_value_t<layout>, sfpi::vFloat> &&
             std::is_same_v<typename sfpu::math_for_t<OP, layout>::value_type, sfpi::vFloat>,
-        "a Dest input takes float ops: Int32 is encoded differently in Dest and SrcS");
+        "a Dest input takes float ops: an Int32 Dest tile can be sign-magnitude, SrcS is two's complement");
     static_assert(
         sfpu::math_arity<sfpu::math_for_t<OP, layout>> == 2,
         "a Dest tile and an L1 tile are the two inputs of a two-input op");

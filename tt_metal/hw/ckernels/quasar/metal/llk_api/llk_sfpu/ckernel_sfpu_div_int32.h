@@ -46,7 +46,7 @@ struct DivInt32Math {
         return result;
     }
 
-    // SM32 tiles (an I32 SrcS slice, a sign-magnitude Dest tile) load as raw sign-magnitude words: taken as they are.
+    // SM32 tiles (a sign-magnitude Dest tile) load as raw sign-magnitude words: taken as they are.
     sfpi_inline static sfpi::vFloat apply(sfpi::vInt in0, sfpi::vInt in1) {
         return apply(sfpi::as<sfpi::vSMag>(in0), sfpi::as<sfpi::vSMag>(in1));
     }

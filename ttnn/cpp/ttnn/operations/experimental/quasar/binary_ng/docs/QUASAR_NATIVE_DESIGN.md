@@ -949,7 +949,8 @@ things: a 32-bit DST does not mean fp32 tensors, and an fp32 operand does not re
   tiles in a 16-bit DST and 4 in a 32-bit DST. The FPU kernel takes one slot per tile. The SFPU kernel takes two
   slots per tile: one for a and one for b. Its where branch takes three: the condition, the tensor value and the
   filled scalar, so it runs at most 2 tiles in a 16-bit DST. So the DST mode and the kernel bound the compute
-  batch; the data formats do not.
+  batch; the data formats do not. An SFPU op type on SrcS takes no DST slot and runs one tile per cycle. On the
+  mixed route it holds one tile of one operand in slot 0 at a time, and its batch is sized with one slot per tile.
 - **The data formats set the precision.** The unpacker converts each operand from its data format, and the
   packer converts the result to the output's. The FPU reads its operands from SrcA and SrcB. These hold 19-bit
   (TF32) datums in either DST mode. So a 32-bit DST keeps 32 bits of the FPU result, but not of its operands. The

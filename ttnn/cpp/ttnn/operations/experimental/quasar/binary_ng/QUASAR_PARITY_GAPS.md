@@ -142,7 +142,9 @@ a compute-path bug, not a gate gap; no no-bcast test exercised int32, so this sh
 gate branches now exclude int32** — the tensor-tensor no-broadcast branch as well as the tensor-scalar
 `is_scalar` branch (§7) — so `int32 == int32` throws a clean "not supported" error instead of returning
 garbage. That is a GUARD, not a fix: the compute bug is unfixed and int32 stays
-off the DFB until `set_unpack_mode` handles `Int32`. **Gate-hygiene idea:** a Quasar-aware `validate` could reject a Quasar-unsupported
+off the DFB until `set_unpack_mode` handles `Int32`. The native gate admits one int32 case: plain tensor-tensor
+`add` into an int32 output, with no broadcast and no activation. It runs as an SFPU op type on SrcS
+(`test_int32_add_route` in `test_binary_ng_quasar_sfpu_routes.py`). **Gate-hygiene idea:** a Quasar-aware `validate` could reject a Quasar-unsupported
 format/op with a clear "unsupported on Quasar" message instead of a deep validator/compile error — or, per
 this finding, a silent-wrong result.
 
@@ -188,7 +190,8 @@ The max/min pair is deliberately kept symmetric in the test table: they share on
 other would leave a gate-admitted op silently unvalidated. Still uncovered:
 - `maximum` / `minimum` on the **no-broadcast** path (broadcast is covered) — note tensor-*scalar*
   max/min are a different matter: they never reach this factory at all (§7).
-- `add_int` / `mul_int` (int32) — blocked by the int32 DFB-compute bug, not by coverage (§2).
+- `add_int` / `mul_int` (int32) — blocked by the int32 DFB-compute bug, not by coverage (§2). Plain int32 `add`
+  runs as an SFPU op type on SrcS instead, and `test_int32_add_route` covers it.
 - `where` with two tensors and one scalar runs native for bf16 operands of one shape, interleaved; the rest is
   gate-blocked → §1, class B.
 - Derived (FPU + supported activation): `squared_difference`, `hypot`, `logical_and`/`or`/`xor` — their
