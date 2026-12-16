@@ -406,8 +406,10 @@ def _frame_request(
     forwards=4,
     references=None,
     request=None,
+    text=False,
 ):
-    """A 10 s 4-forward 1344x768 request with a start frame (and a last one) through `__call__` on a stand-in model:
+    """A 10 s 4-forward 1344x768 request with a start frame (and a last one, or none with `text`) through `__call__`
+    on a stand-in model:
     the sizes each encode was given, the layout, rows and keyword arguments of each `_denoise` stage (its audio
     rows among them), and the number of noise draws. `log` takes the pipeline's log lines, and `in_stage` is called
     in each stage with the number of stages before it. A request for the learned upscale runs in a process that
@@ -464,7 +466,7 @@ def _frame_request(
     randn = torch.randn
     monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: draws.append(args) or randn(*args, **kwargs))
     frame = Image.new("RGB", size, (90, 60, 30))
-    frames = dict(image=frame, last_image=frame if last_frame else None)
+    frames = dict(image=None if text else frame, last_image=frame if last_frame else None)
     job = dict(width=size[0], height=size[1], num_frames=get_num_frames(seconds), num_inference_steps=forwards + 1)
     if request is None:
         pipeline("a prompt", **(frames if references is None else dict(references=references)), **job, seed=seed)
@@ -888,11 +890,12 @@ def test_the_refine_noise_is_drawn_on_the_host_while_the_first_pass_runs(monkeyp
     assert torch.equal(made[0][0], patchify_video_latents(noise, PATCH))
 
 
-@pytest.mark.parametrize("last_frame", [False, True])
-def test_the_request_noise_is_drawn_on_the_host_while_the_prompt_is_encoded(monkeypatch, last_frame):
+@pytest.mark.parametrize("form", ["first", "first+last", "text", "voice+first+last"])
+def test_the_request_noise_is_drawn_on_the_host_while_the_prompt_is_encoded(monkeypatch, form):
     """The request's start noise, and the rows a low-res first stage cuts from it, hang on the seed and the shape
-    alone. Neither waits for the prompt encode: a host thread makes both while the encoder holds the mesh, and the
-    stage starts from the bytes the same draw and cut give on one thread."""
+    alone. Neither waits for the prompt encode, whatever the request is (text, frames, or a voice with anchored
+    pictures, whose shapes the request knows before the encode): a host thread makes both while the encoder holds the
+    mesh, and the stage starts from the bytes the same draw and cut give on one thread."""
     cut_done, threads, waited = threading.Event(), [], []
     draw, cut = pipeline_minimax_h3.draw_request_latents, pipeline_minimax_h3.lowres_noise_rows
     encode = MiniMaxH3Pipeline._encode_request_prompt
@@ -917,8 +920,15 @@ def test_the_request_noise_is_drawn_on_the_host_while_the_prompt_is_encoded(monk
     monkeypatch.setattr(pipeline_minimax_h3, "lowres_noise_rows", cut_rows)
     monkeypatch.setattr(MiniMaxH3Pipeline, "_encode_request_prompt", encode_prompt)
     asked = {LOWRES_STEPS_ENV: "2", LOWRES_SCALE_ENV: "2/3"}
-    _encoded, (lowres, _full), _draws = _frame_request(monkeypatch, asked, last_frame, seed=5)
-    frames = 1 + last_frame
+    frames, voice_rows = form.count("first") + form.count("last"), 0
+    if form.startswith("voice"):
+        monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+        _encoded, (lowres, _full, _refine), _draws = _voice_request(monkeypatch, asked, ("first", "last"), seed=5)
+        voice_rows = len(VOICE_ROWS)
+    else:
+        _encoded, (lowres, _full), _draws = _frame_request(
+            monkeypatch, asked, "last" in form, seed=5, text=form == "text"
+        )
 
     assert waited == [True]
     assert len(threads) == 2 and threading.current_thread() not in threads
@@ -934,7 +944,8 @@ def test_the_request_noise_is_drawn_on_the_host_while_the_prompt_is_encoded(monk
         patch_size=PATCH,
     )
     assert torch.equal(lowres[1][frames * 16 * 28 :], cut(video, 72, 48, 84, CHANNELS, PATCH, 32, 56))
-    assert torch.equal(lowres[2]["audio"], audio)  # the last draw off the generator: the order is the reference's
+    # The last draw off the generator: the order is the reference's.
+    assert torch.equal(lowres[2]["audio"][voice_rows:], audio)
 
 
 def _refine_draws(monkeypatch) -> list:
