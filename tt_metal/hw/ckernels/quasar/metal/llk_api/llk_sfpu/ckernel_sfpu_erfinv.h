@@ -17,6 +17,11 @@
 namespace ckernel {
 namespace sfpu {
 
+// log1p(u) = u + ERFINV_LOG1P_U2 * u^2 + ERFINV_LOG1P_U3 * u^3 + ERFINV_LOG1P_U4 * u^4 on 16-bit Dest.
+constexpr float ERFINV_LOG1P_U2 = -0.50469192f;
+constexpr float ERFINV_LOG1P_U3 = 0.34233272f;
+constexpr float ERFINV_LOG1P_U4 = -0.1796875f;
+
 // 1/sqrt(v): sfpu_sqrt_custom's 0x5f37 seed and two Newton steps, without its guard.
 sfpi_inline sfpi::vFloat erfinv_rsqrt(sfpi::vFloat v) {
     sfpi::vUInt magic = sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::sFloat16b(0x5f37)));
@@ -43,8 +48,8 @@ sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
         log_value = calculate_log_body<false, false, false>(1.0f - x * x, 0);
     } else {
         // log(a), a = 1 - x^2: calculate_log_body's reduction (a = 2^k * m, m in [0.75, 1.5)) without its
-        // normalisation and its a < +inf test, as a is never -0, subnormal or +inf here. +NaN compares above 0 on
-        // Quasar, so m = a * 2^-k carries it to the result.
+        // normalisation and its a < +inf test, as a is never -0, subnormal or +inf here. A NaN lane gives NaN whatever
+        // the compares do: it keeps the NaN default or carries NaN through the arithmetic.
         // log1p(m - 1) uses minimax coefficients for [-0.25, 0.5) (max error 8.8e-5, the bf16 log's are 8.9e-4).
         sfpi::vFloat a = 1.0f - x * x;
         sfpi::vInt e = sfpi::as<sfpi::vInt>(a) - sfpi::as<sfpi::vInt>(sfpi::vFloat(0.75f));
@@ -55,8 +60,8 @@ sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
         v_if(a >= 0.0f) {
             log_value = a - sfpi::approx_recip(a);  // a = +0 (x = +/-1): -inf
             v_and(a > 0.0f);
-            sfpi::vFloat r = sfpi::vFloat(-0.1796875f) * m + sfpi::vConstFloatPrgm1;
-            r = r * m + sfpi::vConstFloatPrgm2;
+            sfpi::vFloat r = sfpi::vFloat(ERFINV_LOG1P_U4) * m + sfpi::vConstFloatPrgm1;  // Prgm1 = U3
+            r = r * m + sfpi::vConstFloatPrgm2;                                           // Prgm2 = U2
             r = r * (m * m) + m;
             log_value = e_float * sfpi::vConstFloatPrgm0 + r;
         }
@@ -77,8 +82,8 @@ sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
     if constexpr (is_fp32_dest_acc_en) {
         intermediate_result = sfpu_sqrt_custom<false>(calculated_value);
     } else {
-        // sfpu_sqrt_custom: calculated_value >= 18.75 on finite lanes, so only +inf (x = +/-1) and +NaN skip it;
-        // -NaN runs the Newton steps and stays NaN.
+        // sfpu_sqrt_custom: calculated_value >= 18.75 on finite lanes, so only +inf (x = +/-1) needs to skip it; a NaN
+        // lane stays NaN whether it skips the Newton steps or runs them.
         intermediate_result = calculated_value;
         v_if(calculated_value < std::numeric_limits<float>::infinity()) {
             intermediate_result = erfinv_rsqrt(calculated_value) * calculated_value;
@@ -95,6 +100,7 @@ sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
         // 16-bit Dest: hardware sqrt plus one Newton step.
         result = sfpi::approx_sqrt(calculated_value);
         v_if(calculated_value < std::numeric_limits<float>::infinity()) {
+            // 2^-30 keeps 2y > 0 at y = +0 (x = 0): approx_recip(0) = inf would make the step 0 * inf = NaN.
             sfpi::vFloat recip_2y = sfpi::approx_recip(result + result + 0x1p-30f);
             result = (calculated_value - result * result) * recip_2y + result;
         }
@@ -123,8 +129,8 @@ void erfinv_init() {
         log_init<false, false, false>();
     } else {
         sfpi::vConstFloatPrgm0 = 0.693147182f * 1.19209290e-7f;  // ln(2) * 2^-23: the exponent arrives as k << 23
-        sfpi::vConstFloatPrgm1 = 0.34233272f;
-        sfpi::vConstFloatPrgm2 = -0.50469192f;
+        sfpi::vConstFloatPrgm1 = ERFINV_LOG1P_U3;
+        sfpi::vConstFloatPrgm2 = ERFINV_LOG1P_U2;
     }
 }
 
