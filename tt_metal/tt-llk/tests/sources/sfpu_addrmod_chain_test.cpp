@@ -54,11 +54,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_math_wrappers.h"
 #include "llk_math_common.h"
 #include "llk_math_eltwise_unary_datacopy.h"
+// clang-format off
+// The macros header must come before ckernel_sfpu_comp.h.
+#include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
+// clang-format on
 #include "llk_sfpu/ckernel_sfpu_comp.h"
 #include "llk_sfpu/ckernel_sfpu_hardshrink.h"
 #include "llk_sfpu/ckernel_sfpu_square.h"
 #include "llk_sfpu/ckernel_sfpu_threshold.h"
-#include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
 
 using namespace ckernel;
 
