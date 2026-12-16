@@ -156,3 +156,23 @@ def test_pad_zero_volume_trace(device, layout):
     ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
     ttnn.release_trace(device, trace_id)
     assert torch.equal(ttnn.to_torch(out), torch.ones((1, 1, 32, 64), dtype=torch.bfloat16))
+
+
+def test_pad_zero_volume_still_empty_keeps_requested_sharding(device):
+    # Padding only the width leaves the output empty: it is allocated in the requested sharded config, not interleaved.
+    x = _to_device(device, _ints([1, 1, 0, 64]), TILE, HEIGHT_SHARDED)
+    out = ttnn.pad(
+        x,
+        [(0, 0), (0, 0), (0, 0), (0, 32)],
+        1.0,
+        memory_config=_shards(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, 1, 0, [32, 96]),
+    )
+    assert list(out.shape) == [1, 1, 0, 96]
+    assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+
+
+def test_pad_zero_volume_uint16_rounds_like_native_pad(device):
+    # Native pad converts the value for UINT16 with float_to_uint16, which rounds 1.75 to 2.
+    x = ttnn.from_torch(torch.zeros((1, 1, 0, 64), dtype=torch.int32), dtype=ttnn.uint16, layout=TILE, device=device)
+    out = ttnn.pad(x, [(0, 0), (0, 0), (0, 32), (0, 0)], 1.75)
+    assert torch.equal(ttnn.to_torch(out).to(torch.int32), torch.full((1, 1, 32, 64), 2, dtype=torch.int32))
