@@ -7900,6 +7900,12 @@ per bank: 0 of the 332 release prices change. Release 332 against the posted-fen
   (tt::tt_fabric::GetFabricConfig() != DISABLED), the bit in the program-cache key (a program cached before fabric was
   enabled is not reused after). Before implementing: every release cell's best pick planned under the bit against tt;
   a cell still over 1.0 needs a mechanism-level answer. Implementation after the collectives fix.
+- Picks under the bit (`pd_il28`, margin.py): only il_q27_inproj_m128 inplace newly crosses tt (QB2 0.917 -> 1.070,
+  Galaxy 0.980 -> 1.067); the planner keeps its pick (1D il, pcn 2, ibw 16, ns 3,2: QB2 55.6 -> 64.9 us, Galaxy 76.1 ->
+  82.9 us). Two bounds each cost it ~13-17 % on QB2: the in0 sender's split issue (ws 28, cross tiles whole: 64.9 us)
+  and the il cross door (ws 0, 1024 + 64: 63.0 us); on Galaxy the in0 issue alone (+8.9 %). Candidates to price: the
+  1D in0 activation read on NoC0 by the sender core's second RISC (multicast stays on NoC1); a 544 + 544 B cross split
+  (~36 door cycles a tile against ~42); ILNOC1 off for this layout only.
 
 **Collectives fix (item 3), state.** The collectives always run with fabric enabled, so all three rules hold for them
 at once: their own DRAM writes posted with a fence; every NoC1 DRAM read <= 1 KiB (the EDM routers write incoming
