@@ -1,0 +1,28 @@
+#!/bin/bash
+# shim1895/ssh: ssh stand-in for task 1895's detached helpers (rcopy1895.sh, final1895c.sh wait), first on their PATH.
+# It paces every call to the rows rig yyz2-c21u08 by the box note of 11:55 PST 12-16 ("read again no sooner than 10
+# minutes later", never a retry loop): one short read first; when that gets no answer, every call to the rig fails at
+# once with rc 255 until 10 min are over. The harness's ssh never backs off on a loopback forward, so the unchanged
+# 60 s polls of calib1895c.sh and final1895c.sh would otherwise keep reading a rig that is down. Calls to any other
+# host pass through unchanged. It changes nothing on the rig and touches no connection of another task.
+REAL=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ssh
+RIG=yyz2-c21u08; M=/home/smarton/fasth3/data/t1895-author/state/rig-c21u08
+# The harness's ssh takes the first other ssh on PATH as the real one: this folder leaves PATH before it runs.
+me=$(cd "$(dirname "$0")" && pwd); P=":$PATH:"; P=${P//:$me:/:}; P=${P#:}; PATH=${P%:}; export PATH
+hit=0; for a in "$@"; do [ "$a" = "$RIG" ] && hit=1; done
+[ $hit = 1 ] || exec "$REAL" "$@"
+mkdir -p $M; now=$(date +%s)
+age() { if [ -e "$1" ]; then echo $(( now - $(stat -c %Y "$1") )); else echo 999999; fi; }
+d=$(age $M/down)
+if [ "$d" -lt 600 ]; then
+  echo "shim1895: $RIG gave no answer $d s ago: no call before 600 s are over" >&2; exit 255
+fi
+if [ "$(age $M/ok)" -gt 45 ]; then
+  timeout 15 "$REAL" -o BatchMode=yes -o ConnectTimeout=10 "$RIG" true < /dev/null > /dev/null 2>&1; rc=$?
+  if [ $rc != 0 ]; then
+    touch $M/down; echo "$(date -u +%FT%TZ) rc $rc" >> $M/down.log
+    echo "shim1895: $RIG gave no answer (rc $rc): the next call no sooner than 10 min later" >&2; exit 255
+  fi
+  touch $M/ok
+fi
+exec "$REAL" "$@"

@@ -1204,3 +1204,39 @@ hold only if task 1940 no longer needs it (else update its note).
   12:30-22:30 PST may power-cycle the host; no render of this task runs there, the forward states of ex2 s45 are on
   the project host (`state/ex2-s45/`), only the copy of its clip to yyz2-c21u08 was in flight.
 - Order o1077 (message 6745) is for tasks 1971 and 1998; nothing here changed for it.
+
+### 12:32 PST 12-16 (run 8036, hand-off waiting): helpers restarted with paced rig reads; next step
+
+- yyz2-c21u08 gave no answer again at 12:27:41 PST (rc 124 in 15 s; reads so far: 11:55 PST rc 0, 12:08 PST rc 124,
+  12:27 PST rc 124). No reset, kill, tunnel or key of ours; its route is Quad's and tt-buddy's to clear.
+- Why a second restart: the harness's ssh never backs off on a loopback forward, and the unchanged 60 s polls of
+  `calib1895c.sh` (line 92) and `final1895c.sh` (line 76) would keep reading a rig that is down (the 11:55 PST box
+  note: next read no sooner than 10 min later, never a retry loop). `author/shim1895/ssh` now stands first on the
+  helpers' PATH: before a call to the rig it does one `timeout 15 ssh ... true` (unless one passed in the last 45 s);
+  no answer: mark `state/rig-c21u08/down` (+ a line in `down.log`), rc 255, and every call to the rig fails at once
+  for 10 min. Other hosts pass through. Checked: yyz2-c31u02 passes; a second rig call right after the failed read
+  was refused in 0 s. The drivers calib1895c.sh and final1895c.sh are byte-for-byte unchanged.
+- Running now (both detached from run 8036, `--resumable`):
+  `rcopy2` = `bash tt-project/t1895/author/rcopy1895.sh ex2-s45 yyz2-c31u02` (log `state/runs/8036/rcopy2.log`;
+  29 of 243 frames on the project host at 12:28 PST; the harness's rsync resumes by itself after a cut);
+  `finalwait3` = `bash tt-project/t1895/author/finalwait1895.sh` (`--step none`; `final1895c.sh wait` behind the shim;
+  log `state/runs/8036/finalwait3.log`). Stopped by this run through `ttp detach --stop`: calwatch3 (run 7711),
+  rcopy1 (run 8036), finalwait (run 7675), finalwait2 (run 8036, held at the occupancy gate of g15blx04).
+- Wait: `tt-project/t1895/probe1895b.sh 1797467400` (16:30 PST 12-16). It wakes on rows/final/FINAL.txt, on
+  finalwait3's end, on rows/ex2-s45/FAILED, on rcopy2's end without eps.json, or at the time.
+- Next wake, in order:
+  1. Read `rcopy2.log` and `finalwait3.log` (tails only) and `state/rig-c21u08/down.log`.
+  2. rows/ex2-s45/eps.json here: add the line `after_the_restart.clip_R` to NOTES only (export sha256
+     70802b3e3d99454227264d74f7aae8cdae270725cc2548d6500201d50a7843e4, 243 frames, from rows/ex2-s45/R.sha256;
+     the manifest key `ex2_s45_restart_1` stays as bound) and `touch state/ex2-s45/CLIP-SEEN`.
+  3. rows/final/FINAL.txt here: read it; send the rows to ltx-rt-mac with `ttp note --reply 5bcf94692d604a20`, each
+     note under 900 characters, lossless and delivered rows apart, the tool's pass or miss per line by the frozen
+     RULE-v2-author.json with its sha256, the gaps kept (text-conditioning unverified items, ex2-s45's restart),
+     no verdict; `ttp note "ROWS a-fl acceptance author: ..."`; `ttp obligation receipt o937 "<evidence>"`.
+  4. finalwait3 ended rc 6 with "not through after 60 min": the rig dropped during the box run; read the rig once,
+     then start `finalwait1895.sh` again under a new name (the box run keeps its own lock and DONE mark).
+  5. rcopy2 ended rc 6: read rows/ex2-s45/FAILED; if the cause was a host that could not be read, remove `FAILED`
+     and `.idle` there and start the helper again. rc 75: 80 looks without the rig; say so and start it again.
+  6. Still missing after the author rows, named as missing in every hand-off: VBench rows from the scorer, the
+     faster claim, playback and sound reviews (others'), and ltx-rt-mac's verdict.
+- Orders o1077 (message 6745) and o1078 (message 6753) are for other tasks (1971, 1998; 1990): nothing changed here.

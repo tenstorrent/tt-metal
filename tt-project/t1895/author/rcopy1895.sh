@@ -13,6 +13,9 @@ R=/home/smarton/fasth3/tt-metal; X=$R/tt-project/t1895/author; D=/home/smarton/f
 T=/mnt/raid/smarton/fasth3-t1895; K=/mnt/raid/smarton/fasth3-c21u08/t1895; ROWS=yyz2-c21u08; TTP=$R/tt-project/harness/bin/ttp
 sc=${C%-s*}; s=${C#*-s}; SRC=$T/ref-$sc-s$s; DST=$K/author/$C; L=$D/R/$C; ROW=$D/rows/$C
 SSHO="-o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+# Every ssh of this helper and of what it starts (calib1895c.sh watch too) goes through shim1895/ssh: after a read of
+# the rig that got no answer, no call to it leaves this host for 10 min.
+export PATH=$X/shim1895:$PATH
 say() { echo "[rcopy1895 $(date -u +%FT%TZ)] $*"; }
 rig="not read yet"; last=$(date +%s)
 rig_up() {  # one read of the rig
