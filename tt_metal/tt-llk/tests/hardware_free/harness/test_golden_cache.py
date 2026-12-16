@@ -86,3 +86,21 @@ def test_the_proxy_sends_calls_and_methods_through_the_cache(cache):
     assert torch.equal(GeneratorProxy.TEMP_RESULT, x * 3)
     assert torch.equal(proxy.transpose(x), x)
     assert proxy.scale == 3
+
+
+def test_a_cache_folder_given_as_a_string_still_round_trips(cache, tmp_path):
+    """``--stimuli-only DIR`` passes DIR as a str, which once broke every save."""
+    cache(ProxyMode.CACHE_GOLDEN)
+    StimuliConfig.initialize_cache(str(tmp_path / "given"))
+    through_cache(lambda: torch.ones(1))
+    StimuliConfig(
+        b"\x01",
+        DataFormat.Int8,
+        b"\x02",
+        DataFormat.Int8,
+        DataFormat.Int32,
+        tile_count_B=1,
+    ).save_to_cache()
+
+    cache(ProxyMode.LOAD_GOLDEN)
+    assert through_cache(never_called).tolist() == [1.0]
