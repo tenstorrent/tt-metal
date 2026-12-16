@@ -45,5 +45,9 @@ inline void llk_unpack_AB_sub_bcast_col_custom(
     LLK_ASSERT(cb_access_within_bounds(operandB_id, tile_index_b, 1), "Indexed tile read exceeds CB boundary");
 
     _llk_unpack_AB_sub_bcast_col_custom_(
-        address_a, address_b, ct_dim, get_local_cb_interface(operandA_id).fifo_page_size);
+        address_a,
+        address_b,
+        ct_dim,
+        get_local_cb_interface(operandA_id).fifo_page_size,
+        unpack_src_format[operandA_id]);
 }

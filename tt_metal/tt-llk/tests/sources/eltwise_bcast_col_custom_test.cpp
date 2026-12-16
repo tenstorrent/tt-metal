@@ -110,7 +110,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             L1_ADDRESS(buffer_A[block * num_tiles_in_block + row * ct_dim]),
                             L1_ADDRESS(buffer_B[row]),
                             ct_dim,
-                            L1_ADDRESS(buffer_A[1]) - L1_ADDRESS(buffer_A[0]) /* tile_size_a */);
+                            L1_ADDRESS(buffer_A[1]) - L1_ADDRESS(buffer_A[0]) /* tile_size_a */,
+                            formats.unpack_A_src);
                     }
                 }
             }

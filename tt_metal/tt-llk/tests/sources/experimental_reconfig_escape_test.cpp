@@ -113,7 +113,8 @@ static inline void unpack_experimental_(RUNTIME_PARAMETERS params, [[maybe_unuse
             L1_ADDRESS(params.buffer_A[0]),
             L1_ADDRESS(params.buffer_B[0]),
             1 /* ct_dim */,
-            L1_ADDRESS(params.buffer_A[1]) - L1_ADDRESS(params.buffer_A[0]) /* tile_size_a */);
+            L1_ADDRESS(params.buffer_A[1]) - L1_ADDRESS(params.buffer_A[0]) /* tile_size_a */,
+            params.formats.unpack_A_src);
         _llk_unpack_AB_sub_bcast_col_uninit_custom_();
     }
 }
