@@ -115,7 +115,7 @@ assert [frames_for(s) for s in (5, 6, 10, 15)] == [124, 158, 243, 362]
 ABA = ("off", "on", "off2")  # both orders in one job (steer 08:42 PST 12-16): on beside the off block before and after it
 
 
-def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extra=None, sides=("off", "on")):
+def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extra=None, sides=("off", "on"), seeds=None):
     """pk: MINIMAX_H3_PROMPT_KEYFRAMES as serving's request_env sends it for mode h3-10eros-max (h3.py:949)."""
     return {
         "name": name,
@@ -128,6 +128,7 @@ def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extr
         "rounds": rounds,
         "export": export,
         "sides": tuple(sides),
+        "seeds": tuple(seeds or SEEDS),
         "extra": dict(extra or {}),
     }
 
@@ -202,6 +203,8 @@ JOBS = {
         _cell("fl15r", 15, "l83", "fl", "1", export=False, sides=("on", "off")),
         _cell("st6r", 6, "l83", "st", "0", export=False, sides=("on", "off")),
     ],
+    # update of 09:47 PST: fl5's background line on nine seeds; seeds 45-50 here, 42-44 are j3's fl5
+    "j13": [_cell("fl5n", 5, "l83", "fl", "1", seeds=(45, 46, 47, 48, 49, 50))],
 }
 
 
@@ -234,12 +237,12 @@ def order(cell, first):
     blocks = [f"{cell['name']}-{s}" for s in cell["sides"]] if cell["pair"] else [cell["name"]]
     stages = RECIPES[cell["recipe"]]["stages"]
     out, timed_in = [], {}
-    for clip in fasth3_ab.plan({b: stages for b in blocks}, SEEDS, reps=cell["rounds"])[
+    for clip in fasth3_ab.plan({b: stages for b in blocks}, cell["seeds"], reps=cell["rounds"])[
         0 if first and WARM0 > 1 else 1 :
     ]:
         timed = clip["kind"] == "timed"
         timed_in[clip["arm"]] = timed_in.get(clip["arm"], 0) + timed
-        rnd = (timed_in[clip["arm"]] - 1) // len(SEEDS) + 1 if timed else 0
+        rnd = (timed_in[clip["arm"]] - 1) // len(cell["seeds"]) + 1 if timed else 0
         out.append(
             {
                 **clip,

@@ -16,8 +16,8 @@ IN=/home/smarton/fasth3/data/t1912/in; V=/home/sulphur/models/v1
 LEAF=$T/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T1971: budget $BUDGET is outside 150..570"; exit 2; }
 J=${L%-*}
-case "$J" in j[1-9]|j1[0-2]) ;; *) echo "T1971: label $L is not <j1..j12>-<try>"; exit 2 ;; esac
-[ "$J" != "$L" ] || { echo "T1971: label $L is not <j1..j12>-<try>"; exit 2; }
+case "$J" in j[1-9]|j1[0-3]) ;; *) echo "T1971: label $L is not <j1..j13>-<try>"; exit 2 ;; esac
+[ "$J" != "$L" ] || { echo "T1971: label $L is not <j1..j13>-<try>"; exit 2; }
 for f in $DRV $Q/job/fasth3_ab.py $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/home.png $IN/prompt.txt $V/v1t.safetensors \
     $V/upscaler.safetensors $LEAF/proj_in.weight.tensorbin $T/dit_cache/minimax-h3/text_encoder $T/job/unset.inc; do
   [ -e $f ] || { echo "T1971: missing $f"; exit 3; }
