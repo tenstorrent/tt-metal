@@ -27,3 +27,11 @@ the same forwards as the picture (also across the low-res first stage), sound de
 - Outputs: c21u08 t2003/out/<form>/ (dec-a-wave.npy, dec-b-wave.npy, stages.json); copy back for CPU rows with metrics2003.py (python -I, run on c31u02).
 - Fact so far: task 1808's a2 s42 audio.npy: peak 1.0, 90 samples at full scale, -12.4 LUFS; the 1979 "raw" wav is 3.0 dB lower (-15.4 LUFS, peak -3 dBFS). Authors' BigVGAN decoder ends with a clamp to +-1 (ref1980.py:8): the clamp alone is not a departure; the level is the question.
 - Next: collect rows (stages.json, metrics), then card-recipe arm + full H3 50 steps + the table-floor / LoFi / low-res arms in one job each; ROWS.md in /home/smarton/fasth3/private/audio-flash/.
+
+## 14:25 PST 12-16 ROWS default (seed 42, t2va default 6 fw, low-res 1, c21u08 job 304, tree b8e76868a126)
+- one denoise call, audio sigmas 1,.934,.728,.342,.135,.045,0; audio stepped at all 6 forwards; low-res stage does not step sound (lowres-out = initial noise).
+- returned latents == last forward (max abs diff 0.0); (a) and (b) wave bytes equal (sha 236bb01eb9312565). No dropped pass.
+- 10.12 s, peak 0.837 (-1.55 dBFS), 0 samples >=1.0, LUFS -16.5, side/mid -20.5 dB whole, -12.4 (1-2k), -12.7 (2-4k), floor -77 dBFS.
+- Not hot: Steve's voice clip (ref2va) is -12.4 LUFS, peak 1.0, 90 samples at full scale. The hot level comes with the voice form.
+- Files: /home/smarton/fasth3/data/t2003/default/. Words/likeness: still to read (CPU).
+- fast: c21u08 job 308 queued 21:11 UTC. voice: blx04 chain retrying (blx04 busy with other owners' jobs); c21u08 has no ref2va_bf16.
