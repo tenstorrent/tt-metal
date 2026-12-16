@@ -1585,6 +1585,55 @@ notes:
     and compare only layers 0-2 against the golden (the deeper layers just run; at 64 chunks of one request they cost seconds).
     Keep everything else (forced paths asserted, every state compared, the e2e limits). Then run only the gate''s units
     with gate --check on the resident runner. Paths: tests/packed/test_long_golden_l02.py and the knowledge files.'
+- id: OV-152
+  tasks:
+  - GL.5
+  status: open
+  t: '2026-12-16T10:02:26'
+  text: 'The overseer stopped attempt 1 (fix): Test review (missing assert) in test_long_golden_l02.py one-chunk form: the
+    gated err_state_* are over ALL positions, ~98.4% of which are the golden prefix the test loaded itself, so this chunk''s
+    own rows are diluted ~64x (every compressed-KV row of the chunk wrong would read ~0.125 vs limit 0.20; wrong top-k ids
+    ~0.016 vs 0.29: both pass). Fix: compute and ASSERT the chunk''s own rows: lg_chunk_err_* (rows from p0 to the end for
+    growing states; fixed-size states in full) against calib x lg_chunk_official_* (the official pass''s drift on the same
+    rows, from the golden''s official entries). Read back only those rows (cheaper). Keep LG_BUILD=full opt-in. Keep everything
+    else; your edits so far are in the tree. test_long_paths_consistency.py: reviewer says KEEP as is.'
+- id: OV-153
+  tasks:
+  - GL.5
+  status: open
+  t: '2026-12-16T10:02:41'
+  text: 'The overseer stopped attempt 2 (fix): Restart only: attempt 2''s brief wrongly listed models/demos/common/bringup/core/gate.py
+    as yours to revert; it is the overseer''s framework change, now committed. Do NOT touch it. Follow OV-152 (chunk-own-rows
+    asserts in test_long_golden_l02.py).'
+- id: OV-154
+  tasks:
+  - GL.6
+  status: open
+  t: '2026-12-16T10:37:44'
+  text: 'Test review of tests/packed/test_long_golden_packed_l02.py (before its first device run): KEEP, one MISSING ASSERT:
+    the block top-k check does not prove the PACKED threshold (196608 keys) chose it; layer 2 has 261120 keys, which clears
+    the single threshold too, so a call decided with packed=False would pass. Add assert all(x[''packed''] for x in decisions
+    if x[''due'']) (or fold it into why). No other change; cost ~1 device minute.'
+- id: OV-155
+  tasks:
+  - ND.1
+  status: open
+  t: '2026-12-16T10:45:24'
+  text: 'The overseer stopped attempt 1 (fix): Restart only (owner change to the GL.4 golden rungs needed the tree). Your
+    edits to test_no_rebuild.py are kept in the tree; continue from them. Ignore any overseer commit to spec.yaml, reference/generate_golden.py,
+    GL.4_golden.sh, LONG_GOLDENS.md or the packed golden test: not yours.'
+- id: OV-156
+  tasks:
+  - ND.1
+  status: open
+  t: '2026-12-16T11:12:24'
+  text: 'The overseer stopped attempt 2 (fix): Test review of your test_no_rebuild.py change: KEEP, your edits stay in the
+    tree; continue from them with three small fixes before the gate: (1) PathCount / long_bad: count block top-k PER CHUNK
+    and require it on every chunk of the draws meant to reach it (today one chunk silently dropping it still passes the
+    per-draw >0 check); same for the 1M gather engine on its chunks. (2) long4x2k''s docstring says ''a slot no other draw
+    writes'' but its slots come from PACKED_SLOTS and are reused: fix the text. (3) WALLS_FRESH_SLOTS +4: confirm it does
+    not change the model load key or the KV sized at load (4 more slots near 1M deep); if it does, reuse existing slots
+    instead. Report the test''s wall (no_rebuild_long_s) in your report.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
