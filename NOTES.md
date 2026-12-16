@@ -42,3 +42,15 @@
   3. If the new-voice gap is over ~0.5 s: cut list with seconds per clip (voice encode, longer sequence, traces), the largest named;
      gap to the 3.7 s target.
   4. box-hours check (chainlib records it), ponytail lane, `ttp checks --target origin/ltx-rt`, result.json (no_push; cells plain-split, voice-1pass, voice-split).
+
+## State 22:45 PST 12-15 (run 7773, handed off waiting)
+- Head 5ee9206823cb. Review lane (opus) passed on a61f6b135c14 (state/runs/7773/ponytail.json, no findings left); the commit after it
+  only adds rowsnote1942.sh and the note text in time1942.py. `ttp checks --target origin/ltx-rt --detach` started on a61f6b135c14
+  (state/runs/7773/checks.out, held behind the live stream): run it once more on the final head.
+- Sulphur has the caveat on +0.05 s, the restated flicker line and the question whether a stream repeats its voice: note c8b6722647ca4aa3
+  (`ttp note --status c8b6722647ca4aa3`; look for its answer in the inbox).
+- Detached, both survive the run: `t1942-time` (the chain; waits on our users-first check for blx04, a live stream since 22:23 PST or earlier;
+  task 1946's job goes first) and `t1942-rows` (rowsnote1942.sh: when the chain's rc file exists it runs time1942.py on the newest
+  out/time-j* folder into /home/smarton/fasth3/data/t1942/rows-time/ (time.md, note.txt, ab-*.jsonl; log rows-time.log) and posts note.txt as the ROWS note).
+- On wake: read rows-time/time.md (if missing: chain-steps.log, the job's run-*.log last 20 lines and first error line), then steps 2-4 of the
+  list above. If the wake came from the clock (01:30 PST 12-16) with the stream still live: post the new time in a note, hand off waiting again.
