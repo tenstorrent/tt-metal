@@ -1,10 +1,10 @@
-# Porting CCL Ops to Metal 2.0 — Fabric Connections and GlobalSemaphores
+# Porting CCL Ops to Metal 2.0 — Fabric Connections, GlobalSemaphores and MeshSockets
 
-> What a Metal 2.0 port adds for an op whose kernels send packets to other chips over the fabric, or synchronize through a `GlobalSemaphore`. Read it alongside the [port recipe](../port/metal2_port.md) and [TTNN integration](ttnn_factory.md). It covers only what differs for these ops. Everything else in the recipe applies unchanged, including the syntax-swap invariant: the ported kernels send the same packets to the same places as the legacy ones.
+> What a Metal 2.0 port adds for an op whose kernels send packets to other chips over the fabric, synchronize through a `GlobalSemaphore`, or stream data through a `MeshSocket`. Read it alongside the [port recipe](../port/metal2_port.md) and [TTNN integration](ttnn_factory.md). It covers only what differs for these ops. Everything else in the recipe applies unchanged, including the syntax-swap invariant: the ported kernels send the same packets to the same places as the legacy ones.
 
 ## Read this first
 
-**Audience:** the auditor and the porter of a CCL op: anything under `ccl/` or `experimental/ccl/`, and any other op whose factory calls a `tt::tt_fabric::append_*` helper or passes a `GlobalSemaphore`'s `address()` to a kernel.
+**Audience:** the auditor and the porter of a CCL op: anything under `ccl/` or `experimental/ccl/`, and any other op whose factory calls a `tt::tt_fabric::append_*` helper or passes a `GlobalSemaphore`'s `address()` or a `MeshSocket`'s config address to a kernel.
 
 **What's covered, in one table.** Each unsupported row is an [Appendix A](../audit/metal2_audit.md#appendix-a-metal-20-feature-compatibility) entry, so the audit gates on it before a port starts.
 
@@ -13,11 +13,13 @@
 | Caller-supplied `GlobalSemaphore` (in `operation_attributes_t`) | `GlobalSemaphoreParameter` + binding; on a cache hit, the translated override supplies it again | [GlobalSemaphores](#globalsemaphores) |
 | Op-allocated `GlobalSemaphore` (`WorkloadDescriptor::semaphores`) | `MeshWorkloadArtifacts::global_semaphores` | [Op-allocated](#op-allocated-globalsemaphores) |
 | Kernel reads the semaphore's address from an argument (for `noc_semaphore_*`, fabric packet headers, helpers) | `GlobalSemaphore(global_sem::<name>).address()`; every use of the address unchanged | [Kernel side](#kernel-side-the-device-object) |
+| Device-to-device `MeshSocket` config address → `create_{sender,receiver}_socket_interface(addr)` | `MeshSocketParameter` + binding; `create_{sender,receiver}_socket_interface(mesh_socket::<name>)`; on a cache hit, the translated override supplies it again | [MeshSockets](#meshsockets) |
 | `append_fabric_connection_rt_args` (one sender, or `FabricConnectionManager` with present-flags) | `FabricConnectionsSpec` + `FabricConnectionBinding` | [Fabric connections](#fabric-connections) |
 | `append_routing_plane_connection_manager_rt_args` with one link per worker | the same, with several targets | [RoutingPlaneConnectionManager](#routingplaneconnectionmanager) |
 | RPCM with auto-selected or per-route links | **Unsupported** | [Appendix A](../audit/metal2_audit.md#routingplaneconnectionmanager-with-per-route-or-auto-selected-links--unsupported) |
 | Fabric mux (`FabricMuxConfig`, mux V2) | **Unsupported** | [Appendix A](../audit/metal2_audit.md#fabric-mux--unsupported) |
-| `MeshSocket`, `*FusedOpSignaler`, `GlobalCircularBuffer` | **Unsupported** | [Appendix A](../audit/metal2_audit.md#appendix-a-metal-20-feature-compatibility) |
+| `H2DSocket` / `D2HSocket`, a peer address sent over a socket, a socket config address the binding can't carry | **Unsupported** | [Appendix A](../audit/metal2_audit.md#meshsocket-h2d--d2h-socket-peer-address-or-unbindable-use--unsupported) |
+| `*FusedOpSignaler`, `GlobalCircularBuffer` | **Unsupported** | [Appendix A](../audit/metal2_audit.md#appendix-a-metal-20-feature-compatibility) |
 
 **Program shape.** CCL factories build one program per mesh coordinate (a per-coordinate `create_descriptor`, or a `WorkloadDescriptor`), so they target [`MeshWorkloadSpecFactoryConcept`](ttnn_factory.md#per-coordinate-programs-meshworkloadspecfactoryconcept). Keep one `PerCoordProgram` per coordinate, with `range = ttnn::MeshCoordinateRange(coord)`. Fabric targets resolve per device, and a device at the end of a line simply has fewer connections in its own spec. Don't merge coordinates into wider ranges: that is an optimization, not port work. **A ported-from factory that already merges** (`merge_per_device_programs = true`, e.g. `dit_fused_distributed_rmsnorm`) ports only if the merge survives whole, per [TTNN integration](ttnn_factory.md#per-coordinate-programs-meshworkloadspecfactoryconcept): splitting it adds host dispatch work on every call, and a port must be performance-neutral. One `ProgramSpec` must resolve its fabric targets on every device of its range, and a kernel's bound sides are fixed per compiled program. So the legacy range ports as one entry only on a 1D fabric (2D targets are absolute peers) and only when every device in it has the same set of sides, as on a ring. `pad_per_device_runtime_args = true` is the cue that it doesn't: the legacy merge pads the devices with fewer connections. Otherwise stop. Fabric connection args that differ per device become framework-owned per-device run args on their own.
 
@@ -118,6 +120,65 @@ uint32_t out_ready_addr = GlobalSemaphore(global_sem::out_ready).address();
 - **One construction per semaphore,** where the legacy kernel read the argument, keeping the legacy variable's name.
 - **Don't call `GlobalSemaphore(uint32_t)`** in a ported kernel. That constructor is for non-Metal-2.0 kernels, and reaching it means the address is still an argument.
 - **Program semaphores are separate.** A program `Semaphore` (`get_semaphore(id)`, `SemaphoreSpec`) ports per the recipe; only the `GlobalSemaphore` rows above change.
+
+## MeshSockets
+
+A device-to-device `MeshSocket` is a user-managed resource, like a `GlobalSemaphore`: the program declares a parameter, one data-movement kernel on each endpoint node binds it, and each execution supplies the object. The declarations are experimental and live in advanced options: `ProgramSpec::advanced_options.mesh_socket_parameters`, `KernelSpec::advanced_options.mesh_socket_bindings`, and `ProgramRunArgs::advanced_options.mesh_socket_args` (`experimental/metal2_host_api/mesh_socket_parameter.hpp`, `advanced_options.hpp`). `H2DSocket` and `D2HSocket` have no binding; they are [Appendix A](../audit/metal2_audit.md#meshsocket-h2d--d2h-socket-peer-address-or-unbindable-use--unsupported).
+
+```cpp
+// Legacy (per coordinate, per endpoint core):
+writer_rt_args.push_back(mesh_socket.get_config_buffer()->address());
+
+// Metal 2.0:
+using namespace tt::tt_metal::experimental;
+spec.advanced_options.mesh_socket_parameters = {
+    MeshSocketParameter{.unique_id = MeshSocketParamName{"socket"}}};
+writer.advanced_options.mesh_socket_bindings = {MeshSocketBinding{
+    .mesh_socket_parameter_name = MeshSocketParamName{"socket"}, .accessor_name = "socket"}};
+run_params.advanced_options.mesh_socket_args = {
+    {MeshSocketParamName{"socket"}, std::cref(operation_attributes.mesh_socket)}};
+```
+
+- **One parameter per distinct socket**, named for its role. The address RTA, its index constant (`send_async_writer_socket_config_addr_arg_index`), and its `// smuggled-rta-ok` comment drop with it ([Dropped Plumbing](../port/metal2_port.md#dropped-plumbing)).
+- **One binding kernel per node.** The kernel that read the legacy address binds the socket. Every node of that kernel must be an endpoint core of the socket on every device of the program; the run args are rejected otherwise. If the legacy factory gives the address to a compute kernel, or to two kernels on one node, stop: that is [Appendix A](../audit/metal2_audit.md#meshsocket-h2d--d2h-socket-peer-address-or-unbindable-use--unsupported).
+- **The address is `get_config_buffer_address()`.** It equals `get_config_buffer()->address()` unless the socket's config buffer uses per-core allocation. If the legacy factory passes `->address()` for a per-core socket, the port changes the value: stop and report it.
+- **The argument is a non-owning reference,** resolved to the address when the run args are set. The socket must outlive the program's executions, which a caller-supplied socket does.
+
+### Caller-supplied: rebind it in the override
+
+The legacy factory keeps the socket out of the program hash and patches its config address in `override_runtime_arguments`, because a cache hit may bring a different socket. **Translate that patch:** the ported override returns `advanced_options.mesh_socket_args` alongside its other run args, on every hit.
+
+```cpp
+// Legacy override_runtime_arguments (per coordinate, per endpoint core):
+args[send_async_writer_socket_config_addr_arg_index] = mesh_socket.get_config_buffer()->address();
+
+// Metal 2.0 override_runtime_arguments(attrs, tensor_args, ret, range):
+tt::tt_metal::ProgramRunArgs run_args;
+// ... the tensor args, as for any override (the override owns them) ...
+run_args.advanced_options.mesh_socket_args = {
+    {MeshSocketParamName{"socket"}, std::cref(attrs.mesh_socket)}};
+return run_args;
+```
+
+**The adapter doesn't rebind a socket and doesn't check for one.** A factory that binds a socket without an override, or with an override that omits it, keeps the miss's socket on every hit, with no error. If the legacy factory doesn't re-apply the socket on a hit, the audit gates on it ([Appendix A](../audit/metal2_audit.md#meshsocket-h2d--d2h-socket-peer-address-or-unbindable-use--unsupported)).
+
+### Kernel side
+
+The kernel builds its socket interface from the binding token. Every other socket call stays as it is. `api/socket_api.h` already declares the token overloads.
+
+```cpp
+// Legacy:
+uint32_t socket_config_addr = get_arg_val<uint32_t>(arg_idx++);
+SocketSenderInterface sender_socket = create_sender_socket_interface(socket_config_addr);
+
+// Metal 2.0:
+SocketSenderInterface sender_socket = create_sender_socket_interface(mesh_socket::socket);
+```
+
+- **Use the overload that the legacy kernel used:** `create_sender_socket_interface` for a sender socket, `create_receiver_socket_interface` for a receiver socket.
+- **Change nothing downstream.** Page-size setup, `socket_reserve_pages`, `socket_push_pages`, `socket_wait_for_pages`, `socket_pop_pages`, `fabric_socket_notify_*` and the rest stay as legacy has them.
+- **The token gives no address.** A legacy kernel that uses the config address for anything other than building the interface (a helper that takes the address, reads of config words) has no mapping: stop.
+- **A peer address sent over the socket** (a kernel that receives an L1 or tensor base address in a socket page and then reads or writes the peer's memory there) has no mapping either: [Appendix A](../audit/metal2_audit.md#meshsocket-h2d--d2h-socket-peer-address-or-unbindable-use--unsupported).
 
 ## Fabric connections
 
@@ -247,6 +308,6 @@ Summarized here; the recognition signals are in [Appendix A](../audit/metal2_aud
 - **Different links for the targets of one RPCM**, including auto-selected links.
 - **A `GlobalSemaphore` in a compute kernel.**
 - **A caller `GlobalSemaphore` that no override re-applies on a cache hit.**
-- **`MeshSocket`**: the socket's config buffer address is a runtime arg, and Metal 2.0 has no parameter for it.
+- **`H2DSocket` / `D2HSocket`**, a **peer address sent over a socket** (the `send_direct_async` / `recv_direct_async` pair), and a **socket config address the binding can't carry** (a compute kernel, two kernels on one node, a use other than `create_*_socket_interface`, or no override that re-applies it). A device-to-device socket config address ports ([MeshSockets](#meshsockets)).
 - **`*FusedOpSignaler`**: fused matmul+CCL ops read runtime args across ops by position. The Metal 2.0 matmul forks reject a fused op on purpose.
 - **`GlobalCircularBuffer`**, already gated.

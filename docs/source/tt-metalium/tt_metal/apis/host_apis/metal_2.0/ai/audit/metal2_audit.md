@@ -621,7 +621,7 @@ Opens with a **status summary** grouped Prereqs / Feature Support / TTNN Readine
   | Caller GlobalSemaphore not re-applied on a cache hit | RED / N/A | routed to the op owner |
   | Fabric mux | RED / N/A | a mux-or-direct factory is RED whole |
   | RPCM with per-route or auto-selected links | RED / N/A | |
-  | MeshSocket | RED / N/A | |
+  | MeshSocket: H2D / D2H, peer address, or unbindable use | RED / N/A | a device-to-device socket config address ports |
   | Fused CCL op signalers | RED / N/A | |
 
 - **CB endpoints (GATE-free):** <every CB is either legal (1 producer, 1 consumer) or carries a port-time disposition — **self-loop** (one toucher: single-ended / sync-free, legal on Gen1 for compute *and* DM), **1P+1C assignment** (two touchers, e.g. a dual-instance work-split — bind one PRODUCER, one CONSUMER, no flag) with its `(CB, config)` list, **multi-binding advanced-option flag** (genuine ≥2 of a role the census can't relabel — ≥3 touchers or FIFO-doubling; hidden-2nd-writer or multi-reader face) with its `(CB, config)` list, a **dead-CB drop** (zero endpoints in *every* config) @ `file:line`, or a **conditional DFB** (zero endpoints in some configs, live in others — name both). Nothing here blocks a Gen1 port. **Deferred** (re-evaluate post–Device 2.0) if the Device 2.0 gate is RED.>
@@ -869,15 +869,21 @@ If you find no concrete non-zero usage in the op being ported, this rule is gree
 
 **Action**: STOP at ProgramFactory granularity.
 
-### MeshSocket — UNSUPPORTED
+### MeshSocket: H2D / D2H socket, peer address, or unbindable use — UNSUPPORTED
 
-**Status**: Not yet supported. A socket's config buffer address reaches the kernel as a runtime arg, and Metal 2.0 has no parameter type for a socket.
+**Status**: Not yet supported. Metal 2.0 binds the config address of a device-to-device `MeshSocket` ([Porting CCL ops](../shared/ccl_port.md#meshsockets)). These uses of a socket have no Metal 2.0 form:
+- **An `H2DSocket` or a `D2HSocket`.** The Metal 2.0 socket binding accepts only a `MeshSocket`.
+- **A peer address sent over a socket.** A kernel receives a raw L1 or tensor base address from its peer over a socket, then reads or writes the peer's memory at that address. Metal 2.0 has no binding for a peer address.
+- **A config address that the binding can't carry.** The address goes to a compute kernel, or to two kernels on the same node, or the kernel uses it for something other than `create_sender_socket_interface` / `create_receiver_socket_interface`. Only one single-threaded data-movement kernel on each node binds a socket, and the binding token gives no address.
+- **A caller socket that the legacy factory doesn't re-apply on a cache hit** (no `override_runtime_arguments` writes its config address). The adapter doesn't rebind a socket by itself.
 
-**Recognition — definitely this feature**: `MeshSocket` (or an H2D / D2H socket) in the factory or attributes, `get_config_buffer()` / `get_config_buffer_address()`; kernel-side `SocketSenderInterface`, `SocketReceiverInterface`, `create_sender_socket_interface`.
+**Recognition — definitely this feature**: `H2DSocket` or `D2HSocket` in the factory or attributes. Kernel side: the kernel reads an address word from `receiver_socket.read_ptr`, or from an L1 location that a peer core writes (usually a handshake CB), then uses that word as a base address: `TensorAccessor(args, <that word>, ...)`, `get_noc_addr(x, y, <that word> + ...)`. Host side: the config address (`get_config_buffer()->address()`, `get_config_buffer_address()`) goes to a compute kernel or to two kernels on one node, or the factory has no override that writes it on a hit.
+
+**Recognition — false-positive guard**: a device-to-device `MeshSocket` ports when its config address goes to one data-movement kernel per node, that kernel only passes it to `create_sender_socket_interface` / `create_receiver_socket_interface`, and the legacy override re-applies it on every hit ([Porting CCL ops](../shared/ccl_port.md#meshsockets)). A kernel that reads socket *data* (pages) at `read_ptr` does not receive a peer address.
 
 **Action**: STOP at ProgramFactory granularity.
 
-**Examples in the wild**: `experimental/ccl/send_recv_async/` (all six send/recv ops, including `recv_async_h2d` and `send_async_d2h`).
+**Examples in the wild**: H2D / D2H: `experimental/ccl/send_recv_async/recv_async_h2d/`, `experimental/ccl/send_recv_async/send_async_d2h/`. Peer address: `experimental/ccl/send_recv_async/send_direct_async/` with `recv_direct_async/` (`sender_direct_writer.cpp` sends its handshake address, `receiver_direct.cpp` writes its output base address back). Clear for this entry: `send_async/`, `recv_async/`.
 
 ### Fused CCL op signalers — UNSUPPORTED
 
