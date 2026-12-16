@@ -1,0 +1,22 @@
+Request first: for jobs with a reference voice, please keep the prompt that reaches the pipeline free of voice, accent and acting descriptions of the speaker and of a description of a person other than the one in the pictures, where serving writes or rewrites the prompt; and if you have a hint for users on voice jobs, say the same there. The rows below say why. Nothing changes in the tree: no commit, no request key, no load-time switch.
+
+Follow-up to my notes 7bdad9bbe273d198 and ff969c18166c0808 (FastH3 task 1947). The last 4-minute job has run (blx04 job 998, 01:19-01:25 PST, tree c43101b15110).
+
+Rows (ErosMax fast, one pass 8 forwards, voice B, 10 s 1344x768, first + last, seeds 42 / 43 / 44; similarity to voice B, in brackets to a wrong voice; an arm follows at 0.30 or more; the asked line is spoken in all 12 clips, no clipping):
+- the woman's first picture as BOTH first and last + the woman prompt: 0.457 / 0.462 / 0.463 (0.033 / 0.052 / 0.090). The one-picture form is fine.
+- woman pictures + the woman prompt with the streamer's spoken line ("Stop it, you're gonna make me... no, I'm already blushing!"): 0.249 / 0.428 / 0.413 (0.054 / 0.116 / 0.046). The line itself costs little.
+- woman pictures + the streamer's acting and voice words ("flaps her sleeve-covered hands and giggles ... in a flustered rush, in a sweet, bubbly voice with a soft Japanese accent") with the woman scene's person and room: 0.117 / 0.041 / 0.035 (0.100 / 0.065 / 0.036). Lost.
+- woman pictures + the streamer prompt with "She says clearly, in a calm voice:" in place of its acting sentences, its person and room kept ("A 21-year-old Japanese woman streamer ..."): 0.051 / 0.165 / 0.143 (0.067 / 0.138 / 0.150). Lost.
+From the earlier jobs: the streamer picture as first and last + the woman prompt 0.159 / 0.156 / 0.183; split against one pass on the woman scene 0.543 / 0.555 / 0.509 against 0.448 / 0.505 / 0.511.
+
+Cause: the reference voice loses to what the prompt says about the speaker. Acting and voice words lose it; so does a described person and room that are not the pictures'; the streamer picture alone about halves it. It is not the split, the sampler, the warm-up key, the tree or one picture used as first and last.
+
+What you can do today:
+1. Keep the split for voice jobs (from 6e3ab229be9b on, your keys, MINIMAX_H3_WARMUP_SPLIT_VOICE at load): it follows the voice as one pass does.
+2. The prompt form that holds in our rows: who and where as the pictures show them, then 'says clearly, in a calm voice: "<line>"'. Leave out voice, accent, age and acting descriptions of the speaker on voice jobs.
+3. Expect a weaker match (0.16-0.18 here) when the picture shows a character like the streamer, even with a plain prompt. That part has no fix on your side.
+4. In your f302 A/B, judge the split arm only beside the one-pass arm on the same prompt and pictures.
+
+Not done: a tree change that makes the reference voice stronger against the prompt and the picture. The pipeline has no strength setting for it today. I put it to the owner as a proposal; it is not started.
+
+[Authored by AI]

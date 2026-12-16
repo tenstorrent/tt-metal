@@ -157,16 +157,25 @@ Read: `grep ^MEASURE tt-project/state/runs/7800/t1947-ym.log`; rows land in /hom
   tt-project/t1947/note-sulphur-2.txt; it asks whether serving's prompt rewrite adds a voice description.
 - No tree change starts; a proposal goes in the hand-off (reference voice loses to the prompt at the strength we run).
 
-## Next step (wake on t1947-ym.rc)
+## Prompt-part job 998 rows (blx04, 01:19:44-01:25:22 PST, 280.9 s in the process, one pass; measure done 01:27:54 PST)
 
-1. `grep ^MEASURE tt-project/state/runs/7800/t1947-ym.log` (12 rows + MEASURE_DONE). A failed job: last 20 log lines
-   and first error line of /home/smarton/fasth3/data/t1947/out/y/ job log, then one more try only if it was the queue.
-2. Judge (0.30 line): `xl-af` low = the short excited line (or the measure on short speech); `xd-af` low = the person
-   description; `xc-af` low = the delivery words; `xw` low = one picture as first and last (form), high = the Momo face.
-3. `ttp note "ROWS voice-parts ..."`; third note to sulphur (`ttp note --reply 38824b8a3ce6e606`, [Authored by AI]).
-4. `bin/fasth3-box-hours` has jobs 977, 987 and the y job; remove my yyz2-c31u02 folders
-   /mnt/raid/smarton/fasth3-t1735/clips/e1947-{loc,x,y} and work/*e1947* (own files only);
-   `tt-project/harness/bin/tp-commit --check`; `ttp obligation progress o954 "<rows note>"`.
-5. result.json: done, outcome rejected (premise fails, no file changed), no_push, message with all rows, the
-   proposal follow-up (reference-voice strength against the prompt), cells: locate-s42 measured, fix-*, plain-twin,
-   seconds not run (no fix).
+ErosMax fast one pass 8 forwards, tree c43101b15110, voice B, 10 s 1344x768, first + last, seeds 42 / 43 / 44.
+Similarity to voice B, in brackets to wrong voice A. Rows: /home/smarton/fasth3/data/t1947/out/y/measures-e1947-y.jsonl, extra-e1947-y.jsonl.
+- `xl-af` woman pictures, woman prompt with the streamer's spoken line: 0.249 / 0.428 / 0.413 (0.054 / 0.116 / 0.046). Follows on 2 of 3 seeds.
+- `xd-af` woman pictures, streamer prompt with "She says clearly, in a calm voice:" in place of its acting sentences (its person and room kept): 0.051 / 0.165 / 0.143 (0.067 / 0.138 / 0.150). Lost.
+- `xc-af` woman pictures, the streamer's acting and voice words and line + the woman scene's person and room: 0.117 / 0.041 / 0.035 (0.100 / 0.065 / 0.036). Lost.
+- `xw` the woman's first picture as first and last, woman prompt: 0.457 / 0.462 / 0.463 (0.033 / 0.052 / 0.090), line word for word. Follows.
+- Sound, all 12 clips: speech present (10-14 words), peak 0.75-0.995, clipping 0.0, rms -22.3 to -18.0 dBFS, 10.12 s.
+
+## Verdict (final)
+
+- Spec premise fails: the split follows the voice as one pass does (job 977). No pipeline file changed, nothing to land. Outcome rejected, no_push.
+- Cause of task 1942's lost voice: the reference voice loses to what the prompt says about the speaker (acting and voice words: xc-af; a described person and room that are not the pictures': xd-af), and the streamer picture alone about halves it (xi 0.16-0.18). The excited line alone costs little (xl-af). Not the split, the sampler, the warm-up key, the tree or one picture as first and last (xw).
+- references.py has no strength setting for the reference voice. A tree change is a proposal in the hand-off (01:16 PST update: do not start it).
+
+## Done at the end (run 7822)
+
+- `ttp note "ROWS voice-parts 01:28 PST ..."`; third note to sulphur d36259b32a08fd32 (tt-project/t1947/note-sulphur-3.txt).
+- box-hours holds jobs 977, 987, 998 (blx04, task 1947).
+- yyz2-c31u02: removed /mnt/raid/smarton/fasth3-t1735/clips/e1947-{loc,x,y} and work/*e1947* (own files only, no links, no mount, no process; 167 G free after). Nothing of mine on yyz2-c21u08 (rm-c21u08.sh unused).
+- Milestone receipt served-tree-rows on o954 recorded; result.json in run 7822.
