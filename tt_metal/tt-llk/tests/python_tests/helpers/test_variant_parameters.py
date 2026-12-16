@@ -1687,6 +1687,47 @@ class TOPK_XL(TemplateParameter):
         return "\n".join(lines)
 
 
+# TOPK_XL_HALVES_MODE values of topk_xl_halves_test.cpp.
+TOPK_XL_HALVES_MODES = {"local_sort": 0, "halves": 1, "quarters": 2}
+
+
+@dataclass
+class TOPK_XL_HALVES(TemplateParameter):
+    """Compile-time knobs for ``topk_xl_halves_test.cpp`` (topk_xl halves / quarters).
+
+    ``halves_mode``           ``local_sort``: each chunk sorted alone in its own Dest tile;
+                              ``halves``: two 1024 chunks -> one 2048 list;
+                              ``quarters``: four 512 chunks -> two prepared halves -> one 2048 list.
+    ``halves_k``              chunk length in ``local_sort`` mode (512 or 1024).
+    ``halves_num_chunks``     chunk count in ``local_sort`` mode.
+    ``halves_first_ascending`` sort direction of chunk 0; chunk c sorts in the opposite one when c is odd.
+    ``halves_half_first_ascending`` ``quarters`` only: direction combine_quarters gives half 0 (half 1 the
+                              other).
+    ``halves_ascending``      direction of the combined 2048 list.
+    ``halves_core_id``        index bits [15:11] of the stamp.
+    """
+
+    halves_mode: str = "halves"
+    halves_k: int = 1024
+    halves_num_chunks: int = 1
+    halves_first_ascending: bool = True
+    halves_half_first_ascending: bool = True
+    halves_ascending: bool = True
+    halves_core_id: int = 0
+
+    def convert_to_cpp(self) -> str:
+        lines = [
+            f"constexpr std::uint32_t TOPK_XL_HALVES_MODE = {TOPK_XL_HALVES_MODES[self.halves_mode]};",
+            f"constexpr std::uint32_t TOPK_XL_HALVES_K = {self.halves_k};",
+            f"constexpr std::uint32_t TOPK_XL_HALVES_NUM_CHUNKS = {self.halves_num_chunks};",
+            f"constexpr bool TOPK_XL_HALVES_FIRST_ASCENDING = {str(self.halves_first_ascending).lower()};",
+            f"constexpr bool TOPK_XL_HALVES_HALF_FIRST_ASCENDING = {str(self.halves_half_first_ascending).lower()};",
+            f"constexpr bool TOPK_XL_HALVES_ASCENDING = {str(self.halves_ascending).lower()};",
+            f"constexpr std::uint32_t TOPK_XL_HALVES_CORE_ID = {self.halves_core_id};",
+        ]
+        return "\n".join(lines)
+
+
 @dataclass
 class TOPK_XL_QUASAR(TemplateParameter):
     """Quasar-only knobs for ``quasar/topk_xl_quasar_test.cpp``.
