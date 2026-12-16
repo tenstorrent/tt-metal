@@ -1,20 +1,32 @@
 # Task 1949: voice encoder's time split on the served one-pass voice form
 
-State at 01:27 PST 2026-12-16 (run 7808, 6 compactions). The 01:07 chain was stopped at 01:16 PST (no job sent).
-Kit changed for the coordinator's 01:11 PST update and committed (a9998e800401): no gate behind tasks 1946/1947;
-every arm runs `prompt-long.txt` (500 words, served length) so plain and voice both pad to the 79872 rung
-(`T1949_PROMPT`, `T1949_RUNG=79872`, the driver stops an arm on another rung); arm `p1s` = plain with the scene's
-short prompt (rung 77824); time1949.py is the one-pass table; rowsnote1949.sh posts a ROWS note per job.
-Running now (started 01:26 PST), both detached from run 7808:
-- `t1949-chain2` (rc `state/runs/7808/t1949-chain2.rc`): `chain1949.sh tm1 time1:p1:v18,v1:2:<voiceB>:plan=w,w,a,a,a,b
-  short1:p1,p1s:-:1:<voiceB>:plan=w,w,a,a,a`: job time1 (plain, voice split on, voice split off), then job short1
-  (plain only: served-length prompt against short prompt). It posts the FIRST note and the o966 progress itself, and a
-  late note at 02:30 PST if no job id. State `/home/smarton/fasth3/data/t1949/tm1.state`, steps `chain-steps.log`,
-  rows `/home/smarton/fasth3/data/t1949/out/{time1,short1}-j<job>/{plain,voice8,voice}/rows.jsonl`.
+State at 01:30 PST 2026-12-16 (run 7808 handed off `waiting` at its 8th compaction; no code change, no landing).
+**blx04 broker job 000 (job time1) was sent at 01:25 PST and is queued** (log
+`/var/log/tt-device-broker/2026-12-16_092538_000.log`); the chain posted the FIRST note and the o966 progress itself.
+Both detached jobs of run 7808 keep running:
+- `t1949-chain2` (rc `state/runs/7808/t1949-chain2.rc`): job time1 (arms p1, v18, v1; plan w,w,a,a,a,b), then job
+  short1 (plain only: served-length prompt p1 against short prompt p1s). State
+  `/home/smarton/fasth3/data/t1949/tm1.state`, steps `chain-steps.log`, rows
+  `/home/smarton/fasth3/data/t1949/out/{time1,short1}-j<job>/{plain,voice8,voice}/rows.jsonl`.
 - `t1949-rows2` (rc `state/runs/7808/t1949-rows2.rc`): tables in `/home/smarton/fasth3/data/t1949/rows-{time1,short1}/`
-  (`time.md`, `note.txt`), ROWS notes posted.
-NOT done: step 3 code read, step 2 test ids, speaker measure on yyz2-c31u02 (label e1949a), note to sulphur,
-`ttp obligation receipt o966`, hand-off. No code change, no landing so far.
+  (`time.md`, `note.txt`), a ROWS note per job, model-free.
+Wait probe: `bash /home/smarton/fasth3/data/t1949/job/wait1949.sh` (copy in `tt-project/t1949/`): passes when job
+time1 ended, the chain ended, or task 1946's yyz2-c21u08 staging file exists while the chain has no job id.
+Kit (commit a9998e800401): every arm runs `prompt-long.txt` (500 words) on the 79872 rung (`T1949_RUNG`, the driver
+stops an arm on another rung); `p1s` = plain with the short prompt (77824); sound trace on in every arm, as served.
+NOT done: speaker measure on yyz2-c31u02 (label e1949a), reading the tables, note to sulphur, step 3 cuts,
+`ttp obligation receipt o966`, final hand-off.
+
+## Order 6511 (01:22 PST): do not serialize on blx04
+Send a job to whichever of blx04 and yyz2-c21u08 starts it sooner. Task 1946 stages ErosMax weights and tree
+c43101b15110 on yyz2-c21u08 (paths in `/home/smarton/fasth3/data/t1946/job/c21u08-staging.txt` once it exists). On
+yyz2-c21u08: only `templates/broker-box/send.sh` (tt-buddy's broker), `BROKER_BOX_QUIET=1` for a timing job, seconds
+rows only with the QUIET row, AICLK read inside the job at its start, staging read only, my kit copy under
+`/mnt/raid/smarton` (df of /mnt/raid at 150 G free or more before each step), all arms of an A/B in one job on one
+box, the ROWS line names the box, load and chip clock. The hand-off names the paths written there.
+Done for it so far: nothing written on yyz2-c21u08 (job time1 got its blx04 id at 01:25 PST, before the staging
+was up). If a later job (short1, a step 3 both-arms job) would wait at blx04 while the staging is up, send it there:
+the kit needs its paths (tree, build, DiT cache, weights, voice file, scene pictures and prompts) as variables first.
 
 ## Orders in force
 - Spec: one blx04 broker job, arms plain (t2va, first + last), voice split off, voice split on; one pass 8 forwards
@@ -57,12 +69,38 @@ Speaker measure: yyz2-c31u02 `/mnt/raid/smarton/fasth3-t1735`, label `clips/e194
 confirms. With served prompts both forms pad to 79872 (coordinator 01:11 PST); a short prompt puts plain on 77824.
 Coordinator 01:04 PST: each arm's sound-trace state as serving runs it, said per arm in the rows.
 
+## Step 3 read from code (Explore subagent, 01:24 PST; not checked line by line by me, not measured)
+P = `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`.
+- Sound decode: ref2va decodes the same latent length as t2va (reference rows dropped, P:5686-5709). Kept audio
+  decode traces (`models/tt_dit/models/audio_vae/vocoder_ltx.py:464-540`, keyed by latent shape, up to 12, on by
+  `hold_capture_frees = True` in `decoder_minimax_h3_audio.py:147-149`) have no ref2va exclusion: they apply to this
+  form. With `trace_audio` on in both arms no voice-only decode cost is expected; job time1 says.
+- Denoise set-up, every clip, ref2va only or larger: condition video padded and uploaded to 149,632 rows against
+  2,112 for t2va (P:525, 5263-5268); condition audio 2,432 rows (P:5273-5281); `prepare_static_sources` over the
+  61,440-row prompt plus both, then a device sync (P:5286-5306); per-step selector 12x128 against 9x128
+  (P:5401-5412). AdaLN tables (12 rows a step against 9) are written once per schedule, not per voice
+  (P:4403-4430). RoPE and index tensors are rebuilt only when the shape key changes (P:5235-5259, 5316-5363).
+- Candidate cut for set-up: a short condition buffer for a voice plus two pictures, as Flash has
+  (`pipeline_minimax_h3_flash.py:283`, 8,192 rows), and reuse of the condition-audio upload when the voice is the
+  same. Size unknown until the job's set-up row is read.
+- Reference encode: cache `_reference_rows` keyed by (shape, dtype, sha256), 32 entries (`references.py:235-347`);
+  a new voice with the same pictures re-does only the voice encode (padded to 604 hops).
+- Step 2 test ids that pin the split's resolve: `models/tt_dit/tests/models/minimax_h3/test_pipeline_minimax_h3.py::
+  test_resolve_audio_t_shard` and `::test_requested_audio_t_factor_precedence` (lines 122, 126); the Flash-off and
+  switch tests named in the summary (test_flash_minimax_h3.py ~312-349, test_transformer_switch_minimax_h3.py
+  211-288, test_audio_minimax_h3.py:905) still need their exact ids.
+
 ## Next step
-1. While the jobs wait: step 3 code read (ref2va denoise set-up, kept audio decode traces for this form), step 2
-   test ids.
-2. Job time1 done (`chain-steps.log` has `time1 try N: job J exit 0`): read `rows-time1/time.md`; copy
-   `out/time1-j*/{voice,voice8}/audio-*.npy` to yyz2-c31u02 `/mnt/raid/smarton/fasth3-t1735/clips/e1949a/wav/`,
-   run measure1735.py + extra1946.py there (as `work/run1946m.sh`), read sB (sent voice, pass 0.30) and sA.
-3. Note to sulphur (default already on since 6e3ab229be9b; pin can go for one-pass voice loads; rows), ROWS with
-   speaker rows, `ttp obligation receipt o966`, hand-off. If the session ends first: hand off `waiting`, retry_when
-   `ttp detach --check .../state/runs/7808/t1949-chain2.rc`, wake_tier standard (the wake reads rows).
+1. Probe passes with `job time1 ended`: read `/home/smarton/fasth3/data/t1949/rows-time1/time.md` (rows packed and
+   padded per arm must read 79872, sound-trace state per arm, load1, AICLK, clip hashes split on against off). If the
+   job ended 6, read the `failed` row of the arm's rows.jsonl and the last 20 lines of its `run-*.log` first.
+2. Speaker measure on yyz2-c31u02: copy `out/time1-j000/{voice,voice8}/audio-*.npy` to
+   `/mnt/raid/smarton/fasth3-t1735/clips/e1949a/wav/`, run there as `work/run1946m.sh` does (extra1946.py and
+   measure1735.py with label e1949a, detached, `.done` marker); pass line sB >= 0.30 with sA near 0. Post a ROWS
+   note with the speaker rows and the sound's own rows.
+3. `rows-short1/time.md` when job short1 ended (the labelled short-prompt row).
+4. Note to sulphur (the split is on by default in the tree since 6e3ab229be9b, load-time key, its pin to 0 can go
+   for one-pass voice loads on a tree at or past it, split cells stay off only by its pin, warm cost at load, the
+   rows); `ttp obligation receipt o966`.
+5. Step 3: size the set-up cut from the set-up row; a fix is its own commit with a both-arms job, or a
+   `continue:` follow-up. Then the hand-off (`no_push`: the branch holds notes and drivers only).
