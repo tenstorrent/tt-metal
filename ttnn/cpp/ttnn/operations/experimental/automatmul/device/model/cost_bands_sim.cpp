@@ -1085,7 +1085,9 @@ void Sim::closed() {
             }
             // cycles per K block: kb x m_r x width tile pairs x mm_pair_cycles (hw: MVMUL phases by fidelity, unpack) +
             // C_BLK_NOC (landing NoC writes); pack_c: the spill window's accumulating pack
-            blk_c[wd] = double(int64_t(kb) * m_r * wd) * hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb) + C::C_BLK_NOC;
+            blk_c[wd] =
+                double(int64_t(kb) * m_r * wd) * hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)) +
+                C::C_BLK_NOC;
             pack_c[wd] = spill ? double(int64_t(m_r) * wd) * C::C_PACK_ACC : 0.0;
         }
     }
@@ -1714,7 +1716,7 @@ std::tuple<double, double, Detail> Sim::run() {
             sbh = m_r;
             sbw = wd;
         }
-        return cyc_pair[wd] = hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb);
+        return cyc_pair[wd] = hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w));
     };
     all_members = pl.member_order;
     for (const auto& ag : pl.agroups) {
@@ -2215,7 +2217,8 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
             sbh = m_r;
             sbw = wd;
         }
-        double cyc = double(int64_t(NB) * kb * m_r * wd) * hw::mm_pair_cycles(pl.th, sbh, sbw, w.fidelity, w.tb, kb) +
+        double cyc = double(int64_t(NB) * kb * m_r * wd) *
+                         hw::mm_pair_cycles(pl.th, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w)) +
                      NB * C::C_BLK_NOC;
         cyc += double(nwin * m_r * wd) * C::C_PACK_ACC;
         comp_max = std::max(comp_max, cyc);

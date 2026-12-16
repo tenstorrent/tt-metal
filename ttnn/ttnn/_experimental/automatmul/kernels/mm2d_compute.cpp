@@ -159,7 +159,17 @@ void kernel_main() {
 #ifndef XRS_PH0
 #define XRS_PH0 0  // first phase that adds a received partial (AMM_RESID)
 #endif
-    for (uint32_t ph = 0; ph < XRS_NPH; ++ph) {
+#ifdef AMM_SPARSE
+    // NWT R1 (sparse_matmul): one phase per item of this core's group; the count comes from the in1 reader-writer on
+    // RISCV_0 through the TRISC mailboxes (tt-metal's batch-valid pattern, bmm_large_block_zm_fused_bias_activation.cpp)
+    uint32_t nph = 0;
+    UNPACK(nph = mailbox_read(ckernel::ThreadId::BriscThreadId);)
+    MATH(nph = mailbox_read(ckernel::ThreadId::BriscThreadId);)
+    PACK(nph = mailbox_read(ckernel::ThreadId::BriscThreadId);)
+#else
+    constexpr uint32_t nph = XRS_NPH;
+#endif
+    for (uint32_t ph = 0; ph < nph; ++ph) {
     if (ph > 0) {
         pack_reconfig_data_format(part_cb);  // the previous phase's last block packed the output format
 #ifdef AMM_PACK_RELU

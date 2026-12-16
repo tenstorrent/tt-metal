@@ -64,6 +64,7 @@ struct Cfg {
     uint32_t l1b = 0;   // NAT-4: the weight in L1: the L1 banks its pages rotate over (0: DRAM; WeightLayout::l1_banks)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
     bool tra = false;   // NAT-4: transpose_a: the in0 tiles transposed in compute before the matmul (tt sender only)
+    bool mmb = false;   // NWT R2: transposed-tile storage: matmul_block priced (no row loop)
     uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
 };
 
@@ -101,6 +102,7 @@ struct CandKw {
     bool bias = false;      // NAT: a fused bias (C++ only)
     bool il = false;        // NAT: WeightLayout::il (C++ only): one-tile requests over the 8 banks, no read-ahead
     bool trb = false;       // NAT: WeightLayout::trb: matmul_block (no row loop): whole subblocks only
+    bool mmb = false;       // NWT R2: WeightLayout::ttr: whole subblocks, matmul_block priced
     uint32_t bias_tb = 2048;  // NAT: the fused bias's tile bytes (its dtype)
     uint32_t bpb = 0;         // NAT-14: WeightLayout::bpb (a batched weight height-sharded by batch over the banks)
     uint32_t l1b = 0;         // NAT-4: WeightLayout::l1_banks (an L1 weight)
@@ -170,6 +172,17 @@ struct Chunk {
 std::optional<std::pair<double, Chunk>> plan_batched(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
     std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw);
+// NWT R1: sparse_matmul's item space (DESIGN §2.43 R1). items: T (b-sparse: in0 batches x E; a-sparse / both: the
+// mask's entries; indexed: k); nnz: the active items when the caller gives ttnn's nnz (0: unknown, priced at T, an upper
+// bound); zero_fill: an expanded output (inactive slots written as zeros); mask_pages / page_bytes: the mask's (or the
+// index row's) ROW_MAJOR pages.
+struct SparseShape {
+    uint32_t items = 0, nnz = 0, mask_pages = 1, page_bytes = 0;
+    bool zero_fill = false;
+};
+std::optional<std::pair<double, Chunk>> plan_sparse(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, const SparseShape& sp, const std::string& dtype, const std::string& fid,
+    Io io, std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw);
 // _cost2d.plan (and _mm2d.plan_2d's call): -> (t_us, chunks) or nullopt
 std::optional<std::pair<double, std::vector<Chunk>>> plan(
     uint32_t K, uint32_t N, uint32_t M, const std::string& dtype, const std::string& fid, Io io,

@@ -295,6 +295,22 @@ def test_io_k_not_multiple_of_32(device):
         amm.prepare_weight(device, torch.randn(1000, 256))
 
 
+@pytest.mark.parametrize("K, N, wmc", [(8, 2816, "l1"), (32, 2816, "l1"), (8, 2816, "dram"), (40, 1024, "dram"),
+                                       (1000, 512, "dram")])
+def test_io_k_padded(device, K, N, wmc):
+    """NWT: a plain ttnn weight whose K is not a multiple of 32 runs on its padded tiles, as tt-metal (Kt of the padded
+    shapes; the padding is zero in both operands). gemma4-26B's MoE combine: [1, 1, 32, 8] @ [8, 2816] from L1."""
+    torch.manual_seed(0)
+    memc = ttnn.L1_MEMORY_CONFIG if wmc == "l1" else ttnn.DRAM_MEMORY_CONFIG
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    t = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memc)
+    a, a_q = act(device, (1, 1, 32, K), mc=memc)
+    y = amm.matmul(a, t)
+    w = amm._raw_weight(t, None)
+    assert w.last_info["io"] == [], w.last_info
+    check(f"k_padded:K{K}:N{N}:{wmc}", w, y, a_q @ ttnn.to_torch(t).float(), shape=[1, 1, 32, N])
+
+
 # ---------------------------------------------------------------------------------------------- bias
 @pytest.mark.parametrize("bshape", ["1x1x1xN", "1xN", "N", "1x1xMxN"])
 @pytest.mark.parametrize("activation", [None, "silu", "gelu"])
@@ -447,6 +463,72 @@ def test_io_transpose_b(device, src):
     with pytest.raises(ValueError, match="transpose_b"):
         amm.linear(a, w)
     check(f"transpose_b:{src}", w, y, a_q @ w_nk.T, shape=[1, 1, 32, N])
+
+
+TTR_CASES = {  # runs: (M, plan) pairs; plan None = the planner's pick (forced plans checked offline to exist)
+    # gpt-oss-20b packed experts (experts/weights.py: bf4 GPTQ, DRAM WIDTH_SHARDED over 8 banks, transpose_tile)
+    "gptoss_dram_ws_bf4": dict(K=2880, N=2944, wdt=ttnn.bfloat4_b, w="dram_ws",
+                               runs=((32, None), (32, "BANDS"), (32, "2D"))),
+    # DRAM interleaved with ceil(N / 32) % 8 == 0: strips (BANDS / 1D / 2D)
+    "dram_i_strips_bf8": dict(K=1024, N=1024, wdt=ttnn.bfloat8_b, w="dram_i",
+                              runs=((32, None), (32, "BANDS"), (32, "2D"), (512, None), (512, "BANDS"), (512, "1D"),
+                                    (512, "2D"))),
+    # ROWS (large M, narrow N)
+    "dram_i_rows_bf8": dict(K=512, N=256, wdt=ttnn.bfloat8_b, w="dram_i", runs=((4096, "ROWS"),)),
+    # DRAM interleaved, 35 tile columns: tile by tile (1D / 2D)
+    "dram_i_tiles_bf16": dict(K=1024, N=1100, wdt=ttnn.bfloat16, w="dram_i",
+                              runs=((32, None), (32, "1D"), (32, "2D"), (1024, None), (1024, "2D"))),
+    # L1 interleaved: tile by tile
+    "l1_i_bf8": dict(K=1024, N=1024, wdt=ttnn.bfloat8_b, w="l1_i", runs=((32, None), (32, "1D"), (32, "2D"))),
+    # [N, K] with transpose_b and transposed tiles: the two transposes cancel (tt-metal's get_matmul_tile)
+    "nk_trb_bf8": dict(K=1024, N=768, wdt=ttnn.bfloat8_b, w="nk",
+                       runs=((32, None), (32, "1D"), (32, "2D"), (512, "1D"), (512, "2D"))),
+    # batched [1, B, K, N] (the batched mode)
+    "batched_bf8": dict(K=256, N=384, B=8, wdt=ttnn.bfloat8_b, w="batched", runs=((32, None),)),
+}
+
+
+@pytest.mark.parametrize("case", list(TTR_CASES))
+def test_io_transpose_tile(device, case):
+    """NWT R2: a weight in 32x32 tiles stored transposed (ttnn.Tile((32, 32), transpose_tile=True), as gpt-oss's packed
+    experts) is read as stored and each tile transposed in the unpacker (matmul_block's transpose, tt-metal's
+    IN1_TRANSPOSE_TILE), in every program family; nothing is converted."""
+    c = TTR_CASES[case]
+    K, N, B = c["K"], c["N"], c.get("B", 1)
+    torch.manual_seed(0)
+    w_t = torch.randn(B, K, N) / math.sqrt(K) if B > 1 else torch.randn(K, N) / math.sqrt(K)
+    tile = ttnn.Tile((32, 32), transpose_tile=True)
+    mc, src, trb = ttnn.DRAM_MEMORY_CONFIG, w_t, False
+    if c["w"] == "dram_ws":
+        Np = -(-N // 256) * 256
+        src = torch.zeros(K, Np)
+        src[:, :N] = w_t
+        mc = smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (K, Np // 8))
+    elif c["w"] == "l1_i":
+        mc = ttnn.L1_MEMORY_CONFIG
+    elif c["w"] == "nk":
+        src, trb = w_t.T.contiguous(), True
+    elif c["w"] == "batched":
+        src = w_t.reshape(1, B, K, N)
+    t = ttnn.from_torch(src, dtype=c["wdt"], layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc, tile=tile)
+    assert t.tile.transpose_within_face and t.tile.transpose_of_faces
+    w_dev = ttnn.to_torch(t).float()  # the weight as the device holds it (quantized), logical orientation
+    w_ref = w_dev.T if trb else w_dev
+    if c["w"] == "dram_ws":
+        w_ref = w_ref[..., :N]
+    for M, plan in c["runs"]:
+        a, a_q = act(device, (1, B, M, K) if B > 1 else (1, 1, M, K))
+        y = amm.matmul(a, t, transpose_b=trb, plan=plan)
+        w = amm._raw_weight(t, None, trb)
+        assert w.layout.ttr, "transposed tiles not recognised"
+        assert w.last_info["io"] == [], w.last_info  # read in place, nothing converted
+        if plan is not None:
+            assert w.last_info["mode"] == plan, w.last_info
+        ref = (a_q @ w_ref)[..., :N] if c["w"] != "dram_ws" else a_q @ w_ref
+        got = ttnn.to_torch(y).float()[..., :N]
+        p = pcc(got.reshape(ref.shape), ref)
+        assert p >= (0.97 if c["wdt"] == ttnn.bfloat4_b else 0.998), f"{case} M{M} {plan}: PCC {p:.5f} ({w.last_info})"
+        log_cell(f"transpose_tile:{case}:M{M}:{plan}", w, p)
 
 
 # ---------------------------------------------------------------------------------------------- ttnn.linear arguments
@@ -786,6 +868,53 @@ def test_io_batched_weight(device, B, M, K, N, trb):
     assert w.layout.batch == B and w.last_info["io"] == [], w.last_info
     check(f"batched:B{B}:M{M}:K{K}:N{N}:trb{int(trb)}", w, y, a_q @ ttnn.to_torch(t).float().transpose(-1, -2)
           if trb else a_q @ ttnn.to_torch(t).float(), shape=[1, B, M, N])
+
+
+BATCHED_L1 = {
+    # qwen36 GDN decode recurrence (gated_deltanet ttnn_delta_rule_ops.py:459 / 474): k_row / q_row [B, H, 1, 128] @
+    # the fp32 state h [B, H, 128, 128] in L1 interleaved
+    "gdn_fp32_state": dict(lead=(4, 8), M=1, K=128, N=128, wdt=ttnn.float32, idt=ttnn.float32, w="l1_i", trb=False),
+    "gdn_bf16_in": dict(lead=(4, 8), M=1, K=128, N=128, wdt=ttnn.float32, idt=ttnn.bfloat16, w="l1_i", trb=False),
+    # attention scores Q K^T: [1, H, 32, 128] @ K [1, H, 256, 128]^T (transpose_b), K in L1 interleaved
+    "attn_qkt": dict(lead=(1, 8), M=32, K=128, N=256, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_i", trb=True),
+    # P V: [1, H, 32, 256] @ V [1, H, 256, 128], V L1 HEIGHT_SHARDED one head per core (tt-metal's reuse config)
+    "attn_pv_hs": dict(lead=(1, 8), M=32, K=256, N=128, wdt=ttnn.bfloat16, idt=ttnn.bfloat16, w="l1_hs", trb=False),
+}
+
+
+@pytest.mark.parametrize("case", list(BATCHED_L1))
+def test_io_batched_weight_l1(device, case):
+    """NWT R3: batched second operands in L1 (runtime operands: a GDN recurrence's fp32 state, attention's K / V),
+    interleaved or sharded by batch, any float dtype. Refused for now (NWT-3, DESIGN 2.43: the batched mode measured
+    1.0-2.2x slower than tt-metal's reuse program on these shapes, exabox 285977); the read-in-place check below runs
+    again once NWT-3 lands (AMM_NWT3=1)."""
+    c = BATCHED_L1[case]
+    lead, M, K, N = c["lead"], c["M"], c["K"], c["N"]
+    B = lead[0] * lead[1]
+    torch.manual_seed(0)
+    w_t = torch.randn(*lead, K, N) / math.sqrt(K)
+    src = w_t.transpose(-1, -2).contiguous() if c["trb"] else w_t
+    if c["w"] == "l1_hs":
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(B - 1, 0))})
+        mc = smc(TM.HEIGHT_SHARDED, BT.L1, grid, (K, N))
+    else:
+        mc = ttnn.L1_MEMORY_CONFIG
+    t = ttnn.from_torch(src, dtype=c["wdt"], layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
+    a, a_q = act(device, (*lead, M, K), dtype=c["idt"], mc=ttnn.L1_MEMORY_CONFIG)
+    if os.environ.get("AMM_NWT3", "0") != "1":
+        with pytest.raises(ValueError, match="NWT-3"):
+            amm.matmul(a, t, transpose_b=c["trb"], compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi2),
+                       memory_config=ttnn.L1_MEMORY_CONFIG)
+        return
+    y = amm.matmul(a, t, transpose_b=c["trb"], compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi2),
+                   memory_config=ttnn.L1_MEMORY_CONFIG)
+    w = amm._raw_weight(t, "HiFi2", c["trb"])
+    assert w.layout.batch == B and w.layout.l1_banks > 0, (w.layout.batch, w.layout.l1_banks)
+    assert w.last_info["io"] == [], w.last_info
+    w_dev = ttnn.to_torch(t).float()
+    ref = a_q @ (w_dev.transpose(-1, -2) if c["trb"] else w_dev)
+    check(f"batched_l1:{case}", w, y, ref, out_dt="fp32" if c["idt"] == ttnn.float32 else "bf16",
+          shape=[*lead, M, N])
 
 
 @pytest.mark.parametrize("B, M, K, N", [(16, 32, 128, 512), (16, 32, 512, 128)])

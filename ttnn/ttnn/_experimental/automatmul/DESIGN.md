@@ -7713,6 +7713,230 @@ Branch tcheda/automatmul-use, from the drop-in audit (release_2026-11-27/docs/DR
     reserve) and use at most 7.4 KB (ccl matmul_reduce_scatter_multichunk); 0 growth chunks, 0 N13 refusals, 0 full.
     With the earlier multi-shape measurements (§2.16 store sizing: 6-10 KB for a process with several large shapes),
     16 KB holds a model's tables without growth.
+### 2.43 Every second operand tt-metal's matmul accepts, served natively (NWT, 2026-12-16)
+
+Goal (user, standing): every operand configuration tt-metal's ttnn.matmul / ttnn.linear accepts runs natively, with no
+prepare step and no conversion, never slower than tt-metal. This entry covers the second operand (in1) and the calls
+automatmul refused (DROPIN_AUDIT item 5). Sources: tt-metal origin/main 2e81da46e58 (2026-12-16) and 21a3626, read
+statically. MDO = `ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation.cpp`, MM = `matmul.cpp`, UTIL =
+`device/utilities/matmul_utilities.cpp`, SP = `device/sparse/sparse_matmul_device_operation.cpp` (main's lines; 21a3626's
+MDO lines are 4 lower up to about :2300).
+
+**What tt-metal accepts for in1, and the decision for each:**
+
+| in1 | tt-metal | decision |
+|---|---|---|
+| ROW_MAJOR | refused in every config (MDO:57-59); MM / linear never tilize; sparse_matmul refuses it too (SP:254) | none: `prepare_weight` stays an extra |
+| 32x32 tiles stored transposed (`Tile((32, 32), transpose_tile=True)`) | 2D / 1D / reuse / DRAM-sharded: `IN1_TRANSPOSE_TILE` -> matmul_block's transpose (F2D:674, F1D:566, FRU:443, DS:462). MultiCore and batched-DRAM-sharded ignore the flag (tt-metal's bug, wrong results, not guarded; noted only) | **native** (R2, below) |
+| 32x16 tiles | reuse / 2D / 1D / DS; block-float on the mcast configs needs in0 tile height >= 16 (MDO:207), DS any dtype (MDO:1688); output tile {in0_h, 16} (UTIL:376); a fused bias refused with a 32-row in0 (MDO:516); MultiCore refuses | native, last (R7: 16-column pages end to end touch every writer; after the response-VC fix) |
+| 32x16 transposed | refused everywhere (MDO:192, #42927) | refused, as tt |
+| DRAM HEIGHT_SHARDED single [K, N], shard height a multiple of K (whole matrix on one bank) | 2D only (MDO:1945-1990: shard width N, height >= K and % K, bank b / bpb); 1D in1 / DS / MultiCore refuse; reuse and 1D-in0 pass validation but break | native (R5: the batched mode with B = 1, NAT-14's bank pricing) |
+| DRAM HEIGHT_SHARDED [K / 8, N] over 8 banks | refused by 2D (MDO:1968), broken elsewhere | refused, as tt (prepare_weight converts) |
+| ND-sharded DRAM (no 2D spec) | 2D only, tile by tile through the TensorAccessor (MDO:1935, F2D:389); MM moves an ND B to DRAM interleaved unless the auto config is 2D (MM:388-446). A 2D-flattenable ND spec reports as HEIGHT / WIDTH / BLOCK (tensor_spec.cpp:369-452) | native (R6: the tile-by-tile path, exact per-bank page counts from the page map) |
+| ND-sharded L1 | refused (MDO:1937; reuse throws) | refused, as tt |
+| batched in1 in L1 | interleaved: MultiCore / reuse / 2D (fuse_batch false) / 1D; L1 HEIGHT / BLOCK-sharded batched: reuse only (shard width N, height % K; MDO:2205-2236); size-1 broadcast only unsharded (UTIL:310) | native (R3) |
+
+**Model usage (origin/main models/, Blackhole first).** sparse_matmul: 17 production files; default decode on QB2 in
+qwen36-35B-A3B (2 per layer x 40; gate_up b-sparse [1, 64, 2048, 1024] bf4, down a-sparse [1, 64, 512, 2048] bf8),
+gemma4-26B-A4B (indexed mode, 2 x 30), Kolibri (indexed, 2 x 50), gpt-oss-120b (QB2, BH Galaxy) and gpt-oss-20b (p150,
+LoudBox; 3 per layer); always 1D mcast_in0, per_core_N 1-4, M = 1-32 tokens per expert at decode. in0_column_offset:
+2 sites (the KDA decay projection of glm53_flash and deepseek_v3_d_p; K = 128 window, BH Galaxy prefill). Runtime in1:
+qwen36's GDN decode recurrence [B, H, 1, 128] @ [B, H, 128, 128] with the fp32 state in L1 (every GDN layer, every
+step), gemma4-26B's MoE combine [1, 1, 32, 8] @ [8, 2816] from L1 (also K = 8: automatmul's K % 32 refusal). Transposed
+tiles: gpt-oss-20b's packed experts (bf4, DRAM WIDTH_SHARDED, default on BH). No 32x16 in1, no DRAM HEIGHT_SHARDED
+single weight and no ND weight in any BH matmul (ND weights feed custom ops only).
+
+**Order (coordinator, 2026-12-16):** R2 transposed tiles; R1 sparse_matmul; R3 batched / runtime in1 in L1 and fp32
+with the raw-weight cache keyed on the spec (a runtime operand at a new address otherwise re-plans every call, ms, which
+is slower than tt-metal); K % 32 != 0 padded inside the op; R4 in0_column_offset; R5 / R6 / R7 last (no BH user, still
+required since tt accepts them; R7 after the hang fix).
+
+**Hang rules for every new mode (static shape).** No new DRAM writer: new modes write through the scheme the response-VC
+fix lands (KRN: posted DRAM writes with a per-bank 64 B read of the last written address as the completion fence; no
+acked DRAM write remains). New DRAM reads are bank-id addressed for the issuing RISC's `noc_index` (doors D1-D4 as
+every kernel today, no explicit coordinates, static VCs). AGENT_RULES (2026-12-16) also keeps every DRAM read over
+1 KiB on NoC0 and every NoC1 DRAM read <= 1024 B per command, because tt-metal's fabric router writes DRAM acked on
+NoC1 and we do not control it: the new readers split NoC1 reads to 1 KiB (`amm_sparse.h` RD_MAX), and the sparse in0
+sender reuses the batched in0 sender's page reads, which KRN's scheme constant splits on NoC1. Per mode: sparse_matmul and the
+batched modes read the weight tiles on the in1 reader's NoC0 (any size) and the activation on the in0 sender's NoC1
+(split to 1 KiB under KRN's scheme constant, which moves from "no split" to "NoC1 <= 1 KiB" when it lands); batched
+weights in L1 are no DRAM reads; an ND weight (R6) is read by the same NoC0 in1 readers or, on a NoC1 reader (the 1D il
+path's ILNOC1), under the same constant. Small control reads (a sparse mask, indices) are <= 1024 B per command anyway. L1 reads (R3) touch no DRAM door. Each new kernel gets an entry
+in KRN's `amm_dram_audit.hpp` table and must audit clean. The batched 2D builder (`build_batched_program`) writes its
+DRAM output acked today; KRN is moving it to posted writes with the fence (KRN job A refused it on device), and R1 /
+R3 take KRN's version when it merges. For KRN's audit: R3's batched weights in L1 make the in1 reader's accessor an L1
+one (no DRAM read from it); R1's sparse program adds the mask / index reads (<= 1024 B on NoC1) and the new in1
+reader-writer, to be listed when it is written.
+
+#### R2: transposed-tile weights (done offline)
+
+- `WeightLayout::ttr`: the tiles are stored transposed (both tile flags; one without the other is refused). Tile indices
+  stay natural, so every reader (strips, tile by tile, L1, batched) is unchanged: the bytes are the same. The compute
+  transposes each in1 tile in the unpacker (matmul_block's transpose argument, `AMM_IN1_TR`), now also in `compute.cpp`
+  (BANDS, GATHER, ROWS); the row loop (`AMM_FAST_MM`) does not transpose, so it is off for these weights.
+- `tr_tiles() = trb != ttr`: an [N, K] weight (trb, swapped indices) whose tiles are also stored transposed needs no
+  tile transpose, as tt-metal's `get_matmul_tile` flips the flag under transpose_b (UTIL:379-395).
+- Pricing: matmul_block's own per-call term and unpack rule (hw::mm_pair_cycles' fast = false branch; cost2d's
+  `mm_pair_cycles(..., mmb)`), threaded as `Cfg::mmb` / `CandKw::mmb` (1D, 2D, batched) and `mm_fast_of(w)` (BANDS,
+  ROWS); whole subblocks only (no padded or remainder subblock), as trb. `mmb = ttr && tr_tiles()`, so the trb weights'
+  prices do not move. Known gap (not new): trb weights also run matmul_block but are priced on the row loop's cycles
+  (NAT); fixing that moves trb picks, so it is left to the pricing owner (PRV) and recorded in §4 NWT-1.
+- Open (§4 NWT-2): the 1 x 1 subblock under matmul_block is priced by the p5 formula, not measured (the 1 x 1 table
+  was measured on the row loop); whether the unpacker's transpose costs cycles is not measured either. Both are in the
+  R2 device job (same shapes with and without transposed tiles).
+- Offline check (planner built against stub headers, `scratchpad/nwt`): the 332 P8 cases bit-identical to 0a122751070
+  (every pick and every price as hex floats); transposed-tile cases plan in every family (gpt-oss packed experts
+  M 32 K 2880 N 23552 bf4 BANDS 78.045 vs 78.008 us untransposed; M 1024 K 2880 N 5760 2D 220.2 vs 213.4 us).
+- Tests: `test_automatmul_io.py::test_io_transpose_tile` (DRAM WIDTH_SHARDED bf4 as gpt-oss, strips, ROWS, tile by
+  tile, L1, [N, K] + transpose_b, batched; forced BANDS / 1D / 2D / ROWS; nothing converted).
+- Device job: exabox 285788 (QB2, ibw15; `qwen38-mm-bw/fp_model/nwt/scripts/nwt_r2.sh`): the PCC cases and their
+  regressions, then the A/B against tt-metal's best (`cmp4t.py` = cmp4r.py + transposed tiles; gpt-oss-20b gate_up /
+  down bf4 DRAM WS and an il pair, each with an untransposed twin for NWT-2). Landing rule (coordinator): all 7 PCC
+  cases pass with no regression and every transposed-tile cell is <= tt-metal's best on the same operands.
+
+- **Device results (exabox 285806, QB2 qb2-120-p03t06 die 0, tree 7ffeb5d792d; sustained us, ABBA a / b):**
+  test_io_transpose_tile 7 / 7 passed; regressions clean (raw 132, 1d 82, epi 118, forced paths + ROWS 9 passed).
+  Against tt-metal's best config on the same transposed-tile operands (`cmp4t.py`): gpt-oss-20b gate_up (bf4 DRAM WS, M
+  32, K 2880, N 23552) 79.20 / 79.19 vs 92.35 / 92.50 (ds r3): 0.857; il M 128 (K 2880, N 5760 bf8) 46.91 vs 61.23
+  (1d_in0): 0.766; il M 1024 222.16 / 222.06 vs 266.47 / 266.45 (2d): 0.834. R2 landed (coordinator's rule: all PCC
+  cases pass, every cell <= tt-metal). gpt-oss down: no data (the case's model weight shard 2880 / 8 was not
+  tile-aligned; re-run as N 3072, logical 2880).
+- **NWT-2 measured** (the untransposed twins, same die): DRAM-bound gate_up +0.4 % (79.20 vs 78.90, same plan);
+  compute-bound il M 1024 +5.6 to +11 % (222.1 vs 210.3 / 200.2, same 2D plan, subblock 1 x 3): matmul_block vs the
+  row loop, priced +3.2 %: matmul_block's per-call term is underpriced at prefill (§4 NWT-2). Side finding: at il
+  M 128 the untransposed weight's own pick (1D ibw 15) ran 52.16 us while the transposed one's pick (1D ibw 6, amm
+  in0 sender) ran 46.91 on matmul_block: the plain il pick at M 128 is ~11 % off on this die (il pricing, PRV).
+
+#### R1: sparse_matmul (design; planner and reader header landed offline)
+
+**tt-metal's semantics, to match** (`sparse/sparse_matmul_device_operation.cpp`, main 2e81da46e58 / 21a3626):
+- `ttnn.sparse_matmul(a, b, *, sparsity, program_config, nnz, is_input_a_sparse, is_input_b_sparse, memory_config,
+  dtype, compute_kernel_config, core_grid, output_tile, optional_output_tensor, global_cb, sub_device_id, indices,
+  bias, prefetcher_pipes)`; program_config is required there (MultiCast1D, mcast_in0); ours is planned, the argument is
+  accepted and ignored as in `matmul`.
+- Modes: b-sparse (a [A, B, M, K], b [1, E, K, N], sparsity [A, B, 1, E], out [A, B, 1, E, M, N]); a-sparse (a
+  [A, E, M, K], sparsity [1, 1, A, E]); both (a [1, E, M, K], sparsity [1, 1, 1, E]); indexed (`indices`, UINT16, one
+  row of k ids: a compact output with the expert axis k, every slot written; per-group bias in this mode only).
+- Inactive slots of an expanded output are zeros: tt-metal runs a separate fill op before the matmul
+  (`zero_fill_on_matmul_cores`); a caller's compact output with nnz skips it.
+- nnz must equal the mask's non-zero count or tt-metal's kernels hang (SP:417-423); an entry counts as active when its
+  bfloat16 bit pattern is non-zero.
+
+**Program (the batched mode's shape, DESIGN NAT round 3):** core (x, g), x < s = Nt / pcn column parts, g < G groups;
+each core its own in0 and in1 reader, no multicast. Every core reads the mask itself (or the index row) and ranks the
+items (`kernels/amm_sparse.h`): group g takes the active items of rank g (mod G), so each group gets ceil(nnz / G) items
+whatever the mask (tt-metal instead runs every core over every active expert's N slice with an in0 multicast per
+expert). Per item: in0 batch t / D0 (D0 = E for b-sparse, the activation row block shared by the experts; 1 otherwise),
+expert t % E, out slot t; indexed: expert ids[j], out slot j. With zero fill, the inactive items are ranked the same
+way and each group writes zero tiles to its share (fused: no separate fill op). Kernels:
+- the in0 sender: an `AMM_SPARSE` path (per-item row offsets from the list; the item count to the compute threads
+  through the TRISC mailboxes, tt-metal's batch-valid pattern); not a writer, so it is ours to change;
+- mm2d_compute: the phase loop's bound from that count at run time (XRS_NPH is the static bound today);
+- the in1 reader-writer: a new kernel (the item list, the weight tiles of each item's expert tile by tile, the output
+  and the zero fill) on KRN's posted-plus-fence writer once that is merged; until then it is not written (the existing
+  writer kernels belong to KRN).
+- DRAM rules: mask / index pages <= AMM_SP_RD_MAX per command (KRN's scheme constant), bank-id addressed for the
+  issuing NoC; weight tiles as the batched mode's reader; writes through KRN's writer only.
+
+**Price (`cost2d::plan_sparse`, closed form, ~0.1 ms per shape offline):** plan_batched's per-block terms (in1 issue and
+requests or link, in0 pages or link, compute pair cycles + c_blk) with q = ceil(nnz / G) items per group and
+ceil((T - nnz) / G) zero blocks; startup = one page latency + the mask bytes on the link + T x SP_SCAN cycles
+(SP_SCAN = 8: Derived from the scan loop's instructions, [NM], to be measured); DRAM: the active experts' weights,
+their activation rows (once per column part) and every output slot. nnz unknown (ttnn's nnz=None): priced at nnz = T,
+an upper bound (the mask is runtime data; decision, coordinator 2026-12-16). Offline picks on the surveyed decode
+shapes (QB2 grid 11 x 10, LoFi): qwen36 gate_up [1, 64, 2048, 1024] bf4, nnz 8: 34.6 us (4 x 8 cores, q 1), nnz unknown:
+215 us (the 75 MB bound); gemma4-26B indexed gate_up [128 experts, k 8, 2816 x 384]: 23.9 us; Kolibri indexed gate_up
+(k 6, 2560 x 256): 16.8 us; gpt-oss [1, 32, 2880, 1440], nnz 4: 37.9 us.
+
+**Validation plan:** PCC against torch per mode (b-sparse, a-sparse, both, indexed, compact output, zero fill);
+device A/B against tt-metal's sparse_matmul with its model program configs on realistic masks (coordinator): top-k
+routing at the models' E and k (qwen36 E 64 / k 8 over B users as its union mask, gemma4 / Kolibri indexed top-8 / top-6
+ids, gpt-oss E 32 / 128, k 4), plus the measured SP_SCAN. Not all-ones masks.
+
+**Drafted, not yet compiled on a device (no builder sets AMM_SPARSE, so no program changes):** the in0 sender's
+AMM_SPARSE path (the item list, per-item row origin, runtime block count) and mm2d_compute's runtime phase count read
+from the BRISC mailbox. The count is sent by the in1 reader-writer on RISCV_0: the compute threads read
+`mailbox_read(BriscThreadId)`, and tt-metal's sparse factory puts its mailbox writer on RISCV_0 for that reason.
+
+**Open / not done:** the new in1 reader-writer (after KRN's merge), the C++ entry and binding (`automatmul_sparse_matmul`), `amm.sparse_matmul` with ttnn's signature,
+the planner's call (`Planner` on a sparse signature), the tests, the device job.
+
+#### R3 (first part): the raw-weight cache keyed on the spec, not the address
+
+`_raw_key` no longer carries the buffer address. The layout and its plans never depended on it (interleaved pages
+start at bank 0 whatever the address; sharded pages follow the spec, which is in the key), and the call takes the
+address from the tensor it is given (the program factory patches it through the io slots; the program cache key has no
+address). Before, a runtime second operand re-allocated every call (attention, qwen36's GDN state, gemma4's MoE combine)
+was wrapped and planned on every call (milliseconds per call: slower than tt-metal; DROPIN_AUDIT item 21), and every
+same-spec weight of a model was wrapped and planned once per weight. Now one entry per spec. Test:
+`test_automatmul_raw.py::test_raw_cache_runtime_operand` (DRAM and L1; no new entry, no new plan, both results right);
+the other raw-cache tests find entries by spec.
+
+#### R3 (second part): batched second operands in L1, any float dtype
+
+**Refused for now (NWT-3, coordinator 2026-12-16).** Device check exabox 285977 (QB2 qb2-120-p03t06 die 0, tree
+4849e400fc0, `bl1_probe.py` ABBA, sustained us) against tt-metal's best config on the same operands:
+
+| cell | amm (priced) | tt best (config) | amm / tt |
+|---|---|---|---|
+| GDN recurrence B4 x H8 (32 x [1, 128] @ [128, 128] fp32 state, L1 interleaved) | 10.87 (4.46) | 6.44 (reuse pcn4 ibw4; default 9.63) | 1.689 |
+| GDN recurrence B32 x H12 (384 batches) | 59.26 (8.39) | 40.67 (reuse pcn4 ibw1; default 55.46) | 1.457 |
+| Q K^T, K in L1, transpose_b (8 heads, S 256) | 4.44 (3.84) | 4.36 (reuse pcn8 ibw4) | 1.018 |
+| P V, V L1 HEIGHT_SHARDED one head per core | 6.30 (3.87) | 2.92 (reuse pcn4 ibw8; default refuses) | 2.155 |
+
+Every cell is slower than tt-metal's reuse program, and plan_batched's L1-bank serving price misses by 1.2-7x: a
+mechanism is missing (NWT-3). Until the batched mode is at or below tt's reuse program on these shapes, a batched
+second operand in L1 is refused as before R3 (`wrap_weight`, `_wrap_checks`: ValueError naming NWT-3); a call that
+was refused stays refused rather than running slower than tt-metal. `test_io_batched_weight_l1` expects the refusal
+(AMM_NWT3=1 runs the read-in-place check). The rest of R3 (the raw cache by spec, K % 32, batched DRAM) and R2 land.
+The same job: PCC (pcc_r3 16 passed, pcc_raw 132 passed / 1 skipped, io regressions 49 passed); gpt-oss down (M 32,
+K 23552, N 3072 logical 2880, transposed tiles) 85.80 / 85.79 vs tt 89.58 / 89.58 (dsalt r3 ci46 ibw32): 0.958, the
+untransposed twin 85.28 / 85.29 vs 86.71 / 86.52 (dsmc cpb2 co48 ibw4): 0.985; il M 128 transposed 0.764 (plain
+0.443), il M 1024 transposed 0.827 (plain 0.634).
+
+The design below is what NWT-3 builds on:
+
+- Accepted as tt-metal's configs take them: L1 interleaved (MultiCore / reuse / 2D / 1D), and L1 HEIGHT or BLOCK_SHARDED
+  with whole batches per shard (shard width N, shard height a multiple of K: tt-metal's reuse config,
+  MDO:2205-2236); float32 as well as bf16 / bf8 / bf4 (`_wrap_checks`, `wrap_weight`). transpose_b needs an interleaved
+  one (as the DRAM case).
+- Read in place by the batched mode's tile-by-tile reader (its TensorAccessor addresses L1 pages as DRAM ones; the
+  weight CB takes Float32 as NAT-4's tile-by-tile weights). No DRAM touched by the weight: no door, no response-VC
+  exposure from it.
+- Price (`plan_batched`, only when `kw.l1b`, so DRAM batched picks do not move): an in1 request is an L1 page read issued
+  as the in0 sender's L1 pages (C_PG_L1) and its first latency L_PAGE_L1; the weight leaves the DRAM term and its banks'
+  serving is a bound: B Kt Nt pages over the l1b banks at T_SVC_L1 + the response's flits each (the same lone-read
+  decomposition as the L1-sharded activation's serve term, MEAS_dm s10.6). Offline: qwen36's GDN recurrence (32
+  batches, [1, 128] @ [128, 128] fp32 state in L1) 4.46 us, 384 batches 8.0 us.
+- Test: `test_io_batched_weight_l1` (the GDN recurrence with an fp32 / bf16 activation, attention Q K^T with K in L1
+  and transpose_b, P V with V L1 HEIGHT_SHARDED one head per core).
+
+#### K % 32 != 0 (coordinator's item 4)
+
+tt-metal compares K in whole tiles of the padded shapes (MDO `validate_matmul_matrix_dimensions`) and computes over the
+padded tile, whose padding is zero in both operands (ttnn tilizes with zero padding). automatmul's raw-weight wrap
+already took the padded K; only the call's check compared the activation's logical K with it. It now compares whole
+tiles (`matmul_io.cpp`, `native_matmul.cpp`), so gemma4-26B's MoE combine ([1, 1, 32, 8] @ [8, 2816] from L1) runs
+natively with no host conversion. `prepare_weight` from torch keeps its K % 32 refusal (an extra, not tt's surface).
+Test: `test_io_k_padded` (K 8 / 32 / 40 / 1000, L1 and DRAM weights).
+
+#### R4-R7: designs not yet implemented
+
+- **R4 in0_column_offset** (`linear` only in tt-metal, 2D config, interleaved A, tile-aligned window [offset, offset +
+  K) of a wider A; MDO:104-128). Plumbing as transpose_a (NAT-4): `Epilogue` carries the window (offset tiles, A's row
+  width in tiles); the planner keeps the 1D / 2D families (their in0 senders address A by row stride: automatmul's
+  `mm2d_in0_sender` takes the row stride from ct 1 and the first tile from rt 1, tt's sender `in0_tensor_stride_h`),
+  BANDS / ROWS / GATHER only once their readers take a stride. Price: the same in0 bytes; the in0 bank-balance term
+  takes the row stride (pages (r W + offset + k) mod 8). No new DRAM pattern. Size S-M.
+- **R5 DRAM HEIGHT_SHARDED single weight** (only shard height = m K, the whole matrix on one bank, as tt-metal's 2D
+  takes it): `wrap_weight` routes it to the batched mode with B = 1 and bpb = shard height / K; NAT-14's bank pricing
+  gives the one channel (tt-metal's own rate). Size S.
+- **R6 ND-sharded DRAM weight**: the tile-by-tile (il) path with the ND accessor args; the planner's il / 2D
+  occupancy terms take exact per-bank page counts from the buffer's page map (computed once at wrap) instead of
+  (k Nt + n) mod 8. An ND weight in L1 stays refused, as tt-metal. Size S-M.
+- **R7 32x16 in1 tiles**: 16-column pages end to end (the in1 CB's tile descriptor, matmul_block's narrow-tile
+  geometry, the output in {in0_h, 16} tiles and every writer), so it waits for KRN's writer fix; 1D / 2D first; a fused
+  bias refused with a 32-row in0 and block-float weights refused with in0 tiles below 16 rows, as tt-metal. Size L.
 
 ### 2.42 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
 
@@ -9834,6 +10058,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **USE-3 (§2.40): in0_column_offset read in place** (today one ttnn.slice): the in0 readers' column offset (kernels).
 - **USE-4 (audit items 3, 6): an on-disk plan cache / plan export-import** (pinned plans across processes and hosts)
   was not done.
+- **NWT-1 (2026-12-16, §2.43): trb weights priced on the row loop.** [N, K] weights (trb, NAT) run matmul_block (AMM_IN1_TR) but are priced on the row loop's pair cycles
+  (cost2d `mm_pair_cycles` with sw >= sh). The mechanism exists (`mmb`); turning it on for trb moves trb picks, so it
+  waits for the pricing owner (PRV).
+- **NWT-2 (2026-12-16, §2.43): matmul_block's per-call cost at prefill.** Measured (285806): +5.6-11 % over the row
+  loop on a compute-bound 2D plan (subblock 1 x 3) where the model prices +3.2 %; +0.4 % when DRAM-bound. Earlier note: 1 x 1 subblock and the unpacker transpose's cost are not measured; R2's device job measures
+  them (transposed vs plain tiles, same shapes).
 
 - **PRV-1 (2026-12-16, §2.42 PRV-10): the il read's missing mechanism.** With the door measured (DOOR_LAT 144, the
   per-read floor), the il closed form prices the il picks 7.8 % under the device (n 19). Round 12's mechanism (a door's

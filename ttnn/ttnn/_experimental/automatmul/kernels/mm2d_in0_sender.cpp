@@ -14,6 +14,9 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#ifdef AMM_SPARSE
+#include "amm_sparse.h"
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
@@ -46,6 +49,40 @@ void kernel_main() {
     // NAT-13 (the batched mode): a sharded activation read in place through its TensorAccessor (args from ct 29)
     constexpr auto in0_acc_args = TensorAccessorArgs<29>();
     const auto s0 = TensorAccessor(in0_acc_args, in0_addr);
+#endif
+#ifdef AMM_SPARSE
+    // NWT R1 (sparse_matmul, DESIGN 2.43 R1): this core's items from the mask (or the index row), built here and, from
+    // the same bytes, by the core's in1 reader-writer. Block j's activation rows start at the item's in0 batch (bh rows
+    // per batch). The core's in1 reader-writer (RISCV_0, BRISC: the compute threads read the BRISC mailbox, as in
+    // tt-metal's sparse factory) sends the same count to the compute threads. Mask / index
+    // accessor args from ct AMM_SP_ACC_OFF; scratch: cb_sparsity (the rows, then the item list).
+    constexpr uint32_t sp_T = get_named_compile_time_arg_val("sp_T");          // items (mask entries, or k)
+    constexpr uint32_t sp_E = get_named_compile_time_arg_val("sp_E");          // experts per mask row
+    constexpr uint32_t sp_D0 = get_named_compile_time_arg_val("sp_D0");        // E (b-sparse) or 1
+    constexpr uint32_t sp_pages = get_named_compile_time_arg_val("sp_pages");  // mask rows (1 for the index row)
+    constexpr uint32_t sp_pb = get_named_compile_time_arg_val("sp_page_bytes");
+    constexpr uint32_t sp_stride = get_named_compile_time_arg_val("sp_stride");  // a row's slot in the scratch
+    constexpr uint32_t sp_k = get_named_compile_time_arg_val("sp_k");          // indexed: k ids (0: mask mode)
+    constexpr uint32_t sp_G = get_named_compile_time_arg_val("sp_G");          // core groups
+    constexpr uint32_t cb_sp = get_named_compile_time_arg_val("cb_sparsity");
+    constexpr auto sp_args = TensorAccessorArgs<AMM_SP_ACC_OFF>();
+    const uint32_t sp_addr = get_arg_val<uint32_t>(7), sp_g = get_arg_val<uint32_t>(8);
+    const uint32_t sp_scratch = get_write_ptr(cb_sp);
+    volatile tt_l1_ptr uint16_t* sp_items =
+        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sp_scratch + sp_pages * sp_stride);
+    amm_sp::read_rows(TensorAccessor(sp_args, sp_addr), sp_pages, sp_pb, sp_stride, sp_scratch);
+    const uint32_t sp_n = sp_k ? amm_sp::index_items(sp_k, sp_g, sp_G, sp_items)
+                               : amm_sp::mask_items(sp_scratch, sp_stride, sp_E, sp_T, sp_g, sp_G, sp_items, nullptr,
+                                                    nullptr);
+    // in0 batch of item slot j (indexed b-sparse: the one shared row block; indexed a-sparse: slot j)
+    auto sp_in0_of = [&](uint32_t j) -> uint32_t {
+        const uint32_t t = sp_items[j];
+        if constexpr (sp_k > 0) {
+            return sp_D0 == 1 ? t : 0u;
+        } else {
+            return amm_sp::item_of(t, sp_D0, sp_E, nullptr, false).in0;
+        }
+    };
 #endif
     const uint32_t block_bytes = block_tiles * tb;
     const uint32_t sem_s_addr = get_semaphore(sem_s_id);
@@ -89,8 +126,13 @@ void kernel_main() {
     constexpr uint32_t PFMIN = IN0_PFMIN;
     // pages of global K block g (output block g / nblocks, K block g % nblocks): rows past the tensor are not read
     auto npages_of = [&](uint32_t g) -> uint32_t {
+#ifdef AMM_SPARSE
+        (void)g;
+        return (rows < bh ? rows : bh) * ibw;  // every item: one row block of `rows` valid rows (rt arg 6)
+#else
         const uint32_t r0 = (g / nblocks / AMM_NOBW) * bh;
         return r0 >= rows ? 0 : (rows - r0 < bh ? rows - r0 : bh) * ibw;
+#endif
     };
     // reads of pages [p0, p1) of global K-block g (page p = row p / ibw, column p % ibw) into the slot at l1 + p * tb
     auto read_pages = [&](uint32_t g, uint32_t l1, uint32_t p0, uint32_t p1) {
@@ -98,7 +140,11 @@ void kernel_main() {
         noc_async_read_set_trid((g % 15) + 1);
         const uint32_t h0 = p0 / ibw, h1 = (p1 + ibw - 1) / ibw;
         // page order (bank and offset by counters, no division per page)
+#ifdef AMM_SPARSE
+        uint32_t prow = tile0 + sp_in0_of(g / nblocks) * bh * Kt + blk * ibw + h0 * Kt;
+#else
         uint32_t prow = tile0 + (g / nblocks / AMM_NOBW) * bh * Kt + blk * ibw + h0 * Kt;
+#endif
         uint32_t dst = l1 + p0 * tb;
         for (uint32_t h = h0; h < h1; ++h) {
             const uint32_t wl = h == h0 ? p0 - h0 * ibw : 0;
@@ -128,7 +174,11 @@ void kernel_main() {
     const uint32_t cb_base = get_write_ptr(cb_in0);  // the CB's first slot (fresh program: write pointer at base)
     uint32_t slot = 0;
     bool prefetched = false;
+#ifdef AMM_SPARSE
+    const uint32_t ntot = sp_n * nblocks;  // NWT R1: the items this core's group got
+#else
     constexpr uint32_t ntot = AMM_NOB * nblocks;
+#endif
     for (uint32_t blk = 0; blk < ntot; ++blk) {  // blk: global K block (AMM_NOB output blocks x nblocks)
         cb_reserve_back(cb_in0, block_tiles);
         const uint32_t l1 = cb_base + slot * block_bytes;

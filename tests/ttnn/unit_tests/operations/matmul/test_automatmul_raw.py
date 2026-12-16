@@ -87,10 +87,15 @@ def run(device, M, K, N, kind="interleaved", wdt="bf8", fid=None, in_mc=ttnn.DRA
     return w
 
 
+def _is_entry_of(k, t):
+    """NWT R3: _RAW's key carries the tensor's spec, not its address: k is t's entry for k's fidelity / transpose_b"""
+    return k == amm._raw_key(t, k[7], k[8])
+
+
 def last_info(t, dst_fp32=True):
     """last_info of a prepared weight, or of the cached wrapper of a raw weight (dst_fp32 False: its bf16-Dst copy)"""
     if not isinstance(t, amm.AutoMatmulWeight):
-        ent = [w for k, w in amm._RAW.items() if k[1] == t.buffer_address()]
+        ent = [w for k, w in amm._RAW.items() if _is_entry_of(k, t)]
         if not ent:
             return {}
         t = ent[-1]
@@ -276,24 +281,55 @@ def test_raw_prepare_in_place(device):
 
 
 def test_raw_cache(device):
-    """one wrapper per (buffer, shape, dtype, layout, fidelity); it does not keep the tensor alive between calls"""
+    """one wrapper per (spec, fidelity); it does not keep the tensor alive between calls"""
     K, N = 2560, 2048
     torch.manual_seed(0)
     w_t = torch.randn(K, N) / math.sqrt(K)
     t = raw_weight(device, w_t, "bf8", "interleaved")
-    # An earlier test's tensor of the same shape may have held this buffer address: its cache entries (same key) would
-    # be reused here, which is the documented behaviour but not what this test counts. Drop them so the test does not
-    # depend on the order of the file's tests.
-    for k in [k for k in amm._RAW if k[1] == t.buffer_address()]:
+    # An earlier test's tensor of the same spec has the same cache entries (same key): reused here, which is the
+    # documented behaviour but not what this test counts. Drop them so the test does not depend on the file's order.
+    for k in [k for k in amm._RAW if _is_entry_of(k, t)]:
         del amm._RAW[k]
     n0 = len(amm._RAW)
     run(device, 32, K, N, w=t, w_t=w_t, calls=2)
     run(device, 32, K, N, w=t, w_t=w_t)
     assert len(amm._RAW) == n0 + 1
-    ent = [w for k, w in amm._RAW.items() if k[1] == t.buffer_address()][-1]
+    ent = [w for k, w in amm._RAW.items() if _is_entry_of(k, t)][-1]
     assert ent.W is None and ent.fidelity == "HiFi2"  # ttnn.linear's default for a bf16 activation
     run(device, 32, K, N, w=t, w_t=w_t, fid="LoFi")
     assert len(amm._RAW) == n0 + 2
+
+
+@pytest.mark.parametrize("mc", ["dram", "l1"])
+def test_raw_cache_runtime_operand(device, mc):
+    """NWT R3: a runtime second operand re-allocated every call at another address (attention, GDN state, MoE combine)
+    is wrapped and planned once per spec: the second tensor of the same spec reuses the first one's entry and plans
+    (no new plan: automatmul_matmul_stats' planned count does not move), and both results are right."""
+    K, N, M = 1024, 1024, 32
+    memc = ttnn.DRAM_MEMORY_CONFIG if mc == "dram" else ttnn.L1_MEMORY_CONFIG
+    torch.manual_seed(0)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    keep = ttnn.from_torch(torch.zeros(64, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                           memory_config=memc)  # moves the second tensor to another address
+    w1_t = torch.randn(K, N) / math.sqrt(K)
+    t1 = ttnn.from_torch(w1_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memc)
+    y1 = amm.matmul(a, t1, math_fidelity="HiFi2")
+    p1 = pcc(ttnn.to_torch(y1).float(), ttnn.to_torch(a).float() @ ttnn.to_torch(t1).float())
+    n_raw = len(amm._RAW)
+    stats0 = dict(amm._op().automatmul_matmul_stats()) if hasattr(amm._op(), "automatmul_matmul_stats") else None
+    w2_t = torch.randn(K, N) / math.sqrt(K)
+    t2 = ttnn.from_torch(w2_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memc)
+    assert t2.buffer_address() != t1.buffer_address()
+    y2 = amm.matmul(a, t2, math_fidelity="HiFi2")
+    p2 = pcc(ttnn.to_torch(y2).float(), ttnn.to_torch(a).float() @ ttnn.to_torch(t2).float())
+    assert len(amm._RAW) == n_raw, "a same-spec operand at a new address made a new wrapper entry"
+    if stats0 is not None:
+        stats1 = dict(amm._op().automatmul_matmul_stats())
+        assert stats1.get("planned") == stats0.get("planned"), (stats0, stats1)
+    assert p1 >= 0.998 and p2 >= 0.998, (p1, p2)
+    for x in (y1, y2, t1, t2, keep, a):
+        ttnn.deallocate(x)
 
 
 def _weight(device, w_t, dtype, mc, layout=ttnn.TILE_LAYOUT):
