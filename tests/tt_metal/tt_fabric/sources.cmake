@@ -22,6 +22,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_topology_sat_encoder.cpp
     fabric_router/test_custom_routing_tables.cpp
     fabric_router/test_multi_host.cpp
+    fabric_router/test_fec_decoder_bypass.cpp
     fabric_router/test_connection_registry.cpp
     fabric_router/test_express_connection_wiring.cpp
     fabric_router/test_protected_domain_effects.cpp
