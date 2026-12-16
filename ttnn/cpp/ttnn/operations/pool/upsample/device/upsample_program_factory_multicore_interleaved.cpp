@@ -188,8 +188,6 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
             .endpoint_type = metal2::DFBEndpointType::CONSUMER}},
         .tensor_bindings = {metal2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
         .compile_time_args = std::move(writer_cta),
-        // The output height and width are runtime args, so the binary does not
-        // depend on them.
         .runtime_arg_schema = {.runtime_arg_names = {"num_blocks_to_read", "start_block_id", "height", "width"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
