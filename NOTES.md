@@ -38,3 +38,7 @@
 - blx04 job: chain c6 (ttp detach t1991c6, `chain1991.sh c6 j4:2:1330`) waits for blx04 (another FastH3 job there); rows will be out/j4/rows.jsonl; chain end marker data/t1991/c6.done.
 - CPU motion rows for fl10p4, st6, fl15 still pending (all three within 0.002 of a bar -> wait for their CPU lines). Land branch ttp/t1991-land-fl10p4 head a3df64bf2cb3 has checks rc 0. st6 = 393ca9623532, fl15 = 8cd2ea22cf38.
 - Next: probe tt-project/t1991/wait2.sh. On wake: land each cell whose CPU line passes, alone (checks, size check, ponytail lane, `ttp push --detach`, landed note); read j4 rows (rows1991.py out/j4), land fl6 after the others; sulphur note, ROWS note, box-hours, ledger entry for data/t1991, result.json.
+
+## 12:48 PST (run 8062)
+- fl6 withdrawn (12:42 update). Its blx04 job j4 (job 178) ran anyway: unset 8.935 / =1 9.149 / =0 9.769 s, unset==on yes, 0 misses. Commit 55e58787eb09 stays on this branch only, never pushed.
+- Still open: CPU motion rows of fl10p4, st6, fl15 (list-motion-a, 22 clips, started 12:44 PST on yyz2-d26u08, about 30-45 min). All three within 0.002 of a bar: wait for them, then land each alone. Land branch ttp/t1991-land-fl10p4 (a3df64bf2cb3) has checks rc 0. Probe: tt-project/t1991/wait2.sh (fl6 conditions removed).
