@@ -63,6 +63,7 @@ env:
   ISSUE_LABEL: runtime-perf-regression
   RUNTIME_PERF_AUTOFIX_MAX_LINES: ${{ vars.RUNTIME_PERF_AUTOFIX_MAX_LINES || '60' }}
   RUNTIME_PERF_AUTOFIX_MAX_FILES: ${{ vars.RUNTIME_PERF_AUTOFIX_MAX_FILES || '3' }}
+  RUNTIME_PERF_AUTOFIX_P1_PCT: ${{ vars.RUNTIME_PERF_AUTOFIX_P1_PCT || '10' }}
   # The investigation and repair method come from the AutoDebug and AutoFix skills of tenstorrent/skills.
   TT_SKILLS_SHA: 3fd20ccbf69155a3024671fa5db358a511875f3b
 
@@ -523,6 +524,17 @@ jobs:
       - name: Install dependencies
         if: steps.pr.outputs.number != ''
         run: pip3 install PyYAML
+
+      # By rules from the diff and the issue, never from the AI's own estimate.
+      - name: Set pr-complexity and pr-priority
+        if: steps.pr.outputs.number != ''
+        env:
+          NUMBER: ${{ steps.pr.outputs.number }}
+          LINES: ${{ steps.apply.outputs.lines }}
+          FILES: ${{ steps.apply.outputs.files }}
+        run: |
+          python3 .github/scripts/runtime_perf_watch.py autofix-labels --pr "$NUMBER" --issue "$ISSUE" \
+            --decision "$POST_DIR/decision.json" --lines "$LINES" --files "$FILES"
 
       - name: Apply the easy gate
         id: gate

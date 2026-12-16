@@ -16,6 +16,7 @@
   health    alerts Slack when no scheduled perf run passed in the last day, or when a runtime unit,
             integration or sanity run never started.
   metrics   summarizes green runs, time to detect, and autofix PR outcomes.
+  autofix-labels  sets pr-complexity and pr-priority on a drafted autofix PR, by rules.
   autofix-gate  checks, by rules, whether a drafted autofix PR is easy enough to verify.
   verify-start    runs the runtime pipelines an autofix PR could affect (.github/runtime-autofix-pipelines.yaml)
                   on its branch, limited to the regression's architecture and SKUs.
@@ -473,9 +474,60 @@ def easy_gate(decision: dict, lines: int, files: int, changed: list[str], max_li
     protected = [path for path in changed if PROTECTED_PATHS.search(path)]
     if protected:
         reasons.append(f"it touches protected paths: {', '.join(protected[:5])}")
-    if decision.get("decision") == "fix" and (lines > max_lines or files > max_files):
-        reasons.append(f"it changes {lines} lines in {files} files, more than {max_lines} lines or {max_files} files")
+    if pr_complexity(decision.get("decision", ""), lines, files, max_lines, max_files) == "high":
+        reasons.append(
+            f"pr-complexity is high: it changes {lines} lines in {files} files, more than {max_lines} lines or "
+            f"{max_files} files"
+        )
     return reasons
+
+
+def pr_complexity(decision: str, lines: int, files: int, max_lines: int, max_files: int) -> str:
+    """low: a clean revert, or a fix of at most 20 changed lines in one file; medium: within the limits."""
+    if decision == "revert" or (lines <= 20 and files <= 1):
+        return "low"
+    if lines <= max_lines and files <= max_files:
+        return "medium"
+    return "high"
+
+
+def pr_risk(
+    passed: bool, revert: bool, changed: list[str], culprit_files: list[str], shared: list[str]
+) -> tuple[str, str]:
+    """(risk, reason) after a verification round.
+
+    low: every pipeline passed and the change is a revert or touches only files the culprit changed, and no shared
+    path; medium: passed but touches other files or a shared path; high: any blocking result.
+    """
+    if not passed:
+        return "high", "a verification pipeline blocked"
+    in_shared = [path for path in changed if path_matches(path, shared)]
+    if in_shared:
+        return "medium", f"touches shared code {', '.join(in_shared[:5])}"
+    others = [] if revert else [path for path in changed if path not in set(culprit_files)]
+    if others:
+        return "medium", f"touches {', '.join(others[:5])}, which the culprit did not change"
+    return "low", "every pipeline passed and " + ("it is a revert" if revert else "it changes only the culprit's files")
+
+
+def pr_priority(environments: int, changes_pct: list[float], p1_pct: float) -> str:
+    """p1 when the suite regressed on two or more environments or any case by more than p1_pct percent."""
+    return "p1" if environments >= 2 or any(change > p1_pct for change in changes_pct) else "p2"
+
+
+def label_changes(current: set[str], group: str, value: str) -> tuple[list[str], list[str]]:
+    """(labels to add, labels to remove) so that ``group`` holds exactly ``group:value``."""
+    want = f"{group}:{value}"
+    remove = sorted(label for label in current if label.startswith(f"{group}:") and label != want)
+    return ([] if want in current else [want]), remove
+
+
+def issue_changes(body: str) -> list[float]:
+    """The Change column of a regression issue's table, in percent."""
+    return [
+        float(v)
+        for v in re.findall(r"^\| `[^`]+` \|[^|]*\|[^|]*\|[^|]*\| ([+-]?[0-9.]+)% \|", body or "", re.MULTILINE)
+    ]
 
 
 def workflow_skus(text: str) -> dict[str, list[str]]:
@@ -952,6 +1004,9 @@ class GitHub:
     def request_review(self, number: int, login: str) -> None:
         self.gh("pr", "edit", str(int(number)), "--repo", self.repo, "--add-reviewer", login)
 
+    def commit_files(self, sha: str) -> list[str]:
+        return self.paginate(f"commits/{sha}?per_page=100", ".files[].filename | tojson")
+
     def author_login(self, sha: str) -> str:
         return self.gh("api", f"repos/{self.repo}/commits/{sha}", "--jq", ".author.login // empty").strip()
 
@@ -1224,6 +1279,38 @@ def max_files() -> int:
     return int(os.environ.get("RUNTIME_PERF_AUTOFIX_MAX_FILES") or 3)
 
 
+def p1_pct() -> float:
+    return float(os.environ.get("RUNTIME_PERF_AUTOFIX_P1_PCT") or 10)
+
+
+def apply_label(gh: GitHub, number: int, labels: set[str], group: str, value: str) -> None:
+    add, remove = label_changes(labels, group, value)
+    if add or remove:
+        gh.set_labels(number, add, remove)
+
+
+def cmd_autofix_labels(args) -> int:
+    """pr-complexity and pr-priority for a draft autofix PR, set when it opens."""
+    gh = GitHub(args.repo)
+    decision = json.loads(Path(args.decision).read_text())
+    complexity = pr_complexity(decision.get("decision", ""), args.lines, args.files, max_lines(), max_files())
+    body = gh.issue_body(args.issue)
+    suite = next(iter(markers_in(body, "runtime-perf")), ":").split(":", 1)[0]
+    environments = {
+        value
+        for issue in gh.open_issues(ISSUE_LABEL)
+        for value in markers_in(issue["body"], "runtime-perf")
+        if value.split(":", 1)[0] == suite
+    }
+    priority = pr_priority(max(len(environments), 1), issue_changes(body), p1_pct())
+    labels = {label["name"] for label in gh.pr(args.pr).get("labels", [])}
+    apply_label(gh, args.pr, labels, "pr-complexity", complexity)
+    apply_label(gh, args.pr, labels, "pr-priority", priority)
+    write_outputs(complexity=complexity, priority=priority)
+    print(f"pr-complexity:{complexity} pr-priority:{priority} ({len(environments)} environments regressed)")
+    return 0
+
+
 def cmd_autofix_gate(args) -> int:
     decision = json.loads(Path(args.decision).read_text())
     changed = [line for line in Path(args.changed_files).read_text().splitlines() if line]
@@ -1401,7 +1488,15 @@ def cmd_verify_collect(args) -> int:
             result = judge_jobs(gh.jobs(run["id"]), [gh.jobs(r.id) for r in main_runs])
         results.append({"pipeline": name, "url": (run or {}).get("html_url", ""), **result})
     passed = bool(results) and all(r["passed"] for r in results)
-    risk, risk_reason = ("low", "every pipeline passed") if passed else ("high", "a pipeline blocked")
+    mapping = load_pipeline_map(PIPELINE_MAP.read_text(), pipeline_skus())
+    revert = bool(re.search(r"^Decision: \*\*revert\*\*", pr.get("body", ""), re.MULTILINE))
+    risk, risk_reason = pr_risk(
+        passed,
+        revert,
+        gh.pr_files(pr["number"]),
+        gh.commit_files(context["culprit"]),
+        mapping.get("shared_paths") or [],
+    )
     actions = finish_actions(passed, risk)
     summary = verify_summary(head, results, risk, risk_reason)
     write_summary(summary + f"\n### {'Would' if dry else 'Did'}\n" + "\n".join(f"- {a}" for a in actions))
@@ -1412,6 +1507,7 @@ def cmd_verify_collect(args) -> int:
         gh.edit_comment(previous["id"], summary)
     else:
         gh.comment(pr["number"], summary)
+    apply_label(gh, pr["number"], {label["name"] for label in pr.get("labels", [])}, "pr-risk", risk)
     if "mark ready" in actions:
         gh.set_labels(pr["number"], ["autofix:verified"], ["autofix:needs-human"])
         gh.ready(pr["number"])
@@ -1428,7 +1524,7 @@ def cmd_verify_collect(args) -> int:
         )
     else:
         gh.set_labels(pr["number"], ["autofix:needs-human"], ["autofix:verified"])
-        reasons = blocking_reasons(results) + ([f"risk {risk}: {risk_reason}"] if risk != "low" and passed else [])
+        reasons = blocking_reasons(results) + ([f"risk {risk}: {risk_reason}"] if passed else [])
         gh.comment(context["issue"], f"Autofix PR {pr['url']} stays a draft for a person: {'; '.join(reasons)}.")
     return 0
 
@@ -1457,6 +1553,13 @@ def main(argv=None) -> int:
     p.add_argument("--files", type=int, required=True, help="changed files")
     p.add_argument("--changed-files", required=True, help="file listing the changed paths, one per line")
     p.set_defaults(func=cmd_autofix_gate)
+    p = sub.add_parser("autofix-labels", help="set pr-complexity and pr-priority on a draft autofix PR")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--issue", type=int, required=True, help="the regression issue")
+    p.add_argument("--decision", required=True, help="the agent's decision.json")
+    p.add_argument("--lines", type=int, required=True, help="changed lines")
+    p.add_argument("--files", type=int, required=True, help="changed files")
+    p.set_defaults(func=cmd_autofix_labels)
     p = sub.add_parser("verify-start", help="run the mapped runtime pipelines on an autofix PR's branch")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--dry-run", action="store_true", help="only report what would run")

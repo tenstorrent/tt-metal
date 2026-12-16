@@ -775,6 +775,12 @@ class VerifyGitHub:
     def jobs(self, run_id):
         return self.job_lists.get(run_id, [])
 
+    def pr_files(self, number):
+        return ["tt_metal/impl/program.cpp"]
+
+    def commit_files(self, sha):
+        return ["tt_metal/impl/program.cpp", "tt_metal/impl/program.hpp"]
+
     def scheduled_runs(self, limit, workflow=None):
         return [watch.Run(900 + i, "s", "failure", "t", "u") for i in range(len(self.main_jobs))]
 
@@ -810,7 +816,8 @@ def test_collect_marks_ready_and_requests_the_author_only_after_a_pass(monkeypat
     fake = unit_fake(("completed", "failure"), [job("a", "failure")], [[job("a", "failure")]])
     summary = collect(monkeypatch, tmp_path, fake)
     names = [w[0] for w in fake.writes]
-    assert names == ["comment", "set_labels", "ready", "request_review", "comment"]
+    assert names == ["comment", "set_labels", "set_labels", "ready", "request_review", "comment"]
+    assert fake.writes[1] == ("set_labels", 5, ["pr-risk:low"], [])
     assert ("request_review", 5, "culprit-author") in fake.writes
     assert "already failing" in summary or "| a |" in summary
 
@@ -820,6 +827,7 @@ def test_collect_keeps_the_draft_on_a_new_failure_and_explains_on_the_issue(monk
     collect(monkeypatch, tmp_path, fake)
     assert "ready" not in [w[0] for w in fake.writes]
     assert ("set_labels", 5, ["autofix:needs-human"], ["autofix:verified"]) in fake.writes
+    assert ("set_labels", 5, ["pr-risk:high"], []) in fake.writes
     issue_comment = [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0]
     assert "new failure a" in issue_comment[2]
 
@@ -850,6 +858,16 @@ def test_verify_start_stops_at_the_round_limit(monkeypatch, tmp_path):
     assert "verification rounds" in fake.writes[1][2] and "dispatch_pipeline" not in [w[0] for w in fake.writes]
 
 
+def test_collect_keeps_a_passing_pr_with_medium_risk_a_draft_and_says_why(monkeypatch, tmp_path):
+    fake = unit_fake(("completed", "success"), [job("a", "success")], [[]])
+    fake.pr_files = lambda number: ["tt_metal/impl/dispatch/kernel.cpp"]
+    collect(monkeypatch, tmp_path, fake)
+    assert "ready" not in [w[0] for w in fake.writes]
+    assert ("set_labels", 5, ["pr-risk:medium"], []) in fake.writes
+    issue_comment = [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0][2]
+    assert "risk medium: touches shared code tt_metal/impl/dispatch/kernel.cpp" in issue_comment
+
+
 def test_verify_start_dispatches_the_plan_and_records_the_runs(monkeypatch, tmp_path):
     fake = VerifyGitHub([], {}, [], comments=[])
     fake.pr_files = lambda number: ["docs/a.md"]
@@ -867,3 +885,102 @@ def test_verify_start_dispatches_the_plan_and_records_the_runs(monkeypatch, tmp_
     body = [w for w in fake.writes if w[0] == "comment"][0][2]
     assert watch.markers_in(body, "runtime-perf-autofix-verify") == [HEAD]
     assert watch.markers_in(body, "runtime-perf-autofix-run") == ["perf:77"]
+
+
+# ---------------------------------------------------------------- pr-* labels
+
+
+@pytest.mark.parametrize(
+    "decision, lines, files, complexity",
+    [
+        ("revert", 900, 12, "low"),
+        ("fix", 19, 1, "low"),
+        ("fix", 20, 1, "low"),
+        ("fix", 21, 1, "medium"),
+        ("fix", 5, 2, "medium"),
+        ("fix", 60, 3, "medium"),
+        ("fix", 61, 3, "high"),
+        ("fix", 60, 4, "high"),
+    ],
+)
+def test_pr_complexity(decision, lines, files, complexity):
+    assert watch.pr_complexity(decision, lines, files, 60, 3) == complexity
+
+
+SHARED = MAPPING["shared_paths"]
+
+
+@pytest.mark.parametrize(
+    "passed, revert, changed, risk",
+    [
+        (True, False, ["tt_metal/a.cpp"], "low"),
+        (True, False, ["tt_metal/a.cpp", "tt_metal/b.cpp"], "medium"),
+        (True, True, ["tt_metal/a.cpp", "tt_metal/b.cpp"], "low"),
+        (True, False, ["tt_metal/impl/dispatch/a.cpp"], "medium"),
+        (True, True, ["tt_metal/fabric/x/y.cpp"], "medium"),
+        (True, False, ["tt_metal/impl/allocator/a.cpp"], "medium"),
+        (False, True, ["tt_metal/a.cpp"], "high"),
+    ],
+)
+def test_pr_risk(passed, revert, changed, risk):
+    culprit = ["tt_metal/a.cpp", "tt_metal/impl/dispatch/a.cpp", "tt_metal/impl/allocator/a.cpp"]
+    assert watch.pr_risk(passed, revert, changed, culprit, SHARED)[0] == risk
+
+
+@pytest.mark.parametrize(
+    "environments, changes, priority",
+    [(1, [9.9], "p2"), (1, [10.0], "p2"), (1, [10.1], "p1"), (2, [1.0], "p1"), (1, [], "p2"), (1, [3.0, 10.1], "p1")],
+)
+def test_pr_priority(environments, changes, priority):
+    assert watch.pr_priority(environments, changes, 10) == priority
+
+
+def test_label_changes_keep_exactly_one_label_per_group():
+    assert watch.label_changes({"pr-risk:high", "pr-risk:low", "x"}, "pr-risk", "low") == ([], ["pr-risk:high"])
+    assert watch.label_changes({"pr-complexity:low"}, "pr-complexity", "medium") == (
+        ["pr-complexity:medium"],
+        ["pr-complexity:low"],
+    )
+    assert watch.label_changes(set(), "pr-priority", "p2") == (["pr-priority:p2"], [])
+
+
+def test_issue_changes_read_the_change_column():
+    regression = {
+        "suite": KEY[0],
+        "environment": KEY[1],
+        "cases": [
+            {"case": "a", "metric": "t", "golden": 1.0, "actual": 1.2, "change_pct": 20.04, "previous_actual": 1.2},
+            {"case": "b", "metric": "t", "golden": 1.0, "actual": 1.1, "change_pct": 9.9, "previous_actual": 1.1},
+        ],
+    }
+    body = watch.issue_body(regression, run(3), run(2), "x", [], None)
+    assert watch.issue_changes(body) == [20.0, 9.9]
+
+
+def test_autofix_labels_count_the_suite_environments_with_open_issues(monkeypatch, tmp_path):
+    class Fake:
+        writes = []
+
+        def issue_body(self, number):
+            return f"{watch.marker(*KEY)}\n| `a` | t | 1 | 1.05 | +5.0% | 1.05 |\n"
+
+        def open_issues(self, label):
+            return [
+                {"body": watch.marker(*KEY)},
+                {"body": watch.marker(KEY[0], "bh_p150_perf")},
+                {"body": watch.marker("x", "y")},
+            ]
+
+        def pr(self, number):
+            return {"labels": [{"name": "pr-priority:p3"}]}
+
+        def set_labels(self, *args):
+            self.writes.append(args)
+
+    fake = Fake()
+    monkeypatch.setattr(watch, "GitHub", lambda repo: fake)
+    decision = tmp_path / "d.json"
+    decision.write_text(json.dumps({"decision": "fix"}))
+    args = argparse.Namespace(repo="o/r", pr=5, issue=11, decision=str(decision), lines=30, files=2)
+    assert watch.cmd_autofix_labels(args) == 0
+    assert fake.writes == [(5, ["pr-complexity:medium"], []), (5, ["pr-priority:p1"], ["pr-priority:p3"])]
