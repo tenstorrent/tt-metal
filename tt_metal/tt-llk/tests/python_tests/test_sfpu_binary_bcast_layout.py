@@ -139,12 +139,12 @@ def run_bcast_layout(
             F.SIGN_MAGNITUDE_FORMAT(False),
             BCAST_LAYOUT(d, b, o, p, bcast_l_runtime),
             MM_THROTTLE_LEVEL(mm_throttle),
+            F.LOOP_FACTOR(loop_factor),
         ],
         "runtimes": [
             F.TILE_COUNT(tile_cnt_A + tile_cnt_B),
             F.NUM_BLOCKS(num_blocks),
             F.NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            F.LOOP_FACTOR(loop_factor),
             F.NUM_FACES(),
             F.ZERO_POINT(0),
             F.OUT_ZERO_POINT(0),

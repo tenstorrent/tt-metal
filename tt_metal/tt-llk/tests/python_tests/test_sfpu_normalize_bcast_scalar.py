@@ -174,12 +174,12 @@ def run_norm_scalar(
             F.SFPU_DST_ROUNDING_MODE(),
             F.SIGN_MAGNITUDE_FORMAT(False),
             NORM_SCALAR_LAYOUT(layout, int(rt[2:])),
+            F.LOOP_FACTOR(loop_factor),
         ],
         "runtimes": [
             F.TILE_COUNT(3),
             F.NUM_BLOCKS(num_blocks),
             F.NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            F.LOOP_FACTOR(loop_factor),
             F.NUM_FACES(),
             F.ZERO_POINT(0),
             F.OUT_ZERO_POINT(0),
