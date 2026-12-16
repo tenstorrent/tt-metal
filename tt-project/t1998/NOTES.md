@@ -105,3 +105,24 @@ This task gives rows and pairs only: no verdict here lands anything.
   stop c1 and seq by pid and start both again with it), or when the yyz2-c21u08 lane is READY for ErosMax (task 1999
   waits on disk room there; no READY-erosmax at 13:23 PST). Nothing was changed, restarted or sent to a box in this run.
 - Next: unchanged (the 'Next (at the wake, when t1998-seq.rc exists)' line above).
+
+### Run 8102, state of 14:00 PST 12-16 (spec update of 13:40 PST: blx04 due 16:30)
+- Still no device job of task 1998 has run. The chain of run 8032 made 178 submit tries; all were refused (first for the
+  missing promised time, from about 13:45 PST because a live stream holds blx04: "blx04: broker up, device not held
+  blx04 held by a live stream").
+- Stopped t1998-c1 (pid 58316) and t1998-seq (pid 1373592) of run 8032 with `ttp detach --stop`. The stop left
+  `j1.1 pending` in c1.state; the blx04 broker held no job of this task (running: ltx-host job 201; queue empty), so
+  `j1.1<TAB>refused` was appended and the relaunch submits again.
+- Guest boxes read once at 13:56 PST, as the update orders: f201 and f202 both answer "route (bridge or tunnel) down:
+  the loopback forward refused the connection" (ssh rc 255); `ttp occupancy f201|f202 --step test` exit 75;
+  `tt-project/t1598/submit1598.sh check` timed out at 90 s. Neither can take the job: it stays on blx04. Task 1999 is
+  still queued: no READY-erosmax on the yyz2-c21u08 lane.
+- seq1998.sh now passes the promised time to its later chains (`DUE=${T1998_DUE:-1630}`, `j2:2:$DUE`, `j3:1:$DUE`).
+- Relaunched at 13:58 PST under run 8102: `t1998-c1` = `chain1998.sh c1 j1:2:1630` (FASTH3_BLX04_DUE=16:30) and
+  `t1998-seq` = seq1998.sh. rc files: tt-project/state/runs/8102/t1998-c1.rc and t1998-seq.rc. Both sit in
+  `ttp detach`'s own occupancy wait while the stream holds blx04, then the chain submits.
+- Machine-change ledger: #11170 on blx04 covers /home/smarton/fasth3/data/t1998 and
+  /home/smarton/fasth3/private/web-default-beyond-list.
+- Next: unchanged (the "Next (at the wake, when t1998-seq.rc exists)" line above), with the rc file of run 8102.
+  If a later update says READY-erosmax is posted for the yyz2-c21u08 lane and j1 is still unsent: stop the chain and
+  send the job there through templates/broker-box/send.sh (BROKER_BOX_QUIET=1 for the timed job).
