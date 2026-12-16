@@ -2,10 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Per-core routed experts, reader. Per unit taken from the work queue: its gate / up blocks, and between them the next
-// unit's x rows (prefetch, see below). A block is per k tile [gate h0, up h0, gate h1, up h1, ...] (gate / up blocked
-// [E, H / B, d, B]: a block is contiguous). x is moe_pack_rows's packing (1024 / d rows a page), its rows past x's
-// own in x_tail. The writer reads down.
+// Per-core routed experts, reader. Per unit (this core's share of a team unit, expert_team.hpp): its gate / up blocks,
+// and between them the next unit's x rows (prefetch, see below). A block is per k tile [gate h0, up h0, gate h1, up
+// h1, ...] (gate / up blocked [E, H / B, d, B]: a block is contiguous); the team's leader reads it from DRAM, the other
+// members from the leader's circular buffer. x is moe_pack_rows's packing (1024 / d rows a page), its rows past x's
+// own in x_tail. The writer reads down the same way.
 
 #include <cstdint>
 
@@ -16,6 +17,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
 #include "work_queue.hpp"
+#include "expert_team.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_x_rm = get_named_compile_time_arg_val("cb_x_rm");
@@ -43,6 +45,13 @@ void kernel_main() {
     constexpr uint32_t row_index_bytes = get_named_compile_time_arg_val("row_index_bytes");
     constexpr uint32_t weight_tile_bytes = get_named_compile_time_arg_val("weight_tile_bytes");
     constexpr uint32_t routing_stride = get_named_compile_time_arg_val("routing_stride");  // bytes per table
+    // teams (expert_team.hpp): team_size cores each (1: every core alone), num_teams of them
+    constexpr uint32_t team_size = get_named_compile_time_arg_val("team_size");
+    constexpr uint32_t num_teams = get_named_compile_time_arg_val("num_teams");
+    constexpr uint32_t sem_gu_ready = get_named_compile_time_arg_val("sem_gu_ready");
+    constexpr uint32_t sem_fwd = get_named_compile_time_arg_val("sem_fwd");
+    constexpr uint32_t sem_ack = get_named_compile_time_arg_val("sem_ack");
+    constexpr uint32_t CORE_ARGS = 8;  // common args: the buffers, then every core's NoC x | y << 16
 
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto counts_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -83,10 +92,12 @@ void kernel_main() {
     }
 
     // routing tables: counts [G], offsets [G], local -> global ids [E]; then per local expert rows, first row, tiles;
-    // then this core's work queue box (2 records)
+    // then this core's work queue box (2 records), its team inbox (kRing records), forward source (1 record) and the
+    // gate / up and down relays' done words (team_size each, expert_team.hpp)
     cbrouting.reserve_back(1);
     const uint32_t routing_l1 = cbrouting.get_write_ptr();
     const uint32_t box_l1 = routing_l1 + 6 * routing_stride;
+    const expert_team::Scratch team_l1 = expert_team::scratch<team_size>(box_l1);
     work_queue::Client client(get_noc_addr(dealer_x, dealer_y, slots_l1), me, box_l1);
     const auto table = [&](uint32_t i) {
         return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(routing_l1 + i * routing_stride);
@@ -116,9 +127,21 @@ void kernel_main() {
         expert_first[e] = first;
         expert_tiles[e] = (rows + 31) >> 5;
     }
-    work_queue::Units<unit_tiles> queue(expert_tiles, num_experts);
-    // one unit page each for the compute and writer kernels: local expert, first output row, row tiles, valid rows
-    const auto hand_on = [&](uint32_t e, uint32_t first, uint32_t mt, uint32_t rows) {
+    // team units: at most team_size unit_tiles row tiles of one expert
+    constexpr uint32_t team_tiles = team_size * unit_tiles;
+    work_queue::Units<team_tiles> queue(expert_tiles, num_experts);
+    // this core's team: its rank, the members' NoC x | y << 16 (rank 0: the leader)
+    const uint32_t rank = me == 0 ? 0 : (me - 1) % team_size;
+    const bool in_team = num_cores == 1 || (me >= 1 && me < 1 + num_teams * team_size);
+    const uint32_t leader = num_cores == 1 ? 0 : me - rank;
+    uint32_t members[team_size];
+    for (uint32_t r = 0; r < team_size; ++r) {
+        members[r] = in_team ? get_common_arg_val<uint32_t>(CORE_ARGS + leader + r) : 0;
+    }
+    expert_team::Forward forward(sem_fwd, sem_ack, team_l1.inbox, team_l1.forward_src);
+    // one unit page each for the compute and writer kernels: local expert, first output row, row tiles, valid rows,
+    // team unit ordinal, participants besides the leader
+    const auto hand_on = [&](uint32_t e, uint32_t first, uint32_t mt, uint32_t rows, uint32_t k, uint32_t p) {
         cbplan.reserve_back(1);
         cbplanw.reserve_back(1);
         volatile tt_l1_ptr uint32_t* pages[2] = {
@@ -129,6 +152,8 @@ void kernel_main() {
             page[1] = first;
             page[2] = mt;
             page[3] = rows;
+            page[4] = k;
+            page[5] = p;
         }
         asm volatile("fence" ::: "memory");  // the page's stores reach L1 before it is handed on
         cbplan.push_back(1);
@@ -137,7 +162,20 @@ void kernel_main() {
     cbids.reserve_back(1);
     const uint32_t ids_l1 = cbids.get_write_ptr();
 
-    const auto read_gate_up = [&](uint32_t e, uint32_t j) {
+    expert_team::Relay<team_size> relay(
+        sem_gu_ready, team_l1.gate_up_done, cbgu.get_write_ptr(), GU_TILES * weight_tile_bytes, in_team && rank == 0);
+    // block j of a unit (expert e, team unit ordinal k, p participants besides the leader)
+    const auto read_gate_up = [&](uint32_t e, uint32_t j, uint32_t k, uint32_t p) {
+        const uint32_t c = k * NUM_BLOCKS + j;
+        if (rank != 0) {
+            cbgu.reserve_back(GU_TILES);
+            relay.fetch(c, members[0], rank, cbgu.get_write_ptr());
+            cbgu.push_back(GU_TILES);
+            return;
+        }
+        if constexpr (team_size > 1) {
+            relay.claim(c, p);
+        }
         cbgu.reserve_back(GU_TILES);
         // gate's tiles, then up's: consecutive reads go to consecutive pages (DRAM banks) of one tensor
         const auto read_half = [&](const auto& acc, uint32_t u) {
@@ -152,31 +190,67 @@ void kernel_main() {
         read_half(gate_acc, 0);
         read_half(up_acc, 1);
         noc.async_read_barrier();
+        if constexpr (team_size > 1) {
+            relay.publish(members, p);
+        }
         cbgu.push_back(GU_TILES);
     };
 
-    if (dealer) {
-        hand_on(0, 0, 0, 0);  // no units here
-        work_queue::deal(slots_l1, num_cores, box_l1, work_queue::count_units<unit_tiles>(expert_tiles, num_experts));
+    if (dealer || !in_team) {
+        hand_on(0, 0, 0, 0, 0, 0);  // no units here
+        if (dealer) {  // the team leaders (slots 1, 1 + team_size, ...) request
+            work_queue::deal(
+                slots_l1,
+                num_cores,
+                box_l1,
+                work_queue::count_units<team_tiles>(expert_tiles, num_experts),
+                team_size,
+                num_teams);
+        }
         return;
     }
-    // A unit taken from the queue: local expert, first output row, row tiles, valid rows; its row ids in cb_row_ids.
+    // A unit: this core's share of a team unit: local expert, first output row, row tiles, valid rows, the team unit's
+    // ordinal and participants besides the leader; its row ids in cb_row_ids.
     struct Unit {
-        uint32_t e = 0, first = 0, mt = 0, rows = 0;
+        uint32_t e = 0, first = 0, mt = 0, rows = 0, k = 0, p = 0;
         volatile tt_l1_ptr uint32_t* ids = nullptr;
     };
     uint32_t local_next = 0;  // one core: no dealer, it takes every unit
-    // Takes the next unit and hands it on.
-    const auto take = [&](Unit& u) -> bool {
-        uint32_t off = 0;
-        if (!queue.at(num_cores > 1 ? client.take() : local_next++, u.e, off, u.mt)) {
-            return false;
+    uint32_t ordinal = 0;     // the leader's team units so far
+    // Takes the next unit with a share here (the leader forwards every team unit to its members) and hands it on:
+    // TAKEN, or END past the last unit. A member that does not block returns NONE when no forward is waiting: it must
+    // not wait for the next forward while it still has blocks of its current unit to read (the leader sends the next
+    // forward only after it read the first block of a later unit, which needs this member's earlier blocks read).
+    enum : uint32_t { NONE, TAKEN, END };
+    const auto take = [&](Unit& u, bool block) -> uint32_t {
+        while (true) {
+            uint32_t index = 0, k = 0, off = 0, mt_team = 0;
+            if (rank == 0) {
+                index = num_cores > 1 ? client.take() : local_next++;
+                k = ordinal++;
+                forward.send(members, team_size, index, k);
+            } else {
+                if (!block && !forward.waiting()) {
+                    return NONE;
+                }
+                index = forward.receive(members[0], k);
+            }
+            if (!queue.at(index, u.e, off, mt_team)) {
+                return END;
+            }
+            uint32_t start = 0;
+            expert_team::share<team_size>(mt_team, rank, start, u.mt);
+            if (u.mt == 0) {
+                continue;  // a small team unit: no share here
+            }
+            u.k = k;
+            u.p = expert_team::participants<team_size>(mt_team);
+            const uint32_t row0 = (off + start) * 32;
+            u.rows = expert_rows[u.e] - row0 < u.mt * 32 ? expert_rows[u.e] - row0 : u.mt * 32;
+            u.first = expert_first[u.e] + row0;
+            hand_on(u.e, u.first, u.mt, u.rows, u.k, u.p);
+            return TAKEN;
         }
-        const uint32_t row0 = off * 32;
-        u.rows = expert_rows[u.e] - row0 < u.mt * 32 ? expert_rows[u.e] - row0 : u.mt * 32;
-        u.first = expert_first[u.e] + row0;
-        hand_on(u.e, u.first, u.mt, u.rows);
-        return true;
     };
     // The unit's x row ids x_row_index[first ...], read from a 64-byte aligned start (over the previous unit's: its x
     // rows are gathered by then).
@@ -229,38 +303,45 @@ void kernel_main() {
     constexpr uint32_t PER_BLOCK = NUM_BLOCKS > 1 ? (unit_tiles + NUM_BLOCKS - 2) / (NUM_BLOCKS - 1) : unit_tiles;
     Unit units[2];
     uint32_t cur = 0;
-    bool have = take(units[cur]);
-    if (have) {
+    uint32_t have = take(units[cur], true);
+    if (have == TAKEN) {
         read_ids(units[cur]);
         for (uint32_t m = 0; m < units[cur].mt; ++m) {
             gather_x(units[cur], m);
         }
     }
-    while (have) {
+    while (have == TAKEN) {
         const Unit& u = units[cur];
         Unit& nx = units[cur ^ 1];
-        bool next = false;
+        uint32_t next = NONE;
         uint32_t gathered = 0;
         for (uint32_t j = 0; j < NUM_BLOCKS; ++j) {
-            read_gate_up(u.e, j);
-            if (j == 0) {
-                next = take(nx);
-                if (next) {
+            read_gate_up(u.e, j, u.k, u.p);
+            if (next == NONE) {  // the leader takes after the first block; a member once a forward is waiting
+                next = take(nx, false);
+                if (next == TAKEN) {
                     read_ids(nx);
                 }
             }
-            if (next) {
+            if (next == TAKEN) {
                 for (uint32_t i = 0; i < PER_BLOCK && gathered < nx.mt; ++i) {
                     gather_x(nx, gathered++);
                 }
             }
         }
-        while (next && gathered < nx.mt) {
+        if (next == NONE) {
+            next = take(nx, true);
+            if (next == TAKEN) {
+                read_ids(nx);
+            }
+        }
+        while (next == TAKEN && gathered < nx.mt) {
             gather_x(nx, gathered++);
         }
         have = next;
         cur ^= 1;
     }
-    hand_on(0, 0, 0, 0);  // no more units
+    hand_on(0, 0, 0, 0, 0, 0);  // no more units
     client.finish();
+    noc_async_atomic_barrier();
 }
