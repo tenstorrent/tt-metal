@@ -716,7 +716,7 @@ void debug_sanitize_noc_and_worker_addr(
     uint32_t alignment_mask = debug_sanitize_noc_addr(noc_id, noc_addr, worker_addr, len, multicast, dir, check_linked);
 
 #if defined(ARCH_QUASAR)
-    // Quasar-only: a NOC read whose destination is a local register can strand the response and stall L1
+    // AIHWE-6384: a NOC read whose destination is a local register can strand the response and stall L1
     // writes; reads must land in L1. Every register map sits at or above TT_LOCAL_TENSIX_REG_MAP_BASE_ADDR.
     if (dir == DEBUG_SANITIZE_NOC_READ && worker_addr + len > TT_LOCAL_TENSIX_REG_MAP_BASE_ADDR) {
         debug_sanitize_post_addr_and_hang(
