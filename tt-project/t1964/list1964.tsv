@@ -1,0 +1,24 @@
+v-short-f8-s43	t1964/wav/short-f8-s43.npy	-	-	voice	43	8	short	voice unshifted, pictures not offset
+v-long-f8-s43	t1964/wav/long-f8-s43.npy	-	-	voice	43	8	long	voice unshifted, pictures not offset
+v-short-f8-s46	t1964/wav/short-f8-s46.npy	-	-	voice	46	8	short	voice unshifted, pictures not offset
+v-long-f8-s46	t1964/wav/long-f8-s46.npy	-	-	voice	46	8	long	voice unshifted, pictures not offset
+v-short-sound-f8-s43	t1964/wav/short-sound-f8-s43.npy	-	-	voice	43	8	short-sound	voice unshifted, pictures not offset
+v-long-nosound-f8-s43	t1964/wav/long-nosound-f8-s43.npy	-	-	voice	43	8	long-nosound	voice unshifted, pictures not offset
+v-short-sound-f8-s46	t1964/wav/short-sound-f8-s46.npy	-	-	voice	46	8	short-sound	voice unshifted, pictures not offset
+v-long-nosound-f8-s46	t1964/wav/long-nosound-f8-s46.npy	-	-	voice	46	8	long-nosound	voice unshifted, pictures not offset
+v-short-f8-s44	t1964/wav/short-f8-s44.npy	-	-	voice	44	8	short	voice unshifted, pictures not offset
+v-long-f8-s44	t1964/wav/long-f8-s44.npy	-	-	voice	44	8	long	voice unshifted, pictures not offset
+v-short-sound-f8-s44	t1964/wav/short-sound-f8-s44.npy	-	-	voice	44	8	short-sound	voice unshifted, pictures not offset
+v-long-nosound-f8-s44	t1964/wav/long-nosound-f8-s44.npy	-	-	voice	44	8	long-nosound	voice unshifted, pictures not offset
+v-short-f4-s43	t1964/wav/short-f4-s43.npy	-	-	voice	43	4	short	voice unshifted, pictures not offset
+v-short-f4-s46	t1964/wav/short-f4-s46.npy	-	-	voice	46	4	short	voice unshifted, pictures not offset
+v-short-f4-s44	t1964/wav/short-f4-s44.npy	-	-	voice	44	4	short	voice unshifted, pictures not offset
+p-long-f8-s43	clips/e1949a/wav/p1-s43.npy	work/measures-e1949a.jsonl	p1-s43	plain	43	8	long	no voice
+p-long-f4-s43	clips/e1949b/wav/p1-s43.npy	work/measures-e1949b.jsonl	p1-s43	plain	43	4	long	no voice
+p-long-f8-s44	clips/e1949a/wav/p1-s44.npy	work/measures-e1949a.jsonl	p1-s44	plain	44	8	long	no voice
+p-long-f4-s44	clips/e1949b/wav/p1-s44.npy	work/measures-e1949b.jsonl	p1-s44	plain	44	4	long	no voice
+p-long-f8-s46	t1964/wav/p1f8-s46.npy	-	-	plain	46	8	long	no voice
+p-long-f4-s46	t1964/wav/p1f4-s46.npy	-	-	plain	46	4	long	no voice
+p-short-f4-s43	t1964/wav/p1sf4-s43.npy	-	-	plain	43	4	short	no voice
+p-short-f4-s44	t1964/wav/p1sf4-s44.npy	-	-	plain	44	4	short	no voice
+p-short-f4-s46	t1964/wav/p1sf4-s46.npy	-	-	plain	46	4	short	no voice
