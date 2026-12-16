@@ -419,6 +419,22 @@
   budget_type: unit
   category: data_movement
 
+# An over-read of an L1 index tensor (#69788) does not fault on silicon, so these cases run with the watcher, which
+# stops the device on the out-of-bounds NoC read.
+- name: ttnn slice index tensors in L1 (watcher)
+  cmd: |
+    export TT_METAL_WATCHER=1
+    pytest tests/ttnn/unit_tests/operations/data_movement/test_slice.py -k tensor_args_index_tensors_in_l1 -xv --timeout=300
+  skus:
+    wh_n150_civ2:
+      timeout: 10
+    bh_p150b_civ2:
+      timeout: 10
+  owner_id: U09BX3N0N95 # Mateusz Nowak
+  team: ttnn
+  budget_type: unit
+  category: data_movement
+
 - name: ttnn n300 ccl tests
   cmd: |
     pytest \
