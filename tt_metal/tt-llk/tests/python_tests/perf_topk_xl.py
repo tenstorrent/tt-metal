@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     DestSync,
@@ -20,7 +20,7 @@ from test_topk_xl import (
     _run_test_topk,
 )
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 
 def _perf_kwargs(perf_report, run_types, loop_factor, is_perf):

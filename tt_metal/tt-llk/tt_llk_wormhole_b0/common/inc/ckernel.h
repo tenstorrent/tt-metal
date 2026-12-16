@@ -757,6 +757,24 @@ inline void store_force(T &ref, U &&val)
     asm volatile("" : : "m"(ref));
 }
 
+#if defined(COMPILE_FOR_TRISC)
+// Record LEN instructions (the expansion of CALLABLE) into the replay buffer at START, also executing them when
+// EXEC is set. Same interface as Blackhole, which also disables instruction gathering around the record;
+// Wormhole has no gathering.
+enum ExecBool : bool
+{
+    NoExec,
+    Exec
+};
+
+template <ExecBool Exec = NoExec, typename Callable, typename... Args>
+[[gnu::always_inline, gnu::flatten]] inline void load_replay_buf(std::uint32_t start, std::uint32_t len, Callable &&callable, Args &&...args)
+{
+    TT_REPLAY(start, len, Exec, 1);
+    callable(std::forward<Args>(args)...);
+}
+#endif // defined(COMPILE_FOR_TRISC)
+
 /**
  * @brief Used to invalidate the RISCV core's DCache.
  * ** NOTE: Wormhole RISCs don't have a DCache, so this is a no-op, but exists for forward compatibility. **

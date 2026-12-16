@@ -22,8 +22,16 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.topk_tw
 
 pytestmark = [
     pytest.mark.use_module_device,
-    pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="topk_large_indices is Blackhole-only"),
+    pytest.mark.skipif(
+        not (ttnn.device.is_blackhole() or ttnn.device.is_wormhole_b0()),
+        reason="topk_large_indices runs on Wormhole and Blackhole",
+    ),
 ]
+
+# Two-level selection reads 64 B blocks straight into L1 slots, which needs 64 B DRAM alignment (Blackhole).
+TWO_LEVEL_BLACKHOLE_ONLY = pytest.mark.skipif(
+    not ttnn.device.is_blackhole(), reason="two-level selection needs 64 B DRAM alignment (Blackhole only)"
+)
 
 
 def _make_bf16_exact_input(num_rows: int, n: int) -> torch.Tensor:
@@ -288,6 +296,7 @@ TOPK_LARGE_INDICES_PRODUCTION_PERF_CONFIGS = [
     TOPK_LARGE_INDICES_PRODUCTION_PERF_CONFIGS,
     ids=[config[0] for config in TOPK_LARGE_INDICES_PRODUCTION_PERF_CONFIGS],
 )
+@pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="duration bands are Blackhole measurements")
 @pytest.mark.requires_host_iommu
 @skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
@@ -336,6 +345,7 @@ def test_topk_large_indices_production_perf_check(
     )
 
 
+@pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="duration bands are Blackhole measurements")
 @pytest.mark.requires_host_iommu
 @skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
@@ -1477,7 +1487,9 @@ def test_topk_large_indices_one_core_segmented_rows(device, k, num_chunks, tail_
         ("cores", 36 * 2048 - 7, 2048, False),  # a later segment of four chunks round-trips the accumulator through L1
         (3, 102400, 2048, False),  # halves of a row merged over the NoC
         ("cores+1", 36 * 2048 - 7, 2048, False),  # a whole row, then a held half, on the split body
-        (160, 131_072, 2048, True),  # two-level selection from block maxima, then also a single-level top-k
+        pytest.param(
+            160, 131_072, 2048, True, marks=TWO_LEVEL_BLACKHOLE_ONLY
+        ),  # two-level selection from block maxima, then also a single-level top-k
     ],
     ids=["seg_36_acc", "split_3", "whole_then_half", "two_level"],
 )
@@ -1851,6 +1863,7 @@ SHAPES = [
 
 
 @pytest.mark.parametrize("n,width,rows,columns", SHAPES)
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_matches_oracle(device, n, width, rows, columns):
     torch_input = generate("iid", rows, width, 11, n=n)
     out = _topk(device, torch_input, valid_length=n, sub_core_grids=_grid(device, columns))
@@ -1859,6 +1872,7 @@ def test_two_level_matches_oracle(device, n, width, rows, columns):
 
 
 @pytest.mark.parametrize("kind", GENERATORS)
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_generators(device, kind):
     rows, width, n = 8, 131_104, 131_090
     torch_input = generate(kind, rows, width, 5, n=n)
@@ -1876,6 +1890,7 @@ def test_two_level_generators(device, kind):
 @pytest.mark.parametrize(
     "n,members,first_span", [(524_272, (0, 10, 11, 12, 13, 20, 21, 31), 256), (1_048_576, (0, 15), 0)]
 )
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_staged_gather_patterns(device, n, members, first_span):
     rows, width = 2, (n + BLOCK - 1) // BLOCK * BLOCK + BLOCK
     span_blocks = 32 if n <= 8 * 2048 * BLOCK else 16
@@ -1899,6 +1914,7 @@ def test_two_level_staged_gather_patterns(device, n, members, first_span):
 
 
 @pytest.mark.parametrize("pattern", ["ties8", "exact_ties", "half_boundary"])
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_split_row_ties_order_as_a_whole_row(device, pattern):
     """A row halved across a core pair returns the same ordered indices, ties included, as on one core. In
     exact_ties, exactly 2048 keys, one per block, tie for the top, so each candidate half holds 1024 of the winners
@@ -1931,6 +1947,7 @@ def test_two_level_split_row_ties_order_as_a_whole_row(device, pattern):
 
 
 @pytest.mark.parametrize("n", [150_016, 300_000], ids=["3-maxima-chunks", "5-maxima-chunks"])
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_split_row_maxima_halves(device, n):
     """A split pair sorts half the row's maxima chunks each: 3 chunks are padded to 4 (two per core), 5 split 2 and 3.
     The split row returns the same ordered indices as on one core."""
@@ -1945,6 +1962,7 @@ def test_two_level_split_row_maxima_halves(device, n):
 
 
 @pytest.mark.parametrize("cutover", [FORCE_TWO_LEVEL, FORCE_SINGLE_LEVEL], ids=["two_level", "single_level"])
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_many_rows_per_core_and_new_buffers(device, cutover):
     """33 rows on one core, run in either mode. Entries past the valid blocks are larger than every real maximum, so
     reading past the bound picks wrong blocks. The second call hits the cache with new input and maxima tensors, which
@@ -1974,6 +1992,7 @@ def test_two_level_many_rows_per_core_and_new_buffers(device, cutover):
     assert entries[1] == entries[0], "the second call must reuse the cached program"
 
 
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_supplied_maxima_partial_last_block(device):
     """The caller's maxima are of whole blocks. With 65,537 valid keys the last block holds one, below the 2048 winners
     (one per block), and a stale key above them: its supplied maximum must not select it over a winner's block."""
@@ -1986,6 +2005,7 @@ def test_two_level_supplied_maxima_partial_last_block(device):
 
 
 @pytest.mark.parametrize("columns", [2, 4])
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_empty_row_is_sentinels(device, columns):
     """A real-token end of 0 searches nothing, and runs two-level whatever the cutover: every index is the sentinel.
     Two rows on two cores are whole rows, on four split rows."""
@@ -2002,6 +2022,7 @@ def test_two_level_empty_row_is_sentinels(device, columns):
     assert (_indices(out, rows) == 0xFFFFFFFF).all()
 
 
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_trace_crosses_cutover(device):
     """One captured program serves lengths on both sides of the cutover, in both directions, with both metadata
     words changing between replays. One row on two cores: a split row."""
@@ -2046,6 +2067,7 @@ def test_two_level_trace_crosses_cutover(device):
         ttnn.release_trace(device, trace_id)
 
 
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_and_single_level_programs_are_cached_apart(device):
     device.clear_program_cache()
     rows, width = 4, 131_072
@@ -2086,12 +2108,14 @@ REJECTED = {
 
 
 @pytest.mark.parametrize("case", REJECTED)
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_rejects(device, expect_error, case):
     message, call = REJECTED[case]
     with expect_error(RuntimeError, message):
         call(device)
 
 
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_k_below_2048(device):
     """k in (1024, 2048) runs the two-level program, which keeps 2048 blocks and returns the first k ranks."""
     rows, width, n, k = 2, 131_072, 100_000, 1536
@@ -2101,6 +2125,7 @@ def test_two_level_k_below_2048(device):
 
 
 @pytest.mark.parametrize("rows", [100, 90])
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_cores_with_several_rows(device, rows):
     """Several rows per core on 27 cores. 100 rows: 19 left over after three rounds, too many to pair, so four whole
     rows on some cores. 90 rows: 9 split rows on 9 pairs before three whole rows each; the first core of a pair joins
@@ -2111,6 +2136,7 @@ def test_two_level_cores_with_several_rows(device, rows):
     _check_rows(torch_input, _indices(out, rows), n, range(rows))
 
 
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_program_cache_keys_and_rebinding(device):
     """Widths sharing everything else get their own programs (the block flags and the maxima pitch follow the width);
     row counts of the same class share one. On a hit the program takes up the new input, output and maxima buffers:
@@ -2139,6 +2165,7 @@ def test_two_level_program_cache_keys_and_rebinding(device):
             assert a.buffer_address() != b.buffer_address()
 
 
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_largest_width(device):
     """The largest width, 2,097,152, searched whole: 32 maxima chunks, the largest block flags, and a winner in the
     last key."""
@@ -2151,6 +2178,7 @@ def test_two_level_largest_width(device):
 
 
 @pytest.mark.parametrize("winning_blocks", [2047, 2049, 8192])
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_winning_block_count_at_the_limit(device, winning_blocks):
     """The top value sits in exactly `winning_blocks` blocks: one fewer and one more than the 2048 blocks selected,
     and every block of the row."""
@@ -2164,6 +2192,7 @@ def test_two_level_winning_block_count_at_the_limit(device, winning_blocks):
 
 
 @pytest.mark.parametrize("offset", [-1, 0])
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_cutover_scalar_and_metadata_bounds(device, offset):
     """Lengths either side of a cutover: a scalar bound and a metadata bound (an offset length capped by a valid end)
     return the same ordered indices, run after run."""
@@ -2201,6 +2230,7 @@ def test_two_level_cutover_scalar_and_metadata_bounds(device, offset):
     [(1_048_576, 12, ttnn.NOC.NOC_0), (524_304, 11, ttnn.NOC.NOC_1)],
     ids=["1M-108", "524304-99-noc1"],
 )
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_long_rows(device, n, columns, noc):
     """The production long rows on the 108- and 99-core top-k grids, one a length 16 past a block boundary read over
     NoC 1."""
@@ -2218,6 +2248,7 @@ def test_two_level_long_rows(device, n, columns, noc):
 
 
 @pytest.mark.parametrize("n", [1_500, 3_000])
+@TWO_LEVEL_BLACKHOLE_ONLY
 def test_two_level_program_short_single_level_rows(device, n):
     """A two-level program running single-level on rows of one or two chunks, with split pairs, in scalar mode."""
     rows, width = 3, 131_072

@@ -27,7 +27,7 @@ from models.common.sampling.generator import (
 )
 from models.common.sampling.tt_log_probs import MAX_TOP_LOGPROBS, LogProbsResult
 from models.common.sampling.tt_sampling import format_grammar_bitmask
-from models.common.utility_functions import comp_pcc, is_blackhole
+from models.common.utility_functions import comp_pcc, is_blackhole, is_wormhole_b0
 from models.common.warmup.warmup_utils import WarmupForwardMixin
 
 
@@ -2444,10 +2444,10 @@ def test_topk_authoritative_route_decision(mesh_device, shape, k, expected):
     x = ttnn.from_torch(
         torch.zeros(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device
     )
-    # Routing is Blackhole-only: off-BH the predicate short-circuits to False,
+    # Routing runs on Wormhole and Blackhole only: elsewhere the predicate short-circuits to False,
     # so every cell's expectation collapses to False there (still asserted --
-    # this doubles as off-BH never-routes coverage).
-    expected_here = expected and ttnn.device.is_blackhole(mesh_device)
+    # this doubles as never-routes coverage on other architectures).
+    expected_here = expected and (ttnn.device.is_blackhole(mesh_device) or ttnn.device.is_wormhole_b0(mesh_device))
     assert topk_would_route_to_large_indices(x, k) is expected_here
     ttnn.deallocate(x)
 
@@ -2511,7 +2511,9 @@ def test_ttsampling_greedy_tied_max_picks_lowest_index(vocab_size, mesh_device):
     )
 
 
-@pytest.mark.skipif(not is_blackhole(), reason="topk_large_indices routing is Blackhole-only")
+@pytest.mark.skipif(
+    not (is_blackhole() or is_wormhole_b0()), reason="topk_large_indices routing runs on Wormhole and Blackhole only"
+)
 @pytest.mark.parametrize(
     "vocab_size",
     [
@@ -2598,7 +2600,9 @@ def _routed_single_device_args(mesh_device, vocab_size, max_top_k=32, max_batch_
     return args
 
 
-@pytest.mark.skipif(not is_blackhole(), reason="topk_large_indices routing is Blackhole-only")
+@pytest.mark.skipif(
+    not (is_blackhole() or is_wormhole_b0()), reason="topk_large_indices routing runs on Wormhole and Blackhole only"
+)
 @pytest.mark.parametrize("vocab_size", [pytest.param(128256, id="v128256")])
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 def test_ttsampling_routed_full_row_random_sampling_stays_in_top_k(vocab_size, mesh_device):
@@ -2660,7 +2664,9 @@ def test_ttsampling_routed_full_row_random_sampling_stays_in_top_k(vocab_size, m
     assert len(set(tokens.tolist())) > 1, f"all {batch_size} random users drew the same token {int(tokens[0])}"
 
 
-@pytest.mark.skipif(not is_blackhole(), reason="topk_large_indices routing is Blackhole-only")
+@pytest.mark.skipif(
+    not (is_blackhole() or is_wormhole_b0()), reason="topk_large_indices routing runs on Wormhole and Blackhole only"
+)
 @pytest.mark.parametrize(
     "vocab_size",
     [pytest.param(128256, id="v128256"), pytest.param(50304, id="v50304")],
@@ -2720,7 +2726,9 @@ def test_ttsampling_routed_full_row_matches_chunked_path(vocab_size, mesh_device
     )
 
 
-@pytest.mark.skipif(not is_blackhole(), reason="topk_large_indices routing is Blackhole-only")
+@pytest.mark.skipif(
+    not (is_blackhole() or is_wormhole_b0()), reason="topk_large_indices routing runs on Wormhole and Blackhole only"
+)
 @pytest.mark.parametrize("vocab_size", [pytest.param(128256, id="v128256")])
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 def test_ttsampling_routed_full_row_resolves_tie_plateau_wider_than_shard_k(vocab_size, mesh_device):

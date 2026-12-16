@@ -1392,7 +1392,7 @@ class TTSampling(LightweightModule):
         logits_for_log_probs = x_bf16 if raw_log_prob_logits is None else raw_log_prob_logits
 
         # The single-device split below exists only because the stock top-k factories cap
-        # out near 64K columns. When ttnn.topk would take the Blackhole topk_large_indices
+        # out near 64K columns. When ttnn.topk would take the topk_large_indices
         # composite for the FULL row, the authoritative C++ route query lets one call
         # replace the split/per-chunk-topk/offset-add/concat pipeline; its indices are
         # already global vocab positions. Calls constrained to a sub-grid never relax.
@@ -1424,7 +1424,7 @@ class TTSampling(LightweightModule):
             topk_indices_list = []
 
             # Drop stable=True ONLY when the authoritative C++ route query says
-            # ttnn.topk will take the Blackhole topk_large_indices composite for
+            # ttnn.topk will take the topk_large_indices composite for
             # these halves once the custom arguments are absent.
             # Sampling opts out of stable topk for decode perf (_topk_stable is
             # False): these chunks route to the single-core factory,
@@ -1478,7 +1478,7 @@ class TTSampling(LightweightModule):
                 )
             # Perform local top-k on each device. Drop stable=True ONLY when the
             # authoritative C++ route query says the relaxed call will take the
-            # Blackhole topk_large_indices composite -- sampling keeps every call
+            # topk_large_indices composite -- sampling keeps every call
             # unstable (_topk_stable is False): this multicore-eligible call would
             # usually get the ~free fused-key stable engine, but the greedy
             # guarantee must hold on ALL routes (see _topk_stable), and

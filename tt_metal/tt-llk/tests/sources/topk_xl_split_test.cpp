@@ -4,7 +4,7 @@
 //
 // topk_xl_test.cpp's fused K = 512, 1024 and 2048 rows with each chunk split across MATH and PACK (sfpu/experimental/ckernel_sfpu_topk_xl_split.h);
 // it must pack the same result bit for bit. It reads TOPK_XL_K, FUSED_E2E, NUM_CHUNKS, TAIL_ELEMENTS, NUM_ROWS, SEG_BASE, FIRST_CHUNK and ASCENDING (the
-// direction of the last chunk's rebuild); the other TOPK_XL parameters must stay at their defaults. Blackhole only.
+// direction of the last chunk's rebuild); the other TOPK_XL parameters must stay at their defaults. Wormhole and Blackhole.
 
 #include <cstdint>
 

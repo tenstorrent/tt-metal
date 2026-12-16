@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """
-SFPU topk_xl test (Blackhole).
+SFPU topk_xl test (Wormhole, Blackhole).
 
 Input:  flat bf16 elements (elt a is at L1[2*a]).
 Output: per row, slot0's value tiles, then slot0's index tiles, as uint32.
@@ -13,7 +13,7 @@ Output: per row, slot0's value tiles, then slot0's index tiles, as uint32.
 # For the sake of exactness, SrcA stimuli are built by hand.
 # helpers.stimuli_generator is very awkward for these tests.
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import TopKXLGolden, get_golden_generator
 from helpers.llk_params import (
@@ -37,7 +37,7 @@ from helpers.test_variant_parameters import (
 )
 from helpers.utils import passed_test
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 ELEMENTS_PER_TILE = 1024
 FACE_DIM = 16  # a tile is a 2x2 grid of 16x16 faces

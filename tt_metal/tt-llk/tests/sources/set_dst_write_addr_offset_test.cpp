@@ -4,7 +4,7 @@
 
 // Behaviour test for the shared sort-SFPU helper set_dst_write_addr_offset
 // (sfpu/experimental/ckernel_sfpu_set_dst_write_addr_offset.h, extracted by tt-metal
-// #52713) -- Blackhole only.
+// #52713) -- Wormhole and Blackhole.
 //
 // Why this exists separately from sort_headers_coexist_test.cpp: that test proves the two
 // sort headers COMPILE in one translation unit and deliberately asserts nothing about the

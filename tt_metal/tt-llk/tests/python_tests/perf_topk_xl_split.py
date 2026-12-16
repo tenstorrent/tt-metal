@@ -5,11 +5,11 @@ import pytest
 
 # Import under a non-test name. pytest collects every test* binding in this module.
 import test_topk_xl_split as topk_split
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 
 def _recorded_key(case):

@@ -198,12 +198,12 @@ std::vector<Tensor> post_topk_transform_tensor(
 }
 
 // ---------------------------------------------------------------------------
-// Large-k routing onto ttnn::experimental::topk_large_indices (Blackhole)
+// Large-k routing onto ttnn::experimental::topk_large_indices (Wormhole, Blackhole)
 // ---------------------------------------------------------------------------
 //
 // The device op's multi-core bitonic path is gated at k <= 64 (plus pow2 width
 // and width < 65536), so every larger k runs the single-core factory: k=512 at
-// W=65536 measures ~158 ms on one core. topk_large_indices is a Blackhole-only
+// W=65536 measures ~158 ms on one core. topk_large_indices is a Wormhole/Blackhole
 // multi-core top-k that has NONE of those gates (arbitrary width up to 2^30,
 // k up to 2048; internally it splits rows across the grid when rows exceed it
 // and fuses segment merges inside a row), but returns only UINT32 row-major
@@ -364,7 +364,8 @@ bool should_route_to_topk_large_indices(
     if (transformed_tensor.memory_config().is_sharded()) {
         return false;
     }
-    if (transformed_tensor.device()->arch() != tt::ARCH::BLACKHOLE) {
+    const tt::ARCH arch = transformed_tensor.device()->arch();
+    if (arch != tt::ARCH::BLACKHOLE && arch != tt::ARCH::WORMHOLE_B0) {
         return false;
     }
     const uint32_t width = transformed_tensor.logical_shape()[-1];
@@ -646,7 +647,7 @@ std::vector<Tensor> topk(
     // Rank normalization - convert to 4D tensor format
     Tensor transformed_tensor = ::reduction_common::transform_to_4d_tensor(transposed_tensor, is_rank_le_4d);
 
-    // Blackhole routing onto ttnn::experimental::topk_large_indices covers
+    // Routing onto ttnn::experimental::topk_large_indices covers
     // two regions where the composite measures faster than the device op:
     // k in (64, 2048] (above the device op's multi-core k <= 64 gate), and
     // k <= 64 calls whose padded width is >= small_k_route_min_padded_width

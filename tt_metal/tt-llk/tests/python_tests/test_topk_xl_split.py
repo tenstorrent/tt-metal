@@ -4,7 +4,7 @@
 
 import pytest
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     DestAccumulation,
@@ -30,7 +30,7 @@ from test_topk_xl import (
     _positional_rank,
 )
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 FP32_FORMATS = InputOutputFormat(DataFormat.Float32, DataFormat.UInt32)
 

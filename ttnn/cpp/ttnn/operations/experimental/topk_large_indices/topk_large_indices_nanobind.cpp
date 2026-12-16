@@ -17,7 +17,7 @@ void bind_topk_large_indices(nb::module_& mod) {
         mod,
         R"doc(
         Experimental Top-K over the last dimension of a row-major BFLOAT16 tensor.
-        This op is Blackhole-only.
+        This op runs on Wormhole and Blackhole.
 
         Returns a ROW_MAJOR UINT32 tensor containing sorted descending top-k indices.
         The output shape matches the input shape except that the last dimension is k.
@@ -33,7 +33,7 @@ void bind_topk_large_indices(nb::module_& mod) {
             * the internal LLK window is snapped to 512, 1024, or 2048 elements.
 
         Input tensor constraints:
-            * the input tensor must be allocated on a Blackhole device;
+            * the input tensor must be allocated on a Wormhole or Blackhole device;
             * rank must be >= 1;
             * all leading dimensions are flattened into independent rows;
             * the flattened leading-dimension row count must fit in uint32_t;
@@ -58,7 +58,7 @@ void bind_topk_large_indices(nb::module_& mod) {
         NoC selection:
             * ``dram_read_noc`` picks the NoC the reader streams the input rows from DRAM on;
               the writer (k indices per row, plus the row-split survivor hand-off) takes the other one;
-            * defaults to the arch's preferred DRAM-read NoC (NOC_0 on Blackhole);
+            * defaults to the arch's preferred DRAM-read NoC (NOC_0 on Wormhole and Blackhole);
             * use it when another program runs alongside on a different subdevice and loads one NoC
               heavily, so the two do not contend; it participates in the program-cache key.
 
@@ -82,6 +82,7 @@ void bind_topk_large_indices(nb::module_& mod) {
                 levels: the top 2048 blocks by their maxima, then the exact top k among the keys of those blocks. The
                 result has the same values as single-level selection; which of several tied keys is returned may
                 differ. Needs k in (1024, 2048] and a last dimension in [65568, 2097152] that is a multiple of 32.
+                Blackhole only: its reads need 64 B DRAM alignment.
                 Only the first ceil(search_length/32) entries of each row are read.
             two_level_cutover: optional int (default 0), with block_max_tensor: rows whose search length is below it
                 run single-level. Decided on device, so a traced replay follows it. An empty row always runs

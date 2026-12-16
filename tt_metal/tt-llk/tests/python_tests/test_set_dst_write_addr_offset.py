@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Behaviour test for ``set_dst_write_addr_offset`` (Blackhole only).
+Behaviour test for ``set_dst_write_addr_offset`` (Wormhole, Blackhole).
 
 tt-metal #52713 extracted this helper out of ``ckernel_sfpu_topk_xl.h`` and
 ``ckernel_sfpu_deepseek_top32_rm.h`` into
@@ -52,7 +52,7 @@ tripping one mid-kernel risks leaving the device wedged for whatever runs next.
 
 import pytest
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.constraints import skip_if_32bit_input_without_dest_acc
 from helpers.format_config import DataFormat
 from helpers.golden_generators import DataCopyGolden, get_golden_generator
@@ -64,7 +64,7 @@ from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import DST_WRITE_ADDR_OFFSET, PACK_NUM_TILES
 from helpers.utils import passed_test
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 # Same-in-same-out: this test is about a Dst address, not format conversion.
 FORMATS = input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True)

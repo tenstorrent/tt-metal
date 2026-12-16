@@ -13,18 +13,18 @@
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/common.h"
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 // Self-guards its own MATH and PACK sections, so one include serves all three threads.
 #include "sfpu/experimental/ckernel_sfpu_topk_xl_split.h"
 #endif
 #include "api/compute/tile_move_copy.h"
 #ifdef TRISC_UNPACK
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "experimental/llk_unpack_A_topk_xl_copy_api.h"
 #endif
 #endif
 #ifdef TRISC_MATH
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "experimental/llk_math_topk_xl_copy_api.h"
 #include "experimental/llk_sfpu/llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
@@ -33,7 +33,7 @@
 #endif
 #endif
 #ifdef TRISC_PACK
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "experimental/llk_sfpu/llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
 #endif
@@ -217,7 +217,7 @@ ALWI void topk_xl_init() {
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_init<K, fused>()));
 }
 
-#ifdef ARCH_BLACKHOLE  // the topk_xl copy LLKs exist on Blackhole only
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)  // the topk_xl copy LLKs exist on Wormhole and Blackhole only
 /**
  * Initialize unpack/math state for topk_xl_copy_tile.
  */
@@ -334,7 +334,7 @@ ALWI void topk_xl_copy_tile_math(
         MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
     }
 }
-#endif  // ARCH_BLACKHOLE
+#endif  // ARCH_BLACKHOLE || ARCH_WORMHOLE
 
 ALWI void topk_xl_unpack_set_srcb_dummy_valid() { UNPACK((llk_unpack_set_srcb_dummy_valid())); }
 
@@ -655,7 +655,7 @@ ALWI void topk_large_indices_mark_neginf_indices(std::uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices<K>(idst)));
 }
 
-#ifdef ARCH_BLACKHOLE  // Quasar has no pack-thread SFPU to split a row onto
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)  // Quasar has no pack-thread SFPU to split a row onto
 // Thread-agnostic prefetch eligibility query; callable from code compiled for all three threads.
 template <std::uint32_t K>
 ALWI bool topk_xl_split_can_prefetch(std::uint32_t num_chunks) {
@@ -726,7 +726,7 @@ template <bool fp32_dest_acc>
 ALWI void topk_xl_split_release_dest_bank0() {
     PACK((topk_xl_split::release_dest_bank0<fp32_dest_acc>()));
 }
-#endif  // ARCH_BLACKHOLE
+#endif  // ARCH_BLACKHOLE || ARCH_WORMHOLE
 
 // END TOPK_LARGE_INDICES ADDITION: row-major UINT32 index split compute API.
 

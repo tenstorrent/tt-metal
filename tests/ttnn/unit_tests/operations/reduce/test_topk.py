@@ -912,7 +912,7 @@ def test_topk_multicore_values_beyond_first_tile_row(num_rows, largest, device):
 # (input[index] == value, in-range, unique), never index-order equality.
 # ---------------------------------------------------------------------------
 
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 
 
 def run_topk_large_k_routed_test(N, C, H, W, k, device):
@@ -953,7 +953,8 @@ def run_topk_large_k_routed_test(N, C, H, W, k, device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="large-k routing runs on Wormhole and Blackhole only; stock single-core takes minutes at these shapes",
 )
 @pytest.mark.parametrize("k", [96, 128, 256, 512, 1024, 2048])
 @pytest.mark.parametrize("W", [8192, 32768, 65536, 131072])
@@ -964,7 +965,8 @@ def test_topk_large_k_routed(k, W, device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="large-k routing runs on Wormhole and Blackhole only; stock single-core takes minutes at these shapes",
 )
 @pytest.mark.parametrize("k", [512, 2048])
 def test_topk_large_k_routed_non_pow2_width(k, device):
@@ -974,7 +976,8 @@ def test_topk_large_k_routed_non_pow2_width(k, device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="large-k routing runs on Wormhole and Blackhole only; stock single-core takes minutes at these shapes",
 )
 @pytest.mark.parametrize("W", [262144, 524288])
 @pytest.mark.parametrize("k", [1536, 2048])
@@ -988,7 +991,8 @@ def test_topk_large_k_routed_wide(k, W, device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="large-k routing runs on Wormhole and Blackhole only; stock single-core takes minutes at these shapes",
 )
 def test_topk_large_k_routed_ragged_shape(device):
     # H=30 and W=4999, neither a multiple of 32: the fused topk_route_prep
@@ -1000,7 +1004,8 @@ def test_topk_large_k_routed_ragged_shape(device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="large-k routing runs on Wormhole and Blackhole only; stock single-core takes minutes at these shapes",
 )
 def test_topk_large_k_routed_ragged_tall(device):
     # TALL ragged: enough tile-rows that cores own MULTIPLE prep blocks
@@ -1012,7 +1017,8 @@ def test_topk_large_k_routed_ragged_tall(device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="large-k routing runs on Wormhole and Blackhole only; stock single-core takes minutes at these shapes",
 )
 def test_topk_large_k_routed_single_row(device):
     # A single logical row engages topk_large_indices' column-parallel
@@ -1021,7 +1027,8 @@ def test_topk_large_k_routed_single_row(device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="large-k routing runs on Wormhole and Blackhole only; stock single-core takes minutes at these shapes",
 )
 @pytest.mark.parametrize("W", (UINT16_MAX + 1, W_NEEDS_UINT32), ids=("w65536_u16", "w65568_u32"))
 def test_topk_large_k_routed_neginf_lanes(W, device):
@@ -1065,7 +1072,10 @@ def test_topk_large_k_routed_neginf_lanes(W, device):
     assert torch_indices[..., :finite_count].max() < finite_count
 
 
-@pytest.mark.skipif(not is_blackhole(), reason="fallback-path guards mirror the Blackhole routing predicate")
+@pytest.mark.skipif(
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="fallback-path guards mirror the Wormhole/Blackhole routing predicate",
+)
 def test_topk_large_k_routing_fallbacks(device):
     # Shapes/args just OUTSIDE the routing predicate must keep the stock
     # (device-op) path and stay correct. Kept at W=8192 so the stock
@@ -1093,7 +1103,8 @@ def test_topk_large_k_routing_fallbacks(device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="large-k routing runs on Wormhole and Blackhole only; stock single-core takes minutes at these shapes",
 )
 def test_topk_routed_k_not_multiple_of_16(device):
     # k=100 exercises the routed k % 16 != 0 tail: topk_large_indices
@@ -1105,7 +1116,8 @@ def test_topk_routed_k_not_multiple_of_16(device):
 
 
 @pytest.mark.skipif(
-    not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="large-k routing runs on Wormhole and Blackhole only; stock single-core takes minutes at these shapes",
 )
 def test_topk_large_k_routed_multi_tile_rows(device):
     # H=96 (3 row-tiles) x C=2 batches: topk_route_finish decomposes its work
@@ -1116,7 +1128,9 @@ def test_topk_large_k_routed_multi_tile_rows(device):
     run_topk_large_k_routed_test(1, 2, 96, 8192, 96, device)
 
 
-@pytest.mark.skipif(not is_blackhole(), reason="routing predicate is Blackhole-only")
+@pytest.mark.skipif(
+    not (is_blackhole() or is_wormhole_b0()), reason="routing predicate covers Wormhole and Blackhole only"
+)
 def test_topk_large_k_routing_engages(device):
     # Guards the routing predicate itself: outputs alone are also satisfied
     # by the stock path, so a silently narrowed predicate would demote the

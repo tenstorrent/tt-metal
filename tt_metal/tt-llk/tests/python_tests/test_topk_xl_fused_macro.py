@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Correctness gates for the FUSED topk_xl SFPLOADMACRO step groups (Blackhole).
+"""Correctness gates for the FUSED topk_xl SFPLOADMACRO step groups (Wormhole, Blackhole).
 
 The fused local sort, merge and rebuild use SFPLOADMACRO by default (opt-out:
 ``DISABLE_TOPK_XL_SFPLOADMACRO``). A schedule that is wrong only in timing
@@ -17,13 +17,13 @@ cannot express, in the shape of ``test_topk_xl_unfused_macro.py``:
 """
 
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.llk_params import TopKXLSortMode
 from helpers.param_config import parametrize
 from test_topk_xl import _check, _variant
 from test_topk_xl_unfused_macro import TOPK_XL_MACRO_KNOBS
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 
 def _e2e(K, blaze_compat=False, **knobs):

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Correctness gates for the UNFUSED topk_xl SFPLOADMACRO port (Blackhole).
+"""Correctness gates for the UNFUSED topk_xl SFPLOADMACRO port (Wormhole, Blackhole).
 
 ``ckernel_sfpu_topk_xl.h`` now macro-schedules the unfused merge body and the
 unfused rebuild's single-level stride-64/32/16 bodies BY DEFAULT (opt-out:
@@ -37,7 +37,7 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
@@ -67,7 +67,7 @@ from test_topk_xl import (
     _tiles_per_sequence,
 )
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 
 @dataclass

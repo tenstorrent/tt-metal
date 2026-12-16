@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // SFPU topk_xl test: bitonic sort / merge / rebuild top-K for K = 512, 1024, 2048.
-// Blackhole-only.
+// Wormhole and Blackhole.
 //
 // This test covers every LLK referenced by the Metal topk_xl headers
 // (llk_api/experimental/llk_{unpack_A,math}_topk_xl_copy_api.h and
