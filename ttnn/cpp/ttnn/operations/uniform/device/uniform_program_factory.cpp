@@ -9,11 +9,11 @@
 #include <string>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "uniform_device_operation.hpp"
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 namespace ttnn::operations::uniform {
 
@@ -26,8 +26,7 @@ std::uniform_int_distribution<int32_t> distribution(1, std::numeric_limits<int32
 
 uint32_t get_random_seed() { return distribution(rng); }
 
-// Work split used by create_descriptor (cache miss) and override_runtime_arguments (cache hit) so
-// both derive the identical core list.
+// Work split of the cache-miss build.
 struct UniformWorkSplit {
     uint32_t num_cores = 0;
     CoreRangeSet all_cores;
@@ -54,8 +53,7 @@ UniformWorkSplit uniform_work_split(Tensor& output) {
         std::move(cores)};
 }
 
-// Per-core work assignment, single-sourced so create_descriptor and override_runtime_arguments can
-// never drift on core-group selection or tile_offset accumulation.
+// Per-core work assignment: core-group selection and tile_offset accumulation.
 struct UniformCoreWork {
     CoreCoord core;
     uint32_t units_per_core;
@@ -103,14 +101,18 @@ static constexpr const char* WRITER_KERNEL_PATH = "ttnn/cpp/ttnn/operations/unif
 static constexpr const char* COMPUTE_KERNEL_PATH =
     "ttnn/cpp/ttnn/operations/uniform/device/kernels/compute_uniform.cpp";
 
-ProgramDescriptor UniformDeviceOperation::UniformProgramFactory::create_descriptor(
+static const KernelSpecName WRITER{"writer"};
+static const KernelSpecName COMPUTE{"compute"};
+static const DFBSpecName OUTPUT_DFB{"out"};
+static const TensorParamName OUTPUT{"output"};
+
+ttnn::device_operation::ProgramArtifacts UniformDeviceOperation::UniformProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& /*tensor_args*/,
     tensor_return_value_t& output) {
     MeshDevice* device = output.device();
     const auto ws = uniform_work_split(output);
     const auto& all_cores = ws.all_cores;
-    const auto num_cores_total = ws.cores.size();
 
     DataType output_dtype = output.dtype();
     auto out_data_format = datatype_to_dataformat_converter(output_dtype);
@@ -118,109 +120,114 @@ ProgramDescriptor UniformDeviceOperation::UniformProgramFactory::create_descript
 
     constexpr uint32_t output_num_tiles = 2;
 
-    constexpr uint32_t output_cb_id = CBIndex::c_24;
-
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(device->arch(), operation_attributes.compute_kernel_config);
 
-    ProgramDescriptor desc;
+    ProgramSpec spec;
+    spec.name = "uniform";
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
 
     // Keep the SFPU destination in FP32, then let the packer perform the
-    // destination-format conversion while writing this CB. In particular,
+    // destination-format conversion while writing this DFB. In particular,
     // FP32-to-BF16 rounding is handled in hardware instead of by a scalar
     // conversion loop in the writer kernel.
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = output_num_tiles * dtype_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = output_cb_id,
-            .data_format = out_data_format,
-            .page_size = dtype_tile_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUTPUT_DFB,
+        .entry_size = dtype_tile_size,
+        .num_entries = output_num_tiles,
+        .data_format_metadata = out_data_format,
     });
 
-    // Writer kernel
-    KernelDescriptor::CompileTimeArgs writer_ct_args{output_cb_id};
-    TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct_args);
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = WRITER,
+        .source = WRITER_KERNEL_PATH,
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = OUTPUT_DFB,
+            .accessor_name = "out",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        }},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"start_id", "num_tiles"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    });
 
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source = WRITER_KERNEL_PATH;
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_ct_args);
-    writer_desc.config = WriterConfigDescriptor{};
-    writer_desc.runtime_args.reserve(num_cores_total);
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = COMPUTE,
+        .source = COMPUTE_KERNEL_PATH,
+        // Legacy compute kernels default to -O3; Metal 2.0 defaults every kernel to -O2.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = OUTPUT_DFB,
+            .accessor_name = "out",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        }},
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"start_id", "num_tiles"},
+                .common_runtime_arg_names = {"seed", "lower_bound", "upper_bound", "device_tile_offset"},
+            },
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = math_fidelity,
+                .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
+                // Retain generated values in FP32 until packing so reduced destination
+                // precision cannot cross the validated inclusive bounds.
+                .enable_32_bit_dest = true,
+                .double_buffer_dest = !dst_full_sync_en,
+            },
+    });
 
-    // Compute kernel
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source = COMPUTE_KERNEL_PATH;
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_cores;
-    compute_desc.compile_time_args = {output_cb_id};
-    compute_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        // Retain generated values in FP32 until packing so reduced destination
-        // precision cannot cross the validated inclusive bounds.
-        .fp32_dest_acc_en = true,
-        .dst_full_sync_en = dst_full_sync_en,
-        .math_approx_mode = math_approx_mode,
-    };
-    compute_desc.runtime_args.reserve(num_cores_total);
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "uniform",
+        .kernels = {WRITER, COMPUTE},
+        .target_nodes = all_cores,
+    });
 
-    // Runtime args per core
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+
+    // Seed/range bounds are DYNAMIC (excluded from compute_program_hash): set here for the
+    // cache-miss build, re-applied on every cache hit by override_runtime_arguments().
     const auto [lower_bound_bits, upper_bound_bits] = uniform_range(operation_attributes);
+    compute_run_args.common_runtime_arg_values = {
+        {"seed", uniform_stream_seed(operation_attributes)},
+        {"lower_bound", lower_bound_bits},
+        {"upper_bound", upper_bound_bits},
+        {"device_tile_offset", 0u}};
 
-    const uint32_t seed = uniform_stream_seed(operation_attributes);
-    const auto layout = uniform_core_layout(ws);
-    for (const auto& [core, units_per_core, tile_offset] : layout) {
-        // Seed/range bounds are DYNAMIC (excluded from compute_program_hash): baked here for the
-        // cache-miss build, re-applied on every cache hit by override_runtime_arguments().
-        compute_desc.runtime_args.emplace_back(
-            core,
-            KernelDescriptor::CoreRuntimeArgs{seed, lower_bound_bits, upper_bound_bits, tile_offset, units_per_core});
-
-        writer_desc.emplace_runtime_args(core, {output.mesh_tensor(), tile_offset, units_per_core});
+    for (const auto& [core, units_per_core, tile_offset] : uniform_core_layout(ws)) {
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values, core, {{"start_id", tile_offset}, {"num_tiles", units_per_core}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values, core, {{"start_id", tile_offset}, {"num_tiles", units_per_core}});
     }
 
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc));
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(writer_run_args), std::move(compute_run_args)};
+    run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
 
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
-void UniformDeviceOperation::UniformProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+ProgramRunArgs UniformDeviceOperation::UniformProgramFactory::override_runtime_arguments(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& /*tensor_args*/,
     tensor_return_value_t& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // Patch the cached program in place: no descriptor rebuild. Per-dispatch state is the compute
-    // kernel's seed/bounds (hash-excluded) and the writer's output address — override supersedes
-    // resolve_bindings, so the address is ours to re-apply. tile_offset/units_per_core come from the
-    // same shared work-split helpers create_descriptor uses, so the slots cannot drift.
-    // Kernel push order in create_descriptor: writer 0, compute 1. No globally-allocated CBs.
-    constexpr uint32_t writer_kernel_idx = 0;
-    constexpr uint32_t compute_kernel_idx = 1;
-
+    // Per-dispatch state is the compute kernel's seed/bounds (hash-excluded common args) and the output binding,
+    // which the override must re-supply. The per-core args derive from the hashed output spec, so the cache-miss
+    // values are kept.
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
     const auto [lower_bound_bits, upper_bound_bits] = uniform_range(operation_attributes);
-    const uint32_t out_addr = output.mesh_buffer().address();
+    compute_run_args.common_runtime_arg_values = {
+        {"seed", uniform_stream_seed(operation_attributes)},
+        {"lower_bound", lower_bound_bits},
+        {"upper_bound", upper_bound_bits}};
 
-    const auto ws = uniform_work_split(output);
-    const uint32_t seed = uniform_stream_seed(operation_attributes);
-    const auto layout = uniform_core_layout(ws);
-    for (const auto& [core, units_per_core, tile_offset] : layout) {
-        auto& compute_args = GetRuntimeArgs(program, compute_kernel_idx, core);
-        compute_args[0] = seed;
-        compute_args[1] = lower_bound_bits;
-        compute_args[2] = upper_bound_bits;
-        compute_args[3] = tile_offset;
-        compute_args[4] = units_per_core;
-
-        auto& writer_args = GetRuntimeArgs(program, writer_kernel_idx, core);
-        writer_args[0] = out_addr;
-        writer_args[1] = tile_offset;
-        writer_args[2] = units_per_core;
-    }
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(compute_run_args)};
+    run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
+    return run_args;
 }
 
 }  // namespace ttnn::operations::uniform
