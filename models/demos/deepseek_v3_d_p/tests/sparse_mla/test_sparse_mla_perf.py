@@ -88,8 +88,8 @@ _TARGETS_MS = {
     "LoudBox": {
         # With a populated, seeded synthetic prefix.
         "kimi_k3_1": (1.65, 1.60, 2.96, 2.89),
-        "glm_5_3": (1.68, 1.48, 3.02, 2.84),
-        "glm_5_3-no_indexer": (1.24, 1.23, 2.16, 2.16),
+        "glm_5_3": (1.37, 1.31, 2.64, 2.57),
+        "glm_5_3-no_indexer": (1.18, 1.13, 2.16, 2.05),
     },
 }
 # Subtorus cases with host or run variation above the default margin, keyed by
