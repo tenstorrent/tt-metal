@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// Quasar 2.0 LLK pack untilize: same names and signatures as Blackhole's experimental/2_0/llk_pack_untilize.h.
+// Dest -> row-major L1 (Pack0, fixed buffer-descriptor id).
+
+#include <cstdint>
+
+#include "experimental/2_0/llk_hw_configure.h"
+#include "llk_pack_untilize_api.h"
+
+/**
+ * @brief Init for untilizing `block_ct_dim`-tile blocks of a `full_ct_dim`-tile-wide row: Pack0 descriptor at
+ * `l1_base`, packer formats (L1 accumulation off), MOP. Full 32x32 tiles; no narrow_row / dense / partial rows.
+ */
+template <
+    ckernel::experimental::LLKMemDescriptor OUT_DESC,
+    bool is_fp32_dest_acc_en = false,
+    std::uint32_t block_ct_dim = 8,
+    std::uint32_t full_ct_dim = block_ct_dim,
+    bool narrow_row = false,
+    std::uint32_t row_num_datums = TILE_C_DIM,
+    bool dense = false>
+__attribute__((noinline)) void llk_pack_untilize_init(const std::uint32_t l1_base = 0) {
+    static_assert(
+        !narrow_row && !dense && row_num_datums == TILE_C_DIM,
+        "pack_untilize (Quasar 2.0): narrow_row / dense / partial rows are not supported.");
+    static_assert(
+        ckernel::experimental::llk_pack_format<OUT_DESC.format, is_fp32_dest_acc_en>(),
+        "pack_untilize (Quasar 2.0): output Float16_b, or Float32 at a 32-bit Dest.");
+    static_assert(ckernel::experimental::is_32x32(OUT_DESC.shape), "pack_untilize (Quasar 2.0): 32x32 tiles only.");
+    static_assert(
+        ckernel::experimental::llk_block_fits_dest<is_fp32_dest_acc_en, block_ct_dim>(),
+        "pack_untilize: block_ct_dim exceeds the Dest section.");
+    namespace qd = ckernel::experimental::llk_detail;
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
+        OUT_DESC.shape, l1_base, static_cast<std::uint32_t>(OUT_DESC.format));
+    _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(
+        qd::pack_src_format<OUT_DESC, is_fp32_dest_acc_en>(), ckernel::ReluConfig::none());
+    _llk_pack_set_l1_acc_<p_pacr::PACK0>(false);
+    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, OUT_DESC.shape);
+    qd::tdma_guard_set_base<qd::PACK0>(l1_base);
+}
+
+/**
+ * @brief Untilize `block_rt_dim` rows of `block_ct_dim` Dest tiles to L1. `base_ptr` is the output's first L1 tile
+ * index relative to the init's base; row r goes to tile row base_ptr + r * full_ct_dim, column block block_c_index.
+ */
+template <
+    ckernel::experimental::LLKMemDescriptor OUT_DESC,
+    bool is_fp32_dest_acc_en = false,
+    std::uint32_t block_ct_dim = 8,
+    std::uint32_t full_ct_dim = block_ct_dim,
+    bool narrow_row = false,
+    std::uint32_t row_num_datums = TILE_C_DIM,
+    std::uint32_t tile_dst_ct_offset = 0,
+    bool dense = false>
+inline void llk_pack_untilize(
+    std::uint32_t block_rt_dim,
+    std::uint32_t base_ptr,
+    const std::uint32_t block_c_index = 0,
+    const std::uint32_t tile_dst_rt_offset = 0) {
+    namespace qd = ckernel::experimental::llk_detail;
+    // L1 rows one tile wide (32 datums): a tile holds tile_rows of them; a row-major tile row is full_ct_dim wide.
+    constexpr std::uint32_t tile_rows = OUT_DESC.shape.num_faces_r_dim * OUT_DESC.shape.face_r_dim;
+    LLK_ASSERT(
+        (block_rt_dim * block_ct_dim + tile_dst_rt_offset + tile_dst_ct_offset <=
+         ckernel::trisc::
+             get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, ckernel::trisc::DstTileShape::Tile32x32>()),
+        "pack_untilize: block exceeds the Dest section");
+    qd::tdma_guard_note<qd::PACK0>();
+    for (std::uint32_t r = 0; r < block_rt_dim; ++r) {
+        _llk_pack_untilize_(
+            r * block_ct_dim + tile_dst_rt_offset + tile_dst_ct_offset,
+            (base_ptr + r * full_ct_dim) * tile_rows + block_c_index * block_ct_dim,
+            OUT_DESC.shape);
+    }
+}
+
+/** @brief Quasar inits fix all state they use, so there is nothing to undo. */
+template <ckernel::experimental::LLKMemDescriptor OUT_DESC, bool is_fp32_dest_acc_en = false>
+inline void llk_pack_untilize_uninit() {}

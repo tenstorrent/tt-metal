@@ -8,6 +8,7 @@
 #include "llk_pack_untilize_api.h"  // legacy CB-id API + unified llk_pack_untilize_*_impl cores
 #include "data_format_derive.h"
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
+#include "experimental/2_0/llk_pack_tile.h"  // llk_pack_reconfig_data_format / llk_pack_init
 #include "sanitizer/api.h"
 
 /*************************************************************************
@@ -33,13 +34,17 @@ template <
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
     bool dense = false>
-inline void llk_pack_untilize_init() {
+inline void llk_pack_untilize_init(
+    [[maybe_unused]] const std::uint32_t l1_base = 0) {  // Quasar's buffer-descriptor base; unused here
+    // Packer output formats, then the untilize MOP/strides, then the untilize dest-offset registers.
+    llk_pack_reconfig_data_format<OUT_DESC, is_fp32_dest_acc_en>();
     constexpr std::uint8_t RegFmt = ckernel::infer_pack_reg_fmt(OUT_DESC.format, is_fp32_dest_acc_en);
     llk_pack_untilize_init_impl<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, dense>(
         RegFmt,
         static_cast<std::uint32_t>(OUT_DESC.format),
         OUT_DESC.shape.face_r_dim,
         OUT_DESC.shape.total_num_faces());
+    _llk_init_packer_dest_offset_registers_<DST_SYNC_MODE>();
 }
 
 template <
@@ -77,4 +82,8 @@ template <ckernel::experimental::LLKMemDescriptor OUT_DESC, bool is_fp32_dest_ac
 inline void llk_pack_untilize_uninit() {
     constexpr std::uint8_t RegFmt = ckernel::infer_pack_reg_fmt(OUT_DESC.format, is_fp32_dest_acc_en);
     llk_pack_untilize_uninit_impl(RegFmt);
+    // Back to the default pack: dest-offset registers, output formats, one-tile pack.
+    _llk_init_packer_dest_offset_registers_<DST_SYNC_MODE>();
+    llk_pack_reconfig_data_format<OUT_DESC, is_fp32_dest_acc_en>();
+    llk_pack_init<OUT_DESC, is_fp32_dest_acc_en, PackMode::Default>();
 }
