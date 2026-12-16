@@ -26,6 +26,7 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/observability/capture_hooks.hpp>
+#include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/data_formats/bfloat4.hpp>
 #include <tt-metalium/data_formats/bfloat8.hpp>
 
@@ -106,8 +107,32 @@ Tensor::Tensor(HostTensor tensor) :
 
 Tensor::Tensor(MeshTensor tensor) : Tensor::Tensor(DeviceStorage(std::move(tensor))) {}
 
+namespace {
+
+// For the Inspector: what a recorded tensor holds now.
+std::optional<tt::tt_metal::experimental::inspector::HeldTensor> held_tensor(const void* key) {
+    const auto* storage = std::get_if<DeviceStorage>(&static_cast<const TensorAttributes*>(key)->get_storage());
+    if (storage == nullptr || !storage->is_allocated() || !storage->is_root_allocated()) {
+        return std::nullopt;
+    }
+    return tt::tt_metal::experimental::inspector::HeldTensor{&storage->get_mesh_tensor(), storage->get_coords()};
+}
+
+}  // namespace
+
 Tensor::Tensor(DeviceStorage storage) :
-    tensor_id(Tensor::next_tensor_id()), tensor_attributes(std::make_shared<TensorAttributes>(std::move(storage))) {}
+    tensor_id(Tensor::next_tensor_id()), tensor_attributes(std::make_shared<TensorAttributes>(std::move(storage))) {
+    // So that tt-triage can read any device tensor after a hang. deallocate_impl and ~TensorAttributes drop it.
+    namespace inspector = tt::tt_metal::experimental::inspector;
+    const auto& device_storage = std::get<DeviceStorage>(tensor_attributes->get_storage());
+    if (device_storage.is_allocated()) {
+        inspector::SetTensorLookup(&held_tensor);
+        // The MeshBuffer that owns its memory: for a view, the one of the tensor it views.
+        const auto* memory = device_storage.is_root_allocated() ? &device_storage.get_root_mesh_buffer() : nullptr;
+        inspector::TensorCreated(
+            tensor_attributes.get(), tensor_id, device_storage.get_mesh_tensor().device().id(), memory);
+    }
+}
 
 Tensor& Tensor::operator=(Tensor&& other) noexcept {
     this->tensor_id = other.tensor_id;
@@ -134,7 +159,7 @@ void Tensor::deallocate_impl(bool force) {
         std::visit(
             ttsl::overloaded{
                 [](HostStorage&) {},
-                [force, tracking](DeviceStorage& storage) {
+                [force, tracking, key = this->tensor_attributes.get()](DeviceStorage& storage) {
                     // The underlying device memory could be shared by multiple other owners.
                     if (!storage.is_sole_owner_of_device_memory() && !force) {
                         return;
@@ -145,6 +170,8 @@ void Tensor::deallocate_impl(bool force) {
                             std::string_view("Tensor::deallocate"));
                     }
 
+                    // Waits if tt-triage is reading this tensor, so its memory is not freed under the read.
+                    tt::tt_metal::experimental::inspector::TensorDestroyed(key);
                     storage.deallocate();
 
                     if (tracking) {

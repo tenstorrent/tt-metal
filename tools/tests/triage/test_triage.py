@@ -19,6 +19,7 @@ import threading
 import time
 
 import pytest
+from rich.text import Text
 
 
 metal_home = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -34,7 +35,7 @@ import triage
 from triage import CheckType, run_script, ScriptArguments
 from triage_hw_utils import device_has_firmware
 from serializers import strip_rich_markup
-from ttexalens.context import Context
+from ttexalens.context import Context, NocId
 from ttexalens.tt_exalens_init import init_ttexalens
 from ttexalens.coordinate import OnChipCoordinate
 from ttexalens.tt_exalens_lib import parse_elf
@@ -48,6 +49,25 @@ def logged_errors() -> list[str]:
     return [check.formatted_message for check in triage.CHECKS if check.type is CheckType.ERROR]
 
 
+def preview(values: list) -> list:
+    """The Values column: the first 8 values, then "..." if there are more."""
+    return values[:8] + (["..."] if len(values) > 8 else [])
+
+
+def assert_same_values(actual, expected, where: str) -> None:
+    """Fails with the first difference. A plain assert makes pytest diff the sequences, which takes minutes with -v."""
+    if actual is None:
+        pytest.fail(f"{where}: no values", pytrace=False)
+    if actual == expected:
+        return
+    index = next((i for i, (a, e) in enumerate(zip(actual, expected)) if a != e), min(len(actual), len(expected)))
+    pytest.fail(
+        f"{where}: {len(actual)} values, expected {len(expected)}; first difference at index {index}: "
+        f"got {list(actual[index : index + 4])}, expected {list(expected[index : index + 4])}",
+        pytrace=False,
+    )
+
+
 # Mapping of hang application paths to their expected test results
 HANG_APP_ADD_2_INTEGERS = "tools/tests/triage/hang_apps/add_2_integers_hang/triage_hang_app_add_2_integers_hang"
 HANG_APP_ADD_2_INTEGERS_LIGHTWEIGHT_ASSERT = f"{HANG_APP_ADD_2_INTEGERS} with lightweight asserts"
@@ -55,6 +75,11 @@ HANG_APP_TTNN_ADD_INTEGERS = (
     "tools/tests/triage/hang_apps/ttnn_add_integers_hang/triage_hang_app_ttnn_add_integers_hang"
 )
 HANG_APP_MESH_SOCKET = "tools/tests/triage/hang_apps/mesh_socket_hang/mesh_socket_hang.py"
+HANG_APP_DEVICE_TENSORS = "tools/tests/triage/hang_apps/device_tensors/device_tensors.py"
+
+# The tensors the device tensors app plants
+sys.path.insert(0, os.path.join(metal_home, os.path.dirname(HANG_APP_DEVICE_TENSORS)))
+import device_tensor_cases
 
 MESH_SOCKET_FIFO_SIZE = 1024
 
@@ -281,7 +306,9 @@ def cause_hang_with_app(request):
         env={**env, **app_configuration.get("env", {})},
     )
 
-    output = AppOutput(proc, "Device timeout detected as expected.")
+    # An app that hangs nothing names the line it prints once its state is ready.
+    ready_line = app_configuration.get("ready_line")
+    output = AppOutput(proc, ready_line or "Device timeout detected as expected.")
     try:
         expected_results = app_configuration.get("expected_results", {})
         if on_simulator:
@@ -291,14 +318,16 @@ def cause_hang_with_app(request):
             # auto_timeout apps print a line once they detect their own hang and then stay alive; expect_running ones
             # stay wedged.
             expect_running = app_configuration.get("expect_running", False)
-            if auto_timeout:
-                # Sleep until the application reports its own hang, exits, or the timeout runs out
+            if auto_timeout or ready_line:
+                # Sleep until the application reports its own hang (or that it is ready), exits, or the timeout runs out
                 output.stop_waiting.wait(timeout)
                 if not output.ready_line_seen:
+                    failure = f"The application did not {'get ready' if ready_line else 'hang as expected'}"
+                    failure += "." if proc.poll() is None else f" (exit code {proc.returncode})."
                     # Print process output for debugging
-                    print("The application did not hang as expected.")
+                    print(failure)
                     output.print()
-                    raise RuntimeError("The application did not hang as expected.")
+                    raise RuntimeError(failure)
             elif expect_running:
                 # Wait for the application to hang itself
                 try:
@@ -317,6 +346,7 @@ def cause_hang_with_app(request):
 
         request.cls.app_configuration = app_configuration
         request.cls.expected_results = expected_results
+        request.cls.app_output = output
 
         yield
     finally:
@@ -1043,3 +1073,360 @@ class TestMeshSocketTriage:
             for rcv in matched:
                 assert rcv.peer == core_label(snd), f"Receiver peer {rcv.peer} is not its sender"
         assert len(receivers_by_config_addr[fanout_senders[0].downstream_config_addr]) == 2
+
+
+def op_params_tensors(parameters: str) -> list[dict[str, str]]:
+    """The tensors of dump_running_operations' Op Params, each as its top-level key -> value."""
+    tensors: list[dict[str, str]] = []
+    for line in parameters.splitlines():
+        if line.startswith("Tensor["):
+            tensors.append({})
+        elif tensors and ": " in line:
+            key, _, value = line.strip().partition(": ")
+            tensors[-1].setdefault(key, value)
+    return tensors
+
+
+def values_text(values: list) -> str:
+    """Values as dump_tensors shows them."""
+    return ", ".join(f"{v:.9g}" if isinstance(v, float) else str(v) for v in values)
+
+
+@pytest.mark.parametrize(
+    "cause_hang_with_app",
+    [
+        (
+            HANG_APP_DEVICE_TENSORS,
+            [],
+            {
+                "ready_line": device_tensor_cases.READY_LINE,
+                # For the per-core allocated tensor.
+                "env": {"TT_METAL_ALLOCATOR_MODE_HYBRID": "1"},
+            },
+            60,
+        ),
+    ],
+    indirect=True,
+)
+@pytest.mark.skipif(bool(os.environ.get("TT_METAL_SIMULATOR")), reason="Not supported on a simulator yet")
+@pytest.mark.usefixtures("cause_hang_with_app")
+class TestTensorsTriage:
+    exalens_context: Context
+    app_output: AppOutput
+
+    def ids(self) -> dict[str, int]:
+        """Name -> tensor id of each tensor the app planted, as it printed them."""
+        ids = device_tensor_cases.tensor_ids(self.app_output.text())
+        assert ids, "The app printed no tensor ids"
+        return ids
+
+    def run_dump(self, *argv: str) -> list:
+        """The checks dump_tensors returns, or [] if it lists nothing."""
+        global triage_home
+
+        triage.CHECKS.clear()
+        result = run_script(
+            script_path=os.path.join(triage_home, "dump_tensors.py"),
+            context=self.exalens_context,
+            argv=list(argv),
+            return_result=True,
+        )
+        failures = logged_errors()
+        assert not failures, f"dump_tensors.py failed with: {failures}"
+        return result or []
+
+    def dump(self, *argv: str, names: list[str] | None = None) -> dict:
+        """
+        Rows of dump_tensors for the named tensors (by default every one the app planted), keyed by (name, logical
+        Loc, shard) and then by device.
+        """
+        ids = self.ids()
+        names_by_id = {tensor_id: name for name, tensor_id in ids.items()}
+        selected = ids if names is None else {name: ids[name] for name in names}
+        result = self.run_dump(*(f"--tensor-id={tensor_id}" for tensor_id in selected.values()), *argv)
+
+        rows: dict = {}
+        for check in result:
+            row = check.result
+            assert row.tensor_id in names_by_id, f"Unexpected tensor {row.tensor_id}"
+            name = names_by_id[row.tensor_id]
+            core = None if row.location is None else row.location.to_str("logical")
+            by_device = rows.setdefault((name, core, row.shard), {})
+            device = check.device_description.device.id
+            assert device not in by_device, f"Two rows for {name}, core {core}, shard {row.shard}, device {device}"
+            by_device[device] = row
+        # The app puts the same tensors on every chip, except those it puts on one chip only.
+        single_device = {case.name for case in device_tensor_cases.SHARDED if case.single_device}
+        single_device.add(device_tensor_cases.PER_CORE_VIEW)
+        for (name, _, _), by_device in rows.items():
+            if name in single_device:
+                assert len(by_device) == 1, f"{name} must be dumped on its one device, not {sorted(by_device)}"
+            else:
+                assert set(by_device) == set(self.exalens_context.devices), f"{name} is not dumped on every device"
+        return rows
+
+    def dram_banks(self) -> dict[str, str]:
+        """DRAM bank "b,0" -> the logical location of its endpoint for NOC0, which Loc shows, from the Inspector."""
+        global triage_home
+
+        inspector_data = run_script(
+            script_path=os.path.join(triage_home, "inspector_data.py"),
+            context=self.exalens_context,
+            argv=[],
+            return_result=True,
+        )
+        device = next(iter(self.exalens_context.devices.values()))
+        banks = {}
+        for record in inspector_data.getTensors().tensors:
+            for region in record.regions or record.chipRegions[0].regions:
+                if region.isDram and region.hasShardCore:
+                    location = OnChipCoordinate(region.coreX, region.coreY, "noc0", device, "dram")
+                    banks[f"{region.shardCore.x},{region.shardCore.y}"] = location.to_str("logical")
+        return banks
+
+    def expected_shards(self, case) -> dict:
+        """device_tensor_cases.shards(case), with the cores as Loc shows them."""
+        shards = device_tensor_cases.shards(case)
+        if case.buffer != "DRAM":
+            return shards
+        banks = self.dram_banks()
+        return {(banks[core], shard): shard_values for (core, shard), shard_values in shards.items()}
+
+    def expected_rows(self, buffer: str | None = None) -> list:
+        """(case, core, shard, shape, values) of each row: a whole interleaved tensor, or one shard."""
+        cases = device_tensor_cases
+        rows = [(case, None, None, list(case.shape), cases.values(case)) for case in cases.INTERLEAVED]
+        rows += [
+            (case, core, shard, shape, values)
+            for case in cases.SHARDED
+            for (core, shard), (shape, values) in self.expected_shards(case).items()
+        ]
+        return [row for row in rows if buffer is None or row[0].buffer == buffer]
+
+    def test_interleaved_tensors(self):
+        rows = self.dump("--max-tensor-values=100000")
+        for case in device_tensor_cases.INTERLEAVED:
+            expected = device_tensor_cases.values(case)
+            # A whole tensor is one row, with its padding removed.
+            for device, row in rows[(case.name, None, None)].items():
+                where = f"{case.name} on device {device}"
+                assert (row.data_type, row.shape, row.count, row.padded, row.file) == (
+                    case.data_type,
+                    list(case.shape),
+                    len(expected),
+                    False,
+                    None,
+                ), where
+                assert_same_values(row.all_values, expected, where)
+                assert row.values == preview(expected), where
+
+    def test_sharded_tensors(self):
+        rows = self.dump("--max-tensor-values=100000")
+        for case in device_tensor_cases.SHARDED:
+            expected = self.expected_shards(case)
+            shards = {(core, shard) for name, core, shard in rows if name == case.name}
+            assert shards == set(expected), f"Shards of {case.name}: {sorted(shards)}"
+            # One row per shard, holding what the shard holds of the tensor.
+            for (core, shard), (shape, values) in expected.items():
+                for device, row in rows[(case.name, core, shard)].items():
+                    where = f"{case.name}, core {core}, shard {shard}, device {device}"
+                    assert (row.data_type, row.shape, row.count, row.padded) == (
+                        case.data_type,
+                        shape,
+                        len(values),
+                        True,
+                    ), where
+                    assert_same_values(row.all_values, values, where)
+            if case.buffer == "L1":
+                # Per-core allocation gives a core its own address; the other tensors have one on every core.
+                first_shards = [rows[(case.name, core, 0)] for core, shard in expected if shard == 0]
+                for device in first_shards[0]:
+                    addresses = {by_device[device].address for by_device in first_shards}
+                    assert (len(addresses) > 1) == case.per_core, f"Addresses of {case.name} on device {device}"
+
+    def test_dram_over_each_noc(self):
+        # A DRAM bank has an endpoint for each NOC, and on Blackhole they are different cores.
+        expected_rows = self.expected_rows(buffer="DRAM")
+        original_noc = self.exalens_context.noc_id
+        try:
+            for noc in (NocId.NOC0, NocId.NOC1):
+                self.exalens_context.noc_id = noc
+                rows = self.dump("--max-tensor-values=100000")
+                for case, core, shard, _, expected in expected_rows:
+                    for device, row in rows[(case.name, core, shard)].items():
+                        where = f"{case.name}, core {core}, shard {shard}, device {device}, over {noc.name}"
+                        assert_same_values(row.all_values, expected, where)
+        finally:
+            self.exalens_context.noc_id = original_noc
+
+    def test_lifetime(self):
+        cases = device_tensor_cases
+        assert any(
+            name.startswith(f"{cases.CAPTURED}_") for name in self.ids()
+        ), "No ids printed for the captured tensor"
+        rows = self.dump()
+        # An id whose tensor is freed gets a warning.
+        freed = self.ids()[cases.FREED]
+        missing = [
+            warning.partition("No device tensor with id ")[2].partition(":")[0].split(", ")
+            for warning in self.warnings()
+            if "No device tensor with id " in warning
+        ]
+        assert any(str(freed) in ids for ids in missing), self.warnings()
+        # Asked for by id, as the app printed them: a tensor whose memory is gone is not dumped, nor one that no
+        # longer exists.
+        running = [cases.RUNNING_INPUT, cases.RUNNING_WEIGHT, cases.RUNNING_NAN, cases.RUNNING_OUTPUT]
+        running += [case for _, case in (cases.NAMED_ARG, cases.BLAZE_NAMED_ARG, cases.BASE_NAMED_ARG)]
+        assert {name for name, _, _ in rows} == {
+            case.name for case in [*cases.INTERLEAVED, *cases.SHARDED, *running]
+        } | {
+            cases.ADDED,
+            cases.RESHAPED,
+            cases.COPIED,
+            cases.RENAMED,
+            cases.VIEW,
+            cases.WRITTEN_VIEW,
+            cases.ACCUMULATED,
+            cases.PER_CORE_VIEW,
+        }, "Only existing tensors whose memory is allocated"
+        # Each read through the memory it holds now: written to, or replaced by an op.
+        expected = {
+            cases.COPIED: (cases.SMALL.shape, cases.copied_values()),
+            cases.RENAMED: (cases.SMALL.shape, cases.values(cases.SMALL)),
+            cases.VIEW: (cases.VIEW_SHAPE, cases.values(cases.SMALL)),
+            cases.WRITTEN_VIEW: (cases.VIEW_SHAPE, cases.copied_values()),
+            cases.ACCUMULATED: (cases.ACCUMULATED_SHAPE, cases.accumulated_values()),
+        }
+        for name, (shape, values) in expected.items():
+            for device, row in rows[(name, None, None)].items():
+                assert row.shape == list(shape), f"{name} on device {device}"
+                assert_same_values(row.all_values, values, f"{name} on device {device}")
+        # The view's spare core holds no data and has no row.
+        view_shards = cases.per_core_view_shards()
+        assert {(core, shard) for name, core, shard in rows if name == cases.PER_CORE_VIEW} == set(view_shards)
+        for (core, shard), (shape, values) in view_shards.items():
+            for device, row in rows[(cases.PER_CORE_VIEW, core, shard)].items():
+                assert row.shape == shape, f"{cases.PER_CORE_VIEW}, core {core}, device {device}"
+                assert_same_values(row.all_values, values, f"{cases.PER_CORE_VIEW}, core {core}, device {device}")
+
+    def warnings(self) -> list[str]:
+        return [check.formatted_message for check in triage.CHECKS if check.type is CheckType.WARNING]
+
+    def test_names(self):
+        cases = device_tensor_cases
+        named = cases.named_ids(self.app_output.text())
+        assert set(named) == {*cases.NAMED_ARGS, cases.NAMED_REPLACED}, f"The app printed {named}"
+        rows = {
+            check.result.tensor_id: check.result
+            for check in self.run_dump(*(f"--tensor-id={tensor_id}" for tensor_id in named.values()))
+        }
+        # Each by its arg, as of the last launch: a compile-time, a common runtime and a per-core runtime arg. The
+        # per-core one's name does not say it is an address, and names it all the same.
+        for name, arg in cases.NAMED_ARGS.items():
+            assert rows[named[name]].names == [arg], f"{name}: {rows[named[name]].names}"
+        # Not named: the common arg's tensor of the first launch, as the second gave it another.
+        assert rows[named[cases.NAMED_REPLACED]].names == [], rows[named[cases.NAMED_REPLACED]].names
+
+    def running_op(self):
+        """dump_running_operations' row of the op the app left running."""
+        global triage_home
+
+        added = self.ids()[device_tensor_cases.ADDED]
+        # The app prints its ready line right after it queues the op: give the op a moment to start.
+        for _ in range(10):
+            triage.CHECKS.clear()
+            result = run_script(
+                script_path=os.path.join(triage_home, "dump_running_operations.py"),
+                context=self.exalens_context,
+                argv=[],
+                return_result=True,
+            )
+            assert not logged_errors(), f"dump_running_operations.py failed with: {logged_errors()}"
+            if result:
+                break
+            time.sleep(0.5)
+        ops = [
+            op
+            for op in result or []
+            if any(t.get("id") == str(added) for t in op_params_tensors(op.operation_parameters))
+        ]
+        assert len(ops) == 1, f"Expected one running op that uses tensor {added}: {result}"
+        return ops[0]
+
+    def expected_tensors(self) -> list[tuple[str, str, list]]:
+        """(name, role, first values) of the running op's tensors, in Op Params order."""
+        cases = device_tensor_cases
+        per_core = next(case for case in cases.SHARDED if case.name == cases.PER_CORE_VIEW_OWNER)
+        return [
+            (cases.ADDED, "input", [2 * value for value in cases.values(cases.RUNNING_INPUT)]),
+            (cases.RUNNING_WEIGHT.name, "input", cases.values(cases.RUNNING_WEIGHT)),
+            (cases.RUNNING_NAN.name, "input", cases.running_nan_values()),
+            # Sharded: the values of its first shard.
+            (per_core.name, "input", cases.shards(per_core)[("0,0", 0)][1]),
+            (cases.RUNNING_OUTPUT.name, "output", cases.values(cases.RUNNING_OUTPUT)),
+        ]
+
+    def test_op_params_give_each_tensor_its_id_and_values(self):
+        ids = self.ids()
+        tensors = op_params_tensors(self.running_op().operation_parameters)
+        expected = self.expected_tensors()
+        assert [(t["id"], t["role"]) for t in tensors] == [(str(ids[name]), role) for name, role, _ in expected]
+        for tensor, (name, _, values) in zip(tensors, expected):
+            # As Rich shows it: "[nan" must be escaped, or Rich reads it as a style tag and drops it.
+            shown = Text.from_markup(tensor.get("values", "")).plain
+            assert shown == f"[{values_text(preview(values))}]", f"Values of {name}: {tensor}"
+
+    def test_without_a_filter_the_running_op_tensors_are_dumped(self):
+        cases = device_tensor_cases
+        ids = self.ids()
+        op = self.running_op()
+        label = f"op {op.host_assigned_id} {op.operation_name}"
+        rows = [check.result for check in self.run_dump()]
+        expected = self.expected_tensors()
+        # Also the tensors whose addresses its kernel gets as named args: a plain one, a blaze-style one, and one whose
+        # name does not say it is an address (named all the same).
+        named = [cases.NAMED_ARG, cases.BLAZE_NAMED_ARG, cases.BASE_NAMED_ARG]
+        # One row per tensor: on the first device, the shard that holds its first values.
+        assert sorted(row.tensor_id for row in rows) == sorted(
+            [ids[name] for name, _, _ in expected] + [ids[case.name] for _, case in named]
+        )
+        counts = {"input": 0, "output": 0}
+        for name, role, values in expected:
+            row = next(row for row in rows if row.tensor_id == ids[name])
+            assert row.location is None or (row.location.to_str("logical"), row.shard) == ("0,0", 0), name
+            # Used by: the op's id and name, and the tensor's place among its inputs or outputs.
+            assert row.used_by == [f"{label}, {role} {counts[role]}"], name
+            counts[role] += 1
+            assert values_text(row.values) == values_text(preview(values)), f"Values of {name}"
+        for arg_name, case in named:
+            row = next(row for row in rows if row.tensor_id == ids[case.name])
+            assert row.used_by == [f"{label}, arg {arg_name}"], case.name
+            assert row.names == [arg_name], f"Name of {case.name}: {row.names}"
+            assert values_text(row.values) == values_text(preview(cases.values(case))), f"Values of {case.name}"
+
+    def test_made_by_names_the_op_that_wrote_the_tensor(self):
+        cases = device_tensor_cases
+        ids = self.ids()
+        op = self.running_op()
+        names = [
+            cases.RUNNING_OUTPUT.name,
+            cases.ADDED,
+            cases.RESHAPED,
+            cases.RUNNING_WEIGHT.name,
+            cases.NAMED_ARG[1].name,
+        ]
+        rows = {
+            check.result.tensor_id: check.result for check in self.run_dump(*(f"--tensor-id={ids[n]}" for n in names))
+        }
+        # The running op's output is its own; the sum is the add's, an op before it; tensors written from the host
+        # have none.
+        assert rows[ids[cases.RUNNING_OUTPUT.name]].made_by == f"op {op.host_assigned_id} {op.operation_name}"
+        made_by_add = rows[ids[cases.ADDED]].made_by
+        assert made_by_add is not None and made_by_add.startswith("op "), made_by_add
+        assert int(made_by_add.split()[1]) < op.host_assigned_id, made_by_add
+        # A reshape of another add's result, a view of a tensor that is gone: made by that add, through the view.
+        made_by_reshaped = rows[ids[cases.RESHAPED]].made_by
+        assert made_by_reshaped is not None and made_by_reshaped != made_by_add, made_by_reshaped
+        assert made_by_reshaped.split()[2] == made_by_add.split()[2], made_by_reshaped
+        assert rows[ids[cases.RUNNING_WEIGHT.name]].made_by is None
+        assert rows[ids[cases.NAMED_ARG[1].name]].made_by is None
