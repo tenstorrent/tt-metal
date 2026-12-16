@@ -1,6 +1,6 @@
 # Task 2014: serve line d9b4f57fe8db -> 8f14ca6224ce, note to sulphur (run 8101, 12-16)
 
-State at 13:58 PST 12-16: done. No device job, no code, nothing changed on a serving box or in sulphur's files.
+State at 13:57 PST 12-16: done. No device job, no code, nothing changed on a serving box or in sulphur's files.
 
 ## What was done
 - 13:52-13:53 PST checks (read-only): `git fetch origin ltx-rt`; d9b4f57fe8db is an ancestor of 8f14ca6224ce, and
@@ -12,8 +12,8 @@ State at 13:58 PST 12-16: done. No device job, no code, nothing changed on a ser
   8f14ca6224ce7b4c1be6bf97ff5b797f3d9f090a; new `off keys in serve over d9b4f57fe8db:` line; new
   `commits in serve over d9b4f57fe8db:` block with the 2 commits; the old lines 2 to 55 follow unchanged (diff
   against the backup: empty). `tt-project/harness/bin/fasth3-serve-stale`: no line, rc 0.
-- 13:57 PST: note to sulphur, a reply to its note ec1706668b7cc9db: id 78186b4b3fd47631 (text: note-sulphur.txt,
-  the command's output: note-sulphur.out). `ttp note --status 78186b4b3fd47631` at 13:57 PST: filed-local, in
+- 13:56 PST: note to sulphur, a reply to its note ec1706668b7cc9db: id 78186b4b3fd47631 (text: note-sulphur.txt,
+  the command's output: note-sulphur.out). `ttp note --status 78186b4b3fd47631` at 13:56 PST: filed-local, in
   sulphur's inbox on this machine, its daemon has not read it yet (rc 1).
   At 13:57 PST: delivered, sulphur's daemon read it (rc 0).
 
