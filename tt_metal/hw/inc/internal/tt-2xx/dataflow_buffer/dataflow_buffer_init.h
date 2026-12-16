@@ -840,8 +840,7 @@ FORCE_INLINE DfbPackerRemapperRange setup_local_dfb_interfaces(uint32_t tt_l1_pt
 
             const uint32_t t_tc_hw = rdcycle();
 
-            // One pass per tile counter: reset, then set capacity. Each counter's reset is fenced
-            // before its own capacity write; the counters are independent of each other.
+            // Reset every tile counter of this entry, then set every capacity.
             for (uint32_t t = 0; t < num_tcs; t++) {
                 const uint8_t packed_ptc = iface.tc_slots[t].packed_tile_counter;
                 const uint8_t tc_id = dfb::get_counter_id(packed_ptc);
@@ -849,19 +848,30 @@ FORCE_INLINE DfbPackerRemapperRange setup_local_dfb_interfaces(uint32_t tt_l1_pt
 #ifndef COMPILE_FOR_TRISC
                 const uint8_t tensix_id = dfb::get_tensix_id(packed_ptc);
                 overlay::fast_llk_intf_reset(tensix_id, tc_id);
-                asm volatile("fence w, w" ::: "memory");
-                const uint32_t t_cap = rdcycle();
-                overlay::fast_llk_intf_set_capacity(tensix_id, tc_id, capacity);
 #else
                 ckernel::trisc::tile_counters[tc_id].f.reset = 1;
+#endif
+                if constexpr (kDfbInitInnerTiming) {
+                    total_tc_reset_hw += rdcycle() - t_reset;
+                    total_hw_reg_writes++;
+                }
+            }
+#ifndef COMPILE_FOR_TRISC
+            asm volatile("fence w, w" ::: "memory");
+#endif
+            for (uint32_t t = 0; t < num_tcs; t++) {
+                const uint8_t packed_ptc = iface.tc_slots[t].packed_tile_counter;
+                const uint8_t tc_id = dfb::get_counter_id(packed_ptc);
                 const uint32_t t_cap = rdcycle();
+#ifndef COMPILE_FOR_TRISC
+                const uint8_t tensix_id = dfb::get_tensix_id(packed_ptc);
+                overlay::fast_llk_intf_set_capacity(tensix_id, tc_id, capacity);
+#else
                 ckernel::trisc::tile_counters[tc_id].f.buf_capacity = capacity;
 #endif
-                const uint32_t t_cap_done = rdcycle();
                 if constexpr (kDfbInitInnerTiming) {
-                    total_tc_reset_hw += t_cap - t_reset;
-                    total_tc_capacity_hw += t_cap_done - t_cap;
-                    total_hw_reg_writes += 2u;  // reset + capacity
+                    total_tc_capacity_hw += rdcycle() - t_cap;
+                    total_hw_reg_writes++;
                 }
             }
 #ifndef COMPILE_FOR_TRISC
