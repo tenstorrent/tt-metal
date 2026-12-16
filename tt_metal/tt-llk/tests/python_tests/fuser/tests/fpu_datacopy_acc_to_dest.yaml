@@ -1,0 +1,22 @@
+# Broadcast Datacopy with acc_to_dest: the unpacker publishes a dummy SrcA bank per face (ROW)
+# or per two faces (COL) that only the accumulating math datacopy consumes.
+
+supported_archs: ["wormhole", "blackhole"]
+
+dest_acc: false
+
+operands:
+  - {name: "input_A", dims: [32, 64], format: "Float16_b"}
+  - {name: "input_B", dims: [32, 64], format: "Float16_b"}
+  - {name: "row_out", dims: [32, 64], format: "Float16_b"}
+  - {name: "col_out", dims: [32, 64], format: "Float16_b"}
+
+operations:
+  - math:
+      - {type: "Fpu", in0: "input_A", operation: "Datacopy", unpacker: "UnpackerA", broadcast_type: "ROW", acc_to_dest: true}
+    pack:
+      - {output: "row_out", packer: "Packer"}
+  - math:
+      - {type: "Fpu", in0: "input_B", operation: "Datacopy", unpacker: "UnpackerA", broadcast_type: "COL", acc_to_dest: true}
+    pack:
+      - {output: "col_out", packer: "Packer"}

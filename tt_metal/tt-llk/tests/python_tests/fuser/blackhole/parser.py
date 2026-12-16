@@ -58,6 +58,7 @@ from fuser.validator import (
     require_dest_tiles,
     require_src_a_tiles,
 )
+from helpers.format_config import DataFormat
 from helpers.llk_params import (
     AccToDest,
     BroadcastType,
@@ -65,6 +66,7 @@ from helpers.llk_params import (
     ReduceDimension,
     Tilize,
     Transpose,
+    UnpackToDest,
 )
 from pydantic import Field
 
@@ -206,6 +208,14 @@ _matmul_checks = [
     MATMUL_INNER_TILE_DIMS,
 ]
 
+# llk_unpack_A.h static_asserts it ("Not supported configuration when unpacking to dest!")
+_datacopy_acc_not_to_dest = reject(
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes
+    and s.unpack_to_dest == UnpackToDest.Yes,
+    "Datacopy acc_to_dest is not supported with unpack_to_dest",
+)
+
+
 FPU_MAP = {
     "Elwadd": (
         lambda s: EltwiseFpu(MathOperation.Elwadd),
@@ -226,6 +236,7 @@ FPU_MAP = {
             forced_unpackers("UnpackerA", "UnpackerTilizeA"),
             DATACOPY_TILE_32X32_ONLY,
             _datacopy_acc_needs_broadcast,
+            _datacopy_acc_not_to_dest,
         ],
     ),
     "Matmul": (
@@ -400,9 +411,47 @@ PackEntrySchema = Union[
 ]
 
 
+# test_unpack_tilize.py skips a Bfp8_b input: its shared exponents don't survive a row-major read
+_tilize_no_bfp8_input = reject(
+    lambda node, config: isinstance(
+        node.unpacker, (UnpackerTilizeA, UnpackReduceTilize)
+    )
+    and node.src_a.data_format == DataFormat.Bfp8_b,
+    "tilize unpackers do not support a Bfp8_b input",
+)
+
+# The experimental custom ops' own tests run only these in0 formats
+# (test_eltwise_bcast_col_custom.py, test_reduce_block_max.py)
+_CUSTOM_OP_IN0_FORMATS = {
+    SubBcastColCustomUnpacker: (DataFormat.Float16_b, DataFormat.Float32),
+    ReduceBlockMaxUnpacker: (DataFormat.Float16_b,),
+    ReduceBlockMaxRuntimeUnpacker: (DataFormat.Float16_b,),
+}
+# llk_math_eltwise_unary_datacopy.h asserts "acc_to_dest broadcast needs a set dst_format other than UInt16"
+_datacopy_acc_no_uint16 = reject(
+    lambda node, config: isinstance(node.fpu, DatacopyFpu)
+    and node.acc_to_dest == AccToDest.Yes
+    and node.unpack_A_dst == DataFormat.UInt16,
+    "Datacopy acc_to_dest does not support UInt16",
+)
+
+_custom_op_tested_formats = reject(
+    lambda node, config: any(
+        isinstance(node.unpacker, u) and node.src_a.data_format not in f
+        for u, f in _CUSTOM_OP_IN0_FORMATS.items()
+    ),
+    "this experimental op is tested only with other in0 formats",
+)
+
+
 class OperationSchema(OperationSchemaBase):
     dest_consuming_operations: ClassVar = frozenset({"TransposeDest"})
-    _fpu_format_checks: ClassVar = WH_BH_FPU_FORMAT_CHECKS
+    _fpu_format_checks: ClassVar = [
+        *WH_BH_FPU_FORMAT_CHECKS,
+        _tilize_no_bfp8_input,
+        _custom_op_tested_formats,
+        _datacopy_acc_no_uint16,
+    ]
     _pack_format_checks: ClassVar = WH_BH_PACK_FORMAT_CHECKS
 
     math: List[MathSchema] = Field(..., min_length=1)
@@ -421,6 +470,21 @@ class OperationSchema(OperationSchemaBase):
         if len(unique_unpackers) > 1 and "UnpackerTilizeA" in unique_unpackers:
             raise ValueError(
                 "UnpackerTilizeA cannot be combined with other unpackers on BH"
+            )
+        # unpack_tilize_pack_untilize.yaml lists wormhole and quasar only
+        if "UnpackerTilizeA" in unique_unpackers and any(
+            getattr(p, "packer", None) == "PackUntilize" for p in self.pack
+        ):
+            raise ValueError(
+                "UnpackerTilizeA cannot be combined with PackUntilize on BH"
+            )
+        if any(getattr(p, "packer", None) == "PackUntilize" for p in self.pack) and any(
+            getattr(m, "operation", None) == "Reduce"
+            and getattr(m, "reduce_dim", None) != ReduceDimension.Row
+            for m in self.math
+        ):
+            raise ValueError(
+                "a column or scalar Reduce cannot be packed with PackUntilize on BH"
             )
 
     def _arch_kwargs(self) -> dict:

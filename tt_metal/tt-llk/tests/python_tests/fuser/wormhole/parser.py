@@ -60,7 +60,15 @@ from fuser.validator import (
     require_src_a_tiles,
     require_src_b_tiles,
 )
-from helpers.llk_params import AccToDest, BroadcastType, MathOperation, Transpose
+from helpers.format_config import DataFormat
+from helpers.llk_params import (
+    AccToDest,
+    BroadcastType,
+    MathOperation,
+    ReduceDimension,
+    Transpose,
+    UnpackToDest,
+)
 from pydantic import Field
 
 from .fpu.datacopy import DatacopyFpu
@@ -171,6 +179,14 @@ _matmul_checks = [
     MATMUL_INNER_TILE_DIMS,
 ]
 
+# llk_unpack_A.h static_asserts it ("Not supported configuration when unpacking to dest!")
+_datacopy_acc_not_to_dest = reject(
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes
+    and s.unpack_to_dest == UnpackToDest.Yes,
+    "Datacopy acc_to_dest is not supported with unpack_to_dest",
+)
+
+
 FPU_MAP = {
     "Elwadd": (
         lambda s: EltwiseFpu(MathOperation.Elwadd),
@@ -191,6 +207,7 @@ FPU_MAP = {
             forced_unpackers("UnpackerA", "UnpackerTilizeA"),
             DATACOPY_TILE_32X32_ONLY,
             _datacopy_acc_needs_broadcast,
+            _datacopy_acc_not_to_dest,
         ],
     ),
     "Matmul": (
@@ -368,12 +385,34 @@ PackEntrySchema = Union[
     WormholePackSchema,
 ]
 
+# llk_math_eltwise_unary_datacopy.h asserts "acc_to_dest broadcast needs a set dst_format other than UInt16"
+_datacopy_acc_no_uint16 = reject(
+    lambda node, config: isinstance(node.fpu, DatacopyFpu)
+    and node.acc_to_dest == AccToDest.Yes
+    and node.unpack_A_dst == DataFormat.UInt16,
+    "Datacopy acc_to_dest does not support UInt16",
+)
+
 
 class OperationSchema(OperationSchemaBase):
     dest_consuming_operations: ClassVar = frozenset({"TransposeDest"})
     # Wormhole drops UInt16 FPU math with dest_acc to support typecast (tenstorrent/tt-metal#68030).
-    _fpu_format_checks: ClassVar = [*WH_BH_FPU_FORMAT_CHECKS, NO_UINT16_DEST_ACC]
+    _fpu_format_checks: ClassVar = [
+        *WH_BH_FPU_FORMAT_CHECKS,
+        NO_UINT16_DEST_ACC,
+        _datacopy_acc_no_uint16,
+    ]
     _pack_format_checks: ClassVar = WH_BH_PACK_FORMAT_CHECKS
 
     math: List[MathSchema] = Field(..., min_length=1)
     pack: List[PackEntrySchema] = Field(..., min_length=1)
+
+    def _arch_validate(self):
+        if any(getattr(p, "packer", None) == "PackUntilize" for p in self.pack) and any(
+            getattr(m, "operation", None) == "Reduce"
+            and getattr(m, "reduce_dim", None) != ReduceDimension.Row
+            for m in self.math
+        ):
+            raise ValueError(
+                "a column or scalar Reduce cannot be packed with PackUntilize on WH"
+            )

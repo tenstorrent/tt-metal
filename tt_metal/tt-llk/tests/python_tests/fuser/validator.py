@@ -842,6 +842,25 @@ class OperationSchemaBase(BaseModel):
                 "Dst must already contain data"
             )
 
+        # A reduce writes partial results across the whole Dst tile and relies on the packer's reduce mask to drop
+        # everything outside the reduced row or column; a TransposeDest after it moves those datums into the result
+        reduces = ("Reduce", "ReduceBlockMax", "ReduceBlockMaxRuntime")
+        ops = [getattr(m, "operation", None) for m in self.math]
+        for i, op in enumerate(ops):
+            if op == "TransposeDest" and any(o in reduces for o in ops[:i]):
+                raise ValueError(
+                    "TransposeDest cannot follow a reduce in the same operation"
+                )
+
+        sfpu = (UnarySfpuMathSchema, BinarySfpuMathSchema, TopKSfpuMathSchema)
+        for i, m in enumerate(list(self.math) + list(self.pack)):
+            if isinstance(m, sfpu) and any(
+                o in ("ReduceBlockMax", "ReduceBlockMaxRuntime") for o in ops[:i]
+            ):
+                raise ValueError(
+                    "an SFPU operation cannot follow a block-max reduce in the same operation"
+                )
+
     @property
     def pack_schemas(self) -> List[PackSchema]:
         """The Pack entries of this operation, without the interleaved SFPU nodes."""
@@ -1029,6 +1048,12 @@ class OperationSchemaBase(BaseModel):
                     validate_checks(type(self)._pack_format_checks, node.output, source)
             except ValueError as e:
                 errors.append(f"Pack entry {index}\n    {e}")
+        packs = [n for n in operation.pack_nodes if isinstance(n, PackNode)]
+        if (
+            any(getattr(m, "operation", None) == "Reduce" for m in self.math)
+            and len({n.output.data_format for n in packs}) > 1
+        ):
+            errors.append("packs of a Reduce's result must share one output format")
         if errors:
             raise ValueError("\n".join(errors))
 
@@ -1074,6 +1099,38 @@ def validate_pipeline(pipeline, config, schemas):
             raise ValueError("Quasar unpack_to_dest requires quasar_use_dvalid: false")
         if len({operation.dest_sync for operation in pipeline}) != 1:
             raise ValueError("Quasar unpack_to_dest requires a uniform dest_sync")
+
+    if (
+        config.architecture != ChipArchitecture.QUASAR
+        and len({operation.dest_sync for operation in pipeline}) != 1
+    ):
+        # The math and pack dest sync are initialized once, in the first operation
+        raise ValueError("dest_sync must be the same for every operation")
+
+    if not config.sfpu_on_trisc3:
+        # Both threads drive the one SFPU (LRegs, lane flags, programmable constants), so a
+        # pack-thread SFPU op must not overlap a math-thread one. Under SyncHalf the math thread
+        # works on the next block while the pack thread runs; and it starts later operations
+        # unless one of them waits for the packer (needs_pack_sync).
+
+        def has_sfpu(nodes):
+            return any(isinstance(n, SfpuNode) for n in nodes)
+
+        for k, op in enumerate(pipeline):
+            if not has_sfpu(op.pack_nodes):
+                continue
+            if op.dest_sync == DestSync.Half and has_sfpu(op.math_nodes):
+                raise ValueError(
+                    f"Operation {op.stage_id}: pack-thread SFPU with math-thread SFPU needs SyncFull"
+                )
+            for later in pipeline[k + 1 :]:
+                if later.needs_pack_sync:
+                    break
+                if has_sfpu(later.math_nodes):
+                    raise ValueError(
+                        f"Operation {later.stage_id}: math-thread SFPU can overlap operation "
+                        f"{op.stage_id}'s pack-thread SFPU (no input from an earlier pack in between)"
+                    )
 
     plans = []
     for operation, schema in zip(pipeline, schemas):

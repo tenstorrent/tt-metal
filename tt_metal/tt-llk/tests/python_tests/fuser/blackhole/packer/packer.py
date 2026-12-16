@@ -34,9 +34,17 @@ class Packer(BasePacker):
         bh_pack_mode = operation.bh_tilize.pack_mode_value
         face_r_dim = pack_node.output.tile_shape.face_r_dim
         num_faces = pack_node.output.tile_shape.total_num_faces()
+        # The tilize unpacker tilizes 8-bit datums itself, so the packer's tilize workaround must not run on them
+        skip_workaround = str(
+            any(
+                getattr(node, "unpacker", None).__class__.__name__ == "UnpackerTilizeA"
+                and node.unpack_A_src.name in ("Fp8_e4m3", "Int8", "UInt8")
+                for node in operation.math_nodes
+            )
+        ).lower()
         return (
             f"    _llk_pack_init_<{bh_pack_mode}, false /* zero_output */, false /* skip_addrmod_config */>(\n"
-            f"        {pack_node.pack_src_format.cpp_underlying_value}, {face_r_dim}, TILE_C_DIM, {num_faces}, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */\n"
+            f"        {pack_node.pack_src_format.cpp_underlying_value}, {face_r_dim}, TILE_C_DIM, {num_faces}, 1 /* num_tiles */, {skip_workaround} /* skip_bh_tilize_workaround */\n"
             f"    );\n"
         )
 

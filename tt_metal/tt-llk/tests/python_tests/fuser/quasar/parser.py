@@ -536,9 +536,9 @@ class QuasarUnarySfpuMathSchema(UnarySfpuMathSchema):
     _checks: ClassVar = [
         *_sfpu_tile_checks,
         reject(
-            lambda s, tile, acc: tile.tile_dims != (32, 32)
-            and s.iterations not in ("tile", tile.total_tile_size() // 32),
-            "Quasar UnarySfpu on tiny tiles requires whole-tile iterations; use iterations: tile",
+            lambda s, tile, acc: s.iterations
+            not in ("tile", tile.total_tile_size() // 32),
+            "Quasar UnarySfpu requires whole-tile iterations; use iterations: tile",
         ),
         *UNARY_SFPU_CHECKS,
     ]
@@ -550,8 +550,8 @@ class QuasarBinarySfpuMathSchema(BinarySfpuMathSchema):
     _checks: ClassVar = [
         *_sfpu_tile_checks,
         reject(
-            lambda s, tile, acc: tile.tile_dims != (32, 32) and s.iterations != 32,
-            "Quasar BinarySfpu on tiny tiles requires whole-tile iterations; use iterations: 32",
+            lambda s, tile, acc: s.iterations != 32,
+            "Quasar BinarySfpu requires whole-tile iterations; use iterations: 32",
         ),
         *BINARY_SFPU_CHECKS,
     ]

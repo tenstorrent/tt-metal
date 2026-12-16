@@ -103,16 +103,19 @@ class L1Operation:
     def _batch_loop(self, blocks, body_fn, init_fn=None, uninit_fn=None) -> str:
         code = ""
         for planned in blocks:
-            body = planned.bank.emit_banks(
-                lambda constants: body_fn(planned, constants)
-            )
-            if not body:
-                continue
-            if init_fn is not None:
-                code += init_fn(planned)
-            code += body
-            if uninit_fn is not None:
-                code += uninit_fn(planned)
+
+            def bank_body(constants, planned=planned):
+                body = body_fn(planned, constants)
+                if not body:
+                    return body
+                # Per-block init runs inside the bank loop, once per block.
+                if init_fn is not None:
+                    body = init_fn(planned) + body
+                if uninit_fn is not None:
+                    body += uninit_fn(planned)
+                return body
+
+            code += planned.bank.emit_banks(bank_body)
         return code
 
     def _zone(self, config: "GlobalConfig", name: str, body: str) -> str:
