@@ -23,7 +23,7 @@ import ttnn
 
 from ....models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
 from ....pipelines.events import null_callback
-from ....pipelines.minimax_h3 import pipeline_minimax_h3
+from ....pipelines.minimax_h3 import pipeline_minimax_h3, policy
 from ....pipelines.minimax_h3.packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
     MINIMAX_H3_KEYFRAME_NOISE_AUG,
@@ -1244,12 +1244,53 @@ def test_the_refine_pass_of_a_soundtrack_request_with_no_lowres_stage_keeps_the_
     assert sound is audio
 
 
-def test_the_refine_pass_of_a_split_request_with_no_reference_soundtrack_keeps_the_first_passs_sound(monkeypatch):
-    """The caller hands `own_sound` to every split job whose keys ask for it, a plain one (no voice) too. Only a
-    request with reference soundtrack rows takes the refine pass's sound: this one's stays the first pass's."""
+def test_the_refine_pass_given_own_sound_returns_it_with_no_reference_soundtrack_too(monkeypatch):
+    """`own_sound` is the caller's word: the refine pass's sound is the one decoded, reference rows or not."""
     audio, sound, _start = _refine_a_soundtrack_request(monkeypatch, 0, own_sound=True)
 
-    assert sound is audio
+    assert sound is not audio
+
+
+def _plain_request_keeps_first_passs_sound(monkeypatch, env, weights, forwards):
+    """Whether a request of no voice (text only) decodes its low-res first pass's sound, not its refine pass's."""
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    passes, refine_pass = [], MiniMaxH3Pipeline._denoise_refine
+
+    def denoise_refine(self, transformer, layout, prompt, video, audio, *args, **job):
+        _video, sound = refine_pass(self, transformer, layout, prompt, video, audio, *args, **job)
+        passes.append((self, audio, sound))
+        return _video, sound
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_denoise_refine", denoise_refine)
+    _frame_request(monkeypatch, env, weights=weights, forwards=forwards, text=True)
+    ((pipeline, first_pass, refined),) = passes
+    (decoded,) = pipeline.sounds
+    assert decoded is refined
+    return refined is first_pass
+
+
+def test_a_listed_recipe_decodes_its_refine_passs_sound_and_its_off_key_the_first_passs(monkeypatch):
+    """The authors' final sound comes after their second pass: a recipe `REFINE_SOUND_ON` lists decodes the refine
+    pass's, `MINIMAX_H3_REFINE_SOUND=off` the low-res stage's, and a recipe or weights it does not list the same."""
+    monkeypatch.setattr(policy, "REFINE_SOUND_ON", {EROS_MAX_V1_TURBO: ((3, 3, 1, "euler"),)})
+    euler = _asks(3, 1, "euler")
+    assert not _plain_request_keeps_first_passs_sound(monkeypatch, euler, EROS_MAX_V1_TURBO, 3)
+    assert _plain_request_keeps_first_passs_sound(monkeypatch, euler | {REFINE_SOUND_ENV: "off"}, EROS_MAX_V1_TURBO, 3)
+    assert _plain_request_keeps_first_passs_sound(monkeypatch, euler, EROS_MAX_BETA7_FIX1, 3)  # other weights
+    assert _plain_request_keeps_first_passs_sound(
+        monkeypatch, _asks(2, 1, "euler"), EROS_MAX_V1_TURBO, 2
+    )  # other recipe
+
+
+@pytest.mark.parametrize(
+    ("weights", "recipe"),
+    [(weights, listed) for weights, recipes in policy.REFINE_SOUND_ON.items() for listed in recipes],
+)
+def test_every_recipe_the_table_lists_decodes_its_refine_passs_sound(monkeypatch, weights, recipe):
+    lowres, forwards, refine, sampler = recipe
+    env = _asks(lowres, refine, sampler)
+    assert not _plain_request_keeps_first_passs_sound(monkeypatch, env, weights, forwards)
+    assert _plain_request_keeps_first_passs_sound(monkeypatch, env | {REFINE_SOUND_ENV: "off"}, weights, forwards)
 
 
 @pytest.mark.parametrize("anchors", [(), ("first", "last")])

@@ -670,17 +670,29 @@ def refine_steps(env: Mapping[str, str]) -> int:
     return int(raw)
 
 
-#: `MINIMAX_H3_REFINE_SOUND=off` has a job with a reference soundtrack keep its low-res first stage's sound. Unset
-#: or `on`, such a job decodes the sound its refine pass stepped at full size beside the reference rows.
+#: `MINIMAX_H3_REFINE_SOUND=off` has a two-pass job keep its low-res first stage's sound. Unset or `on`, a job with a
+#: reference soundtrack decodes the sound its refine pass stepped at full size beside the reference rows, and so does
+#: a job of a recipe `REFINE_SOUND_ON` lists, the authors' final sound being the one after their second pass.
 REFINE_SOUND_ENV = "MINIMAX_H3_REFINE_SOUND"
+
+#: The two-pass recipes whose refine pass gives the sound, per transformer file (`_tile_overlap_weights`): each
+#: `(low-res forwards, whole request's forwards, refine forwards, sampler)` of a t2va job. Judged by the side
+#: against the mid of the sound before and after on the same noise (whole, 1-2 kHz, 2-4 kHz), loudness, clipping,
+#: noise and speech, with the picture the same bytes.
+REFINE_SOUND_ON: Mapping[str, tuple[tuple[int, int, int, str], ...]] = {}
 
 
 def refine_sound(env: Mapping[str, str]) -> bool:
-    """Whether the refine pass after a low-res first stage gives a job with a reference soundtrack its sound."""
+    """Whether the refine pass after a low-res first stage gives a job its sound where it can."""
     asked = env.get(REFINE_SOUND_ENV, "on")
     if asked not in ("on", "off"):
         raise ValueError(f"{REFINE_SOUND_ENV} is 'on' or 'off', got {asked!r}")
     return asked == "on"
+
+
+def refine_sound_listed(env: Mapping[str, str], weights: str | None, recipe: tuple[int, int, int]) -> bool:
+    """Whether `REFINE_SOUND_ON` lists `recipe` (the forwards of `lcm_device_step`) and the sampler for `weights`."""
+    return (*recipe, env.get(SAMPLER_ENV, "euler")) in REFINE_SOUND_ON.get(weights, ())
 
 
 #: `MINIMAX_H3_REFINE_DENOISE=d` is the denoise of the refine pass, the card's 0.3 when unset.

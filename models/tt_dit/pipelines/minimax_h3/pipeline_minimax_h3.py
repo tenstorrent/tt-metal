@@ -191,6 +191,7 @@ from .policy import (
     refine_color,
     refine_denoise,
     refine_sound,
+    refine_sound_listed,
     refine_steps,
     sampler,
     served_canvases,
@@ -3591,11 +3592,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             ratio = self.vae_config.spatial_compression_ratio
             # Never a traced pipeline: a step's noise is a fresh device tensor, and a captured trace leaves it no
             # room. Its cold request runs untraced, but stepping that one on the device would give its seed two clips.
+            listed_weights = self._tile_overlap_weights() if reference_kinds is None else None
+            recipe = (int(os.environ.get(LOWRES_STEPS_ENV, 0)), scheduler.num_inference_steps, refine_steps(os.environ))
             lcm_on_device = not self.trace_denoise and lcm_device_step(
                 os.environ,
-                self._tile_overlap_weights() if reference_kinds is None else None,
+                listed_weights,
                 keyframe_anchors,
-                (int(os.environ.get(LOWRES_STEPS_ENV, 0)), scheduler.num_inference_steps, refine_steps(os.environ)),
+                recipe,
                 (latent_width * ratio, latent_height * ratio),
                 num_latent_frames,
             )
@@ -3660,7 +3663,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     on_event=on_event,
                     vsa_grid=vsa_grid,
                     keep_color=keep_color,
-                    own_sound=isinstance(first_pass, tuple) and refine_sound(os.environ),
+                    own_sound=isinstance(first_pass, tuple)
+                    and refine_sound(os.environ)
+                    and (
+                        bool(layout.num_condition_audio_rows) or refine_sound_listed(os.environ, listed_weights, recipe)
+                    ),
                     canvas=(latent_height, latent_width),
                     lcm_on_device=lcm_on_device,
                 )
@@ -4720,9 +4727,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """The refine pass of `MINIMAX_H3_REFINE_STEPS` on its two schedules: the target rows go back to the grid's
         first sigma under fresh noise (`_refine_noise` of this `seed`) and are denoised from there, at this size.
         Returns the video rows and the sound's rows. The sound stays the first pass's, the pass steps a copy of the
-        audio rows, but under `own_sound` for a request with a reference soundtrack: there the copy is the sound, its
-        forwards at full size having stepped it beside the clean reference rows. The caller sets `own_sound` when the
-        first pass was a low-res stage and `policy.refine_sound` has it. `job` is what `_denoise` takes of the job.
+        audio rows, but under `own_sound` the copy is the sound: its forwards at full size stepped it, beside the clean
+        reference rows of a request with a reference soundtrack. The caller sets `own_sound` when the first pass was a
+        low-res stage, `policy.refine_sound` has it and the request has a reference soundtrack or a recipe
+        `policy.REFINE_SOUND_ON` lists. `job` is what `_denoise` takes of the job.
         `keep_color` is `policy.refine_color` of the request.
         """
         video_noise, audio_noise = noise
@@ -4761,7 +4769,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             later = target + (len(video_rows) - target) // num_latent_frames
             video_rows[later:] = (video_rows[later:].unflatten(-1, (channels, -1)) + back[:, None]).flatten(-2)
             self._log("refine pass: the later frames' colour put back by one amount per channel")
-        return video_rows, audio_rows if own_sound and layout.num_condition_audio_rows else first_pass_sound
+        return video_rows, audio_rows if own_sound else first_pass_sound
 
     def _refine_noise(
         self, seed: int, num_latent_frames: int, latent_height: int, latent_width: int, num_audio_latents: int
