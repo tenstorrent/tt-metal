@@ -116,7 +116,7 @@ ladder:
   step_dump_layers: []
   layer0_input: dumped
 # GL.4 (OWNER 2026-12-16): the packed 4x2k long golden, layers 0-2 at 512k: four requests, each its own 512k slice of
-# agentic_cc (text_offset k x 131072: the slices overlap in text but differ at every position, so a request given
+# agentic_cc (text_offset k x 8192, owner 2026-12-16: so the same offsets extend to the 1M rungs, s1040384 + 24576 <= 1,076,193: the slices overlap in text but differ at every position, so a request given
 # another's history fails), 2048-token chunks (the packed segment; under serving.max_chunk). The device test
 # (tests/packed/test_long_golden_packed_l02.py) loads each request's state before its last chunk into its own slot and
 # runs ONE 4x2k chunk, where the shipped thresholds take the gather engine and the block top-k. Golden dirs
@@ -135,7 +135,7 @@ ladder:
   chunk: 2048
   layers: [0, 1, 2]
   text: agentic_cc
-  text_offset: 131072
+  text_offset: 8192
   step_dump_layers: []
   layer0_input: dumped
 - name: s524288_c2048_l02_r2
@@ -143,7 +143,7 @@ ladder:
   chunk: 2048
   layers: [0, 1, 2]
   text: agentic_cc
-  text_offset: 262144
+  text_offset: 16384
   step_dump_layers: []
   layer0_input: dumped
 - name: s524288_c2048_l02_r3
@@ -151,7 +151,7 @@ ladder:
   chunk: 2048
   layers: [0, 1, 2]
   text: agentic_cc
-  text_offset: 393216
+  text_offset: 24576
   step_dump_layers: []
   layer0_input: dumped
 - name: s4096_c2048_l02_r0
@@ -169,7 +169,7 @@ ladder:
   chunk: 2048
   layers: [0, 1, 2]
   text: agentic_cc
-  text_offset: 131072
+  text_offset: 8192
   step_dump_layers: []
   layer0_input: dumped
 - name: s4096_c2048_l02_r2
@@ -178,7 +178,7 @@ ladder:
   chunk: 2048
   layers: [0, 1, 2]
   text: agentic_cc
-  text_offset: 262144
+  text_offset: 16384
   step_dump_layers: []
   layer0_input: dumped
 - name: s4096_c2048_l02_r3
@@ -187,7 +187,7 @@ ladder:
   chunk: 2048
   layers: [0, 1, 2]
   text: agentic_cc
-  text_offset: 393216
+  text_offset: 24576
   step_dump_layers: []
   layer0_input: dumped
 block_types:

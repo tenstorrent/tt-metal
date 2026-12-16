@@ -1,8 +1,8 @@
 intake:
   by: dnijemcevic
-  at: '2026-12-02T19:25:10'
+  at: '2026-12-16T11:01:35'
   files:
-    models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml: b06b400469c8531842ff0c24582c8baeea7b6f7ce87ba36e23c33e1a0bcda465
+    models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml: 343fd69add483ef932e29f94874db923256f0f8ede96dedc14cac12c03900d42
   note: ''
 shared:
   P.34:

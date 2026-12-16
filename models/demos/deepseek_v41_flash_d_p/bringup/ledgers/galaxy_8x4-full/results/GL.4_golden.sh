@@ -1,6 +1,6 @@
 #!/bin/bash
 # GL.4 (OWNER 2026-12-16): the CPU goldens of the packed 4x2k long-history check, layers 0-2 at 512k: four request rungs
-# s524288_c2048_l02_r0..r3 (text agentic_cc from offset 0 / 131072 / 262144 / 393216, 256 chunks of 2048), each at
+# s524288_c2048_l02_r0..r3 (text agentic_cc from offset 0 / 8192 / 16384 / 24576, 256 chunks of 2048), each at
 # native (fp32, the target) and official (bf16, the margin) = 8 passes. CPU only, no device. Written for bgdepyc01
 # (2 x EPYC 7543: 64 cores / 128 threads, NUMA node 0 = CPUs 0-31,64-95, node 1 = 32-63,96-127, 251 GB) and runs on
 # any Linux box with this repo and python_env (it reads the topology from lscpu).

@@ -4,7 +4,7 @@
 """GL.4 (OWNER 2026-12-16): the packed 4x2k long-history golden check, layers 0-2 at 512k, the SHIPPED thresholds.
 
 Four requests, each with its own 512k history: the spec ladder's rungs ``s524288_c2048_l02_r0..r3`` (results/
-GL.4_golden.sh; agentic_cc from offset 0 / 131072 / 262144 / 393216, 2048-token chunks, layers 0, 1, 2). The slices
+GL.4_golden.sh; agentic_cc from offset 0 / 8192 / 16384 / 24576, 2048-token chunks, layers 0, 1, 2). The slices
 overlap in text but differ at every position, so a request given another's history fails its comparison. Each golden
 holds the last chunk's layer outputs (and layer 0's input), every state at the end (window rings, layer 2's
 compressed KV, index keys, top-k ids over every position) and the fixed-size states' snapshot before the last chunk

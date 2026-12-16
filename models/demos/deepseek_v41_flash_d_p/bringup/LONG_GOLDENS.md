@@ -83,6 +83,15 @@ Host RAM: about 20-30 GB a pass.
 
 1. 512k: generate the golden (task GL.2), then run the device test (GL.3).
 2. If 512k passes: a 1M rung of the same form.
+   - The packed 4x2k requests use text offsets 0 / 8192 / 16384 / 24576 so that the same requests extend to 1M
+     (`s1040384` + 24576 <= the text's 1,076,193 tokens). Their slices match at ~0.35 % of positions by chance (longest
+     equal run 28 tokens): every request's history is its own.
+   - 1M resumes from the 512k golden, it does not start over: each 512k golden stores every layer's final state at
+     524288, and a run continued from that stored state (load_state) is bit-exact with an uninterrupted one, for both
+     passes at their stored dtypes (checked on 2+1 chunks of 2048, 16 threads). Nothing more needs to be dumped. Still
+     to build with the 1M rungs: a `resume_from: <512k rung>` option in generate_golden (load the source's final state,
+     start at its seq; refuse a different text, offset, chunk, layers, numerics or thread count). Same machine kind and
+     16 threads a pass as the 512k goldens (DS41-241).
 3. Packed 4x2k: generate the four goldens on bgdepyc01 (below), copy them back, run the device test.
 
 ## Packed 4x2k (GL.4)
@@ -98,7 +107,7 @@ Host RAM: about 20-30 GB a pass.
 
 | Rung | seq | chunk | text_offset | Golden dir |
 |---|---|---|---|---|
-| `s524288_c2048_l02_r0..r3` | 524288 (256 chunks) | 2048 | 0 / 131072 / 262144 / 393216 | `s524288_c2048_o<offset>` (+ `-official`) |
+| `s524288_c2048_l02_r0..r3` | 524288 (256 chunks) | 2048 | 0 / 8192 / 16384 / 24576 | `s524288_c2048_o<offset>` (+ `-official`) |
 | `s4096_c2048_l02_r0..r3` (`smoke: true`) | 4096 (2 chunks) | 2048 | the same | `s4096_c2048_o<offset>` (+ `-official`) |
 
 - All rungs: layers 0-2, text `agentic_cc`, `layer0_input: dumped`, no step dumps.
