@@ -87,9 +87,11 @@ inline void check_default_tile(const ttnn::Tensor& tensor, std::string_view op, 
 }
 
 // Checks that `tensor` is padded only up to whole tiles. Kernels that take tile counts from the padded shape and masks
-// from the logical one misplace tiles under custom padding, even when the logical shapes match.
+// from the logical one misplace tiles under custom padding, even when the logical shapes match. TILE layout holds a 1D
+// tensor [N] as the one row [1, N], so its padded shape has two dims.
 inline void check_tile_padding(const ttnn::Tensor& tensor, std::string_view op, std::string_view name) {
-    auto expected_padded = tensor.logical_shape();
+    const auto& logical = tensor.logical_shape();
+    auto expected_padded = logical.rank() == 1U ? ttnn::Shape{1U, logical[0]} : logical;
     expected_padded[-2] = tt::round_up(expected_padded[-2], tt::constants::TILE_HEIGHT);
     expected_padded[-1] = tt::round_up(expected_padded[-1], tt::constants::TILE_WIDTH);
     TT_FATAL(

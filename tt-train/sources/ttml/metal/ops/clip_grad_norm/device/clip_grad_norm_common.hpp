@@ -29,6 +29,7 @@ namespace ttml::metal::ops::clip_grad_norm::device {
 constexpr uint32_t kMaxRuntimeArgs = 4094U;
 
 // A gradient's tiles in the order the kernels walk them: rows of tiles_per_row tiles, rows_per_slice rows per 2D slice.
+// A 1D gradient [N] is the one slice [1, N], as TILE layout stores it.
 struct GradTiles {
     uint32_t num_tiles = 0U;
     uint32_t tiles_per_row = 0U;
@@ -41,7 +42,7 @@ inline GradTiles grad_tiles(const ttnn::Tensor& grad) {
     using tt::constants::TILE_HEIGHT;
     using tt::constants::TILE_WIDTH;
     const auto& shape = grad.logical_shape();
-    const uint32_t height = shape[-2];
+    const uint32_t height = shape.rank() >= 2U ? shape[-2] : 1U;
     const uint32_t width = shape[-1];
     return GradTiles{
         .num_tiles = static_cast<uint32_t>(grad.physical_volume() / tt::constants::TILE_HW),
@@ -199,7 +200,7 @@ inline void check_grads(const std::vector<ttnn::Tensor>& grads, std::string_view
         .dtypes = {tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::DataType::FLOAT32}};
     for (const auto& grad : grads) {
         check_device_tensor(grad, op, "gradient", kGradRequirements);
-        TT_FATAL(grad.logical_shape().rank() >= 2U, "{}: gradients must have rank 2 or more", op);
+        TT_FATAL(grad.logical_shape().rank() >= 1U, "{}: gradients must have rank 1 or more", op);
         check_default_tile(grad, op, "gradient");
         check_tile_padding(grad, op, "gradient");
         TT_FATAL(grad.dtype() == grads.front().dtype(), "{}: all gradients must share one dtype", op);
