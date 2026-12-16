@@ -85,7 +85,7 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();
-    uint32_t xt[NMAX], bs[NMAX];
+    uint32_t xt[NMAX] = {}, bs[NMAX] = {};
     const uint32_t* st[5];
     for (uint32_t j = 0; j < nr; ++j) {
         xt[j] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CS + j * CSLOT)[0];

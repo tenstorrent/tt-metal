@@ -91,12 +91,12 @@ template <uint32_t IB>
 inline void make_law(
     const uint16_t* cv, const uint8_t* ci, uint32_t r, uint32_t invT, uint32_t topp, uint32_t topk, Law& L) {
     const uint32_t k = (topk >= 1 && topk <= KC) ? topk : KC;
-    uint32_t heads[NCOL];
+    uint32_t heads[NCOL] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint32_t c = 0; c < NCOL; ++c) {
         heads[c] = 0;
     }
     int32_t v0 = 0;
-    uint32_t e[KC];
+    uint32_t e[KC] = {};
     uint64_t tot = 0;
     for (uint32_t i = 0; i < k; ++i) {
         int32_t best = -1;
@@ -235,7 +235,7 @@ inline void verify_user(
         mode = 1;
     }
     uint32_t g = 0;
-    uint32_t pX[5], qX[5];
+    uint32_t pX[5] = {0, 0, 0, 0, 0}, qX[5] = {0, 0, 0, 0, 0};
     if (mode == 2) {
         g = par[P_G];
         g = g < 1 ? 1 : g;
@@ -267,7 +267,7 @@ inline void verify_user(
                 ++tau;
             }
         } else {
-            uint32_t w[6];
+            uint32_t w[6] = {0, 0, 0, 0, 0, 0};
             w[0] = Q24;
             for (uint32_t i = 1; i <= g; ++i) {
                 const uint64_t q = udiv64((uint64_t)w[i - 1] * pX[i - 1], qX[i - 1]);
