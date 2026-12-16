@@ -68,8 +68,8 @@ ALWI void rand_tile_init(uint32_t seed = 0, uint32_t stream_id = 0) {
  * on the SFPU PRNG state, and Wormhole and Blackhole give identical values. Give every tile of a
  * stream its own tile_index (for example its index in the tensor); every 32-bit index gives distinct
  * values. Call rand_keyed_tile_init() once before the first call. No seeding or wait is needed.
- * On Quasar this waits for the thread's earlier Tensix work, reseeds the SFPU PRNG with
- * rand_tile_init(seed, tile_index) and calls rand_tile, so values are deterministic per tile but
+ * On Quasar this waits for the thread's earlier Tensix work, reseeds the SFPU PRNG with a seed mixed
+ * from (seed, tile_index) and calls rand_tile, so values are deterministic per tile but
  * differ from Wormhole and Blackhole. Each tile there pays that drain and the reseed's settle time.
  * On Wormhole, this operation records replay slots 0-15, programs LREG12-LREG14 and overwrites
  * ADDR_MOD_6 (dest incr 2). Callers sharing that state with other SFPU operations must re-run their
@@ -89,11 +89,30 @@ ALWI void rand_tile_init(uint32_t seed = 0, uint32_t stream_id = 0) {
  * | scale          | FP32 bit pattern producing [from, from + scale], inclusively  | uint32_t | Must be non-negative; zero produces a constant tile   | True      |
  */
 // clang-format on
+#ifdef ARCH_QUASAR
+namespace detail {
+// The Quasar keyed fallback's per-tile seed. The PRNG seeds lane l with seed + l * 0x9E3779B9, so a seed linear in
+// the tile index (seed + tile_index * 0x9E3779B9) would give adjacent tiles 63 of their 64 lane states in common,
+// shifted by one lane. fmix32 makes neighbouring tiles' seeds unrelated.
+inline uint32_t keyed_fallback_fmix32(uint32_t h) {
+    h ^= h >> 16;
+    h *= 0x85EBCA6BU;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35U;
+    h ^= h >> 16;
+    return h;
+}
+inline uint32_t keyed_fallback_tile_seed(uint32_t seed, uint32_t tile_index) {
+    return keyed_fallback_fmix32(seed + keyed_fallback_fmix32(tile_index));
+}
+}  // namespace detail
+#endif
+
 ALWI void rand_keyed_tile(uint32_t idst, uint32_t seed, uint32_t tile_index, uint32_t from, uint32_t scale) {
 #ifdef ARCH_QUASAR
     // The seed is a RISC write to config: wait for the previous tile's SFPU work so it can't draw from it.
     MATH(tensix_sync());
-    rand_tile_init(seed, tile_index);
+    rand_tile_init(detail::keyed_fallback_tile_seed(seed, tile_index));
     rand_tile(idst, from, scale);
 #else
     MATH(uint32_t face_index = tile_index * 4);
