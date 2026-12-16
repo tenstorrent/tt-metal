@@ -36,6 +36,7 @@
 
 #include "cost2d.hpp"
 #include "../amm_debug.hpp"
+#include "../automatmul_program_config.hpp"  // NWT-3: BL1_*
 
 #pragma STDC FP_CONTRACT OFF
 
