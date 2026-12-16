@@ -502,7 +502,7 @@
     pytest --timeout 600 -v -n 0 -m tier1_compile_group_1 models/experimental/ops/quasar/tests/tier1_ops/single_device/
   skus:
     sim_quasar:
-      timeout: 19
+      timeout: 18
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
