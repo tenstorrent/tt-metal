@@ -15,7 +15,7 @@ import ml_dtypes
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.formats._spec import AddOffset, FormatSpec, Transpose, WeightRule
+from ttml.formats import AddOffset, FormatSpec, Transpose, WeightRule, validate_positive_int
 
 _BF16 = np.dtype(ml_dtypes.bfloat16)
 
@@ -44,7 +44,8 @@ class HfSpec(FormatSpec):
     """Model-specific conversion contract between canonical TTML parameters and a HuggingFace checkpoint.
 
     Model classes declare ``@classmethod def hf_spec(cls, config, parameter_names=None) -> HfSpec``; ``ttml.formats.hf``
-    executes the spec's declarative :class:`WeightRule`s and owns reading/writing the safetensors directory.
+    executes the spec's declarative :class:`~ttml.formats.WeightRule` entries and owns reading/writing the safetensors
+    directory.
     """
 
     patch_hf_config: ConfigPatcher | None = None
@@ -58,8 +59,11 @@ class HfSpec(FormatSpec):
 
 
 class HfSpecProvider(Protocol):
+    """Protocol implemented by model classes that expose ``@classmethod def hf_spec(cls, config, parameter_names=None)``."""
+
     @classmethod
-    def hf_spec(cls, config: Any, parameter_names: Iterable[str] | None = None) -> HfSpec: ...
+    def hf_spec(cls, config: Any, parameter_names: Iterable[str] | None = None) -> HfSpec:
+        ...
 
 
 HfSpecLike = HfSpec | tuple[type[HfSpecProvider], Any] | Callable[[tuple[str, ...]], HfSpec]
@@ -172,6 +176,12 @@ def _check_model_cls_has_hf_spec(model_cls: type) -> Callable[..., Any]:
     return spec_fn
 
 
+def _reject_class_spec(spec: type) -> None:
+    if callable(getattr(spec, "hf_spec", None)):
+        raise TypeError(f"{_SPEC_KIND_ERROR}class {spec.__name__} (pass ({spec.__name__}, config) instead)")
+    raise TypeError(f"{_SPEC_KIND_ERROR}class {spec.__name__}")
+
+
 def check_spec_kind(model: Any | None, spec: HfSpecLike | None) -> None:
     """Fail fast on invalid *spec* or a model class lacking ``hf_spec`` before touching device state."""
     if spec is None:
@@ -186,6 +196,8 @@ def check_spec_kind(model: Any | None, spec: HfSpecLike | None) -> None:
     if _is_model_config_pair(spec):
         _check_model_cls_has_hf_spec(spec[0])
         return
+    if isinstance(spec, type):
+        _reject_class_spec(spec)
     if callable(spec):
         return
     raise TypeError(f"{_SPEC_KIND_ERROR}{type(spec).__name__}")
@@ -222,6 +234,8 @@ def resolve_spec(
         if not isinstance(result, HfSpec):
             raise TypeError(f"{model_cls.__name__}.hf_spec() must return an HfSpec, got {type(result).__name__}")
         return result
+    if isinstance(spec, type):
+        _reject_class_spec(spec)
     if callable(spec):
         result = spec(parameter_names)
         if not isinstance(result, HfSpec):
@@ -258,8 +272,14 @@ def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]
     Applies to ``1 TTML <-> N target`` rules with ``combine`` in ``("concat_rows", "concat_cols")``: DCP puts a fused
     parameter back in canonical order using the layer's ``fused_segments``, and *rule* cuts those canonical segments
     into HF tensors. If the two disagree on segment sizes, rows would be cut in the wrong places silently; comparing
-    the DCP ``transform`` against :func:`dcp.fused_segments` catches any mismatch up front.
+    the DCP ``transform`` against :func:`~ttml.distributed_checkpointing.fused_segments` catches any mismatch up front.
     """
+    if not isinstance(rule, WeightRule):
+        raise TypeError(f"rule must be a WeightRule, got {type(rule).__name__}")
+    if not isinstance(transform, (dcp.Identity, dcp.Pad, dcp.Segments)):
+        raise TypeError(f"transform must be a DCP Transform, got {type(transform).__name__}")
+    if isinstance(tp_split, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(tp_split, Sequence):
+        raise TypeError(f"tp_split must be a sequence of positive ints, got {type(tp_split).__name__}")
     if len(rule.ttml.tensors) != 1 or len(rule.target.tensors) < 2:
         return
     combine = rule.target.combine
@@ -268,11 +288,12 @@ def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]
 
     ttml_ref = rule.ttml.tensors[0]
     name = ttml_ref.name
+    validated_split = tuple(validate_positive_int(s, what=f"{name}: tp_split entries") for s in tp_split)
     is_1d = len(ttml_ref.shape) == 1
-    ndim = len(tp_split)
+    ndim = len(validated_split)
     min_ndim = 1 if is_1d else 2
     if ndim < min_ndim:
-        raise ValueError(f"{name}: expected at least {min_ndim}-D tp_split, got {tuple(tp_split)}")
+        raise ValueError(f"{name}: expected at least {min_ndim}-D tp_split, got {validated_split}")
 
     block_shapes = [ref.block_shape(direction="forward") for ref in rule.target.tensors]
     if combine == "concat_cols":
@@ -299,7 +320,7 @@ def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]
         dim = ndim - 2
         axis_label = "rows"
 
-    shards = int(tp_split[dim])
+    shards = validated_split[dim]
     target_names = ", ".join(ref.name for ref in rule.target.tensors)
     try:
         expected = dcp.fused_segments(dim, sizes, shards)

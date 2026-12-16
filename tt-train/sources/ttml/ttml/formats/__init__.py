@@ -26,6 +26,7 @@ from ._spec import (
     check_canonical_shape,
     resolve_root,
     validate_positive_int,
+    validate_rules,
     validate_str_iterable,
 )
 
@@ -46,5 +47,6 @@ __all__ = [
     "check_canonical_shape",
     "resolve_root",
     "validate_positive_int",
+    "validate_rules",
     "validate_str_iterable",
 ]

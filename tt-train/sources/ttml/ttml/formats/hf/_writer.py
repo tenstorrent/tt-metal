@@ -5,16 +5,18 @@
 """Write a TTML model or DCP checkpoint as a HuggingFace model directory.
 
 A model class declares its conversion contract via ``@classmethod def hf_spec(cls, config, parameter_names=None)``.
-This module executes those declarative :class:`WeightRule`s on host canonical arrays (obtained through
-``ttml.distributed_checkpointing``'s public API only) and owns everything format-specific: dtypes, overflow checks,
-sharding into ``model*.safetensors`` + ``model.safetensors.index.json`` as ``save_pretrained`` lays them out, per-file
-replacement rolled back on error, and copying/syncing config and tokenizer files alongside.
+This module executes those declarative :class:`~ttml.formats.WeightRule` entries on host canonical arrays (obtained
+through ``ttml.distributed_checkpointing``'s public API only) and owns everything format-specific: dtypes, overflow
+checks, sharding into ``model*.safetensors`` + ``model.safetensors.index.json`` as ``save_pretrained`` lays them out,
+per-file replacement rolled back on error, and copying/syncing config and tokenizer files alongside.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import math
+import operator
 import os
 import re
 import shutil
@@ -31,7 +33,7 @@ import numpy as np
 import ttnn
 
 import ttml.distributed_checkpointing as dcp
-from ttml.formats._spec import PathLike, WeightRule, apply_to_target, check_canonical_shape
+from ttml.formats import CustomTransform, PathLike, WeightRule, apply_to_target, check_canonical_shape
 
 from ._spec import (
     HF_DTYPE_NAMES,
@@ -76,6 +78,41 @@ _RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
 _INT_RE = re.compile(r"(\d+)")
 
 
+_SHARD_SIZE_UNITS: Mapping[str, int] = {"TB": 10**12, "GB": 10**9, "MB": 10**6, "KB": 10**3}
+
+
+def _validate_max_shard_size(max_shard_size: int | str) -> int:
+    """Validate *max_shard_size* and return a positive byte count (matching HF's ``TB``/``GB``/``MB``/``KB`` units)."""
+    if isinstance(max_shard_size, (bool, np.bool_)):
+        raise TypeError("max_shard_size must be a positive int or size string, not bool")
+    if isinstance(max_shard_size, str):
+        raw = max_shard_size.strip()
+        unit = raw[-2:].upper()
+        if unit not in _SHARD_SIZE_UNITS:
+            raise ValueError(
+                f"max_shard_size unit {unit!r} not supported; expected one of TB, GB, MB, KB. Got {max_shard_size!r}"
+            )
+        try:
+            num = float(raw[:-2].strip())
+        except ValueError as err:
+            raise ValueError(f"could not parse max_shard_size {max_shard_size!r}: {err}") from None
+        if not math.isfinite(num) or num <= 0:
+            raise ValueError(f"max_shard_size must be finite and positive, got {max_shard_size!r}")
+        size = int(num * _SHARD_SIZE_UNITS[unit])
+        if size <= 0:
+            raise ValueError(f"max_shard_size must be at least 1 byte, got {max_shard_size!r}")
+        return size
+    try:
+        size = operator.index(max_shard_size)
+    except TypeError:
+        raise TypeError(
+            f"max_shard_size must be a positive int or size string, got {type(max_shard_size).__name__}"
+        ) from None
+    if size <= 0:
+        raise ValueError(f"max_shard_size must be positive, got {size}")
+    return size
+
+
 def _save_safetensors_streaming(
     tensors: Mapping[str, np.ndarray],
     path: Path,
@@ -85,9 +122,14 @@ def _save_safetensors_streaming(
     """Write a ``.safetensors`` file by streaming each tensor's bytes directly without duplicating the whole shard."""
     header: dict[str, Any] = {}
     if metadata:
+        for k, v in metadata.items():
+            if not (isinstance(k, str) and isinstance(v, str)):
+                raise ValueError(f"safetensors metadata must map str -> str, got {k!r}: {type(v).__name__}")
         header["__metadata__"] = dict(metadata)
     offset = 0
     for name, raw in tensors.items():
+        if name == "__metadata__":
+            raise ValueError("'__metadata__' is reserved by the safetensors format and cannot be a tensor name")
         native = raw.dtype if raw.dtype.byteorder in ("=", "|") else raw.dtype.newbyteorder("=")
         tag = _SAFETENSORS_DTYPE_TAGS.get(native)
         if tag is None:
@@ -213,7 +255,7 @@ def _check_rank_zero(caller: str) -> None:
 
 
 def _natural_key(name: str) -> tuple[tuple[int, int | str], ...]:
-    return tuple((0, int(part)) if part.isdigit() else (1, part) for part in _INT_RE.split(name))
+    return tuple((0, int(part)) if (part.isascii() and part.isdigit()) else (1, part) for part in _INT_RE.split(name))
 
 
 def _rule_sort_key(rule: WeightRule) -> tuple[int, tuple[tuple[int, int | str], ...], str]:
@@ -282,6 +324,10 @@ def _validate_export(
     return _export_dtype(dtype, stored)
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"config.json contains non-standard JSON constant {token!r}")
+
+
 def _prepare_config_json(
     source_config: Path,
     written: np.dtype,
@@ -292,7 +338,7 @@ def _prepare_config_json(
     """Read, sync, and serialize ``config.json`` up front so malformed JSON or patcher errors fail before any parameter
     is read. Returns the serialized JSON text when the config changed, or ``None`` when the source file can be copied
     verbatim."""
-    original = json.loads(source_config.read_text(encoding="utf-8"))
+    original = json.loads(source_config.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
     if not isinstance(original, dict):
         raise ValueError(f"config.json must contain a JSON object, got {type(original).__name__}")
     patched = copy.deepcopy(original)
@@ -310,15 +356,16 @@ def _prepare_config_json(
             UserWarning,
             stacklevel=warn_stacklevel,
         )
-    if patched != original:
-        return json.dumps(patched, indent=2, sort_keys=True) + "\n"
+    serialized = json.dumps(patched, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    if serialized != json.dumps(original, indent=2, sort_keys=True, allow_nan=False) + "\n":
+        return serialized
     return None
 
 
 def _validate_out_dir(out_path: Path) -> Path:
     """Validate that *out_path* and every traversed component is a directory (or not yet created) and return its
     resolved path. Rejects regular files, dangling symlinks, dangling-symlink ancestors, and ``file/..`` paths."""
-    anchor = Path(out_path.anchor) if out_path.is_absolute() else Path.cwd()
+    anchor = Path(out_path.anchor) if out_path.is_absolute() else Path.cwd().resolve()
     parts = out_path.parts[1:] if out_path.is_absolute() else out_path.parts
     cur = anchor
     for part in parts:
@@ -327,11 +374,15 @@ def _validate_out_dir(out_path: Path) -> Path:
         if part == "..":
             if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
                 raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
+            if cur.is_symlink():
+                cur = cur.resolve()
             cur = cur.parent
             continue
         cur = cur / part
         if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
             raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
+        if cur.is_symlink():
+            cur = cur.resolve()
     resolved = out_path.resolve()
     if (resolved.exists() or resolved.is_symlink()) and not resolved.is_dir():
         raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
@@ -350,6 +401,37 @@ def _choose_staging_parent(resolved_out: Path) -> Path:
         if not same_fs or not os.access(parent, os.W_OK | os.X_OK):
             return resolved_out
     return parent
+
+
+def _detach_views_if_needed(
+    casted_map: dict[str, np.ndarray],
+    rule: WeightRule,
+    tensor_to_filename: Mapping[str, str],
+) -> None:
+    """Copy multi-target views when keeping them would pin dead bytes or cross a shard boundary.
+
+    Runs in its own frame so temporary loop references to backing arrays never outlive this call.
+    """
+    if len(casted_map) <= 1:
+        return
+    has_custom = any(isinstance(tr, CustomTransform) for ref in rule.target.tensors for tr in ref.transforms)
+    views_by_base: dict[int, tuple[Any, list[str]]] = {}
+    for hf_name, arr in casted_map.items():
+        if not arr.flags.owndata:
+            base: Any = arr
+            while isinstance(base.base, np.ndarray):
+                base = base.base
+            views_by_base.setdefault(id(base), (base, []))[1].append(hf_name)
+    for base, view_names in views_by_base.values():
+        must_detach = (
+            has_custom
+            or not (isinstance(base, np.ndarray) and base.flags.owndata)
+            or len({tensor_to_filename[n] for n in view_names}) > 1
+            or sum(casted_map[n].nbytes for n in view_names) < base.nbytes
+        )
+        if must_detach:
+            for n in view_names:
+                casted_map[n] = casted_map[n].copy()
 
 
 def _write(
@@ -377,6 +459,9 @@ def _write(
     ttml_to_rule_idx = {ref.name: idx for idx, rule in enumerate(rules) for ref in rule.ttml.tensors}
     expected_ttml = set(ttml_to_rule_idx)
     shapes = {ref.name: ref.shape for rule in rules for ref in rule.target.tensors}
+    if "__metadata__" in shapes:
+        raise ValueError("'__metadata__' is reserved by the safetensors format and cannot be a tensor name")
+    validated_shard_size = _validate_max_shard_size(max_shard_size)
 
     out_path = Path(out_dir)
     resolved_out = _validate_out_dir(out_path)
@@ -392,7 +477,7 @@ def _write(
         shapes,
         get_storage_size=lambda shape: int(np.prod(shape)) * written.itemsize,
         filename_pattern="model{suffix}.safetensors",
-        max_shard_size=max_shard_size,
+        max_shard_size=validated_shard_size,
     )
 
     # Check predictable directory collisions up front, before reading any parameter or writing any shard.
@@ -401,7 +486,14 @@ def _write(
         planned_names.add(WEIGHTS_INDEX_NAME)
     source_config_files: list[str] = []
     if source_dir is not None:
-        source_config_files = [file_name for file_name in HF_CONFIG_FILES if (source_dir / file_name).is_file()]
+        for file_name in HF_CONFIG_FILES:
+            cand = source_dir / file_name
+            if cand.is_file():
+                source_config_files.append(file_name)
+            elif cand.is_dir():
+                raise IsADirectoryError(f"expected file in hf_source_dir, got directory: {cand}")
+            elif cand.is_symlink():
+                raise FileNotFoundError(f"broken symlink in hf_source_dir: {cand}")
         planned_names.update(source_config_files)
     stale_candidates: list[Path] = [
         resolved_out / WEIGHTS_NAME,
@@ -459,14 +551,14 @@ def _write(
                 continue
             converted = apply_to_target(ttml_vals, rule, copy=False)
             del ttml_vals
-            multi_target = len(rule.target.tensors) > 1
+            casted_map: dict[str, np.ndarray] = {}
             while converted:
                 hf_name, value = converted.popitem()
-                casted = _cast_for_export(hf_name, value, written)
-                if casted is value and multi_target and not casted.flags.owndata:
-                    casted = casted.copy()
-                pending[hf_name] = casted
-                del value, casted
+                casted_map[hf_name] = _cast_for_export(hf_name, value, written)
+                del value
+            _detach_views_if_needed(casted_map, rule, split.tensor_to_filename)
+            pending.update(casted_map)
+            del casted_map
             # Flush every shard whose tensors are all in, even if parameters arrive out of rule order.
             ready = [fn for fn, names in remaining_shards.items() if all(tensor in pending for tensor in names)]
             for filename in ready:
@@ -580,14 +672,14 @@ def write(
 ) -> Path:
     """Write canonical *parameters*, ``(name, array)`` pairs, as a HuggingFace model directory according to *spec*.
 
-    Every TTML parameter *spec* maps must come exactly once; each :class:`WeightRule` transforms its TTML tensors into
-    HF tensors (:func:`apply_to_target`) and writes them as *dtype*. Weights are laid out as ``save_pretrained`` lays
-    them out: one ``model.safetensors``, or shards of at most *max_shard_size* with ``model.safetensors.index.json``,
-    following *spec*'s rule order. A shard is written as soon as its tensors are in, so host RAM holds about one shard
-    when parameters arrive in rule order. Config and tokenizer files of *hf_source_dir* are copied alongside with
-    ``config.json`` updated to match *dtype* and patched by ``spec.patch_hf_config`` followed by *patch_hf_config* (if
-    both are omitted while *hf_source_dir* contains ``config.json``, a ``UserWarning`` is emitted). Rank-0 /
-    single-process only.
+    Every TTML parameter *spec* maps must come exactly once; each :class:`~ttml.formats.WeightRule` transforms its TTML
+    tensors into HF tensors (:func:`~ttml.formats.apply_to_target`) and writes them as *dtype*. Weights are laid out as
+    ``save_pretrained`` lays them out: one ``model.safetensors``, or shards of at most *max_shard_size* with
+    ``model.safetensors.index.json``, following *spec*'s rule order. A shard is written as soon as its tensors are in, so
+    host RAM holds about one shard when parameters arrive in rule order. Config and tokenizer files of *hf_source_dir*
+    are copied alongside with ``config.json`` updated to match *dtype* and patched by ``spec.patch_hf_config`` followed
+    by *patch_hf_config* (if both are omitted while *hf_source_dir* contains ``config.json``, a ``UserWarning`` is
+    emitted). Rank-0 / single-process only.
     """
     _check_rank_zero("write")
     return _write(
@@ -618,9 +710,10 @@ def export(
     config)`` pair, or a callable ``parameter_names -> HfSpec``). An explicit *patch_hf_config* chains after the
     resolved spec's own ``patch_hf_config`` (if neither is set when *hf_source_dir* contains ``config.json``, a
     ``UserWarning`` is emitted). Each parameter is gathered to the host and put in canonical layout first
-    (:func:`dcp.canonical_parameters`), so DP, FSDP, and TP models export identically to a single-device model; FSDP
-    modules left gathered raise :class:`dcp.CheckpointError`. Rank-0 / single-process only; for multi-host TP/FSDP
-    jobs, save a DCP checkpoint and run :func:`export_from_checkpoint` on rank 0 or offline.
+    (:func:`~ttml.distributed_checkpointing.canonical_parameters`), so DP, FSDP, and TP models export identically to a
+    single-device model; FSDP modules left gathered raise :class:`~ttml.distributed_checkpointing.CheckpointError`.
+    Rank-0 / single-process only; for multi-host TP/FSDP jobs, save a DCP checkpoint and run
+    :func:`export_from_checkpoint` on rank 0 or offline.
     """
     _check_rank_zero("export")
     check_spec_kind(model, spec)
