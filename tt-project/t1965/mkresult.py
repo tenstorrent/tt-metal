@@ -1,7 +1,8 @@
 # Builds run 7885's result.json for task 1965.  python3 mkresult.py landed <sha12> '<GATE json>' | waiting | nopush '<why>' '<GATE json or {}>'
-import json, sys
+import json, os, sys
 
-RUN = "/home/smarton/fasth3/tt-metal/tt-project/state/runs/7885"
+RUN = "/home/smarton/fasth3/tt-metal/tt-project/state/runs/7885"  # the run that made the evidence files
+OUT = os.environ["TTP_RUN_DIR"]  # the run that hands off
 mode = sys.argv[1]
 C = "https://github.com/tenstorrent/tt-metal/commit/"
 SHEET = "/home/smarton/fasth3/private/lcm-device-step-1965/"
@@ -39,7 +40,7 @@ followups = [
     {
         "title": "ErosMax plain fast first + last 10 s: MINIMAX_H3_LCM_DEVICE_STEP on by default for this cell (0.275 s a clip measured, pairs passed)",
         "kind": "code",
-        "spec": "Default-on change named by task 1965. Cell: ErosMax plain fast first + last, 10 s, 1344x768, 3 small forwards + learned upscale + 2 full forwards, LCM sampler, untraced. Setting: MINIMAX_H3_LCM_DEVICE_STEP=1 (the switch is on ltx-rt, off by default). Off switch: MINIMAX_H3_LCM_DEVICE_STEP unset or 0. Two ways: (1) the coordinator hands sulphur the key for this cell's process, which also turns it on for every other untraced LCM job of that process, so only after those cells passed; or (2) a per-cell entry in models/tt_dit/pipelines/minimax_h3/policy.py (weights digest, job kind, forwards) that turns it on for this cell alone, with =0 as the off switch and one CPU test, plus one blx04 A/B on the exact head (task 1965's kit: tt-project/t1965/ on branch ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l). Evidence: task 1965 job a1, 6 timed clips an arm: denoise 6.661 -> 6.386 s; VBench not worse, look and background rows pass (sheets in /home/smarton/fasth3/private/lcm-device-step-1965/). When it is on by default, record the gap row: bin/fasth3-gap-row beyond-list 0.405 <commit> <task> (task 1962's 0.13 + 0.275). gap: clip time against 8.0 s (message id 3131): 8.32 s measured at host load 46-50, about 8.08 s on the quiet-host base.",
+        "spec": "Default-on change named by task 1965. Cell: ErosMax plain fast first + last, 10 s, 1344x768, 3 small forwards + learned upscale + 2 full forwards, LCM sampler, untraced. Setting: MINIMAX_H3_LCM_DEVICE_STEP=1 (the switch is on ltx-rt, off by default). Off switch: MINIMAX_H3_LCM_DEVICE_STEP unset or 0. Two ways: (1) the coordinator hands sulphur the key for this cell's process, which also turns it on for every other untraced LCM job of that process, so only after those cells passed; or (2) a per-cell entry in models/tt_dit/pipelines/minimax_h3/policy.py (weights digest, job kind, forwards) that turns it on for this cell alone, with =0 as the off switch and one CPU test, plus one blx04 A/B on the exact head (task 1965's kit: tt-project/t1965/ on branch ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l). Evidence: task 1965 job a1, 6 timed clips an arm: denoise 6.661 -> 6.386 s; VBench not worse, look and background rows pass (sheets in /home/smarton/fasth3/private/lcm-device-step-1965/). When it is on by default, record the gap row: bin/fasth3-gap-row beyond-list <the row's value then + 0.275> <commit> <task> (0.405 with today's 0.13 of tasks 1954 and 1962; the script overwrites the row, it does not add). gap: clip time against 8.0 s (message id 3131): 8.32 s measured at host load 46-50, about 8.08 s on the quiet-host base.",
     },
     {
         "title": "MINIMAX_H3_LCM_DEVICE_STEP on the other LCM cells: same-noise pairs per cell before it is turned on there",
@@ -64,7 +65,7 @@ followups = [
     {
         "title": "harness: add task 1965 as an owner of gap row beyond-list",
         "kind": "harness",
-        "spec": "In tt-project/harness/bin/fasth3-rows-owners.json add 1965 to the owners of row beyond-list (now [925]; task 1962 wrote its 0.13 s there). Task 1965 wrote no gap row: its switch is off by default, so served clips do not have its 0.275 s yet; the default-on follow-up records beyond-list 0.405.",
+        "spec": "In tt-project/harness/bin/fasth3-rows-owners.json add 1965 to the owners of row beyond-list (now [925]; task 1962 wrote 0.13 s there, its own saving plus task 1954's). Task 1965 wrote no gap row: its switch is off by default, so served clips do not have its 0.275 s yet; the default-on follow-up records it (0.405 with today's 0.13).",
     },
 ]
 
@@ -131,9 +132,9 @@ if mode == "landed":
     )
     land = (
         f"Landed: [{sha}]({C}{sha}), the switch alone in its commit (52 added lines), with a CPU test of the device step against the host step; checks and the ponytail review passed on that head. {a2}\n"
-        f"No gap row yet: the switch is off by default, so served clips do not have the saving. The default-on follow-up records it (row beyond-list: task #1962's 0.13 + 0.275 = 0.405 s)."
+        f"No gap row yet: the switch is off by default, so served clips do not have the saving. The default-on follow-up records it (row beyond-list: the 0.13 s of tasks #1954 and #1962 + 0.275 = 0.405 s)."
     )
-    nxt = "Follow-ups handed to the coordinator: turning the switch on for this cell (your call or the coordinator's hand-over to sulphur); pairs for the other LCM cells the switch touches (voice forms, stream clips at 4 steps, Mystic, the two-pass 8 + 3 recipes, start-picture and text jobs with LCM, portrait and square) before it is on there; the cuts below."
+    nxt = "Follow-ups handed to the coordinator: turning the switch on for this cell (the coordinator does the hand-over to sulphur); pairs for the other LCM cells the switch touches (voice forms, stream clips at 4 steps, Mystic, the two-pass 8 + 3 recipes, start-picture and text jobs with LCM, portrait and square) before it is on there; the cuts below."
     out.update(
         {
             "status": "done",
@@ -179,5 +180,5 @@ elif mode == "waiting":
             ),
         }
     )
-json.dump(out, open(RUN + "/result.json", "w"), indent=1)
+json.dump(out, open(OUT + "/result.json", "w"), indent=1)
 print(mode, len(out.get("message", "")), "chars message;", len(json.dumps(out)), "bytes")
