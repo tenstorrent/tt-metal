@@ -273,3 +273,17 @@ Next run:
    block of 17:42 PST); same for forwards 2 and 3 (`08-...a.0`), then `09` (upscale) and `16` (final).
 5. Decode of the reference latents on yyz2-c31u02 (tail first), rows, em4 clips and README, o948 receipt, clean-up.
 Box-hours: send.sh and the chain each booked jobs a1, b1 and c1: task 1940's device seconds on yyz2-c21u08 count twice.
+
+### 18:17 PST 12-15: update of turn 7733.0, and the wait
+- Both conditionings (s42 with the device's noise, tiny) ended on yyz2-c31u02 at 18:15:10 PST with rc 0 ("REF1940 cond
+  ok"); the watcher saw cond=1 at 18:15:14 PST and pulls, removes the text encoder, pushes and starts by itself.
+- Update 7733.0: start the forwards at once (the watcher does), ROWS note with the start time and the new row times
+  (STILL TO SEND: start time from `rec/STARTS-s42`; estimate small pass about 22:30 PST, full forward about 04:15 PST);
+  Quad holds yyz2-c21u08 19:00-19:45 PST for a tray test: our run stays on at most 28 cores (4-31) until 19:45 PST, so
+  the tiny try-out (cores 36-39) must have ended by 19:00 PST or be stopped then by its pid; after 19:45 PST the run
+  may be widened at a forward boundary if the rate gains (say so in a note).
+- box-claim: FastH3 CPU-only entry of kind other on yyz2-c21u08 until 06:00 PST 12-16, added 18:16 PST. Release when
+  the run ends: `cd /home/smarton/tt-buddy-work && tt-project/harness/bin/box-claim c21u08 FastH3 --release`.
+  The FastH3 entry on yyz2-c31u02 is task 1895's: never release it.
+- The wait: `bash tt-project/t1940/probe1940.sh <epoch of the latest wake> [tiny]` (restart counters, watcher ended,
+  blx04 restarted, full decode home, tiny done).
