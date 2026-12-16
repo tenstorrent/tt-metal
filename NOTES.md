@@ -1,6 +1,6 @@
 # Task 1950: why the plain start + last form's forwards read slower than the voice form's
 
-State at 01:28 PST 2026-12-16 (run 7823, the fix round after review run 7818). No code change, no device job of
+State at 01:36 PST 2026-12-16 (run 7823, the fix round after review run 7818). No code change, no device job of
 this task. The first closing read (01:08 PST, run 7809) misread the 12-14 record; section 'Closing read' is corrected.
 
 ## Cause (from code and the logs of blx04 jobs 962 and 970 of task 1942)
@@ -52,7 +52,7 @@ Whole clip, plain: 9.28-9.45 s.
 
 Estimate, not measured: plain fast clip on serving's ladder 8.84-9.06 s at 79872, 8.74-8.96 s at 77824.
 Derivation: job 962's 9.43 s minus 0.59 s (the title's figure) to 0.37 s (the measured denoise difference); at 77824
-another 2 x about 50 ms (rows, linear). Both assume the plain form runs the voice form's step seconds on the voice
+another 2 x about 50 ms (rows, linear; 2 x 32 ms by the 12-14 pointer with no form penalty: 8.78-9.00 s). Both assume the plain form runs the voice form's step seconds on the voice
 form's rungs (no form penalty) and that row cost. If the open 64-135 ms a full forward belongs to the form, the clip
 is up to 0.13-0.27 s slower.
 Gap to the owner's 8.0 s: about 0.7-1.1 s, up to about 1.3 s.
@@ -140,7 +140,7 @@ Flash measured 78080 no faster than 79872 (`tt-project/t1713/NOTES.md:515-516`).
 has 26 tiles a core (to_out short-walk entry).
 
 (d) gap: plain ErosMax fast first + last clip 9.28-9.45 s measured on the tree's ladder (load 23-49); on serving's
-ladder 8.7-9.0 s (77824) or 8.8-9.1 s (79872), estimated with no form penalty, up to 0.13-0.27 s more if the open
+ladder 8.7-9.0 s (77824) or 8.8-9.1 s (79872), estimated with no form penalty and that row cost, up to 0.13-0.27 s more if the open
 residue belongs to the form: 0.7-1.1 s over 8.0 s, up to about 1.3 s. Open cuts, neither measured on ErosMax:
 1. block-table floor at 77824 / 79872, 0.25-0.42 s a clip if Flash's figure carried over, sign not known;
 2. finer step in serving, 0.03-0.19 s by rows, none measured on Flash. Left if both carried over: about 0.1-1.0 s.
@@ -148,7 +148,9 @@ residue belongs to the form: 0.7-1.1 s over 8.0 s, up to about 1.3 s. Open cuts,
 What went out wrong (ROWS notes of 01:08 and 01:09 PST, the receipt on o966 of 01:09 PST): 'ErosMax plain first +
 last at both rungs', 'plain at 79872 reads 1.88-1.91 s', '0.016 ms a row', 'about 160 ms of the 203 sit on rung
 82688 itself, not on the plain form', '231 and 428 rows longer are the two prompts on record', '2 x 25-29 ms'.
-Corrected by one ROWS note (01:29 PST) and a progress line on o966 (01:30 PST) in run 7823. The scratch files of
+Corrected in run 7823: the coordinator's correction in the chat (01:28 PST), my ROWS note of 01:29 PST (sent before
+the coordinator's update of 01:30 PST said to write none) and progress lines on o966 (01:30 and 01:36 PST: delivered
+are the cause and the 0.37-0.42 s a clip; not delivered is a plain clip at the 79872 rung). The scratch files of
 run 7809 in /tmp are removed.
 
 ## Exact next step
@@ -157,5 +159,12 @@ None in this task. The proposed job is task 1951 now (running; the coordinator p
 `_serve_ladder` on the plain process too, floor off against floor on at 77824 and 79872. Its spec names '77953 and
 78150 rows' as prompts on record: those are voice clips. Its floor-off arm gives the plain form on serving's ladder;
 the residue needs one of the two rows named under (b). A floor default for ErosMax also needs the 768x1344 cell's
-background row (Flash's finding above). Task 1949's job (sent 01:25 PST on blx04, o966's progress line) runs the
-plain twin and the voice arms with a served-length prompt on rung 79872, one pass: its steady forwards give P.
+background row (Flash's finding above).
+
+Pending measure: task 1949's job 000, sent to the blx04 broker at 01:25 PST: the plain twin and the voice form with
+the encoder split off and on in one job, one pass 8 forwards, every arm on the 79872 rung with one 500-word prompt;
+a short plain-only job on the 77824 rung follows. Plain against voice on one rung gives P; the two plain rows give r.
+Read from its logs at 01:33 PST, mid-job (`/home/smarton/fasth3/data/t1949/out/time1-j000/`, host load 26; task 1949
+delivers the rows, nothing concluded here): plain (task fl2va, `2 keyframe(s)`, 78027 rows -> 79872) 1911, 1916,
+1916, 1917 ms a steady forward on its four warm clips; voice (78574 -> 79872) 1921 ms on its first clip, its timed
+clips not yet run.
