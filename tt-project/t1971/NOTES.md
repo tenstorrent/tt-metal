@@ -467,3 +467,33 @@ State 09:18 PST 12-16 (run 7971, 2 compactions):
 - Next: VERDICT st5 / tx5 with 'ROWS lcm cells' for job 109; 'ROWS lcm cells CPU rescore' (runs/7971
   t1971-score-near-cpu, score/cpun-*.log); rows for j5, j4, j10, then j11, j12, j13; 'ROWS lcm cell fl5 nine seeds'
   with the lamp count of all 18 clips; the table a cell; result.json.
+
+## State 10:47 PST 12-16 (run 7999, after its 3rd compaction)
+
+Posted this run: 'ROWS web default forwards' (10:34), 'ROWS lcm cells job 109' with VERDICT st5 0.74 s and
+VERDICT tx5 0.78 s (10:35), 'ROWS lcm cells fl10p4, st10p4, tx10p4' (10:43; no VERDICT: single-seed misses by
+the letter, tx10p4 background under its bar by 0.0004 and waits for the CPU rescore).
+
+Seconds read with secs1971.py, off / on (saved):
+- j4 = job 120, off first: fl6 9.891 / 9.034 (0.857); st6 8.700 / 7.924 (0.776); fl5p4 6.091 / 5.647 (0.444);
+  st5p4 5.733 / 5.370 (0.363). On first: fl5p4 0.514, st5p4 0.504 (job 109); fl6r 0.869 (job 126); st6r: j12.
+- j11 = job 126: fl15 off first 24.572 / 23.782 (0.790; on arm at load 52-59). fl15r: j12.
+- j5 = job 105 / j10 = job 122: fl10p4 0.539 / 0.518; st10p4 0.565 / 0.452; tx10p4 0.462 / 0.395.
+
+Looks done (rule as written): fl10p4, st10p4, tx10p4, fl5p4, st5p4, fl6, st6 pass on every seed. Lamp notes:
+fl5p4 s44 right bedside lamp lit in on, faint in off; fl6 s43 right lamp lit in off, unlit in on.
+
+Detached, still running at 10:45 PST:
+- run 7971: t1971-c4 (j12 to run, due 12:30), t1971-after-rest3 (reader: j4 judge files, then j10, j11, j12).
+- run 7999: t1971-c5 (j13 = fl5 seeds 45-50, due 12:15), t1971-after-j13, t1971-score-near-cpu2 (54 clips on
+  yyz2-d26u08 through fasth3-score; list score/list-near-cpu2.txt, logs score/cpun-<cell>-<side>-s<seed>.log).
+  The first try (run 7971) scored nothing: Quad's status file marked the host busy with our own scoring and the
+  route then refused it. If it happens again: waiting on `fasth3-score-bean up` and a follow-up for quad_ok().
+
+Next steps, in order:
+1. j4 note when read/{fl6,st6,fl5p4,st5p4}/judge-*.txt exist (form of data/t1971/note-j5.txt).
+2. j11 / j12 notes (fl15, fl15r, st6r).
+3. 'ROWS lcm cells CPU rescore' from score/cpun-*.log: on's mean against off's mean - off's SD per NEAR line.
+4. j13: 'ROWS lcm cell fl5 nine seeds' (ratio per seed 42-50, median, lamp count per arm over 18 clips; rule in
+   the 09:47 update, written before the clips). VERDICT fl5 only on a pass; a miss goes as a proposal with pairs.
+5. Final table and result.json; `tp-commit --check` clean; o1045 progress.
