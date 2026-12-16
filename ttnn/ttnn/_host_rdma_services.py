@@ -85,7 +85,7 @@ class HostRdmaServices:
     """rank names the map fabric_rdma.<host>.r<rank>.json (None: fabric_rdma.<host>.json); give it whenever several
     processes on a host each hold some of its chips."""
 
-    def __init__(self, mesh_device, *, rank: Optional[int] = None, native=None, host: Optional[str] = None):
+    def __init__(self, mesh_device, *, rank: Optional[int] = None):
         self._handle = None
         self.map_path: Optional[Path] = None
         map_dir = os.environ.get(MAP_DIR_ENV)
@@ -95,14 +95,12 @@ class HostRdmaServices:
             raise RuntimeError(
                 f"{MAP_DIR_ENV} is set but {FABRIC_HOST_RDMA_ENV} is not: the fabric has no host_rdma channel"
             )
-        if native is None:
-            import ttnn
+        import ttnn
 
-            native = ttnn._ttnn.fabric
         domain = int(os.environ.get(DOMAIN_ENV, "0"))
-        self._handle = native.start_host_rdma_services(mesh_device, domain)
+        self._handle = ttnn._ttnn.fabric.start_host_rdma_services(mesh_device, domain)
         atexit.register(self.stop)
-        path = Path(map_dir) / map_file_name(host or socket.gethostname(), rank)
+        path = Path(map_dir) / map_file_name(socket.gethostname(), rank)
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_atomically(path, fabric_rdma_map(self._handle.chips()))
         self.map_path = path
