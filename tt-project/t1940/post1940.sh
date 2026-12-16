@@ -4,7 +4,7 @@
 # then the window measure beside the device's own seed 42 clip. One process at a time, through fasth3-cpu.
 #   post1940.sh <decode folder name> <clip name> <SHIM_WIN>
 set -u
-ROOT=/home/smarton/fasth3/tt-metal; L=/home/smarton/fasth3/data/t1940/c31; d=$1; clip=$2; win=$3
+ROOT=/home/smarton/fasth3/tt-metal; L=${L1940:-/home/smarton/fasth3/data/t1940/c31}; d=$1; clip=$2; win=$3
 DEV=/home/smarton/fasth3/data/t1940/c21/out/s42a
 cd "$ROOT" || exit 4
 O=$L/exp/$d; mkdir -p "$O"

@@ -7,7 +7,9 @@
 # State: /home/smarton/fasth3/data/t1940/c31/{STARTS,PULLED,watch.stop}; an empty watch.stop ends it.
 set -uo pipefail
 H=yyz2-c31u02; ROOT=/home/smarton/fasth3/tt-metal; TTP=$ROOT/tt-project/harness/bin/ttp
-T=/mnt/raid/smarton/fasth3-t1940; L=/home/smarton/fasth3/data/t1940/c31; NAME=dev-s42; TAILS=${TAILS:-22 0}
+T=/mnt/raid/smarton/fasth3-t1940; L=${L1940:-/home/smarton/fasth3/data/t1940/c31}; NAME=${NAME:-dev-s42}; TAILS=${TAILS:-22 0}
+# NAME: the latents decoded (in/$NAME.lat.npy on the box); CLIP: the clips' name part; DN: the name of the box's detached chain
+CLIP=${CLIP:-refvae}; DN=${DN:-dec}; export L1940=$L
 CPUS=${CPUS:-21-31,0,3}; THREADS=${THREADS:-13}
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=12"
 say() { echo "$(TZ=America/Los_Angeles date +'%H:%M:%S PST') $*"; }
@@ -22,13 +24,14 @@ while :; do
   set -- $a; k=${1:-SILENT}; alive=${2:-0}; done_list=${3:-x}
   [ "$k $alive $done_list" = "$last" ] || { say "look: ${a:-no answer}"; last="$k $alive $done_list"; }
   for d in $(echo "${done_list#x}" | tr ',' ' '); do
+    case $d in "$NAME" | "$NAME"-tail*) ;; *) continue ;; esac  # another watcher's decodes are not ours
     grep -qx "$d" "$L/PULLED" && continue
     mkdir -p "$L/out-dec/$d"; t1=$(date +%s)
     if timeout 1700 "$TTP" lock --cpu $H -- "$TTP" copy -- rsync -a --partial -e "$SSH" "$H:$T/out-dec/$d/" "$L/out-dec/$d/" < /dev/null > "$L/pull-$d.log" 2>&1; then
       echo "$d" >> "$L/PULLED"; say "PULL $d rc 0 in $(($(date +%s) - t1)) s: $(head -c 400 "$L/out-dec/$d/xdec.json")"
-      case $d in *-tail*) clip=refvae_s42_tail${d##*-tail}; win=-28: ;; *) clip=em4_refvae_s42_cpu; win=215:243 ;; esac
+      case $d in *-tail*) clip=${CLIP}_s42_tail${d##*-tail}; win=-28: ;; *) clip=em4_${CLIP}_s42_cpu; win=215:243 ;; esac
       p=$(bash tt-project/t1940/post1940.sh "$d" "$clip" "$win" 2>&1 | tail -n 1 | cut -c1-600); say "$p"
-      "$TTP" progress report result --key "refvae-$d" "t1940 reference VAE decode $d: $p" > /dev/null 2>&1 || true
+      "$TTP" progress report result --key "$CLIP-$d" "t1940 reference VAE decode $d: $p" > /dev/null 2>&1 || true
     else say "PULL $d failed: $(tail -n 1 "$L/pull-$d.log" | cut -c1-200)"; fi
   done
   case $k in
@@ -39,9 +42,9 @@ while :; do
   if [ "$k" = LOOK ] && [ $none -ge 2 ]; then
     n=$(($(wc -l < "$L/STARTS") + 1))
     [ $n -le 6 ] || { say "STOP: 6 starts used up"; exit 6; }
-    out=$(timeout 290 "$TTP" lock --cpu $H -- "$TTP" detach --remote $H --dir $T/detach dec-r$n -- env CPUS=$CPUS THREADS=$THREADS bash $T/bin/chain1940b.sh $NAME $TAILS < /dev/null 2>&1 | tr '\n' ' ' | cut -c1-300)
-    echo "$(TZ=America/Los_Angeles date +'%H:%M:%S PST %m-%d') start $n as dec-r$n, CPUS $CPUS, $THREADS threads (box up since ${4:-?}): $out" >> "$L/STARTS"
-    say "start $n as dec-r$n: $out"; none=0
+    out=$(timeout 290 "$TTP" lock --cpu $H -- "$TTP" detach --remote $H --dir $T/detach $DN-r$n -- env CPUS=$CPUS THREADS=$THREADS bash $T/bin/chain1940b.sh $NAME $TAILS < /dev/null 2>&1 | tr '\n' ' ' | cut -c1-300)
+    echo "$(TZ=America/Los_Angeles date +'%H:%M:%S PST %m-%d') start $n as $DN-r$n, CPUS $CPUS, $THREADS threads (box up since ${4:-?}): $out" >> "$L/STARTS"
+    say "start $n as $DN-r$n: $out"; none=0
   fi
   sleep 150
 done
