@@ -16,6 +16,8 @@
 #     the progress line of obligation o937 about every 110 min.
 #   finalwait (run 7675, author/final1895c.sh wait): once all six are calibrated, the freeze and the six case records
 #     on yyz2-c21u08 (rows/final/FINAL.txt).
+#   rate1895 (run 7734, author/rate1895.sh): every 20 min the seconds a computed block of each render against its
+#     time before 18:00 PST 12-15; over 115 % on two looks in a row: one ROWS note (state/CASE/RATE.log, RATE-NOTED).
 # What follows the wait: the final step's end wakes the task; that run reads rows/final/FINAL.txt and sends the
 # A-R rows to ltx-rt-mac.
 # exit 0 (wake) when: a case has a FAILED file; a render is GONE; a restart waiter made a start not yet read
@@ -44,7 +46,7 @@ for c in $OPEN; do
     if [ $(( $(date +%s) - t )) -gt 1800 ]; then echo "task 1895: the block watcher's last look at $c is over 30 min old: read blockwatch.log of run 7684 and the box"; exit 0; fi
   fi
 done
-for j in 7684/blockwatch 7684/blockcopy; do
+for j in 7684/blockwatch 7684/blockcopy 7734/rate1895; do
   timeout 40 "$TTP" detach --check "$R/$j.rc" >/dev/null 2>&1; rc=$?
   if [ $rc -ne 0 ] && [ $rc -ne 1 ] && [ $rc -ne 255 ] && [ $rc -ne 124 ]; then echo "task 1895: the job $j is dead (check rc $rc): start its script in author/ again"; exit 0; fi
 done
