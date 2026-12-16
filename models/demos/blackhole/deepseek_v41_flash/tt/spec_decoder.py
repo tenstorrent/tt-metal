@@ -529,6 +529,42 @@ class SpecDecoder(SpecVerifier):
         if tok is not self.a_in:
             ttnn.copy(tok, self.a_in)
 
+    # ---- spec2 Stage B (DSV41_SPEC2_SAMPLED; tt/spec2_stageb.py) ------------------------------------------------------------------------------------
+    def forward_sampler_spec2(self):
+        """Trace S of a flag-on sampled round: greedy rows get the exact argmax (as the stock trace S), sampled rows the token / block verification
+        of their drafts against the drafter laws in the store (or target draws), written into ``a_in`` by one program (draft_kernels/s2_verify.cpp).
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt import spec2_dev as S2D
+
+        logits = self.logits
+        base = self._s2_greedy(logits)
+        kw = {"lean_ag": True} if getattr(self.mesh_config, "_dsv41_lean", False) else {}
+        cv, ci = S2D.gather_cands(self.mesh_config, self.ccl, *S2D.local_cands(logits), **kw)
+        S2D.verify(cv, ci, base, self.ctrl, self.s2, self.a_in, self.U, self.n)
+
+    def _s2_greedy(self, logits):
+        """Exact fp32 argmax of every row, uint32 RM [T,1]: the greedy tokens the stock trace S keeps for greedy rows."""
+        T = self.U * self.n
+        smp = self.samp
+        if getattr(smp, "shared", False):
+            b = smp._greedy_argpack(logits)
+            if b is not None:
+                return b
+            smp = smp._greedy_helper
+        g = ttnn.reshape(smp._greedy(logits, with_min=False)[2], [T, 1])
+        return ttnn.to_layout(ttnn.typecast(g, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
+
+    def _s2_draft_ctx(self, fn):
+        """Runs a drafting tail with the drafter's Stage B hook on (sampled-draft users draw from q, their laws go to the store) when this
+        capture is a flag-on one."""
+        if not getattr(self, "s2_live", False):
+            return fn()
+        self.drafter._s2 = self.s2
+        try:
+            return fn()
+        finally:
+            self.drafter._s2 = None
+
     def forward_tail1(self):
         """DSV41_SPLIT_TAIL=1, trace B1: accept + commit + the drafter's main-row write; ends with ``pack1`` = [a (T), m (U)] (uint32, one row per mesh row) so the host can read the accepted
         tokens while the drafter of trace B2 still runs. The bonus token / frontier the drafter continues from are kept in persistent buffers for B2.
@@ -601,7 +637,7 @@ class SpecDecoder(SpecVerifier):
             T = U * self.n
             pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
             self.drafter.write_main_full(self.hidden_buf, pos, self.f_keep if wm2 == "2" else None)
-        d, drafts = self.drafter.draft_full(self.t_keep, self.f_keep)
+        d, drafts = self._s2_draft_ctx(lambda: self.drafter.draft_full(self.t_keep, self.f_keep))
         self.draft_out = d
         self._spec2_draft(d)
         parts = [ttnn.reshape(drafts, [1, 5 * U])]
@@ -615,7 +651,7 @@ class SpecDecoder(SpecVerifier):
         """Trace B of the split round: accept (rule of ``forward``) over the host-chosen ids ``a_in``, commit, drafter. Same ``pack`` as ``forward``."""
         T = self.U * self.n
         tokens, self.pos = _ctrl_split(self.ctrl, T)
-        return self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None)
+        return self._s2_draft_ctx(lambda: self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None))
 
     def _hidden(self, taps, x, xs):
         if taps and isinstance(taps[0], _TapHidden):

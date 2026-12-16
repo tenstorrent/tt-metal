@@ -499,7 +499,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             logger.info(f"DSV4.1 vLLM: vision tower traces captured in {time.perf_counter() - t1:.1f} s")
             if hasattr(self.m, "mem_report"):
                 self.m.mem_report("after the vision traces (end of the build)")
-        if self.pp is not None:  # pone: store lever 1's rebuild traces, after rel7's LAST capture (whatever PONE_P_TRACE_RUN is)
+        if (
+            self.pp is not None
+        ):  # pone: store lever 1's rebuild traces, after rel7's LAST capture (whatever PONE_P_TRACE_RUN is)
             from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire as _pw
 
             getattr(_pw.inner_of(self.pp.backend), "capture_store_traces", lambda: 0)()
@@ -2457,6 +2459,13 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         trimmed = [
             (x[1], x[4]) for x in rows if 0 < x[4] < kv
         ]  # (user, valid drafts): a row whose offer the scheduler cut (context room): natural accept, X beyond nv is the plugin's filler
+        if (
+            getattr(runner, "s2", None) is not None
+        ):  # spec2 Stage B: the drafts each runner row really carries (the rest is filler)
+            nvr = torch.zeros(B, dtype=torch.long)
+            for x in rows:
+                nvr[x[3]] = int(x[4])
+            runner.spec2_nv = nvr
         rows = [x[:4] for x in rows]
         ok_l, has_l = self.spec_ok.tolist(), self.spec_has.tolist()
         need_ = {p: int(tok0[i]) for i, p, pos, _ in rows if ok_l[p] and not has_l[p]}
@@ -2520,6 +2529,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         finally:
             runner.sample_cfg = None
             runner.grammar_packed = None
+            runner.spec2_nv = None
         t1 = time.perf_counter()
         lazy = (
             d is None

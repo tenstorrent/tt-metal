@@ -1292,8 +1292,16 @@ class DSparkDrafter:
         # DSV41_DRAFT_MCHAIN=1 (bit-identical, on top of the PAIRSEL_TILE / ARGPACK / MADD / CONFBF chain): each markov step is ONE program (token
         # select of the gathered pairs, embedding row, bias matmul, add, argmax partials, pair tile) plus the all-gather; the draft tokens and the
         # bf16 markov-embedding block of the confidence head are written in place (draft_fused.markov_step / markov_final).
+        # spec2 Stage B (SpecDecoder._s2_draft_ctx, a flag-on sampled tail): the stock per-step loop with the biased logits materialized, whose
+        # token select is draft_kernels/s2_draw.cpp (pair_select for greedy users, a draw from the top-32 law q for sampled users)
+        s2b = getattr(self, "_s2", None)
+        if s2b is not None and not (rm_mode and pairsel):
+            raise RuntimeError(
+                "DSV41_SPEC2_SAMPLED needs the row-major pair-select drafter (DSV41_DRAFT_SAMPLE_RM=1, DSV41_DRAFT_PAIRSEL=1)"
+            )
         if (
-            sel_tile
+            s2b is None
+            and sel_tile
             and confbf
             and _DF.flag("DSV41_DRAFT_MCHAIN")
             and os.environ.get("DSV41_DRAFT_PAIRSEL_TILES", "1") == "1"
@@ -1337,7 +1345,8 @@ class DSparkDrafter:
             if rm_mode:
                 tp = os.environ.get("DSV41_DRAFT_PAIRSEL_TILES", "1") == "1"
                 madd = (
-                    pairsel
+                    s2b is None
+                    and pairsel
                     and tp
                     and _DF.flag("DSV41_DRAFT_ARGPACK")
                     and _DF.flag("DSV41_DRAFT_MADD")
@@ -1364,7 +1373,18 @@ class DSparkDrafter:
                         pair = self.mesh_config.allgather(_DF.argpack(lg), self.ccl, axis=1, dim=3, **kw)
                     else:
                         pair = self.head.sample_pair_rm(lg, self.mesh_config, self.ccl, tile_pairs=tp)
-                    if sel_tile and i + 1 < BLOCK:
+                    if s2b is not None:
+                        from models.demos.blackhole.deepseek_v41_flash.tt import spec2_dev as S2D
+
+                        kw = {"lean_ag": True} if getattr(self.mesh_config, "_dsv41_lean", False) else {}
+                        cv, ci = S2D.gather_cands(self.mesh_config, self.ccl, *S2D.local_cands(lg), **kw)
+                        if sel_tile and i + 1 < BLOCK:
+                            tok, me_next, me_next_t = S2D.draw(
+                                pair, cv, ci, s2b, self.embed_m, i, self.head.shard, tile_pairs=tp, tile_out=True
+                            )
+                        else:
+                            tok, me_next = S2D.draw(pair, cv, ci, s2b, self.embed_m, i, self.head.shard, tile_pairs=tp)
+                    elif sel_tile and i + 1 < BLOCK:
                         tok, me_next, me_next_t = pair_select(
                             pair, self.head.shard, self.embed_m, tile_pairs=tp, tile_out=True
                         )
