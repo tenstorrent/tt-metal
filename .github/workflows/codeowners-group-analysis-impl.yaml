@@ -578,36 +578,19 @@ jobs:
         env:
           ORG_TOKEN: ${{ steps.vault.outputs.token }}
           DISPATCH_BRANCH: ${{ github.event.inputs.branch }}
+          DISPATCH_PR_NUMBER: ${{ needs.dispatch-pr.outputs.pr-number }}
           PARSED_BRANCH: ${{ steps.req.outputs.branch }}
           PARSED_PR_NUMBER: ${{ steps.req.outputs.pr-number }}
         run: |
           # Determine branch and PR based on trigger type
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            # dispatch-pr already looked the PR up (with the branch URL-encoded) and the concurrency lock is keyed on
+            # its number, so process that PR rather than looking it up again.
             BRANCH="$DISPATCH_BRANCH"
-            echo "Manual trigger - Looking for PR associated with branch: $BRANCH"
-
-            # Use GitHub API to find PR for the branch
-            API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:$BRANCH&state=open"
-
-            echo "API URL: $API_URL"
-
-            # Get PR data
-            PR_DATA=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" \
-                           -H "Accept: application/vnd.github.v3+json" \
-                           "$API_URL")
-
-            # Extract PR number
-            PR_NUMBER=$(echo "$PR_DATA" | jq -r '.[0].number // empty')
-
-            if [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
-              echo "Found PR #$PR_NUMBER for branch $BRANCH"
-              echo "pr-number=$PR_NUMBER" >> $GITHUB_OUTPUT
-              echo "pr-exists=true" >> $GITHUB_OUTPUT
-            else
-              echo "No open PR found for branch $BRANCH"
-              echo "pr-number=" >> $GITHUB_OUTPUT
-              echo "pr-exists=false" >> $GITHUB_OUTPUT
-            fi
+            PR_NUMBER="$DISPATCH_PR_NUMBER"
+            echo "Manual trigger - Using PR #$PR_NUMBER for branch $BRANCH"
+            echo "pr-number=$PR_NUMBER" >> $GITHUB_OUTPUT
+            echo "pr-exists=true" >> $GITHUB_OUTPUT
           else
             # Comment trigger - PR info is already available
             PR_NUMBER="$PARSED_PR_NUMBER"
