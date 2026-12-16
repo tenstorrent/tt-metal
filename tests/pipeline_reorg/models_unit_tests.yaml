@@ -559,7 +559,7 @@
   skus:
     bh_p150:
       timeout: 17
-      tier: deprecated
+      tier: 3
   owner_id: U0B25UFEEAX # Milos Micic
   team: X
   budget_type: unit
@@ -2240,6 +2240,18 @@
       timeout: 8
       tier: 3
   owner_id: U09LK84G4TF # Nikola Milicevic
+  team: shield
+  budget_type: unit
+
+- name: bevformer unit tests
+  cmd: TT_METAL_WATCHER=30 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="10,9" pytest models/experimental/bevformer/tests/pcc/ --timeout=660
+  model: bevformer
+  model_family: BEVFormer
+  skus:
+    bh_p150b_civ2:
+      timeout: 36
+      tier: deprecated
+  owner_id: U08E1JCMAJF # Marko Bezulj
   team: shield
   budget_type: unit
 
