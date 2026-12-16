@@ -43,6 +43,11 @@ def test_window_kv(device) -> None:
     wkv = torch.randn(512, 128, generator=gen)
     norm = torch.randn(512, generator=gen)
     # Isolate the fastest pair. Its phase equals the position in radians.
+    # Anchor the active pair to avoid near-zero denominators in per-token errors.
+    x[:, 0] = 1
+    wkv[-64:-62] = 0
+    wkv[-64:-62, 0] = torch.tensor([8.0, -4.0])
+    norm[-64:-62] = 1
     norm[-62:] = 0
     eps = 1e-5
     positions = torch.arange(len(x)) + 127
