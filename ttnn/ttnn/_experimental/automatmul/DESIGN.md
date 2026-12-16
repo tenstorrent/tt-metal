@@ -7583,6 +7583,74 @@ stamps exists; the deterministic KRESP=rr is no better on hrv_glx and not faster
 fill and tail terms (fewer expansions); the BANDS Sim setup per plan rather than per clock (its classes, phases and
 groups depend on the clock only through the channel rates).
 
+### 2.41 Every second operand tt-metal's matmul accepts, served natively (NWT, 2026-12-16)
+
+Goal (user, standing): every operand configuration tt-metal's ttnn.matmul / ttnn.linear accepts runs natively, with no
+prepare step and no conversion, never slower than tt-metal. This entry covers the second operand (in1) and the calls
+automatmul refused (DROPIN_AUDIT item 5). Sources: tt-metal origin/main 2e81da46e58 (2026-12-16) and 21a3626, read
+statically. MDO = `ttnn/cpp/ttnn/operations/matmul/device/matmul_device_operation.cpp`, MM = `matmul.cpp`, UTIL =
+`device/utilities/matmul_utilities.cpp`, SP = `device/sparse/sparse_matmul_device_operation.cpp` (main's lines; 21a3626's
+MDO lines are 4 lower up to about :2300).
+
+**What tt-metal accepts for in1, and the decision for each:**
+
+| in1 | tt-metal | decision |
+|---|---|---|
+| ROW_MAJOR | refused in every config (MDO:57-59); MM / linear never tilize; sparse_matmul refuses it too (SP:254) | none: `prepare_weight` stays an extra |
+| 32x32 tiles stored transposed (`Tile((32, 32), transpose_tile=True)`) | 2D / 1D / reuse / DRAM-sharded: `IN1_TRANSPOSE_TILE` -> matmul_block's transpose (F2D:674, F1D:566, FRU:443, DS:462). MultiCore and batched-DRAM-sharded ignore the flag (tt-metal's bug, wrong results, not guarded; noted only) | **native** (R2, below) |
+| 32x16 tiles | reuse / 2D / 1D / DS; block-float on the mcast configs needs in0 tile height >= 16 (MDO:207), DS any dtype (MDO:1688); output tile {in0_h, 16} (UTIL:376); a fused bias refused with a 32-row in0 (MDO:516); MultiCore refuses | native, last (R7: 16-column pages end to end touch every writer; after the response-VC fix) |
+| 32x16 transposed | refused everywhere (MDO:192, #42927) | refused, as tt |
+| DRAM HEIGHT_SHARDED single [K, N], shard height a multiple of K (whole matrix on one bank) | 2D only (MDO:1945-1990: shard width N, height >= K and % K, bank b / bpb); 1D in1 / DS / MultiCore refuse; reuse and 1D-in0 pass validation but break | native (R5: the batched mode with B = 1, NAT-14's bank pricing) |
+| DRAM HEIGHT_SHARDED [K / 8, N] over 8 banks | refused by 2D (MDO:1968), broken elsewhere | refused, as tt (prepare_weight converts) |
+| ND-sharded DRAM (no 2D spec) | 2D only, tile by tile through the TensorAccessor (MDO:1935, F2D:389); MM moves an ND B to DRAM interleaved unless the auto config is 2D (MM:388-446). A 2D-flattenable ND spec reports as HEIGHT / WIDTH / BLOCK (tensor_spec.cpp:369-452) | native (R6: the tile-by-tile path, exact per-bank page counts from the page map) |
+| ND-sharded L1 | refused (MDO:1937; reuse throws) | refused, as tt |
+| batched in1 in L1 | interleaved: MultiCore / reuse / 2D (fuse_batch false) / 1D; L1 HEIGHT / BLOCK-sharded batched: reuse only (shard width N, height % K; MDO:2205-2236); size-1 broadcast only unsharded (UTIL:310) | native (R3) |
+
+**Model usage (origin/main models/, Blackhole first).** sparse_matmul: 17 production files; default decode on QB2 in
+qwen36-35B-A3B (2 per layer x 40; gate_up b-sparse [1, 64, 2048, 1024] bf4, down a-sparse [1, 64, 512, 2048] bf8),
+gemma4-26B-A4B (indexed mode, 2 x 30), Kolibri (indexed, 2 x 50), gpt-oss-120b (QB2, BH Galaxy) and gpt-oss-20b (p150,
+LoudBox; 3 per layer); always 1D mcast_in0, per_core_N 1-4, M = 1-32 tokens per expert at decode. in0_column_offset:
+2 sites (the KDA decay projection of glm53_flash and deepseek_v3_d_p; K = 128 window, BH Galaxy prefill). Runtime in1:
+qwen36's GDN decode recurrence [B, H, 1, 128] @ [B, H, 128, 128] with the fp32 state in L1 (every GDN layer, every
+step), gemma4-26B's MoE combine [1, 1, 32, 8] @ [8, 2816] from L1 (also K = 8: automatmul's K % 32 refusal). Transposed
+tiles: gpt-oss-20b's packed experts (bf4, DRAM WIDTH_SHARDED, default on BH). No 32x16 in1, no DRAM HEIGHT_SHARDED
+single weight and no ND weight in any BH matmul (ND weights feed custom ops only).
+
+**Order (coordinator, 2026-12-16):** R2 transposed tiles; R1 sparse_matmul; R3 batched / runtime in1 in L1 and fp32
+with the raw-weight cache keyed on the spec (a runtime operand at a new address otherwise re-plans every call, ms, which
+is slower than tt-metal); K % 32 != 0 padded inside the op; R4 in0_column_offset; R5 / R6 / R7 last (no BH user, still
+required since tt accepts them; R7 after the hang fix).
+
+**Hang rules for every new mode (static shape).** No new DRAM writer: new modes write through the scheme the response-VC
+fix lands (KRN: posted DRAM writes with a per-bank 64 B read of the last written address as the completion fence; no
+acked DRAM write remains). New DRAM reads are bank-id addressed for the issuing RISC's `noc_index` (doors D1-D4 as
+every kernel today, no explicit coordinates, static VCs). Reads > 1024 B are safe under posted writes; the split to
+<= 1024 B commands exists only as the path KRN's one scheme constant selects, never a switch of its own. Small control
+reads (a sparse mask, indices) are <= 1024 B per command anyway. L1 reads (R3) touch no DRAM door. Each new kernel gets
+an entry in KRN's `amm_dram_audit.hpp` table and must audit clean.
+
+#### R2: transposed-tile weights (done offline)
+
+- `WeightLayout::ttr`: the tiles are stored transposed (both tile flags; one without the other is refused). Tile indices
+  stay natural, so every reader (strips, tile by tile, L1, batched) is unchanged: the bytes are the same. The compute
+  transposes each in1 tile in the unpacker (matmul_block's transpose argument, `AMM_IN1_TR`), now also in `compute.cpp`
+  (BANDS, GATHER, ROWS); the row loop (`AMM_FAST_MM`) does not transpose, so it is off for these weights.
+- `tr_tiles() = trb != ttr`: an [N, K] weight (trb, swapped indices) whose tiles are also stored transposed needs no
+  tile transpose, as tt-metal's `get_matmul_tile` flips the flag under transpose_b (UTIL:379-395).
+- Pricing: matmul_block's own per-call term and unpack rule (hw::mm_pair_cycles' fast = false branch; cost2d's
+  `mm_pair_cycles(..., mmb)`), threaded as `Cfg::mmb` / `CandKw::mmb` (1D, 2D, batched) and `mm_fast_of(w)` (BANDS,
+  ROWS); whole subblocks only (no padded or remainder subblock), as trb. `mmb = ttr && tr_tiles()`, so the trb weights'
+  prices do not move. Known gap (not new): trb weights also run matmul_block but are priced on the row loop's cycles
+  (NAT); fixing that moves trb picks, so it is left to the pricing owner (PRV) and recorded in §4 NWT-1.
+- Open (§4 NWT-2): the 1 x 1 subblock under matmul_block is priced by the p5 formula, not measured (the 1 x 1 table
+  was measured on the row loop); whether the unpacker's transpose costs cycles is not measured either. Both are in the
+  R2 device job (same shapes with and without transposed tiles).
+- Offline check (planner built against stub headers, `scratchpad/nwt`): the 332 P8 cases bit-identical to 0a122751070
+  (every pick and every price as hex floats); transposed-tile cases plan in every family (gpt-oss packed experts
+  M 32 K 2880 N 23552 bf4 BANDS 78.045 vs 78.008 us untransposed; M 1024 K 2880 N 5760 2D 220.2 vs 213.4 us).
+- Tests: `test_automatmul_io.py::test_io_transpose_tile` (DRAM WIDTH_SHARDED bf4 as gpt-oss, strips, ROWS, tile by
+  tile, L1, [N, K] + transpose_b, batched; forced BANDS / 1D / 2D / ROWS; nothing converted).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -9422,6 +9490,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   NoC / CCL gtests live in `cpp-op/tests/` (outside the tree; their parity fixtures were recorded from the Python
   implementation and stay valid only as recorded values). Move the guard gtest (its hand-built cases at least) into `tests/ttnn/unit_tests/gtests`,
   or bind `guard::mcast_violations` / `bcast_tree` and restore the Python cases against C++.
+
+- **NWT-1 (2026-12-16, §2.41): trb weights priced on the row loop.** [N, K] weights (trb, NAT) run matmul_block (AMM_IN1_TR) but are priced on the row loop's pair cycles
+  (cost2d `mm_pair_cycles` with sw >= sh). The mechanism exists (`mmb`); turning it on for trb moves trb picks, so it
+  waits for the pricing owner (PRV).
+- **NWT-2 (2026-12-16, §2.41): matmul_block 1 x 1 and the unpacker transpose unmeasured.** matmul_block's 1 x 1 subblock and the unpacker transpose's cost are not measured; R2's device job measures
+  them (transposed vs plain tiles, same shapes).
 
 ## 5. Contradictions between sources (latest state)
 

@@ -449,6 +449,72 @@ def test_io_transpose_b(device, src):
     check(f"transpose_b:{src}", w, y, a_q @ w_nk.T, shape=[1, 1, 32, N])
 
 
+TTR_CASES = {  # runs: (M, plan) pairs; plan None = the planner's pick (forced plans checked offline to exist)
+    # gpt-oss-20b packed experts (experts/weights.py: bf4 GPTQ, DRAM WIDTH_SHARDED over 8 banks, transpose_tile)
+    "gptoss_dram_ws_bf4": dict(K=2880, N=2944, wdt=ttnn.bfloat4_b, w="dram_ws",
+                               runs=((32, None), (32, "BANDS"), (32, "2D"))),
+    # DRAM interleaved with ceil(N / 32) % 8 == 0: strips (BANDS / 1D / 2D)
+    "dram_i_strips_bf8": dict(K=1024, N=1024, wdt=ttnn.bfloat8_b, w="dram_i",
+                              runs=((32, None), (32, "BANDS"), (32, "2D"), (512, None), (512, "BANDS"), (512, "1D"),
+                                    (512, "2D"))),
+    # ROWS (large M, narrow N)
+    "dram_i_rows_bf8": dict(K=512, N=256, wdt=ttnn.bfloat8_b, w="dram_i", runs=((4096, "ROWS"),)),
+    # DRAM interleaved, 35 tile columns: tile by tile (1D / 2D)
+    "dram_i_tiles_bf16": dict(K=1024, N=1100, wdt=ttnn.bfloat16, w="dram_i",
+                              runs=((32, None), (32, "1D"), (32, "2D"), (1024, None), (1024, "2D"))),
+    # L1 interleaved: tile by tile
+    "l1_i_bf8": dict(K=1024, N=1024, wdt=ttnn.bfloat8_b, w="l1_i", runs=((32, None), (32, "1D"), (32, "2D"))),
+    # [N, K] with transpose_b and transposed tiles: the two transposes cancel (tt-metal's get_matmul_tile)
+    "nk_trb_bf8": dict(K=1024, N=768, wdt=ttnn.bfloat8_b, w="nk",
+                       runs=((32, None), (32, "1D"), (32, "2D"), (512, "1D"), (512, "2D"))),
+    # batched [1, B, K, N] (the batched mode)
+    "batched_bf8": dict(K=256, N=384, B=8, wdt=ttnn.bfloat8_b, w="batched", runs=((32, None),)),
+}
+
+
+@pytest.mark.parametrize("case", list(TTR_CASES))
+def test_io_transpose_tile(device, case):
+    """NWT R2: a weight in 32x32 tiles stored transposed (ttnn.Tile((32, 32), transpose_tile=True), as gpt-oss's packed
+    experts) is read as stored and each tile transposed in the unpacker (matmul_block's transpose, tt-metal's
+    IN1_TRANSPOSE_TILE), in every program family; nothing is converted."""
+    c = TTR_CASES[case]
+    K, N, B = c["K"], c["N"], c.get("B", 1)
+    torch.manual_seed(0)
+    w_t = torch.randn(B, K, N) / math.sqrt(K) if B > 1 else torch.randn(K, N) / math.sqrt(K)
+    tile = ttnn.Tile((32, 32), transpose_tile=True)
+    mc, src, trb = ttnn.DRAM_MEMORY_CONFIG, w_t, False
+    if c["w"] == "dram_ws":
+        Np = -(-N // 256) * 256
+        src = torch.zeros(K, Np)
+        src[:, :N] = w_t
+        mc = smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (K, Np // 8))
+    elif c["w"] == "l1_i":
+        mc = ttnn.L1_MEMORY_CONFIG
+    elif c["w"] == "nk":
+        src, trb = w_t.T.contiguous(), True
+    elif c["w"] == "batched":
+        src = w_t.reshape(1, B, K, N)
+    t = ttnn.from_torch(src, dtype=c["wdt"], layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc, tile=tile)
+    assert t.tile.transpose_within_face and t.tile.transpose_of_faces
+    w_dev = ttnn.to_torch(t).float()  # the weight as the device holds it (quantized), logical orientation
+    w_ref = w_dev.T if trb else w_dev
+    if c["w"] == "dram_ws":
+        w_ref = w_ref[..., :N]
+    for M, plan in c["runs"]:
+        a, a_q = act(device, (1, B, M, K) if B > 1 else (1, 1, M, K))
+        y = amm.matmul(a, t, transpose_b=trb, plan=plan)
+        w = amm._raw_weight(t, None, trb)
+        assert w.layout.ttr, "transposed tiles not recognised"
+        assert w.last_info["io"] == [], w.last_info  # read in place, nothing converted
+        if plan is not None:
+            assert w.last_info["mode"] == plan, w.last_info
+        ref = (a_q @ w_ref)[..., :N] if c["w"] != "dram_ws" else a_q @ w_ref
+        got = ttnn.to_torch(y).float()[..., :N]
+        p = pcc(got.reshape(ref.shape), ref)
+        assert p >= (0.97 if c["wdt"] == ttnn.bfloat4_b else 0.998), f"{case} M{M} {plan}: PCC {p:.5f} ({w.last_info})"
+        log_cell(f"transpose_tile:{case}:M{M}:{plan}", w, p)
+
+
 # ---------------------------------------------------------------------------------------------- ttnn.linear arguments
 def ckc(device, fid, fp32=True, l1acc=True, approx=False):
     return ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=fid, math_approx_mode=approx,

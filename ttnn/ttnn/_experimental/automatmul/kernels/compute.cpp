@@ -42,6 +42,14 @@
 #ifndef AMM_FAST_MM
 #define AMM_FAST_MM 0  // 1: mm_fast.h inner loop (32-row activation tiles only; the host sets it)
 #endif
+// AMM_IN1_TR (NWT R2): the weight's tiles are stored transposed (ttnn transpose_tile): each in1 tile is transposed in
+// the unpacker (matmul_block's transpose argument, as tt-metal's IN1_TRANSPOSE_TILE); the row loop does not transpose
+#ifndef AMM_IN1_TR
+#define AMM_IN1_TR 0
+#endif
+#if AMM_IN1_TR && AMM_FAST_MM
+#error "AMM_IN1_TR needs matmul_block (no AMM_FAST_MM)"
+#endif
 #if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
 #include "amm_act.h"
 #endif
@@ -135,10 +143,10 @@ inline void body() {
     constexpr uint32_t OUTN = MR * W / AMM_OUT_STEP;  // output tiles of this core
 
     if constexpr (SPILL == 0) {
-        matmul_block_init(cb_in0, cb_in1, 0, W, MR, KB);
+        matmul_block_init(cb_in0, cb_in1, AMM_IN1_TR, W, MR, KB);
         // the row loop reuses the activation tile along a row: only when the block is at least as wide as tall (taller
         // blocks keep matmul_block, which reuses the weight tile down a column instead)
-        constexpr bool FAST = AMM_FAST_MM && W >= MR;
+        constexpr bool FAST = AMM_FAST_MM && !AMM_IN1_TR && W >= MR;
         if constexpr (FAST) {
             MATH((amm::row_mop_init<MATH_FIDELITY, true>(W)));
         }
@@ -162,7 +170,7 @@ inline void body() {
                     }
                 } else {
                     for (uint32_t kk = 0; kk < KB; ++kk) {
-                        matmul_block(cb_in0, cb_in1, i0 + kk, i1 + kk * W, 0, false, W, MR, KB);
+                        matmul_block(cb_in0, cb_in1, i0 + kk, i1 + kk * W, 0, AMM_IN1_TR, W, MR, KB);
                     }
                 }
             }
@@ -198,8 +206,8 @@ inline void body() {
 #endif
     } else {
         constexpr uint32_t NCB = NB / KCB;
-        matmul_block_init(cb_in0, cb_in1, 0, SBW, SBH, KB);
-        constexpr bool FAST = AMM_FAST_MM && SBW >= SBH;
+        matmul_block_init(cb_in0, cb_in1, AMM_IN1_TR, SBW, SBH, KB);
+        constexpr bool FAST = AMM_FAST_MM && !AMM_IN1_TR && SBW >= SBH;
         if constexpr (FAST) {
             MATH((amm::row_mop_init<MATH_FIDELITY, true>(SBW)));
         }
@@ -238,7 +246,7 @@ inline void body() {
                                     i0 + j * ablk + sr * SBH * KB + kk,
                                     i1 + j * wslot + kk * W + sc * SBW,
                                     0,
-                                    false,
+                                    AMM_IN1_TR,
                                     SBW,
                                     SBH,
                                     KB);

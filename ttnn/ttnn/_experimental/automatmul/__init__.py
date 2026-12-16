@@ -438,7 +438,7 @@ def input_tile_height(w, M):
 
 # Raw ttnn weights passed to matmul: wrapped once (in place) and cached per tensor buffer. The key is everything the
 # wrapper (its checks, layout and plans) depends on: device, buffer address, logical and padded shape, dtype, layout
-# (TILE / ROW_MAJOR), tile shape, the whole memory config (layout, buffer type, shard grid / shape / orientation, ND
+# (TILE / ROW_MAJOR), tile shape and transpose (NWT R2), the whole memory config (layout, buffer type, shard grid / shape / orientation, ND
 # shard spec), fidelity and transpose_b. Another tensor later allocated at the same address with all of these equal
 # reuses the entry, which is correct: the weight is read in place from that address on every call. Any difference
 # (a freed weight's address reused by a different-shaped, -typed, -laid-out or -sharded one) is a new entry, so the
@@ -455,7 +455,7 @@ def _raw_key(t, fid, transposed=False):
     ss = mc.shard_spec
     return (id(t.device()), t.buffer_address(), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
             mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid, bool(transposed), t.layout,
-            tuple(t.tile.tile_shape), str(mc))
+            tuple(t.tile.tile_shape), bool(t.tile.transpose_within_face), str(mc))
 
 
 def _raw_weight(t, fidelity, transposed=False):

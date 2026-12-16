@@ -295,6 +295,13 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     if (t.layout() != Layout::TILE || tl.get_height() != 32 || tl.get_width() != 32) {  // FIX-6
         refuse("weight must be bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE layout with 32x32 tiles");
     }
+    // NWT R2: 32x32 tiles stored transposed (transpose_tile=True) are read as stored and transposed in the unpacker, as
+    // tt-metal's 2D / 1D / reuse / DRAM-sharded programs read them (IN1_TRANSPOSE_TILE). The tile constructor sets both
+    // flags together; one without the other is no tile tt-metal's matmul reads.
+    if (tl.get_transpose_within_face() != tl.get_transpose_of_faces()) {
+        refuse("weight tiles with only one of transpose_within_face / transpose_of_faces are not supported");
+    }
+    w->ttr = tl.get_transpose_within_face();
     const auto& ls = t.logical_shape();
     uint32_t batch = 1;  // NAT round 3: [..., B, K, N] -> B independent [K, N] matrices (the batched mode)
     for (size_t i = 0; i + 2 < ls.rank(); ++i) {

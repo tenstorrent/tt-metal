@@ -112,6 +112,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
         kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
         kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
+        kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks
         kw.bpb = w_.bpb;  // NAT-14
         kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
         kw.l1shr = w_.l1_shr;

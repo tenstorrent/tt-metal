@@ -607,8 +607,8 @@ Mode1DProgram build_1d_program(
         if (debug::get("SKIPMM") == std::optional<std::string>("1")) {
             k.defines.emplace_back("AMM_SKIP_MM", "1");  // experiment (AMM_DEBUG=SKIPMM=1): data movement and packing only
         }
-        if (w.trb) {
-            k.defines.emplace_back("AMM_IN1_TR", "1");  // transposed tiles: matmul_block (no row loop)
+        if (w.tr_tiles()) {  // NWT R2: [N, K] or transposed-tile storage: matmul_block (no row loop)
+            k.defines.emplace_back("AMM_IN1_TR", "1");
         } else {
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }

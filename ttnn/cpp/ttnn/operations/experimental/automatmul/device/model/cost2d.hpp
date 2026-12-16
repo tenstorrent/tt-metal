@@ -64,6 +64,7 @@ struct Cfg {
     uint32_t l1b = 0;   // NAT-4: the weight in L1: the L1 banks its pages rotate over (0: DRAM; WeightLayout::l1_banks)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
     bool tra = false;   // NAT-4: transpose_a: the in0 tiles transposed in compute before the matmul (tt sender only)
+    bool mmb = false;   // NWT R2: transposed-tile storage: matmul_block priced (no row loop)
     uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
 };
 
@@ -101,6 +102,7 @@ struct CandKw {
     bool bias = false;      // NAT: a fused bias (C++ only)
     bool il = false;        // NAT: WeightLayout::il (C++ only): one-tile requests over the 8 banks, no read-ahead
     bool trb = false;       // NAT: WeightLayout::trb: matmul_block (no row loop): whole subblocks only
+    bool mmb = false;       // NWT R2: WeightLayout::ttr: whole subblocks, matmul_block priced
     uint32_t bias_tb = 2048;  // NAT: the fused bias's tile bytes (its dtype)
     uint32_t bpb = 0;         // NAT-14: WeightLayout::bpb (a batched weight height-sharded by batch over the banks)
     uint32_t l1b = 0;         // NAT-4: WeightLayout::l1_banks (an L1 weight)

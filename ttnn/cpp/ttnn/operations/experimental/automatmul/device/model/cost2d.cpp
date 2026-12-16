@@ -253,9 +253,15 @@ double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh,
 // pair; p5, MEAS_cp s7 measures +4.5 / +6.9 / +11.9 by format). The per-call terms 0.1 + (4 / kd)(4 / sw) (mm_fast row
 // loop, sw >= sh) and 2.2 + (3.5 / kd)(4 / sw), unpack 16 + 10 / sh (matmul_block, sw < sh): FITTED to the p5 probe
 // (register: COMP, "fitted, p5").
-double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth) {
+// mmb (NWT R2): transposed in1 tiles run matmul_block whatever the subblock shape (the row loop does not transpose):
+// its per-call term and unpack rule, hw::mm_pair_cycles' fast = false branch.
+double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth, bool mmb = false) {
     const double mv = double(4 * 4 * phases(fid));
     const double ua = w_tb >= 2048 ? 17.0 : 16.0;
+    if (mmb) {
+        const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 10.0 / sh;
+        return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<int64_t>(sw, 1));
+    }
     if (sw >= sh) {
         const double un = ua + (sw == 1 ? 9.0 : 0.0);
         return std::max(un, mv) + 0.1 + (4.0 / kdepth) * (4.0 / sw);
@@ -268,7 +274,10 @@ double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w
 // (Measured: MEAS_cp s2 MB-1a), with the per-block cost moved out of that difference over MB-1a's 32 x kdepth pairs
 // (register: the normalisation, [D]). Other shapes: mm_pair_cycles.
 double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
-                   int64_t kdepth) {
+                   int64_t kdepth, bool mmb) {
+    if (mmb) {  // NWT R2: the 1x1 table below was measured on the row loop's binaries; matmul_block is priced as such
+        return mm_pair_cycles(sh, sw, fid, w_tb, kdepth, true);
+    }
     static const std::map<std::pair<std::string, std::string>, double> m1x1{
         {{"bf8", "LoFi"}, 10.69}, {{"bf4", "LoFi"}, 6.26},   {{"bf8", "HiFi2"}, 3.46},
         {{"bf16", "HiFi2"}, 3.32}, {{"bf16", "HiFi4"}, 3.14}, {{"bf8", "HiFi4"}, 3.27}};
@@ -319,14 +328,14 @@ bool cmo_enabled() {
 }
 
 double sub_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
-                  bool dst16) {
-    const double m = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth);
+                  bool dst16, bool mmb) {
+    const double m = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, mmb);
     return cmo_enabled() ? std::max(m, pack_sub_cycles(sh * sw, dst16)) : m;
 }
 
 double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
-                       int64_t kdepth, bool dst16) {
-    return sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16) / double(sh * sw * kdepth);
+                       int64_t kdepth, bool dst16, bool mmb) {
+    return sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16, mmb) / double(sh * sw * kdepth);
 }
 
 // CMO: without AMM_FASTBLK and with L1 accumulation, the unpack thread's partials pops (C_POP each) beyond the window
@@ -334,11 +343,11 @@ double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const s
 // (C_POP measured, 267377 / 267397; the window counts are buffer counts: the math's current + the unpacker's queued
 // subblock, plus the two committed Dst halves when the pack binds. DESIGN §2.32. Used by the 1D price only.)
 double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
-                        int64_t kdepth, int64_t nsub, bool dst16) {
+                        int64_t kdepth, int64_t nsub, bool dst16, bool mmb) {
     if (!cmo_enabled()) {
         return 0.0;
     }
-    const double M = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth);
+    const double M = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, mmb);
     const double P = pack_sub_cycles(sh * sw, dst16);
     const double T = std::max(M, P);
     return std::max(0.0, double(nsub - 1) * C::C_POP - (P > M ? 4.0 : 2.0) * T);
@@ -347,13 +356,14 @@ double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const 
 // A configuration's mean cycles per pair: a remainder subblock (REM_SUB) prices its r columns at the 1 x r cost and the
 // rest at 1 x sw, plus C_REM_SWITCH (60, [NM]) per subblock row and K block spread over the pairs (DESIGN §2.12)
 double cfg_pair_cycles(const std::string& dtype, const Cfg& cfg, const std::string& fid, uint32_t w_tb, int64_t kdepth) {
-    const double cyc = eff_pair_cycles(dtype, cfg.sh, cfg.sw, fid, w_tb, kdepth, cfg.dst16);  // CMO: the pack bound
+    // CMO: the pack bound
+    const double cyc = eff_pair_cycles(dtype, cfg.sh, cfg.sw, fid, w_tb, kdepth, cfg.dst16, cfg.mmb);
     const int64_t r = cfg.rem;
     if (!r) {
         return cyc;
     }
     const int64_t pcm = cfg.pcm, pcn = cfg.pcn;
-    const double cyc_r = eff_pair_cycles(dtype, cfg.sh, r, fid, w_tb, kdepth, cfg.dst16);
+    const double cyc_r = eff_pair_cycles(dtype, cfg.sh, r, fid, w_tb, kdepth, cfg.dst16, cfg.mmb);
     return (double(pcn - r) * cyc + double(r) * cyc_r) / double(pcn) +
            C::C_REM_SWITCH * double(pcm / cfg.sh) / double(pcm * pcn * kdepth);
 }
@@ -3460,10 +3470,11 @@ SubList grid_subs(int64_t pcm, int64_t pcn, int64_t Nt, const std::string& fid, 
     const int64_t sw0 = best_div(std::gcd(pcn, last), true), swp = best_div(pcn, true);
     all.reserve(3);
     all.push_back({sh, sw0, false, 0});
-    if (swp > sw0 && fid != "HiFi4" && !kw.trb) {  // NAT: matmul_block (transposed in1 tiles): no padded subblock
+    // NAT / NWT R2: matmul_block (transposed in1 tiles): no padded subblock
+    if (swp > sw0 && fid != "HiFi4" && !kw.trb && !kw.mmb) {
         all.push_back({sh, swp, true, 0});
     }
-    if (kw.rem && !kw.trb && sh == 1) {  // REM_SUB
+    if (kw.rem && !kw.trb && !kw.mmb && sh == 1) {  // REM_SUB
         int64_t swr = !pair ? 4 : (pcn >= 4 ? 4 : 2);
         swr = std::min(swr, pcn);
         const int64_t r = pcn % swr;
@@ -3551,6 +3562,7 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     c.bias = kw.bias;
                     c.il = kw.il;
                     c.trb = kw.trb;
+                    c.mmb = kw.mmb;
                     c.l1b = kw.l1b;
                     c.l1shr = kw.l1shr;
                     c.l1shc = kw.l1shc;
@@ -4650,7 +4662,8 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const double in0_us = (io.din ? std::max(C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1,
                                                              double(Mt * ibw) * atb / C::LINK_B_CLK)
                                                   : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
-                    const double cyc = internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16);  // CMO
+                    const double cyc =
+                        internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb);  // CMO
                     const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
                     const double blk = std::max({in1_us, in0_us, comp_us});
                     const double act_us = double(Mt * pcn) * act_cyc / fk;

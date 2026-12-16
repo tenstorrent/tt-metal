@@ -265,7 +265,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                 sbh = spill ? bh : uint32_t(n);
                 sbw = spill ? bw : uint32_t(Nt);
             }
-            double cyc = double(n * Kt * Nt) * hw::mm_pair_cycles(32, sbh, sbw, w.fidelity, w.tb, kb);
+            double cyc = double(n * Kt * Nt) * hw::mm_pair_cycles(32, sbh, sbw, w.fidelity, w.tb, kb, mm_fast_of(w));
             if (spill) {
                 cyc += double((NB / sh->KCB) * n * Nt) * C::C_PACK_ACC + double(n * Nt) * C::C_COPY;
             }

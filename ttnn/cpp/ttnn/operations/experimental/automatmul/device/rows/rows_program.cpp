@@ -380,7 +380,8 @@ RowsProgram build_rows_program(
         k.core_ranges = hw::rects_crs(cs);
         k.compile_time_args = {cb_in0, cb_in1, cb_out, cb_part, n, Nt, kb, NB, sbh, sbw_, spill ? 1u : 0u,
                                spill ? KCB : 1u, Da >= NB ? 1u : 0u, 1, 0, Nt, sbh, sbw_, cb_recv};
-        k.defines = hw::fast_mm_defines(th);
+        // NWT R2: transposed-tile storage: each in1 tile transposed in the unpacker (matmul_block, no row loop)
+        k.defines = w.tr_tiles() ? hw::Defines{{"AMM_IN1_TR", "1"}} : hw::fast_mm_defines(th);
         const auto ad = hw::act_defines(epi.act, 0);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         for (const auto& c : cs) {
