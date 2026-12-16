@@ -219,7 +219,7 @@ Done and read (yyz2-c21u08, tt-buddy's broker, quiet option, tree c43101b15110, 
 
 Open in this run: job r1-q8b1 (chain t1949-c21b, rc `tt-project/state/runs/7830/t1949-c21b.rc`), speaker rows, note to sulphur, receipts o966 / o973 / o983, box hours, result.json.
 
-## State at 03:55 PST (2026-12-16), run 7848: all rows in, sizing of the cuts, hand-off next
+## State at 03:46 PST (2026-12-16), run 7848: all rows in, sizing of the cuts, hand-off next
 
 Done (no device job queued or running, nothing detached):
 - 4-forward rows (jobs r1-q4a1, r1-q4b1) and 8-forward rows (r1-q8a1, r1-q8b1) on yyz2-c21u08, tree c43101b15110,
@@ -247,3 +247,9 @@ Sizing of the cuts (estimates from records and code, no device job):
 
 Next step: `ttp note` with the sizing, obligation receipts o983, o966, o973, `tp-commit --check`, result.json
 (status done, no_push, message for chat c3897f6, follow-up code task for the set-up cut).
+
+Correction of the "New fact for item (c)" line above (checked again 03:50 PST): on serving's tree 54bc1bd94258 the
+`"audio_t_shard": True` of pipeline_minimax_h3.py:603 sits in the (4, 32) preset (lines 585-606); the (4, 8) preset
+(lines 564-578) has none. So on 54bc1bd94258 dropping the pin leaves the split off: the key must be set to 1. Dropping
+the pin is enough only on a tree at or past 6e3ab229be9b (c43101b15110 is). Sent to sulphur as note 10f62d82830b7941.
+Receipts recorded 03:48 PST for o983, o966, o973. Sizing note posted 03:47 PST. Left: result.json.
