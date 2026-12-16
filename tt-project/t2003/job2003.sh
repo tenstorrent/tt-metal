@@ -14,6 +14,9 @@ mkdir -p $Q/job && cp -f $W/tt-project/t2003/drive2003.py $Q/job/ && cp -f $S180
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T2003: budget $BUDGET outside 150..570"; exit 2; }
 case $FORM in
   voice)   TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0" ;;
+  voicerows) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_CONDITION_SHORT_ROWS=0" ;;
+  voicepad) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T2003_VOICE_PAD=1" ;;
+  voicenofloor) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_TABLE_FLOOR=0" ;;
   default) TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="" ;;
   fast)    TASK=t2va; ARMS=at; FW=4; CACHE=$Q/dit_cache_fl; extra="MINIMAX_H3_FLASH_STEPS_JOB=4 H3_SOL_DENSE_JOB=1 MINIMAX_H3_LOWRES_STEPS=0" ;;
   nofloor) TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="MINIMAX_H3_AGMM_TABLE_FLOOR=0" ;;

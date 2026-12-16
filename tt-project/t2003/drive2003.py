@@ -67,6 +67,10 @@ _o_denoise = _cls._denoise
 _o_lowres = _cls._denoise_lowres
 _o_refine = _cls._denoise_refine
 _o_decode = _cls._decode_audio
+if (
+    os.environ.get("T2003_VOICE_PAD") == "1"
+):  # arm: the base pipeline's voice encode (padded to 604 hops), not Flash's own-length one
+    _cls._reference_audio_pad_to_max_duration = True
 
 
 def _denoise(self, *a, **kw):
