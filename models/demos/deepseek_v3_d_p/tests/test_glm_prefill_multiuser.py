@@ -1102,6 +1102,7 @@ def _mtp_forward(transformer, kvpe_cache, index_kv_cache, mesh_device, chunks, i
         unions.append(MTPUnionEmbedding.from_ids(tt_trunk, tt_mtp, transformer.mtp_embed_ids, num_levels=levels))
         ttnn.deallocate(tt_trunk)
         ttnn.deallocate(tt_mtp)
+    logger.info(f"PACKED_ENTER levels={levels} chunks={chunks} provided={provided_levels}")
     model_input = ttnn.concat([u.trunk for u in unions], dim=2)
     transformer.forward(
         model_input,
@@ -1113,7 +1114,9 @@ def _mtp_forward(transformer, kvpe_cache, index_kv_cache, mesh_device, chunks, i
         provided_levels=provided_levels,
         input_is_embedded=True,
     )
+    logger.info(f"PACKED_SYNC levels={levels} chunks={chunks}")
     ttnn.synchronize_device(mesh_device)
+    logger.info(f"PACKED_EXIT levels={levels} chunks={chunks}")
     ttnn.deallocate(model_input)
     for u in unions:
         u.deallocate()

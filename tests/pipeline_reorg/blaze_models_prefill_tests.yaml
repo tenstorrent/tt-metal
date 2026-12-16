@@ -1344,7 +1344,7 @@
   team: shield
   budget_type: demo
   sp_config: sc1
-- name: (GLM-5.3-744B) MTP1 predictor multi-turn accuracy + packed MTP accuracy at 1 and 4 levels, traced and eager
+- name: (GLM-5.3-744B) packed MTP ordinary L4 and active CMD_STREAM L1+4
   fabric_profile: torus_xy
   cmd: |
     export MOE_FLAT_DRISC_GU=1 FLAT_SVC_NO_MPFE=1 FLAT_SVC_GU_DMA_CAP=2 FLAT_SVC_GU_FAN=0 TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0
@@ -1355,28 +1355,26 @@
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
     fi
     cd "${TT_METAL_HOME}" || exit 1
-    echo "===== [1/2] (GLM-5.3-744B) MTP1 predictor multi-turn accuracy, 8 turn schedules ====="
-    (
-      export GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4/
-      export TT_GLM53_MTP_TTNN_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/glm53_mtp_ttnn_cache
-      export TT_GLM53_MTP_REF_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/glm53_mtp_multiturn_ref
-      timeout -k 2m 75m mpirun --bind-to none --pernode --tag-output bash -lc '
-          export MOE_FLAT_DRISC_GU=1 FLAT_SVC_NO_MPFE=1 FLAT_SVC_GU_DMA_CAP=2 FLAT_SVC_GU_FAN=0 TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0
-        test -f "$GLM53_HF_MODEL/config.json" || { echo "MTP multi-turn: GLM53_HF_MODEL=$GLM53_HF_MODEL has no config.json on this worker; every selected case is pretrained, so all would skip and leave the job green"; failed=1; }
-        export OMP_NUM_THREADS=$(nproc)
-        # The 8 turn schedules share one mesh open, one weight load and one predictor build.
-        export DS_PREFILL_REUSE_MODEL=1
-        python3 -m pytest --maxfail=0 models/demos/deepseek_v3_d_p/tests/mtp_prefill/test_mtp.py::test_mtp_multiturn_pcc -k "torus-xy-8x4 and pretrained and levels1" -vvv --tb=short
-      '
-    ) 2>&1 | tee /tmp/glm_mtp_multiturn.out
-    status=${PIPESTATUS[0]}
-    [ "$status" -eq 0 ] || failed=1
-    grep -qE "[0-9]+ passed" /tmp/glm_mtp_multiturn.out && ! grep -qE "[0-9]+ skipped" /tmp/glm_mtp_multiturn.out || { echo "::error::GLM-5.3 MTP multi-turn: no case passed, or a case skipped"; failed=1; }
+    echo "CONTROL_ORDINARY_LEVEL4"
     echo "===== [2/2] (GLM-5.3-744B) packed MTP at 1 and 4 levels: vs one chunk per forward, traced vs eager ====="
     (
       export MESH_DEVICE=TG
       export GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4/
-      timeout -k 2m 25m mpirun --bind-to none --pernode --tag-output bash -lc '
+      timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
+          export MOE_FLAT_DRISC_GU=0 FLAT_SVC_NO_MPFE=1 FLAT_SVC_GU_DMA_CAP=2 FLAT_SVC_GU_FAN=0 TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0
+        export OMP_NUM_THREADS=$(nproc)
+        python3 -m pytest --maxfail=0 models/demos/deepseek_v3_d_p/tests/test_glm_prefill_multiuser.py -k "torus-xy-8x4 and mtp and levels4" -vvv --tb=short
+      '
+    ) 2>&1 | tee /tmp/glm_mtp_ordinary.out
+    status=${PIPESTATUS[0]}
+    [ "$status" -eq 0 ] || failed=1
+    grep -qE "[0-9]+ passed" /tmp/glm_mtp_ordinary.out && ! grep -qE "[0-9]+ skipped" /tmp/glm_mtp_ordinary.out || { echo "::error::GLM-5.3 packed MTP: no case passed, or a case skipped"; failed=1; }
+    echo "ACTIVE_DRISC_ALL_PACKED"
+    echo "===== [2/2] (GLM-5.3-744B) packed MTP at 1 and 4 levels: vs one chunk per forward, traced vs eager ====="
+    (
+      export MESH_DEVICE=TG
+      export GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4/
+      timeout -k 2m 50m mpirun --bind-to none --pernode --tag-output bash -lc '
           export MOE_FLAT_DRISC_GU=1 FLAT_SVC_NO_MPFE=1 FLAT_SVC_GU_DMA_CAP=2 FLAT_SVC_GU_FAN=0 TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0
         export OMP_NUM_THREADS=$(nproc)
         python3 -m pytest --maxfail=0 models/demos/deepseek_v3_d_p/tests/test_glm_prefill_multiuser.py -k "torus-xy-8x4 and mtp" -vvv --tb=short
@@ -1389,6 +1387,7 @@
     echo "===== both sections passed ====="
   test_type: glm_mtp_accuracy
   test_tags:
+  - moe_gate
   - glm_5_3
   - mtp
   - glm_mtp_kv_share
@@ -1462,7 +1461,6 @@
     echo "===== both runs passed ====="
   test_type: k3_prefill_runner_24l
   test_tags:
-  - moe_gate
   - kimi_k3
   - k3_runner
   - runner

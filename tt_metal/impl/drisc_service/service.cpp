@@ -703,9 +703,13 @@ std::array<uint32_t, num_mpfe_ports> SeatClientImpl::mpfe_status() const {
 
 std::string SeatClientImpl::describe_state() const {
     const auto status = mpfe_status();
+    const auto seat = device_seat();
+    const uint32_t bell = core_.read_l1_u32(seat.doorbell_addr);
+    const uint32_t q = seat.command_queue_addr + ((bell - 1u) & 7u) * 24u;
+    const uint32_t desc = seat.stream_desc_addr + ((bell - 1u) & 3u) * 64u;
     return fmt::format(
         "state {:#x} heartbeat {} free pull TRIDs {} mpfe_status [{:#x},{:#x},{:#x}] slot {} request {:#x} ack {:#x} "
-        "exit {:#x} done_count {}",
+        "exit {:#x} done_count {} doorbell {} base {} blocks {} grants [{},{},{},{}] heartbeat_after {}",
         state(),
         l1_heartbeat(),
         core_.read_l1_u32(abi::L1CommandBlockLayout::free_pull_trid_count_addr),
@@ -716,7 +720,15 @@ std::string SeatClientImpl::describe_state() const {
         core_.read_l1_u32(abi::L1CommandBlockLayout::request_addr(slot_)),
         core_.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(slot_)),
         core_.read_l1_u32(abi::L1CommandBlockLayout::exit_mailbox_addr(slot_)),
-        done_count());
+        done_count(),
+        bell,
+        core_.read_l1_u32(q + 8u),
+        core_.read_l1_u32(desc + 32u),
+        core_.read_l1_u32(seat.stream_ack_base),
+        core_.read_l1_u32(seat.stream_ack_base + 16u),
+        core_.read_l1_u32(seat.stream_ack_base + 32u),
+        core_.read_l1_u32(seat.stream_ack_base + 48u),
+        l1_heartbeat());
 }
 
 SeatClient::SeatClient(std::unique_ptr<SeatClientImpl> impl) : impl_(std::move(impl)) {}
