@@ -41,7 +41,9 @@ bool pack_first_op_scalars(
             }
             break;
         case UnaryOpType::LOGIT: {
-            const auto eps = *op.get_param_if<float>(0);
+            const auto eps_param = op.get_param_as<float>(0);
+            TT_FATAL(eps_param.has_value(), "Unary: LOGIT requires an eps parameter");
+            const float eps = *eps_param;
             if (eps >= 0.0f) {
                 // Ensure correct clamp bounds [min(eps, 1-eps), max(eps, 1-eps)]
                 auto lo = std::min(eps, 1.0f - eps);

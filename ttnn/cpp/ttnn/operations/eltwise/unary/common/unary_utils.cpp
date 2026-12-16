@@ -88,7 +88,7 @@ enum class OpCost : uint8_t {
 
 // Whether parameter index of op selects its fast variant.
 bool is_fast_variant(const EltwiseUnaryWithParam& op, size_t index) {
-    return op.get_param_if<float>(index).value_or(0.0f) == 1.0f;
+    return op.get_param_as<float>(index).value_or(0.0f) == 1.0f;
 }
 
 OpCost op_cost(const EltwiseUnaryWithParam& op) {

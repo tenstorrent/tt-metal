@@ -80,6 +80,13 @@ CASES = {
     "mac_tss": [[P(Op.MAC_TSS, a, b)] for a, b in ((2.0, 1.0), (3.0, 1.0), (-0.5, 2.0))],
     "bitwise_and": [[P(Op.BITWISE_AND, v)] for v in (0x0F, 0xF0, 0x3C)],
     "add": [[P(Op.ADD_UNARY_SFPU, v)] for v in (1, 77, 5000)],
+    # A Python int is stored as int32 (3), as uint32 (2^31) or, in UnaryWithParam, as float; all share one program.
+    "mul_int_backing": [
+        [ttnn.EltwiseUnaryWithParam(Op.MUL_UNARY_SFPU, 3)],
+        [ttnn.EltwiseUnaryWithParam(Op.MUL_UNARY_SFPU, 2**31)],
+        [P(Op.MUL_UNARY_SFPU, 5)],
+    ],
+    "mul_tuple_on_float": [[(Op.MUL_UNARY_SFPU, 3)], [P(Op.MUL_UNARY_SFPU, 2.5)], [(Op.MUL_UNARY_SFPU, -2)]],
 }
 
 
@@ -95,12 +102,23 @@ CASES = {
         ("bitwise_and", ttnn.uint16),
         ("add", ttnn.int32),
         ("add", ttnn.uint32),
+        ("mul_int_backing", ttnn.uint32),
+        ("mul_tuple_on_float", ttnn.float32),
     ],
 )
 def test_runtime_scalars_reuse_program(device, case, dtype):
     if dtype == ttnn.uint32 and device.arch() == ttnn.device.Arch.QUASAR:
         pytest.skip("Quasar has no UInt32 data format")
     _check_runtime_scalars(device, dtype, CASES[case])
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
+def test_int_scalar_on_float_matches_float_scalar(device, dtype):
+    """(op, 3) is stored as int32; on float data it must give what (op, 3.0) gives."""
+    torch_input = _input(dtype)
+    as_int = _run(device, torch_input, dtype, [(Op.MUL_UNARY_SFPU, 3)])
+    as_float = _run(device, torch_input, dtype, [P(Op.MUL_UNARY_SFPU, 3.0)])
+    assert torch.equal(as_int, as_float), "an int scalar on float data differs from the same float scalar"
 
 
 def test_sharded_relu_max_packer_threshold_stays_in_cache_key(device):

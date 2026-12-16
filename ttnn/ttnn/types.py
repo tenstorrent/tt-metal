@@ -104,7 +104,8 @@ get_optimal_worker_cores_for_sharded_tensor = ttnn._ttnn.tensor.get_optimal_work
 
 QueueId = ttnn._ttnn.types.QueueId
 
-UnaryWithParam = ttnn._ttnn.activation.UnaryWithParam
+UnaryWithParam = ttnn._ttnn.activation.UnaryWithParam  # accepts only float scalars
+EltwiseUnaryWithParam = ttnn._ttnn.activation.EltwiseUnaryWithParam
 UnaryOpType = ttnn._ttnn.activation.UnaryOpType
 BinaryOpType = ttnn._ttnn.operations.binary.BinaryOpType
 
