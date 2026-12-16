@@ -47,3 +47,27 @@ Serving: /home/sulphur/ltx-server HEAD ea56d04505b pins neither MINIMAX_H3_LCM_D
 MINIMAX_H3_CONDITION_SHORT_ROWS (grep of ltx_server, deploy, scripts, config); it sends
 MINIMAX_H3_PROMPT_KEYFRAMES per job (h3.py:949). Served trees per sulphur's records:
 54bc1bd94258 (users, blx04), c43101b15110 (f302).
+
+## State 10:52 PST 12-16 (after step 4)
+
+Done:
+- Step 3 (hand-over points): `git merge-base --is-ancestor` gives rc 1 for every new key's commit against both served trees
+  (54bc1bd94258 users' tree on blx04, c43101b15110 on f302): neither holds any of them. /home/sulphur/ltx-server at
+  ea56d04505b5 pins neither MINIMAX_H3_LCM_DEVICE_STEP nor MINIMAX_H3_CONDITION_SHORT_ROWS (git grep and file grep empty):
+  set no key. MINIMAX_H3_PROMPT_KEYFRAMES is sent per job at ltx_server/h3.py:949 (reference jobs get 1).
+  Lowest commits: LCM_DEVICE_STEP 3 + 2 first + last 4af6a1471e5b, value check 3681ba9b426b, web default start + last
+  92747ceb1666, start picture 7f6a6f2d757a, text c3aa12b56948; CONDITION_SHORT_ROWS=0 7e0d7e11c5af (code bf22c029ac1b).
+  Message 1701's cell: serving sends MINIMAX_H3_LOWRES_STEPS=0 for its LOWRES_OFF_CELLS (h3.py:367); untouched by the 19.
+- Step 4: serve file moved 10:48 PST to c3aa12b56948d8e4dc57859cbd2bf45964c4142c (owner's agent, message id 6701:
+  'go, no hold. Moving the serve line to c3aa12b56948 is fine.'). Backup: LTX-RT-SERVE.txt.bak-1216-t1987 in
+  /home/smarton/fasth3/private/serve. New line 1, 'off keys in serve over c43101b15110', 'commits in serve over
+  c43101b15110' (19 lines), old lines 2-28 unchanged below (diff against the backup: equal).
+  `tt-project/harness/bin/fasth3-serve-stale`: no output, rc 0.
+- Compile / warm-up answer from code: the device step is in-place scalar multiply and tensor add on the held rows plus one
+  small upload a step; no trace, no new model program; only on an untraced pipeline (`not self.trace_denoise`).
+
+Next (exact):
+5. `ttp note --to sulphur` (one note, under 4,000 chars, ends `[Authored by AI]`); record its id here.
+6. `ttp note "ROWS serve line ..."`.
+7. tp-commit this file, `tp-commit --check`, write $TTP_RUN_DIR/result.json (status done, no_push, message for chat c3897f6).
+Folders written outside the task folder: /home/smarton/fasth3/private/serve (the serve file and its backup).
