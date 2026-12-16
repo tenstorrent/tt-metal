@@ -48,8 +48,8 @@ inline void mac_init() {
     //
     // sfpi defaults the loads to the arch's no-increment addr_mod (ADDR_MOD_7 here), which
     // is what we want; only the second row's store overrides it, with the auto-advancing ADDR_MOD_6
-    // (set to dest += 4 by calculate_mac). Rows +0 and +1 are computed together so their dependent
-    // chains interleave.
+    // (set to dest += 4 by calculate_mac). sfpi rows n and n+1 (Dest offsets +0/+2) are computed
+    // together so their dependent chains interleave.
     constexpr sfpi::DataLayout dst_fmt = is_fp32_dest_acc_en ? sfpi::DataLayout::F32 : sfpi::DataLayout::FSrcB;
 
     // Slots from replay_buf_offset up belong to the FPU; the recording must stay below them.
@@ -79,9 +79,9 @@ inline void mac_init() {
 // mac: out = a * b + c, computed in FP32 accumulator via SFPMAD.
 //
 // The replay sequence is recorded once in mac_init (with fixed dest offsets 0, 64, 128
-// matching tile indices 0, 1, 2, two rows each) and replayed ITERATIONS / 2 times here.
-// ADDR_MOD_6 on the second row's SFPSTORE auto-advances the dest base register by 4
-// (two rows) per replay, so the next replay's SFPLOADs read the next row pair automatically.
+// matching tile indices 0, 1, 2, two sfpi rows each) and replayed ITERATIONS / 2 times here.
+// ADDR_MOD_6 on the second row's SFPSTORE auto-advances the dest base register by 4 Dest rows
+// (two sfpi rows) per replay, so the next replay's SFPLOADs read the next row pair automatically.
 // calculate_mac programs that stride and restores the ADDR_MOD_6 invariant (dest += 2) on exit.
 // This avoids the explicit sfpi::dst_reg++ used in a plain for-loop, which
 // only advances the write counter and not the read counter.
