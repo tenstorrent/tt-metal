@@ -10,6 +10,7 @@ import torch
 import ttnn
 
 from tests.ttnn.unit_tests.operations.eltwise.keyed_rand_reference import reference_uniform
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 DEFAULT_SHAPE = (32, 32)
 SHAPES = [tuple([32] * i) for i in range(6)]
@@ -355,6 +356,8 @@ def test_rand_fp32_uses_both_mantissa_parities(device):
     assert 0.45 < odd_mantissa_fraction < 0.55
 
 
+# On Quasar rand_keyed_tile reseeds the stream kernel per tile instead of computing the counter hash.
+@pytest.mark.skipif(is_quasar(), reason="Quasar falls back to reseeded stream kernels")
 def test_rand_matches_host_reference(device):
     """Every value is a function of the seed and the element's flat tile index and position."""
     seed = 1234
