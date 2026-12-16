@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
+
+import ttnn
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
+from models.demos.deepseek_v3_d_p.tt.v4.engram_block import TtEngram, load_engram_weights
+
+
+def _check(device, block, rows, x, pre, kv, expected):
+    def upload(t):
+        return ttnn.from_torch(t.contiguous(), device=device, layout=ttnn.TILE_LAYOUT)
+
+    def compare(name, ref, actual):
+        # Bound each stream independently, including the shared value in the projection.
+        assert_accurate(
+            ref.unflatten(-1, (-1, block.dim)),
+            actual.unflatten(-1, (-1, block.dim)),
+            name=name,
+            pcc_threshold=0.999,
+            nrmse_threshold=0.02,
+            slice_dim=1,
+        )
+
+    assert pre.any()
+    inputs = upload(rows.bfloat16()), upload(x[None, None]), upload(pre[None, None])
+    compare("kv", kv, ttnn.to_torch(block.project(inputs[0]))[0, 0])
+    got, carry = block(*inputs)
+    assert carry is inputs[2]
+    assert torch.equal(ttnn.to_torch(carry)[0, 0], pre)
+    output = ttnn.to_torch(got)[0, 0]
+    compare("streams", expected, output)
+    compare("update", expected - x, output - x)
+    again, _ = block(*inputs)
+    assert torch.equal(output, ttnn.to_torch(again)[0, 0])
+
+
+def test_engram_gate(device):
+    torch.manual_seed(41)
+    tokens, n, dim, width = 32, 4, 128, 64
+    eps = 1e-6
+    rows = torch.randn(tokens, width).bfloat16()
+    w = (torch.randn((n + 1) * dim, width) / width**0.5).bfloat16()
+    q, k = torch.randn(2, n, dim)
+    x = torch.randn(tokens, n, dim)
+    x[0] = 0
+    x[1] *= 1e-3
+    pre = torch.rand(tokens, n)
+    kv = F.linear(rows.float(), w.float())
+    keys, value = kv.unflatten(-1, (n + 1, dim)).split((n, 1), dim=1)
+    query = F.rms_norm(x, (dim,), eps=eps) * q
+    key = F.rms_norm(keys, (dim,), eps=eps) * k
+    scores = torch.einsum("tnd,tnd->tn", query, key) / dim**0.5
+    gates = torch.sigmoid(torch.copysign(scores.abs().clamp_min(1e-6).sqrt(), scores))
+    expected = x + gates.unsqueeze(-1) * value
+    block = TtEngram(device, wkv=w, q_weight=q, k_weight=k, norm_eps=eps)
+    _check(device, block, rows, x.flatten(1), pre, kv, expected.flatten(1))
+
+
+def test_engram_checkpoint(device):
+    """Five local tiles from a resumed layer-1 prefill, against native FP32 Frozen taps."""
+    if not os.getenv("DSV41_GOLDEN_CHUNK"):
+        pytest.skip("Set DSV41_GOLDEN_CHUNK to a native chunk directory and DSV41_HF to the checkpoint")
+    hf = Path(os.environ["DSV41_HF"])
+    cfg = json.loads((hf / "config.json").read_text())["text_config"]
+    block = TtEngram(device, **load_engram_weights(hf, 1), norm_eps=cfg["rms_norm_eps"])
+    with safe_open(Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_01.safetensors", framework="pt") as taps:
+        rows, x, kv, expected = (taps.get_slice(key)[32:192] for key in ("engram_rows", "in", "engram_kv", "x"))
+        x, pre = x.split((block.n * block.dim, block.n), -1)
+        assert torch.equal(expected[:, -block.n :], pre)
+        _check(device, block, rows, x, pre, kv, expected[:, : -block.n])
