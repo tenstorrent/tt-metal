@@ -54,6 +54,10 @@ ARMS = {
     "v1": (9, {K + "PROMPT_KEYFRAMES": "1"}),
     "v-start": (9, {K + "PROMPT_KEYFRAMES": "1"}),
     "v-text": (9, {K + "PROMPT_KEYFRAMES": "1"}),
+    "6f-af": (7, {K + "PROMPT_KEYFRAMES": "1", K + "LOWRES_STEPS": "0"}),
+    "6f-al": (7, {K + "PROMPT_KEYFRAMES": "1", K + "LOWRES_STEPS": "0"}),
+    "1p-af": (9, {K + "PROMPT_KEYFRAMES": "1"}),
+    "1p-al": (9, {K + "PROMPT_KEYFRAMES": "1"}),
     "vs": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
 }
 ARM_KEYS = sorted({k for _, env in ARMS.values() for k in env})
@@ -128,6 +132,11 @@ def _serve_ladder(pipeline):
 
 
 def _refs(picture, voice, arm="v1"):
+    if arm[-3:] in ("-af", "-al"):  # scene W: first + last picture, the voice first (12-13's order) or last (task 1942's)
+        refs = [MiniMaxH3Reference(image=picture[0], anchor="first"), MiniMaxH3Reference(image=picture[1], anchor="last")]
+        wave, rate = voice
+        refs.insert(0 if arm.endswith("-af") else len(refs), MiniMaxH3Reference(audio=wave, sample_rate=rate))
+        return refs
     if arm == "v-start":
         refs = [MiniMaxH3Reference(image=picture, anchor="first")]
     elif arm == "v-text":
@@ -227,9 +236,15 @@ def _run(mesh_device):
         pipeline._warming_audio_trace, pipeline.trace_audio = pipeline.trace_audio, False
         _serve_ladder(pipeline)
     load_s = round(time.perf_counter() - t0, 1)
-    prompt = (IN / "prompt.txt").read_text().strip()
-    picture = Image.open(IN / "home.png").convert("RGB")
-    assert picture.size == (W, H), picture.size
+    scene = os.environ.get("T1946_SCENE")  # a folder with first.jpg, last.jpg, prompt.txt (the woman set)
+    if scene:
+        prompt = (Path(scene) / "prompt.txt").read_text().strip()
+        picture = tuple(Image.open(Path(scene) / n).convert("RGB") for n in ("first.jpg", "last.jpg"))
+        assert all(x.size == (W, H) for x in picture), [x.size for x in picture]
+    else:
+        prompt = (IN / "prompt.txt").read_text().strip()
+        picture = Image.open(IN / "home.png").convert("RGB")
+        assert picture.size == (W, H), picture.size
     voice = decode_reference_audio(str(VOICE)) if PROC == "voice" else None
     if voice is not None:
         assert int(voice[1]) == 32000, voice[1]
@@ -257,7 +272,7 @@ def _run(mesh_device):
             "warm_lines": warm_lines,
             "warm_key": os.environ.get(pme.WARMUP_SPLIT_VOICE_ENV),
             "prompt_sha": hashlib.sha256(prompt.encode()).hexdigest()[:16],
-            "picture_sha": _sha(np.asarray(picture)),
+            "picture_sha": _sha(np.asarray(picture[0] if scene else picture)),
             "voice": str(VOICE),
             "seeds": SEEDS,
             "arms": ARMS_ON,
