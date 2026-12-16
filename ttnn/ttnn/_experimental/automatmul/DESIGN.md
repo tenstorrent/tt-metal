@@ -8628,11 +8628,44 @@ in1 sender keeps the tile reads). Debug hook `1D_TRB8=0`: the earlier read and p
   Every other case bit-identical; warm planning <= 47 ms. Accuracy set (547 configs; its records ran the tile reads, so
   repriced under 1D_TRB8=0): identical, +0.002 / 0.057.
 
+**Device (exabox 286847, QB2 p01t01 d0; tree krn 9f049fb6525 + TRB8 + its audit entry, 19ae203771d; ABBA, every arm
+1.35 GHz unless noted; sustained us a / b).** test_io_transpose_b + test_io_weight_tiles (trb): 11 / 11 both arms. PCC
+TRB8 = tile read exactly (0.999969 in place; the accumulation order is unchanged, only the L1 placement moves).
+
+| cell, config | tile read (1D_TRB8=0) | TRB8 | tt (ds) | priced (TRB8) |
+|---|---|---|---|---|
+| trb_m32 pick 1D pcn 1 (ibw 16 tile / 32 TRB8) | 33.29 / 33.29 | 32.44 / 32.45 | 31.67 / 31.68 | 29.98 |
+| trb_m32 forced ibw 16 (q 2) | | 31.89 / 31.90 | | 30.42 |
+| trb_m32 forced ibw 32 amm in0 | | 32.38 / 32.37 | | 29.98 |
+| trb_n2k_m32 pick pcn 3 (ibw 8 tile / 16 TRB8) | 45.27 / 45.34 | 43.97 / 43.97 | 42.14 / 42.13 | 39.62 |
+| trb_n2k_m32 forced ibw 32 (q 4) | | 45.85 / 45.86 | | 39.79 |
+| trb_n2k_m32 forced pcn 5 ibw 16 | | 45.42 / 45.41 | | 40.60 |
+
+- TRB8 is faster (-2.5 % / -2.9 % at the picks, -4.2 % / -2.9 % at the best forced) but no trb cell gets under tt; the
+  priced gain (-10 %) did not happen: CH_MED's request-size curve is wrong for this pattern (the device, not the fit,
+  was to validate it: it refutes it). Not landable as priced.
+- The read-ahead hypothesis (one read latency per block boundary of the stock read-barrier-push loop) is refuted by
+  the same data: fewer, deeper blocks run slower (trb_m32 ibw 16 31.89 < ibw 32 32.44; trb_n2k_m32 ibw 16 43.96 < ibw
+  32 45.85). The miss grows with the block depth, as PRV2's block-boundary loss of the il read (§2.44: 440 / 685 / 1465
+  cycles at ibw 8 / 20 / 32), which ILLATE / ILDOOR now price in the il closed form, but trb and sub-device weights are
+  outside that closed form (fluid CH_MED path). Open (BLK-1): price trb / sub-device il reads with the depth mechanism
+  (the slowest reader's share-starved landing behind the busiest door's block, §2.44), then re-pick.
+- **sub84_m32 (the fence's cell, QB2):** pick 1D pcn 4 ibw 16 17.55 / 17.55; forced pcn 4 ibw 8 **17.21 / 17.21**
+  (0.972 of tt), pcn 2 ibw 8 18.07, pcn 2 ibw 16 18.58, pcn 4 ibw 16 amm in0 17.48; tt (1d_in0 g8x2 ibw8 pcn4) 17.71 /
+  17.71. A config under tt exists; the planner prices pcn 4 ibw 8 0.42 us above ibw 16 (fenced model 16.26 vs 15.84),
+  the device has it 0.34 us below: the same depth mechanism (BLK-1), not trb's request rate; the model is 10 % under
+  on all of them (sub-device: no closed-form il price).
+- **w32_m1024 (QB2, TDP-bound):** in place pick 2D 4/6/8 1x2 amm 89.19 / 89.26, prep 88.86 / 88.88; best forced 1x3
+  pad: in place 88.79 / 88.86, prep 88.34 / 88.45; ibw 4: 88.85 / 88.83, prep 88.64 / 88.65; in0 tt 89.30; ibw 16
+  98.5-99.1 (clock 1.26: a different power state); tt 88.34 / 88.41 (burst 86.4 / 85.8, ours 86.3-87.2). Best in place
+  1.005, prep 1.000: inside the 1 % band; tt's 2 x 2 matmul_block subblock is outside our candidate set (sh = 1 at
+  pcn > 1). Open (BLK-2).
+
 **l70_ff2_p4k: not a loss.** Both sides' sustained times sit at 4 x 83.4 us (ours 333.63, tt 333.56: the die's DVFS loop
 step, §0.1 item 6, locked), so burst decides: 292.6 vs 312.2 us (0.937), an automatmul win (both TDP-bound, 0.97 / 1.05
 GHz).
 
-**w32_m1024 (open, measured in the BLK job).** Both sides TDP-bound at 1.19-1.20 GHz on the same 11 x 8 2D grid (ours
+**w32_m1024 (before the BLK job).** Both sides TDP-bound at 1.19-1.20 GHz on the same 11 x 8 2D grid (ours
 pcm 4 pcn 6 ibw 8 1 x 2 amm in0, 88.93 us; tt 11 x 10 / 11 x 8 ibw 8, its subblock 2 x 2 on matmul_block, 88.16-88.36).
 Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0.2 %.
 
