@@ -118,7 +118,8 @@ double neo_channels_sum(const std::vector<double>& values) {
 // stream's first item is the group's bias; share j + 1 is the largest that has landed from DRAM, and can be sent, when
 // the multicast of share j is delivered (every share is issued from the start). The fewest shares whose ramp covers
 // the slice, the last one the rest; where `most` shares do not cover it, the first share as much larger as makes the
-// ramp cover it exactly. A last share over kNeoChannelsHeadTailTiles is halved where a reader is free.
+// ramp cover it exactly. A last share over kNeoChannelsHeadTailTiles is halved where a reader is free. A slice that has
+// landed whole a multicast's fixed cost after the bias is one share.
 std::vector<i64> neo_channels_head_ramp(i64 total, i64 row_tiles, i64 bias_tiles, i64 most) {
     const double issue = kNeoChannelsHeadIssue, landing = kNeoChannelsHeadLanding;
     const double tiles = static_cast<double>(total * row_tiles);
@@ -144,6 +145,10 @@ std::vector<i64> neo_channels_head_ramp(i64 total, i64 row_tiles, i64 bias_tiles
         }
         return sizes;
     };
+    // A share more costs a multicast's fixed cost: a slice that has landed whole within that of the bias is one share.
+    if (landed(bias_done + kNeoChannelsHeadFixed) >= tiles) {
+        return {total};
+    }
     const double least = std::max(static_cast<double>(row_tiles), landed(bias_done));
     i64 count = most;
     for (i64 c = 1; c <= most; ++c) {
@@ -201,7 +206,9 @@ std::vector<i64> neo_channels_head_ramp(i64 total, i64 row_tiles, i64 bias_tiles
 }
 
 // The shares `rows` of a slice of pass groups of `group` rows, as whole pass groups where the slice has at least as
-// many groups as shares: every share's end moves to the group end nearest to it.
+// many groups as shares: every share's end moves to the group end nearest to it. With fewer groups than shares every
+// group's end takes the share end nearest to it (the later of two as near), so no share holds the end of one pass
+// group and rows of the next: a pass group is whole at its members as soon as its own rows are.
 std::vector<i64> neo_channels_head_snap(const std::vector<i64>& rows, i64 group) {
     i64 total = 0;
     for (const i64 r : rows) {
@@ -215,8 +222,39 @@ std::vector<i64> neo_channels_head_snap(const std::vector<i64>& rows, i64 group)
     for (i64 m = group; m < total; m += group) {
         marks.push_back(m);
     }
-    if (ends.empty() || marks.size() < ends.size()) {
+    if (ends.empty()) {
         return rows;
+    }
+    auto shares_of = [&](const std::vector<i64>& share_ends) {
+        std::vector<i64> out;
+        i64 begin = 0;
+        for (const i64 end : share_ends) {
+            out.push_back(end - begin);
+            begin = end;
+        }
+        out.push_back(total - begin);
+        return out;
+    };
+    if (marks.size() < ends.size()) {
+        auto is_mark = [&](i64 e) { return std::find(marks.begin(), marks.end(), e) != marks.end(); };
+        for (const i64 m : marks) {
+            if (std::find(ends.begin(), ends.end(), m) != ends.end()) {
+                continue;
+            }
+            std::optional<std::size_t> best;
+            for (std::size_t j = 0; j < ends.size(); ++j) {
+                if (is_mark(ends[j])) {
+                    continue;
+                }
+                if (!best || std::make_pair(std::abs(ends[j] - m), -ends[j]) <
+                                 std::make_pair(std::abs(ends[*best] - m), -ends[*best])) {
+                    best = j;
+                }
+            }
+            ends[*best] = m;
+            std::sort(ends.begin(), ends.end());
+        }
+        return shares_of(ends);
     }
     std::vector<i64> snapped;
     i64 last = 0;
@@ -236,14 +274,7 @@ std::vector<i64> neo_channels_head_snap(const std::vector<i64>& rows, i64 group)
         last = best->second;
         snapped.push_back(last);
     }
-    std::vector<i64> out;
-    i64 begin = 0;
-    for (const i64 end : snapped) {
-        out.push_back(end - begin);
-        begin = end;
-    }
-    out.push_back(total - begin);
-    return out;
+    return shares_of(snapped);
 }
 
 i64 dest_tiles(bool fp32_dest_acc_en) { return fp32_dest_acc_en ? 4 : 8; }
