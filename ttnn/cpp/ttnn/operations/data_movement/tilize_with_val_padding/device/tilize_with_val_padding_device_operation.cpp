@@ -102,11 +102,7 @@ TilizeWithValPaddingDeviceOperation::program_factory_t TilizeWithValPaddingDevic
     return TilizeWithValPaddingMultiCoreDefaultFactory{};
 }
 
-// The block factory sizes its buffers from the L1 free when the program is built, so what free L1
-// decides about its split is part of the key: a call whose free L1 gives a different split misses
-// and rebuilds instead of replaying buffers that would clash with what is now resident. The other
-// factories never read free L1, so their key is the default one and unrelated L1 allocations do
-// not fork it.
+// The block factory sizes its buffers from the free L1, so its split is part of the key.
 ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const tensor_args_t& input_tensor) {
     const auto full_hash = [&] {
@@ -118,14 +114,10 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
                 input_tensor,
                 compute_output_specs(operation_attributes, input_tensor).padded_shape());
         }
-        // The flag stays out of the full hash: where it has no effect, the
-        // program is the same either way.
         auto without_flag = operation_attributes;
         without_flag.runtime_rows = false;
         return ttsl::hash::hash_objects_with_default_seed(without_flag, input_tensor, block_fit);
     };
-    // The flag is checked first, so that a call without it does not pay for
-    // selecting the factory a second time.
     if (!tilize_with_val_padding_interleaved_is_shape_free(operation_attributes, input_tensor)) {
         return full_hash();
     }
@@ -133,9 +125,6 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
     if (!std::holds_alternative<TilizeWithValPaddingMultiCoreDefaultFactory>(factory)) {
         return full_hash();
     }
-    // The kernels take the counts at run time and the buffers and page sizes
-    // follow the row widths, so of the shapes only the last dims and the ranks
-    // stay in. The pad value is a runtime arg.
     return tt::tt_metal::operation::hash_operation<TilizeWithValPaddingDeviceOperation>(
         factory.index(),
         operation_attributes.output_padded_shape.rank(),
