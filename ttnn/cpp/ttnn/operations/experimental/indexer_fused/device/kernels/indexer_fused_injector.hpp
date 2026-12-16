@@ -106,9 +106,11 @@ struct Consecutive {
 
 // "kw" class round c (indexer_fused_roles.hpp, kw_block_base): K-block c % nkb of row block c / nkb, at offset `off`
 // (0: wk, nkb: weights_proj) within its block.
-template <uint32_t nkb, bool rope, uint32_t off>
+template <uint32_t nkb, uint32_t const_rounds, uint32_t off>
 struct KwRounds {
-    FORCE_INLINE uint32_t operator()(uint32_t c) const { return kw_block_base(c / nkb, nkb, rope) + off + c % nkb; }
+    FORCE_INLINE uint32_t operator()(uint32_t c) const {
+        return kw_block_base(c / nkb, nkb, const_rounds) + off + c % nkb;
+    }
 };
 
 }  // namespace indexer_fused

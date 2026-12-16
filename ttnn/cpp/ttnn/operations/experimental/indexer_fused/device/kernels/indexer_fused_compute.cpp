@@ -78,6 +78,7 @@ constexpr uint32_t Rb = get_compile_time_arg_val(ct::RB);
 constexpr uint32_t G = get_compile_time_arg_val(ct::G);
 constexpr uint32_t ring = get_compile_time_arg_val(ct::RING);
 constexpr uint32_t eps_bits = get_compile_time_arg_val(ct::EPS_BITS);
+constexpr bool key_rotation_only = get_compile_time_arg_val(ct::KEY_ROTATION_ONLY) != 0;
 constexpr bool rope = get_compile_time_arg_val(ct::ROPE) != 0;
 constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(ct::CB_ROPE_CS);
 constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
@@ -351,7 +352,7 @@ void kernel_main() {
                 n_fin += role_of(geo, PART_K, rb0 + i).kind == FIN ? 1 : 0;
             }
             if (n_fin > 0) {
-                constexpr uint32_t cb_ln_out = rope ? cb_k_norm : cb_k_cache;
+                constexpr uint32_t cb_ln_out = (rope || key_rotation_only) ? cb_k_norm : cb_k_cache;
                 if (!consts_fronted) {
                     cb_wait_front(cb_ident, 1);
                     cb_wait_front(cb_gamma, kTileRowTiles);
@@ -397,6 +398,22 @@ void kernel_main() {
                     }
                     tile_regs_release();
                     cb_push_back(cb_ln_out, kTileRowTiles);
+                    if constexpr (key_rotation_only) {
+                        DataflowBuffer knorm(cb_k_norm), rot(cb_rot);
+                        ckl::matmul_block<
+                            false,
+                            false,
+                            ckl::LastBlockTarget::Out,
+                            ckl::OutputCBLayout::SubblockMajor,
+                            ckl::matmul_config::InitMode::Short,
+                            ckl::InputPolicy::WaitAndPopPerKBlock,
+                            ckl::InputPolicy::WaitAndRetainOnLastBlock>(
+                            knorm,
+                            rot,
+                            kcache,
+                            kcache,
+                            ckl::MatmulBlockShape::of(1, 1, 1, kTileRowTiles, kTileRowTiles, 1));
+                    }
                 }
                 if constexpr (rope) {
                     DataflowBuffer knorm(cb_k_norm), cs(cb_rope_cs), rot(cb_rot), trans(cb_trans), ext(cb_rot_ext);
@@ -486,6 +503,8 @@ void kernel_main() {
         cb_pop_front(cb_ident, 1);
         if constexpr (rope) {
             cb_pop_front(cb_rot_ext, kRopeExtTiles);
+        } else if constexpr (key_rotation_only) {
+            cb_pop_front(cb_rot, kRopeTiles);
         }
     }
 }

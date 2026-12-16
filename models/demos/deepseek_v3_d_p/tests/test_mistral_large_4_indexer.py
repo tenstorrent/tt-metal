@@ -62,6 +62,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_sharing import owns_kv
 
 _SP_AXIS, _TP_AXIS = 0, 1
 
+# Both fused and fallback paths must meet the original chain limits.
 # Worst clean chunk in two 4x4 runs at b17fed0a59a against the shared CPU reference. Round each error
 # (1 - recall, 1 - PCC, NRMSE) up to two significant digits for the gate.
 SCORE_BARS = {
@@ -252,7 +253,7 @@ def _to_device(mesh_device, rows, chunk):
     )
 
 
-def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None):
+def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None, *, force_chain=False):
     """The layers over INDEXER_CHUNKS chunks against the oracle (_check_chunk and the output gate). With `weight_cache_path`
     each layer's TTNN cache is built there first (ttMLA.build_ttnn_cache) and the layers load from it alone."""
     config, chunk = indexer_config(case)
@@ -267,6 +268,9 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
         mesh_device, device_params, config, chunk, layers, {l: w[1] for l, w in weights.items()}, weight_cache_path
     )
 
+    assert mla[0]._indexer._use_fused_stem
+    if force_chain:
+        monkeypatch.setattr(mla[0]._indexer, "_use_fused_stem", False)
     logits = []
     score = TtIndexerBase.score
 
@@ -355,6 +359,14 @@ def test_ml4_indexer_chunked_prefill(mesh_device, device_params, monkeypatch, ca
 @ML4_STAGE_4X4
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(0)
+def test_ml4_indexer_direct_query_fallback(mesh_device, device_params, monkeypatch):
+    """Check the direct-query SSMax fallback against the same oracle as the fused path."""
+    _run(mesh_device, device_params, monkeypatch, "reduced", (0,), force_chain=True)
+
+
+@ML4_STAGE_4X4
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
 def test_ml4_mla_full_shared_is_deterministic(mesh_device, device_params):
     """The MLA block's determinism owner for Mistral Large 4 (SSMax, LeRoPE, direct Q and the indexer): the model's
     full -> shared window (16 -> 17, model dimensions, top-k 2048) over two chunks, the second at an offset through the
@@ -425,14 +437,16 @@ def test_ml4_indexer_from_weight_cache(mesh_device, device_params, monkeypatch, 
 
 
 def _no_ssmax(monkeypatch):
-    def unscaled(self, q, position_terms, dtype):
-        if q.dtype == dtype:
-            return q
-        cast = ttnn.typecast(q, dtype)
-        ttnn.deallocate(q)
-        return cast
+    # Replace the device's per-head SSMax factors with 0 * log(pos+1) + 1.
+    # The oracle still receives the checkpoint coefficients.
+    from models.demos.deepseek_v3_d_p.tt.mla import indexer
 
-    monkeypatch.setattr(TtIndexerBase, "_ssmax_scale_rows", unscaled)
+    make_weight = indexer.ssmax_weight_host
+
+    def unscaled(scale, bias, head_dim):
+        return make_weight(torch.zeros_like(scale), torch.ones_like(bias), head_dim)
+
+    monkeypatch.setattr(indexer, "ssmax_weight_host", unscaled)
 
 
 def _unnormalized_queries(monkeypatch):

@@ -588,6 +588,60 @@ def test_default_num_links(sp_axis, mesh_device):
     case.check(case.call(), 0, before)
 
 
+_DIRECT_TP4 = [cell for cell in [_tp4_cell()] if cell is not None]
+
+
+def _direct_query_case(mesh_device, sp_axis, variant):
+    # Two BF16 SSMax terms per row. The projected queries already include the rotation on NoPE layers.
+    case = IndexerCase(
+        _inputs(640, (1536, 2, 4096)),
+        mesh_device=mesh_device,
+        sp_axis=sp_axis,
+        extras={"math_fidelity": ttnn.MathFidelity.HiFi4},
+        **{**_REGRESSION_AXES, "variant": variant, "weight_dtype": ttnn.bfloat16},
+    )
+    projected = torch.randn(
+        *case.mesh_shape,
+        1,
+        1,
+        case.S // case.G,
+        4096,
+        generator=torch.Generator().manual_seed(42),
+        dtype=torch.bfloat16,
+    )
+    return case, projected
+
+
+@pytest.mark.parametrize("mesh_shape,sp_axis", _DIRECT_TP4)
+@pytest.mark.parametrize("fabric_config", [FABRIC_CONFIG, ttnn.FabricConfig.FABRIC_2D])
+@pytest.mark.parametrize("variant", ["nope_hadamard", "rope_hadamard"])
+def test_projected_q(mesh_shape, sp_axis, fabric_config, variant, mesh_device):
+    """Check scaled Q, weights and rotated K across five blocks, including a new Q address on a cache hit."""
+    case, projected = _direct_query_case(mesh_device, sp_axis, variant)
+    case.load_chunk(2)  # continuation at a non-chunk-aligned offset
+    # Keep both allocations live so the cached program must patch the address.
+    inputs = [(q, create_ttnn_input_tensor(q, mesh_device, dtype=ttnn.bfloat16)) for q in (projected, -projected)]
+    for scalar in (False, True):
+        for i, (host_q, device_q) in enumerate(inputs):
+            before = case.read_cache()
+            output = case.call(projected_q=device_q, row_blocks=5, scalar=scalar)
+            case.check(output, case.chunk, before, projected_q=host_q)
+            if i == 0:
+                entries = mesh_device.num_program_cache_entries()
+            else:
+                assert mesh_device.num_program_cache_entries() == entries
+
+
+@pytest.mark.parametrize("mesh_shape,sp_axis", _DIRECT_TP4)
+def test_projected_q_alias_view(mesh_shape, sp_axis, mesh_device, expect_error):
+    """An output view has a distinct buffer object but would overwrite unread query blocks."""
+    case, projected = _direct_query_case(mesh_device, sp_axis, "nope_hadamard")
+    q = create_ttnn_input_tensor(projected, mesh_device, dtype=ttnn.bfloat16)
+    alias = ttnn.experimental.alias_view(q, ttnn.Shape(list(case.shapes["q"])), ttnn.bfloat8_b, check_slices=False)
+    with expect_error(ValueError, "must not share a buffer"):
+        case.call(projected_q=q, row_blocks=5, output_tensors=[alias, None])
+
+
 def _refusals():
     def fp32_dest_off(case):
         case.compute_kernel_config.fp32_dest_acc_en = False
@@ -612,6 +666,12 @@ def _refusals():
     def valid_in_l1(case):
         case.tt_valid = ttnn.to_memory_config(case.tt_valid, ttnn.L1_MEMORY_CONFIG)
         return {}
+
+    def projected_without_rotation(case):
+        return {"projected_q": case.tt_qr}
+
+    def projected_without_ssmax(case):
+        return {"projected_q": case.tt_qr, "rotation": case.tt_qr}
 
     def one_output(case):
         return {"output_tensors": [None]}
@@ -686,6 +746,8 @@ def _refusals():
         pytest.param(bias_fp32, NotImplementedError, "k_norm_bias dtype", id="bias_fp32"),
         pytest.param(slot_bf16, ValueError, "slot_idx must be a uint32", id="slot_bf16"),
         pytest.param(valid_in_l1, ValueError, "valid_global must be a uint32", id="valid_in_l1"),
+        pytest.param(projected_without_rotation, ValueError, "requires a key rotation", id="projected_no_rotation"),
+        pytest.param(projected_without_ssmax, ValueError, "SSMax factors with Q=2", id="projected_no_ssmax"),
         pytest.param(one_output, ValueError, "output_tensors must hold 2 entries", id="one_output"),
         pytest.param(hidden_16x32_tiles, NotImplementedError, "hidden_states must use the default 32x32", id="tile16"),
         pytest.param(weights_proj_row_major, NotImplementedError, "weights_proj must use the default", id="wp_rm"),
