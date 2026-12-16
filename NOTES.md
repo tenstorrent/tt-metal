@@ -154,3 +154,19 @@ P = `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`.
   read at 997-999); not a descendant of 6e3ab229be9b but the same default. So default-on for serving = drop the pin at
   /home/smarton/sulphur/ltx-server/ltx_server/config.py:2464 (or set 1); no tree change. CPU tests: test_resolve_audio_t_shard,
   test_requested_audio_t_factor_precedence in models/tt_dit/tests/models/minimax_h3/test_pipeline_minimax_h3.py.
+
+## State at 02:21 PST (after compaction 7)
+
+- Chain `t1949-c21` (detached 02:15:47 PST, pid 2547318): steps warm -> qa -> qb, 8 forwards, on yyz2-c21u08 through tt-buddy's broker.
+  Log `/home/smarton/fasth3/tt-metal/tt-project/state/runs/7830/t1949-c21.log`, rc `.../t1949-c21.rc`; chain data `/home/smarton/fasth3/data/t1949/c21/{broker,log}`.
+  First send `r1-warm1` = broker job 242 (running 02:16 PST). Ledger entry #10945 for `/mnt/raid/smarton/fasth3-c21u08/t1949`.
+- `tt-project/t1949/c21/fetch1949c.sh [r1]`: brings out/ and jobs/ back, quiet rows, runs time1949.py on qa, qb and the combined folder.
+- 02:17 PST update (order 6525, obligation o983), acked 02:19 PST: the served recipe (ErosMax, 10 s first + last, one pass of 4 forwards)
+  plain twin / voice split off / voice split on goes into the quiet repeat, first if box time is short; each arm padded as serving pads it
+  (plain on its own rung); token-length part sized at 4 and 8 forwards: (i) extra voice rows on the same rung (+10-11 ms a forward, job 000),
+  (ii) the forced ladder step (+23 ms a forward, job 007), (iii) the encode, (iv) the rest; then the cuts with seconds and what each needs.
+  Rows promised in chat likely 03:32 PST, latest 05:37 PST; a new-time note before 03:30 PST if later.
+- Next step: read serving's request keys for the 4-forward recipe (read only; not found -> note to sulphur + note here), add a forwards
+  switch to drive1949.py and job1949c.sh (own warm markers `warm4-<proc>.ok`, own out folders), re-stage between jobs, new chain
+  warm4 -> q4a -> q4b, then the 8-forward pair. Skip of the 8-forward steps of the running chain without a kill:
+  `touch /home/smarton/fasth3/data/t1949/c21/step-qa.done step-qb.done`.
