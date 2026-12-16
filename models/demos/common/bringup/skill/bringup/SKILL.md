@@ -457,8 +457,12 @@ change that keeps every output byte identical (thread placement, scheduling, a c
 by its own unit test (marked ISOLATION_TEST when F339 asks) and nothing else: no accuracy suite, no deep sweep, no ladder.
 The full accuracy / isolation / ladder gate is for changes that touch device programs, served data or numerics.
 
-Review every new test's design before it runs; cut what is not needed (owner, 2026-12-16, binding: "you are the
-overseer, your mission is to detect stupid tests, tests that we don't need"). Before a test written by an agent goes
+**Test cost is the overseer's standing mission (owner, 2026-12-16, binding: "your mission besides everything else is
+to monitor and not let stupid tests creep in").** Next to supervising the run, the overseer polices what every gate
+costs: every test an agent adds, every unit a task's gate carries and every standing unit. A test or unit that costs
+device or wall time without answering a question the change raises is removed or slimmed before it runs, not after.
+Review every new test's design before it runs; cut what is not needed (owner, 2026-12-16: "you are the overseer, your
+mission is to detect stupid tests, tests that we don't need"). Before a test written by an agent goes
 into a gate, read what it runs and ask what each part is for. The standard form for a check at a long history is ONE
 chunk at that position: the history filled (or loaded from the golden's state before the last chunk, as the ladder's
 `last` rung), then the chunk measured or compared (e.g. 512k -> 512k + 8k). Never build the whole history chunk by
@@ -467,6 +471,16 @@ Expensive checks (a readback of large tensors, a second reference op, per-call v
 calls, not on every call of every chunk. DeepSeek-V4.1 GL.3, 2026-12-16: a layers 0-2 golden check at 512k built all
 64 chunks on the device layer by layer, with a block-top-k verification and an 8192 x 512 readback on every call;
 the one-chunk form (golden state at 516,096 + the last chunk) checks the same long-history paths in seconds.
+
+Standing test-cost rules (owner, 2026-12-16):
+- A long-history golden check is one chunk at the position: the golden's state before the last chunk loaded into the
+  device caches, the last chunk run, compared. The full on-device history build runs only when the question is the
+  device's own history build, and rarely.
+- Per-call verifications (a block top-k against the plain top-k, large readbacks) run on one or a few calls.
+- The deep isolation sweep (~32 min) is in a gate only when the change touches packing, slots, segment boundaries or
+  served writes; a kernel change inside one op keeps the light and served isolation tests and the reach check.
+- The determinism unit re-runs only when the code it runs changed, never because another test file of the gate did.
+- A self-consistency test compares the shipped side against one forced-on side per position, not every combination.
 
 Before parking a fix "for the owner", look for the variant inside the rules and queue that (owner, 2026-12-04,
 DeepSeek-V4.1: the MoE fold and the snapshot fan-out were parked as "touches the MoE" / "changes the tt-d-gen contract";
