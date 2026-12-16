@@ -77,3 +77,29 @@ def test_plain_decode_inputs_unchanged():
     assert tok_b.tolist() == [11, 12, 0, 0]
     assert pos_b.tolist() == [100, 200, 7680, 0]
     assert rows == [(0, 0, 100), (1, 1, 200)]
+
+
+def test_prebind_park_parks_prebound_users_at_their_bound_position(monkeypatch):
+    """DSV41_ADMIT_PREBIND_PARK: a pone pre-bound user that is not live in a verify call runs at its bound position (where its first
+    P chunk starts) instead of base 0; users bound and already chunking (no longer pre-bound) and live rows are untouched
+    """
+    monkeypatch.delenv("DSV41_ADMIT_PREBIND_PARK", raising=False)
+    assert G._prebind_park_on() is False
+    monkeypatch.setenv("DSV41_ADMIT_PREBIND_PARK", "1")
+    assert G._prebind_park_on() is True
+
+    class PP:
+        _prebound = {3: "R", 5: "S", 6: "T"}
+        pos = {3: 4608, 5: 8192}  # (6: its life went: position None)
+
+        def position(self, u):
+            return self.pos.get(u)
+
+    assert G.prebound_parked(PP()) == {3: 4608, 5: 8192}
+    assert G.prebound_parked(None) == {}
+    base = torch.zeros(8, dtype=torch.long)
+    base[5] = 9000  # (user 5 is live in this call)
+    parked = {**{1: 7680}, **G.prebound_parked(PP())}
+    out = G.park_idle_rows(base, live_rows=[5], parked=parked)
+    assert base.tolist() == [0, 7680, 0, 4608, 0, 9000, 0, 0]
+    assert sorted(out) == [(1, 1, 7680), (3, 3, 4608)]

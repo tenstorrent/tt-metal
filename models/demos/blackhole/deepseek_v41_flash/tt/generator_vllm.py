@@ -232,6 +232,24 @@ def _idle_park_on():
     return os.environ.get("DSV41_IDLE_POS_NEG", "0") == "1"
 
 
+def _prebind_park_on():
+    """DSV41_ADMIT_PREBIND_PARK=1 (default off; read per call): a user pre-bound at its APC hit h (pone ``PPrefill.prebind``) and not
+    live in a verify call runs the block at h, as ``_idle_park_on`` does for prompts in progress. At base 0 the block's writes land on
+    positions 0..k of the user's key slab / pages / ring, which the bind restored and the deferred view rebuild reads; at h they land
+    on positions the request's first P chunk rewrites."""
+    return os.environ.get("DSV41_ADMIT_PREBIND_PARK", "0") == "1"
+
+
+def prebound_parked(pp):
+    """{physical user: bound position} of the users pone pre-bound that have not run a chunk yet (``pp``: PPrefill or None)"""
+    out = {}
+    for u in list(getattr(pp, "_prebound", {}) or {}):
+        pos = pp.position(u)
+        if pos is not None:
+            out[int(u)] = int(pos)
+    return out
+
+
 def park_idle_rows(base, live_rows, parked, row_of=None):
     """In place: base[row] = parked end for every in-progress user whose runner row is not live in this call. ``live_rows``: runner rows in the call; ``parked``:
     {physical user: end}; ``row_of``: {physical user: runner row} of a bucket runner (None = identity). -> list of (user, row, end) parked.
@@ -499,7 +517,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             logger.info(f"DSV4.1 vLLM: vision tower traces captured in {time.perf_counter() - t1:.1f} s")
             if hasattr(self.m, "mem_report"):
                 self.m.mem_report("after the vision traces (end of the build)")
-        if self.pp is not None:  # pone: store lever 1's rebuild traces, after rel7's LAST capture (whatever PONE_P_TRACE_RUN is)
+        if (
+            self.pp is not None
+        ):  # pone: store lever 1's rebuild traces, after rel7's LAST capture (whatever PONE_P_TRACE_RUN is)
             from models.demos.blackhole.deepseek_v41_flash.tt import pone_wire as _pw
 
             getattr(_pw.inner_of(self.pp.backend), "capture_store_traces", lambda: 0)()
@@ -2450,7 +2470,12 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             X[rr] = tokens[ii].long().clamp(min=0)
             base[rr] = torch.tensor([x[2] for x in rows])
             force[rr] = torch.tensor([-1.0 if x[4] > 0 else 0.0 for x in rows])
-        if _idle_park_on() and getattr(self, "inprog", None) is not None:
+        if _prebind_park_on():
+            parked = self.inprog.parked() if _idle_park_on() and getattr(self, "inprog", None) is not None else {}
+            parked = {**parked, **prebound_parked(getattr(self, "pp", None))}
+            if parked:
+                park_idle_rows(base, [x[3] for x in rows], parked, row_of)
+        elif _idle_park_on() and getattr(self, "inprog", None) is not None:
             park_idle_rows(base, [x[3] for x in rows], self.inprog.parked(), row_of)
         if lazy_kk is not None:
             LZ.fill_block(X, [x[:4] for x in rows if x[1] in lz_users], self.spec_drafts, nv_l, n)
@@ -2902,7 +2927,12 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 X[p, 0] = int(last[i])
                 X[p, 1:] = ids[i, :kv].long()
                 base[p] = int(nn[p])
-            if _idle_park_on() and getattr(self, "inprog", None) is not None:
+            if _prebind_park_on():
+                parked = self.inprog.parked() if _idle_park_on() and getattr(self, "inprog", None) is not None else {}
+                parked = {**parked, **prebound_parked(getattr(self, "pp", None))}
+                if parked:
+                    park_idle_rows(base, [p for _, p in offer], parked)
+            elif _idle_park_on() and getattr(self, "inprog", None) is not None:
                 park_idle_rows(base, [p for _, p in offer], self.inprog.parked())
             hostopt.PF.submit(runner, X, base)
         except Exception as e:  # noqa: BLE001  (an optimisation hint must never fail the step)
