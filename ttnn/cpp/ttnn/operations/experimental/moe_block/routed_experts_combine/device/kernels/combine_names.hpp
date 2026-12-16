@@ -52,6 +52,7 @@ namespace combine_names {
 // ---- the combine's options (combine_options.hpp) ----
 inline constexpr const char* kAccumulatorsOnPorts = "accumulators_on_ports";
 inline constexpr const char* kPerChipAccumulatorTable = "per_chip_accumulator_table";
+inline constexpr const char* kEarlyRingCredits = "early_ring_credits";
 inline constexpr const char* kSharedLanding = "shared_landing";
 inline constexpr const char* kSharedLandingGrantsPerSource = "shared_landing_grants_per_source";
 inline constexpr const char* kSharedLandingGrantIdsOffset = "shared_landing_grant_ids_offset";
