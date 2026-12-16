@@ -32,7 +32,6 @@ pytestmark = pytest.mark.use_module_device
 # A mock device (TT_METAL_MOCK_CLUSTER_DESC_PATH) builds and caches programs but does not execute them, so no real
 # outputs exist. The program cache assertions hold on a mock device; value checks only run on real hardware.
 MOCK_DEVICE = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
-SIMULATOR = bool(os.environ.get("TT_METAL_SIMULATOR"))
 
 H, W = 64, 256
 EPS = 1e-5
@@ -92,8 +91,6 @@ def _make_runner(device, norm, variant, stage):
     """Returns (run, check): run(compute_kernel_config) executes only the op under test and returns a torch
     tensor; check(output) validates that output against torch (Welford stats: sanity check only)."""
     assert stage in ("pre", "post")
-    if variant == "2d" and SIMULATOR:
-        pytest.skip("The 2D grid kernels use multicast semaphore atomics, which the simulator does not implement")
     torch.manual_seed(0)
     torch_input = torch.randn((1, 1, H, W), dtype=torch.bfloat16)
     torch_weight = torch.rand((1, 1, 1, W), dtype=torch.bfloat16) + 0.5
