@@ -614,12 +614,12 @@ Exact next steps:
 4. `ttp detach` needs a `ttp note "scale: ..."` first in a run (written 16:09 PST in run 7715).
 5. Hand-off: result.json with `message` (chat answer), cells, no_push; remove staged files on the boxes at the task's end (ledger #10854, #10859 and the om entry; rule of message id 5106).
 
-## Run 7715, state at 16:16 PST (12-15): the mechanical end runs detached; a wake reads and writes the hand-off
+## Run 7715, state at 16:12 PST (12-15): the mechanical end runs detached; a wake reads and writes the hand-off
 
 (Correction to the entry above: `t1936-sheet-c21p2` ended 16:08:34 PST, 9 pairs, 0 bad.)
-- ROWS note sent 16:11 PST: om job of 16:00 PST stopped by a user's job, new times; seconds of noise-lo 6.42, noise-hi 6.40, upscale-plain 6.09 against base 6.40 s on yyz2-c21u08.
+- ROWS note sent about 16:09 PST: om job of 16:00 PST stopped by a user's job, new times; seconds of noise-lo 6.42, noise-hi 6.40, upscale-plain 6.09 against base 6.40 s on yyz2-c21u08.
 - New scripts: `note1936.py <folder> <head> [--tail <text>] <arm>...` (ROWS text from table.txt + seconds.txt, split under 900 chars) and `after1936.sh` (detached as `t1936-after`, rc `tt-project/state/runs/7715/t1936-after.rc`, log beside it; state files in /home/smarton/fasth3/data/t1936/after/: lane, part-soa, part-soh, part-sov, sheet-first, sheet; unsent notes as unsent-*.txt there). It waits for chain f302i (lane t1936) and f302k (parts), runs parts1936.py (lane mode and view /home/smarton/fasth3/data/t1936/parts/t1936), sends the ROWS notes with rows and seconds, encodes the om sheets, writes the page and sends the sheet note (a first time at 17:05 PST with what is there). Ends 0 when all is in, 75 after 16200 s.
-- `t1936-sheet-om` (rc in runs/7715) encodes the om lane pairs that exist (started 16:11 PST).
+- `t1936-sheet-om` (rc in runs/7715) encoded the om lane pairs that exist (11 pairs, ended 16:11:58 PST).
 - Item 2 look, so-accurate s42 on yyz2-c21u08 (3x still beside base): notches on the lower teeth edge present in both, not gone, not clearly weaker.
 
 The wake (after `t1936-after.rc` exists):
@@ -640,3 +640,4 @@ yyz2-c21u08 base 0.978/0.722/0.696 and 0.398/0.251/0.266 (our LightX2V: 0.42/0.3
 - Teeth at 3x: the notches are present in every arm and part looked at, not gone and not clearly weaker.
 om-f3-gbh02 (parts in reverse order): <rows>.
 Sheet: /home/smarton/fasth3/private/t1936-erosmax-aliasing/index.html; clips in /home/smarton/relayer-momo/em4."
+- Run 7715 handed off `waiting` at 16:13 PST: `retry_when` = the rc file of `t1936-after` exists, or 17:35 PST has passed (epoch 1797384900; then the wake answers with the rows that exist and says what om-f3-gbh02 still owes). Page rewritten 16:12 PST (4 lanes, 48 videos; the om parts lane appears once its view exists).
