@@ -75,6 +75,16 @@ for P in $PARTS; do
     sleep 5 &
     wait $!
     i=$((i + 1))
+    # a weight cache leaf being written (a staging folder of this job over 256 MiB) means the settings name a leaf the
+    # lane does not hold: about 38.6 GiB would follow. Stop the process and remove what it wrote.
+    SG=$(find $LEAFS -mindepth 2 -maxdepth 2 -name '.*.staging-*' -newermt "@$START" 2> /dev/null | head -n 1)
+    if [ -n "$SG" ] && [ "$(timeout 20 du -sm "$SG" 2> /dev/null | cut -f1)" -ge 256 ] 2> /dev/null; then
+      echo "T1998 $L: a new weight cache leaf is being written ($SG): stopped, the job's settings miss the lane's leaf"
+      kill $PID 2> /dev/null; wait $PID 2> /dev/null
+      rm -rf "$SG"; touch $O/failed
+      echo "T1998 $L: removed $SG; /mnt/raid free $(free) MiB"
+      exit 6
+    fi
     [ $((i % 4)) -eq 0 ] || continue
     NOW=$(free)
     echo "hb $(($(date +%s) - START)) s load1 $(cut -d' ' -f1 /proc/loadavg) free $NOW MiB clips $(new | grep -c '"row": "clip"'): $(tail -n 1 $RUNLOG 2> /dev/null | tr -d '\r' | cut -c1-110)"

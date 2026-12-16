@@ -141,3 +141,14 @@ This task gives rows and pairs only: no verdict here lands anything.
     /home/smarton/fasth3/data/t1998/out/j1 and remove the clip-/ykeys-/audio- files on the box); launch with
     `ttp detach t1998-box --step none --idle-ok "waits on the c21u08 broker"`; after1998.sh STAMP becomes
     "yyz2-c21u08 12-16 4f60c90b109a"; hand off `waiting`.
+
+### Run 8153, 16:0x PST 12-16: lane scripts written (nothing sent yet at this line)
+- `chain1998-box.sh [j1 tries] [j2 tries] [j3 tries]`: one job at a time through send.sh (QUIET), waits while jobs of
+  tasks 2010/2017 run or wait in the c21u08 broker, copies exports back and removes them from the box, then gate and
+  after1998.sh. State lines: /home/smarton/fasth3/data/t1998/box-chain.state; send logs: data/t1998/box/chain-<tag>.log;
+  broker state: tt-project/t1998/broker/<tag>.{job,rec,...}.
+- `stage1998-box.sh`: stages drive1998.py, fasth3_ab.py, run1998-box.sh, home.png, prompt.txt and job.env to
+  /mnt/raid/smarton/fasth3-c21u08/t1998 (ledger #11218), hash read-back, collect-only check.
+- run1998-box.sh: staging guard (a new weight cache staging folder over 256 MiB stops the job and is removed).
+- after1998.sh: pane stamp from T1998_STAMP (the chain sets "yyz2-c21u08 12-16 4f60c90b109a").
+- Next: stage, scale note, `ttp detach t1998-box --step none --idle-ok "waits on the c21u08 broker" -- bash tt-project/t1998/chain1998-box.sh`.
