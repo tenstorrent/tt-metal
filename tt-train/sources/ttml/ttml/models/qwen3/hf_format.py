@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence, Set as AbstractSet
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .. import WeightTyingType
@@ -185,11 +186,17 @@ def _build_hf_spec(
             m_name = f"{hf}.mlp.{proj}.weight"
             rules.append(WeightRule.one_to_one(f"{p}/mlp/{proj}/weight", m_name, shapes[m_name]))
 
+    def _prepare_load(checkpoint: HfCheckpoint, parameter_names: AbstractSet[str], spec: HfSpec) -> None:
+        from ttml.formats.hf import check_parameter_coverage
+
+        _check_checkpoint(checkpoint, config)
+        check_parameter_coverage(parameter_names, spec.rules, model_name="Qwen3", source_file=Path(__file__).name)
+
     return HfSpec(
         rules=tuple(rules),
         patch_hf_config=partial(patch_hf_config, config),
         tied_embeddings=("model.embed_tokens.weight", "lm_head.weight"),
-        prepare_load=lambda checkpoint, _param_names, _spec: _check_checkpoint(checkpoint, config),
+        prepare_load=_prepare_load,
     )
 
 
@@ -197,13 +204,18 @@ def load_from_safetensors(
     model: AbstractModuleBase,
     safetensors_path: str | os.PathLike[str],
     config: Qwen3Config | None = None,
+    *,
+    ranks: Sequence[int] | None = None,
 ) -> LoadResult:
-    """Load HuggingFace ``Qwen3ForCausalLM`` safetensors into a Python Qwen3 model, through ``ttml.formats.hf.load``."""
+    """Load HuggingFace ``Qwen3ForCausalLM`` safetensors into a Python Qwen3 model, through ``ttml.formats.hf.load``.
+
+    Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
+    """
     from ttml.formats import hf as hf_format
 
     if config is None:
-        return hf_format.load(model, safetensors_path)
-    return hf_format.load(model, safetensors_path, spec=(type(model), config))
+        return hf_format.load(model, safetensors_path, ranks=ranks)
+    return hf_format.load(model, safetensors_path, spec=(type(model), config), ranks=ranks)
 
 
 def __getattr__(name: str) -> Any:
@@ -212,3 +224,7 @@ def __getattr__(name: str) -> Any:
 
         return LoadResult
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})

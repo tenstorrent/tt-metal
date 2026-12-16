@@ -7,14 +7,15 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence, Set as AbstractSet
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .transformer import resolve_moe_ep_axis
 
 if TYPE_CHECKING:
-    from ttml.formats.hf import HfSpec, LoadResult
+    from ttml.formats.hf import HfCheckpoint, HfSpec, LoadResult
     from ttml.modules import AbstractModuleBase
 
     from . import DeepSeekConfig
@@ -61,9 +62,9 @@ def _resolve_moe_layout(
 
     import ttml as _ttml
 
-    ep_axis = resolve_moe_ep_axis(config)
+    ep_axis = resolve_moe_ep_axis(config) or getattr(config, "moe_axis_name", None) or "tp"
     mesh = _ttml.maybe_mesh()
-    ep_size = mesh.axis_size(ep_axis) if (ep_axis is not None and mesh is not None and mesh.has_axis(ep_axis)) else 1
+    ep_size = mesh.axis_size(ep_axis) if (mesh is not None and mesh.has_axis(ep_axis)) else 1
     if n_experts % ep_size != 0:
         raise ValueError(f"DeepSeekConfig.n_routed_experts ({n_experts}) must be divisible by EP axis size ({ep_size})")
     return "sparse_ep", ep_size, n_experts // ep_size
@@ -117,7 +118,18 @@ def patch_hf_config(config: DeepSeekConfig, hf_config: dict[str, Any]) -> None:
         hf_config["head_dim"] = config.qk_rope_head_dim
     if hf_config.get("rms_norm_eps", 1e-6) != config.rms_norm_eps:
         hf_config["rms_norm_eps"] = config.rms_norm_eps
+    if hf_config.get("norm_topk_prob", True) is not True:
+        hf_config["norm_topk_prob"] = True
     sync_rope_config(config, hf_config)
+    # TTML DeepSeek implements unscaled RoPE only; strip any non-default scaling (e.g. YaRN in DeepSeek-V3 configs).
+    if isinstance(hf_config.get("rope_parameters"), dict):
+        cur_params = hf_config["rope_parameters"]
+        if cur_params.get("rope_type", cur_params.get("type", "default")) != "default":
+            hf_config["rope_parameters"] = {"rope_type": "default", "rope_theta": config.rope_theta}
+    if isinstance(hf_config.get("rope_scaling"), dict):
+        cur_scaling = hf_config["rope_scaling"]
+        if cur_scaling.get("rope_type", cur_scaling.get("type", "default")) != "default":
+            hf_config["rope_scaling"] = None
 
 
 def _build_hf_spec(
@@ -289,10 +301,16 @@ def _build_hf_spec(
                         )
                     )
 
+    def _prepare_load(_checkpoint: HfCheckpoint, parameter_names: AbstractSet[str], spec: HfSpec) -> None:
+        from ttml.formats.hf import check_parameter_coverage
+
+        check_parameter_coverage(parameter_names, spec.rules, model_name="DeepSeek", source_file=Path(__file__).name)
+
     return HfSpec(
         rules=tuple(rules),
         patch_hf_config=partial(patch_hf_config, config),
         tied_embeddings=("model.embed_tokens.weight", "lm_head.weight"),
+        prepare_load=_prepare_load,
     )
 
 
@@ -300,13 +318,21 @@ def load_from_safetensors(
     model: AbstractModuleBase,
     safetensors_path: str | os.PathLike[str],
     config: DeepSeekConfig | None = None,
+    *,
+    ranks: Sequence[int] | None = None,
 ) -> LoadResult:
-    """Load HuggingFace ``DeepseekV3ForCausalLM`` safetensors into a Python DeepSeek model, via ``ttml.formats.hf.load``."""
+    """Load HuggingFace ``DeepseekV3ForCausalLM`` safetensors into a Python DeepSeek model, via ``ttml.formats.hf.load``.
+
+    Assumes the checkpoint uses interleaved RoPE (``rope_interleave=True``), unscaled RoPE, and normalized top-k
+    sigmoid routing (``norm_topk_prob=True``), matching TTML DeepSeek and official DeepSeek-V3 checkpoints.
+
+    Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
+    """
     from ttml.formats import hf as hf_format
 
     if config is None:
-        return hf_format.load(model, safetensors_path)
-    return hf_format.load(model, safetensors_path, spec=(type(model), config))
+        return hf_format.load(model, safetensors_path, ranks=ranks)
+    return hf_format.load(model, safetensors_path, spec=(type(model), config), ranks=ranks)
 
 
 def __getattr__(name: str) -> Any:
@@ -315,3 +341,7 @@ def __getattr__(name: str) -> Any:
 
         return LoadResult
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})
