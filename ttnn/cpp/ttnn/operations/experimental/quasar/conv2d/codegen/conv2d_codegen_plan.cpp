@@ -571,6 +571,27 @@ double Geometry::span_share() const {
     return static_cast<double>(as_spans) / static_cast<double>(units);
 }
 
+double Geometry::shared_runs_share() const {
+    if (!spans_regime) {
+        return 0.0;
+    }
+    // Counted over the units span_share() counts.
+    constexpr i64 unit_rows = 2;
+    const i64 units = std::min(ceil_div(m_t(), unit_rows), w_out);
+    i64 shared = 0;
+    for (i64 unit = 0; unit < units; ++unit) {
+        if (conv2d_spans::unit_as_spans(
+                spans_u32(unit * unit_rows), spans_u32(unit_rows), spans_u32(m_t()), spans_u32(m()), spans_u32(w_out))) {
+            continue;
+        }
+        for (i64 i = 0; i < unit_rows; ++i) {
+            const i64 row = std::min(unit * unit_rows + i, m_t() - 1);
+            shared += conv2d_spans::tile_row_in_output_row(spans_u32(row), spans_u32(m()), spans_u32(w_out));
+        }
+    }
+    return static_cast<double>(shared) / static_cast<double>(units * unit_rows);
+}
+
 double Geometry::product_tiles() const {
     if (!spans_regime) {
         return static_cast<double>(k_t());
@@ -587,10 +608,14 @@ double Geometry::window_tiles() const {
     if (!spans_regime) {
         return tap_tiles;
     }
-    // A unit as spans gathers a span a window row.
+    // A unit as spans gathers a span a window row; a tile-row of shared runs a window row's runs.
     const double share = span_share();
+    const double shared = shared_runs_share();
+    const double tile_values = static_cast<double>(kTile * kTile);
     const double span_values = static_cast<double>(kh * conv2d_spans::span_sticks(spans_u32(kw)) * c_in);
-    return share * span_values / static_cast<double>(kTile * kTile) + (1.0 - share) * tap_tiles;
+    const double shared_values = static_cast<double>(kh * conv2d_spans::shared_row_sticks(spans_u32(kw)) * c_in);
+    return share * span_values / tile_values + shared * shared_values / tile_values +
+           (1.0 - share - shared) * tap_tiles;
 }
 
 i64 Geometry::gather_reads() const {
@@ -614,7 +639,10 @@ double Geometry::gather_runs() const {
         return tap_runs;
     }
     const double share = span_share();
-    return share * static_cast<double>(kh) + (1.0 - share) * tap_runs;
+    const double shared = shared_runs_share();
+    return share * static_cast<double>(kh) +
+           shared * static_cast<double>(kh * conv2d_spans::shared_runs(spans_u32(kw))) +
+           (1.0 - share - shared) * tap_runs;
 }
 
 i64 Geometry::k_t() const { return dense() ? ceil_div(k(), kTile) : taps() * c_in_t() + span_tiles(); }
@@ -810,7 +838,8 @@ i64 Plan::window_depth_blocks() const {
     const i64 units =
         geo.spans_regime ? kSpansWindowDepthUnits : geo.taps_regime ? kTapsWindowDepthUnits : kWindowDepthUnits;
     const i64 depth = std::min(units * geo.row_entries() * m_b, cap);
-    return mb2() && geo.row_entries() > 1 ? depth - depth % m_b : depth;
+    // Whole units a NEO where a NEO pops a unit's entries at once (several entries a tile-row, or spans).
+    return mb2() && (geo.row_entries() > 1 || geo.spans_regime) ? depth - depth % m_b : depth;
 }
 
 i64 Plan::window_rows_entries() const {

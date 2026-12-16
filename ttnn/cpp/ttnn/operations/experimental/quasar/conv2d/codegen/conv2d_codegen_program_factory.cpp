@@ -365,6 +365,12 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             !rotated,
             page_pitch,
             geo.stick_bytes());
+        // A NEO pops a unit's entries in one pop: its slots of the window ring are whole units.
+        TT_FATAL(
+            plan.window_depth_blocks() % plan.m_b == 0,
+            "conv2d codegen: spans need a window ring of whole units a NEO ({} entries, {} a unit)",
+            plan.window_depth_blocks(),
+            plan.m_b);
     }
 
     KernelSpec reader{
@@ -622,7 +628,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     if (spans) {
         set_args(
             compute.compile_time_args,
-            {{"kernel_w", geo.kw}, {"in_c", geo.c_in}, {"out_w", geo.w_out}, {"out_positions", geo.m()}});
+            {{"kernel_w", geo.kw},
+             {"in_c", geo.c_in},
+             {"out_w", geo.w_out},
+             {"out_positions", geo.m()},
+             {"window_depth_blocks", plan.window_depth_blocks()}});
     }
     const std::vector<std::pair<std::string, i64>> window_ring_ct = {
         {"window_ring_rows", plan.window_rows_entries()}, {"neo_tile_rows", plan.neo_tile_rows()}};

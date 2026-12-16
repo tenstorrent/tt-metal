@@ -20,6 +20,13 @@
 // its positions are gathered tap by tap, as TAPS gathers them, and multiplied with the weight's padded taps. A unit is
 // gathered as spans where all its tile-rows have one (the fused unit's products of a K tile share the weight tile
 // across the unit's tile-rows).
+//
+// In a unit that is not gathered as spans, a tile-row that lies in one output row is gathered as shared runs: the
+// padded taps' K tiles need tap (a, b)'s 32 sticks in order with a whole number of 32-value rows before them, and the
+// taps of a window row whose b have the same parity read the same sticks an even number of sticks apart. So the taps
+// of one parity share one run of sticks, tap b's K tiles starting b - b % 2 sticks into it, where gathering tap by tap
+// copies 32 sticks for every tap. The runs lie back to back and end where the taps' blocks end, so the values a tap's
+// last K tile reads behind the tap's own (against zero weight) are the next run's, or the entry's slack.
 
 #include <cstdint>
 
@@ -83,6 +90,37 @@ constexpr bool unit_as_spans(
         }
     }
     return true;
+}
+
+// Shared runs. The parities of b that a window row's taps have.
+constexpr uint32_t shared_runs(uint32_t kernel_w) { return kernel_w < 2 ? kernel_w : 2; }
+
+// The sticks of the run that the taps of parity `parity` share: the 32 positions' sticks of the first of them, and two
+// more for each further one.
+constexpr uint32_t shared_run_sticks(uint32_t kernel_w, uint32_t parity) {
+    return TILE + 2 * ((kernel_w - 1 - parity) / 2);
+}
+
+// The sticks of one window row's runs.
+constexpr uint32_t shared_row_sticks(uint32_t kernel_w) {
+    uint32_t sticks = 0;
+    for (uint32_t parity = 0; parity < shared_runs(kernel_w); ++parity) {
+        sticks += shared_run_sticks(kernel_w, parity);
+    }
+    return sticks;
+}
+
+// Where window row a's run of parity `parity` starts in an entry, in sticks: the window rows' runs end with the
+// taps' blocks of 32 sticks.
+constexpr uint32_t shared_run_first_stick(uint32_t kernel_h, uint32_t kernel_w, uint32_t a, uint32_t parity) {
+    return kernel_h * kernel_w * TILE - (kernel_h - a) * shared_row_sticks(kernel_w) +
+           (parity != 0 ? shared_run_sticks(kernel_w, 0) : 0);
+}
+
+// Where tap (a, b)'s 32 sticks start in an entry gathered as shared runs, in sticks. Every term is even, so with a
+// stick of a multiple of 16 values it is whole rows of 32 values.
+constexpr uint32_t shared_tap_first_stick(uint32_t kernel_h, uint32_t kernel_w, uint32_t a, uint32_t b) {
+    return shared_run_first_stick(kernel_h, kernel_w, a, b % 2) + (b - b % 2);
 }
 
 }  // namespace conv2d_spans

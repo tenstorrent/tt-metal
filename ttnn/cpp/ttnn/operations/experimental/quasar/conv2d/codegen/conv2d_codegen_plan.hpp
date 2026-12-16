@@ -126,9 +126,11 @@ struct Geometry {
     i64 stick_faces() const;
     i64 entry_slack_bytes() const;
     // TAPS with spans: the dense K tiles of the window (0 without spans), the share of the units gathered as spans,
-    // and the K tiles a tile-row is multiplied with on average (k_t() without spans).
+    // the share of the tile-rows gathered as shared runs (those in one output row of the other units), and the K
+    // tiles a tile-row is multiplied with on average (k_t() without spans).
     i64 span_tiles() const;
     double span_share() const;
+    double shared_runs_share() const;
     double product_tiles() const;
     double window_tiles() const;
     i64 gather_reads() const;
