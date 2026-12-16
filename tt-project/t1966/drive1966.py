@@ -55,7 +55,7 @@ CELLS64 = [
     (n, int(sd), int(f)) for n, sd, f in (c.split(":") for c in os.environ.get("T1964_CELLS", "").split(",") if c)
 ]
 PDIR = Path(os.environ.get("T1964_PROMPTS") or ".")
-FRAMES, H, W = 243, 768, 1344
+FRAMES, H, W = int(os.environ.get("T1966_FRAMES") or 243), 768, 1344  # task 1966 job C: 145 = a 6 s clip
 
 K = "MINIMAX_H3_"
 # arm: (num_inference_steps, per-request keys); a key an arm does not name is removed before its clip.
