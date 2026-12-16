@@ -20,9 +20,7 @@ void wait_for_release(volatile tt_l1_ptr uint32_t* hold, uint32_t n) {
         return;
     }
     hold[0] = n;
-    do {
-        invalidate_l1_cache();
-    } while (hold[1] < n);
+    noc_semaphore_wait_min(&hold[1], n);
 }
 
 // To each destination in turn over one connection, its own data, by the route to the target chip:
