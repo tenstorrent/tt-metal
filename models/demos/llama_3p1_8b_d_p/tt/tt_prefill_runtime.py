@@ -93,6 +93,7 @@ class TtPrefillRuntime:
                     self._run(tokens, kv_cache, 0, start, start + self.config.chunk_size, None, None)
                 finally:
                     tokens.deallocate(True)
+            self.model.attention.compile_masks()
             # Compilation executes real cache writes. The cache is externally owned, so those
             # zero-token warmups must not become an advertised logical prefix for the first request.
             kv_cache.truncate_prefix(0, 0)

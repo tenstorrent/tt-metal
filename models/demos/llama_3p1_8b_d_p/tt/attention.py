@@ -385,6 +385,17 @@ class FullCausalAttention:
         self._query_valid = None
         self._mask_key = None
 
+    def compile_masks(self):
+        """Build the mask of every prefix length once, so that no request compiles a mask kernel.
+
+        The typecast kernel takes its per-core tile count at compile time, and that count follows the
+        prefix length.
+        """
+        for end in range(ttnn.TILE_SIZE, self.max_seq_len + 1, ttnn.TILE_SIZE):
+            start = max(0, end - layout.chunk_size)
+            for tensor in self._build_mask(actual_start=start, actual_end=end, logical_n=end):
+                tensor.deallocate(True)
+
     def close(self):
         """Release attention-owned allocations, after callers finish using returned outputs.
 
