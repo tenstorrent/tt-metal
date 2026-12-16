@@ -1646,6 +1646,17 @@ notes:
     layers 0-20 (layer 20 included: the part this change touches), so two empty sides cannot pass; (3) CUT runtime.compile
     on the prefill side: test_no_rebuild.py in the same gate already compiles and asserts 0 rebuilds on the default prefill
     load; confirm in your report that test_no_rebuild runs on the slimmed (layers 0-20) serving load.'
+- id: OV-158
+  tasks:
+  - DL.1
+  status: closed
+  t: '2026-12-16T15:15:36'
+  text: 'The overseer stopped attempt 4 (fix): Gate failed only on the isolation-reach check (the gate had no isolation
+    unit: an overseer gate-definition gap, not your code). All three test units passed. The overseer adds the isolation
+    unit to the gate; make no change.'
+  closed: '2026-12-16T15:18:23'
+  why_closed: 'Attempt 4 had already marked test_serving_load ISOLATION_TEST (byte identity of every served write, slim
+    vs full load, and the refusals): accepted by the overseer after a test-reviewer pass; the gate re-runs that unit traced.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

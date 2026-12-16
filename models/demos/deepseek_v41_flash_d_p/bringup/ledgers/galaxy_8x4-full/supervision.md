@@ -831,3 +831,4 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
   doomed. OV-158 closed; DL.1 classified framework (no agent); resumed --until DL.1 ~15:19: test_serving_load re-runs
   under the isolation tracer (~10.5 min; host RAM available 330.2 GB at the load).
 - 15:26 heartbeat: test_serving_load (traced) at 7 min, host RAM available 133.9 GB mid-test (both loads in one process).
+- 15:31 DL.1 PASS -> 04d53257cf8 (test_serving_load traced 623 s; determinism and no-rebuild kept). Freed 8.77 GiB a chip after load (19.24 -> 10.47 GiB), 10.0 GiB at the chunk peak; free a chip with 8 slots at 1M: 12.6 -> 21.4 GiB (peak 10.6 -> 20.6); 8 slots fit ~4.25M -> ~9.1M tokens each (linear). Run stopped at --until DL.1; waiting for the owner (push on their word).
