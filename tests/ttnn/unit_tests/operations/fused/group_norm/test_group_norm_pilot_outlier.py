@@ -100,10 +100,11 @@ def test_pilot_outlier_bf16(device, kind, HW, where, sigma):
 # A non-zero-mean group: Q accumulates x * (x - k), so an error in x - k is weighted by x, which a zero-mean group
 # averages away and a mean-1 group does not. With the pilot 36 std out, Q2 / n ~ var + mean'^2 cancels by ~1300, so the
 # variance is checked directly (the device's per-group rstd, from a least-squares fit of its output on the
-# reference's) against the fp64 reference; PCC stays ~0.9999 even when the variance is 30% off. The bound is about
-# native group_norm's on the same inputs; the elements other than the outlier must also stay close in absolute terms.
-NZ_VAR_ERR = 0.02
-NZ_MAX_ABS = 0.1
+# reference's) against the fp64 reference; PCC stays ~0.9999 even when the variance is 30% off. The elements other
+# than the outlier must also stay close in absolute terms. Both bounds are about 2x the worst cell on Blackhole
+# (variance 0.49%, max abs 0.024).
+NZ_VAR_ERR = 0.01
+NZ_MAX_ABS = 0.05
 
 
 def _nonzero_mean_input(HW, row, mean, std, z):
