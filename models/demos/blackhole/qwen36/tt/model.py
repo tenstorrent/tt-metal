@@ -16,6 +16,7 @@ from ttnn.tools import trace_allocation_tracker
 
 import ttnn
 from models.common.rmsnorm import RMSNorm
+from models.demos.blackhole.qwen36.tt import e4c  # E4m precision switches (private checkout; defaults = stock)
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.decode_allreduce import get_decode_allreduce
 from models.demos.blackhole.qwen36.tt.layer import Qwen36DecoderLayer
@@ -247,7 +248,7 @@ class Qwen36Model:
         self.lm_head_weight = ttnn.as_tensor(
             lm_head_weight,
             preprocess=lambda t: t.T.contiguous(),  # [dim, vocab_size]
-            dtype=ttnn.bfloat8_b,
+            dtype=e4c.wdtype(ttnn.bfloat8_b),  # E4m
             layout=ttnn.TILE_LAYOUT,
             device=mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -652,6 +653,10 @@ class Qwen36Model:
             # the fp32 -> bf16 cast on this [1,1,B,vocab/tp] tensor actually returns garbage (the
             # drafter's argmax came back with an out-of-range id). Gather at the head's own dtype.
             ccl_kw = dict(dtype=out_dtype)
+        if out_dtype is None and e4c.CFG.matmul:
+            # E4C_MATMUL: HiFi4 / fp32 dest / fp32 L1 acc, fp32 logits, gathered as fp32 (tt_all_gather would cast)
+            kw = dict(dtype=ttnn.float32, compute_kernel_config=e4c.HIFI4_FP32)
+            ccl_kw = dict(dtype=ttnn.float32)
         logits = ttnn.linear(x, self.lm_head_weight, **kw)
         if self._lmhead_vocab_sharded:
             logits = self._gather_vocab(logits, **ccl_kw)

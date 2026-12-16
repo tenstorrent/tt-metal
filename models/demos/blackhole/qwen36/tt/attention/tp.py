@@ -11,6 +11,7 @@ import os
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen36.tt import e4c  # E4m precision switches (private checkout; defaults = stock)
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_decode, apply_partial_rope_prefill
 from models.tt_transformers.tt.ccl import tt_all_reduce
@@ -581,6 +582,21 @@ class TPAttention:
         )
         ttnn.deallocate(attn)
         ttnn.deallocate(gate_flat)
+        if e4c.CFG.matmul and gated.shape[-2] > tpc.TILE_SIZE:
+            # E4m (as E4c): o_proj through the fused matmul + reduce-scatter, HiFi4, fp32 partials, fp32 reduce-scatter
+            g32 = ttnn.typecast(gated, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(gated)
+            out = tpc.matmul_reduce_scatter_prefill(
+                ttnn.reshape(g32, (1, 1, g32.shape[-2], g32.shape[-1])),
+                tw["wo"],
+                self.tt_ccl,
+                e4c.HIFI4_FP32,
+                self.args.ccl_topology(),
+                self.args.num_devices,
+                ttnn.float32,
+            )
+            ttnn.deallocate(g32)
+            return out
         partial = self._wo_proj(gated, tw["wo"])
         ttnn.deallocate(gated)
         return tpc.tp_reduce_scatter(
