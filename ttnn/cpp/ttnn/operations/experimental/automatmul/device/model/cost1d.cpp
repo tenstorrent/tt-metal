@@ -1240,8 +1240,35 @@ struct IlReqCtx {
 thread_local IlReqCtx* t_ilr = nullptr;
 
 // the il price applies to the plain in-place DRAM-interleaved weight (page k Nt + n), one device, its own die map
+bool il_cf_enabled();
 bool il_applies(const Cfg& cfg) {
-    return cfg.w_interleaved && cfg.geo.has_value() && !cfg.trb && cfg.l1b == 0 && !cfg.subdev && il_enabled();
+    // BLK-1 (DESIGN.md 2.46): an [N, K] weight (trb: its page map and TRB8's reads) is priced by the closed form only
+    // (ILCF2; the fluid / request-level paths know the [K, N] map only). A sub-device's rectangle stays outside: ILCF2
+    // prices sub84 12-14 us against 17.2-18.6 measured (286847), a missing mechanism (§2.46 BLK-1)
+    return cfg.w_interleaved && cfg.geo.has_value() && cfg.l1b == 0 && !cfg.subdev && il_enabled() &&
+           (!cfg.trb || il_cf_enabled());
+}
+
+// BLK-1: the il read's page map. [K, N] (trb_kt 0): tile (k, n) at page k Nt + n; [N, K]: page n Kt + k, read tile by
+// tile (q 0) or, with TRB8, as 8 reads of q tiles per column and K block (pages n Kt + k0 + r + 8 j, j < q: bank
+// (n Kt + k0 + r) % 8, k0 a multiple of 8 q). A read's bytes: q x the tile (q 0: one tile)
+struct IlMap {
+    int64_t trb_kt = 0, q = 0;
+    auto key() const { return std::make_pair(trb_kt, q); }
+};
+IlMap il_map(const Cfg& cfg) { return cfg.trb ? IlMap{int64_t(cfg.kt), int64_t(cfg.trb8)} : IlMap{}; }
+// a column's reads per bank over K rows [0, kn) (kn a multiple of 8 q with TRB8): cnt[bank] += reads
+void il_col_reads(const IlMap& m, int64_t Nt, int64_t col, int64_t kn, std::array<int64_t, 8>& cnt) {
+    if (m.q) {
+        for (int64_t r = 0; r < 8; ++r) {
+            cnt[size_t((col * m.trb_kt + r) % 8)] += kn / (8 * m.q);
+        }
+        return;
+    }
+    for (int64_t k = 0; k < std::min<int64_t>(kn, 8); ++k) {  // the bank map repeats every 8 K rows
+        const int64_t rep = (kn - k + 7) / 8;
+        cnt[size_t((m.trb_kt ? col * m.trb_kt + k : k * Nt + col) % 8)] += rep;
+    }
 }
 
 struct IlReaders {
@@ -1335,10 +1362,10 @@ struct IlLoad {
     bool xr = false;  // some reader reads a cross-door bank on NoC1 (in0r_il.cpp runs)
 };
 
-const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1) {
-    using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool>;
+const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1, const IlMap& m) {
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool, std::pair<int64_t, int64_t>>;
     thread_local std::map<K, IlLoad> memo;
-    const K key{geo, Nt, pcn, w_tb, Kt, noc1};
+    const K key{geo, Nt, pcn, w_tb, Kt, noc1, m.key()};
     const auto it = memo.find(key);
     if (it != memo.end()) {
         return it->second;
@@ -1369,11 +1396,8 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
         const auto& r = R.rd[i];
         L.ncmax = std::max(L.ncmax, r[3]);
         std::array<int64_t, 8> cnt{};
-        for (int64_t k = 0; k < std::min<int64_t>(Kt, 8); ++k) {  // the bank map repeats every 8 K rows
-            const int64_t rep = (Kt - k + 7) / 8;
-            for (int64_t w = 0; w < r[3]; ++w) {
-                cnt[size_t((k * Nt + r[2] + w) % 8)] += rep;
-            }
+        for (int64_t w = 0; w < r[3]; ++w) {
+            il_col_reads(m, Nt, r[2] + w, Kt, cnt);
         }
         const int x0 = int(r[0]), y0 = int(r[1]);
         double xextra = 0.0;  // this reader's split pieces beyond one per tile
@@ -1494,10 +1518,11 @@ IlStream il_rr_merge(const std::array<const IlStream*, 3>& in) {
 // the laggards' share of a block at the busiest door (the most requests per block, NoC0 and NoC1; ties: the largest
 // share): 1 - the median over its NoC0 readers of (last position + 1) / the door's NoC0 requests, every reader's
 // requests of block 0 issued at once and merged along the NoC0 routes (X then Y) into the door
-double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1, int64_t ibw) {
-    using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool, int64_t>;
+double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1, int64_t ibw,
+                    const IlMap& m) {
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, int64_t, bool, int64_t, std::pair<int64_t, int64_t>>;
     thread_local std::map<K, double> memo;
-    const K key{geo, Nt, pcn, w_tb, Kt, noc1, ibw};
+    const K key{geo, Nt, pcn, w_tb, Kt, noc1, ibw, m.key()};
     if (const auto it = memo.find(key); it != memo.end()) {
         return it->second;
     }
@@ -1522,15 +1547,16 @@ double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
     std::array<int64_t, 8> tot{};
     for (size_t i = 0; i < nr; ++i) {
         const auto& r = R.rd[i];
-        for (int64_t k = 0; k < std::min(ibw, Kt); ++k) {
-            for (int64_t w = 0; w < r[3]; ++w) {
-                const int b = int((k * Nt + r[2] + w) % 8);
-                ++tot[size_t(b)];
-                const bool n1 = pr && int64_t(i) != R.snd &&
-                                ((b == pr->second && r[0] < 9) || (b == pr->first && r[0] > 9));
-                if (!n1) {
-                    ++d0[i][size_t(b)];
-                }
+        std::array<int64_t, 8> cnt{};
+        for (int64_t w = 0; w < r[3]; ++w) {
+            il_col_reads(m, Nt, r[2] + w, std::min(ibw, Kt), cnt);
+        }
+        for (int b = 0; b < 8; ++b) {
+            tot[size_t(b)] += cnt[size_t(b)];
+            const bool n1 = pr && int64_t(i) != R.snd &&
+                            ((b == pr->second && r[0] < 9) || (b == pr->first && r[0] > 9));
+            if (!n1) {
+                d0[i][size_t(b)] += cnt[size_t(b)];
             }
         }
     }
@@ -2397,10 +2423,16 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // channel time per read, the door's DOOR_RD slots each held DOOR_LAT + FL), from the first request's issue and
         // round trip; each reader's own chain (block issue + round trip, nb blocks); then the last block's compute, or
         // the compute chain (cycles)
-        const IlLoad& ld = il_load(*cfg.geo, Nt, pcn, w_tb, Kt, il_noc1_enabled());
-        // the door channel's time per read: w_tb bytes at CH_GBPS (fixed in ns: CH_GBPS / f B per cycle)
-        const double door_cyc = double(w_tb) / (noc::CH_GBPS / f);
-        const double FLc = double(w_tb / 64 + 1);  // flits per response packet (64 B flits + the header)
+        // BLK-1: the page map (trb: [N, K], its TRB8 reads of q tiles) and the cross reads (ILNOC1; for trb only with
+        // TRB8's strips: mode1d_program's xpair)
+        const IlMap im = il_map(cfg);
+        const bool xnoc1 = il_noc1_enabled() && (!cfg.trb || cfg.trb8 != 0);
+        const IlLoad& ld = il_load(*cfg.geo, Nt, pcn, w_tb, Kt, xnoc1, im);
+        const int64_t rd_b = im.q ? im.q * w_tb : w_tb;              // bytes per read
+        const int64_t rq_blk = im.q ? 8 * ld.ncmax : ibw * ld.ncmax;  // the widest reader's reads per block
+        // the door channel's time per read: rd_b bytes at CH_GBPS (fixed in ns: CH_GBPS / f B per cycle)
+        const double door_cyc = double(rd_b) / (noc::CH_GBPS / f);
+        const double FLc = double(rd_b / 64 + 1);  // flits per response packet (64 B flits + the header)
         const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
         // R: three hard bounds on the read, maxed: the busiest response link's packets x FL cycles each; the busiest
         // door's reads x its channel time; the door slot loop: DOOR_RD slots, each held from accept until the response
@@ -2410,12 +2442,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // loop is no bound; 162 stands in for a door's slots held longer while its responses wait on a shared link
         // (§4 PRV-1). PRVA (§2.44): the measured door floor is the default (1D_ILDOOR=0: the 162 loop, A / B only).
         const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
-        const double third = il_door_measured() ? nbmax * noc::door_read_floor(double(w_tb))
+        const double third = il_door_measured() ? nbmax * noc::door_read_floor(double(rd_b))
                                                 : nbmax * (door_lat + FLc) / double(noc::DOOR_RD);
         double Rb = std::max({ld.link * FLc, nbmax * door_cyc, third});  // (KRN RD1_IL / IL_DOORSLOT reprice it below)
         // each reader's own chain: nb blocks of (block issue IL_ISS0 + IL_ISS per request of the widest reader + one
         // round trip); a second lower bound on the read end (round 13)
-        double chain = double(nb) * (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT);
+        double chain = double(nb) * (IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT);
         // KRN study hook IL_DOORSLOT=1: DOOR_RD slots per door (each NIU its own), not pooled per bank
         const bool per_door = debug::get_or("IL_DOORSLOT", "0") == "1";
         if (rd1_il_split() || per_door) {
@@ -2461,7 +2493,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // the latest row's block lands no earlier than the busiest door's whole block after the first issue and round
         // trip (the door serves the block's requests in merge order; that row's are last)
         if (ld.xr && il_order(nslot0) < 2 && il_a_enabled()) {
-            const double t1 = IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT;
+            const double t1 = IL_ISS0 + IL_ISS * double(rq_blk) + IL_RT;
             il_T1 = (il_late_enabled() ? std::max(t1, IL_ISS0 + IL_RT + Rb / double(nb)) : t1) / fk;
         }
         // DBK round 19: the barrier tail per block boundary (the laggards' share of the block's read, less the chain
@@ -2471,7 +2503,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         double il_tail = 0.0;
         if (il_tail_enabled() && nb > 1) {
             // tail = a x Rb / nb: a = the laggards' share of a block (il_tail_frac), Rb / nb = one block's read time
-            const double tail = il_tail_frac(*cfg.geo, Nt, pcn, w_tb, Kt, il_noc1_enabled(), ibw) * Rb / double(nb);
+            const double tail = il_tail_frac(*cfg.geo, Nt, pcn, w_tb, Kt, xnoc1, ibw, im) * Rb / double(nb);
             // ovl = the next block's chain (first issue IL_ISS0 + round trip IL_RT + in0 credit, multicast and flag).
             // FITTED: the chain as the overlap is chosen to fit five measured points, not derived (DESIGN §4 DBK-1)
             const double ovl =

@@ -9004,6 +9004,28 @@ GHz).
 pcm 4 pcn 6 ibw 8 1 x 2 amm in0, 88.93 us; tt 11 x 10 / 11 x 8 ibw 8, its subblock 2 x 2 on matmul_block, 88.16-88.36).
 Priced 98.0 (10 % over the device); the forced 2D neighbours are priced within 0.2 %.
 
+**BLK2 (2026-12-16, in progress): trb through the il closed form; ILNOC1 for trb.**
+- **Price (BLK-1, trb part).** An [N, K] weight read in place (trb) is priced by ILCF2 (`il_applies`), no longer at
+  CH_MED: `IlMap` carries the page map (page n Kt + k) and TRB8's q-tile reads (`il_col_reads`: per column and K block
+  one read of q tiles from each bank r, bank (n Kt + r) % 8), into il_load (door reads, response-link packets of q x tb
+  bytes), il_tail_frac and ILCF2's per-read terms (rd_b = q tb: door time, flits, measured door floor; the reader chain
+  counts 8 pcn reads per block). Only under the closed form (1D_ILCF=0: the fluid paths know the [K, N] map only, trb is
+  not offered there). A sub-device rectangle stays outside: ILCF2 prices sub84 12.2-14.3 us against 17.2-18.6 measured
+  (286847; every config ~23.5 k cycles whatever pcn / ibw, about 2 x one door's 512 x 23.2), a missing mechanism (zones
+  pending).
+- **The trb read's bound is the row-11 response link, not the door.** Without cross reads the busiest NoC0 link (east
+  of x 9, row 11) carries 1.19 x a door's work (trb_m32 ibw 16: 37.2 k vs 31.2 k cycles). Hence **ILNOC1 for trb**
+  (kernel, this branch): with TRB8 (q > 0) the program's xpair applies to trb as to the [K, N] il read. RISCV_0 skips
+  its cross bank's strips (`(tid + r) % 8 == xbank`) and posts il_go; in0r_il.cpp (`AMM_IL_TRB8` = q, `AMM_IL_KT` = Kt;
+  ct args row stride 1, next block ibw; runtime first tile pcn i Kt) reads the cross bank's K strips on NoC1, one read
+  of q tiles (2176 B at q 2) per column and block. Lock rule: on one die, or with fabric off, a > 1 KiB NoC1 DRAM read
+  is lock-safe (no acked DRAM writes of ours after the hang fix; coordinator 2026-12-16). Under the fabric bit (2.41
+  item 4) in0r_il.cpp's cross reads, il and trb alike, go through amm_dram_read when AMM_RD1 is set (<= 1 KiB per
+  command). The DRAM audit (k_in0r_il) counts q x the page per command (rd1 under AMM_RD1). NoC0 commands stay <= 16 KB.
+- Priced (QB2 / Galaxy, us): trb_m32 29.98 / 30.75 -> 26.20 / 26.25 (pcn 1 ibw 16, amm in0); trb_n2k_m32 39.62 /
+  40.40 -> 34.77 / 34.79 (pcn 3 ibw 8, q 1). tt 31.67 / 42.13 (QB2). 332 cases: only these 4 picks move; warm planning
+  <= 82 ms. Device check pending (zones + the new kernel, one run).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
