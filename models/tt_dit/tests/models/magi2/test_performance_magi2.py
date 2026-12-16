@@ -228,8 +228,7 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
         out_dir = output_dir(tmp_path, f"full_size_{tag}_{clip}")
         write_video(frames, result["fps"], out_dir, result["audio"], result["audio_sample_rate"])
         mean = check_frames(frames, out_dir, prompt)
-        # the floor is set for the text-to-video prompts; the reference samples' long multi-scene prompts score lower
-        assert n_images or mean >= CLIP_FLOOR, f"clip {clip}: mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
+        assert mean >= CLIP_FLOOR, f"clip {clip}: mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
     loads = [k for k in pipe.timings if k.endswith("_load_s")]
     assert not loads, f"the second clip loaded {loads}"
 
