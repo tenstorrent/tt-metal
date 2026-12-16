@@ -829,6 +829,12 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
 #else
     constexpr std::uint32_t RELU_MIN_INT_THRESHOLD = 5u;
 #endif
+    // Int32 relu_max threshold for relu_clamp_int (Blackhole), same arrangement as above.
+#ifdef SFPU_RELU_MAX_INT_THRESHOLD
+    [[maybe_unused]] constexpr std::uint32_t RELU_MAX_INT_THRESHOLD = SFPU_RELU_MAX_INT_THRESHOLD;
+#else
+    [[maybe_unused]] constexpr std::uint32_t RELU_MAX_INT_THRESHOLD = 5u;
+#endif
     // Integer scalar that unary_eq/unary_ne (Int32) compare against via metal
     // calculate_comp_unary_int. Shared with the golden (golden_generators.py:
     // _unary_comp_int_scalar); the two sides must move together.
@@ -1236,11 +1242,35 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
 #else
         constexpr std::uint32_t RELU_MAX_THRESHOLD_BITS = 0x40A00000u; // 5.0f
 #endif
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, _relu_max_, (sfpi::vFloat, APPROX_MODE, ITERATIONS, std::uint32_t), dst_index, vector_mode, RELU_MAX_THRESHOLD_BITS);
+#if defined(ARCH_BLACKHOLE)
+        // Production relu_max_tile_int32 runs relu_clamp_int, whose SFPSWAP clamp is what the
+        // Int32 relu tests gate on.
+        if (math_format == ckernel::to_underlying(DataFormat::Int32))
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, relu_clamp_int, (APPROX_MODE, false, ITERATIONS), dst_index, vector_mode, RELU_MAX_INT_THRESHOLD);
+        }
+        else
+#endif
+        {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                _relu_max_,
+                (sfpi::vFloat, APPROX_MODE, ITERATIONS, std::uint32_t),
+                dst_index,
+                vector_mode,
+                RELU_MAX_THRESHOLD_BITS);
+        }
     }
     else if constexpr (OPERATION == SfpuType::relu_min)
     {
+#if defined(ARCH_BLACKHOLE)
+        // Production relu_min_tile_int32 runs relu_clamp_int, not _relu_min_.
+        if (math_format == ckernel::to_underlying(DataFormat::Int32))
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, relu_clamp_int, (APPROX_MODE, true, ITERATIONS), dst_index, vector_mode, RELU_MIN_INT_THRESHOLD);
+        }
+#else
         if (math_format == ckernel::to_underlying(DataFormat::Int32))
         {
             SFPU_UNARY_CALL(
@@ -1252,6 +1282,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
                 vector_mode,
                 RELU_MIN_INT_THRESHOLD /* threshold */);
         }
+#endif
         else
         {
             SFPU_UNARY_CALL(

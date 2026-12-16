@@ -292,9 +292,8 @@ inline void relu_clamp_uint(uint threshold) {
 // bit-identical with the predicated compare it replaces on Blackhole silicon. Rows are 5
 // (relu_min) / 6 (relu_max) instructions instead of 9 / 10: load, the compiler's copy of the
 // threshold (SFPSWAP writes both operands), one SFPSWAP per bound, store, TTINCRWC. The threshold
-// stays in a general LReg: an SFPSWAP against a programmed constant register (LREG12) and a
-// store-side ADDR_MOD_6 increment were both seen to misbehave on silicon depending on what the
-// previous kernel left in the SFPU, so this keeps the same load/store shape as the predicated form.
+// stays in a general LReg and the store keeps its ADDR_MOD_7 + TTINCRWC, the same load/store shape
+// as the predicated form.
 //
 // A negative relu_min threshold keeps the plain int32 compare: there the negative lanes must be
 // ordered numerically, which the sign-magnitude image does not do.
