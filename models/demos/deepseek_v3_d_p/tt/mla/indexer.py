@@ -1065,7 +1065,9 @@ class TtIndexerBase:
             epsilon=self._index_k_norm_eps,
             # The norm, RoPE and Hadamard outputs live for one op each until the cache write: L1 when small.
             memory_config=(k_mem := l1_if_fits(k.shape, 2, 4 << 20)),
-            compute_kernel_config=self.default_compute_kernel_config,
+            compute_kernel_config=self.hifi4_fp32_compute_kernel_config
+            if self._queries_from_hidden
+            else self.default_compute_kernel_config,
             dtype=norm_dtype,
         )
 
