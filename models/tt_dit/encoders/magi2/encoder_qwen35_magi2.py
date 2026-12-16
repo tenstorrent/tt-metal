@@ -102,6 +102,9 @@ class Qwen35TextEncoderMagi2:
         # Qwen36Model always builds an LM head; the encoder never runs it.
         state_dict.setdefault("output.weight", torch.zeros(args.vocab_size, args.dim, dtype=torch.bfloat16))
         self.mesh_device = mesh_device
+        # the embedding table stays on host: encode gathers the prompt's rows there (the device copy is freed below)
+        self._embed_table = state_dict[args.get_state_dict_prefix("", None) + "tok_embeddings.weight"]
+        assert self._embed_table.dtype == torch.bfloat16, self._embed_table.dtype
         with _high_precision():
             self.model = Qwen36Model(mesh_device, args, state_dict, tensor_cache_path=cache_path)
         for layer in self.model.layers:
@@ -111,6 +114,7 @@ class Qwen35TextEncoderMagi2:
             for module in [layer.attention, layer.feed_forward, *norms]:
                 _set_hifi4(module)
         self._drop_decode_weights()
+        ttnn.deallocate(self.model.embd.weights)
 
         assert max_seq_len % GDN_CHUNK == 0, f"max_seq_len {max_seq_len} is not a multiple of {GDN_CHUNK}"
         self._buckets = sorted({b for b in sequence_length_buckets if b < max_seq_len} | {max_seq_len})
@@ -169,10 +173,10 @@ class Qwen35TextEncoderMagi2:
 
         # Qwen36Model.prefill_tp up to (not including) the final norm, without its state: no reset_tp, no valid_len
         # (it only masks the padding out of the GDN state and conv carry that this prefill drops).
-        rep = ttnn.ReplicateTensorToMesh(m.device)
-        tok = ttnn.from_torch(ids, dtype=ttnn.uint32, device=m.device, mesh_mapper=rep)
-        x = m.embd(tok)
-        x = ttnn.reshape(x, (1, 1, T_pad, x.shape[-1]))
+        # the embedding's rows (as m.embd: bf16, TILE, hidden split over the TP axis, rows replicated)
+        rows = self._embed_table[ids[0].long()].view(1, 1, T_pad, -1)
+        mapper = ttnn.ShardTensor2dMesh(m.device, dims=(None, 3), mesh_shape=tuple(self.mesh_device.shape))
+        x = ttnn.from_torch(rows, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.device, mesh_mapper=mapper)
         cos, sin = self._rope_tables(T_pad)
 
         for layer in m.layers:

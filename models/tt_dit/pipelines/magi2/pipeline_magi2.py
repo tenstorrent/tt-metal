@@ -187,14 +187,13 @@ class Magi2Pipeline:
         self.audio_decoder = None
         self.timings: dict[str, float] = {}
 
-    def load(self, *, refine: bool = True, audio: bool = True) -> None:
-        """Every model a call needs that is not loaded yet, before any runs, in the order their transient load peaks
-        need: the audio decoder (its conv weights are prepared on device, up to 3 GiB at a time) and the VAE while
+    def load(self, *, refine: bool = True) -> None:
+        """Every model not loaded yet (the refiner only with `refine`), before any runs, in the order their transient
+        load peaks need: the audio decoder (its conv weights are prepared on device, up to 3 GiB at a time; loaded
+        even for calls without audio, so a later one cannot need that peak with the DiTs resident) and the VAE while
         most of DRAM is free, then the DiTs."""
-        loads = [(self.text_encoder, self.load_text_encoder)]
-        if audio:
-            loads.append((self.audio_decoder, self.load_audio_decoder))
-        loads += [(self.vae, self.load_vae), (self.transformer, self.load_transformer)]
+        loads = [(self.text_encoder, self.load_text_encoder), (self.audio_decoder, self.load_audio_decoder),
+                 (self.vae, self.load_vae), (self.transformer, self.load_transformer)]  # fmt: skip
         if refine:
             loads.append((self.refiner, self.load_refiner))
         for model, load in loads:
@@ -505,7 +504,7 @@ class Magi2Pipeline:
         [, "audio" float32 (samples, 2), "audio_sample_rate"]}. With `refine` (the production run) the video is the
         refiner's 1920x1088 at twice the preview frame rate and `preview_latent` holds the preview's latent; without,
         the preview's 896x512. Models not loaded yet are loaded first (`load`) and stay loaded for the next call."""
-        self.load(refine=refine, audio=decode_audio)
+        self.load(refine=refine)
         if self.null_text is None:
             text, self.null_text = self.encode_prompts([prompt, NEGATIVE_PROMPT])
         else:
