@@ -47,9 +47,11 @@ void kernel_main() {
 #endif
 
         dfb_rowmajor.reserve_back(total_token_tiles);
+#ifdef ARCH_QUASAR
         // On Quasar a pack writes to the buffer the last pack init set up, which is output here
         // (compute_kernel_hw_startup, then the tilize at the end of each chunk).
         pack_init(dfb::rowmajor);
+#endif
 
         // Process one expert at a time: both input (c_0) and weight (c_1) are streamed
         // one expert at a time by reader and writer respectively.
