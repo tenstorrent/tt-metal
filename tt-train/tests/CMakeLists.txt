@@ -69,6 +69,7 @@ set(SOURCES
     ops/distributed/ring_sdpa_chunk_test.cpp
     ops/distributed/mesh_workload_cache_hit_test.cpp
     ops/distributed/gumbel_sample_mesh_test.cpp
+    ops/distributed/concat_slice_mesh_test.cpp
     ops/distributed/moe_ep_mesh_test.cpp
     ops/distributed/vocab_parallel_cross_entropy_loss_test.cpp
     ops/linear_op_test.cpp
@@ -98,6 +99,7 @@ set(SOURCES
     ops/moe_profile_sweep_test.cpp
     ops/binary_ops_fw_test.cpp
     ops/binary_ops_bw_test.cpp
+    ops/concat_slice_op_test.cpp
     ops/conv3d_op_test.cpp
     ops/mla_kv_assemble_op_test.cpp
     ops/multi_head_test.cpp
@@ -221,6 +223,7 @@ if(TARGET benchmark::benchmark)
         benchmark/from_vector_benchmark.cpp
         benchmark/adamw_benchmark.cpp
         benchmark/frobenius_normalize_benchmark.cpp
+        benchmark/clip_grad_norm_benchmark.cpp
         benchmark/polynorm_fusion_benchmark.cpp
         benchmark/rmsnorm_benchmark.cpp
         benchmark/grad_skipping_benchmark.cpp
