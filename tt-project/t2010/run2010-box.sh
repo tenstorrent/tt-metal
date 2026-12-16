@@ -14,8 +14,9 @@ for st in "$@"; do case ${st%%:*} in hf|hfx) ;; *) echo "t2010: unknown model in
 for f in $DRV $Q/job/fasth3_ab.py $Q/in/prompt.txt $W/COMMIT $W/pytest.ini $B/build_Release/lib $PY/python $HF $MP $LEAF; do
   [ -e $f ] || { echo "t2010: missing $f"; exit 3; }
 done
-FREE=$(df --output=avail -BM /mnt/raid | tail -n 1 | tr -dc 0-9) # update of 13:26 PST: /mnt/raid keeps 200 G free; under 205 GiB nothing new is written
-[ "${FREE:-0}" -ge 209920 ] || { echo "t2010: /mnt/raid has ${FREE:-?} MiB free, under 205 GiB: nothing started"; exit 75; }
+FREE=$(df --output=avail -BM /mnt/raid | tail -n 1 | tr -dc 0-9) # /mnt/raid keeps 200 G free (message id 6345). This job stages nothing: it writes rows, logs and
+# at most some jit kernels (MB). It starts only with 201 GiB or more free, and prints what it added.
+[ "${FREE:-0}" -ge 205824 ] || { echo "t2010: /mnt/raid has ${FREE:-?} MiB free, under 201 GiB: nothing started"; exit 75; }
 mkdir -p $Q/cwd $Q/tmp $Q/out
 { [ ! -e $Q/cwd/ttnn ] && [ ! -e $Q/cwd/tt_metal ]; } || { echo "t2010: cwd holds a tree"; exit 3; }
 aiclk() { cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | sed -n '1p;$p' | tr '\n' ' '; }
@@ -61,5 +62,6 @@ for st in "$@"; do
   elif [ -e $O/stopped ] || [ $STOP = 1 ]; then echo "t2010: $st: stopped (rc $r)"; [ $RC = 6 ] || RC=7
   else echo "t2010: $st: failed (rc $r)"; RC=6; fi
 done
+echo "t2010: /mnt/raid free $FREE MiB at start, $(df --output=avail -BM /mnt/raid | tail -n 1 | tr -dc 0-9) MiB at end; jit files newer than the start: $(find $T/cache/jit -type f -newermt "@$START" 2> /dev/null | wc -l)"
 echo "t2010: job $L exit $RC after $(( $(date +%s) - START )) s load1 $(cut -d' ' -f1 /proc/loadavg) aiclk $(aiclk)"
 exit $RC

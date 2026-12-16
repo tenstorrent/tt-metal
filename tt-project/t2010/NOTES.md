@@ -13,3 +13,7 @@ Next: when chain2010.rc exists, read rows, make the table (s/forward median and 
 - Table: copy both rows.jsonl here (scratch) and `python3 tt-project/t2010/analyze2010.py <hf rows> <hfx rows>` (clips with n > 1; s a step from DenoiseStep ends; first step apart; reconcile line).
 - Next: ROWS note with the two-arm table (seconds per full-size forward of each arm, how much of the 0.3-0.45 s gap to ErosMax's 1.79-1.92 s on record the settings explain, "the ErosMax row from the same job is still to come"; seconds from different boxes never side by side), `ttp obligation progress o1081`, result.json with `message`.
 - The three-arm job (with ErosMax one pass 4) stays in blx04's line: chain2010 (run 8086) still refused there at 15:17 PST (one FastH3 job at a time).
+
+## 15:26 PST 12-16: job 323 (hf2b) exited 75 in 2 s on the free-space guard (209915 MiB free, 5 MiB under 205 GiB; task 1999's leaf filled the box to the line)
+- Pick (noted to the coordinator at 15:25 PST): the job stages nothing, so the guard is now 201 GiB (the user's 200 G floor of message id 6345 + 1 GiB); the job prints the MiB free at start and end and the count of new jit files.
+- Sent again: detached c21-2010c (run 8138), tag hf2c, same stages. rc: tt-project/state/runs/8138/c21-2010c.rc; log c21-2010c.log beside it.
