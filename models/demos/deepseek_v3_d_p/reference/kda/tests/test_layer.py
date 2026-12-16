@@ -7,12 +7,7 @@ import torch
 
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
 from models.demos.deepseek_v3_d_p.reference.kda.tests.helpers import make_config, random_weights
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    assert_equal,
-    nrmse,
-)
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal, nrmse
 
 
 @pytest.mark.parametrize("use_full_rank_gate", [False, True])
@@ -50,12 +45,13 @@ def test_reference_layer_is_bit_identical() -> None:
     expected_output, expected_state = kda_forward_reference(hidden_states, weights, config)
     for iteration in range(2):
         actual_output, actual_state = kda_forward_reference(hidden_states, weights, config)
-        assert_bit_identical(expected_output, actual_output, name=f"output iteration {iteration}")
+        assert_equal(expected_output, actual_output, name=f"output iteration {iteration}", bitwise=True)
         for field in expected_state.__dataclass_fields__:
-            assert_bit_identical(
+            assert_equal(
                 getattr(expected_state, field),
                 getattr(actual_state, field),
                 name=f"{field} iteration {iteration}",
+                bitwise=True,
             )
 
 
@@ -69,10 +65,12 @@ def test_reference_layer_computes_in_requested_dtype(use_full_rank_gate: bool) -
     explicit_output, explicit_state = kda_forward_reference(hidden_states, weights, config, dtype=torch.float32)
     golden_output, golden_state = kda_forward_reference(hidden_states, weights, config, dtype=torch.float64)
 
-    assert_bit_identical(default_output, explicit_output, name="default dtype output")
+    assert_equal(default_output, explicit_output, name="default dtype output", bitwise=True)
     assert golden_output.dtype == torch.float64
     for field in default_state.__dataclass_fields__:
-        assert_bit_identical(getattr(default_state, field), getattr(explicit_state, field), name=f"default {field}")
+        assert_equal(
+            getattr(default_state, field), getattr(explicit_state, field), name=f"default {field}", bitwise=True
+        )
         assert getattr(golden_state, field).dtype == torch.float64, field
     # FP32 and FP64 compute the same function; they differ only by FP32 rounding.
     error = nrmse(golden_output, default_output).item()

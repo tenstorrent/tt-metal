@@ -8,14 +8,17 @@
 // pop comes from producer NEO (w + (k mod C/W) * W). Hart w therefore drains NEOs w, w+W, ... in strict
 // rotation, one tile each (the mirror of the reader's producer-side rotation).
 //
-// Output tiles arrive per row in order 0..Wt-1. Every NEO runs rounds = ceil(NCHt / C) rows; NEO t's row
-// in round k is row_start + k*C + t when real, else NEO 0's row of that round (the compute recomputed it,
-// so the bytes are identical to what NEO 0's drain stores).
+// Output tiles arrive per row in the reader's order (0..Wt-1, or see MASK_PADDED_DATA below). Every NEO runs
+// rounds = ceil(NCHt / C) rows; NEO t's row in round k is row_start + k*C + t when real, else NEO 0's row of that round
+// (the compute recomputed it, so the bytes are identical to what NEO 0's drain stores).
 //
 // dfb::out uses implicit sync (noc.async_write<TXN_ID>, DM0 ISR acks credits back to the packer); the drain
 // and write flush run in ~DataflowBuffer().
 //
-// Compile-time args: Wt, compute_threads   Runtime args: row_start, NCHt
+// MASK_PADDED_DATA: the compute emits each row's padded (last) tile first, so output tile 0 of a row is
+// stored at tile Wt-1 and tiles 1..Wt-1 at 0..Wt-2.
+//
+// Compile-time args: Wt, compute_threads   Runtime args: row_start, NCHt   Defines: MASK_PADDED_DATA
 
 #include <cstdint>
 
@@ -48,11 +51,18 @@ void kernel_main() {
         return row_start + (local < NCHt ? local : k * C);
     };
 
+#ifdef MASK_PADDED_DATA
+    auto tile_of = [](uint32_t q) __attribute__((always_inline)) { return q == 0 ? Wt - 1 : q - 1; };
+#else
+    auto tile_of = [](uint32_t q) __attribute__((always_inline)) { return q; };
+#endif
+
     for (uint32_t k = 0; k < rounds; ++k) {
         for (uint32_t q = 0; q < Wt; ++q) {
             // One tile from each NEO of the group, in ring rotation order.
             for (uint32_t j = 0; j < group; ++j) {
-                noc.async_write<NocOptions::TXN_ID>(out, out_acc, {}, {.page_id = row_of(w + j * W, k) * Wt + q});
+                noc.async_write<NocOptions::TXN_ID>(
+                    out, out_acc, {}, {.page_id = row_of(w + j * W, k) * Wt + tile_of(q)});
             }
         }
     }

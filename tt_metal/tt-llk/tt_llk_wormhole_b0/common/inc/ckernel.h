@@ -113,8 +113,8 @@ inline volatile void *memcpy_blocking(volatile void *dst, const volatile void *s
     // - memory clobber
     //     - prevents the COMPILER from reordering memory accesses across this boundary
 
-    volatile char *dstc       = reinterpret_cast<volatile char *>(dst);
-    const volatile char *srcc = reinterpret_cast<const volatile char *>(src);
+    volatile char *dstc       = static_cast<volatile char *>(dst);
+    const volatile char *srcc = static_cast<const volatile char *>(src);
 
     for (std::size_t i = 0; i < len; i++)
     {
@@ -243,7 +243,7 @@ inline void sync_regfile_write(const std::uint32_t index);
 
 // Field value overflow check
 template <typename T>
-static constexpr bool is_valid(const T val, const std::uint8_t wid)
+constexpr bool is_valid(const T val, const std::uint8_t wid)
 {
     const T mask = (1 << wid) - 1;
     return (val & mask) == val;
@@ -251,7 +251,7 @@ static constexpr bool is_valid(const T val, const std::uint8_t wid)
 
 inline void mmio_register_write(register_space_e space, std::uint32_t addr, std::uint32_t data)
 {
-    const std::uint32_t regaddr = (space << 6) | (addr & 0x3F);
+    const std::uint32_t regaddr = (to_underlying(space) << 6) | (addr & 0x3F);
     reg_base[regaddr]           = data;
 }
 
@@ -546,20 +546,20 @@ inline void cfg_reg_rmw_tensix(std::uint32_t val)
     }
 }
 
-inline void mailbox_write(const std::uint8_t thread, const std::uint32_t data)
+inline void mailbox_write(const ThreadId thread, const std::uint32_t data)
 {
-    mailbox_base[thread][0] = data;
+    mailbox_base[to_underlying(thread)][0] = data;
 }
 
 // Blocking read: returns only once the message has arrived, even when the caller never uses the value.
-[[nodiscard]] inline std::uint32_t mailbox_read(const std::uint8_t thread)
+[[nodiscard]] inline std::uint32_t mailbox_read(const ThreadId thread)
 {
-    return load_blocking(&mailbox_base[thread][0]);
+    return load_blocking(&mailbox_base[to_underlying(thread)][0]);
 }
 
-inline bool mailbox_not_empty(const std::uint8_t thread)
+inline bool mailbox_not_empty(const ThreadId thread)
 {
-    return mailbox_base[thread][1] > 0;
+    return mailbox_base[to_underlying(thread)][1] > 0;
 }
 
 template <class T>
@@ -624,7 +624,7 @@ inline void init_prng_seed(const std::uint32_t seed)
 
 inline constexpr bool is_valid_instruction_mode(InstrModLoadStore mode)
 {
-    return mode == InstrModLoadStore::INT32_2S_COMP || mode == InstrModLoadStore::INT32 || mode == InstrModLoadStore::LO16;
+    return mode == InstrModLoadStore::INT32_2S_COMP || mode == InstrModLoadStore::INT32 || mode == InstrModLoadStore::UINT16;
 }
 
 constexpr std::uint32_t DstTileSizeLog2[3] = {
@@ -666,10 +666,9 @@ constexpr std::uint32_t get_dest_max_tiles()
 template <DstSync SYNC_MODE, DstTileShape TILE_SHAPE>
 inline std::uint32_t get_dest_max_tiles_rt()
 {
-    const bool accum_mode = llk_assert_fp32_dest_acc_en;
-    const std::uint32_t dest_register_size =
-        SYNC_MODE == DstSync::SyncHalf ? (accum_mode ? DEST_REGISTER_HALF_SIZE >> 1 : DEST_REGISTER_HALF_SIZE)
-                                       : (accum_mode ? DEST_REGISTER_FULL_SIZE >> 1 : DEST_REGISTER_FULL_SIZE);
+    const bool accum_mode                  = llk_assert_fp32_dest_acc_en;
+    const std::uint32_t dest_register_size = SYNC_MODE == DstSync::SyncHalf ? (accum_mode ? DEST_REGISTER_HALF_SIZE >> 1 : DEST_REGISTER_HALF_SIZE)
+                                                                            : (accum_mode ? DEST_REGISTER_FULL_SIZE >> 1 : DEST_REGISTER_FULL_SIZE);
     return dest_register_size >> DstTileSizeLog2[static_cast<int>(TILE_SHAPE)];
 }
 

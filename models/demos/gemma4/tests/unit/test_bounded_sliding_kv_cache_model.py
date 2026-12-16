@@ -37,11 +37,12 @@ import ttnn
 from models.demos.gemma4.tt.attention.kv_cache_hybrid import build_hybrid_page_tables
 from models.demos.gemma4.tt.attention.prefill import (
     _clone_sliding_prefill_tail,
+    _read_sliding_tail_from_bounded_ring,
     _restore_resumed_fill_padding,
     _ring_fill_page_table,
     flush_deferred_bounded_fills,
 )
-from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc
+from tt_py_test_utils_common.comparison_funcs import comp_pcc
 
 
 def _sharded_kv_input(device, x_padded):
@@ -245,7 +246,6 @@ def _run_bounded_decode_walk(device, sliding_window, use_modulo, decode_steps):
     return results
 
 
-@pytest.mark.timeout(180)
 def test_bounded_sliding_decode_with_hybrid_page_table(device):
     """End-to-end: hybrid page_table built by build_hybrid_page_tables, fed to the
     paged ops with cache_position_modulo set, correctly tracks the sliding window
@@ -559,7 +559,6 @@ def _ring_slots(cache_tt, ring_blocks):
     return torch.cat([cache[b, 0] for b in ring_blocks], dim=0)
 
 
-@pytest.mark.timeout(120)
 @pytest.mark.parametrize("extra_cols", [0, 2], ids=["ring_width", "wider_table"])
 @pytest.mark.parametrize("modulo", [SLIDING_WINDOW, 2 * SLIDING_WINDOW], ids=["exact_ring", "ring_with_headroom"])
 @pytest.mark.parametrize(
@@ -620,3 +619,33 @@ def test_ring_aligned_offset_keeps_the_table():
 def test_offset_inside_a_block_is_refused(expect_error):
     with expect_error(ValueError, "whole number of 64-token blocks"):
         _ring_fill_page_table(object(), 2 * SLIDING_WINDOW + 32, 2 * SLIDING_WINDOW, BLOCK_SIZE)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("chunk_offset", [SLIDING_WINDOW, 96], ids=["whole_run", "cropped_run"])
+def test_ring_tail_rebuild_returns_live_tensors_holding_the_window(device, chunk_offset):
+    """The tail rebuilt from the ring stays allocated and holds positions ``[0, chunk_offset)``.
+
+    At ``chunk_offset == SLIDING_WINDOW`` the window is the whole run of its two ring blocks, so the crop is a
+    full-range slice that shares the run's storage; the cropped case is the control.
+    """
+    torch.manual_seed(0)
+    ring_blocks = POOL_BLOCKS[: SLIDING_WINDOW // BLOCK_SIZE]
+    k_rows = torch.randn(len(POOL_BLOCKS), NUM_KV_HEADS, BLOCK_SIZE, HEAD_DIM).bfloat16()
+    v_rows = torch.randn(len(POOL_BLOCKS), NUM_KV_HEADS, BLOCK_SIZE, HEAD_DIM).bfloat16()
+    k_cache = ttnn.from_torch(k_rows, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    v_cache = ttnn.from_torch(v_rows, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    table = torch.tensor([ring_blocks], dtype=torch.int32)
+
+    tails = _read_sliding_tail_from_bounded_ring(
+        k_cache, v_cache, table, 0, chunk_offset, SLIDING_WINDOW, SLIDING_WINDOW, HEAD_DIM, ttnn.bfloat16, NUM_KV_HEADS
+    )
+
+    for name, tail, rows in (("k", tails[0], k_rows), ("v", tails[1], v_rows)):
+        assert tail.is_allocated(), f"{name} tail was freed before it was returned"
+        expected = torch.cat([rows[b, 0] for b in ring_blocks], dim=0)[:chunk_offset]
+        assert torch.equal(
+            ttnn.to_torch(tail)[0, 0], expected
+        ), f"{name} tail does not hold positions [0, {chunk_offset})"
+    for t in (*tails, k_cache, v_cache):
+        t.deallocate(True)

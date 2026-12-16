@@ -30,12 +30,60 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
 )
 
+# The C rank program of the teardown sanity (tests/tt_metal/distributed/multiprocess/teardown_sanity): uses MPI the
+# way the DistributedContext does, with no tt-metal in it, so the launcher and the transport can be measured alone.
+if(ENABLE_DISTRIBUTED)
+    add_executable(teardown_mpi_probe multiprocess/teardown_sanity/sanity_mpi_probe.cpp)
+    target_link_libraries(teardown_mpi_probe PRIVATE OpenMPI::MPI)
+    set_target_properties(
+        teardown_mpi_probe
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+    )
+
+    # The rank program of test_rank_cpu_affinity.py: reports the CPUs tt-run binds it to.
+    find_package(Threads REQUIRED)
+    add_executable(rank_cpu_affinity_probe multiprocess/rank_cpu_affinity_probe.cpp)
+    target_link_libraries(rank_cpu_affinity_probe PRIVATE Threads::Threads)
+    set_target_properties(
+        rank_cpu_affinity_probe
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+    )
+
+    # Kept out of distributed_unit_tests: its children re-exec this binary, and must not open devices or start MPI
+    # during test registration.
+    add_executable(distributed_mpi_cleanup_tests test_mpi_resource_cleanup.cpp)
+    target_link_libraries(
+        distributed_mpi_cleanup_tests
+        PRIVATE
+            tt_metal
+            test_common_libs
+            OpenMPI::MPI
+    )
+    target_include_directories(
+        distributed_mpi_cleanup_tests
+        PRIVATE
+            "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
+            ${PROJECT_SOURCE_DIR}/tests
+    )
+    set_target_properties(
+        distributed_mpi_cleanup_tests
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+    )
+endif()
+
 add_executable(distributed_benchmarks)
 target_sources(
     distributed_benchmarks
     PRIVATE
         benchmark_thread_pool.cpp
         benchmark_mesh_fan_out.cpp
+        benchmark_mesh_per_device_runtime_args.cpp
         benchmark_distributed_host_buffer.cpp
         benchmark_hd_sockets.cpp
         benchmark_command_list.cpp
@@ -157,3 +205,29 @@ set_target_properties(
 )
 
 add_subdirectory(multiprocess)
+
+# Multi-rank LayerCompletionRouter test (`mpirun -n 4`, host-only). Keeps its own main so the context sees argv.
+if(TARGET OpenMPI::MPI)
+    add_executable(layer_completion_router_mpi_test test_layer_completion_router_mpi.cpp)
+    target_precompile_headers(layer_completion_router_mpi_test REUSE_FROM metal_test_pch)
+    target_link_libraries(
+        layer_completion_router_mpi_test
+        PRIVATE
+            tt_metal
+            test_common_libs
+            OpenMPI::MPI
+    )
+    target_include_directories(
+        layer_completion_router_mpi_test
+        PRIVATE
+            "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
+            ${PROJECT_SOURCE_DIR}/tests
+            ${PROJECT_SOURCE_DIR}
+    )
+    set_target_properties(
+        layer_completion_router_mpi_test
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/distributed
+    )
+endif()

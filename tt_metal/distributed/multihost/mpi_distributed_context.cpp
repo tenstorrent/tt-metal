@@ -4,17 +4,23 @@
 
 #include "mpi_distributed_context.hpp"
 #include "dtype_size.hpp"
+#include "sub_context_checks.hpp"
 #include <mpi.h>
 #include <mpi-ext.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
+#include <fmt/format.h>
+#include <tt-metalium/experimental/distributed_context.hpp>
 #include <tt_stl/assert.hpp>
 
 // Use MPIX_ERR_PROC_FAILED as a proxy to detect whether OpenMPI was built with
@@ -23,6 +29,13 @@
 #define OMPI_HAS_ULFM 1
 #else
 #define OMPI_HAS_ULFM 0
+#endif
+
+// MPI_Comm_create_from_group is MPI 4; Open MPI 5 provides it while still reporting MPI_VERSION 3.
+#if MPI_VERSION >= 4 || (defined(OMPI_MAJOR_VERSION) && OMPI_MAJOR_VERSION >= 5)
+#define TT_HAS_MPI_COMM_CREATE_FROM_GROUP 1
+#else
+#define TT_HAS_MPI_COMM_CREATE_FROM_GROUP 0
 #endif
 
 namespace tt::tt_metal::distributed::multihost {
@@ -225,6 +238,16 @@ inline void init_env(int& argc, char**& argv) {
     static int provided_thread_level = MPI_THREAD_SINGLE;
 
     std::call_once(mpi_once, [&] {
+        // A second MPI_Init aborts the process, so a runtime that something else in the process started is reused.
+        // Whoever called MPI_Init owns MPI_Finalize; registering ours as well would finalize twice.
+        int already_initialized = 0;
+        MPI_Initialized(&already_initialized);
+        if (already_initialized != 0) {
+            TT_FATAL(!was_mpi_finalized(), "MPI was initialized and then finalized before TT-Metal could use it");
+            MPI_Query_thread(&provided_thread_level);
+            return;
+        }
+
         int provided = 0;
         if (MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided) != MPI_SUCCESS) {
             TT_THROW("MPI_Init_thread failed");
@@ -235,15 +258,16 @@ inline void init_env(int& argc, char**& argv) {
         std::atexit([] { MPI_Finalize(); });
     });
 
-    // Validate AFTER the once-block completes: MPI is initialized exactly once and the finalizer is
-    // registered even when we reject the runtime. The Python bindings release the GIL around
+    // Validate AFTER the once-block completes: MPI is initialized exactly once and, when TT-Metal started
+    // it, the finalizer is registered even when we reject the runtime. The Python bindings release the GIL around
     // barrier / send_bytes / recv_bytes and the host-socket calls, so several Python threads may be
     // inside MPI at once (DFlash relay + collective teardown). That is only legal at
     // MPI_THREAD_MULTIPLE; MPI_Init_thread may succeed while granting a weaker level.
     TT_FATAL(
         provided_thread_level >= MPI_THREAD_MULTIPLE,
         "MPI runtime provided thread level {} but MPI_THREAD_MULTIPLE ({}) is required for concurrent "
-        "host-socket / barrier calls from multiple Python threads",
+        "host-socket / barrier calls from multiple Python threads. Code that initializes MPI before TT-Metal must "
+        "request MPI_THREAD_MULTIPLE",
         provided_thread_level,
         static_cast<int>(MPI_THREAD_MULTIPLE));
 }
@@ -283,22 +307,19 @@ void MPIContext::create(int argc, char** argv) {
     }
 }
 
-const ContextPtr& MPIContext::get_current_world() {
-    if (!current_world_) {
-        // Default initialization of MPIContext if not already initialized
-        MPIContext::create(0, nullptr);
-    }
-    return current_world_;
-}
-
-ContextPtr MPIContext::get_world_context() {
+ContextPtr MPIContext::job_world() const {
+    // Normally created by create(). Still needed when an application initialized MPI itself and installed its
+    // own MPIContext through set_current_world() without ever calling create().
     if (!mpi_job_world_) {
-        if (!current_world_) {
-            MPIContext::create(0, nullptr);
-        }
         mpi_job_world_ = std::make_shared<MPIContext>(MPI_COMM_WORLD);
     }
     return mpi_job_world_;
+}
+
+bool MPIContext::is_runtime_initialized() const {
+    int is_mpi_initialized;
+    MPI_CHECK(MPI_Initialized(&is_mpi_initialized));
+    return is_mpi_initialized != 0;
 }
 
 std::optional<SubcontextId> MPIContext::subcontext_id() const {
@@ -341,19 +362,6 @@ Rank MPIContext::local_to_world_rank(SubcontextId subcontext_id, Rank local_rank
         L.subcontext_sizes[*subcontext_id]);
     // World rank = start of this sub-context's block + offset within that block.
     return Rank{L.world_rank_prefix[*subcontext_id] + *local_rank};
-}
-
-void MPIContext::set_current_world(const ContextPtr& ctx) {
-    TT_FATAL(
-        ctx != nullptr && std::dynamic_pointer_cast<MPIContext>(ctx) != nullptr,
-        "MPIContext::set_current_world: context is not a MPIContext or a nullptr");
-    MPIContext::current_world_ = ctx;
-}
-
-bool MPIContext::is_initialized() {
-    int is_mpi_initialized;
-    MPI_CHECK(MPI_Initialized(&is_mpi_initialized));
-    return is_mpi_initialized != 0;
 }
 
 MPIContext::MPIContext(MPI_Comm comm) : comm_(comm) {
@@ -612,23 +620,86 @@ ContextPtr MPIContext::split(Color color, Key key) const {
     return std::make_shared<MPIContext>(split_comm);
 }
 
-ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+// The string tag MPI_Comm_create_from_group gets: the caller's, then a digest of the members' MPI_COMM_WORLD ranks in
+// list order. Open MPI names the group after the tag, the group's first member and its size alone, so two groups that
+// share those would meet under one name and their creations hang; with the members in the tag, each group's is its own.
+static std::string group_string_tag(std::string_view string_tag, MPI_Group group) {
+    int size = 0;
+    mpi_check(MPI_Group_size(group, &size), "MPI_Group_size");
+    std::vector<int> ranks(static_cast<std::size_t>(size));
+    std::iota(ranks.begin(), ranks.end(), 0);
+    std::vector<int> world_ranks(ranks.size());
+    MPI_Group world_group = MPI_GROUP_NULL;
+    mpi_check(MPI_Comm_group(MPI_COMM_WORLD, &world_group), "MPI_Comm_group");
+    const int rc = MPI_Group_translate_ranks(group, size, ranks.data(), world_group, world_ranks.data());
+    MPI_Group_free(&world_group);
+    mpi_check(rc, "MPI_Group_translate_ranks");
+    std::uint64_t digest = 14695981039346656037ULL;  // FNV-1a over the ranks' bytes
+    for (const int world_rank : world_ranks) {
+        for (int byte = 0; byte < 4; ++byte) {
+            digest ^= (static_cast<std::uint32_t>(world_rank) >> (8 * byte)) & 0xFFU;
+            digest *= 1099511628211ULL;
+        }
+    }
+    return fmt::format("{}#{:016x}", string_tag, digest);
+}
+#endif
+
+ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, std::optional<std::string_view> string_tag) const {
     MPI_Group sub_grp = MPI_GROUP_NULL;
     MPI_Comm sub_comm = MPI_COMM_NULL;
-
     MPI_CHECK(MPI_Group_incl(group_, static_cast<int>(ranks.size()), ranks.data(), &sub_grp));
-    if (MPI_Comm_create_group(comm_, sub_grp, 0 /*tag*/, &sub_comm) != MPI_SUCCESS) {
-        // sub_comm is not valid, we are not in the group
+    const char* call = "MPI_Comm_create_group";
+    int rc = MPI_SUCCESS;
+    if (!string_tag) {
+        rc = MPI_Comm_create_group(comm_, sub_grp, 0 /*tag*/, &sub_comm);
+    } else {
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+        // Through the runtime, not comm_ (see create_sub_context in tt-metalium/experimental/distributed_context.hpp).
+        call = "MPI_Comm_create_from_group";
+        const std::string mpi_tag = group_string_tag(*string_tag, sub_grp);
+        rc = MPI_Comm_create_from_group(sub_grp, mpi_tag.c_str(), MPI_INFO_NULL, MPI_ERRORS_RETURN, &sub_comm);
+#else
         MPI_Group_free(&sub_grp);
-        throw MPIDistributedException(rank(), MPI_ERR_GROUP, "MPI_Comm_create_group failed: not in the group");
-    }
-    if (sub_comm == MPI_COMM_NULL) {
-        // we are not in the group
-        MPI_Group_free(&sub_grp);
-        throw MPIDistributedException(rank(), MPI_ERR_GROUP, "MPI_Comm_create_group returned empty comm");
+        TT_THROW("MPI_Comm_create_from_group is not in this MPI library");
+#endif
     }
     MPI_Group_free(&sub_grp);
+    mpi_check(rc, call);
+    if (sub_comm == MPI_COMM_NULL) {
+        throw MPIDistributedException(rank(), MPI_ERR_GROUP, std::string(call) + " returned empty comm");
+    }
     return std::make_shared<MPIContext>(sub_comm);
+}
+
+ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
+    check_sub_context_ranks(ranks, size(), rank());
+    return make_sub_context(ranks, std::nullopt);
+}
+
+ContextPtr MPIContext::create_tagged_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const {
+    // The same on every rank of the job, so every listed rank refuses alike, before any message.
+    TT_FATAL(
+        supports_tagged_sub_context(),
+        "create_sub_context with a tag needs MPI_Comm_create_from_group (MPI 4 or Open MPI 5) and a job launched by "
+        "mpirun, prterun or tt-run; use create_sub_context(ranks)");
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+    // The caller's tag, '#' and 16 hex digits, and the NUL.
+    static_assert(
+        tt::tt_metal::experimental::DistributedContext::kMaxSubContextTagLength + 18 <= MPI_MAX_STRINGTAG_LEN);
+#endif
+    return make_sub_context(ranks, string_tag);
+}
+
+bool MPIContext::supports_tagged_sub_context() const {
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+    // Open MPI constructs the group through the launcher's runtime, which only PRRTE (mpirun, prterun, tt-run) provides
+    // and marks with PRTE_LAUNCHED: under srun --mpi=pmix, one member is refused and the others wait forever.
+    return std::getenv("PRTE_LAUNCHED") != nullptr;
+#else
+    return false;
+#endif
 }
 
 void MPIContext::translate_ranks_to_other_ctx(

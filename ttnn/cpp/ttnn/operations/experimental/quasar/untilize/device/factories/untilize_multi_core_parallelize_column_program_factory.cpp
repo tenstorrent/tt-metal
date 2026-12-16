@@ -9,15 +9,14 @@
 #include "ttnn/common/constants.hpp"
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim::qsr {
 
@@ -61,9 +60,13 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
         starting_tile = max_tiles;
     }
     ntiles_per_block = untilize_helper::get_largest_divisor(ntiles_per_row, starting_tile);
-    TT_ASSERT(
+    TT_FATAL(
         ntiles_per_row % ntiles_per_block == 0 and ntiles_per_block >= 1 and ntiles_per_block <= ntiles_per_row and
-        ntiles % ntiles_per_block == 0);
+        ntiles % ntiles_per_block == 0,
+        "ntiles_per_block ({}) should be in [1, ntiles_per_row ({})] and divide both ntiles_per_row and ntiles ({})",
+        ntiles_per_block,
+        ntiles_per_row,
+        ntiles);
 
     uint32_t nblocks = (ntiles / ntiles_per_block);
 

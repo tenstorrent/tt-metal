@@ -11,6 +11,9 @@
 
 namespace ttnn {
 
+// The rms_norm default compute config: layer_norm's default, math_approx_mode=false and fp32_dest_acc_en=true with
+// HiFi3 on Wormhole and HiFi4 elsewhere.
+// rms_norm uses bf16 accumulation in two cases: with a ROW_MAJOR weight or bias, and with subblock_w > 4.
 DeviceComputeKernelConfig rmsnorm_default_compute_config(tt::ARCH arch);
 
 Tensor rms_norm(

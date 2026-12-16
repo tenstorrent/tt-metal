@@ -8,17 +8,17 @@
 #include <tuple>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/tensor/host_tensor.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
-#include <tt-metalium/tensor/tensor_apis.hpp>
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
-#include <tt-metalium/tensor/spec/layout/page_config.hpp>
-#include <tt-metalium/tensor/tensor_types.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/shape.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
 
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "common_tensor_test_utils.hpp"
@@ -53,8 +53,8 @@ TEST_P(CreateTensorTest, Tile) {
     std::vector<bfloat16> host_data(input_shape.volume(), bfloat16(1.0f));
 
     auto host_tensor = HostTensor::from_vector(host_data, tensor_spec);
-    auto device_tensor = mesh_device_->mesh_command_queue().enqueue_write_tensor(host_tensor);
-    auto readback_tensor = mesh_device_->mesh_command_queue().enqueue_read_tensor(device_tensor);
+    auto device_tensor = mesh_device_->mesh_command_queue(0).enqueue_write_tensor(host_tensor);
+    auto readback_tensor = mesh_device_->mesh_command_queue(0).enqueue_read_tensor(device_tensor);
 
     auto readback_data = readback_tensor.to_vector<bfloat16>();
 

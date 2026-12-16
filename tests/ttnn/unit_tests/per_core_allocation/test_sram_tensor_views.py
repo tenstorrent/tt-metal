@@ -44,7 +44,7 @@ def _read(tensor):
 def _view(mesh, spec, owner, placements):
     """Describe the remaining owned bytes after each view offset."""
     core_count = owner.memory_config().shard_spec.grid.num_cores()
-    size = owner.spec.compute_consumed_memory_bytes_per_bank(ttnn.get_l1_alignment(), core_count)
+    size = owner.spec.compute_consumed_memory_bytes_per_bank(ttnn.get_l1_alignment(mesh), core_count)
     spans = _memory(
         [(coord, core, _address(owner, coord, core) + offset, size - offset) for coord, core, offset in placements]
     )
@@ -117,7 +117,7 @@ def test_view_rejects_span_that_fits_payload_but_not_padding(per_core_mesh_devic
     coord, core = ttnn.MeshCoordinate(0, 0), ttnn.CoreCoord(0, 0)
     owner = _owner(mesh, core)
     spec = _spec([core], 17)
-    footprint = spec.compute_consumed_memory_bytes_per_bank(ttnn.get_l1_alignment(), 1)
+    footprint = spec.compute_consumed_memory_bytes_per_bank(ttnn.get_l1_alignment(mesh), 1)
     assert footprint > 17
     with expect_error(RuntimeError, "padded tensor footprint exceeds supplied span"):
         ttnn.experimental_create_sram_tensor_view(
@@ -143,7 +143,7 @@ def test_nested_view_preserves_address_and_geometry(per_core_mesh_device):
     assert _address(view, coord, core) == _address(owner, coord, core) + 256
     nested = _view(mesh, _spec([core], 64), view, [(coord, core, 64)])
     assert _address(nested, coord, core) == _address(owner, coord, core) + 320
-    assert nested.spec.compute_consumed_memory_bytes_per_bank(ttnn.get_l1_alignment(), 1) == 64
+    assert nested.spec.compute_consumed_memory_bytes_per_bank(ttnn.get_l1_alignment(mesh), 1) == 64
 
 
 def test_lockstep_view_requires_one_address(per_core_mesh_device, expect_error):
@@ -260,7 +260,7 @@ def test_allocation_only_views_narrow_writes_and_lifetime(mesh_device):
     occupied = ttnn.experimental_get_l1_occupied_ranges(mesh, coord, core)
     spec = _spec([core], 17)
     view = _view(mesh, spec, owner, [(coord, core, 256)])
-    footprint = spec.compute_consumed_memory_bytes_per_bank(ttnn.get_l1_alignment(), 1)
+    footprint = spec.compute_consumed_memory_bytes_per_bank(ttnn.get_l1_alignment(mesh), 1)
     assert view.spec == spec
     upload(torch.full((1, 17), 7, dtype=torch.uint8), view)
     data = _read(owner).reshape(-1)
@@ -303,7 +303,7 @@ def test_semaphore_rejects_invalid_addresses_before_writing(per_core_mesh_device
         (0, "outside allocatable L1"),
         (address + 1, "must be aligned"),
         (2**32, "outside allocatable L1"),
-        (2**64 - ttnn.get_l1_alignment(), "outside allocatable L1"),
+        (2**64 - ttnn.get_l1_alignment(mesh), "outside allocatable L1"),
     ):
         with expect_error(RuntimeError, message):
             ttnn.experimental_create_global_semaphore_at_address(mesh, grid, 37, ttnn.BufferType.L1, invalid)
@@ -317,7 +317,7 @@ def test_semaphore_rejects_invalid_addresses_before_writing(per_core_mesh_device
     data = _read(owner).reshape(-1)
     assert torch.all(data[:256] == 0)
     assert data[256:260].tolist() == [37, 0, 0, 0]
-    assert torch.all(data[256 + ttnn.get_l1_alignment() :] == 0)
+    assert torch.all(data[256 + ttnn.get_l1_alignment(mesh) :] == 0)
     assert ttnn.experimental_get_l1_occupied_ranges(mesh, coord, core) == occupied
     del sem
     assert ttnn.experimental_get_l1_occupied_ranges(mesh, coord, core) == occupied

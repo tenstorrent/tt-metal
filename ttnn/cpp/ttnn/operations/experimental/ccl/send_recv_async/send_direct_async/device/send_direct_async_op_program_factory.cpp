@@ -11,10 +11,10 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
 #include "ttnn/operations/experimental/ccl/send_recv_async/send_recv_utils.hpp"
 
@@ -183,7 +183,7 @@ ProgramDescriptor SendDirectAsyncProgramFactory::create_descriptor(
         }}},
     });
 
-    const auto input_accessor_args = tt::tt_metal::TensorAccessorArgs(*input_tensor.buffer());
+    const auto input_accessor_args = tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor());
     auto compile_time_args = input_accessor_args.get_compile_time_args();
 
     std::vector<uint32_t> reader_compile_args = {

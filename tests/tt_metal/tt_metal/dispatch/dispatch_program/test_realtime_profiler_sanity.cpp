@@ -31,15 +31,15 @@
 #include <gtest/gtest.h>
 
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/dispatch_core_common.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/experimental/realtime_profiler.hpp>
 
 namespace tt::tt_metal {
@@ -115,7 +115,7 @@ void enqueue_sanity_program(
 
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, /*blocking=*/false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, /*blocking=*/false);
 }
 
 TEST(RealtimeProfilerSanity, FiveProgramsBackToBack) {
@@ -320,7 +320,7 @@ TEST(RealtimeProfilerSanity, LastProgramRecordDeliveredOnFinish) {
         enqueue_sanity_program(mesh_device, i + 1, all_cores);
     }
 
-    distributed::Finish(mesh_device->mesh_command_queue());
+    distributed::Finish(mesh_device->mesh_command_queue(0));
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     UnregisterProgramRealtimeProfilerCallback(handle);
 

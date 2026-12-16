@@ -13,15 +13,16 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed_context.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 
 #include "ttnn/distributed/distributed_tensor.hpp"
+#include "ttnn/services/stream_counter.hpp"
 #include "ttnn/tensor/d2d_stage_gate.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -51,6 +52,8 @@ struct D2DStageGateDescriptor {
     tt::tt_fabric::FabricNodeId fabric_node_id{tt::tt_fabric::MeshId{0}, 0};
     tt::tt_metal::CoreCoord service_core_noc;  // virtual NoC coords
     tt::tt_metal::DeviceAddr gate_base_addr = 0;
+    // Spacing between gates: the device's L1 alignment, so any NoC write can open one.
+    uint32_t gate_stride_bytes = 0;
 
     // L1 address of gate i's uint32.
     tt::tt_metal::DeviceAddr gate_addr(uint32_t gate) const;
@@ -174,6 +177,13 @@ struct D2DStreamConfig {
     // Both sides must match. Needs a 2D fabric, share_fabric_links and no stage_gate.
     // TT_METAL_FABRIC_DISABLE_INTERMESH_VC=1 turns it on for every stream.
     bool relay = false;
+
+    // Relay mode, receiver side: whether this process builds another D2D service on the same mesh after this
+    // receiver, as a middle pipeline stage builds its outbound sender after its inbound receiver. Then each entry
+    // relay takes a second forward lane only while another link of that direction stays free, so the later
+    // service still finds a router (two services on one chip cannot share one). A terminal stage builds no
+    // later service: it sets false, and its entry relays take every lane they can use.
+    bool reserve_links_for_later_service = true;
 };
 
 // Identifies the two endpoints of a MULTI-HOST D2D pair and the communicator the
@@ -229,6 +239,10 @@ public:
     // convert via worker_core_from_logical_core before using as a NoC target.
     tt::tt_metal::CoreCoord get_service_core(const tt::tt_metal::distributed::MeshCoordinate& coord) const;
 
+    // Whether the service covers this coordinate (its mapper's topology holds it). A service built over a row
+    // block of its mesh covers only those rows.
+    bool has_coord(const tt::tt_metal::distributed::MeshCoordinate& coord) const;
+
     // Fabric lanes this coord's sender runs: min(Config::max_sender_lanes, forwarding
     // links toward the receiver that no other D2D service on the chip holds).
     uint32_t get_num_lanes(const tt::tt_metal::distributed::MeshCoordinate& coord) const;
@@ -248,6 +262,16 @@ public:
     // drain. Per-coord because each device's service core is independent.
     // TT_FATALs if metadata was not configured (Config::metadata_size_bytes == 0).
     tt::tt_metal::DeviceAddr get_metadata_addr(const tt::tt_metal::distributed::MeshCoordinate& coord) const;
+
+    // Every coordinate's data_ready counter, service core and metadata buffer (no control words).
+    std::shared_ptr<const tt::tt_metal::StreamSenderCoordTable> get_sender_coord_table() const;
+
+    // This coord's output counters. produced is the data_ready counter: one step is every worker's inc for a
+    // transfer. pushed is consumed_sem on the first worker core: the service multicasts 1 per drained transfer.
+    // forwarded is the bytes_acked word in the socket config: the receiver adds 1 per consumed transfer.
+    // In relay mode the exit relay credits bytes_acked, and an exit chip's forwarded is its slot's cable_acked word.
+    tt::tt_metal::StreamOutputCounters get_output_counters(
+        const tt::tt_metal::distributed::MeshCoordinate& coord) const;
 
     // Echo of Config::metadata_size_bytes (0 = metadata disabled).
     uint32_t get_metadata_size_bytes() const;
@@ -313,6 +337,10 @@ public:
     // convert via worker_core_from_logical_core before using as a NoC target.
     tt::tt_metal::CoreCoord get_service_core(const tt::tt_metal::distributed::MeshCoordinate& coord) const;
 
+    // Whether the service covers this coordinate (its mapper's topology holds it). A service built over a row
+    // block of its mesh covers only those rows.
+    bool has_coord(const tt::tt_metal::distributed::MeshCoordinate& coord) const;
+
     // Worker-L1 GlobalSemaphore. Receiver workers spin on the local copy each
     // iter; the service kernel multicast-incs after the transfer has landed.
     // Same address across (device, worker core).
@@ -327,6 +355,11 @@ public:
     // after each transfer lands. Same address across the mesh. TT_FATALs if
     // metadata was not configured (Config::metadata_size_bytes == 0).
     tt::tt_metal::DeviceAddr get_metadata_addr() const;
+
+    // This coord's input counters. arrived is the bytes_sent word in the socket config: each sender lane adds 1 per
+    // landed transfer. consumed is the consumed counter: one step is every worker's inc for a transfer.
+    // In relay mode the entry relay feeds bytes_sent, and an entry chip's arrived is its slot's relay arrived word.
+    tt::tt_metal::StreamInputCounters get_input_counters(const tt::tt_metal::distributed::MeshCoordinate& coord) const;
 
     // Fabric-link lease — receiver-side mirror of the sender's (only meaningful when
     // Config::share_fabric_links == true; TT_FATALs otherwise). The receiver kernel

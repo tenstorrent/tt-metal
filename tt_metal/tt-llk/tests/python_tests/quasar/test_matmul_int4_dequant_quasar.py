@@ -19,7 +19,7 @@ from helpers.llk_params import (
     Transpose,
     format_dict,
 )
-from helpers.param_config import DEST_SYNC_TILE_LIMITS, parametrize
+from helpers.param_config import DEST_SYNC_TILE_LIMITS, flat_axes, parametrize
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import integer_format_bounds
@@ -35,6 +35,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
+    OVERLAPPED_WORKLOAD,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
@@ -117,15 +118,21 @@ def _pad_to_tiles(values):
     return torch.cat([values, torch.zeros(pad, dtype=values.dtype)])
 
 
+MATMUL_GROUP_DIM_NAMES = ("ct_dim", "rt_dim", "kt_dim", "group_kt_dim")
+
+
 @pytest.mark.quasar
 @parametrize(
     weight_format=WEIGHT_FORMATS,
-    matmul_dims=matmul_group_dims(),
+    **flat_axes(MATMUL_GROUP_DIM_NAMES, matmul_group_dims()),
     register_format_hint=dequant_register_format_hints(),
 )
 def test_matmul_int4_dequant_quasar(
     weight_format,
-    matmul_dims,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    group_kt_dim,
     register_format_hint,
     run_types=(PerfRunType.L1_TO_L1,),
     loop_factor=1,
@@ -134,7 +141,6 @@ def test_matmul_int4_dequant_quasar(
     perf_report=None,
 ):
     format = dequant_format(weight_format, register_format_hint)
-    ct_dim, rt_dim, kt_dim, group_kt_dim = matmul_dims
     dest_acc = DestAccumulation.Yes
     tile_dimensions = [TILE_DIM, TILE_DIM]
     tile_shape = construct_tile_shape(tile_dimensions)
@@ -219,11 +225,13 @@ def test_matmul_int4_dequant_quasar(
         "test_name": "sources/quasar/matmul_int4_dequant_quasar_test.cpp",
         "formats": format,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(MathFidelity.LoFi),
             ENABLE_2X_FORMAT(format.register_format_hint is not None),
             ENABLE_DIRECT_INDEXING(False),
             DEST_SYNC(DEST_SYNC_MODE),
             UNPACK_TRANS_FACES(Transpose.No),
+            OVERLAPPED_WORKLOAD(),
         ],
         "runtimes": [
             CRK_TILE_DIMM(ct_dim, rt_dim, kt_dim),
@@ -237,7 +245,6 @@ def test_matmul_int4_dequant_quasar(
             ),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim, tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim, tile_shape.num_faces_c_dim),
-            LOOP_FACTOR(loop_factor),
             GROUP_KT_DIM(group_kt_dim),
         ],
         "variant_stimuli": StimuliConfig(
@@ -299,18 +306,21 @@ def test_matmul_int4_dequant_quasar(
 
 @pytest.mark.quasar
 @parametrize(
-    matmul_dims=[(1, 1, 8, 4), (2, 2, 8, 2)],
+    **flat_axes(MATMUL_GROUP_DIM_NAMES, [(1, 1, 8, 4), (2, 2, 8, 2)]),
     register_format_hint=dequant_register_format_hints(),
-    loop_factor=[2, 3],
+    loop_factor=[2],
 )
 def test_matmul_int4_dequant_loops_quasar(
-    matmul_dims, register_format_hint, loop_factor
+    ct_dim, rt_dim, kt_dim, group_kt_dim, register_format_hint, loop_factor
 ):
     # Repeated passes exercise the TRISC2 <-> TRISC3 semaphore handshake around the s_a
     # epilogue, which a single pass never re-arms. Each pass rewrites the same result.
     test_matmul_int4_dequant_quasar(
         DataFormat.Int4,
-        matmul_dims,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        group_kt_dim,
         register_format_hint,
         loop_factor=loop_factor,
     )

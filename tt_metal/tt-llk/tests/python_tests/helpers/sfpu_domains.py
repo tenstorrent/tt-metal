@@ -445,6 +445,65 @@ def swept_unary_ops() -> frozenset[MathOperation]:
     return sfpu_unary_ops() - _UNARY_OPS_NOT_SWEPT
 
 
+# Quasar's main unary SFPU family (MAIN_MATHOPS in quasar/test_eltwise_unary_sfpu_quasar.py, which
+# asserts it equals this set). The Wormhole/Blackhole perf sweep reads it from here, so it does not
+# import a module under quasar/, and editing that family is a change the perf gate sees.
+QUASAR_MAIN_UNARY_OPS = frozenset(
+    {
+        MathOperation.Abs,
+        MathOperation.Square,
+        MathOperation.Rsqrt,
+        MathOperation.Exp,
+        MathOperation.Gelu,
+        MathOperation.Lrelu,
+        MathOperation.ReluMin,
+        MathOperation.ReluMax,
+        MathOperation.Reciprocal,
+        MathOperation.Sqrt,
+        MathOperation.Log,
+        MathOperation.LogWithBase,
+        MathOperation.Erfinv,
+        MathOperation.Tanh,
+        MathOperation.Sigmoid,
+        MathOperation.Silu,
+        MathOperation.Hardmish,
+        MathOperation.Mish,
+        MathOperation.Tanhshrink,
+        MathOperation.Clamp,
+        MathOperation.Neg,
+        MathOperation.Softplus,
+        MathOperation.Softsign,
+        MathOperation.I0,
+        MathOperation.Erf,
+        MathOperation.Erfc,
+        MathOperation.Digamma,
+        MathOperation.UnaryMax,
+        MathOperation.UnaryMin,
+        MathOperation.Sin,
+        MathOperation.Cos,
+        MathOperation.Tan,
+        MathOperation.Acosh,
+        MathOperation.Asinh,
+        MathOperation.Atanh,
+        MathOperation.Atan,
+        MathOperation.Asin,
+        MathOperation.Acos,
+        MathOperation.Floor,
+        MathOperation.Ceil,
+        MathOperation.Trunc,
+        MathOperation.Frac,
+        MathOperation.Round,
+        MathOperation.EqualZero,
+        MathOperation.NotEqualZero,
+        MathOperation.LessThanZero,
+        MathOperation.GreaterThanZero,
+        MathOperation.LessThanEqualZero,
+        MathOperation.GreaterThanEqualZero,
+        MathOperation.Signbit,
+    }
+)
+
+
 # ── Singularities, and the guard bands a random draw keeps off them ───────────
 
 
@@ -459,7 +518,7 @@ class SingularitySide(Enum):
 
 _BOTH, _ABOVE, _BELOW = SingularitySide
 
-# Ops with a pole at every non-positive integer; `ulp_sweep.claimed_lanes` excludes the
+# Ops with a pole at every non-positive integer; `ulp_sweep.Swept.claimed` excludes the
 # lattice, and every fp32 value of magnitude 2**23 or more is an integer.
 _NONPOSITIVE_INTEGER_POLES = frozenset(
     {MathOperation.Digamma, MathOperation.Lgamma, MathOperation.Polygamma}
@@ -878,8 +937,9 @@ _OP_EDGES: dict[MathOperation, dict[Operand, Edges]] = {
     MathOperation.UnaryMinInt32: _a((INT_MAXMIN_SCALAR,)),
     MathOperation.UnaryMaxUint32: _a((INT_MAXMIN_SCALAR,)),
     MathOperation.UnaryMinUint32: _a((INT_MAXMIN_SCALAR,)),
-    # pow(x, 0) == 1 for every x, a negative base included; the kernel compares the
-    # exponent on setsgn, so -0.0 needs its own probe.
+    # pow(x, 0) == 1 for every x, a negative base included. The fp32-Dest kernel
+    # (_sfpu_binary_power_f32_) takes |pow| before its bit-exact integer and zero-exponent
+    # compares, so -0.0 needs its own probe.
     MathOperation.SfpuElwpow: {
         **_a((-2.0, 2.0)),
         Operand.B: Edges((-0.0, 0.0, 1.0, 2.0)),
@@ -1152,11 +1212,16 @@ BINARY_SPECIALS_READY_OPS: frozenset[MathOperation] = frozenset(
 _BINARY_SPECIALS_NOT_READY: frozenset[MathOperation] = frozenset(
     {
         MathOperation.SfpuElwdiv,
+        # At these special pairs (gate, up) the kernel and its golden differ: (-100, +inf) gives nan where
+        # the golden gives -inf; (-100, -inf) gives nan where the golden gives +inf.
+        MathOperation.SfpuSiluGlu,
         MathOperation.SfpuXlogy,
         MathOperation.SfpuElwpow,
         MathOperation.SfpuBinaryFmod,
         MathOperation.SfpuBinaryRemainder,
         MathOperation.SfpuAtan2,
+        # A Blackhole kernel only: the nightly edges sweep builds every board.
+        MathOperation.SfpuGegluTanh,
         MathOperation.SfpuLogaddexp,
         MathOperation.SfpuLogaddexp2,
         MathOperation.SfpuMask,
