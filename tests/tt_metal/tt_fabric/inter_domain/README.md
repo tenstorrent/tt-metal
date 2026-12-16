@@ -101,6 +101,23 @@ The failure and cleanup cases are the `InterDomainCleanup` suite in
 ranks on the launching host: the two domains, numbered 1 (devices A) and 2 (devices B), step together through files in
 `$OUT/rendezvous`, not MPI. Domain 2 plays the failed domain unless `TT_INTER_DOMAIN_FAILED_ID` says otherwise.
 
+A filter of several cleanup cases, for example `TEST='InterDomainCleanup.*'`, runs them in one invocation, each with the
+result it has alone after a board reset. Set `TIMEOUT` for the whole set.
+
+- Each case opens its domain fresh. The two processes meet at the case's `start` step before either opens, so the
+  peer's previous case has closed its domain, however it ended.
+- After opening and before the peer can act, each case checks every inter-domain port's control block (state DRAIN,
+  every other word 0) and every exit table (all 0); otherwise it fails with "the board was not clean".
+- A case whose body ends early (fatal failure, exception, skip) writes `left`, naming its last step and why. The peer,
+  waiting at a step of the same case, fails it with that message within one 50 ms poll.
+- A case always closes its domain. Work still enqueued is unblocked first: holds released, the domain's routers
+  resumed and forced to DRAIN. Work that does not finish even then ends the process: it writes `exit`, the peer fails
+  each remaining case at its start, and the launcher prints `rank <r> did not run: <cases>`.
+- Rendezvous files are `d<domain>.<n>.<case>.<step>`, where `<n>` counts the cases the process started before this
+  one, and `d<domain>.exit`.
+
+`SHUFFLE_SEED` runs the selected cases in a shuffled order both processes share, to find order dependence.
+
 Before traffic starts, each rank reports whether its local connections succeeded. The two domains combine those
 results and fail the case if any rank reports a failure. The connection result deadline allows an additional
 35 seconds per selected cable for a peer’s connect and abort calls. The overall job timeout still applies.
@@ -116,6 +133,7 @@ results and fail the case if any rank reports a failure. The connection result d
 | `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds for ordinary traffic cases. Lifecycle cases have fixed lengths. |
 | `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Seconds per wait for received data, idle routers or a peer lifecycle event, including the wait for a mesh to reopen. |
 | `TT_INTER_DOMAIN_FAILED_ID` | `2` | `InterDomainCleanup`: the domain (1 or 2) that plays the failed one. |
+| `SHUFFLE_SEED` | unset | 1 to 99999: both processes run the selected cases shuffled with this seed (`--gtest_shuffle --gtest_random_seed`). |
 | `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
 | `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
 | `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`, reused across runs. Two runs at once on one host need different roots, and with `--hosts` the root must be at the same path on every host. |
@@ -192,7 +210,8 @@ A run passes only if all of these hold:
    check traffic in rounds 0 and 1 with sequences 1 and 2 respectively.
 
 On failure the script prints the failing ranks (`failed rank <r>: domain .. mesh .. (host rank .., devices ..)`),
-untagged `tt-run` output, and both domain logs. Files in `<OUT>`:
+untagged `tt-run` output, and both domain logs. A selected case a rank never started is listed as
+`rank <r> did not run: <cases>`. Files in `<OUT>`:
 
 | File | Contents |
 | --- | --- |

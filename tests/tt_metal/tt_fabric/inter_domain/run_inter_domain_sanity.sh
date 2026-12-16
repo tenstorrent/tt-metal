@@ -21,7 +21,10 @@
 # TEST selects a case of InterDomain, or with its suite one of another, e.g. TEST=InterDomainCleanup.CleanupIdle.
 # Cleanup tests require one process per domain, all on this host; they number the domains 1 (A) and 2 (B).
 # TT_INTER_DOMAIN_FAILED_ID selects the simulated failed domain (default 2).
+# A filter of several cleanup tests runs them in one invocation, each independent of the ones before it, e.g.
+# TEST='InterDomainCleanup.*'. SHUFFLE_SEED=<1 to 99999> runs the selected tests in an order both processes share.
 # A successful run requires both domains to execute at least one test and pass every selected test.
+# A selected test that a rank never started is reported as not run.
 set -u
 usage="usage: $0 [--hosts <host,...>] <devices A> <devices B> [MGD A] [MGD B]"
 HOSTS=""
@@ -63,9 +66,28 @@ if [[ $TEST == *.* ]]; then
 else
     filter="InterDomain.$TEST"
 fi
+if ! listing=$("$BIN" --gtest_list_tests "--gtest_filter=$filter" 2>&1); then
+    echo "listing the tests $filter selects failed: $listing" >&2
+    exit 2
+fi
+selected=$(awk '
+    /^[[:alnum:]_\/]+\.( |$)/ { suite = $1 }
+    /^  [[:alnum:]_\/]+( |$)/ && suite !~ /^DISABLED_/ && $1 !~ /^DISABLED_/ { print suite $1 }
+' <<< "$listing" | LC_ALL=C sort -u)
 # AllAtOnce reads each router's packet count, which routers keep only when built with bandwidth telemetry
-if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
+# (InterDomain cases only: other suites build their routers as they do run alone)
+if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && $'\n'$selected == *$'\n'InterDomain.* &&
+      ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
     export TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH"
+fi
+gtest_args=("--gtest_filter=$filter")
+if [[ -n ${SHUFFLE_SEED:-} ]]; then
+    # gtest seeds 0 from the clock, so each process would pick its own order
+    if [[ ! $SHUFFLE_SEED =~ ^[0-9]{1,5}$ ]] || (( 10#$SHUFFLE_SEED == 0 )); then
+        echo "SHUFFLE_SEED=$SHUFFLE_SEED: a seed is 1 to 99999" >&2
+        exit 2
+    fi
+    gtest_args+=(--gtest_shuffle "--gtest_random_seed=$((10#$SHUFFLE_SEED))")
 fi
 
 export TT_METAL_FABRIC_GRAPH_BUILDER=1
@@ -169,7 +191,7 @@ cmd+=(
     --mpi-args "$mpi_args"
     "$BIN"
     --
-    "--gtest_filter=$filter"
+    "${gtest_args[@]}"
 )
 
 # tt-triage reads this host's devices only, so ranks placed elsewhere are left out.
@@ -282,6 +304,17 @@ for r in "${!world_dom[@]}"; do
         END { exit (failed || !passed || pending != "") }
     ' "$OUT/r$r.log") || [[ $r != 0 && $cases != "$first_cases" ]]; then
         echo "rank $r failed verification for $filter" >&2
+        seen_failed[$r]=1
+        if (( rc == 0 )); then
+            rc=1
+        fi
+    fi
+    not_run=$(LC_ALL=C comm -23 <(printf '%s\n' "$selected") <(awk '
+        { gsub(/\033\[[0-9;]*m/, "") }
+        match($0, /\[ *RUN *\] [^ ]+/) { s = substr($0, RSTART, RLENGTH); sub(/^.*\] /, "", s); print s }
+    ' "$OUT/r$r.log" | LC_ALL=C sort -u))
+    if [[ -n $not_run ]]; then
+        echo "rank $r did not run: $(paste -sd' ' <<< "$not_run")" >&2
         seen_failed[$r]=1
         if (( rc == 0 )); then
             rc=1
