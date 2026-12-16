@@ -123,3 +123,17 @@ TEST_F(MeshWatcherFixture, QuasarWatcherInlineWriteByteEnableAihwe6388) {
         },
         this->devices_[0]);
 }
+
+// AIHWE-4616, AIHWE-6502: a snooped write can be overwritten by a dirty L2 eviction, and one whose byte strobe does not
+// start on a 16 B boundary gets the wrong TileLink size.
+// Checks that a packet tag without snoop is accepted and one with snoop trips a watcher assert.
+TEST_F(MeshWatcherFixture, QuasarWatcherSnoopPacketTagAihwe4616Aihwe6502) {
+    if (!is_quasar()) {
+        GTEST_SKIP() << "Quasar-only check";
+    }
+    this->RunTestOnDevice(
+        [](MeshWatcherFixture* f, std::shared_ptr<distributed::MeshDevice> d) {
+            run_errata_check(f, d, "ERRATA_AIHWE_4616_6502_SNOOP_TAG");
+        },
+        this->devices_[0]);
+}

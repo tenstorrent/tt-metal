@@ -102,7 +102,9 @@ enum class NocVcs : uint8_t {
 
 /* Packet tags (PACKET_TAGS register / fast-issue flags) */
 struct PacketTags {
-    /* Destination NIU snoops its cache */
+    /* Destination NIU snoops its cache. Must stay false (watcher ASSERT): a dirty L2 eviction can overwrite a
+     * snooped write when the tile's snoop TL master has inline writes disabled (AIHWE-4616), and a snooped write
+     * whose byte strobe does not start on a 16 B boundary gets the wrong TileLink size (AIHWE-6502). */
     bool snoop = false;
     /* Destination NIU commits all parts of a flit before committing the next packet */
     bool flush = false;
@@ -206,6 +208,7 @@ inline __attribute__((always_inline)) TT_ROCC_CMD_BUF_MISC_reg_u noc_transfer_mi
 
 /* Flag bits [63:60] of the rs2 operand of the fast-issue (read2/write2/inline-addr) instructions */
 inline __attribute__((always_inline)) uint64_t fast_issue_flags(bool has_xy, bool posted, PacketTags tags) {
+    ASSERT(!tags.snoop);  // AIHWE-4616, AIHWE-6502: see PacketTags::snoop
     return (static_cast<uint64_t>(has_xy) << 60) | (static_cast<uint64_t>(posted) << 61) |
            (static_cast<uint64_t>(tags.snoop) << 62) | (static_cast<uint64_t>(tags.flush) << 63);
 }
@@ -541,6 +544,7 @@ inline __attribute__((always_inline)) void setup_max_bytes_in_packet_cmdbuf(uint
  */
 template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void setup_packet_tags_cmdbuf(PacketTags tags) {
+    ASSERT(!tags.snoop);  // AIHWE-4616, AIHWE-6502: see PacketTags::snoop
     TT_ROCC_CMD_BUF_PACKET_TAGS_reg_u packet_tags;
     packet_tags.val = TT_ROCC_CMD_BUF_PACKET_TAGS_REG_DEFAULT;
 
@@ -2651,6 +2655,7 @@ inline __attribute__((always_inline)) uint32_t swap_trid_reg_cmdbuf(uint32_t new
 }
 
 inline __attribute__((always_inline)) void setup_packet_tags_reg_cmdbuf(PacketTags tags) {
+    ASSERT(!tags.snoop);  // AIHWE-4616, AIHWE-6502: see PacketTags::snoop
     TT_ROCC_CMD_BUF_PACKET_TAGS_reg_u packet_tags;
     packet_tags.val = TT_ROCC_CMD_BUF_PACKET_TAGS_REG_DEFAULT;
 

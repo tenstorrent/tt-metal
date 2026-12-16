@@ -370,6 +370,7 @@ inline __attribute__((always_inline)) void noc_set_packet_tags(bool snoop, bool 
     static_assert(
         cmd_buf == OVERLAY_WR_CMD_BUF || cmd_buf == OVERLAY_RD_CMD_BUF,
         "packet tags are only defined for the full command buffers (0/1)");
+    ASSERT(!snoop);  // AIHWE-4616, AIHWE-6502: see overlay::PacketTags::snoop
     TT_ROCC_CMD_BUF_PACKET_TAGS_reg_u tags;
     tags.val = 0;
     tags.f.snoop_bit = snoop;

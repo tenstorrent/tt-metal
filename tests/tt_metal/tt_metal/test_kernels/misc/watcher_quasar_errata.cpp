@@ -20,6 +20,9 @@ void kernel_main() {
 #if defined(ERRATA_AIHWE_6388_INLINE_WRITE_BYTE_ENABLE)
     noc_inline_dw_write(get_noc_addr(scratch), 0xA5A5A5A5, trip ? 0x3 : 0xF);
     noc_async_write_barrier();
+#elif defined(ERRATA_AIHWE_4616_6502_SNOOP_TAG)
+    overlay::setup_packet_tags_cmdbuf<overlay::CMDBUF_0>({.snoop = trip != 0});
+    overlay::setup_packet_tags_cmdbuf<overlay::CMDBUF_0>({});
 #else
 #error "watcher_quasar_errata.cpp: no ERRATA_* define selected"
 #endif
