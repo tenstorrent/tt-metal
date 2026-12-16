@@ -614,9 +614,8 @@ class VaeAttention(Module):
             assert ctx.ccl_manager is not None
 
         # The token count follows the image size, so with runtime_shape the
-        # projections take one matmul config for every row count where
-        # _ROW_INDEPENDENT_CONFIGS has their shape. The table holds only FLUX.2's
-        # shapes.
+        # projections take one matmul config for every row count. Their shapes
+        # are in _ROW_INDEPENDENT_SHARED_CONFIGS.
         linear_args = dict(
             mesh_axis=ctx.tp_axis,
             mesh_device=ctx.device,
