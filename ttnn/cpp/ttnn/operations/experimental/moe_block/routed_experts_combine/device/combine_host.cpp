@@ -268,7 +268,7 @@ std::tuple<uint32_t, bool, uint32_t, uint32_t, uint32_t, uint32_t> combine_choic
 
 CreditPolicy credit_policy(
     uint32_t N, uint32_t landing_slots_per_source, bool shared_landing, std::optional<uint32_t> batch) {
-    // A source chip gets its landing-slot credits back (and idle snapshots go out) every b consumed rows:
+    // Batch b pending credits per source snapshot, including any initial grants.
     // - > 16 chips (a Galaxy): 8, or 6 us old - with 31 sources the snapshots' own traffic counts;
     // - 16 chips (a Galaxy's 4x4 sub-torus) with landing rings (each source its own receive slots): 4 - with the ports
     //   spread over the core columns (port_placement.cpp) the rows drain fast enough that a batch of 8 holds the

@@ -9,12 +9,11 @@
 //  - reads the device plan (DRAM) and the landed rows over NoC 0: the L1 hand-off ring the flat expert's y writers
 //    fill, the N - 1 per-source landing rings in its L1 (landing on the flat expert cores: in their L1), trailer-polled
 //  - pushes each row + its gate weight + a meta page to the compute (cb_row / cb_w / cb_meta), then an end marker
-//  - returns a credit (or shared_landing: a slot grant) per taken row to the home port facing its source (RET / MISC)
+//  - issues ring credits or shared slot grants to the home port facing each source (RET / MISC)
 //  - zeroes this core's state per call; accumulator 0 is the chip's zero gate (combine_zero_gate.hpp)
 
-// Accumulator reader: its local rows (the L1 hand-off ring) and its N - 1 rings (one per source chip, each up to this
-// call's count in the device plan); a consumed slot is one credit, counted on the port that faces the row's source on
-// this accumulator's link to it (that port sends the credits back). Each row goes to the compute with its gate weight.
+// The accumulator reads the local hand-off ring and up to N - 1 source rings. It sends one credit per remote
+// row over the call, including any credits issued at setup. Each row goes to compute with its gate weight.
 // It also zeroes this core's state for the call (combine_zero_gate.hpp); accumulator 0's reader is its chip's gate.
 // shared_landing (the shared landing pool): no rings - the pool's slots granted to sources by id (grants_per_source
 // grants outstanding a source at most), each grant written into the home port's grant ring (grant_ids_offset: per
@@ -187,6 +186,14 @@ void kernel_main() {
     const uint32_t calls_ = misc[fmt::kMiscAccCalls] + 1;
     misc[fmt::kMiscAccCalls] = calls_;
     const uint32_t tag = (calls_ - 1) % 255 + 1;
+    // Of d initially empty slots, grant min(early, d) explicitly. The sender
+    // deducts these from its initial allowance. The total sent over the call stays
+    // exactly want[k]. A credit can never enable overwriting a live slot.
+    constexpr uint32_t early = combine_options::early_ring_credits;
+    auto credit = [&](uint32_t k, uint32_t n) {
+        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + RET + 4 * (k * AP + me)), n);
+        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + MISC + 4 * (MRTOT + k)), n);
+    };
     uint32_t rbase[N], rdep[N], t0[N];
     {
         uint32_t nz = 0, tw = 0;
@@ -241,6 +248,11 @@ void kernel_main() {
                     noc_inline_dw_write(
                         get_noc_addr(px[k], py[k], area + LAYO + 4 * (k * AP + me)),
                         fmt::ring_layout(tag, rbase[k], d));
+                    if constexpr (early > 0) {
+                        if (d) {
+                            credit(k, d < early ? d : early);
+                        }
+                    }
                 }
             }
         }
@@ -367,6 +379,20 @@ void kernel_main() {
         }
         return true;
     };
+    auto consumed = [&](uint32_t k, uint32_t n) {
+        if constexpr (early > 0) {
+            // want has already been decremented by n. Only the prefix
+            // before the last prepaid rows needs a new credit.
+            const uint32_t lead = rdep[k] < early ? rdep[k] : early;
+            if (want[k] + n <= lead) {
+                return;
+            }
+            if (want[k] < lead) {
+                n -= lead - want[k];
+            }
+        }
+        credit(k, n);
+    };
     auto take_ring = [&](uint32_t k) -> bool {  // the next row of source k's ring, if it landed
         const uint32_t tk = taken[k];
         const uint32_t s = ring_slot(k, tk);
@@ -379,8 +405,7 @@ void kernel_main() {
         taken[k] = tk + 1;
         --want[k];
         ++done;
-        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + RET + 4 * (k * AP + me)), 1);
-        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + MISC + 4 * (MRTOT + k)), 1);
+        consumed(k, 1);
         return true;
     };
     // landing on the flat expert cores: the landed rows of the probed slots, landing_reads_in_flight row reads in
@@ -563,8 +588,7 @@ void kernel_main() {
                 noc_async_write_barrier();
                 for (uint32_t k = 0; k < N; ++k) {
                     if (got[k]) {
-                        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + RET + 4 * (k * AP + me)), got[k]);
-                        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + MISC + 4 * (MRTOT + k)), got[k]);
+                        consumed(k, got[k]);
                     }
                 }
             }
