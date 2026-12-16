@@ -13,6 +13,8 @@
 set -u
 T=/mnt/raid/smarton/fasth3-t1940; CPUS=${CPUS:-21-31,0,3}; THREADS=${THREADS:-13}; NOISE=${NOISE:-device}
 PY=$T/venv/bin/python; M=$T/models; UNET=${UNET:-/mnt/raid/smarton/fasth3-t1936/v1t.safetensors}
+# SIZE=tiny: the try-out of the whole path at a small size with the script's own noise
+[ "${SIZE:-}" = tiny ] && { NOISE=own; EXTRA="--low-width 192 --low-height 128 --width 320 --height 192 --frames 22"; }
 say() { echo "[rec1940 $(TZ=America/Los_Angeles date +'%m-%d %H:%M:%S PST')] $*"; }
 run() { nice -n 19 ionice -c 3 taskset -c "$CPUS" env -i HOME="$T/home" PATH=/usr/bin:/bin TMPDIR="$T/tmp" CUDA_VISIBLE_DEVICES= "$@"; }
 cmd=${1:-}; name=${2:-}
