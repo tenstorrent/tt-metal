@@ -73,12 +73,23 @@ using tt::tt_metal::TensorParamName;
 constexpr const char* kNeoChannelsKernelDir =
     "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/";
 // Harts: one band reader, the op's one weight reader, and the writers that return the credits of the borrowed output.
-// A writer hart returns one block's credit at a time and a NEO pushes a block a tile-row: one hart for every two NEOs
-// keeps up with NEOs whose tile-rows are few products long, where a single hart would still be returning credits
-// after the cluster's last product.
+// A writer hart returns one block's credit at a time and a NEO pushes a block a tile-row. One hart keeps up with NEOs
+// whose block is kNeoChannelsWriterBlockProducts products or more. Where a block is fewer, a single hart would still
+// be returning credits after the cluster's last product, and the cluster has a hart for every two NEOs. Every further
+// hart starts the cluster's kernels later, so a plan has no more of them than it needs.
 constexpr i64 kNeoChannelsBandReaders = 1;
-constexpr i64 kNeoChannelsWriters = 2;
-static_assert(cg::kCompute % kNeoChannelsWriters == 0, "a writer hart returns the credits of whole NEOs");
+constexpr i64 kNeoChannelsWriters = 1;
+constexpr i64 kNeoChannelsShortBlockWriters = 2;
+constexpr i64 kNeoChannelsWriterBlockProducts = 8;
+static_assert(
+    cg::kCompute % kNeoChannelsWriters == 0 && cg::kCompute % kNeoChannelsShortBlockWriters == 0,
+    "a writer hart returns the credits of whole NEOs");
+
+// The plan's writer harts: the factory's count for the kernel spec and the kernel's `writer_threads`.
+i64 neo_channels_writers(const cg::Plan& plan) {
+    const i64 block_products = plan.geo.k_t() * plan.n_neo();
+    return block_products < kNeoChannelsWriterBlockProducts ? kNeoChannelsShortBlockWriters : kNeoChannelsWriters;
+}
 // The weight reader's id sorts before "band_reader": the runtime deals it the first data-movement hart, whose kernel
 // starts first, so the wave starts with the weight reader.
 constexpr const char* kNeoChannelsWeightReader = "a_weight_reader";
@@ -460,7 +471,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     KernelSpec writer{
         .unique_id = KernelSpecName{"writer"},
         .source = std::string(kNeoChannelsKernelDir) + "conv2d_writer.cpp",
-        .num_threads = neo_channels_u32(kNeoChannelsWriters),
+        .num_threads = neo_channels_u32(neo_channels_writers(plan)),
     };
     writer.hw_config = neo_channels_explicit_sync(ttnn::create_writer_datamovement_config(), {"cb_out_tiles"});
     {
@@ -476,7 +487,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         writer.compile_time_args,
         {{"reader_threads", kNeoChannelsBandReaders},
          {"compute_threads", C},
-         {"writer_threads", kNeoChannelsWriters},
+         {"writer_threads", neo_channels_writers(plan)},
          {"unit_tile_rows", 1},
          {"m_tiles", geo.m_t()},
          {"n_tiles", geo.n_t()},
