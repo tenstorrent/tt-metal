@@ -1,7 +1,7 @@
 # Task 1942 timing table of one plan job (run1942.sh plan=..., both arms in the job):
 #   time1942.py <job folder with plain/ and voice/> <out dir>
-# Per clip: the stage split and the host state. Per plan letter (a: new pictures and voice, b: new pictures, voice of
-# the clip before, r: the inputs of the clip before again): each arm's mean, the gap of vs to p32, and the project's
+# Per clip: the stage split and the host state. Per plan letter (a: new pictures and voice, b: new pictures, the same
+# voice from a new file, r: the inputs of the clip before again): each arm's mean, the gap of vs to p32, and the project's
 # table and reconcile (fasth3_ab.py over the two untimed clips and that letter's clips, then fasth3-reconcile).
 # Writes time.md and note.txt (the ROWS note's text) in <out dir>.
 import json
@@ -13,7 +13,11 @@ from pathlib import Path
 
 BIN = Path("/home/smarton/fasth3/tt-metal/tt-project/harness/bin")
 UPSCALE = re.compile(r"learned latent upscale to \S+ ([\d.]+)s")
-LETTERS = {"a": "new pictures, new voice", "b": "new pictures, voice of the clip before", "r": "same inputs again"}
+LETTERS = {
+    "a": "new pictures, new voice a clip (the API allows it)",
+    "b": "new pictures, same voice from a new file (a stream as the reference client sends it)",
+    "r": "same inputs again",
+}
 COLS = ("wall", "text encode", "picture/voice encode", "small steps", "upscale", "full steps", "denoise other")
 COLS += ("decode", "sound decode", "other", "export")
 CHANGED = "encoder,vae_encode,audio,set-up,forwards"  # the parts a voice reference can move
@@ -89,6 +93,11 @@ def main(folder, out):
                 sum((r.get("misses") or {}).values()),
             )
         )
+    seen, again = set(), {}  # vs clips whose voice has the bytes of an earlier clip's: its encode is kept rows
+    for i, r in enumerate(rows):
+        if r["arm"] == "vs" and r.get("voice_sha"):
+            again[i] = r["voice_sha"] in seen
+            seen.add(r["voice_sha"])
     gaps = []  # one line per plan letter for the ROWS note
     for letter, what in LETTERS.items():
         text.append("\n## %s: %s" % (letter, what))
@@ -102,9 +111,11 @@ def main(folder, out):
         if len(mean) == 2:
             text.append("vs minus p32: " + ", ".join("%s %+.2f" % (c, mean["vs"][c] - mean["p32"][c]) for c in COLS))
             v, p = mean["vs"]["wall"], mean["p32"]["wall"]
+            had = [again[i] for i, r in enumerate(rows) if i in again and r["plan"] == letter]
+            text.append("vs: the voice has the bytes of an earlier clip's in %d of %d clips" % (sum(had), len(had)))
             gaps.append(
-                "%s: vs %.2f s (%d clips), p32 %.2f s (%d), gap %+.2f s"
-                % (what, v, count["vs"], p, count["p32"], v - p)
+                "%s: vs %.2f s (%d clips, voice encode kept in %d), p32 %.2f s (%d), gap %+.2f s"
+                % (what, v, count["vs"], sum(had), p, count["p32"], v - p)
             )
         recs = out / f"ab-{letter}.jsonl"
         recs.write_text("".join(json.dumps(record(r, job)) + "\n" for r in rows if r["plan"] in ("w", letter)))

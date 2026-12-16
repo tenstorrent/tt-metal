@@ -14,11 +14,13 @@
 # input encodes a new request pays (the pipeline keeps the encodes of inputs it has seen):
 #   w  the job's own picture and voice, not timed (the first two clips of a process)
 #   a  first and last pictures and a voice this process has not seen
-#   b  new pictures, the voice of the clip before
+#   b  new pictures, the job's voice again from a new file with the same bytes (how serving stores the voice a
+#      stream repeats on every clip)
 #   r  the inputs of the clip before again
 import hashlib
 import json
 import os
+import shutil
 import signal
 import time
 import traceback
@@ -239,6 +241,13 @@ def _new_inputs(picture, voice, n):
     return pictures, voice and (voice[0].roll(16000 * n, -1), voice[1])
 
 
+def _stored_again(i):
+    """The job's voice as serving stores a repeated voice: a new file with the same bytes, decoded again."""
+    copy = ROOT / f"voice-{i}{VOICE.suffix}"
+    shutil.copyfile(VOICE, copy)
+    return decode_reference_audio(str(copy))
+
+
 def _timing(pipeline, prompt, picture, voice):
     """The T1942_PLAN blocks: every clip's row has its plan letter; a resend starts in a folder of its own."""
     for arm in ARMS_ON:
@@ -248,11 +257,15 @@ def _timing(pipeline, prompt, picture, voice):
                 _append({"kind": "stopped", "before": f"{arm}-{i}{letter}", "left_s": round(DEADLINE - time.time(), 1)})
                 (ROOT / "stopped").touch()
                 return False
+            heard = {}
             if letter in "ab":
-                new_pictures, new_wave = _new_inputs(picture, voice, i)
-                pictures, wave = new_pictures, new_wave if letter == "a" else wave
+                pictures, new_wave = _new_inputs(picture, voice, i)
+                t0 = time.time()
+                wave = new_wave if letter == "a" else voice and _stored_again(i)
+                heard = {"voice_decode_s": round(time.time() - t0, 3)} if voice and letter == "b" else {}
             _, result, row = _clip(pipeline, prompt, pictures, wave, arm, 42 + i, letter != "w")
-            _append({"kind": "clip", "plan": letter, **row, **_export(result, arm, 42 + i)})
+            heard |= {"voice_sha": _sha(wave[0])} if wave else {}
+            _append({"kind": "clip", "plan": letter, **heard, **row, **_export(result, arm, 42 + i)})
     return True
 
 
