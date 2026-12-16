@@ -965,8 +965,41 @@ inline auto invoke_binary_ng_impl(
         }
     };
 
+    // A 32-bit output turns on the 32-bit Dest, and on the way there a bfloat16 NaN becomes the infinity of its
+    // sign, so the comparison sees +-inf. Compare at bfloat16 and cast the 0/1 result instead.
+    const bool bf16_compare_to_32bit = [&] {
+        using enum operations::binary::BinaryOpType;
+        const bool is_compare = binary_op_type == EQ || binary_op_type == NE || binary_op_type == GT ||
+                                binary_op_type == GE || binary_op_type == LT || binary_op_type == LE;
+        // A scalar is packed in lhs's dtype, so it is bfloat16 here too.
+        const bool rhs_bf16 = [&] {
+            if constexpr (requires { rhs_eff.dtype(); }) {
+                return rhs_eff.dtype() == DataType::BFLOAT16;
+            } else {
+                return true;
+            }
+        }();
+        return is_compare && lhs_eff.dtype() == DataType::BFLOAT16 && rhs_bf16 &&
+               (out_dtype == DataType::FLOAT32 || is_32bit_int(out_dtype)) && lhs_activations.empty() &&
+               rhs_activations.empty() && post_activations.empty();
+    }();
+    // Runs the op into an intermediate of intermediate_dtype, then casts it into the requested output.
+    const auto dispatch_then_cast = [&](const auto& a,
+                                        const auto& b,
+                                        DataType intermediate_dtype,
+                                        const std::optional<CoreRangeSet>& cast_grids) {
+        const auto intermediate_memory_config =
+            output.has_value() ? std::optional<MemoryConfig>{output->memory_config()} : memory_config;
+        const auto intermediate = dispatch(a, b, intermediate_dtype, std::nullopt, intermediate_memory_config);
+        return ttnn::typecast(intermediate, out_dtype, memory_config, output, cast_grids);
+    };
+
     if (input_a_rm and input_b_rm and not input_a_sharded and not input_b_sharded) {
         // is_layout_or_scalar reports a scalar as row-major, so a scalar first operand reaches here too.
+        // typecast takes no sub_core_grids for a row-major input.
+        if (bf16_compare_to_32bit && !sub_core_grids.has_value() && !sub_device_id.has_value()) {
+            return dispatch_then_cast(lhs_eff, rhs_eff, DataType::BFLOAT16, std::nullopt);
+        }
         return dispatch(lhs_eff, rhs_eff, out_dtype, output, memory_config);
     }
     // A BFLOAT8_B / BFLOAT4_B pack shares one exponent per 16-lane block of a row, padding included. When a logical
@@ -1020,9 +1053,10 @@ inline auto invoke_binary_ng_impl(
         }
     }();
     auto result = [&] {
+        if (bf16_compare_to_32bit) {
+            return dispatch_then_cast(input_a, input_b, DataType::BFLOAT16, cast_sub_core_grids);
+        }
         if (non_finite_at_padding && is_block_float(out_dtype) && out_width % tt::constants::FACE_WIDTH != 0) {
-            const auto intermediate_memory_config =
-                output.has_value() ? std::optional<MemoryConfig>{output->memory_config()} : memory_config;
             const bool fp32_input = input_a.dtype() == DataType::FLOAT32 || [&] {
                 if constexpr (requires { input_b.dtype(); }) {
                     return input_b.dtype() == DataType::FLOAT32;
@@ -1030,13 +1064,8 @@ inline auto invoke_binary_ng_impl(
                     return false;
                 }
             }();
-            const auto intermediate = dispatch(
-                input_a,
-                input_b,
-                fp32_input ? DataType::FLOAT32 : DataType::BFLOAT16,
-                std::nullopt,
-                intermediate_memory_config);
-            return ttnn::typecast(intermediate, out_dtype, memory_config, output, cast_sub_core_grids);
+            return dispatch_then_cast(
+                input_a, input_b, fp32_input ? DataType::FLOAT32 : DataType::BFLOAT16, cast_sub_core_grids);
         }
         return dispatch(input_a, input_b, out_dtype, output, memory_config);
     }();
