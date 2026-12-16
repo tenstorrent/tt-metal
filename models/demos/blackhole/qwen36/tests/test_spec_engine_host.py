@@ -27,6 +27,7 @@ from models.demos.blackhole.qwen36.tt.spec_engine import (
     anchor_selector,
     draft_rows_fit,
     draft_step_plan,
+    held_bucket,
     last_row_selector,
     mask_unused_columns,
     note_withheld_drafts,
@@ -829,3 +830,34 @@ def test_propose_writes_anchor_kv_of_kept_rows(recorded, monkeypatch):
         ), "declined rows draft on scratch"
     else:
         assert reseeds == [[1, 0, 0]]
+
+
+def _run_hold(wants, hold):
+    cur, streak, smax, out = None, 0, 0, []
+    for w in wants:
+        cur, streak, smax = held_bucket(w, cur, streak, smax, hold)
+        out.append(cur)
+    return out
+
+
+def test_verify_bucket_hold_up_shift_is_immediate():
+    assert _run_hold([1, 2, 4, 8], 16) == [1, 2, 4, 8]
+
+
+def test_verify_bucket_hold_down_shift_waits_hold_steps():
+    out = _run_hold([8] + [2] * 5, 3)
+    assert out == [8, 8, 8, 2, 2, 2]
+    assert _run_hold([4, 1, 2, 1], 3) == [4, 4, 4, 2]  # drops to the largest want of the streak
+    assert _run_hold([8, 1, 1], 0) == [8, 1, 1]
+
+
+def test_verify_bucket_hold_churn_never_down_shifts():
+    assert _run_hold([8, 7, 8, 7] * 20, 16) == [8] * 80
+    wants = [8] + [4, 8] * 30  # the want returns to the held bucket: the streak restarts
+    assert set(_run_hold(wants, 16)) == {8}
+
+
+def test_verify_bucket_hold_streak_resets_when_the_want_goes_back_up():
+    wants = [8] + [2] * 15 + [8] + [2] * 15
+    assert set(_run_hold(wants, 16)) == {8}
+    assert _run_hold(wants + [2], 16)[-1] == 2
