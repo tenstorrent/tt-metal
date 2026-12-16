@@ -3621,9 +3621,9 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
             log_warning(
                 tt::LogMetal,
                 "Compute kernel {} shares a core with a Float16 buffer but has "
-                "fp32_dest_acc_en=false. On Quasar, Float16 ELWMUL/MVMUL into a 16-bit DEST can lose an ulp, flip "
-                "the sign of a small sum, or flush small normal products to zero. Set fp32_dest_acc_en=true "
-                "(enable_32_bit_dest) or use Float16_b.",
+                "fp32_dest_acc_en=false. On Quasar, Float16 ELWMUL/MVMUL into a 16-bit DEST can lose an ulp or "
+                "flush small normal products to zero. Set fp32_dest_acc_en=true (enable_32_bit_dest) or use "
+                "Float16_b.",
                 kernel->name());
         }
 
