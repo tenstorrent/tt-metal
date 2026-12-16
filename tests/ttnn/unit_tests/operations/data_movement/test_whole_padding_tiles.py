@@ -176,6 +176,29 @@ def test_tilize_with_val_padding_padded_middle_dim(device, logical_shape, padded
     assert_equal(torch_input, ttnn.to_torch(result))
 
 
+@pytest.mark.parametrize(
+    "logical_shape, padded_shape",
+    [
+        ([2, 2, 3, 64, 96], [2, 2, 4, 64, 128]),
+        ([2, 2, 3, 64, 96], [3, 2, 4, 64, 96]),
+    ],
+)
+def test_tilize_with_val_padding_padded_rank_minus_3_dim(device, logical_shape, padded_shape):
+    """Dim rank-3 stays dim 1 of the 4D tilize, padding included, so the requested padded shape is kept: logical batch
+    [0, 1, 0] starts after the padding batch of [0, 0], and the padding holds the pad value. A device op reads the
+    logical values back in order. (The host's to_torch does not yet handle a padded dim before the last two.)"""
+    torch.manual_seed(0)
+    torch_input = torch.randn(logical_shape).bfloat16()
+    row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    result = ttnn.tilize_with_val_padding(row_major, ttnn.Shape(padded_shape), _PAD_VALUE)
+    assert list(result.shape) == logical_shape
+    assert list(result.padded_shape) == padded_shape
+    expected = torch.full(padded_shape, _PAD_VALUE).bfloat16()
+    expected[tuple(slice(0, d) for d in logical_shape)] = torch_input
+    assert_equal(expected, ttnn.from_device(result).to_torch_with_padded_shape())
+    assert_equal(torch_input, ttnn.to_torch(ttnn.add(result, 0.0)))
+
+
 def _whole_padding_tiles(device, torch_input, padded_shape, dtype=ttnn.bfloat16):
     row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     padded = ttnn.tilize_with_val_padding(row_major, ttnn.Shape(padded_shape), _PAD_VALUE, dtype=dtype)
