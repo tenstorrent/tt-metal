@@ -20,3 +20,10 @@ the same forwards as the picture (also across the low-res first stage), sound de
 - Drivers in tt-project/t2003/: drive2003.py (per-step audio latents, (a)/(b) decode, float wave peak), job2003.sh (blx04), run2003-box.sh (c21u08), stage2003.sh (stages tree on c21u08, detached, waits on the copy lane).
 - blx04 lint refused (another owner's job waits): default and fast forms go to c21u08; voice stays on blx04.
 - No device job run yet. Next: stage done -> job.env on c21u08 -> device-lint -> send.sh run default, then fast; voice on blx04 when its queue clears; CPU metrics on c31u02.
+
+## 13:20 PST 12-16 (run 8063)
+- Tree used on c21u08: existing tree-b8e76868a126 (stage2003 tree copy not needed; it may still run, harmless). Drivers + job.env staged in /mnt/raid/smarton/fasth3-c21u08/t2003.
+- default form: broker job 304 (tag default1), running at 13:12. fast form queued (tag fast1, detach t2003-fast). voice: chain2003.sh waits on blx04 lint (another owner's job queued).
+- Outputs: c21u08 t2003/out/<form>/ (dec-a-wave.npy, dec-b-wave.npy, stages.json); copy back for CPU rows with metrics2003.py (python -I, run on c31u02).
+- Fact so far: task 1808's a2 s42 audio.npy: peak 1.0, 90 samples at full scale, -12.4 LUFS; the 1979 "raw" wav is 3.0 dB lower (-15.4 LUFS, peak -3 dBFS). Authors' BigVGAN decoder ends with a clamp to +-1 (ref1980.py:8): the clamp alone is not a departure; the level is the question.
+- Next: collect rows (stages.json, metrics), then card-recipe arm + full H3 50 steps + the table-floor / LoFi / low-res arms in one job each; ROWS.md in /home/smarton/fasth3/private/audio-flash/.

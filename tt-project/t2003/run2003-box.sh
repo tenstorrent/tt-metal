@@ -3,7 +3,7 @@
 # Same as job2003.sh (blx04) with the lane's paths and env -i. Exit: 0 done, 7 stopped/out of time, 6 failed, 3 file missing, 2 usage.
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; FORM=${2:?form}
-T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t2003; K=91b739f8f40b; B=$T/build-$K; W=$T/tree-${T2003_TREE:?T2003_TREE}
+T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t2003; K=91b739f8f40b; B=$T/build-$K; W=$T/tree-${T2003_TREE:-b8e76868a126}
 IN=$Q/in; F=$T/models/flash; MP=$T/models/minimax-h3; PY=$T/venv/bin
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T2003: budget $BUDGET outside 150..570"; exit 2; }
 case $FORM in
