@@ -10,14 +10,15 @@ The saving pair trains a TP block for ``BEFORE`` steps, saves, and trains ``AFTE
 stopped. The restoring pair loads the checkpoint into a fresh block and trains the same ``AFTER`` steps. Each rank of a
 pair writes a record under its position in the group: its pieces of every parameter and optimizer state tensor, with
 what places them in the full tensor, at the checkpoint and after the ``AFTER`` steps; the losses; and the optimizer
-scalars, learning rate, dataloader position and generators at both points. ``compare_runs`` rebuilds the full tensors
-from both positions' records, so the ranks that restore need not hold the coordinates their positions saved.
+scalars, learning rate, dataloader position and generators at both points. A record is two files: the pieces in an
+``.npz``, everything else in a ``.json``. ``compare_runs`` rebuilds the full tensors from both positions' records, so the
+ranks that restore need not hold the coordinates their positions saved.
 """
 
 from __future__ import annotations
 
+import json
 import os
-import pickle
 
 import numpy as np
 import torch
@@ -68,7 +69,8 @@ def _step(model, opt, sched, loader) -> float:
 def _snapshot(params, opt, sched, loader) -> dict:
     """This process's pieces of every parameter and optimizer state tensor (keyed ``param:<name>`` and
     ``<state path>:<name>``), each as (global shape, the tensor dim each mesh axis shards or None, {mesh coordinate:
-    array}); the optimizer scalars; the learning rate, the dataloader position and the generators."""
+    array}); the optimizer scalars; the learning rate, the dataloader position and the generators (their ``repr``,
+    which holds their bytes exactly)."""
     coords = local_coords()
     pieces, scalars = {}, {}
 
@@ -96,7 +98,7 @@ def _snapshot(params, opt, sched, loader) -> dict:
         "scalars": scalars,
         "lrs": sched.get_last_lrs(),
         "loader": loader.position,
-        "generators": generator_states(),
+        "generators": repr(generator_states()),
     }
 
 
@@ -108,10 +110,25 @@ def _resume(model, params, opt, sched, loader) -> dict:
 
 
 def _write(root: str, run: str, position: int, record: dict) -> None:
+    """``record`` as ``position<position>.npz`` (every piece, by a name of its own) and ``position<position>.json``
+    (the rest, with each tensor's layout naming its pieces)."""
     directory = os.path.join(root, "records", run)
     os.makedirs(directory, exist_ok=True)
-    with open(os.path.join(directory, f"position{position}.pkl"), "wb") as f:
-        pickle.dump(record, f)
+    arrays, meta = {}, dict(record)
+    for when in ("start", "end"):
+        snapshot = dict(record[when])
+        layouts = {}
+        for key, (shape, dims, pieces) in snapshot.pop("pieces").items():
+            named = []
+            for coord, array in pieces.items():
+                name = f"a{len(arrays)}"
+                arrays[name] = array
+                named.append([list(coord), name])
+            layouts[key] = {"shape": list(shape), "dims": dims, "pieces": named}
+        meta[when] = {**snapshot, "layouts": layouts}
+    np.savez(os.path.join(directory, f"position{position}.npz"), **arrays)
+    with open(os.path.join(directory, f"position{position}.json"), "w") as f:
+        json.dump(meta, f)
 
 
 def save_and_train_on(rank: int, ranks: list[int], root: str) -> None:
@@ -157,10 +174,24 @@ def restore_and_resume(rank: int, ranks: list[int], root: str) -> None:
 
 
 def _records(root: str, run: str) -> list[dict]:
+    """Both positions' records of ``run``, as ``_write`` was given them (the tensors' pieces keyed by coordinate)."""
     records = []
     for position in (0, 1):
-        with open(os.path.join(root, "records", run, f"position{position}.pkl"), "rb") as f:
-            records.append(pickle.load(f))
+        base = os.path.join(root, "records", run, f"position{position}")
+        with open(base + ".json") as f:
+            record = json.load(f)
+        with np.load(base + ".npz") as arrays:
+            for when in ("start", "end"):
+                layouts = record[when].pop("layouts")
+                record[when]["pieces"] = {
+                    key: (
+                        tuple(layout["shape"]),
+                        layout["dims"],
+                        {tuple(coord): arrays[name] for coord, name in layout["pieces"]},
+                    )
+                    for key, layout in layouts.items()
+                }
+        records.append(record)
     return records
 
 
