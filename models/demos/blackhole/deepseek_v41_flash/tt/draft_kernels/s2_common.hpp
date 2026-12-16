@@ -199,4 +199,115 @@ inline uint32_t draw_residual(const Law& P, const uint32_t* r, uint32_t rs, uint
     return P.id[P.k - 1];
 }
 
+// One user's verify (s2_verify.cpp; tt/spec2_stageb.verify_user). par: the user's parameter row; cv / ci: staged
+// candidate tiles; rows r0 .. r0 + nr - 1 of them are the user's; xt[j] / bs[j]: the round's token / the greedy token
+// of row j; st[j]: store row of draft step j (read for j < g when the mode is 2); P: nr law slots; r: KC scratch words;
+// out: row j's token at out[16 j]; dbg: DBG_W words.
+template <uint32_t IB>
+inline void verify_user(
+    const uint32_t* par,
+    const uint16_t* cv,
+    const uint8_t* ci,
+    uint32_t r0,
+    uint32_t nr,
+    const uint32_t* xt,
+    const uint32_t* bs,
+    const uint32_t* const* st,
+    Law* P,
+    uint32_t* r,
+    uint32_t* out,
+    uint32_t* dbg) {
+    uint32_t mode = par[P_MODE];
+    for (uint32_t i = 0; i < DBG_W; ++i) {
+        dbg[i] = 0;
+    }
+    dbg[0] = mode;
+    if (mode == 0) {
+        for (uint32_t j = 0; j < nr; ++j) {
+            out[16 * j] = bs[j];
+        }
+        return;
+    }
+    for (uint32_t j = 0; j < nr; ++j) {
+        make_law<IB>(cv, ci, r0 + j, par[P_INVT], par[P_TOPP], par[P_TOPK], P[j]);
+    }
+    if (mode == 2 && nr < 2) {
+        mode = 1;
+    }
+    uint32_t g = 0;
+    uint32_t pX[5], qX[5];
+    if (mode == 2) {
+        g = par[P_G];
+        g = g < 1 ? 1 : g;
+        g = g > nr - 1 ? nr - 1 : g;
+        dbg[3] = g;
+        for (uint32_t j = 0; j < g; ++j) {
+            pX[j] = weight_of(P[j].id, P[j].w, P[j].k, xt[j + 1]);
+            qX[j] = weight_of(st[j] + ST_IDS, st[j] + ST_WTS, st[j][ST_K], xt[j + 1]);
+        }
+        for (uint32_t j = 0; j < g && mode == 2; ++j) {
+            if (st[j][ST_TOK] != xt[j + 1]) {
+                mode = 1;
+                dbg[6] = 1;
+            }
+        }
+        for (uint32_t j = 0; j < g && mode == 2; ++j) {
+            if (qX[j] == 0) {
+                mode = 1;
+                dbg[6] = 2;
+            }
+        }
+    }
+    uint32_t tau = 0;
+    if (mode == 2) {
+        const bool token_rule = par[P_RULE] == 1;
+        uint32_t wt = Q24;
+        if (token_rule) {
+            while (tau < g && (uint64_t)par[P_ETA + tau + 1] * qX[tau] < ((uint64_t)pX[tau] << 24)) {
+                ++tau;
+            }
+        } else {
+            uint32_t w[6];
+            w[0] = Q24;
+            for (uint32_t i = 1; i <= g; ++i) {
+                const uint64_t q = udiv64((uint64_t)w[i - 1] * pX[i - 1], qX[i - 1]);
+                w[i] = q < Q24 ? (uint32_t)q : Q24;
+            }
+            for (uint32_t i = 1; i < g; ++i) {
+                const uint32_t rs = residual(P[i], st[i] + ST_IDS, st[i] + ST_WTS, st[i][ST_K], w[i], false, r);
+                if ((uint64_t)par[P_ETA + i] * (uint64_t)(rs + Q24 - w[i]) < ((uint64_t)rs << 24)) {
+                    tau = i;
+                }
+            }
+            if (par[P_ETA + g] < w[g]) {
+                tau = g;
+            }
+            wt = w[tau];
+            dbg[5] = w[g];
+        }
+        uint32_t Y;
+        if (tau == g) {
+            Y = P[g].id[draw(P[g].w, P[g].k, par[P_URES])];
+        } else {
+            const uint32_t rs = residual(P[tau], st[tau] + ST_IDS, st[tau] + ST_WTS, st[tau][ST_K], wt, token_rule, r);
+            dbg[4] = rs;
+            Y = draw_residual(P[tau], r, rs, par[P_URES]);
+        }
+        dbg[1] = tau;
+        dbg[2] = Y;
+        for (uint32_t j = 0; j < tau; ++j) {
+            out[16 * j] = xt[j + 1];
+        }
+        out[16 * tau] = Y;
+        for (uint32_t j = tau + 1; j < nr; ++j) {
+            out[16 * j] = P[j].id[draw(P[j].w, P[j].k, par[P_V + j])];
+        }
+    } else {
+        dbg[0] = 1;
+        for (uint32_t j = 0; j < nr; ++j) {
+            out[16 * j] = P[j].id[draw(P[j].w, P[j].k, par[P_V + j])];
+        }
+    }
+}
+
 }  // namespace s2

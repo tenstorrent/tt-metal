@@ -331,3 +331,124 @@ def test_pack_params_and_uniforms():
     assert torch.equal(par[:, S.P_ETA + 1 : S.P_ETA + n], uni[:, n : 2 * n - 1])
     assert torch.equal(par[:, S.P_DQ : S.P_DQ + 5], uni[:, 2 * n :])
     assert int(par.max()) < 2**31
+
+
+# ---- the device programs' arithmetic compiled for the host (draft_kernels/s2_common.hpp) against this reference ----------------------------
+
+HARNESS = r"""
+#include <cstdio>
+#include <cstdint>
+#include "s2_common.hpp"
+static uint16_t cv[8 * 1024];
+static uint16_t ci[8 * 1024];
+static uint32_t rd() { unsigned long long x; if (scanf("%llu", &x) != 1) return 0; return (uint32_t)x; }
+int main() {
+    char kind[4];
+    while (scanf("%3s", kind) == 1) {
+        for (int i = 0; i < 8 * 1024; ++i) cv[i] = (uint16_t)rd();
+        for (int i = 0; i < 8 * 1024; ++i) ci[i] = (uint16_t)rd();
+        uint32_t par[64];
+        for (int i = 0; i < 64; ++i) par[i] = rd();
+        if (kind[0] == 'V') {
+            uint32_t r0 = rd(), nr = rd(), xt[6], bs[6], strow[5][80];
+            for (uint32_t j = 0; j < nr; ++j) xt[j] = rd();
+            for (uint32_t j = 0; j < nr; ++j) bs[j] = rd();
+            for (int j = 0; j < 5; ++j) for (int i = 0; i < 80; ++i) strow[j][i] = rd();
+            const uint32_t* st[5] = {strow[0], strow[1], strow[2], strow[3], strow[4]};
+            static s2::Law P[6];
+            uint32_t rr[32], out[16 * 6], dbg[16];
+            s2::verify_user<2>(par, cv, reinterpret_cast<const uint8_t*>(ci), r0, nr, xt, bs, st, P, rr, out, dbg);
+            for (uint32_t j = 0; j < nr; ++j) printf("%u ", out[16 * j]);
+            for (int i = 0; i < 7; ++i) printf("%u ", dbg[i]);
+            printf("\n");
+        } else {
+            uint32_t row = rd(), step = rd();
+            s2::Law L;
+            s2::make_law<2>(cv, reinterpret_cast<const uint8_t*>(ci), row, par[s2::P_INVT], par[s2::P_TOPP], par[s2::P_TOPK], L);
+            const uint32_t t = L.id[s2::draw(L.w, L.k, par[s2::P_DQ + step])];
+            printf("%u %u", t, L.k);
+            for (uint32_t i = 0; i < L.k; ++i) printf(" %u %u", L.id[i], L.w[i]);
+            printf("\n");
+        }
+    }
+    return 0;
+}
+"""
+
+
+def _tiles(rows):
+    """rows: per row (vals [8][32], ids [8][32]) -> flat bf16 / id tile buffers [8 * 1024] (row r of tile c = candidates of column c)."""
+    cvb, cib = [0] * (8 * 1024), [0] * (8 * 1024)
+    for r, (vals, ids) in enumerate(rows):
+        for c in range(S.NCOL):
+            for j in range(S.KC):
+                el = ((r >> 4) << 9) + ((j >> 4) << 8) + ((r & 15) << 4) + (j & 15)
+                cvb[c * 1024 + el], cib[c * 1024 + el] = vals[c][j], ids[c][j]
+    return cvb, cib
+
+
+def test_kernel_arithmetic_host(tmp_path):
+    import shutil
+    import subprocess
+
+    cxx = shutil.which("g++")
+    if cxx is None:
+        pytest.skip("no g++")
+    src = tmp_path / "h.cpp"
+    src.write_text(HARNESS)
+    exe = tmp_path / "h"
+    subprocess.run([cxx, "-O2", "-std=c++17", f"-I{KDIR}", str(src), "-o", str(exe)], check=True)
+    gen = torch.Generator().manual_seed(5)
+    lines, expect = [], []
+    for case in range(400):
+        n = 4 if case % 2 else 6
+        nsup = int(torch.randint(3, 40, (1,), generator=gen))
+        tok = torch.randperm(S.NCOL * S.SHARD, generator=gen)[:nsup].tolist()
+        rows = []
+        for r in range(n):
+            lg = (torch.randn(nsup, generator=gen) * 2).tolist()
+            rows.append(cands(dict(zip(tok, lg)), seed=case * 10 + r))
+        cvb, cib = _tiles(rows)
+        uni = {
+            k: int(torch.randint(0, S.Q24, (1,), generator=gen))
+            for k in list(range(S.P_ETA, S.P_ETA + 6))
+            + [S.P_URES]
+            + list(range(S.P_V, S.P_V + 6))
+            + list(range(S.P_DQ, S.P_DQ + 5))
+        }
+        mode = [S.MODE_RULE, S.MODE_RULE, S.MODE_MATCH, S.MODE_GREEDY][case % 4]
+        par = par_row(
+            invT=1.0 / float(torch.empty(1).uniform_(0.5, 1.5, generator=gen)),
+            top_p=[1.0, 0.95, 0.8][case % 3],
+            top_k=[32, 20, 32, 5][case % 4],
+            mode=mode,
+            g=int(torch.randint(1, n, (1,), generator=gen)),
+            rule=S.RULE_TOKEN if case % 8 >= 4 else S.RULE_BLOCK,
+            uni=uni,
+            n=n,
+        )
+        # drafter laws: draws from laws of nearby logits; the drafts are those draws (a few rounds carry a foreign draft)
+        st, qtok = [], []
+        for j in range(5):
+            lg = (torch.randn(nsup, generator=gen) * 2).tolist()
+            t, row = S.draw_step(par, *cands(dict(zip(tok, lg)), seed=case * 10 + 7 + j), 0, j)
+            st.append(row)
+            qtok.append(t)
+        xs = [tok[0]] + qtok[: n - 1]
+        if case % 16 == 3:
+            xs[2] = (xs[2] + 1) % (S.NCOL * S.SHARD)
+        bs = torch.randint(0, S.NCOL * S.SHARD, (n,), generator=gen).tolist()
+        P = [S.law(*rows[j], par[S.P_INVT], par[S.P_TOPP], par[S.P_TOPK]) for j in range(n)]
+        a, d = S.verify_user(par, P, [S.store_law(x) for x in st], xs, bs, qtok, n)
+        expect.append(a + [d["mode"], d["tau"], d["Y"], d["g"], d["rs"], d["wg"], d["why"]])
+        lines.append("V " + " ".join(map(str, cvb + cib + par + [0, n] + xs + bs + [v for row in st for v in row])))
+        # one draft step of row 1's candidates
+        t_ref, row_ref = S.draw_step(par, *rows[1], 0, case % 5)
+        lw = S.store_law(row_ref)
+        expect.append([t_ref, len(lw[0])] + [v for pair in zip(*lw) for v in pair])
+        lines.append("D " + " ".join(map(str, cvb + cib + par + [1, case % 5])))
+    got = subprocess.run(
+        [str(exe)], input="\n".join(lines) + "\n", capture_output=True, text=True, check=True
+    ).stdout.split("\n")
+    bad = [i for i, e in enumerate(expect) if [int(x) for x in got[i].split()] != e]
+    assert not bad, (len(bad), bad[:5], got[bad[0]] if bad else None, expect[bad[0]] if bad else None)

@@ -68,6 +68,7 @@ void kernel_main() {
     constexpr uint32_t OST = OPAR + PSLOT;
     constexpr uint32_t OCV = OST + SSLOT;
     constexpr uint32_t OCI = OCV + s2::NCOL * 2048;
+    constexpr uint32_t OLAW = OCI + s2::NCOL * CI_TILE;  // the law (kept off the small data-movement stack)
     const uint32_t base = cb.get_write_ptr();
 
     const uint32_t roff = ((u >> 4) << 11) + ((u & 15) << 6);
@@ -111,7 +112,7 @@ void kernel_main() {
             noc.async_read(ci_acc, cb, CI_TILE, {.page_id = t, .offset_bytes = 0}, {.offset_bytes = OCI + t * CI_TILE});
         }
         noc.async_read_barrier();
-        s2::Law L;
+        s2::Law& L = *reinterpret_cast<s2::Law*>(base + OLAW);
         s2::make_law<IB>(
             reinterpret_cast<const uint16_t*>(base + OCV),
             reinterpret_cast<const uint8_t*>(base + OCI),

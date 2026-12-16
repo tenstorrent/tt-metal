@@ -152,7 +152,7 @@ def draw(pair, cv, ci, bufs, embed, step, shard, tile_pairs=False, tile_out=Fals
     for t in (pair, tok, embed, emb, cv, ci, bufs.par, bufs.store, emb_t if tile_out else emb):
         ct += _acc(t)
     ot = 64 * 2 * cols if tile_pairs else 64
-    scratch = ot + 64 + 2 * _up64(emb_page) + 512 + pslot + sslot + NCOL * 2048 + NCOL * 1024 * ib
+    scratch = ot + 64 + 2 * _up64(emb_page) + 512 + pslot + sslot + NCOL * 2048 + NCOL * 1024 * ib + 4 + 8 * KC
     common = [t.buffer_address() for t in (pair, tok, embed, emb, cv, ci, bufs.par, bufs.store)]
     if tile_out:
         common.append(emb_t.buffer_address())
