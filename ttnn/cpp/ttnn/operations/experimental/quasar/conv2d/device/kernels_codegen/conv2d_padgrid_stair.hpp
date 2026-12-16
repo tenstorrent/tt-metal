@@ -17,11 +17,16 @@
 
 namespace conv2d_padgrid {
 
-// q -> (r, c): the tile of position q of the path, on a group of `rows` tile-rows.
+// q -> (r, c): the tile of position q of the path, on a group of `rows` tile-rows (at least one).
 inline __attribute__((always_inline)) void stair_tile(
     uint32_t q, uint32_t rows, uint32_t n_b, uint32_t& r, uint32_t& c) {
-    const uint32_t s = q / (2 * rows);  // the strips before it are two tiles wide
-    const uint32_t w = q - s * 2 * rows;
+    // The strips before it are two tiles wide. Counted, not divided: a thread works this out for every tile of its
+    // passes, and a path has few strips.
+    uint32_t s = 0, w = q;
+    while (w >= 2 * rows) {
+        w -= 2 * rows;
+        ++s;
+    }
     uint32_t i = w, x = 0;
     if (n_b - 2 * s >= 2) {
         i = w >> 1;

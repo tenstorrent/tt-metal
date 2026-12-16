@@ -1427,6 +1427,54 @@ i64 Plan::padded_base(i64 p) const {
     return p * kTile + n * (img_in() - img_out());
 }
 
+std::pair<i64, i64> Plan::band_head_of(i64 m) const {
+    const auto [first, rows] = group_span(m);
+    if (rows == 0) {
+        return {0, 0};
+    }
+    const Geometry& g = geo;
+    const auto [lo, count] = band_of(m);
+    // The tile-rows of the NEOs' first units: a round of the slots, or the C() passes that open STAIR's path, which
+    // walks its first strip (two channel tiles wide where the group has two) top-down. They read the band up to the
+    // last tap of their last tile-row: `need` entries of its ring, whose last one ends at padded stick `end`.
+    const i64 opening = stair ? ceil_div(C() * stair_len(), std::min<i64>(2, n_b())) : C() * m_b;
+    const i64 reads_to = padded_base(first + std::min(rows, opening) - 1) + kTile + reach();
+    const i64 need = ceil_div((reads_to - lo) * g.stick_bytes(), g.tile_bytes);
+    const i64 end = lo + ceil_div(need * g.tile_bytes, g.stick_bytes());
+    // The band's image rows (real_runs_of's walk) whose run starts before `end`, and the first one after them: the
+    // padding up to its run is zero, so the entries wholly before it are in place when those rows have landed.
+    i64 head_runs = 0;
+    std::optional<i64> next;
+    for (i64 row = lo / wp; row < ceil_div(lo + count, wp) && !next; ++row) {
+        const i64 n = row / hp();
+        const i64 prow = row % hp();
+        if (n >= g.n || !(g.pt <= prow && prow < g.pt + g.h)) {
+            continue;
+        }
+        const i64 run = row * wp + g.pl;
+        if (std::max(run, lo) >= std::min(run + g.w, lo + count)) {
+            continue;
+        }
+        if (run < end) {
+            ++head_runs;
+        } else {
+            next = run;
+        }
+    }
+    if (head_runs == 0 || !next) {
+        return {0, 0};
+    }
+    const i64 entries = (*next - lo) * g.stick_bytes() / g.tile_bytes;
+    TT_FATAL(
+        need <= entries && entries < band_entries(),
+        "conv2d codegen: M group {}'s band head of {} entries, its first units read {} of the band's {}",
+        m,
+        entries,
+        need,
+        band_entries());
+    return {head_runs, entries};
+}
+
 i64 Plan::compact_landing() const {
     const Geometry& g = geo;
     const i64 shard_rows = out_shard_rows();

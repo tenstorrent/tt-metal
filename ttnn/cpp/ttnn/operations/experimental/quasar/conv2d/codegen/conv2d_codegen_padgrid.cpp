@@ -571,7 +571,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
          {"in_shard_rows", geo.in_shard_rows},
          {"read_bytes", cg::kPadgridReadBytes},
          {"band_entries", plan.band_entries()}});
-    band_reader.runtime_arg_schema.runtime_arg_names = {"band_lo", "band_count", "band_turn"};
+    band_reader.runtime_arg_schema.runtime_arg_names = {
+        "band_lo", "band_count", "band_turn", "band_head_rows", "band_head_entries"};
 
     // The weight reader: the op's kernel and its arguments, as the op builds them.
     cg::CoreValues wmc_values;
@@ -811,9 +812,12 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
     };
 
     // Cluster (m, n) = cores[n * g_m + m]: the NEOs' units (the slots' rounds, or STAIR's passes), the M group's first
-    // padded tile-row, the N group's first channel tile, the band and its reader's first row.
+    // padded tile-row, the N group's first channel tile, the band, its reader's first row and the head it hands over
+    // ahead of the rest (its image rows and its entries; none where the reader's walk does not start at the band's
+    // first image row, which then lands last).
     struct PadCoreArgs {
         i64 num_rounds = 0, row_start = 0, col_start = 0, band_lo = 0, band_count = 0, band_turn = 0;
+        i64 band_head_rows = 0, band_head_entries = 0;
     };
     std::map<CoreCoord, PadCoreArgs> per_core;
     for (i64 n = 0; n < plan.g_n; ++n) {
@@ -830,6 +834,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
             a.col_start = n * plan.n_b();
             std::tie(a.band_lo, a.band_count) = plan.band_of(m);
             a.band_turn = cg::band_turn_of(plan, m, n);
+            if (a.band_turn == 0) {
+                std::tie(a.band_head_rows, a.band_head_entries) = plan.band_head_of(m);
+            }
             per_core[cores[n * plan.g_m + m]] = a;
         }
     }
@@ -841,6 +848,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         band_args.runtime_arg_values["band_lo"][core] = pad_u32(a.band_lo);
         band_args.runtime_arg_values["band_count"][core] = pad_u32(a.band_count);
         band_args.runtime_arg_values["band_turn"][core] = pad_u32(a.band_turn);
+        band_args.runtime_arg_values["band_head_rows"][core] = pad_u32(a.band_head_rows);
+        band_args.runtime_arg_values["band_head_entries"][core] = pad_u32(a.band_head_entries);
         weight_run.runtime_arg_values["col_start"][core] = pad_u32(a.col_start);
     }
     for (const auto& name : weight_args) {

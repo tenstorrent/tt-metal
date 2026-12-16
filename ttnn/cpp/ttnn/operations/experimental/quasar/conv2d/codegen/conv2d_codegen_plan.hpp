@@ -300,6 +300,12 @@ struct Plan {
     std::pair<i64, i64> group_span(i64 m) const;
     i64 reach() const;
     i64 padded_base(i64 p) const;
+    // The head of M group m's band, which its reader hands over ahead of the rest: what the NEOs' first units read
+    // (the slots' first round, or the first pass of every NEO on STAIR's path). {rows, entries}: once the band's
+    // first `rows` image rows (real_runs_of's, in its order) have landed, the first `entries` entries of the band's
+    // ring are in place, and they hold all that the first units read. {0, 0}: no head (it reaches the band's last
+    // image row).
+    std::pair<i64, i64> band_head_of(i64 m) const;
     i64 compact_landing() const;
     // The most pieces of the compaction a padded tile-row of the plan has (the writer's piece table a tile-row)
     i64 row_pieces() const;
