@@ -1,0 +1,122 @@
+RULE-v2 sha256 924524bfee8ab1291048beb63015ce4e27da0a9839bed9ed701e4fcc21ee6cd6 tool 7388edfc5ce68aae8021fd94de2f54aa15854255bce512ff9ac71580c6e68be8
+ex4-s45 lossless joint [754 blocks] F_full: dense 0.299890 arm 0.307211 A-D +0.007321 ratio 1.0244; eps 0.0: MISS
+ex4-s45 lossless joint [754 blocks] F_worst: dense 0.319603 arm 0.325110 A-D +0.005506 ratio 1.0172 (windows from frame D 83 A 168; same-window max A-D +0.016194, no pass line); eps 0.0: MISS
+ex4-s45 lossless joint [754 blocks] P_full: dense 0.103874 arm 0.078497 A-D -0.025377 ratio 0.7557; eps 0.0: pass
+ex4-s45 lossless joint [754 blocks] P_worst: dense 0.129226 arm 0.100187 A-D -0.029039 ratio 0.7753 (windows from frame D 167 A 164; same-window max A-D -0.014889, no pass line); eps 0.0: pass
+ex4-s45 lossless strict [611 blocks] F_full: dense 0.272892 arm 0.281951 A-D +0.009060 ratio 1.0332; eps 0.0: MISS
+ex4-s45 lossless strict [611 blocks] F_worst: dense 0.292445 arm 0.299992 A-D +0.007547 ratio 1.0258 (windows from frame D 84 A 168; same-window max A-D +0.020106, no pass line); eps 0.0: MISS
+ex4-s45 lossless strict [611 blocks] P_full: dense 0.102614 arm 0.079416 A-D -0.023197 ratio 0.7739; eps 0.0: pass
+ex4-s45 lossless strict [611 blocks] P_worst: dense 0.128076 arm 0.103584 A-D -0.024491 ratio 0.8088 (windows from frame D 167 A 167; same-window max A-D -0.013438, no pass line); eps 0.0: pass
+ex4-s45 lossless own stillest blocks, F_full (no pass line): dense 0.272304 arm 0.301946
+ex4-s45 delivered joint [754 blocks] F_full: dense 0.057036 arm 0.063302 A-D +0.006266 ratio 1.1099; eps 0.0: MISS
+ex4-s45 delivered joint [754 blocks] F_worst: dense 0.083781 arm 0.089613 A-D +0.005832 ratio 1.0696 (windows from frame D 151 A 151; same-window max A-D +0.016524, no pass line); eps 0.0: MISS
+ex4-s45 delivered joint [754 blocks] P_full: dense 0.029425 arm 0.025185 A-D -0.004240 ratio 0.8559; eps 0.0: pass
+ex4-s45 delivered joint [754 blocks] P_worst: dense 0.045414 arm 0.039498 A-D -0.005916 ratio 0.8697 (windows from frame D 151 A 151; same-window max A-D +0.006805, no pass line); eps 0.0: pass
+ex4-s45 delivered strict [611 blocks] F_full: dense 0.052885 arm 0.059665 A-D +0.006781 ratio 1.1282; eps 0.0: MISS
+ex4-s45 delivered strict [611 blocks] F_worst: dense 0.077271 arm 0.084165 A-D +0.006893 ratio 1.0892 (windows from frame D 151 A 151; same-window max A-D +0.015152, no pass line); eps 0.0: MISS
+ex4-s45 delivered strict [611 blocks] P_full: dense 0.029857 arm 0.025992 A-D -0.003864 ratio 0.8706; eps 0.0: pass
+ex4-s45 delivered strict [611 blocks] P_worst: dense 0.045862 arm 0.041056 A-D -0.004806 ratio 0.8952 (windows from frame D 151 A 151; same-window max A-D +0.007065, no pass line); eps 0.0: pass
+ex4-s45 delivered own stillest blocks, F_full (no pass line): dense 0.052264 arm 0.063053
+ex4-s45: MISS on FastH3's temporal lines (F and P, full and worst window, both masks, both representations) by RULE-v2; no verdict on the arm
+rows sha256 2f87a54ce79bb3cf9e110d6bcc8968d0b741c053121f17ecd24433e07d357365
+ex4-s46 lossless joint [754 blocks] F_full: dense 0.296736 arm 0.306633 A-D +0.009896 ratio 1.0334; eps 0.0: MISS
+ex4-s46 lossless joint [754 blocks] F_worst: dense 0.314429 arm 0.343041 A-D +0.028612 ratio 1.0910 (windows from frame D 117 A 216; same-window max A-D +0.036272, no pass line); eps 0.0: MISS
+ex4-s46 lossless joint [754 blocks] P_full: dense 0.111843 arm 0.090231 A-D -0.021612 ratio 0.8068; eps 0.0: pass
+ex4-s46 lossless joint [754 blocks] P_worst: dense 0.136677 arm 0.145712 A-D +0.009036 ratio 1.0661 (windows from frame D 184 A 215; same-window max A-D +0.021577, no pass line); eps 0.0: MISS
+ex4-s46 lossless strict [600 blocks] F_full: dense 0.268718 arm 0.281955 A-D +0.013237 ratio 1.0493; eps 0.0: MISS
+ex4-s46 lossless strict [600 blocks] F_worst: dense 0.285929 arm 0.322286 A-D +0.036357 ratio 1.1272 (windows from frame D 118 A 216; same-window max A-D +0.042704, no pass line); eps 0.0: MISS
+ex4-s46 lossless strict [600 blocks] P_full: dense 0.106379 arm 0.090363 A-D -0.016016 ratio 0.8494; eps 0.0: pass
+ex4-s46 lossless strict [600 blocks] P_worst: dense 0.130647 arm 0.155746 A-D +0.025099 ratio 1.1921 (windows from frame D 184 A 215; same-window max A-D +0.035379, no pass line); eps 0.0: MISS
+ex4-s46 lossless own stillest blocks, F_full (no pass line): dense 0.265509 arm 0.304495
+ex4-s46 delivered joint [754 blocks] F_full: dense 0.059116 arm 0.064928 A-D +0.005811 ratio 1.0983; eps 0.0: MISS
+ex4-s46 delivered joint [754 blocks] F_worst: dense 0.084013 arm 0.088900 A-D +0.004888 ratio 1.0582 (windows from frame D 169 A 218; same-window max A-D +0.043881, no pass line); eps 0.0: MISS
+ex4-s46 delivered joint [754 blocks] P_full: dense 0.031545 arm 0.044589 A-D +0.013044 ratio 1.4135; eps 0.0: MISS
+ex4-s46 delivered joint [754 blocks] P_worst: dense 0.050368 arm 0.110771 A-D +0.060403 ratio 2.1992 (windows from frame D 186 A 218; same-window max A-D +0.097613, no pass line); eps 0.0: MISS
+ex4-s46 delivered strict [600 blocks] F_full: dense 0.055421 arm 0.060656 A-D +0.005236 ratio 1.0945; eps 0.0: MISS
+ex4-s46 delivered strict [600 blocks] F_worst: dense 0.078695 arm 0.092447 A-D +0.013752 ratio 1.1747 (windows from frame D 169 A 218; same-window max A-D +0.050936, no pass line); eps 0.0: MISS
+ex4-s46 delivered strict [600 blocks] P_full: dense 0.030707 arm 0.048521 A-D +0.017815 ratio 1.5802; eps 0.0: MISS
+ex4-s46 delivered strict [600 blocks] P_worst: dense 0.050458 arm 0.127331 A-D +0.076873 ratio 2.5235 (windows from frame D 186 A 218; same-window max A-D +0.115144, no pass line); eps 0.0: MISS
+ex4-s46 delivered own stillest blocks, F_full (no pass line): dense 0.054189 arm 0.064655
+ex4-s46: MISS on FastH3's temporal lines (F and P, full and worst window, both masks, both representations) by RULE-v2; no verdict on the arm
+rows sha256 09dc346c3243db7d43324a0038462353f1d10efb62351a7a01fb9a2739b4b5aa
+ex2-s45 lossless joint [754 blocks] F_full: dense 1.244470 arm 1.242283 A-D -0.002187 ratio 0.9982; eps 0.0: pass
+ex2-s45 lossless joint [754 blocks] F_worst: dense 1.680274 arm 1.675035 A-D -0.005239 ratio 0.9969 (windows from frame D 24 A 24; same-window max A-D +0.042877, no pass line); eps 0.0: pass
+ex2-s45 lossless joint [754 blocks] P_full: dense 0.238411 arm 0.203557 A-D -0.034854 ratio 0.8538; eps 0.0: pass
+ex2-s45 lossless joint [754 blocks] P_worst: dense 0.462171 arm 0.325778 A-D -0.136393 ratio 0.7049 (windows from frame D 218 A 190; same-window max A-D +0.032088, no pass line); eps 0.0: pass
+ex2-s45 lossless strict [744 blocks] F_full: dense 1.228747 arm 1.226383 A-D -0.002364 ratio 0.9981; eps 0.0: pass
+ex2-s45 lossless strict [744 blocks] F_worst: dense 1.659768 arm 1.654106 A-D -0.005662 ratio 0.9966 (windows from frame D 24 A 24; same-window max A-D +0.045484, no pass line); eps 0.0: pass
+ex2-s45 lossless strict [744 blocks] P_full: dense 0.235765 arm 0.202826 A-D -0.032939 ratio 0.8603; eps 0.0: pass
+ex2-s45 lossless strict [744 blocks] P_worst: dense 0.465334 arm 0.330771 A-D -0.134563 ratio 0.7108 (windows from frame D 218 A 190; same-window max A-D +0.030966, no pass line); eps 0.0: pass
+ex2-s45 lossless own stillest blocks, F_full (no pass line): dense 1.240721 arm 1.259901
+ex2-s45 delivered joint [754 blocks] F_full: dense 1.263385 arm 1.262124 A-D -0.001261 ratio 0.9990; eps 0.0: pass
+ex2-s45 delivered joint [754 blocks] F_worst: dense 1.703660 arm 1.680956 A-D -0.022704 ratio 0.9867 (windows from frame D 24 A 24; same-window max A-D +0.047083, no pass line); eps 0.0: pass
+ex2-s45 delivered joint [754 blocks] P_full: dense 0.220630 arm 0.181005 A-D -0.039625 ratio 0.8204; eps 0.0: pass
+ex2-s45 delivered joint [754 blocks] P_worst: dense 0.446341 arm 0.303813 A-D -0.142528 ratio 0.6807 (windows from frame D 218 A 190; same-window max A-D +0.030084, no pass line); eps 0.0: pass
+ex2-s45 delivered strict [744 blocks] F_full: dense 1.244152 arm 1.242931 A-D -0.001221 ratio 0.9990; eps 0.0: pass
+ex2-s45 delivered strict [744 blocks] F_worst: dense 1.681088 arm 1.657481 A-D -0.023607 ratio 0.9860 (windows from frame D 24 A 24; same-window max A-D +0.048590, no pass line); eps 0.0: pass
+ex2-s45 delivered strict [744 blocks] P_full: dense 0.217702 arm 0.180218 A-D -0.037484 ratio 0.8278; eps 0.0: pass
+ex2-s45 delivered strict [744 blocks] P_worst: dense 0.449183 arm 0.308701 A-D -0.140482 ratio 0.6873 (windows from frame D 218 A 198; same-window max A-D +0.032595, no pass line); eps 0.0: pass
+ex2-s45 delivered own stillest blocks, F_full (no pass line): dense 1.258922 arm 1.278468
+ex2-s45: pass on FastH3's temporal lines (F and P, full and worst window, both masks, both representations) by RULE-v2; no verdict on the arm
+rows sha256 17da98e6f08060937350704f3f53cbf707eb4f1c2cc1fb535c4dd4a82ba9877e
+ex2-s46 lossless joint [754 blocks] F_full: dense 2.657235 arm 2.679152 A-D +0.021917 ratio 1.0082; eps 0.0: MISS
+ex2-s46 lossless joint [754 blocks] F_worst: dense 6.000846 arm 6.051438 A-D +0.050592 ratio 1.0084 (windows from frame D 24 A 24; same-window max A-D +0.080367, no pass line); eps 0.0: MISS
+ex2-s46 lossless joint [754 blocks] P_full: dense 0.271106 arm 0.266293 A-D -0.004813 ratio 0.9822; eps 0.0: pass
+ex2-s46 lossless joint [754 blocks] P_worst: dense 0.584911 arm 0.625197 A-D +0.040286 ratio 1.0689 (windows from frame D 24 A 24; same-window max A-D +0.062075, no pass line); eps 0.0: MISS
+ex2-s46 lossless strict [741 blocks] F_full: dense 2.636121 arm 2.659154 A-D +0.023033 ratio 1.0087; eps 0.0: MISS
+ex2-s46 lossless strict [741 blocks] F_worst: dense 5.965983 arm 6.016469 A-D +0.050486 ratio 1.0085 (windows from frame D 24 A 24; same-window max A-D +0.084596, no pass line); eps 0.0: MISS
+ex2-s46 lossless strict [741 blocks] P_full: dense 0.265978 arm 0.262582 A-D -0.003396 ratio 0.9872; eps 0.0: pass
+ex2-s46 lossless strict [741 blocks] P_worst: dense 0.568052 arm 0.612727 A-D +0.044676 ratio 1.0786 (windows from frame D 24 A 24; same-window max A-D +0.065384, no pass line); eps 0.0: MISS
+ex2-s46 lossless own stillest blocks, F_full (no pass line): dense 2.676271 arm 2.683898
+ex2-s46 delivered joint [754 blocks] F_full: dense 2.804441 arm 2.829238 A-D +0.024797 ratio 1.0088; eps 0.0: MISS
+ex2-s46 delivered joint [754 blocks] F_worst: dense 6.182752 arm 6.230212 A-D +0.047460 ratio 1.0077 (windows from frame D 24 A 24; same-window max A-D +0.087287, no pass line); eps 0.0: MISS
+ex2-s46 delivered joint [754 blocks] P_full: dense 0.238268 arm 0.239879 A-D +0.001611 ratio 1.0068; eps 0.0: MISS
+ex2-s46 delivered joint [754 blocks] P_worst: dense 0.563899 arm 0.609423 A-D +0.045524 ratio 1.0807 (windows from frame D 24 A 24; same-window max A-D +0.070669, no pass line); eps 0.0: MISS
+ex2-s46 delivered strict [741 blocks] F_full: dense 2.781968 arm 2.807568 A-D +0.025600 ratio 1.0092; eps 0.0: MISS
+ex2-s46 delivered strict [741 blocks] F_worst: dense 6.146066 arm 6.193504 A-D +0.047438 ratio 1.0077 (windows from frame D 24 A 24; same-window max A-D +0.086664, no pass line); eps 0.0: MISS
+ex2-s46 delivered strict [741 blocks] P_full: dense 0.232149 arm 0.235331 A-D +0.003183 ratio 1.0137; eps 0.0: MISS
+ex2-s46 delivered strict [741 blocks] P_worst: dense 0.546148 arm 0.595380 A-D +0.049232 ratio 1.0901 (windows from frame D 24 A 24; same-window max A-D +0.074503, no pass line); eps 0.0: MISS
+ex2-s46 delivered own stillest blocks, F_full (no pass line): dense 2.823586 arm 2.833513
+ex2-s46: MISS on FastH3's temporal lines (F and P, full and worst window, both masks, both representations) by RULE-v2; no verdict on the arm
+rows sha256 b0c4b0bce280512131af13e5bd1d69ef8ae202d1c2fa70323dd3ceab070d3bb0
+ex5-s45 lossless joint [754 blocks] F_full: dense 1.630722 arm 1.639154 A-D +0.008432 ratio 1.0052; eps 0.0: MISS
+ex5-s45 lossless joint [754 blocks] F_worst: dense 3.887195 arm 3.837635 A-D -0.049560 ratio 0.9873 (windows from frame D 24 A 24; same-window max A-D +0.083644, no pass line); eps 0.0: pass
+ex5-s45 lossless joint [754 blocks] P_full: dense 0.272640 arm 0.277400 A-D +0.004760 ratio 1.0175; eps 0.0: MISS
+ex5-s45 lossless joint [754 blocks] P_worst: dense 0.656393 arm 0.672495 A-D +0.016101 ratio 1.0245 (windows from frame D 24 A 24; same-window max A-D +0.038632, no pass line); eps 0.0: MISS
+ex5-s45 lossless strict [730 blocks] F_full: dense 1.618525 arm 1.626537 A-D +0.008012 ratio 1.0050; eps 0.0: MISS
+ex5-s45 lossless strict [730 blocks] F_worst: dense 3.830583 arm 3.781701 A-D -0.048882 ratio 0.9872 (windows from frame D 24 A 24; same-window max A-D +0.085748, no pass line); eps 0.0: pass
+ex5-s45 lossless strict [730 blocks] P_full: dense 0.277343 arm 0.280902 A-D +0.003559 ratio 1.0128; eps 0.0: MISS
+ex5-s45 lossless strict [730 blocks] P_worst: dense 0.673742 arm 0.685981 A-D +0.012239 ratio 1.0182 (windows from frame D 24 A 24; same-window max A-D +0.039306, no pass line); eps 0.0: MISS
+ex5-s45 lossless own stillest blocks, F_full (no pass line): dense 1.635717 arm 1.686257
+ex5-s45 delivered joint [754 blocks] F_full: dense 1.746604 arm 1.753916 A-D +0.007311 ratio 1.0042; eps 0.0: MISS
+ex5-s45 delivered joint [754 blocks] F_worst: dense 4.077308 arm 4.019511 A-D -0.057797 ratio 0.9858 (windows from frame D 24 A 24; same-window max A-D +0.089087, no pass line); eps 0.0: pass
+ex5-s45 delivered joint [754 blocks] P_full: dense 0.247535 arm 0.252118 A-D +0.004583 ratio 1.0185; eps 0.0: MISS
+ex5-s45 delivered joint [754 blocks] P_worst: dense 0.653967 arm 0.668887 A-D +0.014920 ratio 1.0228 (windows from frame D 24 A 24; same-window max A-D +0.041298, no pass line); eps 0.0: MISS
+ex5-s45 delivered strict [730 blocks] F_full: dense 1.732248 arm 1.739147 A-D +0.006899 ratio 1.0040; eps 0.0: MISS
+ex5-s45 delivered strict [730 blocks] F_worst: dense 4.020507 arm 3.963950 A-D -0.056557 ratio 0.9859 (windows from frame D 24 A 24; same-window max A-D +0.091273, no pass line); eps 0.0: pass
+ex5-s45 delivered strict [730 blocks] P_full: dense 0.252634 arm 0.255966 A-D +0.003332 ratio 1.0132; eps 0.0: MISS
+ex5-s45 delivered strict [730 blocks] P_worst: dense 0.671484 arm 0.682338 A-D +0.010855 ratio 1.0162 (windows from frame D 24 A 24; same-window max A-D +0.042386, no pass line); eps 0.0: MISS
+ex5-s45 delivered own stillest blocks, F_full (no pass line): dense 1.751080 arm 1.801437
+ex5-s45: MISS on FastH3's temporal lines (F and P, full and worst window, both masks, both representations) by RULE-v2; no verdict on the arm
+rows sha256 0ee00ddf40b5f9cc0e1c0e0d09918ec80d741c25eb33db49dcaedf39f46a7c22
+ex5-s46 lossless joint [754 blocks] F_full: dense 2.008660 arm 1.988296 A-D -0.020365 ratio 0.9899; eps 0.0: pass
+ex5-s46 lossless joint [754 blocks] F_worst: dense 4.195191 arm 4.078369 A-D -0.116821 ratio 0.9722 (windows from frame D 180 A 180; same-window max A-D +0.051308, no pass line); eps 0.0: pass
+ex5-s46 lossless joint [754 blocks] P_full: dense 0.166864 arm 0.167137 A-D +0.000273 ratio 1.0016; eps 0.0: MISS
+ex5-s46 lossless joint [754 blocks] P_worst: dense 0.224386 arm 0.226237 A-D +0.001851 ratio 1.0082 (windows from frame D 217 A 217; same-window max A-D +0.019745, no pass line); eps 0.0: MISS
+ex5-s46 lossless strict [738 blocks] F_full: dense 2.009204 arm 1.988244 A-D -0.020959 ratio 0.9896; eps 0.0: pass
+ex5-s46 lossless strict [738 blocks] F_worst: dense 4.210902 arm 4.094292 A-D -0.116610 ratio 0.9723 (windows from frame D 180 A 180; same-window max A-D +0.052221, no pass line); eps 0.0: pass
+ex5-s46 lossless strict [738 blocks] P_full: dense 0.166864 arm 0.167626 A-D +0.000762 ratio 1.0046; eps 0.0: MISS
+ex5-s46 lossless strict [738 blocks] P_worst: dense 0.223042 arm 0.225159 A-D +0.002117 ratio 1.0095 (windows from frame D 217 A 217; same-window max A-D +0.020921, no pass line); eps 0.0: MISS
+ex5-s46 lossless own stillest blocks, F_full (no pass line): dense 2.016672 arm 1.994042
+ex5-s46 delivered joint [754 blocks] F_full: dense 2.146683 arm 2.114162 A-D -0.032521 ratio 0.9849; eps 0.0: pass
+ex5-s46 delivered joint [754 blocks] F_worst: dense 4.522508 arm 4.416631 A-D -0.105877 ratio 0.9766 (windows from frame D 180 A 189; same-window max A-D +0.059877, no pass line); eps 0.0: pass
+ex5-s46 delivered joint [754 blocks] P_full: dense 0.109976 arm 0.111688 A-D +0.001712 ratio 1.0156; eps 0.0: MISS
+ex5-s46 delivered joint [754 blocks] P_worst: dense 0.147411 arm 0.148297 A-D +0.000886 ratio 1.0060 (windows from frame D 218 A 179; same-window max A-D +0.018741, no pass line); eps 0.0: MISS
+ex5-s46 delivered strict [738 blocks] F_full: dense 2.146688 arm 2.113430 A-D -0.033259 ratio 0.9845; eps 0.0: pass
+ex5-s46 delivered strict [738 blocks] F_worst: dense 4.538307 arm 4.430360 A-D -0.107947 ratio 0.9762 (windows from frame D 180 A 189; same-window max A-D +0.059811, no pass line); eps 0.0: pass
+ex5-s46 delivered strict [738 blocks] P_full: dense 0.109703 arm 0.112156 A-D +0.002454 ratio 1.0224; eps 0.0: MISS
+ex5-s46 delivered strict [738 blocks] P_worst: dense 0.146526 arm 0.149848 A-D +0.003322 ratio 1.0227 (windows from frame D 218 A 179; same-window max A-D +0.020654, no pass line); eps 0.0: MISS
+ex5-s46 delivered own stillest blocks, F_full (no pass line): dense 2.155626 arm 2.120003
+ex5-s46: MISS on FastH3's temporal lines (F and P, full and worst window, both masks, both representations) by RULE-v2; no verdict on the arm
+rows sha256 fb97dd34b050156898918359fe701cd32dcfd8e451efa98abb602fa131cbad6a
+ROWS1895V2-DONE 2026-12-14T17:56:38Z load 5.71

@@ -1,0 +1,13 @@
+== bh-glx-803-c21u08 18:45:14 nproc 64 load 35.69 36.80 39.86
+Mem:             566         116         376           0          72         443
+/dev/nvme5n1    880G  821G   60G  94% /mnt/raid
+    PID USER        NI %CPU   RSS STAT PSR ELAPSED COMMAND
+3430289 smarton     19 2045 72927188 RNl 28   7097 python
+3552314 smarton     19  125 68616 RNl    6       2 python3
+   4679 root         0 99.9 2039528 RLl  2   12640 wekanode
+   4684 root         0 99.9 2039388 RLl  1   12640 wekanode
+3552449 smarton     19 77.5 103160 SNl   0       2 python3
+3552583 smarton     19 73.0 85068 RNl    0       1 python3
+3552585 smarton     19 73.0 97164 SNl    0       1 python3
+3552587 smarton     19 58.0 81916 DNl    5       1 python3
+rc 0

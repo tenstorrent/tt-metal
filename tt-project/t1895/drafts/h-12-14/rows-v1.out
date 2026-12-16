@@ -1,0 +1,85 @@
+IDENT1895 ex4-s45 noise D  A  frames D 647c7391c863170b4aa33aa30dab9b6d9dfb76def5e10266fd715a68de1761d2 A a4765ecdf13d2de66da5580674a25c556937779993f0a6f0cd6da8d32429c42e
+239de94463c64740015790923df7d18bb3a7513c92964a40911e1ad3b5e258de  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex4-served/t1895ex4-served-ex4s-n243-f6-e-s45-d5.mp4
+95daaedd727c7366a16cbce7fd1e0122038c37ccb317d5d3eb0e9a7dba96015c  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex4-served/t1895ex4-served-ex4s-n243-f6-e-s45-d0.mp4
+ex4-s45 lossless joint [754 blocks] flicker: dense 0.1937 arm 0.2004 A-D +0.0067; worst window A-D aligned +0.0139 own +0.0079 eps 0.000000: mean MISS, worst MISS
+ex4-s45 lossless joint [754 blocks] pulse: dense 0.0759 arm 0.0877 A-D +0.0119; worst window A-D aligned +0.0156 own +0.0151 eps 0.000000: mean MISS, worst MISS
+ex4-s45 lossless strict [638 blocks] flicker: dense 0.1792 arm 0.1865 A-D +0.0074; worst window A-D aligned +0.0159 own +0.0088 eps 0.000000: mean MISS, worst MISS
+ex4-s45 lossless strict [638 blocks] pulse: dense 0.0649 arm 0.0749 A-D +0.0100; worst window A-D aligned +0.0156 own +0.0137 eps 0.000000: mean MISS, worst MISS
+ex4-s45 lossless own stillest blocks (no pass line): dense 0.1819 arm 0.1980
+ex4-s45 delivered joint [754 blocks] flicker: dense 0.0157 arm 0.0175 A-D +0.0018; worst window A-D aligned +0.0057 own +0.0039 eps 0.000000: mean MISS, worst MISS
+ex4-s45 delivered joint [754 blocks] pulse: dense 0.0044 arm 0.0058 A-D +0.0014; worst window A-D aligned +0.0066 own +0.0028 eps 0.000000: mean MISS, worst MISS
+ex4-s45 delivered strict [638 blocks] flicker: dense 0.0146 arm 0.0163 A-D +0.0017; worst window A-D aligned +0.0062 own +0.0045 eps 0.000000: mean MISS, worst MISS
+ex4-s45 delivered strict [638 blocks] pulse: dense 0.0040 arm 0.0049 A-D +0.0009; worst window A-D aligned +0.0061 own +0.0019 eps 0.000000: mean MISS, worst MISS
+ex4-s45 delivered own stillest blocks (no pass line): dense 0.0151 arm 0.0175
+ex4-s45: MISS by the frozen rule (flicker and pulse, both masks, both encodes)
+IDENT1895 ex4-s46 noise D  A  frames D 3b2a85d97b60c60c45680b919bf2f7e94d363506c537d567468610a352eb428d A 002f9783c5b10352d34cf79285e18b410d96562b2e3503a6032d06627336ddbc
+416939418b2e37787d5e75e3bb6c8d94bc913abbb93d9fb0fe204f580654d10b  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex4-served/t1895ex4-served-ex4s-n243-f6-e-s46-d5.mp4
+db83ed6ed6535fd4f7b9f91478ae6460e27c4d12a2d4c9ef6c730368bfca8244  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex4-served/t1895ex4-served-ex4s-n243-f6-e-s46-d0.mp4
+ex4-s46 lossless joint [754 blocks] flicker: dense 0.1930 arm 0.1995 A-D +0.0065; worst window A-D aligned +0.0263 own +0.0200 eps 0.000000: mean MISS, worst MISS
+ex4-s46 lossless joint [754 blocks] pulse: dense 0.0724 arm 0.0844 A-D +0.0120; worst window A-D aligned +0.0183 own +0.0169 eps 0.000000: mean MISS, worst MISS
+ex4-s46 lossless strict [630 blocks] flicker: dense 0.1777 arm 0.1844 A-D +0.0067; worst window A-D aligned +0.0299 own +0.0248 eps 0.000000: mean MISS, worst MISS
+ex4-s46 lossless strict [630 blocks] pulse: dense 0.0606 arm 0.0707 A-D +0.0102; worst window A-D aligned +0.0167 own +0.0149 eps 0.000000: mean MISS, worst MISS
+ex4-s46 lossless own stillest blocks (no pass line): dense 0.1798 arm 0.1984
+ex4-s46 delivered joint [754 blocks] flicker: dense 0.0173 arm 0.0209 A-D +0.0035; worst window A-D aligned +0.0405 own +0.0194 eps 0.000000: mean MISS, worst MISS
+ex4-s46 delivered joint [754 blocks] pulse: dense 0.0095 arm 0.0028 A-D -0.0068; worst window A-D aligned +0.0030 own -0.0027 eps 0.000000: mean pass, worst MISS
+ex4-s46 delivered strict [630 blocks] flicker: dense 0.0164 arm 0.0202 A-D +0.0038; worst window A-D aligned +0.0465 own +0.0257 eps 0.000000: mean MISS, worst MISS
+ex4-s46 delivered strict [630 blocks] pulse: dense 0.0101 arm 0.0015 A-D -0.0086; worst window A-D aligned +0.0025 own -0.0038 eps 0.000000: mean pass, worst MISS
+ex4-s46 delivered own stillest blocks (no pass line): dense 0.0169 arm 0.0208
+ex4-s46: MISS by the frozen rule (flicker and pulse, both masks, both encodes)
+IDENT1895 ex2-s45 noise D  A  frames D d8ecbd7cd76a73c5aed8bced6d211bc8120bd8ec32f9cb7f5b62fd6bcc1eda68 A ea3e36f6b719892223b900013fc470e4d33b479de459281ff243c08e726810d8
+ecba77af24cb9239c53cdaf467a20551598669e25720248c312d3177afc7bcc3  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex2-served/t1895ex2-served-ex2s-n243-f6-e-s45-d5.mp4
+a1c3d81bc21d6b49c0e568e657013156985a939d2f8e68cbfd1d36d95e9a54f6  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex2-served/t1895ex2-served-ex2s-n243-f6-e-s45-d0.mp4
+ex2-s45 lossless joint [754 blocks] flicker: dense 1.0046 arm 1.0095 A-D +0.0050; worst window A-D aligned +0.0435 own -0.0059 eps 0.000000: mean MISS, worst MISS
+ex2-s45 lossless joint [754 blocks] pulse: dense 0.2690 arm 0.2891 A-D +0.0201; worst window A-D aligned +0.0461 own +0.0371 eps 0.000000: mean MISS, worst MISS
+ex2-s45 lossless strict [746 blocks] flicker: dense 0.9886 arm 0.9929 A-D +0.0043; worst window A-D aligned +0.0463 own -0.0094 eps 0.000000: mean MISS, worst MISS
+ex2-s45 lossless strict [746 blocks] pulse: dense 0.2673 arm 0.2872 A-D +0.0199; worst window A-D aligned +0.0445 own +0.0364 eps 0.000000: mean MISS, worst MISS
+ex2-s45 lossless own stillest blocks (no pass line): dense 0.9966 arm 1.0188
+ex2-s45 delivered joint [754 blocks] flicker: dense 1.0340 arm 1.0340 A-D -0.0001; worst window A-D aligned +0.0427 own -0.0197 eps 0.000000: mean pass, worst MISS
+ex2-s45 delivered joint [754 blocks] pulse: dense 0.1906 arm 0.2067 A-D +0.0161; worst window A-D aligned +0.0515 own +0.0090 eps 0.000000: mean MISS, worst MISS
+ex2-s45 delivered strict [746 blocks] flicker: dense 1.0160 arm 1.0153 A-D -0.0007; worst window A-D aligned +0.0446 own -0.0230 eps 0.000000: mean pass, worst MISS
+ex2-s45 delivered strict [746 blocks] pulse: dense 0.1894 arm 0.2054 A-D +0.0160; worst window A-D aligned +0.0500 own +0.0077 eps 0.000000: mean MISS, worst MISS
+ex2-s45 delivered own stillest blocks (no pass line): dense 1.0254 arm 1.0434
+ex2-s45: MISS by the frozen rule (flicker and pulse, both masks, both encodes)
+IDENT1895 ex2-s46 noise D  A  frames D e9485e2b370bcf9615e9a84db77dc0a788dd8bfec8b8252bebab17421eba4a71 A 4544cbf09fabbac8fd1c1976c5e6d242a40b6ee2e0f7dd666174a89311ef4927
+f6ad9687ce6ba8f4138792fb1359319db9e6012bb1bd6bb367cb9bebe69bfe45  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex2-served/t1895ex2-served-ex2s-n243-f6-e-s46-d5.mp4
+c3b59287a3dd3e2125b264824a5ac9a6fcf02f17e05b4e0510bd22aa36113913  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex2-served/t1895ex2-served-ex2s-n243-f6-e-s46-d0.mp4
+ex2-s46 lossless joint [754 blocks] flicker: dense 2.1930 arm 2.2117 A-D +0.0187; worst window A-D aligned +0.0710 own +0.0430 eps 0.000000: mean MISS, worst MISS
+ex2-s46 lossless joint [754 blocks] pulse: dense 0.3651 arm 0.3587 A-D -0.0064; worst window A-D aligned +0.0377 own -0.0745 eps 0.000000: mean pass, worst MISS
+ex2-s46 lossless strict [745 blocks] flicker: dense 2.1899 arm 2.2089 A-D +0.0191; worst window A-D aligned +0.0723 own +0.0422 eps 0.000000: mean MISS, worst MISS
+ex2-s46 lossless strict [745 blocks] pulse: dense 0.3661 arm 0.3595 A-D -0.0066; worst window A-D aligned +0.0373 own -0.0728 eps 0.000000: mean pass, worst MISS
+ex2-s46 lossless own stillest blocks (no pass line): dense 2.2140 arm 2.2165
+ex2-s46 delivered joint [754 blocks] flicker: dense 2.3237 arm 2.3449 A-D +0.0212; worst window A-D aligned +0.0700 own +0.0368 eps 0.000000: mean MISS, worst MISS
+ex2-s46 delivered joint [754 blocks] pulse: dense 0.2757 arm 0.2750 A-D -0.0007; worst window A-D aligned +0.0326 own -0.0679 eps 0.000000: mean pass, worst MISS
+ex2-s46 delivered strict [745 blocks] flicker: dense 2.3203 arm 2.3418 A-D +0.0214; worst window A-D aligned +0.0706 own +0.0362 eps 0.000000: mean MISS, worst MISS
+ex2-s46 delivered strict [745 blocks] pulse: dense 0.2766 arm 0.2756 A-D -0.0009; worst window A-D aligned +0.0323 own -0.0658 eps 0.000000: mean pass, worst MISS
+ex2-s46 delivered own stillest blocks (no pass line): dense 2.3457 arm 2.3497
+ex2-s46: MISS by the frozen rule (flicker and pulse, both masks, both encodes)
+IDENT1895 ex5-s45 noise D  A  frames D 422c1b85a384126f2da1b7e2a97a829c12ec3e2afdffee426abe2f4660c65a0e A b6e99e6ad51cd5913cfd343c2a41658d732bdbdc1b348ec788c5ec8f7784c30f
+86d2b8117d0023264a7840c96c2a3cfad42840ece0e3ed759b3f6a9321852501  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex5-served/t1895ex5-served-ex5s-n243-f6-e-s45-d5.mp4
+657f93de4aa22532675747e959fea66100e8856a26095e43f3e19e1183e71c0c  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex5-served/t1895ex5-served-ex5s-n243-f6-e-s45-d0.mp4
+ex5-s45 lossless joint [754 blocks] flicker: dense 1.3567 arm 1.3619 A-D +0.0052; worst window A-D aligned +0.0735 own -0.0399 eps 0.000000: mean MISS, worst MISS
+ex5-s45 lossless joint [754 blocks] pulse: dense 0.3281 arm 0.2784 A-D -0.0497; worst window A-D aligned +0.0051 own -0.0241 eps 0.000000: mean pass, worst MISS
+ex5-s45 lossless strict [727 blocks] flicker: dense 1.3437 arm 1.3486 A-D +0.0049; worst window A-D aligned +0.0722 own -0.0399 eps 0.000000: mean MISS, worst MISS
+ex5-s45 lossless strict [727 blocks] pulse: dense 0.3313 arm 0.2843 A-D -0.0470; worst window A-D aligned +0.0085 own -0.0218 eps 0.000000: mean pass, worst MISS
+ex5-s45 lossless own stillest blocks (no pass line): dense 1.3585 arm 1.4003
+ex5-s45 delivered joint [754 blocks] flicker: dense 1.4656 arm 1.4705 A-D +0.0049; worst window A-D aligned +0.0798 own -0.0451 eps 0.000000: mean MISS, worst MISS
+ex5-s45 delivered joint [754 blocks] pulse: dense 0.2350 arm 0.1686 A-D -0.0663; worst window A-D aligned -0.0101 own -0.0265 eps 0.000000: mean pass, worst pass
+ex5-s45 delivered strict [727 blocks] flicker: dense 1.4516 arm 1.4557 A-D +0.0041; worst window A-D aligned +0.0781 own -0.0447 eps 0.000000: mean MISS, worst MISS
+ex5-s45 delivered strict [727 blocks] pulse: dense 0.2380 arm 0.1748 A-D -0.0632; worst window A-D aligned -0.0024 own -0.0256 eps 0.000000: mean pass, worst pass
+ex5-s45 delivered own stillest blocks (no pass line): dense 1.4673 arm 1.5101
+ex5-s45: MISS by the frozen rule (flicker and pulse, both masks, both encodes)
+IDENT1895 ex5-s46 noise D  A  frames D 9348951fe7af130200263141ff318aeb496fce48c1151623351deeb1cf9d442a A 97147c23c9dc263941121ce722071432aeaa502b8ec2a4506293fd069a8d0c57
+5755e36a138a898e25a35d2a8b361a18e14a42e4e521fc49fef7eb4a332c15d0  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex5-served/t1895ex5-served-ex5s-n243-f6-e-s46-d5.mp4
+618db05ee55cda7a61e6c894ef59f6603a7457880c3dc1e9feffbe10a648756f  /mnt/raid/smarton/fasth3-d30u08/t1895/out/t1895ex5-served/t1895ex5-served-ex5s-n243-f6-e-s46-d0.mp4
+ex5-s46 lossless joint [754 blocks] flicker: dense 1.6858 arm 1.6696 A-D -0.0162; worst window A-D aligned +0.0438 own -0.0987 eps 0.000000: mean pass, worst MISS
+ex5-s46 lossless joint [754 blocks] pulse: dense 0.1792 arm 0.2110 A-D +0.0318; worst window A-D aligned +0.0867 own +0.0417 eps 0.000000: mean MISS, worst MISS
+ex5-s46 lossless strict [739 blocks] flicker: dense 1.6878 arm 1.6708 A-D -0.0170; worst window A-D aligned +0.0439 own -0.0937 eps 0.000000: mean pass, worst MISS
+ex5-s46 lossless strict [739 blocks] pulse: dense 0.1804 arm 0.2123 A-D +0.0319; worst window A-D aligned +0.0868 own +0.0425 eps 0.000000: mean MISS, worst MISS
+ex5-s46 lossless own stillest blocks (no pass line): dense 1.6948 arm 1.6782
+ex5-s46 delivered joint [754 blocks] flicker: dense 1.8152 arm 1.7893 A-D -0.0259; worst window A-D aligned +0.0510 own -0.0984 eps 0.000000: mean pass, worst MISS
+ex5-s46 delivered joint [754 blocks] pulse: dense 0.0838 arm 0.1168 A-D +0.0330; worst window A-D aligned +0.0967 own +0.0716 eps 0.000000: mean MISS, worst MISS
+ex5-s46 delivered strict [739 blocks] flicker: dense 1.8172 arm 1.7902 A-D -0.0270; worst window A-D aligned +0.0504 own -0.0974 eps 0.000000: mean pass, worst MISS
+ex5-s46 delivered strict [739 blocks] pulse: dense 0.0853 arm 0.1181 A-D +0.0328; worst window A-D aligned +0.0950 own +0.0700 eps 0.000000: mean MISS, worst MISS
+ex5-s46 delivered own stillest blocks (no pass line): dense 1.8247 arm 1.7985
+ex5-s46: MISS by the frozen rule (flicker and pulse, both masks, both encodes)
+ROWS1895-DONE 2026-12-14T17:57:27Z load 5.20

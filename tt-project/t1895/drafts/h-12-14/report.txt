@@ -1,0 +1,45 @@
+Task 1895 helper report (10:10 PST). Steps 1-8 done; nothing failed.
+
+First open: 09:53 PST (job records 09:53:08, first sidecar 09:54), after the rule hash went out at 09:52 PST.
+
+Identity
+
+| item | result |
+| --- | --- |
+| broker jobs | ex4r 250, ex2r 258, ex5r 261; rc 0 each |
+| `.ident` | equal, 7e5f69d4...; 12 sha256 lines (driver, job script, runner, cases file, six pictures, keys file, tree COMMIT file); no weights hash |
+| `.libs` | ex4r = ex2r (387 files, 41df00d7...). ex5r NOT equal (388, 2f5c5f9f...): one extra line `c488c4fb... /usr/bin/sleep`, other 387 lines equal. Not fixed; whether it voids both ex5 pairs is your call |
+| AICLK / load | 32x800 at each start, load 6.91 / 10.53 / 6.47; clip ends: load 11.5-16.6, AICLK 1143-1350 |
+| keys | logs do not print the H3_SOL keys by name. The five expected values are in the keys file (6b68f60a..., hashed in `.ident`), each ARM-nvsched mark and every sidecar. Job summary text says `dense_steps=1`: stale label, its grep counts dense_steps=2 |
+| `T1882 edge ok=True` | 5 of 5 clips per job |
+| noise | D = A in all six pairs, video and audio. Seed 45 = author rig's, all 64 hex, same definition (c7dde335..., 63a343c5...) |
+| frames | 243 in all 24 files |
+| mp4 sha256 (s45 D/A, s46 D/A) | ex4 239de944/95daaedd, 41693941/db83ed6e; ex2 ecba77af/a1c3d81b, f6ad9687/c3b59287; ex5 86d2b811/657f93de, 5755e36a/618db05e; box = local |
+
+RULE-v2 rows (box load 7.84 before). Misses as dense/arm/A-D; L lossless, V delivered, j joint, s strict. No case PENDING.
+
+- ex4-s45 MISS, 8 of 16. F_full Lj 0.2999/0.3072/+0.0073, Ls 0.2729/0.2820/+0.0091, Vj 0.0570/0.0633/+0.0063, Vs 0.0529/0.0597/+0.0068; F_worst Lj 0.3196/0.3251/+0.0055, Ls 0.2924/0.3000/+0.0075, Vj 0.0838/0.0896/+0.0058, Vs 0.0773/0.0842/+0.0069.
+- ex4-s46 MISS, 14 of 16. F_full Lj +0.0099, Ls +0.0132, Vj +0.0058, Vs +0.0052; F_worst Lj +0.0286, Ls +0.0364, Vj +0.0049, Vs +0.0138; P_worst Lj +0.0090, Ls +0.0251, Vj 0.0504/0.1108/+0.0604, Vs 0.0505/0.1273/+0.0769; P_full Vj +0.0130, Vs +0.0178.
+- ex2-s45 pass, all 16; largest A-D -0.0012.
+- ex2-s46 MISS, 14 of 16. F_full +0.0219 to +0.0256 (dense 2.64-2.80); F_worst +0.0474 to +0.0506 (dense 5.97-6.18); P_worst +0.0403 to +0.0492; P_full Vj +0.0016, Vs +0.0032.
+- ex5-s45 MISS, 12 of 16. F_full +0.0069 to +0.0084; P_full +0.0033 to +0.0048; P_worst +0.0109 to +0.0161.
+- ex5-s46 MISS, 8 of 16. P_full +0.0003 to +0.0025; P_worst +0.0009 to +0.0033.
+
+Every dense and arm figure is in ROWS-v2.md and draft note 1.
+
+First rule (load 5.68 before): MISS in all six; checks missed 16, 14, 14, 12, 10, 12 of 16 (same case order).
+
+Diagnostics, no pass line
+- Background (bgstab, delivered mp4) ratio_own: ex4-s45 0.794, ex4-s46 1.003, ex2-s45 0.979, ex2-s46 0.942, ex5-s45 0.968, ex5-s46 1.019. ex4 camera is still (0.004 px), outside the sheet's rule.
+- Console: ex4-s45 arm 0.060, ex4-s46 arm 0.062 against Console 0.095 / 0.099 / 0.101 (seeds 42-44, other content; our crf 20 export against its crf 23): at or under Console: yes. ex2, ex5: no Console figure for this case. Nothing rendered.
+
+Paths
+- /home/smarton/fasth3/tt-metal/tt-project/t1895/ROWS-v2.md
+- /home/smarton/fasth3/tt-metal/tt-project/t1895/draft-rows-flicker.txt (line 1: rows note, 3,385 characters; line 3: bindings and diagnostics, 2,645). Not sent.
+- /home/smarton/fasth3/data/flash-sol/a-fl-acceptance/scorer/LIST-a-fl-cohort.txt (15 lines; no scoring started)
+- LIST note: `ttp note` prints no id; it is the 10:01:23 PST line of tt-project/state/runs/7447/progress.md.
+- Rows: /home/smarton/fasth3/data/flash-sol/a-fl-acceptance/rows-v2/ and rows/.
+
+Commit: a4895abf142c (ROWS-v2.md, draft, fetch1895.sh).
+
+Notes: rows1895.sh's IDENT line prints empty noise fields (it expects a string); noise was read from the sidecars.

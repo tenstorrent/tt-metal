@@ -1,0 +1,6 @@
+idle whole cores (0 of 32):
+cores with one busy thread: 1 2 18 19 23
+load: 46.21 46.04 45.71  18:48:18 UTC
+mem GB total/used/avail: 566/212/347
+raid free: 727G (13% used)
+rc 0

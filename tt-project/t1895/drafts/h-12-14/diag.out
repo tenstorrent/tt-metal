@@ -1,0 +1,5 @@
+BG start 18:00:10
+BG rc 0 18:01:55
+CON s45 rc 0 18:02:43
+CON s46 rc 0 18:03:25
+DIAG-DONE

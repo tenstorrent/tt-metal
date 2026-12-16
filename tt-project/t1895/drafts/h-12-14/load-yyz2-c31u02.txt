@@ -1,0 +1,10 @@
+== bh-glx-803-c31u02 18:45:14 nproc 64 load 42.03 35.93 24.21
+Mem:             566         181         315           0          69         378
+/dev/nvme5n1    880G  539G  341G  62% /mnt/raid
+    PID USER        NI %CPU   RSS STAT PSR ELAPSED COMMAND
+2426275 smarton     19 1003 72026520 SNl 15    538 python
+2426310 smarton     19  997 72039780 RNl 31    538 python
+4110296 smarton     19  192 796180 RNl  49      51 python3
+   4494 root         0 99.9 2039384 RLl  1   11119 wekanode
+   4495 root         0 99.9 2039404 RLl  2   11119 wekanode
+rc 0

@@ -1,0 +1,18 @@
+== bh-glx-803-d26u08 18:45:14 nproc 64 load 44.45 45.28 45.42
+Mem:             566         212         130           0         222         347
+/dev/nvme5n1    880G  108G  728G  13% /mnt/raid
+    PID USER        NI %CPU   RSS STAT PSR ELAPSED COMMAND
+2620952 smarton     19 1808 78143032 RNl 12  36148 python
+3966564 smarton     19 1120 75539168 RNl 55  27503 python
+3940202 smarton     19  185 7599892 RNl 56     495 python
+3940196 smarton     19  184 7744772 RNl 61     495 python
+3940201 smarton     19  184 7801400 RNl 62     495 python
+3940198 smarton     19  184 7602532 RNl 63     495 python
+   4390 root         0 99.9 2039396 RLl  1   44975 wekanode
+   4389 root         0 98.9 2039400 RLl  2   44975 wekanode
+4125364 smarton     19 94.2 135268 RNl  54       4 python3
+4125349 smarton     19 93.0 134488 RNl  49       4 python3
+4125337 smarton     19 69.2 115724 DNl  52       4 python3
+4125341 smarton     19 67.2 105924 DNl  52       4 python3
+4125345 smarton     19 67.2 110336 DNl  50       4 python3
+rc 0
