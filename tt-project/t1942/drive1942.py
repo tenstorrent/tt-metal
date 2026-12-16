@@ -22,6 +22,8 @@ import json
 import os
 import shutil
 import signal
+import socket
+import subprocess
 import time
 import traceback
 from glob import glob
@@ -69,6 +71,10 @@ ARMS = {
     "vs": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
     "vs2": (3, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "2"}),
 }
+# vs8: the keys of vs in a process whose voice encoder was built with its time split (MINIMAX_H3_AUDIO_T_SHARD=1, a
+# load-time key, so run1942.sh gives the arm a process of its own; vs runs with the key at 0, as serving pins it).
+ARMS["vs8"] = ARMS["vs"]
+QSH = os.environ.get("QUIET_SH")  # a timing job on a broker box (send.sh with BROKER_BOX_QUIET=1): the gate, then marks
 ARM_KEYS = sorted({k for _, env in ARMS.values() for k in env})
 KEEP = (
     "low-res first stage",
@@ -248,15 +254,31 @@ def _stored_again(i):
     return decode_reference_audio(str(copy))
 
 
+def _quiet(*args):
+    if QSH:
+        subprocess.run(["bash", QSH, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
 def _timing(pipeline, prompt, picture, voice):
-    """The T1942_PLAN blocks: every clip's row has its plan letter; a resend starts in a folder of its own."""
+    """The T1942_PLAN blocks: every clip's row has its plan letter; a resend starts in a folder of its own.
+    Out of time with two timed new-input clips of the arm saved: the arm ends there (a `cut` row, repetitions cut)."""
+    gated = False
     for arm in ARMS_ON:
-        pictures, wave = (picture, picture), voice
+        pictures, wave, timed_a = (picture, picture), voice, 0
         for i, letter in enumerate(PLAN):
             if (ROOT / "stop").exists() or (DEADLINE and DEADLINE - time.time() < (60 if not i else 25)):
-                _append({"kind": "stopped", "before": f"{arm}-{i}{letter}", "left_s": round(DEADLINE - time.time(), 1)})
+                left = round(DEADLINE - time.time(), 1)
+                if timed_a >= 2 and not (ROOT / "stop").exists():
+                    _append({"kind": "cut", "before": f"{arm}-{i}{letter}", "left_s": left, "timed_a": timed_a})
+                    break
+                _append({"kind": "stopped", "before": f"{arm}-{i}{letter}", "left_s": left})
                 (ROOT / "stopped").touch()
                 return False
+            if letter != "w" and not gated:
+                _quiet("gate")
+                gated = True
+            if letter != "w":
+                _quiet("mark", "start")
             heard = {}
             if letter in "ab":
                 pictures, new_wave = _new_inputs(picture, voice, i)
@@ -264,6 +286,9 @@ def _timing(pipeline, prompt, picture, voice):
                 wave = new_wave if letter == "a" else voice and _stored_again(i)
                 heard = {"voice_decode_s": round(time.time() - t0, 3)} if voice and letter == "b" else {}
             _, result, row = _clip(pipeline, prompt, pictures, wave, arm, 42 + i, letter != "w")
+            if letter != "w":
+                _quiet("mark", "end")
+            timed_a += letter == "a"
             heard |= {"voice_sha": _sha(wave[0])} if wave else {}
             _append({"kind": "clip", "plan": letter, **heard, **row, **_export(result, arm, 42 + i)})
     return True
@@ -287,6 +312,9 @@ def _run(mesh_device):
         pipeline._warming_audio_trace, pipeline.trace_audio = pipeline.trace_audio, False
         _serve_ladder(pipeline)
     load_s = round(time.perf_counter() - t0, 1)
+    shard = bool(getattr(pipeline, "audio_t_shard", False))
+    if PROC == "voice":  # the arm's name says how the voice encoder is built: never time the other form under it
+        assert shard == ("vs8" in ARMS_ON) and len({a == "vs8" for a in ARMS_ON}) == 1, (shard, ARMS_ON)
     prompt = (IN / "prompt.txt").read_text().strip()
     picture = Image.open(IN / "home.png").convert("RGB")
     assert picture.size == (W, H), picture.size
@@ -314,6 +342,10 @@ def _run(mesh_device):
         {
             "kind": "load",
             "proc": PROC,
+            "box": socket.gethostname().split(".")[0],
+            "audio_t_shard_key": os.environ.get("MINIMAX_H3_AUDIO_T_SHARD"),
+            "audio_t_shard": shard,
+            "quiet": bool(QSH),
             "load_s": load_s,
             "warm_split_voice_s": warm_s,
             "warm_lines": warm_lines,
