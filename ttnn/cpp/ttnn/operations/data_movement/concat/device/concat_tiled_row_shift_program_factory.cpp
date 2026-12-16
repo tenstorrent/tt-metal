@@ -72,13 +72,13 @@ tt::tt_metal::ProgramRunArgs row_shift_run_args(
     const uint32_t extra = num_output_tiles % cores.size();
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
+    // The row counts are the same on every core, so they go out once.
+    reader_run_args.common_runtime_arg_values = {{"out_tile_rows", out_tile_rows}};
+    reader_run_args.advanced_options.common_runtime_varargs = std::move(row_varargs);
     for (uint32_t i = 0, start = 0; i < cores.size(); ++i) {
         const uint32_t count = base + (i < extra ? 1 : 0);
         AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values,
-            cores[i],
-            {{"start_tile", start}, {"num_tiles", count}, {"out_tile_rows", out_tile_rows}});
-        reader_run_args.advanced_options.runtime_varargs.emplace(cores[i], row_varargs);
+            reader_run_args.runtime_arg_values, cores[i], {{"start_tile", start}, {"num_tiles", count}});
         AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values, cores[i], {{"num_pages", count}, {"start_id", start}});
         start += count;
@@ -219,13 +219,14 @@ ttnn::device_operation::ProgramArtifacts ConcatTiledRowShiftProgramFactory::crea
             },
         .runtime_arg_schema =
             {
-                .runtime_arg_names = {"start_tile", "num_tiles", "out_tile_rows"},
+                .runtime_arg_names = {"start_tile", "num_tiles"},
+                .common_runtime_arg_names = {"out_tile_rows"},
             },
         .hw_config = ttnn::create_reader_datamovement_config(),
         .advanced_options =
             {
                 // in_rows[N], then in_tile_rows[N].
-                .num_runtime_varargs = 2 * num_input_tensors,
+                .num_common_runtime_varargs = 2 * num_input_tensors,
                 .tensor_binding_sequences =
                     {
                         experimental::KernelAdvancedOptions::TensorBindingSequence{
