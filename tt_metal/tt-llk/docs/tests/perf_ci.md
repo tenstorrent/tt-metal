@@ -50,7 +50,7 @@ Each leg runs `tests/run_llk_perf_wormhole.sh` or `tests/run_llk_perf_blackhole.
 
 ## Splitting the suite into legs
 `--perf-splits N --perf-group G` cuts the collected tests, in collection order, into N contiguous chunks of equal estimated time. The estimate for a test is its measured duration from the last run of the same kind, or, when there is none, its module's cost from `tests/perf_split_costs.json` (`perf_split_costs_sol.json` for SoL).
-The durations come from the `test-durations-*` artifacts of a previous run, summed by `perf/sum_split_durations.py`. `llk-perf-impl.yaml` takes them from the run that measures the same way: the SoL nightly for SoL, the merge gate for Blackhole `L1_TO_L1` only, the branch-point legs of the PR gate for Wormhole `L1_TO_L1` only, and the non-SoL nightly for the rest.
+The durations come from the `test-durations-*` artifacts of a previous run, summed by `perf/sum_split_durations.py`. `llk-perf-impl.yaml` takes them from the run that measures the same way: the SoL nightly for SoL, the merge gate for Blackhole `L1_TO_L1` only, the branch-point legs of the PR gate for Wormhole `L1_TO_L1` only (the non-SoL nightly when no recent PR gate run measured Wormhole), and the non-SoL nightly for the rest.
 
 ## Compile offload
 The SoL nightly compiles each leg on a CPU runner (`llk-perf-shadow-compile`) and the board only runs the ELFs. If a board cannot use the CPU build, it compiles the leg itself and the fallback is reported to the LLK CI status channel.

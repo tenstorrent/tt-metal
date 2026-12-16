@@ -60,7 +60,12 @@ def _classify(*paths, cwd=None):
         # The merge gate measures Blackhole only.
         ("tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/llk_math_matmul.h", "false"),
         ("tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_math_matmul_api.h", "false"),
-        ("tt_metal/tt-llk/tests/python_tests/fuser/wormhole/fpu/common.py", "false"),
+        ("tt_metal/tt-llk/tests/python_tests/fuser/wormhole/parser.py", "false"),
+        ("tt_metal/tt-llk/tests/run_llk_perf_wormhole.sh", "false"),
+        # Except what the Blackhole fuser imports.
+        ("tt_metal/tt-llk/tests/python_tests/fuser/wormhole/fpu/common.py", "true"),
+        ("tt_metal/tt-llk/tests/python_tests/fuser/wormhole/packer/common.py", "true"),
+        ("tt_metal/tt-llk/tests/python_tests/fuser/wormhole/unpacker/common.py", "true"),
         ("tt_metal/tt-llk/tests/helpers/ld/memory.wormhole.ld", "false"),
         ("tt_metal/tt-llk/tests/helpers/include/tensix_types.h", "true"),
         ("tt_metal/hw/ckernels/quasar/llk_api/llk_math_api.h", "false"),

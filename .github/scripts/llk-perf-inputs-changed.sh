@@ -33,6 +33,12 @@ while IFS= read -r FILE; do
         $TESTS/python_tests/test_*.py)
             if imported_by_a_perf_test "$FILE"; then CHANGED=true; fi
             ;;
+        # The Blackhole fuser imports these from fuser/blackhole/*/common.py.
+        $TESTS/python_tests/fuser/wormhole/fpu/common.py|\
+        $TESTS/python_tests/fuser/wormhole/packer/common.py|\
+        $TESTS/python_tests/fuser/wormhole/unpacker/common.py)
+            CHANGED=true
+            ;;
         # Quasar, Wormhole, ttsim, accuracy sweeps (deselected by "not accuracy"), host-only
         # tests, and docs. None of these move a Blackhole perf number.
         tt_metal/tt-llk/tt_llk_quasar/**|tt_metal/hw/ckernels/quasar/**|\
@@ -40,12 +46,13 @@ while IFS= read -r FILE; do
         tt_metal/hw/inc/internal/tt-1xx/wormhole/**|\
         $TESTS/python_tests/accuracy/**|\
         $TESTS/hardware_free/**|$TESTS/run_hardware_free.sh|\
+        $TESTS/run_llk_perf_wormhole.sh|\
         $TESTS/run_quasar_regression.sh|$TESTS/run_ttsim_regression.sh|$TESTS/render_ttsim_report.py|\
         *.md)
             ;;
         # A "quasar" or "wormhole" directory anywhere under tests/: sources/quasar,
-        # python_tests/quasar, python_tests/fuser/quasar, python_tests/fuser/wormhole and
-        # python_tests/fuser/tests/quasar. A case pattern's "*" matches "/" as well, so
+        # python_tests/quasar, python_tests/fuser/quasar, python_tests/fuser/wormhole (except
+        # the files above) and python_tests/fuser/tests/quasar. A case pattern's "*" matches "/" as well, so
         # these cover every depth.
         $TESTS/*/quasar/**|$TESTS/*/wormhole/**)
             ;;

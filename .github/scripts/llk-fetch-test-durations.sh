@@ -6,6 +6,7 @@
 set -euo pipefail
 
 ROOT="$(cd "${BASH_SOURCE[0]%/*}/../.." && pwd)"
+PATTERN="${5:-test-durations-*}"
 
 ARGS=(-w "$1" -e "$3" -s success -L 60)
 [ -n "$2" ] && ARGS+=(-b "$2")
@@ -13,10 +14,10 @@ ARGS=(-w "$1" -e "$3" -s success -L 60)
 DOWNLOAD="$(mktemp -d)"
 for run in $(gh run list "${ARGS[@]}" --json databaseId --jq '.[].databaseId'); do
   names="$(gh api --paginate "repos/$GH_REPO/actions/runs/$run/artifacts" --jq '.artifacts[].name')"
-  grep -q '^test-durations-' <<<"$names" || continue
+  grep -qx "${PATTERN//\*/.*}" <<<"$names" || continue
   # A half-finished download must not be summed with the next run's files.
   DOWNLOAD="$(mktemp -d)"
-  gh run download "$run" -p "${5:-test-durations-*}" -D "$DOWNLOAD" && break
+  gh run download "$run" -p "$PATTERN" -D "$DOWNLOAD" && break
 done
 
 python3 "$ROOT/tt_metal/tt-llk/perf/sum_split_durations.py" "$DOWNLOAD" "$4"
