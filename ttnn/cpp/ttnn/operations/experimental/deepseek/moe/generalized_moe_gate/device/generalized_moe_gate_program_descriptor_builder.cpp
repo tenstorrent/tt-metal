@@ -6,12 +6,13 @@
 
 #include <bit>
 
-#include <tt_stl/assert.hpp>
-
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
-#include "ttnn/tensor/tensor_utils.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::experimental::deepseek::moe::generalized_moe_gate {
 
@@ -21,31 +22,80 @@ constexpr const char* kGeneralizedMoeGateKernelPath =
     "ttnn/cpp/ttnn/operations/experimental/deepseek/moe/generalized_moe_gate/device/kernels/"
     "generalized_moe_gate_kernel.cpp";
 
+// The one unified kernel source, built once per RISC.
+const tt::tt_metal::KernelSpecName kReaderKernel{"reader"};
+const tt::tt_metal::KernelSpecName kWriterKernel{"writer"};
+const tt::tt_metal::KernelSpecName kComputeKernel{"compute"};
+
+// Tensor-backed dataflow buffers, one per io tensor.
+const tt::tt_metal::DFBSpecName kInputDfb{"input"};
+const tt::tt_metal::DFBSpecName kBiasDfb{"bias"};
+const tt::tt_metal::DFBSpecName kOutputDfb{"output"};
+const tt::tt_metal::DFBSpecName kInputIndicesDfb{"input_indices"};
+const tt::tt_metal::DFBSpecName kOutputIndicesDfb{"output_indices"};
+// Multi-block combine: the per-block runs stashed in L1 (scores/bias bf16, idx uint16), then the tilize scratch
+// that converts a row-major run back to tiles (bf16 for scores + bias, uint16 for the bit-preserved idx).
+const tt::tt_metal::DFBSpecName kRunScoresDfb{"run_scores"};
+const tt::tt_metal::DFBSpecName kRunIdxDfb{"run_idx"};
+const tt::tt_metal::DFBSpecName kRunBiasDfb{"run_bias"};
+const tt::tt_metal::DFBSpecName kTilizeDfb{"tilize"};
+const tt::tt_metal::DFBSpecName kTilizeIdxDfb{"tilize_idx"};
+
 uint32_t float_bits_u32(float value) {
     static_assert(sizeof(float) == sizeof(uint32_t), "float must be 32 bits to pack into a compile-time arg");
     return std::bit_cast<uint32_t>(value);
 }
 
-void set_cb_page_size_for_tile(tt::tt_metal::CBDescriptor& cb_desc, const ttnn::Tensor& tensor) {
+// A dataflow buffer on the tensor's own sharded L1 memory: the whole per-core shard, split into tile-sized
+// entries (or a single entry when the tile size does not divide the shard).
+tt::tt_metal::DataflowBufferSpec make_tensor_backed_dfb(
+    const tt::tt_metal::DFBSpecName& dfb_name,
+    const tt::tt_metal::TensorParamName& tensor_name,
+    const ttnn::Tensor& tensor) {
     const auto& spec = tensor.tensor_spec();
     const auto& tile = spec.tile();
-    auto data_format = tt::tt_metal::datatype_to_dataformat_converter(spec.data_type());
-    uint32_t tile_size = tile.get_tile_size(data_format);
-    auto& fd = cb_desc.format_descriptors[0];
-    fd.tile = tt::tt_metal::TileDescriptor(tile);
-    fd.page_size = (cb_desc.total_size % tile_size == 0) ? tile_size : cb_desc.total_size;
+    const auto data_format = tt::tt_metal::datatype_to_dataformat_converter(spec.data_type());
+    const uint32_t tile_size = tile.get_tile_size(data_format);
+    const uint32_t shard_size = tensor.buffer()->aligned_size_per_bank();
+    const uint32_t entry_size = (shard_size % tile_size == 0) ? tile_size : shard_size;
+    return tt::tt_metal::DataflowBufferSpec{
+        .unique_id = dfb_name,
+        .entry_size = entry_size,
+        .num_entries = shard_size / entry_size,
+        .data_format_metadata = data_format,
+        .tile_format_metadata = tile,
+        .borrowed_from = tensor_name,
+    };
+}
+
+// An intermediate L1 dataflow buffer of num_tiles tiles in fmt_tensor's format.
+tt::tt_metal::DataflowBufferSpec make_intermediate_dfb(
+    const tt::tt_metal::DFBSpecName& dfb_name, const ttnn::Tensor& fmt_tensor, uint32_t num_tiles) {
+    const auto& spec = fmt_tensor.tensor_spec();
+    const auto& tile = spec.tile();
+    const auto data_format = tt::tt_metal::datatype_to_dataformat_converter(spec.data_type());
+    return tt::tt_metal::DataflowBufferSpec{
+        .unique_id = dfb_name,
+        .entry_size = tile.get_tile_size(data_format),
+        .num_entries = num_tiles,
+        .data_format_metadata = data_format,
+        .tile_format_metadata = tile,
+    };
+}
+
+tt::tt_metal::DFBBinding dfb_binding(
+    const tt::tt_metal::DFBSpecName& dfb_name, const char* accessor_name, tt::tt_metal::DFBEndpointType endpoint) {
+    return tt::tt_metal::DFBBinding{
+        .dfb_spec_name = dfb_name, .accessor_name = accessor_name, .endpoint_type = endpoint};
 }
 
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor build_moe_gate_program_descriptor(
+ttnn::device_operation::ProgramArtifacts build_moe_gate_program_artifacts(
     const tensor_args_t& tensor_args, const operation_attributes_t& operation_attrs) {
-    using tt::tt_metal::CoreRangeSet;
-    using tt::tt_metal::DataMovementConfigDescriptor;
-    using tt::tt_metal::DataMovementProcessor;
-    using tt::tt_metal::KernelDescriptor;
-    using tt::tt_metal::NOC;
-    using tt::tt_metal::NOC_MODE;
+    using namespace tt::tt_metal;
+    constexpr auto PRODUCER = DFBEndpointType::PRODUCER;
+    constexpr auto CONSUMER = DFBEndpointType::CONSUMER;
 
     const auto& input_tensor = tensor_args.input_tensor;
     const auto& bias_tensor = tensor_args.bias_tensor;
@@ -54,158 +104,129 @@ tt::tt_metal::ProgramDescriptor build_moe_gate_program_descriptor(
     const auto& output_indices_tensor = tensor_args.output_indices_tensor;
 
     // Inputs are already validated in validate_on_program_cache_miss (dtypes, sharding, shard shapes/grids/
-    // orientations, tiles, num_blocks bounds, grouped→single-block), which the framework runs before this
-    // builder on a cache miss. So this function assumes valid inputs and only constructs the descriptor —
-    // keep just the values the construction needs.
+    // orientations, tiles, num_blocks bounds, grouped -> single-block), which the framework runs before this builder.
     const auto& input_shard = input_tensor.shard_spec().value();
-    CoreRangeSet all_cores = input_shard.grid;
+    const CoreRangeSet& all_cores = input_shard.grid;
 
     // num_blocks = how many 32x32 tiles per input shard (one 256-expert block per tile). 256->1, 512->2.
-    const uint32_t num_blocks = (input_shard.shape[0] / 32) * (input_shard.shape[1] / 32);
+    const uint32_t input_shard_height_tiles = input_shard.shape[0] / 32;
+    const uint32_t input_shard_width_tiles = input_shard.shape[1] / 32;
+    const uint32_t num_blocks = input_shard_height_tiles * input_shard_width_tiles;
 
-    constexpr uint8_t input_cb = kInputCb;
-    constexpr uint8_t bias_cb = kBiasCb;
-    constexpr uint8_t output_cb = kOutputCb;
-    constexpr uint8_t input_indices_cb = kInputIndicesCb;
-    constexpr uint8_t output_indices_cb = kOutputIndicesCb;
-    // Intermediate L1 stash CBs for the multi-block combine: each holds num_blocks per-block run tiles
-    // for one field (scores/bias bf16, idx uint16). Only used when num_blocks > 1.
-    constexpr uint8_t run_scores_cb = 5;
-    constexpr uint8_t run_idx_cb = 6;
-    constexpr uint8_t run_bias_cb = 7;
-    // Scratch tiled CB for the L1-stash layout convert: a stashed run (row-major, via pack_untilize) is
-    // tilize'd into here, then transpose_wh'd into DEST math layout. bf16 (scores/bias).
-    constexpr uint8_t cb_tilize = 8;
-    // Separate uint16 tilize scratch for the idx field: the expert id must be BIT-PRESERVED through the
-    // round-trip (the SFPU reads it as a raw 16-bit id; a bf16 numeric convert would corrupt the bits).
-    constexpr uint8_t cb_tilize_idx = 9;
+    ProgramSpec spec{.name = "generalized_moe_gate"};
 
-    auto in_cb_desc = ttnn::cb_descriptor_from_sharded_tensor(input_cb, input_tensor);
-    auto bias_cb_desc = ttnn::cb_descriptor_from_sharded_tensor(bias_cb, bias_tensor);
-    auto out_cb_desc = ttnn::cb_descriptor_from_sharded_tensor(output_cb, output_tensor);
-    auto in_indices_cb_desc = ttnn::cb_descriptor_from_sharded_tensor(input_indices_cb, input_indices_tensor);
-    auto out_indices_cb_desc = ttnn::cb_descriptor_from_sharded_tensor(output_indices_cb, output_indices_tensor);
-
-    set_cb_page_size_for_tile(in_cb_desc, input_tensor);
-    set_cb_page_size_for_tile(bias_cb_desc, bias_tensor);
-    set_cb_page_size_for_tile(out_cb_desc, output_tensor);
-    set_cb_page_size_for_tile(in_indices_cb_desc, input_indices_tensor);
-    set_cb_page_size_for_tile(out_indices_cb_desc, output_indices_tensor);
-
-    // Build an intermediate (non-tensor) L1 CB sized for `num_tiles` tiles of fmt_tensor's format.
-    auto make_run_cb = [&](uint8_t cb_id, const ttnn::Tensor& fmt_tensor, uint32_t num_tiles) {
-        const auto& spec = fmt_tensor.tensor_spec();
-        const auto& tile = spec.tile();
-        auto df = tt::tt_metal::datatype_to_dataformat_converter(spec.data_type());
-        uint32_t tsz = tile.get_tile_size(df);
-        tt::tt_metal::CBDescriptor d;
-        d.total_size = num_tiles * tsz;
-        d.core_ranges = all_cores;
-        d.format_descriptors.push_back(
-            tt::tt_metal::CBFormatDescriptor{cb_id, df, tsz, tt::tt_metal::TileDescriptor(tile)});
-        return d;
-    };
-    auto run_scores_cb_desc = make_run_cb(run_scores_cb, input_tensor, num_blocks);    // bf16 (score), 1/block
-    auto run_idx_cb_desc = make_run_cb(run_idx_cb, input_indices_tensor, num_blocks);  // uint16 (idx), 1/block
-    auto run_bias_cb_desc = make_run_cb(run_bias_cb, input_tensor, num_blocks);        // bf16 (bias), 1/block
-    // cb_tilize holds the bf16 tilize-scratch for BOTH score+bias of every block (the combine tilizes all
-    // fields before the merge acquire), so 2 bf16 tiles per block. cb_tilize_idx holds 1 uint16 idx/block.
-    auto cb_tilize_desc = make_run_cb(cb_tilize, input_tensor, 2 * num_blocks);              // bf16 scratch
-    auto cb_tilize_idx_desc = make_run_cb(cb_tilize_idx, input_indices_tensor, num_blocks);  // uint16 scratch
-
-    KernelDescriptor::NamedCompileTimeArgs ncrisc_named = {
-        {"moe_gate_input_cb", input_cb},
-        {"moe_gate_bias_cb", bias_cb},
-        {"moe_gate_input_indices_cb", input_indices_cb},
-        {"moe_gate_num_blocks", num_blocks},
-        {"moe_gate_is_active_core", 1},
-    };
-    KernelDescriptor::NamedCompileTimeArgs brisc_named = {
-        {"moe_gate_output_cb", output_cb},
-        {"moe_gate_output_indices_cb", output_indices_cb},
-        {"moe_gate_is_active_core", 1},
-    };
-    KernelDescriptor::NamedCompileTimeArgs trisc_named = {
-        {"moe_gate_input_cb", input_cb},
-        {"moe_gate_bias_cb", bias_cb},
-        {"moe_gate_input_indices_cb", input_indices_cb},
-        {"moe_gate_output_cb", output_cb},
-        {"moe_gate_output_indices_cb", output_indices_cb},
-        {"moe_gate_eps", float_bits_u32(operation_attrs.eps)},
-        {"moe_gate_scaling_factor", float_bits_u32(operation_attrs.scaling_factor)},
-        {"moe_gate_enable_sigmoid", operation_attrs.enable_sigmoid ? 1u : 0u},
-        {"moe_gate_topk", operation_attrs.topk},
-        {"moe_gate_softmax", operation_attrs.output_softmax ? 1u : 0u},
-        {"moe_gate_ungrouped_top8", operation_attrs.grouped ? 0u : 1u},
-        {"moe_gate_num_blocks", num_blocks},
-        {"moe_gate_run_scores_cb", run_scores_cb},
-        {"moe_gate_run_idx_cb", run_idx_cb},
-        {"moe_gate_run_bias_cb", run_bias_cb},
-        {"moe_gate_cb_tilize", cb_tilize},
-        {"moe_gate_cb_tilize_idx", cb_tilize_idx},
-        {"moe_gate_is_active_core", 1},
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = kInputTensor, .spec = input_tensor.tensor_spec()},
+        TensorParameter{.unique_id = kBiasTensor, .spec = bias_tensor.tensor_spec()},
+        TensorParameter{.unique_id = kOutputTensor, .spec = output_tensor.tensor_spec()},
+        TensorParameter{.unique_id = kInputIndicesTensor, .spec = input_indices_tensor.tensor_spec()},
+        TensorParameter{.unique_id = kOutputIndicesTensor, .spec = output_indices_tensor.tensor_spec()},
     };
 
-    tt::tt_metal::ComputeConfigDescriptor compute_config{};
-    compute_config.math_fidelity = tt::tt_metal::MathFidelity::HiFi4;
-    // Full DEST sync (single 16-tile bank; no double-buffer bank alternation across tile_regs_acquire).
-    // The multi-block combine parks block0's run in DEST and reads it back in block1's SEPARATE acquire;
-    // that only survives if acquire does not swap banks.
-    compute_config.dst_full_sync_en = true;
+    // Declaration order is load-bearing: a dataflow buffer takes the lowest DFB id not used by the buffers declared
+    // before it, so the buffers get ids 0-9 in this order, the legacy CB ids. deepseek_compute_kernel_init configures
+    // unpack and pack from id 0 directly, which must be the input buffer.
+    spec.dataflow_buffers = {
+        make_tensor_backed_dfb(kInputDfb, kInputTensor, input_tensor),
+        make_tensor_backed_dfb(kBiasDfb, kBiasTensor, bias_tensor),
+        make_tensor_backed_dfb(kOutputDfb, kOutputTensor, output_tensor),
+        make_tensor_backed_dfb(kInputIndicesDfb, kInputIndicesTensor, input_indices_tensor),
+        make_tensor_backed_dfb(kOutputIndicesDfb, kOutputIndicesTensor, output_indices_tensor),
+        make_intermediate_dfb(kRunScoresDfb, input_tensor, num_blocks),
+        make_intermediate_dfb(kRunIdxDfb, input_indices_tensor, num_blocks),
+        make_intermediate_dfb(kRunBiasDfb, input_tensor, num_blocks),
+        // The combine tilizes score and bias of every block before the merge: 2 bf16 tiles per block.
+        make_intermediate_dfb(kTilizeDfb, input_tensor, 2 * num_blocks),
+        make_intermediate_dfb(kTilizeIdxDfb, input_indices_tensor, num_blocks),
+    };
 
-    KernelDescriptor reader{
-        .kernel_source = std::string(kGeneralizedMoeGateKernelPath),
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .named_compile_time_args = std::move(ncrisc_named),
-        .config =
-            DataMovementConfigDescriptor{
-                .processor = DataMovementProcessor::RISCV_1,
-                .noc = NOC::RISCV_0_default,
-                .noc_mode = NOC_MODE::DM_DEDICATED_NOC,
+    // NCRISC: makes the resident input, bias and input-index shards available to compute.
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = kReaderKernel,
+        .source = kGeneralizedMoeGateKernelPath,
+        .dfb_bindings =
+            {
+                dfb_binding(kInputDfb, "moe_gate_input", PRODUCER),
+                dfb_binding(kBiasDfb, "moe_gate_bias", PRODUCER),
+                dfb_binding(kInputIndicesDfb, "moe_gate_input_indices", PRODUCER),
             },
-    };
+        .compile_time_args = {{"moe_gate_num_blocks", num_blocks}, {"moe_gate_is_active_core", 1}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    });
 
-    KernelDescriptor writer{
-        .kernel_source = std::string(kGeneralizedMoeGateKernelPath),
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .named_compile_time_args = std::move(brisc_named),
-        .config =
-            DataMovementConfigDescriptor{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = NOC::RISCV_1_default,
-                .noc_mode = NOC_MODE::DM_DEDICATED_NOC,
+    // BRISC: waits for the scores and indices compute packs into the resident output shards.
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = kWriterKernel,
+        .source = kGeneralizedMoeGateKernelPath,
+        .dfb_bindings =
+            {
+                dfb_binding(kOutputDfb, "moe_gate_output", CONSUMER),
+                dfb_binding(kOutputIndicesDfb, "moe_gate_output_indices", CONSUMER),
             },
-    };
+        .compile_time_args = {{"moe_gate_is_active_core", 1}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    });
 
-    KernelDescriptor compute_k{
-        .kernel_source = std::string(kGeneralizedMoeGateKernelPath),
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .named_compile_time_args = std::move(trisc_named),
-        .config = compute_config,
-    };
+    // TRISC: the gate itself; it produces and consumes the multi-block stash and tilize scratch.
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = kComputeKernel,
+        .source = kGeneralizedMoeGateKernelPath,
+        // A compute kernel built with no explicit level ran at O3 before Metal 2.0; a KernelSpec defaults to O2.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                dfb_binding(kInputDfb, "moe_gate_input", CONSUMER),
+                dfb_binding(kBiasDfb, "moe_gate_bias", CONSUMER),
+                dfb_binding(kInputIndicesDfb, "moe_gate_input_indices", CONSUMER),
+                dfb_binding(kOutputDfb, "moe_gate_output", PRODUCER),
+                dfb_binding(kOutputIndicesDfb, "moe_gate_output_indices", PRODUCER),
+                dfb_binding(kRunScoresDfb, "moe_gate_run_scores", PRODUCER),
+                dfb_binding(kRunScoresDfb, "moe_gate_run_scores", CONSUMER),
+                dfb_binding(kRunIdxDfb, "moe_gate_run_idx", PRODUCER),
+                dfb_binding(kRunIdxDfb, "moe_gate_run_idx", CONSUMER),
+                dfb_binding(kRunBiasDfb, "moe_gate_run_bias", PRODUCER),
+                dfb_binding(kRunBiasDfb, "moe_gate_run_bias", CONSUMER),
+                dfb_binding(kTilizeDfb, "moe_gate_tilize", PRODUCER),
+                dfb_binding(kTilizeDfb, "moe_gate_tilize", CONSUMER),
+                dfb_binding(kTilizeIdxDfb, "moe_gate_tilize_idx", PRODUCER),
+                dfb_binding(kTilizeIdxDfb, "moe_gate_tilize_idx", CONSUMER),
+            },
+        .compile_time_args =
+            {
+                {"moe_gate_eps", float_bits_u32(operation_attrs.eps)},
+                {"moe_gate_scaling_factor", float_bits_u32(operation_attrs.scaling_factor)},
+                {"moe_gate_enable_sigmoid", operation_attrs.enable_sigmoid ? 1u : 0u},
+                {"moe_gate_topk", operation_attrs.topk},
+                {"moe_gate_softmax", operation_attrs.output_softmax ? 1u : 0u},
+                {"moe_gate_ungrouped_top8", operation_attrs.grouped ? 0u : 1u},
+                {"moe_gate_num_blocks", num_blocks},
+                {"moe_gate_is_active_core", 1},
+            },
+        // Full DEST sync (single 16-tile bank; no double-buffer bank alternation across tile_regs_acquire):
+        // the multi-block combine parks block0's run in DEST and reads it back in block1's separate acquire.
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::HiFi4,
+                .sfpu_precision_mode = Precision::Precise,
+                .enable_32_bit_dest = false,
+                .double_buffer_dest = false,
+            },
+    });
 
-    tt::tt_metal::ProgramDescriptor program_desc;
-    program_desc.kernels.reserve(3);
-    program_desc.kernels.push_back(std::move(reader));
-    program_desc.kernels.push_back(std::move(writer));
-    program_desc.kernels.push_back(std::move(compute_k));
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "main",
+        .kernels = {kReaderKernel, kWriterKernel, kComputeKernel},
+        .target_nodes = all_cores,
+    });
 
-    program_desc.cbs.reserve(10);
-    program_desc.cbs.push_back(std::move(in_cb_desc));
-    program_desc.cbs.push_back(std::move(bias_cb_desc));
-    program_desc.cbs.push_back(std::move(out_cb_desc));
-    program_desc.cbs.push_back(std::move(in_indices_cb_desc));
-    program_desc.cbs.push_back(std::move(out_indices_cb_desc));
-    program_desc.cbs.push_back(std::move(run_scores_cb_desc));
-    program_desc.cbs.push_back(std::move(run_idx_cb_desc));
-    program_desc.cbs.push_back(std::move(run_bias_cb_desc));
-    program_desc.cbs.push_back(std::move(cb_tilize_desc));
-    program_desc.cbs.push_back(std::move(cb_tilize_idx_desc));
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(kInputTensor, input_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(kBiasTensor, bias_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(kOutputTensor, output_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(kInputIndicesTensor, input_indices_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(kOutputIndicesTensor, output_indices_tensor.mesh_tensor());
 
-    return program_desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::moe::generalized_moe_gate

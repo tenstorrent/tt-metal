@@ -8,7 +8,7 @@
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #elif defined(COMPILE_FOR_TRISC)
 #include <cstdint>
 #ifndef REDUCE_OP
@@ -28,7 +28,7 @@
 #include "api/compute/pack_untilize.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/experimental/generalized_moe_gate.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #endif
 
 namespace deepseek_v3_ops {
@@ -40,9 +40,9 @@ namespace deepseek_v3_ops {
 // Input: router logits [16, 16] + bias [16, 16] + indices [16, 16]
 // Output: top8 scores [1, 16] + top8 indices [1, 16] (only first 8 valid)
 //
-// CB States:
+// DFB States (every DFB is built once in kernel_main and passed in by reference):
 //   NCRISC: No-op (sharded buffer setup done in kernel file via setup_sharded_buffer)
-//   BRISC: Waits for output CBs (scores, indices)
+//   BRISC: Waits for output DFBs (scores, indices)
 //   TRISC: Computes sigmoid (optional), bias add, sorting, normalization
 // ============================================================================
 struct GeneralizedMoeGate {
@@ -111,9 +111,10 @@ struct GeneralizedMoeGate {
     template <typename CTArgs, bool IsActiveCore>
     class Op {
     public:
-        void operator()() {
+        template <typename... Dfbs>
+        void operator()(Dfbs&... dfbs) {
             if constexpr (IsActiveCore) {
-                impl();
+                impl(dfbs...);
             }
         }
 
@@ -123,13 +124,8 @@ struct GeneralizedMoeGate {
         // Run the full per-256 pipeline on block b, ending at merge16_to_run (a re-mergeable top-8
         // RUN at rows {0,2}, idx made global via +b*256), and pack its 3 fields (score/idx/bias)
         // to the L1 stash CBs (page b).
-        template <std::uint32_t b>
-        void process_block_to_run() {
-            CircularBuffer bias_cb(CTArgs::bias_cb);
-            CircularBuffer input_cb(CTArgs::input_cb);
-            CircularBuffer run_scores_cb(CTArgs::run_scores_cb);
-            CircularBuffer run_idx_cb(CTArgs::run_idx_cb);
-            CircularBuffer run_bias_cb(CTArgs::run_bias_cb);
+        template <std::uint32_t b, typename Dfb>
+        void process_block_to_run(Dfb& input_cb, Dfb& bias_cb, Dfb& run_scores_cb, Dfb& run_idx_cb, Dfb& run_bias_cb) {
             bias_cb.wait_front(1);
             input_cb.wait_front(1);
             reconfig_data_format_srca(CTArgs::input_indices_cb);
@@ -185,22 +181,35 @@ struct GeneralizedMoeGate {
 
 #endif
 
-        void impl() {
 #if defined(COMPILE_FOR_NCRISC)
-            // ================================================================
-            // NCRISC: No-op - sharded buffer setup done in kernel file
-            // ================================================================
+        // ================================================================
+        // NCRISC: No-op - sharded buffer setup done in kernel file
+        // ================================================================
+        void impl() {}
 
 #elif defined(COMPILE_FOR_BRISC)
-            // ================================================================
-            // BRISC: Wait for compute to finish
-            // ================================================================
-            CircularBuffer output_cb(CTArgs::output_cb);
-            CircularBuffer output_indices_cb(CTArgs::output_indices_cb);
+        // ================================================================
+        // BRISC: Wait for compute to finish
+        // ================================================================
+        template <typename Dfb>
+        void impl(Dfb& output_cb, Dfb& output_indices_cb) {
             output_indices_cb.wait_front(1);
             output_cb.wait_front(1);
+        }
 
 #elif defined(COMPILE_FOR_TRISC)
+        template <typename Dfb>
+        void impl(
+            Dfb& input_cb,
+            Dfb& bias_cb,
+            Dfb& input_indices_cb,
+            Dfb& output_cb,
+            Dfb& output_indices_cb,
+            Dfb& run_scores_cb,
+            Dfb& run_idx_cb,
+            Dfb& run_bias_cb,
+            Dfb& cb_tilize,
+            Dfb& cb_tilize_idx) {
             // ================================================================
             // TRISC: Compute gate logic
             // ================================================================
@@ -213,14 +222,9 @@ struct GeneralizedMoeGate {
             // input_indices: one persistent sharded tile PER block, holding that block's GLOBAL expert
             // ids (block b = arange + b*256). Block b copies tile b, so the pipeline tracks global ids
             // directly (no in-kernel offset add).
-            CircularBuffer input_indices_cb(CTArgs::input_indices_cb);
             input_indices_cb.wait_front(CTArgs::num_blocks);
 
             if constexpr (CTArgs::num_blocks == 1) {
-                CircularBuffer bias_cb(CTArgs::bias_cb);
-                CircularBuffer input_cb(CTArgs::input_cb);
-                CircularBuffer output_cb(CTArgs::output_cb);
-                CircularBuffer output_indices_cb(CTArgs::output_indices_cb);
                 // ============ single ≤256-block path: the proven fused single-op gate (128/256 top-8) ============
                 bias_cb.wait_front(1);
                 copy_init(CTArgs::input_indices_cb);
@@ -252,13 +256,6 @@ struct GeneralizedMoeGate {
                 output_indices_cb.push_back(1);
                 tile_regs_release();
             } else {
-                CircularBuffer run_scores_cb(CTArgs::run_scores_cb);
-                CircularBuffer run_idx_cb(CTArgs::run_idx_cb);
-                CircularBuffer run_bias_cb(CTArgs::run_bias_cb);
-                CircularBuffer cb_tilize(CTArgs::cb_tilize);
-                CircularBuffer cb_tilize_idx(CTArgs::cb_tilize_idx);
-                CircularBuffer output_cb(CTArgs::output_cb);
-                CircularBuffer output_indices_cb(CTArgs::output_indices_cb);
                 // ============ multi-block path ============
                 // A2 combine (L1 stash, v3 — MERGE-ONLY acquire). Both blocks are stashed to L1 via the
                 // proven round-trip (process_block_to_run). Then ALL fields are tilize'd into scratch, and a
@@ -266,8 +263,8 @@ struct GeneralizedMoeGate {
                 // same-acquire transpose_tile) restores both runs via transpose_tile -> interm -> SFPU place
                 // (block1->{0,2}, block0->{4,6}) and merges them. This mirrors the clean state of the proven
                 // 256 place-isolation. Per-block indices carry global ids.
-                process_block_to_run<0>();  // -> L1 run CBs page 0
-                process_block_to_run<1>();  // -> L1 run CBs page 1
+                process_block_to_run<0>(input_cb, bias_cb, run_scores_cb, run_idx_cb, run_bias_cb);  // -> page 0
+                process_block_to_run<1>(input_cb, bias_cb, run_scores_cb, run_idx_cb, run_bias_cb);  // -> page 1
                 // ---- tilize all fields BEFORE the merge acquire (tilize self-manages DEST). cb_tilize (bf16):
                 //      p0=b0 score, p1=b1 score, p2=b0 bias, p3=b1 bias. cb_tilize_idx (uint16): p0=b0 idx, p1=b1 idx.
                 compute_kernel_hw_startup(CTArgs::run_scores_cb, CTArgs::cb_tilize);
@@ -349,8 +346,8 @@ struct GeneralizedMoeGate {
                 output_indices_cb.push_back(1);
                 tile_regs_release();
             }
-#endif
         }
+#endif
     };  // class Op
 
 };  // struct GeneralizedMoeGate
