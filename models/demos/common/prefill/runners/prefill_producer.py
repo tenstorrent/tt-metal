@@ -490,6 +490,9 @@ def _decode_row_major_chunk(raw: bytes, head_dim: int, dtype: torch.dtype) -> to
 
 
 _KV_CHUNK_TOKENS = 32
+# Multi-turn resume: a resumed turn starts at the previous ISL rounded down to this (default the KV chunk, 32);
+# models with a coarser start granularity set PREFILL_PRODUCER_PREFIX_ALIGN (MiniMax-M4: 128, long_context.START_ALIGN).
+_PREFIX_ALIGN = int(os.environ.get("PREFILL_PRODUCER_PREFIX_ALIGN", str(_KV_CHUNK_TOKENS)))
 _BFP8_TILE_BYTES = 1088
 _SCALED_FP8_LATENT_DIM = 512
 _SCALED_FP8_SCALE_BLOCK = 128
@@ -774,7 +777,7 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
         if slot.done:
             completed += 1
             if next_req_id < cfg.max_requests:
-                prefix = (slot.actual_isl // _KV_CHUNK_TOKENS) * _KV_CHUNK_TOKENS
+                prefix = (slot.actual_isl // _PREFIX_ALIGN) * _PREFIX_ALIGN
                 if (
                     cfg.multi_turn_prob > 0
                     and prefix + CHUNK_SIZE <= MAX_SEQ_LEN

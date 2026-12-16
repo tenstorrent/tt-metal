@@ -396,7 +396,9 @@ class TtM4PrefillRuntime:
 
     # ------------------------------------------------------------------ test / bring-up read-back
     def read_layer_cache(self, kv_cache: M4Caches, slot_id: int, layer_slot: int, n_tokens: int):
-        """(latent [n, 256] device channel order [V|rope], pooled keys [n/4, 128]) in natural token order."""
+        """(latent [n, 256] device channel order [V|rope], pooled keys [n/4, 128]) in natural token order. Position p
+        lives at chip (p // cl) % sp, row (p // (sp*cl))*cl + p % cl whatever chunk start wrote it (a rotated chunk
+        only changes which chunk writes a block, test_m4_rotated_starts_host), so no per-start un-permute is needed."""
         sp, C = self.config.sp_factor, self.config.chunk_size
         cl = C // sp
         att = self.layers[layer_slot].attn
