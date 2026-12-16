@@ -33,6 +33,7 @@ inline void llk_unpack_AB_sub_bcast_col_init_custom(const std::uint32_t operandA
 
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operandA_id);
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandB_id);
+    llk_unpack_set_unp1_format(operandB_id);
 
     _llk_unpack_AB_sub_bcast_col_init_custom_(tensor_shape);
 }

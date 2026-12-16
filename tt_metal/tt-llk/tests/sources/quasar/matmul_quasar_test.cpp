@@ -32,23 +32,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t CT_DIM      = params.CT_DIM;
-    const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
-    const Operand& buffer_A         = params.buffer_A;
-    const Operand& buffer_B         = params.buffer_B;
+    const std::uint32_t CT_DIM        = params.CT_DIM;
+    const std::uint32_t RT_DIM        = params.RT_DIM;
+    const std::uint32_t KT_DIM        = params.KT_DIM;
+    const std::uint32_t REPEAT_BLOCKS = params.NUM_BLOCKS;
+    const Operand& buffer_A           = params.buffer_A;
+    const Operand& buffer_B           = params.buffer_B;
     const ckernel::TensorShape tensor_shape_A =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in0_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_A);
     const ckernel::TensorShape tensor_shape_B =
         ckernel::make_tensor_shape(params.in1_face_r_dim, params.in1_face_c_dim, params.num_faces_r_dim_B, params.num_faces_c_dim_B);
 #else
+    constexpr std::uint32_t REPEAT_BLOCKS         = NUM_BLOCKS;
     constexpr ckernel::TensorShape tensor_shape_A = ckernel::make_tensor_shape(in0_face_r_dim, in0_face_c_dim, num_faces_r_dim_A, num_faces_c_dim_A);
     constexpr ckernel::TensorShape tensor_shape_B = ckernel::make_tensor_shape(in1_face_r_dim, in1_face_c_dim, num_faces_r_dim_B, num_faces_c_dim_B);
 #endif
     // An output taller than one Dest section runs as blocks of rt_block rows, one section each.
-    const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
-    const std::uint32_t num_blocks = RT_DIM / rt_block;
+    const std::uint32_t rt_block    = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
+    const std::uint32_t dest_blocks = RT_DIM / rt_block;
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     // Matmul's hw startup takes the operands reversed: in0 (A) feeds SrcB and in1 (B) feeds SrcA.
@@ -83,18 +84,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            _perf_unpack_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR * num_blocks, rt_block, KT_DIM, CT_DIM);
+            _perf_unpack_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks, rt_block, KT_DIM, CT_DIM);
         }
         else
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 // Each block is the next rt_block rows of A; B is shared by every block.
-                for (std::uint32_t block = 0; block < num_blocks; block++)
+                for (std::uint32_t repeat = 0; repeat < REPEAT_BLOCKS; repeat++)
                 {
-                    for (std::uint32_t j = 0; j < KT_DIM; j++)
+                    for (std::uint32_t block = 0; block < dest_blocks; block++)
                     {
-                        _llk_unpack_matmul_(CT_DIM, rt_block, KT_DIM, block * rt_block * KT_DIM + j, j * CT_DIM, tensor_shape_A, tensor_shape_B);
+                        for (std::uint32_t j = 0; j < KT_DIM; j++)
+                        {
+                            _llk_unpack_matmul_(CT_DIM, rt_block, KT_DIM, block * rt_block * KT_DIM + j, j * CT_DIM, tensor_shape_A, tensor_shape_B);
+                        }
                     }
                 }
             }
@@ -117,21 +121,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t CT_DIM      = params.CT_DIM;
-    const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
+    const std::uint32_t CT_DIM        = params.CT_DIM;
+    const std::uint32_t RT_DIM        = params.RT_DIM;
+    const std::uint32_t KT_DIM        = params.KT_DIM;
+    const std::uint32_t REPEAT_BLOCKS = params.NUM_BLOCKS;
     const ckernel::TensorShape tensor_shape_A =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in0_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_A);
     const ckernel::TensorShape tensor_shape_B =
         ckernel::make_tensor_shape(params.in1_face_r_dim, params.in1_face_c_dim, params.num_faces_r_dim_B, params.num_faces_c_dim_B);
 #else
+    constexpr std::uint32_t REPEAT_BLOCKS         = NUM_BLOCKS;
     constexpr ckernel::TensorShape tensor_shape_A = ckernel::make_tensor_shape(in0_face_r_dim, in0_face_c_dim, num_faces_r_dim_A, num_faces_c_dim_A);
     constexpr ckernel::TensorShape tensor_shape_B = ckernel::make_tensor_shape(in1_face_r_dim, in1_face_c_dim, num_faces_r_dim_B, num_faces_c_dim_B);
 #endif
     // An output taller than one Dest section runs as blocks of rt_block rows, one section each.
-    const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
-    const std::uint32_t num_blocks = RT_DIM / rt_block;
+    const std::uint32_t rt_block    = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
+    const std::uint32_t dest_blocks = RT_DIM / rt_block;
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     const DataFormat math_format    = static_cast<DataFormat>(formats.math);
     const DataFormat startup_format = startup_src_format(formats.math);
@@ -162,11 +167,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            _perf_math_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR * num_blocks, rt_block, KT_DIM, CT_DIM);
+            _perf_math_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks, rt_block, KT_DIM, CT_DIM);
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR * num_blocks; loop++)
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks; loop++)
             {
                 for (std::uint32_t i = 0; i < KT_DIM; i++)
                 {
@@ -177,7 +182,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else
         {
             // One Dest section per block of rt_block x CT_DIM output tiles.
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR * num_blocks; loop++)
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks; loop++)
             {
                 for (std::uint32_t i = 0; i < KT_DIM; i++)
                 {
@@ -205,18 +210,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t CT_DIM      = params.CT_DIM;
-    const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
-    const Operand& buffer_Res       = params.buffer_Res;
+    const std::uint32_t CT_DIM        = params.CT_DIM;
+    const std::uint32_t RT_DIM        = params.RT_DIM;
+    const std::uint32_t REPEAT_BLOCKS = params.NUM_BLOCKS;
+    const Operand& buffer_Res         = params.buffer_Res;
     const ckernel::TensorShape output_shape =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in1_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_B);
 #else
+    constexpr std::uint32_t REPEAT_BLOCKS       = NUM_BLOCKS;
     constexpr ckernel::TensorShape output_shape = ckernel::make_tensor_shape(in0_face_r_dim, in1_face_c_dim, num_faces_r_dim_A, num_faces_c_dim_B);
 #endif
     // An output taller than one Dest section runs as blocks of rt_block rows, one section each.
-    const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
-    const std::uint32_t num_blocks = RT_DIM / rt_block;
+    const std::uint32_t rt_block    = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
+    const std::uint32_t dest_blocks = RT_DIM / rt_block;
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
     {
@@ -248,9 +254,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // No dest-dvalid section_done: WH/BH isolate packs without math handshake.
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t block = 0; block < num_blocks; block++)
+                for (std::uint32_t repeat = 0; repeat < REPEAT_BLOCKS; repeat++)
                 {
-                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, block * rt_block * CT_DIM /*start_l1_tile_idx*/, output_shape);
+                    for (std::uint32_t block = 0; block < dest_blocks; block++)
+                    {
+                        _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, (repeat * RT_DIM + block * rt_block) * CT_DIM /*start_l1_tile_idx*/, output_shape);
+                    }
                 }
             }
         }
@@ -258,10 +267,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t block = 0; block < num_blocks; block++)
+                for (std::uint32_t repeat = 0; repeat < REPEAT_BLOCKS; repeat++)
                 {
-                    _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, block * rt_block * CT_DIM /*start_l1_tile_idx*/, output_shape);
-                    _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    for (std::uint32_t block = 0; block < dest_blocks; block++)
+                    {
+                        _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, (repeat * RT_DIM + block * rt_block) * CT_DIM /*start_l1_tile_idx*/, output_shape);
+                        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }

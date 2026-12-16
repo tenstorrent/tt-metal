@@ -77,7 +77,7 @@ ttnn:
     bh_p150b_civ2_viommu: 45
     sim_wh_n150: 40
     sim_bh_p150: 40
-    sim_quasar: 25
+    sim_quasar: 27
   sanity:
     wh_n300_civ2: 290
     bh_p100: 545
@@ -94,8 +94,8 @@ ttnn:
     bh_galaxy: 40
     bh_p100: 815
     bh_p150b_civ2: 900  # data_movement leg 80 -> 100 min (#61862)
-    wh_n150_civ2: 1050
-    wh_n300_civ2: 1470
+    wh_n150_civ2: 1055  # graph report test in its own nightly job (#60436)
+    wh_n300_civ2: 1475  # graph report test in its own nightly job (#60436)
     bh_p150b_civ2_viommu: 125
     bh_p300: 60
     bh_quietbox_2: 60
@@ -154,7 +154,7 @@ ttnn:
 
 train:
   merge_gate:
-    bh_p150b_civ2_viommu: 60
+    bh_p150b_civ2_viommu: 90
   pr_gate:
     bh_p150b_civ2_viommu: 10
   unit:
@@ -166,10 +166,12 @@ train:
     bh_p100: 70
     bh_p150b_civ2: 265
   e2e_tier3:
-    bh_sc1_high_power: 305
+    bh_sc1_high_power: 330
 
 ttsim:
   merge_gate:
+    sim_wh_n150: 5
+    sim_bh_p150: 5
     sim_quasar: 15
   unit:
     sim_wh_n150: 15
@@ -177,7 +179,7 @@ ttsim:
   sanity:
     sim_wh_n150: 30
     sim_bh_p150: 30
-    sim_quasar: 30
+    sim_quasar: 45
 
 shield:
   e2e_tier2:
@@ -202,8 +204,8 @@ shield:
     bh_sc4: 380
     bh_sc1: 120
     # SC1 model perf jobs: GLM-5.3 MTP 2x[4,4] (100) + Kimi-K3 L24 (60) + Kimi-K3.1 L24 (70)
-    # + GLM-5.4 SC1 1M@5k (62) = 292.
-    bh_sc1_high_power: 292
+    # + GLM-5.4 SC1 1M@5k (62) + GLM-5.4 two-bank perf (20) = 312.
+    bh_sc1_high_power: 312
 
 scaleout:
   merge_gate:
@@ -354,7 +356,7 @@ llk:
     bh_p150b_civ2: 21600
   merge_gate:
     wh_n150_civ2: 300
-    bh_p150b_civ2_viommu: 100
+    bh_p150b_civ2_viommu: 115  # +15: LLK FD blackhole re-sharded 2 -> 3 (slow-runner timeouts at the 15 min ceiling)
   weekly:
     sim_wh_n150_xl: 75
     sim_bh_p150_xl: 240
@@ -390,21 +392,21 @@ models:
     bh_sc4: 75
     bh_sc4_high_power: 125
   e2e_tier2:
-    wh_llmbox_perf: 270
+    wh_llmbox_perf: 197
     wh_n150: 56
     wh_n300: 6
     bh_p150: 35
     bh_p300: 42
-    bh_quietbox_2: 215  # +6 for the gpt-oss-20b batched DFlash test, +18 for its e2e leg with the release settings (32 -> 50 min)
+    bh_quietbox_2: 167  # +6 for the gpt-oss-20b batched DFlash test, +18 for its e2e leg with the release settings (32 -> 50 min)
   e2e_tier3:
-    wh_llmbox_perf: 200
+    wh_llmbox_perf: 273
     wh_galaxy_perf: 55
     wh_n150: 108
     wh_n300: 60
     bh_p150: 51  # Command-R7B (PR #61253)
     bh_p150b_civ2: 30  # VibeVoice-1.5B (PR #51447)
     bh_p300: 13
-    bh_quietbox_2: 62
+    bh_quietbox_2: 110
   unit_tier1:
     wh_llmbox: 347  # TT-DiT encoder unit leg 45 -> 60 min (PR #61849)
     wh_n150: 133
@@ -413,29 +415,29 @@ models:
     bh_p150: 187  # MiniMax-M3 vision (PR #66232); +45, +40 and +75 TT-DiT VBench device port vs CPU reference: 480p, 720p and I2V sizes (PR #68772)
     bh_p150b_civ2: 5  # GLM-5.3-Flash host suites (PR #64931)
     bh_quietbox_2: 502
-    bh_galaxy: 75
+    bh_galaxy: 85
     bh_sc1: 410
     bh_sc4: 50
     bh_qb2: 20
   unit_tier2:
-    wh_llmbox: 114
-    wh_llmbox_perf: 206
-    wh_n150: 129
+    wh_llmbox: 107
+    wh_llmbox_perf: 151
+    wh_n150: 91
     wh_n300: 30
     wh_galaxy_perf: 85
-    bh_p150: 55
-    bh_quietbox_2: 70  # +5: GPT-OSS 20B unit tests 10 -> 15 min (the suite takes ~10 min)
+    bh_p150: 60  # +5: GPT-OSS 20B unit tests 10 -> 15 min (the one-copy prefill tests)
+    bh_quietbox_2: 15  # +5: GPT-OSS 20B unit tests 10 -> 15 min (the suite takes ~10 min)
   unit_tier3:
-    wh_llmbox: 90
+    wh_llmbox: 97
     wh_galaxy: 80
-    wh_llmbox_perf: 65
-    wh_n150: 83  # Command-R7B (PR #61253)
+    wh_llmbox_perf: 120
+    wh_n150: 121  # Command-R7B (PR #61253)
     wh_n150_civ2: 12
     wh_n300: 43
     bh_p150: 30
     bh_p150b_civ2: 8  # VibeVoice-1.5B (PR #51447)
     bh_p300: 30
-    bh_quietbox_2: 30
+    bh_quietbox_2: 85
   integration:
     wh_llmbox: 0
   device_perf:

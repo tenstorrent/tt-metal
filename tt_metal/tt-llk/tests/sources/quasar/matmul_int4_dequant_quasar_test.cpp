@@ -40,7 +40,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
     const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
     const Operand& buffer_B         = params.buffer_B;
     const ckernel::TensorShape tensor_shape_A =
@@ -108,7 +107,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t RT_DIM       = params.RT_DIM;
     const std::uint32_t KT_DIM       = params.KT_DIM;
     const std::uint32_t GROUP_KT_DIM = params.GROUP_KT_DIM;
-    const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
     const ckernel::TensorShape tensor_shape_A =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in0_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_A);
     const ckernel::TensorShape tensor_shape_B =
@@ -125,11 +123,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         // A partial last group would stay in a Dest section that is never handed to the SFPU.
         LLK_ASSERT(GROUP_KT_DIM > 0 && KT_DIM % GROUP_KT_DIM == 0, "KT_DIM must be a whole number of quantization groups");
+        // The SFPU scale stage walks 16-row faces of a 2x2 output tile.
+        LLK_ASSERT(
+            tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_B.face_r_dim == MAX_FACE_R_DIM &&
+                tensor_shape_B.total_num_faces() == NUM_FACES,
+            "int4 dequant: the SFPU scale stage supports 32x32 tiles only");
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
 
+        // matmul_block_init's ALU config, before the matmul init.
+        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
         _llk_math_matmul_init_<(ckernel::MathFidelity)MATH_FIDELITY, ENABLE_DIRECT_INDEXING, ENABLE_2X_FORMAT>(
             math_format, math_format, CT_DIM, RT_DIM, tensor_shape_A, tensor_shape_B);
         PROFILER_SYNC();
@@ -244,7 +249,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_C         = params.buffer_C;
     const Operand& buffer_S         = params.buffer_S;
     const Operand& buffer_T         = params.buffer_T;
@@ -410,9 +414,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                     // Let PACK0 overwrite the tiles (next loop's group 0) only once PACK1 is done.
                     // PACK0 waits for this only before a following loop.
-                    if (loop + 1 < LOOP_FACTOR)
+                    if constexpr (LOOP_FACTOR > 1)
                     {
-                        t6_semaphore_post<p_stall::PACK1>(EPILOGUE_DONE_SEM);
+                        if (loop + 1 < LOOP_FACTOR)
+                        {
+                            t6_semaphore_post<p_stall::PACK1>(EPILOGUE_DONE_SEM);
+                        }
                     }
                 }
             }
@@ -442,7 +449,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_groups  = params.KT_DIM / params.GROUP_KT_DIM;
     const Operand& buffer_Res       = params.buffer_Res;
     const ckernel::TensorShape output_shape =

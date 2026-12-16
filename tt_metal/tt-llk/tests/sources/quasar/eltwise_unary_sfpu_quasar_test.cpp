@@ -12,6 +12,13 @@
 #include "profiler.h"
 #include "quasar_test_common.h"
 #include "sfpu_stub.h"
+#include "params.h"
+
+// ema_tile writes its result to dst + EMA_OUTPUT_TILE_DELTA (1), so each Ema input tile takes two Dest tiles and the
+// output tile is the one packed.
+constexpr bool EMA_LAYOUT = (SFPU_UNARY_OPERATION == SfpuType::ema);
+constexpr std::uint32_t DST_TILE_STRIDE = EMA_LAYOUT ? 2 : 1;
+constexpr std::uint32_t OUT_TILE_OFFSET = EMA_LAYOUT ? 1 : 0;
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -30,25 +37,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
 #endif
-    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
+    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
     constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (is_fp32_dest_acc_en && !unpack_to_dest)
-    {
-        _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-            static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
-    }
-    else
-    {
-        _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
-    }
+    // compute_kernel_hw_startup configures both unpackers; copy_init then inits a one-tile unpack.
+    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+        static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
     if constexpr (unpack_to_dest)
     {
         // The to-dest placers carry no synchronization: the dest-dvalid handshake brackets them, and the DEST
@@ -57,18 +58,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("INIT")
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
-            ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
 
         if constexpr (unpack_to_dest)
         {
-            _llk_unpack_unary_operand_to_dest_init_(bfd_unpack);
+            _llk_unpack_unary_operand_to_dest_init_(bfd_unpack, tensor_shape);
         }
         else
         {
-            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(
-                bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, section_tiles);
+            _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape, 1 /*num_tiles*/);
         }
 
         // Program dest-dvalid CFG after HW configure so wait masks are the last
@@ -116,13 +115,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t section = 0; section < num_sections; ++section)
                 {
                     const std::uint32_t l1_tile_idx = section * section_tiles;
-                    if constexpr (unpack_to_dest)
+                    // copy_tile unpacks one tile per call.
+                    for (std::uint32_t tile = 0; tile < section_tiles; ++tile)
                     {
-                        _llk_unpack_unary_operand_to_dest_block_(l1_tile_idx, 0 /*dst_tile_idx*/, section_tiles);
-                    }
-                    else
-                    {
-                        _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(l1_tile_idx, ckernel::DEFAULT_TENSOR_SHAPE);
+                        if constexpr (unpack_to_dest)
+                        {
+                            _llk_unpack_unary_operand_to_dest_tile_(l1_tile_idx + tile, DST_TILE_STRIDE * tile /*dst_tile_idx*/, tensor_shape);
+                        }
+                        else
+                        {
+                            _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(l1_tile_idx + tile, tensor_shape);
+                        }
                     }
                     if constexpr (unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
@@ -158,14 +161,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
     const Operand& buffer_B             = params.buffer_B;
 #endif
-    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
+    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
     constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
@@ -179,6 +181,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
 
+        // copy_init's datacopy init: the ALU config, then (except for unpack to dest) the datacopy MOP.
+        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(src_format, src_format);
         if constexpr (!unpack_to_dest)
         {
             _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
@@ -188,8 +192,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // the INIT zone before the measured TILE_LOOP.
         if constexpr (sfpu_pass)
         {
-            _llk_math_eltwise_sfpu_init_();
-            test_utils::init_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, is_fp32_dest_acc_en, APPROX_MODE>();
+            if constexpr (!test_utils::unary_sfpu_init_runs_sfpu_init(SFPU_UNARY_OPERATION))
+            {
+                _llk_math_eltwise_sfpu_init_();
+            }
+            test_utils::init_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, is_fp32_dest_acc_en, APPROX_MODE, OUT_TILE_OFFSET>();
         }
 
         // Program dest-dvalid CFG after HW configure so wait masks are the last
@@ -245,7 +252,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t i = 0; i < section_tiles; ++i)
                     {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + DST_TILE_STRIDE * i);
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
@@ -262,7 +269,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             if (i % 2 == 0)
                             {
                                 test_utils::call_unary_sfpu_operation_quasar<SFPU_UNARY_OPERATION, dest_sync, is_fp32_dest_acc_en, APPROX_MODE>(
-                                    DST_INDEX + i /*dst_index*/,
+                                    DST_INDEX + DST_TILE_STRIDE * i /*dst_index*/,
                                     sfpu_in_format,
                                     true /*first*/,
                                     5.0f /*fill_const_value*/,
@@ -278,7 +285,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                 APPROX_MODE,
                                 SFPU_TEST_ITERATIONS,
                                 TYPECAST_IN_FORMAT,
-                                TYPECAST_OUT_FORMAT>(DST_INDEX + i, sfpu_in_format);
+                                TYPECAST_OUT_FORMAT>(DST_INDEX + DST_TILE_STRIDE * i, sfpu_in_format);
                         }
                     }
                 }
@@ -313,13 +320,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_Res           = params.buffer_Res;
 #endif
-    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
+    const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT * DST_TILE_STRIDE) / DST_TILE_STRIDE;
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
     constexpr bool sfpu_pass = !test_utils::is_unary_sfpu_no_op(SFPU_UNARY_OPERATION, TYPECAST_IN_FORMAT, TYPECAST_OUT_FORMAT);
 
@@ -328,7 +334,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
         ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-    _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, section_tiles);
+    _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, EMA_LAYOUT ? 1 : section_tiles);
     {
         START_PERF_MEASURE("INIT")
 
@@ -368,14 +374,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t pass = 0; pass < LOOP_FACTOR * num_sections; ++pass)
             {
-                _llk_pack_(DST_INDEX, (pass % num_sections) * section_tiles /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                if constexpr (EMA_LAYOUT)
+                {
+                    // Outputs sit between the inputs in Dest, so one tile per pack.
+                    for (std::uint32_t i = 0; i < section_tiles; ++i)
+                    {
+                        _llk_pack_(
+                            DST_INDEX + DST_TILE_STRIDE * i + OUT_TILE_OFFSET, (pass % num_sections) * section_tiles + i /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                    }
+                }
+                else
+                {
+                    _llk_pack_(DST_INDEX, (pass % num_sections) * section_tiles /*tile index*/, ckernel::DEFAULT_TENSOR_SHAPE);
+                }
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
                     _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
-                    // Drain this bank's dest-waited pack before issuing the next.
-                    // Queuing all LOOP_FACTOR packs into one tensix_sync makes the
-                    // TILE_LOOP ZONE_END wall-clock read return 0 on long SFPU ops.
-                    ckernel::wait_pack_idle();
                 }
             }
         }
