@@ -218,6 +218,22 @@ Entry plan_entry(
         }
     }
     e.cb_room = cost::call_cb_room(cost::cb_room_from_allocator(dev, out_pb));
+    // PRVB2 (DESIGN §2.45): the L1-sharded output's shard geometry for its routed writes (cost2d::out_l1_link_cycles,
+    // debug hook 2D_OWL1): the given output config, else the one the call allocates; a grid not anchored at (0, 0): none
+    uint64_t out_sg = 0;
+    if (out_sh && th == 32) {
+        const uint32_t Mt = (M + th - 1) / th;
+        const uint32_t out_Nt = prim::hw::is_pair(epi.act) ? w.Nt / 2 : w.Nt;
+        const auto mc = out_given ? omc : prim::l1s::default_out_mc(a.memory_config(), omc, w.Kt, out_Nt, Mt, th, w.gx, w.gy);
+        if (mc.buffer_type() == tt::tt_metal::BufferType::L1 && mc.shard_spec().has_value()) {
+            const auto& ss = *mc.shard_spec();
+            const auto bb = ss.grid.bounding_box();
+            if (bb.start_coord.x == 0 && bb.start_coord.y == 0) {
+                out_sg = prim::cost2d::out_sg_pack(ss.shape[0] / 32, ss.shape[1] / 32, uint32_t(bb.end_coord.x + 1),
+                                                   ss.orientation == tt::tt_metal::ShardOrientation::COL_MAJOR);
+            }
+        }
+    }
     if (in_sh || out_sh || ov) {  // sharded input or output, or the activation-relay program forced (_l1s.matmul)
         e.l1s = true;
         uint32_t in_mh = 0, in_kw = 0;  // the input's shard in tiles (NAT: the native 2D plan's source pricing)
@@ -235,7 +251,7 @@ Entry plan_entry(
         }
         e.l1s_choice = cost::l1s_choice(w, epi, e.cb_room, M, th, in_l1, out_l1, in_sh, out_sh,
                                         !ov && force && *force == "2D", ov ? std::nullopt : force,
-                                        ov.value_or(std::map<std::string, uint32_t>{}), ov.has_value(), in_mh, in_kw);
+                                        ov.value_or(std::map<std::string, uint32_t>{}), ov.has_value(), in_mh, in_kw, out_sg);
     } else {
         e.call = cost::plan_call(w, epi, e.cb_room, M, th, force_of(force), in_l1, out_l1);
     }
