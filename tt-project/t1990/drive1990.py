@@ -51,7 +51,7 @@ RECIPE = {
     K + "REFINE_STEPS": "1",
 }
 # The other served two-pass recipes (task 1990's widening): TWO_PASS_ENV of serving's h3.py (LCM, 2/3, learned upscale), small + refine forwards.
-# w = web default 8+3, p = picker 4+3, s = split 3+2; a = first pass's sound, b = the refine pass's sound kept.
+# w = web default 8+3, p = picker 4+3, s = split 3+2 (steps = small forwards + 1, as serving sends: split_steps/job_steps in h3.py; job 137 sent small + refine + 1 by mistake); a = first pass's sound, b = the refine pass's sound kept.
 LCM = {**RECIPE, K + "SAMPLER": "lcm"}
 
 
@@ -63,19 +63,19 @@ ARMS = {
     "a": (4, RECIPE, 90),
     "a2": (4, RECIPE, 90),
     "b": (4, RECIPE, 90),
-    "wa": (11, _lcm(8, 3), 90),
-    "wb": (11, _lcm(8, 3), 90),
-    "pa": (7, _lcm(4, 3), 90),
-    "pb": (7, _lcm(4, 3), 90),
-    "sa": (5, _lcm(3, 2), 90),
-    "sb": (5, _lcm(3, 2), 90),
+    "wa": (9, _lcm(8, 3), 90),
+    "wb": (9, _lcm(8, 3), 90),
+    "pa": (5, _lcm(4, 3), 90),
+    "pb": (5, _lcm(4, 3), 90),
+    "sa": (4, _lcm(3, 2), 90),
+    "sb": (4, _lcm(3, 2), 90),
     # the landing head's default path, unpatched: d = as served by default, o = MINIMAX_H3_REFINE_SOUND=off (the head before)
     "fd": (4, RECIPE, 90),
     "fo": (4, {**RECIPE, K + "REFINE_SOUND": "off"}, 90),
-    "wd": (11, _lcm(8, 3), 90),
-    "wo": (11, {**_lcm(8, 3), K + "REFINE_SOUND": "off"}, 90),
-    "pd": (7, _lcm(4, 3), 90),
-    "po": (7, {**_lcm(4, 3), K + "REFINE_SOUND": "off"}, 90),
+    "wd": (9, _lcm(8, 3), 90),
+    "wo": (9, {**_lcm(8, 3), K + "REFINE_SOUND": "off"}, 90),
+    "pd": (5, _lcm(4, 3), 90),
+    "po": (5, {**_lcm(4, 3), K + "REFINE_SOUND": "off"}, 90),
 }
 ARM_KEYS = sorted({k for _, env, _ in ARMS.values() for k in env})
 # task 1940's device job a1 on yyz2-c21u08 (index.json of base-s42-f243-ja1-c1): what the authors' run was fed
