@@ -403,9 +403,6 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeTransposeWHShortInit) {
 }
 
 TEST_F(LLKMeshDeviceFixture, TensixComputeTransposeWHDest) {
-    if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-        GTEST_SKIP() << "TensixComputeTransposeWHDest not implemented for Quasar yet";
-    }
     unit_tests::compute::transpose::TransposeConfig test_config = {
         .short_init = false,
         .transpose_dest = true,

@@ -182,15 +182,37 @@ def test_permute_negative_dim(device, h, w, dtype):
     assert_equal(torch_output_tensor, output_tensor)
 
 
-def test_permute_bfloat8(device):
-    torch.manual_seed(2005)
-    input_a = torch.randn(1, 160, 32, 32)
-    torch_output = torch.permute(input_a, (0, 2, 3, 1))
+def _one_exponent_input(shape, seed=0):
+    """Values in +-[1, 2) for a block float. They share one exponent, so values an op moves into another block of the
+    tile come back exactly."""
+    torch.manual_seed(seed)
+    magnitude = 1 + torch.rand(shape)
+    return torch.where(torch.rand(shape) < 0.5, -magnitude, magnitude)
 
-    tt_input = ttnn.from_torch(input_a, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
-    tt_output = ttnn.permute(tt_input, (0, 2, 3, 1))
-    tt_output = ttnn.to_torch(tt_output)
-    assert_with_pcc(torch_output, tt_output, 0.9999)
+
+def _mixed_exponent_input(shape, seed=0):
+    """Integers whose range (+-1, +-3 or +-7) changes every 16 values of the last dim, so block-float blocks get
+    different shared exponents. Integers up to 7 in magnitude are exact under any of those exponents, so values an op
+    moves into another block still come back exactly."""
+    torch.manual_seed(seed)
+    groups = (*shape[:-1], -(-shape[-1] // 16))
+    limit = torch.tensor([1.0, 3.0, 7.0])[torch.randint(0, 3, groups)].repeat_interleave(16, dim=-1)[..., : shape[-1]]
+    return torch.round((torch.rand(shape) * 2 - 1) * limit)
+
+
+@pytest.mark.parametrize(
+    "shape, dims",
+    [(shape, dims) for shape in [(2, 3, 32, 64), (2, 3, 32, 60)] for dims in itertools.permutations(range(4))]
+    + [((1, 160, 32, 32), (0, 2, 3, 1))],
+)
+@pytest.mark.parametrize("make_input", [_one_exponent_input, _mixed_exponent_input], ids=["one_exp", "mixed_exp"])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+def test_permute_block_float(device, dtype, make_input, dims, shape):
+    tt_input = ttnn.from_torch(make_input(shape, seed=2005), device=device, layout=ttnn.TILE_LAYOUT, dtype=dtype)
+    expected = ttnn.to_torch(tt_input).permute(dims).contiguous()
+    tt_output = ttnn.permute(tt_input, dims)
+    assert tt_output.dtype == dtype, f"Unexpected dtype: {tt_output.dtype}"
+    assert_equal(expected, ttnn.to_torch(tt_output))
 
 
 @pytest.mark.parametrize(
@@ -865,6 +887,52 @@ def test_permute_cache_miss_different_factory_row_major(device, isolate_program_
     assert_with_pcc(ref2, out2, 0.9999)
 
     assert device.cache_entries_counter.total == 2
+
+
+@pytest.mark.parametrize(
+    "orientation",
+    [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR],
+    ids=["row_major", "col_major"],
+)
+@pytest.mark.parametrize(
+    "origin, grid_dims",
+    [
+        ((0, 0), (2, 2)),
+        ((1, 1), (2, 2)),
+        ((2, 0), (1, 4)),
+        ((0, 2), (4, 1)),
+        ((1, 2), (2, 4)),
+        ((3, 0), (1, 1)),
+    ],
+    ids=["origin_2x2", "off11_2x2", "off20_1x4", "off02_4x1", "off12_2x4", "off30_1x1"],
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bfloat16", "float32"])
+def test_transpose_wh_height_sharded_offset_shard_grid(device, dtype, origin, grid_dims, orientation):
+    device_grid = device.compute_with_storage_grid_size()
+    if origin[0] + grid_dims[0] > device_grid.x or origin[1] + grid_dims[1] > device_grid.y:
+        pytest.skip("shard grid does not fit the device compute grid")
+
+    torch.manual_seed(0)
+    num_cores = grid_dims[0] * grid_dims[1]
+    shard_shape = [32, 64]
+    torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    torch_input = torch.rand((num_cores, 1, 32, 64), dtype=torch_dtype)
+
+    start = ttnn.CoreCoord(origin[0], origin[1])
+    end = ttnn.CoreCoord(origin[0] + grid_dims[0] - 1, origin[1] + grid_dims[1] - 1)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(start, end)})
+    mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, shard_shape, orientation),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem_config
+    )
+    tt_output = ttnn.transpose(tt_input, -2, -1)
+    result = ttnn.to_torch(ttnn.to_memory_config(tt_output, ttnn.DRAM_MEMORY_CONFIG))
+
+    assert_with_pcc(torch_input.transpose(-2, -1).float(), result.float(), 0.9999)
 
 
 @pytest.mark.parametrize("shape", [(1, 16, 160, 400), (1, 16, 64, 96), (1, 48, 40, 72), (2, 24, 20, 33)])

@@ -243,6 +243,7 @@ def _reduce_test_config_kwargs(
         "test_name": "sources/quasar/sfpu_reduce_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop, pool_type=pool_type),
             generate_input_dim(input_dimensions, input_dimensions),
             # SFPU-only op: operands reach Dest through unpack-to-dest, with no FPU
@@ -255,7 +256,6 @@ def _reduce_test_config_kwargs(
             NUM_FACES(4),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -629,31 +629,6 @@ def test_int32_reduce_column_average_exact(band):
     _assert_int32_lanes_equal(expected, result, f"Int32 column Average band '{band}'")
 
 
-# Cells where Quasar departs from the shared golden, which models the Wormhole/Blackhole pipeline: a
-# NaN leaving a 16-bit Dest packs as an infinity, and the SFPSWAP order ranks +NaN above every finite
-# value. Quasar keeps a Float16_b NaN as a NaN in L1, and its Min over a +NaN lane returns the NaN
-# on both formats. Measured on tt-perfsim; tracked in #69552. They stay in the sweep as strict
-# xfails, so a fix to Quasar or to the golden turns them into XPASS failures.
-_FLOAT16B_NAN_PACK_REASON = (
-    "Quasar packs a Float16_b NaN as NaN; the WH/BH golden expects +inf (#69552)"
-)
-_MIN_NAN_REASON = "Quasar SFPSWAP Min over a +NaN lane returns NaN; the WH/BH golden returns 1.0 (#69552)"
-_QUASAR_SPECIALS_DIVERGENCES = {
-    **{
-        (DataFormat.Float16_b, pool, edge_class): _FLOAT16B_NAN_PACK_REASON
-        for pool, edge_class in [
-            (ReducePool.Sum, "nan"),
-            (ReducePool.Average, "nan"),
-            (ReducePool.Max, "nan"),
-            (ReducePool.Sum, "both_inf"),
-            (ReducePool.Average, "both_inf"),
-        ]
-    },
-    (DataFormat.Float32, ReducePool.Min, "nan"): _MIN_NAN_REASON,
-    (DataFormat.Float16_b, ReducePool.Min, "nan"): _MIN_NAN_REASON,
-}
-
-
 @pytest.mark.quasar
 @pytest.mark.nightly
 @parametrize(
@@ -666,23 +641,21 @@ _QUASAR_SPECIALS_DIVERGENCES = {
     edge_class=runtime(sorted(_REDUCE_SPECIAL_CLASSES)),
     mathop=[MathOperation.ReduceColumn, MathOperation.ReduceRow],
 )
-def test_float_reduce_specials(request, mathop, pool_type, edge_class, formats):
+def test_float_reduce_specials(mathop, pool_type, edge_class, formats):
     """IEEE specials through the fold: a reduce propagates one poisoned lane to its whole output.
 
     +inf absorbs for Max, -inf for Min, either for Sum/Average; both_inf must still answer +inf /
     -inf for Max / Min. Those classes put their specials in reduced lane 0 only; all_inf and
     signed_zero fill the tile (see _build_reduce_specials_tile). signed_zero asserts only that the
-    fold returns a zero. Every lane is compared exactly, so a wrong finite lane fails too. Cells
-    where Quasar departs from the golden are xfailed; see _QUASAR_SPECIALS_DIVERGENCES.
+    fold returns a zero. Every lane is compared exactly, so a wrong finite lane fails too.
+
+    The golden's Quasar branch carries the two places Quasar departs from Wormhole/Blackhole
+    (#69552): a Float16_b NaN packs as a NaN rather than an infinity, and the fp32 SFPSWAP never
+    swaps on a NaN, so only a NaN in the fold's first position reaches the output. nan_not_first
+    is the class that tells the second apart from the total order.
 
     dest_acc follows the format, the one legal unpack-to-dest width, and both cells carry specials.
     """
-    divergence = _QUASAR_SPECIALS_DIVERGENCES.get(
-        (formats.input_format, pool_type, edge_class)
-    )
-    if divergence is not None:
-        request.node.add_marker(pytest.mark.xfail(reason=divergence, strict=True))
-
     dest_acc = dest_acc_for(formats.input_format)
     assert specials_safe(formats.input_format, formats.output_format, dest_acc), (
         f"{formats.input_format.name}->{formats.output_format.name} at dest_acc={dest_acc} no "

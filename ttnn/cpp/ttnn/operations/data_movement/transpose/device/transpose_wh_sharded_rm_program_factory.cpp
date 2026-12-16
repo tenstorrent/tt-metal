@@ -119,6 +119,9 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     // OUT_STAGING define, which is emitted exactly when the staging buffer is bound.
     // Quasar has no narrow-row pack, so it always stages and the writer drops each row's padding.
     const bool use_out_staging = ht > 8 || input_tensor.device()->arch() == tt::ARCH::QUASAR;
+    // The output shard keeps each row at its buffer's aligned page size. The Quasar staging writer writes at it.
+    const uint32_t output_row_bytes = H * output_tensor.element_size();
+    const uint32_t output_row_pitch = static_cast<uint32_t>(output_tensor.mesh_buffer().aligned_page_size());
 
     ProgramSpec spec{.name = "transpose_wh_sharded_rm"};
 
@@ -239,7 +242,8 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
              {"Wt", wt},
              {"W_per_tile", W > TILE_WIDTH ? TILE_WIDTH : W % TILE_WIDTH},
              {"W_per_tile_last", W % TILE_WIDTH == 0 ? TILE_WIDTH : W % TILE_WIDTH},
-             {"H_size_bytes", H * output_tensor.element_size()},
+             {"H_size_bytes", output_row_bytes},
+             {"output_row_pitch_bytes", output_row_pitch},
              {"l1_read_offset_bytes", ht * output_tensor.element_size() * TILE_HEIGHT}},
         .hw_config = create_writer_datamovement_config(),
     });

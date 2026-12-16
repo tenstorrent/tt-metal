@@ -21,6 +21,7 @@ Passes (device tensors throughout; one trace per round, the acceptance on device
       accepted ones are rewritten by the next round's block before they are read).
 """
 
+import copy
 import math
 import os
 import struct
@@ -76,7 +77,7 @@ def hold_prefill_l1(model):
 
 
 class _Parts(list):
-    """An all-reduce output of a 512 / 1024-row pass: one width-sharded tensor per 256 rows (_TPAllReduce.PART)."""
+    """An all-reduce output of a pass of more than _TPAllReduce.PART rows: one width-sharded tensor per PART rows."""
 
     def deallocate(self, force=True):
         for t in self:
@@ -91,10 +92,12 @@ class _TPAllReduce:
     BF8 (the batched decode's all-reduce precision) on 90 cores, so the [rows, 4 x hidden] scratch fits L1."""
 
     CORES, LINKS = 90, 2
-    PART = (
-        256  # rows per all_reduce_async call: its link workers' CB holds 45 shards' rows (391 KB at 256 rows; a 512 /
-    )
-    # 1024-row pass runs one call per 256 rows, each part straight from the interleaved input's rows)
+    # rows per all_reduce_async call: its link workers' CB holds 45 shards' rows (391 KB at 256 rows). A 512 / 1024-row
+    # pass runs one call per 256 rows, each part straight from the interleaved input's rows. (One 512-row call, with
+    # the CB capped, was 0.14 ms per round faster on a Galaxy, but at 128 users on QuietBox 2 with the release settings
+    # the drafter's gate / up matmul CBs then clashed with an L1 buffer, most likely this larger persistent scratch:
+    # All Model Tests run 46102423647.)
+    PART = 256
     _instances = {}
 
     def __init__(self, mesh, rows, hidden):
@@ -301,8 +304,9 @@ class _ResNorm:
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "resnorm_reader.cpp"), core_ranges=cores, compile_time_args=reader_ct,
                 runtime_args=[], common_runtime_args=reader_args + self.ar_noc + [t.buffer_address() for t in ys[1:]],
-                defines=defines + ([("RN_YPARTS", str(len(ys))), ("RN_YPART_ARG", str(len(reader_args) + len(self.ar_noc)))]
-                                   if len(ys) > 1 else []),
+                defines=defines + ([("RN_YPARTS", str(len(ys))),
+                                    ("RN_YPART_ARG", str(len(reader_args) + len(self.ar_noc))),
+                                    ("RN_YPART_RT", str(ys[0].shape[-2] // TILE))] if len(ys) > 1 else []),
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
             ),
             ttnn.KernelDescriptor(
@@ -1025,7 +1029,14 @@ class BatchedDraft:
             )
         from ..model import create_rope_setup
 
-        self.rope = create_rope_setup(mesh, target.hf_config, max_local_batch_size=U32, datatype=ttnn.bfloat16)
+        # a round anchored at the last position (max_positions - 1) runs its block past it: the table covers every row
+        # of that block (YaRN's cos / sin of a position do not depend on the table's length)
+        rope_config = target.hf_config
+        rope_len = max_positions + self.block
+        if getattr(rope_config, "max_position_embeddings", 131072) < rope_len:
+            rope_config = copy.copy(rope_config)
+            rope_config.max_position_embeddings = -(-rope_len // 32) * 32
+        self.rope = create_rope_setup(mesh, rope_config, max_local_batch_size=U32, datatype=ttnn.bfloat16)
         # all rows' Q / K norms and RoPE at once (prefill layout, per-row cos / sin); K / V written by BatchedKVWrite,
         # attention by the block-attention kernels
         self.ck = ttnn.WormholeComputeKernelConfig(
@@ -1159,15 +1170,17 @@ class BatchedDraft:
         return out
 
     # -- prompt context ---------------------------------------------------------------------------------------------
-    def add_prompt_context(self, features, user, n, chunk=2048):
+    def add_prompt_context(self, features, user, n, chunk=2048, start=0):
         """The prompt's context K / V (prefill-style, paged_fill_cache of block-aligned chunks). features: the target
-        features of the first n prompt positions, [1, 1, >= n rows, ctx_in] BF16 on the device (TargetCapture.on_device:
-        rows past n, and the chunk's padding up to a block, are past the prompt: the rounds rewrite those positions
-        before they are read)."""
+        features of prompt positions start .. n - 1, [1, 1, >= n - start rows, ctx_in] BF16 on the device
+        (TargetCapture.on_device: rows past n, and the chunk's padding up to a block, are past the prompt: the rounds
+        rewrite those positions before they are read). start: a multiple of block_size, at most the first position the
+        context needs (with the ring, the window's first block; else 0)."""
         mesh = self.mesh_device
         pt_host = self.user_tables[user][None]
         qw, kvw = self.nq * self.hd, self.nkv * self.hd
-        avail = features.shape[2]
+        assert start % self.block_size == 0, f"add_prompt_context: start {start} is not block aligned"
+        avail = start + features.shape[2]  # (positions the features reach)
         first = 0
         if self.ring:
             # only the positions a round can read (the last `window` before the first block), block aligned, in one
@@ -1175,6 +1188,7 @@ class BatchedDraft:
             first = max(0, (n - self.window) // self.block_size * self.block_size)
             chunk = n - first + self.block_size
             assert chunk <= self.ring * self.block_size
+        assert start <= first, f"add_prompt_context: features start at {start}, past the first needed position {first}"
         src = features.buffer_address()
 
         def free(t):  # (a slice of the whole tensor is the tensor itself: the caller's features stay allocated)
@@ -1183,7 +1197,7 @@ class BatchedDraft:
 
         for s0 in range(first, n, chunk):
             rows = min(chunk, -(-(n - s0) // self.block_size) * self.block_size)
-            tx = ttnn.slice(features, [0, 0, s0, 0], [1, 1, min(s0 + rows, avail), self.ctx_in])
+            tx = ttnn.slice(features, [0, 0, s0 - start, 0], [1, 1, min(s0 + rows, avail) - start, self.ctx_in])
             if s0 + rows > avail:
                 txp = ttnn.pad(tx, [(0, 0), (0, 0), (0, s0 + rows - avail), (0, 0)], value=0.0)
                 free(tx)
@@ -1407,6 +1421,7 @@ class BatchedVerify:
                     gate_bias=ttnn.slice(dw.gate_bias, [0, 0, 0, 0], [1, 1, 1, n_act]),
                     up_bias=ttnn.slice(dw.up_bias, [0, 0, 0, 0], [1, 1, 1, n_act]),
                     down_bias=dw.down_bias,
+                    tile_transposed=dw.tile_transposed,
                 )
             )
         self.lm_head = _even_lm_head(model)
@@ -1605,10 +1620,11 @@ class BatchedDFlashRunner:
     ROWS = 256  # rows per pass: users per lane x block
 
     def __init__(self, generator, model, page_table, kv_cache, users=32, window=1024, eos_ids=(200002, 200012),
-                 ring=None, block=None, share=None, rows_per_pass=None):  # fmt: skip
+                 ring=None, block=None, share=None, rows_per_pass=None, cache_users=None):  # fmt: skip
         """ring: the drafter's per-user cache as a ring of `ring` blocks (BatchedDraft; with more than one lane, 24 by
         default: the window's 1024 positions + a block). share: a runner over the same users (prefilled) whose drafter
-        (weights, caches with the prompt context) and grouped MoE weights this one uses, with its own block."""
+        (weights, caches with the prompt context) and grouped MoE weights this one uses, with its own block.
+        cache_users: drafter caches to allocate when more than `users` (spare caches for rows that hold no user)."""
         from .capture import TargetCapture
 
         self.generator, self.model, self.kv_cache = generator, model, kv_cache
@@ -1640,7 +1656,8 @@ class BatchedDFlashRunner:
             ring = 24
         if share is not None:
             ring = share.draft.ring
-        self.draft = BatchedDraft(mesh, model, max_pos, users, window=window, cache_users=self.total_users, ring=ring,
+        self.draft = BatchedDraft(mesh, model, max_pos, users, window=window, ring=ring,
+                                  cache_users=max(self.total_users, cache_users or 0),
                                   block=block, share=share.draft if share is not None else None)  # fmt: skip
         self.block = B = self.draft.block
         self.rows = users * B

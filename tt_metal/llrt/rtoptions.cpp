@@ -20,8 +20,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <unordered_set>
 #include <utility>
+#include <sched.h>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -62,6 +65,7 @@ enum class EnvVarID {
     TT_METAL_MOCK_CLUSTER_DESC_PATH,          // Mock cluster descriptor path
     TT_METAL_CLUSTER_ID,                      // Cluster id to stamp on the discovered cluster descriptor
     TT_METAL_EMULE_MODE,                      // Enable emulated mode (SWEmuleChip with real memory I/O)
+    TT_METAL_EMULE_SOC_DESC_PATH,             // SoC descriptor of the emulated chip
     TT_METAL_VISIBLE_DEVICES,                 // Comma-separated list of visible device IDs
     ARCH_NAME,                                // Architecture name (simulation mode)
     TT_MESH_GRAPH_DESC_PATH,                  // Custom fabric mesh graph descriptor
@@ -87,6 +91,7 @@ enum class EnvVarID {
     // HOST MEMORY
     // ========================================
     TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES,  // Maximum cached pinned host memory
+    TT_METAL_EXECUTOR_THREADS,                 // Host executor thread pool size
 
     // ========================================
     // DEBUG & TESTING
@@ -536,6 +541,31 @@ const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocati
     return options;
 }
 
+size_t RunTimeOptions::get_executor_threads() {
+    // Like the trace allocation options, read before a MetalContext exists (the executor also serves host-only tensor
+    // conversion), so parsed once into a process-wide snapshot. A rejected value throws out of the initializer, which
+    // leaves `threads` (and GetExecutor's `exec`, built from it) uninitialized, so the next call parses it again.
+    static const size_t threads = [] {
+        const char* value = std::getenv("TT_METAL_EXECUTOR_THREADS");
+        if (value == nullptr) {
+            cpu_set_t mask;
+            if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+                return static_cast<size_t>(CPU_COUNT(&mask));
+            }
+            return std::max<size_t>(1, std::thread::hardware_concurrency());
+        }
+        size_t n = 0;
+        const char* end = value + std::strlen(value);
+        const auto [ptr, ec] = std::from_chars(value, end, n);
+        TT_FATAL(
+            ec == std::errc() && ptr == end && n > 0,
+            "TT_METAL_EXECUTOR_THREADS must be a positive integer, got \"{}\"",
+            value);
+        return n;
+    }();
+    return threads;
+}
+
 bool RunTimeOptions::get_trace_allocation_tracking_enabled() { return get_trace_allocation_options().tracking_enabled; }
 
 bool RunTimeOptions::get_trace_allocation_diagnostics_enabled() {
@@ -660,11 +690,19 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // TT_METAL_EMULE_MODE
         // Enable emulated mode: creates SWEmuleChip (with real memory-backed I/O)
         // instead of MockChip.  Requires TT_METAL_MOCK_CLUSTER_DESC_PATH to be set.
-        // Dispatch follows TT_METAL_SLOW_DISPATCH_MODE as on silicon: set, slow dispatch; unset, fast dispatch,
-        // where emulated devices get tt-emule's mesh command queue.
+        // Dispatch follows TT_METAL_SLOW_DISPATCH_MODE as on silicon: set, slow dispatch; unset, fast dispatch, where
+        // emulated devices run metal's fast-dispatch command queues and dispatch kernels.
         // Default: Disabled
+        // Note: If both EMULE_MODE and SIMULATOR are set, SIMULATOR takes precedence (resolved after every variable is
+        // read, so it does not depend on the order of EnvVarID)
         // Usage: export TT_METAL_EMULE_MODE=1
-        case EnvVarID::TT_METAL_EMULE_MODE: this->runtime_target_device_ = tt::TargetDevice::Emule; break;
+        case EnvVarID::TT_METAL_EMULE_MODE: this->emule_mode_requested = true; break;
+
+        // TT_METAL_EMULE_SOC_DESC_PATH
+        // SoC descriptor of the emulated chip, the counterpart of the soc_descriptor.yaml a simulator directory
+        // carries. Requires TT_METAL_EMULE_MODE=1. Default: the architecture's descriptor under
+        // tt_metal/soc_descriptors/ Usage: export TT_METAL_EMULE_SOC_DESC_PATH=/path/to/soc_descriptor.yaml
+        case EnvVarID::TT_METAL_EMULE_SOC_DESC_PATH: this->emule_soc_desc_path = std::string(value); break;
 
         // TT_METAL_VISIBLE_DEVICES
         // Comma-separated list of device IDs to make visible to the runtime.
@@ -758,6 +796,14 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // ========================================
         // HOST MEMORY
         // ========================================
+
+        // TT_METAL_EXECUTOR_THREADS
+        // Size of one process's host executor thread pool, e.g. for several device processes on one host.
+        // Default: the CPUs in the affinity mask (hardware_concurrency() if sched_getaffinity fails)
+        // Usage: export TT_METAL_EXECUTOR_THREADS=8
+        // Parsed by get_executor_threads() at the executor's first use, a process-wide snapshot; a value that is not
+        // a whole positive integer raises there.
+        case EnvVarID::TT_METAL_EXECUTOR_THREADS: break;
 
         // TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES
         // Maximum host memory bytes held by the pinned memory cache.
@@ -2466,9 +2512,22 @@ void RunTimeOptions::InitializeFromEnvVars() {
         TT_FATAL(this->brisc_firmware_header.empty(), "TT_METAL_FW_HEADER_BRISC requires TT_METAL_FW_SRC_BRISC=blaze");
     }
 
+    // Emulated mode over mock (both read the cluster descriptor); the simulator over both
+    if (this->emule_mode_requested && this->simulator_path.empty()) {
+        this->runtime_target_device_ = tt::TargetDevice::Emule;
+    }
+
     // Validate emulated mode configuration
     if (this->runtime_target_device_ == tt::TargetDevice::Emule && this->mock_cluster_desc_path.empty()) {
         TT_THROW("TT_METAL_EMULE_MODE=1 requires TT_METAL_MOCK_CLUSTER_DESC_PATH to be set");
+    }
+    if (this->runtime_target_device_ != tt::TargetDevice::Emule && !this->emule_soc_desc_path.empty()) {
+        if (this->emule_mode_requested) {
+            TT_THROW(
+                "TT_METAL_EMULE_SOC_DESC_PATH applies to an emulated device, but TT_METAL_SIMULATOR is set and takes "
+                "precedence over TT_METAL_EMULE_MODE");
+        }
+        TT_THROW("TT_METAL_EMULE_SOC_DESC_PATH requires TT_METAL_EMULE_MODE=1");
     }
 
     // On a simulator TT_METAL_SIMULATOR_DRAM_UNCAPPED and the quasar_aether_2x3_uncapped map imply each
@@ -3087,5 +3146,9 @@ void RunTimeOptions::resolve_mesh_coords_to_chip_ids(const tt::tt_metal::distrib
 }
 
 }  // namespace tt::llrt
+
+namespace tt::tt_metal::detail {
+size_t executor_threads() { return llrt::RunTimeOptions::get_executor_threads(); }
+}  // namespace tt::tt_metal::detail
 
 // NOLINTEND(bugprone-branch-clone)

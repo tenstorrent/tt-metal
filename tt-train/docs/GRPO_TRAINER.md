@@ -344,7 +344,7 @@ from ttml.trainers import GRPOConfig
 | `warmup_steps` | `int` | — | `warmup_steps` | Number of linear learning rate warmup steps. Must be a non-negative int; a fractional warmup ratio is rejected. |
 | `lr_scheduler_type` | `str` | `"constant_with_warmup"` | `lr_scheduler_type` | Same values as TRL: `"constant"` (flat; ignores `warmup_steps`), `"constant_with_warmup"`, `"cosine"` (decays to 0), `"cosine_with_min_lr"` (decays to `base_lr * min_lr_rate`). Other TRL values are not supported. TRL's default is `"linear"`, so a ported config that leaves this unset gets a constant LR after warmup instead of a linear decay. Warmup is `(i + 1) / warmup_steps` for 0-indexed step `i`; TRL's is `i / warmup_steps`. Optimizers without LR-scheduler support (`MuonWithAdamW`) only accept `"constant"`, or `"constant_with_warmup"` with `warmup_steps <= 1`; anything else raises in `_setup`. |
 | `min_lr_rate` | `float \| None` | `None` | `lr_scheduler_kwargs={"min_lr_rate": ...}` | Final LR as a fraction of the base LR; required for `"cosine_with_min_lr"`, ignored otherwise. |
-| `use_clip_grad_norm` | `bool` | `False` | `max_grad_norm > 0` | Clip the gradient norm before `optimizer.step()`. TRL clips by default (`max_grad_norm=1.0`), so a ported config trains unclipped unless this is set. Raises in `_setup` when any parameter is sharded (FSDP/TP). |
+| `use_clip_grad_norm` | `bool` | `False` | `max_grad_norm > 0` | Clip the gradient norm before `optimizer.step()`. TRL clips by default (`max_grad_norm=1.0`), so a ported config trains unclipped unless this is set. Clips after the gradient sync, by the norm of the whole model, FSDP shards included. |
 | `clip_grad_norm_max_norm` | `float` | `1.0` | `max_grad_norm` | Maximum gradient norm when `use_clip_grad_norm` is set. |
 | `rollout_backend` | `str` | — | *(no direct equivalent)* | Which sampler generates and where it runs: `"ttml_in_process_sync"`, `"ttt_remote_sync"` or `"ttt_remote_async"`; see [Rollout modes](#rollout-modes). Required in `grpo_config`. |
 | `max_staleness` | `int \| None` | `None` (`weight_sync_every`) | *(no direct equivalent)* | `ttt_remote_async` only: drop a batch generated with weights more than this many optimizer steps older than the policy. Must be >= `weight_sync_every - num_iterations`. |
@@ -722,8 +722,10 @@ When `setup_ttml_model` opens a named mesh with an `"fsdp"` axis (size > 1), the
 Parameters too small to shard into whole tiles can be kept replicated with
 `device_config.fsdp_replicate_params`; see [Keeping parameters replicated](./FSDP.md#keeping-parameters-replicated).
 
-Gradient clipping is unsupported under FSDP: with `use_clip_grad_norm: true`,
-`_setup` raises when any parameter is sharded.
+Gradient clipping works under FSDP: `clip_grad_norm` runs after
+`ttml.sync_gradients` and adds up each sharded gradient's sum of squares
+over the mesh axes its parameter is sharded on, so every device clips by
+the norm of the whole model.
 
 ---
 
