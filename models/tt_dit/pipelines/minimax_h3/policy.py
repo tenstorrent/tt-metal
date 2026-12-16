@@ -682,19 +682,20 @@ REFINE_SOUND_ENV = "MINIMAX_H3_REFINE_SOUND"
 #: The two-pass recipes whose refine pass gives the sound, per transformer file (`_tile_overlap_weights`): each
 #: `(low-res forwards, whole request's forwards, refine forwards, sampler)` of a t2va job. Judged by the side
 #: against the mid of the sound before and after on the same noise (whole, 1-2 kHz, 2-4 kHz), loudness, clipping,
-#: noise and speech, with the picture the same bytes.
+#: noise and speech, with the picture the same bytes. A row has no size or length: every shape of its recipe
+#: (5 s, 10 s, text, start frame) gets the refine pass's sound.
 REFINE_SOUND_ON: Mapping[str, tuple[tuple[int, int, int, str], ...]] = {
     # ErosMax fast, 3 + 1 forwards with Euler: side against mid -13.22 / -11.28 / -9.96 dB before and -15.51 / -14.21 /
     # -11.11 after (whole, 1-2 kHz, 2-4 kHz), the sound after the second pass of the authors' code -16.95 / -14.92 /
     # -13.78; loudness, clipping, noise and words not worse, the picture the same bytes.
     EROS_MAX_V1_TURBO: (
         (3, 3, 1, "euler"),
-        # ErosMax web default, 8 + 3 forwards with LCM (blx04 job 161, Momo seed 42 and Hedgehog seed 44, same noise):
+        # ErosMax web default, 8 + 3 forwards with LCM (Momo seed 42 and Hedgehog seed 44, same noise):
         # side against mid whole -18.04 -> -20.28 dB (Hedgehog -19.37 -> -19.45), 1-2 kHz -16.93 -> -19.76,
         # 2-4 kHz -11.95 -> -12.24; no clipped sample after, peak and noise not higher, speech onset moved 20 ms,
         # the picture the same bytes, the clip 14.4 -> 14.2 s.
         (8, 8, 3, "lcm"),
-        # The picker's 4 (4 + 3 forwards with LCM, blx04 job 161, Momo seed 42, same noise): side against mid whole
+        # The picker's 4 (4 + 3 forwards with LCM, Momo seed 42, same noise): side against mid whole
         # -15.87 -> -19.55 dB, 1-2 kHz -11.02 -> -17.07, 2-4 kHz -10.47 -> -12.47; peak -0.93 -> -1.46, speech onset
         # moved 20 ms, the picture the same bytes, the clip 11.8 -> 11.6 s.
         (4, 4, 3, "lcm"),

@@ -1288,6 +1288,22 @@ def test_every_recipe_the_table_lists_decodes_its_refine_passs_sound(monkeypatch
     assert _plain_request_keeps_first_passs_sound(monkeypatch, env | {REFINE_SOUND_ENV: "off"}, weights, forwards)
 
 
+@pytest.mark.parametrize(
+    ("weights", "recipe"),
+    [
+        (EROS_MAX_V1_TURBO, (3, 3, 1, "euler")),  # ErosMax fast
+        (EROS_MAX_V1_TURBO, (8, 8, 3, "lcm")),  # ErosMax web default
+        (EROS_MAX_V1_TURBO, (4, 4, 3, "lcm")),  # the picker's 4
+        (EROS_MAX_V1_TURBO_MYSTIC_025, (8, 8, 3, "lcm")),  # Mystic
+    ],
+)
+def test_the_served_two_pass_recipes_decode_their_refine_passs_sound(monkeypatch, weights, recipe):
+    """Written out cell by cell, not read from the table: a row that is dropped or edited fails here."""
+    lowres, forwards, refine, sampler = recipe
+    env = _asks(lowres, refine, sampler)
+    assert not _plain_request_keeps_first_passs_sound(monkeypatch, env, weights, forwards)
+
+
 @pytest.mark.parametrize("anchors", [(), ("first", "last")])
 def test_a_refine_pass_that_keeps_the_colour_moves_the_later_frames_by_one_amount_per_channel(monkeypatch, anchors):
     monkeypatch.setenv(REFINE_STEPS_ENV, "1")
