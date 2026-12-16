@@ -7583,6 +7583,41 @@ stamps exists; the deterministic KRESP=rr is no better on hrv_glx and not faster
 fill and tail terms (fewer expansions); the BANDS Sim setup per plan rather than per clock (its classes, phases and
 groups depend on the clock only through the channel rates).
 
+### 2.40 DRAM door and response-VC lock audit of every built program (KRN, 2026-12-16)
+
+**Rules checked** (AGENT_RULES "DRAM door rule (BH-76 / BH-100)" and "Response-VC lock"; §1.1 D1-D4):
+- doors, per (bank, NoC) over the whole program: D1 one door; D3 the NoC0 door is the bank's MRISC tile (EP_NOC0); D4
+  the NoC1 door is tt-metal's `dram_views[].worker_endpoint` subchannel 1; D2 NoC0 door != NoC1 door; every DRAM
+  request on a static VC (no `DM_DYNAMIC_NOC` kernel). Checked under both door tables of
+  `tt_metal/soc_descriptors/blackhole_140_arch.yaml` (legacy and the firmware-relocated one, SYS-4948 / #56272).
+- response-VC lock (GLM QB2 hang, regens notes glm-qb2-hang.md §15): on one NoC, in one program (every kernel runs at
+  once), a DRAM read command > 1024 B (after tt-metal's 16 KiB burst split) together with an acked DRAM write.
+
+**How** (`device/amm_dram_audit.hpp`, header-only): `program_ops` walks a built `ProgramDescriptor` through a per-kernel
+table (each entry cites the kernel lines it reads: read sizes from the CB page sizes, the TensorAccessor compile-time
+words or the runtime segment lists; writes acked unless the kernel is built posted). A data-movement kernel that is not
+in the table is refused. Bank-id addresses (`get_noc_addr_from_bank_id`, `TensorAccessor::get_noc_addr`) are built
+with the issuing kernel's `noc_index` in every automatmul kernel: a request reaches the door of that NoC's table.
+`door_findings` / `rvl_exposure` apply the rules. Offline harness: `qwen38-mm-bw/fp_model/krn/krn_audit.cpp` builds the
+op's real builders (1D, 2D, BANDS, ROWS, GATHER) against stub tt-metal headers (`krn/stub`), plans each case with the
+planner and converts the pick as `native_matmul.cpp` launch() does; `runa.py` / `summ.py` run and summarize.
+
+**Result on tree 0a122751070** (the 332 release runs plus the 498 per-die d1-d3 runs, the die's own columns; 862
+programs, 2D chunks counted separately; `krn/out/base`, `krn/exposed_base.tsv`):
+- doors: 862 / 862 clean under both tables (agrees with the drop-in audit, release_2026-11-27/docs/DROPIN_AUDIT.md item 1);
+- response-VC lock: **698 of 830 runs exposed** (278 / 332 release, 420 / 498 per-die): 2D 378 / 380, BANDS 250 / 315,
+  1D 70 / 85, 2D native-sharded 0 / 50. Where: BANDS astream_out activation reads (2048 B, KT8 runs to 8 KiB) with its
+  acked output writes on noc_a; 2D in1 sender strip reads (to 16 KiB) with its acked output writes on its NoC (NoC0, or
+  NoC1 transposed); 2D in0 sender activation pages (2048 B) with the receiver-writers' writes on NoC1; 1D in0 sender
+  pages (2048 B) and the ILNOC1 cross-door tiles (1088 B) with amm_out_r1's writes on NoC1. Safe: L1 / sharded outputs,
+  bf4 activation tiles (576 B), th16 half-tile reads (1024 B).
+- not yet audited: the CCL programs (xag / xrd / xrs / xfu kernels) and the fused MLP (next, before the full suite).
+
+**Fix in progress** (coordinator, 2026-12-16): the completion of posted DRAM writes is settled by a device experiment
+first (ORD probe, `krn/ord`, exabox 285635: fences A read-of-last-address, B compare-and-retry, C one acked write last,
+D none), with Plan B (one NoC carries the DRAM reads > 1 KiB and no DRAM writes; the other carries the acked writes with
+every DRAM read on it split to <= 1 KiB) worked out offline in parallel.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
