@@ -31,11 +31,6 @@ namespace nanobind_detail {
 using tt::tt_metal::CoreCoord;
 using tt::tt_metal::distributed::MeshDevice;
 
-// A plan as Python holds it (plans are shared and immutable).
-struct PlanHandle {
-    std::shared_ptr<const FlatRoutedExpertPlan> plan;
-};
-
 nb::list cores(const std::vector<CoreCoord>& cs) {
     nb::list l;
     for (const auto& c : cs) {

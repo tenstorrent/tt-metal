@@ -2,11 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Flat expert x injector tilizer (an x helper relay's TRISC). Each super-block (XR row tiles x super_block_tiles K
-// tiles of one virtual expert) arrives as XR row-major chunks of 32 rows x 32 tiles (x_injector_reader.cpp) and leaves
-// as XR x 32 bfp8 tiles, row tile major, for the relay's multicaster (x_injector_writer.cpp). Named CT args:
-// x_row_major_cb (the read chunks' CB), x_super_block_cb (the tiles' CB), flat_options (XR = x_row_tiles, an x block's
-// row tiles); RT: 0 super-blocks in total
+// Each feeder receives its super-block count in CB 6 from x_injector_reader.cpp. For each super-block,
+// tilize XR chunks of 32 rows by super_block_tiles K tiles into a single row-tile-major buffer for
+// x_injector_writer.cpp. The output CB determines the tile format (bfp8 or bf16).
 #include <cstdint>
 #include "api/compute/tilize.h"
 #include "api/compute/compute_kernel_hw_startup.h"
