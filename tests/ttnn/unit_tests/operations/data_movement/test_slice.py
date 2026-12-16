@@ -2694,14 +2694,15 @@ def test_slice_tensor_args_index_tensors_in_l1(device, start_memory_config, end_
     "torch_start, start_shard_shape, error",
     [
         (torch.tensor([0, 0, 32, 0], dtype=torch.int32), [2], "first page must hold all 4 indices"),
-        (torch.tensor([0, 0, 32, 0], dtype=torch.bfloat16), None, "must have 4-byte elements"),
+        (torch.tensor([0, 0, 32, 0], dtype=torch.bfloat16), None, "must be INT32 or UINT32"),
+        (torch.tensor([0, 0, 32, 0], dtype=torch.float32), None, "must be INT32 or UINT32"),
     ],
-    ids=["indices_across_pages", "two_byte_dtype"],
+    ids=["indices_across_pages", "two_byte_dtype", "float32_dtype"],
 )
 def test_slice_tensor_args_rejects_unreadable_index_tensor(device, expect_error, torch_start, start_shard_shape, error):
     # The reader reads the num_dims 4-byte indices from page 0 of each index tensor, so it can't read them from a
-    # tensor that spreads them over several pages (a sharded 1D tensor has one page per shard) or stores them in
-    # 2-byte elements (#69788).
+    # tensor that spreads them over several pages (a sharded 1D tensor has one page per shard), and it takes them as
+    # integers, so they must be INT32 or UINT32 (#69788).
     x = ttnn.from_torch(torch.randn(1, 1, 64, 64).bfloat16(), layout=ttnn.TILE_LAYOUT, device=device)
     start_memory_config = ttnn.DRAM_MEMORY_CONFIG
     if start_shard_shape is not None:

@@ -58,8 +58,9 @@ inline bool quasar_tilize_needs_32_bit_dest(tt::tt_metal::DataType input, tt::tt
 inline uint32_t slice_index_tensor_read_bytes(const Tensor& index_tensor, uint32_t num_dims, const char* name) {
     const uint32_t index_bytes = num_dims * static_cast<uint32_t>(sizeof(uint32_t));
     TT_FATAL(
-        index_tensor.element_size() == sizeof(uint32_t),
-        "Tensor-args slice: the {} tensor must have 4-byte elements (INT32 or UINT32), but has dtype {}",
+        index_tensor.dtype() == tt::tt_metal::DataType::INT32 || index_tensor.dtype() == tt::tt_metal::DataType::UINT32,
+        "Tensor-args slice: the {} tensor must be INT32 or UINT32 (the reader takes its words as integers), but has "
+        "dtype {}",
         name,
         index_tensor.dtype());
     const auto* buffer = index_tensor.buffer();
