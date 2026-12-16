@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""GPT-2's HF table (``ttml.models.nanogpt.hf_format`` / ``NanoGPT.hf_spec``) and shared ``ttml.formats.hf`` reader tests.
+"""GPT-2's HF table (``ttml.models.nanogpt.hf_format`` / ``NanoGPT.hf_spec``), against checkpoints ``transformers`` saves.
 
 Base weights use ``GPT2LMHeadModel.save_pretrained``'s ``transformer.`` prefix so tied and untied exports load in both
 ``transformers`` v4 and v5; the loader also accepts unprefixed hub checkpoints.
@@ -10,26 +10,26 @@ Base weights use ``GPT2LMHeadModel.save_pretrained``'s ``transformer.`` prefix s
 
 from __future__ import annotations
 
+import importlib
 import json
+import sys
+from types import SimpleNamespace
 
+import ml_dtypes
 import numpy as np
 import pytest
 
-import ttnn
 import ttml
 import ttml.distributed_checkpointing as dcp
+import ttnn
 from bf16_ulp import assert_within_bf16_ulp
-from llama_safetensors_helpers import assert_same_tensors, read_safetensors_dir
-from ttml.common.utils import build_causal_mask
-from ttml.formats import (
-    CustomTransform,
-    TensorRef,
-    Transpose,
-    WeightRule,
-    apply_to_target,
-    apply_to_ttml,
+from hf_io_test_helpers import (
+    assert_hf_reloaded_matches,
+    assert_hf_spec_root_contract,
+    ttml_causal_logits,
 )
-from ttml.formats import hf
+from llama_safetensors_helpers import assert_same_tensors, read_safetensors_dir
+from ttml.formats import WeightRule, hf
 from ttml.formats.hf import HfCheckpoint, HfSpec, LoadResult
 from ttml.models import WeightTyingType
 from ttml.models.nanogpt import (
@@ -39,6 +39,7 @@ from ttml.models.nanogpt import (
     load_gpt2_from_safetensors,
     patch_hf_config,
 )
+from ttml.models.nanogpt.hf_format import _build_rules
 
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
@@ -105,133 +106,44 @@ def saved_weights(tensors: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
 
 
 # ---------------------------------------------------------------------------
-# Device-free tests for ttml.formats.hf reader primitives & NanoGPT hf_spec
+# Device-free tests for NanoGPT hf_spec, prepare_load, config sync & shim
 # ---------------------------------------------------------------------------
 
 
-def test_transposed_rule_validation_and_roundtrip(expect_error):
-    with expect_error(ValueError, "2-D"):
-        WeightRule.one_to_one("b", "bias", (8,), transforms=(Transpose(),))
-    rule = WeightRule.one_to_one("p", "c_attn.weight", (4, 12), transforms=(Transpose(),))
-    assert rule.ttml.tensors[0].shape == (12, 4)
-    src = np.arange(48, dtype=np.float32).reshape(4, 12)
-    assembled = apply_to_ttml({"c_attn.weight": src}, rule)["p"]
-    assert assembled.shape == (12, 4)
-    np.testing.assert_array_equal(assembled, src.T)
-    recovered = apply_to_target({"p": assembled}, rule)
-    np.testing.assert_array_equal(recovered["c_attn.weight"], src)
-
-
-def test_apply_to_ttml_validates_missing_and_bad_transform(expect_error):
-    rule = WeightRule.fuse("p", (TensorRef("a", (2, 4)), TensorRef("b", (2, 4))))
-    with expect_error(RuntimeError, "missing from values"):
-        apply_to_ttml({"a": np.zeros((2, 4))}, rule)
-    with expect_error(RuntimeError, "has shape"):
-        apply_to_ttml({"a": np.zeros((3, 4)), "b": np.zeros((2, 4))}, rule)
-
-    bad_shape_rule = WeightRule.one_to_one(
-        "p", "a", (2, 4), transforms=(CustomTransform(lambda a: a[:, :2], lambda a: a),)
-    )
-    with expect_error(RuntimeError, "block has shape"):
-        apply_to_ttml({"a": np.zeros((2, 4))}, bad_shape_rule)
-
-
-def test_hf_checkpoint_error_paths_and_multishard_native_dtypes(tmp_path, expect_error):
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    with expect_error(FileNotFoundError, "No .safetensors"):
-        HfCheckpoint(empty)
-
-    collide = tmp_path / "collide"
-    collide.mkdir()
-    safetensors_numpy.save_file(
-        {"wte.weight": np.zeros((4, 4), np.float32), "transformer.wte.weight": np.zeros((4, 4), np.float32)},
-        str(collide / "model.safetensors"),
-    )
-    with expect_error(RuntimeError, "collides"):
-        HfCheckpoint(collide, canonical_name=lambda n: n.removeprefix("transformer."))
-
-    quant = tmp_path / "quant"
-    quant.mkdir()
-    safetensors_numpy.save_file({"w": np.zeros((4, 4), np.int8)}, str(quant / "model.safetensors"))
-    with HfCheckpoint(quant) as ckpt:
-        with expect_error(RuntimeError, "I8"):
-            ckpt.shape("w")
-
-    # Multi-shard reading preserves each tensor's native float dtype instead of upcasting to float32.
-    shards = tmp_path / "shards"
-    shards.mkdir()
-    a = np.arange(8, dtype=np.float16).reshape(2, 4)
-    b = np.arange(8, dtype=np.float32).reshape(2, 4)
-    safetensors_numpy.save_file({"a": a}, str(shards / "model-00001-of-00002.safetensors"))
-    safetensors_numpy.save_file({"b": b}, str(shards / "model-00002-of-00002.safetensors"))
-    with HfCheckpoint(shards) as ckpt:
-        assert ckpt["a"].dtype == np.float16
-        assert ckpt["b"].dtype == np.float32
-        np.testing.assert_array_equal(ckpt["a"], a)
-        np.testing.assert_array_equal(ckpt["b"], b)
-
-
-def test_hf_spec_guards_and_alias(tmp_path, monkeypatch, expect_error):
-    from types import SimpleNamespace
-
-    from ttml.models.nanogpt.hf_format import _build_rules
-
+def test_hf_spec_guards_shim_and_prepare_load(tmp_path, monkeypatch, expect_error):
     cfg = nanogpt_config()
-    assert not hasattr(cfg, "hf_spec") and not hasattr(cfg, "hf_layout") and not hasattr(cfg, "patch_hf_config")
     assert load_from_safetensors is load_gpt2_from_safetensors
-    assert patch_hf_config is not None
-    with expect_error(TypeError, "iterable of parameter names"):
-        NanoGPT.hf_spec(cfg, "NanoGPT/fc/weight")
-    with expect_error(TypeError, "parameter_names elements must be str"):
-        NanoGPT.hf_spec(cfg, [123])  # type: ignore[list-item]
-    with expect_error(ValueError, "non-empty"):
-        NanoGPT.hf_spec(cfg, [""])
-    with expect_error(TypeError, "root must be str or None"):
-        NanoGPT.hf_spec(cfg, root=42)  # type: ignore[arg-type]
-    with expect_error(ValueError, "non-empty"):
-        NanoGPT.hf_spec(cfg, root="")
+    assert_hf_spec_root_contract(NanoGPT, cfg, "ln_f_gamma", expect_error)
+
     with expect_error(TypeError, "vocab_size"):
         NanoGPT.hf_spec(cfg, vocab_size=0)  # type: ignore[call-arg]
     with expect_error(ValueError, "positive"):
         _build_rules(cfg, vocab_size=0)
+    with expect_error(ValueError, "positional_embedding_type"):
+        NanoGPT.hf_spec(nanogpt_config(positional_embedding_type="learned"))  # type: ignore[arg-type]
+    with expect_error(ValueError, "positional_embedding_type"):
+        patch_hf_config(nanogpt_config(positional_embedding_type="learned"), {})  # type: ignore[arg-type]
 
-    assert "Custom/ln_f_gamma" in NanoGPT.hf_spec(cfg, root="Custom").ttml_names
-    assert (
-        "Wrapper/backbone/ln_f_gamma"
-        in NanoGPT.hf_spec(cfg, ["Wrapper/backbone/ln_f_gamma", "Adapter/lora_a"]).ttml_names
-    )
-    assert "Explicit/ln_f_gamma" in NanoGPT.hf_spec(cfg, ["NanoGPT/ln_f_gamma"], root="Explicit").ttml_names
-    assert callable(NanoGPT.hf_spec(cfg).patch_hf_config)
-
-    import importlib
-    import sys
-
-    import ttml.models.nanogpt.hf_format as nanogpt_hf_mod
-
-    assert "LoadResult" in dir(nanogpt_hf_mod) and nanogpt_hf_mod.LoadResult is LoadResult
     sys.modules.pop("ttml.models.nanogpt.safetensors_loader", None)
     with pytest.warns(DeprecationWarning, match="ttml.models.nanogpt.hf_format"):
         shim = importlib.import_module("ttml.models.nanogpt.safetensors_loader")
     assert shim.load_from_safetensors is load_from_safetensors
     assert shim.load_gpt2_from_safetensors is load_gpt2_from_safetensors
     assert shim.patch_hf_config is patch_hf_config
-    assert "LoadResult" in dir(shim) and shim.LoadResult is LoadResult
 
-    # load_from_safetensors and NanoGPT.load_from_safetensors forward ranks=.
+    # load_from_safetensors forwards ranks= and works on wrapper modules when config is passed.
     load_calls: list[tuple] = []
     monkeypatch.setattr(hf, "load", lambda m, p, **kw: load_calls.append((m, p, kw)) or "ok")
-    fake_model = SimpleNamespace()
-    assert load_from_safetensors(fake_model, tmp_path, ranks=[0]) == "ok"
-    assert load_from_safetensors(fake_model, tmp_path, cfg, ranks=[0]) == "ok"
-    assert NanoGPT.load_from_safetensors(fake_model, tmp_path, ranks=[0]) == "ok"
-    assert load_calls == [
-        (fake_model, tmp_path, {"ranks": [0]}),
-        (fake_model, tmp_path, {"spec": (type(fake_model), cfg), "ranks": [0]}),
-        (fake_model, tmp_path, {"ranks": [0]}),
-    ]
+    fake_wrapper = SimpleNamespace()
+    assert load_from_safetensors(fake_wrapper, tmp_path, ranks=[0]) == "ok"
+    assert load_from_safetensors(fake_wrapper, tmp_path, cfg, ranks=[0]) == "ok"
+    assert NanoGPT.load_from_safetensors(fake_wrapper, tmp_path, ranks=[0]) == "ok"
+    assert load_calls[0] == (fake_wrapper, tmp_path, {"ranks": [0]})
+    assert load_calls[1][2]["ranks"] == [0]
+    assert "Wrapper/ln_f_gamma" in load_calls[1][2]["spec"](["Wrapper/ln_f_gamma"]).ttml_names
+    assert load_calls[2] == (fake_wrapper, tmp_path, {"ranks": [0]})
 
-    # _prepare_load host guards: empty parameter_names, missing/non-2D wte, bad wpe, uncovered params, untied padding.
+    # _prepare_load host guards: empty names, missing/non-2D/0-row wte, bad wpe, uncovered params, untied padding.
     spec = NanoGPT.hf_spec(cfg)
     assert spec.prepare_load is not None
     param_names = frozenset(spec.ttml_names)
@@ -254,6 +166,15 @@ def test_hf_spec_guards_and_alias(tmp_path, monkeypatch, expect_error):
     )
     with HfCheckpoint(bad_wte, canonical_name=spec.canonical_name) as ckpt:
         with expect_error(RuntimeError, "wte.weight: expected a 2-D tensor"):
+            spec.prepare_load(ckpt, param_names, spec)
+
+    zero_wte = tmp_path / "zero_wte"
+    zero_wte.mkdir()
+    safetensors_numpy.save_file(
+        {"transformer.wte.weight": np.zeros((0, EMBD), np.float32)}, str(zero_wte / "m.safetensors")
+    )
+    with HfCheckpoint(zero_wte, canonical_name=spec.canonical_name) as ckpt:
+        with expect_error(RuntimeError, "wte.weight: expected a positive vocab size"):
             spec.prepare_load(ckpt, param_names, spec)
 
     bad_wpe = tmp_path / "bad_wpe"
@@ -363,8 +284,10 @@ def test_an_export_reproduces_the_checkpoint_it_was_loaded_from(tmp_path):
     model = NanoGPT(nanogpt_config())
     result = load_gpt2_from_safetensors(model, source, model.config)
     assert result.left_at_init == (), result
-    hf.export(model, tmp_path / "export", hf_source_dir=source)
-    assert_same_tensors(read_safetensors_dir(tmp_path / "export"), saved_weights(read_safetensors_dir(source)))
+    export = hf.export(model, tmp_path / "export", hf_source_dir=source)
+    assert_same_tensors(read_safetensors_dir(export), saved_weights(read_safetensors_dir(source)))
+    assert (export / "config.json").read_bytes() == (source / "config.json").read_bytes()
+    assert_hf_reloaded_matches(transformers.GPT2LMHeadModel, export, source, dtype=torch.bfloat16)
 
 
 @pytest.mark.requires_device
@@ -398,33 +321,8 @@ def test_logits_match_transformers(tmp_path, tied):
     ids, expected = hf_gpt2(tmp_path, tied=tied)
     model = NanoGPT(nanogpt_config(tied=tied))
     load_gpt2_from_safetensors(model, tmp_path, model.config)
-    model.eval()
-    logits = model(
-        ttml.autograd.Tensor.from_numpy(
-            ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
-        ),
-        build_causal_mask(POSITIONS, device=True),
-    )
-    got = logits.to_numpy(ttnn.DataType.FLOAT32).reshape(POSITIONS, -1)[:, :VOCAB]
-    ttml.autograd.AutoContext.get_instance().reset_graph()
+    got = ttml_causal_logits(model, ids, POSITIONS, VOCAB)
     assert_within_bf16_ulp(got, expected, "logits vs HF", LOGITS_MAX_ULP, LOGITS_P99_ULP, p99_floor_binades=0)
-
-
-@pytest.mark.requires_device
-def test_transformers_loads_the_export(tmp_path):
-    source = tmp_path / "source"
-    hf_gpt2(source)
-    model = NanoGPT(nanogpt_config())
-    load_gpt2_from_safetensors(model, source, model.config)
-    hf.export(model, tmp_path / "export", hf_source_dir=source)
-    reloaded = transformers.GPT2LMHeadModel.from_pretrained(tmp_path / "export", dtype=torch.bfloat16)
-    original = transformers.GPT2LMHeadModel.from_pretrained(source, dtype=torch.bfloat16)
-    assert reloaded.state_dict().keys() == original.state_dict().keys()
-    for (name, got), (ref_name, expected) in zip(
-        reloaded.state_dict().items(), original.state_dict().items(), strict=True
-    ):
-        assert name == ref_name
-        assert torch.equal(got, expected), name
 
 
 @pytest.mark.requires_device
@@ -511,20 +409,6 @@ def test_padded_vocab_export_updates_config_and_reloads(tmp_path, tied):
 
 
 @pytest.mark.requires_device
-def test_export_without_hf_source_dir_leaves_existing_config_json_untouched(tmp_path):
-    source = tmp_path / "source"
-    hf_gpt2(source)
-    model = NanoGPT(nanogpt_config(tied=False))
-    load_gpt2_from_safetensors(model, source, model.config)
-    out = tmp_path / "export"
-    out.mkdir()
-    sentinel = b'{"tie_word_embeddings": true, "sentinel": true}\n'
-    (out / "config.json").write_bytes(sentinel)
-    hf.export(model, out, hf_source_dir=None)
-    assert (out / "config.json").read_bytes() == sentinel
-
-
-@pytest.mark.requires_device
 def test_tied_checkpoint_with_identical_lm_head_loads(tmp_path):
     source = tmp_path / "source"
     hf_gpt2(source, tied=True)
@@ -555,8 +439,6 @@ def test_fixed_positional_embedding_loads_and_exports(tmp_path):
 
 @pytest.mark.requires_device
 def test_f16_multishard_checkpoint_loads(tmp_path):
-    import ml_dtypes
-
     source = tmp_path / "source"
     hf_gpt2(source)
     tensors = saved_weights(read_safetensors_dir(source))
@@ -589,15 +471,7 @@ def test_logits_check_catches_untransposed_conv1d(tmp_path, expect_error):
         for r in spec.rules
     )
     hf.load(model, tmp_path, spec=HfSpec(rules=broken_rules))
-    model.eval()
-    logits = model(
-        ttml.autograd.Tensor.from_numpy(
-            ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
-        ),
-        build_causal_mask(POSITIONS, device=True),
-    )
-    got = logits.to_numpy(ttnn.DataType.FLOAT32).reshape(POSITIONS, -1)[:, :VOCAB]
-    ttml.autograd.AutoContext.get_instance().reset_graph()
+    got = ttml_causal_logits(model, ids, POSITIONS, VOCAB)
     with expect_error(AssertionError, "untransposed c_proj"):
         assert_within_bf16_ulp(
             got, expected, "untransposed c_proj", LOGITS_MAX_ULP, LOGITS_P99_ULP, p99_floor_binades=0
@@ -628,7 +502,6 @@ def test_an_untied_export_says_its_head_is_its_own(tmp_path):
     assert json.loads((source / "config.json").read_text())["tie_word_embeddings"] is True, "premise"
     model = NanoGPT(nanogpt_config(tied=False))
     load_gpt2_from_safetensors(model, source, model.config)
-    # Give fc/weight distinct values from wte so reload proves lm_head.weight was actually loaded.
     distinct_head = np.random.default_rng(42).standard_normal((1, 1, VOCAB, EMBD)).astype(np.float32) * 0.2
     ttml.autograd.assign_numpy(model.parameters()["NanoGPT/fc/weight"], distinct_head)
     live = hf.export(model, tmp_path / "live", hf_source_dir=source)
@@ -646,17 +519,7 @@ def test_an_untied_export_says_its_head_is_its_own(tmp_path):
 
 
 @pytest.mark.requires_device
-def test_a_tied_export_keeps_the_config_it_was_loaded_with(tmp_path):
-    source = tmp_path / "source"
-    hf_gpt2(source)
-    model = NanoGPT(nanogpt_config())
-    load_gpt2_from_safetensors(model, source, model.config)
-    export = hf.export(model, tmp_path / "export", hf_source_dir=source)
-    assert (export / "config.json").read_bytes() == (source / "config.json").read_bytes()
-
-
-@pytest.mark.requires_device
-def test_load_hf_error_paths_and_left_at_init(tmp_path, expect_error):
+def test_nanogpt_load_error_paths(tmp_path, expect_error):
     source = tmp_path / "source"
     hf_gpt2(source)
     model = NanoGPT(nanogpt_config())
@@ -685,64 +548,3 @@ def test_load_hf_error_paths_and_left_at_init(tmp_path, expect_error):
         load_gpt2_from_safetensors(
             NanoGPT(nanogpt_config(block_size=POSITIONS * 2)), source, nanogpt_config(block_size=POSITIONS * 2)
         )
-
-    # Unknown parameter in spec refused.
-    with expect_error(RuntimeError, "does not have"):
-        hf.load(model, source, spec=HfSpec(rules=(WeightRule.one_to_one("NanoGPT/nonexistent/weight", "x", (1,)),)))
-
-    # Checkpoint tensor shape mismatch refused.
-    with expect_error(RuntimeError, "model's config implies"):
-        hf.load(
-            model,
-            source,
-            spec=HfSpec(rules=(WeightRule.one_to_one("NanoGPT/ln_f_gamma", "transformer.ln_f.weight", (EMBD + 1,)),)),
-        )
-
-    # 1-D row-vector canonical shape mismatch refused.
-    bad_1d = tmp_path / "bad_1d"
-    bad_1d.mkdir()
-    safetensors_numpy.save_file({"g": np.zeros((EMBD // 2,), np.float32)}, str(bad_1d / "model.safetensors"))
-    with expect_error(RuntimeError, "canonical shape"):
-        hf.load(model, bad_1d, spec=HfSpec(rules=(WeightRule.one_to_one("NanoGPT/ln_f_gamma", "g", (EMBD // 2,)),)))
-
-    # 2-D fewer-rows mismatch refused by default when not opted into allow_row_padding.
-    short_wpe = tmp_path / "short_wpe"
-    short_wpe.mkdir()
-    safetensors_numpy.save_file(
-        {"wpe": np.zeros((POSITIONS // 2, EMBD), np.float32)}, str(short_wpe / "model.safetensors")
-    )
-    with expect_error(RuntimeError, "canonical shape.*does not match expected 2-D"):
-        hf.load(
-            model,
-            short_wpe,
-            spec=HfSpec(rules=(WeightRule.one_to_one("NanoGPT/pos_emb/weight", "wpe", (POSITIONS // 2, EMBD)),)),
-        )
-
-    # Partial spec leaves unmapped parameter at init and reports it.
-    omitted = "NanoGPT/ln_f_gamma"
-    full_spec = NanoGPT.hf_spec(model.config, model.parameters())
-    partial_spec = HfSpec(rules=tuple(r for r in full_spec.rules if r.ttml.tensors[0].name != omitted))
-    before_gamma = model.parameters()[omitted].to_numpy(ttnn.DataType.FLOAT32)
-    result = hf.load(model, source, spec=partial_spec)
-    assert result.left_at_init == (omitted,)
-    assert np.array_equal(model.parameters()[omitted].to_numpy(ttnn.DataType.FLOAT32), before_gamma)
-
-    # 2-D column mismatch refused atomically before any parameter (including an earlier valid one) is written.
-    bad_dir = tmp_path / "bad_cols"
-    bad_dir.mkdir()
-    safetensors_numpy.save_file(
-        {"g": np.full((EMBD,), 7.0, np.float32), "w": np.zeros((VOCAB, EMBD // 2), np.float32)},
-        str(bad_dir / "model.safetensors"),
-    )
-    bad_spec = HfSpec(
-        rules=(
-            WeightRule.one_to_one("NanoGPT/ln_f_gamma", "g", (EMBD,)),
-            WeightRule.one_to_one("NanoGPT/fc/weight", "w", (VOCAB, EMBD // 2)),
-        )
-    )
-    before_gamma_atomic = model.parameters()["NanoGPT/ln_f_gamma"].to_numpy(ttnn.DataType.FLOAT32)
-    before_fc = model.parameters()["NanoGPT/fc/weight"].to_numpy(ttnn.DataType.FLOAT32)
-    with expect_error(RuntimeError, "canonical shape.*does not match expected 2-D"):
-        hf.load(model, bad_dir, spec=bad_spec)
-    assert np.array_equal(model.parameters()["NanoGPT/ln_f_gamma"].to_numpy(ttnn.DataType.FLOAT32), before_gamma_atomic)
-    assert np.array_equal(model.parameters()["NanoGPT/fc/weight"].to_numpy(ttnn.DataType.FLOAT32), before_fc)
