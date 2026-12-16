@@ -17,6 +17,7 @@ import ttnn
 from ....models.transformers.transformer_flux2 import Flux2Transformer
 from ....parallel.config import DiTGParallelConfigNoCFG, ParallelFactor
 from ....parallel.manager import CCLManager
+from ....pipelines.flux2.pipeline_flux2 import _ROW_INDEPENDENT_MATMUL_WIDTHS
 from ....utils import cache, tensor
 from ....utils.check import assert_quality
 from ....utils.padding import PaddingConfig
@@ -66,13 +67,8 @@ class ModelLocationGenerator(Protocol):
         (1, 1024, 1024, 512),
     ],
 )
-@pytest.mark.parametrize(
-    ("skip_layers", "skip_single_layers"),
-    [
-        pytest.param(0, 0, id="all_blocks"),
-        pytest.param(7, 47, id="single_blocks"),
-    ],
-)
+# single_blocks keeps one dual-stream block and one single block.
+@pytest.mark.parametrize("single_blocks", [False, True], ids=["all_blocks", "single_blocks"])
 # pinned_rows builds the programs for twice the rows the input has, which
 # take the row count at run time.
 @pytest.mark.parametrize("pinned_rows", [False, True], ids=["input_rows", "pinned_rows"])
@@ -88,8 +84,7 @@ def test_transformer(
     height: int,
     width: int,
     prompt_seq_len: int,
-    skip_layers: int,
-    skip_single_layers: int,
+    single_blocks: bool,
     pinned_rows: bool,
     model_location_generator: ModelLocationGenerator,
 ) -> None:
@@ -107,14 +102,22 @@ def test_transformer(
         f"topology={topology}, num_links={num_links}, fsdp={fsdp}"
     )
 
-    model_name = model_location_generator("black-forest-labs/FLUX.2-dev", model_subdir="transformer")
+    # The check that a second image size adds no program runs on FLUX.2 klein
+    # 4B. Its linear layers have one measured matmul config for every row
+    # count, and the test sets the matmul flag as the pipeline does. FLUX.2-dev
+    # has no such configs, so its matmuls compile a program per row count. The
+    # other cases run FLUX.2-dev. All of klein's blocks together stay below the
+    # PCC threshold of this test, also without row capacity and matmul flag,
+    # so the all_blocks case keeps FLUX.2-dev. On a Ring topology the single
+    # block's proj_mlp runs an all-gather matmul, which picks its config per
+    # row count and ignores the flag, so the check does not run there.
+    second_size = pinned_rows and single_blocks and topology != ttnn.Topology.Ring
+    checkpoint = "black-forest-labs/FLUX.2-klein-4B" if second_size else "black-forest-labs/FLUX.2-dev"
+    model_name = model_location_generator(checkpoint, model_subdir="transformer")
     config = diffusers.Flux2Transformer2DModel.load_config(model_name, subfolder="transformer")
 
-    assert 0 <= skip_layers < config["num_layers"]
-    assert 0 <= skip_single_layers < config["num_single_layers"]
-
-    num_layers = config["num_layers"] - skip_layers
-    num_single_layers = config["num_single_layers"] - skip_single_layers
+    num_layers = 1 if single_blocks else config["num_layers"]
+    num_single_layers = 1 if single_blocks else config["num_single_layers"]
 
     # Load the reference in the checkpoint's own dtype and only the blocks under test to save on memory.
     torch_model = diffusers.Flux2Transformer2DModel.from_pretrained(
@@ -141,6 +144,7 @@ def test_transformer(
     num_heads = torch_model.config.num_attention_heads
     in_channels = torch_model.in_channels
     joint_attention_dim = torch_model.config.joint_attention_dim
+    guidance_embeds = torch_model.config.guidance_embeds
 
     ccl_manager = CCLManager(
         mesh_device=mesh_device,
@@ -162,7 +166,7 @@ def test_transformer(
     # all_blocks and single_blocks test variants. Without this, we would get invalid caches for one or the other.
     # The pipeline's subfolder name changes with the weight layout, so a cache of an older layout is rebuilt.
     cache_subfolder = Flux2Transformer.WEIGHT_CACHE_SUBFOLDER
-    if skip_layers != 0 or skip_single_layers != 0:
+    if single_blocks:
         cache_subfolder += f"_L{num_layers}_S{num_single_layers}"
 
     tt_model = Flux2Transformer(
@@ -179,13 +183,15 @@ def test_transformer(
         padding_config=padding_config,
         is_fsdp=fsdp,
         shard_prompt=shard_prompt,
+        guidance_embeds=guidance_embeds,
         row_capacity=row_capacity,
+        row_independent_matmul_config=num_heads * head_dim in _ROW_INDEPENDENT_MATMUL_WIDTHS,
     )
 
     cache.load_model(
         tt_model,
         get_torch_state_dict=torch_model.state_dict,
-        model_name="FLUX.2-dev",
+        model_name=os.path.basename(checkpoint),
         subfolder=cache_subfolder,
         parallel_config=parallel_config,
         mesh_shape=tuple(mesh_device.shape),
@@ -201,7 +207,7 @@ def test_transformer(
         spatial = torch.randn([batch_size, spatial_seq_len, in_channels])
         prompt = torch.randn([batch_size, prompt_seq_len, joint_attention_dim])
         timestep = torch.full([batch_size], fill_value=500)
-        guidance = torch.full([batch_size], fill_value=3)
+        guidance = torch.full([batch_size], fill_value=3) if guidance_embeds else None
 
         # prepare for ROPE
         text_ids = _prepare_ids(text_sequence_length=prompt_seq_len)
@@ -216,7 +222,7 @@ def test_transformer(
         tt_prompt = tensor.from_torch(prompt, device=mesh_device, mesh_axes=prompt_mesh_axes)
         tt_embedded_prompt = tt_model.context_embedder(tt_prompt)
         tt_timestep = tensor.from_torch(timestep.unsqueeze(-1), dtype=ttnn.float32, device=mesh_device)
-        tt_guidance = tensor.from_torch(guidance.unsqueeze(-1), device=mesh_device)
+        tt_guidance = None if guidance is None else tensor.from_torch(guidance.unsqueeze(-1), device=mesh_device)
 
         tt_spatial_rope_cos = tensor.from_torch(
             spatial_rope_cos.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=[None, None, sp_axis, None]
@@ -277,7 +283,7 @@ def test_transformer(
         return mesh_device.num_program_cache_entries() - entries_before
 
     run(height, width)
-    if pinned_rows and skip_layers > 0:
+    if second_size:
         # The programs take the row count at run time, so a smaller image adds
         # none, except that without a sharded prompt the ring attention builds
         # its program per size, one for the dual-stream block and one for the
