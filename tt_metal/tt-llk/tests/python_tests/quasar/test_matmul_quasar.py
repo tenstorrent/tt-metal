@@ -15,6 +15,7 @@ from helpers.constraints import get_valid_math_fidelities
 from helpers.data_format_inference import data_formats
 from helpers.device import BootMode
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_cache import through_cache
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     Op,
@@ -57,7 +58,6 @@ from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_config import (
     should_compute_direct_golden,
-    skip_if_direct_golden_unsupported,
 )
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
@@ -865,7 +865,6 @@ def _run_matmul_test(
         golden_tensor = None
         if use_heavyweight:
             # L1-layout in and out, so no tilize afterwards.
-            skip_if_direct_golden_unsupported("the heavyweight matmul golden")
             if should_compute_direct_golden():
                 generate_golden = get_golden(Op.Matmul, QUASAR, math_fidelity)
                 # Packed once and shared, so the StimuliConfig writes the same
@@ -875,18 +874,20 @@ def _run_matmul_test(
                 stimuli_A, stimuli_B = generate_golden.pack_stimuli(
                     [stimuli_A, stimuli_B], operand_formats
                 )
-                golden_tensor = generate_golden.run(
-                    [stimuli_A, stimuli_B],
-                    operand_formats,
-                    formats.output_format,
-                    dest_acc=dest_acc == DestAccumulation.Yes,
-                    # A Float32 input does not name its own register family, so
-                    # a 16-bit Dest needs the format the harness configured.
-                    dest_format=(
-                        None
-                        if dest_acc == DestAccumulation.Yes
-                        else formats_config.unpack_A_dst
-                    ),
+                golden_tensor = through_cache(
+                    lambda: generate_golden.run(
+                        [stimuli_A, stimuli_B],
+                        operand_formats,
+                        formats.output_format,
+                        dest_acc=dest_acc == DestAccumulation.Yes,
+                        # A Float32 input does not name its own register family, so
+                        # a 16-bit Dest needs the format the harness configured.
+                        dest_format=(
+                            None
+                            if dest_acc == DestAccumulation.Yes
+                            else formats_config.unpack_A_dst
+                        ),
+                    )
                 )
         else:
             generate_golden = get_golden_generator(MatmulGolden)

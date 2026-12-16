@@ -4,6 +4,7 @@
 import pytest
 from helpers.constraints import get_valid_math_fidelities
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_cache import through_cache
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     Op,
@@ -36,7 +37,6 @@ from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_config import (
     BootMode,
     should_compute_direct_golden,
-    skip_if_direct_golden_unsupported,
 )
 from helpers.test_variant_parameters import (
     ACC_TO_DEST,
@@ -307,8 +307,6 @@ def test_eltwise_binary(
     # Bound either way, so a run mode that reaches the comparison without a
     # golden fails on the assert instead of a NameError.
     golden_tensor = None
-    if not is_perf:
-        skip_if_direct_golden_unsupported("the heavyweight eltwise golden")
     if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(Op.EltwiseBinary, QUASAR, mathop, math_fidelity)
         # Packed once and shared. The golden reads these images and the
@@ -320,15 +318,17 @@ def test_eltwise_binary(
             num_faces=num_faces,
             face_r_dim=tile_shape.face_r_dim,
         )
-        golden_tensor = generate_golden.run(
-            [stimuli_A, stimuli_B],
-            formats.input_format,
-            formats.output_format,
-            dest_acc=(dest_acc == DestAccumulation.Yes),
-            num_faces=num_faces,
-            face_r_dim=tile_shape.face_r_dim,
-            num_tiles_per_output=num_tiles_per_accumulation,
-            # No dense_layout: L1 images state their own layout.
+        golden_tensor = through_cache(
+            lambda: generate_golden.run(
+                [stimuli_A, stimuli_B],
+                formats.input_format,
+                formats.output_format,
+                dest_acc=(dest_acc == DestAccumulation.Yes),
+                num_faces=num_faces,
+                face_r_dim=tile_shape.face_r_dim,
+                num_tiles_per_output=num_tiles_per_accumulation,
+                # No dense_layout: L1 images state their own layout.
+            )
         )
 
     if is_perf and perf_report is None:

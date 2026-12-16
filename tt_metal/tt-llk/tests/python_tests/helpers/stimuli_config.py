@@ -13,7 +13,7 @@ import torch
 from ttexalens.tt_exalens_lib import read_from_device, write_to_device
 
 from .format_config import DataFormat
-from .golden_generators import GeneratorProxy, ProxyMode
+from .golden_cache import GeneratorProxy, ProxyMode
 from .llk_params import format_tile_sizes
 from .logger import logger
 from .pack import (

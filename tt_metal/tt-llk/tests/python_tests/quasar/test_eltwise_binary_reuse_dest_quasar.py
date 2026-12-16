@@ -11,6 +11,7 @@ from helpers.constraints import (
 )
 from helpers.data_format_inference import infer_unpack_out
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_cache import through_cache
 from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
@@ -39,7 +40,6 @@ from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import (
     BootMode,
     should_compute_direct_golden,
-    skip_if_direct_golden_unsupported,
 )
 from helpers.test_variant_parameters import (
     DEST_SYNC,
@@ -222,8 +222,6 @@ def test_eltwise_binary_reuse_dest_quasar(
     # Bound either way, so a run mode that reaches the comparison without a
     # golden fails on the assert instead of a NameError.
     golden_tensor = None
-    if not is_perf:
-        skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
     if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(
             Op.EltwiseBinaryReuseDest, QUASAR, mathop, math_fidelity, reuse_dest_type
@@ -237,23 +235,25 @@ def test_eltwise_binary_reuse_dest_quasar(
             num_faces=num_faces,
             face_r_dim=face_r_dim,
         )
-        golden_tensor = generate_golden.run(
-            [stimuli_A, stimuli_B],
-            formats.input_format,
-            formats.output_format,
-            # A Float32 input does not name its own register family and the
-            # golden refuses to guess. Read it off the same rule the kernel was
-            # configured from rather than restating the answer here.
-            dest_format=infer_unpack_out(
-                formats.input_format, formats.output_format, DestAccumulation.No
-            ),
-            inner_dim=inner_dim,
-            output_tiles_in_block=output_tiles_in_block,
-            num_faces=num_faces,
-            face_r_dim=face_r_dim,
-            # Keep the golden's Dest as it stood before the pack, to show the
-            # expected intermediate value beside a packed-output mismatch.
-            dest_out=golden_dest,
+        golden_tensor = through_cache(
+            lambda: generate_golden.run(
+                [stimuli_A, stimuli_B],
+                formats.input_format,
+                formats.output_format,
+                # A Float32 input does not name its own register family and the
+                # golden refuses to guess. Read it off the same rule the kernel was
+                # configured from rather than restating the answer here.
+                dest_format=infer_unpack_out(
+                    formats.input_format, formats.output_format, DestAccumulation.No
+                ),
+                inner_dim=inner_dim,
+                output_tiles_in_block=output_tiles_in_block,
+                num_faces=num_faces,
+                face_r_dim=face_r_dim,
+                # Keep the golden's Dest as it stood before the pack, to show the
+                # expected intermediate value beside a packed-output mismatch.
+                dest_out=golden_dest,
+            )
         )
 
     if is_perf and perf_report is None:
