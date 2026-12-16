@@ -57,7 +57,7 @@ WARM0 = int(os.environ.get("T1983_WARM0") or 2)
 SEEDS = (42,)
 H, W = 768, 1344
 K = "MINIMAX_H3_"
-DEVICE_STEP = K + "LCM_DEVICE_STEP"  # pme._LCM_DEVICE_STEP_ENV, checked at load
+DEVICE_STEP = K + "LCM_DEVICE_STEP"  # policy.LCM_DEVICE_STEP_ENV, checked at load
 DENSE = {"H3_SOL_DENSE_JOB": "1"}  # serving: a text job of 8 forwards longer than 6 s (h3.py:578-587, 950-951)
 # sampler, forwards [small, full] (one AdaLN schedule a stage), the pipeline's num_inference_steps as serving passes
 # it, and a steady 10 s clip's rough seconds
@@ -112,7 +112,11 @@ def frames_for(seconds):
 assert [frames_for(s) for s in (5, 6, 10, 15)] == [124, 158, 243, 362]
 
 
-ABA = ("off", "on", "off2")  # both orders in one job (steer 08:42 PST 12-16): on beside the off block before and after it
+ABA = (
+    "off",
+    "on",
+    "off2",
+)  # both orders in one job (steer 08:42 PST 12-16): on beside the off block before and after it
 
 
 def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extra=None, sides=("off", "on")):
@@ -504,7 +508,9 @@ def _run(mesh_device):
         )
         pipeline._prepare_transformer()
         ladder = _serve_ladder(pipeline)
-        assert pme._LCM_DEVICE_STEP_ENV == DEVICE_STEP, pme._LCM_DEVICE_STEP_ENV
+        from models.tt_dit.pipelines.minimax_h3 import policy as _policy
+
+        assert _policy.LCM_DEVICE_STEP_ENV == DEVICE_STEP, _policy.LCM_DEVICE_STEP_ENV
         assert isinstance(pipeline._prompt_reuse, dict) and isinstance(pipeline._keyframe_reuse, dict)
         prompt = (IN / "prompt.txt").read_text().strip() + TAIL
         picture = Image.open(IN / "home.png").convert("RGB")
