@@ -45,6 +45,9 @@ def test_shared_checkpoint(device) -> None:
     actual = ttnn.to_torch(expert(inputs))
     assert actual.shape == x.shape and actual.dtype == torch.bfloat16
     assert_equal(actual, ttnn.to_torch(expert(inputs)), name="repeat")
+    # BF16 device intermediates vs Frozen native FP32 shared_out (no TP reduction).
+    # Blackhole f75fb885d2e device.8d5If0, s56320_c5120 chunk_10, 33 rows.
+    # Worst row PCC 0.999989, NRMSE 0.004945 and relative Linf 0.04484.
     result = measure_accuracy(
         expected,
         actual.float(),
