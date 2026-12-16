@@ -167,6 +167,14 @@ def _project(x, fn_T, norm_eps, ckc, tp_sum=None, tp_factor=1):
     return ttnn.multiply(mixes_un, ttnn.rsqrt(ttnn.add(ms, norm_eps)))
 
 
+def mhc_collapse(x: ttnn.Tensor, pre: ttnn.Tensor) -> ttnn.Tensor:
+    """Collapse packed streams with carried coefficients, including at a terminal KV head."""
+    n = pre.shape[-1]
+    if not n or tuple(pre.shape) != (1, 1, x.shape[-2], n) or x.shape[-1] % n:
+        raise ValueError("Expected one pre coefficient per token and stream")
+    return _mix(_streams(x, n), _cols(pre, n))
+
+
 def mhc_expand(h, n: int):
     """Embedding [1,1,T,C] -> n identical residual streams [1,1,T,n*C]."""
     return ttnn.repeat(h, [1, 1, 1, n])
@@ -265,9 +273,6 @@ class TtMHCWrap(LightweightModule):
         r4 = lambda t: ttnn.reshape(t, [1, 1, T, t.shape[-1]])
         return r4(pre), r4(post), r4(comb)
 
-    def _collapse(self, x: ttnn.Tensor, pre: ttnn.Tensor) -> ttnn.Tensor:
-        return _mix(_streams(x, self.n), _cols(pre, self.n))
-
     def hc_pre(self, x):
         """[1,1,T,n*C] -> (y [1,1,T,C], post [1,1,T,n], comb [1,1,T,n*n]).
 
@@ -275,7 +280,7 @@ class TtMHCWrap(LightweightModule):
         stream values; only the projection input is normalised.
         """
         pre, post, comb = self.hc_mixes(x)
-        return self._collapse(x, pre), post, comb
+        return mhc_collapse(x, pre), post, comb
 
     def forward_with_pre(
         self, x: ttnn.Tensor, pre: ttnn.Tensor, sublayer: Callable[[ttnn.Tensor], ttnn.Tensor]
@@ -288,7 +293,7 @@ class TtMHCWrap(LightweightModule):
         if tuple(pre.shape) != (1, 1, x.shape[-2], self.n):
             raise ValueError(f"Expected one pre coefficient per token and stream, got {pre.shape}")
         next_pre, post, comb = self.hc_mixes(x)
-        h = sublayer(self._collapse(x, pre))
+        h = sublayer(mhc_collapse(x, pre))
         return self.hc_post(h, x, post, comb), next_pre
 
     def hc_post(self, x, residual, post, comb):
