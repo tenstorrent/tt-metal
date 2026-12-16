@@ -115,6 +115,81 @@ ladder:
   text: agentic_cc
   step_dump_layers: []
   layer0_input: dumped
+# GL.4 (OWNER 2026-12-16): the packed 4x2k long golden, layers 0-2 at 512k: four requests, each its own 512k slice of
+# agentic_cc (text_offset k x 131072: the slices overlap in text but differ at every position, so a request given
+# another's history fails), 2048-token chunks (the packed segment; under serving.max_chunk). The device test
+# (tests/packed/test_long_golden_packed_l02.py) loads each request's state before its last chunk into its own slot and
+# runs ONE 4x2k chunk, where the shipped thresholds take the gather engine and the block top-k. Golden dirs
+# s524288_c2048_o<offset> (+ -official). The smoke rungs (2 chunks; BRINGUP_SMOKE_CHUNKS=n for n) run first
+# (results/GL.4_golden.sh SMOKE=1).
+- name: s524288_c2048_l02_r0
+  seq: 524288
+  chunk: 2048
+  layers: [0, 1, 2]
+  text: agentic_cc
+  text_offset: 0
+  step_dump_layers: []
+  layer0_input: dumped
+- name: s524288_c2048_l02_r1
+  seq: 524288
+  chunk: 2048
+  layers: [0, 1, 2]
+  text: agentic_cc
+  text_offset: 131072
+  step_dump_layers: []
+  layer0_input: dumped
+- name: s524288_c2048_l02_r2
+  seq: 524288
+  chunk: 2048
+  layers: [0, 1, 2]
+  text: agentic_cc
+  text_offset: 262144
+  step_dump_layers: []
+  layer0_input: dumped
+- name: s524288_c2048_l02_r3
+  seq: 524288
+  chunk: 2048
+  layers: [0, 1, 2]
+  text: agentic_cc
+  text_offset: 393216
+  step_dump_layers: []
+  layer0_input: dumped
+- name: s4096_c2048_l02_r0
+  smoke: true
+  seq: 4096
+  chunk: 2048
+  layers: [0, 1, 2]
+  text: agentic_cc
+  text_offset: 0
+  step_dump_layers: []
+  layer0_input: dumped
+- name: s4096_c2048_l02_r1
+  smoke: true
+  seq: 4096
+  chunk: 2048
+  layers: [0, 1, 2]
+  text: agentic_cc
+  text_offset: 131072
+  step_dump_layers: []
+  layer0_input: dumped
+- name: s4096_c2048_l02_r2
+  smoke: true
+  seq: 4096
+  chunk: 2048
+  layers: [0, 1, 2]
+  text: agentic_cc
+  text_offset: 262144
+  step_dump_layers: []
+  layer0_input: dumped
+- name: s4096_c2048_l02_r3
+  smoke: true
+  seq: 4096
+  chunk: 2048
+  layers: [0, 1, 2]
+  text: agentic_cc
+  text_offset: 393216
+  step_dump_layers: []
+  layer0_input: dumped
 block_types:
   swa:
     layers:

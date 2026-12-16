@@ -26,6 +26,7 @@
  "GL.3": {
   "determinism_max_abs_diff": 0.0
  },
+ "GL.4": {},
  "GL.5": {
   "lc_4x2k_p1024000_paths_on": 1,
   "lc_4x2k_p262144_paths_on": 1,

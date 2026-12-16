@@ -1115,3 +1115,43 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   index_k 0.029 (0.236), topk_idx 0.081 (0.297). test_long_paths_consistency passed in 273 s. Side times: s 10.7-13.9 s,
   f 26.6-51.4 s. lc_*_paths_on 1 at all 4 (case, position) pairs. At 1024000, s == f byte for byte. At 262144, s and f
   differ only from layer 2, f's first tie layer (s takes neither path there).
+
+## GL.4 fix 1 (OWNER 2026-12-16): the packed 4x2k 512k golden check, built
+- Rungs: `s524288_c2048_l02_r0..r3` (seq 524288, chunk 2048, layers 0-2, agentic_cc, `text_offset` k x 131072,
+  `layer0_input: dumped`), smoke `s4096_c2048_l02_r0..r3` (`smoke: true`). Golden dirs `s<seq>_c2048_o<offset>`.
+- Framework (NON-MODEL, allowed by the brief):
+  - generate_golden: `text_offset` slices the text, refused past its end; recorded in the manifest and checked by
+    `reuse`.
+  - golden.rung_dirname: `_o<offset>`.
+  - spec.py: `BRINGUP_ART`, `BRINGUP_GOLDEN` and `BRINGUP_SMOKE_CHUNKS` (a `smoke: true` rung).
+- `results/GL.4_golden.sh`:
+  - self-check: imports, the revision's config / index sha256, the layers 0-2 shards, the text hash and length, the
+    prompt, numactl;
+  - one worker per 16-physical-core NUMA slot (lscpu), pulling from a shared queue of rung x pass;
+  - every pass 16 threads (DS41-241), numactl + taskset, nice 19, its metrics in its log dir;
+  - `--set` per rung after both passes; mirror sync only on the Galaxy; prints the rsync and sync lines.
+- `tests/packed/test_long_golden_packed_l02.py`, the one-chunk form:
+  - each request's golden state at 522240 goes into its own slot (one capacity, DS41-381); ONE 4x2k chunk through
+    the packed path with nothing forced, layers 0-2;
+  - per request: its segment's layer outputs, check_states and _chunk_check (test_long_golden_l02's code), metrics
+    tagged `_r<k>` before `_limit`;
+  - asserts the shipped thresholds took the gather engine and the block top-k (verified by `_Bsel`);
+  - indexer hooks on the held type's globals (DS41-380), BSEL_CHECK set in place (DS41-590), table seq raised
+    (DS41-279).
+- Smoke (one request, this host): native 56 / 58 s a 2048 chunk, official 59 / 59 s, script 143 s; drift as GL.1's
+  smoke.
+- DS41-591: a 2048 chunk costs 57 s (8192: 83 s), so a 512k pass at 2048 is ~4.5 h, and 8 passes on bgdepyc01 take
+  ~9 h or more.
+- Gotchas:
+  - The checkpoint here lacks the vision / MTP shards (never read). The self-check requires only the shards of
+    layers 0-2 and the model-level tensors (02-05, 43, 47; ~118 GB).
+  - numactl is not installed on the Galaxy host (one NUMA node), so the script falls back to taskset alone.
+  - Every pass of one golden runs on one machine kind: fp32 sums depend on the thread count (DS41-241) and possibly
+    on the ISA.
+- Per-chunk values (rule 20): none touched (CPU tooling and a test; the test uses the existing packed harness, no
+  forcing).
+- Needs no full load now (collect-only). The device run takes the gate's shared load later.
+- Re-run:
+  - smoke: `SMOKE=1 RUNGS=s4096_c2048_l02_r0 bash models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.4_golden.sh`;
+  - bgdepyc01: LONG_GOLDENS.md "Packed 4x2k";
+  - gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate GL.4 --spec $BRINGUP_SPEC --check`.

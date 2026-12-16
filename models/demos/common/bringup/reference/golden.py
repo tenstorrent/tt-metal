@@ -58,15 +58,22 @@ TOPK = 32
 LOGITS_TAIL = 32
 
 
-def rung_dirname(seq: int, chunk: int) -> str:
-    return f"s{seq}_c{chunk}"
+def rung_dirname(seq: int, chunk: int, text_offset: int | None = None) -> str:
+    """``s{seq}_c{chunk}``; GL.4: a rung with a ``text_offset`` (its own slice of a long text) adds ``_o{offset}``, so
+    rungs of one seq and chunk over different slices never share a golden."""
+    return f"s{seq}_c{chunk}" + (f"_o{int(text_offset)}" if text_offset is not None else "")
+
+
+def rung_src_dirname(src: dict) -> str:
+    """The golden dir name of a rung that owns its golden (rung_dirname of its seq, chunk and text_offset)."""
+    return rung_dirname(src["seq"], src["chunk"], src.get("text_offset"))
 
 
 def rung_dir(spec: Spec, rung: dict) -> Path:
     """The rung's golden in the shared copy (where it is written, pinned and frozen; readers: read_dir, F260). A rung
     with ``golden: <other rung>`` reads the other rung's golden (e.g. last chunk after a golden prefix)."""
     src = spec.rung(rung["golden"]) if rung.get("golden") else rung
-    return spec.golden_root / rung_dirname(src["seq"], src["chunk"])
+    return spec.golden_root / rung_src_dirname(src)
 
 
 # written after the golden; not in content_hash. files.json (F186): every file's sha256, so a partial copy verifies
@@ -128,7 +135,7 @@ def golden_units(spec: Spec, rungs: list[str] | None = None) -> list[str]:
         if rungs and r["name"] not in rungs:
             continue
         src = spec.rung(r["golden"]) if r.get("golden") else r
-        d = rung_dirname(src["seq"], src["chunk"])
+        d = rung_src_dirname(src)
         names += [n for n in (d, d + OFFICIAL_SUFFIX) if n not in names]
     return names
 

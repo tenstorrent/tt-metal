@@ -15,6 +15,10 @@ Paths:
     art             artifact root outside git (default /localdev/$USER/bringup/<model>)
       hf/ golden/ tt_cache/<mesh>/<version>/ profiles/ runs/<run>/ (a seeded run's: runs/<box>-<mode>/<run>/)
     paths.hf, paths.golden, ...: absolute, or relative to art (F186)
+    GL.4 (owner 2026-12-16, goldens on another machine): BRINGUP_ART replaces paths.art (the root above <model>),
+                    BRINGUP_GOLDEN replaces golden_root (paths.golden), BRINGUP_HF the checkpoint dir (hf_dir), each
+                    without editing the spec; BRINGUP_SMOKE_CHUNKS=n gives a ladder rung marked ``smoke: true`` n chunks
+                    (seq = n x chunk) in ``rung()``
     paths.golden_local  F260: the node-local mirror of paths.golden that tests read (reference/golden.py read_dir);
                     default: when paths.golden is outside art (e.g. NFS), art / <the shared path after the model's
                     own dir name> (/data/u/bringup/<model>/golden_full/box -> <art>/golden_full/box), else no mirror
@@ -173,6 +177,9 @@ FORKS_NS_RESERVED = {"bringup", "ttnn", "tests", "common"}
 
 GOLDEN_MIRROR_FILE = "mirror.json"  # F260: per golden dir, its files (size, mtime_ns) for the node-local mirror
 SCALED_ENV = "BRINGUP_SCALED"
+ART_ENV = "BRINGUP_ART"  # GL.4: the artifact root (paths.art) on another machine
+GOLDEN_ENV = "BRINGUP_GOLDEN"  # GL.4: the golden root (paths.golden) on another machine
+SMOKE_CHUNKS_ENV = "BRINGUP_SMOKE_CHUNKS"  # GL.4: n chunks for a `smoke: true` rung (its seq = n x chunk)
 CHUNK_ENV = "BRINGUP_CHUNK"  # F271: a measurement run's chunk (the chunk-size sweep); the written spec keeps its own
 SEED_RUNG = "seed"  # F185: a seeded run's ladder rung over the seed's layers (W.1, the port to this box)
 
@@ -285,7 +292,7 @@ class Spec:
 
     @property
     def art(self) -> Path:
-        root = self.get("paths.art") or f"/localdev/{getpass.getuser()}/bringup"
+        root = os.environ.get(ART_ENV) or self.get("paths.art") or f"/localdev/{getpass.getuser()}/bringup"
         return Path(_expand(root)) / self.model
 
     def _art_sub(self, key: str, default: str) -> Path:
@@ -340,6 +347,8 @@ class Spec:
     def golden_root(self) -> Path:
         if self.scaled:
             return self._art_sub("golden_scaled", "golden_scaled") / self.run_box
+        if os.environ.get(GOLDEN_ENV):  # GL.4: another machine's golden root, the spec unedited
+            return Path(_expand(os.environ[GOLDEN_ENV]))
         return self._shared("golden", "golden")
 
     @property
@@ -533,6 +542,9 @@ class Spec:
     def rung(self, name: str) -> dict:
         for r in self.data.get("ladder", []):
             if r["name"] == name:
+                n = os.environ.get(SMOKE_CHUNKS_ENV)
+                if n and r.get("smoke") and not r.get("golden"):  # GL.4: a smoke rung of n chunks
+                    return {**r, "seq": int(n) * int(r["chunk"])}
                 return r
         raise SpecError(f"no ladder rung {name!r}")
 

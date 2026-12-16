@@ -21,6 +21,9 @@ those layers only, the reference runs 0..max of them) and ``text`` (a reference/
 instead of the canonical prompt; refused when it would repeat), and ``layer0_input: dumped``: layer 0's block input and
 the model's ``embed`` (the embedding of the tokens, which the ladder computes itself and drift never feeds) stored only
 at the dumped chunks, not on every chunk (a 64-chunk 8192 rung: 43 + 11 GB).
+GL.4 (owner 2026-12-16, the packed 4x2k long golden): a rung with ``text`` may set ``text_offset``: its tokens are the
+text's [offset, offset + seq) (each request of a packed check its own slice); refused when the slice runs past the
+text; the manifest records it and the golden dir carries ``_o<offset>`` (golden.rung_dirname).
 
 State: each layer stores its own names (``spec.state_names``). Tensors in ``state.fixed`` (recurrent state, conv tail)
 do not grow along the sequence, so the state at a chunk start cannot be sliced from the final one: they are also stored
@@ -74,18 +77,28 @@ def golden_layers(spec, rung: dict) -> list[int]:
 
 def rung_tokens(spec, rung: dict, seq: int) -> tuple[torch.Tensor, dict | None]:
     """The rung's token ids: its ``text`` (reference/texts.py, GL.1) or the canonical prompt (text_tokens). A text
-    shorter than the rung is refused: a golden never runs a repeated text."""
+    shorter than the rung is refused: a golden never runs a repeated text. GL.4: ``text_offset`` takes the text's
+    [offset, offset + seq), refused when that runs past the text."""
     which = rung.get("text")
+    off = rung.get("text_offset")
     if not which:
+        if off is not None:
+            raise SystemExit(f"rung {rung['name']}: text_offset needs a text (the canonical prompt has no offset)")
         return text_tokens(spec, seq), None
     from models.demos.common.bringup.reference import texts
 
-    ids, info = texts.tokens(spec, seq, which)
+    off = int(off or 0)
+    if off < 0:
+        raise SystemExit(f"rung {rung['name']}: text_offset {off} < 0")
+    ids, info = texts.tokens(spec, off + seq, which)
     if info["repeats"] > 1:
         raise SystemExit(
-            f"rung {rung['name']}: text {which!r} has {info['n']} tokens < seq {seq}; never a repeated text"
+            f"rung {rung['name']}: text {which!r} has {info['n']} tokens < "
+            + (f"offset {off} + seq {seq} = {off + seq}" if off else f"seq {seq}")
+            + "; never a repeated text"
         )
-    return ids, info
+    info["offset"] = off
+    return ids[off : off + seq].contiguous(), info
 
 
 def reuse(spec, rung: dict, out, numerics: str) -> None:
@@ -100,6 +113,7 @@ def reuse(spec, rung: dict, out, numerics: str) -> None:
         "chunk": rung["chunk"],
         "layers": golden_layers(spec, rung),
         "model": spec.data["hf_id"],
+        "text_offset": rung.get("text_offset"),  # GL.4 (None on a rung without one, as a golden made before it)
     }
     want["numerics"] = numerics  # F128: a golden made before F128 has none: it is the official one (move it)
     m.setdefault("numerics", "official")
@@ -320,6 +334,7 @@ def main(argv=None):
         "layers": selected,
         "subset": selected != list(range(spec.num_layers)),
         **({"text_name": text_info["name"], "text_sha256": text_info["sha256"]} if text_info else {}),
+        **({"text_offset": text_info["offset"]} if text_info and rung.get("text_offset") is not None else {}),
         "run_starts": sorted(starts),
         "full_dumps": bool(rung.get("full_dumps")),
         "dumped_chunks": dumped,

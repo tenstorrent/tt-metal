@@ -1,0 +1,99 @@
+{
+ "used": [
+  {
+   "id": "DS41-241",
+   "how": "every golden pass runs 16 threads (BRINGUP_CPU_THREADS/OMP/MKL=16) pinned to 16 physical cores; LONG_GOLDENS notes one machine kind for every pass",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-381",
+   "how": "the packed test gives every slot the same capacity (model.new_state(seq) for all four)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-380",
+   "how": "indexer hooks set on the held indexer type's globals and the current module",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-590",
+   "how": "BSEL_CHECK one-slot list set in place with a finalizer; the test asks the loader for S.layers() (shared load)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-279",
+   "how": "target.seq raised in memory before the load when the 8192 tables do not reach 524288",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-589",
+   "how": "why the packed check exists: on the single path at 512k the thresholds do not take the long paths; the packed test asserts them without forcing",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-577",
+   "how": "per-request metric tag inserted before _limit/_waived (not via BRINGUP_METRIC_SUFFIX, which would land after _limit and break the gate's pairing)",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the CPU reference's per-chunk fixed cost (~48 s at layers 0-2) makes small-chunk goldens ~3x costlier per token: added as DS41-591",
+  "which checkpoint shards a layer subset needs (vision/MTP shards absent on the Galaxy host)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: CPU golden tooling and a test at the real 4x2k shape"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "not a packed ladder / A/B / report table; the owner's task is the 4x2k golden check only (8x1k not covered, said in LONG_GOLDENS.md)"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no perf ladder or A/B; the test is an accuracy check of one chunk"
+  }
+ ],
+ "non_model_changes": [
+  "NON-MODEL CHANGE: models/demos/common/bringup/reference/generate_golden.py: text_offset (rung_tokens, manifest, reuse); upstream PR none",
+  "NON-MODEL CHANGE: models/demos/common/bringup/reference/golden.py: rung_dirname _o<offset> + rung_src_dirname; upstream PR none",
+  "NON-MODEL CHANGE: models/demos/common/bringup/core/spec.py: BRINGUP_ART / BRINGUP_GOLDEN / BRINGUP_SMOKE_CHUNKS env overrides; upstream PR none"
+ ],
+ "cited_only": [
+  "DS41-591"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GL.4",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T10:36:02",
+  "head": "161501dc74b",
+  "touched": [
+   "models/demos/common/bringup/core/spec.py",
+   "models/demos/common/bringup/reference/generate_golden.py",
+   "models/demos/common/bringup/reference/golden.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/LONG_GOLDENS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.4_golden.sh",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.4_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GL.4.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_packed_l02.py"
+  ]
+ }
+}
