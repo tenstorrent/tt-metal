@@ -1323,3 +1323,45 @@ def test_embedding_out_of_range_index_reads_zeros(
     result = ttnn.to_torch(output_tensor).reshape(expected.shape)
     ttnn.deallocate(other)
     assert_equal(expected, result)
+
+
+# BINARY reads its two rows from a local cache; an index of 2 or more has no row and gets zeros.
+def test_embedding_binary_out_of_range_index_reads_zeros(device):
+    torch.manual_seed(0)
+    torch_weights = torch.randn(2, 64).to(torch.bfloat16)
+    weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    indices = torch.tensor([[0, 1, 2, 3, 1000] + [1] * 27])
+
+    input_tensor = ttnn.from_torch(indices, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    output_tensor = ttnn.embedding(
+        input_tensor, weights, embeddings_type=ttnn.EmbeddingsType.BINARY, layout=ttnn.ROW_MAJOR_LAYOUT
+    )
+
+    in_range = indices < 2
+    expected = torch.nn.functional.embedding(indices * in_range, torch_weights) * in_range.unsqueeze(-1)
+    assert_equal(expected, ttnn.to_torch(output_tensor).reshape(expected.shape))
+
+
+# The runtime-rows program serves every table size, so the row bound is reset on each cache hit:
+# index 100 reads zeros from a 64-row table and its row again from a 128-row table.
+def test_embedding_runtime_rows_bound_follows_table_on_cache_hit(device):
+    torch.manual_seed(0)
+    indices = torch.tensor([[1, 63, 64, 100] + [2] * 28])
+    input_tensor = ttnn.from_torch(indices, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    for table_rows in (128, 64, 128):
+        torch_weights = torch.randn(table_rows, 64).to(torch.bfloat16)
+        weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        other = ttnn.from_torch(
+            torch.full((256, 64), 1000.0, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+        )
+        output_tensor = ttnn.embedding(input_tensor, weights, layout=ttnn.TILE_LAYOUT, runtime_rows=True)
+        result = ttnn.to_torch(output_tensor).reshape(1, 32, 64)
+        ttnn.deallocate(other)
+        ttnn.deallocate(weights)
+
+        in_range = indices < table_rows
+        expected = torch.nn.functional.embedding(indices * in_range, torch_weights) * in_range.unsqueeze(-1)
+        assert_equal(expected, result)
+    assert device.num_program_cache_entries() == 1
