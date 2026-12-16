@@ -20,11 +20,10 @@
 
 // =====================================================================================================
 // Id-free (2.0) unary broadcast: unpacks one L1 tile (with the requested broadcast mode) and datacopies it into
-// DST. Two APIs, the caller picks the path:
-//   * unary_bcast_src_to_dest_*: through a Src register. ROW / COL / SCALAR leave the tile in SrcB (B2D);
-//     NONE is a pass-through through SrcA (A2D). 16/19-bit register formats only.
-//   * unary_bcast_direct_to_dest_*: unpack straight to DST (A2D). 32-bit register formats only (Float32 at fp32
-//     Dest, Int32, UInt32), which do not fit the 19-bit Src registers.
+// DST through a Src register (unary_bcast_src_to_dest_*). ROW / COL / SCALAR leave the tile in SrcB (B2D); NONE is
+// a pass-through through SrcA (A2D). 16/19-bit register formats only. A 32-bit unary broadcast on Dest is not in 2.0
+// yet: it waits for the legacy Dest-only unary_bcast (explicit unpack to Dest: copy_direct_to_dest_block under one
+// borrow, then broadcast in Dest).
 // Quasar: the Src path is ROW / COL / SCALAR through SrcB, full 32x32 tiles, Float16_b / MxFp8R / MxFp8P / MxInt8 and
 // Float32 at a 16-bit Dest (SrcB would narrow it to Tf32 at a 32-bit Dest); no unpack-to-Dest broadcast. Each init
 // programs its buffer descriptor at the operand's base; re-init when another op ran in between (Quasar rule).
@@ -34,32 +33,24 @@ namespace ckernel {
 namespace experimental {
 
 namespace detail {
-// Shared body of the two unary broadcast paths; `direct` = unpack-to-Dest.
-template <bool direct, BroadcastType bcast_type, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
+template <BroadcastType bcast_type, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
 ALWI void unary_bcast_init(LLKOperand<Format, Shape> src) {
     static_assert(
         is_legal_tile_shape(Shape),
         "unary_bcast init: illegal tile shape (face_r_dim must be 1/2/4/8/16, total faces 1/2/4).");
     static_assert(
-        direct || (llk_fpu_operand_format<Format, is_fp32_dest_acc_en>() &&
-                   !llk_direct_path_format<Format, is_fp32_dest_acc_en>()),
-        "unary_bcast_src_to_dest: a 32-bit register format does not fit the Src registers; use "
-        "unary_bcast_direct_to_dest_*.");
-    static_assert(
-        !direct || llk_direct_path_format<Format, is_fp32_dest_acc_en>(),
-        "unary_bcast_direct_to_dest: unpack-to-Dest takes only a 32-bit register format (Float32 at fp32 Dest, "
-        "Int32, UInt32); use unary_bcast_src_to_dest_*.");
+        llk_fpu_operand_format<Format, is_fp32_dest_acc_en>() && !llk_direct_path_format<Format, is_fp32_dest_acc_en>(),
+        "unary_bcast_src_to_dest: a 32-bit register format does not fit the Src registers (no 32-bit unary broadcast "
+        "in 2.0 yet).");
     static_assert(
         llk_dest_mode_supported<is_fp32_dest_acc_en>(), "unary_bcast init: Dest mode is kernel-wide (DST_ACCUM_MODE)");
-    constexpr DataCopyType dcopy =
-        (direct || bcast_type == BroadcastType::NONE) ? DataCopyType::A2D : DataCopyType::B2D;
+    constexpr DataCopyType dcopy = bcast_type == BroadcastType::NONE ? DataCopyType::A2D : DataCopyType::B2D;
     UNPACK((llk_unpack_A_init<
             LLKOperand<Format, Shape>::descriptor,
             is_fp32_dest_acc_en,
             bcast_type,
             false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE,
-            direct>(0, 0, src.l1_address)));
+            EltwiseBinaryReuseDestType::NONE>(0, 0, src.l1_address)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<Format, Shape>::descriptor,
           dcopy,
@@ -73,23 +64,18 @@ ALWI void unary_bcast_init(LLKOperand<Format, Shape> src) {
     }
 }
 
-template <bool direct, BroadcastType bcast_type, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
+template <BroadcastType bcast_type, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
 ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile_index) {
-    constexpr DataCopyType dcopy =
-        (direct || bcast_type == BroadcastType::NONE) ? DataCopyType::A2D : DataCopyType::B2D;
+    constexpr DataCopyType dcopy = bcast_type == BroadcastType::NONE ? DataCopyType::A2D : DataCopyType::B2D;
     UNPACK((llk_unpack_A<
             LLKOperand<Format, Shape>::descriptor,
             is_fp32_dest_acc_en,
             bcast_type,
             false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE,
-            direct>(tile_address(src, 0), dst_tile_index)));
-    MATH((llk_math_eltwise_unary_datacopy<
-          LLKOperand<Format, Shape>::descriptor,
-          dcopy,
-          is_fp32_dest_acc_en,
-          bcast_type,
-          direct>(dst_tile_index)));
+            EltwiseBinaryReuseDestType::NONE>(tile_address(src, 0), dst_tile_index)));
+    MATH(
+        (llk_math_eltwise_unary_datacopy<LLKOperand<Format, Shape>::descriptor, dcopy, is_fp32_dest_acc_en, bcast_type>(
+            dst_tile_index)));
 }
 }  // namespace detail
 
@@ -97,7 +83,7 @@ ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile
 /**
  * Paired init for unary_bcast_src_to_dest_tile: the broadcast goes through a Src register (SrcB for ROW / COL /
  * SCALAR, SrcA for the NONE pass-through). 16/19-bit register formats only; a 32-bit register format is rejected
- * at compile time: use unary_bcast_direct_to_dest_init. compute_kernel_hw_startup must already have run.
+ * at compile time (no 32-bit unary broadcast in 2.0 yet). compute_kernel_hw_startup must already have run.
  *
  * | Param Type | Name                | Description                                                  | Type          | Valid Range | Required |
  * |------------|---------------------|--------------------------------------------------------------|---------------|-------------|----------|
@@ -108,25 +94,7 @@ ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile
 // clang-format on
 template <BroadcastType bcast_type, bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
 ALWI void unary_bcast_src_to_dest_init(LLKOperand<Format, Shape> src) {
-    detail::unary_bcast_init<false, bcast_type, is_fp32_dest_acc_en>(src);
-}
-
-// clang-format off
-/**
- * Paired init for unary_bcast_direct_to_dest_tile: the tile is unpacked straight to DST (A2D). Blackhole only.
- * 32-bit register formats only (Float32 at fp32 Dest, Int32, UInt32); anything else is rejected at compile time:
- * use unary_bcast_src_to_dest_init. compute_kernel_hw_startup must already have run.
- *
- * | Param Type | Name                | Description                                                  | Type          | Valid Range | Required |
- * |------------|---------------------|--------------------------------------------------------------|---------------|-------------|----------|
- * | Template   | bcast_type          | Broadcast mode (NONE pass-through / ROW / COL / SCALAR)      | BroadcastType | N/A         | True     |
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                                    | bool          | N/A         | False    |
- * | Function   | src                 | The source L1 operand (format + shape; address unused here)  | LLKOperand    | N/A         | True     |
- */
-// clang-format on
-template <BroadcastType bcast_type, bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
-ALWI void unary_bcast_direct_to_dest_init(LLKOperand<Format, Shape> src) {
-    detail::unary_bcast_init<true, bcast_type, is_fp32_dest_acc_en>(src);
+    detail::unary_bcast_init<bcast_type, is_fp32_dest_acc_en>(src);
 }
 
 // clang-format off
@@ -144,25 +112,7 @@ ALWI void unary_bcast_direct_to_dest_init(LLKOperand<Format, Shape> src) {
 // clang-format on
 template <BroadcastType bcast_type, bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
 ALWI void unary_bcast_src_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile_index) {
-    detail::unary_bcast_tile<false, bcast_type, is_fp32_dest_acc_en>(src, dst_tile_index);
-}
-
-// clang-format off
-/**
- * Id-free unary broadcast unpacked straight to DST: unpacks one tile from src (applying the broadcast mode) into
- * DST[dst_tile_index]. Blackhole only. DST must be acquired. Pair with unary_bcast_direct_to_dest_init.
- *
- * | Param Type | Name                | Description                                     | Type          | Valid Range                                    | Required |
- * |------------|---------------------|-------------------------------------------------|---------------|------------------------------------------------|----------|
- * | Template   | bcast_type          | Broadcast mode (as at init)                     | BroadcastType | N/A                                            | True     |
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                       | bool          | N/A                                            | False    |
- * | Function   | src                 | The source L1 operand (format + shape + address) | LLKOperand   | N/A                                            | True     |
- * | Function   | dst_tile_index      | Tile index in DST for the result                | uint32_t      | Must be less than the acquired size of DST REG | True     |
- */
-// clang-format on
-template <BroadcastType bcast_type, bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
-ALWI void unary_bcast_direct_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile_index) {
-    detail::unary_bcast_tile<true, bcast_type, is_fp32_dest_acc_en>(src, dst_tile_index);
+    detail::unary_bcast_tile<bcast_type, is_fp32_dest_acc_en>(src, dst_tile_index);
 }
 
 // =====================================================================================================
