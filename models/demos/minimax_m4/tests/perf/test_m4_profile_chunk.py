@@ -26,6 +26,10 @@ PROFILE_SKIP_PREFIX=1 skips the fill (the profiled chunk attends an unfilled slo
 kernel is the real one; KV contents only change values). Use it for tracy: a filled 128K run records every op of
 every fill chunk on every core (~45 GB of device markers) and its final profiler read failed.
 
+PROFILE_FINAL=1: the profiled chunk ends at the ISL (actual_end = ISL, the request's final chunk) instead of a full
+chunk. With PREFILL_M4_MIGRATE_POOL_STATE=1 every chunk writes the open-group window (zone "pool_window"), so final vs
+full only changes k; pick ISLs with (ISL - 1) % 4 != 0 (e.g. 8195) for a non-empty window.
+
 PROFILE_MAX_SEQ (default 163840 = 32 x 5120 = 80 x 2048; the pooled-key cache needs max_seq/4 to be whole 2048 rows) sets the prefix buckets: at 8K / 32K / 128K the last chunk
 reads the same pow2 bucket as with the 1,064,960 serving max_seq (no cap effect), while compile() stays short.
 """
@@ -91,6 +95,7 @@ def test_m4_profile_chunk(mesh_device, device_params):
     mode = os.getenv("PROFILE_MODE", "wall")
     out_path = os.getenv("PROFILE_OUT")
     trace = os.getenv("PROFILE_TRACE", "0") == "1"
+    final = os.getenv("PROFILE_FINAL", "0") == "1"
     assert max_seq % C == 0 and isls[-1] <= max_seq, f"max_seq {max_seq}: whole {C} chunks, >= ISL {isls[-1]}"
     assert mode == "wall" or len(isls) == 1, "PROFILE_MODE=tracy profiles one ISL (one profiled_chunk zone)"
     total = max_seq // C
@@ -137,9 +142,10 @@ def test_m4_profile_chunk(mesh_device, device_params):
 
     def run(j, ack=True):
         s = j * C
+        e = targets[j] if final and j in targets else s + C
         rt.set_layer_completion_sink(sink if ack else None)
         t = time.perf_counter()
-        rt.prefill_chunk(rt.make_chunk_input(tokens[s : s + C], s), kv, slot_id=0, actual_start=s, actual_end=s + C)
+        rt.prefill_chunk(rt.make_chunk_input(tokens[s : s + C], s), kv, slot_id=0, actual_start=s, actual_end=e)
         ttnn.synchronize_device(mesh_device)
         return (time.perf_counter() - t) * 1e3
 
@@ -150,6 +156,8 @@ def test_m4_profile_chunk(mesh_device, device_params):
         "max_seq": max_seq,
         "compile_s": round(compile_s, 1),
         "trace": trace,
+        "final": final,
+        "pool_state": os.getenv("PREFILL_M4_MIGRATE_POOL_STATE", "0"),
         "capture_s": None if capture_s is None else round(capture_s, 1),
         "fill_ms": [],
         "points": [],
