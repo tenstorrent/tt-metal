@@ -65,8 +65,8 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
  *
  * With UnpackToDestEn the call unpacks one chunk of dest_chunk_tiles tiles, starting at tile chunk_first_tile of the
  * row, into DEST tiles 0 .. dest_chunk_tiles - 1 of the section the caller has borrowed: one MOP run, whose loop
- * length llk_unpack_tilize_init set to the chunk length (the row, or the section capacity if the row is longer; a
- * shorter last chunk reprograms the MOP for the run). This call does not borrow: the caller wraps it in
+ * length llk_unpack_tilize_init set to the chunk length (the row, or the section capacity if the row is longer). A
+ * shorter last chunk issues its UNPACR_TILIZE instructions directly and leaves the MOP as it is. This call does not borrow: the caller wraps it in
  * tile_regs_borrow / tile_regs_return, one loan per chunk, and the chunks must be those of the math and pack loops of
  * tilize_block, which lend and release one section per chunk.
  *
@@ -130,11 +130,7 @@ inline void llk_unpack_tilize_block(
             _llk_unpack_tilize_to_dest_(chunk_first_tile + offset, 0 /*dst_tile_idx*/);
         } else {
             _llk_unpack_tilize_to_dest_partial_(
-                ckernel::trisc::BFD_ID_UNP0,
-                mop_tiles,
-                chunk_first_tile + offset,
-                0 /*dst_tile_idx*/,
-                dest_chunk_tiles);
+                ckernel::trisc::BFD_ID_UNP0, chunk_first_tile + offset, 0 /*dst_tile_idx*/, dest_chunk_tiles);
         }
     } else {
         _llk_unpack_tilize_<p_unpacr::UNP_A>(l1_base_idx + offset, block_c_tiles, tensor_shape);

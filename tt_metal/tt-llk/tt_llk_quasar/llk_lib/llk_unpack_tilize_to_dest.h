@@ -146,29 +146,33 @@ inline void _llk_unpack_tilize_to_dest_(const std::uint32_t l1_tile_idx, const s
 
 /**
  * @brief Unpack-tilizes num_tiles tiles of the current row, fewer than the init's block_ct_dim, into DEST tiles
- *        [dst_tile_idx, dst_tile_idx + num_tiles) of the current section, in one MOP run.
+ *        [dst_tile_idx, dst_tile_idx + num_tiles) of the current section.
  *
- * The MOP loop length is the init's block_ct_dim, so this reprograms the MOP for num_tiles, runs it, and programs
- * block_ct_dim again: a later @ref _llk_unpack_tilize_to_dest_ finds the MOP as the init left it. Use it for the last,
- * shorter run of a row that block_ct_dim does not divide.
+ * Issues the num_tiles UNPACR_TILIZE instructions directly instead of running the MOP: the same instruction as the
+ * MOP's loop body for the first num_tiles - 1 tiles and its counter-reset form for the last. The MOP stays programmed
+ * for block_ct_dim, so no reprogram (and no wait for the MOP to drain) is needed before or after, and a later
+ * @ref _llk_unpack_tilize_to_dest_ finds the MOP as the init left it. Use it for the last, shorter run of a row that
+ * block_ct_dim does not divide.
  *
  * @param buf_desc_id: Buffer descriptor id passed to @ref _llk_unpack_tilize_to_dest_init_
- * @param block_ct_dim: The block_ct_dim passed to @ref _llk_unpack_tilize_to_dest_init_
  * @param l1_tile_idx: Column index of the first tile within the row set by @ref _llk_unpack_tilize_to_dest_set_src_offset_
  * @param dst_tile_idx: DEST tile index of the first tile, relative to the section base. dst_tile_idx + num_tiles must
  *        not exceed the section capacity (@ref get_dest_max_tiles).
- * @param num_tiles: Tiles to unpack, 1 .. block_ct_dim
+ * @param num_tiles: Tiles to unpack, at least 1 and less than the init's block_ct_dim
  * @note Same synchronization and counter rules as @ref _llk_unpack_tilize_to_dest_.
  */
 inline void _llk_unpack_tilize_to_dest_partial_(
-    const std::uint32_t buf_desc_id,
-    const std::uint32_t block_ct_dim,
-    const std::uint32_t l1_tile_idx,
-    const std::uint32_t dst_tile_idx,
-    const std::uint32_t num_tiles)
+    const std::uint32_t buf_desc_id, const std::uint32_t l1_tile_idx, const std::uint32_t dst_tile_idx, const std::uint32_t num_tiles)
 {
-    LLK_ASSERT(num_tiles >= 1 && num_tiles <= block_ct_dim, "num_tiles must be 1 .. block_ct_dim");
-    _llk_unpack_tilize_to_dest_mop_config_(buf_desc_id, num_tiles);
-    _llk_unpack_tilize_to_dest_(l1_tile_idx, dst_tile_idx);
-    _llk_unpack_tilize_to_dest_mop_config_(buf_desc_id, block_ct_dim);
+    LLK_ASSERT(num_tiles >= 1, "num_tiles must be at least 1");
+    _llk_unpack_tilize_to_dest_set_counters_(l1_tile_idx, dst_tile_idx);
+    for (std::uint32_t i = 1; i < num_tiles; i++)
+    {
+        TT_UNPACR_TILIZE(0, 0, 1 /*dst Z inc*/, 1 /*src Z inc*/, p_unpacr::UNP_DEST, buf_desc_id, 0 /*no dvalid*/);
+    }
+    // The last tile resets the counters, as the last MOP iteration does.
+    TT_UNPACR_TILIZE(0, 1 /*Cntr_Reset_Mask*/, 0 /*dst Z inc*/, 0 /*src Z inc*/, p_unpacr::UNP_DEST, buf_desc_id, 0 /*no dvalid*/);
+    // Clear the face index the run addressed through (see @ref _llk_unpack_tilize_to_dest_).
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
 }

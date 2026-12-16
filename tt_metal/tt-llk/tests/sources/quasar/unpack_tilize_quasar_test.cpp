@@ -156,7 +156,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             }
                             else
                             {
-                                _llk_unpack_tilize_to_dest_partial_(bfd_to_dest, BLOCK_CT_DIM, x /*l1_tile_idx*/, y * FULL_CT_DIM + x /*dst_tile_idx*/, run_tiles);
+                                _llk_unpack_tilize_to_dest_partial_(bfd_to_dest, x /*l1_tile_idx*/, y * FULL_CT_DIM + x /*dst_tile_idx*/, run_tiles);
                             }
                         }
                     }
