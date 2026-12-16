@@ -108,6 +108,21 @@ Table: `tt-project/t1970/p1-1-gate.txt` (rows: `/home/smarton/fasth3/data/t1970/
   and piece 1 is 'not slower' on its acted part: land. If it follows the head (the head is slower at step 4 in
   both orders): do not land; report.
 
+## State at the hand-off of run 7914 (07:34 PST)
+
+- The swapped-order job (chain `chain1970b`, name c2, step `p1s:3`) has not been admitted yet: six submits refused
+  07:29-07:32 PST, each with "1 job(s) of another owner wait in its queue". chainlib retries 40 times about 35 s
+  apart (until about 07:53 PST), then the chain ends non-zero: start it again the same way
+  (`ttp detach chain1970b --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1970/job/chain1970.sh c2 p1s:3`
+  in the new run's folder; the state file `c2.state` keeps a job that was accepted).
+- Run 7914 handed off `waiting` on that chain (8th compaction: hand off). Nothing landed; no gap row, no owners
+  edit, no sulphur note yet.
+- The gate for the swapped job: `/home/smarton/fasth3/tt-metal/python_env/bin/python
+  /home/smarton/fasth3/data/t1970/job/gate1970.py /home/smarton/fasth3/data/t1970/out/p1s-<try>`; step 4 of a clip
+  row is `step_end_s[3] - step_end_s[2]`. In a `p1s` folder the arm named `after` (the head) ran first.
+- If it lands, the measured saving for the gap row is the pooled after-minus-before of the acted part
+  (encoder + vae_encode) of both jobs (job 057: -0.008 s, inside the noise), not the 0.04 s estimate.
+
 ## Next step
 
 1. `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7914/chain1970b.rc`; then
