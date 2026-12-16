@@ -220,3 +220,23 @@ stage, `scale:` note, cond on c31u02, rig on c21u08 (ledger entry), recipe once 
 - NEXT: add `cond` and `rec` to bean/rig1940.sh; stage to c31u02 (cond) and c21u08 (rig, ledger entry); start cond on
   c31u02 detached; setup venv comfy up on c21u08; watcher that starts the recipe when pid 2093622 has ended; remove the
   leaf (rule 5106) and close ledger 10859; tt-buddy line; hand off `waiting` by 18:50 PST.
+
+## State 18:06 PST 12-15 (run 7728, after its 7th compaction)
+
+Done since 17:59 PST:
+- `bean/rec1940.sh` (cond / rec / look) and `stage1940r.sh <box>` written; staged to yyz2-c31u02 (36 s) and to
+  yyz2-c21u08 (58 s, 185 G free there; ledger #10880 for /mnt/raid/smarton/fasth3-t1940 on c21u08).
+- 18:02 PST: conditioning started on yyz2-c31u02 as remote detached job `cond-r1`
+  (`$T/detach/cond-r1.{log,rc}`): `rec1940.sh cond s42` (device noise) then `cond tiny` (own noise, small size).
+  This is ref1940.py's first run: read `$T/detach/cond-r1.log` for a traceback first.
+  Check: `ttp detach --check --host yyz2-c31u02 /mnt/raid/smarton/fasth3-t1940/detach/cond-r1`.
+- Nothing runs on c21u08 yet (no set-up, no rec). Task 1895's render pid 2093622 was alive at 17:55 PST.
+
+NEXT (in order):
+1. c21u08 set-up at little CPU: `ttp detach --remote yyz2-c21u08 --dir $T/detach setup-r1 -- env CPUS=36-39 bash $T/bin/rig1940.sh setup venv comfy up`.
+2. Watcher on blx04 (`watchrec1940.sh`, `ttp detach t1940-rec --step none --idle-ok ...`): cond files c31u02 -> blx04
+   `/home/smarton/fasth3/data/t1940/rec/s42/` -> c21u08 `$T/rec/s42/`; start `env CPUS=4-31 THREADS=28 WAITPID=2093622
+   bash $T/bin/rec1940.sh rec s42` as `rec-r<n>`; pull per-forward files; restart when dead and not done.
+3. After the cond files are on blx04: remove the 48 G text encoder on c31u02 (both links), ROWS note with free space.
+4. Remove task 1936's 39 G leaf on c21u08 under the rule of message id 5106, close ledger 10859, ROWS note (by 21:30 PST).
+5. Line to tt-buddy on thread 3970f5017938a2c3 before 21:00 PST. o948 progress before the hand-off.
