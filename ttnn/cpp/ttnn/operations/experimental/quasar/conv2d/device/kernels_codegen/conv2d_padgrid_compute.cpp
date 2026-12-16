@@ -28,11 +28,12 @@
 // The product runs on the experimental compute API matmul_tilize_in0.h, as the op's fused unit: the unpacker tilizes
 // the matmul's in0 straight from the band at any row (every unit addresses its own rows of the one resident band, nine
 // taps at nine offsets), and each product releases only the source register the next one reloads.
-// Regime STAIR (CONV2D_PADGRID_STAIR): a NEO's tiles are a run of the group's staircase path instead of the slots of
-// its rounds (see stair_tile); the snake becomes the stair's walk (stair::math_alt / stair::unpack_alt). The walk of
-// every pass is worked out once, into a table (stair::Pass), while the band is still on its way. The head-first
-// wave's plans (CONV2D_PADGRID_ROWWAIT): unit 0's first pass waits for the weight slice K tile-row by K tile-row with
-// unpack_wait_front_stream, which holds the unpacker's next instructions until the ring holds the row.
+// Regime STAIR (CONV2D_PADGRID_STAIR): a NEO's tiles are passes of the group's staircase path, dealt to the NEOs in
+// turn, instead of the slots of its rounds (conv2d_padgrid_stair.hpp); the snake becomes the stair's walk
+// (stair::math_alt / stair::unpack_alt). The walk of every pass is worked out once, into a table (stair::Pass), while
+// the band is still on its way. The head-first wave's plans (CONV2D_PADGRID_ROWWAIT): unit 0's first pass waits for
+// the weight slice K tile-row by K tile-row with unpack_wait_front_stream, which holds the unpacker's next
+// instructions until the ring holds the row.
 // DataflowBuffer::wait_front also blocks the thread until every unpack queued before it has run, which would empty the
 // snake's queue of unpacks at every K tile-row of the pass; the stream wait leaves the thread queuing. Every such wait
 // is followed by that row's unpacks before the ring is popped (the simulator refuses a pop that may pass a pending
@@ -53,6 +54,7 @@
 #include "api/compute/experimental/matmul_tilize_in0.h"
 #include "api/compute/experimental/unpack_wait_stream.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_padgrid_stair.hpp"
 
 constexpr uint32_t ACT_NONE = 0, ACT_RELU = 1;
 
@@ -111,25 +113,13 @@ ALWI void product_k(uint32_t walk, uint32_t win0, uint32_t win1, uint32_t w0, ui
 // --- regime STAIR ---------------------------------------------------------------------------------------------------
 // The M group's R padded tile-rows x N_b channel tiles are ONE path, cut into passes of L tiles (the host's stair_len,
 // at most DEST's tiles; the path's last pass is what is left) that are dealt to the NEOs in turn: NEO t's pass u is the
-// path's pass u * C + t. A NEO's work is its passes' tiles x the whole K, where the slots give it rounds x 2 x N_b
-// (ResNet-50 layer3's 3x3 on a batch of 16, 256 -> 256 channels at 14 x 14: 7 tiles against 8). Dealt in turn, the
-// passes of one round lie side by side on the path. The path: strips of two channel tiles, strip s top-down for even s
-// and bottom-up for odd s, each strip's rows walked left to right and right to left in turn, so two consecutive tiles
-// share a tile-row (the next weight tile is fresh: SrcA) or a channel tile (the next window tile is fresh: SrcB), the
-// fresh side alternating (where two strips meet the tile-row stays: two moves in a row take a fresh weight). The
-// products and the accumulators are the slots' (the bias, then K in order), so the output is the slots' bit for bit.
-// q -> (r, c): the tile of position q of the path, on a group of `rows` tile-rows.
-ALWI void stair_tile(uint32_t q, uint32_t rows, uint32_t n_b, uint32_t& r, uint32_t& c) {
-    const uint32_t s = q / (2 * rows);  // the strips before it are two tiles wide
-    const uint32_t w = q - s * 2 * rows;
-    uint32_t i = w, x = 0;
-    if (n_b - 2 * s >= 2) {
-        i = w >> 1;
-        x = (w & 1) ^ (i & 1);
-    }
-    r = (s & 1) ? rows - 1 - i : i;
-    c = 2 * s + x;
-}
+// path's pass u * C + t (conv2d_padgrid_stair.hpp, the writer's definition too). A NEO's work is its passes' tiles x
+// the whole K, where the slots give it rounds x 2 x N_b (ResNet-50 layer3's 3x3 on a batch of 16, 256 -> 256 channels
+// at 14 x 14: 7 tiles against 8). Dealt in turn, the passes of one round lie side by side on the path. Two consecutive
+// tiles of the path share a tile-row (the next weight tile is fresh: SrcA) or a channel tile (the next window tile is
+// fresh: SrcB), the fresh side alternating (where two strips meet the tile-row stays: two moves in a row take a fresh
+// weight). The products and the accumulators are the slots' (the bias, then K in order), so the output is the slots'
+// bit for bit.
 
 namespace stair {
 // How a pass walks its tiles at every K tile: by its tables (math_k, unpack_k), or a pure pass's compile-time walk
@@ -256,8 +246,8 @@ void kernel_main() {
     constexpr uint32_t T = K_t * N_b;
 
     const uint32_t num_rounds = get_arg(args::num_rounds);
-    // The M group's first padded tile-row and its tile-rows: whole rounds, or whole images in rounds with slots to
-    // spare (the host's regime IMG).
+    // The M group's first padded tile-row and its tile-rows: whole rounds, whole images in rounds with slots to
+    // spare (the host's regime IMG), or in regime STAIR an even share of the grid's tile-rows.
     const uint32_t row_start = get_arg(args::row_start);
     constexpr uint32_t group_rows = get_arg(args::group_tile_rows);
     const uint32_t row_end = row_start + group_rows < m_pad_t ? row_start + group_rows : m_pad_t;
@@ -289,7 +279,8 @@ void kernel_main() {
 #endif
 
 #ifdef CONV2D_PADGRID_STAIR
-    // Regime STAIR (stair_tile): the group's path in passes of L tiles, NEO `neo`'s pass u the path's pass u * C + neo
+    // Regime STAIR (conv2d_padgrid_stair.hpp): the group's path in passes of L tiles, NEO `neo`'s pass u the path's
+    // pass u * C + neo
     // (num_rounds passes, the same on every NEO: a pass past the path's end recomputes the path's last tile and the
     // writer stores nothing of it).
     constexpr uint32_t L = get_arg(args::stair_len);
@@ -308,12 +299,13 @@ void kernel_main() {
     const uint32_t rows = row_end - row_start;
     const uint32_t tiles = rows * N_b;
     // Every pass's walk, worked out here, before the band is waited for: between two passes a thread then only reads
-    // its table (working a pass's walk out takes a thread longer than the hand-over between two passes).
+    // its table, so the next pass's bias broadcast is not held up by that arithmetic.
     stair::Pass<L> passes[max_passes];
     for (uint32_t u = 0; u < num_rounds; ++u) {
         stair::Pass<L>& pass = passes[u];
-        uint32_t q0 = (u * C + neo) * L;
-        uint32_t count = tiles > q0 ? (tiles - q0 < L ? tiles - q0 : L) : 0;
+        const conv2d_padgrid::StairPass dealt = conv2d_padgrid::stair_pass(u, C, neo, L, tiles);
+        uint32_t q0 = dealt.first;
+        uint32_t count = dealt.count;
         if (count == 0) {  // a pass past the path's end: recompute the path's last tile (never stored)
             count = 1;
             q0 = tiles - 1;
@@ -326,7 +318,7 @@ void kernel_main() {
             uint32_t pr = ~0u, pc = ~0u;
             for (uint32_t j = 0; j < count; ++j) {
                 uint32_t r, c;
-                stair_tile(q0 + j, rows, N_b, r, c);
+                conv2d_padgrid::stair_tile(q0 + j, rows, N_b, r, c);
                 const uint32_t p = row_start + r;
                 const uint32_t g = p * 32 + (p * 32 / img_out) * img_skip;  // its first padded input stick
                 row_off[j] = (g - band_lo) * C_in_t;
