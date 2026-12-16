@@ -10,11 +10,16 @@
 #     vs2  2 small + 2 full (the 2+2 split), when asked for
 # Order: arm blocks (an arm's step schedule needs its own AdaLN rows: 117+ rows over all arms is over 128), each
 # block seed 42, 43, 44; an arm's first clip of the process is not timed. A saved clip is skipped by a resend.
+# T1942_PLAN (the timing job): one block per arm, a clip per letter, seeds 42 upward, so that a timed clip pays the
+# input encodes a new request pays (the pipeline keeps the encodes of inputs it has seen):
+#   w  the job's own picture and voice, not timed (the first two clips of a process)
+#   a  first and last pictures and a voice this process has not seen
+#   b  new pictures, the voice of the clip before
+#   r  the inputs of the clip before again
 import hashlib
 import json
 import os
 import signal
-import subprocess
 import time
 import traceback
 from glob import glob
@@ -24,7 +29,7 @@ import numpy as np
 import pytest
 import ttnn  # noqa: F401
 from loguru import logger
-from PIL import Image
+from PIL import Image, ImageChops
 
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pme
 from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference, decode_reference_audio
@@ -39,6 +44,7 @@ PROC = os.environ["T1942_PROC"]  # plain | voice
 DEADLINE = float(os.environ.get("T1942_DEADLINE") or 0)
 SEEDS = [int(s) for s in os.environ.get("T1942_SEEDS", "42,43,44").split(",")]
 ARMS_ON = os.environ["T1942_ARMS"].split(",")
+PLAN = [p for p in os.environ.get("T1942_PLAN", "").split(",") if p]
 FRAMES, H, W = 243, 768, 1344
 
 K = "MINIMAX_H3_"
@@ -82,6 +88,9 @@ KEEP = (
     "reference",
     "encode",
     "trace",
+    "(dispatch)",
+    "blend",
+    "VAE decode profile",
 )
 
 
@@ -132,14 +141,14 @@ def _serve_ladder(pipeline):
         return None
 
 
-def _refs(picture, voice):
-    refs = [MiniMaxH3Reference(image=picture, anchor="first"), MiniMaxH3Reference(image=picture, anchor="last")]
+def _refs(pictures, voice):
+    refs = [MiniMaxH3Reference(image=p, anchor=a) for p, a in zip(pictures, ("first", "last"))]
     wave, rate = voice
     refs.append(MiniMaxH3Reference(audio=wave, sample_rate=rate))
     return refs
 
 
-def _clip(pipeline, prompt, picture, voice, arm, seed, timed):
+def _clip(pipeline, prompt, pictures, voice, arm, seed, timed):
     steps, env = ARMS[arm]
     for k in ARM_KEYS:
         os.environ.pop(k, None)
@@ -152,11 +161,22 @@ def _clip(pipeline, prompt, picture, voice, arm, seed, timed):
         if len(lines) < 80 and any(k in text for k in KEEP):
             lines.append([round(time.perf_counter() - t0, 3), text[:300]])
 
-    kw = dict(seed=seed, num_inference_steps=steps, num_frames=FRAMES, height=H, width=W)
+    sections, opened, step_end = {}, {}, []
+
+    def on_event(ev):  # the pipeline's sections and step ends, for fasth3_ab.py's split
+        now, kind = time.perf_counter(), type(ev).__name__
+        if kind == "SectionStart":
+            opened[ev.name] = now
+        elif kind == "SectionEnd":
+            sections[ev.name] = round(sections.get(ev.name, 0.0) + now - opened.pop(ev.name, now), 3)
+        elif kind == "DenoiseStep":
+            step_end.append(round(now - opened.get("denoising", now), 3))
+
+    kw = dict(seed=seed, num_inference_steps=steps, num_frames=FRAMES, height=H, width=W, on_event=on_event)
     if PROC == "plain":
-        kw.update(image=picture, last_image=picture)
+        kw.update(image=pictures[0], last_image=pictures[1])
     else:
-        kw.update(references=_refs(picture, voice))
+        kw.update(references=_refs(pictures, voice))
     before = _host()
     handle = logger.add(sink, level="INFO")
     try:
@@ -176,6 +196,9 @@ def _clip(pipeline, prompt, picture, voice, arm, seed, timed):
         "proc": PROC,
         "env": {k: os.environ[k] for k in ARM_KEYS if k in os.environ},
         "wall_s": round(wall, 3),
+        "sections_s": sections,
+        "step_end_s": step_end,
+        "pid": os.getpid(),
         "frames": list(frames.shape),
         "dtype": str(frames.dtype),
         "sha": _sha(frames),
@@ -209,6 +232,30 @@ def _export(result, arm, seed):
     return {"export_s": round(time.perf_counter() - t1, 2), "audio": {"shape": list(a.shape), "rate": rate}}
 
 
+def _new_inputs(picture, voice, n):
+    """Inputs no kept encode of this process matches: the picture shifted (first and last differ), the voice rolled
+    (same length, so the same sequence length and warmed traces)."""
+    pictures = (ImageChops.offset(picture, 16 * n, 0), ImageChops.offset(picture, 16 * n + 8, 0))
+    return pictures, voice and (voice[0].roll(16000 * n, -1), voice[1])
+
+
+def _timing(pipeline, prompt, picture, voice):
+    """The T1942_PLAN blocks: every clip's row has its plan letter; a resend starts in a folder of its own."""
+    for arm in ARMS_ON:
+        pictures, wave = (picture, picture), voice
+        for i, letter in enumerate(PLAN):
+            if (ROOT / "stop").exists() or (DEADLINE and DEADLINE - time.time() < (60 if not i else 25)):
+                _append({"kind": "stopped", "before": f"{arm}-{i}{letter}", "left_s": round(DEADLINE - time.time(), 1)})
+                (ROOT / "stopped").touch()
+                return False
+            if letter in "ab":
+                new_pictures, new_wave = _new_inputs(picture, voice, i)
+                pictures, wave = new_pictures, new_wave if letter == "a" else wave
+            _, result, row = _clip(pipeline, prompt, pictures, wave, arm, 42 + i, letter != "w")
+            _append({"kind": "clip", "plan": letter, **row, **_export(result, arm, 42 + i)})
+    return True
+
+
 def _run(mesh_device):
     ROOT.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
@@ -237,9 +284,11 @@ def _run(mesh_device):
     warm_lines = []
     if PROC == "voice" and os.environ.get(pme.WARMUP_SPLIT_VOICE_ENV) and not (ROOT / "warmed").exists():
         handle = logger.add(
-            lambda m: warm_lines.append(m.record["message"][:300])
-            if len(warm_lines) < 40 and any(k in m.record["message"] for k in KEEP)
-            else None,
+            lambda m: (
+                warm_lines.append(m.record["message"][:300])
+                if len(warm_lines) < 40 and any(k in m.record["message"] for k in KEEP)
+                else None
+            ),
             level="INFO",
         )
         t1 = time.perf_counter()
@@ -261,11 +310,14 @@ def _run(mesh_device):
             "voice": str(VOICE),
             "seeds": SEEDS,
             "arms": ARMS_ON,
+            "plan": PLAN,
             **_host(),
         }
     )
+    if PLAN and not _timing(pipeline, prompt, picture, voice):
+        return
     warm = set()
-    for arm in ARMS_ON:
+    for arm in () if PLAN else ARMS_ON:
         for seed in SEEDS:
             done = ROOT / f"done-{arm}-s{seed}.json"
             if done.exists():
@@ -278,7 +330,7 @@ def _run(mesh_device):
             if first and seed != SEEDS[0]:
                 # a resend: the arm's first clip of this process is its seed-42 clip again, not saved
                 saved = ROOT / f"done-{arm}-s{SEEDS[0]}.json"
-                _, _, row = _clip(pipeline, prompt, picture, voice, arm, SEEDS[0], False)
+                _, _, row = _clip(pipeline, prompt, (picture, picture), voice, arm, SEEDS[0], False)
                 row.pop("lines")
                 _append(
                     {
@@ -289,7 +341,7 @@ def _run(mesh_device):
                 )
                 warm.add(arm)
                 first = False
-            frames, result, row = _clip(pipeline, prompt, picture, voice, arm, seed, not first)
+            frames, result, row = _clip(pipeline, prompt, (picture, picture), voice, arm, seed, not first)
             warm.add(arm)
             t1 = time.perf_counter()
             tmp = ROOT / f"frames-{arm}-s{seed}.tmp.npy"

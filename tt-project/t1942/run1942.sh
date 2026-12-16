@@ -3,7 +3,9 @@
 # ErosMax fast (v1t) on the ltx-rt tip tree c43101b15110 (build 91b739f8f40b), the Momo start+end picture job (10 s
 # 1344x768), seeds 42-44. Two processes one after the other in this job (a pipeline's task is a load-time property:
 # plain arms on t2va, voice arms on ref2va), one label folder per job series; a saved clip is not rendered again.
-# A 6th argument names another voice file (5th: check or -).
+# A 6th argument names another voice file (5th: check, - or plan=<letters>).
+# plan=<letters> is the timing job (drive1942.py T1942_PLAN): both arms in this one job, in a folder of this job's own
+# (<label>-j<job>), so a job sent again measures both arms again rather than going on after the other job's clips.
 # Exit: 0 every clip is saved, 7 stopped or out of time (send again), 6 failed, 3 a file is missing, 2 usage.
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label}; PARMS=${3:?plain arms or -}; VARMS=${4:?voice arms or -}; CHECK=${5:--}; VOICEFILE=${6:-}
@@ -16,6 +18,8 @@ for f in $DRV $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/home.png $IN/prom
     $V/upscaler.safetensors $VOICE $LEAF/proj_in.weight.tensorbin $Q/dit_cache/minimax-h3/text_encoder $Q/job/unset.inc; do
   [ -e $f ] || { echo "T1942: missing $f"; exit 3; }
 done
+JOB=${TT_DEVICE_MCP_JOB_TAG:-nojob}; JOB=${JOB%%-*}
+case $CHECK in plan=*) L=$L-j$JOB; export T1942_PLAN=${CHECK#plan=} ;; esac
 mkdir -p $Q/cwd $Q/tmp $Q/out/$L
 { [ ! -e $Q/cwd/ttnn ] && [ ! -e $Q/cwd/tt_metal ]; } || { echo "T1942: $Q/cwd holds a tree"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
@@ -26,11 +30,11 @@ export TT_DIT_CACHE_DIR=$Q/dit_cache H3_TRANSFORMER_FILE=$V/v1t.safetensors H3_T
 export MINIMAX_H3_LOWRES_UPSCALER=$V/upscaler.safetensors H3_SOL_ATTN=0
 export TT_DIT_HOST_WEIGHT_CACHE=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=60 MINIMAX_H3_AUDIO_T_SHARD=0
 export MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_SDPA_MM_FIDELITY=lofi H3_VAE_TILE_OVERLAP=32
-JOB=${TT_DEVICE_MCP_JOB_TAG:-nojob}; JOB=${JOB%%-*}; DL=$((START + BUDGET - 30))
+DL=$((START + BUDGET - 30))
 export PYTHONPATH=$W:$B/ttnn:$B/tools T1942_IN=$IN T1942_VOICE=$VOICE T1942_DEADLINE=$DL T1942_SEEDS=42,43,44
 PYT="python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t1942"
 if [ "$CHECK" = check ]; then cd $Q/cwd && T1942_ROOT=$Q/out/$L/check T1942_PROC=plain T1942_ARMS=p83 exec $PYT --collect-only -q; fi
-STOPPED=0; STOP=0; rc=0; PID=
+STOP=0; PID=
 trap 'STOP=1; for p in plain voice; do touch $Q/out/$L/$p/stop 2>/dev/null; done' TERM INT
 run_proc() {  # <proc> <arms> <deadline>
   local P=$1 A=$2 D=$3 O=$Q/out/$L/$1
@@ -48,7 +52,7 @@ run_proc() {  # <proc> <arms> <deadline>
       timeout --foreground -k 10 $((left + 25)) $PYT --timeout=$((left + 20)) > $RUNLOG 2>&1 ) &
   PID=$!; wait $PID; local r=$?
   [ $STOP = 1 ] && { wait $PID; r=$?; }
-  echo "T1942 $L/$P: pytest rc $r, $(grep -c . $O/rows.jsonl 2>/dev/null || echo 0) rows, clips $(ls $O 2>/dev/null | grep -c '^frames-.*[0-9]\.npy$'), done=$([ -e $O/done ] && echo yes || echo no), log $RUNLOG"
+  echo "T1942 $L/$P: pytest rc $r, $(grep -c . $O/rows.jsonl 2>/dev/null || echo 0) rows, clips $(ls $O 2>/dev/null | grep -c '^clip-.*[0-9]\.mp4$'), done=$([ -e $O/done ] && echo yes || echo no), log $RUNLOG"
   grep -n -m 3 -E "Error|FAILED|Traceback|refus" $RUNLOG | cut -c1-300
   tail -n 12 $RUNLOG | cut -c1-300
   [ -e $O/done ] && return 0

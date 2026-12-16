@@ -22,7 +22,7 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 # run1942.sh ends every job itself before its limit: 600 s, never more (user msg #945).
 # The device lock ranks the chains (fasth3-blx04-locked-run, inside the lock, refuses with exit 75 while a chain of
 # a better rank waits), and the broker itself is first in, first out. Nothing here goes around the lock.
-export FASTH3_BLX04_REASON="the ErosMax weights and a built tree are on blx04; yyz2-c21u08 has no ErosMax weights, f201 has a stream, f202 is not open to us and f302 takes only the Flash proof driver (task 1942, coordinator order 19:42 PST 12-15)"
+export FASTH3_BLX04_REASON="the ErosMax weights and a built tree are on blx04, and the timing rows must compare with jobs 947, 951 and 956 taken there on build 91b739f8f40b (task 1942, coordinator update 22:17 PST 12-15)"
 CAP=600
 [ "$TO" -le $CAP ] || { echo "TIMEOUT $TO over $CAP"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
