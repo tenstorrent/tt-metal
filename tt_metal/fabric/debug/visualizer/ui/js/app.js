@@ -117,7 +117,25 @@ function showPacketPath(shown) {
     scrollToPanel(page.hardwarePanel);
 }
 
+// Releases the current capture's model, view handles, window listeners, and panel DOM so the browser can reclaim it.
+function clearCaptureView() {
+    state.model = null;
+    state.selectedChipPath = null;
+    state.selectedRouterPath = null;
+    state.hardwareView?.detach();
+    state.hardwareView = null;
+    state.chipView = null;
+    state.routerView = null;
+    page.summary.replaceChildren();
+    page.hardwarePanel.replaceChildren();
+    page.chipPanel.replaceChildren();
+    page.chipPanel.hidden = true;
+    page.routerPanel.replaceChildren();
+    page.routerPanel.hidden = true;
+}
+
 function showLoadView() {
+    clearCaptureView();
     page.loadView.hidden = false;
     page.captureView.hidden = true;
     page.openOtherButton.hidden = true;
@@ -159,13 +177,9 @@ async function openRun(source, capture, run) {
     state.loading = true;
     page.loadView.classList.add("busy");
     try {
+        // Release the previous capture and its panel DOM before reading and building the next one.
+        clearCaptureView();
         const loadedCapture = await loadCapture(source, capture, run, (progress) => renderLoadProgress(page.loadStatus, progress));
-        // Drop the previous capture before building the next model, so both aren't held at once.
-        state.model = null;
-        state.hardwareView?.detach();
-        state.hardwareView = null;
-        state.chipView = null;
-        state.routerView = null;
         showCaptureView(buildCaptureModel(loadedCapture));
         clearLoadStatus(page.loadStatus);
     } catch (error) {

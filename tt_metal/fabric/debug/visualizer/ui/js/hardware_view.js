@@ -666,7 +666,7 @@ function drawPathEnd(x, y, end, index) {
  * @param {string} className
  * @returns {string}
  */
-function drawHopArrow(layout, fromChip, toChip, via, className) {
+export function drawHopArrow(layout, fromChip, toChip, via, className) {
     if (fromChip === toChip) return "";
     const from = chipBox(layout, fromChip);
     const to = chipBox(layout, toChip);
@@ -675,14 +675,19 @@ function drawHopArrow(layout, fromChip, toChip, via, className) {
     const columnStep = toChip.column - fromChip.column;
     const sameMesh = fromChip.mesh === toChip.mesh;
     const half = CHIP_SIZE / 2;
-    if (sameMesh && Math.abs(rowStep) + Math.abs(columnStep) === 1) {
+    const [dx, dy] = (via ? DIRECTION_VECTORS[via] : null) ?? [0, 0];
+    const hasDirection = dx !== 0 || dy !== 0;
+    if (
+        sameMesh &&
+        Math.abs(rowStep) + Math.abs(columnStep) === 1 &&
+        (!hasDirection || (columnStep === dx && rowStep === dy))
+    ) {
         const startX = from.centerX + columnStep * half;
         const startY = from.centerY + rowStep * half;
         const endX = to.centerX - columnStep * (half + 2);
         const endY = to.centerY - rowStep * (half + 2);
         return `<path class="${className}" d="M${startX},${startY} L${endX},${endY}" ${marker}/>`;
     }
-    const [dx, dy] = (via ? DIRECTION_VECTORS[via] : null) ?? [0, 0];
     const meshLayout = layout.meshLayouts.get(fromChip.mesh);
     if (sameMesh && meshLayout && rowStep === 0 && dx !== 0 && Math.sign(columnStep) !== dx) {
         const points = wrapPoints(meshLayout, "row", fromChip, from, to);

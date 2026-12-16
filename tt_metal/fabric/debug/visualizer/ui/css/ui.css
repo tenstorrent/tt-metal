@@ -436,6 +436,7 @@ details.nested ol { margin: 4px 0 0; padding-left: 28px; }
 /* ---------- Packet headers and paths ---------- */
 .slot { padding: 0; cursor: pointer; }
 .slot.never-written { background: none; border-style: dashed; }
+.slot.unread { background: none; border-style: dotted; opacity: 0.45; }
 .slot[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
 .slot-detail {
   display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;

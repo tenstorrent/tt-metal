@@ -99,6 +99,7 @@ export function createChipView(panel, model, { onSelectChip, onSelectRouter }) {
             tableBody)));
     const notLoadedNote = element("p", { className: "hint" });
 
+    panel.hidden = true;
     panel.replaceChildren(
         element("div", { className: "panel-head" }, title, closeButton),
         element("div", { className: "toolbar" },

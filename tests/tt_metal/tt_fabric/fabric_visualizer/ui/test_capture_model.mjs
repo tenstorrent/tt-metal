@@ -828,6 +828,7 @@ test("buildCaptureModel joins multi-rank DecodedFiles, channels, edges, credits,
         { name: "completed", array: "to_sender_completion", index: 0 },
         { name: "acked", array: "to_sender_ack", index: 0 },
     ]);
+    assert.ok(sender.slotHeaders);
     assert.equal(sender.slotHeaders.length, 2);
     assert.equal(sender.slotHeaders[0], null);
     assert.equal(sender.slotHeaders[1]?.header.payload_size_bytes, 64);
@@ -837,6 +838,7 @@ test("buildCaptureModel joins multi-rank DecodedFiles, channels, edges, credits,
     // Receiver channel reads fields (completionGroupSize, forwardingDisabled), filters nulls from forwards_on_vc, and reads StreamCount detail.
     assert.equal(routerE0.receivers.length, 1);
     const receiver = routerE0.receivers[0];
+    assert.equal(receiver.slotHeaders, null);
     assert.deepEqual(receiver.forwardsOnVcs, ["vc0", "vc1"]);
     assert.equal(receiver.completionGroupSize, 4);
     assert.equal(receiver.forwardingDisabled, false);

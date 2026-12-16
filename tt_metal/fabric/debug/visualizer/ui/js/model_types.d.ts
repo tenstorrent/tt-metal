@@ -200,7 +200,7 @@ export interface ChannelBase {
     status: ChannelStatus;
     servicedBy: string[];
     ringBuffer: L1RegionModel | null;
-    slotHeaders: (SlotHeaderModel | null)[];
+    slotHeaders: (SlotHeaderModel | null)[] | null;
     fields: FieldsByErisc;
 }
 

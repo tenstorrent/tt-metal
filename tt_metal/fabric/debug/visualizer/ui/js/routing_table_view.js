@@ -81,7 +81,7 @@ export function renderRoutingTable(model, router, onSelectRouter) {
     const parts = [renderRouterPart(model, router, area, routing, copyIndex, copy, onSelectRouter)];
     if (copy) {
         const table = copy.table;
-        parts.push(renderIdentity(router, table.identity));
+        parts.push(renderIdentity(router, table.identity, table.mode.kind));
         parts.push(renderIntraMesh(table.intra_mesh_directions, table.identity.device_id));
         const mode = table.mode;
         switch (mode.kind) {
@@ -149,11 +149,31 @@ function renderRouterPart(model, router, area, routing, copyIndex, copy, onSelec
 
 // The table's identity beside what the manifest says the chip is.
 /**
+ * Compares one member of a routing table's identity against the chip's manifest value.
+ * In 1D tables, mesh_coord and mesh_shape aren't written and read as zeros; in 2D tables, zeros are a mismatch.
+ * @param {number | number[]} value
+ * @param {number | number[]} chipValue
+ * @param {RoutingTableCopyAnalysis["table"]["mode"]["kind"]} modeKind
+ * @returns {{ same: boolean; unwritten: boolean; mismatch: boolean; note: string }}
+ */
+export function describeIdentityMember(value, chipValue, modeKind) {
+    /** @param {number | number[]} item */
+    const show = (item) => (Array.isArray(item) ? `[${item.join(", ")}]` : String(item));
+    const same = show(chipValue) === show(value);
+    // 1D builds don't write the mesh shape or coordinates; they read as zeros.
+    const unwritten = modeKind === "routing_table1d" && !same && Array.isArray(value) && value.every((item) => item === 0);
+    let note = "";
+    if (!same) note = unwritten ? "zero: not written in 1D" : "differs from the chip";
+    return { same, unwritten, mismatch: !same && !unwritten, note };
+}
+
+/**
  * @param {RouterModel} router
  * @param {ChipRoutingIdentity} identity
+ * @param {RoutingTableCopyAnalysis["table"]["mode"]["kind"]} modeKind
  * @returns {HTMLDivElement}
  */
-function renderIdentity(router, identity) {
+function renderIdentity(router, identity, modeKind) {
     const chip = router.chip;
     /** @type {Record<keyof ChipRoutingIdentity, number | number[]>} */
     const expected = {
@@ -168,12 +188,8 @@ function renderIdentity(router, identity) {
     const rows = keys.map((key) => {
         const value = identity[key];
         const chipValue = expected[key];
-        const same = show(chipValue) === show(value);
-        // 1D builds don't write the mesh shape or coordinates; they read as zeros.
-        const unwritten = !same && Array.isArray(value) && value.every((item) => item === 0);
-        let note = "";
-        if (!same) note = unwritten ? "zero: not written in 1D" : "differs from the chip";
-        return element("tr", { className: !same && !unwritten ? "mismatch" : "" },
+        const { mismatch, note } = describeIdentityMember(value, chipValue, modeKind);
+        return element("tr", { className: mismatch ? "mismatch" : "" },
             element("th", { scope: "row" }, key), element("td", {}, show(value)),
             element("td", {}, show(chipValue)),
             element("td", { className: "faint" }, note));

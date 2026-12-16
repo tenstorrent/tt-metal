@@ -13,6 +13,8 @@ declare module "node:assert/strict" {
         ok(value: unknown, message?: string | Error): asserts value;
         equal<T>(actual: unknown, expected: T, message?: string | Error): asserts actual is T;
         deepEqual<T>(actual: unknown, expected: T, message?: string | Error): asserts actual is T;
+        match(value: string, regExp: RegExp, message?: string | Error): void;
+        doesNotMatch(value: string, regExp: RegExp, message?: string | Error): void;
         rejects(
             block: (() => Promise<unknown>) | Promise<unknown>,
             error?: RegExp | (new (...args: never[]) => Error) | ((err: unknown) => boolean),

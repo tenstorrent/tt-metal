@@ -9,7 +9,7 @@
 
 import { DIRECTION_NAMES, DIRECTION_WORDS, VERDICT_DESCRIPTIONS, liveDirectionsOnVc } from "./capture_model.js";
 import { element, formatCount, formatDuration, formatHex } from "./format.js";
-import { renderFieldTable, renderFieldsByCategory, renderPlainValue } from "./field_view.js";
+import { renderDecodedRegion, renderFieldTable, renderFieldsByCategory, renderPlainValue } from "./field_view.js";
 import { renderHeaderSummary, renderSlotHeader } from "./packet_view.js";
 import { renderRoutingTable } from "./routing_table_view.js";
 
@@ -71,6 +71,7 @@ const PAIRED_ARRAYS = {
  */
 export function createRouterView(panel, model, { onSelectRouter, onShowPath }) {
     panel.hidden = true;
+    panel.replaceChildren();
 
     /** @param {string | null} routerPath */
     function showRouter(routerPath) {
@@ -203,7 +204,11 @@ function renderActivity(router) {
                 const read = heartbeat.reads.find((candidate) => candidate.round === round);
                 return element("td", {}, read ? read.text : "—");
             }) : element("td", { colSpan: rounds.length || 1, className: "faint" }, "never written"),
-            element("td", {}, heartbeat.written ? (heartbeat.moved ? "yes" : "no") : "—")))));
+            element(
+                "td",
+                { className: !heartbeat.written || heartbeat.moved === null ? "faint" : "" },
+                formatHeartbeatMoved(heartbeat.written, heartbeat.moved),
+            )))));
     const stoppedText = (activity?.stopped ?? []).map((side) => `erisc${side.erisc} ${side.side}`).join(", ");
     return element("section", { className: "router-section" },
         element("h3", { className: "section-title" }, "Activity"),
@@ -211,6 +216,18 @@ function renderActivity(router) {
             element("b", {}, verdict.replace("_", " ")), `: ${VERDICT_DESCRIPTIONS[verdict]}`,
             stoppedText ? `. Stopped: ${stoppedText}.` : ""),
         heartbeats.length ? element("div", { className: "table-wrap" }, table) : element("p", { className: "hint" }, "No heartbeat reads."));
+}
+
+/**
+ * Formats a heartbeat row's Moved cell: "—" when never written, "unknown" when too few samples exist, else "yes"/"no".
+ * @param {boolean} written
+ * @param {boolean | null} moved
+ * @returns {string}
+ */
+export function formatHeartbeatMoved(written, moved) {
+    if (!written) return "—";
+    if (moved === null) return "unknown";
+    return moved ? "yes" : "no";
 }
 
 // A slot is a packet header then its payload: the bar is drawn to scale.
@@ -548,8 +565,17 @@ function renderSlotStrip(model, router, slotChannel, { onSelectRouter, onShowPat
     if (!ringBuffer) return null;
     const slotCount = ringBuffer.def.num_elements;
     const slotBytes = ringBuffer.def.element_size;
+    const caption = `${slotCount} slots × ${slotBytes.toLocaleString("en-US")} B = ${(slotCount * slotBytes).toLocaleString("en-US")} B at ${formatHex(ringBuffer.def.address)}`;
     const { slotHeaders } = slotChannel;
-    const neverWritten = slotHeaders.filter((slotHeader) => slotHeader === null).length;
+    if (slotHeaders === null) {
+        return element("div", { className: "slot-block" },
+            element("p", { className: "column-title" }, "Slots"),
+            element("p", { className: "slots-caption" }, caption),
+            element("p", { className: "hint" }, "Slot headers not decoded: ", renderDecodedRegion(ringBuffer.decoded), "."));
+    }
+    const decodedSlotHeaders = slotHeaders;
+    const neverWritten = decodedSlotHeaders.filter((slotHeader) => slotHeader === null).length;
+    const unreadCount = Math.max(0, slotCount - decodedSlotHeaders.length);
     const readout = element("p", { className: "slot-readout" }, "Hover a slot for its address and last header; click it to open the header.");
     const detail = element("div", { className: "slot-detail-holder" });
     const strip = element("div", { className: "slots", role: "group", ariaLabel: "Slots" });
@@ -571,7 +597,12 @@ function renderSlotStrip(model, router, slotChannel, { onSelectRouter, onShowPat
             detail.replaceChildren();
             return;
         }
-        const slotHeader = slotHeaders[index] ?? null;
+        if (index >= decodedSlotHeaders.length) {
+            detail.replaceChildren(element("div", { className: "slot-detail" },
+                element("p", { className: "hint" }, "Not read: this slot's header wasn't decoded.")));
+            return;
+        }
+        const slotHeader = decodedSlotHeaders[index];
         detail.replaceChildren(renderSlotHeader(model, { router, kind: slotChannel.kind, index, address: addressOf(index), slotHeader }, {
             onSelectRouter,
             onShowPath: () => onShowPath({ label: `${channelLabel} slot ${index}`, routerPath: router.path, kind: slotChannel.kind, path: slotHeader?.path ?? [] }),
@@ -579,8 +610,10 @@ function renderSlotStrip(model, router, slotChannel, { onSelectRouter, onShowPat
     }
 
     for (let index = 0; index < slotCount; index++) {
-        const slotHeader = slotHeaders[index] ?? null;
-        const slot = element("button", { type: "button", className: slotHeader ? "slot" : "slot never-written", ariaLabel: `Slot ${index}` });
+        const hasSlot = index < decodedSlotHeaders.length;
+        const slotHeader = hasSlot ? decodedSlotHeaders[index] : undefined;
+        const className = !hasSlot ? "slot unread" : slotHeader ? "slot" : "slot never-written";
+        const slot = element("button", { type: "button", className, ariaLabel: `Slot ${index}` });
         slot.setAttribute("aria-pressed", "false");
         const describe = () => {
             readout.textContent = `Slot ${index} of ${slotCount} · ${formatHex(addressOf(index))} · ${describeSlotHeader(slotHeader)}`;
@@ -594,16 +627,18 @@ function renderSlotStrip(model, router, slotChannel, { onSelectRouter, onShowPat
     return element("div", { className: "slot-block" },
         element("p", { className: "column-title" }, "Slots"), strip,
         element("p", { className: "slots-caption" },
-            `${slotCount} slots × ${slotBytes.toLocaleString("en-US")} B = ${(slotCount * slotBytes).toLocaleString("en-US")} B at ${formatHex(ringBuffer.def.address)}`,
-            neverWritten ? ` · ${neverWritten} never written (hollow)` : ""),
+            caption,
+            neverWritten ? ` · ${neverWritten} never written (hollow)` : "",
+            unreadCount ? ` · ${unreadCount} not read` : ""),
         readout,
         detail,
-        renderHeaderSummary(model, slotHeaders, onSelectRouter));
+        renderHeaderSummary(model, decodedSlotHeaders, onSelectRouter));
 }
 
-/** @param {SlotHeaderModel | null} slotHeader @returns {string} */
+/** @param {SlotHeaderModel | null | undefined} slotHeader @returns {string} */
 function describeSlotHeader(slotHeader) {
-    if (!slotHeader) return "never written";
+    if (slotHeader === undefined) return "not read";
+    if (slotHeader === null) return "never written";
     const { header, path } = slotHeader;
     const destination = header.route.kind === "route2d" ? header.route.dst : path?.at(-1)?.chip ?? null;
     return `last header: ${header.noc_send_type}, ${header.payload_size_bytes.toLocaleString("en-US")} B payload${destination ? `, to ${destination}` : ""}`;

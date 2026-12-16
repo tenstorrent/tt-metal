@@ -88,7 +88,7 @@ def find_decoded_files(search_root):
         for entry in entries:
             if entry.name.startswith("."):
                 continue
-            if entry.is_file() and check_files and DECODED_FILE_PATTERN.match(entry.name):
+            if entry.is_file(follow_symlinks=False) and check_files and DECODED_FILE_PATTERN.match(entry.name):
                 decoded_files.append(Path(entry.path))
             elif entry.is_dir(follow_symlinks=False) and not is_capture_directory and depth < MAX_SEARCH_DEPTH:
                 pending.append((Path(entry.path), depth + 1))
@@ -243,7 +243,12 @@ class VisualizerRequestHandler(BaseHTTPRequestHandler):
         if path is None:
             self.catalog.rescan()
             path = self.catalog.find_servable_file(relative_path)
-        if path is None or not path.is_file():
+        if (
+            path is None
+            or path.is_symlink()
+            or not path.is_file()
+            or not path.resolve().is_relative_to(self.catalog.search_root.resolve())
+        ):
             self.send_error(HTTPStatus.NOT_FOUND, "not a decoded file of a capture this server found")
             return
 

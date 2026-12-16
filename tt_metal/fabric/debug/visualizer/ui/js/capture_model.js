@@ -628,7 +628,6 @@ function describeReceiverChannels(vcs, categories, decodedRouter, regionAnalyses
     for (let vcIndex = 0; vcIndex < vcs.length; vcIndex++) {
         const vc = `vc${vcIndex}`;
         const vcData = vcs[vcIndex];
-        const vcForwardingDisabled = vcData.fields.some((eriscFields) => eriscFields.forwarding_disabled === true);
         for (let chIndex = 0; chIndex < vcData.receivers.length; chIndex++) {
             const data = vcData.receivers[chIndex];
             const name = `ch${chIndex}`;
@@ -639,6 +638,9 @@ function describeReceiverChannels(vcs, categories, decodedRouter, regionAnalyses
                 : null;
             const fields = describeFieldsByErisc(data.fields, categories, channelPath, decodedRouter, regionAnalyses);
             const groupSizeField = findFirstField(fields, "completion_group_size");
+            const forwardingDisabled = data.serviced_by_eriscs.some(
+                (erisc) => vcData.fields[erisc]?.forwarding_disabled === true,
+            );
             channels.push({
                 kind: "receiver",
                 vc,
@@ -652,25 +654,28 @@ function describeReceiverChannels(vcs, categories, decodedRouter, regionAnalyses
                 forwardsOnVcs: [...new Set(data.forwards_on_vc.filter(/** @returns {v is number} */ (v) => v !== null))].map((v) => `vc${v}`),
                 packetsSent: readStreamCount(findFirstStreamRegRegion(fields, "pkts_sent")?.decoded),
                 completionGroupSize: groupSizeField?.kind === "number" ? groupSizeField.value : null,
-                forwardingDisabled: vcForwardingDisabled,
+                forwardingDisabled,
             });
         }
     }
     return channels;
 }
 
-// Each slot of a ring buffer, in slot order: { header, path } for a slot a packet was written to, null for one never
-// written. The header is the slot's decoded value; whether it was written and its path are in header_slots.
+// Each slot of a decoded ring buffer, in slot order: { header, path } for a slot a packet was written to, null for one
+// never written. Returns null when the ring buffer's headers were not decoded (unread, inactive, or missing full read).
 /**
  * @param {DecodedRegion | null} decodedRegion
  * @param {HeaderSlotsAnalysis | null} slotsAnalysis
- * @returns {(SlotHeaderModel | null)[]}
+ * @returns {(SlotHeaderModel | null)[] | null}
  */
-function describeSlotHeaders(decodedRegion, slotsAnalysis) {
-    const headers = readL1Elements(decodedRegion).filter(
+export function describeSlotHeaders(decodedRegion, slotsAnalysis) {
+    const value = fullReadValue(decodedRegion);
+    if (value?.kind !== "l1_elements") return null;
+    const headers = value.elements.filter(
         /** @returns {element is PacketHeaderView} */
         (element) => typeof element === "object" && element !== null && element.kind === "packet_header_view",
     );
+    if (headers.length === 0 && value.elements.length > 0) return null;
     const slots = slotsAnalysis?.slots ?? [];
     return headers.map((header, index) => {
         const slot = slots[index];
