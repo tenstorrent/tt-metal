@@ -47,13 +47,12 @@ constexpr double kWTapsRun = 0.18;
 constexpr double kWDramHart = 1.4;
 constexpr double kWmcPipeMinRatio = 0.55;
 constexpr double kWmcDramBoundRatio = 1.5;
-// NEO_CHANNELS, KSPLIT, PLANES and PADGRID's STAIR: a pass's fixed work; KSPLIT: an identity product, and its fixed
-// cost against the plan it is ranked against; PADGRID: its fixed cost and one NoC write of its compaction.
+// NEO_CHANNELS, KSPLIT, PLANES and PADGRID's STAIR: a pass's fixed work; KSPLIT: an identity product; PADGRID: its
+// fixed cost and one NoC write of its compaction.
 constexpr double kWFusedPass = 290.0 / 32.0;
 // PLANES: the fixed work of one multicast of the wave (a share, the bias).
 constexpr double kWMulticast = 400.0 / 32.0;
 constexpr double kWAdd = 1.0;
-constexpr double kKsplitFixedTiles = 218.0;
 constexpr double kPadgridFixedTiles = 47.0;
 constexpr double kWNocWrite = 6.0 / 32.0;
 // A window dealt in place by cells (Plan::cells_dealt): what a pass of a NEO's run costs beyond a pass of whole
@@ -2682,23 +2681,11 @@ std::optional<Plan> choose_ksplit_plan(const Geometry& geo, i64 grid_x, i64 grid
     return best->second;
 }
 
-std::optional<Plan> ksplit_choice(const Geometry& geo, const std::optional<Plan>& theirs, const PlanInputs& inputs) {
-    if (ksplit_reason(geo) || !inputs.weight_bf16 || !inputs.output_free) {
+std::optional<Plan> ksplit_choice(const Geometry& geo, const PlanInputs& inputs) {
+    if (ksplit_reason(geo) || !inputs.weight_bf16 || !inputs.host || inputs.request != OutputRequest::Block) {
         return std::nullopt;
     }
-    auto plan = choose_ksplit_plan(geo, inputs.grid_x, inputs.grid_y, inputs.host_l1_budget, inputs.l1_alignment);
-    if (!plan) {
-        return std::nullopt;
-    }
-    if (!theirs) {
-        return plan;
-    }
-    const std::pair<double, double> base = theirs->kind == PlanKind::NeoChannels ? theirs->rank() : op_rank(*theirs);
-    const auto [limit, chain] = plan->rank();
-    if (std::make_pair(limit + kKsplitFixedTiles, chain) < base) {
-        return plan;
-    }
-    return std::nullopt;
+    return choose_ksplit_plan(geo, inputs.grid_x, inputs.grid_y, inputs.host_l1_budget, inputs.l1_alignment);
 }
 
 // --- PLANES ---
@@ -2794,12 +2781,14 @@ std::optional<Plan> planes_choice(const Geometry& geo, const std::optional<Plan>
     if (!plan) {
         return std::nullopt;
     }
-    if (!theirs) {
+    // A matrix product stored to DRAM is PLANES' where it has a plan: its N groups take the weight in at once and
+    // every cluster stores its own tiles.
+    if (!theirs || inputs.is_matmul) {
         return plan;
     }
-    // The design is PLANES where a PLANES plan ranks before the other designs' plan, on the rank they share (it
-    // counts a plan's own last store only). The call's plan is then the one choose_planes_plan orders first, by the
-    // whole output's store, which that rank does not see.
+    // Another window: the design is PLANES where a PLANES plan ranks before the other designs' plan, on the rank
+    // they share (it counts a plan's own last store only). The call's plan is then the one choose_planes_plan orders
+    // first, by the whole output's store, which that rank does not see.
     for (const Plan& candidate : plans) {
         if (candidate.rank() < op_rank(*theirs)) {
             return plan;
@@ -3003,19 +2992,13 @@ PlanChoice plan_of(const PlanInputs& inputs) {
     auto budget_of = [&](const Geometry& geo) {
         return geo.host_upload == HostUpload::L1Shards ? inputs.host_l1_budget : inputs.l1_budget;
     };
+    // A block-sharded output is KSPLIT's alone.
+    if (inputs.request == OutputRequest::Block) {
+        auto ksplit = ksplit_choice(geos.front(), inputs);
+        return {ksplit, ksplit ? "" : "no plan with a block-sharded output"};
+    }
     auto plan_for = [&](const Geometry& geo) -> BaseResult {
-        const i64 budget = budget_of(geo);
-        BaseResult result = choose_plan(geo, num_clusters, budget, inputs.out_dram, true, inputs.grid_x, taps, spans);
-        if (result.plan) {
-            return result;
-        }
-        // A matrix product whose input the caller did not shard in L1: the output's placement is the op's choice.
-        const bool matmul_off_l1 =
-            (geo.source != Source::Shard || geo.host_upload != HostUpload::None) && inputs.is_matmul;
-        if (inputs.out_dram || !matmul_off_l1) {
-            return result;
-        }
-        return choose_plan(geo, num_clusters, budget, true, true, inputs.grid_x, taps, spans);
+        return choose_plan(geo, num_clusters, budget_of(geo), inputs.out_dram, true, inputs.grid_x, taps, spans);
     };
 
     // host_upload_of: the place whose plan has the smaller unit_limit, the L1 shards on a tie.
@@ -3043,12 +3026,6 @@ PlanChoice plan_of(const PlanInputs& inputs) {
             }
         }
         auto neo_channels = neo_channels_choice(*place, theirs, num_clusters, budget_of(*place), inputs.grid_x);
-        if (inputs.host) {
-            auto ks = ksplit_choice(geos.front(), neo_channels ? neo_channels : theirs, inputs);
-            if (ks) {
-                return {ks, ""};
-            }
-        }
         if (neo_channels) {
             return {neo_channels, ""};
         }

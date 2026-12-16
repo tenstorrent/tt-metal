@@ -420,6 +420,9 @@ bool lean_gather(const Geometry& geo, i64 page_pitch, bool from_band);
 std::vector<std::array<i64, 4>> wmc_group_rects(i64 first, i64 count, i64 grid_x);
 std::vector<std::size_t> wmc_tail_rects(const std::vector<std::array<i64, 4>>& rects);
 
+// The output's shard layout a call asks for (conv_config.shard_layout).
+enum class OutputRequest { None, Height, Block };
+
 // What the rule needs of a call beside its geometries.
 struct PlanInputs {
     bool host = false;
@@ -428,16 +431,18 @@ struct PlanInputs {
     std::vector<Geometry> geos;
     // A prepared weight's rows (a device weight an earlier call returned); nullopt for a host weight.
     std::optional<i64> weight_rows;
-    // The output goes to DRAM (plan_of_call: an input not in L1, and not one matrix product).
+    // The output goes to DRAM, interleaved (plan_of_call: an input not in L1, and not a matrix product that asks for
+    // a shard layout).
     bool out_dram = false;
     // The call is one matrix product (call_is_matmul, with the call's shard_layout).
     bool is_matmul = false;
     i64 grid_x = 0, grid_y = 0;
     i64 l1_budget = 0;
     i64 host_l1_budget = 0;
-    // KSPLIT and PLANES: bfloat16 prepared weights; KSPLIT: an output placed where the op chooses.
+    // KSPLIT and PLANES: bfloat16 prepared weights.
     bool weight_bf16 = false;
-    bool output_free = false;
+    // A matrix product's output is height-sharded in L1 for Height, block-sharded in L1 (KSPLIT) for Block.
+    OutputRequest request = OutputRequest::None;
     i64 l1_alignment = 16;
 };
 
