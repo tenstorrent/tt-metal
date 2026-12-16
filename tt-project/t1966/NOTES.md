@@ -56,3 +56,9 @@ Same pass line as above, on plain first + last (no voice), card against hybrid, 
 - Job R voice read: read1966p.py now skips tracks absent from a label's folder (plain and voice tracks sit in separate folders); readv rerun detached as `rv` (data on box t1966r/readv.jsonl).
 - Job C = broker job 070 (rc 0, 08:37): out/c/hybrid-voice4-c1 (11-word line, 145 frames) and c2 (25-word line, 10 s). Reads: stage-c.sh detached as `cread` (readfolder1973 per folder, whose1959) -> data/t1966/rows/c/{c1,c2,out}; pictures: pairs-c.tsv (first slot = hybrid short 10 s twin from job 033, second slot = the C clip) via stage-pic1966.sh label linec -> data/t1966/pic/linec.
 - Pass line for C (written before any clip is opened): c1 or c2 counts as stopping the filler when the seconds of speech-like sound outside the line fall below 1 s on 3 of 3 seeds, with the line spoken in full; otherwise it does not stop it. Voice B kept = 0.30 on the span.
+
+## 12-16 08:46 PST (run 7962) state
+- Committed 3975fa564002 (stage-c.sh, pairs-c.tsv, read1966p.py, drive1966.py, NOTES). stage-rv.sh new (uncommitted): voice-twin sound read rerun `rv2` (first `rv` failed: box copy of read1966p.py was stale).
+- Picture rows read (plain31, voicer sheets frames 24/120 opened, none shows a ghost face; luma drops of -18..-32 at f120/f24 are background repaints: plain31-s43 hybrid, voicer s45 hybrid, s47 hybrid and card).
+- Running: rv2 (readv -> data/t1966/rows/r/readv.jsonl), cread (job C words/segments/cut + whose), cpic (job C pictures -> data/t1966/pic/linec, sheets private/t1966-card-file/linec).
+- Next: when all three rc exist, post 'ROWS card file 3 + 1 Euler and hybrid voice twins' (R) and 'ROWS line length test' (C, by 10:00 PST, receipt o954 milestone line-length-test), commit stage-rv.sh, tp-commit --check, box-hours for jobs 063/065/070 if missing.
