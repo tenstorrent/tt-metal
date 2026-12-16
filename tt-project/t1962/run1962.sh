@@ -9,7 +9,7 @@
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label}; CHECK=${3:--}
 Q=/home/smarton/fasth3/data/t1962; T=/home/smarton/fasth3/data/t1942; B=/home/smarton/fasth3/data/builds/91b739f8f40b
-DRV=$Q/job/drive1962.py; W=${T1962_TREE:-$Q/tree-4e23ad954c4d}
+DRV=$Q/job/drive1962.py; W=${T1962_TREE:-$Q/tree-a4828ebf596f}
 IN=/home/smarton/fasth3/data/t1912/in; V=/home/sulphur/models/v1
 LEAF=$T/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T1962: budget $BUDGET is outside 150..570"; exit 2; }

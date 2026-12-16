@@ -225,18 +225,27 @@ Device jobs: 2 of the 4 planned (135 s + 263 s) on yyz2-c21u08; my folder there 
 
 # Task 1962: the request's start noise on a host thread beside the prompt encode (cut G)
 
-State 05:25 PST 12-16 (run 7878).
-- Code + CPU test: f3703d11dd08 on this branch; the same commit on the land branch `ttp/t1962-land` (from origin/ltx-rt
-  30858a50f7c5) is **4e23ad954c4d** (worktree tt-project/worktrees/t1962-land). Build key of the land head:
-  91b739f8f40b (built; the head changes only models/). This branch's own head has key eead2da1685c, no build: use the land head.
+State 05:21 PST 12-16 (run 7878).
+- Code + CPU test: f3703d11dd08 on this branch; the same commit on the land branch `ttp/t1962-land` (rebased onto
+  origin/ltx-rt 7e0d7e11c5af at 05:15 PST) is **a4828ebf596f** (worktree tt-project/worktrees/t1962-land). Build key of
+  the land head: 91b739f8f40b (built; the head changes only models/). `fasth3-build --key` takes the sha, not HEAD.
 - Base proof: the new test against origin/ltx-rt's pipeline file: "2 failed, 192 deselected", `assert [False] == [True]`.
   Head: 439 passed, 2 skipped over test_lowres_steps, test_decode_order, test_conditioning, test_policy, test_prompt_reuse.
 - Kit (tt-project/t1962/, staged in /home/smarton/fasth3/data/t1962/job/): drive1962.py (A/B in one process: arm `main`
   = the draw and the low-res cut in line on the main thread through an executor stand-in, arm `thread` = the tree),
-  run1962.sh (job body, tree /home/smarton/fasth3/data/t1962/tree-4e23ad954c4d, T1962_TREE picks another),
+  run1962.sh (job body, tree /home/smarton/fasth3/data/t1962/tree-a4828ebf596f, T1962_TREE picks another),
   env1962.yaml, blx04-submit.sh (template copy + reason), chain1962.sh (`bash chain1962.sh <name> <label>:<tries>`).
   Rows: /home/smarton/fasth3/data/t1962/out/<label>-<try>/rows.jsonl; table: `python3 tt-project/t1962/fasth3_ab.py table <rows.jsonl>`.
-- Next: send the one blx04 job (`ttp detach t1962-g1 --idle-ok "waits on the blx04 broker" -- bash
-  /home/smarton/fasth3/data/t1962/job/chain1962.sh g1 g1:3`), judge (pass line 0.05 s a clip, byte-identical pairs),
-  then `ttp checks --target origin/ltx-rt` on the land head, ponytail lane, `ttp push --detach`, landed note, gap row,
-  note to sulphur, result.json.
+- Running detached (survive the run):
+  - chain `t1962-g1`: blx04 broker job 030 submitted 05:18 PST (after two refusals at the lint gate while another
+    owner's job waited). Rows: /home/smarton/fasth3/data/t1962/out/g1-1/rows.jsonl; result: /home/smarton/fasth3/data/t1962/g1.done,
+    chain-steps.log. retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check
+    /home/smarton/fasth3/tt-metal/tt-project/state/runs/7878/t1962-g1.rc`.
+  - `ttp checks --target origin/ltx-rt` on a4828ebf596f (in the land worktree): `ttp checks --result
+    /home/smarton/fasth3/tt-metal/tt-project/state/runs/7878`.
+- Next: ponytail lane on `git diff origin/ltx-rt..a4828ebf596f` (verdict to $TTP_RUN_DIR/ponytail.json: verdict, head,
+  thread, model, findings); judge the rows (pass line 0.05 s a clip on clean clips, sha and audio_sha equal per pair
+  main/thread; `fasth3_ab.py table rows.jsonl --reconcile main thread <parts> | fasth3-reconcile`); then from the land
+  worktree `ttp push --detach`, landed note, `bin/fasth3-gap-row`, note to sulphur, result.json.
+- Not threaded by this cut: text requests and ref2va still cut their low-res noise rows in `_denoise_lowres`
+  (only a frame job that asked for the low-res stage gets them from the thread).
