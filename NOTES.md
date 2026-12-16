@@ -32,3 +32,17 @@ A miss: do not land; report with the frames.
 - rows: /home/smarton/fasth3/data/t1965/out/a2-1/rows.jsonl (and a1-1). On shas round 1: a0e6f386d7 / af3fbe1dd1 /
   8497d0d63d (seeds 42/43/44); round 2: 7ff2be3a68 / fca8577f88 / e22d5fd3a3. Off shas = task 1962's.
 - clips: /home/smarton/fasth3/private/lcm-device-step-1965/ ; kit: /home/smarton/fasth3/data/t1965/job/
+
+## State 07:14 PST 12-16 (after the 5th compaction)
+- Code commit: cefd938a0909 (the one to land, alone). Tests: 480 passed, 1 skipped on the five affected files.
+- CPU read: first try ended with 3 (no python with numpy, PIL and scipy in checks-env on yyz2-c31u02); `cpu-read-remote.sh`
+  now tries /mnt/raid/smarton/fasth3-checks/venv first. Running detached as `cpuread2`
+  (`$TTP_RUN_DIR/cpuread2.rc`, run 7912); rows land in `tt-project/t1972/cpu-read/*.jsonl`. Judge by the rule above.
+- Device kit (tt-project/t1972/, from task 1965's): `drive1972.py` (arm `on` = key unset = arm A; arm `off` = key "0" =
+  arm B; same order and pictures as 1965, then the neighbouring job `nb`: the same request at 6 s, 158 frames, seed 42,
+  pictures moved 200, key unset), `run1972.sh <budget> <label>` (process 1 on data/t1972/tree-cefd938a0909: A/B + nb;
+  process 2 on data/t1965/tree-d2770f22abba: nb alone into `<out>/nb-base`), `chain1972.sh <name> <label>:<tries>`
+  (budget 560, TIMEOUT 590), `blx04-submit.sh`, `env1972.yaml`.
+- Next: stage tree + kit under /home/smarton/fasth3/data/t1972 (ledger entry), device-lint, occupancy, `check` mode,
+  `ttp detach chain1972 --idle-ok "waits on the blx04 broker" -- bash .../chain1972.sh c1 a:2`. Then compare shas:
+  arm `on` = 1965 a2 on shas, arm `off` = 1965 off shas, nb sha head = nb sha base; then land (see above).
