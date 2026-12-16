@@ -15,3 +15,8 @@ the same forwards as the picture (also across the low-res first stage), sound de
 - stream: no recipe of its own; a realtime job of the above (6, or 4 with fast).
 - voice (h3-hyperflow-flash-r2v, task ref2va, "high" only): 6 forwards, same grid, low-res 0, Sol-Attn 0; adds the voice as
   audio-condition rows (num_condition_audio_rows) and the picture reference.
+
+## Progress (12-16 13:10 PST, run 8063)
+- Drivers in tt-project/t2003/: drive2003.py (per-step audio latents, (a)/(b) decode, float wave peak), job2003.sh (blx04), run2003-box.sh (c21u08), stage2003.sh (stages tree on c21u08, detached, waits on the copy lane).
+- blx04 lint refused (another owner's job waits): default and fast forms go to c21u08; voice stays on blx04.
+- No device job run yet. Next: stage done -> job.env on c21u08 -> device-lint -> send.sh run default, then fast; voice on blx04 when its queue clears; CPU metrics on c31u02.
