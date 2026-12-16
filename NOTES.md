@@ -24,3 +24,29 @@
   for fl10p4; (c) the numeric bars are worked out from the off clips at each read (rule written 06:52, before).
   -> verify (a) myself before the verdict (ttp task FastH3 show 1971, lines ~98-141; runs/7999/progress.md line 141).
 - Next: mutation test (scratch /tmp/t2017-mut.GRvK1U), ttp checks, ttp slop, device rows, tip re-read, result.json.
+
+## State at 15:22 PST (after compaction 4)
+
+Commit 1fc7ecd1a7bc (fl10p4), CPU review done:
+- diff: only the table entry, comment, test lines. `ttp slop --diff c24324150f4f..1fc7ecd1a7bc`: clean.
+- cuts (not blocking): comment's measurement prose ("0.52 s shorter in both job orders, VBench, the
+  background ratio and the look as with the host step"; records say 0.539 s off first, 0.518 s on first);
+  docstring line break ("`=0` turns it off / there too"); no negative case for 10 s start-only or text 4+3.
+- key match: PASS (serving checkout 55468190a60; picker-4 first+last 10 s equals the entry, no other served job).
+- mutation (scratch /tmp/t2017-mut.GRvK1U): unmodified 1 passed; entry removed 1 failed (line 930);
+  entry widened 10 -> None 1 failed (5 s negative case). PASS.
+- checks: recorded pass of run 8118 on 1fc7ecd1a7bc (checks.json passed true, rc 0). No rerun.
+- evidence: rows exist with the spec's numbers (see section above). Findings to report, none blocking:
+  (a) seed-43 still-quarter flicker +0.011 against bar 0.004 = 2.75x (call 4 / message id 6722: 1.5x or more
+      is not a letter miss; task 1971's 11:35 PST flag got no explicit answer for fl10p4); hair share f120
+      seed 44 -0.011 against 0.010.
+  (b) background ratio is on against off of the same recipe, no dense full-resolution row for fl10p4.
+  (c) thin margins: CPU motion passes by 0.00018; CPU background seed 44 on 0.9735 below off 0.9747.
+  (d) task 1991's own device check (job 150) ran on tree-393ca9623532, before the sound commits.
+- leaning verdict: pass with findings; follow-up: nine-seed read of fl10p4's still-quarter flicker.
+
+Tip re-read 15:21 PST: a24e689d67af landed (st6: ErosMax 8 + 3 start-frame, web default, 6 s). To do:
+same review for it (diff, keys, mutation, checks record, evidence), and the device job on the new head
+a24e689d67af with both cells (fl10p4, st6) in one job. The chain c1 (tree 1fc7ecd1a7bc, r1 only) had not
+been admitted by 15:21 PST (another FastH3 job, t2016's 217, waits on blx04): stop it by pid and restart
+on the new head.
