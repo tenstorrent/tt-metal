@@ -1,0 +1,13 @@
+ROWS audio candidate fix (task 1985, files only, nothing in the tree or at serving; 10:21 PST)
+Arm A = side cut in 150 Hz-5 kHz (zero phase, stereo kept outside), arm B = plain mono. ErosMax fast at seeds 44 and 42, each against full H3 of the same seed; old 10Eros has one seed (44).
+Side against mid in 150 Hz-5 kHz on speech frames, dB (raw -> arm A; arm B has no side | full H3 same seed):
+- ErosMax fast s44: -12.5 -> -36.5 | full H3 -21.8
+- ErosMax fast s42: -12.5 -> -33.7 | full H3 -22.4
+- old 10Eros s44: -16.5 -> -38.6 | full H3 -21.8
+Outside the band arm A keeps the input: below 150 Hz -7.3 / -17.3 / -11.2 and above 5 kHz -8.0 / -6.9 / -11.5, moved by at most 0.05 dB.
+Both arms alike: voice-band energy -0.24 dB (ErosMax), -0.10 dB (old 10Eros); loudness over both channels -0.3 dB (ErosMax), -0.1 dB (old 10Eros); peaks fall 0.2 to 0.8 dB; no sample at full scale; word error unchanged (s44 0, s42 0.043 from one added word that the raw clip has too, old 10Eros 0), read on arm A's left and right channel alone and on the mono mix.
+The five lines: (a) pass, (b) pass, (c) pass, (d) pass, (e) pass. Beside (e): the worst third-octave band loses 1.3 dB at 3.15 kHz on ErosMax, 0.6 dB on old 10Eros. Two arms only, no third.
+Cost: arm A adds about 12 ms to the export of a 10 s clip (median 11.6 / 14.6 / 12.4 ms over three repeats of 20 runs, one thread, host load 37.9), arm B about 0.2 ms; the export stage is 0.27 s (task 1971), the clip 5.97 s on the device (2.03 s under the 8.0 s target) and 6.24 s with export, 6.25 s with arm A. Not a cut.
+What the rows do not show: both arms leave the mono mix as it is (flatness 0.0014-0.0024 against full H3's 0.0029-0.0046), so they remove the left/right disagreement and nothing else. Arm A's edge at 5 kHz leaves ErosMax's side above it (-8.0 against full H3's -15.1 at s44): the s sounds. Music or room sound inside the band goes mono too.
+Pairs (loudness matched, a then b, 0.7 s apart): /home/smarton/fasth3/private/audio-candidate-fix/INDEX.txt lists all 23 wavs; start with erosmax-fast-s44__a-raw__then__b-sidecut.wav, erosmax-fast-s44__a-raw__then__b-mono.wav and erosmax-fast-s44__a-sidecut__then__b-full-h3-s44.wav; the same three for erosmax-fast-s42 and old-10eros-s44.
+Recommendation: arm A, if Steve's ears confirm it on the pairs: same result as mono inside the voice band, stereo kept outside it, 12 ms. If arm B still sounds underwater, neither arm is the fix. Where it would sit: serving's _pcm in /home/sulphur/ltx-server/ltx_server/h3.py before the level lift, one per-mode key beside AUDIO_LEVEL_DB, about 20 lines. Rows and method: /home/smarton/fasth3/tt-metal/tt-project/t1985/NOTES.md
