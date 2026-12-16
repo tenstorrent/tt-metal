@@ -54,7 +54,7 @@ void bind_transpose(nb::module_& mod) {
                 ``BFLOAT8_B`` and ``BFLOAT4_B`` are supported for interleaved tensors of rank 4 or less.
 
                 TILE tensors must use 32x32 tiles, except in a transpose that keeps the input's memory configuration and
-                whose ``dim1`` and ``dim2`` name the same dimension or two dimensions with a padded size of 1.
+                whose ``dim1`` and ``dim2`` name the same dimension or two size-1 dimensions before the last two.
 
                 On Quasar, ``BFLOAT16`` input values must not be NaN when ``dim1`` or ``dim2`` is the last dimension, and
                 ``-0.0`` can come out as ``0.0``.
