@@ -8251,6 +8251,7 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
   nslot0. A deeper ring loosens only the slot loop unless the credit also leaves the il_go wait; orders 1-3 moved it
   and measured slower (round 17), so a design must beat order 0 on both platforms. prva's q27_inproj zone stamps come
   to KRN.
+- **Stale-object hazard in the offline audit build (DET, 2026-12-16).** krn/build.sh reused objects by .cpp mtime only, so after cost2d::Io's reorder krn_audit_m3 linked a stale 24-byte-Io cost2d.o: `posted` came from padding and glx notra_m128_k4096 inplace flipped 2D / BANDS run to run (ODR mismatch, no source bug). build.sh now rebuilds on header (-MMD depfile), SRC or flag change; regenerated from a FORCE=1 build, `out/m3_rel` and `m3_cov` change in 5 files (notra_m128_k4096 inplace glx and QB2 d1-d3 2D -> BANDS, glx q27_qkvg_p2k prep chunks 2 -> 1), agree with pharn on all 830 modes, and are identical over 10 runs (pbuild.sh always rebuilds, so pharn and pdiff_m3 are unchanged).
 
 ### 2.42 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
 
