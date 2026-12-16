@@ -35,3 +35,6 @@ Rows (jobs 042 text, 047 voice+first+last; 6 timed clips an arm; pairs byte-iden
 Box hours booked (241 s + 332 s).
 ## Left
 Base proof of the new test: `ttp checks --tests ... --base` gives "no verdict"; detached `basetest.sh` in the run dir (git worktree of a4828ebf596f + head's test file, narrow.sh) waits at the occupancy gate on blx04 (sulphur's live stream). Put its command and failing result in self_check, remove the worktree `$TTP_RUN_DIR/basewt` (git worktree remove --force), then result.json with no_push (code reached ltx-rt through its own push; kit is notes/drivers).
+
+## Base proof (07:15 PST 12-16, run 7925)
+Detached run state/runs/7920/basetest.sh (worktree of a4828ebf596f + head's test file, narrow.sh, -k drawn_on_the_host_while_the_prompt): rc=1, 2 failed (text, voice+first+last: `assert [False] == [True]`, test file line 933), 2 passed (first, first+last). Base worktree removed.
