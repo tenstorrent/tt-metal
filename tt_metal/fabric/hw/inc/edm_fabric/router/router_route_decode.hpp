@@ -65,7 +65,7 @@ struct Routing2D {
     static constexpr bool over_domain = VC == 2 && vc2_domain;
     static constexpr bool intermesh_exits = is_intramesh_router_on_edge && !over_domain;
 
-    // An inter-domain router's VC2 landing whose destination names no chip of the domain: its decoded action is 0, so
+    // An inter-domain router's VC2 landing that set_landing_route refuses: its decoded action is 0, so
     // the packet is dropped (no forward, no delivery; its slot retired and credited as any other).
     static FORCE_INLINE void drop_landing(tt_l1_ptr PACKET_HEADER_TYPE* header) {
         volatile uint8_t* const route_buffer = header->route_buffer;
@@ -89,9 +89,10 @@ struct Routing2D {
     }
 
     // The landing rewrite (out of line: one call per packet on an ingress channel). On an inter-domain router the
-    // peer's destination indexes the exit and route tables, so it is checked first: a mesh the domain does not have or
-    // a chip past its mesh's chips where the domain translates, a mesh that is not this one where it does not, a
-    // (translated) chip past the domain's grid, or a multicast extent as long as its axis drops the packet.
+    // peer's destination indexes the exit and route tables, so it is checked first. Where the domain translates, a
+    // multicast, a mesh the domain does not have or a chip past its mesh's chips drops the packet; where it does not, a
+    // mesh that is not this one or a multicast extent as long as its axis; in both, a (translated) chip past the
+    // domain's grid.
     static __attribute__((noinline)) void set_landing_route(tt_l1_ptr PACKET_HEADER_TYPE* header) {
         const auto& routing_table = l1_routing_table();
         if constexpr (over_domain) {
@@ -99,14 +100,14 @@ struct Routing2D {
                 // the workload's (mesh, chip) as the domain's chip: exit_node_table holds the map here. The route is
                 // built from it and the header keeps the workload's: a packet held for a full downstream lands again.
                 volatile tt_l1_ptr PACKET_HEADER_TYPE* const volatile_header = header;
-                ASSERT(volatile_header->mcast_params_64 == 0);
                 const uint32_t workload = volatile_header->dst_start_node_id;
                 const uint32_t workload_mesh = workload >> 16;
                 const uint32_t workload_chip = workload & 0xFFFF;
                 const auto& map = routing_table.exit_node_table;
                 if constexpr (is_inter_domain_router) {
-                    // mesh m's chips are entries map[m] to map[m + 1]; the chips' entries start at map[0]
-                    if (workload_mesh + 1 >= map[0] ||
+                    // a multicast's extents are in the workload's mesh, not the domain's grid the route is built on.
+                    // Mesh m's chips are entries map[m] to map[m + 1]; the chips' entries start at map[0]
+                    if (volatile_header->mcast_params_64 != 0 || workload_mesh + 1 >= map[0] ||
                         workload_chip >= uint32_t{map[workload_mesh + 1]} - map[workload_mesh]) {
                         drop_landing(header);
                         return;
@@ -115,7 +116,7 @@ struct Routing2D {
                 const uint32_t base = map[workload_mesh];
                 const uint32_t domain_chip = map[base + workload_chip];
                 if constexpr (is_inter_domain_router) {
-                    if (!lands_in_domain(volatile_header, domain_chip)) {
+                    if (domain_chip >= VC2_DOMAIN_Y_SIZE * VC2_DOMAIN_X_SIZE) {
                         drop_landing(header);
                         return;
                     }
