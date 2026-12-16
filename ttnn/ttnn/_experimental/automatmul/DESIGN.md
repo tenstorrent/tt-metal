@@ -7986,6 +7986,15 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
     PCC; any changed word fails). Galaxy 285976 (after 285960): test_automatmul_glxmesh.py, then `krn/race/
     p_race_glx.py` (the (8, 4) mesh, both axes, 10 paths under FABRIC_1D_RING and 4 under FABRIC_1D, 5 k calls each,
     all 32 dies compared). Tree 5cc6d3d802d (krn_tree.tar); inner `krn/jobb/krn_ccl.sh`.
+    Both race scripts also prove their comparator per path (coordinator): one word of a copy of the reference altered
+    must count >= 1 (`selfcheck`), next to the first call's PCC against torch.
+- **Merged tcheda/automatmul (PRV, 48498722790) into krn (73c2f512761).** Conflicts: cost1d.cpp's il read bound (PRV's
+  door_lat and 1D_ILDOOR form, Rb non-const for the RD1_IL / IL_DOORSLOT study hooks) and DESIGN (2.41 and 2.42 both
+  kept). Offline (`krn/out_p/mrg` against `krn/out_p/main4849`): the merged prices differ from PRV's only by the fence
+  term, with the same statistics as against 0a122751070 (2D median +0.30 %, max +1.86 %; BANDS +0.43 %, max +1.36 %;
+  1D +0.14 %; native-sharded 0); 18 picks change configuration (none mode): the 20 of before less glx
+  q27_gateup_p4k prep and glx sub84_m1024 inplace, which PRV's pricing already moved. Job B's trees (269f / cd20)
+  predate the merge.
 
 ### 2.42 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
 
