@@ -27,10 +27,10 @@ Z="/home/smarton/fasth3/data/t1982/stage"; O="/home/smarton/fasth3/private/t1966
 for f in ("card","hybrid"):
     for s in (42,45,47):
         x=np.load(f"{Z}/{'cardv' if f=='card' else 'hybv'}/short-f4-s{s}.npy",allow_pickle=False).astype(np.float64)
-        x=x.mean(axis=0) if x.ndim==2 else x
-        x=np.clip(x,-1,1); pcm=(x*32767).astype("<i2")
+        x=np.atleast_2d(x); nch=x.shape[0]
+        x=np.clip(x,-1,1); pcm=(x.T*32767).astype("<i2")
         with wave.open(f"{O}/{f}-short-s{s}.wav","wb") as w:
-            w.setnchannels(1); w.setsampwidth(2); w.setframerate(32000); w.writeframes(pcm.tobytes())
+            w.setnchannels(nch); w.setsampwidth(2); w.setframerate(32000); w.writeframes(pcm.tobytes())
 print("wavs", len(glob.glob(O+"/*.wav")))
 P
 echo staged-h-done
