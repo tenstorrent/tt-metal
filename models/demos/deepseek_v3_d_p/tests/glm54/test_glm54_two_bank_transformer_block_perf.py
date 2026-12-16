@@ -38,7 +38,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
 )
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_moe_impl
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_layer_state_dict, glm_random_moe_weights
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate_roles
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
@@ -149,7 +149,7 @@ def _report_transformer_block_roles(mesh_device, device_params, case, *, roles, 
     """Time each decoder role and check its targets."""
     distinct = case.distinct_rows_chip0()
     print(f"{scenario}: top-k {case.topk_rows}, distinct rows on chip 0: {distinct}")
-    failures = []
+    role_results = []
     for role in roles:
         step = case.role_steps(role, transformer_block=True)
         untraced, traced, pcc = measure_host(mesh_device, step, attach=case.attach, detach=case.detach)
@@ -187,11 +187,8 @@ def _report_transformer_block_roles(mesh_device, device_params, case, *, roles, 
                     "trace_pcc": pcc,
                 },
             )
-        try:
-            gate(label, results, trace_pcc=pcc)
-        except Exception as e:  # noqa: BLE001 - report every role first
-            failures.append(str(e))
-    assert not failures, failures
+        role_results.append((label, results, pcc))
+    gate_roles(role_results)
 
 
 def _setup(request, layer, data):

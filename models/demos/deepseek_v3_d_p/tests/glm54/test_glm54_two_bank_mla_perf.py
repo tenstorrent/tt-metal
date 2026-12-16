@@ -35,7 +35,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
     build_two_bank_sparse_sdpa_perf_case,
     two_bank_mesh_params,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate_roles
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
@@ -159,7 +159,7 @@ def _measure_and_report(
         measured[role] = {"untraced": untraced, "traced": traced}
     ring = _ring_write_us(mesh_device, case)
 
-    failures = []
+    role_results = []
     for role in roles:
         metric = CASE[role]
         label = f"{metric} two-bank {BOX.name} {scenario}"
@@ -196,13 +196,10 @@ def _measure_and_report(
                     "trace_pcc": pcc[role],
                 },
             )
-        try:
-            gate(label, results, trace_pcc=pcc[role])
-        except Exception as e:  # noqa: BLE001 - report every role first
-            failures.append(str(e))
+        role_results.append((label, results, pcc[role]))
     if ring is not None:
         print(f"ring writes, {scenario}, device us: first {ring[0]:.1f}, second {ring[1]:.1f}")
-    assert not failures, failures
+    gate_roles(role_results)
 
 
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
