@@ -1131,6 +1131,19 @@ void Cluster::write_reg(const std::uint32_t* mem_ptr, tt_cxy_pair target, uint64
 
 void Cluster::read_reg(std::uint32_t* mem_ptr, tt_cxy_pair target, uint64_t addr) const {
     const unsigned int size_in_bytes = sizeof(uint32_t);
+    // AIHWE-6409: a NOC read of a RoCC command-buffer register (the tile-local RoCC accelerator window) never
+    // completes while the command FIFO is empty, which includes every DM core in reset, and wedges the NIU.
+    constexpr uint64_t quasar_rocc_window_base = 0x03004000;
+    constexpr uint64_t quasar_rocc_window_end = 0x0300D000;
+    TT_FATAL(
+        this->arch_ != tt::ARCH::QUASAR || addr + size_in_bytes <= quasar_rocc_window_base ||
+            addr >= quasar_rocc_window_end,
+        "Host read of RoCC command-buffer register {:#x} on chip {} core ({}, {}) is not supported: it can hang the "
+        "NOC",
+        addr,
+        target.chip,
+        target.x,
+        target.y);
     int chip_id = target.chip;
     const metal_SocDescriptor& soc_desc = this->get_soc_desc(chip_id);
 
