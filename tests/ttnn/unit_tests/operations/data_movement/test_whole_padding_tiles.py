@@ -293,7 +293,7 @@ def test_whole_padding_tiles_to_sharded(device, op, strategy, shard_shape, core_
 
 @pytest.mark.parametrize("op", list(_RESHAPES))
 def test_reshape_whole_padding_tiles_uint8(device, op):
-    """tilize_with_val_padding takes no uint8, so the rebuild widens to uint32 and narrows back."""
+    """tilize_with_val_padding takes no uint8, so the rebuild widens to int32 and narrows back."""
     torch_input = (torch.arange(64 * 96, dtype=torch.int32) % 256).reshape([1, 1, 64, 96])
     row_major = ttnn.from_torch(torch_input, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     padded = ttnn.typecast(ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 1, 64, 128]), 7), ttnn.uint8)
