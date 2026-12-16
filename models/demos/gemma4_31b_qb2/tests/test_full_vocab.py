@@ -35,7 +35,7 @@ def make_adapter(monkeypatch, mode="all", supported=True):
     config = SimpleNamespace(additional_config={"tt": {"sample_on_device_mode": mode}})
     monkeypatch.setattr(vocab_sampler, "_current_vllm_config", lambda: None if mode == "standalone" else config)
 
-    class State(ttnn.SamplingState):
+    class State(vocab_sampler.SamplingState):
         def __init__(self, device, *, short, shard_width, vocab_size):
             assert shard_width == 65536 and vocab_size == 262144
             self._short = short
@@ -50,7 +50,7 @@ def make_adapter(monkeypatch, mode="all", supported=True):
         def for_warmup(self):
             return Mock(short=self.short)
 
-    monkeypatch.setattr(ttnn, "SamplingState", State)
+    monkeypatch.setattr(vocab_sampler, "SamplingState", State)
     hf = SimpleNamespace(text_config=SimpleNamespace(hidden_size=5376, num_hidden_layers=60))
     return Gemma4ForCausalLM.initialize_vllm_model(hf, gen.mesh, 4)
 
@@ -112,12 +112,13 @@ def test_sampling_trace_lifecycle(monkeypatch):
     gen._model_step = Mock()
     gen._read_tokens = Mock(return_value=torch.tensor([42]))
     monkeypatch.setattr(generator, "corruptible_allocation_scope", nullcontext)
+    sample = Mock()
+    monkeypatch.setattr("ttnn._full_vocab_sampling.sample_full_vocab", sample)
     for name in (
         "synchronize_device",
         "end_trace_capture",
         "execute_trace",
         "release_trace",
-        "sample_full_vocab",
         "copy",
         "reshape",
         "plus_one",
@@ -130,13 +131,13 @@ def test_sampling_trace_lifecycle(monkeypatch):
     assert result.item() == 42
     wide = gen.sampler.ttnn_sampler
     entry = gen._entry(state)
-    assert [c.args[1] for c in ttnn.sample_full_vocab.call_args_list] == [
+    assert [c.args[1] for c in sample.call_args_list] == [
         wide.warmup[False],
         wide.warmup[True],
         wide.states[False],
         wide.states[True],
     ]
-    assert all(c.kwargs["output_tensor"] is entry["tokens"] for c in ttnn.sample_full_vocab.call_args_list)
+    assert all(c.kwargs["output_tensor"] is entry["tokens"] for c in sample.call_args_list)
     entry["remaining_steps"] = 2
     gen.configure_sampling(batch=4, top_k=32, top_p=0.9)
     wide.states[False].check_errors.assert_called_once_with()

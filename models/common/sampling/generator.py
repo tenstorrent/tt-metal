@@ -170,9 +170,7 @@ class SamplingGenerator:
             reason = "sampling uses a restricted core grid"
         elif sampler.log_probs_calculator._use_topk_logprobs:
             reason = "device top-k logprobs require the candidate sampler"
-        elif not hasattr(getattr(ttnn, "SamplingState", None), "supports_layout"):
-            reason = "TTNN lacks SamplingState.supports_layout"
-        elif not ttnn.SamplingState.supports_layout(
+        elif not FullVocabSampler.supports_layout(
             self.mesh_device, vocab_size=sampler.vocab_size, padded_vocab_size=sampler.padded_vocab_size
         ):
             reason = (

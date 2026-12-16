@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from ttnn._full_vocab_sampling import SamplingState
 
 import ttnn
 from models.common.sampling import SamplingGenerator, SamplingParams, format_sampling_params
@@ -23,7 +24,7 @@ from models.common.sampling import SamplingGenerator, SamplingParams, format_sam
 )
 def test_full_vocab_sampler_device(mesh_device):
     """Refresh BFP8 logits in L1 and verify the shared token feedback on every chip."""
-    if not ttnn.SamplingState.supports_device(mesh_device):
+    if not SamplingState.supports_device(mesh_device):
         pytest.skip("Full-vocabulary sampling requires a supported mesh")
 
     vocab = 128256

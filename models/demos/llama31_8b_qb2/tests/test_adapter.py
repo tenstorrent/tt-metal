@@ -77,7 +77,7 @@ def test_device_sampling_keeps_wide_k_and_absolute_draw_positions(monkeypatch):
         def short_eligible(*, top_k, temperature):
             return all(1 <= k <= 64 for k in top_k)
 
-    monkeypatch.setattr(generator_vllm.ttnn, "SamplingState", State)
+    monkeypatch.setattr(vocab_sampler, "SamplingState", State)
     hf = SimpleNamespace(vocab_size=128256, hidden_size=4096)
     adapter = LlamaForCausalLM.initialize_vllm_model(hf, generator.mesh_device, 32)
     params = SimpleNamespace(top_k=[65, 0] + [32] * 30, temperature=1.0, top_p=0.9, seed=42)

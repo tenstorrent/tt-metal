@@ -573,8 +573,6 @@ from ttnn.operations.reduction import (
     ReduceType,
 )
 
-from ttnn.operations.full_vocab_sampling import SamplingState, sample_full_vocab
-
 from ttnn.operations.ccl import (
     Topology,
     get_usable_topology,

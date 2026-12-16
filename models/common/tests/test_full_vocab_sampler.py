@@ -14,12 +14,14 @@ from models.common.sampling import SamplingGenerator, SamplingParams, format_sam
 
 @pytest.fixture
 def sampler(monkeypatch):
-    runtime = Mock()
-    runtime.SamplingState.side_effect = lambda *a, short, **k: Mock(short=short)
-    runtime.SamplingState.short_eligible.side_effect = lambda top_k, temperature: all(
+    state = Mock()
+    state.side_effect = lambda *a, short, **k: Mock(short=short)
+    state.short_eligible.side_effect = lambda top_k, temperature: all(
         t == 0 or 0 < k <= 64 for k, t in zip(top_k, temperature, strict=True)
     )
-    monkeypatch.setattr(vocab_sampler, "ttnn", runtime)
+    monkeypatch.setattr(vocab_sampler, "ttnn", Mock())
+    monkeypatch.setattr(vocab_sampler, "SamplingState", state)
+    monkeypatch.setattr(vocab_sampler, "sample_full_vocab", Mock())
     return vocab_sampler.FullVocabSampler(Mock(get_num_devices=lambda: 2), 128256, 128256)
 
 
@@ -127,7 +129,7 @@ def test_warmup_does_not_consume_request_draws(sampler, expect_error):
     assert sampler.state is original
     sg._run_sampling = lambda *a, **k: sampler.sample(Mock(), None)
     sg.precompile(Mock())
-    assert vocab_sampler.ttnn.sample_full_vocab.call_args.args[1] is sampler.warmup[False]
+    assert vocab_sampler.sample_full_vocab.call_args.args[1] is sampler.warmup[False]
     assert sampler.state is original
 
 

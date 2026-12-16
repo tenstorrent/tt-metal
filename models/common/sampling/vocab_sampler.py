@@ -10,6 +10,14 @@ from loguru import logger
 
 import ttnn
 
+try:
+    from ttnn._full_vocab_sampling import SamplingState, sample_full_vocab
+except ModuleNotFoundError as exc:
+    # Older TTNN wheels can still run the bounded sampler.
+    if exc.name != "ttnn._full_vocab_sampling":
+        raise
+    SamplingState = sample_full_vocab = None
+
 
 def clamp_top_k(sampler) -> bool:
     """Only the bounded sampler needs the formatter to cap the requested k."""
@@ -82,9 +90,17 @@ class FullVocabSampler:
     reset. A reload without new seeds starts independent unseeded streams.
     """
 
+    @staticmethod
+    def supports_layout(device, *, vocab_size, padded_vocab_size):
+        return SamplingState is not None and SamplingState.supports_layout(
+            device, vocab_size=vocab_size, padded_vocab_size=padded_vocab_size
+        )
+
     def __init__(self, device, vocab_size, padded_vocab_size):
+        if SamplingState is None:
+            raise RuntimeError("FullVocabSampler requires a TTNN build with ttnn._full_vocab_sampling")
         self.states = {
-            short: ttnn.SamplingState(
+            short: SamplingState(
                 device, vocab_size=vocab_size, shard_width=padded_vocab_size // device.get_num_devices(), short=short
             )
             for short in (False, True)
@@ -121,7 +137,7 @@ class FullVocabSampler:
                 active[slot] = True
         # Prefill is itself captured outside SamplingGenerator. Use one fixed
         # program even when a later request changes its k on the same trace.
-        short = not prefill and ttnn.SamplingState.short_eligible(top_k=self.k, temperature=self.temperature)
+        short = not prefill and SamplingState.short_eligible(top_k=self.k, temperature=self.temperature)
         if not self.dirty and not fresh and self.active == active and self.state.short == short:
             return
         self.state = self.states[short]
@@ -142,4 +158,4 @@ class FullVocabSampler:
             logits = ttnn.typecast(logits, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         else:
             logits = ttnn.to_memory_config(logits, ttnn.DRAM_MEMORY_CONFIG)
-        return ttnn.sample_full_vocab(logits, self.state, output_tensor=output)
+        return sample_full_vocab(logits, self.state, output_tensor=output)

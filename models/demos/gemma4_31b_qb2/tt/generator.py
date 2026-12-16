@@ -490,8 +490,10 @@ class Gemma4Generator:
 
     def _sample_step(self, entry, controls=None):
         if controls is not None:
+            from ttnn._full_vocab_sampling import sample_full_vocab
+
             # _entry owns tiled BF16 vocabulary shards and replicated UINT32 tokens.
-            ttnn.sample_full_vocab(entry["logits"], controls, output_tensor=entry["tokens"])
+            sample_full_vocab(entry["logits"], controls, output_tensor=entry["tokens"])
             return
         self.sampler(entry["logits"], tt_out_tok=entry["tokens"])
         # Seed state advances on device, including when an explicit seed was set.

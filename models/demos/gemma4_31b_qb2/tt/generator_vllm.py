@@ -69,9 +69,7 @@ class Gemma4ForCausalLM:
         mode = vllm_sampling_mode()
         if mode is None:
             reason = "device sampling mode unset or vLLM configuration unavailable"
-        elif not hasattr(getattr(ttnn, "SamplingState", None), "supports_layout"):
-            reason = "TTNN SamplingState.supports_layout unavailable"
-        elif not ttnn.SamplingState.supports_layout(mesh_device, vocab_size=vocab, padded_vocab_size=vocab):
+        elif not FullVocabSampler.supports_layout(mesh_device, vocab_size=vocab, padded_vocab_size=vocab):
             reason = "unsupported sampling layout"
         else:
             generator.sampler.ttnn_sampler = FullVocabSampler(mesh_device, vocab, vocab)

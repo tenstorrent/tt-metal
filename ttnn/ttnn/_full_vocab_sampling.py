@@ -20,7 +20,7 @@ _KERNEL = Path("cpp/ttnn/operations/reduction/sampling/device/kernels/full_vocab
 def _kernel_path() -> str:
     # Wheels bundle ttnn/cpp below the Python package. In a source checkout
     # ttnn/cpp and ttnn/ttnn are siblings.
-    package = Path(__file__).resolve().parents[1]
+    package = Path(__file__).resolve().parent
     bundled = package / "ttnn" / _KERNEL
     return str(bundled if bundled.is_file() else package.parent / _KERNEL)
 
@@ -306,7 +306,6 @@ def _validate(tensor, state, shape, dtype, layout):
         raise ValueError(f"Expected {shape} {dtype} {layout} in interleaved DRAM on the sampling mesh")
 
 
-@ttnn.register_python_operation(name="ttnn.sample_full_vocab")
 def sample_full_vocab(
     logits: ttnn.Tensor, state: SamplingState, *, output_tensor: ttnn.Tensor | None = None
 ) -> ttnn.Tensor:

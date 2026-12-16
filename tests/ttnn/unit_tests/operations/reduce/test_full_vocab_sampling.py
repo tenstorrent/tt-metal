@@ -6,7 +6,14 @@ import pytest
 import torch
 
 import ttnn
+from ttnn._full_vocab_sampling import SamplingState, sample_full_vocab
 from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
+
+
+@pytest.mark.merge_gate
+def test_full_vocab_sampling_is_private():
+    assert not hasattr(ttnn, "SamplingState")
+    assert not hasattr(ttnn, "sample_full_vocab")
 
 
 def _draw(seed, counter):
@@ -49,7 +56,7 @@ _mesh_cases = pytest.mark.parametrize(
 @_mesh_cases
 @pytest.mark.parametrize("short", [True, False])
 def test_full_vocab_sampling(mesh_device, short, expect_error):
-    if not ttnn.SamplingState.supports_device(mesh_device):
+    if not SamplingState.supports_device(mesh_device):
         pytest.skip("Full-vocabulary sampling requires a supported mesh")
     # Include wide shards and padding that must never win.
     # Gemma 3 has 262208 real tokens and a 262400-token padded head.
@@ -83,7 +90,7 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
         device=mesh_device,
         mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=3),
     )
-    state = ttnn.SamplingState(
+    state = SamplingState(
         mesh_device, vocab_size=vocab, shard_width=width // mesh_device.get_num_devices(), short=short
     )
     params = [
@@ -99,16 +106,16 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
         params += [(0, 1, 1, 0), (-1, 0.9, 1, 0), (65, 0.9, 1.3, 0), (500, 0.8, 0.7, 0.01), (vocab, 1, 0.8, 0.05)]
     seeds = [(i * 0x85EBCA6B + 421) % 2**32 for i in range(32)]
     live = [True] * 31 + [False]
-    output = ttnn.sample_full_vocab(logits, state)
+    output = sample_full_vocab(logits, state)
     for replica in ttnn.get_device_tensors(output):
         ids = ttnn.to_torch(replica).flatten().tolist()
         assert ids[:4] == [0, 0, 0, 9]
         assert ids[28:31] == [0, 0, 0]
     with expect_error(ValueError, "interleaved DRAM"):
-        ttnn.sample_full_vocab(logits, state, output_tensor=logits)
+        sample_full_vocab(logits, state, output_tensor=logits)
     tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
     try:
-        assert ttnn.sample_full_vocab(logits, state, output_tensor=output) is output
+        assert sample_full_vocab(logits, state, output_tensor=output) is output
     finally:
         ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
     try:
@@ -185,7 +192,7 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
 @pytest.mark.parametrize("short", [True, False])
 def test_full_vocab_tie_distribution(mesh_device, short):
     """Check all tied IDs across shards and the top-p boundary next to 0.5."""
-    if not ttnn.SamplingState.supports_device(mesh_device):
+    if not SamplingState.supports_device(mesh_device):
         pytest.skip("Full-vocabulary sampling requires a supported mesh")
     x = torch.full((32, 1024), -torch.inf, dtype=torch.bfloat16)
     x[:8, [16, 1000]] = 0
@@ -198,13 +205,11 @@ def test_full_vocab_tie_distribution(mesh_device, short):
         device=mesh_device,
         mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=3),
     )
-    state = ttnn.SamplingState(
-        mesh_device, vocab_size=1024, shard_width=1024 // mesh_device.get_num_devices(), short=short
-    )
-    output = ttnn.sample_full_vocab(logits, state)
+    state = SamplingState(mesh_device, vocab_size=1024, shard_width=1024 // mesh_device.get_num_devices(), short=short)
+    output = sample_full_vocab(logits, state)
     tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
     try:
-        ttnn.sample_full_vocab(logits, state, output_tensor=output)
+        sample_full_vocab(logits, state, output_tensor=output)
     finally:
         ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
     try:
@@ -267,4 +272,4 @@ def test_full_vocab_layout(monkeypatch, blackhole, cores, shape, padded, expecte
     )
     monkeypatch.setattr(ttnn.device, "is_blackhole", lambda d: blackhole)
     monkeypatch.setattr(ttnn.device, "is_wormhole_b0", lambda d: not blackhole)
-    assert ttnn.SamplingState.supports_layout(device, vocab_size=padded - 1, padded_vocab_size=padded) == expected
+    assert SamplingState.supports_layout(device, vocab_size=padded - 1, padded_vocab_size=padded) == expected

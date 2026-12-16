@@ -39,7 +39,7 @@ def make_adapter(monkeypatch, mode, supported=True):
     tt.max_top_k = tt.max_batch_size = 32
     tt.log_probs_calculator = Mock(enable_log_probs=False, _use_topk_logprobs=False)
 
-    class State(ttnn.SamplingState):
+    class State(vocab_sampler.SamplingState):
         def __init__(self, device, *, short, **kwargs):
             self._short = short
             self.update = Mock()
@@ -52,7 +52,7 @@ def make_adapter(monkeypatch, mode, supported=True):
         def supports_layout(*a, **kw):
             return supported
 
-    monkeypatch.setattr(ttnn, "SamplingState", State)
+    monkeypatch.setattr(vocab_sampler, "SamplingState", State)
     monkeypatch.setattr(ttnn, "get_device_tensors", lambda value: [value])
     monkeypatch.setattr(ttnn, "to_torch", lambda value: value)
     monkeypatch.setattr(generator_vllm, "Gemma4Generator", lambda *a, **kw: gen)

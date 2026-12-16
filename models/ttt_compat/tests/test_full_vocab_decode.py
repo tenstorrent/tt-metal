@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.sampling import SamplingParams
+from models.common.sampling import SamplingParams, vocab_sampler
 from models.common.sampling.generator import SamplingGenerator
 from models.common.tests.vllm_stubs import stub_vllm_if_missing
 from models.ttt_compat.tt.generator import Generator
@@ -72,12 +72,8 @@ def test_only_loaded_supported_sampler_drops_limit(monkeypatch, name, batch, dp,
     monkeypatch.setattr(
         generator_vllm, "initialize_vllm_text_transformer", lambda *a, **k: ([backend] * dp, [args] * dp)
     )
-    if supported is None:
-        monkeypatch.delattr(ttnn, "SamplingState", raising=False)
-    else:
-        monkeypatch.setattr(
-            ttnn, "SamplingState", SimpleNamespace(supports_layout=lambda device, **kwargs: supported), raising=False
-        )
+    state = None if supported is None else SimpleNamespace(supports_layout=lambda device, **kwargs: supported)
+    monkeypatch.setattr(vocab_sampler, "SamplingState", state)
     loaded = cls.initialize_vllm_model(
         SimpleNamespace(_name_or_path=name), mesh, max_batch_size=batch, max_seq_len=4096, tt_data_parallel=dp
     )
