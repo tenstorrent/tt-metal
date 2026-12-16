@@ -1,0 +1,72 @@
+host=bh-glx-803-c21u08 user=smarton at=12-16 13:28:27 PST
+drwxrwxr-x 23 smarton smarton 4096 Dec 14 12:45 /mnt/raid/smarton/fasth3-t1792
+== processes of anyone naming it (command line)
+naming count=0
+== our own processes: working folder or open files inside
+own users count=0
+== other accounts: readable working folders inside
+any-account cwd count=0 (unreadable ones of other accounts are not counted)
+== keep lists
+keep files naming it=0
+== ownership, links, mounts (find -xdev, no following of links)
+entries=71574 not-ours=0
+bytes=9359929046
+symlinks=72
+symlinks leading outside:
+  /mnt/raid/smarton/fasth3-t1792/model/vae -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae
+  /mnt/raid/smarton/fasth3-t1792/model/scheduler -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/scheduler
+  /mnt/raid/smarton/fasth3-t1792/model/audio_scheduler -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_scheduler
+  /mnt/raid/smarton/fasth3-t1792/model/audio_vae -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_vae
+  /mnt/raid/smarton/fasth3-t1792/model/tokenizer -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/tokenizer
+  /mnt/raid/smarton/fasth3-t1792/model/processor -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/processor
+  /mnt/raid/smarton/fasth3-t1792/model/model_index.json -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/model_index.json
+  /mnt/raid/smarton/fasth3-t1792/weights -> /mnt/raid/smarton/fasth3-c21u08/models/flash/fl2va_bf16
+  /mnt/raid/smarton/fasth3-t1792/venv/bin/python -> /usr/bin/python3.10
+  /mnt/raid/smarton/fasth3-t1792/venv/bin/python3.10 -> python
+  /mnt/raid/smarton/fasth3-t1792/venv/bin/python3 -> python
+hard links >1 (files): 44298
+mount points at or under it:
+dirs on another device: 0 (n/a)
+device of top=66304; dirs with other device=0
+top level:
+total 132
+drwxrwxr-x 23 smarton smarton  4096 Dec 14 12:45 .
+drwxr-xr-x 27 smarton smarton  4096 Dec 16 21:08 ..
+-rw-rw-r--  1 smarton smarton   169 Dec 14 08:18 CLAIM.txt
+-rw-rw-r--  1 smarton smarton 12656 Dec 14 00:12 MANIFEST.sha256
+-rw-rw-r--  1 smarton smarton  1092 Dec 14 00:18 SHA256SUMS.fl2va_bf16.used
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 07:07 bin
+drwxrwxr-x  3 smarton smarton  4096 Dec 14 12:08 cmp
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 06:14 detach
+drwxrwxr-x  4 smarton smarton  4096 Dec 14 00:47 dev
+drwxrwxr-x  6 smarton smarton  4096 Dec 14 00:59 dev-out
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 12:28 flick
+-rw-rw-r--  1 smarton smarton   773 Dec 14 12:00 guard-fl.log
+-rw-rw-r--  1 smarton smarton   161 Dec 14 08:18 guard-text.log
+-rw-rw-r--  1 smarton smarton     0 Dec 14 00:18 hash-flash.log
+-rw-rw-r--  1 smarton smarton     0 Dec 14 00:18 hash-h3.log
+drwxrwxr-x  2 smarton smarton  4096 Dec 13 23:37 home
+drwxrwxr-x  2 smarton smarton  4096 Dec 13 23:36 in
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 00:20 model
+drwxrwxr-x  2 smarton smarton  4096 Dec 13 23:36 noise-fl-s42
+drwxrwxr-x  2 smarton smarton  4096 Dec 13 23:36 noise-text-s42
+drwxrwxr-x  3 smarton smarton  4096 Dec 14 12:00 ref-fl-s42
+drwxrwxr-x  3 smarton smarton  4096 Dec 14 11:20 ref-fl-s42-f4
+drwxrwxr-x  3 smarton smarton  4096 Dec 14 03:45 ref-text-s42
+drwxrwxr-x  3 smarton smarton  4096 Dec 14 06:14 ref-text-s42-f4
+drwxrwxr-x  3 smarton smarton  4096 Dec 14 08:18 ref-text-s42-f4-bf16
+drwxrwxr-x  2 smarton smarton  4096 Dec 13 23:37 run
+drwxrwxr-x  4 smarton smarton  4096 Dec 13 23:36 seed
+-rw-rw-r--  1 smarton smarton   120 Dec 14 00:20 setup.ok
+drwxrwxr-x  3 smarton smarton  4096 Dec  7 19:09 src-flash
+== disk
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/nvme5n1    880G  672G  209G  77% /mnt/raid
+223392100352
+== lane folder t1847
+total 16
+drwxrwxr-x  3 smarton smarton 4096 Dec 15 22:31 .
+drwxrwxr-x 48 smarton smarton 4096 Dec 16 21:12 ..
+-rw-rw-r--  1 smarton smarton   65 Dec 14 06:45 job.env
+drwxrwxr-x  5 smarton smarton 4096 Dec 15 18:54 tree-bd5ff4ccf50e
+CHECK-END
