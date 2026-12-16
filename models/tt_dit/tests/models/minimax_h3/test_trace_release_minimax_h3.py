@@ -184,6 +184,7 @@ def test_the_first_request_of_a_condition_video_buffer_on_a_warm_rung_runs_untra
     """A model with a short buffer has two: the long one can first be asked for at a rung whose traces a short
     reference captured. That request binds it and compiles its programs, the refresh copy among them, untraced."""
     monkeypatch.delenv(pm._RECAPTURE_KEEPS_AUDIO_ENV, raising=False)
+    monkeypatch.delenv(pm._CONDITION_SHORT_ENV, raising=False)
     monkeypatch.setattr(pm, "ttnn", MagicMock())
     stub, bound, traced = MagicMock(), MagicMock(), []
 

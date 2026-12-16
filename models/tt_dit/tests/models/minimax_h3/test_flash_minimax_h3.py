@@ -1002,6 +1002,7 @@ def test_the_text_rung_73728_serves_only_the_10_s_request_it_was_measured_on(mon
 
 
 def test_flash_uploads_a_short_reference_at_its_short_rows(monkeypatch):
+    monkeypatch.delenv(pm._CONDITION_SHORT_ENV, raising=False)
     short, cap = object(), object()
     fake = SimpleNamespace(
         _tt_cond_video=cap,
