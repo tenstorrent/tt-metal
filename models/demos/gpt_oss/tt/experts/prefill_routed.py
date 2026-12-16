@@ -67,6 +67,7 @@ from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from ..batched_prefill import batched_reduce_links, per_user_reduce, ring_reduce_scatter
 from .combine import post_combine_reduce as combine_reduce
+from .combine.fused_rs import post_combine_reduce_rs as combine_reduce_rs
 from .prefill_routed_placement import ROUTED_EXPERT_PLACEMENT, ROUTED_EXPERT_PLACEMENT_DEVICES
 from .routed_ffn import unified_routed_expert_moe as routed_ffn_moe
 from .tp_route import TpRoute
@@ -283,7 +284,7 @@ def pcr_out():
 def fuse_rs_min():
     """URX_FUSE_RS_MIN (tokens, default 0 = off): from this batch-1 sequence length on, a sequence-parallel (scatter)
     prefill whose combine is one block runs the combine fused with the ring reduce-scatter of its output in one
-    program (ttnn.experimental.deepseek_prefill.post_combine_reduce with URX_FUSE_RS=1: the combine produces the row
+    program (combine/fused_rs.py, the model's own generic_op op: the combine produces the row
     slices in the order the ring reads them and signals each finished slice). Bit-exact vs combine +
     ring_reduce_scatter."""
     return int(os.environ.get("URX_FUSE_RS_MIN", "0") or "0")
@@ -1587,27 +1588,22 @@ class RoutedPrefillExperts:
                 block = [_row_view(pos_tm, 0, s, e - s), _row_view(w_rm, 0, s, e - s), _row_view(idx_rm, 1, s, e - s)]
             (pos_s, _), (w_s, _), (idx_s, _) = block
             if fuse_rs is not None:
-                # URX_FUSE_RS: the ttnn op reads it (and its axis / links / chunks_per_sync) on each call
+                # URX_FUSE_RS_MIN: the combine fused with the ring reduce-scatter (combine/fused_rs.py)
                 assert s == 0 and e == C and out is None and reduce_block is None and same_dtype
                 f_axis, f_links = fuse_rs
-                os.environ.update(
-                    URX_FUSE_RS="1", URX_FUSE_RS_AXIS=str(f_axis), URX_FUSE_RS_LINKS=str(f_links), URX_FUSE_RS_CPS="128"
-                )
-                try:
-                    pieces.append(
-                        ttnn.experimental.deepseek_prefill.post_combine_reduce(
-                            out_rm,
-                            w_s,
-                            idx_s,
-                            self.dispatch_table,
-                            expert_dim=1,
-                            output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                            combine_row_index=pos_s,
-                            skip_row=consts["spare"],
-                        )
+                pieces.append(
+                    combine_reduce_rs(
+                        out_rm,
+                        w_s,
+                        idx_s,
+                        self.dispatch_table,
+                        pos_s,
+                        skip_row=consts["spare"],
+                        cluster_axis=f_axis,
+                        num_links=f_links,
+                        chunks_per_sync=128,
                     )
-                finally:
-                    os.environ["URX_FUSE_RS"] = "0"
+                )
                 continue
             if out is not None and same_dtype and reduce_block is None and pcr_out():
                 combine_reduce(

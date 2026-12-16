@@ -8,12 +8,8 @@
 
 #include "post_combine_reduce_device_operation.hpp"
 
-#include <cstdlib>
-#include <string>
-
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/device_operation.hpp"
-#include "ttnn/operations/ccl/ccl_common.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce {
 
@@ -45,26 +41,6 @@ void PostCombineReduceDeviceOperation::validate_on_program_cache_hit(
         TT_FATAL(
             expert_dispatch_table->storage_type() == StorageType::DEVICE, "expert_dispatch_table must be on device");
         TT_FATAL(expert_dispatch_table->is_allocated(), "expert_dispatch_table must have a buffer");
-    }
-
-    if (tensor_args.output_tensor.has_value()) {
-        const auto& o = *tensor_args.output_tensor;
-        TT_FATAL(
-            o.storage_type() == StorageType::DEVICE && o.is_allocated(), "output_tensor must be allocated on device");
-        TT_FATAL(o.layout() == Layout::TILE, "output_tensor must be TILE layout");
-        TT_FATAL(o.dtype() == combine_output.dtype(), "output_tensor dtype must match combine_output dtype");
-        const ttnn::Shape cs = logical_combine_shape(tensor_args);
-        const uint32_t emb = cs[-1];
-        uint64_t rows = 1;
-        for (uint32_t i = 0; i + 1 < cs.rank(); ++i) {
-            if (i != operation_attributes.expert_dim) {
-                rows *= cs[i];
-            }
-        }
-        const auto& os = o.logical_shape();
-        TT_FATAL(os[-1] == emb, "output_tensor last dim {} must be {}", os[-1], emb);
-        TT_FATAL(
-            o.logical_volume() == rows * emb, "output_tensor volume {} must be {}", o.logical_volume(), rows * emb);
     }
 
     if (tensor_args.combine_row_index.has_value()) {
@@ -170,19 +146,8 @@ void PostCombineReduceDeviceOperation::validate_on_program_cache_miss(
     }
 }
 
-PostCombineReduceDeviceOperation::program_factory_t PostCombineReduceDeviceOperation::select_program_factory(
-    const operation_attributes_t& operation_attributes, const tensor_args_t&) {
-    if (operation_attributes.fuse_rs) {
-        return PostCombineReduceRsProgram{};
-    }
-    return PostCombineReduceProgramFactory{};
-}
-
-PostCombineReduceDeviceOperation::spec_return_value_t PostCombineReduceDeviceOperation::compute_output_specs(
+tt::tt_metal::TensorSpec PostCombineReduceDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
-    if (tensor_args.output_tensor.has_value()) {
-        return {tensor_args.output_tensor->tensor_spec()};
-    }
     const ttnn::Tensor& combine_output = tensor_args.combine_output;
     const ttnn::Shape input_shape = logical_combine_shape(tensor_args);
 
@@ -201,48 +166,23 @@ PostCombineReduceDeviceOperation::spec_return_value_t PostCombineReduceDeviceOpe
     const tt::tt_metal::MemoryConfig& output_memory_config = operation_attributes.output_memory_config;
 
     // Use TILE layout for hardware tilization output
-    if (!operation_attributes.fuse_rs) {
-        return {tt::tt_metal::TensorSpec(
-            output_shape,
-            tt::tt_metal::TensorLayout(
-                combine_output.dtype(), tt::tt_metal::PageConfig(Layout::TILE), output_memory_config))};
-    }
-    // fuse_rs: [S, H] combine rows as [1, 1, S, H] (DRAM, the reduce-scatter input), the ring intermediate (same
-    // spec), and the reduce-scatter output [1, 1, S / N, H] in output_memory_config.
-    TT_FATAL(output_shape.rank() == 2, "fuse_rs: combine output must be [tokens, emb], got {}", output_shape);
-    const uint32_t S = output_shape[0];
-    const uint32_t H = output_shape[1];
-    const uint32_t ring = ::ttnn::ccl::get_topological_dimension(combine_output, operation_attributes.rs_cluster_axis);
-    TT_FATAL(ring == 4 && S % (32 * ring) == 0, "fuse_rs: needs a ring of 4 and S % 128 == 0 (ring {}, S {})", ring, S);
-    const auto dram =
-        tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM);
-    const auto layout = [&](const tt::tt_metal::MemoryConfig& m) {
-        return tt::tt_metal::TensorLayout(combine_output.dtype(), tt::tt_metal::PageConfig(Layout::TILE), m);
-    };
-    return {
-        tt::tt_metal::TensorSpec(ttnn::Shape({1, 1, S, H}), layout(dram)),
-        tt::tt_metal::TensorSpec(ttnn::Shape({1, 1, S, H}), layout(dram)),
-        tt::tt_metal::TensorSpec(ttnn::Shape({1, 1, S / ring, H}), layout(output_memory_config)),
-    };
+    return tt::tt_metal::TensorSpec(
+        output_shape,
+        tt::tt_metal::TensorLayout(
+            combine_output.dtype(), tt::tt_metal::PageConfig(Layout::TILE), output_memory_config));
 }
 
-PostCombineReduceDeviceOperation::tensor_return_value_t PostCombineReduceDeviceOperation::create_output_tensors(
+ttnn::Tensor PostCombineReduceDeviceOperation::create_output_tensors(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
-    if (tensor_args.output_tensor.has_value()) {
-        return {*tensor_args.output_tensor};
-    }
-    std::vector<ttnn::Tensor> out;
-    for (const auto& spec : compute_output_specs(operation_attributes, tensor_args)) {
-        out.push_back(create_device_tensor(spec, tensor_args.combine_output.device()));
-    }
-    return out;
+    const auto output_spec = compute_output_specs(operation_attributes, tensor_args);
+    return create_device_tensor(output_spec, tensor_args.combine_output.device());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce
 
 namespace ttnn::prim {
 
-std::vector<ttnn::Tensor> post_combine_reduce(
+ttnn::Tensor post_combine_reduce(
     const ttnn::Tensor& combine_output,
     const ttnn::Tensor& weights,
     const std::optional<ttnn::Tensor>& indices,
@@ -250,29 +190,13 @@ std::vector<ttnn::Tensor> post_combine_reduce(
     uint32_t expert_dim,
     const tt::tt_metal::MemoryConfig& output_memory_config,
     const std::optional<ttnn::Tensor>& combine_row_index,
-    uint32_t skip_row,
-    const std::optional<ttnn::Tensor>& output_tensor) {
+    uint32_t skip_row) {
     namespace pcr = ttnn::operations::experimental::deepseek_prefill::post_combine_reduce;
     using OperationType = pcr::PostCombineReduceDeviceOperation;
 
-    pcr::PostCombineReduceParams params{expert_dim, output_memory_config, skip_row};
-    // URX_FUSE_RS=1 fuses the ring reduce-scatter of the output (see PostCombineReduceParams::fuse_rs);
-    // URX_FUSE_RS_AXIS / _LINKS / _CPS set its cluster axis (1), links (2) and chunks_per_sync (0: default).
-    if (const char* f = std::getenv("URX_FUSE_RS");
-        f != nullptr && std::string(f) == "1" && !output_tensor.has_value()) {
-        auto env_u32 = [](const char* name, uint32_t dflt) {
-            const char* v = std::getenv(name);
-            return v ? static_cast<uint32_t>(std::stoul(v)) : dflt;
-        };
-        params.fuse_rs = 1;
-        params.rs_cluster_axis = env_u32("URX_FUSE_RS_AXIS", 1);
-        params.rs_num_links = env_u32("URX_FUSE_RS_LINKS", 2);
-        params.rs_chunks_per_sync = env_u32("URX_FUSE_RS_CPS", 0);
-    }
     return ttnn::device_operation::launch<OperationType>(
-        params,
-        pcr::PostCombineReduceInputs{
-            combine_output, weights, indices, expert_dispatch_table, combine_row_index, output_tensor});
+        pcr::PostCombineReduceParams{expert_dim, output_memory_config, skip_row},
+        pcr::PostCombineReduceInputs{combine_output, weights, indices, expert_dispatch_table, combine_row_index});
 }
 
 }  // namespace ttnn::prim

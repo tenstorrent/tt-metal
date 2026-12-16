@@ -389,33 +389,6 @@ void kernel_main() {
                 slice_idx = (uint32_t)slice_idx - ring_size;
             }
             const uint32_t slice_base = slice_base_tile_id(slice_idx);
-#ifdef FC_SLICE_WAIT
-            // FC_SLICE_WAIT (post_combine_reduce with URX_FUSE_RS; undefined otherwise): the combine produces this
-            // device's slices in the order my+2, my+1, my+3, my, and each of its FC_SLICE_WAIT cores adds 1 to this
-            // semaphore per finished slice. Before this step reads its local input for slice_idx, wait until every core
-            // finished that slice.
-            static_assert(fuse_op, "FC_SLICE_WAIT needs the fused-op receiver");
-            static_assert(ring_size == 4, "FC_SLICE_WAIT slice order is written for a ring of 4");
-            {
-                const uint32_t rel = ((uint32_t)slice_idx + ring_size - my_chip_id) % ring_size;
-                // Part p (rank p + 1) has its own semaphore, which reaches FC_SLICE_WAIT when every combine core
-                // finished part p. Slices are produced in rank order, so waiting for this slice's part suffices.
-                const uint32_t sems[4] = {
-                    matmul_receiver.signal_op_semaphore_id,
-                    (uint32_t)(FC_SEM_P1),
-                    (uint32_t)(FC_SEM_P2),
-                    (uint32_t)(FC_SEM_P3)};
-#ifdef FC_SLICE_WAIT_ALL
-                for (uint32_t q = 0; q < 4; ++q) {
-                    Semaphore<>(sems[q]).wait_min((uint32_t)(FC_SLICE_WAIT));
-                }
-                (void)rel;
-#else
-                const uint32_t rank = rel == 2 ? 1u : (rel == 1 ? 2u : (rel == 3 ? 3u : 4u));
-                Semaphore<>(sems[rank - 1]).wait_min((uint32_t)(FC_SLICE_WAIT));
-#endif
-            }
-#endif
 
             // address incrementer for input_tensor; the staged partial sums are addressed by
             // interm_source, whose layout depends on contiguous_interm.
@@ -436,7 +409,6 @@ void kernel_main() {
             for (uint32_t u = t_unit_start; u < t_unit_end; ++u) {
                 const uint32_t b = u / slice_C;
                 const uint32_t c = u % slice_C;
-#ifndef FC_SLICE_WAIT
                 if constexpr (fuse_op) {
                     // The fused producer releases batches in order and every unit is first touched in step
                     // 0. The wait is a wait_min, so repeating it for each unit of a batch costs nothing.
@@ -444,7 +416,6 @@ void kernel_main() {
                         matmul_receiver.wait_for_matmul_batch(b);
                     }
                 }
-#endif
                 // reset addr counters
                 input_tile_id_start = slice_base + b * input_batch_num_pages + c * input_channel_num_pages;
                 input_pages_read_in_row = start_pages_read_in_row;
