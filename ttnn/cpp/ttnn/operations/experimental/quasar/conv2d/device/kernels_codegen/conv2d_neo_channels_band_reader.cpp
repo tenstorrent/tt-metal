@@ -24,6 +24,12 @@
 // last push of what is left of the ring: the zeros, a last partial row-pair (the last tile-row of a cluster with an
 // odd count of them, or one the input ends in), and the row-pairs this cluster does not have (a pad of the wave has
 // none). Every NoC read carries a user id 1 .. 7 (the weight reader's are id 0), handed back as 0 at the end.
+//
+// The band in place (CONV2D_NEO_CHANNELS_BAND_IN_PLACE, the host's Plan::band_in_place): the op uploaded the input with
+// one shard a cluster, the cluster's own sticks back to back, and cb_band is that shard (borrowed). This hart hands the
+// ring over whole at its start and reads nothing. The input's positions are whole tile-rows (the host's
+// Plan::band_shard_local), so every tile-row the cluster has is whole in its shard; the entries of the ring past the
+// cluster's last tile-row (the plan's last cluster may have fewer than the others) are read by no NEO.
 
 #include <cstdint>
 
@@ -50,6 +56,13 @@ void kernel_main() {
     constexpr uint32_t ahead = get_arg(args::units_ahead);  // row-pairs in flight at once, an id each
     static_assert(ahead >= 1 && ahead <= 7, "a row-pair in flight has a user transaction id of its own, 1 .. 7");
 
+#ifdef CONV2D_NEO_CHANNELS_BAND_IN_PLACE
+    // The band in place: the ring is the cluster's shard of the input, handed over whole. Nothing is read.
+    DataflowBuffer band(dfb::cb_band);
+    Noc noc;
+    band.reserve_back(band_entries);
+    band.push_back(band_entries);
+#else
     const uint32_t band_lo = get_arg(args::band_lo);
     const uint32_t band_count = get_arg(args::band_count);
     const uint32_t hi = band_lo + band_count;
@@ -115,6 +128,7 @@ void kernel_main() {
     if (pushed * unit_entries < band_entries) {
         band.push_back(band_entries - pushed * unit_entries);
     }
+#endif
     // Hand the hart back with id 0 in its tag register.
     noc_async_read_set_trid(0, noc.get_noc_id());
 }

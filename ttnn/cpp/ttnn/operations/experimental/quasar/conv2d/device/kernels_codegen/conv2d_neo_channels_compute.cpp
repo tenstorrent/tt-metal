@@ -11,7 +11,8 @@
 // ring filled once by conv2d_neo_channels_band_reader.cpp, row-pair by row-pair in order) is the sticks of its
 // tile-rows back to back, and window tile (tile-row r, K tile k) is UNPACR_TILIZE straight from it at stick 32 r, tile
 // column k, row pitch one stick: no gather, no tilize, no window ring a NEO. The first pass waits for the sticks of the
-// row-pair it is about to start, not for the whole band.
+// row-pair it is about to start, not for the whole band. With the band in place (the host's Plan::band_in_place)
+// cb_band is the cluster's own shard of the input, which the band reader's hart hands over whole at its start.
 //
 // A NEO's work is PASSES of R tile-rows x N_sub channel tiles: R x N_sub accumulators in DEST over the whole K, the
 // snake product with walks A and B in turn (the op's one-entry fused two-tile-row unit, conv2d_compute.cpp,
@@ -25,7 +26,12 @@
 // under the later shares, and the tail after the last share is what is left of the last pass group, not every pass but
 // the first (the K-major slice of the M-dealt unit needs the LAST share for its first pass).
 //
-// The WIDE pass: R = DEST / 2 tile-rows (all of a cluster that has no more), N_sub = 2. The snake is the same path
+// The WIDE pass: N_sub = 2 and R = DEST / 2 tile-rows (all of a cluster that has no more), where DEST is what a pass
+// has of the double-buffered register; or R = every tile-row of the cluster, where they fit the single-buffered
+// register and not half of it (the host's Plan::dest_whole, which builds the NEOs with a single-buffered DEST and the
+// band in place: five to eight tile-rows a cluster, a 16-bit accumulator). The cluster is then ONE pass group of one
+// pass each: it walks every tile-row for each K tile, so it has no second pass that waits for the first to leave
+// DEST, and its math thread waits for the packer only once, at its end. The snake is the same path
 // turned: a K tile's 2 R products walk the R x 2 accumulators so that consecutive products share one operand and the
 // fresh side alternates (walk A: (0,0) (1,0) (1,1) (2,1) (2,0) (3,0) (3,1) (0,1), the window fresh at the odd products;
 // walk B: (0,0) (0,1) (1,1) (1,0) (2,0) (2,1) (3,1) (3,0), the weight), 2 R + 1 tile loads for 2 R products, both
@@ -36,7 +42,8 @@
 // where a second row-pair can only start once the first has left DEST, i.e. after the whole slice; (3) with N_neo > 2
 // pass g needs exactly 1 / P of the slice (P = N_neo / 2 groups), so nothing but the last group's last share is left
 // after the wave. A cluster's last pass holds what its passes of R leave: one row-pair of a cluster of row-pairs (the
-// 2 x 2 snake, the same code at two rows), any count below R of a cluster dealt single tile-rows. Three tile-rows are a
+// 2 x 2 snake, the same code at two rows), any count below R of a cluster dealt single tile-rows (so does the one pass
+// of the plan's last cluster, which may hold fewer tile-rows than the others). Three tile-rows are a
 // snake of six products with a walk A of their own (THREE_ROWS_WALK_A below); one tile-row, which a cluster of 4 n + 1
 // tile-rows is left with, is two products on one window tile.
 //
@@ -133,12 +140,17 @@ constexpr bool walk_is_snake() {
     return true;
 }
 
+// The most products of a walk: the accumulators of a single-buffered DEST with a 16-bit accumulator. The walks' loops
+// are unrolled whole (the count of their unroll pragmas).
+constexpr uint32_t WALK_MOST_PRODUCTS = 16;
+
 template <uint32_t rows, uint32_t n_b, bool walk_a>
 ALWI void math_walk() {
     static_assert(rows == 2 || n_b == 2, "the snake alternates along a side of two");
     static_assert((walk_is_snake<rows, n_b, walk_a>()), "the walk does not take every accumulator once as a snake");
     constexpr uint32_t P = rows * n_b;
-#pragma GCC unroll 8
+    static_assert(P <= WALK_MOST_PRODUCTS, "a walk's products are unrolled whole");
+#pragma GCC unroll 16
     for (uint32_t j = 0; j < P; ++j) {
         const uint32_t i = walk_row<rows, n_b, walk_a>(j);
         const uint32_t d = walk_col<rows, n_b, walk_a>(j);
@@ -162,6 +174,7 @@ ALWI void unpack_walk(uint32_t win0, uint32_t w0, uint32_t s_wt) {
     static_assert(rows == 2 || n_b == 2, "the snake alternates along a side of two");
     static_assert((walk_is_snake<rows, n_b, walk_a>()), "the walk does not take every accumulator once as a snake");
     constexpr uint32_t P = rows * n_b;
+    static_assert(P <= WALK_MOST_PRODUCTS, "a walk's products are unrolled whole");
     constexpr uint32_t tile_row = 32 * get_arg(args::in_c_tiles);  // a tile-row of the band, in L1 rows one tile wide
     if constexpr (walk_a) {
         mm_tilize_in0_unpack_in0(dfb::cb_band, win0);
@@ -170,7 +183,7 @@ ALWI void unpack_walk(uint32_t win0, uint32_t w0, uint32_t s_wt) {
         mm_tilize_in0_unpack_in1(dfb::cb_weight, w0);
         mm_tilize_in0_unpack_in0(dfb::cb_band, win0);
     }
-#pragma GCC unroll 8
+#pragma GCC unroll 16
     for (uint32_t j = 1; j < P; ++j) {
         const uint32_t i = walk_row<rows, n_b, walk_a>(j);
         const uint32_t d = walk_col<rows, n_b, walk_a>(j);

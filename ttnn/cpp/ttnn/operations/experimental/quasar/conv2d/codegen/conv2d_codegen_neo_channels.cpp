@@ -225,7 +225,44 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     }
 
     tt::tt_metal::Group<DataflowBufferSpec> dfbs;
-    dfbs.push_back(neo_channels_ring("cb_band", plan.band_entries(), input.dtype()));
+    // The band: staged into a ring by the band reader, or in place (Plan::band_in_place): cb_band is then the
+    // cluster's own shard of the input, which the band reader's hart pushes whole and reads nothing.
+    const bool band_in_place = plan.band_in_place();
+    if (band_in_place) {
+        const auto& memory = input.memory_config();
+        TT_FATAL(
+            memory.buffer_type() == tt::tt_metal::BufferType::L1 &&
+                memory.memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED &&
+                memory.shard_spec().has_value(),
+            "NEO_CHANNELS: a band in place needs the input height-sharded in L1");
+        const auto& shard = *memory.shard_spec();
+        TT_FATAL(
+            static_cast<i64>(shard.shape[0]) == plan.rounds_per_group * plan.m_b * cg::kTile &&
+                static_cast<i64>(input.mesh_buffer().aligned_page_size()) == geo.stick_bytes(),
+            "NEO_CHANNELS: the input's shards hold {} sticks {} B apart, a band in place {} sticks of {} B",
+            shard.shape[0],
+            input.mesh_buffer().aligned_page_size(),
+            plan.rounds_per_group * plan.m_b * cg::kTile,
+            geo.stick_bytes());
+        const auto shard_cores = tt::tt_metal::corerange_to_cores(
+            shard.grid, std::nullopt, shard.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+        TT_FATAL(
+            static_cast<i64>(shard_cores.size()) >= plan.g_m,
+            "NEO_CHANNELS: the input has {} shards, the plan's band in place {} clusters",
+            shard_cores.size(),
+            plan.g_m);
+        for (i64 m = 0; m < plan.g_m; ++m) {
+            TT_FATAL(
+                shard_cores[m] == cores[m],
+                "NEO_CHANNELS: the input's shard {} is not on the cluster that unpacks it in place",
+                m);
+        }
+    }
+    dfbs.push_back(neo_channels_ring(
+        "cb_band",
+        plan.band_entries(),
+        input.dtype(),
+        band_in_place ? std::optional<TensorParamName>(TensorParamName{"input"}) : std::nullopt));
     dfbs.push_back(neo_channels_ring("cb_weight", plan.weight_entries(), weight.dtype()));
     dfbs.push_back(neo_channels_ring("cb_out_tiles", plan.out_entries(), output.dtype(), TensorParamName{"output"}));
     if (has_bias) {
@@ -278,6 +315,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         .num_threads = neo_channels_u32(kNeoChannelsBandReaders),
     };
     band_reader.hw_config = neo_channels_explicit_sync(ttnn::create_reader_datamovement_config(), {"cb_band"});
+    if (band_in_place) {
+        band_reader.compiler_options.defines = {{"CONV2D_NEO_CHANNELS_BAND_IN_PLACE", "1"}};
+    }
     band_reader.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_band"}, "cb_band"));
     band_reader.tensor_bindings.push_back(
         {.tensor_parameter_name = TensorParamName{"input"}, .accessor_name = "input"});
@@ -455,7 +495,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         .sfpu_precision_mode =
             params.math_approx_mode ? tt::tt_metal::Precision::Approximate : tt::tt_metal::Precision::Precise,
         .enable_32_bit_dest = params.fp32_dest_acc_en,
-        .double_buffer_dest = true,
+        // a cluster's tile-rows as one pass (Plan::dest_whole) take the whole register
+        .double_buffer_dest = !plan.dest_whole(),
     };
     {
         // the head-first wave's plans wait for the slice K tile by K tile

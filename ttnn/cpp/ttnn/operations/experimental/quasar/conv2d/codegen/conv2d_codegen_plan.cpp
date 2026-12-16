@@ -61,10 +61,13 @@ constexpr double kWNocWrite = 6.0 / 32.0;
 constexpr double kWCellPass = 96.0 / 32.0;
 
 // NEO_CHANNELS deals a cluster's tile-rows in row-pairs, or one by one (kNeoChannelsSingleTileRows) where that leaves
-// its busiest cluster fewer of them: its passes are then two channel tiles wide and hold more than a row-pair, and the
-// last pass of a cluster holds what the full passes leave, down to one tile-row.
+// its busiest cluster fewer of them: its passes are then kNeoChannelsWidePassTiles channel tiles wide and hold more
+// than a row-pair, and the last pass of a cluster holds what the full passes leave, down to one tile-row. A cluster's
+// single tile-rows that fit the whole DEST, and not the half a double-buffered DEST gives a pass, are one pass on a
+// single-buffered DEST (Plan::dest_whole).
 constexpr i64 kNeoChannelsUnitTileRows = 2;
 constexpr i64 kNeoChannelsSingleTileRows = 1;
+constexpr i64 kNeoChannelsWidePassTiles = 2;
 // NEO_CHANNELS cuts the output's channel tiles into at most this many N groups: a cluster takes one N group's channel
 // tiles of its tile-rows, so its weight slice is that part of the whole, and only N group 0's clusters hold the output.
 constexpr i64 kNeoChannelsMaxChannelGroups = 2;
@@ -322,7 +325,10 @@ std::vector<i64> neo_channels_head_cut(const std::vector<i64>& rows, i64 group, 
     return out;
 }
 
+// The accumulators a pass has in a double-buffered DEST (the packer takes one half while the math thread fills the
+// other), and in a single-buffered one.
 i64 dest_tiles(bool fp32_dest_acc_en) { return fp32_dest_acc_en ? 4 : 8; }
+i64 dest_whole_tiles(bool fp32_dest_acc_en) { return 2 * dest_tiles(fp32_dest_acc_en); }
 
 // The largest divisor of `n` that is at most `cap` (at least 1).
 i64 largest_divisor_at_most(i64 n, i64 cap) {
@@ -757,7 +763,7 @@ bool Plan::mb2() const {
 i64 Plan::n_sub() const {
     if (kind == PlanKind::NeoChannels) {
         if (m_b == kNeoChannelsSingleTileRows || pass_rows() > m_b) {
-            return 2;
+            return kNeoChannelsWidePassTiles;
         }
         return largest_divisor_at_most(n_neo(), dest_tiles(geo.fp32_dest_acc_en) / m_b);
     }
@@ -1123,6 +1129,18 @@ i64 Plan::band_bytes() const {
     }
 }
 
+bool Plan::band_shard_local() const {
+    const Geometry& g = geo;
+    // The op uploads the input itself, a shard a cluster of exactly the cluster's sticks, each a stick's bytes apart;
+    // the positions are whole tile-rows, so the last shard ends on a tile-row too; and one N group, where every
+    // cluster holds a shard.
+    return kind == PlanKind::NeoChannels && g_n == 1 && g.host_upload == HostUpload::L1Shards &&
+           g.source == Source::Shard && !g.tiled && g.m() % kTile == 0 && g.in_pitch == g.stick_bytes() &&
+           g.in_shard_rows == rounds_per_group * m_b * kTile && g.in_shard_bytes == band_entries() * g.tile_bytes;
+}
+
+bool Plan::band_in_place() const { return dest_whole(); }
+
 i64 Plan::band_staged_bytes() const {
     i64 sticks = 0;
     for (i64 m = 0; m < g_m; ++m) {
@@ -1145,7 +1163,9 @@ i64 Plan::ring_bytes() const {
                    geo.tile_bytes *
                        (window_tiles_entries() + window_tiles_hi_entries() + weight_entries() + weight_hi_entries() +
                         bias + out_entries() + band_rows_entries() + band_tiles_entries());
-        case PlanKind::NeoChannels: return band_bytes() + geo.tile_bytes * (weight_entries() + bias);
+        case PlanKind::NeoChannels:
+            // With the band in place cb_band is the input's shard, which footprint_bytes counts itself.
+            return (band_in_place() ? 0 : band_bytes()) + geo.tile_bytes * (weight_entries() + bias);
         case PlanKind::Ksplit: return geo.tile_bytes * (weight_entries() + bias + send_entries() + send_entries() + 1);
         case PlanKind::Planes: return geo.tile_bytes * (weight_entries() + weight_hi_entries() + bias + out_entries());
         case PlanKind::Pad: return band_bytes() + geo.tile_bytes * (weight_entries() + bias + out_entries());
@@ -1387,7 +1407,7 @@ i64 Plan::pass_rows() const {
     const i64 rows = rounds_per_group * m_b;
     const i64 dest = dest_tiles(geo.fp32_dest_acc_en);
     if (kind == PlanKind::NeoChannels && m_b == kNeoChannelsSingleTileRows) {
-        return std::min(rows, dest / 2);
+        return dest_whole() ? rows : std::min(rows, dest / kNeoChannelsWidePassTiles);
     }
     if (rows <= m_b || n_neo() % 2) {
         return m_b;
@@ -1397,6 +1417,26 @@ i64 Plan::pass_rows() const {
     }
     const i64 pair_sub = largest_divisor_at_most(n_neo(), dest / m_b);
     return 2 * m_b * 2 <= dest && m_b * pair_sub * 2 <= dest ? 2 * m_b : m_b;
+}
+
+bool Plan::dest_whole() const {
+    if (kind != PlanKind::NeoChannels || m_b != kNeoChannelsSingleTileRows || n_neo() % kNeoChannelsWidePassTiles) {
+        return false;
+    }
+    // Not with a 32-bit accumulator (three or four tile-rows a cluster would fit its single-buffered DEST): such a
+    // call keeps its passes on a double-buffered DEST.
+    if (geo.fp32_dest_acc_en) {
+        return false;
+    }
+    // The one pass walks every tile-row of the cluster for each K tile, so it starts when the cluster's whole band is
+    // there: only with the band in place, which is there from the start.
+    if (!band_shard_local()) {
+        return false;
+    }
+    // More accumulators than a pass has in a double-buffered DEST (fewer are one pass there), no more than the
+    // single-buffered DEST holds.
+    const i64 accumulators = rounds_per_group * m_b * kNeoChannelsWidePassTiles;
+    return accumulators > dest_tiles(geo.fp32_dest_acc_en) && accumulators <= dest_whole_tiles(geo.fp32_dest_acc_en);
 }
 
 i64 Plan::passes() const { return kind == PlanKind::NeoChannels ? n_neo() / n_sub() : n_b() / n_sub(); }
@@ -1429,10 +1469,15 @@ double Plan::land() const {
     const Geometry& g = geo;
     switch (kind) {
         case PlanKind::NeoChannels: {
+            // The rank counts a band in place as one staged, and of the one pass on a single-buffered DEST the
+            // tile-rows a pass has on a double-buffered one: the plan is ranked as the same cut in passes on half of
+            // DEST, so which cut the rule takes for a call does not depend on whether its tile-rows are then one pass.
             const double band =
                 static_cast<double>(band_sticks() * g.stick_bytes()) / static_cast<double>(g.tile_bytes);
+            const i64 first_rows =
+                dest_whole() ? dest_tiles(g.fp32_dest_acc_en) / kNeoChannelsWidePassTiles : pass_rows();
             const double first = std::min(
-                band, static_cast<double>(pass_rows() * kTile * g.stick_bytes()) / static_cast<double>(g.tile_bytes));
+                band, static_cast<double>(first_rows * kTile * g.stick_bytes()) / static_cast<double>(g.tile_bytes));
             const i64 wave = g.k_t() * n_b() + (g.has_bias ? n_b() : 0);
             return (n_neo() >= 2 ? std::max(band, first + static_cast<double>(wave))
                                  : band + static_cast<double>(wave)) *
@@ -2424,10 +2469,14 @@ bool neo_channels_reason(const Geometry& geo) {
 }
 
 // Whether a plan that deals single tile-rows is one the kernel runs and the rule lists: an odd count of them a
-// cluster (an even count is whole row-pairs: the row-pair plan), in passes two channel tiles wide that hold more than
-// a row-pair (three tile-rows a cluster at least, and a DEST that holds more than two of them two channel tiles wide).
+// cluster, or any count that is one pass on a single-buffered DEST (Plan::dest_whole); any other even count is whole
+// row-pairs, the row-pair plan. Its passes are kNeoChannelsWidePassTiles channel tiles wide and hold more than a
+// row-pair (three tile-rows a cluster at least, and a DEST that holds more than two of them that wide).
 bool neo_channels_single_rows(const Plan& plan) {
-    if (plan.rounds_per_group % 2 == 0 || plan.n_neo() % 2) {
+    if (plan.n_neo() % kNeoChannelsWidePassTiles) {
+        return false;
+    }
+    if (plan.rounds_per_group % 2 == 0 && !plan.dest_whole()) {
         return false;
     }
     return plan.pass_rows() > kNeoChannelsUnitTileRows;

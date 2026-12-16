@@ -291,6 +291,13 @@ struct Plan {
     // The most tile-rows a pass holds in DEST (a base plan: its unit's, or with the window in place its pass's; where
     // it deals cells, the most tile-rows a pass's cells lie on)
     i64 pass_rows() const;
+    // NEO_CHANNELS: the cluster's single tile-rows are one pass on a single-buffered DEST, which holds twice the
+    // accumulators a pass has on a double-buffered one (the math thread then waits for the packer at the pass's end;
+    // one pass has one end). Taken where the tile-rows, two channel tiles wide, fit the whole DEST and not its half,
+    // with a 16-bit accumulator and the band in place (band_shard_local): the pass walks every tile-row for each K
+    // tile, so it needs the whole band from its start. Five to eight tile-rows a cluster; a 32-bit accumulator keeps
+    // its passes on a double-buffered DEST.
+    bool dest_whole() const;
     i64 passes() const;
     // The tile-rows a pass group's passes cover: a NEO's run in a base plan, else the cluster's
     i64 pass_tile_rows() const;
@@ -315,6 +322,13 @@ struct Plan {
     i64 band_unit_entries() const;
     // The plan stages its clusters' bands from the input's shards (the shard-local placement, shard_local_cores)
     bool band_from_shards() const { return kind == PlanKind::NeoChannels; }
+    // NEO_CHANNELS: cb_band is the cluster's own shard of the input and nothing is staged. Taken by the plans of one
+    // pass a cluster (dest_whole), which need the whole band from the start; every other plan stages its band
+    bool band_in_place() const;
+    // NEO_CHANNELS: the input's shards are the clusters' bands, what a band in place needs: the op uploads the input
+    // itself, one N group, every cluster's shard exactly its tile-rows' sticks back to back, the positions whole
+    // tile-rows
+    bool band_shard_local() const;
     // The shares of the wave a shard-local placement is made for: the head-first wave's where the plan takes it
     i64 placed_shares() const;
     // KSPLIT
