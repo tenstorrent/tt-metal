@@ -677,3 +677,9 @@ Next run (wake on `ttp detach --check tt-project/state/runs/7999/t1971-reread.rc
 6. For the final hand-off's follow-ups: default-on landings are task 1991's; policy.py:261-272 lists the start-picture
    4 + 3 LCM 10 s cell as text-only while serving sends PROMPT_KEYFRAMES=1 (check and file); fl15's read failure of run
    7971 was transient; cells left out: voice forms, old Eros (dropped 10:57 PST), the forwards arms (recipe choices).
+
+Update of 11:36 PST (yyz2-c21u08 down, ttproject handles it): after-job.sh now scores through `fasth3-score --list` (CPU
+route, no --device) and writes read/cpu-scored-<job>.txt; write 'CPU-scored: yyz2-c21u08 down' beside the VBench rows of
+j14, j15 and j16 in every note. `t1971-read-st` (old script in memory) stopped; `t1971-reread` does its read. Device
+scoring logs used in posted verdicts all ended before 11:20 PST (fl15 11:10, fl5n 11:07), so none needs a rescore for
+that reason. On CPU a clip with motion takes about 10 min: the nine-seed VBench rows will be slow.

@@ -37,7 +37,8 @@ for cell in $(ls $O | sed -n 's/^clip-\(.*\)-off-s[0-9]*\.mp4$/\1/p' | sort -u);
     || { echo "after-job: read failed for $cell"; rc=1; }
 done
 if [ -s $LIST ]; then
-  $ROOT/tt-project/harness/bin/fasth3-score --device --list $LIST; s=$?
+  $ROOT/tt-project/harness/bin/fasth3-score --list $LIST; s=$?  # CPU route since 11:36 PST 12-16: yyz2-c21u08 (device backend) is down
+  echo "CPU-scored: yyz2-c21u08 down" > $D/read/cpu-scored-$J.txt
   echo "after-job: score exit $s"; [ $s -eq 0 ] || rc=$s
 fi
 # the written lines applied mechanically and the seconds table, as files the next run reads
