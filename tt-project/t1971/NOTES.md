@@ -756,3 +756,7 @@ second-pass sound fix; where that tree returns the first pass's sound the lines 
 pass only. Said in the hand-off, with a proposed sound re-read per default-on cell after the fix lands (follow-up).
 ltx-rt at 12:23 PST has the default on for fl10 (92747ceb1666), st10 (7f6a6f2d757a), tx10 (c3aa12b56948),
 st5 (43af2ee2c2d5) and tx5 (b8e76868a126): task 1991's landings.
+
+12:27 PST (run 8056): the hand-off of run 8042 was not taken (its on_pass_cmd wrote no hand-off). Written again without
+an on_pass_cmd: the harness runs nothing on a passed probe, so the next wake runs finish-nine.sh itself (step 2 above),
+after the looks.
