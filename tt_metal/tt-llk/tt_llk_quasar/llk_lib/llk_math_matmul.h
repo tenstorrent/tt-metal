@@ -308,16 +308,6 @@ inline void _llk_math_matmul_addrmod_(
 }
 
 /**
- * @brief Programs the full-tile geometry addr-mod layout used by no-MOP matmul.
- */
-template <bool ENABLE_2X_FORMAT = false>
-inline void _llk_math_matmul_addrmod_(const MathFidelitySchedule fidelity, const std::uint8_t ct_dim, const std::uint8_t rt_dim)
-{
-    const _llk_math_matmul_execution_geometry_t geometry = _llk_math_matmul_execution_geometry_(ct_dim, rt_dim, DEFAULT_TENSOR_SHAPE, DEFAULT_TENSOR_SHAPE);
-    _llk_math_matmul_addrmod_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim, geometry);
-}
-
-/**
  * @brief Initializes addrmod for matrix multiply operation using the direct-indexing instruction variant.
  *
  * @param fidelity: Resolved source-format phase schedule.

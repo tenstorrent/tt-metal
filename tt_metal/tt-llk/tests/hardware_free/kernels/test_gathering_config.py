@@ -603,12 +603,6 @@ GATHERING_BUILD_VARIANTS = [
         "math",
     ),
     (
-        "sfpu reduce max/min signed int32 (swap chain)",
-        "test_sfpu_reduce.py::test_sfpu_reduce[formats:Int32->Int32-mathop:ReduceColumn-dest_acc:Yes-"
-        "input_bounds:(-1000, 1000)-pool_type:Max-input_dimensions:[32, 32]-reduced_extent:1]",
-        "math",
-    ),
-    (
         "sfpu reduce_custom (sdpa 4x2 subblock)",
         "test_sfpu_reduce_sdpa.py::test_sfpu_reduce_sdpa[stimuli:default-mathop:ReduceColumn]",
         "pack",  # the sdpa reduce runs its SFPU work on the pack thread

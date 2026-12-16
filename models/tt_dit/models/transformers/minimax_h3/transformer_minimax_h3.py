@@ -20,6 +20,8 @@ from ....utils.matmul import get_matmul_config, get_matmul_core_grid
 from ....utils.tensor import from_torch, pad_single
 from ....utils.tracing import StateTensor, traced_function
 from .agmm_config import AgmmMode
+from .sol_attn import MiniMaxH3SolConfig
+from .sol_prepass import SolGeometry
 from .token_refiner_minimax_h3 import MiniMaxH3TokenRefiner
 from .transformer_block_minimax_h3 import MODALITY_NUM, MiniMaxH3TransformerBlock, onehot_identity
 from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
@@ -232,6 +234,8 @@ class MiniMaxH3Transformer3DModel(Module):
         ff1_output_dtype: ttnn.DataType | None = None,
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        # Sol-Attn: every block's attention runs block-sparse; call `set_sol_request` before each request.
+        sol_config: MiniMaxH3SolConfig | None = None,
     ) -> None:
         """`dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms
         are sized for `kv_gather_capacity / sp` rows per device. Defaults to the legacy, length-keyed behaviour.
@@ -324,6 +328,16 @@ class MiniMaxH3Transformer3DModel(Module):
         )
 
         # 4. The block stack.
+        # Sol-Attn: one routing pre-pass for every block (its constants depend on the request, not the layer).
+        self.sol_config = sol_config
+        self.sol_prepass = None
+        self._sol_scale = attention_head_dim**-0.5
+        if sol_config is not None:
+            if self.sp_factor <= 1:
+                raise ValueError("Sol-Attn needs sequence parallelism: the sparse op is a ring op")
+            self.sol_prepass = sol_config.make_prepass(
+                mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=self.sp_mesh_axis
+            )
         self.transformer_blocks = ModuleList(
             [
                 MiniMaxH3TransformerBlock(
@@ -346,6 +360,8 @@ class MiniMaxH3Transformer3DModel(Module):
                     agmm_mode=agmm_mode,
                     ff1_output_dtype=ff1_output_dtype,
                     vsa_config=vsa_config,
+                    sol_config=sol_config,
+                    sol_prepass=self.sol_prepass,
                 )
                 for _ in range(num_layers)
             ]
@@ -704,6 +720,13 @@ class MiniMaxH3Transformer3DModel(Module):
         if tilerow is not None:
             ttnn.deallocate(tilerow[1])
         return hidden
+
+    def set_sol_request(self, *, padded_length: int, logical_n: int, sink_tokens: int) -> None:
+        """Prepare the Sol-Attn pre-pass for the request about to denoise: its padded and packed lengths and its
+        prefix length (rows before the video rows). A no-op while all three are unchanged."""
+        assert self.sol_prepass is not None, "set_sol_request needs a transformer built with sol_config"
+        geo = SolGeometry(shards=self.sp_factor, rows=padded_length // self.sp_factor, logical_n=logical_n)
+        self.sol_prepass.prepare(geo, sink_tokens, self._sol_scale)
 
     def set_vsa_prepass(self, prepass: VSAPrepass | None) -> None:
         """Bind one geometry's VSA pre-pass to every block (its constants are shared across layers); None is dense."""
