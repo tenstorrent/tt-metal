@@ -171,7 +171,7 @@ inline void calculate_comp_uint16() {
     static_assert((COMP_MODE == SfpuType::equal_zero) or (COMP_MODE == SfpuType::not_equal_zero));
     // UInt16 values live in the low 16 bits of the dest word; DataLayout::U16 loads/stores them
     // directly (SFPLOAD/SFPSTORE mod = UINT16), matching the InstrModLoadStore::UINT16 path.
-    // Default stored first, taken arm stored under the predicate (see calculate_comp_unary_int).
+    // Default stored first, taken arm stored under the predicate.
     const vUInt zero = 0;
     const vUInt one = 1;
 #pragma GCC unroll 8
@@ -195,7 +195,7 @@ inline void calculate_eqz_uint32() {
     // UInt32 values occupy the full dest word; DataLayout::U32 loads/stores them
     // directly (SFPLOAD/SFPSTORE mod = UINT32). eqz/nez are representation-agnostic
     // (only a compare against the all-zero word), so a plain unsigned compare works.
-    // Default stored first, taken arm stored under the predicate (see calculate_comp_unary_int).
+    // Default stored first, taken arm stored under the predicate.
     const vUInt zero = 0;
     const vUInt one = 1;
 #pragma GCC unroll 8

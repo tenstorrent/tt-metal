@@ -24,11 +24,9 @@ inline void calculate_unary_ne(uint value) {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat v = sfpi::dst_reg[0];
         // Store the default, then overwrite the taken lanes under the predicate: two
-        // SFPSTOREs of the constant registers instead of two SFPMOVs and a store. `s == v`
-        // (not `v == s`) makes v the subtract's destination, so the compiler does not copy
-        // s first; EQ0 of the difference is the same either way.
+        // SFPSTOREs of the constant registers instead of two SFPMOVs and a store.
         sfpi::dst_reg[0] = 1.0f;
-        v_if(s == v) { sfpi::dst_reg[0] = 0.0f; }
+        v_if(v == s) { sfpi::dst_reg[0] = 0.0f; }
         v_endif;
 
         sfpi::dst_reg++;
@@ -45,9 +43,9 @@ inline void calculate_unary_eq(uint value) {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat v = sfpi::dst_reg[0];
-        // Same two-store form and operand order as unary_ne above.
+        // Same two-store form as unary_ne above.
         sfpi::dst_reg[0] = 0.0f;
-        v_if(s == v) { sfpi::dst_reg[0] = 1.0f; }
+        v_if(v == s) { sfpi::dst_reg[0] = 1.0f; }
         v_endif;
 
         sfpi::dst_reg++;
