@@ -179,8 +179,18 @@ MlpProgram build_fused_mlp_program(
                 k.defines.emplace_back("AMMB_OUT_WVC", "1");
             }
         }
+        // KRN: phase B's AMM_OUT_POSTED (a DRAM output written posted with its fence) likewise becomes AMMB_OUT_POSTED
+        if (i == 1) {
+            const auto it = std::find_if(dB.begin(), dB.end(), [](const auto& d) { return d.first == "AMM_OUT_POSTED"; });
+            if (it != dB.end()) {
+                dB.erase(std::remove_if(dB.begin(), dB.end(), [](const auto& d) { return d.first == "AMM_OUT_POSTED"; }),
+                         dB.end());
+                k.defines.emplace_back("AMMB_OUT_POSTED", "1");
+            }
+        }
         for (const auto& [n, v] : k.defines) {
             TT_FATAL(n != "AMM_OUT_WVC", "fused MLP: phase A's defines reach both phases: AMM_OUT_WVC must be phase B's");
+            TT_FATAL(n != "AMM_OUT_POSTED", "fused MLP: phase A's output is the L1 hidden: no AMM_OUT_POSTED");
         }
         for (const auto& [n, v] : dB) {
             TT_FATAL(n == "AMM_FAST_MM", "fused MLP: phase B define {} unsupported", n);

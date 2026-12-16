@@ -48,6 +48,7 @@
 #include <stdexcept>
 
 #include "../amm_hw.hpp"
+#include "../amm_lock_scheme.hpp"
 #include "clock.hpp"
 #include "../amm_debug.hpp"
 #include <set>
@@ -323,6 +324,20 @@ struct Sim {
     // by the busy fraction u.
     // - first page: noc::lat_read + the same wait, or on the other door half a weight piece (P7: +233 cycles measured,
     // half a 16 KB piece = 174; the rest open).
+    // astream_out's DRAM requests per activation row and K block: KT8 runs of up to kr tiles (one request each), else
+    // one per tile; KRN RD1_SPLIT with the activation on NoC1: each request in rd1_pieces(bytes) <= 1 KiB commands
+    // (RD1_WS: the stateful split's further pieces at RD1_WS cycles each, in full requests of cpg)
+    double act_reqs_row(uint32_t kt8_, uint32_t kr_) const {
+        if (pl.in_l1) {
+            return double(kb);
+        }
+        const bool split = rd1_split() && pl.noc_a == 1;
+        if (kt8_) {
+            const double runs = double(ceil_div(kb, kr_));
+            return split ? runs * rd1_iss(double(rd1_pieces(double(std::min<uint32_t>(kb, kr_)) * act_tb)), cpg) : runs;
+        }
+        return double(kb) * (split ? rd1_iss(double(rd1_pieces(double(act_tb))), cpg) : 1.0);
+    }
     std::array<double, 3> page_terms(const Core& s) {
         auto it = pg_terms.find(s);
         if (it != pg_terms.end()) {
@@ -331,7 +346,11 @@ struct Sim {
         const int noc = pl.noc_a;
         const XY src = die.ph(s);
         const double pgb = act_tb;
-        const double flit = double(noc::flits(pgb));
+        // KRN RD1_SPLIT: a DRAM page on NoC1 lands as rd1_pieces(pgb) responses (a header flit each), and holds its
+        // channel at the smaller request's efficiency
+        const bool sp1 = rd1_split() && noc == 1 && !pl.in_l1 && pgb > RD1_MAX;
+        const double flit = sp1 ? double(rd1_pieces(pgb)) * double(noc::flits(RD1_MAX)) : double(noc::flits(pgb));
+        const double effp = sp1 ? req_eff(RD1_MAX) / req_eff(pgb) : 1.0;
         double own = 0.0;
         if (noc == pl.noc_w) {
             auto ri = reader_of.find(s);
@@ -379,7 +398,7 @@ struct Sim {
                 wait = pcs.empty() ? 0.0 : u * pgb / chb;
                 first = pcs.empty() ? 0.0 : u * *std::max_element(pcs.begin(), pcs.end()) / 2 / chb;
             }
-            tb.push_back(pgb / chb + wait);
+            tb.push_back(pgb / (chb * effp) + wait);
             lats.push_back(noc::lat_read(noc, src, doors[b], pgb, true, cpg) + first);
         }
         double xmax = 0.0;
@@ -523,7 +542,7 @@ struct Sim {
         const auto& g = *gs.g;
         const uint32_t nj = std::min<uint32_t>(Ga, NB - j * Ga);
         const int64_t rows = int64_t(nj) * g.m_valid;
-        const int64_t req = rows * ((kt8 && !pl.in_l1) ? ceil_div(kb, kr) : int64_t(kb));
+        const double req = double(rows) * act_reqs_row(kt8, kr);
         const double t1 = t + us(double(req) * cpg + double(rows) * C::C_ROW_ISSUE);
         if (!pl.in_l1) {  // PAGE_NOC
             const auto [cl, lat_, xm] = page_terms(st.snd);
@@ -1309,7 +1328,7 @@ void Sim::closed() {
         auto chunk = [&](uint32_t ci, const Core& s) {  // (issue, landing time after issue start, landing bytes time, xm)
             const uint32_t nj = std::min<uint32_t>(Ga, NB - ci * Ga);
             const int64_t rows = int64_t(nj) * g.m_valid;
-            const int64_t req = rows * ((kt8 && !pl.in_l1) ? ceil_div(kb, kr) : int64_t(kb));
+            const double req = double(rows) * act_reqs_row(kt8, kr);
             const double I = us(double(req) * cpg + double(rows) * C::C_ROW_ISSUE);
             double lat_ = lat, cl = cpage, xm = 0.0;
             if (!pl.in_l1) {
@@ -1586,7 +1605,7 @@ void Sim::closed() {
             const Core& s = g.senders[0];
             const uint32_t nj = std::min(Ga, NB);
             const int64_t rows = int64_t(nj) * g.m_valid;
-            const int64_t req = rows * ((kt8 && !pl.in_l1) ? ceil_div(kb, kr) : int64_t(kb));
+            const double req = double(rows) * act_reqs_row(kt8, kr);
             double lat_ = lat, cl = cpage, xm = 0.0;
             if (!pl.in_l1) {
                 const auto t3 = page_terms(s);
@@ -2093,12 +2112,16 @@ std::tuple<double, double, Detail> Sim::run() {
         // hook WRDOOR=1 (DESIGN §2.33 round 16, §2.18 BSM2)
         t_w = us(mx / otb * noc::wr_door_cyc(otb));
     }
-    const double lwr = pl.out_l1 ? C::L_L1_US : C::L_WR_US;
     for (const auto& [m, t] : out_starts) {
         const double iss =
             nt.at(m) ? us(C::C_WPAGE0 + C::C_WPAGE * double(std::max<int64_t>(wpt * nt.at(m) - 1, 0))) : 0.0;
         // member end = max(its own write issue, the write phase from the first member's output) + the write barrier
-        // (L_WR_US DRAM, L_L1_US L1)
+        // (L_WR_US DRAM, L_L1_US L1); KRN (DESIGN.md 2.41): a posted DRAM output closes with the fence instead
+        // (noc::fence_cyc over the banks of the member's pages)
+        const double lwr = pl.out_l1 ? C::L_L1_US
+                           : out_posted()
+                               ? us(noc::fence_cyc(int(std::min<int64_t>(8, std::max<int64_t>(1, wpt * nt.at(m))))))
+                               : C::L_WR_US;
         set_end(m, std::max(t + iss, fin ? fin->at(m) : t_first + t_w) + lwr);
     }
     double end = -INF;
@@ -2261,7 +2284,14 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
                 if (ri == 0) {
                     if (!pl.in_l1) {  // PAGE_NOC
                         const int64_t rows_ = int64_t(std::min<uint32_t>(Ga, NB - ci * Ga)) * g.m_valid;
-                        const int64_t req_ = rows_ * ((w.kt8 && !pl.in_l1) ? ceil_div(kb, w.kr) : int64_t(kb));
+                        // (as the sim's act_reqs_row: KT8 runs or tiles; KRN RD1_SPLIT on NoC1: <= 1 KiB commands)
+                        const bool sp_ = rd1_split() && pl.noc_a == 1;
+                        const double cf_ = C::C_PG_ISSUE_DRAM;
+                        const double pr_ = double(rd1_pieces(double(std::min<uint32_t>(kb, w.kr)) * act_tb));
+                        const double pt_ = double(rd1_pieces(double(act_tb)));
+                        const double rq_ = w.kt8 ? double(ceil_div(kb, w.kr)) * (sp_ ? rd1_iss(pr_, cf_) : 1.0)
+                                                 : double(kb) * (sp_ ? rd1_iss(pt_, cf_) : 1.0);
+                        const double req_ = double(rows_) * rq_;
                         own[ci % g.S] += double(req_) * C::C_PG_ISSUE_DRAM + double(rows_) * C::C_ROW_ISSUE;
                     } else {
                         own[ci % g.S] += double(int64_t(std::min<uint32_t>(Ga, NB - ci * Ga)) * g.m_valid * kb) * cpage;

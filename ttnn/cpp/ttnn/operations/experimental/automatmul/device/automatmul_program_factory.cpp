@@ -25,6 +25,7 @@
 #endif
 
 #include "amm_guard.hpp"
+#include "amm_dram_audit.hpp"
 #include "amm_hw.hpp"
 #include "arg_tables.hpp"
 #include "bands/bands_program.hpp"
@@ -252,6 +253,9 @@ NativeCachedProgram native_create(
     const auto addr = io_addresses(tensor_args, output);
     auto [pd, io_slots] = native_descriptor(L, tensor_args, output);
     guard::check_program(pd, cost::geometry(*L.weight));  // GRD: K5 / K6 / K7 before launch (DESIGN.md §1.2 K6)
+    // KRN: DRAM doors, the response-VC lock and the posted writes' fence before launch (DESIGN.md 2.41); a program is
+    // built once per call signature, so the check never runs on a cached call
+    guard::dram::check_program(pd);
     if (L.weight->ox || L.weight->oy) {  // NAT-4: built on a sub-device view (local cores): to the die's cores
         to_sub_device(pd, io_slots, L.weight->ox, L.weight->oy);
     }

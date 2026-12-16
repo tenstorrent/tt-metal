@@ -15,6 +15,7 @@
 
 #include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
+#include "../amm_lock_scheme.hpp"
 
 namespace ttnn::experimental::prim::automatmul::mm2d {
 
@@ -208,6 +209,12 @@ Mm2dProgram build_batched_program(
         k.defines = {{"SKIP_MCAST", "1"}};
         if (w.trb) {
             k.defines.emplace_back("AMM_IN1_COLREAD", "1");
+        }
+        // KRN (DESIGN.md 2.41): a DRAM interleaved output's pages go posted, the writer fencing its own
+        // (amm_ow_fence.h), as build_mm2d_program (exabox 285792: the launch check refused the acked batched writer,
+        // five test_io_batched_weight cases)
+        if (!io.out_l1 && !io.out_sharded && out_posted()) {
+            k.defines.emplace_back("AMM_OUT_POSTED", "1");
         }
         if (inplace) {
             k.defines.emplace_back("IN1_SHARDED", "1");
@@ -533,13 +540,20 @@ Mm2dProgram build_mm2d_program(
     if (!io.out_l1) {  // ISR-7: DRAM output pages of banks 4-7 on static VC 3 where a writer writes on NoC1 (DESIGN 2.24)
         perm_def.emplace_back("AMM_OUT_WVC", "1");
     }
+    // KRN (DESIGN.md 2.41): a DRAM interleaved output's pages go posted, each writer fencing its own (amm_ow_fence.h);
+    // not for the collectives' programs (extra.posted false: their XRS signals need acked writes)
+    const bool posted = !io.out_l1 && !io.out_sharded && extra.posted && out_posted();
+    if (posted) {
+        perm_def.emplace_back("AMM_OUT_POSTED", "1");
+    }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
     if (nslot1 > 2 && !il) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
         in1_s_def.emplace_back("AMM_IN1_EARLY", "1");
     }
     const std::string kdir = io.kernel_dir;
+    // (KRN: posted writes need the automatmul copy; tt-metal's stays byte-identical to upstream)
     std::string in1_r_src =
-        kdir + (w.out_perm ? "/mm2d_in1_receiver_writer.cpp" : "/tt_mm2d_in1_receiver_writer.cpp");
+        kdir + ((w.out_perm || posted) ? "/mm2d_in1_receiver_writer.cpp" : "/tt_mm2d_in1_receiver_writer.cpp");
     hw::Defines nob_def;
     if (nobt > 1) {  // interleaved writers (amm_ob_wr.h)
         const uint32_t nsub = (pcm / sh) * nsw;

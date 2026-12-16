@@ -118,6 +118,10 @@ KernelDescriptor kd(
     k.source_type = KernelDescriptor::SourceType::FILE_PATH;
     k.core_ranges = one_each({core});
     k.compile_time_args = ct;
+    if (b == "xag_wr.cpp") {
+        // KRN (DESIGN.md 2.41, the collectives fix): the local copy into G (DRAM) posted, fenced at the kernel end
+        k.defines.emplace_back("AMM_OUT_POSTED", "1");
+    }
     k.runtime_args.emplace_back(CoreCoord{core.first, core.second}, rt);
     if (writer) {
         k.config = WriterConfigDescriptor{};
@@ -315,7 +319,37 @@ Prog2D program_2d(
     io.a_accessor_ct = env.a_accessor_ct;
     io.out_accessor_ct = env.out_accessor_ct;
     io.kernel_dir = env.kernel_dir;
-    Prog2D out{mm2d::build_mm2d_program(w, epi, io, env.w_accessor_ct, k, extra), {}};
+    mm2d::Mm2dExtra ex = extra;
+    // KRN (DESIGN.md 2.41, the collectives fix): the DRAM output written posted, each writer fencing its own; under
+    // XRS_SIG the writer fences each phase before its signal (mm2d_in1_sender_writer.cpp, xrs_in1_receiver_writer.cpp),
+    // the fence reads landing in FENCE_CB (128 B on every core: the out CB may hold the next phase's tiles by then)
+    ex.posted = true;
+    Prog2D out{mm2d::build_mm2d_program(w, epi, io, env.w_accessor_ct, k, ex), {}};
+    {
+        auto& pd = out.p.program;
+        bool any = false;
+        for (auto& kd_ : pd.kernels) {
+            const auto b = base(kd_.kernel_source);
+            const bool wr = b == "mm2d_in1_sender_writer.cpp" || b == "mm2d_in1_receiver_writer.cpp" ||
+                            b == "tt_mm2d_in1_receiver_writer.cpp";
+            if (b == "mm2d_in0_sender.cpp") {
+                kd_.defines.emplace_back("AMM_RD1", "1");  // its DRAM tiles <= 1 KiB per command on NoC1 (amm_rd1.h)
+            }
+            if (wr && std::any_of(kd_.defines.begin(), kd_.defines.end(),
+                                  [](const auto& d) { return d.first == "AMM_OUT_POSTED"; })) {
+                kd_.defines.emplace_back("AMM_FENCE_CB", std::to_string(FENCE_CB));
+                any = true;
+            }
+        }
+        if (any) {  // on the out CB's cores (index 4: every core of the program)
+            const auto oc = std::find_if(pd.cbs.begin(), pd.cbs.end(), [](const CBDescriptor& c) {
+                return !c.format_descriptors.empty() && c.format_descriptors[0].buffer_index == 4;
+            });
+            TT_FATAL(oc != pd.cbs.end(), "automatmul CCL: the 2D program has no output CB");
+            const CoreRangeSet cores = oc->core_ranges;
+            pd.cbs.push_back(cb_bf16(128, cores, FENCE_CB, 128));
+        }
+    }
     for (const auto& s : out.p.io_slots) {
         if (s.io == 0 && a_io) {
             out.slots.push_back(IoSlot{s.kernel, s.core, s.index, *a_io, s.offset});
@@ -1025,7 +1059,7 @@ std::vector<CclLaunch> build_fused_rs1(
                         v.push_back(oa);
                         a = v;
                     }
-                } else if (src == "tt_mm2d_in1_receiver_writer.cpp") {
+                } else if (src == "tt_mm2d_in1_receiver_writer.cpp" || src == "mm2d_in1_receiver_writer.cpp") {
                     kd_.kernel_source = env.kernel_dir + "/xrs_in1_receiver_writer.cpp";
                     kd_.compile_time_args[6] = n;
                     add_defines(kd_, {{"XRS_NPH", nph}});
@@ -1163,7 +1197,7 @@ std::vector<CclLaunch> build_fused_rsd(
                         v.push_back(pa);
                         a = v;
                     }
-                } else if (src == "tt_mm2d_in1_receiver_writer.cpp") {
+                } else if (src == "tt_mm2d_in1_receiver_writer.cpp" || src == "mm2d_in1_receiver_writer.cpp") {
                     kd_.kernel_source = env.kernel_dir + "/xrs_in1_receiver_writer.cpp";
                     kd_.compile_time_args[6] = n;
                     add_defines(kd_, {{"XRS_NPH", nph}});
@@ -1225,6 +1259,10 @@ std::vector<CclLaunch> build_fused_rsd(
             k.source_type = KernelDescriptor::SourceType::FILE_PATH;
             k.core_ranges = one_each({core});
             k.compile_time_args = args;
+            if (kind == "wr" || kind == "fin") {
+                // KRN (DESIGN.md 2.41, the collectives fix): the output pairs posted, fenced at the kernel end
+                k.defines.emplace_back("AMM_OUT_POSTED", "1");
+            }
             if (rt) {
                 k.runtime_args.emplace_back(CoreCoord{core.first, core.second}, *rt);
             }

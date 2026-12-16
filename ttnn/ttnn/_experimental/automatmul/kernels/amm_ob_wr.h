@@ -14,8 +14,13 @@
 // last grid row has out_last_num_nonzero_subblocks_h subblock rows, the last of out_last_subblock_h rows; blocks past
 // last_num_blocks_h_dim are popped unwritten; the last nonzero subblock column is out_last_subblock_w wide with
 // padded_subblock_tiles_addr_skip bytes of padding per row; the padded subblock columns are popped unwritten.
+// AMM_OUT_POSTED (KRN, DESIGN.md 2.41): the pages go posted through the writer's AmmOwFence (amm_ow_fence.h; set
+// `fence` before the first step), which the kernel finishes at its end.
 #pragma once
 #include <stdint.h>
+#ifdef AMM_OUT_POSTED
+#include "amm_ow_fence.h"
+#endif
 #ifndef AMM_OPAGE
 #define AMM_OPAGE(p, nf) (p)
 #endif
@@ -40,6 +45,9 @@ struct AmmObWriter {
     uint32_t nobw = 1, validw = 1, bw_stride = 0, nz_w_full = 0, sbw_full = 0, skip_full = 0;
     // position
     uint32_t ob = 0, sbr = 0, sbc = 0;
+#ifdef AMM_OUT_POSTED
+    AmmOwFence* fence = nullptr;
+#endif
 
     // one subblock (the next in push order): write it if it lies inside the tensor, then pop it
     void step() {
@@ -58,14 +66,26 @@ struct AmmObWriter {
             for (uint32_t h = 0; h < rows; ++h) {
                 uint32_t t = row_tile;
                 for (uint32_t w = 0; w < cols; ++w) {
+#ifdef AMM_OUT_POSTED
+                    {
+                        const uint32_t p = AMM_OPAGE(t, nf);
+                        fence->write(dfb_out.get_read_ptr() + off, s.get_noc_addr(p), tile_bytes, p % NUM_DRAM_BANKS,
+                                     AMM_OWVC(p));
+                    }
+#else
                     noc.async_write(dfb_out, s, tile_bytes, {.offset_bytes = off}, {.page_id = AMM_OPAGE(t, nf)});
+#endif
                     off += tile_bytes;
                     ++t;
                 }
                 off += pad;
                 row_tile += nf;
             }
+#ifdef AMM_OUT_POSTED
+            fence->flushed();  // the subblock's posted data has left L1: its slot may be refilled
+#else
             noc.async_writes_flushed();  // the subblock's data has left L1: its slot may be refilled
+#endif
         }
         dfb_out.pop_front(sub_tiles);
         if (++sbc == nsub_w) {

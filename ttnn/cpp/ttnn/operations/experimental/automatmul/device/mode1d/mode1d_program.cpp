@@ -16,6 +16,7 @@
 
 #include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
+#include "../amm_lock_scheme.hpp"
 #include "../bands/bands_geometry.hpp"
 #include "../model/cost1d.hpp"
 
@@ -405,6 +406,9 @@ Mode1DProgram build_1d_program(
                   {"AMM_OW_DRAM", std::to_string(o_dram)}};
         if (w.out_perm && !il) {  // N14: the interleaved read comes out in natural column order
             ow_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
+        }
+        if (out_posted()) {  // KRN (DESIGN.md 2.41): posted output pages, the writer's own fence (amm_ow_fence.h)
+            ow_def.emplace_back("AMM_OUT_POSTED", "1");
         }
     }
 

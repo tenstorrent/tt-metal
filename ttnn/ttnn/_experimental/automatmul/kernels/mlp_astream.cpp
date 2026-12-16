@@ -41,11 +41,15 @@ AMM_PHASE_ARGS
 #ifdef AMMB_OUT_WVC
 #define AMM_OUT_WVC 1
 #endif
+#ifdef AMMB_OUT_POSTED
+#define AMM_OUT_POSTED 1
+#endif
 namespace pb {
 AMM_PHASE_ARGS
 #include "astream_out.cpp"
 }  // namespace pb
 #undef AMM_OUT_WVC
+#undef AMM_OUT_POSTED
 #undef AMM_WVC
 #undef AMM_XZONE
 #undef kernel_main

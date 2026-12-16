@@ -12,6 +12,7 @@
 #pragma once
 #include <stdint.h>
 #include "api/debug/kernel_profiler.hpp"
+#include "amm_rd1.h"  // KRN: NoC1 DRAM reads <= 1 KiB per command (DESIGN.md 2.41)
 
 namespace xrs {
 
@@ -66,7 +67,7 @@ FORCE_INLINE void read_resid(uint32_t r_addr, uint32_t row0, uint32_t col0, uint
         uint32_t page = (row0 + h) * XRS_RNT + col0 + k * XRS_RPH;
         for (uint32_t w = 0; w < vcols; ++w, ++page) {
             const uint32_t idx = sb_h + (w / XRS_SW) * (XRS_SH * XRS_SW) + (w % XRS_SW);
-            noc_async_read(get_noc_addr_from_bank_id<true>(page & 7u, r_addr + (page >> 3) * TB), base + idx * TB, TB);
+            amm_dram_read(get_noc_addr_from_bank_id<true>(page & 7u, r_addr + (page >> 3) * TB), base + idx * TB, TB);
         }
     }
     noc_async_read_barrier();

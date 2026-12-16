@@ -15,7 +15,18 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
 #ifdef AMM_SPARSE
+#if defined(AMM_RD1) && !defined(AMM_SP_RD_MAX)
+#define AMM_SP_RD_MAX 1024  // KRN (DESIGN.md 2.41): under AMM_RD1 the sparsity rows' DRAM reads <= 1 KiB per command too
+#endif
 #include "amm_sparse.h"
+#endif
+// KRN (DESIGN.md 2.41): AMM_RD1 (host: the collectives' 2D programs, and any program built under fabric) reads each
+// DRAM tile through amm_dram_read: <= 1 KiB per command on NoC1 (the fabric routers write acked on NoC1)
+#ifdef AMM_RD1
+#include "amm_rd1.h"
+#define AMM_IN0_RD(src, dst, n) amm_dram_read(src, dst, n)
+#else
+#define AMM_IN0_RD(src, dst, n) noc_async_read(src, dst, n)
 #endif
 
 void kernel_main() {
@@ -152,13 +163,17 @@ void kernel_main() {
             const uint32_t page = prow + wl;
 #ifdef AMM_IN0_ACC
             for (uint32_t w = wl; w < wh; ++w) {
-                noc_async_read(s0.get_noc_addr(page + (w - wl)), dst, tb);
+                AMM_IN0_RD(s0.get_noc_addr(page + (w - wl)), dst, tb);
                 dst += tb;
             }
 #else
             uint32_t bank = page % NB, off = in0_addr + (page / NB) * tb;
             for (uint32_t w = wl; w < wh; ++w) {
-                noc_async_read(get_noc_addr_from_bank_id<IN0_DRAM == 1>(bank, off), dst, tb);
+                if constexpr (IN0_DRAM == 1) {
+                    AMM_IN0_RD(get_noc_addr_from_bank_id<true>(bank, off), dst, tb);
+                } else {
+                    noc_async_read(get_noc_addr_from_bank_id<false>(bank, off), dst, tb);
+                }
                 dst += tb;
                 if (++bank == NB) {
                     bank = 0;

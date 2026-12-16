@@ -8022,6 +8022,341 @@ Test: `test_io_k_padded` (K 8 / 32 / 40 / 1000, L1 and DRAM weights).
   geometry, the output in {in0_h, 16} tiles and every writer), so it waits for KRN's writer fix; 1D / 2D first; a fused
   bias refused with a 32-row in0 and block-float weights refused with in0 tiles below 16 rows, as tt-metal. Size L.
 
+### 2.41 DRAM door and response-VC lock audit of every built program (KRN, 2026-12-16)
+
+**Rules checked** (AGENT_RULES "DRAM door rule (BH-76 / BH-100)" and "Response-VC lock"; §1.1 D1-D4):
+- doors, per (bank, NoC) over the whole program: D1 one door; D3 the NoC0 door is the bank's MRISC tile (EP_NOC0); D4
+  the NoC1 door is tt-metal's `dram_views[].worker_endpoint` subchannel 1; D2 NoC0 door != NoC1 door; every DRAM
+  request on a static VC (no `DM_DYNAMIC_NOC` kernel). Checked under both door tables of
+  `tt_metal/soc_descriptors/blackhole_140_arch.yaml` (legacy and the firmware-relocated one, SYS-4948 / #56272).
+- response-VC lock (GLM QB2 hang, regens notes glm-qb2-hang.md §15): on one NoC, in one program (every kernel runs at
+  once), a DRAM read command > 1024 B (after tt-metal's 16 KiB burst split) together with an acked DRAM write.
+
+**How** (`device/amm_dram_audit.hpp`, header-only): `program_ops` walks a built `ProgramDescriptor` through a per-kernel
+table (each entry cites the kernel lines it reads: read sizes from the CB page sizes, the TensorAccessor compile-time
+words or the runtime segment lists; writes acked unless the kernel is built posted). A data-movement kernel that is not
+in the table is refused. Bank-id addresses (`get_noc_addr_from_bank_id`, `TensorAccessor::get_noc_addr`) are built
+with the issuing kernel's `noc_index` in every automatmul kernel: a request reaches the door of that NoC's table.
+`door_findings` / `rvl_exposure` apply the rules. Offline harness: `qwen38-mm-bw/fp_model/krn/krn_audit.cpp` builds the
+op's real builders (1D, 2D, BANDS, ROWS, GATHER) against stub tt-metal headers (`krn/stub`), plans each case with the
+planner and converts the pick as `native_matmul.cpp` launch() does; `runa.py` / `summ.py` run and summarize.
+
+**Result on tree 0a122751070** (the 332 release runs plus the 498 per-die d1-d3 runs, the die's own columns; 862
+programs, 2D chunks counted separately; `krn/out/base`, `krn/exposed_base.tsv`):
+- doors: 862 / 862 clean under both tables (agrees with the drop-in audit, release_2026-11-27/docs/DROPIN_AUDIT.md item 1);
+- response-VC lock: **698 of 830 runs exposed** (278 / 332 release, 420 / 498 per-die): 2D 378 / 380, BANDS 250 / 315,
+  1D 70 / 85, 2D native-sharded 0 / 50. Where: BANDS astream_out activation reads (2048 B, KT8 runs to 8 KiB) with its
+  acked output writes on noc_a; 2D in1 sender strip reads (to 16 KiB) with its acked output writes on its NoC (NoC0, or
+  NoC1 transposed); 2D in0 sender activation pages (2048 B) with the receiver-writers' writes on NoC1; 1D in0 sender
+  pages (2048 B) and the ILNOC1 cross-door tiles (1088 B) with amm_out_r1's writes on NoC1. Safe: L1 / sharded outputs,
+  bf4 activation tiles (576 B), th16 half-tile reads (1024 B).
+- not yet audited: the CCL programs (xag / xrd / xrs / xfu kernels) and the fused MLP (next, before the full suite).
+
+**The scheme: posted output writes completed by the writer's own fence** (`device/amm_lock_scheme.hpp`
+`LOCK_SCHEME = PostedFence`, the one constant other code reads, e.g. NWT's `AMM_RD_SPLIT` default: `LOCK_RD_SPLIT` false).
+Every automatmul DRAM output write is posted (`AMM_OUT_POSTED`, kernels/`amm_ow_fence.h`): amm_out_r1.h (1D), the 2D
+sender / receiver writers and amm_ob_wr.h (the 2D receivers always use the automatmul copy mm2d_in1_receiver_writer.cpp
+when posted; the tt-metal copy stays byte-identical), astream_out.cpp (BANDS, ROWS; ROWS_HALF_ZERO's zero halves too),
+l1s_astream.cpp (GATHER, interleaved output) and mlp_astream.cpp phase B (`AMMB_OUT_POSTED`). Per subblock the writer
+only waits for its posted data to leave L1 (`noc_async_posted_writes_flushed`); at its end, **per bank it wrote, one
+64 B read of the last 64 B of its last write to that bank, through the same door (the same bank-id address, built for
+its NoC) on the same static VC, then the read barrier** (fence A). No program has an acked DRAM write left, so the lock's
+condition 2 never holds (AGENT_RULES rule (b)). DRAM reads keep their sizes.
+
+Why one read of the last address completes every earlier write of that core to that bank:
+1. NoC: two packets with the same source and destination on one NoC and one static VC take one route and neither
+   reorder nor interleave; the receiving NIU commits a write before a later read on the same VC starts
+   (tt-isa-documentation WormholeB0/NoC/Ordering.md "Ordering properties of two packets", shared by BlackholeA0).
+2. AXI port: the Rambus AXI Interface Core services a port's fractured writes in the order received on AW and issues a
+   write to the controller once its order number is earlier than the read at the head of the read FIFO: a read reaches
+   the controller only after every write ordered before it (AXI Interface Core User Guide v1.38 §5.5 "AXI Write
+   Transactions", p. 12; SharePoint SOC Vendor Docs/RAMBUS).
+3. Controller: requests to a memory region an earlier queued request accesses are not reordered, for requests from the
+   same or different ports (GDDR6 Controller Core V2 User Guide v1.03 §9.2.4 "Reorder Coherency", p. 43); the request
+   queue otherwise reorders freely (§9.2.3), and AXI orders nothing between its read and write channels by itself.
+   So the fence read of the last address returns only after that write is in the controller, and by 2. so is every
+   earlier write of the core on that port; any later reader through any of the bank's three ports then sees them (3.).
+4. Measured (ORD probe, `qwen38-mm-bw/fp_model/krn/ord`, QB2 qb2-120-p03t06 die 0, AICLK 1.34-1.35 GHz): one writer
+   posts N stamped 2 KB writes (N 1 / 8 / 64, stride 2 KB or 64 KB) to one bank on one door and VC, fences, and a checker
+   on the other NoC (its own door) reads the first and last 64 B of every write at once. Background: 48 cores of 1 KiB
+   reads + 2 KiB posted writes into every bank (lock-safe by rule (c)). Exabox 285654 (calibration: the background level
+   where the unfenced control shows the race) and 285744 (48 M checked reps, 1 M per arm):
+   - control D (no fence): stale on the newest write in every arm (bank 1: 35-6474 per M reps); **bank 4 (NoC1, VC 3):
+     stale in 999,800 of 1 M reps and on earlier writes 1.91-1.94 M times**;
+   - fence A: **0 stale** in every arm, earlier writes included (bank 4 too); B (A + compare and retry): 0 stale,
+     0 retries (A's read always returned the new stamp); C (one acked write last): 0 stale.
+   - fence cost (cycles, the posted flush included): A unloaded 433-754; loaded 1075-1515 (writer on NoC1), 1530-3800
+     (NoC0: its posted flush waits behind row-2 traffic into door (0,2); 22-79 k with 96 background cores). C is about
+     550 cycles cheaper but needs a per-bank cap on outstanding acks (16) that holds by construction only with a
+     cross-core chain over up to 120 writers: A chosen (coordinator, 2026-12-16).
+   The device race test on the real op (a producer amm call writing a small DRAM output, a consumer on the other NoC
+   reading it at once, >= 100 k back-to-back iterations bit-compared, QB2 and Galaxy) is the release check of the kernels.
+
+The audit's fence check (`fence_findings`): every core's DRAM writes come from one kernel (one NoC: one door per bank;
+each writer derives the VC from the bank alone) and posted writes only from kernels that carry the fence. The launch
+check `guard::dram::check_program` (native_create, after the K5-K7 check; once per built program, 1-10 us measured
+offline, never on a cached call) refuses door violations, any lock exposure and fence violations. Debug hook
+OUT_POSTED=0 builds the earlier acked writers for the offline audit only: the launch check refuses those programs
+(device A / B against acked writes runs the earlier tree). The collectives' programs keep acked writes for now
+(`Mm2dExtra::posted` false, `cost2d::Io::posted` false: their XRS signals wait for the acks); they are audited and
+fixed next, with the fused MLP's phase A.
+
+Audit after the change: 862 / 862 programs clean (doors under both tables, 0 lock exposures, 0 acked DRAM writes, fence
+check clean; `krn/out/posted`).
+
+**Open, outside our tree: acked DRAM writes automatmul cannot make posted** (coordinator, 2026-12-16; passed to the GLM
+QB2 hang session and to the user for the upstream decision). Our fix covers all of automatmul's own traffic; these two
+sources put acked DRAM writes on a NoC while an automatmul (or tt-metal) program reads DRAM on it:
+- the fabric routers (EDM) write every incoming payload to the local die with non-posted writes on NoC1
+  (`edm_to_local_chip_noc` = 1): tt_metal/fabric/hw/inc/edm_fabric/fabric_edm_packet_transmission.hpp:182-316
+  (`noc_async_write_one_packet_with_trid<update_counter, false>`, posted = false) and the ack waits at :123-141. A peer
+  die pushing (async CCLs into preallocated DRAM buffers) can do so while this die runs any program. Mitigation in our
+  tree (decided by the GLM session's advice, being priced): every automatmul DRAM read on NoC1 at most 1024 B per
+  command, reads above 1 KiB only on NoC0 (`amm_lock_scheme.hpp` RD1_MAX; pricing hook RD1_SPLIT, below);
+- the fast-dispatch dispatcher writes host buffer data to DRAM with non-posted writes on its non_dispatch_noc = NoC0
+  (tt_metal/impl/dispatch/topology.cpp:83 `k_dispatcher_noc`; tt_metal/impl/dispatch/kernels/cq_dispatch.cpp:650-690,
+  nonposted counters at :379-380 / :587-588). With two command queues, CQ1 host writes run while CQ0 programs run, so
+  NoC0 then carries acked DRAM writes next to our (and tt-metal's own matmuls') reads above 1 KiB. Not covered by any
+  change in our tree.
+
+**RD1_SPLIT pricing study** (debug hook `RD1_SPLIT`, default off: the default prices are unchanged, 830-run identity
+checked). 1: every NoC1 DRAM read in <= 1 KiB commands (each command its issue, a header flit per piece, the channel at
+REQ_EFF(1 KiB) = 0.93), the transposed 2D not offered (weights on NoC1), the swapped BANDS variant not offered, ILNOC1
+off; 2: as 1 with the transposed 2D re-oriented (weights NoC0, in0 split; its other terms unchanged). Against the
+posted-fence prices, release 332: 2D (2) median +0.00 %, max +0.13 % ((1): max +20.6 %, 75 cells > 1 %); BANDS median 0,
+p90 +8.9 %, max +13.0 % (the astream issue per 1 KiB command binds: dt_dn_fp32_m32, notra_m128_k4096 prep, l70_qkv,
+q27_qkvg_p128, l70_wo); 1D in0 split median +0.1 %, max +17 % (il_q27 m128 prep); ILNOC1 off up to +31 % (rejected: four
+cells over tt). Next: price (1) a stateful 1 KiB issue (per-piece cost by probe) and (2) 1024 + 64 B il cross reads with
+ILNOC1 kept; scope by the fabric bit (in the program-cache key) only if they stay expensive. In that scope too (merge
+of NWT-3, 2026-12-16): the batched mode's in0 sender (mm2d_in0_sender.cpp on RISCV_1 / NoC1, build_batched_program;
+before NWT-3 and in every L1 variant) reads a DRAM activation at full tile size with no AMM_RD1; the audit calls it SAFE
+only because the fabric-write term applies to fabric programs, so the fabric bit must give it AMM_RD1 (and its price).
+
+**Pricing** (first principles, `noc::fence_cyc`): the closing term after the writer's last page is
+nb x C_ISS_FLOOR + 2 (L_INJ + L_EJ) + L_HOP x 29 + T_SVC_L1 + T_SVC_DRAM_X + 2 flits, nb = the banks the core's pages
+reach (<= 8), 29 = the torus round trip off the door's row and column; at the probe's placement the same pieces give
+415 / 540 against 433 / 554 measured. It replaces the closing ack round trip (1D RTT_W_DRAM_CYC, BANDS / ROWS L_WR_US) and
+is added after the 2D writer's tail (simulate, closed form, simple_lb and the grid bound alike); the routed 2D writer's
+per-subblock RTT_W_DRAM_CYC is dropped (posted pages are flushed, not acked). 332 + 498 offline diff against 0a122751070
+(`krn/out_p`): prices +0.0-1.9 % (median 2D +0.30 %, BANDS +0.43 %, 1D +0.14 %, native-sharded 0), 20 of 830 picks change
+configuration (none changes mode); each needs device A / B evidence.
+
+**Job A, first device check of 14df34418f0 (exabox, 2026-12-16).** No mismatch anywhere. QB2 285792 (p03t06, die 0):
+smoke 1d 82 passed, mlp 17, forced paths + rows 9 (1 skipped), io 589 passed and 5 refused (`test_io_batched_weight`,
+below); its race / soak did not run (p_race.py built the NoC1 consumer first inside the trace capture; fixed: one
+untraced pass of the trace body before the capture, its comparisons counted as data). QB2 285844 (p01t01, race + soak):
+BANDS, 1D, 1D il, 2D 100 k producer calls each, 0 mismatching words on both consumer NoCs, warm pass 0, comparator
+self-check 1 in every case; soak q27_gateup_p4k 600 s (206,200 calls) 0. The ROWS case's shape (1024, 2048, 256) has no
+ROWS config: qsa_kv (4096, 2560, 256) ROWS, 100 k calls, 0 (285845 pass 2). Galaxy 285793 (a09u14, chip 0x3ffb): the
+same smoke (the same 5 batched refusals), BANDS / 1D / 1D il / 2D 100 k calls 0, soak 600 s (200,000 calls) 0; Galaxy
+ROWS goes into job B. Every start / end / exit reset rc 0.
+
+**Missed builder: the batched 2D program (NAT round 3, `build_batched_program`).** Its in1 sender / writer read 1088 B
+weight tiles and wrote the DRAM output acked on NoC0; the launch check refused it on device (285792, the five
+`test_io_batched_weight` cases), so nothing unsafe ran. Fixed: AMM_OUT_POSTED on that kernel under the same condition as
+`build_mm2d_program` (a DRAM interleaved output), and `plan_batched` adds the writer's fence once per core
+(`fence_cycles`). Device check of the batched tests: next device job.
+
+**Audit coverage: every builder, not only the release picks (coordinator, 2026-12-16).** The 830-run audit built only
+what the release cases pick: BANDS, 1D, 2D, native-sharded 2D. Never built before: ROWS (`wdist.cpp`), GATHER
+(`l1s_astream.cpp`), the batched 2D (`SKIP_MCAST` sender / writer), the fused MLP (`mlp_*.cpp`), the 2D interleaved
+output blocks (`mm2d_in1_rw_ob.cpp`; nob > 1 is off in the planner since exabox 237696, reachable through a program
+config only) and every collective (AllGather, FusedAG, FusedRS / RS1 / RSD: `xag_*`, `xfu_in0_sender`, `xrs_*`,
+`xrd_*`). `krn_audit` now takes `plan=` (BANDS / 1D / 2D / ROWS / P), `B=` (batched weight), `mlp=1`, `nob=` (forced
+output blocks on the planned 2D chunk), `ccl=ag|rs` (the collectives on ccl_replay.cpp's fake QB2 ring, CclEnv stubs),
+and prints each program's kernels; `krn/cases_cov.txt` holds one or more cases per builder and kernel variant. Result:
+every non-collective builder clean (doors, 0 lock exposures, fence check; ROWS, GATHER, batched, MLP, nob 2 included).
+Collectives: the audit table has no entries for `xag_rd`, `xag_wr`, `xfu_in0_sender`, `xrs_*`, `xrd_*` (TABLE_FAIL), and
+the 2D programs they launch (Mm2dExtra::posted false) are exposed (strip reads to 4352 B with acked output writes on
+NoC0; in0 2048 B pages with acked receiver writes on NoC1). The collectives' launches (ccl_ops.cpp convert) run
+`guard::check_program` (K5-K7) but not `guard::dram::check_program`: the collectives fix (posted writes + fence, the XRS
+signals after the fence, NoC1 reads <= 1 KiB) adds both the table entries and the launch check.
+
+**RD1_SPLIT cost cuts, pricing study (debug-only hooks, default prices unchanged; 830-run identity checked).** `RD1_WS`:
+the cycles per further <= 1 KiB piece with the stateful issue (set_state once per bank, one with_state per piece, as
+wstream): `rd1_iss` prices a split read as one full request plus (pieces - 1) x RD1_WS / the kernel's issue cost (BANDS
+act_reqs_row, 1D in0 r0 / iss0, 2D iss0pg). `RD1_IL=1` keeps ILNOC1 under RD1_SPLIT with each cross tile read as 1024 B
+plus (w_tb - 1024) B (il_load counts both commands' requests, flits and door slots; `RD1_ILX=0` leaves the cross tiles
+whole, to isolate the in0 part). `IL_DOORSLOT=1` counts DOOR_RD slots per door (each NIU its own 8) instead of pooled
+per bank: 0 of the 332 release prices change. Release 332 against the posted-fence prices (`krn/out_p`, `krn/rstat.py`):
+- BANDS activation split: RD1_WS 34 (the plain split) p90 +8.7 %, max +13.0 %; 24: +6.4 / +13.0 %; 16: +3.1 / +11.5 %
+  (notra_m128_k4096 prep); 8: 0 / +4.6 %; 0: 0 (the issue binds, never the channel's 1 KiB efficiency).
+- 1D in0 split (cross tiles whole): ws 32 max +19.6 %; 16: +8.0 % (p90 +1.9 %); 8: +3.2 %; 0: +0.2 %.
+- il cross tiles 1024 + 64 B: with the slots pooled per bank (the model as written) max +64 % (worse than ILNOC1 off,
+  +31 %); per door +13.4 % alone (il_q27_inproj_m128 inplace, any ws): the 64 B piece holds a door slot for the whole
+  door latency. 1D total at ws 16 per door: max +13.4 %, p90 +4.4 %.
+- 2D with the transposed program re-oriented: max +0.13 % (ws 16: +0.05 %). DESIGN 2.18 N1 / 2.25 record issue loops
+  under ~24 instructions at the 32-cycle poll floor: if with_state sits there too, the stateful issue saves little on
+  one command buffer. The RDP probe (exabox 285845, `krn/rdp`, reads only) measures the per-command issue (plain, split,
+  stateful per page, stateful per bank, two command buffers), a door's reads per cycle by request size (whether a 64 B
+  read holds a slot as long as a tile), and BANDS-like activation readers under NoC0 weight load. Decision rule
+  (coordinator): cheap -> unconditional; else scoped to fabric enabled on a multi-device mesh, the bit in the
+  program-cache key.
+
+**RDP probe results and the scope decision (exabox 285845, QB2 p01t01 die 0, AICLK 1.35 GHz, reads only;
+`krn/rdp/out_285845`).**
+- Issue per command, one core, an 8 KiB run cut into 1 KiB pieces (the arm with no per-page address arithmetic):
+  plain noc_async_read 34.4 cycles, stateful with_state 28.4, stateful grouped per bank 33.6, two command buffers
+  alternating 47. The stateful issue saves ~6 cycles a piece: the floor is the RISC's poll (§2.18 N1), not one command
+  buffer. (The 2 KiB / 1088 B arms read 60-80 cycles per command: the probe's own `% span` per page, not the NoC.)
+- One door (bank 1, NoC1), 8 / 16 / 32 readers: cycles per read 17.7-18.4 at 64 B (T_REQ_MIN 18), 24.3-25.5 at 1024 B,
+  25.2-25.8 at 1088 B (42.3-43.1 B/clk), 44-46 at 2048 B (45-46.5 B/clk). A 1088 B tile as 1024 + 64 B costs the door
+  2 x ~21 = 42 cycles (25.9 B/clk). Small reads are bounded by the per-request floor, not by the DOOR_RD slot hold
+  ((162 + 2) / 8 = 20.5 cycles at 64 B is not reached). Whether DOOR_RD slots are per door or pooled per bank is not
+  tested here (one door only).
+- BANDS-like load (12 / 24 NoC1 activation readers, 32 NoC0 16 KiB readers): per-core page time plain -> split /
+  grouped +4.5 / +2.4 % (2 KiB pages), +5.9 % (8 KiB runs); aggregate -5 to -8 % at 24 readers.
+- Repriced at RD1_WS 28 (`krn/out_p/ws28`, `pd_il28`: the planner's own picks under the split): BANDS p90 +7.6 %, max
+  +13.0 %; 1D max +16.7 % (il_q27_inproj_m128 inplace, p90 +8.9 %); margin.py projects il_q27_inproj_m128 inplace over
+  tt (QB2 0.917 -> 1.07, Galaxy 0.98 -> 1.067).
+- **Decision (coordinator, 2026-12-16): scoped.** NoC1 DRAM reads <= 1 KiB only on a fabric-enabled multi-device mesh
+  (tt::tt_fabric::GetFabricConfig() != DISABLED), the bit in the program-cache key (a program cached before fabric was
+  enabled is not reused after). Before implementing: every release cell's best pick planned under the bit against tt;
+  a cell still over 1.0 needs a mechanism-level answer. Implementation after the collectives fix.
+- Picks under the bit (`pd_il28`, margin.py): only il_q27_inproj_m128 inplace newly crosses tt (QB2 0.917 -> 1.070,
+  Galaxy 0.980 -> 1.067); the planner keeps its pick (1D il, pcn 2, ibw 16, ns 3,2: QB2 55.6 -> 64.9 us, Galaxy 76.1 ->
+  82.9 us). Two bounds each cost it ~13-17 % on QB2: the in0 sender's split issue (ws 28, cross tiles whole: 64.9 us)
+  and the il cross door (ws 0, 1024 + 64: 63.0 us); on Galaxy the in0 issue alone (+8.9 %). Candidates to price: the
+  1D in0 activation read on NoC0 by the sender core's second RISC (multicast stays on NoC1); a 544 + 544 B cross split
+  (~36 door cycles a tile against ~42); ILNOC1 off for this layout only.
+
+**Job B, the A/B timing that becomes the release baseline (exabox QB2 285961, Galaxy 285960, 2026-12-16).** Trees:
+new = 269fcfdb5c3 (posted + fence A, the batched fix; krn_build.sh in /tmp/tcheda_krn/tt, krn_tree.tar), old =
+cd20e9280f3. `ibw17.sbatch`: both staged trees carry an absolute RUNPATH (old /tmp/tcheda_nat4/tt, new /tmp/tcheda_krn/tt,
+readelf), so the old tree is mounted at /tmp/tcheda_nat4 and at /tmp/tcheda_base and the new one at /tmp/tcheda_krn
+(ibw16's layout would have given the old arm the new _ttnncpp.so); each arm logs its loaded library and md5, equal md5
+= DEAD. `krn/jobb/krn_b.sh`: io tests on new (test_io_batched_weight must pass), the ROWS race (qsa_kv, 100 k, both
+platforms), INT B (cmp_sets, per set new a, old a, tt a, old b, new b, tt b), INT A, QB2 dies 1-3 (il cells,
+tra_m128_k4096, q27_qkvg_p2k), the borderline cells (INT4 ours / tt >= 0.95) again as c / d. AMM_CKC=1, AICLK stamp,
+PCC per arm. Landing (coordinator): each changed pick <= old within noise and <= tt; every cell <= tt; any cell over tt
+is a release blocker (INT4's over-tt cells are not known exceptions: job B is the authority).
+
+**Collectives fix (item 3), state.** The collectives always run with fabric enabled, so all three rules hold for them
+at once: their own DRAM writes posted with a fence; every NoC1 DRAM read <= 1 KiB (the EDM routers write incoming
+payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 KiB only next to posted writes.
+- Done (286d7b5c5ca): `guard::dram::check_program` on every die's program in ccl_ops.cpp `convert()`, before the table
+  conversion. It refuses today's collective programs (no audit table entries for the x* kernels; acked writes): KRN
+  branch only until the rewrite lands.
+- DRAM traffic to change (kernel: RISC / NoC by default; `swap` and CCL_SWAP flip xag_rd / xag_wr, and xrd's `snd0`
+  flips rd / wr):
+  - xag_rd (NCRISC, NoC1): x pages of TB (2048 B) -> split to <= 1 KiB.
+  - xag_wr (BRISC, NoC0): the gathered pages into G, acked (`noc_async_write`, write barrier at the end) -> posted +
+    fence; its fabric sends are not DRAM writes of this die.
+  - xfu_in0_sender: DRAM activation pages (tb) on its NoC -> <= 1 KiB where NoC1; its stash writes go to L1.
+  - xrs_in0_receiver: stash writes to L1 only.
+  - xrs_in1_receiver_writer: the DRAM output acked, then `xrs_signal_written()` -> posted + fence, and the signal after
+    the fence (below).
+  - mm2d_in1_sender_writer / receiver writers under XRS_SIG (Mm2dExtra::posted false): output acked; strip reads up to
+    4352 B on NoC0 and in0 2048 B pages on NoC1 -> posted + fence (posted true), in0 pages on NoC1 <= 1 KiB.
+  - xrd_rd: partial reads PKT (4 KiB, a bank pair) and the residual -> NoC0 only, or <= 1 KiB pieces on NoC1.
+  - xrd_wr / xrd_fin: output writes PKT acked -> posted + fence.
+  - xrs_resid.h: residual pages TB (2048 B) -> <= 1 KiB where on NoC1.
+- **Fence before every XRS signal (ordering).** `xrs_signal_written()` today runs `noc_async_write_barrier()` and then
+  increments the RS workers' "written" semaphores: the workers then read that block from DRAM. With posted writes the
+  write barrier no longer waits for anything, so the signal must follow the fence: per bank written in the phase, the
+  64 B read of the last 64 B written there, same door and VC, then `noc_async_read_barrier()`, and only after the
+  barrier returns the semaphore increments. A signal issued before the fence read returns lets a worker read stale
+  data (the ORD probe's control D: stale on the newest write in every arm). The fence state (banks written, last
+  addresses) restarts per phase.
+- Audit: table entries for every x* kernel (read sizes, NoC, posted / acked), CCL cases in `krn/cases_cov.txt`
+  (ccl=ag / ccl=rs, done); then the race test on a QB2 mesh with fabric.
+- **Done (offline; kernels not yet compiled on a device).**
+  - `kernels/amm_rd1.h` `amm_dram_read`: on NoC1 (`noc_index`, compile time: a swapped kernel, CCL_SWAP or xrd's snd0,
+    gets the right form) a DRAM read in <= 1024 B commands, whole on NoC0; a trid set before the call tags every piece.
+    Used by xag_rd (X / G pages), xrd_rd (P / R packets, 4 KiB), xrs_resid.h (residual tiles), xfu_in0_sender (in0
+    tiles, IN0_DRAM) and mm2d_in0_sender.cpp under `AMM_RD1` (the host sets it on the collectives' 2D programs).
+  - Posted + fence (`AMM_OUT_POSTED`, amm_ow_fence.h) on xag_wr's local copy into G, xrd_wr's last stage and xrd_fin:
+    a ring / cb_o slot is reused once both its fabric send (NIU non-posted "sent") and its local DRAM pages (NIU posted
+    "sent", `noc_posted_writes_num_issued`) have left L1; the fence at the kernel end reads into the idle ring / cb_o.
+  - XRS: ccl_program.cpp `program_2d` builds the 2D program posted (`ex.posted = true`); the two receiver
+    replacements accept `mm2d_in1_receiver_writer.cpp` too (posted builds pick the automatmul copy: without it the XRS
+    receivers would not have been swapped in). xrs_in1_receiver_writer.cpp writes posted and, as
+    mm2d_in1_sender_writer.cpp under XRS_SIG, runs `amm_fence.finish()` (per bank written in the phase the 64 B read of
+    its last 64 B, same door and VC, then the read barrier) strictly before the phase's semaphore increments; finish()
+    clears the bank mask, so each phase fences only its own writes; the last (unsignalled) phase is fenced at the
+    kernel end. The fence reads land in a dedicated CB (`FENCE_CB` = 13, 128 B on the out CB's cores, define
+    `AMM_FENCE_CB`, aligned up to 64 B in the kernel): mid-kernel the out CB may already hold the next phase's packed
+    tiles and in1 may be a sharded tensor. The kernels `#error` without it; XRS_SIG + posted + AMM_NOB is an `#error`
+    (the interleaved writer would signal before the phase's writes issue).
+  - Audit (`amm_dram_audit.hpp`): entries for xag_rd, xag_wr, xfu_in0_sender, xrs_in0_receiver (residual), xrs_in1_
+    receiver_writer, xrd_rd / wr / fin; `check_program(..., fabric)`: with fabric the lock check adds the routers' acked
+    NoC1 DRAM writes (`fabric_edm_write`), so every NoC1 DRAM read must be <= 1 KiB; ccl_ops.cpp convert() passes
+    fabric = true. `fence_findings` also refuses XRS_SIG + posted without the scratch CB.
+  - Result (`krn_audit` with fabric for ccl=, `krn/out/ccl2`): 60 / 60 collective programs clean (doors under both
+    tables, 0 lock exposures with the EDM writes counted, fence check) for AllGather, FusedAG, FusedRS (4 launches),
+    FusedRS1, FusedRSD on the fake QB2 ring (cov_ccl_rs32 FusedRSD: no plan, as before); every non-collective coverage
+    case still clean (`krn/out/cov2`). Not covered offline: the Galaxy GCL variants (XAG_GEN, XAG_MC, glxmesh).
+  - GCL coverage (coordinator: the audit first, the launch check only the backstop): `krn_audit` takes `cn=` (group
+    size), `cring=0` (a line), `galaxy=1` on a fake group (every existing (die, dir, link) a fake channel) and `hk=` hooks
+    (`hk=CCL_MC:1`: the multicast gather). `krn/out/gcl1`, `krn/out/gclmc`: AllGather and FusedAG on groups of 8
+    (ring, line) and 4 (line: XAG_GEN; ring: the QB2 kernels), with and without XAG_MC, FusedRS1 / FusedRS on the
+    4-ring and FusedRS1 on the 8-ring: every program clean (doors, 0 lock exposures with the EDM writes, fence). The
+    fused RS on a line or FusedRSD where Nb / 32 % 8 != 0 is refused by the planner (the split path: tt-metal's RS).
+  - Device checks (coordinator approved): QB2 285969 (after 285961): test_automatmul_ccl.py, then `krn/race/
+    p_race_ccl.py` (9 paths x 20 k calls, every call's per-die output bit-compared with the first call's, first-call
+    PCC; any changed word fails). Galaxy 285976 (after 285960): test_automatmul_glxmesh.py, then `krn/race/
+    p_race_glx.py` (the (8, 4) mesh, both axes, 10 paths under FABRIC_1D_RING and 4 under FABRIC_1D, 5 k calls each,
+    all 32 dies compared). Tree 5cc6d3d802d (krn_tree.tar); inner `krn/jobb/krn_ccl.sh`.
+    Both race scripts also prove their comparator per path (coordinator): one word of a copy of the reference altered
+    must count >= 1 (`selfcheck`), next to the first call's PCC against torch.
+- **Merged tcheda/automatmul (PRV, 48498722790) into krn (73c2f512761).** Conflicts: cost1d.cpp's il read bound (PRV's
+  door_lat and 1D_ILDOOR form, Rb non-const for the RD1_IL / IL_DOORSLOT study hooks) and DESIGN (2.41 and 2.42 both
+  kept). Offline (`krn/out_p/mrg` against `krn/out_p/main4849`): the merged prices differ from PRV's only by the fence
+  term, with the same statistics as against 0a122751070 (2D median +0.30 %, max +1.86 %; BANDS +0.43 %, max +1.36 %;
+  1D +0.14 %; native-sharded 0); 18 picks change configuration (none mode): the 20 of before less glx
+  q27_gateup_p4k prep and glx sub84_m1024 inplace, which PRV's pricing already moved. Job B's trees (269f / cd20)
+  predate the merge.
+- **Item 4 options priced (offline, study hooks, default prices unchanged: 830-run identity against `krn/out_p/mrg`).**
+  `RD1_IN0N0=1` (option (a)): the 1D in0 pages read whole on NoC0 by the sender core's RISCV_0, which also issues that
+  core's in1 reads (iss0 += IL_ISS0 + IL_ISS x ibw x pcn, or the strip reader's iss1), handed to RISCV_1 through the in0
+  CB after one poll (C_ISS_FLOOR), multicast on NoC1; the in0 pages join every bank's NoC0 door slots (the busiest
+  bank's share of Mt x Kt). `RD1_IN0N0=2`: a bound, the sender's own in1 issue left out (a sender core with no weight
+  columns). `RD1_ILH=1` (option (c)): each cross-door tile as two halves (544 + 544 B). With `1D_ILDOOR=1` and
+  IL_DOORSLOT the per-door bound charges each read max(door_read_floor(bytes), bytes at CH_GBPS). Under the bit
+  (RD1_SPLIT 2, RD1_WS 28, RD1_IL, IL_DOORSLOT; `krn/out_p/i4_*`), il_q27_inproj_m128 inplace, QB2 / Galaxy us:
+  default 55.59 / 76.11; bit 64.88 / 82.87; (a) 63.05 / 80.51 (QB2 bound by the cross door's 1024 + 64 pieces in the
+  slot model, 61.70 with the cross tiles whole; Galaxy by RISCV_0's in0 + in1 issue, 3.7 k against 2.3 k cycles per
+  block); (c) 64.88 / 82.87 (no change: in the slot model a half costs a slot like the 64 B piece; under the measured
+  floor 544 + 544 is ~35.7 cycles against ~37.6 for 1024 + 64, but the cross door then does not bind; RDP 285845 measured
+  1024 + 64 at ~42 cycles a tile at one door, the slot model's 42.9; 544 B is not measured); (a) with a dedicated
+  sender (bound) 63.05 / 76.99. Projected over tt with INT4's ratios: (a) 1.040 / 1.037, (c) 1.070 / 1.067: neither
+  brings the cell under tt; release-wide only this cell newly crosses (margin.py, min of bit and (a): 1D max +13.4 %).
+  Per-core map for (a): sender RISCV_0 NoC0 (in1 + in0 reads, EP_NOC0 doors), RISCV_1 NoC1 (multicast, credits, posted
+  writes + fence; no DRAM read inside the open multicast); receivers RISCV_0 NoC0 (own-side il), RISCV_1 NoC1 (in0
+  receive, cross reads <= 1 KiB, posted writes + fence); TRISCs none: no two RISCs of a core on one NoC.
+- **Merged tcheda/automatmul (dfb504d7acc: NWT R2, K pad, raw cache by spec, batched DRAM) into krn (406290b2cda).**
+  Conflicts: mm2d_in0_sender.cpp (the AMM_RD1 read macro next to nwt's inactive AMM_SPARSE paths; under AMM_RD1 the
+  sparsity rows' DRAM reads are capped at 1 KiB, `AMM_SP_RD_MAX` 1024) and cost2d.cpp plan_batched (nwt's L1 weight
+  latency with the fence term). Offline: the 830 prices equal the pre-merge krn's (`krn/out_p/m2` against `mrg`);
+  against dfb504d7acc (`u2dfb5`) only the fence term (2D median +0.30 %, max +1.86 %; BANDS +0.43 %, max +1.36 %; 1D
+  +0.14 %, max +0.83 %; native-sharded 0), 18 picks change configuration (9 of the 332 release runs), none mode. Audit
+  (`krn/out/m2_rel`, `m2_cov`): 858 release programs clean (doors under both tables, 0 lock exposures, fence check),
+  coverage unchanged from cov3 (the 12 refusals are the planner's GCL split refusals). Host build -Werror clean
+  (sandbox, 0 warnings); the kernels JIT on device only.
+- **Deeper in0 ring (STEP 1), note from the pricing agent (prva, 2026-12-16).** In in0r_il.cpp order 0 the credit for
+  block k waits for the core's NoC0 barrier of block k - 2 through il_go(k - 1): a 3-block loop independent of
+  nslot0. A deeper ring loosens only the slot loop unless the credit also leaves the il_go wait; orders 1-3 moved it
+  and measured slower (round 17), so a design must beat order 0 on both platforms. prva's q27_inproj zone stamps come
+  to KRN.
+- **Stale-object hazard in the offline audit build (DET, 2026-12-16).** krn/build.sh reused objects by .cpp mtime only, so after cost2d::Io's reorder krn_audit_m3 linked a stale 24-byte-Io cost2d.o: `posted` came from padding and glx notra_m128_k4096 inplace flipped 2D / BANDS run to run (ODR mismatch, no source bug). build.sh now rebuilds on header (-MMD depfile), SRC or flag change; regenerated from a FORCE=1 build, `out/m3_rel` and `m3_cov` change in 5 files (notra_m128_k4096 inplace glx and QB2 d1-d3 2D -> BANDS, glx q27_qkvg_p2k prep chunks 2 -> 1), agree with pharn on all 830 modes, and are identical over 10 runs (pbuild.sh always rebuilds, so pharn and pdiff_m3 are unchanged).
+- **Job B, the release-baseline A/B (QB2 285961, Galaxy 285960; old cd20e9280f3 vs new 269f, plus tt; `krn/jobb/jobb_an.py`).**
+  QB2 204 cells, new/old median 1.0057 max 1.033; Galaxy 168 cells, median 1.0065 max 1.035; tag noise median 0.04 %,
+  p90 0.32 / 0.23 %. PCC: no regression, none < 0.98; 0 errors; every reset rc=0 (QB2 d2's tt arm hung once, killed by
+  the guard, reset served; its tt tag a is missing for il_head_m32, il_q27_inproj_m1024, tra_m128_k4096, which use tag b
+  only, flagged TT_PARTIAL). Fence cost: 10 QB2 and 11 Galaxy small d0 cells with unchanged picks at new/old 1.020-1.035
+  (l70_qkv / wo / ff1, th16_*, wl1*, sub84 / sub86o_m32 prep, tra_m32 prep, dt_dn_m1024 prep), all <= tt. Changed picks
+  at new/old 1.005-1.020 (QB2 tra_m128_k4096 prep d0-d3 2D sub (1,3) -> (1,1); Galaxy q27_down_p256 inplace,
+  dt_up_bf16_bf4_m32 inplace, il_q27_inproj_m128 prep, tra_m32 prep) compare new tree against old, so each includes the
+  fence; judged a pass (coordinator, 2026-12-16): inside the fence-cost band and all <= tt. Over tt, pre-existing (old over
+  too): QB2 d0 trb_n2k_m32 inplace 1.072 (old 1.067), trb_m32 inplace 1.050 (1.043), w32_m1024 inplace 1.009 / prep
+  1.006, l70_ff2_p4k prep a tie; Galaxy d0 trb_m32 inplace 1.019 (1.013). New over tt: QB2 d0 sub84_m32 inplace 1.0087
+  (old 0.994), the fence's 1.5 % on an unchanged pick: a tracked release blocker (blk agent), not a merge stop for the
+  hang fix. Next KRN item: the fence's cost (the read-back without the full posted-flush wait; overlap with the tail).
+- **Collectives JIT fix (9f049fb6525).** The CCL checks on 5cc6d3d802d (QB2 285969: 28 failed / 21 passed, race 0 records;
+  Galaxy 285976 glxmesh 70 failed / 84 passed, stopped by the stop file) failed to JIT xfu_in0_sender without XRS:
+  amm_dram_read came only through xrs_resid.h under #ifdef XRS. xfu_in0_sender.cpp now includes amm_rd1.h always.
+  Resubmitted as QB2 286844 / Galaxy 286845.
+
 ### 2.42 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
 
 Branch `tcheda/automatmul-prv` (from 0a122751070). Harness: the P8 / DBK19 offline planner (`pharn`, stub headers)

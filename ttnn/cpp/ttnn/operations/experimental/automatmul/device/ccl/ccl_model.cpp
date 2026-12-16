@@ -348,7 +348,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
         kw.ibw_only = ibw;
         std::optional<std::pair<double, std::vector<cost2d::Chunk>>> r;
         try {
-            r = cost2d::plan(w.Kt * 32, Nt * 32, S, dt, fid, cost2d::Io{true, true}, a.grid, L1_CB_BUDGET_2D, w.tb,
+            r = cost2d::plan(w.Kt * 32, Nt * 32, S, dt, fid, cost2d::Io{true, true, 0, 0, 0, false}, a.grid, L1_CB_BUDGET_2D, w.tb,
                              std::nullopt, hw::act_cycles(epi.act, 0), a.m_mult, kw);
         } catch (const std::exception&) {
             r.reset();
@@ -567,7 +567,7 @@ ChunkAt chunk_at(const WeightLayout& w, const cost::CostEpi& epi, const cost2d::
     cfg.Nt_full = 0;
     cfg.nt0 = c.nt0;
     const auto [T, tm] = cost2d::estimate(c.Mt, w.Kt, c.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), cfg,
-                                          cost2d::Io{true, true}, w.tb, 0.0, hw::act_cycles(epi.act, 0), f);
+                                          cost2d::Io{true, true, 0, 0, 0, false}, w.tb, 0.0, hw::act_cycles(epi.act, 0), f);
     return ChunkAt{T, tm.fill, tm.out_tail, tm.busy};
 }
 

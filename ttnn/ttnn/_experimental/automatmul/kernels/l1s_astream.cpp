@@ -41,6 +41,12 @@
 #endif
 #endif
 
+// AMM_OUT_POSTED (KRN, DESIGN.md 2.41; host: an interleaved DRAM output, OUT_MODE 0): the pages go posted through
+// amm_ow_fence.h (VC NOC_UNICAST_WRITE_VC, noc_async_write_page's), finished before the slots are popped
+#ifdef AMM_OUT_POSTED
+#include "amm_ow_fence.h"
+#endif
+
 void kernel_main() {
     constexpr uint32_t cb_in0 = get_compile_time_arg_val(0);
     constexpr uint32_t cb_out = get_compile_time_arg_val(1);
@@ -370,14 +376,26 @@ void kernel_main() {
         } else {
             const auto s_out = TensorAccessor(out_args, out_addr);
             uint32_t t = 0;
+#ifdef AMM_OUT_POSTED
+            AmmOwFence fence;
+#endif
             for (uint32_t m = 0; m < m_r; ++m) {
                 for (uint32_t n = 0; n < ow; ++n) {
                     if (m < m_valid && oc0 + n < Nt_out) {
+#ifdef AMM_OUT_POSTED
+                        const uint32_t opg = (mt0 + m) * Nt_out + AMM_OCOL(oc0 + n);
+                        fence.write(src0 + t * otb, s_out.get_noc_addr(opg), otb, opg % NUM_DRAM_BANKS,
+                                    NOC_UNICAST_WRITE_VC);
+#else
                         noc_async_write_page((mt0 + m) * Nt_out + AMM_OCOL(oc0 + n), s_out, src0 + t * otb);
+#endif
                     }
                     ++t;
                 }
             }
+#ifdef AMM_OUT_POSTED
+            fence.finish(src0);  // flushed first: the slots' data has left, the fence reads land there
+#endif
         }
 #ifdef AMM_OUT_NOCW
         ow_flush(0x4000);

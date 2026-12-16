@@ -30,6 +30,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "amm_rd1.h"  // KRN: amm_dram_read, NoC1 DRAM reads <= 1 KiB per command (also without XRS: XAG, decoupled RS)
 #ifdef XRS
 #include "xrs_resid.h"
 #endif
@@ -228,7 +229,11 @@ void kernel_main() {
             const uint32_t page = prow + wl;
             uint32_t bank = page % NB, off = src_addr + (page / NB) * tb;
             for (uint32_t w = wl; w < wh; ++w) {
-                noc_async_read(get_noc_addr_from_bank_id<IN0_DRAM == 1>(bank, off), dst, tb);
+                if constexpr (IN0_DRAM == 1) {  // KRN: NoC1 DRAM reads <= 1 KiB per command (amm_rd1.h)
+                    amm_dram_read(get_noc_addr_from_bank_id<true>(bank, off), dst, tb);
+                } else {
+                    noc_async_read(get_noc_addr_from_bank_id<false>(bank, off), dst, tb);
+                }
                 dst += tb;
                 if (++bank == NB) {
                     bank = 0;

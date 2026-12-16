@@ -21,6 +21,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "../amm_guard.hpp"
+#include "../amm_lock_scheme.hpp"
 #include "../bands/bands_geometry.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost {
@@ -120,6 +121,9 @@ std::vector<BandsVariant> BandsPlanner::variants(
             multi = multi || br.rects.size() > 1;
         }
         for (bool sw : {false, true}) {
+            if (sw && rd1_split()) {  // KRN RD1_SPLIT: the swapped variant streams the weight on NoC1
+                continue;
+            }
             for (const char* act : (multi ? std::vector<const char*>{"aside", "onerect"} : std::vector<const char*>{"onerect"})) {
                 out.push_back(BandsVariant{sw, act, comp, std::nullopt});
             }

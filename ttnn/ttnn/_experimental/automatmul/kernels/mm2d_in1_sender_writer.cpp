@@ -46,6 +46,15 @@
 #endif
 #endif
 #ifdef XRS_SIG
+// KRN (DESIGN.md 2.41, the collectives fix): with AMM_OUT_POSTED the caller runs amm_fence.finish() first (every write
+// of the phase complete: per bank written, a 64 B read of the last 64 B written there, same door and VC, then the read
+// barrier); the reads land in AMM_FENCE_CB (128 B, dedicated: the out CB may already hold the next phase's tiles).
+#if defined(AMM_OUT_POSTED) && !defined(AMM_FENCE_CB)
+#error "XRS_SIG with AMM_OUT_POSTED needs AMM_FENCE_CB (the fence reads' scratch)"
+#endif
+#if defined(AMM_OUT_POSTED) && defined(AMM_NOB)
+#error "XRS_SIG with AMM_OUT_POSTED: interleaved output blocks (AMM_NOB) would signal before the phase's writes issue"
+#endif
 // X2: after a phase's output block is written (every write acked), one increment of the RS workers' "written" counter
 // (program semaphore XRS_WSEM on each of the 4 worker cores, NoC coordinates XRS_WXY = x0, y0, x1, y1, ...)
 inline void xrs_signal_written() {
@@ -64,7 +73,16 @@ inline void xrs_signal_written() {
 // go on static VC 3 and banks 0-3 (x = 0) on NOC_UNICAST_WRITE_VC, as amm_out_r1.h / astream_out.cpp: a door row's two
 // NoC1 doors share its westbound links, and on one VC a page held at one door blocks the other door's pages behind it
 // (wormhole head-of-line; DESIGN.md 2.18 N15, BSM2, 2.24 ISR-7). One tile per NoC per bank either way (doors unchanged).
-#ifdef AMM_OUT_WVC
+#ifdef AMM_OUT_POSTED
+// KRN (DESIGN.md 2.41): a DRAM output's pages go posted through amm_fence (amm_ow_fence.h), finished at the kernel end
+#include "amm_ow_fence.h"
+#define AMM_2D_OWRITE(pid)                                                                                              \
+    do {                                                                                                                \
+        const uint32_t p_ = (pid);                                                                                      \
+        amm_fence.write(dfb_out.get_read_ptr() + out_read_offset, s.get_noc_addr(p_), output_single_tile_size_bytes,    \
+                        p_ % NUM_DRAM_BANKS, AMM_OWVC(p_));                                                             \
+    } while (0)
+#elif defined(AMM_OUT_WVC)
 #define AMM_2D_OWRITE(pid)                                                                                              \
     do {                                                                                                                \
         const uint32_t p_ = (pid);                                                                                      \
@@ -308,6 +326,9 @@ void kernel_main() {
     const Noc noc;
     DataflowBuffer dfb_in1(dfb_id_in1);
     DataflowBuffer dfb_out(dfb_id_out0);
+#ifdef AMM_OUT_POSTED
+    AmmOwFence amm_fence;  // KRN: the posted output pages' completion (amm_ow_fence.h)
+#endif
     Semaphore<> sender_sem(get_compile_time_arg_val(10));
     Semaphore<> receiver_sem(get_compile_time_arg_val(11));
 #ifdef FUSE_BIAS
@@ -387,6 +408,9 @@ void kernel_main() {
         out_tensor_next_subblock_stride_h, out_tensor_next_h_dim_block_stride, out_tensor_start_tile_id,
         num_blocks_w_dim, last_num_blocks_w_dim, out_tensor_next_w_dim_block_stride, amm_nz_w_full, amm_sbw_full,
         amm_skip_full};
+#ifdef AMM_OUT_POSTED
+    amm_obw.fence = &amm_fence;
+#endif
 #endif
     // `s` is only consumed inside the `#ifndef OUT_SHARDED` write path below; mark it used so
     // sharded builds don't warn (-Wunused-but-set-variable).
@@ -1157,7 +1181,9 @@ void kernel_main() {
                                 out_tensor_sb_row_start_tile_id += out_tensor_stride_h;
                             }
 
-#if defined(AMM_OUT_PERM_WB) || defined(AMM_OUT_WFLUSH)
+#if defined(AMM_OUT_POSTED)
+                            amm_fence.flushed();  // KRN: posted pages, no ack per subblock; the fence at the end
+#elif defined(AMM_OUT_PERM_WB) || defined(AMM_OUT_WFLUSH)
                             // AMM_OUT_WFLUSH (1D, N11 G33): the same for strip weights: no ack round trip per subblock
                             // permuted columns: a subblock's tiles share one DRAM bank; keep several subblocks in flight (their data
                             // has left L1, so the slot can be reused; the kernel ends with a write barrier)
@@ -1207,6 +1233,9 @@ void kernel_main() {
         }
 #ifdef XRS_SIG
         if (b + 1 < batch || XRS_ALLSTACK_V) {
+#ifdef AMM_OUT_POSTED
+            amm_fence.finish((get_write_ptr(AMM_FENCE_CB) + 63u) & ~63u);  // KRN: the phase's writes in DRAM first
+#endif
             xrs_signal_written();  // this core's block of phase b is in DRAM: the RS workers may send it
         }
 #endif
@@ -1231,6 +1260,9 @@ void kernel_main() {
     // Barrier both, unconditionally, mirroring the CCL reader fix in #53595.
 #ifdef AMM_NOB
     amm_obw.write_upto(num_blocks_h_dim * num_blocks_w_dim, 0xffffffffu);  // the last block's output (the program's tail)
+#endif
+#ifdef AMM_OUT_POSTED
+    amm_fence.finish(dfb_out.get_write_ptr());  // every output page popped: the CB's free space takes the fence reads
 #endif
     noc.async_atomic_barrier();
     noc.async_write_barrier();

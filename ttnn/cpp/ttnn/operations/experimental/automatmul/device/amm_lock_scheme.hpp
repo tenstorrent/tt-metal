@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// The response-VC lock scheme (KRN, 2026-12-16; DESIGN.md 2.41; AGENT_RULES "Response-VC lock"): the one place that says
+// how every automatmul program stays clear of the lock, for the builders and for other readers' defaults (NWT's
+// AMM_RD_SPLIT reads LOCK_RD_SPLIT).
+//   PostedFence: every automatmul DRAM output write is posted (no ack) and the writer completes it itself with one 64 B
+//     read per bank of its last write there, same door, same static VC (kernels/amm_ow_fence.h; ORD probe, exabox
+//     285654 / 285744). DRAM reads keep their sizes (16 KiB strip pieces, whole tiles).
+//   NocSplit (not used; Plan B): one NoC carries every DRAM read > 1 KiB and no DRAM write; the other carries the acked
+//     DRAM writes with every DRAM read on it split to <= 1 KiB.
+
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <string>
+
+#include "amm_debug.hpp"
+
+namespace ttnn::experimental::prim::automatmul {
+
+enum class LockScheme : uint8_t { PostedFence = 0, NocSplit = 1 };
+inline constexpr LockScheme LOCK_SCHEME = LockScheme::PostedFence;
+// DRAM reads must be split to <= 1 KiB only where acked DRAM writes share their NoC (NocSplit)
+inline constexpr bool LOCK_RD_SPLIT = LOCK_SCHEME == LockScheme::NocSplit;
+
+// A DRAM output is written posted with the fence. Debug hook OUT_POSTED=0 builds the acked writes of the earlier tree
+// for the offline audit only: the launch check (guard::dram::check_program in native_create, always on, run when a
+// program is built, never on a cached call) refuses every exposed program, so such a program never reaches a device.
+// Device A / B against the acked writes runs the earlier tree.
+inline bool out_posted() { return LOCK_SCHEME == LockScheme::PostedFence && debug::get_or("OUT_POSTED", "1") != "0"; }
+
+// Every DRAM read on NoC1 at most RD1_MAX bytes per command (GLM QB2 hang session, 2026-12-16: the fabric routers'
+// local writes are acked on NoC1, so NoC1 carries acks whatever automatmul does; reads above 1 KiB stay on NoC0).
+// Pricing study first (debug hook RD1_SPLIT=1, KRN 2026-12-16): NoC1 activation / il reads split, the transposed 2D
+// (weight strips on NoC1) and the swapped BANDS variant (weight on NoC1) not offered.
+inline constexpr uint32_t RD1_MAX = 1024;
+inline bool rd1_split() { const auto v = debug::get_or("RD1_SPLIT", "0"); return v == "1" || v == "2"; }
+// RD1_SPLIT=2 (pricing study): the transposed 2D re-oriented (weight strips on NoC0, the in0 pages on NoC1 split),
+// priced with the transposed geometry's other terms unchanged (its multicast routes are the transposed program's)
+inline bool rd1_tr_reorient() { return debug::get_or("RD1_SPLIT", "0") == "2"; }
+inline uint32_t rd1_pieces(double bytes) { return bytes <= RD1_MAX ? 1u : uint32_t((bytes + RD1_MAX - 1) / RD1_MAX); }
+// RD1_WS (pricing study, RISC cycles; unset: the plain split, every piece a full request at its kernel's issue cost):
+// the stateful 1 KiB issue (set_state once per bank, then one with_state per piece, as wstream) costs each further
+// piece of a split read RD1_WS cycles. -> the read's issue in full requests of c_full cycles.
+inline double rd1_ws() {
+    const auto v = debug::get_or("RD1_WS", "");
+    return v.empty() ? -1.0 : std::stod(v);
+}
+inline double rd1_iss(double pieces, double c_full) {
+    const double ws = rd1_ws();
+    return (pieces <= 1.0 || ws < 0.0) ? pieces : 1.0 + (pieces - 1.0) * ws / c_full;
+}
+// the GDDR channel's efficiency by request bytes: 1 / 2 / >= 4 KiB at 0.93 / 0.99 / 1.0, log-linear between (Measured:
+// cost1d REQ_EFF, the same table; DESIGN §2.18)
+inline double req_eff(double b) {
+    if (b >= 4096) {
+        return 1.0;
+    }
+    if (b <= 1024) {
+        return 0.93;
+    }
+    if (b <= 2048) {
+        return 0.93 + 0.06 * std::log2(b / 1024.0);
+    }
+    return 0.99 + 0.01 * std::log2(b / 2048.0);
+}
+
+}  // namespace ttnn::experimental::prim::automatmul
