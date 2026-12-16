@@ -7,6 +7,8 @@
 - `add_sumsq`: the residual add h = x + d (x fp32, d bf16 widened exactly) and the next norm's row sums of squares
   of h (eltwise_kernel.row_sumsq's order) in one pass, instead of typecast + add + row_sumsq reading h back.
 - `side_merge`: the merge of the window attention's per-device side-query partials.
+- `sum_parts`: x [1, P, R, C] summed over its P parts in order (the norms' row statistics gathered over TP), instead
+  of P slices and P - 1 adds.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ import zlib
 
 import ttnn
 
-from .mhc_mix import KERNEL_DIR, TILE, _plan
+from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines
 
 F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
 AS_X, AS_D, AS_ACC, AS_H, AS_SS = 0, 1, 2, 16, 17
@@ -89,6 +91,53 @@ def add_sumsq(x: ttnn.Tensor, d: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]
     program.custom_program_hash = phash
     ttnn.generic_op(io, program)
     return h, ss
+
+
+SP_X, SP_OUT = 0, 16
+
+
+def sum_parts(x: ttnn.Tensor) -> ttnn.Tensor:
+    """x [1, P, R, C] fp32 -> ((x[:, 0] + x[:, 1]) + x[:, 2]) + ... [1, 1, R, C] fp32 (one tile column, C <= 32)."""
+    assert _ok(x, ttnn.float32) and x.padded_shape[-1] == TILE and x.padded_shape[0] == 1, (x.dtype, x.padded_shape)
+    p, r = x.padded_shape[1], x.padded_shape[2]
+    rt = r // TILE
+    device = x.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, x.shape[2], x.shape[3]]), ttnn.float32, ttnn.TILE_LAYOUT,
+                                         device, x.memory_config())  # fmt: skip
+    io = [x, out]
+    key = ("rf_parts", id(device), p, rt) + tuple(t.memory_config().buffer_type for t in io)
+    hit = _PROGRAMS.get(key)
+    if hit is None:
+        grid = device.compute_with_storage_grid_size()
+        _, cores = _plan(rt, grid)
+        wd = _work_defines(rt, grid)
+        cbs = [_cb(cores, SP_X, 2 * p, ttnn.float32, F32_TILE), _cb(cores, SP_OUT, 2, ttnn.float32, F32_TILE)]
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[SP_X] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+        kernels = [
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_rf_parts.cpp"), core_ranges=cores,
+                                  compile_time_args=[SP_X, p, rt] + ttnn.TensorAccessorArgs(x).get_compile_time_args(),
+                                  runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0],
+                                  config=ttnn.ReaderConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
+                                  compile_time_args=[SP_OUT, 1, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+                                  runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0],
+                                  config=ttnn.WriterConfigDescriptor(), defines=wd),
+            ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_rf_parts.cpp"), core_ranges=cores,
+                                  compile_time_args=[SP_X, SP_OUT, p], runtime_args=ttnn.RuntimeArgs(), config=cfg,
+                                  defines=wd),
+        ]  # fmt: skip
+        phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686347 << 32)
+        hit = _PROGRAMS[key] = (kernels, cbs, phash)
+    kernels, cbs, phash = hit
+    kernels[0].common_runtime_args = [x.buffer_address()]
+    kernels[1].common_runtime_args = [out.buffer_address()]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    ttnn.generic_op(io, program)
+    return out
 
 
 SM_O, SM_ST, SM_MX, SM_W, SM_RD, SM_WN, SM_WHI, SM_WLO, SM_OUT = 0, 1, 2, 3, 4, 5, 6, 7, 16

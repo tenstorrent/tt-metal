@@ -23,7 +23,7 @@ from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as
 from models.tt_dit.models.transformers.magi2.eltwise_kernel import mask_kcat
 from models.tt_dit.models.transformers.magi2.layer_kernels import swiglu7
 from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, matmul, reduce_scatter, sdpa_setup
-from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_merge
+from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_merge, sum_parts
 from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
     BLOCK,
     RefinerWindowLayout,
@@ -263,6 +263,19 @@ def test_add_sumsq(mesh_device):
     expected = want.double().pow(2).sum(-1)
     got = device0(ss).double()[..., 0]
     assert ((got - expected).abs() / expected).max() < 1e-4
+
+
+@GALAXY
+@pytest.mark.timeout(600)
+def test_sum_parts(mesh_device):
+    """sum_parts vs the slices and ttnn.add chain it replaces: bit-identical."""
+    gen = torch.Generator().manual_seed(46)
+    parts, rows = 4, 2048
+    g = replicated(mesh_device, torch.randn(1, parts, rows, 1, generator=gen) * 100, ttnn.float32)
+    want = ttnn.slice(g, [0, 0, 0, 0], [1, 1, rows, 1])
+    for t in range(1, parts):
+        want = ttnn.add(want, ttnn.slice(g, [0, t, 0, 0], [1, t + 1, rows, 1]))
+    assert torch.equal(device0(sum_parts(g)), device0(want))
 
 
 @GALAXY

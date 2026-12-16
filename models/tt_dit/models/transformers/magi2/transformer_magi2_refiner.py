@@ -46,7 +46,7 @@ from .layers_magi2 import (
     to_f32,
 )
 from .reference_magi2 import RefinerWindowGeometry
-from .rf_kernels import add_sumsq
+from .rf_kernels import add_sumsq, sum_parts
 from .transformer_magi2 import Magi2PreviewTransformer, PostAdapter, PreAdapter, _safetensors_weight_map, get_coords
 from .window_attention_magi2 import BLOCK, RefinerWindowLayout, refiner_window_attention
 
@@ -91,14 +91,7 @@ def _tp_sum(layout: MeshLayout, ss: ttnn.Tensor) -> ttnn.Tensor:
     """ss [1, 1, R, 1] fp32 summed over TP (the same order on every device); ss deallocated."""
     g = layout.ccl_manager.all_gather(ss, dim=1, mesh_axis=layout.tp_axis, use_hyperparams=False)
     ttnn.deallocate(ss)
-    r = g.shape[2]
-    parts = [ttnn.slice(g, [0, t, 0, 0], [1, t + 1, r, 1]) for t in range(layout.tp)]
-    out = parts[0]
-    for p in parts[1:]:
-        acc = ttnn.add(out, p)
-        ttnn.deallocate(out)
-        ttnn.deallocate(p)
-        out = acc
+    out = sum_parts(g)
     ttnn.deallocate(g)
     return out
 
