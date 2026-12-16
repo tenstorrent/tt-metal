@@ -185,8 +185,10 @@ public:
     /// list them (exit_code ETIMEDOUT) in this context's numbering, and nothing of the call is left pending, so
     /// those ranks can go on together (for example on create_sub_context() without the missing ranks). The job is
     /// not stopped unless the exception is left uncaught. Rank 0 decides; a rank that gets no verdict from it
-    /// within twice the timeout reports rank 0 as missing. A timed barrier costs a message from every rank to rank
-    /// 0 and one back.
+    /// within twice the timeout reports rank 0 as missing (and if rank 0 then arrives later still, it and the
+    /// ranks still waiting proceed without that rank: the ranks share no clock, so the timeout bounds how far
+    /// apart arrivals may be for the outcome to be the same everywhere). A timed barrier costs a message from
+    /// every rank to rank 0 and one back.
     virtual void barrier(OperationTimeout timeout = std::nullopt) const = 0;
 
     //--- Point-to-point (blocking) -----------------------------------------
