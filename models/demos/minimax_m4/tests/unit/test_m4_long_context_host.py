@@ -64,10 +64,12 @@ def test_runner_chunk_contract_at_1m(expect_error):
         validate_chunks([PrefillChunk(0, seq, seq + 1)], chunk_size=C, forward_chunks=1, num_users=17, max_seq_len=seq)
 
 
-@pytest.mark.parametrize("cached,expect", [(0, 0), (1, 0), (C - 1, 0), (C, C), (700_001, 136 * C), (M, 204 * C)])
+@pytest.mark.parametrize(
+    "cached,expect", [(0, 0), (1, 0), (127, 0), (128, 128), (C - 1, C - 128), (C, C), (5952, 5888), (M, M)]
+)
 def test_resume_start(cached, expect):
-    assert lc.resume_start(cached, C) == expect
-    assert expect % C == 0 and cached - expect < C
+    assert lc.resume_start(cached, C) == expect == lc.resume_start(cached)
+    assert expect % lc.START_ALIGN == 0 and cached - expect < lc.START_ALIGN
 
 
 def test_fit_sets_slot_count():

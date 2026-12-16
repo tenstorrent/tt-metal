@@ -3,8 +3,10 @@
 """MiniMax-M4 chunked prefill (milestone 3, step 1): one layer run chunk by chunk into persistent per-slot caches.
 
 Layout (the DSA serving path's, see reports/03_runner_plan.md):
-  * block-cyclic SP: chip c of a chunk starting at `start` holds positions start + c*cl + r (cl = C / sp), so over
-    chunks it owns global blocks c, c+sp, ...;
+  * block-cyclic SP: chip c owns the global cl-token blocks c, c+sp, ... (cl = C / sp). A chunk may start on any
+    multiple of 128 (long_context.START_ALIGN): it is rotated over the blocks (chunk_layout.rotated_chunk_positions,
+    the same mapping update_padded_kv_cache writes and the H2D tokens arrive in); a chunk-aligned start gives chip c
+    positions start + c*cl + r;
   * latent cache  [users*layers, 1, max_seq/sp, 256]  fp8_e4m3 (or bf16) ROW_MAJOR, channel order [V192 | rope64];
   * key cache     [users*layers, 1, max_seq/(sp*4), 128] bfp8 TILE, the 4:1 pooled index keys (chunk_local cl/4);
   * both written per chip with update_padded_kv_cache, user-major slot = user * layers + layer.
@@ -46,6 +48,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
 from models.demos.minimax_m4.reference.m4ref.model import rope_cos_sin
 
 from .attention import FORCED, SENTINEL, M4PrefillAttention, rope_rows
+from .long_context import populated_slabs
 from .expand import apply_block_mask, block_row_consts, expand_blocks, token_offsets
 from .layer import M4PrefillLayer
 from .profiling import COARSE, zone
@@ -230,10 +233,16 @@ def _zeros_like_rows(cache, rows: int):
 
 class M4ChunkedAttention(M4PrefillAttention):
     def chunk_positions(self, start: int, chunk: int) -> torch.Tensor:
-        """[sp, cl] absolute positions of each chip's rows (chunk-aligned start)."""
-        cl = chunk // self.sp
-        assert start % chunk == 0, "BRINGUP: chunk-aligned starts only"
-        return start + torch.arange(self.sp)[:, None] * cl + torch.arange(cl)[None, :]
+        """[sp, cl] absolute positions of each chip's rows. Any 128-aligned start: the chunk is rotated over the
+        block-cyclic layout (chip c owns the cl-token blocks c, c+sp, ...), exactly as update_padded_kv_cache writes
+        it and as the H2D tokens arrive (chunk_layout.rotated_chunk_positions); chunk-aligned starts reduce to
+        start + c*cl + r."""
+        from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
+
+        from .long_context import check_start
+
+        check_start(start)
+        return torch.tensor(rotated_chunk_positions(start, self.sp, chunk // self.sp), dtype=torch.long)
 
     def chunk_tables(self, pos: torch.Tensor):
         c, (sp, cl) = self.cfg, pos.shape
@@ -381,7 +390,7 @@ class M4ChunkedAttention(M4PrefillAttention):
         meta = ctx.get("meta")
         dev = "cur" in ctx
         assert caches.max_seq_len % C == 0, f"max_seq_len {caches.max_seq_len} must be whole {C}-token chunks"
-        nslab = prefix_slabs(start // C + 1, caches.max_seq_len // C)  # bucketed: shapes depend on it only
+        nslab = prefix_slabs(populated_slabs(start, C), caches.max_seq_len // C)  # bucketed: shapes depend on it only
         L = caches.num_layers
 
         # --- indexer: write this chunk's pooled keys, gather the slot's key prefix, score, select.

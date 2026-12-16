@@ -10,8 +10,10 @@ i.e. rows per chip a multiple of 8 banks x 32 tokens (common/prefill/runners/kv_
 pool 4 the quantum is lcm(5120, 8192) = 40,960 and the cache is 1,064,960 (208 chunks; P1 on silicon refused
 1,049,600). The rows past the limit are never written because every chunk end is checked against the limit.
 
-Resume: chunks must start on a chunk boundary (block-cyclic SP layout), so a prefix hit of `cached` tokens resumes
-at floor(cached / C) * C and recomputes at most C - 1 tokens, rewriting the same KV rows.
+Resume: a chunk may start on any multiple of START_ALIGN = 128 (the block-cyclic SP layout places a rotated chunk
+via update_padded_kv_cache's local_cache_offset; the tokens arrive rotated by their start, d-gen's
+ring_sdpa_reshuffle / chunk_layout.rotate_chunk_tokens). A prefix hit of `cached` tokens resumes at
+floor(cached / 128) * 128 and recomputes at most 127 tokens, rewriting the same KV rows.
 
     python -m models.demos.minimax_m4.tt.long_context --chunk 5120      # PREFILL_MAX_SEQ_LEN + fit table
 """
@@ -65,12 +67,27 @@ def check_chunk_end(actual_end: int, context: int | None = None) -> None:
         raise ValueError(f"chunk ends at {actual_end}: past the {context}-token context limit (prompt + output)")
 
 
-def resume_start(cached_tokens: int, chunk_size: int) -> int:
-    """Where to resume a request whose first `cached_tokens` are already in the slot: the chunk boundary at or
-    below it (recompute the partial chunk; the rows rewritten are identical)."""
+START_ALIGN = 128  # pooled index keys: a chunk's key rows start at start / 4, which must be tile-aligned (32 rows)
+
+
+def check_start(start: int) -> None:
+    """Refuse a chunk start the caches cannot hold: any multiple of START_ALIGN is fine (block-cyclic rotation)."""
+    if start < 0 or start % START_ALIGN:
+        raise ValueError(f"chunk start {start} is not a multiple of {START_ALIGN} (pooled index keys are tile rows)")
+
+
+def populated_slabs(start: int, chunk_size: int) -> int:
+    """Slabs of the slot touched up to the end of a chunk at `start` (a rotated chunk spans two slabs)."""
+    return -(-(start + chunk_size) // chunk_size)
+
+
+def resume_start(cached_tokens: int, chunk_size: int | None = None) -> int:
+    """Where to resume a request whose first `cached_tokens` are already in the slot: the START_ALIGN boundary at or
+    below it (recompute the partial tail; the rows rewritten are identical). `chunk_size` is accepted for the old
+    signature and ignored: chunks no longer need to start on a chunk boundary."""
     if cached_tokens < 0:
         raise ValueError(f"cached_tokens {cached_tokens} < 0")
-    return cached_tokens // chunk_size * chunk_size
+    return cached_tokens // START_ALIGN * START_ALIGN
 
 
 # ---------------------------------------------------------------------------------------------- DRAM fit (estimate)

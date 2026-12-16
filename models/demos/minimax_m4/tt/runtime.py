@@ -138,9 +138,9 @@ class TtM4PrefillRuntime:
         start are contiguous slices). Other ranks: a zero activation placeholder [1,planes,cl,H] per chip."""
         cfg, sp = self.config, self.config.sp_factor
         cl = cfg.chunk_size // sp
-        assert (
-            actual_start % cfg.chunk_size == 0
-        ), "BRINGUP: chunk-aligned starts only (resume: long_context.resume_start)"
+        from .long_context import check_start
+
+        check_start(actual_start)  # any 128-aligned start; tokens arrive rotated by it (chunk_layout)
         if not cfg.is_first_rank:
             return self._shard(
                 torch.zeros(sp, self.in_planes, cl, self.cfg.hidden, dtype=torch.bfloat16),
@@ -262,9 +262,10 @@ class TtM4PrefillRuntime:
     # ------------------------------------------------------------------ trace (P8)
     def _bucket(self, start: int) -> int:
         from .chunked import prefix_slabs
+        from .long_context import populated_slabs
 
         C = self.config.chunk_size
-        return prefix_slabs(start // C + 1, self.config.max_seq_len // C)
+        return prefix_slabs(populated_slabs(start, C), self.config.max_seq_len // C)
 
     def _trace_ack(self, warm: bool):
         """In-trace D2H ack: one record per layer reading the persistent self._md (refreshed before each replay)."""
