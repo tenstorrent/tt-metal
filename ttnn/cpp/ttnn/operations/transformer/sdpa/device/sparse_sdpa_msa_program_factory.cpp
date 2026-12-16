@@ -9,7 +9,7 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>  // NUM_CIRCULAR_BUFFERS
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -115,16 +115,22 @@ tt::tt_metal::ProgramDescriptor SparseSDPAMsaOperation::recipe_layout(
         });
     };
     constexpr tt::DataFormat bf = tt::DataFormat::Float16_b;
+    const uint32_t l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*t.q.device()).node_local_mem_alignment();
     add_cb(msa_cb::q_rm, g.q_row_bytes, q_tiles * tt::constants::TILE_HEIGHT, g.q_rm_df);
     add_cb(msa_cb::idx, g.idx_row_bytes, 1, bf);
-    add_cb(msa_cb::ctrl, message_page_bytes(sparse_sdpa_msa::ctrl::WORD_COUNT), 2, bf);
-    add_cb(msa_cb::kreq, message_page_bytes(sparse_sdpa_msa::kreq::WORD_COUNT), 2, bf);
-    add_cb(msa_cb::kack, message_page_bytes(1), 2, bf);
+    add_cb(msa_cb::ctrl, message_page_bytes(sparse_sdpa_msa::ctrl::WORD_COUNT, l1_alignment), 2, bf);
+    add_cb(msa_cb::kreq, message_page_bytes(sparse_sdpa_msa::kreq::WORD_COUNT, l1_alignment), 2, bf);
+    add_cb(msa_cb::kack, message_page_bytes(1, l1_alignment), 2, bf);
     add_cb(msa_cb::out_rm, tt::tile_size(g.out_df), g.Sqt * g.vDHt, g.out_df);
     if (kv_cache_slots > 0) {
         // The reader runs one block ahead of compute (a miss's DRAM read overlaps the previous block's math) and
         // keeps the previous block's slot off the victim list.
-        add_cb(msa_cb::slot, message_page_bytes(1), sparse_sdpa_msa::KV_CACHE_SLOT_DEPTH, tt::DataFormat::UInt32);
+        add_cb(
+            msa_cb::slot,
+            message_page_bytes(1, l1_alignment),
+            sparse_sdpa_msa::KV_CACHE_SLOT_DEPTH,
+            tt::DataFormat::UInt32);
     }
     // fp8 Q tilizes through the FP32 dest.
     auto& compute = program.kernels.front();
@@ -170,7 +176,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAMsaOperation::SparseSDPAMsaProgramFact
     auto& recipe_compute = layout.kernels.front();
     const uint32_t q_tiles = recipes::named_arg(recipe_compute.named_compile_time_args, "q_tiles");
     {
-        const uint64_t cb_align = tt::tt_metal::hal::get_dram_alignment();
+        const uint64_t cb_align = tt::tt_metal::experimental::get_device_properties(*t.q.device()).dram_alignment();
         uint64_t cb_bytes = 0;
         for (const auto& c : desc.cbs) {
             cb_bytes += tt::align(static_cast<uint64_t>(c.total_size), cb_align);
@@ -235,12 +241,12 @@ tt::tt_metal::ProgramDescriptor SparseSDPAMsaOperation::SparseSDPAMsaProgramFact
     reader_args.set(rct::Q_TILES, q_tiles);
     std::vector<uint32_t> reader_ct = reader_args.take();
     std::vector<uint32_t> reader_crt;
-    tt::tt_metal::TensorAccessorArgs(t.q.buffer()).append_to(reader_ct, reader_crt);
-    tt::tt_metal::TensorAccessorArgs(t.k.buffer(), tensor_accessor::ArgConfig::RuntimeTensorShape)
+    tt::tt_metal::TensorAccessorArgs(t.q.mesh_tensor()).append_to(reader_ct, reader_crt);
+    tt::tt_metal::TensorAccessorArgs(t.k.mesh_tensor(), tensor_accessor::ArgConfig::RuntimeTensorShape)
         .append_to(reader_ct, reader_crt);
-    tt::tt_metal::TensorAccessorArgs(t.v.buffer(), tensor_accessor::ArgConfig::RuntimeTensorShape)
+    tt::tt_metal::TensorAccessorArgs(t.v.mesh_tensor(), tensor_accessor::ArgConfig::RuntimeTensorShape)
         .append_to(reader_ct, reader_crt);
-    tt::tt_metal::TensorAccessorArgs(t.indices.buffer()).append_to(reader_ct, reader_crt);
+    tt::tt_metal::TensorAccessorArgs(t.indices.mesh_tensor()).append_to(reader_ct, reader_crt);
 
     // Writer builds persistent compute tiles, co-gathers K/V halves, and drains row-major output.
     const uint32_t row_bytes = vDHt * tt::constants::TILE_WIDTH * out_elem_bytes;
@@ -267,10 +273,10 @@ tt::tt_metal::ProgramDescriptor SparseSDPAMsaOperation::SparseSDPAMsaProgramFact
     writer_args.set(wct::D_TILES, DHt);
     std::vector<uint32_t> writer_ct = writer_args.take();
     std::vector<uint32_t> writer_crt;
-    tt::tt_metal::TensorAccessorArgs(output.buffer()).append_to(writer_ct, writer_crt);
-    tt::tt_metal::TensorAccessorArgs(t.k.buffer(), tensor_accessor::ArgConfig::RuntimeTensorShape)
+    tt::tt_metal::TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct, writer_crt);
+    tt::tt_metal::TensorAccessorArgs(t.k.mesh_tensor(), tensor_accessor::ArgConfig::RuntimeTensorShape)
         .append_to(writer_ct, writer_crt);
-    tt::tt_metal::TensorAccessorArgs(t.v.buffer(), tensor_accessor::ArgConfig::RuntimeTensorShape)
+    tt::tt_metal::TensorAccessorArgs(t.v.mesh_tensor(), tensor_accessor::ArgConfig::RuntimeTensorShape)
         .append_to(writer_ct, writer_crt);
 
     // ---- kernels ----
