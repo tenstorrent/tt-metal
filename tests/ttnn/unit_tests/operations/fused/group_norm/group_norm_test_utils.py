@@ -212,15 +212,30 @@ def create_ttnn_input_tensor(tensor, device, *, dtype, layout, memory_config=Non
 
 # --- Tolerances and output check ---------------------------------------------
 
-# (PCC >=, relative RMS <=) per input dtype.
+# (PCC >=, relative RMS <=) per input dtype, about 2x the worst cell of this suite on Blackhole (relative RMS:
+# float32 0.0019, bfloat16 0.0039, bfloat8_b 0.0133). The PCC half rarely binds before the RMS half; it stays at the
+# usual TTNN normalization bar.
 TOLERANCES = {
-    ttnn.float32: (0.999, 0.01),
-    ttnn.bfloat16: (0.995, 0.02),
-    ttnn.bfloat8_b: (0.99, 0.10),
+    ttnn.float32: (0.9999, 0.004),
+    ttnn.bfloat16: (0.9999, 0.008),
+    ttnn.bfloat8_b: (0.9995, 0.03),
 }
 
-# bf16 bar for the sharded-topology checks (relative RMS looser than TOLERANCES[bfloat16]).
-BF16_SHARDED_TOLERANCE = (0.995, 0.04)
+# Sharded bf16 cells measure no worse than interleaved ones (worst 0.0028).
+BF16_SHARDED_TOLERANCE = TOLERANCES[ttnn.bfloat16]
+
+# bfloat8_b gamma / beta against a reference with unquantized affine: the affine quantization dominates (relative RMS
+# worst 0.0082, max-abs bound below worst 0.0089, for float32 and bfloat16 inputs).
+BF8B_AFFINE_TOLERANCE = (0.9995, 0.02, 0.02)
+
+# Max |actual - expected| <= bound * max(1, max |expected|), per output dtype: about 2x the worst cell (float32 0.0033,
+# bfloat16 0.0076 = one output ulp at the largest value, bfloat8_b 0.0146). Catches a localized error (one wrong tile
+# or group) that the whole-tensor RMS averages away.
+MAX_ABS_REL = {
+    ttnn.float32: 0.008,
+    ttnn.bfloat16: 0.016,
+    ttnn.bfloat8_b: 0.03,
+}
 
 # Bar for large shapes and offset-heavy inputs.
 LARGE_SHAPE_TOLERANCE = (0.999, 0.01)
@@ -256,9 +271,11 @@ def compute_metrics(actual, expected):
 
 
 def check_output(ttnn_output, expected, *, shape, dtype, expected_layout, tolerance):
-    """Check the output's shape, dtype and layout, then PCC >= tolerance[0], relative RMS <= tolerance[1] and no
-    inf / nan against the torch `expected`. Returns the measured metrics."""
-    pcc_min, rms_max = tolerance
+    """Check the output's shape, dtype and layout, then PCC >= tolerance[0], relative RMS <= tolerance[1], max abs
+    error <= max-abs bound * max(1, max |expected|) and no inf / nan against the torch `expected`. The max-abs bound is
+    tolerance[2] when given, else MAX_ABS_REL[dtype]. Returns the measured metrics."""
+    pcc_min, rms_max = tolerance[:2]
+    max_abs_rel = tolerance[2] if len(tolerance) > 2 else MAX_ABS_REL.get(dtype)
     assert list(ttnn_output.shape) == list(shape), f"shape {list(ttnn_output.shape)} != expected {list(shape)}"
     assert ttnn_output.dtype == dtype, f"dtype {ttnn_output.dtype} != expected {dtype}"
     assert ttnn_output.layout == expected_layout, f"layout {ttnn_output.layout} != expected {expected_layout}"
@@ -269,6 +286,10 @@ def check_output(ttnn_output, expected, *, shape, dtype, expected_layout, tolera
         misses.append(f"pcc={m['pcc']:.6g} < target {pcc_min:.6g}")
     if m["rms"] > rms_max:
         misses.append(f"rms={m['rms']:.6g} > target {rms_max:.6g}")
+    if max_abs_rel is not None:
+        max_abs_max = max_abs_rel * max(1.0, expected.abs().max().item())
+        if m["max_abs"] > max_abs_max:
+            misses.append(f"max_abs={m['max_abs']:.6g} > target {max_abs_max:.6g}")
     if m["has_inf"]:
         misses.append("Inf in output")
     if m["has_nan"]:
@@ -328,7 +349,8 @@ def run_group_norm(
     shape, num_groups = inputs[0], inputs[1]
     sharded = placement_of(inputs) is not None
     C = shape[-1]
-    tolerance = TOLERANCES[dtype]
+    bf8b_affine_only = affine != "no_affine" and affine_dtype == ttnn.bfloat8_b and dtype != ttnn.bfloat8_b
+    tolerance = BF8B_AFFINE_TOLERANCE if bf8b_affine_only else TOLERANCES[dtype]
     torch_dtype = _TORCH_DTYPE[dtype]
     torch_affine_dtype = None if affine == "no_affine" else _TORCH_DTYPE[affine_dtype]
 
