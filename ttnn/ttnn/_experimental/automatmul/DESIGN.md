@@ -7975,8 +7975,17 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
     tables, 0 lock exposures with the EDM writes counted, fence check) for AllGather, FusedAG, FusedRS (4 launches),
     FusedRS1, FusedRSD on the fake QB2 ring (cov_ccl_rs32 FusedRSD: no plan, as before); every non-collective coverage
     case still clean (`krn/out/cov2`). Not covered offline: the Galaxy GCL variants (XAG_GEN, XAG_MC, glxmesh).
-  - Next: kernel compile + the device race test on a fabric-enabled QB2 mesh and a Galaxy, test_automatmul_ccl and
-    glxmesh (plan to the coordinator first).
+  - GCL coverage (coordinator: the audit first, the launch check only the backstop): `krn_audit` takes `cn=` (group
+    size), `cring=0` (a line), `galaxy=1` on a fake group (every existing (die, dir, link) a fake channel) and `hk=` hooks
+    (`hk=CCL_MC:1`: the multicast gather). `krn/out/gcl1`, `krn/out/gclmc`: AllGather and FusedAG on groups of 8
+    (ring, line) and 4 (line: XAG_GEN; ring: the QB2 kernels), with and without XAG_MC, FusedRS1 / FusedRS on the
+    4-ring and FusedRS1 on the 8-ring: every program clean (doors, 0 lock exposures with the EDM writes, fence). The
+    fused RS on a line or FusedRSD where Nb / 32 % 8 != 0 is refused by the planner (the split path: tt-metal's RS).
+  - Device checks (coordinator approved): QB2 285969 (after 285961): test_automatmul_ccl.py, then `krn/race/
+    p_race_ccl.py` (9 paths x 20 k calls, every call's per-die output bit-compared with the first call's, first-call
+    PCC; any changed word fails). Galaxy 285976 (after 285960): test_automatmul_glxmesh.py, then `krn/race/
+    p_race_glx.py` (the (8, 4) mesh, both axes, 10 paths under FABRIC_1D_RING and 4 under FABRIC_1D, 5 k calls each,
+    all 32 dies compared). Tree 5cc6d3d802d (krn_tree.tar); inner `krn/jobb/krn_ccl.sh`.
 
 ## 3. Rejected or removed: do not retry
 
