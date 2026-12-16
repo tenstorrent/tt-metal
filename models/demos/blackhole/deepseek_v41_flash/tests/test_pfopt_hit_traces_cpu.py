@@ -55,7 +55,11 @@ def test_main_hits_list(env):
     assert {_cls(h) for h, _ in hits} == {(q, r) for q in range(512, CH, 512) for r in (0, 64, 128)} | {(0, -1)}
     assert min(h for h, _ in hits) > 2 * 1024 and all(h % 512 == 0 for h, _ in hits)
     assert all(be._request_size(h, n) == CH for h, n in hits)
+    assert hits[0][0] % CH == 0 and all(h % CH for h, _ in hits[1:])  # (the aligned class first)
     assert be._lane_hits() == lane  # (the lane's list does not move)
+    env.setenv("DSV41_PFOPT_HIT_CLASSES", "4096/0,0/-1,512/128,9999/0")
+    assert [_cls(h) for h, _ in be._main_hits()] == [(4096, 0), (0, -1), (512, 128)]
+    env.delenv("DSV41_PFOPT_HIT_CLASSES")
     env.setenv("DSV41_PFOPT_HIT_MAX", "5")
     assert len(be._main_hits()) == 5
     env.setenv("DSV41_PFOPT_HIT_SUFFIX", "2000,4000")

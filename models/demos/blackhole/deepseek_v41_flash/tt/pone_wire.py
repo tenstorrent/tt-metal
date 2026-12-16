@@ -1982,7 +1982,7 @@ class PoneBackend:
     def _main_hits(self):
         """[(h, n)] of the main size's APC-hit junk requests: DSV41_PFOPT_HIT_TRACES=1 with trace B, start classes for the main size and a
         resumable store (Phase B); [] otherwise. DSV41_PFOPT_HIT_SUFFIX (comma list) overrides MAIN_HIT_SUFFIX; DSV41_PFOPT_HIT_MAX caps the
-        number of classes (in the order below). Each h is above twice the lane's maximum, so the hit's prefix runs on the main size too.
+        number of classes (in the order below); DSV41_PFOPT_HIT_CLASSES ("q/r,..." with r -1 for the aligned class) picks and orders them. Each h is above twice the lane's maximum, so the hit's prefix runs on the main size too.
         """
         from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
         from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
@@ -2005,20 +2005,26 @@ class PoneBackend:
         cap = int(os.environ.get("DSV41_PFOPT_HIT_MAX", "0"))
         maxp = int(self.p.runtime.config.max_seq_len)
         period = c * PTS.RING // math.gcd(c, PTS.RING)
-        seen, out = set(), []
+        seen, groups = set(), []
         lo_h = (2 * (PD.lane_max() if PD.lane_on() else 0)) // 512 * 512 + 512
         for h in range(lo_h, lo_h + period + 1, 512):
             cls = (h % c, h % PTS.RING if h % c else -1)
             if cls in seen:
                 continue
             pairs = [(h, h + s) for s in sfx if h + s <= maxp and self._request_size(h, h + s) == c]
-            if not pairs:
-                continue
-            seen.add(cls)
-            out += pairs
-            if cap and len(seen) >= cap:
-                break
-        return out
+            if pairs:
+                seen.add(cls)
+                groups.append((cls, pairs))
+        # (the aligned class first: one class, ~14 % of the eager first-piece finals at B=16 [M rel10 AgentX]; the off-grid classes are
+        # ~2-5 % each. A capture pass the trace region cuts short keeps the most frequent class)
+        groups.sort(key=lambda g: g[0][0] != 0)
+        want = [v.strip() for v in os.environ.get("DSV41_PFOPT_HIT_CLASSES", "").split(",") if v.strip()]
+        if want:  # ("q/r" in capture order, r -1 for the aligned class: only these classes)
+            rank = {tuple(int(x) for x in v.split("/")): k for k, v in enumerate(want)}
+            groups = sorted((g for g in groups if g[0] in rank), key=lambda g: rank[g[0]])
+        if cap:
+            groups = groups[:cap]
+        return [pr for _, pairs in groups for pr in pairs]
 
     def _warm_main_hits(self, user, halos, free_min=None):
         """the main size's APC-hit junk requests (_main_hits) through _warm_hit_list: every program in the boot warm, the resumed keys of each
