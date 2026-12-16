@@ -4,3 +4,14 @@
 - Kit: tt-project/t1942 (copied to /home/smarton/fasth3/data/t1942/job). Arms: plain p83 (8+3, f302's cell), p32 (3+2); voice v1 (one pass), vs (3+2 split keys as h3.py sends, warm key set). No vs83 arm: with SPLIT_VOICE on serving sends the split recipe (2+2/3+2), not 8+3.
 - Rows land in /home/smarton/fasth3/data/t1942/out/c1/{plain,voice}/rows.jsonl; steps log data/t1942/chain-steps.log.
 - Next: when chain-steps.log shows the first job, note the box + start time; after each job `bin/fasth3-box-hours add blx04 1942 <s> <what>`; then fasth3_ab.py table --reconcile, quality reads (ECAPA voice match, sound, frames, brightness 8/24/120, flicker, background stability, accuracy parts 1-3), sheet under /home/smarton/fasth3/private/, ROWS notes, hand sulphur via ttp note --reply 6787fa22d24ca837, o951 progress every 2 h (last 20:28), receipt at the end.
+
+## State 21:00 PST 12-15 (clock of the harness; box clock UTC = PST + 8 h)
+- blx04 gate opened 20:51 PST (stream ended ~20:47, quiet window to 20:51); chain chain1942b (gate poll 30 s) sent job 947 (plain p83+p32) 20:51:45.
+  Rows: /home/smarton/fasth3/data/t1942/out/c1/{plain,voice}/rows.jsonl; chain log tt-project/state/runs/7754/chain1942b.log.
+- c21u08 fallback prepared: /mnt/raid/smarton/fasth3-c21u08/t1942 (stage-build.sh: copy of task 1936's kit, raw v1t hard-linked
+  at /mnt/raid/smarton/fasth3-t1942/v1t.safetensors, kernel cache copy). Leaf build = `chain1942c.sh <name> build:bash,<QB>/bin/job1942c.sh,build,build,c21b.env:8:leaf`
+  (c21/chain1942c.sh; state in data/t1942/c21/broker). Proof arms there still need run1942c.sh (not written): build a29b7b89691c lacks the
+  two close-time fixes of 91b739f8f40b (pinned-memory cache, dispatch_s terminate); tree = tip c43101b15110.
+- Send the c21u08 build jobs after 21:15 PST unless the blx04 chain is in its last job; tt-buddy line (note 00da0127ed5044f1) when c21u08's
+  device is no longer needed; remove c21u08 weights (v1t link, leaf, t1942 folder) right after the rows, ROWS note with df before/after (219 G free before).
+- Obligation o951: progress due by 22:28 PST.
