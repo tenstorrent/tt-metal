@@ -17,11 +17,20 @@
 //   group n the row n * rows / g_n, so the g_n clusters that stage the same band read different input shards at any
 //   time (a core serves all its readers together: two readers of one shard at once get half its rate each).
 // - A run is cut at the input's shard boundaries and into reads of at most read_bytes.
+// - The band's head is handed over ahead of the rest: the host's Plan::band_head_of gives the image rows of what the
+//   NEOs' first passes read (band_head_rows, the first of the walk) and the entries of the ring that are wholly in
+//   place once those rows have landed (band_head_entries; the padding up to the next image row's run is zero
+//   already). conv2d_padgrid_compute.cpp waits for the band pass by pass, as far as each pass reads it, so the first
+//   products start under the reads of the rest. The reads are held once for it: a barrier, then the push. No head
+//   (band_head_rows 0) where the walk does not start at the band's first image row, which then lands last, or where
+//   the head reaches the band's last image row: one push.
 //
 // Explicit sync on cb_band (the host lists it in disable_dfb_implicit_sync_for): one reserve of the whole ring, the
-// zero and its barrier, the reads, one barrier, one push of the whole ring; every NEO of the cluster waits for it once
-// (ALL consumer). Every NoC read carries the user id 1 (the weight reader's are id 0), handed back as 0 at the end; the
-// zero's barrier puts the write command buffer back in its write configuration.
+// zero and its barrier, the reads (with the head's barrier and push), one barrier, one push of what is left of the
+// ring; every NEO of the cluster waits for the entries it reads (ALL consumer). A read's place in the ring is counted
+// from the ring's write pointer, which the head's push moves. Every NoC read carries the user id 1 (the weight
+// reader's are id 0), handed back as 0 at the end; the zero's barrier puts the write command buffer back in its write
+// configuration.
 
 #include <cstdint>
 
@@ -54,6 +63,8 @@ void kernel_main() {
     const uint32_t band_lo = get_arg(args::band_lo);
     const uint32_t band_count = get_arg(args::band_count);
     const uint32_t band_turn = get_arg(args::band_turn);
+    const uint32_t head_rows = get_arg(args::band_head_rows);        // the head's image rows; 0: no head
+    const uint32_t head_entries = get_arg(args::band_head_entries);  // and the ring's entries in place after them
     const uint32_t hi = band_lo + band_count;
 
     DataflowBuffer band(dfb::cb_band);
@@ -62,6 +73,7 @@ void kernel_main() {
     constexpr NocOptVals txn = {.trid = 1};
 
     band.reserve_back(band_entries);
+    uint32_t pushed = 0;  // the band's entries handed over
     if (band_count != 0) {
         noc.async_write_zeros(band, band_count * stick_bytes);
         noc.write_zeros_l1_barrier();
@@ -87,37 +99,50 @@ void kernel_main() {
         j0 = j0 < j1 ? j0 : j1;
         const uint32_t rows = j1 - j0;
         uint32_t idx = band_turn < rows ? band_turn : 0;
-        for (uint32_t k = 0; k < rows; ++k) {
-            const uint32_t j = j0 + idx;
-            idx = idx + 1 == rows ? 0 : idx + 1;
-            const uint32_t first = (j + (j / in_h) * pad_rows + pad_top) * wp + pad_left;  // the run's padded stick
-            const uint32_t g0 = first > band_lo ? first : band_lo;
-            const uint32_t g1 = first + in_w < hi ? first + in_w : hi;
-            uint32_t s = j * in_w + (g0 - first);  // its input stick
-            uint32_t off = (g0 - band_lo) * stick_bytes;
-            uint32_t left = g1 - g0;
-            while (left != 0) {
-                const uint32_t shard_end = (s / in_shard_rows + 1) * in_shard_rows;
-                const uint32_t here = left < shard_end - s ? left : shard_end - s;
-                const uint64_t src = acc_in.get_noc_addr(s);
-                for (uint32_t q = 0; q < here; q += read_sticks) {
-                    const uint32_t c = here - q < read_sticks ? here - q : read_sticks;
-                    noc.async_read<NocOptions::TXN_ID>(
-                        PrecomposedUnicastEndpoint{},
-                        band,
-                        c * stick_bytes,
-                        {.noc_addr = src + q * stick_bytes},
-                        {.offset_bytes = off + q * stick_bytes},
-                        txn);
+        // The walk in two parts: the head's image rows, their landing and its entries handed over, then the rest
+        // (all of it where no head goes ahead). ring_at: the band's byte the ring's write pointer is at.
+        const uint32_t ahead = head_rows < rows && idx == 0 ? head_rows : 0;
+        uint32_t ring_at = 0;
+        uint32_t k = 0;
+        for (uint32_t part = 0; part < 2; ++part) {
+            for (const uint32_t to = part == 0 ? ahead : rows; k < to; ++k) {
+                const uint32_t j = j0 + idx;
+                idx = idx + 1 == rows ? 0 : idx + 1;
+                const uint32_t first = (j + (j / in_h) * pad_rows + pad_top) * wp + pad_left;  // the run's padded stick
+                const uint32_t g0 = first > band_lo ? first : band_lo;
+                const uint32_t g1 = first + in_w < hi ? first + in_w : hi;
+                uint32_t s = j * in_w + (g0 - first);  // its input stick
+                uint32_t off = (g0 - band_lo) * stick_bytes - ring_at;
+                uint32_t left = g1 - g0;
+                while (left != 0) {
+                    const uint32_t shard_end = (s / in_shard_rows + 1) * in_shard_rows;
+                    const uint32_t here = left < shard_end - s ? left : shard_end - s;
+                    const uint64_t src = acc_in.get_noc_addr(s);
+                    for (uint32_t q = 0; q < here; q += read_sticks) {
+                        const uint32_t c = here - q < read_sticks ? here - q : read_sticks;
+                        noc.async_read<NocOptions::TXN_ID>(
+                            PrecomposedUnicastEndpoint{},
+                            band,
+                            c * stick_bytes,
+                            {.noc_addr = src + q * stick_bytes},
+                            {.offset_bytes = off + q * stick_bytes},
+                            txn);
+                    }
+                    s += here;
+                    off += here * stick_bytes;
+                    left -= here;
                 }
-                s += here;
-                off += here * stick_bytes;
-                left -= here;
+            }
+            if (part == 0 && ahead != 0) {
+                noc.async_read_barrier<NocOptions::TXN_ID>(txn);
+                band.push_back(head_entries);
+                pushed = head_entries;
+                ring_at = head_entries * band.get_entry_size();
             }
         }
     }
     noc.async_read_barrier<NocOptions::TXN_ID>(txn);
-    band.push_back(band_entries);
+    band.push_back(band_entries - pushed);
     // Hand the hart back with id 0 in its tag register.
     noc_async_read_set_trid(0, noc.get_noc_id());
 }

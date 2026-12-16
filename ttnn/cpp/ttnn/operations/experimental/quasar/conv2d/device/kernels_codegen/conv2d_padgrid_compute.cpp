@@ -3,15 +3,16 @@
 
 // conv2d, split PADGRID: the product on a zero-padded output grid.
 //
-// The cluster's band (cb_band, an ALL ring filled once by conv2d_padgrid_band_reader.cpp) holds its input rows as the
-// PADDED image: images stacked at hp x wp sticks, every padded position a zero stick, wp >= W + pl + pr. The output is
-// computed on the padded grid h_out x wp an image (h_out * wp a multiple of 32, so no tile-row crosses an image): row r
-// of padded tile-row P is padded output position q = 32 P + r - n * h_out * wp of image n, (i, j') = (q / wp, q % wp),
-// and for every tap (a, b) its window stick is the padded input stick n * hp * wp + q + a * wp + b. So a tap's 32
-// rows are 32 CONSECUTIVE sticks of the band, the tap's offset a * wp + b sticks from the tile-row's base: window tile
-// (P, a, b, c) is UNPACR_TILIZE straight from the band at stick (base(P) + a * wp + b), tile column c, row pitch one
-// stick. No gather, no window ring, no zero written per window, no mask. Rows with j' >= W_out compute garbage that
-// the writer never stores (conv2d_padgrid_writer.cpp compacts the real rows into the output).
+// The cluster's band (cb_band, an ALL ring filled by conv2d_padgrid_band_reader.cpp, which hands the band's head over
+// ahead of the rest where it can) holds its input rows as the PADDED image: images stacked at hp x wp sticks,
+// every padded position a zero stick, wp >= W + pl + pr. The output is computed on the padded grid h_out x wp an image
+// (h_out * wp a multiple of 32, so no tile-row crosses an image): row r of padded tile-row P is padded output position
+// q = 32 P + r - n * h_out * wp of image n, (i, j') = (q / wp, q % wp), and for every tap (a, b) its window stick is
+// the padded input stick n * hp * wp + q + a * wp + b. So a tap's 32 rows are 32 CONSECUTIVE sticks of the band, the
+// tap's offset a * wp + b sticks from the tile-row's base: window tile (P, a, b, c) is UNPACR_TILIZE straight from the
+// band at stick (base(P) + a * wp + b), tile column c, row pitch one stick. No gather, no window ring, no zero written
+// per window, no mask. Rows with j' >= W_out compute garbage that the writer never stores (conv2d_padgrid_writer.cpp
+// compacts the real rows into the output).
 //
 // The output ring (CONV2D_PADGRID_TILE_PUSH, which the host always sets):
 // cb_out_tiles is STRIDED, NEO t's entries its own column, and each tile is pushed as soon as it is packed (tile k of
@@ -31,9 +32,11 @@
 // Regime STAIR (CONV2D_PADGRID_STAIR): a NEO's tiles are passes of the group's staircase path, dealt to the NEOs in
 // turn, instead of the slots of its rounds (conv2d_padgrid_stair.hpp); the snake becomes the stair's walk
 // (stair::math_alt / stair::unpack_alt). The walk of every pass is worked out once, into a table (stair::Pass), while
-// the band is still on its way. The head-first wave's plans (CONV2D_PADGRID_ROWWAIT): unit 0's first pass waits for
-// the weight slice K tile-row by K tile-row with unpack_wait_front_stream, which holds the unpacker's next
-// instructions until the ring holds the row.
+// the band is still on its way. Every pass (every unit of the slots) waits for the band as far as its own tile-rows
+// read it, with unpack_wait_front_stream, so a NEO's first products do not wait for the band's last rows; a NEO's last
+// pass waits for the whole band, which the pop at the kernel's end follows. The head-first wave's plans
+// (CONV2D_PADGRID_ROWWAIT): unit 0's first pass waits for the weight slice K tile-row by K tile-row with
+// unpack_wait_front_stream, which holds the unpacker's next instructions until the ring holds the row.
 // DataflowBuffer::wait_front also blocks the thread until every unpack queued before it has run, which would empty the
 // snake's queue of unpacks at every K tile-row of the pass; the stream wait leaves the thread queuing. Every such wait
 // is followed by that row's unpacks before the ring is popped (the simulator refuses a pop that may pass a pending
@@ -130,11 +133,13 @@ enum class Walk : uint32_t { Table, WeightFirst, WindowFirst, Reversed };
 // and wt[j] are tile j's tile-row and channel tile, and bit j of the masks is product j (fresh_*: the operand it loads
 // afresh; clr_*: the source registers it releases). A pure pass: win holds its window loads in the walk's order, wt[0]
 // and wt[1] the two channel tiles its weight loads alternate between. Tile-rows are the first stick's offset in the
-// band, in L1 rows one tile wide; the weight's channel tiles are scaled by its ring's stride.
+// band, in L1 rows one tile wide; the weight's channel tiles are scaled by its ring's stride. band: the band's entries
+// from its front up to the last one the pass reads.
 template <uint32_t L>
 struct Pass {
     uint32_t win[L];
     uint32_t wt[L];
+    uint32_t band;
     uint8_t col[L];
     uint8_t count;
     uint8_t fresh_wt, fresh_win, clr_ab, clr_b;
@@ -234,6 +239,10 @@ void kernel_main() {
     constexpr uint32_t m_pad_t = get_arg(args::m_pad_tiles);  // padded tile-rows of the call
     constexpr uint32_t band_entries = get_arg(args::band_entries);
     static_assert(img_out % 32 == 0, "a padded tile-row never crosses an image");
+    // A tile-row reads the band from its first stick to the last tap's last stick: tile_row_reach L1 rows one tile
+    // wide from its offset on. An entry of the band (a tile's bytes) is BAND_ENTRY_ROWS of them.
+    constexpr uint32_t tile_row_reach = ((kernel_h - 1) * wp + kernel_w - 1 + 32) * C_in_t;
+    constexpr uint32_t BAND_ENTRY_ROWS = 32;
     constexpr uint32_t N_b = get_arg(args::n_block_tiles);
     constexpr uint32_t N_sub = get_arg(args::n_subblock_tiles);
     static_assert(N_b % N_sub == 0, "a unit's channel tiles are whole subblocks");
@@ -278,6 +287,20 @@ void kernel_main() {
     mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
 #endif
 
+    // Padded tile-row p's first padded input stick. Its image is found by steps from the image of the tile-row asked
+    // for before it (a NEO's tile-rows follow one another closely), not by a division, which costs a thread more.
+    uint32_t image = 0;
+    auto first_stick = [&](uint32_t p) __attribute__((always_inline)) -> uint32_t {
+        const uint32_t at = p * 32;
+        while (at >= (image + 1) * img_out) {
+            ++image;
+        }
+        while (at < image * img_out) {
+            --image;
+        }
+        return at + image * img_skip;
+    };
+
 #ifdef CONV2D_PADGRID_STAIR
     // Regime STAIR (conv2d_padgrid_stair.hpp): the group's path in passes of L tiles, NEO `neo`'s pass u the path's
     // pass u * C + neo
@@ -298,8 +321,8 @@ void kernel_main() {
         "the passes' table must stay within its budget of the thread's stack");
     const uint32_t rows = row_end - row_start;
     const uint32_t tiles = rows * N_b;
-    // Every pass's walk, worked out here, before the band is waited for: between two passes a thread then only reads
-    // its table, so the next pass's bias broadcast is not held up by that arithmetic.
+    // Every pass's walk, worked out here, while the band's head and the weights are on their way: between two passes
+    // a thread then only reads its table, so the next pass's bias broadcast is not held up by that arithmetic.
     stair::Pass<L> passes[max_passes];
     for (uint32_t u = 0; u < num_rounds; ++u) {
         stair::Pass<L>& pass = passes[u];
@@ -313,15 +336,15 @@ void kernel_main() {
         // The pass's tiles: tile-row (as its first stick's offset in the band, in L1 rows one tile wide) and channel
         // tile; which operand each product loads afresh; which source register each product releases.
         uint32_t row_off[L], col[L];
+        uint32_t last_off = 0;  // the pass's last tile-row of the band
         uint32_t fresh_wt = 0, fresh_win = 0, clr_ab = 0, clr_b = 0;
         {
             uint32_t pr = ~0u, pc = ~0u;
             for (uint32_t j = 0; j < count; ++j) {
                 uint32_t r, c;
                 conv2d_padgrid::stair_tile(q0 + j, rows, N_b, r, c);
-                const uint32_t p = row_start + r;
-                const uint32_t g = p * 32 + (p * 32 / img_out) * img_skip;  // its first padded input stick
-                row_off[j] = (g - band_lo) * C_in_t;
+                row_off[j] = (first_stick(row_start + r) - band_lo) * C_in_t;
+                last_off = row_off[j] > last_off ? row_off[j] : last_off;
                 col[j] = c;
                 fresh_wt |= (c != pc ? 1u : 0u) << j;
                 fresh_win |= (r != pr ? 1u : 0u) << j;
@@ -380,7 +403,9 @@ void kernel_main() {
             }
         }
         // The pass as its loop reads it: the weight's channel tiles scaled by its ring's stride (the bias takes them
-        // unscaled).
+        // unscaled), and the band as far as the pass reads it (the whole band for the NEO's last pass).
+        const uint32_t reads_to = (last_off + tile_row_reach + BAND_ENTRY_ROWS - 1) / BAND_ENTRY_ROWS;
+        pass.band = u + 1 == num_rounds || reads_to > band_entries ? band_entries : reads_to;
         pass.count = count;
         pass.walk = !pure      ? stair::Walk::Table
                     : rev      ? stair::Walk::Reversed
@@ -404,7 +429,6 @@ void kernel_main() {
     }
 #endif
 
-    band.wait_front(band_entries);  // the whole band, once (every NEO: ALL)
 #ifndef CONV2D_PADGRID_ROWWAIT
     uint32_t q = 0, landed = 0;
 #endif
@@ -440,6 +464,9 @@ void kernel_main() {
         }
         mm_tilize_in0_bcast_row_end(dfb::cb_band);
 #endif
+        // The pass's rows of the band: the unpacker's instruction stream waits for them (this thread reads nothing of
+        // the band itself), so the bias above is broadcast while they land.
+        unpack_wait_front_stream(dfb::cb_band, pass.band);
         uint32_t k = 0;
         for (uint32_t a = 0; a < kernel_h; ++a) {
             for (uint32_t b = 0; b < kernel_w; ++b) {
@@ -528,9 +555,12 @@ void kernel_main() {
             if (p >= row_end) {
                 p = row_end - 1;
             }
-            const uint32_t g = p * 32 + (p * 32 / img_out) * img_skip;  // its first padded input stick
-            base_rows[i] = (g - band_lo) * C_in_t;
+            base_rows[i] = (first_stick(p) - band_lo) * C_in_t;
         }
+        // The band as far as the unit reads it (its second tile-row is the later one); the whole band for the NEO's
+        // last unit.
+        const uint32_t reads_to = (base_rows[M_b - 1] + tile_row_reach + BAND_ENTRY_ROWS - 1) / BAND_ENTRY_ROWS;
+        const uint32_t unit_band = u + 1 == num_rounds || reads_to > band_entries ? band_entries : reads_to;
         pack_reconfig_data_format(dfb::cb_out_tiles);
         pack_init(dfb::cb_out_tiles);
         out.reserve_back(M_b * N_b);  // the unit's tiles of cb_out_tiles
@@ -547,6 +577,9 @@ void kernel_main() {
             }
             mm_tilize_in0_bcast_row_end(dfb::cb_band);
 #endif
+            // The unit's rows of the band: the unpacker's instruction stream waits for them (this thread reads nothing
+            // of the band itself), so the bias above is broadcast while they land.
+            unpack_wait_front_stream(dfb::cb_band, unit_band);
             // Where the pass's operands lie, taken once a pass: the unit's two tile-rows in the band (in L1 rows one
             // tile wide) and the weight at the pass's first channel tile.
             const uint32_t front = mm_tilize_in0_front_row(dfb::cb_band);  // the band's stick 0
@@ -606,6 +639,7 @@ void kernel_main() {
     }
 #endif                      // CONV2D_PADGRID_STAIR
     if (num_rounds == 0) {  // a cluster with no rounds (none on a plan the host builds) still frees what it holds
+        band.wait_front(band_entries);
         weight.wait_front(T);
 #ifdef CONV2D_HAS_BIAS
         bias.wait_front(N_b);
@@ -616,7 +650,7 @@ void kernel_main() {
 #ifdef CONV2D_HAS_BIAS
         dummy_unpack(dfb::cb_bias);
 #endif
-        dummy_unpack(dfb::cb_band);  // waited for at the top like on every NEO
+        dummy_unpack(dfb::cb_band);
     }
     weight.pop_front(T);
 #ifdef CONV2D_HAS_BIAS
