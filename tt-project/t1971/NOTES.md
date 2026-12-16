@@ -824,3 +824,30 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
   j16) have no route now: exabox has no listed node, the copies to yyz2-c31u02 are stopped by the 13:02 PST update, and that update names
   the project host's switch for the lines of fl10p4, st6, fl15, tx5 and st5 only (stricter reading). They wait: at the next wake try
   `tt-project/harness/bin/fasth3-score-bean up`, or run them on the project host's four places if the coordinator names the switch for them.
+
+## State 13:28 PST 12-16 (run 8065, after the 5th compaction): hand-off `waiting`
+
+- Update of 13:18 PST (message id 6788): fl6's look does not block; only its loudness re-read is open. Job j17's cell
+  `fl6s` runs on nine seeds (drive1971.py, 893192c6f118) on tree 8f14ca6224ce. After it: 'ROWS fl6 loudness re-read: ...'
+  (the poster sends it), then a model run posts 'VERDICT fl6: go' or 'VERDICT fl6: miss' by the written lines (1 LU a
+  seed; a single-seed miss at 1.5 LU or more is a real miss; under that the cell goes ahead with its numbers told).
+  Before the VERDICT check: the `LOAD j17: refine_sound` line holds (8, 8, 3, "lcm"), the job log's `tree 8f14ca6224ce`
+  line, and 'picture keys ... equal' in the ROWS line.
+- Reader of j18 / j17 / j19: `tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t1971/sound1971.py <job>`
+  (local, no copy; 6ddd023a8a89). The picker cells' loudness (fl10p4s in j18; fl5p4s, st5p4s, st10p4s, tx10p4s in j19)
+  is read the same way before any verdict on them.
+- Detached and still running (run 8065's folder holds their logs and .rc):
+  - `t1971-cpu-blx04`: score/list-blx04-a.txt on the project host's four scoring places (motion lines of fl10p4, st6,
+    fl15, then tx5, st5).
+  - `t1971-c9`: chain j18, j17, j19 at blx04's broker. At 13:24 PST its submit of j18.1 was still refused: another
+    owner's job waits in blx04's queue (users first); it retries by itself.
+  - `t1971-post` (post1971.sh): model-free poster. Posts each CPU motion line when its six clips are scored ('STOP fl15'
+    if fl15's is under its bar) and each finished sound cell's line; record in
+    /home/smarton/fasth3/data/t1971/posted-8065.txt (key, ttp note's exit code, time, text). A line with a non-zero
+    code there must be posted again by the next run. It writes no VERDICT.
+  - `t1971-dev-nine` (run 8042): when its .rc exists, `fasth3-cpu bash tt-project/t1971/finish-nine.sh`.
+- score/list-exabox-b.txt (109 CPU lines: tx10, fl5p4, fl6, st10p4, st5p4, tx10p4, lists j14 and j16) has no route:
+  exabox lists no node, the copies to yyz2-c31u02 are stopped, the project host's switch is named for five cells only.
+- Wake probe: `bash tt-project/t1971/probe-8065.sh` (0 once out/j17/done-fl6s exists or chain c9 or the poster ended).
+- Left after that: VERDICT fl6; the picker cells' sound rows; CPU rows of list b once a route exists; blind
+  (label-free) sheets for any later look; the final per-cell table and the chat message.
