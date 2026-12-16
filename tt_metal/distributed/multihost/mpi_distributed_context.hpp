@@ -16,25 +16,22 @@ namespace tt::tt_metal::distributed::multihost {
 
 class MPIContext;
 class MPIRequest;
-class MpiWait;
+class InterruptibleWait;
 
+/// The one thing MPIContext throws. `peers()` is empty for an MPI error (`error_string()` has MPI's text) and for a
+/// stop of the job; it names the peers that ended a wait otherwise (see DistributedException).
 class MPIDistributedException : public DistributedException {
 public:
-    MPIDistributedException(Rank rank, int error_code, std::string msg);
+    /// An MPI call failed: appends MPI_Error_string to the message.
+    MPIDistributedException(Rank rank, int mpi_error_code, std::string call);
+    /// Peers ended a wait: they exited, MPI reported them failed, they are finalizing or never arrived.
+    MPIDistributedException(Rank rank, std::vector<Peer> peers, std::string what);
+    /// The job is stopping (128 + the signal), or this rank's own wait timed out (code 1).
+    MPIDistributedException(Rank rank, std::string what, int code = 128 + 15);
 
-    // implement interface
-    Rank rank() const noexcept override;
-
-    int error_code() const noexcept override;
-
-    const std::string& message() const noexcept override;
-
-    const std::string& error_string() const noexcept override;
+    const std::string& error_string() const noexcept;
 
 private:
-    Rank rank_{0};
-    int error_code_{0};
-    std::string message_;
     std::string error_string_;
 };
 
@@ -54,7 +51,7 @@ public:
 private:
     enum class Poll { Once, UntilComplete };
     std::optional<Status> poll(Poll mode, OperationTimeout timeout);
-    std::unique_ptr<MpiWait> progress_;
+    std::unique_ptr<InterruptibleWait> progress_;
     MPI_Request req_{};
     MPI_Group group_{MPI_GROUP_NULL};
     bool done_{};

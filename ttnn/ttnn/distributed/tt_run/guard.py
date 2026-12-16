@@ -37,6 +37,7 @@ class ReportCode(IntEnum):
     LAUNCH_TIMEOUT = 602
     PROGRAM_STARTED = 701
     APPLICATION_CHECKPOINT = 703
+    MPI_FINALIZATION = 704
 
 
 class CheckpointState(IntEnum):

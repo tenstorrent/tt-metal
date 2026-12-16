@@ -54,14 +54,6 @@ private:
     std::chrono::microseconds delay_{20};
 };
 
-std::string rank_list(const std::vector<Rank>& ranks) {
-    std::string out = ranks.size() == 1 ? "rank " : "ranks ";
-    for (std::size_t i = 0; i < ranks.size(); ++i) {
-        out += (i > 0 ? ", " : "") + std::to_string(*ranks[i]);
-    }
-    return out;
-}
-
 // Cancels every request still active when the barrier leaves early (a deadline or an interruption), so no
 // buffer of this call stays with the transport.
 class CancelPending {
@@ -105,14 +97,7 @@ bool complete_all(std::vector<RequestPtr>& requests, Clock::time_point deadline)
     }
 }
 
-[[noreturn]] void throw_timeout(
-    Rank rank, std::vector<Rank> missing, std::chrono::duration<double> timeout, const std::string& detail) {
-    std::string message = fmt::format(
-        "barrier did not complete within {} s: {} never arrived{}", timeout.count(), rank_list(missing), detail);
-    throw BarrierTimeoutError(rank, std::move(missing), std::move(message));
-}
-
-void gather_and_decide(
+TimedBarrierOutcome gather_and_decide(
     const DistributedContext& channel, int size, std::chrono::duration<double> timeout, unsigned sequence) {
     const auto deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(timeout);
 
@@ -154,12 +139,10 @@ void gather_and_decide(
     }
     (void)complete_all(sends, Clock::now() + VERDICT_SEND_GRACE);
 
-    if (!all_arrived) {
-        throw_timeout(Rank{0}, std::move(missing), timeout, "");
-    }
+    return {all_arrived ? std::vector<Rank>{} : std::move(missing), ""};
 }
 
-void arrive_and_await_verdict(
+TimedBarrierOutcome arrive_and_await_verdict(
     const DistributedContext& channel, int rank, int size, std::chrono::duration<double> timeout, unsigned sequence) {
     // Rank 0 reports at most a timeout after it arrives, and it may arrive up to a timeout after this rank.
     const auto verdict_wait = 2 * timeout;
@@ -174,11 +157,10 @@ void arrive_and_await_verdict(
     requests[1] = channel.isend(ttsl::Span<std::byte>{&arrived, 1}, Rank{0}, Tag{arrival_tag(sequence)});
 
     if (!complete_all(requests, deadline)) {
-        throw_timeout(
-            Rank{rank}, {Rank{0}}, timeout, fmt::format(" (no verdict from rank 0 within {} s)", verdict_wait.count()));
+        return {{Rank{0}}, fmt::format(" (no verdict from rank 0 within {} s)", verdict_wait.count())};
     }
     if (verdict[0] == PROCEED) {
-        return;
+        return {};
     }
     TT_FATAL(
         verdict[0] == TIMED_OUT,
@@ -191,22 +173,22 @@ void arrive_and_await_verdict(
             missing.push_back(Rank{peer});
         }
     }
-    throw_timeout(Rank{rank}, std::move(missing), timeout, "");
+    return {std::move(missing), ""};
 }
 
 }  // namespace
 
-void timed_barrier(const DistributedContext& channel, std::chrono::duration<double> timeout, unsigned sequence) {
+TimedBarrierOutcome timed_barrier(
+    const DistributedContext& channel, std::chrono::duration<double> timeout, unsigned sequence) {
     const int size = *channel.size();
     if (size <= 1) {
-        return;
+        return {};
     }
     const int rank = *channel.rank();
     if (rank == 0) {
-        gather_and_decide(channel, size, timeout, sequence);
-    } else {
-        arrive_and_await_verdict(channel, rank, size, timeout, sequence);
+        return gather_and_decide(channel, size, timeout, sequence);
     }
+    return arrive_and_await_verdict(channel, rank, size, timeout, sequence);
 }
 
 }  // namespace tt::tt_metal::distributed::multihost

@@ -1203,13 +1203,16 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper, bool wait_for_peers) 
         if (wait_for_peers && distributed_context_ && !multihost::job_stop::is_terminating()) {
             try {
                 distributed_context_->barrier();
-            } catch (const multihost::PeerExitError&) {
-                // A departed peer cannot participate in this close. Finish releasing local resources.
+            } catch (const multihost::DistributedException& error) {
+                // Departed peers cannot take part in this close; a stopping job skips it. Finish releasing local
+                // resources either way.
+                if (error.peers().empty() && !multihost::job_stop::is_terminating()) {
+                    throw;
+                }
             } catch (const std::exception&) {
                 if (!multihost::job_stop::is_terminating()) {
                     throw;
                 }
-                // This rank or its job is stopping. Continue the usual local teardown.
             }
         }
 
@@ -1902,9 +1905,8 @@ bool MeshDeviceImpl::initialize_impl(
     ttsl::Span<const std::uint32_t> /*l1_bank_remap*/,
     bool /*minimal*/) {
     TT_FATAL(!this->is_initialized(), "MeshDevice is already initialized!");
-    if (multihost::job_stop::in_rank_wrapper()) {
-        metal_context().device_manager()->track_mesh_for_rank_exit(pimpl_wrapper->weak_from_this());
-    }
+    // A stop that nothing unwinds closes this mesh from the exit handlers, under a wrapper or without one.
+    metal_context().device_manager()->track_mesh_for_rank_exit(pimpl_wrapper->weak_from_this());
 
     // If the mesh device has no local devices, do not attempt to initialize it.
     if (local_devices_.empty()) {

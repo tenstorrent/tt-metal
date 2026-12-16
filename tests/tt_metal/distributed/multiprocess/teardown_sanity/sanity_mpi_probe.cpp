@@ -17,7 +17,7 @@
 //   PROBE_VICTIM          rank that misbehaves (default 1)
 //   PROBE_DELAY_MS        delay before the victim misbehaves (default 300)
 //   PROBE_SURVIVOR_ACTION finalize (default; what tt-metal does today: unwind to exit)
-//                         | revoke_shrink | abort | exit_nofinalize; job: handle_peer_exit installs SIGUSR1
+//                         | revoke_shrink | abort | exit_nofinalize; job: handle_peer_exit reads the events pipe
 //   PROBE_SECOND_BARRIER  1 -> survivors try a second collective after an error
 //   PROBE_PIDDIR          directory to write rank_<r>.pid into (external per-rank signals)
 //   PROBE_STOP_DELAY_MS   all_hang, job: ms a rank takes to close after the stop (PROBE_STOP_DELAY_MS_<r>: one rank)
@@ -103,14 +103,12 @@ static const char* env_or(const char* k, const char* d) {
     return (v && *v) ? v : d;
 }
 
-static volatile sig_atomic_t g_peer_exited = 0;
-static void on_peer_exit_signal(int) { g_peer_exited = 1; }
-
-// Print the lines tt-run-rank wrote on TT_RUN_RANK_EVENTS_FD ("exit <rank> <code> <signal> <reason>").
-static void print_events() {
+// Print the lines tt-run-rank wrote on TT_RUN_RANK_EVENTS_FD before its SIGTERM ("exit <rank> <code> <signal>
+// <reason>" for a peer's exit, "stop <signal>" for a stop) and say whether any of them was a peer's exit.
+static bool print_events() {
     const char* fd = getenv("TT_RUN_RANK_EVENTS_FD");
     if (fd == nullptr || *fd == '\0') {
-        return;
+        return false;
     }
     fcntl(atoi(fd), F_SETFL, O_NONBLOCK);
     static std::string got;
@@ -118,17 +116,20 @@ static void print_events() {
     for (ssize_t n; (n = read(atoi(fd), buf, sizeof buf)) > 0;) {
         got.append(buf, static_cast<size_t>(n));
     }
+    bool peer_exit = false;
     for (size_t nl; (nl = got.find('\n')) != std::string::npos; got.erase(0, nl + 1)) {
         mark("event: %s", got.substr(0, nl).c_str());
+        peer_exit |= got.compare(0, 5, "exit ") == 0;
     }
+    return peer_exit;
 }
 
-// "job": ranks wait in a polled barrier. On a stop they close and exit 128 + the signal; on SIGUSR1 they work on and
-// finish with 0. With no ending the barrier completes.
+// "job": ranks wait in a polled barrier. On a stop they close and exit 128 + the signal. A rank that handles peer
+// exits reads the events pipe when SIGTERM arrives: after an exit line it works on and finishes with 0. With no
+// ending the barrier completes.
 static int job_rank(MPI_Comm comm, int is_victim, long delay_ms, bool handle_peer_exit) {
     std::signal(SIGINT, on_terminate_signal);
     std::signal(SIGTERM, on_terminate_signal);
-    std::signal(SIGUSR1, handle_peer_exit ? on_peer_exit_signal : SIG_DFL);
     const char* ending = env_or("PROBE_ENDING", "none");
     char key[64];
     snprintf(key, sizeof key, "PROBE_STOP_DELAY_MS_%d", g_rank);
@@ -162,9 +163,9 @@ static int job_rank(MPI_Comm comm, int is_victim, long delay_ms, bool handle_pee
             mark("close_done");
             return 0;
         }
-        if (g_peer_exited) {
-            mark("got signal %d; going on", SIGUSR1);
-            print_events();
+        if (g_caught_signal == SIGTERM && handle_peer_exit && print_events()) {
+            mark("a peer exit; going on (signal %d)", SIGTERM);
+            g_caught_signal = 0;
             sleep_ms(atol(env_or("PROBE_WORK_MS", "2000")));
             mark("work_done");
             mark("close_done");

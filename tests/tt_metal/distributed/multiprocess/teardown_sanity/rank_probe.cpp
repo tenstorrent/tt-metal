@@ -11,7 +11,6 @@
 //              | hang | ignore_sigterm | slow_exit
 //   collectives: barrier | barrier_skip | barrier_slow | barrier_dead_peer | recv_dead_peer | send_no_recv
 //                | recv_no_send | allgather_skip | split | split_slow | split_peer_throws | recover | sleep
-//                | barrier_timeout_recover
 
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include "tt_run/mpi_rank_control.hpp"
@@ -19,15 +18,18 @@
 #include <tt-metalium/mesh/mesh_config.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/experimental/sockets/named_shm.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
 
 #include <cxxabi.h>
+#include <mpi.h>
 
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -211,8 +213,9 @@ void timed(const std::string& label, const std::function<void()>& fn) {
         what = what.substr(0, what.find('\n')).substr(0, 120);
         int status = 0;
         char* demangled = abi::__cxa_demangle(typeid(e).name(), nullptr, nullptr, &status);
-        const std::string type = (status == 0 && demangled != nullptr) ? demangled : typeid(e).name();
+        std::string type = (status == 0 && demangled != nullptr) ? demangled : typeid(e).name();
         std::free(demangled);
+        type = type.substr(type.rfind(':') == std::string::npos ? 0 : type.rfind(':') + 1);  // the class name alone
         mark(label + "_rc=" + type + ": " + what + " dt=" + std::to_string(dt()));
         if (ON_ERROR == "exit") {
             throw;
@@ -230,8 +233,25 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
     if (COLL == "checkpoint") {
         constexpr rank_control::ApplicationCheckpointId weights_loaded{17};
         rank_control::checkpoint(weights_loaded, rank_control::CheckpointState::COMPLETED, "loaded \"weights\"\nready");
-    } else if (COLL == "barrier" || COLL == "barrier_without_notify_handler") {
+    } else if (COLL == "barrier") {
         timed("coll_barrier", barrier);
+    } else if (COLL == "stop_poll") {
+        // An application loop with no wait to interrupt: it polls for the stop itself and claims it, so the stop
+        // thread stands down and the mesh is closed on the way out.
+        mark("stop_poll: polling rank_control::stop_requested()");
+        while (!rank_control::stop_requested()) {
+            sleep_s(0.01);
+        }
+        if (!rank_control::claim_stop()) {
+            throw std::runtime_error("the stop could not be claimed");
+        }
+        mark("stop_claimed");
+    } else if (COLL == "shm_hang") {
+        // A tracked shm segment installs the tracker's own SIGTERM handler over rank control's. On a stop it must
+        // unlink the segment and then hand the signal on, so the rank still ends through its teardown line.
+        auto segment = tt::tt_metal::distributed::NamedShm::create("/tt_probe_" + std::to_string(::getpid()), 4096);
+        mark("shm_tracked");
+        never_returns();
     } else if (COLL == "disjoint_barriers") {
         auto other = ctx.duplicate();
         timed("coll_barrier", [&] { (rank == 0 ? ctx : *other).barrier(); });
@@ -335,6 +355,31 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
         });
+    } else if (COLL == "mixed_recovery") {
+        auto world = DistributedContext::get_current_world();
+        try {
+            ctx.barrier();
+        } catch (const DistributedException& error) {
+            if (error.peers().empty()) {
+                throw;
+            }
+            if (rank == 0) {
+                timed("coll_revoke_and_shrink", [&] { world->revoke_and_shrink(); });
+            } else {
+                // The other survivor has begun recovery. Its shrink needs this rank to join.
+                while (!world->is_revoked()) {
+                    // The local revocation flag changes as MPI progresses incoming controls.
+                    int pending = 0;
+                    MPI_Iprobe(0, 7, MPI_COMM_WORLD, &pending, MPI_STATUS_IGNORE);
+                    sleep_s(0.005);
+                }
+                mark("peer_recovery_revoked");
+                // Keep this MPI rank alive through ordinary cleanup. Otherwise ULFM can finish
+                // shrinking around its exit before the wrapper has even read the STOP request.
+                std::atexit([] { sleep_s(2); });
+                throw;
+            }
+        }
     } else if (COLL == "recover" || COLL == "recover_receive") {
         if (!is_victim()) {
             if (COLL == "recover_receive") {
@@ -344,8 +389,8 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
                 try {
                     (void)request->wait();
                     throw std::runtime_error("unmatched receive completed");
-                } catch (const PeerExitError& error) {
-                    if (request->active() || error.peer_rank() != VICTIM) {
+                } catch (const DistributedException& error) {
+                    if (request->active() || error.peers().size() != 1 || error.peers().front().rank != Rank{VICTIM}) {
                         throw std::runtime_error("peer exit left the receive active or named the wrong peer");
                     }
                     mark("receive_buffer_released");
@@ -353,18 +398,21 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
             } else {
                 timed("coll_barrier", barrier);
             }
-            // The interrupted wait read this event. A workload reader can still see it exactly once.
-            rank_control::PeerExitCursor cursor;
-            const auto peer = cursor.next();
-            if (!peer || peer->rank != VICTIM || cursor.next()) {
+            // The interrupted wait read this event. A workload reader still sees it, exactly once.
+            const auto exits = rank_control::peer_exits();
+            if (exits.size() != 1 || exits.front().rank != VICTIM) {
                 throw std::runtime_error("unexpected peer-exit history after the barrier");
             }
+            const auto& peer = exits.front();
             try {
                 ctx.barrier();
                 throw std::runtime_error("barrier on the failed communicator unexpectedly succeeded");
-            } catch (const PeerExitError& error) {
-                if (*error.rank() != rank || error.peer_rank() != peer->rank || error.error_code() != peer->exit_code) {
-                    throw std::runtime_error("PeerExitError did not identify the survivor and the reported peer exit");
+            } catch (const DistributedException& error) {
+                const DistributedException::Peer expected{Rank{peer.rank}, peer.exit_code, peer.signal, peer.reason};
+                if (*error.rank() != rank || error.peers() != std::vector{expected} ||
+                    error.error_code() != peer.exit_code) {
+                    throw std::runtime_error(
+                        "DistributedException did not identify the survivor and the reported peer exit");
                 }
                 mark("peer_still_failed_before_shrink");
             }
@@ -374,33 +422,6 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
                 sleep_s(0.5);  // Rank zero must actually wait on the recovered communicator.
             }
             timed("coll_barrier_after_shrink", barrier);
-        }
-    } else if (COLL == "barrier_timeout_recover") {
-        // The victim skips the timed barrier. The ranks that arrived learn its rank from the verdict, form a
-        // communicator without it and complete a timed barrier there. Everyone meets again at the untimed close.
-        if (is_victim()) {
-            mark("coll_skip: victim skips the barrier, sleeps 8 s");
-            sleep_s(8);
-        } else {
-            try {
-                ctx.barrier(timeout);
-                throw std::runtime_error("the barrier completed without the victim");
-            } catch (const BarrierTimeoutError& error) {
-                if (*error.rank() != rank || error.missing_ranks() != std::vector<Rank>{Rank{VICTIM}}) {
-                    throw std::runtime_error(
-                        std::string("BarrierTimeoutError did not name the victim: ") + error.what());
-                }
-                mark("barrier_timeout_missing=" + std::to_string(VICTIM));
-            }
-            std::vector<int> survivors;
-            for (int r = 0; r < g_size; ++r) {
-                if (r != VICTIM) {
-                    survivors.push_back(r);
-                }
-            }
-            auto sub = ctx.create_sub_context(ttsl::Span<int>(survivors.data(), survivors.size()), timeout);
-            mark("recover_size=" + std::to_string(*sub->size()) + " rank=" + std::to_string(*sub->rank()));
-            timed("coll_barrier_after_timeout", [&] { sub->barrier(timeout); });
         }
     } else if (COLL == "sleep") {
         if (!is_victim()) {
@@ -431,7 +452,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s: %s\n", argv[0], error.what());
         return 2;
     }
-    g_rank = std::stoi(env("TT_RUN_RANK", env("OMPI_COMM_WORLD_RANK", "-1")));
+    g_rank = std::stoi(env("TT_RUN_RANK", env("OMPI_COMM_WORLD_RANK", "0")));  // alone: a single-host rank 0
     g_file_rank = g_rank;
     const std::string piddir = env("PROBE_PIDDIR", "");
     if (!piddir.empty()) {
@@ -460,9 +481,6 @@ int main(int argc, char** argv) {
     g_rank = *ctx.rank();
     g_size = *ctx.size();
     mark("ctx_init rank=" + std::to_string(g_rank) + " size=" + std::to_string(g_size));
-    if (COLL == "barrier_without_notify_handler") {
-        std::signal(SIGUSR1, SIG_DFL);
-    }
     timed("barrier_init", [&] { ctx.barrier(); });
     maybe_fault("after_init");
 

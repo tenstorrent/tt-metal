@@ -181,11 +181,12 @@ public:
     //--- Synchronization ----------------------------------------------------
     /// Waits until every rank of this context has called barrier(). Without a timeout the wait is unbounded; a job
     /// stop or a peer exit still interrupts it. With a timeout, the barrier names the ranks that had not arrived
-    /// when the timeout passed: every rank that did arrive throws the same BarrierTimeoutError, whose
-    /// missing_ranks() use this context's numbering, and nothing of the call is left pending, so those ranks can
-    /// go on together (for example on create_sub_context() without the missing ranks). The job is not stopped
-    /// unless the exception is left uncaught. Rank 0 decides; a rank that gets no verdict from it within twice the
-    /// timeout reports rank 0 as missing. A timed barrier costs a message from every rank to rank 0 and one back.
+    /// when the timeout passed: every rank that did arrive throws the same DistributedException, whose peers()
+    /// list them (exit_code ETIMEDOUT) in this context's numbering, and nothing of the call is left pending, so
+    /// those ranks can go on together (for example on create_sub_context() without the missing ranks). The job is
+    /// not stopped unless the exception is left uncaught. Rank 0 decides; a rank that gets no verdict from it
+    /// within twice the timeout reports rank 0 as missing. A timed barrier costs a message from every rank to rank
+    /// 0 and one back.
     virtual void barrier(OperationTimeout timeout = std::nullopt) const = 0;
 
     //--- Point-to-point (blocking) -----------------------------------------

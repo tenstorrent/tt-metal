@@ -37,6 +37,7 @@
 #include <gtest/gtest.h>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include "distributed/multihost/mpi_distributed_context.hpp"
 
 #include "tt_metal/distributed/host_h2h_socket.hpp"
 
@@ -449,24 +450,29 @@ TEST(MpiResourceCleanupChild, MpiWorldOfTwo) {
     mark_child_ran(*scratch, *world->rank());
 }
 
-// Application code can inspect a peer exit through the public context header alone.
-TEST(DistributedContextException, PeerExitPublicInterface) {
-    const multihost::PeerExitError error(multihost::Rank{2}, 1, 137, "rank 1 exited");
+// Application code can inspect the peers that ended a wait through the public context header alone.
+TEST(DistributedContextException, PublicInterface) {
+    using Peer = multihost::DistributedException::Peer;
+    const std::vector<Peer> peers{{multihost::Rank{1}, 137, 9, "killed"}, {multihost::Rank{3}, ETIMEDOUT, 0, "late"}};
+    const multihost::MPIDistributedException error(multihost::Rank{2}, peers, "ranks 1, 3 gone");
     const multihost::DistributedException& failure = error;
     EXPECT_EQ(*failure.rank(), 2);
-    EXPECT_EQ(error.peer_rank(), 1);
     EXPECT_EQ(failure.error_code(), 137);
-    EXPECT_STREQ(failure.what(), "rank 1 exited");
+    EXPECT_EQ(failure.peers(), peers);
+    EXPECT_STREQ(failure.what(), "ranks 1, 3 gone");
+    const multihost::MPIDistributedException stop(multihost::Rank{2}, "the job is stopping");
+    EXPECT_TRUE(stop.peers().empty());
+    EXPECT_EQ(stop.error_code(), 143);
 }
 
-TEST(DistributedContextException, BarrierTimeoutPublicInterface) {
-    const multihost::BarrierTimeoutError error(
-        multihost::Rank{2}, {multihost::Rank{1}, multihost::Rank{3}}, "ranks 1, 3 never arrived");
-    const multihost::DistributedException& failure = error;
-    EXPECT_EQ(*failure.rank(), 2);
-    EXPECT_EQ(failure.error_code(), ETIMEDOUT);
-    EXPECT_EQ(error.missing_ranks(), (std::vector<multihost::Rank>{multihost::Rank{1}, multihost::Rank{3}}));
-    EXPECT_STREQ(failure.what(), "ranks 1, 3 never arrived");
+// The ranks a timed barrier reported missing, in the order the exception lists them.
+static std::vector<multihost::Rank> missing_ranks(const multihost::DistributedException& error) {
+    std::vector<multihost::Rank> out;
+    for (const auto& peer : error.peers()) {
+        EXPECT_EQ(peer.exit_code, ETIMEDOUT);
+        out.push_back(peer.rank);
+    }
+    return out;
 }
 
 // Run these checks on the ranks themselves. The parent checks the job exit and MPI leftovers.
@@ -508,9 +514,9 @@ TEST_F(DistributedContextWait, MissingPeerIsNamed) {
         try {
             world->barrier(std::chrono::milliseconds{500});
             FAIL() << "the barrier completed without rank 1";
-        } catch (const multihost::BarrierTimeoutError& error) {
+        } catch (const multihost::DistributedException& error) {
             EXPECT_EQ(*error.rank(), 0);
-            EXPECT_EQ(error.missing_ranks(), std::vector<multihost::Rank>{multihost::Rank{1}});
+            EXPECT_EQ(missing_ranks(error), std::vector<multihost::Rank>{multihost::Rank{1}});
             EXPECT_NE(std::string_view(error.what()).find("rank 1 never arrived"), std::string_view::npos)
                 << error.what();
         }
@@ -526,9 +532,9 @@ TEST_F(DistributedContextWait, MissingRootIsNamed) {
         try {
             world->barrier(std::chrono::milliseconds{500});
             FAIL() << "the barrier completed without rank 0";
-        } catch (const multihost::BarrierTimeoutError& error) {
+        } catch (const multihost::DistributedException& error) {
             EXPECT_EQ(*error.rank(), 1);
-            EXPECT_EQ(error.missing_ranks(), std::vector<multihost::Rank>{multihost::Rank{0}});
+            EXPECT_EQ(missing_ranks(error), std::vector<multihost::Rank>{multihost::Rank{0}});
             EXPECT_NE(
                 std::string_view(error.what()).find("rank 0 never arrived (no verdict from rank 0 within 1 s)"),
                 std::string_view::npos)
@@ -548,8 +554,8 @@ TEST_F(DistributedContextWait, SurvivorsContinueWithoutMissingRank) {
         std::vector<multihost::Rank> missing;
         try {
             world->barrier(std::chrono::milliseconds{500});
-        } catch (const multihost::BarrierTimeoutError& error) {
-            missing = error.missing_ranks();
+        } catch (const multihost::DistributedException& error) {
+            missing = missing_ranks(error);
         }
         ASSERT_EQ(missing, std::vector<multihost::Rank>{multihost::Rank{1}});
         std::vector<int> survivors{0};

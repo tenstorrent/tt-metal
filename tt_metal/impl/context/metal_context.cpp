@@ -513,7 +513,9 @@ void MetalContext::destroy_all_instances(bool check_device_count) {
 
 void internal::register_mpi_exit_handlers(void (*on_process_exit)(int, void*), std::terminate_handler on_terminate) {
     std::lock_guard lock(exit_registration_mutex);
-    ::on_exit(on_process_exit, nullptr);
+    if (on_process_exit != nullptr) {
+        ::on_exit(on_process_exit, nullptr);
+    }
     std::set_terminate(on_terminate);
 }
 

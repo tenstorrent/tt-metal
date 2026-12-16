@@ -5,10 +5,12 @@
 // tt-run-rank [--stop-grace <s>] -- <program> [args...]
 //
 // Each wrapper supervises one workload. On failure, it broadcasts the rank's identity and exit status to the
-// other wrappers. Each writes the peer-exit record to its child's pipe before signaling SIGUSR1. If the child
-// cannot receive the notification, or explicitly requests job shutdown, its wrapper sends SIGTERM job-wide.
-// During recovery the failing wrapper holds its exit so PRRTE leaves survivors running. During shutdown the
-// stop grace bounds cleanup. The first failed rank supplies the job's exit status.
+// other wrappers; a rank entering MPI_Finalize is broadcast as finalizing. Each writes the peer-exit record to its
+// child's pipe (TT_RUN_RANK_EVENTS_FD) before signaling SIGTERM, the wrapper's one signal: a stop is written up
+// as a "stop" line first, so a program with rank control can tell the two apart. A program that ends on the
+// notification, or explicitly requests job shutdown, has its wrapper send SIGTERM job-wide. During recovery the
+// failing wrapper holds its exit so PRRTE leaves survivors running. During shutdown the stop grace bounds cleanup.
+// The first failed rank supplies the job's exit status.
 //
 // Launcher guard and signal command: tt_run_guard.cpp.
 
@@ -58,6 +60,8 @@ volatile sig_atomic_t g_stop_signal = 0;  // a stop (SIGTERM, SIGINT, SIGHUP) de
 volatile sig_atomic_t g_reported = 0;     // this wrapper reported its program's failure
 volatile sig_atomic_t g_own_stop = 0;     // the job-wide SIGTERM this wrapper sent, still to come back to it
 volatile sig_atomic_t g_daemon_lost = 0;  // the PMIx connection to the daemon dropped
+volatile sig_atomic_t g_events_fd = -1;   // the write end of the program's TT_RUN_RANK_EVENTS_FD
+volatile sig_atomic_t g_notified = 0;     // a peer exit was signaled to the program (SIGTERM after an exit line)
 
 void forward(int signal_number) {
     const int saved_errno = errno;                    // the main loop reads errno right after waitpid
@@ -67,6 +71,19 @@ void forward(int signal_number) {
     } else if (signal_number != SIGTERM || g_stop_signal == 0) {  // a second SIGTERM is the same stop again
         if (signal_number == SIGTERM || signal_number == SIGINT || signal_number == SIGHUP) {
             g_stop_signal = signal_number;
+            // The program reads this line after the signal: a stop, not a peer's exit (async-signal-safe).
+            char line[24] = "stop ";
+            int n = 5;
+            for (int digits = signal_number; digits > 0; digits /= 10) {
+                ++n;
+            }
+            line[n] = '\n';
+            for (int i = n - 1, digits = signal_number; i >= 5; --i, digits /= 10) {
+                line[i] = static_cast<char>('0' + digits % 10);
+            }
+            if (g_events_fd >= 0) {
+                (void)!::write(g_events_fd, line, static_cast<size_t>(n) + 1);
+            }
         }
         if (child > 0) {
             ::kill(child, signal_number);
@@ -259,64 +276,54 @@ struct Job {
     void on_peer(const std::string& what);
 
 private:
-    int peer_exit_signal(pid_t child, int rank, int code, int sig, const std::string& reason) const;
+    void notify(pid_t child, int rank, int code, int sig, const std::string& reason) const;
 #endif
 };
 Job g_job;
 
 #ifdef TT_RUN_RANK_HAS_PMIX
-// Whether the process has a handler for the signal (/proc/<pid>/status SigCgt).
-bool catches(pid_t pid, int sig) {
-    char path[64];
-    std::snprintf(path, sizeof path, "/proc/%d/status", static_cast<int>(pid));
-    FILE* f = std::fopen(path, "r");
-    unsigned long long caught = 0;
-    for (char line[256]; f != nullptr && std::fgets(line, sizeof line, f) != nullptr;) {
-        if (std::sscanf(line, "SigCgt: %llx", &caught) == 1) {
-            break;
-        }
-    }
-    if (f != nullptr) {
-        std::fclose(f);
-    }
-    return ((caught >> (sig - 1)) & 1ULL) != 0;
-}
-
-// Write the exit record before choosing a signal. An undeliverable notification must stop the rank.
-int Job::peer_exit_signal(pid_t child, int rank, int code, int sig, const std::string& reason) const {
+// Write the exit record, then SIGTERM: a program with rank control reads the record and goes on; one without
+// ends on the signal, which its wrapper then treats as a stop of the job.
+void Job::notify(pid_t child, int rank, int code, int sig, const std::string& reason) const {
     const auto line =
         "exit " + std::to_string(rank) + " " + std::to_string(code) + " " + std::to_string(sig) + " " + reason + "\n";
-    const bool delivered = events_fd >= 0 && write_rank_line(events_fd, line);
-    return delivered && catches(child, SIGUSR1) ? SIGUSR1 : SIGTERM;
+    if (events_fd >= 0) {
+        (void)write_rank_line(events_fd, line);
+    }
+    g_notified = 1;
+    ::kill(child, SIGTERM);
 }
 
 void Job::on_peer(const std::string& what) {
     char kind[16] = {};
     int rank = -1, code = 0, sig = 0, used = 0;
-    if (std::sscanf(what.c_str(), "%15s %d %d %d %n", kind, &rank, &code, &sig, &used) < 3 || rank < 0) {
+    if (std::sscanf(what.c_str(), "%15s %d%n", kind, &rank, &used) < 2 || rank < 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(mu);
+    const pid_t child = static_cast<pid_t>(g_child);
     if (std::strcmp(kind, "ended") == 0) {
         if (rank < static_cast<int>(ended.size())) {
             ended[rank] = 1;
         }
         return;
     }
-    if (std::strcmp(kind, "failed") != 0 || rank == me || code <= 0 || code > 255) {
+    if (std::strcmp(kind, "finalizing") == 0) {
+        // A peer that is leaving cleanly: nothing is logged and nothing stops; a wait that includes it ends.
+        if (rank != me && child > 0 && g_stop_signal == 0) {
+            notify(child, rank, 0, 0, "finalizing");
+        }
+        return;
+    }
+    if (std::strcmp(kind, "failed") != 0 || rank == me ||
+        std::sscanf(what.c_str(), "%15s %d %d %d %n", kind, &rank, &code, &sig, &used) < 4 || code <= 0 || code > 255) {
         return;
     }
     if (first_peer_code.load() == 0) {
         first_peer_code.store(code);
     }
-    const pid_t child = static_cast<pid_t>(g_child);
     if (child > 0 && g_stop_signal == 0) {
-        const int sig_to_send = peer_exit_signal(child, rank, code, sig, what.substr(static_cast<size_t>(used)));
-        if (sig_to_send == SIGTERM) {
-            stop_requested.store(true);
-            g_stop_signal = SIGTERM;
-        }
-        ::kill(child, sig_to_send);
+        notify(child, rank, code, sig, what.substr(static_cast<size_t>(used)));
     }
 }
 
@@ -593,6 +600,10 @@ void read_rank_reports(int fd, std::string& buffer, pid_t child) {
                 message->exit_code = 0;
                 message->signal = 0;
                 emit_checkpoint(*message);
+                if (message->code == RankReportCode::MPI_FINALIZATION &&
+                    *message->checkpoint_state == rank_control::CheckpointState::ENTERED) {
+                    tell("finalizing " + std::to_string(g_job.me));  // peers waiting on this rank can give up on it
+                }
             } else if (
                 message->code == RankReportCode::PROGRAM_FAILED && g_reported == 0 && message->exit_code > 0 &&
                 message->exit_code <= 255) {
@@ -778,6 +789,7 @@ int main(int argc, char** argv) {
         ::fcntl(events_pipe[1], F_SETFL, O_NONBLOCK);  // a program that never reads them never blocks this wrapper
     }
     g_job.events_fd = events_pipe[1];
+    g_events_fd = events_pipe[1];
     connect_tool(daemon);
     // Wait for the program, reading what it writes on TT_RUN_RANK_FD as it writes it. A crash still writing its core
     // dump is ended after 10 s, at once when the job is stopping. A program still running the stop grace after a stop
@@ -865,6 +877,11 @@ int main(int argc, char** argv) {
     }
     if (g_reported != 0 && g_job.reported != 0) {
         code = g_job.reported;  // the code its stop line gave, which tt-run returns too
+    }
+    if (g_notified != 0 && g_stop_signal == 0 && g_reported == 0 && code == 128 + SIGTERM) {
+        // The program took a peer's exit as a stop (no rank control): the job ends as if it had asked.
+        g_stop_signal = SIGTERM;
+        g_job.stop_requested.store(true);
     }
     send_requested_stop();
 

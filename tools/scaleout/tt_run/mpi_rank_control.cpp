@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string_view>
 #include <sys/eventfd.h>
@@ -42,16 +43,6 @@ std::string one_line(const std::string& reason) {
     return squeezed.size() > 400 ? squeezed.substr(0, 400) + "..." : squeezed;
 }
 
-struct FailureState {
-    std::mutex mutex;
-    std::optional<job_stop::RankFailure> first;
-};
-FailureState& failure_state() {
-    static auto* state = new FailureState;
-    return *state;
-}
-std::atomic<bool> failed{false};
-
 int inherited_fd(const char* name) {
     const char* value = std::getenv(name);
     if (!value) {
@@ -62,6 +53,194 @@ int inherited_fd(const char* name) {
     auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), fd);
     return ec == std::errc{} && end == text.data() + text.size() ? fd : -1;
 }
+
+// ---- the stop: one word, set once by a signal, claimed once by whoever unwinds --------------------------------
+
+enum class Stop : int { None, Requested, Claimed };
+
+// sigaction has no user-data pointer: the handler reads these without locking.
+std::atomic<Stop> stop_state{Stop::None};
+std::atomic<int> stop_signal{SIGTERM};  // the signal a stop names in its teardown line and exit code
+std::atomic<bool> stop_seen{false};     // a stop arrived (whether or not somebody claimed it first)
+std::atomic<int> self_exit{-1};         // 1: the stop thread may exit a process that claims nothing; -1: unset
+std::atomic<unsigned> signals_received{0};
+std::atomic<unsigned> signals_polled{0};
+std::atomic<int> wake_fd{-1};
+std::atomic<pid_t> owner_pid{0};
+std::atomic<int> world_rank_for_teardown{-1};  // a stop can arrive before MPI assigns this process a rank
+using Action = struct sigaction;
+std::atomic<const Action*> previous_term{nullptr}, previous_int{nullptr};
+static_assert(
+    std::atomic<Stop>::is_always_lock_free && std::atomic<int>::is_always_lock_free &&
+    std::atomic<pid_t>::is_always_lock_free && std::atomic<const Action*>::is_always_lock_free);
+
+// The first stop names the signal; a later one (an echo, a notification after a Ctrl-C) does not rename it.
+void request_stop(int sig) {
+    stop_seen.store(true);
+    Stop expected = Stop::None;
+    if (stop_state.compare_exchange_strong(expected, Stop::Requested)) {
+        stop_signal.store(sig);
+    }
+}
+
+// The wrapper's pipe and the peer exits read from it. Exit handlers and MPI_Finalize can still read events after
+// static destructors have run, so the state is never destroyed.
+struct Events {
+    std::mutex mutex;
+    int fd = -1;
+    unsigned lines = 0;  // every line the wrapper wrote before one of its signals
+    std::string partial;
+    std::vector<rank_control::PeerExit> exits;
+};
+Events& events() {
+    static auto* state = new Events;
+    return *state;
+}
+
+// After a signal, read what the wrapper wrote before sending it: an exit line is a notification, a stop line or a
+// signal with no line is a stop. Nothing is read before the handler rang, so a rank that ignores the signal stays
+// where it is.
+void poll_signal() {
+    const unsigned received = signals_received.load();
+    if (received == signals_polled.load()) {
+        return;
+    }
+    auto& state = events();
+    std::lock_guard lock(state.mutex);
+    bool stop_line = false;
+    int stop_sig = stop_signal.load();
+    if (state.fd >= 0) {
+        char chunk[512];
+        for (;;) {
+            const auto n = ::read(state.fd, chunk, sizeof(chunk));
+            if (n > 0) {
+                state.partial.append(chunk, n);
+            } else if (n >= 0 || errno != EINTR) {
+                break;
+            }
+        }
+        for (auto nl = state.partial.find('\n'); nl != std::string::npos; nl = state.partial.find('\n')) {
+            std::istringstream line(state.partial.substr(0, nl));
+            state.partial.erase(0, nl + 1);
+            std::string word;
+            line >> word;
+            if (word == "exit") {
+                rank_control::PeerExit event{};
+                if (line >> event.rank >> event.exit_code >> event.signal && event.rank >= 0) {
+                    std::getline(line >> std::ws, event.reason);
+                    state.exits.push_back(std::move(event));
+                    ++state.lines;
+                }
+            } else if (word == "stop") {
+                int sig = 0;
+                stop_sig = line >> sig && sig > 0 ? sig : SIGTERM;
+                stop_line = true;
+                ++state.lines;
+            }
+        }
+    }
+    signals_polled.store(received);
+    if (stop_line || received > state.lines) {
+        request_stop(stop_sig);
+    }
+}
+
+void handle_signal(int sig, siginfo_t* info, void* context) {
+    const int saved_errno = errno;
+    const auto* previous = (sig == SIGINT ? previous_int : previous_term).load();
+    if (::getpid() == owner_pid.load()) {
+        if (stop_state.load() == Stop::None) {
+            stop_signal.store(sig);  // what poll_signal names the stop when the pipe has no stop line
+        }
+        signals_received.fetch_add(1);
+        const uint64_t wake = 1;
+        ssize_t n;
+        do {
+            n = ::write(wake_fd.load(), &wake, sizeof(wake));
+        } while (n < 0 && errno == EINTR);
+    } else if (!previous || previous->sa_handler == SIG_DFL) {
+        // A forked helper has no stop thread and must never wake its parent's.
+        ::signal(sig, SIG_DFL);
+        ::raise(sig);
+    }
+    if (previous && previous->sa_handler != SIG_IGN && previous->sa_handler != SIG_DFL) {
+        if (previous->sa_flags & SA_SIGINFO) {
+            previous->sa_sigaction(sig, info, context);
+        } else {
+            previous->sa_handler(sig);
+        }
+    }
+    errno = saved_errno;
+}
+
+// Installs over the current disposition and chains to it. `only_if_default` leaves a signal somebody else owns
+// (CPython's SIGINT) alone.
+void install_signal(int sig, std::atomic<const Action*>& previous, bool only_if_default) {
+    Action current{};
+    if (::sigaction(sig, nullptr, &current) < 0) {
+        throw std::system_error(errno, std::generic_category(), "read rank signal handler");
+    }
+    if ((current.sa_flags & SA_SIGINFO) && current.sa_sigaction == handle_signal) {
+        return;
+    }
+    if (only_if_default && current.sa_handler != SIG_DFL) {
+        return;
+    }
+    // A signal on another thread may still be chaining through an earlier installation.
+    previous.store(new Action(current));
+    Action action{};
+    action.sa_sigaction = handle_signal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_SIGINFO | SA_RESTART;
+    if (::sigaction(sig, &action, nullptr) < 0) {
+        throw std::system_error(errno, std::generic_category(), "install rank signal handler");
+    }
+}
+
+void install_signals() {
+    install_signal(SIGTERM, previous_term, /*only_if_default=*/false);
+    // Ctrl-C reaches a process on its own directly; under a wrapper the launcher turns it into SIGTERM, and a SIGINT
+    // sent to one rank by hand keeps killing it, which its wrapper reports.
+    if (!job_stop::in_rank_wrapper()) {
+        install_signal(SIGINT, previous_int, /*only_if_default=*/true);
+    }
+}
+
+// The stop thread's one job: a stop that nobody claims within 1 s ends a process that allows it (a wrapper's grace
+// can be as short as 2 s).
+void stop_thread(int fd) {
+    for (;;) {
+        uint64_t wake;
+        ssize_t n;
+        do {
+            n = ::read(fd, &wake, sizeof(wake));
+        } while (n < 0 && errno == EINTR);
+        if (n != sizeof(wake)) {
+            return;
+        }
+        poll_signal();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+        while (stop_state.load() == Stop::Requested) {
+            if (self_exit.load() == 1 && std::chrono::steady_clock::now() >= deadline) {
+                rank_process::exit_rank_immediately();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+}
+
+// ---- failures ------------------------------------------------------------------------------------------------
+
+struct FailureState {
+    std::mutex mutex;
+    std::optional<job_stop::RankFailure> first;
+    bool stop_requested = false;
+};
+FailureState& failure_state() {
+    static auto* state = new FailureState;
+    return *state;
+}
+std::atomic<bool> failed{false};
 
 bool send_checkpoint(
     RankReportCode checkpoint,
@@ -81,12 +260,43 @@ bool send_checkpoint(
     return write_rank_line(fd, encode_rank_report(report) + '\n');
 }
 
+// A rank that reports its own failure is already unwinding: the stop its wrapper sends back is treated as claimed.
+bool record_failure(int code, const std::string& reason, RankReportCode report_code) {
+    auto& state = failure_state();
+    std::lock_guard lock(state.mutex);
+    const bool request_stop = report_code == RankReportCode::JOB_STOP_REQUESTED;
+    if (job_stop::stop_signal_seen() || (request_stop ? state.stop_requested : state.first.has_value())) {
+        return false;
+    }
+    if (!state.first) {
+        state.first = job_stop::RankFailure{code != 0 ? code : 1, one_line(reason)};
+        failed.store(true);
+    }
+    state.stop_requested = request_stop;
+    stop_state.store(Stop::Claimed);
+    if (const int fd = inherited_fd("TT_RUN_RANK_FD"); fd >= 0) {
+        if (!request_stop) {
+            // Older wrappers understand this bounded single-line failure report.
+            write_rank_line(fd, "failed " + std::to_string(state.first->code) + " " + state.first->reason + "\n");
+            return true;
+        }
+        RankReport report;
+        report.code = report_code;
+        report.exit_code = state.first->code;
+        report.message = state.first->reason;
+        write_rank_line(fd, encode_rank_report(report) + '\n');
+    }
+    return true;
+}
+
 }  // namespace
 
 bool rank_control::checkpoint(RuntimeCheckpoint milestone, CheckpointState state, std::string_view detail) {
     switch (milestone) {
         case RuntimeCheckpoint::MPI_INITIALIZATION:
             return send_checkpoint(RankReportCode::MPI_INITIALIZATION, state, detail, std::nullopt);
+        case RuntimeCheckpoint::MPI_FINALIZATION:
+            return send_checkpoint(RankReportCode::MPI_FINALIZATION, state, detail, std::nullopt);
     }
     return false;
 }
@@ -98,212 +308,37 @@ bool rank_control::checkpoint(ApplicationCheckpointId id, CheckpointState state,
 bool job_stop::in_rank_wrapper() { return inherited_fd("TT_RUN_RANK_FD") >= 0; }
 
 bool rank_control::fail(int code, const std::string& reason) {
-    auto& state = failure_state();
+    return record_failure(code, reason, RankReportCode::PROGRAM_FAILED);
+}
+
+void rank_control::stop_job(const std::string& reason) {
+    record_failure(1, reason, RankReportCode::JOB_STOP_REQUESTED);
+}
+
+std::vector<rank_control::PeerExit> rank_control::peer_exits() {
+    poll_signal();
+    auto& state = events();
     std::lock_guard lock(state.mutex);
-    if (state.first || job_stop::stop_signal_seen()) {
-        return false;
-    }
-    state.first = job_stop::RankFailure{code != 0 ? code : 1, one_line(reason)};
-    failed.store(true);
-    if (const int fd = inherited_fd("TT_RUN_RANK_FD"); fd >= 0) {
-        // Older wrappers also understand this bounded, single-line failure frame.
-        write_rank_line(fd, "failed " + std::to_string(state.first->code) + " " + state.first->reason + "\n");
-    }
-    return true;
+    return state.exits;
 }
 
-bool job_stop::has_local_failure() noexcept { return failed.load(); }
-
-bool job_stop::is_terminating() noexcept { return has_local_failure() || stop_signal_seen(); }
-
-job_stop::RankFailure job_stop::teardown_outcome() {
-    auto& state = failure_state();
-    std::lock_guard lock(state.mutex);
-    return state.first.value_or(RankFailure{128 + SIGTERM, "SIGTERM"});
+bool rank_control::stop_requested() noexcept {
+    poll_signal();
+    return stop_state.load() == Stop::Requested;
 }
 
-namespace {
-class RankSignalReceiver {
-public:
-    static RankSignalReceiver& instance() {
-        // Exit handlers and MPI_Finalize can still read events after static destructors have run.
-        static auto* receiver = new RankSignalReceiver;
-        return *receiver;
-    }
-
-    void install_stop_handler(void (*on_stop)());
-    static bool stop_signal_seen() noexcept { return stopping_.load(); }
-    std::optional<rank_control::PeerExit> next(size_t& next_index);
-    std::vector<rank_control::PeerExit> peer_exits();
-
-private:
-    RankSignalReceiver() = default;
-    using Action = struct sigaction;
-    static void handle_signal(int sig, siginfo_t* info, void* context);
-    static void install_signal(int sig, std::atomic<const Action*>& previous);
-    void read_events();
-
-    // sigaction has no user-data pointer. The handler can read this state without calling instance() or locking.
-    inline static std::atomic<bool> stopping_{false};
-    inline static std::atomic<bool> notified_{false};
-    inline static std::atomic<int> wake_fd_{-1};
-    inline static std::atomic<pid_t> owner_{0};
-    inline static std::atomic<const Action*> previous_term_{nullptr}, previous_usr1_{nullptr};
-    static_assert(
-        std::atomic<bool>::is_always_lock_free && std::atomic<int>::is_always_lock_free &&
-        std::atomic<pid_t>::is_always_lock_free && std::atomic<const Action*>::is_always_lock_free);
-
-    std::mutex mutex_;
-    int events_fd_ = -1;
-    std::string partial_;
-    std::vector<rank_control::PeerExit> events_;
-    std::atomic<size_t> count_{0};
-};
-
-void RankSignalReceiver::handle_signal(int sig, siginfo_t* info, void* context) {
-    const int saved_errno = errno;
-    const auto* previous = (sig == SIGTERM ? previous_term_ : previous_usr1_).load();
-    if (::getpid() == owner_.load()) {
-        if (sig == SIGTERM && !stopping_.exchange(true)) {
-            const uint64_t wake = 1;
-            ssize_t n;
-            do {
-                n = ::write(wake_fd_.load(), &wake, sizeof(wake));
-            } while (n < 0 && errno == EINTR);
-        } else if (sig == SIGUSR1) {
-            notified_.store(true);
-        }
-    } else if (!previous || previous->sa_handler == SIG_DFL) {
-        // A forked helper has no dispatcher and must never wake its parent's.
-        ::signal(sig, SIG_DFL);
-        ::raise(sig);
-    }
-    if (previous && previous->sa_handler != SIG_IGN && previous->sa_handler != SIG_DFL) {
-        if (previous->sa_flags & SA_SIGINFO) {
-            previous->sa_sigaction(sig, info, context);
-        } else {
-            previous->sa_handler(sig);
-        }
-    }
-    errno = saved_errno;
+bool rank_control::claim_stop() noexcept {
+    poll_signal();
+    Stop expected = Stop::Requested;
+    return stop_state.compare_exchange_strong(expected, Stop::Claimed);
 }
 
-void RankSignalReceiver::install_signal(int sig, std::atomic<const Action*>& previous) {
-    Action current{};
-    if (::sigaction(sig, nullptr, &current) < 0) {
-        throw std::system_error(errno, std::generic_category(), "read rank signal handler");
-    }
-    if ((current.sa_flags & SA_SIGINFO) && current.sa_sigaction == handle_signal) {
-        return;
-    }
-    // A signal on another thread may still be chaining through an earlier installation.
-    previous.store(new Action(current));
-    Action action{};
-    action.sa_sigaction = handle_signal;
-    sigemptyset(&action.sa_mask);
-    action.sa_flags = SA_SIGINFO | SA_RESTART;
-    if (::sigaction(sig, &action, nullptr) < 0) {
-        throw std::system_error(errno, std::generic_category(), "install rank signal handler");
-    }
-}
-
-void RankSignalReceiver::read_events() {
-    if (!notified_.exchange(false)) {
-        return;
-    }
-    char chunk[512];
-    for (;;) {
-        const auto n = ::read(events_fd_, chunk, sizeof(chunk));
-        if (n > 0) {
-            partial_.append(chunk, n);
-        } else if (n >= 0 || errno != EINTR) {
-            break;
-        }
-    }
-    for (auto nl = partial_.find('\n'); nl != std::string::npos; nl = partial_.find('\n')) {
-        std::istringstream line(partial_.substr(0, nl));
-        std::string word;
-        rank_control::PeerExit event{};
-        if (line >> word >> event.rank >> event.exit_code >> event.signal && word == "exit" && event.rank >= 0) {
-            std::getline(line >> std::ws, event.reason);
-            events_.push_back(std::move(event));
-        }
-        partial_.erase(0, nl + 1);
-    }
-    count_.store(events_.size());
-}
-
-void RankSignalReceiver::install_stop_handler(void (*on_stop)()) {
-    std::lock_guard lock(mutex_);
-    if (wake_fd_.load() < 0) {
-        const int fd = ::eventfd(0, EFD_CLOEXEC);
-        if (fd < 0) {
-            throw std::system_error(errno, std::generic_category(), "create rank stop eventfd");
-        }
-        try {
-            std::thread([fd, on_stop] {
-                uint64_t wake;
-                ssize_t n;
-                do {
-                    n = ::read(fd, &wake, sizeof(wake));
-                } while (n < 0 && errno == EINTR);
-                if (n == sizeof(wake)) {
-                    on_stop();
-                }
-            }).detach();
-        } catch (...) {
-            ::close(fd);
-            throw;
-        }
-        owner_.store(::getpid());
-        wake_fd_.store(fd);
-    }
-    install_signal(SIGTERM, previous_term_);
-    if (const int fd = inherited_fd("TT_RUN_RANK_EVENTS_FD"); fd >= 0) {
-        const int flags = ::fcntl(fd, F_GETFL);
-        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-            throw std::system_error(errno, std::generic_category(), "configure rank event pipe");
-        }
-        events_fd_ = fd;
-        install_signal(SIGUSR1, previous_usr1_);
-    }
-}
-
-std::optional<rank_control::PeerExit> RankSignalReceiver::next(size_t& next_index) {
-    if (!notified_.load() && next_index >= count_.load()) {
-        return std::nullopt;
-    }
-    std::lock_guard lock(mutex_);
-    read_events();
-    if (next_index >= events_.size()) {
-        return std::nullopt;
-    }
-    auto event = events_[next_index];
-    ++next_index;
-    return event;
-}
-
-std::vector<rank_control::PeerExit> RankSignalReceiver::peer_exits() {
-    std::lock_guard lock(mutex_);
-    read_events();
-    return events_;
-}
-
-}  // namespace
-
-void rank_control::install_stop_handler(void (*on_stop)()) {
-    RankSignalReceiver::instance().install_stop_handler(on_stop);
-}
-
-bool job_stop::stop_signal_seen() noexcept { return RankSignalReceiver::stop_signal_seen(); }
-
-namespace rank_control {
-std::optional<PeerExit> PeerExitCursor::next() { return RankSignalReceiver::instance().next(next_index_); }
-
-std::vector<PeerExit> peer_exits() { return RankSignalReceiver::instance().peer_exits(); }
-
-std::string PeerExit::describe() const {
+std::string rank_control::PeerExit::describe() const {
     std::ostringstream s;
+    if (exit_code == 0 && signal == 0) {
+        s << "rank " << rank << " " << (reason.empty() ? "finalizing" : reason);
+        return s.str();
+    }
     s << "rank " << rank << " exited with code " << exit_code;
     if (signal != 0) {
         s << " (signal " << signal << ")";
@@ -313,31 +348,69 @@ std::string PeerExit::describe() const {
     }
     return s.str();
 }
-}  // namespace rank_control
 
-namespace rank_process {
-namespace {
+bool job_stop::stop_signal_seen() noexcept { return stop_seen.load(); }
 
-// STOP can arrive before MPI assigns this process a rank.
-std::atomic<int> world_rank_for_teardown{-1};
+bool job_stop::has_local_failure() noexcept { return failed.load(); }
 
-std::atomic<unsigned> interruptible_waits{0};
-std::atomic<StopOwner> stop_owner{StopOwner::Worker};
+bool job_stop::is_terminating() noexcept { return has_local_failure() || stop_signal_seen(); }
 
-}  // namespace
-
-std::optional<WaitGuard> track_interruptible_wait(bool can_unwind) {
-    static thread_local const bool main_thread = ::gettid() == ::getpid();
-    if (!main_thread || !can_unwind) {
-        return std::nullopt;
+job_stop::RankFailure job_stop::teardown_outcome() {
+    auto& state = failure_state();
+    std::lock_guard lock(state.mutex);
+    if (state.first) {
+        return *state.first;
     }
-    ++interruptible_waits;
-    return WaitGuard([] { --interruptible_waits; });
+    const int sig = stop_signal.load();
+    return RankFailure{128 + sig, sig == SIGINT ? "SIGINT" : "SIGTERM"};
 }
 
-void set_stop_owner(StopOwner owner) { stop_owner.store(owner); }
+namespace rank_process {
 
-void set_world_rank(Rank rank) { world_rank_for_teardown.store(*rank); }
+void attach(Rank rank, bool self_exit_allowed) {
+    static std::mutex attach_mutex;
+    std::lock_guard lock(attach_mutex);
+    world_rank_for_teardown.store(*rank);
+    if (std::getenv("TT_METAL_SIMULATOR") != nullptr) {
+        return;  // the simulator owns these signals and exits through its own handler
+    }
+    if (wake_fd.load() < 0) {
+        int unset = -1;
+        self_exit.compare_exchange_strong(unset, self_exit_allowed ? 1 : 0);
+        const int fd = ::eventfd(0, EFD_CLOEXEC);
+        if (fd < 0) {
+            throw std::system_error(errno, std::generic_category(), "create rank stop eventfd");
+        }
+        try {
+            std::thread(stop_thread, fd).detach();
+        } catch (...) {
+            ::close(fd);
+            throw;
+        }
+        if (const int events_fd = inherited_fd("TT_RUN_RANK_EVENTS_FD"); events_fd >= 0) {
+            const int flags = ::fcntl(events_fd, F_GETFL);
+            if (flags < 0 || ::fcntl(events_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+                throw std::system_error(errno, std::generic_category(), "configure rank event pipe");
+            }
+            events().fd = events_fd;
+        }
+        owner_pid.store(::getpid());
+        wake_fd.store(fd);
+    }
+    install_signals();
+}
+
+void hold_self_exit() {
+    int unset = -1;
+    self_exit.compare_exchange_strong(unset, 0);
+}
+
+void allow_self_exit() {
+    self_exit.store(1);
+    if (wake_fd.load() >= 0 && ::getpid() == owner_pid.load()) {
+        install_signals();
+    }
+}
 
 void log_teardown_once(const job_stop::RankFailure& outcome) {
     static std::once_flag teardown_once;
@@ -358,30 +431,19 @@ void log_teardown_once(const job_stop::RankFailure& outcome) {
     ::_exit(outcome.code);
 }
 
-static void on_stop() {
-    while (interruptible_waits.load() && stop_owner.load() == StopOwner::Worker) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    if (stop_owner.load() == StopOwner::Worker) {
-        exit_rank_immediately();
-    }
-}
-
-void install_signal_handlers(Signals signals, bool owner_will_handle_stop) {
-    static std::mutex install_mutex;
-    std::lock_guard lock(install_mutex);
-    set_stop_owner(owner_will_handle_stop ? StopOwner::Application : StopOwner::Worker);
-    rank_control::install_stop_handler(on_stop, signals == Signals::StopAndNotify);
-}
-
+// Uncaught after a peer failed (reported by its wrapper or by MPI): the job must stop, so this rank asks for it and
+// the exit handlers close the mesh. Uncaught because the job is stopping: leave as stopped. Anything else, a peer that
+// never arrived at a timed barrier or left cleanly included: this rank failed.
 void report_uncaught_exception(bool launched_multi_rank) {
     std::string what = "unknown exception";
-    bool peer_exited = false;
+    bool peers_named = false;
     if (auto current = std::current_exception()) {
         try {
             std::rethrow_exception(current);
-        } catch (const PeerExitError& e) {
-            peer_exited = true;
+        } catch (const DistributedException& e) {
+            for (const auto& peer : e.peers()) {
+                peers_named |= (peer.exit_code != 0 && peer.exit_code != ETIMEDOUT) || peer.signal > 0;
+            }
             what = e.what();
         } catch (const std::exception& e) {
             what = e.what();
@@ -393,23 +455,17 @@ void report_uncaught_exception(bool launched_multi_rank) {
     if (!launched_multi_rank) {
         return;
     }
-    // A wait the stop abandoned throws too: that rank leaves as stopped, not as a failure. A rank
-    // that already failed (a timed-out wait) keeps its first reason.
-    if (peer_exited) {
-        // The wrapper can echo STOP immediately. Let std::exit finish closing the mesh.
-        set_stop_owner(StopOwner::Application);
-        rank_control::request_job_stop("uncaught C++ exception: " + what);
-    } else if (!job_stop::stop_signal_seen()) {
-        rank_control::fail(1, "uncaught C++ exception: " + what);
+    if (peers_named) {
+        rank_control::stop_job("uncaught C++ exception: " + what);
+        // std::terminate does not unwind the mesh owner. Run the ordinary process exit handlers.
+        std::exit(job_stop::teardown_outcome().code);
     }
-    if (job_stop::in_rank_wrapper()) {
-        if (peer_exited) {
-            // std::terminate does not unwind the mesh owner. Run the ordinary process exit handlers.
-            std::exit(job_stop::teardown_outcome().code);
-        }
-        exit_rank_immediately();
+    if (!job_stop::stop_signal_seen()) {
+        rank_control::fail(1, "uncaught C++ exception: " + what);  // a rank that already failed keeps its reason
     }
+    exit_rank_immediately();
 }
+
 }  // namespace rank_process
 
 }  // namespace tt::tt_metal::distributed::multihost

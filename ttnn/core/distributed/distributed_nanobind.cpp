@@ -1198,58 +1198,87 @@ void py_module(nb::module_& mod) {
     // Distributed context bindings (moved from distributed_context.cpp)
     using namespace tt::tt_metal::distributed::multihost;
 
-    nb::exception<PeerExitError>(mod, "PeerExitError", PyExc_RuntimeError);
-    // BarrierTimeoutError carries the ranks that never arrived. Translated by hand, so the Python exception gets
-    // them as `missing_ranks`, a list of ints, next to the message. The type object lives as long as the module.
-    nb::exception<BarrierTimeoutError> barrier_timeout_type(mod, "BarrierTimeoutError", PyExc_RuntimeError);
+    // DistributedException carries the rank, the error code and the peers that ended a wait (empty on a stop or an
+    // MPI error). Translated by hand, so the Python exception gets them as attributes next to the message: `peers`
+    // is a list of dicts with rank, exit_code, signal and reason. The type object lives as long as the module.
+    nb::exception<DistributedException> distributed_exception_type(mod, "DistributedException", PyExc_RuntimeError);
     nb::register_exception_translator(
         [](const std::exception_ptr& pending, void* payload) {
             try {
                 std::rethrow_exception(pending);
-            } catch (const BarrierTimeoutError& error) {
+            } catch (const DistributedException& error) {
                 nb::handle type(static_cast<PyObject*>(payload));
-                nb::list missing;
-                for (const auto rank : error.missing_ranks()) {
-                    missing.append(*rank);
+                nb::list peers;
+                for (const auto& peer : error.peers()) {
+                    nb::dict d;
+                    d["rank"] = *peer.rank;
+                    d["exit_code"] = peer.exit_code;
+                    d["signal"] = peer.signal;
+                    d["reason"] = peer.reason;
+                    peers.append(d);
                 }
                 nb::object exception = type(error.what());
-                exception.attr("missing_ranks") = missing;
+                exception.attr("rank") = *error.rank();
+                exception.attr("error_code") = error.error_code();
+                exception.attr("peers") = peers;
                 PyErr_SetObject(type.ptr(), exception.ptr());
             }
         },
-        barrier_timeout_type.inc_ref().ptr());
+        distributed_exception_type.inc_ref().ptr());
+    const auto peer_exits_list = [](const std::vector<rank_control::PeerExit>& exits, std::size_t from) {
+        nb::list out;
+        for (std::size_t i = from; i < exits.size(); ++i) {
+            nb::dict d;
+            d["rank"] = exits[i].rank;
+            d["exit_code"] = exits[i].exit_code;
+            d["signal"] = exits[i].signal;
+            d["reason"] = exits[i].reason;
+            out.append(d);
+        }
+        return out;
+    };
     mod.def(
         "peer_exits",
-        []() {
-            nb::list out;
-            for (const auto& e : rank_control::peer_exits()) {
-                nb::dict d;
-                d["rank"] = e.rank;
-                d["exit_code"] = e.exit_code;
-                d["signal"] = e.signal;
-                d["reason"] = e.reason;
-                out.append(d);
-            }
-            return out;
-        },
+        [peer_exits_list]() { return peer_exits_list(rank_control::peer_exits(), 0); },
         R"doc(
-            Every other rank of the job that exited while the job went on (tt-run-rank --on-peer-exit notify), as
-            dicts with rank, exit_code, signal and reason. Empty under the default stop mode.
+            Peer exits reported by the local rank wrapper, as dicts with rank, exit_code, signal and reason. A
+            peer that is finalizing has exit_code 0.
         )doc");
     mod.def(
-        "fail_rank",
-        [](int exit_code, const std::string& reason) {
-            if (!DistributedContext::is_initialized() || *DistributedContext::get_current_world()->size() < 2) {
-                return false;  // a world of one has nobody to leave
-            }
-            return rank_control::fail(exit_code, reason);
+        "poll_rank_events",
+        [peer_exits_list]() {
+            // What the SIGTERM handler reads: the peer exits reported since its last call, and whether the job is
+            // stopping. The wait loops read the same history on their own.
+            static std::size_t delivered = 0;
+            const auto exits = rank_control::peer_exits();
+            nb::dict out;
+            out["peers"] = peer_exits_list(exits, std::min(delivered, exits.size()));
+            out["stop_requested"] = rank_control::stop_requested();
+            delivered = exits.size();
+            return out;
         },
+        "The peer exits not yet delivered to Python and whether a stop is waiting to be claimed.");
+    mod.def(
+        "claim_stop",
+        &rank_control::claim_stop,
+        "Take the stop that reached this process: true once, for the caller that will unwind and exit.");
+    mod.def(
+        "fail_rank",
+        &rank_control::fail,
         nb::arg("exit_code"),
         nb::arg("reason"),
-        "Mark this rank failed: its tt-run-rank wrapper gets ``reason`` and stops the job; this rank's exit code "
-        "becomes ``exit_code``. False when the job has no peers or the rank already failed.");
-    mod.def("has_local_rank_failure", &job_stop::has_local_failure);
+        "Mark this rank failed: its tt-run-rank wrapper notifies peers; this rank's exit code "
+        "becomes ``exit_code``. False when the rank already failed or the job is stopping.");
+    mod.def("stop_job", &rank_control::stop_job, nb::arg("reason"), "Ask the wrapper to stop the whole job.");
     mod.def("teardown", &rank_process::exit_rank_immediately, "Exit with the recorded failure code or 128 + SIGTERM.");
+    mod.def(
+        "hold_self_exit",
+        &rank_process::hold_self_exit,
+        "Before the context exists: the interpreter unwinds on a stop, so the stop thread must not exit the process.");
+    mod.def(
+        "allow_self_exit",
+        &rank_process::allow_self_exit,
+        "At interpreter exit: the stop thread may end a stop that nothing claims, 1 s later.");
     mod.def(
         "revoke_and_shrink",
         []() {
@@ -1260,19 +1289,10 @@ void py_module(nb::module_& mod) {
             DistributedContext::get_current_world()->revoke_and_shrink();
         },
         R"doc(
-            Recover the world after a peer died or exited while the job goes on (tt-run-rank --on-peer-exit notify):
+            Recover the world after a peer failure reported by the rank wrapper:
             every survivor calls it (a collective), the dead ranks are dropped and the world is the survivors, with
             new ranks and size. The collectives work again on it; the mesh devices keep the old world.
         )doc");
-    mod.def(
-        "install_termination_handler",
-        [](bool python_handles_stop) {
-            using rank_process::Signals;
-            const auto signals = DistributedContext::is_initialized() ? Signals::StopAndNotify : Signals::StopOnly;
-            tt::tt_metal::internal::register_rank_signal_handlers(signals, python_handles_stop);
-        },
-        nb::arg("python_handles_stop") = false,
-        "Reattach existing native rank handlers after Python configures its peer-exit hook.");
 
     // Initialize the distributed context
     mod.def(

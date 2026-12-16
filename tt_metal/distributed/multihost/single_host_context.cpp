@@ -4,9 +4,13 @@
 
 #include "single_host_context.hpp"
 #include "dtype_size.hpp"
+#include "impl/context/metal_context.hpp"
+#include "tt_run/mpi_rank_control.hpp"
 #include <tt_stl/assert.hpp>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <string_view>
 
 namespace tt::tt_metal::distributed::multihost {
@@ -38,10 +42,30 @@ void copy_to_recv(ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf
 // ---------------------------------------------------------------------
 SingleHostContext::SingleHostContext() : rank_(0), size_(1) { id_ = DistributedContext::generate_unique_id(); }
 
-void SingleHostContext::create(int argc [[maybe_unused]], char** argv [[maybe_unused]]) {
-    if (!current_world_) {
-        current_world_ = std::make_shared<SingleHostContext>();
+// An uncaught exception is reported the way an MPI rank reports one. There is no job to stop, so the report only
+// names the exception; the process then ends as a failure.
+[[noreturn]] static void handle_terminate() {
+    rank_process::report_uncaught_exception(/*launched_multi_rank=*/false);
+    std::_Exit(EXIT_FAILURE);
+}
+
+// A process that unwound after a stop or a failure leaves through the ordinary exit, with the same line a rank logs.
+static void handle_process_exit(int, void*) {
+    if (job_stop::is_terminating()) {
+        rank_process::log_teardown_once(job_stop::teardown_outcome());
     }
+}
+
+void SingleHostContext::create(int argc [[maybe_unused]], char** argv [[maybe_unused]]) {
+    if (current_world_) {
+        return;
+    }
+    // The same steps as MPIContext::create, with no runtime to initialize: rank control (a stop, SIGTERM or Ctrl-C,
+    // unwinds the caller or exits a process that has nothing to unwind, 1 s later, with its teardown line) and the
+    // exit handlers. No wrapper is ever contacted: every report is a no-op without one.
+    rank_process::attach(Rank{0}, /*self_exit=*/true);
+    internal::register_mpi_exit_handlers(handle_process_exit, handle_terminate);
+    current_world_ = std::make_shared<SingleHostContext>();
 }
 
 // basic info
