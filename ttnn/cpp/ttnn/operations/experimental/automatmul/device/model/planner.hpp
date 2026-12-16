@@ -15,9 +15,10 @@
 // Order and bound: every feasible BANDS (P, cs, ks, variant) is built and given a lower bound (lower_bound: compute,
 // streams and writer at the highest clock the TDP allows); the jobs are visited in bound order, 2D / 1D / ROWS
 // (plan_others) are priced after the first, and the walk stops once a bound reaches best x (1 + TIE). Where the bound
-// is valid this is the exhaustive search's pick (DESIGN §2.0 "Search", §2.1; but see the MC_RECV_SLOW note in
-// cost_bands_sim.cpp's lower_bound). The models' own candidate searches (cost2d::plan, cost1d::plan) take the best time
-// so far as their bound.
+// is valid this is the exhaustive search's pick (DESIGN §2.0 "Search", §2.1). PRV (DESIGN §2.40): every BANDS bound is
+// at or below its estimate (the multicast term is the estimate's less its factors >= 1; debug builds assert it on each
+// priced job), checked over every candidate of the release suite. The models' own candidate searches (cost2d::plan,
+// cost1d::plan) take the best time so far as their bound.
 // Ties: TIE = 5e-4 (plan_bands.hpp), the clock solve's resolution: prices within it are decided by measured preference
 // (vpref / wr_tie / l1b_tie). DESIGN §2.0 "Ties".
 // Mode rules (DESIGN §2.1): BANDS only up to BANDS_MAX_M unless forced; 1D for Mt in [mt_min, MT_MAX]; ROWS not for

@@ -2987,8 +2987,8 @@ std::pair<double, Terms> estimate(
             return r;
         }
         // the AICLK fixed point f = clock(busy / T(f)) (busy does not depend on f), as the simulation's estimate
-        // (clk::solve_clock: from F_MAX, tolerance 5e-4 GHz = TIE's resolution, at most 10 rounds, not below f_lo (the
-        // clocked lower bound's clock); the contour is the die's (clock.hpp; DESIGN §1.8, §2.10))
+        // (clk::solve_clock: from F_MAX, tolerance 5e-4 GHz = TIE's resolution, at most 10 rounds, not below f_lo; the
+        // chooser passes 0 since PRV-3, DESIGN §2.40; the contour is the die's (clock.hpp; DESIGN §1.8, §2.10))
         auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
         auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
         r.state.disp = dispatch_terms_2d(Mt, Nt, cfg, r.f);
@@ -3201,9 +3201,17 @@ struct LbGrid {
         s.blk_cyc = double(pcm * pcn * ibw) * s.cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
                     (g.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
         s.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, g.dst16) : 0.0;
-        s.comp_cyc = double(nob) * (double(nb) * s.blk_cyc + s.rl_cyc) +
-                     (g.bias ? double(n_subblocks(c)) * bias_sub_cycles(double(sh * sw)) : 0.0);  // NAT
         const int64_t nsub = n_subblocks(c);
+        // NAT: the bias passes of the last block. PRV-2 (DESIGN §2.40): as the estimate's writer tail (simple_span's
+        // avail: subblock j's pass runs once it is packed, so the passes overlap the last block's compute), the last
+        // pass ends max(pb, nsub pb - (nsub - 1) per_sub) after the last block's compute. It was nsub pb after it,
+        // which put the bound up to 10 % above the estimate on bias cells (one release pick moved by it).
+        double bias_tail = 0.0;
+        if (g.bias) {
+            const double pb = bias_sub_cycles(double(sh * sw)), ns = double(nsub);
+            bias_tail = std::max(pb, ns * pb - (ns - 1.0) * (s.blk_cyc + s.rl_cyc) / ns);
+        }
+        s.comp_cyc = double(nob) * (double(nb) * s.blk_cyc + s.rl_cyc) + bias_tail;
         double w_cyc = w_cyc_of(sh * sw);
         s.out_cyc = double(q.nbt - 1) * s.blk_cyc + double(nsub) * w_cyc;
         if (door_on) {  // ISR-7 (as simulate)
@@ -3960,7 +3968,7 @@ std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, 
             LbGrid& G = *st.lbg[e->g];
             em->lbc = lb_clocked(G, lb_cfg(G, c), c, e->lb);
         }
-        const auto [lbc, f_lo] = *em->lbc;
+        const double lbc = em->lbc->first;
         if (lbc >= thr) {
             continue;
         }
@@ -3978,8 +3986,12 @@ std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, 
             if (em->lbs >= thr) {
                 continue;
             }
+            // PRV-3 (DESIGN §2.40): no floor from the bound's clock (f_lo = 0). The clocked bound's clock is not a
+            // lower bound on the estimate's (its activity is the bound's, at the bound's T), so as the solve's floor it
+            // could clamp the estimate above its own fixed point: up to -0.8 % on 278 of 11.6 M release
+            // configurations, and it carried a bound's error into the price (PRV-2). The estimate depends on no bound.
             em->est = estimate(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.dtype, st.fid, st.full_cfg(c), st.io,
-                               st.w_tb, f_lo, act_cyc);
+                               st.w_tb, 0.0, act_cyc);
             em->est_act = act_cyc;
         }
         const auto& [t, tm] = *em->est;

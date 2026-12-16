@@ -479,14 +479,10 @@ struct Sim {
             const auto [rk, kf] = mset.rk.at({gi, ri});
             auto rf = res_free.find(rk);
             const double t0_ = std::max(t, rf != res_free.end() ? rf->second : 0.0);
-            const double slow = 1.0;
-            // Linked multicast run: flits (bytes / 64) + MC_FIX + MC_HOP H (one path reservation, H hops) + per further
-            // packet MC_LINK_FIX + MC_LINK_DEST D + the valid word as one more linked flit (1 + MC_LINK_FIX +
-            // MC_LINK_DEST D). Measured: NOC-19, NOC-21. kf: the conflict-set factor (mc_sets: MC_RR_SPLIT_K /
+            // Linked multicast run (C::mc_linked_cyc: flits, one path reservation of H hops, per further packet, the
+            // valid word). Measured: NOC-19, NOC-21. kf: the conflict-set factor (mc_sets: MC_RR_SPLIT_K /
             // MC_CONFLICT_K).
-            double cy = (slow * double(nbytes) / 64.0 + C::MC_FIX + C::MC_HOP * Hh +
-                         double(npk - 1) * (C::MC_LINK_FIX + C::MC_LINK_DEST * D) + 1 + C::MC_LINK_FIX +
-                         C::MC_LINK_DEST * D);
+            double cy = C::mc_linked_cyc(nbytes, Hh, D);
             if (!riss.has_value()) {
                 riss = t0_;
             }
@@ -1033,9 +1029,7 @@ struct Sim {
             const double D = double(rect.cores.size());
             const int64_t npk = std::max<int64_t>(1, ceil_div(nbytes, C::PKT));
             const auto [rk, kf] = mset.rk.at({gi, ri});
-            double cy = (double(nbytes) / 64.0 + C::MC_FIX + C::MC_HOP * Hh +
-                         double(npk - 1) * (C::MC_LINK_FIX + C::MC_LINK_DEST * D) + 1 + C::MC_LINK_FIX +
-                         C::MC_LINK_DEST * D);
+            double cy = C::mc_linked_cyc(nbytes, Hh, D);
             if (ring_c.has_value()) {
                 cy /= C::MC_RECV_SLOW;
             }
@@ -2242,15 +2236,12 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
             double tot = 0.0;
             for (uint32_t ci = 0; ci < nchunk; ++ci) {
                 const int64_t nbytes = int64_t(std::min<uint32_t>(Ga, NB - ci * Ga)) * m_r * kb * act_tb;
-                const int64_t npk = std::max<int64_t>(1, ceil_div(nbytes, C::PKT));
                 const bool solo = rect.cores.size() == 1 &&
                                   std::find(g.senders.begin(), g.senders.end(), rect.cores[0]) != g.senders.end();
-                // Note: the multicast here keeps MC_RECV_SLOW, which the estimate no longer applies (it cancels on
-                // rings and RES_LINKED drops it), so for a multicast-bound plan this term can exceed the estimate's
-                // multicast time.
-                tot += solo ? 0.0
-                            : C::MC_RECV_SLOW * (double(nbytes) / 64.0 + C::MC_FIX + C::MC_HOP * Hh +
-                                                 double(npk) * (C::MC_LINK_FIX + C::MC_LINK_DEST * D) + 1);
+                // PRV-1 (DESIGN §2.40): the estimate's multicast (mc_send / mc_cost) less its factors kf x k_same,
+                // each >= 1, so this term never exceeds the estimate's. It was x MC_RECV_SLOW, which the estimate
+                // no longer applies (it cancels on rings and RES_LINKED drops it).
+                tot += solo ? 0.0 : C::mc_linked_cyc(nbytes, Hh, D);
                 if (ri == 0) {
                     if (!pl.in_l1) {  // PAGE_NOC
                         const int64_t rows_ = int64_t(std::min<uint32_t>(Ga, NB - ci * Ga)) * g.m_valid;

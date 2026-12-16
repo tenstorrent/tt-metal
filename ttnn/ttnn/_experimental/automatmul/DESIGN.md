@@ -7583,6 +7583,59 @@ stamps exists; the deterministic KRESP=rr is no better on hrv_glx and not faster
 fill and tail terms (fewer expansions); the BANDS Sim setup per plan rather than per clock (its classes, phases and
 groups depend on the clock only through the channel rates).
 
+### 2.40 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
+
+Branch `tcheda/automatmul-prv` (from 0a122751070). Harness: the P8 / DBK19 offline planner (`pharn`, stub headers)
+built from this tree; the 332 release runs (QB2 d0, Galaxy 0x3ffb, both weight variants) plus QB2 d1-d3 with their
+own columns (498 runs); the 547-config accuracy set of SCORER_ACCURACY.md (log(priced / measured), stamped clock).
+Tools: `qwen38-mm-bw/fp_model/prv/` (run.py, pc.py, the check patches lbchk*_patch.py / ilchk_patch.py, acc.sh,
+accd.py).
+
+**Rule.** A walk that stops at best x (1 + TIE) returns the exhaustive pick only if no bound exceeds its candidate's
+estimate. Each bound was checked against every candidate's estimate (pruned ones priced for the check only).
+
+| bound | candidates checked | bound > estimate before | after |
+|---|---|---|---|
+| BANDS `lower_bound` (planner walk, plan_bands, estimate5) | 7370 | 0 (max lb / est 0.9984) | 0 |
+| 1D `lower_bound` = lb_at(F_MAX) | 139 366 (25 297 il) | 0 | 0 |
+| 1D `lb_above(thr)` (h(thr) > thr) | 139 366 | true at thr = est on 2661 il candidates; false at est (1 + 1e-9) on all | same |
+| 2D GridLB unclocked / clocked | 23.3 M configurations, 13 041 chunk states | 0 / 956 | 0 / 0 |
+| 2D lower_bound (LbGrid, unclocked / lb_clocked) | 23.3 M | 472 444 / 664 890 | 0 / 0 |
+| 2D simple_lb_clocked (>= thr claims est >= thr) | 23.3 M | 383 320 (bias cells), plus wl1 cells at <= 1e-8 | 0 |
+| ILCF2 door-slot term (+ first request) vs the request-level read (1D_ILCF=0) at the same clock | 3953 il candidates, 16 il cells | 0 | 0 |
+
+- **PRV-1, BANDS multicast term.** lower_bound charged each rectangle's multicast x MC_RECV_SLOW (1.2), which the
+  estimate no longer applies (it cancels on rings; RES_LINKED drops it on resident plans). The factor raised the bound
+  on 251 of 7370 candidates (by up to 7.6 %), but none of those bounds passed its estimate (largest 0.934 of it), so no
+  pick or price was affected on the release suite. Fixed by construction: `C::mc_linked_cyc` is the one linked-run
+  cost; mc_send / mc_cost charge it x kf x k_same (each >= 1), lower_bound charges it bare. Debug builds assert
+  lb <= estimate on every priced BANDS job (TT_ASSERT in the three walks). Picks and prices bit-identical; 24 more jobs
+  priced per suite run (the lower bounds stop later).
+- **PRV-2, 2D bias passes in the bound.** LbGrid's compute floor added every subblock's bias pass after the last
+  block's compute (nsub x pb), while the estimate's writer tail (simple_span's avail) lets subblock j's pass run once
+  that subblock is packed, so the passes overlap the last block's compute: the last ends max(pb, nsub pb - (nsub - 1)
+  per_sub) after it. The bound took the serial form and sat up to 10 % above the estimate on every bias cell. The walk
+  missed the exhaustive best on six chunk states (bias_m1024 only) and one release pick: glx bias_m1024 inplace
+  3/13/15 1x4 tr (187.913 us) -> 4/11/10 1x4 (187.327, -0.31 % priced; not measured yet). The bound now takes the
+  estimate's form. Which form the hardware follows is not settled here: the measured 3/13/15 runs are -4.2 %
+  (inplace) and +0.4..+0.6 % (prep) on the Galaxy, so the estimate itself may under-price the bias tail (see the
+  bias note under PRV constants below).
+- **PRV-3, the 2D estimate no longer takes the bound's clock as its floor.** choose_state passed lb_clocked's clock
+  as solve_clock's f_lo. That clock is the fixed point of the bound's activity at the bound's T, not a lower bound on
+  the estimate's clock, so it could clamp the solve above its root: 278 of 11.6 M configurations by more than 1e-3
+  (to -0.78 %), and it let PRV-2's bound error move prices (qb2 bias_m1024 +0.017 % when the bound was corrected).
+  With f_lo = 0 the price no longer depends on any bound: 88 of 332 prices move (max 3.2e-4, within TIE), 246 of 498
+  per-die prices (max 3.5e-4), no pick. Planning time unchanged (median 5.7 ms).
+- **What stays.** lb_above at exactly thr = est returns true on 2661 il candidates: lb_at at the clock the estimate's
+  own activity gives equals the estimate (the il closed form is its own bound), so h(est) - est is the fixed point's
+  rounding, below 1e-9 relative (false at est (1 + 1e-9) on all). The walk compares at best x (1 + TIE), so it cannot
+  act on it. The ILCF2 price itself is above the request-level price on 232 of 3953 il candidates (req / cf 0.916-1.685);
+  ILCF2 is not claimed as a bound on that simulation, and its door-slot term binds on 1303 of them (QB2 and Galaxy
+  il_q27 m128, q27_inproj_p128, t5120; Galaxy il_head, il_q27 m32), so DELIVER (DOOR_LAT) enters those prices.
+- After PRV-1..3: walk = exhaustive on every 2D chunk state and every BANDS / 1D walk of the release and per-die suites.
+  Accuracy (547 configs, priced on their own forced configs): stamped -0.0108 / 0.0671, solved +0.0016 / 0.0566,
+  unchanged (no measured config's price moves; the moved prices are the solve's resolution and are not in the set).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

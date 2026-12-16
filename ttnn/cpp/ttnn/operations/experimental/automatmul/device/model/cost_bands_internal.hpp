@@ -15,7 +15,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <map>
 #include <utility>
 #include <vector>
@@ -115,7 +117,8 @@ inline constexpr double MC_WRONG_H = 27.0;
 // A multicast is 19-24 % slower while DRAM traffic on the other NoC lands in its receivers (MEAS_dm s4; 20-30 % s10.8).
 // FITTED: DESIGN §2.0 lists it as fitted residue (the receiver law is unpriced, §2.18 N6-N8). In the simulation it
 // cancels (ring: divided out then multiplied back; resident: RES_LINKED uses 1), so multicasts are priced bare, as
-// measured in situ (MEAS_dm s18.4, DESIGN §2.18 R1). Still applied in lower_bound and in ROWS' wdist_cycles (L1 input).
+// measured in situ (MEAS_dm s18.4, DESIGN §2.18 R1). lower_bound no longer applies it (PRV-1, DESIGN §2.40: a bound
+// term above the estimate's); still applied in ROWS' wdist_cycles (L1 input).
 inline constexpr double MC_RECV_SLOW = 1.2;
 // Linked multicast: 16 KB = 256 flit cycles + MC_LINK_FIX + MC_LINK_DEST x D (D destinations: the acks) per packet;
 // only the run's first packet reserves the path. Measured: CATALOG NOC-21 (267 + 0.9 D), confirmed MEAS_dm s10.5.
@@ -146,7 +149,18 @@ inline constexpr double T_RESP_MIN = 32.0;  // door floor per response; Measured
 // NOC-19 (270 + 16.06 H), NOC-21 / NOC-22. DESIGN §1.3, §2.18 (Multicast).
 inline constexpr double MC_FIX = 14.0;
 inline constexpr double MC_HOP = 16.06;
+inline constexpr int PKT = 16384;  // NOC_MAX_BURST_SIZE, bytes per NoC packet. Spec: tt-metal (CATALOG NOC-18)
 inline constexpr double UC_FIX = 12.0;
+// The bare linked multicast run, cycles: nbytes to D destinations over a path reservation of H hops = the flits
+// (bytes / 64) + MC_FIX + MC_HOP H (the first packet reserves the path) + MC_LINK_FIX + MC_LINK_DEST D per further
+// packet + the valid word as one more linked flit (1 + MC_LINK_FIX + MC_LINK_DEST D). Derived from NOC-19 / NOC-21.
+// Sim::mc_send and Sim::mc_cost charge it x kf x k_same (mc_sets' conflict factor and MC_SAME_RECT_K, each >= 1);
+// lower_bound charges it bare, so the bound's multicast term never exceeds the estimate's (DESIGN §2.40 PRV-1).
+inline double mc_linked_cyc(int64_t nbytes, double H, double D) {
+    const int64_t npk = std::max<int64_t>(1, (nbytes + PKT - 1) / PKT);
+    return double(nbytes) / 64.0 + MC_FIX + MC_HOP * H + double(npk - 1) * (MC_LINK_FIX + MC_LINK_DEST * D) + 1 +
+           MC_LINK_FIX + MC_LINK_DEST * D;
+}
 // A forwarding reader's 16 KB read with one request in flight (P = 4 read phase, its bank busy with the others'
 // writes): its next chunk arrives no earlier than its forward's end + this per 16 KB (FWD_SERIAL). Measured in situ:
 // MEAS_dm s9B / s10.11 (a composite of hops, channel and one-in-flight latency). DESIGN §2.3 (Forwarding costs).
@@ -202,7 +216,6 @@ inline constexpr double C_CRED_RET = 266.0;
 inline constexpr double C_CRED_RECV = 10.3;
 inline constexpr double C_CRED_RET1 = 320.0;
 inline constexpr double C_CRED_SEEN = 47.0;
-inline constexpr int PKT = 16384;  // NOC_MAX_BURST_SIZE, bytes per NoC packet. Spec: tt-metal (CATALOG NOC-18)
 inline constexpr double L_WR_US = 0.3;  // DRAM write barrier after the output burst, us. Measured: MEAS_dm s1 0.28-0.40
 // One-way latency of a small NoC message (valid words, credits, semaphores), us: added to every chunk / forward
 // arrival. PROVENANCE UNKNOWN: never measured (CONSTANTS_REGISTER: NM, [A]); a fixed time, so it does not scale with
