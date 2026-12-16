@@ -29,7 +29,7 @@ NAN = float("nan")
 # Relative-error bounds against torch.erfinv, each with the measured worst case of the kernel.
 FP32_REL_TOL = 3e-4  # |x| <= 0.99 (measured 2.2e-4)
 FP32_GAP_REL_TOL = 2.5e-4  # 0.99 < |x| < 0.9995 (measured 1.1e-4)
-FP32_TAIL_REL_TOL = 5e-4  # 1 - |x| >= 32 * 2^-24 (measured 1.5e-4)
+FP32_TAIL_REL_TOL = 5e-4  # 1 - |x| >= 32 * 2^-24 (measured 6.8e-5)
 FP32_NEAR_ONE_REL_TOL = 1e-4  # 1 - |x| < 32 * 2^-24 (measured 4.2e-5)
 BF16_REL_TOL = 8e-3  # one bf16 ulp (2^-7); measured 7.5e-3
 
