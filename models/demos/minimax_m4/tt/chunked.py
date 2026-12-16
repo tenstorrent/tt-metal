@@ -371,7 +371,9 @@ class M4ChunkedAttention(M4PrefillAttention):
             # The hand-off is len - 1 tokens: this chunk's window is the open group after end - 1 (the final chunk's
             # write is the one decode reads; see runners/kv_chunk_table.py "02").
             sel = open_group_select(pos, end - 1, self.cfg.pool_ratio)  # [sp, 4, cl]
-            ctx["grp_sel"] = self._input_rows("grp_sel", sel.reshape(self.sp, 1, self.cfg.pool_ratio, -1), ttnn.float32)
+            ctx["grp_sel"] = self._input_rows(
+                "grp_sel", sel.reshape(self.sp, 1, self.cfg.pool_ratio, -1), ttnn.bfloat16
+            )
             hot = torch.zeros(1, 1, pool_users, 1)
             hot[0, 0, slot, 0] = 1.0
             ctx["slot_hot"] = _upload(self.mesh, "slot_hot", hot, ttnn.bfloat16, ttnn.TILE_LAYOUT,
@@ -392,15 +394,22 @@ class M4ChunkedAttention(M4PrefillAttention):
         """In-layer (before this layer's ack) export of the open index group's raw keys into caches.pool_window
         row (layer_slot, slot), decode's byte order, rows >= k zero. raw: [1,1,cl,128] fp32 per chip (pooled_keys).
         The group sits on one chip: select its rows (one-hot matmul), sum over the SP ring (exact: one non-zero
-        term), BF16, permute to [shard][face][row][16], then rewrite this layer's U slot pages with the slot's page
+        term; selected in BF16), permute to [shard][face][row][16], then rewrite this layer's U slot pages with the slot's page
         replaced (old * cold + window * hot: exact for 0/1 masks); row 3 carries decode's stamp v2. Trace-safe:
         per-chunk inputs are persistent."""
         c, U = self.cfg, caches.num_users
-        part = ttnn.matmul(ctx["grp_sel"], raw, dtype=ttnn.float32, compute_kernel_config=_FP32_ACC)  # [1,1,4,128]
+        # BF16 first, then select: a matmul feeds fp32 operands through 19-bit (tf32) source registers, so selecting
+        # in fp32 double-rounds (tf32, then bf16) and misses RNE by 1 ulp on ~6% of values (c09u08 12-16). A bf16
+        # one-hot matmul has one non-zero term per output: exact.
+        raw_b = ttnn.typecast(raw, ttnn.bfloat16)
+        part = ttnn.matmul(ctx["grp_sel"], raw_b, dtype=ttnn.bfloat16, compute_kernel_config=_FP32_ACC)  # [1,1,4,128]
+        ttnn.deallocate(raw_b)
         allp = ttnn.all_gather(
             part, dim=1, cluster_axis=self.sp_axis, num_links=self.num_links, topology=ttnn.Topology.Linear
         )  # [1,sp,4,128]
-        win = ttnn.typecast(ttnn.sum(allp, dim=1, keepdim=True), ttnn.bfloat16)  # [1,1,4,128]
+        win = ttnn.sum(allp, dim=1, keepdim=True)  # [1,1,4,128]: one non-zero term per element (exact)
+        if getattr(self, "pool_tap", None) is not None:  # test only: the selected window before the permute
+            self.pool_tap.append(win)
         win = ttnn.reshape(ttnn.to_layout(win, ttnn.ROW_MAJOR_LAYOUT), (c.pool_ratio, 4, 2, 16))
         win = ttnn.reshape(ttnn.permute(win, (1, 2, 0, 3)), (1, 1, 1, c.pool_ratio * c.idx_dim))  # decode order
         win = ttnn.to_layout(win, ttnn.TILE_LAYOUT)

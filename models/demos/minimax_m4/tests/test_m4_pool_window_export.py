@@ -5,9 +5,12 @@
 One L0 stage, C 5120, 3 slots, PREFILL_M4_MIGRATE_POOL_STATE=1. Chunks ending at end with (end - 1) % 4 = 0..3 (k
 of a len = end hand-off), at an aligned and at a rotated (128-aligned) start, written into slot 1. Per chunk: the
 page (layer 0, slot 1) of pool_window on SP chip 0 == pack_pool_window(fp32 raw keys of positions 4g .. end-2 from
-the tapped device raw) + the row-3 stamp v2 byte for byte (fp32 -> bf16 rounding mode reported if it differs), rows >= k zero; slots 0/2
-untouched (zero). Every SP chip's replica is checked equal to chip 0's.
-NEVER RUN ON SILICON (written 2026-12-16).
+the tapped device raw) + the row-3 stamp v2 byte for byte (fp32 -> bf16 rounding mode reported if it differs), rows
+>= k zero; slots 0/2 unchanged since after compile() (its warm-up chunks write slot 0). Every SP chip's replica is
+checked equal to chip 0's. On a mismatch: differing words, max ulp, and the pre-permute window (pool_tap) vs the host
+rows, to tell selection/rounding from the permute / slot write.
+First silicon run 2026-12-16 (c09u08): k = 0 exact; k > 0 off (fp32 select through tf32, fixed: select in BF16);
+"other slots" was the compile warm-up's slot 0.
 """
 
 import os
@@ -44,17 +47,22 @@ def test_m4_pool_window_export(mesh_device, device_params, m4_cfg, monkeypatch):
     kv = allocate_runtime_caches(mesh_device, cfg, rc)
     assert kv.pool_window is not None
     rt.compile(kv)
+    ttnn.synchronize_device(mesh_device)
+    base = ttnn.to_torch(ttnn.get_device_tensors(kv.pool_window)[0]).reshape(USERS, -1).clone()
+    logger.info(f"after compile: slot pages non-zero {[bool(base[u].any()) for u in range(USERS)]}")
     attn = rt.layers[0].attn
     bad = []
     for start, end in CASES:
         ids = tokens[start:end].tolist() + [0] * (start + C - end)
-        attn.raw_tap = []
+        attn.raw_tap, attn.pool_tap = [], []
         rt.prefill_chunk(rt.make_chunk_input(rotate_chunk_tokens(ids, start, sp), start), kv, slot_id=SLOT,
                          actual_start=start, actual_end=end)
         ttnn.synchronize_device(mesh_device)
         raw = torch.stack([ttnn.to_torch(t).float().reshape(-1, cfg.idx_dim) for t in
                            ttnn.get_device_tensors(attn.raw_tap[0])])  # [sp, cl, 128]
-        attn.raw_tap = None
+        tap = torch.stack([ttnn.to_torch(t).reshape(-1)[: 4 * cfg.idx_dim] for t in
+                           ttnn.get_device_tensors(attn.pool_tap[0])])  # [sp, 512] row-major [4,128], bf16
+        attn.raw_tap = attn.pool_tap = None
         pos = attn.chunk_positions(start, C)  # [sp, cl]
         first, k = kt.open_group(end - 1)
         rows = [raw[(pos == p).nonzero()[0][0], (pos == p).nonzero()[0][1]] for p in range(first, first + k)]
@@ -69,14 +77,26 @@ def test_m4_pool_window_export(mesh_device, device_params, m4_cfg, monkeypatch):
             t = torch.stack(rows).view(torch.int32) & ~0xFFFF
             trunc = kt.pack_pool_window(t.view(torch.float32))
         trunc = (trunc.float() + stamp.float()).bfloat16()
+        others_ok = torch.equal(reps[0][[0, 2]].view(torch.int16), base[[0, 2]].view(torch.int16))
         logger.info(f"[{start},{end}) k={k} group@{first}: byte-exact {exact}; "
                     f"matches truncation {torch.equal(got.view(torch.int16), trunc.view(torch.int16))}; "
-                    f"other slots zero {not reps[0][[0, 2]].any()}; replicas equal "
+                    f"slots 0/2 unchanged {others_ok}; replicas equal "
                     f"{all(torch.equal(r, reps[0]) for r in reps)}")
         if not exact:
+            d = (got.view(torch.int16).int() - want.view(torch.int16).int()).abs()
+            host_rows = torch.zeros(4, cfg.idx_dim)
+            if rows:
+                host_rows[:k] = torch.stack(rows)
+            hr = host_rows.bfloat16().view(torch.int16).int()
+            gu = kt.unpack_pool_window(got).view(torch.int16)
+            wu = kt.unpack_pool_window(want).view(torch.int16)
+            td = [int((t.view(torch.int16).int().reshape(4, -1) - hr).abs().max()) for t in tap]
+            logger.info(f"  mismatch: {int((d > 0).sum())}/512 words differ, max ulp {int(d.max())}; "
+                        f"rows differing {[r for r in range(4) if not torch.equal(gu[r], wu[r])]}"
+                        f"; pre-permute tap max ulp vs host RNE rows per chip {td}")
             bad.append(f"[{start},{end}) window")
-        if reps[0][[0, 2]].any():
-            bad.append(f"[{start},{end}) other slots written")
+        if not others_ok:
+            bad.append(f"[{start},{end}) slots 0/2 changed")
         if not all(torch.equal(r, reps[0]) for r in reps):
             bad.append(f"[{start},{end}) replicas differ")
     assert not bad, bad

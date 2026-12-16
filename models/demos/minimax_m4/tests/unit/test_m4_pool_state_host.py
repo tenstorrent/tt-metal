@@ -4,7 +4,7 @@
 reports/1m/pool_state). No device.
 
 Pins: the 1 KiB window byte order [shard 0-3][face 0-1][row 0-3][16 ch] BF16 (RNE from fp32, rows >= k zero) against
-decode's test vectors (data/pool_state_vectors.pt = reports/1m/pool_state/vectors.pt, from its
+decode's test vectors (pool_state_ref/pool_state_vectors.pt = reports/1m/pool_state/vectors.pt, from its
 pool_state_cache_rows), the open group of an n-token hand-off, the interleaved page walk, and the table: 00/01
 unchanged, 02 appended as a plain Kv config of 128-token 1024 B chunks, every chunk of a (layer, slot) at the same
 address on SP chip 0.
@@ -59,7 +59,7 @@ def test_decode_vectors():
     """Decode's vectors (pool_state_cache_rows): window [4,128] bf16 with rows >= k zero -> the 1024-byte chunk."""
     from pathlib import Path
 
-    vec = torch.load(Path(__file__).parent / "data/pool_state_vectors.pt")
+    vec = torch.load(Path(__file__).parent / "pool_state_ref/pool_state_vectors.pt")
     assert sorted(vec) == [0, 1, 2, 3]
     for k, v in vec.items():
         win = v["window"]
@@ -189,12 +189,12 @@ def test_open_group_select_picks_the_open_group(start, tail):
 
 
 def test_stamp_v2_matches_decode_reference():
-    """kt.stamp_row(P, layer) == decode's stamp.py v2 (data/pool_state_stamp_ref.py, copied 12-16) and passes its
+    """kt.stamp_row(P, layer) == decode's stamp.py v2 (pool_state_ref/pool_state_stamp_ref.py, copied 12-16) and passes its
     check_row; stamp_window places it in row 3 of the packed window and nowhere else."""
     import importlib.util
     from pathlib import Path
 
-    spec = importlib.util.spec_from_file_location("stamp_ref", Path(__file__).parent / "data/pool_state_stamp_ref.py")
+    spec = importlib.util.spec_from_file_location("stamp_ref", Path(__file__).parent / "pool_state_ref/pool_state_stamp_ref.py")
     ref = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ref)
     assert ref.VERSION == 2
