@@ -80,3 +80,35 @@
   load, clip count), and the `conclusion:` line (which case the corrected seconds stand for; the cache is keyed by content).
   If the wake came from the clock (01:30 PST) with the stream still live: say the new time in a note before 02:00 PST, hand off waiting.
   task 1946 was sent to f201 (its 22:43 PST update), so its job may no longer stand ahead of ours on blx04: device-lint decides.
+
+## State 00:05 PST 12-16 (run 7789): three-arm timing job runs on blx04 (broker job 962)
+- Orders: o953 (second box), o956 (message id 6481: new voice per timed clip, split stage with and without the voice
+  encoder's time split; rows in chat by 02:00 PST, due 02:30 PST), o951. Coordinator 23:55 PST: the 00:30 PST start on
+  yyz2-c21u08 was dropped; whichever box starts first runs it, never both.
+- The encoder's time split is LOAD-TIME: MINIMAX_H3_AUDIO_T_SHARD read once at pipeline build (pipeline_minimax_h3.py:1093,
+  property audio_t_shard :2647-2654; preset default on for 4x8 since c17e9ede81bb, task 1926). Serving pins it off:
+  /home/smarton/sulphur/ltx-server/ltx_server/config.py:2464 (`environ.get("MINIMAX_H3_AUDIO_T_SHARD", "0")`, a host setting
+  wins). So sulphur's switch = host setting MINIMAX_H3_AUDIO_T_SHARD=1 at worker start. Served tree 54bc1bd94258 holds
+  neither c17e9ede81bb nor b660986d6069 (git merge-base --is-ancestor: rc 1 both); tip c43101b15110 holds both.
+- The job: one broker job, three processes in turn (the switch is per process): plain (p32, t2va twin), voice8 (arm vs8,
+  key 1), voice (arm vs, key 0); plan w,w,a,a,a,b (w untimed; a = new pictures + new voice, the recording rolled by
+  16000*n samples; b = new pictures + the job's voice from a new file, same bytes); seeds 42+i; voice B.
+  The tree logs one figure `ref2va: reference encode X s` (pictures + voice): voice alone = a minus b.
+  Driver cut rule: out of time with >= 2 timed clips of an arm -> a `cut` row, the arm counts as done (repetitions cut, not arms).
+- Launch: `ttp detach t1942-race --step none --results 'out/time3-j*/*/rows.jsonl'` from /home/smarton/fasth3/data/t1942 ->
+  race1942.sh tm3 "time3:p32:vs8,vs:2:<data>/in/voiceB-ref.wav:plan=w,w,a,a,a,b" <epoch>. It looked at `ttp occupancy blx04
+  --step test` every 30 s; blx04 read free 23:58:39 PST -> chain1942.sh -> job 962 started 00:01:13 PST (tm3.box = blx04).
+  First two submits were refused by device-lint (run1942.sh named a path under /mnt): the second box's paths moved to
+  c21u08.inc (only on that box). Rows step: `ttp detach t1942-rows` -> rowsnote1942.sh <rc of t1942-race> tm3 (table by
+  time1942.py into <data>/rows-time1, ROWS note posted by itself).
+- yyz2-c21u08: kit staged at /mnt/raid/smarton/fasth3-c21u08/t1942 (ledger entry 10929, ends 07:59 PST; 0.4 G; kernel cache =
+  hard links to task 1946's objects and linked kernels, copies of the small files, no *.xip.elf), collect check passed, lint
+  passed; NOTHING was sent there (c21.ready never written). Remove the folder after the rows:
+  `ssh yyz2-c21u08 'find /mnt/raid/smarton/fasth3-c21u08/t1942 -xdev -depth -delete'`, df before/after, `ttp machines change close 10929`.
+- Next: read <data>/rows-time1/time.md (gap of vs and vs8 to p32 on the a clips, reference encode off/on, reconcile lines,
+  load1, misses); sound check: `fasth3-cpu python job/snd1942t.py prep <data>/out/time3-j962 <data>/rows-snd <data>/in/voiceB-ref.wav`,
+  `HF_HUB_OFFLINE=1 FASTH3_CPU_THREADS=4 fasth3-cpu /home/smarton/fasth3/data/ecapa/venv/bin/python -I
+  tt-project/t1886/rows1886.py ecapa <data>/rows-snd /home/smarton/fasth3/data/ecapa/dl-ecapa`, `snd1942t.py table <data>/rows-snd`;
+  then the note to sulphur (keys, MINIMAX_H3_AUDIO_T_SHARD=1 host setting, lowest commit c17e9ede81bb, served tree lacks it,
+  warm, rows) if a new voice lands under 0.5 s with the split on and the sound check holds, a ROWS note that it went out,
+  obligations receipts, result.json (`message` for the chat, no_push).
