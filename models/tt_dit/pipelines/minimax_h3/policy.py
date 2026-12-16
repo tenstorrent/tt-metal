@@ -672,7 +672,7 @@ def refine_steps(env: Mapping[str, str]) -> int:
 
 #: `MINIMAX_H3_REFINE_SOUND=off` has a two-pass job keep its low-res first stage's sound. Unset or `on`, a job with a
 #: reference soundtrack decodes the sound its refine pass stepped at full size beside the reference rows, and so does
-#: a job of a recipe `REFINE_SOUND_ON` lists, the authors' final sound being the one after their second pass.
+#: a job of a recipe `REFINE_SOUND_ON` lists, the sound after the second pass of the authors' code.
 REFINE_SOUND_ENV = "MINIMAX_H3_REFINE_SOUND"
 
 #: The two-pass recipes whose refine pass gives the sound, per transformer file (`_tile_overlap_weights`): each
@@ -680,9 +680,9 @@ REFINE_SOUND_ENV = "MINIMAX_H3_REFINE_SOUND"
 #: against the mid of the sound before and after on the same noise (whole, 1-2 kHz, 2-4 kHz), loudness, clipping,
 #: noise and speech, with the picture the same bytes.
 REFINE_SOUND_ON: Mapping[str, tuple[tuple[int, int, int, str], ...]] = {
-    # ErosMax fast, 3 + 1 forwards with Euler (blx04 job 137, Momo seed 42, same noise): side against mid -13.22 /
-    # -11.28 / -9.96 dB before and -15.51 / -14.21 / -11.11 after, the authors' final sound -16.95 / -14.92 / -13.78
-    # (3.7 dB off before, 2.7 after); loudness, clipping, noise and words not worse, the picture the same bytes.
+    # ErosMax fast, 3 + 1 forwards with Euler: side against mid -13.22 / -11.28 / -9.96 dB before and -15.51 / -14.21 /
+    # -11.11 after (whole, 1-2 kHz, 2-4 kHz), the sound after the second pass of the authors' code -16.95 / -14.92 /
+    # -13.78; loudness, clipping, noise and words not worse, the picture the same bytes.
     EROS_MAX_V1_TURBO: (
         (3, 3, 1, "euler"),
         # ErosMax web default, 8 + 3 forwards with LCM (blx04 job 161, Momo seed 42 and Hedgehog seed 44, same noise):
@@ -695,6 +695,10 @@ REFINE_SOUND_ON: Mapping[str, tuple[tuple[int, int, int, str], ...]] = {
         # moved 20 ms, the picture the same bytes, the clip 11.8 -> 11.6 s.
         (4, 4, 3, "lcm"),
     ),
+    # Mystic (the 0.25 fuse), 8 + 3 forwards with LCM, same noise: side against mid whole -17.40 -> -18.27 dB, 1-2 kHz
+    # -16.13 -> -15.37, 2-4 kHz -12.26 -> -12.50; peak -0.90 -> -3.69 dBFS, noise above 4 kHz -18.5 -> -20.7 dB, words
+    # the same, speech onset moved 20 ms, the picture the same bytes, the clip 15.4 -> 15.1 s.
+    EROS_MAX_V1_TURBO_MYSTIC_025: ((8, 8, 3, "lcm"),),
 }
 
 

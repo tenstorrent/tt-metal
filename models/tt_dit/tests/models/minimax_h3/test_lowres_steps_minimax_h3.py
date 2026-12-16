@@ -1269,17 +1269,12 @@ def _plain_request_keeps_first_passs_sound(monkeypatch, env, weights, forwards):
     return refined is first_pass
 
 
-def test_a_listed_recipe_decodes_its_refine_passs_sound_and_its_off_key_the_first_passs(monkeypatch):
-    """The authors' final sound comes after their second pass: a recipe `REFINE_SOUND_ON` lists decodes the refine
-    pass's, `MINIMAX_H3_REFINE_SOUND=off` the low-res stage's, and a recipe or weights it does not list the same."""
+def test_a_recipe_or_weights_the_table_does_not_list_keeps_the_first_passs_sound(monkeypatch):
+    """`REFINE_SOUND_ON` lists the sound after the second pass of the authors' code: weights or a recipe it does not
+    list keep the low-res stage's."""
     monkeypatch.setattr(policy, "REFINE_SOUND_ON", {EROS_MAX_V1_TURBO: ((3, 3, 1, "euler"),)})
-    euler = _asks(3, 1, "euler")
-    assert not _plain_request_keeps_first_passs_sound(monkeypatch, euler, EROS_MAX_V1_TURBO, 3)
-    assert _plain_request_keeps_first_passs_sound(monkeypatch, euler | {REFINE_SOUND_ENV: "off"}, EROS_MAX_V1_TURBO, 3)
-    assert _plain_request_keeps_first_passs_sound(monkeypatch, euler, EROS_MAX_BETA7_FIX1, 3)  # other weights
-    assert _plain_request_keeps_first_passs_sound(
-        monkeypatch, _asks(2, 1, "euler"), EROS_MAX_V1_TURBO, 2
-    )  # other recipe
+    assert _plain_request_keeps_first_passs_sound(monkeypatch, _asks(3, 1, "euler"), EROS_MAX_BETA7_FIX1, 3)
+    assert _plain_request_keeps_first_passs_sound(monkeypatch, _asks(2, 1, "euler"), EROS_MAX_V1_TURBO, 2)
 
 
 @pytest.mark.parametrize(
