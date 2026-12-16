@@ -708,11 +708,14 @@ class Qwen38Generator:
         record_history=False,
         host_sampling=None,
         active_slots=None,
+        defer_sampling=False,
         **kwargs,
     ):
         if kv_cache is not self.cache:
             raise ValueError("Bind external cache with bind_cache before traced decode")
         compat = self.host_sampling if host_sampling is None else host_sampling
+        if defer_sampling and (compat or record_history):
+            raise ValueError("Deferred sampling requires device sampling without token history")
         if record_history:
             if compat:
                 raise ValueError("Token history requires device sampling")
@@ -796,12 +799,24 @@ class Qwen38Generator:
             # Explicit test-only compatibility boundary. Never used in token-out timings.
             logits = self._host_logits(self.logits)[0, 0, : kv_cache.batch_size]
             return logits
-        ttnn.execute_trace(self.mesh, self.sample_trace, cq_id=0, blocking=False)
-        self.counters["sampling_replays"] += 1
-        if record_history:
+        if defer_sampling:
+            return None
+        return self.sample_decode(read_from_device=read_from_device)
+
+    def sample_decode(self, *, grammar=False, read_from_device=False):
+        """Sample the logits of the last model replay into the decode token buffer.
+
+        ``grammar`` replays the masked sampler over the mask last staged in the sampler.
+        """
+        trace = self.grammar_sample_trace if grammar else self.sample_trace
+        if trace is None:
+            raise ValueError(f"No captured decode sampler for grammar={grammar}")
+        ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
+        self.counters["grammar_sampling_replays" if grammar else "sampling_replays"] += 1
+        if self.trace_records_history:
             self.history_count += 1
             self.counters["history_appends"] += 1
-        return self._read_tokens()[: kv_cache.batch_size] if read_from_device else self.tokens
+        return self._read_tokens()[: self.cache.batch_size] if read_from_device else self.tokens
 
     def bind_cache(self, cache, page_table):
         if not 1 <= cache.batch_size <= 32 or not 1 <= cache.capacity <= self.model.context:
