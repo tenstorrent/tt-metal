@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "bank_manager.hpp"
+#include "impl/allocator/bank_layout.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/allocator/allocator_types.hpp"
@@ -93,6 +94,8 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
 
     // If l1_small_size exists, then it gets the top of L1 (offset 0)
     // and the regular L1 region is offset just below it
+    BankLayout l1_layout;
+    BankLayout l1_small_layout;
     uint32_t bank_id = 0;
     const auto& cores = corerange_to_cores(config_->worker_grid, std::nullopt, true);
     for (const auto& logical_core : cores) {
@@ -100,12 +103,11 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
 
         if (config_->core_type_from_noc_coord_table.at(noc_core) == AllocCoreType::ComputeAndStore) {
             uint32_t remapped_bank_id = shuffled_bank_id[bank_id];
-            logical_core_to_bank_ids_[BufferType::L1].insert({logical_core, {remapped_bank_id}});
-            bank_id_to_logical_core_.insert({remapped_bank_id, logical_core});
+            l1_layout.add_bank(remapped_bank_id, logical_core);
             bank_id_to_bank_offset.insert({remapped_bank_id, 0});
             if (config_->l1_small_size > 0) {
                 // Now map the L1-small bank id
-                logical_core_to_bank_ids_[BufferType::L1_SMALL].insert({logical_core, {remapped_bank_id}});
+                l1_small_layout.add_bank(remapped_bank_id, logical_core);
                 small_bank_id_to_bank_offset.insert({remapped_bank_id, 0});
             }
             bank_id++;
@@ -114,6 +116,9 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
     TT_ASSERT(bank_id == shuffled_bank_id.size());
     TT_ASSERT(bank_id_to_bank_offset.size() == num_l1_banks);
     TT_ASSERT(small_bank_id_to_bank_offset.size() == num_l1_small_banks);
+    layouts_[BufferType::L1] = std::move(l1_layout);
+    // Present even without an L1_SMALL region, so a lookup there reports no bank instead of no layout.
+    layouts_[BufferType::L1_SMALL] = std::move(l1_small_layout);
 
     // There is only l1_bank_size bytes available for L1 buffers to be allocated in
     uint64_t l1_bank_size = config_->worker_l1_size - config_->l1_unreserved_base;

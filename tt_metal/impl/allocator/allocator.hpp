@@ -17,6 +17,7 @@
 
 #include "impl/allocator/allocator_types.hpp"
 #include "impl/allocator/bank_manager.hpp"
+#include "impl/allocator/bank_layout.hpp"
 #include "impl/allocator/persistent_l1_arena.hpp"
 
 namespace tt::tt_metal {
@@ -171,7 +172,6 @@ public:
 protected:
     // Initializers for mapping banks to DRAM channels / L1 banks
     void init_one_bank_per_channel();
-    void init_one_bank_per_l1();
     void init_compute_and_storage_l1_bank_manager();
 
     void validate_bank_assignments() const;
@@ -201,10 +201,8 @@ private:
     std::unique_ptr<BankManager> l1_small_manager_;
     std::unique_ptr<BankManager> trace_buffer_manager_;
 
-    std::unordered_map<std::uint32_t, std::uint32_t> bank_id_to_dram_channel_;
-    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> dram_channel_to_bank_ids_;
-    std::unordered_map<std::uint32_t, CoreCoord> bank_id_to_logical_core_;
-    std::unordered_map<BufferType, std::unordered_map<CoreCoord, std::vector<std::uint32_t>>> logical_core_to_bank_ids_;
+    // Which node holds each bank, per buffer type. Populated during init and not mutated afterwards.
+    std::unordered_map<BufferType, BankLayout> layouts_;
     std::unordered_set<Buffer*> allocated_buffers_;
 
     // HYBRID mode: device allocators to query per-bank ranges during lockstep allocation.

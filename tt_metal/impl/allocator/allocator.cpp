@@ -14,10 +14,14 @@
 #include <enchantum/enchantum.hpp>
 #include <algorithm>
 #include <mutex>
+#include <optional>
+#include <utility>
 
 #include <tt_stl/assert.hpp>
 #include "tt-metalium/memory/buffer/buffer_types.hpp"
 #include "impl/allocator/bank_manager.hpp"
+#include "impl/allocator/bank_layout.hpp"
+#include <tt-metalium/vocabulary/node_coord.hpp>
 #include "impl/allocator/allocator_types.hpp"
 #include "impl/trace/trace_buffer.hpp"
 #include <tt-metalium/utils/math.hpp>
@@ -46,9 +50,9 @@ AllocatorImpl::AllocatorImpl(const AllocatorConfig& alloc_config) :
 }
 
 void AllocatorImpl::validate_bank_assignments() const {
-    TT_ASSERT(not bank_id_to_dram_channel_.empty() and not dram_channel_to_bank_ids_.empty());
-    TT_ASSERT(dram_channel_to_bank_ids_.size() == config_->num_dram_channels);
-    TT_ASSERT(not bank_id_to_logical_core_.empty() and not logical_core_to_bank_ids_.empty());
+    TT_ASSERT(layouts_.at(BufferType::DRAM).num_nodes() > 0);
+    TT_ASSERT(layouts_.at(BufferType::DRAM).num_nodes() == config_->num_dram_channels);
+    TT_ASSERT(layouts_.at(BufferType::L1).num_nodes() > 0);
 }
 
 void AllocatorImpl::init_one_bank_per_channel() {
@@ -78,11 +82,11 @@ void AllocatorImpl::init_one_bank_per_channel() {
         config_->dram_alignment,
         config_->dram_unreserved_base,
         config_->disable_interleaved);
+    // One bank per channel. The logical DRAM grid is one row, so channel c is the node {c, 0}. Storing the unused y
+    // costs a few bytes per channel and lets DRAM share BankLayout with SRAM.
+    BankLayout dram_layout;
     for (uint32_t bank_id = 0; bank_id < config_->num_dram_channels; bank_id++) {
-        CoreCoord logical_core = CoreCoord{bank_id, 0};
-        bank_id_to_dram_channel_.insert({bank_id, bank_id});
-        dram_channel_to_bank_ids_.insert({bank_id, {bank_id}});
-        logical_core_to_bank_ids_[BufferType::DRAM].insert({logical_core, {bank_id}});
+        dram_layout.add_bank(bank_id, NodeCoord{bank_id, 0});
     }
     // Trace buffers are allocated in this region (top-down). Trace region is offset at dram_bank_size + UNRESERVED
     // offset
@@ -94,36 +98,8 @@ void AllocatorImpl::init_one_bank_per_channel() {
         config_->dram_alignment,
         dram_bank_size + config_->dram_unreserved_base,
         config_->disable_interleaved);
-    for (uint32_t bank_id = 0; bank_id < config_->num_dram_channels; bank_id++) {
-        CoreCoord logical_core = CoreCoord{bank_id, 0};
-        bank_id_to_dram_channel_.insert({bank_id, bank_id});
-        dram_channel_to_bank_ids_.insert({bank_id, {bank_id}});
-        logical_core_to_bank_ids_[BufferType::TRACE].insert({logical_core, {bank_id}});
-    }
-}
-
-void AllocatorImpl::init_one_bank_per_l1() {
-    TT_ASSERT(config_->l1_small_size == 0);
-    uint32_t num_l1_banks = config_->worker_grid.num_cores();
-    // Space up to L1 unreserved base is reserved for risc binaries, kernel args, debug and perf monitoring tools
-    DeviceAddr l1_bank_size = config_->worker_l1_size - config_->l1_unreserved_base;
-    std::vector<int64_t> bank_offsets(num_l1_banks, 0);
-    l1_manager_ = std::make_unique<BankManager>(
-        BufferType::L1,
-        bank_offsets,
-        l1_bank_size,
-        config_->l1_alignment,
-        config_->dram_alignment,
-        config_->l1_unreserved_base,
-        config_->disable_interleaved);
-
-    uint32_t bank_id = 0;
-    const auto& cores = corerange_to_cores(config_->worker_grid, std::nullopt, true);
-    for (const auto& logical_core : cores) {
-        bank_id_to_logical_core_.insert({bank_id, logical_core});
-        logical_core_to_bank_ids_[BufferType::L1].insert({logical_core, {bank_id}});
-        bank_id++;
-    }
+    layouts_[BufferType::TRACE] = dram_layout;
+    layouts_[BufferType::DRAM] = std::move(dram_layout);
 }
 
 void AllocatorImpl::verify_safe_allocation() const {
@@ -168,7 +144,9 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
 
         std::unordered_map<CoreCoord, DeviceAddr> addrs;
         for (const auto& core : cores) {
-            auto bank_id = logical_core_to_bank_ids_.at(BufferType::L1).at(core).at(0);
+            const auto* bank_ids = layouts_.at(BufferType::L1).bank_ids(core);
+            TT_FATAL(bank_ids != nullptr, "No L1 bank exists for core {}", core.str());
+            auto bank_id = bank_ids->at(0);
             // PrefetcherPipe / persistent L1 sit outside BankManager. Per-core placement
             // must skip this core's persistent occupancy; lockstep uses the flattened
             // all-cores list below because it picks one address for every bank.
@@ -306,7 +284,9 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
         TT_FATAL(buffer_type == BufferType::L1, "per_core_allocation is only supported for L1 buffers");
         using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
         for (const auto& [core, addr] : buffer->impl().per_core_addresses_) {
-            auto bank_id = logical_core_to_bank_ids_.at(BufferType::L1).at(core).at(0);
+            const auto* bank_ids = layouts_.at(BufferType::L1).bank_ids(core);
+            TT_FATAL(bank_ids != nullptr, "No L1 bank exists for core {}", core.str());
+            auto bank_id = bank_ids->at(0);
             l1_manager_->deallocate_buffer(addr, AllocatorID{bank_id + 1});
         }
         allocated_buffers_.erase(buffer);
@@ -459,14 +439,16 @@ void AllocatorImpl::validate_l1_range(DeviceAddr address, DeviceAddr size, Buffe
 
 uint32_t AllocatorImpl::get_dram_channel_from_bank_id(uint32_t bank_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    TT_ASSERT(bank_id_to_dram_channel_.contains(bank_id));
-    return bank_id_to_dram_channel_.at(bank_id);
+    std::optional<NodeCoord> node = layouts_.at(BufferType::DRAM).node(bank_id);
+    TT_FATAL(node.has_value(), "No DRAM bank exists with id {}", bank_id);
+    return static_cast<uint32_t>(node->x);
 }
 
 CoreCoord AllocatorImpl::get_logical_core_from_bank_id(uint32_t bank_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    TT_ASSERT(bank_id_to_logical_core_.contains(bank_id));
-    return bank_id_to_logical_core_.at(bank_id);
+    std::optional<NodeCoord> node = layouts_.at(BufferType::L1).node(bank_id);
+    TT_FATAL(node.has_value(), "No L1 bank exists with id {}", bank_id);
+    return *node;
 }
 
 int32_t AllocatorImpl::get_bank_offset(BufferType buffer_type, uint32_t bank_id) const {
@@ -484,30 +466,28 @@ int32_t AllocatorImpl::get_bank_offset(BufferType buffer_type, uint32_t bank_id)
 
 const std::vector<uint32_t>& AllocatorImpl::get_bank_ids_from_dram_channel(uint32_t dram_channel) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!dram_channel_to_bank_ids_.contains(dram_channel)) {
+    const auto* bank_ids = layouts_.at(BufferType::DRAM).bank_ids(NodeCoord{dram_channel, 0});
+    if (bank_ids == nullptr) {
         TT_THROW("No DRAM bank exists for DRAM channel {}", dram_channel);
     }
-    return dram_channel_to_bank_ids_.at(dram_channel);
+    return *bank_ids;
 }
 
 const std::vector<uint32_t>& AllocatorImpl::get_bank_ids_from_logical_core(
     BufferType buffer_type, const CoreCoord& logical_core) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!logical_core_to_bank_ids_.at(buffer_type).contains(logical_core)) {
+    const auto* bank_ids = layouts_.at(buffer_type).bank_ids(logical_core);
+    if (bank_ids == nullptr) {
         TT_THROW("No {} bank exists for core {}", enchantum::to_string(buffer_type), logical_core.str());
     }
-    return logical_core_to_bank_ids_.at(buffer_type).at(logical_core);
+    return *bank_ids;
 }
 
 const std::vector<uint32_t>* AllocatorImpl::find_bank_ids(BufferType buffer_type, const CoreCoord& logical_core) const {
-    // Don't lock mutex_ because logical_core_to_bank_ids_ is populated during init and is not
-    // mutated afterwards, the same reasoning get_num_banks() relies on.
-    auto banks = logical_core_to_bank_ids_.find(buffer_type);
-    if (banks == logical_core_to_bank_ids_.end()) {
-        return nullptr;
-    }
-    auto core_banks = banks->second.find(logical_core);
-    return core_banks == banks->second.end() ? nullptr : &core_banks->second;
+    // Don't lock mutex_ because layouts_ is populated during init and is not mutated afterwards,
+    // the same reasoning get_num_banks() relies on.
+    auto layout = layouts_.find(buffer_type);
+    return layout == layouts_.end() ? nullptr : layout->second.bank_ids(logical_core);
 }
 
 bool AllocatorImpl::has_bank(BufferType buffer_type, const CoreCoord& logical_core) const {
@@ -673,13 +653,6 @@ AllocatorImpl::~AllocatorImpl() {
         unregister_traceback_allocator(this);
     }
     this->clear_trace_allocation_state();
-
-    bank_id_to_dram_channel_.clear();
-    dram_channel_to_bank_ids_.clear();
-    bank_id_to_logical_core_.clear();
-    for (auto& [buffer_type, submap] : logical_core_to_bank_ids_) {
-        submap.clear();
-    }
 
     // A derived constructor may throw before the bank managers exist.
     for (BankManager* manager :
