@@ -6,7 +6,7 @@
 #       | 8 a client step failed | 9 HANG (a step exceeded its limit) | 10 an eval did not finish its budget (partial)
 P=${P:-/home/ttuser/ssinghal/qwen4_program}; B7=$P/b7/b7-serving; S4=$B7/s4; EV=$S4/eval_think; SRV=${SRV:-/home/ttuser/ssinghal/serving}; TIS=${TIS:-$SRV/tt-inference-server}; VENV=${VENV:-$SRV/venv_tis}; VPY=${VPY:-$SRV/venv/bin/python}; TPY=${TPY:-$SRV/venv_tau/bin/python}  # overridable: the dry run fakes them
 T=${T:-/home/ttuser/ssinghal/wt/qwen4_serve_spec}; BUILT=${BUILT:-/home/ttuser/ssinghal/wt/qwen4_merged_build}; PYENV=/home/ttuser/ssinghal/main/tt-metal/python_env/bin
-TS=$T/models/demos/blackhole/qwen4_35b_a3b/tests/perf/serve_spec; SB=${SB:-4}; SK=${SK:-$(case $SB in 4) echo 7;; 8) echo 3;; 16) echo 1;; esac)}; SPEC=${SPEC:-$S4/serve_spec/b${SB}_1m_e4m3_tip_k${SK}_vlm.spec.json}
+TS=$T/models/demos/blackhole/qwen4_35b_a3b/tests/perf/serve_spec; SB=${SB:-4}; SK=${SK:-$(case $SB in 4) echo 7;; 8) echo 3;; 16) echo 1;; esac)}; L1S=${L1S:-6144}; SPEC=${SPEC:-$S4/serve_spec/b${SB}_1m_e4m3_tip_k${SK}_vlm_l1s${L1S}.spec.json}
 TASK=${TASK:-qwen4-ss}  # = the claim name AND the JIT cache dir ($P/cache/$TASK): the boot window and the eval window MUST share it (the first one pays the cold compile)
 CPIN="nice -n 19 taskset -c 4-7,12-15"; URL=http://127.0.0.1:8000; LOAD_MAX=${LOAD_MAX:-4}
 FORBID='Traceback|TT_FATAL|TT_THROW|no prefill slot|d2d fallback|recompute|persistent device allocation AFTER a decode trace|persist_guard|desync|Out of Memory'
@@ -43,7 +43,7 @@ start_window() {  # preflight (rc 3 = retry), then the trap
   python3 -I - <<EOF || { say "PREFLIGHT: the spec does not match the tree / its sidecar (regenerate: make_spec_runtime_v2.py gen --B $SB --k $SK --T $T --out $SPEC)"; exit 3; }
 import hashlib, json, sys
 g = json.load(open("$SPEC.gen.json")); s = json.load(open("$SPEC")); e = s["device_model_spec"]["env_vars"]
-ok = hashlib.sha256(open("$SPEC", "rb").read()).hexdigest() == g["spec_sha256"] and g["T"] == "$(realpath $T)" and e["TT_METAL_KERNEL_PATH"] == g["T"] and e["QWEN4_DFL_K"] == "$SK" and g["B"] == $SB and int(s["device_model_spec"]["vllm_args"]["max_num_seqs"]) == $SB and (e.get("QWEN4_DFL_DRAFTER") == "1") == ($SK == 1) and e["QWEN4_KV_FMT"] == "e4m3" and s["device_model_spec"]["max_context"] == 1048576
+ok = hashlib.sha256(open("$SPEC", "rb").read()).hexdigest() == g["spec_sha256"] and g["T"] == "$(realpath $T)" and e["TT_METAL_KERNEL_PATH"] == g["T"] and e["QWEN4_DFL_K"] == "$SK" and g["B"] == $SB and int(s["device_model_spec"]["vllm_args"]["max_num_seqs"]) == $SB and (e.get("QWEN4_DFL_DRAFTER") == "1") == ($SK == 1) and json.loads(s["device_model_spec"]["vllm_args"]["additional_config"])["tt"]["l1_small_size"] == $L1S and e["QWEN4_KV_FMT"] == "e4m3" and s["device_model_spec"]["max_context"] == 1048576
 sys.exit(0 if ok else 1)
 EOF
   l=$(cut -d' ' -f1 /proc/loadavg); awk -v l=$l -v lm=$LOAD_MAX 'BEGIN{exit !(l<=lm)}' || { say "PREFLIGHT: load1 $l > $LOAD_MAX: not starting"; exit 3; }

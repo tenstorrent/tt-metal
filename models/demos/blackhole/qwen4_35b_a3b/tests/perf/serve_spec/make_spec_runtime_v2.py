@@ -30,6 +30,7 @@ VLM_TOOL = f"{S4}/agentx_window/make_vlm_variant_v1.py"
 BUILT = "/home/ttuser/ssinghal/wt/qwen4_merged_build"
 TREE = "/home/ttuser/ssinghal/wt/qwen4_serve_spec"
 PAGE_ALIGN = 16
+L1_SMALL = 6144  # per core: the AR server's 4096 is spent (model 3584 after its traces, 512 free = 32 semaphores of 16 B); the drafter's CCL programs need their own (first boot 2026-12-16: TT_FATAL OOM 1760 B L1_SMALL in the drafter warmup); +2048 B = 128 semaphores
 SPEC_ENV = {  # the g2 plan of record (g2_window_v3.sh W / CHUNK) + the K-S server keys
     "QWEN4_DFL_TAPS": "1", "QWEN4_WIDE_GDN": "chunk", "QWEN4_GDN_COMMIT_WIDE": "1", "QWEN4_GDN_DEPTH_OUT": "1", "QWEN4_GDN_CHUNK_OPT": "127", "QWEN4_GDN_OUTLINE": "1",
     "QWEN4_WIDE_PLE_BATCH": "1", "QWEN4_WIDE_COMMIT_BATCH": "1", "QWEN4_WIDE_FEED": "dev", "QWEN4_V2_READ0": "8",
@@ -78,7 +79,7 @@ def pages_for(T, env, B, tier, frac):
     return dram.usage(o), nominal, pages, fixed
 
 
-def build(T, B, k, trace_mb, frac, tier=1 << 20, credit_stream=0, ksplit="keep"):
+def build(T, B, k, trace_mb, frac, tier=1 << 20, credit_stream=0, ksplit="keep", l1_small=L1_SMALL):
     if B not in BASES or k not in KS[B]:
         raise SystemExit(f"B = {B}, K = {k}: served spec geometries {KS}")
     BASE = BASES[B]
@@ -118,12 +119,13 @@ def build(T, B, k, trace_mb, frac, tier=1 << 20, credit_stream=0, ksplit="keep")
     )
     ac = json.loads(m["vllm_args"]["additional_config"])
     ac["tt"]["trace_region_size"] = trace_mb << 20
+    ac["tt"]["l1_small_size"] = l1_small
     m["vllm_args"]["additional_config"] = json.dumps(ac)
     spec["impl"]["impl_id"] += f"_k{k}"  # (b8: qwen4_mtp_b8_1m_k3, b16: ..._k1)
     spec["impl"]["impl_name"] += f"-k{k}"
     spec["model_id"] = spec["model_id"].replace("-vllm", f"_k{k}-vllm")
     changed = {n: (was.get(n), v) for n, v in env.items() if was.get(n) != v}
-    gen = dict(tool=os.path.abspath(__file__), base=BASE, base_sha256=sha(BASE), T=T, B=B, k=k, credit_stream=int(credit_stream), trace_mb=trace_mb, frac=frac, nominal_pages=nominal, pages=pages, fixed_bytes=fixed,
+    gen = dict(tool=os.path.abspath(__file__), base=BASE, base_sha256=sha(BASE), T=T, B=B, k=k, credit_stream=int(credit_stream), l1_small=l1_small, trace_mb=trace_mb, frac=frac, nominal_pages=nominal, pages=pages, fixed_bytes=fixed,
                usage={a: b for a, b in u.items() if isinstance(b, int)}, budget=int(env["QWEN4_DRAM_BUDGET_BYTES"]), changed_env=changed)  # fmt: skip
     return spec, gen
 
@@ -177,7 +179,10 @@ def selftest():
         assert u["pool"] // u["page_bytes"] == g["pages"] and u["page_bytes"] == 10 * 128 * int(
             ev["QWEN4_PAGED_KV_ROW_BYTES"]
         ), u  # 10 pool layers, not 11
-        assert json.loads(m["vllm_args"]["additional_config"])["tt"]["trace_region_size"] == 1280 << 20
+        assert (
+            json.loads(m["vllm_args"]["additional_config"])["tt"]["trace_region_size"] == 1280 << 20
+            and json.loads(m["vllm_args"]["additional_config"])["tt"]["l1_small_size"] == L1_SMALL
+        )
         assert (
             ev["TT_MODEL_CLASS_OVERRIDES"].endswith("vlm:Qwen4MTPForConditionalGeneration")
             and s["model_type"] == "VLM"
@@ -198,13 +203,16 @@ if __name__ == "__main__":
     ap.add_argument("--trace-mb", type=int, default=1280)
     ap.add_argument("--frac", type=float, default=0.97)
     ap.add_argument("--credit-stream-bytes", type=int, default=0)
+    ap.add_argument("--l1-small", type=int, default=L1_SMALL)
     ap.add_argument("--ksplit", choices=["keep", "0", "1"], default="keep")
     a = ap.parse_args()
     if a.mode == "selftest":
         selftest()
     else:
         k = a.k if a.k is not None else KS[a.B][-1]
-        spec, gen = build(a.T, a.B, k, a.trace_mb, a.frac, credit_stream=a.credit_stream_bytes, ksplit=a.ksplit)
+        spec, gen = build(
+            a.T, a.B, k, a.trace_mb, a.frac, credit_stream=a.credit_stream_bytes, ksplit=a.ksplit, l1_small=a.l1_small
+        )
         write(spec, gen, a.out)
         print(
             f"wrote {a.out}: B {a.B}, pages {gen['pages']} (nominal {gen['nominal_pages']}), K {k}, trace {a.trace_mb} MB, {len(gen['changed_env'])} env keys differ from the AR entry"
