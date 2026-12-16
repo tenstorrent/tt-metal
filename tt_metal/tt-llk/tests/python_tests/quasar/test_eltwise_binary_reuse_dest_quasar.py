@@ -503,6 +503,46 @@ def test_eltwise_binary_reuse_dest_wide_dest_quasar(
     )
 
 
+# Add and subtract into a 32-bit Dest. With DEST_TO_SRCA they keep the Dest-to-SrcA move (the move-free path is for a 16-bit Dest only): the move narrows the
+# Dest operand to the source register format, which the golden models, and a move-free add would not.
+@pytest.mark.quasar
+@parametrize(
+    formats=REUSE_DEST_WIDE_DEST_FORMATS,
+    mathop=[MathOperation.Elwadd, MathOperation.Elwsub],
+    math_fidelity=[MathFidelity.LoFi],
+    reuse_dest_type=[EltwiseBinaryReuseDestType.DEST_TO_SRCA],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    dest_acc=[DestAccumulation.Yes],
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(wide_dest_input_dimensions),
+    output_dimensions=runtime(wide_dest_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_wide_dest_add_sub_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        dest_acc=dest_acc,
+    )
+
+
 # The kernel runs datacopy, binary init and the multiplies once per loop, so with loop_factor 2 the second pass starts from the
 # Dest the first pass left, with init format equal to the data format.
 @pytest.mark.quasar

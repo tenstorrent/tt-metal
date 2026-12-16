@@ -72,7 +72,9 @@ inline void llk_math_eltwise_binary_init(
  * @tparam math_fidelity: 0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4 - controls precision of multiplication
  *     when input is Tf32 format. Used only for HiFi, where it must match the value passed to init.
  * @tparam binary_reuse_dest: When not NONE, reuses the destination register as SrcA or SrcB.
- *     The MOVD2A/B instruction copies a face from dest to the source register before each MOP run.
+ *     The MOVD2A/B instruction copies a face from dest to the source register before each MOP run, except for
+ * ELWADD/ELWSUB with DEST_TO_SRCA and a 16-bit dest without acc_to_dest, which add SrcB into dest on the SrcA the
+ * unpack zeroed, with no move.
  * @param dst_index: Tile index into the destination register
  * If dest reg in float16 mode -> values = [0 - 8] in double buffering mode, values = [0 - 16] in full mode
  * If dest reg in float32 mode -> values = [0 - 4] in double buffering mode, values = [0 - 8] in full mode
@@ -115,7 +117,9 @@ inline void llk_math_eltwise_binary(std::uint32_t dst_index, [[maybe_unused]] co
  *     when input is Tf32 format. Fidelity is programmed by @ref llk_math_eltwise_binary_init, which runs ELWADD/ELWSUB
  *     at LoFi regardless of this value. Used only for HiFi, where it must match the value passed to init.
  * @tparam binary_reuse_dest: When not NONE, reuses the destination register as SrcA or SrcB.
- *     The MOVD2A/B instruction copies a face from dest to the source register before each MOP run.
+ *     The MOVD2A/B instruction copies a face from dest to the source register before each MOP run, except for
+ * ELWADD/ELWSUB with DEST_TO_SRCA and a 16-bit dest without acc_to_dest, which add SrcB into dest on the SrcA the
+ * unpack zeroed, with no move.
  * @param operand_A: Logical dataflow buffer id for input A, used to derive the number of faces
  * @param operand_B: Unused param; only for API compatibility.
  * @param dst_index: Tile index into the destination register
