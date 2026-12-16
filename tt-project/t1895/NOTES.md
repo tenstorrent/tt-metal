@@ -1161,3 +1161,46 @@ eps.json: read it, fill `after_the_restart.clip_R` of the binding by a line in N
 bound; the export sha256 is in `rows/ex2-s45/R.sha256`), touch `state/ex2-s45/CLIP-SEEN`. finalwait ended: FINAL.txt,
 A-R rows to ltx-rt-mac by `--reply` (check the length before sending), ROWS note, o937 receipt, release the yyz2-c31u02
 hold only if task 1940 no longer needs it (else update its note).
+
+## State at 12:06 PST 12-16 (run 8036)
+
+- Why this run woke: ex2 s45's clip ended 11:06 PST on yyz2-c31u02, but its D-R calibration was missing 45 min later.
+  Cause (calwatch3.log of run 7711): the copy of R to yyz2-c21u08 failed at 11:10, 11:31 and 11:40 PST while that
+  box's ssh route was down (11:27-11:45 PST per Quad; no chip fault, no reset). The box answers again (my one read at
+  11:55 PST: rc 0); calwatch3's fourth try started 11:55:33 PST (128 of 243 frames at 11:57 PST) and was cut at
+  about 12:05 PST (`tar: Unexpected EOF in archive`): the rig did not answer again (my read at 12:08 PST: rc 124 after
+  20 s; calwatch3's look at 12:10 PST got no answer either). Nothing of the calibration failed or ran.
+- Copy of R replaced (12:17 PST): calwatch3 sent the whole clip (266 MB) as one tar stream through the project host
+  and tried the rig every 5 min; both yyz2 hosts are reached through a loopback forward, and streams over it now pass
+  a burst and then stall. `ttp detach --stop calwatch3` (this task's own job of run 7711; it was in its sleep), then
+  `ttp detach rcopy1 --resumable -- bash tt-project/t1895/author/rcopy1895.sh ex2-s45 yyz2-c31u02` (run 8036):
+  leg 1 rsync --partial yyz2-c31u02 -> project host `/home/smarton/fasth3/data/t1895-author/R/ex2-s45` (16 of 243
+  frames there at 12:14 PST), checked with `sha256sum -c R.sha256`, mark `VERIFIED`; leg 2 rsync --partial to the rig,
+  only after one `timeout 15 ssh ... yyz2-c21u08 true` gave rc 0 (another rc: logged, next read no sooner than 10 min
+  later, mark `.rigdown`), checked there, mark `COPIED`; then the unchanged `calib1895c.sh watch "ex2-s45:yyz2-c31u02"`
+  under `timeout 900` (it sees COPIED, starts the box run, pulls the rows, posts the note and the o937 line). The
+  calibration recipe (calib1895c.sh box, acc1895author.py) is not touched. The helper posts a note and an o937 line
+  about every 100 min. Its end: rc 0 with `rows/ex2-s45/eps.json` here, rc 6 with `rows/ex2-s45/FAILED` (read it; to
+  try again remove FAILED and `.idle` there and start the helper again), rc 75 after 80 looks.
+  finalwait (run 7675) still runs unchanged and starts the final step once eps.json is here.
+- ltx-rt-mac's note 189e4a84fa7a4d4e (bind the text-conditioning source and input identity from kept evidence, mark
+  what cannot be recovered unverified, keep the three gaps, no restart, no new render): done. `author/bindtext189e.py`
+  wrote key `ex2_text_conditioning_1` into `author/MANIFEST-ADDITIONS.json` (sha256 ab2fd876032ed71b..., predecessor
+  152b21bed99e65a4..., commits 1b45647e0470 and 2b29930db1b5); key `ex2_s45_restart_1` is byte-for-byte as bound
+  (checked: same hash of the key before and after). Record: `author/order6367/ex2-text-state-source.txt`; the 36-line
+  text encoder list is kept as `author/order6367/SHA256SUMS.h3-text` (sha256 e3406ad5e004163c...).
+  Bound: text-state.pt 9e7b1c56ad318661... (56163965 bytes; equal on the making box's log, the pull, the project host,
+  SEED-ex2.sha256 and yyz2-c31u02 at 12:02 PST); its declared inputs (prompt 9add9ef7..., pictures b4c94e90... and
+  1fcb7013..., 243 frames, 1344x768: equal to the in/ files of the manifest); made 10:07-10:10 PST 12-14 on
+  yyz2-d30u08 (14 threads) by text1895a.sh c5325b51... and ref1517.py ae6ea518... (staged MANIFEST.sha256
+  379a6f8f...), text encoder checked against the 36-file list at 10:06:58 PST; read back by both processes of the
+  ex2-s45 render (run.log lines 5 and 160) behind the job's SEED-ex2.sha256 check and the loader's six-field check;
+  the loader that made it and the restart's loader 48168ddb... differ by 116 added lines, none in the conditioner.
+  Unverified (7 lines in the key): nothing on yyz2-d30u08 can be read again; the box's own MANIFEST.sha256 was not
+  hashed in the log; no per-file encoder hashes from the box; packages beyond torch and diffusers, python, kernel,
+  CPU of that box not recorded; the authors' source there bound by its commit file only; one computation only; no
+  hash of the loaded conditioning across the restart. Answered: note 228ea2fec982f553 (896 characters).
+- Box notes taken: yyz2-c21u08 cleared from 11:45 PST (one read before use: rc 0). yyz2-c31u02: Quad's chip jobs
+  12:30-22:30 PST may power-cycle the host; no render of this task runs there, the forward states of ex2 s45 are on
+  the project host (`state/ex2-s45/`), only the copy of its clip to yyz2-c21u08 was in flight.
+- Order o1077 (message 6745) is for tasks 1971 and 1998; nothing here changed for it.
