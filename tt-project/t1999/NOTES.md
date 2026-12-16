@@ -1,5 +1,45 @@
 # Task 1999: ErosMax on the yyz2-c21u08 broker lane (state file, newest first)
 
+## State at 13:44 PST 12-16 (run 8092, attempt 2): the removal is task 2013's; this task waits for 244 GiB; the route to the box is down
+
+Coordinator's words: 13:26 PST, make room (option a) to 244 GiB free (205 GiB line + the 38.6 GiB leaf);
+13:40 PST, the removal is a task of its own ([task #2013](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project), queued at 13:43 PST):
+this task removes none of the listed folders. What stays mine:
+- free space under 203 GiB at a wake: remove the staged v1t first (`<lane>/models/erosmax-v1/v1t.safetensors`
+  and `<lane>/DONE-v1t`; re-fetch with `<lane>/t1999/fetch.sh` in 210 s; edit ledger 11197);
+- df at 244 GiB or more: step 4 (build job b1, proof job p1, compare, READY-erosmax, lanes comment line,
+  ledger edits, the note `ROWS erosmax lane c21u08`), as in the 13:18 PST section's next steps 1-4;
+- task 2013's note `ROWS room c21u08` says 244 GiB cannot be reached: option (c): remove the staged v1t and
+  the upscaler copy, write NOT READY with the numbers, end. Never under 200 G (message id 6345).
+
+This run changed nothing on the box: ssh failed four times (13:36, 13:37, 13:40, 13:43 PST) with
+`ssh: connect to host 127.0.0.1 port 2244: Connection refused` / `route (bridge or tunnel) down: the
+loopback forward refused the connection`. Task 1939's notes have the route down since about 13:32 PST.
+Last reading before that: 208 GiB free at 13:29 PST, v1t staged (`/home/smarton/fasth3/data/t1999/room.txt`).
+
+The wait: `tt-project/t1999/room1999.sh` (exit 0 on ROOM, on LOW, or on ENDED = task 2013 ended with the
+room still missing; 255 while ssh fails; 1 otherwise).
+
+Written before the 13:40 PST word and unused by this task; task 2013 may take them (all in this folder):
+- `room-run.sh check <paths>`: read-only, two ssh calls: task 1937's message-5106 check (`CHK` lines) and
+  `named1999.sh` (`DF`, `V1T`, `HOLDFILE`, `STAGING`; per path `NAMED`: env files and scripts outside the
+  folder that name it, command lines that name it, age of its newest file, its small result files; for
+  `out`, `tmp`, `cpu*` the children with size and age).
+- `room-run.sh keep <path>`: copies a folder's rows, logs and notes (under 4 MiB each) to
+  `/home/smarton/fasth3/data/t1999/kept/<folder>/`.
+- `room-run.sh rm <tag> 244 <paths>`: `rm1999.sh` on the box: stops once df shows the target, checks each
+  path again (not ours, mounts, open, named by a process, written in the last 30 min) and refuses its keep
+  list (tasks 1895, 1847, 1841, 1936, 1939, 1758, 1999, 2001, 2003, 2010, 2011, builds a29b7b89691c and
+  91b739f8f40b, trees a29b7b89691c, bd5ff4ccf50e, b8e76868a126, cache, models, venv, tmp, jobs, quiet,
+  fasth3-t1895, fasth3-t1792, fasth3-checks, fasth3-score). None of the three has run on the box yet.
+
+What the local read settled (for the removal):
+- `build-a29b7b89691c` must STAY: open task 1895 runs on it (`tt-project/t1895/stage1895c.sh` line 10).
+- Tasks 924, 1757, 1686, 1712, 1700, 1917, 1739 and 1694 are all done.
+- Candidates without that build (MiB at 13:04 PST): t924 6199, `out` 5418, t1757 5296 (hard-link trees: may
+  free less), t1686 3945, t1712 3853, cpu1917 3353, t1700 2305, build-f1d42f712847 1747, t1823 862, t1693
+  652, ten older tree-* folders (about 264 each). About 34 GiB: from 208 GiB that may fall short of 244.
+
 ## State at 13:18 PST 12-16 (run 8076, attempt 2): still not READY, waiting for room on /mnt/raid
 
 Attempt 1's question (may the leaf be written) came back with no answer; this run sent no device
