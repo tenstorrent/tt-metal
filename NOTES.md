@@ -253,3 +253,36 @@ Correction of the "New fact for item (c)" line above (checked again 03:50 PST): 
 (lines 564-578) has none. So on 54bc1bd94258 dropping the pin leaves the split off: the key must be set to 1. Dropping
 the pin is enough only on a tree at or past 6e3ab229be9b (c43101b15110 is). Sent to sulphur as note 10f62d82830b7941.
 Receipts recorded 03:48 PST for o983, o966, o973. Sizing note posted 03:47 PST. Left: result.json.
+
+## Fix round after review round 1 (run 7859), state at 04:22 PST 12-16: paused until 04:58 PST
+
+Paused by the coordinator's update of 04:21 PST (limit of 4 workers); go on from here at 04:58 PST. CPU only: no
+device job, no note to sulphur, nothing pushed to ltx-rt (`no_push`).
+
+Done so far:
+- The old tables are kept in `/home/smarton/fasth3/data/t1949/c21/rows-4e0ffc5d/` (as of head 4e0ffc5d824f: they
+  hold the guard-signal column, `same` on every timed clip, sound decode 0.06 s traced in every arm).
+- The logs of jobs r1-q8a1 and r1-q8b1 are local (`c21/jobs/`); `c21/out/` is complete (rsync dry run: nothing to copy).
+- `c21/quiet-rows.log` holds the QUIET rows of all four jobs, read from the lane's `quiet/rows.log` on yyz2-c21u08
+  at 04:13 PST: q4a1 clean no (10 of 19 clips), q4b1 clean no (6 of 14), q8a1 clean yes (13 of 13), q8b1 clean no
+  (5 of 14).
+- `tt-project/t1949/time1949.py` is edited and compiles, not yet run: box from the load rows, forward count from
+  the timed clips' step ends, ladder checked from the load rows, optional 3rd argument = the quiet rows log (QUIET
+  line per job in the table and the note), guard-signal column gone.
+
+Next, in this order:
+1. Regenerate the six tables: `python3 tt-project/t1949/time1949.py <folder> $D/rows/<name> $D/quiet-rows.log` with
+   D=/home/smarton/fasth3/data/t1949/c21 for out/r1-q4a1 > q4a, out/r1-q4b1 > q4b, comb4 > comb4, out/r1-q8a1 > q8a,
+   out/r1-q8b1 > q8b, comb8f > comb8f; diff each against `rows-4e0ffc5d/` (seconds unchanged; headers, QUIET lines
+   and the dropped column differ).
+2. `drive1949.py`: delete the second clip loop (lines 384-421), SEEDS, the `r` letter, the decode-watch reads and
+   the `ttnn` import; the input shift counts across arms (`n = k * len(PLAN) + i`); PLAN required.
+3. `run1949.sh`: line 48's done-json skip, the `[ -n "$KILL" ]` check, MP_PLAIN/MP_VOICE to one, T1949_SEEDS;
+   `chain1949.sh`: history comments and first_note's late note; `c21/job1949c.sh`: T1949_SEEDS and the `r` letter;
+   `c21/fetch1949c.sh`: pairs q4a/q4b/comb4 and q8a/q8b/comb8f, the quiet log as 3rd argument; delete
+   `wait1949.sh` and `c21/after1949c.sh`.
+4. Notes: the wrong header line (the "wrong table label" line above), and every line that tells serving to set
+   MINIMAX_H3_AUDIO_T_SHARD=1 on the served tree must read: only on a tree at or past 5b8e5dee0004; on 54bc1bd94258
+   leave it unset or 0 (coordinator update 04:13 PST; task 1956's note b725db21c1962afd is the correction sulphur has).
+5. py_compile, bash -n, `ttp killscan` on the changed scripts, the kit copies in /home/smarton/fasth3/data/t1949/job/,
+   commit, the lean lane on `git diff 4e0ffc5d824f..HEAD`, `ttp checks --target origin/ltx-rt`, hand-off.

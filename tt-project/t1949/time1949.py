@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-# Task 1949: python3 time1949.py <job folder> <out dir>
+# Task 1949: python3 time1949.py <job folder> <out dir> [<quiet rows log>]
 # The table of the one-pass voice job: arms p1 (plain first + last, folder plain), v1 (voice, encoder split off,
 # folder voice) and v18 (voice, encoder split on, folder voice8). Per arm over the timed clips of a plan letter
 # (a: new pictures + new voice, b: new pictures + the job's voice again): wall and the stage split, the rows packed
-# and padded, the sound decode with its trace state and serving's guard signals, host load and AICLK. Then voice
+# and padded, the sound decode with its trace state, host load and AICLK. Then voice
 # minus plain, on minus off with the clip hashes, and the project's table and reconcile (fasth3_ab.py,
 # fasth3-reconcile). One forward is the mean step of the clip, so set-up + forwards + denoise other is the denoise
 # section exactly and the stages add up to the wall with "other" as the named residue.
+# The headers take the box and the ladder from the load rows and the forward count from the timed clips' step ends.
+# With a quiet rows log (a broker box's QUIET lines, one per job) the table and the note say per job whether its
+# window was clean; without one, a 1-minute load over 8 marks the box as not quiet.
 # Writes time.md and note.txt (the ROWS note's text) in <out dir>.
 import json
 import re
@@ -16,6 +19,12 @@ from pathlib import Path
 
 BIN = Path("/home/smarton/fasth3/tt-metal/tt-project/harness/bin")
 REF = re.compile(r"ref2va: reference encode ([\d.]+) s")
+QUIET = re.compile(
+    r"QUIET tag=t1949-(\S+) .*?load_start=([\d.]+) load_end=([\d.]+) .*?clips=(\d+) clean_clips=(\d+) "
+    r".*?window=(\S+ \S+) .*?clean: (\w+)"
+)
+BOXES = {"bh-glx-803-c21u08": "yyz2-c21u08", "g15blx04": "blx04"}  # the load row's host name: the box's alias
+TREE = "c43101b15110"  # the tree both job scripts pin (run1949.sh, c21/job1949c.sh)
 ARMS = {
     "p1": "plain first + last",
     "p1s": "plain first + last, short prompt",
@@ -93,12 +102,38 @@ def avg(xs):
     return sum(xs) / len(xs) if xs else 0.0
 
 
-def main(folder, out):
+def served(ladder):
+    """Serving's ladder (drive1949.py _serve_ladder): every multiple of 2048 rows between its ends is a rung."""
+    return bool(ladder) and set(range(2048 * -(-ladder[0] // 2048), min(131072, ladder[-1]) + 1, 2048)) <= set(ladder)
+
+
+def quiet_rows(folder, log):
+    """The QUIET line of each job behind this folder's process folders (a pair folder links to two jobs)."""
+    jobs = {}
+    for name in FOLDERS:
+        p = Path(folder) / name
+        if p.exists():
+            jobs.setdefault(p.resolve().parent.name, []).append(name)
+    found = {}
+    for line in Path(log).read_text(errors="replace").splitlines() if log else []:
+        m = QUIET.search(line)
+        if m and m.group(1) in jobs:
+            found[m.group(1)] = m.groups()[1:]
+    return [(job, jobs[job], found[job]) for job in jobs if job in found]
+
+
+def main(folder, out, log=None):
     out, rows = Path(out), read(folder)
     out.mkdir(parents=True, exist_ok=True)
     job = Path(folder).name
     clips = [r for r in rows if r.get("kind") == "clip"]
-    text = ["job folder %s, one pass 8 forwards, 10 s 1344x768, ErosMax fast, tree c43101b15110" % job]
+    timed = [r for r in clips if r["timed"]]
+    loads = [r for r in rows if r.get("kind") == "load"]
+    run = "%s, one pass %s forwards" % (
+        "/".join(sorted({BOXES.get(r.get("box"), str(r.get("box"))) for r in loads})) or "box unknown",
+        "/".join(str(n) for n in sorted({len(r["step_end_s"]) for r in timed})) or "?",
+    )
+    text = ["job folder %s, %s, 10 s 1344x768, ErosMax fast, tree %s" % (job, run, TREE)]
     for r in rows:
         if r.get("kind") == "load":
             ladder = r.get("ladder")
@@ -110,8 +145,8 @@ def main(folder, out):
                     r.get("audio_t_shard_key"),
                     "on" if r.get("trace_audio") else "OFF",
                     (
-                        "serving's, %d rungs, step %d" % (len(ladder), ladder[1] - ladder[0])
-                        if ladder and len(ladder) > 1
+                        "serving's, %d rungs, a rung every 2048 rows" % len(ladder)
+                        if served(ladder)
                         else "NOT serving's (%s)" % ladder
                     ),
                     r.get("load_s"),
@@ -119,29 +154,18 @@ def main(folder, out):
             )
         elif r.get("kind") in ("cut", "stopped", "failed"):
             text.append("%s %s: %s" % (r["folder"], r["kind"], json.dumps({k: r[k] for k in r if k != "folder"})[:300]))
-    # the sound decode of each clip beside serving's guard signals: programs, buckets, DRAM, L1 at the decode's start,
-    # against the end of the decode before it in the same process
+    quiet = quiet_rows(folder, log)
+    for name, procs, (start, end, n, clean, window, verdict) in quiet:
+        text.append(
+            "QUIET %s (%s): clean %s, %s of %s clips clean, load1 %s at the start and %s at the end, window %s"
+            % (name, " + ".join(procs), verdict, clean, n, start, end, window)
+        )
     text.append("")
-    text.append(
-        "clip | plan | wall | rows packed/padded | sound decode s (traced) | guard signals since the decode before"
-    )
-    last, moved = {}, {}
+    text.append("clip | plan | wall | rows packed/padded | sound decode s (traced)")
     for r in clips:
         d = r.get("audio_decode") or []
-        said = "none"
-        if d:
-            was = last.get(r["folder"])
-            now = d[0]["before"]
-            if was is None:
-                said = "first"
-            else:
-                names = ("programs", "buckets", "DRAM", "L1")
-                diff = [n for n, a, b in zip(names, was, now) if a != b]
-                said = "moved: " + ",".join(diff) if diff else "same"
-            last[r["folder"]] = d[-1]["after"]
-        moved[(r["arm"], r["plan"], r["seed"])] = said
         text.append(
-            "%s-s%d | %s | %.2f | %s | %s | %s"
+            "%s-s%d | %s | %.2f | %s | %s"
             % (
                 r["arm"],
                 r["seed"],
@@ -149,14 +173,21 @@ def main(folder, out):
                 r["wall_s"],
                 "/".join(str(x) for x in r["seq"]) if r.get("seq") else "?",
                 ", ".join("%.2f (%s)" % (x["decode_s"], "traced" if x["traced"] else "untraced") for x in d) or "-",
-                said,
             )
         )
     recs = out / "recs.jsonl"
     recs.write_text("".join(json.dumps(record(r, job)) + "\n" for r in clips))
     note = [
-        "ROWS t1949 %s (blx04, one pass 8 forwards, every arm on serving's 2048-row ladder, served-length prompt unless a row says short):"
-        % job
+        "ROWS t1949 %s (%s, %s, served-length prompt unless a row says short):"
+        % (
+            job,
+            run,
+            (
+                "every arm on serving's 2048-row ladder"
+                if loads and all(served(r.get("ladder")) for r in loads)
+                else "NOT every arm on serving's 2048-row ladder"
+            ),
+        )
     ]
     for letter, what in LETTERS.items():
         mean, count, seqs = {}, {}, {}
@@ -243,7 +274,6 @@ def main(folder, out):
     text += ["", "picture hashes, split on against off: %d of %d clips byte-identical" % (same, len(both))]
     if both:
         note.append("pictures on against off: %d of %d clips byte-identical" % (same, len(both)))
-    timed = [r for r in clips if r["timed"]]
     if timed:
         load = [r["before"]["load1"] for r in timed]
         clk = [x for r in timed for x in (r["before"].get("aiclk") or [])]
@@ -251,9 +281,7 @@ def main(folder, out):
         dec = {}
         for r in timed:
             for x in r.get("audio_decode") or []:
-                dec.setdefault(r["arm"], []).append(
-                    (x["decode_s"], x["traced"], moved.get((r["arm"], r["plan"], r["seed"])))
-                )
+                dec.setdefault(r["arm"], []).append((x["decode_s"], x["traced"]))
         host = "host load1 %.1f-%.1f, AICLK %s, program cache misses on timed clips %d" % (
             min(load),
             max(load),
@@ -261,13 +289,19 @@ def main(folder, out):
             miss,
         )
         text += ["", host]
-        note.append(host + (" (box not quiet)" if max(load) > 8 else ""))
+        if quiet:  # the box's own verdict per job, not the load rule
+            for name, procs, (start, end, n, clean, window, verdict) in quiet:
+                host += "; QUIET %s clean: %s (%s of %s clips, load1 %s to %s)" % (name, verdict, clean, n, start, end)
+            if any(q[2][5] != "yes" for q in quiet):
+                host += " (box not quiet)"
+        elif max(load) > 8:
+            host += " (box not quiet)"
+        note.append(host)
         for arm, xs in dec.items():
-            line = "sound decode %s: %.2f s mean, traced flag %s, guard signals %s" % (
+            line = "sound decode %s: %.2f s mean, traced flag %s" % (
                 arm,
                 avg([x[0] for x in xs]),
                 sorted({x[1] for x in xs}),
-                sorted({str(x[2]) for x in xs}),
             )
             text.append(line)
             note.append(line)
@@ -294,4 +328,4 @@ def main(folder, out):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    main(*sys.argv[1:4])
