@@ -26,13 +26,33 @@
 #define AMM_OWVC(p) NOC_UNICAST_WRITE_VC
 #endif
 
+// Fence-early (KRN, DESIGN.md 2.41 "The fence's cost"): issue() sends the reads without waiting for the posted flush,
+// and close() is the only barrier, at the writer's exit. Ordering is unchanged: the posted write and the later fence read
+// are both NOC_CMD_VC_STATIC on vc[b] from this NIU to one door, and requests that get the same VC number leave an NIU
+// in the order software wrote their NOC_CMD_CTRL (tt-isa-documentation NoC/Ordering.md, "Ordering properties of two
+// packets", virtual channel assignment item 3), so the read leaves after the whole write packet, and from there the
+// three steps above hold as before. The posted flush ("sent") only ever guarded L1 source reuse. Landing: the read for
+// bank b lands on the last 64 B of the L1 source of that bank's last landable write (land[b]). That write is on the
+// same VC, so it has left this NIU before the read leaves, and the read's response arrives later still. The caller
+// guarantees that nothing writes those source bytes, or sends from them, until close() returns (1D: the out CB holds
+// the core's whole block and is never refilled in a run; BANDS / ROWS: the out CB is popped after close()).
 struct AmmOwFence {
     uint64_t last[8];   // per bank: the NoC address of the last 64 B of this core's last write to it
+    uint32_t land[8];   // per bank: the last 64 B of the L1 source of its last landable write (issue()'s landing)
     uint8_t vc[8];      // the static VC of that write
-    uint32_t mask = 0;  // banks written
+    uint32_t mask = 0;  // banks written since the last issue()
 
     // a posted write of `bytes` (>= 64) from L1 `src` to `dst` (bank `bank`, built for noc_index) on static VC `v`
     FORCE_INLINE void write(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t bank, uint32_t v) {
+        noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, dst, bytes, noc_index, v);
+        last[bank] = dst + bytes - 64;
+        land[bank] = src + bytes - 64;
+        vc[bank] = static_cast<uint8_t>(v);
+        mask |= 1u << bank;
+    }
+    // as write() from a source the fence must not land on (MEM_ZEROS): the bank's landing stays that of an earlier
+    // write() to it on the same VC (the caller writes the page's data to that bank first)
+    FORCE_INLINE void write_keep_land(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t bank, uint32_t v) {
         noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, dst, bytes, noc_index, v);
         last[bank] = dst + bytes - 64;
         vc[bank] = static_cast<uint8_t>(v);
@@ -40,6 +60,36 @@ struct AmmOwFence {
     }
     // the slot can be reused once the posted data has left L1
     FORCE_INLINE void flushed() const { noc_async_posted_writes_flushed(); }
+    // fence-early: one 64 B read per bank written since the last issue(), at land[b], no flush wait, no barrier. One
+    // command-buffer poll per read (set_state + with_state poll twice): the read's static VC, then
+    // ncrisc_noc_fast_read (dedicated NoC: no NOC_CTRL write of its own, MID 0 for a DRAM bank, the issued count)
+    FORCE_INLINE void issue() {
+        if (mask == 0) {
+            return;
+        }
+        for (uint32_t b = 0; b < 8; ++b) {
+            if (mask & (1u << b)) {
+                while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
+                NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL,
+                                      NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC |
+                                          NOC_CMD_STATIC_VC(vc[b]));
+                ncrisc_noc_fast_read(noc_index, read_cmd_buf, last[b], land[b], 64);
+            }
+        }
+        // the firmware's read VC back on this RISC's read command buffer (noc_init: static VC 1), once the buffer has
+        // taken the last read
+        while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
+        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL,
+                              NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1));
+        mask = 0;
+    }
+    // the exit: the banks still unfenced, then the one read barrier (every fence read's response is in: every write
+    // of this core is in its bank's controller), then the posted flush (already satisfied: kept as the L1 guard)
+    FORCE_INLINE void close() {
+        issue();
+        noc_async_read_barrier();
+        noc_async_posted_writes_flushed();
+    }
     // the completion: `scratch` is 64 B of free L1 (aligned to 64 B); the fence reads land there
     FORCE_INLINE void finish(uint32_t scratch) {
         noc_async_posted_writes_flushed();

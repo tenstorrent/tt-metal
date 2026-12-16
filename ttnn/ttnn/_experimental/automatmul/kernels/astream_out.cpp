@@ -49,7 +49,8 @@
 #define AMM_WVC(page) NOC_UNICAST_WRITE_VC
 #endif
 // AMM_OUT_POSTED (KRN, DESIGN.md 2.41; host: a DRAM interleaved output): the output (and ROWS_HALF_ZERO's zero halves)
-// goes posted through amm_ow_fence.h, finished before the slots are popped
+// goes posted through amm_ow_fence.h, finished before the slots are popped; fence-early: the reads of the banks written
+// before the last tile go out while it is computed, the rest behind its writes, one read barrier (close())
 #ifdef AMM_OUT_POSTED
 #include "amm_ow_fence.h"
 #endif
@@ -396,11 +397,21 @@ void kernel_main() {
 #ifdef AMM_OUT_POSTED
         AmmOwFence fence;
 #define AMM_OW_W(src, dst, bytes, page) fence.write(src, dst, bytes, (page) % NUM_DRAM_BANKS, AMM_WVC(page))
+#define AMM_OW_WZ(src, dst, bytes, page) \
+    fence.write_keep_land(src, dst, bytes, (page) % NUM_DRAM_BANKS, AMM_WVC(page))
 #else
 #define AMM_OW_W(src, dst, bytes, page) noc_async_write(src, dst, bytes, noc_index, AMM_WVC(page))
+#define AMM_OW_WZ(src, dst, bytes, page) noc_async_write(src, dst, bytes, noc_index, AMM_WVC(page))
 #endif
         for (uint32_t m = 0; m < m_r; ++m) {
             for (uint32_t n = 0; n < ow; ++n) {
+#ifdef AMM_OUT_POSTED
+                if (t + 1 == nt) {
+                    // fence-early (DESIGN.md 2.41): the banks written so far get their reads while the compute
+                    // finishes the last tile (cb_out is popped only after close(): every landing stays held)
+                    fence.issue();
+                }
+#endif
                 cb_wait_front(cb_out, t + 1);
                 if (!no_out && m < m_valid && oc0 + n < Nt_out) {  // a DRAM-sharded weight pads N to 8 equal shards
 #ifdef ROWS_HALF
@@ -416,7 +427,7 @@ void kernel_main() {
                         constexpr uint32_t zs = MEM_ZEROS_SIZE < 1024 ? MEM_ZEROS_SIZE : 1024;
                         const uint64_t zdst = s_out.get_noc_addr(opg, ((u & 1) ^ 1) * otb);
                         for (uint32_t z = 0; z < otb; z += zs) {
-                            AMM_OW_W(MEM_ZEROS_BASE, zdst + z, zs, opg);
+                            AMM_OW_WZ(MEM_ZEROS_BASE, zdst + z, zs, opg);  // the fence never lands on MEM_ZEROS
                         }
                     }
 #endif
@@ -440,9 +451,10 @@ void kernel_main() {
             }
         }
 #ifdef AMM_OUT_POSTED
-        fence.finish(get_read_ptr(cb_out));  // flushed first: the slots' data has left, the fence reads land there
+        fence.close();  // the last tile's banks behind its writes, then the one read barrier (fence-early)
 #endif
 #undef AMM_OW_W
+#undef AMM_OW_WZ
         noc_async_write_barrier();
         cb_pop_front(cb_out, nt);
     }

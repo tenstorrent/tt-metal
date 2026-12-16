@@ -18,7 +18,9 @@
 // 84 writers alone): all on VC 1 19.0-19.8 k cycles, split by side 16.9-17.6 k (VC 0 or 3 alike), one row 17.6-17.9 ->
 // 15.6-15.7 k; VC = bank & 3 instead 28 k (worse: avoid).
 // AMM_OUT_POSTED (KRN, DESIGN.md 2.41; host: a DRAM output): the pages go posted and the writer completes them itself
-// before it returns (amm_ow_fence.h: one 64 B read per bank of the last write there, same door and VC).
+// before it returns (amm_ow_fence.h: one 64 B read per bank of the last write there, same door and VC). Fence-early:
+// the banks written before the last subblock are fenced while the compute packs it, the last subblock's banks right
+// behind its writes, and the read barrier is at exit (close()).
 #pragma once
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -57,6 +59,14 @@ inline void amm_out_r1(uint32_t rt0) {
             const bool lastw = sbw == nsbw - 1;
             const uint32_t w_ = lastw ? last_w : SW;
             const uint32_t skip = lastw ? skip_addr : 0;
+#ifdef AMM_OUT_POSTED
+            const bool lastsb = lastw && sbh == nsbh - 1;
+            if (lastsb) {
+                // fence-early (DESIGN.md 2.41): every bank written so far gets its read now, while the compute packs
+                // the last subblock (the CB holds the whole block: the landings are never refilled in this run)
+                fence.issue();
+            }
+#endif
             cb_wait_front(cb_out, SUB);
             uint32_t l1 = get_read_ptr(cb_out);
             uint32_t row = sbw_start;
@@ -79,6 +89,9 @@ inline void amm_out_r1(uint32_t rt0) {
                 row += NF;
             }
 #ifdef AMM_OUT_POSTED
+            if (lastsb) {
+                fence.issue();  // the last subblock's banks, right behind its writes on their VCs (no flush wait)
+            }
             fence.flushed();  // the posted data has left L1: the slot can be reused
 #else
             noc_async_writes_flushed();  // the data has left L1: the slot can be reused
@@ -97,7 +110,7 @@ inline void amm_out_r1(uint32_t rt0) {
         cb_pop_front(cb_out, skip_h);
     }
 #ifdef AMM_OUT_POSTED
-    fence.finish(get_write_ptr(cb_out));  // every output page popped: the CB's free space takes the fence reads
+    fence.close();  // the one read barrier, at exit (every fence read's landing is a written page's source slot)
 #endif
     noc_async_write_barrier();
 }
