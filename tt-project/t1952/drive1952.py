@@ -82,7 +82,10 @@ _S = (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"})
 ARMS.update({a: _S for a in ("st", "st2", "sd-af", "sd2-af", "wo-af", "wo2-af", "sn", "sdn-af", "won-af")})
 # one pass with the card's sampler ('LCM/simple, 8-12 steps'): 8 forwards against 4 on the two lost scenes, same noise
 ARMS.update(
-    {a: (9, {K + "PROMPT_KEYFRAMES": "1", K + "SAMPLER": "lcm", K + "LOWRES_STEPS": "0"}) for a in ("s8l", "sd8l-af")}
+    {
+        a: (9, {K + "PROMPT_KEYFRAMES": "1", K + "SAMPLER": "lcm", K + "LOWRES_STEPS": "0"})
+        for a in ("s8l", "sd8l-af", "wo8l-af")
+    }
 )
 ARMS.update(
     {a: (5, {K + "PROMPT_KEYFRAMES": "1", K + "SAMPLER": "lcm", K + "LOWRES_STEPS": "0"}) for a in ("s4l", "sd4l-af")}
@@ -295,9 +298,11 @@ def _run(mesh_device):
     warm_lines = []
     if PROC == "voice" and os.environ.get(pme.WARMUP_SPLIT_VOICE_ENV) and not (ROOT / "warmed").exists():
         handle = logger.add(
-            lambda m: warm_lines.append(m.record["message"][:300])
-            if len(warm_lines) < 40 and any(k in m.record["message"] for k in KEEP)
-            else None,
+            lambda m: (
+                warm_lines.append(m.record["message"][:300])
+                if len(warm_lines) < 40 and any(k in m.record["message"] for k in KEEP)
+                else None
+            ),
             level="INFO",
         )
         t1 = time.perf_counter()

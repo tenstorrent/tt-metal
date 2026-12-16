@@ -258,3 +258,18 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
   running or queued, or the file /home/smarton/fasth3/data/t1952/blx04-ok exists).
 - Steps: build (up to 6 tries of 570 s); b1 = r: s8l, sd8l-af, wo8l-af, s4l, sd4l-af (one pass LCM) + a: s4l;
   b2 = r: st, sd-af, wo-af (the split) + a: st, wo-af. Outputs out/<label>-r/voice and out/<label>-a/voice.
+
+## State 03:10 PST 12-16 (run 7842, 4th compaction): job 253 rows posted, blx04 kit checked, chain being launched
+
+- Job 253 (label r4, yyz2-c21u08, one pass LCM on the hybrid v1t), ECAPA whole clip sB (sA), seeds 42 / 43 / 44. ROWS step 2b posted 03:08 PST.
+  - s8l (streamer, 8 forwards): -0.045 / -0.017 / -0.039 (0.053 / 0.066 / 0.130): miss
+  - s4l (streamer, 4 forwards): 0.006 / 0.040 / -0.006 (0.038 / 0.093 / 0.062): miss
+  - sd8l-af (woman pictures + streamer line, 8 forwards): 0.088 / 0.074 / 0.046 (0.101 / 0.112 / 0.139): miss
+  - sd4l-af (same, 4 forwards): 0.012 / 0.027 / 0.055 (0.155 / 0.115 / 0.142): miss
+  - no clipping, -18.8 to -21.3 dBFS; seconds a clip 8 forwards 18.7-20.1, 4 forwards 10.1-10.5.
+  - rows: /home/smarton/fasth3/data/t1952/out/first-r4.jsonl
+- So on the hybrid nothing brings a lost scene to 0.30 (voice repeated, own-length encode, 8 forwards Euler or LCM, 4 forwards LCM).
+- blx04 kit for the card's ref2va file: tt-project/t1952/{run1952b.sh, chain1952b.sh, blx04-submit.sh, env1952.yaml, drive1952b.py}, arm wo8l-af added to drive1952.py; staged in /home/smarton/fasth3/data/t1952/job. Collect-only check passed for both drivers (out/check.log, out/check-b.log).
+- Chain (detached as t1952-blx): steps build (leaf of the card's file), b1 (card file: s8l, sd8l-af, wo8l-af, s4l, sd4l-af; hybrid: s4l), b2 (card file: st, sd-af, wo-af; hybrid: st, wo-af). The gate sends only while yyz2-c21u08's broker runs a job or /home/smarton/fasth3/data/t1952/blx04-ok exists (message id 6516).
+- Next: when a step ends (chain-blx-steps.log, t1952b.done in the data folder), run first1952.py on out/b1-r/voice out/b1-a/voice (then b2) and post a ROWS note at once: sha256 of the card's file (ref2va/SHA256SUMS), how to load it (H3_TRANSFORMER_FILE + H3_TRANSFORMER_LAYOUT=comfy_pruned under the stem v1t, or v1tva added to the tree's stem tables), what must be built and warmed (leaf comfy_pruned_<stem>_40222934056_resident_adaln, build time in out/build/setup.jsonl), clip seconds beside the hybrid's from the same job, pass or miss by the line.
+- If the card's file misses too: stop, hand off the numbers with the authors' CPU run (8+ h a clip) as a proposal, not started.
