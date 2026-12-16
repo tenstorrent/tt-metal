@@ -451,7 +451,9 @@ static std::optional<ttnn::Tensor> rebuilt_on_default_tile_grid(
     // The rebuild's kernels run on the matmul's sub-device.
     std::optional<tt::tt_metal::CoreRangeSet> sub_core_grid;
     if (sub_device_id.has_value()) {
-        sub_core_grid = tensor.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
+        auto* device = tensor.device();
+        TT_FATAL(device != nullptr, "matmul: rebuilding an operand requires an allocated device tensor");
+        sub_core_grid = device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
     }
     return ttnn::reshape(
         tensor, tensor.logical_shape(), std::nullopt, std::nullopt, ttnn::TileReshapeMapMode::CACHE, sub_core_grid);

@@ -13,6 +13,7 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_equal
+from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
 
 pytestmark = pytest.mark.use_module_device
 
@@ -90,6 +91,7 @@ def test_linear_with_whole_padding_tiles(device):
     assert_equal(expected, result)
 
 
+@skip_for_slow_dispatch()
 def test_matmul_padded_operand_on_offset_sub_device(device):
     """The rebuild of a padded operand runs on the matmul's sub-device, here one that does not start at core (0, 0)."""
     torch.manual_seed(0)
