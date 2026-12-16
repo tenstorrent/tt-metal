@@ -37,11 +37,9 @@ namespace tt::tt_fabric::fabric_router_tests {
 
 namespace {
 
-using tt::tt_fabric::host_rdma::Completion;
 using tt::tt_fabric::host_rdma::WriteRequest;
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
-constexpr uint32_t kCounterOffset = 0;
 constexpr uint32_t kDataOffset = 64;
 constexpr uint32_t kSrcOffset = 768 * 1024;
 
@@ -154,11 +152,13 @@ protected:
         return words;
     }
 
-    void wait_for_counter(const Chip& chip, uint32_t expected) {
+    uint32_t counter(const Chip& chip, uint32_t flow = 0) { return service(chip).completions(/*source=*/0, flow); }
+
+    void wait_for_counter(const Chip& chip, uint32_t expected, uint32_t flow = 0) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         uint32_t value = 0;
         while (std::chrono::steady_clock::now() < deadline) {
-            value = read_l1(chip, l1_base_ + kCounterOffset, 1)[0];
+            value = counter(chip, flow);
             if (value == expected) {
                 return;
             }
@@ -168,12 +168,11 @@ protected:
         for (const auto& [service_chip, svc] : services_) {
             service_states += "\n  " + svc->describe();
         }
-        FAIL() << "Completion counter on chip " << chip.chip << " is " << value << ", expected " << expected
-               << service_states;
+        FAIL() << "Completion counter of flow " << flow << " on chip " << chip.chip << " is " << value << ", expected "
+               << expected << service_states;
     }
 
     void reset_destination(const Chip& chip, size_t data_words) {
-        write_l1(chip, l1_base_ + kCounterOffset, {0});
         write_l1(chip, l1_base_ + kDataOffset, std::vector<uint32_t>(data_words, 0xDEADBEEF));
     }
 
@@ -190,15 +189,16 @@ protected:
         Chip& src, const Chip& dst, size_t num_words, uint32_t seed, uint32_t src_offset = kSrcOffset) {
         reset_destination(dst, num_words);
         const auto data = pattern(num_words, seed);
-        const Completion completion{.virtual_core = dst.core, .addr = l1_base_ + kCounterOffset, .increment = 1};
+        const uint32_t flow = seed % tt::tt_fabric::host_rdma::FLOWS_PER_DOMAIN;
+        const uint32_t before = counter(dst, flow);
         write_l1(src, l1_base_ + src_offset, data);
         service(src).write(WriteRequest{
             .src = {src.core, l1_base_ + src_offset},
             .dst = dst.node,
             .dst_at = {dst.core, l1_base_ + kDataOffset},
             .size = static_cast<uint32_t>(num_words * sizeof(uint32_t)),
-            .completion = completion});
-        wait_for_counter(dst, 1);
+            .flow = flow});
+        wait_for_counter(dst, before + 1, flow);
         EXPECT_EQ(read_l1(dst, l1_base_ + kDataOffset, num_words), data)
             << "chip " << src.chip << " -> chip " << dst.chip << ", " << num_words * 4 << " B";
     }
@@ -303,7 +303,9 @@ protected:
             for (size_t i = 0; i < n; ++i) {
                 shards.push_back(pattern(shard_words, 1000 * (round + 1) + static_cast<uint32_t>(i)));
             }
+            std::vector<uint32_t> before(n);
             for (size_t d = 0; d < n; ++d) {
+                before[d] = counter(*group[d]);
                 reset_destination(*group[d], n * shard_words);
                 write_l1(*group[d], l1_base_ + kDataOffset + d * shard_words * sizeof(uint32_t), shards[d]);
             }
@@ -315,19 +317,16 @@ protected:
                     }
                     const uint32_t slot =
                         l1_base_ + kDataOffset + static_cast<uint32_t>(s * shard_words * sizeof(uint32_t));
-                    const Completion completion{
-                        .virtual_core = group[d]->core, .addr = l1_base_ + kCounterOffset, .increment = 1};
                     batch.push_back(WriteRequest{
                         .src = {group[s]->core, slot},
                         .dst = group[d]->node,
                         .dst_at = {group[d]->core, slot},
-                        .size = static_cast<uint32_t>(shard_words * sizeof(uint32_t)),
-                        .completion = completion});
+                        .size = static_cast<uint32_t>(shard_words * sizeof(uint32_t))});
                 }
                 service(*group[s]).write_batch(batch);
             }
             for (size_t d = 0; d < n; ++d) {
-                wait_for_counter(*group[d], static_cast<uint32_t>(n - 1));
+                wait_for_counter(*group[d], before[d] + static_cast<uint32_t>(n - 1));
                 if (HasFatalFailure() || HasFailure()) {
                     return;
                 }
@@ -372,16 +371,16 @@ protected:
             for (uint32_t flow = 0; flow < channels->second.size(); ++flow) {
                 reset_destination(dst, words);
                 const auto data = pattern(words, seed++);
+                const uint32_t before = counter(dst, flow);
                 write_l1(src, l1_base_ + kSrcOffset, data);
                 const WriteRequest request{
                     .src = {src.core, l1_base_ + kSrcOffset},
                     .dst = dst.node,
                     .dst_at = {dst.core, l1_base_ + kDataOffset},
                     .size = static_cast<uint32_t>(words * sizeof(uint32_t)),
-                    .completion =
-                        Completion{.virtual_core = dst.core, .addr = l1_base_ + kCounterOffset, .increment = 1}};
-                client.write_batch(std::span<const WriteRequest>(&request, 1), flow);
-                wait_for_counter(dst, 1);
+                    .flow = flow};
+                client.write_batch(std::span<const WriteRequest>(&request, 1));
+                wait_for_counter(dst, before + 1, flow);
                 if (HasFatalFailure() || HasFailure()) {
                     return;
                 }
@@ -432,13 +431,13 @@ protected:
             context.get_cluster().write_dram_vec(
                 data.data(), static_cast<uint32_t>(data.size() * sizeof(uint32_t)), src.chip, 0, dram.view_addr);
             context.get_cluster().dram_barrier(src.chip);
+            const uint32_t before = counter(dst);
             service(src).write(WriteRequest{
                 .src = {dram.core, dram.noc_addr},
                 .dst = dst.node,
                 .dst_at = {dst.core, l1_base_ + kDataOffset},
-                .size = static_cast<uint32_t>(words * sizeof(uint32_t)),
-                .completion = Completion{.virtual_core = dst.core, .addr = l1_base_ + kCounterOffset, .increment = 1}});
-            wait_for_counter(dst, 1);
+                .size = static_cast<uint32_t>(words * sizeof(uint32_t))});
+            wait_for_counter(dst, before + 1);
             if (HasFatalFailure() || HasFailure()) {
                 return;
             }
@@ -571,19 +570,17 @@ TEST_F(HostRdmaFabric2DFixture, DISABLED_Bandwidth) {
         auto& svc = service(src);
         // Without a warm-up the first measurement reads about 40% low.
         reset_destination(*dst, 1);
+        uint32_t landed = counter(*dst);
         constexpr uint32_t warmup_requests = total_bytes / 1024;
         for (uint32_t i = 0; i < warmup_requests; ++i) {
-            const bool last = i + 1 == warmup_requests;
             svc.write(WriteRequest{
                 .src = {src.core, l1_base_ + kSrcOffset},
                 .dst = dst->node,
                 .dst_at = {dst->core, l1_base_ + kDataOffset},
-                .size = 1024,
-                .completion = last ? std::optional<Completion>(
-                                         Completion{.virtual_core = dst->core, .addr = l1_base_ + kCounterOffset})
-                                   : std::nullopt});
+                .size = 1024});
         }
-        wait_for_counter(*dst, 1);
+        landed += warmup_requests;
+        wait_for_counter(*dst, landed);
         for (const uint32_t request_bytes : {1024u, 4096u, 16384u, 65536u}) {
             for (const size_t batch_size : {size_t{1}, size_t{8}, size_t{32}}) {
                 reset_destination(*dst, 1);
@@ -601,10 +598,7 @@ TEST_F(HostRdmaFabric2DFixture, DISABLED_Bandwidth) {
                         .src = {src.core, l1_base_ + kSrcOffset + offset},
                         .dst = dst->node,
                         .dst_at = {dst->core, l1_base_ + kDataOffset + offset},
-                        .size = request_bytes,
-                        .completion = last ? std::optional<Completion>(Completion{
-                                                 .virtual_core = dst->core, .addr = l1_base_ + kCounterOffset})
-                                           : std::nullopt});
+                        .size = request_bytes});
                     if (batch.size() == batch_size || last) {
                         svc.write_batch(batch);
                         batch.clear();
@@ -612,7 +606,8 @@ TEST_F(HostRdmaFabric2DFixture, DISABLED_Bandwidth) {
                     offset += request_bytes;
                 }
                 const auto t_issued = std::chrono::steady_clock::now();
-                wait_for_counter(*dst, 1);
+                landed += static_cast<uint32_t>(num_requests);
+                wait_for_counter(*dst, landed);
                 const auto t1 = std::chrono::steady_clock::now();
                 ASSERT_FALSE(HasFailure());
                 const double secs = std::chrono::duration<double>(t1 - t0).count();
