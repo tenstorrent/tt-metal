@@ -159,9 +159,6 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
         compute_hw_config.unpack_modes = {{MCI_IN, UnpackMode::UnpackToDest}};
     }
 
-    // The full and the cliff cores share one compute kernel. The block count
-    // per core is a runtime arg, so the groups differ only in their runtime
-    // args and the binary does not depend on the height.
     Group<KernelSpec> kernels = {
         std::move(reader),
         KernelSpec{
