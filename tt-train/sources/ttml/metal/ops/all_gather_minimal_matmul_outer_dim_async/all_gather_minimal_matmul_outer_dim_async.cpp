@@ -20,7 +20,8 @@ ttnn::Tensor all_gather_minimal_matmul_outer_dim_async(
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     uint32_t num_links,
     bool transpose_b,
-    bool gather_in0) {
+    bool gather_in0,
+    bool copy_local_stripe) {
     return ttnn::prim::ttml_all_gather_minimal_matmul_outer_dim_async(
         input_tensor,
         gathered_tensor,
@@ -34,6 +35,7 @@ ttnn::Tensor all_gather_minimal_matmul_outer_dim_async(
         compute_kernel_config,
         num_links,
         transpose_b,
-        gather_in0);
+        gather_in0,
+        copy_local_stripe);
 }
 }  // namespace ttml::metal
