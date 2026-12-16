@@ -78,6 +78,8 @@ def _attention_outputs(case, presend: bool):
 def _dense_reference(case, layer, q_copy):
     """Run attention on the full cache slot with the original joint list."""
     mla = case.mla_by_layer[layer]
+    # Pass 2 reserves only the compact dispatch rows. The reference gathers the entire slot.
+    mla.tt_ccl.reserve_mla_sparse_kv_gather_rows(**mla._sparse_kv_gather_spec, rows=case.capacity)
     slot = mla._cache_batch_idx(0, LOOP_LAYERS.index(layer))
     seq_local = mla.indexer_indices_shape()[2] * case.tp
     kv = mla._gather_kvpe_prefix(case.cache, slot, case.capacity, block_cyclic_chunk_local=seq_local, metadata=None)
@@ -182,8 +184,8 @@ def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_pa
     plan = mla._sparse_dispatch_plan(joint, mla._pass2_prefix_rows, None)
     slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 0), case.metadata)
     plan_kw = dict(
-        stripe_chunk=mla._dispatch_stripe_chunk,
-        max_rows=mla._sparse_kv_gather_buffer.shape[2],
+        stripe_chunk=plan.stripe_chunk,
+        max_rows=plan.max_rows,
         chunk_start=mla._pass2_prefix_rows,
     )
 
