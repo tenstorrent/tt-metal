@@ -186,6 +186,7 @@ from .policy import (
     image_keyframe_anchors,
     pdd_step_nodes,
     prompt_keyframes,
+    prompt_references,
     refine_color,
     refine_denoise,
     refine_sound,
@@ -3214,7 +3215,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         # 2. Text, plus one vision block per image reference and one per merged frame pair of a video.
         with self._track_cache_misses(on_event, "encoder"):
-            prompt_embeds, text_token_tags = self._encode_request_prompt("ref2va", prompt, [], prepared)
+            shown = prompt_references(os.environ, prepared)
+            if len(shown) < len(prepared):
+                self._log("text-only anchored pictures: they condition the clip through their VAE rows alone")
+            prompt_embeds, text_token_tags = self._encode_request_prompt("ref2va", prompt, [], shown)
 
         scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
 

@@ -1152,3 +1152,15 @@ def test_chroma_ramp_trim_is_only_for_the_listed_two_pass_start_picture_job():
     ):
         job = (env, weights, kind, frames[seconds], width, height, ran)
         assert not policy.chroma_ramp_trim(*job), job
+
+
+def test_the_text_only_key_leaves_a_reference_jobs_anchored_pictures_out_of_its_prompt():
+    voice = rp.MiniMaxH3PreparedReference(kind="audio", has_audio=True)
+    own = rp.MiniMaxH3PreparedReference(kind="image")
+    first, last = (rp.MiniMaxH3PreparedReference(kind="image", anchor=anchor) for anchor in ("first", "last"))
+    prepared = [voice, own, first, last]
+    assert policy.prompt_references({policy.PROMPT_KEYFRAMES_ENV: "0"}, prepared) == [voice, own]
+    assert policy.prompt_references({policy.PROMPT_KEYFRAMES_ENV: "1"}, prepared) == prepared
+    assert policy.prompt_references({}, prepared) == prepared
+    with pytest.raises(ValueError, match=policy.PROMPT_KEYFRAMES_ENV):
+        policy.prompt_references({policy.PROMPT_KEYFRAMES_ENV: "no"}, prepared)

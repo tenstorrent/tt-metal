@@ -223,7 +223,8 @@ def policy_anchors(keyframe_anchors: Sequence[str]) -> tuple[str, ...]:
 #: own code does, and conditions the clip on the frame's VAE rows. `MINIMAX_H3_PROMPT_KEYFRAMES=0` sends its prompt as
 #: text alone, the request of the 10Eros-Max card's ComfyUI workflow: the frames reach the clip through their VAE rows
 #: only. Read per request; `1` keeps the frames in the prompt (the off switch of `PROMPT_TEXT_ONLY`). Unset,
-#: `prompt_keyframes` picks per job.
+#: `prompt_keyframes` picks per job. On a `ref2va` request `0` leaves its anchored first and last pictures out of the
+#: prompt the same way (`prompt_references`); unset or `1` keeps them in.
 PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
 #: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
@@ -317,6 +318,16 @@ def prompt_keyframes(
             raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
         return asked == "1"
     return not _lists(PROMPT_TEXT_ONLY, env, weights, keyframe_anchors, recipe, size, num_latent_frames)
+
+
+def prompt_references(env: Mapping[str, str], references: Sequence) -> list:
+    """The references a `ref2va` request's prompt encode sees: every one, or with `MINIMAX_H3_PROMPT_KEYFRAMES=0` only
+    those that are no anchored first or last picture, which then reach the clip through their VAE rows alone, as a
+    frame job's keyframes do under the key. Anchored pictures sort last, so no other reference's label shifts."""
+    asked = env.get(PROMPT_KEYFRAMES_ENV)
+    if asked not in (None, "0", "1"):
+        raise ValueError(f"{PROMPT_KEYFRAMES_ENV} is '0' or '1', got {asked!r}")
+    return [reference for reference in references if asked != "0" or reference.anchor is None]
 
 
 def sol_ref_job_kind(reference_kinds: Sequence[str] | None, keyframe_anchors: Sequence[str]) -> str:
