@@ -93,27 +93,53 @@ std::string compiler_version(const std::string& gpp) {
     }
     argv.push_back(nullptr);
 
-    // A private, automatically removed file captures stdout without a pipe buffer limit.
+    // A pipe captures stdout, so the probe writes no file (std::tmpfile() always uses /tmp, even
+    // when TMPDIR names another disk, and fails on a full root filesystem). Only the first line is
+    // kept, and the rest is drained so a chatty compiler cannot block on a full pipe.
     // Stderr remains separate so diagnostics cannot become the compiler identity.
-    const auto close_file = [](FILE* file) { std::fclose(file); };
-    const std::unique_ptr<FILE, decltype(close_file)> output(std::tmpfile(), close_file);
-    if (!output || fcntl(fileno(output.get()), F_SETFD, FD_CLOEXEC) == -1) {
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) == -1) {
         throw std::runtime_error(fmt::format("Cannot capture compiler version for {}: {}", gpp, std::strerror(errno)));
     }
+    const int read_fd = fds[0];
+    const int write_fd = fds[1];
     posix_spawn_file_actions_t actions;
     int error = posix_spawn_file_actions_init(&actions);
     if (error != 0) {
+        close(read_fd);
+        close(write_fd);
         throw std::runtime_error(fmt::format("Cannot initialize compiler version probe: {}", std::strerror(error)));
     }
-    error = posix_spawn_file_actions_adddup2(&actions, fileno(output.get()), STDOUT_FILENO);
+    error = posix_spawn_file_actions_adddup2(&actions, write_fd, STDOUT_FILENO);
     pid_t pid = 0;
     if (error == 0) {
         error = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), ::environ);
     }
     posix_spawn_file_actions_destroy(&actions);
+    close(write_fd);
     if (error != 0) {
+        close(read_fd);
         throw std::runtime_error(fmt::format("Cannot query compiler version for {}: {}", gpp, std::strerror(error)));
     }
+    std::string version;
+    bool read_failed = false;
+    bool have_line = false;
+    for (char buf[4096];;) {
+        const ssize_t n = read(read_fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            read_failed = n < 0;
+            break;
+        }
+        if (!have_line) {
+            const char* end = static_cast<const char*>(std::memchr(buf, '\n', static_cast<size_t>(n)));
+            version.append(buf, end != nullptr ? static_cast<size_t>(end - buf) + 1 : static_cast<size_t>(n));
+            have_line = end != nullptr;
+        }
+    }
+    close(read_fd);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
@@ -124,17 +150,7 @@ std::string compiler_version(const std::string& gpp) {
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         throw std::runtime_error(fmt::format("Compiler version probe failed for {} (wait status {})", gpp, status));
     }
-    if (fseek(output.get(), 0, SEEK_SET) != 0) {
-        throw std::runtime_error(fmt::format("Cannot read compiler version for {}", gpp));
-    }
-    std::string version;
-    for (int ch; (ch = fgetc(output.get())) != EOF;) {
-        version.push_back(static_cast<char>(ch));
-        if (ch == '\n') {
-            break;
-        }
-    }
-    if (ferror(output.get()) || version.empty() || version == "\n") {
+    if (read_failed || version.empty() || version == "\n") {
         throw std::runtime_error(fmt::format("Compiler version probe returned no readable version for {}", gpp));
     }
     versions.emplace(gpp, version);

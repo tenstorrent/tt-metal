@@ -66,6 +66,11 @@ TEST_F(CompilerVersionTest, CompleteFirstLineCachedAcrossThreads) {
     EXPECT_EQ(read(compiler_.string() + ".count"), "probe\n");
 }
 
+TEST_F(CompilerVersionTest, OutputBeyondPipeBufferIsDrained) {
+    script(compiler_, "echo first-line\nhead -c 1048576 /dev/zero | tr '\\0' x\n");
+    EXPECT_EQ(utils::compiler_version(compiler_.string()), "first-line\n");
+}
+
 TEST_F(CompilerVersionTest, WrapperAndShellMetacharactersAreLiteralArguments) {
     const auto wrapper = root_ / "ccache";
     const auto marker = root_ / "injected";
