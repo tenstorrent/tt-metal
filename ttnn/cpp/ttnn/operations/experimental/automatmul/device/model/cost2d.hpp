@@ -83,12 +83,12 @@ struct Io {
     // (0: interleaved). The in0 senders whose rows lie in one shard read its pages from that one core: their responses
     // share its NoC port (LINK_B_CLK per cycle), split over the shard columns a K block spans (in0_shard_cap).
     uint32_t in_mh = 0, in_kw = 0;
-    // KRN (DESIGN.md 2.41): a DRAM output written posted, completed by each writer's fence (the program's default);
-    // false: acked writes (the collectives' programs, whose XRS signals wait for the acks)
-    bool posted = true;
     // PRVB2 (DESIGN §2.45): an L1-sharded output's shard geometry (out_sg_pack; 0: interleaved or unknown), for its
     // routed writes (out_l1_link_cycles, debug hook 2D_OWL1)
     uint64_t out_sg = 0;
+    // KRN (DESIGN.md 2.41): a DRAM output written posted, completed by each writer's fence (the program's default);
+    // false: acked writes (the collectives' programs, whose XRS signals wait for the acks)
+    bool posted = true;
 };
 // PRVB2: pack an L1-sharded output's shard [mh, nw] tiles, the shard grid's width gw (cores per row of the bounding box
 // from (0, 0)) and its orientation (cm: shard (rb, cb) on core (rb, cb); else shard s = rb x ncb + cb on core
