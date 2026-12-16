@@ -163,7 +163,7 @@ ALWI void pack_untilize_block(
  * | Template   | full_ct_dim   | Width of a full input in tiles                    | uint32_t   | Divisible by block_ct_dim | False                 |
  * | Template   | diagonal      | Diagonal packing (unused on Blackhole; must be false) | bool   | false                     | False                 |
  * | Template   | narrow_row    | Whether the provided input is narrow              | bool       | true/false                | False                 |
- * | Template   | row_num_datums| Number of datums per row                          | uint32_t   | >= 1                      | False                 |
+ * | Template   | row_num_datums| Number of datums per row                          | uint32_t   | >= 1; <= 16 if narrow_row | False                 |
  * | Template   | dense         | Packs two 2-face tiles in a single 4-face region  | bool       | true/false                | False (default false) |
  * | Template   | is_fp32_dest_acc_en | Whether DEST is in fp32 accumulation mode   | bool       |                           | False                 |
  * | Function   | out           | Output operand (row-major destination; format+geometry) | LLKOperand |                     | True                  |
@@ -214,7 +214,7 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> /*out*/) {
  * | Template   | full_ct_dim        | Width of a full input in tiles                                 | uint32_t   | Divisible by block_ct_dim               | False                 |
  * | Template   | diagonal           | Diagonal packing (unused on Blackhole; must be false)          | bool       | false                                   | False                 |
  * | Template   | narrow_row         | Whether the provided input is narrow                           | bool       | true/false                              | False                 |
- * | Template   | row_num_datums     | Number of datums per row                                        | uint32_t   | >= 1                                    | False                 |
+ * | Template   | row_num_datums     | Number of datums per row                                        | uint32_t   | >= 1; <= 16 if narrow_row               | False                 |
  * | Template   | tile_dst_ct_offset | Compile-time offset of the tile index in DEST from which to pack | uint32_t | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
  * | Template   | dense              | Packs two 2-face tiles in a single 4-face region               | bool       | true/false                              | False (default false) |
  * | Template   | is_fp32_dest_acc_en | Whether DEST is in fp32 accumulation mode                     | bool       |                                         | False                 |

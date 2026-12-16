@@ -3,88 +3,21 @@
 
 """Checkpoint reading helpers shared by the TT loader (``tt/model_config.py``) and the torch reference.
 
-Quantized checkpoints are dequantized to bf16 at load time, so everything downstream sees the same
-plain ``<name>.weight`` keys and bf16 tensors as the bf16 checkpoint (the MoE router tensors stay fp32,
-see ``ROUTER_FP32_SUFFIXES``):
-
-* MXFP8 linears: ``<name>.weight`` (float8_e4m3fn ``[N, K]``) + ``<name>.weight_scale_inv``
-  (uint8 UE8M0 exponents ``[N, K/32]``, one per 32 consecutive K elements):
-  ``w = fp8 * 2^(e - 127)``.
-* NVFP4 routed experts (compressed-tensors ``nvfp4-pack-quantized``): ``<name>.weight_packed``
-  (uint8 ``[N, K/2]``, two E2M1 codes per byte, element ``2j`` in the low nibble and ``2j+1`` in the
-  high nibble) + ``<name>.weight_scale`` (float8_e4m3fn ``[N, K/16]``) + ``<name>.weight_global_scale``
-  (fp32 scalar): ``w = e2m1 * scale / global_scale``. ``input_global_scale`` is the activation scale
-  of the W4A4 kernels and is not needed for the weights.
+Quantized checkpoints (MXFP8 linears, NVFP4 routed experts) are dequantized to bf16 at load time by
+``models.common.quantized_checkpoint``, so everything downstream sees the same plain ``<name>.weight`` keys and bf16
+tensors as the bf16 checkpoint (the MoE router tensors stay fp32, see ``ROUTER_FP32_SUFFIXES``). This module holds
+what is MiniMax-M3's own: reading the text backbone, the router's fp32 tensors and the config checks.
 
 Pure torch (no ttnn) so host tests can import it.
 """
 
 from __future__ import annotations
 
-from typing import Callable, Iterable, Iterator
+from typing import Iterable
 
 import torch
 
-MXFP8_BLOCK_SIZE = 32
-NVFP4_GROUP_SIZE = 16
-
-# E2M1 code -> value; bit 3 is the sign.
-E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
-
-MXFP8_SCALE_SUFFIX = "weight_scale_inv"
-NVFP4_PACKED_SUFFIX = "weight_packed"
-NVFP4_SCALE_SUFFIX = "weight_scale"
-NVFP4_GLOBAL_SCALE_SUFFIX = "weight_global_scale"
-# Scale / auxiliary tensors that are consumed by dequantization (or unused) and never reach the model.
-AUX_SUFFIXES = (
-    MXFP8_SCALE_SUFFIX,
-    NVFP4_SCALE_SUFFIX,
-    NVFP4_GLOBAL_SCALE_SUFFIX,
-    "input_global_scale",
-)
-
-
-def dequant_mxfp8(weight: torch.Tensor, scale_inv: torch.Tensor, block_size: int = MXFP8_BLOCK_SIZE) -> torch.Tensor:
-    """float8_e4m3fn ``[N, K]`` + UE8M0 uint8 ``[N, K/block]`` -> bf16 ``[N, K]``."""
-    if weight.dtype != torch.float8_e4m3fn:
-        raise ValueError(f"MXFP8 weight must be float8_e4m3fn, got {weight.dtype}")
-    if scale_inv.dtype != torch.uint8:
-        raise ValueError(f"MXFP8 scale must be uint8 (UE8M0), got {scale_inv.dtype}")
-    n, k = weight.shape
-    if k % block_size or tuple(scale_inv.shape) != (n, k // block_size):
-        raise ValueError(f"MXFP8 scale shape {tuple(scale_inv.shape)} does not match weight {(n, k)} / {block_size}")
-    scale = torch.exp2(scale_inv.to(torch.float32) - 127.0).unsqueeze(-1)
-    out = weight.to(torch.float32).view(n, k // block_size, block_size) * scale
-    return out.view(n, k).to(torch.bfloat16)
-
-
-def unpack_e2m1(packed: torch.Tensor) -> torch.Tensor:
-    """uint8 ``[..., K/2]`` -> fp32 ``[..., K]`` (low nibble first)."""
-    if packed.dtype != torch.uint8:
-        raise ValueError(f"packed E2M1 must be uint8, got {packed.dtype}")
-    table = torch.tensor(E2M1_VALUES, dtype=torch.float32)
-    codes = torch.stack((packed & 0x0F, packed >> 4), dim=-1).flatten(-2)
-    return table[codes.long()]
-
-
-def dequant_nvfp4(
-    packed: torch.Tensor,
-    scale: torch.Tensor,
-    global_scale: torch.Tensor,
-    group_size: int = NVFP4_GROUP_SIZE,
-) -> torch.Tensor:
-    """uint8 ``[N, K/2]`` + float8_e4m3fn ``[N, K/group]`` + fp32 scalar -> bf16 ``[N, K]``."""
-    if scale.dtype != torch.float8_e4m3fn:
-        raise ValueError(f"NVFP4 block scale must be float8_e4m3fn, got {scale.dtype}")
-    if global_scale.numel() != 1:
-        raise ValueError(f"NVFP4 global scale must be a scalar, got shape {tuple(global_scale.shape)}")
-    n, k = packed.shape[0], packed.shape[1] * 2
-    if k % group_size or tuple(scale.shape) != (n, k // group_size):
-        raise ValueError(f"NVFP4 scale shape {tuple(scale.shape)} does not match weight {(n, k)} / {group_size}")
-    values = unpack_e2m1(packed).view(n, k // group_size, group_size)
-    block_scale = scale.to(torch.float32).unsqueeze(-1) / global_scale.to(torch.float32).reshape(())
-    return (values * block_scale).view(n, k).to(torch.bfloat16)
-
+from models.common.quantized_checkpoint import MXFP8_BLOCK_SIZE, NVFP4_GROUP_SIZE, iter_dequantized
 
 # MoE router tensors, kept fp32 on the host. The checkpoint stores both fp32 and the vendor routes in fp32:
 # the correction bias sits at ~10-37 with a spread of ~0.05, so bf16 (step 0.06-0.25 there) collapses it
@@ -106,45 +39,6 @@ def centered_correction_bias(bias: torch.Tensor) -> torch.Tensor:
     only ~0.008-0.03, more than the typical 4th-vs-5th expert gap."""
     bias = bias.to(torch.float32)
     return bias - bias.mean()
-
-
-def is_aux_key(key: str) -> bool:
-    """True for scale / activation-scale tensors that dequantization consumes."""
-    return key.rpartition(".")[2] in AUX_SUFFIXES
-
-
-def plain_key(key: str) -> str:
-    """The model-facing name of a checkpoint key (``x.weight_packed`` -> ``x.weight``)."""
-    base, _, suffix = key.rpartition(".")
-    return f"{base}.weight" if suffix == NVFP4_PACKED_SUFFIX else key
-
-
-def checkpoint_key_for(name: str, has: Callable[[str], bool]) -> str:
-    """The checkpoint key that holds model weight ``name`` (inverse of ``plain_key``)."""
-    if not has(name) and name.endswith(".weight"):
-        packed = name[: -len("weight")] + NVFP4_PACKED_SUFFIX
-        if has(packed):
-            return packed
-    return name
-
-
-def load_plain(key: str, get: Callable[[str], torch.Tensor]) -> torch.Tensor:
-    """Read checkpoint ``key`` (never an aux key) and return the model-facing tensor, dequantized to
-    bf16 when it is quantized. ``get`` reads any checkpoint key (its scales may live in another shard)."""
-    base = key.rpartition(".")[0] + "."
-    if key.endswith("." + NVFP4_PACKED_SUFFIX):
-        return dequant_nvfp4(get(key), get(base + NVFP4_SCALE_SUFFIX), get(base + NVFP4_GLOBAL_SCALE_SUFFIX))
-    tensor = get(key)
-    if tensor.dtype == torch.float8_e4m3fn:
-        return dequant_mxfp8(tensor, get(base + MXFP8_SCALE_SUFFIX))
-    return tensor
-
-
-def iter_dequantized(keys: Iterable[str], get: Callable[[str], torch.Tensor]) -> Iterator[tuple[str, torch.Tensor]]:
-    """Yield ``(plain_key, tensor)`` for every non-aux key in ``keys``, one tensor at a time."""
-    for key in keys:
-        if not is_aux_key(key):
-            yield plain_key(key), load_plain(key, get)
 
 
 def read_text_backbone(weights_path, weight_map: dict, shards: Iterable[str], prefix: str = "language_model.") -> dict:
@@ -330,7 +224,8 @@ def check_supported_sparse_attention(sparse_cfg, text_cfg=None) -> None:
 
 
 def check_supported_quantization(quant_cfg) -> None:
-    """Reject checkpoint quantization formats ``load_plain`` does not decode. None = a bf16 checkpoint."""
+    """Reject checkpoint quantization formats ``models.common.quantized_checkpoint`` does not decode. None = a bf16
+    checkpoint."""
     if quant_cfg is None:
         return
     get = _getter(quant_cfg)
