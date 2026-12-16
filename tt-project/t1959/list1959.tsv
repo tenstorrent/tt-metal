@@ -1,0 +1,42 @@
+v-long-f4-unshifted-s43	clips/e1956a/wav/v18u-s43.npy	work/measures-e1956a.jsonl	v18u-s43	voice	43	4	long	voice unshifted, pictures offset
+v-long-f4-unshifted0-s43	clips/e1956b/wav/v18u0-s43.npy	work/measures-e1956b.jsonl	v18u0-s43	voice	43	4	long	voice unshifted, pictures not offset
+v-long-f4-unshifted-s46	clips/e1956a/wav/v18u-s46.npy	work/measures-e1956a.jsonl	v18u-s46	voice	46	4	long	voice unshifted, pictures offset
+v-long-f4-unshifted0-s46	clips/e1956b/wav/v18u0-s46.npy	work/measures-e1956b.jsonl	v18u0-s46	voice	46	4	long	voice unshifted, pictures not offset
+v-long-f4-rolled-s42	clips/e1949b/wav/v18-s42.npy	work/measures-e1949b.jsonl	v18-s42	voice	42	4	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f8-rolled-s42	clips/e1949c/wav/v18f8-s42.npy	work/measures-e1949c.jsonl	v18f8-s42	voice	42	8	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f4-rolled-s43	clips/e1949b/wav/v18-s43.npy	work/measures-e1949b.jsonl	v18-s43	voice	43	4	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f8-rolled-s43	clips/e1949c/wav/v18f8-s43.npy	work/measures-e1949c.jsonl	v18f8-s43	voice	43	8	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f4-rolled-s44	clips/e1949b/wav/v18-s44.npy	work/measures-e1949b.jsonl	v18-s44	voice	44	4	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f8-rolled-s44	clips/e1949c/wav/v18f8-s44.npy	work/measures-e1949c.jsonl	v18f8-s44	voice	44	8	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f4-rolled-s45	clips/e1949b/wav/v18-s45.npy	work/measures-e1949b.jsonl	v18-s45	voice	45	4	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f8-rolled-s45	clips/e1949c/wav/v18f8-s45.npy	work/measures-e1949c.jsonl	v18f8-s45	voice	45	8	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f4-rolled-s46	clips/e1949b/wav/v18-s46.npy	work/measures-e1949b.jsonl	v18-s46	voice	46	4	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f8-rolled-s46	clips/e1949c/wav/v18f8-s46.npy	work/measures-e1949c.jsonl	v18f8-s46	voice	46	8	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f4-rolled-s47	clips/e1949b/wav/v18-s47.npy	work/measures-e1949b.jsonl	v18-s47	voice	47	4	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f8-rolled-s47	clips/e1949c/wav/v18f8-s47.npy	work/measures-e1949c.jsonl	v18f8-s47	voice	47	8	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f4-rolled-s52	clips/e1949b/wav/v18-s52.npy	work/measures-e1949b.jsonl	v18-s52	voice	52	4	long	task 1949's clip (voice rolled, pictures offset)
+v-long-f8-rolled-s52	clips/e1949c/wav/v18f8-s52.npy	work/measures-e1949c.jsonl	v18f8-s52	voice	52	8	long	task 1949's clip (voice rolled, pictures offset)
+v-short-f8-s42	clips/e1946c/wav/1p-af-s42.npy	work/measures-e1946c.jsonl	1p-af-s42	voice	42	8	short	task 1946's 1p-af (blx04)
+v-vd-f8-s42	clips/e1946vd/wav/1p-af-s42.npy	work/measures-e1946vd.jsonl	1p-af-s42	voice	42	8	vd	task 1946's 1p-af, prompt with a voice description
+p-long-f4-s42	clips/e1949b/wav/p1-s42.npy	work/measures-e1949b.jsonl	p1-s42	plain	42	4	long	no voice
+p-long-f8-s42	clips/e1949a/wav/p1-s42.npy	work/measures-e1949a.jsonl	p1-s42	plain	42	8	long	no voice
+v-short-f8-s43	clips/e1946c/wav/1p-af-s43.npy	work/measures-e1946c.jsonl	1p-af-s43	voice	43	8	short	task 1946's 1p-af (blx04)
+v-vd-f8-s43	clips/e1946vd/wav/1p-af-s43.npy	work/measures-e1946vd.jsonl	1p-af-s43	voice	43	8	vd	task 1946's 1p-af, prompt with a voice description
+p-long-f4-s43	clips/e1949b/wav/p1-s43.npy	work/measures-e1949b.jsonl	p1-s43	plain	43	4	long	no voice
+p-long-f8-s43	clips/e1949a/wav/p1-s43.npy	work/measures-e1949a.jsonl	p1-s43	plain	43	8	long	no voice
+v-short-f8-s44	clips/e1946c/wav/1p-af-s44.npy	work/measures-e1946c.jsonl	1p-af-s44	voice	44	8	short	task 1946's 1p-af (blx04)
+v-vd-f8-s44	clips/e1946vd/wav/1p-af-s44.npy	work/measures-e1946vd.jsonl	1p-af-s44	voice	44	8	vd	task 1946's 1p-af, prompt with a voice description
+p-long-f4-s44	clips/e1949b/wav/p1-s44.npy	work/measures-e1949b.jsonl	p1-s44	plain	44	4	long	no voice
+p-long-f8-s44	clips/e1949a/wav/p1-s44.npy	work/measures-e1949a.jsonl	p1-s44	plain	44	8	long	no voice
+p-long-f4-s45	t1959/wav/p1f4-s45.npy	-	-	plain	45	4	long	no voice
+p-long-f8-s45	t1959/wav/p1f8-s45.npy	-	-	plain	45	8	long	no voice
+p-long-f4-s46	t1959/wav/p1f4-s46.npy	-	-	plain	46	4	long	no voice
+p-long-f8-s46	t1959/wav/p1f8-s46.npy	-	-	plain	46	8	long	no voice
+p-long-f4-s47	t1959/wav/p1f4-s47.npy	-	-	plain	47	4	long	no voice
+p-long-f8-s47	t1959/wav/p1f8-s47.npy	-	-	plain	47	8	long	no voice
+p-short-f4-s42	t1959/wav/p1sf4-s42.npy	-	-	plain	42	4	short	no voice
+p-short-f4-s43	t1959/wav/p1sf4-s43.npy	-	-	plain	43	4	short	no voice
+p-short-f4-s44	t1959/wav/p1sf4-s44.npy	-	-	plain	44	4	short	no voice
+p-short-f4-s45	t1959/wav/p1sf4-s45.npy	-	-	plain	45	4	short	no voice
+p-short-f4-s46	t1959/wav/p1sf4-s46.npy	-	-	plain	46	4	short	no voice
+p-short-f4-s47	t1959/wav/p1sf4-s47.npy	-	-	plain	47	4	short	no voice
