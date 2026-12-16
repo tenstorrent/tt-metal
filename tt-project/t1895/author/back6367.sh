@@ -26,6 +26,8 @@ stopped=$(pst)
 moved=$(timeout 100 $RSH $A "cd $D && mkdir -p aside-30threads && tail -1 run.log | cut -c1-120 > aside-30threads/LAST-LINE && for f in forward0?.pt blockstate-f?-b??.pt blockstate-f?-b??.pt.sha256; do [ -e \$f ] && mv \$f aside-30threads/; done; echo 'ex2 seed 46: forward 1 from block 46 on (and what followed) was computed with 30 loop threads, 2026-12-15 15:37 to $stopped (order 6367). Not shown equal to 15 threads: kept here, labelled, not used for the reference.' > aside-30threads/README; ls aside-30threads | tr '\n' ' '; ln $K/$F $F && echo '$H  $F' > $F.sha256 && sha256sum -c --quiet $F.sha256 && echo IN-PLACE" < /dev/null)
 say "aside: $moved"
 grep -q IN-PLACE <<< "$moved" || { say "STOP: the 15-thread state is not in place on $A: ex2 s46 runs nowhere, start it by hand"; exit 6; }
+# run.log is appended: the line of the earlier start from block 45 (the 30-thread run) is in it already, so count
+n0=$(timeout 40 $RSH $A "grep -c 'forward 1: goes on after block 45 from $F' $D/run.log" < /dev/null | grep -E '^[0-9]+$' | tail -1); n0=${n0:-0}
 ok=0
 for i in 1 2 3; do
   $TTP detach --remote $A --dir $T/detach $NAME -- env CPUS=17-31 THREADS=15 LOOP_THREADS=0 bash $T/bin/chain1895a.sh ex2 46 < /dev/null 2>&1 | head -4
@@ -37,7 +39,8 @@ done
 good=""
 for i in $(seq 40); do
   sleep 15
-  lines=$(timeout 40 $RSH $A "grep -E 'render: ' $T/detach/$NAME.log | tail -1; grep -E 'forward 1: goes on after block 45 from $F|STOP|Traceback|not used' $D/run.log | tail -3" < /dev/null) || continue
+  lines=$(timeout 40 $RSH $A "grep -E 'render: ' $T/detach/$NAME.log | tail -1; grep -E 'forward 1: goes on after block 45 from $F|STOP|Traceback|not used' $D/run.log | tail -3; echo N=\$(grep -c 'forward 1: goes on after block 45 from $F' $D/run.log)" < /dev/null) || continue
+  n1=$(grep -oE '^N=[0-9]+' <<< "$lines" | tail -1 | cut -c3-); [ "${n1:-0}" -gt "$n0" ] || continue
   grep -q "goes on after block 45 from $F (tensor sha256 $TS" <<< "$lines" && { good=$(tr '\n' ' ' <<< "$lines" | cut -c1-500); break; }
 done
 [ -n "$good" ] || { say "STOP: no line that it goes on after block 45 within 10 min: look at $A:$D/run.log (alive: $(alive))"; exit 5; }
