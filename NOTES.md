@@ -53,12 +53,33 @@ Kit: `/home/smarton/fasth3/data/t1951/job` (copied from t1942's, read only there
   `/mnt/raid/smarton/fasth3-c21u08` (tree-c43101b15110, build-91b739f8f40b, t1946/in, env/c21.env).
   At 01:36 PST task 1946's job 234 running. Kernel cache `t1946/cache/jit-91b739f8f40b` 353 MB.
 
+## Orders that changed the plan (01:36 PST)
+
+- Order 6516 (the owner's word via the owner's agent): jobs go to yyz2-c21u08 first; blx04 only
+  while c21u08's broker has a job running or waiting (blx04's worker reloads until about 03:30 PST).
+- The kernel cache there is cold for my driver: one warm-up job first (both processes, untimed clips
+  only), then the timed job with floor off and floor on in the same job (`BROKER_BOX_QUIET=1`).
+  If both arms do not fit 600 s: each off/on pair in one job, further seeds in further jobs.
+- Obligation o973 (order 6511: do not serialize speed work on blx04): this task owes progress
+  (`ttp obligation progress o973 "<evidence>"`) and a receipt once my rows are in. The staging is
+  task 1946's; I only add `/mnt/raid/smarton/fasth3-c21u08/t1951` (keep /mnt/raid at 150 G free).
+
+## c21u08 body plan
+
+`job1951c.sh` modelled on `tt-project/t1946/c21/job1946c.sh` (same env -i launch, stop path, checks):
+Q=$T/t1951, inputs read from $T/t1946/in and $T/t1946/env/c21.env (read only), own kernel cache
+$T/t1951/cache/jit-91b739f8f40b (seeded by a CPU copy of t1946's, 353 MB). Two processes in one
+job: `off` (T1951_FLOOR=0) then `on` (T1951_FLOOR=1). Sent with
+`templates/broker-box/send.sh run yyz2-c21u08 1951 <tag> 570 "<what>" -- bash $Q/job/job1951c.sh ...`.
+
 ## State
 
 - 01:37 PST: kit copied and renamed, not yet edited. No job sent. No tree change.
+- 01:42 PST: pass line committed (9eef787f1870). Kit files still to write; nothing on c21u08 yet.
 
 ## Next step
 
-Edit `drive1951.py` (blocks, floor override, serve ladder for plain, `packed sequence` in KEEP, key
-planes), write the job body and sender for the box that starts sooner, send the one job (at most
-570 s, preemptable), hand off waiting on it.
+Edit `/home/smarton/fasth3/data/t1951/job/drive1951.py` (blocks, floor override, serve ladder for
+plain, `packed sequence` in KEEP, key planes), write `job1951c.sh` and the sender, stage
+`$T/t1951` on c21u08, run the body's `check` mode, send warm-up then timed job detached, hand off
+waiting on the sender.
