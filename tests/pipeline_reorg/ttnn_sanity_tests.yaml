@@ -127,7 +127,7 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 42
+      timeout: 48
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -198,7 +198,7 @@
     bh_p100:
       timeout: 50
     bh_p150b_civ2:
-      timeout: 62
+      timeout: 53
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -271,7 +271,7 @@
     bh_p100:
       timeout: 15
     bh_p150b_civ2:
-      timeout: 17
+      timeout: 16
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -304,7 +304,7 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 48
+      timeout: 52
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
