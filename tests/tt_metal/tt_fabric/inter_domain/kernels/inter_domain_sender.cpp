@@ -13,23 +13,13 @@
 #define MALFORMED 0
 #endif
 
-// Hold number `n` (from 1), where `hold` is not null: `n` stored in hold[0], then a wait until the host stores `n` or
-// more in hold[1].
-void wait_for_release(volatile tt_l1_ptr uint32_t* hold, uint32_t n) {
-    if (hold == nullptr) {
-        return;
-    }
-    hold[0] = n;
-    noc_semaphore_wait_min(&hold[1], n);
-}
-
 // To each destination in turn over one connection, its own data, by the route to the target chip:
 //   0: the cable's own connection, on the exit chip
 //   1: a router's on the exit chip's mesh, to the exit chip and out the cable (its direction bit)
 //   2: a router's toward the exit chip's mesh, which routes the rest by the packet's domain exit
 //   3: a unicast inside one domain, with the final destination as the target and no cable override
 // Test hooks, each off at address 0: after each data packet it publishes, the run's count of them into `progress`;
-// a hold (wait_for_release) before each request but the first and before the close.
+// a hold before each request but the first and before the close.
 void kernel_main() {
     size_t i = 0;
     const uint32_t src_addr = get_arg_val<uint32_t>(i++);
@@ -67,8 +57,9 @@ void kernel_main() {
     uint32_t holds = 0;
     uint32_t published = 0;
     for (uint32_t d = 0; d < num_dsts; d++) {
-        if (d != 0) {
-            wait_for_release(hold, ++holds);
+        if (d != 0 && hold != nullptr) {
+            hold[0] = ++holds;
+            noc_semaphore_wait_min(&hold[1], holds);
         }
         const size_t a = dsts + d * 5;
         const uint32_t dst_x = get_arg_val<uint32_t>(a);
@@ -98,6 +89,9 @@ void kernel_main() {
             }
         }
     }
-    wait_for_release(hold, ++holds);
+    if (hold != nullptr) {
+        hold[0] = ++holds;
+        noc_semaphore_wait_min(&hold[1], holds);
+    }
     sender.close();
 }
