@@ -53,7 +53,7 @@ PCC_THRESHOLD = 0.999
 SCALE_TOL = 0.01
 CHUNK_GLOBAL = PREFILL_CHUNK_TOKENS
 CHUNK_GLOBAL_4X4 = 2560
-K31_DFLASH2_DEFAULT = "/mnt/weka/model-cache/scratch/aling/moonshotai/Kimi-K3.1-Dflash2-Preview"
+K31_DFLASH2_DEFAULT = "/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3.1-Dflash2-Preview"
 TRACE_REGION_SIZE = 64 * 1024 * 1024
 
 

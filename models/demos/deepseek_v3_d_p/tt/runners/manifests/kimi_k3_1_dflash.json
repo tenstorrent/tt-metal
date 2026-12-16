@@ -13,7 +13,7 @@
     "PREFILL_USE_TRACE": "1",
     "PREFILL_TP_SHARD_KV": "1",
     "PREFILL_DFLASH": "1",
-    "DFLASH_HF_MODEL": "/mnt/weka/model-cache/scratch/aling/moonshotai/Kimi-K3.1-Dflash2-Preview",
+    "DFLASH_HF_MODEL": "/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3.1-Dflash2-Preview",
     "TT_PREFILL_CHUNK_TIMEOUT_SECONDS": "10"
   }
 }

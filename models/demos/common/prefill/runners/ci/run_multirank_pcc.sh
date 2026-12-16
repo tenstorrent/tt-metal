@@ -375,7 +375,7 @@ case "${MODEL}" in
     K31_CHECKPOINT="${PREFILL_HF_MODEL:-/mnt/weka/model-weights/llm/moonshotai/Kimi-K3.1-Pro-dequantized}"
     RUNNER_ENV="export PREFILL_HF_MODEL=$(printf %q "${K31_CHECKPOINT}"); export LOGURU_LEVEL=ERROR;"
     if [ "${DFLASH}" = 1 ]; then
-      K31_DFLASH_CHECKPOINT="${DFLASH_HF_MODEL:-/mnt/weka/model-cache/scratch/aling/moonshotai/Kimi-K3.1-Dflash2-Preview}"
+      K31_DFLASH_CHECKPOINT="${DFLASH_HF_MODEL:-$(manifest_env DFLASH_HF_MODEL)}"
       RUNNER_ENV+=" export DFLASH_HF_MODEL=$(printf %q "${K31_DFLASH_CHECKPOINT}");"
       PRODUCER_ENV+=" export DFLASH_HF_MODEL=$(printf %q "${K31_DFLASH_CHECKPOINT}");"
     fi

@@ -876,9 +876,10 @@ class MultirankPccHarnessTests(unittest.TestCase):
         runner = self.one_record(records, "runner")["env"]
         self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/kimi_k3_1_dflash.json"))
         self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
-        self.assertIn("DFLASH_HF_MODEL", runner)
+        checkpoint = json.loads((REPO / MANIFESTS / "kimi_k3_1_dflash.json").read_text())["env"]["DFLASH_HF_MODEL"]
+        self.assertEqual(runner["DFLASH_HF_MODEL"], checkpoint)
         producer = self.one_record(records, "producer")["env"]
-        self.assertIn("DFLASH_HF_MODEL", producer)
+        self.assertEqual(producer["DFLASH_HF_MODEL"], checkpoint)
         self.assertEqual(producer["PREFILL_DFLASH_PCC"], "0.85")
         self.assertEqual(producer["PREFILL_DFLASH_PCC_TOKENS"], "8192")
         self.assertEqual(len([r for r in records if r["kind"] == "dflash_table_check"]), 1)

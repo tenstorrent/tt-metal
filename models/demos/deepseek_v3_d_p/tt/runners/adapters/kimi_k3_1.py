@@ -57,9 +57,8 @@ class KimiK31Adapter(KimiK3Adapter):
     # config.json and publishes its one 576-wide latent cache as table config "dflash_latent", after the four
     # model configs, on layers 93..97.
     #
-    # Opt-in twice over: PREFILL_DFLASH=1 AND a checkpoint in DFLASH_HF_MODEL. No default checkpoint, on purpose:
-    # K3's (Kimi-K3-DSpark) was trained against K3 and would build against K3.1 without complaint (93 x 7168
-    # both), and the preview drafter sits in a personal scratch directory.
+    # Require an explicit DFLASH_HF_MODEL with PREFILL_DFLASH=1. The DFlash2 manifest supplies it.
+    # Inheriting K3's DSpark checkpoint would silently load a drafter trained against a different model.
     supports_dflash = True
     # Packed forwards (K3's supports_packed_forward, inherited). Each DSA layer runs its own indexer per chunk
     # (index-key write and top-k against that chunk's slot and prefix) inside TtKimiK3Block.forward_packed. No

@@ -704,10 +704,13 @@
     )
 
     k31_dflash2_4x4() (
-      export DFLASH_HF_MODEL=/mnt/weka/model-cache/scratch/aling/moonshotai/Kimi-K3.1-Dflash2-Preview
+      export DFLASH_HF_MODEL=/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3.1-Dflash2-Preview
       # The binding generator also needs torch from the runner's Python environment.
       timeout -k 2m 15m mpirun --bind-to none --pernode --tag-output bash -lc '
         export OMP_NUM_THREADS=$(nproc)
+        for file in config.json model.safetensors; do
+          [[ -r "$DFLASH_HF_MODEL/$file" ]] || { echo "Cannot read $DFLASH_HF_MODEL/$file" >&2; exit 1; }
+        done
         exec models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- \
           models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla.py \
           models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_trace.py \
