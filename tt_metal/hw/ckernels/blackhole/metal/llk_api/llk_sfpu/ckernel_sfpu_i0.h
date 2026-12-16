@@ -29,17 +29,6 @@ struct I0Series {
     static constexpr float A11 = 1.50E-22f;
 };
 
-// Whether calculate_i0 advances dest from its second SFPSTORE through ADDR_MOD_6 or with a separate
-// dest increment per row pair. A throttled matmul (MM_THROTTLE > 0) programs ADDR_MOD_6 for its own
-// MOP, and the fused-activation matmul / conv kernels run matmul_block and the activation back to back
-// without re-running either init, so in a kernel built with MM_THROTTLE calculate_i0 leaves
-// ADDR_MOD_6 alone.
-#if defined(MM_THROTTLE) && MM_THROTTLE > 0
-constexpr bool I0_STORE_INCR = false;
-#else
-constexpr bool I0_STORE_INCR = true;
-#endif
-
 inline void i0_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 /**
@@ -47,19 +36,16 @@ inline void i0_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
  *        two rows per trip so the second row's SFPMADs fill the first row's dependency stalls.
  *        A11..A9 stay in LREGs across the loop, A5..A3 come from vConstFloatPrgm0-2.
  * @tparam ITERATIONS: Dest rows to process; must be even.
- * @note The body programs vConstFloatPrgm0-2 (= A5, A4, A3) and, unless built with MM_THROTTLE,
- *       ADDR_MOD_6 (dest.incr = 4, two sfpi rows) itself, and restores the dest.incr = 2 invariant on exit.
+ * @note The body programs vConstFloatPrgm0-2 (= A5, A4, A3) itself. Both stores go through ADDR_MOD_6
+ *       (dest += 2, one sfpi row, the Blackhole SFPU invariant), which advances dest two rows per trip.
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_i0() {
-    static_assert(ITERATIONS % 2 == 0, "calculate_i0 processes two rows per trip");
+    constexpr int ROWS_PER_TRIP = 2;
+    static_assert(ITERATIONS % ROWS_PER_TRIP == 0, "calculate_i0 processes two rows per trip");
     const vFloat a11 = I0Series::A11;
     const vFloat a10 = I0Series::A10;
     const vFloat a9 = I0Series::A9;
-    // The paired SFPSTORE selects ADDR_MOD_6 directly (Blackhole SFPSTORE carries a 3-bit addr-mod index).
-    if constexpr (I0_STORE_INCR) {
-        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
-    }
     vConstFloatPrgm0 = I0Series::A5;
     vConstFloatPrgm1 = I0Series::A4;
     vConstFloatPrgm2 = I0Series::A3;
@@ -67,7 +53,7 @@ inline void calculate_i0() {
     // Not unrolled: sfpi rolls an unrolled body into the replay buffer from slot 0, and the body
     // is long enough to reach the FPU half [16, 32) that the matmul MOP replays (math::replay_buf_offset).
 #pragma GCC unroll 0
-    for (int d = 0; d < ITERATIONS; d += 2) {
+    for (int d = 0; d < ITERATIONS; d += ROWS_PER_TRIP) {
         vFloat in0 = dst_reg[0];
         vFloat in1 = dst_reg[1];
         vFloat t0 = in0 * in0;
@@ -97,18 +83,8 @@ inline void calculate_i0() {
         a = I0Series::A1;
         r0 = r0 * t0 + a;
         r1 = r1 * t1 + a;
-        dst_reg[0] = r0 * t0 + I0Series::A0;
-        if constexpr (I0_STORE_INCR) {
-            dst_reg[1].mode(ADDR_MOD_6) = r1 * t1 + I0Series::A0;
-        } else {
-            dst_reg[1] = r1 * t1 + I0Series::A0;
-            dst_reg += 2;
-        }
-    }
-
-    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
-    if constexpr (I0_STORE_INCR) {
-        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
+        dst_reg[0].mode(ADDR_MOD_6) = r0 * t0 + I0Series::A0;
+        dst_reg[0].mode(ADDR_MOD_6) = r1 * t1 + I0Series::A0;
     }
 }
 

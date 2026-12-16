@@ -35,8 +35,10 @@ ALWI void i0_tile(uint32_t idst) {
  * (vConstFloatPrgm0-2), loaded here; other SFPU inits may overwrite them, so call
  * i0_tile_init again before i0_tile after them. The dest stride comes from the ADDR_MOD_6
  * invariant: calculate_i0 sets the slot at entry and restores the invariant at exit.
- * On Blackhole i0_tile programs its constants and ADDR_MOD_6 itself, so no re-init is needed; it
- * overwrites vConstFloatPrgm0-2, so an op that relies on them must re-run its init after i0_tile.
+ * On Blackhole i0_tile programs vConstFloatPrgm0-2 itself and leaves ADDR_MOD_6 at the invariant,
+ * so no re-init is needed solely to restore that state. Still call i0_tile_init after operations that
+ * change common SFPU control state. i0_tile overwrites vConstFloatPrgm0-2, so an op that relies on
+ * them must re-run its init after i0_tile.
  */
 ALWI void i0_tile_init() { MATH(SFPU_UNARY_INIT(i0)); }
 }  // namespace ckernel
