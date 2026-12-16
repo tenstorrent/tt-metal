@@ -287,3 +287,31 @@ Box-hours: send.sh and the chain each booked jobs a1, b1 and c1: task 1940's dev
   The FastH3 entry on yyz2-c31u02 is task 1895's: never release it.
 - The wait: `bash tt-project/t1940/probe1940.sh <epoch of the latest wake> [tiny]` (restart counters, watcher ended,
   blx04 restarted, full decode home, tiny done).
+
+### 18:55 PST 12-15: run 7736: the recipe run was killed three times for memory; fixed, forward 1 runs since 18:44 PST
+- Tiny try-out (7 latent frames, 4 threads on cores 36-39) ran through 3 small forwards, the upscale and the full-size
+  forward: done 18:38:26 PST, latents home (`rec/tiny/`), forward seconds [175.6, 105.4, 137.3] + [164.5]. The plumbing
+  works. Its cores are free (well before Quad's 19:00 PST hold).
+- `rec-s42-r1..r3` (18:28:00, 18:33:30, 18:39:16 PST): rc 137 about 90 s after each start. Cause: `--split-attn`
+  (ComfyUI `attention_split`, comfy/ldm/modules/attention.py:423-444) sizes its slices from the free memory (481 G of
+  566 G), so the first forward of 32,256 tokens asked for over 400 G and the kernel killed it (no OOM exception on CPU;
+  memory pressure in /proc/pressure/memory). Fix: `bean/rec1940.sh` passes `--split-attn` only with `SPLIT=1`; the
+  default is ComfyUI's own CPU attention (`attention_sub_quad`, at most 4096 queries a slice), as task 1495 ran its
+  10 s clip (140 G peak). Staged 18:42 PST (`stage1940r.sh yyz2-c21u08`, 12 files ok).
+- `rec-s42-r4`: started 18:44:33 PST by the same watcher (pid 1019360; `watchrec.stop` was set and removed inside one
+  sleep), python pid 2125568, CPUS 4-31, 28 threads, nice 19. "p1 forward 1: block 1/50 at 88 s", peak 142.9 G,
+  363-399 G available. `STARTS-s42` has 4 lines of 8 (kept: truncating would reuse the names r1.. on the box).
+- The console line of the upscaler ("回退插值：该权重不含学习型支路（旧权重）") is the authors' code saying this weights
+  file has no learned PixelShuffle branch for 1.5x, so the middle resize is bilinear on features: the authors' own
+  behaviour with this file, the same file and path the device recipe ports. Not a deviation of this run.
+- `pcc1940.py REF_DIR DEV_DIR [--tail N]`: device against reference per stage (after forward 1, after forward 2, small
+  pass end, after the upscale, final), PCC overall, per channel and on the last N latent frames. Self-check passes
+  (device rows of the small pass against the device's upscale input: 1.0). Run on blx04 as
+  `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1940/pcc1940.py
+  /home/smarton/fasth3/data/t1940/rec/s42 /home/smarton/fasth3/data/t1940/c21/out/s42c/lat/base-s42-f243-jc1-c1`.
+  Caveat: the reference's "state into forward n" is ComfyUI's `x` at the model call; check on the first pair that it
+  is on the same scale as the device's "before n" rows (per-channel PCC is blind to scale, rms_diff is not).
+- Full decode of the device latents on yyz2-c31u02: pid 735547, running since 17:34:33 PST (at the tail's rate about
+  6,850 s: ends about 19:30 PST; told for 21:00 PST). Both watchers alive (pids 1019360, 3886772).
+- Disk: yyz2-c21u08 /mnt/raid 220 G free (mine 4 G + 6 G; task 1936's 12 G + 38 G, all go when the run ends);
+  yyz2-c31u02 187 G free after the text encoder's removal.

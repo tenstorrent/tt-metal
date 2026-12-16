@@ -43,7 +43,10 @@ if [ "$NOISE" = device ]; then
     cp "$T/in/noise/$f" "$out/$f.part" && mv "$out/$f.part" "$out/$f" || { say "no in/noise/$f"; exit 6; }
   done
 fi
-common="--comfy $T/comfyui --up-code $T/code --out $out --threads $THREADS --split-attn ${EXTRA:-}"
+# Attention: ComfyUI's default on CPU (attention_sub_quad: at most 4096 queries a slice, memory bounded; task 1495 ran
+# the 10 s clip with it at 140 GB peak). SPLIT=1 adds --split-attn (attention_split): it sizes its slices from the free
+# memory and, on CPU, where no OOM exception comes, the kernel kills the run (rec-s42-r1..r3, rc 137 after 90 s).
+common="--comfy $T/comfyui --up-code $T/code --out $out --threads $THREADS $([ "${SPLIT:-0}" = 1 ] && echo --split-attn) ${EXTRA:-}"
 py() { (cd / && run env OMP_NUM_THREADS="$THREADS" MKL_NUM_THREADS="$THREADS" REF1940_SAVE_EVERY="${SAVE_EVERY:-900}" "$PY" -I -B "$T/code/ref1940.py" $common "$@"); }
 t0=$(date +%s)
 case $cmd in
