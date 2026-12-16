@@ -768,13 +768,24 @@ ttnn::Tensor reshape_dispatch(
                                                                 logical_shape, tile.get_height(), tile.get_width()) ||
                                             padded_shape == default_tile_padded_shape(logical_shape);
         const auto default_padded_shape = default_tile_padded_shape(tensor_shape);
-        if (default_output_padding && tensor.padded_shape() != default_padded_shape) {
+        // Two reshapes keep their view: one that only regroups unpadded leading dims and keeps the last two dims,
+        // whose pages are already in order, and one that changes the volume, which asks for the padding pages.
+        // A reshape to the same shape still rebuilds: it is how with_default_tile_padding normalizes a tensor.
+        bool regroups_leading_dims = logical_shape != tensor_shape && logical_shape.rank() >= 2 &&
+                                     tensor_shape.rank() >= 2 && shape_last_dim == tensor_shape_last_dim &&
+                                     shape_second_last_dim == tensor_shape_second_last_dim;
+        for (int i = 0; regroups_leading_dims && i < static_cast<int>(tensor_shape.rank()) - 2; ++i) {
+            regroups_leading_dims = tensor.padded_shape()[i] == tensor_shape[i];
+        }
+        const bool changes_volume = logical_shape.volume() != tensor_shape.volume();
+        if (default_output_padding && tensor.padded_shape() != default_padded_shape && !regroups_leading_dims &&
+            !changes_volume) {
             // tilize_with_val_padding takes neither bfloat4_b nor an 8-bit integer: bfloat4_b goes through bfloat16,
-            // and an 8-bit integer through the 32-bit integer of its sign, which holds every value exactly.
+            // and an 8-bit integer through INT32, which holds every value exactly (Quasar's typecast has no UINT32
+            // output, so UINT8 does not go through UINT32).
             const bool int8 = tensor.dtype() == DataType::UINT8 || tensor.dtype() == DataType::INT8;
             const DataType rebuild_dtype = tensor.dtype() == DataType::BFLOAT4_B ? DataType::BFLOAT16
-                                           : tensor.dtype() == DataType::UINT8   ? DataType::UINT32
-                                           : tensor.dtype() == DataType::INT8    ? DataType::INT32
+                                           : int8                                ? DataType::INT32
                                                                                  : tensor.dtype();
             const Tensor widened =
                 rebuild_dtype != tensor.dtype()
