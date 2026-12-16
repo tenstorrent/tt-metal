@@ -45,6 +45,8 @@ metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& o
         input_cb_required_pages = input.padded_shape()[-1] / tile_shape[1];
         work_units_to_split /= tile_shape[0];
     }
+    // The cores in core_group_1 each take work_per_core_group_1 blocks. The
+    // cores in core_group_2 each take work_per_core_group_2 blocks, one fewer.
     const auto [num_cores, all_cores, core_group_1, core_group_2, work_per_core_group_1, work_per_core_group_2] =
         split_work_to_cores(grid, work_units_to_split);
 
