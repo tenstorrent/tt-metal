@@ -846,3 +846,40 @@ def test_logaddexp_ops_block_float(device, ttnn_function, ttnn_dtype, pcc):
 
     assert torch.isfinite(tt_out).all(), f"{ttnn_function.__name__} on {ttnn_dtype} returned a non-finite value"
     assert ttnn.pearson_correlation_coefficient(z_torch, tt_out) >= pcc
+
+
+@pytest.mark.parametrize("ttnn_function", [ttnn.add, ttnn.subtract, ttnn.rsub])
+@pytest.mark.parametrize("other_dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("fp32_first", [True, False])
+@pytest.mark.parametrize("other_shape", [(1, 1, 32, 64), (1, 1, 1, 64), (1, 1, 32, 1), (1, 1, 1, 1)])
+def test_add_sub_fp32_with_narrow_float_is_exact(device, ttnn_function, other_dtype, fp32_first, other_shape):
+    # The float32 operand must keep all 23 mantissa bits when the other operand is a narrower float.
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 32, 64) * 10
+    y = (torch.randn(other_shape) * 10).to(torch.bfloat16)
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    ty = ttnn.from_torch(y, dtype=other_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    y = ttnn.to_torch(ty).float()
+    a, b, ta, tb = (x, y, tx, ty) if fp32_first else (y, x, ty, tx)
+
+    out = ttnn.to_torch(ttnn_function(ta, tb, dtype=ttnn.float32))
+
+    ref = ttnn.get_golden_function(ttnn_function)(a, b)
+    assert torch.equal(out, ref), f"{(out != ref).sum().item()} of {ref.numel()} elements differ"
+
+
+@pytest.mark.parametrize("a_val", [2.25 + 2.0**-11, 100.0 + 2.0**-10, 1.0 + 2.0**-20])
+def test_compare_fp32_with_bf16_is_exact(device, a_val):
+    # a differs from b only below bfloat16's precision, so a > b and a != b.
+    a = torch.full((1, 1, 32, 32), a_val)
+    b = a.to(torch.bfloat16)
+    ta = ttnn.from_torch(a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    tb = ttnn.from_torch(b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    b = b.float()
+
+    for ttnn_function in [ttnn.eq, ttnn.ne, ttnn.gt, ttnn.lt, ttnn.ge, ttnn.le]:
+        golden = ttnn.get_golden_function(ttnn_function)
+        for x, y, tx, ty in [(a, b, ta, tb), (b, a, tb, ta)]:
+            out = ttnn.to_torch(ttnn_function(tx, ty, dtype=ttnn.float32))
+            ref = golden(x, y).float()
+            assert torch.equal(out, ref), f"{ttnn_function.__name__}: got {out[0, 0, 0, 0].item()}"
