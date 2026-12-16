@@ -42,3 +42,8 @@
 ## 12:48 PST (run 8062)
 - fl6 withdrawn (12:42 update). Its blx04 job j4 (job 178) ran anyway: unset 8.935 / =1 9.149 / =0 9.769 s, unset==on yes, 0 misses. Commit 55e58787eb09 stays on this branch only, never pushed.
 - Still open: CPU motion rows of fl10p4, st6, fl15 (list-motion-a, 22 clips, started 12:44 PST on yyz2-d26u08, about 30-45 min). All three within 0.002 of a bar: wait for them, then land each alone. Land branch ttp/t1991-land-fl10p4 (a3df64bf2cb3) has checks rc 0. Probe: tt-project/t1991/wait2.sh (fl6 conditions removed).
+
+## 13:25 PST (run 8084)
+- No CPU motion row yet for fl10p4, st6, fl15 (all within 0.002 of a bar, so they wait). Task 1971 stopped its yyz2-c31u02 copy drivers at 13:20 PST and now scores motion on the project host (about 10 min a clip, 4 at once; order fl10p4, st6, fl15, then tx5, st5). fl10p4 and fl15 background CPU rows pass (0.97586 vs 0.97467; 0.97325 vs 0.97139).
+- fl6: 8042 VERDICT miss at 12:15; 8065 re-reads loudness (j17); land only on 'VERDICT fl6: go'. Commit 55e58787eb09 on this branch only.
+- Next: probe tt-project/t1991/wait2.sh; on pass: land each cell alone from worktrees/t1991-land (fl10p4 a3df64bf2cb3 has checks rc 0; st6 393ca9623532; fl15 8cd2ea22cf38), landed note, sulphur note, ROWS note, box-hours, ledger.
