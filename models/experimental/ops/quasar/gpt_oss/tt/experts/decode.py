@@ -58,6 +58,134 @@ def gate_up_output_memory_config(num_experts, width, mesh_device, dtype=ttnn.bfl
     return ttnn.L1_MEMORY_CONFIG
 
 
+def _decode_forward_indexed(
+    hidden_states,
+    routing_weights,
+    topk_expert_indices,
+    dummy_sparsity,
+    bias_rm: dict,
+    weights: ExpertWeights,
+    config: ExpertConfig,
+    mesh_config,
+    mesh_device,
+    ccl_manager,
+    program_config: ProgramConfig,
+    tp: int,
+    activation_dtype,
+):
+    """Compact B=1, EP=1 decode via ``INDEX_LIST`` sparse_matmul (k active slots instead of E)."""
+    k = config.num_experts_per_tok
+    output_tile = ttnn.Tile([32, 32])
+    gate_up_memory_config = gate_up_output_memory_config(
+        k, weights.intermediate_size_per_device, mesh_device, dtype=activation_dtype
+    )
+
+    # Convert UINT16 TILE topk indices to ROW_MAJOR BFLOAT16 once for the 3 per-expert bias gathers.
+    # BFLOAT16 represents every integer in [0, 256] exactly (covers E=32 and E=128 without loss)
+    # and is accepted directly by ttnn.embedding on Quasar (where typecast to UINT32 is unsupported).
+    ids_bf16 = ttnn.typecast(topk_expert_indices, ttnn.bfloat16)
+    ids_bf16_rm = ttnn.to_layout(ids_bf16, ttnn.ROW_MAJOR_LAYOUT)
+    ids_bf16.deallocate(True)
+    ids_bf16_rm = ttnn.reshape(ids_bf16_rm, (1, k))
+
+    try:
+        # Gate projection: [1, 1, 1, H] x [1, E, H, I] (indexed by k ids) -> compact [1, k, 1, I]
+        gate = prefetch.sparse_matmul(
+            hidden_states,
+            weights.gate_proj,
+            sparsity=dummy_sparsity,
+            indices=topk_expert_indices,
+            nnz=None,
+            memory_config=gate_up_memory_config,
+            output_tile=output_tile,
+            program_config=program_config.get_decode_gate_up_config(
+                hidden_states.shape[2], weights.gate_proj.shape[3], k=hidden_states.shape[-1]
+            ),
+            dtype=activation_dtype,
+        )
+        gate = ttnn.reshape(gate, (1, k, 1, weights.intermediate_size_per_device))
+        gate = ttnn.transpose(gate, 1, 2)
+        gate = ttnn.reshape(gate, (1, k, weights.intermediate_size_per_device))
+        gate_bias = ttnn.embedding(ids_bf16_rm, bias_rm["gate"], layout=ttnn.TILE_LAYOUT)
+        gate = ttnn.add(gate, gate_bias, output_tensor=gate)
+        gate_bias.deallocate(True)
+
+        # Up projection -> compact [1, k, 1, I]
+        up = prefetch.sparse_matmul(
+            hidden_states,
+            weights.up_proj,
+            sparsity=dummy_sparsity,
+            indices=topk_expert_indices,
+            nnz=None,
+            memory_config=gate_up_memory_config,
+            output_tile=output_tile,
+            program_config=program_config.get_decode_gate_up_config(
+                hidden_states.shape[2], weights.up_proj.shape[3], k=hidden_states.shape[-1]
+            ),
+            dtype=activation_dtype,
+        )
+        hidden_states.deallocate(True)
+        up = ttnn.reshape(up, (1, k, 1, weights.intermediate_size_per_device))
+        up = ttnn.transpose(up, 1, 2)
+        up = ttnn.reshape(up, (1, k, weights.intermediate_size_per_device))
+        up_bias = ttnn.embedding(ids_bf16_rm, bias_rm["up"], layout=ttnn.TILE_LAYOUT)
+        up = ttnn.add(up, up_bias, output_tensor=up)
+        up_bias.deallocate(True)
+
+        # SwiGLU on compact [1, k, I] (k slots instead of E)
+        down_input = apply_swiglu(gate, up, config)
+        down_input = ttnn.transpose(down_input, 1, 0)
+        down_input = ttnn.reshape(down_input, (1, k, 1, weights.intermediate_size_per_device))
+
+        # Down projection: compact A [1, k, 1, I] x B [1, E, I, H] (indexed by k ids) -> [1, k, 1, H]
+        down = prefetch.sparse_matmul(
+            down_input,
+            weights.down_proj,
+            sparsity=dummy_sparsity,
+            indices=topk_expert_indices,
+            nnz=None,
+            memory_config=down_output_memory_config(down_input, weights.down_proj.shape[-1], mesh_device),
+            output_tile=output_tile,
+            is_input_a_sparse=True,
+            program_config=program_config.get_decode_down_config(
+                down_input.shape[2], weights.down_proj.shape[-1], k=down_input.shape[-1]
+            ),
+            dtype=activation_dtype,
+        )
+        down_input.deallocate(True)
+
+        next_states = ttnn.permute(down, (0, 2, 1, 3))
+        next_states = ttnn.reshape(next_states, (1, k, config.hidden_size))
+        down_bias = ttnn.embedding(ids_bf16_rm, bias_rm["down"], layout=ttnn.TILE_LAYOUT)
+        next_states = ttnn.add(next_states, down_bias, output_tensor=next_states)
+        down_bias.deallocate(True)
+    finally:
+        ids_bf16_rm.deallocate(True)
+        prefetch.clear_indices_state(mesh_device, topk_expert_indices)
+
+    rw = ttnn.permute(routing_weights, (1, 0))
+    rw = ttnn.reshape(rw, (1, k, 1))
+    next_states = ttnn.mul(next_states, rw, output_tensor=next_states)
+    routing_weights.deallocate(True)
+
+    # Reduce across the k active experts -> [1, H] -> [1, 1, 1, H]
+    next_states = ttnn.sum(next_states, dim=1)
+    next_states = ttnn.unsqueeze_to_4D(next_states)
+    if tp > 1:
+        next_states = apply_tensor_parallel_allreduce(
+            next_states,
+            mesh_config,
+            mesh_device,
+            1,
+            ccl_manager,
+        )
+    return ttnn.reshape(
+        next_states,
+        (1, 1, 1, config.hidden_size),
+        (1, 1, 32, config.hidden_size),
+    )
+
+
 def decode_forward(
     hidden_states,
     routing_weights,
@@ -67,19 +195,25 @@ def decode_forward(
     mesh_device,
     ccl_manager,
     program_config: ProgramConfig,
+    topk_expert_indices=None,
+    dummy_sparsity=None,
+    bias_rm: dict | None = None,
 ):
     """
     Decode forward pass - optimized for single token (seq_len=1).
 
     Args:
         hidden_states: Input tensor [batch, 1, hidden_size]
-        routing_weights: Router output [batch, num_experts]
+        routing_weights: Router output [batch, num_experts] (or compact [1, k] in indexed decode)
         weights: Expert weights
         config: Expert configuration
         mesh_config: Mesh parallelization config
         mesh_device: TTNN mesh device
         ccl_manager: Communication manager
         program_config: Model-specific program configs
+        topk_expert_indices: Optional compact UINT16 expert id list [1, k] from ttnn.topk
+        dummy_sparsity: Optional pre-allocated [1, 1, 1, E] ROW_MAJOR dummy mask for indexed mode
+        bias_rm: Optional dict of ROW_MAJOR [1, 1, E, width] bias tables for indexed mode
 
     Returns:
         Expert output [1, batch, 1, hidden_size]
@@ -97,6 +231,30 @@ def decode_forward(
     ep, tp = mode_config.ep, mode_config.tp
     if batch_size > 1 and ep > 1:
         raise NotImplementedError(f"Low-latency decode with batch_size={batch_size} requires ep=1, got ep={ep}")
+
+    if (
+        batch_size == 1
+        and ep == 1
+        and topk_expert_indices is not None
+        and dummy_sparsity is not None
+        and bias_rm is not None
+        and int(routing_weights.shape[-1]) == config.num_experts_per_tok
+    ):
+        return _decode_forward_indexed(
+            hidden_states=hidden_states,
+            routing_weights=routing_weights,
+            topk_expert_indices=topk_expert_indices,
+            dummy_sparsity=dummy_sparsity,
+            bias_rm=bias_rm,
+            weights=weights,
+            config=config,
+            mesh_config=mesh_config,
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            program_config=program_config,
+            tp=tp,
+            activation_dtype=activation_dtype,
+        )
 
     output_tile = ttnn.Tile([32, 32])
     gate_up_memory_config = gate_up_output_memory_config(

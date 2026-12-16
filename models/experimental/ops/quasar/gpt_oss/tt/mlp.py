@@ -163,7 +163,15 @@ class MLP:
         Returns:
             Expert output tensor [batch, seq_len, hidden_size]
         """
-        expert_indices, expert_weights = self.router(hidden_states, self.use_throughput_experts)
+        use_indexed = (
+            is_decode
+            and not self.use_throughput_experts
+            and hasattr(self.experts, "supports_indexed_decode")
+            and self.experts.supports_indexed_decode(hidden_states)
+        )
+        expert_indices, expert_weights = self.router(
+            hidden_states, self.use_throughput_experts, indexed_decode=use_indexed
+        )
         expert_output = self.experts(
             hidden_states, topk_expert_indices=expert_indices, topk_expert_weights=expert_weights, is_decode=is_decode
         )

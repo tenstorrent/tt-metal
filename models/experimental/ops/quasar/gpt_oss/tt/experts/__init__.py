@@ -92,10 +92,59 @@ class Experts:
         # Cache prefill sparsity (created once, reused for all prefill calls)
         self.prefill_sparsity = self._create_prefill_sparsity()
 
+        # Pre-allocate trace-safe indexed decode tables (dummy sparsity + ROW_MAJOR bias tables for
+        # ttnn.embedding gather) once at init when Quasar single-device sparse prefetch can use INDEX_LIST.
+        self._indexed_dummy_sparsity = None
+        self._indexed_bias_rm = None
+        self._can_indexed_decode = self._init_indexed_decode_buffers()
+
         # For backward compatibility
         self.intermediate_size = config.intermediate_size
         self.num_experts = config.num_experts
         self.hidden_size = config.hidden_size
+
+    def _init_indexed_decode_buffers(self) -> bool:
+        import torch
+        from models.experimental.ops.quasar.gpt_oss.config import Mode
+
+        if not prefetch.indexed_decode_enabled():
+            return False
+        if self.mesh_config.get_config(Mode.DECODE).ep != 1:
+            return False
+        if self.config.num_experts_per_tok > prefetch._MAX_TILE_INDEX_LIST:
+            return False
+        if not all(
+            prefetch.weight_fits_sparse_prefetch(w)
+            for w in (self.weights.gate_proj, self.weights.up_proj, self.weights.down_proj)
+        ):
+            return False
+
+        # Never read by the kernels in indexed mode, but required by ttnn.sparse_matmul's signature.
+        self._indexed_dummy_sparsity = ttnn.from_torch(
+            torch.ones(1, 1, 1, self.config.num_experts, dtype=torch.bfloat16),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.bfloat16,
+            device=self.mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+        def _to_rm_table(bias_tile):
+            bias_4d = ttnn.reshape(bias_tile, (1, 1, self.config.num_experts, int(bias_tile.shape[-1])))
+            return ttnn.to_layout(bias_4d, ttnn.ROW_MAJOR_LAYOUT)
+
+        self._indexed_bias_rm = {
+            "gate": _to_rm_table(self.weights.gate_proj_bias),
+            "up": _to_rm_table(self.weights.up_proj_bias),
+            "down": _to_rm_table(self.weights.down_proj_bias),
+        }
+        return True
+
+    def supports_indexed_decode(self, hidden_states) -> bool:
+        """True when B=1 decode can route directly via topk(prefetcher_signal_id=...) + INDEX_LIST."""
+        if not self._can_indexed_decode or not prefetch.indexed_decode_enabled():
+            return False
+        actual_tokens = hidden_states.volume() // self.config.hidden_size
+        return actual_tokens == 1
 
     def _create_prefill_sparsity(self):
         """Create prefill sparsity mask once and reuse."""
@@ -157,6 +206,9 @@ class Experts:
                 mesh_device=self.mesh_device,
                 ccl_manager=self.ccl_manager,
                 program_config=self.program_config,
+                topk_expert_indices=topk_expert_indices,
+                dummy_sparsity=self._indexed_dummy_sparsity,
+                bias_rm=self._indexed_bias_rm,
             )
         else:
             return prefill_forward(
