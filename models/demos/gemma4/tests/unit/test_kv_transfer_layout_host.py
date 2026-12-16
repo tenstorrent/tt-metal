@@ -19,6 +19,7 @@ from models.demos.gemma4.tt.generator_vllm import (
     gemma4_mm_restart_outside_vision_items,
 )
 from models.demos.gemma4.tt.kv_pair_shard import KV_PAIR_SHARD_ENV
+from models.demos.gemma4.tt.warmup_isls import plan_prefill_pieces
 from models.ttt_compat.tt.generator import Generator
 
 
@@ -283,3 +284,13 @@ def test_align_resume_offsets_uses_lcm_of_all_layer_block_sizes(monkeypatch):
 
     result = adapter._align_resume_offsets([0, 200, 300, 450, 600], [500, 500, 500, 500, 700], [["kv"]])
     assert result == [0, 0, 256, 256, 512]
+
+
+def test_plan_prefill_pieces_respects_min_piece_align():
+    """GEMMA4_PREFILL_SPLIT must not split a continuation off a 256-token HMA block boundary."""
+    # 192 rows after 1280 cached tokens: at align=128 it splits 128+64; at align=256 (31B TP=4 bs=128
+    # HMA full-attention block=256) a 128-row first piece would leave piece 2 at offset 1408 (% 256 != 0).
+    assert plan_prefill_pieces(192, 1024, 4096, 1280, min_piece_align=128) == [(128, 128), (128, 64)]
+    assert plan_prefill_pieces(192, 1024, 4096, 1280, min_piece_align=256) is None
+    # Larger splits that land on multiples of 256 (such as 2048) remain enabled.
+    assert plan_prefill_pieces(3000, 4096, 4096, 100000, min_piece_align=256) == [(2048, 2048), (1024, 952)]

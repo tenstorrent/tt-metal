@@ -158,25 +158,28 @@ def _split_row_ms(prefix: int) -> float:
     return 0.14 + 1.3e-6 * int(prefix)
 
 
-def plan_prefill_pieces(rows, width, chunk, num_cached_tokens=0, buckets=None):
+def plan_prefill_pieces(rows, width, chunk, num_cached_tokens=0, buckets=None, min_piece_align=1):
     """``[(width, rows), ...]`` pieces for a single-user prefill call of ``rows`` prompt rows padded to ``width``
     with ``chunk``-row chunks after ``num_cached_tokens`` cached tokens, or None when the call is cheapest as it is.
 
     Pieces, in order: the whole chunks as one exact call (``(k * chunk, k * chunk)``), then the remainder at its
     Gemma 4 bucket (``gemma4_padded_prefill_len``), or as an exact power-of-two head plus the rest at its bucket when
-    the rows saved pay for the extra call. Every width is one the padding policy itself produces, so no piece is a
-    new program shape. None when the pieces would run as many rows as the call (its rows already fill its width)."""
-    rows, width, chunk = int(rows), int(width), int(chunk)
+    the rows saved pay for the extra call. Every split boundary between consecutive pieces must be a multiple of
+    ``min_piece_align`` (for example 256 when HMA gives full-attention layers 256-token logical blocks so the next
+    piece's ``chunk_offset`` lands on a whole block). Every width is one the padding policy itself produces, so no
+    piece is a new program shape. None when the pieces would run as many rows as the call (its rows already fill its
+    width)."""
+    rows, width, chunk, min_piece_align = int(rows), int(width), int(chunk), max(1, int(min_piece_align))
     if rows <= 0 or rows > width or chunk <= 0:
         return None
-    full = (rows // chunk) * chunk
+    full = (rows // chunk) * chunk if chunk % min_piece_align == 0 else 0
     rem = rows - full
     pieces = [(full, full)] if full else []
     if rem:
         bucket = gemma4_padded_prefill_len(rem, buckets)
         head = 1 << (rem.bit_length() - 1)
         tail = rem - head
-        if tail and gemma4_padded_prefill_len(head, buckets) == head:
+        if tail and head % min_piece_align == 0 and gemma4_padded_prefill_len(head, buckets) == head:
             tail_bucket = gemma4_padded_prefill_len(tail, buckets)
             saved = bucket - head - tail_bucket
             if saved > 0 and saved * _split_row_ms(int(num_cached_tokens) + full + head) > _SPLIT_CALL_MS:
