@@ -115,13 +115,13 @@ def lane_positions(pos, B: int, h: int) -> list[int]:
     return lp
 
 
-def lane_shifts(shift, B: int, h: int) -> list[int]:
-    """The 32 per-lane rope shifts ``S`` of the full tile in the layout of ``lane_positions`` (user u: both rows at ``shift[u]``; dead lanes 0): image requests (D-329), ``QsaShard.set_rope_shift``."""
+def lane_shifts(shift, B: int, h: int, g: int = 2) -> list[int]:
+    """The 32 per-lane rope shifts ``S`` of the full tile in the layout of ``lane_positions`` (user u: all ``g`` rows (2 = k 1; K + 1 of the k / wide rounds: lane ``16 pair + g i + j``) at ``shift[u]``; dead lanes 0): image requests (D-329), ``QsaShard.set_rope_shift``."""
     ls = [0] * ROWS
     for pair in (0, 1):
         for k, u in enumerate(users_of_pair(pair, B, h)):
-            for r in range(2):
-                ls[lane_row(pair, k, r)] = int(shift[u])
+            for r in range(g):
+                ls[16 * pair + g * k + r] = int(shift[u])
     return ls
 
 
@@ -711,7 +711,7 @@ class MtpV2Model(Qwen4Model):
                 "rope shifts changed while a device-advanced generation is running (the lane tables are device-written)"
             )
         self.rope_shifts = sh.copy() if sh.any() else None
-        ls = None if self.rope_shifts is None else lane_shifts(self.rope_shifts, B, self.h)
+        ls = None if self.rope_shifts is None else lane_shifts(self.rope_shifts, B, self.h, getattr(self, "K", 1) + 1)
         for layer in [*self.layers, self.draft.layer]:
             layer.set_rope_shift(ls)
         self._drop_prefetch()  # worker-built tables carry the old shifts

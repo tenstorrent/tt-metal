@@ -756,3 +756,21 @@ def _s0_digest():
 
 def test_text_path_lane_tables_are_byte_identical_to_the_frozen_decode():
     assert _s0_digest() == S0_DIGEST
+
+
+def test_wide_k7_shifts_follow_the_wide_lane_layout_and_log_values():
+    """Server crash 2026-12-16: B=4 W=8, image users S=117 / 400 at p=186 / 472; the K=2 layout put S on rows 0..3 only (rope shift must be 0 <= S <= block start)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface as I
+
+    B, W, h = 4, 8, 2
+    pos, S = [186, 472, 100, 100], [117, 400, 0, 0]
+    cfg = I.Cfg(B, W - 1)
+    assert cfg.h == h
+    lp, ls = I.lane_positions(cfg, pos), mtp_v2.lane_shifts(S, B, h, W)
+    for pair in (0, 1):
+        for i, u in enumerate((2 * pair, 2 * pair + 1)):
+            for j in range(W):
+                r = 16 * pair + W * i + j
+                assert lp[r] == pos[u] + j and ls[r] == S[u]
+    # the check of host_feed.LaneTables: P - S >= 0 and block start - S >= 0 for every live lane
+    assert all(lp[r] - ls[r] >= 0 and (lp[r] // 4) * 4 - ls[r] >= 0 for r in range(32) if lp[r])
