@@ -193,6 +193,30 @@ def test_lcm_last_step_is_the_clean_latent_and_draws_no_noise():
     assert not torch.equal(noise.get_state(), state)
 
 
+def test_lcm_noise_drawn_ahead_steps_to_the_same_bytes():
+    """The pipeline draws a step's noise before it reads the model output back (video then audio off one
+    generator); the latents and the generator's state after are those of the draw inside the step."""
+    video, audio = MiniMaxH3Scheduler(shift=VIDEO_SHIFT), MiniMaxH3Scheduler(shift=VIDEO_SHIFT)
+    video.set_timesteps(4)
+    audio.set_timesteps(4)
+    rows = [torch.randn(6, 128, generator=torch.Generator().manual_seed(11)), torch.randn(5, 8).double()]
+    inline_rows, ahead_rows = [r.clone() for r in rows], [r.clone() for r in rows]
+    inline, ahead = torch.Generator().manual_seed(13), torch.Generator().manual_seed(13)
+    for i in range(video.num_inference_steps):
+        model = torch.Generator().manual_seed(20 + i)
+        velocities = [torch.randn(r.shape, dtype=r.dtype, generator=model) for r in rows]
+        drawn = [s.lcm_noise(i, r, ahead) for s, r in zip((video, audio), ahead_rows)]
+        if i == video.num_inference_steps - 1:
+            assert drawn == [None, None]
+        else:
+            assert [(n.shape, n.dtype) for n in drawn] == [(r.shape, r.dtype) for r in rows]
+        for k, s in enumerate((video, audio)):
+            inline_rows[k] = s.lcm_step(i, inline_rows[k], velocities[k], inline)
+            ahead_rows[k] = s.lcm_step(i, ahead_rows[k], velocities[k], ahead, drawn[k])
+        assert all(torch.equal(a, b) for a, b in zip(inline_rows, ahead_rows))
+        assert torch.equal(inline.get_state(), ahead.get_state())
+
+
 def test_lcm_noise_generator_is_seed_plus_one_and_wraps():
     def draw(generator):
         return torch.randn(4, generator=generator)
