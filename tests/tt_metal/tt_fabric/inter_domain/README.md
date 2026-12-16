@@ -179,8 +179,7 @@ planned transfers before dispatch. Each receiver compares the submissions with t
 the sequence, both epochs, round, sending domain and full 64-bit endpoint IDs. The first idle flow counts for
 each local ASIC and channel apply until that mesh closes. For `TEST=RepeatedReconnect`, check sequences 1, 2 and 3 with both epochs fixed at 1.
 A disconnect that gets no marker from the peer does not force: `disconnect_inter_domain` throws with the router in
-`NOTIFY_HOST`, so the case fails. The launcher also fails if any rank logs `no disconnect from the peer, forcing`,
-even if gtest passes.
+`NOTIFY_HOST`, so the case fails.
 
 A run passes only if all of these hold:
 

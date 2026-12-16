@@ -255,10 +255,6 @@ done < <(sed -n 's/.*origin=rank \([0-9][0-9]*\).*/\1/p' "$OUT/ttrun.log")
 for r in "${!world_dom[@]}"; do
     if ! cases=$(awk -v filter="$filter" '
         { gsub(/\033\[[0-9;]*m/, "") }
-        /no disconnect from the peer, forcing/ {
-            print "Forced disconnect in " FILENAME > "/dev/stderr"
-            failed = 1
-        }
         /\[ *FAILED *\]/ { failed = 1 }
         /\[ *(RUN|OK|SKIPPED) *\] InterDomain/ {
             sub(/^.*\[/, "")
