@@ -786,12 +786,10 @@ CellCuts cell_cuts(const Plan& plan) {
             return {};
         }
         const auto block_rows = static_cast<std::uint32_t>(plan.group_rows_dealt);
-        const auto threads = static_cast<std::uint32_t>(kReaders);
-        CellCuts cuts{.found = true};
-        for (std::uint32_t group = 0; group < conv2d_cells::block_groups(block_rows, threads); ++group) {
+        for (std::uint32_t group = 0; group < conv2d_cells::block_groups(block_rows); ++group) {
             const conv2d_cells::RunCut cut = conv2d_cells::run_cut(
                 0,
-                conv2d_cells::group_rows(group, block_rows, threads) * conv2d_cells::kStripColumns,
+                conv2d_cells::group_rows(group, block_rows) * conv2d_cells::kStripColumns,
                 conv2d_cells::kStripColumns,
                 static_cast<std::uint32_t>(dest_tiles(plan.geo.fp32_dest_acc_en)));
             if (!cut.found) {
@@ -914,8 +912,7 @@ i64 Plan::window_depth_blocks() const {
         return 0;
     }
     if (window_gathered) {  // a reader thread's slots hold one group of the block's tile-rows
-        return static_cast<i64>(conv2d_cells::group_depth(
-            static_cast<std::uint32_t>(group_rows_dealt), static_cast<std::uint32_t>(kReaders)));
+        return static_cast<i64>(conv2d_cells::group_depth(static_cast<std::uint32_t>(group_rows_dealt)));
     }
     const i64 cap = kRingCap / (C() * geo.entry_tiles() * geo.tile_bytes);
     const i64 units =
@@ -926,12 +923,17 @@ i64 Plan::window_depth_blocks() const {
 }
 
 i64 Plan::window_rows_entries() const {
-    return window_in_place() ? geo.in_shard_rows / kTile : window_depth_blocks() * C();
+    return window_in_place() ? geo.in_shard_rows / kTile : window_depth_blocks() * reader_threads();
+}
+
+i64 Plan::reader_threads() const {
+    return window_gathered ? static_cast<i64>(conv2d_cells::block_groups(static_cast<std::uint32_t>(group_rows_dealt)))
+                           : kReaders;
 }
 
 i64 Plan::gather_inflight() const {
     const i64 ids = window_depth_blocks() >= 3 ? 2 : 1;
-    const i64 share = kGatherInflight / (kReaders * clusters() * ids);
+    const i64 share = kGatherInflight / (reader_threads() * clusters() * ids);
     return std::max(kGatherInflightMin, std::min(kGatherInflightMax, share));
 }
 

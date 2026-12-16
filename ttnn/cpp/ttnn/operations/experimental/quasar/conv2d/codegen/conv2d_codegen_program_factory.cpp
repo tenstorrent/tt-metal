@@ -238,12 +238,12 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     }
     if (window_gathered) {
         TT_FATAL(
-            cells_dealt && !geo.banded() && plan.window_depth_blocks() * C >= plan.group_rows_dealt,
+            cells_dealt && !geo.banded() && plan.window_rows_entries() >= plan.group_rows_dealt,
             "conv2d codegen: a gathered block holds the cells ({}) of a group's {} tile-rows in {} entries, read "
             "straight from the input's shards ({})",
             cells_dealt,
             plan.group_rows_dealt,
-            plan.window_depth_blocks() * C,
+            plan.window_rows_entries(),
             !geo.banded());
     }
     if (window_in_place) {
@@ -365,7 +365,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         {"CONV2D_HAS_BIAS", has_bias}, {"CONV2D_SPLIT_K", split_k}, {"CONV2D_SPLIT_W", split_w}};
 
     const std::vector<std::pair<std::string, i64>> threads_ct = {
-        {"reader_threads", cg::kReaders}, {"compute_threads", C}, {"writer_threads", W}};
+        {"reader_threads", plan.reader_threads()}, {"compute_threads", C}, {"writer_threads", W}};
     const std::vector<std::pair<std::string, i64>> unit_ct = {{"unit_tile_rows", plan.m_b}, {"m_tiles", geo.m_t()}};
     const std::vector<std::pair<std::string, i64>> channel_ct = {
         {"n_tiles", geo.n_t()}, {"n_block_tiles", plan.n_b()}, {"n_subblock_tiles", plan.n_sub()}};
@@ -414,7 +414,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     KernelSpec reader{
         .unique_id = tt::tt_metal::KernelSpecName{"reader"},
         .source = std::string(kKernelDir) + "conv2d_reader.cpp",
-        .num_threads = u32(cg::kReaders),
+        .num_threads = u32(plan.reader_threads()),
     };
     reader.hw_config = with_explicit_sync(ttnn::create_reader_datamovement_config(), reader_explicit);
     reader.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_window_rows"}, "cb_window_rows"));

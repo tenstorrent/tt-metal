@@ -232,6 +232,9 @@ struct Plan {
     // cb_window_rows: the gather's slots (with a gathered block: the group's tile-rows, rounded up to as many for
     // each reader thread), or with the window in place the tile-rows of the cluster's input shard
     i64 window_rows_entries() const;
+    // The gather kernel's threads: kReaders, or with a gathered block one for each group of its tile-rows
+    // (conv2d_cells::block_groups): a thread without a group would be one more producer of the block's ring.
+    i64 reader_threads() const;
     i64 k_lo() const;
     i64 k_hi() const { return geo.k_t() - k_lo(); }
     i64 kw_lo() const;

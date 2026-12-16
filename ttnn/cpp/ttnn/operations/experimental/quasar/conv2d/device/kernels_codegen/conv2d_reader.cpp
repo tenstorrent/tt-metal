@@ -146,7 +146,9 @@ void kernel_main() {
     // --- thread plan ---
     constexpr uint32_t R = get_arg(args::reader_threads);
     constexpr uint32_t C = get_arg(args::compute_threads);
+#ifndef CONV2D_WINDOW_BLOCK
     static_assert(R == C, "reader thread t gathers for NEO t");
+#endif
     // --- block knobs ---
     constexpr uint32_t M_b = get_arg(args::unit_tile_rows);
     constexpr uint32_t m_tiles = get_arg(args::m_tiles);
@@ -905,14 +907,15 @@ void kernel_main() {
     // of the cluster's window_rows tile-rows from window_first on. A slot without one is pushed as it is (nothing reads
     // it), so that every thread pushes window_depth_blocks entries: a NEO waits for as many from each in turn.
     static_assert(row_entries == 1 && taps == 1 && !dense, "a block's entry is a tile-row's 1x1 window");
+    constexpr uint32_t block_rows = get_arg(args::window_block_rows);
     static_assert(
-        window_depth_blocks == conv2d_cells::group_depth(get_arg(args::window_block_rows), R),
-        "a thread's slots hold the largest group of the block's tile-rows");
+        R == conv2d_cells::block_groups(block_rows) && window_depth_blocks == conv2d_cells::group_depth(block_rows),
+        "a thread a group, its slots the largest group of the block's tile-rows");
     const uint32_t window_first = get_arg(args::window_first);
     const uint32_t window_rows = get_arg(args::window_rows);
     for (uint32_t k = 0; k < window_depth_blocks; ++k) {
         const uint32_t block_row = conv2d_cells::group_first(t) + k;
-        if (k >= conv2d_cells::group_rows(t, get_arg(args::window_block_rows), R) || block_row >= window_rows) {
+        if (k >= conv2d_cells::group_rows(t, block_rows) || block_row >= window_rows) {
             drain();  // two entries in flight: the one in flight is pushed first (the ring's order)
             win.reserve_back(1);
             win.push_back(1);
