@@ -35,8 +35,8 @@ def test_conv2d(device):
 
 
 def test_conv3d(device):
-    # An [N, D, H, W, C] input on the device, with C a multiple of 32, and weights in the torch.nn.Conv3d format
-    # [out_channels, in_channels, kernel_depth, kernel_height, kernel_width] on the host, which the op prepares
+    # An [N, D, H, W, C] input on the device, with C a multiple of 32, and [out_channels, in_channels, kernel_depth,
+    # kernel_height, kernel_width] weights on the host, which the op prepares
     batch_size, in_channels, out_channels, depth, height, width = 1, 32, 32, 4, 8, 8
     input_tensor = ttnn.from_torch(
         torch.randn(batch_size, depth, height, width, in_channels), dtype=ttnn.bfloat16, device=device
