@@ -803,3 +803,19 @@ Coordinator update 13:02 PST, three items, and what was done:
 Also running: t1971-dev-nine (run 8042; device-backend VBench rows of seeds 45-50, 60 lines; when its .rc exists run
 `tt-project/harness/bin/fasth3-cpu bash tt-project/t1971/finish-nine.sh` and post the rows).
 Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
+
+## State 13:17 PST 12-16 (run 8065, after the 4th compaction)
+- Posted 'ROWS lcm cells CPU rescore, 3' (text: /home/smarton/fasth3/data/t1971/note-cpu-3.txt): fl15 background_consistency off 0.97278,
+  on 0.97325, bar 0.97139: pass; scored on the project host's four scoring places.
+- Detached, run 8065 (logs and .rc in tt-project/state/runs/8065/):
+  - t1971-cpu-blx04: list score/list-blx04-a.txt on blx04's four places (`fasth3-score --blx04 ... --local --list`): motion lines of
+    fl10p4, st6, fl15, tx5, st5 (28 left at 13:17 PST, about 10 min each, 4 at once).
+  - t1971-cpu-exabox: list score/list-exabox-b.txt (109 lines: every other unscored CPU line, tx10 motion first, then fl5p4, fl6, st10p4,
+    st5p4, tx10p4 and the nine-seed lists j14, j16) as overflow on the exabox CPUs (`fasth3-score --exabox --list`).
+  - t1971-c9: chain j18:2 j17:6 j19:5 (sound rows again on tree-8f14ca6224ce). At 13:16 PST its submit of j18.1 was still refused
+    (another owner's job waits in blx04's queue); it retries by itself.
+- Detached, run 8042: t1971-dev-nine (device VBench rows of seeds 45-50), no .rc yet.
+- Next: `python_env/bin/python tt-project/t1971/cpurows1971.py` for the new CPU rows (post 'ROWS lcm cells CPU rescore, 4', say where each
+  line was scored; 'STOP fl15' if an fl15 row is under its bar); the sound rows of out/j18, out/j17, out/j19 through stage-pic1971.sh
+  (post 'ROWS lcm cells sound on 8f14ca6224ce'; fl6's pairs go back with them); finish-nine.sh once t1971-dev-nine.rc exists; any later
+  look on label-free sheets; then the table per cell.
