@@ -1130,3 +1130,34 @@ Run 7796 acted on the update of 22:43 PST and the orders of 23:55 and 23:58 PST 
 - Both clips seen and finalwait ended: `rows/final/FINAL.txt`, A-R rows to ltx-rt-mac (rule RULE-v2-author as frozen,
   no verdict, notes under 900 characters by `--reply`), ROWS note, o937 receipt, release our hold-list entries.
 - 13:00 PST 12-16 with a clip not done: a ROWS note with the real end time; yyz2-d26u08's hold entry (agreed 14:00 PST).
+
+## State at 10:40 PST 12-16 (run 7997, hand-off waiting)
+
+- 5 of 6 authors' clips are done and calibrated. ex2 s46: clip 10:04 PST on yyz2-d26u08 (243 frames, export sha256
+  30777565823c42dc), calibrated 10:16-10:18 PST on yyz2-c21u08: three runs, all values identical, every epsilon 0, pending
+  none (`rows/ex2-s46/eps.json`; D-R lossless rgb PSNR mean 19.774 dB, min 14.042 dB; delivered 19.728 / 14.073).
+  `state/ex2-s46/CLIP-SEEN` touched. Told 09:05-11:05 PST: no move over 30 min.
+- ex2 s45 (yyz2-c31u02, job ref-ex2-s45-r1, python pid 23980): all six forwards ended 09:45:54 PST; decode running, no
+  frames at 10:31 PST. Other decodes took 49-77 min: clip about 10:50-11:05 PST (told about 10:45 PST), calibration about
+  15 min later (calwatch3), then finalwait (final1895c, run 7675, alive: it polls every 5 min) freezes over all six and
+  writes the A-R rows. Freeze and rows told about 13:00 PST, latest 15:00 PST.
+- Restart record bound (update of 00:22 PST, ltx-rt-mac's note 93b8a8442c1398b9, whose own text this run could not
+  read: applied from the coordinator's summary): `author/bind6367r1.py` wrote key `ex2_s45_restart_1` into
+  `author/MANIFEST-ADDITIONS.json` (sha256 152b21bed99e65a4..., predecessor 18a376e1...; commit 5c04ce98c979) and added
+  the two resumes the list lacked (ex2-s46 16:33 PST 12-15, ex2-s45 23:56 PST 12-15). It states: checkpoint = state
+  after forward 4 block 7, execution continued at block 8; tensor and file sha256; forward00-02.pt; source, loader,
+  dependencies, inputs, recipe (read again on the box after the restart: equal); the resume contract; the gaps (the
+  checkpoint file is kept nowhere; file sha256 not checked at read-back; the key does not cover text conditioning;
+  model code not read for other state or draws; no before/after pair of a computed block; microcode not recorded);
+  the order-6316 proof is listed, not reused (loader e3c4f9ff, the restart ran 48168ddb: 10 added lines, loop threads
+  only); nothing claimed about an unbroken render or whole-render bytes. `records6367.py` also filled
+  `cases.ex2-s45.moved`. ltx-rt-mac told: note e3c0b733b9406254 (926 characters: over the 900 I hold notes to; filed).
+- FastH3's CPU-only hold on yyz2-d26u08 released 10:36 PST (nothing of ours runs there); tt-buddy told (note
+  bbb42aece55c489d). The yyz2-c31u02 hold (until 14:00 PST) stays: the ex2 s45 decode and task 1940.
+- o937 progress recorded 10:37 PST.
+
+**Next step at a wake** (probe `tt-project/t1895/probe1895.sh 1797454800`): as in the 00:10 PST section. ex2 s45's
+eps.json: read it, fill `after_the_restart.clip_R` of the binding by a line in NOTES only (the manifest key stays as
+bound; the export sha256 is in `rows/ex2-s45/R.sha256`), touch `state/ex2-s45/CLIP-SEEN`. finalwait ended: FINAL.txt,
+A-R rows to ltx-rt-mac by `--reply` (check the length before sending), ROWS note, o937 receipt, release the yyz2-c31u02
+hold only if task 1940 no longer needs it (else update its note).
