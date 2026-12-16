@@ -49,6 +49,7 @@ struct AutomatmulMeshSpecFactory {
 struct NativeShared {
     std::vector<CommonSlot> common_slots;  // arg-table kernels: [row, io0, io1, io2]
     std::vector<CoreSlot> core_slots;      // kernels on per-core args
+    bool w_cb = false;  // NWT-3: an in1 CB globally allocated on the weight's shards (its address follows the weight)
 };
 using NativeCachedProgram = ttnn::device_operation::CachedProgram<NativeShared>;
 // the program as the factory builds it (before the arg-table conversion) and its io-address args

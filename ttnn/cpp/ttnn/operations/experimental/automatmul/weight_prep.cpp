@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <optional>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 #include <tt_stl/assert.hpp>
 #if __has_include(<tt-metalium/mesh/mesh_device.hpp>)  // tt-metal main (the old path warns there)
@@ -311,8 +313,12 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     // TensorAccessor) when DRAM interleaved / HEIGHT_SHARDED by batch, or (NWT R3: runtime operands such as attention's
     // or a GDN recurrence's state, tt-metal's reuse config) L1 interleaved / HEIGHT or BLOCK_SHARDED with whole
     // batches per shard (shard width N, shard height a multiple of K: matmul_device_operation.cpp:2205-2236)
-    if (batch > 1 && in_l1) {  // NWT-3 (DESIGN 2.43, coordinator 2026-12-16): refused until the batched mode beats tt
-        refuse("a batched second operand in L1 ([..., B, K, N]: attention's K / V, a GDN recurrence's state) is refused for now (NWT-3, DESIGN 2.43: the batched mode measured 1.0-2.2x slower than tt-metal's reuse program on these shapes, exabox 285977); keep it in DRAM, or use ttnn.matmul");
+    const char* nwt3_env = std::getenv("AMM_NWT3");  // (temporary during NWT-3's device rounds)
+    // NWT-3 (DESIGN 2.43): interleaved L1 batched weights (a GDN recurrence's state, attention's K) run natively; a
+    // batch-sharded one (P V's V, HEIGHT / BLOCK_SHARDED) stays refused until it is at or below tt-metal's reuse program
+    if (batch > 1 && in_l1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
+        !(nwt3_env && std::string(nwt3_env) == "1")) {
+        refuse("a batched second operand L1-sharded by batch ([..., B, K, N], e.g. attention's V HEIGHT_SHARDED) is refused for now (NWT-3, DESIGN 2.43: 1.36x tt-metal's reuse program on P V, exabox 286156); keep it L1 interleaved or in DRAM, or use ttnn.matmul");
     }
     if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
         mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
@@ -403,9 +409,25 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
                            "multiple of K), as tt-metal's reuse config; transpose_b needs it interleaved");
                 }
                 w->l1_banks = std::min<uint32_t>(ss.grid.num_cores(), (batch + ss.shape[0] / K - 1) / (ss.shape[0] / K));
+                // NWT-3: one shard column (shard width = the padded N) and every shard full: the shards in order
+                if (ss.shape[1] == Np && batch % (ss.shape[0] / K) == 0 &&
+                    batch / (ss.shape[0] / K) <= ss.grid.num_cores()) {
+                    w->l1_bps = ss.shape[0] / K;
+                    const auto cores = corerange_to_cores(ss.grid, batch / w->l1_bps,
+                                                          ss.orientation == ShardOrientation::ROW_MAJOR);
+                    for (const auto& c : cores) {
+                        w->l1_shard_cores.emplace_back(uint32_t(c.x), uint32_t(c.y));
+                    }
+                }
             }
             w->out_perm = 0;
             probe_geometry(t.device(), *w);
+            if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED && w->ox == 0 && w->oy == 0) {
+                for (uint32_t b = 0; b < w->l1_banks; ++b) {  // NWT-3: the bank map (link loads, plan_batched)
+                    const auto c = t.device()->allocator()->get_logical_core_from_bank_id(b);
+                    w->l1_bank_core.push_back(uint16_t(c.y * w->gx + c.x));
+                }
+            }
             return w;
         }
         if (mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {

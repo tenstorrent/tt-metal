@@ -12,6 +12,11 @@
 #else
 #include <tt-metalium/host_api.hpp>
 #endif
+#if __has_include(<tt-metalium/workload/legacy/circular_buffer.hpp>)  // NWT-3: the in-place in1 CB's address
+#include <tt-metalium/workload/legacy/circular_buffer.hpp>
+#else
+#include <tt-metalium/circular_buffer.hpp>
+#endif
 #include <tt_stl/assert.hpp>
 #if __has_include(<tt-metalium/workload/legacy/tensor_accessor_args.hpp>)  // tt-metal main (the old path warns there)
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -172,6 +177,7 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
     io.out_accessor_ct = tt::tt_metal::TensorAccessorArgs(*output.buffer()).get_compile_time_args();
     io.cb_room = L.cb_room;
     io.kernel_dir = L.kernel_dir;
+    io.w_buffer = tensor_args.w.buffer();  // NWT-3 (the in-place in1 CB)
     tt::tt_metal::ProgramDescriptor pd;
     std::vector<bands::IoSlot> io_slots;
     if (const auto* bc = std::get_if<AutomatmulBandsProgramConfig>(&L.config)) {
@@ -280,6 +286,9 @@ NativeCachedProgram native_create(
                 .io = s.io, .offset = s.offset});
         }
     }
+    for (const auto& c : pd.cbs) {
+        sv.w_cb = sv.w_cb || c.buffer != nullptr;
+    }
     tt::tt_metal::Program program{pd};
     return NativeCachedProgram{std::move(program), std::move(sv)};
 }
@@ -292,6 +301,13 @@ void native_override(NativeCachedProgram& cached_program, const AutomatmulInputs
     }
     for (const auto& s : sv.core_slots) {
         tt::tt_metal::GetRuntimeArgs(cached_program.program, s.kernel, s.core)[s.index] = addr[s.io] + s.offset;
+    }
+    if (sv.w_cb) {  // NWT-3: the in-place in1 CB sits on this call's weight shards
+        for (const auto& c : cached_program.program.circular_buffers()) {
+            if (c->globally_allocated()) {
+                tt::tt_metal::UpdateDynamicCircularBufferAddress(cached_program.program, c->id(), *tensor_args.w.buffer());
+            }
+        }
     }
 }
 

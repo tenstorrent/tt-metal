@@ -313,6 +313,8 @@ void bind_automatmul(nb::module_& mod) {
         .def_ro("batch", &prim::WeightLayout::batch)
         .def_ro("bpb", &prim::WeightLayout::bpb)
         .def_ro("l1_banks", &prim::WeightLayout::l1_banks)  // NWT R3: an L1 weight's banks (0: DRAM)
+        .def_ro("l1_bps", &prim::WeightLayout::l1_bps)  // NWT-3: batches per shard of an in-place batched weight
+        .def_ro("l1_shard_cores", &prim::WeightLayout::l1_shard_cores)  // NWT-3: its shard cores (logical)
         .def_ro("gx", &prim::WeightLayout::gx)
         .def_ro("gy", &prim::WeightLayout::gy)
         .def_ro("readers", &prim::WeightLayout::readers)
