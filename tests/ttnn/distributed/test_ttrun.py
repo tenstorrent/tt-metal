@@ -915,8 +915,12 @@ class TestLegacyFlow:
         assert "TT_RUN_STOP_GRACE_S" not in ttrun_module.LaunchedJob.launch_env(["mpirun"])
 
     @pytest.mark.parametrize("ttrun_args, unbound", [([], False), (["--rank-cpu-binding", "none"], True)])
-    def test_legacy_flow_keeps_its_own_binding_unless_told(self, runner, sample_rank_binding_yaml, ttrun_args, unbound):
+    def test_legacy_flow_keeps_its_own_binding_unless_told(
+        self, runner, sample_rank_binding_yaml, temp_dir, ttrun_args, unbound
+    ):
         """A --rank-binding run's own rankfile binds its ranks: tt-run adds --bind-to none only when asked to."""
+        rankfile = temp_dir / "rankfile"
+        rankfile.write_text("rank 0=localhost slot=0\nrank 1=localhost slot=1\n")
         with patch.object(ttrun_module, "print_command") as printed:
             result = runner.invoke(
                 main,
@@ -925,7 +929,7 @@ class TestLegacyFlow:
                     str(sample_rank_binding_yaml),
                     *ttrun_args,
                     "--mpi-args",
-                    "--rankfile rf",
+                    f"--rankfile {rankfile}",
                     "--dry-run",
                     "echo",
                 ],
@@ -1502,7 +1506,9 @@ class TestNewModeFlow:
             yaml.dump(rank_bindings_content, f)
         (run_dir / "rankfile").write_text("rank 0=node1 slot=0\n")
         write_phase1_cache_key_file(
-            run_dir, compute_phase1_cache_fingerprint_full(mgd_path, sorted(["node1", "node2"]), None)
+            run_dir, compute_phase1_cache_fingerprint_full(
+                mgd_path, sorted(["node1", "node2"]), None, rank_cpu_args=["--no-cpu-binding"]
+            ),
         )
 
         with (
