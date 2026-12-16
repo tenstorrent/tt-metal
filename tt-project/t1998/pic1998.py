@@ -282,7 +282,7 @@ def encode(ff, left, right, dst, labels, diff):
             "[h2]%s,%s[hd];[c2]%s,%s[cd];[hd][cd]hstack=shortest=1[bot];"
             "[top][bot]vstack=shortest=1,format=yuv420p[v]"
         ) % (w, h, dt(labels[0] + "  f%{n}"), w, h, dt(labels[1] + "  f%{n}"),
-             td, dt("left: frame minus the one before, abs, x8"), td, dt("right: frame minus the one before, abs, x8"))
+             td, dt("left  abs(frame minus the one before) x8"), td, dt("right  abs(frame minus the one before) x8"))
     else:
         g = ("[0:v]scale=%d:%d:flags=area,setsar=1,format=yuv420p,%s[hl];[1:v]scale=%d:%d:flags=area,setsar=1,format=yuv420p,%s[cl];"
              "[hl][cl]hstack=shortest=1,format=yuv420p[v]") % (w, h, dt(labels[0] + "  f%{n}"), w, h, dt(labels[1] + "  f%{n}"))
