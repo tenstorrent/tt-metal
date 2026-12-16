@@ -3,8 +3,9 @@ run-name: "Build model server image: ${{ inputs.model }} on ${{ inputs.device-ty
 
 # Builds the media inference server image for one model: tt-metal at this commit plus
 # tt-media-server, with the kernels a server start compiles, made on a device runner.
-# The device runner keeps nothing: the original checkpoint comes from the Hugging Face cache the
-# runners share, or from a download, into a folder that the job makes and removes.
+# The device runner keeps nothing: the server reads the original checkpoint in the Hugging Face
+# cache the runners share, or a download puts it next to what the server writes, in a folder that
+# the job makes and removes.
 
 on:
   workflow_dispatch:
@@ -50,7 +51,7 @@ env:
   MODEL: ${{ inputs.model }}
   DEVICE_TYPE: ${{ inputs.device-type }}
   TT_WEIGHTS_REPO: ${{ inputs.tt-weights-repo }}
-  # The Hugging Face cache the device runners share: the original checkpoint is read from it.
+  # The Hugging Face cache the device runners share: the server reads the original checkpoint there.
   SHARED_HF_CACHE: /mnt/MLPerf/huggingface
   # Optional: a folder on a disk with more room than the runner's temp folder, for the folder of a run.
   MODEL_SERVER_WORK_DIR: ${{ vars.MODEL_SERVER_WORK_DIR }}
@@ -240,7 +241,8 @@ jobs:
       - in-service
       - pipeline-functional
     # A cold start of a large model (about 50 minutes) and a check start (about 10), plus the
-    # image pull, the copy or the download of the checkpoint, the weights upload and the push.
+    # image pull, the download of the checkpoint when the shared cache does not hold it, the
+    # weights upload and the push.
     timeout-minutes: 240
     permissions:
       contents: read
@@ -314,8 +316,8 @@ jobs:
           # huggingface_hub for the weights upload, PyYAML for run.py.
           "$RUNNER_TEMP/venv/bin/pip" install --quiet -r requirements/hf-setup.txt pyyaml==6.0.3
 
-      # The checkpoint is a very large download. The build copies it from the cache the runners share
-      # when model-info finds all of it there, and downloads it into the folder of this run when not.
+      # The checkpoint is a very large download. The server reads it in the cache the runners share
+      # when model-info finds all of it there; when not, it is downloaded into the folder of this run.
       - name: Look for the original checkpoint in the shared Hugging Face cache
         id: checkpoint
         timeout-minutes: 10
@@ -328,22 +330,27 @@ jobs:
           info = os.path.join(os.environ["RUNNER_TEMP"], "cache_info.json")
           model_info = [sys.executable, "scripts/prebuilt_artifacts.py", "model-info"]
           asked = [*model_info, "--model", os.environ["MODEL"], "--device", os.environ["DEVICE_TYPE"], "--dev-mode"]
-          reason = commit = need = ""
+
+          def told(*options):
+              """What model-info writes, or nothing when it fails."""
+              if subprocess.run([*asked, *options, "--out", info], stdout=subprocess.DEVNULL).returncode:
+                  return {}
+              return json.load(open(info))
+
+          reason = commit = ""
+          spec = {}
           if not os.path.isdir(cache):
               reason = "the folder is not on this runner"
           elif "--host-hf-cache" not in subprocess.run([*model_info, "--help"], capture_output=True, text=True).stdout:
               reason = "tt-inference-server at this commit has no --host-hf-cache"
-          elif subprocess.run([*asked, "--host-hf-cache", cache, "--out", info], stdout=subprocess.DEVNULL).returncode:
+          elif not (spec := told("--host-hf-cache", cache)):
               reason = "model-info could not read it"
           else:
-              held = json.load(open(info))["hf_cache"]
-              # The free disk space the model's spec asks for, in GB. An older tool does not give it.
-              need = held.get("min_disk_gb")
+              held = spec["hf_cache"]
               repos = [held["checkpoint"], *held["extra_files"]]
               if held["complete"]:
                   commit = held["checkpoint"]["commit"]
-                  size = sum(repo["bytes"] for repo in repos)
-                  print(f"{cache} holds the checkpoint at commit {commit}: {size / 1e9:.1f} GB to copy")
+                  print(f"{cache} holds the checkpoint at commit {commit}: the server reads it there")
               else:
                   lacking = "; ".join(
                       f"{repo['repo']}: {', '.join(repo['missing'])}" for repo in repos if repo["missing"]
@@ -351,7 +358,11 @@ jobs:
                   # On one line: a line break in a file name would start a workflow command.
                   reason = "it lacks " + " ".join(lacking.split())[:1000]
           if reason:
-              print(f"::notice::the checkpoint is downloaded, not copied from {cache}: {reason}")
+              print(f"::notice::the checkpoint is downloaded, not read in {cache}: {reason}")
+          # The free disk space the model's spec asks for before a download of the checkpoint, in GB.
+          # model-info gives it with or without a cache: with no answer above, it is asked for the
+          # spec alone. An older tool does not give it.
+          need = (spec or told()).get("min_disk_gb")
           with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
               outputs.write(f"commit={commit}\n")
               outputs.write(f"min-disk-gb={need if type(need) is int else ''}\n")
@@ -363,6 +374,7 @@ jobs:
         id: volume
         env:
           PULLED_IMAGE_ID: ${{ steps.pull.outputs.image-id }}
+          CHECKPOINT_COMMIT: ${{ steps.checkpoint.outputs.commit }}
           MIN_DISK_GB: ${{ steps.checkpoint.outputs.min-disk-gb }}
         run: |
           set -euo pipefail
@@ -383,13 +395,16 @@ jobs:
             rm -rf "$old" || true
             [ ! -e "$old" ] || echo "::warning::$old could not be removed: it stays on the runner"
           done
-          # The spec of the model says how much free space a run needs. Host setup checks it before a
-          # download and counts it this way. Without a number only the checks of the tool apply.
-          if [[ "$MIN_DISK_GB" =~ ^[0-9]+$ && -d "$base" ]]; then
+          # The spec of the model says how much free space host setup asks for before it downloads the
+          # checkpoint into this folder, and host setup counts it this way. So a run that downloads
+          # stops here on a smaller disk. A run that reads the checkpoint in the shared cache is asked
+          # for no number, and without a number only the checks of the tool apply.
+          if [[ -z "$CHECKPOINT_COMMIT" && "$MIN_DISK_GB" =~ ^[0-9]+$ && -d "$base" ]]; then
             free_gb="$(python3 -c 'import shutil, sys; print(shutil.disk_usage(sys.argv[1]).free // 1024**3)' "$base")"
             if [ "$free_gb" -lt "$MIN_DISK_GB" ]; then
-              echo "::error::$base has $free_gb GB free, the model needs $MIN_DISK_GB GB (min_disk_gb of its spec):" \
-                "the optional repository variable MODEL_SERVER_WORK_DIR can name a folder on a disk with more room"
+              echo "::error::$base has $free_gb GB free, the download of the checkpoint needs $MIN_DISK_GB GB" \
+                "(min_disk_gb of the model's spec): the optional repository variable MODEL_SERVER_WORK_DIR" \
+                "can name a folder on a disk with more room"
               exit 1
             fi
           fi
@@ -399,7 +414,8 @@ jobs:
             exit 1
           fi
           echo "folder=$folder" >> "$GITHUB_OUTPUT"
-          # The checkpoint and the converted weights of a large model take well over 100 GB.
+          # What the server writes goes here (converted weights, kernel cache, logs), and the checkpoint
+          # too when it is downloaded: together well over 100 GB for a large model.
           echo "Free space for this run (the repository variable MODEL_SERVER_WORK_DIR can name a folder with more):"
           df -h "$base" || true
 
@@ -421,7 +437,7 @@ jobs:
           SERVER_SHA: ${{ needs.build-image.outputs.server-sha }}
           TT_WEIGHTS_ORG: Tenstorrent
           RUN_VOLUME: ${{ steps.volume.outputs.folder }}
-          # Set when the shared cache holds the checkpoint: the build then copies it from there.
+          # Set when the shared cache holds the checkpoint: the server then reads it there.
           CHECKPOINT_COMMIT: ${{ steps.checkpoint.outputs.commit }}
         run: |
           set -euo pipefail
@@ -456,7 +472,7 @@ jobs:
 
           record = json.load(open(sys.argv[1]))
           cache, commit = os.environ["SHARED_HF_CACHE"], os.environ["CHECKPOINT_COMMIT"]
-          source = f"the shared cache `{cache}` at commit `{commit}`" if commit else "downloaded in this run"
+          source = f"read in the shared cache `{cache}` at commit `{commit}`" if commit else "downloaded in this run"
           weights = record["tt_weights"]
           if weights is None:
               state = "not published (image only)"
