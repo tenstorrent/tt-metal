@@ -54,17 +54,36 @@ if [ $MODE = build ]; then
   [ -d $LEAFS/$LEAF ] && { echo "T1999 $L: the leaf is there already"; exit 7; }
   for d in $LEAFS/.$LEAF.staging-*; do [ -d "$d" ] && { echo "T1999 $L: removing the left-over $d"; rm -rf "$d"; }; done
 fi
+# Disk rule (message id 6345: /mnt/raid keeps at least 200 G free at every moment): no start without room, and a
+# watcher that stops the run when free space falls under 201 GiB (other jobs write on this disk too).
+GIB=1073741824; FLOOR=$((201 * GIB)); NEEDG=203; [ $MODE = build ] && NEEDG=242 # build: 38.6 GiB leaf + 203
+free() { df -B1 --output=avail /mnt/raid | tail -n 1 | tr -d ' '; }
+A0=$(free); [[ $A0 =~ ^[0-9]+$ ]] || { echo "T1999 $L: df gave no number"; exit 75; }
+[ $A0 -ge $((NEEDG * GIB)) ] || { echo "T1999 $L: free $((A0 / GIB)) GiB under the $NEEDG GiB this $MODE job needs: nothing started"; exit 75; }
 STOP=0
 trap 'STOP=1; touch $O/stop 2>/dev/null' TERM INT
-rm -f $O/stop $O/failed
+rm -f $O/stop $O/failed $O/lowdisk
 N0=0; [ -e $O/rows.jsonl ] && N0=$(wc -l < $O/rows.jsonl)
 left=$((DL - $(date +%s)))
 echo "T1999 $L ($MODE): tree $(cat $W/COMMIT), build $K, $left s, aiclk $(aiclk), load1 $(cut -d' ' -f1 /proc/loadavg), $(pst)"
 RUNLOG=$O/run-$L-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
-( cd $Q/run && timeout --foreground -k 5 $((left + 15)) "${RUN[@]}" "${EXTRA[@]}" "${PYT[@]}" --timeout=$((left + 10)) \
-  > $RUNLOG 2>&1 ) &
-PID=$!; wait $PID; r=$?
+cd $Q/run || exit 3
+timeout --foreground -k 5 $((left + 15)) "${RUN[@]}" "${EXTRA[@]}" "${PYT[@]}" --timeout=$((left + 10)) \
+  > $RUNLOG 2>&1 &
+PID=$!
+( while kill -0 $PID 2> /dev/null; do
+    a=$(free)
+    if [[ $a =~ ^[0-9]+$ ]] && [ $a -lt $FLOOR ]; then touch $O/lowdisk; kill -TERM $PID 2> /dev/null; break; fi
+    sleep 5
+  done ) &
+WPID=$!
+wait $PID; r=$?
 [ $STOP = 1 ] && { wait $PID; r=$?; }
+kill $WPID 2> /dev/null; wait $WPID 2> /dev/null
+if [ -e $O/lowdisk ]; then
+  sleep 6; for d in $LEAFS/.$LEAF.staging-*; do [ -d "$d" ] && rm -rf "$d"; done
+  echo "T1999 $L: stopped by the disk guard (free fell under 201 GiB); staging removed, free now $(($(free) / GIB)) GiB"; touch $O/failed
+fi
 new() { tail -n +$((N0 + 1)) $O/rows.jsonl 2> /dev/null; }
 echo "T1999 $L: pytest rc $r, clip rows $(new | grep -c '"row": "clip"'), aiclk $(aiclk), load1 $(cut -d' ' -f1 /proc/loadavg), log $RUNLOG, $(pst)"
 new | grep '"row": "\(load\|cell\|cut\|done\)"' | cut -c1-300

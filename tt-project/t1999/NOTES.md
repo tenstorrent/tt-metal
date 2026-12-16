@@ -1,5 +1,21 @@
 # Task 1999: ErosMax on the yyz2-c21u08 broker lane (state file, newest first)
 
+## State at 15:20 PST 12-16 (run 8139, attempt 2): room is there, build job b1 sent
+
+- 15:07 PST read (one ssh): /mnt/raid 262408912896 bytes free (244.4 GiB), no HOLD file, broker idle (hold of 13:42
+  ended 13:45 PST "device RECOVERED", job 317 completed 15:00 PST exit 0), 32 chips in /sys/class/tenstorrent, all
+  at 800 MHz. Task 2013 made the room (ended 15:03 PST). Coordinator's 15:07 PST word: go on.
+- run1999.sh got a disk guard (sha256 3110d58da950...; staged on the box, kit copy updated): no start under 242 GiB
+  free for the build (203 for the proof), and a watcher that stops the run and removes the leaf's staging folder
+  when free space falls under 201 GiB. Collect-only check on the box passed (1 test collected).
+- Build job: `ttp detach b1` in run 8139 (send.sh run ... b1 570 ... run1999.sh 570 b1 build); log
+  `tt-project/state/runs/8139/b1.log`, broker state `tt-project/t1999/broker/b1.*`. True rc 7 = as planned.
+- Build key of origin/ltx-rt tip 1fc7ecd1a7bc is still 91b739f8f40b: the lane's build serves it; the proof
+  stays on tree b8e76868a126 because the twin (task 1991, blx04 job 145) was rendered on it and the later tip
+  changes the web default's sound (second-pass sound fix, c24324150f4f).
+- Next: proof job p1 (p2, p3 on rc 7), copy rows + exports back, cmp1999.py, READY-erosmax, lanes comment line,
+  ledger edits, the note `ROWS erosmax lane c21u08`.
+
 ## State at 13:44 PST 12-16 (run 8092, attempt 2): the removal is task 2013's; this task waits for 244 GiB; the route to the box is down
 
 Coordinator's words: 13:26 PST, make room (option a) to 244 GiB free (205 GiB line + the 38.6 GiB leaf);
