@@ -555,3 +555,315 @@ def test_easy_gate_passes_a_small_confident_fix_or_a_clean_revert():
 def test_easy_gate_refuses(decision, lines, files, changed, reason):
     reasons = watch.easy_gate(decision, lines, files, changed, 60, 3)
     assert any(reason in r for r in reasons), reasons
+
+
+# ---------------------------------------------------------------- verification
+
+ACCEPTED = watch.pipeline_skus()
+MAPPING = watch.load_pipeline_map(watch.PIPELINE_MAP.read_text(), ACCEPTED)
+
+
+def test_the_pipeline_map_names_only_real_pipelines_and_skus():
+    assert ACCEPTED["unit"]["wormhole"] == ["wh_n150_civ2", "wh_n300_civ2", "wh_llmbox", "wh_galaxy"]
+    assert ACCEPTED["integration"]["blackhole"] == ["bh_p150b_civ2", "bh_loudbox", "bh_galaxy"]
+    assert ACCEPTED["sanity"] == {"wormhole": ["wh_n150_civ2"], "blackhole": ["bh_p150b_civ2", "bh_loudbox"]}
+    assert MAPPING["always"] == ["perf"] and MAPPING["max_rounds_per_pr"] == 3
+    names = {name for rule in MAPPING["rules"] for name in rule["pipelines"]} | set(MAPPING["always"])
+    assert names <= set(watch.PIPELINES)
+    for file in watch.PIPELINES.values():
+        assert (watch.REPO_ROOT / ".github" / "workflows" / file).exists()
+
+
+@pytest.mark.parametrize(
+    "text, error",
+    [
+        ("rules: [{paths: [a/**], pipelines: [nightly]}]", "unknown pipeline 'nightly'"),
+        ("skus: {wormhole: [wh_n999]}", "no pipeline runs 'wh_n999'"),
+        ("skus: {grayskull: [x]}", "unknown architecture"),
+        ("max_rounds_per_pr: 0", "positive integer"),
+        ("rules: [{paths: [], pipelines: [perf]}]", "needs a list of path globs"),
+        ("extra: 1", "unknown keys"),
+    ],
+)
+def test_an_invalid_pipeline_map_is_refused(text, error):
+    with pytest.raises(ValueError, match=error):
+        watch.load_pipeline_map(text, ACCEPTED)
+
+
+@pytest.mark.parametrize(
+    "path, pattern, matches",
+    [
+        ("tt_metal/impl/dispatch/a.cpp", "tt_metal/**", True),
+        ("tt_metal/a.cpp", "tt_metal/**", True),
+        ("ttnn/cpp/ttnn/operations/ccl/x/y.cpp", "ttnn/cpp/ttnn/operations/ccl/**", True),
+        ("ttnn/cpp/ttnn/operations/eltwise/y.cpp", "ttnn/cpp/ttnn/operations/ccl/**", False),
+        ("tt_metal/impl/a.cpp", "tt_metal/*.cpp", False),
+        ("tt_metal/a.cpp", "tt_metal/*.cpp", True),
+        ("x/tt_metal/a.cpp", "tt_metal/**", False),
+        ("a/b/c.hpp", "**/*.hpp", True),
+    ],
+)
+def test_globs(path, pattern, matches):
+    assert watch.path_matches(path, [pattern]) is matches
+
+
+def plan(changed, environment):
+    steps, notes = watch.verification_plan(changed, MAPPING, environment, ACCEPTED)
+    return {s["pipeline"]: s["inputs"] for s in steps}, notes
+
+
+def test_the_plan_runs_the_matching_pipelines_on_the_issue_architecture_only():
+    steps, _ = plan(["tt_metal/impl/program.cpp"], "wh_n300_perf")
+    assert steps["perf"] == {"wormhole": "true", "blackhole": "false"}
+    assert steps["unit"] == {
+        **dict.fromkeys(["all", "wormhole", "blackhole", "multichip"], "false"),
+        "skus": "wh_n150_civ2,wh_n300_civ2",
+    }
+    assert steps["integration"]["skus"] == "wh_n150_civ2"
+    assert "sanity" not in steps
+    steps, _ = plan(["tt_metal/impl/program.cpp"], "bh_p150_perf")
+    assert steps["perf"] == {"wormhole": "false", "blackhole": "true"}
+    assert steps["unit"]["skus"] == steps["integration"]["skus"] == "bh_p150b_civ2"
+
+
+def test_the_plan_always_rechecks_perf_and_unions_rules():
+    assert list(plan(["docs/a.md"], "wh_n300_perf")[0]) == ["perf"]
+    assert list(plan(["tests/tt_metal/x.cpp"], "wh_n300_perf")[0]) == ["perf", "unit", "integration"]
+
+
+def test_the_plan_leaves_out_a_pipeline_that_runs_none_of_the_mapped_skus():
+    mapping = {**MAPPING, "rules": [{"paths": ["**"], "pipelines": ["sanity"]}], "skus": {"wormhole": ["wh_n300_civ2"]}}
+    steps, notes = watch.verification_plan(["a.cpp"], mapping, "wh_n300_perf", ACCEPTED)
+    assert [s["pipeline"] for s in steps] == ["perf"] and "sanity" in notes[0]
+
+
+def test_issue_cases_reads_the_issue_table():
+    regression = {
+        "suite": KEY[0],
+        "environment": KEY[1],
+        "cases": [
+            {"case": "a/b:1", "metric": "t", "golden": 1.0, "actual": 1.2, "change_pct": 20.0, "previous_actual": 1.2},
+            {"case": "c", "metric": "bw", "golden": 1.0, "actual": 1.2, "change_pct": 20.0, "previous_actual": 1.2},
+        ],
+    }
+    body = watch.issue_body(regression, run(3), run(2), "x", [], None)
+    assert watch.issue_cases(body) == [("a/b:1", "t"), ("c", "bw")]
+
+
+def job(name, conclusion):
+    return {"name": name, "conclusion": conclusion}
+
+
+def test_jobs_are_judged_against_main_latest_run_of_each_job():
+    pr = [
+        job("new", "failure"),
+        job("old", "failure"),
+        job("gone", "failure"),
+        job("ok", "success"),
+        job("late", "timed_out"),
+    ]
+    main = [
+        [job("new", "success"), job("old", "failure"), job("late", "skipped")],
+        [job("late", "success")],
+    ]
+    result = watch.judge_jobs(pr, main)
+    assert result["new"] == ["new", "late"] and result["already"] == ["old"] and result["unknown"] == ["gone"]
+    assert result["passed"] is False
+    assert watch.judge_jobs([job("old", "failure"), job("ok", "success")], main)["passed"] is True
+
+
+def test_jobs_look_back_at_most_five_main_runs():
+    main = [[]] * 5 + [[job("a", "success")]]
+    assert watch.judge_jobs([job("a", "failure")], main)["unknown"] == ["a"]
+    assert watch.judge_jobs([job("a", "failure")], main[1:])["new"] == ["a"]
+
+
+def test_perf_passes_when_the_issue_cases_recover_and_nothing_new_regresses():
+    cases = [("a", "t")]
+    main = {KEY: evaluation({"a": "REGRESSION", "b": "REGRESSION"})}
+    other = ("other", "wh_n300_civ2")
+    bh = ("pgm_dispatch", "bh_p150_perf")
+    pr = {
+        KEY: evaluation({"a": "STALE", "b": "REGRESSION"}),
+        bh: evaluation({"z": "REGRESSION"}, environment=bh[1]),
+        other: evaluation({"r": "REGRESSION"}, gated=False, suite=other[0], environment=other[1]),
+    }
+    assert watch.judge_perf(pr, main, *KEY, cases)["passed"] is True
+
+
+@pytest.mark.parametrize(
+    "pr, problem",
+    [
+        ({KEY: evaluation({"a": "REGRESSION"})}, "`a` t is REGRESSION"),
+        ({KEY: evaluation({"b": "PASS"})}, "`a` t is missing"),
+        ({}, "no results for `pgm_dispatch` on `wh_n300_perf`"),
+    ],
+)
+def test_perf_fails_when_an_issue_case_did_not_recover(pr, problem):
+    assert watch.judge_perf(pr, {}, *KEY, [("a", "t")])["problems"] == [problem]
+
+
+def test_perf_fails_on_a_new_regression_on_the_same_architecture():
+    other = ("other", "wh_n300_civ2")
+    pr = {KEY: evaluation({"a": "PASS"}), other: evaluation({"r": "REGRESSION"}, suite=other[0], environment=other[1])}
+    result = watch.judge_perf(pr, {}, *KEY, [("a", "t")])
+    assert result["passed"] is False and result["new"] == ["`other` on `wh_n300_civ2`: `r` t"]
+
+
+@pytest.mark.parametrize("conclusion", ["cancelled", "startup_failure", "skipped"])
+def test_a_run_that_never_ran_cannot_verify(conclusion):
+    assert "could not verify" in watch.unverifiable({"conclusion": conclusion})
+    assert watch.unverifiable(None) == "the run was not found"
+    assert watch.unverifiable({"conclusion": "failure"}) is None
+
+
+@pytest.mark.parametrize(
+    "passed, risk, ready", [(True, "low", True), (True, "medium", False), (False, "low", False), (False, "high", False)]
+)
+def test_only_a_passing_round_with_low_risk_leaves_draft(passed, risk, ready):
+    actions = watch.finish_actions(passed, risk)
+    assert ("mark ready" in actions) is ready
+    assert ("label autofix:verified" in actions) is ready and ("label autofix:needs-human" in actions) is not ready
+
+
+CULPRIT = "c" * 40
+HEAD = "d" * 40
+BOT = {"login": "github-actions[bot]", "type": "Bot"}
+
+
+class VerifyGitHub:
+    """Stands in for GitHub in verify-start and verify-collect; records every write."""
+
+    def __init__(self, runs, jobs, main_jobs, comments=None):
+        self.repo, self.runs, self.job_lists, self.main_jobs = "o/r", runs, jobs, main_jobs
+        self.writes = []
+        self.bot_comments = (
+            comments
+            if comments is not None
+            else [
+                {
+                    "id": 1,
+                    "user": BOT,
+                    "body": f"<!-- runtime-perf-autofix-verify:{HEAD} -->\n"
+                    + "".join(f"<!-- runtime-perf-autofix-run:{name}:{i} -->\n" for i, name in runs),
+                },
+            ]
+        )
+
+    def pr(self, number):
+        return {
+            "number": number,
+            "url": "https://x/pull/5",
+            "state": "OPEN",
+            "isDraft": True,
+            "labels": [],
+            "headRefName": f"{watch.AUTOFIX_BRANCH_PREFIX}11",
+            "headRefOid": HEAD,
+            "body": f"<!-- autofixsig:11:{CULPRIT} -->",
+        }
+
+    def issue_body(self, number):
+        return f"{watch.marker(*KEY)}\n| `a` | t | 1 | 1.2 | +20.0% | 1.2 |\n"
+
+    def comments(self, number):
+        return self.bot_comments
+
+    def run_raw(self, run_id):
+        status, conclusion = self.runs_state[run_id]
+        return {"id": run_id, "status": status, "conclusion": conclusion, "html_url": f"https://x/runs/{run_id}"}
+
+    def jobs(self, run_id):
+        return self.job_lists.get(run_id, [])
+
+    def scheduled_runs(self, limit, workflow=None):
+        return [watch.Run(900 + i, "s", "failure", "t", "u") for i in range(len(self.main_jobs))]
+
+    def __getattr__(self, name):
+        if name in {"comment", "edit_comment", "set_labels", "ready", "request_review", "dispatch_pipeline"}:
+            return lambda *args, **kwargs: self.writes.append((name, *args))
+        if name == "author_login":
+            return lambda sha: "culprit-author"
+        raise AttributeError(name)
+
+
+def collect(monkeypatch, tmp_path, fake, dry_run=False):
+    monkeypatch.setattr(watch, "GitHub", lambda repo: fake)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    args = argparse.Namespace(repo="o/r", pr=5, run_id=None, cache=str(tmp_path), dry_run=dry_run)
+    assert watch.cmd_verify_collect(args) == 0
+    return (tmp_path / "summary.md").read_text()
+
+
+def unit_fake(state, pr_jobs, main_jobs):
+    fake = VerifyGitHub([(21, "unit")], {21: pr_jobs, **{900 + i: j for i, j in enumerate(main_jobs)}}, main_jobs)
+    fake.runs_state = {21: state}
+    return fake
+
+
+def test_collect_waits_until_every_run_completed(monkeypatch, tmp_path):
+    fake = unit_fake(("in_progress", None), [], [[]])
+    assert "Waiting for unit" in collect(monkeypatch, tmp_path, fake)
+    assert fake.writes == []
+
+
+def test_collect_marks_ready_and_requests_the_author_only_after_a_pass(monkeypatch, tmp_path):
+    fake = unit_fake(("completed", "failure"), [job("a", "failure")], [[job("a", "failure")]])
+    summary = collect(monkeypatch, tmp_path, fake)
+    names = [w[0] for w in fake.writes]
+    assert names == ["comment", "set_labels", "ready", "request_review", "comment"]
+    assert ("request_review", 5, "culprit-author") in fake.writes
+    assert "already failing" in summary or "| a |" in summary
+
+
+def test_collect_keeps_the_draft_on_a_new_failure_and_explains_on_the_issue(monkeypatch, tmp_path):
+    fake = unit_fake(("completed", "failure"), [job("a", "failure")], [[job("a", "success")]])
+    collect(monkeypatch, tmp_path, fake)
+    assert "ready" not in [w[0] for w in fake.writes]
+    assert ("set_labels", 5, ["autofix:needs-human"], ["autofix:verified"]) in fake.writes
+    issue_comment = [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0]
+    assert "new failure a" in issue_comment[2]
+
+
+def test_collect_cannot_verify_a_cancelled_run_and_judges_each_head_once(monkeypatch, tmp_path):
+    fake = unit_fake(("completed", "cancelled"), [], [[]])
+    collect(monkeypatch, tmp_path, fake)
+    assert "ready" not in [w[0] for w in fake.writes]
+    assert "could not verify" in [w for w in fake.writes if w[0] == "comment" and w[1] == 11][0][2]
+    fake.bot_comments.append({"id": 2, "user": BOT, "body": f"<!-- runtime-perf-autofix-judged:{HEAD} -->"})
+    fake.writes.clear()
+    assert "already judged" in collect(monkeypatch, tmp_path, fake) and fake.writes == []
+
+
+def test_collect_dry_run_writes_nothing(monkeypatch, tmp_path):
+    fake = unit_fake(("completed", "success"), [job("a", "success")], [[]])
+    assert "mark ready" in collect(monkeypatch, tmp_path, fake, dry_run=True)
+    assert fake.writes == []
+
+
+def test_verify_start_stops_at_the_round_limit(monkeypatch, tmp_path):
+    comments = [{"id": i, "user": BOT, "body": f"<!-- runtime-perf-autofix-verify:{i:040x} -->"} for i in range(3)]
+    fake = VerifyGitHub([], {}, [], comments=comments)
+    monkeypatch.setattr(watch, "GitHub", lambda repo: fake)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    assert watch.cmd_verify_start(argparse.Namespace(repo="o/r", pr=5, dry_run=False)) == 0
+    assert [w[0] for w in fake.writes] == ["set_labels", "comment"]
+    assert "verification rounds" in fake.writes[1][2] and "dispatch_pipeline" not in [w[0] for w in fake.writes]
+
+
+def test_verify_start_dispatches_the_plan_and_records_the_runs(monkeypatch, tmp_path):
+    fake = VerifyGitHub([], {}, [], comments=[])
+    fake.pr_files = lambda number: ["docs/a.md"]
+    fake.dispatched_runs = lambda workflow, branch, sha: [{"id": 77, "created_at": "2999-01-01T00:00:00Z"}]
+    monkeypatch.setattr(watch, "GitHub", lambda repo: fake)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    assert watch.cmd_verify_start(argparse.Namespace(repo="o/r", pr=5, dry_run=False)) == 0
+    branch = f"{watch.AUTOFIX_BRANCH_PREFIX}11"
+    assert (
+        "dispatch_pipeline",
+        "runtime-perf-tests.yaml",
+        branch,
+        {"wormhole": "true", "blackhole": "false"},
+    ) in fake.writes
+    body = [w for w in fake.writes if w[0] == "comment"][0][2]
+    assert watch.markers_in(body, "runtime-perf-autofix-verify") == [HEAD]
+    assert watch.markers_in(body, "runtime-perf-autofix-run") == ["perf:77"]

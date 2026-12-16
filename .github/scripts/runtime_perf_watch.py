@@ -17,6 +17,10 @@
             integration or sanity run never started.
   metrics   summarizes green runs, time to detect, and autofix PR outcomes.
   autofix-gate  checks, by rules, whether a drafted autofix PR is easy enough to verify.
+  verify-start    runs the runtime pipelines an autofix PR could affect (.github/runtime-autofix-pipelines.yaml)
+                  on its branch, limited to the regression's architecture and SKUs.
+  verify-collect  once those runs finish, judges them against main, and marks the PR ready only when everything
+                  passed and its risk is low.
 
 Used by .github/workflows/runtime-perf-watch.yaml. A regression or STALE case must repeat in two runs in a row,
 so one noisy run never opens an issue.
@@ -36,6 +40,7 @@ import shlex
 import statistics
 import subprocess
 import sys
+import time
 import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
@@ -53,6 +58,22 @@ STALE_LABEL = "runtime-perf-golden-update"
 LABEL_COLORS = {ISSUE_LABEL: "d93f0b", STALE_LABEL: "0e8a16"}
 AUTOFIX_WORKFLOW = "runtime-perf-autofix-agent.yaml"
 AUTOFIX_BRANCH_PREFIX = "auto/runtime-perf-autofix-"
+VERIFY_WORKFLOW = "runtime-perf-autofix-verify.yaml"
+PIPELINE_MAP = REPO_ROOT / ".github" / "runtime-autofix-pipelines.yaml"
+# Pipeline name in the map -> workflow file.
+PIPELINES = {
+    "perf": "runtime-perf-tests.yaml",
+    "unit": "runtime-unit-tests.yaml",
+    "integration": "runtime-integration-tests.yaml",
+    "sanity": "runtime-sanity-tests.yaml",
+}
+ARCHITECTURES = {"wh": "wormhole", "bh": "blackhole"}
+# A verification job compares with main's latest scheduled runs, looking back at most this many.
+VERIFY_LOOKBACK_RUNS = 5
+JOB_FAILED = {"failure", "timed_out", "cancelled", "startup_failure"}
+# A verification run that ended like this produced nothing to judge.
+RUN_UNVERIFIABLE = {"cancelled", "skipped", "startup_failure", "stale"}
+SLEEP = time.sleep
 # Paths an autofix diff may never touch: how the code is built, tested and measured in CI, and agent instructions.
 PROTECTED_PATHS = re.compile(
     r"^(\.github/|\.gitmodules$|CODEOWNERS$|tests/perf/|tests/tt_metal/tt_metal/(perf_microbenchmark|jit_build)/"
@@ -457,6 +478,217 @@ def easy_gate(decision: dict, lines: int, files: int, changed: list[str], max_li
     return reasons
 
 
+def workflow_skus(text: str) -> dict[str, list[str]]:
+    """The SKUs a runtime pipeline accepts per architecture, from the WH_SKUS / BH_SKUS of its resolve-skus step."""
+    skus = {}
+    for prefix, arch in (("WH", "wormhole"), ("BH", "blackhole")):
+        found = re.search(rf'^\s*{prefix}_SKUS="([^"]*)"', text, re.MULTILINE)
+        if found:
+            skus[arch] = [sku for sku in found.group(1).split(",") if sku]
+    return skus
+
+
+def pipeline_skus(workflows: Path = REPO_ROOT / ".github" / "workflows") -> dict[str, dict[str, list[str]]]:
+    return {name: workflow_skus((workflows / file).read_text()) for name, file in PIPELINES.items() if name != "perf"}
+
+
+def load_pipeline_map(text: str, accepted: dict[str, dict[str, list[str]]]) -> dict:
+    """The parsed .github/runtime-autofix-pipelines.yaml; ValueError listing every problem in it."""
+    import yaml
+
+    data = yaml.safe_load(text) or {}
+    errors = []
+    unknown = set(data) - {"rules", "always", "skus", "max_rounds_per_pr", "shared_paths"}
+    if unknown:
+        errors.append(f"unknown keys {sorted(unknown)}")
+
+    def pipelines(where: str, names) -> None:
+        if not isinstance(names, list) or not names:
+            errors.append(f"{where}: needs a list of pipelines")
+            return
+        errors.extend(f"{where}: unknown pipeline {n!r}" for n in names if n not in PIPELINES)
+
+    def globs(where: str, paths) -> None:
+        if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+            errors.append(f"{where}: needs a list of path globs")
+
+    for i, rule in enumerate(data.get("rules") or []):
+        if not isinstance(rule, dict) or set(rule) != {"paths", "pipelines"}:
+            errors.append(f"rules[{i}]: needs exactly paths and pipelines")
+            continue
+        globs(f"rules[{i}].paths", rule["paths"])
+        pipelines(f"rules[{i}].pipelines", rule["pipelines"])
+    if "always" in data:
+        pipelines("always", data["always"])
+    for arch, skus in (data.get("skus") or {}).items():
+        if arch not in ARCHITECTURES.values():
+            errors.append(f"skus: unknown architecture {arch!r}")
+            continue
+        runnable = {sku for name in accepted for sku in accepted[name].get(arch, [])}
+        errors.extend(f"skus.{arch}: no pipeline runs {sku!r}" for sku in skus or [] if sku not in runnable)
+    rounds = data.get("max_rounds_per_pr", 1)
+    if not isinstance(rounds, int) or isinstance(rounds, bool) or rounds < 1:
+        errors.append("max_rounds_per_pr: needs a positive integer")
+    if "shared_paths" in data:
+        globs("shared_paths", data["shared_paths"])
+    if errors:
+        raise ValueError("; ".join(errors))
+    return data
+
+
+def glob_regex(pattern: str) -> re.Pattern:
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def path_matches(path: str, patterns: list[str]) -> bool:
+    return any(glob_regex(pattern).match(path) for pattern in patterns)
+
+
+def architecture(environment: str) -> str | None:
+    return ARCHITECTURES.get(environment.split("_", 1)[0])
+
+
+def verification_plan(
+    changed: list[str], mapping: dict, environment: str, accepted: dict[str, dict[str, list[str]]]
+) -> tuple[list[dict], list[str]]:
+    """(the pipelines to dispatch on the PR branch with their inputs, notes on pipelines left out)."""
+    arch = architecture(environment)
+    if arch is None:
+        raise ValueError(f"no architecture for environment {environment!r}")
+    names = set(mapping.get("always") or [])
+    for rule in mapping.get("rules") or []:
+        if any(path_matches(path, rule["paths"]) for path in changed):
+            names |= set(rule["pipelines"])
+    plan, notes = [], []
+    for name, workflow in PIPELINES.items():
+        if name not in names:
+            continue
+        if name == "perf":
+            inputs = {"wormhole": str(arch == "wormhole").lower(), "blackhole": str(arch == "blackhole").lower()}
+        else:
+            skus = [sku for sku in (mapping.get("skus") or {}).get(arch, []) if sku in accepted[name].get(arch, [])]
+            if not skus:
+                notes.append(f"{name}: none of the mapped {arch} SKUs runs in this pipeline, so it is not run")
+                continue
+            inputs = {"all": "false", "wormhole": "false", "blackhole": "false", "multichip": "false"}
+            inputs["skus"] = ",".join(skus)
+        plan.append({"pipeline": name, "workflow": workflow, "inputs": inputs})
+    return plan, notes
+
+
+def issue_cases(body: str) -> list[tuple[str, str]]:
+    """The (case, metric) rows of a regression issue's table."""
+    return re.findall(r"^\| `([^`]+)` \| ([^|\s]+) \|", body or "", re.MULTILINE)
+
+
+def judge_jobs(pr_jobs: list[dict], main_runs: list[list[dict]]) -> dict:
+    """Compare a verification run's jobs with main's latest scheduled runs of the same pipeline, newest first.
+
+    A failed job is "new" when main's most recent result for it passed (blocks), "already failing" when that also
+    failed (does not block), and "unknown" when none of the last VERIFY_LOOKBACK_RUNS runs on main ran it (blocks).
+    """
+    new, already, unknown = [], [], []
+    for job in pr_jobs:
+        if job.get("conclusion") not in JOB_FAILED:
+            continue
+        on_main = next(
+            (
+                j["conclusion"]
+                for jobs in main_runs[:VERIFY_LOOKBACK_RUNS]
+                for j in jobs
+                if j["name"] == job["name"] and j.get("conclusion") not in (None, "skipped")
+            ),
+            None,
+        )
+        if on_main is None:
+            unknown.append(job["name"])
+        elif on_main in JOB_FAILED:
+            already.append(job["name"])
+        else:
+            new.append(job["name"])
+    return {"passed": not new and not unknown, "new": new, "already": already, "unknown": unknown, "problems": []}
+
+
+def judge_perf(
+    pr: dict[Key, Evaluation], main: dict[Key, Evaluation], suite: str, environment: str, cases: list
+) -> dict:
+    """Pass when every issue case is PASS or STALE in the PR run and no enforced suite on the issue's architecture
+    has a REGRESSION that main's latest run with results does not have."""
+    problems, new = [], []
+    evaluation = pr.get((suite, environment))
+    if evaluation is None:
+        problems.append(f"no results for `{suite}` on `{environment}`")
+    else:
+        for case, metric in cases:
+            status = evaluation.rows.get((case, metric), {}).get("status")
+            if status not in (cmp.PASS, cmp.STALE):
+                problems.append(f"`{case}` {metric} is {status or 'missing'}")
+    arch = architecture(environment)
+    for key in sorted(pr):
+        now = pr[key]
+        if not now.gated or architecture(key[1]) != arch:
+            continue
+        before = main[key].cases(cmp.REGRESSION) if key in main else set()
+        new += [
+            f"`{key[0]}` on `{key[1]}`: `{case}` {metric}"
+            for case, metric in sorted(now.cases(cmp.REGRESSION) - before)
+        ]
+    return {"passed": not problems and not new, "new": new, "already": [], "unknown": [], "problems": problems}
+
+
+def unverifiable(run: dict | None) -> str | None:
+    """Why a completed verification run gives nothing to judge, or None."""
+    if not run:
+        return "the run was not found"
+    if run.get("conclusion") in RUN_UNVERIFIABLE:
+        return f"could not verify: the run ended {run['conclusion']}"
+    return None
+
+
+def finish_actions(passed: bool, risk: str) -> list[str]:
+    """What to do after a verification round. Only a passing round with pr-risk:low leaves draft."""
+    if passed and risk == "low":
+        return ["label autofix:verified", "mark ready", "request review from the culprit's author"]
+    return ["label autofix:needs-human", "comment on the issue"]
+
+
+def verify_summary(head: str, results: list[dict], risk: str, risk_reason: str) -> str:
+    lines = [
+        "<!-- runtime-perf-autofix-verdict -->",
+        f"<!-- runtime-perf-autofix-judged:{head} -->",
+        f"### Verification of `{head[:11]}`",
+        "",
+        "| Pipeline | Run | Result | New failures | Already failing on main | Unknown |",
+        "|---|---|---|---|---|---|",
+    ]
+    for r in results:
+        result = "pass" if r["passed"] else ("; ".join(r["problems"]) or "fail")
+        lines.append(
+            f"| {r['pipeline']} | [run]({r['url']}) | {result} | {', '.join(r['new']) or '-'} "
+            f"| {', '.join(r['already']) or '-'} | {', '.join(r['unknown']) or '-'} |"
+        )
+    lines += [
+        "",
+        "New failures failed here but passed in main's latest scheduled run of the same job; jobs already failing on"
+        f" main don't block; unknown means none of main's last {VERIFY_LOOKBACK_RUNS} scheduled runs ran the job.",
+        "",
+        f"pr-risk: **{risk}** ({risk_reason}).",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def median_hours(pairs) -> float | None:
     hours = [(parse_time(end) - parse_time(start)).total_seconds() / 3600 for start, end in pairs if start and end]
     return statistics.median(hours) if hours else None
@@ -654,6 +886,74 @@ class GitHub:
             "-f",
             f"waited-hours={waited_hours}",
         )
+
+    def pr(self, number: int) -> dict:
+        fields = "number,url,state,isDraft,headRefName,headRefOid,body,labels"
+        return json.loads(self.gh("pr", "view", str(int(number)), "--repo", self.repo, "--json", fields))
+
+    def pr_for_branch(self, branch: str) -> int | None:
+        out = self.gh("pr", "list", "--repo", self.repo, "--head", branch, "--state", "open", "--json", "number")
+        prs = json.loads(out or "[]")
+        return prs[0]["number"] if prs else None
+
+    def paginate(self, path: str, jq: str) -> list:
+        out = self.gh("api", "--paginate", f"repos/{self.repo}/{path}", "--jq", jq)
+        return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+    def pr_files(self, number: int) -> list[str]:
+        return self.paginate(f"pulls/{int(number)}/files?per_page=100", ".[].filename | tojson")
+
+    def comments(self, number: int) -> list[dict]:
+        return self.paginate(f"issues/{int(number)}/comments?per_page=100", ".[]")
+
+    def edit_comment(self, comment_id: int, body: str) -> None:
+        self.gh("api", "-X", "PATCH", f"repos/{self.repo}/issues/comments/{int(comment_id)}", "-f", f"body={body}")
+
+    def issue_body(self, number: int) -> str:
+        return self.gh("issue", "view", str(int(number)), "--repo", self.repo, "--json", "body", "--jq", ".body")
+
+    def dispatch_pipeline(self, workflow: str, branch: str, inputs: dict[str, str]) -> None:
+        fields = [arg for name, value in inputs.items() for arg in ("-f", f"{name}={value}")]
+        self.gh("workflow", "run", workflow, "--repo", self.repo, "--ref", branch, *fields)
+
+    def dispatched_runs(self, workflow: str, branch: str, sha: str) -> list[dict]:
+        query = f"actions/workflows/{workflow}/runs?branch={branch}&event=workflow_dispatch&head_sha={sha}"
+        return self.api(f"{query}&per_page=20")["workflow_runs"]
+
+    def run_raw(self, run_id: int) -> dict:
+        return self.api(f"actions/runs/{int(run_id)}")
+
+    def jobs(self, run_id: int) -> list[dict]:
+        return self.paginate(f"actions/runs/{int(run_id)}/jobs?filter=latest&per_page=100", ".jobs[]")
+
+    def set_labels(self, number: int, add: list[str], remove: list[str]) -> None:
+        for label in remove:
+            subprocess.run(
+                ["gh", "api", "-X", "DELETE", f"repos/{self.repo}/issues/{int(number)}/labels/{label}"],
+                check=False,
+                capture_output=True,
+            )
+        if add:
+            self.gh(
+                "pr",
+                "edit",
+                str(int(number)),
+                "--repo",
+                self.repo,
+                *[a for label in add for a in ("--add-label", label)],
+            )
+
+    def ready(self, number: int, undo: bool = False) -> None:
+        """Mark the PR ready (or back to draft) with the PR token from the Vault, in PR_TOKEN."""
+        env = dict(os.environ, GH_TOKEN=os.environ.get("PR_TOKEN") or os.environ.get("GH_TOKEN", ""))
+        args = ["gh", "pr", "ready", str(int(number)), "--repo", self.repo] + (["--undo"] if undo else [])
+        subprocess.run(args, check=True, capture_output=True, text=True, env=env)
+
+    def request_review(self, number: int, login: str) -> None:
+        self.gh("pr", "edit", str(int(number)), "--repo", self.repo, "--add-reviewer", login)
+
+    def author_login(self, sha: str) -> str:
+        return self.gh("api", f"repos/{self.repo}/commits/{sha}", "--jq", ".author.login // empty").strip()
 
 
 def slack(text: str) -> None:
@@ -933,6 +1233,206 @@ def cmd_autofix_gate(args) -> int:
     return 0
 
 
+def autofix_context(gh: GitHub, number: int) -> dict | None:
+    """The open autofix PR with its issue, culprit, suite, environment and issue cases; None for any other PR."""
+    pr = gh.pr(number)
+    signatures = markers_in(pr.get("body", ""), "autofixsig")
+    if pr["state"] != "OPEN" or not signatures:
+        return None
+    issue, culprit = signatures[-1].split(":", 1)
+    if pr["headRefName"] != f"{AUTOFIX_BRANCH_PREFIX}{issue}" or not re.fullmatch(r"[0-9a-f]{40}", culprit):
+        return None
+    body = gh.issue_body(int(issue))
+    keys = markers_in(body, "runtime-perf")
+    if not keys:
+        return None
+    suite, environment = keys[0].split(":", 1)
+    return {
+        "pr": pr,
+        "issue": int(issue),
+        "culprit": culprit,
+        "suite": suite,
+        "environment": environment,
+        "cases": issue_cases(body),
+    }
+
+
+def find_dispatched_runs(gh: GitHub, plan: list[dict], branch: str, head: str, since: dt.datetime) -> dict[str, int]:
+    """Pipeline -> id of the run each dispatch started (0 when it did not show up within five minutes)."""
+    found = {}
+    for _ in range(20):
+        for step in plan:
+            if step["pipeline"] in found:
+                continue
+            runs = [
+                r for r in gh.dispatched_runs(step["workflow"], branch, head) if parse_time(r["created_at"]) >= since
+            ]
+            if runs:
+                found[step["pipeline"]] = max(runs, key=lambda r: r["created_at"])["id"]
+        if len(found) == len(plan):
+            break
+        SLEEP(15)
+    return {step["pipeline"]: found.get(step["pipeline"], 0) for step in plan}
+
+
+def cmd_verify_start(args) -> int:
+    gh = GitHub(args.repo)
+    accepted = pipeline_skus()
+    mapping = load_pipeline_map(PIPELINE_MAP.read_text(), accepted)
+    context = autofix_context(gh, args.pr)
+    if context is None:
+        write_summary(f"#{args.pr} is not an open autofix PR; nothing to verify.")
+        return 0
+    pr, dry = context["pr"], args.dry_run
+    number, head, branch = pr["number"], pr["headRefOid"], pr["headRefName"]
+    bot_comments = [c for c in gh.comments(number) if is_bot(c.get("user"))]
+    rounds = {sha for c in bot_comments for sha in markers_in(c["body"], "runtime-perf-autofix-verify")}
+    if head in rounds:
+        write_summary(f"Verification of `{head[:11]}` on #{number} already started.")
+        return 0
+    limit = mapping.get("max_rounds_per_pr", 3)
+    if len(rounds) >= limit:
+        write_summary(f"#{number} used its {limit} verification rounds; `{head[:11]}` is not verified.")
+        if not dry and not any(markers_in(c["body"], "runtime-perf-autofix-verify-limit") for c in bot_comments):
+            gh.set_labels(number, ["autofix:needs-human"], ["autofix:verified"])
+            gh.comment(
+                number,
+                f"<!-- runtime-perf-autofix-verify-limit:{limit} -->\nThis PR used its {limit} verification rounds "
+                "(max_rounds_per_pr in `.github/runtime-autofix-pipelines.yaml`), so later pushes are not verified "
+                "automatically. A person decides; start a round by hand with "
+                f"`gh workflow run {VERIFY_WORKFLOW} -f pr-number={number}` after raising the limit.",
+            )
+        return 0
+    plan, notes = verification_plan(gh.pr_files(number), mapping, context["environment"], accepted)
+    steps = [f"run {s['pipeline']} (`{s['workflow']}`) on `{branch}` with {s['inputs']}" for s in plan]
+    write_summary(
+        f"### {'Would' if dry else 'Did'} verify #{number} at `{head[:11]}` (round {len(rounds) + 1} of {limit})\n"
+        + "\n".join(f"- {line}" for line in steps + notes)
+    )
+    if dry:
+        return 0
+    if not pr["isDraft"]:
+        gh.ready(number, undo=True)
+    gh.set_labels(number, [], ["autofix:verified"])
+    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)
+    for step in plan:
+        gh.dispatch_pipeline(step["workflow"], branch, step["inputs"])
+    runs = find_dispatched_runs(gh, plan, branch, head, since)
+    server = f"https://github.com/{gh.repo}/actions/runs"
+    lines = [f"<!-- runtime-perf-autofix-verify:{head} -->"]
+    lines += [f"<!-- runtime-perf-autofix-run:{name}:{run_id} -->" for name, run_id in runs.items()]
+    lines += [
+        f"Verification round {len(rounds) + 1} of {limit} for `{head[:11]}`: the runtime pipelines this change could "
+        f"affect run on `{branch}` and are judged against main when they all finish. The PR stays a draft until then.",
+        "",
+        "| Pipeline | Run |",
+        "|---|---|",
+        *[
+            f"| {name} | {f'[{run_id}]({server}/{run_id})' if run_id else 'not found'} |"
+            for name, run_id in runs.items()
+        ],
+        *[f"\n{note}" for note in notes],
+    ]
+    gh.comment(number, "\n".join(lines) + "\n")
+    return 0
+
+
+def latest_main_evaluations(gh: GitHub, cache: Path, suites) -> dict[Key, Evaluation]:
+    for run in gh.scheduled_runs(20):
+        if run.conclusion in NO_RESULTS:
+            continue
+        evaluations = evaluate(gh.records(run.id, cache), suites)
+        if evaluations:
+            return evaluations
+    return {}
+
+
+def blocking_reasons(results: list[dict]) -> list[str]:
+    reasons = []
+    for r in results:
+        if r["passed"]:
+            continue
+        found = (
+            r["problems"] + [f"new failure {n}" for n in r["new"]] + [f"no main result for {u}" for u in r["unknown"]]
+        )
+        reasons.append(f"{r['pipeline']}: {', '.join(found) or 'failed'}")
+    return reasons
+
+
+def cmd_verify_collect(args) -> int:
+    gh = GitHub(args.repo)
+    number = args.pr
+    if args.run_id:
+        branch = gh.run_raw(args.run_id).get("head_branch") or ""
+        number = gh.pr_for_branch(branch) if branch.startswith(AUTOFIX_BRANCH_PREFIX) else None
+    context = autofix_context(gh, number) if number else None
+    if context is None:
+        write_summary("Not a run of an open autofix PR; nothing to judge.")
+        return 0
+    pr, dry = context["pr"], args.dry_run
+    head = pr["headRefOid"]
+    bot_comments = [c for c in gh.comments(pr["number"]) if is_bot(c.get("user"))]
+    started = [c for c in bot_comments if head in markers_in(c["body"], "runtime-perf-autofix-verify")]
+    if not started:
+        write_summary(f"No verification started for `{head[:11]}` on #{pr['number']}.")
+        return 0
+    if any(head in markers_in(c["body"], "runtime-perf-autofix-judged") for c in bot_comments):
+        write_summary(f"`{head[:11]}` on #{pr['number']} is already judged.")
+        return 0
+    entries = [value.split(":", 1) for value in markers_in(started[-1]["body"], "runtime-perf-autofix-run")]
+    runs = [(name, gh.run_raw(int(run_id)) if int(run_id) else None) for name, run_id in entries]
+    waiting = [name for name, run in runs if run and run.get("status") != "completed"]
+    if waiting:
+        write_summary(f"Waiting for {', '.join(waiting)} before judging `{head[:11]}`.")
+        return 0
+    cache, suites, main_perf, results = Path(args.cache), None, None, []
+    for name, run in runs:
+        reason = unverifiable(run)
+        if reason:
+            result = {"passed": False, "new": [], "already": [], "unknown": [], "problems": [reason]}
+        elif name == "perf":
+            suites = suites or registry.load()
+            if main_perf is None:
+                main_perf = latest_main_evaluations(gh, cache, suites)
+            current = evaluate(gh.records(run["id"], cache), suites)
+            result = judge_perf(current, main_perf, context["suite"], context["environment"], context["cases"])
+        else:
+            main_runs = [r for r in gh.scheduled_runs(VERIFY_LOOKBACK_RUNS, PIPELINES[name]) if r.conclusion]
+            result = judge_jobs(gh.jobs(run["id"]), [gh.jobs(r.id) for r in main_runs])
+        results.append({"pipeline": name, "url": (run or {}).get("html_url", ""), **result})
+    passed = bool(results) and all(r["passed"] for r in results)
+    risk, risk_reason = ("low", "every pipeline passed") if passed else ("high", "a pipeline blocked")
+    actions = finish_actions(passed, risk)
+    summary = verify_summary(head, results, risk, risk_reason)
+    write_summary(summary + f"\n### {'Would' if dry else 'Did'}\n" + "\n".join(f"- {a}" for a in actions))
+    if dry:
+        return 0
+    previous = next((c for c in reversed(bot_comments) if "<!-- runtime-perf-autofix-verdict -->" in c["body"]), None)
+    if previous:
+        gh.edit_comment(previous["id"], summary)
+    else:
+        gh.comment(pr["number"], summary)
+    if "mark ready" in actions:
+        gh.set_labels(pr["number"], ["autofix:verified"], ["autofix:needs-human"])
+        gh.ready(pr["number"])
+        login = gh.author_login(context["culprit"])
+        if re.fullmatch(r"[A-Za-z0-9-]+", login):
+            try:
+                gh.request_review(pr["number"], login)
+            except subprocess.CalledProcessError as error:
+                print(f"::warning::could not request review from {login}: {error.stderr}")
+        gh.comment(
+            context["issue"],
+            f"Autofix PR {pr['url']} passed verification on every mapped runtime pipeline and is ready for review by "
+            "its code owners and the culprit's author. Nothing merges automatically.",
+        )
+    else:
+        gh.set_labels(pr["number"], ["autofix:needs-human"], ["autofix:verified"])
+        reasons = blocking_reasons(results) + ([f"risk {risk}: {risk_reason}"] if risk != "low" and passed else [])
+        gh.comment(context["issue"], f"Autofix PR {pr['url']} stays a draft for a person: {'; '.join(reasons)}.")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "tenstorrent/tt-metal"))
@@ -957,6 +1457,16 @@ def main(argv=None) -> int:
     p.add_argument("--files", type=int, required=True, help="changed files")
     p.add_argument("--changed-files", required=True, help="file listing the changed paths, one per line")
     p.set_defaults(func=cmd_autofix_gate)
+    p = sub.add_parser("verify-start", help="run the mapped runtime pipelines on an autofix PR's branch")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--dry-run", action="store_true", help="only report what would run")
+    p.set_defaults(func=cmd_verify_start)
+    p = sub.add_parser("verify-collect", help="judge an autofix PR's verification runs against main")
+    p.add_argument("--pr", type=int, help="the autofix PR")
+    p.add_argument("--run-id", type=int, help="a finished pipeline run on an autofix branch, instead of --pr")
+    p.add_argument("--cache", default="perf-artifacts")
+    p.add_argument("--dry-run", action="store_true", help="only report the verdict")
+    p.set_defaults(func=cmd_verify_collect)
     p = sub.add_parser("metrics", help="summarize the auto-fix metrics")
     p.add_argument("--days", type=int, default=7)
     p.set_defaults(func=cmd_metrics)

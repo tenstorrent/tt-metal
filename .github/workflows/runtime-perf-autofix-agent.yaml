@@ -316,6 +316,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      actions: write # start runtime-perf-autofix-verify.yaml
       issues: write # comment on the regression issue, create the autofix labels
       pull-requests: write # label the draft PR
       id-token: write # OSPO Vault sign-in for the PR token
@@ -560,6 +561,12 @@ jobs:
         run: |
           gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body \
             "The autofix agent drafted ${PR_URL} for ${CULPRIT}. It passed the easy gate and goes on to verification; it stays a draft until verification passes."
+
+      - name: Start verification
+        if: steps.gate.outputs.gate == 'pass'
+        env:
+          NUMBER: ${{ steps.pr.outputs.number }}
+        run: gh workflow run runtime-perf-autofix-verify.yaml --repo "$GITHUB_REPOSITORY" --ref main -f pr-number="$NUMBER"
 
       - name: Revoke the PR token
         if: ${{ always() && steps.vault.outcome == 'success' }}

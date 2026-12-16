@@ -1,0 +1,166 @@
+name: "Runtime perf auto-fix: verify"
+
+# Verifies autofix PRs (branches auto/runtime-perf-autofix-*) on the scheduled runtime pipelines they could
+# affect, judged against main. See verify-start and verify-collect in .github/scripts/runtime_perf_watch.py and
+# the path map in .github/runtime-autofix-pipelines.yaml.
+#
+#   * start: runtime-perf-autofix-agent.yaml dispatches this with pr-number once a drafted PR passes the easy
+#     gate, and every push to the PR starts it again. It runs the mapped pipelines on the PR branch, limited to
+#     the regression's architecture and SKUs, lists the runs in a PR comment and keeps the PR a draft. It stops
+#     after max_rounds_per_pr rounds.
+#   * collect: each of those runs finishing starts it. Once all have finished it judges them against main,
+#     replaces the summary comment on the PR, sets the labels, and marks the PR ready with the Vault PR token
+#     only when everything passed and the PR is pr-risk:low. Code owners then review; nothing merges here.
+#
+# The scripts always come from main, never from the PR branch. Until the repository variable
+# RUNTIME_PERF_WATCH_LIVE is "true", both only write what they would do to the job summary.
+
+on:
+  pull_request:
+    types: [synchronize]
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: "Autofix PR to verify"
+        required: true
+        type: string
+      action:
+        description: "start a verification round, or collect and judge the current one"
+        required: false
+        type: choice
+        default: start
+        options: [start, collect]
+  workflow_run:
+    workflows:
+      - "(Runtime) Performance Tests"
+      - "(Runtime) Unit Tests"
+      - "(Runtime) Integration Tests"
+      - "(Runtime) Sanity Tests"
+    types: [completed]
+    branches: ["auto/runtime-perf-autofix-*"]
+
+concurrency:
+  group: >-
+    runtime-perf-autofix-verify-${{ github.event_name == 'workflow_run'
+      && github.event.workflow_run.head_branch
+      || format('pr-{0}', github.event.pull_request.number || inputs.pr-number) }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  DRY_RUN: ${{ vars.RUNTIME_PERF_WATCH_LIVE != 'true' && '--dry-run' || '' }}
+
+jobs:
+  start:
+    if: >-
+      (github.event_name == 'pull_request'
+        && startsWith(github.head_ref, 'auto/runtime-perf-autofix-')
+        && github.event.pull_request.head.repo.full_name == github.repository)
+      || (github.event_name == 'workflow_dispatch' && inputs.action != 'collect')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write # dispatch the runtime pipelines on the PR branch
+      issues: write # comment on the PR and the regression issue
+      pull-requests: write # labels
+      id-token: write # OSPO Vault sign-in for the PR token
+    env:
+      PR: ${{ github.event.pull_request.number || inputs.pr-number }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            tests/__init__.py
+            tests/perf
+          sparse-checkout-cone-mode: false
+      - name: Install dependencies
+        run: pip3 install PyYAML
+      - name: Get the PR token from the OSPO Vault
+        id: vault
+        if: vars.RUNTIME_PERF_BOT_VAULT_ROLE != '' && vars.RUNTIME_PERF_WATCH_LIVE == 'true'
+        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        with:
+          role: ${{ vars.RUNTIME_PERF_BOT_VAULT_ROLE }}
+          github-token: ${{ vars.RUNTIME_PERF_BOT_GITHUB_TOKEN }}
+      - name: Start a verification round
+        env:
+          PR_TOKEN: ${{ steps.vault.outputs.token }}
+        run: |
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::error::pr-number must be a number"; exit 1; }
+          python3 .github/scripts/runtime_perf_watch.py verify-start --pr "$PR" ${DRY_RUN:+"$DRY_RUN"}
+      - name: Revoke the PR token
+        if: ${{ always() && steps.vault.outcome == 'success' }}
+        env:
+          BOT_TOKEN: ${{ steps.vault.outputs.token }}
+        run: |
+          [ -n "${BOT_TOKEN:-}" ] || exit 0
+          printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$BOT_TOKEN" |
+            curl -sS --max-time 10 -o /dev/null -K - -X DELETE https://api.github.com/installation/token || true
+
+  collect:
+    if: >-
+      (github.event_name == 'workflow_run'
+        && github.event.workflow_run.event == 'workflow_dispatch'
+        && startsWith(github.event.workflow_run.head_branch, 'auto/runtime-perf-autofix-')
+        && github.event.workflow_run.head_repository.full_name == github.repository)
+      || (github.event_name == 'workflow_dispatch' && inputs.action == 'collect')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read # run status, jobs and perf artifacts
+      issues: write # comment on the PR and the regression issue
+      pull-requests: write # labels and review request
+      id-token: write # OSPO Vault sign-in for the PR token
+    env:
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      PR: ${{ inputs.pr-number }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            tests/__init__.py
+            tests/perf
+            tests/tt_metal/tt_metal/perf_microbenchmark/dispatch/goldens
+            tests/tt_metal/tt_metal/jit_build/goldens
+            tt_metal/tools/mem_bench/goldens
+          sparse-checkout-cone-mode: false
+      - name: Install dependencies
+        run: pip3 install PyYAML
+      - name: Get the PR token from the OSPO Vault
+        id: vault
+        if: vars.RUNTIME_PERF_BOT_VAULT_ROLE != '' && vars.RUNTIME_PERF_WATCH_LIVE == 'true'
+        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
+        with:
+          role: ${{ vars.RUNTIME_PERF_BOT_VAULT_ROLE }}
+          github-token: ${{ vars.RUNTIME_PERF_BOT_GITHUB_TOKEN }}
+      - name: Judge the verification runs
+        env:
+          PR_TOKEN: ${{ steps.vault.outputs.token }}
+        run: |
+          if [ -n "$RUN_ID" ]; then
+            target=(--run-id "$RUN_ID")
+          else
+            [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::error::pr-number must be a number"; exit 1; }
+            target=(--pr "$PR")
+          fi
+          python3 .github/scripts/runtime_perf_watch.py verify-collect "${target[@]}" ${DRY_RUN:+"$DRY_RUN"}
+      - name: Revoke the PR token
+        if: ${{ always() && steps.vault.outcome == 'success' }}
+        env:
+          BOT_TOKEN: ${{ steps.vault.outputs.token }}
+        run: |
+          [ -n "${BOT_TOKEN:-}" ] || exit 0
+          printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$BOT_TOKEN" |
+            curl -sS --max-time 10 -o /dev/null -K - -X DELETE https://api.github.com/installation/token || true
