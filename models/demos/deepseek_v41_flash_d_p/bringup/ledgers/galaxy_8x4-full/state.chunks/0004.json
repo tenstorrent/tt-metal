@@ -781,6 +781,87 @@
    "GL.2": "stale"
   }
  },
+ "GL.3": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "d1c542c477ef07a93fa29d59fb5e95118de926bc",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "a13c42a5-6337-4956-9dae-d80179528fc5"
+  },
+  "attempt": 2,
+  "attempts": 2,
+  "duration_s": 5.7,
+  "history": [
+   {
+    "s": 456.4,
+    "status": "FAIL",
+    "t": "2026-12-16T09:22:05"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-16T09:22:22",
+    "why": "Overseer: the gate failed on the framework's one-load rule (the auto-added determinism unit loads 40 layers, this test 3); not the test's code. Fixing the gate."
+   },
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "fix",
+    "status": "RESUMED",
+    "t": "2026-12-16T09:22:55"
+   },
+   {
+    "reused": [
+     "GL.3#test_determinism"
+    ],
+    "s": 70.7,
+    "status": "FAIL",
+    "t": "2026-12-16T09:24:18"
+   },
+   {
+    "reused": [
+     "GL.3#test_determinism",
+     "GL.3"
+    ],
+    "s": 5.7,
+    "status": "PASS",
+    "t": "2026-12-16T09:53:40"
+   }
+  ],
+  "last_run": "2026-12-16T09:53:38",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/GL.3.log",
+  "rc": 0,
+  "reason": [],
+  "role": "fix",
+  "stamp": {
+   "reused": [
+    "GL.3#test_determinism",
+    "GL.3"
+   ],
+   "units": {
+    "GL.3": "0c0b2edd975b012f",
+    "GL.3#test_determinism": "9b736ee88384dd6c"
+   }
+  },
+  "started": "2026-12-16T09:53:32",
+  "status": "PASS",
+  "units": {
+   "GL.3": "PASS",
+   "GL.3#test_determinism": "PASS"
+  },
+  "waiting": null
+ },
  "HS.1": {
   "ab_pending": null,
   "agent": {

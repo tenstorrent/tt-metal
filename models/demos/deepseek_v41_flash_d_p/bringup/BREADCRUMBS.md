@@ -1071,3 +1071,16 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   switches).
 - Re-run: `RUNG=s524288_l02 bash models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.1_golden.sh`
   (smoke: RUNG=s16384_l02); device: see the test's docstring (resident submit, BRINGUP_CHUNK=8192).
+
+## GL.3 fix 2 (2026-12-16): test_long_golden_l02 on the gate's one load
+- What: tests/packed/test_long_golden_l02.py asks the loader for `S.layers()` (the determinism unit's request, OV-151 /
+  F283: one model load per gate) instead of [0, 1, 2]; every chunk runs every held layer with `begin_chunk(last=False)`
+  (DECODER_SKIP=decode as served: 0-19 full, 20 its KV head, 21-39 skipped); only layers 0-2 are compared (outputs of
+  the last chunk, every state). The indexer hooks are taken from layers 0-2's indexers (DS41-380: the held type's
+  globals and the current module). `BSEL_CHECK` is a one-slot list: set in place and restored by a finalizer
+  (monkeypatch.setitem failed on it: DS41-590).
+- Forced paths unchanged (block top-k on every eligible indexer call of every executed layer, gather engine every chunk
+  with a history; asserted as before). Limits unchanged.
+- Per-chunk values (rule 20): none touched (a test; begin_chunk's `last` is an existing per-call argument).
+- Needs the full model: the gate's one load is the determinism unit's (40 layers at seq 524288); no extra load.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate GL.3 --spec $BRINGUP_SPEC --check`.

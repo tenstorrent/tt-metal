@@ -1,0 +1,72 @@
+{
+ "used": [
+  {
+   "id": "DS41-380",
+   "how": "hooks set on the held indexer type's __globals__ and the current tt.indexer module, taken from layers 0-2's indexers of the shared 40-layer model",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-311",
+   "how": "kept the dual-globals hook pattern (reloaded modules in the resident runner)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-279",
+   "how": "kept the target.seq bump so the shared load's tables reach the 524288 history",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-590",
+   "how": "new: request S.layers() (the gate's one load), BSEL_CHECK list slot set in place with a finalizer",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how a gate test that compares a layer subset must take the gate's one shared load (F283) and run the other held layers (now DS41-590)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-151",
+   "answer": "done",
+   "evidence": "test_long_golden_l02.py requests S.layers() (determinism's request; GL.3.log showed determinism held 40 layers at seq 524288, not 0-20), runs every held layer with begin_chunk(last=False) (decode: 21-39 skipped, 20 KV head), compares only layers 0-2; forced paths, states and e2e limits unchanged"
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change, no padding"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "no ladder in this gate"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no perf ladder in this gate"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GL.3",
+  "role": "fix",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T09:53:28",
+  "head": "304ee59d15c",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.3.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GL.3.fix.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_l02.py"
+  ]
+ }
+}

@@ -9,9 +9,11 @@ repeated) in 8192-token chunks: the last chunk's layer outputs and every state a
 compressed KV, index keys and top-k ids over every position). Layer 2 is the first KV / index source, so its block
 top-k, the history sends (the gather engine) and the sparse attention over the whole history are the paths checked.
 
-One request, one model of layers 0-2 (the model's loader; BATCH_SHARED), every chunk from 0 on the device
-(state.note_tokens, begin_chunk, embed, model.layer: the single path the serving runtime takes), the device's own
-history (nothing loaded from the golden), then
+One request on the gate's shared load (GL.3, OV-151 / F283: one model load per gate: the spec's layers, the same
+request as the determinism unit's, BATCH_SHARED), every chunk from 0 on the device (state.note_tokens,
+begin_chunk(last=False) as DECODER_SKIP=decode serves a prefill, embed, model.layer over every held layer: the single
+path the serving runtime takes; the layers past 2 just run, under decode 21-39 skipped and 20 its KV head only), the
+device's own history (nothing loaded from the golden); only layers 0-2 are compared, then
     err_layer_L00..L02   rel L2 of the last chunk's layer outputs vs the golden (gated, each with <metric>_limit)
     err_state_<name>_L0i every state over every position (testing/ladder.check_states: float states rel L2, the top-k
                          ids by their missed fraction), each with its limit
@@ -31,7 +33,7 @@ due ran), lg_prefill_seconds, lg_chunk_seconds_max, model_load_s.
     python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd \\
         "BRINGUP_CHUNK=8192 <the gate's packed env> scripts/run_safe_pytest.sh --run-all --no-precompile \\
          models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_l02.py"
-(a load of its own: 3 layers at the 8192 chunk; 64 chunks.)
+(the gate's one load: the spec's layers at the 8192 chunk; 64 chunks.)
 """
 
 from __future__ import annotations
@@ -65,7 +67,7 @@ def _mod(name: str):
 
 
 @mesh_parametrize(timeout_s=7200)
-def test_long_golden_l02(mesh_device, monkeypatch):
+def test_long_golden_l02(mesh_device, monkeypatch, request):
     if mesh_device is None:
         pytest.skip("device test")
     assert PATHS in ("forced", "served"), PATHS
@@ -81,13 +83,17 @@ def test_long_golden_l02(mesh_device, monkeypatch):
 
     if table_seq(int(S.data["target"]["seq"]), chunk) < seq:  # (DS41-279: the load's tables reach the history)
         monkeypatch.setitem(S.data["target"], "seq", seq)
-    model = S.hooks().device_model(mesh_device, S, LAYERS, lm_head=False)
+    # GL.3 (OV-151, F283): the gate's one load, the determinism unit's request (every spec layer; under
+    # DECODER_SKIP=decode its executed layers), never a model of layers 0-2 of its own
+    model = S.hooks().device_model(mesh_device, S, list(S.layers()), lm_head=False)
+    held = list(getattr(model, "layers", S.layers()))
+    assert set(LAYERS) <= set(held), f"the shared model holds layers {held}, not {LAYERS}"
     metrics.record("model_load_s", round(getattr(model, "load_seconds", 0.0), 1))
     assert getattr(model, "chunk", chunk) == chunk, f"the held model's chunk is {model.chunk}, not {chunk}"
     assert seq <= model.max_seq, f"the load's tables reach {model.max_seq} < {seq}"
 
     # the indexer calls' block top-k decisions and calls (DS41-311: the held indexers' module globals and sys.modules')
-    ixs = [b.indexer for b in model.blocks.values() if getattr(b, "indexer", None) is not None]
+    ixs = [model.blocks[i].indexer for i in LAYERS if getattr(model.blocks[i], "indexer", None) is not None]
     assert ixs, "no indexer layer among layers 0-2"
     gl = list({id(d): d for d in [type(ixs[0]).block_topk.__globals__, vars(IX)]}.values())
     decisions, block = [], {"calls": 0}
@@ -113,7 +119,10 @@ def test_long_golden_l02(mesh_device, monkeypatch):
 
     for d in gl:
         monkeypatch.setitem(d, "use_block_select", _wrap(d["use_block_select"], d))
-        monkeypatch.setitem(d["BSEL_CHECK"], 0, _count)
+    # BSEL_CHECK is a one-slot list (tt/indexer.py): set in place, restored after (monkeypatch.setitem needs a dict)
+    for chk in {id(d["BSEL_CHECK"]): d["BSEL_CHECK"] for d in gl}.values():
+        request.addfinalizer(lambda chk=chk, old=chk[0]: chk.__setitem__(0, old))
+        chk[0] = _count
 
     tokens = g.tokens()
     assert tokens.numel() == seq
@@ -132,13 +141,13 @@ def test_long_golden_l02(mesh_device, monkeypatch):
             ids = tokens[s0:end].long()
             t0 = time.time()
             state.note_tokens(ids, s0, end)
-            model.begin_chunk(ids, s0)
+            model.begin_chunk(ids, s0, last=False)
             h = model.embed(ids)
-            for i in LAYERS:
+            for i in held:
                 h2 = model.layer(i, h, s0, state, end)
                 model.free(h)
                 h = h2
-                if c == last:
+                if c == last and i in LAYERS:
                     trail[i] = model.to_host(h).float()
             model.free(h)
             model.sync()
