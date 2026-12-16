@@ -997,7 +997,7 @@ TEST(InterDomainCleanup, CleanupConfirmsWithMarkers) {
             EXPECT_EQ(pending.state, InterDomainState::DRAIN) << d.ports[i].node;
             EXPECT_THAT(
                 error_of([&] { d.connect_all({i}, std::chrono::seconds(5)); }),
-                HasSubstr("is not confirmed"));
+                AllOf(HasSubstr("is not confirmed"), HasSubstr("markers)")));
             EXPECT_TRUE(same_block(pending, get_inter_domain_control(d.ports[i])))
                 << d.ports[i].node << ": a refused connect changed the router";
         }
@@ -1165,7 +1165,7 @@ TEST(InterDomainCleanup, DisconnectWaitsForTheNewSessionsPeer) {
         for (size_t i : cables) {
             EXPECT_THAT(
                 error_of([&] { disconnect_inter_domain(d.ports[i], std::chrono::seconds(3)); }),
-                HasSubstr("NOTIFY_HOST"));
+                AllOf(HasSubstr("no disconnect marker from the peer"), HasSubstr("NOTIFY_HOST")));
         }
         expect_cleaned(d, cables);
         d.connect_all(cables);
@@ -1364,9 +1364,11 @@ TEST(InterDomainCleanup, WorkerSurvivesACleanup) {
                        cable, blocked_batch, true, {.count = kRequests, .every_chip = every_chip, .progress = true}) /
                    kRequests;
             EXPECT_LT(d.published_when_still(cable), kPacketsPerSender) << "the parked peer took every packet";
-            EXPECT_EQ(
-                get_inter_domain_exit_table(*d.mesh, d.handler_of.at(d.mine[cable].asic)).accepted,
-                tables.at(d.mine[cable].asic).accepted + 1);
+            for (const auto& [asic, was] : tables) {
+                const auto t = get_inter_domain_exit_table(*d.mesh, d.handler_of.at(asic));
+                ASSERT_EQ(t.accepted, was.accepted + 1) << asic << ": the run did not stall in its first request";
+                ASSERT_EQ(t.rejected, was.rejected) << asic << ": a request was rejected before the cleanup";
+            }
             EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
             EXPECT_FALSE(d.finished_within(std::chrono::seconds(0))) << "the run finished with the peer parked";
 
@@ -1453,7 +1455,8 @@ TEST(InterDomainCleanup, WorkerKeepsItsConnection) {
     if (!d.is_failed()) {
         EXPECT_EQ(landed, kPacketsPerSender) << "the request after the reconnect";
         EXPECT_THAT(
-            error_of([&] { disconnect_inter_domain(port, std::chrono::seconds(2)); }), HasSubstr("NOTIFY_HOST"));
+            error_of([&] { disconnect_inter_domain(port, std::chrono::seconds(2)); }),
+            AllOf(HasSubstr("no disconnect marker from the peer"), HasSubstr("NOTIFY_HOST")));
         const auto before = get_inter_domain_control(port);
         d.release(cable, kRequests);
         EXPECT_FALSE(d.finished_within(kSettle)) << "a send was served in NOTIFY_HOST";
