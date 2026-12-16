@@ -1793,8 +1793,15 @@ def test_reshape_host_tile_after_explicit_padded_shape(op_name):
 @pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
 @pytest.mark.parametrize(
     "dtype, pad_value",
-    [(ttnn.bfloat16, 7.0), (ttnn.float32, 7.0), (ttnn.uint32, 5), (ttnn.int32, -3.0)],
-    ids=["bfloat16", "float32", "uint32", "int32"],
+    [
+        (ttnn.bfloat16, 7.0),
+        (ttnn.float32, 7.0),
+        (ttnn.uint32, 5),
+        (ttnn.int32, -3.0),
+        (ttnn.uint16, 5),
+        (ttnn.uint8, 5),
+    ],
+    ids=["bfloat16", "float32", "uint32", "int32", "uint16", "uint8"],
 )
 def test_reshape_host_tile_pad_value(op_name, dtype, pad_value):
     """A host reshape that moves values between tiles fills the new tile padding with pad_value, as the device path
