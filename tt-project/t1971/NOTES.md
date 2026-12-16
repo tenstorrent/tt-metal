@@ -748,3 +748,11 @@ Next run, in this order:
 4. CPU rescore rows as they come (`cpurows1971.py`): motion of tx5, fl10p4, st6; fl15 background and motion ('STOP fl15'
    at once if a row is under its bar); the others after.
 5. The final per-cell table and the hand-off (follow-ups: item 6 of 'Next run' further up).
+
+12:24 PST: handed off `waiting` (probe `bash tt-project/t1971/wake-nine.sh 1797456259`; on pass the harness runs
+finish-nine.sh). Order o1078 (message id 6753, the dropped second-pass sound) is task 1990's: nothing changed here.
+It touches the rows in one way: every sound line of this task was read on ltx-rt 02551066d492, which has no
+second-pass sound fix; where that tree returns the first pass's sound the lines cover the device step in the small
+pass only. Said in the hand-off, with a proposed sound re-read per default-on cell after the fix lands (follow-up).
+ltx-rt at 12:23 PST has the default on for fl10 (92747ceb1666), st10 (7f6a6f2d757a), tx10 (c3aa12b56948),
+st5 (43af2ee2c2d5) and tx5 (b8e76868a126): task 1991's landings.
