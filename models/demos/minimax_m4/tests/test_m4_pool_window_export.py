@@ -60,8 +60,20 @@ def test_m4_pool_window_export(mesh_device, device_params, m4_cfg, monkeypatch):
         ttnn.synchronize_device(mesh_device)
         raw = torch.stack([ttnn.to_torch(t).float().reshape(-1, cfg.idx_dim) for t in
                            ttnn.get_device_tensors(attn.raw_tap[0])])  # [sp, cl, 128]
+        # RNE check (t4 12-16): the device fp32 -> bf16 typecast of ALL raw keys of the chunk vs torch's bf16 cast
+        # (RNE), bit for bit; also counted against truncation to name the mode if it is not RNE.
+        dev_b = torch.stack([ttnn.to_torch(t).reshape(-1, cfg.idx_dim) for t in
+                             ttnn.get_device_tensors(attn.pool_tap[0])]).view(torch.int16)  # [sp, cl, 128]
+        rne = raw.bfloat16().view(torch.int16)
+        trn = (raw.view(torch.int32) >> 16).to(torch.int16)
+        n_rne, n_trn = int((dev_b != rne).sum()), int((dev_b != trn).sum())
+        ties = int((raw.view(torch.int32) & 0xFFFF != 0x8000).logical_not().sum())
+        logger.info(f"[{start},{end}) RNE_CHECK device typecast vs torch bf16 (RNE): {n_rne}/{rne.numel()} differ; "
+                    f"vs truncation: {n_trn} differ; exact-tie inputs: {ties}")
+        if n_rne:
+            bad.append(f"[{start},{end}) device typecast not RNE ({n_rne} differ)")
         tap = torch.stack([ttnn.to_torch(t).reshape(-1)[: 4 * cfg.idx_dim] for t in
-                           ttnn.get_device_tensors(attn.pool_tap[0])])  # [sp, 512] row-major [4,128], bf16
+                           ttnn.get_device_tensors(attn.pool_tap[1])])  # [sp, 512] row-major [4,128], bf16
         attn.raw_tap = attn.pool_tap = None
         pos = attn.chunk_positions(start, C)  # [sp, cl]
         first, k = kt.open_group(end - 1)

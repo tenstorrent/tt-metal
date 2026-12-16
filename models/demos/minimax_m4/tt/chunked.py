@@ -403,13 +403,16 @@ class M4ChunkedAttention(M4PrefillAttention):
         # one-hot matmul has one non-zero term per output: exact.
         raw_b = ttnn.typecast(raw, ttnn.bfloat16)
         part = ttnn.matmul(ctx["grp_sel"], raw_b, dtype=ttnn.bfloat16, compute_kernel_config=_FP32_ACC)  # [1,1,4,128]
-        ttnn.deallocate(raw_b)
+        if getattr(self, "pool_tap", None) is not None:  # test only: the device fp32 -> bf16 cast (RNE check)
+            self.pool_tap.append(raw_b)
+        else:
+            ttnn.deallocate(raw_b)
         allp = ttnn.all_gather(
             part, dim=1, cluster_axis=self.sp_axis, num_links=self.num_links, topology=ttnn.Topology.Linear
         )  # [1,sp,4,128]
         win = ttnn.sum(allp, dim=1, keepdim=True)  # [1,1,4,128]: one non-zero term per element (exact)
         if getattr(self, "pool_tap", None) is not None:  # test only: the selected window before the permute
-            self.pool_tap.append(win)
+            self.pool_tap.append(win)  # pool_tap = [raw_b, win]
         win = ttnn.reshape(ttnn.to_layout(win, ttnn.ROW_MAJOR_LAYOUT), (c.pool_ratio, 4, 2, 16))
         win = ttnn.reshape(ttnn.permute(win, (1, 2, 0, 3)), (1, 1, 1, c.pool_ratio * c.idx_dim))  # decode order
         win = ttnn.to_layout(win, ttnn.TILE_LAYOUT)
