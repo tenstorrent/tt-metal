@@ -13,6 +13,7 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-field.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_FIELD
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-target-inc.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_TARGET
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-unpack-engine.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_UNPACK_ENGINE
+// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-unpack-dest.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_UNPACK_DEST
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/raw-int-target.cpp 2>&1 | FileCheck %s --check-prefix=WRONG_TARGET_TYPE
 //
 // Value width bounds (18-bit Tile, 11-bit Face/Row/All):
@@ -29,7 +30,8 @@
 // INVALID_TARGET: error: static assertion failed: TDMA counter Target must be in [Unpacker0, All]
 // INVALID_FIELD: error: static assertion failed: TDMA counter Field must be Tile, Face, Row, or All
 // INVALID_UNPACK_ENGINE: error: static assertion failed: Unpack Engine must be Unpacker0, Unpacker1, or Unpacker2
-// WRONG_TARGET_TYPE: error: static assertion failed: TDMA counter target must be hal::tdma::counters::Target or hal::unpack::Engine
+// INVALID_UNPACK_DEST: error: static assertion failed: Unpack Destination must be SrcA, SrcB, SrcS, or Dest
+// WRONG_TARGET_TYPE: error: static assertion failed: TDMA counter target must be hal::tdma::counters::Target, hal::unpack::Engine, or hal::unpack::Destination
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
 // CONSTEXPR_SET_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"TDMA counter SET value exceeds hardware counter width (18b for Tile, 11b for Face/Row/All)"))'
 // CONSTEXPR_SET_OOB: error: '__builtin_trap()' is not a constant expression
@@ -79,6 +81,14 @@ static_assert(static_cast<std::uint32_t>(counters::set_dst_operation<Tgt::AllPac
 static_assert(static_cast<std::uint32_t>(counters::reset_dst_operation<Tgt::All>()) == expected_word(0x0du, 3u, 7u, 0u));
 static_assert(static_cast<std::uint32_t>(counters::reset_src_operation<Unp::Unpacker2>()) == expected_word(0x06u, 3u, 2u, 0u));
 
+// Direct hal::unpack::Destination acceptance (Dest must map to Unpacker0 = 0, never Packer0 = 3).
+using Route = hal::unpack::Destination;
+static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Route::SrcA>(10u)) == expected_word(0x06u, 0u, 0u, 10u));
+static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Route::SrcB>(11u)) == expected_word(0x06u, 0u, 1u, 11u));
+static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Route::SrcS>(12u)) == expected_word(0x06u, 0u, 2u, 12u));
+static_assert(static_cast<std::uint32_t>(counters::set_dst_operation<Route::Dest>(13u)) == expected_word(0x0du, 0u, 0u, 13u));
+static_assert(static_cast<std::uint32_t>(counters::increment_dst_operation<Route::Dest>(1u)) == expected_word(0x0eu, 0u, 0u, 1u));
+
 // Increment & modular 18-bit decrement (Tile only).
 static_assert(static_cast<std::uint32_t>(counters::increment_src_operation<Unp::Unpacker0>(0x3ffffu)) == expected_word(0x07u, 0u, 0u, 0x3ffffu));
 static_assert(static_cast<std::uint32_t>(counters::increment_dst_operation<Tgt::Packer0>(17u)) == expected_word(0x0eu, 0u, 3u, 17u));
@@ -116,6 +126,14 @@ void probe()
 void probe()
 {
     hal::tdma::counters::set_src<static_cast<hal::unpack::Engine>(3)>(0u);
+}
+
+//--- forged-unpack-dest.cpp
+#include "hal/tdma/counters.h"
+
+void probe()
+{
+    hal::tdma::counters::set_dst<static_cast<hal::unpack::Destination>(4)>(0u);
 }
 
 //--- raw-int-target.cpp
