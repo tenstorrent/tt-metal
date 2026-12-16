@@ -112,3 +112,22 @@ Write drive1981.py, run1981.sh, blx04-submit.sh, chain, read script; then, once 
     yyz2-c31u02. Device side of the same noise: only the mp4 track of `data/t1940/c21/out/s42c/base-s42-*.mp4`.
   - The many-hours CPU render is not needed: task 1940 already holds its result.
 - Left: nothing in this task. Follow-ups in result.json (decode of task 1940's latents; the cause of the left/right disagreement on distilled recipes).
+
+## 10:03 PST: ErosMax fast, the authors' transformer's latents decoded (coordinator's order of 09:53 PST, CPU only)
+
+- Done: `dec1981.sh` decoded task 1940's final audio latents (`/home/smarton/fasth3/data/t1940/rec/s42/p2-latent-audio.npy`, ComfyUI on CPU,
+  fp32, Momo scene, seed 42, the device's start noise) with the authors' audio decoder and vocoder (fp32, yyz2-c31u02, host cores), then read1981.py.
+  Rows: `/home/smarton/fasth3/data/t1981/reads/authors-erosmax/read.jsonl`; the denorm row and the device row are appended to
+  `/home/smarton/fasth3/private/audio-artifacts/authors/rows.jsonl`; pair `authors/erosmax-fast-authors-momo-vs-device-hedgehog-s42-a-then-b.wav`.
+- The saved latents are normalized: decoded after `x * std + mean` the latent std is 1.11 (device's of task 1980: 1.19), Whisper reads all
+  10 words, silences exist. Decoded as saved: one word misheard, no silence. Only the denorm reading is handed out.
+- Authors' ErosMax fast (Momo s42): LUFS -15.33, peak -0.09 dBFS, 0 clipped, 18 samples >= 0.9, flatness 0.0020, side/mid -16.95 dB
+  (1-2 kHz -14.92, 2-4 kHz -13.78), above 4/8/12 kHz -18.17/-27.35/-41.57 dB, L/R corr 0.9605, word prob 0.922, 10 of 10 words by hand
+  (the script's word_err is against the hedgehog lines: ignore it on this scene).
+- Device side of the same clip is MISSING: task 1940's device clips (`data/t1940/c21/out/s42c/*.mp4`) are video only and its latent dump stops
+  before step 2. The b side is the device's ErosMax fast on the hedgehog scene, seed 42 (task 1422's record): another scene and noise.
+  So the 4.7 dB more side/mid on the device (-12.26 against -16.95) is not split between scene and device. Flash, same noise: 1.4 dB.
+- Note 'ROWS audio authors' transformer against ours, ErosMax fast' posted 10:00 PST (text: `/home/smarton/fasth3/data/t1981/authors-erosmax-note.txt`).
+  Slip in it: the hedgehog lines are 23 words, not 22 (device row: 23 of 23 and one inserted).
+- Left for a follow-up (needs a device job, about a minute): render task 1940's Momo clip (ErosMax fast, seed 42, same start noise) with its
+  raw sound saved, read it beside `yyz2-c31u02:/mnt/raid/smarton/fasth3-t1735/t1981/authors-erosmax-dec/erosmax-fast-authors-momo-s42-denorm.npy`.
