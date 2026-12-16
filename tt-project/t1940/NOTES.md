@@ -60,7 +60,7 @@
 - Ledger: #10871 (c21u08 folder + raw file), #10872 (blx04 data folder). Task 1936's #10859, #10854 are mine to close
   at clean-up (follow-up 23027, rule of message id 5106).
 
-## State 17:10 PST 12-15 (run 7720, 8th compaction: hand-off `waiting`)
+## State 17:02 PST 12-15 (run 7720, 8th compaction: hand-off `waiting`)
 
 Done
 - Job a (yyz2-c21u08, broker, 142 s): seed 42 base, 243 frames, with saves. Frames sha `3ee162098ec44705` = task 1936's base
@@ -79,14 +79,15 @@ Done
 - `shim1940.py` checked: gives 0.978 / 0.398 / 0.088 on the device base clip, as shim.py (regflick empties sys.argv on
   import: the copy takes its clips before the import). Rows in `/home/smarton/fasth3/data/t1940/meas/`.
 - c31u02: folder `/mnt/raid/smarton/fasth3-t1940` (ledger #10873), staged by `stage1940b.sh` (7 files). Set-up: ComfyUI
-  89f6f3d5 and the video VAE (sha256 ok) there at 17:03 PST; venv was installing. /mnt/raid 193 G free at 17:03 PST.
+  89f6f3d5 and the video VAE (sha256 ok) there at 16:59 PST, venv too by 17:00 PST. /mnt/raid 193 G free at 16:59 PST, 155 G at 17:01 PST
+  (weights coming in at about 70 MB/s; audio VAE and upscaler done, low-step file and text encoder under way).
 - Running on c31u02 (remote detach, `survives_reboot true`, logs in `…/fasth3-t1940/detach/`):
-  - `dec-r1` (started 16:59 PST by hand): `chain1940b.sh dev-s42 22 0` = set-up, tail decode of the last 22 latent frames
+  - `dec-r1` (started 16:58 PST by hand; the tail decode itself began 16:59:33 PST): `chain1940b.sh dev-s42 22 0` = set-up, tail decode of the last 22 latent frames
     (73 frames; the last 28 = frames 215-242), then the full decode. CPUS 21-31,0,3, 13 threads, nice 19.
-    Estimates: tail about 48 min (ends about 17:55 PST), full about 2.6 h (ends about 20:40 PST).
-  - `wts-r1` (17:05 PST): `rig1940.sh setup v1t te avae up` (92.3 G, public, no token, sha256 checked, resumable).
+    Estimates: tail about 48 min (ends about 17:48 PST), full about 2.6 h (ends about 20:40 PST).
+  - `wts-r1` (16:59 PST): `rig1940.sh setup v1t te avae up` (92.3 G, public, no token, sha256 checked, resumable).
 - Watcher on blx04: `t1940-watch` (run 7720; `watch1940.sh`): pulls each finished decode, exports, measures, reports;
-  restarts the chain after a host restart (next name dec-r2; `$L/STARTS`). At 17:08 PST it still waited behind blx04's
+  restarts the chain after a host restart (next name dec-r2; `$L/STARTS`). At 17:01 PST it still waited behind blx04's
   stream guard (`ttp occupancy --wait --step test g15blx04`), so nothing was pulled yet. If it is still held when the
   tail decode is done: pull by hand (`ttp lock --cpu yyz2-c31u02 -- ttp copy -- rsync -a --partial
   yyz2-c31u02:/mnt/raid/smarton/fasth3-t1940/out-dec/dev-s42-tail22/ /home/smarton/fasth3/data/t1940/c31/out-dec/dev-s42-tail22/`)
@@ -105,3 +106,5 @@ Next (in order)
    `touch /mnt/raid/smarton/fasth3-t1940/stop` + its pid if the recipe should go first, and say so).
 3. Full decode row, clip `em4_refvae_s42_cpu.mp4` to em4 with README entry. 4. Bisect. 5. Clean-up on c21u08 (before
    21:30 PST for any device job; removals under the rule of message id 5106), ledger #10871, #10859, #10854.
+- The two ROWS notes and the o948 progress line of this run carry a stamp about 10 min ahead (17:12 / 17:14 PST; sent 17:01 PST).
+- Wake: `bash tt-project/t1940/probe1940.sh 1797387300` (tail decode pulled and measured, watcher ended, or 18:15 PST).
