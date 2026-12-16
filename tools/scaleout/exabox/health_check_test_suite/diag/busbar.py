@@ -4,7 +4,9 @@
 
 """The bus-bar stage: the tier's BUSBAR_STEPS (tiers.py), each a clock-checked quiet then one of metal's loads,
 with the trays' HSCs polled throughout (HEALTH_CHECK.md, "Bus-bar stage"). A lost chip ends the loads; each leg
-writes its name and boot_id to LEG_FILE, which a reboot keeps, so the next run can say the host rebooted during it."""
+writes its name and boot_id to LEG_FILE, which a reboot keeps, so the next run can say the host rebooted during it.
+LEG_FILE is $HC_BUSBAR_LEG_FILE, else health-check-<uid>/busbar_leg.json under $TMPDIR, else under /var/tmp (a node whose
+root disk is full sets one to another disk; a TMPDIR a reboot empties loses the reboot note)."""
 from __future__ import annotations
 
 import json
@@ -48,7 +50,10 @@ QUIET_CAP_S = 300
 BRINGUP_S = 600  # a load's bring-up and compile, on top of its step length
 HANG_GRACE_S = 60  # past the load's own --timeout: only a chip that never answers is a hang
 VOUT_LOW_V = 12.1  # a brick still at its 12.00 V default
-LEG_FILE = Path(f"/var/tmp/health-check-{os.getuid()}/busbar_leg.json")
+LEG_FILE = Path(
+    os.environ.get("HC_BUSBAR_LEG_FILE")
+    or Path(os.environ.get("TMPDIR") or "/var/tmp") / f"health-check-{os.getuid()}" / "busbar_leg.json"
+)
 BOOT_S = 1800  # power loss to the next boot, on top of the leg's own end
 STOP_GRACE_S = 5  # TERM then KILL, inside the wrapper's 10 s TERM-to-KILL
 PCC_RE = re.compile(r"Device (\d+) PCC: (?!1\.0\b)(\S+)")

@@ -102,6 +102,9 @@ from tiers import (  # noqa: E402
 )
 
 
+SNAPSHOT_OUT = Path(os.environ.get("TMPDIR") or "/tmp") / "diag_snapshot.json"  # a full /tmp: TMPDIR names another disk
+
+
 def _with_trays(args) -> str:
     """The stage config text with --trays added to the argv of each of the caller's "part" steps (a part program that
     loads chosen trays takes --trays). It needs busbar_steps or busbar_extra with a part step; the in-tree loads use
@@ -284,7 +287,7 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         "busbar_steps.",
     )
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
-    ap.add_argument("--snapshot-out", type=Path, default=Path("/tmp/diag_snapshot.json"))
+    ap.add_argument("--snapshot-out", type=Path, default=SNAPSHOT_OUT)
     return ap
 
 
@@ -484,7 +487,7 @@ def run_diag(
     skip_erisc_debug: bool = False,
     erisc_elf_dir: Path = DEFAULT_ERISC_ELF_DIR,
     output: Path = Path("diag_report.json"),
-    snapshot_out: Path = Path("/tmp/diag_snapshot.json"),
+    snapshot_out: Path = SNAPSHOT_OUT,
 ) -> tuple[int, dict]:
     """Run the full pipeline (snapshot → resets → tests → retest → bus-bar → links → triage → ETH status → QSFP tests
     → sys-triage → ERISC debug → AER).
