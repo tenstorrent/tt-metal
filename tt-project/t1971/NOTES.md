@@ -25,7 +25,7 @@ Per cell, on switched on against off from the same noise, seeds 42-44:
 ## Next step
 Post the FIRST note, obligation progress, then build the kit from tt-project/t1965 (branch ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l).
 
-## State 07:15 PST 12-16 (run 7911)
+## State 06:57 PST 12-16 (run 7911)
 
 - Done: Part A. SERVED-RECIPES.md committed (e6999cfc3e46); the 'FIRST: served recipes' note sent 07:05 PST; obligation o1030 progress recorded (no milestone receipt yet: it needs the note seen in chat c3897f6 with the 8.0 s rows restated).
 - Ledger entry made for /home/smarton/fasth3/data/t1971 (blx04, expires 7 d); folders job/ out/ tmp/ cwd/ created.
@@ -33,3 +33,38 @@ Post the FIRST note, obligation progress, then build the kit from tt-project/t19
 - J1 gets a 4th arm: Ef = quality 'fast' first + last (3 + 1 Euler, PROMPT_KEYFRAMES=1), 1 + 3 clips, beside Es = the stream form (PROMPT_KEYFRAMES=0), 1 + 6.
 - Owed after J1 is read: a 'ROWS served recipes seconds' note (both recipes, stage split, load, chip clock, reconcile and gap lines, which cuts act, open cuts).
 - Next step: build the kit (drive1971.py, run1971.sh, chain1971.sh, blx04-submit.sh, env1971.yaml) from tt-project/t1965 on branch ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l, note the job count and box-minutes, lint, launch J1 detached, then the read kit.
+
+## Text stream pair (order 6616, update 07:05 PST): pass/miss rule, written 07:26 PST before any clip was opened
+
+Arms, same noise, seeds 42-44, text only, 10 s 1344x768 (243 frames), ErosMax as served:
+- `tsp4` (dense, left): today's text stream clip, one pass of 4 Euler at full size. Keys as serving sends them:
+  `MINIMAX_H3_LOWRES_STEPS=0`, `MINIMAX_H3_PROMPT_KEYFRAMES=1`, no sampler key, `num_inference_steps=5`.
+- `ts31` (the arm, right): 3 small + learned upscale + 1 full Euler. Keys: `MINIMAX_H3_SAMPLER=euler`,
+  `MINIMAX_H3_LOWRES_SCALE=2/3`, `MINIMAX_H3_LOWRES_UPSCALE=learned`, `MINIMAX_H3_LOWRES_STEPS=3`,
+  `MINIMAX_H3_REFINE_STEPS=1`, `MINIMAX_H3_PROMPT_KEYFRAMES=1`, `num_inference_steps=4`.
+
+The two arms are different recipes, so PSNR / PCC between them say little: a first pass only, reported, never a drop.
+- VBench: pass when the arm's mean of each dimension is not below dense's mean by more than dense's own seed SD
+  (3 seeds). A line within 0.002 of that bar is rescored on CPU.
+- Background stability: the arm's swim against dense on each seed; pass when the ratio arm / dense is not over 1.25
+  on any seed and its mean over the seeds is not over 1 + twice dense's seed-to-seed spread (SD / mean).
+  A clip that swims does not pass, whatever the seconds.
+- Look (sheet, dense left, arm right): miss on any of these in the arm that dense lacks: a tile seam, banding,
+  an upscaler grid or ringing, smeared or lost fine detail (hair, text, leaves) at frames 8, 24, 120 and the last,
+  flicker in still areas, a subject that melts or doubles.
+- Sound, each arm on its own: loudness within 1 LU of dense, no new clipping, silence share alike, speech/sync
+  where there is speech.
+- Model-free measures (still-pixel flicker, detail): the arm within dense's seed spread, or better.
+- Seconds: both arms, whole clip with the stage split, 1-minute load, chip clock; reported beside the verdict,
+  not part of pass/miss.
+Text on 3 + 1 "holds up" only if every line above passes on all three seeds.
+
+## Job plan (07:26 PST)
+
+- j1 (2 tries): es10 (3 + 1 Euler stream form, first + last, 2 untimed + 6 timed), tsp4, ts31 (text stream pair,
+  1 + 3 each, exported), fl10 (8 + 3 LCM first + last, off/on, 1 + 3 each, exported); try 2: fl10b (3 more timed
+  clips a side, no export). ef10 (quality 'fast') moved to j2.
+- j2: st10, tx10 (8 + 3 LCM off/on), ef10. j3: 5 s cells. j4: 6 s and 15 s. j5: picker 4 (4 + 3 LCM).
+- Count: 5 jobs, at most 8 submits (j1, j4, j5 may take 2 tries), 6-9.5 box-minutes each, about 60 box-minutes.
+- Launch: `ttp detach t1971-j1 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1971/job/chain1971.sh c1 j1:2`
+- Rows: /home/smarton/fasth3/data/t1971/out/j1/clips.jsonl; table: `fasth3_ab.py table clips.jsonl`.
