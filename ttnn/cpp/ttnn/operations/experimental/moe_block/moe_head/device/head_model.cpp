@@ -400,17 +400,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     // the gather: the TP rings, simple placement in the mover column
     model.k_shard_tiles = sizing.hidden_tiles / tp_size;
     model.k_steps_per_shard = model.k_shard_tiles / sizing.k_step_tiles;
-    // Keep complete step pairs. For repeated gate/up passes, prefer a whole
-    // number of rotations of both owner families within each segment.
-    model.x_segment_steps = model.k_steps_per_shard;
-    for (uint32_t steps = 2; steps < model.k_steps_per_shard; steps += 2) {
-        const uint32_t pairs = steps / 2;
-        if (model.k_steps_per_shard % steps == 0 &&
-            (sizing.gate_up_passes == 1 || (pairs % sizing.family0_size == 0 && pairs % sizing.family1_size == 0))) {
-            model.x_segment_steps = steps;
-            break;
-        }
-    }
+    model.x_segment_steps = sizing.x_segment_steps();
     model.x_segments_per_shard = model.k_steps_per_shard / model.x_segment_steps;
     model.group = port_group(shape);
     for (uint32_t row = 0; row < model.mesh_rows; ++row) {

@@ -217,6 +217,16 @@ has delivered it, and clears the source counters after the last part. Scoring ke
 FP32 order. Padded rows consume every ready page even when they skip scoring. Each iteration keeps
 its slots until scoring finishes.
 
+For multi-pass gate/up with partial sums in L1, the planner can transfer two K steps together.
+It prefers the wider layout when both fit, their predicted costs tie, each original X step fills a
+packet, both layouts retain X for every pass, and the gather segments and router chunks cover the
+same K tiles. A single chunk on a TP line keeps the smaller step for earlier relays.
+
+On Blackhole 8×4 Ring×Ring, Mistral Large 4 transfers 12 K tiles per handoff and accumulates
+every six tiles. The receiver waits once for X and weights and uses two offsets in each buffer. It
+packs both FP32 partial sums in the original order before releasing the buffers. This halves the
+handoffs while keeping the packet count and weight precision unchanged.
+
 On a balanced ring the last activation shard comes from the opposite chip. With row reduce-scatter,
 that same chip needs the first output rows sent over two hops. The gather can finish those rows first
 when the final K segment has two separately signaled steps and each engine row has two tile rows.

@@ -310,6 +310,8 @@ struct SharedExpertSizing {
     bool in_family1(uint32_t column) const;
     // (x slots column owns a row chunk: its family 0 ones, all of them)
     uint32_t family0_slots(uint32_t column) const;
+    uint32_t x_segment_steps() const;
+    bool can_retain_x_segment() const;
     uint32_t owned_slots(uint32_t column) const;
     // family0_columns, family1_columns, then per column (owned slots, family 0 slots)
     std::vector<uint32_t> family_table() const;

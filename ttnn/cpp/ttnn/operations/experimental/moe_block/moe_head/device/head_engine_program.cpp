@@ -312,13 +312,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             cbs.push_back(
                 arena_cb(buffers[SOURCE_ARENA], cb_index, sizing.at(key), u32(size), data_format, page, all_cores));
         };
-    // Use the two streaming slots plus the tail of the H gather buffer to retain a whole
-    // segment of X for every gate/up pass. The H exchange starts only after X is consumed.
-    // The router may already be using H when X starts arriving.
     const uint32_t x_step_bytes = row_tiles_per_core * sizing.k_step_tiles * kBf16TileBytes;
     const int64_t x_end = sizing.at("xin") + 2 * x_step_bytes;
-    const bool retain_x = sizing.at("rx") >= sizing.at("xin") &&
-                          x_end - sizing.at("hall") >= int64_t(model.x_segment_steps) * x_step_bytes;
+    const bool retain_x = sizing.can_retain_x_segment();
     const uint32_t x_steps = retain_x ? model.x_segment_steps : 2;
     const uint32_t x_bytes = x_steps * x_step_bytes;
     const uint32_t x_offset = u32(x_end - x_bytes);
@@ -644,6 +640,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kEngineRows, engine_rows},
         {names::kRowTilesPerCore, row_tiles_per_core},
         {names::kKStepTiles, sizing.k_step_tiles},
+        {names::kGateUpAccumulationTiles, model.config.layout.gate_up_accumulation_tiles},
         {names::kGateUpKSteps, sizing.num_k_steps},
         {names::kXStepsCached, x_steps},
         {names::kGateUpPasses, sizing.gate_up_passes},

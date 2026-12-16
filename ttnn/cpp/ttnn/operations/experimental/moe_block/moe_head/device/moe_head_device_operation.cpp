@@ -119,6 +119,7 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         config.layout.row_tiles_per_core,
         config.layout.row_chunks,
         config.layout.k_step_tiles,
+        config.layout.gate_up_accumulation_tiles,
         config.layout.engine_columns,
         config.layout.compact_reduce_scatter_zones,
         config.layout.router_iterations,

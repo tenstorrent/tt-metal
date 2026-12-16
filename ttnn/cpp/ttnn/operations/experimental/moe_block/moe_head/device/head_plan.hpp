@@ -94,7 +94,8 @@ struct HeadLayout {
     uint32_t engine_rows = 0;
     uint32_t row_tiles_per_core = 0;
     uint32_t row_chunks = 0;
-    uint32_t k_step_tiles = 0;
+    uint32_t k_step_tiles = 0;                // X and weight transfer width
+    uint32_t gate_up_accumulation_tiles = 0;  // K tiles between FP32 partial sum updates
     uint32_t engine_columns = kHeadEngineColumns;
     bool compact_reduce_scatter_zones = false;  // compact RS arrival zones
     // router iterations: the router stage (logits, top-K, routing rows) runs router_iterations times, each over

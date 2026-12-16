@@ -69,6 +69,9 @@ constexpr uint32_t router_out_cb = get_named_compile_time_arg_val(names::kRouter
 constexpr uint32_t shared_expert_dest_tiles = get_named_compile_time_arg_val(names::kSharedExpertDestTiles);
 // gate / up holds a DEST window over a shard's K, else wide passes: each K step through every window, summed in L1
 constexpr bool gate_up_holds_dest = get_named_compile_time_arg_val(names::kGateUpHoldsDest) != 0;
+constexpr uint32_t gate_up_accumulation_tiles = get_named_compile_time_arg_val(names::kGateUpAccumulationTiles);
+static_assert(gate_up_accumulation_tiles && k_step_tiles % gate_up_accumulation_tiles == 0);
+static_assert(!gate_up_holds_dest || gate_up_accumulation_tiles == k_step_tiles);
 constexpr uint32_t window_columns = shared_expert_dest_tiles / row_tiles_per_core;
 // (a wide pass's fp32 slot in cb_partial_sums)
 constexpr uint32_t down_scratch_tiles = 2 * shared_expert_dest_tiles;
@@ -253,18 +256,18 @@ void router_logits(uint32_t column_tiles) {
 constexpr bool shared_expert_row_mop = true;
 
 // X rows and K steps are contiguous. Weights advance by the entire pass width, even for a narrow window.
-FORCE_INLINE void gate_up_step(uint32_t pass_width, uint32_t first_column, uint32_t columns) {
+FORCE_INLINE void gate_up_step(uint32_t pass_width, uint32_t first_column, uint32_t columns, uint32_t k_offset = 0) {
     matmul_block_k<shared_expert_row_mop>(
         cb_x,
         cb_w,
-        0,
-        first_column,
+        k_offset,
+        first_column + k_offset * pass_width,
         0,
         /*transpose=*/false,
         columns,
         row_tiles_per_core,
         k_step_tiles,
-        k_step_tiles,
+        gate_up_accumulation_tiles,
         pass_width);
 }
 
@@ -679,29 +682,32 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                             cb_wait_front(cb_x, row_tiles_per_core * k_step_tiles);
                             cb_wait_front(cb_w, w_slot_tiles);
                             pack_reconfig_data_format(cb_partial_sums);
-                            for (uint32_t window = 0; window < windows; ++window) {
-                                const uint32_t first_column = window * window_columns;
-                                const uint32_t columns = std::min(window_columns, pass_width - first_column);
-                                if (columns != init_columns) {
-                                    matmul_block_init<shared_expert_row_mop>(
-                                        cb_x, cb_w, false, columns, row_tiles_per_core, k_step_tiles);
-                                    init_columns = columns;
-                                }
-                                tile_regs_acquire();
-                                gate_up_step(pass_width, first_column, columns);
-                                tile_regs_commit();
-                                tile_regs_wait();
-                                pack_reconfig_l1_acc(shard > 0 || step > 0);
-                                for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
-                                    for (uint32_t column = 0; column < columns; ++column) {
-                                        pack_tile<true>(
-                                            row * columns + column,
-                                            cb_partial_sums,
-                                            partial_offset + row * pass_width + first_column + column -
-                                                partial_pages_pushed);
+                            // A wide transfer can feed multiple partial sums. Preserve the original FP32 pack order.
+                            for (uint32_t offset = 0; offset < k_step_tiles; offset += gate_up_accumulation_tiles) {
+                                for (uint32_t window = 0; window < windows; ++window) {
+                                    const uint32_t first_column = window * window_columns;
+                                    const uint32_t columns = std::min(window_columns, pass_width - first_column);
+                                    if (columns != init_columns) {
+                                        matmul_block_init<shared_expert_row_mop>(
+                                            cb_x, cb_w, false, columns, row_tiles_per_core, k_step_tiles);
+                                        init_columns = columns;
                                     }
+                                    tile_regs_acquire();
+                                    gate_up_step(pass_width, first_column, columns, offset);
+                                    tile_regs_commit();
+                                    tile_regs_wait();
+                                    pack_reconfig_l1_acc(shard > 0 || step > 0 || offset > 0);
+                                    for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+                                        for (uint32_t column = 0; column < columns; ++column) {
+                                            pack_tile<true>(
+                                                row * columns + column,
+                                                cb_partial_sums,
+                                                partial_offset + row * pass_width + first_column + column -
+                                                    partial_pages_pushed);
+                                        }
+                                    }
+                                    tile_regs_release();
                                 }
-                                tile_regs_release();
                             }
                             pack_reconfig_l1_acc(0);
                             cb_pop_front(cb_x, row_tiles_per_core * k_step_tiles);

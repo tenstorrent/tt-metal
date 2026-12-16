@@ -1563,6 +1563,26 @@ bool SharedExpertSizing::in_family0(uint32_t column) const {
 bool SharedExpertSizing::in_family1(uint32_t column) const {
     return std::find(family1_columns.begin(), family1_columns.end(), column) != family1_columns.end();
 }
+uint32_t SharedExpertSizing::x_segment_steps() const {
+    // Keep complete step pairs. For repeated gate/up passes, prefer a whole
+    // number of rotations of both owner families within each segment.
+    for (uint32_t steps = 2; steps < k_steps_per_shard; steps += 2) {
+        const uint32_t pairs = steps / 2;
+        if (k_steps_per_shard % steps == 0 &&
+            (gate_up_passes == 1 || (pairs % family0_size == 0 && pairs % family1_size == 0))) {
+            return steps;
+        }
+    }
+    return k_steps_per_shard;
+}
+
+bool SharedExpertSizing::can_retain_x_segment() const {
+    // Use the two streaming slots plus the tail of the H gather buffer to retain a whole
+    // segment of X for every gate/up pass. The H exchange starts only after X is consumed.
+    // The router may already be using H when X starts arriving.
+    const int64_t step_bytes = int64_t(row_tiles_per_core) * k_step_tiles * kBf16TileBytes;
+    return at("rx") >= at("xin") && at("xin") + 2 * step_bytes - at("hall") >= x_segment_steps() * step_bytes;
+}
 uint32_t SharedExpertSizing::family0_slots(uint32_t column) const {
     return in_family0(column) ? num_k_steps / 2 / family0_size : 0;
 }

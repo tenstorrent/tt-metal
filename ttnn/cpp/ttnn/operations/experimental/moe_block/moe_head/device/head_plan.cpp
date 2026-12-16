@@ -603,6 +603,44 @@ static bool supports_owner_down(const HeadShape& shape, const HeadLayout& layout
            sizing.at("wown") + owner::slots * panel_bytes <= sizing.at("hown");
 }
 
+// For multi-pass gate/up, break cost ties by grouping two full fabric packets per X and W handoff.
+// Keep each FP32 accumulation and gather segment intact so that the order of additions stays the same.
+static void pair_gate_up_transfers(const HeadShape& shape, int64_t arena_max, std::vector<HeadPlanned>& plans) {
+    if (plans.empty() || shape.latent || shape.gate_up_holds_dest || plans.front().predicted_us == kInfinity) {
+        return;
+    }
+    auto& best = plans.front();
+    const uint32_t step = best.layout.k_step_tiles;
+    if (step != shape.payload / kBf16TileBytes) {
+        return;
+    }
+    // Keep the smaller step for earlier relays on a TP line with just one chunk.
+    if ((!shape.ring || shape.tp_size == 2) && best.layout.row_chunks == 1) {
+        return;
+    }
+    auto paired = best.layout;
+    paired.k_step_tiles = paired.gate_up_accumulation_tiles = 2 * step;
+    for (auto& candidate : plans) {
+        // X ownership and arrival buffer offsets can change to fit the wider transfer in L1.
+        paired.compact_reduce_scatter_zones = candidate.layout.compact_reduce_scatter_zones;
+        paired.whole_k_families = candidate.layout.whole_k_families;
+        if (candidate.predicted_us != best.predicted_us || candidate.layout != paired) {
+            continue;
+        }
+        const auto narrow = head_size(shape, best.layout, arena_max);
+        const auto wide = head_size(shape, candidate.layout, arena_max);
+        if (narrow.sizing && wide.sizing && narrow.sizing->gate_up_passes > 1 &&
+            // Pairing streaming steps can delay the first multicast. Require reuse on both schedules.
+            narrow.sizing->can_retain_x_segment() && wide.sizing->can_retain_x_segment() &&
+            narrow.sizing->x_segment_steps() == 2 * wide.sizing->x_segment_steps() &&
+            narrow.sizing->router_k_chunk_tiles == wide.sizing->router_k_chunk_tiles) {
+            candidate.layout.gate_up_accumulation_tiles = step;
+            std::swap(best, candidate);
+        }
+        return;
+    }
+}
+
 std::vector<HeadPlanned> head_plan_layouts(
     const HeadShape& shape, int64_t arena_max, bool keep_unfit, uint32_t min_router_iterations = 1) {
     const uint32_t engine_columns = engine_width(shape);
@@ -631,6 +669,7 @@ std::vector<HeadPlanned> head_plan_layouts(
                             .row_tiles_per_core = row_tiles_per_core,
                             .row_chunks = row_chunks,
                             .k_step_tiles = k_step_tiles,
+                            .gate_up_accumulation_tiles = k_step_tiles,
                             .engine_columns = engine_columns,
                             .compact_reduce_scatter_zones = compact,
                             .router_iterations = iterations,
@@ -663,6 +702,7 @@ std::vector<HeadPlanned> head_plan_layouts(
         return std::make_pair(left.predicted_us, int64_t(left.layout.k_step_tiles)) <
                std::make_pair(right.predicted_us, int64_t(right.layout.k_step_tiles));
     });
+    pair_gate_up_transfers(shape, arena_max, out);
     return out;
 }
 
