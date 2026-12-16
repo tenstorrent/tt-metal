@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """automatmul as a drop-in (USE, DESIGN.md §2.40): trace capture of an unwarmed signature, warmup(), the plan cache on
 whole tiles and its LRU bound, the opt-in fallback, ttnn.linear's in0_column_offset / prefetcher_pipes, activations run
-after the call, core_grid refused, the argument-table store's reserve / release, the hardware guard."""
+after the call, core_grid and a program_config grid smaller than the device refused, the argument-table store's
+reserve / release, the hardware guard."""
 import math
 import time
 
@@ -231,6 +232,40 @@ def test_use_trailing_activation(device, name, ref):
     y = amm.linear(a, w, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE) if name == "square" else name)
     with pytest.raises(ValueError, match="not supported"):
         amm.linear(a, w, activation="not_an_activation")
+
+
+def _pc1d(grid, act=None, untilize_out=False):
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=grid, in0_block_w=4, out_subblock_h=1, out_subblock_w=1, out_block_h=1,
+        out_block_w=1, per_core_M=1, per_core_N=1, fuse_batch=True, fused_activation=act, mcast_in0=True,
+        untilize_out=untilize_out)
+
+
+def test_use_program_config_grid(device):
+    """program_config (user decision 2026-12-16): a grid smaller than the device's worker grid is refused (the cores it
+    leaves free would be used; fallback=True runs ttnn on it); a whole-grid config is taken with its fused_activation and
+    untilize_out, its blocking ignored; a config without a grid (DRAM-sharded) is taken"""
+    w_q, t = raw_weight(device, seed=10)
+    a, a_q = act(device, 32)
+    g = device.compute_with_storage_grid_size()
+    silu = ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)
+    with pytest.raises(ValueError, match="smaller than the device.*sub_device_id"):
+        amm.linear(a, t, program_config=_pc1d((8, 4), silu))
+    with pytest.raises(ValueError, match="smaller than the device"):
+        amm.linear(a, t, program_config=_pc1d((g.x, g.y - 1)))
+    y = amm.linear(a, t, program_config=_pc1d((8, 4), silu), fallback=True)
+    assert amm.last_info(t)["mode"] == "ttnn.linear" and "smaller" in amm.last_info(t)["fallback"]
+    assert pcc(ttnn.to_torch(y).float(), torch.nn.functional.silu(a_q @ w_q)) >= 0.99
+    y = amm.linear(a, t, program_config=_pc1d((g.x, g.y), silu))  # whole grid: automatmul's, activation fused
+    assert "fallback" not in amm.last_info(t)
+    assert pcc(ttnn.to_torch(y).float(), torch.nn.functional.silu(a_q @ w_q)) >= 0.998
+    y = amm.linear(a, t, program_config=_pc1d((g.x, g.y), untilize_out=True))
+    assert y.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert pcc(ttnn.to_torch(y).float(), a_q @ w_q) >= 0.998
+    pcd = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(in0_block_w=4, per_core_M=1, per_core_N=4,
+                                                                      fused_activation=None)
+    y = amm.linear(a, t, program_config=pcd)
+    assert pcc(ttnn.to_torch(y).float(), a_q @ w_q) >= 0.998
 
 
 # ---------------------------------------------------------------------------------------------- store, hardware

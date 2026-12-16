@@ -7642,8 +7642,14 @@ Branch tcheda/automatmul-use, from the drop-in audit (release_2026-11-27/docs/DR
     operands, per-expert weights in other layouts, sparse_matmul) are being made native by a separate agent; the docs
     describe the fallback as a bring-up aid, not their plan. Test: `test_use_fallback`.
   - `core_grid`: refused with ValueError naming a rectangular sub_device_id and ttnn.matmul (user decision 2026-12-16;
-    it had been accepted and silently ignored). program_config keeps its behaviour (fused_activation / untilize_out
-    taken, the rest ignored); that it is equally silent about its grid is reported to the coordinator, not changed.
+    it had been accepted and silently ignored).
+  - `program_config` (user decision 2026-12-16, same principle): a `compute_with_storage_grid_size` smaller than the
+    device's worker grid (x or y) is refused with ValueError, since ignoring it would use the cores the caller meant to
+    leave free; not checked with a sub_device_id (its rectangle confines the programs). Configs without a grid
+    (DRAM-sharded) and whole-grid configs are taken: fused_activation and untilize_out work, the tuning fields
+    (blocking, subblocks, per_core_*, num_workers_per_dram_bank, hop_cores, ...) are ignored silently and documented
+    so. Consequence: tt_transformers' 8 x 8 configs are refused on Blackhole's 11 x 10 / 12 x 10 grids (the model test's
+    2D config now carries the device grid). Tests: `test_use_program_config_grid`, `test_io_program_config`.
   - `in0_column_offset`: converted, one ttnn.slice of a's columns [offset, offset + K) (tile-aligned offset, interleaved
     TILE a, no transpose_a: tt-metal's conditions), recorded in last_info io. A native in-place read needs the in0
     readers' column offset (kernels: the krn agent; §4 USE-3). `prefetcher_pipes`: empty (ttnn's default) accepted,

@@ -549,7 +549,12 @@ def _same_act(x, y):
 
 
 def _raw_slot(t):
-    return (id(t.device()), t.buffer_address())
+    dev = t.device()
+    try:
+        did = dev.id()
+    except Exception:
+        did = id(dev)
+    return (did, t.buffer_address())
 
 
 def _note_raw(t, info):
@@ -599,6 +604,8 @@ def _to_ttnn(err, a, w, kw, linear_call):
         _note_raw(w, info)
     sig = (reason, tuple(a.shape), tuple(wt.shape))
     if sig not in _FB_LOGGED:
+        if len(_FB_LOGGED) > 4096:
+            _FB_LOGGED.clear()
         _FB_LOGGED.add(sig)
         from loguru import logger
 
@@ -641,8 +648,11 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        ttnn.linear); a prepared weight's must match. compute_kernel_config.fp32_dest_acc_en (ISR-7): False runs a bf16
        Dst and bf16 partials (the caller's accuracy choice, as tt-metal; a float32 output keeps the fp32 Dst); without
        a config the Dst is fp32. packer_l1_acc, math_approx_mode, dst_full_sync_en: accepted, the planner's choice.
-    program_config: accepted and ignored except fused_activation and untilize_out (a row-major output: to_layout after
-       the call); automatmul plans the grid and blocking itself. core_grid (USE): refused (ValueError): automatmul
+    program_config: fused_activation and untilize_out (a row-major output: to_layout after the call) are taken; the
+       tuning fields (blocking, subblocks, per_core_*, num_workers_per_dram_bank, hop_cores, ...) are ignored, as
+       automatmul plans the grid and blocking itself. USE: a config whose compute_with_storage_grid_size is smaller
+       than the device's worker grid is refused (ValueError; the cores it leaves free would be used) unless a
+       sub_device_id is passed. core_grid (USE): refused (ValueError): automatmul
        plans its own grid; a rectangular sub_device_id keeps it on a rectangle, ttnn.matmul runs on a given grid.
        output_tile: must be the output's tile (the input's tile height x 32) or None.
     sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
@@ -681,6 +691,35 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
         return _to_ttnn(e, a, w, kw, linear_call)
 
 
+def _grid_xy(g):
+    if g is None:
+        return None
+    if hasattr(g, "x") and hasattr(g, "y"):
+        return int(g.x), int(g.y)
+    x, y = tuple(g)
+    return int(x), int(y)
+
+
+def _check_config_grid(a, program_config, sub_device_id):
+    """USE (DESIGN.md §2.40, user decision 2026-12-16): a program_config whose grid (compute_with_storage_grid_size)
+    is smaller than the device's worker grid is refused: automatmul plans its own grid over the whole device, so the
+    cores the caller meant to leave free would be used. The config's tuning fields (blocking, subblocks, per_core_*,
+    num_workers_per_dram_bank, hop_cores, ...) are ignored; fused_activation and untilize_out are taken. With a
+    sub_device_id the sub-device's rectangle already confines the programs: no check."""
+    if program_config is None or sub_device_id is not None:
+        return
+    g = _grid_xy(getattr(program_config, "compute_with_storage_grid_size", None))
+    if g is None:
+        return
+    d = a.device().compute_with_storage_grid_size()
+    if g[0] < d.x or g[1] < d.y:
+        raise ValueError(
+            f"automatmul: program_config.compute_with_storage_grid_size {g} is smaller than the device's {d.x} x {d.y} "
+            "worker grid: automatmul plans its own grid over the whole device, so the cores the config leaves free "
+            "would be used. Pass a rectangular sub_device_id to keep it on those cores, use ttnn.matmul / ttnn.linear "
+            "(or fallback=True), or give a config on the whole grid (its blocking fields are ignored either way)")
+
+
 def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fidelity, dtype, bias, transpose_a,
             transpose_b, program_config, compute_kernel_config, core_grid, output_tile, optional_output_tensor,
             global_cb, sub_device_id, in0_column_offset):
@@ -689,6 +728,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                          "To keep it on a rectangle of cores, pass a rectangular sub_device_id (planned and run on that "
                          "sub-device's workers); to run on exactly this grid, use ttnn.matmul / ttnn.linear (or "
                          "fallback=True)")
+    _check_config_grid(a, program_config, sub_device_id)
     if global_cb is not None:
         raise ValueError("automatmul: global_cb (the DRAM prefetcher's global circular buffer) is not supported; "
                          "automatmul reads the weight from DRAM itself: drop global_cb and the prefetcher for this call")

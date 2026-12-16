@@ -48,7 +48,7 @@ y = amm.linear(x, w, bias=b, dtype=ttnn.bfloat8_b, memory_config=mc,            
 | weight | `prepare_weight` (torch `[K, N]`, `K % 32 == 0`, any N; bf16 / bf8 / bf4 / fp32), or a ttnn weight read in place: DRAM WIDTH_SHARDED, DRAM interleaved (any N; strips when `ceil(N/32) % 8 == 0`, tile by tile otherwise), `[N, K]` with `transpose_b=True`, L1 interleaved / WIDTH / BLOCK_SHARDED, fp32, batched `[..., B, K, N]` in DRAM (interleaved or height-sharded by batch) | row-major, DRAM height-sharded (single), ND-sharded or non-32x32-tile weights through `prepare_weight(device, w)` once (host) |
 | output | bf16 / fp32 / bf8 / bf4 (block-float in 32x32 tiles), tiles of the input's height, DRAM (default) / L1 interleaved, L1 sharded with a spec (ROW_MAJOR or COL_MAJOR) or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec | bf8 / bf4 in tiny tiles or with a bias (typecast), DRAM sharded (to_memory_config), a preallocated output of another dtype / placement / layout (copy), `untilize_out` |
 | epilogue | fused activation (`activation=` or `program_config.fused_activation`; see "Fused activation"), SwiGLU on a paired weight, a row `bias` (`[N]`, `[1, N]`, `[1, 1, 1, N]`) fused in BANDS / GATHER / 2D / 1D: `act(a W + b)` as ttnn.linear | a full `[M, N]` bias or a ROWS plan's bias (`ttnn.add` after, the activation after it); an activation outside the fused list (`exp`, `sqrt`, `mish`, ...: one `ttnn.unary_chain` after, as ttnn.linear) |
-| arguments | `compute_kernel_config` (fidelity of a plain weight; `fp32_dest_acc_en=False` runs a bf16 Dst, ISR-7), `program_config` (accepted, ignored but for `fused_activation` / `untilize_out`), `sub_device_id` (a rectangular sub-device), `output_tile` = the output's tile, an empty `prefetcher_pipes`, trace (warmed signatures), program cache, any mesh shape | |
+| arguments | `compute_kernel_config` (fidelity of a plain weight; `fp32_dest_acc_en=False` runs a bf16 Dst, ISR-7), `program_config` on the whole grid (`fused_activation` / `untilize_out` taken, its tuning fields ignored), `sub_device_id` (a rectangular sub-device), `output_tile` = the output's tile, an empty `prefetcher_pipes`, trace (warmed signatures), program cache, any mesh shape | |
 | devices | Blackhole dies with 8 DRAM banks and an 11 x 10 (QB2) or 12 x 10 (Galaxy) worker grid, one or a mesh (same program on every die; weights replicated or split per device); anything else is refused | |
 
 `dtype=None` gives the input's dtype, as `ttnn.matmul` (bf16 in, bf16 out; bf8 in, bf8 out, packed by the kernels).
@@ -63,8 +63,10 @@ NAT (2026-12-04): what tt-metal's own matmul takes natively, cell by cell, and a
 * a single weight that is row-major, DRAM height-sharded, ND-sharded in DRAM or in non-32x32 tiles:
   `prepare_weight(device, w)` converts it once; an L1 HEIGHT_SHARDED weight (tt-metal refuses it too);
 * `K % 32 != 0` (at `prepare_weight`);
-* `core_grid` (automatmul plans its own grid: a rectangular `sub_device_id` keeps it on a rectangle, ttnn.matmul runs
-  on a given grid), `global_cb` and a non-empty `prefetcher_pipes` (the DRAM prefetcher);
+* `core_grid`, and a `program_config` whose `compute_with_storage_grid_size` is smaller than the device's worker grid
+  (automatmul plans its own grid over the whole device, so the cores left free would be used: a rectangular
+  `sub_device_id` keeps it on a rectangle, ttnn.matmul runs on a given grid); `global_cb` and a non-empty
+  `prefetcher_pipes` (the DRAM prefetcher);
 * 8x32-tile inputs above M = 32 (or with no 8-row plan for the weight), block-float activations in 8x32 tiles or in
   16x32 tiles above 256 rows, and tile widths other than 32 (ttnn's device untilize / typecast returns wrong data for
   those, measured 2026-12-01 / NAT-5); pass 16x32 or 32x32;
@@ -175,9 +177,13 @@ o_partial = amm.matmul(attn, w_o)                              # then all-reduce
   `prepare_weight` of one read in place, not a strip weight prepared from torch. A trace-capture refusal never falls
   back. It is off by default (no silent conversion to another op). The operands automatmul does not serve yet (L1 or
   runtime second operands, `sparse_matmul`) are being made native; the fallback is a bring-up aid, not their plan.
-* **Arguments.** `program_config` is accepted and ignored except `fused_activation` / `untilize_out`. `core_grid`
-  raises ValueError: automatmul plans its own grid (a rectangular `sub_device_id` keeps it on a rectangle;
-  `ttnn.matmul` runs on a given grid). `in0_column_offset` is served by one `ttnn.slice` of the K columns (tt-metal
+* **Arguments.** `program_config`: `fused_activation` and `untilize_out` are taken; its tuning fields (blocking,
+  subblocks, `per_core_*`, `num_workers_per_dram_bank`, `hop_cores`, ...) are ignored silently, since automatmul plans
+  those itself; but a config whose `compute_with_storage_grid_size` is smaller than the device's worker grid raises
+  ValueError (the cores it leaves free would be used; not checked with a `sub_device_id`). Many tt_transformers
+  configs carry an 8 x 8 grid: on Blackhole's 11 x 10 / 12 x 10 grids those calls are refused; drop the config, give
+  it the whole grid, or pass a sub_device_id. `core_grid` raises ValueError: automatmul plans its own grid (a
+  rectangular `sub_device_id` keeps it on a rectangle; `ttnn.matmul` runs on a given grid). `in0_column_offset` is served by one `ttnn.slice` of the K columns (tt-metal
   reads them in place). An empty `prefetcher_pipes` (ttnn's default) is accepted; the prefetcher (`global_cb`, a
   non-empty `prefetcher_pipes`) is refused. Activations outside the fused list (`exp`, `sqrt`, `mish`, ...) run as one
   `ttnn.unary_chain` after the call, as ttnn.linear runs them.

@@ -89,7 +89,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | fused activation: selu, softplus | fused (program_config.fused_activation) [M round 3: accepted on BH] | **native** (round 3: tt-metal's forms in the pack; priced from measured cycles 1399 / 876 per tile, NAT-6) |
 | SwiGLU pair | not a matmul option | native (automatmul only) |
 | compute_kernel_config | honoured | fidelity and fp32_dest_acc_en honoured (False: a bf16 Dst, ISR-7); the rest planner's |
-| program_config | honoured | accepted, ignored (planned) except fused_activation / untilize_out |
+| program_config | honoured | fused_activation / untilize_out taken, tuning fields ignored (planned); a compute_with_storage_grid_size smaller than the device's worker grid refused (USE) |
 | core_grid | honoured | refused (ValueError naming a rectangular sub_device_id or ttnn.matmul; USE) |
 | in0_column_offset (a wider interleaved in0) | read in place (2D reuse config only) | converted: one ttnn.slice of the K columns (USE) |
 | prefetcher_pipes | the DRAM prefetcher | empty (ttnn's default): accepted; otherwise refused, as global_cb (USE) |
@@ -278,7 +278,8 @@ the fallback).
 | bias ([N], [1, N], [1, 1, 1, N], full [.., M, N]) | **native** (row bias) / converted (full bias, ROWS) | a row bias (any float dtype, 32x32 tiles, interleaved or sharded; any output placement) is added to the fp32 result in the kernels before the activation (BANDS / GATHER / 2D / 1D, NAT); a full [M, N] bias or a ROWS plan: ttnn.add after the matmul with the activation as its post-op | BANDS / GATHER / 2D / 1D fused; ROWS: + add | fused: no conversion (CMP vs tt-metal's fused bias, NAT section above: 0.74-0.83). The add after (ROWS, full bias; IO's traced numbers): QB2 M=32 2560x4096 +3.52, M=512 +21.8; GLX M=32 +3.57, M=512 +22.85 | refused (no argument) | 7 | `test_automatmul_io.py::test_io_bias`, `::test_io_bias_fused_paths`, `::test_io_bias_inplace`, `::test_io_bias_kinds` |
 | bias with activation='swiglu' | **refused** | ValueError | - | - | refused | - | `test_automatmul_io.py::test_io_refusals` |
 | compute_kernel_config (math_fidelity, fp32_dest_acc_en, packer_l1_acc, math_approx_mode) | **native** | fidelity: a plain weight's (a prepared weight's must match); fp32_dest_acc_en honoured (False: a bf16 Dst and bf16 partials, as tt-metal; a float32 output keeps the fp32 Dst; ISR-7); the rest are the planner's choice | any | - | refused (TypeError: no argument) | 110 | `test_automatmul_io.py::test_io_compute_kernel_config` |
-| program_config (1D / 2D / DRAMSharded / ...) | **native** | accepted and ignored except fused_activation and untilize_out (automatmul plans the grid) | any | - | refused (TypeError: no argument) | 84 | `test_automatmul_io.py::test_io_program_config` |
+| program_config (1D / 2D / DRAMSharded / ...) on the whole grid | **native** | fused_activation and untilize_out taken; the tuning fields (blocking, subblocks, per_core_*, num_workers_per_dram_bank, hop_cores, ...) ignored silently: automatmul plans them | any | - | refused (TypeError: no argument) | 84 | `test_automatmul_io.py::test_io_program_config` |
+| program_config with compute_with_storage_grid_size smaller than the device's worker grid (e.g. tt_transformers' 8 x 8 on BH 11 x 10) | **refused** | ValueError: automatmul plans over the whole device, so the cores the config leaves free would be used; not checked with a sub_device_id (USE, user decision 2026-12-16) | - | - | accepted, ignored | part of 84 | `test_automatmul_use.py::test_use_program_config_grid` |
 | core_grid | **refused** | ValueError: automatmul plans its own grid; a rectangular sub_device_id keeps it on a rectangle, ttnn.matmul runs on a given grid (USE) | - | - | accepted, ignored | 6 | `test_automatmul_io.py::test_io_program_config`, `test_automatmul_use.py::test_use_fallback` |
 | activation= outside the fusable list (ttnn.linear's other strings: exp, sqrt, rsqrt, recip, log*, sin / cos / sinh / cosh, abs, sign, square, xielu, hardmish, mish; a UnaryOpType / UnaryWithParam of another op) | converted | one ttnn.unary_chain after the call and its bias, as ttnn.linear runs an activation it cannot fuse; not with SwiGLU or a bf4 output (USE) | any + unary_chain | one eltwise op | refused | - | `test_automatmul_use.py::test_use_trailing_activation` |
 | in0_column_offset | converted | one ttnn.slice of a's columns [offset, offset + K) before the call (tile-aligned offset, interleaved TILE a, no transpose_a, as ttnn.linear) (USE) | any + slice | one slice | TypeError | 2 | `test_automatmul_use.py::test_use_linear_arguments` |
@@ -516,9 +517,12 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
 9. **Mesh semantics.** L1 and fp32 weights are read in place now; only conversions of row-major / height-sharded / ND /
    odd-tile device weights are single-device. A mesh is planned on its first die's geometry and has no per-die map or
    DRAM-table check (audit item 14).
-10. **program_config is ignored, core_grid refused.** Apart from fused_activation and untilize_out, automatmul plans its
-    own grid: whole-grid programs unless a rectangular sub_device_id is passed, so a model that restricted the grid to
-    leave cores to a concurrent op gets the whole grid. core_grid now raises ValueError instead of being ignored (USE).
+10. **program_config's tuning ignored; a smaller grid and core_grid refused.** Apart from fused_activation and
+    untilize_out, automatmul plans its own blocking and grid: whole-grid programs unless a rectangular sub_device_id is
+    passed. USE (user decision 2026-12-16): a program_config grid smaller than the device's worker grid and core_grid
+    now raise ValueError instead of being ignored, since the cores the caller meant to leave free would be used. Many
+    tt_transformers configs carry an 8 x 8 grid, so those calls are refused on Blackhole until the config is dropped,
+    widened or replaced by a sub_device_id (or `fallback=True`).
 11. **Error types and messages.** Argument refusals are ValueError with the fix named, the trace-capture case (USE) and
     unsupported hardware (USE) included. The collectives' input checks and a few deep builder checks (weight_prep,
     forced plans) are still RuntimeError (TT_FATAL) without an automatmul fix hint.
