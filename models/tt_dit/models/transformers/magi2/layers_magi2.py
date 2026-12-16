@@ -287,16 +287,15 @@ class MeshLayout:
             outs.append(self.tp_all_to_all(gl, 3, 2))  # [1, 1, R, N_local]
             ttnn.deallocate(gl)
         xc = self.tp_all_to_all(xn, 3, 2)  # [1, 1, R, C / tp]
-        y, _ = self.ag_matmul(xc, w, lin.compute)
+        y = self.ag_matmul(xc, w, lin.compute)
         lin._gathered = (xc, y)
         for s, o in zip(small, outs):
             s._gathered = (xc, o)
         return xc
 
-    def ag_matmul(self, xc: ttnn.Tensor, w: ttnn.Tensor, compute) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    def ag_matmul(self, xc: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
         """x @ w for x split along its columns over TP (xc [1, 1, R, K / tp]) and w [K, N] (bf16 out): the fused
-        all-gather matmul. Returns (x @ w, the gathered x [1, 1, R, K]: a ping-pong buffer, valid until the next
-        all-gather matmul of the same shape but one)."""
+        all-gather matmul."""
         from ....utils.matmul import get_agmm_config
 
         ccl = self.ccl_manager
@@ -310,7 +309,7 @@ class MeshLayout:
             num_links=ccl.num_links, topology=ccl.topology, cluster_axis=self.tp_axis, barrier_semaphore=None,
             force_transpose=True, num_workers_per_link=workers, num_buffers_per_channel=24, chunks=1,
             dtype=ttnn.bfloat16)[0]  # fmt: skip
-        return y, buf
+        return y
 
     def matmul_reduce_scatter(self, x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
         """Sum over TP of x @ w (x [1, 1, R, K_local], w this device's [K_local, N] rows of a row-parallel weight),
@@ -559,7 +558,7 @@ class MagiLinear(Module):
 
     def _release_derived(self) -> None:
         """Frees the tensors made from the weight (`_derived_weight`, `MeshLayout.gathered_weight`)."""
-        for name in ("_kcat", "_w0"):
+        for name in ("_kcat", "_w0", "_kpart"):
             hit = self.__dict__.pop(name, None)
             if hit is not None:
                 ttnn.deallocate(hit[1])

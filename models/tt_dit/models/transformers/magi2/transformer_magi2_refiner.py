@@ -147,6 +147,25 @@ def _mm_linear(lin: MagiLinear, x: ttnn.Tensor, masks, text_rows: list[tuple[int
     return out
 
 
+def _gate(lin: MagiLinear, xn: ttnn.Tensor) -> ttnn.Tensor:
+    """The narrow column-parallel gate linear [1, 1, R, 32] bf16 (this device's heads) of xn [1, 1, R, 4096 / tp]
+    (this device's columns): this device's K rows of every TP rank's gate columns, then a reduce-scatter of the
+    partial sums along the columns."""
+    lay = lin.layout
+
+    def make(w):
+        g = lay.ccl_manager.all_gather(ttnn.reshape(w, [1, 1, *w.shape[-2:]]), dim=3, mesh_axis=lay.tp_axis,
+                                       use_hyperparams=False)  # fmt: skip
+        out = ttnn.mesh_partition(g, 2, cluster_axis=lay.tp_axis)  # [1, 1, K / tp, tp * 32]
+        ttnn.deallocate(g)
+        return out
+
+    part = matmul(xn, lin._derived_weight("_kpart", make), compute=lin.compute, dtype=ttnn.bfloat16)
+    out = reduce_scatter(lay.ccl_manager, part, dim=3, mesh_axis=lay.tp_axis)
+    ttnn.deallocate(part)
+    return out
+
+
 def _row_parallel(lin: MagiLinear, x: ttnn.Tensor, seq: RefinerSequence) -> ttnn.Tensor:
     """The residual's columns [1, 1, R, 4096 / tp] bf16 of a row-parallel linear of x [1, 1, R, K / tp]."""
     lay = lin.layout
@@ -219,7 +238,7 @@ class RefinerMLP(Module):
         lay, lin = self.layout, self.up_gate_proj
         xn = _norm(self.pre_norm, h, ss, seq.head_masks, lay)
         if self.num_modality == 1:
-            u, _ = lay.ag_matmul(xn, lin.weight.data, lin.compute)
+            u = lay.ag_matmul(xn, lin.weight.data, lin.compute)
         else:
             x = lay.ccl_manager.all_gather(xn, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
             u = _mm_linear(lin, x, seq.head_masks, seq.text_rows)
@@ -248,8 +267,8 @@ class RefinerLayer(Module):
         lay, lq, lg = att.layout, att.linear_qkv, att.linear_g
         xn = _norm(att.pre_norm, x, ss, seq.head_masks, lay)
         if att.num_modality == 1:
-            qkv, x_full = lay.ag_matmul(xn, lq.weight.data, lq.compute)
-            g = matmul(x_full, lg.weight.data, compute=lg.compute, dtype=ttnn.bfloat16)
+            qkv = lay.ag_matmul(xn, lq.weight.data, lq.compute)
+            g = _gate(lg, xn)
         else:
             x_full = lay.ccl_manager.all_gather(xn, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
             g = _mm_linear(lg, x_full, seq.head_masks, seq.text_rows)
