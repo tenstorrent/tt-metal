@@ -23,8 +23,8 @@ for step in "$@"; do
   ok=6
   for t in $(seq 1 "$TRIES"); do
     SPEC=$D/job-$L-$t.spec
-    printf '%s\n' "ID=erosmax-t2017-$L-$t" TASK=t2017 "CONFIG=erosmax-t2017-$L-$t" TIMEOUT=300 WORKDIR=$Q ENV=$D/env2017.yaml \
-      "CMD=bash $D/run2017.sh 270 $L-$t" \
+    printf '%s\n' "ID=erosmax-t2017-$L-$t" TASK=t2017 "CONFIG=erosmax-t2017-$L-$t" TIMEOUT=370 WORKDIR=$Q ENV=$D/env2017.yaml \
+      "CMD=bash $D/run2017.sh 340 $L-$t" \
       "# blx04 reason: the ErosMax weights and the upscaler are staged only on blx04 (the second ErosMax box is not ready yet)." \
       "# blx04 due: ${FASTH3_BLX04_DUE:-none}" > $SPEC
     chain_job $L.$t $D/blx04-submit.sh $SPEC || true

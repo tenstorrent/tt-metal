@@ -148,6 +148,12 @@ JOBS = {
     "r1": [
         _cell("fl10p4", 10, "l43", "fl", "1", sides=Z3, seeds=(42,)),
     ],
+    # r2: the cells of ltx-rt a24e689d67af (the tip at 15:21 PST): fl10p4 and the web default's 8 + 3 start-frame 6 s
+    # job, as task 1991's job j2 (job 150: 242 s)
+    "r2": [
+        _cell("fl10p4", 10, "l43", "fl", "1", sides=Z3, seeds=(42,)),
+        _cell("st6", 6, "l83", "st", "0", sides=Z3, seeds=(42,)),
+    ],
 }
 
 

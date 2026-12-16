@@ -50,3 +50,17 @@ same review for it (diff, keys, mutation, checks record, evidence), and the devi
 a24e689d67af with both cells (fl10p4, st6) in one job. The chain c1 (tree 1fc7ecd1a7bc, r1 only) had not
 been admitted by 15:21 PST (another FastH3 job, t2016's 217, waits on blx04): stop it by pid and restart
 on the new head.
+
+## State at 15:38 PST (7 compactions; budget about 7 USD left)
+- Scope now: 1fc7ecd1a7bc (fl10p4), a24e689d67af (st6), 4f60c90b109a (test only; CPU read, no device job).
+- Coordinator update 15:32 PST: device proof goes to the ErosMax lane on yyz2-c21u08 through its broker
+  (tt-project/t1999/READY-erosmax; send.sh after device-lint.sh; 570 s; guard 201 GiB; print MiB free; copy rows
+  back and remove clips). blx04 chains c1 and c2 stopped unsent (refused at every try). No broker job of mine exists.
+- Done: 1fc7ecd1a7bc diff/key match/mutation/checks pass with findings (see 15:22). a24e689d67af diff and key match
+  pass; evidence read: seconds 0.776/0.799 s hold; CPU motion on 0.99306 / off 0.99305 / bar 0.99287; hair f120
+  seed 43 miss at 2.06 times its bar (flagged 11:35 PST, no answer); background is on against off, no dense row;
+  dynamic_degree CPU rescore of st6-on seed 42 missing.
+- Left: (a) a24e689d67af mutation (remove entry; widen 6 -> None may not be caught: report as a gap);
+  (b) 4f60c90b109a diff read, its test runs, fails with an entry removed; checks records for both (run 8141 names
+  a24e689d67af); (c) device proof on the lane, one job per cell (new lengths compile), three key arms each;
+  (d) tip re-read, result.json. Leaning: pass with findings if the device proof passes.
