@@ -25,9 +25,8 @@ namespace ttnn::operations::conv::conv1d {
 
 void bind_conv1d(nb::module_& mod) {
     const auto* doc = R"doc(
-        Applies a 1D convolution over an input made of several input planes, as ``torch.nn.functional.conv1d`` does,
-        with the input in [N, L, C] order. It runs as a 2D convolution with an input height of 1 and an input width of
-        `input_length`.
+        Applies a 1D convolution over an input made of several input planes, with the input in [N, L, C] order. It runs
+        as a 2D convolution with an input height of 1 and an input width of `input_length`.
 
         With `slice_config` ``ttnn.Conv2dL1FullSliceConfig``, or with no `slice_config` and an input in L1, the
         convolution runs in L1. With a DRAM slice config, or with no `slice_config` and an input on the host or in DRAM,
@@ -37,7 +36,7 @@ void bind_conv1d(nb::module_& mod) {
 
         Keyword Args:
             input_tensor (ttnn.Tensor): the input, in [N, L, C] or [N, 1, L, C] format, on the host or on the device.
-            weight_tensor (ttnn.Tensor): the weights, in [out_channels, in_channels // groups, kernel_size] format on the host in ROW_MAJOR layout, as in ``torch.nn.Conv1d``, or in [out_channels, in_channels // groups, 1, kernel_size] format; or weights already prepared on the device, returned by an earlier call with `return_weights_and_bias`.
+            weight_tensor (ttnn.Tensor): the weights, in [out_channels, in_channels // groups, kernel_size] format on the host in ROW_MAJOR layout, or in [out_channels, in_channels // groups, 1, kernel_size] format; or weights already prepared on the device, returned by an earlier call with `return_weights_and_bias`.
             device (ttnn.MeshDevice): the device that runs the convolution.
             in_channels (int): the number of input channels.
             out_channels (int): the number of output channels.
