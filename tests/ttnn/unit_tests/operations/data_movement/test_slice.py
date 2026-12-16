@@ -2662,6 +2662,59 @@ def test_slice_tensor_args_rejects_zero_num_devices(device, expect_error):
         ttnn.slice(x, starts, ends, slice_dim=2, num_devices=0)
 
 
+@pytest.mark.parametrize(
+    "start_memory_config, end_memory_config",
+    [
+        (ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+        (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+        (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+    ],
+    ids=["both_l1", "start_l1", "end_l1"],
+)
+def test_slice_tensor_args_index_tensors_in_l1(device, start_memory_config, end_memory_config):
+    # The reader reads only the indices from page 0 of each index tensor (#69788). It used to read a whole input tile,
+    # which runs past the end of L1 when an index tensor is the first L1 buffer, at the top of the bank: the index
+    # tensors are allocated first here so that they are.
+    torch.manual_seed(0)
+    start = ttnn.from_torch(
+        torch.tensor([0, 0, 32, 0], dtype=torch.int32), device=device, memory_config=start_memory_config
+    )
+    end = ttnn.from_torch(
+        torch.tensor([1, 1, 64, 64], dtype=torch.int32), device=device, memory_config=end_memory_config
+    )
+    torch_input = torch.rand((1, 1, 64, 64), dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
+
+    output = ttnn.slice(tt_input, start, end, slice_dim=2, num_devices=2)
+
+    assert_equal(torch_input[:, :, 32:64, :], ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "torch_start, start_shard_shape, error",
+    [
+        (torch.tensor([0, 0, 32, 0], dtype=torch.int32), [2], "first page must hold all 4 indices"),
+        (torch.tensor([0, 0, 32, 0], dtype=torch.bfloat16), None, "must have 4-byte elements"),
+    ],
+    ids=["indices_across_pages", "two_byte_dtype"],
+)
+def test_slice_tensor_args_rejects_unreadable_index_tensor(device, expect_error, torch_start, start_shard_shape, error):
+    # The reader reads the num_dims 4-byte indices from page 0 of each index tensor, so it can't read them from a
+    # tensor that spreads them over several pages (a sharded 1D tensor has one page per shard) or stores them in
+    # 2-byte elements (#69788).
+    x = ttnn.from_torch(torch.randn(1, 1, 64, 64).bfloat16(), layout=ttnn.TILE_LAYOUT, device=device)
+    start_memory_config = ttnn.DRAM_MEMORY_CONFIG
+    if start_shard_shape is not None:
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))])
+        start_memory_config = ttnn.MemoryConfig(
+            ttnn.BufferType.L1, ttnn.NdShardSpec(ttnn.Shape(start_shard_shape), grid)
+        )
+    start = ttnn.from_torch(torch_start, device=device, memory_config=start_memory_config)
+    end = ttnn.from_torch(torch.tensor([1, 1, 64, 64], dtype=torch.int32), device=device)
+    with expect_error(RuntimeError, error):
+        ttnn.slice(x, start, end, slice_dim=2, num_devices=2)
+
+
 def test_slice_rm_wide_row_after_l1_fills(device):
     # The RM factory double-buffers a whole row when it fits the L1 free at program creation and
     # splits it into 8 KiB chunks when it does not. Slice once with L1 empty, then pin an L1 tensor
