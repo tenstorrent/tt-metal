@@ -235,3 +235,13 @@ def test_rows_above_8_run_the_stock_block_and_say_so(monkeypatch, capsys, expect
     assert "stream=off (rows 16)" in out and out.count("moe_stream_effective:") == 1
     with expect_error(ValueError, "rows <= 8"):
         mb.MoeBlock(None, None, None, 0, mb.BlockOpts(fused_front=True, stream=True, stream_rows=16))
+
+
+def test_wide_round_never_builds_stream(monkeypatch):
+    """Served-spec corruption bisect (D-774 follow-up): QWEN4_MOE_STREAM=1 + QWEN4_WIDE=8 must not build the 8-row stream experts (rows >= 8 of the 32-row round lost their routed experts)."""
+    monkeypatch.setenv("QWEN4_MOE_STREAM", "1")
+    monkeypatch.setenv("QWEN4_WIDE", "8")
+    assert not ff.stream_enabled() and not ff.block_opts(4).stream
+    monkeypatch.delenv("QWEN4_WIDE")
+    monkeypatch.delenv("QWEN4_DFL_K", raising=False)
+    assert ff.stream_enabled()

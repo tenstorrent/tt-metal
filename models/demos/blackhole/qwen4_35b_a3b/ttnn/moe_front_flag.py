@@ -79,6 +79,12 @@ def stream_enabled() -> bool:
     Default-on only for the gated B = 4 V2 ring round (D-274, GSM8K relative gate PASS); every other batch keeps it off until its own gate.
     """
     on = os.environ.get(ENV_STREAM, "0") == "1"
+    if (
+        on
+    ):  # the wide W-row round (32 rows) never runs the stream experts (``wide_plan.moe_stream_forced_off``): without this the block would build with the 8-row env default and drop the routed experts of rows >= 8
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan
+
+        on = not wide_plan.moe_stream_forced_off()
     if on and not enabled():  # never a silent stock fallback in a measured cell
         raise ValueError(
             f"{ENV_STREAM}=1 needs the fused front ({ENV}=1, the default): the routing shards are its outputs"
