@@ -27,8 +27,10 @@ inline constexpr bool hardshrink_bf16_whole_tile = true;
  *
  * @tparam APPROXIMATION_MODE: Unused; the kernel is exact in both modes.
  * @tparam ITERATIONS: Number of Dest rows to process; must be even.
+ * @tparam is_fp32_dest_acc_en: false selects the generated kernel for BF16 Dest, a whole tile and lambda = 0.5.
  * @param param0: lambda as fp32 bits.
- * @note The body programs ADDR_MOD_6 (dest.incr = 4) itself and restores the dest.incr = 2 invariant on exit.
+ * @note Call @ref hardshrink_init first. Except on the generated BF16 path, the body programs ADDR_MOD_6
+ *       (dest.incr = 4) itself and restores the dest.incr = 2 invariant on exit.
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en = true>
 inline void calculate_hardshrink(uint32_t param0) {

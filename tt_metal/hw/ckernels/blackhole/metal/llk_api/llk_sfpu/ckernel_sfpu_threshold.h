@@ -27,7 +27,8 @@ inline void threshold_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
  * @tparam T: float, or std::uint32_t holding fp32 bits.
  * @param threshold: Values at or below it are replaced.
  * @param value: The replacement.
- * @note The body programs ADDR_MOD_6 (dest.incr = 4) itself and restores the dest.incr = 2 invariant on exit.
+ * @note Call @ref threshold_init first. The body programs ADDR_MOD_6 (dest.incr = 4) itself and restores the
+ *       dest.incr = 2 invariant on exit.
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS, typename T>
 inline void _calculate_threshold_(T threshold, T value) {

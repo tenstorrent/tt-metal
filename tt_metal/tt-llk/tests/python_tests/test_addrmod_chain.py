@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""ADDR_MOD_6 invariant (dest += 2) across chained SFPU ops (Blackhole). See sources/sfpu_addrmod_chain_test.cpp."""
+"""Dest row-advance invariant (dest += 2 per op) across chained SFPU ops. See sources/sfpu_addrmod_chain_test.cpp."""
 
 import struct
 from dataclasses import dataclass

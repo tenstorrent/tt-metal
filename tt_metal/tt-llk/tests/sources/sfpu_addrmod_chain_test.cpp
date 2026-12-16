@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// ADDR_MOD_6 invariant (dest += 2) across chained SFPU ops. Float32 Dest, tiles 0-1 are operated on,
+// Dest row-advance invariant (dest += 2 per op) across chained SFPU ops. Float32 Dest, tiles 0-1 are operated on,
 // tiles 2-3 are untouched guards. CHAIN_MODE:
 //   1: hardshrink_init, hardshrink(t0), less_than_zero(t1) without init     (op after hardshrink needs dest += 2)
 //   2: threshold_init,  threshold(t0),  less_than_zero(t1) without init     (op after threshold needs dest += 2)
@@ -21,6 +21,7 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 static constexpr ckernel::DstSync DST_SYNC = ckernel::DstSync::SyncHalf;
 static constexpr std::uint32_t TILE_COUNT  = 4;
+static constexpr std::uint32_t ROWS_PER_FACE = 8; // Dest rows per face call
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -71,6 +72,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /* is_int_fpu_en */, PackMode::Default>(
         ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
+    // The checks assume linear Dest rows; an earlier pack_untilize test on the same core leaves remapping on
+    // (Blackhole; a no-op on Wormhole).
+    _llk_math_reconfig_remap_wrapper_(false /*remap_enable*/);
 
     _llk_math_wait_for_dest_available_<DST_SYNC>();
 
@@ -88,17 +92,25 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #if CHAIN_MODE == 3 || CHAIN_MODE == 4
-    SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_square, (APPROX_MODE, is_fp32_dest_acc_en, 8), 1, VectorMode::RC);
+    SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_square, (APPROX_MODE, is_fp32_dest_acc_en, ROWS_PER_FACE), 1, VectorMode::RC);
 #endif
 
 #if CHAIN_MODE == 1 || CHAIN_MODE == 3
-    SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_hardshrink, (APPROX_MODE, 8, is_fp32_dest_acc_en), 0, VectorMode::RC, 0x3f000000u /* 0.5f */);
+    SFPU_UNARY_CALL(
+        DST_SYNC,
+        is_fp32_dest_acc_en,
+        calculate_hardshrink,
+        (APPROX_MODE, ROWS_PER_FACE, is_fp32_dest_acc_en),
+        0,
+        VectorMode::RC,
+        0x3f000000u /* param0: lambda = 0.5f */);
 #else
-    SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, _calculate_threshold_, (APPROX_MODE, 8, float), 0, VectorMode::RC, 5.0f, 10.0f);
+    SFPU_UNARY_CALL(
+        DST_SYNC, is_fp32_dest_acc_en, _calculate_threshold_, (APPROX_MODE, ROWS_PER_FACE, float), 0, VectorMode::RC, 5.0f /* threshold */, 10.0f /* value */);
 #endif
 
 #if CHAIN_MODE == 1 || CHAIN_MODE == 2
-    SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_comp, (APPROX_MODE, SfpuType::less_than_zero, 8), 1, VectorMode::RC);
+    SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_comp, (APPROX_MODE, SfpuType::less_than_zero, ROWS_PER_FACE), 1, VectorMode::RC);
 #endif
 
     _llk_math_dest_section_done_<DST_SYNC, is_fp32_dest_acc_en>();
