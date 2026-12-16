@@ -1068,3 +1068,23 @@ from with its sha256), tell ltx-rt-mac via `--reply`, then `cp RESTARTS RESTARTS
 read `rows/final/FINAL.txt` and `finalwait.log` of run 7675, send the A-R rows (rule RULE-v2-author as frozen, no
 verdict of ours) to ltx-rt-mac under 900 characters a note via `--reply`, ROWS note, o937 receipt, release the
 hold-list entries on yyz2-d26u08 and yyz2-c31u02 (task 1940 still uses c31u02: only our part of the note).
+
+## State at 20:50 PST 12-15 (run 7756, hand-off waiting; adds to the 18:35 PST section, which still holds)
+
+Woken by the 20:35 PST update (data: Quad's tray smoke on yyz2-c31u02 20:35-21:40 PST through tt-buddy's broker; the
+broker's recovery may power-cycle the box) and the 20:40 PST update (order of message id 6434, task #1942: does not
+touch this task). Nothing restarted, nothing changed on a box.
+
+- Both ex2 renders run, forward 3 of 6, no RESTARTS file. BLOCK-LOOK 20:39 PST: s45 blockstate-f3-b08, s46 f3-b09.
+  Forward 2 took 12137 s (s45; 269-272 s a block, +11-12 %) and 11329 s (s46; up to 254 s, +15 %, never over the
+  line on two looks: no RATE-OVER, no flag asked). Forward 3 so far: 242 s (s45) and 236 s (s46) a computed block.
+- Times: ex2 s46 clip about 10:00 PST 12-16 (was 09:30), ex2 s45 about 10:45 PST; latest 13:00 PST for both; freeze
+  and A-R rows about 13:00 PST, latest 15:00 PST. Decode after forward 6 is part of the render job (about 70 min).
+- Watchers alive (probe says not yet at 20:40 PST): blockwatch, blockcopy (run 7684); calwatch3, rewatchb-ex2s45,
+  rewatchb-ex2s46 (run 7711); finalwait, copy1895b (run 7675); rate1895 (run 7734). rewatch6367.sh read again:
+  two looks without a render, then chain1895a.sh from the newest block state, 15 threads, a line in RESTARTS; the
+  probe wakes on GONE of the old remote job and on a new RESTARTS line.
+- Sent 20:45 PST: update ack, ROWS times note, o937 progress. No note to another project this run.
+- Wake: `tt-project/t1895/probe1895.sh 1797453000` (12:30 PST 12-16, ahead of the 13:00 PST line agreed with tt-buddy
+  for yyz2-d26u08). Next step as in the 18:35 PST section. After a restart on yyz2-c31u02 also put the new remote
+  job name (ref-ex2-s45-rN) into the probe's list in place of ref-ex2-s45y.
