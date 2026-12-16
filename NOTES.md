@@ -61,3 +61,17 @@
 - Estimate on blx04: voice 45 s load + 48 s first clip + 14 clips x 10.5 s = 245 s; LightX2V about 145 s; budget 570 s.
 - Next: write the kit, stage, collect-only check, device-lint, occupancy, submit through `chain_job` under
   `ttp detach`, hand off `waiting` (light wake) unless the job ends quickly.
+
+### 04:58 PST 12-16 (run 7861, after the 5th compaction): kit written and staged
+
+- Kit in `tt-project/t1957/` (staged copy in `/home/smarton/fasth3/data/t1957/job/`): `drive1957.py` (steps, rows),
+  `run1957.sh <budget> <label> [voice,lx|voice|lx|check]`, `chain1957.sh <name> <label> [tries] [procs]` (chain_job,
+  resend on exit 7), `blx04-submit.sh` (my blx04 reason), `env1957.yaml`, `unset.inc`, `wait1957.sh <name>`
+  (retry_when), `table1957.py <out/label>` (byte pairs, set-up, forward, wall).
+- Staged: `/home/smarton/fasth3/data/t1957/tree` (hard links of t1936's tree + my five files; `diff -rq models` against
+  the worktree is empty; COMMIT 53e40f096f53), `dit_lx/` (hard-link copy of t1707's cache; the adapter's digest
+  e470d3043fb3 matches its entry), voice reads t1942's cache as task 1949 did. Collect-only check passes.
+- Next: `ttp detach t1957-chain --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1957/job/chain1957.sh c1 run1 3`;
+  rows land in `/home/smarton/fasth3/data/t1957/out/run1/{voice,lx}/rows.jsonl`; read with `table1957.py`.
+  Then: `ttp checks --tests ...::test_flash_uploads_a_short_reference_at_its_short_rows --base 408bea6357c3`, review lane,
+  land (`ttp push --detach` from a land branch with 53e40f096f53 only), `landed:` note, note to sulphur, result.json.
