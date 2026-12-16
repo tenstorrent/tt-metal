@@ -22,6 +22,7 @@
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_padgrid.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_placement.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_program_factory.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_planes_rows.hpp"
 
 namespace ttnn::operations::experimental::quasar::conv2d_codegen {
 
@@ -52,8 +53,9 @@ std::vector<bfloat16> plane_shards(const std::vector<bfloat16>& x, const Plan& p
         const i64 length = G + q_r * g.w_out;
         for (i64 b = 0; b < g.kw; ++b) {
             for (i64 m = 0; m < plan.g_m; ++m) {
+                const i64 first = plan.group_rounds(m).first * kTile;  // M group m's first output position
                 for (i64 t = 0; t < length; ++t) {
-                    const i64 p = m * G + t;  // the plane's stick
+                    const i64 p = first + t;  // the plane's stick
                     if (p >= plane_sticks) {
                         break;
                     }
@@ -234,6 +236,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPlanesProgramFactory::crea
         geo.k_t() * cg::kTile);
     TT_FATAL(
         plan.wmc() && plan.kw_hi() == 0, "conv2d: a PLANES plan multicasts its weight slices (WMC), each in one ring");
+    TT_FATAL(
+        plan.group_sticks() == plan.rounds_per_group * cg::kTile,
+        "conv2d: a PLANES plan counts a cluster's tile-rows, {} of them are not its {} output positions",
+        plan.rounds_per_group,
+        plan.group_sticks());
     auto* device = input.device();
     const CoreCoord grid = device->compute_with_storage_grid_size();
     const std::vector<CoreCoord> cores = cg::planes_cores(plan, grid);
@@ -390,12 +397,15 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPlanesProgramFactory::crea
         weight_reader.runtime_arg_schema.runtime_arg_names.push_back(name);
     }
 
-    const std::vector<std::pair<std::string, i64>> unit_ct = {
+    // The dealing of a cluster's tile-rows to its NEOs and passes (conv2d_planes_rows.hpp), as the compute kernel and
+    // the writer both take it.
+    const std::vector<std::pair<std::string, i64>> deal_ct = {
         {"compute_threads", C},
-        {"unit_tile_rows", plan.m_b},
         {"n_block_tiles", plan.n_b()},
         {"n_subblock_tiles", plan.n_sub()},
-        {"units_per_neo", plan.units_per_neo()},
+        {"pass_tile_rows", plan.planes_pass_rows()},
+        {"block_tile_rows", plan.planes_block_rows()},
+        {"neo_passes", plan.planes_neo_passes()},
         {"band_entries", plan.band_entries()}};
 
     KernelSpec compute{
@@ -424,10 +434,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPlanesProgramFactory::crea
     if (has_bias) {
         compute.dfb_bindings.push_back(tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_bias"}, "cb_bias"));
     }
-    planes_set_args(compute.compile_time_args, unit_ct);
+    planes_set_args(compute.compile_time_args, deal_ct);
     planes_set_args(
         compute.compile_time_args,
-        {{"k_tiles", geo.k_t()},
+        {{"cluster_tile_rows", plan.rounds_per_group},
+         {"k_tiles", geo.k_t()},
          {"in_c_tiles", geo.c_in_t()},
          {"kernel_w", geo.kw},
          {"taps", geo.taps()},
@@ -450,8 +461,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPlanesProgramFactory::crea
     writer.dfb_bindings.push_back(
         tt::tt_metal::BlockedConsumerOf(DFBSpecName{"cb_out_tiles"}, "cb_out_tiles", planes_u32(plan.blk())));
     writer.tensor_bindings.push_back({.tensor_parameter_name = TensorParamName{"output"}, .accessor_name = "output"});
-    planes_set_args(writer.compile_time_args, unit_ct);
-    planes_set_args(writer.compile_time_args, {{"m_tiles", geo.m_t()}, {"n_tiles", geo.n_t()}});
+    planes_set_args(writer.compile_time_args, deal_ct);
+    planes_set_args(writer.compile_time_args, {{"n_tiles", geo.n_t()}});
     writer.runtime_arg_schema.runtime_arg_names = {"pl_rows", "pl_row0", "col_start"};
 
     tt::tt_metal::Group<SemaphoreSpec> semaphore_specs;
@@ -470,16 +481,37 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPlanesProgramFactory::crea
             .target_nodes = core_set}},
     };
 
-    // Cluster (m, n): its M group's real row-pairs and first output tile-row.
+    // Cluster (m, n): its M group's output tile-rows and the first of them.
     std::map<CoreCoord, std::uint32_t> pl_rows, pl_row0;
-    for (i64 n = 0; n < plan.g_n; ++n) {
-        for (i64 m = 0; m < plan.g_m; ++m) {
+    i64 dealt = 0;
+    for (i64 m = 0; m < plan.g_m; ++m) {
+        const auto [first, rows] = plan.group_rounds(m);
+        TT_FATAL(
+            first == dealt && rows <= plan.rounds_per_group,
+            "conv2d: M group {} of a PLANES plan takes {} tile-rows from {}, after {} dealt and with {} a cluster at "
+            "most",
+            m,
+            rows,
+            first,
+            dealt,
+            plan.rounds_per_group);
+        dealt += rows;
+        // The output ring holds neo_passes blocks a NEO for each run of channel tiles: every cluster's passes.
+        const i64 passes = conv2d_planes::cluster_passes(
+            planes_u32(rows), planes_u32(C), planes_u32(plan.planes_pass_rows()), planes_u32(plan.planes_block_rows()));
+        TT_FATAL(
+            passes <= plan.planes_neo_passes(),
+            "conv2d: M group {} of a PLANES plan takes {} passes a NEO, the output ring holds {}",
+            m,
+            passes,
+            plan.planes_neo_passes());
+        for (i64 n = 0; n < plan.g_n; ++n) {
             const CoreCoord& core = cores[n * plan.g_m + m];
-            const auto [first, real] = plan.group_rounds(m);
-            pl_rows[core] = planes_u32(real);
-            pl_row0[core] = planes_u32(first * plan.m_b);
+            pl_rows[core] = planes_u32(rows);
+            pl_row0[core] = planes_u32(first);
         }
     }
+    TT_FATAL(dealt == geo.m_t(), "conv2d: a PLANES plan deals {} of the output's {} tile-rows", dealt, geo.m_t());
 
     using KernelRunArgs = ProgramRunArgs::KernelRunArgs;
     auto put = [](KernelRunArgs& run, const std::string& name, const std::map<CoreCoord, std::uint32_t>& values) {

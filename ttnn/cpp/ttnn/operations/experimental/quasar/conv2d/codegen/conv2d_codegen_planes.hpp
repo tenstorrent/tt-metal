@@ -33,8 +33,10 @@ tt::tt_metal::MemoryConfig planes_input_memory_config(const Plan& plan, const Co
 
 // The op's own copy of a host input for a PlanesPlan: its tap planes (plane_shards), height-sharded into the L1 of
 // the plan's clusters. Shard n * g_m + m holds, plane by plane in (r, b) order, the plane's sticks
-// [m G, m G + G + Q_r W_out), zeros past its end; plane (r, b) is X[i', j] = in[i' s_h - pt + r, j s_w - pl + b] (zero
-// outside the image) for i' < H_out + Q_r, j < W_out, Q_r = (kH - 1 - r) / s_h. The caller's tensor is not modified.
+// [F_m, F_m + G + Q_r W_out), zeros past its end: F_m is M group m's first output position (32 a tile-row of
+// Plan::group_rounds) and G the plan's group_sticks, the most output positions a cluster takes. Plane (r, b) is
+// X[i', j] = in[i' s_h - pt + r, j s_w - pl + b] (zero outside the image) for i' < H_out + Q_r, j < W_out,
+// Q_r = (kH - 1 - r) / s_h. The caller's tensor is not modified.
 Tensor planes_upload(const Tensor& input, const Plan& plan, tt::tt_metal::distributed::MeshDevice* device);
 
 }  // namespace ttnn::operations::experimental::quasar::conv2d_codegen

@@ -189,7 +189,9 @@ void bind_conv2d_route(nb::module_& mod) {
                         result["wmc_shares"] = plan.wmc_shares();
                         result["wmc_bias_inject"] = plan.wmc_bias_inject();
                         result["head_bias_rows"] = head && plan.geo.has_bias && cg::head_bias_rows(plan);
-                        result["units_per_neo"] = plan.units_per_neo();
+                        result["neo_rows"] = plan.planes_neo_rows();
+                        result["neo_passes"] = plan.planes_passes(plan.planes_neo_rows(), plan.planes_neo_passes());
+                        result["block_rows"] = plan.planes_block_rows();
                         result["n_sub"] = plan.n_sub();
                     }
                     if (plan.kind == cg::PlanKind::NeoChannels) {
