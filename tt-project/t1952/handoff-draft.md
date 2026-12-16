@@ -1,6 +1,6 @@
 <!-- Draft of result.json `message` for chat c3897f6 (the user's own chat: no AI tag). Fill <TIME> and the WORD ERRORS block from
 /home/smarton/fasth3/data/t1952/out/wer-rows.txt, then copy the text below this line into `message`. -->
-Voice bug, task #1952, <TIME> PST 12-16: no arm passes the line written first (streamer scene at 0.30 or more on 3 of 3 seeds, wrong voice under 0.20). Nothing landed and there is no switch. Below are the rows and the options for your decision. ErosMax fast, voice B, 10 s 1344x768, first + last pictures, seeds 42 / 43 / 44, similarity to the reference voice.
+Voice bug, task #1952, 04:55 PST 12-16: no arm passes the line written first (streamer scene at 0.30 or more on 3 of 3 seeds, wrong voice under 0.20). Nothing landed and there is no switch. Below are the rows and the options for your decision. ErosMax fast, voice B, 10 s 1344x768, first + last pictures, seeds 42 / 43 / 44, similarity to the reference voice.
 
 **1. Cause check.** The authors' codes weight the reference voice the way our tree does, so there is no strength setting to fix. The served hybrid file holds no reference-trained base; the card's ref2va file (10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix, 40.2 GB) is the authors' reference-trained base merged with it.
 
@@ -28,7 +28,20 @@ So the card's file also lifts the plain control (mean 0.540 to 0.686) and the de
 Sheet (hybrid left, card's file right, seeds 42-44): /home/smarton/fasth3/private/voice-ref2va-motion-or-blur/index.html, with read.txt and table.txt beside it. Limits: one scene and one voice; the card's file's lower still-pixel flicker and its 2 grey levels at frame 24 were not separated from the pose change. Luma lines are read on raw clips; the serving host corrects them for users.
 
 **4. Sound, seconds, word errors.** The card's file is about 3 dB quieter (split -24.0 to -25.3 dBFS against -20.8 to -24.0), no clipping. Seconds a clip in the split 8.8-10.3 against 8.9-10.1; load 46.7 s against 34.5 s.
-<WORD ERRORS>
+Word errors (speech recogniser on each clip's sound, share of the line's words wrong, seeds 42 / 43 / 44, hybrid against the card's file; rows in /home/smarton/fasth3/data/t1952/out/wer-rows.txt): the line is said in full on every clip of both files.
+
+| scene, form | hybrid (served) | card's ref2va file |
+|---|---|---|
+| streamer, split | 0 / 0 / 0 | 0 / 0 / 0 |
+| streamer, one pass 4 | 0 / 0 / 0 | 0.2 / 0.2 / 0 |
+| streamer, one pass 8 | 0.1 / 0 / 0 | 0.1 / 0 / 0 |
+| described speaker, split | 0 / 0 / 0 | 0 / 0.2 / 0 |
+| described speaker, one pass 4 | 0 / 0 / 0.1 | 0 / 0 / 0.2 |
+| described speaker, one pass 8 | 0 / 0 / 0.1 | 0.2 / 0 / 0.2 |
+| plain (control), split | 0 / 0.64 / 0 | 0.73 / 0.91 / 0 |
+| plain (control), one pass 8 | not rendered | 0 / 0 / 0.27 |
+
+The 0.1 and 0.2 are the recogniser's spelling ('going to' for 'gonna', 'know' for 'no') or one added word, not missing words. The plain scene is different: the line is complete, but extra words come before it. On the card's file they echo the reference sample's own text (voice B says 'Hay fever, a heart trouble caused by falling in love with a grass widow'): 'Have you passed with an infertile final fever?' (split, seed 42), half the line, 'board refer full', then the whole line (split, seed 43), 'Lass fever. Hey.' (one pass 8, seed 44). The hybrid adds 'That is as though one had a' on seed 43. So against 'word errors not worse' the card's file is worse on the plain scene in the split (mean 0.55 against 0.21; extra words on 2 of 3 seeds against 1 of 3): it follows the voice more and also carries the sample's words over more often. Three seeds, one voice, one line; that the extra words come from the sample is my read of the transcripts, not a separate test.
 
 **5. Options.**
 
@@ -38,5 +51,10 @@ Sheet (hybrid left, card's file right, seeds 42-44): /home/smarton/fasth3/privat
 | B. 8 forwards in one pass for voice jobs, card's file | described speaker 2 of 3 seeds over 0.30 against 1 of 3 | 18.2-18.9 s a clip against 10.0-10.4 s; streamer still lost |
 | C. Prompt side | acting or voice sentences beat the reference in every form on both files | no seconds, but it changes or flags what users wrote; serving adds and strips no voice words today |
 | D. Authors' code on CPU for the streamer scene | says whether the model itself loses that voice | 8+ h a clip; not started |
+| Plain prompt, seed spread (one pass, 4 forwards, hybrid) | what option C could reach at best: the plain woman scene reads 0.45-0.52 on seeds 42-44 at 6 and 8 forwards (task #1946) and 0.543 / 0.556 / 0.520 in the split (job 013) | it does not hold on every seed. Six seeds, voice shifted in time per clip (task #1949): 0.370 / 0.278 / 0.437 / 0.504 / 0.239 / 0.538, 4 of 6 at 0.30 or more. The two weak seeds with the voice as recorded (task #1956): 0.174 (seed 43) and 0.118-0.124 (seed 46), 0 of 2, wrong voice 0.016-0.085 |
+
+**A prompt-side fix alone would not bring every job over the 0.30 line.** With a plain prompt and nothing about the speaker in it, 4 of the 6 seeds on record pass at one pass of 4 forwards, and the two that miss (43 and 46) miss with the voice as recorded as well as shifted. What the records do not settle: seed 43 with the voice as recorded reads 0.505 at 8 forwards in task #1946's request form and 0.556 in the split here, but 0.164 at 8 forwards and 0.174-0.278 at 4 in the driver of tasks #1949 and #1956. So it is not the seed alone; 4 against 8 forwards, the two drivers and their prompt texts are not separated, and no record holds seeds 42 and 44 at one pass of 4 forwards with the voice as recorded.
+
+One short job would settle that and make this row mean something (I did not run it; yyz2-c21u08 no longer holds ErosMax, so it goes to blx04's broker, one job of about 4 minutes): hybrid, plain woman scene, voice B as recorded, one pass, all clips in one driver (the kit of task #1956): seeds 42-47 at 4 forwards, seeds 43 and 46 at 8 forwards, and seed 43 at 8 forwards in task #1946's request form; similarity to voice B and to the wrong voice on each.
 
 I sent sulphur the rows and the load route only, and a correction dropping 'softer' (notes 38011330d069574f and 7ddd74e3241c26a2); no recommendation to serve the file. The card's file and its cache stay on blx04 in /home/smarton/fasth3/data/t1952 (82 GB) until you decide.

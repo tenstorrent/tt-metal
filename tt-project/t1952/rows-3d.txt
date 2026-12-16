@@ -1,0 +1,37 @@
+ROWS step 3d (task 1952, run 7869, 04:55 PST 12-16): word errors, and the seed-spread row of the options table.
+Source: /home/smarton/fasth3/data/t1952/out/wer-rows.txt (job t1952-wer, rc 0; speech recogniser on yyz2-c31u02's CPUs).
+ErosMax fast, voice B, 10 s 1344x768, first + last pictures, seeds 42 / 43 / 44. Share of the line's words wrong, hybrid (served) against the card's ref2va file.
+
+scene, form                    | hybrid          | card's file
+streamer, split                | 0 / 0 / 0       | 0 / 0 / 0
+streamer, one pass 4           | 0 / 0 / 0       | 0.2 / 0.2 / 0
+streamer, one pass 8           | 0.1 / 0 / 0     | 0.1 / 0 / 0
+described speaker, split       | 0 / 0 / 0       | 0 / 0.2 / 0
+described speaker, one pass 4  | 0 / 0 / 0.1     | 0 / 0 / 0.2
+described speaker, one pass 8  | 0 / 0 / 0.1     | 0.2 / 0 / 0.2
+plain (control), split         | 0 / 0.636 / 0   | 0.727 / 0.909 / 0   (words said 11 / 18 / 11 and 19 / 21 / 11 of 11)
+plain (control), one pass 8    | not rendered    | 0 / 0 / 0.273       (words said 11 / 11 / 14 of 11)
+
+Read: the line is said in full on every clip of both files. The 0.1-0.2 are the recogniser's spelling ('going to' for
+'gonna', 'know' for 'no') or one added word. On the plain scene extra words come before the line. Card's file: 'Have you
+passed with an infertile final fever?' (split, 42); 'The quick delivery arrives on Tuesday morning, board refer full.'
+then the whole line (split, 43); 'Lass fever. Hey.' (one pass 8, 44). Hybrid: 'That is as though one had a' (split, 43).
+Voice B's own text is 'Hay fever, a heart trouble caused by falling in love with a grass widow': the card's file's extra
+words echo it (my read of the transcripts; not a separate test). Against 'word errors not worse': the card's file is
+worse on the plain scene in the split (mean 0.545 against 0.212; extra words on 2 of 3 seeds against 1 of 3).
+No verdict changes: no arm passes the line written first.
+
+Options table, added row: plain prompt, seed spread (one pass, 4 forwards, hybrid).
+- Plain woman scene on record: 0.45-0.52 at 6 and 8 forwards, seeds 42-44 (task 1946); 0.543 / 0.556 / 0.520 in the split (job 013).
+- Six seeds, voice shifted in time per clip (task 1949): 0.370 / 0.278 / 0.437 / 0.504 / 0.239 / 0.538; 4 of 6 at 0.30 or more.
+  8 forwards: 0.346 / 0.164 / 0.511 / 0.390 / 0.175 / 0.500; 4 of 6.
+- The two weak seeds with the voice as recorded (task 1956): seed 43 0.174, seed 46 0.118-0.124; 0 of 2; wrong voice 0.016-0.085.
+- So a prompt-side fix alone would not bring every job over the 0.30 line.
+- Not settled by records: seed 43, voice as recorded, reads 0.505 at 8 forwards in task 1946's request form and 0.556 in the
+  split here, but 0.164 (8 forwards, shifted) and 0.174 (4 forwards) in the driver of tasks 1949 and 1956. Forwards, driver and
+  prompt text are not separated; no record holds seeds 42 and 44 at one pass of 4 forwards with the voice as recorded.
+  The coordinator's '1p-af passes seed 43 (0.412)' is not on record: the nearest is 0.414 (task 1946 job 991, seed 43,
+  prompt with the voice description, 8 forwards).
+- Short job named for the owner (not run): blx04 broker, about 4 minutes, hybrid, plain woman scene, voice B as recorded, one
+  pass, one driver (task 1956's kit): seeds 42-47 at 4 forwards, seeds 43 and 46 at 8 forwards, seed 43 at 8 forwards in task
+  1946's request form; similarity to voice B and to the wrong voice.

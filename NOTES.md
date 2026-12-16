@@ -416,3 +416,19 @@ with a follow-up.
   `ttp machines change close 10983`; fill the draft, write result.json: done, outcome shelved, `no_push`, `message`
   from the draft; `ttp obligation receipt o954`. If the rc is not 0: quote the last 20 log lines and the first error
   line, rerun the same `measure1952.sh` command detached (it skips finished specs).
+
+## State 04:58 PST 12-16 (run 7869): word errors read, hand-off
+
+- Word errors: `tt-project/t1952/rows-3d.txt` (from `/home/smarton/fasth3/data/t1952/out/wer-rows.txt`). The line is
+  said in full on every clip of both files. New cost of the card's file: on the plain scene extra words come before the
+  line and echo the reference sample's text (split 2 of 3 seeds against 1 of 3 on the hybrid; mean 0.545 against 0.212).
+  No verdict changes: no arm passes.
+- Seed-spread row (coordinator's update of 04:30 PST) added to the options table in `tt-project/t1952/handoff-draft.md`
+  and `rows-3d.txt`: plain prompt, one pass, 4 forwards, hybrid: 4 of 6 seeds pass with the voice shifted (task 1949),
+  the two weak seeds miss with the voice as recorded too (task 1956). A prompt-side fix alone does not bring every job
+  over 0.30. The short job that would settle seed 43's contradiction is named in the hand-off, not run.
+- Sent: `ttp note` "ROWS step 3d" (04:55 PST). Ledger entry 10983 closed (yyz2-c31u02: no `*e1952*` name left under
+  /mnt/raid/smarton/fasth3-t1735, no process of this task). Entry 10947 (blx04 data folder, 82 GB) stays for the owner.
+- No device job, no model code change, nothing landed in this run. Hand-off: done, outcome shelved, `no_push`.
+- Exact next step: none in this task. The owner decides on options A-D and on the short job; the data folder
+  /home/smarton/fasth3/data/t1952 is removed (and entry 10947 closed) once the owner says the card's file is not served.
