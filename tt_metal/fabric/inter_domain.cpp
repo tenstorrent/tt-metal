@@ -320,6 +320,13 @@ void connect_inter_domain(
         port.node,
         port.eth_chan);
     TT_FATAL(
+        timeout.count() > 0 && timeout.count() <= std::numeric_limits<uint32_t>::max(),
+        "inter-domain: {} eth channel {}: connect timeout {} ms is not in 1..{} ms",
+        port.node,
+        port.eth_chan,
+        timeout.count(),
+        std::numeric_limits<uint32_t>::max());
+    TT_FATAL(
         peer.layout_fingerprint == layout_fingerprint(port),
         "inter-domain: {} eth channel {}: domain {}'s router L1 layout differs from this one's",
         port.node,
@@ -496,6 +503,12 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
         "changed",
         peer_domain_id,
         mesh_device.num_devices());
+    TT_FATAL(
+        timeout.count() > 0 && timeout.count() <= std::numeric_limits<uint32_t>::max(),
+        "inter-domain: drain towards domain {}: timeout {} ms is not in 1..{} ms; nothing was changed",
+        peer_domain_id,
+        timeout.count(),
+        std::numeric_limits<uint32_t>::max());
     if (!handlers.empty()) {
         stop_inter_domain_requests(mesh_device, peer_domain_id, handlers);
     }

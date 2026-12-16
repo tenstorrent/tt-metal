@@ -64,11 +64,12 @@ InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 // Serialize commands on this port. Both hosts must confirm success before sending traffic. If either host
 // fails to connect, clean up the other end.
 //
-// Requires a live router in DRAIN, matching layout fingerprints, no outstanding request and a confirmed
+// Requires a live router in DRAIN, a `timeout` of 1 to 2^32 - 1 ms, matching layout fingerprints, no outstanding
+// request and a confirmed
 // drain if a wave exists: every marker counted and its drop counters recorded by the cleanup. Drops after
 // confirmation require another cleanup for the recorded peer. Drops count the
 // packets the router discards in DRAIN on its forwarding channels and on its worker channels, which take a worker on
-// its chip.
+// its chip, and the packets that arrive over the cable while it drains, in DRAIN or during a connect attempt.
 // The caller waits until every sender on the port's chip has finished before it connects: such a sender posts no
 // marker, and a packet it publishes after this call reads the drop counters is sent in the new session.
 // Precondition failures throw std::runtime_error without modifying the port.
@@ -149,7 +150,8 @@ void stop_inter_domain_requests(
 // waiting, so it runs on; the router drops and counts what it sends after. A confirmed wave does not show that such a
 // sender finished: the caller waits for every one before it treats the drain as confirmed.
 //
-// Each forced router gets its own `timeout`. A timeout throws std::runtime_error and stops the scan at that port.
+// Each forced router gets its own `timeout`, 1 to 2^32 - 1 ms; any other value throws std::runtime_error before any
+// handler or port changes. A timeout throws std::runtime_error and stops the scan at that port.
 // Marker waits share a separate `timeout`. Completed waves retain their recorded counts when cleanup throws
 // std::runtime_error listing ports with missing markers.
 //
