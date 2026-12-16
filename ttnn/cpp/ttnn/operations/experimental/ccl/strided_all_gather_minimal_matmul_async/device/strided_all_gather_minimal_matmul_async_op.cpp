@@ -24,6 +24,65 @@ void StridedAllGatherMinimalMatmulAsync::validate_on_program_cache_miss(
     TT_FATAL(
         tensor_args.input_tensor.padded_shape()[0] == 1 && tensor_args.input_tensor.padded_shape()[1] == 1,
         "StridedAllGatherMinimalMatmulAsync requires input tensor to have batch size of 1.");
+
+    TT_FATAL(
+        attributes.gather_in1 || !attributes.transpose_b,
+        "StridedAllGatherMinimalMatmulAsync transpose_b needs gather_in1");
+    if (attributes.gather_in1) {
+        const auto& in1 = tensor_args.input_tensor;
+        const auto& in0 = tensor_args.weight_tensor;
+        const auto& config = attributes.matmul_struct.config.value();
+        TT_FATAL(
+            !tensor_args.bias.has_value() && !tensor_args.fused_ternary_input_a.has_value() &&
+                !attributes.matmul_struct.fused_ternary_scalar.has_value() && !attributes.matmul_struct.fuse_swiglu &&
+                !attributes.matmul_struct.fused_activation.has_value() && attributes.matmul_struct.chunks == 1,
+            "StridedAllGatherMinimalMatmulAsync gather_in1 does not support a bias, addcmul, SwiGLU, an activation or "
+            "chunks.");
+        TT_FATAL(
+            attributes.read_local_slice_from_input,
+            "StridedAllGatherMinimalMatmulAsync gather_in1 requires read_local_slice_from_input.");
+        // With gather_in1 the tile multiply needs at least as many columns as rows, or a single column.
+        TT_FATAL(
+            config.subblock_h >= config.subblock_w || config.subblock_h == 1,
+            "StridedAllGatherMinimalMatmulAsync gather_in1 requires subblock_h ({}) >= subblock_w ({}), or "
+            "subblock_h == 1",
+            config.subblock_h,
+            config.subblock_w);
+        TT_FATAL(
+            in0.padded_shape()[0] == 1 && in0.padded_shape()[1] == 1,
+            "StridedAllGatherMinimalMatmulAsync gather_in1 requires in0 to have batch size of 1.");
+        const uint32_t K_per_device = in1.logical_shape()[strided_agmm_shards_are_rows(attributes) ? 2 : 3];
+        const uint32_t K = K_per_device * attributes.strided_all_gather_async_struct.ring_size;
+        // The shards are gathered tile by tile, so one that ends inside a tile would leave padding inside K.
+        TT_FATAL(
+            K_per_device % tt::constants::TILE_WIDTH == 0,
+            "StridedAllGatherMinimalMatmulAsync gather_in1 requires K per device ({}) to be a multiple of {}",
+            K_per_device,
+            tt::constants::TILE_WIDTH);
+        // The gather splits K blocks between at most two neighbouring devices.
+        TT_FATAL(
+            config.K_block_size <= K_per_device / tt::constants::TILE_WIDTH,
+            "StridedAllGatherMinimalMatmulAsync gather_in1 requires K_block_size ({}) <= K tiles per device ({})",
+            config.K_block_size,
+            K_per_device / tt::constants::TILE_WIDTH);
+        TT_FATAL(
+            in0.logical_shape()[3] == K,
+            "StridedAllGatherMinimalMatmulAsync gather_in1 inner dimensions must match, got K={} and {}",
+            in0.logical_shape()[3],
+            K);
+        if (tensor_args.persistent_output_buffer.has_value()) {
+            const auto& buffer = tensor_args.persistent_output_buffer.value();
+            const auto expected = compute_output_specs(attributes, tensor_args).front().padded_shape();
+            TT_FATAL(
+                buffer.padded_shape() == expected && buffer.dtype() == in1.dtype() &&
+                    buffer.layout() == tt::tt_metal::Layout::TILE,
+                "StridedAllGatherMinimalMatmulAsync gather_in1 persistent_output_buffer must be a TILE tensor of "
+                "in1's dtype and shape {} ([N, K]), got {} {}",
+                expected,
+                buffer.dtype(),
+                buffer.padded_shape());
+        }
+    }
     TT_FATAL(
         tensor_args.fused_ternary_input_a.has_value() == tensor_args.fused_ternary_input_b.has_value(),
         "StridedAllGatherMinimalMatmulAsync fused addcmul requires both ternary inputs (a and b) or neither.");
@@ -97,6 +156,27 @@ StridedAllGatherMinimalMatmulAsync::spec_return_value_t StridedAllGatherMinimalM
     tt::tt_metal::TensorSpec strided_all_gather_output_shape = StridedAllGatherAsync::compute_output_specs(
         attributes.strided_all_gather_async_struct, StridedAllGatherAsyncInputs{tensor_args.input_tensor});
 
+    if (attributes.gather_in1) {
+        const auto& in0 = tensor_args.weight_tensor;
+        // The gather buffer has the layout the program gathers, [N, K]: with in1 held as [K / n, N], its transpose.
+        ttnn::Shape gather_shape(tensor_args.input_tensor.logical_shape());
+        if (strided_agmm_shards_are_rows(attributes)) {
+            std::swap(gather_shape[-2], gather_shape[-1]);
+        }
+        gather_shape[-1] = gather_shape[-1] * attributes.strided_all_gather_async_struct.ring_size;
+        // in0 @ gathered(in1): in0's shape with in1's N, the gather buffer's rows, as its last dim.
+        ttnn::Shape output_shape(in0.logical_shape());
+        output_shape[-1] = gather_shape[-2];
+        return {
+            tt::tt_metal::TensorSpec(gather_shape, strided_all_gather_output_shape.tensor_layout()),
+            tt::tt_metal::TensorSpec(
+                output_shape,
+                tt::tt_metal::TensorLayout(
+                    attributes.matmul_struct.output_dtype.value_or(in0.dtype()),
+                    tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
+                    attributes.matmul_struct.output_mem_config.value_or(in0.memory_config())))};
+    }
+
     // Matmul specs: one per output chunk (chunks == 1 by default)
     auto minimal_matmul_output_specs_vec = matmul_device_operation_t::compute_output_specs(
         attributes.matmul_struct, {tensor_args.input_tensor, tensor_args.weight_tensor});
@@ -112,6 +192,15 @@ StridedAllGatherMinimalMatmulAsync::spec_return_value_t StridedAllGatherMinimalM
 
 StridedAllGatherMinimalMatmulAsync::tensor_return_value_t StridedAllGatherMinimalMatmulAsync::create_output_tensors(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
+    if (attributes.gather_in1) {
+        const auto specs = compute_output_specs(attributes, tensor_args);
+        auto* device = tensor_args.input_tensor.device();
+        return {
+            tensor_args.persistent_output_buffer.has_value() ? tensor_args.persistent_output_buffer.value()
+                                                             : create_device_tensor(specs[0], device),
+            create_device_tensor(specs[1], device)};
+    }
+
     // All Gather output tensor
     ttnn::Tensor strided_all_gather_output_tensor = StridedAllGatherAsync::create_output_tensors(
         attributes.strided_all_gather_async_struct,
@@ -152,6 +241,8 @@ tt::tt_metal::operation::Hash StridedAllGatherMinimalMatmulAsync::compute_progra
         attributes.all_gather_core_grid_offset,
         attributes.read_local_slice_from_input,
         attributes.mm_signal_aggregator_mode,
+        attributes.gather_in1,
+        attributes.transpose_b,
         tensor_args);
 }
 
@@ -165,11 +256,41 @@ std::vector<tt::tt_metal::TensorTopology> StridedAllGatherMinimalMatmulAsync::co
     // operands when present}, as launch() would give a plain matmul: the addcmul, fused_ternary_input_a + scalar *
     // matmul * fused_ternary_input_b, is elementwise on the result, so a ternary operand sharded on an axis the result
     // replicates makes the chunk Shard there.
-    const auto gathered = StridedAllGatherAsync::compute_output_topologies(
-        attributes.strided_all_gather_async_struct,
-        StridedAllGatherAsyncInputs{tensor_args.input_tensor, tensor_args.persistent_output_buffer});
+    // in1 as stored is gathered along its dim 2, not the program's dim 3.
+    const auto gathered =
+        strided_agmm_shards_are_rows(attributes)
+            ? std::vector<TensorTopology>{ttnn::operations::ccl::common::all_gather_output_topology(
+                                              tensor_args.input_tensor,
+                                              attributes.strided_all_gather_async_struct.cluster_axis,
+                                              2)
+                                              .value_or(tensor_args.input_tensor.tensor_topology())}
+            : StridedAllGatherAsync::compute_output_topologies(
+                  attributes.strided_all_gather_async_struct,
+                  StridedAllGatherAsyncInputs{tensor_args.input_tensor, tensor_args.persistent_output_buffer});
+    // With gather_in1 the gathered operand is in1. A Shard of its N (its rows when it is held as its transpose) is a
+    // Shard of the result's last dim, numbered in the result's rank, and of the rows of the gather buffer, [N, K].
+    std::optional<TensorTopology> in1_in_result;
+    std::optional<TensorTopology> in1_in_buffer;
+    if (attributes.gather_in1) {
+        const auto in1_rank = static_cast<uint32_t>(tensor_args.input_tensor.logical_shape().rank());
+        const uint32_t in1_n_dim = in1_rank - (attributes.transpose_b ? 2 : 1);
+        const auto with_n_at = [&](int dim) {
+            auto placements = gathered.front().placements();
+            for (auto& placement : placements) {
+                if (ttnn::operations::ccl::common::placement_shards_tensor_dim(placement, in1_n_dim, in1_rank)) {
+                    placement = tt::tt_metal::distributed::MeshMapperConfig::Shard{dim};
+                }
+            }
+            return TensorTopology(
+                gathered.front().distribution_shape(), std::move(placements), gathered.front().mesh_coords());
+        };
+        in1_in_result = with_n_at(static_cast<int>(tensor_args.weight_tensor.logical_shape().rank()) - 1);
+        in1_in_buffer = with_n_at(static_cast<int>(in1_rank) - 2);
+    }
+
     std::vector<std::reference_wrapper<const TensorTopology>> operands{
-        std::cref(gathered.front()), std::cref(tensor_args.weight_tensor.tensor_topology())};
+        std::cref(in1_in_result ? *in1_in_result : gathered.front()),
+        std::cref(tensor_args.weight_tensor.tensor_topology())};
     if (tensor_args.bias.has_value()) {
         operands.emplace_back(tensor_args.bias->tensor_topology());
     }
@@ -183,8 +304,9 @@ std::vector<tt::tt_metal::TensorTopology> StridedAllGatherMinimalMatmulAsync::co
     const auto num_chunks = static_cast<size_t>(std::max(attributes.matmul_struct.chunks, 0));
     std::vector<TensorTopology> topologies;
     topologies.reserve(1 + num_chunks);
-    topologies.push_back(gathered.front());
-    topologies.insert(topologies.end(), num_chunks, matmul_topology);
+    topologies.push_back(in1_in_buffer ? *in1_in_buffer : gathered.front());
+    // gather_in1 has one output (compute_output_specs), validation then rejects chunks with its own message.
+    topologies.insert(topologies.end(), attributes.gather_in1 ? 1 : num_chunks, matmul_topology);
     return topologies;
 }
 
@@ -216,8 +338,13 @@ std::vector<Tensor> strided_all_gather_minimal_matmul_async(
     std::optional<float> fused_ternary_scalar,
     int32_t chunks,
     ttnn::experimental::prim::MMSignalAggregatorMode mm_signal_aggregator_mode,
-    bool fuse_swiglu) {
+    bool fuse_swiglu,
+    bool gather_in1,
+    bool transpose_b) {
     using OperationType = ttnn::experimental::prim::StridedAllGatherMinimalMatmulAsync;
+    // With gather_in1 the op gathers the caller's weight_tensor (in1) and reads its input_tensor (in0) from the device.
+    const ttnn::Tensor& gathered_tensor = gather_in1 ? weight_tensor : input_tensor;
+    const ttnn::Tensor& local_tensor = gather_in1 ? input_tensor : weight_tensor;
 
     // addcmul uses value=1 (torch default) when ternary inputs are given without an explicit scalar
     if (fused_ternary_input_a.has_value() && !fused_ternary_scalar.has_value()) {
@@ -232,13 +359,13 @@ std::vector<Tensor> strided_all_gather_minimal_matmul_async(
     }
 
     /* AllGather setup */
-    uint32_t num_devices = ::ttnn::ccl::get_topological_dimension(input_tensor, cluster_axis);
+    uint32_t num_devices = ::ttnn::ccl::get_topological_dimension(gathered_tensor, cluster_axis);
     ttnn::experimental::prim::StridedAllGatherAsyncParams strided_all_gather_async_struct =
         ttnn::experimental::prim::StridedAllGatherAsyncParams(
             dim,
             num_links,
             num_devices,
-            memory_config_ag.value_or(input_tensor.memory_config()),
+            memory_config_ag.value_or(gathered_tensor.memory_config()),
             topology,
             multi_device_global_semaphore,
             cluster_axis,
@@ -267,9 +394,11 @@ std::vector<Tensor> strided_all_gather_minimal_matmul_async(
         strided_all_gather_core_grid_offset,
         read_local_from_input,
         ag_op,
-        mm_signal_aggregator_mode};
+        mm_signal_aggregator_mode,
+        gather_in1,
+        transpose_b};
     auto tensor_args = OperationType::tensor_args_t{
-        input_tensor, weight_tensor, persistent_output_buffer, bias, fused_ternary_input_a, fused_ternary_input_b};
+        gathered_tensor, local_tensor, persistent_output_buffer, bias, fused_ternary_input_a, fused_ternary_input_b};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

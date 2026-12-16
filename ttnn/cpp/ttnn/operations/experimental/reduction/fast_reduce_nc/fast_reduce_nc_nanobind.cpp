@@ -46,14 +46,16 @@ void bind_fast_reduce_nc(nb::module_& mod) {
     ttnn::bind_function<"fast_reduce_nc_split", "ttnn.experimental.">(
         mod,
         "Reduce rank-4 interleaved TILE input along dim 0 or 1, writing two tile-aligned channel outputs in one "
-        "dispatch.",
+        "dispatch. sub_core_grids: the cores the program may run on, e.g. one sub-device's (default: every worker "
+        "core).",
         &ttnn::experimental::reduction::fast_reduce_nc_split,
         nb::arg("input").noconvert(),
         nb::kw_only(),
         nb::arg("dim").noconvert(),
         nb::arg("split_output_width").noconvert(),
         nb::arg("memory_config").noconvert() = tt::tt_metal::operation::DEFAULT_OUTPUT_MEMORY_CONFIG,
-        nb::arg("compute_kernel_config").noconvert() = nb::none());
+        nb::arg("compute_kernel_config").noconvert() = nb::none(),
+        nb::arg("sub_core_grids").noconvert() = nb::none());
     ttnn::bind_function<"fast_reduce_nc", "ttnn.experimental.">(
         mod,
         R"doc(

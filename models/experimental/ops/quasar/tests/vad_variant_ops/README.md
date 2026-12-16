@@ -108,11 +108,9 @@ These mirror `tests/yolo_ops/`:
 - **Wormhole:** the full suite (including `blackhole_scale` cases, which fit the 8×8 grid)
   passes locally.
 - **Blackhole:** not yet run.
-- **Quasar emulator (`-m emulator`):** not yet run. Known expected failures, marked
-  `xfail` on Quasar via `U.xfail_on_quasar`:
-  - `test_max_pool2d*` with TILE output: the tiled-output pool path is broken on Quasar
-    (pre-existing; see `tests/ttnn/nightly/unit_tests/operations/experimental/quasar/test_pool2d.py`,
-    `tiled_out_*`). `test_max_pool2d_small[rm-out]` keeps ROW_MAJOR pool coverage.
+- **Quasar emulator (`-m emulator`):** not yet run. Known Quasar limits are marked `xfail` in the
+  test that hits them, through `U.xfail_on_quasar` (or the bfloat8_b / uint32 helpers when a
+  stand-in switch would let the case run).
 
 Known low-confidence areas:
 

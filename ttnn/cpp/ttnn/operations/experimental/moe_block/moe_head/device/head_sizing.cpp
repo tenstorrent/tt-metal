@@ -1314,7 +1314,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             {"xin", int64_t(2) * row_tiles_per_core * k_step_tiles * kBf16TileBytes},
             {"acc", accumulator_pages * kFp32TileBytes},
             // (the W-valid source words: 4 flags, kFlagBytes apart - shared_expert_column_dataflow.cpp w_valid_words;
-            // 64 B of the 256 used)
+            // then y's fence words, 16 B a DRAM bank: 192 B of the 256 used)
             {"words", 256},
         };
         sequential.insert(sequential.end(), reduce_scatter_sequential.begin(), reduce_scatter_sequential.end());

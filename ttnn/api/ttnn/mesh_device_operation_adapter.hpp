@@ -864,8 +864,8 @@ public:
                             collect_tensor_buffers(tensor_args, tensor_return_value, sv.workload_descriptor);
                         tt::tt_metal::apply_resolved_bindings(program, sv.resolved_bindings, collected.buffers);
                     } else if (!has_override_runtime_arguments() && !sv.unpatchable_buffer_addresses.empty()) {
-                        // Overrides are exempt: some rewrite every buffer address themselves (e.g.
-                        // minimal_matmul_strided_reduce_scatter_async), and the adapter cannot tell which.
+                        // Overrides are exempt: some rewrite every buffer address themselves, and the adapter
+                        // cannot tell which.
                         auto collected =
                             collect_tensor_buffers(tensor_args, tensor_return_value, sv.workload_descriptor);
                         TT_FATAL(

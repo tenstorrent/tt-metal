@@ -1045,10 +1045,25 @@ FORCE_INLINE uint32_t total_sent(LoopCopy& loop_copy, SenderChannelStates& state
            sent_by_worker<2>(loop_copy, states);
 }
 
-// Whether a sender channel holds a packet (telemetry, once per round; the pass's register groups).
+// Nonzero exactly when a channel in MASK holds a packet (holds_packet: its free-slots register, in registers[CH],
+// doesn't read num_slots).
+template <uint32_t MASK>
+FORCE_INLINE uint32_t holding_bits(const uint32_t* registers) {
+    if constexpr (MASK != 0) {
+        constexpr size_t CH = lowest_bit(MASK);
+        return ((registers[CH] & stream_count_mask) ^ SenderChannel<CH>::num_slots) |
+               holding_bits<without_lowest_bit(MASK)>(registers);
+    } else {
+        return 0;
+    }
+}
+
+// Whether a sender channel holds a packet (telemetry, once per round).
 FORCE_INLINE bool any_channel_holds_packet() {
-    return (channels_with_packets<SenderChannels::read_at_pass_start>() |
-            channels_with_packets<SenderChannels::serviced & ~SenderChannels::read_at_pass_start>()) != 0;
+    constexpr uint32_t mask = SenderChannels::serviced;
+    uint32_t registers[mask == 0 ? 1 : mask_width(mask)];
+    read_free_slots_registers<mask>(registers);
+    return holding_bits<mask>(registers) != 0;
 }
 
 // The base firmware may have used the command buffers (router commands, the context switch): program each connected
@@ -1148,15 +1163,14 @@ FORCE_INLINE void before_round(SenderRound& round, LoopCopy& loop_copy, SenderCh
 template <bool RECEIVER, typename LoopCopy, typename RxRegisterEmpty>
 FORCE_INLINE void after_round(
     SenderRound& round, LoopCopy& loop_copy, SenderChannelStates& states, RxRegisterEmpty rx_register_empty) {
-    const bool firmware_ran = end_round(
-        round.counters,
-        !IDLE_CONTEXT_SWITCHING || round.send_yielded || total_sent(loop_copy, states) != round.sent_at_round_start);
+    const uint32_t sent = total_sent(loop_copy, states) - round.sent_at_round_start;
+    const bool firmware_ran = end_round(round.counters, !IDLE_CONTEXT_SWITCHING || round.send_yielded || sent != 0);
     if constexpr (telemetry::any_option) {
         // telemetry counts what crossed this router's link: not split packets (the aux router counts them as it sends)
         telemetry::round_end</*SENDER=*/true, RECEIVER>(
             [] { return any_channel_holds_packet(); },
             rx_register_empty,
-            total_sent(loop_copy, states) - round.sent_at_round_start - (split_count - round.split_at_round_start));
+            sent - (split_count - round.split_at_round_start));
     }
     if (firmware_ran) {
         restore_worker_credit_presets(loop_copy, states);

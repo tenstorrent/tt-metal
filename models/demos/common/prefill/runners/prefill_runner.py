@@ -1705,7 +1705,12 @@ def main() -> None:
         kv_only_last_layer = kv_only_last_layer and first_layer_idx + num_my_layers == MODEL_POSITIONS
     loop_passes = None
     positions = ""
+    acks = ""
     if PASS_SCHEDULE is not None:
+        # The ids its trunk positions ack under, in run order (pass_schedule.loop_ack_id): a later loop pass acks
+        # past the model's layers, so the CI summary times this rank's stage by these, not by its layers.
+        ack_runs = PASS_SCHEDULE.ack_ranges(first_layer_idx, num_my_layers)
+        acks = "acks=" + "+".join(f"[{lo}, {hi})" for lo, hi in ack_runs) + " "
         # The rank's pass positions -> the blocks it builds and the loop passes it runs them in.
         first_pos, num_pos = first_layer_idx, num_my_layers
         rank_slice = PASS_SCHEDULE.rank_slice(first_pos, num_pos)
@@ -1718,7 +1723,7 @@ def main() -> None:
     print(
         f"[pp rank {rank}/{num_ranks}] stage={stage}/{num_stages} host_rank={layout.host_rank_of(rank)} "
         f"mesh={GLOBAL_MESH_SHAPE} {positions}layers=[{first_layer_idx}, "
-        f"{first_layer_idx + num_my_layers}) is_first={is_first_rank} is_last={is_last_rank} "
+        f"{first_layer_idx + num_my_layers}) {acks}is_first={is_first_rank} is_last={is_last_rank} "
         f"chunk_size={CHUNK_SIZE} forward_chunks={FORWARD_CHUNKS} max_seq_len={MAX_SEQ_LEN} num_users={NUM_USERS} "
         f"sp={_sp} tp={_tp} sp_axis={SP_AXIS} traced={int(USE_TRACE)}",
         flush=True,

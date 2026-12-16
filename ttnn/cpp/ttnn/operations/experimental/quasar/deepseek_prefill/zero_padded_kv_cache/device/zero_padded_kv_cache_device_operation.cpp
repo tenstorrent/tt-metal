@@ -358,8 +358,8 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
         for (size_t i = 0; i < common_runtime_args.size() - 2; ++i) {
             list.push_back(common_runtime_args[i]);
         }
-        list.push_back(tensor_args.slot_idx->buffer());
-        list.push_back(tensor_args.valid_global->buffer());
+        list.push_back(tensor_args.slot_idx->mesh_tensor());
+        list.push_back(tensor_args.valid_global->mesh_tensor());
         return list;
     };
 
@@ -382,10 +382,10 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
         writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
         writer.core_ranges = all_cores;
         writer.compile_time_args = {kZeroCbIndex, row_page_size};
-        TensorAccessorArgs(cache.buffer()).append_to(writer.compile_time_args);
+        TensorAccessorArgs(cache.mesh_tensor()).append_to(writer.compile_time_args);
         writer.config = WriterConfigDescriptor{};
         writer.common_runtime_args = common_runtime_args;
-        writer.emplace_runtime_args(CoreCoord{0, 0}, {cache.buffer()});
+        writer.emplace_runtime_args(CoreCoord{0, 0}, {cache.mesh_tensor()});
         desc.kernels.push_back(std::move(writer));
         return desc;
     }
@@ -427,11 +427,11 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
         cache_tile_size,
         static_cast<uint32_t>(has_metadata),
         has_metadata ? kMetaCbIndex : 0u};
-    TensorAccessorArgs(cache.buffer()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(cache.mesh_tensor()).append_to(reader.compile_time_args);
     if (has_metadata) {
         // One accessor per metadata tensor: slot_idx, then valid_global (bound at common args 10/11).
-        TensorAccessorArgs(tensor_args.slot_idx->buffer()).append_to(reader.compile_time_args);
-        TensorAccessorArgs(tensor_args.valid_global->buffer()).append_to(reader.compile_time_args);
+        TensorAccessorArgs(tensor_args.slot_idx->mesh_tensor()).append_to(reader.compile_time_args);
+        TensorAccessorArgs(tensor_args.valid_global->mesh_tensor()).append_to(reader.compile_time_args);
     }
     reader.config = ReaderConfigDescriptor{};
     if (has_metadata) {
@@ -439,7 +439,7 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
     } else {
         reader.common_runtime_args = common_runtime_args;
     }
-    reader.emplace_runtime_args(CoreCoord{0, 0}, {cache.buffer()});
+    reader.emplace_runtime_args(CoreCoord{0, 0}, {cache.mesh_tensor()});
 
     // Compute: partial x mask -> out.
     KernelDescriptor compute;
@@ -464,11 +464,11 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
         cache_tile_size,
         static_cast<uint32_t>(has_metadata),
         has_metadata ? kMetaCbIndexWriter : 0u};  // writer's OWN metadata CB (disjoint from the reader's)
-    TensorAccessorArgs(cache.buffer()).append_to(writer.compile_time_args);
+    TensorAccessorArgs(cache.mesh_tensor()).append_to(writer.compile_time_args);
     if (has_metadata) {
         // One accessor per metadata tensor: slot_idx, then valid_global (bound at common args 10/11).
-        TensorAccessorArgs(tensor_args.slot_idx->buffer()).append_to(writer.compile_time_args);
-        TensorAccessorArgs(tensor_args.valid_global->buffer()).append_to(writer.compile_time_args);
+        TensorAccessorArgs(tensor_args.slot_idx->mesh_tensor()).append_to(writer.compile_time_args);
+        TensorAccessorArgs(tensor_args.valid_global->mesh_tensor()).append_to(writer.compile_time_args);
     }
     writer.config = WriterConfigDescriptor{};
     if (has_metadata) {
@@ -476,7 +476,7 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
     } else {
         writer.common_runtime_args = common_runtime_args;
     }
-    writer.emplace_runtime_args(CoreCoord{0, 0}, {cache.buffer()});
+    writer.emplace_runtime_args(CoreCoord{0, 0}, {cache.mesh_tensor()});
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(compute));
     desc.kernels.push_back(std::move(writer));

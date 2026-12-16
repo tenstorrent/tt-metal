@@ -36,6 +36,7 @@ add_subdirectory(all_to_all_matmul)
 # metalium-developers-sdpa
 add_subdirectory(high_bw_all_gather)
 add_subdirectory(indexer_score)
+add_subdirectory(indexer_fused)
 add_subdirectory(kda)
 add_subdirectory(sparse_kv_dispatch)
 add_subdirectory(topk_large_indices)
@@ -107,6 +108,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::AllToAllMatmul
         TTNN::Ops::Experimental::HighBwAllGather
         TTNN::Ops::Experimental::IndexerScore
+        TTNN::Ops::Experimental::IndexerFused
         TTNN::Ops::Experimental::KDA
         TTNN::Ops::Experimental::SparseKvDispatch
         TTNN::Ops::Experimental::TopkLargeIndices
@@ -167,6 +169,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::AllToAllMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::HighBwAllGather>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerScore>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerFused>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::SparseKvDispatch>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::TopkLargeIndices>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Gemma4>

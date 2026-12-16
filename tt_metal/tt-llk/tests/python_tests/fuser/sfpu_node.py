@@ -41,7 +41,7 @@ class SfpuNode:
         config: "GlobalConfig",
         block: BlockData,
     ):
-        if config.skip_math_init:
+        if config.skip_sfpu:
             return ""
         return self.sfpu.init(operation, config, self, block)
 
@@ -52,7 +52,7 @@ class SfpuNode:
         block: BlockData,
         call: KernelInvocation,
     ) -> str:
-        if config.skip_math_init:
+        if config.skip_sfpu:
             return ""
         block.dest_src0 = call.src0
         block.dest_src1 = call.src1
@@ -66,7 +66,7 @@ class SfpuNode:
         config: "GlobalConfig",
         block: BlockData,
     ):
-        if config.skip_math_init:
+        if config.skip_sfpu:
             return ""
         return self.sfpu.uninit(operation, config, self, block)
 

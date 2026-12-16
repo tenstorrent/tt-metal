@@ -359,8 +359,8 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
          {"cb0_id", cb0_id},
          {"slot_bytes", slot_bytes}});
     std::vector<uint32_t> reader_compile_args;
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(reader_compile_args);
 
     // Writer
     tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs writer_named_compile_args = {

@@ -104,6 +104,34 @@ def test_rotary_embedding_indexed_sequence_subshards(mesh_device, expect_error):
 
     with expect_error(RuntimeError, "different mesh axis"):
         rope(local_q, cos_tt, sin_tt, trans_tt, 0, sp_axis, seq_subshard_axis=sp_axis)
+    with expect_error(RuntimeError, "must be non-empty"):
+        rope(
+            local_q,
+            cos_tt,
+            sin_tt,
+            trans_tt,
+            0,
+            sp_axis,
+            seq_subshard_axis=tp_axis,
+            sub_core_grids=ttnn.CoreRangeSet([]),
+        )
+    # On an offset set of two ranges (fewer cores than the work splits over): the same result.
+    sub_core_grids = ttnn.CoreRangeSet([ttnn.CoreRange((1, 0), (3, 1)), ttnn.CoreRange((5, 5), (6, 5))])
+    for start in (0, chunk_local + 32):
+        on_all = local_rope(start)
+        on_some = rope(
+            local_q, cos_tt, sin_tt, trans_tt, start, sp_axis, seq_subshard_axis=tp_axis, sub_core_grids=sub_core_grids
+        )
+        assert torch.equal(
+            ttnn.to_torch(
+                on_all, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_device.shape)
+            ),
+            ttnn.to_torch(
+                on_some, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_device.shape)
+            ),
+        )
+        ttnn.deallocate(on_all)
+        ttnn.deallocate(on_some)
 
     # Warm the exact metadata program before capturing. The captured output owns its allocation
     # through all replays; only the metadata value changes in place.
@@ -1012,4 +1040,25 @@ def test_rotary_embedding_indexed_row_major_output_whole_seq_per_core(device):
 
     tiled = rope(x, cos, sin, trans, 0, 0, concat_prefix=prefix)
     row_major = rope(x, cos, sin, trans, 0, 0, concat_prefix=prefix, row_major_output=True)
+    assert torch.equal(ttnn.to_torch(row_major), ttnn.to_torch(tiled))
+
+
+def test_rotary_embedding_indexed_row_major_output_wide_prefix_one_core(device):
+    """On one core (sub_core_grids) 2 heads x 4 tile rows are 8 rows a core, few enough to hold every row's sin/cos,
+    but holding every row's 3584-wide prefix as well needs more L1 than the core has: the op streams them instead."""
+    torch.manual_seed(7)
+
+    def upload(x):
+        return ttnn.from_torch(x, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    heads, rows, prefix_width = 2, 128, 3584
+    x = upload(torch.randn(1, heads, rows, ROPE_HEAD_DIM, dtype=torch.bfloat16))
+    prefix = upload(torch.randn(1, heads, rows, prefix_width, dtype=torch.bfloat16))
+    cos, sin = _make_cos_sin(rows, ROPE_HEAD_DIM)
+    cos, sin, trans = upload(cos), upload(sin), upload(get_rot_transformation_mat())
+    rope = ttnn.experimental.deepseek_prefill.rotary_embedding_indexed
+
+    tiled = rope(x, cos, sin, trans, 0, 0, concat_prefix=prefix)
+    one_core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+    row_major = rope(x, cos, sin, trans, 0, 0, concat_prefix=prefix, row_major_output=True, sub_core_grids=one_core)
     assert torch.equal(ttnn.to_torch(row_major), ttnn.to_torch(tiled))

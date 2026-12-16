@@ -13,6 +13,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "metal2_host_api/test_helpers/fabric_mock_fixture.hpp"
+#include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -21,6 +22,7 @@ using test_helpers::MakeFabricConnectionForTest;
 using test_helpers::MakeSpecWithFabricConnectionForTest;
 using test_helpers::ProgramSpecFabric1DTest;
 using test_helpers::ProgramSpecFabric2DTest;
+using test_helpers::ProgramSpecTestQuasar;
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
@@ -96,6 +98,15 @@ TEST_F(ProgramSpecFabric2DTest, CPU_FabricConnectionWith1DTargetsOn2DFabricFails
     EXPECT_THAT(
         [&] { distributed::MeshWorkload(fixture_device(), spec); },
         ThrowsMessage<std::runtime_error>(HasSubstr("has 1D targets, but the fabric is not in a 1D mode")));
+}
+
+TEST_F(ProgramSpecTestQuasar, CPU_FabricConnectionOnGen2WithoutFlatAddressingFails) {
+    // Fabric connections are not supported on 2nd-gen architectures without flat addressing.
+    ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
+        MakeFabricConnectionForTest(experimental::Fabric1DTargets{tt_fabric::RoutingDirection::E}));
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(*mesh_device_, spec); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("except on a fabric with flat addressing")));
 }
 
 }  // namespace
