@@ -1,7 +1,7 @@
 """Task 1895: binds where the text conditioning of the ex2 author renders comes from into MANIFEST-ADDITIONS.json, as
 ltx-rt-mac's note 189e4a84fa7a4d4e asks: a new key ex2_text_conditioning_1 beside ex2_s45_restart_1, which stays as bound.
 Run once; a second run changes nothing but the key's own text. No threshold, rule or frozen file is touched. Every value
-was read by run 8036 on 2026-12-16 (11:59-12:10 PST) from the files the key names (record: order6367/ex2-text-state-source.txt);
+was read by run 8036 on 2026-12-16 (11:59-12:04 PST) from the files the key names (record: order6367/ex2-text-state-source.txt);
 nothing is computed here but the sha256 of the record, of the kept list and of this manifest's predecessor."""
 import hashlib, json, os, subprocess
 
@@ -23,7 +23,7 @@ m["ex2_text_conditioning_1"] = {
     "what": "the source and input identity of the text conditioning that the author renders of ex2 (seeds 45 and 46) read, "
             "bound from kept evidence as ltx-rt-mac's note 189e4a84fa7a4d4e asks; what could not be recovered is under "
             "unverified",
-    "written": "2026-12-16 12:10 PST, run 8036",
+    "written": "2026-12-16 12:04 PST, run 8036",
     "status": "ex2-s45's R stays a provisional author reference. No full restart and no new render for these gaps. "
               "Acceptance still needs matched-input evidence and the frozen calibration criteria; the controls in flight go "
               "on under the existing recipe; the freeze over all six comes before any A-R figure; lossless and "
@@ -38,7 +38,7 @@ m["ex2_text_conditioning_1"] = {
             "bytes": 56163965,
             "text-state.json_sha256": "a8534f3b2279cb4cd243f299d40a5e413e5b79c92c6b254448e39079077be83f",
             "where_equal": "the step's own log line on the box (10:10:27 PST 12-14), the pull to the project host "
-                           "('5 files, equal to the box'), the project host's copy read 12:03 PST 12-16, "
+                           "('5 files, equal to the box'), the project host's copy read 12:00 PST 12-16, "
                            "author/order6367/SEED-ex2.sha256, and yyz2-c31u02's copy (sha256sum -c at 12:02 PST 12-16)"},
         "inputs": {
             "declared_in_text-state.json": {

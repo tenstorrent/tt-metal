@@ -1,4 +1,4 @@
-Task 1895: where the text conditioning of the ex2 author renders (seeds 45 and 46) comes from. Written 2026-12-16 12:10 PST by run 8036
+Task 1895: where the text conditioning of the ex2 author renders (seeds 45 and 46) comes from. Written 2026-12-16 12:04 PST by run 8036
 for ltx-rt-mac's note 189e4a84fa7a4d4e, from files kept on the project host. No prompt text is in this file. Log clocks are UTC
 (18:07 UTC 12-14 = 10:07 PST 12-14). Nothing was run for it but sha256sum, grep and one read on yyz2-c31u02.
 
@@ -21,7 +21,7 @@ pulled text-ex2 from yyz2-d30u08: 5 files, equal to the box
 [relay1895a 2026-12-14T18:16:13Z] RELAY-DONE (failures: 0)
 
 == 3. The files as staged for yyz2-d30u08 on the project host at 10:01 PST 12-14 (/home/smarton/fasth3/data/t1895-author/stage/yyz2-d30u08/fasth3-t1895)
-MANIFEST.sha256 (37 lines): 379a6f8f2207df6e3cfd9d072be775881f8f2a131a969073cf7982b3edebf396; sha256sum -c of it in that folder at 12:05 PST 12-16: passes
+MANIFEST.sha256 (37 lines): 379a6f8f2207df6e3cfd9d072be775881f8f2a131a969073cf7982b3edebf396; sha256sum -c of it in that folder at 12:03 PST 12-16: passes
 2:5e574e9c2b4040f3dc42758dccf33aae06f520efc77dff993c52e0bbf8380440  ./bin/job1895a.sh
 3:a2b6a210e482ffb78e613b553f570c44e101afce6741bd4ed91429d0559af031  ./bin/modular_model_index.json
 5:ae6ea518f9d35ceeacbdabf10c88d16329fca980a2f8af56c4275bc5164fcfb4  ./bin/ref1517.py
@@ -36,7 +36,7 @@ MANIFEST.sha256 (37 lines): 379a6f8f2207df6e3cfd9d072be775881f8f2a131a969073cf79
 bin/SHA256SUMS.h3-text: 36 lines ( 2 .; 7 ./processor; 23 ./text_encoder; 4 ./tokenizer;)
 box.env there: VENV=/mnt/raid/smarton/fasth3-t1841/venv SRC=/mnt/raid/smarton/fasth3-t1841/src-flash/repo/src SRCC=/mnt/raid/smarton/fasth3-t1841/src-flash.commit M=/mnt/raid/smarton/fasth3-d30u08/models/minimax-h3 W=/mnt/raid/smarton/fasth3-d30u08/models/flash
 
-== 4. The text state on the project host (/home/smarton/fasth3/data/t1895-author/text-ex2), read 12:03 PST 12-16
+== 4. The text state on the project host (/home/smarton/fasth3/data/t1895-author/text-ex2), read 12:00 PST 12-16
 9e7b1c56ad3186614bab173b9c4807d56101ed3cea71a2151b6905b821a42268  text-state.pt
 a8534f3b2279cb4cd243f299d40a5e413e5b79c92c6b254448e39079077be83f  text-state.json
 c7ceb5640163c639bba6b59b8fba63daf7655a491909571c079c900d67ffc9dc  run.log

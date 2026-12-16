@@ -391,7 +391,7 @@
  },
  "ex2_text_conditioning_1": {
   "what": "the source and input identity of the text conditioning that the author renders of ex2 (seeds 45 and 46) read, bound from kept evidence as ltx-rt-mac's note 189e4a84fa7a4d4e asks; what could not be recovered is under unverified",
-  "written": "2026-12-16 12:10 PST, run 8036",
+  "written": "2026-12-16 12:04 PST, run 8036",
   "status": "ex2-s45's R stays a provisional author reference. No full restart and no new render for these gaps. Acceptance still needs matched-input evidence and the frozen calibration criteria; the controls in flight go on under the existing recipe; the freeze over all six comes before any A-R figure; lossless and delivered-encode rows stay apart; thresholds, RULE and RULE-v2 unchanged",
   "predecessor_of_this_file": {
    "commit": "5c04ce98c979",
@@ -399,7 +399,7 @@
   },
   "record": {
    "file": "tt-project/t1895/author/order6367/ex2-text-state-source.txt",
-   "sha256": "b65e9d44acb276770336a7f9e13b702ba78b20d003900469b0c93834adaffdf2"
+   "sha256": "e360355bb18b84ab3b75623801e68153e828ea67309f725309cc609141576000"
   },
   "bound_from_kept_evidence": {
    "output": {
@@ -407,7 +407,7 @@
     "sha256": "9e7b1c56ad3186614bab173b9c4807d56101ed3cea71a2151b6905b821a42268",
     "bytes": 56163965,
     "text-state.json_sha256": "a8534f3b2279cb4cd243f299d40a5e413e5b79c92c6b254448e39079077be83f",
-    "where_equal": "the step's own log line on the box (10:10:27 PST 12-14), the pull to the project host ('5 files, equal to the box'), the project host's copy read 12:03 PST 12-16, author/order6367/SEED-ex2.sha256, and yyz2-c31u02's copy (sha256sum -c at 12:02 PST 12-16)"
+    "where_equal": "the step's own log line on the box (10:10:27 PST 12-14), the pull to the project host ('5 files, equal to the box'), the project host's copy read 12:00 PST 12-16, author/order6367/SEED-ex2.sha256, and yyz2-c31u02's copy (sha256sum -c at 12:02 PST 12-16)"
    },
    "inputs": {
     "declared_in_text-state.json": {
