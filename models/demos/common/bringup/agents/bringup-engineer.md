@@ -246,6 +246,10 @@ You start with no memory of earlier steps. Everything you need is in the brief a
    extension of main's own code path (an option, a format, a config field), never a parallel path. Where main does the same
    job as one of your deltas, take main's and drop yours. When you change a fork, report its diff vs main (files, changed
    lines, one line per delta: what, why, measured effect): that is the shape of the upstream PR.
+25. Waiting on your own device runs (2026-12-15: an agent's wait loop hung its task 11 min after it finished): wait
+   on the devjob's `rc` file or a pid you captured, never on a /tmp log and never with `pgrep -f` / `pkill -f` on a
+   pattern that also appears in your own command line (it matches the shell running the check: the wait never ends,
+   the kill kills itself). Leave no background loop running when you finish.
 
 
 **Non-model changes (owner, 2026-12-07, binding).** The branch must stay mainline-able. Do not change anything outside the
