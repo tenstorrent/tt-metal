@@ -23,9 +23,9 @@ datacopy reads corrupted data and the result diverges from
 ``TilizeGolden(src_A, num_faces)``.
 
 ``num_faces ∈ {1, 2}`` covers non-4-face operands, which no existing tilize
-test reaches. The narrow 32x16 variants additionally check Ch1.Y cleanup: the
-row-wise tilize path leaves Y on its last row, so the following plain datacopy
-crosses a 16-row SrcA boundary if uninit does not reset it.
+test reaches. The narrow 32x16 variants cover the narrow tilize -> datacopy
+transition, with uninit between the two ops. They do not isolate uninit's
+Ch1.Y reset, because the narrow execute already leaves Ch1.Y at 0.
 """
 
 import pytest

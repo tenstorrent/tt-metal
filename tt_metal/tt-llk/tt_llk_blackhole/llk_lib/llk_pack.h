@@ -158,6 +158,7 @@ inline void _llk_pack_mop_config_(
     }
     else if constexpr (pack_mode == PackMode::Tilize)
     {
+        LLK_ASSERT(tile_c_dim == TILE_C_DIM, "Tilize pack MOP needs full-width tiles; narrow tiles pack with PackMode::Default");
         const std::uint32_t PACK_INTF_SEL_0 = 0b0101;
         const std::uint32_t PACK_INTF_SEL_1 = 0b1010;
         const std::uint32_t MOP_INNER_LOOP  = 1;
