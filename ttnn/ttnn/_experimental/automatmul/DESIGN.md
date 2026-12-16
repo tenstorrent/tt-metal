@@ -7927,6 +7927,64 @@ on the 547-config set (stamped mean / rms of log(priced / measured)).
   row-0 senders on NoC0, X then Y) plus the slot term per door, judged on the 72 measured inplace / prep pairs
   (today: log(priced ratio / measured ratio) mean -0.024, rms 0.056; 2D inplace arms -0.017 / 0.075).
 
+### 2.44 The il door's hold and the block-boundary loss (PRV2, 2026-12-16)
+
+Branch `tcheda/automatmul-prv2` (from 48498722790). Tools: `qwen38-mm-bw/fp_model/prv2/` (the PRV harness plus
+`dbg_patch.py`: ILCF2's terms on stderr under AMM_ILDBG; `fz.sh`: one forced 1D config's terms; `ilan.py`: every measured
+il record's terms at its stamped clock and the per-read time the device implies; `ilreq.py`: the measured il records
+repriced with extra hooks; outputs `ilan_base.txt`, `ilreq_off_*.txt`). Nothing below changes a price: PRV-1 is not
+landed and 1D_ILDOOR stays off. This records why, and what the data says the missing mechanism is.
+
+- **The row-11 slot hold has nothing to act on in the default program.** Round 12's mechanism (§2.33: a door's slots
+  held while its responses wait behind the other row-11 door's packets on the shared link) needs two doors' responses on
+  one link. ILNOC1 (default since INT4) sends the shared-row pair's cross reads on NoC1, and on every ILNOC1-on il record
+  of the 547-config set the busiest response link carries exactly one response per door read (il_load's link / nbmax =
+  FL: 10.0 cycles at 576 B, 18.0 at 1088 B). With ILNOC1 off the busiest link carries 1.4-1.65 per read (27-29.7
+  cycles at 1088 B), and there the request-level read (il_req, 1D_ILCF=0, NoC0 only) prices the 34 measured ILNOC1-off
+  records at +0.013 / 0.064 (mean / rms log error, stamped clock) against ILCF2's +0.052 / 0.120: round 12's model holds
+  where its sharing exists. So "hold = DOOR_LAT + FL + the row-11 link wait" is the ILNOC1-off price, not the default's.
+- **285773 does not force more than 8 slots.** It refutes 8 slots *each held DOOR_LAT + FL* (146 cycles at 64 B would
+  cap the door at 18.3 cycles per read; measured 15.77), not 8 slots: with DOOR_RD 8 (NTP 266622) the measured floors
+  are the 8-slot loop with a hold of 8 x floor = 126.2 / 132.0 / 144.3 cycles at 64 / 256 / 576 B (124 + about 2 per 64 B
+  data flit; two numbers through three points, so a reading, not a derivation), about 20 cycles shorter than the
+  head latency DOOR_LAT (e.g. a slot freed when the controller returns the data, not when the response head reaches the
+  NoC); at 1088 B that hold (158) allows 19.75 cycles per read, under the channel's 23.23, which binds, as measured.
+  Either reading (>= 10 slots held DOOR_LAT + FL, or 8 slots held ~20 cycles less) gives the same unloaded slot term:
+  the measured floor, which is what 1D_ILDOOR prices. The slot count does not separate them; a direct hold probe would.
+- **What the device shows instead.** At the stamped clocks (us; default price / 1D_ILDOOR=1 / measured):
+
+  | config | default | ILDOOR | measured | door per read if the read alone binds |
+  |---|---|---|---|---|
+  | QB2 q27_inproj_p128 4/8 1x2 (285852, 1.350 GHz) | 47.42 | 46.85 | 53.03 | 24.4 cycles |
+  | QB2 3/20 1x3 | 48.10 | 45.19 | 48.74 | 21.8 |
+  | QB2 2/32 1x2 | 48.04 | 45.32 | 49.66 | 22.3 |
+  | Galaxy 2/20 1x2 (285764, 1.190 GHz) | 53.71 | 51.73 | 54.71 | 22.0 |
+  | Galaxy 2/32 1x2 (1.199 GHz) | 53.65 | 50.90 | 55.11 | 22.2 |
+
+  (576 B reads; the one-door saturation floor is 18.04, the default's 162-cycle loop 21.5.) The default's 162 loop sits
+  near the device's ~22 per read for this pattern, which is why it "fits"; the measured door (ILDOOR) puts the read at
+  18.04 and the in0 chain then binds, which favours fewer, deeper blocks: hence its Galaxy 2/20 -> 2/32 move, measured
+  +0.7 %. Read as a loss per block boundary instead (device minus the ILDOOR price, over nb - 1): QB2 ibw 8 / 20 / 32:
+  440 / 685 / 1465 cycles; Galaxy ibw 20 / 32: 500 / 1260. It grows with block depth, on both platforms and clocks.
+- **nwt's il M128 K2880 N5760 miss (PRV-5) is the same loss.** QB2 d0, bf8 HiFi2: the pick 1D 2/15 1x2 tt in0 (6 blocks)
+  is priced 45.74 and ran 52.16 (-12.3 %); 2/6 1x2 amm in0 (15 blocks) is priced 46.12 and ran 46.91 (-1.7 %). Both read
+  2025 tiles per door over the same busiest link (one response per read), so neither a door hold nor a link separates
+  them; the deep config misses about 1.4 k cycles per block boundary, the shallow one about 70. The default's DBK tail
+  is 0 on both (and on every config above): its overlap, the next block's chain including the M128 in0 multicast
+  (2.9-7.7 k cycles here), exceeds the laggard share (DBK round 19's FITTED choices, §4 DBK-1). With the overlap removed
+  the tail over-prices these by 3-12 % (laggard share 0.41-0.43), so neither of DBK's two fitted choices is the
+  mechanism.
+- **Reading.** The missing il mechanism in the default program is the block-boundary loss of NTP's depth mechanism
+  (§2.30, 266831: the late rows' compute gating the 2-slot in0 window, +4.5..6.2 us at M128 ibw 16), carried today only
+  by DBK-1's fitted tail, not a door slot hold. The 162 loop stands in for it on the 576 B cells. By the landing rule
+  ILDOOR stays off: its Galaxy move is measured slower, and pricing the measured door without the boundary loss would
+  move picks toward deeper blocks, the direction the device refutes (Galaxy 2/32, nwt 2/15).
+- **Next (§4 PRV-1).** Derive the boundary loss in closed form: per block, the rows' landing order from the merge rule
+  (§2.30's shares), the last rows' landing plus their compute against the window's slack (credit, multicast, flag of
+  block k + 2), then land it with ILDOOR together and re-check the three moves (it must order Galaxy 2/20 before 2/32
+  and nwt 2/6 amm before 2/15). The device check: zone stamps of each row's block landings and in0 arrivals in
+  q27_inproj_p128 2/20 vs 2/32 on one Galaxy chip (where the doors idle between blocks), and the same on QB2 4/8.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -9782,6 +9840,13 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   slots held while its responses wait on the row-11 link shared by banks 0 and 4) is in il_req (A / B) but not in
   ILCF2; the next step is its closed form: the slot hold = DOOR_LAT + FL + the response's wait at the shared link (its
   load from il_load), with the slot count the 285773 bound allows (>= 10).
+  **Update (PRV2, §2.44):** under ILNOC1 (default) no il response link is shared by two doors (busiest link = one
+  response per door read on every measured ILNOC1-on record), so the row-11 hold has nothing to act on; it is the
+  ILNOC1-off price, where il_req is right (+0.013 / 0.064 on 34 records). 285773 also allows 8 slots (held ~20 cycles
+  less than DOOR_LAT + FL). The device's excess over the measured door is a loss per block boundary that grows with
+  block depth (QB2 q27_inproj_p128 ibw 8 / 20 / 32: 440 / 685 / 1465 cycles; Galaxy ibw 20 / 32: 500 / 1260; nwt M128
+  ibw 15: ~1.4 k, ibw 6: ~70): NTP's depth mechanism, today only in DBK-1's fitted tail (0 on all of these). Next:
+  that loss in closed form, then ILDOOR with it.
 - **PRV-2 (2026-12-16, §2.42): the 2D read of an in-place weight.** 26 of 72 measured inplace / prep pairs run
   >= 1.9 % slower in place, priced alike (ws_p512 -35..-39 %, bs_* in place -3..-18 %); the in-place 2D read (one strip
   per bank through out_perm) lacks the response-side mechanisms. Next item.
@@ -9796,6 +9861,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the pick about 11 % slow on that die. In the il set for PRV-1 / DBK (deep blocks: the barrier tail grows with ibw).
   Offline (bf8 HiFi2, d0 columns): before PRV-10 the planner picks 2/15 tt in0 (45.74 priced); with PRV-10 it picks
   2/9 amm in0 (43.31), toward the measured faster config; both are priced 7-15 % under the device (PRV-1).
+  **Explained (PRV2, §2.44):** the same door load (2025 reads per door) and busiest link in both configs; the pick's
+  deeper blocks miss ~1.4 k cycles per block boundary against ~70 at ibw 6: the block-boundary loss of PRV-1's update.
 - **PRV-3 (2026-12-16, §2.42): Q_RD.** FITTED (48); 2D picks are sensitive to it (24: 7 picks, 2D rms 0.0620 ->
   0.0596). Derivation: per path, the requests held below the reader (NTP 266622: the door's accepted reads + 16 flits
   per backed-up hop) shared by the path's streams.
