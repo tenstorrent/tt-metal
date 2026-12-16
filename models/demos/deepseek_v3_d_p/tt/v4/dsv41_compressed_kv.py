@@ -11,6 +11,7 @@ import torch
 
 import ttnn
 
+from .dsv41_bfp4 import bfp4_round_trip
 from .dsv41_checkpoint import PrefillCheckpoint
 from .dsv41_chunks import PrefillReplayChunk
 from .dsv41_compress import CompressionPartial, pool_compression
@@ -32,21 +33,6 @@ class CompressedKV:
     latent: ttnn.Tensor | None
     kv: ttnn.Tensor | None
     partial: CompressionPartial | None
-
-
-def _bfp4_round_trip(x: ttnn.Tensor) -> ttnn.Tensor:
-    """Frozen device CKV uses nearest-even SFPU rounding, unlike the native tile packer."""
-    groups = ttnn.reshape(ttnn.typecast(x, ttnn.float32), (x.shape[2] * 32, 16))
-    peak = ttnn.max(ttnn.abs(groups), dim=1, keepdim=True)
-    exponent = ttnn.bitwise_and(ttnn.bitcast(peak, ttnn.int32), 0x7F800000)
-    # For exponent E, the three magnitude bits represent multiples of 2**(E-2).
-    step = ttnn.multiply(ttnn.bitcast(exponent, ttnn.float32), 0.25)
-    # Around 1.5 * 2**23 * step, adjacent FP32 values are exactly one step apart.
-    bias = ttnn.multiply(step, 1.5 * 2**23)
-    rounded = ttnn.subtract(ttnn.add(groups, bias), bias)
-    limit = ttnn.multiply(step, 7.0)
-    clipped = ttnn.maximum(ttnn.minimum(rounded, limit), ttnn.neg(limit))
-    return ttnn.reshape(ttnn.typecast(clipped, ttnn.bfloat16), tuple(x.shape))
 
 
 class TtCompressedKV:
@@ -111,5 +97,5 @@ class TtCompressedKV:
         rope = TtV41RoPE(self.device, torch.tensor(result.positions), theta=self.theta, scaling=self.scaling)
         rows = len(result.positions)
         rotated = rope.forward(ttnn.reshape(latent, (1, 1, rows, 512)))
-        kv = _bfp4_round_trip(rotated)
+        kv = bfp4_round_trip(rotated)
         return CompressedKV(result.positions, latent, ttnn.reshape(kv, (rows, 512)), result.partial)
