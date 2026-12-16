@@ -563,6 +563,9 @@ ROUND_TIMING = (
 )  # synchronize each batch-1 round (diagnosis only)  # longest backward match measured
 
 
+# (DFLASH_L1_FENCE=bytes per bank, _l1_fence_set; default 0 = off) free L1 kept above the prefill ops' l1_end for the
+# small resident buffers made after boot (each new prefill shape's CCL global semaphores, 64 B per core)
+L1_FENCE = int(os.environ.get("DFLASH_L1_FENCE", "0"))
 SWR = os.environ.get("DFLASH_SWR", "0") == "1"  # sliding-window layers: per-request rings + window snapshots
 SWR_R = int(os.environ.get("DFLASH_SWR_RING", "8"))  # ring blocks per drafter cache (64 positions each)
 SWR_SCR = int(os.environ.get("DFLASH_SWR_SCRATCH", "2050"))  # scratch blocks: a resumed prompt's suffix (<= 128K)
@@ -1133,6 +1136,9 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             self._build_b1(model, args, kv)
             logger.info(f"gpt-oss batched DFlash: lowest resident L1 after the batch-1 runner: {low()}")
         ttnn.synchronize_device(model.mesh_device)
+        self._l1_fence = None
+        if L1_FENCE > 0:
+            self._l1_fence_set(model.mesh_device)
         hold_prefill_l1(model)
         if B1:  # (ttnn.rms_norm's full-width circular buffers do not fit below the batch-1 runner's resident L1)
             r.draft.use_small_hidden_norm()
@@ -1202,6 +1208,75 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     f"({len(model.layers)} layers{f', check: {bad} layers differ' if KVX_CHECK else ''})")  # fmt: skip
         if KVX_CHECK and bad and os.environ.get("DFLASH_KVX_CHECK_STRICT", "1") == "1":
             raise RuntimeError(f"DFLASH_KVX_CHECK: {bad} layers differ")
+
+    def _l1_fence_set(self, mesh):
+        """(DFLASH_L1_FENCE=X) X bytes per bank of free L1 right under the resident buffers, kept apart from the free L1
+        below by a pinned 64 B fence buffer, which becomes the lowest resident address (the prefill ops' l1_end).
+
+        Each prefill shape's CCL ops allocate global semaphores (64 B per core) that stay with their cached programmes.
+        An L1 allocation takes the highest free range it fits, so without the fence a semaphore built while a large
+        prefill transient sits right under the resident buffers lands under that transient and stays there after it is
+        freed, below l1_end (DFLASH_APC's resumed prefills with DFLASH_B1_DEAD: 4 semaphores 62 KB under it, and the
+        routed-expert MoE's static circular buffers clash with them at boot). With the fence the semaphores fill the
+        free range above it instead (the agent profile's boot uses ~15 KB of it) and l1_end stays put."""
+        grid = mesh.compute_with_storage_grid_size()
+        nb = int(grid.x) * int(grid.y)
+        rep = ttnn.ReplicateTensorToMesh(mesh)
+        top = mesh.lowest_occupied_compute_l1_address() or 0
+
+        def l1(nbytes):  # (one row-major page of nbytes per L1 bank)
+            return ttnn.from_torch(
+                torch.zeros(1, 1, nb, nbytes // 2, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                mesh_mapper=rep,
+            )
+
+        # (free ranges above the resident floor, holes left by freed or relocated buffers, are taken first: a piece
+        # placed there stays allocated; it holds nothing and does not move l1_end)
+        held = []
+        arena = None
+        for _ in range(256):
+            t = l1(L1_FENCE)
+            if t.buffer_address() + L1_FENCE == top:
+                arena = t
+                break
+            held.append(t)
+        assert arena is not None, f"DFLASH_L1_FENCE: no {L1_FENCE} B range right under the resident floor {top}"
+        a0 = arena.buffer_address()
+        fence = None
+        for _ in range(8192):
+            t = l1(64)
+            if t.buffer_address() + 64 == a0:
+                fence = t
+                break
+            held.append(t)
+        assert fence is not None, f"DFLASH_L1_FENCE: no fence range right under {a0}"
+        f0 = fence.buffer_address()
+        arena.deallocate(True)
+        ttnn.synchronize_device(mesh)
+        self._l1_fence = fence
+        self._l1_fence_held = held
+        self._l1_fence_low = f0
+        assert (mesh.lowest_occupied_compute_l1_address() or 0) == f0, (f0, a0, top)
+        logger.info(f"gpt-oss batched DFlash: DFLASH_L1_FENCE {L1_FENCE}: free L1 [{a0}, {top}) above a fence at {f0}; "
+                    f"{len(held)} pieces filled free ranges above the resident floor; lowest resident L1 {top} -> {f0}")  # fmt: skip
+
+    def _l1_fence_check(self):
+        """(DFLASH_L1_FENCE) before a prefill: resident L1 below the fence (its free range overflowed) lowers l1_end."""
+        if getattr(self, "_l1_fence", None) is None:
+            return
+        m_ = self.model[0]
+        lo_ = m_.mesh_device.lowest_occupied_compute_l1_address() or 0
+        if lo_ and lo_ < self._l1_fence_low:
+            from .batched import hold_prefill_l1
+
+            logger.warning(f"gpt-oss batched DFlash: DFLASH_L1_FENCE range full: resident L1 at {lo_} below the fence "
+                           f"{self._l1_fence_low}; prefill l1_end lowered to it (a larger DFLASH_L1_FENCE avoids this)")  # fmt: skip
+            self._l1_fence_low = lo_
+            hold_prefill_l1(m_)
 
     def _blockbench(self, model, kv, r):
         """DFLASH_BLOCKBENCH=POS[,POS2..]: per (block, users) a fresh lane (the drafter shared), traced, its round timed
@@ -1362,6 +1437,19 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         for pair in own:
             for c in pair:
                 c.deallocate(True)
+        # (DFLASH_B1_DEAD, default off) the batch-1 runner's (and two-user runner's) L1-sharded buffers go to dead space
+        # of the resident buffers before them (deadspace.py, as DFLASH_B2_R8), so they do not lower the resident L1
+        # floor that the prefill ops' circular buffers must end below (the routed experts' K-blocks, SDPA chunks).
+        # Prefill then gets more L1 (wider expert K blocks): its numerics change.
+        self._b1_dead = None
+        if os.environ.get("DFLASH_B1_DEAD", "0") == "1":
+            from .deadspace import DeadSpace
+
+            self._b1_dead = DeadSpace(model.mesh_device)
+            self._b1_dead_before = self._b1_dead.live()
+            self._b1_dead_low0 = model.mesh_device.lowest_occupied_compute_l1_address() or 0
+            self._b1_dead_cm = self._b1_dead.capture("b1 runner")
+            self._b1_dead_cm.__enter__()
         self._b1 = DFlashRunner(self, m1, torch.zeros(1, self._dflash_pt_width, dtype=torch.int32), kv, d)
         low("the batch-1 runner (fused verify, fused draft)")
         if share:  # the fused verify reads its balanced down copy (down_bal); the batch-1 model never prefills
@@ -1413,6 +1501,18 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 low("the 16-row two-user verify (dead space)")
             ttnn.synchronize_device(model.mesh_device)
             low("the two-user runner")
+        if self._b1_dead is not None:
+            from .deadspace import leftover
+
+            self._b1_dead_cm.__exit__(None, None, None)
+            ttnn.synchronize_device(model.mesh_device)
+            new = set(self._b1_dead.live()) - set(self._b1_dead_before)
+            n_tree = self._b1_dead.relocate_tree([self], new, "b1 (tree)")
+            ttnn.synchronize_device(model.mesh_device)
+            logger.info(f"gpt-oss batched DFlash: DFLASH_B1_DEAD moved {self._b1_dead.moved} ({n_tree} by tree), "
+                        f"kept {self._b1_dead.kept[:12]}, owners {self._b1_dead.check()}, lowest resident L1 "
+                        f"{self._b1_dead_low0} -> {model.mesh_device.lowest_occupied_compute_l1_address() or 0}; "
+                        f"left: {leftover(self._b1_dead, self._b1_dead_before)}")  # fmt: skip
 
     def _seed_b2(self):
         """Two-user round inputs at position 0 on vLLM's null KV block, both users on the spare drafter cache."""
@@ -3488,6 +3588,13 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             if DRING_PF:
                 self._dring_eff = {}
             out = GptOssForCausalLM.prefill_forward(self, *args, page_tables_per_layer=page_tables_per_layer, **kwargs)
+            if getattr(self, "_b1_dead", None) is not None and os.environ.get("DFLASH_DEAD_CHECK", "1") == "1":
+                try:  # (the dead-space owners must outlive their views: a freed owner's range goes to prefill buffers)
+                    self._b1_dead.check()
+                except AssertionError as e_:
+                    if not getattr(self, "_dead_bad", False):
+                        logger.warning(f"L1MAP DEADCHECK after prefill {self._pf_n}: {e_}")
+                    self._dead_bad = True
             if DRING_PF and kwargs.get("tokens") is not None:
                 for i_, (s_, n_) in enumerate(zip(slots, prompt_lens)):
                     s_, n_ = int(s_), int(n_)
@@ -3641,6 +3748,8 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             )
 
     def prefill_forward_single_user_text(self, tokens, page_table, user_id, last_token_idx, *args, **kwargs):
+        if L1_FENCE > 0:
+            self._l1_fence_check()
         self._b2_dev = None  # (r1x B2_DEVIN: a prefill invalidates the two-user round's device-written inputs)
         self._pf_n = getattr(self, "_pf_n", 0) + 1
         last = last_token_idx if isinstance(last_token_idx, (list, tuple)) else [last_token_idx]

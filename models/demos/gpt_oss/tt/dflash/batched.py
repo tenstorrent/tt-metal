@@ -135,7 +135,10 @@ def hold_prefill_l1(model):
     the model's prefill ops fit their circular buffers below the lowest of it (Model.set_prefill_l1_end, as
     dflash/runner.py does for batch 1). Called after each allocation of resident L1 (it only moves down)."""
     if hasattr(model, "set_prefill_l1_end"):
-        model.set_prefill_l1_end(model.mesh_device.lowest_occupied_compute_l1_address() or 0)
+        # DFLASH_PF_L1END_FORCE=B (default 0 = off): prefill keeps the l1_end B (the agent profile with DFLASH_B1_DEAD
+        # keeps the floor of the profile without it: same prefill programs and numerics)
+        forced = int(os.environ.get("DFLASH_PF_L1END_FORCE", "0") or "0")
+        model.set_prefill_l1_end(forced or (model.mesh_device.lowest_occupied_compute_l1_address() or 0))
 
 
 class _Parts(list):
