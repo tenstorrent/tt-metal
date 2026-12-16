@@ -482,7 +482,8 @@ LCM_DEVICE_STEP_ENV = "MINIMAX_H3_LCM_DEVICE_STEP"
 #: still-pixel flicker 6% higher on one seed of three, inside the seed spread. And its 8 + 3 start-frame job, the clip
 #: 0.76 s shorter with the off arm first and 0.86 s with the on arm first. And its 8 + 3 text-only job: 0.72 s and
 #: 0.82 s shorter, the three-seed means of its misses inside the host step's spread. And its 5 s 8 + 3 start-frame job,
-#: the clip 0.74 s shorter in both job orders, VBench, the background ratio and the look as with the host step.
+#: the clip 0.74 s shorter in both job orders, VBench, the background ratio and the look as with the host step. And
+#: its 5 s 8 + 3 text-only job: 0.78 s shorter in both job orders, the same lines.
 LCM_DEVICE_STEP_ON: Mapping[
     str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int, str], ...]
 ] = {
@@ -492,6 +493,7 @@ LCM_DEVICE_STEP_ON: Mapping[
         ((1344, 768), 10, ("first",), 8, 8, 3, "lcm"),
         ((1344, 768), 10, (), 8, 8, 3, "lcm"),
         ((1344, 768), 5, ("first",), 8, 8, 3, "lcm"),
+        ((1344, 768), 5, (), 8, 8, 3, "lcm"),
     ),
 }
 
