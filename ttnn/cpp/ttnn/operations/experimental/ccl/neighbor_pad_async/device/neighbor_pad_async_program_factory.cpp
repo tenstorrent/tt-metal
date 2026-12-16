@@ -58,12 +58,17 @@ struct NeighborPadLayout {
     uint32_t num_w_fabric_cores = 0;
     uint32_t outer_dim_size = 1;           // product of the dims before the padded one
     uint32_t num_sticks_per_halo_dim = 1;  // sticks per row of the padded dim; splits the work only for dim 0
-    CoreRangeSet worker_core_ranges;       // H fabric cores
+    // The H fabric cores, on row 0, that get work. Each core in core_group_1
+    // takes dims_per_core_group_1 units, and each of the others one unit fewer,
+    // dims_per_core_group_2.
+    CoreRangeSet worker_core_ranges;
     CoreRangeSet core_group_1;
     uint32_t dims_per_core_group_1 = 0;
     uint32_t dims_per_core_group_2 = 0;
-    CoreRangeSet w_fabric_core_range;
-    CoreRangeSet local_copy_cores;  // the rest of the grid
+    CoreRangeSet w_fabric_core_range;  // W fabric cores, on row 0 after the H ones
+    // The rest of the grid. These cores copy the input into the output's
+    // interior while the fabric cores exchange the halos.
+    CoreRangeSet local_copy_cores;
 };
 
 NeighborPadLayout neighbor_pad_layout(const NeighborPadAsyncParams& operation_attributes, const Tensor& input_tensor) {
@@ -124,8 +129,6 @@ NeighborPadLayout neighbor_pad_layout(const NeighborPadAsyncParams& operation_at
     return layout;
 }
 
-// Returns the number of dims of the padded dim's outer split that the H fabric
-// core on (core_x, 0) handles.
 uint32_t h_core_dims(const NeighborPadLayout& layout, uint32_t core_x) {
     return layout.core_group_1.contains(CoreCoord(core_x, 0)) ? layout.dims_per_core_group_1
                                                               : layout.dims_per_core_group_2;
