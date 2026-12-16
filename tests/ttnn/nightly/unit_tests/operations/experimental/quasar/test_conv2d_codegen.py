@@ -394,6 +394,11 @@ def _planes(h, w, c_in, c_out, **fields):
     return lambda device, seed=0: yolo_call(device, h, w, c_in, c_out, 3, seed=seed, **fields)
 
 
+# The weight's scale of the NEO_CHANNELS calls of two N groups: over their hundreds of input channels the sums are then
+# no larger than the bias, so an N group whose channel tiles lack the bias (or have the other group's) fails the
+# comparison.
+N_GROUPS_WEIGHT_SCALE = 1.0 / 16.0
+
 # The models' calls: (builder, the design the route's planner gives them).
 CASES = {
     "resnet50_layer2_conv2_full": (
@@ -401,8 +406,14 @@ CASES = {
         "Pad",
     ),
     "resnet50_layer3_conv2_full": (_resnet(14, 14, 256, 256, (3, 3), (1, 1), (1, 1), n=1), "Base"),
-    "resnet50_layer3_conv3_full": (_resnet(14, 14, 256, 1024, (1, 1), activation=None, n=1), "NeoChannels"),
-    "resnet50_layer3_conv1_full": (_resnet(14, 14, 1024, 256, (1, 1), n=1), "NeoChannels"),
+    "resnet50_layer3_conv3_full": (
+        _resnet(14, 14, 256, 1024, (1, 1), activation=None, n=1, weight_scale=N_GROUPS_WEIGHT_SCALE),
+        "NeoChannels",
+    ),
+    "resnet50_layer3_conv1_full": (
+        _resnet(14, 14, 1024, 256, (1, 1), n=1, weight_scale=N_GROUPS_WEIGHT_SCALE),
+        "NeoChannels",
+    ),
     "resnet50_layer4_conv2_b16": (_resnet(7, 7, 512, 512, (3, 3), (1, 1), (1, 1)), "Base"),
     "resnet50_stem_folded_b16": (_resnet(115, 115, 16, 64, (4, 4)), "Base"),
     "resnet50_layer2_downsample_b16": (_resnet(56, 56, 256, 512, (1, 1), (2, 2), activation=None), "Base"),
@@ -414,7 +425,10 @@ CASES = {
     "resnet50_layer3_conv2_b16": (_resnet(14, 14, 256, 256, (3, 3), (1, 1), (1, 1)), "Pad"),
     "resnet50_layer2_conv2_b16": (_resnet(28, 28, 128, 128, (3, 3), (1, 1), (1, 1), act_block_h_override=0), "Pad"),
     "resnet50_layer1_conv2_b16": (_resnet(56, 56, 64, 64, (3, 3), (1, 1), (1, 1)), "Pad"),
-    "resnet50_layer3_conv3_b16": (_resnet(14, 14, 256, 1024, (1, 1), activation=None), "NeoChannels"),
+    "resnet50_layer3_conv3_b16": (
+        _resnet(14, 14, 256, 1024, (1, 1), activation=None, weight_scale=N_GROUPS_WEIGHT_SCALE),
+        "NeoChannels",
+    ),
     "resnet50_layer3_conv1_b16": (_resnet(14, 14, 1024, 256, (1, 1)), "NeoChannels"),
     "resnet50_layer1_conv3_b16": (_resnet(56, 56, 64, 256, (1, 1), activation=None), "NeoChannels"),
     "resnet50_layer2_conv3_b16": (_resnet(28, 28, 128, 512, (1, 1), activation=None), "NeoChannels"),
@@ -1827,23 +1841,23 @@ EXPECTED_PLANS = {
     },
     "yolov8l_1x1_1024_256_40": {
         "design": "NeoChannelsPlan",
-        "g_m": 13,
-        "g_n": 2,
-        "rounds_per_group": 2,
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 1,
         "m_b": 2,
         "out_dram": False,
         "weight_mcast": True,
         "taps_regime": False,
         "host_upload": "l1_shards",
-        "in_shard_rows": 128,
+        "in_shard_rows": 64,
         "head_wave": True,
-        "head_share_rows": [1, 4, 7, 12, 8],
-        "wmc_shares": 5,
+        "head_share_rows": [1, 2, 4, 6, 10, 9],
+        "wmc_shares": 6,
         "wmc_bias_inject": True,
         "head_bias_rows": True,
-        "n_neo": 1,
+        "n_neo": 2,
         "pass_rows": 2,
-        "n_sub": 1,
+        "n_sub": 2,
         "wslot": False,
         "cores": [
             (0, 0),
@@ -1853,12 +1867,15 @@ EXPECTED_PLANS = {
             (4, 0),
             (5, 0),
             (6, 0),
+            (7, 0),
             (0, 1),
             (1, 1),
             (2, 1),
             (3, 1),
             (4, 1),
             (5, 1),
+            (6, 1),
+            (7, 1),
             (0, 2),
             (1, 2),
             (2, 2),
@@ -1866,12 +1883,8 @@ EXPECTED_PLANS = {
             (4, 2),
             (5, 2),
             (6, 2),
+            (7, 2),
             (0, 3),
-            (1, 3),
-            (2, 3),
-            (3, 3),
-            (4, 3),
-            (5, 3),
         ],
     },
     "stair_3x3_32_192_12": {
