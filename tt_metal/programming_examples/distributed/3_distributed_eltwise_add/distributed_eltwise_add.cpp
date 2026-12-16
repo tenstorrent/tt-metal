@@ -9,6 +9,8 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
@@ -131,16 +133,30 @@ int main() {
         create_random_vector_of_bfloat16(distributed_buffer_size_bytes, 1 /* rand_max_float */, 0 /* seed */);
     std::vector<uint32_t> b_data = create_constant_vector_of_bfloat16(tile_size_bytes, val_to_add);
 
+    // Each tile above is a row-major 32x32 tile, packed two bfloat16 values per uint32_t. The device stores a tile as
+    // four 16x16 faces, so each tile is converted to that tiled layout before the upload, and each result tile is
+    // converted back to row-major after the read-back.
+    auto tilize_tile = [](const std::vector<uint32_t>& packed) {
+        return pack_bfloat16_vec_into_uint32_vec(tilize_nfaces(
+            unpack_uint32_vec_into_bfloat16_vec(packed), tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH));
+    };
+    auto untilize_tile = [](const std::vector<uint32_t>& packed) {
+        return pack_bfloat16_vec_into_uint32_vec(untilize_nfaces(
+            unpack_uint32_vec_into_bfloat16_vec(packed), tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH));
+    };
+
     // Write its own tile of `a` to each device, in row-major order of the mesh, and the same tile of `b` to all of them
     auto& cq = mesh_device->mesh_command_queue(0);
     const size_t words_per_device = tile_size_bytes / sizeof(uint32_t);
     size_t offset = 0;
     for (const auto& coord : device_range) {
-        std::vector<uint32_t> a_tile(a_data.begin() + offset, a_data.begin() + offset + words_per_device);
+        std::vector<uint32_t> a_tile =
+            tilize_tile(std::vector<uint32_t>(a_data.begin() + offset, a_data.begin() + offset + words_per_device));
         WriteShard(cq, a, a_tile, coord, true /* blocking */);
         offset += words_per_device;
     }
-    EnqueueWriteMeshBuffer(cq, b, b_data, false /* blocking */);
+    std::vector<uint32_t> b_tile = tilize_tile(b_data);
+    EnqueueWriteMeshBuffer(cq, b, b_tile, false /* blocking */);
 
     // Create program for distributed computation
     auto program = CreateEltwiseAddProgram(*mesh_device, a, b, c, tile_size_bytes, num_tiles);
@@ -157,6 +173,7 @@ int main() {
     for (const auto& coord : device_range) {
         std::vector<uint32_t> c_shard;
         ReadShard(cq, c_shard, c, coord, true /* blocking */);
+        c_shard = untilize_tile(c_shard);
         result_data.insert(result_data.end(), c_shard.begin(), c_shard.end());
     }
 
