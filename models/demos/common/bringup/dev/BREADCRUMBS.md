@@ -3587,6 +3587,10 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
 ## Open (2026-12-15 evening)
 - F364: a deliberate repeat measurement (LD.2, the owner's noise check) was reused from LD.1's stamp in seconds; a
   task needs a way to say "measure again" (e.g. `measure: fresh`) that the stamp reuse respects.
+  Design note (2026-12-16): skipping _lookup is not enough: the task's own delta keeps the unit too (_kept). A repeat
+  must re-run units kept from an earlier gate of the task but still keep units of the same, cut gate (a resume): e.g.
+  key the delta records by the gate run's start, or have the orchestrator pass --rerun for every unit of a fresh task
+  at its first gate in a run. Until then: `gate <task> --rerun <unit>` by hand (LD.2 did this).
 - F362: `orchestrator resume` without --until started an old fix job (FIX.13) instead of the queued tasks; a resume
   should run the queued tasks the overseer added and list stale fix jobs instead of starting them.
 - F360: an agent whose stream reported its result lived on while a leftover background loop ran; end the agent's
