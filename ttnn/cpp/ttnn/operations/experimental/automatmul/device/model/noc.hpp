@@ -111,6 +111,17 @@ inline constexpr int DOOR_RD = 8, DOOR_HOL_N = 20000;
 // + 5 register writes + ~13 loop instructions; loops under ~24 instructions sit at 32. Measured: N1 disassembly
 // (fp_model/n1/isa_loops) and zones. DESIGN §2.18 N1 "Issue cost per request", §2.25 ISR.
 inline constexpr double C_ISS_FLOOR = 32.0;
+// KRN (DESIGN.md 2.41): the posted output writes' fence (kernels/amm_ow_fence.h): after the writer's last posted page,
+// one 64 B read per bank it wrote (nbanks, issued back to back at C_ISS_FLOOR each), then the read barrier: the last
+// read's round trip. Derived from lat_read's pieces: FENCE_RT_HOPS = 17 + 12, a unicast and its reply cover each torus
+// ring once when the core shares neither the door's row nor its column (the worst case over a core's 8 doors);
+// T_SVC_DRAM_X the DRAM target; one 64 B data flit + header. Checked against the ORD probe's unloaded fence A (exabox
+// 285654, one bank, core (1,2)): NoC0 433 / NoC1 554 measured vs lat_read at that placement + the posted flush 415 / 540.
+inline constexpr int FENCE_RT_HOPS = 17 + 12;
+inline double fence_cyc(int nbanks) {
+    return double(nbanks) * C_ISS_FLOOR + 2.0 * (L_INJ + L_EJ) + double(L_HOP * FENCE_RT_HOPS) + T_SVC_L1 + T_SVC_DRAM_X +
+           2.0;
+}
 // astream_out's row prologue per row and K block, cycles: 23 instructions incl. 6 chained loads + mul + mispredicted
 // exit. Measured: MEAS_dm s18.1 (34 per row x block); N1 disassembly. DESIGN §2.18 N1.
 inline constexpr double C_ROW = 34.0;

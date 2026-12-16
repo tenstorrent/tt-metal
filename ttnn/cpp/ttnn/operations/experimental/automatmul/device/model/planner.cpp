@@ -19,6 +19,7 @@
 
 #include "../amm_guard.hpp"
 #include "../amm_hw.hpp"
+#include "../amm_lock_scheme.hpp"
 #include "call_path.hpp"
 #include "../bands/bands_geometry.hpp"
 #include "../rows/rows_program.hpp"
@@ -93,7 +94,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
     {
         const uint32_t Mt = (M + 31) / 32;
         cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
-        kw.tr = true;
+        kw.tr = !rd1_split() || rd1_tr_reorient();  // KRN RD1_SPLIT: the transposed program reads its weight on NoC1
         kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
         kw.nobw = 1;
         {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation

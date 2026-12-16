@@ -71,6 +71,10 @@ void kernel_main() {
                                                      nz_h_last, sbh_last, nz_w, sbw_last, skip, sub_tiles, sh, sw, nf,
                                                      sub_stride_w, sub_stride_h, ob_stride, out_start,
                                                      nobw, validw, bw_stride, nz_w_full, sbw_full, skip_full};
+#ifdef AMM_OUT_POSTED
+    AmmOwFence amm_fence;  // KRN: the posted output pages' completion (amm_ow_fence.h)
+    wr.fence = &amm_fence;
+#endif
 
     for (uint32_t ob = 0; ob < nob; ++ob) {
         for (uint32_t block = 0; block < nb; ++block) {
@@ -87,5 +91,8 @@ void kernel_main() {
         }
     }
     wr.write_upto(nob, 0xffffffffu);
+#ifdef AMM_OUT_POSTED
+    amm_fence.finish(dfb_out.get_write_ptr());  // every output page popped: the CB's free space takes the fence reads
+#endif
     noc.async_write_barrier();
 }

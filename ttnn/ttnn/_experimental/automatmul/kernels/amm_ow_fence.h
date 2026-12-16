@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+// AMM_OUT_POSTED (KRN, DESIGN.md 2.41): DRAM output pages are written posted (no acknowledgement), so no program has an
+// acked DRAM write next to a DRAM read > 1 KiB on one NoC (AGENT_RULES "Response-VC lock", rule (b)). The writer
+// completes its own writes before it ends (fence A of the ORD probe, exabox 285744: 0 stale of 48 M checked reps where
+// the unfenced control was stale on up to every rep and on earlier writes):
+//   per bank this core wrote, one 64 B read of the last 64 B of its last write to that bank, through the same door (the
+//   same bank-id address, built for this NoC) on the same static VC, then the read barrier.
+// Why it covers every earlier write: on one NoC and one static VC from one source to one door, packets neither reorder
+// nor interleave, and the receiving NIU commits a write before a later read on the same VC starts (tt-isa-documentation
+// NoC/Ordering.md "Ordering properties of two packets"); the Rambus AXI Interface Core services a port's writes in AW
+// order and issues a read to the controller only after every write ordered before it (AXI Interface Core User Guide
+// 1.38 §5.5); the GDDR6 controller keeps a read behind an earlier write to the same region from any port (GDDR6
+// Controller Core V2 User Guide 1.03 §9.2.4). The read of the last address returns only after that write, and every
+// earlier write of this core to this door, is in the controller, where any later reader through any door sees it.
+#pragma once
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+
+// the static VC of a 2D writer's page p (AMM_OUT_WVC, ISR-7: banks 4-7 on VC 3 where the writer writes on NoC1; else
+// NOC_UNICAST_WRITE_VC, the stock Noc::async_write VC): one VC per bank for a given kernel
+#ifdef AMM_OUT_WVC
+#define AMM_OWVC(p) ((noc_index == 1 && ((p) % NUM_DRAM_BANKS) >= 4) ? 3 : NOC_UNICAST_WRITE_VC)
+#else
+#define AMM_OWVC(p) NOC_UNICAST_WRITE_VC
+#endif
+
+struct AmmOwFence {
+    uint64_t last[8];   // per bank: the NoC address of the last 64 B of this core's last write to it
+    uint8_t vc[8];      // the static VC of that write
+    uint32_t mask = 0;  // banks written
+
+    // a posted write of `bytes` (>= 64) from L1 `src` to `dst` (bank `bank`, built for noc_index) on static VC `v`
+    FORCE_INLINE void write(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t bank, uint32_t v) {
+        noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, dst, bytes, noc_index, v);
+        last[bank] = dst + bytes - 64;
+        vc[bank] = static_cast<uint8_t>(v);
+        mask |= 1u << bank;
+    }
+    // the slot can be reused once the posted data has left L1
+    FORCE_INLINE void flushed() const { noc_async_posted_writes_flushed(); }
+    // the completion: `scratch` is 64 B of free L1 (aligned to 64 B); the fence reads land there
+    FORCE_INLINE void finish(uint32_t scratch) {
+        noc_async_posted_writes_flushed();
+        if (mask == 0) {
+            return;
+        }
+        for (uint32_t b = 0; b < 8; ++b) {
+            if (mask & (1u << b)) {
+                noc_async_read_one_packet_set_state<true>(last[b], 64, vc[b]);
+                noc_async_read_one_packet_with_state<true>(static_cast<uint32_t>(last[b]), scratch);
+            }
+        }
+        noc_async_read_barrier();
+        // the firmware's read VC back on this RISC's read command buffer (noc_init: static VC 1)
+        NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL,
+                              NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1));
+        mask = 0;
+    }
+};

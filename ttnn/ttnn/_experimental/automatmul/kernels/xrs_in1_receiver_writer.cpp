@@ -28,6 +28,19 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/tensor/noc_traits.h"
+// KRN (DESIGN.md 2.41, the collectives fix): AMM_OUT_POSTED (host: a DRAM interleaved output) writes the output and
+// the stacked partials posted through amm_fence (amm_ow_fence.h), with the ISR-7 VC per bank (AMM_OUT_WVC). Before each
+// phase's XRS signal the fence completes every write of the phase (per bank written, a 64 B read of the last 64 B
+// written there, same door and VC, then the read barrier) and only then raises the workers' "written" counters: a
+// worker reads that block from DRAM at once (a signal before the fence returns lets it read stale data: ORD control D).
+// The fence reads land in AMM_FENCE_CB (a dedicated 128 B CB: the out CB may already hold the next phase's tiles);
+// finish() restarts the fence state, so each phase fences only its own writes.
+#ifdef AMM_OUT_POSTED
+#include "amm_ow_fence.h"
+#ifndef AMM_FENCE_CB
+#error "AMM_OUT_POSTED needs AMM_FENCE_CB (the fence reads' scratch)"
+#endif
+#endif
 void kernel_main() {
     // READER
     uint32_t rt_args_idx = 0;
@@ -119,6 +132,10 @@ void kernel_main() {
     // WRITER
     // single-tile
     const uint32_t output_single_tile_size_bytes = dfb_out.get_tile_size();
+#ifdef AMM_OUT_POSTED
+    AmmOwFence amm_fence;
+    const uint32_t amm_fence_scratch = (get_write_ptr(AMM_FENCE_CB) + 63u) & ~63u;
+#endif
 
     // WRITER
 #ifdef XRS_ALLSTACK
@@ -222,12 +239,18 @@ void kernel_main() {
                             uint32_t out_tensor_tile_id = out_tensor_sb_row_start_tile_id;
                             for (uint32_t w = 0; w < out_subblock_w_; ++w) {
                                 if (bh < num_blocks_h_dim_ && bw < num_blocks_w_dim_) {
+#ifdef AMM_OUT_POSTED
+                                    amm_fence.write(dfb_out.get_read_ptr() + out_read_offset,
+                                                    s.get_noc_addr(out_tensor_tile_id), output_single_tile_size_bytes,
+                                                    out_tensor_tile_id % NUM_DRAM_BANKS, AMM_OWVC(out_tensor_tile_id));
+#else
                                     noc.async_write(
                                         dfb_out,
                                         s,
                                         output_single_tile_size_bytes,
                                         {.offset_bytes = out_read_offset},
                                         {.page_id = out_tensor_tile_id});
+#endif
                                 }
 
                                 out_read_offset += output_single_tile_size_bytes;
@@ -239,7 +262,11 @@ void kernel_main() {
                             out_tensor_sb_row_start_tile_id += out_tensor_stride_h;
                         }
 
+#ifdef AMM_OUT_POSTED
+                        amm_fence.flushed();  // KRN: the slot's data has left L1; completion by the fence
+#else
                         noc.async_write_barrier();
+#endif
 
                         dfb_out.pop_front(out_subblock_tile_count);
                         out_tensor_sbw_start_tile_id += out_tensor_next_subblock_stride_w;
@@ -269,6 +296,9 @@ void kernel_main() {
         }
 #ifdef XRS_SIG
         if (b + 1 < batch || XRS_ALLSTACK_V) {
+#ifdef AMM_OUT_POSTED
+            amm_fence.finish(amm_fence_scratch);  // KRN: this phase's writes are in DRAM before the signal
+#endif
             noc_async_write_barrier();
 #ifdef XRS_PZ
             DeviceTimestampedData("PH_WR", b);
@@ -284,6 +314,9 @@ void kernel_main() {
 #ifdef XRS_NPH
 #undef s
     noc_async_atomic_barrier();
+#endif
+#ifdef AMM_OUT_POSTED
+    amm_fence.finish(amm_fence_scratch);  // KRN: the last phase's (unsignalled) writes complete before the kernel ends
 #endif
 
 #ifdef OUT_SHARDED

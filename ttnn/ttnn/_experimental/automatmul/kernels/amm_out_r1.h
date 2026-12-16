@@ -17,9 +17,14 @@
 // other behind it (wormhole head-of-line). Flit-level model (fp_model/n15/wsim.py) and probe P41 (exabox 238931, W1's
 // 84 writers alone): all on VC 1 19.0-19.8 k cycles, split by side 16.9-17.6 k (VC 0 or 3 alike), one row 17.6-17.9 ->
 // 15.6-15.7 k; VC = bank & 3 instead 28 k (worse: avoid).
+// AMM_OUT_POSTED (KRN, DESIGN.md 2.41; host: a DRAM output): the pages go posted and the writer completes them itself
+// before it returns (amm_ow_fence.h: one 64 B read per bank of the last write there, same door and VC).
 #pragma once
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#ifdef AMM_OUT_POSTED
+#include "amm_ow_fence.h"
+#endif
 
 #ifdef AMM_OUT_PERM_WB
 #define AMM_OPAGE_R1(p, nf) ((p) / (nf) * (nf) + (((p) % (nf)) % AMM_OUT_PERM_WB) * 8 + ((p) % (nf)) / AMM_OUT_PERM_WB)
@@ -42,6 +47,9 @@ inline void amm_out_r1(uint32_t rt0) {
     const uint32_t skip_addr = get_arg_val<uint32_t>(rt0 + 7);
     const uint32_t skip_w = get_arg_val<uint32_t>(rt0 + 8);
     uint32_t sbh_start = tile0;
+#ifdef AMM_OUT_POSTED
+    AmmOwFence fence;
+#endif
     for (uint32_t sbh = 0; sbh < nsbh; ++sbh) {
         uint32_t sbw_start = sbh_start;
         for (uint32_t sbw = 0; sbw < nsbw; ++sbw) {
@@ -56,15 +64,25 @@ inline void amm_out_r1(uint32_t rt0) {
                 uint32_t t = row;
                 for (uint32_t w = 0; w < w_; ++w) {
                     const uint32_t p = AMM_OPAGE_R1(t, NF);
+#ifdef AMM_OUT_POSTED
+                    static_assert(AMM_OW_DRAM == 1, "AMM_OUT_POSTED: DRAM outputs only");
+                    fence.write(l1, get_noc_addr_from_bank_id<true>(p % NB, addr + (p / NB) * TB), TB, p % NB,
+                                (p % NB) >= 4 ? 3 : NOC_UNICAST_WRITE_VC);
+#else
                     noc_async_write(l1, get_noc_addr_from_bank_id<AMM_OW_DRAM == 1>(p % NB, addr + (p / NB) * TB), TB,
                                     noc_index, AMM_OW_DRAM && (p % NB) >= 4 ? 3 : NOC_UNICAST_WRITE_VC);
+#endif
                     l1 += TB;
                     ++t;
                 }
                 l1 += skip;
                 row += NF;
             }
+#ifdef AMM_OUT_POSTED
+            fence.flushed();  // the posted data has left L1: the slot can be reused
+#else
             noc_async_writes_flushed();  // the data has left L1: the slot can be reused
+#endif
             cb_pop_front(cb_out, SUB);
             sbw_start += SW;
         }
@@ -78,5 +96,8 @@ inline void amm_out_r1(uint32_t rt0) {
         cb_wait_front(cb_out, skip_h);
         cb_pop_front(cb_out, skip_h);
     }
+#ifdef AMM_OUT_POSTED
+    fence.finish(get_write_ptr(cb_out));  // every output page popped: the CB's free space takes the fence reads
+#endif
     noc_async_write_barrier();
 }

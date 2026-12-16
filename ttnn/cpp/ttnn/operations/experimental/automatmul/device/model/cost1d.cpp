@@ -52,6 +52,7 @@
 
 #include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
+#include "../amm_lock_scheme.hpp"
 #include "clock.hpp"
 #include "cost2d.hpp"
 #include "cost2d_internal.hpp"
@@ -1261,7 +1262,11 @@ bool il0_enabled() { return debug::get_or("1D_IL0", "") != "0"; }
 // ILNOC1 (round 12; default on since INT4): the program reads the shared-row door pair's cross banks on NoC1
 // (mode1d_program.cpp, the same hook; 1D_ILNOC1=0: off in the price and the program alike)
 // Debug hook 1D_ILNOC1 (_debug.py): "0" reads every il bank on NoC0 (price and program); default "1"
-bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0"; }
+// KRN RD1_SPLIT: the cross-door tiles (1088 B and up) would be NoC1 reads over 1 KiB: every il bank read on NoC0
+// KRN RD1_IL=1 (pricing study, with RD1_SPLIT): ILNOC1 kept, each cross-door tile read on NoC1 as a 1024 B piece and
+// the rest (w_tb - 1024 B, 64 B for bf8) as a second command (il_load: both pieces' requests, flits and door slots)
+bool rd1_il_split() { return rd1_split() && debug::get_or("RD1_IL", "0") == "1"; }
+bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0" && (!rd1_split() || rd1_il_split()); }
 // DBK (DESIGN.md 2.33 round 17): in0r_il.cpp's block order (mode1d_program's il_order: the same choice). 0: round 12's
 // (the default); A / B arms with a second in0 slot: 1 the next credit before the cross reads' barrier (1D_ILCRED=1),
 // 2 one polling loop (1D_ILPOLL=1), 3 one event loop with no blocking wait (1D_ILEVT=1)
@@ -1298,6 +1303,12 @@ struct IlLoad {
     std::array<double, 8> bank{};
     double link = 0.0;
     int64_t ncmax = 0;
+    // KRN RD1_IL: per bank the requests and response flits (a split cross tile counts its two commands), the busiest
+    // response link in flits, and the widest reader's requests per K row (its columns + its split pieces / Kt)
+    std::array<double, 8> nreq{}, nfl{};
+    std::array<double, 8> nreq1{}, nfl1{};  // of those, the NoC1 door's (the cross reads)
+    double link_fl = 0.0;
+    std::vector<std::pair<double, double>> rrow;  // per reader: (columns, split pieces per K row)
     bool xr = false;  // some reader reads a cross-door bank on NoC1 (in0r_il.cpp runs)
 };
 
@@ -1320,6 +1331,13 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
     }
     const auto R = il_readers(geo, Nt, pcn, w_tb);
     IlLoad L;
+    const double fl1 = double(w_tb / 64 + 1);  // flits per whole-tile response (64 B flits + the header)
+    // (RD1_ILX=0, study only: the cross tiles whole)
+    const bool xsp = rd1_il_split() && w_tb > int64_t(RD1_MAX) && debug::get_or("RD1_ILX", "1") != "0";
+    // a split cross tile: a 1024 B response and a (w_tb - 1024) B one, each with its header
+    const double flx = xsp ? double(RD1_MAX / 64 + 1) + double((w_tb - int64_t(RD1_MAX) + 63) / 64 + 1) : fl1;
+    std::array<std::vector<double>, 2> lkf{std::vector<double>(size_t(IL_GX * IL_GY * 2), 0.0),
+                                           std::vector<double>(size_t(IL_GX * IL_GY * 2), 0.0)};
     std::array<std::vector<double>, 2> lk{std::vector<double>(size_t(IL_GX * IL_GY * 2), 0.0),
                                           std::vector<double>(size_t(IL_GX * IL_GY * 2), 0.0)};
     for (size_t i = 0; i < R.rd.size(); ++i) {
@@ -1333,6 +1351,7 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
             }
         }
         const int x0 = int(r[0]), y0 = int(r[1]);
+        double xextra = 0.0;  // this reader's split pieces beyond one per tile
         for (int b = 0; b < 8; ++b) {
             if (!cnt[size_t(b)]) {
                 continue;
@@ -1342,31 +1361,45 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
             const bool n1 = pr && int64_t(i) != R.snd &&
                             ((b == pr->second && x0 < 9) || (b == pr->first && x0 > 9));
             L.xr = L.xr || n1;
+            const double fl = n1 ? flx : fl1;
+            L.nreq[size_t(b)] += (n1 && xsp) ? 2.0 * c : c;
+            L.nfl[size_t(b)] += c * fl;
+            if (n1) {
+                L.nreq1[size_t(b)] += xsp ? 2.0 * c : c;
+                L.nfl1[size_t(b)] += c * fl;
+            }
+            xextra += (n1 && xsp) ? c : 0.0;
             if (!n1) {
                 int x = noc::EP_NOC0[size_t(b)].first, y = noc::EP_NOC0[size_t(b)].second;
                 while (x != x0) {
                     lk[0][size_t((y * IL_GX + x) * 2)] += c;
+                    lkf[0][size_t((y * IL_GX + x) * 2)] += c * fl;
                     x = (x + 1) % IL_GX;
                 }
                 while (y != y0) {
                     lk[0][size_t((y * IL_GX + x) * 2 + 1)] += c;
+                    lkf[0][size_t((y * IL_GX + x) * 2 + 1)] += c * fl;
                     y = (y + 1) % IL_GY;
                 }
             } else {
                 int x = EP_NOC1_IL[size_t(b)].first, y = EP_NOC1_IL[size_t(b)].second;
                 while (y != y0) {
                     lk[1][size_t((y * IL_GX + x) * 2 + 1)] += c;
+                    lkf[1][size_t((y * IL_GX + x) * 2 + 1)] += c * fl;
                     y = (y - 1 + IL_GY) % IL_GY;
                 }
                 while (x != x0) {
                     lk[1][size_t((y * IL_GX + x) * 2)] += c;
+                    lkf[1][size_t((y * IL_GX + x) * 2)] += c * fl;
                     x = (x - 1 + IL_GX) % IL_GX;
                 }
             }
         }
+        L.rrow.emplace_back(double(r[3]), xextra / double(std::max<int64_t>(1, Kt)));
     }
     for (int n = 0; n < 2; ++n) {
         L.link = std::max(L.link, *std::max_element(lk[size_t(n)].begin(), lk[size_t(n)].end()));
+        L.link_fl = std::max(L.link_fl, *std::max_element(lkf[size_t(n)].begin(), lkf[size_t(n)].end()));
     }
     return memo.emplace(key, L).first->second;
 }
@@ -2196,12 +2229,17 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const int64_t n0 = Mt * ibw;
     const int64_t atb = cfg.atbv();  // activation bytes per page (NAT: the input's dtype)
     const int64_t B0 = n0 * atb;
+    const double k0 = (din && rd1_split()) ? double(rd1_pieces(double(atb))) : 1.0;  // KRN RD1_SPLIT
+    const double effr0 = k0 > 1.0 ? req_eff(std::min<double>(double(atb), RD1_MAX)) / req_eff(double(atb)) : 1.0;
     double r0, L0;
     if (din) {
         // the sender's page rate: its issue loop (one page per in0_page_cyc cycles), capped by the 8 channels at
         // CH_PG_GBPS x the block's bank balance (FITTED cap, see C)
         const double bal = c2::in0_bank_balance(Mt, Kt, ibw, nb);
-        r0 = std::min(double(atb) * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * bal);  // GB/s
+        // KRN RD1_SPLIT: the in0 sender reads on NoC1: a page in rd1_pieces(atb) <= 1 KiB commands (issue each, the
+        // channel at the smaller request's efficiency)
+        r0 = std::min(double(atb) * f / (in0_page_cyc(cfg) * rd1_iss(k0, in0_page_cyc(cfg))),
+                      8 * C::CH_PG_GBPS * bal * effr0);  // GB/s
         L0 = C::L_PAGE_DRAM;
     } else {
         r0 = double(atb) * f / in0_l1_page_cyc(cfg);
@@ -2221,13 +2259,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double cred = (noc::credit_chain(double(std::max<int64_t>(0, n - 1)), H) - noc::lat_oneway(H)) / fk;
     const double q_frac = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, n0)));
     // the sender RISC's issue per block: C_ISS0_BLK + pages x C_ISS0_PG (MEAS_dm s16 form 106 + 34 / page)
-    const double iss0 = (C::C_ISS0_BLK + double(n0) * C::C_ISS0_PG()) / fk;
+    const double iss0 = (C::C_ISS0_BLK + double(n0) * rd1_iss(k0, C::C_ISS0_PG()) * C::C_ISS0_PG()) / fk;
     const bool own = C::IN0_OWNSLOT;
 
     // ---- in1: every core reads its own pcn columns (one request per K row per segment), barrier per block (NoC0)
     // act_b: the block's DRAM activation bytes on the busiest channel (8 channels x the bank balance; [A] even spread,
     // register _mode1d:360), which the strip read shares
-    const double act_b = din ? double(Mt * ibw * atb) / (8 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
+    const double act_b = din ? double(Mt * ibw * atb) / (8 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) / effr0 : 0.0;
     std::optional<double> req1;
     // the strip request time: cost2d in1_req_us (C_REQ1_ALONE + the in0 page's mean residual service at the in0
     // stream's rate, here the lower of the read rate and the compute's consumption rate) (N2, DESIGN §2.18)
@@ -2270,7 +2308,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double w = wdc.first / fk, door_cyc = wdc.second;
     const double p_act = double(sh * sw) * act_cyc / fk +
                          (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
-    const double rtt = dout ? C::RTT_W_DRAM_CYC : C::RTT_W_L1_CYC;
+    // KRN (DESIGN.md 2.41): a DRAM output goes posted; the writer's closing step is the fence (noc::fence_cyc over the
+    // banks of its Mt x pcn pages) in place of the last subblock's ack round trip
+    const double rtt = !dout ? C::RTT_W_L1_CYC
+                             : (out_posted() ? noc::fence_cyc(int(std::min<int64_t>(8, Mt * pcn))) : C::RTT_W_DRAM_CYC);
     // the kernel span from the last block's compute end: each subblock of the last block is packed at its share of the
     // block (+ the epilogue p_act) and written one at a time (w each); the DRAM doors' paced phase from the first
     // packed subblock; the closing ack one write round trip after the last subblock (rtt + C_WPG per page). Summed
@@ -2326,10 +2367,37 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
         const double third = il_door_measured() ? nbmax * noc::door_read_floor(double(w_tb))
                                                 : nbmax * (door_lat + FLc) / double(noc::DOOR_RD);
-        const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, third});
+        double Rb = std::max({ld.link * FLc, nbmax * door_cyc, third});  // (KRN RD1_IL / IL_DOORSLOT reprice it below)
         // each reader's own chain: nb blocks of (block issue IL_ISS0 + IL_ISS per request of the widest reader + one
         // round trip); a second lower bound on the read end (round 13)
-        const double chain = double(nb) * (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT);
+        double chain = double(nb) * (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT);
+        // KRN study hook IL_DOORSLOT=1: DOOR_RD slots per door (each NIU its own), not pooled per bank
+        const bool per_door = debug::get_or("IL_DOORSLOT", "0") == "1";
+        if (rd1_il_split() || per_door) {
+            // KRN RD1_IL: the same three bounds over the split requests (the busiest link in flits; per bank its
+            // channel time plus REQ_A_RD per extra request; its door slots, each request held door_lat + its own
+            // flits) and the reader chain with its split pieces (each further piece at RD1_WS cycles when set, else a
+            // full IL_ISS)
+            double slot = 0.0, ch = 0.0;
+            for (size_t b = 0; b < 8; ++b) {
+                if (per_door) {
+                    const double r0 = ld.nreq[b] - ld.nreq1[b], f0 = ld.nfl[b] - ld.nfl1[b];
+                    slot = std::max({slot, (r0 * door_lat + f0) / double(noc::DOOR_RD),
+                                     (ld.nreq1[b] * door_lat + ld.nfl1[b]) / double(noc::DOOR_RD)});
+                } else {
+                    slot = std::max(slot, (ld.nreq[b] * door_lat + ld.nfl[b]) / double(noc::DOOR_RD));
+                }
+                // REQ_A_RD 0.5 per extra request (MEAS_dm s10.6, §2.25)
+                ch = std::max(ch, ld.bank[b] * door_cyc + (ld.nreq[b] - ld.bank[b]) * 0.5);
+            }
+            Rb = std::max({ld.link_fl, ch, slot});
+            const double ws = rd1_ws() >= 0.0 ? rd1_ws() : IL_ISS;
+            double row = 0.0;
+            for (const auto& [cols, xs] : ld.rrow) {
+                row = std::max(row, IL_ISS * cols + ws * xs);
+            }
+            chain = double(nb) * (IL_ISS0 + double(ibw) * row + IL_RT);
+        }
         // DBK (a): T1 = one reader block, only where a reader reads a cross bank on NoC1 and the order is 0 or 1
         if (ld.xr && il_order(nslot0) < 2 && il_a_enabled()) {
             il_T1 = (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT) / fk;

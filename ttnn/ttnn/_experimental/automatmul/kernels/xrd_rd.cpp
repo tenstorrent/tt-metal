@@ -10,6 +10,7 @@
 #include "api/debug/kernel_profiler.hpp"
 #define XRD_DATAFLOW
 #include "xrd_common.h"
+#include "amm_rd1.h"  // KRN: NoC1 DRAM reads <= 1 KiB per command (snd0 can put this reader on NoC1)
 
 using namespace xrd;
 #ifdef XRD_DBG_NOARR  // debug only: do not wait for arrivals (wrong results; isolates a hang)
@@ -112,14 +113,14 @@ void kernel_main() {
             Cur c2 = cur;
             for (uint32_t b = 0; b < B; ++b, pslot += PKT) {
                 const uint32_t q = pph + c2.pg();
-                noc_async_read(pb[q & 7] + (q >> 3) * TB, pslot, PKT);  // bank pair: one 4 KB read
+                amm_dram_read(pb[q & 7] + (q >> 3) * TB, pslot, PKT);  // one 4 KB read (NoC1: 1 KiB pieces)
                 c2.adv();
             }
             if (k > 0) {
                 uint32_t rslot = rbase + (jr % NG) * GB;
                 for (uint32_t b = 0; b < B; ++b, rslot += PKT) {
                     const uint32_t q = rph + cur.pg();
-                    noc_async_read(rb[q & 7] + (q >> 3) * TB, rslot, PKT);
+                    amm_dram_read(rb[q & 7] + (q >> 3) * TB, rslot, PKT);
                     cur.adv();
                 }
                 ++jr;

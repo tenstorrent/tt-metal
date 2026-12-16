@@ -27,6 +27,13 @@
 #include "xag_common.h"
 
 using namespace tt::tt_fabric::linear::experimental;
+// KRN (DESIGN.md 2.41, the collectives fix): AMM_OUT_POSTED (host: always, G is DRAM interleaved) writes the local copy
+// (LOCAL_COPY, block 0 of G) posted through amm_fence (amm_ow_fence.h, NOC_UNICAST_WRITE_VC: one VC for every bank) and
+// completes it with the fence before the kernel ends; a ring slot is reused once both its fabric send (non-posted
+// counter) and its local-copy pages (posted counter) have left L1. The fabric sends are not DRAM writes of this die.
+#ifdef AMM_OUT_POSTED
+#include "amm_ow_fence.h"
+#endif
 using namespace xag;
 
 void kernel_main() {
@@ -34,6 +41,9 @@ void kernel_main() {
     const uint32_t g_addr = get_arg_val<uint32_t>(1);
     const uint32_t arr_addr = get_arg_val<uint32_t>(2);
     const uint32_t ring = get_write_ptr(RING_CB);  // fresh program: the CB's base
+#ifdef AMM_OUT_POSTED
+    AmmOwFence amm_fence;
+#endif
     const uint32_t probe_delay = get_arg_val<uint32_t>(3);  // probe: RISC wait cycles per packet (sender slack)
     const uint32_t rdy_addr = get_arg_val<uint32_t>(4);
     const uint32_t rdy_x = get_arg_val<uint32_t>(5);
@@ -261,6 +271,12 @@ void kernel_main() {
         auto sent_ge = [](uint32_t tgt) {
             return static_cast<int32_t>(NOC_STATUS_READ_REG(noc_index, NIU_MST_NONPOSTED_WR_REQ_SENT) - tgt) >= 0;
         };
+#ifdef AMM_OUT_POSTED
+        uint32_t sent_tgtp[4] = {0, 0, 0, 0};  // the same for the posted local-copy pages (NIU "posted writes sent")
+        auto sent_gep = [](uint32_t tgt) {
+            return static_cast<int32_t>(NOC_STATUS_READ_REG(noc_index, NIU_MST_POSTED_WR_REQ_SENT) - tgt) >= 0;
+        };
+#endif
         noc_async_writes_flushed();  // the ready increment has left
         for (uint32_t j = 0; j < NSEQ; ++j) {
             if (j == SEQ_PHB) {
@@ -277,6 +293,10 @@ void kernel_main() {
             if (j >= 2) {
                 while (!sent_ge(sent_tgt[(j - 2) & 3])) {
                 }
+#ifdef AMM_OUT_POSTED
+                while (!sent_gep(sent_tgtp[(j - 2) & 3])) {
+                }
+#endif
                 *freed = j - 1;
             }
             // the two destination pages (words 2 / 3 of the slot) -> the header's scatter addresses (offset 0 of the
@@ -294,11 +314,20 @@ void kernel_main() {
             conn.send_payload_flush_non_blocking_from_address(slot + POFF - HSZ, HSZ + PKT);
             if constexpr (LOCAL_COPY) {
                 if (lc[0] != 0xffffffffu) {
+#ifdef AMM_OUT_POSTED
+                    amm_fence.write(slot + POFF, page_noc(g_addr, lc[0], noc_index), TB, lc[0] & 7u, NOC_UNICAST_WRITE_VC);
+                    amm_fence.write(slot + POFF + TB, page_noc(g_addr, lc[1], noc_index), TB, lc[1] & 7u,
+                                    NOC_UNICAST_WRITE_VC);
+#else
                     noc_async_write(slot + POFF, page_noc(g_addr, lc[0], noc_index), TB);
                     noc_async_write(slot + POFF + TB, page_noc(g_addr, lc[1], noc_index), TB);
+#endif
                 }
             }
             sent_tgt[j & 3] = noc_nonposted_writes_num_issued[noc_index];
+#ifdef AMM_OUT_POSTED
+            sent_tgtp[j & 3] = noc_posted_writes_num_issued[noc_index];
+#endif
             slot += SLOT;
             if (slot == ring_end) {
                 slot = ring;
@@ -308,6 +337,9 @@ void kernel_main() {
             }
         }
         noc_async_writes_flushed();
+#ifdef AMM_OUT_POSTED
+        noc_async_posted_writes_flushed();
+#endif
         *freed = NSEQ;
     }
 #endif
@@ -342,6 +374,9 @@ void kernel_main() {
     *arr = 0;
 #ifndef XAG_NOSEND
     conn.close();
+#endif
+#ifdef AMM_OUT_POSTED
+    amm_fence.finish((ring + 63u) & ~63u);  // KRN: the local copy in DRAM before the kernel ends (the ring is idle now)
 #endif
     noc_async_write_barrier();
     noc_async_atomic_barrier();

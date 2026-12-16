@@ -26,6 +26,7 @@
 #include "device/amm_hw.hpp"
 #include "device/amm_debug.hpp"
 #include "device/amm_guard.hpp"
+#include "device/amm_dram_audit.hpp"
 #include "device/arg_tables.hpp"
 #include "device/automatmul_device_operation.hpp"
 #include "device/ccl/ccl_program.hpp"
@@ -349,6 +350,12 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
         for (const auto& pd : ln.dies) {
             prim::guard::check_program(pd, g, "collective program");
         }
+    }
+    // KRN (DESIGN.md 2.41): the DRAM doors, the response-VC lock and the posted writes' fence on every die's program
+    // before launch, as native_create does for the matmul programs (always on; once per call signature, never on a
+    // cached launch). fabric: the routers' acked NoC1 DRAM writes count, so every NoC1 DRAM read must be <= 1 KiB
+    for (const auto& pd : ln.dies) {
+        prim::guard::dram::check_program(pd, prim::guard::dram::legacy_doors(), "collective program", /*fabric=*/true);
     }
     std::vector<prim::argtab::AddrSlot> slots;
     for (const auto& s : ln.slots) {

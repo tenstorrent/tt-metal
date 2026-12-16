@@ -48,6 +48,11 @@
 #else
 #define AMM_WVC(page) NOC_UNICAST_WRITE_VC
 #endif
+// AMM_OUT_POSTED (KRN, DESIGN.md 2.41; host: a DRAM interleaved output): the output (and ROWS_HALF_ZERO's zero halves)
+// goes posted through amm_ow_fence.h, finished before the slots are popped
+#ifdef AMM_OUT_POSTED
+#include "amm_ow_fence.h"
+#endif
 
 void kernel_main() {
     constexpr uint32_t cb_in0 = get_compile_time_arg_val(0);
@@ -388,6 +393,12 @@ void kernel_main() {
 #endif
         const uint32_t nt = m_r * ow;
         uint32_t t = 0;
+#ifdef AMM_OUT_POSTED
+        AmmOwFence fence;
+#define AMM_OW_W(src, dst, bytes, page) fence.write(src, dst, bytes, (page) % NUM_DRAM_BANKS, AMM_WVC(page))
+#else
+#define AMM_OW_W(src, dst, bytes, page) noc_async_write(src, dst, bytes, noc_index, AMM_WVC(page))
+#endif
         for (uint32_t m = 0; m < m_r; ++m) {
             for (uint32_t n = 0; n < ow; ++n) {
                 cb_wait_front(cb_out, t + 1);
@@ -397,12 +408,7 @@ void kernel_main() {
                     // output tile
                     const uint32_t u = mt0 + m;
                     const uint32_t opg = (u >> 1) * Nt_out + AMM_OCOL(oc0 + n);
-                    noc_async_write(
-                        get_read_ptr(cb_out) + t * otb,
-                        s_out.get_noc_addr(opg, (u & 1) * otb),
-                        otb,
-                        noc_index,
-                        AMM_WVC(opg));
+                    AMM_OW_W(get_read_ptr(cb_out) + t * otb, s_out.get_noc_addr(opg, (u & 1) * otb), otb, opg);
 #ifdef ROWS_HALF_ZERO
                     {
                         // BANDS on a 32-row-tile input with M <= 16 (only unit 0): the tile's other half (faces 2-3,
@@ -410,7 +416,7 @@ void kernel_main() {
                         constexpr uint32_t zs = MEM_ZEROS_SIZE < 1024 ? MEM_ZEROS_SIZE : 1024;
                         const uint64_t zdst = s_out.get_noc_addr(opg, ((u & 1) ^ 1) * otb);
                         for (uint32_t z = 0; z < otb; z += zs) {
-                            noc_async_write(MEM_ZEROS_BASE, zdst + z, zs, noc_index, AMM_WVC(opg));
+                            AMM_OW_W(MEM_ZEROS_BASE, zdst + z, zs, opg);
                         }
                     }
 #endif
@@ -418,8 +424,12 @@ void kernel_main() {
 #ifdef AMM_OUT_WVC
                     {
                         const uint32_t opg = (mt0 + m) * Nt_out + AMM_OCOL(oc0 + n);
-                        noc_async_write(get_read_ptr(cb_out) + t * otb, s_out.get_noc_addr(opg), otb, noc_index,
-                                        AMM_WVC(opg));
+                        AMM_OW_W(get_read_ptr(cb_out) + t * otb, s_out.get_noc_addr(opg), otb, opg);
+                    }
+#elif defined(AMM_OUT_POSTED)
+                    {
+                        const uint32_t opg = (mt0 + m) * Nt_out + AMM_OCOL(oc0 + n);
+                        AMM_OW_W(get_read_ptr(cb_out) + t * otb, s_out.get_noc_addr(opg), otb, opg);
                     }
 #else
                     noc_async_write_page((mt0 + m) * Nt_out + AMM_OCOL(oc0 + n), s_out, get_read_ptr(cb_out) + t * otb);
@@ -429,6 +439,10 @@ void kernel_main() {
                 ++t;
             }
         }
+#ifdef AMM_OUT_POSTED
+        fence.finish(get_read_ptr(cb_out));  // flushed first: the slots' data has left, the fence reads land there
+#endif
+#undef AMM_OW_W
         noc_async_write_barrier();
         cb_pop_front(cb_out, nt);
     }

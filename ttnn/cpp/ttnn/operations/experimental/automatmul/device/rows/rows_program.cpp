@@ -14,6 +14,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "../amm_hw.hpp"
+#include "../amm_lock_scheme.hpp"
 #include "../bands/bands_geometry.hpp"
 
 namespace ttnn::experimental::prim::automatmul::rows {
@@ -339,6 +340,9 @@ RowsProgram build_rows_program(
             k.defines.emplace_back("AMM_OUT_PAIR", "1");
         }
         k.defines.emplace_back("ACT_RA", std::to_string(cfg.act_ra));
+        if (!io.out_l1 && !io.out_sharded && out_posted()) {  // KRN (DESIGN.md 2.41): posted output, own fence
+            k.defines.emplace_back("AMM_OUT_POSTED", "1");
+        }
         k.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = p.anoc};
         pd.kernels.push_back(std::move(k));
     }

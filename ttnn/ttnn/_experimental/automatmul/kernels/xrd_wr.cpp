@@ -22,6 +22,13 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_utils.hpp"
 #define XRD_DATAFLOW
 #include "xrd_common.h"
+// KRN (DESIGN.md 2.41, the collectives fix): AMM_OUT_POSTED (host: always, the output is DRAM interleaved) writes the
+// last stage's output pairs posted through amm_fence (amm_ow_fence.h, NOC_UNICAST_WRITE_VC) and fences them before the
+// kernel ends; a cb_o pair is popped once its fabric send (non-posted counter) and its output write (posted counter)
+// have left L1. The fabric sends are not DRAM writes of this die.
+#ifdef AMM_OUT_POSTED
+#include "amm_ow_fence.h"
+#endif
 
 using namespace tt::tt_fabric::linear::experimental;
 using namespace xrd;
@@ -80,14 +87,23 @@ void kernel_main() {
     const uint32_t obase = get_read_ptr(CB_O);  // fresh program: the CB's base
     // NoC write-request count (this RISC's NIU "non-posted writes sent") that marks packet j's writes as gone
     uint32_t sent_tgt[4] = {0, 0, 0, 0};
-    auto sent_ge = [](uint32_t tgt) {
-        return static_cast<int32_t>(NOC_STATUS_READ_REG(noc_index, NIU_MST_NONPOSTED_WR_REQ_SENT) - tgt) >= 0;
+#ifdef AMM_OUT_POSTED
+    AmmOwFence amm_fence;
+    uint32_t sent_tgtp[4] = {0, 0, 0, 0};  // the same for the posted output writes (NIU "posted writes sent")
+    auto sent_ge = [&](uint32_t k) {
+        return static_cast<int32_t>(NOC_STATUS_READ_REG(noc_index, NIU_MST_NONPOSTED_WR_REQ_SENT) - sent_tgt[k]) >= 0 &&
+               static_cast<int32_t>(NOC_STATUS_READ_REG(noc_index, NIU_MST_POSTED_WR_REQ_SENT) - sent_tgtp[k]) >= 0;
     };
+#else
+    auto sent_ge = [&](uint32_t k) {
+        return static_cast<int32_t>(NOC_STATUS_READ_REG(noc_index, NIU_MST_NONPOSTED_WR_REQ_SENT) - sent_tgt[k]) >= 0;
+    };
+#endif
     uint32_t j = 0, popped = 0;
     [[maybe_unused]] uint32_t w_cb = 0, w_slot = 0, w_sent = 0;  // XRD_ACCT: blocked on cb_o, router slots, NIU
     auto pop_to = [&](uint32_t upto) {  // pop packets < upto once their writes have left L1
         while (popped < upto) {
-            XWAIT(w_sent, while (!sent_ge(sent_tgt[popped & 3])){})
+            XWAIT(w_sent, while (!sent_ge(popped & 3)){})
             cb_pop_front(CB_O, 2);
             ++popped;
         }
@@ -134,9 +150,16 @@ void kernel_main() {
                 conn.send_payload_flush_non_blocking_from_address(reinterpret_cast<uint32_t>(h), HSZ);
             } else {
                 const uint32_t q = RS_OFF + cur.pg();
+#ifdef AMM_OUT_POSTED
+                amm_fence.write(src, ob[q & 7] + (q >> 3) * TB, PKT, q & 7u, NOC_UNICAST_WRITE_VC);
+#else
                 noc_async_write(src, ob[q & 7] + (q >> 3) * TB, PKT);
+#endif
             }
             sent_tgt[j & 3] = noc_nonposted_writes_num_issued[noc_index];
+#ifdef AMM_OUT_POSTED
+            sent_tgtp[j & 3] = noc_posted_writes_num_issued[noc_index];
+#endif
             cur.adv();
         }
 #ifdef XRD_ACCT
@@ -149,6 +172,9 @@ void kernel_main() {
     DeviceTimestampedData("XD_SENT", j);
     noc_async_write_barrier();
     pop_to(j);
+#ifdef AMM_OUT_POSTED
+    amm_fence.finish((obase + 63u) & ~63u);  // KRN: every pair popped (the compute is done): cb_o takes the fence reads
+#endif
     conn.close();
     noc_async_write_barrier();
     noc_async_atomic_barrier();
