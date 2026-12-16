@@ -9,6 +9,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
 
 // Token-major gates. g and beta arrive as the model produces them, [B, T, HV] TILE in fp32 or bf16: source tile
 // (b, rt, ht) holds tokens rt*32.. of heads ht*32... The compute consumes, per (head, chunk), Ct fp32 tiles whose
@@ -70,8 +71,8 @@ __attribute__((noinline)) static void settle(
     invalidate_l1_cache();
     for (uint32_t r = 0; r < Ct; r++) {
         const uint32_t tok0 = (c * Ct + r) * 32;
-        volatile tt_l1_ptr uint32_t* w32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + r * page_bytes);
-        volatile tt_l1_ptr uint16_t* w16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base + r * page_bytes);
+        const CoreLocalMem<volatile uint32_t> w32(base + r * page_bytes);
+        const CoreLocalMem<volatile uint16_t> w16(base + r * page_bytes);
         uint32_t col[32];
         for (uint32_t i = 0; i < 32; i++) {
             const uint32_t idx = col_j + (i >> 4) * 512 + (i & 15) * 16;

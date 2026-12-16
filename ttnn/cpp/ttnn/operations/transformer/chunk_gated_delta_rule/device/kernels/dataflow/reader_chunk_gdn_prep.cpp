@@ -12,6 +12,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #if defined(GDN_FUSED_PRODUCER)
 #include "chunk_gdn_fused_map.hpp"
@@ -224,15 +225,13 @@ void kernel_main() {
     };
     auto fill_constants = [&]() {
         const uint32_t ones_face = ones.get_write_ptr();
-        volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ones_face);
+        const CoreLocalMem<volatile uint32_t> w(ones_face);
         for (uint32_t i = 0; i < kFaceWords; i++) {
             w[i] = kOne;
         }
         for (uint32_t t = 0; t < Ct; t++) {
-            volatile tt_l1_ptr uint32_t* e =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(eye.get_write_ptr() + (t * Ct + t) * tb_f);
-            volatile tt_l1_ptr uint32_t* l =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tril.get_write_ptr() + (t * Ct + t) * tb_f);
+            const CoreLocalMem<volatile uint32_t> e(eye.get_write_ptr() + (t * Ct + t) * tb_f);
+            const CoreLocalMem<volatile uint32_t> l(tril.get_write_ptr() + (t * Ct + t) * tb_f);
             for (uint32_t f = 0; f < 4 * kFaceWords; f += 3 * kFaceWords) {  // faces 0 and 3
                 for (uint32_t r = 0; r < 16; r++) {
                     e[f + r * 17] = kOne;
