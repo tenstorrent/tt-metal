@@ -108,3 +108,33 @@ Next (in order)
    21:30 PST for any device job; removals under the rule of message id 5106), ledger #10871, #10859, #10854.
 - The two ROWS notes and the o948 progress line of this run carry a stamp about 10 min ahead (17:12 / 17:14 PST; sent 17:01 PST).
 - Wake: `bash tt-project/t1940/probe1940.sh 1797387300` (tail decode pulled and measured, watcher ended, or 18:15 PST).
+
+## State 17:26 PST 12-15 (run 7728, after its 3rd compaction)
+
+Decided in this run (updates of 17:20 and 17:25 PST):
+- Recipe length: 10 s (243 frames). The 5 s twin has no still window: its quietest 28 frames (96:124) have motion
+  sweater 3.32 / mouth 3.95 (d2 2.000 / 1.613), the 10 s end pose 215:243 has motion 1.51 / 0.66 (d2 0.978 / 0.398).
+  Tool: `slide1940.py <clip> [step]`.
+- Full decode of the device latents stays on yyz2-c31u02 (chain of run 7720 queues it behind the tail decode): the rig of
+  task 1895 on yyz2-d26u08 is the Flash author's own code with a directory-format VAE and no ComfyUI tree, so
+  `bean/xdec1940.py` cannot run from it as it is, and nothing may be installed on that box.
+- Recipe runs on yyz2-c21u08 host cores after task 1895's render (pid 2093622) ends (about 18:35 PST). One copy of the
+  low-step file there: `/mnt/raid/smarton/fasth3-t1936/v1t.safetensors`. Text conditioning computed once on yyz2-c31u02
+  (cond-p1.pt at 896x512 keyframes, cond-p2.pt at 1344x768), carried over blx04. c21u08 disk never under 175 G free.
+- Cost basis (task 1495, yyz2-d26u08, 24 threads fp32): small forward 4,503-5,060 s, full forward 20,177-21,226 s.
+  3 small + 1 full is about 9.6 h: small pass done about 23:00 PST, full forward about 04:00-04:45 PST 12-16, end-pose
+  decode row about 05:00-05:30 PST, full clip about 07:00 PST.
+- Served low-step file v1t (`/home/sulphur/models/v1/v1t.safetensors` on blx04) carries NO `source_inference_contract`
+  metadata (keys: shape_merge_*, description, format): it is a plain file, so the tree's non-PDD schedule applies.
+  `sig1940.py` (prints the served sigma grids from the tree's own code) must take the non-PDD branch: not done yet.
+- Extracted from the served commit ba296b215de6 into /home/smarton/fasth3/data/t1940/: comfy_h3-ba296.py, sched-ba296.py,
+  policy-ba296.py, pipe-ba296.py.
+
+Exact next step:
+1. Read pipe-ba296.py `_build_schedulers` / `_refine_schedulers` non-PDD branch (lines 3118-3196), print the sigmas.
+2. Write `bean/ref1940.py` from `tt-project/t1495/ref1495.py` (fl2va conditioning with the same picture first and last,
+   Euler, device sigmas, device noise files, split attention on the full forward, block saves, no colour put-back).
+3. `bean/rig1940.sh`: commands `cond` (c31u02) and `rec` (c21u08), settable T / CPUS / THREADS.
+4. cond on c31u02 (cores 21-31,0,3; restartable 17:40-18:25 PST), stage venv + ComfyUI + VAEs + upscaler on c21u08
+   (ledger entry), `scale:` note, then start the recipe detached once pid 2093622 has ended.
+5. Free c31u02's disk (v1t 40 G and, after cond, the text encoder) to over 150 G; say the G in a ROWS note.
