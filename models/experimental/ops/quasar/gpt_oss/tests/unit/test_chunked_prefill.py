@@ -510,7 +510,13 @@ def test_quasar_chunked_sdpa_with_padded_tail_page_table(mesh_device):
     q_pt = torch.randn(B, nq, total_seq_len, D, dtype=torch.float32) * 0.5
     k_pt = torch.randn(B, nkv, total_seq_len, D, dtype=torch.float32) * 0.5
     v_pt = torch.randn(B, nkv, total_seq_len, D, dtype=torch.float32) * 0.5
-    ref = _reference_sdpa(q_pt[:, :, :valid_tokens, :], k_pt[:, :, :valid_tokens, :], v_pt[:, :, :valid_tokens, :])
+    ref = _reference_causal_sdpa(
+        q_pt[:, :, :valid_tokens, :],
+        k_pt[:, :, :valid_tokens, :],
+        v_pt[:, :, :valid_tokens, :],
+        sliding_window=None,
+        sinks=None,
+    )
 
     sdpa_cfg = ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=get_compute_grid_size(mesh_device),
