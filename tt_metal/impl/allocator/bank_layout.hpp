@@ -18,6 +18,9 @@ namespace tt::tt_metal {
 /// Not thread-safe: add_bank() must not run concurrently with any other method.
 class BankLayout {
 public:
+    /// Bank i on node {i, 0} for i in [0, num_banks), for a memory whose logical grid is one row, such as DRAM.
+    static BankLayout one_row(uint32_t num_banks);
+
     /// Records that node holds bank_id. Throws std::runtime_error if bank_id is already in the layout.
     void add_bank(uint32_t bank_id, NodeCoord node);
 

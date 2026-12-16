@@ -8,6 +8,14 @@
 
 namespace tt::tt_metal {
 
+BankLayout BankLayout::one_row(uint32_t num_banks) {
+    BankLayout layout;
+    for (uint32_t bank_id = 0; bank_id < num_banks; bank_id++) {
+        layout.add_bank(bank_id, NodeCoord{bank_id, 0});
+    }
+    return layout;
+}
+
 void BankLayout::add_bank(uint32_t bank_id, NodeCoord node) {
     const bool inserted = bank_to_node_.emplace(bank_id, node).second;
     TT_FATAL(inserted, "Bank {} is already on node {}", bank_id, bank_to_node_.at(bank_id).str());

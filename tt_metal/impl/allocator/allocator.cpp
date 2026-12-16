@@ -22,9 +22,9 @@
 #include "impl/allocator/bank_manager.hpp"
 #include "impl/allocator/bank_layout.hpp"
 #include "impl/allocator/banked_region.hpp"
+#include "impl/allocator/trace_region.hpp"
 #include <tt-metalium/vocabulary/node_coord.hpp>
 #include "impl/allocator/allocator_types.hpp"
-#include "impl/trace/trace_buffer.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "impl/allocator/allocator.hpp"
@@ -87,30 +87,17 @@ void AllocatorImpl::validate_bank_assignments() const {
 }
 
 void AllocatorImpl::init_one_bank_per_channel() {
-    // DRAM bank is between unreserved start and trace_region start: UNRESERVED | DRAM BANK | TRACE REGION
-    // trace_region_size is the TOTAL trace budget across all DRAM banks (not per-bank). Trace buffers are
-    // interleaved evenly across banks, so each bank reserves ceil(trace_region_size / num_banks). This is
-    // rounded up to a whole multiple of the max trace buffer page size (rather than just dram_alignment) so
-    // that the per-bank reservation always holds a whole number of trace pages: a trace whose total size fits
-    // the budget but whose pages skew onto a subset of banks (interleaving biases the leading pages toward the
-    // low banks) still fits per-bank. The aggregate reserved capacity (per_bank_trace_size * num_banks) is
-    // therefore >= trace_region_size.
-    DeviceAddr per_bank_trace_size = 0;
-    if (config_->trace_region_size > 0) {
-        per_bank_trace_size = round_up(
-            div_up(config_->trace_region_size, static_cast<size_t>(config_->num_dram_channels)), kMaxTraceBufPageSize);
-    }
-    DeviceAddr dram_bank_size = config_->dram_bank_size - config_->dram_unreserved_base - per_bank_trace_size;
+    // Each DRAM bank is UNRESERVED | DRAM | TRACE, with the trace region at the top.
+    const DeviceAddr per_bank_trace_size =
+        trace_region_size_per_bank(config_->trace_region_size, config_->num_dram_channels);
+    const DeviceAddr dram_bank_size = config_->dram_bank_size - config_->dram_unreserved_base - per_bank_trace_size;
     std::vector<int64_t> bank_offsets(config_->num_dram_channels);
     for (uint32_t channel_id = 0; channel_id < config_->num_dram_channels; channel_id++) {
         bank_offsets.at(channel_id) = static_cast<int32_t>(config_->dram_bank_offsets.at(channel_id));
     }
     // One bank per channel. The logical DRAM grid is one row, so channel c is the node {c, 0}. Storing the unused y
     // costs a few bytes per channel and lets DRAM share BankLayout with SRAM.
-    BankLayout dram_layout;
-    for (uint32_t bank_id = 0; bank_id < config_->num_dram_channels; bank_id++) {
-        dram_layout.add_bank(bank_id, NodeCoord{bank_id, 0});
-    }
+    BankLayout dram_layout = BankLayout::one_row(config_->num_dram_channels);
     set_region(
         BufferType::DRAM,
         BankedRegion{
@@ -124,8 +111,7 @@ void AllocatorImpl::init_one_bank_per_channel() {
                 config_->disable_interleaved),
             .layout = dram_layout,
         });
-    // Trace buffers are allocated in this region (top-down). Trace region is offset at dram_bank_size + UNRESERVED
-    // offset
+    // Trace buffers are allocated in this region (top-down).
     set_region(
         BufferType::TRACE,
         BankedRegion{
@@ -135,7 +121,7 @@ void AllocatorImpl::init_one_bank_per_channel() {
                 per_bank_trace_size,
                 config_->dram_alignment,
                 config_->dram_alignment,
-                dram_bank_size + config_->dram_unreserved_base,
+                config_->dram_unreserved_base + dram_bank_size,
                 config_->disable_interleaved),
             .layout = std::move(dram_layout),
         });
