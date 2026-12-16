@@ -43,5 +43,9 @@ No device job, no tree change, no push. CPU measures on yyz2-c31u02 only.
   no links, not a mount point, no process on it), ledger 10990 closed. Copies stay on the project host in
   /home/smarton/fasth3/data/t1959 (ledger 10991, ends 12-23).
 
+- Coordinator update of 05:02 PST: the device job on forwards, driver and prompt text (seeds 42-47, follow-up
+  23463 of task 1952) is queued as its own task; no job is proposed from here. The difference and the prompt clips
+  it could add went out as the note 'RECIPE:' (text in RECIPE-note.txt).
+
 ## Next
-Nothing left in this task. The settling device job is a follow-up for the coordinator (message id 5468).
+Nothing left in this task.
