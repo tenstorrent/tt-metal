@@ -339,3 +339,14 @@ def test_fast_reduce_nc_bf8b_partial_sums_cancel(device, preallocated):
 
     assert result.dtype == ttnn.bfloat8_b
     assert torch.equal(ttnn.to_torch(result).float(), torch.full((1, 1, 32, 32), 10.0))
+
+
+# With the default config a 16-bit DEST rounds each partial sum, and positive terms drift high (+14% at 256 terms).
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bfloat16", "bfloat8_b"])
+@pytest.mark.parametrize("n", [64, 256])
+def test_fast_reduce_nc_default_config_accumulates_in_fp32(device, n, dtype):
+    torch.manual_seed(0)
+    x = ttnn.from_torch(torch.rand(n, 1, 32, 32) + 1.0, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    exact = torch.sum(ttnn.to_torch(x).double(), dim=0, keepdim=True)
+    actual = ttnn.to_torch(ttnn.experimental.fast_reduce_nc(x, dims=[0])).double()
+    torch.testing.assert_close(actual, exact, rtol=1e-2, atol=0)

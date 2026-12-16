@@ -35,8 +35,7 @@ ttnn::Tensor fast_reduce_nc(
         compute_kernel_config,
         tt::tt_metal::MathFidelity::HiFi4,
         /*default_approx_mode=*/true,
-        /*default_fp32_acc=*/input.dtype() == tt::tt_metal::DataType::FLOAT32 ||
-            input.dtype() == tt::tt_metal::DataType::INT32);
+        /*default_fp32_acc=*/true);
 
     ttsl::SmallVector<int32_t> sorted_dims(dims.begin(), dims.end());
     std::sort(sorted_dims.begin(), sorted_dims.end());
