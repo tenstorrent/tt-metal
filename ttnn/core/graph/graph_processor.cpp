@@ -225,7 +225,10 @@ void GraphProcessor::set_pending_program_factory(std::string type, std::size_t i
 GraphProcessor::GraphProcessor(RunMode mode) : run_mode(mode) { GraphProcessor::begin_capture(mode); }
 
 void GraphProcessor::track_device(const tt::tt_metal::IDevice* device) {
-    if (device == nullptr) {
+    // A closed device has no allocator to read: Device::close resets it. Its programs can still be freed during the
+    // capture, after the device closed (by Python's garbage collector, say), and their circular-buffer deallocation
+    // reaches here with it.
+    if (device == nullptr || !device->is_initialized()) {
         return;
     }
     auto device_id = device->id();
