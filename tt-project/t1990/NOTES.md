@@ -82,3 +82,6 @@ the clip is > 0.05 s slower.
 - Code: t1990-land c24324150f4f adds EROS_MAX_V1_TURBO_MYSTIC_025 (8,8,3,lcm) + the three wording cuts (12 lines net). CPU tests `ttp checks --tests` running (t1990-tests). Pair 08 in private/audio-pass2, INDEX updated.
 - Next: tests pass -> plain `ttp checks` -> ponytail review -> ttp push --detach -> landed note -> sulphur note -> final ROWS note by 14:00 PST.
 - 13:55 PST: final ROWS note posted (Mystic marked landing-pending). CPU tests 57 passed (direct, build 0427085a3a1a; `ttp checks --tests` failed on host python without numpy). ponytail pass on c24324150f4f. t1990-checks (plain ttp checks) running; rc state/runs/8080/t1990-checks.rc. Next: rc 0 -> push.sh (ttp push --detach in t1990-land) -> `landed:` note -> sulphur note (3 points, commit, off key) -> result.json.
+
+## 13:45 PST 12-16: pushed c24324150f4f
+- ttp push: c24324150f4f on ltx-rt (checks rc 0). landed note sent; sulphur note aa9fef5973a7bcf8 (3 points; serve lines lack 3f5b/8f14/c243; off key MINIMAX_H3_REFINE_SOUND=off). Done.
