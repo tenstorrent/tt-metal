@@ -138,8 +138,7 @@ def _fake_keyframe_pipeline():
 
 
 def _rows(fake, *reds, size=(32, 16)):
-    pictures = pm.request_pictures([_keyframe(red, size) for red in reds], None)
-    return pm.MiniMaxH3Pipeline._encode_request_keyframes(fake, *pictures)
+    return pm.MiniMaxH3Pipeline._encode_request_keyframes(fake, [_keyframe(red, size) for red in reds])
 
 
 def test_a_repeated_set_of_keyframes_runs_one_encode(monkeypatch):

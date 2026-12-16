@@ -951,37 +951,6 @@ def test_the_request_noise_is_drawn_on_the_host_while_the_prompt_is_encoded(monk
     assert torch.equal(lowres[2]["audio"][voice_rows:], audio)
 
 
-@pytest.mark.parametrize("last_frame", [False, True])
-def test_the_pictures_are_shrunk_on_the_host_while_the_prompt_is_encoded(monkeypatch, last_frame):
-    """The low-res copies of a request's keyframes, and the key their encode is kept under, hang on the pictures
-    alone. Neither waits for the prompt encode: a host thread makes both while the encoder holds the mesh, and the
-    one encode takes the canvas keyframes and then their copies."""
-    made, threads, waited = threading.Event(), [], []
-    pictures, encode = pipeline_minimax_h3.request_pictures, MiniMaxH3Pipeline._encode_request_prompt
-
-    def request_pictures(keyframes, small):
-        threads.append(threading.current_thread())
-        try:
-            return pictures(keyframes, small)
-        finally:
-            made.set()
-
-    def encode_prompt(self, *args):
-        # The encode waits for the copies: ones made only after it, on this thread, never come.
-        waited.append(made.wait(60))
-        return encode(self, *args)
-
-    monkeypatch.setattr(pipeline_minimax_h3, "request_pictures", request_pictures)
-    monkeypatch.setattr(MiniMaxH3Pipeline, "_encode_request_prompt", encode_prompt)
-    asked = {LOWRES_STEPS_ENV: "2", LOWRES_SCALE_ENV: "2/3"}
-    encoded, _stages, _draws = _frame_request(monkeypatch, asked, last_frame)
-    frames = 1 + last_frame
-
-    assert waited == [True]
-    assert len(threads) == 1 and threading.current_thread() not in threads
-    assert encoded == [[(1344, 768)] * frames + [(896, 512)] * frames]
-
-
 def _refine_draws(monkeypatch) -> list:
     """The refine-noise draws of the requests that follow: the latent shape each one asked for."""
     draws, draw = [], MiniMaxH3Pipeline._refine_noise
