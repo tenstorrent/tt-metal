@@ -68,3 +68,29 @@ State at 12:50 PST 12-16 (run 8054).
   ROWS.txt and INDEX.txt), then `ttp note "ROWS mallow all ..."` and `ttp obligation receipt o1078 "<evidence>"`.
 - arms.tsv: box and job columns set by hand for f (blx04, 193) and h (yyz2-c21u08, 309): fix h's job id if the chain resubmits.
 - Orders: o1079 = Flash arm added (fl6). o1080 and o1077 are other tasks' work: nothing changed here.
+
+## State of 13:48 PST 12-16 (run 8054, hand-off `waiting`)
+
+- Delivered in `/home/smarton/relayer-momo/mallow/`: arms a to f (mp4, wav, png each), ROWS.txt, INDEX.txt.
+- Console (arm g): the one allowed request is sent and the clip is fetched:
+  `/home/smarton/fasth3/data/t2001/out/console/clip-console-s42.mp4`, Console job
+  `c35cbaef-ea9a-439a-8655-9b02708a62a5`. **No second request to Console.** Not read yet: the reader host
+  yyz2-c31u02 has had no route since about 13:32 PST (the loopback forward refuses).
+- Flash (arm h): broker job 309 on yyz2-c21u08 failed after 181 s in the audio decode:
+  `Kernel file models/tt_dit/layers/kernels/aa_snake_reader.cpp doesn't exist in any of the searched paths!`
+  The fault is in `run2001c.sh` (the lane job's working directory has no `models/`; `run2001.sh` on blx04 runs from
+  `$Q/cwd`, where it resolves). The lane chain had sent a second job, 311, with the same script before the route
+  went down: it fails the same way; its files stay in the lane folder. I stopped the lane chain (my pid 4099722).
+  The failed job's files are in `/home/smarton/fasth3/data/t2001/out/fl/c21-309/`.
+- Flash resent to blx04 (the route to the lane box is down): detached chain `t2001-chain4`
+  (`chain4-2001.sh`, label J4, one job, `fl:fl6:42`); at 13:46 PST it waited at the occupancy check (a live
+  realtime stream of sulphur on blx04). rc file: `tt-project/state/runs/8054/t2001-chain4.rc`;
+  steps in `/home/smarton/fasth3/data/t2001/chain-steps.log`; done marker `out/fl/done-fl6-s42.json`.
+- Next step: when the chain has ended and yyz2-c31u02 answers: put J4's broker job id into line h of `arms.tsv`,
+  `python3 -I tt-project/t2001/deliver2001.py` (delivers g and h, rewrites ROWS.txt and INDEX.txt), check both
+  lines and the INDEX wording for Flash (form, `H3_SOL_ATTN=0`, box, job), then
+  `ttp note "ROWS mallow all ..."`, `ttp obligation receipt o1078 "<evidence>"`,
+  `bin/fasth3-box-hours add` for jobs 309/311 (yyz2-c21u08) and J4 (blx04) if the chains did not add them,
+  and name or remove the lane folder `/mnt/raid/smarton/fasth3-c21u08/t2001/`.
+- If run2001c.sh is used again: give the lane job a working directory where `models/` resolves to
+  `/mnt/raid/smarton/fasth3-c21u08/t2001/trees/c3aa12b56948/models`.

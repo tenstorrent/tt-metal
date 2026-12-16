@@ -11,4 +11,4 @@ d-lightx2v-4	lx4	lx	npy	blx04	-	c3aa12b56948	base H3 + LightX2V first+last adapt
 e-hyperflow-8	hf8	hf	npy	blx04	-	c3aa12b56948	base H3 + HyperFlow adapter	8 forwards	-
 f-h3-full-50	full50	base	npy	blx04	193	c3aa12b56948	base H3	50 steps (49 forwards)	no step cache
 g-console-lightx2v	console	console	mp4	TT Console	c35cbaef-ea9a-439a-8655-9b02708a62a5	none	TT Console model tenstorrent/minimax-h3-fl2va-lightx2v	Console's own (not set by the request)	one request, same prompt, pictures, seed 42, duration 10; the file is what Console returned
-h-flash-6	fl6	fl	npy	yyz2-c21u08	309	c3aa12b56948	HyperFlow Flash	6 Euler forwards, one pass, full size	as served (mode h3-hyperflow-flash, web default quality "high")
+h-flash-6	fl6	fl	npy	blx04	-	c3aa12b56948	HyperFlow Flash	6 Euler forwards, one pass, full size	as served (mode h3-hyperflow-flash, web default quality "high")
