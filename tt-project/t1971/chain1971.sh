@@ -1,6 +1,6 @@
 #!/bin/bash
-# Task 1971 chain on the project host: bash chain1971.sh <name> <job>:<tries> ...
-# A step is one job of drive1971.py (j1..j5; run1971.sh, both sides of every pair in the job). It is sent again as
+# Task 1971 chain on the project host: bash chain1971.sh <name> <job>:<tries>[:<HHMM due>] ...
+# A step is one job of drive1971.py (j1..j8; run1971.sh, both sides of every pair in the job). It is sent again as
 # <job>-<next try>, into the same out/<job> folder (the cells that ended are skipped), while its job ends with 7
 # (stopped for a user's job or out of time), at most <tries> times.
 # Jobs go through the blx04 broker by blx04-submit.sh, one at a time, each ending by itself inside 600 s.
@@ -14,7 +14,9 @@ CHAIN_BOX=blx04; CHAIN_TASK=1971
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 R=0; trap 'echo $R > "$M"' EXIT
 for step in "$@"; do
-  IFS=: read -r L TRIES <<< "$step"
+  IFS=: read -r L TRIES DUE <<< "$step"
+  # <job>:<tries>:<HHMM>: the step's promised time for blx04's order among FastH3's waiting chains (fasth3-blx04-last-resort)
+  [ -z "$DUE" ] || export FASTH3_BLX04_DUE=${DUE:0:2}:${DUE:2:2}
   ok=6
   for t in $(seq 1 "$TRIES"); do
     SPEC=$D/job-$L-$t.spec

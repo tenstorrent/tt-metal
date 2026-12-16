@@ -1,5 +1,5 @@
 # Task 1971 box driver: ErosMax fast (v1t), 1344x768, serving's 2048-row ladder, the long prompt. One process runs
-# the cells of the job T1971_JOB names (j1..j5, JOBS below), in order; a cell whose done-<cell> file is in the output
+# the cells of the job T1971_JOB names (j1..j8, JOBS below), in order; a cell whose done-<cell> file is in the output
 # root is skipped, so a job that was cut is sent again under the same job name.
 # A cell is one request serving sends: length, recipe (RECIPES: small forwards + learned upscale + full forwards),
 # pictures (req: fl first + last, st start only, tx none) and the request env serving sends for it (request_env).
@@ -65,6 +65,9 @@ RECIPES = {
     "e31": {"sampler": "euler", "stages": [3, 1], "steps": 4, "clip_s": 6.5},
     "l83": {"sampler": "lcm", "stages": [8, 3], "steps": 9, "clip_s": 14.0},
     "l43": {"sampler": "lcm", "stages": [4, 3], "steps": 5, "clip_s": 11.5},
+    # update 09:04 PST 12-16 (web default forwards): fewer forwards beside 8 + 3, steps = small + 1 as for l83 and l43
+    "l62": {"sampler": "lcm", "stages": [6, 2], "steps": 7, "clip_s": 11.0},
+    "l42": {"sampler": "lcm", "stages": [4, 2], "steps": 5, "clip_s": 9.5},
     # a stream's text clip today: one pass of 4 at full size, the worker's sampler (Euler); serving sends
     # LOWRES_STEPS=0 (LOWRES_OFF_CELLS, h3.py:367, 945) and steps = forwards + 1 (job_steps, h3.py:575)
     "p4": {"sampler": None, "stages": [0, 4], "steps": 5, "clip_s": 10.5},
@@ -165,6 +168,16 @@ JOBS = {
     "j6": [
         _cell("st10r", 10, "l83", "st", "0", export=False, sides=("on", "off")),
         _cell("tx10r", 10, "l83", "tx", "1", export=False, extra=DENSE, sides=("on", "off")),
+    ],
+    # j1 (job 067) ran fl10, the web default, switch off first: the same cell switch on first, seconds only
+    "j7": [
+        _cell("fl10r", 10, "l83", "fl", "1", export=False, sides=("on", "off")),
+    ],
+    # web default forwards: 6 + 2 and 4 + 2 LCM, switch off, fl10's seeds, noise and pictures (its off arm is the
+    # 8 + 3 these are read against: job 067)
+    "j8": [
+        _cell("w62a", 10, "l62", "fl", "1", pair=False),
+        _cell("w42a", 10, "l42", "fl", "1", pair=False),
     ],
 }
 
