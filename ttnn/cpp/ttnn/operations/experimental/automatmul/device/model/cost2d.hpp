@@ -172,6 +172,17 @@ struct Chunk {
 std::optional<std::pair<double, Chunk>> plan_batched(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
     std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw);
+// NWT R1: sparse_matmul's item space (DESIGN §2.41 R1). items: T (b-sparse: in0 batches x E; a-sparse / both: the
+// mask's entries; indexed: k); nnz: the active items when the caller gives ttnn's nnz (0: unknown, priced at T, an upper
+// bound); zero_fill: an expanded output (inactive slots written as zeros); mask_pages / page_bytes: the mask's (or the
+// index row's) ROW_MAJOR pages.
+struct SparseShape {
+    uint32_t items = 0, nnz = 0, mask_pages = 1, page_bytes = 0;
+    bool zero_fill = false;
+};
+std::optional<std::pair<double, Chunk>> plan_sparse(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, const SparseShape& sp, const std::string& dtype, const std::string& fid,
+    Io io, std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw);
 // _cost2d.plan (and _mm2d.plan_2d's call): -> (t_us, chunks) or nullopt
 std::optional<std::pair<double, std::vector<Chunk>>> plan(
     uint32_t K, uint32_t N, uint32_t M, const std::string& dtype, const std::string& fid, Io io,

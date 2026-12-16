@@ -7650,6 +7650,60 @@ an entry in KRN's `amm_dram_audit.hpp` table and must audit clean.
   M 32 K 2880 N 23552 bf4 BANDS 78.045 vs 78.008 us untransposed; M 1024 K 2880 N 5760 2D 220.2 vs 213.4 us).
 - Tests: `test_automatmul_io.py::test_io_transpose_tile` (DRAM WIDTH_SHARDED bf4 as gpt-oss, strips, ROWS, tile by
   tile, L1, [N, K] + transpose_b, batched; forced BANDS / 1D / 2D / ROWS; nothing converted).
+- Device job: exabox 285788 (QB2, ibw15; `qwen38-mm-bw/fp_model/nwt/scripts/nwt_r2.sh`): the PCC cases and their
+  regressions, then the A/B against tt-metal's best (`cmp4t.py` = cmp4r.py + transposed tiles; gpt-oss-20b gate_up /
+  down bf4 DRAM WS and an il pair, each with an untransposed twin for NWT-2). Landing rule (coordinator): all 7 PCC
+  cases pass with no regression and every transposed-tile cell is <= tt-metal's best on the same operands.
+
+#### R1: sparse_matmul (design; planner and reader header landed offline)
+
+**tt-metal's semantics, to match** (`sparse/sparse_matmul_device_operation.cpp`, main 2e81da46e58 / 21a3626):
+- `ttnn.sparse_matmul(a, b, *, sparsity, program_config, nnz, is_input_a_sparse, is_input_b_sparse, memory_config,
+  dtype, compute_kernel_config, core_grid, output_tile, optional_output_tensor, global_cb, sub_device_id, indices,
+  bias, prefetcher_pipes)`; program_config is required there (MultiCast1D, mcast_in0); ours is planned, the argument is
+  accepted and ignored as in `matmul`.
+- Modes: b-sparse (a [A, B, M, K], b [1, E, K, N], sparsity [A, B, 1, E], out [A, B, 1, E, M, N]); a-sparse (a
+  [A, E, M, K], sparsity [1, 1, A, E]); both (a [1, E, M, K], sparsity [1, 1, 1, E]); indexed (`indices`, UINT16, one
+  row of k ids: a compact output with the expert axis k, every slot written; per-group bias in this mode only).
+- Inactive slots of an expanded output are zeros: tt-metal runs a separate fill op before the matmul
+  (`zero_fill_on_matmul_cores`); a caller's compact output with nnz skips it.
+- nnz must equal the mask's non-zero count or tt-metal's kernels hang (SP:417-423); an entry counts as active when its
+  bfloat16 bit pattern is non-zero.
+
+**Program (the batched mode's shape, DESIGN NAT round 3):** core (x, g), x < s = Nt / pcn column parts, g < G groups;
+each core its own in0 and in1 reader, no multicast. Every core reads the mask itself (or the index row) and ranks the
+items (`kernels/amm_sparse.h`): group g takes the active items of rank g (mod G), so each group gets ceil(nnz / G) items
+whatever the mask (tt-metal instead runs every core over every active expert's N slice with an in0 multicast per
+expert). Per item: in0 batch t / D0 (D0 = E for b-sparse, the activation row block shared by the experts; 1 otherwise),
+expert t % E, out slot t; indexed: expert ids[j], out slot j. With zero fill, the inactive items are ranked the same
+way and each group writes zero tiles to its share (fused: no separate fill op). Kernels:
+- the in0 sender: an `AMM_SPARSE` path (per-item row offsets from the list; the item count to the compute threads
+  through the TRISC mailboxes, tt-metal's batch-valid pattern); not a writer, so it is ours to change;
+- mm2d_compute: the phase loop's bound from that count at run time (XRS_NPH is the static bound today);
+- the in1 reader-writer: a new kernel (the item list, the weight tiles of each item's expert tile by tile, the output
+  and the zero fill) on KRN's posted-plus-fence writer once that is merged; until then it is not written (the existing
+  writer kernels belong to KRN).
+- DRAM rules: mask / index pages <= AMM_SP_RD_MAX per command (KRN's scheme constant), bank-id addressed for the
+  issuing NoC; weight tiles as the batched mode's reader; writes through KRN's writer only.
+
+**Price (`cost2d::plan_sparse`, closed form, ~0.1 ms per shape offline):** plan_batched's per-block terms (in1 issue and
+requests or link, in0 pages or link, compute pair cycles + c_blk) with q = ceil(nnz / G) items per group and
+ceil((T - nnz) / G) zero blocks; startup = one page latency + the mask bytes on the link + T x SP_SCAN cycles
+(SP_SCAN = 8: Derived from the scan loop's instructions, [NM], to be measured); DRAM: the active experts' weights,
+their activation rows (once per column part) and every output slot. nnz unknown (ttnn's nnz=None): priced at nnz = T,
+an upper bound (the mask is runtime data; decision, coordinator 2026-12-16). Offline picks on the surveyed decode
+shapes (QB2 grid 11 x 10, LoFi): qwen36 gate_up [1, 64, 2048, 1024] bf4, nnz 8: 34.6 us (4 x 8 cores, q 1), nnz unknown:
+215 us (the 75 MB bound); gemma4-26B indexed gate_up [128 experts, k 8, 2816 x 384]: 23.9 us; Kolibri indexed gate_up
+(k 6, 2560 x 256): 16.8 us; gpt-oss [1, 32, 2880, 1440], nnz 4: 37.9 us.
+
+**Validation plan:** PCC against torch per mode (b-sparse, a-sparse, both, indexed, compact output, zero fill);
+device A/B against tt-metal's sparse_matmul with its model program configs on realistic masks (coordinator): top-k
+routing at the models' E and k (qwen36 E 64 / k 8 over B users as its union mask, gemma4 / Kolibri indexed top-8 / top-6
+ids, gpt-oss E 32 / 128, k 4), plus the measured SP_SCAN. Not all-ones masks.
+
+**Open / not done:** the in0 sender's AMM_SPARSE path, the compute's runtime phase count, the new in1 reader-writer
+(after KRN's merge), the C++ entry and binding (`automatmul_sparse_matmul`), `amm.sparse_matmul` with ttnn's signature,
+the planner's call (`Planner` on a sparse signature), the tests, the device job.
 
 ## 3. Rejected or removed: do not retry
 
