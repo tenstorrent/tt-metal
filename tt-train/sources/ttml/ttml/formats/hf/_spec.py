@@ -184,7 +184,8 @@ class HfSpecProvider(Protocol):
     """Protocol implemented by model classes that expose ``@classmethod def hf_spec(cls, config, parameter_names=None)``."""
 
     @classmethod
-    def hf_spec(cls, config: Any, parameter_names: Iterable[str] | None = None) -> HfSpec: ...
+    def hf_spec(cls, config: Any, parameter_names: Iterable[str] | None = None) -> HfSpec:
+        ...
 
 
 HfSpecLike = HfSpec | tuple[type[HfSpecProvider], Any] | Callable[[tuple[str, ...]], HfSpec]
