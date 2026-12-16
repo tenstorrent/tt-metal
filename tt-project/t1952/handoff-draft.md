@@ -1,0 +1,42 @@
+<!-- Draft of result.json `message` for chat c3897f6 (the user's own chat: no AI tag). Fill <TIME> and the WORD ERRORS block from
+/home/smarton/fasth3/data/t1952/out/wer-rows.txt, then copy the text below this line into `message`. -->
+Voice bug, task #1952, <TIME> PST 12-16: no arm passes the line written first (streamer scene at 0.30 or more on 3 of 3 seeds, wrong voice under 0.20). Nothing landed and there is no switch. Below are the rows and the options for your decision. ErosMax fast, voice B, 10 s 1344x768, first + last pictures, seeds 42 / 43 / 44, similarity to the reference voice.
+
+**1. Cause check.** The authors' codes weight the reference voice the way our tree does, so there is no strength setting to fix. The served hybrid file holds no reference-trained base; the card's ref2va file (10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix, 40.2 GB) is the authors' reference-trained base merged with it.
+
+**2. The card's file against the served hybrid, same noise, split as serving sends it (blx04 job 013):**
+
+| scene | hybrid (served) | card's ref2va file |
+|---|---|---|
+| streamer (prompt with acting and voice words) | 0.100 / 0.016 / 0.047 | 0.134 / 0.071 / 0.064 |
+| woman, prompt describes the speaker | 0.023 / 0.142 / 0.087 | 0.087 / 0.245 / 0.226 |
+| woman, plain prompt (control) | 0.543 / 0.556 / 0.520 | 0.691 / 0.696 / 0.670 |
+
+So the card's file also lifts the plain control (mean 0.540 to 0.686) and the described-speaker scene (0.084 to 0.186), but the streamer scene stays lost on both. One pass, card's file (job 011): streamer 0.097 / 0.068 / 0.044 at 8 forwards and 0.093 / 0.016 / 0.045 at 4; described speaker 0.351 / 0.176 / 0.436 at 8 (2 of 3 over 0.30) and 0.173 / 0.082 / 0.362 at 4; plain 0.707 / 0.720 / 0.777 at 8. On the hybrid 8 forwards gain nothing (0.088 or less).
+
+**3. Picture: motion, not a softer picture.** I withdraw 'softer' for the card's file. Its whole-frame sharpness at frame 24 is lower as measured (0.63-0.69 of the start picture against 0.88-0.94), but on all three seeds, in the split and in one pass of 4 forwards, that is because its arms already move at frame 24 (motion blur on sleeves and hands) where the hybrid still holds the start pose. Face, hair, eyes and teeth are equally sharp on both at frames 24 and 120, and frame 230 is equal. This matches your agent's seed 42 read. Face-window sharpness on the raw export, as a share of the clip's own frame 0 (hybrid / card's file):
+
+| form, seed | frame 24 | frame 120 | frame 230 | read by eye |
+|---|---|---|---|---|
+| split, 42 | 0.92 / 1.01 | 0.93 / 0.96 | 1.19 / 1.17 | motion |
+| split, 43 | 0.98 / 1.02 | 0.81 / 0.98 | 1.20 / 1.19 | motion |
+| split, 44 | 0.93 / 0.94 | 0.86 / 0.83 | 1.26 / 1.23 | motion |
+| one pass 4, 42 | 0.93 / 1.01 | 0.85 / 0.93 | 1.16 / 1.26 | motion |
+| one pass 4, 43 | 0.90 / 0.98 | 0.87 / 0.90 | 1.15 / 1.19 | motion |
+| one pass 4, 44 | 0.97 / 1.01 | 0.83 / 0.86 | 1.24 / 1.20 | motion |
+
+Sheet (hybrid left, card's file right, seeds 42-44): /home/smarton/fasth3/private/voice-ref2va-motion-or-blur/index.html, with read.txt and table.txt beside it. Limits: one scene and one voice; the card's file's lower still-pixel flicker and its 2 grey levels at frame 24 were not separated from the pose change. Luma lines are read on raw clips; the serving host corrects them for users.
+
+**4. Sound, seconds, word errors.** The card's file is about 3 dB quieter (split -24.0 to -25.3 dBFS against -20.8 to -24.0), no clipping. Seconds a clip in the split 8.8-10.3 against 8.9-10.1; load 46.7 s against 34.5 s.
+<WORD ERRORS>
+
+**5. Options.**
+
+| option | gain | cost |
+|---|---|---|
+| A. Serve the card's ref2va file for voice jobs | plain 0.540 to 0.686, described speaker 0.084 to 0.186; streamer still lost | 40.2 GB file + 41.5 GB cache (80 s build, 227 s first create); same seconds a clip; 3 dB quieter; picture not softer, arms start moving earlier. Serving's name v1tva gets none of the ErosMax fast defaults (the tree keys them by the stem v1t): a link named v1t.safetensors in its own folder works today, or a small tree change adds the stem (CPU test, one device run) |
+| B. 8 forwards in one pass for voice jobs, card's file | described speaker 2 of 3 seeds over 0.30 against 1 of 3 | 18.2-18.9 s a clip against 10.0-10.4 s; streamer still lost |
+| C. Prompt side | acting or voice sentences beat the reference in every form on both files | no seconds, but it changes or flags what users wrote; serving adds and strips no voice words today |
+| D. Authors' code on CPU for the streamer scene | says whether the model itself loses that voice | 8+ h a clip; not started |
+
+I sent sulphur the rows and the load route only, and a correction dropping 'softer' (notes 38011330d069574f and 7ddd74e3241c26a2); no recommendation to serve the file. The card's file and its cache stay on blx04 in /home/smarton/fasth3/data/t1952 (82 GB) until you decide.
