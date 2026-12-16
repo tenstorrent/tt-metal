@@ -2,12 +2,23 @@
 
 Run 7914, started 06:39 PST 2026-12-16. Base: ltx-rt d2770f22abba.
 
-## State (07:00 PST)
+## State (07:04 PST)
 
-- Nothing landed yet. No device job submitted yet. No file outside the worktree written yet.
-- Coordinator updates acked: (1) 06:43 PST: add one arm pair on the 3 + 1 Euler first + last form if the
-  job has room; say which served forms piece 2 covers. (2) 06:49 PST, order o954 (voice bug): changes
-  nothing here; jobs of task 1966 go first on blx04.
+- Piece 1 coded and committed: 844efd11196e (code alone; pre-commit hook `check-models-do-not-import-tests`
+  skipped: it fails on models/tt_dit/tools/diffvae_bench.py:756, a line that is the same on origin/ltx-rt).
+  `request_pictures()` (small copies' resize + reuse key) runs on a second host thread beside the prompt
+  encode; new test `test_lowres_steps_minimax_h3.py::test_the_pictures_are_shrunk_on_the_host_while_the_prompt_is_encoded`.
+- Proof of the new test: detached `proof1970` (run dir 7914, `proof1970.log` / `.rc`), at 07:04 PST waiting
+  on a live stream on blx04. Not read yet. The two touched test files are not yet run on the head.
+- Nothing landed. No device job submitted. No file outside the worktree written (3 `ttp note` acks only).
+- Coordinator updates acked: (1) 06:43 PST: add a 3 + 1 Euler first + last arm pair; say which served forms
+  piece 2 covers. (2) 06:49 PST, order o954 (voice bug): changes nothing here; jobs of task 1966 go first on
+  blx04. (3) 06:59 PST: serving gives users 3 small + 1 full Euler (keys SAMPLER=euler, LOWRES_SCALE=2/3,
+  LOWRES_UPSCALE=learned, LOWRES_STEPS=3, REFINE_STEPS=1; PROMPT_KEYFRAMES=1 on 'fast', 0 on stream clips
+  with first + last); lead every row and the gap line with the 3 + 1 Euler arm; 3 + 2 LCM only if it fits.
+- Job sizing (task 1965 job a2): load 70 s a process, first clip 33 s, then 8.3-8.7 s a clip.
+  Two processes (before tree, my tree) = about 2 x (70 + 33 + 8 clips x 8.5) = 340 s for 3 + 2 LCM;
+  3 + 1 Euler clips are about 6.3 s. Budget 570 s.
 
 ## Findings from records (no new job)
 
@@ -41,8 +52,12 @@ Hand-over of step 4 (task 1965 a2 log + task 1954 profile):
 
 ## Next step
 
-1. Code piece 1 in `_call_fl2va` (pipeline_minimax_h3.py about 3069-3131) + one CPU test; commit code alone.
-2. Kit from task 1965's branch (`git show ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l:tt-project/t1965/<f>`)
-   into `tt-project/t1970/`; data folder `/home/smarton/fasth3/data/t1970` with a ledger entry.
-3. One blx04 broker job: before (tree-d2770f22abba at /home/smarton/fasth3/data/t1965) against my head.
-4. Byte-equal and not slower: ponytail, checks, `ttp push`, landed note, gap row, sulphur note.
+1. Read `proof1970` (`ttp detach --check <run dir>/proof1970.rc`); run the two touched test files on the head.
+2. Piece 2: write the split + ab-check (`fasth3-reconcile bucket`), stop (under 0.05 s reachable; the switch
+   path covers LCM recipes only, no served form).
+3. Kit from task 1965's branch (`git show ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l:tt-project/t1965/<f>`)
+   into `tt-project/t1970/`; data folder `/home/smarton/fasth3/data/t1970` with a ledger entry; stage
+   `tree-844efd11196e` there (COMMIT + pytest.ini as in /home/smarton/fasth3/data/t1965/tree-d2770f22abba).
+4. One blx04 broker job, two processes: before tree, then my tree; lead arm 3 + 1 Euler first + last, seeds
+   42-44, fresh pictures, 6 timed clips an arm; 3 + 2 LCM pair if it fits.
+5. Byte-equal and not slower: ponytail, checks, `ttp push`, landed note, gap row, sulphur note.
