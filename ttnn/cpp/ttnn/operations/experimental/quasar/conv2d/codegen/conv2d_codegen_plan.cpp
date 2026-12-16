@@ -83,6 +83,13 @@ constexpr double kSnakeRate = 18.9;
 // kHeadMaxShares, conv2d_codegen_plan.hpp).
 constexpr i64 kHeadShareTiles = 32;
 constexpr i64 kHeadReadersPart = 6;
+// When a share of the head-first wave has landed at its injector, on one timeline from the readers' first read: share
+// 0's multicast (Go), a tile's time on the stream, DRAM's latency, and a tile page's landing at an injector whose
+// interface also takes in its cluster's band.
+constexpr double kHeadGo = 2000.0;
+constexpr double kHeadStream = 33.0;
+constexpr double kHeadLanding = 250.0;
+constexpr double kHeadIssue = 85.0;
 // NEO_CHANNELS's head-first wave (kNeoChannelsHead*), on one timeline from the readers' first read: a tile page's DRAM
 // issue and what a share's send waits for beside its issue (Landing: DRAM's latency and the injector's own send); a
 // tile's multicast stream where the next multicast follows at once (the receivers' L1 takes the tiles in), or its time
@@ -1575,11 +1582,20 @@ std::vector<i64> Plan::head_rows() const {
     }
     const i64 rest = k_t - first;
     const i64 count = std::max<i64>(1, std::min({rest / per, g_m - 1, kHeadMaxShares - 1}));
+    // A share between the first and the last: a whole share, or what has landed at its injector when the stream reaches
+    // it if that is less (never less than the first share); the rows it leaves go to the shares after it as they have
+    // landed there, and what is then left to the last share.
     std::vector<i64> rows = {first};
+    i64 before = first;
+    i64 owed = 0;
     for (i64 i = 0; i < count - 1; ++i) {
-        rows.push_back(per);
+        const double landed = (kHeadGo + kHeadStream * static_cast<double>(before * n_b()) - kHeadLanding) / kHeadIssue;
+        const i64 r = std::clamp(static_cast<i64>(landed) / n_b(), first, per + owed);
+        owed += per - r;
+        rows.push_back(r);
+        before += r;
     }
-    rows.push_back(rest - per * (count - 1));
+    rows.push_back(k_t - before);
     return rows;
 }
 
