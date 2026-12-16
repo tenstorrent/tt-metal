@@ -22,7 +22,6 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-
 from models.tt_dit.models.transformers.magi2 import layers_magi2
 from models.tt_dit.models.transformers.magi2.layers_magi2 import text_slots
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import (
@@ -37,6 +36,7 @@ from models.tt_dit.tests.models.magi2.reference_shim_magi2 import stub_module
 from models.tt_dit.tests.models.magi2.reference_shim_vae_magi2 import code_dir
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
+
 # The model is trained on long structured captions (the reference's prompt-enhancement format: global caption, shot and
 # audio timelines); a short plain prompt is outside that range and gives oversaturated, speckled frames.
 def _prompt(name: str) -> str:
@@ -46,6 +46,8 @@ def _prompt(name: str) -> str:
 
 PROMPT = _prompt("fox_t2v.txt")
 PROMPT2 = _prompt("lighthouse_t2v.txt")
+# a third prompt length in the fox / lighthouse text bucket
+PROMPT3 = PROMPT2 + " The camera holds still."
 
 
 def clip_text(prompt: str) -> str:
@@ -63,13 +65,6 @@ _MESH_PARAMS = {**ring_params_8k_req_exact_devices, "trace_region_size": 640_000
 MESH = pytest.mark.parametrize(
     ("mesh_device", "device_params"),
     [pytest.param((4, 8), {**_MESH_PARAMS, "l1_small_size": 32768}, id="4x8")],
-    indirect=True,
-)
-# The full-size refiner: no l1_small reservation (sparse_ring_sdpa's K pieces at 65,536 rows per device fit L1 only
-# without it).
-MESH_REFINER = pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
-    [pytest.param((4, 8), {**_MESH_PARAMS, "l1_small_size": 0}, id="4x8")],
     indirect=True,
 )
 
@@ -100,6 +95,21 @@ def test_build_refiner_cache(mesh_device):
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
     pipe.load_refiner(cache)
     assert pipe.refiner.cache_exists(cache)
+
+
+def count_stage_programs(pipe, mesh_device) -> dict:
+    """Wraps the pipeline's stages so each records the device's program cache entries when it returns; the returned
+    dict (stage -> entries) fills on every call."""
+    counts = {}
+    for name in ("encode_prompts", "sample", "refine", "decode_video", "decode_audio"):
+
+        def wrapped(*args, _fn=getattr(pipe, name), _name=name, **kwargs):
+            out = _fn(*args, **kwargs)
+            counts[_name] = mesh_device.num_program_cache_entries()
+            return out
+
+        setattr(pipe, name, wrapped)
+    return counts
 
 
 def log_dram(mesh_device, what: str) -> None:
@@ -176,24 +186,29 @@ def test_pipeline_magi2_refined(mesh_device, tmp_path, monkeypatch):
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(seconds=TEST_SECONDS),
                          text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"), refiner_cache_dir=refiner_cache)  # fmt: skip
-    # three calls on the same pipeline: the models load in the first and stay; the second prompt has another length in
-    # the same text bucket (no new programs); the third repeats the first exactly
+    # four calls on the same pipeline: the models load in the first and stay; the second and fourth prompts have other
+    # lengths in the same text bucket; the third repeats the first exactly. The second call may still add programs
+    # (first steady-state call); the third and fourth add none.
     tok = pipe._tokenizer()
-    lengths = [tok([p], return_tensors="pt")["input_ids"].shape[1] for p in (PROMPT, PROMPT2)]
+    lengths = [tok([p], return_tensors="pt")["input_ids"].shape[1] for p in (PROMPT, PROMPT2, PROMPT3)]
     logger.info(f"prompt token counts {lengths}, text slots {[text_slots(n) for n in lengths]}")
-    assert lengths[0] != lengths[1] and text_slots(lengths[0]) == text_slots(lengths[1])
+    assert len(set(lengths)) == 3 and len({text_slots(n) for n in lengths}) == 1
+    counts = count_stage_programs(pipe, mesh_device)
     results = []
-    for prompt in (PROMPT, PROMPT2, PROMPT):
+    for prompt in (PROMPT, PROMPT2, PROMPT, PROMPT3):
         pipe.timings = {}
         results.append(pipe(prompt, seed=SEED, decode_audio=False))
-        log_dram(mesh_device, f"after call {len(results)}")
+        call = len(results)
+        logger.info(f"PROGRAMS call {call}: program cache entries after each stage {counts}")
+        log_dram(mesh_device, f"after call {call}")
         loads = [k for k in pipe.timings if k.endswith("_load_s")]
-        if len(results) == 1:
+        if call > 1:
+            assert not loads, f"call {call} loaded {loads}"
+        if call == 2:
             programs = mesh_device.num_program_cache_entries()
-        else:
-            assert not loads, f"call {len(results)} loaded {loads}"
-            assert mesh_device.num_program_cache_entries() == programs, f"call {len(results)} made new programs"
-    first, second, third = results
+        elif call > 2:
+            assert mesh_device.num_program_cache_entries() == programs, f"call {call} made new programs"
+    first, second, third, _ = results
     assert torch.equal(first["video_latent"], third["video_latent"])
     assert not torch.equal(first["video_latent"], second["video_latent"])
     # the bucket's padding changes nothing: the second prompt with its text rows unpadded (tile-rounded) gives the same

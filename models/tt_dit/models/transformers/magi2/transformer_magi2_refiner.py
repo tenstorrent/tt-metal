@@ -436,8 +436,8 @@ class Magi2RefinerTransformer(Module):
                 lin.compute = cfg
                 if lin.weight.dtype == ttnn.bfloat16:
                     w = lin.weight.data
-                    lin.weight.data = ttnn.typecast(w, ttnn.bfloat8_b)
                     lin.weight.dtype = ttnn.bfloat8_b
+                    lin.weight.data = ttnn.typecast(w, ttnn.bfloat8_b)
                     ttnn.deallocate(w)
                     lin._release_derived()
             att.sdpa_compute = sdpa_cfg
