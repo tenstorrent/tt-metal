@@ -464,7 +464,8 @@ No device job, no model code change, nothing landed (`no_push`). Head before: 8c
 - b. Table 2 of the hand-off: the card's rows and the hybrid's streamer and plain rows are blx04 job 013; the hybrid's
   described-speaker row (0.023 / 0.142 / 0.087) is yyz2-c21u08 job 243, so that pair is across two boxes.
 - c. Section 1 of the hand-off now names the zero-pad difference (table above, row 'voice waveform') and its test: the
-  own-length arms sn, sdn-af, won-af (jobs 243, 246) leave the lost scenes at 0.14 or less.
+  own-length arms of jobs 243 and 246: sn (streamer) 0.10 or less and sdn-af (described speaker) 0.14 or less, so the two
+  lost scenes stay lost; won-af, the plain control scene, keeps the voice (0.536 / 0.529 / 0.495).
 - d. The card's linked workflows, read (public, no token; the .json files only parsed, with
   `python3 -I tt-project/t1952/wf1952.py <file> [<regex>]`; copies in /home/smarton/fasth3/data/t1952/tmp/wf-dl). Folder
   https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized :
@@ -501,7 +502,12 @@ No device job, no model code change, nothing landed (`no_push`). Head before: 8c
 - g. yyz2-c21u08: this task's kit there (/mnt/raid/smarton/fasth3-c21u08/t1952) was removed by review run 7876 and
   ledger entry 10943 is closed. A copy of everything but the weights link (163 files, sha256 equal, the 39 clips of
   broker jobs 243 / 246 / 253) is on blx04 at /home/smarton/fasth3/data/t1952/c21-kit (blx04 ledger entry 11010, 7 days).
-  The hand-off draft's stamp is corrected (the first version said 04:55 PST).
+  The hand-off draft's stamp: the first version was posted at 04:52 PST with '04:55 PST' in its text (written ahead of the
+  post); the corrected draft names both and carries the time of its correction (05:33 PST).
+- Ponytail lane on this fix round (opus, fresh context, head 46ba3b19caac): two blocks, both in the notes, both fixed:
+  the draft called won-af a lost scene (it is the plain control and keeps 0.52), and the draft's stamp for the first
+  version said 'about 04:58 PST' (the post was at 04:52 PST). It reran the proof on head (rc 0) and on base (rc 1), read
+  the load_s rows (33.5 / 46.4 / 46.7 / 34.5) and the cited tree lines: all as written.
 - Kept on blx04, not to be removed by this task: /home/smarton/fasth3/data/t1952/ref2va (the card's file and its cache;
   task 1964 reads them, read only; a later clean-up removes them; ledger entry 10947).
 - Exact next step: none in this task. Task 1964's rows decide A against C; the owner decides on options A to C.
