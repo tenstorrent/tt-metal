@@ -22,7 +22,6 @@ a_started() {
   grep -qE 'chain\] [0-9-]+ [0-9:]+ a\.[0-9]+: (submitted job|adopting job|found job|job [0-9]+ already ended|job [0-9]+ ended)' $B/chain.log 2> /dev/null && return 0
   grep -qE '^a\.[0-9]+[[:space:]]+(job|end)' $B/chain-a.state 2> /dev/null && return 0
   grep -qE '^[0-9:]+ PST a try ' $B/chain-steps.log 2> /dev/null && return 0
-  [ -e $B/chain-a.done ] && return 0
   ls $B/out/a/voice/rows.jsonl $B/out/a/voice/done-* 2> /dev/null | grep -q . && return 0
   return 1
 }
