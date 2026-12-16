@@ -10,3 +10,10 @@
 - Read rows: `python3 tt-project/t1991/rows1991.py /home/smarton/fasth3/data/t1991/out/j1` (and out/j2). Pass = unset == =1 byte-identical (cmp), no failed/cut row, 0 misses.
 - CPU rescore: look in /home/smarton/fasth3/tt-metal/tt-project/state/runs/7999/progress.md for a line per cell (no row for fl10p4/st6 as of 11:15). A line under its bar = do not land, hand back. No line 30 min after the device check passed = land and say CPU rescore is open.
 - Land: git switch -c ttp/t1991-land origin/ltx-rt (in a separate worktree/branch), cherry-pick one cell commit, `ttp push --detach`, `ttp note "landed: <sha> <cell> <time PST>"`. Then note to sulphur (cells landed only; fl6 stays off until nine seeds), ROWS note, fasth3-box-hours add blx04 t1991 <s> <what>, result.json with `message`.
+
+## 11:27 PST status
+- LANDED: st5 43af2ee2c2d58c96111b3ab428e2e152ffe78824 (note filed). 
+- tx5: land branch ttp/t1991-land-tx5 in worktrees/t1991-land (head b8e76868a126), `ttp checks` running detached t1991chk5 (rc: state/runs/8020/t1991chk5.rc). Next: check CPU rescore line for tx5 in state/runs/7999/progress.md (none yet at 11:26; if none by ~11:50 land and say it is open), `ttp push --detach`, note landed.
+- Chains: c4 = j2 (fl10p4, st6, tree-393ca9623532), c5 = j3 (fl15, tree-8cd2ea22cf38, driver commit 2daeb5dc1efd); both wait for blx04 (one FastH3 job at a time). Rows: data/t1991/out/j2, out/j3; read with tt-project/t1991/rows1991.py.
+- After j2/j3: byte-identity + 0 misses, CPU lines, land each alone (cherry-pick 5313db927fb9 fl10p4, 393ca9623532 st6, 8cd2ea22cf38 fl15), note to sulphur (landed cells only), ROWS note, box-hours for j1/j2/j3, ledger entry for data/t1991, ponytail lane, result.json with message.
+- Times: `date` on this host is UTC; PST = TZ=America/Los_Angeles.
