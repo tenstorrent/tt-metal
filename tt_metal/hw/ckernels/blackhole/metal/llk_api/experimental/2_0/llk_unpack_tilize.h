@@ -20,7 +20,9 @@
  *************************************************************************/
 
 template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
-inline void llk_unpack_tilize_init(const std::uint32_t ct_dim) {
+inline void llk_unpack_tilize_init(
+    const std::uint32_t ct_dim,
+    [[maybe_unused]] const std::uint32_t l1_base = 0) {  // Quasar's buffer-descriptor base; unused here
     constexpr std::uint8_t RegFmt = ckernel::infer_unpack_reg_fmt(DESC.format, is_fp32_dest_acc_en);
     constexpr bool narrow_tile = (DESC.shape.num_faces_c_dim == 1);
     llk_unpack_tilize_init_impl(
@@ -44,6 +46,15 @@ inline void llk_unpack_tilize(const std::uint32_t base_address, const std::uint3
         DESC.shape.face_r_dim,
         DESC.shape.total_num_faces(),
         narrow_tile);
+}
+
+// Unpack `block` tiles, tile_index .. tile_index + block - 1, one llk_unpack_tilize each.
+template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
+inline void llk_unpack_tilize_block(
+    const std::uint32_t base_address, const std::uint32_t tile_index, const std::uint32_t block) {
+    for (std::uint32_t t = 0; t < block; t++) {
+        llk_unpack_tilize<DESC, is_fp32_dest_acc_en>(base_address, tile_index + t);
+    }
 }
 
 template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
