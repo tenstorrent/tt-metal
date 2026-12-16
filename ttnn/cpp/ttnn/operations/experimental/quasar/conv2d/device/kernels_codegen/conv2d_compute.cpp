@@ -458,11 +458,14 @@ ALWI void pass_k(
 // --- The window in place, dealing cells (CONV2D_CELL_RUNS, the host's Plan::cells_dealt; conv2d_cell_runs.hpp) ---
 // The cluster's shard of the input and of the output are the rings of the window in place below
 // (CONV2D_WINDOW_IN_PLACE): cb_window_rows the input's shard, waited for once and popped at the end, cb_out_tiles the
-// output's shard BLOCKED by a NEO's run. What differs is what a NEO takes. A cell is one output tile, cell e of the
-// cluster = (tile-row e / N_b, channel tile e % N_b), tile e of the output's shard. NEO t takes the run of cells
-// [t q, (t + 1) q), q = neo_run_tiles, a quarter of a full cluster's tiles whatever its tile-rows, where runs of whole
-// tile-rows give every NEO the tile-rows of the busiest. The call's last cluster holds what is left (window_rows
-// tile-rows): its last NEO with work may have fewer cells and the NEOs after it none.
+// output's shard BLOCKED by a NEO's run. (With a gathered window, the host's Plan::window_gathered, cb_window_rows is
+// a block of the same form that the gather reader fills: an entry a tile-row of the cluster, in order, and as many
+// slots of slack as make it window_ring_rows entries; its cells are dealt by channel tiles, CONV2D_CELL_COLUMNS
+// below, and cb_out_tiles is BLOCKED by a NEO's channel tiles of one tile-row.) What differs is what a NEO takes. A
+// cell is one output tile, cell e of the cluster = (tile-row e / N_b, channel tile e % N_b), tile e of the output's
+// shard. NEO t takes the run of cells [t q, (t + 1) q), q = neo_run_tiles, a quarter of a full cluster's tiles whatever
+// its tile-rows, where runs of whole tile-rows give every NEO the tile-rows of the busiest. The call's last cluster
+// holds what is left (window_rows tile-rows): its last NEO with work may have fewer cells and the NEOs after it none.
 // A run is cut into passes of at most DEST's accumulators (conv2d_cells::run_cut): a pass is a set of the run's cells,
 // on two or more tile-rows and any of the channel tiles, which at every K tile it takes in the order of its walk:
 // product j into DEST tile j, one source register reloaded a product, the weight's and the window's in turn, as the
@@ -479,6 +482,28 @@ namespace cells {
 constexpr uint32_t kNeos = 4;
 constexpr uint32_t kColumns = get_arg(args::n_block_tiles);
 constexpr uint32_t kRunCells = get_arg(args::neo_run_tiles);
+#ifdef CONV2D_CELL_COLUMNS
+// The cells dealt by channel tiles (the host's Plan::window_gathered): NEO t takes kNeoStrips strips of channel tiles,
+// those from t kNeoStrips on, on all the cluster's tile-rows.
+constexpr uint32_t kNeoStrips = kColumns / (kNeos * conv2d_cells::kStripColumns);
+static_assert(
+    kNeoStrips >= 1 && kNeoStrips * kNeos * conv2d_cells::kStripColumns == kColumns && kRunCells % kNeoStrips == 0,
+    "a NEO's channel tiles are whole strips");
+// The block's tile-rows lie in groups (conv2d_cells::group_rows); a strip's cells on a group are cut on their own.
+constexpr uint32_t kBlockRows = kNeos * kRunCells / kColumns;
+constexpr uint32_t kGroups = conv2d_cells::block_groups(kBlockRows, kNeos);
+template <uint32_t group>
+constexpr conv2d_cells::RunCut group_cut = conv2d_cells::run_cut(
+    0,
+    conv2d_cells::group_rows(group, kBlockRows, kNeos) * conv2d_cells::kStripColumns,
+    conv2d_cells::kStripColumns,
+    compute_kernel_lib::DEST_AUTO_LIMIT);
+
+ALWI const conv2d_cells::RunCut& cut_of(uint32_t group) {
+    return group == 0 ? group_cut<0> : group == 1 ? group_cut<1> : group == 2 ? group_cut<2> : group_cut<3>;
+}
+#else
+constexpr uint32_t kNeoStrips = 1;  // a run's passes are cut once, strips and all
 template <uint32_t neo>
 constexpr conv2d_cells::RunCut neo_cut = conv2d_cells::run_cut(
     conv2d_cells::run_first_col(neo, kRunCells, kColumns), kRunCells, kColumns, compute_kernel_lib::DEST_AUTO_LIMIT);
@@ -486,6 +511,7 @@ constexpr conv2d_cells::RunCut neo_cut = conv2d_cells::run_cut(
 ALWI const conv2d_cells::RunCut& cut_of(uint32_t neo) {
     return neo == 0 ? neo_cut<0> : neo == 1 ? neo_cut<1> : neo == 2 ? neo_cut<2> : neo_cut<3>;
 }
+#endif
 
 // Over the NEOs' cuts: whether each has one, the most passes, the most cells of a pass, and the cells of their
 // trails and of their circuits (bit N: some pass of N cells).
@@ -508,10 +534,31 @@ struct Cuts {
 
 constexpr Cuts all_cuts() {
     Cuts all;
+#ifdef CONV2D_CELL_COLUMNS
+    uint32_t passes = 0;  // of a strip, over the groups
+    if (kGroups > 0) {
+        all.add(group_cut<0>);
+        passes += group_cut<0>.passes;
+    }
+    if (kGroups > 1) {
+        all.add(group_cut<1>);
+        passes += group_cut<1>.passes;
+    }
+    if (kGroups > 2) {
+        all.add(group_cut<2>);
+        passes += group_cut<2>.passes;
+    }
+    if (kGroups > 3) {
+        all.add(group_cut<3>);
+        passes += group_cut<3>.passes;
+    }
+    all.passes = passes * kNeoStrips;
+#else
     all.add(neo_cut<0>);
     all.add(neo_cut<1>);
     all.add(neo_cut<2>);
     all.add(neo_cut<3>);
+#endif
     return all;
 }
 constexpr Cuts kCuts = all_cuts();
@@ -521,7 +568,7 @@ enum class WalkKind : uint32_t { Table, Trail, Circuit };
 
 // A pass of at most L cells as its loop reads it, by product j: win[j] its tile-row (the first stick's offset in the
 // shard, in L1 rows one tile wide), wt[j] its channel tile scaled by the weight ring's stride, dst[j] its accumulator
-// in DEST, out[j] its tile's place in the NEO's block of the output. The accumulators of a channel tile follow one
+// in DEST, out[j] its tile's place in the cluster's shard of the output. The accumulators of a channel tile follow one
 // another in DEST: one load of its bias for all of them, bias_col[i] the i-th of the pass's channel tiles,
 // bias_dst[i] its first accumulator and bias_cells[i] their count. Bit j of the masks is product j (fresh_*: the
 // operand it loads afresh; clr_*: the source registers it releases).
@@ -530,7 +577,7 @@ struct Pass {
     uint32_t win[L];
     uint32_t wt[L];
     uint8_t dst[L];
-    uint8_t out[L];
+    uint16_t out[L];
     uint8_t bias_col[conv2d_cells::kStripColumns];
     uint8_t bias_dst[conv2d_cells::kStripColumns];
     uint8_t bias_cells[conv2d_cells::kStripColumns];
@@ -747,7 +794,8 @@ void kernel_main() {
     constexpr uint32_t N_b = get_arg(args::n_block_tiles);
     static_assert(get_arg(args::n_tiles) == N_b, "the cluster packs whole tile-rows of the output in place");
     static_assert(
-        N_b > conv2d_cells::kStripColumns && N_b <= conv2d_cells::kMaxColumns,
+        N_b > conv2d_cells::kStripColumns &&
+            (N_b <= conv2d_cells::kMaxColumns || cells::kNeoStrips * C * conv2d_cells::kStripColumns == N_b),
         "the plan rule deals cells over more than one strip of channel tiles");
     constexpr uint32_t activation = get_arg(args::activation);
     static_assert(activation <= ACT_RELU, "unknown activation code");
@@ -763,7 +811,9 @@ void kernel_main() {
     // The dealing (conv2d_cell_runs.hpp): a NEO's run of the cluster's cells, its block of the borrowed output shard,
     // cut into max_passes passes (the host's count) of at most L cells.
     constexpr uint32_t run_cells = get_arg(args::neo_run_tiles);
-    static_assert(window_ring_rows * N_b == C * run_cells, "a full cluster's cells are one run for each NEO");
+    static_assert(
+        C * run_cells % N_b == 0 && C * run_cells / N_b <= window_ring_rows,
+        "a full cluster's cells are one run for each NEO, on tile-rows the ring holds");
     static_assert(C <= cells::kNeos, "the cuts are worked out for the cluster's NEOs");
     static_assert(run_cells == cells::kRunCells && N_b == cells::kColumns, "the cuts are of this run");
     static_assert(cells::kCuts.found, "every NEO's run must have a cut into passes: the plan rule checks it");
@@ -772,14 +822,30 @@ void kernel_main() {
     constexpr uint32_t L = cells::kCuts.most;
     static_assert(L <= compute_kernel_lib::DEST_AUTO_LIMIT, "a pass's accumulators must fit DEST");
     static_assert(L <= conv2d_cells::kMaxPassCells, "a pass's products are the bits of its eight-bit masks");
-    static_assert(run_cells <= UINT8_MAX + 1, "a tile's place in the run must fit the pass table's eight bits");
+    static_assert(
+        C * run_cells <= UINT16_MAX + 1, "a tile's place in the shard must fit the pass table's sixteen bits");
     static_assert(
         max_passes * sizeof(cells::Pass<L>) <= cells::kPassTableBytes,
         "the passes' table must stay within its budget of the thread's stack");
 
     const uint32_t neo = get_my_thread_id();
     // This NEO's cells: those of its run that the cluster has (window_rows tile-rows of them, 0 on a pad).
+#ifdef CONV2D_CELL_COLUMNS
+    const uint32_t cluster_rows = get_arg(args::window_rows);  // the cluster's tile-rows (0 on a pad)
+#else
     const conv2d_cells::CellRun run = conv2d_cells::neo_run(neo, run_cells, get_arg(args::window_rows) * N_b);
+#endif
+#ifdef CONV2D_CELL_COLUMNS
+    // The output's ring is BLOCKED by a NEO's channel tiles of one tile-row: this NEO's blocks lie a tile-row apart,
+    // and a pass's tile is packed at its place from the block of its group's first tile-row on.
+    constexpr uint32_t neo_columns = N_b / C;
+    constexpr uint32_t block_first = 0;
+    const uint32_t out_col_base = neo * neo_columns;
+#else
+    // The first tile of this NEO's block of the output's shard, its run: a tile is packed at its place from there on.
+    const uint32_t block_first = neo * run_cells;
+    constexpr uint32_t out_col_base = 0;
+#endif
     const uint32_t reps = tag_threads ? neo + 1 : 1;
 
     DataflowBuffer rows(dfb::cb_window_rows);
@@ -807,86 +873,143 @@ void kernel_main() {
 
     // The passes of this NEO's cells, worked out before the shard is waited for: of each pass of its cut the cells
     // its run has, in the walk's order. A pass with all its cells keeps its walk's kind.
-    const conv2d_cells::RunCut& cut = cells::cut_of(neo);
+    // A cell of a cut is a place in the NEO's run of the cluster's cells; with the cells dealt by channel tiles a place
+    // in one of the NEO's strips on one group of the block's tile-rows (row_base its first tile-row, col_base the
+    // strip's first channel tile), the passes group by group: group_pass[g] is group g's first.
     cells::Pass<L> passes[max_passes];
     uint32_t num_passes = 0;
-    for (uint32_t u = 0; u < cut.passes; ++u) {
-        const conv2d_cells::PassCells& cells_u = cut.pass[u];
-        cells::Pass<L>& pass = passes[num_passes];
-        uint32_t fresh_wt = 0, fresh_win = 0, clr_ab = 0, clr_b = 0;
-        uint32_t last_row = ~0u, last_col = ~0u;
-        // The pass's accumulators by channel tile: the cells of each, then the first accumulator of each, and the
-        // pass's channel tiles (those of one strip) for its bias.
-        uint8_t col_cells[conv2d_cells::kMaxColumns] = {};
-        for (uint32_t j = 0; j < cells_u.count; ++j) {
-            if (cells_u.cell[j] < run.count) {
-                ++col_cells[(run.first + cells_u.cell[j]) % N_b];
+#ifdef CONV2D_CELL_COLUMNS
+    uint32_t group_pass[cells::kNeos + 1] = {};
+    for (uint32_t group = 0; group < cells::kGroups; ++group) {
+        group_pass[group] = num_passes;
+        const conv2d_cells::RunCut& cut = cells::cut_of(group);
+        const uint32_t row_base = conv2d_cells::group_first(group);
+        const uint32_t group_rows = conv2d_cells::group_rows(group, cells::kBlockRows, cells::kNeos);
+        const uint32_t have_rows = cluster_rows > row_base ? cluster_rows - row_base : 0;
+        const conv2d_cells::CellRun run = {
+            0, (have_rows < group_rows ? have_rows : group_rows) * conv2d_cells::kStripColumns};
+        for (uint32_t strip = 0; strip < cells::kNeoStrips; ++strip) {
+            const uint32_t col_base = (neo * cells::kNeoStrips + strip) * conv2d_cells::kStripColumns;
+            const auto cell_row = [](uint32_t place) { return place / conv2d_cells::kStripColumns; };
+            const auto cell_col = [](uint32_t place) { return place % conv2d_cells::kStripColumns; };
+#else
+    {
+        const conv2d_cells::RunCut& cut = cells::cut_of(neo);
+        constexpr uint32_t row_base = 0;
+        {
+            constexpr uint32_t col_base = 0;
+            const auto cell_row = [&](uint32_t place) { return (run.first + place) / N_b; };
+            const auto cell_col = [&](uint32_t place) { return (run.first + place) % N_b; };
+#endif
+            for (uint32_t u = 0; u < cut.passes; ++u) {
+                const conv2d_cells::PassCells& cells_u = cut.pass[u];
+                cells::Pass<L>& pass = passes[num_passes];
+                uint32_t fresh_wt = 0, fresh_win = 0, clr_ab = 0, clr_b = 0;
+                uint32_t last_row = ~0u, last_col = ~0u;
+                // The pass's accumulators by channel tile: the cells of each, then the first accumulator of each, and
+                // the pass's channel tiles (those of one strip) for its bias.
+                uint8_t col_cells[conv2d_cells::kMaxColumns] = {};
+                for (uint32_t j = 0; j < cells_u.count; ++j) {
+                    if (cells_u.cell[j] < run.count) {
+                        ++col_cells[cell_col(cells_u.cell[j])];
+                    }
+                }
+                uint8_t next_dst[conv2d_cells::kMaxColumns];
+                pass.bias_loads = 0;
+                for (uint32_t c = 0, at = 0; c < conv2d_cells::kMaxColumns; ++c) {
+                    next_dst[c] = at;
+                    if (col_cells[c] != 0 && pass.bias_loads < conv2d_cells::kStripColumns) {
+                        pass.bias_col[pass.bias_loads] = col_base + c;
+                        pass.bias_dst[pass.bias_loads] = at;
+                        pass.bias_cells[pass.bias_loads] = col_cells[c];
+                        ++pass.bias_loads;
+                    }
+                    at += col_cells[c];
+                }
+                uint32_t count = 0;
+                for (uint32_t j = 0; j < cells_u.count; ++j) {
+                    const uint32_t place = cells_u.cell[j];  // the cell's place in the run
+                    if (place >= run.count) {
+                        continue;
+                    }
+                    const uint32_t r = cell_row(place);
+                    const uint32_t c = cell_col(place);
+                    pass.win[count] = r * tile_row_step;
+                    pass.wt[count] = (col_base + c) * s_wt;
+                    pass.dst[count] = next_dst[c]++;
+#ifdef CONV2D_CELL_COLUMNS
+                    pass.out[count] = r * N_b + col_base - out_col_base + c;  // from the group's first block on
+#else
+                    pass.out[count] = (row_base + r) * N_b + col_base + c;
+#endif
+                    fresh_wt |= (c != last_col ? 1u : 0u) << count;
+                    fresh_win |= (r != last_row ? 1u : 0u) << count;
+                    last_row = r;
+                    last_col = c;
+                    ++count;
+                }
+                if (count == 0) {
+                    continue;
+                }
+                for (uint32_t j = count; j < L; ++j) {
+                    pass.win[j] = pass.wt[j] = 0;
+                    pass.dst[j] = pass.out[j] = 0;
+                }
+                for (uint32_t j = 0; j < count; ++j) {
+                    const uint32_t next_wt = j + 1 < count ? (fresh_wt >> (j + 1)) & 1 : 1;
+                    const uint32_t next_win = j + 1 < count ? (fresh_win >> (j + 1)) & 1 : 1;
+                    clr_ab |= (next_wt & next_win) << j;
+                    clr_b |= next_win << j;
+                }
+                pass.walk = count != cells_u.count                             ? cells::WalkKind::Table
+                            : cells_u.kind == conv2d_cells::PieceKind::Circuit ? cells::WalkKind::Circuit
+                                                                               : cells::WalkKind::Trail;
+                pass.count = count;
+                pass.fresh_wt = fresh_wt;
+                pass.fresh_win = fresh_win;
+                pass.clr_ab = clr_ab;
+                pass.clr_b = clr_b;
+                ++num_passes;
             }
         }
-        uint8_t next_dst[conv2d_cells::kMaxColumns];
-        pass.bias_loads = 0;
-        for (uint32_t c = 0, at = 0; c < conv2d_cells::kMaxColumns; ++c) {
-            next_dst[c] = at;
-            if (col_cells[c] != 0 && pass.bias_loads < conv2d_cells::kStripColumns) {
-                pass.bias_col[pass.bias_loads] = c;
-                pass.bias_dst[pass.bias_loads] = at;
-                pass.bias_cells[pass.bias_loads] = col_cells[c];
-                ++pass.bias_loads;
-            }
-            at += col_cells[c];
-        }
-        uint32_t count = 0;
-        for (uint32_t j = 0; j < cells_u.count; ++j) {
-            const uint32_t place = cells_u.cell[j];  // the cell's place in the run
-            if (place >= run.count) {
-                continue;
-            }
-            const uint32_t e = run.first + place;  // the cell in the cluster
-            const uint32_t r = e / N_b;
-            const uint32_t c = e - r * N_b;
-            pass.win[count] = r * tile_row_step;
-            pass.wt[count] = c * s_wt;
-            pass.dst[count] = next_dst[c]++;
-            pass.out[count] = place;
-            fresh_wt |= (c != last_col ? 1u : 0u) << count;
-            fresh_win |= (r != last_row ? 1u : 0u) << count;
-            last_row = r;
-            last_col = c;
-            ++count;
-        }
-        if (count == 0) {
-            continue;
-        }
-        for (uint32_t j = count; j < L; ++j) {
-            pass.win[j] = pass.wt[j] = 0;
-            pass.dst[j] = pass.out[j] = 0;
-        }
-        for (uint32_t j = 0; j < count; ++j) {
-            const uint32_t next_wt = j + 1 < count ? (fresh_wt >> (j + 1)) & 1 : 1;
-            const uint32_t next_win = j + 1 < count ? (fresh_win >> (j + 1)) & 1 : 1;
-            clr_ab |= (next_wt & next_win) << j;
-            clr_b |= next_win << j;
-        }
-        pass.walk = count != cells_u.count                             ? cells::WalkKind::Table
-                    : cells_u.kind == conv2d_cells::PieceKind::Circuit ? cells::WalkKind::Circuit
-                                                                       : cells::WalkKind::Trail;
-        pass.count = count;
-        pass.fresh_wt = fresh_wt;
-        pass.fresh_win = fresh_win;
-        pass.clr_ab = clr_ab;
-        pass.clr_b = clr_b;
-        ++num_passes;
     }
+#ifdef CONV2D_CELL_COLUMNS
+    for (uint32_t group = cells::kGroups; group <= cells::kNeos; ++group) {
+        group_pass[group] = num_passes;
+    }
+#endif
 
     // The cluster's shard, once: the ring's cursor does not move before the pop at the kernel's end, so the first
-    // tile-row's place in it and the weight ring's front are taken once.
-    rows.wait_front(window_ring_rows);
-    const uint32_t front = mm_tilize_in0_front_row(dfb::cb_window_rows);
+    // tile-row's place in it and the weight ring's front are taken once. A gathered block is taken group by group, in
+    // the ring's order: a gather thread's slots are waited for, the group's passes unpack from them, and they are
+    // popped (a thread's slots without a tile-row of this cluster's are waited for and popped all the same).
     const uint32_t weight_front = mm_tilize_in0_in1_front(dfb::cb_weight);
+#ifndef CONV2D_CELL_COLUMNS
     if (num_passes != 0) {
         out.reserve_back(run_cells);  // this NEO's block of the borrowed output shard: its run
     }
-    for (uint32_t u = 0; u < num_passes; ++u) {
+#endif
+#ifdef CONV2D_CELL_COLUMNS
+    constexpr uint32_t group_slots = window_ring_rows / cells::kNeos;
+    static_assert(
+        group_slots == conv2d_cells::group_depth(cells::kBlockRows, cells::kNeos) &&
+            group_slots * cells::kNeos == window_ring_rows,
+        "a gather thread's slots hold the largest group of the block's tile-rows");
+    for (uint32_t group = 0; group < cells::kNeos; ++group) {
+        rows.wait_front(group_slots);
+        const uint32_t front = mm_tilize_in0_front_row(dfb::cb_window_rows);
+        if (group_pass[group] == group_pass[group + 1]) {
+            dummy_unpack(dfb::cb_window_rows);  // nothing unpacks these slots: the pop is ordered after the wait
+        } else {
+            out.reserve_back(neo_columns);  // the block of the group's first tile-row
+        }
+        for (uint32_t u = group_pass[group]; u < group_pass[group + 1]; ++u) {
+#else
+    rows.wait_front(window_ring_rows);
+    const uint32_t front = mm_tilize_in0_front_row(dfb::cb_window_rows);
+    {
+        for (uint32_t u = 0; u < num_passes; ++u) {
+#endif
 #ifdef CONV2D_HAS_BIAS
         if (u == 0) {
             bias.wait_front(N_b);
@@ -900,13 +1023,32 @@ void kernel_main() {
         // the borrowed output shard: every tile of the pass at its place in this NEO's block
         tile_regs_wait();
         for (uint32_t j = 0; j < count; ++j) {
-            pack_tile<true>(pass.dst[j], dfb::cb_out_tiles, pass.out[j]);
+            pack_tile<true>(pass.dst[j], dfb::cb_out_tiles, pass.out[j] - block_first);
         }
         tile_regs_release();
     }
+#ifdef CONV2D_CELL_COLUMNS
+    // The group's tile-rows that the cluster has: a block of the output each, packed above.
+    if (group_pass[group] != group_pass[group + 1]) {
+        const uint32_t row_base = conv2d_cells::group_first(group);
+        const uint32_t group_rows = conv2d_cells::group_rows(group, cells::kBlockRows, cells::kNeos);
+        const uint32_t have_rows = cluster_rows - row_base < group_rows ? cluster_rows - row_base : group_rows;
+        for (uint32_t i = 0; i < have_rows; ++i) {
+            if (i != 0) {
+                out.reserve_back(neo_columns);
+                dummy_pack(dfb::cb_out_tiles);  // its tiles are packed already: the push is ordered after the wait
+            }
+            out.push_back(neo_columns);
+        }
+    }
+    rows.pop_front(group_slots);
+#endif
+    }
+#ifndef CONV2D_CELL_COLUMNS
     if (num_passes != 0) {
         out.push_back(run_cells);
     }
+#endif
     // A NEO without a cell (a pad, which only receives the wave; a NEO whose run the cluster's tile-rows do not reach)
     // waits for the resident rings like any other and frees them below.
     if (num_passes == 0) {
@@ -920,13 +1062,17 @@ void kernel_main() {
 #ifdef CONV2D_HAS_BIAS
         dummy_unpack(dfb::cb_bias);
 #endif
+#ifndef CONV2D_CELL_COLUMNS
         dummy_unpack(dfb::cb_window_rows);  // the shard's ring, waited for at the top
+#endif
     }
     weight.pop_front(T);
 #ifdef CONV2D_HAS_BIAS
     bias.pop_front(N_b);
 #endif
+#ifndef CONV2D_CELL_COLUMNS
     rows.pop_front(window_ring_rows);
+#endif
 }
 #elif defined(CONV2D_MB2_ONE)
 // --- The fused two-tile-row unit for a window of ONE cb_window_rows entry a tile-row (CONV2D_MB2_ONE:

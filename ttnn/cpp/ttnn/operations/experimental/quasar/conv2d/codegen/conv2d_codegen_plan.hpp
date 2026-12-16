@@ -170,6 +170,12 @@ struct Plan {
     // group's NEOs in runs of tile-rows (NEO t takes tile-rows [t q, (t + 1) q) of the group, q = neo_tile_rows()); a
     // group of any other count of tile-rows is dealt in runs of cells (cells_dealt)
     i64 group_rows_dealt = 0;
+    // A base plan that deals cells of a gathered window (window_block without window_in_place): the gather reader
+    // fills cb_window_rows with the group's tile-rows, one entry each, and every NEO sees them all. Its cells are
+    // dealt by channel tiles: NEO t takes a C-th of the cluster's strips of channel tiles on all the group's
+    // tile-rows; the block lies in groups of tile-rows, one a reader thread (conv2d_cells::group_rows), and a strip's
+    // cells on each are cut into passes as a run
+    bool window_gathered = false;
     bool out_dram = false;
     bool weight_mcast = false;
     i64 grid_x = 0;
@@ -204,20 +210,27 @@ struct Plan {
     // one-entry unit unpacks every window tile from it, and nothing is gathered (a unit-stride 1x1 window without
     // padding on a host input the plan sharded into its clusters' L1, with one N group and the output packed in
     // place). Such a plan deals tile-rows (group_rows_dealt)
-    bool window_in_place() const { return kind == PlanKind::Base && group_rows_dealt != 0; }
+    bool window_in_place() const { return window_block() && !window_gathered; }
+    // The base plan's window is one block of its ring: cb_window_rows holds the tile-rows of the cluster's group, an
+    // entry each, every NEO sees all of them and takes its run of the group's output tiles (group_rows_dealt). The
+    // block is the input's shard itself (window_in_place) or filled by the gather reader (window_gathered: any other
+    // 1x1 window, whose gather then reads every tile-row once whichever NEOs take its cells)
+    bool window_block() const { return kind == PlanKind::Base && group_rows_dealt != 0; }
     // The most tile-rows of the output a NEO of a base plan takes
     i64 neo_tile_rows() const;
-    // A base plan with its window in place that deals cells (conv2d_cell_runs.hpp): a cell is one output tile, a
+    // A base plan with its window in one block that deals cells (conv2d_cell_runs.hpp): a cell is one output tile, a
     // group's cells (its tile-rows x its channel tiles, row-major) are dealt to its NEOs in runs of neo_cells() and a
     // run is cut into at most cell_passes() passes of at most pass_cells() cells (0 where a run has no such cut),
     // each walked in an order of its own. A NEO then takes a C-th of its group's tiles whatever the group's
-    // tile-rows, where runs of whole tile-rows give every NEO as many as the busiest
-    bool cells_dealt() const { return window_in_place() && group_rows_dealt % C() != 0; }
-    // The most output tiles a NEO of a base plan with its window in place takes: its block of the output's shard
+    // tile-rows, where runs of whole tile-rows give every NEO as many as the busiest. (A gathered block's cells are
+    // dealt by channel tiles instead: window_gathered)
+    bool cells_dealt() const { return window_block() && (window_gathered || group_rows_dealt % C() != 0); }
+    // The most output tiles a NEO of a base plan with its window in one block takes: its block of the output's shard
     i64 neo_cells() const;
     i64 cell_passes() const;
     i64 pass_cells() const;
-    // cb_window_rows: the gather's slots, or with the window in place the tile-rows of the cluster's input shard
+    // cb_window_rows: the gather's slots (with a gathered block: the group's tile-rows, rounded up to as many for
+    // each reader thread), or with the window in place the tile-rows of the cluster's input shard
     i64 window_rows_entries() const;
     i64 k_lo() const;
     i64 k_hi() const { return geo.k_t() - k_lo(); }

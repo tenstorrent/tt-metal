@@ -745,7 +745,7 @@ i64 Plan::n_sub() const {
     if (cells_dealt()) {  // a pass's cells are on one strip of the cluster's channel tiles
         return std::min<i64>(n_b(), conv2d_cells::kStripColumns);
     }
-    if (window_in_place()) {
+    if (window_block()) {
         return dealt_pass_shape(neo_tile_rows(), n_b(), geo.fp32_dest_acc_en).second;
     }
     const i64 cap = dest_tiles(geo.fp32_dest_acc_en) / (mb2() ? m_b : 1);
@@ -770,10 +770,34 @@ CellCuts cell_cuts(const Plan& plan) {
     const i64 run = plan.neo_cells();
     const i64 n_b = plan.n_b();
     if (run < 1 || run > static_cast<i64>(conv2d_cells::kMaxRunCells) || n_b < 1 ||
-        n_b > static_cast<i64>(conv2d_cells::kMaxColumns)) {
+        (!plan.window_gathered && n_b > static_cast<i64>(conv2d_cells::kMaxColumns))) {
         return {};
     }
     CellCuts cuts{.found = true};
+    if (plan.window_gathered) {  // by channel tiles: a strip's cells on each group of the block's tile-rows
+        const i64 strip = static_cast<i64>(conv2d_cells::kStripColumns);
+        const i64 neo_strips = n_b / (plan.C() * strip);
+        if (neo_strips < 1 || neo_strips * plan.C() * strip != n_b) {
+            return {};
+        }
+        const auto block_rows = static_cast<std::uint32_t>(plan.group_rows_dealt);
+        const auto threads = static_cast<std::uint32_t>(kReaders);
+        CellCuts cuts{.found = true};
+        for (std::uint32_t group = 0; group < conv2d_cells::block_groups(block_rows, threads); ++group) {
+            const conv2d_cells::RunCut cut = conv2d_cells::run_cut(
+                0,
+                conv2d_cells::group_rows(group, block_rows, threads) * conv2d_cells::kStripColumns,
+                conv2d_cells::kStripColumns,
+                static_cast<std::uint32_t>(dest_tiles(plan.geo.fp32_dest_acc_en)));
+            if (!cut.found) {
+                return {};
+            }
+            cuts.passes += static_cast<i64>(cut.passes) * neo_strips;
+            cuts.pass_cells = std::max<i64>(cuts.pass_cells, cut.most);
+            cuts.pass_rows = std::max<i64>(cuts.pass_rows, cut.rows);
+        }
+        return cuts;
+    }
     for (i64 neo = 0; neo < plan.C(); ++neo) {
         const auto run_cells = static_cast<std::uint32_t>(run);
         const auto columns = static_cast<std::uint32_t>(n_b);
@@ -883,6 +907,10 @@ i64 Plan::wmc_shares() const {
 i64 Plan::window_depth_blocks() const {
     if (kind != PlanKind::Base) {
         return 0;
+    }
+    if (window_gathered) {  // a reader thread's slots hold one group of the block's tile-rows
+        return static_cast<i64>(conv2d_cells::group_depth(
+            static_cast<std::uint32_t>(group_rows_dealt), static_cast<std::uint32_t>(kReaders)));
     }
     const i64 cap = kRingCap / (C() * geo.entry_tiles() * geo.tile_bytes);
     const i64 units =
@@ -1132,8 +1160,7 @@ LimitTerms Plan::limit_terms() const {
                 terms.engine = static_cast<double>(neo_tile_rows() * n_b()) * g.product_tiles() * kWMmSnake;
             } else if (mb2()) {
                 terms.engine =
-                    static_cast<double>((window_in_place() ? neo_cells() : neo_tile_rows() * n_b()) * g.k_t()) *
-                    kWMmSnake;
+                    static_cast<double>((window_block() ? neo_cells() : neo_tile_rows() * n_b()) * g.k_t()) * kWMmSnake;
                 if (cells_dealt()) {
                     terms.engine += static_cast<double>(cell_passes()) * kWCellPass;
                 }
@@ -1298,7 +1325,7 @@ i64 Plan::pass_rows() const {
         if (cells_dealt()) {
             return cell_cuts(*this).pass_rows;
         }
-        return window_in_place() ? dealt_pass_shape(neo_tile_rows(), n_b(), geo.fp32_dest_acc_en).first : m_b;
+        return window_block() ? dealt_pass_shape(neo_tile_rows(), n_b(), geo.fp32_dest_acc_en).first : m_b;
     }
     const i64 rows = rounds_per_group * m_b;
     const i64 dest = dest_tiles(geo.fp32_dest_acc_en);
@@ -2045,6 +2072,29 @@ bool window_fits_in_place(const Plan& plan) {
     return g.in_shard_rows == std::min(plan.out_shard_rows(), g.m()) && g.in_shard_bytes <= kRingCap;
 }
 
+// Whether a base plan can take its window as one gathered block and deal its cells by channel tiles
+// (Plan::window_gathered, with group_rows_dealt set).
+bool window_fits_block(const Plan& plan) {
+    const Geometry& g = plan.geo;
+    // The input is on the device in shards, read straight from them, and the NEOs pack the output in place.
+    if (g.host_upload != HostUpload::None || g.source != Source::Shard || g.banded() || plan.g_n != 1 ||
+        plan.out_dram) {
+        return false;
+    }
+    // The fused unit of one row-major entry a tile-row: a 1x1 window on whole channel tiles.
+    if (g.taps() != 1 || g.row_entries() != 1 || g.taps_regime || g.dense() || g.c_in % kTile || !plan.mb2()) {
+        return false;
+    }
+    // A NEO's cells: whole strips of channel tiles, more than one pass, each strip with a cut into passes, the kernel's
+    // table holding them all, and one block of the output's ring.
+    if (plan.neo_cells() <= dest_tiles(g.fp32_dest_acc_en) || plan.neo_cells() > kRingBlockTiles ||
+        !cell_cuts(plan).found || cell_cuts(plan).passes > static_cast<i64>(conv2d_cells::kMaxRunPasses)) {
+        return false;
+    }
+    // One ring holds the group's tile-rows.
+    return plan.window_rows_entries() * g.entry_tiles() * g.tile_bytes <= kRingCap;
+}
+
 // choose_plan's enumeration of one form of the call: the best plan of each unit into `best_of`, in the order the
 // slots are first filled. A refusal of the form's ring predicate comes back as its reason.
 std::optional<std::string> choose_unit_plans(
@@ -2168,13 +2218,14 @@ std::optional<std::string> choose_unit_plans(
                 }
             }
             std::set<i64> seen;
+            std::optional<Plan> best_rounds;  // the best plan of whole rounds
             for (i64 g = 1; g <= num_clusters / g_n; ++g) {
                 const i64 rpg = ceil_div(r_m, g);
                 if (!seen.insert(rpg).second) {
                     continue;
                 }
                 const i64 g_m = ceil_div(r_m, rpg);
-                offer(base_plan(
+                const Plan plan = base_plan(
                     host_shards_for(geo, rpg * kCompute * mb * kTile, g_n),
                     g_m,
                     g_n,
@@ -2182,7 +2233,41 @@ std::optional<std::string> choose_unit_plans(
                     mb,
                     out_dram,
                     weight_mcast,
-                    grid_x));
+                    grid_x);
+                if (offer(plan) && (!best_rounds || plan.limit() < best_rounds->limit())) {
+                    best_rounds = plan;
+                }
+            }
+            // The plans that deal cells of a gathered window (Plan::window_gathered): groups of any count of tile-rows,
+            // the NEOs taking them by channel tiles and the gather reading every tile-row of a group once. Offered as
+            // the cells of a window in place are: only where the plan's limit is lower than that of the best plan of
+            // whole rounds and is its engines' term.
+            if (mb == 2 && g_n == 1 && best_rounds) {
+                std::set<i64> seen_rows;
+                for (i64 g = 1; g <= num_clusters; ++g) {
+                    const i64 rows = ceil_div(geo.m_t(), g);
+                    if (!seen_rows.insert(rows).second) {
+                        continue;
+                    }
+                    Plan plan = base_plan(
+                        geo,
+                        ceil_div(geo.m_t(), rows),
+                        g_n,
+                        ceil_div(rows, kCompute * mb),
+                        mb,
+                        out_dram,
+                        weight_mcast,
+                        grid_x);
+                    plan.group_rows_dealt = rows;
+                    plan.window_gathered = true;
+                    if (!window_fits_block(plan)) {
+                        continue;
+                    }
+                    const LimitTerms terms = plan.limit_terms();
+                    if (terms.engine >= terms.max() && plan.limit() < best_rounds->limit()) {
+                        offer(plan);
+                    }
+                }
             }
         }
     }

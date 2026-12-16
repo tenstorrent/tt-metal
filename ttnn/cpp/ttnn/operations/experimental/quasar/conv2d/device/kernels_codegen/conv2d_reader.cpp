@@ -124,6 +124,9 @@
 #include "api/tensor/noc_traits.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
+#ifdef CONV2D_WINDOW_BLOCK
+#include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_cell_runs.hpp"
+#endif
 #ifdef CONV2D_BAND
 #include "api/scratchpad.h"
 #include "api/semaphore.h"
@@ -298,7 +301,12 @@ void kernel_main() {
 #else
     const uint32_t ring_first = win.get_write_ptr();
 #endif
+#if defined(CONV2D_WINDOW_BLOCK)
+    // A block that every NEO sees whole: a thread's slots are window_depth_blocks entries back to back.
+    const uint32_t slot_jump = win.get_entry_size();
+#else
     const uint32_t slot_jump = C * win.get_entry_size();
+#endif
     const uint32_t slot_end = ring_first + window_depth_blocks * slot_jump;
     uint32_t entry_addr = ring_first;  // L1 address of the open entry
     // Every read and zero lands through the ring's own endpoint, at the open entry's offset from the ring's write
@@ -890,7 +898,31 @@ void kernel_main() {
                               }
                               finish_entry();
                           };
-#ifdef CONV2D_MB2
+#if defined(CONV2D_WINDOW_BLOCK)
+    // CONV2D_WINDOW_BLOCK (the host's Plan::window_gathered): the ring is one block of the cluster's tile-rows, an
+    // entry each, which every NEO sees (the NEOs take the block's cells by channel tiles: conv2d_cell_runs.hpp). The
+    // block lies in groups of tile-rows, one a thread (conv2d_cells::group_rows): this thread's slots hold its group's,
+    // of the cluster's window_rows tile-rows from window_first on. A slot without one is pushed as it is (nothing reads
+    // it), so that every thread pushes window_depth_blocks entries: a NEO waits for as many from each in turn.
+    static_assert(row_entries == 1 && taps == 1 && !dense, "a block's entry is a tile-row's 1x1 window");
+    static_assert(
+        window_depth_blocks == conv2d_cells::group_depth(get_arg(args::window_block_rows), R),
+        "a thread's slots hold the largest group of the block's tile-rows");
+    const uint32_t window_first = get_arg(args::window_first);
+    const uint32_t window_rows = get_arg(args::window_rows);
+    for (uint32_t k = 0; k < window_depth_blocks; ++k) {
+        const uint32_t block_row = conv2d_cells::group_first(t) + k;
+        if (k >= conv2d_cells::group_rows(t, get_arg(args::window_block_rows), R) || block_row >= window_rows) {
+            drain();  // two entries in flight: the one in flight is pushed first (the ring's order)
+            win.reserve_back(1);
+            win.push_back(1);
+            continue;
+        }
+        const uint32_t p0 = (window_first + block_row) * TILE_ROWS;
+        const uint32_t rem0 = p0 % (out_h * out_w);
+        gather_tap(0, 0, p0, p0 / (out_h * out_w), rem0 / out_w, rem0 % out_w);
+    }
+#elif defined(CONV2D_MB2)
     // CONV2D_MB2: the unit's M_b tile-rows tap by tap, tap-major: entries (tap, i) for i < M_b side by side, so the
     // NEO's fused unit finds both tile-rows' blocks of a K tile at the front of its ring (it waits and pops M_b at a
     // time).

@@ -69,6 +69,7 @@ std::vector<std::int64_t> plan_key(const cg::Plan& plan) {
         plan.g_n,
         plan.rounds_per_group,
         plan.group_rows_dealt,
+        plan.window_gathered,
         plan.m_b,
         plan.out_dram,
         plan.weight_mcast,

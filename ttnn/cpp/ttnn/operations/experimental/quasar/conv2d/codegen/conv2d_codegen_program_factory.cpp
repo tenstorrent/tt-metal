@@ -186,24 +186,32 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     // the writer hart pushes whole and every NEO sees whole; the program has no gather reader. Such a plan deals the
     // cluster's tile-rows to its NEOs in runs, or its cells (Plan::cells_dealt), so a block of the borrowed output is
     // a NEO's run.
+    // A plan that deals cells of a gathered window (Plan::window_gathered) has the same block, filled by the gather
+    // reader: an entry a tile-row of the group, each reader thread's slots holding a group of them
+    // (conv2d_cells::group_rows), which the NEOs take in turn.
     const bool window_in_place = plan.window_in_place();
+    const bool window_block = plan.window_block();
+    const bool window_gathered = window_block && !window_in_place;
     const bool cells_dealt = plan.cells_dealt();
-    const i64 out_block = window_in_place              ? plan.neo_cells()
+    // (With a gathered block the NEOs take their cells by channel tiles: a block is a NEO's channel tiles of one
+    // tile-row.)
+    const i64 out_block = window_gathered              ? plan.n_b() / C
+                          : window_block               ? plan.neo_cells()
                           : (out_direct || out_shadow) ? plan.m_b * geo.n_t()
                                                        : plan.n_sub();
     const bool sub_blocked = out_blocked && !out_shadow;
     const TensorParamName kInput{"input"};
-    if (window_in_place) {
+    if (window_block) {
         TT_FATAL(
             out_direct && plan.mb2() && geo.row_entries() == 1 && !geo.taps_regime,
-            "conv2d codegen: a window in place needs the output packed in place ({}), the fused unit ({}) of one entry "
-            "a tile-row ({}) and no taps regime ({})",
+            "conv2d codegen: a window in one block needs the output packed in place ({}), the fused unit ({}) of one "
+            "entry a tile-row ({}) and no taps regime ({})",
             out_direct,
             plan.mb2(),
             geo.row_entries(),
             geo.taps_regime);
         TT_FATAL(
-            plan.group_rows_dealt * plan.n_b() == C * out_block,
+            window_gathered || plan.group_rows_dealt * plan.n_b() == C * out_block,
             "conv2d codegen: a group of {} tile-rows x {} channel tiles is not {} runs of {} tiles",
             plan.group_rows_dealt,
             plan.n_b(),
@@ -227,6 +235,18 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             "conv2d codegen: a NEO's run of the output is {} tiles, a block of its ring at most {}",
             out_block,
             cg::kRingBlockTiles);
+    }
+    if (window_gathered) {
+        TT_FATAL(
+            cells_dealt && !geo.banded() && plan.window_depth_blocks() * C >= plan.group_rows_dealt,
+            "conv2d codegen: a gathered block holds the cells ({}) of a group's {} tile-rows in {} entries, read "
+            "straight from the input's shards ({})",
+            cells_dealt,
+            plan.group_rows_dealt,
+            plan.window_depth_blocks() * C,
+            !geo.banded());
+    }
+    if (window_in_place) {
         TT_FATAL(
             geo.m() % cg::kTile == 0 && geo.in_shard_rows == std::min(plan.out_shard_rows(), geo.m()),
             "conv2d codegen: a window in place needs the input's shards ({} sticks) to be the output's ({} of {} "
@@ -404,6 +424,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     }
     reader.compiler_options.defines = defines_of({
         {"CONV2D_MB2", plan.mb2() && geo.row_entries() > 1},
+        {"CONV2D_WINDOW_BLOCK", window_gathered},
         {"CONV2D_TAPS", geo.taps_regime},
         {"CONV2D_SPANS", spans},
         {"CONV2D_ROT", rotated},
@@ -451,11 +472,17 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         set_args(reader.compile_time_args, {{"band_read_bytes", cg::kBandReadBytes}});
     }
     set_args(reader.compile_time_args, {{"window_depth_blocks", plan.window_depth_blocks()}});
+    if (window_gathered) {
+        set_args(reader.compile_time_args, {{"window_block_rows", plan.group_rows_dealt}});
+    }
     if (lean) {
         set_args(reader.compile_time_args, {{"gather_inflight", plan.gather_inflight()}});
     }
     reader.runtime_arg_schema.runtime_arg_names = {
         "num_rounds", "round_start", "band_first", "band_sticks", "band_rows"};
+    if (window_gathered) {
+        append(reader.runtime_arg_schema.runtime_arg_names, {"window_first", "window_rows"});
+    }
     if (rotated) {
         reader.runtime_arg_schema.runtime_arg_names.push_back("round_rot");
     }
@@ -595,20 +622,21 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
              {"CONV2D_WMC_SUB", sub_major},
              {"CONV2D_FUSED_TILIZE", cg::fused_tilize(plan)},
              {"CONV2D_OUT_BLOCKED", sub_blocked},
-             {"CONV2D_OUT_UNIT", sub_blocked && !window_in_place && out_block != plan.n_sub()},
+             {"CONV2D_OUT_UNIT", sub_blocked && !window_block && out_block != plan.n_sub()},
              {"CONV2D_OUT_SHADOW", out_shadow},
              {"CONV2D_MB2", plan.mb2()},
              {"CONV2D_MB2_ONE", plan.mb2() && geo.row_entries() == 1},
              {"CONV2D_TAPS", geo.taps_regime},
              {"CONV2D_SPANS", spans},
-             {"CONV2D_WINDOW_IN_PLACE", window_in_place},
+             {"CONV2D_WINDOW_IN_PLACE", window_block},
              {"CONV2D_CELL_RUNS", cells_dealt},
+             {"CONV2D_CELL_COLUMNS", window_gathered},
              {"CONV2D_WMC_PADS", !pads.empty()}});
         compute.compiler_options.defines = defines_of(flags);
     }
     compute.dfb_bindings.push_back(
-        window_in_place ? tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_window_rows"}, "cb_window_rows")
-                        : tt::tt_metal::ConsumerOf(DFBSpecName{"cb_window_rows"}, "cb_window_rows"));
+        window_block ? tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_window_rows"}, "cb_window_rows")
+                     : tt::tt_metal::ConsumerOf(DFBSpecName{"cb_window_rows"}, "cb_window_rows"));
     if (!plan.mb2()) {
         compute.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_window_tiles"}, "cb_window_tiles"));
         compute.dfb_bindings.push_back(tt::tt_metal::ConsumerOf(DFBSpecName{"cb_window_tiles"}, "cb_window_tiles"));
@@ -655,8 +683,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     }
     // A NEO's run of the cluster's output tiles, by tile-rows or by cells: its block of the borrowed output.
     const std::vector<std::pair<std::string, i64>> window_ring_ct = {
-        {"window_ring_rows", plan.window_rows_entries()}, {"neo_run_tiles", out_block}};
-    if (window_in_place) {
+        {"window_ring_rows", plan.window_rows_entries()}, {"neo_run_tiles", plan.neo_cells()}};
+    if (window_block) {
         set_args(compute.compile_time_args, window_ring_ct);
         if (cells_dealt) {
             // The kernel cuts a run into passes itself (conv2d_cell_runs.hpp), and checks that it finds the plan's.
@@ -697,7 +725,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
                            ? ttnn::create_writer_datamovement_config()
                            : with_explicit_sync(ttnn::create_writer_datamovement_config(), writer_explicit);
     writer.compiler_options.defines = defines_of({
-        {"CONV2D_WINDOW_IN_PLACE", window_in_place},
+        {"CONV2D_WINDOW_IN_PLACE", window_block},
+        {"CONV2D_WINDOW_GATHERED", window_gathered},
+        {"CONV2D_CELL_COLUMNS", window_gathered},
         {"CONV2D_ROT", rotated},
         {"CONV2D_OUT_BLOCKED", sub_blocked},
         {"CONV2D_OUT_DIRECT", out_direct},
@@ -709,13 +739,15 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
                     : tt::tt_metal::ConsumerOf(DFBSpecName{"cb_out_tiles"}, "cb_out_tiles"));
     if (window_in_place) {
         writer.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_window_rows"}, "cb_window_rows"));
+    }
+    if (window_block) {
         set_args(writer.compile_time_args, window_ring_ct);
     }
     writer.tensor_bindings.push_back({.tensor_parameter_name = kOutput, .accessor_name = "output"});
     set_args(writer.compile_time_args, threads_ct);
     set_args(writer.compile_time_args, unit_ct);
     set_args(writer.compile_time_args, channel_ct);
-    if (window_in_place) {
+    if (window_block) {
         writer.runtime_arg_schema.runtime_arg_names = {"window_rows"};
     } else {
         writer.runtime_arg_schema.runtime_arg_names = {"num_rounds", "round_start", "col_start"};
@@ -751,7 +783,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         i64 num_rounds = 0, round_start = 0, col_start = 0, band_first = 0, band_sticks = 0, band_rows = 0;
         i64 round_rot = 0;
         // A plan that deals tile-rows (its window in place): the tile-rows of M group m, from the first of its shard.
-        i64 window_rows = 0;
+        i64 window_rows = 0, window_first = 0;
     };
     std::vector<std::pair<CoreCoord, CoreArgs>> per_core;
     for (i64 n = 0; n < plan.g_n; ++n) {
@@ -762,8 +794,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             std::tie(a.band_first, a.band_sticks) = plan.band_of(m);
             a.band_rows = plan.band_rows_of(m);
             a.round_rot = plan.round_rot(n, a.num_rounds);
-            if (window_in_place) {
+            if (window_block) {
                 a.window_rows = std::min(plan.group_rows_dealt, geo.m_t() - m * plan.group_rows_dealt);
+                a.window_first = m * plan.group_rows_dealt;
                 TT_FATAL(a.window_rows >= 1, "conv2d codegen: M group {} of {} has no tile-row", m, plan.g_m);
             }
             per_core.emplace_back(cores[n * plan.g_m + m], a);
@@ -793,10 +826,14 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             if (rotated) {
                 r["round_rot"][core] = u32(a.round_rot);
             }
+            if (window_gathered) {
+                r["window_first"][core] = u32(a.window_first);
+                r["window_rows"][core] = u32(a.window_rows);
+            }
         }
         weight_args_values.runtime_arg_values["col_start"][core] = u32(a.col_start);
         auto& c = compute_args.runtime_arg_values;
-        if (window_in_place) {
+        if (window_block) {
             c["window_rows"][core] = u32(a.window_rows);
         } else {
             c["num_rounds"][core] = u32(a.num_rounds);
@@ -812,7 +849,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             c["wmc_shares"][core] = plan.wmc() ? wmc_values.at("wmc_num_inj").at(core) : 1u;
         }
         auto& w = writer_args.runtime_arg_values;
-        if (window_in_place) {
+        if (window_block) {
             w["window_rows"][core] = u32(a.window_rows);
         } else {
             w["num_rounds"][core] = u32(a.num_rounds);

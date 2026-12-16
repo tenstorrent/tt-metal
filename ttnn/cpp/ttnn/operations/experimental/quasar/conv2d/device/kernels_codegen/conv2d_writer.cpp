@@ -33,7 +33,10 @@
 // Such a plan deals the cluster's output tiles to its NEOs in runs of neo_run_tiles (whole tile-rows, or cells:
 // conv2d_cell_runs.hpp), and cb_out_tiles, the cluster's own shard of the output, is BLOCKED by a run (block t from
 // NEO t): the NEOs packed it in place, and the writer returns the credit of the block of every NEO that the cluster's
-// window_rows tile-rows reach.
+// window_rows tile-rows reach. A plan that deals cells of a gathered window (CONV2D_WINDOW_GATHERED, the host's
+// Plan::window_gathered) has the same runs and blocks, but its cb_window_rows is filled by the gather reader: this hart
+// does not push it, and its cells are dealt by channel tiles (CONV2D_CELL_COLUMNS): cb_out_tiles is BLOCKED by a NEO's
+// channel tiles of one tile-row, block b from NEO b mod C.
 
 #include <cstdint>
 
@@ -80,17 +83,28 @@ void kernel_main() {
 #if defined(CONV2D_WINDOW_IN_PLACE)
     static_assert(W == 1, "one writer hart pushes the input's shard and takes the output's blocks in order");
     static_assert(n_tiles == N_b, "the cluster's NEOs pack whole tile-rows of the output in place");
-    constexpr uint32_t window_ring_rows = get_arg(args::window_ring_rows);
     constexpr uint32_t run_tiles = get_arg(args::neo_run_tiles);  // a NEO's run: its block of the output's shard
     static_assert(run_tiles >= 1, "a NEO's run holds a tile");
     const uint32_t cluster_rows = get_arg(args::window_rows);  // the cluster's tile-rows of the output (0: a pad)
+#if !defined(CONV2D_WINDOW_GATHERED)
+    constexpr uint32_t window_ring_rows = get_arg(args::window_ring_rows);
     DataflowBuffer window(dfb::cb_window_rows);
     window.reserve_back(window_ring_rows);
     window.push_back(window_ring_rows);
+#endif
+#if defined(CONV2D_CELL_COLUMNS)
+    // The cells dealt by channel tiles: a block is one NEO's channel tiles of one tile-row, block b NEO b mod C's.
+    constexpr uint32_t neo_tiles = n_tiles / C;
+    for (uint32_t b = 0; b < cluster_rows * C; ++b) {
+        out.wait_front(neo_tiles);
+        out.pop_front(neo_tiles);
+    }
+#else
     for (uint32_t first = 0; first < cluster_rows * n_tiles; first += run_tiles) {
         out.wait_front(run_tiles);
         out.pop_front(run_tiles);
     }
+#endif
 #elif defined(CONV2D_OUT_DIRECT)
     // The ring's blocks are dealt to the writer harts as to the NEOs, in turn: this hart takes the blocks of its
     // `group` NEOs, in order.
