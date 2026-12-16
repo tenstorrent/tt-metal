@@ -13,6 +13,7 @@ from safetensors import safe_open
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from models.demos.deepseek_v3_d_p.tests.v4.dsv41_bfp4 import reference_bfp4
 from models.demos.deepseek_v3_d_p.tt.v4.dsv41_checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.v4.dsv41_chunks import PrefillReplayChunk
 from models.demos.deepseek_v3_d_p.tt.v4.dsv41_codecs import kv_fp4_round_trip
@@ -87,16 +88,14 @@ def test_compressed_kv(device, layer: int) -> None:
         device, torch.tensor(result.positions), theta=config["compress_rope_theta"], scaling=config["rope_scaling"]
     )
     rotated = ttnn.to_torch(rope.forward(ttnn.reshape(result.latent, (1, 1, len(latent), 512))))[0, 0].float()
-    groups = rotated.view(-1, 16)
-    step = 2.0 ** (groups.abs().amax(1, keepdim=True).clamp_min(2**-126).log2().floor() - 2)
-    bfp = ((groups / step).round().clamp(-7, 7) * step).view_as(rotated)
+    bfp = reference_bfp4(rotated)
     logical = kv_fp4_round_trip(rotated)
     # Blackhole, chunk 10, logs/compressed-kv/device.XJmd9V, 67 L20 + 33 L2 rows.
     # Worst PCC / NRMSE / relative Linf measured independently per row:
     # latent .999996 / .002998 / .02204, Frozen .992140 / .1255 / .3577.
     # Same-input E2M1 vs BFP4 .987387 / .1592 / .7919 is entirely codec error:
     # BFP4 must match nearest-even exactly (native tile cast reached only .965685 PCC).
-    assert_equal(bfp.bfloat16(), kv, name="nearest-even BFP4")
+    assert_equal(bfp, kv, name="nearest-even BFP4")
     assert_accurate(
         expected, latent, name="latent", slice_dim=0, pcc_threshold=0.99999, nrmse_threshold=0.004, linf_threshold=0.03
     )
