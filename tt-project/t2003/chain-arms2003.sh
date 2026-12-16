@@ -7,13 +7,13 @@ Q=/home/smarton/fasth3/data/t2003; D=/home/smarton/fasth3/tt-metal/tt-project/wo
 CHAIN_SSH=; CHAIN_BOX=blx04; CHAIN_TASK=2003; CHAIN_LOG=$Q/chain.log
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 REASON="task 2003 finds why the voice clip re-render differs from the old one (condition-rows switch off vs on, same box, one job at a time)"
-export FASTH3_BLX04_REASON="$REASON" FASTH3_BLX04_DUE=16:45 FASTH3_BLX04_TASK=2003
+export FASTH3_BLX04_REASON="$REASON" FASTH3_BLX04_DUE=17:15 FASTH3_BLX04_TASK=2003
 FORMS=${*:-card}
 for M in $FORMS; do
 for t in 1 2; do
   SPEC=$D/job-$M-r$t.spec; CHAIN_STATE=$Q/$M.state
   printf '%s\n' "ID=audio-t2003-$M-r$t" TASK=t2003 "CONFIG=audio-t2003-$M-r$t" TIMEOUT=600 WORKDIR=$Q ENV=$D/env2003.yaml \
-    "CMD=bash $D/job2003.sh 570 $M" "# blx04 reason: $REASON" "# blx04 due: 16:45" > /tmp/job-$M-r$t.spec
+    "CMD=bash $D/job2003.sh 570 $M" "# blx04 reason: $REASON" "# blx04 due: 17:15" > /tmp/job-$M-r$t.spec
   cp /tmp/job-$M-r$t.spec $Q/job-$M-r$t.spec
   chain_job $M.$t $D/blx04-submit.sh $Q/job-$M-r$t.spec || true
   ok=${CHAIN_JOB_EXIT:-6}

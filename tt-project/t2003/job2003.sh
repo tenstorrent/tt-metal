@@ -15,6 +15,7 @@ mkdir -p $Q/job && cp -f $W/tt-project/t2003/drive2003.py $Q/job/ && cp -f $S180
 case $FORM in
   voice)   TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0" ;;
   voicerows) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_CONDITION_SHORT_ROWS=0" ;;
+  voicefix) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0" ;;
   voicepad) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T2003_VOICE_PAD=1" ;;
   voicenofloor) TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 MINIMAX_H3_AGMM_TABLE_FLOOR=0" ;;
   default) TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="" ;;
