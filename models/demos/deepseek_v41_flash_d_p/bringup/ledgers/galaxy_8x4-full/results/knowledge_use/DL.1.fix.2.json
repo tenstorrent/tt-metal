@@ -1,0 +1,53 @@
+{
+ "used": [
+  {
+   "id": "DS41-570",
+   "how": "test_serving_load releases the held model before the SERVING_LOAD=full side loads, so the load-time env flip does not raise NeedsFreshProcess (F269)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-590",
+   "how": "PathCount (test_no_rebuild) hooks BSEL_CHECK in place on the held type's globals and the module's; reused, not monkeypatch.setitem",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the F281 weight registry keeps a released build's expert tensors alive, which skews DRAM comparisons across two loads (added as DS41-592)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "nothing padded or inflated; the change only removes weights from the load"
+  },
+  {
+   "id": "OV-157",
+   "answer": "done",
+   "evidence": "tests/test_serving_load.py: (1) PathCount around the chunks; _coverage asserts block top-k > 0 and engine chunks > 0 (single on steady / resumed, packed on packed) per case on both sides; (2) _coverage asserts outputs = layers 0-19 and served writes = layers 0-20 for steady, resumed and all 8 packed slots on both sides; (3) runtime.compile removed; test_no_rebuild loads through _runtime -> adapter.load_model with DS41_DECODER_SKIP=decode and SERVING_LOAD unset (auto -> prefill), so it compiles and asserts 0 rebuilds on the slimmed layers 0-20 load. Device run not done: the gate was refused for host memory (infra, needs a node reboot)"
+  }
+ ],
+ "infra": "gate --check 2026-12-16 ~14:00: SAFE_PYTEST_RESULT INFRA (host memory too low: available 231 GB, leaked 89.7 GB in the driver, test_no_rebuild needs 242.7 GB); resident runner dead; node reboot needed",
+ "cited_only": [
+  "DS41-592"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "DL.1",
+  "role": "fix",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T13:42:54",
+  "head": "01801dc7afc",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DL.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/DL.1.fix.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_serving_load.py"
+  ]
+ }
+}

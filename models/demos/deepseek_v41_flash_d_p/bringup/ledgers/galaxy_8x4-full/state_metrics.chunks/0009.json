@@ -1,4 +1,7 @@
 {
+ "DL.1": {
+  "determinism_max_abs_diff": 0.0
+ },
  "GL.1": {},
  "GL.2": {
   "drift_from_official_golden_s524288_l02": 1,

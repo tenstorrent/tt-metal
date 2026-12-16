@@ -227,10 +227,13 @@ def reserve_forks(model) -> None:
         # mHC (MHC_FUSED=on): attn_hc's hc lives to ffn_collapse, both collapses' y to their norm; ffn_hc's hc is the
         # next layer's pending pre (allocates)
         blk.attn_hc.out_sites = ("fork.attn_hc.hc", "fork.attn_hc.y")
-        blk.ffn_hc.out_sites = (None, "fork.ffn_hc.y")
         _reserve_fork(mesh, "fork.attn_hc.hc", [1, 1, rows, cfg.hc * (cfg.hc + 2)], f32)
-        for s in ("fork.attn_hc.y", "fork.ffn_hc.y"):
-            _reserve_fork(mesh, s, [1, 1, rows, hid], stream_dtype())
+        _reserve_fork(mesh, "fork.attn_hc.y", [1, 1, rows, hid], stream_dtype())
+        if getattr(blk, "part", "full") != "full":  # DL.1 (SERVING_LOAD=prefill): a KV head, attn_hc + attn_norm only
+            _name_norm(mesh, blk.attn_norm, "fork.attn_norm", q)
+            continue
+        blk.ffn_hc.out_sites = (None, "fork.ffn_hc.y")
+        _reserve_fork(mesh, "fork.ffn_hc.y", [1, 1, rows, hid], stream_dtype())
         # the residuals' mhc_post(stats_weight=): attn_residual's row is read by this layer's ffn_hc (ffn's row
         # by the next layer: allocates); the partials scratch is dead when the op ends (one for both)
         blk.attn_res.out_sites = ("fork.post.row", "fork.post.scratch")

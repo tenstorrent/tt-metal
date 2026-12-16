@@ -1,0 +1,59 @@
+{
+ "used": [
+  {
+   "id": "DS41-538",
+   "how": "its 'released model's device memory did not come back' pointed at the cause of the OOM: the determinism model held in the shared process; the test now runs in a process of its own",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-592",
+   "how": "kept _release() (batch.release + weights.clear) between the sides",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-538",
+   "evidence": "DS41-538 / DS41-316 put a released model's residual at 2.8-3.1 GB a chip; DL.1 test_serving_load (plain process, DL.1.check.log 2026-12-16 ~14:12) measured 19.179 of 19.235 GiB a chip still allocated after the full serving load was released: nearly nothing came back (added as DS41-593)",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "a test that needs two model loads cannot be BATCH_SHARED: the gate puts it in the determinism unit's process (F285 config sharing), and that model's DRAM is not returned (DS41-593)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "nothing padded or inflated; the change only leaves weights out of the load"
+  },
+  {
+   "id": "OV-157",
+   "answer": "done",
+   "evidence": "test_serving_load passed on the device: block top-k / gather engine per case on both sides (3 calls, 1 engine chunk each), served writes of layers 0-20 and outputs of 0-19 asserted for every case, 353 records 0 differ; runtime.compile is not run here. test_no_rebuild loads via _runtime -> adapter.load_model with DECODER_SKIP=decode and SERVING_LOAD unset (auto -> prefill = layers 0-19 + layer 20's KV head); not run this attempt: the safe runner refused it for host memory (infra)"
+  }
+ ],
+ "infra": "test_no_rebuild SAFE_PYTEST_RESULT INFRA: host memory 234.5 GB available, needs 242.7 GB, 93.6 GB leaked in the driver; node reboot needed; a second test_serving_load run (after a metric-only fix of serving_load_dram_peak_freed_gib) was also refused: needs 247.8 GB, 234.4 GB available",
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "DL.1",
+  "role": "fix",
+  "attempt": 3,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T14:16:05",
+  "head": "f068a010f07",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/DL.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/DL.1.fix.3.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_serving_load.py"
+  ]
+ },
+ "cited_only": [
+  "DS41-593"
+ ]
+}

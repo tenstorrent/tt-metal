@@ -801,3 +801,33 @@ serving-load unit needs ~248 GB, 234.6 available. Asked the owner: REBOOT the no
 
 **Standing reminders.** Run the test-reviewer before any new/changed test's gate (it found 3 real gaps today). Never
 leave an uncommitted framework edit in the tree while an agent runs (charged to the agent). Always `resume --until`.
+
+## 2026-12-16 session start after REBOOT (infrastructure)
+
+- 14:43 node rebooted (BMC power cycle) by owner request, to clear the ~93.5 GB host memory leaked in the driver.
+  Re-reserved: Slurm job 287009, running since 14:54:48. Owner: do not change the hostmem margin.
+- 14:56 box check: no chip locks held; 33 /dev/tenstorrent; recover-hosts (skip mpi stress / reset / sys-triage) OK,
+  all 34224 links match, all healthy; test_box on the spec's 8x4 PASS (17 s). Build intact, no rebuild.
+- Host RAM baseline after reboot: total 405.1 GB, free 347.2 GB, available 353.1 GB (before the reboot: 234.6 GB
+  available). The leak is gone (+~118 GB available); DL.1's serving load needs ~248 GB.
+- In place: weight cache /scratch/.../tt_cache (570 GB), goldens mirror golden_full (84 GB), checkpoint hf_full
+  (-> /data, 44 of 48 shards: 1 and 44-46 are vision / MTP, dropped on purpose).
+- DL.1's uncommitted agent edits kept as listed in the hand-off (tree not cleaned).
+- 15:0x resumed `resume --until DL.1` in tmux orch (first launch at 15:00 failed: the tmux shell had no python env; relaunched with python_env active). Goldens and weight cache in sync. Determinism unit kept; test_serving_load started ~15:03 (model load; host RAM available 340.6 GB at start). Watch armed, heartbeat every 15 min.
+- 15:09 DL.1 test_serving_load PASS (627 s). 15:10 test_no_rebuild started (model load; host RAM available 276.8 GB at 15:11).
+- 15:14 DL.1 test_no_rebuild PASS (276 s; host RAM after: 328.0 GB available, 4.2 GB leaked by the run). All three units
+  passed, but the gate FAILED on the isolation-reach check (F339): the gate I wrote for DL.1 had no isolation test.
+  Classification: overseer gate-definition gap (not the agent's code). The orchestrator started fix attempt 4 anyway:
+  aborted after ~1 min (OV-158), run paused. Plan: add the standing served-isolation test (DECODER_SKIP=decode env, so
+  it runs the new serving load; ~3-8 min) as the gate's 4th unit after a test-reviewer pass, then gate --continue
+  (runs only that unit). Framework question noted: a gate whose only failure is a gate-definition check should stop for
+  the overseer, not start an agent attempt.
+- 15:2x test-reviewer on the gate change: CUT my proposed served-isolation unit (it never reaches the refusal paths
+  `require_full`, `_Blocks.__missing__`, the `use_decoder_skip` guard, so the reach check would fail again; +200-470 s
+  for nothing: the change touches no slot / state / served-write code). Aborted attempt 4 had already marked
+  test_serving_load `ISOLATION_TEST = True` (byte identity of every served write, slim vs full load, and the refusals):
+  the overseer accepts that mark, so the gate is unchanged. My draft framework change (stop for the overseer on "no
+  isolation unit") was dropped uncommitted: the agent could fix it itself by marking its test, so the attempt was not
+  doomed. OV-158 closed; DL.1 classified framework (no agent); resumed --until DL.1 ~15:19: test_serving_load re-runs
+  under the isolation tracer (~10.5 min; host RAM available 330.2 GB at the load).
+- 15:26 heartbeat: test_serving_load (traced) at 7 min, host RAM available 133.9 GB mid-test (both loads in one process).

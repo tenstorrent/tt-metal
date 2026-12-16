@@ -1194,3 +1194,67 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
 - no_rebuild_long_s = 1.4 s. Test wall after load: 246.7 s, vs 273.2 s before ND.1 (IX.7) and 282.9 s in attempt 1.
   The difference is runtime.compile's run-to-run spread (88.8 s here vs 117-130 s), not the draws.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate ND.1 --spec $BRINGUP_SPEC --check`.
+
+## DL.1 fix attempt 2: serving load without the decoder layers (OWNER 2026-12-16), test review OV-157
+- Model code is attempt 1's, kept as is:
+  - Setting `SERVING_LOAD` (auto / prefill / full; default auto = prefill when DECODER_SKIP=decode), in
+    tt/settings.py `serving_load()`.
+  - TtDS41Model builds no block for layers 21-39 and only a KV head (`TtDS41Block(part="kv")`: attn_hc, attn_norm,
+    compressor) for layer 20.
+  - `_Blocks.__missing__` and `require_full` raise in these places: `__call__` / `packed` of a KV head,
+    `use_decoder_skip(off / exact / replay128)`, `begin_chunk` with a single-request chunk that is not skipped, and
+    `_layer` reaching a decoder layer unskipped.
+  - host_alloc reserves only attn_hc / attn_norm sites for the KV head.
+  - adapter.load_model keys the shared model by the effective SERVING_LOAD, so a batch never hands a prefill load to
+    a full-model run (F269: a fresh process instead).
+- Test changes (tests/test_serving_load.py, OV-157):
+  - (1) PathCount (test_no_rebuild's) is installed around the chunks. `_coverage` asserts, per case on both sides,
+    block top-k calls > 0 on the compared chunk and gather-engine chunks > 0: single engine for steady / resumed,
+    packed engine for packed.
+  - (2) `_coverage` asserts the compared outputs are layers 0-19 and the served writes are layers 0-20 (layer 20
+    included) for steady, resumed and every packed slot.
+  - (3) runtime.compile removed. test_no_rebuild, in the same gate and environment, loads through
+    `_runtime` -> adapter.load_model with DS41_DECODER_SKIP=decode and SERVING_LOAD unset. That resolves to auto,
+    i.e. prefill: the slimmed layers 0-20 load. It compiles and asserts 0 rebuilds on that load.
+  - `_release()` runs before the full side and after it: batch.release plus, in a resident process,
+    `testing/weights.clear()`. The F281 registry otherwise keeps a released build's routed-expert tensors alive, so
+    the next load's DRAM figures would count them as already resident. The prefill side stays held for
+    test_no_rebuild.
+- Gate run 2026-12-16 ~14:00: NOT STARTED, infra. The safe runner refused for host memory: available 231 GB, 89.7 GB
+  leaked in the driver (no process holds it), test_no_rebuild needs 242.7 GB. The resident runner is dead. A node
+  reboot is needed. No device result for DL.1 yet, so the freed GiB, the free DRAM at 8 x 1M and the max context
+  are unmeasured. They are the test's `serving_load_dram_*` metrics.
+- Per-chunk values (rule 20): none changed. The change is load-time only; served writes and acks are unchanged.
+- Check before the full load: two full loads are needed, because the byte identity and the DRAM delta compare the
+  all-layers load against the slim one on the same chunks.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate DL.1 --spec $BRINGUP_SPEC --check`.
+
+## DL.1 fix attempt 3: test_serving_load in a process of its own; first device result
+- Attempt 2's gate run (13:50) failed in test_serving_load: OOM allocating the KV cache after the full side's 40-layer
+  load. Free was 2.8 MB of 31.83 GiB a chip.
+  - Cause: the gate ran the unit in one process with test_determinism (FIX.29 / F285: determinism takes this unit's
+    configuration). The determinism model (seq 524288) was still on the device after `batch.release()`.
+  - The full serving load needs only ~19.2 GiB.
+- Fix (test only; model code unchanged from attempts 1-2):
+  - tests/test_serving_load.py declares `BATCH_SHARED = False`. Reason: a run that needs two model loads cannot share
+    a process with another run's model (F269). The gate now gives it a process of its own.
+  - Each side's DRAM figures are net of the DRAM before its load. The peak delta used raw peaks and printed -9.18 GiB;
+    it is now net as well.
+- Measured (galaxy_8x4, 8 slots at 1048576, chunk 8192, gate env):
+  - Byte identity: 353 records, 0 differ. Covers the outputs of layers 0-19, the served writes of layers 0-20 and
+    steady / resumed / packed on every slot.
+  - Block top-k and the gather engine ran on each compared chunk, both sides: (3 calls, 1 engine chunk).
+  - Every refusal raised.
+  - full: after load + KV 19.235 GiB (free 12.596), peak 21.268 (free 10.564), max context for 8 slots ~4.25M tokens.
+  - prefill: after load + KV 10.468 GiB (free 21.363), peak 11.269 (free 20.563), max context for 8 slots ~9.1M tokens.
+  - Freed: 8.767 GiB a chip after load, 9.999 GiB at the peak (21.268 - 11.269). That run printed -9.180, from raw
+    peaks; the formula is now net, but the fixed version has not run yet: a second run of the unit was refused (host
+    memory: needs 247.8 GB, 234.4 GB available).
+- DS41-593: the released full side left 19.179 GiB a chip, so a released DS41 model frees almost nothing. Root cause
+  is not found. The prefill side's figures are allocator deltas over that residual.
+- test_no_rebuild: refused, infra.
+  - Host memory: needs 242.7 GB, 234.5 GB available, 93.6 GB leaked in the driver. Needs a node reboot.
+  - Not run on this code. It loads through `_runtime` -> adapter.load_model with DECODER_SKIP=decode and SERVING_LOAD
+    unset (auto -> prefill), i.e. the slim layers 0-20 load.
+- Per-chunk values (rule 20): none changed (load-time change only).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate DL.1 --spec $BRINGUP_SPEC --check`.

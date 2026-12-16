@@ -89,7 +89,7 @@ from .page_copy import ServerIds
 from .q_a import TtAttnInProj, TtQa
 from .residual import build_residual
 from .rope import RopeTable
-from .settings import settings
+from .settings import serving_load, settings
 from .sparse_attention import ChunkMemo, SparseIndexTables, TtSparseAttention
 
 NONE_ID = 0xFFFFFFFF  # the device's "no index" (top-k / candidate pads)
@@ -477,11 +477,16 @@ class DS41DeviceState:
 class TtDS41Block:
     """One decoder layer on the device: run_block over the reference's graph, every step a validated module."""
 
-    def __init__(self, model: "TtDS41Model", layer: int):
+    def __init__(self, model: "TtDS41Model", layer: int, part: str = "full"):
+        """``part`` (DL.1, SERVING_LOAD=prefill): "full" = the whole layer; "kv" = only the KV head DECODER_SKIP=decode
+        runs (KV_STEPS: attn_hc, attn_norm, the compressor; kv_only / kv_only_packed): no q_a / kv projection, indexer,
+        attention, ffn_hc / ffn_norm or MoE weights are loaded, and running the whole layer raises."""
         from models.demos.deepseek_v41_flash_d_p.reference.ds41_ref import block_steps
 
+        assert part in ("full", "kv"), part
         cfg, mesh, ck, i = model.cfg, model.mesh, model.ck, layer
         self.model, self.cfg, self.mesh, self.layer = model, cfg, mesh, i
+        self.part = part
         set_load_layer(i)  # (DENSE_WEIGHTS=bfp8: the per-matrix log names the layer)
         self.steps = block_steps(cfg, i)
         # DECODER_SKIP=replay128 (P.31): a block of the decoder tail (TtDS41Model.tail, the tail chunk's geometry): its
@@ -496,9 +501,12 @@ class TtDS41Block:
         # OWN_ROWS (P.23): the residual / mHC streams on the chip's own S/(SP TP) rows, whole hidden; mHC, norms,
         # residuals. MHC_FUSED (P.14): hc + collapse in one program, residuals emit the next hc row
         self.attn_hc = build_hc(mesh, ck, cfg, i, "attn_hc", rows=True)
-        self.ffn_hc = build_hc(mesh, ck, cfg, i, "ffn_hc", rows=True)
         # POST_COLLAPSE=on (P.34): those residuals also emit that hc step's hc and collapsed y (no mhc_pre there)
         self.post_collapse = model.post_collapse
+        if part == "kv":
+            self._kv_head(rope, r)
+            return
+        self.ffn_hc = build_hc(mesh, ck, cfg, i, "ffn_hc", rows=True)
         # ATTN_SP32 (P.10): attn_norm, q_a, kv, compressor and the indexer gates on the chip's own S/(SP TP) rows
         # with whole hidden rows; the attention projections already run there (ATTN_SP32_PROJ, P.9)
         # NORM_GEMM_DTYPE=on (P.21): q_norm writes wq_b's bfloat8_b input (one rounding from fp32 DEST, fork option
@@ -595,6 +603,35 @@ class TtDS41Block:
             s.name: [n for n in dict.fromkeys(s.inputs) if last[n] == s.name and n != "in"] for s in self.steps
         }
         self._protect = _NO_IDS  # (LEAN_PY=on, P.66: the caller's tensor ids during a call)
+
+    def _kv_head(self, rope, r: int) -> None:
+        """DL.1 (part "kv"): the modules of KV_STEPS only, built as the full layer builds them (attn_norm, its
+        NORM_IN_MHC hand-off to attn_hc, the compressor); every other module None (its weights never loaded)."""
+        model, cfg, mesh, ck, i = self.model, self.cfg, self.mesh, self.model.ck, self.layer
+        assert cfg.is_kv_source(i) and not cfg.is_engram(i), f"layer {i}: a KV head needs a KV source, no engram"
+        assert getattr(model, "tail_of", None) is None, "the decoder tail never loads a KV head"
+        self.attn_norm = build_norm(mesh, ck, cfg, i, "attn_norm", rows=True)
+        self.attn_hc.norm = None
+        norm = self.attn_norm
+        if getattr(model, "norm_in_mhc", False) and not norm.split and norm.out_dtype == ttnn.bfloat16:
+            self.attn_hc.norm = norm
+        self.compressor = TtCompressor(
+            mesh, compressor_weights(ck, i), cfg, r, model.compress_rope(r), model.tables, full_rows=True
+        )
+        self.ffn_hc = self.ffn_norm = self.attn_res = self.ffn_res = None
+        self.q_a = self.kv = self.indexer = self.attention = None
+        self.engram_kv = self.engram_add = self.moe_block = None
+        self.router = self.experts = self.shared = None
+        self.norm_gemm = False
+        self.fns = self._fns()
+        last = {}
+        for s in self.steps:
+            for name in s.inputs:
+                last[name] = s.name
+        self.dead = {
+            s.name: [n for n in dict.fromkeys(s.inputs) if last[n] == s.name and n != "in"] for s in self.steps
+        }
+        self._protect = _NO_IDS
 
     def _ffn_feed_kwargs(self) -> dict:
         """FFN_FEED=on (P.36): mhc_post's feed arguments for this layer's ffn_hc pass."""
@@ -821,6 +858,8 @@ class TtDS41Block:
         return SKIPPED
 
     def __call__(self, h: DevH, start: int, state: DS41DeviceState, end: int | None = None) -> DevH:
+        if self.part != "full":  # DL.1: SERVING_LOAD=prefill loaded only this layer's KV head
+            self.model.require_full(self.layer)
         rows = h.streams.shape[-2] * self.mesh.shape[SP_AXIS] * self.mesh.shape[TP_AXIS]
         assert rows == self.model.chunk, f"chunk of {rows} rows; the model was built for {self.model.chunk}"
         end = start + rows if end is None else int(end)
@@ -848,6 +887,8 @@ class TtDS41Block:
         over all rows (the same step functions and freeing as __call__'s LEAN_PY path), the attention steps (q_a, kv,
         compressor, indexer, attention) once per segment at q_a's place (PackedChunk.attention), their output handed
         to attn_residual as attn_out."""
+        if self.part != "full":  # DL.1: SERVING_LOAD=prefill loaded only this layer's KV head
+            self.model.require_full(self.layer)
         rows = h.streams.shape[-2] * self.mesh.shape[SP_AXIS] * self.mesh.shape[TP_AXIS]
         assert rows == self.model.chunk, f"chunk of {rows} rows; the model was built for {self.model.chunk}"
         r0 = pk.segs[0]
@@ -950,6 +991,19 @@ class TtDS41Block:
 
         ov = self._lean_ov = {s.name: wrap(s, self.fns[s.name]) for s in self.steps}
         return ov
+
+
+class _Blocks(dict):
+    """{layer: TtDS41Block} of the loaded blocks. DL.1: a layer SERVING_LOAD=prefill left out has none; indexing it
+    raises (TtDS41Model.require_full), ``get`` returns None and iteration sees only the loaded blocks."""
+
+    def __init__(self, model: "TtDS41Model"):
+        super().__init__()
+        self._model = model
+
+    def __missing__(self, layer):
+        self._model.require_full(layer)
+        raise KeyError(layer)
 
 
 # ============================================================================================= model
@@ -1104,13 +1158,26 @@ class TtDS41Model:
             mesh, ck.weight("norm.weight", torch.float32), cfg.eps, split=False, dtype=act_dtype()
         )  # (OWN_ROWS: the chip's own whole rows, a local norm)
         self.head_w = ck.weight("head.weight", torch.float32) if lm_head else None
-        self.blocks = {}
+        # DL.1 (SERVING_LOAD, OWNER 2026-12-16): a prefill load (DECODER_SKIP=decode) leaves out what decode-mode prefill
+        # never runs: no block for the decoder layers (20-39) but the KV sources' KV head (layer 20, part "kv")
+        self.serving_load = "full" if tail_of is not None else serving_load()
+        self.left_out = frozenset()
+        parts = {i: "full" for i in self.layers}
+        if self.serving_load == "prefill":
+            dec = [i for i in self.layers if cfg.cand_source >= 0 and i >= cfg.cand_source]
+            for i in dec:
+                if cfg.is_kv_source(i):
+                    parts[i] = "kv"
+                else:
+                    del parts[i]
+            self.left_out = frozenset(i for i in self.layers if parts.get(i) != "full")
+        self.blocks = _Blocks(self)
         # one pinned upload window over every layer's routed experts: the first layer's raises tt-metal's pinned-memory
         # limit, the staging is reused across layers, and leaving this (also on an error) unpins and frees it and
         # restores the limit (tt/experts.py pinned_upload)
         with pinned_upload(mesh):
-            for i in self.layers:
-                self.blocks[i] = TtDS41Block(self, i)
+            for i, part in parts.items():
+                self.blocks[i] = TtDS41Block(self, i, part=part)
         # DECODER_SKIP=exact (P.30): the decoder = the loaded layers from the candidate source (20) on; on a chunk the
         # caller marks not the last (begin_chunk(.., last=False)) its KV sources (20) run only their KV projection
         # (TtDS41Block.kv_only) and the rest is skipped; every decoder layer's window cache notes the skipped positions
@@ -1349,6 +1416,10 @@ class TtDS41Model:
             replay = True  # (DeepSeek's Encoder SWA Bounded Replay: every window truncated at the replay start)
         self._write_from = g if g > start else None
         self._skip = bool(self.decoder) and last is False and self.skip_mode != "off"
+        if (
+            engram and getattr(self, "left_out", None) and not self._skip
+        ):  # DL.1: a single-request chunk that would run the decoder
+            self.require_full(min(self.left_out), f"begin_chunk(last={last!r}) under DECODER_SKIP={self.skip_mode}")
         # WINDOW_KV_KEEP=snapshot128 (P.42): every chunk not marked not-last rewrites the served window snapshots;
         # DECODER_SKIP=decode (P.51): every chunk (the encoder's windows are decode's handoff; the decoder's never run)
         self._snap = last is not False or self.skip_mode == "decode"
@@ -1528,6 +1599,19 @@ class TtDS41Model:
             if i not in state.shared_compress:
                 c.ckv.hold_history(i in need, i)  # (P.75, HISTORY_GATHER_HIDE=on: a buffer per source layer)
 
+    def require_full(self, layer: int, what: str | None = None) -> None:
+        """DL.1: raise when a layer this SERVING_LOAD=prefill load left out (or loaded only as its KV head) is asked to
+        run in full: never a silent load or fallback."""
+        if layer not in getattr(self, "left_out", ()):  # (a model stub of a host-only test has no such field)
+            return
+        held = "only its KV head" if layer in self.blocks else "no weights"
+        raise RuntimeError(
+            f"{what or f'layer {layer}'}: this model was loaded with SERVING_LOAD=prefill (DECODER_SKIP=decode's serving "
+            f"load: layers {sorted(self.left_out)} left out; layer {layer} holds {held}), so it cannot run decoder layers "
+            "in full (DECODER_SKIP off / exact / replay128, or a chunk not marked not-last). Load the model with "
+            f"{settings.env_name('SERVING_LOAD')}=full for the full model"
+        )
+
     def use_decoder_skip(self, mode: str) -> None:
         """Tests only (tests/bringup/test_window_ring.py, P.32; tests/test_decoder_skip_decode.py, P.51; FIX.28: the
         gate tests test_determinism, test_contract, test_adapter_acks): run a model loaded with a DECODER_SKIP other
@@ -1538,6 +1622,8 @@ class TtDS41Model:
         built here, and ``use_decoder_skip("off")`` drops them again: the model is then exactly as loaded (the off
         path, no decoder bookkeeping). The serving runtime reads ``skip_mode``, so its chunks follow the value too."""
         assert mode in ("off", "exact", "replay128", "decode"), mode
+        if mode != "decode" and self.left_out:  # DL.1: those modes run the layers this load left out
+            self.require_full(min(self.left_out), f"use_decoder_skip({mode!r})")
         assert mode != "replay128" or self.tail_chunk, "replay128 needs a model loaded with DECODER_SKIP=replay128"
         if self.loaded_skip == "off":
             assert self.tail_of is None, "use_decoder_skip: not on the decoder tail model"
@@ -2164,6 +2250,7 @@ class TtDS41Model:
                     return self.blocks[i].kv_only(h, start, state, end)
                 assert isinstance(h, Skipped), f"layer {i}: DECODER_SKIP skips it on this chunk"
                 return h
+            self.require_full(i)  # DL.1: a prefill load runs the decoder only skipped
             if i == self.decoder[0]:
                 self._check_last_start(start, start + self.chunk if end is None else int(end), state)
             if self._tail_mode:  # replay128, the request's last chunk: the decoder on its tail only

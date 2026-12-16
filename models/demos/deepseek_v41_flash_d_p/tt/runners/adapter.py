@@ -151,13 +151,19 @@ def load_model(
             mesh_device, ck, list(layers), max_seq=seq, chunk=chunk, lm_head=head, weight_cache=weight_cache
         )
 
+    from ..settings import serving_load, settings
+
+    # DL.1 (SERVING_LOAD): the weights the load holds follow the load's DECODER_SKIP, a per-run switch for the batch
+    # (bringup/hooks.batch_call_settings): keyed here, so a batch never hands a prefill load to a run needing the full
+    # model (it loads again in a fresh process). The environment's values (a load's HOST_GLUE snapshot may be stale)
+    sl = serving_load(read=settings._read)
     return batch.shared_model(
         mesh_device,
         layers,
         seq=int(max_seq),
         lm_head=bool(lm_head),
         load=load,
-        config={"chunk": int(chunk), "weight_cache": str(weight_cache), "checkpoint": ck},
+        config={"chunk": int(chunk), "weight_cache": str(weight_cache), "checkpoint": ck, "serving_load": sl},
         spec=bringup_spec(),
     )
 

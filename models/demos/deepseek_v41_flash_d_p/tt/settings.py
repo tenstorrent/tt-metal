@@ -910,6 +910,24 @@ TABLE = {
         "keep: one working ring a layer, truncated at the tail's start by design); SKIP_TAIL_START=end (P.42) writes none "
         "for those layers",
     ),
+    "SERVING_LOAD": Setting(
+        "auto",
+        ("auto", "prefill", "full"),
+        "DL.1 (OWNER 2026-12-16): which weights a model load holds. Under DECODER_SKIP=decode prefill never runs layers "
+        "21-39 (decode runs them) and runs only layer 20's KV head (attn_hc, attn_collapse, attn_norm, compressor: the "
+        "compressed KV and index keys, the candidate source), on every path (steady, resumed / replay, packed, the "
+        "last chunk: the adapter marks every chunk not-last; acks-only chunks and runtime.compile too). prefill = the "
+        "load leaves out every weight that can never run there: layers from the candidate source on (20-39) get no "
+        "block but the KV sources' KV head (layer 20: attn_hc, attn_norm, compressor; no q_a / kv projection, indexer, "
+        "attention, ffn_hc / ffn_norm, MoE), so 8.8 GiB a chip of layers 21-39 and layer 20's attention / indexer / MoE "
+        "are never uploaded (results/PK8.1_report.md). Their window caches, served slabs and acks are unchanged. A "
+        "prefill load asked to run a layer it left out (use_decoder_skip to off / exact, a chunk not marked not-last "
+        "reaching layer 20) RAISES (tt/model.py TtDS41Model.require_full), never loads or falls back. full = every "
+        "loaded layer's whole block (the Paris / end-to-end / accuracy loads, DECODER_SKIP off / exact / replay128). "
+        "auto (default, the owner's decision) = prefill when the load's DECODER_SKIP is decode, else full. prefill with "
+        "another DECODER_SKIP raises at load. Load-time (tt/runners/adapter.load_model keys the shared model by the "
+        "effective value, so a batch never hands a prefill load to a run that needs the full one)",
+    ),
     "SKIP_TAIL_START": Setting(
         "cap",
         ("cap", "end"),
@@ -1459,6 +1477,23 @@ def pinned_limit_bytes(impl: str | None = None) -> int:
     """2 staging slots x one layer's routed experts, rounded up: 16 GiB at bfp4 / bfp4_mse, 32 GiB with bfp8 weights
     (impl: an EXPERTS_IMPL value; None: the setting)."""
     return (32 if (impl or settings.get("EXPERTS_IMPL")).startswith("bfp8") else 16) << 30
+
+
+def serving_load(decoder_skip: str | None = None, read=None) -> str:
+    """SERVING_LOAD's effective value (DL.1): "prefill" (the load leaves out what DECODER_SKIP=decode never runs) or
+    "full". ``decoder_skip``: the load's DECODER_SKIP (None: the setting); ``read``: the value reader (default
+    settings.get; tt/runners/adapter.load_model passes the environment's, as bringup/hooks.batch_settings)."""
+    read = read or settings.get
+    skip = read("DECODER_SKIP") if decoder_skip is None else decoder_skip
+    v = read("SERVING_LOAD")
+    if v == "auto":
+        return "prefill" if skip == "decode" else "full"
+    if v == "prefill" and skip != "decode":
+        raise ValueError(
+            f"SERVING_LOAD=prefill leaves out the decoder layers' weights, which DECODER_SKIP={skip} runs: load with "
+            "DECODER_SKIP=decode, or SERVING_LOAD=full / auto"
+        )
+    return v
 
 
 def fabric_mesh() -> bool:
