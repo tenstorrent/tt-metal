@@ -3608,6 +3608,25 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
 
         check_fp8_dest_acc(*kernel, build_options);
 
+        // AIHWE-6520 / AIHWE-6487: with Float16 (5-bit exponent) operands and a 16-bit DEST, the Quasar FPU
+        // double-rounds MVMUL accumulation and flushes small normal ELWMUL/MVMUL products to zero. Both are
+        // avoided by fp32_dest_acc_en or Float16_b. A warning, not a fatal: datacopy into a Float16 DEST
+        // (e.g. device-print of DEST) is unaffected, and the host cannot tell which FPU ops a kernel issues.
+        if (build_options.build_env.get_arch() == tt::ARCH::QUASAR &&
+            kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE && !build_options.fp32_dest_acc_en &&
+            std::any_of(
+                build_options.hlk_desc.buf_dataformat_arr.begin(),
+                build_options.hlk_desc.buf_dataformat_arr.end(),
+                [](DataFormat format) { return format == DataFormat::Float16; })) {
+            log_warning(
+                tt::LogMetal,
+                "Compute kernel {} shares a core with a Float16 buffer but has "
+                "fp32_dest_acc_en=false. On Quasar, Float16 ELWMUL/MVMUL into a 16-bit DEST can lose an ulp, flip "
+                "the sign of a small sum, or flush small normal products to zero. Set fp32_dest_acc_en=true "
+                "(enable_32_bit_dest) or use Float16_b.",
+                kernel->name());
+        }
+
         auto kernel_hash = detail::KernelCompileHash(kernel, build_options, build_env.build_key());
 
         const std::string kernel_path_suffix = kernel->name() + "/" + std::to_string(kernel_hash) + "/";

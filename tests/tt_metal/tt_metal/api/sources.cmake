@@ -71,6 +71,7 @@ set(UNIT_TESTS_API_SOURCES
     test_kernel_compile_cache.cpp
     test_kernel_cores.cpp
     test_kernel_creation.cpp
+    test_quasar_float16_dest_acc.cpp
     test_offline_kernel_compile.cpp
     test_memory_pin.cpp
     test_noc.cpp
