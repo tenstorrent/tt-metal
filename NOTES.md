@@ -179,15 +179,21 @@
   byte-identical on 12 of 12 pairs; 0 misses on timed clips.
 - Also corrected: the new voice of an `a` clip is the recording rolled by 16000*n samples = n/2 s at 32 kHz (the hand-over said n s).
   Sound check: "holds" withdrawn; neither arm follows the voice (0.06 against the 0.68 keep line).
-- Not mine: task #1949 measures the arms on equal padding, task #1947 fixes the voice-follow. Sulphur and the chat were told at
+  Added 01:24 PST 12-16: Task #1947's read (about 01:11 PST 12-16, blx04 job 987, relayed by the coordinator at 01:16 PST): task 1942's clips read near 0 at one pass too, because of their scene (one picture as both first and last, a prompt that describes another voice); on the woman scene the split follows the voice as well as one pass does.
+  So the 0.06 of these clips says nothing about the split, for or against: "the split loses the voice" (sections 00:21 and
+  00:35 PST above, note b04f6dd38f83e148) is not shown by them. Task #1947 owns that answer and tells sulphur.
+- Not mine: task #1949 measures the arms on equal padding, task #1947 owns the split's voice answer. Sulphur and the chat were told at
   00:56 PST (coordinator's note bc7c867431fca359); the hand-over ab2c8d2f5c876a59 is marked superseded in `tt-project/t1942/results/README.md`.
 - Kit (tt-project/t1942), so a copy does not repeat it: drive1942.py puts every process on serving's ladder and leaves the preset's
   sound trace, and writes `ladder` and `trace_audio` in the load row; time1942.py gives a gap to p32 and a verdict only when the load
   rows agree on both (else "not like for like"), and its own stage split is gone (the fasth3_ab table and reconcile stay);
   snd1942t.py holds only when both arms' mean span cosine is at or over rows1886.PASS (0.68); rowsnote1942.sh takes the job folder
-  (or a pattern) as its 2nd argument. Removed, never ran: send1942c.sh, c21u08.inc, race1942.sh (without the second box it only
-  repeated the wait blx04-submit.sh and chain1942.sh make), the yyz2-c21u08 branches, plan letter r, the QUIET paths, arm vs2,
-  T1942_HEAD_START, the `cut` row. The earlier sections name these files as they were run.
+  (or a pattern) as its 2nd argument. Removed, never ran: send1942c.sh, c21u08.inc, the yyz2-c21u08 branches, plan letter r, the
+  QUIET paths, arm vs2, T1942_HEAD_START, the `cut` row. Removed too: race1942.sh, which launched job 962 (the commit message of
+  e1d9e4604f91 lists it under "never ran": wrong for this file); without the second box it only repeated the wait
+  blx04-submit.sh and chain1942.sh make. The earlier sections name these files as they were run; they read at commit
+  784ed2cc2d97 (`git show 784ed2cc2d97:tt-project/t1942/send1942c.sh`). Order 6511 (01:22 PST) sends tasks #1949 and #1951 to
+  yyz2-c21u08: the route cut here never ran there, so it is a draft at most for them. No job or copy from this task.
 - The staged copy `/home/smarton/fasth3/data/t1942/job/` is the old kit as jobs 962 and 970 ran it: not edited. Stage the new files
   before any new job.
   Not run on a device: the edited driver (a voice process with the preset's sound trace and no tree warm-up; task #1949's
@@ -196,3 +202,5 @@
   "holds", head "does NOT hold". time1942.py on job 962's folder: base "encoder split on +0.13 s (under)", head "not like for like"
   (the load rows record no ladder); on copies of the rows with equal ladder and trace state in the load rows the head gives
   "+0.13 s (under)" again, with a different ladder or trace state on the plain row "not like for like".
+- Checks on be882ff08ac9: py_compile and bash -n clean, `ttp checks --target origin/ltx-rt` 4 of 4 passed, ponytail lane (opus,
+  fresh context) verdict pass with no block; its one remark (race1942.sh did run) is corrected above.
