@@ -26,6 +26,7 @@ from helpers.param_config import (
     max_dest_tiles,
     parametrize,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -300,7 +301,7 @@ def test_pack_untilize(
             DEST_SYNC(dest_sync),
             TILE_DST_CT_OFFSET(tile_dst_ct_offset),
             PACK_UNTILIZE_BENCHMARK(benchmark),
-            PACK_UNTILIZE_REDUCE_ROW_MASK(reduce_row_mask),
+            compile_only(PACK_UNTILIZE_REDUCE_ROW_MASK(reduce_row_mask)),
             NUM_FACES(num_faces),
             # Compile time, like NUM_FACES: a runtime face_r_dim keeps the Wormhole
             # pack row loop from unrolling and slows the full-tile rows.
