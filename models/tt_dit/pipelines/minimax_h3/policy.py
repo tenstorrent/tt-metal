@@ -487,7 +487,8 @@ LCM_DEVICE_STEP_ENV = "MINIMAX_H3_LCM_DEVICE_STEP"
 #: with a start and a last frame: 0.52 s shorter in both job orders, VBench, the background ratio and the look as with
 #: the host step. And its 6 s 8 + 3 start-frame job: 0.78 s shorter in both job orders, the same lines. And its 15 s 8 + 3 job with
 #: a start and a last frame: 0.79 s and 0.84 s shorter in the two job orders, VBench, the background ratio and the
-#: look as with the host step.
+#: look as with the host step. And its 6 s 8 + 3 job with a start and a last frame: 0.86 s shorter in the job's two
+#: orders, VBench, the background ratio and the look as with the host step.
 LCM_DEVICE_STEP_ON: Mapping[
     str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int, str], ...]
 ] = {
@@ -501,6 +502,7 @@ LCM_DEVICE_STEP_ON: Mapping[
         ((1344, 768), 10, ("first", "last"), 4, 4, 3, "lcm"),
         ((1344, 768), 6, ("first",), 8, 8, 3, "lcm"),
         ((1344, 768), 15, ("first", "last"), 8, 8, 3, "lcm"),
+        ((1344, 768), 6, ("first", "last"), 8, 8, 3, "lcm"),
     ),
 }
 
