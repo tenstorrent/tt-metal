@@ -543,3 +543,14 @@ Results since 10:55 PST:
 
 Next, in order: launch j14 + reader; post the VERDICT note (fl10p4, fl6, st6, with fl15's rows); post 'ROWS lcm cell fl5
 nine seeds'; post 'ROWS web default gap list'; result.json (waiting on t1971-after-j14.rc, wake standard).
+
+Nine-seed rule, how its words are read (fixed 11:20 PST, before j14's clips were read or opened; never changed after):
+- "the bar" of head shift (st5p4, st10p4) and of detail at frame 24 (tx10p4) is the bar of the rows the rule was written on:
+  off's seed SD on seeds 42-44 (0.12, 0.12, 1.0). Off's SD over the nine seeds is printed beside it; where the two readings
+  differ, the stricter one decides. "over it" for head shift = on - off above +bar; "under it" for detail = on - off below -bar.
+- "the background ratio inside its limits on every seed": each seed's ratio not over 1 + twice off's SD/mean and never over
+  1.25, with off's SD/mean taken over the nine seeds; the bands of each job's own seeds are printed too; over any = miss.
+- The look: worst frame of each of the 18 pairs per cell (sheets), judged before reading which lines missed.
+- tx10p4's VBench background line on CPU: over the nine seeds through fasth3-score (no device), on's mean not under
+  off's mean - off's seed SD.
+Script: tt-project/t1971/nine1971.py <cell>.
