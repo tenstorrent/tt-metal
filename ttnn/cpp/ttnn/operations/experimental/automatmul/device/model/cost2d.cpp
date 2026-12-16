@@ -4639,13 +4639,21 @@ std::optional<std::pair<double, Chunk>> plan_batched(
         std::sscanf(v, "%lld:%lld:%lld", reinterpret_cast<long long*>(&f_pcn), reinterpret_cast<long long*>(&f_G),
                     reinterpret_cast<long long*>(&f_ibw));
     }
+    // NWT-3 debug hook AMM_BL1=mask (an environment variable, measurement probes only): the L1 variant flags
+    // (automatmul_program_config.hpp BL1_*) instead of the priced choice
+    int64_t f_bl1 = -1;
+    if (const char* v = std::getenv("AMM_BL1"); v && *v) {
+        f_bl1 = std::atoll(v);
+    }
+    const uint32_t bl1 = f_bl1 >= 0 ? uint32_t(f_bl1) : 0u;
+    const bool inplace = (bl1 & BL1_INPLACE) && kw.l1bps > 0;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
-        if (Nt % pcn || pcn > 16 || (f_pcn && pcn != f_pcn)) {  // (pcn, ibw <= 16: search limits, PROVENANCE UNKNOWN)
+        if (Nt % pcn || pcn > 16 || (f_pcn && pcn != f_pcn) || (inplace && pcn != int64_t(Nt))) {  // (pcn, ibw <= 16: search limits, PROVENANCE UNKNOWN)
             continue;
         }
         const int64_t s = Nt / pcn;
         for (int64_t G = 1; G <= int64_t(B); ++G) {
-            if (B % G || s * G > ncores || (f_G && G != f_G)) {
+            if (B % G || s * G > ncores || (f_G && G != f_G) || (inplace && int64_t(B) / G != int64_t(kw.l1bps))) {
                 continue;
             }
             const int64_t q = B / G, cores = s * G;
@@ -4668,7 +4676,8 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     if (!sw || (kw.pair && sw % 2)) {
                         continue;
                     }
-                    const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s0 * w_tb) +
+                    const int64_t s1 = inplace ? 0 : ((bl1 & (BL1_TT2 | BL1_SPLIT)) && kw.l1b ? std::min<int64_t>(s0, 2) : s0);
+                    const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s1 * w_tb) +
                                       double(Mt * pcn) * (ocb + 4096.0);
                     if (cb > double(budget)) {
                         continue;
@@ -4739,6 +4748,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         ch.cfg.budget = budget;
                         ch.cfg.bq = uint32_t(q);
                         ch.cfg.bg = uint32_t(G);
+                        ch.cfg.bl1 = kw.l1b ? bl1 : (bl1 & BL1_WFLUSH);  // NWT-3 (a DRAM weight: the L1 output's flush only)
                         ch.Mt = Mt;
                         ch.Nt = Nt;
                         ch.t_us = t;

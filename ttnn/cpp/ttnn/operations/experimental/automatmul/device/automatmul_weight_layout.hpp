@@ -72,6 +72,11 @@ struct WeightLayout {
     // 0: in DRAM
     uint32_t l1_banks = 0;
     uint32_t l1_shr = 0, l1_shc = 0;  // NAT-4: an L1-sharded weight's shard [rows, cols] in tiles (0: interleaved)
+    // NWT-3: a batched weight L1-sharded by whole batches with shard width N (one shard column): l1_bps batches per
+    // shard and the shard cores (logical, in shard order); the batched mode runs on them and takes each shard in place
+    // as the in1 CB (0 / empty: interleaved, or not that layout)
+    uint32_t l1_bps = 0;
+    std::vector<Core> l1_shard_cores;
     // NAT-4: sub_device_id: plans and programs on the sub-device's worker rectangle; logical core (x, y) of a program is
     // die core (x + ox, y + oy). gx / gy are then the rectangle's size and co the rectangle's NoC coordinates.
     uint32_t ox = 0, oy = 0;
@@ -144,6 +149,7 @@ struct CallIo {
     uint32_t bias_addr = 0;                                 // NAT: the fused bias (io index 3)
     std::vector<uint32_t> bias_accessor_ct;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
+    tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live
 };
 

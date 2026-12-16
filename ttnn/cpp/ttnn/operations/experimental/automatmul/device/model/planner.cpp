@@ -117,6 +117,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks
         kw.bpb = w_.bpb;  // NAT-14
         kw.l1b = w_.l1_banks;  // NAT-4: an L1 weight (its banks' serving)
+        kw.l1bps = w_.l1_shard_cores.empty() ? 0 : w_.l1_bps;  // NWT-3: the in-place batched weight
         kw.l1shr = w_.l1_shr;
         kw.l1shc = w_.l1_shc;
         kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)

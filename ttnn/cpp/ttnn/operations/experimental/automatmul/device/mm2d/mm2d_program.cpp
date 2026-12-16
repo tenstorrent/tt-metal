@@ -24,6 +24,7 @@ namespace {
 
 constexpr uint32_t NUM_CBS = 64;
 constexpr uint32_t SEM_IN0_S = 0, SEM_IN0_R = 1, SEM_IN1_S = 2, SEM_IN1_R = 3;
+constexpr uint32_t SEM_SPLIT = 4;  // NWT-3 SPLIT: go (4), slot address (5), done (6)
 
 uint32_t cdiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
@@ -92,15 +93,29 @@ Mm2dProgram build_batched_program(
              "automatmul batched: inconsistent blocking");
     TT_FATAL(s * G <= w.gx * w.gy, "automatmul batched: {} cores > the grid", s * G);
     const uint32_t nb = Kt / ibw, pcm = Mt;
+    // NWT-3: the L1 variants (a weight / output in L1 only; DESIGN 2.43 NWT-3)
+    const bool w_l1 = w.l1_banks > 0;
+    const bool inplace = (c.bl1 & BL1_INPLACE) && w_l1 && w.l1_bps > 0;
+    const bool split = (c.bl1 & BL1_SPLIT) && w_l1 && !inplace;
+    const bool tt2 = ((c.bl1 & BL1_TT2) || split) && w_l1 && !inplace;
+    const bool wflush = (c.bl1 & BL1_WFLUSH) && io.out_l1 && !io.out_sharded;
+    if (inplace) {
+        TT_FATAL(pcn == NF && q == w.l1_bps && G == w.l1_shard_cores.size() && !w.trb,
+                 "automatmul batched: the in-place weight needs pcn = N, its batches per shard and its shard cores");
+        TT_FATAL(io.w_buffer != nullptr, "automatmul batched: the in-place weight needs its buffer");
+    }
     // NAT-15: both readers one block ahead (three slots) whenever a core has more than one block (K blocks x batches):
-    // in0 through the sender's IN0_NSLOT prefetch, in1 through AMM_IN1_PIPE (the next batch's block 0 included)
+    // in0 through the sender's IN0_NSLOT prefetch, in1 through AMM_IN1_PIPE (the next batch's block 0 included).
+    // NWT-3 TT2: an L1 weight read as tt-metal's reuse program reads it (two slots, no read-ahead: half the bytes in
+    // flight per core on the die's NoC, which the L1-to-L1 stream saturates)
     const uint32_t dbuf = batched_slots(nb, q);
+    const uint32_t dbuf1 = tt2 ? std::min<uint32_t>(dbuf, 2) : dbuf;
     const bool l1acc_en = c.l1acc && nb > 2;
     const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt), in1_tb = w.tb;
     const uint32_t nsw = pcn / sw;
     std::vector<Core> cores;
     for (uint32_t i = 0; i < s * G; ++i) {
-        cores.emplace_back(i % w.gx, i / w.gx);
+        cores.push_back(inplace ? w.l1_shard_cores[i] : Core{i % w.gx, i / w.gx});  // NWT-3: on the shard cores
     }
     const CoreRangeSet all = hw::rects_crs(cores);
     // in0: automatmul's own sender with SKIP_MCAST and AMM_NOB = bq (block j's rows start j Mt Kt pages on: batch j);
@@ -111,6 +126,12 @@ Mm2dProgram build_batched_program(
     if (io.in_sharded) {
         TT_FATAL(!io.a_accessor_ct.empty(), "automatmul batched: a sharded activation needs its accessor args");
         in0_ct.insert(in0_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
+    }
+    const uint32_t split_ct = in0_ct.size();  // NWT-3 SPLIT: the weight geometry and accessor for the NoC1 RISC
+    if (split) {
+        const uint32_t sw1 = w.trb ? Kt : 1, sh1 = w.trb ? 1 : NF, nbs1 = w.trb ? ibw : ibw * NF;
+        in0_ct.insert(in0_ct.end(), {sh1, sw1, nbs1, Kt * NF, ibw, pcn, w.tb, (w.tb + 63u) & ~63u});
+        in0_ct.insert(in0_ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
     }
     std::vector<uint32_t> in1_ct{1,         NF,        ibw * NF, pcn,      pcn, ibw, pcn * ibw, nb,       1, 1,
                                  SEM_IN1_S, SEM_IN1_R, 0,        0,        Kt * NF, q, 0,  0,         0,  1,
@@ -135,6 +156,10 @@ Mm2dProgram build_batched_program(
         rt0[cc] = {io.a_addr, b0 * Mt * Kt, 0, 0, 0, 0, q * Mt};
         std::vector<uint32_t> a1{io.w_addr, b0 * Kt * NF + (w.trb ? x * pcn * Kt : x * pcn), 0, 0, 0, 0, 0, io.out_addr,
                                  b0 * Mt * NF + x * pcn};
+        if (split) {  // NWT-3: the weight's address and this core's first weight tile for the NoC1 RISC
+            rt0[cc].insert(rt0[cc].end(), {io.w_addr, a1[1]});
+            out.io_slots.push_back(IoSlot{0, cc, 7, 1, 0});
+        }
         a1.insert(a1.end(), {pcn, pcm / sh, sh, 0, nsw, nsw, sw, 0, 0, 0, 0, 1});
         rt1[cc] = a1;
         out.io_slots.push_back(IoSlot{0, cc, 0, 0, 0});
@@ -165,6 +190,11 @@ Mm2dProgram build_batched_program(
         if (io.in_sharded) {
             k.defines.emplace_back("AMM_IN0_ACC", "1");
         }
+        if (split) {
+            k.defines.emplace_back("AMM_IN1_SPLIT", "1");
+            k.defines.emplace_back("AMM_SPLIT_CT", std::to_string(split_ct));
+            k.defines.emplace_back("AMM_IL_SEM", std::to_string(SEM_SPLIT));
+        }
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
         k.config = dm(DataMovementProcessor::RISCV_1, NOC::NOC_1);
         pd.kernels.push_back(std::move(k));
@@ -179,9 +209,19 @@ Mm2dProgram build_batched_program(
         if (w.trb) {
             k.defines.emplace_back("AMM_IN1_COLREAD", "1");
         }
-        if (dbuf > 2) {
+        if (inplace) {
+            k.defines.emplace_back("IN1_SHARDED", "1");
+            k.defines.emplace_back("AMM_IN1_INPLACE", "1");
+        } else if (dbuf1 > 2) {
             k.defines.emplace_back("AMM_IN1_PIPE", "1");
-            k.defines.emplace_back("IN1_NSLOT", std::to_string(dbuf));
+            k.defines.emplace_back("IN1_NSLOT", std::to_string(dbuf1));
+        }
+        if (split) {
+            k.defines.emplace_back("AMM_IN1_SPLIT", "1");
+            k.defines.emplace_back("AMM_IL_SEM", std::to_string(SEM_SPLIT));
+        }
+        if (wflush) {
+            k.defines.emplace_back("AMM_OUT_WFLUSH", "1");
         }
         k.named_compile_time_args = {{"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4}, {"cb_sparsity", 7}, {"num_active", 0}};
         k.config = dm(DataMovementProcessor::RISCV_0, NOC::NOC_0);
@@ -220,10 +260,16 @@ Mm2dProgram build_batched_program(
         pd.kernels.push_back(std::move(k));
     }
     pd.cbs.push_back(cb(pcm * ibw * dbuf * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb));
-    pd.cbs.push_back(cb(pcn * ibw * dbuf * in1_tb, all, 1, weight_format(w.wdtype), in1_tb));
+    if (inplace) {  // NWT-3: the shard itself (every batch of the core), its address patched per call (native_override)
+        auto d = cb(q * Kt * NF * in1_tb, all, 1, weight_format(w.wdtype), in1_tb);
+        d.buffer = io.w_buffer;
+        pd.cbs.push_back(d);
+    } else {
+        pd.cbs.push_back(cb(pcn * ibw * dbuf1 * in1_tb, all, 1, weight_format(w.wdtype), in1_tb));
+    }
     pd.cbs.push_back(cb(pcm * pcn * out_tb, all, 4, hw::dt_format(epi.odt), out_tb));
     pd.cbs.push_back(cb(pcm * pcn * 4096, all, 5, tt::DataFormat::Float32, 4096));
-    for (uint32_t i = 0; i < 4; ++i) {
+    for (uint32_t i = 0; i < (split ? SEM_SPLIT + 3 : 4); ++i) {  // (NWT-3 SPLIT: + go, slot address, done)
         SemaphoreDescriptor sd;
         sd.id = i;
         sd.core_ranges = all;

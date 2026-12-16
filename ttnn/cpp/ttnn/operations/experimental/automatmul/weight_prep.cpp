@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <optional>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 #include <tt_stl/assert.hpp>
 #if __has_include(<tt-metalium/mesh/mesh_device.hpp>)  // tt-metal main (the old path warns there)
@@ -311,7 +313,8 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     // TensorAccessor) when DRAM interleaved / HEIGHT_SHARDED by batch, or (NWT R3: runtime operands such as attention's
     // or a GDN recurrence's state, tt-metal's reuse config) L1 interleaved / HEIGHT or BLOCK_SHARDED with whole
     // batches per shard (shard width N, shard height a multiple of K: matmul_device_operation.cpp:2205-2236)
-    if (batch > 1 && in_l1) {  // NWT-3 (DESIGN 2.43, coordinator 2026-12-16): refused until the batched mode beats tt
+    const char* nwt3_env = std::getenv("AMM_NWT3");  // (temporary during NWT-3's device rounds)
+    if (batch > 1 && in_l1 && !(nwt3_env && std::string(nwt3_env) == "1")) {  // NWT-3 (DESIGN 2.43, coordinator 2026-12-16): refused until the batched mode beats tt
         refuse("a batched second operand in L1 ([..., B, K, N]: attention's K / V, a GDN recurrence's state) is refused for now (NWT-3, DESIGN 2.43: the batched mode measured 1.0-2.2x slower than tt-metal's reuse program on these shapes, exabox 285977); keep it in DRAM, or use ttnn.matmul");
     }
     if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
@@ -403,6 +406,16 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
                            "multiple of K), as tt-metal's reuse config; transpose_b needs it interleaved");
                 }
                 w->l1_banks = std::min<uint32_t>(ss.grid.num_cores(), (batch + ss.shape[0] / K - 1) / (ss.shape[0] / K));
+                // NWT-3: one shard column (shard width = the padded N) and every shard full: the shards in order
+                if (ss.shape[1] == Np && batch % (ss.shape[0] / K) == 0 &&
+                    batch / (ss.shape[0] / K) <= ss.grid.num_cores()) {
+                    w->l1_bps = ss.shape[0] / K;
+                    const auto cores = corerange_to_cores(ss.grid, batch / w->l1_bps,
+                                                          ss.orientation == ShardOrientation::ROW_MAJOR);
+                    for (const auto& c : cores) {
+                        w->l1_shard_cores.emplace_back(uint32_t(c.x), uint32_t(c.y));
+                    }
+                }
             }
             w->out_perm = 0;
             probe_geometry(t.device(), *w);

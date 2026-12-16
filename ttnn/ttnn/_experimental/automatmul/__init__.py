@@ -321,7 +321,7 @@ def _wrap_checks(t, transposed=False):
             raise ValueError("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 "
                              "interleaved, WIDTH or BLOCK_SHARDED, or ttnn.experimental.automatmul.prepare_weight(device, w)")
         return "l1_tiles" if mc.buffer_type == ttnn.BufferType.L1 else "interleaved_tiles"
-    if batched and mc.buffer_type == ttnn.BufferType.L1:
+    if batched and mc.buffer_type == ttnn.BufferType.L1 and os.environ.get("AMM_NWT3", "0") != "1":
         raise ValueError("a batched second operand in L1 ([..., B, K, N]: attention's K / V, a GDN recurrence's state) is refused for now (NWT-3, DESIGN 2.43: the batched mode measured 1.0-2.2x slower than tt-metal's reuse program on these shapes, exabox 285977); keep it in DRAM, or use ttnn.matmul")
     if batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and (
             t.dtype in _DTYPES or t.dtype == ttnn.float32) and (

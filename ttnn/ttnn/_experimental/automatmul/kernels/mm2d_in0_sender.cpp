@@ -171,6 +171,38 @@ void kernel_main() {
         // rows past the tensor (last M block) keep whatever the slot held: their outputs are not written
         noc_async_read_set_trid(0);
     };
+#ifdef AMM_IN1_SPLIT
+    // NWT-3 (the batched mode, a weight in L1; mm2d_in1_sender_writer.cpp AMM_IN1_SPLIT): this RISC reads the odd tiles
+    // (h pcn + w odd) of every in1 block on NoC1 into the slot the in1 RISC posts (ILNOC1's handshake: sem AMM_IL_SEM =
+    // the in1 RISC's block count, + 1 the slot address, + 2 this RISC's count), under the in0 block's transaction id
+    // (one barrier covers both). Weight geometry: ct AMM_SPLIT_CT.. (stride_h, stride_w, next block stride, KtNt, ibw,
+    // pcn, tile bytes, aligned tile bytes), the weight's accessor args from ct AMM_SPLIT_CT + 8, its address and this
+    // core's first weight tile in rt args 7 / 8.
+    constexpr uint32_t sp1_sh = get_compile_time_arg_val(AMM_SPLIT_CT), sp1_sw = get_compile_time_arg_val(AMM_SPLIT_CT + 1);
+    constexpr uint32_t sp1_nbs = get_compile_time_arg_val(AMM_SPLIT_CT + 2), sp1_ktnt = get_compile_time_arg_val(AMM_SPLIT_CT + 3);
+    constexpr uint32_t sp1_bh = get_compile_time_arg_val(AMM_SPLIT_CT + 4), sp1_bw = get_compile_time_arg_val(AMM_SPLIT_CT + 5);
+    constexpr uint32_t sp1_tb = get_compile_time_arg_val(AMM_SPLIT_CT + 6), sp1_atb = get_compile_time_arg_val(AMM_SPLIT_CT + 7);
+    constexpr auto sp1_args = TensorAccessorArgs<AMM_SPLIT_CT + 8>();
+    const auto sp1 = TensorAccessor(sp1_args, get_arg_val<uint32_t>(7));
+    const uint32_t sp1_t0 = get_arg_val<uint32_t>(8);
+    volatile tt_l1_ptr uint32_t* sp1_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM));
+    volatile tt_l1_ptr uint32_t* sp1_addr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 1));
+    volatile tt_l1_ptr uint32_t* sp1_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 2));
+    auto sp1_read = [&](uint32_t g) {  // global block g = batch g / nblocks, K block g % nblocks
+        while (*sp1_go < g + 1) {
+            invalidate_l1_cache();
+        }
+        const uint32_t l1 = *sp1_addr;
+        const uint32_t t0 = sp1_t0 + (g / nblocks) * sp1_ktnt + (g % nblocks) * sp1_nbs;
+        noc_async_read_set_trid((g % 15) + 1);
+        for (uint32_t h = 0; h < sp1_bh; ++h) {
+            for (uint32_t w = (h * sp1_bw) & 1 ? 0 : 1; w < sp1_bw; w += 2) {
+                noc_async_read(sp1.get_noc_addr(t0 + h * sp1_sh + w * sp1_sw), l1 + (h * sp1_bw + w) * sp1_atb, sp1_tb);
+            }
+        }
+        noc_async_read_set_trid(0);
+    };
+#endif
     const uint32_t cb_base = get_write_ptr(cb_in0);  // the CB's first slot (fresh program: write pointer at base)
     uint32_t slot = 0;
     bool prefetched = false;
@@ -187,6 +219,9 @@ void kernel_main() {
             read_pages(blk, l1, 0, npages);
         }
         prefetched = false;
+#ifdef AMM_IN1_SPLIT
+        sp1_read(blk);
+#endif
         uint32_t rest0 = 0xffffffffu;  // pages of block blk + 1 issued before this block's flag (all: no rest)
         uint32_t next_l1 = 0;
 #if IN0_PFWAIT
@@ -271,6 +306,9 @@ void kernel_main() {
             }
         }
         cb_push_back(cb_in0, block_tiles);
+#ifdef AMM_IN1_SPLIT
+        *sp1_done = blk + 1;  // after the trid barrier: this block's odd in1 tiles have landed
+#endif
         slot = (slot + 1) % IN0_NSLOT;
     }
     noc_async_write_barrier();
