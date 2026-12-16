@@ -42,5 +42,11 @@
     "commit": "30858a50f7c5"
    }
   }
+ },
+ "ref-short-buffer": {
+  "measured_s": 0.105,
+  "commit": "7e0d7e11c5af",
+  "task": 1957,
+  "scope": "reference"
  }
 }
