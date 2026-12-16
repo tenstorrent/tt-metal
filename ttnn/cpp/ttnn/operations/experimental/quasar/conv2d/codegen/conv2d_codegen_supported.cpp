@@ -408,8 +408,11 @@ std::string scope_refusal(const Conv2dCall& c) {
             (cfg.activation->type() != ttnn::operations::unary::UnaryOpType::RELU || cfg.activation->has_parameter())) {
             return "activation: not none or relu";
         }
-        if (cfg.shard_layout.has_value() && *cfg.shard_layout != TensorMemoryLayout::HEIGHT_SHARDED) {
-            return "shard_layout: not none or height";
+        // A block-sharded output is that of a matrix product from the host (KSPLIT).
+        const bool block =
+            cfg.shard_layout == TensorMemoryLayout::BLOCK_SHARDED && on_host(c.input) && call_is_matmul(c);
+        if (cfg.shard_layout.has_value() && *cfg.shard_layout != TensorMemoryLayout::HEIGHT_SHARDED && !block) {
+            return "shard_layout: not none, height, or block for a matrix product from the host";
         }
         if (cfg.output_layout != Layout::TILE) {
             return "output_layout: not tile";
@@ -501,14 +504,18 @@ PlanChoice plan_of_call(const Conv2dCall& c) {
         inputs.weight_rows = static_cast<i64>(c.weight.logical_shape()[2]);
     }
     inputs.is_matmul = call_is_matmul(c);
-    // The output goes to DRAM for a convolution that is not one matrix product, its input not in L1.
-    inputs.out_dram = !input_in_l1(c) && !inputs.is_matmul;
+    if (c.conv_config && c.conv_config->shard_layout.has_value()) {
+        inputs.request = *c.conv_config->shard_layout == TensorMemoryLayout::BLOCK_SHARDED ? OutputRequest::Block
+                                                                                           : OutputRequest::Height;
+    }
+    // The output goes to DRAM, interleaved, where the native op's does: the input is not in L1, and the call is not
+    // one matrix product that asks for a shard layout.
+    inputs.out_dram = !input_in_l1(c) && (!inputs.is_matmul || inputs.request == OutputRequest::None);
     const auto grid = device->compute_with_storage_grid_size();
     inputs.grid_x = static_cast<i64>(grid.x);
     inputs.grid_y = static_cast<i64>(grid.y);
     std::tie(inputs.l1_budget, inputs.host_l1_budget) = l1_budgets(device);
     inputs.weight_bf16 = weight_dtype_of(c) == DataType::BFLOAT16;
-    inputs.output_free = !(c.conv_config && c.conv_config->shard_layout.has_value()) && !c.memory_config.has_value();
     inputs.l1_alignment =
         static_cast<i64>(tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment());
     return plan_of(inputs);
