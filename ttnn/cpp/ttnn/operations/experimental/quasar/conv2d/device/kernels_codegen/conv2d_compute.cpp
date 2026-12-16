@@ -1225,7 +1225,15 @@ void kernel_main() {
         neo_rows,
         conv2d_spans::cluster_tile_rows(round_start, get_arg(args::num_rounds), spans_threads, M_b, spans_m_tiles));
     const uint32_t num_units = conv2d_spans::run_units(own_rows);
-    conv2d_spans::Run run = conv2d_spans::run_of(run_first, own_rows, spans_out_w);
+    // The run's units, laid out here once: the rule walks the run's tile-rows, and what a thread computes between a
+    // unit's last product and the next unit's first load is on the NEO's chain.
+    conv2d_spans::Unit units[conv2d_spans::run_units(neo_rows)];
+    {
+        conv2d_spans::Run run = conv2d_spans::run_of(run_first, own_rows, spans_out_w);
+        for (uint32_t u = 0; u < num_units; ++u) {
+            units[u] = conv2d_spans::next_unit(run, spans_positions, spans_out_w);
+        }
+    }
 #else
     const uint32_t num_units = get_arg(args::num_rounds);  // one unit a round of the cluster
 #endif
@@ -1305,7 +1313,7 @@ void kernel_main() {
         const uint32_t unit_w0 = mm_tilize_in0_in1_front(dfb::cb_weight);
 #ifdef CONV2D_SPANS
         // The unit's tile-rows and which of them lie in one output row, by the rule the reader gathers them by.
-        const conv2d_spans::Unit unit = conv2d_spans::next_unit(run, spans_positions, spans_out_w);
+        const conv2d_spans::Unit& unit = units[u];
         const bool* const row_in_output_row = unit.in_output_row;
         // The unit's K tiles: the dense ones where the reader gathered it as spans (every tile-row in one output
         // row), else the padded taps, which the reader gathered a tile-row in one output row as shared runs for.
