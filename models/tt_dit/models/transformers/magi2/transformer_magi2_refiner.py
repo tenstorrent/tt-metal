@@ -125,22 +125,25 @@ def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, ma
 
 
 def _mm_linear(lin: MagiLinear, x: ttnn.Tensor, masks, text_rows: list[tuple[int, int]]) -> ttnn.Tensor:
-    """lin(x) bf16 for a multi-modality linear: x @ W_video on every row, and on the row ranges `text_rows` (every
-    non-video row) the rows' text-masked input @ W_text (rows of no modality give zeros)."""
+    """lin(x) bf16 for a multi-modality linear: x @ W_video on every row; on the row ranges `text_rows` (the text
+    blocks' local rows: text on the text shard, video on the others) the video rows keep it and the text rows take
+    their text-masked input @ W_text (rows of no modality give zeros)."""
     w = lin.modality_weight(TEXT)
     y = matmul(x, lin.modality_weight(VIDEO), compute=lin.compute, dtype=ttnn.bfloat16)
     r, n = x.shape[2], w.shape[-1]
     pieces, prev = [], 0
     for a, b in text_rows:
         xs = ttnn.slice(x, [0, 0, a, 0], [1, 1, b, x.shape[-1]])
-        ms = ttnn.slice(masks[TEXT], [0, 0, a, 0], [1, 1, b, 1])
-        xt = mask_kcat(xs, [ms])
-        ys = matmul(xt, w, compute=lin.compute, dtype=ttnn.bfloat16)
-        for t in (xs, xt, ms):
-            ttnn.deallocate(t)
+        mv, mt = (ttnn.slice(masks[m], [0, 0, a, 0], [1, 1, b, 1]) for m in (VIDEO, TEXT))
+        xt = mask_kcat(xs, [mt])
+        yt = matmul(xt, w, compute=lin.compute, dtype=ttnn.bfloat16)
+        ys = ttnn.slice(y, [0, 0, a, 0], [1, 1, b, n])
+        yv = ttnn.multiply(ys, mv, dtype=ttnn.bfloat16)
         if a > prev:
             pieces.append(ttnn.slice(y, [0, 0, prev, 0], [1, 1, a, n]))
-        pieces.append(ys)
+        pieces.append(ttnn.add(yv, yt))  # each row's one nonzero term (exact)
+        for t in (xs, mv, mt, xt, yt, ys, yv):
+            ttnn.deallocate(t)
         prev = b
     if prev < r:
         pieces.append(ttnn.slice(y, [0, 0, prev, 0], [1, 1, r, n]))
@@ -151,14 +154,22 @@ def _mm_linear(lin: MagiLinear, x: ttnn.Tensor, masks, text_rows: list[tuple[int
 
 
 def _rows(x: ttnn.Tensor, a: int, b: int) -> ttnn.Tensor:
-    return ttnn.slice(x, [0, 0, a, 0], [1, 1, b, x.shape[-1]])
+    """Rows a .. b of x [1, 1, R, C]: x itself when that is all of them (`_free_rows`), else a copy."""
+    return x if (a, b) == (0, x.shape[2]) else ttnn.slice(x, [0, 0, a, 0], [1, 1, b, x.shape[-1]])
+
+
+def _free_rows(part: ttnn.Tensor, x: ttnn.Tensor) -> None:
+    """Frees `_rows(x, ...)`, unless it is x."""
+    if part is not x:
+        ttnn.deallocate(part)
 
 
 def _row_chunks(seq: RefinerSequence, rows: int, num_modality: int):
-    """The chunks of a shard's rows the linears run on, one per TP part (16,384 rows at full size: a [chunk, 4096]
-    bf16 temporary is 128 MB): (start, end, the chunk's modality masks (multi-modality layers), its text row ranges
+    """The chunks of a shard's rows the linears run on: all rows at once in single-modality layers; one chunk per TP
+    part in multi-modality layers, whose plain all-gather of the input makes a [chunk, 4096] bf16 temporary (128 MB a
+    chunk at full size). Yields (start, end, the chunk's modality masks (multi-modality layers), its text row ranges
     from its start)."""
-    step = rows // seq.layout.tp
+    step = rows if num_modality == 1 else rows // seq.layout.tp
     for a in range(0, rows, step):
         b = a + step
         masks = [_rows(m, a, b) for m in list(seq.head_masks)[:num_modality]] if num_modality > 1 else None
@@ -182,7 +193,7 @@ def _col_parallel_input(lay: MeshLayout, xn: ttnn.Tensor, a: int, b: int) -> ttn
     """Rows a .. b of xn [1, 1, R, 4096 / tp] with all 4096 columns (gathered over TP)."""
     xs = _rows(xn, a, b)
     x = lay.ccl_manager.all_gather(xs, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
-    ttnn.deallocate(xs)
+    _free_rows(xs, xn)
     return x
 
 
@@ -299,7 +310,7 @@ class RefinerMLP(Module):
                 u = _mm_linear(lin, xs, masks, trows)
                 s = swiglu7(u)
                 ttnn.deallocate(u)
-            ttnn.deallocate(xs)
+            _free_rows(xs, xn)
             parts.append(_row_parallel(self.down_proj, s, masks, trows))
             ttnn.deallocate(s)
         ttnn.deallocate(xn)
@@ -330,7 +341,7 @@ class RefinerLayer(Module):
             else:
                 xs = _col_parallel_input(lay, xn, a, b)
                 qkv, g = _mm_linear(lq, xs, masks, trows), _mm_linear(lg, xs, masks, trows)
-            ttnn.deallocate(xs)
+            _free_rows(xs, xn)
             qkvs.append(qkv)
             gs.append(g)
         g, qkv = _cat_rows(gs), _cat_rows(qkvs)
@@ -348,7 +359,7 @@ class RefinerLayer(Module):
         for r0, r1, masks, trows in _row_chunks(seq, gated.shape[2], att.num_modality):
             xs = _rows(gated, r0, r1)
             parts.append(_row_parallel(att.linear_proj, xs, masks, trows))
-            ttnn.deallocate(xs)
+            _free_rows(xs, gated)
         ttnn.deallocate(gated)
         return _cat_rows(parts)
 

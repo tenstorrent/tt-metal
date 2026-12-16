@@ -74,11 +74,14 @@ def test_refiner_profile(mesh_device):
 @MESH_PRODUCTION
 @pytest.mark.timeout(1800)
 def test_refiner_host_split(mesh_device):
-    """Wall time of a full-size lossless forward split at device syncs: upload + pre-adapter, layers, post-adapter,
+    """Every model resident: wall time of a full-size lossless forward split at device syncs: upload + pre-adapter, layers, post-adapter,
     download; and the fabric links per mesh axis."""
     logger.info(f"LINKS axis 0 {ttnn.get_num_links(mesh_device, 0)}, axis 1 {ttnn.get_num_links(mesh_device, 1)}")
-    pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
-    pipe.load_refiner(os.environ.get("MAGI2_REFINER_CACHE"))
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"))  # fmt: skip
+    pipe.load()
+    log_dram(mesh_device, "all models loaded")
     model, cfg = pipe.refiner, pipe.config
     (t_len, _, _), _ = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
     thw = pipe.refiner_latent_shape(t_len)
@@ -117,4 +120,5 @@ def test_refiner_host_split(mesh_device):
                 split = {"upload_pre": marks["pre"] - t0, "layers": marks["layers"] - marks["pre"],
                          "post": marks["post"] - marks["layers"], "download": t1 - marks["post"], "total": t1 - t0}  # fmt: skip
                 logger.info(f"HOST SPLIT pass {p} n={s.n}: " + " ".join(f"{k} {v:.3f}" for k, v in split.items()))
+            log_dram(mesh_device, f"after pass {p}")
         ttnn.synchronize_device(mesh_device)

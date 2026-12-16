@@ -318,8 +318,9 @@ def test_fused_swiglu7(mesh_device):
 @GALAXY
 @pytest.mark.timeout(600)
 def test_mm_linear(mesh_device):
-    """`_mm_linear` (video rows by the video block, text rows by the text block) vs the video block on every row and
-    the K-concatenated matmul on the text rows, at the test size, for each multi-modality linear."""
+    """`_mm_linear` at the test size, each multi-modality linear: video rows bit-identical to the video block's matmul,
+    text rows within bf16 of the K-concatenated matmul over the three modalities' masked inputs, rows of no modality
+    zero."""
     layout = mesh_layout(mesh_device)
     gen = torch.Generator().manual_seed(49)
     layer = tr.RefinerLayer(layout, 0)
@@ -327,25 +328,22 @@ def test_mm_linear(mesh_device):
     att, mlp = layer.attention, layer.mlp
     linears = {"qkv": att.linear_qkv, "g": att.linear_g, "proj": att.linear_proj, "up_gate": mlp.up_gate_proj,
                "down": mlp.down_proj}  # fmt: skip
-    rows = seq.rows.padded_len // layout.sp
     masks = list(seq.head_masks)
+    video, text = (torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(masks[m])]) > 0
+                   for m in (tr.VIDEO, tr.TEXT))  # fmt: skip
+    video, text = video[..., 0], text[..., 0]  # [devices, 1, rows]
+    none = ~(video | text)
     for name, lin in linears.items():
         w = torch.randn(3 * lin.out_features, lin.in_features, generator=gen) * lin.in_features**-0.5
         lin.load_torch_state_dict({"weight": w})
         k = lin.in_features if lin.mode == "col" else lin.local_in
         x = layout.rows(torch.randn(1, 1, seq.rows.padded_len, k, generator=gen), dtype=ttnn.bfloat16)
-        got = tr._mm_linear(lin, x, masks, [(a, b) for a, b in seq.text_rows if b <= rows])
-        y = matmul(x, lin.modality_weight(tr.VIDEO), compute=lin.compute, dtype=ttnn.bfloat16)
-        kc = matmul(mask_kcat(x, masks), lin.kcat_weight(), compute=lin.compute, dtype=ttnn.bfloat16)
-        a = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(got)])
-        v = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(y)])
-        c = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(kc)])
-        is_text = torch.zeros(rows, dtype=torch.bool)
-        for r0, r1 in seq.text_rows:
-            if r1 <= rows:
-                is_text[r0:r1] = True
-        logger.info(f"mm_linear {name}: video rows equal {torch.equal(a[..., ~is_text, :], v[..., ~is_text, :])}, "
-                    f"text rows max diff {(a[..., is_text, :] - c[..., is_text, :]).abs().max():.3e}, "
-                    f"video rows vs kcat max diff {(v[..., ~is_text, :] - c[..., ~is_text, :]).abs().max():.3e}")  # fmt: skip
-        assert torch.equal(a[..., ~is_text, :], v[..., ~is_text, :]), name
-        check(f"mm_linear {name} text rows", a[..., is_text, :], c[..., is_text, :], pcc=0.99999, rmse=0.002)
+        outs = [tr._mm_linear(lin, x, masks, seq.text_rows),
+                matmul(x, lin.modality_weight(tr.VIDEO), compute=lin.compute, dtype=ttnn.bfloat16),
+                matmul(mask_kcat(x, masks), lin.kcat_weight(), compute=lin.compute, dtype=ttnn.bfloat16)]  # fmt: skip
+        got, vid, kcat = (torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(o)]) for o in outs)
+        logger.info(f"mm_linear {name}: text rows bit-identical to the K-concatenated matmul "
+                    f"{torch.equal(got[text], kcat[text])}")  # fmt: skip
+        assert torch.equal(got[video], vid[video]), name
+        assert not got[none].any(), name
+        check(f"mm_linear {name} text rows", got[text], kcat[text], pcc=0.99999, rmse=0.002)
