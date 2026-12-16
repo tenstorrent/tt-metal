@@ -2,10 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Writer of the tiled reshape that keeps the last dim (see
-// reshape_tiled_rows.hpp). It builds each output tile in an L1 scratch page
-// from the input tiles the reader pushes. An input tile stays in the DFB until
-// a run needs the next one, so consecutive output tiles can share it.
+// Writer of the tiled reshape that keeps the last dim (reshape_tiled_rows.hpp).
+// It builds each output tile in L1 from the pushed input tiles. An input tile
+// stays in the DFB until a run needs the next one, so output tiles can share it.
 
 #include <stdint.h>
 

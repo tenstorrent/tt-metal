@@ -179,10 +179,8 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    // One compute kernel for both core groups. The item count per core is a
-    // runtime arg, so the groups differ only in their runtime args and the
-    // compute binary does not depend on the item count. A row-major tensor's
-    // width still reaches the binaries through entries_per_page.
+    // One compute kernel serves both core groups, since the item count per core
+    // is a runtime arg. entries_per_page still compiles in a row-major width.
     const KernelSpec compute{
         .unique_id = COMPUTE,
         .source = kComputeSource,

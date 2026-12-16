@@ -225,9 +225,8 @@ _ROUTES = [
     ("tile_split_lcm_bf16", [1, 1, 2048, 64], [1, 1, 4096, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT, "codegen"),
     # A width that is not a multiple of 32 takes the segment map.
     ("tile_unaligned_width", [1, 1, 32, 100], [1, 1, 100, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT, "codegen"),
-    # Without RUNTIME_ROWS (test_reshape_runtime_rows_routes_native), a reshape
-    # that keeps the last dim routes as any other: this small one runs native's
-    # page-map factory, the large one codegen's tile-rows program.
+    # Without RUNTIME_ROWS, a reshape that keeps the last dim routes as before: the
+    # small one to native's page-map factory, the large one to codegen.
     ("tile_keeps_last_dim", [1, 2, 40, 32], [1, 1, 80, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT, "native"),
     ("tile_keeps_last_dim_c512", [1, 96, 48, 512], [1, 1, 4608, 512], ttnn.bfloat16, ttnn.TILE_LAYOUT, "codegen"),
 ]

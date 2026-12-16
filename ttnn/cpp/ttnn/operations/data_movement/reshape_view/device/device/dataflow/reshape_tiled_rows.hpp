@@ -8,10 +8,9 @@
 
 #include "api/debug/assert.h"
 
-// Helpers for a tiled reshape from [A, in_rows, C] to [B, out_rows, C], where
-// each output row is one input row, in order. The kernels copy an output tile's
-// rows in runs that stay within one input tile and within one 16-row half of
-// both tiles, so a run is one contiguous span per face column.
+// Helpers for a tiled reshape [A, in_rows, C] -> [B, out_rows, C] that keeps the
+// rows in order. Each run of rows stays within one input tile and one 16-row half
+// of both tiles, so it is one contiguous span per face column.
 namespace ttnn::prim::reshape_rows {
 
 constexpr uint32_t TILE_ROWS = 32;
@@ -28,8 +27,7 @@ struct Geometry {
 inline uint32_t min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 // Calls f(input_tile, input_row, output_row, num_rows) for each run of output
-// tile out_tile, in row order. The tile's rows past out_rows are padding and
-// get no run.
+// tile out_tile, in row order. Padding rows past out_rows get no run.
 template <typename F>
 inline void for_each_run(uint32_t out_tile, const Geometry& g, F&& f) {
     const uint32_t tiles_per_slab = g.out_row_tiles * g.c_tiles;

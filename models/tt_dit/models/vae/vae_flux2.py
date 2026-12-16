@@ -294,9 +294,8 @@ class Flux2VaeDecoder(Module):
         # exchanges halos.
         z = self.post_quant_conv.forward(z)
 
-        # `masks` (see self.padding) holds one per resolution, for the padding past
-        # the image's edge, and `padded_to_real_ratio` lets the group norms
-        # leave the padding out.
+        # `masks` (see self.padding) has one mask per resolution for the padding past
+        # the image edge; `padded_to_real_ratio` lets the group norms leave it out.
         def level_padding(level: int) -> ImagePadding | None:
             return ImagePadding(masks[level], padded_to_real_ratio) if masks is not None else None
 

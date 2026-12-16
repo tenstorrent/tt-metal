@@ -85,10 +85,9 @@ def _run(
     def q_buffer_factor(sq: int) -> int:
         return 2 if -(-b * nh * -(-sq // q_chunk) // num_cores) > 1 else 1
 
-    # The scale is a compile-time arg of the compute kernel, so a random one makes
-    # its binary new in this run: the first length must compile it, and no other
-    # length may add one. It comes from secrets, not random: the tests seed
-    # random, so the scale would repeat every run and the check pass vacuously.
+    # The scale is a compile-time arg, so a random one makes the compute binary new:
+    # the first length must compile it, and no other length may add one. It comes
+    # from secrets because the tests seed random.
     scale = d**-0.5 * (1 + secrets.randbits(20) / 2**24)
     before = _sdpa_kernel_builds()
     sdpa(*inputs(*lengths[0]), scale)

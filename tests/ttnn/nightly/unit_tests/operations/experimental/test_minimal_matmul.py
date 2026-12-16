@@ -235,8 +235,7 @@ def test_linear_flat_cache_across_rows(device, K, N):
 
 
 # A pinned grid orientation keeps one program for row counts on both sides of N;
-# by default the op transposes the grid once M > N, which needs a second
-# program. The test uses FLUX.2 klein's addcmul shape.
+# unpinned, the grid transposes once M > N, which needs a second program.
 @pytest.mark.parametrize("transpose_core_grid", [None, False, True], ids=["default", "untransposed", "transposed"])
 def test_linear_pinned_orientation_across_rows(device, transpose_core_grid):
     torch.manual_seed(0)

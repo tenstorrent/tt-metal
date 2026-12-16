@@ -21,15 +21,12 @@ struct MinimalMatmulConfig {
 
     tt::tt_metal::CoreCoord compute_with_storage_grid_size = {0, 0};
 
-    // true splits M over the grid's x axis and N over y, false the reverse.
-    // Unset, it is true when M > N. Set, one program serves every row count.
-    // The fused CCL matmuls reject it.
+    // true splits M over the grid's x axis and N over y. Unset, it is M > N; set,
+    // one program serves every row count. The fused CCL matmuls reject it.
     std::optional<bool> transpose_core_grid = std::nullopt;
 };
 
-// Returns the grid orientation a call runs with. That is the config's
-// orientation when it sets one, and otherwise transposed when the output is
-// taller than wide.
+// Returns the call's grid orientation: the config's if set, otherwise M > N.
 inline bool resolve_transpose_core_grid(const std::optional<MinimalMatmulConfig>& config, uint32_t M, uint32_t N) {
     if (config.has_value() && config->transpose_core_grid.has_value()) {
         return *config->transpose_core_grid;

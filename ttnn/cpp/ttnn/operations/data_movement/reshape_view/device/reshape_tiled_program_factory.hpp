@@ -21,12 +21,9 @@ struct ReshapeViewTiledProgramFactory {
         Tensor& tensor_return_value);
 };
 
-// Runs a tiled reshape from [A, R_in, C] to [B, R_out, C] (rank 3, 32x32 tiles)
-// in which each output row is one input row, in order. The kernels compute each
-// output tile's input rows from the shapes, passed as runtime args, so there is
-// no page map. For interleaved tensors the binaries are the same for every
-// shape. It runs only with TileReshapeMapMode::RUNTIME_ROWS, on the calls that
-// native_takes_row_factory in reshape.cpp selects.
+// Tiled reshape [A, R_in, C] -> [B, R_out, C] (rank 3, 32x32 tiles) that keeps
+// the rows in order. The kernels get the shapes as runtime args, so there is no
+// page map. Used only with RUNTIME_ROWS, on the calls native_takes_row_factory picks.
 bool reshape_view_tiled_keeps_last_dim(const ReshapeViewParams& operation_attributes, const Tensor& input);
 bool reshape_view_tiled_keeps_last_dim(
     const Tensor& input, const ttnn::Shape& output_shape, const ttnn::Shape& output_padded_shape);
@@ -51,10 +48,8 @@ struct ReshapeViewTiledRowsProgramFactory {
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
-// Returns true when a row-factory program serves every shape with the same last
-// dim. That needs runtime_rows, a tiled reshape that keeps the last dim, an
-// interleaved input and output and no sub core grid. The program then runs on
-// the whole grid, and the cores past the work get no tiles.
+// True when one row-factory program serves every shape with the same last dim:
+// runtime_rows, last dim kept, interleaved input and output, no sub core grid.
 bool reshape_view_tiled_rows_is_shape_free(const ReshapeViewParams& operation_attributes, const Tensor& input);
 
 }  // namespace ttnn::prim
