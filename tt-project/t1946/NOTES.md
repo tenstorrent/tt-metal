@@ -28,3 +28,15 @@
 - blx04's chain-a was stopped (it only waited for blx04); chain-a.done written by hand (0) so chain-b (s-served 1p-af/1p-al, o-1213 6f-af/1p-af) is released; it retries on blx04 while a stream holds it. start1946c.sh no longer counts chain-a.done as "started".
 - Staging for c21u08: c21/stage-served-c21.sh (detached t1946-stage-served): tree-54bc1bd94258, tree-a03c58046a92, build-7521c0d87053 (cp -al of build-a29b7b89691c plus delta). c21/job1946d.sh (on the box at t1946/bin/job1946d.sh) = job1946c.sh with a label-prefix tree choice (s- served, o- 12-13).
 - Next: when the leaf build and run (a) end, copy audio-*.npy to c31u02 and measure (measure1735.py + peak, clipping, noise floor, speech check); ROWS note, note to sulphur, rows page, PLAN note and follow-up. If blx04 is still held after run (a), send s-served and o-1213 on c21u08 with job1946d.sh (a chain1946c step per label), and stop chain-b first. Ledger 10923 now ends in 2 days. Keep the c21u08 staging.
+
+## 00:00 PST 12-16 (run 7792)
+- Run (a) read (c31u02 work/measures-e1946c.jsonl, extra-e1946c.jsonl): today's tree c43101b15110 FOLLOWS voice B with first+last pictures.
+  sB 6 fwd: 0.517/0.502/0.451; 1 pass: 0.448/0.505/0.511; sA 0.03-0.09. af and al clips are byte-identical (pipeline orders references).
+  ROWS and the first sulphur note (35c7665843f27437) are sent. Not yet: served tree 54bc1bd94258, 12-13 tree a03c58046a92.
+- chain-b (blx04) stopped (blx04 held by a stream). Staging of both trees and the 6.9 GB build delta to c21u08 runs as detached t1946-stage2
+  (the earlier t1946-stage-served waited on blx04 occupancy for a plain copy: stopped; the new one uses --step none).
+  t1946-chain-d (run-served-c21.sh) waits for stage2, checks labels s-served/o-1213, then sends t1946d jobs (s-served 1p-af; o-1213 6f-af+1p-af).
+  box bin/job1946c.sh is now job1946d.sh (old one: job1946c.sh.bak1946).
+- Next: read c21 out/s-served/voice and out/o-1213/voice, copy to blx04 data/t1946/out/, run measure on c31u02 (scripts/run1946m.sh with the new label dir),
+  PLAN note, follow-up "Fix: reference voice lost with first + last pictures (ErosMax)" if a cause is named, rows page in
+  /home/smarton/fasth3/private/erosmax-fast-voice-split/README.md (blx04), box-hours add c21u08 1946, ledger 10923 --expires 2d, /mnt/raid c21u08 166 G free (under 200 G).
