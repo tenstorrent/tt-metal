@@ -653,9 +653,13 @@ def _run_scalar(device, ttnn_op, values, scalar):
 
 def _ldexp_scalar_on_host(scalar):
     """A scalar exponent in [-126, 127] is a multiply by 2**scalar on the host, unless 2**scalar rounds to 1 in
-    bfloat16 for a nonzero scalar; any other runs the fused kernel, which reads the exponent as float32 and so
-    computes in float32."""
-    return -126 <= scalar <= 127 and (scalar == 0 or torch.tensor(2.0**scalar).to(torch.bfloat16).item() != 1.0)
+    bfloat16 for a nonzero scalar or the scalar is a non-integer above 0; any other runs the fused kernel, which reads
+    the exponent as float32 and so computes in float32."""
+    return (
+        -126 <= scalar <= 127
+        and not (scalar > 0 and scalar != int(scalar))
+        and (scalar == 0 or torch.tensor(2.0**scalar).to(torch.bfloat16).item() != 1.0)
+    )
 
 
 def _ldexp_kernel_grid():
