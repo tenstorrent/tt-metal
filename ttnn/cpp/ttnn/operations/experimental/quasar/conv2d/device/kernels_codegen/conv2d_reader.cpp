@@ -14,7 +14,8 @@
 // Two entries in flight a thread, only with three ring slots a thread or more: entry e+1 is reserved (reserve_back(2):
 // room for both) and its reads and zeros issued into the thread's next STRIDED slot (+ C entries, wrapping after
 // window_depth_blocks; addressed through the ring's endpoint at its offset from the write pointer) before entry e is
-// waited for on its id and pushed.
+// waited for on its id and pushed. TAPS with spans: while entry e+1 is gathered tap by tap, entry e is pushed as soon
+// as its reads have landed (retire_landed).
 //
 // A height-sharded input is staged into the cluster's band like BAND's (CONV2D_BAND_SHARD: thread t reads a contiguous
 // share of the band, one NoC read per shard piece), so the gather's reads of every stick (nine with a 3x3 window) are
@@ -749,6 +750,21 @@ void kernel_main() {
             parity ^= 1;
         }
     };
+#ifdef CONV2D_SPANS
+    // Retire the entry in flight as soon as its reads have landed, while the open entry's reads are still being issued:
+    // an open entry of many reads (a tile-row gathered tap by tap) would otherwise hold the finished entry back from
+    // its NEO until its own last read is issued. Polled between the open entry's reads; nothing waits here. The ring's
+    // write pointer is the open entry once the entry before it is pushed.
+    auto retire_landed = [&]() __attribute__((always_inline)) {
+        if constexpr (depth == 2) {
+            if (inflight != 0 && noc.is_read_trid_flushed(ids[parity ^ 1])) {
+                retire(ids[parity ^ 1]);
+                inflight = 0;
+                entry_off = 0;
+            }
+        }
+    };
+#endif
     // After the last entry: retire the one still in flight.
     auto drain = [&]() __attribute__((always_inline)) {
         if constexpr (depth == 2) {
@@ -1098,6 +1114,9 @@ void kernel_main() {
                                 zero(dst + hi * stick_bytes, (len - hi) * stick_bytes);
                             }
                         }
+#ifdef CONV2D_SPANS
+                        retire_landed();
+#endif
                     }
                     q += len;
                     p += len;
