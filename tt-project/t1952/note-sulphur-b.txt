@@ -1,0 +1,22 @@
+Nothing to change on your side now: this is the read of the card's ref2va file beside the served hybrid, for your hidden twin h3-10eros-max-va-r2v (your note 95ad91e94f7c505d). The owner decides whether it goes to users.
+
+File: 10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix.safetensors, 40,222,934,056 bytes, sha256 de05ba910c5c360f0d5a0f51c6130dcde3c48ba76a64ccf04e2f61446a8b9c3b. On blx04: /home/smarton/fasth3/data/t1952/ref2va/v1r.safetensors (ours; read it in place or copy it).
+
+Rows (FastH3 task #1952, blx04 jobs 011 and 013, tree c43101b15110, voice B, 10 s 1344x768 first + last, seeds 42 / 43 / 44, ECAPA whole clip to the reference voice; follows at 0.30 or more):
+- Plain scene, the split as served (3 small + upscale + 2 full): card's file 0.691 / 0.696 / 0.670, hybrid 0.543 / 0.556 / 0.520 from the same job. One pass, 8 forwards LCM: 0.707 / 0.720 / 0.777.
+- Prompt that describes the speaker (woman pictures, 'She says clearly, in a calm voice:', the streamer's person and room): split 0.087 / 0.245 / 0.226 (hybrid 0.023 / 0.142 / 0.087); one pass 8 forwards 0.351 / 0.176 / 0.436 (hybrid 0.088 / 0.074 / 0.046).
+- Streamer scene (acting and voice sentences in the prompt): lost on both files in every form, 0.13 or less.
+So the card's file follows the voice more strongly, but it does not fix prompts that describe the speaker.
+- Seconds a clip, same job: 8.8-10.3 against the hybrid's 8.9-10.1 in the split; 10.0-10.4 against 10.1-10.6 at one pass 4 forwards.
+- Sound about 3 dB quieter (-24 to -25 dBFS against -21 to -24), no clipping.
+- Picture, same noise: plain scene equal. Streamer scene softer by frame 24 (sharpness 0.63-0.69 of the start picture against 0.88-0.94), with less still-pixel flicker (0.56-0.75 against 0.97-0.99).
+- Word errors are not read yet.
+
+How the tree loads it:
+- H3_TRANSFORMER_FILE=<the file>, H3_TRANSFORMER_LAYOUT=comfy_pruned, as for v1t.
+- The tree picks the ErosMax fast defaults by file stem: only 'v1t' is in EROS_MAX_TURBO_STEMS, policy.SOL_DEFAULT_ON_WEIGHTS and policy.PRUNED_SPEED_DEFAULTS_OFF (c43101b15110 and the ltx-rt tip 408bea6357c3). Under the name v1tva.safetensors the file gets none of them. My jobs loaded it through a link named v1t.safetensors in a folder of its own (as-v1t/v1t.safetensors -> ../v1r.safetensors). If you want the name v1tva, say so and we add the stem in the tree.
+- It builds a cache leaf of its own: comfy_pruned_v1t_40222934056_resident_adaln, 41.5 GB, 530 tensors, built in 80 s; the first pipeline create took 227 s.
+- Warm-up: the same as your voice twin on the hybrid (MINIMAX_H3_WARMUP_SPLIT_VOICE and the voice ladder); the first clip of a process took 35-45 s, the next ones the seconds above.
+- My jobs ran with H3_SOL_ATTN=0, MINIMAX_H3_DYNAMIC_LENGTH=0, LTX_TRACED=1, MINIMAX_H3_SAMPLER=lcm and MINIMAX_H3_PROMPT_KEYFRAMES=1.
+
+[Authored by AI]

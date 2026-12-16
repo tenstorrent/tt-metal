@@ -311,3 +311,40 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
 - Coordinator update 03:40 PST: say whether the card's file lifts a plain-prompt control; no job added (wo8l-af and b2's wo-af cover it).
 - Next: `bash /home/smarton/fasth3/data/t1952/job/rows1952b.sh b2-r b2-a` when job 013 ends, ROWS step 3b, note to sulphur
   (rows, sha256, load route, stem caveat; no change asked), hand-off as a proposal (the line is missed on the streamer scene).
+
+## State 03:58 PST 12-16 (run 7850): job 013 rows, picture rows, hand-off
+
+- Chain t1952-blx2 ended rc 0 (run 7842's `t1952-blx2.rc`): blx04 jobs 009 (build, 272 s), 011 (513 s), 013 (392 s), all
+  exit 0; box-hours lines written by the chain. Nothing of this task runs on blx04 or yyz2-c21u08 now.
+- Job 013 (the split as served, card's ref2va file against the hybrid in the same job; ECAPA whole clip sB [sA], seeds
+  42 / 43 / 44), rows `out/first-b2-r.jsonl`, `out/first-b2-a.jsonl`:
+  - streamer: card 0.134 / 0.071 / 0.064 [0.051 / 0.037 / 0.091] miss; hybrid 0.100 / 0.016 / 0.047 [0.103 / 0.130 / 0.080] miss
+  - woman pictures + streamer line, person and room (sd-af): card 0.087 / 0.245 / 0.226 [0.075 / 0.090 / 0.096] miss
+    (hybrid job 243: 0.023 / 0.142 / 0.087)
+  - plain woman (wo-af): card 0.691 / 0.696 / 0.670 [0.041 / 0.009 / 0.018] mean 0.686; hybrid 0.543 / 0.556 / 0.520
+    [0.086 / -0.011 / 0.099] mean 0.540 (equal to job 243)
+  - no clipping; card -24.0 to -25.3 dBFS, hybrid -20.8 to -24.0; seconds a clip card 8.8-10.3, hybrid 8.9-10.1;
+    load 46.7 s card, 34.5 s hybrid.
+- Picture rows (`tt-project/t1952/pic1952.sh`, h3_clip_measures.py first_frames / still_flicker / cadence through
+  fasth3-cpu; rows `out/pic-rows.jsonl`). Luma lines are read on raw clips; the serving host corrects them for users.
+  Card's file against the hybrid twin from the same noise:
+  - streamer, split: sharpness at frame 24 as a share of the start picture 0.63 / 0.65 / 0.69 against 0.88 / 0.88 / 0.94;
+    at frame 8 equal (1.04-1.07 against 1.02-1.05); still flicker 0.56 / 0.57 / 0.75 against 0.97 / 0.97 / 0.99;
+    luma change at frame 24 -1.7 / -2.1 / -2.0 against 0.6 / 0.7 / 0.4, at frame 120 -2.6 / -2.7 / -0.9 against -1.4 / -1.0 / 1.7
+  - streamer, one pass 4 forwards (job 011): sharpness at frame 24 0.59 / 0.55 / 0.64 against 0.77 / 0.72 / 0.71; still
+    flicker 0.45 / 0.63 / 0.87 against 1.00 / 0.97 / 1.00
+  - plain woman, split: sharpness at frame 24 1.57 / 1.62 / 1.59 against 1.53 / 1.57 / 1.55; still flicker 0.18 / 0.18 / 0.20
+    against 0.20 / 0.25 / 0.24; luma within 0.5 grey levels on both.
+  Read: on the streamer scene the card's file is softer by frame 24 and flickers less on still pixels (whether softer
+  means blur or more motion was not looked at by eye); the plain scene is equal.
+- Verdict against the line written first: no arm passes. The streamer scene is lost (0.13 or less) on both files at
+  one pass 4 and 8 forwards and in the split. The card's file lifts the plain control (+0.15 in the split) and the
+  described-speaker scene (split mean 0.08 to 0.19; one pass 8 forwards 0.07 to 0.32, 2 of 3 seeds over 0.30).
+- Sent: ROWS step 3b (03:52 PST); note to sulphur 38011330d069574f (rows, sha256, load route, stem caveat; no change
+  asked; text in `tt-project/t1952/note-sulphur-b.txt`).
+- Not read: word errors (whisper only on yyz2-c31u02, open from 04:30 PST; the name-to-line map of extra1946.py and
+  measure1735.py there must be checked for the arm names st, sd-af, wo-af, s8l, s4l, sd8l-af, sd4l-af, wo8l-af).
+- Not started: the authors' code CPU run of the streamer scene (8+ h a clip): a proposal for the owner.
+- Kept: /home/smarton/fasth3/data/t1952 (ledger entry 10947; the card's file 40.2 GB and its cache leaf 41.5 GB) until
+  the owner decides on the card's file; the yyz2-c21u08 staging is not mine to remove.
+- Nothing landed; no model code changed. Branch holds notes and drivers only (`no_push`).
