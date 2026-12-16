@@ -117,7 +117,8 @@ inline bool watcher_assert_claim_at_l1(uint32_t claim_l1_addr) {
     // Reading the slot back makes the store land before the CAS's response can.
     (void)*ret;
     asm volatile("fence" ::: "memory");
-    // The CAS does not set where its response goes, and an assert can fire before firmware init sets it.
+    // The CAS targets the claim word and returns the old value to SRC_COORD:SRC_ADDR, both on this node.
+    // noc_fast_atomic_cas4 sets SRC_ADDR but not SRC_COORD, which firmware sets only at init.
     __builtin_riscv_ttrocc_scmdbuf_wr_reg(TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_COORD_REG_OFFSET / 8, my_xy);
     noc_fast_atomic_cas4(/*noc=*/0, claim_noc_addr, NOC_OVERLAY_WR_REQ_VC, /*cmp4=*/0, /*swap4=*/1, ret_slot);
     uint32_t old;
