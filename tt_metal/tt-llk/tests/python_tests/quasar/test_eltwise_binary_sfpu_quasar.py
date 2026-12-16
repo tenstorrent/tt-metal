@@ -250,7 +250,7 @@ def _run_sfpu_binary_llk_golden(
             # TYPECAST_OUT_FORMAT, so every build that includes it must define them.
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(sfpu_bcast_dim),
-            VECTOR_MODE(VectorMode.RC),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A * num_blocks),
@@ -414,22 +414,22 @@ _INT_CLAMP = {
 _INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
 # (operand 0, operand 1) inclusive ranges, or _SignedNonzero, for the ops whose operands need
 # their own domain.
+# A full-range two's-complement value and an in-range shift amount.
+_SHIFT_OPERANDS = ((_INT32_MIN, _INT32_MAX), (0, 31))
+# Both operands of either sign below 2**24 in magnitude, the divisor nonzero: the quotient goes
+# through an exact int -> fp32 reciprocal. Mixed-sign non-multiples are where trunc and floor
+# division, and remainder and fmod, differ. Int32 is staged in two's complement here, so the
+# non-negative limit of the Blackhole ranges (sign-magnitude pack) does not apply.
+_DIV_OPERANDS = ((-8_000_000, 8_000_000), _SignedNonzero(8_000_000))
+_REMAINDER_OPERANDS = ((-10_000, 10_000), _SignedNonzero(10_000))
 _INT_OPERAND_RANGES = {
-    # A full-range two's-complement value and an in-range shift amount.
-    MathOperation.SfpuElwRightShift: ((_INT32_MIN, _INT32_MAX), (0, 31)),
-    MathOperation.SfpuElwLeftShift: ((_INT32_MIN, _INT32_MAX), (0, 31)),
-    MathOperation.SfpuElwLogicalRightShift: ((_INT32_MIN, _INT32_MAX), (0, 31)),
-    # Both operands of either sign below 2**24 in magnitude, the divisor nonzero: the quotient
-    # goes through an exact int -> fp32 reciprocal. Mixed-sign non-multiples are where trunc and
-    # floor division, and remainder and fmod, differ. Int32 is staged in two's complement here,
-    # so the non-negative limit of the Blackhole ranges (sign-magnitude pack) does not apply.
-    MathOperation.SfpuDivInt32: ((-8_000_000, 8_000_000), _SignedNonzero(8_000_000)),
-    MathOperation.SfpuDivInt32Floor: (
-        (-8_000_000, 8_000_000),
-        _SignedNonzero(8_000_000),
-    ),
-    MathOperation.SfpuRemainderInt32: ((-10_000, 10_000), _SignedNonzero(10_000)),
-    MathOperation.SfpuFmodInt32: ((-10_000, 10_000), _SignedNonzero(10_000)),
+    MathOperation.SfpuElwRightShift: _SHIFT_OPERANDS,
+    MathOperation.SfpuElwLeftShift: _SHIFT_OPERANDS,
+    MathOperation.SfpuElwLogicalRightShift: _SHIFT_OPERANDS,
+    MathOperation.SfpuDivInt32: _DIV_OPERANDS,
+    MathOperation.SfpuDivInt32Floor: _DIV_OPERANDS,
+    MathOperation.SfpuRemainderInt32: _REMAINDER_OPERANDS,
+    MathOperation.SfpuFmodInt32: _REMAINDER_OPERANDS,
     # Both signs, small enough that in1 - in0 cannot overflow.
     MathOperation.SfpuRsubInt32: ((-(2**29), 2**29), (-(2**29), 2**29)),
 }
@@ -677,6 +677,14 @@ def _dest_acc_for_float_formats(formats):
     return dest_accs
 
 
+# Every _FLOAT_VARIANTS route; shared with perf_eltwise_binary_sfpu_quasar.py by the logsigmoid,
+# fmod and mask families.
+FLOAT_VARIANT_SWEEP = dict(
+    formats=[variant.formats for variant in _FLOAT_VARIANTS],
+    dest_acc=_dest_acc_for_float_formats,
+)
+
+
 def _approx_modes_for_mathop(mathop):
     if mathop in (MathOperation.SfpuAtan2, MathOperation.SfpuElwdiv):
         return [ApproximationMode.No, ApproximationMode.Yes]
@@ -894,16 +902,9 @@ def _prepare_logsigmoid_stimuli(formats, input_dimensions, src0_idx, src1_idx, m
     return src_A, tile_cnt, torch.zeros_like(src_A)
 
 
-# Shared with perf_eltwise_binary_sfpu_quasar.py, as is FMOD_SWEEP.
-LOGSIGMOID_SWEEP = dict(
-    formats=[variant.formats for variant in _FLOAT_VARIANTS],
-    dest_acc=_dest_acc_for_float_formats,
-)
-
-
 @pytest.mark.quasar
 @parametrize(
-    **LOGSIGMOID_SWEEP,
+    **FLOAT_VARIANT_SWEEP,
     tile_indices=runtime(_TILE_INDEX_VARIANTS),
 )
 def test_eltwise_binary_sfpu_logsigmoid_quasar(
@@ -1262,15 +1263,9 @@ def _prepare_fmod_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop)
     return src_A, tile_cnt, torch.zeros_like(src_A)
 
 
-FMOD_SWEEP = dict(
-    formats=[variant.formats for variant in _FLOAT_VARIANTS],
-    dest_acc=_dest_acc_for_float_formats,
-)
-
-
 @pytest.mark.quasar
 @parametrize(
-    **FMOD_SWEEP,
+    **FLOAT_VARIANT_SWEEP,
     tile_indices=runtime(_TILE_INDEX_VARIANTS),
 )
 def test_eltwise_binary_sfpu_fmod_quasar(
@@ -1335,8 +1330,7 @@ def test_eltwise_binary_sfpu_fmod_quasar(
 # tile) is zero, in place. The kernels hard-code that layout, so it is the only one swept.
 # ===========================================================================
 MASK_SWEEP = dict(
-    formats=[variant.formats for variant in _FLOAT_VARIANTS],
-    dest_acc=_dest_acc_for_float_formats,
+    **FLOAT_VARIANT_SWEEP,
     mathop=[MathOperation.SfpuMask, MathOperation.SfpuMaskPosinf],
 )
 _MASK_TILE_INDICES = (0, 1, 0)
@@ -1440,7 +1434,6 @@ _MAX_MIN_VECTOR_MODES = [VectorMode.RC, VectorMode.C]
 # Faces each vector mode covers; the others keep what the output Dest tile held.
 _VECTOR_MODE_FACES = {
     VectorMode.RC: (0, 1, 2, 3),
-    VectorMode.R: (0, 1),
     VectorMode.C: (0, 2),
 }
 
@@ -1873,7 +1866,7 @@ def _run_quant(
             SFPU_DST_ROUNDING_MODE(),
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(BroadcastType.None_),
-            VECTOR_MODE(VectorMode.RC),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt),
@@ -2090,7 +2083,7 @@ def _run_quant_api_words(
             SFPU_DST_ROUNDING_MODE(),
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(BroadcastType.None_),
-            VECTOR_MODE(VectorMode.RC),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt),
@@ -2537,7 +2530,7 @@ def _run_mul_int_sm_shift23(
             SFPU_DST_ROUNDING_MODE(),
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(BroadcastType.None_),
-            VECTOR_MODE(VectorMode.RC),
+            VECTOR_MODE(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt),

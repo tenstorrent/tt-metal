@@ -197,7 +197,6 @@ using namespace ckernel::sfpu;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    // Only max/min pass VECTOR_MODE on; every other op and the bcast path run fixed faces.
     static_assert(
         VECTOR_MODE == VectorMode::RC || (test_utils::quasar_binary_op_is_max_min(SFPU_BINARY_OPERATION) && BCAST_DIM == BroadcastType::NONE),
         "VECTOR_MODE other than RC is swept only for non-broadcast max/min");
