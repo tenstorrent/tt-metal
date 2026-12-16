@@ -59,3 +59,6 @@ checks of message id 5106. Nothing beyond the list. `no_push`: box clean-up, not
 ## Removed / kept (filled in as it happens)
 
 - none yet.
+
+## 14:55 PST 12-16 (run 8130)
+- Coordinator's update said the route was back at 14:48; at 14:55 `ssh yyz2-c21u08` again says port 2244 refused (no listener on 127.0.0.1:2244; `ttp machines activity` says "route down"). Nothing read, changed or removed. Same next steps; wait on route2013.sh.
