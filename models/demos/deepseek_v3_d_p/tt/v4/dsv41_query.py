@@ -35,7 +35,7 @@ class TtV41Query(LightweightModule):
         """Return the indexer's [1,1,S,rank] latent and rotated [1,heads,S,512] attention queries."""
         if (
             len(x.shape) != 4
-            or tuple(x.shape[:2]) != (1, 1)
+            or tuple(x.shape)[:2] != (1, 1)
             or x.shape[-1] != self.wq_a.shape[0]
             or x.dtype != ttnn.bfloat16
         ):
