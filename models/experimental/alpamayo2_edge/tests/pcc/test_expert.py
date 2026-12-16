@@ -15,7 +15,14 @@ from loguru import logger
 import ttnn
 from models.experimental.alpamayo2_edge.common.action import action_to_traj, flow_times
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tests._util import checkpoint_only, pcc, traced_model
+from models.experimental.alpamayo2_edge.tests._util import (
+    EXPERT_PRECISION,
+    PRECISION,
+    checkpoint_only,
+    gate,
+    pcc,
+    traced_model,
+)
 from models.experimental.alpamayo2_edge.tt.expert.action_in_proj import TtActionInProj
 from models.experimental.alpamayo2_edge.common.rope import mrope_cos_sin
 from models.experimental.alpamayo2_edge.tt.expert.inputs import TtExpertInputs, expert_cache_start
@@ -33,6 +40,12 @@ from models.tt_dit.utils.check import assert_quality
 # Fills the cache rows between the prefix and the action rows: any attention weight that leaks onto them breaks the
 # PCC.
 POISON = 1000.0
+# Lowered on purpose below the standard cases.PCC when the expert runs below FULL_PRECISION. At the default
+# precision, single velocity steps on random weights drop to a PCC of about 0.94 and a CCC of about 0.87, and the
+# 10-step flow's CCC to about 0.979. The checkpoint's velocity and the flow's PCC keep the standard gate.
+RANDOM_VELOCITY_PCC = gate(PCC, 0.80, EXPERT_PRECISION)
+RANDOM_VELOCITY_CCC = gate(PCC, 0.60, EXPERT_PRECISION)
+FLOW_CCC = gate(PCC, 0.97, EXPERT_PRECISION)
 
 
 @pytest.fixture
@@ -42,7 +55,7 @@ def prefix_caches(device, cfg, official) -> tuple[list[TtLayerKVCache], int]:
     start = expert_cache_start(MAX_CACHE_LEN, cfg.action.n_waypoints)
     caches = []
     for layer in range(cfg.text.layers):
-        cache = TtLayerKVCache(device, cfg.text, MAX_CACHE_LEN)
+        cache = TtLayerKVCache(device, cfg.text, MAX_CACHE_LEN, PRECISION.kv_cache)
         for name, buffer in (("k", cache.keys), ("v", cache.values)):
             rows = torch.zeros(tuple(buffer.shape))
             rows[:, :, :prefix_len] = official[name][layer][:1, :, :prefix_len]
@@ -101,12 +114,12 @@ def test_in_proj(device, cfg, blocks):
 
 
 @pytest.mark.timeout(1500)
-def test_velocity_every_step(device, cfg, sample_inputs, official, prefix_caches):
+def test_velocity_every_step(device, cfg, weights, sample_inputs, official, prefix_caches):
     """The TT velocity at each official Euler step's input, so a step's error cannot carry into the next."""
     caches, prefix_len = prefix_caches
     n = cfg.action.n_waypoints
     assert torch.equal(torch.stack([t.reshape(-1)[0] for t in official["flow_t"]]), flow_times(cfg.action.steps)[:-1])
-    expert = TtActionExpert.from_checkpoint(device, cfg)
+    expert = TtActionExpert.from_checkpoint(device, cfg, PRECISION)
     positions = TtDecodePositions(device, n)
     positions.write(prefix_len, int(sample_inputs.rope_deltas.reshape(-1)[0]))
     cos, sin, mask = _expert_inputs(device, cfg)(positions)
@@ -120,9 +133,10 @@ def test_velocity_every_step(device, cfg, sample_inputs, official, prefix_caches
         )
         velocities.append(v)
     # Every step is measured and logged before the first failing one stops the test.
+    pcc_gate, ccc_gate = (PCC, PCC) if weights == "checkpoint" else (RANDOM_VELOCITY_PCC, RANDOM_VELOCITY_CCC)
     for golden, v in zip(official["flow_v"], velocities):
         assert v.shape == golden[:1].shape
-        assert_quality(golden[:1], v, pcc=PCC, ccc=PCC)
+        assert_quality(golden[:1], v, pcc=pcc_gate, ccc=ccc_gate)
 
 
 # The 10-step flow is chaotic on random weights.
@@ -136,7 +150,7 @@ def test_flow(device, cfg, sample_inputs, official, prefix_caches):
     noise, golden = official["flow_x"][0][0], official["actions"][:1]
     positions = TtDecodePositions(device, acfg.n_waypoints)
     positions.write(prefix_len, int(inputs.rope_deltas.reshape(-1)[0]))
-    expert = TtActionExpert.from_checkpoint(device, cfg)
+    expert = TtActionExpert.from_checkpoint(device, cfg, PRECISION)
     flow = TtTracedFlow(device, expert, acfg, caches, positions, _expert_inputs(device, cfg))
     flow.set_noise(noise)
     try:
@@ -153,4 +167,4 @@ def test_flow(device, cfg, sample_inputs, official, prefix_caches):
     )
     assert actions.shape == golden.shape
     assert all(torch.equal(run, actions) for run in runs[1:]), "the trace's replays differ from the op-by-op run"
-    assert_quality(golden, actions, pcc=PCC, ccc=PCC)
+    assert_quality(golden, actions, pcc=PCC, ccc=FLOW_CCC)

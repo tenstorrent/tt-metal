@@ -11,13 +11,22 @@ run in passes, and whether it writes block-sharded or interleaved L1.
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.matmul_config import MatmulConfig
-from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import Precision
 from models.experimental.alpamayo2_edge.tt.weights import as_bias, as_weight
 from models.experimental.alpamayo2_edge.tt.vision.model_config import ACTIVATION_MEMORY_CONFIG, sharded_memory_config
 
 
 class TtVisionLinear(LightweightModule):
-    def __init__(self, device, weight, bias, config: MatmulConfig, residual: ttnn.CoreGrid, activation=None):
+    def __init__(
+        self,
+        device,
+        weight,
+        bias,
+        config: MatmulConfig,
+        residual: ttnn.CoreGrid,
+        precision: Precision,
+        activation=None,
+    ):
         """``weight`` is ``[in, out]`` and ``bias`` ``[out]``, both already padded to whole tiles.
         ``residual`` is the residual grid, for configs that run or write on it."""
         super().__init__()
@@ -26,7 +35,8 @@ class TtVisionLinear(LightweightModule):
         self.bias = as_bias(bias, device)
         self.config = config
         self.activation = activation
-        self.compute_config = matmul_compute_config(device)
+        self.compute_config = precision.vision.compute_config(device)
+        self.dtype = precision.vision_activations
         self.residual = residual
 
     def forward(self, x):
@@ -39,7 +49,7 @@ class TtVisionLinear(LightweightModule):
             x,
             self.weight,
             bias=self.bias,
-            dtype=ttnn.bfloat16,
+            dtype=self.dtype,
             memory_config=(
                 sharded_memory_config(rows, self.n, self.residual)
                 if self.config.sharded_output

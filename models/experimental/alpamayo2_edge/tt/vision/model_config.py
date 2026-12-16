@@ -11,6 +11,7 @@ import ttnn
 from models.experimental.alpamayo2_edge.tt.matmul_config import MatmulConfig
 from models.experimental.alpamayo2_edge.tt.model_config import (
     TILE,
+    Precision,
     largest_divisor,
     sdpa_program_config,
     sharded_norm_program_config,
@@ -51,27 +52,25 @@ def residual_grid(device, hidden_size: int) -> ttnn.CoreGrid:
     """The residual stream's grid: the sequence over every core column, the hidden state over
     the most core rows its tiles split over evenly (11 x 9 on a P100)."""
     grid = device.compute_with_storage_grid_size()
-    residual = ttnn.CoreGrid(x=grid.x, y=largest_divisor(hidden_size // TILE, grid.y))
-    check_group_configs(grid, residual)
-    return residual
+    return ttnn.CoreGrid(x=grid.x, y=largest_divisor(hidden_size // TILE, grid.y))
 
 
-def check_group_configs(device_grid, residual: ttnn.CoreGrid):
+def check_group_configs(device_grid, residual: ttnn.CoreGrid, matmuls: "VisionMatmuls"):
     """The matmul configs below are measured on a P100; fail here, not inside an op, on a grid
     they do not fit."""
     group_tiles = GROUP_SEQ_LEN // TILE
     assert group_tiles % residual.x == 0, f"a {GROUP_SEQ_LEN}-row group does not split over {residual.x} core columns"
     for name, config, rows in (
-        ("QKV", QKV_MATMUL, GROUP_SEQ_LEN),
-        ("fc1", FC1_MATMUL, GROUP_SEQ_LEN),
+        ("QKV", matmuls.qkv, GROUP_SEQ_LEN),
+        ("fc1", matmuls.fc1, GROUP_SEQ_LEN),
         ("projector fc1", PROJECTOR_FC1_MATMUL, MERGED_GROUP_ROWS),
     ):
         m_cores = residual.x if config.transpose_mcast else residual.y
         per_core_m = math.ceil(rows // TILE / m_cores)
         assert (
-            per_core_m % config.out_block_h == 0
+            config.out_block_h is None or per_core_m % config.out_block_h == 0
         ), f"{name}: {per_core_m} tile rows per core do not split into row blocks of {config.out_block_h}"
-    for name, config in (("patch embedding", PATCH_EMBED_MATMUL), ("out_proj", OUT_PROJ_MATMUL)):
+    for name, config in (("patch embedding", PATCH_EMBED_MATMUL), ("out_proj", matmuls.out_proj)):
         x, y = config.grid
         assert (
             x <= device_grid.x and y <= device_grid.y
@@ -124,15 +123,41 @@ MERGED_GROUP_ROWS = GROUP_SEQ_LEN // PATCHES_PER_TOKEN
 PATCH_EMBED_MATMUL = MatmulConfig(
     in0_block_w=4, out_subblock_w=4, transpose_mcast=False, grid=(9, 9), max_rows=GROUP_SEQ_LEN // 4
 )
-QKV_MATMUL = MatmulConfig(in0_block_w=2, out_subblock_w=4, transpose_mcast=True, out_block_h=4)
-# Its input is the 16 heads side by side, each head_dim of 72 padded to 96: 1536 wide
-# (48 tiles), which does not split over the residual grid's 9 rows on a P100. It runs on
-# interleaved L1 and its output is resharded into the residual stream.
-OUT_PROJ_MATMUL = MatmulConfig(in0_block_w=4, out_subblock_w=4, transpose_mcast=False, grid=(9, 10))
-FC1_MATMUL = MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=True, out_block_h=4, sharded_output=True)
-FC2_MATMUL = MatmulConfig(in0_block_w=3, out_subblock_w=4, transpose_mcast=True, sharded_output=True)
 # The projector runs a group's GROUP_SEQ_LEN / 4 merged rows in one pass on the residual
 # grid, so a core holds several tile rows (up to four on a P100) and reuses each weight
 # block across them.
 PROJECTOR_FC1_MATMUL = MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=False, out_block_h=2)
 PROJECTOR_FC2_MATMUL = MatmulConfig(in0_block_w=8, out_subblock_w=3, transpose_mcast=False)
+
+
+@dataclass(frozen=True)
+class VisionMatmuls:
+    """The encoder layer's matmul configs, which depend on the tower's precision.
+
+    out_proj's input is the 16 heads side by side, each head_dim of 72 padded to 96: 1536 wide (48 tiles),
+    which does not split over the residual grid's 9 rows on a P100. It runs on interleaved L1 and its
+    output is resharded into the residual stream.
+    """
+
+    qkv: MatmulConfig
+    out_proj: MatmulConfig
+    fc1: MatmulConfig
+    fc2: MatmulConfig
+
+
+def vision_matmuls(precision: Precision) -> VisionMatmuls:
+    if precision.vision_activations != ttnn.bfloat16 and not precision.vision.fp32_accumulation:
+        # bf8 activations halve the circular buffers and bf16 accumulation holds 8 destination tiles, so
+        # whole per-core blocks and wider subblocks fit.
+        return VisionMatmuls(
+            qkv=MatmulConfig(in0_block_w=4, out_subblock_w=8, transpose_mcast=True),
+            out_proj=MatmulConfig(in0_block_w=8, out_subblock_w=4, transpose_mcast=False, grid=(9, 10)),
+            fc1=MatmulConfig(in0_block_w=4, out_subblock_w=5, transpose_mcast=True, sharded_output=True),
+            fc2=MatmulConfig(in0_block_w=5, out_subblock_w=4, transpose_mcast=True, sharded_output=True),
+        )
+    return VisionMatmuls(
+        qkv=MatmulConfig(in0_block_w=2, out_subblock_w=4, transpose_mcast=True, out_block_h=4),
+        out_proj=MatmulConfig(in0_block_w=4, out_subblock_w=4, transpose_mcast=False, grid=(9, 10)),
+        fc1=MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=True, out_block_h=4, sharded_output=True),
+        fc2=MatmulConfig(in0_block_w=3, out_subblock_w=4, transpose_mcast=True, sharded_output=True),
+    )

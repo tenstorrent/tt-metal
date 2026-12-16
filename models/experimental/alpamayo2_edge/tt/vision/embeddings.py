@@ -14,6 +14,7 @@ import ttnn
 from models.experimental.alpamayo2_edge.common.config import VisionConfig
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.common.vision import vision_position_embeddings
+from models.experimental.alpamayo2_edge.tt.model_config import Precision
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     PATCH_EMBED_MATMUL,
@@ -25,7 +26,7 @@ from models.experimental.alpamayo2_edge.tt.vision.linear import TtVisionLinear
 
 
 class TtVisionEmbeddings(LightweightModule):
-    def __init__(self, device, config: VisionConfig, state_dict, prefix):
+    def __init__(self, device, config: VisionConfig, precision: Precision, state_dict, prefix):
         super().__init__()
         self.device = device
         self.spatial_merge_size = config.merge
@@ -35,6 +36,7 @@ class TtVisionEmbeddings(LightweightModule):
             linear_bias(state_dict, f"{prefix}patch_embedding"),
             PATCH_EMBED_MATMUL,
             residual_grid(device, config.hidden),
+            precision,
         )
         self.position_table = state_dict[f"{prefix}position_embedding.weight"]
         self._position_cache = {}

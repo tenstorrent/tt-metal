@@ -45,10 +45,11 @@ class MatmulConfig:
 
     def passes(self, rows: int) -> tuple[int, int]:
         """``(passes, rows per pass)``: the fewest equal passes of whole tiles, at most ``max_rows`` each."""
+        assert rows % TILE == 0, f"{rows} rows are not whole tiles"
         passes = math.ceil(rows / self.max_rows) if self.max_rows else 1
-        pass_rows = rows // passes
-        assert pass_rows * passes == rows and pass_rows % TILE == 0, f"{rows} rows do not split into {passes} passes"
-        return passes, pass_rows
+        while rows % (passes * TILE):
+            passes += 1
+        return passes, rows // passes
 
     def program_config(self, rows: int, n: int, grid: ttnn.CoreGrid | None = None, fused_activation=None):
         """For ``rows`` rows of one pass and ``n`` output columns, on ``self.grid`` or else ``grid``."""

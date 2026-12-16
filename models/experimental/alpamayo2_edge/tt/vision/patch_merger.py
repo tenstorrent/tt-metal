@@ -7,6 +7,7 @@ model's width."""
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.experimental.alpamayo2_edge.tt.model_config import Precision
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayerNorm
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtVisionLinear
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
@@ -20,7 +21,7 @@ from models.experimental.alpamayo2_edge.tt.weights import linear_bias, linear_we
 
 
 class TtPatchMerger(LightweightModule):
-    def __init__(self, device, config, projector_config, state_dict):
+    def __init__(self, device, config, projector_config, precision: Precision, state_dict):
         super().__init__()
         self.merged_hidden_size = config.hidden * config.merge**2
         residual = residual_grid(device, config.hidden)
@@ -32,10 +33,16 @@ class TtPatchMerger(LightweightModule):
             linear_bias(state_dict, fc1),
             PROJECTOR_FC1_MATMUL,
             residual,
+            precision,
             activation=ACTIVATION,
         )
         self.linear_fc2 = TtVisionLinear(
-            device, linear_weight(state_dict, fc2), linear_bias(state_dict, fc2), PROJECTOR_FC2_MATMUL, residual
+            device,
+            linear_weight(state_dict, fc2),
+            linear_bias(state_dict, fc2),
+            PROJECTOR_FC2_MATMUL,
+            residual,
+            precision,
         )
 
     def forward(self, x):

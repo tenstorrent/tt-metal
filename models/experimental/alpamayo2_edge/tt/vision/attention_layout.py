@@ -55,17 +55,18 @@ class FrameLayoutCache:
     each lives in DRAM however many groups use it.
     """
 
-    def __init__(self, device, width: int):
-        """``width`` is the attention output's, which the tail is concatenated with."""
+    def __init__(self, device, width: int, dtype: ttnn.DataType):
+        """``width`` and ``dtype`` are the attention output's, which the tail is concatenated with."""
         self.device = device
         self.width = width
+        self.dtype = dtype
         self._masks = {}
         self._tails = {}
 
-    def _upload(self, tensor: torch.Tensor) -> ttnn.Tensor:
+    def _upload(self, tensor: torch.Tensor, dtype=ttnn.bfloat16) -> ttnn.Tensor:
         return ttnn.from_torch(
             tensor,
-            dtype=ttnn.bfloat16,
+            dtype=dtype,
             layout=ttnn.TILE_LAYOUT,
             device=self.device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -81,7 +82,8 @@ class FrameLayoutCache:
 
     def tail(self, rows: int) -> ttnn.Tensor:
         if rows not in self._tails:
-            self._tails[rows] = self._upload(torch.zeros(1, 1, rows, self.width))
+            # concat requires every part in one dtype.
+            self._tails[rows] = self._upload(torch.zeros(1, 1, rows, self.width), self.dtype)
         return self._tails[rows]
 
     def layout(self, grid_thw: torch.Tensor) -> FrameLayout:

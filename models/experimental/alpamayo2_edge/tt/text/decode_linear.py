@@ -15,13 +15,13 @@ import math
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.matmul_config import DecodeMatmulConfig
-from models.experimental.alpamayo2_edge.tt.model_config import TILE, WEIGHT_DTYPE, matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import TILE
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_ROWS, width_sharded_memory_config
 
 
 class TtDecodeLinear(LightweightModule):
-    def __init__(self, device, weight, config: DecodeMatmulConfig):
-        """``weight`` is ``[in, out]``."""
+    def __init__(self, device, weight, config: DecodeMatmulConfig, dtype: ttnn.DataType, compute_config):
+        """``weight`` is ``[in, out]``, stored in ``dtype``."""
         super().__init__()
         self.k, self.n = weight.shape
         output_cores = config.output_cores or config.input_cores
@@ -37,7 +37,7 @@ class TtDecodeLinear(LightweightModule):
         dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
         self.weight = ttnn.as_tensor(
             weight,
-            dtype=WEIGHT_DTYPE,
+            dtype=dtype,
             layout=ttnn.TILE_LAYOUT,
             device=device,
             memory_config=ttnn.MemoryConfig(
@@ -48,7 +48,7 @@ class TtDecodeLinear(LightweightModule):
         )
         self.input_memory_config = width_sharded_memory_config(device, self.k, config.input_cores)
         self.program_config = config.program_config(DECODE_ROWS, self.n)
-        self.compute_config = matmul_compute_config(device)
+        self.compute_config = compute_config
 
     def forward(self, x):
         """``x`` ``[1, 1, DECODE_ROWS, in]``, L1 interleaved or already sharded as ``input_memory_config``;

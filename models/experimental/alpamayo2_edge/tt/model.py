@@ -31,6 +31,7 @@ from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
 from models.experimental.alpamayo2_edge.tt.expert.inputs import TtExpertInputs, expert_cache_start
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.traced_flow import TtTracedFlow
+from models.experimental.alpamayo2_edge.tt.model_config import Precision, precision_from_env
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN, prefill_rows
 from models.experimental.alpamayo2_edge.tt.positions import TtDecodePositions
@@ -40,7 +41,6 @@ from models.experimental.alpamayo2_edge.tt.trace import PendingToken
 from models.experimental.alpamayo2_edge.tt.traced_decode import TtTracedDecode
 from models.experimental.alpamayo2_edge.tt.traced_prefill import TtTracedPrefill, prompt_len
 from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
-
 
 # The default cap on sampled CoT tokens; past it the device draws the anchor as the next token. It bounds the
 # decode steps per decision. The official capture keeps upstream's larger MAX_NEW_TOKENS.
@@ -73,11 +73,18 @@ class Alpamayo2EdgeTT:
     its traces on exit.
     """
 
-    def __init__(self, device, cfg: Alpamayo2EdgeConfig, max_cache_len: int = MAX_CACHE_LEN):
+    def __init__(
+        self,
+        device,
+        cfg: Alpamayo2EdgeConfig,
+        max_cache_len: int = MAX_CACHE_LEN,
+        precision: Precision | None = None,
+    ):
         self.cfg = cfg
         self.max_cache_len = max_cache_len
-        self.vision = TtVisionTower.from_checkpoint(device, cfg)
-        language_model = TtLanguageModel.from_checkpoint(device, cfg, max_cache_len)
+        self.precision = precision if precision is not None else precision_from_env()
+        self.vision = TtVisionTower.from_checkpoint(device, cfg, self.precision)
+        language_model = TtLanguageModel.from_checkpoint(device, cfg, self.precision, max_cache_len)
         sampler = TtTokenSampler(device, cfg.tokens, language_model.vocab)
         # A prompt's rope delta is at most zero (an image advances the position by max(h, w), no more than its
         # h * w tokens), so a table of max_cache_len positions covers every cache index.
@@ -89,7 +96,7 @@ class Alpamayo2EdgeTT:
         # action tokens' positions are text positions, so the decode's table serves them: `validate_supported`
         # holds the expert to the language model's rotary frequencies.
         expert_inputs = TtExpertInputs(device, rope, max_cache_len, cfg.action.n_waypoints)
-        expert = TtActionExpert.from_checkpoint(device, cfg)
+        expert = TtActionExpert.from_checkpoint(device, cfg, self.precision)
         self.flow = TtTracedFlow(device, expert, cfg.action, language_model.caches, self.positions, expert_inputs)
         self.max_chain_rows = expert_cache_start(max_cache_len, cfg.action.n_waypoints)
 
@@ -100,6 +107,8 @@ class Alpamayo2EdgeTT:
         Args:
             cfg: As `load_config` returns it; defaults to the `nvidia/Alpamayo2-Edge` snapshot, with the
                 `ALPAMAYO_NUM_LAYERS` override.
+            precision: Each block's weight, activation and matmul precision; defaults to `ALPAMAYO_PRECISION`
+                as `parse_precision` reads it, read once here.
         """
         return cls(device, cfg if cfg is not None else load_config(resolve_model_dir()), **kwargs)
 

@@ -11,7 +11,7 @@ from loguru import logger
 import ttnn
 from models.experimental.alpamayo2_edge.common.inputs import inputs_from
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tests._util import pcc
+from models.experimental.alpamayo2_edge.tests._util import PRECISION, VISION_PRECISION, gate, pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.tt.text.model_config import PREFILL_INPUT_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
@@ -24,6 +24,10 @@ from models.experimental.alpamayo2_edge.tt.vision.patch_merger import TtPatchMer
 from models.experimental.alpamayo2_edge.validation import cases
 from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.tt_dit.utils.check import assert_quality
+
+# Lowered on purpose below the standard cases.PCC when the vision blocks run below FULL_PRECISION: at the default
+# precision the whole tower lands at about 0.975 to 0.98. A single block and the projector keep the standard gate.
+TOWER_PCC = gate(PCC, 0.96, VISION_PRECISION)
 
 # The block goldens' two images, as `cases.BLOCK_CU_SEQLENS` delimits them.
 BLOCK_GRIDS = torch.tensor([[1, 20, 36], [1, 14, 26]])
@@ -57,10 +61,10 @@ def test_vision_block(device, cfg, model_dir, blocks):
     golden = blocks["vision_block"]
     vcfg = cfg.vision
     state = load_weights(model_dir, "vlm.model.visual.", num_layers=1)
-    block = TtVisionEncoderLayer(device, vcfg, state, "encoder.layers.0.")
+    block = TtVisionEncoderLayer(device, vcfg, PRECISION, state, "encoder.layers.0.")
     x = _group(golden["x"], device)
     residual = sharded_memory_config(x.shape[-2], x.shape[-1], residual_grid(device, vcfg.hidden))
-    layout = FrameLayoutCache(device, heads_width(vcfg)).layout(BLOCK_GRIDS)
+    layout = FrameLayoutCache(device, heads_width(vcfg), PRECISION.vision_activations).layout(BLOCK_GRIDS)
     out = block(ttnn.to_memory_config(x, residual), layout)
     host = ttnn.to_torch(out).reshape(-1, vcfg.hidden).float()[token_rows(BLOCK_GRIDS, 1)]
     assert_quality(golden["out"], host, pcc=PCC)
@@ -68,7 +72,9 @@ def test_vision_block(device, cfg, model_dir, blocks):
 
 def test_projector(device, cfg, model_dir, blocks):
     golden = blocks["projector"]
-    projector = TtPatchMerger(device, cfg.vision, cfg.projector, load_weights(model_dir, "vlm.model.projector."))
+    projector = TtPatchMerger(
+        device, cfg.vision, cfg.projector, PRECISION, load_weights(model_dir, "vlm.model.projector.")
+    )
     out = projector(_group(golden["x"], device, ttnn.L1_MEMORY_CONFIG))
     host = ttnn.to_torch(out).reshape(-1, cfg.projector.out).float()[token_rows(BLOCK_GRIDS, cfg.vision.merge**2)]
     assert host.shape == (cases.BLOCK_CU_SEQLENS[-1] // cfg.vision.merge**2, cfg.projector.out)
@@ -86,7 +92,7 @@ def test_vision_tower(device, cfg, weights, aspect):
         f"{inputs.patches.shape[0]} patches, {grid.shape[0]} images"
     )
 
-    out = _tower_tokens(device, TtVisionTower.from_checkpoint(device, cfg), inputs.patches, grid)
+    out = _tower_tokens(device, TtVisionTower.from_checkpoint(device, cfg, PRECISION), inputs.patches, grid)
     assert out.shape == golden.shape
     logger.info(f"{aspect} tower+projector PCC {pcc(golden, out) * 100:.4f} %")
-    assert_quality(golden, out, pcc=PCC)
+    assert_quality(golden, out, pcc=TOWER_PCC)

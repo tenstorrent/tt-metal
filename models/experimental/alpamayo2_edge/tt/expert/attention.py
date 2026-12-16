@@ -14,7 +14,7 @@ from models.experimental.alpamayo2_edge.tt.expert.model_config import (
     EXPERT_QKV_MATMUL,
     sdpa_expert_program_config,
 )
-from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config, sdpa_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import Precision, matmul_compute_config, sdpa_compute_config
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 
@@ -27,7 +27,7 @@ class TtExpertAttention(LightweightModule):
     overwrites; every row before those, the prompt and the chain of thought included, is untouched.
     """
 
-    def __init__(self, device, config: TextConfig, state_dict, prefix):
+    def __init__(self, device, config: TextConfig, precision: Precision, state_dict, prefix):
         super().__init__()
         self.device = device
         self.num_heads = config.heads
@@ -36,11 +36,12 @@ class TtExpertAttention(LightweightModule):
         # into a new tensor on every call. The rotary embedding is linear, so it keeps the scale.
         q = linear_weight(state_dict, f"{prefix}q_proj") * config.head_dim**-0.5
         qkv = torch.cat([q] + [linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("k", "v")], dim=1)
-        self.qkv = as_weight(qkv, device)
-        self.o_proj = as_weight(linear_weight(state_dict, f"{prefix}o_proj"), device)
+        self.qkv = as_weight(qkv, device, precision.expert_weights)
+        self.o_proj = as_weight(linear_weight(state_dict, f"{prefix}o_proj"), device, precision.expert_weights)
         grid = device.compute_with_storage_grid_size()
         self.grid = ttnn.CoreGrid(x=grid.x, y=grid.y)
-        self.matmul_compute_config = matmul_compute_config(device)
+        self.matmul_compute_config = precision.expert.compute_config(device)
+        self.rotary_compute_config = matmul_compute_config(device)
         self.sdpa_compute_config = sdpa_compute_config(device)
 
     def forward(self, x, cos, sin, mask, cache: TtLayerKVCache):
@@ -62,13 +63,12 @@ class TtExpertAttention(LightweightModule):
             memory_config=EXPERT_MEMORY_CONFIG,
         )
         ttnn.deallocate(qkv)
-        q_rot = ttnn.experimental.rotary_embedding_hf(q, cos, sin, compute_kernel_config=self.matmul_compute_config)
-        k_rot = ttnn.experimental.rotary_embedding_hf(k, cos, sin, compute_kernel_config=self.matmul_compute_config)
+        q_rot = ttnn.experimental.rotary_embedding_hf(q, cos, sin, compute_kernel_config=self.rotary_compute_config)
+        k_rot = ttnn.experimental.rotary_embedding_hf(k, cos, sin, compute_kernel_config=self.rotary_compute_config)
         ttnn.deallocate(q)
         ttnn.deallocate(k)
         start = expert_cache_start(cache.keys.shape[2], rows)
-        ttnn.fill_cache(cache.keys, k_rot, 0, update_idx=start)
-        ttnn.fill_cache(cache.values, v, 0, update_idx=start)
+        cache.fill(k_rot, v, start)
         ttnn.deallocate(k_rot)
         ttnn.deallocate(v)
         attn = ttnn.transformer.scaled_dot_product_attention(

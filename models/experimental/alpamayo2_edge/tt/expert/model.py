@@ -10,7 +10,7 @@ from models.experimental.alpamayo2_edge.tt.expert.action_in_proj import TtAction
 from models.experimental.alpamayo2_edge.tt.expert.decoder_layer import TtExpertDecoderLayer
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE, EXPERT_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.expert.rmsnorm import TtExpertRMSNorm
-from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import Precision, matmul_compute_config
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.weights import as_bias, as_weight, linear_weight
 
@@ -24,6 +24,7 @@ class TtActionExpert(LightweightModule):
         device,
         config: TextConfig,
         action_config: ActionConfig,
+        precision: Precision,
         decoder_state_dict: dict,
         in_proj_state_dict: dict,
         out_proj_state_dict: dict,
@@ -31,20 +32,23 @@ class TtActionExpert(LightweightModule):
         super().__init__()
         self.action_in_proj = TtActionInProj(device, action_config, in_proj_state_dict)
         self.layers = [
-            TtExpertDecoderLayer(device, config, decoder_state_dict, f"layers.{i}.") for i in range(config.layers)
+            TtExpertDecoderLayer(device, config, precision, decoder_state_dict, f"layers.{i}.")
+            for i in range(config.layers)
         ]
         self.norm = TtExpertRMSNorm(device, config, decoder_state_dict, "norm.")
         self.action_out_proj = as_weight(linear_weight(out_proj_state_dict, ""), device)
         self.action_out_bias = as_bias(out_proj_state_dict["bias"], device)
+        # The action projections keep bf8 weights and HiFi2 with fp32 accumulation; ``precision`` sets the layers'.
         self.compute_config = matmul_compute_config(device)
 
     @classmethod
-    def from_checkpoint(cls, device, cfg: Alpamayo2EdgeConfig) -> "TtActionExpert":
+    def from_checkpoint(cls, device, cfg: Alpamayo2EdgeConfig, precision: Precision) -> "TtActionExpert":
         """The expert on ``cfg.model_dir``'s weights, down to ``cfg.expert.layers`` layers."""
         return cls(
             device,
             cfg.expert,
             cfg.action,
+            precision,
             load_weights(cfg.model_dir, "expert.expert.", num_layers=cfg.expert.layers),
             load_weights(cfg.model_dir, "expert.action_in_proj."),
             load_weights(cfg.model_dir, "expert.action_out_proj."),

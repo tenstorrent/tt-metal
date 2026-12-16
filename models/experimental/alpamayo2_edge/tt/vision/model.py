@@ -20,6 +20,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.common.config import Alpamayo2EdgeConfig, ProjectorConfig, VisionConfig
 from models.experimental.alpamayo2_edge.common.weights import load_weights
+from models.experimental.alpamayo2_edge.tt.model_config import Precision
 from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
 from models.experimental.alpamayo2_edge.tt.vision.attention_layout import FrameLayout, FrameLayoutCache
 from models.experimental.alpamayo2_edge.tt.vision.embeddings import TtVisionEmbeddings
@@ -29,8 +30,10 @@ from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayer
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     PATCHES_PER_TOKEN,
+    check_group_configs,
     residual_grid,
     sharded_memory_config,
+    vision_matmuls,
 )
 from models.experimental.alpamayo2_edge.tt.vision.patch_merger import TtPatchMerger
 
@@ -49,11 +52,12 @@ class GroupInputs:
 class TtVisionModel(LightweightModule):
     """Patch and position embedding, the encoder layers and the post-LayerNorm."""
 
-    def __init__(self, device, config, state_dict):
+    def __init__(self, device, config, precision: Precision, state_dict):
         super().__init__()
         self.residual = residual_grid(device, config.hidden)
-        self.embeddings = TtVisionEmbeddings(device, config, state_dict, "embeddings.")
-        self.encoder = TtVisionEncoder(device, config, state_dict, "encoder.")
+        check_group_configs(device.compute_with_storage_grid_size(), self.residual, vision_matmuls(precision))
+        self.embeddings = TtVisionEmbeddings(device, config, precision, state_dict, "embeddings.")
+        self.encoder = TtVisionEncoder(device, config, precision, state_dict, "encoder.")
         self.post_layernorm = TtVisionLayerNorm(device, config, state_dict, "post_layernorm.")
 
     def forward(self, inputs: GroupInputs):
@@ -84,23 +88,25 @@ class TtVisionTower(LightweightModule):
         device,
         config: VisionConfig,
         projector_config: ProjectorConfig,
+        precision: Precision,
         visual_state_dict: dict,
         projector_state_dict: dict,
     ):
         super().__init__()
         assert config.merge**2 == PATCHES_PER_TOKEN, "the measured configs merge 2x2 patches"
         self.device = device
-        self.visual = TtVisionModel(device, config, visual_state_dict)
-        self.projector = TtPatchMerger(device, config, projector_config, projector_state_dict)
-        self.layouts = FrameLayoutCache(device, heads_width(config))
+        self.visual = TtVisionModel(device, config, precision, visual_state_dict)
+        self.projector = TtPatchMerger(device, config, projector_config, precision, projector_state_dict)
+        self.layouts = FrameLayoutCache(device, heads_width(config), precision.vision_activations)
 
     @classmethod
-    def from_checkpoint(cls, device, cfg: Alpamayo2EdgeConfig) -> "TtVisionTower":
+    def from_checkpoint(cls, device, cfg: Alpamayo2EdgeConfig, precision: Precision) -> "TtVisionTower":
         """The tower on ``cfg.model_dir``'s weights, down to ``cfg.vision.layers`` layers."""
         return cls(
             device,
             cfg.vision,
             cfg.projector,
+            precision,
             load_weights(cfg.model_dir, "vlm.model.visual.", num_layers=cfg.vision.layers),
             load_weights(cfg.model_dir, "vlm.model.projector."),
         )
@@ -129,7 +135,11 @@ class TtVisionTower(LightweightModule):
         frame's padding. The tokens outlive the group, so they leave L1 for the next group's activations.
         """
         tokens = self.projector(self.visual(inputs))
-        out = ttnn.to_memory_config(tokens, ttnn.DRAM_MEMORY_CONFIG)
+        # The language model takes bf16 inputs, whatever the tower computes in.
+        if tokens.dtype == ttnn.bfloat16:
+            out = ttnn.to_memory_config(tokens, ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            out = ttnn.typecast(tokens, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(tokens)
         return out
 

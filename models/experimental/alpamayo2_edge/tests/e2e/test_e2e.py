@@ -14,16 +14,21 @@ from loguru import logger
 from tokenizers import Tokenizer
 
 from models.experimental.alpamayo2_edge.common.sampling import TEMPERATURE
-from models.experimental.alpamayo2_edge.tests._util import pcc, traced_model
-from models.experimental.alpamayo2_edge.validation.cases import PCC
+from models.experimental.alpamayo2_edge.tests._util import LOGITS_PCC, PRECISION, gate, pcc, traced_model
 from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
 from models.experimental.alpamayo2_edge.tt.model import COT_CAP, Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.validation import cases
+from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.tt_dit.utils.check import assert_quality
 
-# Max Euclidean waypoint error against the official model with the same CoT and noise: about twice the worst measured
-# error (README), rounded up.
-POSITION_BOUND_M = 0.12
+# Lowered on purpose below the standard cases.PCC when any block runs below FULL_PRECISION: at the default
+# precision the actions' PCC drops to about 0.99 and their CCC to about 0.93.
+ACTIONS_PCC = gate(PCC, 0.98)
+ACTIONS_CCC = gate(PCC, 0.90)
+# Max Euclidean waypoint error against the official model with the same CoT and noise: about twice the worst
+# measured at FULL_PRECISION (README), rounded up. Loosened on purpose below it, where the worst waypoint lands
+# about 0.34 m off at the default precision.
+POSITION_BOUND_M = gate(0.12, 0.5)
 
 
 def _assert_finite(**tensors: torch.Tensor) -> None:
@@ -76,7 +81,7 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
     noise = golden["noise"]
     seq, steps, n = inputs.input_ids.shape[1], forced.shape[0], cfg.action.n_waypoints
 
-    with Alpamayo2EdgeTT.from_pretrained(device, cfg) as model:
+    with Alpamayo2EdgeTT.from_pretrained(device, cfg, precision=PRECISION) as model:
         run = model.run(inputs, forced_cot=forced, noise=noise, read_cot_logits=True)
         # The first call ran the prefill and the flow op by op; this one captures and replays their traces.
         again = model.infer(inputs, forced_cot=forced, noise=noise)
@@ -107,9 +112,9 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
     _log_decode_quality(golden["cot_logits"], run.cot_logits)
 
     # Step 0 is the prefill's last logits. Written so that a NaN PCC fails too.
-    failing = (~(step_pccs >= PCC)).nonzero().flatten().tolist()
-    assert not failing, f"decode steps {failing} have logits PCC below {PCC}: {step_pccs[failing].tolist()}"
-    assert_quality(golden["actions"], pred.actions, pcc=PCC, ccc=PCC)
+    failing = (~(step_pccs >= LOGITS_PCC)).nonzero().flatten().tolist()
+    assert not failing, f"decode steps {failing} have logits PCC below {LOGITS_PCC}: {step_pccs[failing].tolist()}"
+    assert_quality(golden["actions"], pred.actions, pcc=ACTIONS_PCC, ccc=ACTIONS_CCC)
     # Forward motion dominates the xyz PCC, so the trajectory gate is the position error.
     assert error.max() < POSITION_BOUND_M, f"max position error {error.max():.4f} m >= {POSITION_BOUND_M} m"
     assert torch.equal(again.actions, pred.actions)
@@ -125,7 +130,7 @@ def test_e2e_free_running_smoke(device, cfg, sample_inputs):
 
     The device draws from its own generator, so the CoT is not the one the official model samples with the same seed.
     """
-    with Alpamayo2EdgeTT.from_pretrained(device, cfg) as model:
+    with Alpamayo2EdgeTT.from_pretrained(device, cfg, precision=PRECISION) as model:
         pred = model.infer(sample_inputs, seed=cases.SEED)
         cut = model.infer(sample_inputs, seed=cases.SEED, max_new_tokens=1)
 

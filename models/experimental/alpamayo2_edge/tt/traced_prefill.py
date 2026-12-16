@@ -98,14 +98,16 @@ class TtTracedPrefill:
         # The image tokens follow the padded prompt's token embeddings in the gather table.
         source_rows = torch.arange(rows)
         source_rows[:n][inputs.mm_token_type_ids[0] == 1] = rows + self.vision.token_rows(grid_thw)
-        cos, sin = host_prefill_tables(self.text_config, inputs.position_ids[:, 0], rows)
+        cos, sin = host_prefill_tables(
+            self.text_config, inputs.position_ids[:, 0], rows, self.language_model.chunk_rows
+        )
         return PrefillInputs(
             patches=self.vision.host_patches(inputs.patches, grid_thw),
             token_ids=host_indices(F.pad(inputs.input_ids[0], (0, rows - n))),
             source_rows=host_indices(source_rows),
             cos=cos,
             sin=sin,
-            last_token_selector=TtLanguageModel.host_last_token_selector(n, rows),
+            last_token_selector=self.language_model.host_last_token_selector(n, rows),
         )
 
     def needs_new_inputs(self, inputs: ModelInputs) -> bool:
@@ -124,7 +126,7 @@ class TtTracedPrefill:
         self.inputs = host.map(lambda t: ttnn.to_device(t, self.device, memory_config=PREFILL_INPUT_MEMORY_CONFIG))
         self.shape = prompt_shape(inputs)
         self.groups = self.vision.group_inputs(self.inputs.patches, inputs.image_grid_thw)
-        self.chunks = prefill_chunks(self.shape[0], self.inputs.cos, self.inputs.sin)
+        self.chunks = prefill_chunks(self.shape[0], self.language_model.chunk_rows, self.inputs.cos, self.inputs.sin)
 
     def prompt_embeddings(self) -> ttnn.Tensor:
         """The written prompt's language model inputs ``[1, 1, prefill rows, hidden]``, gathered by
