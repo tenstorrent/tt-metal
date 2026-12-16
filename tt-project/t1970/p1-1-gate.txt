@@ -1,0 +1,37 @@
+before: module /home/smarton/fasth3/data/t1970/tree-02551066d492/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py, threaded False, load 31.32 s
+after: module /home/smarton/fasth3/data/t1970/tree-90c025da513e/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py, threaded True, load 29.69 s
+
+byte-equality (frames sha256, sound sha256), before against after
+  euler warm  pictures own   seed 42: frames equal sound equal  f5cc0dfe435a e25c1247e891  shape [243, 1152, 1344]
+  euler warm  pictures own   seed 42: frames equal sound equal  2cad40f5ed62 f2f20d17ab11  shape [243, 1152, 1344]
+  euler timed pictures fresh seed 42: frames equal sound equal  1fa8c8a81d34 5e335846e90c  shape [243, 1152, 1344]
+  euler timed pictures fresh seed 43: frames equal sound equal  e2aa5b380b21 b4c058b3f77e  shape [243, 1152, 1344]
+  euler timed pictures fresh seed 44: frames equal sound equal  e7f67813e65e 7d3df1c35c0d  shape [243, 1152, 1344]
+  euler timed pictures kept  seed 42: frames equal sound equal  1fa8c8a81d34 5e335846e90c  shape [243, 1152, 1344]
+  euler timed pictures kept  seed 43: frames equal sound equal  e2aa5b380b21 b4c058b3f77e  shape [243, 1152, 1344]
+  euler timed pictures kept  seed 44: frames equal sound equal  e7f67813e65e 7d3df1c35c0d  shape [243, 1152, 1344]
+  lcm   warm  pictures own   seed 42: frames equal sound equal  3530ed73bb7c 1950828d2f06  shape [243, 1152, 1344]
+  lcm   timed pictures fresh seed 42: frames equal sound equal  7ff2be3a68cd 4e8e713752b6  shape [243, 1152, 1344]
+  lcm   timed pictures fresh seed 43: frames equal sound equal  fca8577f8890 3065f7b716a6  shape [243, 1152, 1344]
+  lcm   timed pictures fresh seed 44: frames equal sound equal  e22d5fd3a3be 1f51b36aaff7  shape [243, 1152, 1344]
+  lcm   timed pictures kept  seed 42: frames equal sound equal  7ff2be3a68cd 4e8e713752b6  shape [243, 1152, 1344]
+  lcm   timed pictures kept  seed 43: frames equal sound equal  fca8577f8890 3065f7b716a6  shape [243, 1152, 1344]
+  lcm   timed pictures kept  seed 44: frames equal sound equal  e22d5fd3a3be 1f51b36aaff7  shape [243, 1152, 1344]
+byte-equal pairs: 15 of 15 (15 before clips, 15 after clips)
+
+seconds, timed clips (mean; n; min-max of the wall), parts from the pipeline's sections
+  recipe pictures arm     n  wall   (min-max)      encoder vae_enc enc+pic denoise decode audio residue load1      aiclk
+  euler  fresh    before  3  6.472  (6.449-6.516)  0.393   0.288   0.680   4.487   1.219  0.060  0.026   26.1-27.5  1350-1350
+  euler  fresh    after   3  6.460  (6.458-6.462)  0.374   0.299   0.674   4.477   1.226  0.058  0.025   26.7-27.8  1350-1350
+  euler  kept     before  3  6.235  (6.186-6.278)  0.430   0.041   0.471   4.459   1.222  0.060  0.022   27.7-29.0  1350-1350
+  euler  kept     after   3  6.300  (6.220-6.368)  0.453   0.002   0.456   4.547   1.211  0.059  0.028   26.6-30.4  1350-1350
+  lcm    fresh    before  3  8.287  (8.279-8.297)  0.357   0.305   0.662   6.332   1.212  0.059  0.023   24.7-27.3  1350-1350
+  lcm    fresh    after   3  8.413  (8.402-8.426)  0.382   0.294   0.676   6.422   1.223  0.068  0.024   31.3-33.0  1350-1350
+  lcm    kept     before  3  8.164  (8.136-8.203)  0.432   0.041   0.473   6.389   1.218  0.063  0.020   25.4-37.2  1350-1350
+  lcm    kept     after   3  8.186  (8.155-8.207)  0.448   0.002   0.451   6.429   1.220  0.062  0.025   32.4-32.7  1350-1350
+
+after minus before (s a clip; the change acts on encoder + vae_encode, the rest is untouched code)
+  euler  fresh : wall -0.012  encoder + vae_encode -0.006  denoising -0.010  decode +0.006
+  euler  kept  : wall +0.065  encoder + vae_encode -0.016  denoising +0.088  decode -0.012
+  lcm    fresh : wall +0.126  encoder + vae_encode +0.013  denoising +0.090  decode +0.011
+  lcm    kept  : wall +0.023  encoder + vae_encode -0.023  denoising +0.040  decode +0.002

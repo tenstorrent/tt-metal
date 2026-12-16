@@ -61,11 +61,13 @@ proc() {  # proc <arm> <tree> <deadline, epoch s> <recipes>: 0 whole, 6 failed, 
   [ -e $o/done ] && return 0
   return 7
 }
-proc before $BEFORE $((DL - 240)) euler,lcm; r=$?
+# A label that ends in s (p1s-1) runs the head first and ltx-rt second: it tells the tree from the place in the job.
+case "$L" in *s-*) A1=after; T1=$AFTER; A2=before; T2=$BEFORE ;; *) A1=before; T1=$BEFORE; A2=after; T2=$AFTER ;; esac
+proc $A1 $T1 $((DL - 240)) euler,lcm; r=$?
 [ $r = 0 ] || exit $r
-REC=$(grep -h '"row": "block"' $O/before/rows.jsonl | sed 's/.*"recipe": "\([a-z]*\)".*/\1/' | sort -u | paste -sd, -)
-case "$REC" in euler,lcm|lcm,euler) REC=euler,lcm ;; euler) ;; *) echo "T1970 $L: before finished no block ($REC)"; exit 6 ;; esac
-proc after $AFTER $DL $REC; r=$?
+REC=$(grep -h '"row": "block"' $O/$A1/rows.jsonl | sed 's/.*"recipe": "\([a-z]*\)".*/\1/' | sort -u | paste -sd, -)
+case "$REC" in euler,lcm|lcm,euler) REC=euler,lcm ;; euler) ;; *) echo "T1970 $L: $A1 finished no block ($REC)"; exit 6 ;; esac
+proc $A2 $T2 $DL $REC; r=$?
 [ $r = 0 ] || exit $r
 touch $O/done
 echo "T1970 $L: both arms whole, recipes $REC, $(($(date +%s) - START)) s"
