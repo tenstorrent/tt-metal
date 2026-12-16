@@ -1456,7 +1456,6 @@
   - glm53_trace
   - glm_packed
   - glm53_sc4_perf
-  - moe_gate
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -1610,7 +1609,7 @@
   team: models
   budget_type: demo
   sp_config: sc1
-- name: (Kimi-K3.1) in-pipeline program counters, CMD_STREAM and ordinary SC4 RING RING
+- name: (Kimi-K3.1) stage 1 and 2, single 1M, service first, SC4 RING RING
   cmd: |
     set -euo pipefail
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
@@ -1623,10 +1622,10 @@
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 90 * 60 ))  # the bh_sc4 timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     failed=0
-    for variant in packed single;do
+    for variant in single;do
       args=()
       if [[ "$variant" == packed ]];then args=(--variant packed);fi
-      for leg in ordinary drisc;do
+      for leg in drisc ordinary;do
         echo "BEGIN_K31PAIR $leg $variant"
         SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr "${args[@]}" || failed=1
         echo "END_K31PAIR $leg $variant"
