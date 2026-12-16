@@ -77,7 +77,7 @@ const CoreCoord kCore{0, 0};           // receives; the senders are on the cores
 
 constexpr uint32_t kTableOffset = 1024;  // a sender core's InterDomainExitTable, past its packet header
 
-enum class Mode { Sanity, AllPairs, Routes };
+enum class Mode { Sanity, AllPairs, Routes, PastMesh };
 
 std::optional<uint32_t> env_u32(const char* name) {
     const char* v = std::getenv(name);
@@ -420,6 +420,8 @@ public:
 //     A sending chip and cable at a time (Sanity), or all together (AllPairs).
 //   - Routes: from each exit chip to every chip of the other domain, all together, then the packets each router sent
 //     checked against VC2's routes over the domain's mesh.
+//   - PastMesh: AllPairs, after each exit chip has sent to each peer mesh's chip one past its last
+//     (send_past_each_mesh), which nothing may receive.
 //   - RelayingPlanes: the routing plane mismatch scenarios (run_relaying_planes).
 class InterDomain : public ::testing::Test {
 protected:
@@ -614,6 +616,9 @@ protected:
         const ChannelTelemetryMap before =
             (mode == Mode::Routes) ? packets_sent(*mesh_, chips_) : ChannelTelemetryMap{};
         ASSERT_NO_FATAL_FAILURE(connect_peer_domain(round));
+        if (mode == Mode::PastMesh) {
+            send_past_each_mesh(round);
+        }
         const auto my_sent = enqueue_sends(mode, round, sends);
         stop_new_requests(round, my_sent, expected);
         verify_received_sends(mode, round, expected, protocol_.timeout);
@@ -624,6 +629,38 @@ protected:
         distributed::Finish(mesh_->mesh_command_queue(0));
         protocol_.announce(Lifecycle::Finished);
         ASSERT_NO_FATAL_FAILURE(wait_outstanding(round, idle_.value(), protocol_.timeout));
+        if (mode == Mode::PastMesh) {
+            for (const auto& [asic, chip] : chips_) {
+                const auto got = read_worker_l1(
+                    chip.id, kCore, local_rx_.at(asic).addr + static_cast<uint32_t>(peer_rx_.size()) * kBytes, kBytes);
+                EXPECT_TRUE(std::all_of(got.begin(), got.end(), [](uint32_t w) { return w == 0; }))
+                    << "round " << round << ": a packet to a chip past its mesh landed on " << chip.node;
+            }
+        }
+    }
+
+    // PastMesh: from each cable's exit chip here, onto the cable, one send to a chip one past the last of each peer
+    // mesh, into the receive slot after the last sending chip's. Returns once each sender has finished.
+    void send_past_each_mesh(uint32_t round) {
+        std::map<uint32_t, uint64_t> chip_of_mesh;
+        for (const auto& [asic, rx] : peer_rx_) {
+            chip_of_mesh.try_emplace(rx.mesh, asic);
+        }
+        for (const auto& [_, cable] : cables_) {
+            if (!cable.port) {
+                continue;
+            }
+            SendSpec send{cable.exit.asic, &cable, {}};
+            for (const auto& [_, asic] : chip_of_mesh) {
+                send.to.push_back(asic);
+            }
+            Program program = CreateProgram();
+            std::vector<SentRecord> unplanned;
+            add_sender_worker(program, 0, round, send, unplanned, true);
+            distributed::MeshWorkload workload;
+            workload.add_program(distributed::MeshCoordinateRange(chips_.at(send.from).coord), std::move(program));
+            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, true);
+        }
     }
 
     // Collective on the live domain. The receiver verifies the session payload before the peer may reopen.
@@ -1711,7 +1748,7 @@ private:
     }
 
     void clear_local_rx_buffers() const {
-        std::vector<uint32_t> zeros(peer_rx_.size() * kWords, 0);
+        std::vector<uint32_t> zeros((peer_rx_.size() + 1) * kWords, 0);  // and PastMesh's slot
         for (const auto& [asic, chip] : chips_) {
             write_worker_l1(chip.id, kCore, local_rx_.at(asic).addr, zeros);
         }
@@ -1774,8 +1811,15 @@ private:
         return sends;
     }
 
+    // `past_mesh`: each destination's chip id is one past its mesh's last, and its slot the one after the last
+    // sending chip's (send_past_each_mesh).
     uint32_t add_sender_worker(
-        Program& program, uint32_t slot, uint32_t round, const SendSpec& send, std::vector<SentRecord>& my_sent) const {
+        Program& program,
+        uint32_t slot,
+        uint32_t round,
+        const SendSpec& send,
+        std::vector<SentRecord>& my_sent,
+        bool past_mesh = false) const {
         const auto& from_chip = chips_.at(send.from);
         const uint32_t k = 1 + slot;
         const auto grid = mesh_->compute_with_storage_grid_size();
@@ -1810,10 +1854,16 @@ private:
         append_exit_args(
             args, from_chip.id, core, base, peer_domain_, inter_domain_exit_word(exit.mesh, exit.chip, exit.action));
         args.push_back(static_cast<uint32_t>(send.to.size()));
-        const uint32_t slot_offset = slot_of(local_rx_, send.from) * kBytes;
+        const uint32_t slot_offset =
+            (past_mesh ? static_cast<uint32_t>(local_rx_.size()) : slot_of(local_rx_, send.from)) * kBytes;
         for (uint64_t to : send.to) {
             const auto& rx = peer_rx_.at(to);
-            args.insert(args.end(), {rx.x, rx.y, rx.addr + slot_offset, rx.mesh, rx.chip});
+            uint32_t chip = rx.chip;
+            if (past_mesh) {
+                chip = static_cast<uint32_t>(std::count_if(
+                    peer_rx_.begin(), peer_rx_.end(), [&](const auto& p) { return p.second.mesh == rx.mesh; }));
+            }
+            args.insert(args.end(), {rx.x, rx.y, rx.addr + slot_offset, rx.mesh, chip});
             my_sent.push_back(SentRecord{send.from, send.cable->peer.asic, to});
         }
         if (route == 0) {
@@ -2066,6 +2116,8 @@ TEST_F(InterDomain, PermanentLeaveReverse) { run_peer_restart({1}, true); }
 TEST_F(InterDomain, AllPairs) { run(Mode::AllPairs); }
 
 TEST_F(InterDomain, AllAtOnce) { run(Mode::Routes); }
+
+TEST_F(InterDomain, PeerDropsAChipPastItsMesh) { run(Mode::PastMesh, 1); }
 
 TEST_F(InterDomain, RelayingPlanes) { run_relaying_planes(); }
 

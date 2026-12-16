@@ -20,6 +20,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <cstring>
 #include <algorithm>
+#include <numeric>
 #include <string>
 
 // hack for test_basic_fabric_apis.cpp
@@ -140,19 +141,32 @@ void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::
                     *domain.mesh_graph, MeshId{0}, static_cast<int>(chip / cols), static_cast<int>(chip % cols));
                 vc2_route_table.resize(sizeof(table) / sizeof(uint32_t));
                 std::memcpy(vc2_route_table.data(), &table, sizeof(table));
-                // each mesh's offset, then its chips' domain ids, in exit_node_table
+                // in exit_node_table, for each mesh id m up to the largest: where its chips' domain ids start (entry
+                // m) and end (entry m + 1), none for a mesh the domain does not have; then those ids, mesh by mesh,
+                // each at its mesh's start + its chip id
                 const auto meshes = control_plane.get_mesh_graph().get_mesh_ids();
                 if (domain.translates()) {
-                    std::vector<uint8_t> map(**std::max_element(meshes.begin(), meshes.end()) + 1);
-                    for (const auto& [node, domain_chip] : domain.domain_chip) {
-                        if (node.chip_id == 0) {
-                            map[*node.mesh_id] = static_cast<uint8_t>(map.size());
-                        }
-                        map.push_back(static_cast<uint8_t>(domain_chip));
+                    std::vector<uint32_t> map(**std::max_element(meshes.begin(), meshes.end()) + 2);
+                    for (const auto& [node, _] : domain.domain_chip) {
+                        ++map[*node.mesh_id + 1];
                     }
-                    TT_FATAL(map.size() <= 256, "inter-domain: {} meshes and chips exceed the chip map", map.size());
-                    vc2_chip_map.resize((map.size() + 3) / 4);
-                    std::memcpy(vc2_chip_map.data(), map.data(), map.size());
+                    map[0] = static_cast<uint32_t>(map.size());
+                    std::partial_sum(map.begin(), map.end(), map.begin());
+                    TT_FATAL(map.back() <= 255, "inter-domain: the chip map's {} entries exceed 255", map.back());
+                    map.resize(map.back());
+                    for (const auto& [node, domain_chip] : domain.domain_chip) {
+                        const uint32_t mesh = *node.mesh_id;
+                        TT_FATAL(
+                            node.chip_id < map[mesh + 1] - map[mesh],
+                            "inter-domain: mesh {} has chip {} but only {} chips",
+                            mesh,
+                            node.chip_id,
+                            map[mesh + 1] - map[mesh]);
+                        map[map[mesh] + node.chip_id] = static_cast<uint32_t>(domain_chip);
+                    }
+                    const std::vector<uint8_t> bytes(map.begin(), map.end());
+                    vc2_chip_map.resize((bytes.size() + 3) / 4);
+                    std::memcpy(vc2_chip_map.data(), bytes.data(), bytes.size());
                 }
             }
             const auto core = soc_desc.get_eth_core_for_channel(port.eth_chan, CoordSystem::LOGICAL);
