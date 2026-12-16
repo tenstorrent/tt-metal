@@ -1,81 +1,78 @@
-# Task 1949 timing table of one plan job (run1949.sh plan=..., every arm in the job):
-#   time1949.py <job folder with plain/, voice/ and voice8/> <out dir>
-# Arms: p32 the plain split twin; vs the voice split with the voice encoder's time split off (MINIMAX_H3_AUDIO_T_SHARD=0,
-# as serving pins it); vs8 the same with it on (=1, a process of its own). Per clip: the stage split, the tree's
-# reference encode seconds (pictures and voice in one figure) and the host state. Per plan letter (a: new pictures and
-# voice, b: new pictures, the same voice from a new file, r: the inputs of the clip before again): each arm's mean, the
-# gap of each voice arm to p32, and the project's table and reconcile (fasth3_ab.py over the untimed clips and that
-# letter's clips, then fasth3-reconcile). The voice encode alone is reference encode of a minus that of b.
-# Writes time.md and note.txt (the ROWS note's text) in <out dir>; a file QUIET in the job folder (the QUIET row of a
-# broker-box job) goes into both.
+#!/usr/bin/env python3
+# Task 1949: python3 time1949.py <job folder> <out dir>
+# The table of the one-pass voice job: arms p1 (plain first + last, folder plain), v1 (voice, encoder split off,
+# folder voice) and v18 (voice, encoder split on, folder voice8). Per arm over the timed clips of a plan letter
+# (a: new pictures + new voice, b: new pictures + the job's voice again): wall and the stage split, the rows packed
+# and padded, the sound decode with its trace state and serving's guard signals, host load and AICLK. Then voice
+# minus plain, on minus off with the clip hashes, and the project's table and reconcile (fasth3_ab.py,
+# fasth3-reconcile). One forward is the mean step of the clip, so set-up + forwards + denoise other is the denoise
+# section exactly and the stages add up to the wall with "other" as the named residue.
+# Writes time.md and note.txt (the ROWS note's text) in <out dir>.
 import json
 import re
-import statistics
 import subprocess
 import sys
 from pathlib import Path
 
 BIN = Path("/home/smarton/fasth3/tt-metal/tt-project/harness/bin")
-UPSCALE = re.compile(r"learned latent upscale to \S+ ([\d.]+)s")
-LETTERS = {
-    "a": "new pictures, new voice a clip (the API allows it)",
-    "b": "new pictures, same voice from a new file (a stream as the reference client sends it)",
-    "r": "same inputs again",
-}
-COLS = ("wall", "text encode", "picture/voice encode", "small steps", "upscale", "full steps", "denoise other")
-COLS += ("decode", "sound decode", "other", "export")
-CHANGED = "encoder,vae_encode,audio,set-up,forwards"  # the parts a voice reference can move
 REF = re.compile(r"ref2va: reference encode ([\d.]+) s")
-VOICE_ARMS = {"vs": "encoder split off", "vs8": "encoder split on"}
+ARMS = {
+    "p1": "plain first + last",
+    "p1s": "plain first + last, short prompt",
+    "v1": "voice, encoder split off",
+    "v18": "voice, encoder split on",
+}
+FOLDERS = ("plain", "voice8", "voice")
+LETTERS = {"a": "new pictures + new voice", "b": "new pictures + the job's voice again"}
+STAGES = (
+    "text encode",
+    "picture/voice encode",
+    "set-up",
+    "forwards",
+    "denoise other",
+    "picture decode",
+    "sound decode",
+    "other",
+)
+CHANGED = "encoder,vae_encode,audio,set-up,forwards"  # the parts a voice reference can move
 LINE = 0.5  # the order's line for a new voice: gap to the plain twin in seconds
 
 
-def loads(folder):
-    out = []
-    for proc in ("plain", "voice8", "voice"):
-        f = Path(folder) / proc / "rows.jsonl"
-        out += (
-            [r for r in map(json.loads, open(f)) if r.get("kind") in ("load", "cut", "stopped", "failed")]
-            if f.exists()
-            else []
-        )
-    return out
-
-
-def clips(folder):
-    out = []
-    for proc in ("plain", "voice8", "voice"):
-        f = Path(folder) / proc / "rows.jsonl"
-        for line in open(f) if f.exists() else ():
-            r = json.loads(line)
-            if r.get("kind") == "clip" and r.get("plan"):
-                out.append(r)
-    return out
+def read(folder):
+    rows = []
+    for name in FOLDERS:
+        f = Path(folder) / name / "rows.jsonl"
+        for line in f.read_text().splitlines() if f.exists() else []:
+            try:
+                rows.append({**json.loads(line), "folder": name})
+            except ValueError:
+                pass
+    return rows
 
 
 def split(r):
-    sec, se, text = r["sections_s"], r["step_end_s"], " ".join(x for _, x in r["lines"])
-    up = sum(float(x) for x in UPSCALE.findall(text))
-    return {
+    sec, end = r["sections_s"], r["step_end_s"]
+    n = len(end)
+    one = (end[-1] - end[0]) / (n - 1) if n > 1 else 0.0
+    out = {
         "wall": r["wall_s"],
         "text encode": sec.get("encoder", 0.0),
         "picture/voice encode": sec.get("vae_encode", 0.0),
-        "small steps": se[2],
-        "upscale": up,
-        "full steps": se[4] - se[2] - up,
-        "denoise other": sec["denoising"] - se[4],
-        "decode": sec["vae"],
+        "set-up": (end[0] - one) if end else 0.0,
+        "forwards": one * n,
+        "denoise other": sec.get("denoising", 0.0) - (end[-1] if end else 0.0),
+        "picture decode": sec.get("vae", 0.0),
         "sound decode": sec.get("audio", 0.0),
-        "other": r["wall_s"] - sum(sec.values()),
-        "export": r.get("export_s") or 0.0,
-        "ref encode": sum(float(x) for x in REF.findall(text)) if REF.search(text) else None,
-        "small ms": round(1000 * (se[2] - se[0]) / 2),
-        "full ms": round(1000 * (se[4] - se[3])),
     }
+    out["other"] = out["wall"] - sum(out[k] for k in STAGES[:-1])
+    out["one forward"] = one
+    ref = [float(m.group(1)) for _, x in r["lines"] for m in [REF.search(x)] if m]
+    out["reference encode"] = ref[0] if ref else 0.0
+    out["export"] = r.get("export_s") or 0.0
+    return out
 
 
 def record(r, job):
-    sec = {k: r["sections_s"].get(k, 0.0) for k in ("encoder", "vae_encode", "denoising", "audio", "vae")}
     return {
         "arm": r["arm"],
         "seed": r["seed"],
@@ -83,173 +80,217 @@ def record(r, job):
         "job": job,
         "pid": r["pid"],
         "wall_s": r["wall_s"],
-        "sections_s": sec,
+        "sections_s": {k: r["sections_s"].get(k, 0.0) for k in ("encoder", "vae_encode", "denoising", "audio", "vae")},
         "step_end_s": r["step_end_s"],
-        "stage_steps": [3, 2],
+        "stage_steps": [len(r["step_end_s"])],
         "log": [x for _, x in r["lines"]],
         "load1": r["before"]["load1"],
         "mem_avail_gb": r["before"]["mem_avail_gb"],
     }
 
 
+def avg(xs):
+    return sum(xs) / len(xs) if xs else 0.0
+
+
 def main(folder, out):
-    out, rows, heads = Path(out), clips(folder), loads(folder)
+    out, rows = Path(out), read(folder)
     out.mkdir(parents=True, exist_ok=True)
     job = Path(folder).name
-    box = next((r["box"] for r in heads if r.get("box")), "g15blx04")
-    quiet = (Path(folder) / "QUIET").read_text().strip() if (Path(folder) / "QUIET").exists() else ""
-    text = ["box %s, job folder %s" % (box, job)]
-    for r in heads:
-        if r["kind"] == "load":
+    clips = [r for r in rows if r.get("kind") == "clip"]
+    text = ["job folder %s, one pass 8 forwards, 10 s 1344x768, ErosMax fast, tree c43101b15110" % job]
+    for r in rows:
+        if r.get("kind") == "load":
+            ladder = r.get("ladder")
             text.append(
-                "load %s %s: encoder time split %s (key %s), load %.1f s, warm %s s, AICLK %s, load1 %s"
+                "load %s: encoder time split %s (key %s), sound trace %s, ladder %s, load %s s"
                 % (
-                    r["proc"],
-                    ",".join(r["arms"]),
+                    r["folder"],
                     r.get("audio_t_shard"),
                     r.get("audio_t_shard_key"),
-                    r["load_s"],
-                    r.get("warm_split_voice_s"),
-                    r.get("aiclk"),
-                    r.get("load1"),
+                    "on" if r.get("trace_audio") else "OFF",
+                    (
+                        "serving's, %d rungs, step %d" % (len(ladder), ladder[1] - ladder[0])
+                        if ladder and len(ladder) > 1
+                        else "NOT serving's (%s)" % ladder
+                    ),
+                    r.get("load_s"),
                 )
             )
-        else:
-            text.append("%s: %s" % (r["kind"], json.dumps({k: v for k, v in r.items() if k != "kind"})[:300]))
-    text += ["QUIET row: " + quiet] if quiet else []
+        elif r.get("kind") in ("cut", "stopped", "failed"):
+            text.append("%s %s: %s" % (r["folder"], r["kind"], json.dumps({k: r[k] for k in r if k != "folder"})[:300]))
+    # the sound decode of each clip beside serving's guard signals: programs, buckets, DRAM, L1 at the decode's start,
+    # against the end of the decode before it in the same process
+    text.append("")
     text.append(
-        "\n| arm | clip | inputs | "
-        + " | ".join(COLS)
-        + " | reference encode | small / full ms a forward | load1 | free GB | misses |"
+        "clip | plan | wall | rows packed/padded | sound decode s (traced) | guard signals since the decode before"
     )
-    text.append("|" + "---|" * (len(COLS) + 8))
-    for r in rows:
-        s = split(r)
+    last, moved = {}, {}
+    for r in clips:
+        d = r.get("audio_decode") or []
+        said = "none"
+        if d:
+            was = last.get(r["folder"])
+            now = d[0]["before"]
+            if was is None:
+                said = "first"
+            else:
+                names = ("programs", "buckets", "DRAM", "L1")
+                diff = [n for n, a, b in zip(names, was, now) if a != b]
+                said = "moved: " + ",".join(diff) if diff else "same"
+            last[r["folder"]] = d[-1]["after"]
+        moved[(r["arm"], r["plan"], r["seed"])] = said
         text.append(
-            "| %s | s%d | %s | %s | %s | %d / %d | %s | %s | %d |"
+            "%s-s%d | %s | %.2f | %s | %s | %s"
             % (
                 r["arm"],
                 r["seed"],
-                r["plan"] if r["timed"] else "w (not timed)",
-                " | ".join("%.2f" % s[c] for c in COLS),
-                "-" if s["ref encode"] is None else "%.2f" % s["ref encode"],
-                s["small ms"],
-                s["full ms"],
-                r["before"]["load1"],
-                r["before"]["mem_avail_gb"],
-                sum((r.get("misses") or {}).values()),
+                r["plan"],
+                r["wall_s"],
+                "/".join(str(x) for x in r["seq"]) if r.get("seq") else "?",
+                ", ".join("%.2f (%s)" % (x["decode_s"], "traced" if x["traced"] else "untraced") for x in d) or "-",
+                said,
             )
         )
-    seen, again = (
-        {},
-        {},
-    )  # voice clips whose voice has the bytes of an earlier clip's of the arm: its encode is kept rows
-    for i, r in enumerate(rows):
-        if r["arm"] in VOICE_ARMS and r.get("voice_sha"):
-            again[i] = r["voice_sha"] in seen.setdefault(r["arm"], set())
-            seen[r["arm"]].add(r["voice_sha"])
-    arms = ["p32"] + [v for v in VOICE_ARMS if any(r["arm"] == v for r in rows)]
-    gaps, ref, verdict, twin = [], {}, [], None  # gaps: one line per plan letter and voice arm for the ROWS note
+    recs = out / "recs.jsonl"
+    recs.write_text("".join(json.dumps(record(r, job)) + "\n" for r in clips))
+    note = [
+        "ROWS t1949 %s (blx04, one pass 8 forwards, every arm on serving's 2048-row ladder, served-length prompt unless a row says short):"
+        % job
+    ]
     for letter, what in LETTERS.items():
-        text.append("\n## %s: %s" % (letter, what))
-        mean, count = {}, {}
-        for arm in arms:
-            got = [split(r) for r in rows if r["arm"] == arm and r["plan"] == letter]
-            if got:
-                mean[arm], count[arm] = {c: statistics.mean(g[c] for g in got) for c in COLS}, len(got)
-                walls = ", ".join("%.2f" % g["wall"] for g in got)
-                text.append("%s: %d clips, wall %.2f s (%s)" % (arm, len(got), mean[arm]["wall"], walls))
-                enc = [g["ref encode"] for g in got if g["ref encode"] is not None]
-                if enc:
-                    ref[arm, letter] = statistics.mean(enc)
-                    text.append(
-                        "%s: reference encode %.2f s (%s)" % (arm, ref[arm, letter], ", ".join("%.2f" % e for e in enc))
-                    )
-        if letter == "a" and "p32" in mean:
-            twin = (mean["p32"], count["p32"])
-        if (
-            letter == "b" and "p32" not in mean and twin
-        ):  # the plain arm has no voice: its new-pictures clips are b's twin
-            mean["p32"], count["p32"] = twin
-            text.append("p32: its a clips (new pictures) stand in, wall %.2f s" % twin[0]["wall"])
-        recs = out / f"ab-{letter}.jsonl"
-        both = ("w", letter) + (("a",) if letter == "b" else ())
-        recs.write_text(
-            "".join(
-                json.dumps(record(r, job)) + "\n"
-                for r in rows
-                if r["plan"] == letter or (r["plan"] in both and r["arm"] == "p32") or r["plan"] == "w"
-            )
-        )
-        ab = [sys.executable, str(BIN / "fasth3_ab.py"), "table", str(recs)]
-        text.append(subprocess.run(ab, capture_output=True, text=True).stdout.strip())
-        for v in arms[1:]:
-            if v not in mean or "p32" not in mean:
+        mean, count, seqs = {}, {}, {}
+        for arm in ARMS:
+            got = [r for r in clips if r["arm"] == arm and r["plan"] == letter and r["timed"]]
+            if not got:
                 continue
-            text.append("%s minus p32: " % v + ", ".join("%s %+.2f" % (c, mean[v][c] - mean["p32"][c]) for c in COLS))
-            had = [again[i] for i, r in enumerate(rows) if i in again and r["plan"] == letter and r["arm"] == v]
-            text.append("%s: the voice has the bytes of an earlier clip's in %d of %d clips" % (v, sum(had), len(had)))
-            gap = mean[v]["wall"] - mean["p32"]["wall"]
-            gaps.append(
-                "%s, %s: %.2f s (%d) against p32 %.2f s (%d), gap %+.2f s"
-                % (letter, VOICE_ARMS[v], mean[v]["wall"], count[v], mean["p32"]["wall"], count["p32"], gap)
+            parts = [split(r) for r in got]
+            mean[arm] = {k: avg([p[k] for p in parts]) for k in parts[0]}
+            count[arm] = len(got)
+            seqs[arm] = sorted({"/".join(str(x) for x in r["seq"]) for r in got if r.get("seq")})
+        if not mean:
+            continue
+        text += ["", "## %s (%s)" % (letter, what)]
+        text.append(
+            "arm | clips | rows packed/padded | wall | "
+            + " | ".join(STAGES)
+            + " | one forward | reference encode | export"
+        )
+        for arm, m in mean.items():
+            text.append(
+                "%s | %d | %s | %.2f | " % (arm, count[arm], ",".join(seqs[arm]) or "?", m["wall"])
+                + " | ".join("%.2f" % m[k] for k in STAGES)
+                + " | %.3f | %.2f | %.2f" % (m["one forward"], m["reference encode"], m["export"])
             )
-            if letter == "a":
-                verdict.append("%s %+.2f s (%s)" % (VOICE_ARMS[v], gap, "under" if gap <= LINE else "over"))
-            doc = subprocess.run(ab + ["--reconcile", "p32", v, CHANGED], capture_output=True, text=True).stdout
-            res = subprocess.run([str(BIN / "fasth3-reconcile")], input=doc, capture_output=True, text=True)
-            said = res.stdout.strip() or "within 0.1 s"
-            text.append("reconcile p32 -> %s over %s: %s (exit %d)" % (v, CHANGED, said, res.returncode))
-    enc, short = [], []
-    for v in arms[1:]:
-        if (v, "a") in ref:
-            kept = ref.get((v, "b"))
-            alone = (
-                ""
-                if kept is None
-                else ", voice alone %.2f s (minus %.2f s with the voice kept)" % (ref[v, "a"] - kept, kept)
-            )
-            enc.append("%s %.2f s%s" % (VOICE_ARMS[v], ref[v, "a"], alone))
-            short.append(
-                "%s %.2f s%s"
-                % (
-                    VOICE_ARMS[v][14:],
-                    ref[v, "a"],
-                    "" if kept is None else " (voice alone %.2f)" % (ref[v, "a"] - kept),
+        for a, b in (("v1", "p1"), ("v18", "p1"), ("v18", "v1"), ("p1", "p1s")):
+            if a in mean and b in mean:
+                text.append(
+                    "%s minus %s: wall %+.2f = " % (a, b, mean[a]["wall"] - mean[b]["wall"])
+                    + ", ".join("%s %+.2f" % (k, mean[a][k] - mean[b][k]) for k in STAGES)
+                    + " (one forward %+.3f, padded %s against %s)"
+                    % (mean[a]["one forward"] - mean[b]["one forward"], ",".join(seqs[a]), ",".join(seqs[b]))
                 )
+        if "p1" in mean:
+            for v in ("v1", "v18"):
+                if v == "v1" and "p1s" in mean:
+                    gap = mean["p1"]["wall"] - mean["p1s"]["wall"]
+                    note.append(
+                        "%s, plain with the served-length prompt %.2f s (%d clips, padded %s) against the short prompt %.2f s (%d, padded %s): %+.2f s, one forward %+.3f s"
+                        % (
+                            letter,
+                            mean["p1"]["wall"],
+                            count["p1"],
+                            ",".join(seqs["p1"]),
+                            mean["p1s"]["wall"],
+                            count["p1s"],
+                            ",".join(seqs["p1s"]),
+                            gap,
+                            mean["p1"]["one forward"] - mean["p1s"]["one forward"],
+                        )
+                    )
+                if v in mean:
+                    gap = mean[v]["wall"] - mean["p1"]["wall"]
+                    note.append(
+                        "%s, %s: %.2f s (%d clips, padded %s) against plain %.2f s (%d, padded %s): %+.2f s%s"
+                        % (
+                            letter,
+                            ARMS[v],
+                            mean[v]["wall"],
+                            count[v],
+                            ",".join(seqs[v]),
+                            mean["p1"]["wall"],
+                            count["p1"],
+                            ",".join(seqs["p1"]),
+                            gap,
+                            (
+                                (", %s the %.1f s line" % ("under" if gap < LINE else "over", LINE))
+                                if letter == "a"
+                                else ""
+                            ),
+                        )
+                    )
+        if letter == "a" and "v18" in mean and "p1" in mean:
+            d = {k: mean["v18"][k] - mean["p1"][k] for k in STAGES}
+            top = sorted(d, key=lambda k: -abs(d[k]))[:4]
+            note.append("split on minus plain by stage: " + ", ".join("%s %+.2f" % (k, d[k]) for k in top))
+    # on against off: the same seed's picture hash, every clip of both voice processes
+    pairs = {}
+    for r in clips:
+        if r["arm"] in ("v1", "v18"):
+            pairs.setdefault((r["plan"], r["seed"]), {})[r["arm"]] = r["sha"]
+    both = [v for v in pairs.values() if len(v) == 2]
+    same = sum(v["v1"] == v["v18"] for v in both)
+    text += ["", "picture hashes, split on against off: %d of %d clips byte-identical" % (same, len(both))]
+    if both:
+        note.append("pictures on against off: %d of %d clips byte-identical" % (same, len(both)))
+    timed = [r for r in clips if r["timed"]]
+    if timed:
+        load = [r["before"]["load1"] for r in timed]
+        clk = [x for r in timed for x in (r["before"].get("aiclk") or [])]
+        miss = sum(sum(int(v) for v in (r.get("misses") or {}).values() if isinstance(v, (int, float))) for r in timed)
+        dec = {}
+        for r in timed:
+            for x in r.get("audio_decode") or []:
+                dec.setdefault(r["arm"], []).append(
+                    (x["decode_s"], x["traced"], moved.get((r["arm"], r["plan"], r["seed"])))
+                )
+        host = "host load1 %.1f-%.1f, AICLK %s, program cache misses on timed clips %d" % (
+            min(load),
+            max(load),
+            "%d-%d" % (min(clk), max(clk)) if clk else "?",
+            miss,
+        )
+        text += ["", host]
+        note.append(host + (" (box not quiet)" if max(load) > 8 else ""))
+        for arm, xs in dec.items():
+            line = "sound decode %s: %.2f s mean, traced flag %s, guard signals %s" % (
+                arm,
+                avg([x[0] for x in xs]),
+                sorted({x[1] for x in xs}),
+                sorted({str(x[2]) for x in xs}),
             )
-    text.append("\nreference encode of a new voice with new pictures: " + ("; ".join(enc) or "no rows"))
-    text.append("new voice against the %.1f s line: %s" % (LINE, "; ".join(verdict) or "no arm pair has timed clips"))
-    timed = [r for r in rows if r["timed"]]
-    miss = {arm: sum(sum((r.get("misses") or {}).values()) for r in timed if r["arm"] == arm) for arm in arms}
-    load = [r["before"]["load1"] for r in timed] or [0]
-    clk = sorted({c for r in heads if r["kind"] == "load" for c in (r.get("aiclk") or [])})
-    note = (
-        "ROWS t1949 timing, %s on %s, one job, raw rows: plain split twin (p32) and the voice split with the voice "
-        % (job, box)
+            text.append(line)
+            note.append(line)
+    ab = [sys.executable, str(BIN / "fasth3_ab.py"), "table", str(recs)]
+    try:
+        text += ["", subprocess.run(ab, capture_output=True, text=True, timeout=120).stdout.strip()]
+        for v in [a for a in ("v1", "v18") if any(r["arm"] == a for r in clips)]:
+            doc = subprocess.run(
+                ab + ["--reconcile", "p1", v, CHANGED], capture_output=True, text=True, timeout=120
+            ).stdout
+            res = subprocess.run(
+                [str(BIN / "fasth3-reconcile")], input=doc, capture_output=True, text=True, timeout=120
+            )
+            said = (res.stdout.strip() or res.stderr.strip())[:400]
+            text.append("reconcile p1 -> %s over %s: %s (exit %d)" % (v, CHANGED, said, res.returncode))
+    except (OSError, subprocess.SubprocessError) as exc:
+        text.append("fasth3_ab table failed: %s" % exc)
+    note.append(
+        "These seconds count only with the speaker rows (similarity to the sent voice 0.30 or more): they follow."
     )
-    note += (
-        "encoder's time split off / on (MINIMAX_H3_AUDIO_T_SHARD 0 / 1). a = new pictures and a new voice each clip, "
-    )
-    note += "b = same voice from a new file. Whole clip, 10 s 1344x768, start + last: "
-    note += "; ".join(gaps or ["no arm pair has timed clips"])
-    note += ". Reference encode, new voice: %s. Against the %.1f s line: %s." % (
-        "; ".join(short) or "no rows",
-        LINE,
-        "; ".join(verdict) or "no rows",
-    )
-    note += " Misses on timed clips: %s. Load1 %.0f-%.0f, AICLK %s. %s" % (
-        ", ".join("%s %d" % (a, miss[a]) for a in arms),
-        min(load),
-        max(load),
-        "-".join(map(str, clk[:: max(1, len(clk) - 1)])) or "not read",
-        ("QUIET row: " + quiet)
-        if quiet
-        else ("No QUIET row on blx04." if box == "g15blx04" else "QUIET row missing: not clean."),
-    )
-    (out / "note.txt").write_text(note + "\n")
+    note.append("Table: %s" % (out / "time.md"))
+    (out / "note.txt").write_text("\n".join(note) + "\n")
     (out / "time.md").write_text("\n".join(text) + "\n")
-    print("\n".join(text))
 
 
 if __name__ == "__main__":

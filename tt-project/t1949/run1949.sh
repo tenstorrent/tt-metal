@@ -19,7 +19,7 @@ PYBIN=/home/smarton/fasth3/tt-metal/python_env/bin; KILL="timeout --foreground -
 DRV=$Q/job/drive1949.py; VOICE=${VOICEFILE:-$VOICE0}
 LEAF=$DIT/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T1949: budget $BUDGET is outside 150..570"; exit 2; }
-for f in $DRV $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/first.jpg $IN/last.jpg $IN/prompt.txt $V1T $UPS $VOICE $PYBIN/python \
+for f in $DRV $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/first.jpg $IN/last.jpg $IN/prompt.txt $Q/job/prompt-long.txt $V1T $UPS $VOICE $PYBIN/python \
     $LEAF/proj_in.weight.tensorbin $DIT/minimax-h3/text_encoder $Q/job/unset.inc $MP_PLAIN/transformer $MP_VOICE/transformer_ref; do
   [ -e $f ] || { echo "T1949: missing $f"; exit 3; }
 done
@@ -28,6 +28,7 @@ case $CHECK in plan=*) L=$L-j$JOB; export T1949_PLAN=${CHECK#plan=} ;; esac
 mkdir -p $Q/cwd $Q/tmp $Q/out/$L $Q/home
 { [ ! -e $Q/cwd/ttnn ] && [ ! -e $Q/cwd/tt_metal ]; } || { echo "T1949: $Q/cwd holds a tree"; exit 3; }
 [ -n "$KILL" ] && source $PYBIN/activate
+export T1949_PROMPT=$Q/job/prompt-long.txt T1949_RUNG=79872
 source $Q/job/unset.inc; unset MINIMAX_H3_WARMUP_SPLIT_VOICE
 export LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B PYTHONDONTWRITEBYTECODE=1 TMPDIR=$Q/tmp HF_HUB_OFFLINE=1
 export MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1

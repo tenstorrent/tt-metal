@@ -50,9 +50,10 @@ FRAMES, H, W = 243, 768, 1344
 K = "MINIMAX_H3_"
 # arm: (num_inference_steps, per-request keys); a key an arm does not name is removed before its clip.
 ONE_PASS = (9, {K + "PROMPT_KEYFRAMES": "1"})
-ARMS = {"p1": ONE_PASS, "v1": ONE_PASS, "v18": ONE_PASS}
+ARMS = {"p1": ONE_PASS, "p1s": ONE_PASS, "v1": ONE_PASS, "v18": ONE_PASS}  # p1s: the scene's own short prompt
+RUNG = {"p1s": 77824}  # the padded rows an arm must land on; the others: T1949_RUNG (served prompts, 79872)
 SEED0 = {"w": 40, "a": 42, "b": 45, "r": 46}
-DECODES = []
+DECODES, SHORT = [], []
 QSH = os.environ.get("QUIET_SH")  # a timing job on a broker box (send.sh with BROKER_BOX_QUIET=1): the gate, then marks
 ARM_KEYS = sorted({k for _, env in ARMS.values() for k in env})
 KEEP = (
@@ -294,12 +295,17 @@ def _timing(pipeline, prompt, picture, voice):
                 heard = {"voice_decode_s": round(time.time() - t0, 3)} if voice and letter == "b" else {}
             seed = SEED0[letter] + seen.get(letter, 0)
             seen[letter] = seen.get(letter, 0) + 1
-            _, result, row = _clip(pipeline, prompt, pictures, wave, arm, seed, letter != "w")
+            text = SHORT[0] if arm.endswith("s") else prompt
+            _, result, row = _clip(pipeline, text, pictures, wave, arm, seed, letter != "w")
+            row["prompt_words"] = len(text.split())
             if letter != "w":
                 _quiet("mark", "end")
             timed_a += letter == "a"
             heard |= {"voice_sha": _sha(wave[0])} if wave else {}
             _append({"kind": "clip", "plan": letter, **heard, **row, **(_export(result, arm, seed) if i else {})})
+            want = RUNG.get(arm) or int(os.environ.get("T1949_RUNG") or 0)
+            if want and row["seq"] and row["seq"][1] != want:  # the wrong padding: no seconds row from this job
+                raise RuntimeError(f"{arm}: {row['seq']} rows packed/padded, not the {want} rung")
     return True
 
 
@@ -323,7 +329,8 @@ def _run(mesh_device):
     shard = bool(getattr(pipeline, "audio_t_shard", False))
     if PROC == "voice":  # the arm's name says how the voice encoder is built: never time the other form under it
         assert shard == ("v18" in ARMS_ON) and len({a == "v18" for a in ARMS_ON}) == 1, (shard, ARMS_ON)
-    prompt = (IN / "prompt.txt").read_text().strip()
+    prompt = Path(os.environ.get("T1949_PROMPT") or IN / "prompt.txt").read_text().strip()
+    SHORT.append((IN / "prompt.txt").read_text().strip())
     picture = tuple(Image.open(IN / n).convert("RGB") for n in ("first.jpg", "last.jpg"))
     assert all(x.size == (W, H) for x in picture), [x.size for x in picture]
     voice = decode_reference_audio(str(VOICE)) if PROC == "voice" else None
