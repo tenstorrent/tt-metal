@@ -146,3 +146,40 @@ send.sh writes there (`job.sh`, `rc/<tag>`). Nothing else on the box.
    `ttp note --to sulphur`. Does not hold: no tree change, the rows, and a proposal only if still worth it.
 5. `ttp obligation receipt o973`; hand-off with the spec's lines (conclusion, reconcile, gap, ab-check, verdict,
    background) and the paths written on c21u08.
+
+## RESULT (02:25 PST 12-16): the floor fails the pass line; no tree change
+
+Timed job t1 = tt-buddy broker job 241 on yyz2-c21u08 (rc 0, 343 s), after warm-up w1 = broker job 236 (rc 0, 473 s).
+Files: `/home/smarton/fasth3/data/t1951/out/t1/` (clips, rows.jsonl, run.log per arm; RESULT; QUIET; table.json),
+`/home/smarton/fasth3/data/t1951/rows-table.log`; copies in `tt-project/t1951/` (rows-table-t1.txt, table-t1.json,
+QUIET-t1.txt). ROWS note posted 02:24 PST.
+
+QUIET: `clean: no`, load 7.68 at start, 8.14 at end, chip clock 1350 MHz x32 at start and end, 7 of 15 clips clean
+(all six at rung 79872: off 1-3, on 10-12; plus on short s42).
+
+| rung (packed rows, rows a device) | arm | clip s | denoise | full forwards | load1 |
+|---|---|---|---|---|---|
+| 79872 (77893, 9984) | floor off | 8.581 | 6.650 | 2.449 / 1.906 | 7.1-7.7 |
+| 79872 | floor on | 8.571 | 6.647 | 2.423 / 1.905 | 7.0-7.4 |
+| 77824 (77722, 9728) | floor off | 8.538 | 6.632 | 2.425 / 1.893 | 6.2-11.0 |
+| 77824 | floor on | 8.537 | 6.627 | 2.428 / 1.874 | 6.2-8.6 |
+| 78080 (77893, 9760), 256-row step | floor off | 8.635 | 6.722 | 2.467 / 1.914 | 8.4-10.4 |
+
+Stages at 79872 off: text encode 0.342, picture encode 0.280, denoise 6.650 (forwards 0.899 / 0.741 / 0.651 / 2.449 /
+1.906 = 6.646), audio 0.062, decode 1.194, residue 0.053 = 8.581 s.
+
+Saved by the floor: 0.010 s a clip at 79872, 0.001 s at 77824. Pass line item 1 (0.05 s) fails. Items 2 and 3 hold
+trivially: the 12 floor-on clips are byte-identical to floor-off (background ratio 1.00, sound equal).
+
+Why (CPU check `tt-project/t1951/floorcheck.py`, build 91b739f8f40b, 02:23 PST): the job ran
+MINIMAX_H3_AGMM_MODE=balanced (task 1946's staged env, `tt-project/t1946/c21/stage.sh:39`) on the bucketed path.
+There to_qkv and ff1 have BALANCED pins ((8,7,12) and (8,6,16)) and never read the table; only to_out (7168,1344)
+does. At 9728, 9760 and 9984 rows the floor moves to_out from (2,8,6) to (6,8,8): same K block, so the same bits,
+and it is the small matmul. Flash (ACCURATE, no bucketed pins) reads the table for all three; its 155-210 ms a
+forward came from to_qkv and ff1 going from M block 2 to 4. That the on process ran with the floor is read from its
+load row (`floor_rows [9728, 9984]` from the built pipeline) and the code path, not from a device-side program dump.
+
+Left on yyz2-c21u08 by this task (not removed): `/mnt/raid/smarton/fasth3-c21u08/t1951/` (job.env, job/,
+cache/jit-91b739f8f40b 748 MB, home, tmp, cwd, jobs/, out/, job.lock, job.sh, rc/). /mnt/raid 170 G free after t1.
+
+Next step: none for the measurement. Hand-off: done, no_push.
