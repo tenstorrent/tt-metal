@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "impl/emulation/emule_hooks.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
@@ -9,6 +10,7 @@
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <enchantum/enchantum.hpp>
+#include <fmt/ranges.h>
 #include "tt_metal/detail/reports/memory_reporter.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include <numeric>
@@ -246,6 +248,28 @@ void validate_kernel_placement(bool force_slow_dispatch, std::shared_ptr<Kernel>
             kernel->name());
     }
 };
+
+// Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
+// compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
+// width formats that are supported mostly in tt-metal. This conservative check fires whenever a
+// compute kernel shares a core with any FP8 CB — the old Program API has no way to know which CB
+// a given kernel actually reads, so we err on the side of catching the misconfiguration.
+void check_fp8_dest_acc(const Kernel& kernel, const JitBuildOptions& build_options) {
+    if ((build_options.build_env.get_arch() == tt::ARCH::BLACKHOLE ||
+         build_options.build_env.get_arch() == tt::ARCH::QUASAR) &&
+        kernel.get_kernel_processor_class() == HalProcessorClassType::COMPUTE &&
+        std::any_of(
+            build_options.hlk_desc.buf_dataformat_arr.begin(),
+            build_options.hlk_desc.buf_dataformat_arr.end(),
+            tt::is_fp8_format)) {
+        TT_FATAL(
+            build_options.fp32_dest_acc_en,
+            "Fp8_e4m3 / Lf8 require fp32_dest_acc_en=true in ComputeConfig. The DEST "
+            "register must be in 32-bit (family-agnostic) mode when any CB on the same core uses "
+            "an 8-bit float format. Kernel: {}",
+            kernel.name());
+    }
+}
 
 }  // namespace
 
@@ -1010,6 +1034,36 @@ std::vector<std::string> ProgramImpl::get_registered_global_semaphore_parameter_
     if (metal2_registry_) {
         names.reserve(metal2_registry_->global_semaphore_parameters.size());
         for (const auto& [name, device] : metal2_registry_->global_semaphore_parameters) {
+            names.push_back(name);
+        }
+    }
+    return names;
+}
+
+void ProgramImpl::register_mesh_socket_parameter(
+    const std::string& name, const distributed::MeshDevice& device, const distributed::MeshCoordinateRange& devices) {
+    if (!metal2_registry_) {
+        metal2_registry_ = Metal2NameRegistry{};
+    }
+    const auto [it, inserted] = metal2_registry_->mesh_socket_parameters.try_emplace(
+        name, RegisteredMeshSocketParameter{.device = &device, .devices = devices});
+    TT_FATAL(inserted, "Duplicate MeshSocket parameter name: {}", name);
+}
+
+const ProgramImpl::RegisteredMeshSocketParameter* ProgramImpl::get_mesh_socket_parameter(
+    const std::string& name) const {
+    if (!metal2_registry_) {
+        return nullptr;
+    }
+    auto it = metal2_registry_->mesh_socket_parameters.find(name);
+    return it == metal2_registry_->mesh_socket_parameters.end() ? nullptr : &it->second;
+}
+
+std::vector<std::string> ProgramImpl::get_registered_mesh_socket_parameter_names() const {
+    std::vector<std::string> names;
+    if (metal2_registry_) {
+        names.reserve(metal2_registry_->mesh_socket_parameters.size());
+        for (const auto& [name, parameter] : metal2_registry_->mesh_socket_parameters) {
             names.push_back(name);
         }
     }
@@ -3057,8 +3111,8 @@ void detail::ProgramImpl::set_cb_data_fmt_and_tile(
 }
 
 void detail::ProgramImpl::populate_dispatch_data(IDevice* device) {
-    // Mock/emulated devices don't dispatch to hardware, skip dispatch data population
-    if (tt::tt_metal::MetalContext::instance(extract_context_id(device)).get_cluster().is_mock_or_emulated()) {
+    // Devices without dispatch firmware take no dispatch commands
+    if (!tt::tt_metal::MetalContext::instance(extract_context_id(device)).get_cluster().runs_dispatch_firmware()) {
         return;
     }
 
@@ -3253,6 +3307,32 @@ uint32_t& detail::ProgramImpl::get_program_config_size(uint32_t programmable_cor
     return this->program_config_sizes_[programmable_core_type_index];
 }
 
+namespace {
+
+// The objects whose configs fast dispatch writes to the kernel-config ring of every core they are on: WORKER
+// semaphores (it writes no ETH ones) and circular and dataflow buffers. Calls visit(cores, name) for each, where
+// name() describes the object for an error message.
+template <typename Visit>
+void for_each_dispatched_object(const detail::ProgramImpl& program, Visit&& visit) {
+    for (const Semaphore& semaphore : program.semaphores()) {
+        if (semaphore.core_type() == CoreType::WORKER) {
+            visit(semaphore.core_range_set(), [&] { return fmt::format("semaphore {}", semaphore.id()); });
+        }
+    }
+    for (const auto& circular_buffer : program.circular_buffers()) {
+        visit(circular_buffer->core_ranges(), [&] {
+            const auto& indices = circular_buffer->buffer_indices();
+            return fmt::format(
+                "circular buffer (indices {})", fmt::join(std::set<uint32_t>(indices.begin(), indices.end()), ", "));
+        });
+    }
+    for (const auto& dataflow_buffer : program.dataflow_buffers()) {
+        visit(dataflow_buffer->core_ranges, [&] { return fmt::format("dataflow buffer {}", dataflow_buffer->id); });
+    }
+}
+
+}  // namespace
+
 const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(const IDevice* device) {
     const auto& metal_ctx = MetalContext::instance(context_id_);
     const auto& hal = metal_ctx.hal();
@@ -3292,16 +3372,68 @@ const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(co
             }
             TT_FATAL(
                 num_intersections == num_cores,
-                "Kernel group cores do not match sub device cores for programmable core type {}",
-                enchantum::to_string(core_type));
+                "Kernel group cores do not match sub device cores for programmable core type {}: program {} has "
+                "kernels on {}, in no sub-device of the loaded sub-device manager",
+                enchantum::to_string(core_type),
+                this->get_id(),
+                [&] {  // evaluated only on failure
+                    CoreRangeSet kernel_cores;
+                    for (const auto& kg : program_kgs) {
+                        kernel_cores = kernel_cores.merge(kg->core_ranges);
+                    }
+                    for (size_t i = 0; i < device->num_sub_devices(); ++i) {
+                        kernel_cores = kernel_cores.subtract(
+                            device->worker_cores(core_type, SubDeviceId{static_cast<unsigned char>(i)}));
+                    }
+                    return kernel_cores.str();
+                }());
         };
         find_sub_device_ids(HalProgrammableCoreType::TENSIX);
         find_sub_device_ids(HalProgrammableCoreType::ACTIVE_ETH);
+        // Objects place the program too: their configs are ordered only against the program's own sub-device, so on
+        // another sub-device's cores they would overwrite the configs of whatever runs there. Unlike kernels, objects
+        // may sit on worker cores in no sub-device, where nothing runs.
+        for_each_dispatched_object(*this, [&](const CoreRangeSet& cores, const auto& /*name*/) {
+            for (size_t i = 0; i < device->num_sub_devices(); ++i) {
+                const SubDeviceId sub_device_id{static_cast<unsigned char>(i)};
+                if (cores.intersects(device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id))) {
+                    used_sub_device_ids.insert(sub_device_id);
+                }
+            }
+        });
+        // A program on several sub-devices, or on none, is refused when its workload is dispatched.
         auto [sub_device_ids, _] = sub_device_ids_map.insert_or_assign(
             sub_device_manager_id, std::vector<SubDeviceId>(used_sub_device_ids.begin(), used_sub_device_ids.end()));
         return sub_device_ids->second;
     }
     return sub_device_ids->second;
+}
+
+std::string detail::ProgramImpl::describe_on_sub_device(const IDevice* device, SubDeviceId sub_device_id) {
+    const auto& hal = MetalContext::instance(context_id_).hal();
+    std::vector<std::string> placed;
+    for (const auto core_type : {HalProgrammableCoreType::TENSIX, HalProgrammableCoreType::ACTIVE_ETH}) {
+        const auto core_type_index = hal.get_programmable_core_type_index(core_type);
+        if (core_type_index == -1) {
+            continue;
+        }
+        CoreRangeSet kernel_cores;
+        for (const auto& kg : this->get_kernel_groups(core_type_index)) {
+            kernel_cores = kernel_cores.merge(kg->core_ranges);
+        }
+        kernel_cores = kernel_cores.intersection(device->worker_cores(core_type, sub_device_id));
+        if (!kernel_cores.empty()) {
+            placed.push_back(fmt::format("{} kernels on {}", enchantum::to_string(core_type), kernel_cores.str()));
+        }
+    }
+    for_each_dispatched_object(*this, [&](const CoreRangeSet& cores, const auto& name) {
+        const CoreRangeSet cores_there =
+            cores.intersection(device->worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id));
+        if (!cores_there.empty()) {
+            placed.push_back(fmt::format("{} on {}", name(), cores_there.str()));
+        }
+    });
+    return fmt::format("{}", fmt::join(placed, ", "));
 }
 
 void ProgramImpl::generate_dispatch_commands(distributed::MeshDevice* mesh_device, bool use_prefetcher_cache) {
@@ -3419,18 +3551,37 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         return;
     }
     ScopedBusyClock compile_busy(kProgramCompileBusy);
-    // Clear the determined sub_device_ids when we compile the program for the first time
-    // This way, determine_sub_device_ids is forced to recalculate with the finalized information on the used cores
+    // Forget sub-devices derived before the first compile, for every manager and device: they may predate the program's
+    // last kernels and objects.
     if (compiled_.empty()) {
-        this->sub_device_ids_[device->id()].erase(device->get_active_sub_device_manager_id());
+        this->sub_device_ids_.clear();
     }
 
     Inspector::program_compile_started(this, device, build_env.build_key());
 
-    // Emule never links a real RISC-V kernel binary -- DispatchCompiledProgramToDevice already skips
-    // this function for Emule, JIT-compiling to x86 in execute_program_emulated instead. Eager callers
-    // (the Metal 2.0 Program/MeshWorkload constructors) reach compile() directly, so skip here too.
+    auto validate_kernel_placements = [&]() {
+        for (const auto& kernels : kernels_) {
+            for (const auto& [id, kernel] : kernels) {
+                validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
+            }
+        }
+    };
+
+    // An emulated device builds its kernels for the host (tt-emule's JIT), not as RISC-V binaries. It runs the
+    // placement and FP8 checks of the silicon path below, so a program silicon rejects is rejected here too.
     if (cluster.get_target_device_type() == tt::TargetDevice::Emule) {
+        validate_kernel_placements();
+        for (const auto& kernels : kernels_) {
+            for (const auto& [id, kernel] : kernels) {
+                JitBuildOptions build_options(build_env.build_env);
+                kernel->set_build_options(build_options);
+                this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+                this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+                check_fp8_dest_acc(*kernel, build_options);
+            }
+        }
+        Program program(shared_from_this());
+        emule::compile_program(device, program, build_env);
         compiled_.insert(build_env.build_key());
         Inspector::program_compile_finished(this, device, build_env.build_key());
         return;
@@ -3454,25 +3605,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
         this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
 
-        // Blackhole and Quasar: Fp8_e4m3 / Lf8 dataformats require fp32_dest_acc_en=true in the associated
-        // compute kernel. This is due to FP8/LF8 being considered "A" exp width formats, instead of "B" exp
-        // width formats that are supported mostly in tt-metal. This conservative check fires whenever a
-        // compute kernel shares a core with any FP8 CB — the old Program API has no way to know which CB
-        // a given kernel actually reads, so we err on the side of catching the misconfiguration.
-        if ((build_options.build_env.get_arch() == tt::ARCH::BLACKHOLE ||
-             build_options.build_env.get_arch() == tt::ARCH::QUASAR) &&
-            kernel->get_kernel_processor_class() == HalProcessorClassType::COMPUTE &&
-            std::any_of(
-                build_options.hlk_desc.buf_dataformat_arr.begin(),
-                build_options.hlk_desc.buf_dataformat_arr.end(),
-                is_fp8_format)) {
-            TT_FATAL(
-                build_options.fp32_dest_acc_en,
-                "Fp8_e4m3 / Lf8 require fp32_dest_acc_en=true in ComputeConfig. The DEST "
-                "register must be in 32-bit (family-agnostic) mode when any CB on the same core uses "
-                "an 8-bit float format. Kernel: {}",
-                kernel->name());
-        }
+        check_fp8_dest_acc(*kernel, build_options);
 
         auto kernel_hash = detail::KernelCompileHash(kernel, build_options, build_env.build_key());
 
@@ -3493,11 +3626,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
 
     // Validate every kernel before starting any build: a throw after a local task launches would unwind
     // locals it still references, and a throw after a remote submit would leave its dedup entry pending.
-    for (const auto& kernels : kernels_) {
-        for (const auto& [id, kernel] : kernels) {
-            validate_kernel_placement(force_slow_dispatch, kernel, device->build_id());
-        }
-    }
+    validate_kernel_placements();
 
     if (remote_enabled) {
         // Remote path: prep and submit are sequential.  Parallelism is on compilation which happens on the remote
