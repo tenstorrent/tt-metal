@@ -762,6 +762,22 @@ public:
     // Returns nullptr if name is not registered (caller validates).
     const distributed::MeshDevice* get_global_semaphore_parameter_device(const std::string& name) const;
     std::vector<std::string> get_registered_global_semaphore_parameter_names() const;
+    // Metal 2.0: MeshSocketParameters, with the mesh and the device range the program was built for (a bound
+    // MeshSocket must live on that mesh and have an endpoint core on each device of the range).
+    // A MeshSocketParameter as the Program was built for it.
+    struct RegisteredMeshSocketParameter {
+        const distributed::MeshDevice* device = nullptr;
+        distributed::MeshCoordinateRange devices;
+    };
+    // Records the MeshSocketParameter `name` with the mesh and the device range that the Program was built for.
+    // side-effect: get_mesh_socket_parameter(name) returns this record.
+    void register_mesh_socket_parameter(
+        const std::string& name,
+        const distributed::MeshDevice& device,
+        const distributed::MeshCoordinateRange& devices);
+    // Returns nullptr if name is not registered (caller validates).
+    const RegisteredMeshSocketParameter* get_mesh_socket_parameter(const std::string& name) const;
+    std::vector<std::string> get_registered_mesh_socket_parameter_names() const;
     // Footprint of the tensor most recently bound to a registered parameter. The setter ignores unregistered names;
     // the getter returns nullptr if no tensor has been bound.
     void set_bound_tensor_footprint(const std::string& name, const BoundTensorFootprint& footprint);
@@ -1005,6 +1021,7 @@ private:
         std::unordered_map<std::string, RegisteredTensorParameter> tensor_parameter_layouts;
         std::unordered_map<std::string, RegisteredSRAMArenaParameter> sram_arena_parameters;
         std::unordered_map<std::string, const distributed::MeshDevice*> global_semaphore_parameters;
+        std::unordered_map<std::string, RegisteredMeshSocketParameter> mesh_socket_parameters;
 
         std::vector<DFBStorageBinding> dfb_storage_bindings;
     };

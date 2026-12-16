@@ -631,7 +631,7 @@ void kernel_main() {
                 // an extra rotation would desync the next chunk's cur offset read (fifo_rd_ptr +
                 // page_size*tile_index, no ring wrap). EXP_MAX_DIFF is read but not popped here; the OUT_ACC
                 // scaling below pops it.
-                fma_block_merged_sum(*dfb_cur_sum, dfb_exp_max_diff_buf, Sq_chunk_t, Sq_chunk_t);
+                fma_block_merged_sum<vector_mode>(*dfb_cur_sum, dfb_exp_max_diff_buf, Sq_chunk_t, Sq_chunk_t);
 
                 /* OUT_ACC *= EXP_MAX_DIFF */
                 reconfig_data_format(dfb_out_accumulate_im, dfb_exp_max_diff);
