@@ -4598,7 +4598,8 @@ call caches key on every property their programs depend on. Handover with the ex
     prepared weight's must match); fp32 accumulation always (an `fp32_dest_acc_en=False` request gets more accuracy
     than asked, never less; superseded by ISR-7, §2.25: `fp32_dest_acc_en=False` now runs a bf16 Dst); `packer_l1_acc` / `math_approx_mode` are the planner's. `program_config` and `core_grid`
     are ignored except `fused_activation` (taken when `activation` is None; a conflicting pair is refused) and
-    `untilize_out` (row-major output). `global_cb` and `sub_device_id` are refused: the programs use the whole worker
+    `untilize_out` (row-major output) (superseded by USE, §2.40: `core_grid` and a `program_config` grid smaller than
+    the device's are refused). `global_cb` and `sub_device_id` are refused: the programs use the whole worker
     grid, and the prefetcher's ring is a different program shape.
   - **Bias = add after the matmul,** the activation as the add's post-activation (`act(a W + b)`, ttnn.linear's
     order); with a bias the kernels write interleaved and a sharded result is made after the add. Refused with
