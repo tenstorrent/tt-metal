@@ -154,7 +154,7 @@ def _gate(lin: MagiLinear, xn: ttnn.Tensor) -> ttnn.Tensor:
     lay = lin.layout
 
     def make(w):
-        g = lay.ccl_manager.all_gather(ttnn.reshape(w, [1, 1, *w.shape[-2:]]), dim=3, mesh_axis=lay.tp_axis,
+        g = lay.ccl_manager.all_gather(ttnn.reshape(w, [1, 1, w.shape[-2], w.shape[-1]]), dim=3, mesh_axis=lay.tp_axis,
                                        use_hyperparams=False)  # fmt: skip
         out = ttnn.mesh_partition(g, 2, cluster_axis=lay.tp_axis)  # [1, 1, K / tp, tp * 32]
         ttnn.deallocate(g)
