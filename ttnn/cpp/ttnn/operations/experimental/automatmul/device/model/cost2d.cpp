@@ -203,16 +203,19 @@ int phases(const std::string& fid) {
 }
 
 // The last K block's reload of the fp32 partials (L1 accumulation), cycles by output tiles per core. Measured:
-// MEAS_cp s4 (758 / 1730 / 4725 at 8 / 16 / 32 tiles, linear between; DESIGN §2.4 Cost model). Beyond 32 tiles 148 per
-// tile: PROVENANCE UNKNOWN (an extrapolation slope, [A] in the register; MEAS_cp s12 measures 168 per tile at 48).
+// MEAS_cp s4 (758 / 1730 / 4725 at 8 / 16 / 32 tiles, 1x4 subblocks) and s12 (8086 at 48 tiles, bf8 LoFi 1x4, W4b job
+// 219387; bf16 HiFi4 7980), linear between; DESIGN §2.4 Cost model. Beyond 48 tiles the last measured segment
+// extended (210 per tile), as the clock contour's end segments: an assumption until a point above 48 is measured. PRV
+// (DESIGN §2.40): was 148 per tile beyond 32, an extrapolation the 48-tile point refutes (7093 vs 8086 measured).
 double reload_cycles(int64_t tiles, bool dst16) {
     if (dst16) {  // ISR-7 (_cost2d RELOAD_D16_SAVE): bf16 partials reload 113 cycles per tile faster [M] exabox 257781
         return std::max(0.0, reload_cycles(tiles, false) - C::RELOAD_D16_SAVE * double(tiles));
     }
-    if (tiles >= 32) {
-        return 4725.0 + 148.0 * double(tiles - 32);
+    if (tiles >= 48) {
+        return 8086.0 + (8086.0 - 4725.0) / 16.0 * double(tiles - 48);
     }
-    static const std::array<std::pair<double, double>, 4> pts{{{0, 0.0}, {8, 758.0}, {16, 1730.0}, {32, 4725.0}}};
+    static const std::array<std::pair<double, double>, 5> pts{
+        {{0, 0.0}, {8, 758.0}, {16, 1730.0}, {32, 4725.0}, {48, 8086.0}}};
     for (size_t i = 0; i + 1 < pts.size(); ++i) {
         const auto [t0, r0] = pts[i];
         const auto [t1, r1] = pts[i + 1];

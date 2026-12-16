@@ -27,8 +27,6 @@
 namespace ttnn::experimental::prim::automatmul::cost {
 
 // _cost_bands.Consts at their defaults (source tags in _cost_bands.py)
-// Constants not read by any C++ code here (kept as the Python's pool): L_DRAM_US (replaced by WLAT_NOC, lower_bound
-// uses the literal 1.3 only without readers), WR_DOOR_CYC (the write door is noc::wr_door_cyc), BW_W_DRAM.
 namespace C {
 // AICLK cap, GHz: the TDP clock solve starts here and lower_bound prices at it. Spec: firmware AICLK_LIMIT_MAX 1350 MHz
 // (CATALOG CLK-1). DESIGN §1.8.
@@ -43,9 +41,6 @@ inline constexpr double CH_GBPS_NOC1 = 58.5;
 // NoC link and DRAM endpoint port rate: one 64 B flit per AICLK cycle per link per direction. Spec: BH NoC README
 // NOC_BYTES_PER_CYCLE (CATALOG NOC-1); DRM-11's x0.92 removed (DESIGN §2.0). Every link-bound term here divides by it.
 inline constexpr double EP_B_PER_CLK = 64.0;
-// Not read (WLAT_NOC computes the first response, DESIGN §2.18 N2). Was the saturated-stream first response, CATALOG
-// DRM-13 (derived from profiler zones, no isolated latency probe).
-inline constexpr double L_DRAM_US = 1.3;
 // First response of an L1 activation page, and the barrier after L1 output writes, us. Measured: MEAS_dm s4 0.21-0.27
 // us (s10.6 lone L1 read 230-390 cycles). Note: a fixed time, not cycles, so it does not scale with the clock.
 inline constexpr double L_L1_US = 0.25;
@@ -67,23 +62,18 @@ inline constexpr double T_PRE_W_CYC = 330.0;    // wstream kernel start -> its f
 // ROWS program was stamped and ROWS' span model is under where it is picked (BSM). DESIGN §2.3 (Cost model), §2.18 BSM.
 inline constexpr double ROWS_FIXED_US = 1.45;   // ROWS: the old T_GAP + T_START, kept (no ROWS program stamped)
 // Measured: per call above the own span 0.84-0.95 us (median 0.91) = 0.675 + 2.35 / 10 in the 10-call protocol. Not in
-// the price (common to every mode, DESIGN §4 N14-5); launch_floor takes its tenth out because DISP_E0 includes it.
+// the price (common to every mode, DESIGN §4 N14-5); launch_floor takes its tenth out because DISP_E includes it.
 // DESIGN §2.18 BSM.
 inline constexpr double REPLAY_US = 2.35;       // per execute_trace replay beyond the launch gap (not in the price)
-// launch_floor = DISP_E0 + DISP_E1 n + ncb (DISP_CB0 + DISP_CB1 n) - REPLAY_US / 10, us (n cores, ncb CBs): a program's
-// traced period never goes below an empty program's, because the dispatcher writes the next launch while this one runs.
-// FITTED: an affine law through the measured empty-program periods (3 kernels, argument tables, no CB: 1.076 / 1.040 /
-// 1.175 us on 1 / 32 / 110 cores; +0.069 / +0.099 / +0.134 us per CB; fp_model/bsm/hw/empty_pt.py, p11t03 d0). DESIGN
-// §2.18 BSM.
-inline constexpr double DISP_E0 = 1.06;         // empty program's traced period (launch_floor) ...
-inline constexpr double DISP_E1 = 0.00055;      //   + per core
-inline constexpr double DISP_CB0 = 0.069;       //   + per CB
-inline constexpr double DISP_CB1 = 0.00059;     //   + per CB and core
-// Not read: the BANDS write phase calls noc::wr_door_cyc (N14's 45.8 per 2 KB scaled by the page bytes by default; the
-// held PWR probe form WR_DOOR_PKT + WR_DOOR_FLIT x flits with debug hook WRDOOR=1, DESIGN §2.33 round 16). Measured: a
-// DRAM door ingests one 2 KB write per 45.8 AICLK cycles (CLK W1, one door alone, p03t08 / p01t01 / p04t03; DESIGN
-// §2.18 CLK, N14).
-inline constexpr double WR_DOOR_CYC = 45.8;    // BSM2: a DRAM door passes one 2 KB write per 45.8 AICLK (CLK W1)
+// launch_floor = E(n) + ncb CB(n) - REPLAY_US / 10, us (n cores, ncb CBs): a program's traced period never goes below
+// an empty program's, because the dispatcher writes the next launch while this one runs. Measured: the empty-program
+// periods (3 kernels, argument tables, no CB) 1.076 / 1.040 / 1.175 us on 1 / 32 / 110 cores, +0.069 / +0.099 / +0.134
+// us per CB (fp_model/bsm/hw/empty_pt.py, p11t03 d0), linear between the points and the last segment beyond 110 (an
+// assumption). DESIGN §2.18 BSM; PRV-8 (§2.40) replaced the affine least-squares law (1.06 + 0.00055 n, CB 0.069 +
+// 0.00059 n) by the points (no release or measured price moves: the floor binds on none).
+inline constexpr std::array<double, 3> DISP_N{1.0, 32.0, 110.0};    // cores of the measured points
+inline constexpr std::array<double, 3> DISP_E{1.076, 1.040, 1.175};  // empty program's traced period, us
+inline constexpr std::array<double, 3> DISP_CB{0.069, 0.099, 0.134};  // + per CB, us
 // Switch (BSM, G4): a forward round's partners get the chunk only once it has crossed its busiest NoC0 link, shared
 // with the rounds of other readers that overlap it in time. Sim::closed takes the overlap as a fixed point of the
 // rounds' intervals (DESIGN §2.38 step 2); the per-block simulation reads the previous clock iteration's rounds. DESIGN
@@ -104,9 +94,6 @@ inline constexpr double C_PAGE_L1_8 = 73.0;
 // writes end no earlier than its own issue (Sim::run tails).
 inline constexpr double C_WPAGE0 = 66.0;
 inline constexpr double C_WPAGE = 48.0;
-// Not read by BANDS since BSM2 (the write phase is the busiest link / door of the writes' routes). Was the aggregate
-// DRAM write cap, MEAS_dm s1 236-243 B/clk.
-inline constexpr double BW_W_DRAM = 236.0;
 // Aggregate L1-interleaved output write rate, B per AICLK cycle over the whole die (an aggregate cap, not one link).
 // Measured: MEAS_dm s1 680-722 B/clk. Used only for an L1-interleaved output (not sharded).
 inline constexpr double BW_W_L1 = 700.0;

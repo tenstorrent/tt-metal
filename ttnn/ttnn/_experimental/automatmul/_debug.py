@@ -39,6 +39,12 @@ ones this package applies (the ops' arguments):
                       is held; A / B only)
   1D_ILTAIL=0         C++: the 1D il price without round 19's barrier tail (the laggards' share of each block past the
                       chain the next block pays; DESIGN.md 2.33 round 19; A / B only)
+  1D_ILCF=0           C++: the 1D il price by the fluid il read and the request-level refine (1D_ILR) instead of ILCF2's
+                      closed form (DESIGN.md 2.33 round 13; A / B only)
+  1D_SIM=1            C++: the 1D strip estimate by the block loop instead of the closed form (DESIGN.md 2.39;
+                      A / B only)
+  1D_ILR_THREADS=n    C++: the request-level refine's worker count under 1D_ILCF=0 (measurement only; default
+                      min(16, cores))
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
@@ -70,7 +76,8 @@ import os
 KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT", "1D_IL0",
-                   "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL"})
+                   "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
+                   "1D_ILR_THREADS"})
 
 
 def _check(names, where):

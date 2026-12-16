@@ -1322,6 +1322,19 @@ void Sim::closed() {
         const Core s0 = g.senders[0];
         // first chunk: sender 0 issues its chunks up to ACT_AHEAD, then multicasts chunk 0 once it has landed
         double t = us(C::C_RING_TOP), land0 = 0.0;
+        // PRV-5 (DESIGN §2.40): a fused bias. astream_out reads an output core's w bias tiles (one 2 KB page each,
+        // from DRAM through the bias's TensorAccessor) and waits on their barrier before its stream: the sender's first
+        // issue waits for w page issues, the first response under the weight load and the rest landing (PAGE_NOC's
+        // terms; DRAM input only: with L1 input page_terms gives the L1 banks' latency, so the bias read stays unpriced
+        // there)
+        if (epi.bias && !pl.in_l1) {
+            auto mw = pl.member_w.find(s0);
+            if (mw != pl.member_w.end() && !(pl.ks > 1 && pl.member_of.at(s0).second > 0)) {
+                const auto t3 = page_terms(s0);
+                const double wb = double(mw->second);
+                t += us(wb * C::C_PG_ISSUE_DRAM) + t3[1] + us((wb - 1.0) * t3[0]);
+            }
+        }
         uint32_t nis = 0;
         for (uint32_t ci = 0; ci < nchunk && nis < C::ACT_AHEAD; ci += S, ++nis) {
             const auto q = chunk(ci, s0);
@@ -2069,7 +2082,7 @@ std::tuple<double, double, Detail> Sim::run() {
         t_w = tot_out / (C::BW_W_L1 * fk);
     } else {
         // BSM2: the write phase on its routes: the busiest resource (a link of a page's route on noc_a, or its bank's
-        // door) passes one 2 KB page per WR_DOOR_CYC once the path backs up (replaces BW_W_DRAM's aggregate cap)
+        // door) passes one 2 KB page per noc::wr_door_cyc once the path backs up (replaced the old aggregate write cap)
         const double mx = write_load_max(w, epi, pl, die);
         // PWR (2.33 round 16): pages of the output's tile size, each noc::wr_door_cyc(page) (per packet + per flit)
         const double otb = double(pl.th * 64) * hw::out_scale(epi.act, epi.odt);
@@ -2260,8 +2273,8 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
     }
     const double base = (C::T_LAUNCH_CYC + C::T_PRE_W_CYC) / (f * 1e3);  // cycles at F_MAX: the least time they take
     const double disp = launch_floor(pl);
-    // L_DRAM_US's value (CATALOG DRM-13), used only for a plan without readers; else the zero-hop lat_read of the
-    // smallest piece (a floor on every first response)
+    // 1.3 us, the old L_DRAM_US (CATALOG DRM-13), used only for a plan without readers; else the zero-hop lat_read of
+    // the smallest piece (a floor on every first response)
     double l_dram = 1.3;
     if (!pl.readers.empty()) {  // WLAT_NOC
         double mp = INF;
@@ -2331,11 +2344,16 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
 }
 
 // The empty program's traced period with the plan's cores and CBs (BSM fit, constants in cost_bands_internal.hpp), less
-// the replay share that DISP_E0 includes; a call is never priced below it.
+// the replay share that DISP_E includes; a call is never priced below it.
 double launch_floor(const Plan& pl, std::optional<uint32_t> ncb_) {
     const double n = double(pl.bbox.size());
     const uint32_t ncb = ncb_.value_or(4 + (pl.ks > 1 ? 1 : 0));  // cb_in0, cb_in1, cb_out, cb_part (+ cb_recv)
-    return C::DISP_E0 + C::DISP_E1 * n + double(ncb) * (C::DISP_CB0 + C::DISP_CB1 * n) - C::REPLAY_US / 10.0;
+    // PRV-8 (DESIGN §2.40): through the measured points (1 / 32 / 110 cores), linear between, the last segment beyond
+    auto pw = [&](const std::array<double, 3>& y) {
+        return n <= C::DISP_N[1] ? y[0] + (y[1] - y[0]) * (n - C::DISP_N[0]) / (C::DISP_N[1] - C::DISP_N[0])
+                                 : y[1] + (y[2] - y[1]) * (n - C::DISP_N[1]) / (C::DISP_N[2] - C::DISP_N[1]);
+    };
+    return pw(C::DISP_E) + double(ncb) * pw(C::DISP_CB) - C::REPLAY_US / 10.0;
 }
 
 dispatch::Terms dispatch_terms_bands(const Plan& pl, double f, int64_t calls) {

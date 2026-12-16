@@ -7636,6 +7636,74 @@ estimate. Each bound was checked against every candidate's estimate (pruned ones
   Accuracy (547 configs, priced on their own forced configs): stamped -0.0108 / 0.0671, solved +0.0016 / 0.0566,
   unchanged (no measured config's price moves; the moved prices are the solve's resolution and are not in the set).
 
+**Constants (PRV-4 onward).** Each change below was run on the 332 + 498 suites against the commit before and repriced
+on the 547-config set (stamped mean / rms of log(priced / measured)).
+
+- **PRV-4, DELIVER and DOOR_LAT (il_req.hpp, cost1d ILCF2) — source found, derivation refuted, value held.**
+  - DELIVER = 14 is fp_model/drm/ilsim/ilsim.cpp's `t + DELIVER + COUNT` = ttsim-perf's BH NOC_DELIVER 11 (a head
+    flit at the NIU to its first beat in L1) + NOC_COUNT 3 (to the status counter), noc_perf.h. ttsim itself marks a
+    data response done at tail_in + NOC_DELIVER - 2 + NOC_COUNT = head + FL + 11, so the ttsim-consistent value in
+    il_req's convention (land = head + FL + DELIVER) is 11. ttsim is fitted to the BH RTL, not to silicon.
+  - DELIVER enters the default price only through DOOR_LAT = IL_RT - 29 HOP - DELIVER = 162 in ILCF2's door-slot term
+    (nbmax (DOOR_LAT + FL) / DOOR_RD). That derivation does not hold. IL_RT 437 is DRM 263451's sb_b_n1_q1 (one reader,
+    one request in flight, 437.7 cycles per request): its reader at NoC0 (1, 2) reads bank 1 through door (0, 2), the
+    same row, so the request and response cross only the x ring, 17 hops (153 cycles), not 29 (the (2, 2) reader gives
+    the same 437.8: a round of the ring either way). The RISC loop (barrier poll, address, issue) and the response's FL
+    flits are in the 437 too and are not taken out.
+  - A measured bound: IBW 269155, one door (bank 2), 16 readers x 15 in flight, 576 B reads at 32.0-32.2 B/clk = 18.0
+    cycles per read (the T_REQ_MIN point). With DOOR_RD = 8 slots each held DOOR_LAT + FL, a door cannot serve faster
+    than 8 per (DOOR_LAT + FL), so DOOR_LAT + FL(576 B) = DOOR_LAT + 10 <= 144: DOOR_LAT <= 134, whatever binds at
+    576 B. 162 breaks it (the slot term would cap that door at 21.5 cycles per read, 26.8 B/clk). Consistent with
+    134: DRM 263451's per-(reader, door) limit of one 1088 B response per 149.4 cycles at q >= 4 (134 + 18 = 152),
+    unexplained.
+  - Priced at 134 (variant dva): 3 release picks move (glx il_head 27/1 1x3 pad -> 18/1 1x2, -2.7 % priced; glx
+    q27_inproj_p128 2/20 -> 2/32, -3.3 %; qb2 q27_inproj_p128 4/8 -> 3/20 1x3 pad, -4.5 %; qb2 d1-d3 4/8 -> 2/32) and
+    the il cells get cheaper (glx / qb2 t5120 -9.1 / -8.2 %). Accuracy worsens: all -0.0108 / 0.0671 -> -0.0113 /
+    0.0674, il picks -0.056 / 0.091 -> -0.071 / 0.102 (glx t5120 2/10 to -0.120). glx il_head 27/1 is the measured
+    best of its sweep (§2.33). So 162 stands in for part of a missing il mechanism (the closed form already under-prices the il
+    picks by 5.6 %), and it is not landed at 134. Raising IL_RT to the 29-hop round trip (437.7 + 12 x 9 = 545.7)
+    instead lowers il prices too, through the tail's overlap (DBK-1, fitted with 437), so it is not landed either.
+  - Held as FITTED in effect, with the source and the bound in the code. The measurement that settles it is the door
+    latency microbenchmark (PRV plan): one reader, one request in flight, il_probe's window loop, reading (a) bank b
+    through its NoC0 MRISC door and (b) a Tensix L1 page at the same 17-hop round, 64 / 576 / 1088 B; DOOR_LAT =
+    RT_DRAM - RT_L1 + NOC_L1_READ (6, ttsim); plus (c) a door in another row (expected RT + 108); plus the one-door
+    saturation at 64 / 256 / 576 / 1088 B (slot hold = (DOOR_LAT + FL) / 8 per read against a flat per-request floor).
+    One NoC, one door per bank, reads only (the DRAM door rule).
+- **PRV-5, the BANDS bias read (cost_bands_sim.cpp closed chains).** astream_out reads an output core's w bias tiles
+  from DRAM and waits on their barrier before its activation stream (NAT). The closed form now starts the sender's
+  first issue after w page issues + PAGE_NOC's loaded first response + (w - 1) landings (DRAM input; L1 input stays
+  unpriced). No release pick or price moves: in these plans the activation start has slack behind the first weight
+  block. So it is not the "BANDS bias -7 %" (below).
+- **PRV-6, reload_cycles above 32 tiles (cost2d).** 148 cycles per tile beyond 32 was an extrapolation; MEAS_cp s12
+  measured R = 8086 at 48 tiles (bf8 LoFi 1x4; bf16 HiFi4 7980), the model gave 7093. Now linear through the measured
+  0 / 8 / 16 / 32 / 48-tile points, the last segment (210 per tile) extended above 48 (an assumption, as the contour's
+  end segments). 3 release picks move, all near-ties: glx bias_m1024 inplace back to the measured 3/13/15 1x4 tr
+  (+0.34 %, undoing PRV-2's move), glx q27_down_p4k inplace chunks 60 + 68 rows 6/14 -> 40 + 88 rows 4/14 (+0.03 %),
+  glx q27_gateup_p4k prep 80-row 8/12 1x4 -> 48-row 4/14 1x2 tr (+0.04 %; §1.2 of SCORER_ACCURACY lists the two as a
+  tie). 69 prices move (max +1.2 %). Accuracy: all -0.0108 / 0.0671 -> -0.0103 / 0.0671, 2D -0.0048 / 0.0619 -> -0.0040
+  / 0.0620.
+- **PRV-7, clean-ups.** Removed the unread CH_UNSHARED_BCLK, cost1d::WR_DOOR_CYC, cost1d::TRACE_CALLS (dispatch.hpp's
+  is the one read), and cost_bands' L_DRAM_US, WR_DOOR_CYC, BW_W_DRAM; cost_rows.cpp's header now says ROWS_NOC and
+  WDIST_RD are on, ROWS_L1_AGG off; `_debug.py` KNOWN takes 1D_ILCF, 1D_SIM and 1D_ILR_THREADS (all three are read by
+  the C++). Bit-identical picks and prices.
+- **PRV-8, BANDS launch floor.** DISP_E0 / E1 / CB0 / CB1 were a least-squares affine law through three measured
+  empty-program periods (1.076 / 1.040 / 1.175 us at 1 / 32 / 110 cores; +0.069 / +0.099 / +0.134 us per CB). Now the
+  points themselves (DISP_N / DISP_E / DISP_CB), linear between, the last segment beyond 110 cores (an assumption).
+  The floor binds on no release run and no measured config: bit-identical picks, prices and accuracy.
+- **The bias residuals are not a bias-epilogue constant.** Measured inplace / prep pairs of the same config, priced
+  alike:
+  - 2D: of 72 measured inplace / prep pairs (median ratio 1.007, range 0.87-1.225), 26 have inplace >= 1.9 % slower,
+    with or without a bias, mostly m1024 tr configs (bias_m1024
+    glx 4.8 %, notra / dt_up / dt_dn m1024 2-3.4 %; bs_rm_m1024 qb2 5.0 %, ws_p512 qb2 22.5 %). bias_m1024's -4.2 /
+    +0.5 % split is this inplace / prep gap: the 2D read of the in-place weight, not the bias pass (the 2D bias tiles
+    are read by the in1 sender after its last K block, behind the slot loop, off the critical path).
+  - BANDS P1 cs2: prep slower than inplace by 1.4-3.1 % without a bias (dt_up m32) and 4.4-9.4 % with one (bias_m32,
+    bias_silu_m32); priced alike. The "BANDS with a bias epilogue -7 %" is inplace -4 % and prep -9..-13 %. The bias
+    read (PRV-5) has slack in these plans, so the missing time is elsewhere: open (BAN-PREP: zone stamps of
+    astream_out's bias barrier and first issue, prep vs inplace, would place it).
+  - "2D on block-sharded L1 input -7.7 %": bs_* inplace -3..-18 %, prep +1..-10 %, ws_p512 inplace -35..-39 %: the same
+    2D in-place weight read (none of the swept constants moves it), plus an L1-input part on the prep arms.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
