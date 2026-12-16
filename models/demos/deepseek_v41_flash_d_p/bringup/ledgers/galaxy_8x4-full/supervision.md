@@ -761,3 +761,43 @@ remote was 7b10bb24cb9 at hand-off, local ahead (ledger / skill / framework comm
   ND.1 (fixed long draws, owner YES) appended 21d8e8539da, resume --until ND.1.
 - 11:02 owner (Mac): GL.4 offsets -> 0/8192/16384/24576 (1M-extendable), 1M resume from 512k state verified bit-exact on CPU (both passes); committed+pushed 6e297238259; intake re-approved on the owner's word; ND.1 resumed.
 - 11:24 ND.1 attempt 3 model load: host RAM 324/377 GB used, 47 GB available
+- 13:45 DL.1 test-reviewer: test_serving_load.py KEEP + 2 missing asserts (paths ran; layers 0-20 covered) + cut duplicate runtime.compile; aborted attempt 1 with note
+- 13:55 DL.1 STOPPED infra (89 GiB driver leak; 31.3 GiB left < 40 reserve). Owner: reserve 20 GiB. F367 committed; resumed --until DL.1.
+- 13:49 DL.1 gate model load: host RAM 315/377 GB used, 54 available
+- 14:04 DL.1 attempt 3 (agent's test run): host RAM 315/377 GB used, 55 available
+
+## HAND-OFF 2026-12-16 ~14:25 UTC
+
+**Where the run is.** STOPPED (infrastructure) in DL.1 (the serving load leaves out layers 21-39, ~8.8 GiB a chip;
+owner YES). Host memory: ~93.5 GB leaked in the driver by earlier device opens (grows ~4 GB an open); the no-rebuild /
+serving-load unit needs ~248 GB, 234.6 available. Asked the owner: REBOOT the node (recommended) or cut the need margin
+(hostmem MARGIN 1.15 -> ~1.05). No answer yet. Do not resume before the owner decides.
+- DL.1's agent edits are UNCOMMITTED in the tree (the agent's, keep them; the gate commits them): tt/model.py,
+  tt/settings.py, tt/host_alloc.py, tt/runners/adapter.py, tests/test_serving_load.py, bringup/BREADCRUMBS.md,
+  bringup/known_issues.md. Gate units: determinism PASS (kept); test_serving_load PASSED in the agent's check
+  (679 s) after attempt 3 fixed the shared-process OOM (determinism's model was still held); test_no_rebuild not run.
+- After the reboot: rebuild only if needed (build_metal), box check, `resume --spec <spec> --until DL.1` in tmux `orch`,
+  arm the watch and the heartbeat cron. When DL.1 passes: report freed GiB a chip + 8-slot headroom at 1M; push on
+  the owner's word.
+
+**Done today (all pushed up to 337bcdfdd53, local after it: DL.1 queue 01801dc7afc, F367 f068a010f07, this hand-off).**
+- GL.5 slim long-history tests PASS 161501dc74b (one-chunk 512k golden check 14 s vs 685 s; chunk's own rows asserted).
+- GL.4 packed 4x2k golden script PASS 5f6d6ee7914; owner change: offsets 0/8192/16384/24576 (1M-extendable), 1M
+  resumes from the 512k state (verified bit-exact on CPU, both passes) 6e297238259. Owner runs the 8 passes on
+  bgdepyc01; when goldens are back: sync, queue GL.6 (packed device check; note OV-154: assert the packed threshold
+  chose block top-k), test-reviewer first.
+- ND.1 fixed long draws in the no-rebuild test PASS 41173c803ce (786k / 1M single + packed long; paths asserted per chunk).
+- Framework: F366 (determinism reruns only when its code changes) 025a49e500e; F367 host-memory reserve 20 GiB
+  (owner) f068a010f07.
+- Pages: 4-bit format page rewritten (Egi6v1myQkWQvFWvQRtJ3k); calculator single-Galaxy, serving-load memory
+  (3yWQYDWMauxQzszq6H9JRh): open it once in a browser to confirm the controls (agent had no JS runtime).
+
+**Owner decisions / open questions.**
+- 10k chunks: an OPTION next to 8192 (both stay). Plan given (resume option + small goldens by resume; probe;
+  re-sweep across the whole mesh, no single-card jobs; no-rebuild / isolation / ladder). WAITING on the owner's go.
+- Window KV stays bf16 (decode/tt-blaze reads bf16; 8-bit is a joint change with decode).
+- Pipeline stages on one Galaxy: assessed, recommend staying 8x4 (no task).
+- Still open from before: static MoE expert placement, 4-bit index keys, the 1M rung after 512k.
+
+**Standing reminders.** Run the test-reviewer before any new/changed test's gate (it found 3 real gaps today). Never
+leave an uncommitted framework edit in the tree while an agent runs (charged to the agent). Always `resume --until`.

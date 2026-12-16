@@ -1634,6 +1634,18 @@ notes:
     writes'' but its slots come from PACKED_SLOTS and are reused: fix the text. (3) WALLS_FRESH_SLOTS +4: confirm it does
     not change the model load key or the KV sized at load (4 more slots near 1M deep); if it does, reuse existing slots
     instead. Report the test''s wall (no_rebuild_long_s) in your report.'
+- id: OV-157
+  tasks:
+  - DL.1
+  status: open
+  t: '2026-12-16T13:34:59'
+  text: 'The overseer stopped attempt 1 (fix): Test review of tests/test_serving_load.py: KEEP the design (two loads, position-set
+    history, sha256 byte identity of every served record, DRAM metrics, raise checks); your edits stay in the tree, continue
+    from them with: (1) MISSING ASSERT: assert block top-k and the gather engine actually ran per case on BOTH sides (the
+    host counters test_no_rebuild uses: Paths block / engine()); (2) MISSING ASSERT: assert the served keys compared cover
+    layers 0-20 (layer 20 included: the part this change touches), so two empty sides cannot pass; (3) CUT runtime.compile
+    on the prefill side: test_no_rebuild.py in the same gate already compiles and asserts 0 rebuilds on the default prefill
+    load; confirm in your report that test_no_rebuild runs on the slimmed (layers 0-20) serving load.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
