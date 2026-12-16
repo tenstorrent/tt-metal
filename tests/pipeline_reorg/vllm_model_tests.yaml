@@ -291,6 +291,8 @@
 
 - name: "Gemma4-31B (T3K)"
   model: google/gemma-4-31B-it
+  # Replay the existing short and general sampling traces after decode.
+  extra-env: "GEMMA4_SAMPLING_TRACE=1"
   sampling-tests: true
   sampling-test-filter: "test_min_p"
   coherence-test: true
