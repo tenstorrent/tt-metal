@@ -3154,7 +3154,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             keep_color=keep_color,
         )
 
-    @torch.no_grad()
     def _draw_request_noise_beside(
         self,
         seed: int,
@@ -3196,6 +3195,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         beside.shutdown(wait=False)
         return request_noise, lowres_noise
 
+    @torch.no_grad()
     def _call_ref2va(
         self,
         prompt: str,
