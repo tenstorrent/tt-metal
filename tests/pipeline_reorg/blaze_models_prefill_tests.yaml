@@ -1456,7 +1456,6 @@
   - glm53_trace
   - glm_packed
   - glm53_sc4_perf
-  - moe_gate
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -1545,7 +1544,6 @@
   - mtp
   - glm_mtp_kv_share
   - glm53_trace
-  - moe_gate
   - glm_packed
   test_group: disagg_prefill
   skus:
@@ -1627,7 +1625,7 @@
     for variant in packed single;do
       args=()
       if [[ "$variant" == packed ]];then args=(--variant packed);fi
-      for leg in drisc ordinary;do
+      for leg in ordinary drisc;do
         echo "BEGIN_K31PAIR $leg $variant"
         SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr "${args[@]}" || failed=1
         echo "END_K31PAIR $leg $variant"
@@ -1639,6 +1637,7 @@
   test_tags:
   - kimi_k3_1
   - k31_runner
+  - moe_gate
   - runner
   - kv_cache
   - k31_packed

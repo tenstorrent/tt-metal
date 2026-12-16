@@ -13,6 +13,16 @@ import ttnn
 clock = time.perf_counter_ns
 
 
+def scheduler_stats():
+    result = {}
+    for name in ["cpu.stat", "cpu.max", "cpu.pressure"]:
+        try:
+            result[name] = (Path("/sys/fs/cgroup") / name).read_text().strip()
+        except OSError:
+            pass
+    return result
+
+
 class Monitor:
     def __init__(self, mesh):
         self.coord = mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, 0))
@@ -54,6 +64,7 @@ class Monitor:
         self.native.restype = ct.c_int
 
     def start(self, seconds, chips=16, parallel=2, period_ns=0):
+        self.initial = scheduler_stats()
         assert chips % parallel == 0
         k = chips // parallel
         cap = int(seconds * (1300000 if not period_ns else k * 1.5e9 / period_ns)) + 10000
@@ -95,6 +106,7 @@ import socket
 
 def post(mon, rank):
     samples = mon.finish()
+    final = scheduler_stats()
     leg = "drisc" if os.getenv("MOE_FLAT_DRISC_GU") == "1" else "ordinary"
     epoch = time.time_ns() - clock()
     first = max(int(a[0, 0]) for a in samples.values())
@@ -163,5 +175,7 @@ def post(mon, rank):
         raw_mhz=np.stack(raw_freq, axis=1),
         flags=np.stack(reasons, axis=1),
         read_max_us=np.stack(read_max, axis=1),
+        sched_before=str(mon.initial),
+        sched_after=str(final),
         **diagnostics,
     )
