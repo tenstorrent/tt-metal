@@ -80,7 +80,9 @@ CBDescriptor make_cb(
 }  // namespace
 
 tt::tt_metal::ProgramDescriptor MatmulWODeviceOperation::create_descriptor(
-    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args, tensor_return_value_t&) {
+    const operation_attributes_t& operation_attributes,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& tensor_return_value) {
     // Get the cores for the program
     const auto dram_bank2core_coords =
         tensor_args.input_tensor.device()->get_optimal_dram_bank_to_logical_worker_assignment(
@@ -98,6 +100,18 @@ tt::tt_metal::ProgramDescriptor MatmulWODeviceOperation::create_descriptor(
     const auto collector_core_coords = find_collector_core_coords(full_grid_size, dram_cores_set, 7);
     const auto collector_cores = CoreRangeSet(collector_core_coords);
 
+    // Collector i reduces output column i of every iteration into its own output shard and gathers the partials in
+    // its shard of the partials tensor, which the DRAM cores address by shard id.
+    const auto& output_shard_spec = tensor_args.output_tensor.shard_spec().value();
+    const bool output_shards_row_major = output_shard_spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR;
+    const auto output_shard_cores =
+        corerange_to_cores(output_shard_spec.grid, output_shard_spec.grid.num_cores(), output_shards_row_major);
+    TT_FATAL(
+        output_shard_cores == collector_core_coords,
+        "matmul_wo output must be sharded on the 7 collector cores in the order the op picks them (bottom-right "
+        "first, skipping the DRAM reader cores), got output shard grid {}",
+        output_shard_spec.grid.str());
+
     // Convert the collector core coordinates to physical coordinates
     std::vector<uint32_t> collector_core_physical_coords;
     collector_core_physical_coords.reserve(2 * collector_core_coords.size());
@@ -111,8 +125,6 @@ tt::tt_metal::ProgramDescriptor MatmulWODeviceOperation::create_descriptor(
     const KernelDescriptor::Defines kernel_defines = {
         {"COLLECTOR_CORE_COORDS", ttnn::operations::ccl::common::stringify(collector_core_physical_coords)}};
 
-    auto all_cores = dram_cores.merge(collector_cores);
-
     // CBs used in the Matmul WO operation
     /*
         ------------------------------------------------------------------------------------
@@ -121,7 +133,7 @@ tt::tt_metal::ProgramDescriptor MatmulWODeviceOperation::create_descriptor(
         | cb_r2c_w       | CBIndex::c_0  | Bfp8_b     | true  |    7*3*2 |      45696      |
         | cb_s2c_in(sh)  | CBIndex::c_1  | Float16_b  | true  |    512   |      1048576    |
         | cb_c2w_out     | CBIndex::c_2  | Float16_b  | true  |    28    |      57344      |
-        | cb_s2c_in2     | CBIndex::c_3  | Float16_b  | true  |    48    |      98304      |
+        | cb_s2c_in2(sh) | CBIndex::c_3  | Float16_b  | true  |    48    |      98304      |
         | cb_s2c_out(sh) | CBIndex::c_4  | Float16_b  | true  |    4     |      8192       |
         ------------------------------------------------------------------------------------
     */
@@ -129,22 +141,31 @@ tt::tt_metal::ProgramDescriptor MatmulWODeviceOperation::create_descriptor(
     auto* input_buffer = tensor_args.input_tensor.buffer();
     auto* weight_buffer = tensor_args.w_tensor.buffer();
     auto* output_buffer = tensor_args.output_tensor.buffer();
+    auto* partials_buffer = std::get<1>(tensor_return_value).buffer();
     TT_FATAL(input_buffer != nullptr, "matmul_wo input tensor buffer is null");
     TT_FATAL(weight_buffer != nullptr, "matmul_wo weight tensor buffer is null");
     TT_FATAL(output_buffer != nullptr, "matmul_wo output tensor buffer is null");
+    TT_FATAL(partials_buffer != nullptr, "matmul_wo partials tensor buffer is null");
 
     tt::tt_metal::ProgramDescriptor program_desc;
     // Buffer* runtime args and CBDescriptor::buffer are patched on a program-cache hit.
     program_desc.cbs = {
         make_cb(tt::CBIndex::c_0, tt::DataFormat::Bfp8_b, true, 7 * 3 * 2, dram_cores, nullptr),
         make_cb(tt::CBIndex::c_2, tt::DataFormat::Float16_b, true, 28, dram_cores, nullptr),
-        make_cb(tt::CBIndex::c_3, tt::DataFormat::Float16_b, true, 48, all_cores, nullptr),
+        make_cb(
+            tt::CBIndex::c_3,
+            tt::DataFormat::Float16_b,
+            true,
+            kPartialTilesPerCollector,
+            collector_cores,
+            partials_buffer),
         make_cb(tt::CBIndex::c_1, tt::DataFormat::Float16_b, true, 512, dram_cores, input_buffer),
         make_cb(tt::CBIndex::c_4, tt::DataFormat::Float16_b, true, 4, collector_cores, output_buffer),
     };
 
     // Create compile args for the program
-    const auto tensors = std::vector<tt::tt_metal::Buffer*>{input_buffer, weight_buffer, output_buffer};
+    const auto tensors =
+        std::vector<tt::tt_metal::Buffer*>{input_buffer, weight_buffer, output_buffer, partials_buffer};
 
     std::vector<uint32_t> compile_args;
     for (const auto* buffer : tensors) {
@@ -266,12 +287,13 @@ tt::tt_metal::ProgramDescriptor MatmulWODeviceOperation::create_descriptor(
         vchannels.push_back(vchannel);
 
         KernelDescriptor::RTArgList runtime_args;
-        runtime_args.reserve(5);
+        runtime_args.reserve(6);
         runtime_args.push_back(dram_bank);
         runtime_args.push_back(vchannel);
         runtime_args.push_back(input_buffer);
         runtime_args.push_back(weight_buffer);
         runtime_args.push_back(output_buffer);
+        runtime_args.push_back(partials_buffer);
         dm0_kernel.emplace_runtime_args(core, runtime_args);
         dm1_kernel.emplace_runtime_args(core, runtime_args);
         compute_kernel.emplace_runtime_args(core, runtime_args);

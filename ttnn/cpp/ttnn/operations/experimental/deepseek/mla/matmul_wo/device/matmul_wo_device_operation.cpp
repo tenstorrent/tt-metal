@@ -5,6 +5,8 @@
 #include "matmul_wo_device_operation.hpp"
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/device_operation_detail.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::operations::experimental::deepseek::mla {
 
@@ -25,8 +27,28 @@ MatmulWODeviceOperation::spec_return_value_t MatmulWODeviceOperation::compute_ou
 
 MatmulWODeviceOperation::tensor_return_value_t MatmulWODeviceOperation::create_output_tensors(
     const operation_attributes_t&, const tensor_args_t& tensor_args) {
-    // Return the preallocated output tensor (already sharded with correct memory config)
-    return tensor_args.output_tensor;
+    const auto& output_tensor = tensor_args.output_tensor;
+    TT_FATAL(output_tensor.is_sharded(), "matmul_wo output tensor must be sharded on the collector cores");
+
+    // The partials are allocated per call like the outputs, so they hold L1 only while the op runs. A command list
+    // would replay their address after they are freed.
+    ttnn::device_operation::detail::throw_if_recording_command_list("matmul_wo (per-call L1 partials tensor)");
+    const auto& output_shard_spec = output_tensor.shard_spec().value();
+    const uint32_t num_collectors = output_shard_spec.grid.num_cores();
+    const auto& tile = output_tensor.tensor_spec().tile();
+    const uint32_t tile_height = tile.get_height();
+    const uint32_t tile_width = tile.get_width();
+    const uint32_t partials_shard_width = kPartialTilesPerCollector * tile_width;
+    const tt::tt_metal::ShardSpec partials_shard_spec(
+        output_shard_spec.grid, {tile_height, partials_shard_width}, output_shard_spec.orientation);
+    const tt::tt_metal::TensorSpec partials_spec(
+        ttnn::Shape({tile_height, num_collectors * partials_shard_width}),
+        tt::tt_metal::TensorLayout(
+            DataType::BFLOAT16,
+            tt::tt_metal::PageConfig(Layout::TILE, tile),
+            tt::tt_metal::MemoryConfig(
+                tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED, tt::tt_metal::BufferType::L1, partials_shard_spec)));
+    return {output_tensor, create_device_tensor(partials_spec, output_tensor.device())};
 }
 
 std::tuple<MatmulWODeviceOperation::operation_attributes_t, MatmulWODeviceOperation::tensor_args_t>
@@ -50,7 +72,7 @@ ttnn::Tensor matmul_wo(
     auto operation_attributes = OperationType::operation_attributes_t{.layer_id = layer_id};
     auto tensor_args = OperationType::tensor_args_t{
         .input_tensor = input_tensor, .w_tensor = w_tensor, .output_tensor = output_tensor};
-    return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
+    return std::get<0>(ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args));
 }
 
 }  // namespace ttnn::prim
