@@ -49,7 +49,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 from fractions import Fraction
@@ -3052,19 +3052,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         keep_color = refine_color(*job)
         if text_only:
             self._log("text-only prompt: the keyframes condition the clip through their VAE rows alone")
-        with self._track_cache_misses(on_event, "encoder"):
-            prompt_embeds, text_token_tags = self._encode_request_prompt(
-                "t2va" if text_only else flavor, prompt, [] if text_only else keyframes
-            )
-
         # All noise for the request, off one generator, in the reference's draw order: conditioning
         # first, then video, then audio. The reference spreads these across two blocks -- the keyframe
         # VAE encoder draws the conditioning noise and `prepare_latents` draws the rest -- but the
         # observable contract is the order of the draws off one generator, and keeping them in one
         # function is what makes that order testable without a mesh.
-        generator = torch.Generator().manual_seed(seed)
-        condition_noise, video_rows, audio_rows = draw_request_latents(
-            generator,
+        # It hangs on the seed and the request's shape alone: a host thread draws it, and after it the rows a
+        # low-res first stage starts from, while the device encodes the prompt.
+        beside = ThreadPoolExecutor(1, "h3_request_noise")
+        request_noise = beside.submit(
+            draw_request_latents,
+            torch.Generator().manual_seed(seed),
             condition_latent_shapes=((1, latent_height, latent_width),) * len(keyframes),
             latent_channels=self.vae_config.latent_channels,
             num_latent_frames=num_latent_frames,
@@ -3074,6 +3072,25 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             audio_latent_channels=self.audio_config["latent_channels"],
             patch_size=self.patch_size,
         )
+        lowres_noise = None
+        if isinstance(lowres, tuple):
+            lowres_noise = beside.submit(
+                lambda: lowres_noise_rows(
+                    request_noise.result()[1],
+                    num_latent_frames,
+                    latent_height,
+                    latent_width,
+                    self.vae_config.latent_channels,
+                    self.patch_size,
+                    *lowres[1:],
+                )
+            )
+        beside.shutdown(wait=False)  # the thread ends with the draws
+        with self._track_cache_misses(on_event, "encoder"):
+            prompt_embeds, text_token_tags = self._encode_request_prompt(
+                "t2va" if text_only else flavor, prompt, [] if text_only else keyframes
+            )
+        condition_noise, video_rows, audio_rows = request_noise.result()
         if condition_noise is not None:
             # A held start image reuses its first block's noise: no extra draw, so the seed's video and audio
             # latents are the ones it draws without the hold.
@@ -3142,6 +3159,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             on_audio=on_audio,
             keyframe_anchors=keyframe_anchors,
             lowres_condition_rows=lowres_condition_rows,
+            lowres_noise=lowres_noise,
             start_picture=keyframes[0] if keyframes else None,
             step_cache_default=self._step_cache_default(
                 num_inference_steps, num_latent_frames, keyframe_anchors=keyframe_anchors
@@ -3476,6 +3494,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         keyframe_anchors: Sequence[str] = (),
         lowres_condition_rows: torch.Tensor | None = None,
         lowres_job: tuple[MiniMaxH3PackedSequence, dict] | None = None,
+        lowres_noise: Future | None = None,
         sampler_noise: torch.Generator | None = None,
         seed: int = 0,
         start_picture: Image.Image | None = None,
@@ -3484,7 +3503,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
         Only `ref2va` passes `condition_spec` and `reference_kinds`, and only an image job its `keyframe_anchors`
-        (and, for a low-res first stage it asked for, its `lowres_condition_rows`: the frames at that size).
+        (and, for a low-res first stage it asked for, its `lowres_condition_rows`: the frames at that size, and
+        its `lowres_noise`: the stage's start rows, which a host thread cuts from the request's noise).
         A `ref2va` request whose references such a stage can carry passes its `lowres_job` too: the stage's layout
         and the `condition_spec` and `reference_kinds` of its forwards.
         `sampler_noise` is the request's generator for the noise an LCM step draws (ComfyUI seeds its own with
@@ -3540,6 +3560,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 keyframe_anchors,
                 lowres_condition_rows,
                 lowres_job,
+                lowres_noise,
                 stage=first_pass,
             )
             video_rows, audio_rows = self._denoise(
@@ -4806,6 +4827,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         keyframe_anchors: Sequence[str] = (),
         lowres_condition_rows: torch.Tensor | None = None,
         lowres_job: tuple[MiniMaxH3PackedSequence, dict] | None = None,
+        lowres_noise: Future | None = None,
         *,
         stage: tuple[int, int, int] | str | None,
     ) -> tuple[torch.Tensor, torch.Tensor, MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
@@ -4815,11 +4837,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         The video's last low-res step lands on its clean estimate, which is upscaled and re-noised to the sigma of
         the next step; the audio rows keep stepping through their own schedule, whatever the video's resolution.
         A start or last frame job runs the stage on its `lowres_condition_rows`, the frames encoded at the low
-        size, and gets its full-resolution condition rows back untouched. A `ref2va` request runs it on its
-        `lowres_job`, the stage's layout and the block list of its forwards: its soundtrack rows have no size and
-        ride through as they are. Any other request with condition rows (`ref2va` with a free picture or a video,
-        a frame job that did not ask for the stage itself) is returned as it came, with the log line of a stage
-        that does not run.
+        size, and gets its full-resolution condition rows back untouched; its `lowres_noise` is the stage's start
+        rows, cut from the request's noise on a host thread, where any other request cuts them here. A `ref2va`
+        request runs it on its `lowres_job`, the stage's layout and the block list of its forwards: its soundtrack
+        rows have no size and ride through as they are. Any other request with condition rows (`ref2va` with a free
+        picture or a video, a frame job that did not ask for the stage itself) is returned as it came, with the log
+        line of a stage that does not run.
         """
         if isinstance(stage, str):
             self._log(self._no_lowres(num_latent_frames, latent_height, latent_width, stage))
@@ -4851,7 +4874,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         else:
             lowres_layout, job = lowres_job
-        lowres_rows = lowres_noise_rows(video_rows[num_cond:], *video_shape)
+        lowres_rows = lowres_noise.result() if lowres_noise else lowres_noise_rows(video_rows[num_cond:], *video_shape)
         if num_cond:
             assert lowres_condition_rows.shape[0] == lowres_layout.num_condition_video_rows, (
                 f"{lowres_condition_rows.shape[0]} low-res conditioning rows but the low-res layout expects "
