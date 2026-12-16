@@ -36,9 +36,10 @@ using namespace ckernel::math;
  * @param replay_start_idx: First replay-buffer slot to issue; init records it from @ref _llk_math_matmul_execution_geometry_ (0 for 32x32 and 2x).
  * @param replay_len: Number of MVMULs to issue from the replay buffer before the closing MVMUL.
  * @note Call @ref _llk_math_matmul_init_no_mop_ with matching template args first this replays the buffer and addrmod slots it programmed.
+ * @note Always inlined, so a compile-time window issues an immediate REPLAY.
  */
 template <bool ENABLE_2X_FORMAT = false>
-inline void _llk_math_matmul_run_no_mop_(
+TT_ALWAYS_INLINE void _llk_math_matmul_run_no_mop_(
     const MathFidelitySchedule fidelity, const bool reuse_a, const std::uint32_t replay_start_idx, const std::uint32_t replay_len)
 {
     constexpr std::uint8_t fidelity_phase_completion_addr_mod = ADDR_MOD_4;
@@ -66,6 +67,12 @@ inline void _llk_math_matmul_run_no_mop_(
     }
 }
 
+// Packing of ckernel::trisc::matmul_no_mop_replay_window: replay_len in the low bits, replay_start_idx above it.
+constexpr std::uint32_t MATMUL_NO_MOP_REPLAY_LEN_BITS = 8;
+constexpr std::uint32_t MATMUL_NO_MOP_REPLAY_LEN_MASK = (1U << MATMUL_NO_MOP_REPLAY_LEN_BITS) - 1;
+// Full 32x32 tiles and 2x replay the image from its first slot.
+constexpr std::uint32_t MATMUL_NO_MOP_FULL_TILE_REPLAY_START_IDX = 0;
+
 /**
  * @brief Packs a replay window as init records it in ckernel::trisc::matmul_no_mop_replay_window.
  *
@@ -74,7 +81,45 @@ inline void _llk_math_matmul_run_no_mop_(
  */
 constexpr std::uint32_t _llk_math_matmul_no_mop_replay_window_(const std::uint32_t replay_start_idx, const std::uint32_t replay_len)
 {
-    return (replay_start_idx << 8) | replay_len;
+    return (replay_start_idx << MATMUL_NO_MOP_REPLAY_LEN_BITS) | replay_len;
+}
+
+/// @brief First replay-buffer slot of a window packed by @ref _llk_math_matmul_no_mop_replay_window_.
+constexpr std::uint32_t _llk_math_matmul_no_mop_replay_start_(const std::uint32_t replay_window)
+{
+    return replay_window >> MATMUL_NO_MOP_REPLAY_LEN_BITS;
+}
+
+/// @brief Replay length of a window packed by @ref _llk_math_matmul_no_mop_replay_window_.
+constexpr std::uint32_t _llk_math_matmul_no_mop_replay_len_(const std::uint32_t replay_window)
+{
+    return replay_window & MATMUL_NO_MOP_REPLAY_LEN_MASK;
+}
+
+/**
+ * @brief Replay window that @ref _llk_math_matmul_execution_geometry_ derives for a shape pair, packed.
+ *
+ * @param src_b_shape: Input 0/SrcB tile shape.
+ * @param src_a_shape: Input 1/SrcA tile shape.
+ * @note Costs the geometry's multiplies unless the shapes are compile-time constants.
+ */
+inline std::uint32_t _llk_math_matmul_no_mop_shape_replay_window_(const TensorShape src_b_shape, const TensorShape src_a_shape)
+{
+    // ct_dim and rt_dim do not affect the replay window.
+    const _llk_math_matmul_execution_geometry_t geometry = _llk_math_matmul_execution_geometry_(1, 1, src_b_shape, src_a_shape);
+    return _llk_math_matmul_no_mop_replay_window_(geometry.replay_start_idx, geometry.replay_len);
+}
+
+/**
+ * @brief True when every shape field the replay window depends on is a compile-time constant.
+ *
+ * Speed-of-light builds and the fuser pass constant shapes; there the geometry folds to an immediate REPLAY.
+ * Resolved at compile time, so it costs nothing at runtime.
+ */
+TT_ALWAYS_INLINE bool _llk_math_matmul_no_mop_shapes_are_constant_(const TensorShape src_b_shape, const TensorShape src_a_shape)
+{
+    return __builtin_constant_p(src_b_shape.face_r_dim) && __builtin_constant_p(src_b_shape.num_faces_r_dim) &&
+           __builtin_constant_p(src_b_shape.num_faces_c_dim) && __builtin_constant_p(src_a_shape.num_faces_c_dim);
 }
 
 /**
@@ -130,6 +175,9 @@ inline void _llk_math_matmul_init_no_mop_(
     const std::uint32_t mvmuls_per_k_face       = geometry.dst_rows_per_tile / ELTWISE_MATH_ROWS;
     const std::uint32_t replay_len              = (geometry.has_next_k_face ? 2 * mvmuls_per_k_face : mvmuls_per_k_face) - 1;
     ckernel::trisc::matmul_no_mop_replay_window = _llk_math_matmul_no_mop_replay_window_(FULL_TILE_MVMULS_PER_K_FACE - mvmuls_per_k_face, replay_len);
+    LLK_ASSERT(
+        ckernel::trisc::matmul_no_mop_replay_window == _llk_math_matmul_no_mop_replay_window_(geometry.replay_start_idx, geometry.replay_len),
+        "no-mop matmul replay window must match the geometry's");
 
     _reset_counters_<p_setrwc::SET_ABD_F>();
 }
@@ -143,11 +191,11 @@ inline void _llk_math_matmul_init_no_mop_(
  * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
  * @param replay_start_idx: First replay-buffer slot to issue.
  * @param replay_len: Number of MVMULs to issue from the replay buffer before the closing MVMUL.
- * @note Inlined into both branches of @ref _llk_math_matmul_block_no_mop_, so a compile-time window
+ * @note Inlined into each branch of @ref _llk_math_matmul_block_no_mop_, so a compile-time window
  *       issues an immediate REPLAY.
  */
 template <bool ENABLE_2X_FORMAT>
-__attribute__((always_inline)) inline void _llk_math_matmul_block_no_mop_issue_(
+TT_ALWAYS_INLINE void _llk_math_matmul_block_no_mop_issue_(
     const MathFidelitySchedule fidelity,
     const std::uint8_t ct_dim,
     const std::uint8_t rt_dim,
@@ -215,7 +263,8 @@ __attribute__((always_inline)) inline void _llk_math_matmul_block_no_mop_issue_(
  * @param src_b_format: Effective SrcB register format (input 0).
  * @param ct_dim: Number of tiles in the column dimension for a matrix multiply
  * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
- * @param src_b_shape: Input 0/SrcB tile shape; Must match the shape passed to init, which derives the replay window from it.
+ * @param src_b_shape: Input 0/SrcB tile shape; Must match the shape passed to init. Compile-time shapes give the replay
+ *        window directly; runtime shapes use the window init recorded.
  * @param src_a_shape: Input 1/SrcA tile shape; Must match the shape passed to init.
  * @note Call @ref _llk_math_matmul_init_no_mop_ with matching template args, source formats and shapes before this function.
  */
@@ -228,21 +277,38 @@ inline void _llk_math_matmul_block_no_mop_(
     const TensorShape src_b_shape,
     const TensorShape src_a_shape)
 {
-    // Init recorded the replay window for these shapes.
-    (void)src_b_shape;
-    (void)src_a_shape;
-    // 2x keeps its fixed full-tile image; other formats replay only the MVMULs this shape needs.
     constexpr std::uint32_t replay_buf_len = _llk_math_matmul_replay_buf_len_<ENABLE_2X_FORMAT>();
     const auto fidelity                    = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
-    const std::uint32_t replay_window      = ENABLE_2X_FORMAT ? 0 : ckernel::trisc::matmul_no_mop_replay_window;
-    // Full 32x32 tiles replay the whole image, so issue that window as an immediate REPLAY. A runtime
-    // REPLAY costs the math RISC more per tile, which blocks of up to four tiles cannot hide behind their MVMULs.
-    if (ENABLE_2X_FORMAT || replay_window == _llk_math_matmul_no_mop_replay_window_(0, replay_buf_len))
+    if constexpr (ENABLE_2X_FORMAT)
     {
-        _llk_math_matmul_block_no_mop_issue_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim, 0, replay_buf_len);
+        // 2x keeps its fixed full-tile image.
+        _llk_math_matmul_block_no_mop_issue_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim, MATMUL_NO_MOP_FULL_TILE_REPLAY_START_IDX, replay_buf_len);
     }
     else
     {
-        _llk_math_matmul_block_no_mop_issue_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim, replay_window >> 8, replay_window & 0xFF);
+        // Other formats replay only the MVMULs this shape needs.
+        constexpr std::uint32_t full_tile_replay_window = _llk_math_matmul_no_mop_replay_window_(MATMUL_NO_MOP_FULL_TILE_REPLAY_START_IDX, replay_buf_len);
+        std::uint32_t replay_window;
+        if (_llk_math_matmul_no_mop_shapes_are_constant_(src_b_shape, src_a_shape))
+        {
+            replay_window = _llk_math_matmul_no_mop_shape_replay_window_(src_b_shape, src_a_shape);
+        }
+        else
+        {
+            // Init recorded the window: deriving it here costs the math RISC about 45 cycles per call. No assert
+            // re-derives it either: Quasar perf builds keep asserts, so one would put that cost back in every measurement.
+            replay_window = ckernel::trisc::matmul_no_mop_replay_window;
+        }
+        // Full 32x32 tiles replay the whole image, so issue that window as an immediate REPLAY. A runtime
+        // REPLAY costs the math RISC more per tile, which blocks of up to four tiles cannot hide behind their MVMULs.
+        if (replay_window == full_tile_replay_window)
+        {
+            _llk_math_matmul_block_no_mop_issue_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim, MATMUL_NO_MOP_FULL_TILE_REPLAY_START_IDX, replay_buf_len);
+        }
+        else
+        {
+            _llk_math_matmul_block_no_mop_issue_<ENABLE_2X_FORMAT>(
+                fidelity, ct_dim, rt_dim, _llk_math_matmul_no_mop_replay_start_(replay_window), _llk_math_matmul_no_mop_replay_len_(replay_window));
+        }
     }
 }
