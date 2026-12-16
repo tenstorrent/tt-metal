@@ -83,6 +83,7 @@ constexpr float SOFTPLUS_BF16_H1 = 0.33147416f;
 constexpr float SOFTPLUS_BF16_H2 = -0.229736328125f;    // -941 * 2^-12
 constexpr float SOFTPLUS_BF16_H3 = 0.12548828125f;      // 257 * 2^-11
 constexpr float SOFTPLUS_BF16_H4 = -0.03411865234375f;  // -559 * 2^-14
+constexpr std::uint32_t SOFTPLUS_ONE_BITS = 0x3F800000u;
 
 // BF16: u = 2^(y-127), y = max(127 - a/ln2, 0), i.e. exp(-a) for a >= 0.
 // k = trunc(y), f = y - k in [0, 1), p(f) ~ 2^f in [1, 2), u = setexp(p(f), k).
@@ -315,7 +316,7 @@ sfpi_inline void calculate_softplus(std::uint32_t beta, std::uint32_t beta_recip
             _calculate_softplus_body_<is_fp32_dest_acc_en>(beta_f, beta_reciprocal_f, threshold_f);
         }
     } else {
-        if (beta == 0x3F800000u && beta_reciprocal == 0x3F800000u) {
+        if (beta == SOFTPLUS_ONE_BITS && beta_reciprocal == SOFTPLUS_ONE_BITS) {
 #pragma GCC unroll 4
             for (int d = 0; d < ITERATIONS / 2; d++) {
                 softplus_bf16_two_rows<true /*UNIT_BETA*/>(beta_f, beta_reciprocal_f, threshold_f);
