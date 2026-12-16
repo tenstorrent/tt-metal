@@ -26,7 +26,6 @@ from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     CLIP_FLOOR,
     MESH,
-    MESH_REFINER,
     PROMPT,
     PROMPT2,
     SEED,
@@ -110,10 +109,12 @@ def test_preview_step_time(mesh_device):
     logger.info(f"FULL SIZE STEP {json.dumps(summary)}")
 
 
-@MESH_REFINER
+@MESH_PRODUCTION
 @pytest.mark.timeout(1200)
-def test_refiner_pass_time(mesh_device):
-    pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
+@pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
+def test_refiner_pass_time(mesh_device, low_precision):
+    tag = "low_precision" if low_precision else "lossless"
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), low_precision=low_precision)
     pipe.load_refiner(os.environ.get("MAGI2_REFINER_CACHE"))
     model, cfg = pipe.refiner, pipe.config
     (t_len, _, _), _ = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
@@ -142,9 +143,7 @@ def test_refiner_pass_time(mesh_device):
         assert all(torch.isfinite(o).all() for o in passes[-1][1])
         return res
 
-    summary = {"latent_thw": list(thw), "lossless": measure("lossless")}
-    model.set_low_precision()
-    summary["low_precision"] = measure("low_precision")
+    summary = {"latent_thw": list(thw), tag: measure(tag)}
     logger.info(f"REFINER FULL SIZE {json.dumps(summary)}")
 
 

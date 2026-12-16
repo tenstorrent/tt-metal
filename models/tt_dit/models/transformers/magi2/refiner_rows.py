@@ -6,9 +6,9 @@
 
 Every sequence-parallel shard's rows are split over the tensor-parallel devices too (device t of a shard holds its
 rows t * R / tp ...), so the norms, residual adds, swiglu and all linears run on a device's own rows with the full
-weights (replicated, gathered once on device from the checkpoint's TP shards) and no all-reduce. Only attention needs
-heads over TP: q / k / v go row-split -> head-split by one all-to-all each over the TP axis (rows concatenated in
-device order: the shard's row order), the attention output back by one all-to-all.
+weights (replicated, all-gathered on device when the layer runs: RowWeightBuffers) and no all-reduce. Only attention
+needs heads over TP: q / k / v go row-split -> head-split by one all-to-all each over the TP axis (rows concatenated
+in device order: the shard's row order), the attention output back by one all-to-all.
 """
 
 from __future__ import annotations
@@ -138,52 +138,122 @@ def interleave_pairs(w: ttnn.Tensor) -> ttnn.Tensor:
     return out
 
 
-class RowWeights:
-    """One RefinerLayer's weights for the row-split layout, replicated bf16 / bf8 [1, 1, K, N] made on device from
-    the TP shards. Multi-modality layers: K-concatenated [M * K, N] (see `linear`) plus the video block [K, N].
-    The gate linear keeps only its real columns: [K, 32], column h = head h."""
+def _build(layer, sel: ttnn.Tensor):
+    """`layer`'s row-split weights (see RowWeights) one at a time as (name, tensor), made on device from its TP
+    shards; `sel` is the gate's column selection."""
+    att, mlp = layer.attention, layer.mlp
+    lay, m = att.layout, att.num_modality
 
-    def __init__(self, layer):
-        att, mlp = layer.attention, layer.mlp
-        lay = att.layout
-        m = self.m = att.num_modality
-        hq, hkv = att.hq, att.hkv
-        self.heads, self.kv_heads = hq * lay.tp, hkv * lay.tp
-        self.compute = att.linear_qkv.compute
-        self.qkv = _col_full(lay, att.linear_qkv.weight.data, m, [hq * HEAD_DIM, hkv * HEAD_DIM, hkv * HEAD_DIM])
-        gl = att.linear_g.local_out  # hq real gate columns per rank, then zero padding
-        g = _col_full(lay, att.linear_g.weight.data, m, [gl])
-        self.proj = _gather(lay, att.linear_proj.weight.data, 2)
-        half = mlp.up_gate_proj.local_out // 2
-        self.up_gate = _col_full(lay, mlp.up_gate_proj.weight.data, m, [half, half])
-        self.down = _gather(lay, mlp.down_proj.weight.data, 2)
-        if m > 1:
-            g = _kcat(g, m)
-            for name in ("qkv", "proj", "up_gate", "down"):
-                setattr(self, name, _kcat(getattr(self, name), m))
+    def kcat(w: ttnn.Tensor) -> ttnn.Tensor:
+        return _kcat(w, m) if m > 1 else w
+
+    yield "qkv", kcat(_col_full(lay, att.linear_qkv.weight.data, m, [att.hq * HEAD_DIM, att.hkv * HEAD_DIM,
+                                                                     att.hkv * HEAD_DIM]))  # fmt: skip
+    g = kcat(_col_full(lay, att.linear_g.weight.data, m, [att.linear_g.local_out]))
+    yield "g", ttnn.matmul(g, sel, dtype=ttnn.bfloat16, compute_kernel_config=att.compute)
+    ttnn.deallocate(g)
+    yield "proj", kcat(_gather(lay, att.linear_proj.weight.data, 2))
+    half = mlp.up_gate_proj.local_out // 2
+    up_gate = _col_full(lay, mlp.up_gate_proj.weight.data, m, [half, half])
+    if m == 1:
+        il = interleave_pairs(up_gate)
+        ttnn.deallocate(up_gate)
+        up_gate = il
+    yield "up_gate", kcat(up_gate)
+    yield "down", kcat(_gather(lay, mlp.down_proj.weight.data, 2))
+
+
+class RowWeights:
+    """The row-split weights of one RefinerLayer kind (single- or multi-modality), replicated bf16 / bf8 [1, 1, K, N]
+    in one preallocated set. Each weight is all-gathered over TP from the bound layer's K-split shards (see
+    RowWeightBuffers) right before the layer's first matmul with it. The gather writes into the TP peers' sets
+    without waiting for them; a peer's last read of that weight (an earlier layer's) came before an all-to-all this
+    device has since completed, so no peer still reads it. Multi-modality layers: K-concatenated [M * K, N] (see
+    `linear`) plus the video block [K, N]. The gate linear keeps only its real columns: [K, 32], column h = head h."""
+
+    def __init__(self, layer, shards: dict[str, ttnn.Tensor]):
+        att = layer.attention
+        lay = self.layout = att.layout
+        self.m = att.num_modality
+        self.heads, self.kv_heads = att.hq * lay.tp, att.hkv * lay.tp
+        self.full = {}
+        for name, s in shards.items():
+            shape = [1, 1, s.shape[2] * lay.tp, s.shape[3]]
+            self.full[name] = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), s.dtype, ttnn.TILE_LAYOUT,
+                                                             lay.mesh_device, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        self.video = {}  # multi-modality: weight -> its video modality's block
+        if self.m > 1:
+            for name, w in self.full.items():
+                shape = [1, 1, w.shape[2] // self.m, w.shape[3]]
+                self.video[name] = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), w.dtype, ttnn.TILE_LAYOUT,
+                                                                  lay.mesh_device, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        self.shards, self.loaded = None, set()
+
+    def bind(self, layer, shards: dict[str, ttnn.Tensor]) -> None:
+        if shards is not self.shards:
+            self.shards, self.loaded = shards, set()
+        self.compute = layer.attention.linear_qkv.compute
+
+    def weight(self, name: str) -> ttnn.Tensor:
+        """The bound layer's weight `name` (and its video block), gathered on first use."""
+        w = self.full[name]
+        if name not in self.loaded:
+            lay, shard = self.layout, self.shards[name]
+            ccl = lay.ccl_manager
+            ttnn.experimental.all_gather_async(
+                shard, persistent_output_buffer=w, dim=2,
+                multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(lay.tp_axis), num_links=ccl.num_links,
+                topology=ccl.topology, cluster_axis=lay.tp_axis, **ccl.get_ag_hyperparams(shard.shape),
+            )  # fmt: skip
+            if self.m > 1:
+                v = self.video[name]
+                ttnn.slice(w, [0, 0, 0, 0], list(v.shape), output_tensor=v)
+            self.loaded.add(name)
+        return w
+
+
+class RowWeightBuffers:
+    """The refiner layers' row-split weights without a full copy per layer. `prepare` makes every layer's weights
+    once in the row-split layout and keeps on each device only its 1 / tp of the rows (device t of the TP axis: rows
+    t * K / tp ...), freeing the layer's TP shards; a layer about to run gets one RowWeights set per layer kind, into
+    which a plain all-gather of each K-split shard puts the finished weight. The gathers share the compute cores with
+    the layers, so they run in turn."""
+
+    def __init__(self):
+        self.shards = {}  # layer -> {name: K-split shard}
+        self.sets: dict[int, RowWeights] = {}
+
+    def prepare(self, layers) -> None:
+        todo = [layer for layer in layers if layer not in self.shards]
+        if not todo:
+            return
+        att = todo[0].attention
+        lay, hq, gl = att.layout, att.hq, att.linear_g.local_out  # hq real gate columns per rank, then zero padding
         # the gate's real columns by an exact 0/1 selection matmul: column t * gl + j -> head t * hq + j
-        assert self.heads <= TILE, self.heads
+        assert hq * lay.tp <= TILE, hq * lay.tp
         sel = torch.zeros(lay.tp * gl, TILE)
         for t in range(lay.tp):
             for j in range(hq):
                 sel[t * gl + j, t * hq + j] = 1.0
-        s = lay.replicated(sel.view(1, 1, *sel.shape), dtype=ttnn.bfloat16)
-        self.g = ttnn.matmul(g, s, dtype=ttnn.bfloat16, compute_kernel_config=att.compute)
-        ttnn.deallocate(s)
-        ttnn.deallocate(g)
-        if m == 1:
-            il = interleave_pairs(self.up_gate)
-            ttnn.deallocate(self.up_gate)
-            self.up_gate = il
-        self.video = {}  # multi-modality: weight -> its video modality's block
-        if m > 1:
-            for name in ("qkv", "g", "proj", "up_gate", "down"):
-                w = getattr(self, name)
-                self.video[name] = ttnn.slice(w, [0, 0, 0, 0], [1, 1, w.shape[2] // m, w.shape[3]])
+        sel = lay.replicated(sel.view(1, 1, *sel.shape), dtype=ttnn.bfloat16)
+        for layer in todo:
+            shards = self.shards[layer] = {}
+            for name, w in _build(layer, sel):
+                shards[name] = ttnn.mesh_partition(w, 2, cluster_axis=lay.tp_axis)
+                ttnn.deallocate(w)
+            a, p = layer.attention, layer.mlp
+            for lin in (a.linear_qkv, a.linear_g, a.linear_proj, p.up_gate_proj, p.down_proj):
+                ttnn.deallocate(lin.weight.data)
+            m = a.num_modality
+            if m not in self.sets:
+                self.sets[m] = RowWeights(layer, shards)
+        ttnn.deallocate(sel)
 
-    def deallocate(self) -> None:
-        for t in [self.qkv, self.g, self.proj, self.up_gate, self.down, *self.video.values()]:
-            ttnn.deallocate(t)
+    def load(self, layer) -> RowWeights:
+        self.prepare([layer])
+        rw = self.sets[layer.attention.num_modality]
+        rw.bind(layer, self.shards[layer])
+        return rw
 
 
 def linear(rw: RowWeights, name: str, x: ttnn.Tensor, masks, text_rows: list[tuple[int, int]]) -> ttnn.Tensor:
@@ -191,7 +261,7 @@ def linear(rw: RowWeights, name: str, x: ttnn.Tensor, masks, text_rows: list[tup
     `text_rows` (every non-video row of every device) one matmul over the K-concatenated masked input
     [m_0 x | m_1 x | m_2 x] and the stacked weights (each row's sum holds only its modality's products, the others
     exact zeros)."""
-    w = getattr(rw, name)
+    w = rw.weight(name)
     if rw.m == 1:
         return _matmul(x, w, rw.compute)
     mk = list(masks)[: rw.m]
@@ -221,6 +291,7 @@ def up_gate_swiglu(rw: RowWeights, x: ttnn.Tensor) -> ttnn.Tensor:
     """swiglu7(x @ W_up_gate) as one minimal_matmul with the clamped (gpt-oss) SwiGLU fused, single-modality layers:
     the [R, 2 * 11008] product is never written."""
     return ttnn.experimental.minimal_matmul(
-        input_tensor=x, weight_tensor=rw.up_gate, config=_mm_config(_SWIGLU_BLOCKING), compute_kernel_config=rw.compute,
+        input_tensor=x, weight_tensor=rw.weight("up_gate"), config=_mm_config(_SWIGLU_BLOCKING),
+        compute_kernel_config=rw.compute,
         dtype=ttnn.bfloat16, swiglu_mode=ttnn.experimental.SwigluMode.Oai,
     )  # fmt: skip

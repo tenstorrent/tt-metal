@@ -42,7 +42,16 @@ from .layers_magi2 import (
     to_f32,
 )
 from .reference_magi2 import RefinerWindowGeometry
-from .refiner_rows import RowWeights, all_to_all, linear, rs_axes, rs_download, rs_upload, up_gate_swiglu
+from .refiner_rows import (
+    RowWeightBuffers,
+    RowWeights,
+    all_to_all,
+    linear,
+    rs_axes,
+    rs_download,
+    rs_upload,
+    up_gate_swiglu,
+)
 from .rf_kernels import add_sumsq
 from .transformer_magi2 import Magi2PreviewTransformer, PostAdapter, PreAdapter, _safetensors_weight_map, get_coords
 from .window_attention_magi2 import BLOCK, RefinerWindowLayout, refiner_window_attention
@@ -144,22 +153,15 @@ class RefinerMLP(Module):
 class RefinerLayer(Module):
     """`TransformerLayer` (no post norms): h += attention(h); h += mlp(h), on row-split rows."""
 
-    def __init__(self, layout: MeshLayout, layer_idx: int):
+    def __init__(self, layout: MeshLayout, layer_idx: int, row_weights: RowWeightBuffers | None = None):
         super().__init__()
         nm = 3 if layer_idx in MM_LAYERS else 1
         self.attention = RefinerAttention(layout, num_modality=nm)
         self.mlp = RefinerMLP(layout, num_modality=nm)
-        self.row_weights: RowWeights | None = None  # made from the TP shards on first use
-
-    def release_row_weights(self) -> None:
-        if self.row_weights is not None:
-            self.row_weights.deallocate()
-            self.row_weights = None
+        self.row_weights = row_weights or RowWeightBuffers()  # shared by the model's layers
 
     def weights(self) -> RowWeights:
-        if self.row_weights is None:
-            self.row_weights = RowWeights(self)
-        return self.row_weights
+        return self.row_weights.load(self)
 
     def attention_out(self, x: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence) -> ttnn.Tensor:
         """attention(x) bf16 for x [1, 1, R / tp, 4096] row-split (`ss`: see `_norm`)."""
@@ -306,7 +308,8 @@ class Magi2RefinerTransformer(Module):
         super().__init__()
         self.layout = layout
         self.pre_adapter = PreAdapter(layout, width=HIDDEN)
-        self.layers = ModuleList(RefinerLayer(layout, i) for i in range(num_layers))
+        self.row_weights = RowWeightBuffers()
+        self.layers = ModuleList(RefinerLayer(layout, i, self.row_weights) for i in range(num_layers))
         self.post_adapter = PostAdapter(layout, width=HIDDEN)
         self.rope_bands = None  # the checkpoint's pre_adapter.rope.bands, for RefinerSequence
 
@@ -314,6 +317,7 @@ class Magi2RefinerTransformer(Module):
         """The refiner's lossy configuration: the layers' linears at LoFi (fp32 accumulation kept) with bfloat8_b
         weights, the window attention at LoFi with bfloat8_b K / V. Norms, RoPE, residual (fp32) and the adapters stay
         as they are."""
+        assert not self.row_weights.shards, "before the first forward: it converts the TP shards"
         dev = self.layout.mesh_device
         cfg = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.LoFi,
                                                      math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True)  # fmt: skip
@@ -330,7 +334,6 @@ class Magi2RefinerTransformer(Module):
                     lin.weight.data = w
             att.sdpa_compute = sdpa_cfg
             att.kv8 = True
-            layer.release_row_weights()
         logger.info("refiner DiT: low-precision configuration (LoFi, bf8 weights, bf8 attention K / V)")
 
     def sequence(self, video_thw: tuple[int, int, int], n_text: int) -> RefinerSequence:
@@ -381,6 +384,7 @@ class Magi2RefinerTransformer(Module):
 
     def forward(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> torch.Tensor:
         """video_tokens [T*H*W, 48] host fp32 in raster (t, h, w) order -> velocity [T*H*W, 48] fp32 on host."""
+        self.row_weights.prepare(self.layers)
         v = self.pre_adapter.video_embedder(seq.upload_video(video_tokens, self.pre_adapter.channels[0]),
                                             dtype=ttnn.float32)  # fmt: skip
         h = to_bf16(ttnn.add(ttnn.multiply(v, seq.masks[0]), text_rows))  # x.to(params_dtype) after the adapter

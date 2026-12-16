@@ -65,13 +65,6 @@ MESH = pytest.mark.parametrize(
     [pytest.param((4, 8), {**_MESH_PARAMS, "l1_small_size": 32768}, id="4x8")],
     indirect=True,
 )
-# The full-size refiner: no l1_small reservation (sparse_ring_sdpa's K pieces at 65,536 rows per device fit L1 only
-# without it).
-MESH_REFINER = pytest.mark.parametrize(
-    ("mesh_device", "device_params"),
-    [pytest.param((4, 8), {**_MESH_PARAMS, "l1_small_size": 0}, id="4x8")],
-    indirect=True,
-)
 
 
 def output_dir(tmp_path, name: str) -> str:
