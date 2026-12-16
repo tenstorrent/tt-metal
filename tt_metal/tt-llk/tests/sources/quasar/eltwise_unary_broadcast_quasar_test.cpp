@@ -45,6 +45,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ZONE_SCOPED("HW_STARTUP")
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+        if constexpr (unpack_to_dest)
+        {
+            _llk_unpack_dest_init_();
+        }
     }
     {
         START_PERF_MEASURE("INIT")
@@ -73,7 +77,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         if constexpr (unpack_to_dest)
         {
-            _llk_unpack_dest_init_();
             _llk_unpack_unary_broadcast_operands_to_dest_init_<BROADCAST_TYPE>(bfd_unpack, tensor_shape);
         }
         else
