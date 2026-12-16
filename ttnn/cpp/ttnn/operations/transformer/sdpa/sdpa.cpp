@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <mutex>
+#include <tuple>
 #include <utility>
 
 #include "ttnn/operations/transformer/sdpa/sdpa.hpp"
@@ -48,6 +49,47 @@ void warn_ignored_prefill_arguments(
                 "and sub_core_grids (deprecated): it keeps the grid and the optional chunk sizes.");
         });
     }
+}
+
+// SDPAProgramConfig::streaming_fp32_dest asked main's ring joint op for FP32 accumulation. The precision recipes own
+// the numerics, so the option is a numerics request: without precision= it selects the recipe the caller migration
+// gives an FP32-DEST config, ACCURATE at HiFi3 / HiFi4 and BALANCED at HiFi2 / LoFi (compute_kernel_config's fidelity;
+// HiFi2, main's ring joint default, when unset). precision= wins when both are passed.
+std::optional<SDPAPrecision> ring_joint_precision(
+    const MeshDevice& mesh_device,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    const std::optional<ttnn::operations::transformer::SDPAProgramConfig>& program_config,
+    std::optional<SDPAPrecision> precision) {
+    if (!program_config.has_value() || !program_config->streaming_fp32_dest) {
+        return precision;
+    }
+    static std::once_flag streaming_once;
+    if (precision.has_value()) {
+        std::call_once(streaming_once, [] {
+            log_warning(
+                tt::LogOp,
+                "ring_joint_scaled_dot_product_attention ignores SDPAProgramConfig streaming_fp32_dest (deprecated): "
+                "precision= sets the numerics.");
+        });
+        return precision;
+    }
+    const auto arch = mesh_device.arch();
+    const tt::tt_metal::MathFidelity fidelity = std::get<0>(ttnn::get_compute_kernel_config_args(
+        arch,
+        ttnn::init_device_compute_kernel_config(
+            arch, compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, true, false)));
+    const SDPAPrecision mapped =
+        fidelity == tt::tt_metal::MathFidelity::HiFi4 || fidelity == tt::tt_metal::MathFidelity::HiFi3
+            ? SDPAPrecision::ACCURATE
+            : SDPAPrecision::BALANCED;
+    std::call_once(streaming_once, [mapped] {
+        log_warning(
+            tt::LogOp,
+            "ring_joint_scaled_dot_product_attention: SDPAProgramConfig streaming_fp32_dest is deprecated; it runs the "
+            "{} recipe (FP32 accumulation at the compute config's fidelity). Pass precision= instead.",
+            mapped == SDPAPrecision::ACCURATE ? "ACCURATE" : "BALANCED");
+    });
+    return mapped;
 }
 
 std::optional<ttnn::Tensor> drop_if_empty(const std::optional<ttnn::Tensor>& t) {
@@ -293,6 +335,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
     bool v_heads_in_row,
     std::optional<operations::transformer::SDPAPrecision> precision) {
     warn_ignored_prefill_arguments(compute_kernel_config, program_config);
+    precision = ring_joint_precision(mesh_device, compute_kernel_config, program_config, precision);
     // Normalize empty joints to nullopt (see drop_if_empty).
     const std::optional<ttnn::Tensor> joint_q = drop_if_empty(joint_tensor_q);
     const std::optional<ttnn::Tensor> joint_k = drop_if_empty(joint_tensor_k);
