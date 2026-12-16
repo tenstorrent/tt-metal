@@ -124,11 +124,11 @@
         "8kw": {
           "@2k": {
             "throughput_tok_s": 83892,
-            "chunk_time_ms": 219
+            "chunk_time_ms": 207
           },
           "@50k": {
             "throughput_tok_s": 77264,
-            "ttft_s": 0.85,
+            "ttft_s": 0.81,
             "chunk_time_ms": 238
           },
           "@100k": {
@@ -198,12 +198,12 @@
           "@100k": {
             "throughput_tok_s": 82996,
             "ttft_s": 1.76,
-            "chunk_time_ms": 220
+            "chunk_time_ms": 203
           },
           "@252k": {
             "throughput_tok_s": 70890,
             "ttft_s": 3.95,
-            "chunk_time_ms": 243
+            "chunk_time_ms": 229
           },
           "@510k": {
             "throughput_tok_s": 62920,
@@ -921,7 +921,7 @@
           "@252k": {
             "throughput_tok_s": 61655,
             "ttft_s": 4.24,
-            "chunk_time_ms": 80
+            "chunk_time_ms": 76
           },
           "@512k": {
             "throughput_tok_s": 55856,
@@ -931,7 +931,7 @@
           "@1M": {
             "throughput_tok_s": 47492,
             "ttft_s": 18.34,
-            "chunk_time_ms": 102
+            "chunk_time_ms": 96
           }
         }
       },

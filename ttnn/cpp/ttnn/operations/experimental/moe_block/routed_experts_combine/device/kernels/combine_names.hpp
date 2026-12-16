@@ -32,7 +32,7 @@
 //   credits_received_offset, rows_sent_offset, credits_to_return_offset, misc_words_offset, row_headers_offset,
 //   rings_offset, ring_layouts_received_offset, ring_layouts_to_forward_offset, rows_sent_at_call_start_offset:
 //                                          | the state layout (combine_state_layout)
-//   return_credits_after_rows              | rows consumed from a source before its credits go back
+//   return_credits_after_rows              | pending credits that trigger a snapshot to the source
 //   idle_snapshot_rows / _age_cycles       | idle: credits go back after that many rows, or when the last snapshot is
 //                                          |   that many cycles old
 //   barrier_call_slot                      | the RISC's call-count slot of the zero gate's barrier
@@ -52,6 +52,7 @@ namespace combine_names {
 // ---- the combine's options (combine_options.hpp) ----
 inline constexpr const char* kAccumulatorsOnPorts = "accumulators_on_ports";
 inline constexpr const char* kPerChipAccumulatorTable = "per_chip_accumulator_table";
+inline constexpr const char* kEarlyRingCredits = "early_ring_credits";
 inline constexpr const char* kSharedLanding = "shared_landing";
 inline constexpr const char* kSharedLandingGrantsPerSource = "shared_landing_grants_per_source";
 inline constexpr const char* kSharedLandingGrantIdsOffset = "shared_landing_grant_ids_offset";
