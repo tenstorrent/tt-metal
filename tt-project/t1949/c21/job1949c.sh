@@ -15,7 +15,7 @@
 # Ends 0 when done, 7 when stopped on time or a process did not start for time (the next tag goes on), 75 when nothing was
 # opened, 6 on a failure. No reset, no chip write, no sudo; only this job's own child pid is ever signalled.
 set -uo pipefail
-LABEL=${1:?label}; MODE=${2:?run, warm or check}; PROCS=${3:?processes joined by +}; PLAN=${4:-w+w+a+a+a+a+a+a+b}
+LABEL=${1:?label}; MODE=${2:?run, warm or check}; PROCS=${3:?processes joined by +}; PLAN=${4:-w+w+a+a+a+a+a+a+b}; FWD=${5:-8}
 T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t1949; S=$T/t1946; BK=91b739f8f40b; TREE=c43101b15110
 B=$T/build-$BK; W=$T/tree-$TREE; IN=$S/in; JOB=${BROKER_JOB_TAG:-run}; JIT=$S/cache/jit-$BK
 LEAF=$T/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
@@ -29,6 +29,7 @@ caught() {  # caught <pid> <mask>: does the driver catch that signal now (SigCgt
 nap() { sleep $1 & wait $!; }   # a trapped signal ends the wait at once
 case $LABEL in ''|*[!a-z0-9-]*) echo "label: a-z, 0-9 and -"; exit 75 ;; esac
 case $MODE in run|warm|check) ;; *) echo "mode: run, warm or check"; exit 75 ;; esac
+case $FWD in 8) WM=warm; PER=240 ;; 4) WM=warm4; PER=200 ;; *) echo "forwards: 4 or 8"; exit 75 ;; esac
 case $PLAN in ''|*[!abrw+]*) echo "plan: letters w, a, b, r joined by +"; exit 75 ;; esac
 for P in ${PROCS//+/ }; do case $P in plain|voice8|voice) ;; *) echo "process: plain, voice8 or voice"; exit 75 ;; esac; done
 needs() {
@@ -71,12 +72,12 @@ left=$((DL - $(date +%s)))
 [ $left -ge 200 ] || { say "only $left s to the deadline; nothing opened"; end "STOPPED too little time" 75; }
 cd $Q/cwd || end "FAILED no cwd" 75
 clk() { cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | sed -n '1p;$p' | tr '\n' ' '; }
-say "start $JOB: label $LABEL, $MODE $PROCS, plan $PLAN, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), build $BK, load $(cut -d' ' -f1-3 /proc/loadavg), chip clock min max $(clk), kernels $(du -sm $JIT 2> /dev/null | cut -f1) MB, quiet ${QUIET_SH:+on}${QUIET_SH:-off}"
+say "start $JOB: label $LABEL, $MODE $PROCS, plan $PLAN, $FWD forwards, $left s to the deadline, tree $(cut -c1-12 $W/COMMIT), build $BK, load $(cut -d' ' -f1-3 /proc/loadavg), chip clock min max $(clk), kernels $(du -sm $JIT 2> /dev/null | cut -f1) MB, quiet ${QUIET_SH:+on}${QUIET_SH:-off}"
 errs() { grep -anE 'Error|Traceback|FAILED|TT_FATAL|TT_THROW|refus' $1 | head -n 3 | cut -c1-300; }
 
 run_one() {  # run_one <process> <deadline> <plan with commas>: 0 done, 7 stopped on time, 6 failed
   local P=$1 PDL=$2 plan=$3 proc arms shard ROOT DRV rc passed d t0 pleft
-  case $P in plain) proc=plain; arms=p1; shard=0 ;; voice8) proc=voice; arms=v18; shard=1 ;; *) proc=voice; arms=v1; shard=0 ;; esac
+  case $P in plain) proc=plain; arms=p1; [ $FWD = 4 ] && arms=p1,p1s; shard=0 ;; voice8) proc=voice; arms=v18; shard=1 ;; *) proc=voice; arms=v1; shard=0 ;; esac
   ROOT=$Q/out/$JOB/$P; mkdir -p $ROOT || return 6
   STOPF=$ROOT/stop; rm -f $STOPF $ROOT/stopped $ROOT/done
   DRV=$Q/job/run_${JOB}_$P.py; cp $Q/job/drive1949.py $DRV || return 6
@@ -91,7 +92,7 @@ run_one() {  # run_one <process> <deadline> <plan with commas>: 0 done, 7 stoppe
     MINIMAX_H3_MODEL_PATH=$T/models-t1946/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
     MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 H3_SOL_ATTN=0 MINIMAX_H3_AUDIO_T_SHARD=$shard \
     T1949_ROOT=$ROOT T1949_ARMS=$arms T1949_PROC=$proc T1949_DEADLINE=$PDL T1949_PLAN=$plan T1949_IN=$IN/scene-vd \
-    T1949_VOICE=$IN/voiceB-ref.wav T1949_SEEDS=42,43,44 T1949_PROMPT=$Q/job/prompt-long.txt T1949_RUNG=79872 "${EXTRA[@]}" \
+    T1949_VOICE=$IN/voiceB-ref.wav T1949_SEEDS=42,43,44 T1949_PROMPT=$Q/job/prompt-long.txt T1949_RUNG=79872 T1949_FORWARDS=$FWD "${EXTRA[@]}" \
     nice -n 5 $T/venv/bin/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider --timeout=$((DL - t0 + 45)) \
     "$DRV" -k test_t1949 > $J/$P.log 2>&1 &
   PID=$!   # env execs nice, nice execs python: $! is the driver itself
@@ -122,14 +123,14 @@ PL=(${PROCS//+/ }); n=${#PL[@]}; i=0; open=; NEED=330; TOOK=0
 for P in "${PL[@]}"; do
   i=$((i + 1)); rest=$((n - i)); now=$(date +%s); left=$((DL - now))
   if [ $MODE = warm ]; then
-    [ -e $Q/warm-$P.ok ] && { say "warm $P: done by an earlier job"; continue; }
+    [ -e $Q/$WM-$P.ok ] && { say "warm $P: done by an earlier job"; continue; }
     # a cold first clip compiles about 240 s: a process starts only with the time a cold one needs, or what the last one took + 60 s
     [ $left -ge $NEED ] || { say "warm $P: only $left s left, $NEED s needed; the next job takes it"; open=1; break; }
     run_one $P $DL w; r=$?
-    [ $r = 0 ] && { date +%s > $Q/warm-$P.ok; NEED=$((TOOK + 60)); [ $NEED -lt 150 ] && NEED=150; [ $NEED -gt 330 ] && NEED=330; }
+    [ $r = 0 ] && { date +%s > $Q/$WM-$P.ok; NEED=$((TOOK + 60)); [ $NEED -lt 150 ] && NEED=150; [ $NEED -gt 330 ] && NEED=330; }
   else
     [ $left -ge 150 ] || { say "$P: only $left s left; the next job takes it"; open=1; break; }
-    PDL=$((DL - rest * 240)); [ $((PDL - now)) -ge 150 ] || PDL=$((now + left / (rest + 1)))
+    PDL=$((DL - rest * PER)); [ $((PDL - now)) -ge 150 ] || PDL=$((now + left / (rest + 1)))
     plan=${PLAN//+/,}; [ $P = plain ] && plan=${plan//,b/}
     run_one $P $PDL $plan; r=$?
   fi

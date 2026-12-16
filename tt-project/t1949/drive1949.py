@@ -49,8 +49,13 @@ FRAMES, H, W = 243, 768, 1344
 
 K = "MINIMAX_H3_"
 # arm: (num_inference_steps, per-request keys); a key an arm does not name is removed before its clip.
-ONE_PASS = (9, {K + "PROMPT_KEYFRAMES": "1"})
-ARMS = {"p1": ONE_PASS, "p1s": ONE_PASS, "v1": ONE_PASS, "v18": ONE_PASS}  # p1s: the scene's own short prompt
+FWD = int(os.environ.get("T1949_FORWARDS") or 8)  # 8: task 1946's form; 4: serving's "high" recipe (order 6525)
+assert FWD in (4, 8), FWD
+ONE_PASS = (FWD + 1, {K + "PROMPT_KEYFRAMES": "1"})
+# serving's request_env (sulphur ltx_server/h3.py: job_steps = forwards + 1; LOWRES_OFF_CELLS): a start-picture job
+# (kind "image") at 4 forwards also sends MINIMAX_H3_LOWRES_STEPS=0; a reference job (kind "ref2v") does not.
+PLAIN = (FWD + 1, {**ONE_PASS[1], **({K + "LOWRES_STEPS": "0"} if FWD == 4 else {})})
+ARMS = {"p1": PLAIN, "p1s": PLAIN, "v1": ONE_PASS, "v18": ONE_PASS}  # p1s: the scene's own short prompt
 RUNG = {"p1s": 77824}  # the padded rows an arm must land on; the others: T1949_RUNG (served prompts, 79872)
 SEED0 = {"w": 40, "a": 42, "b": 52, "r": 56}  # six a clips take 42-47
 DECODES, SHORT = [], []
