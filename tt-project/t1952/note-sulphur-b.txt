@@ -20,3 +20,5 @@ How the tree loads it:
 - My jobs ran with H3_SOL_ATTN=0, MINIMAX_H3_DYNAMIC_LENGTH=0, LTX_TRACED=1, MINIMAX_H3_SAMPLER=lcm and MINIMAX_H3_PROMPT_KEYFRAMES=1.
 
 [Authored by AI]
+
+(The text above is as sent at 03:47 PST. Its 'softer by frame 24' was withdrawn by a second note at 04:22 PST: note-sulphur-c.txt.)

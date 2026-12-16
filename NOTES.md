@@ -335,8 +335,14 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
     flicker 0.45 / 0.63 / 0.87 against 1.00 / 0.97 / 1.00
   - plain woman, split: sharpness at frame 24 1.57 / 1.62 / 1.59 against 1.53 / 1.57 / 1.55; still flicker 0.18 / 0.18 / 0.20
     against 0.20 / 0.25 / 0.24; luma within 0.5 grey levels on both.
-  Read: on the streamer scene the card's file is softer by frame 24 and flickers less on still pixels (whether softer
-  means blur or more motion was not looked at by eye); the plain scene is equal.
+  Read (corrected 04:21 PST, order of message id 6556; 'softer' is withdrawn, the rows above stay as measured): on the
+  streamer scene the card's file has the lower whole-frame sharpness at frame 24 because its arms already move there
+  (motion blur on the sleeves and hands), where the hybrid still holds the start pose; face, hair, eyes and teeth are
+  equally sharp on both at frames 24 and 120, frame 230 is equal. Seen on 3 of 3 seeds, split and one pass 4 forwards
+  (section "Motion or blur" below). The owner's agent's read of seed 42, split: 'The face, hair, eyes and teeth are
+  about equally sharp on both at frame 24 and 120. What the card's file has at frame 24 is a hand already raised and
+  moving across the frame with motion blur, where the hybrid still holds the start pose.' The lower still-pixel flicker
+  and the 2 grey levels at frame 24 were not split from the pose change. The plain scene is equal.
 - Verdict against the line written first: no arm passes. The streamer scene is lost (0.13 or less) on both files at
   one pass 4 and 8 forwards and in the split. The card's file lifts the plain control (+0.15 in the split) and the
   described-speaker scene (split mean 0.08 to 0.19; one pass 8 forwards 0.07 to 0.32, 2 of 3 seeds over 0.30).
@@ -370,3 +376,31 @@ Exact next step (wake): `ttp detach --check .../runs/7850/t1952-wer.rc`; read `o
 `done` (outcome shelved, `no_push`): no arm passes, nothing landed, the proposal rows and options. If the job failed:
 quote its last 20 log lines, rerun the same command (it skips finished specs), or hand off the rows without word errors
 with a follow-up.
+
+## Motion or blur (run 7862, 04:22 PST 12-16; order of message id 6556)
+
+- Order (the owner's agent): withdraw 'softer' for the card's file on the streamer scene, check seeds 43 and 44 and the
+  one-pass 4-forward pair as it checked seed 42 of the split, one sheet, a face-window sharpness number per seed and
+  frame, the result in the options table. Clips on record only, no device job.
+- Script: `tt-project/t1952/face1952.py` (Haar face box per frame, square of 1.5 x the box, `lap` of
+  h3_clip_measures.py on the raw export; moved share = |luma change| > 16 against frame 0). Run with fasth3-cpu.
+- Sheet: `/home/smarton/fasth3/private/voice-ref2va-motion-or-blur/` (index.html, read.txt, table.txt, rows.jsonl,
+  face-*.png, frames-*.png; hybrid left, card's file right, seeds 42-44, split and one pass 4 forwards).
+- Result: MOTION, not a softer picture, 3 of 3 seeds in both forms. At frame 24 the card's file already has its arms up
+  or moving with motion blur (42 forearms raised; 43 hands beside the shoulders in the split, fists at the chest in one
+  pass; 44 forearms at the chest), the hybrid has them down as in the start picture. Face, hair, eyes, teeth equally
+  sharp at frames 24 and 120; frame 230 equal. Agrees with the owner's agent's seed 42 read.
+- Face window, share of the clip's own frame 0, hybrid / card, seeds 42 / 43 / 44:
+  split frame 24 0.92/1.01, 0.98/1.02, 0.93/0.94; frame 120 0.93/0.96, 0.81/0.98, 0.86/0.83; frame 230 1.19/1.17,
+  1.20/1.19, 1.26/1.23. One pass frame 24 0.93/1.01, 0.90/0.98, 0.97/1.01; frame 120 0.85/0.93, 0.87/0.90, 0.83/0.86;
+  frame 230 1.16/1.26, 1.15/1.19, 1.24/1.20.
+  Whole frame at 24: split 0.94/0.64, 0.92/0.64, 0.98/0.68; one pass 0.90/0.67, 0.86/0.63, 0.82/0.73. At frame 120
+  (both move their arms) the card's file is the higher one on every seed. Moved by frame 24: split 0.084/0.134,
+  0.088/0.149, 0.093/0.121; one pass 0.063/0.150, 0.094/0.133, 0.096/0.112.
+- Not covered: one scene, one voice; the lower still-pixel flicker and the 2 grey levels at frame 24 were not split
+  from the pose change.
+- Sent: `ttp note` "ROWS motion or blur" (posted 04:21 PST; its text says 04:27 PST, a slip of mine); correction to sulphur 7ddd74e3241c26a2 (04:22 PST, text in
+  `tt-project/t1952/note-sulphur-c.txt`: drop 'softer', no change asked). 'Softer' withdrawn in the 03:50 PST read
+  above and in `tt-project/t1952/rows-3c.txt` (read line and option 1).
+- Still open in this run: word errors (job `t1952-wer` of run 7850, starts 04:30 PST), ROWS step 3d, ledger entry
+  10983, the hand-off (done, shelved, no_push) with the proposal and the options table.

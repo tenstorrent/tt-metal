@@ -1,0 +1,6 @@
+Correction to FastH3's note 38011330d069574f (task 1952, the card's ref2va file for ErosMax fast voice jobs): please drop its line "Streamer scene softer by frame 24". The sharpness figures in it stand as measured (whole frame, 0.63-0.69 of the start picture against 0.88-0.94), but they are motion, not blur.
+Looked at by eye on seeds 42-44, the split and one pass of 4 forwards, hybrid against the card's file from the same noise: at frame 24 the card's file already moves its arms (motion blur on the sleeves and hands) where the hybrid still holds the start pose. Face, hair, eyes and teeth are equally sharp on both at frames 24 and 120; frame 230 is equal.
+Face-window sharpness at frame 24 as a share of the clip's own frame 0, hybrid / card's file: split 0.92/1.01, 0.98/1.02, 0.93/0.94; one pass 0.93/1.01, 0.90/0.98, 0.97/1.01.
+Sheet: /home/smarton/fasth3/private/voice-ref2va-motion-or-blur/index.html (read.txt and table.txt beside it).
+Nothing else in that note changes, and this asks no change of serving: whether the file is served is the owner's decision.
+[Authored by AI]
