@@ -122,9 +122,24 @@ class MoEBlockPacking:
         pass
 
 
-def _combine_config(opts: "MoEBlockFfnOptions"):
-    """The combine's CombineConfig for these options (None: MoEBlock's default)."""
+def _combine_config(opts: "MoEBlockFfnOptions", mesh, dims, chunk, forward_chunks):
+    """Respect explicit placement and apply the measured GLM layout only at medium packed capacities."""
     if opts.combine_landing is None:
+        # On this 4x4 stage, sharing eight port cores raises the accumulator count from 12 to 20.
+        # Larger forwards need the extra injection depth of the default placement.
+        if (
+            opts.combine_snap is None
+            and opts.sp_axis == 0
+            and tuple(mesh.shape) == (4, 4)
+            and (chunk, forward_chunks) in ((5120, 2), (7680, 3), (8192, 4), (9728, 4))
+            and (dims.num_experts, dims.top_k) == (256, 8)
+            and (dims.routed_width, dims.routed_expert_hidden_dim) == (6144, 2048)
+            and ttnn.get_tt_fabric_max_payload_size_bytes() == 6208
+        ):
+            cc = moe_block_utils.CombineConfig()
+            cc.mode = moe_block_utils.CombineMode.AccOnPorts
+            cc.landing = moe_block_utils.CombineLanding.FlatCores
+            return cc
         return None
     landing = {
         "rings": moe_block_utils.CombineLanding.Rings,
@@ -282,7 +297,7 @@ class TtMoEBlockFfn:
                 # (the flat plan's own choices: the gate/up read pieces from its weight block's bytes, the sub-blocks
                 # fitted into the combine's arena)
                 layout=moe_block_utils.FlatLayoutOptions(),
-                combine=_combine_config(opts),
+                combine=_combine_config(opts, self.mesh, self.dims, chunk, int(forward_chunks)),
             )
             logger.info(f"MoE block: {opts}, flat layout {block.expert_kw['layout']}")
             logger.info(

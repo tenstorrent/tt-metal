@@ -57,7 +57,7 @@ With `combine_snap` 0 the sums are fp32 (FP32 L1 accumulation), order-dependent 
 * **Flat expert cores**: run the experts (`flat_routed_expert/README.md`). Their y writers hand each output row to a
   port, or to an accumulator when the token lives on this chip.
 * **Ports**: one per fabric direction and link, next to that link's Ethernet core. A port sends its rows over the
-  fabric to their home chips and returns flow-control messages for the rows its own chip consumed.
+  fabric to their home chips and returns credits or slot grants to source chips.
 * **Accumulators**: A per chip; token t is summed on accumulator t % A. Each has a reader (collects the landed rows),
   a compute kernel (the weighted sum, `kernels/compute/accumulator_compute.cpp`) and a writer (the output rows).
   Every real token gets exactly top_k rows (the router's top-k), so a token is written out as soon as its top_k-th row
@@ -68,8 +68,13 @@ The planner (`combine_auto`) picks the arrangement that fits the L1 the experts 
 
 * accumulators on cores of their own, or on the ports' cores;
 * the landing slots in the accumulators' L1, or in the free L1 of the flat expert cores (`CombineLanding`);
-* flow control by **rings** (each accumulator gives every source chip a ring of slots and returns credits as it
-  consumes them) or by a **shared landing** (each accumulator grants single slots to sources on demand).
+* flow control by **rings** (one dedicated ring per source chip) or by **shared landing** (the accumulator grants
+  individual slots to sources on demand).
+
+On 16 and 32 chips, a dedicated ring of depth `d` starts with `a = min(3, d)` explicit credits and `d - a` implicit
+slots. The accumulator then issues one credit for each of the first `rows - a` rows it consumes. This keeps the
+initial capacity at `d` and the total explicit credit count at `rows`. The source can finish waiting for the last
+credit snapshot while the accumulator consumes the final `a` rows. The accumulator still waits for every row.
 
 ## Compile-time configuration
 
