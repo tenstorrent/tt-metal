@@ -375,6 +375,10 @@ def test_mhc_wrap_real_sublayer(device, T, f_kind):
 
 
 def _v41_check(name, expected, actual):
+    # Blackhole aada8c79ba9 (2026-12-16), one pass of both tests below: 32 synthetic
+    # and 160 native s56320_c5120 chunk_10 tokens, 22 checks. Minimum PCC 0.999997,
+    # maximum NRMSE 0.002842. Transposing comb gives 0.0275/0.0368 NRMSE on the
+    # real attention/FFN streams, so the 0.02 limit catches both orientation errors.
     assert_accurate(
         expected.reshape(1, 1, expected.shape[0], -1),
         ttnn.to_torch(actual),
