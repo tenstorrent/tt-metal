@@ -27,3 +27,7 @@
 - male3 voice is not heard in any arm (woman prompt): control level. Fair read = voice B job, chain1942v (run 7760, log chain.log in data/t1942), waits for a blx04 gap (live stream). Clips land under data/t1942/out/vb/ (check real path); then ECAPA with a RULE addendum for voice B (keeps: span >= ~0.32 and >= 0.20 above twin), rows1942.py prep/table, pic1942.py, ROWS note, box-hours.
 - bg1942 (run 7760): bgstab pairs v1->vs and p83->p32 into data/t1942/rows/bg/bg.jsonl, waits on fasth3-cpu occupancy gate.
 - Still to do: diff videos (t1923/diff1923.sh pattern), sheet under /home/smarton/fasth3/private/, reconcile + gap rows, o951 progress by 22:28 PST then receipt, result.json (no_push, cells plain-split, voice-1pass, voice-split).
+
+## State 21:55 PST 12-15 (run 7765): DONE
+- Voice B job 956 done: vs 8.85 s = p32 8.80 (+0.05), v1 17.63 s vs p83 15.3. Voice not followed in any arm (span 0.0-0.1, male3 same); C not worse than B. Picture rows, bgstab (C/B swim 0.73-0.89), diff videos, sheet done: /home/smarton/fasth3/private/erosmax-fast-voice-split/. ROWS-4 and sulphur update (1884be0e7a1171e5) posted; box-hours added.
+- rows1942.py is voice-B capable (VOICE_NAME, VOICE_DIR, VOICE_WAV); pic/bgstab run with /home/smarton/fasth3/tt-metal/python_env/bin/python (has cv2, PIL, scipy).

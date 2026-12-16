@@ -1,9 +1,10 @@
 # Task 1942 sound rows: voice (v1 one pass, vs split 3+2) beside the plain twins (p83, p32), seeds 42-44.
 #   rows1942.py prep <out dir> <rows dir>   raw tracks -> rows/snd/<tag>.npy (16 kHz mono), rows/pair-*.json, stats.json
 #   (then: rows1886.py ecapa <rows dir> <ecapa model dir>)   rows1942.py table <rows dir>
-# The measure is task 1905's (rows1886 functions, unchanged); the reference is rows/snd/ref-male3.npy.
+# The measure is task 1905's (rows1886 functions, unchanged); the reference is rows/snd/ref-male3 (default; voice B: see below).npy.
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -18,17 +19,23 @@ _spec.loader.exec_module(r86)
 
 SEEDS = (42, 43, 44)
 # arm: (dir, twin arm)
-ARMS = {"v1": ("voice", "p83"), "vs": ("voice", "p32"), "p83": ("plain", None), "p32": ("plain", None)}
+# Voice B job: VOICE_NAME=voiceB VOICE_DIR=voiceB/voice VOICE_WAV=<wav>; the twins stay the plain clips of the plain job.
+VOICE = os.environ.get("VOICE_NAME", "male3")
+VDIR = os.environ.get("VOICE_DIR", "voice/voice")
+ARMS = {"v1": (VDIR, "p83"), "vs": (VDIR, "p32"), "p83": ("plain/plain", None), "p32": ("plain/plain", None)}
 
 
 def prep(out, rows):
     out, rows = Path(out), Path(rows)
     (rows / "snd").mkdir(parents=True, exist_ok=True)
     stats = {}
+    if os.environ.get("VOICE_WAV"):
+        x, rate = r86.load_sound(os.environ["VOICE_WAV"], 32000)
+        np.save(rows / "snd" / f"ref-{VOICE}.npy", r86.to16k(x, rate))
     for arm, (d, twin) in ARMS.items():
         for s in SEEDS:
             tag = f"{arm}-s{s}"
-            raw = out / d / d / f"audio-{tag}.npy"
+            raw = out / d / f"audio-{tag}.npy"
             x, rate = r86.load_sound(raw, 32000)
             st = r86.sound_stats(x, rate)
             np.save(rows / "snd" / f"{tag}.npy", r86.to16k(x, rate))
@@ -39,7 +46,7 @@ def prep(out, rows):
     for tag, st in stats.items():
         arm, s = tag.split("-s")
         twin = ARMS[arm][1]
-        refs = [("male3", "snd/ref-male3.npy")]
+        refs = [(VOICE, f"snd/ref-{VOICE}.npy")]
         if twin:
             refs.append((f"{twin}-s{s}", f"snd/{twin}-s{s}.npy"))
         for name, path in refs:
@@ -60,7 +67,7 @@ def table(rows):
         return (None, None) if not d else (d["span"], d["whole"])
 
     out = [
-        "| clip | seed | voice sent | male3 span / whole | twin span / whole | span minus twin | verdict | level dB | peak | clipped | noise floor dB | speech share |",
+        "| clip | seed | voice sent | voice span / whole | twin span / whole | span minus twin | verdict | level dB | peak | clipped | noise floor dB | speech share |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     verdicts = {}
@@ -68,7 +75,7 @@ def table(rows):
         for s in SEEDS:
             tag = f"{arm}-s{s}"
             st = stats[tag]
-            sp, wh = c(tag, "male3")
+            sp, wh = c(tag, VOICE)
             tsp, twh = c(tag, f"{twin}-s{s}") if twin else (None, None)
             f = lambda v: "-" if v is None else "%.2f" % v  # noqa: E731
             diff = None if sp is None or tsp is None else sp - tsp
@@ -82,7 +89,7 @@ def table(rows):
             else:
                 v = "control"
             out.append(
-                f"| {tag} | {s} | {'male3' if twin else 'none'} | {f(sp)} / {f(wh)} | {f(tsp)} / {f(twh)} | {f(diff)} | {v} "
+                f"| {tag} | {s} | {VOICE if twin else 'none'} | {f(sp)} / {f(wh)} | {f(tsp)} / {f(twh)} | {f(diff)} | {v} "
                 f"| {st['rms_db']} | {st['peak']} | {st['clipped_samples']} | {st['noise_floor_db']} | {st.get('speech_share')} |"
             )
     text = "\n".join(out) + "\n" + json.dumps(verdicts) + "\n"
