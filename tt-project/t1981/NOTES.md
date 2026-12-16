@@ -43,3 +43,11 @@ Write drive1981.py, run1981.sh, blx04-submit.sh, chain, read script; then, once 
   `ttp note "scale: ..."`, then `ttp detach t1981-chain --idle-ok "waits on the blx04 broker" -- bash chain1981.sh`
   with FASTH3_BLX04_DUE=10:15. Job B: v1t arm p31 seed 44 + q7a arm q4 seed 44 (one clip). Job A: base H3 arm full50
   seed 44 (then 42, 43 if the budget allows). Then reads on yyz2-c31u02, pairs, ROWS note, obligation o1043 receipt.
+
+## 09:16 PST: kit written, cache staged, chain launch next
+- Kit in tt-project/t1981/ (drive1981.py, run1981.sh, blx04-submit.sh, env1981.yaml, unset.inc, chain1981.sh), copies in /home/smarton/fasth3/data/t1981/job/.
+- Inputs in /home/smarton/fasth3/data/t1981/in/ (ex4 prompt, first.png, last.png, 1344x768). Clips: 10 s (243 frames), seed 44, first+last pictures, served tree c43101b15110, build 91b739f8f40b.
+- Cache: /home/smarton/fasth3/data/t1981/dit_cache; base H3 and q7a transformer leaves are own reflink copies of sulphur's cache folders (535 and 531 files; nothing of mine can write into serving's cache), other leaves are links to t1936's.
+- Job B (v1t: p31 fast as served, p4 one pass 4; q7a: q4), then job A (base H3 full50: 50 steps, step cache off, no sparse attention; seed 44, then 42 if time), both blx04 broker, 600 s.
+- Outputs: /home/smarton/fasth3/data/t1981/out/<base|v1t|q7a>/audio-<arm>-s<seed>.npy (raw vocoder output), rows.jsonl; chain done marker /home/smarton/fasth3/data/t1981/chain.done; chain log chain-steps.log.
+- Next: `ttp detach t1981-chain --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1981/job/chain1981.sh`; then read script + pair maker (pairs to /home/smarton/fasth3/private/audio-artifacts/model/), Whisper reads on yyz2-c31u02 (t1966 reader), ROWS note, obligation o1043 receipt, result.json.
