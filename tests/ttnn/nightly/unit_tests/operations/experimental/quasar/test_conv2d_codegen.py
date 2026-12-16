@@ -882,6 +882,8 @@ EXPECTED_PLANS = {
         "grid_cores": 32,
         "group_rows": 4,
         "stair": True,
+        "stair_len": 1,
+        "stair_passes": 1,
         "head_wave": True,
     },
     "resnet50_layer3_conv2_full": {
@@ -1067,6 +1069,8 @@ EXPECTED_PLANS = {
         "grid_cores": 32,
         "group_rows": 7,
         "stair": True,
+        "stair_len": 7,
+        "stair_passes": 1,
         "head_wave": True,
     },
     "resnet50_layer2_conv2_b16": {
@@ -1084,6 +1088,8 @@ EXPECTED_PLANS = {
         "grid_cores": 32,
         "group_rows": 14,
         "stair": True,
+        "stair_len": 7,
+        "stair_passes": 2,
         "head_wave": True,
     },
     "resnet50_layer1_conv2_b16": {
@@ -1101,6 +1107,8 @@ EXPECTED_PLANS = {
         "grid_cores": 32,
         "group_rows": 53,
         "stair": True,
+        "stair_len": 7,
+        "stair_passes": 4,
         "head_wave": True,
     },
     "resnet50_layer3_conv3_b16": {
@@ -1764,6 +1772,8 @@ EXPECTED_PLANS = {
         "grid_cores": 32,
         "group_rows": 6,
         "stair": True,
+        "stair_len": 5,
+        "stair_passes": 1,
         "head_wave": True,
     },
     "stair_3x3_32_256_28": {
@@ -1781,6 +1791,8 @@ EXPECTED_PLANS = {
         "grid_cores": 32,
         "group_rows": 11,
         "stair": True,
+        "stair_len": 7,
+        "stair_passes": 2,
         "head_wave": True,
     },
     "slots_3x3_32_256_28": {
@@ -1832,6 +1844,8 @@ EXPECTED_PLANS = {
         "grid_cores": 2,
         "group_rows": 53,
         "stair": True,
+        "stair_len": 7,
+        "stair_passes": 4,
         "head_wave": False,
     },
     "resnet50_layer2_conv2_lofi": {
@@ -1849,6 +1863,8 @@ EXPECTED_PLANS = {
         "grid_cores": 2,
         "group_rows": 14,
         "stair": True,
+        "stair_len": 7,
+        "stair_passes": 2,
         "head_wave": False,
     },
     "stair_3x3_32_96_28": {
@@ -1866,6 +1882,8 @@ EXPECTED_PLANS = {
         "grid_cores": 2,
         "group_rows": 28,
         "stair": True,
+        "stair_len": 7,
+        "stair_passes": 3,
         "head_wave": False,
     },
     "resnet50_layer3_downsample_lofi": {

@@ -179,6 +179,10 @@ void bind_conv2d_route(nb::module_& mod) {
                         result["grid_cores"] = plan.grid_cores;
                         result["group_rows"] = plan.group_rows_pad;
                         result["stair"] = plan.stair;
+                        if (plan.stair) {
+                            result["stair_len"] = plan.stair_len();
+                            result["stair_passes"] = plan.stair_passes();
+                        }
                         const auto regimes = cg::pad_regimes_of_call(call, plan);
                         result["head_wave"] = regimes.head_wave;
                     }
