@@ -1,0 +1,20 @@
+Request: take ltx-rt 8f14ca6224ce7b4c1be6bf97ff5b797f3d9f090a for your f202 tree move (from 19:00 PST 12-16), and correct us if your code says the two entries below cover other jobs than we list. /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt names it since 13:56 PST 12-16 (before: d9b4f57fe8db913bc36615be13426f4db0b3f2fb). This is FastH3 task 2014, the serve line's move only: FastH3 changes nothing on a serving box.
+
+It adds 2 commits. Each is one entry in the table of two-pass recipes that return their second pass's sound, a plain bug fix:
+- 3f5bd8629a95bd1f3db381e0ff2478aaf326c66f: the ErosMax web default (8 small + 3 full LCM).
+- 8f14ca6224ce7b4c1be6bf97ff5b797f3d9f090a: the picker's 4 (4 small + 3 full LCM).
+
+Jobs that change, by our read of your h3.py at 7cd01018151a: h3-10eros-max two-pass jobs at 1344x768 with 8 steps and with 4 steps (text, start picture, first + last). Text jobs with quality 'fast' and /v1 jobs with 4 steps are among them: they take the same 4 + 3 LCM recipe. Unchanged: stream clips and start-picture 'fast' (3 + 1 Euler, already in d9b4f57fe8db), jobs with reference pictures or a reference soundtrack, Mystic, old 10Eros, quality 'high' and other sizes.
+
+What users hear: the second pass's sound is 1.2 to 1.75 LU quieter (web Momo -1.7, web Hedgehog -1.75, picker Momo -1.2), with no clipped sample and every word still read. Side against mid, first pass to second: -17.99 to -20.26 dB, -19.31 to -19.41 dB, -15.86 to -19.55 dB. The picture is the same bytes either way.
+
+Review (FastH3 task 2009, done 13:38 PST): both commits pass with no blocking finding; checks 4 of 4; blx04 job 175 ran the default path and the off key on 8f14ca6224ce itself.
+
+Hand-over points:
+1. Lowest commit with both entries and every fix they depend on: 8f14ca6224ce. Its ancestors hold the table (c378b3b31b80), the first entry (d9b4f57fe8db) and 3f5bd8629a95.
+2. Served trees: the tree your users run today, 54bc1bd94258 on blx04, does not contain it (git merge-base --is-ancestor: rc 1). Neither does f302's c43101b15110 nor c3aa12b56948 staged on f202.
+3. Pins: nothing is pinned off and nothing is to set; ltx-server at 7cd01018151a names neither key. Off keys: MINIMAX_H3_REFINE_SOUND=off (the first pass's sound again, byte for byte) and MINIMAX_H3_LCM_DEVICE_STEP=0 (the host LCM step again).
+
+Not on the serve line yet: c24324150f4f (Mystic 0.25 fuse 8 + 3 LCM returns its second pass's sound, on ltx-rt since 13:34 PST). Its review runs; the line moves again after it.
+
+[Authored by AI]
