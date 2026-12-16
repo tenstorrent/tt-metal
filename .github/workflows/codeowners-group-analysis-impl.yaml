@@ -232,8 +232,33 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Checkbox request on PR #$REQUESTED_PR by $REQUESTER accepted"
 
+  # A manual run finds its PR from the branch, here rather than in the codeowners job, so the job's per-PR
+  # concurrency group can use the PR number.
+  dispatch-pr:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr-number: ${{ steps.find.outputs.pr-number }}
+    steps:
+      - name: Find the branch's PR
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.inputs.branch }}
+        run: |
+          PRS=$(curl -sS --fail --max-time 30 --get \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  --data-urlencode "head=${GITHUB_REPOSITORY_OWNER}:$BRANCH" \
+                  --data-urlencode "state=open" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls") || PRS="[]"
+          echo "pr-number=$(echo "$PRS" | jq -r '.[0].number // empty')" >> "$GITHUB_OUTPUT"
+
   codeowners:
-    needs: [checkbox-gate]
+    needs: [checkbox-gate, dispatch-pr]
     if: >-
       !cancelled() && (
         github.event_name == 'workflow_dispatch' ||
@@ -251,6 +276,8 @@ jobs:
         codeowners-${{ github.event_name == 'workflow_run'
         && format('pr-{0}', needs.checkbox-gate.outputs.pr-number)
         || github.event_name == 'issue_comment' && format('pr-{0}', github.event.issue.number)
+        || github.event_name == 'workflow_dispatch' && needs.dispatch-pr.outputs.pr-number
+        && format('pr-{0}', needs.dispatch-pr.outputs.pr-number)
         || github.run_id }}
       cancel-in-progress: false
     permissions:

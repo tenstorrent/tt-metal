@@ -531,7 +531,7 @@ class Selector:
         """Owners whose approval alone clears a team rule.
 
         The team check in select() needs an approved owner on every team file, so
-        only someone who owns each of those files can stop the reminder on their own.
+        only someone who owns each of the still-unapproved files can stop the reminder on their own.
         """
         coverers: set[str] | None = None
         for tfile in (f for f in team_files_csv.split(",") if f):
@@ -542,6 +542,9 @@ class Selector:
                 for m in members.split(",")
                 if m
             }
+            # A file an approval already covers needs nobody else, so it doesn't narrow the co-owners.
+            if any(approved_exact(m, self.approved_reviewers) for m in owners_of_file):
+                continue
             coverers = owners_of_file if coverers is None else coverers & owners_of_file
         return self.by_tier(set(self.unapproved_filtered(sorted(coverers or ()))) - set(exclude))
 
