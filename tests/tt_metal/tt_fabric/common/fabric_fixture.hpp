@@ -5,22 +5,19 @@
 #pragma once
 
 #include "gtest/gtest.h"
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <hostdevcommon/common_values.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "common/tt_backend_api_types.hpp"
 #include <llrt/tt_cluster.hpp>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include "impl/program/program_impl.hpp"
-#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "test_host_kernel_common.hpp"
 
 #include <unordered_map>
@@ -92,7 +89,8 @@ public:
         tt_fabric::FabricConfig fabric_config,
         std::optional<uint8_t> num_routing_planes = std::nullopt,
         tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED,
-        tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED) {
+        tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED,
+        size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE) {
         slow_dispatch_ = getenv("TT_METAL_SLOW_DISPATCH_MODE");
         if (slow_dispatch_) {
             log_info(tt::LogTest, "Running fabric api tests with slow dispatch");
@@ -130,7 +128,7 @@ public:
             fabric_config, reliability_mode, num_routing_planes, fabric_tensix_config, fabric_udm_mode);
         const auto& dispatch_core_config = tt::tt_metal::MetalContext::instance().resolve_dispatch_core_config();
         devices_map_ = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(
-            ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dispatch_core_config, {}, DEFAULT_WORKER_L1_SIZE);
+            ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dispatch_core_config, {}, worker_l1_size);
         for (auto& [id, device] : devices_map_) {
             devices_.push_back(device);
         }
@@ -157,7 +155,7 @@ public:
 
     // NOLINTNEXTLINE(readability-make-member-function-const)
     void WaitForSingleProgramDone(const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& device) {
-        tt::tt_metal::distributed::Finish(device->mesh_command_queue());
+        tt::tt_metal::distributed::Finish(device->mesh_command_queue(0));
         pending_async_workloads_.erase(device.get());
     }
 
@@ -203,8 +201,7 @@ private:
 
 protected:
     static void SetUpTestSuite() {
-        if (tt::tt_metal::MetalContext::instance().get_cluster().is_ubb_galaxy() ||
-            tt::tt_metal::MetalContext::instance().get_cluster().is_galaxy_cluster()) {
+        if (tt::tt_metal::MetalContext::instance().get_cluster().is_ubb_galaxy()) {
             should_skip_ = true;
             return;
         }
@@ -255,9 +252,8 @@ protected:
     static void SetUpTestSuite() {
         // Check specifically for Wormhole Galaxy
         arch_ = tt::get_arch_from_string(tt::test_utils::get_umd_arch_name());
-        bool is_wormhole_galaxy = (arch_ == tt::ARCH::WORMHOLE_B0) &&
-                                  (tt::tt_metal::MetalContext::instance().get_cluster().is_ubb_galaxy() ||
-                                   tt::tt_metal::MetalContext::instance().get_cluster().is_galaxy_cluster());
+        bool is_wormhole_galaxy =
+            (arch_ == tt::ARCH::WORMHOLE_B0) && tt::tt_metal::MetalContext::instance().get_cluster().is_ubb_galaxy();
 
         if (is_wormhole_galaxy) {
             should_skip_ = true;

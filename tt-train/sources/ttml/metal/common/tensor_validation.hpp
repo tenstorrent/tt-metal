@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <optional>
 #include <string_view>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <vector>
 
 #include "metal/ttnn_all_includes.hpp"
@@ -71,10 +71,27 @@ inline void check_device_tensor(
     }
 }
 
+// Checks that `tensor` uses the default 32x32 tiles. Kernels that count 32x32 tiles and walk the tensor's own pages
+// agree on the tile count only then.
+inline void check_default_tile(const ttnn::Tensor& tensor, std::string_view op, std::string_view name) {
+    const auto& tile = tensor.tensor_spec().tile();
+    TT_FATAL(
+        tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH,
+        "{}: {} tiles must be {}x{}, got {}x{}",
+        op,
+        name,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        tile.get_height(),
+        tile.get_width());
+}
+
 // Checks that `tensor` is padded only up to whole tiles. Kernels that take tile counts from the padded shape and masks
-// from the logical one misplace tiles under custom padding, even when the logical shapes match.
+// from the logical one misplace tiles under custom padding, even when the logical shapes match. TILE layout holds a 1D
+// tensor [N] as the one row [1, N], so its padded shape has two dims.
 inline void check_tile_padding(const ttnn::Tensor& tensor, std::string_view op, std::string_view name) {
-    auto expected_padded = tensor.logical_shape();
+    const auto& logical = tensor.logical_shape();
+    auto expected_padded = logical.rank() == 1U ? ttnn::Shape{1U, logical[0]} : logical;
     expected_padded[-2] = tt::round_up(expected_padded[-2], tt::constants::TILE_HEIGHT);
     expected_padded[-1] = tt::round_up(expected_padded[-1], tt::constants::TILE_WIDTH);
     TT_FATAL(

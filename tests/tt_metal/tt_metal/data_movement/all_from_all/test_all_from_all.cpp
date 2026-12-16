@@ -8,9 +8,9 @@
 #include "tt_metal/test_utils/print_helpers.hpp"
 #include "dm_common.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/specification/kernel_spec.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
@@ -158,7 +158,7 @@ bool run_dm(distributed::MeshDevice& mesh_device, const AllFromAllConfig& test_c
         }},
     };
 
-    Program program = MakeProgramFromSpec(mesh_device, spec);
+    Program program(mesh_device, spec);
 
     ProgramRunArgs run_params;
     ProgramRunArgs::KernelRunArgs requestor_run_params{.kernel = requestor_spec.unique_id};
@@ -173,7 +173,7 @@ bool run_dm(distributed::MeshDevice& mesh_device, const AllFromAllConfig& test_c
         requestor_run_params.advanced_options.runtime_varargs.emplace(mst_logical_core, sub_worker_coordinates);
     }
     run_params.kernel_run_args.push_back(requestor_run_params);
-    SetProgramRunArgs(program, run_params);
+    program.set_program_run_args(run_params);
 
     // Assign unique id
     log_info(LogTest, "Running Test ID: {}, Run ID: {}", test_config.test_id, unit_tests::dm::runtime_host_id);
@@ -202,7 +202,7 @@ bool run_dm(distributed::MeshDevice& mesh_device, const AllFromAllConfig& test_c
         distributed::MeshCoordinateRange(distributed::MeshCoordinate(coord_data));  // Single device at (0,0)
     mesh_workload.add_program(target_devices, std::move(program));
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
     Finish(cq);
 
@@ -236,6 +236,7 @@ void directed_ideal_test(
     CoreCoord sub_start_coord,
     CoreCoord mst_grid_size,
     CoreCoord sub_grid_size) {
+    sub_start_coord = unit_tests::dm::fit_grid_start(mesh_device, sub_start_coord, sub_grid_size);
     NOC noc_id = NOC::NOC_1;
 
     // Physical Constraints
@@ -683,6 +684,7 @@ void all_from_all_grid_directed_ideal_2_0(
     CoreCoord sub_start_coord,
     CoreCoord mst_grid_size,
     CoreCoord sub_grid_size) {
+    sub_start_coord = unit_tests::dm::fit_grid_start(mesh_device, sub_start_coord, sub_grid_size);
     auto grid = mesh_device.compute_with_storage_grid_size();
     uint32_t required_x = std::max(mst_start_coord.x + mst_grid_size.x, sub_start_coord.x + sub_grid_size.x);
     uint32_t required_y = std::max(mst_start_coord.y + mst_grid_size.y, sub_start_coord.y + sub_grid_size.y);

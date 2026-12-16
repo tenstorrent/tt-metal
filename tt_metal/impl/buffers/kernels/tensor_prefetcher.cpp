@@ -362,12 +362,16 @@ void kernel_main() {
                 reinterpret_cast<volatile tt_l1_ptr uint8_t*>(g) + sizeof(TensorPrefetcherTensorLayout));
 
             // A grouped tensor (an expert stack) streams each group's slabs as if it were its own
-            // tensor, in ascending group order. A selector narrows that to the groups whose mask word
-            // is non-zero; the mask is read here, per request rather than baked into the page, so a
-            // replayed (traced) request picks up whatever the device wrote there since.
+            // tensor, in ascending group order. A mask selector narrows that to the groups whose mask
+            // word is non-zero; a list selector instead names the groups to stream, in list order. The
+            // selector is read here, per request rather than baked into the page, so a replayed
+            // (traced) request picks up whatever the device wrote there since.
             const uint32_t t_group_stride = g->group_stride_bytes;
+            // Selector words to read: the group count for a mask, the list length for a list.
             const uint32_t num_groups = entries[e].num_groups;
-            const bool selected = entries[e].selector_mode == tt::tt_metal::TENSOR_PREFETCHER_SELECTOR_NONZERO_MASK;
+            const uint32_t selector_mode = entries[e].selector_mode;
+            const bool selected = selector_mode != tt::tt_metal::TENSOR_PREFETCHER_SELECTOR_NONE;
+            const bool listed = selector_mode == tt::tt_metal::TENSOR_PREFETCHER_SELECTOR_INDEX_LIST;
             volatile tt_l1_ptr uint16_t* selector =
                 reinterpret_cast<volatile tt_l1_ptr uint16_t*>(selector_scratch_l1_addr);
             if (selected) {
@@ -381,8 +385,16 @@ void kernel_main() {
                     noc_index);
                 noc_async_read_barrier(noc_index);
             }
-            for (uint32_t group = 0; group < num_groups; ++group) {
-                if (selected && selector[group] == 0) {
+            for (uint32_t word = 0; word < num_groups; ++word) {
+                uint32_t group = word;
+                if (listed) {
+                    group = selector[word];
+                    // An id past the slab's last group would read another receiver's slab or past the
+                    // weight; stream group 0 instead, so the consumer still gets the block count it expects.
+                    if (!tt::tt_metal::index_list_group_in_range(group, t_group_stride, t_recv_stride)) {
+                        group = 0;
+                    }
+                } else if (selected && selector[word] == 0) {
                     continue;
                 }
                 const uint32_t tensor_base = entries[e].bank_local_base + group * t_group_stride;

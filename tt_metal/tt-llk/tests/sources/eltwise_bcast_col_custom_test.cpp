@@ -21,6 +21,11 @@ std::uint32_t math_sync_tile_dst_index = 0;
 // L1_TO_L1 repeats the functional run LOOP_FACTOR times; the inits run once, in INIT, so TILE_LOOP
 // measures only the per-tile calls. An isolate run type keeps the measured thread's loop as is and
 // stubs out the other threads.
+//
+// A dest section holds BLOCK_RT_DIM rows of ct_dim tiles (num_tiles_in_block = BLOCK_RT_DIM *
+// ct_dim): row r reads srcB tile r and writes dest slots from r * ct_dim. COMPENSATED swaps the
+// math pair for LayerNorm Welford's (input - anchor) + (anchor - mean). REINIT_PER_BLOCK repeats
+// the unpack and math inits per dest section inside TILE_LOOP.
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -34,25 +39,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t loop_factor = params.LOOP_FACTOR;
-    const Operand& buffer_A         = params.buffer_A;
-    const Operand& buffer_B         = params.buffer_B;
-#else
-    constexpr std::uint32_t loop_factor = LOOP_FACTOR;
-#endif
-#if defined(SPEED_OF_LIGHT) || defined(LLK_PROFILER)
-    // Perf builds get the geometry as template parameters (create_eltwise_bcast_col_custom_config).
-    constexpr std::uint32_t num_blocks         = NUM_BLOCKS;
-    constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
-    constexpr std::uint32_t test_face_r_dim    = TEST_FACE_R_DIM;
-    constexpr std::uint32_t test_num_faces     = num_faces;
-#else
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t test_face_r_dim    = params.TEST_FACE_R_DIM;
     const std::uint32_t test_num_faces     = params.num_faces;
+    const Operand& buffer_A         = params.buffer_A;
+    const Operand& buffer_B         = params.buffer_B;
+#else
+    constexpr std::uint32_t loop_factor = LOOP_FACTOR;
+    constexpr std::uint32_t num_blocks         = NUM_BLOCKS;
+    constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
+    constexpr std::uint32_t test_face_r_dim    = TEST_FACE_R_DIM;
+    constexpr std::uint32_t test_num_faces     = num_faces;
 #endif
     const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(test_face_r_dim, test_num_faces);
+    const std::uint32_t ct_dim              = num_tiles_in_block / BLOCK_RT_DIM;
 
     {
         START_PERF_MEASURE("INIT")
@@ -81,10 +83,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; ++block)
                 {
-                    _perf_unpack_set_valid(ckernel::SrcB);
-                    for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+                    for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
                     {
-                        _perf_unpack_set_valid(ckernel::SrcA);
+                        _perf_unpack_set_valid(ckernel::p_srcs::SrcB);
+                        for (std::uint32_t tile = 0; tile < ct_dim; ++tile)
+                        {
+                            _perf_unpack_set_valid(ckernel::p_srcs::SrcA);
+                        }
                     }
                 }
             }
@@ -95,7 +100,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; ++block)
                 {
-                    _llk_unpack_AB_sub_bcast_col_custom_(L1_ADDRESS(buffer_A[block * num_tiles_in_block]), L1_ADDRESS(buffer_B[0]), num_tiles_in_block);
+                    if constexpr (REINIT_PER_BLOCK)
+                    {
+                        _llk_unpack_AB_sub_bcast_col_init_custom_(tensor_shape);
+                    }
+                    for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
+                    {
+                        _llk_unpack_AB_sub_bcast_col_custom_(
+                            L1_ADDRESS(buffer_A[block * num_tiles_in_block + row * ct_dim]), L1_ADDRESS(buffer_B[row]), ct_dim);
+                    }
                 }
             }
         }
@@ -110,6 +123,30 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_math_wrappers.h"
 #include "llk_math_common.h"
 
+inline void bcast_col_math_init(const std::uint32_t num_faces)
+{
+    if constexpr (COMPENSATED)
+    {
+        _llk_math_sub_bcast_cols_compensated_init_();
+    }
+    else
+    {
+        _llk_math_eltwise_binary_init_custom_wrapper_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY>(num_faces);
+    }
+}
+
+inline void bcast_col_math_row(const std::uint32_t ct_dim, const ckernel::TensorShape& tensor_shape, const std::uint32_t dst_index)
+{
+    if constexpr (COMPENSATED)
+    {
+        _llk_math_sub_bcast_cols_compensated_(ct_dim, tensor_shape, dst_index);
+    }
+    else
+    {
+        _llk_math_bcast_cols_reuse_custom_wrapper_<ELTWISE_BINARY_OP, MATH_FIDELITY>(ct_dim, tensor_shape, dst_index);
+    }
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -117,23 +154,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t loop_factor = params.LOOP_FACTOR;
-#else
-    constexpr std::uint32_t loop_factor = LOOP_FACTOR;
-#endif
-#if defined(SPEED_OF_LIGHT) || defined(LLK_PROFILER)
-    // Perf builds get the geometry as template parameters (create_eltwise_bcast_col_custom_config).
-    constexpr std::uint32_t num_blocks         = NUM_BLOCKS;
-    constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
-    constexpr std::uint32_t test_face_r_dim    = TEST_FACE_R_DIM;
-    constexpr std::uint32_t test_num_faces     = num_faces;
-#else
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t test_face_r_dim    = params.TEST_FACE_R_DIM;
     const std::uint32_t test_num_faces     = params.num_faces;
+#else
+    constexpr std::uint32_t loop_factor = LOOP_FACTOR;
+    constexpr std::uint32_t num_blocks         = NUM_BLOCKS;
+    constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
+    constexpr std::uint32_t test_face_r_dim    = TEST_FACE_R_DIM;
+    constexpr std::uint32_t test_num_faces     = num_faces;
 #endif
     const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(test_face_r_dim, test_num_faces);
+    const std::uint32_t ct_dim              = num_tiles_in_block / BLOCK_RT_DIM;
 
     {
         START_PERF_MEASURE("INIT")
@@ -145,7 +179,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // init must restore the operand-driven state so denormal SrcB flushes.
             math::_configure_preserve_zero_flag_state_();
         }
-        _llk_math_eltwise_binary_init_custom_wrapper_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY>(test_num_faces);
+        bcast_col_math_init(test_num_faces);
         PROFILER_SYNC();
     }
     {
@@ -161,10 +195,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; ++block)
                 {
-                    _perf_math_clear_valid(ckernel::SrcB);
-                    for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+                    for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
                     {
-                        _perf_math_clear_valid(ckernel::SrcA);
+                        _perf_math_clear_valid(ckernel::p_srcs::SrcB);
+                        for (std::uint32_t tile = 0; tile < ct_dim; ++tile)
+                        {
+                            _perf_math_clear_valid(ckernel::p_srcs::SrcA);
+                        }
                     }
                 }
             }
@@ -175,12 +212,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; ++block)
                 {
+                    if constexpr (REINIT_PER_BLOCK)
+                    {
+                        bcast_col_math_init(test_num_faces);
+                    }
                     // MATH_ISOLATE runs the block without the Dest handshake with the idle pack.
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
                     }
-                    _llk_math_bcast_cols_reuse_custom_wrapper_<ELTWISE_BINARY_OP, MATH_FIDELITY>(num_tiles_in_block, tensor_shape);
+                    for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
+                    {
+                        bcast_col_math_row(ct_dim, tensor_shape, row * ct_dim);
+                    }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
@@ -207,22 +251,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t loop_factor = params.LOOP_FACTOR;
-    const Operand& buffer_Res       = params.buffer_Res;
-#else
-    constexpr std::uint32_t loop_factor = LOOP_FACTOR;
-#endif
-#if defined(SPEED_OF_LIGHT) || defined(LLK_PROFILER)
-    // Perf builds get the geometry as template parameters (create_eltwise_bcast_col_custom_config).
-    constexpr std::uint32_t num_blocks         = NUM_BLOCKS;
-    constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
-    constexpr std::uint32_t test_face_r_dim    = TEST_FACE_R_DIM;
-    constexpr std::uint32_t test_num_faces     = num_faces;
-#else
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t test_face_r_dim    = params.TEST_FACE_R_DIM;
     const std::uint32_t test_num_faces     = params.num_faces;
+    const Operand& buffer_Res       = params.buffer_Res;
+#else
+    constexpr std::uint32_t loop_factor = LOOP_FACTOR;
+    constexpr std::uint32_t num_blocks         = NUM_BLOCKS;
+    constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
+    constexpr std::uint32_t test_face_r_dim    = TEST_FACE_R_DIM;
+    constexpr std::uint32_t test_num_faces     = num_faces;
 #endif
 
     {

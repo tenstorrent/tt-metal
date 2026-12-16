@@ -14,6 +14,7 @@ import shutil
 import tempfile
 from functools import lru_cache
 from pathlib import Path
+from typing import Optional
 
 import pytest
 import torch
@@ -116,6 +117,13 @@ def pytest_addoption(parser):
             help="Set by wrapper tests on the child pytest they spawn: every uncollect_if trim "
             "is bypassed, so the wrapper's -k filter fully owns the selection.",
         )
+        parser.addoption(
+            "--mla-determinism-reps",
+            type=int,
+            default=None,
+            help="Eager forwards per chunk in test_mla_chunked_prefill's with_determinism rows, the first being the "
+            "reference (default tests/measure/determinism.py RUNS). A soak raises it; trace replays stay at RUNS.",
+        )
     except ValueError:
         pass
 
@@ -196,14 +204,14 @@ def pytest_collection_modifyitems(config, items):
     CI_ALLOWED_FABRICS = {
         CT.P150: {(1, 1): [FC.DISABLED, FC.FABRIC_2D]},  # single chip
         CT.P300_X2: {  # 4-chip QuietBox
-            (4, 1): [FC.FABRIC_1D, FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_Y],  # KDA's QuietBox SP4xTP1 and TP4 rings
+            (4, 1): [FC.FABRIC_1D, FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_Y],  # KDA's QuietBox SP4xTP1 ring
             (2, 2): [FC.FABRIC_2D],
-            (1, 4): [FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_X],  # KDA's QKV exchange rings SP4 on a 1D fabric
+            (1, 4): [FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_X],  # KDA's QKV exchange rings SP4
         },
         CT.P150_X8: {
             (8, 1): [FC.FABRIC_1D, FC.FABRIC_1D_RING, FC.FABRIC_2D_TORUS_Y],  # KDA's LoudBox SP8xTP1 rings SP8
             (4, 2): [FC.FABRIC_2D],
-            (2, 4): [FC.FABRIC_1D, FC.FABRIC_2D],  # KDA's LoudBox SP4xTP2 and TP4 line run on a 1D fabric
+            (2, 4): [FC.FABRIC_1D, FC.FABRIC_2D],  # KDA's LoudBox SP4xTP2 and TP4 line
             (1, 8): [FC.FABRIC_2D_TORUS_X],
         },
         CT.T3K: {
@@ -303,6 +311,14 @@ def pytest_collection_modifyitems(config, items):
         if mesh_shape is None or topology is None:
             continue
 
+        # get_num_devices counts the chips this process can open. A mesh that several hosts share has the
+        # chips of all of them, and a job that launches both such meshes and single-host ones (every rank of
+        # one launch runs the same tests) says how many hosts the largest mesh spans, so a mesh of any whole
+        # number of hosts up to that is as large as this process can see.
+        host_counts = range(1, int(os.getenv("PREFILL_HOSTS_PER_MESH", "1")) + 1)
+        if mesh_shape[0] * mesh_shape[1] in {num_devices * hosts for hosts in host_counts}:
+            num_devices = mesh_shape[0] * mesh_shape[1]
+
         # Unsupported fabric rings on QB/LB meshes
         allowed_fabric_cfgs = DEFAULT_ALLOWED_FABRICS
         if cluster_type in CI_ALLOWED_FABRICS.keys():
@@ -387,11 +403,11 @@ def _assert_certified_torus_profile(request):
     # Collection skipped every wrapped case the descriptor does not certify.
     if certified_torus_fabric(os.environ["TT_MESH_GRAPH_DESC_PATH"]) != requested:
         return
-    request.getfixturevalue("mesh_device")
-    assert ttnn.get_fabric_config() == requested
+    mesh_device = request.getfixturevalue("mesh_device")
+    assert ttnn.get_fabric_config(mesh_device) == requested
     from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
-    assert per_axis_topology() == expected_topology[requested]
+    assert per_axis_topology(mesh_device=mesh_device) == expected_topology[requested]
 
 
 @pytest.fixture
@@ -620,18 +636,12 @@ def _resolve_hf_snapshot_dir(path: Path) -> Path:
     return path
 
 
-def get_or_download_model(variant: TestVariant, layer_idx: int = 0, num_layers: int = 6) -> Path:
-    """
-    Get model path, downloading from HuggingFace if necessary.
+def find_local_model(variant: TestVariant) -> Optional[Path]:
+    """The variant's checkpoint directory if one is already on this host, else None. Never downloads.
 
-    Args:
-        variant: The TestVariant to resolve weights for.
-        layer_idx: Which layer weights to ensure are available.
-        num_layers: Number of layers to download (default: 6).
-                    When >1, downloads the additional per-layer shards.
-
-    Returns:
-        Path to model directory with weights.
+    Checks, in order: the variant's env var, its default location, its shared location. A
+    random-weight test calls this to decide whether pretrained weights are an option at all, rather
+    than requesting the model_path fixture, which downloads the checkpoint when none is found.
     """
     # Check environment variable first
     env_path = os.getenv(variant.env_var)
@@ -666,6 +676,26 @@ def get_or_download_model(variant: TestVariant, layer_idx: int = 0, num_layers: 
         if index_file.exists():
             logger.info(f"Using model from shared location: {variant.shared_path}")
             return variant.shared_path.resolve()
+
+    return None
+
+
+def get_or_download_model(variant: TestVariant, layer_idx: int = 0, num_layers: int = 6) -> Path:
+    """
+    Get model path, downloading from HuggingFace if necessary.
+
+    Args:
+        variant: The TestVariant to resolve weights for.
+        layer_idx: Which layer weights to ensure are available.
+        num_layers: Number of layers to download (default: 6).
+                    When >1, downloads the additional per-layer shards.
+
+    Returns:
+        Path to model directory with weights.
+    """
+    local = find_local_model(variant)
+    if local is not None:
+        return local
 
     # Download from HuggingFace
     logger.info(f"Model not found locally. Downloading {variant.hf_repo_id} from HuggingFace...")

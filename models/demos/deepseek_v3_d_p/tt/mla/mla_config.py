@@ -427,7 +427,7 @@ MLA_MATMUL_CONFIG = {
                     per_core_M=5,
                     per_core_N=4,
                 ),
-                "act_mem_config": ttnn.DRAM_MEMORY_CONFIG,
+                "act_mem_config": ttnn.L1_MEMORY_CONFIG,
                 "out_mem_config": ttnn.L1_MEMORY_CONFIG,
                 "out_dtype": ttnn.bfloat8_b,
             },
@@ -588,20 +588,6 @@ MLA_MATMUL_CONFIG = {
                     fused_activation=None,
                 ),
             },
-            {
-                **_K31_INDEXER_TAGS,
-                "program_config": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-                    compute_with_storage_grid_size=COMPUTE_GRID,
-                    in0_block_w=4,
-                    out_subblock_h=2,
-                    out_subblock_w=1,
-                    per_core_M=2,
-                    per_core_N=1,
-                    transpose_mcast=False,
-                    fuse_batch=False,
-                    fused_activation=None,
-                ),
-            },
         ],
     },
     "indexer.q_hadamard": {
@@ -621,36 +607,10 @@ MLA_MATMUL_CONFIG = {
                     mcast_in0=False,
                 ),
             },
-            {
-                **_K31_INDEXER_TAGS,
-                "program_config": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-                    compute_with_storage_grid_size=COMPUTE_GRID,
-                    in0_block_w=2,
-                    out_subblock_h=2,
-                    out_subblock_w=4,
-                    per_core_M=2,
-                    per_core_N=4,
-                    fuse_batch=True,
-                    mcast_in0=False,
-                ),
-            },
         ],
         640: [
             {
                 **_GLM_INDEXER_TAGS,
-                "program_config": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-                    compute_with_storage_grid_size=COMPUTE_GRID,
-                    in0_block_w=2,
-                    out_subblock_h=2,
-                    out_subblock_w=4,
-                    per_core_M=8,
-                    per_core_N=4,
-                    fuse_batch=True,
-                    mcast_in0=False,
-                ),
-            },
-            {
-                **_K31_INDEXER_TAGS,
                 "program_config": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
                     compute_with_storage_grid_size=COMPUTE_GRID,
                     in0_block_w=2,
@@ -685,6 +645,32 @@ MLA_MATMUL_CONFIG = {
                 fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID, 4.0, 0.0),
             ),
             "act_mem_config": ttnn.DRAM_MEMORY_CONFIG,
+            "out_mem_config": ttnn.L1_MEMORY_CONFIG,
+            "out_dtype": ttnn.bfloat16,
+        },
+    },
+}
+
+# Kimi-K3 output gate fused with its TP all-gather (all_gather_minimal_matmul_async, gathering K): the same
+# sigmoid(hidden @ g_proj) as the g_proj entry above, on the grid beside the fabric-mux column. Measured on Galaxy 8x4
+# (K = 7168 gathered from 1792 per chip, N = 3072): 170.8 us device against 230.9 for the gather + g_proj. K blocks of
+# 14 tiles beat 8 (173.0) and 28 (174.3); fp32 dest costs ~7 us over bf16 and tightens the result against an fp32
+# golden (PCC 0.99999 vs 0.99993, max abs error 0.008 vs 0.028 for the unfused gate). On a 4x4 stage (TP over a line)
+# the gather dominates: ~295 us against 315.
+MLA_AGMM_CONFIG = {
+    "g_proj": {
+        640: {
+            **_K3_TAGS,
+            "config": {
+                "M_block_size": 2,
+                "K_block_size": 14,
+                "N_block_size": 9,
+                "subblock_h": 1,
+                "subblock_w": 3,
+                "compute_with_storage_grid_size": COMPUTE_GRID,
+            },
+            "fused_activation": ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID, 4.0, 0.0),
+            "fp32_dest_acc": True,
             "out_mem_config": ttnn.L1_MEMORY_CONFIG,
             "out_dtype": ttnn.bfloat16,
         },
@@ -858,14 +844,15 @@ def get_sdpa_config(seq_len_local: int) -> dict | list | None:
     return MLA_SDPA_CONFIG.get(seq_len_local)
 
 
-# DSA lightning-indexer scoring config, keyed by resident index-head count (index_n_heads). The
-# indexer runs indexer_score with head_group_size=0, so ALL index heads stay on-chip and the key
-# chunk is L1-bound, scaling ~1/heads. Values are measured per-model optima on Blackhole.
-# DeepSeek is flat at 64. GLM's fused ring path uses five-tile block-cyclic runs, so KC=10 avoids
-# splitting a run across work units while remaining fast at both 55K and 512K prefixes. The 320 value
-# is L1-validated for the fused 32-head Ring Indexer; revalidate L1 before reusing it in a classic path.
+# DSA lightning-indexer scoring config, keyed by resident index-head count (index_n_heads). indexer_score
+# keeps ALL index heads on-chip (q plus a bf16 gated copy), so L1 bounds the q chunk and the key chunk.
+# Values are measured per-model optima on Blackhole. DeepSeek's 64 heads fit only one q tile-row
+# (q_chunk 32); its k_chunk 256 runs 8 key tiles per matmul pass. GLM's fused ring path uses five-tile
+# block-cyclic runs, so KC=10 avoids splitting a run across work units while remaining fast at both 55K and
+# 512K prefixes. The 320 value is L1-validated for the fused 32-head Ring Indexer; revalidate L1 before
+# reusing it in a classic path.
 DSA_INDEXER_CONFIG: dict[int, dict[str, int]] = {
-    64: {"k_chunk_size": 64},  # DeepSeek V3.2
+    64: {"k_chunk_size": 256, "max_q_chunk_size": 32},  # DeepSeek V3.2
     32: {"k_chunk_size": 320},  # GLM 5.2
 }
 
@@ -881,3 +868,8 @@ def get_indexer_key_chunk(index_n_heads: int) -> int:
             f"L1-safe k_chunk and add it to DSA_INDEXER_CONFIG (tuned: {sorted(DSA_INDEXER_CONFIG)})."
         )
     return cfg["k_chunk_size"]
+
+
+def get_indexer_q_chunk(index_n_heads: int, q_chunk: int) -> int:
+    """``q_chunk`` capped at the largest indexer_score q_chunk_size that fits L1 at this head count."""
+    return min(q_chunk, DSA_INDEXER_CONFIG.get(index_n_heads, {}).get("max_q_chunk_size", q_chunk))

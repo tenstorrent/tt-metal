@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "groupnorm_device_operation.hpp"
-#include <tt-metalium/constants.hpp>
+#include <algorithm>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
@@ -76,7 +78,8 @@ GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
     }
 
     std::uint32_t num_out_blocks = config.num_out_blocks;
-    if (num_out_blocks == static_cast<std::uint32_t>(-1)) {
+    const bool auto_num_out_blocks = num_out_blocks == static_cast<std::uint32_t>(-1);
+    if (auto_num_out_blocks) {
         num_out_blocks = groupnorm_heuristic_num_out_blocks(
             shape[1] * shape[2] * shape[3], geometry.num_virtual_cols * geometry.num_virtual_rows);
     }
@@ -113,12 +116,24 @@ GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
     const std::uint32_t partial_stats_size = 2 * intermediate_tile_size;
     const std::uint32_t global_stats_size = partial_stats_size * geometry.groups_per_core;
     const std::uint32_t normalisation_stats_size = intermediate_tile_size * geometry.groups_per_core;
+    const bool fp32_dest_acc_en =
+        std::get<2>(get_compute_kernel_config_args(input.device()->arch(), args.compute_kernel_config));
+    const bool fp32_sfpu_normalizer = fp32_dest_acc_en && input_format == tt::DataFormat::Float32;
+    const bool row_stats_cb =
+        groupnorm_uses_row_stats_cb(args.use_welford, fp32_sfpu_normalizer, geometry.channels_per_group, tile_width);
+    const std::uint32_t row_stats_size = row_stats_cb ? 2 * geometry.per_core_width_tiles * intermediate_tile_size : 0;
+    const bool row_affine_wanted = groupnorm_uses_row_affine_cb(
+        input.device()->arch(), row_stats_cb, untilize_output, fp32_dest_acc_en, geometry.per_core_width_tiles);
+    // FP32 scale tiles, plus beta tiles when there is a beta.
+    const std::uint32_t row_affine_tiles = (tensor_args.beta.has_value() ? 2 : 1) * geometry.per_core_width_tiles;
+    const std::uint32_t row_affine_size = row_affine_tiles * tt::tile_size(tt::DataFormat::Float32);
 
-    const auto fits_group = [&](std::uint32_t block_height) {
+    // Whether a core group's DFBs fit in L1, on replay or streaming, with or without the row_affine DFB.
+    const auto fits_group = [&](std::uint32_t block_height, std::uint32_t blocks, bool replay, bool row_affine) {
         if (block_height == 0) {
             return false;
         }
-        const std::uint32_t block_tiles = block_height / num_out_blocks * geometry.block_width_tiles;
+        const std::uint32_t block_tiles = block_height / blocks * geometry.block_width_tiles;
         const std::uint32_t input_staging_size = block_tiles * input_tile_size;
         const GroupNormInterleavedCbFootprint footprint{
             .output = block_tiles * output_tile_size,
@@ -135,16 +150,41 @@ GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
             .partial_stats = partial_stats_size,
             .global_stats = global_stats_size,
             .normalisation_stats = normalisation_stats_size,
+            .row_stats = row_stats_size,
+            .row_affine = row_affine ? row_affine_size : 0,
         };
-        const std::uint64_t replay_size =
-            static_cast<std::uint64_t>(block_height) * geometry.per_core_width_tiles * input_tile_size;
-        return footprint.total_with_input(replay_size) <
+        // The input DFB holds the core's whole input on replay, and one block when the input streams.
+        const std::uint64_t input_size =
+            replay ? static_cast<std::uint64_t>(block_height) * geometry.per_core_width_tiles * input_tile_size
+                   : input_staging_size;
+        return footprint.total_with_input(input_size) <
                ttnn::operations::core::usable_program_l1_capacity(input.device());
     };
 
+    const std::uint32_t block_height_1 = geometry.block_height_tiles_group_1;
+    const std::uint32_t block_height_2 = geometry.block_height_tiles_group_2;
+    // Smaller blocks can leave room for a core's whole input in L1, which is then read from DRAM once
+    // instead of three times. An auto count takes the first doubling that fits; if none does, it stays.
+    if (auto_num_out_blocks) {
+        const std::uint32_t max_blocks = block_height_2 > 0 ? std::min(block_height_1, block_height_2) : block_height_1;
+        for (std::uint32_t blocks = num_out_blocks; blocks <= max_blocks; blocks *= 2) {
+            if (fits_group(block_height_1, blocks, true, row_affine_wanted) &&
+                (block_height_2 == 0 || fits_group(block_height_2, blocks, true, row_affine_wanted))) {
+                num_out_blocks = blocks;
+                break;
+            }
+        }
+    }
+
+    // row_affine only saves packs, so it is left out when the DFBs would not fit with it. Normalize then uses
+    // separate stages, as on Wormhole.
+    const bool row_affine = row_affine_wanted && fits_group(block_height_1, num_out_blocks, false, true) &&
+                            (block_height_2 == 0 || fits_group(block_height_2, num_out_blocks, false, true));
     return {
-        .replay_group_1 = fits_group(geometry.block_height_tiles_group_1),
-        .replay_group_2 = fits_group(geometry.block_height_tiles_group_2),
+        .replay_group_1 = fits_group(block_height_1, num_out_blocks, true, row_affine),
+        .replay_group_2 = fits_group(block_height_2, num_out_blocks, true, row_affine),
+        .num_out_blocks = num_out_blocks,
+        .row_affine = row_affine,
     };
 }
 
@@ -160,7 +200,9 @@ ttsl::hash::hash_t GroupNormDeviceOperation::compute_program_hash(
         operation_attributes,
         tensor_args,
         plan.replay_group_1,
-        plan.replay_group_2);
+        plan.replay_group_2,
+        plan.num_out_blocks,
+        plan.row_affine);
 }
 
 void GroupNormDeviceOperation::validate_on_program_cache_miss(
@@ -213,6 +255,38 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
             "(use_welford=false).");
     }
 
+    for (const auto* stat : {&tensor_args.mean, &tensor_args.rstd}) {
+        if (!stat->has_value()) {
+            continue;
+        }
+        const auto& t = stat->value();
+        const bool tile_reduction_interleaved = !a.is_sharded() && !args.use_welford;
+        TT_FATAL(tile_reduction_interleaved, "group_norm mean/rstd need interleaved input with use_welford=False");
+        // The kernel writes the packed statistic as-is into 32x32 tiles, so dtype and tile must match, and it
+        // derives a row's tile count from num_groups, so the width must not carry extra padding.
+        const ttnn::Shape expected_shape({1, 1, a.logical_shape()[0], args.num_groups});
+        const bool valid_output = t.device() == a.device() && t.layout() == Layout::TILE && !t.is_sharded() &&
+                                  t.tensor_spec().tile() == tt::tt_metal::Tile() && t.dtype() == a.dtype() &&
+                                  t.logical_shape() == expected_shape &&
+                                  t.padded_shape()[-1] == tt::round_up(args.num_groups, tt::constants::TILE_WIDTH);
+        TT_FATAL(
+            valid_output,
+            "group_norm mean/rstd must be interleaved TILE tensors of shape {} in the input dtype ({}) on its device, "
+            "got shape={} (padded {}) dtype={} layout={} memory_layout={}",
+            expected_shape,
+            a.dtype(),
+            t.logical_shape(),
+            t.padded_shape(),
+            t.dtype(),
+            t.layout(),
+            t.memory_config().memory_layout());
+    }
+    if (tensor_args.mean.has_value() && tensor_args.rstd.has_value()) {
+        TT_FATAL(
+            tensor_args.mean->buffer() != tensor_args.rstd->buffer(),
+            "group_norm mean and rstd must be different tensors");
+    }
+
     if (a.is_sharded()) {
         const auto& shard_spec = a.shard_spec().value();
         const auto bbox = shard_spec.grid.bounding_box();
@@ -232,6 +306,11 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
         ttnn::operations::normalization::detail::validate_sharded_input(
             a, program_grid, /*require_shard_width_tile_aligned=*/false);
     }
+    // Row-major gamma/beta: each channel shard (the whole C if interleaved) reads its width rounded up to tile rows.
+    const uint32_t num_channels = a.padded_shape()[3];
+    const uint32_t channels_per_core = a.is_sharded() ? a.shard_spec().value().shape[1] : num_channels;
+    const uint32_t gamma_beta_num_rows =
+        (num_channels / channels_per_core) * ((channels_per_core + tile_width - 1) / tile_width);
     if (gamma.has_value()) {
         if (gamma.value().layout() == Layout::TILE) {
             TT_FATAL(
@@ -256,6 +335,13 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
                 "Gamma tensor inner dimension must equal tile width ({}), got: {}",
                 tile_width,
                 gamma.value().padded_shape()[3]);
+            TT_FATAL(
+                gamma.value().physical_volume() / tile_width == gamma_beta_num_rows,
+                "Gamma tensor has {} rows but the input's {} channels need {} rows ({} channels per row)",
+                gamma.value().physical_volume() / tile_width,
+                num_channels,
+                gamma_beta_num_rows,
+                tile_width);
             TT_FATAL(a.device() == gamma.value().device(), "Input and gamma tensors must be on same device");
             TT_FATAL(gamma.value().is_allocated(), "Operands to groupnorm need to be allocated in buffers on device!");
             TT_FATAL(
@@ -302,6 +388,13 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
                 "Beta tensor inner dimension must equal tile width ({}), got: {}",
                 tile_width,
                 beta.value().padded_shape()[3]);
+            TT_FATAL(
+                beta.value().physical_volume() / tile_width == gamma_beta_num_rows,
+                "Beta tensor has {} rows but the input's {} channels need {} rows ({} channels per row)",
+                beta.value().physical_volume() / tile_width,
+                num_channels,
+                gamma_beta_num_rows,
+                tile_width);
             TT_FATAL(a.device() == beta.value().device(), "Input and beta tensors must be on same device");
             TT_FATAL(beta.value().is_allocated(), "Operands to groupnorm need to be allocated in buffers on device!");
             TT_FATAL(
@@ -499,7 +592,9 @@ Tensor group_norm(
     std::optional<Tensor> beta,
     std::optional<Tensor> input_mask,
     std::optional<Tensor> negative_mask,
-    bool synthesize_negative_mask) {
+    bool synthesize_negative_mask,
+    std::optional<Tensor> mean,
+    std::optional<Tensor> rstd) {
     if (negative_mask.has_value()) {
         TT_FATAL(
             negative_mask.value().storage_type() == StorageType::DEVICE,
@@ -527,7 +622,9 @@ Tensor group_norm(
         .gamma = std::move(gamma),
         .beta = std::move(beta),
         .input_mask = std::move(input_mask),
-        .negative_mask = std::move(negative_mask)};
+        .negative_mask = std::move(negative_mask),
+        .mean = std::move(mean),
+        .rstd = std::move(rstd)};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

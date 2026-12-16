@@ -2,17 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from helpers.constraints import get_valid_math_fidelities
+from helpers.constraints import REUSE_DEST_MATH_OPS, get_valid_math_fidelities
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
     PERF_RUN_TYPES_QUASAR,
     EltwiseBinaryReuseDestType,
 )
-from helpers.param_config import parametrize, quasar_dest_sync_modes, runtime
+from helpers.param_config import (
+    parametrize,
+    quasar_dest_sync_modes,
+    runtime,
+    select_perf_tile_sizes,
+)
+from helpers.tile_constants import DEFAULT_TILE_C_DIM, MAX_FACE_R_DIM
 from quasar.test_eltwise_binary_reuse_dest_quasar import (
-    INPUT_DIMENSIONS,
     REUSE_DEST_FORMATS,
-    reuse_dest_mathops,
+    reuse_dest_input_dimensions,
+    reuse_dest_tile_dimensions,
 )
 from quasar.test_eltwise_binary_reuse_dest_quasar import (
     test_eltwise_binary_reuse_dest_quasar as run_eltwise_binary_reuse_dest,
@@ -22,18 +28,38 @@ from quasar.test_eltwise_binary_reuse_dest_quasar import (
 )
 
 
+def _perf_tile_dimensions(formats, math_fidelity, dest_sync):
+    """One tile size per MOP class that the functional sweep runs for this config.
+
+    select_perf_tile_sizes() only matches the (1, 32) representative of the tiny-tile class.
+    HiFi4 sweeps the class with (4, 32) alone, so the class is timed with the functional
+    sweep's own tiny shape (rows below a face, full width) when the representative is absent.
+    """
+    functional = reuse_dest_tile_dimensions(formats, math_fidelity, dest_sync)
+    selected = select_perf_tile_sizes(functional)
+    tiny = [
+        dims
+        for dims in functional
+        if dims[0] < MAX_FACE_R_DIM and dims[1] == DEFAULT_TILE_C_DIM
+    ]
+    if tiny and not any(dims in tiny for dims in selected):
+        selected.append(min(tiny))
+    return selected
+
+
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
     formats=REUSE_DEST_FORMATS,
-    mathop=lambda formats: reuse_dest_mathops(formats, is_perf=True),
+    mathop=REUSE_DEST_MATH_OPS,
     math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
     reuse_dest_type=[
         EltwiseBinaryReuseDestType.DEST_TO_SRCA,
         EltwiseBinaryReuseDestType.DEST_TO_SRCB,
     ],
-    dest_sync_mode=lambda: quasar_dest_sync_modes(is_perf=True),
-    input_dimensions=runtime(INPUT_DIMENSIONS),
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
+    tile_dimensions=runtime(_perf_tile_dimensions),
+    input_dimensions=runtime(reuse_dest_input_dimensions),
     output_dimensions=runtime(valid_output_dimensions),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
@@ -45,7 +71,8 @@ def test_perf_eltwise_binary_reuse_dest_quasar(
     mathop,
     reuse_dest_type,
     math_fidelity,
-    dest_sync_mode,
+    dest_sync,
+    tile_dimensions,
     input_dimensions,
     output_dimensions,
     run_types,
@@ -57,7 +84,8 @@ def test_perf_eltwise_binary_reuse_dest_quasar(
         mathop,
         reuse_dest_type,
         math_fidelity,
-        dest_sync_mode,
+        dest_sync,
+        tile_dimensions,
         input_dimensions,
         output_dimensions,
         run_types=run_types,

@@ -22,7 +22,7 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
             Per chip, per ring direction and per link one fabric link worker core reads (its own shard
             from the input, forwarded shards from the output) and sends each fabric chunk one fabric hop
             into the same pages of the neighbour's output; local copy cores write the chip's own shard
-            (and convert an ND-sharded input). Link workers sit as close as the core grid allows to their
+            (an ND-sharded input: the link workers write it). Link workers sit as close as the core grid allows to their
             link's Ethernet core. Calls are fenced: no chip writes into a neighbour's output before the
             neighbour has started the same call. Even rings are balanced (the opposite shard travels half
             each way). With ``cluster_axis=None`` on a torus whose sides are both at least 3, the mesh is
@@ -46,7 +46,9 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
             Args:
                 input_tensor: Row-major or tile-layout device tensor in DRAM.
                 dim: Tensor dimension along which device shards are concatenated.
-                output_tensor: Preallocated persistent output tensor.
+                output_tensor: Preallocated persistent output tensor: the worst-case gathered shape, or that with
+                    fewer rows along dim (a bounded output) for a partial gather. Rank r writes its rows at
+                    r * output_tensor.shape[dim] / num_devices, and a gathered prefix longer than that is clipped.
 
             Keyword Args:
                 cluster_axis: Device-mesh axis (0 or 1) participating in the collective; other
@@ -66,12 +68,13 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
                 input_batch_index: Optional batch slot selected from a persistent input cache.
                     When set, input has shape [B, 1, ...], output has batch 1, and only that
                     slot is transported.
-                gathered_dim_size: Optional active global gathered extent along ``dim``. The
-                    output tensor must still be allocated at its worst-case full gathered size.
-                    Each rank writes its active local prefix into that rank's fixed worst-case
-                    slot; bytes outside those prefixes are left unchanged. ``gathered_dim_size``
-                    is the total valid extent, not a contiguous output prefix: consumers must
-                    preserve the fixed per-rank stride when locating every rank's valid data.
+                gathered_dim_size: Optional active global gathered extent along ``dim``, at most
+                    the output's extent. Each rank writes its active local prefix into its own
+                    equal share of the output (output extent / ranks); bytes outside those
+                    prefixes are left unchanged. ``gathered_dim_size`` is the total valid extent,
+                    not a contiguous output prefix: consumers must preserve the per-rank stride
+                    when locating every rank's valid data. With it the output may be smaller than
+                    ranks x the input's extent, holding only the prefixes that fit a share.
                 input_batch_index_tensor: TRACE-SAFE form of ``input_batch_index``. A 1-element
                     uint32 ROW_MAJOR DRAM tensor holding the USER id; the reader reads it on-device
                     and recomposes the flat cache slot as

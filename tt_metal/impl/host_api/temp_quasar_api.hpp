@@ -8,9 +8,9 @@
 #include <set>
 #include <string>
 #include <variant>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 
 /**
  * The APIs in this file are for initial support of Quasar, our next-generation architecture.
@@ -84,6 +84,13 @@ struct QuasarComputeConfig {
     // enabled; on Quasar the vector unit is wired to TRISC0 only.
     // Needed by kernels that push data through the vector unit.
     bool enable_trisc0_rvv = false;
+
+    // Derived, not set by hand: true when this kernel drives either end of a DataflowBuffer from the
+    // SFPU thread (TRISC3). MakeGen2ComputeConfig fills it from config_2xx's
+    // sfpu_pipeline_{consumed,produced}_dfbs, the same lists that set a DFB's unpack_on_trisc3 /
+    // pack_on_trisc3. Off, TRISC3 compiles no DFB ops at all, like math (issue #69923); a legacy
+    // kernel naming TRISC3 on a DFB must set this itself, or the peer waits forever for credit.
+    bool uses_sfpu_pipeline_dfbs = false;
 
     std::vector<uint32_t> compile_args;
 

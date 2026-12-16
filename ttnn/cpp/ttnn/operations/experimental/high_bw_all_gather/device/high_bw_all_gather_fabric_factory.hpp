@@ -10,7 +10,7 @@
 
 #include "ttnn/device_operation.hpp"
 
-#include <tt-metalium/global_semaphore.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 
 namespace ttnn::operations::experimental::high_bw_all_gather {
 
@@ -20,6 +20,7 @@ namespace ttnn::operations::experimental::high_bw_all_gather {
 struct ChipShardPageGeometry {
     uint32_t num_outer_slices = 0;
     uint32_t pages_per_outer_slice = 0;
+    uint32_t output_pages_per_outer_slice = 0;  // a rank's output pages per outer slice (fewer: a bounded output)
     uint32_t pages_per_cache_slot = 0;          // input pages of one cache slot (selected-batch gathers)
     uint32_t local_gather_dim_length = 0;       // this chip's (input) length of the gather dim
     uint32_t gather_dim_elements_per_page = 1;  // tile height / width when gathering a tile dim, else 1
@@ -33,6 +34,7 @@ struct HighBwAllGatherFabricFactory {
         tt::tt_metal::KernelHandle fabric_link_worker_sender_kernel_id{};
         tt::tt_metal::KernelHandle local_copy_core_reader_kernel_id{};
         tt::tt_metal::KernelHandle local_copy_core_writer_kernel_id{};
+        bool has_local_copy_cores = false;  // false (non-interleaved input): the link workers write the own shard
         tt::tt_metal::GlobalSemaphore downstream_started_counter;
         tt::tt_metal::GlobalSemaphore shards_arrived_counter;
         CoreRangeSet fabric_link_worker_cores;  // the cores that use the two global counters

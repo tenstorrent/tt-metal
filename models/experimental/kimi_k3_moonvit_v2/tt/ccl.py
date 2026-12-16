@@ -26,12 +26,21 @@ one replay and the first of the next on the same slot.
 
 from __future__ import annotations
 
+import math
 from typing import NamedTuple
 
 import ttnn
 
 # Semaphores per ring attention call: one per all-gather direction (forward, backward).
 RING_ATTENTION_SEMAPHORES = 2
+# The ring: 4 Blackhole chips along one mesh axis, 2 links between neighbours. `FABRIC_2D_TORUS_X`, not
+# `FABRIC_1D_RING`, because a 1D ring cannot route the wraparound link of a LoudBox or Galaxy row.
+RING_FABRIC_CONFIG = ttnn.FabricConfig.FABRIC_2D_TORUS_X
+RING_NUM_LINKS = 2
+# Fabric packets of up to 15232 bytes, the Blackhole maximum (14 Bfp8_b tiles), instead of the default 4352. The ring
+# attention's K/V all-gather moves each chip's whole padded K and V on every call; in a sweep on a LoudBox ring the op
+# was faster with the larger packets, most of all at small images, and its outputs were unchanged.
+RING_MAX_PACKET_PAYLOAD_BYTES = 15232
 # Slots for the encoder's layers: alternating 0, 1, and the last layer on 2 when the count is odd.
 CCL_SLOTS = 3
 
@@ -45,6 +54,41 @@ def ccl_slot_for_layer(layer: int, num_layers: int) -> int:
     if num_layers % 2 == 1 and num_layers > 1 and layer == num_layers - 1:
         return 2
     return layer % 2
+
+
+def ring_fabric_router_config() -> ttnn.FabricRouterConfig:
+    """The fabric router config to open the ring's mesh with (`ttnn.set_fabric_config(..., router_config=...)`):
+    packets of up to `RING_MAX_PACKET_PAYLOAD_BYTES`."""
+    config = ttnn.FabricRouterConfig()
+    config.max_packet_payload_size_bytes = RING_MAX_PACKET_PAYLOAD_BYTES
+    return config
+
+
+def check_ring(mesh_device: ttnn.MeshDevice, mesh_axis: int) -> None:
+    """Raise ValueError unless `mesh_device` is one row of chips along `mesh_axis`, wired as a ring. The row's
+    width is the caller's to check.
+
+    On a ring every chip reaches its two neighbours through different ethernet directions. On a line the end
+    chips have one neighbour, so the fabric routes the wraparound hop out through the same direction as the
+    inward hop, and ring attention then waits forever on data that never arrives. The fabric type does not tell
+    the two apart: a Galaxy ring of 4 opens as a 2x2 MESH, the same type as a line."""
+    shape = tuple(mesh_device.shape)
+    width = shape[mesh_axis]
+    if math.prod(shape) != width:
+        raise ValueError(f"ring attention runs on one row of chips along mesh axis {mesh_axis}, got a {shape} mesh")
+    coords = [[0, 0] for _ in range(width)]
+    for column, coord in enumerate(coords):
+        coord[mesh_axis] = column
+    nodes = [mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*coord)) for coord in coords]
+    for column in range(width):
+        forward = ttnn.get_eth_forwarding_direction(mesh_device, nodes[column], nodes[(column + 1) % width])
+        backward = ttnn.get_eth_forwarding_direction(mesh_device, nodes[column], nodes[(column - 1) % width])
+        if forward is None or backward is None or forward == backward:
+            raise ValueError(
+                f"the {width} chips along mesh axis {mesh_axis} are not wired as a ring: chip {column} reaches "
+                f"chips {(column + 1) % width} and {(column - 1) % width} through ethernet directions {forward} "
+                f"and {backward}. Open device ids that form a ring"
+            )
 
 
 class ParallelFactor(NamedTuple):

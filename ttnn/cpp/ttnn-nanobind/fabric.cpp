@@ -12,13 +12,12 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <internal/fabric.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
 
 namespace ttnn::fabric {
 
@@ -157,10 +156,27 @@ void bind_fabric_api(nb::module_& mod) {
 
     mod.def(
         "get_fabric_config",
-        &tt::tt_fabric::GetFabricConfig,
+        [](const tt::tt_metal::distributed::MeshDevice& mesh_device) {
+            return tt::tt_fabric::GetFabricConfig(mesh_device);
+        },
+        nb::arg("mesh_device"),
+        R"(
+            Returns the fabric configuration in effect for ``mesh_device``.
+        )");
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    mod.def(
+        "get_fabric_config",
+        []() { return tt::tt_fabric::GetFabricConfig(); },
         R"(
             Returns the currently active global fabric configuration.
+
+            .. deprecated::
+                Pass ``mesh_device`` instead. This overload resolves the default context and will be
+                removed after 2026-12-31.
         )");
+#pragma GCC diagnostic pop
 
     mod.def(
         "setup_fabric_connection",

@@ -475,11 +475,11 @@ def test_where_without_sfploadmacro_replay_record_is_gathering_bracketed():
         DEST_SYNC,
         ITERATIONS,
         LOOP_FACTOR,
+        MATH_OP,
         NUM_BLOCKS,
         NUM_FACES,
         NUM_TILES_IN_BLOCK,
         PERF_RUN_TYPE,
-        SFPU_TERNARY_OP,
         SFPU_TERNARY_SCALAR,
         TILE_COUNT,
         UNPACK_TRANS_FACES,
@@ -501,7 +501,7 @@ def test_where_without_sfploadmacro_replay_record_is_gathering_bracketed():
         "sources/sfpu_ternary_gathering_nomacro_test.cpp",
         formats,
         templates=[
-            SFPU_TERNARY_OP(MathOperation.TTNNWhere),
+            MATH_OP(mathop=MathOperation.TTNNWhere),
             SFPU_TERNARY_SCALAR(0x40000000),
             APPROX_MODE(ApproximationMode.No),
             ITERATIONS(8),
@@ -546,14 +546,13 @@ def test_where_without_sfploadmacro_replay_record_is_gathering_bracketed():
 GATHERING_BUILD_VARIANTS = [
     (
         "transpose_dest 32-bit",
-        "test_transpose_dest.py::test_transpose_dest_float[fmt_dest_acc_math_transp_unpack_to_dest:"
-        "(InputOutputFormat[A:Float32,B:Float32,out:Float32], <DestAccumulation.Yes: True>, "
-        "<Transpose.Yes: True>, True)]",
+        "test_transpose_dest.py::test_transpose_dest_float[formats:Float32->Float32-dest_acc:Yes-"
+        "math_transpose_faces:Yes-unpack_to_dest:True-unpack_transpose_faces:No-dest_sync:Half-num_tiles_in_block:4]",
         "math",
     ),
     (
         "gcd (shared with lcm)",
-        "test_eltwise_binary_sfpu.py::test_eltwise_binary_sfpu_int_uniform[mathop:SfpuGcd-dest_acc:Yes]",
+        "test_eltwise_binary_sfpu.py::test_eltwise_binary_sfpu_int[formats:Int32->Int32-mathop:SfpuGcd-dest_acc:Yes]",
         "math",
     ),
     (
@@ -574,39 +573,33 @@ GATHERING_BUILD_VARIANTS = [
     (
         "binary bcast column (broadcast helper)",
         "test_eltwise_binary_sfpu.py::test_eltwise_binary_sfpu_bcast[formats:Float16_b->Float16_b-"
-        "bcast_dim:Column-mathop:SfpuElwsub-dest_acc:No]",
+        "sfpu_bcast_dim:Column-mathop:SfpuElwsub-dest_acc:No]",
         "math",
     ),
     (
         "sfpu reduce max/min uint16 in a 32-bit Dest (manual swap chain)",
         "test_sfpu_reduce.py::test_sfpu_reduce[formats:UInt16->UInt16-mathop:ReduceColumn-dest_acc:Yes-"
-        "input_bounds:(0, 1000)-reduce_pool:Max-dimension_combinations:[32, 32]-reduced_extent:15]",
+        "input_bounds:(0, 1000)-pool_type:Max-input_dimensions:[32, 32]-reduced_extent:15]",
         "math",
     ),
     (
         "sfpu reduce max/min float (LOADMACRO swap chain)",
         "test_sfpu_reduce.py::test_sfpu_reduce[formats:Float16_b->Float16_b-mathop:ReduceColumn-"
-        "dest_acc:No-input_bounds:(-1000, 1000)-reduce_pool:Max-dimension_combinations:[32, 32]-"
+        "dest_acc:No-input_bounds:(-1000, 1000)-pool_type:Max-input_dimensions:[32, 32]-"
         "reduced_extent:15]",
         "math",
     ),
     (
         "sfpu reduce sum/avg float (tree reduce)",
         "test_sfpu_reduce.py::test_sfpu_reduce[formats:Float16_b->Float16_b-mathop:ReduceColumn-"
-        "dest_acc:No-input_bounds:(-1000, 1000)-reduce_pool:Sum-dimension_combinations:[32, 32]-"
+        "dest_acc:No-input_bounds:(-1000, 1000)-pool_type:Sum-input_dimensions:[32, 32]-"
         "reduced_extent:15]",
         "math",
     ),
     (
         "sfpu reduce sum/avg integer (tree reduce)",
         "test_sfpu_reduce.py::test_sfpu_reduce[formats:Int32->Int32-mathop:ReduceColumn-dest_acc:Yes-"
-        "input_bounds:(-1000, 1000)-reduce_pool:Sum-dimension_combinations:[32, 32]-reduced_extent:1]",
-        "math",
-    ),
-    (
-        "sfpu reduce max/min signed int32 (swap chain)",
-        "test_sfpu_reduce.py::test_sfpu_reduce[formats:Int32->Int32-mathop:ReduceColumn-dest_acc:Yes-"
-        "input_bounds:(-1000, 1000)-reduce_pool:Max-dimension_combinations:[32, 32]-reduced_extent:1]",
+        "input_bounds:(-1000, 1000)-pool_type:Sum-input_dimensions:[32, 32]-reduced_extent:1]",
         "math",
     ),
     (
@@ -653,27 +646,27 @@ GATHERING_BUILD_VARIANTS = [
     ),
     (
         "generalized moe gate eltwise binary reload",
-        "test_generalized_moe_gate.py::test_generalized_moe_gate_binary[math_op:Elwadd-reload:True]",
+        "test_generalized_moe_gate.py::test_generalized_moe_gate_binary[mathop:Elwadd-reload:True]",
         "math",
     ),
     (
         "reduce_block_max_row (reduce_custom)",
-        "test_reduce_block_max.py::test_reduce_block_max[formats:Float16_b->Float16_b-block_ct_dim:1-tile_dimensions:[32, 32]]",
+        "test_reduce_block_max.py::test_reduce_block_max[formats:Float16_b->Float16_b-block_ct_dim:1-tile_dimensions:[32, 32]-rows_per_dest:1]",
         "math",
     ),
     (
         "reduce_block_max_row fp32 Dest",
-        "test_reduce_block_max.py::test_reduce_block_max[formats:Float16_b->Float32-block_ct_dim:1-tile_dimensions:[32, 32]]",
+        "test_reduce_block_max.py::test_reduce_block_max[formats:Float16_b->Float32-block_ct_dim:1-tile_dimensions:[32, 32]-rows_per_dest:1]",
         "math",
     ),
     (
         "reduce_block_max_row runtime (reduce_runtime_custom)",
-        "test_reduce_block_max.py::test_reduce_block_max_runtime[formats:Float16_b->Float16_b-block_ct_dim:1-tile_dimensions:[32, 32]]",
+        "test_reduce_block_max.py::test_reduce_block_max_runtime[formats:Float16_b->Float16_b-block_ct_dim:1-tile_dimensions:[32, 32]-dest_sync:Half-rows_per_dest:1]",
         "math",
     ),
     (
         "reduce_block_max_row runtime fp32 Dest",
-        "test_reduce_block_max.py::test_reduce_block_max_runtime[formats:Float16_b->Float32-block_ct_dim:1-tile_dimensions:[32, 32]]",
+        "test_reduce_block_max.py::test_reduce_block_max_runtime[formats:Float16_b->Float32-block_ct_dim:1-tile_dimensions:[32, 32]-dest_sync:Half-rows_per_dest:1]",
         "math",
     ),
     (
@@ -771,8 +764,9 @@ def test_kernel_replay_records_are_gathering_bracketed(
 
 @blackhole_only
 def test_mac_replay_records_are_gathering_bracketed():
-    """mac_init's record (no harness test drives the kernel; a build-only driver instantiates
-    the bf16 and fp32 inits) must sit inside disable_gathering()/enable_gathering()."""
+    """mac_init's record (sfpu_ternary_test.cpp runs mac without gathering, so a build-only
+    driver instantiates the bf16 and fp32 inits) must sit inside disable_gathering()/enable_gathering().
+    """
     from helpers.llk_params import DestAccumulation
 
     formats = input_output_formats([DataFormat.Float16_b], same=True)[0]

@@ -89,13 +89,6 @@ ALWI void read_kernel_with_top_left_index(
                 constexpr uint32_t tail_elems = (num_tilized_rows - total_elems_to_reduce) * row_stride_elems;
                 fill_with_val(
                     in_cb.get_write_ptr() + tail_offset_bytes, tail_elems, static_cast<uint16_t>(bf16_init_value));
-#ifdef ARCH_QUASAR
-                // Quasar sim coherency: write back the CPU-store tail fill so compute's TL1 read of in_cb's
-                // pad rows sees the init value (not stale L1). Same reason as the window-copy write-back.
-                flush_l2_cache_range(
-                    static_cast<uintptr_t>(in_cb.get_write_ptr() + tail_offset_bytes),
-                    static_cast<size_t>(tail_elems) * 2);
-#endif
             }
         }
         for (uint32_t h = 0; h < kernel_h; ++h) {
@@ -273,35 +266,25 @@ void kernel_main() {
     DataflowBuffer config_cb(config_cb_id);
 #endif
 
-    // QSR max_pool fix: for a partial-face window (face_r_dim < 16, e.g. 3x3 -> 9), need_to_initialize_in_cb
-    // is false, but the quasar reduce reads the FULL 16-row face while the reader fills only the populated
-    // rows -> the unwritten face rows leak stale L1 into the max (value inflation; masked only when the L1
-    // residue happens to be <= the data). Force the -inf pre-clear for MAX pool. -inf is the max identity,
-    // so pre-clearing can never change a correct max; the once-at-init clear persists across the in_cb ring
-    // because the reader never overwrites those rows. (Real fix: make the quasar reduce respect face_r_dim.)
+    // Max pool: the reduce reads the whole in_cb page, but parts of it are never written with data (the
+    // columns past a c-block narrower than its tiles, and the tail rows of a large window's partial chunk).
+    // They must hold -inf (the max identity) or stale L1 leaks into the max, so always pre-clear the ring for
+    // MAX pool; need_to_initialize_in_cb does not cover every such case.
     constexpr bool force_max_clear = !is_avg_pool;
     // fill the clear cb (every reader thread fills and reads back its own lane's copy at its write
     // cursor; no push — compute's census binding never waits)
     if constexpr (is_avg_pool || need_to_initialize_in_cb || force_max_clear) {
         fill_with_val(clear_value_cb.get_write_ptr(), TILE_HEIGHT * TILE_WIDTH, bf16_init_value);
-#ifdef ARCH_QUASAR
-        // CPU-store fill; clear_out_tiles later NoC-reads this tile from SRAM — write it back
-        // (same as the scalar init below).
-        flush_l2_cache_range(
-            static_cast<uintptr_t>(clear_value_cb.get_write_ptr()), static_cast<size_t>(TILE_HEIGHT * TILE_WIDTH) * 2);
-#endif
-        // for average pool the boundary fill in the large-kernel loop covers it, no need to initialize here
-        if constexpr (!is_avg_pool || !is_large_kernel) {
-            // Clear the WHOLE in_cb ring with the pool identity (-inf for max, 0 for avg — a zero
-            // fill is only valid for non-negative inputs). A thread's ring entries are strided, so
-            // every thread recovers the ring base and idempotently fills it all. Direct CPU fill +
-            // flush: clear_out_tiles' NoC self-loopback read is unreliable on the Quasar sim.
-            const uint32_t icb_base = in_cb.get_write_ptr() - get_my_thread_id() * in_cb.get_entry_size();
-            const uint32_t clear_bytes = in_cb.get_entry_size() * multi_buffering_factor * get_num_threads();
-            fill_with_val(icb_base, clear_bytes / 2, bf16_init_value);
-#ifdef ARCH_QUASAR
-            flush_l2_cache_range(static_cast<uintptr_t>(icb_base), static_cast<size_t>(clear_bytes));
-#endif
+        // Clear this thread's in_cb ring entries with the pool identity (-inf for max, 0 for avg — a zero
+        // fill is only valid for non-negative inputs). The ring is STRIDED: a thread owns every
+        // num_threads-th entry, starting at its write pointer, so each thread fills only its own entries and
+        // never races another thread that has started writing data. Direct CPU fill: clear_out_tiles' NoC
+        // self-loopback read is unreliable on the Quasar sim. Large avg windows need this too: when the c-block
+        // is narrower than its tiles (e.g. 16 channels in a 32-wide tile), a full chunk writes only part of the
+        // entry, and the rest would keep the previous op's data.
+        const uint32_t own_base = in_cb.get_write_ptr();
+        for (uint32_t k = 0; k < multi_buffering_factor; ++k) {
+            fill_with_val(own_base + k * in_cb.get_stride_size(), in_cb.get_entry_size() / 2, bf16_init_value);
         }
     }
 
@@ -311,11 +294,6 @@ void kernel_main() {
         // values for the remaining faces will be reused from the first one. This is safe here because there’s no
         // difference between the first and second face.
         fill_with_val(in_scalar_cb.get_write_ptr(), FACE_WIDTH, bf16_scalar >> 16);
-#ifdef ARCH_QUASAR
-        // Quasar sim coherency: the reduce scalar is a CPU-store fill through the DM L1/L2 cache, but the
-        // compute reduce reads it directly from TL1; write back so compute doesn't multiply by a STALE scalar.
-        flush_l2_cache_range(static_cast<uintptr_t>(in_scalar_cb.get_write_ptr()), static_cast<size_t>(FACE_WIDTH) * 2);
-#endif
         in_scalar_cb.push_back(1);
     }
     const uint32_t core_nhw_index = get_arg(args::core_nhw_index);
@@ -466,21 +444,9 @@ void kernel_main() {
                 // NoC self-loopback async_read: on HW both are correct, but the sim's per-stick self-loopback
                 // read under multi-core load silently drops/duplicates sticks (the zero-write + adjacent-dup
                 // artifacts). A straight L1 copy is race-free and HW-faithful.
-                //
-                // COHERENCY: the compute packer wrote this stick's reduced row directly to Tensix L1 (TL1),
-                // bypassing this DM core's private L1 D$ / shared L2. The scratch CB is single-buffered, so
-                // its L1 line address is constant across sticks: after the first read caches it, every later
-                // read hits the STALE cached copy (all sticks would read stick 0's result). On HW the reader
-                // must invalidate any address another agent wrote before reading it (invalidate_l1_cache() is
-                // a no-op on Quasar DM). Invalidate the scratch row's L2+L1D lines so the load re-fetches the
-                // freshly packed data from TL1. The prior NoC-read path avoided this because the NoC engine
-                // reads TL1 directly (non-snooping), never through the DM cache. Arch-split: Quasar (tt-2xx)
-                // has invalidate_l2_cache_range; WH/BH have no L2, so invalidate_l1_cache() (equivalent effect).
-#ifdef ARCH_QUASAR
-                invalidate_l2_cache_range(scratch_row0_addr, out_row_bytes);
-#else
+                // The packer wrote this row behind the reader's back: drop any cached copy before reading it
+                // (BH L1 cache; on Quasar DM get_read_ptr() is already the uncached alias).
                 invalidate_l1_cache();
-#endif
                 const uint32_t out_dst_addr = out_shard_cb.get_write_ptr() - my_lane * out_shard_cb.get_entry_size() +
                                               global_stick * out_row_bytes;
                 volatile tt_l1_ptr uint32_t* src_w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_row0_addr);
@@ -488,14 +454,6 @@ void kernel_main() {
                 for (uint32_t w = 0; w < out_row_bytes >> 2; ++w) {
                     dst_w[w] = src_w[w];
                 }
-                // Write-back the copied output row to TL1 so the host device->host read-back (and any NoC
-                // consumer) sees it, not this DM core's cached copy. Without this the output stick keeps its
-                // pre-kernel stale L1 -> the got.max=2.0 leak. Write-side analog of the scratch invalidate
-                // above and the in_cb write-back in read_kernel_with_top_left_index. (Quasar tt-2xx L2; WH/BH
-                // have no L2 so the write is already visible to the NoC engine.)
-#ifdef ARCH_QUASAR
-                flush_l2_cache_range(reinterpret_cast<uintptr_t>(dst_w), static_cast<size_t>(out_row_bytes));
-#endif
                 // limited to the first few global sticks to avoid flooding/crashing the dprint server.
                 // Distinct sensible values per stick => compute/reduce/pack is fine and the bug is in the
                 // out-copy/assembly; constant/garbage (e.g. 2.0) => compute-side or a fixed/stale read.
