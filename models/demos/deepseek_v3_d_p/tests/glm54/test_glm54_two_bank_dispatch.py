@@ -139,10 +139,10 @@ DISPATCH_STEPS = (
     "attention, full grid",
     "attention + prefix dispatch on sub-devices",
 )
-# Ceilings use the midpoint of two local 14 kW Galaxy runs plus 10%, rounded up to 0.1 us.
+# Ceilings use the faster time per step from two local 14 kW Galaxy runs plus 10%, rounded up to 0.1 us.
 DISPATCH_CEILINGS_US = {
-    14: dict(zip(DISPATCH_STEPS, (141.3, 270.7, 260.1, 60.6, 446.2, 544.4))),
-    62: dict(zip(DISPATCH_STEPS, (147.6, 669.8, 661.4, 60.4, 563.1, 1016.9))),
+    14: dict(zip(DISPATCH_STEPS, (141.1, 274.8, 267.3, 61.0, 442.2, 546.9))),
+    62: dict(zip(DISPATCH_STEPS, (147.4, 669.4, 660.7, 60.7, 564.0, 1020.5))),
 }
 
 
