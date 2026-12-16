@@ -1,0 +1,105 @@
+HOST OM-F3-GBH02 user ubuntu 2026-12-16T00:40:58Z
+== jobs/ folders (all tasks): count and oldest/newest
+12
+/mnt/sulphur/fasth3/jobs/t1936ic3/
+/mnt/sulphur/fasth3/jobs/p1/
+== jobs/ folders not of t1936 (first 12 names)
+/mnt/sulphur/fasth3/jobs/p1/
+/mnt/sulphur/fasth3/jobs/p2/
+/mnt/sulphur/fasth3/jobs/t1713pada1/
+== jobs/t1936*: kb files links notours special
+/mnt/sulphur/fasth3/jobs/t1936fw1 kb=12 files=2 links=0 special=0 names=RESULT hold.out 
+/mnt/sulphur/fasth3/jobs/t1936ga1 kb=36 files=3 links=0 special=0 names=RESULT flash.log hold.out 
+/mnt/sulphur/fasth3/jobs/t1936gw1 kb=60 files=4 links=0 special=0 names=RESULT flash.log hold.out stop 
+/mnt/sulphur/fasth3/jobs/t1936gw2 kb=108 files=4 links=0 special=0 names=RESULT flash.log hold.out stop 
+/mnt/sulphur/fasth3/jobs/t1936gw3 kb=72 files=3 links=0 special=0 names=RESULT flash.log hold.out 
+/mnt/sulphur/fasth3/jobs/t1936ia1 kb=228 files=3 links=0 special=0 names=RESULT flash.log hold.out 
+/mnt/sulphur/fasth3/jobs/t1936ic1 kb=156 files=4 links=0 special=0 names=RESULT flash.log hold.out stop 
+/mnt/sulphur/fasth3/jobs/t1936ic2 kb=44 files=4 links=0 special=0 names=RESULT flash.log hold.out stop 
+/mnt/sulphur/fasth3/jobs/t1936ic3 kb=44 files=4 links=0 special=0 names=RESULT flash.log hold.out stop 
+== in/t1936.new
+total 8
+drwxrwxr-x 2 ubuntu ubuntu 4096 2026-12-15T23:31:57 .
+drwxrwxr-x 5 ubuntu ubuntu 4096 2026-12-15T23:31:57 ..
+== t1936/ and cache/t1936-aside
+/mnt/sulphur/fasth3/cache/t1936-aside:
+total 8
+drwxrwxr-x 2 ubuntu ubuntu 4096 2026-12-15T22:03:43 .
+drwxrwxr-x 5 ubuntu ubuntu 4096 2026-12-15T22:03:43 ..
+
+/mnt/sulphur/fasth3/t1936:
+total 8
+drwxrwxr-x  2 ubuntu ubuntu 4096 2026-12-15T22:03:43 .
+drwxrwxr-x 16 ubuntu ubuntu 4096 2026-12-16T00:00:19 ..
+-rw-rw-r--  1 ubuntu ubuntu    0 2026-12-15T22:03:43 LEAF-LINKED
+== top of the lane
+total 100
+drwxrwxr-x 16 ubuntu ubuntu 4096 2026-12-16T00:00:19 .
+drwxr-xr-x 34 ubuntu ubuntu 4096 2026-12-15T23:57:35 ..
+-rw-rw-r--  1 ubuntu ubuntu    0 2026-12-09T08:18:47 DONE-base
+-rw-rw-r--  1 ubuntu ubuntu    0 2026-12-09T08:13:23 DONE-build
+-rw-rw-r--  1 ubuntu ubuntu    0 2026-12-09T08:13:27 DONE-check
+-rw-rw-r--  1 ubuntu ubuntu    0 2026-12-09T08:14:53 DONE-flash
+-rw-rw-r--  1 ubuntu ubuntu    0 2026-12-09T08:53:09 DONE-small
+-rw-rw-r--  1 ubuntu ubuntu    0 2026-12-09T08:21:48 DONE-transformer
+-rw-rw-r--  1 ubuntu ubuntu    0 2026-12-09T08:07:11 DONE-venv
+-rw-rw-r--  1 ubuntu ubuntu  265 2026-12-09T10:38:06 HOLD.last
+-rw-rw-r--  1 ubuntu ubuntu   20 2026-12-09T08:03:35 LANE
+-rw-rw-r--  1 ubuntu ubuntu 4579 2026-12-09T16:15:57 READY
+-rw-rw-r--  1 ubuntu ubuntu 3804 2026-12-09T08:51:40 READY.held.last
+-rw-rw-r--  1 ubuntu ubuntu   93 2026-12-15T21:40:28 ROUTE
+-rw-rw-r--  1 ubuntu ubuntu  114 2026-12-09T10:38:04 ROUTE.before-t1936
+-rw-rw-r--  1 ubuntu ubuntu 1091 2026-12-09T08:52:53 SHA256SUMS.small
+drwxrwxr-x  2 ubuntu ubuntu 4096 2026-12-15T21:40:28 bin
+drwxrwxr-x 20 ubuntu ubuntu 4096 2026-12-09T03:00:56 build-f1d42f712847
+drwxrwxr-x  5 ubuntu ubuntu 4096 2026-12-15T22:03:43 cache
+drwxrwxr-x  4 ubuntu ubuntu 4096 2026-12-09T08:06:53 home
+drwxrwxr-x  5 ubuntu ubuntu 4096 2026-12-15T23:31:57 in
+-rw-rw-r--  1 ubuntu ubuntu    0 2026-12-16T00:00:33 job.lock
+drwxr-xr-x 14 ubuntu ttdev  4096 2026-12-16T00:00:33 jobs
+drwxrwxr-x  4 ubuntu ubuntu 4096 2026-12-09T08:13:28 models
+drwxr-xr-x  7 ubuntu ttdev  4096 2026-12-15T20:55:52 out
+-rw-rw-r--  1 ubuntu ubuntu    0 2026-12-16T00:00:18 submit.lock
+-rw-rw-r--  1 ubuntu ubuntu   30 2026-12-16T00:00:19 submit.state
+drwxrwxr-x  2 ubuntu ubuntu 4096 2026-12-15T22:03:43 t1936
+drwxrwxr-x  2 ubuntu ubuntu 4096 2026-12-15T23:31:57 tasks
+drwxrwxr-x  4 ubuntu ubuntu 4096 2026-12-09T08:30:42 tmp
+drwxrwxr-x  5 ubuntu ubuntu 4096 2026-12-09T06:53:33 tree-ba296b215de6
+drwxrwxr-x  8 ubuntu ubuntu 4096 2026-12-09T08:07:08 uv-cache
+drwxrwxr-x  6 ubuntu ubuntu 4096 2026-12-09T08:07:08 venv
+== HOLD.last (first line)
+1796900400 sulphur holds f302 for its rollout (its task 9942), its stream proof (9941) and its Flash proof (9870), notes 89873ce2fd76d25b and d5b42ce215252d3b; no FastH3 job before its note that f302 
+== submit.state
+860 t1936ic3 t1936 1797379219
+== open files of our user under the lane (names)
+== cwd of any process under the lane
+== job.lock
+-rw-rw-r-- 1 ubuntu ubuntu 0 2026-12-16T00:00:33 /mnt/sulphur/fasth3/job.lock
+job.lock free
+== broker
+RUNNING
+  ID            Owner        Runtime  Command
+  863         👤 ltx-host  5m17s    [PREEMPTABLE 25min] source python_env/bin/activate && cd /opt/ltx-server-release
+
+QUEUED
+  #  ID            Owner        Command
+  1  869         👤 ubuntu    python3 /home/ubuntu/.cache/sulphur-yield/yield_guard.py --b
+
+RECENT (last 15)
+Los Angeles JOB ID OWNER              RUNTIME    WAIT STATUS      EXIT  COMMAND
+15 16:36:28 869    👤 ubuntu                -  272.5s queued         -  python3 /home/ubuntu/.cache/sulphur-yield/yield_guard.py --box f302 --
+15 16:35:43 863    👤 ltx-host         317.8s  224.8s running        -  source python_env/bin/activate && cd /opt/ltx-server-releases/54287b07
+15 16:35:43 868    🔧 hold             163.5s       - ended          0  device RECOVERED, hold ended: ready for tenants
+15 16:35:10 867    🔧 fabric-check      32.8s       - completed      0  /opt/tt-device-broker/fabric-check.sh
+15 16:33:00 866    🔧 health-gate       32.8s       - completed      0  tt-smi -glx_reset
+15 16:32:59 865    🔧 hold               0.0s       - started        0  device HELD, refused to tenants: device unverified: gate/post-job: job
+15 16:32:14 864    👤 ubuntu                -       - killed         -  python3 /home/ubuntu/.cache/sulphur-yield/yield_guard.py --box f302 --
+15 16:26:51 862    👤 ubuntu           350.6s  868.3s failed       137  python3 /home/ubuntu/.cache/sulphur-yield/yield_guard.py --box f302 --
+15 16:01:22 861    👤 ltx-host        1526.5s    7.1s completed      0  source python_env/bin/activate && cd /opt/ltx-server-releases/54287b07
+15 16:00:33 860    👤 ubuntu            47.0s   13.7s completed      0  /mnt/sulphur/fasth3/bin/job1599.sh flash t1936ic3 570 t1936 base,noise
+15 15:43:46 859    👤 ltx-host        1003.6s    6.8s completed      0  source python_env/bin/activate && cd /opt/ltx-server-releases/54287b07
+15 15:43:08 858    👤 ubuntu            35.8s   77.0s completed      0  /mnt/sulphur/fasth3/bin/job1599.sh flash t1936ic2 570 t1936 base,noise
+15 15:41:02 857    👤 ltx-host         122.5s       - completed      0  source python_env/bin/activate && cd /opt/ltx-server-releases/54287b07
+15 15:40:41 856    👤 ubuntu            16.8s   15.4s completed      0  /mnt/sulphur/fasth3/bin/job1599.sh flash t1936ga1 570 t1936 base,samp-
+15 15:14:27 855    👤 ltx-host        1571.1s   12.0s completed      0  source python_env/bin/activate && cd /opt/ltx-server-releases/54287b07
+LS2_END

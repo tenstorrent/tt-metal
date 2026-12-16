@@ -1,0 +1,94 @@
+HOST OM-F3-GBH02 user ubuntu at 16:38:22 PST 12-15
+TOP ubuntu directory; /dev/nvme1n1   4595156M
+== names with 1936 in the lane (depth <= 4)
+f ubuntu 2026-12-09 10:38 ./ROUTE.before-t1936
+d ubuntu 2026-12-15 22:03 ./cache/t1936-aside
+f ubuntu 2026-12-15 20:50 ./in/drive_flash1936.py
+d ubuntu 2026-12-15 20:50 ./in/t1936
+d ubuntu 2026-12-15 23:31 ./in/t1936.new
+f ubuntu 2026-12-15 20:49 ./in/t1936/export1936.py
+f ubuntu 2026-12-15 20:49 ./in/t1936/post1936.py
+d ubuntu 2026-12-15 20:55 ./jobs/t1936fw1
+d ubuntu 2026-12-15 23:40 ./jobs/t1936ga1
+d ubuntu 2026-12-15 21:51 ./jobs/t1936gw1
+d ubuntu 2026-12-15 22:41 ./jobs/t1936gw2
+d ubuntu 2026-12-15 23:04 ./jobs/t1936gw3
+d ubuntu 2026-12-15 23:01 ./jobs/t1936ia1
+d ubuntu 2026-12-15 23:14 ./jobs/t1936ic1
+d ubuntu 2026-12-15 23:43 ./jobs/t1936ic2
+d ubuntu 2026-12-16 00:01 ./jobs/t1936ic3
+d ubuntu 2026-12-16 00:01 ./out/t1936
+d ubuntu 2026-12-15 22:03 ./t1936
+f ubuntu 2026-12-15 20:50 ./tasks/t1936.env
+f ubuntu 2026-12-15 20:50 ./tasks/t1936b.env
+f ubuntu 2026-12-15 20:50 ./tasks/t1936so.env
+f ubuntu 2026-12-15 23:31 ./tasks/t1936soa.env
+f ubuntu 2026-12-15 23:31 ./tasks/t1936soh.env
+f ubuntu 2026-12-15 23:31 ./tasks/t1936sov.env
+== cache/dit/minimax-h3 and cache/t1936-aside
+ls: cannot access 'cache/t1936-aside/*': No such file or directory
+drwxrwxrwx 3 ubuntu ttdev  4096 2026-12-09 08:36 cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3
+drwxrwxr-x 3 ubuntu ubuntu 4096 2026-12-15 22:03 cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln
+drwxrwxrwx 3 ubuntu ttdev  4096 2026-12-09 08:35 cache/dit/minimax-h3/text_encoder
+drwxrwxr-x 3 ubuntu ubuntu 4096 2026-12-09 08:42 cache/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9
+drwxrwxrwx 3 ubuntu ttdev  4096 2026-12-09 08:37 cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm
+drwxrwxrwx 3 ubuntu ttdev  4096 2026-12-09 08:39 cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc
+drwxrwxrwx 3 ubuntu ttdev  4096 2026-12-09 08:38 cache/dit/minimax-h3/vision_tower
+drwxrwxr-x 2 ubuntu ubuntu 4096 2026-12-15 22:03 cache/t1936-aside
+== leaf name in out/t1936/rows.jsonl
+35 out/t1936/rows.jsonl
+      4 comfy_pruned_v1t_40222982712_resident_adaln
+== items
+ITEM in/drive_flash1936.py kb=24 files=1 links=0 dirs=0 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 20:50
+ITEM in/t1936 kb=868 files=6 links=0 dirs=1 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 20:50
+ITEM tasks/t1936.env kb=4 files=1 links=0 dirs=0 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 20:50
+ITEM tasks/t1936b.env kb=4 files=1 links=0 dirs=0 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 20:50
+ITEM tasks/t1936so.env kb=4 files=1 links=0 dirs=0 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 20:50
+ITEM tasks/t1936soa.env kb=4 files=1 links=0 dirs=0 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 23:31
+ITEM tasks/t1936soh.env kb=4 files=1 links=0 dirs=0 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 23:31
+ITEM tasks/t1936sov.env kb=4 files=1 links=0 dirs=0 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 23:31
+ITEM out/t1936 kb=5455968 files=103 links=0 dirs=1 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-16 00:01
+ITEM t1936 kb=4 files=1 links=0 dirs=1 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 22:03
+ITEM cache/t1936-aside kb=4 files=0 links=0 dirs=1 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 22:03
+ITEM cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln kb=2192 files=0 links=531 dirs=2 notours=0 special=0 mounts=0 hardlinked=0 newest=2026-12-15 22:03
+    531 /mnt/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
+== other tasks' env files and job scripts that name the leaf or 1936
+tasks/t1936.env
+tasks/t1936b.env
+tasks/t1936so.env
+tasks/t1936soa.env
+tasks/t1936soh.env
+tasks/t1936sov.env
+bin/hold-health.sh
+in/drive_flash1936.py
+== processes (args of every user; cwd and open files of user ubuntu only: no sudo)
+open files of ubuntu under the lane: 5
+cwd pid 3764331 /mnt/sulphur/fasth3
+== broker and lane state
+RUNNING
+  ID            Owner        Runtime  Command
+  863         👤 ltx-host  2m42s    [PREEMPTABLE 25min] source python_env/bin/activate && cd /opt/ltx-server-release
+QUEUED
+  #  ID            Owner        Command
+  1  869         👤 ubuntu    python3 /home/ubuntu/.cache/sulphur-yield/yield_guard.py --b
+RECENT (last 15)
+Los Angeles JOB ID OWNER              RUNTIME    WAIT STATUS      EXIT  COMMAND
+15 16:36:28 869    👤 ubuntu                -  117.1s queued         -  python3 /home/ubuntu/.cache/sulphur-yield/yield_guard.py --box f302 --
+15 16:35:43 863    👤 ltx-host         162.5s  224.8s running        -  source python_env/bin/activate && cd /opt/ltx-server-releases/54287b07
+15 16:35:43 868    🔧 hold             163.5s       - ended          0  device RECOVERED, hold ended: ready for tenants
+15 16:35:10 867    🔧 fabric-check      32.8s       - completed      0  /opt/tt-device-broker/fabric-check.sh
+15 16:33:00 866    🔧 health-gate       32.8s       - completed      0  tt-smi -glx_reset
+15 16:32:59 865    🔧 hold               0.0s       - started        0  device HELD, refused to tenants: device unverified: gate/post-job: job
+15 16:32:14 864    👤 ubuntu                -       - killed         -  python3 /home/ubuntu/.cache/sulphur-yield/yield_guard.py --box f302 --
+15 16:26:51 862    👤 ubuntu           350.6s  868.3s failed       137  python3 /home/ubuntu/.cache/sulphur-yield/yield_guard.py --box f302 --
+15 16:01:22 861    👤 ltx-host        1526.5s    7.1s completed      0  source python_env/bin/activate && cd /opt/ltx-server-releases/54287b07
+15 16:00:33 860    👤 ubuntu            47.0s   13.7s completed      0  /mnt/sulphur/fasth3/bin/job1599.sh flash t1936ic3 570 t1936 base,noise
+15 15:43:46 859    👤 ltx-host        1003.6s    6.8s completed      0  source python_env/bin/activate && cd /opt/ltx-server-releases/54287b07
+15 15:43:08 858    👤 ubuntu            35.8s   77.0s completed      0  /mnt/sulphur/fasth3/bin/job1599.sh flash t1936ic2 570 t1936 base,noise
+15 15:41:02 857    👤 ltx-host         122.5s       - completed      0  source python_env/bin/activate && cd /opt/ltx-server-releases/54287b07
+15 15:40:41 856    👤 ubuntu            16.8s   15.4s completed      0  /mnt/sulphur/fasth3/bin/job1599.sh flash t1936ga1 570 t1936 base,samp-
+15 15:14:27 855    👤 ltx-host        1571.1s   12.0s completed      0  source python_env/bin/activate && cd /opt/ltx-server-releases/54287b07
+lane submit.state: 860 t1936ic3 t1936 1797379219
+bin/hold-health.sh rc=1 (0 = no job runs or waits)
+HOLD.last
+LS_END

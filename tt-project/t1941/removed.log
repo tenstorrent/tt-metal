@@ -1,0 +1,60 @@
+RM START OM-F3-GBH02 user ubuntu 2026-12-16T00:43:21Z free 4705439288 KiB
+RM lane's last job 860 (t1936ic3): status 'completed'
+RM gates passed: no lane job in the broker, job.lock free, no process names or sits in a t1936 item
+RM leaf name(s) in out/t1936/rows.jsonl: comfy_pruned_v1t_40222982712_resident_adaln 
+RM DONE file /mnt/sulphur/fasth3/in/drive_flash1936.py kb=24 rc=0 still-there=no
+RM DONE file /mnt/sulphur/fasth3/tasks/t1936.env kb=4 rc=0 still-there=no
+RM DONE file /mnt/sulphur/fasth3/tasks/t1936b.env kb=4 rc=0 still-there=no
+RM DONE file /mnt/sulphur/fasth3/tasks/t1936so.env kb=4 rc=0 still-there=no
+RM DONE file /mnt/sulphur/fasth3/tasks/t1936soa.env kb=4 rc=0 still-there=no
+RM DONE file /mnt/sulphur/fasth3/tasks/t1936soh.env kb=4 rc=0 still-there=no
+RM DONE file /mnt/sulphur/fasth3/tasks/t1936sov.env kb=4 rc=0 still-there=no
+RM GO tree /mnt/sulphur/fasth3/in/t1936 kb=868 files=6 (00:43:24Z)
+RM DONE tree /mnt/sulphur/fasth3/in/t1936 kb=868 files=6 rc=0 still-there=no free-delta=868KiB (00:43:24Z)
+RM DONE emptydir /mnt/sulphur/fasth3/in/t1936.new rc=0 still-there=no
+RM GO leaf /mnt/sulphur/fasth3/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln kb=2192 links=531 links-with-another-target-prefix=0
+RM DONE leaf /mnt/sulphur/fasth3/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln links-deleted=531 rc=0 left-inside=0 rmdir-rc=0 still-there=no
+RM DONE file /mnt/sulphur/fasth3/t1936/LEAF-LINKED kb=0 rc=0 still-there=no
+RM DONE emptydir /mnt/sulphur/fasth3/t1936 rc=0 still-there=no
+RM DONE emptydir /mnt/sulphur/fasth3/cache/t1936-aside rc=0 still-there=no
+RM GO tree /mnt/sulphur/fasth3/out/t1936 kb=5455968 files=103 (00:43:25Z)
+RM DONE tree /mnt/sulphur/fasth3/out/t1936 kb=5455968 files=103 rc=0 still-there=no free-delta=5455968KiB (00:43:25Z)
+RM ABSENT /mnt/sulphur/fasth3/out/t1936so
+RM ABSENT /mnt/sulphur/fasth3/out/t1936soa
+RM ABSENT /mnt/sulphur/fasth3/out/t1936soh
+RM ABSENT /mnt/sulphur/fasth3/out/t1936sov
+RM_END free 4710898376 KiB, delta over the run 5459088 KiB (2026-12-16T00:43:31Z)
+== after: ls -d of the ledger's items (none expected)
+ls: cannot access '/mnt/sulphur/fasth3/in/drive_flash1936.py': No such file or directory
+ls: cannot access '/mnt/sulphur/fasth3/in/t1936': No such file or directory
+ls: cannot access '/mnt/sulphur/fasth3/in/t1936.new': No such file or directory
+ls: cannot access '/mnt/sulphur/fasth3/tasks/t1936*.env': No such file or directory
+ls: cannot access '/mnt/sulphur/fasth3/out/t1936*': No such file or directory
+ls: cannot access '/mnt/sulphur/fasth3/t1936': No such file or directory
+ls: cannot access '/mnt/sulphur/fasth3/cache/t1936-aside': No such file or directory
+ls: cannot access '/mnt/sulphur/fasth3/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln': No such file or directory
+== after: names with 1936 left in the lane (depth 4)
+d /mnt/sulphur/fasth3/jobs/t1936fw1
+d /mnt/sulphur/fasth3/jobs/t1936ga1
+d /mnt/sulphur/fasth3/jobs/t1936gw1
+d /mnt/sulphur/fasth3/jobs/t1936gw2
+d /mnt/sulphur/fasth3/jobs/t1936gw3
+d /mnt/sulphur/fasth3/jobs/t1936ia1
+d /mnt/sulphur/fasth3/jobs/t1936ic1
+d /mnt/sulphur/fasth3/jobs/t1936ic2
+d /mnt/sulphur/fasth3/jobs/t1936ic3
+f /mnt/sulphur/fasth3/ROUTE.before-t1936
+== after: kept (names only)
+/mnt/sulphur/fasth3/ROUTE
+/mnt/sulphur/fasth3/ROUTE.before-t1936
+/mnt/sulphur/fasth3/bin/hold-health.sh
+/mnt/sulphur/fasth3/jobs
+/mnt/sulphur/fasth3/submit.state
+== after: cache/dit/minimax-h3
+audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3
+text_encoder
+transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9
+vae_decoder_t7_h16_w16_pxdenorm
+vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc
+vision_tower
+AFTER_END

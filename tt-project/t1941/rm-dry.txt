@@ -1,0 +1,77 @@
+RM START (dry) OM-F3-GBH02 user ubuntu 2026-12-16T00:43:08Z free 4705439288 KiB
+RM lane's last job 860 (t1936ic3): status 'completed'
+RM gates passed: no lane job in the broker, job.lock free, no process names or sits in a t1936 item
+RM leaf name(s) in out/t1936/rows.jsonl: comfy_pruned_v1t_40222982712_resident_adaln 
+RM WOULD file /mnt/sulphur/fasth3/in/drive_flash1936.py kb=24
+RM WOULD file /mnt/sulphur/fasth3/tasks/t1936.env kb=4
+RM WOULD file /mnt/sulphur/fasth3/tasks/t1936b.env kb=4
+RM WOULD file /mnt/sulphur/fasth3/tasks/t1936so.env kb=4
+RM WOULD file /mnt/sulphur/fasth3/tasks/t1936soa.env kb=4
+RM WOULD file /mnt/sulphur/fasth3/tasks/t1936soh.env kb=4
+RM WOULD file /mnt/sulphur/fasth3/tasks/t1936sov.env kb=4
+RM WOULD tree /mnt/sulphur/fasth3/in/t1936 kb=868 files=6
+RM WOULD emptydir /mnt/sulphur/fasth3/in/t1936.new entries=0
+RM WOULD leaf /mnt/sulphur/fasth3/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln kb=2192 links=531 links-with-another-target-prefix=0 dirs=2
+RM WOULD file /mnt/sulphur/fasth3/t1936/LEAF-LINKED kb=0
+RM WOULD emptydir /mnt/sulphur/fasth3/t1936 entries=1
+RM WOULD emptydir /mnt/sulphur/fasth3/cache/t1936-aside entries=0
+RM WOULD tree /mnt/sulphur/fasth3/out/t1936 kb=5455968 files=103
+RM ABSENT /mnt/sulphur/fasth3/out/t1936so
+RM ABSENT /mnt/sulphur/fasth3/out/t1936soa
+RM ABSENT /mnt/sulphur/fasth3/out/t1936soh
+RM ABSENT /mnt/sulphur/fasth3/out/t1936sov
+RM_END free 4705439288 KiB, delta over the run 0 KiB (2026-12-16T00:43:12Z)
+== after: ls -d of the ledger's items (none expected)
+/mnt/sulphur/fasth3/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln
+/mnt/sulphur/fasth3/cache/t1936-aside
+/mnt/sulphur/fasth3/in/drive_flash1936.py
+/mnt/sulphur/fasth3/in/t1936
+/mnt/sulphur/fasth3/in/t1936.new
+/mnt/sulphur/fasth3/out/t1936
+/mnt/sulphur/fasth3/t1936
+/mnt/sulphur/fasth3/tasks/t1936.env
+/mnt/sulphur/fasth3/tasks/t1936b.env
+/mnt/sulphur/fasth3/tasks/t1936so.env
+/mnt/sulphur/fasth3/tasks/t1936soa.env
+/mnt/sulphur/fasth3/tasks/t1936soh.env
+/mnt/sulphur/fasth3/tasks/t1936sov.env
+== after: names with 1936 left in the lane (depth 4)
+d /mnt/sulphur/fasth3/cache/t1936-aside
+d /mnt/sulphur/fasth3/in/t1936
+d /mnt/sulphur/fasth3/in/t1936.new
+d /mnt/sulphur/fasth3/jobs/t1936fw1
+d /mnt/sulphur/fasth3/jobs/t1936ga1
+d /mnt/sulphur/fasth3/jobs/t1936gw1
+d /mnt/sulphur/fasth3/jobs/t1936gw2
+d /mnt/sulphur/fasth3/jobs/t1936gw3
+d /mnt/sulphur/fasth3/jobs/t1936ia1
+d /mnt/sulphur/fasth3/jobs/t1936ic1
+d /mnt/sulphur/fasth3/jobs/t1936ic2
+d /mnt/sulphur/fasth3/jobs/t1936ic3
+d /mnt/sulphur/fasth3/out/t1936
+d /mnt/sulphur/fasth3/t1936
+f /mnt/sulphur/fasth3/ROUTE.before-t1936
+f /mnt/sulphur/fasth3/in/drive_flash1936.py
+f /mnt/sulphur/fasth3/in/t1936/export1936.py
+f /mnt/sulphur/fasth3/in/t1936/post1936.py
+f /mnt/sulphur/fasth3/tasks/t1936.env
+f /mnt/sulphur/fasth3/tasks/t1936b.env
+f /mnt/sulphur/fasth3/tasks/t1936so.env
+f /mnt/sulphur/fasth3/tasks/t1936soa.env
+f /mnt/sulphur/fasth3/tasks/t1936soh.env
+f /mnt/sulphur/fasth3/tasks/t1936sov.env
+== after: kept (names only)
+/mnt/sulphur/fasth3/ROUTE
+/mnt/sulphur/fasth3/ROUTE.before-t1936
+/mnt/sulphur/fasth3/bin/hold-health.sh
+/mnt/sulphur/fasth3/jobs
+/mnt/sulphur/fasth3/submit.state
+== after: cache/dit/minimax-h3
+audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3
+comfy_pruned_v1t_40222982712_resident_adaln
+text_encoder
+transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9
+vae_decoder_t7_h16_w16_pxdenorm
+vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc
+vision_tower
+AFTER_END
