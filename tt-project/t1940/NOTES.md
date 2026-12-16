@@ -386,3 +386,50 @@ Exact next step (wake on `probe1940.sh 1797394800 fwd1`, at the latest 20:20 PST
 3. Hand off waiting on `probe1940.sh <epoch of 22:45 PST> small` (small pass ends about 22:27 PST; row told for
    23:00 PST), then `time` at 23:20 PST for the full-size block rate (confirm or move 05:30 / 07:30 PST), then `tail`
    and `full`.
+
+## 20:15 PST 12-15: run 7745 hand-off (waiting)
+
+Done in this run:
+- Step (2) is finished. Full reference VAE decode of the device's seed 42 final latents (yyz2-c31u02, 7,542 s, 13
+  threads, 10 % over my 6,850 s rate, under the 15 % line): k25 clip sweater 0.947, mouth 0.388, wall 0.086 at
+  frames 215-242, against the device's own decode 0.978 / 0.398 / 0.088; |diff| to the device clip 2.0 / 1.6 / 0.6 grey
+  levels (u00 export: 0.812 / 0.363 / 0.088). The end-pose-only decode had said 0.949 / 0.394 / 0.085. Read: the
+  device's VAE decode is not where the shimmer enters; it is already in the latents. POST line:
+  `runs/7720/t1940-watch.log`; clips `/home/smarton/fasth3/data/t1940/c31/exp/dev-s42/`.
+- `/home/smarton/relayer-momo/em4/em4_refvae_s42_cpu.mp4` (the k25 clip, 6026479 bytes, sha256 8b9cc2fee157...) with
+  its README entry ("refvae on yyz2-c31u02 (task 1940, CPU)", added 20:05 PST).
+- Forward 1 of the recipe (4,509 s, ended 20:00:04 PST): the device's denoised prediction against the reference's
+  from the same noise: PCC 0.99754 (worst channel 0.98991, last 9 latent frames 0.99777), rms difference 7.0 % of the
+  reference's spread (1.141 against 1.144): `/home/smarton/fasth3/data/t1940/meas/pcc-fwd1.txt`. No stage named yet.
+- Two ROWS notes (the full-decode row, the forward-1 row) and `ttp obligation progress o948` at about 20:07 PST.
+- New, committed (dc7a1b3d6500, 109945e9175c): `prog1940.sh` + `pccrows1940.py`, detached as `t1940-prog2` (run 7745,
+  log `runs/7745/t1940-prog2.log`; the first launch `t1940-prog` was stopped by me, rc 143, to add the result
+  report). Model-free: when a stage of the recipe is home it runs `pcc1940.py`, sends the row as a ROWS note, as
+  progress on o948 and as a `ttp progress report result`, once per stage (markers `meas/posted-fwd2`, `posted-small`,
+  `posted-final`, rows in `meas/pcc-<stage>.txt`); with no row for 105 min it records progress with the recipe run's
+  last log line; after the small row it reads the first block line of the full-size forward into
+  `meas/p2-block.txt`. An empty `/home/smarton/fasth3/data/t1940/prog.stop` ends it.
+- `probe1940.sh` has the stage `rate` (small rows sent and `meas/p2-block.txt` there) and wakes when `t1940-prog2`
+  ends early.
+- Recipe run at 20:10 PST: forward 2, block 1 at 94 s (forward 1: 88 s); load 22.7; /mnt/raid 220 G free. The log
+  prints blocks 1, 8, 16, ... only. Watchers alive: t1940-rec pid 1019360, t1940-refdec pid 3617328, t1940-prog2.
+
+Times (unchanged, told to the chat): small-pass row 23:00 PST, end-pose row 05:30 PST 12-16, full clip 07:30 PST.
+Estimate: forward 2 ends about 21:15-21:20 PST, forward 3 about 22:30-22:40 PST.
+
+Exact next step (wake on `probe1940.sh 1797403920 rate`, at the latest 22:52 PST):
+1. `tail -n 12 tt-project/state/runs/7745/t1940-prog2.log`: were the fwd2 and small notes sent (note rc 0, progress
+   rc 0)? If `meas/posted-small` is missing: run pcc1940.py by hand (command in the 19:10 block), read
+   `python_env/bin/python -I tt-project/t1940/pccrows1940.py <file> small`, send it as a ROWS note before 23:00 PST,
+   or a note that says the new time if forward 3 is not done.
+2. Judge the rows in `meas/pcc-small.txt`: forward 1 was 0.9975 / 7.0 %; the device-only read of the small pass
+   (denoised prediction of forward 1 against its end) was 0.9821. A fall at one stage (a forward or the upscale)
+   names the candidate; none: the difference grows slowly and the final latents decide.
+3. `cat /home/smarton/fasth3/data/t1940/meas/p2-block.txt`: block 1 of the full-size forward at N s. Full-size
+   forward about 50 x N s (check the block count in the line); then the tail decode about 35 min and the full decode
+   about 1 h 54 min on yyz2-c31u02 (t1940-refdec does both by itself). Confirm or move 05:30 / 07:30 PST in a ROWS
+   note. Not there yet: one ssh read of the log (as prog1940.sh does), else the first heartbeat carries it.
+4. Hand off waiting on `probe1940.sh <end-pose time minus 20 min> tail`, then `full`. Then: rows of
+   `em4_ref_s42_cpu.mp4` beside the device's (POST lines in `runs/7736/t1940-refdec.log`), copy to em4 with a README
+   entry, the verdict ("reference as rough" or the first stage that departs), `ttp obligation receipt o948`, and the
+   end-of-task removals (the 18:16 and 19:05 blocks: ledger 10871, 10880, 10881, 10854, 10872, 10873, box-claim).
