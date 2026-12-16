@@ -69,15 +69,11 @@ ttnn::Tensor flat_routed_expert(
     const FlatLayoutOptions& layout = {},
     const std::optional<ttnn::Tensor>& output = std::nullopt);
 
-// What a caller composing the flat expert into its own program (flat_program.hpp) takes from the MoE block's
-// resources: the plan and the persistent done words and relay words (holding the x-ready word).
+// Shared plan and persistent down coordinator counters for the fused program.
 struct FlatRoutedExpertResources {
     std::shared_ptr<const FlatRoutedExpertPlan> plan;
     ttnn::Tensor done_words;
-    ttnn::Tensor relay_words;
 };
-// Get-or-create the flat expert's slots in `resources` ("flat_routed_expert/done", "flat_routed_expert/relay_words")
-// for `config`.
 FlatRoutedExpertResources ensure_flat_routed_expert_resources(
     MoEBlockResources& resources, const FlatRoutedExpertConfig& config);
 

@@ -180,8 +180,7 @@ CombineState make_state(
             !s.plan->landing_on_flat_expert_cores ||
                 (fo->schedule_page_offset == f0.schedule_page_offset &&
                  fo->dynamic_counts_offset == f0.dynamic_counts_offset &&
-                 fo->gate_up_arena_bytes == f0.gate_up_arena_bytes &&
-                 fo->relay_landing_offset == f0.relay_landing_offset && fo->relay_arena_bytes == f0.relay_arena_bytes &&
+                 fo->gate_up_arena_bytes == f0.gate_up_arena_bytes && fo->relay_arena_bytes == f0.relay_arena_bytes &&
                  fo->arena_tiles == f0.arena_tiles),
             "routed_experts_combine: the flat expert's arena differs from the one the landing pool was planned on");
     }
@@ -333,7 +332,6 @@ ttnn::Tensor routed_experts_combine(
                 .down_weights = down_weights,
                 .done_words = st.flat.done_words,
                 .arena = arena ? *arena : *own,
-                .words = st.flat.relay_words,
                 .output = *st.y,
                 .token_index = token_index}});
     if (own) {
