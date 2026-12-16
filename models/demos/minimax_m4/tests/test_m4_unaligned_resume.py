@@ -22,6 +22,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
 from models.demos.minimax_m4.reference.weights_source import load_weights
 from models.demos.minimax_m4.tests.m4_device_params import RING_8X1, pcc_report
 from models.demos.minimax_m4.tt.long_context import START_ALIGN
@@ -62,6 +63,7 @@ def test_m4_unaligned_resume(mesh_device, device_params, num_layers, m4_cfg, m4_
         t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_device.shape, dims=(0, 1))
     ).reshape(-1, t.shape[-1])
     attn = rt.layers[0].attn
+    sp = mesh_device.shape[0]
 
     def prefill(slot, lo, hi):
         """Chunks [lo, lo + C), ... up to hi in slot (the last padded if ragged). Returns the L(N-1) output row of
@@ -69,6 +71,7 @@ def test_m4_unaligned_resume(mesh_device, device_params, num_layers, m4_cfg, m4_
         for s in range(lo, hi, chunk):
             e = min(s + chunk, hi)
             ids = tokens[s:e].tolist() + [PAD] * (chunk - (e - s))
+            ids = rotate_chunk_tokens(ids, s, sp)  # as the engine's H2D connector delivers them (identity if aligned)
             rt.taps = {}
             rt.prefill_chunk(rt.make_chunk_input(ids, s), kv, slot_id=slot, actual_start=s, actual_end=e)
         ttnn.synchronize_device(mesh_device)
