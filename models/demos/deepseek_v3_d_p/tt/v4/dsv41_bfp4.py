@@ -11,6 +11,9 @@ def bfp4_round_trip(x: ttnn.Tensor) -> ttnn.Tensor:
     """Round tiled BF16 activations in groups of 16 along the last axis, preserving shape and dtype.
 
     Frozen uses nearest-even SFPU rounding for these rows, unlike the native tile packer.
+    For each nonzero group, assume finite activations with E = floor(log2(max(abs(x))))
+    in [-121, 106]. Below this range Frozen floors the step at 2**-123, and above it
+    the FP32 rounding bias overflows. All-zero groups remain zero.
     """
     if (
         not 2 <= len(x.shape) <= 4
