@@ -187,7 +187,7 @@ def test_missing_config_file_is_seeded_with_defaults_without_python_init(tmp_pat
     assert set(saved) == set(ttnn.Config.keys())
     # The env override applies to the process but must not be baked into the file as a default.
     assert saved["enable_model_cache"] is False
-    assert saved["validate_program_args"] is True
+    assert saved["validate_program_args"] is ttnn.Config().validate_program_args
     assert result.stdout.strip().splitlines()[-1] == "True"
 
 

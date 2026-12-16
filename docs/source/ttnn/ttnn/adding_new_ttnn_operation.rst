@@ -354,12 +354,14 @@ Testing Metal 2.0 Program-Cache Hits
 For operations using Metal 2.0 ``ProgramSpec`` / ``ProgramRunArgs``, TT-NN always runs full Metal 2.0 validation on
 program-cache misses (``Program`` / ``MeshWorkload`` construction and ``Program::set_program_run_args``). On
 program-cache hits (``Program::update_tensor_args`` and ``Program::update_program_run_args``), re-validation is gated
-by ``ttnn.CONFIG.validate_program_args``, which defaults to ``True`` across all build types (``Debug``, ``Release``,
-and ``RelWithDebInfo``).
+by ``ttnn.CONFIG.validate_program_args``, which defaults to ``True`` when ``DEBUG`` is defined:
+``Debug`` (``--debug``) and ``RelWithDebInfo`` (``--development``). It defaults to ``False`` otherwise,
+including ``Release`` (``--release``).
 
-To opt out of cache-hit re-validation for performance-sensitive runs, set
-``TTNN_CONFIG_OVERRIDES='{"validate_program_args": false}'`` or use
-``with ttnn.manage_config("validate_program_args", False):``.
+To enable cache-hit re-validation when testing release builds, set
+``TTNN_CONFIG_OVERRIDES='{"validate_program_args": true}'`` or use
+``with ttnn.manage_config("validate_program_args", True):``.
+Use ``false`` / ``False`` in these overrides to disable cache-hit re-validation in any build.
 If an operation calls ``Program::update_tensor_args`` or ``Program::update_program_run_args`` directly instead of
 going through the TT-NN adapter, pass ``ttnn::device_operation::program_args_validation_mode()`` as the
 ``ValidationMode`` argument so it respects ``validate_program_args``.
