@@ -59,3 +59,9 @@ A miss: do not land; report with the frames.
 - Seconds (6 timed clips an arm, AICLK 1350 both, load1 off 27-40 / on 25-31): clip 8.585 -> 8.302 s; denoise 6.701 -> 6.399 s (0.302 s a clip; round 1 0.307, round 2 0.298); set-up 0.687 -> 0.585, forwards 6.011 -> 5.800 (ms a forward 715 / 1932 -> 662 / 1908); encoder 0.41 / 0.42, picture encode 0.17 / 0.17, audio 0.06 / 0.06, decode 1.220 / 1.225; residue 0.02 s. Clip wall per round: 8.708 -> 8.237 (round 1, off at load 35-40) and 8.462 -> 8.366 (round 2).
 - Ponytail lane: pass on 4af6a1471e5b, 4 notes (`state/runs/7912/ponytail.json`). `ttp slop --diff origin/ltx-rt..HEAD`: adds nothing the scan counts.
 - `ttp checks --target origin/ltx-rt --detach` started 07:23 PST in the land worktree (`state/runs/7912/checks.rc`). Next: when it passes, `ttp push --detach` there; then steps (3)-(5) of the section above.
+
+## State 07:24 PST 12-16: checks passed, push started
+- `ttp checks --target origin/ltx-rt` passed on 4af6a1471e5b (4 checks, on yyz2-c31u02; `state/runs/7912/checks.log`). (The two state times above are a minute or two ahead of the clock: the job ended 07:19:58 PST.)
+- Push started 07:24 PST: marker `/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1972-20261216-152407-2037499.json`; probe `ttp push --result <marker>`.
+- Note to sulphur drafted: `scratch/sulphur-note.txt` (put the landed sha in place of @SHA@; check `git merge-base --is-ancestor <sha> c43101b15110`).
+- After the push lands: `ttp note "landed: ..."`; `fasth3-gap-row beyond-list 0.30 <sha> 1972` after adding 1972 to the row's owners in `tt-project/harness/bin/fasth3-rows-owners.json` (tp-commit); send the sulphur note; remove the land worktree and branch `ttp/t1972-land`; result.json.
