@@ -1,21 +1,17 @@
-# Task 1942 box driver: ErosMax (v1t) first + last clips, 10 s 1344x768, every arm from the same start noise.
-# Two processes (a pipeline's task is a load-time property, run1942.sh starts one per PROC):
-#   plain (task t2va, pictures as image/last_image, no voice):
-#     p83  8 small + 3 full, LCM: the plain cell serving sends today (h3.py TWO_PASS_ENV, f302's 15.2 s)
-#     p32  3 small + 2 full, LCM: the plain twin on the split recipe (h3.py split_recipe 3+2)
-#   voice (task ref2va, first + last pictures as anchored references plus the voice clip):
-#     v1   one pass, 8 full forwards, Euler (what a voice job runs today: lcm_job is off for ref2v)
-#     vs   3 small + 2 full, LCM, the split keys exactly as h3.py sends them with SPLIT_VOICE on; the load carries
-#          MINIMAX_H3_WARMUP_SPLIT_VOICE with the same keys and the driver calls warm_split_voice() as serving does
-#     vs2  2 small + 2 full (the 2+2 split), when asked for
-# Order: arm blocks (an arm's step schedule needs its own AdaLN rows: 117+ rows over all arms is over 128), each
-# block seed 42, 43, 44; an arm's first clip of the process is not timed. A saved clip is skipped by a resend.
-# T1942_PLAN (the timing job): one block per arm, a clip per letter, seeds 42 upward, so that a timed clip pays the
-# input encodes a new request pays (the pipeline keeps the encodes of inputs it has seen):
-#   w  the job's own picture and voice, not timed (the first two clips of a process)
-#   a  first and last pictures and a voice this process has not seen
-#   b  new pictures, the job's voice again from a new file with the same bytes (how serving stores the voice a
-#      stream repeats on every clip)
+# Task 1949 box driver: ErosMax fast (v1t) first + last clips, 10 s 1344x768, one pass 8 forwards (Euler), the scene
+# and request form of task 1946's arm 1p-af (the form that follows the reference voice).
+# One process per load-time value (run1949.sh starts them one after the other in one job):
+#   plain  (task t2va, pictures as image/last_image, no voice): arm p1
+#   voice  (task ref2va, references [voice, first picture, last picture]): arm v1 with MINIMAX_H3_AUDIO_T_SHARD=0,
+#          arm v18 with =1 (the voice encoder's time split, a load-time key)
+# Every process gets serving's padding ladder (ltx_server/worker.py h3_dense_ladder: a rung every 2048 rows), and
+# every clip row carries the rows packed and the rows padded to (seq). The audio trace is left as the preset has
+# it (on), as serving's ref2va worker runs: the first clip of a process captures it, later clips replay it. Each
+# clip row has what serving's audio-trace guard reads before the decode (programs, rungs, bytes allocated).
+# T1949_PLAN: one block per arm, a clip per letter, so that a timed clip pays the input encodes a new request pays:
+#   w  the job's own pictures and voice, not timed (seeds 40, 41)
+#   a  first and last pictures and a voice this process has not seen (seeds 42, 43, 44)
+#   b  new pictures, the job's voice again from a new file with the same bytes (seed 45)
 #   r  the inputs of the clip before again
 import hashlib
 import json
@@ -41,39 +37,22 @@ from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 from models.tt_dit.utils.test import ring_params
 from models.tt_dit.utils.video import Audio, export_video_audio_yuv
 
-ROOT = Path(os.environ["T1942_ROOT"])
-IN = Path(os.environ["T1942_IN"])
-VOICE = Path(os.environ["T1942_VOICE"])
-PROC = os.environ["T1942_PROC"]  # plain | voice
-DEADLINE = float(os.environ.get("T1942_DEADLINE") or 0)
-SEEDS = [int(s) for s in os.environ.get("T1942_SEEDS", "42,43,44").split(",")]
-ARMS_ON = os.environ["T1942_ARMS"].split(",")
-PLAN = [p for p in os.environ.get("T1942_PLAN", "").split(",") if p]
+ROOT = Path(os.environ["T1949_ROOT"])
+IN = Path(os.environ["T1949_IN"])
+VOICE = Path(os.environ["T1949_VOICE"])
+PROC = os.environ["T1949_PROC"]  # plain | voice
+DEADLINE = float(os.environ.get("T1949_DEADLINE") or 0)
+SEEDS = [int(s) for s in os.environ.get("T1949_SEEDS", "42,43,44").split(",")]
+ARMS_ON = os.environ["T1949_ARMS"].split(",")
+PLAN = [p for p in os.environ.get("T1949_PLAN", "").split(",") if p]
 FRAMES, H, W = 243, 768, 1344
 
 K = "MINIMAX_H3_"
 # arm: (num_inference_steps, per-request keys); a key an arm does not name is removed before its clip.
-SPLIT = {K + "SAMPLER": "lcm", K + "LOWRES_SCALE": "2/3", K + "LOWRES_UPSCALE": "learned", K + "REFINE_STEPS": "2"}
-ARMS = {
-    "p83": (
-        9,
-        {
-            K + "PROMPT_KEYFRAMES": "1",
-            K + "SAMPLER": "lcm",
-            K + "LOWRES_SCALE": "2/3",
-            K + "LOWRES_UPSCALE": "learned",
-            K + "LOWRES_STEPS": "8",
-            K + "REFINE_STEPS": "3",
-        },
-    ),
-    "p32": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
-    "v1": (9, {K + "PROMPT_KEYFRAMES": "1"}),
-    "vs": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
-    "vs2": (3, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "2"}),
-}
-# vs8: the keys of vs in a process whose voice encoder was built with its time split (MINIMAX_H3_AUDIO_T_SHARD=1, a
-# load-time key, so run1942.sh gives the arm a process of its own; vs runs with the key at 0, as serving pins it).
-ARMS["vs8"] = ARMS["vs"]
+ONE_PASS = (9, {K + "PROMPT_KEYFRAMES": "1"})
+ARMS = {"p1": ONE_PASS, "v1": ONE_PASS, "v18": ONE_PASS}
+SEED0 = {"w": 40, "a": 42, "b": 45, "r": 46}
+DECODES = []
 QSH = os.environ.get("QUIET_SH")  # a timing job on a broker box (send.sh with BROKER_BOX_QUIET=1): the gate, then marks
 ARM_KEYS = sorted({k for _, env in ARMS.values() for k in env})
 KEEP = (
@@ -106,7 +85,7 @@ def _append(row):
     row = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **row}
     with open(ROOT / "rows.jsonl", "a") as f:
         f.write(json.dumps(row) + "\n")
-    logger.info("T1942 ROW " + json.dumps(row)[:1500])
+    logger.info("T1949 ROW " + json.dumps(row)[:1500])
 
 
 def _sha(x):
@@ -145,15 +124,41 @@ def _serve_ladder(pipeline):
             )
         return list(pipeline.bucket_ladder)
     except AttributeError as exc:
-        logger.warning(f"t1942: the tree's ladder is kept ({exc})")
+        logger.warning(f"t1949: the tree's ladder is kept ({exc})")
         return None
 
 
 def _refs(pictures, voice):
-    refs = [MiniMaxH3Reference(image=p, anchor=a) for p, a in zip(pictures, ("first", "last"))]
-    wave, rate = voice
-    refs.append(MiniMaxH3Reference(audio=wave, sample_rate=rate))
-    return refs
+    wave, rate = voice  # task 1946's order: the voice, then the anchored pictures
+    return [MiniMaxH3Reference(audio=wave, sample_rate=rate)] + [
+        MiniMaxH3Reference(image=p, anchor=a) for p, a in zip(pictures, ("first", "last"))
+    ]
+
+
+def _watch_decode(pipeline):
+    """Around the sound decode: its seconds and what serving's audio-trace guard reads (worker.py _h3_device_state,
+    _h3_allocated): compiled programs, bound rungs, bytes allocated per bank. Read only, nothing is dropped here."""
+    inner = pipeline._decode_audio
+
+    def state():
+        mesh = pipeline.mesh_device
+        out = [int(mesh.num_program_cache_entries()), len(getattr(pipeline, "_buckets", None) or ())]
+        for kind in ("DRAM", "L1"):
+            try:
+                view = ttnn.get_memory_view(mesh, getattr(ttnn.BufferType, kind))
+                out.append(int(view.total_bytes_allocated_per_bank))
+            except Exception:  # noqa: BLE001
+                out.append(None)
+        return out
+
+    def decode(*args, **kwargs):
+        before, t = state(), time.perf_counter()
+        out = inner(*args, **kwargs)
+        spent = round(time.perf_counter() - t, 3)
+        DECODES.append({"before": before, "after": state(), "decode_s": spent, "traced": bool(pipeline.trace_audio)})
+        return out
+
+    pipeline._decode_audio = decode
 
 
 def _clip(pipeline, prompt, pictures, voice, arm, seed, timed):
@@ -186,6 +191,7 @@ def _clip(pipeline, prompt, pictures, voice, arm, seed, timed):
     else:
         kw.update(references=_refs(pictures, voice))
     before = _host()
+    DECODES.clear()
     handle = logger.add(sink, level="INFO")
     try:
         t0 = time.perf_counter()
@@ -212,6 +218,7 @@ def _clip(pipeline, prompt, pictures, voice, arm, seed, timed):
         "sha": _sha(frames),
         "seq": [int(seq.logical), int(seq.padded)] if seq is not None else None,
         "misses": dict(getattr(pipeline, "last_program_cache_misses", {}) or {}),
+        "audio_decode": list(DECODES),
         "before": before,
         "after": after,
         "lines": lines,
@@ -241,9 +248,9 @@ def _export(result, arm, seed):
 
 
 def _new_inputs(picture, voice, n):
-    """Inputs no kept encode of this process matches: the picture shifted (first and last differ), the voice rolled
-    (same length, so the same sequence length and warmed traces)."""
-    pictures = (ImageChops.offset(picture, 16 * n, 0), ImageChops.offset(picture, 16 * n + 8, 0))
+    """Inputs no kept encode of this process matches: both pictures shifted, the voice rolled (same length, so the
+    same sequence length and warmed traces)."""
+    pictures = tuple(ImageChops.offset(p, 16 * n, 0) for p in picture)
     return pictures, voice and (voice[0].roll(16000 * n, -1), voice[1])
 
 
@@ -260,11 +267,11 @@ def _quiet(*args):
 
 
 def _timing(pipeline, prompt, picture, voice):
-    """The T1942_PLAN blocks: every clip's row has its plan letter; a resend starts in a folder of its own.
+    """The T1949_PLAN blocks: every clip's row has its plan letter; a resend starts in a folder of its own.
     Out of time with two timed new-input clips of the arm saved: the arm ends there (a `cut` row, repetitions cut)."""
     gated = False
     for arm in ARMS_ON:
-        pictures, wave, timed_a = (picture, picture), voice, 0
+        pictures, wave, timed_a, seen = picture, voice, 0, {}
         for i, letter in enumerate(PLAN):
             if (ROOT / "stop").exists() or (DEADLINE and DEADLINE - time.time() < (60 if not i else 25)):
                 left = round(DEADLINE - time.time(), 1)
@@ -285,12 +292,14 @@ def _timing(pipeline, prompt, picture, voice):
                 t0 = time.time()
                 wave = new_wave if letter == "a" else voice and _stored_again(i)
                 heard = {"voice_decode_s": round(time.time() - t0, 3)} if voice and letter == "b" else {}
-            _, result, row = _clip(pipeline, prompt, pictures, wave, arm, 42 + i, letter != "w")
+            seed = SEED0[letter] + seen.get(letter, 0)
+            seen[letter] = seen.get(letter, 0) + 1
+            _, result, row = _clip(pipeline, prompt, pictures, wave, arm, seed, letter != "w")
             if letter != "w":
                 _quiet("mark", "end")
             timed_a += letter == "a"
             heard |= {"voice_sha": _sha(wave[0])} if wave else {}
-            _append({"kind": "clip", "plan": letter, **heard, **row, **_export(result, arm, 42 + i)})
+            _append({"kind": "clip", "plan": letter, **heard, **row, **_export(result, arm, seed)})
     return True
 
 
@@ -308,16 +317,15 @@ def _run(mesh_device):
     )
     if PROC == "plain":
         pipeline._prepare_transformer()
-    else:  # as tt-project/t1905/drive1905.py: no audio trace without the tree's own warm-up, serving's 2048-row ladder
-        pipeline._warming_audio_trace, pipeline.trace_audio = pipeline.trace_audio, False
-        _serve_ladder(pipeline)
+    ladder = _serve_ladder(pipeline)  # every arm on serving's ladder; the audio trace stays as the preset has it
+    _watch_decode(pipeline)
     load_s = round(time.perf_counter() - t0, 1)
     shard = bool(getattr(pipeline, "audio_t_shard", False))
     if PROC == "voice":  # the arm's name says how the voice encoder is built: never time the other form under it
-        assert shard == ("vs8" in ARMS_ON) and len({a == "vs8" for a in ARMS_ON}) == 1, (shard, ARMS_ON)
+        assert shard == ("v18" in ARMS_ON) and len({a == "v18" for a in ARMS_ON}) == 1, (shard, ARMS_ON)
     prompt = (IN / "prompt.txt").read_text().strip()
-    picture = Image.open(IN / "home.png").convert("RGB")
-    assert picture.size == (W, H), picture.size
+    picture = tuple(Image.open(IN / n).convert("RGB") for n in ("first.jpg", "last.jpg"))
+    assert all(x.size == (W, H) for x in picture), [x.size for x in picture]
     voice = decode_reference_audio(str(VOICE)) if PROC == "voice" else None
     if voice is not None:
         assert int(voice[1]) == 32000, voice[1]
@@ -351,7 +359,9 @@ def _run(mesh_device):
             "warm_lines": warm_lines,
             "warm_key": os.environ.get(pme.WARMUP_SPLIT_VOICE_ENV),
             "prompt_sha": hashlib.sha256(prompt.encode()).hexdigest()[:16],
-            "picture_sha": _sha(np.asarray(picture)),
+            "picture_sha": [_sha(np.asarray(x)) for x in picture],
+            "trace_audio": bool(getattr(pipeline, "trace_audio", False)),
+            "ladder": ladder,
             "voice": str(VOICE),
             "seeds": SEEDS,
             "arms": ARMS_ON,
@@ -375,7 +385,7 @@ def _run(mesh_device):
             if first and seed != SEEDS[0]:
                 # a resend: the arm's first clip of this process is its seed-42 clip again, not saved
                 saved = ROOT / f"done-{arm}-s{SEEDS[0]}.json"
-                _, _, row = _clip(pipeline, prompt, (picture, picture), voice, arm, SEEDS[0], False)
+                _, _, row = _clip(pipeline, prompt, picture, voice, arm, SEEDS[0], False)
                 row.pop("lines")
                 _append(
                     {
@@ -386,7 +396,7 @@ def _run(mesh_device):
                 )
                 warm.add(arm)
                 first = False
-            frames, result, row = _clip(pipeline, prompt, (picture, picture), voice, arm, seed, not first)
+            frames, result, row = _clip(pipeline, prompt, picture, voice, arm, seed, not first)
             warm.add(arm)
             t1 = time.perf_counter()
             tmp = ROOT / f"frames-{arm}-s{seed}.tmp.npy"
@@ -406,12 +416,12 @@ _MESHES = [
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), _MESHES, indirect=["mesh_device", "device_params"])
-def test_t1942(mesh_device):
+def test_t1949(mesh_device):
     signal.signal(signal.SIGTERM, lambda *_: (ROOT / "stop").touch())
     try:
         _run(mesh_device)
     except Exception as exc:  # noqa: BLE001
         _append({"kind": "failed", "error": f"{type(exc).__name__}: {str(exc)[:400]}"})
-        logger.error("T1942 FAILED\n" + traceback.format_exc()[-3000:])
+        logger.error("T1949 FAILED\n" + traceback.format_exc()[-3000:])
         (ROOT / "failed").touch()
         raise

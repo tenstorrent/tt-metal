@@ -1,6 +1,11 @@
 # Task 1949: voice encoder's time split on the served one-pass voice form
 
-State at 01:00 PST 2026-12-16 (run 7808, 3 compactions). No job sent yet, no code change, no landing.
+State at 01:06 PST 2026-12-16 (run 7808, 4 compactions). No job sent yet, no code change, no landing.
+Kit: files renamed to *1949*, drive1949.py patched and compiling (arms p1/v1/v18, refs [voice, first, last], scene
+set-woman, serving's ladder in every process, trace_audio left as the preset has it, `_watch_decode` logs decode
+seconds + serving's guard signals, seeds per plan letter). NOT yet adapted: run1949.sh (paths: the sed turned
+`data/t1942` into `data/t1949`; tree, dit_cache, voice must point back to data/t1942), time1949.py (still the split
+form's logic), chain1949.sh (CHAIN_TASK, reason, 1946/1947 gate, FIRST note), blx04-submit.sh reason, rowsnote, spec.
 
 ## Orders in force
 - Spec: one blx04 broker job, arms plain (t2va, first + last), voice split off, voice split on; one pass 8 forwards
@@ -36,8 +41,14 @@ clip, one-pass stage split in time1949.py. Tree `/home/smarton/fasth3/data/t1942
 Speaker measure: yyz2-c31u02 `/mnt/raid/smarton/fasth3-t1735`, label `clips/e1949a/wav/`, runner as
 `work/run1946m.sh` (measure1735.py + extra1946.py), pass line sB >= 0.30 with sA near 0.
 
+## Serving's ladder (for the FIRST note)
+`h3_dense_ladder(pipeline)`, sulphur `ltx_server/worker.py:1210` (H3_BUCKET_STEP = 2048, H3_DENSE_TOP = 131072, lines
+1206-1207), called for every H3 pipeline serving builds: a rung every 2048 rows. Sulphur's note c19fec4ede5b3c24
+confirms; expect plain 77824, voice 79872 on the full forward: real for users, report as part of the voice's cost.
+Coordinator 01:04 PST: each arm's sound-trace state as serving runs it, said per arm in the rows.
+
 ## Next step
-1. Read serving's ladder for these jobs from sulphur's files (read only).
+1. (done) Read serving's ladder for these jobs from sulphur's files (read only).
 2. Adapt the kit, stage to `/home/smarton/fasth3/data/t1949/job/`, collect-only check, killscan, device-lint.
 3. `ttp detach t1949-chain --idle-ok "waits on the blx04 broker" -- bash .../chain1949.sh`; FIRST note when sent.
 4. While it waits: read the ref2va set-up path and the audio decode trace keeping for step 3.

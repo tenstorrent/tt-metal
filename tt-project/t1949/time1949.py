@@ -1,5 +1,5 @@
-# Task 1942 timing table of one plan job (run1942.sh plan=..., every arm in the job):
-#   time1942.py <job folder with plain/, voice/ and voice8/> <out dir>
+# Task 1949 timing table of one plan job (run1949.sh plan=..., every arm in the job):
+#   time1949.py <job folder with plain/, voice/ and voice8/> <out dir>
 # Arms: p32 the plain split twin; vs the voice split with the voice encoder's time split off (MINIMAX_H3_AUDIO_T_SHARD=0,
 # as serving pins it); vs8 the same with it on (=1, a process of its own). Per clip: the stage split, the tree's
 # reference encode seconds (pictures and voice in one figure) and the host state. Per plan letter (a: new pictures and
@@ -225,7 +225,7 @@ def main(folder, out):
     load = [r["before"]["load1"] for r in timed] or [0]
     clk = sorted({c for r in heads if r["kind"] == "load" for c in (r.get("aiclk") or [])})
     note = (
-        "ROWS t1942 timing, %s on %s, one job, raw rows: plain split twin (p32) and the voice split with the voice "
+        "ROWS t1949 timing, %s on %s, one job, raw rows: plain split twin (p32) and the voice split with the voice "
         % (job, box)
     )
     note += (
