@@ -101,6 +101,10 @@ def test_chunked_reference_cache(tmp_path):
     with patch.object(SparseMLAReference, "forward", side_effect=AssertionError("Expected a cache hit")):
         assert torch.equal(run(bfp4, True).topk, selected.topk)
     assert not torch.equal(run(bfp8, True).index, selected.index)
+    high = run(IndexerPrecision(compute_dtype=torch.float32, cache_dtype=IndexerCacheDtype.BF16), True)
+    assert high.index.dtype == torch.bfloat16
+    assert high.topk.shape == selected.topk.shape
+    assert not torch.equal(high.index, run(IndexerPrecision(), True).index)
     hidden.zero_()
     assert torch.count_nonzero(run(bfp4, True).index) == 0
 

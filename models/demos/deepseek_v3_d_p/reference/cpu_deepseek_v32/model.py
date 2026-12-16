@@ -180,6 +180,7 @@ class IndexerPrecision:
     def __post_init__(self) -> None:
         if (self.compute_dtype, self.cache_dtype) not in (
             (torch.bfloat16, IndexerCacheDtype.BF16),
+            (torch.float32, IndexerCacheDtype.BF16),
             (torch.float32, IndexerCacheDtype.BFP8),
             (torch.float32, IndexerCacheDtype.BFP4),
         ):
@@ -240,10 +241,11 @@ class IndexerCPU(nn.Module):
         self.weights_proj = Linear(self.dim, self.n_heads, dtype=torch.float32)
         self.softmax_scale = self.head_dim**-0.5
 
-        # Store simulated BFP keys after dequantization at the compute precision.
+        # BF16 writes round even FP32 projections. Simulated BFP keys are already dequantized.
+        key_dtype = torch.bfloat16 if precision.cache_dtype is IndexerCacheDtype.BF16 else torch.float32
         self.register_buffer(
             "k_cache",
-            torch.zeros(args.max_batch_size, args.max_seq_len, self.head_dim, dtype=precision.compute_dtype),
+            torch.zeros(args.max_batch_size, args.max_seq_len, self.head_dim, dtype=key_dtype),
             persistent=False,
         )
         self.register_buffer(
