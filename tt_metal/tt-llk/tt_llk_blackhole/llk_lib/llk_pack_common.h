@@ -204,9 +204,12 @@ inline void _llk_pack_reconfig_l1_acc_(const std::uint32_t enable)
  * @tparam dim: Reduction dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
  * @param tensor_shape: Output face dimensions and face grid.
- * @note Untilize supports REDUCE_ROW only. The row table is indexed from the start of the packer's
- *       current tile, and @ref _llk_pack_untilize_ closes every output row with Last, so each row
- *       restarts at the first entry and the table cannot keep row 0 apart from the other rows.
+ * @note Untilize supports REDUCE_ROW only, packed with two read interfaces per tile row
+ *       (num_faces_c_dim == 2, not narrow_row; dense packs two such tiles per PACR). The row table is
+ *       indexed from the start of the packer's current tile, and @ref _llk_pack_untilize_ closes every
+ *       output row with Last, so each row restarts at the first entry: the table cannot keep row 0 apart
+ *       from the other rows, and with one read interface per tile every second tile of a block lands on
+ *       the masked entry.
  * @note Pairs with @ref _llk_math_reduce_ on the math thread, whose reduced output these masks gate.
  * @note Call @ref _llk_pack_reduce_mask_clear_ to restore the default pass-through masks.
  */
@@ -216,6 +219,10 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFA
     static_assert(
         pack_mode == PackMode::Default || (pack_mode == PackMode::Untilize && dim == ReduceDim::REDUCE_ROW),
         "Reduce masks support PackMode::Default, and PackMode::Untilize for REDUCE_ROW only");
+    if constexpr (pack_mode == PackMode::Untilize)
+    {
+        LLK_ASSERT(tensor_shape.num_faces_c_dim == 2, "Untilize reduce masks need two faces per row");
+    }
 
     ckernel::packer::pck_edge_offset_u pack_edge_offset = {.val = 0};
 
@@ -233,7 +240,7 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFA
         edge_offset_sec1_mask = 0x0001;
         if constexpr (pack_mode == PackMode::Untilize)
         {
-            // Each row is two PACR read interfaces: [1, 0] keeps column 0 of the left face and masks the right face
+            // Two read interfaces per row: [1, 0] keeps column 0 of the left face and masks the right face
             row_set_mapping_1 = 0x11111111;
         }
         else
