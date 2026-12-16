@@ -48,14 +48,31 @@ inline std::uint32_t tile_bytes(tt::DataFormat format, const std::optional<Tile>
     return tile.has_value() ? tile->get_tile_size(format) : tt::tile_size(format);
 }
 
+// A DFB the compute kernel both produces and consumes, never filled from DRAM. For example one that only configures
+// an unpacker for a format and geometry the kernel then reconfigures away from.
+struct ComputeOnlyBuffer {
+    tt::DataFormat format = tt::DataFormat::Invalid;
+    std::optional<Tile> tile = std::nullopt;
+    std::string accessor;
+};
+
 struct Config {
     std::string name;
     std::vector<Input> inputs;
     Output output;
+    std::vector<ComputeOnlyBuffer> compute_only_buffers;
     std::string compute_kernel;
     KernelSpec::CompileTimeArgs compile_time_args;
     ComputeHardwareConfig hw_config;
 };
+
+// Name of the DFB that input i streams through, for ComputeHardwareConfig::unpack_modes.
+inline DFBSpecName input_dfb_name(std::size_t i) { return DFBSpecName{"in" + std::to_string(i) + "_dfb"}; }
+
+// Name of the DFB behind the compute-only buffer with this accessor, for ComputeHardwareConfig::unpack_modes.
+inline DFBSpecName compute_only_dfb_name(const std::string& accessor) {
+    return DFBSpecName{"compute_only_" + accessor + "_dfb"};
+}
 
 // Runs the program and returns the output DRAM buffer.
 inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, const Config& p) {
@@ -86,7 +103,7 @@ inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, cons
     std::vector<std::shared_ptr<distributed::MeshBuffer>> src_buffers;
     for (std::size_t i = 0; i < p.inputs.size(); i++) {
         const Input& in = p.inputs[i];
-        const DFBSpecName dfb{"in" + std::to_string(i) + "_dfb"};
+        const DFBSpecName dfb = input_dfb_name(i);
         const KernelSpecName reader{"reader" + std::to_string(i)};
         spec.dataflow_buffers.push_back({
             .unique_id = dfb,
@@ -107,6 +124,18 @@ inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, cons
         wu.kernels.push_back(reader);
         readers.push_back(reader);
         src_buffers.push_back(make_dram(in.num_tiles * tile_bytes(in.format, in.tile)));
+    }
+    for (const ComputeOnlyBuffer& local : p.compute_only_buffers) {
+        const DFBSpecName dfb = compute_only_dfb_name(local.accessor);
+        spec.dataflow_buffers.push_back({
+            .unique_id = dfb,
+            .entry_size = tile_bytes(local.format, local.tile),
+            .num_entries = 1,
+            .data_format_metadata = local.format,
+            .tile_format_metadata = local.tile,
+        });
+        compute_spec.dfb_bindings.push_back(ProducerOf(dfb, local.accessor));
+        compute_spec.dfb_bindings.push_back(ConsumerOf(dfb, local.accessor));
     }
     const std::uint32_t out_tile_size = tile_bytes(p.output.format, p.output.tile);
     auto dst_buffer = make_dram(p.output.num_tiles * out_tile_size);
