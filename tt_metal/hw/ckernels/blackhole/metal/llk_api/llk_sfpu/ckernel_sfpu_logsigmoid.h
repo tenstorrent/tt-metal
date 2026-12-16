@@ -37,10 +37,10 @@ inline void calculate_logsigmoid(
 {
     // d2..d5 stay in the four LRegs the row leaves free: sfpi re-emits a literal's SFPLOADI pair on
     // every row. d0 and d1 stay literals, since one more live value no longer fits in the LRegs.
-    sfpi::vFloat d2 = LOGSIGMOID_D2;
-    sfpi::vFloat d3 = LOGSIGMOID_D3;
-    sfpi::vFloat d4 = LOGSIGMOID_D4;
-    sfpi::vFloat d5 = LOGSIGMOID_D5;
+    const sfpi::vFloat d2 = LOGSIGMOID_D2;
+    const sfpi::vFloat d3 = LOGSIGMOID_D3;
+    const sfpi::vFloat d4 = LOGSIGMOID_D4;
+    const sfpi::vFloat d5 = LOGSIGMOID_D5;
 
     for (int d = 0; d < ITERATIONS; d++) {
         constexpr uint dst_tile_size_sfpi = 32;
@@ -56,7 +56,7 @@ inline void calculate_logsigmoid(
             // For very positive: logsigmoid(x) ~= -exp(-x)
             result = -exp_neg_x;
         }
-        // -4 <= x <= 4 is implied here: v_elseif runs only where the v_if above was false, and Blackhole
+        // x <= 4 is implied here: v_elseif runs only where the v_if above was false, and Blackhole
         // float compares are a sign-magnitude total order (-NaN < -Inf < ... < +Inf < +NaN, see
         // ckernel_sfpu_relu.h), so `not (x > 4)` already means x <= 4 for every bit pattern, NaN included.
         v_elseif(x > -4.0f) {

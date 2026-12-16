@@ -1934,7 +1934,7 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     else if constexpr (BINOP == BinaryOp::LOGSIGMOID)
     {
         // logsigmoid_tile_init: baseline addrmod setup plus logsigmoid_init, which loads the
-        // polynomial coefficients the Wormhole kernel keeps in vConstFloatPrgm0..2.
+        // polynomial coefficients the kernel keeps in vConstFloatPrgm0..2 (Wormhole and Blackhole).
         SFPU_BINARY_INIT_FN(add1, logsigmoid_init, (APPROXIMATION_MODE));
     }
     else
