@@ -187,6 +187,21 @@
       "introduced_by_pr": 65577,
       "grace": "4w",
       "owners": ["ezaiakinTT"]
+    },
+    {
+      "id": "ttnn-gather-sparse-grad",
+      "description": "The sparse_grad argument of ttnn.gather (Python) and the ttnn::gather overload that takes bool sparse_grad (C++) are deprecated (tt-metal#64304); call gather without it. Only false was ever accepted. The Python binding warns with FutureWarning through the shared helper when sparse_grad is passed. The C++ overload is not marked [[deprecated]] yet because tt-mlir calls it from its runtime and EmitC output and builds with -Werror, so the attribute would break its build; it gets the attribute, or is removed, once tt-mlir stops passing the argument. The cleanup PR deletes the bool overload from gather.hpp and gather.cpp, the sparse_grad argument and gather_with_deprecation_warning in gather_nanobind.cpp, tests/ttnn/unit_tests/gtests/test_gather_sparse_grad_compat.cpp, and test_gather_deprecated_sparse_grad in test_gather.py.",
+      "files": [
+        "ttnn/cpp/ttnn/operations/data_movement/gather/gather.hpp",
+        "ttnn/cpp/ttnn/operations/data_movement/gather/gather.cpp",
+        "ttnn/cpp/ttnn/operations/data_movement/gather/gather_nanobind.cpp",
+        "tests/ttnn/unit_tests/gtests/test_gather_sparse_grad_compat.cpp",
+        "tests/ttnn/unit_tests/operations/data_movement/test_gather.py"
+      ],
+      "introduced_by_pr": 69744,
+      "deprecated_in": "0.85",
+      "grace": "4w",
+      "owners": ["abdulla-TT"]
     }
   ]
 }

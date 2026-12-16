@@ -17,7 +17,7 @@ Both input tensors must have the same number of dimensions, and for all dimensio
 - **input_tensor (Tensor)**: The source tensor from which values are gathered.
 - **dim (int)**: The dimension along which values are gathered.
 - **input_index_tensor (Tensor)**: A tensor containing the indices of elements to gather, with the same number of dimensions as the input tensor. Must be of type UINT32 or UINT16.
-- **sparse_grad (bool, optional)**: Deprecated, do not pass. Only False is accepted. Defaults to False.
+- **sparse_grad (bool, optional)**: Deprecated since 0.85; passing it emits a `FutureWarning`. Only False is accepted. Defaults to None.
 - **memory_config (MemoryConfig, optional)**: Specifies memory configuration for the output tensor. Defaults to None.
 - **optional_output_tensor (Tensor, optional)**: Preallocated tensor for the gathered values. Defaults to None.
 - **sub_core_grids (CoreRangeSet, optional)**: Custom core range set for operation execution. Allows specification of which cores should be used for the operation. Defaults to None (uses all available cores).

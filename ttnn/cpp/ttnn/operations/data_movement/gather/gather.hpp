@@ -19,6 +19,7 @@ Tensor gather(
 
 // Deprecated: sparse_grad must be false. Kept so existing callers (e.g. tt-mlir) keep building;
 // remove once they move to the overload above. See https://github.com/tenstorrent/tt-metal/issues/64304.
+// Not marked [[deprecated]]: tt-mlir calls it and builds with -Werror, so the attribute would break its build.
 Tensor gather(
     const Tensor& input_tensor,
     int8_t dim,
