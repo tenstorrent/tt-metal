@@ -61,7 +61,10 @@ set(FABRIC_SOURCES
     fabric.cpp
     fabric_vc2_connection.cpp
     host_rdma/host_rdma.cpp
+    host_rdma/host_rdma_client.cpp
+    host_rdma/host_rdma_completions.cpp
     inter_domain.cpp
+    inter_domain_mesh.cpp
     fabric_init.cpp
     fabric_host_utils.cpp
     fabric_switch_manager.cpp

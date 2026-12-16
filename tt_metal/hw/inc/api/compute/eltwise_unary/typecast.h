@@ -76,7 +76,8 @@ inline constexpr bool _typecast_is_sfpu_no_op_(DataFormat src, DataFormat dst) {
  *  - Quasar: declare the circular buffers as Int8 and unpack the source to Dest. Int8 is a native
  *    Dest format there and its datums are sign-magnitude, which is what the shared kernel's SM8
  *    load and store decode, so the byte needs no reinterpretation on that path. Sign-magnitude
- *    has no -128, so the range is [-127, 127].
+ *    has no -128, so the range is [-127, 127]. In a 32-bit Dest the datum is a whole word the
+ *    packer reads as Int32 instead (#67811).
  *
  * Return value: None
  *

@@ -83,8 +83,9 @@ Host (g++ / the ttnn and tt_metal host libraries)
       ttnn::operations::data_movement::get_static_l1_space(tensor)
     Declared in ttnn/operations/data_movement/common/common.hpp.
   Alignment in bytes, from the architecture rather than a literal 16 or 32
-    tt::tt_metal::hal::get_l1_alignment, get_dram_alignment, get_pcie_alignment
-    #include <tt-metalium/discovery/hal.hpp>
+    tt::tt_metal::experimental::get_device_properties(device).node_local_mem_alignment(), .dram_alignment()
+    #include <tt-metalium/experimental/mesh_device_properties.hpp>
+    (get_pcie_alignment still comes from tt::tt_metal::hal::get_pcie_alignment; it has no device form yet)
 
 Device (RISC-V kernels, firmware, tt_metal/hw)
   Default 32x32 tile and 16x16 face
@@ -471,7 +472,10 @@ def advice_for(kind, name, side):
     if kind == "const":
         if name == "L1_ALIGNMENT":
             if side == "host":
-                return "include <tt-metalium/discovery/hal.hpp> and call tt::tt_metal::hal::get_l1_alignment()"
+                return (
+                    "include <tt-metalium/experimental/mesh_device_properties.hpp> and call "
+                    "tt::tt_metal::experimental::get_device_properties(device).node_local_mem_alignment()"
+                )
             return "use the L1_ALIGNMENT macro from the architecture noc parameters header"
         if side == "device":
             return 'include "api/tile_constants.h" and use tt::constants::' + name

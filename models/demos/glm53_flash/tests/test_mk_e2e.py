@@ -498,6 +498,229 @@ def image_topk_report(gen, mm_in: dict, k: int = 5) -> list:
     return out
 
 
+def _head_gather_equal(backend) -> None:
+    """GLM53_HEAD_GATHER_ASYNC (tt/mk_head.py MkHead.gather): the logits of the head's last launch read with the
+    blocking per-chip reads (0) and behind one event (1, the default) are the same bytes"""
+    import torch
+
+    head = backend.head
+    old = os.environ.get("GLM53_HEAD_GATHER_ASYNC")
+    try:
+        os.environ["GLM53_HEAD_GATHER_ASYNC"] = "0"
+        blocking = head.gather(head.outs)
+        os.environ["GLM53_HEAD_GATHER_ASYNC"] = "1"
+        async_read = head.gather(head.outs)
+    finally:
+        if old is None:
+            os.environ.pop("GLM53_HEAD_GATHER_ASYNC", None)
+        else:
+            os.environ["GLM53_HEAD_GATHER_ASYNC"] = old
+    assert torch.equal(blocking, async_read), "GLM53_HEAD_GATHER_ASYNC 0 / 1 read different logits"
+    logger.info(f"MK_HEAD_GATHER: blocking and async reads equal ({tuple(async_read.shape)})")
+
+
+def _device_grammar_check(gen, backend, ids: list[int]) -> None:
+    """GLM53_DEVICE_GRAMMAR (kernels/mk/topk.hpp MK_TOPK_MASK, StackBackend.set_token_mask): greedy steps of a real prompt
+    in slot 0 of the generator's own cache, some masked; each step's device pick is checked against the SAME step's
+    logits (the head's outputs, intact after its selection) masked on the host: the pick == the host's masked argmax
+    (ties: the lower id, as the device top-K). Allowed sets: 200 seeded random ids (the mask must move the pick), one
+    odd id (a word's high bf16 lane), the last 40 ids of the vocabulary (the last chip's tiles), then an unmasked step
+    (the mask is cleared). GLM53_HEAD_GATHER_ASYNC 0 and 1 read the same bytes."""
+    import random
+
+    import torch
+
+    from models.autoports.zai_org_glm_5_3_flash.tt.sampling import SamplingParams
+
+    V = int(backend.vocab_size)
+    rng = random.Random(1234)
+    sets = [
+        sorted(rng.sample(range(V), 200)),
+        [12345],
+        list(range(V - 40, V)),
+        None,
+    ]
+    b = gen._own_binding()
+    kv, n = b.kv_cache, len(ids)
+    row = b.identity_row(0).reshape(1, -1)
+    lg = gen.prefill_forward(torch.tensor([ids], dtype=torch.int64), page_table=row, kv_cache=kv, prompt_lens=[n],
+                             empty_slots=[0])  # fmt: skip
+    tok = int(lg.reshape(-1).argmax())
+    head = backend.head
+    try:
+        for j, allowed in enumerate(sets):
+            mask = None
+            if allowed is not None:
+                words = torch.zeros(-(-V // 32), dtype=torch.int64)
+                for t in allowed:
+                    words[t // 32] |= 1 << (t % 32)
+                mask = {0: words}
+            got = gen.decode_forward(torch.tensor([[tok]]), torch.tensor([n + j]), page_table=row, kv_cache=kv,
+                                     slots=[0], sampling_params=[SamplingParams()], read_from_device=True,
+                                     token_mask=mask)  # fmt: skip
+            pick = int(torch.as_tensor(got).reshape(-1)[0])
+            os.environ["GLM53_HEAD_GATHER_ASYNC"] = "0"
+            l0 = head.gather(head.outs)[0, :V].float()
+            os.environ["GLM53_HEAD_GATHER_ASYNC"] = "1"
+            l1 = head.gather(head.outs)[0, :V].float()
+            assert torch.equal(l0, l1), f"step {j}: GLM53_HEAD_GATHER_ASYNC 0 / 1 read different logits"
+            ref = l1.clone()
+            if allowed is not None:
+                keep = torch.full_like(ref, float("-inf"))
+                keep[torch.tensor(allowed)] = ref[torch.tensor(allowed)]
+                ref = keep
+            exp = int(ref.argmax())
+            logger.info(f"MK_DEVICE_GRAMMAR step {j}: {len(allowed) if allowed else 'no'} allowed ids, device pick "
+                        f"{pick}, host masked argmax {exp}, unmasked argmax {int(l1.argmax())}")  # fmt: skip
+            assert pick == exp, f"step {j}: the device picked {pick}, the host's masked argmax is {exp}"
+            if allowed is not None:
+                assert pick in allowed, f"step {j}: the device picked {pick} outside the allowed ids"
+            tok = pick
+    finally:
+        os.environ.pop("GLM53_HEAD_GATHER_ASYNC", None)
+        gen.release_slot(kv, 0)
+
+
+def _spec_mask_check(gen, backend, ids: list[int]) -> None:
+    """GLM53_SPEC_DEVICE_MASK (tt/spec_mtp.py head_clone(mask=True): the verify head's own vocab mask; vllm-tt-plugin
+    #380 supports_spec_device_mask): speculative steps of real prompts in the generator's own cache through the served
+    path -- Glm53Generator.spec_step(token_mask=): the verify head's mask pages written ahead of the ONE trace replay,
+    its flags page cleared behind it. A constrained column allows ONE id, so the host's masked argmax of that step's
+    verify logits is that id whatever the logits are: the column's pick must equal it. (The verify's logits are not
+    readable after the replay: the MTP heads write the same logits buffers; the masked argmax over larger allowed sets
+    is _device_grammar_check's, the same readers and kernels/mk/topk.hpp MK_TOPK_MASK on the decode head.)
+    One user in slot 0 (the single-user step, or a multi-user step with GLM53_SPEC_PARTIAL; the full prompt):
+      forced:  every draft column allows only its draft, the bonus column a random id -> n = K, the picks = those ids;
+      reject:  drafts 1..m allowed alone, column m a random id other than draft m + 1, the later columns unconstrained
+               (per-row flags) -> n = m;
+      exclude: every draft column allows every id but its own draft (a near-full mask) -> no pick equals its draft,
+               n = 0;
+      plain:   no mask (the knob's builds run every unmasked step on the masked program, flags 0).
+    GLM53_SPEC_MULTI: users on several group bases (user u's column j = verify row u (K + 1) + j) -- slot 0 and the next
+    base with GLM53_SPEC_PARTIAL, all G bases on the fixed-G step (it serves exactly G live users), each on the
+    prompt's first <= 1,024 ids:
+      user1:   user 1's columns forced (its drafts, a random bonus id), every other user unconstrained;
+      user0:   user 0's columns forced, every other user unconstrained.
+    After every step: every user's n == the host's walk over its picks and drafts (a constrained user's picks = its
+    forced ids), every draft inside the vocabulary, and the verify head's flags page reads 0."""
+    import random
+
+    import torch
+
+    from models.autoports.zai_org_glm_5_3_flash.tt.spec_mtp import read_rows
+
+    K, G = int(gen.spec_k()), int(gen.spec_groups())
+    partial = bool(G) and gen.spec_partial_groups()
+    V = int(backend.vocab_size)
+    nw, rng = -(-V // 32), random.Random(4321)
+
+    def words(allowed=None, but=None):
+        w = torch.full((nw,), 0xFFFFFFFF, dtype=torch.int64) if allowed is None else torch.zeros(nw, dtype=torch.int64)
+        for t in allowed or ():
+            w[t // 32] |= 1 << (t % 32)
+        if but is not None:
+            w[but // 32] &= ~(1 << (but % 32)) & 0xFFFFFFFF
+        if V % 32:
+            w[-1] &= (1 << (V % 32)) - 1
+        return w
+
+    b = gen._own_binding()
+    kv = b.kv_cache
+    head = backend.spec.heads["verify"]
+
+    def drafts(s: int) -> list:
+        st = b.spec
+        d = [int(v) for v in (st["groups"][s]["drafts"] if "groups" in st else st["drafts"])][:K]
+        assert all(0 <= t < V for t in d), f"slot {s}: a draft outside the vocabulary ({V} ids): {d}"
+        return d
+
+    def step(label: str, masks: dict) -> dict:
+        """one replay under masks ({slot: {column: words}}) -> {slot: (drafts, picks, n)} of every entered user"""
+        users = sorted(b.spec["groups"]) if "groups" in b.spec else [0]
+        ds = {s: drafts(s) for s in users}
+        rec = gen.spec_step(kv, token_mask=masks or None)
+        recs = rec if G else {0: rec}
+        out = {}
+        for s, d in ds.items():
+            a = [int(v) for v in recs[s]["a"][: K + 1]]
+            walk = 0
+            while walk < K and a[walk] == d[walk]:
+                walk += 1
+            out[s] = (d, a, int(recs[s]["n"]))
+            logger.info(f"MK_SPEC_MASK {label} slot {s}: drafts {d}, picks {a}, n {out[s][2]} (host walk {walk}), "
+                        f"constrained columns {sorted(masks.get(s, {}))}")  # fmt: skip
+            assert out[s][2] == walk, f"{label} slot {s}: the device accepted {out[s][2]}, the host walk {walk}"
+        flags = int(read_rows(backend.mesh, head.mask_flags).reshape(-1)[:32].abs().sum())
+        assert flags == 0, f"{label}: the verify head's mask flags were not cleared after the step ({flags})"
+        return out
+
+    def forced(d: list, x: int) -> dict:
+        """every draft column allows only its draft, the bonus column only x"""
+        return {**{j: words([d[j]]) for j in range(K)}, K: words([x])}
+
+    def enter(users: list, prompt: list) -> None:
+        n = len(prompt)
+        rows = torch.stack([b.identity_row(s) for s in users])
+        lg = gen.prefill_forward(torch.tensor([prompt] * len(users), dtype=torch.int64), page_table=rows, kv_cache=kv,
+                                 prompt_lens=[n] * len(users), empty_slots=list(users))  # fmt: skip
+        # (each user's next input in its device row, as _spec_decode / _spec_decode_groups)
+        gen._sync_tokens(b, {s: int(lg[i].reshape(-1).argmax()) for i, s in enumerate(users)})
+        if G:
+            gen.spec_enter(kv, slots=list(users))
+        else:
+            gen.spec_enter(kv)
+
+    def leave(users: list) -> None:
+        try:
+            gen.spec_leave(kv)
+        except Exception:  # noqa: BLE001  (the check failed mid-step: drop the speculation)
+            gen.spec_abort(kv)
+        for s in users:
+            gen.release_slot(kv, s)
+
+    if not G or partial:
+        try:
+            enter([0], list(ids))
+            d, x = drafts(0), rng.randrange(V)
+            d, a, nn = step("forced", {0: forced(d, x)})[0]
+            assert a == d + [x] and nn == K, f"forced: picks {a}, expected {d + [x]} (n {nn}, K {K})"
+            d, m = drafts(0), K // 2
+            y = next(t for t in (rng.randrange(V) for _ in range(64)) if t != d[m])
+            d, a, nn = step("reject", {0: {**{j: words([d[j]]) for j in range(m)}, m: words([y])}})[0]
+            assert a[: m + 1] == d[:m] + [y] and nn == m, f"reject: picks {a}, expected {d[:m] + [y]} first (n {nn})"
+            d = drafts(0)
+            d, a, nn = step("exclude", {0: {j: words(but=d[j]) for j in range(K)}})[0]
+            assert all(a[j] != d[j] for j in range(K)) and nn == 0, f"exclude: picks {a} vs drafts {d} (n {nn})"
+            step("plain", {})
+        finally:
+            leave([0])
+    else:
+        logger.info("MK_SPEC_MASK: the one-user cases need GLM53_SPEC_PARTIAL (the fixed-G step serves exactly its G "
+                    "users: the G-user cases below cover its rows)")  # fmt: skip
+    if G:
+        # (GLM53_SPEC_MULTI_ALT / GLM53_SPEC_MULTI_LONE builds hold several steps; the current one may serve slot 0 alone:
+        # the G-user cases run on the first step with two or more group bases, its own K and verify head)
+        prev, steps = gen.spec_current(), gen.spec_steps()
+        pick = next((i for i, (_k, _g, bs) in enumerate(steps) if len(bs) >= 2), None)
+        assert pick is not None, f"GLM53_SPEC_MULTI: no step with two or more group bases among {steps}"
+        gen.spec_select(pick)
+        K, partial, head = int(gen.spec_k()), gen.spec_partial_groups(), backend.spec.heads["verify"]
+        bases = [int(s) for s in gen.spec_slots()]
+        users = bases[:2] if partial else bases
+        try:
+            enter(users, list(ids[: min(len(ids), 1024)]))
+            for label, s in (("user1", users[1]), ("user0", users[0])):
+                d, x = drafts(s), rng.randrange(V)
+                res = step(label, {s: forced(d, x)})
+                assert (
+                    res[s][1] == d + [x] and res[s][2] == K
+                ), f"{label}: slot {s} picks {res[s][1]}, expected {d + [x]}"
+        finally:
+            leave(users)
+            gen.spec_select(prev)
+    logger.info(f"MK_SPEC_MASK: passed (K {K}, groups {G}, partial {partial}; spec counters {backend.spec.counters})")
+
+
 def _last_logits(gen, ids: list[int]):
     """the plain model's logits of the last position of `ids` ([V] fp32): the generator-owned slot 0 through the
     backend's per-chunk prefill (the TP prefill's head on the last row) -- the top-2 gap at a spec / plain mismatch"""
@@ -1110,6 +1333,11 @@ def test_mk_e2e(mesh_device, monkeypatch):
         _row("plain", spec_why if spec_mode == "plain" else "no MTP step on this build", live, len(ids), ttft_s * 1e3,
              1e3 / step_ms, step_ms, f"ids {_ids_sha(outs)}")  # fmt: skip
     _spec_gate(spec_r, gates, spec_why)
+    _head_gather_equal(backend)
+    if getattr(backend.head, "mask_flags", None) is not None and mm_in is None:  # GLM53_DEVICE_GRAMMAR=1 builds
+        _device_grammar_check(gen, backend, list(prompts[0]))
+    if getattr(getattr(backend, "spec", None), "token_masks", False) and mm_in is None:  # GLM53_SPEC_DEVICE_MASK=1
+        _spec_mask_check(gen, backend, list(prompts[0]))
     if PF_BENCH > 0:
         _pf_bench(backend, mesh_device, tok, PF_BENCH)
     if isinstance(source, TileCache) and not source.ready:

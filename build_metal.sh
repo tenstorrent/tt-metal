@@ -27,6 +27,7 @@ show_help() {
     echo "  -b, --build-type build_type      Set the build type. Default is Release."
     echo "  -t, --enable-time-trace          Enable build time trace (clang only)."
     echo "  --disable-profiler               Disable Tracy profiler (enabled by default)."
+    echo "  --tracy-wasm-viewer ON|OFF       Build the Tracy profiler WASM viewer. Defaults to ON where emsdk supports the build host (x86_64, aarch64), OFF otherwise."
     echo "  --build-perf-debug <categories>  Tracy debug-verbosity categories to compile in: off (default), all, or a comma-separated list of ${valid_perf_categories}."
     echo "  --install-prefix                 Where to install build artifacts."
     echo "  --build-dir                      Build directory."
@@ -57,9 +58,9 @@ show_help() {
     echo "  --configure-only                 Only configure the project, do not build."
     echo "  --without-distributed            Disable distributed compute support (OpenMPI dependency). Enabled by default."
     echo "  --without-python-bindings        Disable Python bindings (ttnncpp will be available as standalone library, otherwise ttnn will include the cpp backend and the python bindings), Enabled by default"
-    echo "  --enable-fake-kernels-target     Enable fake kernels target, to enable generation of compile_commands.json for the kernels to enable IDE support."
     echo "  --enable-lto                     Enable Link Time Optimization (LTO) for Release/RelWithDebInfo builds."
     echo "  --disable-warnings-as-errors     Disable treating warnings as errors (CMAKE_COMPILE_WARNING_AS_ERROR=OFF)."
+    echo "  --enable-deprecation-warnings    Report uses of deprecated declarations as warnings, never errors (TT_METAL_DEPRECATION_WARNINGS=ON)."
 }
 
 clean() {
@@ -77,6 +78,7 @@ enable_ccache="OFF"
 enable_time_trace="OFF"
 build_type="Release"
 disable_profiler="OFF"
+tracy_wasm_viewer=""
 perf_debug_categories=""
 build_dir=""
 build_tests="OFF"
@@ -96,16 +98,22 @@ cpm_source_cache=""
 c_compiler_path=""
 ttnn_shared_sub_libs="OFF"
 use_system_sfpi="OFF"
-toolchain_path="cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake"
+# Pick a default toolchain file for the host architecture.
+case "$ARCH" in
+    x86_64)  toolchain_path="cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake";;
+    aarch64) toolchain_path="cmake/aarch64-linux-clang-20-libstdcpp-toolchain.cmake";;
+    riscv64) toolchain_path="cmake/riscv64-linux-gcc-toolchain.cmake";;
+    *)       toolchain_path="cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake";;
+esac
 host_march="x86-64-v3"
 
 
 configure_only="OFF"
 enable_distributed="ON"
 with_python_bindings="ON"
-enable_fake_kernels_target="OFF"
 enable_lto="OFF"
 warnings_as_errors="ON"
+deprecation_warnings="OFF"
 
 declare -a cmake_args
 
@@ -118,6 +126,7 @@ enable-ccache
 enable-time-trace
 build-type:
 disable-profiler
+tracy-wasm-viewer:
 build-perf-debug:
 install-prefix:
 build-dir:
@@ -147,9 +156,9 @@ host-march:
 configure-only
 without-distributed
 without-python-bindings
-enable-fake-kernels-target
 enable-lto
 disable-warnings-as-errors
+enable-deprecation-warnings
 "
 
 # Flatten LONGOPTIONS into a comma-separated string for getopt
@@ -183,6 +192,13 @@ while true; do
             build_type="$2";shift;;
         --disable-profiler)
             disable_profiler="ON";;
+        --tracy-wasm-viewer)
+            tracy_wasm_viewer="$2"
+            if [ "$tracy_wasm_viewer" != "ON" ] && [ "$tracy_wasm_viewer" != "OFF" ]; then
+                echo "ERROR: --tracy-wasm-viewer expects ON or OFF, got '$tracy_wasm_viewer'" >&2
+                exit 1
+            fi
+            shift;;
         --build-perf-debug)
             perf_debug_categories="$2";shift;;
         --install-prefix)
@@ -213,12 +229,12 @@ while true; do
             configure_only="ON";;
         --without-python-bindings)
             with_python_bindings="OFF";;
-        --enable-fake-kernels-target)
-            enable_fake_kernels_target="ON";;
         --enable-lto)
             enable_lto="ON";;
         --disable-warnings-as-errors)
             warnings_as_errors="OFF";;
+        --enable-deprecation-warnings)
+            deprecation_warnings="ON";;
         --disable-pch)
 	    pch="OFF";;
         --disable-unity-builds)
@@ -336,7 +352,10 @@ else
 fi
 echo "INFO: Tracy debug-verbosity categories: $perf_debug_categories_effective"
 echo "INFO: Enable LTO: $enable_lto"
-echo "INFO: Host march: $host_march"
+echo "INFO: Host arch: $ARCH"
+if [ "$ARCH" = "x86_64" ]; then
+    echo "INFO: Host march: $host_march"
+fi
 echo "INFO: Warnings as errors: $warnings_as_errors"
 
 # Prepare cmake arguments
@@ -370,6 +389,10 @@ fi
 
 if [ "$disable_profiler" = "ON" ]; then
     cmake_args+=("-DENABLE_TRACY=OFF")
+fi
+
+if [ "$tracy_wasm_viewer" != "" ]; then
+    cmake_args+=("-DTT_BUILD_TRACY_WASM_VIEWER=$tracy_wasm_viewer")
 fi
 
 if [ -n "$perf_debug_categories" ]; then
@@ -464,12 +487,6 @@ else
     cmake_args+=("-DENABLE_DISTRIBUTED=OFF")
 fi
 
-if [ "$enable_fake_kernels_target" = "ON" ]; then
-    cmake_args+=("-DENABLE_FAKE_KERNELS_TARGET=ON")
-else
-    cmake_args+=("-DENABLE_FAKE_KERNELS_TARGET=OFF")
-fi
-
 if [ "$enable_lto" = "ON" ]; then
     cmake_args+=("-DTT_ENABLE_LTO=ON")
 fi
@@ -477,6 +494,8 @@ fi
 if [ "$warnings_as_errors" = "OFF" ]; then
     cmake_args+=("-DCMAKE_COMPILE_WARNING_AS_ERROR=OFF")
 fi
+
+cmake_args+=("-DTT_METAL_DEPRECATION_WARNINGS=$deprecation_warnings")
 
 # toolchain and cxx_compiler settings would conflict with each other
 # only use toolchain if not setting cxx compiler directly

@@ -20,7 +20,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/utils/runtime_config.hpp>
-#include <experimental/dispatch_context.hpp>
+#include <tt-metalium/experimental/dispatch_context.hpp>
 #include <enchantum/enchantum.hpp>
 #include <memory>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -34,20 +34,20 @@
 #include <type_traits>
 #include <variant>
 
-#include "tt-metalium/memory/buffer/buffer_types.hpp"
-#include "tt-metalium/workload/legacy/circular_buffer_config.hpp"
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include "llrt/tt_cluster.hpp"
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <filesystem>
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "context/metal_context.hpp"
 #include "kernels/kernel.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include "device/device_impl.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "lightmetal/host_api_capture_helpers.hpp"
 #include "lightmetal/lightmetal_capture.hpp"
 #include <tt-metalium/experimental/lightmetal/lightmetal_binary.hpp>
@@ -61,6 +61,7 @@
 #include "program/program_impl.hpp"
 #include "program/slow_dispatch.hpp"
 #include "impl/dataflow_buffer/cross_node_dfb.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include "tracy/Tracy.hpp"
 #include <tt-umd/types/xy_pair.hpp>
@@ -69,7 +70,7 @@
 #include <tt_stl/overloaded.hpp>
 #include "get_platform_architecture.hpp"
 #include "common/tt_backend_api_types.hpp"
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/buffers/circular_buffer.hpp"
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <internal/service/service_core_manager.hpp>
@@ -347,7 +348,7 @@ void ConfigureProgramWithoutLaunch(
     log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] launch msgs written, done", device_id);
 }
 
-void DispatchCompiledProgram(
+bool StageCompiledProgram(
     IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
     ZoneScoped;
 
@@ -355,7 +356,8 @@ void DispatchCompiledProgram(
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
 
 #ifdef TT_METAL_USE_EMULE
-    if (metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
+    if (metal_ctx.get_cluster().get_target_device_type() == tt::TargetDevice::Emule &&
+        !metal_ctx.get_cluster().runs_dispatch_firmware()) {
         // Emule lazily JIT-compiles inside execute_program_emulated, so is_finalized()/is_compiled()
         // are never set — skip both asserts (HW-only) and run synchronously, mirroring LaunchProgram.
         // Configure before writing runtime args: ConfigureDeviceWithProgram allocates the ephemeral
@@ -364,7 +366,7 @@ void DispatchCompiledProgram(
         ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
         WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
         emule::execute_program_emulated(device, program);
-        return;
+        return false;
     }
 #endif
 
@@ -395,6 +397,14 @@ void DispatchCompiledProgram(
 
     metal_ctx.get_cluster().dram_barrier(device_id);
     metal_ctx.get_cluster().l1_barrier(device_id);
+    return true;
+}
+
+void SendCompiledProgramGo(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    auto device_id = device->id();
+    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
+    std::vector<std::vector<CoreCoord>> logical_cores_used_in_program = program.impl().logical_cores();
     const auto& hal = metal_ctx.hal();
     for (uint32_t programmable_core_type_index = 0; programmable_core_type_index < logical_cores_used_in_program.size();
          programmable_core_type_index++) {
@@ -424,6 +434,15 @@ void DispatchCompiledProgram(
                 hal.get_dev_addr(programmable_core_type, HalL1MemAddrType::LAUNCH));
         }
     }
+}
+
+void DispatchCompiledProgram(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    if (!StageCompiledProgram(device, program, kernel_config_buffer)) {
+        return;
+    }
+    host_capture::begin_program(MetalContext::instance(extract_context_id(device)), *device, program);
+    SendCompiledProgramGo(device, program, kernel_config_buffer);
 }
 
 }  // namespace slow_dispatch
@@ -547,7 +566,7 @@ ClusterType GetClusterType() { return MetalContext::instance().get_cluster().get
 std::string SerializeClusterDescriptor() {
     // Serialize the descriptor the cluster already holds. The cluster makes the
     // mock-vs-real (emule) decision once when it builds the descriptor at init
-    // (see tt_cluster.cpp, gated on rtoptions.get_mock_enabled()), so this layer
+    // (see tt_cluster.cpp, gated on rtoptions.has_mock_cluster_desc()), so this layer
     // must not re-create it: a fresh real-UMD create here would open the physical
     // card and bypass the emulator. Assumes the cluster is initialized (this API's
     // only caller, ttnn serialize_cluster_descriptor, runs in an active session).
@@ -821,7 +840,27 @@ static KernelHandle CreateDramKernel(
     TT_FATAL(metal_context.get_cluster().arch() == ARCH::BLACKHOLE, "DramKernel is only supported on Blackhole.");
     TT_FATAL(
         metal_context.hal().has_programmable_core_type(HalProgrammableCoreType::DRAM),
-        "DRAM programmable cores are not enabled; they auto-enable on Blackhole with firmware >= 19.12.0.0.");
+        "DRAM programmable cores are off: {}",
+        MetalEnvAccessor(metal_context.get_env()).impl().get_dram_cores_off_reason());
+    if (!metal_context.rtoptions().get_dram_kernel_seats().empty()) {
+        // Metal loaded firmware on its reserved seats only: a kernel on any other DRAM core would never start.
+        const Cluster& cluster = metal_context.get_cluster();
+        for (const ChipId chip : cluster.all_chip_ids()) {
+            const std::vector<CoreCoord> reserved =
+                cluster.get_soc_desc(chip).get_metal_dram_cores(CoordSystem::LOGICAL);
+            for (const CoreRange& range : core_range_set.ranges()) {
+                for (size_t y = range.start_coord.y; y <= range.end_coord.y; y++) {
+                    for (size_t x = range.start_coord.x; x <= range.end_coord.x; x++) {
+                        TT_FATAL(
+                            std::find(reserved.begin(), reserved.end(), CoreCoord{x, y}) != reserved.end(),
+                            "DRAM core {} of chip {} is not a seat TT_METAL_DRAM_KERNEL_SEATS reserves for metal",
+                            CoreCoord{x, y}.str(),
+                            chip);
+                    }
+                }
+            }
+        }
+    }
     std::shared_ptr<Kernel> kernel = std::make_shared<DramKernel>(context_id, kernel_src, core_range_set, config);
     return program.impl().add_kernel(kernel, HalProgrammableCoreType::DRAM);
 }

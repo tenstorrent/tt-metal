@@ -5,7 +5,7 @@
 """Read a ttnn op's supported dtypes, layouts and interleaved buffer types from its docstring, so a test can run the
 op on exactly those.
 
-The helpers read the dtype/layout table and the interleaved Memory Support item. Sharded placement is not read.
+The helpers read the dtype/layout table and the interleaved and sharded Memory Support items.
 A test parametrized with them follows the docstring: a dtype, layout or buffer type added to the docstring must work,
 and one the op stops supporting fails until the docstring drops it.
 
@@ -115,26 +115,34 @@ def docstring_dtype_layout_params(op, caption="Supported dtypes and layouts"):
         return _unreadable_params(op, "dtype/layout table", error, arity=2)
 
 
-def docstring_blackhole_dtype_layout_params(op):
-    """One ``pytest.param(dtype, layout)`` per dtype that the docstring adds for Blackhole only, in a sentence of the
-    form "On Blackhole, ... ``<DTYPE>`` tensor(s) in <LAYOUT> layout". A test that uses them must skip on other
-    architectures.
+def docstring_chip_dtype_layout_params(op, chip):
+    """One ``pytest.param(dtype, layout)`` per dtype that the docstring adds for one chip only, in a sentence of the
+    form "On <chip>, ... ``<DTYPE>``, ``<DTYPE>`` or ``<DTYPE>`` tensor(s) in <LAYOUT> layout", such as
+    ``chip="Blackhole"`` or ``chip="Quasar"``. A test that uses them must skip on other chips.
 
-    The dtype must name a ``ttnn.DataType`` and the layout a ``ttnn.Layout``; any other name fails the test.
+    Each dtype must name a ``ttnn.DataType`` and the layout a ``ttnn.Layout``; any other name fails the test.
     """
     try:
         text = " ".join(op.__doc__.split())
-        found = re.findall(r"On Blackhole, [^.]*?``(\w+)`` tensors? in (\w+) layout", text)
-        assert found, "no 'On Blackhole, ... ``<DTYPE>`` tensor in <LAYOUT> layout' sentence"
+        names = r"``\w+``(?:(?:, | or )``\w+``)*"
+        found = re.findall(rf"On {re.escape(chip)}, [^.]*?({names}) tensors? in (\w+) layout", text)
+        assert found, f"no 'On {chip}, ... ``<DTYPE>`` tensor in <LAYOUT> layout' sentence"
         params = []
-        for dtype_name, layout_name in found:
-            dtype, layout = getattr(ttnn.DataType, dtype_name, None), getattr(ttnn.Layout, layout_name, None)
-            assert isinstance(dtype, ttnn.DataType), f"not a ttnn.DataType: {dtype_name}"
+        for dtype_names, layout_name in found:
+            layout = getattr(ttnn.Layout, layout_name, None)
             assert isinstance(layout, ttnn.Layout), f"not a ttnn.Layout: {layout_name}"
-            params.append(pytest.param(dtype, layout, id=f"{dtype_name}-{layout_name}"))
+            for dtype_name in re.findall(r"``(\w+)``", dtype_names):
+                dtype = getattr(ttnn.DataType, dtype_name, None)
+                assert isinstance(dtype, ttnn.DataType), f"not a ttnn.DataType: {dtype_name}"
+                params.append(pytest.param(dtype, layout, id=f"{dtype_name}-{layout_name}"))
         return params
     except Exception as error:
-        return _unreadable_params(op, "Blackhole dtypes", error, arity=2)
+        return _unreadable_params(op, f"{chip} dtypes", error, arity=2)
+
+
+def docstring_blackhole_dtype_layout_params(op):
+    """The dtypes the docstring adds for Blackhole only; see ``docstring_chip_dtype_layout_params``."""
+    return docstring_chip_dtype_layout_params(op, "Blackhole")
 
 
 def docstring_dtype_conversion_params(op, source, target):
@@ -168,6 +176,23 @@ def docstring_dtype_conversion_params(op, source, target):
         return _unreadable_params(op, "dtype changes", error, arity=2)
 
 
+def docstring_quasar_dtypes(op, tensor):
+    """The dtypes the docstring's Quasar sentence allows for ``tensor``, ``"input"`` or ``"output"``: "On Quasar, the
+    input must be a ``<DTYPE>``, ``<DTYPE>`` or ``<DTYPE>`` tensor, and the output must be ``<DTYPE>``, ``<DTYPE>`` or
+    ``<DTYPE>``.".
+
+    Every name must be a ``ttnn.DataType``, and the sentence must be found; anything else fails the test.
+    """
+    text = " ".join(op.__doc__.split())
+    match = re.search(r"On Quasar, the input must be an? (.+?) tensor, and the output must be (.+?)\.(?:\s|$)", text)
+    assert match, "no 'On Quasar, the input must be ... tensor, and the output must be ...' sentence"
+    names = re.findall(r"``(\w+)``", match.group({"input": 1, "output": 2}[tensor]))
+    assert names, f"no dtype names for the {tensor} in the Quasar sentence"
+    unknown = [n for n in names if not isinstance(getattr(ttnn.DataType, n, None), ttnn.DataType)]
+    assert not unknown, f"not a ttnn.DataType: {unknown}"
+    return [getattr(ttnn.DataType, n) for n in names]
+
+
 def docstring_interleaved_buffer_type_params(op, label=None):
     """One ``pytest.param(buffer_type)`` per buffer type on the docstring's interleaved Memory Support item.
 
@@ -191,6 +216,36 @@ def docstring_interleaved_buffer_type_params(op, label=None):
         return [pytest.param(getattr(ttnn.BufferType, name), id=name) for name in dict.fromkeys(names)]
     except Exception as error:
         return _unreadable_params(op, "interleaved Memory Support line", error, arity=1)
+
+
+def docstring_sharded_params(op, label):
+    """One ``pytest.param(memory_layout, buffer_type)`` per shard layout and buffer type on the docstring's Memory
+    Support item that starts with ``label``, such as ``"Input"`` or ``"Output"``. The item reads like
+    ``- Output: HEIGHT_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED in DRAM``, and an item wrapped over several lines
+    is read as one line.
+
+    In each clause, every word before ``in`` other than ``and`` must name a ``ttnn.TensorMemoryLayout``, and the word
+    after it a ``ttnn.BufferType``. Anything else fails the test.
+    """
+    try:
+        items = [item for item in _memory_support_items(op.__doc__) if item.startswith(f"{label}:")]
+        assert items, f"no '- {label}:' Memory Support item"
+        params = []
+        for clause in items[0][len(label) + 1 :].split(";"):
+            match = re.fullmatch(r"\s*(.+?)\s+in\s+(\w+)\s*", clause)
+            assert match, f"no '<shard layouts> in <buffer type>' in {clause!r}"
+            layout_names, buffer_name = match.groups()
+            buffer_type = getattr(ttnn.BufferType, buffer_name, None)
+            assert isinstance(buffer_type, ttnn.BufferType), f"not a ttnn.BufferType: {buffer_name}"
+            names = [name for name in re.findall(r"[^\s,]+", layout_names) if name != "and"]
+            assert names, f"no shard layouts in {clause!r}"
+            for name in names:
+                memory_layout = getattr(ttnn.TensorMemoryLayout, name, None)
+                assert isinstance(memory_layout, ttnn.TensorMemoryLayout), f"not a ttnn.TensorMemoryLayout: {name}"
+                params.append(pytest.param(memory_layout, buffer_type, id=f"{name}-{buffer_name}"))
+        return params
+    except Exception as error:
+        return _unreadable_params(op, f"{label} Memory Support item", error, arity=2)
 
 
 def interleaved_memory_config(buffer_type):
