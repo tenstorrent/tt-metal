@@ -191,6 +191,16 @@ def test_rand_keyed_high_tile_does_not_repeat_tile_zero(device):
 
 
 @counter_hash_only
+def test_rand_keyed_seed_and_high_tile_bits_do_not_alias(device):
+    # Tile 2^22 repeats tile 0's counters; a key that adds fmix32(seed) and fmix32(high) would give seed 1 at tile 0
+    # and seed 0 at tile 2^22 the same key.
+    seed_one = run_keyed(device, 1, 1, 1, f2u(0.0), f2u(1.0))
+    seed_zero_high = run_keyed(device, 1, 1, 0, f2u(0.0), f2u(1.0), tile_offset=1 << 22)
+    assert torch.equal(seed_zero_high, torch.from_numpy(reference_uniform(0, [1 << 22])))
+    assert not torch.equal(seed_one, seed_zero_high)
+
+
+@counter_hash_only
 def test_rand_keyed_seeds_and_tiles_are_independent(device):
     num_tiles = 64
     a = run_keyed(device, num_tiles, 4, 1, f2u(0.0), f2u(1.0)).flatten()
