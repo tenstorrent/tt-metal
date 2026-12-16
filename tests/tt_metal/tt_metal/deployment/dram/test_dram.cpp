@@ -393,6 +393,8 @@ static void log_dram_bank_result_table(const DramGalaxySummary& s) {
     std::vector<std::pair<std::string, std::string>> rows;
     rows.reserve(s.chips.size());
 
+    char* no_color = getenv("NO_COLOR");
+
     for (const auto& chip : s.chips) {
         std::string row = "|";
         auto bdf = pci_bdf_for_device_id(chip.device_id);
@@ -403,7 +405,11 @@ static void log_dram_bank_result_table(const DramGalaxySummary& s) {
 
         for (size_t bank = 0; bank < num_dram_channels; ++bank) {
             if (bank < chip.banks.size()) {
-                row += chip.banks[bank].pass ? " \033[32mOK\033[39m |" : " \033[31mNO\033[39m |";
+                if (no_color != NULL && no_color[0] != '\0') {
+                    row += make_center_cell(chip.banks[bank].pass ? "OK" : "NO", bank_col_width) + "|";
+                } else {
+                    row += chip.banks[bank].pass ? " \033[32mOK\033[39m |" : " \033[31mNO\033[39m |";
+                }
             } else {
                 row += make_center_cell("--", bank_col_width) + "|";
             }
