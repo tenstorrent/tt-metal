@@ -59,6 +59,7 @@
 #include "clock.hpp"
 #include "cost2d_internal.hpp"
 #include "noc.hpp"
+#include "../amm_lock_scheme.hpp"
 #include "../amm_hw.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost2d {
@@ -469,6 +470,11 @@ double writer_cycles(const std::string& mem, double st, const std::string& col, 
     }
     return y;
 }
+
+// KRN (DESIGN.md 2.40): a DRAM output written posted (every automatmul program unless io.posted is false or debug hook
+// OUT_POSTED=0); its writer closes with the fence (noc::fence_cyc) over the banks its pcm x pcn pages reach
+bool posted_out(const Io& io, bool dout) { return dout && io.posted && out_posted(); }
+double fence_cycles(int64_t pcm, int64_t pcn) { return noc::fence_cyc(int(std::min<int64_t>(8, pcm * pcn))); }
 
 // program_2d's writers: row 0 and the sender column (nbx + nby - 1 cores) write on NoC0, the rest on NoC1 (AMM_2D_WR1,
 // DESIGN §2.4 Writers); all1: every core on NoC1 (the transposed orientation)
@@ -1005,6 +1011,7 @@ struct Blk {
     std::string dtype;
     double fk, atb, tpg0, tpg_first, tpg_, L0, L1, rd1, rd1_own, q1, iss1, mc1, fl1, sem, resp1, ovP, rx_s0, rx_s1;
     double mc0, fl0, h0, cyc, t_blk, rl_cyc, reload, tiles, osc, w, out_door, iss0pg, res, p_;
+    double fence = 0;  // KRN: the posted output's fence after the writer's last page (us at f; 0: acked or L1 output)
 };
 
 // P6: blk_consts split into its AICLK-independent part (BlkPre: the shapes, the cycle counts, the in1 strip shape and
@@ -1014,7 +1021,7 @@ struct BlkPre {
     Blk b;  // the f- and rho-independent fields
     Io io;
     double bal = 0, cap = 0, B0 = 0, mc0c = 0, mccol0 = 0, fl0c = 0, mc1c = 0, mccol1 = 0, fl1c = 0, npk1 = 0;
-    double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0;
+    double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0, fencec = 0;
     int64_t ovb = 0, ovr = 0;
     bool resp = false;
     std::shared_ptr<const In1Pre> in1;  // P7: the per-thread In1Pre (in1_pre_shared), not a fresh one per configuration
@@ -1150,11 +1157,13 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // issue (C_WPG per page) + the idle round trip (RTT_W_DRAM_CYC; none with the in-place weight's flush-only writer,
     // out_perm), and the output phase = the busiest door / link (out_write_cycles) from the first packed subblock
     if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
-        p.wc = C::C_WPG * b.tiles * b.osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
+        // KRN (DESIGN.md 2.40): posted pages: a flush per subblock, no ack round trip (the fence closes the kernel)
+        p.wc = C::C_WPG * b.tiles * b.osc + ((cfg.out_perm || posted_out(io, dout)) ? 0.0 : C::RTT_W_DRAM_CYC);
         p.odc = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
                                  cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px, 2048.0 * b.osc);
     }
     b.iss0pg = C::C_ISS0_PG();
+    p.fencec = posted_out(io, dout) ? fence_cycles(pcm, pcn) : 0.0;
     p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;  // the in0 multicast's first packet with its reservation
     // MC_RESP_PG (N1): each in0 page landing on the row links during the multicast costs its flits (33 for 2 KB),
     // no threshold; _noc.Sim gives 29.9 per page vs W8's median 30 (DESIGN §2.18 "2D in0 landing")
@@ -1227,6 +1236,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     b.reload = b.rl_cyc / fk;
     b.w = p.wc / fk;
     b.out_door = p.odc >= 0 ? p.odc / fk : 0.0;
+    b.fence = p.fencec / fk;
     // res: the multicast's first packet; pages landing after it slow the rest (mc_pend in simple_span)
     b.res = b.nbx > 1 ? std::min(b.mc0, p.resc / fk) : 0.0;
     b.p_ = p.pgc / fk;
@@ -2411,6 +2421,7 @@ std::pair<double, Terms> simulate(
     if (out_door > 0.0) {  // ISR-7: the busiest door or link paces the writes (out_write_cycles, ISR-7d)
         span = std::max(span, last_start + per_sub + p_act + out_door);
     }
+    span += bk.fence;  // KRN: the posted writes' fence after the last page
     const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
     const double A_bytes = double(nobw * Mt * Kt) * atb, W_bytes = double(nobm * Kt * Nt * w_tb);
@@ -2496,6 +2507,7 @@ std::pair<double, Terms> sched(
     if (b.out_door > 0.0) {  // ISR-7: the busiest door or link paces the writes (out_write_cycles, ISR-7d)
         span = std::max(span, last_start + per_sub + p_act + b.out_door);
     }
+    span += b.fence;  // KRN: the posted writes' fence after the last page
     const double rho_new = std::min(1.0, s.rd_busy0 / std::max(1e-9, s.stream0));
     double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
     const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
@@ -2814,6 +2826,7 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     if (b.out_door > 0.0) {
         span = std::max(span, last_start + per_sub + b.tiles * act_cyc / fk + b.out_door);
     }
+    span += b.fence;  // KRN: the posted writes' fence after the last page
     // the in0 read duty (IN0_CONC): the rows' stream busy time over the stream's span
     const double busy0 = n * std::max(tpf, ipg) + (nbt - 1.0) * n * std::max(tp, ipg);
     const double rho = std::min(1.0, busy0 / std::max(1e-9, last_start - b.mc0 - b.fl0));
@@ -2861,7 +2874,7 @@ double simple_lb(const Blk& b, const Cfg& cfg, double act_cyc) {
     if (b.out_door > 0.0) {
         tail = std::max(tail, per_sub + b.tiles * act_cyc / fk + b.out_door - tb - rl);
     }
-    return c_last + std::max(0.0, tail);
+    return c_last + std::max(0.0, tail) + b.fence;  // KRN: the fence, as the prices add it
 }
 }  // namespace
 
@@ -3206,9 +3219,12 @@ struct LbGrid {
         const int64_t nsub = n_subblocks(c);
         double w_cyc = w_cyc_of(sh * sw);
         s.out_cyc = double(q.nbt - 1) * s.blk_cyc + double(nsub) * w_cyc;
-        if (door_on) {  // ISR-7 (as simulate)
-            w_cyc = C::C_WPG * double(sh * sw) * osc + (g.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
+        if (door_on) {  // ISR-7 (as simulate; KRN: no ack round trip per subblock with posted pages)
+            w_cyc = C::C_WPG * double(sh * sw) * osc + ((g.out_perm || posted_out(io, dout)) ? 0.0 : C::RTT_W_DRAM_CYC);
             s.out_cyc = double(q.nbt - 1) * s.blk_cyc + std::max(double(nsub) * w_cyc, (s.blk_cyc + s.rl_cyc) / double(nsub) + door);
+        }
+        if (posted_out(io, dout)) {  // KRN: the fence after the last page, as the prices add it
+            s.out_cyc += fence_cycles(pcm, pcn);
         }
         subs.push_back(s);
         return subs.back();

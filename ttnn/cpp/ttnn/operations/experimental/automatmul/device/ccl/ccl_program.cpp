@@ -315,7 +315,9 @@ Prog2D program_2d(
     io.a_accessor_ct = env.a_accessor_ct;
     io.out_accessor_ct = env.out_accessor_ct;
     io.kernel_dir = env.kernel_dir;
-    Prog2D out{mm2d::build_mm2d_program(w, epi, io, env.w_accessor_ct, k, extra), {}};
+    mm2d::Mm2dExtra ex = extra;
+    ex.posted = false;  // KRN: the collectives' writers keep acked writes (XRS signals wait for them); audited separately
+    Prog2D out{mm2d::build_mm2d_program(w, epi, io, env.w_accessor_ct, k, ex), {}};
     for (const auto& s : out.p.io_slots) {
         if (s.io == 0 && a_io) {
             out.slots.push_back(IoSlot{s.kernel, s.core, s.index, *a_io, s.offset});

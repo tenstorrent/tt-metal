@@ -38,6 +38,7 @@ struct Mm2dProgram {
 struct Mm2dExtra {
     std::optional<uint32_t> out_nt0, out_Nt_full;
     std::vector<std::pair<uint32_t, uint32_t>> w_runs;
+    bool posted = true;  // KRN: a DRAM output written posted (the collectives build with false: XRS needs the acks)
 };
 
 // w_accessor_ct: TensorAccessorArgs of the weight tensor (the in1 sender's compile-time args).

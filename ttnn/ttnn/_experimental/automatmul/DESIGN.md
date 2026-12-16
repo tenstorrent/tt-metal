@@ -7613,10 +7613,66 @@ programs, 2D chunks counted separately; `krn/out/base`, `krn/exposed_base.tsv`):
   bf4 activation tiles (576 B), th16 half-tile reads (1024 B).
 - not yet audited: the CCL programs (xag / xrd / xrs / xfu kernels) and the fused MLP (next, before the full suite).
 
-**Fix in progress** (coordinator, 2026-12-16): the completion of posted DRAM writes is settled by a device experiment
-first (ORD probe, `krn/ord`, exabox 285635: fences A read-of-last-address, B compare-and-retry, C one acked write last,
-D none), with Plan B (one NoC carries the DRAM reads > 1 KiB and no DRAM writes; the other carries the acked writes with
-every DRAM read on it split to <= 1 KiB) worked out offline in parallel.
+**The scheme: posted output writes completed by the writer's own fence** (`device/amm_lock_scheme.hpp`
+`LOCK_SCHEME = PostedFence`, the one constant other code reads, e.g. NWT's `AMM_RD_SPLIT` default: `LOCK_RD_SPLIT` false).
+Every automatmul DRAM output write is posted (`AMM_OUT_POSTED`, kernels/`amm_ow_fence.h`): amm_out_r1.h (1D), the 2D
+sender / receiver writers and amm_ob_wr.h (the 2D receivers always use the automatmul copy mm2d_in1_receiver_writer.cpp
+when posted; the tt-metal copy stays byte-identical), astream_out.cpp (BANDS, ROWS; ROWS_HALF_ZERO's zero halves too),
+l1s_astream.cpp (GATHER, interleaved output) and mlp_astream.cpp phase B (`AMMB_OUT_POSTED`). Per subblock the writer
+only waits for its posted data to leave L1 (`noc_async_posted_writes_flushed`); at its end, **per bank it wrote, one
+64 B read of the last 64 B of its last write to that bank, through the same door (the same bank-id address, built for
+its NoC) on the same static VC, then the read barrier** (fence A). No program has an acked DRAM write left, so the lock's
+condition 2 never holds (AGENT_RULES rule (b)). DRAM reads keep their sizes.
+
+Why one read of the last address completes every earlier write of that core to that bank:
+1. NoC: two packets with the same source and destination on one NoC and one static VC take one route and neither
+   reorder nor interleave; the receiving NIU commits a write before a later read on the same VC starts
+   (tt-isa-documentation WormholeB0/NoC/Ordering.md "Ordering properties of two packets", shared by BlackholeA0).
+2. AXI port: the Rambus AXI Interface Core services a port's fractured writes in the order received on AW and issues a
+   write to the controller once its order number is earlier than the read at the head of the read FIFO: a read reaches
+   the controller only after every write ordered before it (AXI Interface Core User Guide v1.38 §5.5 "AXI Write
+   Transactions", p. 12; SharePoint SOC Vendor Docs/RAMBUS).
+3. Controller: requests to a memory region an earlier queued request accesses are not reordered, for requests from the
+   same or different ports (GDDR6 Controller Core V2 User Guide v1.03 §9.2.4 "Reorder Coherency", p. 43); the request
+   queue otherwise reorders freely (§9.2.3), and AXI orders nothing between its read and write channels by itself.
+   So the fence read of the last address returns only after that write is in the controller, and by 2. so is every
+   earlier write of the core on that port; any later reader through any of the bank's three ports then sees them (3.).
+4. Measured (ORD probe, `qwen38-mm-bw/fp_model/krn/ord`, QB2 qb2-120-p03t06 die 0, AICLK 1.34-1.35 GHz): one writer
+   posts N stamped 2 KB writes (N 1 / 8 / 64, stride 2 KB or 64 KB) to one bank on one door and VC, fences, and a checker
+   on the other NoC (its own door) reads the first and last 64 B of every write at once. Background: 48 cores of 1 KiB
+   reads + 2 KiB posted writes into every bank (lock-safe by rule (c)). Exabox 285654 (calibration: the background level
+   where the unfenced control shows the race) and 285744 (48 M checked reps, 1 M per arm):
+   - control D (no fence): stale on the newest write in every arm (bank 1: 35-6474 per M reps); **bank 4 (NoC1, VC 3):
+     stale in 999,800 of 1 M reps and on earlier writes 1.91-1.94 M times**;
+   - fence A: **0 stale** in every arm, earlier writes included (bank 4 too); B (A + compare and retry): 0 stale,
+     0 retries (A's read always returned the new stamp); C (one acked write last): 0 stale.
+   - fence cost (cycles, the posted flush included): A unloaded 433-754; loaded 1075-1515 (writer on NoC1), 1530-3800
+     (NoC0: its posted flush waits behind row-2 traffic into door (0,2); 22-79 k with 96 background cores). C is about
+     550 cycles cheaper but needs a per-bank cap on outstanding acks (16) that holds by construction only with a
+     cross-core chain over up to 120 writers: A chosen (coordinator, 2026-12-16).
+   The device race test on the real op (a producer amm call writing a small DRAM output, a consumer on the other NoC
+   reading it at once, >= 100 k back-to-back iterations bit-compared, QB2 and Galaxy) is the release check of the kernels.
+
+The audit's fence check (`fence_findings`): every core's DRAM writes come from one kernel (one NoC: one door per bank;
+each writer derives the VC from the bank alone) and posted writes only from kernels that carry the fence. The launch
+check `guard::dram::check_program` (native_create, after the K5-K7 check; once per built program, 1-10 us measured
+offline, never on a cached call) refuses door violations, any lock exposure and fence violations. Debug hook
+OUT_POSTED=0 builds the earlier acked writers for the offline audit only: the launch check refuses those programs
+(device A / B against acked writes runs the earlier tree). The collectives' programs keep acked writes for now
+(`Mm2dExtra::posted` false, `cost2d::Io::posted` false: their XRS signals wait for the acks); they are audited and
+fixed next, with the fused MLP's phase A.
+
+Audit after the change: 862 / 862 programs clean (doors under both tables, 0 lock exposures, 0 acked DRAM writes, fence
+check clean; `krn/out/posted`).
+
+**Pricing** (first principles, `noc::fence_cyc`): the closing term after the writer's last page is
+nb x C_ISS_FLOOR + 2 (L_INJ + L_EJ) + L_HOP x 29 + T_SVC_L1 + T_SVC_DRAM_X + 2 flits, nb = the banks the core's pages
+reach (<= 8), 29 = the torus round trip off the door's row and column; at the probe's placement the same pieces give
+415 / 540 against 433 / 554 measured. It replaces the closing ack round trip (1D RTT_W_DRAM_CYC, BANDS / ROWS L_WR_US) and
+is added after the 2D writer's tail (simulate, closed form, simple_lb and the grid bound alike); the routed 2D writer's
+per-subblock RTT_W_DRAM_CYC is dropped (posted pages are flushed, not acked). 332 + 498 offline diff against 0a122751070
+(`krn/out_p`): prices +0.0-1.9 % (median 2D +0.30 %, BANDS +0.43 %, 1D +0.14 %, native-sharded 0), 20 of 830 picks change
+configuration (none changes mode); each needs device A / B evidence.
 
 ## 3. Rejected or removed: do not retry
 

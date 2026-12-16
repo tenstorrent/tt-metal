@@ -105,6 +105,7 @@ struct Op {
     std::optional<XY> xy;      // explicit DRAM coordinates (addr_noc == -1)
     bool vc_static = true;
     std::string what;          // kernel, role, source line
+    size_t kernel = 0;         // index of the issuing kernel in the program
 };
 
 struct Finding {
@@ -379,7 +380,8 @@ inline void k_wstream(const KCtx& c) {  // wstream.cpp (mlp_wstream.cpp: both ph
     // AMM_OUT_NOCW (lines 30-55): the mailbox's writes go to L1 shard cores (l1s_astream OUT_MODE 1): no DRAM
 }
 
-inline void k_astream(const KCtx& c, uint32_t ct_off, uint32_t rt_off, const std::string& ph) {  // astream_out.cpp
+inline void k_astream(const KCtx& c, uint32_t ct_off, uint32_t rt_off, const std::string& ph,
+                      const char* posted_def = "AMM_OUT_POSTED") {  // astream_out.cpp
     const auto& k = c.k;
     const uint32_t cb_in = ct_at(k, ct_off + 0), cb_out = ct_at(k, ct_off + 1);
     const bool in_dram = ct_at(k, ct_off + 9) == 1;
@@ -419,7 +421,7 @@ inline void k_astream(const KCtx& c, uint32_t ct_off, uint32_t rt_off, const std
     if (out && ao.dram) {
         // output (lines 396-427): one acked write per tile (+ ROWS_HALF_ZERO's zero halves), static VC (AMM_WVC)
         const uint32_t otb = has_def(k, "AMM_OUT_DSTRIDE") ? def_u(k, "AMM_OUT_DSTRIDE", 0) : cb_page(c.pd, cb_out);
-        c.write(otb, ALL_BANKS, has_def(k, "AMM_OUT_POSTED"), "output" + ph + " (lines 400-425)");
+        c.write(otb, ALL_BANKS, has_def(k, posted_def), "output" + ph + " (lines 400-425)");
     }
 }
 
@@ -475,6 +477,15 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
         const std::string b = base_of(k.kernel_source);
         const KCtx c{pd, k, *noc, b + "@k" + std::to_string(ki) + "/noc" + std::to_string(*noc), out};
         const size_t n0 = out.size();
+        struct Tag {  // every op this kernel adds carries its index
+            std::vector<Op>& o;
+            size_t n0, ki;
+            ~Tag() {
+                for (size_t i = n0; i < o.size(); ++i) {
+                    o[i].kernel = ki;
+                }
+            }
+        } tag{out, n0, ki};
         if (b == "mm2d_in1_sender_writer.cpp") {
             k_in1_sender_writer(c);
         } else if (b == "mm2d_in1_receiver_writer.cpp" || b == "tt_mm2d_in1_receiver_writer.cpp" ||
@@ -495,7 +506,7 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
         } else if (b == "mlp_astream.cpp") {
             k_astream(c, 0, 0, " (phase A)");
             if (const auto rb = def_of(k, "AMM_RT_B")) {
-                k_astream(c, def_u(k, "AMM_CT_B", 0), uint32_t(std::stoul(*rb)), " (phase B)");
+                k_astream(c, def_u(k, "AMM_CT_B", 0), uint32_t(std::stoul(*rb)), " (phase B)", "AMMB_OUT_POSTED");
             }
         } else if (b == "l1s_astream.cpp") {
             k_l1s_astream(c);
@@ -613,6 +624,62 @@ inline std::vector<Rvl> rvl_exposure(const std::vector<Op>& ops) {
         }
     }
     return r;
+}
+
+// The posted writes' fence (kernels/amm_ow_fence.h) reads, per bank, the last address one writer kernel wrote there
+// through that kernel's door (its NoC's bank-id table: one door per bank) on that kernel's VC for the bank (each writer
+// derives the VC from the bank alone). The argument needs every core's DRAM writes to a bank on one door and one VC:
+// at most one DRAM-writing kernel per core, and posted writes only from kernels that carry the fence (AMM_OUT_POSTED).
+inline std::vector<Finding> fence_findings(const tt::tt_metal::ProgramDescriptor& pd, const std::vector<Op>& ops) {
+    std::vector<Finding> f;
+    std::set<size_t> writers;
+    for (const auto& o : ops) {
+        if (o.wr) {
+            writers.insert(o.kernel);
+            if (o.posted && !has_def(pd.kernels[o.kernel], "AMM_OUT_POSTED") &&
+                !has_def(pd.kernels[o.kernel], "AMMB_OUT_POSTED")) {
+                f.push_back({"FENCE", o.what + ": posted DRAM writes without the fence"});
+            }
+        }
+    }
+    std::map<std::pair<size_t, size_t>, size_t> owner;  // core -> writer kernel
+    for (size_t ki : writers) {
+        for (const auto& r : pd.kernels[ki].core_ranges.ranges()) {
+            for (auto y = r.start_coord.y; y <= r.end_coord.y; ++y) {
+                for (auto x = r.start_coord.x; x <= r.end_coord.x; ++x) {
+                    const auto [it, fresh] = owner.emplace(std::make_pair(size_t(x), size_t(y)), ki);
+                    if (!fresh && it->second != ki) {
+                        f.push_back({"FENCE", "core (" + std::to_string(x) + ", " + std::to_string(y) +
+                                                  ") writes DRAM from two kernels (" +
+                                                  base_of(pd.kernels[it->second].kernel_source) + ", " +
+                                                  base_of(pd.kernels[ki].kernel_source) + "): two doors or VCs per bank"});
+                    }
+                }
+            }
+        }
+    }
+    return f;
+}
+
+// The launch check (native_create, when a program is built; never on a cached call): door rules D1-D4 and static VCs
+// under the die's door table, no response-VC lock exposure, and the fence's single writer per core. Throws.
+inline void check_program(const tt::tt_metal::ProgramDescriptor& pd, const Doors& doors = legacy_doors(),
+                          const std::string& what = "program") {
+    const auto ops = program_ops(pd);
+    auto fail = [&](const std::string& rule, const std::string& text) {
+        throw std::runtime_error("automatmul " + what + ": " + rule + ": " + text +
+                                 " (DESIGN.md 2.40; AGENT_RULES DRAM door rule / Response-VC lock)");
+    };
+    if (const auto d = door_findings(ops, doors); !d.empty()) {
+        fail(d[0].rule, d[0].text);
+    }
+    if (const auto r = rvl_exposure(ops); !r.empty()) {
+        fail("RVL", "NoC" + std::to_string(r[0].noc) + " carries a " + std::to_string(r[0].max_read) +
+                        " B DRAM read [" + r[0].reader + "] and acked DRAM writes [" + r[0].writer + "]");
+    }
+    if (const auto fe = fence_findings(pd, ops); !fe.empty()) {
+        fail(fe[0].rule, fe[0].text);
+    }
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::guard::dram
