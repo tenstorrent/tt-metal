@@ -369,6 +369,7 @@ KernelCompileDescriptor build_kernel_descriptor(
             device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
         desc.request.targets.push_back(bs.export_target_recipe(kernel.get()));
         desc.expected_elf_paths.push_back(bs.get_target_out_path(kernel->get_full_kernel_name()));
+        desc.expected_elf_is_xip.push_back(bs.is_xip());
     }
 
     // Preprocess-and-ship (TT_METAL_JIT_PREPROCESS=1): run each source through the preprocessor (-E)
@@ -1034,6 +1035,36 @@ std::vector<std::string> ProgramImpl::get_registered_global_semaphore_parameter_
     if (metal2_registry_) {
         names.reserve(metal2_registry_->global_semaphore_parameters.size());
         for (const auto& [name, device] : metal2_registry_->global_semaphore_parameters) {
+            names.push_back(name);
+        }
+    }
+    return names;
+}
+
+void ProgramImpl::register_mesh_socket_parameter(
+    const std::string& name, const distributed::MeshDevice& device, const distributed::MeshCoordinateRange& devices) {
+    if (!metal2_registry_) {
+        metal2_registry_ = Metal2NameRegistry{};
+    }
+    const auto [it, inserted] = metal2_registry_->mesh_socket_parameters.try_emplace(
+        name, RegisteredMeshSocketParameter{.device = &device, .devices = devices});
+    TT_FATAL(inserted, "Duplicate MeshSocket parameter name: {}", name);
+}
+
+const ProgramImpl::RegisteredMeshSocketParameter* ProgramImpl::get_mesh_socket_parameter(
+    const std::string& name) const {
+    if (!metal2_registry_) {
+        return nullptr;
+    }
+    auto it = metal2_registry_->mesh_socket_parameters.find(name);
+    return it == metal2_registry_->mesh_socket_parameters.end() ? nullptr : &it->second;
+}
+
+std::vector<std::string> ProgramImpl::get_registered_mesh_socket_parameter_names() const {
+    std::vector<std::string> names;
+    if (metal2_registry_) {
+        names.reserve(metal2_registry_->mesh_socket_parameters.size());
+        for (const auto& [name, parameter] : metal2_registry_->mesh_socket_parameters) {
             names.push_back(name);
         }
     }
