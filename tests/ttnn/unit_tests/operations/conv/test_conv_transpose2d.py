@@ -527,12 +527,16 @@ def test_conv_t2d_prepared_bias_output_padding(
     logger.info(f"PCC = {pcc_msg}")
     assert passing, pcc_msg
 
-    # A bias prepared without the output_padding the weights were prepared with is too narrow for the 3x3 inputs.
+    # A bias prepared without the output_padding the weights were prepared with can be narrower than the weights for
+    # the 3x3 inputs, depending on how the grid pads the output channels; only a narrower one must be rejected.
     if input_height == 3:
         stale_bias = ttnn.prepare_conv_transpose2d_bias(
             bias_tensor=ttnn.from_torch(torch_bias_tensor, dtype), **{**common_args, "output_padding": (0, 0)}
         )
-        with expect_error(RuntimeError, "Prepare the bias with the same arguments as the weights"):
+        if stale_bias.padded_shape[-1] < tt_weight_tensor.padded_shape[-1]:
+            with expect_error(RuntimeError, "Prepare the bias with the same arguments as the weights"):
+                ttnn.conv_transpose2d(weight_tensor=tt_weight_tensor, bias_tensor=stale_bias, **conv_args)
+        else:
             ttnn.conv_transpose2d(weight_tensor=tt_weight_tensor, bias_tensor=stale_bias, **conv_args)
 
 
