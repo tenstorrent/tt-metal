@@ -70,9 +70,10 @@ def make_adamw(params):
     return ttml.optimizers.AdamW(params, cfg)
 
 
-def train_step(model, opt, dim: int, input_scale: float = 1.0) -> None:
+def train_step(model, opt, dim: int, input_scale: float = 1.0):
     """One forward/backward/sync/optimizer step on a ``(1, 1, dim, dim)`` input, so every moment exists and has been
-    touched by the update kernel (and, for FSDP, so the gather -> compute -> reduce-scatter -> reshard hooks ran)."""
+    touched by the update kernel (and, for FSDP, so the gather -> compute -> reduce-scatter -> reshard hooks ran).
+    Returns the loss, an autograd tensor whose graph is reset."""
     ctx = ttml.autograd.AutoContext.get_instance()
     x = ttml.autograd.Tensor.from_numpy(
         np.random.default_rng(0).standard_normal((1, 1, dim, dim), dtype=np.float32) * input_scale,
@@ -85,6 +86,7 @@ def train_step(model, opt, dim: int, input_scale: float = 1.0) -> None:
     ttml.sync_gradients(model.parameters())
     opt.step()
     ctx.reset_graph()
+    return loss
 
 
 def fresh_tp(dim: int, make_optimizer=make_adamw):

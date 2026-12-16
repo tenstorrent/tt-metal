@@ -25,26 +25,21 @@ import os
 import traceback
 
 import pytest
-import torch
 import ttnn
 
 # ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
 from dcp_harness import rank_world, ranks_in_lockstep
-from dcp_oracle import Loader, generator_states, perturb_generators
-from dcp_resume import RESUME_DIR, save_and_train_on
+from dcp_oracle import generator_states
+from dcp_resume import RESUME_DIR, fresh_model, save_and_train_on, seeded_pair_model
 from dcp_shards import assert_same_shards, assert_some_differ, model_shards
-from tp_block import fresh_tp
 
-import ttml
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import set_seed
 from ttml.distributed_checkpointing._state_dict import local_coords, mesh_id
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
 
 MESHES = {0: (1, 2), 1: (1, 4), 2: (1, 4)}  # each rank's view of its mesh
 PAIR = [1, 2]  # the two ranks of mesh 1, which hold it whole
-DIM = 64
 NOTES = {0: b"rank 0 is left out", 2: b"rank 2 is listed"}  # sent to rank 1 on the world communicator, tag 0
 
 
@@ -55,20 +50,6 @@ def three_ranks():
         meshes = [int(v) for v in ttnn.distributed_context_allgather_int(mesh_id())]
         assert meshes == [0, 1, 1], f"the descriptor placed the ranks on meshes {meshes}"
         yield rank, root
-
-
-def _seeded_pair_model(rank: int):
-    """The model, optimizer and dataloader world rank ``rank`` of the pair saves, built from seeds alone, so another
-    rank can build them again: the generators seeded from the rank (torch's too, which ``set_seed`` leaves alone, since
-    checkpoints store it), the weights from seed 11 on both ranks of mesh 1, as one model's. (model, params, opt,
-    loader)"""
-    set_seed(100 + rank)
-    torch.manual_seed(100 + rank)
-    ttml.init.manual_seed(11)
-    model, params, opt = fresh_tp(DIM)
-    loader = Loader()
-    loader.position = 10 * rank
-    return model, params, opt, loader
 
 
 @pytest.fixture(scope="module")
@@ -82,7 +63,7 @@ def pair_checkpoint(three_ranks):
     failure = None
     if rank in PAIR:
         try:
-            model, _, opt, loader = _seeded_pair_model(rank)
+            model, _, opt, loader = seeded_pair_model(rank)
             dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
         except Exception:  # noqa: BLE001  (raised by the test, after the step check)
             failure = traceback.format_exc()
@@ -125,14 +106,11 @@ def test_the_listed_ranks_save_and_load_while_the_others_send_their_own_messages
     received = NOTES
     try:
         local = local_coords()
-        model, params, opt, loader = _seeded_pair_model(rank)
+        model, params, opt, loader = seeded_pair_model(rank)
         before, expected = model_shards(params, local), generator_states()
         dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
         index, state = dcp.read_index(path), dcp.read_train_state(path)
-        perturb_generators()
-        ttml.init.manual_seed(12)
-        model2, params2, opt2 = fresh_tp(DIM)
-        loader2 = Loader()
+        model2, params2, opt2, loader2 = fresh_model()
         fresh = model_shards(params2, local)
 
         loaded = dcp.load(path, model=model2, optimizer=opt2, dataloader=loader2, ranks=PAIR)
@@ -171,12 +149,9 @@ def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three
     if rank != 0:
         return
     local = local_coords()
-    _, reference, _, _ = _seeded_pair_model(1)  # what world rank 1 built and saved, at this rank's TP 2
+    _, reference, _, _ = seeded_pair_model(1)  # what world rank 1 built and saved, at this rank's TP 2
     expected_shards, expected_states = model_shards(reference, local), generator_states()
-    perturb_generators()
-    ttml.init.manual_seed(12)
-    model, params, opt = fresh_tp(DIM)
-    loader = Loader()
+    model, params, opt, loader = fresh_model()
     assert_some_differ(model_shards(params, local), expected_shards)
 
     warning = r"saved by 2 rank\(s\) and is loaded by 1: each rank restores the generators and dataloader state .*"

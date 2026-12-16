@@ -64,15 +64,15 @@ def model_shards(params, coords=None) -> dict[str, list[np.ndarray]]:
     return {name: tensor_shards(tensor, coords) for name, tensor in params.items()}
 
 
-def optimizer_shards(optimizer, coords=None) -> tuple[dict[str, list[np.ndarray]], dict]:
-    """``(shards, scalars)`` of an optimizer's state dict: every state tensor's ``tensor_shards`` keyed by its state
-    path and parameter name, and every scalar (steps, learning rates, ...) by its path."""
-    shards, scalars = {}, {}
+def optimizer_state(optimizer) -> tuple[dict, dict]:
+    """``(tensors, scalars)`` of an optimizer's state dict: every state tensor keyed ``<state path>:<parameter
+    name>``, and every scalar (steps, learning rates, ...) by its path."""
+    tensors, scalars = {}, {}
 
     def walk(node, path):
         if isinstance(node, ttml.NamedParameters):
             for name, tensor in node.items():
-                shards["/".join(path) + ":" + name] = tensor_shards(tensor, coords)
+                tensors["/".join(path) + ":" + name] = tensor
         elif isinstance(node, dict):
             for key, child in node.items():
                 walk(child, path + (str(key),))
@@ -80,7 +80,14 @@ def optimizer_shards(optimizer, coords=None) -> tuple[dict[str, list[np.ndarray]
             scalars["/".join(path)] = node
 
     walk(optimizer.get_state_dict(), ())
-    return shards, scalars
+    return tensors, scalars
+
+
+def optimizer_shards(optimizer, coords=None) -> tuple[dict[str, list[np.ndarray]], dict]:
+    """``(shards, scalars)`` of an optimizer's state dict: every state tensor's ``tensor_shards``, keyed as
+    ``optimizer_state`` keys it, and every scalar (steps, learning rates, ...) by its path."""
+    tensors, scalars = optimizer_state(optimizer)
+    return {key: tensor_shards(tensor, coords) for key, tensor in tensors.items()}, scalars
 
 
 def assert_same_shards(actual: dict, expected: dict, what: str = "shards") -> None:

@@ -22,10 +22,9 @@ import os
 
 import numpy as np
 import torch
-import ttnn
 from dcp_oracle import Loader, generator_states, perturb_generators
-from dcp_shards import NATIVE, shard_arrays
-from tp_block import TPBlock, make_adamw
+from dcp_shards import NATIVE, optimizer_state, shard_arrays
+from tp_block import fresh_tp, train_step
 
 import ttml
 import ttml.distributed_checkpointing as dcp
@@ -46,21 +45,34 @@ def checkpoint_dir(root: str) -> str:
     return os.path.join(root, "ckpt", dcp.step_dir_name(BEFORE))
 
 
+def seeded_pair_model(rank: int):
+    """The model, optimizer and dataloader world rank ``rank`` of a saving pair trains, built from seeds alone, so
+    another rank can build them again: the generators seeded from the rank (torch's too, which ``set_seed`` leaves
+    alone, since checkpoints store it), the weights from seed 11 on both ranks of the shared mesh, as one model's.
+    (model, params, opt, loader)"""
+    set_seed(100 + rank)
+    torch.manual_seed(100 + rank)
+    ttml.init.manual_seed(11)
+    model, params, opt = fresh_tp(DIM)
+    loader = Loader()
+    loader.position = 10 * rank
+    return model, params, opt, loader
+
+
+def fresh_model():
+    """A model, optimizer and dataloader for a load to restore: weights from seed 12, a dataloader at its start, and
+    generators moved on, so none already holds what the load must restore. (model, params, opt, loader)"""
+    perturb_generators()
+    ttml.init.manual_seed(12)
+    model, params, opt = fresh_tp(DIM)
+    return model, params, opt, Loader()
+
+
 def _step(model, opt, sched, loader) -> float:
-    """One training step on a fixed input, then the scheduler and the dataloader; returns the loss, read from this
-    process's first device."""
-    x = ttml.autograd.Tensor.from_numpy(
-        np.random.default_rng(0).standard_normal((1, 1, DIM, DIM), dtype=np.float32),
-        ttnn.Layout.TILE,
-        ttnn.DataType.BFLOAT16,
-    )
-    opt.zero_grad()
-    loss = ttml.ops.unary.mean(model(x))
-    loss.backward(False)
-    ttml.sync_gradients(model.parameters())
-    opt.step()
+    """``train_step``, then the scheduler and the dataloader; returns the loss, read from this process's first
+    device."""
+    loss = train_step(model, opt, DIM)
     (value,) = shard_arrays(loss.get_value(NATIVE), local_coords()[:1]).values()
-    ttml.autograd.AutoContext.get_instance().reset_graph()
     sched.step()
     loader.advance()
     return float(value.reshape(-1)[0])
@@ -72,7 +84,7 @@ def _snapshot(params, opt, sched, loader) -> dict:
     array}); the optimizer scalars; the learning rate, the dataloader position and the generators (their ``repr``,
     which holds their bytes exactly)."""
     coords = local_coords()
-    pieces, scalars = {}, {}
+    pieces = {}
 
     def piece(key, tensor):
         sharding = ttml.Sharding.from_tensor(tensor)
@@ -81,18 +93,9 @@ def _snapshot(params, opt, sched, loader) -> dict:
 
     for name, tensor in params.items():
         piece("param:" + name, tensor)
-
-    def walk(node, path):
-        if isinstance(node, ttml.NamedParameters):
-            for name, tensor in node.items():
-                piece("/".join(path) + ":" + name, tensor)
-        elif isinstance(node, dict):
-            for key, child in node.items():
-                walk(child, path + (str(key),))
-        else:
-            scalars["/".join(path)] = node
-
-    walk(opt.get_state_dict(), ())
+    state, scalars = optimizer_state(opt)
+    for key, tensor in state.items():
+        piece(key, tensor)
     return {
         "pieces": pieces,
         "scalars": scalars,
@@ -135,15 +138,8 @@ def save_and_train_on(rank: int, ranks: list[int], root: str) -> None:
     """World rank ``rank`` of the saving group ``ranks``: trains ``BEFORE`` steps with generators and a dataloader of
     its own (weights from one seed, as one model's), saves with ``ranks``, trains ``AFTER`` more steps, and writes its
     record of the run that never stopped."""
-    set_seed(100 + rank)
-    torch.manual_seed(100 + rank)
-    ttml.init.manual_seed(11)
-    model = TPBlock(DIM)
-    params = model.parameters()
-    opt = make_adamw(params)
+    model, params, opt, loader = seeded_pair_model(rank)
     sched = CosineAnnealingScheduler(opt, T_max=8)
-    loader = Loader()
-    loader.position = 10 * rank
     for _ in range(BEFORE):
         _step(model, opt, sched, loader)
     dcp.save(
@@ -161,13 +157,8 @@ def save_and_train_on(rank: int, ranks: list[int], root: str) -> None:
 def restore_and_resume(rank: int, ranks: list[int], root: str) -> None:
     """World rank ``rank`` of the restoring group ``ranks``: loads the checkpoint into a fresh TP block, with fresh
     generators and dataloader, trains the ``AFTER`` steps, and writes its record."""
-    perturb_generators()
-    ttml.init.manual_seed(12)
-    model = TPBlock(DIM)
-    params = model.parameters()
-    opt = make_adamw(params)
+    model, params, opt, loader = fresh_model()
     sched = CosineAnnealingScheduler(opt, T_max=8)
-    loader = Loader()
     loaded = dcp.load(checkpoint_dir(root), model=model, optimizer=opt, scheduler=sched, dataloader=loader, ranks=ranks)
     record = {"world_rank": rank, "missing": loaded.missing, "unexpected": loaded.unexpected, "header": loaded.header}
     _write(root, RESTORED, ranks.index(rank), {**record, **_resume(model, params, opt, sched, loader)})

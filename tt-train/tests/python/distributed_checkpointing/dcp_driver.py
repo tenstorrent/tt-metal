@@ -43,7 +43,7 @@ import ttnn
 
 import ttml
 import ttml.distributed_checkpointing as dcp
-from dcp_shards import model_shards, shard_arrays
+from dcp_shards import model_shards, optimizer_state, shard_arrays
 from tp_block import TPBlock
 from ttml.common.schedulers import CosineAnnealingScheduler
 from ttml.models import EmbeddingPlacement, WeightTyingType
@@ -368,17 +368,12 @@ def local_reference(model, params, optimizer, scheduler, loader, config, seed: i
     for name, tensor in params.items():
         dump("param", canonical_name(name, config), tensor)
 
-    def walk(node, path):
-        if isinstance(node, ttml.NamedParameters):
-            for name, tensor in node.items():
-                dump("state", "/".join(path) + ":" + canonical_name(name, config), tensor)
-        elif isinstance(node, dict):
-            for key, child in node.items():
-                walk(child, path + (str(key),))
-        else:
-            out["scalar:" + "/".join(path)] = np.asarray(node)
-
-    walk(optimizer.get_state_dict(), ())
+    tensors, scalars = optimizer_state(optimizer)
+    for key, tensor in tensors.items():
+        path, name = key.rsplit(":", 1)
+        dump("state", path + ":" + canonical_name(name, config), tensor)
+    for path, value in scalars.items():
+        out["scalar:" + path] = np.asarray(value)
     # What a resumed run does next: the scheduler's next LRs, the loader's next position and the next draw of each
     # generator (the ttml one as its state text: nothing draws from it on the host). The probes step the scheduler
     # and the loader and draw from the generators, so all three are put back: the dump leaves the run where it found
