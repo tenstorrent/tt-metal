@@ -52,20 +52,25 @@ void emplace_u32_runtime_args(KernelDescriptor& kernel, const CoreCoord& core, c
 // the padded one only, so a shape-free program keeps them (see
 // neighbor_pad_async_is_shape_free).
 struct NeighborPadLayout {
-    uint32_t num_links = 0;       // H fabric links, capped so the fabric cores fit the grid width
-    uint32_t pad2_num_links = 0;  // W fabric links, capped the same way
+    // H fabric links, capped so the fabric cores fit the grid width.
+    uint32_t num_links = 0;
+    // W fabric links, capped the same way.
+    uint32_t pad2_num_links = 0;
     uint32_t num_h_fabric_cores = 0;
     uint32_t num_w_fabric_cores = 0;
-    uint32_t outer_dim_size = 1;           // product of the dims before the padded one
-    uint32_t num_sticks_per_halo_dim = 1;  // sticks per row of the padded dim; splits the work only for dim 0
-    // The H fabric cores, on row 0, that get work. Each core in core_group_1
-    // takes dims_per_core_group_1 units, and each of the others one unit fewer,
-    // dims_per_core_group_2.
+    // The product of the dims before the padded one.
+    uint32_t outer_dim_size = 1;
+    // Sticks per row of the padded dim. They split the work only for dim 0.
+    uint32_t num_sticks_per_halo_dim = 1;
+    // The H fabric cores on row 0 that get work. The cores in core_group_1
+    // each take dims_per_core_group_1 units. The other cores each take
+    // dims_per_core_group_2 units, which is one fewer.
     CoreRangeSet worker_core_ranges;
     CoreRangeSet core_group_1;
     uint32_t dims_per_core_group_1 = 0;
     uint32_t dims_per_core_group_2 = 0;
-    CoreRangeSet w_fabric_core_range;  // W fabric cores, on row 0 after the H ones
+    // The W fabric cores, on row 0 after the H ones.
+    CoreRangeSet w_fabric_core_range;
     // The rest of the grid. These cores copy the input into the output's
     // interior while the fabric cores exchange the halos.
     CoreRangeSet local_copy_cores;
