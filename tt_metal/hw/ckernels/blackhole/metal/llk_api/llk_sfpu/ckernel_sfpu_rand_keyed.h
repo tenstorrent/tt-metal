@@ -107,7 +107,7 @@ inline void rand_keyed(std::uint32_t from, std::uint32_t scale, std::uint32_t ke
     }
 }
 
-// Zeroes an element when its draw's top 31 bits, as an integer, are below probability (INT_MAX * p),
+// Zeroes an element when its draw's top 31 bits, as an integer, are below probability (INT_MAX * p, or 2^31 for p = 1),
 // and scales the rest by scale. rand_keyed with the same seed and tile index rounds the same integer
 // to FP32 before scaling it, so the two agree except for draws that round across probability.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>

@@ -311,3 +311,13 @@ def test_dropout_per_device_seed_on_mesh(mesh_device, tiles):
         for seed, outputs in per_device.items():
             reference = shards(seed + device_id, False)[d]
             assert torch.equal(outputs[d], reference), f"device {d} (id {device_id}), seed {seed}"
+
+
+def test_dropout_probability_one_drops_everything(device):
+    """INT_MAX is itself a possible draw, so probability 1 must not map to it: this seed draws INT_MAX for one element."""
+    t = torch.ones((1, 1, 2016, 32))
+    tensor = ttnn.from_torch(t, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    out = ttnn.to_torch(
+        ttnn.experimental.dropout(tensor, probability=1.0, scale=1.0, seed=17846, use_per_device_seed=False)
+    )
+    assert torch.count_nonzero(out) == 0

@@ -197,7 +197,7 @@ inline void dropout_keyed_row() {
     TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_2, 0);
 }
 
-// Zeroes an element when its draw's top 31 bits, as an integer, are below probability (INT_MAX * p),
+// Zeroes an element when its draw's top 31 bits, as an integer, are below probability (INT_MAX * p, or 2^31 for p = 1),
 // and scales the rest by scale. rand_keyed with the same seed and tile index rounds the same integer
 // to FP32 before scaling it, so the two agree except for draws that round across probability.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
