@@ -342,9 +342,6 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
     }
 
     MciRunArgs run_args = mci_run_args(operation_attributes, input, output, shape_free);
-    // A shape-free program gives every core the same vararg count. Otherwise
-    // the run count differs per core, which is what the per-node vararg-count
-    // override says.
     if (shape_free) {
         writer.advanced_options.num_runtime_varargs = SHAPE_FREE_MAX_RUNS * SHAPE_FREE_WORDS_PER_RUN;
     } else {
