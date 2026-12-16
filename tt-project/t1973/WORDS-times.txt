@@ -1,0 +1,112 @@
+# Task 1973: every word Whisper (medium, word times) hears in the 36 sound tracks, with start-end in seconds.
+# Words of the user's line are plain; extra words are in <>, with their source after the colon (none = in no prompt sentence and not
+# in the reference sample; line = a word of the line; prompt-sK = a word of prompt sentence K; ref = a word of the reference sample;
+# * = a stop word). A first word that starts at 0.00 s or lasts over 1 s is Whisper's timing, not the voice: see the stretch rows.
+
+p-long-f4-s42 (plain, long prompt, 4 forwards, seed 42; speech detector [[1.03, 4.93], [5.76, 9.15]]; pauses [[0.0, 1.03], [4.85, 5.77], [9.16, 10.12]]):
+  the[0.00-1.14] quick[1.14-1.36] delivery[1.36-1.84] arrives[1.84-2.34] on[2.34-2.62] tuesday[2.62-2.96] morning[2.96-3.44] before[3.44-3.80] the[3.80-4.00] market[4.00-4.22] opens[4.22-4.84] <im[5.88-6.04]:none> <chaj[6.04-6.38]:none> <barristanar[6.38-7.08]:none> <setkug[7.08-7.56]:none> <do[7.90-7.98]:none> <my[7.98-8.18]:none> <ladle[8.18-8.56]:none> <to[8.56-8.70]:prompt-s6*> <dininghir[8.70-9.14]:none>
+
+p-long-f4-s43 (plain, long prompt, 4 forwards, seed 43; speech detector [[0.9, 4.8], [5.83, 7.71]]; pauses [[0.0, 0.91], [4.72, 5.46], [5.46, 5.78], [7.6, 10.12]]):
+  the[0.00-1.02] quick[1.02-1.24] delivery[1.24-1.72] arrives[1.72-2.24] on[2.24-2.54] tuesday[2.54-2.86] morning[2.86-3.30] before[3.30-3.66] the[3.66-3.86] market[3.86-4.08] opens[4.08-5.02] <did[5.86-5.98]:none> <david[5.98-6.30]:none> <tom[6.30-6.64]:none> <searching[6.64-7.12]:none> <lines[7.12-7.60]:none>
+
+p-long-f4-s44 (plain, long prompt, 4 forwards, seed 44; speech detector [[1.38, 8.77]]; pauses [[0.0, 0.7], [0.71, 1.4], [6.04, 6.7], [8.71, 10.12]]):
+  the[0.00-1.52] quick[1.52-1.76] delivery[1.76-2.38] arrives[2.38-3.14] on[3.14-3.40] tuesday[3.40-3.78] morning[3.78-4.36] before[4.36-4.90] the[4.90-5.14] market[5.14-5.38] opens[5.38-6.02] <reclaid[6.78-7.24]:none> <m[7.24-7.54]:none> <frappem[7.66-7.92]:none> <leifsdouter[7.92-8.70]:none>
+
+p-long-f4-s45 (plain, long prompt, 4 forwards, seed 45; speech detector [[0.83, 5.02], [5.95, 9.02]]; pauses [[0.0, 0.87], [4.94, 5.99], [8.97, 10.12]]):
+  the[0.00-0.98] quick[0.98-1.20] delivery[1.20-1.70] arrives[1.70-2.24] on[2.24-2.50] tuesday[2.50-2.78] morning[2.78-3.30] before[3.50-3.78] the[3.78-4.02] market[4.02-4.26] opens[4.26-4.90] <the[6.06-6.10]:line*> <related[6.10-6.38]:none> <smart[6.38-6.68]:none> <house[6.68-6.96]:none> <to[6.96-7.12]:prompt-s6*> <feren[7.12-7.46]:none> <laguz[7.46-7.70]:none> <roe[7.70-8.02]:none> <is[8.02-8.28]:prompt-s3*> <now[8.28-8.42]:none> <open[8.42-8.68]:none>
+
+p-long-f4-s46 (plain, long prompt, 4 forwards, seed 46; speech detector [[0.74, 8.99]]; pauses [[0.0, 0.77], [4.52, 5.34], [8.89, 10.12]]):
+  the[0.00-0.88] quick[0.88-1.04] delivery[1.04-1.50] arrives[1.50-2.04] on[2.04-2.30] tuesday[2.30-2.60] morning[2.60-3.08] before[3.26-3.50] the[3.50-3.68] market[3.68-3.90] opens[3.90-4.48] <a[5.40-5.44]:prompt-s1*> <clamor[5.44-5.90]:none> <image[5.90-6.18]:prompt-s19> <here[6.18-6.34]:none> <at[6.34-6.54]:prompt-s4*> <sattvik[6.54-6.96]:none> <and[6.96-7.34]:prompt-s1*> <on[7.34-7.48]:line*> <rhein[7.48-7.80]:none> <rhein[7.80-8.10]:none> <wenkraalschrand[8.10-8.80]:none>
+
+p-long-f4-s47 (plain, long prompt, 4 forwards, seed 47; speech detector [[1.31, 5.31], [6.02, 7.77]]; pauses [[0.0, 1.34], [5.21, 6.05], [7.82, 10.12]]):
+  the[0.80-1.44] quick[1.44-1.64] delivery[1.64-2.10] arrives[2.10-2.62] on[2.62-2.88] tuesday[2.88-3.18] morning[3.18-3.70] before[3.70-4.12] the[4.12-4.36] market[4.36-4.58] opens[4.58-5.20] <in[6.08-6.18]:prompt-s1*> <fageting[6.18-6.66]:none> <were[6.74-6.86]:none> <done[6.86-7.00]:none> <transforming[7.00-7.54]:none> <it[7.54-7.76]:none*>
+
+p-long-f8-s42 (plain, long prompt, 8 forwards, seed 42; speech detector [[1.03, 5.02], [5.92, 7.61], [7.84, 9.21]]; pauses [[0.0, 1.03], [4.93, 5.93], [7.55, 7.85], [9.17, 10.12]]):
+  the[0.81-1.12] quick[1.12-1.36] delivery[1.36-1.84] arrives[1.84-2.34] on[2.34-2.64] tuesday[2.64-2.96] morning[2.96-3.48] before[3.48-3.90] the[3.90-4.12] market[4.12-4.32] opens[4.32-4.92] <and[6.02-6.08]:prompt-s1*> <shalaj[6.08-6.40]:none> <dardis[6.40-6.80]:none> <than[6.80-6.94]:none> <arsakrid[6.94-7.56]:none> <you[7.94-8.02]:none> <might[8.02-8.22]:none> <hon[8.22-8.42]:none> <want[8.42-8.58]:none> <to[8.58-8.70]:prompt-s6*> <dinner[8.70-8.82]:none> <here[8.82-9.12]:none>
+
+p-long-f8-s43 (plain, long prompt, 8 forwards, seed 43; speech detector [[0.83, 4.77], [5.31, 7.77]]; pauses [[0.0, 0.86], [4.67, 5.33], [7.71, 8.44], [8.44, 10.12]]):
+  the[0.00-0.96] quick[0.96-1.18] delivery[1.18-1.68] arrives[1.68-2.22] on[2.22-2.50] tuesday[2.50-2.82] morning[2.82-3.30] before[3.30-3.64] the[3.64-3.86] market[3.86-4.06] opens[4.06-4.60] <as[5.46-5.52]:none*> <quicked[5.52-5.88]:none> <dives[5.88-6.34]:none> <toms[6.34-6.88]:none> <mornings[7.16-7.54]:none>
+
+p-long-f8-s44 (plain, long prompt, 8 forwards, seed 44; speech detector [[1.38, 6.08], [6.69, 8.61]]; pauses [[0.0, 0.7], [0.72, 1.4], [4.36, 4.64], [6.01, 6.71], [8.53, 10.12]]):
+  the[0.00-1.52] quick[1.52-1.78] delivery[1.78-2.36] arrives[2.36-3.06] on[3.06-3.34] tuesday[3.34-3.74] morning[3.74-4.32] before[4.32-4.90] the[4.90-5.12] market[5.12-5.36] opens[5.36-5.94] <the[6.76-6.86]:line*> <klie[6.86-7.10]:none> <cham[7.10-7.52]:none> <fra[7.52-7.70]:none> <pim[7.70-7.92]:none> <leistend[7.92-8.48]:none>
+
+p-long-f8-s45 (plain, long prompt, 8 forwards, seed 45; speech detector [[0.83, 5.05], [5.95, 9.57]]; pauses [[0.0, 0.87], [4.95, 5.99], [9.49, 10.12]]):
+  the[0.00-0.98] quick[0.98-1.22] delivery[1.22-1.70] arrives[1.70-2.24] on[2.24-2.50] tuesday[2.50-2.78] morning[2.78-3.30] before[3.50-3.78] the[3.78-4.02] market[4.02-4.26] opens[4.26-4.86] <their[5.98-6.12]:none> <legs[6.12-6.46]:none> <march[6.46-6.76]:none> <less[6.76-6.98]:none> <different[6.98-7.34]:none> <on[7.34-7.56]:line*> <this[7.56-7.72]:none*> <robe[7.72-8.08]:none> <and[8.08-8.34]:prompt-s1*> <tetraprene[8.34-8.86]:none> <moment[8.86-9.24]:none>
+
+p-long-f8-s46 (plain, long prompt, 8 forwards, seed 46; speech detector [[0.74, 9.02]]; pauses [[0.0, 0.77], [4.51, 5.34], [8.93, 10.12]]):
+  the[0.00-0.88] quick[0.88-1.04] delivery[1.04-1.50] arrives[1.50-2.04] on[2.04-2.26] tuesday[2.26-2.60] morning[2.60-3.06] before[3.06-3.48] the[3.48-3.70] market[3.70-3.90] opens[3.90-4.46] <the[5.36-5.46]:line*> <clamor[5.46-5.92]:none> <meant[5.92-6.16]:none> <here[6.16-6.34]:none> <at[6.34-6.52]:prompt-s4*> <some[6.52-6.66]:none> <vague[6.66-7.00]:none> <and[7.00-7.30]:prompt-s1*> <on[7.30-7.48]:line*> <rhine[7.48-7.80]:none> <rhingham[7.80-8.30]:none> <cautions[8.30-8.66]:none>
+
+p-long-f8-s47 (plain, long prompt, 8 forwards, seed 47; speech detector [[1.19, 5.31], [6.05, 7.49]]; pauses [[0.0, 1.21], [5.2, 6.05], [7.41, 10.12]]):
+  the[0.00-1.32] quick[1.32-1.58] delivery[1.58-2.08] arrives[2.08-2.62] on[2.62-2.88] tuesday[2.88-3.18] morning[3.18-3.70] before[3.70-4.14] the[4.14-4.36] market[4.36-4.58] opens[4.58-5.16] <intacting[6.16-6.70]:none> <redundance[6.70-7.18]:none>
+
+p-short-f4-s42 (plain, short prompt, 4 forwards, seed 42; speech detector [[0.77, 4.48], [5.51, 10.12]]; pauses [[0.0, 0.5], [0.54, 0.81], [4.37, 5.54], [9.82, 10.12]]):
+  the[3.96-4.94] quick[4.94-5.92] delivery[5.92-6.52] arrives[6.52-7.10] on[7.10-7.36] tuesday[7.36-7.76] morning[7.76-8.28] before[8.28-8.78] the[8.78-8.98] market[8.98-9.22] opens[9.22-9.70]
+
+p-short-f4-s43 (plain, short prompt, 4 forwards, seed 43; speech detector [[0.83, 9.57]]; pauses [[0.0, 0.87], [9.5, 10.12]]):
+  the[0.00-1.04] quick[1.04-1.34] delivery[1.34-1.88] arrives[1.88-2.52] on[2.52-2.80] tuesday[2.80-3.16] morning[3.16-3.68] before[3.68-4.18] the[4.18-4.48] market[4.48-4.78] opens[4.78-5.46] <latte[6.10-6.40]:none> <turin[6.40-6.74]:none> <special[6.74-7.16]:none> <ladies[7.16-7.56]:none> <time[7.56-8.00]:none> <without[8.00-8.28]:none> <peers[8.28-8.62]:none> <to[8.62-8.82]:none*> <shop[8.82-9.04]:none> <hoarding[9.04-9.44]:none>
+
+p-short-f4-s44 (plain, short prompt, 4 forwards, seed 44; speech detector [[1.57, 4.38], [5.09, 9.76]]; pauses [[0.0, 1.59], [4.3, 5.1], [9.5, 10.12]]):
+  <the[0.00-1.70]:line*> <quick[1.70-2.02]:line> <delivery[2.02-2.64]:line> <arrives[2.64-3.34]:line> <on[3.34-3.64]:line*> <tuesday[3.64-4.12]:line> the[5.00-5.20] quick[5.20-5.56] delivery[5.56-6.22] arrives[6.22-6.88] on[6.88-7.10] tuesday[7.10-7.42] morning[7.42-7.90] before[7.90-8.44] the[8.44-8.66] market[8.66-8.90] opens[8.90-9.52]
+
+p-short-f4-s45 (plain, short prompt, 4 forwards, seed 45; speech detector [[1.19, 4.38], [4.99, 5.21], [5.63, 9.89]]; pauses [[0.0, 1.2], [4.32, 5.63], [9.77, 10.12]]):
+  <the[0.00-1.32]:line*> <quick[1.32-1.58]:line> <delivery[1.58-2.28]:line> <arrives[2.28-2.96]:line> <on[2.96-3.30]:line*> <tuesday[3.30-3.74]:line> <morning[3.74-4.52]:line> the[4.82-5.72] quick[5.72-5.98] delivery[5.98-6.56] arrives[6.56-7.10] on[7.10-7.40] tuesday[7.40-7.78] morning[7.78-8.24] before[8.24-8.60] the[8.60-8.86] market[8.86-9.12] opens[9.12-9.60]
+
+p-short-f4-s46 (plain, short prompt, 4 forwards, seed 46; speech detector [[0.74, 5.18], [5.54, 8.83]]; pauses [[0.0, 0.77], [4.54, 5.55], [8.91, 10.12]]):
+  the[0.00-0.88] quick[0.88-1.04] delivery[1.04-1.50] arrives[1.50-2.02] on[2.02-2.28] tuesday[2.28-2.60] morning[2.60-3.04] before[3.04-3.42] the[3.42-3.64] market[3.64-3.88] opens[3.88-4.50]
+
+p-short-f4-s47 (plain, short prompt, 4 forwards, seed 47; speech detector [[1.47, 4.64], [5.6, 9.82]]; pauses [[0.0, 1.43], [4.54, 5.61], [9.73, 10.12]]):
+  the[3.96-4.96] quick[4.96-5.96] delivery[5.96-6.50] arrives[6.50-7.06] on[7.06-7.30] tuesday[7.30-7.72] morning[7.72-8.22] before[8.22-8.64] the[8.64-8.86] market[8.86-9.08] opens[9.08-9.58]
+
+hv-long-f4-s43 (voice, long prompt, 4 forwards, seed 43; speech detector [[0.71, 9.73]]; pauses [[0.0, 0.71], [5.25, 5.84], [9.66, 10.12]]):
+  the[0.00-0.84] quick[0.84-1.10] delivery[1.10-1.68] arrives[1.68-2.22] on[2.22-2.48] tuesday[2.48-2.86] morning[2.86-3.46] before[3.46-3.98] the[3.98-4.24] market[4.24-4.54] opens[4.54-5.32]
+
+hv-long-f4-s44 (voice, long prompt, 4 forwards, seed 44; speech detector [[0.87, 5.47], [6.69, 9.41]]; pauses [[0.0, 0.89], [5.37, 6.71], [9.35, 10.12]]):
+  the[0.00-1.00] quick[1.00-1.26] delivery[1.26-1.80] arrives[1.80-2.40] on[2.40-2.66] tuesday[2.66-3.10] morning[3.10-3.64] before[3.64-4.16] the[4.16-4.42] market[4.42-4.68] opens[4.68-5.76]
+
+hv-long-f4-s46 (voice, long prompt, 4 forwards, seed 46; speech detector [[0.93, 9.85]]; pauses [[0.0, 0.95], [5.4, 6.25], [9.8, 10.12]]):
+  the[0.00-1.06] quick[1.06-1.32] delivery[1.32-1.88] arrives[1.88-2.50] on[2.50-2.76] tuesday[2.76-3.18] morning[3.18-3.72] before[3.72-4.24] the[4.24-4.50] market[4.50-4.72] opens[4.72-5.44] <thank[6.32-6.38]:none> <you[6.38-6.70]:none> <very[6.70-6.88]:none> <much[6.88-7.46]:none> <for[7.46-7.70]:none*> <your[7.70-8.62]:none> <time[8.62-8.88]:none>
+
+hv-long-f8-s43 (voice, long prompt, 8 forwards, seed 43; speech detector [[0.71, 9.85]]; pauses [[0.0, 0.71], [5.21, 5.79], [9.81, 10.12]]):
+  the[0.00-0.84] quick[0.84-1.10] delivery[1.10-1.64] arrives[1.64-2.20] on[2.20-2.48] tuesday[2.48-2.86] morning[2.86-3.44] before[3.66-3.96] the[3.96-4.22] market[4.22-4.52] opens[4.52-5.16] <aslare[5.86-6.26]:none> <chams[6.26-6.74]:none> <tadaq[6.74-7.12]:none> <yahad[7.12-7.46]:none> <islam[7.46-7.96]:none> <with[7.96-8.20]:prompt-s1*> <kliss[8.20-8.64]:none> <hiskrav[8.64-9.22]:none> <wawr[9.22-9.72]:none>
+
+hv-long-f8-s44 (voice, long prompt, 8 forwards, seed 44; speech detector [[0.87, 6.17], [6.69, 9.47]]; pauses [[0.0, 0.89], [6.05, 7.14], [9.45, 10.12]]):
+  the[0.00-1.00] quick[1.00-1.30] delivery[1.30-1.92] arrives[1.92-2.66] on[2.66-2.96] tuesday[2.96-3.52] morning[3.52-4.16] before[4.16-4.76] the[4.76-5.04] market[5.04-5.32] opens[5.32-6.06] <yen[7.28-7.42]:none> <la[7.42-7.64]:none> <drives[7.64-8.18]:none> <of[8.18-8.48]:prompt-s12*> <tr[8.48-9.10]:none> <s[8.48-9.10]:none> <than[9.10-9.28]:none>
+
+hv-long-f8-s46 (voice, long prompt, 8 forwards, seed 46; speech detector [[0.93, 9.89]]; pauses [[0.0, 0.4], [0.41, 0.95], [5.43, 6.2], [9.82, 10.12]]):
+  the[0.00-1.06] quick[1.06-1.34] delivery[1.34-1.90] arrives[1.90-2.52] on[2.52-2.78] tuesday[2.78-3.20] morning[3.20-3.76] before[3.76-4.24] the[4.24-4.48] market[4.48-4.74] opens[4.74-5.42] <there[6.28-6.34]:prompt-s21> <quem[6.34-6.68]:none> <vi[6.68-6.92]:none> <tat[6.92-7.40]:none> <wai[7.40-7.76]:none> <raum[7.76-8.24]:none> <faag[8.24-8.78]:none> <lep[8.78-9.08]:none> <wan[9.08-9.42]:none> <siu[9.42-9.80]:none>
+
+hv-long-nosound-f8-s43 (voice, long-nosound prompt, 8 forwards, seed 43; speech detector [[0.71, 9.89]]; pauses [[0.0, 0.71], [5.21, 5.79], [9.86, 10.12]]):
+  the[0.00-0.84] quick[0.84-1.10] delivery[1.10-1.64] arrives[1.64-2.20] on[2.20-2.48] tuesday[2.48-2.86] morning[2.86-3.42] before[3.62-3.94] the[3.94-4.22] market[4.22-4.50] opens[4.50-5.16] <authorics[5.86-6.52]:none> <trouble[6.52-6.78]:ref> <with[6.78-7.06]:prompt-s1*> <yihardistan[7.06-8.00]:none> <with[8.00-8.20]:prompt-s1*> <kreuztheskrab[8.20-9.26]:none> <w[9.26-9.74]:none> <w[9.26-9.74]:none>
+
+hv-long-nosound-f8-s44 (voice, long-nosound prompt, 8 forwards, seed 44; speech detector [[0.87, 6.14], [6.43, 6.65], [6.91, 9.5]]; pauses [[0.0, 0.89], [6.04, 6.94], [9.46, 10.12]]):
+  the[0.00-1.00] quick[1.00-1.30] delivery[1.30-1.94] arrives[1.94-2.66] on[2.66-2.96] tuesday[2.96-3.52] morning[3.52-4.18] before[4.40-4.78] the[4.78-5.06] market[5.06-5.32] opens[5.32-6.02] <elie[7.04-7.34]:none> <wuthagraves[7.34-8.20]:none> <of[8.20-8.50]:prompt-s12*> <triktsan[8.50-9.32]:none>
+
+hv-long-nosound-f8-s46 (voice, long-nosound prompt, 8 forwards, seed 46; speech detector [[0.93, 9.73]]; pauses [[0.0, 0.4], [0.41, 0.95], [5.28, 5.81], [9.64, 10.12]]):
+  the[0.00-1.08] quick[1.08-1.32] delivery[1.32-1.88] arrives[1.88-2.48] on[2.48-2.74] tuesday[2.74-3.14] morning[3.14-3.66] before[3.66-4.08] the[4.08-4.34] market[4.34-4.60] opens[4.60-5.24] <fast[5.90-6.12]:none> <tracks[6.12-6.46]:none> <of[6.46-6.70]:prompt-s12*> <tide[6.98-7.40]:none> <y[7.40-7.72]:none> <buying[7.72-8.24]:none> <fagremat[8.52-9.02]:none> <worse[9.02-9.38]:none>
+
+hv-short-f4-s43 (voice, short prompt, 4 forwards, seed 43; speech detector [[0.83, 4.48], [5.06, 9.76]]; pauses [[0.0, 0.86], [4.4, 5.08], [9.68, 10.12]]):
+  <this[0.00-1.14]:none*> <the[1.32-1.36]:line*> <kaperbeim[1.36-1.98]:none> <is[2.10-2.16]:prompt-s3*> <finally[2.16-2.56]:none> <ready[2.56-2.94]:none> <to[2.94-3.26]:none*> <arslauspaus[3.26-4.28]:none> the[5.06-5.26] quick[5.26-5.58] delivery[5.58-6.16] arrives[6.16-6.74] on[6.74-7.00] tuesday[7.00-7.42] morning[7.42-7.94] before[7.94-8.38] the[8.38-8.66] market[8.66-8.92] opens[8.92-9.54]
+
+hv-short-f4-s44 (voice, short prompt, 4 forwards, seed 44; speech detector [[0.93, 3.65], [5.09, 9.85]]; pauses [[0.0, 0.94], [3.54, 5.11], [9.77, 10.12]]):
+  the[3.50-4.52] quick[4.52-5.54] delivery[5.54-6.20] arrives[6.20-6.86] on[6.86-7.10] tuesday[7.10-7.54] morning[7.54-8.08] before[8.08-8.50] the[8.50-8.78] market[8.78-9.02] opens[9.02-9.60]
+
+hv-short-f4-s46 (voice, short prompt, 4 forwards, seed 46; speech detector [[0.93, 4.13], [4.96, 9.82]]; pauses [[0.0, 0.96], [4.08, 5.33], [9.74, 10.12]]):
+  the[0.00-1.08] quick[1.08-1.96] delivery[1.96-6.18] arrives[6.18-6.74] on[6.74-7.00] tuesday[7.00-7.50] morning[7.50-8.04] before[8.04-8.54] the[8.54-8.78] market[8.78-9.04] opens[9.04-9.60]
+
+hv-short-f8-s43 (voice, short prompt, 8 forwards, seed 43; speech detector [[0.83, 3.29], [5.06, 9.79]]; pauses [[0.0, 0.36], [0.46, 0.73], [3.2, 4.12], [4.12, 5.08], [9.69, 10.12]]):
+  <thus[0.00-1.12]:none> <the[1.36-1.36]:line*> <kaverlaar[1.36-1.98]:none> <was[1.98-2.14]:none*> <far[2.14-2.56]:none> <dreight[2.56-3.72]:none> the[4.98-5.26] quick[5.26-5.58] delivery[5.58-6.16] arrives[6.16-6.74] on[6.74-7.02] tuesday[7.02-7.40] morning[7.40-7.92] before[7.92-8.38] the[8.38-8.66] market[8.66-8.92] opens[8.92-9.54]
+
+hv-short-f8-s44 (voice, short prompt, 8 forwards, seed 44; speech detector [[1.76, 3.71], [5.09, 9.85]]; pauses [[0.0, 1.8], [3.62, 5.12], [9.77, 10.12]]):
+  <why[1.12-2.04]:none> <i[2.04-2.44]:none*> <bathe[2.44-2.72]:none> <on[2.72-2.90]:line*> <tracts[2.90-4.44]:none> the[4.44-5.20] quick[5.20-5.54] delivery[5.54-6.20] arrives[6.20-6.88] on[6.88-7.16] tuesday[7.16-7.54] morning[7.54-8.08] before[8.08-8.54] the[8.54-8.76] market[8.76-9.02] opens[9.02-9.60]
+
+hv-short-f8-s46 (voice, short prompt, 8 forwards, seed 46; speech detector [[0.93, 4.13], [5.31, 9.89]]; pauses [[0.0, 0.95], [4.09, 5.32], [9.8, 10.12]]):
+  the[0.00-1.10] quick[1.10-1.36] delivery[1.36-1.92] arrives[1.92-6.66] on[6.66-6.98] tuesday[6.98-7.50] morning[7.50-8.04] before[8.04-8.54] the[8.54-8.80] market[8.80-9.06] opens[9.06-9.64]
+
+hv-short-sound-f8-s43 (voice, short-sound prompt, 8 forwards, seed 43; speech detector [[1.73, 4.54], [5.06, 9.76]]; pauses [[0.0, 0.71], [1.13, 1.74], [4.46, 5.07], [9.67, 10.12]]):
+  <anne[1.18-2.02]:none> <is[2.02-2.22]:prompt-s3*> <called[2.22-2.52]:none> <rivereid[2.52-3.10]:none> <to[3.10-3.28]:none*> <ask[3.28-3.56]:none> <mals[3.56-4.02]:none> <task[4.02-4.44]:none> the[5.18-5.26] quick[5.26-5.58] delivery[5.58-6.16] arrives[6.16-6.74] on[6.74-7.00] tuesday[7.00-7.40] morning[7.40-7.94] before[7.94-8.38] the[8.38-8.64] market[8.64-8.92] opens[8.92-9.52]
+
+hv-short-sound-f8-s44 (voice, short-sound prompt, 8 forwards, seed 44; speech detector [[1.06, 6.14], [6.75, 9.47]]; pauses [[0.0, 1.1], [6.08, 7.13], [9.43, 10.12]]):
+  the[0.00-1.22] quick[1.22-1.62] delivery[1.62-2.30] arrives[2.30-2.98] on[2.98-3.28] tuesday[3.28-3.72] morning[3.72-4.30] before[4.44-4.84] the[4.84-5.10] market[5.10-5.36] opens[5.36-6.04] <jeroel[7.28-7.62]:none> <drives[7.62-8.08]:none> <a[8.08-8.44]:prompt-s1*> <train[8.44-8.86]:none> <fan[8.86-9.30]:none>
+
+hv-short-sound-f8-s46 (voice, short-sound prompt, 8 forwards, seed 46; speech detector [[0.93, 4.51], [4.93, 9.85]]; pauses [[0.0, 0.62], [0.62, 0.95], [4.47, 5.32], [9.76, 10.12]]):
+  the[0.00-1.06] quick[1.06-1.34] delivery[1.34-1.98] arrives[1.98-2.54] on[2.54-2.78] tuesday[2.78-3.50] morning[3.50-8.02] before[8.02-8.56] the[8.56-8.82] market[8.82-9.06] opens[9.06-9.62]

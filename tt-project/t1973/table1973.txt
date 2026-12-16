@@ -1,0 +1,50 @@
+p-long-f4-s42: line 0.00-4.84 s (11/11) | after 5.88-9.14: 'im chaj barristanar setkug do my ladle to dininghir' | src {'none': 8, 'stop': 1} | quotes [] | gap {'after': {'gap_s': 1.04, 'floor_db_under_speech': 46.3}} | det [[1.03, 4.93], [5.76, 9.15]] | cut: 11/11, 0 extra
+p-long-f4-s43: line 0.00-5.02 s (11/11) | after 5.86-7.60: 'did david tom searching lines' | src {'none': 5} | quotes [] | gap {'after': {'gap_s': 0.84, 'floor_db_under_speech': 42.2}} | det [[0.9, 4.8], [5.83, 7.71]] | cut: 11/11, 0 extra
+p-long-f4-s44: line 0.00-6.02 s (11/11) | after 6.78-8.70: 'reclaid m frappem leifsdouter' | src {'none': 4} | quotes [] | gap {'after': {'gap_s': 0.76, 'floor_db_under_speech': 53.4}} | det [[1.38, 8.77]] | cut: 11/11, 0 extra
+p-long-f4-s45: line 0.00-4.90 s (11/11) | after 6.06-8.68: 'the related smart house to feren laguz roe is now open' | src {'stop': 3, 'none': 8} | quotes [] | gap {'after': {'gap_s': 1.16, 'floor_db_under_speech': 47.5}} | det [[0.83, 5.02], [5.95, 9.02]] | cut: 11/11, 0 extra
+p-long-f4-s46: line 0.00-4.48 s (11/11) | after 5.40-8.80: 'a clamor image here at sattvik and on rhein rhein wenkraalschrand' | src {'stop': 4, 'none': 6, 'prompt': 1} | quotes [] | gap {'after': {'gap_s': 0.92, 'floor_db_under_speech': 52.6}} | det [[0.74, 8.99]] | cut: 11/11, 0 extra
+p-long-f4-s47: line 0.80-5.20 s (11/11) | after 6.08-7.76: 'in fageting were done transforming it' | src {'stop': 2, 'none': 4} | quotes [] | gap {'after': {'gap_s': 0.88, 'floor_db_under_speech': 50.3}} | det [[1.31, 5.31], [6.02, 7.77]] | cut: 11/11, 0 extra
+p-long-f8-s42: line 0.81-4.92 s (11/11) | after 6.02-9.12: 'and shalaj dardis than arsakrid you might hon want to dinner here' | src {'stop': 2, 'none': 10} | quotes [] | gap {'after': {'gap_s': 1.1, 'floor_db_under_speech': 47.6}} | det [[1.03, 5.02], [5.92, 7.61], [7.84, 9.21]] | cut: 11/11, 0 extra
+p-long-f8-s43: line 0.00-4.60 s (11/11) | after 5.46-7.54: 'as quicked dives toms mornings' | src {'stop': 1, 'none': 4} | quotes [] | gap {'after': {'gap_s': 0.86, 'floor_db_under_speech': 38.6}} | det [[0.83, 4.77], [5.31, 7.77]] | cut: 11/11, 0 extra
+p-long-f8-s44: line 0.00-5.94 s (11/11) | after 6.76-8.48: 'the klie cham fra pim leistend' | src {'stop': 1, 'none': 5} | quotes [] | gap {'after': {'gap_s': 0.82, 'floor_db_under_speech': 48.7}} | det [[1.38, 6.08], [6.69, 8.61]] | cut: 11/11, 0 extra
+p-long-f8-s45: line 0.00-4.86 s (11/11) | after 5.98-9.24: 'their legs march less different on this robe and tetraprene moment' | src {'none': 8, 'stop': 3} | quotes [] | gap {'after': {'gap_s': 1.12, 'floor_db_under_speech': 44.9}} | det [[0.83, 5.05], [5.95, 9.57]] | cut: 11/11, 0 extra
+p-long-f8-s46: line 0.00-4.46 s (11/11) | after 5.36-8.66: 'the clamor meant here at some vague and on rhine rhingham cautions' | src {'stop': 4, 'none': 8} | quotes [] | gap {'after': {'gap_s': 0.9, 'floor_db_under_speech': 48.4}} | det [[0.74, 9.02]] | cut: 11/11, 0 extra
+p-long-f8-s47: line 0.00-5.16 s (11/11) | after 6.16-7.18: 'intacting redundance' | src {'none': 2} | quotes [] | gap {'after': {'gap_s': 1.0, 'floor_db_under_speech': 45.1}} | det [[1.19, 5.31], [6.05, 7.49]] | cut: 11/11, 0 extra
+p-short-f4-s42: line 3.96-9.70 s (11/11) | src {} | quotes [] | gap {} | det [[0.77, 4.48], [5.51, 10.12]] | cut: 11/11, 0 extra
+p-short-f4-s43: line 0.00-5.46 s (11/11) | after 6.10-9.44: 'latte turin special ladies time without peers to shop hoarding' | src {'none': 9, 'stop': 1} | quotes [] | gap {'after': {'gap_s': 0.64, 'floor_db_under_speech': 42.0}} | det [[0.83, 9.57]] | cut: 11/11, 0 extra
+p-short-f4-s44: line 5.00-9.52 s (11/11) | before 0.00-4.12: 'the quick delivery arrives on tuesday' | src {'stop': 2, 'line': 4} | quotes [('line', 'the quick delivery arrives on tuesday')] | gap {'before': {'gap_s': 0.88, 'floor_db_under_speech': 51.3}} | det [[1.57, 4.38], [5.09, 9.76]] | cut: 11/11, 0 extra
+p-short-f4-s45: line 4.82-9.60 s (11/11) | before 0.00-4.52: 'the quick delivery arrives on tuesday morning' | src {'stop': 2, 'line': 5} | quotes [('line', 'the quick delivery arrives on tuesday morning')] | gap {'before': {'gap_s': 0.3, 'floor_db_under_speech': 45.9}} | det [[1.19, 4.38], [4.99, 5.21], [5.63, 9.89]] | cut: 11/11, 0 extra
+p-short-f4-s46: line 0.00-4.50 s (11/11) | src {} | quotes [] | gap {} | det [[0.74, 5.18], [5.54, 8.83]] | cut: 11/11, 0 extra
+p-short-f4-s47: line 3.96-9.58 s (11/11) | src {} | quotes [] | gap {} | det [[1.47, 4.64], [5.6, 9.82]] | cut: 11/11, 0 extra
+hv-long-f4-s43: line 0.00-5.32 s (11/11) | src {} | quotes [] | gap {} | det [[0.71, 9.73]] | cut: 11/11, 0 extra
+hv-long-f4-s44: line 0.00-5.76 s (11/11) | src {} | quotes [] | gap {} | det [[0.87, 5.47], [6.69, 9.41]] | cut: 11/11, 0 extra
+hv-long-f4-s46: line 0.00-5.44 s (11/11) | after 6.32-8.88: 'thank you very much for your time' | src {'none': 6, 'stop': 1} | quotes [] | gap {'after': {'gap_s': 0.88, 'floor_db_under_speech': 56.0}} | det [[0.93, 9.85]] | cut: 11/11, 0 extra
+hv-long-f8-s43: line 0.00-5.16 s (11/11) | after 5.86-9.72: 'aslare chams tadaq yahad islam with kliss hiskrav wawr' | src {'none': 8, 'stop': 1} | quotes [] | gap {'after': {'gap_s': 0.7, 'floor_db_under_speech': 50.9}} | det [[0.71, 9.85]] | cut: 11/11, 0 extra
+hv-long-f8-s44: line 0.00-6.06 s (11/11) | after 7.28-9.28: 'yen la drives of tr s than' | src {'none': 6, 'stop': 1} | quotes [] | gap {'after': {'gap_s': 1.22, 'floor_db_under_speech': 52.5}} | det [[0.87, 6.17], [6.69, 9.47]] | cut: 11/11, 0 extra
+hv-long-f8-s46: line 0.00-5.42 s (11/11) | after 6.28-9.80: 'there quem vi tat wai raum faag lep wan siu' | src {'prompt': 1, 'none': 9} | quotes [] | gap {'after': {'gap_s': 0.86, 'floor_db_under_speech': 50.2}} | det [[0.93, 9.89]] | cut: 11/11, 0 extra
+hv-long-nosound-f8-s43: line 0.00-5.16 s (11/11) | after 5.86-9.74: 'authorics trouble with yihardistan with kreuztheskrab w w' | src {'none': 5, 'ref': 1, 'stop': 2} | quotes [] | gap {'after': {'gap_s': 0.7, 'floor_db_under_speech': 49.4}} | det [[0.71, 9.89]] | cut: 11/11, 0 extra
+hv-long-nosound-f8-s44: line 0.00-6.02 s (11/11) | after 7.04-9.32: 'elie wuthagraves of triktsan' | src {'none': 3, 'stop': 1} | quotes [] | gap {'after': {'gap_s': 1.02, 'floor_db_under_speech': 50.9}} | det [[0.87, 6.14], [6.43, 6.65], [6.91, 9.5]] | cut: 11/11, 0 extra
+hv-long-nosound-f8-s46: line 0.00-5.24 s (11/11) | after 5.90-9.38: 'fast tracks of tide y buying fagremat worse' | src {'none': 7, 'stop': 1} | quotes [] | gap {'after': {'gap_s': 0.66, 'floor_db_under_speech': 49.6}} | det [[0.93, 9.73]] | cut: 11/11, 0 extra
+hv-short-f4-s43: line 5.06-9.54 s (11/11) | before 0.00-4.28: 'this the kaperbeim is finally ready to arslauspaus' | src {'stop': 4, 'none': 4} | quotes [] | gap {'before': {'gap_s': 0.78, 'floor_db_under_speech': 49.9}} | det [[0.83, 4.48], [5.06, 9.76]] | cut: 11/11, 0 extra
+hv-short-f4-s44: line 3.50-9.60 s (11/11) | src {} | quotes [] | gap {} | det [[0.93, 3.65], [5.09, 9.85]] | cut: 11/11, 0 extra
+hv-short-f4-s46: line 0.00-9.60 s (11/11) | src {} | quotes [] | gap {} | det [[0.93, 4.13], [4.96, 9.82]] | cut: 11/11, 0 extra
+hv-short-f8-s43: line 4.98-9.54 s (11/11) | before 0.00-3.72: 'thus the kaverlaar was far dreight' | src {'none': 4, 'stop': 2} | quotes [] | gap {'before': {'gap_s': 1.26, 'floor_db_under_speech': 42.1}} | det [[0.83, 3.29], [5.06, 9.79]] | cut: 11/11, 0 extra
+hv-short-f8-s44: line 4.44-9.60 s (11/11) | before 1.12-4.44: 'why i bathe on tracts' | src {'none': 3, 'stop': 2} | quotes [] | gap {'before': {'gap_s': 0.0, 'floor_db_under_speech': 49.9}} | det [[1.76, 3.71], [5.09, 9.85]] | cut: 11/11, 0 extra
+hv-short-f8-s46: line 0.00-9.64 s (11/11) | src {} | quotes [] | gap {} | det [[0.93, 4.13], [5.31, 9.89]] | cut: 11/11, 0 extra
+hv-short-sound-f8-s43: line 5.18-9.52 s (11/11) | before 1.18-4.44: 'anne is called rivereid to ask mals task' | src {'none': 6, 'stop': 2} | quotes [] | gap {'before': {'gap_s': 0.74, 'floor_db_under_speech': 41.6}} | det [[1.73, 4.54], [5.06, 9.76]] | cut: 11/11, 0 extra
+hv-short-sound-f8-s44: line 0.00-6.04 s (11/11) | after 7.28-9.30: 'jeroel drives a train fan' | src {'none': 4, 'stop': 1} | quotes [] | gap {'after': {'gap_s': 1.24, 'floor_db_under_speech': 53.5}} | det [[1.06, 6.14], [6.75, 9.47]] | cut: 11/11, 0 extra
+hv-short-sound-f8-s46: line 0.00-9.62 s (11/11) | src {} | quotes [] | gap {} | det [[0.93, 4.51], [4.93, 9.85]] | cut: 11/11, 0 extra
+
+group: clips, with extras, extra words (each seed), where, line length s (median), speech end s (median), after the cut: clips with the full line and 0 extras
+plain long f4: 6, 6, [(42, 9), (43, 5), (44, 4), (45, 11), (46, 11), (47, 6)], {'after': 6}, 4.87, 8.69, 6 of 6
+plain long f8: 6, 6, [(42, 12), (43, 5), (44, 6), (45, 11), (46, 12), (47, 2)], {'after': 6}, 4.73, 8.57, 6 of 6
+plain short f4: 6, 3, [(42, 0), (43, 10), (44, 6), (45, 7), (46, 0), (47, 0)], {'after': 1, 'before': 2}, 5.12, 9.55, 6 of 6
+voice long f4: 3, 1, [(43, 0), (44, 0), (46, 7)], {'after': 1}, 5.44, 5.76, 3 of 3
+voice long f8: 3, 3, [(43, 9), (44, 7), (46, 10)], {'after': 3}, 5.42, 9.72, 3 of 3
+voice long-nosound f8: 3, 3, [(43, 8), (44, 4), (46, 8)], {'after': 3}, 5.24, 9.38, 3 of 3
+voice short f4: 3, 1, [(43, 8), (44, 0), (46, 0)], {'before': 1}, 6.1, 9.6, 3 of 3
+voice short f8: 3, 2, [(43, 6), (44, 5), (46, 0)], {'before': 2}, 5.16, 9.6, 3 of 3
+voice short-sound f8: 3, 2, [(43, 8), (44, 5), (46, 0)], {'before': 1, 'after': 1}, 6.04, 9.52, 3 of 3
+
+source of the extra words, by kind: {'plain': {'none': 81, 'stop': 26, 'prompt': 1, 'line': 9}, 'voice': {'none': 65, 'stop': 18, 'prompt': 1, 'ref': 1}}
+seconds a clip, median (min-max): {'whisper_beam5': '8.71 (7.14-10.52)', 'whisper_beam1': '8.21 (6.8-9.16)', 'detector': '0.03 (0.017-0.043)', 'level': '0.0 (0.0009-0.0024)', 'whisper_on_cut': '7.49 (6.5-8.08)'}

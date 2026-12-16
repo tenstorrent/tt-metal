@@ -53,3 +53,34 @@ Next
 - Next: when both word jobs end: `python3 tt-project/t1973/table1973.py <rows>/words-hv.jsonl <rows>/words-p.jsonl --clips --json
   tt-project/t1973/rows1973.jsonl`; `python_env/bin/python tt-project/t1973/mouthtable1973.py <rows>/words-hv.jsonl <rows>/mouth.jsonl
   tt-project/t1973/mouth1973.jsonl`; start `stagesmall1973.sh` detached; post the notes; receipt; result.json.
+
+## State at 07:17 PST 12-16 (run 7919, after the 4th compaction)
+
+Done and in this folder: `table1973.txt` (36 clips, Whisper-word table and group table), `rows1973.jsonl` (slim rows),
+`WORDS-times.txt` (every Whisper word with its times on the 36 tracks), `mouth1973.jsonl` (mouth-box rows of the 18
+hybrid voice clips), `seg1973.py` + `stageseg1973.sh` (the stretch read), `segtable1973.py` (its table),
+`small1973.py` + `stagesmall1973.sh` (Whisper base and tiny against medium).
+
+Results so far:
+- Whisper words: every one of the 36 clips says the full line (11 of 11). Extra words: voice long f8 3 of 3 (9 / 7 /
+  10 words, after the line), long-nosound f8 3 of 3 (8 / 4 / 8), long f4 1 of 3 (7), short f8 2 of 3 (6 / 5, before
+  the line), short f4 1 of 3 (8, before), short-sound f8 2 of 3 (8 before, 5 after); plain long f4 6 of 6 (9 / 5 / 4 /
+  11 / 11 / 6), plain long f8 6 of 6 (12 / 5 / 6 / 11 / 12 / 2), plain short f4 3 of 6 (10 after; 6 and 7 before =
+  the line begun once and restarted).
+- Whisper undercounts: clips with 0 extra words still hold 2.7-3.9 s of voice-like sound outside the line (the Silero
+  detector marks it as speech); Whisper's word times stretch the line's first words over it. The stretch read
+  (`seg1973.py`) measures it and gives the cut a server would need (keep only the stretches that hold the line).
+- Source of the 202 extra words: none of prompt / reference 146, stop words 44, line words 9, prompt 2, ref 1.
+- Mouth: mouth-box change a frame during the line 3.75, during the extras 4.14, in quiet stretches 0.95 (medians).
+- Seconds a clip, 4 CPU threads on yyz2-c31u02: Whisper medium with word times 8.7 s (beam 5), 8.2 s (beam 1);
+  Silero detector 0.03 s; level frames and pause split 0.001-0.002 s.
+
+Running (detached, under the CPU lock of yyz2-c31u02): `seg1973hv`, `seg1973p` (rows to
+`/home/smarton/fasth3/data/t1973/rows/seg-hv.jsonl`, `seg-p.jsonl`, 18 each). `small1973` is done
+(`rows/small.jsonl`, 72 rows).
+
+Next: `python3 tt-project/t1973/segtable1973.py <rows>/seg-hv.jsonl <rows>/seg-p.jsonl --mouth <rows>/mouth.jsonl
+--clips --json tt-project/t1973/seg1973.jsonl > tt-project/t1973/segtable1973.txt`; the small-model table; then the
+notes ('ROWS extra words' second note, plain twin, cause, stop options), the o954 milestone receipt
+(`extra-words-times-and-stop-options`, due 09:00 PST), result.json with cells transcripts, plain-twin, cause,
+stop-options and the chat `message`.
