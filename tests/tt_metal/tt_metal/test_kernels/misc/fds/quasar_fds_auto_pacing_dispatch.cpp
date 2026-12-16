@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The burst is written through fds_go with auto dispatch enabled, which polls the queue-full flag
-// before each write; the flag is sampled once more before the last write, where four undelivered
-// values must be sitting in the four-deep queue.
+// The burst is written through fds_go with auto dispatch enabled, polling the queue-full flag
+// before each write. The worker reports once it has seen the last value, which also means the queue
+// has drained, so auto dispatch can be disabled at once. The cycles from before the first write to
+// that report go in a slot for the host to check against the pacing.
 
 #include <cstdint>
 #include "api/compile_time_args.h"
@@ -16,7 +17,7 @@ using fds_auto_pacing::kBurstValueBase;
 using fds_auto_pacing::kTokenArmed;
 using fds_auto_pacing::kTokenRecorded;
 
-constexpr uint32_t kSlotSawQueueFull = 1;
+constexpr uint32_t kSlotElapsedCycles = 1;
 constexpr uint32_t kNumSlots = 2;
 constexpr uint32_t kTimeoutArmed = 0x5A5A0006;
 constexpr uint32_t kTimeoutRecorded = 0x5A5A0007;
@@ -49,19 +50,15 @@ void kernel_main() {
     overlay::FdsDispatch::fds_config_auto_dispatch_outbox(TT_FDS_DISPATCH_DISPATCH_TO_TENSIX_REG_ADDR);
     overlay::FdsDispatch::fds_enable_auto_dispatch();
 
+    const uint64_t burst_start = get_timestamp();
     for (uint32_t i = 0; i < burst_length; i++) {
-        if (i == burst_length - 1) {
-            status[kSlotSawQueueFull] = overlay::FdsDispatch::fds_read_auto_dispatch_fifo_full();
-        }
         while (overlay::FdsDispatch::fds_read_auto_dispatch_fifo_full() != 0) {
         }
         overlay::FdsDispatch::fds_go(kBurstValueBase + i);
     }
 
     const bool recorded = fds_kernel::wait_group_count_nonzero(kTokenRecorded, poll_iterations);
-
-    overlay::fds_signalling::wait_cycles(
-        overlay::auto_dispatch_drain_cycles(overlay::dispatch_auto_dispatch_queue_depth, auto_dispatch_cycles));
+    status[kSlotElapsedCycles] = static_cast<uint32_t>(get_timestamp() - burst_start);
 
     // Back to the direct path: the wire falls back to the output register, which still holds the
     // session go, so clear it once the direct path is active again.
