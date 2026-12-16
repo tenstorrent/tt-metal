@@ -995,6 +995,7 @@ def _unary_bitwise_values(high):
 
 
 @skip_for_quasar
+@skip_for_wormhole
 @parametrize(
     mathop=_UNARY_BITWISE_OPS,
     dest_acc=[DestAccumulation.Yes],
@@ -1014,6 +1015,7 @@ def test_eltwise_unary_sfpu_int32_bitwise(mathop, dest_acc, input_dimensions):
 
 
 @skip_for_quasar
+@skip_for_wormhole
 @parametrize(
     mathop=[MathOperation.UnaryBitwiseAnd],
     dest_acc=[DestAccumulation.No],

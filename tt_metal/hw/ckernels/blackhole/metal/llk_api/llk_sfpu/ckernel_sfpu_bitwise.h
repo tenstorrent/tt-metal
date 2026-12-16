@@ -52,8 +52,7 @@ inline void calculate_sfpu_unary_bitwise(const uint value) {
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vUInt v = sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>();
-            // The store advances the destination through ADDR_MOD_6 (dest += 2 invariant), in place of a
-            // separate dst_reg++.
+            // The store advances dest by one SFPU row via ADDR_MOD_6 (invariant dest += 2).
             sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>(ADDR_MOD_6) = compute_unary_bitwise<BITWISE_OP>(v, scalar);
         }
     } else {
@@ -62,7 +61,7 @@ inline void calculate_sfpu_unary_bitwise(const uint value) {
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vInt v = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
-            // See the UInt16 branch: the store advances the destination through ADDR_MOD_6.
+            // As above: the store advances dest through ADDR_MOD_6.
             sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_6) = compute_unary_bitwise<BITWISE_OP>(v, scalar);
         }
     }

@@ -52,8 +52,7 @@ inline void calculate_sfpu_binary_bitwise(
             result = a ^ b;
         }
 
-        // The store advances the destination by one SFPU row through ADDR_MOD_6 (dest += 2
-        // invariant, what dst_reg++ does); it replaces the separate TTINCRWC per row.
+        // The store advances dest by one SFPU row via ADDR_MOD_6 (invariant dest += 2).
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>(ADDR_MOD_6) = result;
     }
 }
