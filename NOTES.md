@@ -236,16 +236,27 @@ State 05:21 PST 12-16 (run 7878).
   run1962.sh (job body, tree /home/smarton/fasth3/data/t1962/tree-a4828ebf596f, T1962_TREE picks another),
   env1962.yaml, blx04-submit.sh (template copy + reason), chain1962.sh (`bash chain1962.sh <name> <label>:<tries>`).
   Rows: /home/smarton/fasth3/data/t1962/out/<label>-<try>/rows.jsonl; table: `python3 tt-project/t1962/fasth3_ab.py table <rows.jsonl>`.
-- Running detached (survive the run):
-  - chain `t1962-g1`: blx04 broker job 030 submitted 05:18 PST (after two refusals at the lint gate while another
-    owner's job waited). Rows: /home/smarton/fasth3/data/t1962/out/g1-1/rows.jsonl; result: /home/smarton/fasth3/data/t1962/g1.done,
-    chain-steps.log. retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check
-    /home/smarton/fasth3/tt-metal/tt-project/state/runs/7878/t1962-g1.rc`.
-  - `ttp checks --target origin/ltx-rt` on a4828ebf596f (in the land worktree): `ttp checks --result
-    /home/smarton/fasth3/tt-metal/tt-project/state/runs/7878`.
-- Next: ponytail lane on `git diff origin/ltx-rt..a4828ebf596f` (verdict to $TTP_RUN_DIR/ponytail.json: verdict, head,
-  thread, model, findings); judge the rows (pass line 0.05 s a clip on clean clips, sha and audio_sha equal per pair
-  main/thread; `fasth3_ab.py table rows.jsonl --reconcile main thread <parts> | fasth3-reconcile`); then from the land
-  worktree `ttp push --detach`, landed note, `bin/fasth3-gap-row`, note to sulphur, result.json.
+- Job g1 (blx04 broker job 030, 05:18-05:22 PST, exit 0, tree a4828ebf596f, host load 25-28, 271 s): rows
+  /home/smarton/fasth3/data/t1962/out/g1-1/rows.jsonl (copy: tt-project/t1962/g1-rows.jsonl; the table wants only the
+  rows with an arm: `grep '"arm"' rows.jsonl > x; python3 tt-project/t1962/fasth3_ab.py table x`).
+  - 6 of 6 pairs (round, seed) picture and sound byte-identical between the arms.
+  - Clip: in line 8.711 s, thread 8.574 s (6 timed clips each): 0.137 s less.
+  - Parts: before the first forward ends (the small stage's set-up + `other`) 0.098 s less (per pair 0.043-0.151,
+    all six positive), which is the profile's 0.032 + 0.066; the first full forward 0.037 s less (inside its spread
+    2.42-2.52 s, not claimed); encoder +0.007, vae_encode +0.005, decode -0.004.
+  - The second block of a round reuses the first block's pictures: vae_encode 0.04 s against 0.29-0.30 s. The
+    mirrored order cancels it (0.166 against 0.170), but a round's own wall difference carries it (+0.32, -0.05).
+    By picture state: new picture 8.822 -> 8.648 (0.174), reused 8.600 -> 8.501 (0.099).
+  - `fasth3_ab.py table --reconcile main thread set-up,other | fasth3-reconcile`: exit 0; bucket check
+    (98 ms profile against 98 ms A/B): exit 0. Earlier A/B of the same stage: none on record (the refine noise's
+    thread, c03c0c2ef67d, is another draw).
+- `ttp checks --target origin/ltx-rt` passed on a4828ebf596f (4 checks, 05:22 PST). Ponytail lane (opus): pass, one
+  nit (the new test waits 60 s a case before it fails on the base); $TTP_RUN_DIR/ponytail.json.
+- Push: `ttp push --detach` from the land worktree at 05:24 PST; marker
+  /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1962-20261216-132439-243614.json; retry_when
+  `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp push --result <marker>`.
+- After the landing: `ttp note "landed: <sha> ..."`; `tt-project/harness/bin/fasth3-gap-row beyond-list 0.13 <sha> 1962`
+  (the row holds one number: 0.03 of cut A, 30858a50f7c5, task 1954, plus 0.10 of this cut); `ttp note --to sulphur`
+  with the commit and numbers; result.json with `no_push` naming the landed commit.
 - Not threaded by this cut: text requests and ref2va still cut their low-res noise rows in `_denoise_lowres`
   (only a frame job that asked for the low-res stage gets them from the thread).
