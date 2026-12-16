@@ -1,10 +1,14 @@
 # Task 1950: why the plain start + last form's forwards read slower than the voice form's
 
-State at 01:08 PST 2026-12-16 (run 7809). No code change, no device job of this task so far.
+State at 01:28 PST 2026-12-16 (run 7823, the fix round after review run 7818). No code change, no device job of
+this task. The first closing read (01:08 PST, run 7809) misread the 12-14 record; section 'Closing read' is corrected.
 
-## Cause (settled, from code and the logs of blx04 jobs 962 and 970 of task 1942)
+## Cause (from code and the logs of blx04 jobs 962 and 970 of task 1942)
 
-The gap is the padding rung, an artifact of task 1942's driver, not a property of the form.
+Settled: the padding of both stages, and the small forwards' gap. Open: 64-135 ms of the full forward's 203 ms.
+
+The two forms ran on different padding rungs, an artifact of task 1942's driver. That explains the small forwards
+and 68-139 ms of the full forward. Whether the rest sits on rung 82688 or on the plain form is not shown.
 
 - Task 1942's driver (`/home/smarton/fasth3/data/t1942/job/drive1942.py` lines 309-313) applied serving's
   ladder (`_serve_ladder`) only when `PROC != "plain"`. The plain process ran on the tree's own t2va ladder.
@@ -25,7 +29,10 @@ FastH3 records agree: plain first + last with a short prompt pads to 77824, with
 (about 492 text tokens, 77910-77925 rows) to 79872 (`tt-project/t1713/NOTES.md:158-159, 428-429`,
 `t1759/NOTES.md:31`). No served job's own log line was read: this rests on serving's code, its test and our records.
 
-Conclusion: the 0.59 s is no cut for users. Spec step 3 (a default the plain form misses) does not apply.
+Conclusion: the padding part of the gap (the small forwards and 68-139 ms a full forward) is no cut for users.
+The open 64-135 ms a full forward (0.13-0.27 s a clip) is not attributed: if it belongs to the plain form, users
+pay it. Spec step 3: the code read found no path or default that the voice form takes and the plain form misses,
+so nothing changes in the tree from this read; a form penalty shown by a same-rung run would reopen it.
 
 ## Rows of jobs 962 and 970 (timed clips; host load 23-49, not quiet)
 
@@ -44,12 +51,17 @@ assumed every forward gains the steady difference; steps 1 and 4 carry set-up th
 Whole clip, plain: 9.28-9.45 s.
 
 Estimate, not measured: plain fast clip on serving's ladder 8.84-9.06 s at 79872, 8.74-8.96 s at 77824.
-Gap to the owner's 8.0 s: about 0.7-1.1 s.
+Derivation: job 962's 9.43 s minus 0.59 s (the title's figure) to 0.37 s (the measured denoise difference); at 77824
+another 2 x about 50 ms (rows, linear). Both assume the plain form runs the voice form's step seconds on the voice
+form's rungs (no form penalty) and that row cost. If the open 64-135 ms a full forward belongs to the form, the clip
+is up to 0.13-0.27 s slower.
+Gap to the owner's 8.0 s: about 0.7-1.1 s, up to about 1.3 s.
 
 ## Residue of the full forward (open)
 
-Full 2: +203 ms at 82688 against 79872. Rows predict +68 ms (linear in rows) to +139 ms (quadratic).
-Small: +57-64 ms against +40-82 predicted, in range.
+Full 2: +203 ms, plain at 82688 against voice at 79872. Rows predict +68 ms (linear in rows) to +139 ms (quadratic):
+64-135 ms open, attributed neither to the rung nor to the form.
+Small: +57-64 ms against +40-82 predicted, in range (form and rung change together there too).
 
 Code read does not explain the full-stage residue. to_out (7168,1344) blocking by rung, from
 `models/tt_dit/models/transformers/minimax_h3/agmm_config.py` (`agmm_block_size`, table of swept per-core M):
@@ -74,51 +86,74 @@ ErosMax at serving's rungs 77824 and 79872 reads the to_out table at its short-w
 table-floor rung. Flash measured the floor there (`pipeline_minimax_h3_flash.py:28-36`,
 `FLASH_TABLE_FLOOR_RUNGS`): about 155-210 ms a forward (tasks 1713, 1738; `t1738/ROWS-speed.md:11-16`,
 `t1713/NOTES.md:515-516`). Never measured on ErosMax, LightX2V or HyperFlow 8-step (none on record).
-If it carried over: about 0.25-0.3 s on the fast split clip (2 full forwards), about 1 s on a one-pass
-8-forward clip. Sign and size unknown. Needs its own same-job A/B with picture and sound rows: Flash's 78848 arm
-missed picture line 5 on seed 42, and a sheet job's sound came out more than 1 dB quieter under the floor.
+If it carried over: 2 x 155-210 ms = 0.31-0.42 s on the fast split clip unscaled; scaled by the forward's seconds
+(ErosMax 1.935 s against Flash's 2.42 s: 0.12-0.17 s a full forward) 0.25-0.34 s. One pass 8 forwards: 1.2-1.7 s
+unscaled, 1.0-1.3 s scaled. Sign and size unknown. Needs its own same-job A/B with picture and sound rows. Flash's
+risks on record: its 78848 arm missed picture line 5 on seed 42; a sheet job's sound came out more than 1 dB quieter
+under the floor; at 768x1344 the 10 s first + last clip repainted its background under the floor at 77824, where
+82688 held it (`FLASH_NO_FLOOR_RUNGS`, `pipeline_minimax_h3_flash.py:37-40`).
 
 Other options: a finer `H3_BUCKET_STEP` in serving (512 or 1024) cuts padding of served-length prompts
 (up to 2048 rows, 2.6% of a full forward) at the cost of more cold rungs (a new rung compiled cold in job 962:
 638 program-cache misses, about 35 s on the first clip): serving's decision. FastH3's timing kits should apply
 serving's ladder to every process.
 
-## Closing read (01:08 PST, coordinator's addendum of 01:04 PST: close with one ROWS note, no device job)
+## Closing read (first written 01:08 PST; (a), (b), (c) and (d) corrected 01:28 PST after review run 7818)
 
 Sulphur's answer (its note c19fec4ede5b3c24, 01:00 PST): every bucketed, untraced H3 pipeline gets the 2048-row
 ladder; plain first + last at 10 s 1344x768 pads to 77824 with a short prompt, to 79872 or above with a prompt
-370 or more tokens longer. Closing ROWS note posted about 01:07 PST. Its content:
+370 or more tokens longer.
 
 (a) Rows per forward as serving runs task 1942's plain clip: small 36282 -> 36864 (582 unused), full
-77722 -> 77824 (102 unused). A prompt more than 102 rows longer than task 1942's pads the full forward to 79872
-(records: 77953 and 78150 rows, 1722-1919 unused). The ROWS note said 'about 230 or more rows longer': the
-threshold is 102 rows; 231 and 428 are the two prompts on record.
+77722 -> 77824 (102 unused). A prompt more than 102 rows longer than task 1942's pads the full forward to 79872.
+Plain clips on record at 79872: Flash first + last with a served-length prompt, 77910-77925 rows (section above).
 
-(b) Record that narrows the residue: ErosMax plain first + last (2016 condition rows), one pass 8 forwards, both
-rungs in one job, tree 721c4cfd08d2, 12-14, on the box that was ours then (logs read from
-`/home/smarton/fasth3/data/t1900/jobs/e3-erosmax.log` and `t1905/jobs/v1-erosmax.log`, `denoise breakdown` lines):
-- 77824: 1880, 1874, 1864, 1863, 1861, 1866 ms a steady forward (mean 1868)
-- 79872: 1893, 1908, 1878, 1896, 1911, 1911 ms (mean 1900)
-About 30 ms for 2048 rows: 0.016 ms a row. At that cost the 2816 rows from 79872 to 82688 are about 45 ms; about
-160 ms of the measured 203 sit on rung 82688 itself (323 tiles a device, 27 a core), not on the plain form: plain
-at 79872 reads 1.88-1.91 s there, the voice form 1.935 s at 79872 in jobs 962/970 (other box and day: a pointer).
-Which program is slow at 82688 is not measured. Serving reaches 82688 only for a job of 81921-82688 rows.
+(b) The 12-14 record: ErosMax as served, task ref2va with a start and a last picture as references, one pass
+8 forwards, tree 721c4cfd08d2, on the box that was ours then (logs read from
+`/home/smarton/fasth3/data/t1900/jobs/e3-erosmax.log` and `t1905/jobs/v1-erosmax.log`, `denoise breakdown` lines;
+form per clip: `grep -o -E "references [a-z+]+|-> bucket [0-9]+" <log> | paste - - | sort | uniq -c`):
+- pictures only, no voice (`references image+image`, 77510-77707 rows) at 77824: 1880, 1874, 1864, 1863, 1861,
+  1866 ms a steady forward (mean 1868)
+- voice + pictures (`references audio+image+image`, 77953-78150 rows; the voice adds 443) at 79872: 1893, 1908,
+  1878, 1896, 1911, 1911 ms (mean 1900)
+
+Form and rung change together: the no-voice reference form at 77824 is 32 ms a forward faster than the voice form
+at 79872 in one job. No clip there is task 1942's plain form (task fl2va, `2 keyframe(s)`), and none is a no-voice
+clip at 79872. The record gives no cost per row and does not say where the residue sits.
+
+Bounds, a pointer only (two records on different boxes, days, trees and recipes; the 12-14 no-voice reference form
+taken for task 1942's plain form; no term negative). P = ms a full forward the no-voice form costs over the voice
+form on one rung, r = ms for 2048 rows, X = extra of rung 82688 beyond its rows:
+- 12-14: r - P = 32
+- jobs 962/970: P + 1.375 r + X = 203
+- so P is anywhere from 0 (r 32, X 159) to about 66 ms (r 98, X about 2).
+
+What settles it: plain and voice on one rung in one job (P), or the plain form at 79872 and at 82688 in one job
+(1.375 r + X). Serving reaches 82688 only for a job of 81921-82688 rows.
 `trace_audio=False` in the voice process of task 1942's driver changes the sound decode stage, not step seconds.
 
 (c) A 256-row step in serving (smallest its check allows, sp 8 x 32): task 1942's prompt saves 512 rows on each
-small forward (36352, still 12 tiles a core), 0 on the full: 3 x 14-16 ms = 0.04-0.05 s a clip. Long prompt:
-up to 1792 rows a full forward, 2 x 25-29 ms plus 0-0.02 s small = 0.05-0.08 s. Estimates. Flash measured 78080
-no faster than 79872 (`tt-project/t1713/NOTES.md:515-516`). Every rung from 77824 to 79872 has 26 tiles a core
-(to_out short-walk entry).
+small forward (36352, still 12 tiles a core), 0 on the full: 3 x 10-20 ms from rows (14-16 ms from the measured
+57-64 ms) = 0.03-0.06 s a clip. Long prompt: up to 1792 rows a full forward; at r = 32-98 ms that is 28-86 ms,
+2 x plus 0-0.02 s small = 0.06-0.19 s. Estimates that depend on the row cost, which is not measured on ErosMax.
+Flash measured 78080 no faster than 79872 (`tt-project/t1713/NOTES.md:515-516`). Every rung from 77824 to 79872
+has 26 tiles a core (to_out short-walk entry).
 
 (d) gap: plain ErosMax fast first + last clip 9.28-9.45 s measured on the tree's ladder (load 23-49); on serving's
-ladder 8.7-9.0 s (77824) or 8.8-9.1 s (79872), estimated: 0.7-1.1 s over 8.0 s. Open cuts: 1. block-table floor
-for ErosMax at 77824 / 79872, 0.25-0.3 s a clip estimated, sign not known; 2. finer step in serving, 0.04-0.08 s
-estimated. Left after both: about 0.35-0.8 s.
+ladder 8.7-9.0 s (77824) or 8.8-9.1 s (79872), estimated with no form penalty, up to 0.13-0.27 s more if the open
+residue belongs to the form: 0.7-1.1 s over 8.0 s, up to about 1.3 s. Open cuts, neither measured on ErosMax:
+1. block-table floor at 77824 / 79872, 0.25-0.42 s a clip if Flash's figure carried over, sign not known;
+2. finer step in serving, 0.03-0.19 s by rows, none measured on Flash. Left if both carried over: about 0.1-1.0 s.
+
+What went out wrong (ROWS notes of 01:08 and 01:09 PST, the receipt on o966 of 01:09 PST): 'ErosMax plain first +
+last at both rungs', 'plain at 79872 reads 1.88-1.91 s', '0.016 ms a row', 'about 160 ms of the 203 sit on rung
+82688 itself, not on the plain form', '231 and 428 rows longer are the two prompts on record', '2 x 25-29 ms'.
+Corrected by one ROWS note and a progress line on o966 in run 7823.
 
 ## Exact next step
 
-None in this task: the read is closed and handed off (coordinator decides). Proposed job, not sent: task 1942's
-kit with `_serve_ladder` on the plain process too (drive1942.py:309-313), two plain processes in one blx04 broker
-job (floor off; floor on for 77824 and 79872 by overriding `_table_floor_rungs` in the driver, the tree has no
-env switch for it outside Flash), same noise, seeds 42-44, 3 timed clips each, picture and sound rows.
+None in this task. The proposed job is task 1951 now (running; the coordinator placed it): task 1942's kit with
+`_serve_ladder` on the plain process too, floor off against floor on at 77824 and 79872. Its spec names '77953 and
+78150 rows' as prompts on record: those are voice clips. Its floor-off arm gives the plain form on serving's ladder;
+the residue needs one of the two rows named under (b). A floor default for ErosMax also needs the 768x1344 cell's
+background row (Flash's finding above).
