@@ -125,6 +125,14 @@ class PACK_UNTILIZE_BENCHMARK(TemplateParameter):
 
 
 @dataclass
+class PACK_UNTILIZE_REDUCE_ROW_MASK(TemplateParameter):
+    reduce_row_mask: bool
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool PACK_UNTILIZE_REDUCE_ROW_MASK = {str(self.reduce_row_mask).lower()};"
+
+
+@dataclass
 class MATMUL_ROW_MOP(TemplateParameter):
     """Blackhole matmul: run each reuse row of the block as one MOP instead of one MOP per tile."""
 

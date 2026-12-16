@@ -271,6 +271,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */, TEST_FACE_R_DIM, TILE_C_DIM, num_faces);
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
         _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, TEST_FACE_R_DIM, num_faces);
+        if constexpr (PACK_UNTILIZE_REDUCE_ROW_MASK)
+        {
+            _llk_pack_reduce_mask_config_<ReduceDim::REDUCE_ROW, PackMode::Untilize>(ckernel::make_tensor_shape_from_legacy(TEST_FACE_R_DIM, num_faces));
+        }
         PROFILER_SYNC();
     }
 
@@ -304,6 +308,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
+    if constexpr (PACK_UNTILIZE_REDUCE_ROW_MASK)
+    {
+        _llk_pack_reduce_mask_clear_();
+    }
     _llk_pack_untilize_uninit_wrapper_(formats.pack_src, TEST_FACE_R_DIM);
 }
 
