@@ -136,7 +136,7 @@ def prepare_conv_weights(
     `compute_config` and `slice_config`.
 
     Keyword Args:
-        weight_tensor (ttnn.Tensor): the weights, in [out_channels, in_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout, as in ``torch.nn.Conv2d``.
+        weight_tensor (ttnn.Tensor): the weights, in [out_channels, in_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout.
         input_memory_config (ttnn.MemoryConfig): the memory configuration of the convolution's input.
         input_layout (ttnn.Layout): the layout of the convolution's input.
         weights_format (str): the order of the weights' dimensions: ``"OIHW"``.
