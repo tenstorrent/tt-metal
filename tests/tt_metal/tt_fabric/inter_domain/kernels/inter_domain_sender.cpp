@@ -39,7 +39,7 @@ void wait_for_release(volatile tt_l1_ptr uint32_t* hold, uint32_t n) {
 // To each destination in turn over one connection, its own data, by the route to the exit its exit table holds for
 // `dst_domain`, or in mode 3 to the destination itself; at the first destination the table rejects, it sends nothing
 // more. The route by mode:
-//   0: the cable's own connection, on the exit chip
+//   0: the cable's own connection, on the exit chip; the table decides only whether a request is sent
 //   1: a router's on the exit chip's mesh, to the exit chip and out the cable (the exit's action)
 //   2: a router's toward the exit chip's mesh, which routes the rest by the packet's domain exit
 //   3: a unicast inside one domain, with the final destination as the target and no cable override; no exit table

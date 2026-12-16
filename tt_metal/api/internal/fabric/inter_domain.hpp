@@ -111,7 +111,9 @@ InterDomainExitTable get_inter_domain_exit_table(
 
 // Opens `port` as the exit toward its connected domain on each of `handlers`: a request the handler looks up after
 // the call is accepted and leaves by `port`. Loads the entry, or reopens it after a stop; an entry the handler
-// already holds for that domain is replaced. Call it once both hosts have confirmed the connect.
+// already holds for that domain is replaced. A sender that already holds a connection to another port's router keeps
+// sending on that connection, so replace an entry only while no such sender runs. Call it once both hosts have
+// confirmed the connect.
 // Requires a live router in SERVICE_TRAFFIC with no unfinished request, and a free entry in every table; a failed
 // precondition throws std::runtime_error with no table written. One block read, then one table read and at most
 // two flushed writes per handler; does not wait on a handler. Serialize the calls that name one handler.
