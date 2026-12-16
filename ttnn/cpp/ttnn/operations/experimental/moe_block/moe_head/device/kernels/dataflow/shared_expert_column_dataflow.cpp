@@ -54,7 +54,7 @@ constexpr uint32_t w_free_semaphore_id = get_named_compile_time_arg_val(names::k
 constexpr uint32_t router_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
 constexpr bool iterating = router_iterations > 1;
 constexpr uint32_t router_go_flag_id = get_named_compile_time_arg_val(names::kRouterGoFlagId);
-constexpr uint32_t router_depth = get_named_compile_time_arg_val(names::kRouterDepth);
+constexpr uint32_t router_destinations = get_named_compile_time_arg_val(names::kRouterDestinations);
 constexpr uint32_t router_k_tiles = get_named_compile_time_arg_val(names::kRouterKTiles);
 constexpr bool cache_router_weights = get_named_compile_time_arg_val(names::kCacheRouterWeights) != 0;
 constexpr uint32_t router_k_chunk_tiles = get_named_compile_time_arg_val(names::kRouterKChunkTiles);
@@ -223,7 +223,7 @@ ColumnDataflowArgs read_column_dataflow_args() {
     args.router_first_expert_tile = moe_block_args::arg(6);
     constexpr uint32_t destinations_at = 7;
     args.router_destination_table = moe_block_args::arg_pointer(destinations_at);
-    constexpr uint32_t pass_widths_at = destinations_at + router_depth * router_core_row_tiles * router_iterations;
+    constexpr uint32_t pass_widths_at = destinations_at + 3 * router_destinations;
     args.gate_up_pass_width_table = moe_block_args::arg_pointer(pass_widths_at);
     args.down_pass_width_table = moe_block_args::arg_pointer(pass_widths_at + gate_up_passes);
     constexpr uint32_t column_at = pass_widths_at + gate_up_passes + down_passes;
@@ -554,11 +554,17 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
             const uint32_t source = get_read_ptr(router_out_cb);
             const uint32_t offset = args.router_first_expert_tile * moe_block_tiles::kFp32TileBytes;
             const uint32_t bytes = args.router_expert_tiles * moe_block_tiles::kFp32TileBytes;
-            uint64_t counters[router_core_row_tiles];
+            // A trimmed engine sends an extra copy to each omitted, masked
+            // router row. A zero counter marks a core with no extra destination.
+            constexpr bool trimmed = router_destinations > router_core_row_tiles * router_iterations;
+            static_assert(
+                !trimmed || (router_core_row_tiles == 1 && router_iterations == 1 && router_destinations == 2));
+            const uint32_t count = trimmed && args.router_destination_counter(1) ? 2 : router_core_row_tiles;
+            uint64_t counters[trimmed ? 2 : router_core_row_tiles];
             // Rotate the first destination so adjacent columns can start on different ports.
-            for (uint32_t i = 0; i < router_core_row_tiles; ++i) {
+            for (uint32_t i = 0; i < count; ++i) {
                 const uint32_t row = (args.column_noc_x + i) % router_core_row_tiles;
-                const uint32_t index = iteration * router_core_row_tiles + row;
+                const uint32_t index = trimmed ? i : iteration * router_core_row_tiles + row;
                 const uint32_t xy = args.router_destination_noc_xy(index);
                 const uint32_t x = moe_head_port_words::kNocXyX.get(xy);
                 const uint32_t y = moe_head_port_words::kNocXyY.get(xy);
@@ -569,8 +575,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
             }
             // Wait once for the entire iteration before publishing any row.
             noc_async_write_barrier();
-            for (uint64_t counter : counters) {
-                noc_semaphore_inc(counter, args.router_expert_tiles);
+            for (uint32_t i = 0; i < count; ++i) {
+                noc_semaphore_inc(counters[i], args.router_expert_tiles);
             }
         }
         cb_pop_front(router_out_cb, pages);

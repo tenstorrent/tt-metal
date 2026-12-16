@@ -142,7 +142,6 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
     // (the dispatch buffer's slots: chip my_chip's at my_chip x tokens_per_chip_all_blocks, this row block's at
     // block x tokens_per_chip in them)
     const uint32_t first_row = my_chip * model.tokens_per_chip_all_blocks + buffers.block * model.tokens_per_chip;
-    const uint32_t owner_row_tiles = sizing.rows / 32 / num_shards;
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> out;
     if (sizing.latent_tiles) {
         const uint32_t latent_zone_offset = u32(sizing.at("latz") - sizing.at("lat"));
@@ -180,17 +179,10 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
     const std::vector<uint32_t> segment_ranks = model.ranks(coord);  // (per K segment: its index in the order)
     const uint32_t segment_steps = model.x_segment_steps;
     const uint32_t family0_slots = sizing.family0_slots(core_x), owned_slots = sizing.owned_slots(core_x);
-    const uint32_t owner_chunk_row_tiles = sizing.chunk_row_tiles / num_shards;
-    for (uint32_t owner_row = 0; owner_row < owner_row_tiles; ++owner_row) {
-        uint32_t chunk, local_row_tile;
-        if (sizing.row_chunks > 1) {
-            chunk = owner_row / owner_chunk_row_tiles;
-            local_row_tile = position * owner_chunk_row_tiles + owner_row % owner_chunk_row_tiles;
-        } else {
-            chunk = (position * owner_row_tiles + owner_row) / sizing.chunk_row_tiles;
-            local_row_tile = (position * owner_row_tiles + owner_row) % sizing.chunk_row_tiles;
-        }
-        const uint32_t owner_global_row = position * owner_row_tiles + owner_row;
+    const uint32_t owner_chunk_row_tiles = reduce_scatter.block_row_tiles;
+    for (uint32_t owner_row = 0; owner_row < model.router_row_tiles; ++owner_row) {
+        const uint32_t chunk = owner_row / owner_chunk_row_tiles;
+        const uint32_t local_row_tile = position * owner_chunk_row_tiles + owner_row % owner_chunk_row_tiles;
         if (local_row_tile / row_tiles_per_core != core_y) {
             continue;
         }
@@ -209,7 +201,7 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
                 ((chunk * owned_slots + slot) * row_tiles_per_core + core_row_tile) * k_step_tiles * kBf16TileBytes,
                 k_step_tiles,
                 0,
-                first_row + (owner_global_row - position * owner_row_tiles) * 32,
+                first_row + owner_row * 32,
                 j * k_step_tiles * 64);
         }
     }
@@ -491,6 +483,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     tail.push_back(router_done);
     const auto family_table = sizing.family_table();
     const auto logits_destinations = engine_destinations();
+    const uint32_t engine_tiles = sizing.rows / 32;
+    const bool trimmed = engine_tiles < logits_destinations.size();
     std::vector<std::pair<CoreCoord, Args>> row_args, column_args;
     for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
         const auto down_passes = reduce_scatter.column_passes(position, core_x);
@@ -560,6 +554,15 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 add(router_logits_args,
                     logits_destinations[sizing.global_row_tile(
                         row_tile / row_tiles_per_core, core_y * row_tiles_per_core + row_tile % row_tiles_per_core)]);
+            }
+            if (trimmed) {
+                // Send one extra partial to each masked router row. The router
+                // still expects every TP rank to publish every destination.
+                if (core_y + engine_tiles < logits_destinations.size()) {
+                    add(router_logits_args, logits_destinations[core_y + engine_tiles]);
+                } else {
+                    add(router_logits_args, Args{0u, 0u, 0u});
+                }
             }
             // Only the weight stream moves. Keep the original DRAM layout
             // and use the inverse permutation for the owners' credit addresses.
@@ -706,7 +709,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kBufferedLogits, model.buffered_logits},
         {names::kRouterGoFlagId, model.router_iterations > 1 ? kRouterGoFlag : 0},
         {names::kRouterRowTilesPerGroup, sizing.router_row_tiles_per_group},
-        {names::kRouterDepth, 3},
+        {names::kRouterDestinations, row_tiles_per_core * sizing.row_chunks + uint32_t(trimmed)},
         {names::kWAcknowledgeFlagId, kWAckFlag},
         {names::kRouterWReadyFlagId, kRouterWReadyFlag},
         {names::kRouterDoneCredit, sizing.router_overlay},

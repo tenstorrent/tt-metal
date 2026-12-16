@@ -379,7 +379,8 @@ ReduceScatterPlan::ReduceScatterPlan(
     uint32_t max_pass_width_,
     uint32_t packet_tiles,
     bool compact_reduce_scatter_zones_,
-    bool defer_relay_finishes_) :
+    bool defer_relay_finishes_,
+    uint32_t owner_chunk_tiles) :
     tp_size(tp_size_),
     engine_columns(engine_columns_),
     engine_rows(engine_rows_),
@@ -416,10 +417,12 @@ ReduceScatterPlan::ReduceScatterPlan(
             column_rotation = scatter_rotation(block_column_widths, tp_size, links);
         }
     } else {
-        if (chunk_row_tiles % tp_size) {
-            fail("");
+        // Keep the original TP row stride when the engine omits trailing padding.
+        if (!owner_chunk_tiles || chunk_row_tiles > owner_chunk_tiles * tp_size ||
+            chunk_row_tiles <= owner_chunk_tiles * (tp_size - 1)) {
+            fail("invalid row scatter capacity");
         }
-        block_row_tiles = chunk_row_tiles / tp_size;
+        block_row_tiles = owner_chunk_tiles;
         column_widths = split_even(hidden_tiles, engine_columns);
         column_starts = prefix_sums(column_widths);
         for (uint32_t width : column_widths) {
@@ -1564,6 +1567,9 @@ bool SharedExpertSizing::in_family1(uint32_t column) const {
     return std::find(family1_columns.begin(), family1_columns.end(), column) != family1_columns.end();
 }
 uint32_t SharedExpertSizing::x_segment_steps() const {
+    if (args.segment_steps) {
+        return args.segment_steps;
+    }
     // Keep complete step pairs. For repeated gate/up passes, prefer a whole
     // number of rotations of both owner families within each segment.
     for (uint32_t steps = 2; steps < k_steps_per_shard; steps += 2) {

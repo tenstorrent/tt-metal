@@ -328,9 +328,10 @@ std::shared_ptr<const HeadModel> make_head_model(
         kWidePassTiles / row_tiles_per_core,
         model.tiles_per_packet,
         layout.compact_reduce_scatter_zones,
-        !shape.gate_up_holds_dest);
+        !shape.gate_up_holds_dest,
+        shape.tokens_per_chip() / 32 / layout.row_chunks);
     SharedExpertArgs sizing_args;
-    sizing_args.rows = shape.rows;
+    sizing_args.rows = layout.matrix_rows();
     sizing_args.hidden_dim = shape.hidden_dim;
     sizing_args.shared_expert_dim = shape.shared_expert_dim;
     sizing_args.engine_columns = engine_columns;
@@ -349,6 +350,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     sizing_args.w_dtype = shape.w_dtype;
     sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
     sizing_args.whole_k_families = layout.whole_k_families;
+    sizing_args.segment_steps = layout.segment_steps;
     model.sizing.emplace(sizing_args);
     const SharedExpertSizing& sizing = *model.sizing;
 

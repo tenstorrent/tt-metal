@@ -106,6 +106,11 @@ struct HeadLayout {
     bool whole_k_families = false;
     bool separate_down = false;  // share gate/up, latent and router across both down shardings
     bool owner_down = false;     // down weights sharded by output instead of input
+    // Preserve K accumulation order when trimming the row grid changes the gate/up pass count.
+    uint32_t segment_steps = 0;
+
+    // TP ownership still uses HeadShape::rows, including any trailing alignment tiles.
+    uint32_t matrix_rows() const { return engine_rows * row_tiles_per_core * row_chunks * 32; }
     auto operator<=>(const HeadLayout&) const = default;
 };
 
