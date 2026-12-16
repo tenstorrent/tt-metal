@@ -15,7 +15,7 @@
 #   Skips flock, device resets, and triage (these require real hardware).
 #   No hang protection — sim runs at kHz, so wall-clock timeouts are meaningless.
 #
-# Usage: scripts/run_safe_pytest.sh [--dev] [--run-all] [--profile] <test_path> [extra_pytest_args...]
+# Usage: scripts/run_safe_pytest.sh [--dev] [--run-all] [--skip-if-busy] [--profile] <test_path> [extra_pytest_args...]
 #
 # Options:
 #   --dev       Enables polling watcher (NoC sanitizer, waypoints, CB
@@ -23,6 +23,7 @@
 #               on hang with full triage + watcher log dump.
 #   --run-all   Run all tests instead of stopping on first failure (-x).
 #               Useful for eval scoring where you need full pass/fail counts.
+#   --skip-if-busy  Exit 75 immediately if another hardware run holds the lock.
 #   --profile   Run under the Tracy device profiler (python -m tracy -r). Emits
 #               a per-op CSV (generated/profiler/reports/<ts>/ops_perf_results*.csv)
 #               and prints its path as "SAFE_PYTEST: PROFILER CSV: <path>" next to
@@ -41,6 +42,7 @@
 #   1 - Test failure (normal pytest failure, no hang)
 #   2 - Hang detected (dispatch timeout fired)
 #   3 - Setup error (missing args, etc.)
+#   75 - Device busy (--skip-if-busy only)
 
 set -o pipefail
 
@@ -70,6 +72,7 @@ fi
 # --- Parse flags ---
 DEV_MODE=false
 FAIL_FAST=true
+SKIP_IF_BUSY=false
 PROFILE_MODE=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -79,6 +82,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --run-all)
             FAIL_FAST=false
+            shift
+            ;;
+        --skip-if-busy)
+            SKIP_IF_BUSY=true
             shift
             ;;
         --profile)
@@ -94,7 +101,7 @@ done
 # --- Argument validation ---
 if [[ $# -eq 0 ]]; then
     echo "SAFE_PYTEST_ERROR: No test path provided"
-    echo "Usage: scripts/run_safe_pytest.sh [--dev] [--run-all] [--profile] <test_path> [extra_pytest_args...]"
+    echo "Usage: scripts/run_safe_pytest.sh [--dev] [--run-all] [--skip-if-busy] [--profile] <test_path> [extra_pytest_args...]"
     exit 3
 fi
 
@@ -139,8 +146,20 @@ emit_profiler_csv() {
 if [[ "$SIM_MODE" == false ]]; then
     exec 9>"$LOCK_FILE"
 
-    echo "SAFE_PYTEST: Waiting for device lock..."
-    flock 9
+    if [[ "$SKIP_IF_BUSY" == true ]]; then
+        flock -n -E 75 9 || {
+            rc=$?
+            if [[ "$rc" == 75 ]]; then
+                echo "SAFE_PYTEST: Device busy, skipping"
+                exit 75
+            fi
+            echo "SAFE_PYTEST_ERROR: Could not acquire device lock"
+            exit 3
+        }
+    else
+        echo "SAFE_PYTEST: Waiting for device lock..."
+        flock 9 || exit 3
+    fi
     echo "SAFE_PYTEST: Device lock acquired"
 
     # --- Check if device needs reset from previous hang ---
