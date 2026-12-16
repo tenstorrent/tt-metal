@@ -3,7 +3,7 @@
 ## State at 13:44 PST 12-16 (run 8092, attempt 2): the removal is task 2013's; this task waits for 244 GiB; the route to the box is down
 
 Coordinator's words: 13:26 PST, make room (option a) to 244 GiB free (205 GiB line + the 38.6 GiB leaf);
-13:40 PST, the removal is a task of its own ([task #2013](https://github.com/tenstorrent/tt-metal/tree/fasth3-opt/tt-project), queued at 13:43 PST):
+13:40 PST, the removal is a task of its own (task 2013, queued at 13:43 PST):
 this task removes none of the listed folders. What stays mine:
 - free space under 203 GiB at a wake: remove the staged v1t first (`<lane>/models/erosmax-v1/v1t.safetensors`
   and `<lane>/DONE-v1t`; re-fetch with `<lane>/t1999/fetch.sh` in 210 s; edit ledger 11197);
