@@ -12,7 +12,7 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -194,7 +194,7 @@ void SparseSDPAMsaOperation::validate_on_program_cache_miss(
 
     // Row-byte alignment for the ROW-MAJOR DMAs (q rows, index rows, output rows). K/V are TILE tensors (the
     // reader reads whole tiles, which are inherently aligned), so no row-byte check applies to them.
-    const uint32_t dram_align = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_align = tt::tt_metal::experimental::get_device_properties(*q.device()).dram_alignment();
     TT_FATAL((d * q.element_size()) % dram_align == 0, "q row bytes must be {}B aligned", dram_align);
     TT_FATAL((TOPK * idx.element_size()) % dram_align == 0, "indices row bytes must be {}B aligned", dram_align);
     TT_FATAL((v_dim * q.element_size()) % dram_align == 0, "output row bytes must be {}B aligned", dram_align);
@@ -279,9 +279,8 @@ SparseSDPAMsaOperation::Geometry SparseSDPAMsaOperation::derive_kernel_geometry(
     return g;
 }
 
-uint32_t SparseSDPAMsaOperation::message_page_bytes(uint32_t words) {
-    const uint32_t quantum =
-        std::max<uint32_t>(tt::tt_metal::hal::get_l1_alignment(), CIRCULAR_BUFFER_COMPUTE_WORD_SIZE);
+uint32_t SparseSDPAMsaOperation::message_page_bytes(uint32_t words, uint32_t l1_alignment) {
+    const uint32_t quantum = std::max<uint32_t>(l1_alignment, CIRCULAR_BUFFER_COMPUTE_WORD_SIZE);
     return tt::align(words * static_cast<uint32_t>(sizeof(uint32_t)), quantum);
 }
 
@@ -308,7 +307,8 @@ uint32_t SparseSDPAMsaOperation::resolve_kv_cache_slots(
     if (device == nullptr) {  // host or deallocated q: validation runs after this and reports it
         return 0;
     }
-    const uint64_t cb_align = tt::tt_metal::hal::get_dram_alignment();
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
+    const uint64_t cb_align = device_props.dram_alignment();
     // The streamed layout's CBs less its one-block K / V CBs, plus the slot queue. Memoized: the layout builds the
     // recipe program descriptor, and this runs on every call (the key holds everything recipe_layout reads).
     const std::size_t key = ttsl::hash::hash_objects_with_default_seed(
@@ -334,8 +334,10 @@ uint32_t SparseSDPAMsaOperation::resolve_kv_cache_slots(
         }
     }
     if (base_bytes == 0) {
-        base_bytes =
-            tt::align(static_cast<uint64_t>(message_page_bytes(1)) * sparse_sdpa_msa::KV_CACHE_SLOT_DEPTH, cb_align);
+        base_bytes = tt::align(
+            static_cast<uint64_t>(message_page_bytes(1, device_props.node_local_mem_alignment())) *
+                sparse_sdpa_msa::KV_CACHE_SLOT_DEPTH,
+            cb_align);
         for (const auto& c : recipe_layout(attrs, t, g, 0).cbs) {
             const uint32_t index = c.format_descriptors.front().buffer_index;
             if (index != 1 && index != 2) {  // the recipe K and V CBs (recipe_ring_cb::k, v)

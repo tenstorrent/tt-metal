@@ -144,7 +144,7 @@ struct SparseSDPAMsaOperation {
     static uint32_t compute_q_tiles(const operation_attributes_t& attrs, const Geometry& g);
     // Bytes of a message-CB page holding `words` u32: CB FIFO pointers count 16-byte words and the NoC lands the
     // records on L1-aligned addresses, so a page is rounded up to the larger of the two.
-    static uint32_t message_page_bytes(uint32_t words);
+    static uint32_t message_page_bytes(uint32_t words, uint32_t l1_alignment);
 
     // Sizes the block cache from the current L1; sparse_sdpa_msa() calls it once per invocation. Off returns the
     // zero plan without deriving the geometry.
