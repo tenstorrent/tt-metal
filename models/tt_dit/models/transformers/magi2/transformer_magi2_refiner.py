@@ -27,7 +27,7 @@ import ttnn
 
 from ....layers.module import Module, ModuleList
 from ....utils import tensor
-from .eltwise_kernel import mask_kcat, norm_apply, patch_rows, row_sumsq
+from .eltwise_kernel import mask_kcat, norm_apply, patch_row_blocks, row_sumsq
 from .layer_kernels import gate_mul_g, qk_norm_rope, swiglu7
 from .layers_magi2 import (
     TILE,
@@ -124,9 +124,16 @@ def _norm(norm: MultiModalityRMSNorm, x: ttnn.Tensor, ss: ttnn.Tensor | None, ma
     return out
 
 
+def _video_bcast(norm: MultiModalityRMSNorm) -> ttnn.Tensor:
+    """The video weight's rows of the norm's `_weight_bcast` ([1, 1, 32, dim] fp32, exact copies)."""
+    return norm._cached("video bcast", lambda w: tensor.from_torch(
+        w[VIDEO].reshape(1, 1, 1, norm.dim).expand(1, 1, TILE, norm.dim).contiguous(), device=norm.mesh_device,
+        dtype=ttnn.float32))  # fmt: skip
+
+
 def _text_part(x: ttnn.Tensor, seq: RefinerSequence) -> ttnn.Tensor:
-    """The rows of x [1, 1, R, C] in the text blocks' row ranges (`seq.text_rows`), concatenated in their order."""
-    parts = [ttnn.slice(x, [0, 0, a, 0], [1, 1, b, x.shape[-1]]) for a, b in seq.text_rows]
+    """The rows of x [1, H, R, C] in the text blocks' row ranges (`seq.text_rows`), concatenated in their order."""
+    parts = [ttnn.slice(x, [0, 0, a, 0], [1, x.shape[1], b, x.shape[-1]]) for a, b in seq.text_rows]
     out = ttnn.concat(parts, dim=2)
     for t in parts:
         ttnn.deallocate(t)
@@ -140,7 +147,7 @@ def _text_input(lay: MeshLayout, x: ttnn.Tensor, seq: RefinerSequence, *, gather
         g = lay.ccl_manager.all_gather(xt, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
         ttnn.deallocate(xt)
         xt = g
-    out = mask_kcat(xt, [seq.text_masks[1]])
+    out = mask_kcat(xt, [seq.text_masks[TEXT]])
     ttnn.deallocate(xt)
     return out
 
@@ -148,18 +155,21 @@ def _text_input(lay: MeshLayout, x: ttnn.Tensor, seq: RefinerSequence, *, gather
 def _patch_text(y: ttnn.Tensor, yt: ttnn.Tensor, seq: RefinerSequence) -> None:
     """In place, y's text-block rows = their video rows of y plus yt (the text rows' text-weight result, zero on
     other rows): each row's one nonzero term (exact); rows of no modality there give zeros. yt is deallocated."""
-    yv = ttnn.multiply(_text_part(y, seq), seq.text_masks[0], dtype=y.dtype)
+    yv = ttnn.multiply(_text_part(y, seq), seq.text_masks[VIDEO], dtype=y.dtype)
     comb = ttnn.add(yv, yt)
     for t in (yv, yt):
         ttnn.deallocate(t)
-    tiles = BLOCK // TILE
-    starts = [a // TILE for a, _ in seq.text_rows]
-    for j in range(0, len(starts), 2):
-        pair = starts[j : j + 2]
-        src = ttnn.slice(comb, [0, 0, j * BLOCK, 0], [1, 1, (j + len(pair)) * BLOCK, comb.shape[-1]])
-        patch_rows(y, src, tiles, pair[0], pair[-1])
-        ttnn.deallocate(src)
+    patch_row_blocks(y, comb, [a // TILE for a, _ in seq.text_rows], BLOCK // TILE)
     ttnn.deallocate(comb)
+
+
+def _patch_text_heads(y: ttnn.Tensor, yt: ttnn.Tensor, seq: RefinerSequence) -> None:
+    """In place, y [1, H, R, D]'s text-block rows of each head = yt [1, H, text rows, D] (`_text_part` order); yt is
+    deallocated."""
+    rt = y.padded_shape[-2] // TILE
+    starts = [h * rt + a // TILE for h in range(y.shape[1]) for a, _ in seq.text_rows]
+    patch_row_blocks(y, yt, starts, BLOCK // TILE)
+    ttnn.deallocate(yt)
 
 
 def _col_text(lin: MagiLinear, y: ttnn.Tensor, xt: ttnn.Tensor, seq: RefinerSequence, *, glu: bool = False) -> None:
@@ -222,12 +232,16 @@ class RefinerAttention(Module):
         """q_h [1, hq, R, D], k_h / v_h [1, hkv, R, D] bf16 (raw projections, this device's heads, its shard's rows)
         -> attention [1, hq, R, D] bf16: q / k norm + RoPE, window attention."""
         rope = seq.rope
-        if self.num_modality == 1:
-            q, k = qk_norm_rope(q_h, k_h, self.q_norm._weight_bcast(), self.k_norm._weight_bcast(), rope.cos,
-                                rope.sin_s, eps=self.q_norm.eps, half=rope.half)  # fmt: skip
-        else:
-            q = rope.apply(self.q_norm.exact(q_h, seq.head_masks))
-            k = rope.apply(self.k_norm.exact(k_h, seq.head_masks))
+        q, k = qk_norm_rope(q_h, k_h, _video_bcast(self.q_norm), _video_bcast(self.k_norm), rope.cos, rope.sin_s,
+                            eps=self.q_norm.eps, half=rope.half)  # fmt: skip
+        if self.num_modality > 1:  # the text blocks' rows again with each row's modality weight
+            for norm, x, y in ((self.q_norm, q_h, q), (self.k_norm, k_h, k)):
+                xt = _text_part(x, seq)
+                xn = norm.exact(xt, seq.text_masks)
+                ttnn.deallocate(xt)
+                yt = seq.text_rope.apply(xn)
+                ttnn.deallocate(xn)
+                _patch_text_heads(y, yt, seq)
         ttnn.deallocate(q_h)
         ttnn.deallocate(k_h)
         v = v_h
@@ -381,7 +395,8 @@ class RefinerSequence:
             get_coords(self.video_thw, self.video_thw)[self.video_order],
             get_coords((n_text, 1, 1), (1, 1, 1), offset_thw=(-n_text, 0, 0)),
         ])  # fmt: skip
-        self.rope = PartialRope(self.to_rows(fourier_rope_table(self.coords, HEAD_DIM, rope_bands)), HEAD_DIM, layout)
+        table = self.to_rows(fourier_rope_table(self.coords, HEAD_DIM, rope_bands))
+        self.rope = PartialRope(table, HEAD_DIM, layout)
         modality = torch.tensor([0] * self.n_video + [2] * n_text)
         row_modality = torch.full((self.rows.padded_len,), -1)
         row_modality[real] = modality[self.row_token]
@@ -391,10 +406,12 @@ class RefinerSequence:
         part = self.rows.padded_len // (layout.sp * layout.tp)  # a shard's rows per TP part
         self.text_rows = [(p * part + b * BLOCK, p * part + (b + 1) * BLOCK) for p in range(layout.tp)
                           for b in self.rows.tail_local]  # fmt: skip
-        # the video and text masks of those rows (`_text_part` of head_masks)
+        # those rows' modality masks and RoPE tables (`_text_part` of head_masks and rope)
         rows = torch.cat([torch.arange(a, b) for a, b in self.text_rows])
         local = row_modality.view(layout.sp, -1)[:, rows].reshape(1, 1, -1, 1)
-        self.text_masks = [layout.rows((local == m).float(), dtype=ttnn.float32) for m in (VIDEO, TEXT)]
+        self.text_masks = [layout.rows((local == m).float(), dtype=ttnn.float32) for m in range(3)]
+        self.text_rope = PartialRope(table.view(layout.sp, -1, table.shape[-1])[:, rows].reshape(-1, table.shape[-1]),
+                                     HEAD_DIM, layout)  # fmt: skip
         self._video_maps = None
 
     def to_rows(self, x: torch.Tensor) -> torch.Tensor:

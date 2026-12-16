@@ -5,6 +5,8 @@
 // eltwise_kernel.patch_rows: copies the tiles of src [.., Rs, C] (row-tiles 0 .. N0-1 to dst row-tiles D0 ..,
 // row-tiles N0 .. to D1 ..) into an existing dst [.., Rd, C] in place (same dtype, tiled, interleaved). Per position
 // p = rt * Ct + c of src (dealt over the cores as _plan). Data movement only, one RISC.
+// ROW_BLOCK_TILES (eltwise_kernel.patch_row_blocks): src row-tile rt to dst row-tile
+// ROW_BLOCK_STARTS[rt / ROW_BLOCK_TILES] + rt % ROW_BLOCK_TILES instead (N0, D0, D1 unused).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -43,7 +45,12 @@ void kernel_main() {
             const uint32_t p = p0 + i;
             const uint32_t rt = p / Ct;
             const uint32_t c = p - rt * Ct;
+#ifdef ROW_BLOCK_TILES
+            constexpr uint32_t starts[] = {ROW_BLOCK_STARTS};
+            const uint32_t drt = starts[rt / ROW_BLOCK_TILES] + rt % ROW_BLOCK_TILES;
+#else
             const uint32_t drt = rt < N0 ? D0 + rt : D1 + (rt - N0);
+#endif
             noc.async_write(cbuf, s_dst, page, {.offset_bytes = i * page}, {.page_id = drt * Ct + c});
         }
         noc.async_write_barrier();

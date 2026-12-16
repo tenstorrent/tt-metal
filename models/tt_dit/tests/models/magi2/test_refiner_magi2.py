@@ -368,4 +368,6 @@ def test_mm_linear(mesh_device):
         got, exp = (torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(o)]) for o in (y, want))
         assert not got[none].any(), name
         for label, sel in (("video", video), ("text", text)):
-            check(f"mm_linear {name} {label} rows", got[sel], exp[sel], pcc=0.99999, rmse=0.002)
+            # the fused matmul + reduce-scatter rounds its partial sums differently: within bf16's 0.4 %
+            rmse = 0.004 if name in ("proj", "down") and label == "video" else 0.002
+            check(f"mm_linear {name} {label} rows", got[sel], exp[sel], pcc=0.99999, rmse=rmse)

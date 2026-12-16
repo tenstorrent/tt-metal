@@ -10,7 +10,7 @@ arithmetic as the ttnn ops they replace:
 - `rope_apply`: PartialRope.apply, the rotation built in the reader from x's own tiles.
 - `mask_kcat`: MagiLinear's K-concatenated input concat([x * m_k for k], -1) with 0/1 row masks: x where the row is
   of modality k, zeros elsewhere (data movement only); `moe_kcat` the MoE layer's output-linear input.
-- `patch_rows`: row-tiles of one tensor written over another's in place.
+- `patch_rows` / `patch_row_blocks`: row-tiles of one tensor written over another's in place.
 
 Mixed row-tiles (rows of several modalities, at the audio / text boundaries) are built from row runs by NoC copies
 (row_runs.hpp). Work unit: one (row-tile, column-tile) position, dealt over the compute grid as mhc_mix (`_plan`).
@@ -18,6 +18,7 @@ Mixed row-tiles (rows of several modalities, at the audio / text boundaries) are
 
 from __future__ import annotations
 
+import math
 import os
 import zlib
 
@@ -328,15 +329,28 @@ def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor], rows=None) -> ttnn.Tenso
 def patch_rows(dst: ttnn.Tensor, src: ttnn.Tensor, n0: int, d0: int, d1: int) -> ttnn.Tensor:
     """In place, dst's row-tiles d0 .. d0 + n0 - 1 = src's row-tiles 0 .. n0 - 1 and dst's row-tiles d1 .. =
     src's row-tiles n0 .. (both [1, 1, R, C], same dtype, tiled, interleaved, same C). Returns dst."""
+    return _patch(dst, src, (n0, d0, d1), [])
+
+
+def patch_row_blocks(dst: ttnn.Tensor, src: ttnn.Tensor, starts: list[int], block: int) -> ttnn.Tensor:
+    """In place, src's row-tile blocks of `block` row-tiles (block i: row-tiles i * block ...) over dst's row-tiles
+    starts[i] ... (row-tiles counted over all leading dims, e.g. head h's row-tile r of [1, H, R, C] is h * R / 32 +
+    r; same dtype and C, tiled, interleaved; len(starts) * block = src's row-tiles). Returns dst."""
+    assert len(starts) * block * TILE * src.padded_shape[-1] == math.prod(src.padded_shape), (starts, block, src.shape)
+    return _patch(dst, src, (0, 0, 0), [("ROW_BLOCK_TILES", str(block)),
+                                         ("ROW_BLOCK_STARTS", ",".join(str(s) for s in starts))])  # fmt: skip
+
+
+def _patch(dst: ttnn.Tensor, src: ttnn.Tensor, ranges: tuple[int, int, int], defines: list) -> ttnn.Tensor:
     assert src.dtype == dst.dtype and src.layout == ttnn.TILE_LAYOUT and dst.layout == ttnn.TILE_LAYOUT
     assert not src.memory_config().is_sharded() and not dst.memory_config().is_sharded()
     C = dst.padded_shape[-1]
-    assert src.padded_shape[-1] == C and list(src.padded_shape)[:2] == [1, 1] and list(dst.padded_shape)[:2] == [1, 1]
-    ct, rts = C // TILE, src.padded_shape[-2] // TILE
+    assert src.padded_shape[-1] == C
+    ct, rts = C // TILE, math.prod(src.padded_shape) // (C * TILE)  # row-tiles over all leading dims
     page = {ttnn.bfloat16: BF16_TILE, ttnn.float32: F32_TILE}[dst.dtype]
     device = dst.device()
     batch = 8
-    key = ("patch_rows", id(device), ct, rts, n0, d0, d1, str(dst.dtype)) + tuple(
+    key = ("patch_rows", id(device), ct, rts, *ranges, str(dst.dtype), tuple(defines)) + tuple(
         t.memory_config().buffer_type for t in [src, dst]
     )
     hit = _PROGRAMS.get(key)
@@ -344,9 +358,9 @@ def patch_rows(dst: ttnn.Tensor, src: ttnn.Tensor, n0: int, d0: int, d1: int) ->
         grid = device.compute_with_storage_grid_size()
         total = rts * ct
         _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid)
+        wd = _work_defines(total, grid) + defines
         cbs = [_cb(cores, KC_RAW, batch, dst.dtype, page)]
-        ct_args = [KC_RAW, ct, n0, d0, d1, batch]
+        ct_args = [KC_RAW, ct, *ranges, batch]
         for t in (src, dst):
             ct_args += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         kernels = [
