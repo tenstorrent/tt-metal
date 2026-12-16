@@ -59,7 +59,7 @@ followups = [
     },
     {
         "title": "ErosMax plain fast first + last 10 s: forwards 5.80 s and decode 1.19-1.24 s are device time: no host cut on record",
-        "kind": "code",
+        "kind": "work",
         "spec": "Left to 8.0 s after task 1965 and task 1962, for the ranking, not a ready change. Forwards: 5.80 s a clip with the switch on (3 x 0.67 s small + 2 x 1.91 s full); each 1 % is 0.058 s; no host part is left in them beyond the noise draw (0.03-0.045 s, already drawn beside the forward). Decode: 1.19-1.24 s, device-bound in task 1954's profile (dispatch 0.52 s, joining 0.01 s, 0.58 s waiting on the read-back threads); estimate 0 to 0.1 s from the host side. On the quiet-host base the clip stands at about 8.08 s with the switch on, so 0.08 s is left to 8.0 s: the encodes follow-up or the stage hand-over follow-up would cover it; start a device-time task here only if those do not.",
     },
     {
