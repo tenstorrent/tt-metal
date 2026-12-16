@@ -211,15 +211,30 @@ def estimate_prefill_peak_intermediate_bytes(
         retained_outer_tiles + 3 * num_experts * _tiles(expert_chunk_tokens, intermediate_per_device)
     ) * activation_tile_bytes
 
-    # MoE down peak: retained outer buffers + all down_input_list splits + active down output
-    # (+ reduced accumulator when expert_chunk_tokens > eff_split).
+    # MoE down peak (two sub-stages, both after hidden_states_4D of the current chunk is freed):
+    # 1. During down sparse_matmul: remaining outer buffers + all down_input_list splits +
+    #    active down output (+ reduced accumulator when expert_chunk_tokens > eff_split).
+    #    Routing weights remain compact [seq_len, E] (already counted in retained_outer_tiles).
+    # 2. During apply_routing_weights (after down_input_split is freed): remaining down_input_list
+    #    splits + active down output + padded [1, E, eff_split, 1] -> [1, E, ceil32(eff_split), 32]
+    #    routing buffer.
     eff_split = min(expert_chunk_tokens, down_split_tokens)
+    down_retained_outer_tiles = retained_outer_tiles - _tiles(expert_chunk_tokens, hidden_size)
     down_acc_tiles = _tiles(expert_chunk_tokens, hidden_size) if expert_chunk_tokens > eff_split else 0
-    moe_down_bytes = (
-        retained_outer_tiles
+    down_matmul_tiles = (
+        down_retained_outer_tiles
         + down_acc_tiles
         + num_experts * (_tiles(expert_chunk_tokens, intermediate_per_device) + _tiles(eff_split, hidden_size))
-    ) * activation_tile_bytes
+    )
+    remaining_down_input_tokens = max(0, expert_chunk_tokens - eff_split)
+    padded_routing_split_tiles = num_experts * _tiles(eff_split, 1)
+    down_routing_tiles = (
+        down_retained_outer_tiles
+        + down_acc_tiles
+        + padded_routing_split_tiles
+        + num_experts * (_tiles(remaining_down_input_tokens, intermediate_per_device) + _tiles(eff_split, hidden_size))
+    )
+    moe_down_bytes = max(down_matmul_tiles, down_routing_tiles) * activation_tile_bytes
 
     return {
         "attention_bytes": attn_bytes,
@@ -405,7 +420,9 @@ def _process_prefill_chunk(
     # Note: reshape returns a view - do not deallocate original
     down_input = ttnn.reshape(down_input, (1, config.num_experts, seq_len, weights.intermediate_size_per_device))
 
-    # Update routing weights and sparsity for down projection
+    # Update routing weights and sparsity for down projection (keep compact [seq_len, E] until
+    # after down_input_split is freed so the tile-padded [1, E, split, 32] routing tensor never
+    # coexists with down_input_split + down output).
     num_experts_per_tok = config.num_experts // ep
     prefill_sparsity_reshaped = ttnn.reshape(prefill_sparsity, (1, config.num_experts))
     routing_weights = ttnn.mul(
@@ -413,10 +430,6 @@ def _process_prefill_chunk(
         prefill_sparsity_reshaped,
         output_tensor=routing_weights,
     )
-
-    # Note: permute/reshape operations return views - do not deallocate originals
-    routing_weights = ttnn.permute(routing_weights, (1, 0))
-    routing_weights = ttnn.reshape(routing_weights, (batch_size, config.num_experts, seq_len, 1))
 
     # Process down projection in splits if needed
     split_size = resolve_expert_down_split_size(
@@ -431,7 +444,7 @@ def _process_prefill_chunk(
     if seq_len > split_size:
         down_input_list = ttnn.split(down_input, split_size, dim=2)
         down_input.deallocate(True)
-        routing_weights_list = ttnn.split(routing_weights, split_size, dim=2)
+        routing_weights_list = ttnn.split(routing_weights, split_size, dim=0)
         routing_weights.deallocate(True)
     else:
         down_input_list = [down_input]
@@ -470,12 +483,16 @@ def _process_prefill_chunk(
         if use_routed:
             down_sparsity.deallocate(True)
 
-        # Apply bias and routing weights
+        # Apply bias and routing weights (expand [split_seq_len, E] -> [1, E, split_seq_len, 1] only now)
         # Note: reshape returns a view - do not deallocate original
         next_states = ttnn.reshape(down, (batch_size, config.num_experts, split_seq_len, config.hidden_size))
         bias_transposed = ttnn.transpose(weights.down_proj_bias, 1, 0)
         next_states = ttnn.add(next_states, bias_transposed, output_tensor=next_states)
-        next_states = apply_routing_weights(next_states, routing_weights_list[i])
+        rw_split = ttnn.permute(routing_weights_list[i], (1, 0))
+        routing_weights_list[i].deallocate(True)
+        rw_split = ttnn.reshape(rw_split, (batch_size, config.num_experts, split_seq_len, 1))
+        next_states = apply_routing_weights(next_states, rw_split)
+        rw_split.deallocate(True)
 
         # Reduce across experts
         next_states_reduced = reduce_experts(next_states)
@@ -489,7 +506,6 @@ def _process_prefill_chunk(
             next_states_reduced_acc.deallocate(True)
             next_states_reduced.deallocate(True)
             next_states_reduced_acc = next_states_concat
-        routing_weights_list[i].deallocate(True)
 
     if group_sum is not None:
         group_sum.deallocate(True)

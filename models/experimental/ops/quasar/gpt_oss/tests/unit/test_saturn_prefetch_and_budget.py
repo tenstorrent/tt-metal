@@ -557,6 +557,9 @@ def test_saturn_prefill_37mib_intermediate_budget(monkeypatch):
         )
         assert budget["attention_bytes"] < 15 * _MIB
         assert budget["peak_bytes"] <= saturn_l1_l3_budget
+        # Verify the down-routing stage (which explicitly counts the tile-padded [1, E, split, 32]
+        # routing buffer after down_input_split is freed) also stays within budget.
+        assert budget["moe_down_bytes"] <= saturn_l1_l3_budget
 
     # Realistic lifetime accounting: with retained 1K outer input + residual + 3x gate buffers,
     # 128-token BF16 chunks and 256-token MXFP8 chunks both exceed 37 MiB.
