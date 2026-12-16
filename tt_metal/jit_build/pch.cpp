@@ -4,6 +4,7 @@
 
 #include "pch.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -50,16 +51,30 @@ void write_pch_checksum(
             hasher.update(static_cast<uint64_t>(bytes.size()));
             hasher.update(bytes.data(), bytes.size());
         }
+        const std::string checksum = fmt::format("{:016x}\n", hasher.digest());
         std::ofstream sum_file(sum_temp);
-        sum_file << fmt::format("{:016x}\n", hasher.digest());
+        sum_file << checksum;
         sum_file.close();
         if (sum_file.fail()) {
             throw std::runtime_error("cannot write " + sum_temp.string());
         }
-        fs::rename(sum_temp, sum, ec);
+        // Concurrent processes build the same PCH, and ccache won't store a compile whose .sum
+        // changes while it runs. So the .sum is linked into place, never replaced unless it
+        // holds a different checksum.
+        fs::create_hard_link(sum_temp, sum, ec);
+        if (ec == std::errc::file_exists) {
+            const auto existing = utils::read_file_bytes(sum.string());
+            ec.clear();
+            if (!std::equal(existing.begin(), existing.end(), checksum.begin(), checksum.end())) {
+                fs::rename(sum_temp, sum, ec);
+            }
+        } else if (ec) {  // no hard links on this filesystem
+            fs::rename(sum_temp, sum, ec);
+        }
         if (ec) {
             throw std::runtime_error("cannot publish " + sum.string() + ": " + ec.message());
         }
+        fs::remove(sum_temp, ec);
     } catch (const std::exception& e) {
         fs::remove(sum_temp, ec);
         log_warning(

@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "jit_build/jit_build_utils.hpp"
@@ -181,8 +182,22 @@ printf '%s: %s %s\n' "$out" "$header" ")" +
     EXPECT_FALSE(read(root_ / "first.sum").empty());
     EXPECT_EQ(read(root_ / "first.sum"), read(root_ / "rebuilt.sum"));
 
+    // Another process rebuilding the .gch must not replace a .sum that already holds the
+    // same checksum: ccache won't store a compile whose .sum changes while it runs.
+    const auto sum_path = read(root_ / "rebuilt.path") + ".gch.sum";
+    const auto inode = [](const std::string& path) {
+        struct stat st{};
+        return stat(path.c_str(), &st) == 0 ? st.st_ino : 0;
+    };
+    const auto sum_inode = inode(sum_path);
+    std::filesystem::remove(read(root_ / "rebuilt.path") + ".gch");
+    ASSERT_EXIT(build_in_child("again"), ::testing::ExitedWithCode(0), "");
+    EXPECT_NE(sum_inode, 0u);
+    EXPECT_EQ(inode(sum_path), sum_inode);
+
+    // A changed toolchain header keeps the PCH key but changes the .sum.
     write(toolchain_header, "// version two\n");
-    std::filesystem::remove_all(pch_root);
+    std::filesystem::remove(read(root_ / "rebuilt.path") + ".gch");
     ASSERT_EXIT(build_in_child("new_header"), ::testing::ExitedWithCode(0), "");
     EXPECT_EQ(read(root_ / "first.path"), read(root_ / "new_header.path"));
     EXPECT_FALSE(read(root_ / "new_header.sum").empty());
