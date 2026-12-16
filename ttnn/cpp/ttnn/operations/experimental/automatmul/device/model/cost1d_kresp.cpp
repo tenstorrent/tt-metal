@@ -6,6 +6,20 @@
 // door, the coupled doors' active flows drawn by bytes (KRESP_SAMPLES states from CPython's random.Random(1):
 // MT19937 seeded by init_by_array([1]), random() = genrand_res53, choices() = bisect_right over the accumulated
 // weights). Kept apart from cost1d.cpp: it is to be replaced by an analytic form.
+//
+// What it prices: a factor >= 1 per DRAM door whose strip-read responses share a NoC link with another door's (doors
+// with private routes: no entry, factor 1). cost1d::ch_time_us multiplies that bank's channel time by it.
+// Structure: each bank is a channel pseudo-link of cap = bytes / (bytes / chb + requests x req_occ) (B per AICLK cycle,
+// chb = noc::CH_GBPS / f); each NoC link carries LINK_B. A door streams K_RESP = 2 responses at a time (N14), so per
+// sampled state the active flows are K_RESP per coupled door, drawn by bytes; that state's port-fair rates come from
+// pf_solve (noc::portfair's per-port iteration on the reduced constraints, N12 / N15). A flow's door time is its
+// bytes x E[1 / rate] over the states it is active in; the factor = (sum over the door's flows) / K_RESP / the door's
+// alone time t[b], floored at 1.
+// Units: AICLK cycles and B per cycle; the clock enters only through chb (evaluated on kresp_clock's 0.1 GHz grid).
+// Provenance: K_RESP and the form are N14's stamps (DESIGN §2.18 N14: per-door block times within the measured spread
+// on near layouts, still 9-12 % light on blind's gating door, §4 N14-2). The Monte Carlo over 32 seeded draws by bytes
+// is a modelling / numerics choice, not a fit. P7 (§2.38) offers a deterministic round-robin form (KRESP=rr), not the
+// default. P8 (§2.39 step a1) builds the clock-free part once per layout.
 
 #include "cost1d.hpp"
 #include "clock.hpp"
@@ -28,6 +42,8 @@ namespace ttnn::experimental::prim::automatmul::cost1d {
 namespace {
 
 // P7: AMM_DEBUG KRESP=rr prices the doors by the round-robin order (door_kresp_impl); default: the Monte Carlo
+// Debug hook KRESP (_debug.py): "rr" selects the deterministic round-robin door order; default the sampled form
+// (DESIGN §2.38; A / B only). Read once per debug::set generation, per thread
 bool kresp_rr() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = false;
@@ -467,6 +483,7 @@ std::vector<std::pair<int, double>> door_kresp_impl(const KPrep& P, std::optiona
     const double chb = f ? noc::ch_bclk(*f) : DOOR_REF_BCLK;
     const auto& flows = P.flows;
     std::array<double, 8> cap{}, t{};
+    // each bank's channel pseudo-link (its bytes over bytes / chb + requests x req_occ) and its time alone
     for (int b : P.banks) {
         const double bb = double(P.bank_b[b]), bq = double(P.bank_q[b]);
         cap[b] = bb / (bb / chb + bq * req_occ(bb / bq, chb));
@@ -566,6 +583,8 @@ std::vector<std::pair<int, double>> door_kresp_impl(const KPrep& P, std::optiona
 
 }  // namespace
 
+// the program's clock rounded to the KRESP_F_STEP grid within [F_MIN, F_MAX] (N15: the channel moves 63.3 GB/s at any
+// clock, so a door offers more B per AICLK cycle at a lower clock; DESIGN §2.18 N15)
 double kresp_clock(double f) {
     const double g = std::nearbyint(f / KRESP_F_STEP) * KRESP_F_STEP;  // round half to even, as Python's round
     return cost::py_round(std::min(std::max(g, clk::F_MIN), clk::F_MAX), 3);

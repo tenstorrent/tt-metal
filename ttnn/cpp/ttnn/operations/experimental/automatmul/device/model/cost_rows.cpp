@@ -3,6 +3,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Port of _cost_bands.rows_estimate (the ROWS model; default switches ROWS_NOC, WDIST_RD, ROWS_L1_AGG off since QKV; act_ra() = 1).
+//
+// ROWS (DESIGN §2.6; §2.18 N4, L1, QKV): every core reads its own activation rows (astream_out, NoC0; the top n1_rows
+// NoC rows on NoC1) and computes rows x N against a resident weight that one wdist sender per grid rectangle reads and
+// multicasts once. Estimate at AICLK f, in us: a core's activation ends at the first-page latency + max(its page issue,
+// its busiest link's bytes at 64 B/clk, the all-core channel cap ROWS_DRAM_GBPS); the weight at max over rectangles of
+// wdist's first response + its multicast (per block reads + multicast, wdist_cycles). A core computes after both (only
+// the last K block's compute is after the data: kb / Kt of it, an overlap assumption); a spill core (rows x N > 8
+// tiles) also waits for its first KCB window behind the start-up burst (processor sharing at the aggregate rate, DESIGN
+// §2.18 L1). Output: each core's write issue, or the DRAM output at 8 x CH_GBPS after the first core (the read channel
+// rate; an assumption, CONSTANTS_REGISTER), + the write barrier; T = ROWS_FIXED_US + end (the old fitted fixed term,
+// cost_bands_internal.hpp). The clock: clk::solve_clock on the activity (busy cycles + 0.022 / DRAM byte + 0.011 / NoC
+// byte) / T, tolerance 1e-3 GHz (DESIGN §1.8). Closed form: maxima and sums over cores and rectangles.
 
 #include "cost_bands.hpp"
 #include "cost_bands_internal.hpp"
@@ -20,6 +32,8 @@
 namespace ttnn::experimental::prim::automatmul::cost {
 
 // (QKV) ROWS weight distribution per grid rectangle, in cycles after the first strip row's response (_cost_bands.wdist_cycles)
+// L1 input: per block, ns x kb strip-row reads at C_WDIST_RD_L1 + the linked multicast (with MC_RECV_SLOW); DRAM input:
+// C_WDIST_RD per read (which already holds the multicast, QKV-3) + the block's flits + MC_FIX + MC_HOP H.
 double wdist_cycles(int64_t ns, int64_t kb, int64_t NB, double blk_b, int64_t D, double Hh, bool in_l1) {
     const int64_t npk = std::max<int64_t>(1, (int64_t(blk_b) + C::PKT - 1) / C::PKT);
     const double mc = C::MC_RECV_SLOW * blk_b / 64.0 + C::MC_FIX + C::MC_HOP * Hh +
@@ -32,6 +46,8 @@ double wdist_cycles(int64_t ns, int64_t kb, int64_t NB, double blk_b, int64_t D,
 }
 
 namespace {
+// astream_out's read-ahead in ROWS: one chunk (ROWS passes its own ACT_RA, DESIGN §2.18 R1; QKV measured with 1). A
+// constant here: no hook is read in C++.
 constexpr uint32_t ACT_RA = 1;  // _rowsmode.act_ra() (debug hook ROWS_RA unset)
 using RLink = std::tuple<XY, XY, int>;
 }  // namespace
@@ -116,6 +132,8 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
     {  // ROWS_NOC
         const double cpg = in_l1 ? C::C_PG_ISSUE_L1 : C::C_PG_ISSUE_DRAM;
         std::vector<XY> l1_srcs;
+        // L1 input's first-page latency: the mean lone read over every 7th core as sources (a sample, as the Python's
+        // cores[::7]; the stride has no recorded reason)
         for (size_t i = 0; i < cores.size(); i += 7) {
             l1_srcs.push_back(die.ph(cores[i]));
         }
@@ -144,11 +162,14 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
             nsr += st.w > 0 ? 1 : 0;
         }
         nsr = std::max<int64_t>(1, nsr);
+        // wdist's request: one strip row of a block (weight bytes / (blocks x strips x kb)), at least 64 B
         const int64_t rq = std::max<int64_t>(64, wb / std::max<int64_t>(1, NB * nsr * kb));
         for (const auto& r : rects) {
             const XY sd = die.ph(r.cores.back());
             double s = 0;
             for (const auto& d : noc::EP_NOC1) {
+                // 36.0: the issue cycles passed for wdist's first read. PROVENANCE UNKNOWN (no comment in the Python;
+                // it equals noc::c_iss("in0_tt")).
                 s += noc::lat_read(1, sd, d, double(rq), true, 36.0);
             }
             wlat_cyc[r.cores.back()] = s / 8;
@@ -170,6 +191,9 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
             link_us[l] = v / (C::EP_B_PER_CLK * fk);
         }
         const double agg = std::min(C::ROWS_DRAM_GBPS, 8 * C::EP_B_PER_CLK * f) * 1e3;
+        // all-core channel bound: activation + twice the weight bytes at min(ROWS_DRAM_GBPS, 8 x 64 B x f). The factor
+        // 2 on the weight: PROVENANCE UNKNOWN (CONSTANTS_REGISTER: unexplained, likely the two wdist senders each
+        // reading the whole weight, DESIGN §2.6).
         const double t_ch = double(tot_act + wb * 2) / agg;
         const double t_ch_l1 = C::ROWS_L1_AGG ? double(tot_act) / agg : 0.0;  // QKV: off
         const double lat = us(lat_cyc);
@@ -184,6 +208,8 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                 t_link = first ? link_us.at(l) : std::max(t_link, link_us.at(l));
                 first = false;
             }
+            // a core's activation: first page + the slowest of its page issue (C_PG_ISSUE per page + C_ROW_ISSUE per
+            // row and block, N4), its busiest link (fair share at 64 B/clk) and the channel cap
             act_end[cc] = lat + std::max({t_issue, t_link, in_l1 ? t_ch_l1 : t_ch});
             act_vals.push_back(act_end[cc]);
         }
@@ -193,6 +219,8 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
             const double span = std::abs((a.first - b.first) + (a.second - b.second));
             const int64_t n = std::max<int64_t>(1, (wb + C::PKT - 1) / C::PKT);
             const double wl = us(wlat_cyc.at(r.cores.back()));
+            // the weight multicast alone: flits + per packet MC_FIX + MC_HOP span, + per block the count word (one flit
+            // + MC_FIX + MC_HOP span), unlinked (NOC-19)
             t_w = std::max(t_w, wl + us(double(wb) / 64.0 + n * (C::MC_FIX + C::MC_HOP * span) +
                                         NB * (1 + C::MC_FIX + C::MC_HOP * span)));
             // WDIST_RD (QKV: wdist_cycles; L1 input: C_WDIST_RD_L1 reads + the linked multicast)
@@ -207,6 +235,8 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
             tot_b[cc] = rows[cc] * Kt * page;
             sburst += burst[cc];
         }
+        // wdist's first KCB window: behind the start-up burst at the aggregate rate, then KCB blocks at its block
+        // period (DESIGN §2.18 L1)
         const double w_first = std::min(t_w, double(sburst) / agg_b + t_w / double(NB) * double(sh->KCB));
         double busy = 0.0;
         std::vector<std::pair<Core, double>> ends;
@@ -216,6 +246,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
             if (!n) {
                 continue;
             }
+            // 8 tiles: the full-sync Dst (spill to fp32 partials beyond it)
             const bool spill = n * Nt > 8;
             uint32_t sbh, sbw;
             {  // _rowsmode.subs
@@ -240,12 +271,15 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
             }
             busy += cyc;
             cyc += hw::act_tail_cycles(epi.act, n * Nt, M, 32);
+            // only the last K block's compute after the data (an overlap assumption, CONSTANTS_REGISTER [A])
             double t = std::max(act_end[cc], t_w) + us(cyc) * (double(kb) / double(Kt));
             if (spill) {
                 double s = 0;
                 for (const auto& j : cores) {
                     s += double(std::min(tot_b[j], burst[cc]));
                 }
+                // the core's burst completes at lat + sum_j min(B_j, B_i) / agg (processor sharing; DESIGN §2.18 L1:
+                // 2-row core 38.6 us priced, ~38 measured)
                 const double t_b = lat + s / agg_b;
                 t = std::max(std::max(act_end[cc], t_w) + us(cyc) * (double(sh->KCB * kb) / double(Kt)),
                              std::max(t_b, w_first) + us(cyc));
@@ -257,6 +291,8 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
         for (const auto& [cc, t] : ends) {
             t_first = std::min(t_first, t);
         }
+        // DRAM output at the read channel rate x 8 from the first core's end: an assumption (CONSTANTS_REGISTER §6:
+        // writes priced at the read rate)
         const double t_out = out_l1 ? 0.0 : tot_out / (8 * C::CH_GBPS * 1e3);
         double end = 0;
         bool first = true;
@@ -292,6 +328,7 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
                           (d.busy_cyc + C::DRAM_CYC_PER_B * d.dram_bytes + C::NOC_CYC_PER_B * d.noc_bytes) / (T * 1e3),
                           d16);
     };
+    // TDP clock fixed point (DESIGN §2.0 Clock); each run is one closed-form pass
     auto r = clk::solve_clock<RowsDetail>(run, act, C::F_MAX, 1e-3);
     r.state.clk = r.f;
     return std::make_pair(r.T, r.state);

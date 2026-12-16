@@ -5,6 +5,9 @@
 // Port of _mode1d's dispatch terms (TRC, replacing N16's fitted replay share): n_rects (the rectangles _hw.rects_crs
 // makes of a core list), kernel_ranges, dispatch_rects (config destinations / kernel groups of program_1d) and
 // dispatch_terms. The 1D price is max(period, in-replay dispatch); the binaries and replay terms are reported.
+// Counts only (no constant here): the program's config destinations and kernel groups from its core rectangles; the
+// cycles per rectangle and the replay terms are dispatch::terms' (dispatch.cpp). DESIGN §2.5 (N16 -> TRC), §2.27 (FLR:
+// the period's floor is the dispatch with binaries)
 
 #include "cost1d.hpp"
 
@@ -85,6 +88,7 @@ std::pair<int64_t, int64_t> dispatch_rects(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner) {
     std::optional<Layout> keep;
     const auto& lay = need(geo, Nt, pcn, w_tb, segs, place, corner, keep);
+    // kernel groups: 1 + the rectangles of the cores other than the sender; config destinations: one more
     const int64_t n_kg = 1 + n_rects(others_of(lay));
     return {n_kg + 1, n_kg};
 }

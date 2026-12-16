@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
+//
+// The call path's decisions (call_path.hpp): route, CB room, and the conversion terms around the planner's price.
+// DESIGN §2.1, §2.7, §2.22.
 
 #include "call_path.hpp"
 

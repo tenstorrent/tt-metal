@@ -5,6 +5,36 @@
 // Port of _cost_bands.simulate / lower_bound / estimate_plan (the engine model), default switches only (see
 // cost_bands.hpp). The Python closures become members of Sim; their lazy, recursive evaluation order is kept (it decides
 // what a look-ahead sees: a compute not simulated yet reads as None).
+//
+// What it prices: one BANDS program (cost_bands.hpp) at a given AICLK f (Sim::run, one pass), its lower bound, its
+// launch floor and its estimate at the TDP clock (estimate_plan). DESIGN §2.3 (Cost model), §2.18 (N2-N16, R1, BSM,
+// BSM2), §2.25 (ISR), §2.38-2.39 (P7 / P8).
+//
+// Order of one pass (Sim::run): setup -> chains -> tails.
+// - Setup: each bank's channel rate and bytes (channel_rates: the measured merge rule R over the weight responses'
+//   routes, request-size efficiency, the door floor T_RESP_MIN, ISR-6 credit stalls), the hot-link stretch, each
+//   reader's port phases (BANK_PORT_RR) capped by its issue loop, its first-response latency (l_first, WLAT_NOC),
+//   identical readers merged into one representative per class (exact), the multicast resources and conflict sets.
+//
+// - Chains (Sim::closed, the default since P7, DESIGN §2.38 step 2): each stream is a line, first arrival plus a
+//   period. Weight block b of a reader class arrives at max(fluid finish of b blocks over the port phases, the
+//   DEPTH-in-flight latency line); forward rounds (P >= 2) per round; activation chunk ci of a group at A0 + ci lam,
+//   lam the slowest of its multicast, its shared resource, the senders' landing, the sender loop and the ring credits.
+//   A member's compute end is max_j (arrival X_j + the compute of windows j..last), evaluated at the step points of the
+//   arrival lines, plus the ring-slot loop. The loops in closed() run over reader classes, forward rounds, groups and
+//   candidate windows: no per-request or per-cycle simulation. Debug hook BANDS_SIM=1 restores the per-block
+//   recurrences (weight_block, forward, ring_iter / res_iter, mc_send, the compute loop) as the offline reference.
+//
+// - Tails: K-split partial exchange, the epilogue (pack / copy-out / bias / activation), the write phase (DRAM: busiest
+//   link or door of the writes' routes x the door's per-page time; L1 sharded: per-link queue; L1 interleaved:
+//   aggregate cap), each member's own write issue, the write barrier. end = max over members.
+//
+// Max vs sum: every arrival is a max over the mechanisms that can gate it (a stream is as slow as its slowest
+// resource); serial work on one RISC or one compute thread is summed (issue + landing + pre + multicast on the sender,
+// compute behind the latest arrival, epilogue after compute). Units: times in us (us(c) = c / (f x 1e3)); costs in
+// AICLK cycles; channel rates ch_b in GB/s (x 1e3 = B per us). The clock enters through us() and the channel cap
+// EP_B_PER_CLK x f; estimate_plan iterates f (clk::solve_clock) on the activity of each pass, lower_bound uses
+// clk::fixed_clock (or bisection).
 
 #include "cost_bands.hpp"
 #include "cost1d.hpp"  // n_rects
@@ -43,6 +73,9 @@ std::vector<std::pair<Core, std::vector<std::pair<uint32_t, double>>>> out_banks
     const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
     const bool pair = hw::is_pair(epi.act);
     const uint32_t th = pl.th;
+    // Output page bytes per tile row: th rows x 32 columns x 2 B (x out_scale for the dtype); a SwiGLU pair writes half
+    // the columns at twice the bytes; ROWS_HALF (16-row tiles in 32-row pages) writes full pages of which half is
+    // zeros.
     const bool half32 = epi.half32 && th == 16;
     double obytes = double(th * 64) * hw::out_scale(epi.act, epi.odt) * (pair ? 2 : 1);
     if (half32) {
@@ -68,10 +101,12 @@ std::vector<std::pair<Core, std::vector<std::pair<uint32_t, double>>>> out_banks
                     continue;
                 }
                 if (perm) {
+                    // AMM_OUT_PERM_WB: astream_out's permuted page order (DESIGN §2.18 BSM2)
                     col = ((col % perm) << 3) + col / perm;
                 }
                 const int64_t u = mt0 + r;
                 const int64_t page = (half32 ? (u >> 1) : u) * Nt_out + col;
+                // interleaved DRAM pages: page p in bank p mod 8
                 const uint32_t b = uint32_t(page % 8);
                 auto it = std::find_if(d.begin(), d.end(), [&](const auto& e) { return e.first == b; });
                 if (it == d.end()) {
@@ -118,6 +153,9 @@ double write_load_max(const WeightLayout& w, const CostEpi& epi, Plan& pl, const
                     hop[size_t((x * GY + y) * 2)] += nbytes;
                 }
             }
+            // NoC0 routes x first then y (east, south), NoC1 y first then x (north, west): dimension-order routing on
+            // the 17 x 12 torus (DESIGN §1.3). The door is counted as a pseudo-link: its bytes are ingested one page
+            // per door write time.
             door[size_t(dd.first * GY + dd.second)] += nbytes;
         }
     }
@@ -158,6 +196,8 @@ const std::map<Core, std::map<noc::Link, double>>& out_l1_links(
             if (n >= w.Nt) {
                 continue;
             }
+            // ISR-5 (DESIGN §2.25 "ISR-5 decision"): every output tile to its shard core on NoC0, each link of the
+            // route charged its bytes
             const uint32_t oc = pair ? n / 2 : (perm ? (n % perm) * 8 + n / perm : n);
             for (uint32_t r = mt0; r < mt0 + mv; ++r) {
                 const XY d = die.ph(og.cores.at((r / og.mh) * og.ncol + oc / og.kw));
@@ -253,6 +293,11 @@ struct Sim {
         return pop.at(rep_of.at(core))[idx];
     }
 
+    // WLAT_NOC (DESIGN §2.18 N2): a weight block's first response = noc::lat_read (reader -> its bank's door on noc_w,
+    // DRAM service, the piece's flits; issue c_iss("wstream")) + the door wait behind the bank's other readers: (k - 1)
+    // requests' occupancy (REQ_A_RD on NoC0, REQ_A_CYC on NoC1) and their queued pieces at the channel rate, times the
+    // bank's busy fraction u (from the previous clock iteration's end; 1 on the first pass and, with WLAT_START, for
+    // the first fill). ISR: each other reader's queued request is its own piece, not a 16 KB packet (DESIGN §2.25).
     double l_first(const Reader& r, bool start = false) {
         const auto& ep = (pl.noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1)[r.bank];
         const double pc = std::min(r.piece, double(r.blk));
@@ -266,6 +311,18 @@ struct Sim {
         return us(l + wait);
     }
 
+    // PAGE_NOC (DESIGN §2.18 N3; R1 adds the third term): activation sender s's DRAM page reads -> {landing interval
+    // per page (cycles), first page's response (us), the read barrier's extra wait for the last pages (us)}. Issue
+    // (C_PG_ISSUE + C_ROW_ISSUE) is priced apart.
+    // - landing: each page's flits through the sender's ejection port (64 B/clk, shared with its own weight landing
+    // when noc_a == noc_w), and no faster than the slowest bank's time per page / 8 (pages interleave over 8 banks that
+    // serve in parallel).
+    // - a bank's time per page: on the weight door (noc_a == noc_w) the door serves its readers in turn, so a page
+    // waits one piece of every other reader (N3 probe P7: 150 cycles / page with 4 readers); on the other door the two
+    // doors share the channel finely, the page streams at half the channel while the weight door streams. Both weighted
+    // by the busy fraction u.
+    // - first page: noc::lat_read + the same wait, or on the other door half a weight piece (P7: +233 cycles measured,
+    // half a 16 KB piece = 174; the rest open).
     std::array<double, 3> page_terms(const Core& s) {
         auto it = pg_terms.find(s);
         if (it != pg_terms.end()) {
@@ -279,10 +336,14 @@ struct Sim {
         if (noc == pl.noc_w) {
             auto ri = reader_of.find(s);
             if (ri != reader_of.end()) {
+                // the sender's own weight landing on the same NoC, B per cycle. The 0.9 cap keeps the port share below
+                // 1 (finite ej): PROVENANCE UNKNOWN (no recorded source; a numeric guard).
                 own = std::min(rstate[ri->second].rate / fk, C::EP_B_PER_CLK * 0.9);
             }
         }
+        // ejection: the page's flits at the port's rate left over by the own weight landing
         const double ej = flit * C::EP_B_PER_CLK / (C::EP_B_PER_CLK - own);
+        // L1 input: pages from every core's L1 bank: the mean lone read over the die's cores (no channel)
         if (pl.in_l1) {
             double sum = 0;
             for (const auto& [c, d] : die.phys_order) {
@@ -311,8 +372,10 @@ struct Sim {
                     sp += p;
                 }
                 wait = u * sp / chb;
+                // same door: one response of every other reader ahead of the page
                 first = wait;
             } else {
+                // other door: the channel shared finely; the first page waits half the piece in service (P7)
                 wait = pcs.empty() ? 0.0 : u * pgb / chb;
                 first = pcs.empty() ? 0.0 : u * *std::max_element(pcs.begin(), pcs.end()) / 2 / chb;
             }
@@ -320,6 +383,13 @@ struct Sim {
             lats.push_back(noc::lat_read(noc, src, doors[b], pgb, true, cpg) + first);
         }
         double xmax = 0.0;
+        // R1 (DESIGN §2.18 R1, PAGE_MAXRES): the chunk's read barrier waits for its LAST page of each bank (the issue
+        // walks the banks cpg apart), each behind a uniform residual on [0, T_b] of the weight response its bank
+        // streams (T_b = u_b x (occupancy + piece / channel rate); a piece, or one block when the ring has D <= DEPTH
+        // slots). Extra wait = E[max_k (R_k - k cpg)] - mean(T_b) / 2 (the mean is already in `first`). E[max] =
+        // integral of (1 - F), F(x) = prod_k clip((x + k cpg) / T_k, 0, 1), the longest residuals issued last; n_ = 200
+        // is the midpoint rule's resolution (numerical, not a device constant). Measured: R1 job a (p03t08) k16k M=32
+        // P1c1k1, issue end -> barrier end 1194 cycles vs lone read 520 + mean residual 174.
         if (noc != pl.noc_w) {  // PAGE_MAXRES
             std::vector<double> Tb;
             for (uint32_t b = 0; b < 8; ++b) {
@@ -367,16 +437,23 @@ struct Sim {
         for (double v : lats) {
             sl += v;
         }
+        // landing per page = max(ejection, slowest bank / 8); first page = the mean over the 8 banks
         const std::array<double, 3> r{std::max(ej, mtb / 8), us(sl / 8), us(xmax)};
         pg_terms[s] = r;
         return r;
     }
 
+    // (BANDS_SIM path) Chunk ci's multicast by sender s from t: per rectangle a linked data run + the valid word,
+    // rectangles one after another on the sender; each rectangle waits for its multicast resource (res_free) and its
+    // starving groups (MC_STARVE). -> (end, the RISC's issue return).
     std::pair<double, double> mc_send(int gi, uint32_t ci, const Core& s, double t) {
         auto& gs = groups[gi];
         const auto& g = *gs.g;
         const uint32_t n = std::min<uint32_t>(Ga, NB - ci * Ga);
         const int64_t nbytes = int64_t(n) * m_r * kb * act_tb;
+        // MEAS_dm s10.5: two conflicting far-corner linked streams do not alternate; the later group's chunk c waits
+        // for the earlier group's chunk c + its ring depth in chunks (the end of its stream when resident). Measured,
+        // DESIGN §2.3, §2.18.
         {  // MC_STARVE
             const uint32_t ahead = ring_c.has_value() ? *ring_c : nchunk;
             for (int ri = 0; ri < int(g.rects.size()); ++ri) {
@@ -403,6 +480,10 @@ struct Sim {
             auto rf = res_free.find(rk);
             const double t0_ = std::max(t, rf != res_free.end() ? rf->second : 0.0);
             const double slow = 1.0;
+            // Linked multicast run: flits (bytes / 64) + MC_FIX + MC_HOP H (one path reservation, H hops) + per further
+            // packet MC_LINK_FIX + MC_LINK_DEST D + the valid word as one more linked flit (1 + MC_LINK_FIX +
+            // MC_LINK_DEST D). Measured: NOC-19, NOC-21. kf: the conflict-set factor (mc_sets: MC_RR_SPLIT_K /
+            // MC_CONFLICT_K).
             double cy = (slow * double(nbytes) / 64.0 + C::MC_FIX + C::MC_HOP * Hh +
                          double(npk - 1) * (C::MC_LINK_FIX + C::MC_LINK_DEST * D) + 1 + C::MC_LINK_FIX +
                          C::MC_LINK_DEST * D);
@@ -410,10 +491,13 @@ struct Sim {
                 riss = t0_;
             }
             if (ring_c.has_value()) {
+                // ring: divided here, multiplied by slow_f below: net factor 1, the bare linked cost measured in
+                // situ (MEAS_dm s18.4, DESIGN §2.3 Ring sender)
                 cy /= C::MC_RECV_SLOW;
             }
             const double xs = 0.0;
             double slow_f = C::MC_RECV_SLOW;
+            // R1 RES_LINKED: a resident activation's multicast at the linked cost too (DESIGN §2.18 R1)
             if (!ring_c.has_value()) {  // RES_LINKED
                 slow_f = 1.0;
             }
@@ -421,6 +505,9 @@ struct Sim {
             mc_runs[gi].emplace_back(t0_, t);
             mc_bytes += double(nbytes);
             res_free[rk] = t;
+            // N7 MC_RISS_PKT (DESIGN §2.18 N7): the command buffer takes packet k + 1 once packet k has left, so the
+            // RISC is held for MC_FIX + MC_HOP H + (npk - 1) x 256 + (npk - 2) MC_LINK_FIX cycles (Measured A_MC
+            // 1099-1140 vs 1045-1141 priced)
             if (npk > 1) {  // MC_RISS_PKT
                 const double data_ = double(npk - 1) * C::PKT / 64.0;
                 *riss += us(C::MC_FIX + C::MC_HOP * Hh + data_ + double(std::max<int64_t>(0, npk - 2)) * C::MC_LINK_FIX) +
@@ -432,6 +519,10 @@ struct Sim {
         return {t, riss.has_value() ? *riss : t};
     }
 
+    // (BANDS_SIM path) Sender st issues chunk j's pages: rows x requests (KT8 with DRAM input: ceil(kb / kr) requests
+    // per row, the bank-major merge, DESIGN §2.3) at cpg each + C_ROW_ISSUE per row; the pages land FIFO behind the
+    // previous chunk's at the landing interval, or with the last issue + first response (+ the barrier's residual,
+    // PAGE_MAXRES).
     double ring_issue(GState& gs, SndState& st, uint32_t j, double t) {
         const auto& g = *gs.g;
         const uint32_t nj = std::min<uint32_t>(Ga, NB - j * Ga);
@@ -453,6 +544,9 @@ struct Sim {
         return t1;
     }
 
+    // (BANDS_SIM path) astream_out's read-ahead: while fewer than ACT_AHEAD own chunks are in flight, each check costs
+    // C_RA_STEP and issues the next chunk if its ring slot is free (the member compute of chunk j - ring_c is done).
+    // RING_RA2 (W9, MEAS_dm s17.7): also right after the own multicast.
     double read_ahead(GState& gs, const Core& s, SndState& st, double t, uint32_t ci, bool after_mc) {
         while (st.nxt < nchunk) {
             uint32_t inflight = 0;
@@ -491,6 +585,9 @@ struct Sim {
         throw std::runtime_error("cost_bands: no sender state");
     }
 
+    // (BANDS_SIM path) W10 ring sender model (MEAS_dm s18, DESIGN §2.3 Ring sender, §2.18 R1): loop top (C_RING_TOP),
+    // read-ahead, the owner's barrier on the chunk's landed pages, the members' credit chain (valid word, credit issue,
+    // owner atomics, CRED_SEEN), the multicast, RA2.
     void ring_iter(int gi, uint32_t ci) {
         auto& gs = groups[gi];
         const auto& g = *gs.g;
@@ -544,9 +641,13 @@ struct Sim {
         if (nrecv > 0) {
             const double mn = *std::min_element(c_first.begin(), c_first.end());
             const double mx = *std::max_element(c_last.begin(), c_last.end());
+            // credits complete: the first credit + C_CRED_RET + C_CRED_RECV per receiver (owner-serialised atomics), or
+            // the last credit + C_CRED_RET1
             done = std::max(mn + us(C::C_CRED_RET + C::C_CRED_RECV * double(nrecv)), mx + us(C::C_CRED_RET1));
         }
         auto xi = xcg.find(gi);
+        // N7 MC_XCRED (DESIGN §2.18 N7): side groups whose credits cross another group's multicast tree wait out that
+        // multicast (its last 3 runs checked)
         if (xi != xcg.end() && !xi->second.empty() && nrecv > 0) {
             const double a0 = *std::min_element(c_first.begin(), c_first.end());
             const double a1 = *std::max_element(c_last.begin(), c_last.end());
@@ -567,6 +668,8 @@ struct Sim {
         }
         double land_ci = st.iss.at(ci);
         st.iss.erase(ci);
+        // R1 CRED_LAND: the members' credit atomics reach the owner while its pages land and delay the landing by the
+        // overlap (DESIGN §2.18 R1)
         if (nrecv > 0 && !pl.in_l1) {  // CRED_LAND
             const double w0 = *std::min_element(c_first.begin(), c_first.end()) + us(C::C_CRED_RET);
             const double w1 = w0 + us(C::C_CRED_RECV * double(nrecv));
@@ -580,12 +683,14 @@ struct Sim {
             const double ov = std::max(0.0, std::min(w1, land_ci) - std::max(w0, ls_));
             land_ci += std::min(ov, w1 - w0);
         }
+        // C_RING_PRE overlaps the landing except its post-barrier part C_RING_POST (credit check, flush, valid set)
         t = std::max(t + us(C::C_RING_PRE - C::C_RING_POST), land_ci) + us(C::C_RING_POST);
         t = std::max(t, done + us(C::C_CRED_SEEN));
         const auto [te, riss] = mc_send(gi, ci, owner, t);
         SndState& st2 = sender_state(gs, owner);  // (mc_send may have run other groups; this group's states stay put)
         st2.left = te;
         gs.left = te;
+        // chunk ci in every member: the multicast's end + the valid word's latency
         gs.chunk_arr[ci] = te + C::L_NOC_US;
         t = riss;
         t = read_ahead(gs, owner, st2, t, ci, true);  // RING_RA2
@@ -597,6 +702,9 @@ struct Sim {
         }
     }
 
+    // (BANDS_SIM path) R1 RES_RISC: a resident activation's senders run astream_out's loop per RISC: ACT_AHEAD chunks
+    // issued before the first barrier, then barrier (C_RES_PRE / POST), multicast; the other senders wait for each
+    // chunk's valid word. DESIGN §2.18 R1.
     void res_iter(int gi, uint32_t ci) {
         auto& gs = groups[gi];
         const auto& g = *gs.g;
@@ -654,6 +762,10 @@ struct Sim {
         return *groups[gi].chunk_arr[ci];
     }
 
+    // (BANDS_SIM path) Block b of reader class si: issued when block b - inflight is done (DEPTH requests in flight),
+    // its ring slot is free (the reader's own compute popped block b - slots) and, for a forwarder, its previous
+    // forward has flushed (FWD_FLUSH_ONLY: wstream reissues after noc_async_writes_flushed); done at max(issue + first
+    // response, the previous block + this block at the stream's rate or port phases).
     double weight_block(size_t si, uint32_t b) {
         RState& st = rstate[si];
         if (st.done[b].has_value()) {
@@ -688,6 +800,8 @@ struct Sim {
         } else {
             d = std::max(t + l1st, prev_done + double(r.blk) / st.rate);
         }
+        // FWD_SERIAL (MEAS_dm s9B / s10.11): the reader's RISC forwards round j - 1 before it takes round j's
+        // responses; round j's blocks no earlier than that forward's end + C_RD1_16K per 16 KB
         if (!r.partners.empty()) {  // FWD_SERIAL
             const uint32_t j = b / r.Gw;
             if (j > 0) {
@@ -705,6 +819,9 @@ struct Sim {
     // the previous clock iteration; the first iteration prices the forward alone)
     std::vector<std::pair<Core, std::pair<std::set<std::pair<XY, XY>>, uint32_t>>> froutes;  // pl.readers order
     std::map<Core, std::vector<std::pair<uint32_t, std::pair<double, double>>>> fwd_now;
+    // -> the round's time on its busiest NoC0 link in cycles: its own bytes (npart copies) + the bytes of the other
+    // readers' rounds crossing that link, each pro rata to its overlap in time with this round (fluid sharing at 64
+    // B/clk)
     double fwd_overlap_cyc(const Reader& r, uint32_t j, double t0, double nbytes) {
         if (froutes.empty()) {
             for (const auto& r2 : pl.readers) {
@@ -783,6 +900,9 @@ struct Sim {
         return worst / C::EP_B_PER_CLK;
     }
 
+    // (BANDS_SIM path) Forward round of blocks [k0, k1) to the partners: after the reader's last block of the round,
+    // its previous forward and, with the partners' slots full, their compute of block k1 - 1 - slots (+ L_NOC_US); each
+    // partner costs FWD_CYC_16K per 16 KB + one flit + UC_FIX (data, then the valid word) serially on the RISC.
     void forward(size_t si, uint32_t b) {
         const Reader& r = *rstate[si].r;
         const uint32_t Gw = r.Gw;
@@ -821,6 +941,7 @@ struct Sim {
             }
         }
         st.fwd_end = t;
+        // the data has left the core (flush, not ack): every partner's bytes at 64 B/clk + UC_FIX
         st.fwd_flush = *st.fwd_start + us(double(r.partners.size()) * (nbytes / 64.0 + C::UC_FIX));
         st.fwd_end_c[k0 / Gw] = t;
         for (uint32_t bb = k0; bb < k1; ++bb) {
@@ -868,6 +989,8 @@ struct Sim {
         return k == 0 ? c.done0 : pf(rstate[si], c.done0, double(k) * double(rstate[si].r->blk));
     }
     // block b of reader class si done (bandwidth line; DEPTH requests in flight: every inf blocks one more latency)
+    // D(b) = the port phases' fluid finish of b blocks after done0 (exact for piecewise-constant rates); with i = inf
+    // requests in flight, block b also waits block b mod i + floor(b / i) first-response latencies L (DESIGN §2.38).
     double w_done(size_t si, uint32_t b) const {
         const WCh& c = wch[si];
         double d = dbw(si, b);
@@ -892,6 +1015,8 @@ struct Sim {
         return a.A0 + double(ci) * a.lam;
     }
     // one chunk's multicast of group gi from sender s: (its time on the resources, its issue return after the start)
+    // Same multicast cost as mc_send (linked run + valid word, kf, MC_RECV_SLOW cancelling on rings, bare on resident),
+    // without its timing; per_res accumulates each resource's busy time
     std::pair<double, double> mc_cost(int gi, uint32_t nj, const Core& s, std::map<int, double>* per_res = nullptr) {
         auto& gs = groups[size_t(gi)];
         const auto& g = *gs.g;
@@ -937,12 +1062,16 @@ struct Sim {
 void Sim::closed() {
     const double pkt = double(C::PKT);
     // ---- compute, per member: windows of `step` blocks
+    // Compute windows: one K block, or KCB blocks when spilling (the packer accumulates fp32 partials per window)
     const uint32_t step = spill ? KCB : 1;
     const uint32_t nw = uint32_t(ceil_div(NB, step));
     std::map<uint32_t, double> blk_c, pack_c;
     for (const auto& [m, wd] : pl.member_w) {
         if (!blk_c.contains(wd)) {
             uint32_t sbh, sbw;
+            // Subblock (DESIGN §2.3 Subblock): sbw = largest divisor of the width <= 8, sbh <= sbw with sbh x sbw <= 8
+            // (8 tiles = the full-sync fp32 Dst; Spec: Dst capacity). Without spill one subblock covers the member's
+            // m_r x width.
             if (spill) {
                 sbw = 1;
                 for (auto d : hw::divisors(wd)) {
@@ -960,6 +1089,8 @@ void Sim::closed() {
                 sbh = m_r;
                 sbw = wd;
             }
+            // cycles per K block: kb x m_r x width tile pairs x mm_pair_cycles (hw: MVMUL phases by fidelity, unpack) +
+            // C_BLK_NOC (landing NoC writes); pack_c: the spill window's accumulating pack
             blk_c[wd] = double(int64_t(kb) * m_r * wd) * hw::mm_pair_cycles(th, sbh, sbw, w.fidelity, w.tb, kb) + C::C_BLK_NOC;
             pack_c[wd] = spill ? double(int64_t(m_r) * wd) * C::C_PACK_ACC : 0.0;
         }
@@ -971,9 +1102,12 @@ void Sim::closed() {
         const Reader& r = *st.r;
         WCh& c = wch[si];
         c.slots = r.D >= NB ? NB : r.D;
+        // requests in flight: the ring's slots, at most DEPTH
         c.inf = std::max<uint32_t>(1, std::min(c.slots, C::DEPTH));
         c.L = st.L1st;
         const double L0 = (st.L1st0.has_value() ? *st.L1st0 : st.L1st) + st.H0;
+        // first block: its first response (the first fill's at u = 1 with WLAT_START), and no sooner than its bytes at
+        // the stream rate
         c.done0 = std::max(L0, pf(st, 0.0, double(r.blk)));
         if (st.ph.has_value()) {  // the blocks at which the port phases change the rate
             double t = c.done0, bytes = 0.0;
@@ -1004,10 +1138,14 @@ void Sim::closed() {
                 const uint32_t k0 = j * c.Gw, k1 = std::min(NB, k0 + c.Gw);
                 const double nb_ = double(k1 - k0), blk = double(r.blk);
                 const double nbytes = nb_ * blk;
+                // the forward's RISC time: per partner FWD_CYC_16K per 16 KB + the valid flit + UC_FIX
                 const double fc = double(c.npart) * us(C::FWD_CYC_16K * nbytes / pkt + 1 + C::UC_FIX);
                 double own = w_done(si, k1 - 1);
                 if (j > 0) {
                     const double fe1 = c.fe[j - 1];
+                    // the round's last block: the stream line; the stream resumed after the previous round's last
+                    // block; the resumed stream after round j - 1's forward (first block C_RD1_16K behind it); the
+                    // C_RD1_16K issue line
                     own = std::max({own, pf(st, x, nbytes), pf(st, fe1 + us(C::C_RD1_16K * blk / pkt), nbytes - blk),
                                     fe1 + us(C::C_RD1_16K * nbytes / pkt)});
                     if (c.slots < NB) {  // FWD_FLUSH_ONLY: with its slots full the reader issues the round's reads
@@ -1066,6 +1204,8 @@ void Sim::closed() {
                 }
             }
         }
+        // two rounds of substitution toward the fixed point (DESIGN §2.38: the iteration count is a choice; the fixed
+        // point sits below the simulation's iterated overlap on P3 resident plans, -6 %)
         for (int it = 0; it < 2; ++it) {
             auto nw_ = wl;
             for (size_t si = 0; si < rstate.size(); ++si) {
@@ -1133,6 +1273,9 @@ void Sim::closed() {
                     wbar += wl[si][j] / double(c.J);
                 }
                 const double per = std::max(1.0, double(c.slots) / double(c.Gw));
+                // per slots / Gw rounds: one round's mean link time, two small-message latencies and Gw blocks of the
+                // partners' slowest compute (DESIGN §2.38). The factor 2 on L_NOC_US: PROVENANCE UNKNOWN (DESIGN names
+                // only the round's arrival).
                 const double lam = (wbar + 2 * C::L_NOC_US + double(c.Gw) * cbp) / per;
                 for (uint32_t j = 1; j < c.J; ++j) {
                     const double g = c.fs[0] + double(j) * lam;
@@ -1143,6 +1286,8 @@ void Sim::closed() {
                 }
             }
             for (uint32_t j = 0; j < c.J; ++j) {
+                // a partner has round j once it has crossed the busiest link and the forward has ended, + the valid
+                // word's latency
                 c.pav[j] = std::max(c.fs[j] + wl[si][j], c.fe[j]) + C::L_NOC_US;
             }
         }
@@ -1153,6 +1298,7 @@ void Sim::closed() {
     std::vector<std::map<int, double>> g_res(groups.size());
     for (int gi = 0; gi < int(groups.size()); ++gi) {
         g_res[size_t(gi)].clear();
+        // one full chunk index's multicast time on each resource, over all groups
         mc_cost(gi, std::min(Ga, NB), groups[size_t(gi)].g->senders[0], &g_res[size_t(gi)]);
         for (const auto& [rk, d] : g_res[size_t(gi)]) {
             res_load[rk] += d;
@@ -1191,6 +1337,8 @@ void Sim::closed() {
             }
             t = t1;
         }
+        // A0: sender 0 issues its first ACT_AHEAD chunks, chunk 0 lands, then PRE / POST (ring: plus the first
+        // credits), after the groups ahead of it on its multicast resources, then the multicast and the valid word
         double start = std::max(t + us(C::C_RES_PRE - C::C_RES_POST), land0) + us(C::C_RES_POST);
         const int64_t nrecv = int64_t(g.members.size()) - 1;
         if (ring_c.has_value()) {
@@ -1214,6 +1362,9 @@ void Sim::closed() {
             const Core& s = g.senders[ci % S];
             const auto q = chunk(ci, s);
             const auto [mc, riss] = mc_cost(gi, nj, s);
+            // lam (DESIGN §2.38 step 2): the max of the chunk's multicast + POST, its resource's load per chunk index,
+            // the senders' page landing / S, the sender loop (S = 1) or every sender's wait for each chunk (S > 1), and
+            // the ring credits
             double lam = mc + us(ring_c.has_value() ? C::C_RING_POST : C::C_RES_POST);  // the multicast after the last
             for (const auto& [rk, d] : g_res[size_t(gi)]) {
                 lam = std::max(lam, res_load[rk] * double(nj) / double(std::min(Ga, NB)));  // its shared resource
@@ -1238,6 +1389,7 @@ void Sim::closed() {
     }
     // MC_STARVE: a group's chunk waits for its starving groups' chunk ci + ahead
     {
+        // MC_STARVE in closed form: two passes so chains of starving groups settle
         const uint32_t ahead = ring_c.has_value() ? *ring_c : nchunk;
         for (int pass = 0; pass < 2; ++pass) {
             for (int gi = 0; gi < int(groups.size()); ++gi) {
@@ -1300,6 +1452,8 @@ void Sim::closed() {
     }
     int pass = 0;
     std::function<double(const Core&, uint32_t)> ce_at;
+    // A(gi, ci): chunk ci's arrival in group gi; at pass 1 also MC_STARVE and the ring term (chunk k >= ring_c after
+    // the group's pass-0 compute of chunk k - ring_c + delta, later chunks at lam)
     std::function<double(int, uint32_t)> A;
     // P8: A at pass 1 memoised (it reads only a_at, the ring deltas and pass 0's compute ends, all fixed by then; the
     // MC_STARVE and ring terms called it again for every candidate window of every member)
@@ -1348,6 +1502,9 @@ void Sim::closed() {
         return a;
     };
     std::map<std::pair<Core, uint32_t>, double> ce_memo;  // pass 0 values (the ring's second pass reads them)
+    // compute end of member m at window wl = max_j (X_j + compute of windows j..wl), X_j = the later of the activation
+    // chunk and the weight block (stream line, or the forward round: fe for the reader, pav for a partner); with slots
+    // < NB also the slot loop: ce0 + wl x (L + a window's compute) / (slots / step)
     ce_at = [&](const Core& m, uint32_t wl) -> double {
         if (pass == 0) {
             auto it = ce_memo.find({m, wl});
@@ -1410,6 +1567,9 @@ void Sim::closed() {
         return ce;
     };
     // the ring loop when the activation paces it (compute right after each chunk): its period on the line
+    // Ring paced by the activation: delta = max(credit path, the senders' read-ahead landing + C_RING_POST) + the
+    // multicast + L_NOC_US; the ring of ring_c chunks turns once per (a chunk's blocks of member compute + delta), so
+    // lam >= that / ring_c
     if (ring_c.has_value() && *ring_c > 0) {
         for (int gi = 0; gi < int(groups.size()); ++gi) {
             const auto& g = *groups[size_t(gi)].g;
@@ -1460,6 +1620,8 @@ void Sim::closed() {
     for (const auto& m : members) {
         const uint32_t wd = pl.member_w.at(m);
         comp_end[m] = ce_at(m, nw - 1);
+        // busy cycles for the TDP activity: every block's compute and every window's pack, times the class's member
+        // count
         busy += (double(NB) * blk_c.at(wd) + double(nw) * pack_c.at(wd)) * mult.at(m);
     }
     for (int gi = 0; gi < int(groups.size()); ++gi) {
@@ -1468,6 +1630,7 @@ void Sim::closed() {
     pass = 0;
     for (size_t si = 0; si < rstate.size(); ++si) {
         const WCh& c = wch[si];
+        // hand-over to the tails: each class's last weight block (a forwarder's ends with its last forward's start)
         rstate[si].done[NB - 1] = c.fwd ? std::max(w_done(si, NB - 1), c.fs[c.J - 1]) : w_done(si, NB - 1);
     }
     // the multicast bytes (det.noc_bytes): every non-solo rectangle carries every block's activation once
@@ -1484,6 +1647,9 @@ void Sim::closed() {
 }
 
 // P7: AMM_DEBUG BANDS_SIM=1 prices BANDS by the per-block simulation (A / B only, an offline reference)
+// Debug hook BANDS_SIM (_debug.py; read through the generation counter, once per hook-table change): "1" prices BANDS
+// by the per-block simulation instead of Sim::closed; default unset: the closed form. An offline reference, A / B only
+// (DESIGN §2.38 step 2).
 bool bands_sim() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = false;
@@ -1507,6 +1673,9 @@ std::tuple<double, double, Detail> Sim::run() {
     spill = pl.spill;
     act_tb = pl.act_tb;
     std::tie(ch_b, bank_eff) = channel_rates(w, die, pl, f);
+    // t_link: the busiest link's weight bytes at 64 B/clk; t_bank: the busiest bank's bytes at its channel rate.
+    // stretch = t_link / t_bank (>= 1) slows every reader uniformly when a link is hotter than the banks: an assumption
+    // (CONSTANTS_REGISTER [A]), not a per-link share.
     const double t_link = link_load(die, pl) / (C::EP_B_PER_CLK * fk);
     double t_bank = 0;
     for (int b = 0; b < 8; ++b) {
@@ -1569,6 +1738,8 @@ std::tuple<double, double, Detail> Sim::run() {
         const auto& r = pl.readers[i];
         RState st;
         st.r = &r;
+        // a reader's stream rate: its bytes' share of its bank's channel (bank bytes include the activation pages), /
+        // stretch, capped by its issue loop (piece / C_ISS_* x f, DESIGN §2.25)
         double rate = ch_b[r.bank] * 1e3 * double(int64_t(r.blk) * r.nb) / std::max(bank_eff[r.bank], 1.0) / stretch;
         rate = std::min(rate, r.piece / r.iss * fk);
         st.rate = rate;
@@ -1684,8 +1855,11 @@ std::tuple<double, double, Detail> Sim::run() {
         n_conc += gs.g->S;
     }
     const double c8 = pl.in_l1 ? C::C_PAGE_L1_8 : C::C_PAGE_DRAM_8;
+    // linear in the number of concurrent senders between the 1- and 8-sender measurements (an interpolation, MEAS_dm
+    // s4); read only for L1 input
     cpage = cpage1 + (c8 - cpage1) * double(int(std::min<uint32_t>(n_conc, 8)) - 1) / 7;
     if (Da < NB) {
+        // ring depth in chunks (Da activation blocks, Ga blocks per chunk); resident when Da >= NB
         ring_c = Da / Ga;
     }
     kt8 = w.kt8;
@@ -1696,6 +1870,7 @@ std::tuple<double, double, Detail> Sim::run() {
         closed();
     } else {
     // ---- compute
+    // (BANDS_SIM path) the per-window compute loop
     const uint32_t step = spill ? KCB : 1;
     std::map<uint32_t, double> blk_cyc, pack;
     for (const auto& [m, wd] : pl.member_w) {
@@ -1770,6 +1945,8 @@ std::tuple<double, double, Detail> Sim::run() {
         const auto [gidx, bi] = pl.member_of.at(m);
         const uint32_t wd = pl.member_w.at(m);
         if (ks > 1 && bi > 0) {
+            // K split (ks > 1): bands 1..ks-1 send fp32 partials (m_r x width x th x 32 x 4 B) to band 0; xch_cycles at
+            // the loaded factor XCH_WORST only while some weight reader still streams (XCH_LOAD_T, DESIGN §2.18 N2)
             bool ld = false;  // XCH_LOAD_T
             for (const auto& st : rstate) {
                 if (!st.done[NB - 1].has_value() || *st.done[NB - 1] > comp_end.at(m)) {
@@ -1791,6 +1968,10 @@ std::tuple<double, double, Detail> Sim::run() {
         double t = comp_end.at(m);
         const uint32_t ntile = m_r * wd;
         double cy;
+        // Output stage on the pack thread (MEAS_cp s5): no spill: bf16 pack per tile + pass; bias: accumulating pack +
+        // copy-out + the bias tile's unpack; spill: (K split: copy-add of the ks - 1 partials) copy-out per tile +
+        // pass. Then the fused activation's tail (hw::act_tail_cycles). The output starts no earlier than the group's
+        // last chunk.
         if (!spill && !epi.bias) {
             cy = ntile * C::C_PACK_BF16 + C::C_PACK_BF16_PASS;
         } else if (!spill) {  // NAT bias: Dst -> fp32 partials (one accumulating pack each), then the copy-out with the bias
@@ -1833,6 +2014,9 @@ std::tuple<double, double, Detail> Sim::run() {
         tot_out += double(nt[m]) * (out_tb + zb);
     }
     double wr_delay = 0.0;
+    // R2 WR_CHAN: output pages written while their channel's weight readers stream delay them (wpt x REQ_A_CYC + page
+    // at the channel rate per page, pages / 8 per bank); goes to det.wr_delay for plan_bands' wr_tie only, not into the
+    // price (WR_CHAN_PRICE off, DESIGN §2.3, §4 R2-1).
     if (!pl.out_l1 && !out_starts.empty()) {  // WR_CHAN (detail only: WR_CHAN_PRICE off)
         std::vector<std::pair<Core, double>> order = out_starts;
         std::stable_sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x.second < y.second; });
@@ -1887,6 +2071,7 @@ std::tuple<double, double, Detail> Sim::run() {
             (*fin)[m] = e_;
         }
     } else if (pl.out_l1) {
+        // L1-interleaved output: the aggregate L1 write rate (MEAS_dm s1)
         t_w = tot_out / (C::BW_W_L1 * fk);
     } else {
         // BSM2: the write phase on its routes: the busiest resource (a link of a page's route on noc_a, or its bank's
@@ -1894,12 +2079,17 @@ std::tuple<double, double, Detail> Sim::run() {
         const double mx = write_load_max(w, epi, pl, die);
         // PWR (2.33 round 16): pages of the output's tile size, each noc::wr_door_cyc(page) (per packet + per flit)
         const double otb = double(pl.th * 64) * hw::out_scale(epi.act, epi.odt);
+        // pages through the busiest resource x the door's time per page: noc::wr_door_cyc = N14's 45.8 cycles per 2 KB
+        // scaled by the page bytes (default), or the held PWR probe form WR_DOOR_PKT + WR_DOOR_FLIT x flits with debug
+        // hook WRDOOR=1 (DESIGN §2.33 round 16, §2.18 BSM2)
         t_w = us(mx / otb * noc::wr_door_cyc(otb));
     }
     const double lwr = pl.out_l1 ? C::L_L1_US : C::L_WR_US;
     for (const auto& [m, t] : out_starts) {
         const double iss =
             nt.at(m) ? us(C::C_WPAGE0 + C::C_WPAGE * double(std::max<int64_t>(wpt * nt.at(m) - 1, 0))) : 0.0;
+        // member end = max(its own write issue, the write phase from the first member's output) + the write barrier
+        // (L_WR_US DRAM, L_L1_US L1)
         set_end(m, std::max(t + iss, fin ? fin->at(m) : t_first + t_w) + lwr);
     }
     double end = -INF;
@@ -1922,6 +2112,8 @@ std::tuple<double, double, Detail> Sim::run() {
         }
         pl.fwd_iv = full;
     }
+    // u_b = min(1, bank time / end): carried to the next clock iteration (the source of the iteration-path dependence
+    // noted in DESIGN §2.38)
     if (end > 0) {  // WLAT_NOC: each bank's busy fraction for the next iteration's door wait
         std::map<uint32_t, double> u;
         for (uint32_t b = 0; b < 8; ++b) {
@@ -1960,11 +2152,14 @@ std::tuple<double, double, Detail> Sim::run() {
     det.wr_delay = wr_delay;
     det.busy_cyc = busy;
     det.cores = pl.bbox.size();
+    // TDP activity bytes: weight + activation DRAM reads, DRAM output writes; NoC bytes: the multicasts
     det.dram_bytes = sbe + (pl.out_l1 ? 0.0 : tot_out);
     det.noc_bytes = mc_bytes;
     return {end, busy, det};
 }
 
+// busy core-cycles per second / 1e9 (the contour's G): (compute + 0.022 / DRAM byte + 0.011 / NoC byte) / T (DESIGN
+// §1.8)
 double activity(const Detail& det, double T) {
     return (det.busy_cyc + C::DRAM_CYC_PER_B * det.dram_bytes + C::NOC_CYC_PER_B * det.noc_bytes) / (T * 1e3);
 }
@@ -1976,6 +2171,10 @@ std::tuple<double, double, Detail> simulate(const WeightLayout& w, const CostEpi
     return s.run();
 }
 
+// Lower bound (DESIGN §2.0 Search, §2.18 BSM): T0 = max(launch_floor, (T_LAUNCH_CYC + T_PRE_W_CYC) / F_MAX + max(first
+// response + the busiest bank's bytes, comp_max / F_MAX)), comp_max the largest per-core cycle count of: a member's
+// compute + packs, a rectangle's multicasts, a sender's page issue (DRAM) or landing (L1). Then the clock: T at the
+// fixed point of the TDP contour (closed form when the contour is monotone, else 12 bisection steps).
 double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
     const double f = C::F_MAX;
     const Geometry& die = geometry_ref(w);
@@ -2046,6 +2245,9 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
                 const int64_t npk = std::max<int64_t>(1, ceil_div(nbytes, C::PKT));
                 const bool solo = rect.cores.size() == 1 &&
                                   std::find(g.senders.begin(), g.senders.end(), rect.cores[0]) != g.senders.end();
+                // Note: the multicast here keeps MC_RECV_SLOW, which the estimate no longer applies (it cancels on
+                // rings and RES_LINKED drops it), so for a multicast-bound plan this term can exceed the estimate's
+                // multicast time.
                 tot += solo ? 0.0
                             : C::MC_RECV_SLOW * (double(nbytes) / 64.0 + C::MC_FIX + C::MC_HOP * Hh +
                                                  double(npk) * (C::MC_LINK_FIX + C::MC_LINK_DEST * D) + 1);
@@ -2067,6 +2269,8 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
     }
     const double base = (C::T_LAUNCH_CYC + C::T_PRE_W_CYC) / (f * 1e3);  // cycles at F_MAX: the least time they take
     const double disp = launch_floor(pl);
+    // L_DRAM_US's value (CATALOG DRM-13), used only for a plan without readers; else the zero-hop lat_read of the
+    // smallest piece (a floor on every first response)
     double l_dram = 1.3;
     if (!pl.readers.empty()) {  // WLAT_NOC
         double mp = INF;
@@ -2123,6 +2327,7 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
         return T0;
     }
     double lo = T0;
+    // bisection on T: h(T) falls as T grows (activity falls, clock rises); 12 steps is a resolution choice
     for (int i = 0; i < 12; ++i) {
         const double mid = 0.5 * (lo + hi);
         if (h(mid) > mid) {
@@ -2134,6 +2339,8 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
     return lo;
 }
 
+// The empty program's traced period with the plan's cores and CBs (BSM fit, constants in cost_bands_internal.hpp), less
+// the replay share that DISP_E0 includes; a call is never priced below it.
 double launch_floor(const Plan& pl, std::optional<uint32_t> ncb_) {
     const double n = double(pl.bbox.size());
     const uint32_t ncb = ncb_.value_or(4 + (pl.ks > 1 ? 1 : 0));  // cb_in0, cb_in1, cb_out, cb_part (+ cb_recv)
@@ -2145,6 +2352,7 @@ dispatch::Terms dispatch_terms_bands(const Plan& pl, double f, int64_t calls) {
     return dispatch::terms(n, n, f, calls);
 }
 
+// Launch gap + wstream preamble, AICLK cycles at f (BSM stamps, DESIGN §2.18 BSM)
 double fixed_us(double f, std::optional<double> pre) {
     return (C::T_LAUNCH_CYC + pre.value_or(C::T_PRE_W_CYC)) / (f * 1e3);
 }
@@ -2157,6 +2365,7 @@ std::pair<double, Detail> estimate_plan(const WeightLayout& w, const CostEpi& ep
     };
     const bool d16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: a bf16 Dst's own contour
     auto act = [&](double T, const Detail& det, double) { return clk::clock(wdt, fid, activity(det, T), d16); };
+    // f = clock(activity(T(f))): regula falsi from F_MAX, tolerance 1e-3 GHz (DESIGN §2.0 Clock); each run is one pass
     auto r = clk::solve_clock<Detail>(run, act, C::F_MAX, 1e-3);
     const double disp = launch_floor(pl);
     r.state.clk = r.f;

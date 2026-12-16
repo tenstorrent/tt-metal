@@ -8,6 +8,18 @@
 // the in0 duty fixed point and the AICLK fixed point. Constants are _cost2d.C at their defaults with AMM_2D_NOC on
 // (mechanism-derived multicast / issue terms from _noc); pricing options that program_2d does not build (in0_pos east,
 // in0_n 2, first_split, in1_place, in0_order mc_first, the split writer) are not ported.
+//
+// Reading guide (details: the header comment of cost2d.cpp; DESIGN §2.4, §2.18, §2.32, §2.36-§2.39):
+// - estimate() is the price of one configuration. By default it is the closed form of DESIGN §2.37 (P6), not the
+//   block recursion: per-block terms (blk_pre / blk_at in cost2d.cpp), the steady period lam as the max over the
+//   program's loops, then the span as max-plus over the chains, plus the output writer's tail. simulate() (the block
+//   recursion) is only reached with debug hook 2D_SIM=1.
+// - Units: per-block terms and the span are in us at a given AICLK f (GHz); cycle constants are AICLK cycles and are
+//   turned into us by / (f 1e3). The price is in us.
+// - The clock: f solves f = clk::clock(dtype, fid, busy / (T(f) 1e3)) (clock.hpp, DESIGN §1.8, §2.10), busy = the
+//   kernel's busy core-cycles x DUTY_K + DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC-only bytes.
+// - lower_bound() / the grid bounds feed choose()'s branch and bound (DESIGN §2.0, §2.38): every bound term is
+//   a + b / f with a, b >= 0, so a bound at F_MAX holds at any clock.
 
 #pragma once
 
@@ -55,6 +67,9 @@ struct Cfg {
     uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
 };
 
+// The price's reported terms (us unless noted): f the solved AICLK (GHz); rho the in0 rows' read duty (IN0_CONC);
+// fill block 0's critical path; compute nbt x t_blk; exp_in0 / exp_in1 compute's waits on the in0 / in1 chains;
+// out_tail span - the last compute end; busy the TDP activity (busy core-cycles); period the steady period lam.
 struct Terms {
     double f = 0, rho = 0, fill = 0, compute = 0, exp_in0 = 0, exp_in1 = 0, out_tail = 0, busy = 0, period = 0;
     uint32_t cores = 0, nb = 0, nslot0 = 0, nslot1 = 0, nob = 1;
@@ -121,15 +136,18 @@ std::pair<double, Terms> estimate(
 // TRC: (config destination rectangles, kernel-group rectangles) of program_2d and its dispatch terms at AICLK f
 std::pair<int64_t, int64_t> dispatch_rects_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg);
 dispatch::Terms dispatch_terms_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg, double f, int64_t calls = 10);
-// busy core-cycle equivalents per DRAM / NoC-only byte (C["DRAM_CYC_PER_B"], C["NOC_CYC_PER_B"])
+// busy core-cycle equivalents per DRAM / NoC-only byte (C["DRAM_CYC_PER_B"], C["NOC_CYC_PER_B"]): the TDP activity
+// of data movement. Measured: MEAS_cp s3 (-1.2 % AICLK per 100 GB/s of DRAM reads), DESIGN §1.8.
 double dram_cyc_per_b();
 double noc_cyc_per_b();
-// clocked=false: the bound at F_MAX; with_clock: also the clock at the bound's activity
+// clocked=false: the bound at F_MAX; with_clock: also the clock at the bound's activity (DESIGN §2.0, §2.38)
 std::pair<double, double> lower_bound(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, const Cfg& cfg, Io io, uint32_t w_tb,
     const std::string& dtype, bool clocked = true);
+// a program's period from its span (us): max(launch floor, span + per-op overhead), both affine in the core count
+// (FLOOR_A / FLOOR_B, OVH_A / OVH_B; measured MEAS_dm s6, DESIGN §1.10)
 double period(double span, uint32_t cores);
-// NAT: one subblock's fused-bias pass in mm2d_compute (2D and 1D), cycles [A: BANDS copy-out constants]
+// NAT: one subblock's fused-bias pass in mm2d_compute (2D and 1D), cycles [A: BANDS copy-out constants; DESIGN §2.24]
 double bias_sub_cycles(double tiles);
 
 struct Choice {

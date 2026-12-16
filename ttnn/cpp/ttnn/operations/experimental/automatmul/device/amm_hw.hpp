@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Port of _hw.py: Blackhole constants, the strip layout, the activation epilogue keys and core-geometry helpers.
+// The cycle-model hooks here (mm_pair_cycles, act_cycles) are the compute side of every cost model: AICLK cycles per
+// tile pair / per output tile on one core with resident operands, measured by one-core probes (amm_hw.cpp: each
+// constant's source). Data movement is priced in model/noc.hpp, the clock in model/clock.hpp. DESIGN §1.6, §1.7, §2.8.
 
 #pragma once
 
@@ -26,9 +29,11 @@ enum class DataFormat : uint8_t;  // tt-metalium data_formats/data_format.hpp
 
 namespace ttnn::experimental::prim::automatmul::hw {
 
-inline constexpr uint32_t NUM_BANKS = 8;
-inline constexpr uint32_t STRIPS_PER_BANK = 4;
+inline constexpr uint32_t NUM_BANKS = 8;        // GDDR6 channels (DRAM banks) of a BH die. Spec: BH. DESIGN §1.4
+inline constexpr uint32_t STRIPS_PER_BANK = 4;  // the prepared weight's strips per bank: a layout choice. DESIGN §2.2
 
+// TB: bytes of one 32x32 weight tile (bf8 / bf4: mantissas + 64 B of shared exponents). Spec: tile formats; CAT L1-9.
+// DESIGN §1.6.
 uint32_t tile_bytes(WeightDtype d);  // TB
 std::vector<uint32_t> divisors(uint32_t x);
 // 32 strip widths [bank][j], each q or q+1 tiles, bank sums balanced within one column
@@ -56,11 +61,13 @@ tt::DataFormat dt_format(Dt d);  // Float16_b / Float32 / Bfp8_b / Bfp4_b
 
 // Compute cycles per (activation tile x 32x32 weight tile) step (_hw.mm_pair_cycles); fast: nullopt = fast_mm(th) and
 // sw >= sh.
+// = max(unpack, MVMUL) + a per-call cost: the unpacker and the FPU overlap, so the slower binds (amm_hw.cpp).
 double mm_pair_cycles(
     uint32_t th, uint32_t sh, uint32_t sw, Fidelity fid, uint32_t w_tile_bytes, uint32_t kdepth = 16,
     std::optional<bool> fast = std::nullopt);
 uint32_t mvmul_phases(Fidelity fid);
 // Pack-thread cycles per output tile of the epilogue (_hw.act_cycles); half: act_half's rows (0: whole tiles)
+// (SFPU cycles are not counted as TDP activity: SFPU power is far below FPU power. DESIGN §1.7.)
 double act_cycles(const std::optional<ActKey>& key, uint32_t half);
 // extra cycles on a core that packs `tiles` final output tiles (_hw.act_tail_cycles)
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th);

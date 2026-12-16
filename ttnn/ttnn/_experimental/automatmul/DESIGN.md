@@ -5,6 +5,53 @@ What automatmul chooses, why, and on what evidence. Also what was tried and must
 First draft: 2026-11-24 (D1), mined from the sources listed in §0. Each entry cites its evidence. Where the sources disagree, §5 gives the latest measured state. Untraceable choices (no recorded reason) are listed in
 `qwen38-mm-bw/fp_model/DESIGN_GAPS.md`.
 
+## Reading guide: the planner and cost model in code (DOC, 2026-12-16)
+
+Paths below are under `ttnn/cpp/ttnn/operations/experimental/automatmul/`; `model/` is `device/model/`. Every model
+file opens with a header (what it prices, which terms are maxed or summed, units, how the clock enters), and its
+terms and constants carry one-line comments tagged `Spec:`, `Measured:` (job, DESIGN §), `Derived:`, `FITTED:` (fitted
+to measurements, or a modelling choice validated against data rather than derived) or `PROVENANCE UNKNOWN`. Grep those
+tags to list a file's fitted or unsourced terms. Every `debug::get_or` site names its `_debug.py` hook.
+
+**Where to start.** `native_matmul.cpp` (the call) -> `model/call_path.cpp` `plan_call` (route, CB room, conversions;
+§2.1, §2.7, §2.22) -> `model/planner.cpp` `Planner::plan` (the walk over the modes; §2.0, §2.1) -> each mode's model.
+
+**The order of one estimate.**
+1. Candidates: each mode enumerates its configurations (BANDS `plan_bands.cpp`; 2D `cost2d::candidates` / `plan`;
+   1D `cost1d::candidates` / `plan`; ROWS `cost_rows.cpp`).
+2. Lower bound: compute, streams and writer at the highest clock the TDP allows (each term a + b / f, so F_MAX bounds
+   every clock; the clocked form reads the clock at the bound's own activity). Candidates are visited in bound order
+   and the walk stops at best x (1 + TIE) (§2.0 "Search", §2.38).
+3. Price at a clock f: per-block terms (cycles, or us at f) -> the steady period = MAX over concurrent loops (each loop
+   is a bound on the same work; serial steps on one RISC are SUMMED) -> the last compute end by max-plus over the
+   chains -> the span with the writer's tail and the output door -> `cost2d::period` adds the launch and the
+   dispatch-with-binaries floor (§2.27 FLR, §2.31 DSP).
+4. Clock: busy = compute cycles (x DUTY_K at the FPU duty in 2D and the 1D il read, x power_ratio for 1D strips,
+   unscaled in BANDS / ROWS) + 0.022 per DRAM byte + 0.011 per NoC-only byte; f = clock(busy / T(f)) on the die's TDP
+   contour, between F_MIN 0.800 and F_MAX 1.35 GHz (`clk::solve_clock`, regula falsi; `clk::fixed_clock` for closed
+   forms) (§1.8, §2.0 "Clock", §2.10, §2.28).
+5. Pick: the cheapest price in us; prices within TIE = 5e-4 go to the measured preference (§2.0 "Ties").
+
+**File map.**
+
+| file | prices / holds | DESIGN |
+|---|---|---|
+| `model/planner.cpp/.hpp` | the walk: mode order, branch and bound, mode rules | §2.0, §2.1 |
+| `model/call_path.cpp/.hpp` | route, CB room, conversion and bias terms around the price | §2.1, §2.7, §2.22, §2.24 |
+| `model/clock.cpp/.hpp` | TDP contour, DUTY_K, censoring, the clock fixed point | §1.8, §2.10, §2.28, §2.36 |
+| `model/noc.cpp/.hpp` | NoC/DRAM mechanisms: latencies, door read / write (DOOR_RD, WR_DOOR_*), rr_shares, head-of-line, max-min | §1.1-1.4, §2.18 (N1-N16), §2.25, §2.29, §2.30, §2.33 r16 |
+| `model/cost_bands*.cpp`, `cost_bands_internal.hpp` | BANDS: channel rates, multicast sets, the closed chains (BANDS_SIM=1: the recurrences), tails | §2.3, §2.18, §2.25, §2.38, §2.39 |
+| `model/plan_bands.cpp/.hpp` | BANDS candidates, bound order, ties (vpref, wr_tie, l1b_tie) | §2.0, §2.3 |
+| `model/cost2d.cpp/.hpp` | 2D multicast: blk_pre / blk_at terms, the closed-form schedule (simple_span), chunking | §2.4, §2.18, §2.32, §2.37 |
+| `model/cost1d.cpp/.hpp`, `cost1d_kresp.cpp` | 1D: strip closed form (P8), the il read (ILCF2 + IL0 + edge (a) + barrier tail), writer | §2.5, §2.30, §2.33 (r13-r19), §2.39 |
+| `model/il_req.hpp` | request-level il read (A / B only); IL_RT, IL_ISS0, HOP, DELIVER | §2.33 r9-r11, §4 IBW-1 |
+| `model/cost_rows.cpp` | ROWS | §2.6 |
+| `model/dispatch.cpp/.hpp`, `cost1d_dispatch.cpp` | launch and dispatch floors | §2.16, §2.27, §2.31 |
+| `device/amm_hw.cpp/.hpp` | compute cycles per tile pair, epilogue (act) cycles | §1.6, §1.7, §2.8, §2.15 |
+
+**Known fitted or unsourced terms** are tagged in place; the open ones are §4 DBK-1 (round 19's overlap), the held
+WR_DOOR probe fit (§2.33 round 16) and the fitted residue listed in §2.0.
+
 ## 0. Conventions
 
 Paths are relative to `/Users/tcheda/Desktop/claude-better-matmul/`. Citation keys:

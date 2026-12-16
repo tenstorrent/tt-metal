@@ -6,6 +6,29 @@
 // int64 until the Python mixes them with floats; dict insertion orders are kept where they decide a sum or a tie.
 // Parity: cpp-op/parity (cost trace replay of estimate / lower_bound / door_kresp / candidates / choose / plan and the
 // planner's plan() with 1D on). The lru_caches of the Python are pure; the memos here only save time.
+//
+// What it prices: one 1D activation-multicast program (DESIGN §2.5): n = ceil(Nt / pcn) cores each own pcn weight
+// columns; one in0 sender reads Mt x ibw activation pages per K block and multicasts them on NoC1 into the box; every
+// core reads its own weight block on NoC0 (strips, or the in-place interleaved weight tile by tile), computes, and
+// writes its output after the last block. A price is T in us at one AICLK f.
+// Structure of the estimate (simulate):
+// - Per K block terms (us at f): in0 read rd0 + first response L0, multicast mc0 + flag fl0, the receivers' credit
+//   chain cred, the strip read (core time rd1c = max of link / request / per-reader bounds, channel time rd1ch),
+//   compute t_blk. The independent resources of one loop are maxed (each is a bound on the same work); serial steps
+//   of one chain are summed (a block's issue, read, multicast and flag run one after the other on one RISC).
+// - Strip weights: P8's closed form (DESIGN §2.39): the steady period lam is the max over the loops' cycle means
+//   (compute, the in0 sender, the strip read, the CB slot loops); C_last is the latest max-plus path through the
+//   chains. The block loop (debug hook 1D_SIM=1) is the reference.
+// - In-place interleaved weight (il): ILCF2's whole-run bound (DESIGN §2.33 round 13) plus round 19's barrier tail,
+//   maxed with the in0 sender's chain (IL0, round 15) and round 17's edge (a).
+// - Output: the writer's tail after the last block (per subblock issue, the DRAM doors' write pace, the closing ack).
+// - T = max(cost2d::period(span), the in-replay dispatch floor) (FLR, DESIGN §2.27).
+// Units: per-block terms are us at f; ILCF2 and the door / NoC terms count AICLK cycles (fk = f x 1e3 cycles per us
+// converts); DRAM channel rates are fixed in GB/s (noc::CH_GBPS), so their cycle cost grows with f.
+// Clock: estimate() solves f = clk::clock(busy / T(f)) (clk::solve_clock, regula falsi, DESIGN §1.8 / §2.0), busy =
+// compute busy cycles (x power_ratio, or x clk::duty_k for il) + 0.022 per DRAM byte + 0.011 per NoC-only byte. The il
+// closed form uses clk::fixed_clock (T is a max of a + b / f terms). lower_bound prices at F_MAX (no term grows
+// with f).
 
 #include "cost1d.hpp"
 
@@ -45,29 +68,69 @@ namespace {
 constexpr double INF = std::numeric_limits<double>::infinity();
 constexpr double NEG = -INF;
 
-// _cost2d.C at its defaults (AMM_2D_NOC on) as _mode1d reads it
+// _cost2d.C at its defaults (AMM_2D_NOC on) as _mode1d reads it. Sources: the constants register of 2026-11-24
+// (fp_model/CONSTANTS_REGISTER.md, class MECH = one mechanism isolated, COMP = composite / effective / fitted) and the
+// MEAS_dm (DM) / MEAS_cp (CP) sections it cites.
 namespace C {
-constexpr double F_MAX = 1.35;
+constexpr double F_MAX = 1.35;  // GHz: the AICLK cap (= clk::F_MAX). Spec: CAT CLK-1, DESIGN §1.8
+// L_PAGE_DRAM: first response of a lone 2 KB DRAM page, us (the in0 block's latency L0). Measured: DM s4 (576-625
+// cycles), s10.6 (MECH). L_PAGE_L1: first response + barrier of an L1 page block, us (the 500-cycle intercept of
+// 500 + 34 x pages). FITTED: DM s10D intercept (COMP). C_PG_L1: the amm sender's L1 page issue loop, cycles per page.
+// Measured: DM s10D (MECH). CH_PG_GBPS: in0 bank-balance cap per channel (8 x 54.5 x balance). FITTED: DM s2 run A,
+// median channel of placement-blind readers (COMP). DESIGN §2.0, §2.18 N14
 constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, CH_PG_GBPS = 54.5;
+// L_RD_IN1: first response + barrier of a strip block, us (L1 below). FITTED: DM s2 run B intercept, 328-482 cycles
+// (COMP). C_REQ_IN1: a strip request under the in0 burst, cycles. FITTED: W4d in situ, job 219989, DM s15 (COMP); only
+// the fallback here (NOC1D and IN1_CH_SHARE are on, so cost2d's in1_req_us is always passed). C_REQ1_ALONE: a strip
+// request with no in0 DRAM stream, cycles (lower_bound's request time). FITTED: W8 job 221532 (COMP). RD1_GBPS: the
+// per-reader strip cap (a core's block bytes / 30 GB/s). FITTED: DM s2B / s10C in situ, 20-24 B/clk (COMP)
 constexpr double L_RD_IN1 = 0.32, C_REQ_IN1 = 66.0, C_REQ1_ALONE = 52.8, RD1_GBPS = 30.0;
-constexpr double LINK_B_CLK = noc::LINK_B;
+constexpr double LINK_B_CLK = noc::LINK_B;  // B per AICLK cycle on one NoC link (64: one flit per cycle). Spec: NOC-1
+// H_WRONG: hops a multicast reserves from the wrong corner: the whole 17 x 12 ring, 16 + 11. Derived: NoC geometry;
+// measured DM s3 (705-714 cycles per 16 KB). Used when the sender is not at the box's SE corner
 constexpr double H_WRONG = 27;
+// Q_RD: reads outstanding before noc_async_read stalls (q_frac = min(1, Q_RD / pages): the share of a block still to
+// issue when the read unstalls). FITTED: DM s10A (no stall alone up to 128; stalls only on a saturated path, COMP).
+// MC_RESP_SLOW: the multicast's slowdown while the sender's own responses land: 1.0 = none. Measured: DM s10B (in situ
+// no slowdown). C_ISS0_BLK: in0 sender RISC cycles per issued page segment (trid, flush, loop). Measured: W4d2, DM s16.
+// C_ISS1_BLK / C_ISS1_REQ: strip reader RISC cycles per block / per request. Measured: DM s10B zones, which include
+// ~20-40 cycles of zone overhead each (register note 8)
 constexpr double Q_RD = 48, MC_RESP_SLOW = 1.0, C_ISS0_BLK = 106.0, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0;
+// MC_2S: extra cycles per 16 KB of in0 multicast while the receivers also take their strip stream (their NIU port is
+// shared): x2s = MC_2S x min(1, B1 / B0) x min(1, n / nbox). FITTED: DM s10B (418-459 vs 268-305), s4; the scaling is
+// the register's COMP form (p04t03 attn_70b profile 383 vs 391). 2D replaced it (MC_RX_S, DESIGN §2.4); 1D keeps it
 constexpr double MC_2S = 160.0;
+// IN0_OWNSLOT: the sender's in0 slots are freed by its own core's compute (it does not wait for the others). Measured:
+// DM s12. IN1_CH_SHARE: the strip request = C_REQ1_ALONE + the in0 page's mean residual service (cost2d in1_req_us),
+// W11. Both are model switches at their defaults
 constexpr bool IN0_OWNSLOT = true, IN1_CH_SHARE = true;
+// C_NOCW: compute cycles lost per K block while NoC writes land in the core's L1 (unpack / pack share the L1 port with
+// the landing in0 and in1 data). FITTED: CP s4 (+90 one stream, 100-110 two; COMP)
 constexpr double C_NOCW = 100.0;
+// RTT_W_*_CYC: the idle write round trip of a subblock (DRAM / L1), C_WPG: write issue per 2 KB page; together the
+// writer's closing ack after its last subblock (span_of). Measured: DM s1 (389 + 47.4 / page, 373 + 50.1; MECH); in
+// the 1D price since N14 (DESIGN §2.18 N14 "The writer's closing barrier")
 constexpr double RTT_W_DRAM_CYC = 389.0, RTT_W_L1_CYC = 373.0, C_WPG = 48.0;
+// TDP activity per byte: busy core-cycles per DRAM byte and per NoC-only byte (traffic draws on the TDP like compute).
+// Measured: CP s3 (0.0214-0.0230; -1.2 % AICLK per 100 GB/s of DRAM reads). DESIGN §1.8
 constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011;
+// the amm in0 sender's compiled DRAM page issue loop, cycles per page (noc::C_ISS in0_amm 34; N11, DESIGN §2.18)
 double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
 }  // namespace C
 
+// AMM_1D_NOC default 1: the strip request priced as 2D's (C_REQ1_ALONE + the in0 residual; N2, DESIGN §2.18)
 constexpr bool NOC1D = true;  // AMM_1D_NOC default 1
 
+// CH_MED: B per AICLK cycle per DRAM channel by request bytes, log-linear between points: tt-metal's interleaved
+// weight read without a die geometry (tt_cfg) or outside the il price (trb, L1, sub-device, 1D_ILQ=0). FITTED: MEAS_dm
+// s2 run A's median channel of placement-blind readers, assumed for this pattern [A] (not measured in it; DESIGN §2.29)
 const std::vector<std::pair<double, double>>& CH_MED() {
     static const std::vector<std::pair<double, double>> v{{576, 34.0},   {1024, 36.4},  {1088, 36.75}, {2048, 40.5},
                                                           {3072, 41.6},  {4096, 42.05}, {8192, 40.6},  {16384, 39.45}};
     return v;
 }
+// REQ_EFF: the GDDR channel's efficiency by request size (1 / 2 / >= 4 KB requests run at 0.93 / 0.99 / 1.0 of its
+// rate: 1.6 / 0.4 / 0 cycles per request at 1.35 GHz). Measured: MEAS_dm s10.6, DESIGN §1.4, §2.18 N14
 const std::vector<std::pair<double, double>>& REQ_EFF() {
     static const std::vector<std::pair<double, double>> v{{1024, 0.93}, {2048, 0.99}, {4096, 1.0}};
     return v;
@@ -75,6 +138,8 @@ const std::vector<std::pair<double, double>>& REQ_EFF() {
 
 int64_t cdiv(int64_t a, int64_t b) { return (a + b - 1) / b; }  // a >= 0, b > 0
 
+// translated NoC x of the logical columns: 1-7, then 10 on (the DRAM column at x 8-9 adds 2 hops). Spec: model2d_x
+// [D] (register, _mode1d TRANSLATED_COLS); only span_hops reads it (the reservation span is in translated columns)
 std::vector<int> translated_cols(int gx) {
     std::vector<int> c;
     for (int x = 1; x <= 7; ++x) {
@@ -160,6 +225,8 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
         major[i] = best.first;
     }
     Layout L;
+    // rows: each bank's slices in its NoC0 endpoint's row (die row = NoC y - 2), on its side of the DRAM column (x 9),
+    // east first, so its responses share no link where the slices align with the banks (DESIGN §2.5, NOC-27)
     if (place == Place::Rows) {
         std::vector<std::optional<Core>> holder(n);
         for (int b = 0; b < 8; ++b) {
@@ -232,6 +299,8 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
             L.holder = cl.work;
         }
     }
+    // per bank: bytes and requests per K row; per physical NoC0 response link (bank -> holder, X then Y): the bytes and
+    // which banks use it (shared: a bank whose responses share a link with another bank's)
     using PLink = std::pair<XY, XY>;
     std::map<PLink, std::set<int>> link_banks;
     std::map<PLink, int64_t> link_bytes;
@@ -282,9 +351,13 @@ const Layout& need_layout(const std::shared_ptr<const std::optional<Layout>>& p)
     return **p;
 }
 
+// Python-era debug hooks fixed at their defaults (the C++ op does not read them; _debug.py refuses them, DESIGN §2.19):
 bool out_wflush() { return true; }               // OUT_WFLUSH_DEFAULT "1" (debug hook 1D_WFLUSH unset)
-bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: NoC1 for a DRAM output
+bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: NoC1 for a DRAM output (CLK, DESIGN §2.18)
 
+// The 1D TDP activity's power per busy cycle of a LoFi 1x1 subblock vs 1x4 (PR_LOFI_1x1: bf8 0.75, bf4 0.91; 1.0
+// otherwise). FITTED: a lumped ratio measured in MEAS_cp s2 (s9 gives bf4 0.86; register class COMP). The duty form
+// that would replace it (clk::duty_k as 2D) was measured but not landed: DESIGN §2.28 (ACT). Not used for il (NTP)
 double power_ratio(const std::string& dtype, const std::string& fid, int64_t sh, int64_t sw) {
     const int64_t t = sh * sw;
     if (t >= 4) {
@@ -356,6 +429,7 @@ Segs weight_segments(const WeightLayout& w) {
 }
 
 // ------------------------------------------------------------------------------------------------------- prices
+// log-linear interpolation of a (request bytes, value) table (CH_MED, REQ_EFF), clamped at both ends
 double ch_blind(double req_bytes, const std::vector<std::pair<double, double>>& pts) {
     if (req_bytes <= pts[0].first) {
         return pts[0].second;
@@ -371,6 +445,8 @@ double ch_blind(double req_bytes, const std::vector<std::pair<double, double>>& 
     return pts.back().second;
 }
 
+// cycles one request of nbytes holds the channel beyond its bytes: nbytes / chb x (1 / eff - 1), eff = REQ_EFF by size
+// (a GDDR-side time: at a lower AICLK chb is larger and the cycles fewer). DESIGN §2.18 N14
 double req_occ(double nbytes, double chb) {
     if (nbytes >= REQ_EFF().back().first) {
         return 0.0;
@@ -379,10 +455,17 @@ double req_occ(double nbytes, double chb) {
     return nbytes / chb * (1.0 / e - 1.0);
 }
 
+// in0 L1 page issue cycles: tt-metal's TensorAccessor loop (C_PG_L1_TT 44.7, a divide per page over 110 L1 banks) or
+// the amm sender's counter walk (C_PG_L1 34). Measured: N14 stamps (lmh_odd M=256 L1 tt), DESIGN §2.18 N14
 double in0_l1_page_cyc(const Cfg& cfg) { return !cfg.in0_amm ? C_PG_L1_TT : C::C_PG_L1; }
 
+// in0 DRAM page issue cycles: the sender's compiled loop (noc::C_ISS in0_tt 36 / in0_amm 34). Measured: N11, DESIGN
+// §2.18 (MEAS_dm s4's 70 was a probe loop with two runtime divides, not the sender's)
 double in0_page_cyc(const Cfg& cfg) { return noc::c_iss(!cfg.in0_amm ? "in0_tt" : "in0_amm"); }
 
+// The strip read's shape per K block: link = the busiest core's bytes, nreq_max = its requests, occ = the busiest
+// bank's bytes, rsz = the byte-weighted mean request size. An interleaved weight is read one tile per request, its
+// banks loaded evenly (occ = block bytes x n / 8: tt-metal's interleaved page map, DRM-16)
 In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
                    const Cfg* il_cfg) {
     In1Shape r;
@@ -440,10 +523,14 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
     return r;
 }
 
+// The strip block's channel time (us): per bank, its bytes at the GDDR channel's rate chb (noc::ch_bclk: CH_GBPS / f)
+// plus each request's req_occ, times the door factor of door_kresp (N14: K_RESP = 2 responses per door, coupled doors
+// share links; not in the lower bound), plus the activation's DRAM pages on the same channel (act_b); the busiest bank
+// binds. Bounded below by the busiest physical NoC0 link at LINK_B. DESIGN §2.5 "Superseded (N14)", §2.18 N14 / N15
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
                   double act_b, bool lb) {
     const double fk = f * 1e3;
-    if (cfg.w_interleaved || !cfg.geo) {
+    if (cfg.w_interleaved || !cfg.geo) {  // no geometry / interleaved: the busiest bank at CH_MED (FITTED, see above)
         return (occ + act_b) / (ch_blind(req_bytes, CH_MED()) * fk);
     }
     const auto lp = layout_ptr(*cfg.geo, cfg.Nt, cfg.pcn, w_tb, segs, cfg.place, cfg.corner);
@@ -597,6 +684,9 @@ double land_end(double t0, double work, double slow, const std::vector<std::pair
 
 }  // namespace
 
+// One strip block (us): core = max(busiest core's bytes / LINK_B (its response link), its requests x the request time,
+// its bytes / RD1_GBPS (FITTED per-reader cap, see C)); ch = ch_time_us (or, for an L1 weight, the L1 banks' service
+// and the busiest response link). The caller maxes core (+ L_RD_IN1) and ch: both bound the same block
 std::tuple<double, double, int64_t> in1_block_us(
     const Cfg& cfg, int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, double f,
     double act_b, std::optional<double> req_us, bool lb) {
@@ -617,6 +707,9 @@ std::tuple<double, double, int64_t> in1_block_us(
     return {core, resp_link_priced(cfg) ? std::max(ch, l1_resp_link_us(cfg, Nt, ibw, w_tb, f)) : ch, s.nreq_max};
 }
 
+// The strip read's finish time in a port-fair fluid (noc::portfair_finish) with each channel a pseudo-link of its
+// bytes over (bytes / chb + requests x ra). Not in the price since N14: only _pref's placement tie-break reads it, at
+// DOOR_REF_BCLK and noc::REQ_A (DESIGN §2.18 N14 "Landed together", §2.39 step a1)
 double door_fluid(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
                   double chb, double ra, double act_row) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, double, double, double>;
@@ -658,6 +751,10 @@ double door_fluid(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const S
     });
 }
 
+// The DRAM output's write load (CLK G33, DESIGN §2.18 CLK): every output page (row r, column c) goes to bank
+// (r Nt + c) % 8's door on the writer's NoC; -> (the busiest link's pages, the busiest door's pages). Once the path
+// backs up a link passes one page per door time whatever door it feeds (33-flit packets over 16-flit VC buffers,
+// wormhole), so the write phase is max(both) x the door time per page (out_writer)
 std::pair<int64_t, int64_t> write_link_pages(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner, int64_t Mt,
     int noc_) {
@@ -703,6 +800,7 @@ std::pair<int64_t, int64_t> write_link_pages(
     });
 }
 
+// the busiest bank's output pages under the interleaved page map (r Nt + c) % 8
 int64_t out_door_pages(int64_t Mt, int64_t Nt) {
     std::array<int64_t, 8> cnt{};
     for (int64_t r = 0; r < Mt; ++r) {
@@ -716,18 +814,30 @@ int64_t out_door_pages(int64_t Mt, int64_t Nt) {
 std::pair<double, double> out_writer(int64_t Mt, int64_t Nt, double st, double osc, bool dout, int64_t n,
                                      const Cfg* cfg, const Segs* segs, int64_t w_tb, double f) {
     const bool paced = dout && cfg != nullptr && cfg->geo.has_value() && segs != nullptr && f != 0.0;
-    if (paced) {
+    if (paced) {  // a DRAM output with its geometry: issue per flushed subblock + the paced doors (CLK / N14, §2.18)
         const auto [lp, dp] = write_link_pages(*cfg->geo, Nt, cfg->pcn, w_tb, *segs, cfg->place, cfg->corner, Mt,
                                                out_noc1(dout) ? 1 : 0);
+        // the write phase in AICLK cycles: busiest link or door pages x the door's time per page. noc::wr_door_cyc is
+        // N14's 45.8 cycles per 2 KB page scaled by page bytes (the default since DBK2), or with debug hook WRDOOR=1
+        // the probe form WR_DOOR_PKT + WR_DOOR_FLIT x flits (held). DESIGN §2.18 N14, §2.33 round 16 and "DBK2"
         const double door = double(std::max(lp, dp)) * noc::wr_door_cyc(2048.0 * osc);  // PWR (2.33 round 16)
         if (out_wflush()) {
+            // writer RISC cycles per flushed subblock of st pages: (st + 1) x the issue floor, one per page and one per
+            // subblock. Derived: noc::C_ISS_FLOOR (32, DESIGN §2.25); the form is N14's "writer issue per flushed
+            // subblock" (§2.18), the per-subblock floor's own derivation is not recorded
             return {st * noc::C_ISS_FLOOR + noc::C_ISS_FLOOR, door};
         }
         return {c2::writer_cycles("dram", st, "max", n), door};
     }
+    // no geometry (tt_cfg) or an L1 output: MEAS_dm s1's writer table per subblock (cost2d writer_cycles), no door term
     return {c2::writer_cycles(dout ? "dram" : "l1", st, "max", n), 0.0};
 }
 
+// N12 read-ahead steal (DESIGN §2.18 N12): with 3+ in1 slots a door-paced door serves the near readers' next block
+// before its last-merging reader's current one. Per bank: the reader with the smallest request-tree share s
+// (noc::rr_shares, the round-robin shares per merge from the door) among n readers waits for the part (1 - n s) of the
+// others' bytes; -> the worst bank's wait as a fraction of the busiest bank's bytes (simulate scales it by rd1ch).
+// Measured: N12_TS stamps, attn_70b (0.5 x 3 x 34.8 KB / 46 B/clk = 1.13 k priced vs 1.1 k lag)
 double readahead_steal(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
                        bool corner) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool>;
@@ -792,6 +902,8 @@ double readahead_steal(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, co
     });
 }
 
+// the strip reads' static request VC per bank: bank & 3 (wstream's rule), so readers of different doors in a column do
+// not block each other head-of-line. Measured: exabox 234508 (gdn_inproj ibw 16 85.6 -> 76.8 us), DESIGN §2.18 N10
 std::array<int, 8> strip_vcs() {  // _cost_bands.REQ_VC(b) & 3 (debug hook 1D_WVC unset)
     std::array<int, 8> v{};
     for (int b = 0; b < 8; ++b) {
@@ -809,6 +921,9 @@ uint32_t strip_vcmap() {
     return m;
 }
 
+// Request head-of-line wait (cycles per K block) of the slowest strip reader on its path under strip_vcs
+// (noc::hol_waits, N9 / N10: outstanding = ibw per flow, the piece time at CH_SHARED_BCLK, merge = true). 0 on every
+// measured shape under bank & 3. DESIGN §2.18 N10 "Priced"; the clock is not an input (N15)
 double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
                      int64_t ibw) {
     using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int64_t>;
@@ -862,9 +977,12 @@ double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, cons
 std::optional<std::pair<uint32_t, uint32_t>> slots(int64_t nb, bool in0_amm, int64_t ns1, int64_t Mt, int64_t pcn,
                                                    int64_t ibw, int64_t w_tb, int64_t budget, int64_t ocb,
                                                    int64_t atb) {
+    // nslot rules (DESIGN §2.5): double-buffered when there are 2+ blocks; the amm in0 sender takes 3 slots (its
+    // prefetch) from 3 blocks on, the tt sender 2; the strip CB takes ns1 (2 or 3) slots, 3 only from 3 blocks on
     const int64_t dbuf = nb > 1 ? 2 : 1;
     const int64_t s0 = (in0_amm && nb >= 3) ? 3 : dbuf;
     const int64_t s1 = std::min(ns1, nb >= 3 ? int64_t(3) : dbuf);
+    // the CBs in L1: in0 slots + in1 slots + per output tile its CB bytes and a 4 KB fp32 partials tile (cb_intermed0)
     if (Mt * ibw * s0 * atb + pcn * ibw * s1 * w_tb + Mt * pcn * (ocb + 4096) > budget) {
         return std::nullopt;
     }
@@ -889,6 +1007,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
     for (int64_t n = 2; n <= ncores; ++n) {
         pcns.insert(cdiv(Nt, n));
     }
+    // AMM_1D_PCN: a process environment switch (not a _debug.py hook): only this slice width (forced-config A / B runs)
     const char* pcn_only = std::getenv("AMM_1D_PCN");  // debug hook: only this slice width
     for (const int64_t pcn : pcns) {
         const int64_t n = cdiv(Nt, pcn);
@@ -905,6 +1024,8 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
         if (pair && (pcn % 2 || last % 2)) {
             continue;
         }
+        // subblocks: width <= 4, h x w <= 4 (the fp32 Dst's half-sync holds 4 tiles); a wider padded width for the last
+        // core except at HiFi4 (DESIGN §2.5 "Candidates")
         int64_t sw0 = 0, swp = 0;
         for (int64_t d = 1; d < 5; ++d) {
             if (pcn % d == 0 && last % d == 0 && ev(d)) {
@@ -941,7 +1062,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
             }
         }
         for (int64_t ibw = 1; ibw <= Kt; ++ibw) {
-            if (Kt % ibw || ibw > 40) {
+            if (Kt % ibw || ibw > 40) {  // ibw divides Kt, at most 40: a candidate-space choice (DESIGN §2.5)
                 continue;
             }
             if (kw.ibw_only && int64_t(*kw.ibw_only) != ibw) {
@@ -949,6 +1070,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
             }
             const int64_t nb = Kt / ibw;
             for (const bool in0 : kw.in0s) {
+                // ns1 2 or 3 for strip weights from 3 blocks on (both priced); an interleaved weight's reader takes 2
                 const std::vector<int64_t> ns1s =
                     (nb >= 3 && !kw.w_interleaved) ? std::vector<int64_t>{2, 3} : std::vector<int64_t>{2};
                 for (const int64_t ns1 : ns1s) {
@@ -1029,6 +1151,9 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
     return out;
 }
 
+// N15 P40: an in0 DRAM page block waits once at its channel behind the strip door's committed AXI bursts: the rest of
+// the one in service (half on average) and the next, 1.5 x min(the busiest bank's request bytes, AXI_BURST) at the
+// channel rate (cycles). Measured: P40, exabox 238258 / TTOP p04t03 (+176..+202 cycles at 4 KB), DESIGN §2.18 N15
 double in0_door_wait(const Cfg& cfg, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, double f) {
     const double chb = noc::ch_bclk(f);
     double s = 0.0;
@@ -1055,17 +1180,31 @@ double in0_door_wait(const Cfg& cfg, int64_t Nt, int64_t pcn, int64_t w_tb, cons
 // Python reference (parity).
 namespace {
 
+// IL_RT: the unloaded il request round trip (issue to response landed), cycles. Measured: DRM exabox 263451 (one bank,
+// 1088 B requests), DESIGN §2.29. IL_ISS0 / IL_ISS: the il reader's issue cycles per block / per request. Measured: HRV
+// job G, DESIGN §2.30. IL_DT / IL_T_REF: the fluid's time step (8 cycles, x ceil(read bound / IL_T_REF) for long
+// reads): numerics only (fluid path, 1D_ILCF=0)
 constexpr double IL_RT = 437.0, IL_ISS0 = 108.0, IL_ISS = 40.5, IL_DT = 8.0, IL_T_REF = 100000.0;
+// IL_BUF: requests per router input VC buffer (one request = one flit; 16-flit VC buffers). Spec / model: ttsim's NoC
+// model and NTP 266622's queue (C = 32 + 16 x hops), DESIGN §2.30, §4 IBW-1 round 9. IL_GX / IL_GY: the NoC torus,
+// 17 x 12
 constexpr int IL_BUF = 16, IL_GX = 17, IL_GY = 12;
 // IBW (DESIGN.md 2.33, _mode1d.IL_SKEW / IL_NPH): the launch spread of a program's cores, every row group split into
-// IL_NPH launch-phase classes starting at IL_SKEW p / (IL_NPH - 1) with 1 / IL_NPH of its requests
+// IL_NPH launch-phase classes starting at IL_SKEW p / (IL_NPH - 1) with 1 / IL_NPH of its requests.
+// IL_SKEW: Measured: first-stamp spread 725-742 cycles over 32 or 64 readers (exabox 267265 Galaxy, NTP 267045 QB2),
+// not fitted to a landing. IL_NPH: a resolution choice (4 -> 8 moves tra's prices <= 0.4 %; 2 does not resolve ibw 8
+// vs 16). Both are read only by the fluid / request-level il paths (1D_ILCF=0), not by ILCF2
 constexpr double IL_SKEW = 740.0;
 constexpr int64_t IL_NPH = 4;
 
+// Debug hook 1D_ILQ (_debug.py): "0" prices the il weight at CH_MED on one core's timeline (the pre-NTP price) instead
+// of the il read; default on (DESIGN §2.30)
 bool il_enabled() { return debug::get_or("1D_ILQ", "") != "0"; }
 
 // IBW round 11 (DESIGN.md 2.33, §4 IBW-1 rounds 9-11): choose() refines the 1D il candidates with the request-level
 // read (il_req.hpp); debug hook 1D_ILR=0: the fluid il price only (A / B)
+// Debug hook 1D_ILR (_debug.py): "0" turns the request-level refine off; default on, but it runs only with 1D_ILCF=0
+// (under ILCF2, the default, the closed form prices il and il_req.hpp is out of the planning path)
 bool il_req_enabled() { return debug::get_or("1D_ILR", "") != "0"; }
 
 // one request-level run (il_req_price, on this thread): simulate sets T_of (the output tail and the period / dispatch
@@ -1110,15 +1249,21 @@ IlReaders il_readers(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb) {
 
 // ILCF2 (DESIGN.md 2.33 round 13): the il price in closed form (default); debug hook 1D_ILCF=0: the fluid il read and
 // the request-level refine (1D_ILR) as before
+// Debug hook 1D_ILCF: "0" switches ILCF2 off. Note: 1D_ILCF is not in _debug.py's KNOWN set, so the package refuses
+// it (force() / AMM_DEBUG raise); only a direct debug::set (offline harness) reaches it
 bool il_cf_enabled() { return debug::get_or("1D_ILCF", "") != "0"; }
 // IL0 (DESIGN.md 2.33 round 15): the in0 sender's chain in the il closed form (default); debug hook 1D_IL0=0: without it
+// Debug hook 1D_IL0 (_debug.py): "0" drops the in0 sender's chain from the il closed form; default on
 bool il0_enabled() { return debug::get_or("1D_IL0", "") != "0"; }
 // ILNOC1 (round 12; default on since INT4): the program reads the shared-row door pair's cross banks on NoC1
 // (mode1d_program.cpp, the same hook; 1D_ILNOC1=0: off in the price and the program alike)
+// Debug hook 1D_ILNOC1 (_debug.py): "0" reads every il bank on NoC0 (price and program); default "1"
 bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0"; }
 // DBK (DESIGN.md 2.33 round 17): in0r_il.cpp's block order (mode1d_program's il_order: the same choice). 0: round 12's
 // (the default); A / B arms with a second in0 slot: 1 the next credit before the cross reads' barrier (1D_ILCRED=1),
 // 2 one polling loop (1D_ILPOLL=1), 3 one event loop with no blocking wait (1D_ILEVT=1)
+// Debug hooks 1D_ILEVT / 1D_ILPOLL / 1D_ILCRED (_debug.py): "1" selects order 3 / 2 / 1 (checked in that order);
+// default order 0. Each was measured slower than order 0 (273809 / 273902 / 273808, §2.33 round 17)
 int il_order(int64_t nslot0) {
     if (nslot0 < 2) {
         return 0;
@@ -1134,8 +1279,12 @@ int il_order(int64_t nslot0) {
 // DBK: with orders 0 / 1 RISCV_0 pushes in1 block k (and then issues block k + 1) only after the NoC1 RISC's count,
 // which follows block k's in0 data: in1 block k + 1 is delivered >= in0 block k's delivery + one reader block (issue +
 // round trip). Priced in IL0's chains (debug hook 1D_ILA=0: not priced, A / B only)
+// Edge (a) is deterministic (the kernel's order, measured 0.14-0.5 us after in0 multicast(k) on every block, 273615):
+// derived, no constant. DESIGN §2.33 round 17 (mechanism C8) and round 18 ("Price")
+// Debug hook 1D_ILA (_debug.py): "0" leaves edge (a) out of the il price; default on
 bool il_a_enabled() { return debug::get_or("1D_ILA", "") != "0"; }
 // the NoC1 endpoint of each channel (blackhole_140_arch.yaml dram_views, worker_endpoint[1], the views EP_NOC0 follows)
+// Spec: tt-metal's blackhole_140_arch.yaml (the pre-relocation DRAM view, as noc::EP_NOC0; DESIGN §1.1)
 constexpr std::array<XY, 8> EP_NOC1_IL{{{0, 1}, {0, 10}, {0, 4}, {0, 7}, {9, 1}, {9, 10}, {9, 4}, {9, 7}}};
 
 // The read's loads of a layout: every door's reads (one channel per bank) and the busiest response link's packets, over
@@ -1226,6 +1375,13 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
 // laggards' share of a block is the door work left when half its readers have finished: 1 - the median reader's last
 // position in that order. Per block boundary the price adds that share of the block's read time, less the chain the
 // next block pays anyway (the credit, multicast and flag, the reader's first issue and round trip).
+// Provenance: the door order (the 1:1 interleave) is derived from the routes and the arbitration (SOC deck "bh noc
+// deepdive": iSLIP, per-packet round robin); no new constant. FITTED: that the exposed part is the laggards' share
+// past the MEDIAN reader, and that the overlap equals the next block's chain, are modelling choices read from the
+// timelines and chosen because they fit the five measured points (Galaxy il_head 18 / 4, 8, 16; QB2 q27 m128 2 / 4,
+// 2 / 16). Not derived: DESIGN §4 DBK-1, unresolved (§2.33 round 19 "What it does not settle")
+// Debug hook 1D_ILTAIL (_debug.py): "0" leaves the barrier tail out of the il price (= il0's / 82382fe08e4's picks);
+// default on
 bool il_tail_enabled() { return debug::get_or("1D_ILTAIL", "") != "0"; }
 thread_local bool t_il_lb = false;  // lb_at: the tail's bound over every clock <= f (its overlap counts cycles)
 
@@ -1357,6 +1513,8 @@ double il_tail_frac(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
     return memo.emplace(key, best).first->second;
 }
 
+// f_L: the busiest NoC0 response link's load in bank streams (each (reader, bank) flow weighted by its share of the
+// bank's reads), for il_rate's link bound. DESIGN §2.29 (the row-11 response links: 1.45-1.65 on the dies measured)
 double il_link_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt) {
     const auto R = il_readers(geo, Nt, pcn, w_tb);
     std::array<int64_t, 8> tot{};
@@ -1402,6 +1560,10 @@ double il_link_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
     return m;
 }
 
+// The il read's per-bank rate r (B per AICLK cycle; the fluid path and its lower bound, 1D_ILCF=0): r = min(door, link
+// payload / f_L). Door = CH_GBPS / f x door_hol_frac(4) (a column's four doors behind one request FIFO, 0.900; IBW
+// round 6, §2.33); link payload = w_tb / (w_tb / 64 + 1) B per flit cycle (a 1088 B response is 18 flits: 60.44 B per
+// link cycle). Derived: routes, placement, flit count (DESIGN §2.29 "Nothing fitted")
 double il_rate(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, double f) {
     // INT2: the door model shared with the 2D strip read (noc::CH_GBPS, noc::door_hol_frac, noc::DOOR_RD)
     return std::min(noc::CH_GBPS / f * noc::door_hol_frac(4),
@@ -1416,6 +1578,8 @@ struct IlGroups {
     std::vector<double> ph;  // IBW: each (phase) group's launch
 };
 
+// NTP (DESIGN §2.30): the readers' row groups (physical row, side of x 9): the request streams the merge rule serves;
+// per block and group the requests to each door column (banks 0-3 west column 0, 4-7 east column 9). Fluid path only
 IlGroups il_groups(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, int64_t ibw) {
     const auto R = il_readers(geo, Nt, pcn, w_tb);
     IlGroups G;
@@ -1496,7 +1660,7 @@ template <class Gate>
 std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, int64_t Kt, int64_t Nt, int64_t nb,
                                                            int64_t w_tb, double R, Gate&& gate) {
     const int64_t ng = int64_t(G.keys.size());
-    const double Rs = 4.0 * R;
+    const double Rs = 4.0 * R;  // a door column's four doors are one server of 4 r (one request VC: one FIFO, §2.30)
     // _mode1d: IL_DT x ceil(read bound / IL_T_REF) (numerics only)
     const double dt = IL_DT * double(std::max<int64_t>(1, int64_t(std::ceil(double(Kt * Nt * w_tb) / 8.0 / R / IL_T_REF))));
     std::vector<int64_t> blk(ng, 0), ptr(ng, 0);
@@ -1511,7 +1675,7 @@ std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, in
     std::vector<std::vector<std::optional<double>>> land(ng, std::vector<std::optional<double>>(nb));
     double t = 0.0;
     int64_t ndone = 0;
-    const int64_t yd = 11;
+    const int64_t yd = 11;  // the door row the merge order is counted from (row 11: doors 0 and 4, §2.29 / §2.30)
     // ILFAST: the gate is a function of the landings (the coupled loop advances on them; with them unchanged a call
     // makes no progress and returns what it returned). The first gate call after a landing is still made where the
     // reference makes it (it advances the loop then); after it, a known gate is reused and an unknown one not re-asked
@@ -1525,6 +1689,8 @@ std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, in
                 continue;
             }
             const auto& a = G.arr[g][blk[g]];
+            // request j reaches the door column at the block start + its issue (IL_ISS0 + IL_ISS (j + 1)) + half the
+            // round trip
             while (ptr[g] < G.nreq[g] && start[g] + IL_ISS0 + IL_ISS * double(ptr[g] + 1) + IL_RT / 2 <= t) {
                 pend[g][0] += a[0][ptr[g]];
                 pend[g][1] += a[1][ptr[g]];
@@ -1567,6 +1733,9 @@ std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, in
                 const int64_t ha = hop(a.first.first), hb = hop(b.first.first);
                 return ha != hb ? ha < hb : a.first.second < b.first.second;
             });
+            // the column's queue below its first merge: 4 doors x DOOR_RD accepted reads + IL_BUF per hop (NTP: C =
+            // 32 + 16 x hops requests, DESIGN §2.30); the merge rule fills it, each backed-up merge round robin per
+            // stream
             const double C_ = double(noc::DOOR_RD * 4 + IL_BUF * hop(streams[0].first.first));
             const double space = C_ - occ[s];
             if (space <= 1e-12) {
@@ -1663,7 +1832,7 @@ std::vector<std::vector<std::optional<double>>> il_coupled(const IlGroups& G, in
             }
             if (left[g] <= 1e-6 && ptr[g] >= G.nreq[g]) {
                 const int64_t k = blk[g];
-                land[g][k] = t + IL_RT / 2;
+                land[g][k] = t + IL_RT / 2;  // the block lands half a round trip after its last read leaves the door
                 if (k + 1 >= nb) {
                     ++land_gen;
                     done[g] = true;
@@ -1719,7 +1888,10 @@ struct IlOut {
     double C_last = 0, last = 0, A0 = 0, B0 = 0;
 };
 
-// _mode1d._simulate_il
+// _mode1d._simulate_il (1D_ILCF=0 only; DESIGN §2.30 / §2.33): the il read (the fluid il_coupled, or under t_ilr the
+// request-level il_req::Sim) coupled block by block to every group's compute and the in0 sender's chain (credits,
+// DRAM read with the 3-slot prefetch, multicast, flag), in cycles. Group g's block k starts once its own block
+// k - nslot1 is computed; it computes block k once in1 and the in0 flag have landed and block k - 1 is done
 IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f, int64_t nb, int64_t nslot0,
                   int64_t nslot1, double t_blk, double reload, double rd0, double L0, double mc0, double fl0,
                   double cred, double iss0, double q_frac, int64_t n, bool din, double w_in0, bool own, int64_t atb,
@@ -1729,6 +1901,8 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
     const double rd0_c = rd0 * fk, L0_c = L0 * fk, mc0_c = mc0 * fk, fl0_c = fl0 * fk, cred_c = cred * fk;
     const double iss0_c = iss0 * fk;
     const double w_in0_c = din ? w_in0 * fk : 0.0;
+    // N15 P42: the n - 1 receivers' credit atomics serialize at the sender (ATOM_TGT each) and its block's pages land
+    // one flit per cycle into its NIU (r_land); both share the sender's NIU (DESIGN §2.18 N15)
     const double a_cred_c = double(std::max<int64_t>(0, n - 1)) * noc::ATOM_TGT;
     const double r_land_c = double(n0 * noc::flits(double(atb)));
     const double slow_mc = C::MC_RESP_SLOW;
@@ -1982,6 +2156,8 @@ double blk_fixed_cycles(const std::string& dtype, int64_t Mt, int64_t pcn, int64
 namespace {
 // P8 debug hook 1D_SIM=1: the 1D strip estimate by the block loop instead of the closed form (A / B only; read once per
 // debug::set generation, per thread)
+// Debug hook 1D_SIM: "1" selects the block loop; default the closed form (DESIGN §2.39 step a2). Note: 1D_SIM is not
+// in _debug.py's KNOWN set (the package refuses it); only a direct debug::set (offline harness) reaches it
 bool sim_1d() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = false;
@@ -2014,6 +2190,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const int64_t B0 = n0 * atb;
     double r0, L0;
     if (din) {
+        // the sender's page rate: its issue loop (one page per in0_page_cyc cycles), capped by the 8 channels at
+        // CH_PG_GBPS x the block's bank balance (FITTED cap, see C)
         const double bal = c2::in0_bank_balance(Mt, Kt, ibw, nb);
         r0 = std::min(double(atb) * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * bal);  // GB/s
         L0 = C::L_PAGE_DRAM;
@@ -2021,20 +2199,30 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         r0 = double(atb) * f / in0_l1_page_cyc(cfg);
         L0 = C::L_PAGE_L1;
     }
-    const double rd0 = double(B0) / (r0 * 1e3);
+    const double rd0 = double(B0) / (r0 * 1e3);  // the block's in0 read after its first response (us)
+    // hops the multicast reserves: the box's span from the SE corner (translated columns, MEAS_dm s3), else H_WRONG
     const double H = cfg.corner ? double(span_hops(gx, gy)) : C::H_WRONG;
     const int64_t B1 = ibw * pcn * w_tb;
     const double x2s = C::MC_2S * std::min(1.0, double(B1) / double(B0)) * std::min(1.0, double(n) / double(nbox));
+    // multicast into the box's nbox - 1 receivers, and the flag after it (cost2d mcast_us / flag_us: NoC link and
+    // path-reservation terms, DESIGN §2.4 / §2.18)
     const double mc0 = c2::mcast_us(double(B0), nbox - 1, H, f, x2s);
     const double fl0 = c2::flag_us(H, f);
+    // the receivers' credit chain: n - 1 atomic increments serialized at the sender, when the last lands, less the
+    // flag's own trip (noc::credit_chain, ATOM_TGT 10.3 each; N14 stamps 1.07 k priced vs 1.15 k, DESIGN §2.18 N14)
     const double cred = (noc::credit_chain(double(std::max<int64_t>(0, n - 1)), H) - noc::lat_oneway(H)) / fk;
     const double q_frac = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, n0)));
+    // the sender RISC's issue per block: C_ISS0_BLK + pages x C_ISS0_PG (MEAS_dm s16 form 106 + 34 / page)
     const double iss0 = (C::C_ISS0_BLK + double(n0) * C::C_ISS0_PG()) / fk;
     const bool own = C::IN0_OWNSLOT;
 
     // ---- in1: every core reads its own pcn columns (one request per K row per segment), barrier per block (NoC0)
+    // act_b: the block's DRAM activation bytes on the busiest channel (8 channels x the bank balance; [A] even spread,
+    // register _mode1d:360), which the strip read shares
     const double act_b = din ? double(Mt * ibw * atb) / (8 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
     std::optional<double> req1;
+    // the strip request time: cost2d in1_req_us (C_REQ1_ALONE + the in0 page's mean residual service at the in0
+    // stream's rate, here the lower of the read rate and the compute's consumption rate) (N2, DESIGN §2.18)
     if (NOC1D && C::IN1_CH_SHARE) {
         const double tb_ = (double(Mt * pcn * ibw) * c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16) +
                             blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16)) /
@@ -2048,18 +2236,20 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double rd1 = std::max(rd1c, rd1ch);
     const double L1 = C::L_RD_IN1;
     double steal = 0.0;
-    if (nslot1 > 2 && has_geo) {
+    if (nslot1 > 2 && has_geo) {  // N12: the read-ahead steal, only with 3 in1 slots (us per block)
         steal = rd1ch * readahead_steal(*cfg.geo, Nt, pcn, w_tb, segs, cfg.place, cfg.corner);
     }
-    const double iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
-    const double w_in0 = din ? in0_door_wait(cfg, Nt, pcn, w_tb, segs, f) / fk : 0.0;
+    const double iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;  // the strip reader's issue per block
+    const double w_in0 = din ? in0_door_wait(cfg, Nt, pcn, w_tb, segs, f) / fk : 0.0;  // N15 P40
 
     // ---- compute (CMO, DESIGN.md 2.32: per subblock the slower of math and the pack thread; per block c_blk plus the
     // partials handshake's exposed pops)
     const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16);
     const double cblk = blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16);
+    // a block: Mt x pcn x ibw tile pairs at cyc each (cost2d eff_pair_cycles) + c_blk / handshake + C_NOCW (FITTED, C)
     const double t_blk = (double(Mt * pcn * ibw) * cyc + cblk + C::C_NOCW +
                           (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
+    // the last block's partials reload (L1 accumulation, nb >= 2): cost2d reload_cycles, paid once
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
     const int64_t nsub = (Mt / sh) * (pcn / sw);
@@ -2072,6 +2262,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double p_act = double(sh * sw) * act_cyc / fk +
                          (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
     const double rtt = dout ? C::RTT_W_DRAM_CYC : C::RTT_W_L1_CYC;
+    // the kernel span from the last block's compute end: each subblock of the last block is packed at its share of the
+    // block (+ the epilogue p_act) and written one at a time (w each); the DRAM doors' paced phase from the first
+    // packed subblock; the closing ack one write round trip after the last subblock (rtt + C_WPG per page). Summed
+    // along the writer's chain, maxed against the door pace (both bound the same writes)
     auto span_of = [&](double C_last, double r1v) {
         const double last_start = C_last - t_blk - reload;
         const double per_sub = (t_blk + reload) / double(nsub);
@@ -2109,12 +2303,22 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // round trip; each reader's own chain (block issue + round trip, nb blocks); then the last block's compute, or
         // the compute chain (cycles)
         const IlLoad& ld = il_load(*cfg.geo, Nt, pcn, w_tb, Kt, il_noc1_enabled());
+        // the door channel's time per read: w_tb bytes at CH_GBPS (fixed in ns: CH_GBPS / f B per cycle)
         const double door_cyc = double(w_tb) / (noc::CH_GBPS / f);
-        const double FLc = double(w_tb / 64 + 1);
+        const double FLc = double(w_tb / 64 + 1);  // flits per response packet (64 B flits + the header)
+        // DOOR_LAT: accept to response start = the unloaded round trip less the hops (a request and its response cross
+        // one x ring (17) and one y ring (12): 29 hops of il_req::HOP) and DELIVER (437 - 261 - 14 = 162). DESIGN §4
+        // IBW-1 round 9 (DOOR_LAT); il_req::DELIVER's own source: see il_req.hpp
         const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
         const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
+        // R: three hard bounds on the read, maxed: the busiest response link's packets x FL cycles each; the busiest
+        // door's reads x its channel time; the door slot loop: DOOR_RD slots, each held from accept until the response
+        // tail leaves (door_lat + FL), so at most DOOR_RD reads per (door_lat + FL). DESIGN §2.33 round 12 / 13
         const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, nbmax * (door_lat + FLc) / double(noc::DOOR_RD)});
+        // each reader's own chain: nb blocks of (block issue IL_ISS0 + IL_ISS per request of the widest reader + one
+        // round trip); a second lower bound on the read end (round 13)
         const double chain = double(nb) * (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT);
+        // DBK (a): T1 = one reader block, only where a reader reads a cross bank on NoC1 and the order is 0 or 1
         if (ld.xr && il_order(nslot0) < 2 && il_a_enabled()) {
             il_T1 = (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT) / fk;
         }
@@ -2124,13 +2328,18 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // fall at a lower clock (every read-bound term is a + b / f, b >= 0)
         double il_tail = 0.0;
         if (il_tail_enabled() && nb > 1) {
+            // tail = a x Rb / nb: a = the laggards' share of a block (il_tail_frac), Rb / nb = one block's read time
             const double tail = il_tail_frac(*cfg.geo, Nt, pcn, w_tb, Kt, il_noc1_enabled(), ibw) * Rb / double(nb);
+            // ovl = the next block's chain (first issue IL_ISS0 + round trip IL_RT + in0 credit, multicast and flag).
+            // FITTED: the chain as the overlap is chosen to fit five measured points, not derived (DESIGN §4 DBK-1)
             const double ovl =
                 (IL_ISS0 + IL_RT + (cred + mc0 + fl0) * fk) * (t_il_lb ? std::max(1.0, f / clk::F_MIN) : 1.0);
-            il_tail = double(nb - 1) * std::max(0.0, tail - ovl);
+            il_tail = double(nb - 1) * std::max(0.0, tail - ovl);  // at each of the nb - 1 block boundaries
         }
+        // the read ends at the first request's issue and round trip + R (+ the tail), or at the reader's own chain
         const double read_end = std::max(IL_ISS0 + IL_ISS + IL_RT + Rb + il_tail, chain);
         IlOut o;
+        // then the last block's compute (+ reload), or the compute chain alone (nb blocks back to back): the later
         o.C_last = std::max(read_end + (t_blk + reload) * fk, double(nb) * t_blk * fk + reload * fk) / fk;
         o.last = read_end / fk;
         o.A0 = (IL_ISS0 + IL_ISS + IL_RT) / fk;
@@ -2170,6 +2379,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             w1.emplace_back(t1, r1_ahead);
         }
     };
+    // a contended landing at half the port (LINK_B / 2): slowed multicasts landed at 26.6-30.8 B/clk. Measured: P5g,
+    // DESIGN §2.18 N6 (L1W, NAT-4). The slowdown factors are that rate over the unslowed landing rate
     const double land_b = C::LINK_B_CLK / 2;  // B/clk
     const double rd0_slow = std::min(1.0, land_b / (double(B0) / (rd0 * fk)));
     const double mc_fix = (noc::PKT_GAP + noc::PR_FIX + noc::PR_HOP * H) / fk;  // reservation: not a landing
@@ -2281,6 +2492,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             }
             return L;
         };
+        // lam = Lam(lam): Lam is non-increasing in lam, so one root; regula falsi (Illinois) from Lam(inf), as 2D
+        // (DESIGN §2.37)
         double lam = t_blk;
         if (nb > 1) {
             const bool fixed = !(l1_cont || (din && w_in0 != 0.0));
@@ -2532,6 +2745,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double c_last_v = closed ? C_last_c : C_end.back();
 
     // ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
+    // busy core-cycles over the run; the clock solve takes clk::clock(busy / T) (DESIGN §1.8, §2.0 "Clock"). Compute:
+    // per core Mt pcn Kt pairs x cyc + per block (c_blk + C_NOCW) + reload. il: x clk::duty_k at the FPU duty d = MVMUL
+    // cycles (16 per pair per fidelity phase) / busy cycles, with ACT's measured points below the 2D range (DUTY_K_IL,
+    // DESIGN §2.28 / §2.30). Other weights: x power_ratio (FITTED, above; the duty form is not landed, §2.28)
     double busy;
     if (ilq) {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d)
         const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
@@ -2543,6 +2760,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
     const int64_t W_dram = cfg.l1b ? 0 : W_b, W_noc = cfg.l1b ? W_b : 0;  // L1W: an L1 weight's bytes are NoC energy
+    // DRAM bytes: the weight, a DRAM activation, a DRAM output. NoC-only bytes: the in0 multicast (counted once, [A]
+    // register), an L1 activation's read, an L1 weight, an L1 output. CP s3 per-byte constants (C)
     busy += C::DRAM_CYC_PER_B * (double(W_dram + (din ? A_b : 0)) + (dout ? O_b : 0.0));
     busy += C::NOC_CYC_PER_B * (double(A_b + (din ? 0 : A_b) + W_noc) + (dout ? 0.0 : O_b));
     Terms tm;
@@ -2584,6 +2803,8 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
             return run(f);
         }
     }
+    // otherwise the fixed point f = clock(busy / T(f)) by clk::solve_clock (regula falsi from F_MAX; tolerance 5e-4 =
+    // TIE, the solve's resolution; at most 10 runs; DESIGN §2.0 "Clock" / "Ties")
     auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
     const auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
     return {r.T, r.state};
@@ -2672,6 +2893,8 @@ std::vector<ReqPick> il_req_refine(int64_t Mt, int64_t Kt, int64_t Nt, const std
                                    const std::vector<const Cfg*>& ils, double seed, double lim, double tie) {
     const size_t m = ils.size();
     unsigned nth = std::max(1U, std::min(16U, std::thread::hardware_concurrency()));
+    // Debug hook 1D_ILR_THREADS: the refine's worker count (measurement only; default min(16, cores)). Not in
+    // _debug.py's KNOWN set (the package refuses it); only a direct debug::set reaches it. 1D_ILCF=0 path only
     if (const auto th = debug::get_or("1D_ILR_THREADS", ""); !th.empty()) {  // measurement only: the worker count
         nth = std::max(1U, unsigned(std::stoul(th)));
     }
@@ -2786,11 +3009,13 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     }
     const double rd0 = double(B0) / (r0 * 1e3);
     const double H = cfg.corner ? double(span_hops(gx, gy)) : C::H_WRONG;
-    const double mc0 = c2::mcast_us(double(B0), int64_t(gx) * gy - 1, H, f, 0.0);
+    const double mc0 = c2::mcast_us(double(B0), int64_t(gx) * gy - 1, H, f, 0.0);  // no MC_2S term (a bound)
+    // the in0 chain's bound: with the prefetch (3 slots) its reads stream (L0 + nb rd0), else each block serializes
+    // read and multicast; never below nb multicasts
     double s0 = cfg.nslot0 > 2 ? L0 + double(nb) * rd0 : double(nb) * (L0 + rd0 + mc0);
     s0 = std::max(s0, double(nb) * mc0);
     std::optional<double> req;
-    if (NOC1D && C::IN1_CH_SHARE) {
+    if (NOC1D && C::IN1_CH_SHARE) {  // the request alone (no in0 residual): a lower bound on in1_req_us
         req = C::C_REQ1_ALONE / (f * 1e3);
     }
     const auto [rd1c, rd1ch, nr] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, 0.0, req, true);
@@ -2802,6 +3027,8 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     const int64_t nsub = (Mt / sh) * (pcn / sw);
     const double osc = cfg.osc();
     const auto [w, door_cyc] = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);
+    // each chain alone bounds the span (maxed, never summed): compute; the in0 chain + the last block; the strip
+    // reads + the last block; nb - 1 blocks + the writer (its subblocks one at a time, or the doors' paced phase)
     const double span = std::max({comp, s0 + blk, s1 + blk,
                                   double(nb - 1) * blk + std::max(double(nsub) * w, door_cyc) / fk});
     const double per = cost2d::period(span, uint32_t(n));
@@ -2850,6 +3077,8 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
     return lb_at(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs, C::F_MAX);
 }
 
+// The measured tie preference (DESIGN §2.0 "Ties": 1D tt sender, 2 in1 slots, then placement, then fewer cores): among
+// prices within TIE, the larger tuple wins. The placement key is door_fluid at DOOR_REF_BCLK (N13 / N14)
 std::tuple<bool, bool, int64_t, int64_t> pref(const Cfg& c, int64_t w_tb, const Segs* segs) {
     double door = 0.0;
     if (w_tb && segs && !segs->empty() && c.geo && !c.w_interleaved) {
@@ -2876,6 +3105,8 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
         const double lb = lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, segs);
         cands.emplace_back(lb, std::move(c));
     }
+    // branch and bound (DESIGN §2.0 "Search"): candidates in lower_bound order, priced until the next bound passes the
+    // best x (1 + TIE); lb_above skips one whose bound at its own activity's clock already passes it (P8, §2.39)
     std::stable_sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::optional<Choice> best;
     const double lim = bound.value_or(INF);
@@ -2887,6 +3118,8 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
     // on most layouts) are ordered by the direction of the mechanism the bound leaves out (the doors starve together at
     // block turnovers and on request head-of-line, both growing with each reader's per-block burst): the smallest
     // per-reader burst per block (ibw x pcn tiles), then more readers, then _pref
+    // FITTED (a modelling choice validated against data, not derived): burst-first was chosen over _pref's order on
+    // the two-NoC simulator (8 harvests) and the 16 measured configs (fp_model/ibw/ilcf/tie.py; device check 272230)
     const bool il_cf = il_cf_enabled();
     auto prefer = [&](const Cfg& c, const Cfg& b) {
         if (il_cf && il_applies(c) && il_applies(b)) {
@@ -2990,6 +3223,7 @@ Cfg tt_cfg(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& key) {
 }
 
 // ---------------------------------------------------------------------------------------------------------- planner
+// AMM_1D: a process environment switch (not a _debug.py hook): "0" takes the 1D mode out of the planner; default "1"
 bool enabled() {
     const char* v = std::getenv("AMM_1D");
     return v == nullptr || std::string(v) == "1";

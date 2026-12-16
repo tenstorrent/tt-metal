@@ -1,6 +1,12 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
+//
+// The BANDS walk (see plan_bands.hpp): candidates (P, cs, ks, variant) are built, given cost::lower_bound, sorted by
+// it, and priced by cost::estimate_plan in that order until the next bound reaches best x (1 + TIE) (branch and bound
+// on the lower bound, DESIGN §2.0 Search; §2.3). Prices are us at each candidate's own TDP clock fixed point
+// (cost_bands_sim.cpp). Ties within TIE go to the measured preference (vpref; DESIGN §2.0 Ties), with the 900 KB twin
+// preferred where l1b_tie or wr_tie says so (DESIGN §2.3 Budget, §2.18 R1 / R2). No debug hooks are read here.
 
 #include "plan_bands.hpp"
 
@@ -19,6 +25,8 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
 constexpr double INF = std::numeric_limits<double>::infinity();
+// The 900 KB twin budget: shape5's weight-ring budget below the 1400 KB default (DESIGN §2.3 Rings, K1 2026-11-24);
+// offered as a priced twin when it changes the shape
 constexpr uint32_t L1_BUDGET5_SMALL = 900 * 1024;
 
 Epilogue epilogue(const CostEpi& e) {
@@ -32,6 +40,7 @@ Epilogue epilogue(const CostEpi& e) {
 }
 }  // namespace
 
+// every K split dividing Kt up to the grid's rows (QKV, DESIGN §2.3 Geometry, §2.18 QKV)
 std::vector<uint32_t> ks_choices(uint32_t Kt, uint32_t rows) {
     std::vector<uint32_t> out;
     for (uint32_t d = 1; d <= Kt; ++d) {
@@ -48,11 +57,15 @@ double py_round(double x, int n) {
     return std::strtod(buf, nullptr);
 }
 
+// Tie preference (DESIGN §2.0 Ties, measured): onerect > split > aside, then activation on NoC1 (no swap), then spread
+// over compact, then the 900 KB twin first or last as small_first says
 std::tuple<int, bool, bool, bool> vpref(const BandsVariant& v, bool small_first) {
     const int a = v.act == "onerect" ? 2 : (v.act == "split" ? 1 : 0);
     return {a, !v.swap, !v.compact, v.l1b.has_value() == small_first};
 }
 
+// R2 (DESIGN §2.3 Budget, §2.18 R2): a tie keeps the 900 KB twin where the full shape's resident activation writes DRAM
+// output while its weights stream (wr_delay > 0, WR_CHAN) and the twin's ring is <= 3 laps (nchunk x Ga <= 3 Da)
 bool wr_tie(const Detail& det_a, const BandsVariant& v_a, const Detail& det_b, const BandsVariant& v_b) {
     if (v_a.l1b.has_value() == v_b.l1b.has_value()) {
         return false;
@@ -82,6 +95,8 @@ std::vector<uint32_t> BandsPlanner::small_budgets(
     return {L1_BUDGET5_SMALL};
 }
 
+// R1 (DESIGN §2.3 Budget, §2.18 R1): ties keep the 900 KB shape only where the full shape is a resident weight next to
+// a ring activation (K1's measured loss)
 bool BandsPlanner::l1b_tie(uint32_t M, uint32_t P, std::optional<uint32_t> th, uint32_t cs, uint32_t ks) const {
     const auto a = bands::shape5(w_, epilogue(epi_), M, P, th, cs, ks, std::nullopt, cb_room_);
     return !a || (a->D >= a->NB && a->Da < a->NB);

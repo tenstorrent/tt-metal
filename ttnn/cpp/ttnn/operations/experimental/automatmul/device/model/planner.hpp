@@ -8,6 +8,20 @@
 // core" rule; forced modes. Plans and 2D plans are cached per weight, call epilogue and CB room as the Python caches
 // them. The 1D candidate (_mode1d.plan, cost1d.hpp) is priced in plan_others when AMM_1D is on (default) and by a forced
 // "1D" plan; `one_d` can replace it (a hook for tests).
+//
+// The walk (plan()): it prices no term itself. Each mode's model returns the candidate's period in us at its own solved
+// clock: BANDS cost_bands::estimate_plan (cost_bands_sim.cpp), 2D cost2d::plan, 1D cost1d::plan, ROWS rows_estimate;
+// the cheapest wins (DESIGN §2.0 "Pricing rule").
+// Order and bound: every feasible BANDS (P, cs, ks, variant) is built and given a lower bound (lower_bound: compute,
+// streams and writer at the highest clock the TDP allows); the jobs are visited in bound order, 2D / 1D / ROWS
+// (plan_others) are priced after the first, and the walk stops once a bound reaches best x (1 + TIE). Where the bound
+// is valid this is the exhaustive search's pick (DESIGN §2.0 "Search", §2.1; but see the MC_RECV_SLOW note in
+// cost_bands_sim.cpp's lower_bound). The models' own candidate searches (cost2d::plan, cost1d::plan) take the best time
+// so far as their bound.
+// Ties: TIE = 5e-4 (plan_bands.hpp), the clock solve's resolution: prices within it are decided by measured preference
+// (vpref / wr_tie / l1b_tie). DESIGN §2.0 "Ties".
+// Mode rules (DESIGN §2.1): BANDS only up to BANDS_MAX_M unless forced; 1D for Mt in [mt_min, MT_MAX]; ROWS not for
+// tile-by-tile weights, transpose_a or a sub-device; the kept "2D at one tile per core" rule (below).
 
 #pragma once
 

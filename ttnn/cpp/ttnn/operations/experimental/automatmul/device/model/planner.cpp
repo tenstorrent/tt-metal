@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
+//
+// The planner's walk over the modes (planner.hpp: the order, the branch and bound, TIE, the mode rules). Times are us
+// at each candidate's own solved clock; where the lower bound is valid the pick equals exhaustive search's
+// (planner.hpp). DESIGN §2.0, §2.1.
 
 #include "planner.hpp"
 
@@ -22,6 +26,8 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
 constexpr double INF = std::numeric_limits<double>::infinity();
+// L1 bytes the 2D / 1D / ROWS circular buffers may use per core (the call's free CB room caps it further). Measured:
+// CAT L1-3, CB integrity verified at 512-1400 KB on all 110 cores. DESIGN §1.5, §2.3 "Budget 1400 KB".
 constexpr uint32_t L1_CB_BUDGET_2D = 1400 * 1024;
 
 PlanC from_bands(const BandsCand& c) {
@@ -86,7 +92,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         const uint32_t Mt = (M + 31) / 32;
         cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
         kw.tr = true;
-        kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696)
+        kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
         kw.nobw = 1;
         {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
             const auto g = cost::geometry(w_);
@@ -230,6 +236,7 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             out.push_back(*pr);
         }
     }
+    // bias_add_us: the separate add priced as a conversion of the output's bytes; assumed [A] (DESIGN §2.24 NAT).
     if (epi_.bias) {  // NAT: ROWS adds a bias after the call (BANDS / GATHER / 2D / 1D fuse it; not with SwiGLU)
         const uint32_t out_N = hw::is_pair(epi_.act) ? w_.n_half : w_.N;
         const bool fuses = !hw::is_pair(epi_.act);
@@ -367,6 +374,10 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
             }
         }
     }
+    // Branch and bound: visit the BANDS jobs in order of their lower bound; plan_others (2D / 1D / ROWS) is priced once
+    // the first job is priced, with the best time so far as its bound; stop when a bound reaches best x (1 + TIE).
+    // Per (P, cs, ks) the variant kept is the cheapest, or within TIE the one vpref prefers (DESIGN §2.0 "Ties":
+    // onerect > split > aside, then activation on NoC1, then spread over compact).
     std::stable_sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.lb < b.lb; });
     double best = INF;
     bool others = others0 || (tiles_only && fnone);  // NAT: 1D / 2D at any M for a weight read tile by tile
@@ -425,6 +436,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     PlanC pick = cands[pk];
     if (fnone && M > 32 && (!th || *th == 32) && pick.mode == "BANDS" && pick.ks == 1 && Mt32 <= w_.gy &&
         w_.Nt <= w_.gx) {  // (NAT-4: not for 16-row tiles, which only BANDS reads)  // kept rule (M bands only, QKV)
+        // The kept rule: 2D when its single-chunk plan has pcm = pcn = 1, over a BANDS pick without K split. A
+        // measured override, not a price: the BANDS model prices qsa_kv / shared_fused M=64 P2 at 9.2 / 7.8 us,
+        // measured 9.3-9.9 / 12.2-13.6, 2D 8.8-9.1 / 8.3-8.9 (DESIGN §2.1 table; RB s11, §2.18 QKV).
         auto p2 = plan2d(M, in_l1, out_l1, std::nullopt);
         if (p2 && p2->chunks.size() == 1 && p2->chunks[0].cfg.pcm == 1 && p2->chunks[0].cfg.pcn == 1) {
             bool in = false;

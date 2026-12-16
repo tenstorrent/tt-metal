@@ -20,7 +20,10 @@
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
+// Relative tie band: the clock solve's resolution (5e-4 GHz), inside which prices are not ordered and vpref decides
+// (DESIGN §2.0 Ties). A tolerance choice, not a device constant.
 inline constexpr double TIE = 5e-4;
+// BANDS only up to M = 256 unless forced: no BANDS measurement above 256 (DESIGN §2.1; §2.22 FIX-2)
 inline constexpr uint32_t BANDS_MAX_M = 256;
 
 struct BandsVariant {

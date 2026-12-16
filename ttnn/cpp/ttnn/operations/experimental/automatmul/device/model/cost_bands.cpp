@@ -4,6 +4,29 @@
 //
 // Port of _cost_bands.py (see cost_bands.hpp). Floating-point expressions keep the Python's operation order; parity:
 // cpp-op/parity (cost trace replay: lower_bound, estimate_plan and one simulate pass per recorded planner call).
+//
+// What this file holds: the BANDS model's static parts, priced once per plan or per clock, which cost_bands_sim.cpp's
+// pass reads (DESIGN §2.3 Cost model):
+// - Geometry: each logical core's physical NoC position (the probed column map, DESIGN §2.26 HRV; else inferred from
+//   the east anchor) and the dimension-order routes on the 17 x 12 torus (DESIGN §1.3, §1.9).
+// - build: the program as program5 builds it (readers, members, activation groups, rings; DESIGN §2.3).
+// - Multicast resources and conflict sets (mc_resources / mc_sets: route / tree crossings, MC_RR_SPLIT_K,
+//   MC_CONFLICT_K; DESIGN §2.3, §2.18 N7) and mc_hops (MC_WRONG_H).
+// - channel_rates: per bank, the channel rate (CH_GBPS capped at 64 B x f) shared over the weight responses' routes by
+//   the measured merge rule R (noc::rule_r; DESIGN §2.33 IBW-1 round 10, §2.36 step 3, §2.39 b1), times the
+//   request-size efficiency (REQ_A / REQ_B), the door floor T_RESP_MIN when a bank has more than N_VC_RESP readers
+//   (DESIGN §2.25), and the ISR-6 credit stalls of standing request queues (credit_extra, DESIGN §2.25 "ISR-6
+//   decision"); bank bytes include the activation pages spread evenly over the 8 banks (an assumption,
+//   CONSTANTS_REGISTER [A]).
+// - port_phases / phase_finish: BANK_PORT_RR, a door serving its router's row and column inputs in turn and the readers
+//   behind one input equally (Measured: W9, MEAS_dm s17.3), as piecewise-constant rates per reader.
+// - xch_cycles / xchg_cycles: the K-split partial exchange and the fused MLP's exchange (MEAS_dm s9C; DESIGN §2.18 N2,
+//   N5).
+//
+// Every quantity is a closed form or a fixed walk over the plan's readers and routes (no per-request or per-cycle
+// simulation). Units as in cost_bands_sim.cpp: cycles, B per cycle, GB/s; channel_rates takes the clock f only through
+// the channel cap and the conversion GB/s <-> B per cycle. P7 / P8 memoise the clock-free parts per plan (DESIGN §2.38,
+// §2.39).
 
 #include "cost_bands.hpp"
 #include "cost_bands_internal.hpp"
@@ -33,6 +56,8 @@ constexpr double INF = std::numeric_limits<double>::infinity();
 // _cost_bands.Consts (defaults)
 
 
+// Spec: Blackhole's physical Tensix NoC columns (x 1-7 and 10-16; x 0 and 9 are the DRAM columns, x 8 has no workers):
+// blackhole_140_arch.yaml (CONSTANTS_REGISTER §3a). GRID_X x GRID_Y = the 17 x 12 NoC torus. DESIGN §1.9.
 constexpr std::array<int, 14> PHYS_TENSIX_COLS{1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16};
 constexpr int GRID_X = 17, GRID_Y = 12;
 
@@ -894,6 +919,8 @@ namespace {
 // still have requests to place, REQ_VC_BUF per (VC, dateline) slot); pass 2 caps a link pass 1 filled past NOC_LOW at
 // NOC_LOW / slots per slot. The backlog B0 stands while the readers have more than their in-flight requests left and
 // then shrinks with the door's remaining requests: B(u) = min(B0, R (1 - u) - REQ_DOOR_ACC).
+// credit_extra evaluates the standing backlog at CREDIT_NU points of the stream: a numerical resolution, not a device
+// constant
 constexpr int CREDIT_NU = 32;
 using LinkKey = std::array<int, 4>;
 struct StandEnt {

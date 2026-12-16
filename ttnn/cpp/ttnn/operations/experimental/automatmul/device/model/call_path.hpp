@@ -4,6 +4,9 @@
 //
 // The call path's decisions (port of automatmul._matmul / _cb_room, _l1s.matmul's GATHER-or-convert choice and
 // _mlp.mlp_price): device-free given the CB room (cb_room_from_allocator reads it from a device).
+// It decides the route (interleaved planner, L1S gather or conversion, MLP chain) and the CB room the planner
+// (planner.hpp) plans in. Its own prices are the terms around the planner's: conversion_us (a ttnn conversion op,
+// measured) and bias_add_us (assumed [A]: the add at the conversion rate). DESIGN §2.1, §2.7, §2.22, §2.24.
 
 #pragma once
 

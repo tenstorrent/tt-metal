@@ -11,6 +11,11 @@
 // per Planner as _mode1d.enabled()) is honoured; AMM_1D_NOC (1), AMM_1D_IN0 / _CORNER / _IBW / _PLACE / _NS1 / _SUB
 // (unset: every candidate) and the debug hooks 1D_WVC (bank & 3), 1D_WFLUSH (1), 1D_WNOC (NoC1 for a DRAM output) are
 // ported at their defaults only (the candidate filters are CandKw fields for direct callers).
+// How the price is built (simulate / estimate), its units and the clock solve: see the header of cost1d.cpp. The 1D
+// mode's design: DESIGN §2.5; its data-movement rounds: §2.18 (N2-N16, CLK, TRC); the il read: §2.29, §2.30, §2.33
+// (IBW, rounds 1-19 incl. DBK rounds 17-19); the compute pipeline: §2.32 (CMO); planning speed: §2.38 / §2.39 (P7 /
+// P8). Constant sources below: FITTED marks a value fitted to measurements; PROVENANCE UNKNOWN one with no source
+// found.
 
 #pragma once
 
@@ -37,6 +42,7 @@ using XY = noc::XY;
 using Seg = std::array<int64_t, 3>;  // (c0, width, bank) of one live strip, column order
 using Segs = std::vector<Seg>;
 
+// the mode's M range: 2..16 row tiles (one M block per core, in0 CB = Mt x ibw): a candidate-space choice (DESIGN §2.5)
 inline constexpr int64_t MT_MIN = 2, MT_MAX = 16;
 // NAT: a weight read tile by tile (WeightLayout::il) has no BANDS plan: 1D also at one row tile (M <= 32). Not for
 // other weights: at one row tile 1D measured 0-1.8 us slower than BANDS in 3 of 4 decode shapes where the two prices sit
@@ -44,12 +50,30 @@ inline constexpr int64_t MT_MIN = 2, MT_MAX = 16;
 inline int64_t mt_min(const WeightLayout& w) { return w.il ? 1 : MT_MIN; }
 // NAT-4: also at one row tile where no BANDS plan exists for the call: transpose_a (1D / 2D only), a sub-device
 inline int64_t mt_min(const WeightLayout& w, bool no_bands) { return (w.il || no_bands || w.subdev) ? 1 : MT_MIN; }
+// the CBs' L1 budget per core (as the 2D default; the caller's cb_room lowers it): a software choice (DESIGN §2.5)
 inline constexpr uint32_t L1_CB_BUDGET = 1400 * 1024;
+// CH_SHARED_BCLK: B per AICLK cycle of a channel whose responses share a physical link with another's. FITTED: the
+// median (28-42) of 26 placement-blind / near configurations (w2_rd1d, NOC-27 ~32; register class COMP). Since N14 only
+// strip_hol_cyc's piece time reads it (DESIGN §2.18 N14 "Landed together"). CH_UNSHARED_BCLK: the channel limit on
+// unshared routes (47; NOC-27 47.26, MEAS_dm s10.6 46.9; MECH). Not read by the C++ price (kept from _mode1d)
 inline constexpr double CH_SHARED_BCLK = 34.8, CH_UNSHARED_BCLK = 47.0;
+// tt-metal's in0 sender, cycles per L1 page (TensorAccessor divide over 110 L1 banks). Measured: N14 stamps on p04t03
+// (lmh_odd M=256 L1 tt: 3.31 k = L_PAGE_L1 + 64 x 44.7), DESIGN §2.18 N14
 inline constexpr double C_PG_L1_TT = 44.7;
+// the GDDR channel at 1.35 GHz in B per AICLK cycle (63.3 GB/s / 1.35 = 46.9): door_kresp's clock when f is not given
+// and the _pref placement tie-break's channel rate. Derived: noc::CH_GBPS at F_MAX (rounded)
 inline constexpr double DOOR_REF_BCLK = 47.0;
+// K_RESP: responses a DRAM door streams at once (the response class's VC numbers, dateline x buddy, with the dateline
+// bit clear at the door's injection: two packets at once).
+// Measured: N14 stamps (K=2 fits sq4k / gdn blind doors; K=1 is 5-9 % over on near layouts), DESIGN §2.18 N14.
+// KRESP_SAMPLES: door states drawn per layout (fixed seed; numerics). KRESP_PASSES: time shares by bytes (a second pass
+// moves the factors < 3 %; P8 relies on 1). The draw by bytes is a modelling choice (N14, §2.39 step a1)
 inline constexpr int K_RESP = 2, KRESP_SAMPLES = 32, KRESP_PASSES = 1;
+// N14's DRAM write door, 45.8 AICLK cycles per 2 KB page (W1 replicated, one door 45.6-46.0 at 1.35 GHz; the cycle
+// form fits in situ at 1.07 / 1.22 GHz). Measured: N14 / CLK, DESIGN §2.18. Not read here: out_writer takes
+// noc::wr_door_cyc (the same 45.8 by default; the held probe form under WRDOOR=1, §2.33 round 16 / DBK2)
 inline constexpr double WR_DOOR_CYC = 45.8;
+// ties: prices within 5e-4 are decided by preference (the clock solve's resolution). DESIGN §2.0 "Ties"
 inline constexpr double TIE = 5e-4;
 
 enum class Place : uint8_t { Blind = 0, Near = 1, Rows = 2 };
@@ -162,16 +186,21 @@ double in0_page_cyc(const Cfg& cfg);
 std::vector<std::pair<int, double>> door_kresp(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
     std::optional<double> f = std::nullopt);
+// the door factor is evaluated (not interpolated: linear interpolation was off by 0.12) on a 0.1 GHz grid: numerics
 inline constexpr double KRESP_F_STEP = 0.1;  // GHz (N15)
 // the clock door_kresp is evaluated at: f on a KRESP_F_STEP grid within [F_MIN, F_MAX] (N15 kresp_clock)
 double kresp_clock(double f);
 // TRC: the dispatch terms of program_1d (cost1d_dispatch.cpp; the price is max(period, in-replay dispatch))
+// TRACE_CALLS: the timing protocol's 10-call trace (DESIGN §2.5 N16 -> TRC). Not read in cost1d (dispatch.hpp has its
+// own)
 inline constexpr int64_t TRACE_CALLS = 10;
 int64_t n_rects(const std::vector<Core>& cores);
 int64_t kernel_ranges(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner);
 std::pair<int64_t, int64_t> dispatch_rects(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner);
 std::optional<dispatch::Terms> dispatch_terms(const Cfg& cfg, int64_t Nt, int64_t w_tb, const Segs& segs, double f);
+// the channel's committed AXI response burst: at most 256 beats of 32 B. The burst size is the AXI limit; the 1.5-burst
+// wait it sets was measured by P40 (exabox 238258), DESIGN §2.18 N15
 inline constexpr double AXI_BURST = 8192;  // N15: the GDDR channel's burst (256 beats of 32 B)
 // N15: cycles an in0 DRAM page block waits at its channel behind the strip door's committed bursts
 double in0_door_wait(const Cfg& cfg, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, double f);

@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
+//
+// Dispatch and replay-boundary cycles (dispatch.hpp: the mechanism, the constants and their sources). Sums of
+// per-command costs, AICLK cycles; terms() converts to us at f. DESIGN §2.18 TRC, §2.27 FLR.
 
 #include "dispatch.hpp"
 

@@ -5,6 +5,23 @@
 // AICLK under the TDP contour (port of _cost2d.clock / solve_clock / contour_from_probe / censor / use_contour): the
 // clock at an activity G (busy core-cycles per second) by precision, and the fixed point f = clock(activity(T(f))) the
 // cost models solve. The contour is per die (_clockcal: AMM_DIE_CONTOUR, the cache); the default is die p03t08's.
+//
+// The model (DESIGN §1.8, §2.0 "Clock", §2.10): AICLK is set by the firmware's TDP loop, so f is a function of the
+// load's power, and power is counted in busy core-cycles per second G. The callers form
+//   busy = compute cycles x duty_k(precision, FPU duty) + 0.022 per DRAM byte + 0.011 per NoC-only byte
+// (the per-byte terms, MEAS_cp s3, live in the cost models: cost1d / cost2d / cost_bands), divide by the period T to
+// get G = busy / (T us x 1e3), and read f = clock(dtype, fid, G) off the die's contour: piecewise linear in G per
+// precision, F_MAX below the measured range, never below F_MIN (the firmware floor). The period itself depends on f
+// (cycles / f), so f is a fixed point f = clock(busy / T(f)); g(f) = clock(...) - f falls with f, so the root is
+// unique.
+// Two solvers: solve_clock (regula falsi, Illinois, over a run per trial clock: the estimates, 3-6 runs) and
+// fixed_clock (closed form where the period is a max of a + b / f terms: the bounds and the closed-form prices;
+// DESIGN §2.36 PSF step 4, §2.38).
+// Units: f in GHz; G in 1e9 busy core-cycles per second (core-GHz: G = cores x f when every core is busy); busy in
+// core-cycles; T in us (so G = busy / (T x 1e3)).
+// Provenance of the default contour: Measured die qb2-120-p03t08, tt-metal's L1-resident 2D matmul at 32 / 55 / 88 /
+// 110 cores under the 125 W TDP (perf-data/raw/ttop_same/amm10/tdp_probe.jsonl) x cycles per tile pair on 8 cores
+// at 1.35 GHz (amm10/cyc_probe.jsonl). DESIGN §1.8, §2.10.
 
 #pragma once
 
@@ -21,8 +38,14 @@
 
 namespace ttnn::experimental::prim::automatmul::clk {
 
+// GHz AICLK cap. Spec + Measured: CAT CLK-1 (AICLK max 1.35 GHz). DESIGN §1.8.
 inline constexpr double F_MAX = 1.35;     // GHz AICLK cap
+// GHz firmware floor: p300c asic_fmin = 800 MHz in every table of bundles 19.2-19.17; aiclk_ppm.c clamps the target to
+// >= fmin, and no kernel-NOP throttler runs at the floor. Spec: tt-zephyr-platforms spirom_data_tables, bh_arc
+// aiclk_ppm.c / throttler.c; tt-regen-spec hw/blackhole/perf.yaml. DESIGN §1.8 "AICLK floor 0.800 GHz (CLK)", §2.10.
 inline constexpr double F_MIN = 0.800;    // GHz firmware floor (asic_fmin)
+// A probe point within 2 % of F_MIN reads the clamp, not a TDP equilibrium: the 1 ms DVFS loop dithers above the floor
+// (Measured: p01t01 110-core points 0.806-0.815; a deeply clamped load reads 0.800, MEAS_cp s12). DESIGN §1.8, §2.10.
 inline constexpr double F_CENSOR = 0.02;  // a probe point within 2 % of F_MIN is on the clamp
 
 using Point = std::pair<double, double>;  // (AICLK GHz, G busy core-cycles / s)
@@ -30,6 +53,7 @@ using Key = std::pair<std::string, std::string>;  // (dtype "bf16" | "bf8" | "bf
 using Contour = std::map<Key, std::vector<Point>>;
 
 // {(dtype, fid): ((cores, TFLOPS), ...)} and cycles per tile pair -> contour (_cost2d.contour_from_probe)
+// G = TFLOPS x 1e3 x cycles per pair / 65536 (a 32x32x32 tile pair is 65536 flops); f = G / cores (each core busy).
 Contour contour_from_probe(
     const std::map<Key, std::vector<std::pair<int, double>>>& tflops, const std::map<Key, double>& cyc);
 const Contour& tdp_p03t08();
@@ -40,11 +64,17 @@ void reset_contour();  // back to tdp_p03t08()
 std::vector<Point> censor(std::vector<Point> pts);
 
 // ISR-7 dst16: a bf16 Dst reads the "fid|d16" contour (calibrate_clock's bf16-Dst probe) when present
+// AICLK (GHz) at gcyc busy core-cycles per second on the contour in use (fallbacks: bf8 of that fidelity, then bf8
+// HiFi2). Linear between points, clamped to >= F_MIN. Mechanism: the busy-cycle power model (MEAS_cp s2: automatmul's
+// kernel draws the probe kernel's power per busy cycle, 1.00 +- 0.03). DESIGN §1.8, §2.10, §2.25 ISR-7.
 double clock(const std::string& dtype, const std::string& fid, double gcyc, bool dst16 = false);
 
 // ---- per-die contour (port of _clockcal's cache logic; the die identity comes from the caller)
 // power per busy cycle by FPU duty (_cost2d.duty_k)
 // il: _cost2d.DUTY_K_IL (ACT's points below the 2D range; the 1D interleaved read, NTP)
+// Power per busy cycle relative to the contour kernel (k = 1 at its 1x4 duty) as a function of the FPU duty d = MVMUL
+// cycles / kernel cycles; piecewise linear in d, extrapolated with the end segments, floored at 0.5 (clock.cpp: the
+// tables and their sources). DESIGN §1.8 "Power per busy cycle", §2.10 CLK, §2.28 ACT, §2.30 NTP.
 double duty_k(const std::string& dtype, const std::string& fid, double d, bool il = false);
 // PSF: the duties at which u * duty_k(c / u) (busy cycles at u core cycles) can change slope: the table's points and
 // where a segment crosses the 0.5 floor (a lower bound of busy over u >= u0 is its least at u0 and these knots)
@@ -59,6 +89,7 @@ Contour contour_from_record_json(const std::string& json_text);
 // nullopt: missing, unreadable, wrong format, or recorded for another firmware bundle (_clockcal.read_cache)
 // GLX: also nullopt when the record's chip TDP limit (tdp_w) differs from tdp by more than 0.5 W (a contour is the
 // activity at which vcore power reaches the limit: measured under one site cap it is wrong under another)
+// (the 0.5 W tolerance is a software choice that separates distinct caps such as 75 W vs 130 W; DESIGN §2.21 GLX)
 std::optional<Contour> read_cache(const std::string& path, const std::optional<std::string>& fw = std::nullopt,
                                   std::optional<double> tdp = std::nullopt);
 std::string cache_dir();                      // AMM_CACHE_DIR or ~/.cache/automatmul
@@ -67,6 +98,7 @@ std::string key_of(const std::vector<uint64_t>& chip_ids);  // "+".join("%016x")
 // AMM_DIE_CONTOUR, else the cache of key, else nullopt (_clockcal.resolve)
 std::optional<Contour> resolve(const std::optional<std::string>& key, const std::optional<std::string>& fw = std::nullopt,
                                std::optional<double> tdp = std::nullopt);
+// Pointwise minimum over dies: the slowest die sets an SPMD program's time. DESIGN §2.10 "Mesh".
 Contour merge_min(const std::vector<Contour>& contours);
 // the default contour overlaid with the pointwise minimum of the given per-device contours (_clockcal.apply)
 void apply(const std::vector<Contour>& contours);
@@ -185,6 +217,10 @@ std::pair<double, double> fixed_clock(TF T, double busy, const Curve& c) {
 }
 
 // run(f) -> (T, state); act(T, state, f) -> the clock at that run's activity. -> the accepted iterate (f, T, state).
+// Regula falsi with the Illinois halving on g(f) = act - f (falls with f). g(F_MAX) >= 0: F_MAX. Else the clock at
+// F_MAX's activity is a lower bracket (activity is highest at F_MAX), clamped to F_MIN. tol 5e-4 GHz (BANDS / ROWS
+// pass 1e-3) is the solve's resolution, which TIE = 5e-4 matches (DESIGN §2.0 "Ties"); iters bounds the runs. Returns
+// the lower end fl: the highest clock known not to exceed the fixed point. DESIGN §2.0 "Clock", §2.10.
 template <typename State>
 struct SolveResult {
     double f = 0, T = 0;

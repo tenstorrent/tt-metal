@@ -4,6 +4,11 @@
 //
 // Port of _noc.py (closed forms, routes, head-of-line, shares, link sharing). Floating-point expressions keep the
 // Python's operation order; parity: cpp-op/parity (noc trace replay).
+// The parity gate is retired with _pyref (DESIGN §2.34); the operation order is kept so prices stay bit-identical.
+// What each function prices, its structure (sums along a path, minima / shares over resources), units (AICLK cycles,
+// bytes, B/clk) and the source of every constant: noc.hpp. The clock enters only through ch_bclk(f) (the GDDR channel
+// on its own clock) and eth_stream_times' f; the callers solve the clock (clock.hpp). DESIGN §2.18 (N1-N16), §2.32 CMO
+// round 4 (the door read model), §2.33 round 16 (the write door), §2.36 / §2.39 (exact fast forms of the solvers).
 
 #include "noc.hpp"
 #include "../amm_debug.hpp"
@@ -54,6 +59,11 @@ struct OMap {
 
 }  // namespace
 
+// RISC issue cycles per request of each kernel's compiled issue loop (one CMD_CTRL poll + register writes + loop body).
+// Measured: N1 disassembly (fp_model/n1/isa_loops) against in-situ zones: astream_out DRAM page 34.2 (24 instructions +
+// poll stall + bank-wrap branch; MEAS_dm s18.1), L1 page 32.0 (poll floor; s18.1), mm2d in0 sender 34 (W7 C_ISS0_PG),
+// tt-metal in0 reader 36 (W7b), mm2d in1 strip-row request 35.2 (W8 zone 2535 / 72), lab 34, dm_read 70 (two runtime
+// hardware divides; MEAS_dm s4 69-71), wstream 16 KB piece 34. DESIGN §2.18 N1 "Issue cost per request".
 double c_iss(const std::string& kernel) {
     static const std::map<std::string, double> m{{"astream_dram", 34.2}, {"astream_l1", 32.0}, {"in0_amm", 34.0},
                                                  {"in0_tt", 36.0},       {"in1_row", 35.2},   {"lab", 34.0},
@@ -63,6 +73,8 @@ double c_iss(const std::string& kernel) {
 
 double ch_bclk(double f_ghz) { return CH_GBPS / f_ghz; }
 
+// Harvest: the given physical columns, else the east-anchor rule (anchor 6: 7, 14, 16 missing; anchor 7: 14, 15, 16),
+// the inference HRV found wrong on some dies (callers pass the probed columns). DESIGN §1.9, §2.26 HRV.
 Die::Die(std::optional<std::vector<int>> px, int east_anchor, int gx_, int gy_) : gy(gy_) {
     if (px.has_value()) {
         phys_x = *px;
@@ -82,6 +94,7 @@ Die::Die(std::optional<std::vector<int>> px, int east_anchor, int gx_, int gy_) 
     gx = phys_x.size();
 }
 
+// Torus hop count in dimension order: NoC0 forward (+x, +y), NoC1 backward (-y, -x). Spec: ISA RoutingPaths.md.
 int hops(int noc, XY src, XY dst) {
     if (noc == 0) {
         return pmod(dst.first - src.first, GX) + pmod(dst.second - src.second, GY);
@@ -464,6 +477,7 @@ namespace {
 double door_hol_frac_shared(int k, int cap, int n);
 }  // namespace
 
+// The head-of-line fraction (noc.hpp: mechanism, provenance). Exact memo only: the simulation is deterministic.
 double door_hol_frac(int k, int cap, int n) {
     if (k <= 1) {
         return 1.0;
@@ -491,6 +505,9 @@ double door_hol_frac_shared(int k, int cap, int n) {
             return it->second;
         }
     }
+    // n reads in one column FIFO: each picks a door by the LCG (the readers' bank order, modelled as random); the FIFO
+    // head waits while its door holds cap accepted reads; each door serves one read per unit slot. Rate = n / (k x the
+    // busiest door's finish).
     uint64_t x = 1;
     std::vector<int64_t> busy(k, 0);
     std::vector<std::deque<int64_t>> fins(k);
@@ -518,6 +535,7 @@ double door_hol_frac_shared(int k, int cap, int n) {
 }
 }  // namespace
 
+// max of three resources: channel bytes behind the column FIFO, the per-request floor, the response flits on the link.
 double door_read_cycles(double nbytes, double f_ghz, int k) {
     return std::max({nbytes / (ch_bclk(f_ghz) * door_hol_frac(k)), T_REQ_MIN, double(flits(nbytes)) * FLIT / LINK_B});
 }
@@ -529,6 +547,7 @@ int64_t flits(double nbytes) {
 
 double lat_oneway(double h) { return L_INJ + L_HOP * h + L_EJ; }
 
+// Issue, request and response NIU in / out, hops both ways, target service, then the flits: in series.
 double lat_read(int noc, XY reader, XY target, double nbytes, bool dram, double c_iss_) {
     const int h = hops(noc, reader, target) + hops(noc, target, reader);
     const int svc = T_SVC_L1 + (dram ? T_SVC_DRAM_X : 0);
@@ -1232,6 +1251,8 @@ std::pair<double, std::vector<double>> portfair_finish(
 
 XY eth_core(int ch) { return {ETH_X[ch], ETH_Y}; }
 
+// Each stream's cap is its RISC loop's rate in wire B/clk (pkt_bytes per loop_us, ETH_PKT_FLITS x FLIT on the wire);
+// max-min over the shared links; time per packet = wire bytes / rate, in us at f GHz. DESIGN §2.17.X3.
 std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, double f_ghz, double pkt_bytes) {
     Flows flows;
     for (const auto& s : streams) {
@@ -1247,7 +1268,16 @@ std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, doub
     return out;
 }
 
+// Debug hook WRDOOR (_debug.py): "1" prices the DRAM write door by the probe form WR_DOOR_PKT + WR_DOOR_FLIT x flits
+// (PWR, A / B only); default (unset) N14's 45.8 cycles per 2 KB page. DESIGN §2.33 round 16 and the DBK2 note.
 bool wr_door_legacy() { return debug::get_or("WRDOOR", "") != "1"; }  // PWR held: N14 unless WRDOOR=1
+// AICLK cycles a DRAM door takes to ingest one write packet (one page). Mechanism: a door ingests slower than a link
+// passes a page (33 flit cycles), so the writes' paths back up behind it (DESIGN §2.18 CLK G33, N14).
+// Default, 45.8 x page / 2048: Measured: W1, exabox 236954 on qb2-120-p01t01, one door 45.7-45.8 cycles per 2 KB page
+// (N14: the pace is in AICLK cycles, not GDDR time); scaled linearly by page bytes (DESIGN §2.33 round 16: only 2 KB
+// points were measured; byte scaling under-prices small pages, -9 % at 1088 B, -24 % at 576 B, against the probe).
+// Round 16 found 47.2-47.7 on two healthy hosts and reads N14's point as p01t01's (now an excluded host); kept as the
+// default until the deep-block term is device-checked against the probe form (DBK2). Probe form: noc.hpp (FITTED).
 double wr_door_cyc(double page_bytes) {
     return wr_door_legacy() ? 45.8 * page_bytes / 2048.0 : WR_DOOR_PKT + WR_DOOR_FLIT * wr_flits(page_bytes);
 }

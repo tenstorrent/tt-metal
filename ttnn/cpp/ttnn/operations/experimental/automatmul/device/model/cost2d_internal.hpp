@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The _cost2d helpers the 1D price (_mode1d, cost1d.cpp) calls as C2.<name>: defined in cost2d.cpp, unchanged
-// (C2.C at its defaults, AMM_2D_NOC on). Internal to the cost models.
+// (C2.C at its defaults, AMM_2D_NOC on). Internal to the cost models. Each definition in cost2d.cpp carries its
+// mechanism and source; units are AICLK cycles unless the name ends in _us (us at the AICLK f in GHz).
 
 #pragma once
 

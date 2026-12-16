@@ -7,6 +7,22 @@
 // credits, max-min and port-fair link sharing, fabric streams (N7). Units: AICLK cycles, bytes, B/clk.
 // Python's dict insertion order is kept wherever it decides an iteration (flows are given in order; results come back
 // in that order). The transaction simulator (_noc.Sim) is not ported: no planner calls it.
+//
+// What it prices: no whole program, only the data-movement pieces the cost models (cost1d, cost2d, cost_bands*,
+// ccl_model) assemble: the latency of one lone read or packet (lat_read, lat_oneway, mc_packet, credit_chain), the
+// time one DRAM door spends per read or write (door_read_cycles, wr_door_cyc), the share of a door or link a flow gets
+// when several contend (rr_shares, door_share, hol_waits, maxmin, maxmin_fill, rule_r, portfair), and routes / trees
+// (route, mc_tree) the callers feed to those solvers.
+// Structure: latencies are sums along the path (issue + NIU in / out + hops + service + flits: the pieces happen one
+// after the other). Rates are minima over the resources a flow crosses (a flow is no faster than its slowest link,
+// channel or door); the shares on one resource are max-min or round-robin splits of its capacity. door_read_cycles is
+// a max of three floors (channel bytes, per-request floor, response flits), each a separate resource that can bind.
+// Units: AICLK cycles, bytes, B/clk (bytes per AICLK cycle). The GDDR channel runs on its own clock, so its rate in
+// B/clk is CH_GBPS / f (ch_bclk); everything else here is on AICLK and does not move with f. The clock solve
+// (clock.hpp) is done by the callers; this file only takes f where a GDDR-clock term converts to cycles.
+// Provenance: the constants are those of _noc.py's register REG (N1, 2026-11-24; the Python is in git history at
+// 862a97114db, _pyref/_noc.py), each with its source there; DESIGN §2.18 records the decisions, and
+// qwen38-mm-bw/fp_model/CONSTANTS_REGISTER.md §8 maps the older fitted constants each mechanism replaced.
 
 #pragma once
 
@@ -24,40 +40,102 @@ namespace ttnn::experimental::prim::automatmul::noc {
 using XY = std::pair<int, int>;
 
 // constants register (values and sources: _noc.py)
+// The physical NoC grid: a 17 x 12 torus of tiles (both NoCs). Spec: tt-isa-documentation BH Coordinates.md.
 inline constexpr int GX = 17, GY = 12;
+// Bytes per flit (512 bits). Spec: tt-isa-documentation BH NoC/README.md. DESIGN §1.3.
 inline constexpr int FLIT = 64;
+// One flit per cycle per one-way link and NoC, in B/clk. Spec: ISA NoC/README.md "Performance"; CAT NOC-1. DESIGN §1.3.
 inline constexpr double LINK_B = 64.0;
+// Largest packet payload: 16384 B = 256 data flits (+1 header). Spec: ISA Counters.md. DESIGN §1.3.
 inline constexpr int PKT_MAX = 16384;
+// First-flit latency pieces: NIU -> router ~5, router -> router 9 per hop, router -> NIU ~5 cycles.
+// Spec: ISA NoC/README.md "Performance"; L_HOP also Measured: MEAS_dm s10.6 lone reads (A + 9 x hops on every
+// geometry). DESIGN §2.18 N1 "Latency".
 inline constexpr int L_INJ = 5, L_HOP = 9, L_EJ = 5;
+// Target service of a lone read: L1 40 cycles; a DRAM target adds 132 (DRAM tile + GDDR access).
+// Derived from Measured MEAS_dm s10.6 lone 2 KB reads (278 / 230 / 390 cycles same row / column / both) less issue 32,
+// NIU in / out 2 x 10, 9 per hop and 33 flits (fits 122-129 +-4); DRAM - L1 at equal geometry 128-136 (ttsim
+// NOC_DRAM_LATENCY 142). DESIGN §2.18 N1 "Latency".
 inline constexpr int T_SVC_L1 = 40, T_SVC_DRAM_X = 132;
+// One GDDR6 channel's service rate, GB/s on the GDDR clock (16 Gb/s x 32 bits = 64 nominal). Spec: DRM-1. Measured:
+// MEAS_dm s10.6 46.9 B/clk at 1.35 GHz, DRM-2 63.4-63.7; IBW 267697 / 269155 one door alone 63.0-63.2 GB/s.
+// DESIGN §1.4, §2.32 CMO round 4.
 inline constexpr double CH_GBPS = 63.3;
 // PWR (DESIGN.md 2.33 round 16; probe WRDOOR, exabox 273432 + repeat): a DRAM door ingests a write packet of fl flits
 // (page bytes / 64 + the header) in WR_DOOR_PKT + WR_DOOR_FLIT x fl AICLK cycles: a per-packet cost that does not
 // shrink with the page plus the flits at 48.7 B / clk. Held (round 16: two changed picks slower on 273557): the default
 // is N14's 45.8 cycles per 2 KB page scaled by page bytes; debug hook WRDOOR=1 opts into the probe form (A / B only).
+// FITTED: 4.22 / 1.315 are a least-squares fit over flits of the WRDOOR probe's one-door cycles per page (2048 / 1088 /
+// 576 B, exabox 273432, QB2 p02t05; the repeat 273557 fits 3.83 + 1.321, pooled 4.01 + 1.319, sd 0.7 cycles). The
+// affine form is the mechanism; the per-packet 4.22 is measured, its cause (NIU write response or the controller's
+// per-request slot) is open. DESIGN §2.33 round 16 (PWR) and the DBK2 note "The held door is the code default".
 inline constexpr double WR_DOOR_PKT = 4.22, WR_DOOR_FLIT = 1.315;
+// Flits of one write packet: ceil(bytes / 64) data flits + 1 header flit. Spec: ISA NoC/README.md (packet = header +
+// data flits). DESIGN §2.33 round 16.
 inline double wr_flits(double page_bytes) { return double(int64_t((page_bytes + 63.0) / 64.0)) + 1.0; }
+// True unless debug hook WRDOOR=1 (noc.cpp): the default write door is N14's 45.8 cycles per 2 KB page.
 bool wr_door_legacy();
+// AICLK cycles a DRAM door takes to ingest one write packet of page_bytes (noc.cpp: the two forms and their sources).
 double wr_door_cyc(double page_bytes);
+// DRAM channel occupancy per request beyond its bytes, cycles. Measured: MEAS_dm s2 run A affine fit (4-10), s10.6
+// (1 KB at 0.93 of 16 KB). Used by door_share and cost1d. DESIGN §1.4.
 inline constexpr double REQ_A = 5.0;
 // the DRAM door read model shared by the 1D il read and the 2D strip read (_noc.door_read_cycles; CMO round 4)
+// One door's floor per read request, cycles. Measured: IBW 269155, 576 B reads at 32.0-32.2 B/clk at 1.345 GHz
+// (1088 B and up are byte-bound). DESIGN §2.32 CMO round 4.
 inline constexpr double T_REQ_MIN = 18.0;
+// DOOR_RD: reads one DRAM door holds accepted, each held until its response's tail leaves the door's NIU. Measured:
+// NTP 266622 (72 requests queue below row 7 = 8 door reads + 4 x 16 flits). DESIGN §2.30, §2.32 CMO round 4, §2.33.
+// DOOR_HOL_N: reads door_hol_frac simulates per (k, cap); a numerical sample size, not a hardware value.
 inline constexpr int DOOR_RD = 8, DOOR_HOL_N = 20000;
+// RISC cycles to issue one read at the poll floor: one CMD_CTRL poll (a NoC register load of >= 7 cycles, ~6 stall)
+// + 5 register writes + ~13 loop instructions; loops under ~24 instructions sit at 32. Measured: N1 disassembly
+// (fp_model/n1/isa_loops) and zones. DESIGN §2.18 N1 "Issue cost per request", §2.25 ISR.
 inline constexpr double C_ISS_FLOOR = 32.0;
+// astream_out's row prologue per row and K block, cycles: 23 instructions incl. 6 chained loads + mul + mispredicted
+// exit. Measured: MEAS_dm s18.1 (34 per row x block); N1 disassembly. DESIGN §2.18 N1.
 inline constexpr double C_ROW = 34.0;
+// Multicast packet terms (mc_packet), cycles. PR_HOP: path-reservation round trip per hop (Measured: NOC-19, one
+// destination 1-9 hops, rms 0.8; ISA bound 2 x 9 = 18). PKT_GAP: NIU per-packet gap beyond the flits (Measured: NOC-22,
+// posted no-PR 268 = 257 + 11). PR_FIX: the rest of a reserved packet (Derived: NOC-19's 270 - 257 - 11). ACK: one ack
+// flit per destination per non-posted packet (Measured: NOC-21 slope 0.9; ISA Counters.md: one flit). DESIGN §2.18 N1
+// "Multicast".
 inline constexpr double PR_HOP = 16.06, PKT_GAP = 11.0, PR_FIX = 2.0, ACK = 0.9;
+// Atomics, cycles. ATOM_TGT: increments to one L1 word serialize at the target (Measured: MEAS_dm s17.5 w9_cred, last
+// credit 850 + 10.3 N). C_ATOM_ISS: RISC issue of one atomic, 1 poll + 7 register writes (Measured: N1 disassembly).
+// SMALL_PKT: a 1-4 KB non-posted packet to one destination, issue + ack round trip floor (Measured: NOC-29).
+// DESIGN §2.18 N1 (credit_chain), N14.
 inline constexpr double ATOM_TGT = 10.3, C_ATOM_ISS = 25.0, SMALL_PKT = 104.0;
+// N_VC_RESP / N_VC_REQ: VC numbers per class (2 dateline x 2 buddy). Spec: ISA NoC/README.md VC number,
+// RoutingPaths.md "Congestion". K_RESP: a DRAM door streams one response at a time (Measured: N1 probe P3, reader B
+// dragged to A's pace, run2_p01t01). DOOR_KRESP: K_RESP counted per door (bank, NoC), not per channel (Measured: N2
+// whole-program Sim of k16k vs W8). DESIGN §2.18 N1 "A DRAM door streams one response at a time", N2.
 inline constexpr int N_VC_RESP = 4, N_VC_REQ = 4, K_RESP = 1, DOOR_KRESP = 1;
+// Requests a DRAM door holds accepted before the rest queue in its input FIFOs (hol_waits, door_share). Measured: N9
+// probe P13 (exabox 234433, p01t01): a crossing reader waits (4 d - 6.5) door pieces at depth d. DESIGN §2.18 N9 / N10.
 inline constexpr double REQ_DOOR_ACC = 6.5;
+// N_REQ_VC: unicast request VC numbers a kernel can pin (classes 0b00 / 0b01 x buddy; Spec: ISA NoC/README.md).
+// REQ_VC_BUF: request buffer per (link, VC, dateline) in requests (Measured: N10 probe P16, exabox 234689, plateau 16
+// requests x 348 cycles; ttsim 16 flits per VC). DESIGN §2.18 N10, §2.25 ISR-6.
 inline constexpr int N_REQ_VC = 4, REQ_VC_BUF = 16;
 // ISR-6: ttsim-private noc_perf.h (BH router, fitted to the RTL): a link with NOC_LOW credits in use sends on a VC only
 // once all of its credits are back; a credit is back NOC_CREDIT cycles after its flit left the next router
+// (Spec: ttsim-private src/noc_perf.h NOC_LOW_THROUGHPUT / NOC_CREDIT, as ttsim models the RTL; NOC_LOW = 3 x
+// REQ_VC_BUF agrees with P13's plateau of 48. DESIGN §2.25 ISR-6.)
 inline constexpr int NOC_LOW = 48, NOC_CREDIT = 7;
+// ETH_Y: Ethernet cores sit on physical row 1 (SoC descriptor). ETH_PKT_FLITS: one 4 KB fabric packet on the NoC =
+// 64 data flits + header (Derived: 4096 / FLIT + 1). DESIGN §2.17.X3 (N7 fabric streams).
 inline constexpr int ETH_Y = 1, ETH_PKT_FLITS = 65;
+// DRAM doors (physical NoC coordinates) per bank 0-7: NoC0 = the firmware's tile, NoC1 = tt-metal's tile 1.
+// Spec: CAT DRM-15 and the BH SoC descriptor. DESIGN §1.1 (D1-D4).
 inline constexpr std::array<XY, 8> EP_NOC0{{{0, 11}, {0, 2}, {0, 9}, {0, 5}, {9, 11}, {9, 3}, {9, 8}, {9, 6}}};
 inline constexpr std::array<XY, 8> EP_NOC1{{{0, 1}, {0, 10}, {0, 4}, {0, 7}, {9, 1}, {9, 10}, {9, 4}, {9, 7}}};
+// Physical Tensix columns before harvesting (x 0, 8 and 9 hold no Tensix). Spec: ISA Coordinates.md.
+// DESIGN §1.9, §2.26 HRV (the die's true columns come from ENABLED_TENSIX_COL, not this list).
 inline constexpr std::array<int, 14> PHYS_TENSIX_COLS{1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16};
+// Physical x of Ethernet channel c (SoC descriptor's eth order). DESIGN §2.17.X3.
 inline constexpr std::array<int, 14> ETH_X{1, 16, 2, 15, 3, 14, 4, 13, 5, 12, 6, 11, 7, 10};
+// RISC issue cycles per request of each kernel's compiled loop (noc.cpp: the table and its sources). DESIGN §2.18 N1.
 double c_iss(const std::string& kernel);  // C_ISS[...]
 
 // A link: router hop (noc, a -> b), injection ('i', noc, a), ejection ('e', noc, a), or a pseudo-link such as a DRAM
@@ -86,9 +164,13 @@ struct Caps {
     }
 };
 
+// The GDDR channel's rate in bytes per AICLK cycle at AICLK f GHz: CH_GBPS / f (the channel has its own clock, so its
+// B/clk figure moves with AICLK). DESIGN §1.4, §2.39 P8.
 double ch_bclk(double f_ghz);
 
-// physical positions of the logical worker grid (harvest)
+// physical positions of the logical worker grid (harvest): logical column i -> physical NoC0 column phys_x[i]; rows
+// are not harvested (logical y -> physical y + 2). Without phys_x the columns follow the east-anchor rule (anchor 6:
+// columns 7, 14, 16 missing; anchor 7: 14, 15, 16), the pre-HRV inference. DESIGN §1.9, §2.26 HRV.
 struct Die {
     std::vector<int> phys_x;
     int gx = 11, gy = 10;
@@ -96,15 +178,25 @@ struct Die {
     XY phys(int x, int y) const { return {phys_x[x], y + 2}; }
 };
 
+// Router hops and links of a unicast: dimension order on the torus, NoC0 east then south, NoC1 north then west.
+// Spec: ISA RoutingPaths.md. DESIGN §1.3.
 int hops(int noc, XY src, XY dst);
 Route route(int noc, XY src, XY dst);
 
+// Request head-of-line blocking (N9 / N10, DESIGN §2.18). req_dateline: the dateline bit per link (set on a
+// dimension's wrap link, cleared on the turn); requests on one static VC with different dateline bits use different
+// VC numbers (Spec: ISA NoC/README.md; Measured: N10 P15, exabox 234689, replay RMS 2.66 k vs 4.97 k cycles without).
 std::vector<int> req_dateline(int noc, const Route& rt);
 // {(i, door)} sorted
 std::vector<std::pair<int, XY>> req_crossings(int noc, const std::vector<std::pair<XY, XY>>& flows);
-// door -> vc, doors sorted
+// door -> vc, doors sorted: the request VC per door that leaves the fewest crossing requests sharing a VC with the
+// door they cross (exact branch and bound over <= 8 doors). A placement choice priced by the model, not a cost.
 std::map<XY, int> assign_vcs(int noc, const std::vector<std::pair<XY, XY>>& flows, int nvc = N_REQ_VC);
-// flow index -> cycles (only flows that wait)
+// flow index -> cycles (only flows that wait): flow i waits, at each door d2 its requests cross on its own VC and link,
+// behind d2's flows' outstanding requests beyond their share of `acc` (REQ_DOOR_ACC) x d2's piece time; waits add over
+// the doors passed (one FIFO per (link, VC, dateline), so they serialize). merge (N10): requests issued together at a
+// block barrier interleave round robin, so at most outstanding[i] are ahead. Measured: N9 P13, N10 P16 / hol1d.
+// DESIGN §2.18 N9 / N10.
 std::map<int, double> hol_waits(
     int noc,
     const std::vector<std::pair<XY, XY>>& flows,
@@ -114,6 +206,11 @@ std::map<int, double> hol_waits(
     double acc = REQ_DOOR_ACC,
     bool mutual = false,
     bool merge = false);
+// Request-tree round-robin shares of one door's backlogged reader flows (N11 / N12): at every router on the way to the
+// door the active inputs (entry link + dateline bit, or local injection) take equal turns, recursively up the tree, so
+// a flow that merges last gets the smallest share (the saturated parking lot). Mechanism: router input-port round robin
+// (Measured: W9 BANK_PORT_RR, MEAS_dm s17.3). Used by cost1d (readahead_steal, the il read). DESIGN §2.18 N11 / N12;
+// §2.33 round 18 (it orders the il readers' lags only partly: Spearman 0.66-0.70).
 std::vector<double> rr_shares(int noc, const std::vector<XY>& srcs, XY door);
 
 struct DoorFlow {
@@ -121,31 +218,65 @@ struct DoorFlow {
     double out = 0, nbytes = 0, hw = 0;
     std::optional<double> cap;
 };
+// N10 (for X4-1): the steady rate of each flow at one DRAM door shared by reads and writes of different programs. The
+// door serves one request at a time (REQ_A + bytes / rate), its row / column inputs in turn (W9 BANK_PORT_RR), within
+// an input in arrival order; a flow's rate is out x nbytes / (input queue wait W + hw + service), W solved per input by
+// bisection so the input takes its share. `acc` is unused (the W term stands for it). DESIGN §2.17.X4, §2.18 N10.
 std::vector<double> door_share(double rate_bclk, const std::vector<DoorFlow>& flows, double acc = REQ_DOOR_ACC);
 
+// The input of dst's router a request arrives on: NoC0 travels x first, so only dst's own row arrives on the row
+// input; NoC1 travels y first, so only dst's own column arrives on the column input (MEAS_dm s17.3). DESIGN §2.18.
 std::string in_port(int noc, XY src, XY dst);
+// Multicast geometry (rect = x0, y0, x1, y1 physical, inclusive). mc_hops: the hops the path reservation pays =
+// sender -> start corner + the rectangle's span, less one per dimension when the sender sits inside it (the tree closes
+// on its own router). Measured: N1 probe P6, wrong corner 1x2 / 2x1 / 2x2 / 4x4 / 7x10 = 11 / 16 / 27 / 27 / 27 hops,
+// within 1 %. mc_tree: the links a packet occupies (route to the corner, the start row, each column, every eject).
+// DESIGN §2.18 N1 "Multicast".
 int rect_span(const std::array<int, 4>& rect);
 XY mc_start(int noc, const std::array<int, 4>& rect);
 int mc_hops(int noc, XY src, const std::array<int, 4>& rect);
 Route mc_tree(int noc, XY src, const std::array<int, 4>& rect, const std::vector<XY>& dests);
 
+// Flits on the wire: one header per <= PKT_MAX packet + ceil(bytes / 64) data flits. Spec: ISA NoC/README.md.
 int64_t flits(double nbytes);
-// a door column's request FIFO head-of-line: the fraction of the door rate each of k busy doors delivers
+// a door column's request FIFO head-of-line: the fraction of the door rate each of k busy doors delivers. The four
+// doors of a column take reads from one request FIFO in order, each only while it holds < cap accepted reads; the
+// readers' door order is random (a fixed LCG), each door serves one read per slot. Computed by a small deterministic
+// simulation of n reads, memoized per (k, cap, n): a modelling choice (random bank order) checked against Measured NTP
+// 266622 (1 / 0.945 / 0.913 / 0.900 at 1-4 doors). DESIGN §2.33 round 6, §2.32 CMO round 4.
 double door_hol_frac(int k, int cap = DOOR_RD, int n = DOOR_HOL_N);
-// AICLK cycles one door spends on one read of nbytes with k doors of its column busy
+// AICLK cycles one door spends on one read of nbytes with k doors of its column busy: the max of three resources, any
+// of which can bind: the channel's bytes behind the column FIFO (nbytes / (ch_bclk(f) x door_hol_frac(k))), the
+// per-request floor T_REQ_MIN, and the response's flits on the door's one link. Gives 576 / 1088 / 2048 B one door
+// alone 32.0 / 47.06 / 47.06 B/clk at 1.345 GHz (measured 32.0 / 46.9 / 47.4). DESIGN §2.32 CMO round 4.
 double door_read_cycles(double nbytes, double f_ghz, int k = 1);
+// First flit NIU to NIU over h hops: L_INJ + L_HOP h + L_EJ (the pieces in series). DESIGN §2.18 N1 "Latency".
 double lat_oneway(double h);
+// A lone read, issue to data in L1: c_iss + 2 x (L_INJ + L_EJ) + L_HOP x (request + response hops) + T_SVC (+ DRAM) +
+// flits (in series: nothing overlaps for a lone read). Measured: MEAS_dm s10.6 within 1.3 %. DESIGN §2.18 N1.
 double lat_read(int noc, XY reader, XY target, double nbytes = 2048, bool dram = false, double c_iss = C_ISS_FLOOR);
+// One multicast packet back to back as its sender sees it: flits + PKT_GAP + (PR_FIX + PR_HOP H if it reserves the
+// path) or + ACK D if non-posted (Measured: NOC-19 / 21 / 22). A linked run reserves only on its first packet (Spec:
+// ISA MemoryMap.md NOC_CMD_VC_LINKED); unlinked (tt-metal's default) reserves on every packet. DESIGN §2.18 N1.
 double mc_packet(double nbytes = PKT_MAX, double H = 0, double D = 1, bool reserve = true, bool posted = false);
 double mc_linked_run(double nbytes, double H, double D, bool posted = false);
 double mc_unlinked(double nbytes, double H, double D);
+// Valid word -> members -> nrecv atomic increments into the owner's semaphore: one-way trip + member reaction (react
+// 49 cycles: go -> atomic issue, Measured: N1 probe P4) + C_ATOM_ISS + one-way trip + nrecv x ATOM_TGT (serialized at
+// the target). Open: -14 % at nrecv 31. DESIGN §2.18 N1, N14; CONSTANTS_REGISTER §8.
 double credit_chain(double nrecv, double h_valid = 0, double react = 49.0);
 
 // flows: (links, rate cap / demand) in the caller's order; results in that order
 using Flows = std::vector<std::pair<Route, double>>;
+// Max-min fair rates by progressive filling: all unfrozen flows rise together; the flows of the first link that fills
+// (or a flow at its cap) freeze. Mechanism: flit interleave between VCs on a shared link (Spec: ISA RoutingPaths.md
+// "Congestion"); Measured: per-flow max-min and input-port round robin agree within 3 % on every recorded case.
+// DESIGN §2.18 N1 "Router arbitration".
 std::vector<double> maxmin(const Flows& flows, const Caps& cap = {});
 // water-fill cap over demands (in the caller's order) -> shares in that order
 std::vector<double> fill(double cap, const std::vector<double>& demands);
+// Rates under round robin between a router output's input ports, then between the flows of one port: a damped fixed
+// point (0.5 old + 0.5 offered per iteration, at most iters, stops below 1e-3 B/clk change). DESIGN §2.18, §2.36 PSF.
 std::vector<double> portfair(const Flows& flows, const Caps& cap = {}, int iters = 40);
 // PSF step 3 (DESIGN.md 2.36): max-min rates by progressive filling, exactly: every unfrozen flow's rate rises
 // together; a link that fills freezes its unfrozen flows, a flow also freezes at its demand. At most one step per
@@ -172,11 +303,16 @@ struct RulePrep {
 };
 RulePrep rule_prep(const Flows& flows);
 std::vector<double> rule_run(const RulePrep& p, const Caps& cap = {});
+// The share one flow asking for everything gets when it water-fills cap with flows asking others_sorted.
 double level(double cap, const std::vector<double>& others_sorted);
+// portfair's rates recomputed each time a flow lands (a fluid event loop over the flows' sizes).
 // paths / sizes in the caller's order -> (time the last flow lands, landing time per flow; -1 for flows of 0 bytes)
 std::pair<double, std::vector<double>> portfair_finish(
     const std::vector<Route>& paths, const std::vector<double>& sizes, const Caps& cap, int iters = 40, double tol = 1e-3);
 
+// Fabric streams (N7, DESIGN §2.17.X3: the per-die "Ethernet cap" is NoC links): each stream a flow worker -> its
+// Ethernet core, max-min on 64 B/clk links, no faster than its RISC loop (loop_us). -> us per packet. Open: the shared
+// links deliver only 0.66-0.68 of their max-min share at 1.35 GHz (missing mechanism, not priced).
 XY eth_core(int ch);
 struct EthStream {
     XY worker;

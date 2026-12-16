@@ -4,6 +4,35 @@
 //
 // Port of _cost2d.py (see cost2d.hpp). Floating-point expressions keep the Python's operation order; parity:
 // cpp-op/parity (cost trace replay of estimate / lower_bound / candidates / plan).
+//
+// What it prices: one 2D multicast program (program_2d: in0 senders in column 0 multicasting along their row, in1
+// senders in row 0 multicasting down their column, every core computing a pcm x pcn output block over nb = Kt / ibw K
+// blocks, then writing it), and the chooser / chunk planner over those programs. DESIGN §2.4 (the program), §2.18
+// (the data-movement mechanisms), §2.32 (the compute pipeline), §2.36-§2.39 (closed forms and planning speed).
+//
+// Structure of the estimate (estimate() -> simple_at() -> simple_span(); DESIGN §2.37):
+// 1. Per-block terms (blk_pre: f-independent shapes and cycle counts; blk_at: the same at AICLK f and in0 duty rho):
+//    compute t_blk, in0 page time / latency / issue / multicast d / flag, in1 block read rd1 / own floor / issue /
+//    multicast, PF4's response overlap, the writer's per-subblock cycles and the output door.
+// 2. The steady period lam = MAX over the program's loops (the in0 sender, the in1 sender, compute, and the CB slot
+//    loops that tie each sender to compute). The loops run concurrently, so the slowest one sets the period; within a
+//    loop the terms that run one after the other on one RISC or one stream are SUMMED. The period-dependent terms (PF4,
+//    RX_S) fall with lam, so lam = Lam(lam) has one root (regula falsi).
+// 3. The last compute end C_last = MAX-plus over independent chains: each chain's first block, (nbt - 2) periods at
+//    its own rate, its last interval, then one block of compute and the reload; the slot loops' own bounds.
+// 4. The span = MAX(C_last, the writer's tail over the last block's subblocks, the output door from the first
+//    subblock). period() adds the launch: max(launch floor, span + overhead), and the dispatch-with-binaries floor.
+// 5. rho (IN0_CONC: the rows sharing the column cap) is iterated to 0.01 through the closed form.
+// Units: constants in AICLK cycles (C_*, RTT_*, WR_*), bytes, B / AICLK (*_BCLK, LINK_B_CLK) or GB/s (*_GBPS); some
+// latencies are in us (L_PAGE_*, L_RD_IN1: idle first-response times measured at 1.35 GHz). Per-block terms are in us
+// at f: cycles / (f 1e3). The price is in us.
+// The clock: estimate() solves f = clk::clock(dtype, fid, busy / (T(f) 1e3)) by clk::solve_clock (tol 5e-4 GHz, 10
+// iterations; DESIGN §1.8, §2.0, §2.10). busy = nob x kernel_busy (pair and block cycles x DUTY_K at the FPU duty) +
+// DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC-only bytes; busy does not depend on f, the span does.
+// Bounds: lower_bound() (per configuration, DESIGN §2.38), GridLB (per grid) and simple_lb (P8, DESIGN §2.39) are each
+// a sum / max of terms a + b / f (a, b >= 0), so the value at F_MAX bounds every clock; their clocked forms take the
+// clock at the bound's own activity (clk::fixed_clock). The block recursion (simulate) and the symbolic max-plus step
+// (AMM_2D_SCHED) remain as offline tools: debug hook 2D_SIM=1 and a compile-time flag of the check harness.
 
 #include "cost2d.hpp"
 #include "../amm_debug.hpp"
@@ -39,23 +68,91 @@ namespace {
 constexpr double INF = std::numeric_limits<double>::infinity();
 constexpr double NEG = -INF;
 
-// _cost2d.C (defaults; AMM_2D_NOC on)
+// _cost2d.C (defaults; AMM_2D_NOC on). Provenance per constant below; "register" = fp_model/CONSTANTS_REGISTER.md
+// (N1, 2026-11-24), which classes each one PHYS / MECH (one mechanism, isolated) / COMP (lumped or fitted).
 namespace C {
+// F_MAX 1.35 GHz: the AICLK cap. Spec: firmware AICLK limit (CAT CLK-1), DESIGN §1.8.
+// FLOOR_A 3.23 us + FLOOR_B 0.0384 us / core: the traced launch floor of an empty program_2d-shaped program (period's
+// lower edge). Measured: MEAS_dm s6 (empty-program trace), DESIGN §1.10.
+// OVH_A 1.5 us + OVH_B 0.0016 us / core: the per-op overhead above the kernel span. Measured: MEAS_dm s6 (busy-spin
+// kernels, 1.49-1.67 us); kept as the 2D / 1D term, not re-derived since (DESIGN §2.18 BSM, §4 BSM-6).
 constexpr double F_MAX = 1.35, FLOOR_A = 3.23, FLOOR_B = 0.0384, OVH_A = 1.5, OVH_B = 0.0016;
+// L_PAGE_DRAM 0.43 us: idle first response of a 2 KB DRAM page (hops + DRAM latency + issue). Measured: MEAS_dm s4
+// (lone page 576-625 cycles), s10.6. A time in us, not cycles.
+// L_PAGE_L1 0.37 us: first response + barrier of an L1 page block. FITTED: the intercept of block = 500 + 34 x pages
+// (MEAS_dm s10D); register COMP.
+// C_PG_L1 34 cycles / page: the amm in0 sender's issue loop per L1 page (its counter walk). Measured: MEAS_dm s10D,
+// N1 disassembly (C_ISS in0_amm 34), DESIGN §2.18 (N14: tt's own sender is 44.7, not priced here).
+// C1_BCLK 180 / C1_BCLK_8 164 B / AICLK: the aggregate page rate of all column-0 NoC1 in0 readers at 10 / 8 grid rows
+// (c1_bclk interpolates). Measured lumped cap: MEAS_dm s5 (177-182, constant in B/clk over two clocks); register COMP.
+// The transposed in1 readers share the same cap (DESIGN §2.4 PF).
 constexpr double L_PAGE_DRAM = 0.43, L_PAGE_L1 = 0.37, C_PG_L1 = 34.0, C1_BCLK = 180.0, C1_BCLK_8 = 164.0;
+// CH_PG_GBPS 54.5 GB/s / channel: in0 bank-balance cap (8 x 54.5 x balance) and an in0 page's channel service in
+// in1_req_us. Measured lumped: MEAS_dm s2 run A, median channel of placement-blind readers; register COMP.
+// L_RD_IN1 0.32 us: first response + barrier of an in1 strip-row block. FITTED: MEAS_dm s2 run B intercept (328-482
+// cycles); register COMP. A time in us.
+// C_REQ1_ALONE 52.8 cycles / request: an in1 strip-row request with no in0 DRAM stream. Measured: W8 job 221532
+// ((I1_RD + I1_BAR - L) / 64), W8c 53.0, MEAS_dm s2B 50; DESIGN §2.4 (IN1_CH_SHARE).
+// CH0_GBPS 65.6 GB/s + REQ_A_NS 5.0 ns / request: busiest-bank occupancy per request (affine). Measured: MEAS_dm s2B
+// (CH0) and FITTED: MEAS_dm s2A affine fit (REQ_A_NS, 3-7 ns). Used by the il strip shape always, and by the strip
+// shape only under AMM_DEBUG=CMO=0 (else the door model, in1_door_us; DESIGN §2.32 CMO-3 round 4).
 constexpr double CH_PG_GBPS = 54.5, L_RD_IN1 = 0.32, C_REQ1_ALONE = 52.8, CH0_GBPS = 65.6, REQ_A_NS = 5.0;
+// H_WRONG 27 hops: the path reservation of a multicast from the wrong corner of the 17 x 12 torus (16 + 11).
+// Measured: MEAS_dm s3 (705-714 cycles / 16 KB), N1 probe P6 (wrong corner 27 hops, priced within 1 %); DESIGN §2.4,
+// §2.18 (Multicast).
 constexpr double H_WRONG = 27;
+// Q_RD 48: reads outstanding before a reader's issue waits for landings (IN1_PACED, seg0's t_end). Measured lumped:
+// MEAS_dm s10A (no stall alone up to 128, stalls at 35-66 on a saturated path); register COMP; DESIGN §5 C15.
+// MC_RESP_SLOW 1.0: multicast slowdown while the sender's own responses land: neutral. Measured: MEAS_dm s10B.
+// C_ISS0_BLK 106 cycles / segment: the amm in0 sender per issued page segment (trid, flush, loop). Measured in situ:
+// W4d2, MEAS_dm s16 (106 + 34 / page); DESIGN §2.4 (Issue costs).
+// C_LOOP0 200 cycles / K block: the in0 sender loop outside reads and multicast (flag, push, reserve, barrier and
+// semaphore checks). Measured in situ: W4d2 zones (318 with 4 zone marks -> ~200); re-checked PF2 (106 + 48 x 34 +
+// 200 = 1938 vs 1930-1975 zoned, DESIGN §2.4 PF2). Also the transposed in1 sender's loop (PF2), not the untransposed
+// one (DESIGN §3).
+// IN0_WARM 0.05: the duty iteration's start above the last clock's rho (simulate path only; solver speed, not a cost).
 constexpr double Q_RD = 48, MC_RESP_SLOW = 1.0, C_ISS0_BLK = 106.0, C_LOOP0 = 200.0, IN0_WARM = 0.05;
+// MC_RX_S 0.13: an in0 row multicast's slowdown per unit overlap with an in1 column multicast landing in the same
+// receivers (and the reverse, transposed). FITTED: the median of in-situ ratios 0.11-0.24 (W4 / W4d / W4d2 zones);
+// register COMP; DESIGN §2.4 (MC_RX_S replaces MC_2S).
+// C_ISS1_BLK 270 cycles / block + C_ISS1_REQ 30 cycles / request: the in1 sender RISC's issue. Measured: MEAS_dm s10B
+// (I1_ISS, includes ~20-40 cycles of zone overhead; 22-40 per request); DESIGN §2.4 (Issue costs).
+// MC_COL_A 265 cycles + MC_COL_PKT 270 cycles / 16 KB: the in1 column multicast (data reservation + flag + push, ready
+// wait excluded; then per linked 16 KB packet), normalised to the 7-destination measurement. Measured in situ: W5
+// (linked 470 + 270 minus ~205 ready wait, CATALOG W5-2; MC_COL_PKT = NOC-21's 267 within 1 %); register COMP / MECH.
 constexpr double MC_RX_S = 0.13, C_ISS1_BLK = 270.0, C_ISS1_REQ = 30.0, MC_COL_A = 265.0, MC_COL_PKT = 270.0;
+// C_BLK_1 / 2 / 4 150 / 330 / 390 cycles: fixed compute cost per K block by subblock tiles (pack + handshake drain).
+// Measured: MEAS_cp s4 (137-163 / 320-340 / 385-396). C_BLK_FB_1 / 2 / 4 60 / 130 / 75: the same with AMM_FASTBLK at
+// nb > 2. Measured: MEAS_cp s10 (55-70 / 127-141 / 63-86); DESIGN §2.4 (FASTBLK). 3 tiles: the mean of 2 and 4 [A].
 constexpr double C_BLK_1 = 150.0, C_BLK_2 = 330.0, C_BLK_4 = 390.0, C_BLK_FB_1 = 60.0, C_BLK_FB_2 = 130.0;
+// C_NOCW 100 cycles / K block: compute slowdown while NoC writes land in the core's L1 (L1 port shared with unpack /
+// pack); multicore programs only. Measured lumped: MEAS_cp s4 (+90 one stream, 100-110 two); register COMP.
+// C_REM_SWITCH 60 cycles per subblock row and K block: the two re-programs around a remainder subblock (mop_sync drain
+// + 9 MOP config writes). Not measured: [NM] prediction, DESIGN §2.12.
 constexpr double C_BLK_FB_4 = 75.0, C_NOCW = 100.0, C_REM_SWITCH = 60.0;
 constexpr double C_POP = 20.5;  // CMO (_cost2d C_POP): one partials handshake on the unpack thread [M] exabox 267377 / 267397
+// IN0_PFCAP 32 / IN0_PFMIN 48 pages: the amm in0 sender's prefetch split (32 pages before the multicast, the rest after
+// the flag; only DRAM blocks above 48 pages). A kernel setting chosen by A/B: W5, DESIGN §2.4 (PFCAP).
 constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
+// DRAM_CYC_PER_B 0.022 / NOC_CYC_PER_B 0.011 busy core-cycles per byte: the TDP activity of DRAM / NoC-only traffic.
+// Measured: MEAS_cp s3 (0.0214-0.0230; -1.2 % AICLK per 100 GB/s), DESIGN §1.8; a multicast counted once [A].
+// MC_COL_RX 18 cycles / 16 KB: the column multicast's extra while the in0 row multicast lands in the same receivers
+// (MC_COL_X). Measured in situ: W4d late-issue runs; register COMP; DESIGN §2.4.
 constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
+// RTT_W_DRAM_CYC 389 cycles + C_WPG 48 cycles / page: the idle subblock write round trip and the write issue per 2 KB
+// page (MEAS_dm s1: 389 + 47.4 x pages); used with the routed output (ISR-7) in place of the writer table.
+// WR_DOOR_CYC 45.8 cycles / 2 KB page: a DRAM write door's ingest, in AICLK cycles. Measured: N14 (one door 45.7-45.8
+// cycles per page, W1 replicated on p04t03; the GDDR-time form fits only at 1.35 GHz), DESIGN §2.18 N14, §2.25 ISR-7.
+// The default; PWR's per-packet probe form (noc::wr_door_cyc) is held behind debug hook WRDOOR=1 (DESIGN §2.33
+// round 16).
 constexpr double RTT_W_DRAM_CYC = 389.0, C_WPG = 48.0, WR_DOOR_CYC = 45.8;  // ISR-7 (_cost2d C)
+// Derived: 32 data flits of 64 B + 1 header flit, one flit per link cycle (NOC-1); DESIGN §2.25 ISR-7d.
 constexpr double WR_FLIT_CYC = 2048.0 / 64.0 + 1.0;  // ISR-7d (_cost2d C): a 2 KB page passing through a link
+// Measured: exabox 257781, the last K block's reload 113 / 113 / 109 cycles per tile shorter with bf16 partials
+// (DESIGN §2.25 ISR-7).
 constexpr double RELOAD_D16_SAVE = 113.0;                                  // ISR-7 (_cost2d C)
 // AMM_2D_OUT_LINKS (_cost2d C["OUT_LINKS"], default 1; 0 = the writer table, an A/B hook read once)
+// (an environment switch, not a _debug.py hook; DESIGN §2.25 ISR-7, §4 INT-1)
 inline bool out_links() {
     static const bool v = [] {
         const char* e = std::getenv("AMM_2D_OUT_LINKS");
@@ -63,24 +160,35 @@ inline bool out_links() {
     }();
     return v;
 }
-// AMM_2D_NOC: from _noc's mechanisms
+// AMM_2D_NOC: from _noc's mechanisms (Derived from noc.hpp's constants; DESIGN §2.18 N1, which replaced the fitted
+// MC_RESP_Q 32 / MC_RESP_PG 52 and the in-situ multicast constants)
+// the first 16 KB packet of a path-reserved multicast without its hop term: flits + PKT_GAP + PR_FIX (noc::mc_packet)
 double MC_PR_CYC() { return noc::mc_packet(16384, 0, 1); }
-constexpr double MC_PR_HOP = noc::PR_HOP;
+constexpr double MC_PR_HOP = noc::PR_HOP;  // path-reservation round trip per hop, 16.06 cycles (NOC-19, N1 probe P6)
+// each further linked 16 KB packet: its flits + the inter-packet gap (NOC-21)
 double MC_PKT_CYC() { return double(noc::flits(16384)) + noc::PKT_GAP; }
-constexpr double MC_PKT_DEST = noc::ACK;
+constexpr double MC_PKT_DEST = noc::ACK;  // per destination and packet of a non-posted multicast, 0.9 (NOC-21)
+// a small packet (semaphore increment, flag): 104 cycles, NOC-29's 1-4 KB one-destination packet, borrowed for the
+// 4 B semaphores [A] (register)
 constexpr double PKT_CYC = noc::SMALL_PKT;
-constexpr double LINK_B_CLK = noc::LINK_B;
+constexpr double LINK_B_CLK = noc::LINK_B;  // a NoC link / core port moves one 64 B flit per AICLK (NOC-1)
+// the amm in0 sender's issue per page, 34 cycles: the compiled loop's CMD_CTRL poll + 5 register writes (N1
+// disassembly; DESIGN §2.18 "Issue cost per request")
 double C_ISS0_PG() {
     static const double v = noc::c_iss("in0_amm");  // (a constant table entry: read once)
     return v;
 }
 }  // namespace C
 
-constexpr bool JUMP = true;
+constexpr bool JUMP = true;  // simulate's steady-state jump (exact extrapolation once the state repeats; DESIGN §2.4)
 // n = 1..14; 12-14 (CMO round 5): the same _noc.Sim on the die of the first n columns (_cost2d.R0_BCLK)
+// The aggregate 2 KB page rate (B / AICLK) of n row-0 NoC0 readers: door-row / reader-column link sharing. Derived:
+// offline _noc.Sim in mm2d_in0_sender's page order (fp_model/pf/simtab.py), within 2 % from 0.9 to 1.35 GHz; checked
+// against device: 240 vs 218-238 for 11 readers (MEAS_dm s2), 239 / 245 for 11 / 12 (270143). DESIGN §2.4 PF
+// (IN1_R0AGG), §2.32 round 5.
 constexpr std::array<double, 14> R0_BCLK{51.3,  102.4, 153.6, 183.7, 192.3, 202.0, 209.4,
                                          208.1, 231.2, 231.9, 240.2, 241.0, 238.2, 249.8};
-constexpr double TIE = 5e-4;
+constexpr double TIE = 5e-4;  // tie band: prices within 1 + TIE decide by preference (pref); DESIGN §2.0 (Ties)
 
 }  // namespace
 
@@ -89,10 +197,14 @@ namespace internal {
 
 int64_t cdiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
+// fidelity phases per MVMUL (Spec: the ISA's fidelity passes)
 int phases(const std::string& fid) {
     return fid == "LoFi" ? 1 : (fid == "HiFi2" ? 2 : (fid == "HiFi3" ? 3 : 4));
 }
 
+// The last K block's reload of the fp32 partials (L1 accumulation), cycles by output tiles per core. Measured:
+// MEAS_cp s4 (758 / 1730 / 4725 at 8 / 16 / 32 tiles, linear between; DESIGN §2.4 Cost model). Beyond 32 tiles 148 per
+// tile: PROVENANCE UNKNOWN (an extrapolation slope, [A] in the register; MEAS_cp s12 measures 168 per tile at 48).
 double reload_cycles(int64_t tiles, bool dst16) {
     if (dst16) {  // ISR-7 (_cost2d RELOAD_D16_SAVE): bf16 partials reload 113 cycles per tile faster [M] exabox 257781
         return std::max(0.0, reload_cycles(tiles, false) - C::RELOAD_D16_SAVE * double(tiles));
@@ -111,6 +223,10 @@ double reload_cycles(int64_t tiles, bool dst16) {
     return 0.0;
 }
 
+// The fixed compute cycles per K block by subblock tiles (C_BLK_* / C_BLK_FB_*; MEAS_cp s4 / s10): with AMM_FASTBLK
+// (nb > 2) the partials CB is reserved once and the per-block drain goes (DESIGN §2.4 FASTBLK). power: the TDP
+// activity keeps the base cycles (FB_POWER_SAME, MEAS_cp s11: the removed drain becomes a wait at the same power).
+// 3 tiles: the mean of the 2- and 4-tile values [A].
 double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
     const int64_t t = std::max<int64_t>(1, std::min<int64_t>(4, tiles_per_sub));
     if (nb > 2 && !power) {  // FASTBLK (FB_POWER_SAME: the power path keeps the base cycles)
@@ -119,6 +235,10 @@ double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
     return t == 1 ? C::C_BLK_1 : (t == 2 ? C::C_BLK_2 : (t == 3 ? (C::C_BLK_2 + C::C_BLK_4) / 2 : C::C_BLK_4));
 }
 
+// The kernel's TDP activity in busy core-cycles: per core the pair cycles, the per-block cycles (c_blk + C_NOCW) and
+// the reload, weighted by clk::duty_k at the FPU duty d = MVMUL cycles (16 x phases per pair) / those cycles: power per
+// busy cycle rises with FPU duty (DUTY_K, MEAS_cp s9 / s12; DESIGN §1.8, §2.0 Clock, §2.10). Note: c_blk is called with
+// power = false here, so FASTBLK's cycles enter at nb > 2.
 double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh, int64_t sw, int64_t pcm, int64_t pcn,
                    int64_t Kt, int64_t nb, double cyc, double rl_cyc, int64_t cores) {
     const double cyc_blk = c_blk(sh * sw, nb) + C::C_NOCW;
@@ -127,6 +247,12 @@ double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh,
     return double(cores) * per_core * clk::duty_k(dtype, fid, d);
 }
 
+// Cycles per tile pair of the matmul in the K loop: max(unpack, MVMUL) + the per-call cost spread over its pairs.
+// MVMUL: 4 face pairs x 4 cycles x phases (Spec: ISA, 8-row groups). Unpack of the weight tile 17 (bf16) / 16 cycles
+// (Measured: exabox_llk p5 one-core probe, MEAS_cp s7); +9 for one-column subblocks (re-unpack of the activation per
+// pair; p5, MEAS_cp s7 measures +4.5 / +6.9 / +11.9 by format). The per-call terms 0.1 + (4 / kd)(4 / sw) (mm_fast row
+// loop, sw >= sh) and 2.2 + (3.5 / kd)(4 / sw), unpack 16 + 10 / sh (matmul_block, sw < sh): FITTED to the p5 probe
+// (register: COMP, "fitted, p5").
 double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth) {
     const double mv = double(4 * 4 * phases(fid));
     const double ua = w_tb >= 2048 ? 17.0 : 16.0;
@@ -138,6 +264,9 @@ double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w
     return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<int64_t>(sw, 1));
 }
 
+// 1x1 subblocks: the 1x4 pair cost + the measured in-place extra of a 1x1 over a 1x4 subblock per (dtype, fid)
+// (Measured: MEAS_cp s2 MB-1a), with the per-block cost moved out of that difference over MB-1a's 32 x kdepth pairs
+// (register: the normalisation, [D]). Other shapes: mm_pair_cycles.
 double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
                    int64_t kdepth) {
     static const std::map<std::pair<std::string, std::string>, double> m1x1{
@@ -166,6 +295,7 @@ double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::
 // tiles: the empty section handoff plus the packer per tile, fp32 / bf16 partials [M] exabox 267377 (AMM_SKIP_MM)
 double pack_sub_cycles(int64_t tiles, bool dst16) {
     static constexpr std::array<double, 4> D32{86.0, 111.0, 151.0, 192.0};
+    // (bf16: 1-6 and 8 tiles measured; 7 tiles 207.5 is the mean of the 6- and 8-tile values)
     static constexpr std::array<double, 8> D16{86.0, 103.0, 126.0, 143.0, 163.0, 183.0, 207.5, 232.0};
     if (dst16) {
         return D16[size_t(std::max<int64_t>(1, std::min<int64_t>(8, tiles)) - 1)];
@@ -180,6 +310,8 @@ bool cmo_enabled() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = true;
     if (const uint64_t g = debug::generation(); g != gen) {
+        // Debug hook CMO (_debug.py): CMO=0 prices as before CMO (math only per subblock, no handshake, the strip
+        // read's bank occupancy instead of the door model); default on (DESIGN §2.32).
         on = debug::get_or("CMO", "") != "0";
         gen = g;
     }
@@ -199,6 +331,8 @@ double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const s
 
 // CMO: without AMM_FASTBLK and with L1 accumulation, the unpack thread's partials pops (C_POP each) beyond the window
 // of the subblocks still in flight (2 periods math-bound, 4 pack-bound) delay the next block
+// (C_POP measured, 267377 / 267397; the window counts are buffer counts: the math's current + the unpacker's queued
+// subblock, plus the two committed Dst halves when the pack binds. DESIGN §2.32. Used by the 1D price only.)
 double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
                         int64_t kdepth, int64_t nsub, bool dst16) {
     if (!cmo_enabled()) {
@@ -210,6 +344,8 @@ double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const 
     return std::max(0.0, double(nsub - 1) * C::C_POP - (P > M ? 4.0 : 2.0) * T);
 }
 
+// A configuration's mean cycles per pair: a remainder subblock (REM_SUB) prices its r columns at the 1 x r cost and the
+// rest at 1 x sw, plus C_REM_SWITCH (60, [NM]) per subblock row and K block spread over the pairs (DESIGN §2.12)
 double cfg_pair_cycles(const std::string& dtype, const Cfg& cfg, const std::string& fid, uint32_t w_tb, int64_t kdepth) {
     const double cyc = eff_pair_cycles(dtype, cfg.sh, cfg.sw, fid, w_tb, kdepth, cfg.dst16);  // CMO: the pack bound
     const int64_t r = cfg.rem;
@@ -225,6 +361,10 @@ double cfg_pair_cycles(const std::string& dtype, const Cfg& cfg, const std::stri
 int64_t n_subblocks(const Cfg& c) { return int64_t(c.pcm / c.sh) * cdiv(c.pcn, c.sw); }
 
 // ---- output writer tables (MEAS_dm s1, s10)
+// W_TAB: the slowest core's cycles per output subblock of 1 / 2 / 4 tiles, one subblock in flight, by writer count
+// W_CORES, DRAM / L1 output, all cores ("max") or the NoC0 / NoC1 halves ("n0" / "n1"). Measured lumped: MEAS_dm s1
+// (dm_t2) and s10E (the 80-core point); register COMP. Used when the output is not priced on its routes (L1 output,
+// nob > 1, no core geometry, or AMM_2D_OUT_LINKS=0); DESIGN §2.4 (Writer).
 constexpr std::array<double, 6> W_CORES{1, 22, 44, 80, 88, 110};
 using WRow = std::array<double, 6>;
 struct WTab {
@@ -274,6 +414,8 @@ const WRow& w_row(const std::string& mem, int stv, const std::string& col) {
     return *rows[m][i][col == "max" ? 0 : (col == "n0" ? 1 : 2)];
 }
 
+// linear in the writer count between the measured points; beyond 110 writers a bandwidth-bound row (last point above
+// 1.5 x the 1-writer point) grows with the writers: the 1.5 threshold is [A] (register COMP), PROVENANCE UNKNOWN
 double w_interp(const WRow& ys, double x) {
     if (x >= W_CORES.back()) {
         return ys.back() > 1.5 * ys[0] ? ys.back() * std::max(1.0, x / W_CORES.back()) : ys.back();
@@ -303,6 +445,8 @@ double w_cap(const std::string& mem, const std::string& col) {
     return best;
 }
 
+// unmeasured subblock sizes: 3 tiles the mean of 2 and 4, above 4 the 4-tile value x st / 4 [A] (register COMP);
+// beyond the probe's writer count capped by the column's measured aggregate (w_cap; DESIGN §2.4 PF2 MAIN-2)
 double writer_cycles(const std::string& mem, double st, const std::string& col, int64_t writers) {
     auto at = [&](int stv) {
         const double x = col == "max" ? double(writers) : double(2 * writers);
@@ -326,6 +470,8 @@ double writer_cycles(const std::string& mem, double st, const std::string& col, 
     return y;
 }
 
+// program_2d's writers: row 0 and the sender column (nbx + nby - 1 cores) write on NoC0, the rest on NoC1 (AMM_2D_WR1,
+// DESIGN §2.4 Writers); all1: every core on NoC1 (the transposed orientation)
 double writer_subblock_cycles(const std::string& mem, double st, int64_t cores, int64_t nbx, int64_t nby, bool all1) {
     if (all1) {
         return writer_cycles(mem, st, "n1", cores);
@@ -338,6 +484,9 @@ double writer_subblock_cycles(const std::string& mem, double st, int64_t cores, 
     return w;
 }
 
+// A path-reserved linked multicast of nbytes in 16 KB packets (NOC_MAX_BURST_SIZE, NOC-18): the first packet's
+// reservation over `hops` (MC_PR_CYC + MC_PR_HOP x hops), each further packet its flits + gap + an ack per destination;
+// a short last packet saves its missing flits. Derived from _noc's mechanisms (DESIGN §2.18 N1 Multicast).
 double mcast_us(double nbytes, int64_t dests, double hops, double f, double extra = 0.0) {
     if (dests <= 0) {
         return 0.0;
@@ -350,8 +499,12 @@ double mcast_us(double nbytes, int64_t dests, double hops, double f, double extr
     return cyc / (f * 1e3);
 }
 
+// the valid flag multicast after the data: a small packet + its reservation (NOC-29 + NOC-19; the east-end flag in
+// situ is not cheaper, MEAS_dm s11)
 double flag_us(double hops, double f) { return (C::PKT_CYC + C::MC_PR_HOP * hops) / (f * 1e3); }
 
+// The untransposed in1 column multicast in its in-situ form (MC_COL): MC_COL_A + per 16 KB MC_COL_PKT + an ack per
+// destination beyond the 7 of W5's measured column (dests - 7), bytes / 16 KB without rounding (register SW)
 double mcast_col_us(double nbytes, int64_t dests, double f) {
     if (dests <= 0) {
         return 0.0;
@@ -359,6 +512,8 @@ double mcast_col_us(double nbytes, int64_t dests, double f) {
     return (C::MC_COL_A + nbytes / 16384 * (C::MC_COL_PKT + C::MC_PKT_DEST * double(dests - 7))) / (f * 1e3);
 }
 
+// column 0's NoC1 page cap by grid rows: C1_BCLK_8 at <= 8 rows, linear to C1_BCLK at 10 (MEAS_dm s5; 4 rows are
+// per-reader limited, register COMP)
 double c1_bclk(int64_t rows) {
     if (rows >= 10) {
         return C::C1_BCLK;
@@ -370,10 +525,16 @@ double r0_bclk(int64_t n) {
     return R0_BCLK[std::min<int64_t>(std::max<int64_t>(n, 1), int64_t(R0_BCLK.size())) - 1];
 }
 
+// the in0 readers' aggregate cap: untransposed, column 0's NoC1 path; transposed, row 0's NoC0 path (DESIGN §2.4 PF)
 double in0_cap_bclk(int64_t n, bool tr) { return tr ? r0_bclk(n) : c1_bclk(n); }
 
+// The CB slot rule (nslot): 3 slots when the sender runs a block ahead (amm in0 sender / read-ahead in1 sender) and
+// nb >= 3, else double buffering (2, or 1 for a single K block). A program setting, not a measurement (DESIGN §2.4 CB
+// depths); blk_pre / lb_cfg fall back to 2 in0 slots when 3 do not fit the CB budget.
 uint32_t in1_slots(int64_t nb) { return nb >= 3 ? 3 : uint32_t(std::min<int64_t>(nb, 2)); }
 
+// the prepared weight's strip layout: 32 strips, 4 per bank, column-interleaved over the 8 banks (copy of
+// _hw.strip_widths; a layout choice, DESIGN §2.2)
 std::vector<std::array<int64_t, 3>> strip_segments(int64_t Nt_full) {
     const int64_t q = Nt_full / 32, r = Nt_full % 32;
     std::array<int64_t, 8> extra;
@@ -429,6 +590,7 @@ std::vector<std::array<int64_t, 3>> il_segments(int64_t Nt_full) {
 
 std::pair<int64_t, int64_t> resp_overlap(int64_t pcn, int64_t nbx, int64_t nby, int64_t nt0, int64_t Nt, int64_t Nt_full,
                                          int64_t ibw, int64_t w_tb, bool il = false, uint32_t perm = 0) {
+    // each bank's NoC0 endpoint row in grid rows (EP_NOC0 y - 2). Spec: blackhole_140_arch (register PHYS)
     static constexpr std::array<int64_t, 8> EP_ROW{9, 0, 7, 3, 9, 1, 6, 4};
     const auto segs = il ? il_segments(Nt_full) : segments_2d(Nt_full, perm);  // (a copy: il_segments is a value)
     std::pair<int64_t, int64_t> worst{0, 0};
@@ -511,6 +673,9 @@ In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
     return {double(link), nreq_max, double(tot), *std::max_element(occ.begin(), occ.end())};
 }
 
+// One K block of in1 strip reads, per column reader: link = the widest reader's bytes (its own column link), nreq_max
+// its requests, tot = all readers' bytes, occ = the busiest bank's occupancy (ibw x (REQ_A_NS + bytes / CH0_GBPS) per
+// strip segment; MEAS_dm s2's affine form)
 In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                    bool il = false, bool trb = false, int64_t Kt = 0, uint32_t l1b = 0, double f = 1.0,
                    uint32_t shr = 0, uint32_t shc = 0, uint32_t perm = 0) {
@@ -544,6 +709,9 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
 
 // CMO-3 round 4 (_cost2d._in1_door_us): the busiest DRAM door's time (us) for one K block of strip reads, every
 // column reader's strip-row requests priced by the shared door model (noc::door_read_cycles, k = the column's busy doors)
+// (per request max(bytes / (channel rate x door_hol_frac(k)), T_REQ_MIN, its flits); a door column = banks 0-3 / 4-7;
+// summed per bank, x ibw K rows; the busiest door. Measured check: ff1 M 512 fp32 L1 in place 4.28 vs 4.38 us a block.
+// DESIGN §2.32 CMO-3 round 4)
 double in1_door_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                    double f, uint32_t perm) {
     std::array<std::vector<int64_t>, 8> reqs;
@@ -574,6 +742,10 @@ double in1_door_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
     return t / (f * 1e3);
 }
 
+// The in1 block read time rd1 (us): the MAX of independent bottlenecks, each alone a floor on the block: the widest
+// reader's column link (64 B / AICLK), its requests one after another (req_us each, IN1_CH_SHARE), all readers' bytes
+// over the readers' aggregate cap (untransposed: the row-0 NoC0 cap r0_bclk, IN1_R0AGG; transposed: column 0's NoC1
+// cap c1_bclk and each reader's share of it), and the busiest DRAM door. DESIGN §2.4 PF (IN1_R0AGG), §2.32 CMO-3.
 double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                     double f, double req_us, bool tr, bool il = false, bool trb = false, int64_t Kt = 0,
                     uint32_t l1b = 0, uint32_t shr = 0, uint32_t shc = 0, uint32_t perm = 0) {
@@ -699,6 +871,9 @@ std::shared_ptr<const In1Pre> in1_pre_shared(int64_t pcn, int64_t nbx, int64_t n
     return e;
 }
 
+// IN1_CH_SHARE (W11): one in1 strip-row request = C_REQ1_ALONE + the mean residual service of an in0 page queued at the
+// channel: u0 (the in0 stream's share of 8 channels at CH_PG_GBPS) x one page's service / 2. Predicted 65.6 vs 61.7 /
+// 58.6 measured (DESIGN §2.4 Cost model; also the 1D weight request, §2.18 N2).
 double in1_req_us(double f, double in0_gbps, double atb) {  // IN1_CH_SHARE
     const double u0 = std::min(1.0, in0_gbps / (8 * C::CH_PG_GBPS));
     return C::C_REQ1_ALONE / (f * 1e3) + u0 * atb / (C::CH_PG_GBPS * 1e3) / 2;  // half an activation page queued
@@ -707,6 +882,9 @@ double in1_req_us(double f, double in0_gbps, double atb) {  // IN1_CH_SHARE
 namespace {
 double in0_bank_balance_calc(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb);
 }  // namespace
+// The in0 pages' bank balance: per K block (the first min(nb, 8)), mean bank load / busiest bank load of the pages
+// r Kt + k over the 8 banks; averaged. Scales the in0 aggregate (8 x CH_PG_GBPS x balance). Derived: the interleaved
+// page map, no constant.
 // PSF: memoised per thread (a function of four integers)
 double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
     struct H {
@@ -767,6 +945,7 @@ double in0_bank_balance_calc(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
 
 std::string tb_name(uint32_t w_tb) { return w_tb >= 2048 ? "bf16" : (w_tb == 576 ? "bf4" : "bf8"); }  // (NAT-4: fp32 as bf16)
 
+// L1 bytes per output tile: the output CB tile + a 4 KB fp32 partials tile (OUT_IN_PARTIALS off)
 double out_l1(uint32_t ocb) { return double(ocb + 4096); }  // OUT_IN_PARTIALS off
 
 }  // namespace internal
@@ -778,6 +957,7 @@ namespace {
 // shard (ceil(in_mh / pcm), at most nby) read the same K block from its core at the same time, so their responses
 // share that core's NoC port at LINK_B_CLK bytes per cycle; a K block spanning ceil(ibw / in_kw) shard columns spreads
 // over that many cores. r0: the interleaved-L1 rate (GB/s); returns it capped.
+// (Known miss: ws_p512 -11 to -15 %, this port rate is too fast; DESIGN §2.37, §2.24.)
 double in0_shard_cap(double r0, const Io& io, int64_t pcm, int64_t ibw, int64_t nby, double f) {
     if (!io.in_mh || io.din) {
         return r0;
@@ -791,16 +971,20 @@ double in0_shard_cap(double r0, const Io& io, int64_t pcm, int64_t ibw, int64_t 
 // NAT: one subblock's bias pass in mm2d_compute (fp32 pack to the scratch CB, the bcast add's unpack of both tiles and
 // its math, the configuration switches to the add and back to the matmul), from the BANDS copy-out constants: per tile
 // an accumulating pack (43.3), a copy pass (59) and one more unpack (16), per pass 370 [A: BANDS-measured, the 2D
-// kernel's pass not measured]
+// kernel's pass not measured; DESIGN §2.24 NAT]
 double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370.0; }
 // NAT-4: transpose_a's pass (tt-metal's transpose_tile_block, 4 tiles per Dst acquire): per tile the packer's tile pack
 // (59 cycles, the copy-out pack of bias_sub_cycles) bounds the unpack-with-transpose and the datacopy it overlaps;
 // per block the two reconfigurations and the matmul re-init (C_TR_BLK). [A] until tra_probe measures them.
+// (C_TR_BLK 120: PROVENANCE UNKNOWN beyond DESIGN §2.24's "[A]"; C_TR_TILE 59 = the copy-out pack.)
 double tra_pass_cycles(double n) {
     constexpr double C_TR_TILE = 59.0, C_TR_BLK = 120.0;
     return n * C_TR_TILE + C_TR_BLK;
 }
 
+// The launch around the span (us): the traced launch floor of an empty program_2d-shaped program or the span plus the
+// per-op overhead, whichever is larger (FLOOR_*, OVH_*: MEAS_dm s6; DESIGN §1.10). estimate() also floors it by the
+// dispatch with binaries (FLR, DESIGN §2.27).
 double period(double span, uint32_t cores) {
     return std::max(C::FLOOR_A + C::FLOOR_B * cores, span + C::OVH_A + C::OVH_B * cores);
 }
@@ -808,6 +992,13 @@ double period(double span, uint32_t cores) {
 namespace {
 // PSF step 5 (DESIGN.md 2.36): simulate's f- and rho-dependent constants (its setup, unchanged), shared by simulate and
 // the closed form (sched)
+// Per-block terms (times in us at f; fk = f 1e3 cycles per us): tpg0 / tpg_ / tpg_first one in0 page at the shared
+// rate / the steady rate / block 0's rate; L0 / L1 the in0 / in1 first-response latency; rd1 the in1 block read,
+// rd1_own the reader's own floor (link, requests), q1 the share of the block left when Q_RD reads are in flight; iss1
+// the in1 issue; mc0 / mc1 / fl0 / fl1 the multicasts and flags; sem a semaphore packet; resp1 / ovP PF4's response
+// overlap; rx_s0 / rx_s1 the RX_S factors; t_blk a block's compute; reload the partials reload; w a subblock's write;
+// out_door the routed output phase; iss0pg the in0 issue per page (cycles); res the first packet's reservation; p_ a
+// page's flits on the row links.
 struct Blk {
     int64_t Mt, Kt, Nt, pcm, pcn, ibw, sh, sw, nobm, nobw, nob, nbx, nby, cores, nb, nslot1, nslot0, nbt, nsub, n0, n0s;
     bool din, dout, tr;
@@ -857,6 +1048,9 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     b.cores = cores;
     int64_t nb = Kt / ibw;
     b.nb = nb;
+    // nslot rules (DESIGN §2.4 CB depths): in1 3 slots with the read-ahead sender (nb >= 3), in0 3 slots with the amm
+    // sender (nb >= 3) if the CBs (in0 / in1 slots, output + partials, the padded output slots, bias) fit the budget,
+    // else double buffering. The program builds the same depths (program_2d), so this is a fact, not a choice here.
     const int64_t dbuf = nb > 1 ? 2 : 1;
     const bool ra = cfg.read_ahead;
     const int64_t nslot1 = ra ? in1_slots(nb) : dbuf;
@@ -891,7 +1085,10 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
         b.L0 = C::L_PAGE_L1;
     }
     double x2s = 0.0;  // (MC_2S_OV: replaced by rx_s)
+    // RX_S applies only when both multicasts exist (more than one row and one column)
     const double rx_s = (nby > 1 && nbx > 1) ? C::MC_RX_S : 0.0;
+    // the in0 multicast's reservation: the west sender reserves from NoC1's wrong corner (H_WRONG, ~704 cycles per
+    // multicast, DESIGN §2.4 in0 sender); transposed, the row-0 sender reserves its own column's span, nbx - 1 hops
     double h0 = C::H_WRONG;
     if (tr) {
         h0 = double(std::max<int64_t>(1, nbx - 1));
@@ -921,6 +1118,10 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     }
     p.npk1 = B1 / 16384;
     p.mccol1 = -1.0;
+    // MC_COL_X: the column multicast's extra while in0 lands in the same receivers (MC_COL_RX per 16 KB); PF4 (DESIGN
+    // §2.4 PF4, N16-1): with read-ahead the worst column's next-block responses that turn into its column at bank
+    // endpoint rows 1 .. nby - 2 cross the multicast's links (resp_overlap: their bytes, and one response packet per
+    // entering router per 16 KB multicast packet). No new constant.
     if (nby > 1 && !tr) {  // MC_COL_X
         if (nbx > 1) {
             p.mccol1 = p.npk1 * C::MC_COL_RX;
@@ -932,7 +1133,8 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
             p.resp = true;
         }
     }
-    // ---- compute
+    // ---- compute: a K block = pcm pcn ibw pairs at the pair cost (CMO: max(math, pack) per subblock) + c_blk + C_NOCW
+    // (multicore) + transpose_a's pass, SUMMED: one compute pipeline per core does them in turn (DESIGN §2.32)
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
     b.cyc = cyc;
     p.blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
@@ -944,13 +1146,18 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     b.osc = cfg.osc();
     p.wc = writer_subblock_cycles(dout ? "dram" : "l1", b.tiles * b.osc, cores, nbx, nby, tr);
     p.odc = -1.0;
+    // ISR-7 (DESIGN §2.25): a DRAM output with a known core geometry is priced on its routes: per subblock the write
+    // issue (C_WPG per page) + the idle round trip (RTT_W_DRAM_CYC; none with the in-place weight's flush-only writer,
+    // out_perm), and the output phase = the busiest door / link (out_write_cycles) from the first packed subblock
     if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
         p.wc = C::C_WPG * b.tiles * b.osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
         p.odc = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
                                  cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px, 2048.0 * b.osc);
     }
     b.iss0pg = C::C_ISS0_PG();
-    p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;
+    p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;  // the in0 multicast's first packet with its reservation
+    // MC_RESP_PG (N1): each in0 page landing on the row links during the multicast costs its flits (33 for 2 KB),
+    // no threshold; _noc.Sim gives 29.9 per page vs W8's median 30 (DESIGN §2.18 "2D in0 landing")
     p.pgc = double(noc::flits(atb));
     return p;
 }
@@ -963,6 +1170,9 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     const double atb = b.atb, B0 = p.B0;
     double agg = 0, r0;
     if (b.din) {
+        // the in0 page rate (IN0_CONC, W7): the readers' aggregate (the column / row cap at f, at most 8 channels at
+        // CH_PG_GBPS, times the bank balance) shared by 1 + (n - 1) rho concurrently reading rows (rho = their read
+        // duty), at most one link; checked against zones k16k 7.86 / 5.55 vs 7.85 / 5.27 (DESIGN §2.4 Cost model)
         agg = std::min(p.cap * f, 8 * C::CH_PG_GBPS) * p.bal;
         const double conc = 1.0 + double(n0s * nby - 1) * std::min(1.0, rho);
         r0 = std::min(C::LINK_B_CLK * f, agg / conc);
@@ -973,6 +1183,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     const double tpg0 = atb / (r0 * 1e3);
     b.tpg0 = tpg0;
     b.tpg_ = tpg0;
+    // IN0_FIRST_ALL (W8 job 220433 zones): block 0's reads share the cap among all rows (DESIGN §2.4 Cost model)
     b.tpg_first = b.din ? atb / (std::min(C::LINK_B_CLK * f, agg / double(n0s * nby)) * 1e3) : tpg0;  // IN0_FIRST_ALL
     b.mc0 = p.mc0c / fk;
     b.fl0 = p.fl0c / fk;
@@ -991,8 +1202,12 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     const In1Shape shp = q.generic ? in1_shape(q.pcn, q.nbx, q.nt0, q.Nt, q.Nt_full, q.ibw, q.w_tb, q.il, q.trb, q.Kt,
                                                q.l1b, f, q.shr, q.shc, q.perm)
                                    : p.shp;
+    // PF4: the reader's own floor (its column link, its requests one after another), without the shared caps
     b.rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
     const int64_t nreq1 = shp.nreq_max;
+    // IN1_PACED: a read-ahead issue waits until all but Q_RD of its requests have landed (the fraction q1 of the block
+    // still in flight when it may go on). [A]: CP s6's in0 queue mechanism carried over to in1 (register SW, DESIGN
+    // §2.0 "fitted or assumed residue")
     b.q1 = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, nreq1)));
     b.iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
     b.sem = C::PKT_CYC / fk;
@@ -1004,7 +1219,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     b.fl1 = p.fl1c / fk;
     b.resp1 = 0.0;
     b.ovP = 0.0;
-    if (p.resp) {
+    if (p.resp) {  // PF4: the overlapping response bytes' link time (resp1, ovL) and the per-packet cap (ovP)
         b.resp1 = double(p.ovb) / C::LINK_B_CLK / fk;
         b.ovP = p.npk1 * double(p.ovr) / C::LINK_B_CLK / fk;
     }
@@ -1012,6 +1227,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     b.reload = b.rl_cyc / fk;
     b.w = p.wc / fk;
     b.out_door = p.odc >= 0 ? p.odc / fk : 0.0;
+    // res: the multicast's first packet; pages landing after it slow the rest (mc_pend in simple_span)
     b.res = b.nbx > 1 ? std::min(b.mc0, p.resc / fk) : 0.0;
     b.p_ = p.pgc / fk;
     return b;
@@ -1022,6 +1238,8 @@ Blk blk_consts(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     return blk_at(blk_pre(Mt_, Kt_, Nt_, w_tb, fid, cfg, io, dtype_in), f, rho);
 }
 
+// AMM_2D_SCHED (compile-time, off in the op): PSF step 5's symbolic max-plus step (period matrix, Howard's algorithm),
+// an offline check against simulate; superseded on the price path by P6's simple_span (DESIGN §2.36, §2.37).
 #if AMM_2D_SCHED  // PSF step 5 in progress: the closed form, built by the check harness only
 // the tropical (max-plus) scalar of the symbolic step: a value and its form max_i (x_i + w[i]) over the period state
 constexpr int NS = 20;
@@ -1912,6 +2130,10 @@ St<double> project(const Blk& b, const St<double>& x0, int64_t n, SchedInfo& inf
 #endif  // AMM_2D_SCHED
 }  // namespace
 
+// The block-by-block max-plus recursion (the in0 / in1 sender iterations, compute, the writer, the steady-state jump):
+// the 2D price before P6. Reached only from estimate() under debug hook 2D_SIM=1 (an offline analysis tool, DESIGN
+// §2.37); its terms are the same blk_consts as the closed form's. Unlike the closed form it models the in0 prefetch
+// skip of the pre-IN0_PFWAIT kernel (own_nxt <= t), DESIGN §2.36-§2.37.
 std::pair<double, Terms> simulate(
     uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const std::string& fid, const Cfg& cfg, Io io, double f,
     const std::string& dtype_in, double rho, double act_cyc) {
@@ -2337,6 +2559,9 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     const double nrest = pf ? n - npre : 0.0;
     const double Q = C::Q_RD;
     // the in0 multicast slowed by n_p pages landing on the row links during it (MC_RESP_PG)
+    // (after the first packet res: if the pending pages land within the remaining data phase, each adds its flits p_;
+    // else they keep landing at one per tpg0 through it and take the share p_ / tpg0 of the links: dd / (1 - share).
+    // The share's cap 0.9: PROVENANCE UNKNOWN (a guard against a vanishing denominator; not in DESIGN))
     auto mc_pend = [&](double pend) {
         double d = b.mc0;
         if (pend > 0) {
@@ -2348,6 +2573,8 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     };
     // with the prefetch the multicast starts when the issue of the next block's reads returns (all issued, or only Q
     // left to land); the next block's pages landing after it (past its first packet, res) share the row links
+    // (seg0's form: reads land at max(latency + pages at the stream rate, the issue loop's pace + latency); the issue
+    // returns at max(its own loop, the landing end - Q_RD pages in flight))
     const double done1 = std::max(c0 + L0 + npre * tp, c0 + npre * ipg + L0);  // from the issue's start
     const double t_end1 = std::max(ciss + npre * ipg, done1 - std::min(npre, Q) * tp);
     const double d_pf = pf ? mc_pend(std::max(0.0, std::min(npre, (done1 - t_end1 - b.res) / b.tpg0))) : b.mc0;
@@ -2364,11 +2591,15 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         const bool pf_ = pf && !last, ra_ = ra && !last;
         const double dpf = pf_ ? d_pf : b.mc0;
         // PF4: the next block's in1 responses on the column's multicast links, spread over the period
+        // (DESIGN §2.4 PF4: a share (d + x) / T of the overlapping responses crosses during the multicast, so
+        // x = ovL d / (T - ovL), at most ovL (every such byte) and ovP (one response packet per entering router per
+        // multicast packet). The switch to x = ovL below T = 1.25 ovL: PROVENANCE UNKNOWN (not in DESIGN))
         double m = 0.0;
         if (b.resp1 && ra_) {
             m = std::min({lam > 1.25 * b.resp1 ? b.resp1 * b.mc1 / (lam - b.resp1) : b.resp1, b.resp1, b.ovP});
         }
         // RX_S: each multicast slowed by the other one in flight on the same routers, its window over the period
+        // (slowdown = MC_RX_S (FITTED, W4 zones) x the overlap fraction min(1, other window / lam) x its own time)
         const double d0a = dpf + (b.rx_s0 ? b.rx_s0 * std::min(1.0, b.mc1 / lam) * b.mc0 : 0.0);
         const double w1 = b.mc1 + (b.rx_s1 ? b.rx_s1 * std::min(1.0, d0a / lam) * b.mc1 : 0.0);
         const double dz = dpf + (b.rx_s0 ? b.rx_s0 * std::min(1.0, w1 / lam) * b.mc0 : 0.0);
@@ -2390,7 +2621,10 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
                 at = id;
             }
         };
-        // ---- in0 sender
+        // ---- in0 sender. Every up() is one loop's cycle mean; Lam takes their MAX (the loops run concurrently, the
+        // slowest sets the period). Within a loop the terms are SUMMED: they run in turn on one RISC or one stream.
+        // A two-block path (k's barrier -> k + 2's read) counts once per two blocks: x 0.5. A slot loop of nslot
+        // slots covers nslot blocks: / nslot. DESIGN §2.37 lists the same terms.
         up(n * tp, 1);  // the read stream (the rows' DRAM share or the shard's port)
         if (pf_) {
             const double iss_all = (ciss + npre * ipg) + (nrest > 0 ? ciss + nrest * ipg : 0.0);
@@ -2409,7 +2643,8 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         // compute (it pushes the block when its flag leaves: no flag latency)
         up((tb + std::max(c0 + L0 + n * tp, ciss + n * ipg) + dz) / nslot0, 6);
         up((tb + b.sem + dz + b.fl0) / nslot0, 9);  // the receivers' slots
-        // ---- in1 sender
+        // ---- in1 sender (read-ahead: its stream, its RISC loop iss1 + multicast window, the pacing by Q_RD, the
+        // two-block path; no read-ahead: read then multicast; then its slot loops)
         if (ra) {
             up(b.rd1, 10);
             if (ra_) {
@@ -2506,6 +2741,9 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         }
     }
     // ---- fill: block 0's critical path to compute (both senders from t = 0, nothing gated by a slot)
+    // A0: in0's first read (at IN0_FIRST_ALL's rate), its prefetch of block 1 when there is one, the multicast slowed
+    // by the pages still landing, the flag. B0: in1's first read, its early read of block 1 (read-ahead), PF4's term at
+    // the first interval, the multicast and flag.
     double A0;
     {
         const double done0 = std::max(c0 + L0 + n * tpf, c0 + n * ipg + L0);
@@ -2542,6 +2780,9 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     // compute ends: each chain delivers its first block (the fill for compute and the slot loops, A0 / B0 for the
     // senders' own loops), then one block per its own period, the last one after its last interval (no next block
     // issued); compute takes each block after the one before it (max-plus: the latest chain sets the end)
+    // (Validated, not derived exactly: each chain runs at its steady period from its first block, so a start-up stall
+    // that simulate shows is missed; the closed form is 0.3-0.6 % under simulate on 3 short programs of 86 hrv runs,
+    // and agrees within 0.2 % on the other 83. DESIGN §2.37)
     double c_last = fill + tb + b.reload;
     if (nbt > 1) {
         // (block n - 2's supply plus compute, or the last block's supply: whichever is later)
@@ -2558,6 +2799,10 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         }
     }
     // ---- the writer's tail over the last block's subblocks (closed form: maxima of lines in j, at j = 0 or nsub - 1)
+    // avail(j): subblock j of the last block is packed (per_sub each) and its epilogue pass done (pa each: act_cyc per
+    // tile on the pack thread, + the bias pass), whichever pipeline form binds; the writer then takes w per subblock
+    // in order, so it ends at the latest of: all from the last block's start, all from subblock 0, the last one alone.
+    // The routed output (ISR-7) ends at its door / link phase from the first packed subblock.
     const double last_start = c_last - tb - b.reload;
     const double ns = double(b.nsub), per_sub = (tb + b.reload) / ns;
     const double pa = b.tiles * act_cyc / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0);
@@ -2635,6 +2880,10 @@ std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::
             o = simple_span(b, cfg, act_cyc);
         }
     }
+    // The TDP activity (busy core-cycles; DESIGN §1.8, §2.0 Clock): the kernel's busy cycles x DUTY_K, plus per byte
+    // DRAM_CYC_PER_B for DRAM traffic (the weight, a DRAM activation, a DRAM output) and NOC_CYC_PER_B for NoC-only
+    // traffic (the activation multicast when nbx > 1, the weight multicast when nby > 1, L1 input / output). The weight
+    // is read nobm times, the activation nobw times. SUMMED: they draw on one power budget.
     double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
     const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
     const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
@@ -2710,6 +2959,8 @@ bool sim_price() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = false;
     if (const uint64_t g = debug::generation(); g != gen) {
+        // Debug hook 2D_SIM (_debug.py): 2D_SIM=1 prices the 2D estimate by simulate (block recursion, rho loop,
+        // solve_clock) instead of the closed form; default off (DESIGN §2.37).
         on = debug::get_or("2D_SIM", "") == "1";
         gen = g;
     }
@@ -2721,6 +2972,8 @@ std::pair<double, Terms> estimate(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& dtype, const std::string& fid, const Cfg& cfg, Io io,
     uint32_t w_tb, double f_lo, double act_cyc, std::optional<double> f_at) {
     if (!sim_price()) {  // P6 (DESIGN.md 2.37): the closed form
+        // T(f) = max(period(span), the dispatch with binaries in cycles / f): FLR (DESIGN §2.27), a model's trace
+        // re-sends the binaries, so a program's period is at least their dispatch
         const auto [n_cfg, n_kg] = dispatch_rects_2d(Mt, Nt, cfg);
         const double bin = dispatch::dispatch_cyc(n_cfg, n_kg, true);
         const BlkPre pre = blk_pre(Mt, Kt, Nt, w_tb, fid, cfg, io, dtype);
@@ -2734,6 +2987,8 @@ std::pair<double, Terms> estimate(
             return r;
         }
         // the AICLK fixed point f = clock(busy / T(f)) (busy does not depend on f), as the simulation's estimate
+        // (clk::solve_clock: from F_MAX, tolerance 5e-4 GHz = TIE's resolution, at most 10 rounds, not below f_lo (the
+        // clocked lower bound's clock); the contour is the die's (clock.hpp; DESIGN §1.8, §2.10))
         auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
         auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
         r.state.disp = dispatch_terms_2d(Mt, Nt, cfg, r.f);
@@ -2789,6 +3044,9 @@ std::pair<double, Terms> estimate(
     return {r.T, r.state};
 }
 
+// program_2d's kernel-group rectangles: (column 0 | the rest) x (row 0 | the rest), up to 4 (corner, row 0, column 0,
+// interior), and the config destination rectangles (one more when there are several groups); they set the dispatch
+// terms (dispatch.hpp; TRC, DESIGN §1.10, §2.27 FLR)
 std::pair<int64_t, int64_t> dispatch_rects_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg) {
     const int64_t nbx = cdiv(Nt, int64_t(cfg.pcn) * std::max<uint32_t>(1, cfg.nobw));
     const int64_t nby = cdiv(Mt, int64_t(cfg.pcm) * std::max<uint32_t>(1, cfg.nob));
@@ -2875,10 +3133,14 @@ struct LbGrid {
         }
         const double A_b = double(nobw * Mt * Kt) * atb, W_b = double(nobm * Kt * Nt * w_tb),
                      O_b = double(Mt * Nt * 2048) * osc;
+        // the byte terms of the TDP activity (as simple_at's, except that an L1 weight counts as NoC-only bytes here
+        // while simple_at counts every weight byte as DRAM: the bound's activity is at most the estimate's)
         busy_b0 = C::DRAM_CYC_PER_B * ((cfg.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
         busy_b1 = C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
                                       (dout ? 0.0 : O_b) + (cfg.l1b ? W_b : 0.0));
     }
+    // the stream terms at f, each at its fastest: in0 at rho = 0 (no sharing) capped by the link and the issue loop,
+    // in1 with no in0 queueing (in1_req_us at in0 0 GB/s), the multicasts without the RX_S / PF4 terms
     LbFt ft(const LbIbw& q, double f) const {
         LbFt o{};
         double r0;
@@ -2976,6 +3238,12 @@ LbCfg lb_cfg(LbGrid& G, const Cfg& cfg) {
     return {&q, &s, nslot0, nslot1};
 }
 
+// The per-configuration lower bound of the span (us at f), the MAX of three floors the estimate cannot beat:
+// - compute: the first in0 read at the aggregate + every block's compute (and reload, bias);
+// - the output: every block but the last, then every subblock's write (or the routed output phase);
+// - the slower sender stream (in0: with 3 slots its reads back to back after one latency, else read + multicast per
+//   block; at least its multicasts; DRAM in0 at least all rows' pages over the aggregate; in1 alike) + one block's
+//   compute.
 double lb_span(const LbGrid& G, const LbCfg& c, const LbFt& t, double f) {
     const double fk = f * 1e3;
     const LbIbw& q = *c.q;
@@ -3010,6 +3278,8 @@ std::pair<double, double> lb_clocked(const LbGrid& G, const LbCfg& c, const Cfg&
     busy += G.busy_b0;
     busy += G.busy_b1;  // (NAT-4: an L1 weight's bytes cross the NoC only)
     // PSF step 4: the clock's fixed point in closed form (span_at is convex piecewise linear in 1 / f)
+    // (the bound at the clock its own activity allows: T = T_lb(clock(busy / T)); a contour that is not monotone in the
+    // activity falls back to 12 bisection steps from below; DESIGN §2.36, clock.hpp fixed_clock)
     const uint32_t cores = uint32_t(G.cores);
     if (const auto& cv = clk::curve_cached(G.dtype, *G.fid, cfg.dst16); cv.monotone) {
         const auto [f, T] = clk::fixed_clock(
@@ -3087,6 +3357,7 @@ struct SubList {  // P7: at most three subblocks, no allocation
 
 // AMM_2D_FORCE (CMO debug hook, C++ only, DESIGN.md 2.32): "pcm:pcn:ibw:sh:sw:gx:gy:in0:rem" keeps only the 2D
 // configurations that match ("-" = any field; in0 amm | tt) - to time a given 2D pick on hardware
+// (an environment variable read by force_filter(), not a _debug.py table entry; default unset: no filter)
 struct ForceFilter {
     bool on = false;
     std::vector<std::string> fs;
@@ -3203,6 +3474,8 @@ SubList grid_subs(int64_t pcm, int64_t pcn, int64_t Nt, const std::string& fid, 
     return all;
 }
 
+// the K block (ibw) search cap per grid: a search-space limit, not a cost (DESIGN §2.4 Candidates: "ibw = the divisors
+// of Kt up to a cap"). The values 40 / max(16, Kt / 16) / 16: PROVENANCE UNKNOWN (ported from _cost2d.candidates)
 int64_t grid_cap(int64_t pcm, int64_t pcn, int64_t Kt) {
     return (pcn == 1 && pcm <= 2) ? 40 : (pcm >= 2 ? std::max<int64_t>(16, Kt / 16) : 16);
 }
@@ -3225,6 +3498,7 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
     const auto all = grid_subs(pcm, pcn, Nt, fid, kw);
     const int64_t cap = grid_cap(pcm, pcn, Kt);
     std::vector<bool> ras{false};
+    // the read-ahead in1 sender is a candidate only at pcm <= 2, pcn > 1, Mt >= 4, untransposed (DESIGN §2.4 CB depths)
     if (pcm <= 2 && pcn > 1 && Mt >= 4 && !tr && nob == 1 && !kw.il) {  // (NAT il: the stock read)
         ras = {false, true};
     }
@@ -3298,6 +3572,8 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
     }
 }
 
+// The tie-break inside the TIE band (DESIGN §2.0 Ties): the measured-better in0 sender (amm below HiFi4 at pcm <= 8,
+// tt at HiFi4: mtp_fc M=512 25.4 -> 21.1 us, router M=2048 85.9 vs 93.2; DESIGN §2.4 amm in0 sender), then fewer cores
 std::tuple<bool, int64_t> pref(const Cfg& c, const std::string& fid) {
     const bool measured_amm = c.pcm <= 8 && fid != "HiFi4";
     return {c.in0_amm == measured_amm, -int64_t(c.cores)};
@@ -3975,6 +4251,10 @@ const OwSum& out_write_sum(
         throw std::invalid_argument("out_write_loads: a tile count above 65535");
     }
     // a door-ended link's pass-through pages queue behind its eject pages' door time (_cost2d.out_write_cycles)
+    // ISR-7d (DESIGN §2.25): output phase = max(busiest door x WR_DOOR_CYC, max over links of eject x WR_DOOR_CYC +
+    // pass-through x WR_FLIT_CYC). SUMMED on a link: a writer's next pages wait for its previous ones (tt-metal's
+    // barrier per subblock, one request queue). Checked on per-core stamps: gdn_out M=2048 43.2 vs 43.6 k cycles,
+    // lm_head M=1024 69.1 vs 70.4 k (258161 / 257713).
     const double dc = C::WR_DOOR_CYC, fc = C::WR_FLIT_CYC;
     OwSum v;
     double mx = 0.0;
@@ -4006,6 +4286,8 @@ int64_t out_write_pages(
 double out_write_cycles(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x, double page_bytes) {
+    // noc::wr_door_legacy(): true unless debug hook WRDOOR=1 (_debug.py; read in noc.cpp): the held probe form
+    // (WR_DOOR_PKT + WR_DOOR_FLIT per flit, PWR, DESIGN §2.33 round 16) is A / B only.
     if (noc::wr_door_legacy()) {  // N14 (the default; PWR held): 45.8 cycles per 2 KB page, scaled by page bytes
         return out_write_sum(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x).cyc * page_bytes / 2048.0;
     }
@@ -4197,6 +4479,8 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
         }
         return true;
     };
+    // Chunking (DESIGN §2.4): for 1-4 N chunks, the fewest even M chunks (up to 8) where every chunk has a config
+    // that fits L1; each chunk is its own program, so a split's price is the SUM of its chunks' prices.
     std::vector<std::pair<int64_t, std::pair<Part, Part>>> fewest;
     for (int64_t nn = 1; nn <= 4; ++nn) {
         const int64_t Ntc = cdiv(Nt, nn);
@@ -4234,6 +4518,8 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
         }
     }
     // UNEVEN_SPLIT = 1 (AMM_2D_UNEVEN=M): two-way uneven M splits
+    // (on whole grid rows of g >= 6 rows, the first part within [1/4, 3/4] of M; measured -0.2..-8.3 % on 5 points,
+    // DESIGN §2.4 Chunking. The bounds 6 and 1/4: a search-space limit, PROVENANCE UNKNOWN)
     auto parts = [&](int64_t total, int64_t gmax, int64_t mult) {
         std::set<int64_t> out;
         for (int64_t g = 6; g <= gmax; ++g) {
@@ -4305,6 +4591,7 @@ namespace ttnn::experimental::prim::automatmul::cost2d {
 // block); per batch the last block's compute, the activation and the output write; the cores together against the
 // DRAM channels (8 x CH_PG_GBPS: weights, DRAM activations and outputs); one first read latency per core
 // (L_PAGE_DRAM / L_RD_IN1); period() for the launch.
+// Note: priced at F_MAX with no clock solve (f below). DESIGN §2.24 (NAT round 3, NAT-14, NAT-15).
 std::optional<std::pair<double, Chunk>> plan_batched(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
     std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw) {
@@ -4313,13 +4600,14 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     const double atb = double(kw.atb), ocb = double(kw.ocb);
     std::optional<std::pair<double, Chunk>> best;
     // debug hook AMM_BATCHED=pcn:G:ibw (0 = any): only those configurations (measurement probes)
+    // (an environment variable, not a _debug.py table entry; default unset: every configuration)
     int64_t f_pcn = 0, f_G = 0, f_ibw = 0;
     if (const char* v = std::getenv("AMM_BATCHED"); v && *v) {
         std::sscanf(v, "%lld:%lld:%lld", reinterpret_cast<long long*>(&f_pcn), reinterpret_cast<long long*>(&f_G),
                     reinterpret_cast<long long*>(&f_ibw));
     }
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
-        if (Nt % pcn || pcn > 16 || (f_pcn && pcn != f_pcn)) {
+        if (Nt % pcn || pcn > 16 || (f_pcn && pcn != f_pcn)) {  // (pcn, ibw <= 16: search limits, PROVENANCE UNKNOWN)
             continue;
         }
         const int64_t s = Nt / pcn;

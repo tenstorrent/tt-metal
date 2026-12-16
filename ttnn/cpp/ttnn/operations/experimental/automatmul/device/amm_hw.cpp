@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
+//
+// Blackhole constants and the compute cycle hooks (amm_hw.hpp). mm_pair_cycles and act_cycles return AICLK cycles of
+// one core with both operands in L1, measured by one-core probes at 1.35 GHz (cycles do not move with f); the cost
+// models multiply them by tile counts and divide by the solved clock. Provenance per constant below; the older
+// register with classes is qwen38-mm-bw/fp_model/CONSTANTS_REGISTER.md §1. DESIGN §1.6, §1.7, §2.8, §2.15.
 
 #include "amm_hw.hpp"
 #include "amm_debug.hpp"
@@ -85,7 +90,7 @@ uint32_t f32_bits(float x) {
     return u;
 }
 
-constexpr uint32_t ACT_FAST_FORM = 4;  // form H with SFPLOADMACRO co-issue (_hw.ACT_FAST_FORM)
+constexpr uint32_t ACT_FAST_FORM = 4;  // form H with SFPLOADMACRO co-issue (_hw.ACT_FAST_FORM; DESIGN §2.15)
 
 }  // namespace
 
@@ -164,6 +169,9 @@ std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt) {
         return key;
     }
     // debug hooks ACT_FAST (default ACT_FAST_FORM) / ACT_ROWS != "0" (amm_debug)
+    // Debug hook ACT_FAST (_debug.py): the bf16-output epilogue form, 4 (default) form H with SFPLOADMACRO co-issue,
+    // 3 form H, 0 tt-metal's fp32-accurate forms. Debug hook ACT_ROWS (_debug.py): "0" the faces 0-1 epilogue instead
+    // of the rows form (default rows form). Read through debug::act_fast_form / act_rows (amm_debug.hpp).
     static_assert(ACT_FAST_FORM == 4);
     // (the fast forms leave Dst in bf16 precision: an fp32 output keeps the exact form; bf8 / bf4 outputs are coarser
     // than bf16, so they take the fast forms as bf16 does)
@@ -325,6 +333,7 @@ tt::tt_metal::CoreRangeSet rects_crs(const std::vector<Core>& cores) {
 
 
 // ----------------------------------------------------------------------------------- cycle model hooks (_hw)
+// Fidelity phases per MVMUL (LoFi 1, HiFi2 2, HiFi4 4). Spec: ISA fidelity phases. DESIGN §1.6.
 uint32_t mvmul_phases(Fidelity fid) {
     switch (fid) {
         case Fidelity::LoFi: return 1;
@@ -336,23 +345,42 @@ uint32_t mvmul_phases(Fidelity fid) {
 
 double mm_pair_cycles(
     uint32_t th, uint32_t sh, uint32_t sw, Fidelity fid, uint32_t w_tile_bytes, uint32_t kdepth, std::optional<bool> fast) {
+    // MVMUL: th / 8 row groups x 4 face pairs x phases (16 / 32 / 64 cycles for 32-row tiles). Spec: ISA MVMUL on 8-row
+    // groups; CAT CMP-2. DESIGN §1.6.
     const double mv = double((th / 8) * 4 * mvmul_phases(fid));
+    // SrcA unpack of the weight tile: ~16 cycles any format, 17 for bf16. Measured: one-core probe p5 (exabox_llk),
+    // MEAS_cp s7. DESIGN §1.6 "Unpack".
     const double ua = w_tile_bytes >= 2048 ? 17.0 : 16.0;
     const bool f = fast.has_value() ? *fast : (th == 32 && sw >= sh);
+    // 8 / 16-row activation tiles: unpack-bound at 16.5 + 0.6 per call. FITTED: one-core probe p5 (CONSTANTS_REGISTER
+    // §1: COMP, fitted). DESIGN §1.6.
     if (th < 32) {
         return std::max(16.5, mv) + 0.6;
     }
+    // sw = 1 re-unpacks the activation tile on every pair: +9 (25 at LoFi). Measured: probe p5; MEAS_cp s7 measures
+    // +4.5 / +6.9 / +11.9 by format (bf16 / bf4 / bf8), so one value is a known simplification (CONSTANTS_REGISTER §1).
+    // mm_fast.h row MOP: + 0.1 + (4 / kdepth)(4 / sw) per-call cost. FITTED: probe p5 (CONSTANTS_REGISTER §1).
+    // DESIGN §1.6, §2.8 "mm_fast.h row MOP".
     if (f) {
         const double un = ua + (sw == 1 ? 9.0 : 0.0);
         return std::max(un, mv) + 0.1 + (4.0 / kdepth) * (4.0 / sw);
     }
+    // matmul_block: + 2.2 + (3.5 / kdepth)(4 / sw) per call; with sw < sh it reuses the weight tile down the column and
+    // unpacks the activation per pair at 16 + 10 / sh. FITTED: probe p5 (CONSTANTS_REGISTER §1). DESIGN §1.6, §2.8.
     const double un = sw >= sh ? (ua + (sw == 1 ? 9.0 : 0.0)) : 16.0 + 10.0 / sh;
     return std::max(un, mv) + 2.2 + (3.5 / kdepth) * (4.0 / std::max<uint32_t>(sw, 1));
 }
 
 namespace {
+// (a, b) of a + b r from a whole-tile (32 rows) and a faces 0-1 (16 rows) measurement: b per SFPU row, a per tile.
 std::pair<double, double> ab(double full, double half) { return {2 * half - full, (full - half) / 16}; }
 
+// Epilogue pack-thread cycles per output tile = a + b x r (r SFPU rows: 32 whole tile, 16 faces 0-1; one SFPU row = 4
+// tile rows x 8 columns). FITTED: (a, b) least squares over r = 32 / 16 / 8 / 4 of Measured one-core probes (act_probe,
+// 8 Dst tiles x R passes, R = 8 and 136 differenced; QB2 p02t05 2026-11-18, max residual 4 cycles, tanh 10): the
+// tt-metal forms and the *_APPROX LUT forms. _BF3 (form H): Measured jobs 220411 / 220456 (QB2 p01t01), = compiled
+// instructions per row + 1 per SFPSWAP + ~0.8. SELU / SOFTPLUS: Measured NAT round 3 (below). DESIGN §1.7, §2.15,
+// CONSTANTS_REGISTER §1.
 const std::map<std::string, std::pair<double, double>>& act_ab() {
     static const std::map<std::string, std::pair<double, double>> m{
         {"RELU", {0.0, 0.0}}, {"SILU", {14.0, 53.12}}, {"GELU", {20.6, 87.87}}, {"GELU_APPROX", ab(210, 111)},
@@ -367,13 +395,20 @@ const std::map<std::string, std::pair<double, double>>& act_ab() {
         {"SELU", ab(1398.98, 1398.98)}, {"SOFTPLUS", ab(875.81, 875.81)}};
     return m;
 }
+// An op without a measurement (none today): a placeholder [A] (CONSTANTS_REGISTER §1: SW). PROVENANCE UNKNOWN.
 constexpr std::pair<double, double> ACT_AB_DEFAULT{0.0, 2000.0 / 32};
+// Form 4 (default; SFPLOADMACRO co-issue, amm_act.h amm_lm_*) per op (P, O): P = the schedule's period in cycles per
+// SFPU row (the issue-slot floor, from the macro schedule), O = cycles per call outside it (fill, drain, constants;
+// predicted from the instruction counts). Measured: QB2 qb2-120-p01t01 job 232591 (act_probe, a3_bench.py) per tile
+// at 32 / 16 rows, the model within 1 cycle. DESIGN §2.15 (A3).
 const std::map<std::string, std::pair<double, double>>& act_lm() {
     static const std::map<std::string, std::pair<double, double>> m{
         {"SILU", {13, 81.4}}, {"SIGMOID", {12, 76.7}}, {"GELU_TANH", {16, 85.7}}, {"GELU", {21, 90.3}},
         {"SWIGLU", {15, 70.1}}};
     return m;
 }
+// Whole tiles run one call's n tiles as one stream; priced at the probe's n = 8 (a tile costs 32 P + O / 8): the
+// probe's batch, an assumption about the kernel's call size. DESIGN §2.15.
 constexpr uint32_t ACT_LM_TILES_PER_CALL = 8;
 
 double act_lm_cycles(const std::string& op, uint32_t r) {

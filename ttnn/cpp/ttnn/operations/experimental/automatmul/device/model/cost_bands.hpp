@@ -8,6 +8,22 @@
 // clock is the TDP fixed point (clock.hpp). Constants are _cost_bands.Consts at their defaults: the Python experiment
 // switches (AMM_MC_RISS, AMM_MC_XCRED, AMM_MC_XPAGE, REQ_HOL, RECV_LAND, FWD_LINK_SHARE, ...) are not ported; their
 // default branch is. Python's dict insertion orders are kept wherever they decide a float sum or a tie.
+//
+// What a BANDS call costs (DESIGN §2.3 Cost model, §2.18 BSM / BSM2, §2.38-2.39): T = fixed_us(f) + end(f), floored by
+// launch_floor. fixed_us is the launch gap and wstream's preamble in AICLK cycles (T_LAUNCH_CYC + T_PRE_W_CYC); end is
+// the last member core's end from the first weight request, in us: the later of each member's compute end and its
+// output stage (epilogue, write issue, the write phase, the write barrier). A member's compute end is a max over its
+// arrivals (weight block, activation chunk) plus the compute behind them: streams and compute overlap (a max of
+// chains); the output stage, the write barrier and the fixed terms are added after it. Units: the timeline is in us;
+// per-operation costs are AICLK cycles, converted at the clock f being tried (us = cycles / (f x 1e3)); rates are GB/s
+// (= B per ns) or B per cycle.
+//
+// Clock: estimate_plan solves f = clock(activity(T(f))) (clk::solve_clock, regula falsi, tolerance 1e-3): activity =
+// (busy cycles + DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC bytes) / T, the clock read from the die's TDP
+// contour for the weight's dtype and fidelity (DESIGN §1.8, §2.0 Clock, §2.10). Some state carries from one clock
+// iteration to the next (each bank's busy fraction ub; with BANDS_SIM=1 also the forward rounds fwd_iv), so the solved
+// price depends on the iteration path (DESIGN §2.38: hysteresis of the iterated state, not a device mechanism).
+// lower_bound prices at F_MAX and then at the clock's fixed point in closed form (clk::fixed_clock, DESIGN §2.36).
 
 #pragma once
 
@@ -139,6 +155,7 @@ struct Plan {
 };
 
 // the traced period of the same launch with nothing to run (us), the replay share excluded (BSM launch_floor)
+// DISP_E0 + DISP_E1 n + ncb (DISP_CB0 + DISP_CB1 n) - REPLAY_US / 10 (constants in cost_bands_internal.hpp)
 double launch_floor(const Plan& pl, std::optional<uint32_t> ncb = std::nullopt);
 // per-call time outside the simulated timeline at AICLK f (us): the launch gap and the kernel's preamble (fixed_us)
 double fixed_us(double f, std::optional<double> pre = std::nullopt);
@@ -170,7 +187,11 @@ struct Detail {
 std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
     const WeightLayout& w, const Geometry& die, const Plan& pl, double f);
 // one pass of the engine model at AICLK f -> (end us, busy cycles, detail); updates pl.ub / pl.mc_res as Python does
+// P7 (DESIGN §2.38): by default the per-block recurrences run as closed forms (Sim::closed); debug hook BANDS_SIM=1
+// runs the per-block simulation (an offline reference). Both share the setup and the tails.
 std::tuple<double, double, Detail> simulate(const WeightLayout& w, const CostEpi& epi, Plan& pl, double f);
+// A bound for the branch and bound (plan_bands): the launch terms plus the larger of the first response + the busiest
+// bank's bytes and the busiest core's compute / multicast / page issue, at the TDP clock's fixed point.
 double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl);
 
 // GLX (_cost_bands.C.WLAT_START): the BANDS first fill's door wait at busy fraction 1 (every reader of a bank issues its

@@ -19,6 +19,15 @@
 // NIU sends one at a time. Readers: request j of a block issued at start + IL_ISS0 + IL_ISS (j + 1) into the NIU queue
 // (stalls while full); the block lands with its last response; the next starts on that and on the coupled loop's gate.
 // A class (row, side, launch phase) lands with its readers' last; a class without readers with its (row, side).
+//
+// Status: out of the default planning path. Since ILCF2 (DESIGN §2.33 round 13) the il price is cost1d's closed form;
+// Sim runs only under 1D_ILCF=0 with 1D_ILR on (cost1d il_req_refine, estimate_req / req_bound). It is a per-request,
+// cycle-stepped simulation (step = HOP cycles), kept for A / B only: planning prices are closed forms (DESIGN §2.38).
+// What the default path still takes from this file: HOP and DELIVER (cost1d's door_lat for ILCF2's door-slot bound).
+// Units: AICLK cycles; door_gbps in GB/s (a read's channel time w_tb / (door_gbps / f) is fixed in ns).
+// Parameters (Params): door_gbps = noc::CH_GBPS; rt = IL_RT 437 (DRM 263451); iss0 / iss = IL_ISS0 108 / IL_ISS 40.5
+// (HRV job G); door_rd = noc::DOOR_RD 8 (NTP 266622); buf = IL_BUF 16; nph = IL_NPH 4 (cost1d.cpp gives their sources).
+// The model is DESIGN §4 IBW-1 round 9 ("No fitted constant"); validation: free replays -4.0 .. +3.9 % on il_head.
 #pragma once
 
 #include <algorithm>
@@ -34,9 +43,16 @@
 
 namespace ttnn::experimental::prim::automatmul::il_req {
 
-inline constexpr int GX = 17, GY = 12, NN = GX * GY;
+inline constexpr int GX = 17, GY = 12, NN = GX * GY;  // the NoC torus (17 x 12 routers). Spec: BH NoC geometry
+// each bank's NoC0 door (x, y): the pre-relocation DRAM view, = noc::EP_NOC0. Spec: blackhole_140_arch.yaml, DESIGN
+// §1.1
 inline constexpr int EPX[8] = {0, 0, 0, 0, 9, 9, 9, 9};
 inline constexpr int EPY[8] = {11, 2, 9, 5, 11, 3, 8, 6};
+// HOP: cycles per router hop (= noc::L_HOP; ttsim's NOC_HOP 9). NIU_Q: the reader NIU's request queue, ttsim's 16 + 4
+// (DESIGN §4 IBW-1 round 9). DELIVER: cycles a response takes beyond its hops and its FL flits until it has landed.
+// PROVENANCE UNKNOWN: DELIVER = 14 has no recorded source (fp_model/ibw/analysis/ilreq.py sets it without comment;
+// ttsim's own DELIVER is 11). It enters the default price through cost1d's DOOR_LAT = IL_RT - 29 HOP - DELIVER (162)
+// in ILCF2's door-slot bound.
 inline constexpr int HOP = 9, NIU_Q = 20, DELIVER = 14;
 
 struct Params {

@@ -1,6 +1,12 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
+//
+// The AICLK model's data and lookups (clock.hpp: the model, the solvers, units): the default TDP contour (die
+// qb2-120-p03t08), the contour in use and its per-die replacement (cache records, AMM_DIE_CONTOUR, the mesh minimum),
+// censoring of points on the firmware floor, clock(G), and the power-per-busy-cycle table duty_k (DUTY_K / DUTY_K_IL).
+// Nothing here prices time; the cost models turn their cycles and bytes into an activity G and read f here.
+// DESIGN §1.8 (clock, TDP, throttle), §2.10 (clock model and per-die calibration), §2.28 ACT, §2.30 NTP.
 
 #include "clock.hpp"
 
@@ -23,6 +29,8 @@
 
 namespace ttnn::experimental::prim::automatmul::clk {
 
+// G = TFLOPS x 1e3 x cycles per pair / 65536 (65536 flops per 32x32x32 pair): the busy core-cycles per second (x 1e9)
+// that delivered those TFLOPS; f = G / cores (every core busy in the probe).
 Contour contour_from_probe(
     const std::map<Key, std::vector<std::pair<int, double>>>& tflops, const std::map<Key, double>& cyc) {
     Contour out;
@@ -38,6 +46,10 @@ Contour contour_from_probe(
     return out;
 }
 
+// The default contour. Measured: die qb2-120-p03t08 (TTOP), TFLOPS of tt-metal's L1-resident 2D matmul at 32 / 55 /
+// 88 / 110 cores under the 125 W TDP (perf-data/raw/ttop_same/amm10/tdp_probe.jsonl), and its cycles per tile pair on
+// 8 cores at 1.35 GHz (amm10/cyc_probe.jsonl, min over subblocks). Not censored (no point near F_MIN). Dies differ in
+// contour shape, so a die's own contour replaces it where cached. DESIGN §1.8 "Dies differ", §2.10.
 const Contour& tdp_p03t08() {
     static const Contour c = contour_from_probe(
         {
@@ -84,6 +96,10 @@ void reset_contour() {
     g_gen.fetch_add(1);
 }
 
+// CLK: a point within F_CENSOR of F_MIN sits on the firmware clamp (power >= TDP there), so the contour reaches F_MIN
+// at or before that activity: it becomes (F_MIN, G x F_MIN / f), the probe's activity at the clamp clock (an upper
+// bound on the contour's clock there, exact beyond it since clock() never goes below F_MIN); later points are dropped.
+// DESIGN §2.10 "(CLK) Floor and censored points".
 std::vector<Point> censor(std::vector<Point> pts) {
     const double lim = F_MIN * (1 + F_CENSOR);
     std::stable_sort(pts.begin(), pts.end(), [](const Point& a, const Point& b) { return a.second < b.second; });
@@ -124,6 +140,8 @@ const std::vector<Point>& contour_pts(const std::string& dtype, const std::strin
 double clock(const std::string& dtype, const std::string& fid, double gcyc, bool dst16) {
     const auto& pts = contour_pts(dtype, fid, dst16);
     const double f0 = pts[0].first, g0 = pts[0].second;
+    // Below the lowest probe point (32 cores): F_MAX up to half its activity, then linear to the point. PROVENANCE
+    // UNKNOWN: no measurement below 32 cores; the g0 / 2 knee is the Python reference's choice (_cost2d.clock).
     if (gcyc <= g0) {
         return gcyc <= g0 / 2 ? F_MAX : F_MAX + (f0 - F_MAX) * (gcyc - g0 / 2) / (g0 / 2);
     }
@@ -134,6 +152,8 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
             return std::max(F_MIN, a0 + (a1 - a0) * (gcyc - b0) / (b1 - b0));
         }
     }
+    // Beyond the last point (110 cores, or the censored floor point): the last segment extended, never below F_MIN.
+    // PROVENANCE UNKNOWN: marked [A] (assumed) in the Python reference; past a censored point it is exact (F_MIN).
     const auto [a0, b0] = pts[pts.size() - 2];
     const auto [a1, b1] = pts[pts.size() - 1];
     return std::max(F_MIN, a1 + (a1 - a0) * (gcyc - b1) / (b1 - b0));
@@ -225,12 +245,23 @@ bool clock_monotone(const std::string& dtype, const std::string& fid, bool dst16
 
 namespace {
 const std::vector<Point>& duty_tab(const std::string& dtype, const std::string& fid, bool il) {
+    // DUTY_K: (FPU duty d, power per busy cycle k) points, k = 1 at the contour kernel's 1x4 duty. Measured: MEAS_cp
+    // s9 (subblock widths 1x1-1x4, 110 vs 88 cores) and s12 (AMM_FASTBLK at pcm 4 pcn 12, 110 cores; its bf8 LoFi
+    // 0.800 GHz point was on the clamp, and the uncensored CLK re-measurement gives the same 1.135). Two points are
+    // weaker: bf8 HiFi2 (0.96, 1.04) (PROVENANCE UNKNOWN: DESIGN §2.10 CLK says "never measured"; CLK measured
+    // k(0.945) 1.067) and bf16 HiFi4 (0.973, 1.0) (s12 on p02t05 read on p03t06's contour; CLK measured k(0.972)
+    // 1.018). CLK's re-measured points above d 0.89 are NOT landed: they moved 26 near-tie picks 1.3 % slower
+    // (DESIGN §2.10 CLK, §4 CLK-5).
+    // DESIGN §1.8 "Power per busy cycle rises with FPU duty", §2.10 CLK.
     static const std::map<Key, std::vector<Point>> tab2{
         {{"bf8", "LoFi"}, {{0.515, 0.73}, {0.742, 0.95}, {0.806, 1.0}, {0.895, 1.134}}},
         {{"bf4", "LoFi"}, {{0.602, 0.86}, {0.760, 0.97}, {0.807, 1.0}, {0.897, 1.108}}},
         {{"bf8", "HiFi2"}, {{0.802, 0.947}, {0.865, 0.975}, {0.892, 1.0}, {0.96, 1.04}}},
         {{"bf16", "HiFi4"}, {{0.894, 0.944}, {0.930, 0.965}, {0.944, 1.0}, {0.973, 1.0}}}};
     // NTP: _cost2d.DUTY_K_IL (ACT's measured points below the 2D range, DESIGN.md 2.28 / 2.30)
+    // Measured: HRV job J 263352 (bf8 HiFi2) and DRM job 263485 (bf8 LoFi, bf8 HiFi2, bf16 HiFi4), act_probe /
+    // act2_probe on p01t06 dies 0 / 1 against their own contours; the rest is DUTY_K. Used for the 1D in-place
+    // interleaved read only (the other 1D plans keep their old activity form: ACT, measured, not landed).
     static const std::map<Key, std::vector<Point>> tab_il{
         {{"bf8", "LoFi"}, {{0.441, 0.573}, {0.475, 0.714}, {0.515, 0.73}, {0.742, 0.95}, {0.806, 1.0}, {0.895, 1.134}}},
         {{"bf4", "LoFi"}, {{0.602, 0.86}, {0.760, 0.97}, {0.807, 1.0}, {0.897, 1.108}}},
@@ -246,6 +277,8 @@ const std::vector<Point>& duty_tab(const std::string& dtype, const std::string& 
         return *last;
     }
     const auto& tab = il ? tab_il : tab2;
+    // a precision without a table reads its fidelity's (HiFi3 takes HiFi4's): PROVENANCE UNKNOWN (the Python
+    // reference's DUTY_K_FID mapping, no measurement of HiFi3 or of bf16 / bf4 at the other fidelities)
     static const std::map<std::string, Key> by_fid{
         {"LoFi", {"bf8", "LoFi"}}, {"HiFi2", {"bf8", "HiFi2"}}, {"HiFi3", {"bf16", "HiFi4"}}, {"HiFi4", {"bf16", "HiFi4"}}};
     auto it = tab.find({dtype, fid});
@@ -279,6 +312,8 @@ double duty_k(const std::string& dtype, const std::string& fid, double d, bool i
             }
         }
     }
+    // linear in d inside the table, the end segments extended outside it; floored at k = 0.5: PROVENANCE UNKNOWN (the
+    // Python reference's floor; DUTY_K_IL's measured points down to d 0.44 stay above it, k >= 0.573)
     return std::max(0.5, a.second + (b.second - a.second) * (d - a.first) / (b.first - a.first));
 }
 
@@ -288,6 +323,9 @@ int phases(const std::string& fid) {
 }
 }  // namespace
 
+// W8: a die's contour from automatmul's own L1-resident compute probe (cores, f, cycles per pair): G = cores x f x
+// duty_k(the probe's FPU duty 16 x phases / cycles), i.e. in the busy-cycle units clock() reads, then censored.
+// DESIGN §2.10 "Contour measurement", "Re-application" (cached raw points are reconverted, so a DUTY_K change applies).
 Contour contour_from_mb1a(const std::map<Key, std::vector<std::array<double, 3>>>& points) {
     Contour out;
     for (const auto& [k, pts] : points) {
@@ -340,7 +378,7 @@ Contour contour_from_record_json(const std::string& text) {
         }
         std::stable_sort(pts.begin(), pts.end(), [](const Point& a, const Point& b) { return a.second < b.second; });
         for (const auto& [f, g] : pts) {
-            ok = ok && 0.2 < f && f < 3.0 && g > 0;
+            ok = ok && 0.2 < f && f < 3.0 && g > 0;  // a sanity range for a file's points, not a hardware limit
         }
         if (ok) {
             out[split(k)] = censor(pts);
@@ -439,6 +477,8 @@ double interp(std::vector<Point> pts, double g) {
 }
 }  // namespace
 
+// Mesh: the pointwise minimum of the dies' clocks at every G any of them lists (an SPMD program runs at its slowest
+// die). DESIGN §2.10 "Mesh".
 Contour merge_min(const std::vector<Contour>& contours_in) {
     std::vector<Contour> contours;
     for (const auto& c : contours_in) {
