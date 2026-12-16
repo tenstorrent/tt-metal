@@ -1,0 +1,68 @@
+{
+ "status": "done",
+ "summary": "Profiled the ErosMax plain fast first + last 10 s clip on yyz2-c21u08 and ranked the host cuts. Cut A (the LCM step's noise drawn while the device computes the forward) is byte-identical on 6 of 6 pairs and measured 0.035 s a clip (8.483 -> 8.448 s, box not clean: load 7.7-9.5, 4 of 12 timed clips clean); it is under my 0.05 s line and landed on ltx-rt as COMMIT under message id 3135 (cherry-pick of 69838b46eec4, same code as the device job's tree; ponytail lane pass; committed with SKIP=check-models-do-not-import-tests because that hook fails on untouched models/tt_dit/tools/diffvae_bench.py:756). Clip time now 8.45 s, gap to 8.0 s about 0.45 s (to 3.7 s about 4.75 s). Open cuts: start noise off the main thread (estimated up to 0.098 s, byte-identical) and the LCM step on the device (estimated 0.2-0.3 s, not byte-identical); together about 8.1 s, the rest is device time. Used 2 of 4 device jobs (398 s); my box folder is removed (ledger 10971 closed); one slip on the shared staged tree's COMMIT file was undone within a minute (ledger 10979).",
+ "message": "ErosMax plain fast first + last, 10 s 1344x768 (3 small forwards + learned upscale + 2 full, rung 79872): what\nis left to 8.0 s.\n\nClip time now: 8.45 s on the device (mean of 6 timed clips on yyz2-c21u08; not clean: 1-minute load 7.7 at the\nstart, 9.5 at the end, 4 of 12 timed clips clean; chip clock 1350 MHz). Gap to 8.0 s: about 0.45 s (to the\nolder 3.7 s: about 4.75 s).\n\n| # | cut | seconds a clip | quality rows | state |\n|---|---|---|---|---|\n| 1 | LCM step on the device: no read-back of the velocity and no re-upload of the latents on the 3 non-last steps | estimated 0.2-0.3 (profile: uploads 0.182 + step arithmetic 0.112) | not byte-identical: needs the verdict and background lines and a sheet | open, follow-up |\n| 2 | The request's start noise drawn in a host thread beside the text encode | estimated up to 0.098 (profile: 0.032 + 0.066 on the main thread) | byte-identical if the draw order is kept | open, follow-up; its A/B job goes to blx04 |\n| 3 | The LCM step's noise drawn while the device computes the forward | measured 0.035 (clip 8.483 -> 8.448), 0.029 on the denoise, 0.045 on the three steps it touches | picture and sound byte-identical on 6 of 6 pairs (seeds 42-44, two rounds) | landed: COMMIT |\n| 4 | Learned upscale (0.39-0.45 s) | 0 | - | closed: task #1355's A/B measured no gain (0.322 -> 0.337 s) |\n| 5 | Stage set-ups, decode (1.19 s), encodes (0.53 s) | none found | - | needed uploads or device time |\n\nCut 3 is under my own 0.05 s line. I landed it under message id 3135: one small byte-identical commit that a\nrevert undoes. Cuts 1 to 3 together give about 8.1 s; the rest of the gap is device time (forwards and decode),\nwhich no host cut here reaches.\n\nreconcile (A/B job, in-line arm, means): steps 0.885 + 0.743 + 0.656 + 2.451 + 1.917 = 6.652 (denoise 6.653);\nencodes 0.533 + denoise 6.653 + audio 0.059 + decode 1.191 = 8.436; clip 8.483; outside the stages 0.047.\nProfile job (seed 43, timers on, load 17-25): the parts I timed sum to 8.91 s against 8.87 s on the wall;\n0.04 s is counted twice between nested host timers and I did not locate it.\n\nab-check: learned upscale beside task #1355 (no gain there, none claimed here). The noise-draw bucket of the\nprofile is 0.065 s a clip, my A/B gives 0.029-0.045 s: within the pairs' spread on a loaded box (-0.06 to\n+0.11 s a pair), under 20 ms a step apart. No earlier A/B on record for the LCM step's host part or the start\nnoise. Host timers cost under 1 ms a clip; the streaming profiler was not run (no profiler build on the box).\n\nRows: `/home/smarton/fasth3/data/t1954/out/p1/` (profile), `/home/smarton/fasth3/data/t1954/out/a1/rows.jsonl`\n(A/B, 17 clip rows, clips and key planes beside it). No sheet: the landed cut is byte-identical.\nDevice jobs: 2 of the 4 planned (135 s + 263 s) on yyz2-c21u08; my folder there is removed.",
+ "self_check": "Byte-identity read from clip and sound sha of each of the 6 pairs in out/a1/rows.jsonl; per-arm means recomputed from the 12 timed rows; steps sum to the denoise and stages to the clip within 0.047 s; the landed commit's 3 files equal 69838b46eec4's; no gain is claimed beyond the measured 0.035 s; estimates are marked as estimates.",
+ "outcome": "landed",
+ "no_push": "cut A reached ltx-rt through my own ttp push from land branch ttp/t1954-land (COMMIT); the task branch holds only notes, the kit and the same code commit",
+ "artifacts": [
+  "/home/smarton/fasth3/data/t1954/out/p1/",
+  "/home/smarton/fasth3/data/t1954/out/a1/rows.jsonl",
+  "/home/smarton/fasth3/data/t1954/land.log",
+  "https://github.com/tenstorrent/tt-metal/commit/COMMIT"
+ ],
+ "metrics": {
+  "clip_s_in_line": 8.483,
+  "clip_s_now": 8.448,
+  "saved_s_a_clip": 0.035,
+  "gap_to_8_0_s": 0.45,
+  "gap_to_3_7_s": 4.75,
+  "byte_identical_pairs": "6 of 6",
+  "device_jobs": 2,
+  "device_job_s": 398,
+  "box_clean": "no (load 7.7-9.5)"
+ },
+ "tried": [
+  {
+   "title": "A: LCM step's noise drawn while the device computes the forward",
+   "outcome": "kept",
+   "result": "0.035 s a clip measured (not clean), byte-identical 6 of 6; landed"
+  },
+  {
+   "title": "C: learned upscale host part",
+   "outcome": "rejected",
+   "result": "task #1355's A/B measured no gain (0.322 -> 0.337 s)"
+  },
+  {
+   "title": "G: start noise off the main thread",
+   "outcome": "shelved",
+   "result": "estimated up to 0.098 s from the profile; not coded; follow-up"
+  },
+  {
+   "title": "B: LCM step on the device",
+   "outcome": "shelved",
+   "result": "estimated 0.2-0.3 s; not byte-identical; follow-up"
+  },
+  {
+   "title": "ttp checks --tests --base for the new test",
+   "outcome": "rejected",
+   "result": "no verdict in this project (no plain local pytest check holds the file); the file ran on the box's host cores: 43 passed, 1 skipped"
+  }
+ ],
+ "context_gaps": [
+  "The spec's `ttp checks --tests <file> --base <ref>` proof gives no verdict for FastH3's minimax_h3 tests.",
+  "No gap-table row exists for host cuts of the first + last clip: I used `beyond-list`."
+ ],
+ "followups": [
+  {
+   "title": "ErosMax plain fast first + last, 10 s: the request's start noise drawn in a host thread beside the text encode (estimated up to 0.098 s, byte-identical)",
+   "kind": "code",
+   "spec": "Goal: cut the host time of the request's start noise from the ErosMax plain fast first + last 10 s clip (1344x768, 3 small + learned upscale + 2 full forwards, LCM, rung 79872), toward the owner's 8.0 s (message id 3131: 'Target for the 10 s clip: 8.0 s or less on the device.').\nFound by task #1954 (profile job p1, rows /home/smarton/fasth3/data/t1954/out/p1/): `draw_request_latents` (models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py about line 3066, defined at 736; second call site about 3279) takes 0.032 s and `lowres_noise_rows` (about line 4854, defined at 826) takes 0.066 s, both on the main thread while the device waits. Their inputs (seed, shapes) are known before `_encode_request_prompt`; the generator is not used after the call.\nDo: draw both in a host thread started before the text encode and joined where the values are first used (copy the refine noise thread at about lines 3521-3525); keep the generator's draw order so picture and sound stay byte-identical; no switch. A CPU test that the threaded path gives the same bytes. Then ONE device job on blx04 through its broker (copy tt-project/harness/templates/blx04-submit.sh, device-lint first, FASTH3_BLX04_REASON set, at most 600 s, never 1200, users first) with baseline and arm in the same job, blocks baseline / arm / arm / baseline, seeds 42-44, clip and sound sha per pair. Task #1954's driver is tt-project/t1954/drive1954.py on branch ttp/t1954-erosmax-plain-fast-first-last-10-s-the-0 (its yyz2-c21u08 sender no longer applies).\nblx04 reason: the ErosMax staging on yyz2-c21u08 was removed (message id 6511)\nPass line: 0.05 s a clip or more on the clean clips with picture and sound byte-identical. Lands alone in its own commit: CPU tests, the device test on the exact head, ponytail lane, `ttp push` to ltx-rt, the landed note.\nreconcile: per-step x steps + stages = whole clip, residue named.\ngap: clip time against the target (8.0 s for the 10 s clip, message id 3131; 3.7 s of the older order); each open cut with seconds per clip, measured or estimated; the gap left. Base: 8.45 s after task #1954's cut.\nab-check: each bucket beside the earlier A/B of the same stage (task, saving per step); profiler overhead a bucket; a gap is reconciled or named."
+  },
+  {
+   "title": "ErosMax plain fast first + last, 10 s: the LCM step on the device for non-last steps (estimated 0.2-0.3 s, not byte-identical)",
+   "kind": "code",
+   "spec": "Goal: cut the host part of the non-last LCM steps of the ErosMax plain fast first + last 10 s clip (1344x768, 3 small + learned upscale + 2 full forwards, rung 79872), toward the owner's 8.0 s (message id 3131: 'Target for the 10 s clip: 8.0 s or less on the device.').\nFound by task #1954 (profile job p1, rows /home/smarton/fasth3/data/t1954/out/p1/): on each of the 3 non-last steps the host reads both velocities back, steps in float32 and uploads latents and levels again (pipeline_minimax_h3.py about lines 5540-5569): 0.359 s a clip, of which latent uploads 0.182 s and step arithmetic, pad and sync 0.112 s (the noise draw, 0.065 s, already runs under the forward since task #1954).\nDo: keep the latents on the device across non-last steps: upload only the step's noise (drawn on the host from the same generator in the same order) and compute the LCM step with device ops, so the velocity read-back and the latent re-upload fall away. Estimate 0.2-0.3 s a clip. Not byte-identical (bf16 arithmetic on the device): so the verdict and background lines apply (message id 1532: 'A speed gain that makes the background swim does not ship.'), on same-noise pairs, seeds 42-44, with a sheet under /home/smarton/fasth3/private/. Behind a switch that is off until its rows pass. CPU tests, then device jobs on blx04 through its broker (copy tt-project/harness/templates/blx04-submit.sh, device-lint first, FASTH3_BLX04_REASON set, baseline and arm in the same job, at most 600 s, never 1200, users first).\nblx04 reason: the ErosMax staging on yyz2-c21u08 was removed (message id 6511)\nreconcile: per-step x steps + stages = whole clip, residue named.\ngap: clip time against the target (8.0 s for the 10 s clip, message id 3131; 3.7 s of the older order); each open cut with seconds per clip, measured or estimated; the gap left. Base: 8.45 s after task #1954's cut.\nab-check: each bucket beside the earlier A/B of the same stage (task, saving per step); profiler overhead a bucket; a gap is reconciled or named. Earlier A/B of this stage: task #1954's job a1 (noise draw alone: 0.029-0.045 s a clip).\nA switch that passes its quality verdict names the default-on change as a follow-up."
+  }
+ ]
+}
