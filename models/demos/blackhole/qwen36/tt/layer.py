@@ -8,6 +8,7 @@ based on the layer index. Both share the same RMSNorm + residual pattern and MLP
 
 import ttnn
 from models.common.rmsnorm import RMSNorm
+from models.demos.blackhole.qwen36.tt import e4c  # E4x precision switches (private checkout; defaults = stock)
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.attention import AttentionConfig, Qwen36GatedAttention
 from models.demos.blackhole.qwen36.tt.decode_allreduce import get_decode_allreduce
@@ -217,6 +218,7 @@ class Qwen36DecoderLayer:
                 if self.num_devices > 1
                 else {}
             ),
+            e4c=self.num_devices > 1 and not fused,  # E4x norm switch point (no effect unless set)
         )
         if self.num_devices > 1:
             from models.tt_transformers.tt.distributed_norm import DistributedNorm
@@ -457,7 +459,7 @@ class Qwen36DecoderLayer:
             ttnn.deallocate(h)
             return ff_output
 
-        h = ttnn.add(x, attn_output)
+        h = e4c.resid_add(x, attn_output)  # E4x resid switch (stock: ttnn.add(x, attn_output))
         ttnn.deallocate(attn_output)
 
         ff_input = self.ffn_norm(h, mode=_norm_mode, norm_config=_ff_norm_config)
@@ -465,7 +467,7 @@ class Qwen36DecoderLayer:
         ff_output = self.feed_forward.forward(ff_input, mode=mode)
         ttnn.deallocate(ff_input)
 
-        output = ttnn.add(h, ff_output)
+        output = e4c.resid_add(h, ff_output)  # E4x resid switch (stock: ttnn.add(h, ff_output))
         ttnn.deallocate(h)
         ttnn.deallocate(ff_output)
 

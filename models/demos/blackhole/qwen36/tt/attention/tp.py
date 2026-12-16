@@ -135,6 +135,10 @@ def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
     # QK norms: HF-correct zero-centered (1+weight), used uniformly at prefill AND decode
     tw["q_norm"] = tpc.replicate(state_dict["q_norm.weight"].to(torch.float32) + 1.0, mesh, None)
     tw["k_norm"] = tpc.replicate(state_dict["k_norm.weight"].to(torch.float32) + 1.0, mesh, None)
+    if e4c.CFG.load_aux:  # E4x qk_norm: fp32 (1+w), as HF computes it (never rounded to bf16)
+        for n in ("q_norm", "k_norm"):
+            g = (state_dict[f"{n}.weight"].to(torch.float32) + 1.0).reshape(1, 1, -1)
+            tw[n + "32"] = e4c.as_tensor_fp32(g, mesh, ttnn.ReplicateTensorToMesh(mesh))
     return tw
 
 
@@ -180,6 +184,17 @@ class TPAttention:
         self.paged_k = None
         self.paged_v = None
         self.use_paged = False
+
+    def _e4x_qk_norm(self, t, key32, out_mc):
+        """E4x qk_norm: Q/K RMSNorm x (1+w) as HF's Qwen3_5RMSNorm: fp32 input (lossless cast), HiFi4/fp32-dest exact
+        rms_norm, x fp32 (1+w), one bf16 rounding at the end. Frees t."""
+        t32 = ttnn.typecast(t, ttnn.float32, memory_config=e4c.DRAM)
+        ttnn.deallocate(t)
+        n32 = ttnn.rms_norm(t32, epsilon=1e-6, memory_config=e4c.DRAM, compute_kernel_config=e4c.NORM_CFG)
+        ttnn.deallocate(t32)
+        out = ttnn.multiply(n32, self.tw[key32], dtype=ttnn.bfloat16, memory_config=out_mc)
+        ttnn.deallocate(n32)
+        return out
 
     def set_paged_kv_cache(self, k_cache, v_cache):
         """Attach an externally-allocated paged KV cache (one call after allocate_kv_caches)."""
@@ -528,16 +543,20 @@ class TPAttention:
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
 
         _qk_mc = tpc.prefill_act_mem(S, ttnn.L1_MEMORY_CONFIG)  # DRAM above S=2048
-        q = ttnn.multiply(
-            ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
-            tw["q_norm"],
-            memory_config=_qk_mc,
-        )
-        k = ttnn.multiply(
-            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
-            tw["k_norm"],
-            memory_config=_qk_mc,
-        )
+        if e4c.CFG.qk_norm:  # E4x qk_norm
+            q = self._e4x_qk_norm(q, "q_norm32", _qk_mc)
+            k = self._e4x_qk_norm(k, "k_norm32", _qk_mc)
+        else:
+            q = ttnn.multiply(
+                ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
+                tw["q_norm"],
+                memory_config=_qk_mc,
+            )
+            k = ttnn.multiply(
+                ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
+                tw["k_norm"],
+                memory_config=_qk_mc,
+            )
         q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
         k = apply_partial_rope_prefill(k, cos_tt, sin_tt, NKV, self.rope_dim)
 
@@ -557,14 +576,25 @@ class TPAttention:
         # prefill at <=2048, so this path never sees S>2048 and 256 has no reachable win.)
         ch = min(128 if S >= 2048 else 64, padded)
         q_chunk, k_chunk, exp_approx = tpc.prefill_sdpa_chunks(self.args, S, ch)
+        if e4c.CFG.sdpa and e4c.CFG.sdpa_chunk:  # E4x sdpa: optional q/k chunk override (E4C_SDPA_CHUNK)
+            q_chunk = k_chunk = min(e4c.CFG.sdpa_chunk, padded)
         sdpa_cfg = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=(8, 8),
             exp_approx_mode=exp_approx,
             q_chunk_size=q_chunk,
             k_chunk_size=k_chunk,
         )
+        # E4x sdpa: HiFi4 / fp32 dest / exact math (stock: no compute config -> the op default HiFi2/approx/bf16 dest)
+        _sdpa_kw = dict(compute_kernel_config=e4c.SDPA_CFG) if e4c.CFG.sdpa else {}
         attn = ttnn.transformer.scaled_dot_product_attention(
-            q8, k8, v8, is_causal=True, scale=self.scale, memory_config=ttnn.DRAM_MEMORY_CONFIG, program_config=sdpa_cfg
+            q8,
+            k8,
+            v8,
+            is_causal=True,
+            scale=self.scale,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            program_config=sdpa_cfg,
+            **_sdpa_kw,
         )
         ttnn.deallocate(q8)
         ttnn.deallocate(k8)

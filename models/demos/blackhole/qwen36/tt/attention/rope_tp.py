@@ -12,6 +12,7 @@ import itertools
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen36.tt import e4c  # E4x precision switches (private checkout; defaults = stock)
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 
 
@@ -406,7 +407,18 @@ def apply_partial_rope_prefill(x, cos_tt, sin_tt, n_heads, rope_dim):
     # Prefill-only: roped q/k feed SDPA directly; L1 is safe at S=2048 (SDPA CBs fit; verified), DRAM above.
     _L1 = tpc.prefill_act_mem(seq_len, ttnn.L1_MEMORY_CONFIG)
     x_rope = ttnn.slice(x, (0, 0, 0, 0), (1, n_heads, seq_len, rope_dim), memory_config=_L1)
-    roped = ttnn.experimental.rotary_embedding_hf(x_rope, cos_tt, sin_tt, is_decode_mode=False, memory_config=_L1)
+    if e4c.CFG.rope and x_rope.dtype != ttnn.float32:
+        # E4x rope: rotate an fp32 copy (fp32 input -> fp32 intermediate CBs; bf16 cos/sin as HF), HiFi4 / fp32 dest,
+        # then one bf16 rounding (typecast, RNE) in place of the kernel's three bf16 roundings (ties away).
+        x32 = ttnn.typecast(x_rope, ttnn.float32, memory_config=e4c.DRAM)
+        r32 = ttnn.experimental.rotary_embedding_hf(
+            x32, cos_tt, sin_tt, is_decode_mode=False, memory_config=e4c.DRAM, compute_kernel_config=e4c.ROPE_CFG
+        )
+        ttnn.deallocate(x32)
+        roped = ttnn.typecast(r32, x_rope.dtype, memory_config=_L1)
+        ttnn.deallocate(r32)
+    else:
+        roped = ttnn.experimental.rotary_embedding_hf(x_rope, cos_tt, sin_tt, is_decode_mode=False, memory_config=_L1)
     ttnn.deallocate(x_rope)
     if rope_dim == hd:
         return roped

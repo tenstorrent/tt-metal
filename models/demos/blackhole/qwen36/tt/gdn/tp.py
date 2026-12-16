@@ -11,6 +11,7 @@ import os
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen36.tt import e4c  # E4x precision switches (private checkout; defaults = stock)
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.gdn.fused_chunk import _FUSED_CHUNK_SIZE, mask_delta_inputs
 from models.demos.blackhole.qwen36.tt.kv_cache_spec import GdnDims, pack_conv_taps
@@ -70,6 +71,25 @@ def exact_select_cfg():
             packer_l1_acc=True,
         )
     return _EXACT_SELECT_CFG
+
+
+def _e4x_silu_mul(x, z, memory_config, dtype):
+    """E4x gated_norm out-gate: x * silu(z) as HF (silu(gate.float()) times the normed output in fp32), one rounding to
+    dtype at the end (typecast, RNE, when dtype is bf16). Intermediates in DRAM. x and z are the caller's."""
+    z32 = ttnn.typecast(z, ttnn.float32, memory_config=e4c.DRAM) if z.dtype != ttnn.float32 else z
+    s32 = ttnn.silu(z32, memory_config=e4c.DRAM)
+    if z32 is not z:
+        ttnn.deallocate(z32)
+    x32 = ttnn.typecast(x, ttnn.float32, memory_config=e4c.DRAM) if x.dtype != ttnn.float32 else x
+    p32 = ttnn.multiply(x32, s32, dtype=ttnn.float32, memory_config=e4c.DRAM)
+    ttnn.deallocate(s32)
+    if x32 is not x:
+        ttnn.deallocate(x32)
+    if dtype == ttnn.float32:  # only the fp32 MMRS arm (its stock out-gate is DRAM too)
+        return p32
+    out = ttnn.typecast(p32, dtype, memory_config=memory_config)
+    ttnn.deallocate(p32)
+    return out
 
 
 def kda_channel_chunk_size(channels, cap=512):
@@ -350,6 +370,12 @@ def load_gdn_weights_tp(mesh, sd, args, cache_dir=None):
     tw["dt_bias"] = tpc.shard_small(sd[P + "dt_bias"].float(), mesh, c("dt_bias"))
     A_log = tpc.shard_small(sd[P + "A_log"].float(), mesh, c("A_log"))
     tw["neg_exp_A"] = ttnn.neg(ttnn.exp(A_log))
+    if e4c.CFG.load_aux:
+        # E4x gdn_gates: HF computes g = -A_log.float().exp() * softplus(a.float() + dt_bias) in fp32; keep -exp(A_log)
+        # and dt_bias as fp32 values computed on the host (never rounded to bf16), sharded as the stock tensors.
+        _shard = tpc.tp_shard_mapper(mesh, -1)
+        tw["neg_exp_A32"] = e4c.as_tensor_fp32(-torch.exp(sd[P + "A_log"].float().reshape(1, 1, -1)), mesh, _shard)
+        tw["dt_bias32"] = e4c.as_tensor_fp32(sd[P + "dt_bias"].float().reshape(1, 1, -1), mesh, _shard)
     tw["norm_w"] = tpc.replicate(sd[P + "norm.weight"].float(), mesh, c("norm_w"))
     # Conv taps (4), sharded per Q/K/V head grouping
     taps = tpc.prepare_conv_taps(conv1d_w, key_dim, nk, dk, nv, dv, args.gdn_conv_kernel_size, tp)
@@ -1241,7 +1267,17 @@ class TPGatedDeltaNet:
         # GQA late-expand: adapter L2-norms at Nk, expands to Nv after
         beta = ttnn.reshape(ttnn.sigmoid(b), (1, T, Nv))
         ttnn.deallocate(b)
-        g = ttnn.reshape(ttnn.multiply(tw["neg_exp_A"], _softplus_add(a, tw["dt_bias"])), (1, T, Nv))
+        if e4c.CFG.gdn_gates:
+            # E4x gdn_gates: fp32 g from fp32 a (lossless cast), fp32 dt_bias and fp32 -exp(A_log), as HF; the delta op
+            # takes fp32 or bf16 gates (chunk_gdn check_gdn_gate) and reads g as given.
+            a32 = ttnn.typecast(a, ttnn.float32, memory_config=e4c.DRAM)
+            sp32 = _softplus_add(a32, tw["dt_bias32"])
+            ttnn.deallocate(a32)
+            g = ttnn.multiply(tw["neg_exp_A32"], sp32, memory_config=e4c.DRAM)
+            ttnn.deallocate(sp32)
+            g = ttnn.reshape(g, (1, T, Nv))
+        else:
+            g = ttnn.reshape(ttnn.multiply(tw["neg_exp_A"], _softplus_add(a, tw["dt_bias"])), (1, T, Nv))
         ttnn.deallocate(a)
 
         _init_state = self.rec_state if carry else (None if return_state else self._zero_rec_f32)
@@ -1370,18 +1406,32 @@ class TPGatedDeltaNet:
         tw, Nv, Dv = self.tw, self.Nv, self.Dv
         # Gated RMSNorm + SiLU(z); norm/flatten in L1, gated output in DRAM for out-proj
         _L1 = tpc.prefill_act_mem(M, ttnn.L1_MEMORY_CONFIG)  # DRAM above S=2048, as forward_prefill
+        # E4x gated_norm: HiFi4 / fp32 dest / exact rms_norm (stock: the model's norm config)
+        _gn_kw = dict(compute_kernel_config=e4c.GATED_NORM_CFG) if e4c.CFG.gated_norm else self._norm_kw
         if o_head_major:
             # Fuse adapter relayout with per-head rms_norm + head-flatten.
             # TILE-native head->token relayout (transpose + fold), dropping the
             # TILE->ROW_MAJOR->TILE round-trip. o is head-major (B,Nv,T,Dv).
-            n = ttnn.rms_norm(o, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1, **self._norm_kw)
+            n = ttnn.rms_norm(
+                o,
+                weight=tw["norm_w"],
+                epsilon=1e-6,
+                memory_config=_L1,
+                **_gn_kw,
+            )
             ttnn.deallocate(o)
             n = ttnn.reshape(n, (B, Nv, M // B, Dv))
             # Fused head->token relayout: [B,Nv,T,Dv] -> [B,1,T,Nv*Dv] (rows stay user-major, token order).
             n = ttnn.experimental.nlp_concat_heads(n, memory_config=_L1)
             out_f = ttnn.reshape(n, (1, M, self.value_dim_tp))
         else:
-            out_n = ttnn.rms_norm(o, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1, **self._norm_kw)
+            out_n = ttnn.rms_norm(
+                o,
+                weight=tw["norm_w"],
+                epsilon=1e-6,
+                memory_config=_L1,
+                **_gn_kw,
+            )
             ttnn.deallocate(o)
             out_f = ttnn.reshape(out_n, (1, M, self.value_dim_tp), memory_config=_L1)
             ttnn.deallocate(out_n)
@@ -1392,7 +1442,10 @@ class TPGatedDeltaNet:
             _bf8 = getattr(self.args, "prefill_agmm_bf8", False)
             # prefill_options.gdn_gated_bf8 (with the bf8 AGMM): the gate multiply emits the bf8 the gather sends
             _gdt = ttnn.bfloat8_b if (_bf8 and tpc.prefill_options(self.args).gdn_gated_bf8) else ttnn.bfloat16
-            gated = _silu_mul(out_f, z, _L1, dtype=_gdt)
+            if e4c.CFG.gated_norm:  # E4x gated_norm
+                gated = _e4x_silu_mul(out_f, z, _L1, _gdt)
+            else:
+                gated = _silu_mul(out_f, z, _L1, dtype=_gdt)
             ttnn.deallocate(out_f)
             ttnn.deallocate(z)
             # TODO(#57458): switch to the op's barrier_semaphore once it is wired up (see tpc.agmm_gather_buffer).
@@ -1409,7 +1462,10 @@ class TPGatedDeltaNet:
             )
             ttnn.deallocate(gated)
             return out
-        gated = _silu_mul(out_f, z, ttnn.DRAM_MEMORY_CONFIG)
+        if e4c.CFG.gated_norm:
+            gated = _e4x_silu_mul(out_f, z, ttnn.DRAM_MEMORY_CONFIG, out_f.dtype)
+        else:
+            gated = _silu_mul(out_f, z, ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(out_f)
         ttnn.deallocate(z)
         # Prefill: fused out-proj matmul + reduce-scatter (matmul_reduce_scatter_async), flag-gated.
