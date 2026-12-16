@@ -250,7 +250,7 @@ def _run(mesh_device):
         assert int(voice[1]) == 32000, voice[1]
     warm_s = None
     warm_lines = []
-    if PROC == "voice" and os.environ.get(pme.WARMUP_SPLIT_VOICE_ENV) and not (ROOT / "warmed").exists():
+    if PROC == "voice" and os.environ.get(getattr(pme, "WARMUP_SPLIT_VOICE_ENV", "FASTH3_NO_SUCH_ENV")) and not (ROOT / "warmed").exists():
         handle = logger.add(
             lambda m: warm_lines.append(m.record["message"][:300])
             if len(warm_lines) < 40 and any(k in m.record["message"] for k in KEEP)
@@ -270,7 +270,7 @@ def _run(mesh_device):
             "load_s": load_s,
             "warm_split_voice_s": warm_s,
             "warm_lines": warm_lines,
-            "warm_key": os.environ.get(pme.WARMUP_SPLIT_VOICE_ENV),
+            "warm_key": os.environ.get(getattr(pme, "WARMUP_SPLIT_VOICE_ENV", "FASTH3_NO_SUCH_ENV")),
             "prompt_sha": hashlib.sha256(prompt.encode()).hexdigest()[:16],
             "picture_sha": _sha(np.asarray(picture[0] if scene else picture)),
             "voice": str(VOICE),
