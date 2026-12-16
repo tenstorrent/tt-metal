@@ -1,0 +1,21 @@
+{
+ "metrics": {
+  "cpu_seconds": {
+   "t": "2026-12-16T09:13:15",
+   "value": 8030.0
+  },
+  "golden_chunks": {
+   "t": "2026-12-16T09:13:13",
+   "value": 64
+  },
+  "golden_hash_ok": {
+   "t": "2026-12-16T09:13:15",
+   "value": 1
+  },
+  "golden_layers": {
+   "t": "2026-12-16T09:13:13",
+   "value": 3
+  }
+ },
+ "task": "GL.2_official"
+}

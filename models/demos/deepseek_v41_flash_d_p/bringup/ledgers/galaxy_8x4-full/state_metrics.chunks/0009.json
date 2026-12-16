@@ -1,5 +1,28 @@
 {
  "GL.1": {},
+ "GL.2": {
+  "drift_from_official_golden_s524288_l02": 1,
+  "drift_layers": 3,
+  "drift_layers_above_res": 3,
+  "drift_metrics": 11,
+  "drift_metrics_s524288_l02": 11,
+  "drift_s524288_l02_layer_L00": 0.028524,
+  "drift_s524288_l02_layer_L01": 0.0370839,
+  "drift_s524288_l02_layer_L02": 0.0569993,
+  "drift_s524288_l02_state_compress_kv_L02": 0.101174,
+  "drift_s524288_l02_state_compress_partial_L02": 0.0,
+  "drift_s524288_l02_state_engram_tail_L01": 0.0,
+  "drift_s524288_l02_state_index_k_L02": 0.117609,
+  "drift_s524288_l02_state_topk_idx_L02": 0.14596,
+  "drift_s524288_l02_state_window_kv_L00": 0.0290951,
+  "drift_s524288_l02_state_window_kv_L01": 0.0355295,
+  "drift_s524288_l02_state_window_kv_L02": 0.0490867,
+  "golden_chunks": 64,
+  "golden_hash_ok": 1,
+  "golden_layers": 3,
+  "golden_reused": 1,
+  "official_identical": 0
+ },
  "IX.7": {
   "err_final_hidden_c8192_from0": 0.138747,
   "err_final_hidden_c8192_from0_limit": 0.258611,

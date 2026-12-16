@@ -1,0 +1,89 @@
+{
+ "metrics": {
+  "drift_from_official_golden_s524288_l02": {
+   "t": "2026-12-16T09:13:53",
+   "value": 1
+  },
+  "drift_layers": {
+   "t": "2026-12-16T09:13:53",
+   "value": 3
+  },
+  "drift_layers_above_res": {
+   "t": "2026-12-16T09:13:53",
+   "value": 3
+  },
+  "drift_metrics": {
+   "t": "2026-12-16T09:13:53",
+   "value": 11
+  },
+  "drift_metrics_s524288_l02": {
+   "t": "2026-12-16T09:13:53",
+   "value": 11
+  },
+  "drift_s524288_l02_layer_L00": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.02852398769906573
+  },
+  "drift_s524288_l02_layer_L01": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.037083916747359044
+  },
+  "drift_s524288_l02_layer_L02": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.05699932380514275
+  },
+  "drift_s524288_l02_state_compress_kv_L02": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.10117401421556912
+  },
+  "drift_s524288_l02_state_compress_partial_L02": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.0
+  },
+  "drift_s524288_l02_state_engram_tail_L01": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.0
+  },
+  "drift_s524288_l02_state_index_k_L02": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.11760861233301653
+  },
+  "drift_s524288_l02_state_topk_idx_L02": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.14595985412597656
+  },
+  "drift_s524288_l02_state_window_kv_L00": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.029095055014521396
+  },
+  "drift_s524288_l02_state_window_kv_L01": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.03552953091750483
+  },
+  "drift_s524288_l02_state_window_kv_L02": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0.0490866940443406
+  },
+  "golden_chunks": {
+   "t": "2026-12-16T09:13:34",
+   "value": 64
+  },
+  "golden_hash_ok": {
+   "t": "2026-12-16T09:13:37",
+   "value": 1
+  },
+  "golden_layers": {
+   "t": "2026-12-16T09:13:34",
+   "value": 3
+  },
+  "golden_reused": {
+   "t": "2026-12-16T09:13:37",
+   "value": 1
+  },
+  "official_identical": {
+   "t": "2026-12-16T09:13:53",
+   "value": 0
+  }
+ },
+ "task": "GL.2"
+}
