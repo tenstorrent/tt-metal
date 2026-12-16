@@ -26,3 +26,12 @@ Chain `ttp detach t1968-chain` (log state/runs/7895/t1968-chain.log; rc file nex
 ## Next
 1. When the chain ends: pairs (group timed clips by (round, seed); sha and audio_sha equal across arms), mean wall_s per arm, 1-minute load; `fasth3_ab.py table rows.jsonl --reconcile main thread <parts>`; box hours `bin/fasth3-box-hours add blx04 1968 <s> <what>`.
 2. Pass line >=0.05 s/clip and all pairs identical. Then land branch (cherry-pick 0fde3bc76deb, 46d127a38cd9 onto origin/ltx-rt), ponytail.json, ttp push --detach, landed note, sulphur FYI, fasth3-gap-row, ROWS note, ttp checks, result.json.
+
+## Status (07:10 PST 12-16, run 7920)
+Landed on ltx-rt: 02551066d492 (code e85f6193fbb8, tests 38047888c4d6, docstrings 02551066d492). Notes filed: landed, ROWS, sulphur FYI f4bce953e9c25b8c (served tree c43101b15110 lacks it). Gap row beyond-list +0.075 s, reference scope (gap left 6.94 s).
+Rows (jobs 042 text, 047 voice+first+last; 6 timed clips an arm; pairs byte-identical 6/6 and 6/6):
+- text: whole clip 7.83 -> 7.83 s (-0.006 s, noise); first step end 0.88 -> 0.83 s (0.059 s moved).
+- voice: raw 8.97 -> 8.90 s; with the picture-encode reuse term removed 0.075 s (0.107 0.132 0.133 0.119 0.026 -0.070); first step end 0.054 s.
+Box hours booked (241 s + 332 s).
+## Left
+Base proof of the new test: `ttp checks --tests ... --base` gives "no verdict"; detached `basetest.sh` in the run dir (git worktree of a4828ebf596f + head's test file, narrow.sh) waits at the occupancy gate on blx04 (sulphur's live stream). Put its command and failing result in self_check, remove the worktree `$TTP_RUN_DIR/basewt` (git worktree remove --force), then result.json with no_push (code reached ltx-rt through its own push; kit is notes/drivers).
