@@ -8251,8 +8251,13 @@ check, exabox QB2 286027 and Galaxy 286026.**
   | nwt il M128 2/15 tt (285806, at 1.35 GHz) | 52.16 | 42.78 | 42.78 | 42.78 |
   | nwt 2/6 amm | 46.91 | 42.35 | 42.35 | 42.35 |
 
-  - All three required orders hold with the new price: QB2 3/20 < 4/8, Galaxy 2/20 < 2/32, nwt 2/6 < 2/15. The old
-    price had the first two wrong.
+  - At the stamped clocks all three required orders hold with the new price: QB2 3/20 < 4/8, Galaxy 2/20 < 2/32,
+    nwt 2/6 < 2/15. The old price had the first two wrong.
+  - At the planner's solved clocks (us, old -> new):
+    - QB2: 4/8 48.27 -> 47.94, 3/20 48.87 -> 47.34 (now ordered), 2/32 48.80 -> 48.22, 3/16 48.73 -> 47.25.
+    - Galaxy: 2/20 53.83 -> 53.21, 2/32 54.06 -> 53.73 (ordered both before and after), 3/16 54.13 -> 53.01.
+    - nwt: 2/15 tt 45.74 -> 43.52, 2/6 amm 46.12 -> 46.06. **Still misordered.** 2/15 is priced by ILCF2's door bound;
+      its miss is the open il-bound one below, which this change does not touch.
   - Accuracy on the 547-config set (stamped / solved clock, mean / rms log error):
     - overall -0.010 / 0.067 and +0.002 / 0.057 before; -0.011 / 0.067 and +0.001 / 0.057 after;
     - il (83 configs): +0.024 / 0.108 and +0.035 / 0.100 before; +0.020 / 0.109 and +0.031 / 0.102 after;
@@ -8285,6 +8290,29 @@ check, exabox QB2 286027 and Galaxy 286026.**
   - Configs: q27_inproj_p128 4/8, 3/20, 2/32 and 3/16 on QB2 d0; 2/20, 2/32 and 3/16 on the Galaxy chip.
   - Arms are timed, zoned, timed, then a reverse timed pass.
   - Landing rule: each new pick measures at or below the old one (QB2 4/8, Galaxy 2/20) within noise, and below tt.
+- **QB2 result (exabox 286027, qb2-120-p03t06 die 0, tree dfb504d7acc; reset first, completed, reset on exit rc=0).**
+  - Timed means (sustained us; arms a / b / c, the c pass run in reverse order):
+    - 4/8 1x2, the old pick: 53.07 / 53.04 / 53.04;
+    - 3/20 1x3: 48.75 / 48.75 / 48.75;
+    - 2/32 1x2: 49.67 / 49.67 / 49.67;
+    - 3/16 1x3 pad, the new pick: 48.67 / 48.67 / 48.67.
+  - The new pick is 0.918 of the old one and the fastest of the four; tt is 62.92 (274008). **The QB2 move passes.**
+  - Zones (`device/prva_an.py`; profiled runs, cycles):
+    - **Λ checks out.** From the latest row's push of block k - 1 (I1_DONE end, which follows in0 block k - 1's
+      arrival) to its own NoC0 barrier of block k (BAR_max) is 2865 cycles at 4/8, 6629 at 3/20, 10819 at 2/32 and
+      5305 at 3/16. The priced Λ = IL_ISS0 + IL_RT + Rb / nb is 2890 / 6408 / 9926 / 5235, within -1..+9 %.
+    - **The il_go edge does not bind here.** I0_MCAST_start(k) is 2-11 k cycles after BAR_max(k - 2) on every block,
+      and the in0 slot does not bind either. The per-row lag is small: 0.2 k cycles at 4/8, 2.5 k at 2/32.
+    - **The rest of the loss is the in0 sender's own loop.** Its period is about 3.35 k cycles at 4/8 (priced
+      cl1 2714), 7.0 k at 3/20 (6401) and 11.0 k at 2/32 (10231).
+      - The multicast (I0_MCAST) takes 1.85 k / 4.1 k / 6.3 k cycles against mz 1520 / 3575 / 5773 (+22 / +15 / +9 %).
+      - The gap between multicasts (the next block's page reads) is 1.5 k / 2.92 k / 4.36 k against iss0 1194 / 2826 /
+        4458: the deep blocks are right, and 4/8 is about 300 cycles over per block.
+      - The multicast runs over mz on every shape measured so far, il_q27 m128 included (+11 %).
+      - This is an in0 multicast mechanism (open, §4 PRV-1). Candidate: NoC1 links shared with ILNOC1's cross-read
+        responses during the multicast. It is not the latest row's landing.
+- **Galaxy result (286026, waiting on 285976).** Pending. It must show 3/16 1x3 at or below 2/20 1x2. Analyse with
+  `prva_an.py out_286026`.
 
 ## 3. Rejected or removed: do not retry
 
