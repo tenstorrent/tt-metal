@@ -89,7 +89,7 @@ void RepeatCodegenDeviceOperation::validate_on_program_cache_hit(
     validate_output(operation_attributes, tensor_args);
 }
 
-// Row-major CBs are sized to the free L1, so the key carries the CB plan the factory will build.
+// Row-major DFBs are sized to the free L1, so the key carries the DFB plan the factory will build.
 ttsl::hash::hash_t RepeatCodegenDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     uint32_t cb_batch = 0;

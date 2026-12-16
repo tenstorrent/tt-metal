@@ -780,32 +780,31 @@ def nearest_pow_2(x):
     return 2 ** math.ceil(math.log2(x))
 
 
-def get_max_prefill_chunk_size(seq_len, max_prefill_seq_len):
+def get_max_prefill_chunk_size(seq_len, max_prefill_seq_len, min_chunk_size=2048):
     """
-    Determine the largest multiple of 2048 that divides `seq_len` and is less than or equal to `max_prefill_seq_len`.
+    Determine the largest multiple of `min_chunk_size` that divides `seq_len` and is less than or equal to
+    `max_prefill_seq_len`.
 
     **Assumptions**:
-    - `seq_len` is a multiple of 2048.
-    - `max_prefill_seq_len` is a multiple of 2048.
+    - `seq_len` is a multiple of `min_chunk_size` (default: 2048).
+    - `max_prefill_seq_len` is a multiple of `min_chunk_size`.
     """
-    MIN_CHUNK_SIZE = 2048
+    if not isinstance(seq_len, int) or not isinstance(max_prefill_seq_len, int) or not isinstance(min_chunk_size, int):
+        raise TypeError("seq_len, max_prefill_seq_len, and min_chunk_size must be integers.")
+    if seq_len <= 0 or max_prefill_seq_len <= 0 or min_chunk_size <= 0:
+        raise ValueError("seq_len, max_prefill_seq_len, and min_chunk_size must be positive integers.")
 
-    if not isinstance(seq_len, int) or not isinstance(max_prefill_seq_len, int):
-        raise TypeError("Both seq_len and max_prefill_seq_len must be integers.")
-    if seq_len <= 0 or max_prefill_seq_len <= 0:
-        raise ValueError("Both seq_len and max_prefill_seq_len must be positive integers.")
-
-    if seq_len % MIN_CHUNK_SIZE != 0:
-        raise ValueError(f"seq_len ({seq_len}) must be a multiple of {MIN_CHUNK_SIZE}.")
-    if max_prefill_seq_len % MIN_CHUNK_SIZE != 0:
-        raise ValueError(f"max_prefill_seq_len ({max_prefill_seq_len}) must be a multiple of {MIN_CHUNK_SIZE}.")
+    if seq_len % min_chunk_size != 0:
+        raise ValueError(f"seq_len ({seq_len}) must be a multiple of {min_chunk_size}.")
+    if max_prefill_seq_len % min_chunk_size != 0:
+        raise ValueError(f"max_prefill_seq_len ({max_prefill_seq_len}) must be a multiple of {min_chunk_size}.")
 
     # Calculate the maximum possible chunk size
     # It cannot exceed either max_prefill_seq_len or seq_len
     max_possible_chunk = min(max_prefill_seq_len, seq_len)
 
-    # Iterate from the largest possible multiple of MIN_CHUNK_SIZE down to MIN_CHUNK_SIZE
-    for chunk_size in range(max_possible_chunk, 0, -MIN_CHUNK_SIZE):
+    # Iterate from the largest possible multiple of min_chunk_size down to min_chunk_size
+    for chunk_size in range(max_possible_chunk, 0, -min_chunk_size):
         if seq_len % chunk_size == 0:
             return chunk_size
 
