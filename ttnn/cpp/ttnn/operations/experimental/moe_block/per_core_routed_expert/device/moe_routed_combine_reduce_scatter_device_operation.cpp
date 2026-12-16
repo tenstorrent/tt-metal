@@ -64,6 +64,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     std::optional<ttnn::experimental::ccl::ReduceScatterFusedOpSignaler> signaler =
         ttnn::experimental::ccl::ReduceScatterFusedOpSignaler();
     signaler->init_fused_op();
+    // The combine writes its rows in the order the ring reduce-scatter reads them (per ring step, per batch) and
+    // signals each (step, batch) group, so the reduce-scatter starts on the first group instead of a whole batch.
+    signaler->step_signals = true;
     // The intermediate is input-shaped and tiled (as ttnn.reduce_scatter's), so the ring kernels take their tiled
     // staging path (no penult intermediate).
     const auto kernels = ttnn::experimental::prim::build_ring_reduce_scatter_minimal_async_program_descriptor(
@@ -105,7 +108,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         op.num_batches,
         CombineSignal{
             .cores = signaler->fused_op_receiver_cores_noc,
-            .semaphore = signaler->fused_op_receiver_signal_semaphores.at(0)});
+            .semaphore = signaler->fused_op_receiver_signal_semaphores.at(0),
+            .ring_size = rs.ring_size,
+            .ring_index = ring_index});
     return tt::tt_metal::merge_program_descriptors({rs_desc, combine_desc});
 }
 
