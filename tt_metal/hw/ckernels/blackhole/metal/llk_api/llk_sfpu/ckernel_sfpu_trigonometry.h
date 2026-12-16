@@ -50,9 +50,9 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_endpoint_(sfpi::vFloat x) {
     return e * (0.5f * xy) + xy;
 }
 
-// Both dest modes route through the fp32 bodies, whose endpoint sqrt reads the
-// seed/refinement constants from vConstIntPrgm0/1/2. sqrt_init also resets the
-// counters. The dest-acc template parameter is unused, kept for the signature.
+// The fp32 asin/acos bodies' endpoint sqrt reads its seed/refinement constants from
+// vConstIntPrgm0/1/2, which sqrt_init programs; it also resets the counters. The
+// dest-acc template parameter is unused, kept for the signature.
 template <bool is_fp32_dest_acc_en>
 void asin_acos_init() {
     sqrt_init<false>();
@@ -392,15 +392,13 @@ inline void calculate_atan() {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        // The fp32 body is both faster and more accurate than the former bf16-only
-        // path (sfpu_reciprocal<false>, fp32 coefficient pairs, NaN guard): run it
-        // for every dest mode and round once for a 16-bit Dest.
+        // Both dest modes run sfpu_atan_fp32; a 16-bit Dest rounds its result once.
         result = sfpu_atan_fp32(in);
         if constexpr (!is_fp32_dest_acc_en) {
-            // The fp32 body's copysgn hands a NaN the input's sign; the former 16-bit
-            // path returned +qNaN, which a 16-bit Dest stores as +inf. Keep that: |atan|
-            // is at most pi/2, so the only non-finite result is a NaN.
-            v_if(!sfpi::is_finite(result)) { result = sfpi::setsgn(result, 0 /* sgn */); }
+            // sfpu_atan_fp32's copysgn hands a NaN the input's sign, and a 16-bit Dest stores
+            // -NaN as -inf. Clear it so a NaN stays +inf: |atan| is at most pi/2, so the only
+            // non-finite result is a NaN.
+            v_if(!sfpi::is_finite(result)) { result = sfpi::setsgn(result, 0 /*sgn*/); }
             v_endif;
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
@@ -410,6 +408,8 @@ inline void calculate_atan() {
     }
 }
 
+// narrow_dest: the result is rounded to a 16-bit Dest, which stores a -NaN as -inf.
+template <bool narrow_dest>
 sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
     sfpi::lreg_pressure _;
 
@@ -448,9 +448,16 @@ sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
 
     r = sfpi::copysgn(r, x);
 
-    // Domain error for |x| > 1.
-    v_if(half_d < 0.0f) { r = std::numeric_limits<float>::quiet_NaN(); }
-    v_endif;
+    // Domain error for |x| > 1 (half_d < 0). For a 16-bit Dest a NaN input (half_d > 0.5f in the
+    // float total order) also takes +NaN, stored as +inf: the copysgn above would hand a -NaN
+    // input's sign to its result, stored as -inf.
+    if constexpr (narrow_dest) {
+        v_if(half_d < 0.0f || half_d > 0.5f) { r = std::numeric_limits<float>::quiet_NaN(); }
+        v_endif;
+    } else {
+        v_if(half_d < 0.0f) { r = std::numeric_limits<float>::quiet_NaN(); }
+        v_endif;
+    }
 
     return r;
 }
@@ -516,10 +523,8 @@ inline void calculate_asin() {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        // The fp32 body is both faster and more accurate than the former bf16-only
-        // path (sfpu_sqrt_custom, fp32 coefficient pairs): run it for every dest mode
-        // and round once for a 16-bit Dest.
-        result = sfpu_asin_fp32(in);
+        // Both dest modes run sfpu_asin_fp32; a 16-bit Dest rounds its result once.
+        result = sfpu_asin_fp32<!is_fp32_dest_acc_en>(in);
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
@@ -529,10 +534,9 @@ inline void calculate_asin() {
     }
 }
 
-// asin/acos route through the endpoint sqrt (_sfpu_sqrt_endpoint_) in both dest modes, which reads
-// the sqrt seed/refinement constants from vConstIntPrgm0/1/2. Prime them (and reset the counters)
-// via asin_acos_init. The dest-acc template parameter is unused, kept for the bare init path's
-// signature.
+// The fp32 asin/acos bodies' endpoint sqrt (_sfpu_sqrt_endpoint_) reads the sqrt seed/refinement
+// constants from vConstIntPrgm0/1/2; asin_acos_init primes them and resets the counters. The
+// dest-acc template parameter is unused, kept for the bare init path's signature.
 template <bool is_fp32_dest_acc_en>
 inline void asin_init() {
     asin_acos_init<is_fp32_dest_acc_en>();
@@ -563,9 +567,8 @@ inline void calculate_acos() {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat result;
 
-        // The fp32 body is both faster and more accurate than the former bf16-only
-        // path (sfpu_sqrt_custom, fp32 coefficient pairs): run it for every dest mode
-        // and round once for a 16-bit Dest.
+        // The fp32 Dest and the 16-bit Dest fallback (calculate_acos_bf16 above covers a 16-bit
+        // Dest tile when bf16_dest_acos()) run sfpu_acos_fp32; a 16-bit Dest rounds its result once.
         result = sfpu_acos_fp32(in);
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
