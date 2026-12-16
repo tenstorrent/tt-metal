@@ -283,13 +283,13 @@ inline void relu_clamp_uint(uint threshold) {
 //   IS_LOWER_BOUND == false -> relu_max/relu6: result = max(0, min(x, threshold))
 //
 // The Dest word is a two's-complement int32, loaded raw (Blackhole's INT32 load converts nothing).
-// For threshold >= 0 (every production relu_max/relu6 call, and relu_min with a non-negative bound)
-// the row goes through SFPSWAP, which orders its operands as sign-magnitude: every negative word
+// For threshold >= 0 (relu6 and non-negative relu_max bounds, and relu_min with a non-negative
+// bound) the row goes through SFPSWAP, which orders its operands as sign-magnitude: every negative word
 // has its sign bit set and so ranks below every non-negative word, and the non-negative words
 // rank numerically. That is all these clamps need: max(x, t) is t for x < 0 and the numeric max
 // otherwise; max(0, min(x, t)) is 0 for x < 0 (min keeps x, the max against +0 drops it) and the
-// numeric clamp otherwise. INT_MIN (0x80000000, sign-magnitude -0) ranks below +0 too. Verified
-// bit-identical with the predicated compare it replaces on Blackhole silicon. Rows are 5
+// numeric clamp otherwise. INT_MIN (0x80000000, sign-magnitude -0) ranks below +0 too, which the
+// tt-llk relu_clamp_int edge sweep checks as input and as threshold. Rows are 5
 // (relu_min) / 6 (relu_max) instructions instead of 9 / 10: load, the compiler's copy of the
 // threshold (SFPSWAP writes both operands), one SFPSWAP per bound, store, TTINCRWC. The threshold
 // stays in a general LReg and the store keeps its ADDR_MOD_7 + TTINCRWC, the same load/store shape
