@@ -83,8 +83,15 @@ static_assert(cg::kCompute % kNeoChannelsWriters == 0, "a writer hart returns th
 // starts first, so the wave starts with the weight reader.
 constexpr const char* kNeoChannelsWeightReader = "a_weight_reader";
 // The row-pairs of a band whose reads are in flight at once (each on a NoC transaction id of its own: at most 7).
+// One, where the weight slice is the larger of a cluster's two deliveries: the NEOs' first passes follow the wave, and
+// more band reads in flight would hold the wave's packets back at the cluster's interface. Where the band is the
+// larger one, the NEOs take a row-pair in less time than one read's round trip, so the reader keeps a second in flight.
 constexpr i64 kNeoChannelsBandAhead = 1;
+constexpr i64 kNeoChannelsLongBandAhead = 2;
 constexpr i64 kNeoChannelsBandAheadMost = 7;
+static_assert(
+    kNeoChannelsBandAhead <= kNeoChannelsBandAheadMost && kNeoChannelsLongBandAhead <= kNeoChannelsBandAheadMost,
+    "a row-pair in flight has a NoC transaction id of its own");
 
 // The op's wave semaphores and arguments (as kWmc* in conv2d_codegen_program_factory.cpp).
 const std::vector<std::string> kNeoChannelsWmcSemaphores = {
@@ -268,7 +275,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
          {"band_entries", plan.band_entries()},
          {"unit_sticks", plan.band_unit_sticks()},
          {"unit_entries", plan.band_unit_entries()},
-         {"units_ahead", std::min(kNeoChannelsBandAhead, kNeoChannelsBandAheadMost)}});
+         {"units_ahead",
+          plan.band_entries() > plan.weight_entries() ? kNeoChannelsLongBandAhead : kNeoChannelsBandAhead}});
     band_reader.runtime_arg_schema.runtime_arg_names = {"band_lo", "band_count"};
 
     // The weight reader: the op's kernel and its arguments, with the slice's slots pass-major (CONV2D_WSLOT) where a
