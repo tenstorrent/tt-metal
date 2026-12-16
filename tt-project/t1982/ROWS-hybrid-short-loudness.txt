@@ -1,0 +1,15 @@
+ROWS hybrid short prompt loudness 12-16 10:15 PST (task #1982, blx04 broker job 114 rc 0, tree c43101b15110; reads on yyz2-c31u02 CPU)
+Luma lines are read on raw clips; the serving host corrects them for users. (no luma rows here)
+Recipe: voice B + first + last pictures, 10 s 1344x768, 4 forwards one pass, short prompt (11 words), seeds 42 / 45 / 47, same pictures, voice reference and start noise. card = card's file (task 1966 job Q); hybrid = served ErosMax hybrid file (job 114).
+seed file   LUFS    peak dBFS clipped  voice B span / line  words
+42  card   -22.11  -4.13  0   0.671 / 0.671  11 of 11
+42  hybrid -20.36  -1.54  0   0.527 / 0.527  11 of 11
+45  card   -22.50  -5.00  0   0.625 / 0.625  11 of 11
+45  hybrid -19.41  -2.17  0   0.373 / 0.373  17 (11 + 6 extra: 'arfuhr a light for haasts house' inside the line)
+47  card   -21.63  -2.27  0   0.636 / 0.636  11 of 11
+47  hybrid -19.07  -2.12  0   0.440 / 0.440  11 of 11
+Gap card minus hybrid (LUFS): -1.75 / -3.09 / -2.56, mean -2.47 (card quieter). Peaks: card lower by 2.6 / 2.8 / 0.2 dB.
+The 2-3 dB gap in sulphur note 8ffea686ac2d5764 stands on the short prompt (mean 2.5 dB, range 1.8-3.1); on the long prompt the two files are level (task 1966). No correction, no new sulphur note.
+Voice B on the short prompt: card 0.67/0.62/0.64 (3 of 3 over gate 0.30); hybrid 0.53/0.37/0.44 (3 of 3 here; hybrid s45 also speaks extra words inside the line). One seed each, one reader.
+Wav pairs (32 kHz 16-bit): /home/smarton/fasth3/private/t1966-card-file/short-prompt/{card,hybrid}-short-s{42,45,47}.wav
+Rows: /home/smarton/fasth3/data/t1982/rows/ (readv.jsonl, extra.jsonl, out/rows.jsonl)
