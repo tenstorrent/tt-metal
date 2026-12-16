@@ -48,7 +48,8 @@ void bind_permute(nb::module_& mod) {
 
             ``BFLOAT8_B`` and ``BFLOAT4_B`` are supported for interleaved and sharded tensors of rank 4 or less.
 
-            TILE tensors must use 32x32 tiles.
+            TILE tensors must use 32x32 tiles, except in a permute that moves only dimensions of size 1 and keeps the
+            input's memory configuration.
 
             On Quasar, the input can also be an MX tensor (one of ``ttnn.MX_DTYPES``) in TILE layout. MX tensors are
             supported for any rank. Swapping N and C of a rank-4 tensor, and the identity permutation, run natively.
