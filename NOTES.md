@@ -75,3 +75,16 @@
   rows land in `/home/smarton/fasth3/data/t1957/out/run1/{voice,lx}/rows.jsonl`; read with `table1957.py`.
   Then: `ttp checks --tests ...::test_flash_uploads_a_short_reference_at_its_short_rows --base 408bea6357c3`, review lane,
   land (`ttp push --detach` from a land branch with 53e40f096f53 only), `landed:` note, note to sulphur, result.json.
+
+### 04:55 PST 12-16 (run 7861, after the 6th compaction): job 022 sent
+
+- Chain `t1957-chain` (detached; `chain1957.sh c1 run1 3`) submitted blx04 broker job 022 at 04:51:34 PST
+  (first try failed on a missing execute bit of `blx04-submit.sh`; fixed, commit after b1c1f9c82f1d).
+- Wait probe: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7861/t1957-chain.rc`
+  or `bash /home/smarton/fasth3/data/t1957/job/wait1957.sh c1`. Chain exit code lands in `/home/smarton/fasth3/data/t1957/c1.done`.
+- Read: `python3 /home/smarton/fasth3/data/t1957/job/table1957.py /home/smarton/fasth3/data/t1957/out/run1`.
+  If lx was cut and voice is done: `chain1957.sh c2 run1 2 lx`.
+- Test proof open: `ttp checks --tests ...::test_flash_uploads_a_short_reference_at_its_short_rows --base 408bea6357c3`
+  gave "no verdict (exit 1)" on both sides (run folder `checks-compare.json`); cause not found yet.
+- Left: review lane (ponytail), `ttp slop --diff`, `ttp checks`, land 53e40f096f53 from a land branch, `landed:` note,
+  gap row, note to sulphur (never `MINIMAX_H3_AUDIO_T_SHARD=1` on 54bc1bd94258), result.json with `message`.
