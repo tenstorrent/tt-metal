@@ -518,12 +518,12 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("export PREFILL_SCALED_FP8_KV_CACHE=0;", launch)
         self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_NUM_USERS"], "1")
 
-    def test_ml4_bf16_respects_explicit_slot_override(self):
+    def test_ml4_scaled_fp8_respects_explicit_slot_override(self):
         result, records = self.run_harness(
             "mistral_large_4",
             config="sc1_4x4",
             hosts=self.SC4_HOSTS[:1],
-            extra_env={"PREFILL_SCALED_FP8_KV_CACHE": "0", "PREFILL_NUM_USERS": "2"},
+            extra_env={"PREFILL_NUM_USERS": "2"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_NUM_USERS"], "2")

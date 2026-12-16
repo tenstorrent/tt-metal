@@ -38,7 +38,7 @@ STAGE_SP_AXIS = 0
 STAGE_CUT = 35
 # The KV tokens a stage holds (user slots x window) and the chunk size its 4x4 stages ran at (the manifest's).
 MAX_SEQ_LEN = 1_064_960
-MAX_KV_TOKENS = 5 * MAX_SEQ_LEN
+MAX_SCALED_FP8_KV_TOKENS = 5 * MAX_SEQ_LEN
 MAX_CHUNK_SIZE = 2560
 
 
@@ -118,6 +118,7 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         cannot stripe; or a window, aggregate KV allocation or chunk larger than measured.
         """
         from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
         what = f"{self.name}: mesh {tuple(params.mesh_shape)} sp_axis={params.sp_axis} tp_axis={params.tp_axis}"
 
@@ -160,15 +161,18 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
 
         # The traced 35+37 pipeline with scaled FP8 KV reserved five full windows and ran 408 chunks
         # of 2,560 tokens per slot round-robin. Shorter windows can share the same aggregate budget.
+        # Keep the original one-window budget for BF16, whose rows consume more memory.
+        cache_format = self.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format)
+        budget = MAX_SCALED_FP8_KV_TOKENS if cache_format == MlaKvCacheFormat.SCALED_FP8 else MAX_SEQ_LEN
         slots = self.kv_cache_slots(params)
         if (
             params.max_seq_len > MAX_SEQ_LEN
-            or slots * params.max_seq_len > MAX_KV_TOKENS
+            or slots * params.max_seq_len > budget
             or params.chunk_size > MAX_CHUNK_SIZE
         ):
             raise ValueError(
                 f"{what}: {slots} user slot(s) x {params.max_seq_len} tokens at {params.chunk_size}-token chunks: "
-                f"measured limits are {MAX_SEQ_LEN} tokens per slot, {MAX_KV_TOKENS} KV tokens per stage "
+                f"{cache_format} limits are {MAX_SEQ_LEN} tokens per slot, {budget} KV tokens per stage "
                 f"and {MAX_CHUNK_SIZE} tokens per chunk"
             )
 

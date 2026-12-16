@@ -22,6 +22,7 @@ from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import Mistra
 from models.demos.deepseek_v3_d_p.tests.ml4_cases import manifest_env, stage_params
 from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.assemble_pipeline_binding import mgd_mesh_count
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
 TOPOLOGY = Path(__file__).parents[2] / "common" / "prefill" / "runners" / "topology_configuration"
 ONE_GALAXY_MGD = TOPOLOGY / "pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto"
@@ -97,7 +98,18 @@ def test_binding_refuses_any_stage_but_the_two_of_one_galaxy(first, count, expec
 
 
 def test_binding_accepts_more_shorter_slots_within_the_same_kv_budget():
-    get_adapter("mistral_large_4").check_binding(stage_params(num_users=10, max_seq_len=532_480))
+    get_adapter("mistral_large_4").check_binding(
+        stage_params(num_users=10, max_seq_len=532_480, sparse_kv_cache_format=MlaKvCacheFormat.SCALED_FP8)
+    )
+
+
+def test_bf16_retains_one_window_of_aggregate_capacity(expect_error):
+    adapter = get_adapter("mistral_large_4")
+    bf16 = MlaKvCacheFormat.BF16_RM
+    adapter.check_binding(stage_params(num_users=1, sparse_kv_cache_format=bf16))
+    adapter.check_binding(stage_params(num_users=2, max_seq_len=532_480, sparse_kv_cache_format=bf16))
+    with expect_error(ValueError, "1064960 KV tokens per stage"):
+        adapter.check_binding(stage_params(num_users=2, sparse_kv_cache_format=bf16))
 
 
 @pytest.mark.parametrize(
