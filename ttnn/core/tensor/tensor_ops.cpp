@@ -617,6 +617,33 @@ Tensor unchecked_reinterpret_layout(const Tensor& input_tensor, Layout target_la
     return Tensor(std::move(reinterpreted_storage));
 }
 
+Tensor unchecked_reinterpret_dtype(const Tensor& input_tensor, DataType target_dtype) {
+    TT_FATAL(!is_cpu_tensor(input_tensor), "unchecked_reinterpret_dtype takes a device tensor");
+    const auto& old_spec = input_tensor.tensor_spec();
+    const auto& old_layout = old_spec.tensor_layout();
+    TensorSpec new_spec(
+        old_spec.logical_shape(),
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+            target_dtype,
+            old_layout.get_page_config(),
+            old_layout.get_memory_config(),
+            old_spec.logical_shape(),
+            old_spec.padded_shape()));
+    const auto& source_buffer = input_tensor.device_storage().get_mesh_buffer();
+    TT_FATAL(
+        new_spec.compute_page_size_bytes() == source_buffer.page_size(),
+        "Reinterpreting a {} tensor as {} would change its page size from {} to {} bytes",
+        input_tensor.dtype(),
+        target_dtype,
+        source_buffer.page_size(),
+        new_spec.compute_page_size_bytes());
+    auto new_mesh_buffer = create_view_buffer(input_tensor, new_spec);
+    MeshTensor reinterpreted =
+        mesh_tensor_from_buffer_with_topology(std::move(*new_mesh_buffer), new_spec, input_tensor.tensor_topology());
+    DeviceStorage reinterpreted_storage(input_tensor.device_storage(), std::move(reinterpreted));
+    return Tensor(std::move(reinterpreted_storage));
+}
+
 }  // namespace ttnn
 
 namespace tt::tt_metal {

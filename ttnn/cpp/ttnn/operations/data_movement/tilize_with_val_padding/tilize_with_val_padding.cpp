@@ -55,6 +55,18 @@ MassagedTilizeVal build_ndiml_tilize_val(
                     TileReshapeMapMode::CACHE,
                     sub_core_grids);
             }
+            // An ND-sharded output's shards are laid out for the 4D shape, which a view cannot change the rank of, so
+            // the reshape redistributes them.
+            if (output.memory_config().memory_layout() == TensorMemoryLayout::ND_SHARDED) {
+                return ttnn::reshape(
+                    output,
+                    *original_shape,
+                    output_padded_shape,
+                    std::nullopt /*Memory Config*/,
+                    std::nullopt /*pad value*/,
+                    TileReshapeMapMode::CACHE,
+                    sub_core_grids);
+            }
             // The 4D output already has the requested layout (its dim 1 is dim rank-3, padding included), so only
             // the metadata changes. A reshape could take its view path, which would drop a padded dim rank-3.
             return tt::tt_metal::view(output, *original_shape, output_padded_shape);
