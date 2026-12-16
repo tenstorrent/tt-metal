@@ -636,13 +636,14 @@ FORCE_INLINE bool send(
         while (internal_::eth_txq_is_busy(sender_txq_id)) {
         }
     }
+    // Bounded by the packets sent before this one: the count was read before this packet is announced.
+    completions = credits_since(reported, completed, sent);
     // The remote router's packets-received register +1: after the data, on the same TX queue.
     remote_update_ptr_val<RemoteReceiverChannel<VC>::packets_received_stream, sender_txq_id>(1);
     sent++;
     if constexpr (telemetry::counts_sent) {
         telemetry::note_sent(size);
     }
-    completions = credits_since(reported, completed, sent);
     if constexpr (SenderChannel<CH>::first_level_ack) {
         acks = reported_acks;
     }
