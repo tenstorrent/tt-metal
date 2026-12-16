@@ -14,7 +14,7 @@
 #include "llrt/rtoptions.hpp"
 #include "tracy/Tracy.hpp"
 #include <tt-umd/pcie/pci_device.hpp>
-#include <tt-umd/soc_descriptor.hpp>
+#include <tt-umd/soc_arch_descriptor.hpp>
 #include <tt-umd/simulation/tt_sim_communicator.hpp>
 #include <tt-umd-workload/simulation/simulation_chip.hpp>
 
@@ -32,7 +32,7 @@ inline std::string find_simulator_soc_descriptor_path(const std::filesystem::pat
 inline tt::ARCH get_simulator_architecture(const std::filesystem::path& simulator_path) {
     const std::string soc_desc = find_simulator_soc_descriptor_path(simulator_path);
     if (!soc_desc.empty()) {
-        return umd::SocDescriptor::get_arch_from_soc_descriptor_path(soc_desc);
+        return umd::SocArchDescriptor::get_arch_from_path(soc_desc);
     }
     const std::string expected_soc_desc =
         umd::SimulationChip::get_soc_descriptor_path_from_simulator_path(simulator_path);
