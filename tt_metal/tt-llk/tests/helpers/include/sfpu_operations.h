@@ -830,9 +830,13 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     constexpr std::uint32_t RELU_MIN_INT_THRESHOLD = 5u;
 #endif
     // Integer scalar that unary_eq/unary_ne (Int32) compare against via metal
-    // calculate_comp_unary_int. Shared with the golden (golden_generators.py:
-    // _unary_comp_int_scalar); the two sides must move together.
+    // calculate_comp_unary_int. Unset means 5; test_eltwise_unary_sfpu.py sets it through
+    // SFPU_UNARY_COMP_INT_SCALAR and compares against the same value.
+#ifdef SFPU_UNARY_COMP_INT_SCALAR
+    constexpr int UNARY_COMP_INT_SCALAR = SFPU_UNARY_COMP_INT_SCALAR;
+#else
     constexpr int UNARY_COMP_INT_SCALAR = 5;
+#endif
     // Clamp/Hardtanh fp32-encoded bounds. Shared with the golden
     // (sfpu_dispatch_constants.py: CLAMP_MIN / CLAMP_MAX); the two sides must move together.
     constexpr std::uint32_t CLAMP_MIN_FP32 = 0xBF800000u; // -1.0f
@@ -1527,8 +1531,6 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     {
         // Int32 input compares against the integer scalar via metal calculate_comp_unary_int
         // (== production unary_ne_tile_int32); float input keeps the fp32 0.5 threshold path.
-        // UNARY_COMP_INT_SCALAR is shared with the golden (golden_generators.py:
-        // _unary_comp_int_scalar) — keep the two in sync.
         if (math_format == ckernel::to_underlying(DataFormat::Int32))
         {
             SFPU_UNARY_CALL(

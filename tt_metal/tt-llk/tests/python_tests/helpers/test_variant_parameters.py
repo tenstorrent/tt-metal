@@ -555,6 +555,20 @@ class SFPU_RELU_MIN_INT_THRESHOLD(TemplateParameter):
 
 
 @dataclass
+class SFPU_UNARY_COMP_INT_SCALAR(TemplateParameter):
+    """Integer scalar unary_eq/unary_ne (Int32) compare against, a signed Python int.
+
+    Emitted as a macro that sfpu_operations.h selects on with ``#ifdef``; unset means
+    the kernel's fixed 5.
+    """
+
+    scalar: int = 5
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_UNARY_COMP_INT_SCALAR {self.scalar}"
+
+
+@dataclass
 class SFPU_RELU_MAX_THRESHOLD(TemplateParameter):
     """Float threshold for relu_max, emitted as its fp32 bit pattern.
 
