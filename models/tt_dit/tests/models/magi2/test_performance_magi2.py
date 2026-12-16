@@ -28,6 +28,7 @@ from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     MESH,
     MESH_REFINER,
     PROMPT,
+    PROMPT2,
     SEED,
     check_frames,
     log_dram,
