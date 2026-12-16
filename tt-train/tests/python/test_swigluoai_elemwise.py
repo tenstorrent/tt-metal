@@ -297,7 +297,12 @@ class TestValidation:
 
     @pytest.mark.parametrize(
         "alpha,limit,message",
-        [(0.0, LIMIT, "alpha must be in"), (65.0, LIMIT, "alpha must be in"), (ALPHA, -1.0, "limit must be positive")],
+        [
+            (0.0, LIMIT, "alpha must be in"),
+            (65.0, LIMIT, "alpha must be in"),
+            (ALPHA, -1.0, "limit must be positive"),
+            (ALPHA, 8192.0, "limit must be positive and at most"),
+        ],
     )
     def test_rejects_constants_outside_their_range(self, alpha, limit, message, expect_error):
         tensor = to_device(np.zeros((1, 1, 32, 32))).get_value()

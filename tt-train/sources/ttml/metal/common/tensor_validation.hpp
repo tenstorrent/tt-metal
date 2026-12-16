@@ -71,6 +71,21 @@ inline void check_device_tensor(
     }
 }
 
+// Checks that `tensor` is stored in the default 32x32 tiles. A factory that counts tiles in units of
+// tt::constants::TILE_HEIGHT x TILE_WIDTH misplaces pages for any other tile, also when the padded shape is the same.
+inline void check_default_tiles(const ttnn::Tensor& tensor, std::string_view op, std::string_view name) {
+    const auto tile = tensor.tensor_spec().tile();
+    TT_FATAL(
+        tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH,
+        "{}: {} tiles must be {}x{}, got {}x{}",
+        op,
+        name,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        tile.get_height(),
+        tile.get_width());
+}
+
 // Checks that `tensor` is padded only up to whole tiles. Kernels that take tile counts from the padded shape and masks
 // from the logical one misplace tiles under custom padding, even when the logical shapes match.
 inline void check_tile_padding(const ttnn::Tensor& tensor, std::string_view op, std::string_view name) {

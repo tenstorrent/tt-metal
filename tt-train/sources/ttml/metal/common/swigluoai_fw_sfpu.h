@@ -9,8 +9,8 @@
 // folded into the exp's constant. The product is evaluated in fp32 registers and rounded to BF16 once.
 //
 // `Constants` gives the activation's two numbers as `static constexpr float alpha` (in [kSwigluOaiMinAlpha,
-// kSwigluOaiMaxAlpha], see glu_activation_common.hpp) and `static constexpr float limit` (positive; the bounds on
-// up + 1 in the comments below are those of a BF16 limit).
+// kSwigluOaiMaxAlpha], see glu_activation_common.hpp) and `static constexpr float limit` (positive, at most
+// kSwigluOaiMaxLimit; the bounds on up + 1 in the comments below are those of a BF16 limit).
 //
 // A NaN gate or up gives NaN. gate = -inf gives NaN, as -inf * 0 does; gate = +inf and up = +-inf are clamped.
 //
@@ -41,6 +41,9 @@ inline void calculate_swigluoai_fw() {
     static_assert(
         Constants::alpha >= kSwigluOaiMinAlpha && Constants::alpha <= kSwigluOaiMaxAlpha,
         "swigluoai: alpha is outside the range the routine's 2^64-scaled products are built for");
+    static_assert(
+        Constants::limit > 0.0f && Constants::limit <= kSwigluOaiMaxLimit,
+        "swigluoai: limit is outside the range the routine's 2^64-scaled products are built for");
     constexpr int kTile = 32;  // SFPU rows per 32x32 tile
     constexpr float limit = Constants::limit;
     // From this gate down the product is formed at 2^64 times its value (see below). The switch point is a whole
