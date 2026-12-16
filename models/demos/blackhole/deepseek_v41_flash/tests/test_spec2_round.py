@@ -85,7 +85,6 @@ def _dev_wall(md, r, reps=20, outer=3):
 @torch.no_grad()
 def test_spec2_round(mesh_device):
     from models.common.sampling import SamplingParams
-    from models.tt_transformers.demo.simple_text_demo import load_inputs
     from models.tt_transformers.tt.common import preprocess_inputs_prefill
 
     assert RP.REAL, "FD_REAL=1"
@@ -99,7 +98,9 @@ def test_spec2_round(mesh_device):
         k in spec.runners for k in KS
     ), f"runner set {list(getattr(spec, 'runners', {}))}"
     args = gen.fd_args
-    prompts, _ = load_inputs(RP.PROMPTS, B, instruct=True)
+    # (the prompt file read directly: simple_text_demo.load_inputs creates a context cache dir inside the read-only image tree)
+    rows = json.load(open(RP.PROMPTS))
+    prompts = [rows[b % len(rows)]["prompt"] for b in range(B)]
     toks, _, pos, _ = preprocess_inputs_prefill(
         prompts[:B], args.tokenizer, [args], instruct=True, max_generated_tokens=NTOK + 64, max_prefill_len=RP.MAX_CTX
     )
