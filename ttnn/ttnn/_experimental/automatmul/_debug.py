@@ -45,10 +45,10 @@ ones this package applies (the ops' arguments):
                       A / B only)
   1D_ILR_THREADS=n    C++: the request-level refine's worker count under 1D_ILCF=0 (measurement only; default
                       min(16, cores))
-  1D_ILDOOR=1         C++: ILCF2's door bound from the measured door (285773: per-read floor, DOOR_LAT 144) instead of
-                      the unloaded slot loop at DOOR_LAT 162; only with 1D_ILLATE=1 (DESIGN.md 2.42 PRV-10, 2.44; held)
-  1D_ILLATE=1         C++: DBK (a)'s in1 block = the later of one unloaded reader block (T1) and the latest row's landing
-                      behind the busiest door's block (DESIGN.md 2.44; held with 1D_ILDOOR=1)
+  1D_ILDOOR=0         C++: ILCF2's door bound from the unloaded slot loop at DOOR_LAT 162 instead of the measured door
+                      (285773: per-read floor, DOOR_LAT 144; default since PRVA, DESIGN.md 2.42 PRV-10, 2.44; A / B only)
+  1D_ILLATE=0         C++: DBK (a)'s in1 block = one unloaded reader block (T1) instead of the later of T1 and the latest
+                      row's landing behind the busiest door's block (DESIGN.md 2.44; A / B only)
   2D_RESP=1           C++: the 2D in1 block read also bounded by its busiest response link's flits on the die's
                       routes (DESIGN.md 2.45 PRV-2; held off until its pick moves are measured)
   2D_QPATH=1          C++: the 2D in1 issue pacing (IN1_PACED) from each request path's queue, NIU_Q + (DOOR_RD +

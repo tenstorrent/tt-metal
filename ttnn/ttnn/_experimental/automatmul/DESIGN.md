@@ -8296,8 +8296,8 @@ landed and 1D_ILDOOR stays off. This records why, and what the data says the mis
 **PRVA (2026-12-16, branch `tcheda/automatmul-prva`): the latest row's landing in DBK (a)'s chains; ILDOOR with it.**
 Tools: `qwen38-mm-bw/fp_model/prva/` (`device/`: the zone patch and job scripts; the offline harness is prv2's with
 `dbg3_patch.py`, which also prints IL0's closed-form terms, and `ilan3.py`, which reprices every measured il record plus
-the seven §2.44 configs at their stamped clocks). **Status (PRVA close, 2026-12-16): held behind
-`1D_ILDOOR=1` + `1D_ILLATE=1` (default off) by the landing rule below; the code and the evidence stay.**
+the seven §2.44 configs at their stamped clocks). **Status (ILDOOR, 2026-12-16): `1D_ILDOOR` + `1D_ILLATE` default on
+(landed on 286026, below); `=0` turns each off (A / B only). They were held behind `=1` from PRVA close until then.**
 - **The structure of order 0 (in0r_il.cpp / mm2d_in1_sender_writer.cpp, per core).**
   - RISCV_0 issues in1 block k (posting il_go(k)) only after it has pushed block k - 1. That push follows its own NoC0
     barrier of k - 1 and the NoC1 RISC's count, and the count follows in0 block k - 1's arrival: this is edge (a).
@@ -8320,7 +8320,7 @@ the seven §2.44 configs at their stamped clocks). **Status (PRVA close, 2026-12
     S1(j) = S0(j - 1) + Λ, and the drain.
   - No new constant: IL_ISS0, IL_RT and Rb already exist.
   - Debug hooks `1D_ILLATE=1` (Λ) and `1D_ILDOOR=1` (the measured door); both on together, never ILDOOR alone.
-    They were default on in fad0c8f3fc6..249c1d79abc and are held since (below).
+    They were default on in fad0c8f3fc6..249c1d79abc, held from then, and default on again since ILDOOR (286026, below).
 - **Offline (stamped clocks, us; old = the default before this change, new = ILDOOR + the latest row's landing, DBK-1's
   tail kept):**
 
@@ -8440,8 +8440,16 @@ the seven §2.44 configs at their stamped clocks). **Status (PRVA close, 2026-12
   holds them: `1D_ILDOOR` and `1D_ILLATE` are default off (249c1d79abc + this change), picks and prices equal
   1ab15d57b4d's. Λ alone (ILDOOR off) moves no pick and no il statistic (one price by 0.2 %). To land them: 286026's
   Galaxy move measured <= 2/20 and <= tt, and an il accuracy at least neutral, i.e. the share-starved landing priced.
-- **Galaxy result (286026, waiting on 285976).** Pending. It must show 3/16 1x3 at or below 2/20 1x2. Analyse with
-  `prva_an.py out_286026`.
+- **Galaxy result (286026, bh-glx-110-a09u14 chip 0, AICLK settled 1337-1343 MHz) and the decision (landed,
+  branch `tcheda/automatmul-ildoor`).** q27_inproj_p128 in place, sustained us (runs a / b / c): 2/20 1x2 54.240 /
+  54.290 / 54.288; 2/32 1x2 54.879 / 54.845 / 54.871; 3/16 1x3 54.197 / 54.312 / 54.197. 3/16 vs 2/20: -0.09 us
+  (-0.17 %), inside the run spread (0.05-0.12 us), a tie; 2/32 is +1.1 % (the move ILDOOR alone made, slower, as in
+  285764). tt (job B 285960, same chip 0x3ffb, `1d_in0 g12x3 ibw8 pcn4`, full[win].sust at 1.30 GHz): 65.978 / 65.956,
+  so 3/16 is 0.82x tt. Every pick move is measured not slower (QB2 0.918, Galaxy il_head 0.994, Galaxy q27_inproj a
+  tie) and the il rms change (+0.001 / +0.002) is within noise, so by the landing rule `1D_ILDOOR` and `1D_ILLATE` are
+  default on (b2409a27bcf's code hunk reverted). The deep il-bound loss of §4 PRV-1 (the share-starved landing) stays
+  open and unpriced. 286026's zones (`prva_an.py`): the kernel spans are 65760 / 66911 / 67052 cycles for 2/20 / 2/32 /
+  3/16.
 
 ### 2.45 The 2D in-place read's response links and the per-path request queue (PRVB, 2026-12-16)
 
