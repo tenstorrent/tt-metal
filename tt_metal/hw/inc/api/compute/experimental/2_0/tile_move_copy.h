@@ -45,6 +45,14 @@ constexpr void copy_check() {
         !direct || llk_direct_path_format<Format, is_fp32_dest_acc_en>(),
         "copy_direct_to_dest: unpack-to-Dest takes only a 32-bit register format (Blackhole: Float32 at fp32 Dest, "
         "Int32, UInt32; Quasar: Float32 at a 32-bit Dest); use copy_src_to_dest_*.");
+#ifdef ARCH_QUASAR
+    // tile_regs_borrow<MATH, UNPACK> is a no-op unless the kernel unpacks to Dest, so the caller's borrow would not
+    // sync the unpacker's Dest writes.
+    static_assert(
+        !direct || UnpackToDestEn,
+        "copy_direct_to_dest (Quasar): the kernel must unpack to Dest: give the source DFB UnpackMode::UnpackToDest "
+        "on the host.");
+#endif
 }
 
 template <bool direct, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
@@ -136,8 +144,13 @@ ALWI void copy_src_to_dest_init(
  *
  * Blackhole: only a 32-bit register format: Float32 at fp32 Dest, Int32, UInt32 (compile-time checked).
  * Quasar: the unpacker writes Dest through the UNP_DEST MOP; no math side. Float32 at a 32-bit Dest only
- * (static_assert); full 32x32 tiles only; no transpose. Re-init when another op ran in between (Quasar rule). No
- * uninit. For any other format use copy_src_to_dest_init.
+ * (static_assert); full 32x32 tiles only; no transpose. The source DFB must be UnpackMode::UnpackToDest on the host
+ * (static_assert on UnpackToDestEn). Re-init when another op ran in between (Quasar rule). No uninit. For any other
+ * format use copy_src_to_dest_init.
+ *
+ * The copies do not borrow Dest. The caller must wrap them in ONE tile_regs_borrow<DstClient::MATH,
+ * DstClient::UNPACK>() / tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole), then run
+ * any math on Dest (e.g. transpose_dest) after the return.
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
@@ -179,9 +192,10 @@ ALWI void copy_src_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t iti
 
 // clang-format off
 /**
- * Id-free datacopy, direct path. Unpacks tile `itile` of `src` straight into DST. Quasar: UNPACK borrows the Dest
- * section from MATH for the tile. Requires copy_direct_to_dest_init, and the DST register to be acquired
- * (tile_regs_acquire).
+ * Id-free datacopy, direct path. Unpacks tile `itile` of `src` straight into DST. Requires copy_direct_to_dest_init,
+ * and the DST register to be acquired (tile_regs_acquire). The copy itself does not borrow: the caller must wrap the
+ * copies in ONE tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() / tile_regs_return<DstClient::MATH,
+ * DstClient::UNPACK>() pair (a no-op on Blackhole).
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
@@ -230,7 +244,9 @@ ALWI void copy_src_to_dest_block(
  * Id-free block datacopy, direct path, of a ct_dim x rt_dim block: source tile start_in_tile_index + i is unpacked
  * straight into DST slot start_dst_tile_index + i. Loop form of copy_direct_to_dest_tile. Requires
  * copy_direct_to_dest_init. Quasar: the block must fit one Dest section (static_assert). No tails: the block divides
- * the full dim, so every block op covers the same tile count.
+ * the full dim, so every block op covers the same tile count. The copy itself does not borrow: the caller must wrap
+ * the block in ONE tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() / tile_regs_return<DstClient::MATH,
+ * DstClient::UNPACK>() pair (a no-op on Blackhole).
  *
  * | Param Type | Name                 | Description                                 | Type       | Valid Range | Required |
  * |------------|----------------------|---------------------------------------------|------------|-------------|----------|

@@ -7,7 +7,7 @@
 // width) and, at 32-bit Dest, Float32 L1 (fp32in: unpack-to-dest, all 32 bits). Checked bit-exact against the input;
 // outputs start as a sentinel. Test names: <S>_<sync>_<dest>, e.g. S3_full_fp32, S3_half_fp32in.
 // _lta: S2 with in/out as resident L1 tensors read through LocalTensorAccessor (no DFBs, no DM kernels), per L1
-// format; the Dest sync is the same as the DFB runs, so SyncHalf only.
+// format; the Dest sync is the same as the DFB runs, so SyncHalf only. Float32 _lta (fp32in) is Blackhole-only.
 // T_<rd><ci>_<co><wr>_r<R>c<C>w<W>: a DFB topology, Float16_b, SyncHalf, 16-bit Dest, 64 tiles, blocks of 4. R DM
 // readers -> in -> C compute threads -> out -> W DM writers; <rd><ci> are the in DFB's producer / consumer patterns and
 // <co><wr> the out DFB's (S = STRIDED, B = BLOCKED, A = ALL). 1:N, N:1 and N:M thread counts on every pairing.
@@ -108,7 +108,7 @@ std::vector<CopyCase> copy_cases() {
     }
     cases.push_back({2, false, false, false, true});
     cases.push_back({2, false, true, false, true});
-    cases.push_back({2, false, true, true, true});
+    // No Float32 _lta on Quasar: unpack-to-Dest needs a DFB marked UnpackMode::UnpackToDest (see bh_copy_cases).
     // Readers + writers <= 6 DM threads, ALL consumers <= 4.
     constexpr std::uint8_t TOPOS[][3] = {
         {1, 2, 1}, {1, 4, 1}, {2, 1, 1}, {2, 1, 2}, {4, 1, 2}, {2, 2, 2}, {2, 4, 2}, {4, 2, 2}};
@@ -134,6 +134,9 @@ std::vector<CopyCase> bh_copy_cases() {
             cases.push_back(c);
         }
     }
+    // Float32 through LocalTensorAccessor: Blackhole only. On Quasar the caller's Dest borrow works only when the
+    // kernel unpacks to Dest (UnpackToDestEn), which the host sets per DFB, and an LTA operand has no DFB.
+    cases.push_back({2, false, true, true, true});
     return cases;
 }
 

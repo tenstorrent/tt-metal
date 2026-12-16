@@ -6,8 +6,8 @@
 // id-free 2.0 compute API. Every op init runs before its op, every Dest use is a legacy tile_regs_acquire / commit /
 // wait / release section, and the copy/pack TDMA sits between each wait/reserve and its pop/push.
 //
-// The copy path: copy_direct_to_dest_* (unpack-to-dest) for a Float32 input at 32-bit Dest, copy_src_to_dest_*
-// (FPU datacopy) otherwise.
+// The copy path: copy_direct_to_dest_* (unpack-to-dest, under one tile_regs_borrow per block) for a Float32 input at
+// 32-bit Dest, copy_src_to_dest_* (FPU datacopy) otherwise.
 // Compile-time args: num_tiles (per compute thread), tiles_per_section (the most tiles per section; each run uses the
 // <B, 1> block forms with B the largest divisor of its tile count that fits, so the block divides the full dim), mode:
 // 0 = one run, 6 = three runs of 3, 5, 3 sections, re-init between, 7 = two DFB pairs (in0 -> out0 then in1 -> out1,
@@ -55,7 +55,10 @@ void copy_init(In in) {
 template <std::uint32_t N, typename In>
 void copy_block(In in, std::uint32_t start_itile) {
     if constexpr (DIRECT<In>) {
+        // One Dest loan for the whole block; the copies do not borrow.
+        ckernel::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
         ex::copy_direct_to_dest_block<N, 1>(in, start_itile);
+        ckernel::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
     } else {
         ex::copy_src_to_dest_block<N, 1>(in, start_itile);
     }

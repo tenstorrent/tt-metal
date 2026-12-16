@@ -12,7 +12,6 @@
 #include "experimental/2_0/llk_hw_configure.h"
 #include "llk_unpack_unary_operand.h"
 #include "llk_unpack_unary_operand_to_dest.h"
-#include "llk_dest_borrow.h"
 
 /**
  * @brief Init for unpacking one operand: Unp0 descriptor at `l1_base`, register formats, MOP. To SrcA (one-tile MOP)
@@ -65,7 +64,8 @@ __attribute__((noinline)) void llk_unpack_A_init(
 
 /**
  * @brief Unpack L1 tile `l1_tile` (relative to the init's base) into SrcA, or with unpack_to_dest into Dest tile
- * `dst_index`; the to-Dest path borrows the Dest section from MATH for the tile.
+ * `dst_index`. The to-Dest path does not borrow Dest: the caller holds one tile_regs_borrow<MATH, UNPACK> around the
+ * whole block.
  */
 template <
     ckernel::experimental::LLKMemDescriptor DESC,
@@ -82,9 +82,7 @@ inline void llk_unpack_A(const std::uint32_t l1_tile, [[maybe_unused]] const std
              ckernel::trisc::
                  get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, ckernel::trisc::DstTileShape::Tile32x32>()),
             "copy: Dest tile exceeds the Dest section");
-        _llk_tile_regs_borrow_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
         _llk_unpack_unary_operand_to_dest_tile_(l1_tile, dst_index);
-        _llk_tile_regs_return_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
     } else {
         _llk_unpack_unary_operand_<p_unpacr::UNP_A>(l1_tile, DESC.shape);
     }

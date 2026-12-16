@@ -10,7 +10,6 @@
 
 #include "experimental/2_0/llk_hw_configure.h"
 #include "llk_math_eltwise_unary_datacopy.h"
-#include "llk_dest_borrow.h"
 
 /**
  * @brief Init for SrcA -> Dest datacopy of one tile of shape DESC.shape (ALU formats + MOP). A Float32 operand at a
@@ -41,8 +40,8 @@ template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en
 inline void llk_math_eltwise_unary_datacopy_zero_flag_init() {}
 
 /**
- * @brief Copy the SrcA tile into Dest tile `dst_index`. With unpack_to_dest the unpacker writes Dest: math only lends
- * it the Dest section for the tile.
+ * @brief Copy the SrcA tile into Dest tile `dst_index`. With unpack_to_dest the unpacker writes Dest and math does
+ * nothing: the caller lends Dest with one tile_regs_borrow<MATH, UNPACK> around the whole block.
  */
 template <
     ckernel::experimental::LLKMemDescriptor DESC,
@@ -52,15 +51,12 @@ template <
     bool unpack_to_dest = false,
     bool acc_to_dest = false>
 inline void llk_math_eltwise_unary_datacopy(const std::uint32_t dst_index) {
-    if constexpr (unpack_to_dest) {
-        _llk_tile_regs_borrow_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
-        _llk_tile_regs_return_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
-    } else {
-        LLK_ASSERT(
-            (dst_index <
-             ckernel::trisc::
-                 get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, ckernel::trisc::DstTileShape::Tile32x32>()),
-            "datacopy: Dest tile exceeds the Dest section");
+    LLK_ASSERT(
+        (dst_index <
+         ckernel::trisc::
+             get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, ckernel::trisc::DstTileShape::Tile32x32>()),
+        "datacopy: Dest tile exceeds the Dest section");
+    if constexpr (!unpack_to_dest) {
         _llk_math_eltwise_unary_datacopy_(dst_index);
     }
 }
