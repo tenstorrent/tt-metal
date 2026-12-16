@@ -18,7 +18,7 @@
 #     its MGD, or TT_INTER_DOMAIN_ROUTING_PLANES_<domain 0 or 1>=<planes>.
 #   VC1 pass-through is selected by the fabric builder when an MGD's meshes are more than one inter-mesh hop apart
 #     (the quad descriptors). Export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH to force it on a shorter graph.
-# TEST selects a case of InterDomain, or with its suite one of another, e.g. TEST=InterDomainCleanup.CleanupIdle.
+# TEST selects a case of InterDomain, or with its suite one of another, e.g. TEST=InterDomainCleanup.WorkerKeepsItsConnection.
 # Cleanup tests require one process per domain, all on this host; they number the domains 1 (A) and 2 (B).
 # TT_INTER_DOMAIN_FAILED_ID selects the simulated failed domain (default 2).
 # A successful run requires both domains to execute at least one test and pass every selected test.

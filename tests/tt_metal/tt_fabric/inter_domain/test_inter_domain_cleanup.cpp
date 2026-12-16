@@ -296,6 +296,7 @@ public:
         return out;
     }
 
+    // Connects this host's ends of the cables in order and waits for the peer on each within timeout.
     void connect_all(
         const std::vector<size_t>& cables, std::chrono::milliseconds timeout = std::chrono::seconds(30)) const {
         for (size_t i : cables) {
@@ -356,6 +357,7 @@ public:
         return is_failed() ? n : theirs;
     }
 
+    // Sends PAUSE or RUN to all named routers and waits up to five seconds for them to reach that state.
     void set_routers(const std::vector<size_t>& cables, RouterCommand command) const {
         FabricCommandInterface routers(MetalContext::instance().get_control_plane());
         for (size_t i : cables) {
@@ -372,6 +374,7 @@ public:
         }
     }
 
+    // Polls the port until done accepts its control block, or returns an empty result at kFinishDeadline.
     template <typename Done>
     std::optional<InterDomainRouterControl> control_when(const InterDomainPort& port, Done done) const {
         const auto deadline = Clock::now() + kFinishDeadline;
@@ -422,6 +425,7 @@ public:
         }
     }
 
+    // The initialized per-chip request gates on this mesh, in ASIC id order.
     std::vector<InterDomainRequestHandler> handlers() const {
         std::vector<InterDomainRequestHandler> out;
         for (const auto& [_, handler] : handler_of) {
@@ -459,11 +463,11 @@ public:
                 std::vector<uint32_t> zeros((kHoldOffset + 8 - kProgressOffset) / 4, 0);
                 tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kProgressOffset, zeros);
             }
-            if (requests.count != 0) {
-                std::vector<uint32_t> data(requests.count * kSenderBytes / 4);
-                for (uint32_t w = 0; w < data.size(); ++w) {
-                    data[w] = pattern(id, asic, batch, w % (kSenderBytes / 4));
-                }
+            std::vector<uint32_t> data(requests.count * kSenderBytes / 4);
+            for (uint32_t w = 0; w < data.size(); ++w) {
+                data[w] = pattern(id, asic, batch, w % (kSenderBytes / 4));
+            }
+            if (!data.empty()) {
                 tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kSrcOffset, data);
             }
             Program program = CreateProgram();
@@ -533,6 +537,7 @@ public:
         return started;
     }
 
+    // Waits up to within for the latest enqueued run. Call after start_senders.
     bool finished_within(std::chrono::seconds within) const {
         return finish.wait_for(within) == std::future_status::ready;
     }
