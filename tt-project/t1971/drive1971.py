@@ -109,7 +109,10 @@ def frames_for(seconds):
 assert [frames_for(s) for s in (5, 6, 10, 15)] == [124, 158, 243, 362]
 
 
-def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extra=None):
+ABA = ("off", "on", "off2")  # both orders in one job (steer 08:42 PST 12-16): on beside the off block before and after it
+
+
+def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extra=None, sides=("off", "on")):
     """pk: MINIMAX_H3_PROMPT_KEYFRAMES as serving's request_env sends it for mode h3-10eros-max (h3.py:949)."""
     return {
         "name": name,
@@ -121,6 +124,7 @@ def _cell(name, seconds, recipe, req, pk, pair=True, rounds=1, export=True, extr
         "pair": pair,
         "rounds": rounds,
         "export": export,
+        "sides": tuple(sides),
         "extra": dict(extra or {}),
     }
 
@@ -139,15 +143,28 @@ JOBS = {
         _cell("tx10", 10, "l83", "tx", "1", extra=DENSE),
         _cell("ef10", 10, "e31", "fl", "1", pair=False, export=False),  # quality 'fast'
     ],
-    "j3": [_cell("fl5", 5, "l83", "fl", "1"), _cell("st5", 5, "l83", "st", "0"), _cell("tx5", 5, "l83", "tx", "1")],
-    "j4": [_cell("fl6", 6, "l83", "fl", "1"), _cell("st6", 6, "l83", "st", "0"), _cell("fl15", 15, "l83", "fl", "1")],
+    "j3": [
+        _cell("fl5", 5, "l83", "fl", "1", sides=ABA),
+        _cell("st5", 5, "l83", "st", "0", sides=ABA),
+        _cell("tx5", 5, "l83", "tx", "1", sides=ABA),
+    ],
+    "j4": [
+        _cell("fl6", 6, "l83", "fl", "1", sides=ABA),
+        _cell("st6", 6, "l83", "st", "0", sides=ABA),
+        _cell("fl15", 15, "l83", "fl", "1", sides=ABA),
+    ],
     # 4 forwards (the picker's 4): serving sends keyframes on for every kind (its text-only sizes list 8 only)
     "j5": [
-        _cell("fl10p4", 10, "l43", "fl", "1"),
-        _cell("st10p4", 10, "l43", "st", "1"),
-        _cell("tx10p4", 10, "l43", "tx", "1"),
-        _cell("fl5p4", 5, "l43", "fl", "1"),
-        _cell("st5p4", 5, "l43", "st", "1"),
+        _cell("fl10p4", 10, "l43", "fl", "1", sides=ABA),
+        _cell("st10p4", 10, "l43", "st", "1", sides=ABA),
+        _cell("tx10p4", 10, "l43", "tx", "1", sides=ABA),
+        _cell("fl5p4", 5, "l43", "fl", "1", sides=ABA),
+        _cell("st5p4", 5, "l43", "st", "1", sides=ABA),
+    ],
+    # j2 (job 072) ran st10 and tx10 switch off first: the same two cells switch on first, seconds only
+    "j6": [
+        _cell("st10r", 10, "l83", "st", "0", export=False, sides=("on", "off")),
+        _cell("tx10r", 10, "l83", "tx", "1", export=False, extra=DENSE, sides=("on", "off")),
     ],
 }
 
@@ -178,7 +195,7 @@ def order(cell, first):
     """The cell's clips, fasth3_ab.plan()'s order: each block behind one untimed clip, WARM0 at a process's start.
     A timed clip's pictures are its round's and seed's, the same in both blocks of a pair; an untimed clip has
     pictures of its own."""
-    blocks = [f"{cell['name']}-{s}" for s in ("off", "on")] if cell["pair"] else [cell["name"]]
+    blocks = [f"{cell['name']}-{s}" for s in cell["sides"]] if cell["pair"] else [cell["name"]]
     stages = RECIPES[cell["recipe"]]["stages"]
     out, timed_in = [], {}
     for clip in fasth3_ab.plan({b: stages for b in blocks}, SEEDS, reps=cell["rounds"])[
@@ -193,7 +210,7 @@ def order(cell, first):
                 "side": clip["arm"].rsplit("-", 1)[1] if cell["pair"] else "one",
                 "round": rnd,
                 "shift": 10 * rnd + clip["seed"] - 41 if timed else 100 + len(out),
-                "export": bool(timed and rnd == 1 and cell["export"] and EXPORT),
+                "export": bool(timed and rnd == 1 and cell["export"] and EXPORT and not clip["arm"].endswith("2")),
             }
         )
     return out
