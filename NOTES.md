@@ -148,3 +148,56 @@ Candidate C (learned upscale) closed: task 1355's trace A/B measured no gain (0.
    ponytail lane, `ttp push --detach`, `ttp note "landed: ..."`, `bin/fasth3-gap-row`.
 2. result.json with the table. Follow-ups: G (start noise off the main thread, est. up to 0.098 s,
    byte-identical, A/B on blx04), B (LCM step on the device, est. 0.2-0.3 s, not byte-identical).
+
+## Landing state (04:15 PST)
+
+Land worktree `/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1954-land`, branch `ttp/t1954-land`, head
+30858a50f7c5 = 69838b46eec4 cherry-picked onto origin/ltx-rt 408bea6357c3 (same 3 code files; the device job's
+tree had the same models/ files). Ponytail lane: pass on 30858a50f7c5 (`ponytail.json` in run 7846; one note:
+the unit test checks the scheduler, the device A/B covers the pipeline's video-then-audio order).
+`ttp checks --tests <file> --base origin/ltx-rt` gives no verdict in this project ("no plain local pytest check
+of the project holds the named tests"): the new test file ran on the box's host cores, 43 passed 1 skipped.
+Plain `ttp push` refuses until `ttp checks` passed on the head in that worktree.
+Chain detached as `t1954-land` (`tt-project/t1954/land1954.sh`): `ttp checks --target origin/ltx-rt`, `ttp push`,
+the landed note, `fasth3-gap-row beyond-list 0.03 <sha> 1954`. One line a step in
+`/home/smarton/fasth3/data/t1954/land.log`; rc file `state/runs/7846/t1954-land.rc`.
+
+At the wake: read land.log's last lines. `landed <sha>`: write result.json `done` with the message below (put the
+sha's link in row 3), `no_push`, then `git worktree remove` the land worktree and delete branch `ttp/t1954-land`.
+Checks failed: read `state/runs/7846/t1954-land.log`, fix, rerun the chain. Push refused outside a run: run
+`ttp push --detach` in the land worktree and wait on its `--result` probe.
+
+## Final message (draft; fill the landed commit)
+
+ErosMax plain fast first + last, 10 s 1344x768 (3 small forwards + learned upscale + 2 full, rung 79872): what
+is left to 8.0 s.
+
+Clip time now: 8.45 s on the device (mean of 6 timed clips on yyz2-c21u08; not clean: 1-minute load 7.7 at the
+start, 9.5 at the end, 4 of 12 timed clips clean; chip clock 1350 MHz). Gap to 8.0 s: about 0.45 s (to the
+older 3.7 s: about 4.75 s).
+
+| # | cut | seconds a clip | quality rows | state |
+|---|---|---|---|---|
+| 1 | LCM step on the device: no read-back of the velocity and no re-upload of the latents on the 3 non-last steps | estimated 0.2-0.3 (profile: uploads 0.182 + step arithmetic 0.112) | not byte-identical: needs the verdict and background lines and a sheet | open, follow-up |
+| 2 | The request's start noise drawn in a host thread beside the text encode | estimated up to 0.098 (profile: 0.032 + 0.066 on the main thread) | byte-identical if the draw order is kept | open, follow-up; its A/B job goes to blx04 |
+| 3 | The LCM step's noise drawn while the device computes the forward | measured 0.035 (clip 8.483 -> 8.448), 0.029 on the denoise, 0.045 on the three steps it touches | picture and sound byte-identical on 6 of 6 pairs (seeds 42-44, two rounds) | landed: COMMIT |
+| 4 | Learned upscale (0.39-0.45 s) | 0 | - | closed: task #1355's A/B measured no gain (0.322 -> 0.337 s) |
+| 5 | Stage set-ups, decode (1.19 s), encodes (0.53 s) | none found | - | needed uploads or device time |
+
+Cut 3 is under my own 0.05 s line. I landed it under message id 3135: one small byte-identical commit that a
+revert undoes. Cuts 1 to 3 together give about 8.1 s; the rest of the gap is device time (forwards and decode),
+which no host cut here reaches.
+
+reconcile (A/B job, in-line arm, means): steps 0.885 + 0.743 + 0.656 + 2.451 + 1.917 = 6.652 (denoise 6.653);
+encodes 0.533 + denoise 6.653 + audio 0.059 + decode 1.191 = 8.436; clip 8.483; outside the stages 0.047.
+Profile job (seed 43, timers on, load 17-25): the parts I timed sum to 8.91 s against 8.87 s on the wall;
+0.04 s is counted twice between nested host timers and I did not locate it.
+
+ab-check: learned upscale beside task #1355 (no gain there, none claimed here). The noise-draw bucket of the
+profile is 0.065 s a clip, my A/B gives 0.029-0.045 s: within the pairs' spread on a loaded box (-0.06 to
++0.11 s a pair), under 20 ms a step apart. No earlier A/B on record for the LCM step's host part or the start
+noise. Host timers cost under 1 ms a clip; the streaming profiler was not run (no profiler build on the box).
+
+Rows: `/home/smarton/fasth3/data/t1954/out/p1/` (profile), `/home/smarton/fasth3/data/t1954/out/a1/rows.jsonl`
+(A/B, 17 clip rows, clips and key planes beside it). No sheet: the landed cut is byte-identical.
+Device jobs: 2 of the 4 planned (135 s + 263 s) on yyz2-c21u08; my folder there is removed.
