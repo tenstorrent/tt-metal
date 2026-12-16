@@ -5,7 +5,7 @@
 #pragma once
 
 // The plan rule of the codegen conv2d (plan_of and the plan rules it calls). It decides which design a call gets and
-// every field of its plan: the base design (regimes WS2D, BAND, UNBAND, TAPS: PlanKind::Base), PADGRID
+// every field of its plan: the base design (regimes WS2D, BAND, UNBAND, TAPS and its spans: PlanKind::Base), PADGRID
 // (PlanKind::Pad, with STAIR), PLANES (PlanKind::Planes, with its wave), NEO_CHANNELS (PlanKind::NeoChannels, with its
 // head-first wave) and KSPLIT (PlanKind::Ksplit: its K groups, the K slice's geometry and the call's own). Each
 // design's program is built by its factory (conv2d_codegen_program_factory.cpp, conv2d_codegen_padgrid.cpp,
@@ -106,6 +106,10 @@ struct Geometry {
     std::vector<std::pair<i64, i64>> in_shard_cores;
     bool in_shards_by_plan = false;
     bool taps_regime = false;
+    // TAPS with spans (conv2d_taps_spans.hpp): a unit whose tile-rows each lie in one output row is gathered as the
+    // spans of its window rows and multiplied with the window's dense K tiles; any other unit as TAPS gathers it, with
+    // the padded taps. The prepared weight holds both: the dense K tiles (span_tiles), then the padded taps.
+    bool spans_regime = false;
 
     bool banded() const;
     bool unband() const { return tiled; }
@@ -118,6 +122,11 @@ struct Geometry {
     i64 stick_bytes() const { return c_in * elem_bytes; }
     i64 stick_faces() const;
     i64 entry_slack_bytes() const;
+    // TAPS with spans: the dense K tiles of the window (0 without spans), the share of the units gathered as spans,
+    // and the K tiles a tile-row is multiplied with on average (k_t() without spans).
+    i64 span_tiles() const;
+    double span_share() const;
+    double product_tiles() const;
     double window_tiles() const;
     i64 gather_reads() const;
     double gather_runs() const;

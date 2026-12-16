@@ -164,6 +164,7 @@ void bind_conv2d_route(nb::module_& mod) {
                     result["out_dram"] = plan.out_dram;
                     result["weight_mcast"] = plan.weight_mcast;
                     result["taps_regime"] = plan.geo.taps_regime;
+                    result["spans_regime"] = plan.geo.spans_regime;
                     result["host_upload"] = plan.geo.host_upload == cg::HostUpload::L1Shards ? "l1_shards"
                                             : plan.geo.host_upload == cg::HostUpload::Dram   ? "dram"
                                                                                              : "";

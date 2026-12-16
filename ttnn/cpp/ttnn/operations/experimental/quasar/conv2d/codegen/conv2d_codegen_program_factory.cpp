@@ -351,6 +351,21 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     const bool band_chunk = plan.band_chunked() && page_pitch == geo.stick_bytes();
     const bool rotated = plan.rounds_rotated();
     const bool pad_skip = rotated && (plan.out_shadow() || plan.out_in_place());
+    // TAPS with spans: the reader and the NEOs take a cluster's units in the same order and tell by one rule
+    // (conv2d_taps_spans.hpp) which of them are gathered as spans; a span is one read from sticks that lie back to
+    // back.
+    const bool spans = geo.spans_regime;
+    if (spans) {
+        TT_FATAL(
+            geo.taps_regime && plan.mb2() && !rotated && !unband && page_pitch == geo.stick_bytes(),
+            "conv2d codegen: spans need the TAPS unit ({}, {}), rounds in order ({}) and sticks back to back ({} B "
+            "apart, {} B each)",
+            geo.taps_regime,
+            plan.mb2(),
+            !rotated,
+            page_pitch,
+            geo.stick_bytes());
+    }
 
     KernelSpec reader{
         .unique_id = tt::tt_metal::KernelSpecName{"reader"},
@@ -366,6 +381,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     reader.compiler_options.defines = defines_of({
         {"CONV2D_MB2", plan.mb2() && geo.row_entries() > 1},
         {"CONV2D_TAPS", geo.taps_regime},
+        {"CONV2D_SPANS", spans},
         {"CONV2D_ROT", rotated},
         {"CONV2D_PAD_SKIP", pad_skip},
         {"CONV2D_LEAN", lean},
@@ -560,6 +576,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
              {"CONV2D_MB2", plan.mb2()},
              {"CONV2D_MB2_ONE", plan.mb2() && geo.row_entries() == 1},
              {"CONV2D_TAPS", geo.taps_regime},
+             {"CONV2D_SPANS", spans},
              {"CONV2D_WINDOW_IN_PLACE", window_in_place},
              {"CONV2D_WMC_PADS", !pads.empty()}});
         compute.compiler_options.defines = defines_of(flags);
@@ -602,6 +619,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     if (geo.taps_regime) {
         set_args(compute.compile_time_args, {{"window_row_faces", geo.stick_faces()}});
     }
+    if (spans) {
+        set_args(
+            compute.compile_time_args,
+            {{"kernel_w", geo.kw}, {"in_c", geo.c_in}, {"out_w", geo.w_out}, {"out_positions", geo.m()}});
+    }
     const std::vector<std::pair<std::string, i64>> window_ring_ct = {
         {"window_ring_rows", plan.window_rows_entries()}, {"neo_tile_rows", plan.neo_tile_rows()}};
     if (window_in_place) {
@@ -610,6 +632,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         compute.runtime_arg_schema.runtime_arg_names = {"window_rows"};
     } else {
         compute.runtime_arg_schema.runtime_arg_names = {"num_rounds", "band_rows"};
+    }
+    if (spans) {
+        compute.runtime_arg_schema.runtime_arg_names.push_back("round_start");
     }
     if (shares_arg) {
         compute.runtime_arg_schema.runtime_arg_names.push_back("wmc_shares");
@@ -739,6 +764,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         } else {
             c["num_rounds"][core] = u32(a.num_rounds);
             c["band_rows"][core] = u32(a.band_rows);
+        }
+        if (spans) {
+            c["round_start"][core] = u32(a.round_start);
         }
         if (out_shadow) {
             c["col_start"][core] = u32(a.col_start);

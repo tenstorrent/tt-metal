@@ -480,6 +480,9 @@ SHAPE_CASES = {
     # rectangle of the grid (the wave through the pipe).
     "slots_3x3_32_256_28": (_resnet(28, 28, 32, 256, (3, 3), (1, 1), (1, 1), n=2), "Pad"),
     "slots_3x3_32_64_28": (_resnet(28, 28, 32, 64, (3, 3), (1, 1), (1, 1), n=8), "Pad"),
+    # TAPS with spans, a small folded stem: output rows of three and a half tile-rows, so units gathered as spans and
+    # units with a tile-row that crosses to the next output row, and a last tile-row of sixteen positions.
+    "spans_4x4_16_64_12x115": (_resnet(12, 115, 16, 64, (4, 4), n=1), "Base"),
 }
 ALL_CASES = {**CASES, **GRID_CASES, **SHAPE_CASES}
 
@@ -752,6 +755,7 @@ def test_routed_call_gives_the_convolution(device, name):
 CACHE_CASES = [
     "resnet50_layer3_conv2_full",
     "yolov8l_1x1_768_128_80",  # the base design with its window in place: the ring is the new input's shard
+    "spans_4x4_16_64_12x115",  # the base design's TAPS with spans
     "resnet50_layer2_conv2_full",
     "slots_3x3_32_256_28",
     "resnet50_layer3_conv1_b16",
@@ -813,9 +817,10 @@ def test_force_native_is_the_native_op(device):
 
 
 @quasar_only
-@pytest.mark.parametrize("name", ["resnet50_layer3_conv2_full", "yolov8l_1x1_1280_512_20"])
+@pytest.mark.parametrize("name", ["resnet50_layer3_conv2_full", "yolov8l_1x1_1280_512_20", "spans_4x4_16_64_12x115"])
 def test_returned_weights_and_bias_round_trip(device, name):
-    """The prepared weight and bias a routed call returns, passed back in, give the same output on the codegen path."""
+    """The prepared weight and bias a routed call returns, passed back in, give the same output on the codegen path
+    (the last call's weight holds the window twice, as dense K tiles and as padded taps: its rows tell the form)."""
     arguments, *_ = build(name, device)
     first, _, (weight, bias) = ttnn.experimental.quasar.conv2d(**arguments)
     arguments, *_ = build(name, device)
@@ -950,6 +955,7 @@ EXPECTED_PLANS = {
         "out_dram": False,
         "weight_mcast": True,
         "taps_regime": True,
+        "spans_regime": True,
         "host_upload": "",
         "in_shard_rows": 8464,
         "window_in_place": False,
@@ -1834,6 +1840,20 @@ EXPECTED_PLANS = {
         "group_rows": 0,
         "stair": False,
         "head_wave": False,
+    },
+    "spans_4x4_16_64_12x115": {
+        "design": "Plan",
+        "g_m": 4,
+        "g_n": 1,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": True,
+        "spans_regime": True,
+        "host_upload": "",
+        "in_shard_rows": 46,
+        "window_in_place": False,
     },
     "resnet50_layer1_conv2_lofi": {
         "design": "PadPlan",

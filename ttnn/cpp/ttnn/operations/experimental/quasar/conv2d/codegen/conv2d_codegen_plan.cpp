@@ -18,6 +18,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_planes_rows.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_taps_spans.hpp"
 
 // The rule ranks plans by sums and products of doubles and compares them: a fused multiply-add rounds once where a
 // multiply and an add round twice, which can turn a tie into an order. Every expression here rounds each operation.
@@ -344,6 +345,31 @@ bool mb2_resident(const Geometry& geo) { return geo.row_entries() == 1; }
 
 bool taps_geometry(const Geometry& geo) { return geo.c_in % kTile == kFace && !geo.unband(); }
 
+// An argument of conv2d_taps_spans.hpp, which the kernels share.
+std::uint32_t spans_u32(i64 value) {
+    TT_FATAL(
+        value >= 0 && value <= static_cast<i64>(std::numeric_limits<std::uint32_t>::max()),
+        "conv2d codegen: {} does not fit an argument of the spans' rule",
+        value);
+    return static_cast<std::uint32_t>(value);
+}
+
+// Whether a TAPS form of the call can gather units as spans (conv2d_taps_spans.hpp): a window row is whole K tiles,
+// consecutive positions of an output row read consecutive sticks that lie back to back in the source, no window reads
+// the padding, and some unit lies in one output row.
+bool spans_geometry(const Geometry& geo) {
+    if (!taps_geometry(geo) || !conv2d_spans::window_rows_are_tiles(spans_u32(geo.kw), spans_u32(geo.c_in))) {
+        return false;
+    }
+    if (geo.sw != 1 || geo.dw != 1 || geo.pt || geo.pb || geo.pl || geo.pr || geo.in_pitch != geo.stick_bytes()) {
+        return false;
+    }
+    Geometry with_spans = geo;
+    with_spans.taps_regime = true;
+    with_spans.spans_regime = true;
+    return with_spans.span_share() > 0.0;
+}
+
 // One tile product of the fused unit's snake with 2 x n_sub accumulators, in the rule's tile weights.
 double snake_rate(i64 n) {
     return n == 1 ? 32.0 : std::max(18.0, 8.0 * static_cast<double>(2 * n + 1) / static_cast<double>(n));
@@ -504,8 +530,43 @@ i64 Geometry::stick_faces() const { return taps_regime ? c_in / kFace : entry_ti
 
 i64 Geometry::entry_slack_bytes() const { return taps_regime ? (c_in_t() * kTile - c_in) * elem_bytes : 0; }
 
+i64 Geometry::span_tiles() const { return spans_regime ? kh * (kw * c_in / kTile) : 0; }
+
+double Geometry::span_share() const {
+    if (!spans_regime) {
+        return 0.0;
+    }
+    // The units' places in an output row repeat within w_out units: the share is counted over the first of them.
+    constexpr i64 unit_rows = 2;
+    const i64 units = std::min(ceil_div(m_t(), unit_rows), w_out);
+    i64 as_spans = 0;
+    for (i64 unit = 0; unit < units; ++unit) {
+        as_spans += conv2d_spans::unit_as_spans(
+            spans_u32(unit * unit_rows), spans_u32(unit_rows), spans_u32(m_t()), spans_u32(m()), spans_u32(w_out));
+    }
+    return static_cast<double>(as_spans) / static_cast<double>(units);
+}
+
+double Geometry::product_tiles() const {
+    if (!spans_regime) {
+        return static_cast<double>(k_t());
+    }
+    const double share = span_share();
+    return share * static_cast<double>(span_tiles()) + (1.0 - share) * static_cast<double>(taps() * c_in_t());
+}
+
 double Geometry::window_tiles() const {
-    return taps_regime ? static_cast<double>(taps() * c_in) / static_cast<double>(kTile) : static_cast<double>(k_t());
+    if (!taps_regime) {
+        return static_cast<double>(k_t());
+    }
+    const double tap_tiles = static_cast<double>(taps() * c_in) / static_cast<double>(kTile);
+    if (!spans_regime) {
+        return tap_tiles;
+    }
+    // A unit as spans gathers a span a window row.
+    const double share = span_share();
+    const double span_values = static_cast<double>(kh * conv2d_spans::span_sticks(spans_u32(kw)) * c_in);
+    return share * span_values / static_cast<double>(kTile * kTile) + (1.0 - share) * tap_tiles;
 }
 
 i64 Geometry::gather_reads() const {
@@ -523,10 +584,16 @@ double Geometry::gather_runs() const {
     if (!taps_regime || gather_reads()) {
         return 0.0;
     }
-    return static_cast<double>(taps()) * (1.0 + static_cast<double>(kTile) / static_cast<double>(w_out));
+    const double tap_runs =
+        static_cast<double>(taps()) * (1.0 + static_cast<double>(kTile) / static_cast<double>(w_out));
+    if (!spans_regime) {
+        return tap_runs;
+    }
+    const double share = span_share();
+    return share * static_cast<double>(kh) + (1.0 - share) * tap_runs;
 }
 
-i64 Geometry::k_t() const { return dense() ? ceil_div(k(), kTile) : taps() * c_in_t(); }
+i64 Geometry::k_t() const { return dense() ? ceil_div(k(), kTile) : taps() * c_in_t() + span_tiles(); }
 
 i64 Geometry::entry_tiles() const {
     if (taps_regime) {
@@ -957,7 +1024,9 @@ LimitTerms Plan::limit_terms() const {
     switch (kind) {
         case PlanKind::Base: {
             const double untilize = static_cast<double>(band_rows_per_neo() * g.c_in_t()) * kWTilize;
-            if (mb2()) {
+            if (mb2() && g.spans_regime) {
+                terms.engine = static_cast<double>(neo_tile_rows() * n_b()) * g.product_tiles() * kWMmSnake;
+            } else if (mb2()) {
                 terms.engine = static_cast<double>(neo_tile_rows() * g.k_t() * n_b()) * kWMmSnake;
             } else {
                 terms.engine = static_cast<double>(rounds_per_group * m_b * g.k_t()) *
@@ -1862,7 +1931,7 @@ std::optional<std::string> choose_unit_plans(
     }
     auto find_slot = [&](bool taps, i64 mb) -> Slot* {
         for (auto& slot : best_of) {
-            if (slot.taps == taps && slot.mb == mb) {
+            if (slot.taps == taps && slot.mb == mb && slot.plan.geo.spans_regime == geo.spans_regime) {
                 return &slot;
             }
         }
@@ -1955,7 +2024,8 @@ std::optional<std::string> choose_unit_plans(
 }
 
 // The base rule, unpinned: `taps` nullopt lets the rule pick the window's form,
-// true / false takes only TAPS / only the form `geo` has (a returned weight's rows).
+// true / false takes only TAPS / only the form `geo` has (a returned weight's rows); `spans` likewise TAPS with spans
+// or without.
 BaseResult choose_plan(
     const Geometry& geo,
     i64 num_clusters,
@@ -1963,7 +2033,8 @@ BaseResult choose_plan(
     bool out_dram,
     bool weight_mcast,
     i64 grid_x,
-    std::optional<bool> taps) {
+    std::optional<bool> taps,
+    std::optional<bool> spans) {
     std::vector<Geometry> forms;
     if (geo.taps_regime) {
         forms.push_back(geo);
@@ -1974,7 +2045,13 @@ BaseResult choose_plan(
         if (!(taps.has_value() && !*taps) && taps_geometry(geo)) {
             Geometry with_taps = geo;
             with_taps.taps_regime = true;
-            forms.push_back(with_taps);
+            if (!(spans.has_value() && *spans)) {
+                forms.push_back(with_taps);
+            }
+            if (!(spans.has_value() && !*spans) && spans_geometry(geo)) {
+                with_taps.spans_regime = true;
+                forms.push_back(with_taps);
+            }
         }
     }
     if (forms.empty()) {
@@ -2496,6 +2573,7 @@ PlanChoice plan_of(const PlanInputs& inputs) {
 
     // A weight that comes back prepared: its rows say which form laid it out.
     std::optional<bool> taps;
+    std::optional<bool> spans;
     if (inputs.weight_rows) {
         const Geometry& geo = geos.front();
         const i64 rows = *inputs.weight_rows;
@@ -2505,6 +2583,11 @@ PlanChoice plan_of(const PlanInputs& inputs) {
             taps = std::nullopt;
         } else if (rows == tap_rows) {
             taps = true;
+            spans = false;
+        } else if (rows == own + tap_rows && spans_geometry(geo)) {
+            // the dense K tiles, then the padded taps
+            taps = true;
+            spans = true;
         } else if (rows == own) {
             taps = false;
         } else {
@@ -2517,7 +2600,7 @@ PlanChoice plan_of(const PlanInputs& inputs) {
     };
     auto plan_for = [&](const Geometry& geo) -> BaseResult {
         const i64 budget = budget_of(geo);
-        BaseResult result = choose_plan(geo, num_clusters, budget, inputs.out_dram, true, inputs.grid_x, taps);
+        BaseResult result = choose_plan(geo, num_clusters, budget, inputs.out_dram, true, inputs.grid_x, taps, spans);
         if (result.plan) {
             return result;
         }
@@ -2527,7 +2610,7 @@ PlanChoice plan_of(const PlanInputs& inputs) {
         if (inputs.out_dram || !matmul_off_l1) {
             return result;
         }
-        return choose_plan(geo, num_clusters, budget, true, true, inputs.grid_x, taps);
+        return choose_plan(geo, num_clusters, budget, true, true, inputs.grid_x, taps, spans);
     };
 
     // host_upload_of: the place whose plan has the smaller unit_limit, the L1 shards on a tie.

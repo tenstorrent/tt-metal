@@ -86,6 +86,15 @@
 // tap's last stick that many values which nothing writes. Those are zeroed on a ring slot's first lap, as DENSE's K
 // tails are, so that they are finite (stored by the hart itself: 16 values).
 //
+// TAPS with spans (CONV2D_SPANS, with CONV2D_TAPS; conv2d_taps_spans.hpp): a unit whose tile-rows are each 32
+// consecutive positions of one output row is gathered as spans. Its tile-row's entry holds, for each window row a, the
+// 32 + kW - 1 consecutive input sticks the 32 positions' window rows read (one NoC read: the sticks lie back to back in
+// the source), window row a's span at a * span_rows L1 rows of 32 values. The taps of a window row overlap from one
+// position to the next, so a span holds each stick once where the tap blocks hold it kW times: the entry is
+// kH * (32 + kW - 1) sticks instead of kH * kW * 32. The fused unit unpacks a span's K tiles at the stick's pitch, as
+// it unpacks a tap's block. Every other unit (a tile-row that crosses to the next output row, or holds the output's
+// last positions) is gathered as TAPS gathers it.
+//
 // A NEO with no unit in the last round recomputes the round's first unit; the writer stores it again (identical
 // bytes). Inside a unit, a tile-row past the last one (M_b > 1 only) repeats the last tile-row.
 //
@@ -119,6 +128,12 @@
 #ifdef CONV2D_UNBAND
 #include "api/core_local_mem.h"
 #include "api/semaphore.h"
+#endif
+#ifdef CONV2D_SPANS
+#include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_taps_spans.hpp"
+#if !defined(CONV2D_TAPS) || defined(CONV2D_ROT)
+#error "CONV2D_SPANS: a TAPS gather that takes its rounds in order"
+#endif
 #endif
 
 void kernel_main() {
@@ -173,6 +188,20 @@ void kernel_main() {
         pad_top == 0 && pad_left == 0 &&
         (static_cast<int32_t>(out_h) - 1) * stride_h + (static_cast<int32_t>(kernel_h) - 1) * dil_h < in_h &&
         (static_cast<int32_t>(out_w) - 1) * stride_w + (static_cast<int32_t>(kernel_w) - 1) * dil_w < in_w;
+#ifdef CONV2D_SPANS
+    // Spans (the host's Geometry::spans_regime): window row a's span of span_sticks sticks at a * span_block_bytes of
+    // the entry.
+    constexpr uint32_t span_sticks = conv2d_spans::span_sticks(kernel_w);
+    constexpr uint32_t span_block_bytes = conv2d_spans::span_rows(kernel_w, in_c) * TILE_ROWS * elem_bytes;
+    static_assert(
+        conv2d_spans::window_rows_are_tiles(kernel_w, in_c) && taps_pad_free && stride_w == 1 && dil_w == 1 &&
+            get_arg(args::page_pitch) == stick_bytes,
+        "spans: a window row of whole K tiles that reads consecutive sticks, back to back in the source, of the image");
+    static_assert(
+        span_sticks * stick_bytes <= span_block_bytes && kernel_h * span_block_bytes <= taps * tap_block_bytes,
+        "spans: an entry of tap blocks holds the window rows' spans");
+    static_assert(span_sticks * stick_bytes <= NOC_MAX_BURST_SIZE, "spans: a span is one packet");
+#endif
 #else
     // DENSE: one entry a tile-row, rows of entry_tiles*32 values (the host's Geometry::dense: C_in % 32 != 0).
     constexpr bool dense = in_c % TILE_ROWS != 0;
@@ -893,6 +922,11 @@ void kernel_main() {
         if (unit * M_b >= m_tiles) {
             unit = round * C;  // padded slot: recompute the round's first unit
         }
+#ifdef CONV2D_SPANS
+        // Whether the unit is gathered as spans: the rule the NEO follows for the same unit.
+        const bool unit_as_spans = conv2d_spans::unit_as_spans(
+            conv2d_spans::unit_first_tile_row(round, t, C, M_b, m_tiles), M_b, m_tiles, positions, out_w);
+#endif
         for (uint32_t i = 0; i < M_b; ++i) {
             const uint32_t row_raw = unit * M_b + i;
             const uint32_t row = row_raw < m_tiles ? row_raw : m_tiles - 1;
@@ -1006,6 +1040,15 @@ void kernel_main() {
             // issues them with no span arithmetic at all. A walk tap by tap (gather_tap's loop over the positions run
             // again for every tap) repeats the segment arithmetic for each of the taps, 16 times with a 4x4 window.
             begin_entry();
+#ifdef CONV2D_SPANS
+            if (unit_as_spans) {
+                // --- spans: window row a's sticks of the tile-row's 32 positions, one run ---
+                for (uint32_t a = 0; a < kernel_h; ++a) {
+                    const uint32_t ii = oi0 * stride_h + a * dil_h;
+                    read_run(a * span_block_bytes, (img0 * in_h + ii) * in_w_stride + oj0, span_sticks, 1, a);
+                }
+            } else
+#endif
             {
                 uint32_t q = 0, p = p0, img = img0, oi = oi0, oj = oj0;
                 while (q < TILE_ROWS) {
