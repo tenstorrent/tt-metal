@@ -274,14 +274,23 @@ def lofi_steps(
     return frozenset(forward - 1 for forward in forwards) if steps == FLASH_DEFAULT_FORWARDS else frozenset()
 
 
+FLASH_VOICE_OWN_LENGTH_ENV = "MINIMAX_H3_FLASH_VOICE_OWN_LENGTH"
+
+
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _lofi_steps: frozenset[int] = frozenset()  # 0-based steps of the request at hand, set by `_before_denoise`
     _all_dense = False  # whether the request at hand has `FLASH_DENSE_FORWARDS` forwards, set by `__call__`
     _text_job = False  # whether the request at hand has no picture and no reference, set by `__call__`
     _sheet_job = False  # whether it has a picture reference that is no start or last picture, set by `__call__`
-    # A reference voice gets the rows of an encode at its own length, as the authors' code gives them: the zeros of
-    # the fixed 604 hops change its last rows. On the device it still runs at that one length (encoder `pad_samples`).
-    _reference_audio_pad_to_max_duration = False
+
+    # A reference voice is encoded zero-padded to the fixed 604 hops, as the base pipeline does. Its own-length rows
+    # (the authors' encode, commit 0ef5cfaa8ead) made Flash's voice clips unintelligible from the same noise (task
+    # 2003: words understood 0 of 11 against 11 of 11 with the pad). `MINIMAX_H3_FLASH_VOICE_OWN_LENGTH=1` brings
+    # the own-length rows back.
+    @property
+    def _reference_audio_pad_to_max_duration(self) -> bool:
+        return os.environ.get(FLASH_VOICE_OWN_LENGTH_ENV, "").strip() != "1"
+
     # On the 4x8 mesh a reference voice's encoder runs unsharded unless `MINIMAX_H3_AUDIO_T_SHARD=1`. An encoder a
     # pipeline built with the other split before `adopt` or `release` is built again at its next use.
     _audio_t_shard_off_meshes = frozenset({(4, 8)})
