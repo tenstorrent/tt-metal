@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -134,25 +135,32 @@ exit 2
 
 using PchChecksumDeathTest = CompilerVersionTest;
 
-// ccache with pch_external_checksum keys PCH users on <gch>.sum. It must not change when
-// the same PCH is rebuilt into different bytes, and must exist when a cached .gch is reused.
-TEST_F(PchChecksumDeathTest, SumIsStableAcrossByteDifferentRebuilds) {
+// ccache with pch_external_checksum keys PCH users on <gch>.sum. It must not change when the
+// same PCH is rebuilt into different bytes, and must change when a header in the PCH does.
+TEST_F(PchChecksumDeathTest, SumIsStableAcrossRebuildsAndTracksHeaders) {
     const auto umbrella = root_ / "pch.h";
     write(umbrella, "#include <array>\n");
-    // Like GCC, this compiler never writes the same artifact twice.
-    script(compiler_, R"(if [ "$1" = --version ]; then
+    const auto toolchain_header = root_ / "array";
+    write(toolchain_header, "// version one\n");
+    // Like GCC, this compiler never writes the same artifact twice. Its depfile lists the
+    // header it compiles and a toolchain header.
+    script(
+        compiler_,
+        R"(if [ "$1" = --version ]; then
     echo "SFPI version one"
     exit 0
 fi
 while [ "$#" -gt 0 ]; do
-    if [ "$1" = -o ]; then
-        shift
-        echo "artifact $$" > "$1"
-        exit 0
-    fi
+    case "$1" in
+        -MF) shift; depfile="$1" ;;
+        -o) shift; out="$1" ;;
+        *.h) header="$1" ;;
+    esac
     shift
 done
-exit 2
+echo "artifact $$" > "$out"
+printf '%s: %s %s\n' "$out" "$header" ")" +
+            toolchain_header.string() + R"(" > "$depfile"
 )");
     const auto pch_root = root_ / "pch";
     // Each death-test child has a fresh in-process PCH map, like a new JIT process.
@@ -173,11 +181,21 @@ exit 2
     EXPECT_FALSE(read(root_ / "first.sum").empty());
     EXPECT_EQ(read(root_ / "first.sum"), read(root_ / "rebuilt.sum"));
 
-    // A .gch left by a run that wrote no .sum still gets one.
-    std::filesystem::remove(read(root_ / "rebuilt.path") + ".gch.sum");
-    ASSERT_EXIT(build_in_child("reused"), ::testing::ExitedWithCode(0), "");
-    EXPECT_EQ(read(root_ / "rebuilt.gch"), read(root_ / "reused.gch"));
-    EXPECT_EQ(read(root_ / "first.sum"), read(root_ / "reused.sum"));
+    write(toolchain_header, "// version two\n");
+    std::filesystem::remove_all(pch_root);
+    ASSERT_EXIT(build_in_child("new_header"), ::testing::ExitedWithCode(0), "");
+    EXPECT_EQ(read(root_ / "first.path"), read(root_ / "new_header.path"));
+    EXPECT_FALSE(read(root_ / "new_header.sum").empty());
+    EXPECT_NE(read(root_ / "first.sum"), read(root_ / "new_header.sum"));
+
+    // Only the staged header, the .gch, the .sum and the build log are left.
+    std::vector<std::string> files;
+    for (const auto& entry :
+         std::filesystem::directory_iterator(pch_root / *std::filesystem::directory_iterator(pch_root))) {
+        files.push_back(entry.path().filename().string());
+    }
+    std::sort(files.begin(), files.end());
+    EXPECT_EQ(files, (std::vector<std::string>{"build.log", "pch.h", "pch.h.gch", "pch.h.gch.sum"}));
 }
 
 }  // namespace

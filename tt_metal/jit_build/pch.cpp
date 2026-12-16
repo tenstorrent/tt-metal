@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -17,11 +18,56 @@
 #include <tt-logger/tt-logger.hpp>
 
 #include "common/stable_hash.hpp"
+#include "depend.hpp"
 #include "jit_build_utils.hpp"
 
 namespace tt::jit_build {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+// GCC does not build the same .gch twice, so ccache (with pch_external_checksum) hashes
+// <gch>.sum in place of the .gch bytes. The sum covers every input of the .gch: the PCH key
+// (compiler, flags, umbrella text) and the contents of each header the build read, as listed
+// in its depfile. Best effort: without the sum, ccache hashes the .gch bytes, which is
+// correct but misses whenever the PCH is rebuilt.
+void write_pch_checksum(
+    const std::string& key, const fs::path& depfile, const fs::path& build_dir, const fs::path& sum) {
+    const fs::path sum_temp = utils::FileRenamer::generate_temp_path(sum);
+    std::error_code ec;
+    try {
+        std::ifstream deps_file(depfile);
+        const ParsedDependencies deps = parse_dependency_file(deps_file);
+        if (deps.size() != 1) {
+            throw std::runtime_error("cannot parse " + depfile.string());
+        }
+        tt::StableHasher hasher;
+        hasher.update(key);
+        for (const std::string& dep : deps.begin()->second) {
+            // ccache may make paths relative to the build's working directory.
+            const auto bytes = utils::read_file_bytes((build_dir / dep).string());
+            hasher.update(static_cast<uint64_t>(bytes.size()));
+            hasher.update(bytes.data(), bytes.size());
+        }
+        std::ofstream sum_file(sum_temp);
+        sum_file << fmt::format("{:016x}\n", hasher.digest());
+        sum_file.close();
+        if (sum_file.fail()) {
+            throw std::runtime_error("cannot write " + sum_temp.string());
+        }
+        fs::rename(sum_temp, sum, ec);
+        if (ec) {
+            throw std::runtime_error("cannot publish " + sum.string() + ": " + ec.message());
+        }
+    } catch (const std::exception& e) {
+        fs::remove(sum_temp, ec);
+        log_warning(
+            tt::LogBuildKernels, "No PCH checksum for kernel ccache, which keys on the .gch bytes: {}", e.what());
+    }
+}
+
+}  // namespace
 
 std::string ensure_pch(
     const std::string& gpp,
@@ -86,36 +132,7 @@ std::string ensure_pch(
         return result;
     }
 
-    // GCC does not build the same .gch twice, so ccache (with pch_external_checksum) hashes
-    // <gch>.sum in place of the .gch bytes. The key stands for the .gch: it covers the compiler
-    // and its version, the flags and the umbrella text, but not the toolchain headers the
-    // umbrella includes, which change only with the compiler version. Written once, before the
-    // .gch is published, so no compile sees the .gch without it or sees it change.
-    const fs::path sum = gch.string() + ".sum";
-    const auto publish_sum = [&] {
-        if (fs::exists(sum, ec)) {
-            return;
-        }
-        const fs::path sum_temp = utils::FileRenamer::generate_temp_path(sum);
-        std::ofstream sum_file(sum_temp);
-        sum_file << key << '\n';
-        sum_file.close();
-        std::error_code rename_ec;
-        if (!sum_file.fail()) {
-            fs::rename(sum_temp, sum, rename_ec);
-        }
-        if (sum_file.fail() || rename_ec) {
-            fs::remove(sum_temp, ec);
-            log_warning(
-                tt::LogBuildKernels,
-                "Cannot write {}: {}. Kernel ccache keys on the .gch bytes instead.",
-                sum.string(),
-                rename_ec ? rename_ec.message() : "write failed");
-        }
-    };
-
     if (fs::exists(gch)) {  // built by an earlier run against this same cache
-        publish_sum();
         result = header.string();
         return result;
     }
@@ -127,9 +144,11 @@ std::string ensure_pch(
     for (std::string& tok : utils::tokenize_flags(cflags)) {
         args.push_back(std::move(tok));
     }
-    // -MMD would drop a stray depfile beside the artifact. The umbrella's only dependencies are
-    // toolchain headers, and its own text is already part of the key.
+    // -MMD leaves out system headers, which are all the umbrella includes. -MD lists them,
+    // for the .gch checksum.
     std::erase(args, "-MMD");
+    const fs::path depfile = utils::FileRenamer::generate_temp_path(gch.string() + ".d");
+    args.insert(args.end(), {"-MD", "-MF", depfile.string()});
     args.push_back(header.string());
     args.emplace_back("-o");
 
@@ -147,9 +166,12 @@ std::string ensure_pch(
             fmt::join(args, " "),
             log_path);
         fs::remove(temp, ec);
+        fs::remove(depfile, ec);
         return result;
     }
-    publish_sum();
+    // Before the .gch is published, so no compile sees the .gch without its checksum.
+    write_pch_checksum(key, depfile, dir, gch.string() + ".sum");
+    fs::remove(depfile, ec);
     fs::rename(temp, gch, ec);
     if (ec) {
         fs::remove(temp, ec);
