@@ -93,10 +93,15 @@ python -m tests.perf update --from-run <run> --confirm-with-run <previous run> -
 environment the other run has no results for. It needs no hardware, only `gh` signed in.
 
 `.github/workflows/runtime-perf-watch.yaml` watches the scheduled runs. It opens one issue per suite and
-environment that regresses in two runs in a row, bisects it on a perf runner, and asks
-`runtime-perf-autofix-agent.yaml` to draft a fix PR for a person to review. When the same cases are STALE in two runs in a row, it opens an issue with the command above,
-filled in, for a person to run and submit as a `[Test Only]` PR. Until the repository variable
-`RUNTIME_PERF_WATCH_LIVE` is `true`, the watch only reports what it would do.
+environment that regresses in two runs in a row and bisects it on a perf runner. When the same cases are STALE
+in two runs in a row, it opens an issue with the command above, filled in, for a person to run and submit as a
+`[Test Only]` PR. Until the repository variable `RUNTIME_PERF_WATCH_LIVE` is `true`, the watch only reports
+what it would do.
+
+For a regression, the author of the culprit commit the bisect finds is assigned and expected to fix or revert
+it. Only if nobody acts within a grace period (48 working hours by default; label `autofix:skip` to opt out)
+does an AI agent draft a fix PR, and it leaves draft only when it is small, passes the runtime pipelines it could
+affect compared with main, and is labelled `pr-risk:low`. Code owners approve it; nothing merges automatically.
 
 ## Comparing two runs
 

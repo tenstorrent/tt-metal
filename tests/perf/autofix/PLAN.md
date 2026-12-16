@@ -34,6 +34,19 @@ isProject: false
 
 # Runtime perf auto-fix: rollout plan
 
+> This is the original plan as written. Where it differs from the "Decisions and their reasons" in
+> [HANDOFF.md](HANDOFF.md), the decisions win. The differences:
+>
+> - No `--ci-bot` and no golden-update PR; STALE cases open an issue with the update command for a person.
+> - The agent never re-baselines; goldens and tolerances stay a human step.
+> - Fix PRs carry no CI badge links.
+> - The perf harness (`tests/perf/`) and the benchmark sources are protected from the agent.
+> - The culprit's author fixes first; an AI fix PR comes only after the grace period, and leaves draft only after
+>   verification on the mapped runtime pipelines.
+> - Autofix PRs are labelled `pr-complexity` / `pr-risk` / `pr-priority` by rules.
+> - Never-started alerts cover all four runtime workflows.
+> - Other suites go through the existing CI auto-triage bot, not a second system.
+
 ## Why start with runtime perf
 - `(Runtime) Performance Tests` ran 156 times on main from Nov 3 to Dec 3 and passed only 4 times. `pgm_dispatch` failed every run from Nov 3 to Nov 23, and the workflow then failed to start for 10 days. Nobody noticed.
 - The parts are already there:
