@@ -274,17 +274,23 @@ void kernel_main() {
     // cursor; no push — compute's census binding never waits)
     if constexpr (is_avg_pool || need_to_initialize_in_cb || force_max_clear) {
         fill_with_val(clear_value_cb.get_write_ptr(), TILE_HEIGHT * TILE_WIDTH, bf16_init_value);
-        // Clear this thread's in_cb ring entries with the pool identity (-inf for max, 0 for avg — a zero
-        // fill is only valid for non-negative inputs). The ring is STRIDED: a thread owns every
-        // num_threads-th entry, starting at its write pointer, so each thread fills only its own entries and
-        // never races another thread that has started writing data. Direct CPU fill: clear_out_tiles' NoC
-        // self-loopback read is unreliable on the Quasar sim. Large avg windows need this too: when the c-block
-        // is narrower than its tiles (e.g. 16 channels in a 32-wide tile), a full chunk writes only part of the
-        // entry, and the rest would keep the previous op's data.
-        const uint32_t own_base = in_cb.get_write_ptr();
+        // Clear this thread's in_cb entries (every num_threads-th, from its write pointer) with the pool identity
+        // (-inf for max, 0 for avg — a zero fill is only valid for non-negative inputs) by copying the
+        // clear_value_cb tile over the NoC: DM-core stores to L1 are slow on Quasar. Large avg windows need this
+        // too: with a c-block narrower than its tiles (e.g. 16 channels), each chunk writes only part of its entry.
+        // The fence makes the clear_value_cb stores visible to the NoC, which reads L1 directly on Quasar.
+        asm volatile("fence" ::: "memory");
+        Noc noc;
+        UnicastEndpoint self_ep;
+        constexpr uint32_t clear_tile_bytes = TILE_HEIGHT * TILE_WIDTH * 2;
+        const auto clear_src = experimental::local_addr(clear_value_cb.get_write_ptr(), noc.get_noc_id());
         for (uint32_t k = 0; k < multi_buffering_factor; ++k) {
-            fill_with_val(own_base + k * in_cb.get_stride_size(), in_cb.get_entry_size() / 2, bf16_init_value);
+            for (uint32_t b = 0; b < in_cb.get_entry_size(); b += clear_tile_bytes) {
+                noc.async_read(
+                    self_ep, in_cb, clear_tile_bytes, clear_src, {.offset_bytes = k * in_cb.get_stride_size() + b});
+            }
         }
+        noc.async_read_barrier();
     }
 
     // initialize the scalar CB: each reader thread pushes one copy into its lane (feeds its NEO).
