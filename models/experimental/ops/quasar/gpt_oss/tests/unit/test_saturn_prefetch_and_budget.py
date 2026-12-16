@@ -952,3 +952,108 @@ def test_zero_sync_prefetch_uses_op_signals_without_host_sync(monkeypatch):
     # Opt-out flag cleanly disables zero-sync mode.
     monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "0")
     assert prefetch.zero_sync_enabled() is False
+
+
+def test_indexed_decode_topk_signal_and_single_wait_contract(monkeypatch):
+    """W4.1b contract: topk raises op signal 0 once; gate waits once; up & down reuse indices cleanly."""
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_INDEXED_DECODE", "1")
+
+    events = []
+
+    def _forbid(name):
+        def _fn(*args, **kwargs):
+            raise AssertionError(f"{name} must not be called in indexed decode path")
+
+        return _fn
+
+    def _fake_signal(dev, sig_id):
+        events.append(("signal", sig_id))
+
+    def _fake_wait(dev, sig_id, capture_into_trace=False):
+        events.append(("wait", sig_id, capture_into_trace))
+
+    def _fake_sparse_mm(a, b, *, sparsity, indices=None, **kwargs):
+        assert "nnz" not in kwargs, "nnz must not be passed together with indices"
+        events.append(("sparse_mm", b.name, indices is not None, kwargs.get("is_input_a_sparse", False)))
+        return SimpleNamespace(shape=a.shape)
+
+    dev = _fake_device(2, 1, dram_x=2)
+    session = prefetch._Session(dev)
+    session.started = True
+    session.pipes = "fake_pipes"
+    session.ring_bytes = 4096
+    monkeypatch.setitem(prefetch._sessions, id(dev), session)
+
+    monkeypatch.setattr(prefetch, "is_quasar", lambda: True)
+    monkeypatch.setattr(ttnn, "synchronize_device", _forbid("synchronize_device"))
+    monkeypatch.setattr(ttnn, "copy", _forbid("copy"))
+    monkeypatch.setattr(ttnn, "sparse_matmul", _fake_sparse_mm)
+    monkeypatch.setattr(ttnn.experimental, "signal_tensor_prefetcher", _fake_signal, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal", _fake_wait, raising=False)
+    monkeypatch.setattr(prefetch, "_as_grouped_weight", lambda w: w)
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+    monkeypatch.setattr(prefetch, "_ensure_pipes", lambda d, r: "fake_pipes")
+    monkeypatch.setattr(prefetch, "_sparse_program_config", lambda c, w, per_core_m=None: c)
+    monkeypatch.setattr(prefetch, "_sparse_ring_bytes", lambda c, dt: 4096)
+    monkeypatch.setattr(prefetch, "_l1_budget", lambda d: 2 * _MIB)
+
+    assert prefetch.indexed_decode_enabled() is True
+
+    act = SimpleNamespace(shape=(1, 1, 1, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    w_gate = SimpleNamespace(
+        name="gate", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    w_up = SimpleNamespace(
+        name="up", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    w_down = SimpleNamespace(
+        name="down", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    dummy_mask = SimpleNamespace(shape=(1, 1, 1, 32), dtype=ttnn.bfloat16)
+    ids = SimpleNamespace(shape=(1, 4), dtype="uint16")
+    pc = SimpleNamespace(per_core_M=1, per_core_N=1, in0_block_w=2)
+
+    # 1. topk-signaled path: gate waits once (no extra signal_tensor_prefetcher); up and down skip wait & signal.
+    prefetch.mark_indices_signaled(dev, ids, signal_id=0)
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, nnz=4, program_config=pc, dtype=ttnn.bfloat16)
+    prefetch.sparse_matmul(
+        act, w_up, sparsity=dummy_mask, indices=ids, nnz=None, program_config=pc, dtype=ttnn.bfloat16
+    )
+    prefetch.sparse_matmul(
+        act,
+        w_down,
+        sparsity=dummy_mask,
+        indices=ids,
+        is_input_a_sparse=True,
+        program_config=pc,
+        dtype=ttnn.bfloat16,
+    )
+    prefetch.clear_indices_state(dev, ids)
+
+    assert events == [
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+        ("sparse_mm", "up", True, False),
+        ("sparse_mm", "down", True, True),
+    ]
+    assert not session.signaled_indices
+    assert not session.ready_indices
+
+    # 2. Standalone caller (no mark_indices_signaled): emits signal + wait on every call (safe for in-place reuse).
+    events.clear()
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, program_config=pc, dtype=ttnn.bfloat16)
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, program_config=pc, dtype=ttnn.bfloat16)
+    assert events == [
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+    ]
+
+    # 3. Opt-out flag cleanly disables indexed decode.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_INDEXED_DECODE", "0")
+    assert prefetch.indexed_decode_enabled() is False
