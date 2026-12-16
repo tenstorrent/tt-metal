@@ -761,7 +761,7 @@ st5 (43af2ee2c2d5) and tx5 (b8e76868a126): task 1991's landings.
 an on_pass_cmd: the harness runs nothing on a passed probe, so the next wake runs finish-nine.sh itself (step 2 above),
 after the looks.
 
-## State 13:30 PST 12-16 (run 8065)
+## State 13:12 PST 12-16 (run 8065)
 
 Posted in this run (texts in /home/smarton/fasth3/data/t1971/note-*.txt): nine-seed rows of fl5p4, st10p4 + st5p4,
 tx10p4 (no VERDICT line: each has a miss at 1.5 times its bar or more, or a seed over a per-seed bar); 'ROWS lcm cells
