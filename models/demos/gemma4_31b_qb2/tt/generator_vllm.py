@@ -64,7 +64,7 @@ class Gemma4ForCausalLM:
 
     @classmethod
     def get_kv_cache_spec(cls, vllm_config):
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+        from vllm_tt_plugin.kv_cache_layers import full_attention_layer, sliding_window_layer
 
         if vllm_config.cache_config.enable_prefix_caching:
             raise ValueError("Gemma4 QB2 does not implement prefix caching")
@@ -90,9 +90,9 @@ class Gemma4ForCausalLM:
                 page_size_padded=page_bytes,
             )
             result[f"model.layers.{i}.self_attn"] = (
-                SlidingWindowSpec(**common, sliding_window=config.sliding_window)
+                sliding_window_layer(**common, sliding_window=config.sliding_window)
                 if sliding
-                else FullAttentionSpec(**common)
+                else full_attention_layer(**common)
             )
         return result
 

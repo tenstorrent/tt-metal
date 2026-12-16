@@ -1200,7 +1200,7 @@ class GLM53FlashForCausalLM:
     def get_kv_cache_spec(cls, vllm_config):
         """One logical full-attention group of latent pages: ``[block_size, 1, 512]`` bf16 per page. Only the page
         size and block count matter to vLLM (admission accounting); the device cache is model-owned."""
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm_tt_plugin.kv_cache_layers import full_attention_layer
 
         cache_config = vllm_config.cache_config
         if int(cache_config.block_size) % TILE:
@@ -1208,7 +1208,7 @@ class GLM53FlashForCausalLM:
                 f"--block-size {cache_config.block_size} must be a multiple of {TILE}: the latent page is 32 rows"
             )
         return {
-            "glm53_latent": FullAttentionSpec(
+            "glm53_latent": full_attention_layer(
                 block_size=int(cache_config.block_size),
                 num_kv_heads=1,
                 head_size=LATENT_DIM,

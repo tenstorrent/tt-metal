@@ -9,7 +9,8 @@ and one group owns a block at a time. A GDN layer therefore keeps the state of a
 layer slot, at the block its group gave the request: the recurrent state as float32 pages, the convolution history as
 bfloat16 pages, both read through ``ttnn.experimental.alias_view`` views of the buffers.
 
-This module has no ttnn import, so host tests can check the specs and the page geometry with torch and vLLM alone.
+This module has no ttnn import, so host tests can check the specs and the page geometry with torch, vLLM and
+vllm-tt-plugin alone.
 """
 
 import ast
@@ -463,7 +464,7 @@ def qwen36_kv_cache_spec(
     and row (1 + K per group). Raises
     ValueError for a TP degree or a geometry gdn_decode_step does not serve."""
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    from vllm_tt_plugin.kv_cache_layers import full_attention_layer, layer_page_size_bytes, mamba_layer
 
     tp = int(tp)
     dims = GdnDims.from_text_config(text_config, tp)
@@ -489,7 +490,7 @@ def qwen36_kv_cache_spec(
         kv_heads=n_local_kv, head_dim=head_dim, kv_bf8=kv_bf8, dims=dims, min_block_size=min_block_size, banks=banks
     )
     attn_kw = {"state_content_bytes": 2 * head_dim * BF8_TILE_BYTES // 1024} if kv_bf8 else {}
-    attn = FullAttentionSpec(
+    attn = full_attention_layer(
         block_size=block_size,
         num_kv_heads=n_kv,
         num_head_slots=n_local_kv,
@@ -497,7 +498,8 @@ def qwen36_kv_cache_spec(
         dtype=torch.bfloat16,
         **attn_kw,
     )
-    assert attn.page_size_bytes == 2 * layout.tiles * layout.kv_tile_bytes
+    page_size_bytes = layer_page_size_bytes(attn)
+    assert page_size_bytes == 2 * layout.tiles * layout.kv_tile_bytes
     shapes, dtypes = gdn_state_shapes(dims)
     if mamba_cache_mode == "align":
         mamba_kw = dict(block_size=block_size, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=block_size)
@@ -505,12 +507,12 @@ def qwen36_kv_cache_spec(
         # A multiple of the attention block keeps vLLM's scheduler block size (the LCM of the group block sizes) at
         # the attention block size.
         mamba_kw = dict(block_size=-(-int(mamba_block_size) // block_size) * block_size)
-    gdn = MambaSpec(
+    gdn = mamba_layer(
         shapes=shapes,
         dtypes=dtypes,
-        page_size_padded=attn.page_size_bytes,
+        page_size_padded=page_size_bytes,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        mamba_cache_mode=mamba_cache_mode,
+        prefix_caching=mamba_cache_mode == "align",
         num_speculative_blocks=int(num_speculative_blocks),
         **mamba_kw,
     )
