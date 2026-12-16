@@ -674,3 +674,6 @@ Next run (wake on `ttp detach --check tt-project/state/runs/7999/t1971-reread.rc
    Never write to /home/smarton/relayer-momo/fl6/.
 4. fl5p4 nine seeds (j16): median of the nine ratios at most 1.25, lamps counted blind (lampsheets1971.sh), looks.
 5. Final table in the hand-off; `tp-commit --check` clean.
+6. For the final hand-off's follow-ups: default-on landings are task 1991's; policy.py:261-272 lists the start-picture
+   4 + 3 LCM 10 s cell as text-only while serving sends PROMPT_KEYFRAMES=1 (check and file); fl15's read failure of run
+   7971 was transient; cells left out: voice forms, old Eros (dropped 10:57 PST), the forwards arms (recipe choices).
