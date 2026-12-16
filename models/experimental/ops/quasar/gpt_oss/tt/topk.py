@@ -158,6 +158,7 @@ class TopKRouter:
         # since shape[0] after reshape returns the tile-padded dimension
         # (e.g. 8 tokens padded to 32 in TILE_LAYOUT).
         actual_tokens = hidden_states.volume() // self.hidden_dim
+        logical_tokens = hidden_states.logical_volume() // self.hidden_dim
         hidden_states = ttnn.reshape(hidden_states, (-1, self.hidden_dim))
 
         # Fused op only supports decode mode (B=32, seq_len=1 → shape [32, hidden_dim])
@@ -176,7 +177,7 @@ class TopKRouter:
         )
 
         signal_id = None
-        if indexed_decode and actual_tokens == 1 and not use_throughput_experts:
+        if indexed_decode and logical_tokens == 1 and not use_throughput_experts:
             prefetch.ensure_started(router_logits.device())
             signal_id = prefetch.index_signal_id()
 
