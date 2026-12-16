@@ -1,6 +1,6 @@
 # Task 1950: why the plain start + last form's forwards read slower than the voice form's
 
-State at 01:05 PST 2026-12-16 (run 7809). No code change, no device job of this task so far.
+State at 01:08 PST 2026-12-16 (run 7809). No code change, no device job of this task so far.
 
 ## Cause (settled, from code and the logs of blx04 jobs 962 and 970 of task 1942)
 
@@ -14,7 +14,7 @@ The gap is the padding rung, an artifact of task 1942's driver, not a property o
   - voice: `36829 -> bucket 36864` (small), `78269 -> bucket 79872` (full)
 - So plain padded 2630 rows (small) and 4966 rows (full); voice padded 35 and 1603.
 
-## What serving pads the plain form to (ROWS note, posted 01:03 PST)
+## What serving pads the plain form to (first ROWS note, posted about 01:00 PST)
 
 Serving gives every task the same 2048-row ladder, the plain form too:
 `/home/smarton/sulphur/ltx-server/ltx_server/worker.py` `h3_dense_ladder` (lines 1206-1232; `H3_BUCKET_STEP = 2048`,
@@ -83,11 +83,11 @@ Other options: a finer `H3_BUCKET_STEP` in serving (512 or 1024) cuts padding of
 638 program-cache misses, about 35 s on the first clip): serving's decision. FastH3's timing kits should apply
 serving's ladder to every process.
 
-## Closing read (01:20 PST, coordinator's addendum of 01:04 PST: close with one ROWS note, no device job)
+## Closing read (01:08 PST, coordinator's addendum of 01:04 PST: close with one ROWS note, no device job)
 
 Sulphur's answer (its note c19fec4ede5b3c24, 01:00 PST): every bucketed, untraced H3 pipeline gets the 2048-row
 ladder; plain first + last at 10 s 1344x768 pads to 77824 with a short prompt, to 79872 or above with a prompt
-370 or more tokens longer. Closing ROWS note posted about 01:18 PST. Its content:
+370 or more tokens longer. Closing ROWS note posted about 01:07 PST. Its content:
 
 (a) Rows per forward as serving runs task 1942's plain clip: small 36282 -> 36864 (582 unused), full
 77722 -> 77824 (102 unused). A prompt more than 102 rows longer than task 1942's pads the full forward to 79872
