@@ -526,14 +526,19 @@ template <bool SCALE_EN, bool is_fp32_dest_acc_en, typename K0 = float, typename
 sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(
     sfpi::vFloat val,
     const std::uint32_t exp_base_scale_factor,
-    K0 k_log2e = EXP_FP32_LOG2E,
-    K1 k_neg_ln2_hi = EXP_FP32_NEG_LN2_HI,
-    K2 k_neg_ln2_lo = EXP_FP32_NEG_LN2_LO) {
+    [[maybe_unused]] K0 k_log2e = EXP_FP32_LOG2E,
+    [[maybe_unused]] K1 k_neg_ln2_hi = EXP_FP32_NEG_LN2_HI,
+    [[maybe_unused]] K2 k_neg_ln2_lo = EXP_FP32_NEG_LN2_LO) {
+    // Its own body rather than a call to _ckernel_sfpu_exp_accurate_fp32_scale_: on Wormhole the extra call level costs
+    // about 1.4 % in the fp32-DEST loop of calculate_exponential.
     if constexpr (SCALE_EN) {
         val = val * sfpi::sFloat16b(exp_base_scale_factor);
     }
-    return _ckernel_sfpu_exp_accurate_fp32_scale_<false, is_fp32_dest_acc_en>(
-        val, p_sfpu::kCONST_1_FP32, k_log2e, k_neg_ln2_hi, k_neg_ln2_lo);
+    if constexpr (is_fp32_dest_acc_en) {
+        return _sfpu_exp_fp32_accurate_(val, k_log2e, k_neg_ln2_hi, k_neg_ln2_lo);
+    } else {
+        return _sfpu_exp_accurate_<false>(val);
+    }
 }
 
 template <
