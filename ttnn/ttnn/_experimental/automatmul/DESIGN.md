@@ -8212,8 +8212,8 @@ landed and 1D_ILDOOR stays off. This records why, and what the data says the mis
 **PRVA (2026-12-16, branch `tcheda/automatmul-prva`): the latest row's landing in DBK (a)'s chains; ILDOOR with it.**
 Tools: `qwen38-mm-bw/fp_model/prva/` (`device/`: the zone patch and job scripts; the offline harness is prv2's with
 `dbg3_patch.py`, which also prints IL0's closed-form terms, and `ilan3.py`, which reprices every measured il record plus
-the seven §2.44 configs at their stamped clocks). **Status: the candidate is on the branch; landing waits for the device
-check, exabox QB2 286027 and Galaxy 286026.**
+the seven §2.44 configs at their stamped clocks). **Status (PRVA close, 2026-12-16): held behind
+`1D_ILDOOR=1` + `1D_ILLATE=1` (default off) by the landing rule below; the code and the evidence stay.**
 - **The structure of order 0 (in0r_il.cpp / mm2d_in1_sender_writer.cpp, per core).**
   - RISCV_0 issues in1 block k (posting il_go(k)) only after it has pushed block k - 1. That push follows its own NoC0
     barrier of k - 1 and the NoC1 RISC's count, and the count follows in0 block k - 1's arrival: this is edge (a).
@@ -8235,9 +8235,8 @@ check, exabox QB2 286027 and Galaxy 286026.**
     parameter, so the price follows the planned nslot0 3 -> 4-5), block 0's in1, each block's in1 delivery
     S1(j) = S0(j - 1) + Λ, and the drain.
   - No new constant: IL_ISS0, IL_RT and Rb already exist.
-  - Debug hook `1D_ILLATE=0` restores T1 (A / B only).
-  - `1D_ILDOOR` is on by default from here on (`1D_ILDOOR=0`: the 162 loop, A / B only). The two land together, never
-    ILDOOR alone.
+  - Debug hooks `1D_ILLATE=1` (Λ) and `1D_ILDOOR=1` (the measured door); both on together, never ILDOOR alone.
+    They were default on in fad0c8f3fc6..249c1d79abc and are held since (below).
 - **Offline (stamped clocks, us; old = the default before this change, new = ILDOOR + the latest row's landing, DBK-1's
   tail kept):**
 
@@ -8311,6 +8310,52 @@ check, exabox QB2 286027 and Galaxy 286026.**
       - The multicast runs over mz on every shape measured so far, il_q27 m128 included (+11 %).
       - This is an in0 multicast mechanism (open, §4 PRV-1). Candidate: NoC1 links shared with ILNOC1's cross-read
         responses during the multicast. It is not the latest row's landing.
+- **The il-bound deep misses in the current kernel (QB2 286151, qb2-120-p03t06 die 0, tree dfb504d7acc, forced 1D
+  blind / corner, AMM_CKC=1; reset first rc=0, end reset served, completed; `device/prva_z2.sh`, `cases_prva2.json`,
+  analysis `device/an_286151.txt`).** Timed (sustained us, a / b / c): nwt_m128 2/15 1x2 tt 52.13 / 52.12 / 52.12
+  (285806: 52.16); 2/15 amm 50.14 / 50.12 / 50.13; 2/6 amm 46.94 / 46.93 / 46.93; t5120_m128 2/10 74.62 / 74.57 / 74.61;
+  il_q27_inproj_m128 2/16 60.58 / 60.56 / 60.61 (the acc set's 64.34 is an older tree). Zones (cycles):
+  - **t5120 2/10: the il_go loop binds, on the slowest row's landing.** Every other multicast starts 0.9-1.2 k after
+    BAR_max(k - 2) (blocks 4, 6, 10, 12, 14), the rest right after the previous multicast and its page reads. The
+    slowest row (physical y 3 / 4) lands its block 10.6-16.4 k cycles after its issue (in0 block k - 1's arrival)
+    against Λ = IL_ISS0 + IL_RT + Rb / nb = 5.2 k: 2.3-3.5 door blocks (D = Rb / nb = 4.6 k). The median row lands one
+    block per ~5.5 k. So the period is the 3-block il_go loop (mz + fl0 + Λ_slow + ~1 k) / 3, with Λ_slow the share-
+    starved landing, not the FIFO one. This is the mechanism (b) asks for; it is not priced (below).
+  - **nwt 2/15 tt: the tt in0 sender's loop binds, not the door.** In0 arrivals (X_VAL ends) come every 10.6-10.9 k
+    against the priced in0 loop (cl1) 6.70 k and D = 7.83 k; each arrival is 5.9-6.5 k after the previous block's last
+    pack. 2/15 with amm in0 runs 2.0 us faster (50.13). So (a)'s -18 % is mostly an in0-side miss of the tt sender
+    with DRAM activations (no I0 zones on that path), on top of the il read.
+  - **il_q27 m128 2/16:** page-read gaps 2.6 k (iss0 2.28 k), multicast 3.3-3.7 k (mz 3.12 k), and two stalls of
+    5.4-5.9 k (blocks 4 and 8) while the slowest row (y 2) runs 2.6 k behind the median; the same pattern as 273902.
+  - **nwt 2/6 amm:** multicast 1.42-1.54 k (mz 1.38 k), page-read gaps 1.6-1.9 k (iss0 0.92 k, DRAM in0), stalls
+    of 3.4-3.8 k at blocks 4 and 10.
+- **(a) at the solved clock.** The planner solves nwt 2/15 at 1.208 GHz and 2/6 at 1.203 (the device ran ~1.35: the
+  stamps and 286151's spans). At ~1.2 GHz 2/6 turns in0-bound (c0C 40.6 us > ilC 37.6) while 2/15 stays il-bound on
+  the door channel (fixed in ns), so the pair flips (43.52 vs 46.06); at 1.35 it is ordered (42.78 vs 42.35). Two
+  separate misses: the clock solve for this shape (-11 %), and 2/15's loop above. Neither is ILDOOR's: at 1088 B the
+  channel (23.2 cycles per read) binds over the door floor in both.
+- **An offline check of share starvation** (`prva/sim/door.py`, analysis only: one busiest door, 6 rows of equal work
+  with geometric merge weights 1/2 or 1/3, order 0's loops). It gives +0.9-1.4 k a block for nwt 2/15, +0.3-0.8 k for
+  il_q27 m128 2/16, ~0.1 k for t5120 2/10 against the measured 2.1 / 1.75 / 1.15 k: the direction, not the size. The
+  missing size sits in the per-door merge orders (rows split by the side of x 9, two door columns) the sim leaves out.
+- **The multicast over mz (task 3, candidate checked, not priced).** In 286027 the first multicast (no reads under it)
+  runs at or below mz (1429 / 3322 / 5436 / 2961 against mz 1520 / 3575 / 5773 / 2894 at 4/8, 3/20, 2/32, 3/16); every
+  later one runs 390 / 800 / 1180 / 460 cycles over that first one. Under it the cross reads of the same block return
+  on NoC1 (issued 0.4-0.9 k before X_VAL, barrier immediate at arrival). il_load's NoC1 response loads per block
+  (`lk1_patch.py`): the busiest NoC1 x link carries 28 / 55 / 56 / 44 packets (10 flits) a block, its row sum 84 /
+  210 / 328 / 168. One link's flits (280 / 550 / 560 / 440) give the excess at 4/8, 3/20, 3/16 to 0.7-1.05x but 2/32 at
+  0.48x; the row sum over-counts by 2-4x with a ratio that falls with depth. So the shared-link mechanism has the right
+  size but neither form fits all four; the multicast tree's NoC1 links and the responses' timing inside the window
+  are needed before it can be priced. Open (§4 PRV-1).
+- **Landing (rule: every pick move measured <= old and <= tt, and il accuracy not worse).** Against 1ab15d57b4d,
+  default on: 332 cases 3 picks move (QB2 q27_inproj_p128 4/8 -> 3/16 1x3 pad, measured 0.918, passes; Galaxy il_head
+  27/1 -> 18/1, measured 0.994, passes; Galaxy q27_inproj_p128 2/20 -> 3/16 1x3 pad, 286026 not yet run), 5 prices
+  move with the same pick; per-die d1-d3: the QB2 move only. Accuracy (547 configs, stamped / solved, mean / rms):
+  overall -0.010 / 0.067 and +0.002 / 0.057 -> -0.011 / 0.067 and +0.001 / 0.057; il (83) +0.024 / 0.108 and +0.035 /
+  0.100 -> +0.020 / 0.109 and +0.031 / 0.102. The il rms grows (0.001 / 0.002) and one move is unmeasured, so the rule
+  holds them: `1D_ILDOOR` and `1D_ILLATE` are default off (249c1d79abc + this change), picks and prices equal
+  1ab15d57b4d's. Λ alone (ILDOOR off) moves no pick and no il statistic (one price by 0.2 %). To land them: 286026's
+  Galaxy move measured <= 2/20 and <= tt, and an il accuracy at least neutral, i.e. the share-starved landing priced.
 - **Galaxy result (286026, waiting on 285976).** Pending. It must show 3/16 1x3 at or below 2/20 1x2. Analyse with
   `prva_an.py out_286026`.
 
@@ -10250,9 +10295,13 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   ibw 15: ~1.4 k, ibw 6: ~70): NTP's depth mechanism, today only in DBK-1's fitted tail (0 on all of these). Next:
   that loss in closed form, then ILDOOR with it.
   **Update (PRVA, §2.44):** DBK (a)'s reader block is now the latest row's landing behind the busiest door's block,
-  max(T1, IL_ISS0 + IL_RT + Rb / nb), and ILDOOR is on with it. Both are default on the branch pending 286026 / 286027.
-  This fixes the three orders. The il-bound deep misses and the share starvation (the slowest row 2-3 blocks late) stay
-  open; the stamps are for them.
+  max(T1, IL_ISS0 + IL_RT + Rb / nb), with ILDOOR; held behind 1D_ILLATE=1 + 1D_ILDOOR=1 (il rms +0.001 / +0.002,
+  Galaxy move unmeasured). 286151's zones locate the deep miss: t5120 2/10's period is the 3-block il_go loop on the
+  slowest row's share-starved landing (2.3-3.5 door blocks after its issue), nwt 2/15 tt's is the tt in0 sender's loop
+  (10.6 k vs 6.7 k priced), and the solved clock (1.2 vs 1.35 GHz) flips nwt's pair. Next: Λ_slow in closed form from
+  each busiest door's merge order (both door columns, the x 9 split) under the fast rows' run-ahead the il_go loop
+  allows (2 blocks), then the il_go loop (mz + fl0 + Λ_slow + credit) / 3 in IL0; the tt in0 sender's loop with DRAM
+  activations; and the multicast's NoC1 tree against ILNOC1's cross responses.
 - **PRV-2 (2026-12-16, §2.42): the 2D read of an in-place weight.** 26 of 72 measured inplace / prep pairs run
   >= 1.9 % slower in place, priced alike (ws_p512 -35..-39 %, bs_* in place -3..-18 %); the in-place 2D read (one strip
   per bank through out_perm) lacks the response-side mechanisms. Next item.
