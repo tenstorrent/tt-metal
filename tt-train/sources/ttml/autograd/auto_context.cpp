@@ -4,9 +4,12 @@
 
 #include "auto_context.hpp"
 
+#include <yaml-cpp/yaml.h>
+
 #include <optional>
 #include <sstream>
-#include <yaml-cpp/yaml.h>
+#include <stdexcept>
+#include <utility>
 
 #include "core/distributed/distributed.hpp"
 #include "core/tt_profiler.hpp"
@@ -93,6 +96,8 @@ void AutoContext::close_device() {
     // Its axes and sizes were derived from the mesh being closed.
     m_parallelism_context.reset();
     m_gradient_reduce_dtype = std::nullopt;
+    // Destroying the split unloads it. The destructor doesn't throw, so closing always finishes.
+    m_sub_device_split = nullptr;
     m_device = nullptr;
     // Drop the process-global fabric config that open_device_mesh may have
     // installed via enable_fabric(). Without this, fabric stays armed for
@@ -152,6 +157,31 @@ core::TTProfiler& AutoContext::get_profiler() {
         m_profiler = std::make_unique<core::TTProfiler>();
     }
     return *m_profiler;
+}
+
+void AutoContext::load_sub_devices(std::vector<tt::tt_metal::CoreRangeSet> cores) {
+    if (!m_device) {
+        throw std::runtime_error("load_sub_devices needs an open device.");
+    }
+    if (m_sub_device_split) {
+        throw std::runtime_error("A sub-device split is already loaded. Unload it first.");
+    }
+    m_sub_device_split = std::make_unique<core::SubDeviceSplit>(m_device->get_device(), std::move(cores));
+}
+
+void AutoContext::unload_sub_devices() {
+    if (!m_sub_device_split) {
+        return;
+    }
+    if (m_sub_device_split->open_scopes() > 0U) {
+        throw std::runtime_error("Close the sub-device scopes that are still open before unloading the split.");
+    }
+    // Release the split first, so a failed unload leaves none behind.
+    std::exchange(m_sub_device_split, nullptr)->unload();
+}
+
+core::SubDeviceSplit* AutoContext::get_sub_device_split() {
+    return m_sub_device_split.get();
 }
 
 [[nodiscard]] core::distributed::CCLResources& AutoContext::get_ccl_resources() {

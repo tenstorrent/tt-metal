@@ -329,6 +329,19 @@ void py_module(nb::module_& m) {
         py_auto_context.def("get_profiler", &AutoContext::get_profiler, nb::rv_policy::reference, "Get profiler");
         py_auto_context.def("close_profiler", &AutoContext::close_profiler, "Close profiler");
         py_auto_context.def("get_ccl_resources", &AutoContext::get_ccl_resources, "Get CCL resources");
+        py_auto_context.def(
+            "load_sub_devices",
+            &AutoContext::load_sub_devices,
+            nb::arg("cores"),
+            "Split the open device into one sub-device per set of Tensix cores, until unload_sub_devices or "
+            "close_device. With more than one, the sets must cover every Tensix core. This thread's work runs on "
+            "sub-device 0, or on the one the innermost ttml.core.sub_device names. Work on different sub-devices may "
+            "overlap, with the same results as running in order.");
+        py_auto_context.def(
+            "unload_sub_devices",
+            &AutoContext::unload_sub_devices,
+            "Give the device back its whole grid. Raises if sub-device scopes are still open. Does nothing without a "
+            "split.");
 
         // Socket manager controls
         py_auto_context.def(
