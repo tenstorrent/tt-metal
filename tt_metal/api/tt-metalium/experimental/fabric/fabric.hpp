@@ -35,6 +35,9 @@ class ControlPlane;
 class FabricNodeId;
 enum class RoutingDirection;
 struct FabricEriscDatamoverConfig;
+namespace detail {
+class Metal2FabricMuxConfigAccess;
+}  // namespace detail
 // Maximum buffer size of one full-size fabric channel in `mesh_device`'s context.
 size_t get_tt_fabric_channel_buffer_size_bytes(const tt::tt_metal::distributed::MeshDevice& mesh_device);
 size_t get_tt_fabric_packet_header_size_bytes();
@@ -345,6 +348,16 @@ public:
     uint32_t get_l1_base_semaphore_id() const;
 
 private:
+    friend class detail::Metal2FabricMuxConfigAccess;
+
+    // Places the mux's L1 map in program-local L1 that the caller reserves on the mux core, instead of at the fixed
+    // base_l1_address: the mux reads the map's address from its first common runtime arg, and publishes it in
+    // semaphore `l1_base_semaphore_id` of the mux core once it is ready for traffic. Returns the number of bytes that
+    // the caller reserves. Clients connect as they do to a mux placed with place_in_program_local_l1.
+    // The config must be built with base_l1_address = 0. Worker muxes only. Call before
+    // get_fabric_mux_compile_time_args().
+    uint32_t place_in_caller_reserved_l1(uint32_t l1_base_semaphore_id);
+
     // Checks that this config can move to program-local L1 and returns the size of the circular buffer that holds it.
     uint32_t validate_program_local_l1_placement() const;
 
@@ -427,10 +440,15 @@ private:
 
     MemoryMap memory_map_{};
 
-    // Set by place_in_program_local_l1.
+    // Set by place_in_program_local_l1 or place_in_caller_reserved_l1.
     bool in_program_local_l1_ = false;
     uint8_t program_local_l1_cb_index_ = 0;
     uint32_t l1_base_semaphore_id_ = 0;
+    // Set by place_in_caller_reserved_l1: the mux reads its map's address from its first common runtime arg.
+    bool l1_base_in_common_runtime_arg_ = false;
+
+    // The compile-time arg that tells the mux kernel where its map is.
+    uint32_t l1_placement_compile_time_arg() const;
 };
 
 /*
@@ -487,6 +505,7 @@ public:
     void place_in_program_local_l1(tt::tt_metal::Program& program, const tt::tt_metal::CoreRangeSet& mux_cores);
 
 private:
+    friend class detail::Metal2FabricMuxConfigAccess;
     friend void add_fabric_mux_v2_to_program(
         tt::tt_metal::Program& program,
         const FabricMuxV2Config& config,
@@ -517,6 +536,13 @@ private:
         const FabricNodeId& dst_fabric_node_id,
         uint32_t link_idx,
         tt::tt_metal::NOC forwarder_noc);
+
+    // Places the mux's L1 map in program-local L1 that the caller reserves on the mux core, instead of at the fixed
+    // base_l1_address: the forwarder and the manager read the map's address from their first common runtime arg, and
+    // the mux publishes it in semaphore `l1_base_semaphore_id` of the mux core when it starts. Returns the number of
+    // bytes that the caller reserves. Clients connect as they do to a mux placed with place_in_program_local_l1.
+    // The config must be built with base_l1_address = 0.
+    uint32_t place_in_caller_reserved_l1(uint32_t l1_base_semaphore_id);
 
     // The named compile-time args of the mux's forwarder and manager kernels, without the ids of the two mux-core
     // semaphores that add_fabric_mux_v2_to_program adds.
@@ -555,10 +581,15 @@ private:
 
     size_t memory_map_end_address_ = 0;
 
-    // Set by place_in_program_local_l1.
+    // Set by place_in_program_local_l1 or place_in_caller_reserved_l1.
     bool in_program_local_l1_ = false;
     uint8_t program_local_l1_cb_index_ = 0;
     uint32_t l1_base_semaphore_id_ = 0;
+    // Set by place_in_caller_reserved_l1: the mux reads its map's address from its first common runtime arg.
+    bool l1_base_in_common_runtime_arg_ = false;
+
+    // The compile-time arg that tells the mux kernels where their map is.
+    uint32_t l1_placement_compile_time_arg() const;
 };
 
 void add_fabric_mux_v2_to_program(

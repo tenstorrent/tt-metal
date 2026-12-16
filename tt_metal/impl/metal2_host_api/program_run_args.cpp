@@ -585,7 +585,7 @@ void PatchMeshSocketCrtas(const detail::ProgramImpl& program_impl, const MeshSoc
 bool HasFrameworkSuppliedArgs(const Kernel& kernel) {
     return !kernel.tensor_binding_handles().empty() || !kernel.scratchpad_binding_handles().empty() ||
            !kernel.global_semaphore_binding_handles().empty() || !kernel.mesh_socket_binding_handles().empty() ||
-           !kernel.fabric_connection_binding_handles().empty();
+           !kernel.fabric_connection_binding_handles().empty() || !kernel.fabric_mux_binding_handles().empty();
 }
 
 // Writes the address of each SUPPLIED GlobalSemaphore into the CRTA word of every binding of its parameter.
@@ -1257,11 +1257,12 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
     };
 
     // Patch every per-node RTA section that the framework (not the user) fills: the per-node
-    // TensorBinding section, then the fabric connection section. Shared by the main kernel_run_args loop and the
-    // binding-only second pass.
+    // TensorBinding section, then the fabric connection section, then the fabric mux section. Shared by the main
+    // kernel_run_args loop and the binding-only second pass.
     auto patch_framework_rtas = [&tensor_by_param](Kernel& kernel, std::string_view kernel_name) {
         PatchPerNodeBindingRtas(kernel, tensor_by_param, kernel_name, /*require_all=*/true);
         kernel.write_fabric_connection_runtime_args();
+        kernel.write_fabric_mux_runtime_args();
     };
 
     // Install a kernel's assembled CRTA buffer. set_common_runtime_args allocates storage but fatals

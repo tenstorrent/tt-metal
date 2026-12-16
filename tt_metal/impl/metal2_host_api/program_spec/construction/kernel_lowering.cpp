@@ -428,6 +428,13 @@ LoweredKernel LowerKernel(
     ta_bindings.rta_layout.fabric_connection_section_words = fc_bindings.section_words;
     ta_bindings.rta_layout.vararg_section_offset += fc_bindings.section_words;
 
+    // Fabric mux bindings: their per-node RTA section follows the fabric connection section and precedes the RTA
+    // varargs.
+    FabricMuxBindingsForKernel mux_bindings = ResolveFabricMuxBindingsForKernel(
+        kernel_spec, resources.fabric_muxes, /*fabric_mux_base_rta_word=*/ta_bindings.rta_layout.vararg_section_offset);
+    ta_bindings.rta_layout.fabric_mux_section_words = mux_bindings.section_words;
+    ta_bindings.rta_layout.vararg_section_offset += mux_bindings.section_words;
+
     // Positional CTAs: [ user CTA varargs | TensorBinding CTA payloads ]
     std::vector<uint32_t> compile_args = cta_varargs;
     compile_args.insert(compile_args.end(), ta_bindings.cta_words.begin(), ta_bindings.cta_words.end());
@@ -441,7 +448,11 @@ LoweredKernel LowerKernel(
              MetalContext::instance(context_id).get_control_plane().get_fabric_kernel_defines()) {
             defines.emplace(name, value);
         }
-        if (!kernel_spec.advanced_options.fabric_connection_bindings.empty() &&
+        // A kernel that binds a fabric connection or a fabric mux compiles its 2D fabric code exactly when the
+        // fabric is 2D.
+        const bool binds_fabric = !kernel_spec.advanced_options.fabric_connection_bindings.empty() ||
+                                  !kernel_spec.advanced_options.fabric_mux_bindings.empty();
+        if (binds_fabric &&
             MetalContext::instance(context_id).get_control_plane().get_fabric_context().is_2D_routing_enabled()) {
             defines.emplace("FABRIC_2D", "1");
         }
@@ -535,6 +546,7 @@ LoweredKernel LowerKernel(
     kernel->set_global_semaphore_binding_handles(std::move(global_semaphore_handles));
     kernel->set_mesh_socket_binding_handles(std::move(mesh_socket_handles));
     kernel->set_fabric_connection_binding_handles(std::move(fc_bindings.handles));
+    kernel->set_fabric_mux_binding_handles(std::move(mux_bindings.handles));
 
     // PrefetcherPipe accessors -> program slot ids (also part of the kernel cache key).
     if (!resource_bindings.prefetcher_pipes.empty()) {
