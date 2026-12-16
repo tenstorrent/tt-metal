@@ -71,6 +71,19 @@ ARMS = {
     "v1": ONE_PASS,
     "v18": ONE_PASS,
     "v18f4": (5, {K + "PROMPT_KEYFRAMES": "1"}),
+    # task 1966, served recipe of quality 'fast' with pictures (serving 998618dae9 h3.py stream_two_pass_job): 3 small
+    # forwards at 2/3 size, the learned upscaler, 1 full forward, Euler; num_inference_steps 4 as task 1971's cell e31
+    "p31": (
+        4,
+        {
+            K + "PROMPT_KEYFRAMES": "1",
+            K + "SAMPLER": "euler",
+            K + "LOWRES_SCALE": "2/3",
+            K + "LOWRES_UPSCALE": "learned",
+            K + "LOWRES_STEPS": "3",
+            K + "REFINE_STEPS": "1",
+        },
+    ),
 }  # p1s: the scene's own short prompt
 RUNG = {"p1s": 77824}  # the padded rows an arm must land on; the others: T1949_RUNG (served prompts, 79872)
 SEED0 = {"w": 40, "a": 42, "b": 52, "r": 56}  # six a clips take 42-47

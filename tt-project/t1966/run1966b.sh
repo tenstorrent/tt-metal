@@ -24,7 +24,7 @@ done
 [ "$(cat $W/COMMIT | cut -c1-12)" = c43101b15110 ] || { echo "T1966: tree $(cat $W/COMMIT) is not c43101b15110"; exit 3; }
 for st in "$@"; do
   IFS=/ read -r F P FW CELLS SEC <<< "$st"
-  { [[ $F = card || $F = hybrid ]] && [[ $P = voice || $P = plain ]] && [[ $FW = 4 || $FW = 8 ]] && [ -n "${SEC:-}" ]; } || { echo "T1966: bad stage $st"; exit 2; }
+  { [[ $F = card || $F = hybrid ]] && [[ $P = voice || $P = plain ]] && [[ $FW = 4 || $FW = 8 || $FW = 31 ]] && [ -n "${SEC:-}" ]; } || { echo "T1966: bad stage $st"; exit 2; }
   [ $P = plain ] || for c in ${CELLS//,/ }; do [ -s $Q/job/prompts/${c%%:*}.txt ] || { echo "T1966: missing prompt of cell $c"; exit 3; }; done
 done
 JOB=${BROKER_JOB_TAG:-${TT_DEVICE_MCP_JOB_TAG:-nojob}}; JOB=${JOB%%-*}
@@ -56,7 +56,7 @@ for st in "$@"; do
   fi
   export T1949_ROOT=$O T1949_DEADLINE=$DL T1949_PROC=$P
   if [ $P = voice ]; then export T1949_ARMS=v18 MINIMAX_H3_AUDIO_T_SHARD=1 T1964_CELLS=$CELLS; unset T1949_FORWARDS
-  else export T1949_ARMS=p1 MINIMAX_H3_AUDIO_T_SHARD=0 T1949_FORWARDS=$FW; unset T1964_CELLS; export T1949_SEEDS=$CELLS; fi
+  else export T1949_ARMS=p1 MINIMAX_H3_AUDIO_T_SHARD=0 T1949_FORWARDS=$FW; [ $FW != 31 ] || export T1949_ARMS=p31 T1949_FORWARDS=4; unset T1964_CELLS; export T1949_SEEDS=$CELLS; fi
   PYT="$PYBIN/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t1949"
   echo "T1966 $L $F-$P$FW: $CELLS, tree $(cat $W/COMMIT), job $JOB, $left s, load1 $(cut -d' ' -f1 /proc/loadavg), $(TZ=America/Los_Angeles date '+%H:%M:%S PST')"
   RUNLOG=$O/run-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
