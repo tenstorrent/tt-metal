@@ -74,7 +74,7 @@ class SubBcastColCustomUnpacker(Unpacker):
             f"_llk_unpack_AB_sub_bcast_col_custom_("
             f"L1_ADDRESS({buffer_a}[{block.tile_id_src_a}]), "
             f"L1_ADDRESS({buffer_b}[{block.tile_id_src_b}]), "
-            f"{ct_dim});\n"
+            f"{ct_dim}, {compute_unit.src_a.tile_size});\n"
         )
 
     def uninit(

@@ -109,7 +109,11 @@ static inline void unpack_experimental_(RUNTIME_PARAMETERS params, [[maybe_unuse
         // sdpa_sub_bcast_col: RMW Haloize_mode=0 (transpose within face) + set both unpacker x_end.
         // Loads srcB once + ct_dim srcA tiles, paired with the MATH bcast-col reuse scaffold.
         _llk_unpack_AB_sub_bcast_col_init_custom_(tensor_shape);
-        _llk_unpack_AB_sub_bcast_col_custom_(L1_ADDRESS(params.buffer_A[0]), L1_ADDRESS(params.buffer_B[0]), 1 /* ct_dim */);
+        _llk_unpack_AB_sub_bcast_col_custom_(
+            L1_ADDRESS(params.buffer_A[0]),
+            L1_ADDRESS(params.buffer_B[0]),
+            1 /* ct_dim */,
+            L1_ADDRESS(params.buffer_A[1]) - L1_ADDRESS(params.buffer_A[0]) /* tile_size_a */);
         _llk_unpack_AB_sub_bcast_col_uninit_custom_();
     }
 }

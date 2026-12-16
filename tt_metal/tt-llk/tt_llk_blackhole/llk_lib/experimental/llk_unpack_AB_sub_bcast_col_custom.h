@@ -34,8 +34,18 @@ inline void _llk_unpack_AB_sub_bcast_col_init_custom_(const ckernel::TensorShape
 }
 
 // Custom blocked unpack: one SrcB tile + ct_dim SrcA tiles.
-inline void _llk_unpack_AB_sub_bcast_col_custom_(const std::uint32_t address_a, const std::uint32_t address_b, const std::uint32_t ct_dim = 1)
+// @param address_a L1 address of the first SrcA tile; the ct_dim SrcA tiles are contiguous.
+// @param address_b L1 address of the SrcB tile.
+// @param ct_dim Number of SrcA tiles.
+// @param tile_size_a Size of one SrcA tile in L1, in 16-byte words. Tile i is read from
+//        address_a + i * tile_size_a. Stepping the W counter instead does not reach the next tile
+//        of a block float operand: W only advances the datum index within the data section, while
+//        each tile in L1 starts with its own exponent section.
+inline void _llk_unpack_AB_sub_bcast_col_custom_(
+    const std::uint32_t address_a, const std::uint32_t address_b, const std::uint32_t ct_dim, const std::uint32_t tile_size_a)
 {
+    LLK_ASSERT(ct_dim == 1 || (tile_size_a > 0 && tile_size_a <= 0xffff), "SrcA tile size must fit the address-step register");
+
     TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111); // reset counters
 
     // Program srcA and srcB base addresses
@@ -53,6 +63,17 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(const std::uint32_t address_a, 
     // Stall unpacker until pending CFG writes from Trisc have completed
     TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 
+    // SrcA base address register of the context this call programmed.
+    const std::uint32_t base_address_a_reg = (0 == unp_cfg_context) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
+    if (ct_dim > 1)
+    {
+        // TMP0 holds the current SrcA tile address, TMP1 the step to the next tile.
+        TT_SETDMAREG(0 /*Payload_SigSelSize*/, LOWER_HALFWORD(address_a), 0 /*SetSignalsMode*/, LO_16(p_gpr_unpack::TMP0));
+        TT_SETDMAREG(0 /*Payload_SigSelSize*/, UPPER_HALFWORD(address_a), 0 /*SetSignalsMode*/, HI_16(p_gpr_unpack::TMP0));
+        TT_SETDMAREG(0 /*Payload_SigSelSize*/, LOWER_HALFWORD(tile_size_a), 0 /*SetSignalsMode*/, LO_16(p_gpr_unpack::TMP1));
+        TT_SETDMAREG(0 /*Payload_SigSelSize*/, 0, 0 /*SetSignalsMode*/, HI_16(p_gpr_unpack::TMP1));
+    }
+
     constexpr std::uint8_t ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0 = 0b00'00'00'00;
 
     // Unpack srcB once (it will be reused via broadcast for all srcA tiles)
@@ -61,8 +82,15 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(const std::uint32_t address_a, 
     // Unpack srcA tiles sequentially
     for (std::uint32_t i = 0; i < ct_dim; i++)
     {
+        if (i > 0)
+        {
+            // Point the SrcA base address at the next tile.
+            TTI_ADDDMAREG(0 /*OpBisConst*/, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP1);
+            TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+            TT_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, base_address_a_reg);
+            TTI_NOP; // WRCFG takes 2 cycles
+        }
         TTI_UNPACR(p_srcs::SrcA, ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0, 0, 0, 0, 1, 1 /* dvalid */, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_INCADCZW(p_setadc::UNP_A, 0, 0, 1, 0);
     }
 
     // T6::SEMGET for context release
