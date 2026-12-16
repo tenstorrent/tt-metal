@@ -893,3 +893,21 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
   out/j17/done-fl6s: `tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t1971/sound1971.py j17`,
   check the `LOAD j17: refine_sound` line, then 'VERDICT fl6: go' or 'miss' by the written lines; the picker cells'
   loudness from j18 and j19; 'VERDICT tx10p4: proposal' or 'miss'; the final table and the chat message.
+
+## State 14:45 PST 12-16 (run 8115, continued)
+
+- 14:42 PST the stream ended: list run d passed the gate (st6 off s43 beside run a's off s42); b and c follow at their
+  next look. Chain c9 submitted j17.2 as broker job 210 at 14:42:54 PST (fl6s, the loudness re-read, then fl10s ... tx5s).
+- Posted 14:41 PST: the `update:` note on the stall (text /home/smarton/fasth3/data/t1971/note-stall-1441.txt) and
+  'ROWS lcm cells nine seeds, VBench of seeds 45-50' (text .../note-nine-vb.txt; fl5p4's dynamic_degree seed 46 on = 0).
+- overbar1971.py fixed (2b212400feea): a VBench miss whose off SD is 0 no longer divides by zero.
+- Follow-on poster `t1971-post2` (run 8115; tt-project/t1971/post1971b.sh): the first poster (pid 290548) stops 4 h
+  after its start (17:25 PST) or when list run a and chain c9 have ended, which can be before runs b, c, d finish.
+  post1971b.sh waits for the first poster's .rc, then posts from the same record until every list run a-d and chain
+  c9 have ended (or 8 h). No line is posted twice.
+- Wake probe: `bash tt-project/t1971/probe-8115.sh` (0 when out/j17/done-fl6s exists and
+  /home/smarton/fasth3/data/t1971/verdict-fl6-reread.txt does not; when chain c9 or the follow-on poster has ended; or
+  from 17:15 PST while st6's or fl15's motion line is not in the posted record). The run that posts 'VERDICT fl6'
+  after the re-read writes its text to verdict-fl6-reread.txt.
+- Expected with four places from 14:44 PST: st6's motion row about 15:00-15:05 PST, fl15's about 15:40-15:50 PST,
+  then tx5 and st5 about 16:10 PST.
