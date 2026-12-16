@@ -70,3 +70,8 @@ the clip is > 0.05 s slower.
 - ROWS note with late forms posted 12:57 PST.
 - Landing head 8f14ca6224ce in worktrees/t1990-land: `ttp checks` (checks1990, run 8057 dir) at check 3/4; `ttp push` refuses until it passes. Next: `ttp push --detach` in t1990-land, then `ttp note "landed: ..."`, post landed, sulphur note (served tree 3159993419c8 does not contain it; off switch MINIMAX_H3_REFINE_SOUND=off).
 - Job H (chain1990h.sh, detached name t1990h): H1 LightX2V 4 + HyperFlow 8, H2 Mystic md/mo/mb + old 10Eros. Submit refused while another owner's jobs wait on blx04; chain retries. Read T1990PROOF lines, then final ROWS by 14:00 PST.
+
+## 13:10 PST 12-16: landed, notes sent, job H running
+- ttp push: 3f5bd8629a95 (web 8+3) and 8f14ca6224ce (picker 4+3) on ltx-rt; `landed:` note and sulphur note bd5332aed8a37db2 sent (3 points: serve line c3aa12b56948 and tree 3159993419c8 lack c378b3b31b80; off key MINIMAX_H3_REFINE_SOUND=off, 0 raises).
+- Job H1 = broker job 185 (LightX2V 4, HyperFlow 8) running since 12:57 PST; H2 (Mystic md/mo/mb, old 10Eros) follows via chain1990h.sh. Probe: data/t1990/chain.done or no chain process.
+- Next: read T1990PROOF lines in data/t1990/out/h-*/proof.txt, final ROWS note by 14:00 PST (which pass's sound per recipe and card reference), result message.
