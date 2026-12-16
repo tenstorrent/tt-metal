@@ -121,6 +121,7 @@ class TtM4PrefillRuntime:
         # Bring-up hook: set to a dict to receive {global layer: (pre_ffn, out)} device tensors of the last chunk, and
         # self.last_hidden (the final residual) on the last rank. Off in serving.
         self.taps = None
+        self._pool_users = None  # kv_cache.num_users when the open-group window (config 02) is exported
         self.last_hidden = None
 
     # ------------------------------------------------------------------ inputs
@@ -189,11 +190,22 @@ class TtM4PrefillRuntime:
         assert d2h_service is None or metadata_msg is not None, "the D2H ack record needs metadata_msg"
         # Admission (frontend context_window) enforces prompt + output <= M4_MAX_CONTEXT; this is the backstop.
         check_chunk_end(actual_end)
+        # P2D migrate ranges are cut at the engine's chunk positions (tt-d-gen prefill_reader: [chunk start, end)):
+        # alias 02's order safety needs every interior boundary on 128 (decode reads only the home of chunk
+        # (len-1)//128, which only the final command may write). Starts are 128-aligned; only a ragged (final)
+        # chunk may end off 128.
+        assert actual_start % 128 == 0 and (actual_end % 128 == 0 or actual_end < actual_start + self.config.chunk_size), (
+            f"chunk [{actual_start}, {actual_end}): migrate-range boundaries must be 128-aligned except a ragged "
+            f"final chunk's end"
+        )
         if self.config.use_trace and self._traces:
             return self._replay(input_tensor, slot_id, actual_start, actual_end, d2h_service, metadata_msg)
         cfg = self.config
         with zone("chunk_context", COARSE):  # positions, RoPE tables, device row tensors: once per chunk
-            ctx = self.layers[0].attn.chunk_context(actual_start, cfg.chunk_size, slot=slot_id, end=actual_end)
+            self._pool_users = kv_cache.num_users if getattr(kv_cache, "pool_window", None) is not None else None
+            ctx = self.layers[0].attn.chunk_context(
+                actual_start, cfg.chunk_size, slot=slot_id, end=actual_end, pool_users=self._pool_users
+            )
         if d2h_service is not None:  # P7: the layer's 12 B {slot,start,end} record goes out over D2H, no host sync
 
             def ack(l):
@@ -305,7 +317,8 @@ class TtM4PrefillRuntime:
                 self._tin = inp
                 inp = self.make_chunk_input([0] * C, s)
             ttnn.copy(inp, self._tin)  # the replay's staging copy (compiled here)
-            ctx = self.layers[0].attn.chunk_context(s, C, slot=0, end=s + C)
+            self._pool_users = kv_cache.num_users if getattr(kv_cache, "pool_window", None) is not None else None
+            ctx = self.layers[0].attn.chunk_context(s, C, slot=0, end=s + C, pool_users=self._pool_users)
             self._forward(self._tin, kv_cache, ctx, 0, s, s + C, self._trace_ack(True) if k == 0 else None)
             ttnn.synchronize_device(self.mesh_device)
             tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=0)
@@ -326,7 +339,9 @@ class TtM4PrefillRuntime:
             ttnn.copy(input_tensor, self._tin)
             if d2h_service is not None:
                 ttnn.copy(metadata_msg, self._md)
-            self.layers[0].attn.chunk_context(actual_start, self.config.chunk_size, slot=slot_id, end=actual_end)
+            self.layers[0].attn.chunk_context(
+                actual_start, self.config.chunk_size, slot=slot_id, end=actual_end, pool_users=self._pool_users
+            )
         with zone("replay", COARSE):
             ttnn.execute_trace(self.mesh_device, tid, cq_id=0, blocking=False)
         if d2h_service is None and self._sink is not None:

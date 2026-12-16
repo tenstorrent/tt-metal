@@ -12,13 +12,15 @@ Two configs, named by position like the M3 / blaze decode tables (the KV manager
     "01" index_k pooled 4:1 index keys in rotary_permutation(128, 64) order, bfp8 TILE, 128 wide.
                  One chunk = one 32-row tile row = 32 pooled keys = 128 tokens; 4 tiles * 1088 B = 4352 B.
 
-    "02" pool_state (PREFILL_M4_MIGRATE_POOL_STATE=1; decode's reports/1m/pool_state, t4 relay 12-16): a
-                 Snapshot config (KVM main's state type, as K3's KDA state) holding the open 4-token index group's
-                 raw keys (x @ Wkey, fp32 -> BF16 RNE, no norm / RoPE) for a hand-off of n tokens (n = len - 1):
-                 rows 0..k-1 = positions 4*(n//4) .. n-1 (k = n % 4), rows >= k zero (all zero at k = 0). One 1 KiB
-                 window per (layer, slot) in decode's byte order [shard 0-3][face 0-1][row 0-3][16 ch] BF16.
-                 Synthetic axis of 8 x 16 positions (max_sequence_length 128, chunk_n_tokens 16): chunk c = decode
-                 CP rank c's copy; prefill exports ONE window (SP chip 0) and all 8 chunks point at it.
+    "02" pool_state (PREFILL_M4_MIGRATE_POOL_STATE=1; "ALIAS 02", t4 decision 12-16): the open 4-token index
+                 group's raw keys (x @ Wkey, fp32 -> BF16, no norm / RoPE) for a hand-off of n tokens (n = len - 1):
+                 rows 0..k-1 = positions 4*(n//4) .. n-1 (k = n % 4), rows >= k zero; row 3 (never used by decode)
+                 carries decode's stamp. One 1 KiB window per (layer, slot) in decode's byte order
+                 [shard 0-3][face 0-1][row 0-3][16 ch] BF16. A plain Kv config of 128-token chunks over
+                 [0, max_seq_len) (store-compatible at store_blob_tokens 128): EVERY chunk of a (layer, slot) points
+                 at that one window on SP chip 0. Decode's destination is position-keyed and it reads only chunk
+                 (len - 1) // 128, which only the request's final migrate writes, after the final chunk's in-layer
+                 window write (order-safe by construction; the engine holds the slot until the burst completes).
 
 Both configs address positions in TOKENS (index_k with chunk_n_tokens = 128), so one (layer, slot, position) means
 the same token span on both sides whatever their pooling granularity.
@@ -54,8 +56,7 @@ def migrate_index_k() -> bool:
     if v not in ("0", "1"):
         raise ValueError(f"PREFILL_M4_MIGRATE_INDEX_K must be 0 or 1, got {v!r}")
     return v == "1"
-POOL_STATE_COPIES = 8  # config "02" synthetic chunks: one per decode CP rank, all aliasing prefill's window
-POOL_STATE_CHUNK_TOKENS = 16  # synthetic positions per chunk; extent = COPIES * 16 = 128
+POOL_STATE_CHUNK_TOKENS = 128  # config "02": token-paged like index_k; every chunk aliases the (layer, slot) window
 POOL_WINDOW_ROWS, POOL_WINDOW_WIDTH = 4, 128  # one index group (pool 4) x idx_dim
 POOL_WINDOW_BYTES = POOL_WINDOW_ROWS * POOL_WINDOW_WIDTH * 2  # BF16: 1 KiB, one ROW_MAJOR page per (layer, slot)
 
@@ -96,11 +97,11 @@ def unpack_pool_window(flat):
 
 def pool_window_locations(*, base_addr, num_banks, num_users, stage_count, first_layer, page_bytes=POOL_WINDOW_BYTES):
     """Yield (global_layer, slot, bank, byte_offset) of each (layer, slot) window in an interleaved DRAM buffer of
-    one page per fold slot = slot * stage_count + local_layer (page i on bank i % num_banks at base + i // num_banks
-    pages)."""
-    for slot in range(num_users):
-        for local_layer in range(stage_count):
-            fold = slot * stage_count + local_layer
+    one page per (layer, slot), LAYER-major: page i = local_layer * num_users + slot (so a layer's slots are one
+    contiguous row range the layer rewrites in place), on bank i % num_banks at base + i // num_banks pages."""
+    for local_layer in range(stage_count):
+        for slot in range(num_users):
+            fold = local_layer * num_users + slot
             yield first_layer + local_layer, slot, fold % num_banks, base_addr + (fold // num_banks) * page_bytes
 
 
@@ -130,14 +131,6 @@ def _make_config(num_layers, max_seq_len, num_users, chunk_n_tokens, chunk_size_
     return c
 
 
-def _pool_state_config(num_layers, num_users):
-    c = _make_config(
-        num_layers, POOL_STATE_COPIES * POOL_STATE_CHUNK_TOKENS, num_users, POOL_STATE_CHUNK_TOKENS, POOL_WINDOW_BYTES
-    )
-    c.tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot
-    return c
-
-
 def chunk_locations(*, base_addr, num_banks, num_users, stage_count, first_layer, sp_row, sp, chunk_size,
                     max_seq_len, tokens_per_bank_chunk, chunk_bytes):
     """Yield (global_layer, slot, token_position, bank, byte_offset) for one chip / one cache, in walk order.
@@ -159,8 +152,8 @@ def chunk_locations(*, base_addr, num_banks, num_users, stage_count, first_layer
 def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp, chunk_size, pool_ratio, path,
                                        stage_layouts=None, include_index_k: bool = True,
                                        include_pool_state: bool = False) -> str:
-    """Build the M4 table ("00" latent, plus "01" index_k when include_index_k, plus "02" pool_state (Snapshot)
-    when include_pool_state) and export it to ``path``. ``stage_layouts``: one gathered layout per
+    """Build the M4 table ("00" latent, plus "01" index_k when include_index_k, plus "02" pool_state (Kv, 128-token
+    chunks aliasing one window per (layer, slot)) when include_pool_state) and export it to ``path``. ``stage_layouts``: one gathered layout per
     ``kv_migration_stages`` entry (latent[, index_k][, pool_window]); None = this rank's mesh alone."""
     seq = kv_cache.max_seq_len
     users = kv_cache.num_users
@@ -212,7 +205,8 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
     table = ttnn.experimental.disaggregation.KvChunkAddressTable({
         **{config_name(i): _make_config(total, seq, users, tok // k, nbytes // k)
            for i, (_, tok, nbytes, k) in enumerate(specs)},
-        **({config_name(len(specs)): _pool_state_config(total, users)} if include_pool_state else {})})
+        **({config_name(len(specs)): _make_config(total, seq, users, POOL_STATE_CHUNK_TOKENS, POOL_WINDOW_BYTES)}
+           if include_pool_state else {})})
 
     hosts = set()
     for cid, (label, tok, nbytes, k) in enumerate(specs):
@@ -237,7 +231,7 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
                         loc.device_group_index = group
                         table.set(layer, pos + e * etok, slot, loc, cid)
 
-    if include_pool_state:  # the 8 synthetic chunks (decode CP ranks) all read prefill's one window on SP chip 0
+    if include_pool_state:  # every 128-token chunk of a (layer, slot) reads that slot's one window on SP chip 0
         for stage in stage_layouts[-1]:
             fid = stage["fnids"][0][0]
             group = table.add_device_group([fid])
@@ -248,17 +242,17 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
             for layer, slot, bank, addr in pool_window_locations(
                     base_addr=stage["base_addr"], num_banks=stage["num_banks"], num_users=users,
                     stage_count=stage["count"], first_layer=stage["first_layer"]):
-                for r in range(POOL_STATE_COPIES):
+                for pos in range(0, seq, POOL_STATE_CHUNK_TOKENS):
                     loc = ttnn.experimental.disaggregation.KvCacheLocation()
                     loc.noc_addr = (bank << 32) | addr
                     loc.size_bytes = POOL_WINDOW_BYTES
                     loc.device_group_index = group
-                    table.set(layer, r * POOL_STATE_CHUNK_TOKENS, slot, loc, len(specs))
+                    table.set(layer, pos, slot, loc, len(specs))
 
     ttnn.experimental.disaggregation.export_to_protobuf_file(table, path)
     k01 = f", 01 index_k {specs[1][1]} tok/{specs[1][2]} B" if len(specs) > 1 else ", index_k NOT exported"
     if include_pool_state:
-        k01 += f", 02 pool_state Snapshot {POOL_STATE_COPIES}x{POOL_WINDOW_BYTES} B (one window)"
+        k01 += f", 02 pool_state {POOL_STATE_CHUNK_TOKENS} tok/{POOL_WINDOW_BYTES} B (all chunks alias one window)"
     logger.info(f"[migration] M4 KV chunk table -> {path} (configs 00 latent {specs[0][1] // specs[0][3]} tok/"
                 f"{specs[0][2] // specs[0][3]} B{k01}; stages={len(stage_layouts[0])}, layers={total}, "
                 f"entries={table.total_entries()})")

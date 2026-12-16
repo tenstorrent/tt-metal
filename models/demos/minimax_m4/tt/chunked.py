@@ -68,8 +68,9 @@ class M4Caches(KvCaches):
     # 1-element device user-id tensors the gather reads its slot from (P12: no program depends on the slot).
     gather_bufs: dict = field(default_factory=dict, repr=False)
     user_ids: dict = field(default_factory=dict, repr=False)
-    # Open index-group hand-off (runners/kv_chunk_table.py config 02 Snapshot): ROW_MAJOR bf16 [users*layers, 1, 1, 512]
-    # interleaved, one 1 KiB page per fold slot; replicated, only SP chip 0's copy is exported. None = not migrated.
+    # Open index-group hand-off (runners/kv_chunk_table.py config 02): ROW_MAJOR bf16 [layers*users, 1, 1, 512]
+    # interleaved, one 1 KiB page per (layer, slot), layer-major; replicated, only SP chip 0's copy is exported.
+    # None = not migrated.
     pool_window: ttnn.Tensor | None = field(default=None, repr=False)
 
     @property
@@ -198,6 +199,10 @@ def idx_headmax() -> str:
     return v
 
 
+# Exact one-hot selection of fp32 raw keys (write_pool_window): HiFi4, fp32 DEST.
+_FP32_ACC = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+)
 _CONSTS: dict = {}  # (id(mesh), name, size) -> replicated device constant, shared by every layer
 _INPUTS: dict = {}  # (id(mesh), name) -> persistent per-chunk input (tensor_meta path), rewritten in place
 
@@ -329,7 +334,9 @@ class M4ChunkedAttention(M4PrefillAttention):
             ttnn.ReplicateTensorToMesh(self.mesh),
         )
 
-    def chunk_context(self, start: int, chunk: int, slot: int | None = None, end: int | None = None) -> dict:
+    def chunk_context(
+        self, start: int, chunk: int, slot: int | None = None, end: int | None = None, pool_users: int | None = None
+    ) -> dict:
         """Per-chunk inputs every layer of the stage shares, built once per chunk (runtime.prefill_chunk): row
         positions, the RoPE tables and, on the device indexer path, each row's position and own block on device.
         tensor_meta (and slot/end given): also the slot / start / end device scalars of the KV writes and gathers,
@@ -352,7 +359,40 @@ class M4ChunkedAttention(M4PrefillAttention):
                 "kstart": self._input_scalar("kstart", start // r),
                 "kend": self._input_scalar("kend", -(-end // r)),
             }
+        if pool_users is not None and slot is not None and end is not None:  # open index-group window (config 02)
+            # The hand-off is len - 1 tokens: this chunk's window is the open group after end - 1 (the final chunk's
+            # write is the one decode reads; see runners/kv_chunk_table.py "02").
+            sel = open_group_select(pos, end - 1, self.cfg.pool_ratio)  # [sp, 4, cl]
+            ctx["grp_sel"] = self._input_rows("grp_sel", sel.reshape(self.sp, 1, self.cfg.pool_ratio, -1), ttnn.float32)
+            hot = torch.zeros(1, 1, pool_users, 1)
+            hot[0, 0, slot, 0] = 1.0
+            ctx["slot_hot"] = _upload(self.mesh, "slot_hot", hot, ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                      ttnn.ReplicateTensorToMesh(self.mesh))
+            ctx["slot_cold"] = _upload(self.mesh, "slot_cold", 1.0 - hot, ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                       ttnn.ReplicateTensorToMesh(self.mesh))
         return ctx
+
+    def write_pool_window(self, raw, caches: M4Caches, ctx: dict, layer_slot: int):
+        """In-layer (before this layer's ack) export of the open index group's raw keys into caches.pool_window
+        row (layer_slot, slot), decode's byte order, rows >= k zero. raw: [1,1,cl,128] fp32 per chip (pooled_keys).
+        The group sits on one chip: select its rows (one-hot matmul), sum over the SP ring (exact: one non-zero
+        term), BF16, permute to [shard][face][row][16], then rewrite this layer's U slot pages with the slot's page
+        replaced (old * cold + window * hot: exact for 0/1 masks). Trace-safe: per-chunk inputs are persistent."""
+        c, U = self.cfg, caches.num_users
+        part = ttnn.matmul(ctx["grp_sel"], raw, dtype=ttnn.float32, compute_kernel_config=_FP32_ACC)  # [1,1,4,128]
+        allp = ttnn.all_gather(
+            part, dim=1, cluster_axis=self.sp_axis, num_links=self.num_links, topology=ttnn.Topology.Linear
+        )  # [1,sp,4,128]
+        win = ttnn.typecast(ttnn.sum(allp, dim=1, keepdim=True), ttnn.bfloat16)  # [1,1,4,128]
+        win = ttnn.reshape(ttnn.to_layout(win, ttnn.ROW_MAJOR_LAYOUT), (c.pool_ratio, 4, 2, 16))
+        win = ttnn.reshape(ttnn.permute(win, (1, 2, 0, 3)), (1, 1, 1, c.pool_ratio * c.idx_dim))  # decode order
+        win = ttnn.to_layout(win, ttnn.TILE_LAYOUT)
+        buf, w = caches.pool_window, caches.pool_window.shape[-1]
+        lo, hi = layer_slot * U, (layer_slot + 1) * U
+        old = ttnn.to_layout(ttnn.reshape(ttnn.slice(buf, [lo, 0, 0, 0], [hi, 1, 1, w]), (1, 1, U, w)), ttnn.TILE_LAYOUT)
+        new = ttnn.add(ttnn.multiply(old, ctx["slot_cold"]), ttnn.multiply(win, ctx["slot_hot"]))  # [1,1,U,512]
+        new = ttnn.reshape(ttnn.to_layout(new, ttnn.ROW_MAJOR_LAYOUT), (U, 1, 1, w))
+        ttnn.experimental.slice_write(new, buf, [lo, 0, 0, 0], [hi, 1, 1, w], [1, 1, 1, 1])
 
     def host_block_ids(self, block_ids) -> torch.Tensor:
         """Device top-k block ids [1,1,cl,K] per chip -> host [C, K] int64 natural ids (0xFFFFFFFF sentinels)."""
@@ -428,7 +468,12 @@ class M4ChunkedAttention(M4PrefillAttention):
 
         # --- indexer: write this chunk's pooled keys, gather the slot's key prefix, score, select.
         with zone("idx_keys"):
-            keys, _ = self.pooled_keys(x, tab)  # [1,1,cl/4,128] bf16
+            keys, raw = self.pooled_keys(x, tab)  # [1,1,cl/4,128] bf16
+        if caches.pool_window is not None and "grp_sel" in ctx:
+            with zone("pool_window"):
+                self.write_pool_window(raw, caches, ctx, layer_slot)
+            if getattr(self, "raw_tap", None) is not None:  # test only (test_m4_pool_window_export)
+                self.raw_tap.append(raw)
         with zone("kv_write_keys"):
             kq = ttnn.typecast(keys, ttnn.bfloat8_b)
             if meta is not None:  # tensor overload: slot / start / end are device scalars (trace-safe)

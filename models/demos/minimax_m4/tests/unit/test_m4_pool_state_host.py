@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Host-only: prefill's side of the open index-group hand-off (config "02" pool_state, a Snapshot; decode's
+"""Host-only: prefill's side of the open index-group hand-off (config "02" pool_state, "ALIAS 02"; decode's
 reports/1m/pool_state). No device.
 
 Pins: the 1 KiB window byte order [shard 0-3][face 0-1][row 0-3][16 ch] BF16 (RNE from fp32, rows >= k zero) against
 decode's test vectors (data/pool_state_vectors.pt = reports/1m/pool_state/vectors.pt, from its
 pool_state_cache_rows), the open group of an n-token hand-off, the interleaved page walk, and the table: 00/01
-unchanged, 02 appended as a Snapshot (extent 128, 16-token chunks of 1024 B), its 8 chunks per (layer, slot) all at
-the same address on SP chip 0.
+unchanged, 02 appended as a plain Kv config of 128-token 1024 B chunks, every chunk of a (layer, slot) at the same
+address on SP chip 0.
 """
 
 from __future__ import annotations
@@ -83,8 +83,8 @@ def test_window_rne_and_zero_rows():
 def test_window_walk():
     got = list(kt.pool_window_locations(base_addr=4096, num_banks=8, num_users=3, stage_count=5, first_layer=20))
     assert len(got) == 15
-    for i, (layer, slot, bank, addr) in enumerate(got):
-        assert (layer, slot) == (20 + i % 5, i // 5) and bank == i % 8 and addr == 4096 + (i // 8) * 1024
+    for i, (layer, slot, bank, addr) in enumerate(got):  # layer-major: page i = local_layer * users + slot
+        assert (layer, slot) == (20 + i // 3, i % 3) and bank == i % 8 and addr == 4096 + (i // 8) * 1024
 
 
 def _caches(users, layers, seq, pool=True):
@@ -128,26 +128,32 @@ def _rows(table, cid, layers, users, seq):
     return out
 
 
-def test_table_appends_pool_state_snapshot(tmp_path):
+def test_table_appends_pool_state_alias(tmp_path):
+    """02 = plain Kv, 128-token chunks over [0, max_seq), 1024 B each; every chunk of a (layer, slot) is the SAME
+    window (layer-major page on SP chip 0 of the owning stage); 00/01 identical to a table without 02."""
     t, users, seq = _build(tmp_path, "pool", True)
     ref, _, _ = _build(tmp_path, "ref", False)
     assert [t.config_name(i) for i in range(t.num_configs())] == ["00", "01", "02"]
-    for cid in (0, 1):  # 00 / 01 untouched by the extra config
+    for cid in (0, 1):
         assert _rows(t, cid, 5, users, seq) == _rows(ref, cid, 5, users, seq)
     kind = ttnn.experimental.disaggregation.KvChunkTensorType
-    assert [t.config(i).tensor_type for i in range(3)] == [kind.Kv, kind.Kv, kind.Snapshot]
+    assert [t.config(i).tensor_type for i in range(3)] == [kind.Kv] * 3
     c = t.config(2)
     assert (c.num_layers, c.max_sequence_length, c.num_slots, c.chunk_n_tokens, c.chunk_size_bytes) == (
-        5, 128, users, 16, 1024)
-    rows = _rows(t, 2, 5, users, 128)
-    for (layer, slot), locs in rows.items():
-        assert len(locs) == 8 and len(set(locs)) == 1, (layer, slot, locs)  # 8 CP-rank chunks, one window
+        5, seq, users, 128, 1024)
+    seen = set()
+    for (layer, slot), locs in _rows(t, 2, 5, users, seq).items():
+        assert len(locs) == seq // 128 and len(set(locs)) == 1, (layer, slot, len(locs))  # all chunks alias
         addr, size, fids = locs[0]
         rank, local = (0, layer) if layer < 3 else (1, layer - 3)
-        count = 3 if rank == 0 else 2
-        fold = slot * count + local
+        fold = local * users + slot
         assert size == 1024 and addr == ((fold % 8) << 32) | ((3 << 20) + (fold // 8) * 1024)
         assert fids == (repr(ttnn.FabricNodeId(ttnn.MeshId(rank), 0)),)  # SP chip 0 of the owning stage
+        seen.add((rank, addr))
+    assert len(seen) == 5 * users  # distinct windows per (layer, slot)
+    # a partial range (what one migrate command names) resolves to the same window
+    part = t.lookup_range(1, 5248, 9000, 0, 2)
+    assert {(l.noc_addr, l.size_bytes) for l in part if l.size_bytes} == {_rows(t, 2, 5, users, seq)[(1, 0)][0][:2]}
 
 
 def test_pool_state_needs_index_k_and_buffer(tmp_path, expect_error):
