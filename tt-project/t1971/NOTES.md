@@ -88,7 +88,7 @@ Next, in this order:
    of this week's cuts act on each recipe, open cuts. Then
    `ttp obligation receipt o1030 "<note text ref>" --milestone measured-seconds-served-recipes` and
    `bin/fasth3-box-hours add blx04 1971 <seconds> "j1 try 1"`.
-   If job 1 has not ended by 08:15 PST: a `ttp note` with the true time at once.
+   If job 1 has not ended by 08:16 PST: a `ttp note` with the true time at once (queue at 07:27 PST: sulphur job 058, cap 25 min, then task 1966 job 059, cap 10 min, then job 1; worst case end 08:12 PST).
 3. Launch the rest once j1's rows look sane:
    `ttp detach t1971-c2 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1971/job/chain1971.sh c2 j2:1 j3:1 j4:2 j5:2`
    (only after c1 has ended: `cat /home/smarton/fasth3/data/t1971/c1.done`).
