@@ -1,0 +1,28 @@
+ex2 seed 45, authors' fp32 render (order 6367): restart 1 on yyz2-c31u02, written 00:06 PST 12-16 by run 7796
+
+Why: yyz2-c31u02 was restarted (tt-buddy's broker recovery; not by FastH3). The box's up-since: 23:50:44 PST 12-15
+  (uptime -s 2026-12-16T07:50:44 UTC). The render job ref-ex2-s45y of run 7711 ended with the box.
+  The block watcher's line: 23:50:43 PST 12-15: ex2-s45 on yyz2-c31u02: the box gave no answer on 3 looks in a row (since about 6 min)
+Who restarted: the restart waiter rewatchb-ex2s45 of run 7711 (author/rewatch6367.sh), by itself. Its line in
+  state/ex2-s45/RESTARTS:
+  23:54:53 PST 12-15 start 1 as ref-ex2-s45-r1 on yyz2-c31u02, CPUS 6-20, 15 threads then 0 (box up since 2026-12-16T07:50:44): detached ref-ex2-s45-r1 on yyz2-c31u02 (pid 23872) log: /mnt/raid/smarton/fasth3-t1895/detach/ref-ex2-s45-r1.log rc:  /mnt/raid/smarton/fasth3-t1895/detach/ref-ex2-s45-r1.rc hand off: status waiting, survives_reboot true, retry_when "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --
+New job: ref-ex2-s45-r1 (ttp detach --remote, run 7711), chain1895a.sh ex2 45 with CPUS=6-20 THREADS=15.
+  python pid 23980, nice 19, affinity 6-20, torch 2.14.0+cpu, diffusers 0.40.0, 15 threads (run.log line of 23:54:59 PST).
+  Exactly one ref1517.py process of the account on the box (pgrep at 00:02 PST 12-16).
+Resumed from: forwards 1-3 read back from forward00.pt, forward01.pt, forward02.pt
+  (sha256 on the project host, state/ex2-s45/SHA256:
+    ex2-s45 forward00.pt 3d6e9dc604f253a631334326266fc3698ffaf5eaa177f7ae994d0126b305734b yyz2-d26u08 1797381117
+    ex2-s45 forward01.pt 50e76858f655510d977651a01ac1c712e4a44669689c264ce40cd94c2409e2e4 yyz2-c31u02 1797394689
+    ex2-s45 forward02.pt c5210234a371d927425d329788adb69b4acfa1586635bb3743d71d01ad61c0cf yyz2-c31u02 1797405695
+  ); forward 4 goes on after block 7 from blockstate-f4-b07.pt, saved 23:42:57 PST 12-15 before the restart:
+    tensor sha256 7172bcfb6dd27587d3e9f4725f04f4b5770692f5914a8423a5e7025192181998
+    file   sha256 92d72060406740a4b4c640c3e5b179fcf7c7fd6c9a60aa29e15c2e92cf79ad3a
+  (block 7 is one of the blocks Flash drops, so its state equals block 6's: same tensor sha256 in the run.log.)
+  The box's RESUMED.txt: 2026-12-16T07:56:01Z forward 4 resumed after block 7 from blockstate-f4-b07.pt tensor sha256
+  7172bcfb6dd27587d3e9f4725f04f4b5770692f5914a8423a5e7025192181998
+  Block 8 was the first block computed again; its partial work of 23:42:57-23:50 PST was lost with the box.
+After the restart: block 8 saved 23:59:42 PST (221 s after the resume line), block 9 saved 00:03:06 PST (204 s).
+Lost: about 13 min (23:42:57 PST to 23:56:01 PST).
+Project host copies at the restart: forward00-02.pt whole; blockstate-f3-b41.pt and f3-b48.pt whole (sha256 equal to
+  the box, blockcopy.log of run 7684); the copy of blockstate-f4-b07.pt was cut by the restart (125272064 of
+  1671013444 bytes) and goes on in the copier's next round or with a newer state.
