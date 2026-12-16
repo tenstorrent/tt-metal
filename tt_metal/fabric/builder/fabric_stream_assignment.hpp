@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 #include <tt_stl/small_vector.hpp>
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"

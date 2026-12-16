@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>  // FabricConnectionInfo
+#include "tt_metal/fabric/control_plane.hpp"  // FabricConnectionInfo
 #include "tt_metal/llrt/hal/generated/fabric_msgs.hpp"
 
 namespace tt::tt_fabric {
