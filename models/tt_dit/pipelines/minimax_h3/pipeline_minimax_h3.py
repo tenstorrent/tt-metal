@@ -5191,7 +5191,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         The steps are Euler's, on the device, or LCM's where `policy.sampler` says so: those keep the target rows
         in fp32 on the host, read each forward's output back and upload the noised rows, drawing off `sampler_noise`
-        the video rows' noise, then the audio rows', at each step.
+        the video rows' noise, then the audio rows', at each step. With `lcm_on_device` (`policy.lcm_device_step`,
+        on an untraced pipeline) they step on the device too and upload only that noise.
         """
         if not len(scheduler.timesteps):
             return video_rows, audio_rows  # a low-res stage ran every forward, ahead of a refine pass

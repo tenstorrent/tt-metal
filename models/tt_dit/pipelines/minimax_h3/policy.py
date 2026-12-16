@@ -472,7 +472,7 @@ def sampler(env: Mapping[str, str], weights: str | None, job: tuple[str, int], a
 #: `MINIMAX_H3_LCM_DEVICE_STEP=1`: every LCM job of an untraced pipeline keeps its latents on the device and uploads
 #: each step's noise instead of the stepped latents. They then round to bf16 at every step, so its clips are close to
 #: the host step's, not its bytes. `=0`: none does (the off switch of `LCM_DEVICE_STEP_ON`). Unset, `lcm_device_step`
-#: picks per job.
+#: picks per job. Any other value raises.
 LCM_DEVICE_STEP_ENV = "MINIMAX_H3_LCM_DEVICE_STEP"
 #: The jobs whose LCM steps run on the device by default, in `PROMPT_TEXT_ONLY`'s form (its first pass is
 #: `PROMPT_TEXT_ONLY_FIRST_PASS` too): ErosMax's 3 + 2 job with a start and a last frame, judged against the host step
@@ -496,6 +496,8 @@ def lcm_device_step(
     """Whether a job's LCM steps run on the device, on an untraced pipeline: what `MINIMAX_H3_LCM_DEVICE_STEP` says,
     else whether `LCM_DEVICE_STEP_ON` lists the job (`_lists`)."""
     asked = env.get(LCM_DEVICE_STEP_ENV)
+    if asked not in (None, "0", "1"):
+        raise ValueError(f"{LCM_DEVICE_STEP_ENV} is '0' or '1', got {asked!r}")
     if asked is not None:
         return asked == "1"
     return _lists(LCM_DEVICE_STEP_ON, env, weights, keyframe_anchors, recipe, size, num_latent_frames)
