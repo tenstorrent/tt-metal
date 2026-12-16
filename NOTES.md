@@ -1,7 +1,8 @@
 # Task 1950: why the plain start + last form's forwards read slower than the voice form's
 
-State at 01:36 PST 2026-12-16 (run 7823, the fix round after review run 7818). No code change, no device job of
-this task. The first closing read (01:08 PST, run 7809) misread the 12-14 record; section 'Closing read' is corrected.
+State at 01:42 PST 2026-12-16 (run 7823, the fix round after review run 7818). No code change, no device job of
+this task. The first closing read (01:08 PST, run 7809) misread the 12-14 record; corrected for it: Cause,
+Conclusion, the estimate, Residue, Open cut candidate and Closing read.
 
 ## Cause (from code and the logs of blx04 jobs 962 and 970 of task 1942)
 
@@ -33,6 +34,7 @@ Conclusion: the padding part of the gap (the small forwards and 68-139 ms a full
 The open 64-135 ms a full forward (0.13-0.27 s a clip) is not attributed: if it belongs to the plain form, users
 pay it. Spec step 3: the code read found no path or default that the voice form takes and the plain form misses,
 so nothing changes in the tree from this read; a form penalty shown by a same-rung run would reopen it.
+The same-rung run of task 1949 (job 000, last section) shows none on rung 79872 on one pass.
 
 ## Rows of jobs 962 and 970 (timed clips; host load 23-49, not quiet)
 
@@ -127,6 +129,8 @@ form on one rung, r = ms for 2048 rows, X = extra of rung 82688 beyond its rows:
 - 12-14: r - P = 32
 - jobs 962/970: P + 1.375 r + X = 203
 - so P is anywhere from 0 (r 32, X 159) to about 66 ms (r 98, X about 2).
+'No term negative' is an assumption, and task 1949's job 000 (last section) reads against it for P: the plain form
+is about 10 ms a forward faster than the voice form on one rung. That puts P at the low end or under it.
 
 What settles it: plain and voice on one rung in one job (P), or the plain form at 79872 and at 82688 in one job
 (1.375 r + X). Serving reaches 82688 only for a job of 81921-82688 rows.
@@ -164,7 +168,12 @@ background row (Flash's finding above).
 Pending measure: task 1949's job 000, sent to the blx04 broker at 01:25 PST: the plain twin and the voice form with
 the encoder split off and on in one job, one pass 8 forwards, every arm on the 79872 rung with one 500-word prompt;
 a short plain-only job on the 77824 rung follows. Plain against voice on one rung gives P; the two plain rows give r.
-Read from its logs at 01:33 PST, mid-job (`/home/smarton/fasth3/data/t1949/out/time1-j000/`, host load 26; task 1949
-delivers the rows, nothing concluded here): plain (task fl2va, `2 keyframe(s)`, 78027 rows -> 79872) 1911, 1916,
-1916, 1917 ms a steady forward on its four warm clips; voice (78574 -> 79872) 1921 ms on its first clip, its timed
-clips not yet run.
+Read from its logs once all three arms were done, 01:38 PST (`/home/smarton/fasth3/data/t1949/out/time1-j000/`,
+host load 23-27; task 1949 delivers the rows), ms a steady forward on rung 79872, timed clips of seeds 42-44:
+- plain (task fl2va, `2 keyframe(s)`, 78027 rows): 1916, 1916, 1917
+- voice (78574 rows), its two encoder arms: 1927, 1926, 1928 and 1927, 1930, 1926
+So on one rung in one job the plain form's forward is not slower than the voice form's: about 10 ms faster, on one
+pass of 8 forwards (not the 3 + 2 split). A pointer for the open 64-135 ms: it is not a cost of the plain form on
+rung 79872, which leaves rung 82688 or the split's full stage of task 1942's plain process. The plain form at
+82688 against 79872 in one job would say which; serving does not reach 82688 with this clip.
+The plain-only job on the 77824 rung (short1-j007) started at 01:38 PST and is not read here.
