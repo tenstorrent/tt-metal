@@ -464,7 +464,7 @@ No device job, no model code change, nothing landed (`no_push`). Head before: 8c
 - b. Table 2 of the hand-off: the card's rows and the hybrid's streamer and plain rows are blx04 job 013; the hybrid's
   described-speaker row (0.023 / 0.142 / 0.087) is yyz2-c21u08 job 243, so that pair is across two boxes.
 - c. Section 1 of the hand-off now names the zero-pad difference (table above, row 'voice waveform') and its test: the
-  own-length arms of jobs 243 and 246: sn (streamer) 0.10 or less and sdn-af (described speaker) 0.14 or less, so the two
+  own-length arms of jobs 243 and 246: sn (streamer) 0.11 or less and sdn-af (described speaker) 0.14 or less, so the two
   lost scenes stay lost; won-af, the plain control scene, keeps the voice (0.536 / 0.529 / 0.495).
 - d. The card's linked workflows, read (public, no token; the .json files only parsed, with
   `python3 -I tt-project/t1952/wf1952.py <file> [<regex>]`; copies in /home/smarton/fasth3/data/t1952/tmp/wf-dl). Folder
