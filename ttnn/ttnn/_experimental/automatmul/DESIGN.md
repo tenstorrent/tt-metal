@@ -7748,6 +7748,24 @@ tiles (`matmul_io.cpp`, `native_matmul.cpp`), so gemma4-26B's MoE combine ([1, 1
 natively with no host conversion. `prepare_weight` from torch keeps its K % 32 refusal (an extra, not tt's surface).
 Test: `test_io_k_padded` (K 8 / 32 / 40 / 1000, L1 and DRAM weights).
 
+#### R4-R7: designs not yet implemented
+
+- **R4 in0_column_offset** (`linear` only in tt-metal, 2D config, interleaved A, tile-aligned window [offset, offset +
+  K) of a wider A; MDO:104-128). Plumbing as transpose_a (NAT-4): `Epilogue` carries the window (offset tiles, A's row
+  width in tiles); the planner keeps the 1D / 2D families (their in0 senders address A by row stride: automatmul's
+  `mm2d_in0_sender` takes the row stride from ct 1 and the first tile from rt 1, tt's sender `in0_tensor_stride_h`),
+  BANDS / ROWS / GATHER only once their readers take a stride. Price: the same in0 bytes; the in0 bank-balance term
+  takes the row stride (pages (r W + offset + k) mod 8). No new DRAM pattern. Size S-M.
+- **R5 DRAM HEIGHT_SHARDED single weight** (only shard height = m K, the whole matrix on one bank, as tt-metal's 2D
+  takes it): `wrap_weight` routes it to the batched mode with B = 1 and bpb = shard height / K; NAT-14's bank pricing
+  gives the one channel (tt-metal's own rate). Size S.
+- **R6 ND-sharded DRAM weight**: the tile-by-tile (il) path with the ND accessor args; the planner's il / 2D
+  occupancy terms take exact per-bank page counts from the buffer's page map (computed once at wrap) instead of
+  (k Nt + n) mod 8. An ND weight in L1 stays refused, as tt-metal. Size S-M.
+- **R7 32x16 in1 tiles**: 16-column pages end to end (the in1 CB's tile descriptor, matmul_block's narrow-tile
+  geometry, the output in {in0_h, 16} tiles and every writer), so it waits for KRN's writer fix; 1D / 2D first; a fused
+  bias refused with a 32-row in0 and block-float weights refused with in0 tiles below 16 rows, as tt-metal. Size L.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
