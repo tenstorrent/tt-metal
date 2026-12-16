@@ -22,7 +22,7 @@ from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
 from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
 from models.tt_dit.models.transformers.magi2.eltwise_kernel import mask_kcat
 from models.tt_dit.models.transformers.magi2.layer_kernels import swiglu7
-from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, matmul, sdpa_setup
+from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, matmul, reduce_scatter, sdpa_setup
 from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_merge
 from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
     BLOCK,
@@ -268,8 +268,9 @@ def test_add_sumsq(mesh_device):
 @GALAXY
 @pytest.mark.timeout(600)
 def test_text_block_matmul(mesh_device):
-    """The multi-modality linears' text rows by the text weight block (`_mm_linear`) vs the K-concatenated matmul over
-    the three modalities' masked inputs: bit-identical where the two take the same K blocks, else within bf16."""
+    """The multi-modality linears' text rows by the text weight block (`_col_text`, `_row_parallel`) vs the
+    K-concatenated matmul over the three modalities' masked inputs: bit-identical where the two take the same K blocks,
+    else within bf16."""
     layout = mesh_layout(mesh_device)
     gen = torch.Generator().manual_seed(47)
     layer = tr.RefinerLayer(layout, 0)
@@ -318,16 +319,21 @@ def test_fused_swiglu7(mesh_device):
 @GALAXY
 @pytest.mark.timeout(600)
 def test_mm_linear(mesh_device):
-    """`_mm_linear` at the test size, each multi-modality linear: video rows bit-identical to the video block's matmul,
-    text rows within bf16 of the K-concatenated matmul over the three modalities' masked inputs, rows of no modality in
-    the text blocks zero (elsewhere padding rows take the video block's matmul, as in single-modality layers)."""
+    """The multi-modality linears at the test size, by the video weight block on every row (the fused all-gather
+    matmul / matmul + reduce-scatter) and the text blocks' rows by the text block (`_col_text`, `_row_parallel`), vs the
+    K-concatenated matmul over the three modalities' masked inputs: video and text rows within bf16, rows of no
+    modality in the text blocks zero (elsewhere padding rows take the video block's product, as in single-modality
+    layers)."""
     layout = mesh_layout(mesh_device)
     gen = torch.Generator().manual_seed(49)
     layer = tr.RefinerLayer(layout, 0)
     seq = tr.RefinerSequence(layout, LATENT, N_TEXT)
     att, mlp = layer.attention, layer.mlp
-    linears = {"qkv": att.linear_qkv, "g": att.linear_g, "proj": att.linear_proj, "up_gate": mlp.up_gate_proj,
-               "down": mlp.down_proj}  # fmt: skip
+    lins = {"qkv": att.linear_qkv, "g": att.linear_g, "proj": att.linear_proj, "up_gate": mlp.up_gate_proj,
+            "down": mlp.down_proj}  # fmt: skip
+    for lin in lins.values():
+        w = torch.randn(3 * lin.out_features, lin.in_features, generator=gen) * lin.in_features**-0.5
+        lin.load_torch_state_dict({"weight": w})
     masks = list(seq.head_masks)
     video, text = (torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(masks[m])]) > 0
                    for m in (tr.VIDEO, tr.TEXT))  # fmt: skip
@@ -336,17 +342,30 @@ def test_mm_linear(mesh_device):
     for a, b in seq.text_rows:
         in_text_blocks[a:b] = True
     none = ~(video | text) & in_text_blocks
-    for name, lin in linears.items():
-        w = torch.randn(3 * lin.out_features, lin.in_features, generator=gen) * lin.in_features**-0.5
-        lin.load_torch_state_dict({"weight": w})
-        k = lin.in_features if lin.mode == "col" else lin.local_in
-        x = layout.rows(torch.randn(1, 1, seq.rows.padded_len, k, generator=gen), dtype=ttnn.bfloat16)
-        outs = [tr._mm_linear(lin, x, masks, seq.text_rows),
-                matmul(x, lin.modality_weight(tr.VIDEO), compute=lin.compute, dtype=ttnn.bfloat16),
-                matmul(mask_kcat(x, masks), lin.kcat_weight(), compute=lin.compute, dtype=ttnn.bfloat16)]  # fmt: skip
-        got, vid, kcat = (torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(o)]) for o in outs)
-        logger.info(f"mm_linear {name}: text rows bit-identical to the K-concatenated matmul "
-                    f"{torch.equal(got[text], kcat[text])}")  # fmt: skip
-        assert torch.equal(got[video], vid[video]), name
+
+    def rows(k):
+        return layout.rows(torch.randn(1, 1, seq.rows.padded_len, k, generator=gen), dtype=ttnn.bfloat16)
+
+    def kcat(lin, x):
+        return matmul(mask_kcat(x, masks), lin.kcat_weight(), compute=lin.compute, dtype=ttnn.bfloat16)
+
+    xf = rows(tr.HIDDEN)  # all columns on every TP device
+    xn = ttnn.mesh_partition(xf, 3, cluster_axis=layout.tp_axis)
+    xt = tr._text_input(layout, xn, seq, gather=True)
+    qkv, g = layout.ag_matmul(xn, att.qkv_gate_weight(), att.linear_qkv.compute, tr.AG_MUX_BUFFERS,
+                              chunk_sizes=[att.linear_qkv.local_out, att.linear_g.local_out])  # fmt: skip
+    u = layout.ag_matmul(xn, mlp.up_gate_proj.modality_weight(tr.VIDEO), mlp.up_gate_proj.compute, tr.AG_MUX_BUFFERS)
+    results = {}
+    for name, y in (("qkv", qkv), ("g", g), ("up_gate", u)):
+        tr._col_text(lins[name], y, xt, seq)
+        results[name] = (y, kcat(lins[name], xf))
+    for name in ("proj", "down"):
+        lin = lins[name]
+        x = rows(lin.local_in)
+        want = reduce_scatter(layout.ccl_manager, kcat(lin, x), dim=3, mesh_axis=layout.tp_axis)
+        results[name] = (tr._row_parallel(lin, x, seq), want)
+    for name, (y, want) in results.items():
+        got, exp = (torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(o)]) for o in (y, want))
         assert not got[none].any(), name
-        check(f"mm_linear {name} text rows", got[text], kcat[text], pcc=0.99999, rmse=0.002)
+        for label, sel in (("video", video), ("text", text)):
+            check(f"mm_linear {name} {label} rows", got[sel], exp[sel], pcc=0.99999, rmse=0.002)

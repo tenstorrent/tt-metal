@@ -622,6 +622,12 @@ class MagiLinear(Module):
             hit = self._derived[name] = (w, make(w))
         return hit[1]
 
+    def drop_derived(self, name: str) -> None:
+        """Frees the `derived_weight` kept under `name` (once the tensors made from it are made)."""
+        hit = self._derived.pop(name, None)
+        if hit is not None:
+            ttnn.deallocate(hit[1])
+
     def kcat_weight(self) -> ttnn.Tensor:
         return self.derived_weight("kcat", lambda w: self.kcat_blocks(w, self.num_modality))
 
