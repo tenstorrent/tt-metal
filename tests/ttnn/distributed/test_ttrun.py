@@ -1478,8 +1478,11 @@ class TestNewModeFlow:
         monkeypatch.setattr(ttrun_module, "ORIGINAL_CWD", temp_dir)
         mgd_path = temp_dir / "mesh.textproto"
         mgd_path.write_bytes(b"mgd-for-cache-test")
-        cache_id = compute_phase1_cache_id(mgd_path, sorted(["node1", "node2"]), None)
-        run_dir = temp_dir / "generated" / "ttrun" / cache_id
+        # Ranks run unbound by default, so Phase 1 runs with --no-cpu-binding, which is part of the cache key.
+        fingerprint = compute_phase1_cache_fingerprint_full(
+            mgd_path, sorted(["node1", "node2"]), None, rank_cpu_args=["--no-cpu-binding"]
+        )
+        run_dir = temp_dir / "generated" / "ttrun" / fingerprint[:PHASE1_CACHE_ID_HEX_LEN]
         run_dir.mkdir(parents=True)
         mesh_graph_file = temp_dir / "mesh_graph.yaml"
         mesh_graph_file.touch()
@@ -1491,11 +1494,7 @@ class TestNewModeFlow:
         with open(run_dir / "rank_bindings.yaml", "w") as f:
             yaml.dump(rank_bindings_content, f)
         (run_dir / "rankfile").write_text("rank 0=node1 slot=0\n")
-        write_phase1_cache_key_file(
-            run_dir, compute_phase1_cache_fingerprint_full(
-                mgd_path, sorted(["node1", "node2"]), None, rank_cpu_args=["--no-cpu-binding"]
-            ),
-        )
+        write_phase1_cache_key_file(run_dir, fingerprint)
 
         with (
             patch.object(ttrun_module, "run_phase1_generate_rank_bindings") as mock_p1,
