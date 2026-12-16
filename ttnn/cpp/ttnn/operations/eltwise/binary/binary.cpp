@@ -979,26 +979,34 @@ inline auto invoke_binary_ng_impl(
                 return true;
             }
         }();
+        // Without explicit grids, binary_ng runs on the first sub-device and typecast on the whole grid, so the
+        // cast must not run when those differ.
+        const auto default_grids_match = [&] {
+            if (sub_core_grids.has_value() || sub_device_id.has_value()) {
+                return true;
+            }
+            auto* device = lhs_eff.device();
+            const auto grid = device->compute_with_storage_grid_size();
+            const auto workers = device->worker_cores(
+                tt::tt_metal::HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().front());
+            return workers.num_cores() == grid.x * grid.y;
+        };
+        // A preallocated output keeps the direct path: binary_ng accepts output shapes and tiles typecast does not.
         return is_compare && lhs_eff.dtype() == DataType::BFLOAT16 && rhs_bf16 &&
-               (out_dtype == DataType::FLOAT32 || is_32bit_int(out_dtype)) && lhs_activations.empty() &&
-               rhs_activations.empty() && post_activations.empty();
+               (out_dtype == DataType::FLOAT32 || is_32bit_int(out_dtype)) && !output_preallocated &&
+               lhs_activations.empty() && rhs_activations.empty() && post_activations.empty() && default_grids_match();
     }();
-    // Runs the op into an intermediate of intermediate_dtype, then casts it into the requested output.
-    const auto dispatch_then_cast = [&](const auto& a,
-                                        const auto& b,
-                                        DataType intermediate_dtype,
-                                        const std::optional<CoreRangeSet>& cast_grids) {
-        const auto intermediate_memory_config =
-            output.has_value() ? std::optional<MemoryConfig>{output->memory_config()} : memory_config;
-        const auto intermediate = dispatch(a, b, intermediate_dtype, std::nullopt, intermediate_memory_config);
-        return ttnn::typecast(intermediate, out_dtype, memory_config, output, cast_grids);
+    // The cast takes the intermediate's memory config, which carries the shard spec binary_ng resolved.
+    const auto compare_then_cast = [&](const auto& a, const auto& b, const std::optional<CoreRangeSet>& cast_grids) {
+        const auto intermediate = dispatch(a, b, DataType::BFLOAT16, std::nullopt, memory_config);
+        return ttnn::typecast(intermediate, out_dtype, intermediate.memory_config(), std::nullopt, cast_grids);
     };
 
     if (input_a_rm and input_b_rm and not input_a_sharded and not input_b_sharded) {
         // is_layout_or_scalar reports a scalar as row-major, so a scalar first operand reaches here too.
         // typecast takes no sub_core_grids for a row-major input.
         if (bf16_compare_to_32bit && !sub_core_grids.has_value() && !sub_device_id.has_value()) {
-            return dispatch_then_cast(lhs_eff, rhs_eff, DataType::BFLOAT16, std::nullopt);
+            return compare_then_cast(lhs_eff, rhs_eff, std::nullopt);
         }
         return dispatch(lhs_eff, rhs_eff, out_dtype, output, memory_config);
     }
@@ -1054,9 +1062,11 @@ inline auto invoke_binary_ng_impl(
     }();
     auto result = [&] {
         if (bf16_compare_to_32bit) {
-            return dispatch_then_cast(input_a, input_b, DataType::BFLOAT16, cast_sub_core_grids);
+            return compare_then_cast(input_a, input_b, cast_sub_core_grids);
         }
         if (non_finite_at_padding && is_block_float(out_dtype) && out_width % tt::constants::FACE_WIDTH != 0) {
+            const auto intermediate_memory_config =
+                output.has_value() ? std::optional<MemoryConfig>{output->memory_config()} : memory_config;
             const bool fp32_input = input_a.dtype() == DataType::FLOAT32 || [&] {
                 if constexpr (requires { input_b.dtype(); }) {
                     return input_b.dtype() == DataType::FLOAT32;
@@ -1064,8 +1074,13 @@ inline auto invoke_binary_ng_impl(
                     return false;
                 }
             }();
-            return dispatch_then_cast(
-                input_a, input_b, fp32_input ? DataType::FLOAT32 : DataType::BFLOAT16, cast_sub_core_grids);
+            const auto intermediate = dispatch(
+                input_a,
+                input_b,
+                fp32_input ? DataType::FLOAT32 : DataType::BFLOAT16,
+                std::nullopt,
+                intermediate_memory_config);
+            return ttnn::typecast(intermediate, out_dtype, memory_config, output, cast_sub_core_grids);
         }
         return dispatch(input_a, input_b, out_dtype, output, memory_config);
     }();
