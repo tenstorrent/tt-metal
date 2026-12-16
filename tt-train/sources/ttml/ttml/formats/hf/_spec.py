@@ -223,21 +223,27 @@ def _llama3_fields(rs: Any) -> dict[str, Any]:
     }
 
 
-def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
+def sync_rope_config(config: Any, hf_config: dict[str, Any], *, clear_scaling: bool = False) -> None:
     """Keep RoPE fields (``rope_theta``, ``rope_parameters``, ``rope_scaling``) consistent with *config* across
-    ``transformers`` v4 and v5 schemas."""
+    ``transformers`` v4 and v5 schemas.
+
+    When *config* has no ``rope_scaling`` attribute (``None``), existing scaling entries are preserved unless
+    *clear_scaling* is True (for architectures such as DeepSeek that only implement unscaled RoPE).
+    """
     rs = getattr(config, "rope_scaling", None)
-    llama3 = _llama3_fields(rs) if has_rope_scaling(rs) else None
+    has_llama3 = has_rope_scaling(rs)
+    llama3 = _llama3_fields(rs) if has_llama3 else None
+    is_unscaled = clear_scaling or (rs is not None and not has_llama3)
     if isinstance(hf_config.get("rope_parameters"), dict):
         cur = hf_config["rope_parameters"]
         if llama3 is not None:
             expected = {"rope_type": "llama3", "rope_theta": config.rope_theta, **llama3}
-            if any(cur.get(k) != v for k, v in expected.items()):
+            if cur != expected:
                 hf_config["rope_parameters"] = expected
-        elif rs is not None:
-            cur_type = cur.get("rope_type", cur.get("type", "default"))
-            if cur_type != "default" or cur.get("rope_theta") != config.rope_theta:
-                hf_config["rope_parameters"] = {"rope_type": "default", "rope_theta": config.rope_theta}
+        elif is_unscaled:
+            expected = {"rope_type": "default", "rope_theta": config.rope_theta}
+            if cur != expected:
+                hf_config["rope_parameters"] = expected
         elif cur.get("rope_theta") != config.rope_theta:
             hf_config["rope_parameters"] = {**cur, "rope_theta": config.rope_theta}
         if "rope_theta" in hf_config and hf_config["rope_theta"] != config.rope_theta:
@@ -247,7 +253,7 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
     elif hf_config.get("rope_theta", 10000.0) != config.rope_theta:
         hf_config["rope_theta"] = config.rope_theta
 
-    if rs is None:
+    if not has_llama3 and not is_unscaled:
         return
     cur_scaling = hf_config.get("rope_scaling")
     if llama3 is not None:
@@ -259,10 +265,17 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
         )
         if not cur_is_matching:
             hf_config["rope_scaling"] = expected_scaling
-    elif (
-        isinstance(cur_scaling, dict) and cur_scaling.get("rope_type", cur_scaling.get("type", "default")) != "default"
-    ):
-        hf_config["rope_scaling"] = None
+    elif isinstance(cur_scaling, dict):
+        # Clear any dict rope_scaling when unscaled if it specifies non-default scaling, accompanies rope_parameters
+        # (transformers v5 prefers a dict rope_scaling over rope_parameters), or embeds a stale rope_theta.
+        cur_type = cur_scaling.get("rope_type", cur_scaling.get("type", "default"))
+        inner_theta = cur_scaling.get("rope_theta")
+        if (
+            cur_type != "default"
+            or isinstance(hf_config.get("rope_parameters"), dict)
+            or (inner_theta is not None and inner_theta != config.rope_theta)
+        ):
+            hf_config["rope_scaling"] = None
 
 
 def _is_model_config_pair(spec: Any) -> bool:
@@ -450,22 +463,44 @@ def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]
         )
 
 
+def resolve_tied_name(
+    root: str,
+    names: AbstractSet[str] | None,
+    candidates: Sequence[str] = ("fc/weight", "tok_emb/weight"),
+) -> str:
+    """Return the first ``f"{root}/{suffix}"`` present in *names*, defaulting to ``candidates[0]``."""
+    if not isinstance(root, str) or not root.strip("/") or root.endswith("/"):
+        raise ValueError("root must be a non-empty string without a trailing '/'")
+    validated = validate_str_collection(candidates, source="candidates", item_desc="candidate suffixes")
+    if not validated:
+        raise ValueError("candidates must be non-empty")
+    if names is not None:
+        for suffix in validated:
+            cand = f"{root}/{suffix}"
+            if cand in names:
+                return cand
+    return f"{root}/{validated[0]}"
+
+
 def check_parameter_coverage(
-    parameter_names: AbstractSet[str],
+    parameter_names: Iterable[str],
     rules: Sequence[WeightRule],
     *,
     model_name: str,
-    source_file: str,
 ) -> None:
     """Refuse a load when *rules* leaves any model parameter (``role == 'param'``) uncovered.
 
     Unknown rule targets (including mapped ``role == 'buffer'`` entries) are checked separately against the full
     parameter + buffer alias table by :func:`~ttml.formats.hf.load`.
     """
-    targets = {ref.name for rule in rules for ref in rule.ttml.tensors}
-    if uncovered := sorted(parameter_names - targets):
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValueError(f"model_name must be a non-empty str, got {model_name!r}")
+    names = set(validate_str_collection(parameter_names, source="parameter_names"))
+    validated_rules = validate_rules(rules, source="rules")
+    targets = {ref.name for rule in validated_rules for ref in rule.ttml.tensors}
+    if uncovered := sorted(names - targets):
         detail = "".join(f"\n  {'no rule feeds':<20}{name}" for name in uncovered)
         raise RuntimeError(
             f"the loader and this {model_name} disagree about its parameters:{detail}\n"
-            f"Update _build_hf_spec() in {source_file} (or pass a matching config) to match the model."
+            f"Update {model_name}.hf_spec() (or pass a matching config) to match the model."
         )

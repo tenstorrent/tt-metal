@@ -66,24 +66,34 @@ def create_qwen3_config_from_hf(
     """Create a Qwen3Config from a HuggingFace config object."""
     rope_params = getattr(hf_config, "rope_parameters", None) or getattr(hf_config, "rope_scaling", None) or {}
     rope_type = (
-        rope_params.get("rope_type", rope_params.get("type", "default")) if isinstance(rope_params, dict) else "default"
+        (rope_params.get("rope_type") or rope_params.get("type") or "default")
+        if isinstance(rope_params, dict)
+        else "default"
     )
     if rope_type == "llama3":
+        factor = rope_params.get("factor")
+        orig_len = rope_params.get("original_max_position_embeddings")
+        if factor is None or orig_len is None:
+            raise ValueError(
+                "llama3 rope scaling requires 'factor' and 'original_max_position_embeddings' "
+                f"(got factor={factor!r}, original_max_position_embeddings={orig_len!r})"
+            )
+        high_freq = rope_params.get("high_freq_factor")
+        low_freq = rope_params.get("low_freq_factor")
         rope_scaling = Qwen3RopeScalingConfig(
-            scaling_factor=rope_params.get("factor", 0.0),
-            original_context_length=rope_params.get("original_max_position_embeddings", 0),
-            high_freq_factor=rope_params.get("high_freq_factor", 4.0),
-            low_freq_factor=rope_params.get("low_freq_factor", 1.0),
+            scaling_factor=factor,
+            original_context_length=orig_len,
+            high_freq_factor=4.0 if high_freq is None else high_freq,
+            low_freq_factor=1.0 if low_freq is None else low_freq,
         )
     elif rope_type == "default":
         rope_scaling = Qwen3RopeScalingConfig()
     else:
         raise ValueError(f"rope type {rope_type!r} is not supported, only 'llama3' and 'default'")
-    rope_theta = (
-        rope_params.get("rope_theta", getattr(hf_config, "rope_theta", 1000000.0))
-        if isinstance(rope_params, dict)
-        else getattr(hf_config, "rope_theta", 1000000.0)
-    )
+    raw_theta = rope_params.get("rope_theta") if isinstance(rope_params, dict) else None
+    if raw_theta is None:
+        raw_theta = getattr(hf_config, "rope_theta", None)
+    rope_theta = 1000000.0 if raw_theta is None else raw_theta
 
     return Qwen3Config(
         vocab_size=hf_config.vocab_size,
@@ -99,7 +109,7 @@ def create_qwen3_config_from_hf(
         ),
         max_position_embeddings=max_sequence_length,
         rms_norm_eps=hf_config.rms_norm_eps,
-        attention_bias=getattr(hf_config, "attention_bias", True),
+        attention_bias=bool(getattr(hf_config, "attention_bias", False)),
         rope_theta=rope_theta,
         runner_type=runner_type,
         weight_tying=(

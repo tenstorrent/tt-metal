@@ -9,7 +9,6 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Sequence, Set as AbstractSet
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .transformer import resolve_moe_ep_axis
@@ -21,7 +20,6 @@ if TYPE_CHECKING:
     from . import DeepSeekConfig
 
 __all__ = [
-    "LoadResult",
     "load_from_safetensors",
     "patch_hf_config",
 ]
@@ -37,22 +35,39 @@ def _resolve_moe_layout(
     When *names* is given (live model or offline DCP checkpoint), infers dense vs ``sparse_ep`` and ``e_local``
     directly from the parameter names so offline ``export_from_checkpoint`` works without a device or mesh.
     """
+    n_dense = config.n_dense_layers
+    if isinstance(n_dense, bool) or not isinstance(n_dense, int) or n_dense < 0:
+        raise ValueError(f"DeepSeekConfig.n_dense_layers must be a non-negative int, got {n_dense!r}")
     n_experts = config.n_routed_experts
-    if config.n_dense_layers >= config.n_layers:
+    if n_dense >= config.n_layers:
         return "dense", 1, n_experts
+    if isinstance(n_experts, bool) or not isinstance(n_experts, int) or n_experts <= 0:
+        raise ValueError(f"DeepSeekConfig.n_routed_experts must be a positive int, got {n_experts!r}")
+
     if names:
-        prefix = f"{root}/blocks/{config.n_dense_layers}/ffn/"
-        sparse_gates = [n for n in names if n.startswith(f"{prefix}w_gate_")]
-        if sparse_gates:
-            e_local = len(sparse_gates)
-            if n_experts % e_local != 0:
-                raise ValueError(
-                    f"DeepSeekConfig.n_routed_experts ({n_experts}) is not divisible by "
-                    f"local sparse_ep expert count ({e_local})"
-                )
-            return "sparse_ep", n_experts // e_local, e_local
-        if any(n.startswith(f"{prefix}experts/") for n in names):
-            return "dense", 1, n_experts
+        for layer_idx in range(n_dense, config.n_layers):
+            prefix = f"{root}/blocks/{layer_idx}/ffn/"
+            gate_prefix = f"{prefix}w_gate_"
+            gate_indices = sorted(
+                int(tail)
+                for n in names
+                if n.startswith(gate_prefix) and (tail := n[len(gate_prefix) :]).isascii() and tail.isdigit()
+            )
+            if gate_indices:
+                e_local = len(gate_indices)
+                if gate_indices != list(range(e_local)):
+                    raise ValueError(
+                        f"expected contiguous sparse_ep gate indices 0..{e_local - 1} in layer {layer_idx}, "
+                        f"got {gate_indices}"
+                    )
+                if n_experts % e_local != 0:
+                    raise ValueError(
+                        f"DeepSeekConfig.n_routed_experts ({n_experts}) is not divisible by "
+                        f"local sparse_ep expert count ({e_local})"
+                    )
+                return "sparse_ep", n_experts // e_local, e_local
+            if any(n.startswith(f"{prefix}experts/") for n in names):
+                return "dense", 1, n_experts
 
     moe_type = str(getattr(config, "moe_type", "sparse_ep")).lower()
     if moe_type == "dense":
@@ -68,6 +83,12 @@ def _resolve_moe_layout(
     if n_experts % ep_size != 0:
         raise ValueError(f"DeepSeekConfig.n_routed_experts ({n_experts}) must be divisible by EP axis size ({ep_size})")
     return "sparse_ep", ep_size, n_experts // ep_size
+
+
+def _prepare_load(_checkpoint: HfCheckpoint, parameter_names: AbstractSet[str], spec: HfSpec) -> None:
+    from ttml.formats.hf import check_parameter_coverage
+
+    check_parameter_coverage(parameter_names, spec.rules, model_name="DeepSeek")
 
 
 def patch_hf_config(config: DeepSeekConfig, hf_config: dict[str, Any]) -> None:
@@ -120,16 +141,7 @@ def patch_hf_config(config: DeepSeekConfig, hf_config: dict[str, Any]) -> None:
         hf_config["rms_norm_eps"] = config.rms_norm_eps
     if hf_config.get("norm_topk_prob", True) is not True:
         hf_config["norm_topk_prob"] = True
-    sync_rope_config(config, hf_config)
-    # TTML DeepSeek implements unscaled RoPE only; strip any non-default scaling (e.g. YaRN in DeepSeek-V3 configs).
-    if isinstance(hf_config.get("rope_parameters"), dict):
-        cur_params = hf_config["rope_parameters"]
-        if cur_params.get("rope_type", cur_params.get("type", "default")) != "default":
-            hf_config["rope_parameters"] = {"rope_type": "default", "rope_theta": config.rope_theta}
-    if isinstance(hf_config.get("rope_scaling"), dict):
-        cur_scaling = hf_config["rope_scaling"]
-        if cur_scaling.get("rope_type", cur_scaling.get("type", "default")) != "default":
-            hf_config["rope_scaling"] = None
+    sync_rope_config(config, hf_config, clear_scaling=True)
 
 
 def _build_hf_spec(
@@ -301,15 +313,9 @@ def _build_hf_spec(
                         )
                     )
 
-    def _prepare_load(_checkpoint: HfCheckpoint, parameter_names: AbstractSet[str], spec: HfSpec) -> None:
-        from ttml.formats.hf import check_parameter_coverage
-
-        check_parameter_coverage(parameter_names, spec.rules, model_name="DeepSeek", source_file=Path(__file__).name)
-
     return HfSpec(
         rules=tuple(rules),
         patch_hf_config=partial(patch_hf_config, config),
-        tied_embeddings=("model.embed_tokens.weight", "lm_head.weight"),
         prepare_load=_prepare_load,
     )
 
@@ -328,20 +334,8 @@ def load_from_safetensors(
 
     Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
     """
-    from ttml.formats import hf as hf_format
+    from ttml.formats import hf
 
     if config is None:
-        return hf_format.load(model, safetensors_path, ranks=ranks)
-    return hf_format.load(model, safetensors_path, spec=(type(model), config), ranks=ranks)
-
-
-def __getattr__(name: str) -> Any:
-    if name == "LoadResult":
-        from ttml.formats.hf import LoadResult
-
-        return LoadResult
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted({*globals(), *__all__})
+        return hf.load(model, safetensors_path, ranks=ranks)
+    return hf.load(model, safetensors_path, spec=partial(_build_hf_spec, config), ranks=ranks)

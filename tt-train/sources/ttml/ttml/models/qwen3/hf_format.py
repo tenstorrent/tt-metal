@@ -9,7 +9,6 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Sequence, Set as AbstractSet
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .. import WeightTyingType
@@ -21,43 +20,9 @@ if TYPE_CHECKING:
     from . import Qwen3Config
 
 __all__ = [
-    "LoadResult",
     "load_from_safetensors",
     "patch_hf_config",
 ]
-
-# The model walks fc before tok_emb, so a tied model's one embedding parameter goes by fc's name.
-_TIED_NAMES = ("fc/weight", "tok_emb/weight")
-
-
-def _hf_shapes(config: Qwen3Config) -> dict[str, tuple[int, ...]]:
-    """Every tensor of an HF ``Qwen3ForCausalLM`` checkpoint built from *config*, as HF names and shapes it."""
-    q_dim = config.num_attention_heads * config.head_dim
-    kv_dim = config.num_key_value_heads * config.head_dim
-    hidden, vocab = config.hidden_size, config.vocab_size
-    shapes: dict[str, tuple[int, ...]] = {
-        "model.embed_tokens.weight": (vocab, hidden),
-        "lm_head.weight": (vocab, hidden),
-        "model.norm.weight": (hidden,),
-    }
-    for i in range(config.num_hidden_layers):
-        p = f"model.layers.{i}"
-        shapes[f"{p}.self_attn.q_proj.weight"] = (q_dim, hidden)
-        shapes[f"{p}.self_attn.k_proj.weight"] = (kv_dim, hidden)
-        shapes[f"{p}.self_attn.v_proj.weight"] = (kv_dim, hidden)
-        shapes[f"{p}.self_attn.o_proj.weight"] = (hidden, q_dim)
-        shapes[f"{p}.self_attn.q_proj.bias"] = (q_dim,)
-        shapes[f"{p}.self_attn.k_proj.bias"] = (kv_dim,)
-        shapes[f"{p}.self_attn.v_proj.bias"] = (kv_dim,)
-        shapes[f"{p}.self_attn.o_proj.bias"] = (hidden,)
-        shapes[f"{p}.self_attn.q_norm.weight"] = (config.head_dim,)
-        shapes[f"{p}.self_attn.k_norm.weight"] = (config.head_dim,)
-        shapes[f"{p}.input_layernorm.weight"] = (hidden,)
-        shapes[f"{p}.post_attention_layernorm.weight"] = (hidden,)
-        shapes[f"{p}.mlp.gate_proj.weight"] = (config.intermediate_size, hidden)
-        shapes[f"{p}.mlp.up_proj.weight"] = (config.intermediate_size, hidden)
-        shapes[f"{p}.mlp.down_proj.weight"] = (hidden, config.intermediate_size)
-    return shapes
 
 
 def _check_checkpoint(checkpoint: HfCheckpoint, config: Qwen3Config) -> None:
@@ -95,6 +60,18 @@ def _check_checkpoint(checkpoint: HfCheckpoint, config: Qwen3Config) -> None:
             )
 
 
+def _prepare_load(
+    config: Qwen3Config,
+    checkpoint: HfCheckpoint,
+    parameter_names: AbstractSet[str],
+    spec: HfSpec,
+) -> None:
+    from ttml.formats.hf import check_parameter_coverage
+
+    _check_checkpoint(checkpoint, config)
+    check_parameter_coverage(parameter_names, spec.rules, model_name="Qwen3")
+
+
 def patch_hf_config(config: Qwen3Config, hf_config: dict[str, Any]) -> None:
     """Keep a copied Qwen3 ``config.json`` consistent with the exported model weights."""
     from ttml.formats.hf import sync_rope_config, sync_tie_word_embeddings
@@ -127,76 +104,76 @@ def _build_hf_spec(
 ) -> HfSpec:
     """Build the declarative HuggingFace conversion spec for a Qwen3 configured by *config*."""
     from ttml.formats import RopePermute, TensorRef, WeightRule, resolve_root
-    from ttml.formats.hf import HfSpec
+    from ttml.formats.hf import HfSpec, resolve_tied_name
 
     resolved_root, names = resolve_root(parameter_names, root, anchor="/ln_fc/weight", default="Qwen3")
-    shapes = _hf_shapes(config)
+    hidden = config.hidden_size
+    vocab = config.vocab_size
+    inter = config.intermediate_size
+    q_dim = config.num_attention_heads * config.head_dim
+    kv_dim = config.num_key_value_heads * config.head_dim
     q_rope = RopePermute(config.num_attention_heads)
     k_rope = RopePermute(config.num_key_value_heads)
     norm_rope = RopePermute(1)
 
     rules: list[WeightRule] = []
     if config.weight_tying == WeightTyingType.Enabled:
-        tied = next(
-            (f"{resolved_root}/{n}" for n in _TIED_NAMES if names and f"{resolved_root}/{n}" in names),
-            f"{resolved_root}/{_TIED_NAMES[0]}",
-        )
-        rules.append(WeightRule.one_to_one(tied, "model.embed_tokens.weight", shapes["model.embed_tokens.weight"]))
+        tied = resolve_tied_name(resolved_root, names)
+        rules.append(WeightRule.one_to_one(tied, "model.embed_tokens.weight", (vocab, hidden)))
     else:
-        rules.append(WeightRule.one_to_one(f"{resolved_root}/fc/weight", "lm_head.weight", shapes["lm_head.weight"]))
+        rules.append(WeightRule.one_to_one(f"{resolved_root}/fc/weight", "lm_head.weight", (vocab, hidden)))
         rules.append(
-            WeightRule.one_to_one(
-                f"{resolved_root}/tok_emb/weight", "model.embed_tokens.weight", shapes["model.embed_tokens.weight"]
-            )
+            WeightRule.one_to_one(f"{resolved_root}/tok_emb/weight", "model.embed_tokens.weight", (vocab, hidden))
         )
-    rules.append(
-        WeightRule.one_to_one(f"{resolved_root}/ln_fc/weight", "model.norm.weight", shapes["model.norm.weight"])
-    )
+    rules.append(WeightRule.one_to_one(f"{resolved_root}/ln_fc/weight", "model.norm.weight", (hidden,)))
 
-    kinds = ("weight", "bias") if config.attention_bias else ("weight",)
+    proj_specs = [("weight", (q_dim, hidden), (kv_dim, hidden), (hidden, q_dim))]
+    if config.attention_bias:
+        proj_specs.append(("bias", (q_dim,), (kv_dim,), (hidden,)))
+
     for i in range(config.num_hidden_layers):
         p, hf = f"{resolved_root}/blocks/{i}", f"model.layers.{i}"
-        for kind in kinds:
-            q_name = f"{hf}.self_attn.q_proj.{kind}"
-            k_name = f"{hf}.self_attn.k_proj.{kind}"
-            v_name = f"{hf}.self_attn.v_proj.{kind}"
-            o_name = f"{hf}.self_attn.o_proj.{kind}"
+        for kind, q_shape, kv_shape, o_shape in proj_specs:
             rules.append(
-                WeightRule.one_to_one(f"{p}/self_attn/q_proj/{kind}", q_name, shapes[q_name], transforms=(q_rope,))
+                WeightRule.one_to_one(
+                    f"{p}/self_attn/q_proj/{kind}",
+                    f"{hf}.self_attn.q_proj.{kind}",
+                    q_shape,
+                    transforms=(q_rope,),
+                )
             )
             rules.append(
                 WeightRule.fuse(
                     f"{p}/self_attn/kv_proj/{kind}",
                     (
-                        TensorRef(k_name, shapes[k_name], transforms=(k_rope,)),
-                        TensorRef(v_name, shapes[v_name]),
+                        TensorRef(f"{hf}.self_attn.k_proj.{kind}", kv_shape, transforms=(k_rope,)),
+                        TensorRef(f"{hf}.self_attn.v_proj.{kind}", kv_shape),
                     ),
                 )
             )
-            rules.append(WeightRule.one_to_one(f"{p}/self_attn/o_proj/{kind}", o_name, shapes[o_name]))
-        for norm in ("q_norm", "k_norm"):
-            n_name = f"{hf}.self_attn.{norm}.weight"
             rules.append(
-                WeightRule.one_to_one(f"{p}/self_attn/{norm}/weight", n_name, shapes[n_name], transforms=(norm_rope,))
+                WeightRule.one_to_one(f"{p}/self_attn/o_proj/{kind}", f"{hf}.self_attn.o_proj.{kind}", o_shape)
+            )
+        for norm in ("q_norm", "k_norm"):
+            rules.append(
+                WeightRule.one_to_one(
+                    f"{p}/self_attn/{norm}/weight",
+                    f"{hf}.self_attn.{norm}.weight",
+                    (config.head_dim,),
+                    transforms=(norm_rope,),
+                )
             )
         for norm in ("input_layernorm", "post_attention_layernorm"):
-            n_name = f"{hf}.{norm}.weight"
-            rules.append(WeightRule.one_to_one(f"{p}/{norm}/weight", n_name, shapes[n_name]))
-        for proj in ("gate_proj", "up_proj", "down_proj"):
-            m_name = f"{hf}.mlp.{proj}.weight"
-            rules.append(WeightRule.one_to_one(f"{p}/mlp/{proj}/weight", m_name, shapes[m_name]))
-
-    def _prepare_load(checkpoint: HfCheckpoint, parameter_names: AbstractSet[str], spec: HfSpec) -> None:
-        from ttml.formats.hf import check_parameter_coverage
-
-        _check_checkpoint(checkpoint, config)
-        check_parameter_coverage(parameter_names, spec.rules, model_name="Qwen3", source_file=Path(__file__).name)
+            rules.append(WeightRule.one_to_one(f"{p}/{norm}/weight", f"{hf}.{norm}.weight", (hidden,)))
+        rules.append(WeightRule.one_to_one(f"{p}/mlp/gate_proj/weight", f"{hf}.mlp.gate_proj.weight", (inter, hidden)))
+        rules.append(WeightRule.one_to_one(f"{p}/mlp/up_proj/weight", f"{hf}.mlp.up_proj.weight", (inter, hidden)))
+        rules.append(WeightRule.one_to_one(f"{p}/mlp/down_proj/weight", f"{hf}.mlp.down_proj.weight", (hidden, inter)))
 
     return HfSpec(
         rules=tuple(rules),
         patch_hf_config=partial(patch_hf_config, config),
         tied_embeddings=("model.embed_tokens.weight", "lm_head.weight"),
-        prepare_load=_prepare_load,
+        prepare_load=partial(_prepare_load, config),
     )
 
 
@@ -211,20 +188,8 @@ def load_from_safetensors(
 
     Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
     """
-    from ttml.formats import hf as hf_format
+    from ttml.formats import hf
 
     if config is None:
-        return hf_format.load(model, safetensors_path, ranks=ranks)
-    return hf_format.load(model, safetensors_path, spec=(type(model), config), ranks=ranks)
-
-
-def __getattr__(name: str) -> Any:
-    if name == "LoadResult":
-        from ttml.formats.hf import LoadResult
-
-        return LoadResult
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted({*globals(), *__all__})
+        return hf.load(model, safetensors_path, ranks=ranks)
+    return hf.load(model, safetensors_path, spec=partial(_build_hf_spec, config), ranks=ranks)

@@ -8,6 +8,10 @@ GPT-2 uses Conv1D layers, which store weights as ``[in, out]`` where a linear la
 declarative :class:`~ttml.formats.Transpose`. The spec names base weights with ``GPT2LMHeadModel.save_pretrained``'s
 ``transformer.`` prefix (``transformer.h.0.attn.c_attn.weight``) so both tied and untied exports load cleanly in
 ``transformers`` v4 and v5; the loader also accepts unprefixed hub checkpoints (``h.0.attn.c_attn.weight``).
+
+Note: ``positional_embedding_type="fixed"`` models store a non-trainable sinusoidal tensor rather than a parameter or
+buffer, so ``wpe.weight`` is omitted from their rules and exported checkpoints (HF ``GPT2LMHeadModel`` has no fixed
+sinusoidal positional mode).
 """
 
 from __future__ import annotations
@@ -15,7 +19,6 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Sequence, Set as AbstractSet
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .. import WeightTyingType
@@ -28,13 +31,22 @@ if TYPE_CHECKING:
     from . import NanoGPTConfig
 
 __all__ = [
-    "LoadResult",
     "load_from_safetensors",
     "load_gpt2_from_safetensors",
     "patch_hf_config",
 ]
 
 _PREFIX = "transformer."
+_ROOT_ANCHOR = "/ln_f_gamma"
+_DEFAULT_ROOT = "NanoGPT"
+_VALID_POS_TYPES = ("trainable", "fixed")
+
+
+def _validate_pos_type(config: NanoGPTConfig) -> str:
+    pos_type = config.positional_embedding_type
+    if pos_type not in _VALID_POS_TYPES:
+        raise ValueError(f"NanoGPTConfig.positional_embedding_type must be one of {_VALID_POS_TYPES}, got {pos_type!r}")
+    return pos_type
 
 
 def _canonical_name(name: str) -> str:
@@ -43,35 +55,29 @@ def _canonical_name(name: str) -> str:
     return f"{_PREFIX}{name}"
 
 
-def _build_rules(
+def _build_rules_for_root(
     config: NanoGPTConfig,
-    parameter_names: Iterable[str] | None = None,
-    root: str | None = None,
+    resolved_root: str,
+    names: AbstractSet[str] | None,
     *,
     vocab_size: int | None = None,
 ) -> tuple[WeightRule, ...]:
-    from ttml.formats import Transpose, WeightRule, resolve_root
+    from ttml.formats import Transpose, WeightRule
+    from ttml.formats.hf import resolve_tied_name
 
-    resolved_root, names = resolve_root(parameter_names, root, anchor="/ln_f_gamma", default="NanoGPT")
+    pos_type = _validate_pos_type(config)
     n = config.n_embd
     vocab = config.vocab_size if vocab_size is None else vocab_size
     tr_t = (Transpose(),)
 
     rules: list[WeightRule] = []
     if config.weight_tying == WeightTyingType.Enabled:
-        tied = next(
-            (
-                f"{resolved_root}/{p}"
-                for p in ("fc/weight", "tok_emb/weight")
-                if names and f"{resolved_root}/{p}" in names
-            ),
-            f"{resolved_root}/fc/weight",
-        )
+        tied = resolve_tied_name(resolved_root, names)
         rules.append(WeightRule.one_to_one(tied, f"{_PREFIX}wte.weight", (vocab, n)))
     else:
         rules.append(WeightRule.one_to_one(f"{resolved_root}/tok_emb/weight", f"{_PREFIX}wte.weight", (vocab, n)))
         rules.append(WeightRule.one_to_one(f"{resolved_root}/fc/weight", "lm_head.weight", (vocab, n)))
-    if config.positional_embedding_type == "trainable":
+    if pos_type == "trainable":
         rules.append(
             WeightRule.one_to_one(f"{resolved_root}/pos_emb/weight", f"{_PREFIX}wpe.weight", (config.block_size, n))
         )
@@ -106,13 +112,27 @@ def _build_rules(
     return tuple(rules)
 
 
+def _build_rules(
+    config: NanoGPTConfig,
+    parameter_names: Iterable[str] | None = None,
+    root: str | None = None,
+    *,
+    vocab_size: int | None = None,
+) -> tuple[WeightRule, ...]:
+    from ttml.formats import resolve_root
+
+    resolved_root, names = resolve_root(parameter_names, root, anchor=_ROOT_ANCHOR, default=_DEFAULT_ROOT)
+    return _build_rules_for_root(config, resolved_root, names, vocab_size=vocab_size)
+
+
 def patch_hf_config(config: NanoGPTConfig, hf_config: dict[str, Any]) -> None:
     """Keep a copied GPT-2 ``config.json`` consistent with the exported NanoGPT weights."""
     from ttml.formats.hf import sync_tie_word_embeddings
 
+    pos_type = _validate_pos_type(config)
     # GPT-2 defaults tie_word_embeddings=True when omitted.
     sync_tie_word_embeddings(config.weight_tying == WeightTyingType.Enabled, hf_config, default=True)
-    if config.positional_embedding_type == "trainable":
+    if pos_type == "trainable":
         if hf_config.get("n_positions", 1024) != config.block_size:
             hf_config["n_positions"] = config.block_size
         if "n_ctx" in hf_config and hf_config["n_ctx"] != config.block_size:
@@ -129,65 +149,62 @@ def patch_hf_config(config: NanoGPTConfig, hf_config: dict[str, Any]) -> None:
         hf_config["n_inner"] = 4 * config.n_embd
 
 
-def _make_prepare_load(config: NanoGPTConfig, *, root: str | None = None):
+def _prepare_load(
+    config: NanoGPTConfig,
+    root: str | None,
+    checkpoint: HfCheckpoint,
+    parameter_names: AbstractSet[str],
+    _spec: HfSpec,
+) -> HfLoadPlan:
+    from ttml.formats import resolve_root
+    from ttml.formats.hf import HfLoadPlan, check_parameter_coverage
+
     wte_name = f"{_PREFIX}wte.weight"
     wpe_name = f"{_PREFIX}wpe.weight"
 
-    def _prepare_load(
-        checkpoint: HfCheckpoint,
-        parameter_names: AbstractSet[str],
-        _spec: HfSpec,
-    ) -> HfLoadPlan:
-        from ttml.formats import resolve_root
-        from ttml.formats.hf import HfLoadPlan
+    if not parameter_names:
+        raise RuntimeError("model has no parameters; cannot infer root prefix")
+    resolved_root, resolved_names = resolve_root(parameter_names, root, anchor=_ROOT_ANCHOR, default=_DEFAULT_ROOT)
+    pos_key = f"{resolved_root}/pos_emb/weight"
 
-        if not parameter_names:
-            raise RuntimeError("model has no parameters; cannot infer root prefix")
-        resolved_root, _ = resolve_root(parameter_names, root, anchor="/ln_f_gamma", default="NanoGPT")
-        pos_key = f"{resolved_root}/pos_emb/weight"
+    if wte_name not in checkpoint.names:
+        raise RuntimeError("no wte.weight; is this a GPT-2 checkpoint?")
+    wte_shape = checkpoint.shape(wte_name)
+    if len(wte_shape) != 2:
+        raise RuntimeError(f"wte.weight: expected a 2-D tensor, got shape {list(wte_shape)}")
+    vocab = wte_shape[0]
+    if vocab <= 0:
+        raise RuntimeError(f"wte.weight: expected a positive vocab size, got shape {list(wte_shape)}")
+    if vocab > config.vocab_size:
+        raise RuntimeError(f"the checkpoint's vocab of {vocab} does not fit the model's vocab_size {config.vocab_size}")
 
-        if wte_name not in checkpoint.names:
-            raise RuntimeError("no wte.weight; is this a GPT-2 checkpoint?")
-        wte_shape = checkpoint.shape(wte_name)
-        if len(wte_shape) != 2:
-            raise RuntimeError(f"wte.weight: expected a 2-D tensor, got shape {list(wte_shape)}")
-        vocab = wte_shape[0]
-        if vocab > config.vocab_size:
+    resolved_rules = _build_rules_for_root(config, resolved_root, resolved_names, vocab_size=vocab)
+    check_parameter_coverage(parameter_names, resolved_rules, model_name="NanoGPT")
+    mapped_ttml = {ref.name for rule in resolved_rules for ref in rule.ttml.tensors}
+    slice_rows: list[str] = []
+    if pos_key in mapped_ttml and wpe_name in checkpoint.names:
+        wpe_shape = checkpoint.shape(wpe_name)
+        if len(wpe_shape) != 2 or wpe_shape[1] != config.n_embd:
             raise RuntimeError(
-                f"the checkpoint's vocab of {vocab} does not fit the model's vocab_size {config.vocab_size}"
+                f"wpe.weight: has shape {list(wpe_shape)}; "
+                f"the model's config implies [>= {config.block_size}, {config.n_embd}]"
             )
+        positions = wpe_shape[0]
+        if positions < config.block_size:
+            raise RuntimeError(f"wpe.weight has {positions} positions, fewer than the model's block_size")
+        if positions > config.block_size:
+            slice_rows.append(pos_key)
 
-        resolved_rules = _build_rules(config, parameter_names, root=resolved_root, vocab_size=vocab)
-        from ttml.formats.hf import check_parameter_coverage
-
-        check_parameter_coverage(parameter_names, resolved_rules, model_name="NanoGPT", source_file=Path(__file__).name)
-        mapped_ttml = {ref.name for rule in resolved_rules for ref in rule.ttml.tensors}
-        slice_rows: list[str] = []
-        if pos_key in mapped_ttml and wpe_name in checkpoint.names:
-            wpe_shape = checkpoint.shape(wpe_name)
-            if len(wpe_shape) != 2 or wpe_shape[1] != config.n_embd:
-                raise RuntimeError(
-                    f"wpe.weight: has shape {list(wpe_shape)}; "
-                    f"the model's config implies [>= {config.block_size}, {config.n_embd}]"
-                )
-            positions = wpe_shape[0]
-            if positions < config.block_size:
-                raise RuntimeError(f"wpe.weight has {positions} positions, fewer than the model's block_size")
-            if positions > config.block_size:
-                slice_rows.append(pos_key)
-
-        allow_row_padding = (
-            tuple(k for k in (f"{resolved_root}/tok_emb/weight", f"{resolved_root}/fc/weight") if k in mapped_ttml)
-            if vocab < config.vocab_size
-            else ()
-        )
-        return HfLoadPlan(
-            rules=resolved_rules,
-            allow_row_padding=allow_row_padding,
-            slice_rows=slice_rows,
-        )
-
-    return _prepare_load
+    allow_row_padding = (
+        tuple(k for k in (f"{resolved_root}/tok_emb/weight", f"{resolved_root}/fc/weight") if k in mapped_ttml)
+        if vocab < config.vocab_size
+        else ()
+    )
+    return HfLoadPlan(
+        rules=resolved_rules,
+        allow_row_padding=allow_row_padding,
+        slice_rows=slice_rows,
+    )
 
 
 def _build_hf_spec(
@@ -206,7 +223,7 @@ def _build_hf_spec(
         ignored_key_suffixes=(".attn.bias", ".attn.masked_bias"),
         aliases={"lm_head.weight": wte_name},
         tied_embeddings=(wte_name, "lm_head.weight"),
-        prepare_load=_make_prepare_load(config, root=root),
+        prepare_load=partial(_prepare_load, config, root),
     )
 
 
@@ -221,23 +238,11 @@ def load_from_safetensors(
 
     Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
     """
-    from ttml.formats import hf as hf_format
+    from ttml.formats import hf
 
     if config is None:
-        return hf_format.load(model, safetensors_path, ranks=ranks)
-    return hf_format.load(model, safetensors_path, spec=(type(model), config), ranks=ranks)
+        return hf.load(model, safetensors_path, ranks=ranks)
+    return hf.load(model, safetensors_path, spec=partial(_build_hf_spec, config), ranks=ranks)
 
 
 load_gpt2_from_safetensors = load_from_safetensors
-
-
-def __getattr__(name: str) -> Any:
-    if name == "LoadResult":
-        from ttml.formats.hf import LoadResult
-
-        return LoadResult
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted({*globals(), *__all__})
