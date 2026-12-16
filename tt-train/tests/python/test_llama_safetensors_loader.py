@@ -41,6 +41,7 @@ from ttml.common.utils import build_causal_mask, permute_proj_rows, unpermute_pr
 from ttml.formats import (
     AddOffset,
     CustomTransform,
+    FormatSpec,
     GroupLayout,
     RopePermute,
     TensorRef,
@@ -49,6 +50,7 @@ from ttml.formats import (
     apply_to_target,
     apply_to_ttml,
     check_canonical_shape,
+    resolve_root,
 )
 from ttml.formats import hf as hf_format
 from ttml.formats.hf import HfSpec, check_fused_layout
@@ -641,9 +643,9 @@ def gather(tensor, shard_dim: int | None) -> np.ndarray:
         assert sharding.is_fully_replicated, f"expected a replicated tensor, got {sharding.placements}"
     else:
         placement = sharding.placements[ttml.mesh().axis_index("tp")]
-        assert (
-            isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim
-        ), f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
+        assert isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim, (
+            f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
+        )
     return sharding.gather(tensor).astype(np.float32)
 
 
@@ -1143,6 +1145,155 @@ class TestWeightRulesAndTransforms:
             check_canonical_shape("b", (10,), (1, 1, 1, 8))
         with expect_error(RuntimeError, "does not match expected stacked"):
             check_canonical_shape("s", (2, 4, 2), (3, 1, 4, 2))
+        # allow_row_padding=True accepts padded 2-D rows, rejects under-sized rows, mismatched cols, and 3-D shapes.
+        check_canonical_shape("emb", (10, 4), (1, 1, 16, 4), allow_row_padding=True)
+        with expect_error(RuntimeError, "cannot hold expected 2-D"):
+            check_canonical_shape("emb", (10, 4), (1, 1, 8, 4), allow_row_padding=True)
+        with expect_error(RuntimeError, "cannot hold expected 2-D"):
+            check_canonical_shape("emb", (10, 4), (1, 1, 16, 6), allow_row_padding=True)
+        with expect_error(ValueError, "allow_row_padding is not supported for 3-D"):
+            check_canonical_shape("s", (2, 4, 2), (2, 1, 4, 2), allow_row_padding=True)
+
+    def test_stack_dim0_concat_cols_2d_resolve_root_and_edge_cases(self, expect_error):
+        # 1-D and 2-D stack_dim0 round-trip + mismatch rejection.
+        a1 = np.arange(4, dtype=np.float32)
+        b1 = np.arange(4, 8, dtype=np.float32)
+        rule_stack_1d = WeightRule.fuse(
+            "stacked_1d", (TensorRef("a", (4,)), TensorRef("b", (4,))), combine="stack_dim0"
+        )
+        ttml_1d = apply_to_ttml({"a": a1, "b": b1}, rule_stack_1d)["stacked_1d"]
+        assert ttml_1d.shape == (2, 1, 4)
+        back_1d = apply_to_target({"stacked_1d": ttml_1d}, rule_stack_1d)
+        assert_same_tensors(back_1d, {"a": a1, "b": b1})
+
+        a2 = np.arange(6, dtype=np.float32).reshape(2, 3)
+        b2 = np.arange(6, 12, dtype=np.float32).reshape(2, 3)
+        rule_stack_2d = WeightRule.fuse(
+            "stacked_2d", (TensorRef("a", (2, 3)), TensorRef("b", (2, 3))), combine="stack_dim0"
+        )
+        ttml_2d = apply_to_ttml({"a": a2, "b": b2}, rule_stack_2d)["stacked_2d"]
+        assert ttml_2d.shape == (2, 2, 3)
+        back_2d = apply_to_target({"stacked_2d": ttml_2d}, rule_stack_2d)
+        assert_same_tensors(back_2d, {"a": a2, "b": b2})
+        with expect_error(ValueError, "share one block shape"):
+            WeightRule.fuse("bad", (TensorRef("a", (2, 3)), TensorRef("b", (2, 4))), combine="stack_dim0")
+
+        # 2-D concat_cols round-trip + row-mismatch rejection.
+        c1 = np.arange(6, dtype=np.float32).reshape(3, 2)
+        c2 = np.arange(6, 18, dtype=np.float32).reshape(3, 4)
+        rule_cols = WeightRule.fuse(
+            "cols_2d", (TensorRef("c1", (3, 2)), TensorRef("c2", (3, 4))), combine="concat_cols"
+        )
+        ttml_cols = apply_to_ttml({"c1": c1, "c2": c2}, rule_cols)["cols_2d"]
+        assert ttml_cols.shape == (3, 6)
+        assert_same_tensors(apply_to_target({"cols_2d": ttml_cols}, rule_cols), {"c1": c1, "c2": c2})
+        with expect_error(ValueError, "share one row count"):
+            WeightRule.fuse("bad_cols", (TensorRef("c1", (3, 2)), TensorRef("c2", (4, 2))), combine="concat_cols")
+
+        # resolve_root branches: explicit root, nested anchor prefix, slash-boundary, leading-slash, slash fallback, None.
+        assert resolve_root(None, "Custom", anchor="ln_fc/gamma", default="Llama") == ("Custom", None)
+        assert (
+            resolve_root(
+                ["wrapper/Llama/ln_fc/gamma", "wrapper/Llama/fc/weight"], None, anchor="ln_fc/gamma", default="Llama"
+            )[0]
+            == "wrapper/Llama"
+        )
+        assert (
+            resolve_root(["CustomModel/my_ln_fc/gamma"], None, anchor="ln_fc/gamma", default="Llama")[0]
+            == "CustomModel"
+        )
+        assert resolve_root(["/ln_fc/gamma"], None, anchor="/ln_fc/gamma", default="Llama")[0] == "Llama"
+        assert resolve_root(["/foo/bar"], None, anchor="/ln_fc/gamma", default="Llama")[0] == "Llama"
+        assert (
+            resolve_root(["CustomModel/tok_emb/weight"], None, anchor="ln_fc/gamma", default="Llama")[0]
+            == "CustomModel"
+        )
+        assert resolve_root(["flat_param"], None, anchor="ln_fc/gamma", default="Llama")[0] == "Llama"
+        assert resolve_root(None, None, anchor="ln_fc/gamma", default="Llama") == ("Llama", None)
+        with expect_error(ValueError, "anchor must be a non-empty string"):
+            resolve_root(["a/b"], None, anchor="", default="Llama")
+        with expect_error(ValueError, "anchor must be a non-empty string"):
+            resolve_root(["a/b"], None, anchor="/", default="Llama")
+
+        # AddOffset accepts np.integer and round-trips bfloat16 cleanly.
+        off = AddOffset(np.int64(1))
+        assert off.delta == 1.0
+        bf = np.array([1.0, 2.0, 3.0], dtype=ml_dtypes.bfloat16)
+        np.testing.assert_array_equal(off.inverse_np(off.forward_np(bf)), bf)
+
+        # WeightRule.split with valid target_transforms and invalid target_transforms -> TypeError (not AttributeError).
+        rule_split_tr = WeightRule.split(
+            (TensorRef("a", (2, 4)), TensorRef("b", (2, 4))),
+            "ab_t",
+            target_transforms=(Transpose(),),
+        )
+        assert rule_split_tr.target.tensors[0].shape == (4, 4)
+        ab_t = np.arange(16, dtype=np.float32).reshape(4, 4)
+        ttml_split = apply_to_ttml({"ab_t": ab_t}, rule_split_tr)
+        assert_same_tensors(apply_to_target(ttml_split, rule_split_tr), {"ab_t": ab_t})
+        with expect_error(TypeError, "TensorTransform"):
+            WeightRule.split((TensorRef("a", (2, 4)),), "ab", target_transforms=["not_a_transform"])
+        with expect_error(TypeError, "TensorTransform"):
+            WeightRule.split((TensorRef("a", (2, 4)),), "ab", target_transforms="bad")
+
+        # FormatSpec.target_names, CustomTransform shape hooks, mixed f16+bf16 promotion, skip_transforms, copy=False.
+        fs = FormatSpec(rules=(rule_cols,))
+        assert fs.target_names == ("c1", "c2")
+        ct = CustomTransform(
+            to_ttml=lambda x: x.T,
+            to_target=lambda x: x.T,
+            shape_to_ttml=lambda s: (s[1], s[0]),
+            shape_to_target=lambda s: (s[1], s[0]),
+        )
+        rule_ct = WeightRule.one_to_one("w_t", "w", (3, 5), transforms=(ct,))
+        assert rule_ct.ttml.tensors[0].shape == (5, 3)
+        w = np.arange(15, dtype=np.float32).reshape(3, 5)
+        assert np.array_equal(apply_to_target(apply_to_ttml({"w": w}, rule_ct), rule_ct)["w"], w)
+
+        mixed_f16 = np.ones((3, 2), dtype=np.float16)
+        mixed_bf16 = np.ones((3, 4), dtype=ml_dtypes.bfloat16)
+        assert apply_to_ttml({"c1": mixed_f16, "c2": mixed_bf16}, rule_cols)["cols_2d"].dtype == np.float32
+
+        rule_rope = WeightRule.one_to_one("q", "q_hf", (8, 4), transforms=(RopePermute(2, rotary_dim=2),))
+        q_in = np.arange(32, dtype=np.float32).reshape(8, 4)
+        assert np.array_equal(apply_to_ttml({"q_hf": q_in}, rule_rope, skip_transforms=(RopePermute,))["q"], q_in)
+        with expect_error(TypeError, "TensorTransform subclasses"):
+            apply_to_ttml({"q_hf": q_in}, rule_rope, skip_transforms=(int,))
+
+        # apply_to_target(..., copy=False) returns a view for 1->1 no-transform, while copy=True owns its data;
+        # RopePermute (full and partial) returns an owned buffer directly so copy=True/False avoids redundant copies.
+        plain = WeightRule.one_to_one("p", "p_hf", (2, 2))
+        src = np.arange(4, dtype=np.float32).reshape(2, 2)
+        assert np.shares_memory(apply_to_target({"p": src}, plain, copy=False)["p_hf"], src)
+        assert not np.shares_memory(apply_to_target({"p": src}, plain, copy=True)["p_hf"], src)
+
+        for rot_dim in (None, 4):
+            rule_rp = WeightRule.one_to_one("q", "q_hf", (12, 4), transforms=(RopePermute(2, rotary_dim=rot_dim),))
+            q_src = np.arange(48, dtype=np.float32).reshape(12, 4)
+            q_out = apply_to_target({"q": q_src}, rule_rp, copy=False)["q_hf"]
+            assert q_out.flags.owndata and not np.shares_memory(q_out, q_src)
+            q_copy = apply_to_target({"q": q_src}, rule_rp, copy=True)["q_hf"]
+            assert q_copy.flags.owndata and not np.shares_memory(q_copy, q_src)
+
+        # permute_proj_rows / unpermute_proj_rows partial rotary_dim: independent index reference + edge cases.
+        w_rot = np.arange(48, dtype=np.float32).reshape(12, 4)
+        expected_unpermuted = w_rot[[0, 2, 1, 3, 4, 5, 6, 8, 7, 9, 10, 11]]
+        unpermuted = unpermute_proj_rows(w_rot, 2, rotary_dim=4)
+        assert unpermuted.flags.owndata
+        np.testing.assert_array_equal(unpermuted, expected_unpermuted)
+        repermuted = permute_proj_rows(unpermuted, 2, rotary_dim=4)
+        assert repermuted.flags.owndata
+        np.testing.assert_array_equal(repermuted, w_rot)
+        assert np.array_equal(
+            unpermute_proj_rows(w_rot, 2, rotary_dim=6),
+            unpermute_proj_rows(w_rot, 2, rotary_dim=None),
+        )
+        with expect_error(RuntimeError, "rotary_dim"):
+            unpermute_proj_rows(w_rot, 2, rotary_dim=3)
+        with expect_error(RuntimeError, "rotary_dim"):
+            permute_proj_rows(w_rot, 2, rotary_dim=0)
+        with expect_error(RuntimeError, "rotary_dim"):
+            permute_proj_rows(w_rot, 2, rotary_dim=8)
 
     def test_takes_the_parameters_4d_shape(self):
         hf = hf_tensors()
@@ -1226,6 +1377,44 @@ class TestCheckFusedLayout:
     def test_rejects_tp_split_with_too_few_dims(self, expect_error, tp_split):
         with expect_error(ValueError, "at least 2-D tp_split"):
             check_fused_layout(self.QKV, dcp.Identity(), tp_split)
+
+    def test_2d_concat_cols_and_transposed_ttml_fused_layout(self, expect_error):
+        cols_2d = WeightRule.fuse("w_cols", (TensorRef("a", (8, 16)), TensorRef("b", (8, 32))), combine="concat_cols")
+        check_fused_layout(cols_2d, dcp.fused_segments(3, (16, 32), 2), (1, 1, 1, 2))
+        with expect_error(ValueError, "fused_segments and the model's HF spec disagree"):
+            check_fused_layout(cols_2d, dcp.Identity(), (1, 1, 1, 2))
+
+        # Transpose on the TTML side flips concat_rows (intermediate) onto columns (dim 3) in TTML space.
+        transposed_fused = WeightRule(
+            ttml=GroupLayout((TensorRef("w_t", (8, 12), transforms=(Transpose(),)),), "single"),
+            target=GroupLayout((TensorRef("q", (4, 8)), TensorRef("k", (8, 8))), "concat_rows"),
+        )
+        check_fused_layout(transposed_fused, dcp.fused_segments(3, (4, 8), 2), (1, 1, 1, 2))
+        with expect_error(ValueError, "fused_segments and the model's HF spec disagree"):
+            check_fused_layout(transposed_fused, dcp.Identity(), (1, 1, 1, 2))
+
+        # AddOffset on the TTML side is elementwise and allowed; RopePermute and CustomTransform are refused.
+        offset_fused = WeightRule(
+            ttml=GroupLayout((TensorRef("w_o", (12, 8), transforms=(AddOffset(1.0),)),), "single"),
+            target=GroupLayout((TensorRef("q", (4, 8)), TensorRef("k", (8, 8))), "concat_rows"),
+        )
+        check_fused_layout(offset_fused, dcp.fused_segments(2, (4, 8), 2), (1, 1, 2, 1))
+
+        rope_fused = WeightRule(
+            ttml=GroupLayout((TensorRef("w_r", (12, 8), transforms=(RopePermute(2),)),), "single"),
+            target=GroupLayout((TensorRef("q", (4, 8)), TensorRef("k", (8, 8))), "concat_rows"),
+        )
+        with expect_error(ValueError, "cannot verify fused_segments layout through RopePermute"):
+            check_fused_layout(rope_fused, dcp.fused_segments(2, (4, 8), 2), (1, 1, 2, 1))
+
+        opaque_fused = WeightRule(
+            ttml=GroupLayout(
+                (TensorRef("w_c", (12, 8), transforms=(CustomTransform(lambda x: x, lambda x: x),)),), "single"
+            ),
+            target=GroupLayout((TensorRef("q", (4, 8)), TensorRef("k", (8, 8))), "concat_rows"),
+        )
+        with expect_error(ValueError, "cannot verify fused_segments layout through CustomTransform"):
+            check_fused_layout(opaque_fused, dcp.Identity(), (1, 1, 2, 1))
 
 
 class TestHfSpec:
@@ -1361,16 +1550,16 @@ class TestWrite:
         assert (collide_dir / "model.safetensors" / "sentinel").read_bytes() == b"keep"
 
         # Reverse parameter order flushes shard 2 immediately when it completes, before "a" is yielded.
-        import safetensors.numpy as st_np
+        from ttml.formats.hf import _writer as hf_writer
 
         saved: list[str] = []
-        real_save_file = st_np.save_file
+        real_save_file = hf_writer._save_safetensors_streaming
 
-        def spy_save_file(tensors, filename, metadata=None):
-            saved.append(Path(filename).name)
-            return real_save_file(tensors, filename, metadata=metadata)
+        def spy_save_file(tensors, path, metadata=None):
+            saved.append(Path(path).name)
+            return real_save_file(tensors, path, metadata=metadata)
 
-        monkeypatch.setattr(st_np, "save_file", spy_save_file)
+        monkeypatch.setattr(hf_writer, "_save_safetensors_streaming", spy_save_file)
 
         def reverse_stream():
             yield "b", b
@@ -1381,6 +1570,109 @@ class TestWrite:
         hf_format.write(reverse_stream(), self.SPEC, out, dtype=np.float32, max_shard_size=40)
         assert saved == ["model-00002-of-00002.safetensors", "model-00001-of-00002.safetensors"]
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": a, "b.weight": b})
+
+    def test_writes_unhashable_custom_transform_n_to_m_and_f16_to_bf16(self, tmp_path):
+        class UnhashableScale:
+            __hash__ = None
+
+            def __init__(self, factor: float):
+                self.factor = factor
+
+            def __call__(self, arr: np.ndarray) -> np.ndarray:
+                return arr * self.factor
+
+        # Unhashable CustomTransform inside a multi-TTML-input rule must not crash rule_buffers.
+        tr = CustomTransform(UnhashableScale(0.5), UnhashableScale(2.0))
+        rule_unhash = WeightRule.split(
+            (TensorRef("g", (2, 2)), TensorRef("u", (2, 2))),
+            "mlp.gu.weight",
+            target_transforms=(tr,),
+        )
+        # N <-> M (2 <-> 2) rule + transposed view written via streaming safetensors.
+        rule_nm = WeightRule(
+            ttml=GroupLayout((TensorRef("p0", (2, 2)), TensorRef("p1", (2, 2))), "concat_rows"),
+            target=GroupLayout((TensorRef("t0.weight", (1, 2)), TensorRef("t1.weight", (3, 2))), "concat_rows"),
+        )
+        rule_t = WeightRule.one_to_one("w_t", "w.weight", (2, 3), transforms=(Transpose(),))
+        spec = HfSpec(rules=(rule_unhash, rule_nm, rule_t))
+
+        g = np.arange(4, dtype=np.float16).reshape(2, 2)
+        u = np.arange(4, 8, dtype=np.float16).reshape(2, 2)
+        p0 = np.array([[1.0, np.nan], [np.inf, -np.inf]], dtype=np.float16)
+        p1 = np.array([[2.0, 3.0], [4.0, 5.0]], dtype=np.float16)
+        w_t = np.arange(6, dtype=np.float16).reshape(3, 2)
+
+        out = hf_format.write(
+            [("u", u), ("p1", p1), ("w_t", w_t), ("g", g), ("p0", p0)],
+            spec,
+            tmp_path / "nm_bf16",
+            dtype=ml_dtypes.bfloat16,
+        )
+        got = read_safetensors_dir(out)
+        assert got["mlp.gu.weight"].dtype == ml_dtypes.bfloat16
+        np.testing.assert_array_equal(
+            got["mlp.gu.weight"],
+            (np.concatenate([g, u], axis=0) * 2.0).astype(ml_dtypes.bfloat16),
+        )
+        expected_nm = np.concatenate([p0, p1], axis=0).astype(ml_dtypes.bfloat16)
+        assert got["t0.weight"].dtype == ml_dtypes.bfloat16 and got["t0.weight"].shape == (1, 2)
+        assert got["t1.weight"].dtype == ml_dtypes.bfloat16 and got["t1.weight"].shape == (3, 2)
+        assert np.array_equal(got["t0.weight"], expected_nm[:1], equal_nan=True)
+        assert np.array_equal(got["t1.weight"], expected_nm[1:], equal_nan=True)
+        np.testing.assert_array_equal(got["w.weight"], w_t.T.astype(ml_dtypes.bfloat16))
+
+        # Same-dtype multi-target write exercises the detach-copy branch for non-owning slices.
+        fused_same = WeightRule.fuse("gu", (TensorRef("gate.weight", (2, 2)), TensorRef("up.weight", (2, 2))))
+        gu_bf16 = np.arange(8, dtype=np.float32).reshape(4, 2).astype(ml_dtypes.bfloat16)
+        out_same = hf_format.write(
+            [("gu", gu_bf16)], HfSpec(rules=(fused_same,)), tmp_path / "same_dtype", dtype=ml_dtypes.bfloat16
+        )
+        assert_same_tensors(read_safetensors_dir(out_same), {"gate.weight": gu_bf16[:2], "up.weight": gu_bf16[2:]})
+
+    def test_save_safetensors_streaming_dtypes_metadata_endianness_and_edge_cases(self, tmp_path, expect_error):
+        from safetensors import safe_open
+        from safetensors.numpy import load_file
+        from ttml.formats.hf import _writer as hf_writer
+
+        f32 = np.arange(6, dtype=np.float32).reshape(2, 3)
+        f16 = np.array([[1.5, -2.25], [0.0, 65504.0]], dtype=np.float16)
+        bf16 = np.array([[1.0, -3.5], [2.0, 4.0]], dtype=ml_dtypes.bfloat16)
+        be_f32 = f32.astype(">f4")
+        be_f16 = f16.astype(">f2")
+        non_contig = f32.T
+        empty = np.empty((0, 3), dtype=np.float32)
+        scalar = np.array(3.25, dtype=np.float32)
+
+        shard = tmp_path / "stream.safetensors"
+        hf_writer._save_safetensors_streaming(
+            {
+                "f32": f32,
+                "f16": f16,
+                "bf16": bf16,
+                "be_f32": be_f32,
+                "be_f16": be_f16,
+                "non_contig": non_contig,
+                "empty": empty,
+                "scalar": scalar,
+            },
+            shard,
+            metadata={"format": "pt"},
+        )
+        with safe_open(str(shard), framework="np") as handle:
+            assert handle.metadata() == {"format": "pt"}
+            assert handle.get_tensor("scalar").shape == ()
+        loaded = load_file(str(shard))
+        np.testing.assert_array_equal(loaded["f32"], f32)
+        np.testing.assert_array_equal(loaded["f16"], f16)
+        np.testing.assert_array_equal(loaded["bf16"], bf16)
+        np.testing.assert_array_equal(loaded["be_f32"], f32)
+        np.testing.assert_array_equal(loaded["be_f16"], f16)
+        np.testing.assert_array_equal(loaded["non_contig"], non_contig)
+        assert loaded["empty"].shape == (0, 3) and loaded["empty"].dtype == np.float32
+        assert loaded["scalar"].shape == () and loaded["scalar"].item() == 3.25
+
+        with expect_error(ValueError, "unsupported safetensors dtype"):
+            hf_writer._save_safetensors_streaming({"bad": np.zeros(4, dtype=np.int32)}, tmp_path / "bad.safetensors")
 
     def test_f32_to_bf16_rounds_nearest_even_and_failed_nested_out_dir_cleans_parents(self, tmp_path, expect_error):
         # Half-ULP tie-to-even values: 0x3f808000 -> 0x3f80 (even), 0x3f818000 -> 0x3f82 (even), 0x3f808001 -> 0x3f81.
@@ -1733,11 +2025,29 @@ class TestWrite:
         assert np.isnan(cast_f16[1]) and np.isposinf(cast_f16[2]) and np.isneginf(cast_f16[3])
         assert cast_f16[4] == 65280.0 and cast_f16[5] == -65280.0
 
-        # Non-contiguous strided bf16 view exercises the flat-iterator fallback in _finite_range_f32_blocks.
-        strided = np.broadcast_to(bf16_vals[:, None], (6, 3))[::1, ::-2]
-        assert not strided.flags.c_contiguous and not strided.flags.f_contiguous
-        cast_strided = writer_mod._cast_for_export("w", strided, np.dtype(np.float16))
-        assert cast_strided.dtype == np.float16 and cast_strided.shape == strided.shape
+        # Non-contiguous 1-D, 2-D, and 3-D strided bf16 views exercise chunked contiguous range scanning (multi-block).
+        monkeypatch.setattr(writer_mod, "_RANGE_BLOCK", 4)
+        strided_1d = np.array([np.nan, np.inf, -np.inf, 1.0, 2.0, -3.0, 4.0, 5.0], dtype=ml_dtypes.bfloat16)[::-2]
+        assert not strided_1d.flags.c_contiguous and not strided_1d.flags.f_contiguous
+        cast_1d = writer_mod._cast_for_export("w", strided_1d, np.dtype(np.float16))
+        assert np.array_equal(cast_1d, strided_1d.astype(np.float16), equal_nan=True)
+
+        strided_2d = np.broadcast_to(bf16_vals[:, None], (6, 3))[::1, ::-2]
+        assert not strided_2d.flags.c_contiguous and not strided_2d.flags.f_contiguous
+        cast_2d = writer_mod._cast_for_export("w", strided_2d, np.dtype(np.float16))
+        assert np.array_equal(cast_2d, strided_2d.astype(np.float16), equal_nan=True)
+
+        strided_3d = np.broadcast_to(bf16_vals[:, None, None], (6, 2, 3))[::1, :, ::-2]
+        assert not strided_3d.flags.c_contiguous and not strided_3d.flags.f_contiguous
+        cast_3d = writer_mod._cast_for_export("w", strided_3d, np.dtype(np.float16))
+        assert np.array_equal(cast_3d, strided_3d.astype(np.float16), equal_nan=True)
+
+        # Late-block overflow after an all-NaN/Inf leading block is still caught.
+        late_ovf = np.array(
+            [[np.nan, np.inf], [-np.inf, np.nan], [1.0, 2.0], [3.0, 65504.0]], dtype=ml_dtypes.bfloat16
+        )[:, ::-1]
+        with expect_error(ValueError, "w: converting bfloat16 tensor to float16 overflows"):
+            writer_mod._cast_for_export("w", late_ovf, np.dtype(np.float16))
         # bf16 rounds 65504 up to 65536, which overflows float16.
         with expect_error(ValueError, "w: converting bfloat16 tensor to float16 overflows"):
             writer_mod._cast_for_export(

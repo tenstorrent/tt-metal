@@ -79,16 +79,35 @@ def resolve_root(
     falling back to the first ``"/"``-separated component, or *default* when *parameter_names* has none. When *root* is
     given explicitly, validates it as a non-empty ``str`` and returns it directly.
     """
+    if not isinstance(anchor, str):
+        raise TypeError(f"anchor must be str, got {type(anchor).__name__}")
+    stripped_anchor = anchor.lstrip("/")
+    if not stripped_anchor:
+        raise ValueError("anchor must be a non-empty string")
+    if not isinstance(default, str):
+        raise TypeError(f"default must be str, got {type(default).__name__}")
+    if not default:
+        raise ValueError("default must be a non-empty string")
     names: set[str] | None = (
         set(validate_str_iterable(parameter_names, source="parameter_names", item_desc="parameter names"))
         if parameter_names is not None
         else None
     )
     if root is None:
-        if names and (found := next((n for n in sorted(names) if n.endswith(anchor)), None)) is not None:
-            resolved_root = found.removesuffix(anchor)
-        elif names and (slashed := [n for n in names if "/" in n]):
-            resolved_root = min(slashed).split("/", 1)[0]
+        suffix = f"/{stripped_anchor}"
+        if (
+            names
+            and (
+                found := next(
+                    (n for n in sorted(names) if n.endswith(suffix) and n.removesuffix(suffix).strip("/")),
+                    None,
+                )
+            )
+            is not None
+        ):
+            resolved_root = found.removesuffix(suffix)
+        elif names and (prefixes := [p for n in names if "/" in n and (p := n.split("/", 1)[0])]):
+            resolved_root = min(prefixes)
         else:
             resolved_root = default
     else:
@@ -200,7 +219,9 @@ class AddOffset(TensorTransform):
     delta: float
 
     def __post_init__(self) -> None:
-        if isinstance(self.delta, (bool, np.bool_)) or not isinstance(self.delta, (int, float, np.floating)):
+        if isinstance(self.delta, (bool, np.bool_)) or not isinstance(
+            self.delta, (int, float, np.integer, np.floating)
+        ):
             raise TypeError(f"AddOffset.delta must be a finite float, got {type(self.delta).__name__}")
         val = float(self.delta)
         if not math.isfinite(val):
@@ -216,7 +237,9 @@ class AddOffset(TensorTransform):
     def _shift(self, array: np.ndarray, sign: float) -> np.ndarray:
         delta = sign * self.delta
         if array.dtype == _BF16:
-            return (array.astype(np.float32) + np.float32(delta)).astype(_BF16)
+            tmp = array.astype(np.float32)
+            tmp += np.float32(delta)
+            return tmp.astype(_BF16)
         return (array + np.asarray(delta, dtype=array.dtype)).astype(array.dtype, copy=False)
 
     def forward_np(self, array: np.ndarray) -> np.ndarray:
@@ -277,6 +300,18 @@ def _apply_shape_transforms(
     return cur
 
 
+def _normalize_transforms(transforms: Any, *, owner: str) -> tuple[TensorTransform, ...]:
+    if isinstance(transforms, TensorTransform):
+        return (transforms,)
+    if isinstance(transforms, (str, bytes, bytearray)) or not isinstance(transforms, Iterable):
+        raise TypeError(f"{owner}: transforms must be an iterable of TensorTransform, got {type(transforms).__name__}")
+    result = tuple(transforms)
+    for tr in result:
+        if not isinstance(tr, TensorTransform):
+            raise TypeError(f"{owner}: transforms elements must be TensorTransform, got {type(tr).__name__}")
+    return result
+
+
 @dataclass(frozen=True)
 class TensorRef:
     """One named tensor (either canonical TTML or external target) with its own shape and optional transforms."""
@@ -298,19 +333,7 @@ class TensorRef:
         if len(shape) not in (1, 2, 3):
             raise ValueError(f"{self.name}: expected a 1-D, 2-D, or 3-D tensor shape, got {shape}")
         object.__setattr__(self, "shape", shape)
-        if isinstance(self.transforms, TensorTransform):
-            transforms = (self.transforms,)
-        elif isinstance(self.transforms, (str, bytes, bytearray)) or not isinstance(self.transforms, Iterable):
-            raise TypeError(
-                f"{self.name}: TensorRef.transforms must be an iterable of TensorTransform, "
-                f"got {type(self.transforms).__name__}"
-            )
-        else:
-            transforms = tuple(self.transforms)
-        for tr in transforms:
-            if not isinstance(tr, TensorTransform):
-                raise TypeError(f"{self.name}: transforms elements must be TensorTransform, got {type(tr).__name__}")
-        object.__setattr__(self, "transforms", transforms)
+        object.__setattr__(self, "transforms", _normalize_transforms(self.transforms, owner=self.name))
 
     def block_shape(self, *, direction: Literal["forward", "inverse"] = "forward") -> tuple[int, ...]:
         """The tensor's shape after applying its transforms into the rule's shared intermediate space."""
@@ -474,7 +497,7 @@ class WeightRule:
         )
         ttml_group = GroupLayout(refs, kind)
         mid_shape = ttml_group.combined_shape(direction="inverse")
-        trs = (target_transforms,) if isinstance(target_transforms, TensorTransform) else tuple(target_transforms)
+        trs = _normalize_transforms(target_transforms, owner=f"WeightRule.split({target_name!r})")
         target_shape = _apply_shape_transforms(mid_shape, trs, direction="inverse")
         target_ref = TensorRef(target_name, target_shape, transforms=trs)
         return cls(ttml=ttml_group, target=GroupLayout((target_ref,), "single"))
@@ -662,6 +685,7 @@ def _execute_rule(
     dst_direction: Literal["forward", "inverse"],
     src_is_ttml: bool,
     skip_transforms: Collection[type[TensorTransform]] = (),
+    copy_views: bool = True,
 ) -> dict[str, np.ndarray]:
     skip = _normalize_skip(skip_transforms)
     src_blocks: list[np.ndarray] = []
@@ -682,6 +706,7 @@ def _execute_rule(
         src_blocks.append(block)
 
     intermediate = _combine_blocks(src_blocks, src_group.combine)
+    del src_blocks
     # In the shared intermediate space, dst blocks have their shapes transformed toward the middle:
     # - target -> ttml (dst_direction="forward"): intermediate shape is inverse(ttml.shape)
     # - ttml -> target (dst_direction="inverse"): intermediate shape is forward(target.shape)
@@ -694,10 +719,14 @@ def _execute_rule(
         out = _apply_np_transforms(block, ref.transforms, direction=dst_direction, skip=skip)
         if tuple(out.shape) != ref.shape:
             raise RuntimeError(f"{ref.name}: transformed tensor has shape {out.shape}, expected {ref.shape}")
-        # Always return owned arrays on export so callers can release source arrays promptly; on import, copying only
-        # when sliced/transposed avoids extra copies for 1-to-1 contiguous tensors.
+        # On export with copy_views=True, ensure each returned tensor owns its buffer and does not alias
+        # *values* (without copying again if a transform or combine step already allocated a fresh buffer).
+        # On import, return the transformed array directly without an extra copy.
         if src_is_ttml:
-            result[ref.name] = out.copy()
+            if copy_views and (not out.flags.owndata or any(np.shares_memory(out, v) for v in values.values())):
+                result[ref.name] = out.copy()
+            else:
+                result[ref.name] = out
         else:
             result[ref.name] = out.reshape(1, -1) if len(ref.shape) == 1 else out
     return result
@@ -726,10 +755,12 @@ def apply_to_target(
     rule: WeightRule,
     *,
     skip_transforms: Collection[type[TensorTransform]] = (),
+    copy: bool = True,
 ) -> dict[str, np.ndarray]:
     """Convert canonical TTML arrays in *ttml_values* into target-format tensors according to *rule*.
 
-    Each returned target tensor is an owned copy, never a view into *ttml_values*.
+    When *copy* is True (default), each returned target tensor is an owned array that never aliases *ttml_values*.
+    Pass ``copy=False`` when the caller will immediately cast or copy the result and wants to avoid a redundant copy.
     """
     return _execute_rule(
         ttml_values,
@@ -739,4 +770,5 @@ def apply_to_target(
         dst_direction="inverse",
         src_is_ttml=True,
         skip_transforms=skip_transforms,
+        copy_views=copy,
     )

@@ -18,6 +18,8 @@ import json
 import os
 import re
 import shutil
+import struct
+import sys
 import tempfile
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
@@ -63,13 +65,55 @@ WEIGHTS_NAME = "model.safetensors"
 WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
 
 _MODEL_PREFIX = "model/"
+_BF16 = np.dtype(ml_dtypes.bfloat16)
 _STORED_DTYPE_NAMES: Mapping[str, np.dtype] = {
-    "BF16": np.dtype(ml_dtypes.bfloat16),
+    "BF16": _BF16,
     "F32": np.dtype(np.float32),
 }
+_SAFETENSORS_DTYPE_TAGS: Mapping[np.dtype, str] = {dt: tag for tag, dt in HF_FLOAT_DTYPES.items()}
 _EXPORT_DTYPES = frozenset(HF_FLOAT_DTYPES.values())
 _RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
 _INT_RE = re.compile(r"(\d+)")
+
+
+def _save_safetensors_streaming(
+    tensors: Mapping[str, np.ndarray],
+    path: Path,
+    *,
+    metadata: Mapping[str, str] | None = None,
+) -> None:
+    """Write a ``.safetensors`` file by streaming each tensor's bytes directly without duplicating the whole shard."""
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = dict(metadata)
+    offset = 0
+    for name, raw in tensors.items():
+        native = raw.dtype if raw.dtype.byteorder in ("=", "|") else raw.dtype.newbyteorder("=")
+        tag = _SAFETENSORS_DTYPE_TAGS.get(native)
+        if tag is None:
+            raise ValueError(f"{name}: unsupported safetensors dtype {raw.dtype}")
+        end = offset + raw.nbytes
+        header[name] = {"dtype": tag, "shape": list(raw.shape), "data_offsets": [offset, end]}
+        offset = end
+
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (-len(header_bytes)) % 8
+    if pad:
+        header_bytes += b" " * pad
+
+    with open(path, "wb") as out:
+        out.write(struct.pack("<Q", len(header_bytes)))
+        out.write(header_bytes)
+        for raw in tensors.values():
+            if raw.nbytes == 0:
+                continue
+            arr = raw
+            if arr.dtype.byteorder == ">" or (sys.byteorder == "big" and arr.dtype.byteorder == "="):
+                arr = arr.astype(arr.dtype.newbyteorder("<"))
+            if not arr.flags.c_contiguous:
+                arr = np.ascontiguousarray(arr)
+            out.write(memoryview(arr.reshape(-1).view(np.uint8)))
+            del arr
 
 
 def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dtype:
@@ -95,10 +139,19 @@ def _finite_range_f32_blocks(value: np.ndarray) -> tuple[np.float32 | None, np.f
     NumPy's reductions on ``ml_dtypes.bfloat16`` are unvectorised (~25x slower than casting); widening to float32 is
     exact and bounds temporary memory to ``_RANGE_BLOCK`` elements.
     """
-    flat = value.ravel(order="K") if (value.flags.c_contiguous or value.flags.f_contiguous) else value.flat
     lo = hi = None
-    for s in range(0, value.size, _RANGE_BLOCK):
-        blk = flat[s : s + _RANGE_BLOCK].astype(np.float32)
+    if value.flags.c_contiguous or value.flags.f_contiguous:
+        flat = value.ravel(order="K")
+        blocks = (flat[s : s + _RANGE_BLOCK] for s in range(0, value.size, _RANGE_BLOCK))
+    elif value.ndim >= 2:
+        row_elems = max(1, value.size // value.shape[0])
+        step = max(1, _RANGE_BLOCK // row_elems)
+        blocks = (np.ascontiguousarray(value[s : s + step]) for s in range(0, value.shape[0], step))
+    else:
+        flat = np.ascontiguousarray(value)
+        blocks = (flat[s : s + _RANGE_BLOCK] for s in range(0, flat.size, _RANGE_BLOCK))
+    for raw_blk in blocks:
+        blk = raw_blk.astype(np.float32)
         blo, bhi = blk.min(), blk.max()
         if not (np.isfinite(blo) and np.isfinite(bhi)):
             finite = blk[np.isfinite(blk)]
@@ -121,7 +174,9 @@ def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarr
         raise ValueError(f"{name}: cannot export {value.dtype} tensor as {target}")
     if value.dtype == target:
         return value
-    if value.size > 0 and not np.can_cast(native, target, "safe"):
+    # float16 finite range (<= 65504) fits completely inside bfloat16 (<= 3.39e38), so it cannot overflow.
+    can_overflow = not (np.can_cast(native, target, "safe") or (native == np.float16 and target == _BF16))
+    if value.size > 0 and can_overflow:
         with np.errstate(over="ignore", invalid="ignore"):
             if is_float and native.itemsize == 2:
                 lo, hi = _finite_range_f32_blocks(value)
@@ -309,7 +364,6 @@ def _write(
     warn_stacklevel: int = 4,
 ) -> Path:
     from huggingface_hub import split_state_dict_into_shards_factory
-    from safetensors.numpy import save_file
 
     if dtype is None:
         names = ", ".join(sorted(item.name for item in _EXPORT_DTYPES))
@@ -320,8 +374,8 @@ def _write(
     resolved_patch = chain_config_patchers(spec.patch_hf_config, patch_hf_config)
 
     rules = spec.rules
-    ttml_to_rule = {ref.name: rule for rule in rules for ref in rule.ttml.tensors}
-    expected_ttml = set(ttml_to_rule)
+    ttml_to_rule_idx = {ref.name: idx for idx, rule in enumerate(rules) for ref in rule.ttml.tensors}
+    expected_ttml = set(ttml_to_rule_idx)
     shapes = {ref.name: ref.shape for rule in rules for ref in rule.target.tensors}
 
     out_path = Path(out_dir)
@@ -379,40 +433,46 @@ def _write(
 
     staging_path: Path | None = None
     keep_staging = False
-    committed = False
     try:
         staging_parent.mkdir(parents=True, exist_ok=True)
         staging_path = Path(tempfile.mkdtemp(dir=staging_parent, prefix=f".hf_export_{resolved_out.name}_"))
         remaining_shards = dict(split.filename_to_tensors)
         pending: dict[str, np.ndarray] = {}
-        rule_buffers: dict[WeightRule, dict[str, np.ndarray]] = {}
+        rule_buffers: dict[int, dict[str, np.ndarray]] = {}
         seen: set[str] = set()
         for name, array in parameters:
-            rule = ttml_to_rule.get(name)
-            if rule is None:
+            rule_idx = ttml_to_rule_idx.get(name)
+            if rule_idx is None:
                 raise NotImplementedError(f"{name}: no HF tensor to write it to, and the export would drop it")
             if name in seen:
                 raise RuntimeError(f"{name}: given twice")
             seen.add(name)
+            rule = rules[rule_idx]
             if len(rule.ttml.tensors) == 1:
                 ttml_vals: dict[str, np.ndarray] | None = {name: array}
             else:
-                buf = rule_buffers.setdefault(rule, {})
+                buf = rule_buffers.setdefault(rule_idx, {})
                 buf[name] = array
-                ttml_vals = rule_buffers.pop(rule) if len(buf) == len(rule.ttml.tensors) else None
+                ttml_vals = rule_buffers.pop(rule_idx) if len(buf) == len(rule.ttml.tensors) else None
             del array
             if ttml_vals is None:
                 continue
-            for hf_name, value in apply_to_target(ttml_vals, rule).items():
-                pending[hf_name] = _cast_for_export(hf_name, value, written)
-                del value
+            converted = apply_to_target(ttml_vals, rule, copy=False)
             del ttml_vals
+            multi_target = len(rule.target.tensors) > 1
+            while converted:
+                hf_name, value = converted.popitem()
+                casted = _cast_for_export(hf_name, value, written)
+                if casted is value and multi_target and not casted.flags.owndata:
+                    casted = casted.copy()
+                pending[hf_name] = casted
+                del value, casted
             # Flush every shard whose tensors are all in, even if parameters arrive out of rule order.
             ready = [fn for fn, names in remaining_shards.items() if all(tensor in pending for tensor in names)]
             for filename in ready:
                 names = remaining_shards.pop(filename)
                 tensors = {tensor: pending.pop(tensor) for tensor in names}
-                save_file(tensors, str(staging_path / filename), metadata={"format": "pt"})
+                _save_safetensors_streaming(tensors, staging_path / filename, metadata={"format": "pt"})
                 del tensors
         if missing := sorted(expected_ttml - seen):
             raise RuntimeError(f"no values were given for {missing}")
@@ -464,7 +524,6 @@ def _write(
                     backup = backup_path / path.name
                     os.replace(path, backup)
                     backed_up.append((backup, path))
-            committed = True
         except BaseException as install_err:
             try:
                 for target in reversed(installed):
@@ -477,15 +536,15 @@ def _write(
                     f"export install failed ({install_err!r}) and rollback failed ({restore_err!r}); "
                     f"prior files are preserved in {backup_path}"
                 )
-                if isinstance(restore_err, KeyboardInterrupt):
+                if not isinstance(restore_err, Exception):
                     warnings.warn(msg, RuntimeWarning, stacklevel=warn_stacklevel - 1)
                     raise
                 raise RuntimeError(msg) from restore_err
             raise
     except BaseException:
         if staging_path is not None and not keep_staging:
-            shutil.rmtree(staging_path, ignore_errors=True)
-            staging_path = None
+            path_to_clean, staging_path = staging_path, None
+            shutil.rmtree(path_to_clean, ignore_errors=True)
         for parent in created_parents:
             try:
                 parent.rmdir()
@@ -499,16 +558,13 @@ def _write(
             try:
                 shutil.rmtree(staging_path)
             except OSError as err:
-                if committed:
-                    # On NFS, a reader holding a replaced shard open causes `.backup` unlink to leave `.nfs...`
-                    # files; the new export is already installed, so warn instead of failing the completed export.
-                    warnings.warn(
-                        f"export succeeded, but could not remove staging directory {staging_path}: {err}",
-                        RuntimeWarning,
-                        stacklevel=warn_stacklevel - 1,
-                    )
-                else:
-                    shutil.rmtree(staging_path, ignore_errors=True)
+                # On NFS, a reader holding a replaced shard open causes `.backup` unlink to leave `.nfs...`
+                # files; the new export is already installed, so warn instead of failing the completed export.
+                warnings.warn(
+                    f"export succeeded, but could not remove staging directory {staging_path}: {err}",
+                    RuntimeWarning,
+                    stacklevel=warn_stacklevel - 1,
+                )
     return out_path if out_path.is_dir() else resolved_out
 
 
@@ -529,7 +585,9 @@ def write(
     them out: one ``model.safetensors``, or shards of at most *max_shard_size* with ``model.safetensors.index.json``,
     following *spec*'s rule order. A shard is written as soon as its tensors are in, so host RAM holds about one shard
     when parameters arrive in rule order. Config and tokenizer files of *hf_source_dir* are copied alongside with
-    ``config.json`` updated when dtype or *patch_hf_config* differs. Rank-0 / single-process only.
+    ``config.json`` updated to match *dtype* and patched by ``spec.patch_hf_config`` followed by *patch_hf_config* (if
+    both are omitted while *hf_source_dir* contains ``config.json``, a ``UserWarning`` is emitted). Rank-0 /
+    single-process only.
     """
     _check_rank_zero("write")
     return _write(
@@ -557,10 +615,12 @@ def export(
 
     By default, resolves ``type(model).hf_spec(model.config, parameter_names)`` (fail-closed: raises ``TypeError`` if
     the model class does not define ``hf_spec``). Pass *spec* to override (an :class:`HfSpec`, a ``(ModelClass,
-    config)`` pair, or a callable ``parameter_names -> HfSpec``). Each parameter is gathered to the host and put in
-    canonical layout first (:func:`dcp.canonical_parameters`), so DP, FSDP, and TP models export identically to a
-    single-device model. Rank-0 / single-process only; for multi-host TP/FSDP jobs, save a DCP checkpoint and run
-    :func:`export_from_checkpoint` on rank 0 or offline.
+    config)`` pair, or a callable ``parameter_names -> HfSpec``). An explicit *patch_hf_config* chains after the
+    resolved spec's own ``patch_hf_config`` (if neither is set when *hf_source_dir* contains ``config.json``, a
+    ``UserWarning`` is emitted). Each parameter is gathered to the host and put in canonical layout first
+    (:func:`dcp.canonical_parameters`), so DP, FSDP, and TP models export identically to a single-device model; FSDP
+    modules left gathered raise :class:`dcp.CheckpointError`. Rank-0 / single-process only; for multi-host TP/FSDP
+    jobs, save a DCP checkpoint and run :func:`export_from_checkpoint` on rank 0 or offline.
     """
     _check_rank_zero("export")
     check_spec_kind(model, spec)
@@ -597,7 +657,9 @@ def export_from_checkpoint(
     with no device: the offline counterpart of :func:`export`, for runs sharded over many devices or hosts.
 
     *spec* is an :class:`HfSpec`, a ``(ModelClass, config)`` pair where ``ModelClass`` defines ``hf_spec``, or a
-    callable ``parameter_names -> HfSpec``. Rank-0 / single-process only.
+    callable ``parameter_names -> HfSpec``. An explicit *patch_hf_config* chains after the resolved spec's own
+    ``patch_hf_config`` (if neither is set when *hf_source_dir* contains ``config.json``, a ``UserWarning`` is emitted).
+    Rank-0 / single-process only.
     """
     _check_rank_zero("export_from_checkpoint")
     check_spec_kind(None, spec)

@@ -965,12 +965,21 @@ def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp
         "buf",
         "tok_emb",
     ]
+    assert sorted(dcp.inspect_model(object(), roles=None)) == ["blocks/10/w", "blocks/2/w", "buf", "tok_emb"]
     with expect_error(TypeError, "iterable of role names"):
         dcp.inspect_model(object(), roles="param")
     with expect_error(ValueError, "roles elements"):
         dcp.inspect_model(object(), roles=("bogus",))
     with expect_error(ValueError, "non-empty"):
         dcp.inspect_model(object(), roles=())
+
+    def _raise_gathered(m):
+        raise dcp.CheckpointError("FSDP module is gathered")
+
+    monkeypatch.setattr(canonical_module, "check_fsdp_resharded", _raise_gathered)
+    with expect_error(dcp.CheckpointError, "gathered"):
+        dcp.inspect_model(object())
+    monkeypatch.setattr(canonical_module, "check_fsdp_resharded", lambda m: None)
 
     default_order = [name for name, _ in dcp.canonical_parameters(object(), names=requested)]
     assert default_order == ["blocks/10/w", "blocks/2/w", "tok_emb"]
