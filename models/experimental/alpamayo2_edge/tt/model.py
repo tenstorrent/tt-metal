@@ -21,7 +21,7 @@ instead. ``action_to_traj`` runs on the host.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -45,6 +45,9 @@ from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
 # The default cap on sampled CoT tokens; past it the device draws the anchor as the next token. It bounds the
 # decode steps per decision. The official capture keeps upstream's larger MAX_NEW_TOKENS.
 COT_CAP = 8
+# Euler steps of the flow; the checkpoint's config runs 10. Halving them halves the flow's device time and keeps the
+# trajectories within the accuracy the model is held to.
+FLOW_STEPS = 5
 
 
 @dataclass
@@ -79,7 +82,9 @@ class Alpamayo2EdgeTT:
         cfg: Alpamayo2EdgeConfig,
         max_cache_len: int = MAX_CACHE_LEN,
         precision: Precision | None = None,
+        flow_steps: int = FLOW_STEPS,
     ):
+        cfg = replace(cfg, action=replace(cfg.action, steps=flow_steps))
         self.cfg = cfg
         self.max_cache_len = max_cache_len
         self.precision = precision if precision is not None else precision_from_env()
@@ -109,6 +114,7 @@ class Alpamayo2EdgeTT:
                 `ALPAMAYO_NUM_LAYERS` override.
             precision: Each block's weight, activation and matmul precision; defaults to `ALPAMAYO_PRECISION`
                 as `parse_precision` reads it, read once here.
+            flow_steps: Euler steps of the expert's flow, in place of the config's.
         """
         return cls(device, cfg if cfg is not None else load_config(resolve_model_dir()), **kwargs)
 

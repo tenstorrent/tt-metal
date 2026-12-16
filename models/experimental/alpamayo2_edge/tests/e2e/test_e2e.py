@@ -81,7 +81,8 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
     noise = golden["noise"]
     seq, steps, n = inputs.input_ids.shape[1], forced.shape[0], cfg.action.n_waypoints
 
-    with Alpamayo2EdgeTT.from_pretrained(device, cfg, precision=PRECISION) as model:
+    # The capture's flow runs the config's steps.
+    with Alpamayo2EdgeTT.from_pretrained(device, cfg, precision=PRECISION, flow_steps=cfg.action.steps) as model:
         run = model.run(inputs, forced_cot=forced, noise=noise, read_cot_logits=True)
         # The first call ran the prefill and the flow op by op; this one captures and replays their traces.
         again = model.infer(inputs, forced_cot=forced, noise=noise)
