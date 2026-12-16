@@ -1660,13 +1660,23 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeDestChunks
         {kDest16ChunkTiles + 1, 0},
         {(2 * kDest16ChunkTiles) + 1, 0},
         {2 * kDest16ChunkTiles, 1},
-        {(2 * kDest16ChunkTiles) + 1, 1}};
+        {(2 * kDest16ChunkTiles) + 1, 1},
+        // Remainders of more than one tile: capacity + 3 and 2 * capacity - 1 (half sync), and the same for the
+        // doubled capacity of a full sync.
+        {kDest16ChunkTiles + 3, 0},
+        {(2 * kDest16ChunkTiles) - 1, 0},
+        {(2 * kDest16ChunkTiles) + 3, 1},
+        {(4 * kDest16ChunkTiles) - 1, 1}};
     const std::vector<std::array<std::uint32_t, 2>> dest32_blocks = {
         {kDest32ChunkTiles, 0},
         {kDest32ChunkTiles + 1, 0},
         {(2 * kDest32ChunkTiles) + 1, 0},
         {2 * kDest32ChunkTiles, 1},
-        {(2 * kDest32ChunkTiles) + 1, 1}};
+        {(2 * kDest32ChunkTiles) + 1, 1},
+        {kDest32ChunkTiles + 2, 0},
+        {(2 * kDest32ChunkTiles) - 1, 0},
+        {(2 * kDest32ChunkTiles) + 3, 1},
+        {(4 * kDest32ChunkTiles) - 1, 1}};
     for (bool fp32_dest_acc_en : {false, true}) {
         const std::vector<tt::DataFormat> output_formats =
             fp32_dest_acc_en ? std::vector<tt::DataFormat>{tt::DataFormat::Float32, tt::DataFormat::Float16_b}
@@ -1720,7 +1730,14 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeDestChunks
 // {block width, dst_full_sync_en}
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDestChunks) {
     for (const auto& blk : std::vector<std::array<std::uint32_t, 2>>{
-             {kDest32ChunkTiles + 1, 0}, {(2 * kDest32ChunkTiles) + 1, 0}, {(2 * kDest32ChunkTiles) + 1, 1}}) {
+             {kDest32ChunkTiles + 1, 0},
+             {(2 * kDest32ChunkTiles) + 1, 0},
+             {(2 * kDest32ChunkTiles) + 1, 1},
+             // Remainders of more than one tile: 2 and 3 tiles with a half sync, 3 and 7 tiles with a full one.
+             {kDest32ChunkTiles + 2, 0},
+             {(2 * kDest32ChunkTiles) - 1, 0},
+             {(2 * kDest32ChunkTiles) + 3, 1},
+             {(4 * kDest32ChunkTiles) - 1, 1}}) {
         for (tt::DataFormat output_format : {tt::DataFormat::Float32, tt::DataFormat::Float16_b}) {
             run_quasar_tilize_untilize_test(
                 this->device(),
@@ -1737,8 +1754,13 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDestChun
                 /*unpack_to_dest=*/true);
         }
     }
-    for (const auto& blk :
-         std::vector<std::array<std::uint32_t, 2>>{{kDest16ChunkTiles + 1, 0}, {(2 * kDest16ChunkTiles) + 1, 1}}) {
+    for (const auto& blk : std::vector<std::array<std::uint32_t, 2>>{
+             {kDest16ChunkTiles + 1, 0},
+             {(2 * kDest16ChunkTiles) + 1, 1},
+             {kDest16ChunkTiles + 3, 0},
+             {(2 * kDest16ChunkTiles) - 1, 0},
+             {(2 * kDest16ChunkTiles) + 3, 1},
+             {(4 * kDest16ChunkTiles) - 1, 1}}) {
         run_quasar_tilize_untilize_test(
             this->device(),
             /*num_tiles_r=*/1,
