@@ -61,7 +61,10 @@ sfpi_inline sfpi::vFloat digamma_log_fp32(sfpi::vFloat a) {
 #else
 
 // n6/d5 on [0.01, 102]: P = a0 + ... + a6 x^6, Q = 1 + ... + b5 x^5. a1, a2, b1 sit in vConstFloatPrgm0-2, a0, a3,
-// b3 in registers. {32-bit, 16-bit Dest}: the 16-bit entries are fp16-exact, a0 keeping P's root at 1.4616321.
+// b3 in registers. {32-bit, 16-bit Dest}: the 16-bit a4..a6, b4, b5 are fp16-exact; a0 is re-solved to keep P's root
+// at 1.4616321.
+constexpr float DIGAMMA_LN2_FP16 = 6.9335937500e-01f;  // ln 2 rounded to fp16: one SFPLOADI
+constexpr int DIGAMMA_EXP_BIAS = 127;
 constexpr float DIGAMMA_A1 = -6.0287050000e+05f;
 constexpr float DIGAMMA_A2 = 2.1532992188e+05f;
 constexpr float DIGAMMA_A3 = 2.1398454688e+05f;
@@ -142,7 +145,7 @@ inline void calculate_digamma() {
         denom = denom * x + 1.0f;
         numer = numer * x + a0;
         // numer / denom with one Newton step folded into the product: q + q * (1 - denom * y), y the LUT reciprocal.
-        // denom >= 1 for x >= 0, so y is never 0 or inf there and the step needs no NaN guard.
+        // denom >= 1 on [0, 102]; lanes above 102 are overwritten below, so the step needs no NaN guard.
         sfpi::vFloat y = sfpi::approx_recip(denom);
         sfpi::vFloat q = numer * y;
         sfpi::vFloat result = q * (1.0f - denom * y) + q;
@@ -155,12 +158,12 @@ inline void calculate_digamma() {
                 result = _calculate_log_body_no_init_<false /*HANDLE_ZERO*/>(xs);
             } else {
                 // The shared log body's cubic with fp16-exact coefficients (one SFPLOADI each).
-                sfpi::vFloat m = sfpi::setexp(xs, 127);
+                sfpi::vFloat m = sfpi::setexp(xs, DIGAMMA_EXP_BIAS);
                 sfpi::vFloat series =
                     m * (m * (m * 1.4172363281e-01f - 8.6914062500e-01f) + 2.3105468750e+00f) - 1.5830078125e+00f;
                 sfpi::vFloat e =
                     sfpi::convert<sfpi::vFloat>(sfpi::convert<sfpi::vSMag>(sfpi::exexp(xs)), sfpi::RoundMode::Nearest);
-                result = e * 6.9335937500e-01f + series;
+                result = e * DIGAMMA_LN2_FP16 + series;
             }
             // The log is finite at +inf: return xs (+inf).
             v_if(xs >= std::numeric_limits<float>::infinity()) { result = xs; }
