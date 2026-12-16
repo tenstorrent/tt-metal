@@ -223,28 +223,28 @@ inline void calculate_comp_unary_int(int scalar) {
     static_assert(
         COMP_MODE == SfpuType::unary_eq || COMP_MODE == SfpuType::unary_ne,
         "calculate_comp_unary_int supports only unary_eq and unary_ne");
-    // The Int32 Dest word and the host scalar are both two's complement, so the compare is on
-    // the raw word (sfpi's default vInt Dest access on Blackhole is DataLayout::I32; spelled
-    // out so the intent survives a default change). Per row: load, store the default result, two
-    // SFPLE compares (s <= v, then v <= s under the narrowed lane mask) that leave only the v == s
-    // lanes enabled, store the other result into them, SFPENCC, TTINCRWC. The 1 is loaded once per
-    // call rather than once per row.
+    // The Int32 Dest word and the host scalar are both two's complement, so v == s is an
+    // equality of raw words: lz(v ^ s) is 32 exactly when v ^ s is zero, INT_MIN included (sfpi's
+    // default vInt Dest access on Blackhole is DataLayout::I32; spelled out so the intent survives
+    // a default change). The 0/1 result needs no predicate, and the store goes through ADDR_MOD_6
+    // (Dest += 2, the Blackhole SFPU invariant), as in calculate_comp_int.
+    constexpr unsigned SIGN_BIT_SHIFT = 31;  // moves bit 31 to bit 0
+    constexpr int LZ_OF_ZERO = 32;           // sfpi::lz of the all-zero word
+    constexpr unsigned LOG2_LZ_OF_ZERO = 5;  // moves bit 5 of the count, set only for 32, to bit 0
+
     const vInt s = scalar;
-    const vInt one = 1;
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         const vInt v = dst_reg[0].mode<sfpi::DataLayout::I32>();
+        const vInt n = lz(v ^ s);
+        vUInt r;
         if constexpr (COMP_MODE == SfpuType::unary_eq) {
-            dst_reg[0].mode<sfpi::DataLayout::I32>() = vInt(0);
-            v_if(s == v) { dst_reg[0].mode<sfpi::DataLayout::I32>() = one; }
-            v_endif;
+            r = as<vUInt>(n) >> LOG2_LZ_OF_ZERO;
         } else {
-            dst_reg[0].mode<sfpi::DataLayout::I32>() = one;
-            v_if(s == v) { dst_reg[0].mode<sfpi::DataLayout::I32>() = vInt(0); }
-            v_endif;
+            r = as<vUInt>(n - LZ_OF_ZERO) >> SIGN_BIT_SHIFT;
         }
-        dst_reg++;
+        dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_6) = as<vInt>(r);
     }
 }
 
