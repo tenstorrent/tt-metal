@@ -25,8 +25,9 @@
 // an N group as evenly as whole rows allow) are dealt to its NEOs and cut into passes by conv2d_planes_rows.hpp, the
 // one definition the host and the writer share: NEO t takes a run of consecutive tile-rows, the runs differing by at
 // most one row and the longer ones last, and every NEO of the cluster cuts its run into the same number of passes:
-// passes of pass_tile_rows (two) tile-rows for the cluster's longest run, whose odd row joins its last pass where DEST
-// has room for three tile-rows of accumulators and is a pass of its own otherwise. A NEO without rows computes nothing.
+// passes of pass_tile_rows (two) tile-rows for the cluster's longest run, whose odd row joins its last pass where a
+// block of the output ring holds three tile-rows (block_tile_rows) and is a pass of its own otherwise. A NEO's full
+// passes come first. A NEO without rows computes nothing.
 //
 // A pass is its tile-rows x N_sub channel tiles x the whole K, the accumulators in DEST (tile-row i, channel tile d at
 // DEST tile i N_sub + d), the bias row broadcast into DEST first, the ReLU by the packer. A NEO runs its passes
@@ -333,7 +334,7 @@ void kernel_main() {
     // This NEO's tile-rows of the cluster's, and their cut into the cluster's passes.
     const conv2d_planes::RowRun mine = conv2d_planes::neo_cut(rows, C).part(neo);
     const uint32_t passes = conv2d_planes::cluster_passes(rows, C, pass_rows, block_rows);
-    const conv2d_planes::EvenCut cut(mine.count, passes);
+    const conv2d_planes::PassCut cut(mine.count, passes, pass_rows, block_rows);
     uint32_t walk = 0;  // the next K tile's walk: the two forms in turn
 
     DataflowBuffer band(dfb::cb_band);
