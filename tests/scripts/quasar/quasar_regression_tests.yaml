@@ -994,6 +994,14 @@ unit_tests_llk:
       TT_METAL_SLOW_DISPATCH_MODE: 1
       TT_METAL_LLK_ASSERTS: 1
 
+  # Conditional srcA / srcB reconfig between a full and a tiny-tile DFB, then a copy or an add of tiny tiles.
+  # LLK asserts on, so the unpack geometry and operand shape checks run too.
+  - filter: "LLKMeshDeviceFixture.TensixReconfigFormatAndGeometry"
+    config: 1x3
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+      TT_METAL_LLK_ASSERTS: 1
+
   # Unary SFPU on LLKMeshDeviceFixture, including approx, 32-bit dest, and
   # the Int32 unary suite. On Quasar none of these ops take the arch skip.
   - filter: "*SingleCoreSfpuCompute*"

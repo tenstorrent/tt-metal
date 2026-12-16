@@ -13,6 +13,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <memory>
 #include <random>
 #include <string>
@@ -27,6 +28,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
+#include "single_node_dfb_program.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -1448,12 +1450,76 @@ struct ReconfigOperands {
     const Tile* payload_tile;
 };
 
+// Quasar: the same program over dataflow buffers (reconfig_format_and_geometry_2_0.cpp). The startup DFB, and in1
+// when srcA is reconfigured, are bound to the compute kernel only and never pushed.
+std::vector<std::uint32_t> run_reconfig_format_and_geometry_quasar(
+    distributed::MeshDevice& mesh_device,
+    ReconfiguredSrc src,
+    const ReconfigOperands& ops,
+    const std::vector<std::uint32_t>& src_vec,
+    std::uint32_t num_tiles) {
+    namespace sn = unit_tests::llk::single_node_dfb;
+    auto tile_of = [](const Tile* t) { return t != nullptr ? std::optional<Tile>(*t) : std::nullopt; };
+    const std::optional<Tile> payload_tile = tile_of(ops.payload_tile);
+    const bool srcb = src == ReconfiguredSrc::B;
+    auto payload_input = [&](std::vector<std::uint32_t> data, std::string accessor) {
+        return sn::Input{
+            .data = std::move(data),
+            .format = ops.payload_format,
+            .num_tiles = num_tiles,
+            .accessor = std::move(accessor),
+            .num_entries = 2,
+            .tile = payload_tile};
+    };
+
+    std::vector<sn::Input> inputs;
+    std::vector<sn::ComputeOnlyBuffer> compute_only = {
+        {.format = ops.startup_format, .tile = tile_of(ops.startup_tile), .accessor = "startup"}};
+    if (srcb) {
+        inputs.push_back(payload_input(std::vector<std::uint32_t>(src_vec.size(), 0), "in0"));
+        inputs.push_back(payload_input(src_vec, "in1"));
+    } else {
+        inputs.push_back(payload_input(src_vec, "in0"));
+        compute_only.push_back({.format = ops.payload_format, .tile = payload_tile, .accessor = "in1"});
+    }
+    // Every operand goes through the source registers, as on Wormhole and Blackhole, so a Float32 one is Tf32
+    // there. The inputs are bf16-representable, so it carries them exactly.
+    ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        if (inputs[i].format == tt::DataFormat::Float32) {
+            unpack_modes.insert({sn::input_dfb_name(i), UnpackMode::UnpackToSrc});
+        }
+    }
+    for (const auto& local : compute_only) {
+        if (local.format == tt::DataFormat::Float32) {
+            unpack_modes.insert({sn::compute_only_dfb_name(local.accessor), UnpackMode::UnpackToSrc});
+        }
+    }
+    return sn::run(
+        mesh_device,
+        {.name = "reconfig_format_and_geometry",
+         .inputs = std::move(inputs),
+         .output =
+             {.format = ops.payload_format,
+              .num_tiles = num_tiles,
+              .accessor = "out",
+              .num_entries = 2,
+              .tile = payload_tile},
+         .compute_only_buffers = std::move(compute_only),
+         .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/reconfig_format_and_geometry_2_0.cpp",
+         .compile_time_args = {{"num_tiles", num_tiles}, {"reconfig_srcb", srcb ? 1u : 0u}},
+         .hw_config = ComputeHardwareConfig{.enable_32_bit_dest = true, .unpack_modes = unpack_modes}});
+}
+
 std::vector<std::uint32_t> run_reconfig_format_and_geometry(
     distributed::MeshDevice& mesh_device,
     ReconfiguredSrc src,
     const ReconfigOperands& ops,
     const std::vector<std::uint32_t>& src_vec,
     std::uint32_t num_tiles) {
+    if (mesh_device.arch() == tt::ARCH::QUASAR) {
+        return run_reconfig_format_and_geometry_quasar(mesh_device, src, ops, src_vec, num_tiles);
+    }
     static constexpr std::uint32_t k_dram_bank_id = 0;
     Program program = CreateProgram(mesh_device);
     CoreCoord core = {0, 0};
@@ -1540,9 +1606,6 @@ std::vector<std::uint32_t> run_reconfig_format_and_geometry(
 TEST_F(LLKMeshDeviceFixture, TensixReconfigFormatAndGeometry) {
     using unit_tests::compute::reconfig::ReconfigOperands;
     using unit_tests::compute::reconfig::ReconfiguredSrc;
-    if (this->arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "the Quasar binary unpack init supports full 32x32 tiles only, so the srcB variant cannot run";
-    }
     constexpr std::uint32_t num_tiles = 4;
     constexpr std::uint32_t seed = 42;
     constexpr float value_range = 10.0f;
