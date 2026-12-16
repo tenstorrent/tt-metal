@@ -167,7 +167,11 @@ host_rdma::ServiceInfo service_info(const nlohmann::json& chip) {
         .virtual_core = {service.at("x").get<uint32_t>(), service.at("y").get<uint32_t>()},
         .on_dram = service.at("on_dram").get<bool>(),
         .l1_noc_offset = service.at("l1_noc_offset").get<uint64_t>(),
-        .layout_addr = service.at("layout").get<uint32_t>()};
+        .layout_addr = service.at("layout").get<uint32_t>(),
+        .dram_read_alignment = service.at("dram_read_alignment").get<uint32_t>()};
+    for (const auto& core : service.at("dram_cores")) {
+        info.dram_cores.emplace_back(core.at(0).get<uint32_t>(), core.at(1).get<uint32_t>());
+    }
     for (const auto& [node, entries] : service.at("entries").items()) {
         info.channels_toward[parse_node(node)] = entries.get<std::vector<uint32_t>>();
     }
@@ -263,7 +267,8 @@ public:
     void plan_from_kv_table() {
         const kv::KvChunkAddressTable table = kv::import_from_protobuf_file(o_.kv_table.string());
         const auto& cfg = table.config(0);
-        TT_FATAL(cfg.num_slots >= 2, "the KV table has {} slot(s); the loopback copies into a spare one", cfg.num_slots);
+        TT_FATAL(
+            cfg.num_slots >= 2, "the KV table has {} slot(s); the loopback copies into a spare one", cfg.num_slots);
         const uint32_t spare = cfg.num_slots - 1;
         const uint32_t positions = cfg.max_sequence_length / cfg.chunk_n_tokens;
         std::map<size_t, std::vector<Chunk>> spare_by_chip;
@@ -421,7 +426,8 @@ private:
     }
 
     tt::umd::CoreCoord dram_core(const Chunk& c) const {
-        return tt::umd::CoreCoord{c.at.virtual_core.x, c.at.virtual_core.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED};
+        return tt::umd::CoreCoord{
+            c.at.virtual_core.x, c.at.virtual_core.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED};
     }
 
     std::vector<uint32_t> read(const Chunk& c) {

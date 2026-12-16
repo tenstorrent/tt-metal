@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tt::tt_metal::distributed {
@@ -40,6 +41,10 @@ struct HostRdmaChipService {
     bool service_on_dram = false;
     uint64_t service_l1_noc_offset = 0;
     uint32_t layout_addr = 0;
+    // A source on a DRAM core must be aligned to this (the chip's NoC read alignment for DRAM); dram_cores lists the
+    // chip's DRAM cores in virtual coordinates, as (x, y).
+    uint32_t dram_read_alignment = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> dram_cores;
     // The service channels whose routers forward toward each destination fabric node, keyed "<mesh>:<chip>".
     std::map<std::string, std::vector<uint32_t>> entries;
     // The service's domain table: the entry of each domain it writes into, keyed by domain. Only the chip's own

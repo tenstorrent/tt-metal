@@ -143,6 +143,10 @@ std::unique_ptr<HostRdmaServices> HostRdmaServices::start(
         for (const auto& [node, channels] : info.channels_toward) {
             chip.entries[node_name(node)] = channels;
         }
+        chip.dram_read_alignment = info.dram_read_alignment;
+        for (const auto& core : info.dram_cores) {
+            chip.dram_cores.emplace_back(static_cast<uint32_t>(core.x), static_cast<uint32_t>(core.y));
+        }
         for (const auto& [id, entry] : info.domains) {
             chip.domains[id] = entry;
         }

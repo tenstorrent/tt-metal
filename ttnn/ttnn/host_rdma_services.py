@@ -55,6 +55,8 @@ def fabric_rdma_map(chips) -> dict:
                 "on_dram": chip.service_on_dram,
                 "l1_noc_offset": chip.service_l1_noc_offset,
                 "layout": chip.layout_addr,
+                "dram_read_alignment": chip.dram_read_alignment,
+                "dram_cores": [list(core) for core in chip.dram_cores],
                 "entries": {node: list(entries) for node, entries in chip.entries.items()},
                 "domains": {str(domain): entry for domain, entry in chip.domains.items()},
                 "sources": {str(domain): slot for domain, slot in chip.sources.items()},

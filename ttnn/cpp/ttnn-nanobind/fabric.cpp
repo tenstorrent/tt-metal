@@ -593,6 +593,8 @@ void bind_fabric_api(nb::module_& mod) {
         .def_ro("service_on_dram", &HostRdmaChipService::service_on_dram)
         .def_ro("service_l1_noc_offset", &HostRdmaChipService::service_l1_noc_offset)
         .def_ro("layout_addr", &HostRdmaChipService::layout_addr)
+        .def_ro("dram_read_alignment", &HostRdmaChipService::dram_read_alignment)
+        .def_ro("dram_cores", &HostRdmaChipService::dram_cores)
         .def_ro("entries", &HostRdmaChipService::entries)
         .def_ro("domains", &HostRdmaChipService::domains)
         .def_ro("sources", &HostRdmaChipService::sources)

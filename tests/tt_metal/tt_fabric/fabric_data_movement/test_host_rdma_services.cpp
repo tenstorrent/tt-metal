@@ -55,7 +55,11 @@ ServiceInfo service_info(const HostRdmaChipService& chip) {
         .virtual_core = {chip.service_x, chip.service_y},
         .on_dram = chip.service_on_dram,
         .l1_noc_offset = chip.service_l1_noc_offset,
-        .layout_addr = chip.layout_addr};
+        .layout_addr = chip.layout_addr,
+        .dram_read_alignment = chip.dram_read_alignment};
+    for (const auto& [x, y] : chip.dram_cores) {
+        info.dram_cores.emplace_back(x, y);
+    }
     for (const auto& [name, entries] : chip.entries) {
         const auto colon = name.find(':');
         const FabricNodeId node(
