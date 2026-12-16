@@ -2154,28 +2154,24 @@ class ttMLA:
     def _build_a2amm_args(self, site: str, mesh_device, core_grid: Optional[ttnn.CoreRangeSet] = None) -> dict:
         """The all_to_all_matmul arguments of a call site, built once with the layer for its chunk
         (active_seq_len_local rows per chip; the layer's other preallocated buffers fix it too): output placement, dtype
-        and math follow the chain's matmul. The resources (the op's global semaphores, kept for the model's life and
-        shared by every layer through TT_CCL) are made here from an input of the call's shape, as
-        preallocate_fused_rmsnorm_resources does: made at construction they sit at the top of L1, while made on a first
-        call mid-forward they land in whatever gap the live tensors leave, and a later program's circular buffers clash
-        with them. core_grid: the cores its calls run on (every worker core by default)."""
+        and math follow the chain's matmul. The op's only state across calls, its ready_semaphore, is the model's one
+        (TT_CCL.get_all_to_all_matmul_semaphore, made with the first layer that runs the op, so it sits at the top of
+        L1): every call site and layer shares it. core_grid: the cores its calls run on (every worker core by
+        default)."""
         rows = self.active_seq_len_local
         if site == "q_stem":
             # q_b_proj's output; the untuned early-Q wkv_b1 carries no compute config (LoFi): the op takes HiFi2.
-            cols = self.num_heads // self.tp_factor * (self.qk_nope_head_dim + self.qk_rope_head_dim)
-            shape, layout = [1, 1, rows, cols], ttnn.TILE_LAYOUT
-            weight, mm = self.wkv_b1_weight, self._early_q_wkv_b1_kwargs(rows)
-            op_args = dict(qk_rope_head_dim=self.qk_rope_head_dim)
-            call_only = dict(rope_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            mm = self._early_q_wkv_b1_kwargs(rows)
+            op_args = dict(qk_rope_head_dim=self.qk_rope_head_dim, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            if core_grid is not None:
+                op_args["core_grid"] = core_grid
         else:
-            # sparse_sdpa's output, [1, H, rows / tp, kv_lora_rank] row-major
-            shape, layout = [1, self.num_heads, rows // self.tp_factor, self.kv_lora_rank], ttnn.ROW_MAJOR_LAYOUT
-            weight, mm = self.wkv_b2_weight, self._get_mm_kwargs("wkv_b2", rows)
-            op_args = dict(in_dim=2, out_dim=1)
-            # o_proj's input straight away, (1, 1, rows, H/tp * v_head_dim): placed as _o_proj_epilogue places it
+            # sparse_sdpa's output, [1, H, rows / tp, kv_lora_rank] row-major, into o_proj's input straight away,
+            # (1, 1, rows, H/tp * v_head_dim): placed as _o_proj_epilogue places it
+            mm = self._get_mm_kwargs("wkv_b2", rows)
             v_out_shape = (rows, self.num_heads // self.tp_factor * self.v_head_dim)
             mm = {**mm, "memory_config": l1_if_fits(v_out_shape, 2, self._O_PROJ_INPUT_L1_MAX_BYTES)}
-            call_only = dict(concat_heads=True)
+            op_args = dict(in_dim=2, out_dim=1, concat_heads=True)
         op_args.update(
             cluster_axis=self.tp_axis,
             topology=self._a2amm_topology,
@@ -2184,19 +2180,9 @@ class ttMLA:
             compute_kernel_config=self._compute_descriptor(
                 mm.get("compute_kernel_config", self.default_compute_kernel_config)
             ),
+            ready_semaphore=self.tt_ccl.get_all_to_all_matmul_semaphore(),
         )
-        x = ttnn.empty(
-            shape, dtype=ttnn.bfloat16, layout=layout, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
-        resources = self.tt_ccl.get_all_to_all_matmul_resources(
-            (site, tuple(shape), tuple(weight.shape), None if core_grid is None else str(core_grid)),
-            x,
-            weight,
-            core_grid=core_grid,
-            **op_args,
-        )
-        ttnn.deallocate(x)
-        return {**op_args, **call_only, "resources": resources}
+        return op_args
 
     def _write_kvpe(self, kvpe_cache: MlaKvCache, tt_kvpe: ttnn.Tensor, cache_layer_idx: int) -> None:
         """DENSE single-shot cache fill: write this layer's whole kvpe slot (bf8/TILE, already in the

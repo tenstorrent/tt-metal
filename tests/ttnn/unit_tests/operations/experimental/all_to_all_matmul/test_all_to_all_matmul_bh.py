@@ -35,7 +35,7 @@ MESH = (1, 4)
 # (H, K, R, N, S)
 KIMI = (96, 128, 64, 512, 640)
 GLM = (64, 192, 64, 512, 640)
-QSTEM_SMALL = (16, 64, 32, 128, 256)  # plumbing tests (cache, resources, placement, topology): no model numerics
+QSTEM_SMALL = (16, 64, 32, 128, 256)  # plumbing tests (cache, semaphore, placement, topology): no model numerics
 
 PCC = {ttnn.bfloat16: 0.999, ttnn.bfloat8_b: 0.998}
 
@@ -125,52 +125,33 @@ def forward_reference(x, w_dev, Hl, S):
     return [x[:, :, q * Mq : (q + 1) * Mq].float() @ w_dev.float() for q in range(G)]
 
 
-_RESOURCE_KWARGS = (
-    "cluster_axis",
-    "topology",
-    "num_links",
-    "memory_config",
-    "compute_kernel_config",
-    "qk_rope_head_dim",
-    "in_dim",
-    "out_dim",
-    "row_blocks",
-)
-_RESOURCES = {}
+_SEMAPHORES = {}
 
 
-def _key_value(v):
-    if isinstance(v, ttnn.ComputeConfigDescriptor):
-        return ("compute", str(v.math_fidelity), v.fp32_dest_acc_en, v.math_approx_mode)
-    return str(v)
+def full_grid(mesh_device):
+    grid = mesh_device.compute_with_storage_grid_size()
+    return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
 
 
-def resources_for(x_tt, w_tt, **kwargs):
-    """The resources of a call with these arguments: made on first use, then reused on the same mesh (as a model
-    holds them), so repeated calls share one cached program."""
-    mesh = x_tt.device()
-    kw = {k: v for k, v in kwargs.items() if k in _RESOURCE_KWARGS}
-    key = (
-        mesh.id(),
-        tuple(x_tt.shape),
-        x_tt.dtype,
-        x_tt.layout,
-        x_tt.memory_config().buffer_type,
-        tuple(w_tt.shape),
-        w_tt.dtype,
-        tuple(sorted((k, _key_value(v)) for k, v in kw.items())),
-    )
-    for stale in [k for k in _RESOURCES if k[0] != mesh.id()]:  # another test's mesh
-        del _RESOURCES[stale]
-    if key not in _RESOURCES:
-        _RESOURCES[key] = ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, **kw)
-    return _RESOURCES[key]
+def make_ready_semaphore(mesh_device, cores=None, buffer_type=ttnn.BufferType.L1):
+    """A ready_semaphore as a model makes it: on every worker core (or `cores`), zero on every chip before any call."""
+    sem = ttnn.create_global_semaphore(mesh_device, full_grid(mesh_device) if cores is None else cores, 0, buffer_type)
+    ttnn.synchronize_device(mesh_device)
+    return sem
+
+
+def ready_semaphore_for(mesh_device):
+    """The mesh's ready_semaphore: made on first use, then shared by every call on the mesh (as a model holds it)."""
+    for stale in [k for k in _SEMAPHORES if k != mesh_device.id()]:  # another test's mesh
+        del _SEMAPHORES[stale]
+    if mesh_device.id() not in _SEMAPHORES:
+        _SEMAPHORES[mesh_device.id()] = make_ready_semaphore(mesh_device)
+    return _SEMAPHORES[mesh_device.id()]
 
 
 def a2amm(x_tt, w_tt, **kwargs):
-    """ttnn.experimental.all_to_all_matmul with the call's resources (resources_for) unless given."""
-    if "resources" not in kwargs:
-        kwargs["resources"] = resources_for(x_tt, w_tt, **kwargs)
+    """ttnn.experimental.all_to_all_matmul with the mesh's ready_semaphore (ready_semaphore_for) unless given."""
+    kwargs.setdefault("ready_semaphore", ready_semaphore_for(x_tt.device()))
     return ttnn.experimental.all_to_all_matmul(x_tt, w_tt, **kwargs)
 
 
@@ -213,21 +194,20 @@ def test_forward_vs_reference(mesh_device, device_params, shape, w_dtype):
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
-def test_forward_l1_output_and_cache_hits_with_resources(mesh_device, device_params):
-    """One resources object and an L1 output, three calls on one cached program with new data each time."""
+def test_forward_l1_output_and_cache_hits(mesh_device, device_params):
+    """One ready_semaphore and an L1 output, three calls on one cached program with new data each time."""
     mesh_device.clear_program_cache()
     B, Hl, S, K, N = 1, 4, 256, 64, 128
     _, w = forward_inputs(B, Hl, S, K, N, seed=0)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     x0, _ = forward_inputs(B, Hl, S, K, N, seed=1)
     kw = dict(memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=compute_config())
-    resources = ttnn.experimental.all_to_all_matmul_resources(
-        forward_to_mesh(x0, mesh_device), w_tt, cluster_axis=CLUSTER_AXIS, **kw
-    )
+    sem = ready_semaphore_for(mesh_device)
+    ttnn.deallocate(forward_to_mesh(x0, mesh_device))  # the upload's own programs are cached before the count
     n0 = mesh_device.num_program_cache_entries()
     for seed in (1, 2, 3):
         x, _ = forward_inputs(B, Hl, S, K, N, seed=seed)
-        out = forward(forward_to_mesh(x, mesh_device), w_tt, resources=resources, **kw)
+        out = forward(forward_to_mesh(x, mesh_device), w_tt, ready_semaphore=sem, **kw)
         assert out.memory_config().buffer_type == ttnn.BufferType.L1
         check_forward(out, forward_reference(x, w, Hl, S), ttnn.bfloat16, f"seed {seed}")
         ttnn.deallocate(out)
@@ -279,17 +259,17 @@ def test_forward_l1_input(mesh_device, device_params):
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 def test_forward_traced(mesh_device, device_params):
-    """A captured call replays with new input data written into the same tensors (the caller's resources)."""
+    """A captured call replays with new input data written into the same tensors (the caller's ready_semaphore)."""
     B, Hl, S, K, N = 1, 4, 256, 64, 128
     x0, w = forward_inputs(B, Hl, S, K, N, seed=4)
     x_tt = forward_to_mesh(x0, mesh_device)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     kw = dict(memory_config=ttnn.L1_MEMORY_CONFIG, compute_kernel_config=compute_config())
-    resources = ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, cluster_axis=CLUSTER_AXIS, **kw)
-    ttnn.deallocate(forward(x_tt, w_tt, resources=resources, **kw))  # compile + program cache, outside the trace
+    sem = ready_semaphore_for(mesh_device)
+    ttnn.deallocate(forward(x_tt, w_tt, ready_semaphore=sem, **kw))  # compile + program cache, outside the trace
     ttnn.synchronize_device(mesh_device)
     trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    out = forward(x_tt, w_tt, resources=resources, **kw)
+    out = forward(x_tt, w_tt, ready_semaphore=sem, **kw)
     ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
     try:
         for seed in (5, 6):
@@ -335,63 +315,46 @@ def test_forward_refused(mesh_device, device_params, expect_error):
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 @pytest.mark.post_commit
-def test_forward_resources_for_other_arguments(mesh_device, device_params, expect_error):
-    """Resources made for other arguments (a plan with more head slots per core) are refused, not silently used. The
-    other direction's resources: test_converse_direction_and_mode_errors."""
-    x4, w4 = forward_inputs(1, 4, 256, 64, 128, seed=0)
-    x64, w64 = forward_inputs(1, 64, 256, 64, 128, seed=0)
-    x4_tt, w4_tt = forward_to_mesh(x4, mesh_device), weight_to_mesh(w4, mesh_device, ttnn.bfloat16)
-    x64_tt, w64_tt = forward_to_mesh(x64, mesh_device), weight_to_mesh(w64, mesh_device, ttnn.bfloat16)
-    small = ttnn.experimental.all_to_all_matmul_resources(
-        x4_tt, w4_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config()
+def test_forward_ready_semaphore_refused(mesh_device, device_params, expect_error):
+    """A ready_semaphore that does not cover the port cores (here: only the compute grid's last row) is refused before
+    anything is launched."""
+    x, w = forward_inputs(1, 4, 256, 64, 128, seed=0)
+    x_tt, w_tt = forward_to_mesh(x, mesh_device), weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    grid = mesh_device.compute_with_storage_grid_size()
+    last_row = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, grid.y - 1), ttnn.CoreCoord(grid.x - 1, grid.y - 1))}
     )
-    with expect_error(ValueError, "make the resources with this call's arguments"):
-        forward(x64_tt, w64_tt, resources=small)
+    off_ports = make_ready_semaphore(mesh_device, cores=last_row)
+    with expect_error(ValueError, "ready_semaphore must be a GlobalSemaphore of the input's mesh"):
+        forward(x_tt, w_tt, ready_semaphore=off_ports)
 
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
-def test_forward_two_resources_same_arguments(mesh_device, device_params):
-    """Two resources objects for the same arguments sit at different L1 addresses: each gets its own cached program
-    (the addresses are in the key), and alternating between them stays correct."""
+def test_forward_two_semaphores_same_arguments(mesh_device, device_params):
+    """Two ready_semaphores sit at different L1 addresses: each gets its own cached program (the address is in the
+    key), and alternating between them stays correct."""
     B, Hl, S, K, N = 1, 4, 256, 64, 128
     x, w = forward_inputs(B, Hl, S, K, N, seed=7)
     x_tt, w_tt = forward_to_mesh(x, mesh_device), weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     kw = dict(cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config())
-    first = ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, **kw)
-    second = ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, **kw)
+    first = make_ready_semaphore(mesh_device)
+    second = make_ready_semaphore(mesh_device)
     mesh_device.clear_program_cache()
     n0 = mesh_device.num_program_cache_entries()
     ref = forward_reference(x, w, Hl, S)
-    for i, resources in enumerate((first, second, first, second)):
-        out = forward(x_tt, w_tt, resources=resources)
+    for i, sem in enumerate((first, second, first, second)):
+        out = forward(x_tt, w_tt, ready_semaphore=sem, **kw)
         check_forward(out, ref, ttnn.bfloat16, f"call {i}")
         ttnn.deallocate(out)
-    assert mesh_device.num_program_cache_entries() - n0 == 2, "one cached program per resources object"
-
-
-@skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
-@RING
-@pytest.mark.post_commit
-def test_resources_refused_during_trace_capture(mesh_device, device_params, expect_error):
-    """Making resources writes to the device and synchronizes it: refused with a clear error while a trace is being
-    captured (they must be made before begin_trace_capture)."""
-    x, w = forward_inputs(1, 4, 256, 64, 128, seed=0)
-    x_tt, w_tt = forward_to_mesh(x, mesh_device), weight_to_mesh(w, mesh_device, ttnn.bfloat16)
-    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    try:
-        with expect_error(RuntimeError, "make them before begin_trace_capture"):
-            ttnn.experimental.all_to_all_matmul_resources(x_tt, w_tt, cluster_axis=CLUSTER_AXIS)
-    finally:
-        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
-        ttnn.release_trace(mesh_device, trace_id)
+    assert mesh_device.num_program_cache_entries() - n0 == 2, "one cached program per ready_semaphore"
 
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 def test_forward_plans_on_one_mesh(mesh_device, device_params):
-    """One mesh, a plan with one head per core, then one with several, then the first again: each with its own
-    resources, every call correct."""
+    """One mesh, a plan with one head per core, then one with several, then the first again, all on the mesh's one
+    ready_semaphore: every call correct."""
     shapes = [(1, 4, 256, 64, 128), (1, 64, 256, 64, 128), (1, 4, 256, 64, 128)]
     for i, (B, Hl, S, K, N) in enumerate(shapes):
         x, w = forward_inputs(B, Hl, S, K, N, seed=10 + i)
@@ -554,24 +517,19 @@ def test_qstem_vs_reference_and_plain(mesh_device, device_params, shape, w_dtype
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
-def test_qstem_cache_hits_with_resources(mesh_device, device_params):
-    """MLA's call: one resources object, three calls on the cached program with new data each time."""
+def test_qstem_cache_hits(mesh_device, device_params):
+    """MLA's call: one ready_semaphore, three calls on the cached program with new data each time."""
     shape = QSTEM_SMALL
     mesh_device.clear_program_cache()
     _, w = qstem_inputs(shape, seed=0)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    sem = ready_semaphore_for(mesh_device)
     q0, _ = qstem_inputs(shape, seed=1)
-    resources = ttnn.experimental.all_to_all_matmul_resources(
-        qstem_to_mesh(q0, mesh_device),
-        w_tt,
-        cluster_axis=CLUSTER_AXIS,
-        compute_kernel_config=compute_config(),
-        qk_rope_head_dim=shape[2],
-    )
+    ttnn.deallocate(qstem_to_mesh(q0, mesh_device))  # the upload's own programs are cached before the count
     n0 = mesh_device.num_program_cache_entries()
     for seed in (1, 2, 3):
         q, _ = qstem_inputs(shape, seed=seed)
-        prefix, rope_seq = qstem(qstem_to_mesh(q, mesh_device), w_tt, shape, resources=resources)
+        prefix, rope_seq = qstem(qstem_to_mesh(q, mesh_device), w_tt, shape, ready_semaphore=sem)
         check_qstem(prefix, rope_seq, qstem_reference(q, w, shape), ttnn.bfloat16, f"seed {seed}")
         ttnn.deallocate(prefix)
         ttnn.deallocate(rope_seq)
@@ -619,109 +577,90 @@ def test_qstem_caller_errors(mesh_device, device_params, expect_error):
         qstem(q_tt, w_tt, (H, K, 2 * R, N, S))  # width != Hl*(K+R)
     with expect_error(ValueError, "multiple of 32"):
         qstem(q_tt, w_tt, (H, K, 48, N, S))
-    qstem_resources = resources_for(
-        q_tt, w_tt, cluster_axis=CLUSTER_AXIS, compute_kernel_config=compute_config(), qk_rope_head_dim=R
-    )
     with expect_error(ValueError, "rope_memory_config needs qk_rope_head_dim"):
-        forward(q_tt, w_tt, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG, resources=qstem_resources)
+        forward(q_tt, w_tt, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG)
     for in_dim, out_dim in ((1, 1), (3, 2), (2, 1)):  # q-stem mode is the forward direction only
         with expect_error(ValueError, "q-stem mode\\) needs in_dim=1, out_dim=2"):
-            forward(q_tt, w_tt, qk_rope_head_dim=R, resources=qstem_resources, in_dim=in_dim, out_dim=out_dim)
+            forward(q_tt, w_tt, qk_rope_head_dim=R, in_dim=in_dim, out_dim=out_dim)
     q_odd = torch.randn(1, G, 96, (H // G) * (K + R)).to(torch.bfloat16)  # S/G = 24: not tile-aligned
     with expect_error(ValueError, "S/G to be a multiple of 32"):
         qstem(qstem_to_mesh(q_odd, mesh_device), w_tt, KIMI)
     # S/G = 160 rows: 5 tiles, so only 5 blocks of one tile (or 1) split it
     for rb in (2, 3):
         with expect_error(ValueError, f"row_blocks={rb} needs S/G=160"):
-            qstem(q_tt, w_tt, KIMI, row_blocks=rb, resources=qstem_resources)
+            qstem(q_tt, w_tt, KIMI, row_blocks=rb)
     with expect_error(ValueError, "row_blocks must be >= 1"):
-        qstem(q_tt, w_tt, KIMI, row_blocks=0, resources=qstem_resources)
+        qstem(q_tt, w_tt, KIMI, row_blocks=0)
     with expect_error(ValueError, "needs q-stem mode \\(qk_rope_head_dim\\) or the converse"):
-        forward(q_tt, w_tt, row_blocks=2, resources=qstem_resources)
+        forward(q_tt, w_tt, row_blocks=2)
 
 
-def _qstem_call(shape, mesh_device, resources, seed):
+def _qstem_call(shape, mesh_device, seed):
     q, w = qstem_inputs(shape, seed=seed)
     q_tt = qstem_to_mesh(q, mesh_device)
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     kw = dict(cluster_axis=CLUSTER_AXIS, qk_rope_head_dim=shape[2], compute_kernel_config=compute_config())
-    if resources is None:
-        resources = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, **kw)
-    return q, w, q_tt, w_tt, kw, resources
+    return q, w, q_tt, w_tt, kw
 
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 @pytest.mark.post_commit
-def test_resources_semaphore_buffer_type(mesh_device, device_params, expect_error):
-    """The caller picks where the semaphores live: L1 by default; a buffer type other than L1 or L1_SMALL is refused
-    before anything is allocated."""
+def test_ready_semaphore_buffer_type(mesh_device, device_params, expect_error):
+    """The caller picks where the ready_semaphore lives: L1 (the model's choice) or L1_SMALL when the mesh has that
+    region (the op only takes its address); both give the same result."""
     H, K, R, N, S = QSTEM_SMALL
-    q, w = qstem_inputs(QSTEM_SMALL, seed=45)
-    q_tt = qstem_to_mesh(q, mesh_device)
-    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
-    kw = dict(cluster_axis=CLUSTER_AXIS, qk_rope_head_dim=R, compute_kernel_config=compute_config())
-    res = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, semaphore_buffer_type=ttnn.BufferType.L1, **kw)
-    check_qstem(
-        *ttnn.experimental.all_to_all_matmul(q_tt, w_tt, resources=res, **kw),
-        qstem_reference(q, w, QSTEM_SMALL),
-        ttnn.bfloat16,
-        "L1 semaphores",
-    )
-    with expect_error(ValueError, "semaphore_buffer_type"):
-        ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, semaphore_buffer_type=ttnn.BufferType.DRAM, **kw)
+    q, w, q_tt, w_tt, kw = _qstem_call(QSTEM_SMALL, mesh_device, seed=45)
+    ref = qstem_reference(q, w, QSTEM_SMALL)
+    check_qstem(*a2amm(q_tt, w_tt, ready_semaphore=make_ready_semaphore(mesh_device), **kw), ref, ttnn.bfloat16, "L1")
+    if ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1_SMALL).total_bytes_per_bank > 0:
+        small = make_ready_semaphore(mesh_device, buffer_type=ttnn.BufferType.L1_SMALL)
+        check_qstem(*a2amm(q_tt, w_tt, ready_semaphore=small, **kw), ref, ttnn.bfloat16, "L1_SMALL")
 
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 @pytest.mark.post_commit
-def test_qstem_resources_keep_no_landing_l1(mesh_device, device_params):
-    """The resources hold only global semaphores (a word per core each; L1_SMALL when the mesh has it): the landing
-    ring is a circular buffer of the call's program, so no L1 stays occupied below the semaphores between calls, and
-    a call leaves L1 as it found it apart from its outputs."""
+def test_qstem_calls_leave_no_l1(mesh_device, device_params):
+    """The op keeps only its ready_semaphore across calls: the landing ring, arrival and rope counters are circular
+    buffers of the call's program, so a call leaves L1 as it found it apart from its outputs."""
     shape = KIMI
-    H, K, R, N, S = shape
-    q, w = qstem_inputs(shape, seed=44)
-    q_tt = qstem_to_mesh(q, mesh_device)
-    w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
-    kw = dict(cluster_axis=CLUSTER_AXIS, qk_rope_head_dim=R, compute_kernel_config=compute_config())
+    q, w, q_tt, w_tt, kw = _qstem_call(shape, mesh_device, seed=44)
+    sem = ready_semaphore_for(mesh_device)
     before = mesh_device.lowest_occupied_compute_l1_address()
-    resources = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, **kw)
-    with_res = mesh_device.lowest_occupied_compute_l1_address()
-    if before is not None and with_res is not None:
-        # a few semaphore words per core (none in L1 with an L1_SMALL region), not a landing ring of the S/G rows
-        assert before - with_res <= 4096, f"resources took {before - with_res} B of L1 per core"
-    outs = ttnn.experimental.all_to_all_matmul(q_tt, w_tt, resources=resources, **kw)
-    check_qstem(*outs, qstem_reference(q, w, shape), ttnn.bfloat16, "semaphore-only resources")
-    for t in outs:
-        ttnn.deallocate(t)
-    assert mesh_device.lowest_occupied_compute_l1_address() == with_res, "a call left L1 occupied"
+    for i in range(2):
+        outs = a2amm(q_tt, w_tt, ready_semaphore=sem, **kw)
+        check_qstem(*outs, qstem_reference(q, w, shape), ttnn.bfloat16, f"call {i}")
+        for t in outs:
+            ttnn.deallocate(t)
+        assert mesh_device.lowest_occupied_compute_l1_address() == before, f"call {i} left L1 occupied"
 
 
 @skip_for_wormhole_b0("all_to_all_matmul runs on Blackhole")
 @RING
 @pytest.mark.parametrize("shape", [KIMI, GLM], ids=["kimi_k31", "glm_53"])
-def test_qstem_resources_from_larger_chunk(mesh_device, device_params, shape):
-    """One resources object made for the largest chunk of a call site serves its smaller chunks: each smaller call is
-    bit-identical to the same call with its own resources, eager and from a replayed trace."""
+def test_qstem_one_semaphore_across_chunks(mesh_device, device_params, shape):
+    """One ready_semaphore serves every chunk of a call site (plans with different head slots, ports and ready
+    destinations), interleaved and from a replayed trace: each call is bit-identical to the same call on a fresh
+    semaphore."""
     H, K, R, N, S = shape
-    *_, big_res = _qstem_call((H, K, R, N, 2 * S), mesh_device, None, seed=42)
-    for s in (S, 512, 256, 128):  # S/G a multiple of 32
+    sem = ready_semaphore_for(mesh_device)
+    for s in (2 * S, S, 512, 256, 128):  # S/G a multiple of 32
         small = (H, K, R, N, s)
-        q, w, q_tt, w_tt, kw, own_res = _qstem_call(small, mesh_device, None, seed=43)
+        q, w, q_tt, w_tt, kw = _qstem_call(small, mesh_device, seed=43)
 
-        def run(res):
-            return ttnn.experimental.all_to_all_matmul(q_tt, w_tt, resources=res, **kw)
+        def run(ready):
+            return a2amm(q_tt, w_tt, ready_semaphore=ready, **kw)
 
-        want = [[t.view(torch.int16) for t in per_device(x)] for x in run(own_res)]
-        got_outs = run(big_res)
-        check_qstem(*got_outs, qstem_reference(q, w, small), ttnn.bfloat16, f"S={s} with larger resources")
+        want = [[t.view(torch.int16) for t in per_device(x)] for x in run(make_ready_semaphore(mesh_device))]
+        got_outs = run(sem)
+        check_qstem(*got_outs, qstem_reference(q, w, small), ttnn.bfloat16, f"S={s} on the shared semaphore")
         got = [[t.view(torch.int16) for t in per_device(x)] for x in got_outs]
         assert all(
             torch.equal(a, b) for x, y in zip(got, want) for a, b in zip(x, y)
-        ), f"S={s}: differs from own resources"
+        ), f"S={s}: differs from a fresh semaphore"
         trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-        traced = run(big_res)
+        traced = run(sem)
         ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
         try:
             ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
@@ -738,9 +677,8 @@ def test_qstem_resources_from_larger_chunk(mesh_device, device_params, shape):
 )
 @pytest.mark.parametrize("shape", [KIMI, GLM], ids=["kimi_k31", "glm_53"])
 def test_qstem_row_blocks(mesh_device, device_params, shape, S, row_blocks):
-    """Row blocks: the torch reference, bit-identical to one block, twice in a row (the "slots freed" counters return to
-    zero) and from a replayed trace, on resources made with the call's row_blocks (a plan with more row blocks can need
-    more arrival counters: with the antipode split, Kimi at S=1280 in 2 blocks needs 2 per core, in 1 block 1)."""
+    """Row blocks: the torch reference, bit-identical to one block, twice in a row (the ready fields return to zero
+    after every block) and from a replayed trace, on the mesh's one ready_semaphore."""
     H, K, R, N, _ = shape
     shape = (H, K, R, N, S)
     q, w = qstem_inputs(shape, seed=50)
@@ -748,14 +686,6 @@ def test_qstem_row_blocks(mesh_device, device_params, shape, S, row_blocks):
     w_tt = weight_to_mesh(w, mesh_device, ttnn.bfloat16)
     ref = qstem_reference(q, w, shape)
     one = [per_device(x) for x in qstem(q_tt, w_tt, shape)]
-    resources = resources_for(
-        q_tt,
-        w_tt,
-        cluster_axis=CLUSTER_AXIS,
-        compute_kernel_config=compute_config(),
-        qk_rope_head_dim=R,
-        row_blocks=row_blocks,
-    )
 
     def same_as_one(outs, tag):
         check_qstem(*outs, ref, ttnn.bfloat16, tag)
@@ -764,9 +694,9 @@ def test_qstem_row_blocks(mesh_device, device_params, shape, S, row_blocks):
                 assert torch.equal(a.view(torch.int16), b.view(torch.int16)), f"{tag} device {d}: differs from 1 block"
 
     for i in range(2):
-        same_as_one(qstem(q_tt, w_tt, shape, resources=resources, row_blocks=row_blocks), f"{row_blocks} blocks #{i}")
+        same_as_one(qstem(q_tt, w_tt, shape, row_blocks=row_blocks), f"{row_blocks} blocks #{i}")
     trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    traced = qstem(q_tt, w_tt, shape, resources=resources, row_blocks=row_blocks)
+    traced = qstem(q_tt, w_tt, shape, row_blocks=row_blocks)
     ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
     try:
         for i in range(2):

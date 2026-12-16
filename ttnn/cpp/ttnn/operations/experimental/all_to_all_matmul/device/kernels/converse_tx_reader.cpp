@@ -17,10 +17,9 @@
 //
 // Publish check: one remote 4 B read per candidate head of its block counter on its worker (all polls of
 // one scan behind one barrier). The counter is monotonic within a call, so a cached value that already
-// covers the block skips the poll. Block counters are per-head-slot GlobalSemaphores (persistent
-// address, zero at creation), not program semaphores (a program semaphore is re-initialised only when
-// its worker core launches, which can be after this core starts polling). This reader, the head's only
-// consumer, resets each head's counter to 0 after the head's last block (write barrier before exit).
+// covers the block skips the poll. Block counters are per-head-slot program semaphores of the worker: dispatch sets
+// every program semaphore of every core to its initial value (0) before any core of the program starts, so a poll
+// reads 0 or this call's count, never the last call's.
 
 #include <cstdint>
 
@@ -154,7 +153,7 @@ void kernel_main() {
                             get_noc_addr(
                                 head_arg(s, args::tx_reader_head::WORKER_NOC_X),
                                 head_arg(s, args::tx_reader_head::WORKER_NOC_Y),
-                                head_arg(s, args::tx_reader_head::COUNTER_ADDR)),
+                                get_semaphore(head_arg(s, args::tx_reader_head::COUNTER_SEM))),
                             scratch_base + s * poll_stride,
                             sizeof(uint32_t));
                     }
@@ -192,17 +191,5 @@ void kernel_main() {
         }
     }
 
-    // Every head's last block was observed published, so its counter gets no further increments this
-    // call: return it to 0 for the next call.
-    MaybeDeviceZoneScope("tx_reader_reset");
-    for (uint32_t s = 0; s < num_heads; ++s) {
-        noc_inline_dw_write(
-            get_noc_addr(
-                head_arg(s, args::tx_reader_head::WORKER_NOC_X),
-                head_arg(s, args::tx_reader_head::WORKER_NOC_Y),
-                head_arg(s, args::tx_reader_head::COUNTER_ADDR)),
-            0);
-    }
-    noc_async_write_barrier();
-    noc_async_atomic_barrier();
+    noc_async_atomic_barrier();  // the CONSUMED_SEM bumps
 }
