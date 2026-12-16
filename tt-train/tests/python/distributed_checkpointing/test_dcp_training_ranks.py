@@ -126,20 +126,22 @@ def test_the_listed_ranks_save_and_load_while_the_others_send_their_own_messages
         model, params, opt, loader = _seeded_pair_model(rank)
         before, expected = model_shards(params, local), generator_states()
         dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
-
         index, state = dcp.read_index(path), dcp.read_train_state(path)
-        assert index.world["group_size"] == 2 and [r["world_rank"] for r in index.world["ranks"]] == PAIR
-        assert {f.world_rank for f in index.files} == set(PAIR), "files are named by world rank"
-        assert sorted(state["rng"]["ranks"]) == ["0", "1"], "per-rank state is keyed by position in the group"
-        assert state["dataloader_ranks"] == {"0": {"position": 10}, "1": {"position": 20}}
         perturb_generators()
         ttml.init.manual_seed(12)
         model2, params2, opt2 = fresh_tp(DIM)
         loader2 = Loader()
-        assert_some_differ(model_shards(params2, local), before)
+        fresh = model_shards(params2, local)
 
         loaded = dcp.load(path, model=model2, optimizer=opt2, dataloader=loader2, ranks=PAIR)
 
+        # Checked once both members are past the load: a member failing a check alone before it would leave the
+        # other waiting in the load's first exchange.
+        assert index.world["group_size"] == 2 and [r["world_rank"] for r in index.world["ranks"]] == PAIR
+        assert {f.world_rank for f in index.files} == set(PAIR), "files are named by world rank"
+        assert sorted(state["rng"]["ranks"]) == ["0", "1"], "per-rank state is keyed by position in the group"
+        assert state["dataloader_ranks"] == {"0": {"position": 10}, "1": {"position": 20}}
+        assert_some_differ(fresh, before)
         assert loaded.missing == [] and loaded.unexpected == []
         assert_same_shards(model_shards(params2, local), before, "parameters")
         assert loader2.position == 10 * rank, "this rank's own dataloader came back"
@@ -157,8 +159,10 @@ def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three
     reference is rebuilt, not read back: weights are drawn at their global shape, so the model rank 1 built from seed 11
     built again at TP 2 holds what the load must place, and the generators seeded as rank 1 seeded them, then drawn as
     rank 1 drew them, hold what position 0, world rank 1, saved. The state of position 1 is not restored, which a
-    warning says. Ranks 1 and 2 take no part."""
-    rank, _ = three_ranks
+    warning says. Rank 0 then saves alone, as the trainer of an asynchronous GRPO run does while its rollout ranks
+    serve: a group of one, its files named by its world rank, its per-rank state stored for position 0. Ranks 1 and 2
+    take no part."""
+    rank, root = three_ranks
     path, failure = pair_checkpoint
     if failure is not None:
         pytest.fail(f"the pair's save failed:\n{failure}")
@@ -173,10 +177,18 @@ def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three
     loader = Loader()
     assert_some_differ(model_shards(params, local), expected_shards)
 
-    with pytest.warns(UserWarning, match=r"saved by 2 rank\(s\) and is loaded by 1: .*position\(s\) \[1\] is not"):
+    warning = r"saved by 2 rank\(s\) and is loaded by 1: each rank restores the generators and dataloader state .*"
+    with pytest.warns(UserWarning, match=warning + r"position\(s\) \[1\] is not"):
         loaded = dcp.load(path, model=model, optimizer=opt, dataloader=loader, ranks=[0])
 
     assert loaded.missing == [] and loaded.unexpected == []
     assert_same_shards(model_shards(params, local), expected_shards, "parameters")
     assert loader.position == 10, "position 0's dataloader, which world rank 1 saved"
     assert generator_states() == expected_states, "position 0's generators, which world rank 1 saved"
+
+    solo = os.path.join(root, "solo", dcp.step_dir_name(1))
+    dcp.save(solo, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=[0])
+    index, state = dcp.read_index(solo), dcp.read_train_state(solo)
+    assert index.world["group_size"] == 1 and [r["world_rank"] for r in index.world["ranks"]] == [0]
+    assert {f.world_rank for f in index.files} == {0}, "files are named by world rank"
+    assert sorted(state["rng"]["ranks"]) == ["0"], "the generators are stored for position 0"
