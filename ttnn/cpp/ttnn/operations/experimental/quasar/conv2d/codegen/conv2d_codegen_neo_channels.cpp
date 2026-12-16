@@ -72,9 +72,13 @@ using tt::tt_metal::TensorParamName;
 
 constexpr const char* kNeoChannelsKernelDir =
     "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/";
-// Harts: one band reader, the op's one weight reader, one writer that returns the credits of the borrowed output.
+// Harts: one band reader, the op's one weight reader, and the writers that return the credits of the borrowed output.
+// A writer hart returns one block's credit at a time and a NEO pushes a block a tile-row: one hart for every two NEOs
+// keeps up with NEOs whose tile-rows are few products long, where a single hart would still be returning credits
+// after the cluster's last product.
 constexpr i64 kNeoChannelsBandReaders = 1;
-constexpr i64 kNeoChannelsWriters = 1;
+constexpr i64 kNeoChannelsWriters = 2;
+static_assert(cg::kCompute % kNeoChannelsWriters == 0, "a writer hart returns the credits of whole NEOs");
 // The weight reader's id sorts before "band_reader": the runtime deals it the first data-movement hart, whose kernel
 // starts first, so the wave starts with the weight reader.
 constexpr const char* kNeoChannelsWeightReader = "a_weight_reader";
@@ -443,8 +447,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
          {"tag_threads", 0}});
     compute.runtime_arg_schema.runtime_arg_names = {"num_units", "wmc_shares"};
 
-    // The writer: the op's kernel on its borrowed-shard path (CONV2D_OUT_DIRECT): it waits for and pops the ring's
-    // blocks in order, one a NEO and tile-row, and moves no byte.
+    // The writers: the op's kernel on its borrowed-shard path (CONV2D_OUT_DIRECT): each hart waits for and pops the
+    // blocks of its NEOs in order, one a NEO and tile-row, and moves no byte.
     KernelSpec writer{
         .unique_id = KernelSpecName{"writer"},
         .source = std::string(kNeoChannelsKernelDir) + "conv2d_writer.cpp",

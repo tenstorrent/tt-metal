@@ -14,7 +14,8 @@
 // the output (explicit sync, Conv2dCodegenProgramFactory), a block = one unit (block k from NEO k mod C, the unit
 // round * C + k mod C), laid out as M group m's shard:
 //   CONV2D_OUT_DIRECT (g_n = 1): the ring is the cluster's own shard and the NEOs packed each unit in place; the writer
-//     returns the credits, one block (one unit) at a time, and moves no byte.
+//     returns the credits, one block (one unit) at a time, and moves no byte. Writer hart w of W returns those of
+//     NEOs w, w + W, ...
 //   CONV2D_OUT_SHADOW (g_n > 1): a block spans the unit's M_b tile-rows across the whole C_out, and each NEO packed its
 //     N_b columns at col_start. N group 0's cluster holds the shard: its NEOs packed in place, nothing to move. Another
 //     N group's NEOs packed at the same offsets of its own L1 (the output's lockstep allocation, unused there): each
@@ -90,9 +91,10 @@ void kernel_main() {
         out.pop_front(run_tiles);
     }
 #elif defined(CONV2D_OUT_DIRECT)
-    static_assert(W == 1, "one writer hart takes the BLOCKED ring's blocks in order");
+    // The ring's blocks are dealt to the writer harts as to the NEOs, in turn: this hart takes the blocks of its
+    // `group` NEOs, in order.
     constexpr uint32_t unit_tiles = M_b * N_b;
-    for (uint32_t b = 0; b < num_rounds * C; ++b) {
+    for (uint32_t b = 0; b < num_rounds * group; ++b) {
         out.wait_front(unit_tiles);
         out.pop_front(unit_tiles);
     }
