@@ -1,0 +1,27 @@
+READY-erosmax: yyz2-c21u08 (bh-glx-803-c21u08) runs ErosMax (v1t) device jobs for FastH3. Written 2026-12-16 15:28 PST by FastH3 task 1999.
+lane folder: /mnt/raid/smarton/fasth3-c21u08 (called $T below).
+commit: ltx-rt b8e76868a126 (Python tree $T/tree-b8e76868a126; build $T/build-91b739f8f40b, copied from blx04's finished build of that key, not compiled on the box). The build serves every head whose `tt-project/harness/bin/fasth3-build --key <head>` is 91b739f8f40b; the ltx-rt tip a24e689d67af was one at 15:25 PST. Another head: on blx04 `tt-project/t1593/stage1593.sh tree <commit>` writes $T/tree-<12 hex>.
+files, sha256 equal on blx04 and on the box ($T/models/erosmax-v1/SHA256SUMS):
+  204b9a5de0284e15f9c539a67bb82cf8cd39a8050041d0c859aae7cfbbdb476b  v1t.safetensors   (40222982712 bytes; fetched on the box from the public Hugging Face repo TenStrip/10Eros-Max, file 10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors, with no token)
+  e45171c819d6e80b288ec10b164160632a0da661833174d5d4d1818e3defe4e9  upscaler.safetensors   (the learned latent upscaler of the two-pass recipe; a link to the lane's models/upscaler/upscaler.safetensors)
+cache leaf: $T/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16 (39543 MiB, 531 files), written on this box by broker job 319 at 15:14 PST 12-16. The loader still reads v1t.safetensors on a cache hit: both must stay.
+proof: ErosMax web default (8 small + 3 full, LCM, learned upscaler), 5 s start-picture clip, 124 frames 1344x768, seed 42, cell st5 side off, broker job 322 (15:17-15:20 PST, 190 s, pipeline load 23.5 s) on tree b8e76868a126. All 3 clips of the block are equal, byte for byte, in frames and sound to their twins from blx04 job 145 of FastH3 task 1991 on the same commit (frame hashes 9a9d0d503c64c6ea, c3b71bc7778a76bb, b8a1b2e45be73bd8); the exports ykeys-st5-off-s42.npy and audio-st5-off-s42.npy are equal too. Timed clip 6.27 s here against 6.41 s on blx04, at 1-minute host load 8.3 and AICLK 1350 MHz: not a timing row.
+  A twin must be on the same head: heads from c24324150f4f on change the web default's sound.
+one device job, from blx04 (through tt-buddy's broker on this box only; never a direct run, never a lock of your own; preemptable, at most 600 s, body 570 s):
+  tt-project/harness/templates/broker-box/send.sh run yyz2-c21u08 <task> <tag> 570 "<what>" -- bash $T/t<task>/job/<your body>.sh 570 <tag>
+  before each submit: tt-project/harness/templates/device-lint.sh yyz2-c21u08 --timeout 600 <task> <command>
+  model of a job body and its env: tt-project/t1999/run1999.sh (the chain that sends it: tt-project/t1999/chain1999.sh). The ErosMax lines of its env:
+    TT_METAL_HOME=$T/build-91b739f8f40b  LD_LIBRARY_PATH=$T/build-91b739f8f40b/build_Release/lib  TT_METAL_KERNEL_PATH=$T/tree-b8e76868a126
+    PYTHONPATH=$T/tree-b8e76868a126:$T/build-91b739f8f40b/ttnn:$T/build-91b739f8f40b/tools:$T/build-91b739f8f40b
+    TT_METAL_CACHE=$T/cache/jit  TT_DIT_CACHE_DIR=$T/cache/dit  MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3  HF_HUB_OFFLINE=1
+    H3_TRANSFORMER_FILE=$T/models/erosmax-v1/v1t.safetensors  H3_TRANSFORMER_LAYOUT=comfy_pruned  MINIMAX_H3_LOWRES_UPSCALER=$T/models/erosmax-v1/upscaler.safetensors
+    MINIMAX_H3_DYNAMIC_LENGTH=0  LTX_TRACED=1  H3_SOL_ATTN=0  TT_DIT_HOST_WEIGHT_CACHE=1  MINIMAX_H3_AUDIO_T_SHARD=0
+    MINIMAX_H3_QKV_MM_FIDELITY=hifi2  MINIMAX_H3_AGMM_MODE=balanced  MINIMAX_H3_FF_UP_MM_FIDELITY=lofi  MINIMAX_H3_SDPA_MM_FIDELITY=lofi  H3_VAE_TILE_OVERLAP=32
+  exit 0 done; 7 stopped on time (send it again); 6 failed; 3 a file missing; 75 no room on the disk.
+  a first job at a new clip length or size compiles its kernels and traces (the proof's first clip took 136 s against 35 s warm on blx04): give it a job of its own.
+rules:
+  /mnt/raid keeps at least 200 G free at every moment (message id 6345). Free when this was written: 204.7 GiB. A job that reuses the leaf above writes only kernel cache and its own clips.
+  A job whose settings name another leaf (another transformer file, layout, dtype or mesh) would write about 38.6 GiB: never start one under about 242 GiB free.
+  Not staged here: Mystic and old Eros (10Eros) files. Jobs that need them stay on blx04.
+  Touch only FastH3's own files; no reset, power cycle, chip write or sudo; no token on the box.
+ledger: `ttp machines change list yyz2-c21u08`, entries 11197 (the files above, with their removal) and 11202 (the build's check marker).

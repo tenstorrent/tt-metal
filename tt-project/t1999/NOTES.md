@@ -1,5 +1,24 @@
 # Task 1999: ErosMax on the yyz2-c21u08 broker lane (state file, newest first)
 
+## State at 15:33 PST 12-16 (run 8148): READY, nothing left
+
+- Proof passed: p1 = broker job 322 (15:17-15:20 PST, 190 s, rc 0, load 23.5 s), cell st5 side off, web default 8 small + 3 full
+  LCM, 124 frames 1344x768, seed 42, tree b8e76868a126. `cmp.txt` (/home/smarton/fasth3/data/t1999/): 3 of 3 clips equal,
+  byte for byte, in frames and sound to blx04 job 145 of task 1991 (hashes 9a9d0d503c64c6ea, c3b71bc7778a76bb,
+  b8a1b2e45be73bd8); ykeys-st5-off-s42.npy and audio-st5-off-s42.npy equal. Timed clip 6.274 s (denoise 5.134 s) against
+  6.406 s on blx04, at host load1 8.3, AICLK 1350 MHz: not a timing row. First clip 135.9 s (kernels and traces compiled).
+- READY-erosmax written in the lane at 15:28 PST (sha256 09e0174377d0..., 4455 bytes); copy: tt-project/t1999/READY-erosmax.
+- Lanes list: three comment lines under the yyz2-c21u08 line of tt-project/harness/bin/fasth3-lanes.txt, harness commit
+  b9959c26 (the harness is its own repository: tp-commit refuses its paths, so a plain commit of that one path).
+- Ledger: entry 11197 text updated (leaf, kernel cache, READY-erosmax; undo unchanged); entry 11202 as it was.
+- Box hours: both jobs were recorded by the chain (184 s and 190 s).
+- ROWS note posted at 15:32 PST. Free on /mnt/raid: 219700211712 bytes (204.6 GiB) at 15:28 PST; it fell about 0.2 GiB in
+  3 minutes from other tasks' job output (t2003, t2010). The floor is 200 G.
+- Not mine, seen on the way: bin/tests/test_fasth3_blx04_last_resort.py::test_passes fails (rc 75) while a FastH3 task has
+  a promised time on record: the gate's `due check` reads live records the test does not replace (today: task 1971's
+  promise of 14:20). It fails the same way with or without the lanes comment (the gate does not read the list).
+- Nothing runs for this task: no detached job, no broker job, no fetch.
+
 ## State at 15:17 PST 12-16 (run 8139): leaf written, proof chain runs detached
 
 - Build job b1 = broker job 319: true rc 7 as planned, 184 s, load 167.69 s, `leaf written, left-over staging folders 0`,
