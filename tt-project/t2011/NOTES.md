@@ -49,3 +49,17 @@ Design (driver-only, no tree change, no_push):
 
 Next step: write drive2011.py, job2011.sh, blx04-submit.sh, env2011.yaml, unset.inc, chain2011.sh here; tp-commit;
 `ttp obligation progress o1081`; scale note; identity reply; `ttp detach` the chain; hand off waiting on it (by about 14:55 PST).
+
+## State after compaction 5 (13:59 PST)
+
+Done: reads of the code (design above). Nothing rendered or sent yet except the FIRST note and the update acks.
+Decided: box blx04 through its broker (routes to f202, f201 and yyz2-c21u08 refused at 13:37-13:41 PST); C = D (Flash has no Sol preset: dense unless H3_SOL_ATTN=1), so 4 pilot renders on seed 42: D, M234, N, NE.
+Driver plan (drive2011.py wraps tt-project/t1808/drive1808.py, arm a2): per arm the Sol keys go into os.environ before each request
+(sparse arms: H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=1 H3_SOL_DENSE_LAYERS=0, H3_SOL_SPARSE_STEPS_JOB 2-4 / 3-6 / 3-4);
+N and NE keep blocks 0, 1, n-2, n-1 dense through a wrapper of the pipeline's _before_step (attn._sol["dense_step"] = True; valid only
+while pipeline.trace_denoise is False); the dispatch table per forward and block is recorded from wrappers of the attention's forward
+and _sol_attention; masks are read on the first (dropped) pass of M234 and N on a few layers with a time cap.
+Risk: pipe.py _is_sol_dense_step returns dense for a ref2va job with no _sol_ref_jobs entry when the schedule has max_frames; with
+H3_SOL_ATTN=1 max_frames should be None. The dispatch table of the job answers it; all dense there = a finding to report.
+Next step: write drive2011.py, job2011.sh, blx04-submit.sh, env2011.yaml, chain2011.sh here and unset.inc in /home/smarton/fasth3/data/t2011;
+tp-commit; ttp obligation progress o1081; scale note; identity reply on thread 301cc257529f9b3f; ttp detach the chain; hand off waiting (by 14:55 PST).
