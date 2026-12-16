@@ -285,63 +285,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifdef LLK_TRISC_MATH
-#ifdef COPY_BLOCK_METAL_API
-// Only the COPY_BLOCK variant runs the production metal datacopy API, so only it needs the metal headers and the globals
-// that API reads. Each one stands in for what the metal JIT build writes into the generated llk_operands.h
-// (tt_metal/jit_build/genfiles.cpp: emit_unpack_data_formats, emit_unpack_tile_dims, emit_compute_scalar_descriptors);
-// here they are filled from the runtime params. If the API reads another global, or an array changes size in
-// production, mirror it here.
-// DST_SYNC_MODE and DST_ACCUM_MODE: the scalar descriptors from emit_compute_scalar_descriptors.
-constexpr auto DST_SYNC_MODE  = dest_sync;
-constexpr bool DST_ACCUM_MODE = is_fp32_dest_acc_en;
-// unpack_src_format and unpack_dst_format: emit_unpack_data_formats (one entry per operand here, a table over all buffers in production).
-static std::uint32_t unpack_src_format[1];
-static std::uint32_t unpack_dst_format[1];
-// unpack_tile_num_faces, unpack_tile_face_r_dim, unpack_narrow_tile, unpack_num_faces_r_dim, unpack_num_faces_c_dim:
-// emit_unpack_tile_dims.
-static std::uint8_t unpack_tile_num_faces[1];
-static std::uint8_t unpack_tile_face_r_dim[1];
-static std::uint8_t unpack_narrow_tile[1];
-static std::uint8_t unpack_num_faces_r_dim[1];
-static std::uint8_t unpack_num_faces_c_dim[1];
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-variable"
-#include "llk_math_unary_datacopy_api.h"
-#pragma GCC diagnostic pop
-#endif // COPY_BLOCK_METAL_API
-
-// Per-tile route, or with COPY_BLOCK the production llk_math_eltwise_unary_datacopy_block_route.
+// Per-tile route, or with COPY_BLOCK the block route: one call per block that issues the datacopy for ntiles consecutive
+// Dest tiles starting at dst_index. This is the sequence of LLK calls the Quasar block datacopy of a kernel makes for an
+// A2D copy without broadcast and without unpack-to-dest: a Dest range check, then _llk_math_eltwise_unary_datacopy_ per tile.
 __attribute__((always_inline)) inline void datacopy_tiles(
     [[maybe_unused]] RUNTIME_PARAMETERS params, const std::uint32_t dst_index, [[maybe_unused]] const std::uint32_t ntiles)
 {
-#ifdef COPY_BLOCK_METAL_API
-#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
-    const FormatConfig& formats = params.formats;
-#endif
-#ifndef SPEED_OF_LIGHT
-    const std::uint32_t num_faces         = params.num_faces;
-    const std::uint32_t TEST_FACE_R_DIM   = params.TEST_FACE_R_DIM;
-    const std::uint32_t num_faces_r_dim_A = params.num_faces_r_dim_A;
-    const std::uint32_t num_faces_c_dim_A = params.num_faces_c_dim_A;
-#endif
     if constexpr (COPY_BLOCK)
     {
-        unpack_src_format[0]      = formats.math;
-        unpack_dst_format[0]      = formats.math;
-        unpack_tile_num_faces[0]  = num_faces;
-        unpack_tile_face_r_dim[0] = TEST_FACE_R_DIM;
-        unpack_narrow_tile[0]     = 0;
-        unpack_num_faces_r_dim[0] = num_faces_r_dim_A;
-        unpack_num_faces_c_dim[0] = num_faces_c_dim_A;
-        llk_math_eltwise_unary_datacopy_block_route<DATA_COPY_TYPE, is_fp32_dest_acc_en>(dst_index, ntiles, 0);
+        LLK_ASSERT((dst_index + ntiles <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()), "datacopy block: dst range exceeds dest capacity");
+        for (std::uint32_t tile = dst_index; tile < dst_index + ntiles; tile++)
+        {
+            _llk_math_eltwise_unary_datacopy_(tile);
+        }
     }
     else
     {
         _llk_math_eltwise_unary_datacopy_(dst_index);
     }
-#else
-    _llk_math_eltwise_unary_datacopy_(dst_index);
-#endif
 }
 #endif
