@@ -1,7 +1,7 @@
 # Probe branch only, not for merge: the SC4 test list holds just tt-train's multi-host clip test, so a
 # workflow_dispatch of fabric-multihost-exabox.yaml on this branch runs it on one quad and nothing else.
 
-- name: "tt-train clip_grad_norm over several hosts (SC4 probe)"
+- name: "tt-train clip_grad_norm over several hosts (SC4 14 kW probe)"
   cmd: |
     export TT_METAL_RUNTIME_ROOT="${TT_METAL_HOME}"
     NHOSTS=$(awk 'NF' /etc/ttop/hostfile | wc -l)
@@ -38,10 +38,10 @@
     echo "ranks with all 3 tests passed: ${passed} of ${NHOSTS}"
     [ "${rc}" -eq 0 ] && [ "${passed}" -eq "${NHOSTS}" ]
   skus:
-    bh_sc4:
+    bh_sc4_high_power:
       timeout: 40
   owner_id: U08HM8SL5U4 # Maciek Draguła
   team: scaleout
   budget_type: e2e
-  sp_config: sc4
+  sp_config: sc4_high_power
   release_ready: false
