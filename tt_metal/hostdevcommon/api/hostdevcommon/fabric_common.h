@@ -1160,8 +1160,8 @@ constexpr InterDomainCommand inter_domain_command_of(std::uint32_t request) {
     return static_cast<InterDomainCommand>(request & 0xFFu);
 }
 constexpr std::uint32_t inter_domain_request_number(std::uint32_t request) { return request >> 8; }
-constexpr std::uint32_t next_inter_domain_request(std::uint32_t replaced, InterDomainCommand command) {
-    return ((inter_domain_request_number(replaced) + 1) << 8) | static_cast<std::uint32_t>(command);
+constexpr std::uint32_t next_inter_domain_request(std::uint32_t previous_request, InterDomainCommand command) {
+    return ((inter_domain_request_number(previous_request) + 1) << 8) | static_cast<std::uint32_t>(command);
 }
 // Acknowledgment covers the entire request word so consecutive commands may use the same opcode.
 constexpr bool inter_domain_request_pending(std::uint32_t command, std::uint32_t command_ack) {
