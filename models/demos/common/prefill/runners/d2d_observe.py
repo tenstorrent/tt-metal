@@ -68,7 +68,7 @@ class Clock:
             ttnn.event_synchronize(event)
         self.mark("free")
 
-    def log(self, rank, c, meta=None):
+    def log(self, stage, c, meta=None):
         self.mark("finish")
         self.rows.append((c, meta["actual_start"] if meta is not None else -1, self.row))
         if meta is None:
@@ -77,12 +77,16 @@ class Clock:
             root = Path(os.environ["FINE_DIR"])
             root.mkdir(exist_ok=True, parents=True)
             leg = "drisc" if os.environ.get("MOE_FLAT_DRISC_GU") == "1" else "ordinary"
+            # _run_d2d passes the logical pipeline stage here. A split stage
+            # has two distributed ranks sharing one artifact directory.
+            rank = int(ttnn.distributed_context_get_rank())
             out = root / f"boundary-{leg}-{rank}.json"
             out.write_text(
                 json.dumps(
                     dict(
                         leg=leg,
                         rank=rank,
+                        stage=stage,
                         host=socket.gethostname(),
                         epoch=self.epoch,
                         end_epoch=end_epoch,
