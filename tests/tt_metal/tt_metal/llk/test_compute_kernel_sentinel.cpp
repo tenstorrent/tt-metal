@@ -20,6 +20,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-logger/tt-logger.hpp>
 
+#include "impl/program/program_impl.hpp"
 #include "llk_device_fixture.hpp"
 
 namespace tt::tt_metal {
