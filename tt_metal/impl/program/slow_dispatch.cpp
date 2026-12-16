@@ -211,7 +211,7 @@ void ConfigureDeviceWithProgram(
         // Emule-only static KERNEL_CONFIG-window overflow sanitizer (no-op on
         // hardware); a throw here is surfaced as an ASAN panic by the catch below.
         if constexpr (emule::kEmuleAsanBuild) {
-            emule::check_program_metadata_size(program);
+            emule::check_program_metadata_size(program, kernel_config_buffer);
         }
     } catch (const std::exception& e) {
         // Surface the overflow as an ASAN panic when emulating; no-op otherwise.
