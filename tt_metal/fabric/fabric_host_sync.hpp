@@ -11,11 +11,16 @@
 
 namespace tt::tt_fabric {
 
+// Default durations for FabricHostSyncConfig.
+inline constexpr std::chrono::milliseconds DEFAULT_FABRIC_HOST_SYNC_WARN_TIMEOUT{std::chrono::seconds{120}};
+inline constexpr std::chrono::milliseconds DEFAULT_FABRIC_HOST_SYNC_HARD_TIMEOUT{std::chrono::seconds{300}};
+inline constexpr std::chrono::milliseconds DEFAULT_FABRIC_HOST_SYNC_POLL_INTERVAL{10};
+
 struct FabricHostSyncConfig {
     // 0 disables the corresponding timeout (hard_timeout == 0 waits indefinitely).
-    std::chrono::milliseconds warn_timeout{std::chrono::seconds{120}};
-    std::chrono::milliseconds hard_timeout{std::chrono::seconds{300}};
-    std::chrono::milliseconds poll_interval{std::chrono::milliseconds{10}};
+    std::chrono::milliseconds warn_timeout{DEFAULT_FABRIC_HOST_SYNC_WARN_TIMEOUT};
+    std::chrono::milliseconds hard_timeout{DEFAULT_FABRIC_HOST_SYNC_HARD_TIMEOUT};
+    std::chrono::milliseconds poll_interval{DEFAULT_FABRIC_HOST_SYNC_POLL_INTERVAL};
 };
 
 // Synchronizes all ranks in `ctx`, creating a barrier that all ranks must pass through before proceeding.
