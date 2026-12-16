@@ -163,7 +163,7 @@ std::pair<uint32_t, uint32_t> w_link_t_range(
 // Holds the sizes of one call that reach the kernels only as runtime args. The
 // builder writes them with the set_* functions below, and a shape-free cache
 // hit rewrites just them with the same functions.
-struct NeighborPadShapeValues {
+struct NeighborPadShapeRuntimeArgs {
     uint32_t input_halo_dim_size = 0;             // padded dim, input
     uint32_t output_halo_dim_size = 0;            // padded dim, output
     uint32_t num_sticks_per_halo_dim = 0;         // sticks per row of the
@@ -179,13 +179,13 @@ struct NeighborPadShapeValues {
                                                   // split
 };
 
-NeighborPadShapeValues neighbor_pad_shape_values(
+NeighborPadShapeRuntimeArgs neighbor_pad_shape_runtime_args(
     const NeighborPadAsyncParams& operation_attributes,
     const NeighborPadLayout& layout,
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     uint32_t device_index) {
-    NeighborPadShapeValues values;
+    NeighborPadShapeRuntimeArgs values;
     values.input_halo_dim_size = input_tensor.padded_shape()[operation_attributes.dim];
     values.output_halo_dim_size = output_tensor.padded_shape()[operation_attributes.dim];
     values.num_sticks_per_halo_dim = layout.num_sticks_per_halo_dim;
@@ -206,7 +206,7 @@ NeighborPadShapeValues neighbor_pad_shape_values(
 // core i of num_cores. The units are the rows to copy and the fill the T front
 // padding's zero sticks, each split evenly over the cores. The reader takes the
 // first two.
-std::array<uint32_t, 4> local_copy_work(const NeighborPadShapeValues& v, uint32_t num_cores, uint32_t i) {
+std::array<uint32_t, 4> local_copy_work(const NeighborPadShapeRuntimeArgs& v, uint32_t num_cores, uint32_t i) {
     using ttnn::runtime_length::balanced_range;
     const auto [units_start, units_end] = balanced_range(i, v.local_copy_units, num_cores);
     const auto [fill_start, fill_end] = balanced_range(i, v.t_front_pad_stick_offset, num_cores);
@@ -223,7 +223,7 @@ void set_h_shape_args(
     ProgramRunArgs::KernelRunArgs& reader,
     ProgramRunArgs::KernelRunArgs (&writers)[2],
     const NeighborPadLayout& layout,
-    const NeighborPadShapeValues& v) {
+    const NeighborPadShapeRuntimeArgs& v) {
     reader.common_runtime_arg_values["input_halo_dim_size"] = v.input_halo_dim_size;
     reader.common_runtime_arg_values["num_sticks_per_halo_dim"] = v.num_sticks_per_halo_dim;
     for (auto& writer : writers) {
@@ -257,7 +257,7 @@ void set_local_copy_shape_args(
     ProgramRunArgs::KernelRunArgs& reader,
     ProgramRunArgs::KernelRunArgs& writer,
     const std::vector<CoreCoord>& local_cores,
-    const NeighborPadShapeValues& v) {
+    const NeighborPadShapeRuntimeArgs& v) {
     reader.common_runtime_arg_values["input_halo_dim_size"] = v.input_halo_dim_size;
     reader.common_runtime_arg_values["num_sticks_to_read"] = v.num_sticks_per_halo_dim;
     reader.common_runtime_arg_values["num_sticks_per_halo_dim"] = v.num_sticks_per_halo_dim;
@@ -289,7 +289,7 @@ void set_w_shape_args(
     ProgramRunArgs::KernelRunArgs (&writers)[2],
     const NeighborPadAsyncParams& operation_attributes,
     const NeighborPadLayout& layout,
-    const NeighborPadShapeValues& v) {
+    const NeighborPadShapeRuntimeArgs& v) {
     reader.common_runtime_arg_values["output_row_width"] = v.output_num_sticks_per_halo_dim;
     reader.common_runtime_arg_values["num_interior_sticks"] = v.num_sticks_per_halo_dim;
     reader.common_runtime_arg_values["h_in"] = v.input_halo_dim_size;
@@ -371,7 +371,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
     // so NOC transfers must use this size to avoid sub-minimum or misaligned reads.
     const uint32_t page_size = static_cast<uint32_t>(input_tensor.mesh_buffer().aligned_page_size());
     const NeighborPadLayout layout = neighbor_pad_layout(operation_attributes, tensor_args.input_tensor);
-    const NeighborPadShapeValues shape_values = neighbor_pad_shape_values(
+    const NeighborPadShapeRuntimeArgs shape_values = neighbor_pad_shape_runtime_args(
         operation_attributes, layout, tensor_args.input_tensor, tensor_return_value, device_index);
     const uint32_t num_sticks_per_halo_dim = shape_values.num_sticks_per_halo_dim;
     const uint32_t input_halo_dim_size = shape_values.input_halo_dim_size;
@@ -1180,8 +1180,8 @@ ProgramRunArgs NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
         const NeighborPadLayout layout = neighbor_pad_layout(operation_attributes, input_tensor);
         const uint32_t device_index = ::ttnn::ccl::get_linearized_index_from_physical_coord(
             input_tensor, range.start_coord(), operation_attributes.cluster_axis);
-        const NeighborPadShapeValues values =
-            neighbor_pad_shape_values(operation_attributes, layout, input_tensor, tensor_return_value, device_index);
+        const NeighborPadShapeRuntimeArgs values = neighbor_pad_shape_runtime_args(
+            operation_attributes, layout, input_tensor, tensor_return_value, device_index);
 
         KernelRunArgs h_reader{.kernel = KernelSpecName{H_READER_KERNEL}};
         KernelRunArgs h_writers[2] = {
