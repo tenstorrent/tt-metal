@@ -538,8 +538,8 @@ def test_eltwise_unary_sfpu_edges(
 # `quasar` marker, and is nightly, each of which the Quasar and ttsim runners exclude.
 #
 # The -inf half pins the NEGATIVE_INFINITY_SAFE instantiation, which calculate_sqrt_custom opts
-# into and nothing in production does. erfinv, asin and acos take the default and still get
-# -inf; that is deliberate and unreachable for them, and priced in ckernel_sfpu_sqrt_custom.h.
+# into and nothing in production does. asin and acos take the default and still get
+# -inf; that is deliberate and unreachable for them.
 @pytest.mark.nightly
 def test_sqrt_custom_infinity_regression(request):
     formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
