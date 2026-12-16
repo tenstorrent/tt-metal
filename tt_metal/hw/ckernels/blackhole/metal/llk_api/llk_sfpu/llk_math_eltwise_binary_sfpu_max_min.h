@@ -22,7 +22,8 @@ namespace ckernel {
  * the dest RWC across the face boundaries exactly where the per-face
  * SETRWC(CR_D += 8) x2 would have put it, so every load/store address is
  * unchanged and the drain is issued once per tile. The other vector modes
- * keep the per-face path.
+ * keep the per-face path. The int32 wrapper defaults vector_mode to RC; the float
+ * wrapper requires it.
  */
 template <DstSync DST_SYNC, bool DST_ACCUM, bool IS_MAX_OP>
 inline void llk_math_eltwise_binary_sfpu_max_min(
