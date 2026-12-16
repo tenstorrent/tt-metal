@@ -185,9 +185,12 @@ class Qwen36ModelArgs(ModelArgs):
         # ~100 µs floor at short S); 0 = off
         self.prefill_small_m_max = 0
         self.prefill_options = Qwen36PrefillOptions()
-        # Dense-MLP precision (tt/mlp.py); None = BFP4 gate/up and LoFi.
-        self.mlp_gateup_dtype = None
-        self.mlp_math_fidelity = None
+        # Dense-MLP precision (tt/mlp.py): BFP8 gate/up + HiFi2 (accuracy_512 top-1 91.99 -> 96.68 vs BFP4 + LoFi, decode
+        # ~10% slower at TP=4). None = BFP4 gate/up and LoFi. The MoE shared expert always keeps BFP4 + LoFi.
+        import ttnn
+
+        self.mlp_gateup_dtype = ttnn.bfloat8_b
+        self.mlp_math_fidelity = ttnn.MathFidelity.HiFi2
         # cap (channels) for the GDN prefill conv's channel_chunk_size (gdn/tp.py kda_channel_chunk_size); smaller chunks
         # spread work over more cores (bit-exact)
         self.kda_conv_chunk_cap = 512
