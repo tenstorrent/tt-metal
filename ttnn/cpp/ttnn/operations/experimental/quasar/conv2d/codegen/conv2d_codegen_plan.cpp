@@ -17,6 +17,7 @@
 
 #include <tt_stl/assert.hpp>
 
+#include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_cell_runs.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_planes_rows.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_taps_spans.hpp"
 
@@ -738,6 +739,9 @@ i64 Plan::n_sub() const {
     if (kind == PlanKind::Planes) {
         return largest_divisor_at_most(n_b(), dest_tiles(geo.fp32_dest_acc_en) / kPlanesPassTileRows);
     }
+    if (cells_dealt()) {  // a pass's cells are on one strip of the cluster's channel tiles
+        return std::min<i64>(n_b(), conv2d_cells::kStripColumns);
+    }
     if (window_in_place()) {
         return dealt_pass_shape(neo_tile_rows(), n_b(), geo.fp32_dest_acc_en).second;
     }
@@ -746,6 +750,49 @@ i64 Plan::n_sub() const {
 }
 
 i64 Plan::neo_tile_rows() const { return group_rows_dealt ? ceil_div(group_rows_dealt, C()) : rounds_per_group * m_b; }
+
+i64 Plan::neo_cells() const { return cells_dealt() ? group_rows_dealt * n_b() / C() : neo_tile_rows() * n_b(); }
+
+namespace {
+// The cuts of the NEOs' runs of cells (conv2d_cell_runs.hpp, the kernels' definition): whether every NEO's run has
+// one, and the most passes, cells of a pass and tile-rows of a pass among them.
+struct CellCuts {
+    bool found = false;
+    i64 passes = 0;
+    i64 pass_cells = 0;
+    i64 pass_rows = 0;
+};
+
+CellCuts cell_cuts(const Plan& plan) {
+    const i64 run = plan.neo_cells();
+    const i64 n_b = plan.n_b();
+    if (run < 1 || run > static_cast<i64>(conv2d_cells::kMaxRunCells) || n_b < 1 ||
+        n_b > static_cast<i64>(conv2d_cells::kMaxColumns)) {
+        return {};
+    }
+    CellCuts cuts{.found = true};
+    for (i64 neo = 0; neo < plan.C(); ++neo) {
+        const auto run_cells = static_cast<std::uint32_t>(run);
+        const auto columns = static_cast<std::uint32_t>(n_b);
+        const conv2d_cells::RunCut cut = conv2d_cells::run_cut(
+            conv2d_cells::run_first_col(static_cast<std::uint32_t>(neo), run_cells, columns),
+            run_cells,
+            columns,
+            static_cast<std::uint32_t>(dest_tiles(plan.geo.fp32_dest_acc_en)));
+        if (!cut.found) {
+            return {};
+        }
+        cuts.passes = std::max<i64>(cuts.passes, cut.passes);
+        cuts.pass_cells = std::max<i64>(cuts.pass_cells, cut.most);
+        cuts.pass_rows = std::max<i64>(cuts.pass_rows, cut.rows);
+    }
+    return cuts;
+}
+}  // namespace
+
+i64 Plan::cell_passes() const { return cell_cuts(*this).passes; }
+
+i64 Plan::pass_cells() const { return cell_cuts(*this).pass_cells; }
 
 bool Plan::wmc() const { return weight_mcast && g_m > 1 && geo.k_t() * n_b() >= kWmcMinSliceTiles; }
 
@@ -1081,7 +1128,9 @@ LimitTerms Plan::limit_terms() const {
             if (mb2() && g.spans_regime) {
                 terms.engine = static_cast<double>(neo_tile_rows() * n_b()) * g.product_tiles() * kWMmSnake;
             } else if (mb2()) {
-                terms.engine = static_cast<double>(neo_tile_rows() * g.k_t() * n_b()) * kWMmSnake;
+                terms.engine =
+                    static_cast<double>((window_in_place() ? neo_cells() : neo_tile_rows() * n_b()) * g.k_t()) *
+                    kWMmSnake;
             } else {
                 terms.engine = static_cast<double>(rounds_per_group * m_b * g.k_t()) *
                                    (static_cast<double>(n_b()) * kWMm + kWTilize) +
@@ -1240,6 +1289,9 @@ i64 Plan::n_neo() const { return n_b() / C(); }
 
 i64 Plan::pass_rows() const {
     if (kind == PlanKind::Base) {
+        if (cells_dealt()) {
+            return cell_cuts(*this).pass_rows;
+        }
         return window_in_place() ? dealt_pass_shape(neo_tile_rows(), n_b(), geo.fp32_dest_acc_en).first : m_b;
     }
     const i64 rows = rounds_per_group * m_b;
@@ -1969,8 +2021,18 @@ bool window_fits_in_place(const Plan& plan) {
         return false;
     }
     // A NEO's run of the output is one block of its ring.
-    if (plan.group_rows_dealt % plan.C() || plan.neo_tile_rows() * g.n_t() > kRingBlockTiles) {
+    if (plan.neo_cells() > kRingBlockTiles) {
         return false;
+    }
+    // A group that is not a whole number of tile-rows for each NEO deals cells (Plan::cells_dealt): the NEOs' runs are
+    // the same whole number of cells, each with a cut into passes whose walks keep both unpackers in step
+    // (conv2d_cell_runs.hpp). A run of one pass is not dealt so: its NEO takes every K tile as the wave's share of it
+    // lands, and is no sooner done for fewer cells.
+    if (plan.cells_dealt()) {
+        if (plan.group_rows_dealt * plan.n_b() % plan.C() || plan.neo_cells() <= dest_tiles(g.fp32_dest_acc_en) ||
+            !cell_cuts(plan).found) {
+            return false;
+        }
     }
     // Every cluster's shard holds exactly its own tile-rows, and one ring spans it.
     return g.in_shard_rows == std::min(plan.out_shard_rows(), g.m()) && g.in_shard_bytes <= kRingCap;
@@ -2048,27 +2110,32 @@ std::optional<std::string> choose_unit_plans(
             };
             // The plans that deal tile-rows (their window in place), before the plans of whole rounds: of two plans
             // with the same key the first stays, and a group of tile-rows is never larger than the rounds that hold
-            // them. A group is as many tile-rows for each of the cluster's NEOs: a NEO's run is one block of the
-            // group's output shard.
+            // them. A group is as many tile-rows for each of the cluster's NEOs, a NEO's run one block of the group's
+            // output shard; then the groups of the fewest tile-rows that are as many cells for each NEO
+            // (Plan::cells_dealt), which leave the busiest NEO fewer tiles where the first are more than a cluster's
+            // share of the call.
             if (mb == 2 && g_n == 1) {
                 std::set<i64> seen_rows;
-                for (i64 g = 1; g <= num_clusters; ++g) {
-                    const i64 rows = ceil_div(ceil_div(geo.m_t(), g), kCompute) * kCompute;
-                    if (!seen_rows.insert(rows).second) {
-                        continue;
-                    }
-                    Plan plan = base_plan(
-                        host_shards_for(geo, rows * kTile, g_n),
-                        ceil_div(geo.m_t(), rows),
-                        g_n,
-                        ceil_div(rows, kCompute * mb),
-                        mb,
-                        out_dram,
-                        weight_mcast,
-                        grid_x);
-                    plan.group_rows_dealt = rows;
-                    if (window_fits_in_place(plan)) {
-                        offer(plan);
+                const i64 cell_rows = kCompute / std::gcd(kCompute, n_b);  // the tile-rows of whole cells a NEO
+                for (const i64 unit : {kCompute, cell_rows}) {
+                    for (i64 g = 1; g <= num_clusters; ++g) {
+                        const i64 rows = ceil_div(ceil_div(geo.m_t(), g), unit) * unit;
+                        if (!seen_rows.insert(rows).second) {
+                            continue;
+                        }
+                        Plan plan = base_plan(
+                            host_shards_for(geo, rows * kTile, g_n),
+                            ceil_div(geo.m_t(), rows),
+                            g_n,
+                            ceil_div(rows, kCompute * mb),
+                            mb,
+                            out_dram,
+                            weight_mcast,
+                            grid_x);
+                        plan.group_rows_dealt = rows;
+                        if (window_fits_in_place(plan)) {
+                            offer(plan);
+                        }
                     }
                 }
             }

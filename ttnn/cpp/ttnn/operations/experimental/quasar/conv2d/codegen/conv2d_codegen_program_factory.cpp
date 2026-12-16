@@ -20,6 +20,7 @@
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_placement.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_cell_runs.hpp"
 
 namespace ttnn::prim {
 
@@ -183,9 +184,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     // The window's way into the NEOs: gathered entry by entry into cb_window_rows by the gather reader, or in place
     // (Plan::window_in_place): cb_window_rows is then the cluster's own shard of the input, an entry a tile-row, which
     // the writer hart pushes whole and every NEO sees whole; the program has no gather reader. Such a plan deals the
-    // cluster's tile-rows to its NEOs in runs, so a block of the borrowed output is a NEO's run.
+    // cluster's tile-rows to its NEOs in runs, or its cells (Plan::cells_dealt), so a block of the borrowed output is
+    // a NEO's run.
     const bool window_in_place = plan.window_in_place();
-    const i64 out_block = window_in_place              ? plan.neo_tile_rows() * geo.n_t()
+    const bool cells_dealt = plan.cells_dealt();
+    const i64 out_block = window_in_place              ? plan.neo_cells()
                           : (out_direct || out_shadow) ? plan.m_b * geo.n_t()
                                                        : plan.n_sub();
     const bool sub_blocked = out_blocked && !out_shadow;
@@ -200,10 +203,25 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             geo.row_entries(),
             geo.taps_regime);
         TT_FATAL(
-            plan.group_rows_dealt % C == 0,
-            "conv2d codegen: a group of {} tile-rows is not a whole number of tile-rows for each of its {} NEOs",
+            plan.group_rows_dealt * plan.n_b() == C * out_block,
+            "conv2d codegen: a group of {} tile-rows x {} channel tiles is not {} runs of {} tiles",
             plan.group_rows_dealt,
-            C);
+            plan.n_b(),
+            C,
+            out_block);
+        if (cells_dealt) {
+            TT_FATAL(
+                plan.cell_passes() >= 1 && plan.cell_passes() <= static_cast<i64>(conv2d_cells::kMaxRunPasses) &&
+                    plan.pass_cells() <= static_cast<i64>(conv2d_cells::kMaxPassCells),
+                "conv2d codegen: a NEO's run of {} tiles over {} channel tiles has no cut into passes (found: {} "
+                "passes of up to {} tiles; the kernel holds {} passes of up to {})",
+                out_block,
+                plan.n_b(),
+                plan.cell_passes(),
+                plan.pass_cells(),
+                conv2d_cells::kMaxRunPasses,
+                conv2d_cells::kMaxPassCells);
+        }
         TT_FATAL(
             out_block <= cg::kRingBlockTiles,
             "conv2d codegen: a NEO's run of the output is {} tiles, a block of its ring at most {}",
@@ -584,6 +602,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
              {"CONV2D_TAPS", geo.taps_regime},
              {"CONV2D_SPANS", spans},
              {"CONV2D_WINDOW_IN_PLACE", window_in_place},
+             {"CONV2D_CELL_RUNS", cells_dealt},
              {"CONV2D_WMC_PADS", !pads.empty()}});
         compute.compiler_options.defines = defines_of(flags);
     }
@@ -634,11 +653,19 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
              {"out_positions", geo.m()},
              {"window_depth_blocks", plan.window_depth_blocks()}});
     }
+    // A NEO's run of the cluster's output tiles, by tile-rows or by cells: its block of the borrowed output.
     const std::vector<std::pair<std::string, i64>> window_ring_ct = {
-        {"window_ring_rows", plan.window_rows_entries()}, {"neo_tile_rows", plan.neo_tile_rows()}};
+        {"window_ring_rows", plan.window_rows_entries()}, {"neo_run_tiles", out_block}};
     if (window_in_place) {
         set_args(compute.compile_time_args, window_ring_ct);
-        set_args(compute.compile_time_args, {{"pass_tile_rows", plan.pass_rows()}});
+        if (cells_dealt) {
+            // The kernel cuts a run into passes itself (conv2d_cell_runs.hpp), and checks that it finds the plan's.
+            set_args(compute.compile_time_args, {{"cell_passes", plan.cell_passes()}});
+        } else {
+            set_args(
+                compute.compile_time_args,
+                {{"neo_tile_rows", plan.neo_tile_rows()}, {"pass_tile_rows", plan.pass_rows()}});
+        }
         compute.runtime_arg_schema.runtime_arg_names = {"window_rows"};
     } else {
         compute.runtime_arg_schema.runtime_arg_names = {"num_rounds", "band_rows"};

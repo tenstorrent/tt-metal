@@ -98,6 +98,9 @@
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
+#ifdef CONV2D_CELL_RUNS
+#include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_cell_runs.hpp"
+#endif
 #ifdef CONV2D_UNBAND
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #endif
@@ -451,7 +454,449 @@ ALWI void pass_k(
 }  // namespace mb2
 #endif  // CONV2D_WINDOW_IN_PLACE
 
-#if defined(CONV2D_MB2_ONE)
+#if defined(CONV2D_CELL_RUNS)
+// --- The window in place, dealing cells (CONV2D_CELL_RUNS, the host's Plan::cells_dealt; conv2d_cell_runs.hpp) ---
+// The cluster's shard of the input and of the output are the rings of the window in place below
+// (CONV2D_WINDOW_IN_PLACE): cb_window_rows the input's shard, waited for once and popped at the end, cb_out_tiles the
+// output's shard BLOCKED by a NEO's run. What differs is what a NEO takes. A cell is one output tile, cell e of the
+// cluster = (tile-row e / N_b, channel tile e % N_b), tile e of the output's shard. NEO t takes the run of cells
+// [t q, (t + 1) q), q = neo_run_tiles, a quarter of a full cluster's tiles whatever its tile-rows, where runs of whole
+// tile-rows give every NEO the tile-rows of the busiest. The call's last cluster holds what is left (window_rows
+// tile-rows): its last NEO with work may have fewer cells and the NEOs after it none.
+// A run is cut into passes of at most DEST's accumulators (conv2d_cells::run_cut): a pass is a set of the run's cells,
+// on two or more tile-rows and any of the channel tiles, which at every K tile it takes in the order of its walk:
+// product j into DEST tile j, one source register reloaded a product, the weight's and the window's in turn, as the
+// snake of the two-tile-row unit does on its rectangle. A pass is a trail, whose one walk keeps both unpackers in step
+// across the K tiles, or a circuit, whose walk is started at its first product and at its second at alternate K tiles
+// for the same (conv2d_cell_runs.hpp).
+// Every pass's walk is worked out once, into a table (cells::Pass), before the first product: between two passes a
+// thread only reads its table. A whole pass runs the compile-time walks (cells::math_alt, cells::unpack_alt); a pass
+// of the last cluster that lacks some of its cells runs the table's walk (cells::math_k, cells::unpack_k). The NEO's
+// first pass waits for the WMC wave's shares as they land; the bias row is broadcast under the product's set-up; a
+// pass's tiles are packed at their places in the NEO's block of the output.
+namespace cells {
+// The cuts of the cluster's NEOs' runs, worked out at compile time, each on its own.
+constexpr uint32_t kNeos = 4;
+constexpr uint32_t kColumns = get_arg(args::n_block_tiles);
+constexpr uint32_t kRunCells = get_arg(args::neo_run_tiles);
+template <uint32_t neo>
+constexpr conv2d_cells::RunCut neo_cut = conv2d_cells::run_cut(
+    conv2d_cells::run_first_col(neo, kRunCells, kColumns), kRunCells, kColumns, compute_kernel_lib::DEST_AUTO_LIMIT);
+
+ALWI const conv2d_cells::RunCut& cut_of(uint32_t neo) {
+    return neo == 0 ? neo_cut<0> : neo == 1 ? neo_cut<1> : neo == 2 ? neo_cut<2> : neo_cut<3>;
+}
+
+// Over the NEOs' cuts: whether each has one, the most passes, the most cells of a pass, and the cells of their
+// trails and of their circuits (bit N: some pass of N cells).
+struct Cuts {
+    bool found = true;
+    uint32_t passes = 0;
+    uint32_t most = 0;
+    uint32_t trails = 0;
+    uint32_t circuits = 0;
+
+    constexpr void add(const conv2d_cells::RunCut& cut) {
+        found = found && cut.found;
+        passes = cut.passes > passes ? cut.passes : passes;
+        most = cut.most > most ? cut.most : most;
+        for (uint32_t u = 0; u < cut.passes; ++u) {
+            (cut.pass[u].kind == conv2d_cells::PieceKind::Circuit ? circuits : trails) |= 1u << cut.pass[u].count;
+        }
+    }
+};
+
+constexpr Cuts all_cuts() {
+    Cuts all;
+    all.add(neo_cut<0>);
+    all.add(neo_cut<1>);
+    all.add(neo_cut<2>);
+    all.add(neo_cut<3>);
+    return all;
+}
+constexpr Cuts kCuts = all_cuts();
+
+// How a pass walks its cells at every K tile: by its masks, or a compile-time walk of a whole trail or circuit.
+enum class WalkKind : uint32_t { Table, Trail, Circuit };
+
+// A pass of at most L cells as its loop reads it, by product j: win[j] its tile-row (the first stick's offset in the
+// shard, in L1 rows one tile wide), wt[j] its channel tile scaled by the weight ring's stride, dst[j] its accumulator
+// in DEST, out[j] its tile's place in the NEO's block of the output. The accumulators of a channel tile follow one
+// another in DEST, col_dst[c] the first of channel tile c's and col_cells[c] their count: one load of its bias for
+// all of them. Bit j of the masks is product j (fresh_*: the operand it loads afresh; clr_*: the source registers it
+// releases).
+template <uint32_t L>
+struct Pass {
+    uint32_t win[L];
+    uint32_t wt[L];
+    uint8_t dst[L];
+    uint8_t out[L];
+    uint8_t col_dst[conv2d_cells::kMaxColumns];
+    uint8_t col_cells[conv2d_cells::kMaxColumns];
+    uint8_t count;
+    uint8_t fresh_wt, fresh_win, clr_ab, clr_b;
+    WalkKind walk;
+};
+
+// The bytes the passes' table may take on a thread's stack: a budget of this kernel's. The table cannot be a global,
+// which the cluster's NEOs would share.
+constexpr uint32_t kPassTableBytes = 1024;
+
+// A whole pass of N cells. Its walk as the table has it takes a fresh weight tile at its second product and the
+// two sides in turn from there; `turned` (a circuit's other start) is the walk started one product later, at the
+// table's entry 1, which takes a fresh window tile at its second product. The product of the table's entry j goes
+// into DEST tile dst[j] either way.
+template <uint32_t N, bool turned>
+ALWI void math_alt(const uint8_t* dst) {
+#pragma GCC unroll 8
+    for (uint32_t j = 0; j < N; ++j) {
+        const MatmulRelease release = j + 1 == N                         ? MatmulRelease::Both
+                                      : ((((j + 1) & 1) == 1) != turned) ? MatmulRelease::In1  // a fresh weight next
+                                                                         : MatmulRelease::In0;
+        mm_tilize_in0_math(dst[turned ? (j + 1) % N : j], release);
+    }
+}
+
+// Its loads: both operands for the first product, then the operand of each product's fresh side, no branch on the
+// pass's table. Of the first product's two loads the first is the one whose unpacker did not load the last tile of the
+// K tile before, the other unpacker being still busy with that tile: a trail and a circuit's walk as the table has it
+// follow a walk that ended on a fresh window tile, a circuit's turned walk one that ended on a fresh weight tile.
+// wt_k: the weight ring's tile of (k, channel 0); win_k: the K tile's column of the shard's first tile-row.
+template <uint32_t N, bool turned>
+ALWI void unpack_alt(const uint32_t* wt, uint32_t wt_k, const uint32_t* win, uint32_t win_k) {
+    constexpr uint32_t first = turned ? 1 % N : 0;
+    if constexpr (turned) {
+        mm_tilize_in0_unpack_in0(dfb::cb_window_rows, win_k + win[first]);
+        mm_tilize_in0_unpack_in1(dfb::cb_weight, wt_k + wt[first]);
+    } else {
+        mm_tilize_in0_unpack_in1(dfb::cb_weight, wt_k + wt[first]);
+        mm_tilize_in0_unpack_in0(dfb::cb_window_rows, win_k + win[first]);
+    }
+#pragma GCC unroll 8
+    for (uint32_t j = 1; j < N; ++j) {
+        const uint32_t at = turned ? (j + 1) % N : j;
+        if (((j & 1) == 1) != turned) {
+            mm_tilize_in0_unpack_in1(dfb::cb_weight, wt_k + wt[at]);
+        } else {
+            mm_tilize_in0_unpack_in0(dfb::cb_window_rows, win_k + win[at]);
+        }
+    }
+}
+
+// Any other pass, by its masks: product j into DEST tile dst[j], then the register(s) product j + 1 reloads released
+// (bit j of clr_ab both, the last product or a break; else of clr_b the window's, SrcB; else the weight's, SrcA).
+template <uint32_t L>
+ALWI void math_k(uint32_t count, uint32_t clr_ab, uint32_t clr_b, const uint8_t* dst) {
+#pragma GCC unroll 8
+    for (uint32_t j = 0; j < L; ++j) {
+        if (j < count) {
+            const MatmulRelease release = ((clr_ab >> j) & 1)  ? MatmulRelease::Both
+                                          : ((clr_b >> j) & 1) ? MatmulRelease::In0
+                                                               : MatmulRelease::In1;
+            mm_tilize_in0_math(dst[j], release);
+        }
+    }
+}
+
+// Its loads: for product j the weight tile if its channel tile is new, the window tile if its tile-row is.
+template <uint32_t L>
+ALWI void unpack_k(
+    uint32_t count,
+    uint32_t fresh_wt,
+    uint32_t fresh_win,
+    const uint32_t* wt,
+    uint32_t wt_k,
+    const uint32_t* win,
+    uint32_t win_k) {
+#pragma GCC unroll 8
+    for (uint32_t j = 0; j < L; ++j) {
+        if (j < count) {
+            if ((fresh_wt >> j) & 1) {
+                mm_tilize_in0_unpack_in1(dfb::cb_weight, wt_k + wt[j]);
+            }
+            if ((fresh_win >> j) & 1) {
+                mm_tilize_in0_unpack_in0(dfb::cb_window_rows, win_k + win[j]);
+            }
+        }
+    }
+}
+
+// The K tiles of a pass, each k_tile(the weight ring's tile of (k, channel 0), the K tile's column of the shard's
+// first tile-row) `reps` times. With `shares` (the NEO's first pass) a K tile waits for the wave's share that holds its
+// weight tile-row, as the shares land; the passes after it find the whole slice. Each thread runs its own half of
+// k_tile (the other's compiles to nothing), and both take the same branches.
+template <typename KTile>
+ALWI void k_tiles(bool shares, uint32_t reps, uint32_t weight_front, uint32_t front, uint32_t s_wt, KTile&& k_tile) {
+    constexpr uint32_t K_t = get_arg(args::k_tiles);
+    constexpr uint32_t T = K_t * kColumns;
+    const uint32_t S = get_arg(args::wmc_shares);  // the wave's shares; 1 on a plan without the wave
+    uint32_t q = 0, landed = shares ? 0 : T;
+    uint32_t wt_k = weight_front;
+    for (uint32_t k = 0; k < K_t; ++k) {
+        if ((k + 1) * kColumns > landed) {  // the share holding weight tile-row k
+            while ((q + 1) * T / S < (k + 1) * kColumns) {
+                ++q;
+            }
+            landed = (q + 1) * T / S;
+            unpack_wait_front_stream(dfb::cb_weight, landed);
+        }
+        for (uint32_t rp = 0; rp < reps; ++rp) {
+            k_tile(wt_k, front + k);
+        }
+        wt_k += kColumns * s_wt;
+    }
+}
+
+// The K tiles of a whole pass, if it is one of N cells and some NEO's cut has such a pass: a trail's one walk, a
+// circuit's two starts at alternate K tiles.
+template <uint32_t N, uint32_t L>
+ALWI bool whole_pass(
+    const Pass<L>& pass, bool shares, uint32_t reps, uint32_t weight_front, uint32_t front, uint32_t s_wt) {
+    if constexpr (N <= L && (((kCuts.trails | kCuts.circuits) >> N) & 1)) {
+        if (pass.count != N) {
+            return false;
+        }
+        if constexpr ((kCuts.circuits >> N) & 1) {
+            uint32_t turn = 0;
+            k_tiles(shares, reps, weight_front, front, s_wt, [&](uint32_t wt_k, uint32_t win_k) {
+                if (turn) {
+                    unpack_alt<N, true>(pass.wt, wt_k, pass.win, win_k);
+                    math_alt<N, true>(pass.dst);
+                } else {
+                    unpack_alt<N, false>(pass.wt, wt_k, pass.win, win_k);
+                    math_alt<N, false>(pass.dst);
+                }
+                turn ^= 1;
+            });
+        } else {
+            k_tiles(shares, reps, weight_front, front, s_wt, [&](uint32_t wt_k, uint32_t win_k) {
+                unpack_alt<N, false>(pass.wt, wt_k, pass.win, win_k);
+                math_alt<N, false>(pass.dst);
+            });
+        }
+        return true;
+    } else {
+        return false;
+    }
+}
+
+// The K tiles of a pass. L: the cells of the cuts' largest pass.
+template <uint32_t L>
+ALWI void pass_k_tiles(
+    const Pass<L>& pass, bool shares, uint32_t reps, uint32_t weight_front, uint32_t front, uint32_t s_wt) {
+    static_assert(
+        conv2d_cells::kMinTrailCells == 3 && conv2d_cells::kMaxPassCells == 8,
+        "the whole passes below are those of 3 to 8 cells");
+    if (pass.walk != WalkKind::Table && (whole_pass<3, L>(pass, shares, reps, weight_front, front, s_wt) ||
+                                         whole_pass<4, L>(pass, shares, reps, weight_front, front, s_wt) ||
+                                         whole_pass<5, L>(pass, shares, reps, weight_front, front, s_wt) ||
+                                         whole_pass<6, L>(pass, shares, reps, weight_front, front, s_wt) ||
+                                         whole_pass<7, L>(pass, shares, reps, weight_front, front, s_wt) ||
+                                         whole_pass<8, L>(pass, shares, reps, weight_front, front, s_wt))) {
+        return;
+    }
+    k_tiles(shares, reps, weight_front, front, s_wt, [&](uint32_t wt_k, uint32_t win_k) {
+        unpack_k<L>(pass.count, pass.fresh_wt, pass.fresh_win, pass.wt, wt_k, pass.win, win_k);
+        math_k<L>(pass.count, pass.clr_ab, pass.clr_b, pass.dst);
+    });
+}
+}  // namespace cells
+
+void kernel_main() {
+    constexpr uint32_t C = get_arg(args::compute_threads);
+    constexpr uint32_t row_entries = get_arg(args::row_entries);
+    constexpr uint32_t entry_tiles = get_arg(args::entry_tiles);
+    constexpr uint32_t K_t = get_arg(args::k_tiles);
+    static_assert(row_entries == 1 && K_t == entry_tiles, "one entry a tile-row: the tile-row's whole window");
+    constexpr uint32_t N_b = get_arg(args::n_block_tiles);
+    static_assert(get_arg(args::n_tiles) == N_b, "the cluster packs whole tile-rows of the output in place");
+    static_assert(N_b >= 2 && N_b <= conv2d_cells::kMaxColumns, "the walks are worked out for these channel tiles");
+    constexpr uint32_t activation = get_arg(args::activation);
+    static_assert(activation <= ACT_RELU, "unknown activation code");
+    constexpr uint32_t tag_threads = get_arg(args::tag_threads);
+#if defined(CONV2D_SPLIT_K) || defined(CONV2D_SPLIT_W) || defined(CONV2D_TAPS) || defined(CONV2D_OUT_SHADOW) || \
+    defined(CONV2D_OUT_UNIT)
+    static_assert(false, "a window in place: a unit-stride 1x1 window, the output's shard blocked by the NEOs' runs");
+#endif
+    constexpr uint32_t T = K_t * N_b;
+    constexpr uint32_t window_ring_rows = get_arg(args::window_ring_rows);  // cb_window_rows: the shard's tile-rows
+    // From a tile-row's entry to the next in the shard, in L1 rows one tile wide: 32 sticks of entry_tiles tiles.
+    constexpr uint32_t tile_row_step = 32 * entry_tiles;
+    // The dealing (conv2d_cell_runs.hpp): a NEO's run of the cluster's cells, its block of the borrowed output shard,
+    // cut into max_passes passes (the host's count) of at most L cells.
+    constexpr uint32_t run_cells = get_arg(args::neo_run_tiles);
+    static_assert(window_ring_rows * N_b == C * run_cells, "a full cluster's cells are one run for each NEO");
+    static_assert(C <= cells::kNeos, "the cuts are worked out for the cluster's NEOs");
+    static_assert(run_cells == cells::kRunCells && N_b == cells::kColumns, "the cuts are of this run");
+    static_assert(cells::kCuts.found, "every NEO's run must have a cut into passes: the plan rule checks it");
+    constexpr uint32_t max_passes = cells::kCuts.passes;
+    static_assert(max_passes == get_arg(args::cell_passes), "the host's cut of a run has other passes");
+    constexpr uint32_t L = cells::kCuts.most;
+    static_assert(L <= compute_kernel_lib::DEST_AUTO_LIMIT, "a pass's accumulators must fit DEST");
+    static_assert(L <= conv2d_cells::kMaxPassCells, "a pass's products are the bits of its eight-bit masks");
+    static_assert(run_cells <= UINT8_MAX + 1, "a tile's place in the run must fit the pass table's eight bits");
+    static_assert(
+        max_passes * sizeof(cells::Pass<L>) <= cells::kPassTableBytes,
+        "the passes' table must stay within its budget of the thread's stack");
+
+    const uint32_t neo = get_my_thread_id();
+    // This NEO's cells: those of its run that the cluster has (window_rows tile-rows of them, 0 on a pad).
+    const conv2d_cells::CellRun run = conv2d_cells::neo_run(neo, run_cells, get_arg(args::window_rows) * N_b);
+    const uint32_t reps = tag_threads ? neo + 1 : 1;
+
+    DataflowBuffer rows(dfb::cb_window_rows);
+    DataflowBuffer weight(dfb::cb_weight);
+    DataflowBuffer out(dfb::cb_out_tiles);
+#ifdef CONV2D_HAS_BIAS
+    DataflowBuffer bias(dfb::cb_bias);
+#endif
+    const uint32_t s_wt = weight.get_consumer_stride_tiles();
+
+    // Matmul maps in0 (the windows) to SrcB and in1 (the weight) to SrcA.
+    compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight, dfb::cb_out_tiles);
+    // The packer aims at the output for the whole kernel: every pack is an output tile.
+    pack_reconfig_data_format(dfb::cb_out_tiles);
+    pack_init(dfb::cb_out_tiles);
+    if constexpr (activation == ACT_RELU) {
+        out_relu(true);  // the packer's ReLU, never turned off
+    }
+    // The product is set up once for the kernel, on the unpackers' formats of the startup above: nothing between two
+    // passes changes it (the bias broadcast runs under it).
+    mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
+#ifdef CONV2D_HAS_BIAS
+    mm_tilize_in0_bcast_row_init(dfb::cb_window_rows, dfb::cb_weight, dfb::cb_bias);
+#endif
+
+    // The passes of this NEO's cells, worked out before the shard is waited for: of each pass of its cut the cells
+    // its run has, in the walk's order. A pass with all its cells keeps its walk's kind.
+    const conv2d_cells::RunCut& cut = cells::cut_of(neo);
+    cells::Pass<L> passes[max_passes];
+    uint32_t num_passes = 0;
+    for (uint32_t u = 0; u < cut.passes; ++u) {
+        const conv2d_cells::PassCells& cells_u = cut.pass[u];
+        cells::Pass<L>& pass = passes[num_passes];
+        uint32_t fresh_wt = 0, fresh_win = 0, clr_ab = 0, clr_b = 0;
+        uint32_t last_row = ~0u, last_col = ~0u;
+        // The pass's accumulators by channel tile: the cells of each, then the first accumulator of each.
+        for (uint32_t c = 0; c < conv2d_cells::kMaxColumns; ++c) {
+            pass.col_cells[c] = 0;
+        }
+        for (uint32_t j = 0; j < cells_u.count; ++j) {
+            if (cells_u.cell[j] < run.count) {
+                ++pass.col_cells[(run.first + cells_u.cell[j]) % N_b];
+            }
+        }
+        uint8_t next_dst[conv2d_cells::kMaxColumns];
+        for (uint32_t c = 0, at = 0; c < conv2d_cells::kMaxColumns; ++c) {
+            pass.col_dst[c] = next_dst[c] = at;
+            at += pass.col_cells[c];
+        }
+        uint32_t count = 0;
+        for (uint32_t j = 0; j < cells_u.count; ++j) {
+            const uint32_t place = cells_u.cell[j];  // the cell's place in the run
+            if (place >= run.count) {
+                continue;
+            }
+            const uint32_t e = run.first + place;  // the cell in the cluster
+            const uint32_t r = e / N_b;
+            const uint32_t c = e - r * N_b;
+            pass.win[count] = r * tile_row_step;
+            pass.wt[count] = c * s_wt;
+            pass.dst[count] = next_dst[c]++;
+            pass.out[count] = place;
+            fresh_wt |= (c != last_col ? 1u : 0u) << count;
+            fresh_win |= (r != last_row ? 1u : 0u) << count;
+            last_row = r;
+            last_col = c;
+            ++count;
+        }
+        if (count == 0) {
+            continue;
+        }
+        for (uint32_t j = count; j < L; ++j) {
+            pass.win[j] = pass.wt[j] = 0;
+            pass.dst[j] = pass.out[j] = 0;
+        }
+        for (uint32_t j = 0; j < count; ++j) {
+            const uint32_t next_wt = j + 1 < count ? (fresh_wt >> (j + 1)) & 1 : 1;
+            const uint32_t next_win = j + 1 < count ? (fresh_win >> (j + 1)) & 1 : 1;
+            clr_ab |= (next_wt & next_win) << j;
+            clr_b |= next_win << j;
+        }
+        pass.walk = count != cells_u.count                             ? cells::WalkKind::Table
+                    : cells_u.kind == conv2d_cells::PieceKind::Circuit ? cells::WalkKind::Circuit
+                                                                       : cells::WalkKind::Trail;
+        pass.count = count;
+        pass.fresh_wt = fresh_wt;
+        pass.fresh_win = fresh_win;
+        pass.clr_ab = clr_ab;
+        pass.clr_b = clr_b;
+        ++num_passes;
+    }
+
+    // The cluster's shard, once: the ring's cursor does not move before the pop at the kernel's end, so the first
+    // tile-row's place in it and the weight ring's front are taken once.
+    rows.wait_front(window_ring_rows);
+    const uint32_t front = mm_tilize_in0_front_row(dfb::cb_window_rows);
+    const uint32_t weight_front = mm_tilize_in0_in1_front(dfb::cb_weight);
+    if (num_passes != 0) {
+        out.reserve_back(run_cells);  // this NEO's block of the borrowed output shard: its run
+    }
+    for (uint32_t u = 0; u < num_passes; ++u) {
+#ifdef CONV2D_HAS_BIAS
+        if (u == 0) {
+            bias.wait_front(N_b);
+        }
+#endif
+        const cells::Pass<L>& pass = passes[u];
+        const uint32_t count = pass.count;
+        tile_regs_acquire();
+#ifdef CONV2D_HAS_BIAS
+        // The bias row broadcast down the 32 rows of every accumulator, its own channel tile's: an exact copy, onto
+        // which the product adds. A channel tile's accumulators share one load of its bias, and the product's set-up
+        // stays as it is: the window's unpacker reads the bias in between.
+        mm_tilize_in0_bcast_row_begin(dfb::cb_bias);
+        for (uint32_t c = 0; c < N_b; ++c) {
+            if (pass.col_cells[c] != 0) {
+                mm_tilize_in0_bcast_row(dfb::cb_bias, c, pass.col_dst[c], 1, pass.col_cells[c]);
+            }
+        }
+        mm_tilize_in0_bcast_row_end(dfb::cb_window_rows);
+#endif
+        cells::pass_k_tiles<L>(pass, u == 0, reps, weight_front, front, s_wt);
+        tile_regs_commit();
+        // the borrowed output shard: every tile of the pass at its place in this NEO's block
+        tile_regs_wait();
+        for (uint32_t j = 0; j < count; ++j) {
+            pack_tile<true>(pass.dst[j], dfb::cb_out_tiles, pass.out[j]);
+        }
+        tile_regs_release();
+    }
+    if (num_passes != 0) {
+        out.push_back(run_cells);
+    }
+    // A NEO without a cell (a pad, which only receives the wave; a NEO whose run the cluster's tile-rows do not reach)
+    // waits for the resident rings like any other and frees them below.
+    if (num_passes == 0) {
+        weight.wait_front(T);
+#ifdef CONV2D_HAS_BIAS
+        bias.wait_front(N_b);
+#endif
+        // Nothing unpacks these entries here: dummy_unpack orders each pop after its wait (TEN-4746: a pop that
+        // follows its wait with no unpack of the buffer in between may retire tiles the wait has not seen land).
+        dummy_unpack(dfb::cb_weight);
+#ifdef CONV2D_HAS_BIAS
+        dummy_unpack(dfb::cb_bias);
+#endif
+        dummy_unpack(dfb::cb_window_rows);  // the shard's ring, waited for at the top
+    }
+    weight.pop_front(T);
+#ifdef CONV2D_HAS_BIAS
+    bias.pop_front(N_b);
+#endif
+    rows.pop_front(window_ring_rows);
+}
+#elif defined(CONV2D_MB2_ONE)
 // --- The fused two-tile-row unit for a window of ONE cb_window_rows entry a tile-row (CONV2D_MB2_ONE:
 // a 1x1 window, or DENSE: entry_tiles == K_t) ---
 // The unit's two entries (tile-row 0's and tile-row 1's whole windows, pushed in that order by the reader's own loop)
@@ -555,6 +1000,7 @@ void kernel_main() {
     static_assert(get_arg(args::n_tiles) == N_b, "the cluster packs whole tile-rows of the output in place");
     constexpr uint32_t neo_rows = get_arg(args::neo_tile_rows);  // a NEO's run of the cluster's tile-rows
     constexpr uint32_t run_tiles = neo_rows * N_b;               // its block of the borrowed output shard
+    static_assert(run_tiles == get_arg(args::neo_run_tiles), "the writer takes the same block for a NEO's run");
 #else
     constexpr uint32_t blk = M_b * N_sub;  // a subblock's accumulators: (i, d) at DEST tile i * N_sub + d
     static_assert(blk <= compute_kernel_lib::DEST_AUTO_LIMIT, "a subblock's 2 x N_sub accumulators must fit DEST");
