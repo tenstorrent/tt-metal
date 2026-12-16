@@ -3,7 +3,8 @@
 
 """calculate_unary_power_iterative (``power_iterative_tile``), runtime and compile-time exponents, bit-exact
 against a golden that repeats the kernel's multiply order. With a trailing reciprocal (pow_bw's negative-exponent
-sequence) the reciprocal must still see ADDR_MOD_6 at its dest += 2 invariant, which the power kernel restores."""
+sequence) the reciprocal must still see ADDR_MOD_6 at its dest += 2 invariant, which the power kernel restores.
+"""
 
 from dataclasses import dataclass
 
@@ -68,7 +69,9 @@ class POWER_THEN_RECIP(TemplateParameter):
     power_then_recip: bool = False
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr bool POWER_THEN_RECIP = {str(self.power_then_recip).lower()};"
+        return (
+            f"constexpr bool POWER_THEN_RECIP = {str(self.power_then_recip).lower()};"
+        )
 
 
 # Distinct per-row bases in +-[0.5, 2): x**31 stays normal, so SFPU and host fp32 multiplies agree.

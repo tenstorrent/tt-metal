@@ -91,7 +91,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // recip_tile_init(); recip_tile(): the reciprocal stores through ADDR_MOD_6 without reprogramming it, so it
         // runs correctly only if the power left ADDR_MOD_6 at its dest += 2 invariant.
         SFPU_UNARY_INIT_FN(reciprocal, sfpu::recip_init, (APPROX_MODE, is_fp32_dest_acc_en));
-        SFPU_UNARY_CALL(dest_sync, is_fp32_dest_acc_en, calculate_reciprocal, (APPROX_MODE, is_fp32_dest_acc_en, 8 /* ITERATIONS */), DST_INDEX, VectorMode::RC);
+        SFPU_UNARY_CALL(
+            dest_sync, is_fp32_dest_acc_en, calculate_reciprocal, (APPROX_MODE, is_fp32_dest_acc_en, 8 /* ITERATIONS */), DST_INDEX, VectorMode::RC);
     }
 
     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
