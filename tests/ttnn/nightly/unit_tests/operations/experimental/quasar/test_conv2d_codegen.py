@@ -272,6 +272,7 @@ def resnet_call(
     n=16,
     *,
     layout=ttnn.ROW_MAJOR_LAYOUT,
+    weight_scale=1.0,
     seed=0,
     **config,
 ):
@@ -279,9 +280,10 @@ def resnet_call(
     16): a bfloat16 input `[1, 1, N*H*W, C_in]` height-sharded in L1, bfloat16 weight and bias on the host, the
     model's `Conv2dConfig` (with a ReLU for the convolutions inside a block, without one for a downsample or the
     1x1 that widens a block) and its compute config (LoFi, approximation on, a 16-bit accumulator).
-    `config` overrides fields of the `Conv2dConfig`. Returns `(arguments, input, weight, bias)`, the last three as
-    torch tensors. The call frees its input (`deallocate_activation`): build it anew for every call."""
-    x, weight, bias = random_values(n, h, w, c_in, c_out, kernel, seed=seed)
+    `config` overrides fields of the `Conv2dConfig`; `weight_scale` scales the weight's values (the bias stays
+    standard normal). Returns `(arguments, input, weight, bias)`, the last three as torch tensors. The call frees its
+    input (`deallocate_activation`): build it anew for every call."""
+    x, weight, bias = random_values(n, h, w, c_in, c_out, kernel, weight_scale=weight_scale, seed=seed)
     fields = dict(
         weights_dtype=ttnn.bfloat16,
         activation=None if activation is None else ttnn.UnaryWithParam(getattr(ttnn.UnaryOpType, activation.upper())),
@@ -462,6 +464,9 @@ GRID_CASES = {
         lambda device, seed=0: yolo_call(device, 8, 68, 256, 128, 1, weight_scale=CELLS_WEIGHT_SCALE, seed=seed),
         "Base",
     ),
+    # A strided 1x1 window, gathered into a block of the cluster's tile-rows, its cells dealt by channel tiles: nine
+    # tile-rows a cluster in groups of four and of five, a strip of two channel tiles a NEO;
+    "cells_1x1s2_64_256_48": (_resnet(48, 48, 64, 256, (1, 1), (2, 2), activation=None, n=1), "Base"),
     # and with a 32-bit accumulator, where a pass holds four cells: seven cells a NEO, three for the last one.
     "cells_1x1_512_128_8x52_fp32": (
         lambda device, seed=0: yolo_call(
@@ -491,7 +496,16 @@ SHAPE_CASES = {
     "inplace_1x1_128_64_8x12": (lambda device, seed=0: yolo_call(device, 8, 12, 128, 64, 1, seed=seed), "Base"),
     # A 1x1 window in place that deals cells, thirteen a NEO, on 31 clusters: the last cluster holds two of the 392
     # tile-rows, eight cells for its first NEO, none for the other three.
-    "cells_1x1_256_128_112": (_yolo(112, 256, 128, 1), "Base"),
+    "cells_1x1_256_128_112": (
+        lambda device, seed=0: yolo_call(device, 112, 112, 256, 128, 1, weight_scale=CELLS_WEIGHT_SCALE, seed=seed),
+        "Base",
+    ),
+    # A strided 1x1 window gathered into a block, its cells dealt by channel tiles, five tile-rows a cluster in one
+    # group: the last of the twenty clusters holds three of the 98 tile-rows, so its passes lack some of their cells.
+    "cells_1x1s2_128_256_28_b16": (
+        _resnet(28, 28, 128, 256, (1, 1), (2, 2), activation=None, weight_scale=CELLS_WEIGHT_SCALE),
+        "Base",
+    ),
     # NEO_CHANNELS dealing single tile-rows, three a cluster: a last cluster of one tile-row, idle cores in the
     # group's box, two pass groups a NEO.
     "neo_channels_3_rows_512": (_yolo(40, 64, 512, 1, width=68), "NeoChannels"),
@@ -751,6 +765,20 @@ def test_route_leaves_every_call_to_native_off_quasar(device, expect_error):
 # routed calls (PCC 0.99975, relative RMS 0.022), tighter than the models' own op tests ask (0.99 and 0.98).
 MIN_PCC = 0.999
 MAX_RELATIVE_RMS = 0.05
+# The tile-rows of the last cluster of the cases that are there for it. Among the whole output's tiles one wrong tile
+# of that cluster is within the limits, so its tile-rows, the output's last, are compared on their own too.
+LAST_CLUSTER_TILE_ROWS = {"cells_1x1_256_128_112": 2, "cells_1x1s2_128_256_28_b16": 3}
+
+
+def assert_convolution(name, got, expected):
+    """A routed call's output `[1, 1, positions, C_out]` against torch at the models' limits; that of a case of
+    LAST_CLUSTER_TILE_ROWS over its last cluster's tile-rows alone as well."""
+    parts = [slice(None)]
+    if name in LAST_CLUSTER_TILE_ROWS:
+        parts.append(slice(-LAST_CLUSTER_TILE_ROWS[name] * TILE, None))
+    for part in parts:
+        assert pcc(got[:, :, part], expected[:, :, part]) >= MIN_PCC, part
+        assert relative_rms(got[:, :, part], expected[:, :, part]) <= MAX_RELATIVE_RMS, part
 
 
 def _output_dims(arguments):
@@ -774,9 +802,7 @@ def test_routed_call_gives_the_convolution(device, name):
     assert prepared_bias.storage_type() == ttnn.StorageType.DEVICE
     got = ttnn.to_torch(first)
     expected = expected_of(arguments, x, weight, bias)
-    got = got.double().reshape(expected.shape)
-    assert pcc(got, expected) >= MIN_PCC
-    assert relative_rms(got, expected) <= MAX_RELATIVE_RMS
+    assert_convolution(name, got.double().reshape(expected.shape), expected)
     again_arguments, *_ = build(name, device)
     again = ttnn.experimental.quasar.conv2d(**again_arguments)[0]
     assert again.memory_config() == first.memory_config()
@@ -793,6 +819,7 @@ CACHE_CASES = [
     "yolov8l_1x1_768_128_80",  # the base design with its window in place: the ring is the new input's shard
     "spans_4x4_16_64_12x115",  # the base design's TAPS with spans
     "cells_1x1_256_128_112",  # and dealing cells
+    "cells_1x1s2_128_256_28_b16",  # a gathered block: the gather's ring and the output's blocks again
     "resnet50_layer2_conv2_full",
     "slots_3x3_32_256_28",
     "resnet50_layer3_conv1_b16",
@@ -816,9 +843,7 @@ def test_cache_hit_binds_the_new_tensors(device, name):
     out, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
     assert device.num_program_cache_entries() == entries
     expected = expected_of(arguments, x, weight, bias)
-    got = ttnn.to_torch(out).double().reshape(expected.shape)
-    assert pcc(got, expected) >= MIN_PCC
-    assert relative_rms(got, expected) <= MAX_RELATIVE_RMS
+    assert_convolution(name, ttnn.to_torch(out).double().reshape(expected.shape), expected)
     for t in (first, *first_prepared, out, *prepared):
         ttnn.deallocate(t)
 
@@ -1035,7 +1060,7 @@ EXPECTED_PLANS = {
     },
     "resnet50_layer2_downsample_b16": {
         "design": "Plan",
-        "g_m": 25,
+        "g_m": 31,
         "g_n": 1,
         "rounds_per_group": 2,
         "m_b": 2,
@@ -1045,6 +1070,9 @@ EXPECTED_PLANS = {
         "host_upload": "",
         "in_shard_rows": 1568,
         "window_in_place": False,
+        "group_rows": 13,
+        "pass_rows": 4,
+        "n_sub": 2,
     },
     "yolov8l_1x1_320_128_160": {
         "design": "Plan",
@@ -2017,6 +2045,38 @@ EXPECTED_PLANS = {
         "group_rows": 28,
         "pass_rows": 2,
         "n_sub": 3,
+    },
+    "cells_1x1s2_64_256_48": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 1152,
+        "window_in_place": False,
+        "group_rows": 9,
+        "pass_rows": 4,
+        "n_sub": 2,
+    },
+    "cells_1x1s2_128_256_28_b16": {
+        "design": "Plan",
+        "g_m": 20,
+        "g_n": 1,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 392,
+        "window_in_place": False,
+        "group_rows": 5,
+        "pass_rows": 4,
+        "n_sub": 2,
     },
     "cells_1x1_256_128_8x68": {
         "design": "Plan",

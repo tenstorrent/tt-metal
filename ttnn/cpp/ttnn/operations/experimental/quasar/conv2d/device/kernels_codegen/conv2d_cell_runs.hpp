@@ -3,10 +3,12 @@
 
 #pragma once
 
-// conv2d, the base design with its window in place, dealing cells: how a cluster's output tiles are dealt to its NEOs,
-// a NEO's tiles to its passes, and in which order a pass takes its tiles. One definition for the host (the plan rule,
-// conv2d_codegen_plan.cpp, and the program factory, conv2d_codegen_program_factory.cpp) and for the cluster's kernels
-// (conv2d_compute.cpp, conv2d_writer.cpp), which must agree on every tile.
+// conv2d, the base design with its window in one block (in place, or gathered), dealing cells: how a cluster's output
+// tiles are dealt to its NEOs, a NEO's tiles to its passes, and in which order a pass takes its tiles. One definition
+// for the host (the plan rule, conv2d_codegen_plan.cpp, and the program factory, conv2d_codegen_program_factory.cpp)
+// and for the cluster's kernels that take a rule from here (conv2d_compute.cpp, conv2d_reader.cpp), which must agree
+// on every tile. The writer hart (conv2d_writer.cpp) only returns the credits of the NEOs' blocks, which it counts
+// from the block's tiles (neo_run_tiles, or a NEO's channel tiles of one tile-row).
 //
 // A cell is one output tile: (tile-row, channel tile) of the cluster, cell e = tile-row * n_b + channel tile, which is
 // also the tile's place in the cluster's shard of the output.
@@ -30,6 +32,8 @@
 //   With the tile-rows and the channel tiles as the two sides of a graph and the cells as its edges, a walk is a path
 //   that takes every edge once: the cells must be connected, and a trail has one tile-row and one channel tile with
 //   an odd number of the pass's cells, a circuit none.
+// - A gathered block's cells are dealt by channel tiles instead (group_rows below): a NEO takes whole strips on every
+//   tile-row, and the cells of a strip on a group of the block's tile-rows are cut as a run of their own.
 // - run_cut finds a cut of the run's cells on each strip into such passes, as few as DEST allows or one more. Where
 //   it finds none the run is not dealt this way (the plan rule's check, the kernel's static_assert).
 //   A largest pass is the run's first.
@@ -46,7 +50,8 @@ constexpr uint32_t kMaxPassCells = 8;
 constexpr uint32_t kMaxRunPasses = 8;
 // The most cells of a run: a cell a bit of the search's 64-bit sets.
 constexpr uint32_t kMaxRunCells = kMaxRunPasses * kMaxPassCells;
-// The most channel tiles of a cluster, and those of a strip, which a pass's cells lie on.
+// The most channel tiles of a cluster whose cells are dealt in row-major runs, and those of a strip, which a pass's
+// cells lie on.
 constexpr uint32_t kMaxColumns = 4;
 constexpr uint32_t kStripColumns = 2;
 // The fewest cells of a pass: a trail's (a circuit has four or more).
@@ -63,6 +68,25 @@ constexpr uint32_t kMaxSearchSteps = 96;
 constexpr uint32_t kMaxPassSets = 256;
 
 // A run of consecutive cells: its first cell within what it is a part of, and its length.
+// A gathered block of a cluster's tile-rows (the host's Plan::window_gathered) lies in groups, one for each gather
+// thread that fills one, in the ring's order: groups of kGroupRows tile-rows, the last one with what is left. A NEO
+// takes a C-th of the cluster's strips of channel tiles on every group, and a strip's cells on a group are cut into
+// passes as a run of a cluster of one strip is.
+constexpr uint32_t kGroupRows = 4;
+constexpr uint32_t block_groups(uint32_t block_rows, uint32_t threads) {
+    const uint32_t groups = block_rows / kGroupRows;
+    return groups < 1 ? 1 : groups > threads ? threads : groups;
+}
+constexpr uint32_t group_first(uint32_t group) { return group * kGroupRows; }
+constexpr uint32_t group_rows(uint32_t group, uint32_t block_rows, uint32_t threads) {
+    const uint32_t groups = block_groups(block_rows, threads);
+    return group >= groups ? 0 : group + 1 < groups ? kGroupRows : block_rows - group_first(group);
+}
+// The entries of a thread's share of the block's ring: the largest group's tile-rows.
+constexpr uint32_t group_depth(uint32_t block_rows, uint32_t threads) {
+    return group_rows(block_groups(block_rows, threads) - 1, block_rows, threads);
+}
+
 struct CellRun {
     uint32_t first;
     uint32_t count;
