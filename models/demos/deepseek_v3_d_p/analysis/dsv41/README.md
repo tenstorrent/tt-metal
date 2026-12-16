@@ -1,7 +1,9 @@
 # DeepSeek V4.1 Flash prefill on one Blackhole Galaxy
 
-**Test one-stage SP16 × TP2 first for 5,120-token requests.** At 131,072
-prior tokens its partial device service is 25.57 ms. Two SP16 × TP1 stages
+**Test one-stage TP1 and TP2 together for 5,120-token requests.** At 131,072
+prior tokens TP2 leads at 25.57 ms of partial device service. TP1 wins
+when effective fabric bandwidth halves. See [ranking sensitivity](uncertainty.md),
+[historical fits](residuals.md) and [mixed requests](requests.md). Two SP16 × TP1 stages
 split before L10 could sustain a 24.71 ms interval, but need 47.32 ms for
 the first request. Only pursue that split for sustained independent work
 if the latency budget permits it. An extra 0.86 ms per interval relative
@@ -113,7 +115,7 @@ and request-to-handoff wall latency are unknown.
 
 Before choosing, verify weight and cache allocations, per-lane outputs,
 cache aliases and acknowledgements with the same checkpoint and precision.
-Measure DJ, one-stage TP2 and L10 TP1 at 5,120 + 131,072 with one then two
+Measure DJ, one-stage TP1 and TP2, and L10 TP1 at 5,120 + 131,072 with one then two
 active slots. Capture stage times inside complete warm runs, transfer and
 blocked waits, hot expert loads, first handoff and steady retire intervals.
 For a packed-heavy deployment repeat at the deep packed shape with eight
