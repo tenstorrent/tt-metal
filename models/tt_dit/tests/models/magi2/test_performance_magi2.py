@@ -30,6 +30,7 @@ from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     PROMPT,
     SEED,
     check_frames,
+    log_dram,
     output_dir,
     write_video,
 )
@@ -206,6 +207,9 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
         result = pipe(prompt, seed=SEED)
         run_s = sum(pipe.timings[k] for k in RUN_PARTS)
         logger.info(f"FULL RUN {tag} clip {clip} {json.dumps({'run_s': run_s, **pipe.timings})}")
+        log_dram(mesh_device, f"after clip {clip}")
+        if clip == 1:
+            programs = mesh_device.num_program_cache_entries()
         frames = result["video"]
         assert frames.shape == (249, 1088, 1920, 3), frames.shape
         out_dir = output_dir(tmp_path, f"full_size_{tag}_{clip}")
@@ -214,3 +218,4 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
         assert mean >= CLIP_FLOOR, f"clip {clip}: mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
     loads = [k for k in pipe.timings if k.endswith("_load_s")]
     assert not loads, f"the second clip loaded {loads}"
+    assert mesh_device.num_program_cache_entries() == programs, "the second clip made new programs"

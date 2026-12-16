@@ -37,6 +37,7 @@ from .layers_magi2 import (
     hifi4,
     modality_masks,
     sdpa_setup,
+    text_slots,
     to_bf16,
     to_f32,
 )
@@ -212,14 +213,15 @@ class RefinerSequence:
     audio or reference tokens): video tokens reordered into 8x4x4 window blocks, then the text tokens, on the rows of
     a `RefinerWindowLayout`. Holds what only depends on the shape: the row-split modality masks (`masks`), the
     head-split ones and RoPE tables (`head_masks`, `rope`: a shard's rows on every TP device), the attention's block
-    mask, and the local row ranges of the text blocks (`text_rows`, the same on every device)."""
+    mask, and the local row ranges of the text blocks (`text_rows`, the same on every device). The text blocks are
+    those of `text_slots(n_text)` rows, so every prompt of a text bucket has the same shapes."""
 
     def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_text: int,
                  rope_bands: torch.Tensor | None = None):  # fmt: skip
         self.layout, self.video_thw, self.n_text = layout, tuple(video_thw), n_text
         g = RefinerWindowGeometry(self.video_thw, BLOCK_SIZES, RADIUS, n_text)
         self.geometry = g
-        self.rows = RefinerWindowLayout(g, layout.sp, parts=layout.tp)
+        self.rows = RefinerWindowLayout(g, layout.sp, parts=layout.tp, text_blocks=-(-text_slots(n_text) // BLOCK))
         self.n_video, self.n = g.n_video, g.n_tokens
         self.video_order = g.video_order()  # refiner token i (< n_video) -> raster (t, h, w) video index
         tor = self.rows.token_of_row

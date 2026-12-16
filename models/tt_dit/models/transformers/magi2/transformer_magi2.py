@@ -47,12 +47,13 @@ from .layers_magi2 import (
     sdpa_setup,
     sdpa_single_chunk,
     select_rows,
+    text_slots,
     to_bf16,
 )
 from .mhc_mix import mhc_mix, mhc_mix_sk
 from .mhc_stats import PendingStats, coef_consts, mhc_coef, mhc_fincoef, mhc_post_stats, mhc_stats
 from .moe_magi2 import CoreMultiHeadMoE, MultiHeadMoELayer
-from .ops_magi2 import MHCSinkhorn, ring_attention_with_sink, sink_tensor
+from .ops_magi2 import MHCSinkhorn, replicated, ring_attention_with_sink, sink_tensor
 
 HIDDEN, HEAD_DIM, HEADS = 3072, 128, 24
 MHC_STREAMS = 4
@@ -85,8 +86,8 @@ def sdpa_rounded_bound(bound: float) -> float:
 
 
 def _segments(rows: int, logical_n) -> list[tuple[int, int, int]]:
-    """logical_n: one sequence's token count, or (first row, end row, token count) per sequence when several
-    sequences (CFG cond and uncond) share the rows; they never attend to each other."""
+    """logical_n: one sequence's token count (an int or a device tensor), or (first row, end row, token count) per
+    sequence when several sequences (CFG cond and uncond) share the rows; they never attend to each other."""
     return list(logical_n) if isinstance(logical_n, (list, tuple)) else [(0, rows, logical_n)]
 
 
@@ -504,7 +505,8 @@ def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
 class PreviewSequence:
     """Host-side geometry of one preview sequence, as the data proxy packs it (`preview_data_proxy.SingleData`):
     video tokens (T, H, W) in raster order, then audio, then text, padded at the end for the sequence-parallel split.
-    Holds the device RoPE tables and modality masks, which only depend on the shape."""
+    The rows reserve `text_slots(n_text)` text rows, so every prompt of a text bucket has the same rows; the token
+    count reaches the attention as a device tensor (`logical_n`). Holds the device RoPE tables and modality masks."""
 
     def __init__(self, layout: MeshLayout, video_thw: tuple[int, int, int], n_audio: int, n_text: int,
                  rope_bands: torch.Tensor | None = None):  # fmt: skip
@@ -512,7 +514,9 @@ class PreviewSequence:
         self.layout, self.video_thw = layout, video_thw
         self.n_video, self.n_audio, self.n_text = t * h * w, n_audio, n_text
         self.n = self.n_video + n_audio + n_text
-        self.padded = padded_len(self.n, layout.sp)
+        self.padded = padded_len(self.n_video + n_audio + text_slots(n_text), layout.sp)
+        self.logical_n = replicated(torch.tensor([[[[self.n]]]], dtype=torch.int32), layout.mesh_device, ttnn.uint32,
+                                    ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
         audio_ref_t = (n_audio - 1) // 8 + 1  # the proxy's "magic_audio_ref_t"
         coords = torch.cat([
             get_coords(video_thw, video_thw),  # spatial_rope_interpolation "extra": reference grid = own grid
@@ -523,6 +527,9 @@ class PreviewSequence:
         self.rope = PartialRope(self.pad(fourier_rope_table(coords, HEAD_DIM, rope_bands)), HEAD_DIM, layout)
         modality = torch.tensor([0] * self.n_video + [1] * n_audio + [2] * n_text + [-1] * (self.padded - self.n))
         self.masks = modality_masks(modality, layout)
+        # the row-tiles past the video on some device, to the end of the rows (the text bucket's, not the prompt's)
+        local = self.padded // layout.sp
+        self.masks.tail = [(max(0, self.n_video - (layout.sp - 1) * local) // TILE, local // TILE)]
         self.noisy_mask = ttnn.add(self.masks[0], self.masks[1])  # video and audio rows carry the diffusion time
 
     def pad(self, x: torch.Tensor) -> torch.Tensor:
@@ -545,7 +552,7 @@ class PreviewSequencePair:
         sp = first.layout.sp
         self.local = (first.padded // sp, second.padded // sp)
         r0, r1 = self.local
-        self.segments = [(0, r0, first.n), (r0, r0 + r1, second.n)]
+        self.segments = [(0, r0, first.logical_n), (r0, r0 + r1, second.logical_n)]
         cat = lambda a, b: ttnn.concat([a, b], dim=2)  # noqa: E731  (per device: its rows of each)
         fm, sm = first.masks, second.masks
         self.masks = ModalityMasks(cat(a, b) for a, b in zip(fm, sm))
@@ -726,7 +733,7 @@ class Magi2PreviewTransformer(Module):
                 audio_tokens: torch.Tensor, t: float) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """video_tokens [T*H*W, 48], audio_tokens [A, 64] (host, fp32), t the scheduler timestep (0..1000) ->
         velocity (video [T*H*W, 48], audio [A, 64]) fp32 on host."""
-        out = self._run(seq, seq.rows(self._noisy_rows(seq, video_tokens, audio_tokens)), text_rows, t, seq.n)
+        out = self._run(seq, seq.rows(self._noisy_rows(seq, video_tokens, audio_tokens)), text_rows, t, seq.logical_n)
         return self._split(seq, out)
 
     def forward_cfg(self, pair: PreviewSequencePair, text_rows: ttnn.Tensor, video_tokens: torch.Tensor,
@@ -779,9 +786,9 @@ class Magi2PreviewTransformer(Module):
         from ....utils.tracing import Tracer
 
         sig = self._tracer_sig  # holds the sequence itself: an id could be recycled by a new sequence
-        if sig is None or sig[0] is not seq or sig[1:] != (h.shape[2], logical_n):
+        if sig is None or sig[0] is not seq or sig[1] != h.shape[2]:
             self.release_trace()
-            self._tracer_sig = (seq, h.shape[2], logical_n)
+            self._tracer_sig = (seq, h.shape[2])
             return None
         if self._tracer is None:
             self._tracer = Tracer(lambda x: self.block(x, seq.rope, seq.masks, logical_n),

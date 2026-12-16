@@ -3,7 +3,7 @@
 core_caption:Ocean waves crashing against rocks below a white lighthouse on a cliff at sunset, cinematic.
 format_and_structure:A short, continuous live-action coastal shot with a slow, steady push-in camera and no cuts.
 narrative_and_emotional_design:Dramatic but calm. Waves roll in against a rocky shore below a lone lighthouse; the mood is contemplative.
-visual_design:Photorealistic landscape cinematography. A white lighthouse with a red lantern room stands on a dark rocky cliff above the sea. Large waves break against the rocks below, throwing up white spray. Warm orange sunset light from the left, a few scattered clouds, deep blue-green water. Natural, true-to-life colours, moderate contrast.
+visual_design:Photorealistic landscape cinematography. A white lighthouse with a red lantern room stands on a dark rocky cliff above the sea. Large waves break against the rocks below, throwing up white spray. Natural, true-to-life colours, moderate contrast.
 audio_design:Natural ambience only: crashing waves, wind over the cliff, a few distant gull calls. No music, no dialogue.
 
 continuity_requirements:Keep the lighthouse's shape, colours and position constant. | Keep the lighting direction and the time of day constant. | Keep the coastline layout constant.
@@ -17,7 +17,7 @@ reference_type:setting
 label:Cliff Lighthouse
 role:The landmark the camera approaches.
 description:A tall white lighthouse on a rocky cliff above the sea.
-appearance_or_design:White cylindrical tower, red lantern room with a black railing, a small white keeper's house at its base, dark grey rocks around it.
+appearance_or_design:White cylindrical tower, red lantern room with a black railing.
 
 ## reference_bank2
 
@@ -37,8 +37,8 @@ shot_identifier:shot_01_waves
 time_range_seconds:0.0 | 1.0
 scene_reference_identifier:rocky_shore
 shot_caption:Waves crash against the rocks below a white lighthouse on a cliff in warm sunset light.
-camera_lighting_and_composition:Wide shot from the shore; the camera pushes in slowly towards the cliff. Low warm sunlight from the left, long shadows on the rocks, the lighthouse sharp against the sky.
-motion_and_physical_logic:Waves roll in, break on the rocks and throw up spray that falls back; foam drains between the rocks before the next wave. The lighthouse and cliff stay still.
+camera_lighting_and_composition:Wide shot from the shore; the camera pushes in slowly towards the cliff.
+motion_and_physical_logic:Waves roll in, break on the rocks and throw up spray that falls back. The lighthouse and cliff stay still.
 
 reference_identifiers:lighthouse | rocky_shore
 

@@ -21,6 +21,8 @@ import torch
 from loguru import logger
 from PIL import Image
 
+import ttnn
+
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import (
     NEGATIVE_PROMPT,
     Magi2Config,
@@ -98,6 +100,13 @@ def test_build_refiner_cache(mesh_device):
     assert pipe.refiner.cache_exists(cache)
 
 
+def log_dram(mesh_device, what: str) -> None:
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    gib = view.num_banks / 2**30
+    logger.info(f"DRAM {what}: used {view.total_bytes_allocated_per_bank * gib:.2f} GiB per chip, largest free block "
+                f"{view.largest_contiguous_bytes_free_per_bank * gib:.2f}")  # fmt: skip
+
+
 def check_frames(frames: np.ndarray, out_dir: str, prompt: str = PROMPT) -> float:
     """Writes 8 evenly spaced frames and returns their mean CLIP score against the prompt's core caption."""
     from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
@@ -165,13 +174,19 @@ def test_pipeline_magi2_refined(mesh_device, tmp_path):
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(seconds=TEST_SECONDS),
                          text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"), refiner_cache_dir=refiner_cache)  # fmt: skip
-    # three calls on the same pipeline: the models load in the first and stay; the third repeats the first exactly
+    # three calls on the same pipeline: the models load in the first and stay; the second prompt has another length in
+    # the same text bucket (no new programs); the third repeats the first exactly
     results = []
     for prompt in (PROMPT, PROMPT2, PROMPT):
         pipe.timings = {}
         results.append(pipe(prompt, seed=SEED, decode_audio=False))
+        log_dram(mesh_device, f"after call {len(results)}")
         loads = [k for k in pipe.timings if k.endswith("_load_s")]
-        assert not loads or len(results) == 1, f"call {len(results)} loaded {loads}"
+        if len(results) == 1:
+            programs = mesh_device.num_program_cache_entries()
+        else:
+            assert not loads, f"call {len(results)} loaded {loads}"
+            assert mesh_device.num_program_cache_entries() == programs, f"call {len(results)} made new programs"
     first, second, third = results
     assert torch.equal(first["video_latent"], third["video_latent"])
     assert not torch.equal(first["video_latent"], second["video_latent"])

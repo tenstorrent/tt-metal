@@ -30,6 +30,9 @@ from .eltwise_kernel import mask_kcat, norm_apply, patch_rows, rope_apply, row_s
 TILE = 32
 # Sequences are padded so each SP device's rows split into whole tiles over 4 TP devices (the row-split residual).
 ROW_PAD_TP = 4
+# Text rows a DiT sequence reserves for a prompt: the smallest bucket that holds it. Every prompt in a bucket gives the
+# same shapes (the same programs and buffers); 512 and 768 keep the production rows of the usual 400-770 token prompts.
+TEXT_BUCKETS = (256, 512, 768, 1024, 1536, 2048, 4096, 8192)
 # From this many rows per device: the row-split residual, the full-size matmul blockings and the modality-split
 # linears; below it the fused low-precision pre-norms.
 BIG_ROWS = 4096
@@ -331,6 +334,11 @@ class MeshLayout:
 
     def rows_to_torch(self, x: ttnn.Tensor) -> torch.Tensor:
         return tensor.to_torch(x, mesh_axes=[None, None, self.sp_axis, None])
+
+
+def text_slots(n_text: int) -> int:
+    """The text rows reserved for an n_text-token prompt (TEXT_BUCKETS)."""
+    return next((b for b in TEXT_BUCKETS if b >= n_text), TILE * math.ceil(n_text / TILE))
 
 
 def padded_len(n: int, sp: int) -> int:

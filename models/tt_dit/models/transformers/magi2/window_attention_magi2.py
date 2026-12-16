@@ -55,15 +55,17 @@ class RefinerWindowLayout:
     - window rows swapped between shards so each shard has about the same attention work (the shards at the ends of
       the T axis have fewer neighbours);
     - the text blocks spread over their shard at the same local block in each of its `parts` (the row-split layout's
-      TP quarters), so every device holds its text rows at the same local rows (`tail_local`)."""
+      TP quarters), so every device holds its text rows at the same local rows (`tail_local`).
+    `text_blocks` (default: the text's) text blocks are kept, the ones past the text empty: every text length up to
+    `text_blocks` blocks gives the same rows, mask shape and side queries."""
 
-    def __init__(self, geometry: RefinerWindowGeometry, sp: int, parts: int):
+    def __init__(self, geometry: RefinerWindowGeometry, sp: int, parts: int, text_blocks: int | None = None):
         self.geometry, self.sp = geometry, sp
         g = geometry
         B = BLOCK
         assert int(g.block_len.max()) <= B, "one block per window"
-        n_tail_blocks = math.ceil(g.n_tail / B)
-        assert n_tail_blocks > 0, "the refiner sequence has text tokens"
+        n_tail_blocks = text_blocks or math.ceil(g.n_tail / B)
+        assert 0 < g.n_tail <= n_tail_blocks * B, "the refiner sequence has text tokens, in the text blocks"
         n_blocks = g.n_windows + n_tail_blocks
         # a multiple of 8 blocks per shard: whole blocks per TP part
         self.bps = 8 * math.ceil(math.ceil(n_blocks / sp) / 8)
@@ -86,7 +88,9 @@ class RefinerWindowLayout:
         tail0 = g.n_windows
         for j in range(n_tail_blocks):
             start[tail0 + j] = g.n_video + j * B
-            count[tail0 + j] = min(B, g.n_tail - j * B)
+            count[tail0 + j] = max(0, min(B, g.n_tail - j * B))
+        is_text = torch.zeros(sp * self.bps, dtype=torch.bool)
+        is_text[tail0 : tail0 + n_tail_blocks] = True
 
         # text block i to part i % parts, at the same local offset in every part
         s_last = tail0 // self.bps
@@ -99,7 +103,7 @@ class RefinerWindowLayout:
         others = iter(b for b in range(lo, hi) if b < tail0 or b >= tail0 + k)
         perm = torch.arange(sp * self.bps)
         perm[lo:hi] = torch.tensor([target[p] if p in target else next(others) for p in range(lo, hi)])
-        start, count, window_of_block = start[perm], count[perm], window_of_block[perm]
+        start, count, window_of_block, is_text = start[perm], count[perm], window_of_block[perm], is_text[perm]
         self.tail_local = sorted({local[i // parts] for i in range(k)})
         if sp > 1:
             self._balance_shards(g, sp, start, count, window_of_block)
@@ -114,7 +118,7 @@ class RefinerWindowLayout:
         for wi in range(g.n_windows):
             adj_w[wi, g.neighbours(wi)] = True
         real = count > 0
-        is_tail = (window_of_block < 0) & real
+        is_tail = is_text  # the side queries: every text block, empty ones included (fixed side shapes)
         is_video = window_of_block >= 0
         vid = torch.nonzero(is_video).squeeze(1)
         wv = window_of_block[is_video]

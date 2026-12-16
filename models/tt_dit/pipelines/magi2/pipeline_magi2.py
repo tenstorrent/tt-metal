@@ -179,6 +179,7 @@ class Magi2Pipeline:
         self.layout = MeshLayout(mesh_device, ccl, sp_axis=1, tp_axis=0)
         self.preview_cache_dir, self.refiner_cache_dir = preview_cache_dir, refiner_cache_dir
         self.text_encoder = None
+        self.null_text = None  # the negative prompt's encoding, the same for every call
         self.transformer = None
         self.refiner = None
         self.vae = None
@@ -440,6 +441,7 @@ class Magi2Pipeline:
 
         from ...models.audio_vae.oobleck_magi2 import OobleckDecoder
 
+        t0 = time.time()
         d = os.path.join(self.checkpoint_dir, "stable-audio-open-1.0")
         with open(os.path.join(d, "model_config.json")) as f:
             full = json.load(f)
@@ -453,6 +455,7 @@ class Magi2Pipeline:
         state = {k[len(prefix) :]: v.float() for k, v in load_file(os.path.join(d, "model.safetensors")).items()
                  if k.startswith(prefix)}  # fmt: skip
         self.audio_decoder.load_torch_state_dict(state)
+        self.timings["audio_decoder_load_s"] = time.time() - t0
 
     def decode_audio(self, audio_latent: torch.Tensor) -> np.ndarray:
         """(1, A, 64) latent -> float32 (samples, 2) at `audio_sample_rate`, time-stretched by 441 / 512 as
@@ -470,7 +473,11 @@ class Magi2Pipeline:
         [, "audio" float32 (samples, 2), "audio_sample_rate"]}. With `refine` (the production run) the video is the
         refiner's 1920x1088 at twice the preview frame rate and `preview_latent` holds the preview's latent; without,
         the preview's 896x512. Models not loaded yet are loaded and stay loaded for the next call."""
-        text, null_text = self.encode_prompts([prompt, NEGATIVE_PROMPT])
+        if self.null_text is None:
+            text, self.null_text = self.encode_prompts([prompt, NEGATIVE_PROMPT])
+        else:
+            (text,) = self.encode_prompts([prompt])
+        null_text = self.null_text
         if self.transformer is None:
             self.load_transformer()
         latent, audio = self.sample(text, null_text, seed=seed)
