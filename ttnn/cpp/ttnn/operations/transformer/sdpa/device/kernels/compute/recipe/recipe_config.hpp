@@ -63,6 +63,9 @@ constexpr uint32_t k_joint_rows = get_named_compile_time_arg_val("recipe_k_joint
 // CB 9, which then holds two planes per Q tile row). A wrapper with many resident states (the sparse ring's slots) sets
 // a separate step-sized CB, so CB 9 holds one plane per row.
 constexpr uint32_t pv_scratch_cb = get_named_compile_time_arg_val("recipe_pv_scratch_cb");
+// Wormhole: the CB whose L1 holds the unpack and pack threads' block-mask tables (recipe_tail.hpp RecipeRingTables),
+// one 2 KB slice per thread (0: the tables stay in the threads' local memory). The sparse ring on Wormhole sets it.
+constexpr uint32_t ring_tables_cb = get_named_compile_time_arg_val("recipe_ring_tables_cb");
 // QK and PV matmul subblock widths: the largest of 4, 2 and 1 dividing the K chunk and the head dim.
 constexpr uint32_t qk_w = get_named_compile_time_arg_val("recipe_qk_w");
 constexpr uint32_t pv_w = get_named_compile_time_arg_val("recipe_pv_w");

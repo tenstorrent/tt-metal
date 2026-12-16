@@ -28,10 +28,16 @@
 // The recipe step and the normalization reconfigure many times: the LLK Src zero-flag configurator stays out of line.
 #define LLK_ZEROFLAG_OUTLINE 1
 
-#if defined(WATCHER_ENABLED)
+// Watcher builds are size-optimized on every thread but Wormhole's unpack, which keeps its production level: at -Os its
+// stack chain is deeper than the local memory (as ring_joint_sdpa.cpp's).
+#if defined(WATCHER_ENABLED) && !(defined(ARCH_WORMHOLE) && defined(TRISC_UNPACK))
 #pragma GCC optimize("Os")
 #elif defined(TRISC_MATH)
 #pragma GCC optimize("O2")
+#elif defined(ARCH_WORMHOLE) && defined(TRISC_PACK)
+// Wormhole: the 10 s production programs were 16 B over the kernel config buffer at O2. The pack thread builds for size
+// (its stack keeps ~140 B to spare); the unpack thread stays at O2, whose stack chain is shallower than at Os.
+#pragma GCC optimize("Os")
 #endif
 
 #define REDUCE_OP (PoolType::MAX)
@@ -182,8 +188,27 @@ __attribute__((noinline)) void sparse_ring_pooled_step(RecipeAccumulatorState& s
 }
 
 // The state banks' and the step scratch CBs' L1 bases (each thread's own copy of the CB interfaces; set at kernel
-// start).
-uint32_t out_bank_base, sum_bank_base, max_bank_base, max_scratch_base, qk_base, chunk_sum_base, exp_diff_base;
+// start; read by UNPACK and PACK only, so MATH drops them).
+struct SparseRingWrapState {
+    uint32_t out_bank_base, sum_bank_base, max_bank_base, max_scratch_base, qk_base, chunk_sum_base, exp_diff_base;
+};
+// Wormhole unpack (the thread with the least stack to spare; local memory short, recipe_tail.hpp RecipeRingTables): in
+// its stack-scratch slice after the slots' kept blocks (bound at kernel start); elsewhere in local memory.
+constexpr bool unpack_thread() {
+    bool r = false;
+    UNPACK(r = true;)
+    return r;
+}
+constexpr bool kWrapStateInL1 = recipe::wormhole && unpack_thread();
+SparseRingWrapState wrap_state_ldm;
+SparseRingWrapState* wrap_state_l1;
+ALWI SparseRingWrapState& wrap() {
+    if constexpr (kWrapStateInL1) {
+        return *wrap_state_l1;
+    } else {
+        return wrap_state_ldm;
+    }
+}
 
 // This thread's view of `cb` resized to the window; returns the window's first address.
 ALWI uint32_t set_window(uint32_t cb, uint32_t base, uint32_t tile0, uint32_t tiles) {
@@ -211,14 +236,14 @@ ALWI uint32_t cb_base(uint32_t cb) {
 // The state banks and Q of the `n` slots from slot `s`, and the step scratch CBs sized for them (a step's pushes wrap
 // at their ends).
 SPARSE_RING_COLD void point_at_slots(uint32_t s, uint32_t n) {
-    window_cb(out_b, out_bank_base, s * kOutRegionTiles, n * kOutRegionTiles);
-    window_cb(sum_b, sum_bank_base, s * kSumRegionTiles, n * kSumRegionTiles);
-    window_cb(max_a, max_bank_base, s * kSumRegionTiles, n * kSumRegionTiles);
+    window_cb(out_b, wrap().out_bank_base, s * kOutRegionTiles, n * kOutRegionTiles);
+    window_cb(sum_b, wrap().sum_bank_base, s * kSumRegionTiles, n * kSumRegionTiles);
+    window_cb(max_a, wrap().max_bank_base, s * kSumRegionTiles, n * kSumRegionTiles);
     const uint32_t step_rows = (n < stack_slots ? n : stack_slots) * Sq_chunk_t;
-    window_cb(max_b, max_scratch_base, 0, step_rows);
-    window_cb(qk, qk_base, 0, step_rows * Sk_chunk_t);
-    window_cb(sum_a, chunk_sum_base, 0, step_rows);
-    window_cb(exp_max_diff, exp_diff_base, 0, step_rows);
+    window_cb(max_b, wrap().max_scratch_base, 0, step_rows);
+    window_cb(qk, wrap().qk_base, 0, step_rows * Sk_chunk_t);
+    window_cb(sum_a, wrap().chunk_sum_base, 0, step_rows);
+    window_cb(exp_max_diff, wrap().exp_diff_base, 0, step_rows);
     UNPACK({
         auto& iface = get_local_cb_interface(q);
         iface.fifo_rd_ptr = (iface.fifo_limit - iface.fifo_size) + s * q_chunk_tiles * iface.fifo_page_size;
@@ -302,8 +327,8 @@ SPARSE_RING_COLD void normalize_slot(uint32_t slot, bool touched) {
         pack_reconfig_data_format(recip_scratch);
         return;
     }
-    window_cb(out_b, out_bank_base, slot * kOutRegionTiles, kOutRegionTiles);
-    window_cb(sum_b, sum_bank_base, slot * kSumRegionTiles, kSumRegionTiles);
+    window_cb(out_b, wrap().out_bank_base, slot * kOutRegionTiles, kOutRegionTiles);
+    window_cb(sum_b, wrap().sum_bank_base, slot * kSumRegionTiles, kSumRegionTiles);
     // Publish the slot's O and l (at its regions' bases) to the normalization.
     CircularBuffer(out_b).reserve_back(kOutRegionTiles);
     CircularBuffer(sum_b).reserve_back(kSumRegionTiles);
@@ -336,7 +361,17 @@ ALWI bool last_active_ring_iter(uint32_t mask, uint32_t ring_iter) {
 // The plan records, static: the TRISC stacks hold only the step's frame.
 uint32_t plan_copy[kPlanInL1 ? 1 : resident_slots * kRec];
 // Per slot, its kept blocks of the current chunk (the step's row masks), and the slots whose state has seen no key.
+// Wormhole unpack / pack: in the thread's stack-scratch slice after the recipe's block-mask tables (local memory is
+// short, recipe_tail.hpp RecipeRingTables), bound at kernel start.
+#if defined(ARCH_WORMHOLE) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+static_assert(recipe::ring_tables_cb != 0, "the Wormhole sparse ring keeps its tables in the stack-scratch CB");
+static_assert(
+    sizeof(RecipeRingTables) + resident_slots * sizeof(uint32_t) + sizeof(SparseRingWrapState) <= 2048,
+    "one thread's scratch slice");
+uint32_t* slot_blocks;
+#else
 uint32_t slot_blocks[resident_slots];
+#endif
 uint32_t fresh_slots;
 
 // Steps the window of slots [w0, w1) of one head (the stacked chunk starts at slot s <= w0) with their kept blocks
@@ -406,17 +441,24 @@ __attribute__((optimize("Os"))) void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(q, k, qk);
     recipe_mm_init(q, k, true, 1, 1, 1);
+    recipe_ring_tables_bind();
+#if defined(ARCH_WORMHOLE) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+    slot_blocks = reinterpret_cast<uint32_t*>(recipe_ring_tables_l1 + 1);
+#endif
+    if constexpr (kWrapStateInL1) {
+        wrap_state_l1 = reinterpret_cast<SparseRingWrapState*>(slot_blocks + resident_slots);
+    }
     // The reduce scaler and the column identity stay fronted for the whole kernel.
     CircularBuffer(identity_scale).wait_front(1);
     CircularBuffer(col_identity).wait_front(1);
     init_sdpa_streaming_semaphores();
-    out_bank_base = cb_base(out_b);
-    sum_bank_base = cb_base(sum_b);
-    max_bank_base = cb_base(max_a);
-    max_scratch_base = cb_base(max_b);
-    qk_base = cb_base(qk);
-    chunk_sum_base = cb_base(sum_a);
-    exp_diff_base = cb_base(exp_max_diff);
+    wrap().out_bank_base = cb_base(out_b);
+    wrap().sum_bank_base = cb_base(sum_b);
+    wrap().max_bank_base = cb_base(max_a);
+    wrap().max_scratch_base = cb_base(max_b);
+    wrap().qk_base = cb_base(qk);
+    wrap().chunk_sum_base = cb_base(sum_a);
+    wrap().exp_diff_base = cb_base(exp_max_diff);
     [[maybe_unused]] const volatile uint8_t* block_counts = nullptr;
     [[maybe_unused]] uint32_t logical_n = kLogicalN;
     if constexpr (kCountsPage) {

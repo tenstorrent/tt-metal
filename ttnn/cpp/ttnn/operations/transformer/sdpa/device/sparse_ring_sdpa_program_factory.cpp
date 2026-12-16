@@ -1562,6 +1562,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     recipes::set_named_arg(recipe_args, "recipe_ring_mask", 3);
     recipes::set_named_arg(recipe_args, "recipe_ring_block_tiles", block_tiles);
     recipes::set_named_arg(recipe_args, "recipe_kv_hold", 1);
+    // Wormhole: the unpack and pack threads' block-mask tables in slices 0 and 1 of the stack-scratch CB.
+    recipes::set_named_arg(recipe_args, "recipe_ring_tables_cb", cb_stack_scratch);
     recipes::set_named_arg(recipe_args, "recipe_pv_scratch_cb", recipe_ring_cb::pv_scratch);
     recipes::set_named_arg(recipe_args, "recipe_mask", pooled_route ? 1u : 0u);
     recipes::set_named_arg(recipe_args, "recipe_mask_flagged", pooled_route ? 1u : 0u);
@@ -1572,7 +1574,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // The granularity defines of a one-block step (they divide the stacked step's counts too): the stacked step's
     // larger divisors only unroll the helpers further (kernel config buffer).
     compute_kernel.defines = stack_slots == 1 ? recipe_compute.defines : make_recipe_program(1).kernels.front().defines;
-    // Built at O2 to fit the kernel config buffer.
+    // Built at O2 to fit the kernel config buffer (Wormhole's pack thread builds for size: sparse_ring_sdpa.cpp).
     compute_kernel.opt_level = recipes::recipe_opt_level(tt::tt_metal::KernelBuildOptLevel::O2);
     compute_kernel.config = recipe_compute.config;
 

@@ -106,7 +106,6 @@ struct RecipeRingMask {
     uint32_t k_seq_tile0 = 0;  // circular KV: the chunk's first sequence tile
     uint32_t ring_id = 0;      // the K shard's device (sequence frame)
 };
-static RecipeRingMask recipe_ring_mask;
 // Per-call geometry of the sequence frame (recipe::ring_mask == 2), set once by the ring wrapper: the chunk group's Q
 // tiles, the KV region tiles per device and group, the local K tiles (rotation's bound), the logical length in tiles
 // (rotation) and the Q slab's wrap segments (rotation).
@@ -123,23 +122,82 @@ static uint32_t recipe_mask_row0;
 // Block mask (recipe::ring_mask == 3): the valid columns (0-32) of each K tile of the current chunk, set by the
 // wrapper.
 constexpr uint32_t kRecipeRingBlockTableTiles = 64;
-static uint8_t recipe_ring_tile_valid[kRecipeRingBlockTableTiles];
-
 // Block mask rows (recipe::ring_block_tiles): per Q tile row of the chunk, its kept blocks (bit j: K tiles
 // [j * ring_block_tiles, (j + 1) * ring_block_tiles)), set by the wrapper; a row sees tile t's valid columns only if
 // it keeps the tile's block. A row that keeps no block of the chunk is untouched by the fused chunk, and its scores
 // are fully masked on the reduce path. Rows whose state has seen no key yet (recipe_ring_rows_fresh, bit per row:
 // the wrapper zeroed O and l and set the max to the masked value) take the reduce path within the fused chunk (a
 // redo), whose rescale by exp(scale (masked - m)) = 0 wipes the initial state.
+// The fused chunk's groups (bit g) that keep no block of the chunk / have a fresh row (recipe_ring_skip_groups /
+// recipe_ring_fresh_groups, set per chunk), and per group its started row-sum columns (recipe_ring_psum_w: the first
+// computed QK piece's width; 0: none yet).
+#if defined(ARCH_WORMHOLE) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+// Wormhole: a TRISC has 2 KB of local memory, about 1 KB of it the firmware's CB table, and the sparse ring's unpack
+// and pack stack chains (kernel_main > step > fused chunk > LLK, ~530-670 B) do not fit beside these block-mask tables
+// and the chunk's mask state (264 B). With recipe::ring_tables_cb the two threads keep them in their slices of that
+// CB's L1 (bound and zeroed at kernel start by recipe_ring_tables_bind); other builds keep them in local memory, as on
+// Blackhole.
+struct RecipeRingTables {
+    uint8_t tile_valid[kRecipeRingBlockTableTiles];
+    uint32_t row_blocks[32];
+    uint8_t psum_w[32];
+    RecipeRingMask mask;
+    uint32_t rows_fresh;
+    uint32_t skip_groups;
+    uint32_t fresh_groups;
+};
+static RecipeRingTables* recipe_ring_tables_l1;
+static uint8_t recipe_ring_tile_valid_ldm[kRecipeRingBlockTableTiles];
+static uint32_t recipe_ring_row_blocks_ldm[32];
+static uint8_t recipe_ring_psum_w_ldm[32];
+static RecipeRingMask recipe_ring_mask_ldm;
+static uint32_t recipe_ring_rows_fresh_ldm;
+static uint32_t recipe_ring_skip_groups_ldm;
+static uint32_t recipe_ring_fresh_groups_ldm;
+#define RECIPE_RING_TABLE(field, ldm) (recipe::ring_tables_cb != 0 ? recipe_ring_tables_l1->field : ldm)
+#define recipe_ring_tile_valid RECIPE_RING_TABLE(tile_valid, recipe_ring_tile_valid_ldm)
+#define recipe_ring_row_blocks RECIPE_RING_TABLE(row_blocks, recipe_ring_row_blocks_ldm)
+#define recipe_ring_psum_w RECIPE_RING_TABLE(psum_w, recipe_ring_psum_w_ldm)
+#define recipe_ring_mask RECIPE_RING_TABLE(mask, recipe_ring_mask_ldm)
+#define recipe_ring_rows_fresh RECIPE_RING_TABLE(rows_fresh, recipe_ring_rows_fresh_ldm)
+#define recipe_ring_skip_groups RECIPE_RING_TABLE(skip_groups, recipe_ring_skip_groups_ldm)
+#define recipe_ring_fresh_groups RECIPE_RING_TABLE(fresh_groups, recipe_ring_fresh_groups_ldm)
+// The chunk's mask state starts as local memory's would (zero); the wrapper writes the tables before any read.
+ALWI void recipe_ring_tables_reset() {
+    recipe_ring_tables_l1->mask = RecipeRingMask{};
+    recipe_ring_tables_l1->rows_fresh = 0;
+    recipe_ring_tables_l1->skip_groups = 0;
+    recipe_ring_tables_l1->fresh_groups = 0;
+}
+#else
+static uint8_t recipe_ring_tile_valid[kRecipeRingBlockTableTiles];
 static uint32_t recipe_ring_row_blocks[32];
-// K tiles per block (a nonzero divisor in builds without block mask rows).
-constexpr uint32_t kRecipeRingBlockDiv = recipe::ring_block_tiles != 0 ? recipe::ring_block_tiles : 1;
+static uint8_t recipe_ring_psum_w[32];
+static RecipeRingMask recipe_ring_mask;
 static uint32_t recipe_ring_rows_fresh;
-// The fused chunk's groups (bit g) that keep no block of the chunk / have a fresh row (set per chunk).
 static uint32_t recipe_ring_skip_groups;
 static uint32_t recipe_ring_fresh_groups;
-// Per fused-chunk group, its started row-sum columns (the first computed QK piece's width; 0: none yet).
-static uint8_t recipe_ring_psum_w[32];
+#endif
+
+// K tiles per block (a nonzero divisor in builds without block mask rows).
+constexpr uint32_t kRecipeRingBlockDiv = recipe::ring_block_tiles != 0 ? recipe::ring_block_tiles : 1;
+// Binds the unpack and pack threads' block-mask tables (Wormhole sparse ring: their slices, 0 and 1, of
+// recipe::ring_tables_cb's L1); a no-op elsewhere. Called on every thread at kernel start, before any table is written:
+// get_tile_address pairs the unpack thread's mailbox writes with the math and pack threads' reads.
+ALWI void recipe_ring_tables_bind() {
+#if defined(ARCH_WORMHOLE)
+    if constexpr (recipe::ring_tables_cb != 0) {
+        [[maybe_unused]] const uint32_t base = ckernel::get_tile_address(recipe::ring_tables_cb, 0);
+#if defined(TRISC_UNPACK)
+        recipe_ring_tables_l1 = reinterpret_cast<RecipeRingTables*>(base);
+#elif defined(TRISC_PACK)
+        recipe_ring_tables_l1 = reinterpret_cast<RecipeRingTables*>(base + 2048);
+#endif
+        UNPACK(recipe_ring_tables_reset();)
+        PACK(recipe_ring_tables_reset();)
+    }
+#endif
+}
 // The fused chunk's K tiles are all full (no partial block tile): a subblock whose blocks a group keeps runs whole.
 static bool recipe_ring_full_tiles;
 // Ring kernels without block mask rows: the fused chunk's K tiles before the first one masked whole by key padding
