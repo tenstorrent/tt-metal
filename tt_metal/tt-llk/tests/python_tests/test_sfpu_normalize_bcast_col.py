@@ -160,12 +160,12 @@ def run_norm_col(case, is_perf=False, perf_report=None, run_types=None, loop_fac
             F.SFPU_DST_ROUNDING_MODE(),
             F.SIGN_MAGNITUDE_FORMAT(False),
             NORM_COL_LAYOUT(var, layout, int(rt[2:])),
+            F.LOOP_FACTOR(loop_factor),
         ],
         "runtimes": [
             F.TILE_COUNT(len(a_tiles) + 2),
             F.NUM_BLOCKS(num_blocks),
             F.NUM_TILES_IN_BLOCK(num_tiles_in_block),
-            F.LOOP_FACTOR(loop_factor),
             F.NUM_FACES(),
             F.ZERO_POINT(0),
             F.OUT_ZERO_POINT(0),
