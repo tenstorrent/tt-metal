@@ -12,8 +12,12 @@
 - Land: git switch -c ttp/t1991-land origin/ltx-rt (in a separate worktree/branch), cherry-pick one cell commit, `ttp push --detach`, `ttp note "landed: <sha> <cell> <time PST>"`. Then note to sulphur (cells landed only; fl6 stays off until nine seeds), ROWS note, fasth3-box-hours add blx04 t1991 <s> <what>, result.json with `message`.
 
 ## 11:27 PST status
-- LANDED: st5 43af2ee2c2d58c96111b3ab428e2e152ffe78824 (note filed). 
+- LANDED: st5 43af2ee2c2d58c96111b3ab428e2e152ffe78824 (note filed).
 - tx5: land branch ttp/t1991-land-tx5 in worktrees/t1991-land (head b8e76868a126), `ttp checks` running detached t1991chk5 (rc: state/runs/8020/t1991chk5.rc). Next: check CPU rescore line for tx5 in state/runs/7999/progress.md (none yet at 11:26; if none by ~11:50 land and say it is open), `ttp push --detach`, note landed.
 - Chains: c4 = j2 (fl10p4, st6, tree-393ca9623532), c5 = j3 (fl15, tree-8cd2ea22cf38, driver commit 2daeb5dc1efd); both wait for blx04 (one FastH3 job at a time). Rows: data/t1991/out/j2, out/j3; read with tt-project/t1991/rows1991.py.
 - After j2/j3: byte-identity + 0 misses, CPU lines, land each alone (cherry-pick 5313db927fb9 fl10p4, 393ca9623532 st6, 8cd2ea22cf38 fl15), note to sulphur (landed cells only), ROWS note, box-hours for j1/j2/j3, ledger entry for data/t1991, ponytail lane, result.json with message.
 - Times: `date` on this host is UTC; PST = TZ=America/Los_Angeles.
+
+## 11:33 PST status
+- st5 landed 43af2ee2c2d5. tx5: device check passed 11:19 PST (unset==on byte-identical, 0 misses; 6.171/6.158/7.055 s), ttp checks pass on land branch ttp/t1991-land-tx5 (head b8e76868a126, worktrees/t1991-land). Waiting for tx5 CPU rescore line in runs/7999/progress.md, else push at 11:49 PST noting CPU rescore open. Probe: tt-project/t1991/wait-tx5.sh.
+- Next on wake: if CPU line under bar -> do not land, hand back; else `ttp push --detach` in worktrees/t1991-land, note landed, then j2 (fl10p4, st6, c4) and j3 (fl15, c5) when blx04 frees (rows out/j2, out/j3), land each alone, note to sulphur (landed cells only), ROWS note, box-hours, ledger entry for data/t1991, result.json with message.
