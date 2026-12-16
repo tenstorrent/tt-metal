@@ -580,3 +580,12 @@ of CPU each) if the 6 % on seed 42 must be told from seed spread.
 
 Bookkeeping: the box-hours of device jobs a1, b1 and c1 were booked twice; the block titled 20:55 PST above was
 written at about 20:45 PST.
+
+### 07:59 PST 12-16: mouth crops (a look by eye, no measure)
+
+3x crops of the mouth box from the three em4 clips, in em4 as `em4_ref_s42_mouth3x_f120-121.png` and
+`em4_ref_s42_mouth3x_f228-229.png` (README entry added). At the end pose (228-229) the mouth is closed: the mouth
+row of frames 215-242 measures lips, not teeth. In the laugh (120-121) the teeth show in all three clips with the
+same jagged lower edge, changing from one frame to the next, in the authors' code as on the device. Whole-clip
+mouth row (shim.py, k25): device 1.203, the authors' code 1.296; whole-clip sweater 1.450 against 1.577.
+The "3x teeth notches are the same in every arm" line of the spec is task 1936's, about device arms.
