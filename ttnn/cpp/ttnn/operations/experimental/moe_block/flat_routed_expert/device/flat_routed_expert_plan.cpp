@@ -728,7 +728,17 @@ FlatRoutedExpertPlan make_plan(
         const bool kimi_packed = p.hidden == 3584 && p.intermediate == 3072 && p.global_experts == 896 &&
                                  p.experts_per_chip == 56 && p.max_tokens_per_expert == 10240 &&
                                  !cfg.weights_bf8 && grid.x >= 12;
-        const uint32_t cap = kimi_packed ? 38u : kDefaultMaxDownCores;
+        uint32_t cap = kimi_packed ? 38u : kDefaultMaxDownCores;
+        if (p.hidden == 3584 && p.intermediate == 3072) {
+            if (const char* override_cap = std::getenv("MOE_KIMI_DOWN")) {
+                cap = std::atoi(override_cap);
+                TT_FATAL(cap == 38 || cap == 28 || cap == 32, "Unsupported cap {}", cap);
+            }
+            if (const char* h = std::getenv("MOE_KIMI_CHAINS")) {
+                p.down_chains = std::atoi(h);
+                TT_FATAL(p.down_chains >= 2 && p.down_chains <= 8, "down chains");
+            }
+        }
         const uint32_t n = std::min<uint32_t>(cap, p.down_cores.size());
         const uint32_t per = (p.down_output_columns + n - 1) / n;
         p.down_cores.resize(std::min<size_t>(p.down_cores.size(), (p.down_output_columns + per - 1) / per));
@@ -1166,6 +1176,14 @@ FlatRoutedExpertPlan make_plan(
         }
         p.down_weight_region_bytes = region_tiles * p.weight_tile_bytes;
     }
+    log_info(
+        tt::LogOp,
+        "K38 plan H={} I={} E={} max={} grid={}x{} down={} widest={} chains={} gu={} down_bytes={} regions={} "
+        "dn_ring={} hbufs={} mt={} svc={}",
+        p.hidden, p.intermediate, p.experts_per_chip, p.max_tokens_per_expert, grid.x, grid.y, ND, pcd,
+        p.down_chains, p.gate_up_cores.size(), uint64_t(p.down_weight_region_bytes) * p.down_weight_regions_per_bank *
+        p.dram_banks, p.down_weight_regions_per_bank, p.down_weight_ring_experts, p.down_h_buffers,
+        p.row_tiles_per_sub_block, p.gate_up_drisc_stream);
     p.coordinator_cores.push_back(p.down_cores[0]);
 
     // ---- down chains: D_CH chains through the down cores ----
