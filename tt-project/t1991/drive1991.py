@@ -41,6 +41,7 @@ if not PLAN:
     from PIL import Image, ImageChops
 
     from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pme
+    from models.tt_dit.pipelines.minimax_h3 import policy
     from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
     from models.tt_dit.utils.test import ring_params
     from models.tt_dit.utils.video import Audio, export_video_audio_yuv
@@ -57,7 +58,7 @@ WARM0 = int(os.environ.get("T1991_WARM0") or 2)
 SEEDS = (42, 43, 44)
 H, W = 768, 1344
 K = "MINIMAX_H3_"
-DEVICE_STEP = K + "LCM_DEVICE_STEP"  # pme._LCM_DEVICE_STEP_ENV, checked at load
+DEVICE_STEP = K + "LCM_DEVICE_STEP"  # policy.LCM_DEVICE_STEP_ENV, checked at load
 DENSE = {"H3_SOL_DENSE_JOB": "1"}  # serving: a text job of 8 forwards longer than 6 s (h3.py:578-587, 950-951)
 # sampler, forwards [small, full] (one AdaLN schedule a stage), the pipeline's num_inference_steps as serving passes
 # it, and a steady 10 s clip's rough seconds
@@ -502,7 +503,7 @@ def _run(mesh_device):
         )
         pipeline._prepare_transformer()
         ladder = _serve_ladder(pipeline)
-        assert pme._LCM_DEVICE_STEP_ENV == DEVICE_STEP, pme._LCM_DEVICE_STEP_ENV
+        assert policy.LCM_DEVICE_STEP_ENV == DEVICE_STEP, policy.LCM_DEVICE_STEP_ENV
         assert isinstance(pipeline._prompt_reuse, dict) and isinstance(pipeline._keyframe_reuse, dict)
         prompt = (IN / "prompt.txt").read_text().strip() + TAIL
         picture = Image.open(IN / "home.png").convert("RGB")
