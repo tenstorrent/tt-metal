@@ -43,6 +43,7 @@
 #include "combine_zero_gate.hpp"
 #include "combine_pool.hpp"
 #include "combine_formats.hpp"
+#include "lbq_counters.hpp"
 #include "combine_options.hpp"
 #include "../combine_names.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/combine_plan_words.hpp"
@@ -522,6 +523,7 @@ void kernel_main() {
     };
     // one row (one packet with its trailer, the header word at LASTPB) from L1 src to its home's ring (shared: its
     // grant's slot); false: not yet (the ring's layout has not arrived, or the ring is full; shared: no grant yet)
+    uint32_t lbq_slot = 0, lbq_norow = 0, lbq_blocked = 0, lbq_busy = 0, lbq_ho = 0, lbq_wo = 0, lbq_sr = 0;
     auto send_row = [&](uint32_t src) -> bool {
         const uint32_t hdr =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + LASTPB)[combine_formats::kTrailerHeader];
@@ -562,7 +564,9 @@ void kernel_main() {
             const uint32_t packet_bytes = piece_bytes + (p + 1 == row_pieces ? 32 : 0);
             auto* h = hdr_at(home, sent % NH);
             h->to_noc_unicast_write(NocUnicastCommandHeader{dn + p * piece_bytes}, packet_bytes);
+            const uint32_t lbq_s = lbq::now();
             conn.wait_for_empty_write_slot();
+            lbq_slot += lbq::now() - lbq_s;
             conn.send_current_slot_non_blocking(src + p * piece_bytes, packet_bytes, reinterpret_cast<uint32_t>(h));
             ++sent;
             ++unflushed;
@@ -576,11 +580,22 @@ void kernel_main() {
     // packets
     constexpr uint32_t kCreditPollTurns = 8;
     uint32_t turn = 0;
+    uint32_t lbq_t = lbq::now();
+    const uint32_t lbq_t0 = lbq_t;
     while (inj_done < n_inj || returned - ret0 < n_ret || acc_on_ports_more() || lay_pend) {
         bool did = false;
+        bool lbq_avail = false;
+        const uint32_t lbq_i0 = inj_done;
         invalidate_l1_cache();
-        hand_off();
-        write_out();
+        {
+            const uint32_t a = lbq::now();
+            hand_off();
+            const uint32_t b = lbq::now();
+            write_out();
+            const uint32_t c = lbq::now();
+            lbq_ho += b - a;
+            lbq_wo += c - b;
+        }
         const bool credit_turn = ++turn % kCreditPollTurns == 0;
         bool pending = credit_turn && any_ret() != returned;
         if (pending && unflushed < NH) {
@@ -598,12 +613,16 @@ void kernel_main() {
             if (accumulators_on_ports ? j >= hpushed - popped : !cb_pages_available_at_front(cb_inj, j + 1)) {
                 break;
             }
+            lbq_avail = true;
             uint32_t src = get_read_ptr(cb_inj) + j * ISLOT;
             const uint32_t ilim = get_local_cb_interface(cb_inj).fifo_limit;
             if (src >= ilim) {
                 src -= get_local_cb_interface(cb_inj).fifo_size;
             }
-            if (send_row(src)) {  // (else its ring's layout not here yet, or the ring full: the next rows may go)
+            const uint32_t lbq_a = lbq::now();
+            const bool lbq_ok = send_row(src);
+            lbq_sr += lbq::now() - lbq_a;
+            if (lbq_ok) {  // (else its ring's layout not here yet, or the ring full: the next rows may go)
                 sentm |= 1u << j;
                 ++inj_done;
                 did = true;
@@ -619,7 +638,25 @@ void kernel_main() {
         if (!did && pending) {
             give_back(true);
         }
+        const uint32_t lbq_n = lbq::now(), lbq_d = lbq_n - lbq_t;
+        lbq_t = lbq_n;
+        if (inj_done != lbq_i0) {
+            lbq_busy += lbq_d;
+        } else if (inj_done < n_inj && !lbq_avail) {
+            lbq_norow += lbq_d;  // nothing in the injection ring (the hand-off behind)
+        } else if (inj_done < n_inj) {
+            lbq_blocked += lbq_d;  // rows there, none sendable (ring layout / credits / grants)
+        }
     }
+    DeviceTimestampedData("LBQ-PW-SLOTWAIT", lbq_slot);
+    DeviceTimestampedData("LBQ-PW-HANDOFF", lbq_ho);
+    DeviceTimestampedData("LBQ-PW-WRITEOUT", lbq_wo);
+    DeviceTimestampedData("LBQ-PW-SENDROW", lbq_sr);
+    DeviceTimestampedData("LBQ-PW-BUSY", lbq_busy);
+    DeviceTimestampedData("LBQ-PW-NOROW", lbq_norow);
+    DeviceTimestampedData("LBQ-PW-BLOCKED", lbq_blocked);
+    DeviceTimestampedData("LBQ-PW-ROWS", n_inj);
+    DeviceTimestampedData("LBQ-PW-SPAN", lbq_t - lbq_t0);
     flush();
     misc[combine_formats::kMiscReturned] = returned;
     if constexpr (accumulators_on_ports) {

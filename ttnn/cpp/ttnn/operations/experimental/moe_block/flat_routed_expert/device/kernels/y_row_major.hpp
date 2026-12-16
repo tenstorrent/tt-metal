@@ -19,6 +19,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/assert.h"
 #include "expert_schedule.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/routed_experts_combine/device/kernels/dataflow/lbq_counters.hpp"
 #include "flat_accessors.hpp"
 #include "flat_options.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
@@ -86,6 +87,10 @@ struct State<true, in_flight> {
     uint8_t unit_ends_tile[in_flight];               // 1: the unit completes its row tile
     uint32_t tile_rows_issued = 0;                   // rows of the current row tile already issued
     uint32_t units_issued = 0, units_retired = 0;
+    uint32_t lbq_stall = 0, lbq_t = 0, lbq_first = 0, lbq_units = 0;
+    bool lbq_stalled = false;
+    // (the writer's other waits: 1 the down compute has not pushed the next row tile, 2 every unit in flight)
+    uint32_t lbq_wait_kind = 0, lbq_wait_t = 0, lbq_compute = 0, lbq_acks = 0;
     volatile tt_l1_ptr uint32_t* grants;         // grants received (cumulative)
     volatile tt_l1_ptr uint32_t* grants_before;  // grants consumed by earlier calls
 
@@ -132,6 +137,11 @@ struct State<true, in_flight> {
         for (uint32_t d = 0; d < destinations; ++d) {
             grants_before[d] = grants_before[d] + rows_issued[d];
         }
+        DeviceTimestampedData("LBQ-YW-GRANTWAIT", lbq_stall);
+        DeviceTimestampedData("LBQ-YW-COMPUTEWAIT", lbq_compute);
+        DeviceTimestampedData("LBQ-YW-ACKWAIT", lbq_acks);
+        DeviceTimestampedData("LBQ-YW-UNITS", lbq_units);
+        DeviceTimestampedData("LBQ-YW-SPAN", lbq::now() - lbq_first);
     }
 };
 
@@ -193,8 +203,20 @@ struct RowMajorYWriter {
                    cb_pages_available_at_front(out_cb, (issued - retired + 1) * columns);
         };
         if constexpr (hands_off) {  // (a tile partly handed off is ready)
-            if (handoff.units_issued - handoff.units_retired == in_flight ||
-                (handoff.tile_rows_issued == 0 && !tile_ready())) {
+            const uint32_t lbq_kind = handoff.units_issued - handoff.units_retired == in_flight ? 2u
+                                      : (handoff.tile_rows_issued == 0 && !tile_ready())   ? 1u
+                                                                                           : 0u;
+            if (lbq_kind != handoff.lbq_wait_kind) {
+                const uint32_t lbq_n = lbq::now();
+                if (handoff.lbq_wait_kind == 1) {
+                    handoff.lbq_compute += lbq_n - handoff.lbq_wait_t;
+                } else if (handoff.lbq_wait_kind == 2) {
+                    handoff.lbq_acks += lbq_n - handoff.lbq_wait_t;
+                }
+                handoff.lbq_wait_kind = lbq_kind;
+                handoff.lbq_wait_t = lbq_n;
+            }
+            if (lbq_kind != 0) {
                 return false;
             }
         } else if (!tile_ready()) {
@@ -325,8 +347,20 @@ private:
             ++unit_rows[d];
         }
         if (unit_end == state.tile_rows_issued) {
+            if (!state.lbq_stalled) {
+                state.lbq_stalled = true;
+                state.lbq_t = lbq::now();
+            }
             return UnitIssued::None;
         }
+        if (state.lbq_first == 0) {
+            state.lbq_first = lbq::now();
+        }
+        if (state.lbq_stalled) {
+            state.lbq_stall += lbq::now() - state.lbq_t;
+            state.lbq_stalled = false;
+        }
+        ++state.lbq_units;
         // the trailers in flight, this writer's turns: 32 rows of a unit each. Row r's trailer is writer
         // (first_row + r) % W's: one division a unit, then a counter.
         const uint32_t first = state.tile_rows_issued;

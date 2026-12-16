@@ -24,6 +24,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "combine_zero_gate.hpp"
 #include "combine_formats.hpp"
+#include "lbq_counters.hpp"
 #include "../combine_names.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/combine_plan_words.hpp"
 
@@ -82,8 +83,11 @@ void kernel_main() {
         }
         granted = g;
     };
+    uint32_t lbq_w = 0, lbq_f = 0, lbq_o = 0, lbq_t = lbq::now();
+    const uint32_t lbq_t0 = lbq_t;
     while (pushed < n) {
         invalidate_l1_cache();
+        const uint32_t lbq_p0 = pushed, lbq_g0 = granted;
         const uint32_t want = pushed + Q < n ? pushed + Q : n;
         uint32_t g = granted;
         while (g < want && cb_pages_reservable_at_back(cb_inj, g - pushed + 1)) {
@@ -101,7 +105,21 @@ void kernel_main() {
             cb_push_back(cb_inj, 1);
             ++pushed;
         }
+        const uint32_t lbq_n = lbq::now(), lbq_d = lbq_n - lbq_t;
+        lbq_t = lbq_n;
+        if (pushed != lbq_p0 || granted != lbq_g0) {
+            lbq_o += lbq_d;  // (progress)
+        } else if (pushed < granted) {
+            lbq_w += lbq_d;  // granted rows not yet landed by every writer
+        } else {
+            lbq_f += lbq_d;  // the injection ring full: the port writer behind
+        }
     }
+    DeviceTimestampedData("LBQ-PR-WRITERS", lbq_w);
+    DeviceTimestampedData("LBQ-PR-RINGFULL", lbq_f);
+    DeviceTimestampedData("LBQ-PR-PROGRESS", lbq_o);
+    DeviceTimestampedData("LBQ-PR-ROWS", n);
+    DeviceTimestampedData("LBQ-PR-SPAN", lbq_t - lbq_t0);
     misc[combine_formats::kMiscPortHandoffBase] = base + n;
     noc_async_atomic_barrier();
 }
