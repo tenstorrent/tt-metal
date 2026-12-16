@@ -4,7 +4,9 @@
 
 #include <fmt/base.h>
 #include <gtest/gtest.h>
+#include <atomic>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <regex>
 #include <string>
@@ -555,6 +557,65 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<WatcherTestParams>& info) { return info.param.test_name; });
 
 }  // namespace
+
+// The watcher publishes its error before it reaches the catch that checks test mode, so a test can see the error and
+// restore test mode (as teardown does) in between. The watcher must still stop quietly instead of rethrowing, which
+// would terminate the process after the test has passed.
+TEST_F(MeshWatcherFixture, TensixTestWatcherAssertTestModeOffAfterTrip) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+
+    const bool is_quasar = MetalContext::instance().hal().get_arch() == tt::ARCH::QUASAR;
+    if (this->IsSlowDispatch() && !is_quasar) {
+        GTEST_SKIP() << "Slow Dispatch tests only run on Quasar for TENSIX cores";
+    }
+    // DM0/DM1 are reserved on Quasar.
+    const HalProcessorIdentifier processor{
+        HalProgrammableCoreType::TENSIX, HalProcessorClassType::DM, is_quasar ? 2 : 0};
+
+    auto& rtoptions = MetalContext::instance().rtoptions();
+    auto& watcher = *MetalContext::instance().watcher_server();
+    this->RunTestOnDevice(
+        [&](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+            // RunTest waits for the program until the watcher trips, so run it beside the check below.
+            // An exception escaping a std::thread would terminate the process, so carry it back to this thread.
+            std::atomic<bool> runner_done = false;
+            std::exception_ptr runner_error;
+            std::thread runner([&] {
+                try {
+                    RunTest(fixture, mesh_device, processor);
+                } catch (...) {
+                    runner_error = std::current_exception();
+                }
+                runner_done = true;
+            });
+
+            // Spin without sleeping: test mode has to go off in the short gap before the watcher's catch.
+            const auto trip_deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+            while (watcher.exception_message().empty() && !runner_done &&
+                   std::chrono::steady_clock::now() < trip_deadline) {
+            }
+            const bool tripped = !watcher.exception_message().empty();
+            if (tripped) {
+                rtoptions.set_test_mode_enabled(false);
+
+                // Give the watcher thread time to reach its catch. On the error path it stops the server.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (!watcher.killed_due_to_error() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+
+                // Test mode lets RunTest's wait give up on the hung core.
+                rtoptions.set_test_mode_enabled(true);
+            }
+            runner.join();
+            if (runner_error) {
+                std::rethrow_exception(runner_error);
+            }
+            ASSERT_TRUE(tripped) << "Watcher did not report the assert";
+            EXPECT_TRUE(watcher.killed_due_to_error());
+        },
+        this->devices_[0]);
+}
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // Decoding of the Quasar hw fault error codes. No device needed here, so we can cover the
