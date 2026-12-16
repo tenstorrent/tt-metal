@@ -27,10 +27,9 @@ namespace experimental {
 
 namespace detail {
 
-// The caller picks the path, as copy_src_to_dest_* / copy_direct_to_dest_*: Src (unpack to SrcA, then an A2D datacopy
-// into Dest) for any register format that is not 32-bit, direct (unpack straight into Dest) for a 32-bit one.
+// Src path only: unpack to SrcA, then an A2D datacopy into Dest, for any register format that is not 32-bit. A 32-bit
+// one unpacks to Dest under one borrow (copy_direct_to_dest_block), then packs with pack_untilize_dest_*.
 template <
-    bool direct,
     std::uint32_t block_ct_dim,
     std::uint32_t full_ct_dim,
     bool is_fp32_dest_acc_en,
@@ -45,21 +44,17 @@ ALWI void pack_untilize_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFor
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_init: full_ct_dim must be a positive multiple of block_ct_dim.");
     static_assert(
-        direct || llk_src_path_format<InFormat, is_fp32_dest_acc_en>(),
+        llk_src_path_format<InFormat, is_fp32_dest_acc_en>(),
         "pack_untilize_src_to_dest: a 32-bit register format (Float32 at fp32 Dest, Int32, UInt32) does not fit the "
-        "19-bit SrcA; use pack_untilize_direct_to_dest_*.");
-    static_assert(
-        !direct || llk_direct_path_format<InFormat, is_fp32_dest_acc_en>(),
-        "pack_untilize_direct_to_dest: unpack-to-Dest takes only a 32-bit register format (Float32 at fp32 Dest, "
-        "Int32, UInt32); use pack_untilize_src_to_dest_*.");
+        "19-bit SrcA; use copy_direct_to_dest_block under one tile_regs_borrow, then pack_untilize_dest_*.");
     // UNPACK + MATH: configure the CB -> DEST datacopy (input format drives the SrcA/Dest register format).
     UNPACK((llk_unpack_A_init<
             LLKOperand<InFormat, InShape>::descriptor,
             is_fp32_dest_acc_en,
             BroadcastType::NONE,
             false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE,
-            direct>(0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, in.l1_address)));
+            EltwiseBinaryReuseDestType::NONE>(
+        0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, in.l1_address)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<InFormat, InShape>::descriptor,
           DataCopyType::A2D,
@@ -79,7 +74,6 @@ ALWI void pack_untilize_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFor
 }
 
 template <
-    bool direct,
     std::uint32_t block_ct_dim,
     std::uint32_t full_ct_dim,
     bool is_fp32_dest_acc_en,
@@ -107,14 +101,12 @@ ALWI void pack_untilize_block(
                     is_fp32_dest_acc_en,
                     BroadcastType::NONE,
                     false /*acc_to_dest*/,
-                    EltwiseBinaryReuseDestType::NONE,
-                    direct>(detail::tile_address(in, c), c)));
+                    EltwiseBinaryReuseDestType::NONE>(detail::tile_address(in, c), c)));
             MATH((llk_math_eltwise_unary_datacopy<
                   LLKOperand<InFormat, InShape>::descriptor,
                   DataCopyType::A2D,
                   is_fp32_dest_acc_en,
-                  BroadcastType::NONE,
-                  direct>(c)));
+                  BroadcastType::NONE>(c)));
         }
         tile_regs_commit<is_fp32_dest_acc_en>();
         tile_regs_wait();
@@ -134,7 +126,9 @@ ALWI void pack_untilize_block(
  * Id-free pack-untilize init, Src path (unpack to SrcA, A2D datacopy). Takes an input and an output LLKOperand (data format + tile geometry as
  * NTTPs) instead of CB ids. Initializes all three threads (UNPACK/MATH/PACK) to move tilized tiles from the input
  * into DEST and pack them out row-major; register formats are derived inside the LLK. DEST remap is (re)configured
- * here. Input register format: not 32-bit (compile-time checked). Blackhole only.
+ * here. Input register format: not 32-bit (compile-time checked). For a 32-bit one, call copy_direct_to_dest_block
+ * under one tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() / tile_regs_return, then pack_untilize_dest_*.
+ * Blackhole only.
  * Quasar: not exercised by a Quasar test yet (the Quasar tests untilize from Dest with pack_untilize_dest_*).
  *
  * | Param Type | Name                     | Description                               | Type       | Valid Range | Required |
@@ -154,7 +148,7 @@ template <
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out) {
-    detail::pack_untilize_init<false, block_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(in, out);
+    detail::pack_untilize_init<block_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(in, out);
 }
 
 // clang-format off
@@ -184,67 +178,7 @@ template <
     TensorShape OutShape>
 ALWI void pack_untilize_src_to_dest_block(
     LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out, std::uint32_t block_c_index = 0) {
-    detail::pack_untilize_block<false, block_ct_dim, full_ct_dim, is_fp32_dest_acc_en, block_rt_dim>(
-        in, out, block_c_index);
-}
-
-// clang-format off
-/**
- * Id-free pack-untilize init, direct path (unpack straight into Dest). Takes an input and an output LLKOperand (data format + tile geometry as
- * NTTPs) instead of CB ids. Initializes all three threads (UNPACK/MATH/PACK) to move tilized tiles from the input
- * into DEST and pack them out row-major; register formats are derived inside the LLK. DEST remap is (re)configured
- * here. Input register format: 32-bit only (Float32 at fp32 Dest, Int32, UInt32) (compile-time checked). Blackhole only.
- * Quasar: not exercised by a Quasar test yet (the Quasar tests untilize from Dest with pack_untilize_dest_*).
- *
- * | Param Type | Name                     | Description                               | Type       | Valid Range | Required |
- * |------------|--------------------------|-------------------------------------------|------------|-------------|----------|
- * | Template   | block_ct_dim/full_ct_dim | Block width / full input width in tiles   | uint32_t   |             | False    |
- * | Template   | is_fp32_dest_acc_en      | Whether DEST is in fp32 accumulation mode | bool       |             | False    |
- * | Function   | in                       | Input operand (tilized; format+geometry)  | LLKOperand |             | True     |
- * | Function   | out                      | Output operand (row-major destination)    | LLKOperand |             | True     |
- */
-// clang-format on
-template <
-    std::uint32_t block_ct_dim = 8,
-    std::uint32_t full_ct_dim = block_ct_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat InFormat,
-    TensorShape InShape,
-    DataFormat OutFormat,
-    TensorShape OutShape>
-ALWI void pack_untilize_direct_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out) {
-    detail::pack_untilize_init<true, block_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(in, out);
-}
-
-// clang-format off
-/**
- * Id-free pack-untilize of one block. Pair with pack_untilize_direct_to_dest_init. Owns the column loop and self-syncs DEST. Reads from
- * in.l1_address (unpack base; offset per column tile by InShape's stride) and writes the block's first row-major
- * output tile to out.l1_address. block_rt_dim must be 1 (no in/out row stride). Blackhole only.
- *
- * | Param Type | Name                     | Description                                          | Type       | Valid Range | Required |
- * |------------|--------------------------|------------------------------------------------------|------------|-------------|----------|
- * | Template   | block_ct_dim/full_ct_dim | Block width / full input width in tiles              | uint32_t   |             | False    |
- * | Template   | is_fp32_dest_acc_en      | Whether DEST is in fp32 accumulation mode            | bool       |             | False    |
- * | Template   | block_rt_dim             | Height of the block in tiles (rows to pack)          | uint32_t   | 1           | False    |
- * | Function   | in                       | Input operand (tilized; unpack base)                 | LLKOperand |             | True     |
- * | Function   | out                      | Output operand (first row-major tile address)        | LLKOperand |             | True     |
- * | Function   | block_c_index            | Block column index (when full_ct_dim > block_ct_dim) | uint32_t   | >= 0        | False    |
- */
-// clang-format on
-template <
-    std::uint32_t block_ct_dim = 8,
-    std::uint32_t full_ct_dim = block_ct_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    std::uint32_t block_rt_dim = 1,
-    DataFormat InFormat,
-    TensorShape InShape,
-    DataFormat OutFormat,
-    TensorShape OutShape>
-ALWI void pack_untilize_direct_to_dest_block(
-    LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, OutShape> out, std::uint32_t block_c_index = 0) {
-    detail::pack_untilize_block<true, block_ct_dim, full_ct_dim, is_fp32_dest_acc_en, block_rt_dim>(
-        in, out, block_c_index);
+    detail::pack_untilize_block<block_ct_dim, full_ct_dim, is_fp32_dest_acc_en, block_rt_dim>(in, out, block_c_index);
 }
 
 // clang-format off
