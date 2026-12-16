@@ -189,7 +189,8 @@ def scenario(
 
     stages = []
     # Capacity assumption: every slot reserves whole chunks at least through end.
-    extent = ((end + tokens - 1) // tokens) * tokens
+    chunk = tokens * lanes
+    extent = ((end + chunk - 1) // chunk) * chunk
     for ids in ranges:
         calls = layers[ids.start : ids.stop]
         served = (40 if ids.stop == 21 else ids.stop) - ids.start

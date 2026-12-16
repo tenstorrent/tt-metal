@@ -108,6 +108,9 @@ per-chip allowance. No default free-memory assumption. The estimate includes
   rank for current and next source. The L10 destination retains incoming
   shards until its local gather completes.
 * Per slot, a chunk-rounded sequence extent covering prefix plus tokens.
+  Round each slot to the full engine chunk (tokens × lanes), even for
+  packed queries. For 4 × 2048 at prefix 131072 this reserves 139264
+  positions per slot (DJ `tt/runners/adapter.py:757–762`).
   DJ `tt/runners/kv_contract.py:12–44,136–165` gives replicated 128-row
   BF16 snapshots for **40** served layers, unique BF16 KV and four copies
   of each 192-byte key. L2/8/14 use half rate and L20 full rate with

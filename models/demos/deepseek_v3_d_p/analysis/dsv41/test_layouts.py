@@ -72,6 +72,9 @@ def test_cut_state_and_prefetch_deadline() -> None:
 def test_residency_and_capacity() -> None:
     loaded = scenario(2048, 131072, lanes=4, slots=6)
     stage = loaded.stages[0]
+    # 17 full 8192-token chunks, 10880 KV rows, 43520 keys and 40 snapshots.
+    assert stage.slot_bytes == 24_739_840
+    assert not scenario(2048, 131072, lanes=4, slots=6, capacity_bytes=stage.total_bytes).unsupported
     assert stage.slot_ceiling(stage.total_bytes) == 6
     replay = scenario(2048, 131072, lanes=4, slots=6, replay=True)
     assert replay.stages[0].weight_bytes == stage.weight_bytes
