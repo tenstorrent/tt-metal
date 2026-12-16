@@ -105,6 +105,36 @@ class AdapterHostTests(unittest.TestCase):
         args.update(kwargs)
         return self.adapter.decode_forward(**args)
 
+    def test_deferred_decode_runs_the_model_and_returns_one_payload_without_binding_sampling(self):
+        payload = self.decode(sampling_params=None, defer_device_sampling=True)
+
+        self.assertIsInstance(payload, adapter_module.DeferredDecode)
+        self.assertIs(self.adapter._pending_deferred_decode, payload)
+        self.assertEqual((payload.reset, payload.output_positions), (False, None))
+        call = self.gen.calls[-1]
+        self.assertEqual((call["defer_sampling"], call["host_sampling"]), (True, False))
+        self.assertNotIn("sampling", self.gen.events)
+
+    def test_a_decode_while_a_deferred_payload_is_pending_raises_before_any_effect(self):
+        self.decode(sampling_params=None, defer_device_sampling=True)
+        self.gen.events.clear()
+        calls = len(self.gen.calls)
+
+        for kwargs in (dict(sampling_params=None, defer_device_sampling=True), {}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(RuntimeError, "deferred decode is pending"):
+                    self.decode(slot_remap=[1, 0], **kwargs)
+        self.assertEqual(self.gen.events, [])
+        self.assertEqual(len(self.gen.calls), calls)
+
+    def test_deferred_layout_reset_reloads_inputs_and_keeps_seed_anchors_for_sampling(self):
+        payload = self.decode(sampling_params=None, defer_device_sampling=True, reset_batch=True)
+
+        self.assertEqual((payload.reset, payload.output_positions), (True, [64, 96]))
+        self.assertIsNotNone(self.gen.calls[-1]["tokens"])
+        self.assertEqual(self.gen.calls[-1]["active_slots"], [0, 1])
+        self.assertNotIn("sampling", self.gen.events)
+
     def test_growth_refreshes_pages_and_preserves_device_token_position(self):
         grown = self.table.clone()
         grown[0, 2] = 23

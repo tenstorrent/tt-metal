@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -14,6 +15,18 @@ from loguru import logger
 import ttnn
 from models.demos.qwen38_27b_qb2.tt.generator import Qwen38Generator, build_generator, fabric_router_config
 from models.demos.qwen38_27b_qb2.tt.model import ModelCache
+
+
+@dataclass(frozen=True, eq=False)
+class DeferredDecode:
+    """Sampler inputs of one model-only decode, consumed by ``sample_deferred_decode``.
+
+    ``reset`` and ``output_positions`` are the ``_sampling`` arguments an immediate
+    decode would have used; the logits stay in the generator's decode buffer.
+    """
+
+    reset: bool
+    output_positions: list[int] | None
 
 
 class Qwen38ForCausalLM:
@@ -61,6 +74,7 @@ class Qwen38ForCausalLM:
         self._last_device_sampling = None
         self.prefill_startup_warmup = os.getenv("QWEN_PREFILL_STARTUP_WARMUP", "0") == "1"
         self.device_grammar_enabled = False
+        self._pending_deferred_decode = None
 
     # vLLM inspects this protocol before selecting the TT loader. Execution is
     # through the TT plugin's prefill/decode APIs, never the GPU forward API.
@@ -251,19 +265,24 @@ class Qwen38ForCausalLM:
         sampling_params=None,
         reset_batch=True,
         slot_remap=None,
+        defer_device_sampling=False,
         **kwargs,
     ):
+        if self._pending_deferred_decode is not None:
+            raise RuntimeError("A deferred decode is pending; sample it with sample_deferred_decode first")
         self._cache(kv_cache)
         if slot_remap is not None:
             self.generator.remap_recurrent_slots(slot_remap)
         refresh = (
             reset_batch
             or not self._decode_bound
-            or (sampling_params is not None and self._last_device_sampling is False)
+            or ((sampling_params is not None or defer_device_sampling) and self._last_device_sampling is False)
         )
         positions = torch.as_tensor(start_pos).reshape(-1)
-        device_sampling = self._sampling(
-            sampling_params, reset=refresh, output_positions=(positions + 1).tolist() if refresh else None
+        output_positions = (positions + 1).tolist() if refresh else None
+        # A deferred decode binds its sampling parameters at sample time.
+        device_sampling = defer_device_sampling or self._sampling(
+            sampling_params, reset=refresh, output_positions=output_positions
         )
         active = (positions >= 0).nonzero().reshape(-1).tolist() if refresh else None
         # Page growth is independent of reset_batch. The generator compares tables
@@ -278,9 +297,13 @@ class Qwen38ForCausalLM:
             read_from_device=False,
             active_slots=active,
             host_sampling=not device_sampling,
+            defer_sampling=defer_device_sampling,
         )
         self._decode_bound = True
         self._last_device_sampling = device_sampling
+        if defer_device_sampling:
+            self._pending_deferred_decode = DeferredDecode(reset=refresh, output_positions=output_positions)
+            return self._pending_deferred_decode
         if not device_sampling:
             return result.reshape(self.batch_size, 1, -1)
         if read_from_device:
