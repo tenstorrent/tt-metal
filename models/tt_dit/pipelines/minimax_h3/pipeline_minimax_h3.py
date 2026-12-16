@@ -921,6 +921,45 @@ def _is_host_rank() -> bool:
 
 
 _TQDM_BAR_FORMAT = "\033[A\r\033[K{l_bar}{bar}{r_bar}\n"
+
+
+class _StepParts:
+    """Task 1996 measurement only (never landed): MINIMAX_H3_STEP_PARTS=1 logs host-clock buckets that sum to each
+    step (forward call, noise draw, noise upload, step ops, level upload, wait at the sync); =2 also syncs the
+    device after the forward and after the step ops, which splits the device time but takes the overlap away."""
+
+    def __init__(self, mesh_device):
+        self.mode = int(os.environ.get("MINIMAX_H3_STEP_PARTS", "0") or 0)
+        self.mesh_device = mesh_device
+        self.pre = {}
+        self.steps = []
+        self.cur = None
+        self.t = None
+
+    def mark(self, name):
+        if self.mode == 0:
+            return
+        now = time.perf_counter()
+        if self.t is not None and name is not None and self.cur is not None:
+            self.cur[name] = round(self.cur.get(name, 0.0) + now - self.t, 4)
+        self.t = now
+
+    def begin(self, i):
+        if self.mode:
+            self.cur = {"i": i}
+            self.steps.append(self.cur)
+            self.t = time.perf_counter()
+
+    def sync(self, name):
+        if self.mode == 2:
+            ttnn.synchronize_device(self.mesh_device)
+            self.mark(name)
+
+    def log(self, log, tag):
+        if self.mode:
+            log(f"[parts] {json.dumps({'tag': tag, 'pre': self.pre, 'steps': self.steps})}")
+
+
 # Decoder layers per warm-up encode: every layer has the same programs; the deepstack adds follow layers 0 to 2 and
 # layer 3 is the first without one.
 _PROMPT_WARM_LAYERS = 4
@@ -5224,6 +5263,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # write mask matters, nothing re-imposes the anchors, and an overwritten anchor still denoises
         # into a plausible video that merely ignores the keyframe -- so no output metric would catch it.
         # `ref2va` needs the same guarantee on the audio rows, which it is the first task to have.
+        parts = _StepParts(self.mesh_device)
         t_preamble = time.time()
         anchor_rows = video_rows[:num_cond].clone() if num_cond else None
         anchor_audio_rows = audio_rows[:num_cond_audio].clone() if num_cond_audio else None
@@ -5388,6 +5428,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if not (self.use_persistent_ccl_buffers or self.trace_denoise)
             else nullcontext()
         )
+        t_static = time.time()
         with static_transient:
             try:
                 transformer.prepare_static_sources(
@@ -5404,6 +5445,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     dram_probe.report(f"after OOM in prepare_static_sources, rung {rung}")
                 raise
             ttnn.synchronize_device(self.mesh_device)
+        parts.pre["static_s"] = round(time.time() - t_static, 4)
         # The refiner has consumed the prompt (its rows now live in the source table); nothing reads
         # `prompt_embeds` after this point, but as a caller's local it would stay pinned in the middle of
         # the heap through the whole denoise and decode, where the DiT's pairs and activations need to fit.
@@ -5476,6 +5518,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
 
         t_preamble = time.time() - t_preamble
+        parts.pre.update(preamble_s=round(t_preamble, 4), rope_s=round(t_rope, 4))
         t_first = t_steady = 0.0
 
         def step_levels(i: int) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -5496,7 +5539,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             return slot_levels(slot_roles, **level_kwargs), slot_levels(slot_roles, **endpoint_kwargs)
 
         # Resident AdaLN tables for this schedule, or None: every block then projects `temb` on device.
+        t_seg = time.time()
         adaln_segment = self._adaln_segment(transformer, slot_roles, [step_levels(i) for i in range(len(timesteps))])
+        parts.pre["segment_s"] = round(time.time() - t_seg, 4)
 
         def upload_levels(i: int) -> bool:
             timestep_value, endpoint_value = self._timestep_inputs(step_levels(i))
@@ -5516,7 +5561,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 return {}
             return {"adaln_step_selector": self._tt_adaln_selector[len(slot_roles) * MINIMAX_H3_MODALITY_NUM].value}
 
+        t_up0 = time.time()
         has_endpoint = upload_levels(0)
+        parts.pre["upload0_s"] = round(time.time() - t_up0, 4)
         pdd_steps = None
         if self._pdd is not None and self._pdd_active is not None:
             pdd_steps = self._pdd_device_heads(transformer, *self._pdd_active)
@@ -5599,12 +5646,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     )
                 ):
                     t_step = time.time()
+                    parts.begin(i)
                     if pdd_steps is not None:
                         for dst, (weight, bias) in pdd_steps[i].items():
                             linear = getattr(transformer, dst)
                             linear.weight.data, linear.bias.data = weight, bias
                     transformer.set_sol_dense_step(sol_dense_steps[i])
                     self._before_step(transformer, i)
+                    parts.mark("before")
                     try:
                         video_velocity, audio_velocity = forward(
                             video_1BVC=self._tt_video.value,
@@ -5630,6 +5679,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                             # The forward's locals are gone by now; this is the resident set that remains.
                             dram_probe.report(f"after OOM in step {i + 1}, rung {rung} (forward unwound)")
                         raise
+                    parts.mark("fwd_call")
+                    parts.sync("fwd_dev")
 
                     if lcm_rows is None:
                         ttnn.multiply_(video_velocity, float(scheduler.step_coefficient(i)))
@@ -5645,18 +5696,22 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                             # Drawn as the host step draws it, and uploaded, while the device still computes
                             # the forward: neither costs clip time.
                             noise = schedule.lcm_noise(i, rows, sampler_noise)
+                            parts.mark("draw")
                             ttnn.multiply_(velocity, gain)
                             if noise is None:
                                 ttnn.add_(held.value, velocity)
+                                parts.mark("ops")
                                 continue
                             noise = from_torch(
                                 self._pad_host_rows(back * noise, capacity).reshape(1, 1, capacity, -1),
                                 device=self.mesh_device,
                             )
+                            parts.mark("upload")
                             ttnn.multiply_(held.value, keep)
                             ttnn.add_(held.value, velocity)
                             ttnn.add_(held.value, noise)
                             ttnn.deallocate(noise)
+                            parts.mark("ops")
                     else:
                         # The step's noise needs no model output: drawn here, video then audio as the step
                         # draws them, it costs no clip time while the device still computes the forward.
@@ -5677,11 +5732,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                                     dtype=ttnn.bfloat16,
                                     device=self.mesh_device,
                                 )
+                    parts.mark("euler_ops" if lcm_rows is None else "ops_misc")
+                    parts.sync("ops_dev")
                     if i + 1 < len(timesteps):
                         upload_levels(i + 1)
+                    parts.mark("levels")
                     ttnn.synchronize_device(self.mesh_device)
+                    parts.mark("sync_wait")
                     if ttnn.using_distributed_env():
                         ttnn.distributed_context_barrier()
+                    parts.mark("barrier")
                     if i == 0:
                         dram_probe.report(f"after step 1, rung {rung}")
                     t_step = time.time() - t_step
@@ -5703,6 +5763,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if step_cache is not None:
                 self._log(f"step cache: reused {len(step_cache.cached_steps)} of {len(timesteps)} steps")
             steady_steps = max(len(timesteps) - 1, 1)
+            parts.log(self._log, f"{len(timesteps)}steps")
             self._log(
                 f"denoise breakdown: preamble {t_preamble:.1f}s (rope {t_rope:.1f}s) | "
                 f"first step {t_first:.1f}s | steady {t_steady:.1f}s over {steady_steps} steps "
