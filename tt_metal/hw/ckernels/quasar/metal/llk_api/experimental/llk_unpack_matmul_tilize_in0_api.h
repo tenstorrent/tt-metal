@@ -24,9 +24,10 @@
 // walk's loads issue back to back.
 //
 // The row of a row broadcast into DEST (llk_math_matmul_reuse_bcast_row) is loaded by input 0's unpacker too, from a
-// third, tiled buffer: UNPACKER1's buffer descriptor is that buffer's between
-// llk_unpack_matmul_tilize_in0_bcast_row_begin and llk_unpack_matmul_tilize_in0_bcast_row_end, and input 0 is not
-// loaded in between.
+// third, tiled buffer. That buffer has UNPACKER1's second buffer descriptor (llk_unpack_matmul_tilize_in0_bcast_row_init
+// programs it once) and input 0 keeps the first, so the rows' loads between
+// llk_unpack_matmul_tilize_in0_bcast_row_begin and llk_unpack_matmul_tilize_in0_bcast_row_end and input 0's loads
+// around them name each its own descriptor; input 0 is not loaded in between.
 
 namespace llk_unpack_matmul_tilize_in0_detail {
 // L1 rows one tile wide in one entry of the operand's ring.
@@ -161,21 +162,38 @@ inline void llk_unpack_matmul_tilize_in0_load_in1(const std::uint32_t operandB, 
 }
 
 /**
- * @brief Aims input 0's unpacker at the tiled buffer whose rows @ref llk_unpack_matmul_tilize_in0_load_bcast_row
- * loads.
+ * @brief Gives the tiled buffer whose rows @ref llk_unpack_matmul_tilize_in0_load_bcast_row loads a buffer descriptor
+ * of its own.
  *
- * Programs UNPACKER1's buffer descriptor for the buffer and leaves the rest of the init as it is.
+ * Programs UNPACKER1's second buffer descriptor for the buffer, once: input 0 keeps UNPACKER1's first one, so the
+ * loads of the rows and the loads of input 0 follow each other with neither descriptor programmed again.
  *
  * @param operand: Dataflow buffer of the rows (tiles). 32x32 tiles only, in the register format of input 0.
- * @note Call @ref llk_unpack_matmul_tilize_in0_init first, and @ref llk_unpack_matmul_tilize_in0_bcast_row_end before
- *       the next load of input 0.
+ * @note Call it once, with @ref llk_unpack_matmul_tilize_in0_init in either order.
  */
-inline void llk_unpack_matmul_tilize_in0_bcast_row_begin(const std::uint32_t operand) {
+inline void llk_unpack_matmul_tilize_in0_bcast_row_init(const std::uint32_t operand) {
     const std::uint32_t operand_id = get_operand_id(operand);
     LLK_ASSERT(
         get_operand_tensor_shape(operand_id) == ckernel::DEFAULT_TENSOR_SHAPE,
         "unpack_matmul_tilize_in0 bcast_row supports only 32x32 tiles");
-    llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operand_id);
+    llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1_ALT>(operand_id);
+}
+
+/**
+ * @brief Opens the loads of @ref llk_unpack_matmul_tilize_in0_load_bcast_row of a block.
+ *
+ * The buffer has its own buffer descriptor since @ref llk_unpack_matmul_tilize_in0_bcast_row_init, so nothing is
+ * programmed here: with LLK asserts on, checks that the buffer is the one that init set up.
+ *
+ * @param operand: Dataflow buffer of the rows (tiles), as passed to @ref llk_unpack_matmul_tilize_in0_bcast_row_init.
+ * @note Call @ref llk_unpack_matmul_tilize_in0_bcast_row_end before the next load of input 0.
+ */
+inline void llk_unpack_matmul_tilize_in0_bcast_row_begin([[maybe_unused]] const std::uint32_t operand) {
+    LLK_REINIT_GUARD_ASSERT_MATCHES(
+        ckernel::trisc::BFD_ID_UNP1_ALT,
+        operand,
+        "unpack_matmul_tilize_in0 bcast_row DFB differs from the one llk_unpack_matmul_tilize_in0_bcast_row_init "
+        "programmed");
 }
 
 /**
@@ -190,24 +208,28 @@ inline void llk_unpack_matmul_tilize_in0_bcast_row_begin(const std::uint32_t ope
 inline void llk_unpack_matmul_tilize_in0_load_bcast_row(const std::uint32_t operand, const std::uint32_t tile_index) {
     LLK_TDMA_GUARD_NOTE_TDMA(operand);
     LLK_REINIT_GUARD_ASSERT_MATCHES(
-        ckernel::trisc::BFD_ID_UNP1,
+        ckernel::trisc::BFD_ID_UNP1_ALT,
         operand,
-        "unpack_matmul_tilize_in0 bcast_row DFB differs from the one llk_unpack_matmul_tilize_in0_bcast_row_begin "
+        "unpack_matmul_tilize_in0 bcast_row DFB differs from the one llk_unpack_matmul_tilize_in0_bcast_row_init "
         "programmed");
     const LocalDFBInterface& intf = get_local_dfb_interface(get_operand_id(operand));
     LLK_DFB_ASSERT_MY_CONSUMER(intf, "unpack_matmul_tilize_in0 load_bcast_row");
     const std::uint32_t l1_tile_idx = intf.tc_slots[intf.tc_idx].rd_entry_idx + tile_index * intf.stride_size_tiles;
-    _llk_unpack_matmul_tilize_in0_load_bcast_row_<DST_ACCUM_MODE>(ckernel::trisc::BFD_ID_UNP1, l1_tile_idx);
+    _llk_unpack_matmul_tilize_in0_load_bcast_row_<DST_ACCUM_MODE>(ckernel::trisc::BFD_ID_UNP1_ALT, l1_tile_idx);
 }
 
 /**
- * @brief Aims input 0's unpacker back at input 0 after the loads of @ref llk_unpack_matmul_tilize_in0_load_bcast_row.
+ * @brief Closes the loads of @ref llk_unpack_matmul_tilize_in0_load_bcast_row of a block, for the loads of input 0
+ * that follow.
  *
- * Clears UNPACKER1's counters and programs its buffer descriptor for input 0: what the loads changed of the init.
+ * Clears UNPACKER1's counters: all the loads changed of the init. Input 0's buffer descriptor was not touched.
  *
  * @param operandA: Input 0 dataflow buffer (row-major, -> SrcB), as passed to @ref llk_unpack_matmul_tilize_in0_init.
  */
-inline void llk_unpack_matmul_tilize_in0_bcast_row_end(const std::uint32_t operandA) {
+inline void llk_unpack_matmul_tilize_in0_bcast_row_end([[maybe_unused]] const std::uint32_t operandA) {
+    LLK_REINIT_GUARD_ASSERT_MATCHES(
+        ckernel::trisc::BFD_ID_UNP1,
+        operandA,
+        "unpack_matmul_tilize_in0 operandA DFB differs from the one llk_unpack_matmul_tilize_in0_init programmed");
     _llk_unpack_matmul_tilize_in0_bcast_row_done_();
-    llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(get_operand_id(operandA));
 }
