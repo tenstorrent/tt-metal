@@ -152,3 +152,24 @@ This task gives rows and pairs only: no verdict here lands anything.
 - run1998-box.sh: staging guard (a new weight cache staging folder over 256 MiB stops the job and is removed).
 - after1998.sh: pane stamp from T1998_STAMP (the chain sets "yyz2-c21u08 12-16 4f60c90b109a").
 - Next: stage, scale note, `ttp detach t1998-box --step none --idle-ok "waits on the c21u08 broker" -- bash tt-project/t1998/chain1998-box.sh`.
+
+### Run 8153, 16:03 PST 12-16: on the yyz2-c21u08 lane, chain running (read this first at the next wake)
+- Staged (ledger #11218): /mnt/raid/smarton/fasth3-c21u08/t1998/{job,in,cwd,tmp,out,job.env}; tree tree-4f60c90b109a
+  (ltx-rt tip, read only), build build-91b739f8f40b. Collect-only check passed.
+- Job 330 (j1-1, 15:55 PST) failed after 42 s, before any clip: drive1998.py asserted
+  `pme._LCM_DEVICE_STEP_ENV`; the tip moved the name to `policy.LCM_DEVICE_STEP_ENV` (and lists the web default in
+  `LCM_DEVICE_STEP_ON`, so it is on by default there; the driver still sends MINIMAX_H3_LCM_DEVICE_STEP=1). Fixed
+  (commit c1ceeb5ac920), restaged, `broker/j1-1.skip` makes the chain start at j1-2. Its non-zero end may have made the
+  broker reset the mesh (the kit maps only 7 and 75 to 0); the broker was idle and not held when j1-2 went.
+- Chain: `ttp detach t1998-box2 ... bash tt-project/t1998/chain1998-box.sh 5 3 2` (pid 409773 at launch);
+  rc file tt-project/state/runs/8153/t1998-box2.rc; state lines /home/smarton/fasth3/data/t1998/box-chain.state;
+  send logs /home/smarton/fasth3/data/t1998/box/chain-<tag>.log; rows and clips /home/smarton/fasth3/data/t1998/out/<job>/;
+  reader logs /home/smarton/fasth3/data/t1998/after-<job>.log.
+- Chain exit: 0 all jobs and readers ran; 5 a gate missed; 6 a job failed (first error lines in chain-<tag>.log and
+  out/<job>/run-*.log); 7 a job not done in its tries (send more: raise the tries, done-<cell> files resume);
+  75 the box could not take a job (HOLD, room under 202 GiB, tasks 2010/2017 in the broker for 40 min): relaunch.
+- At the wake: read box-chain.state, then per job `python3 gate1998.py`, secs1998.py rows (with chip clock, load1 and
+  the QUIET clean flag: data/t1998/box/quiet-rows.txt), judge1998.py lines, the background row of each Sol arm, pairs
+  in /home/smarton/fasth3/private/web-default-beyond-list/<arm>/ (stamp yyz2-c21u08 12-16 4f60c90b109a), then the
+  'ROWS beyond-list arms' note and the chat message. Lane seconds are never set beside blx04 rows (13.63 s is blx04's).
+- When all rows are in: remove /mnt/raid/smarton/fasth3-c21u08/t1998 and close ledger #11218.
