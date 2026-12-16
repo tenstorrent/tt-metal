@@ -384,7 +384,7 @@ public:
             // define hash, so toggling can never reuse stale binaries.
             const quasar_att::MapInfo* map_info = quasar_att::find_map(*att_map);
             if (map_info == nullptr) {
-                TT_THROW("Unknown TT_METAL_NOC_ATT map '{}' (expected {})", *att_map, quasar_att::KNOWN_MAP_NAMES);
+                TT_THROW("Unknown TT_METAL_NOC_ATT map '{}' (expected {})", *att_map, quasar_att::known_map_names());
             }
             defines.push_back(std::string(map_info->config_define));
             // Fast dispatch runs on the V3 CQ flag family (cq_dispatch/cq_prefetch

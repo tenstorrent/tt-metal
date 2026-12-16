@@ -78,8 +78,6 @@ inline constexpr TtsimUnsupportedTest kTtsimUnsupportedTests[] = {
     {"LLKMeshDeviceFixture.TensixComputeDropoutAfterFpuAdd", "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
     {"SingleCoreSfpuCompute/SingleCoreSingleMeshDeviceSfpuRandomParameterizedFixture.*",
      "tensix_cfg_wr32 reg=80/82: the PRNG is out of scope"},
-    // Never completes on ttsim v1.17.0.
-    {"LLKQuasarMeshDeviceSingleCardFixture.QuasarBfdDatacopy", "kernel hangs"},
 };
 
 // Reason the current test cannot run on ttsim, or empty when it can (or the target is not ttsim).
