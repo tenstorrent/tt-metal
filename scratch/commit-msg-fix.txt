@@ -5,9 +5,6 @@ listed ErosMax job too, without a word. `policy.lcm_device_step` now raises
 ValueError on it, as `MINIMAX_H3_PROMPT_KEYFRAMES` does. No clip changes for
 0, 1 and unset.
 
-`_denoise`'s docstring names `lcm_on_device`. The switch's test keeps the
-listed job (unset, 0, a bad value) and two neighbours (a reference request,
-Mystic); `_lists`' matching by recipe, length and anchors is tested with
-`PROMPT_TEXT_ONLY`.
+`_denoise`'s docstring names `lcm_on_device`.
 
 Co-Authored-By: Claude <noreply@anthropic.com>
