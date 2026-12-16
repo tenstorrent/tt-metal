@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // calculate_unary_power_iterative over one tile; POWER_EXPONENT_IS_CONSTANT picks a compile-time exponent
-// (ttnn's power_iterative_tile(i, Nu)) or the runtime POWER_EXPONENT (moreh's power_tile_to_cb).
+// (ttnn's power_iterative_tile(i, Nu)) or the runtime POWER_EXPONENT (moreh's power_tile_to_cb). POWER_THEN_RECIP
+// follows the power with a reciprocal over the same tile, as pow_bw's negative-exponent path does.
 
 #include <cstdint>
 
@@ -84,6 +85,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     // power_iterative_tile(): ITERATIONS=8 per face at VectorMode::RC covers the whole tile.
     SFPU_UNARY_CALL(dest_sync, is_fp32_dest_acc_en, calculate_unary_power_iterative, (APPROX_MODE, 8 /* ITERATIONS */), DST_INDEX, VectorMode::RC, exponent);
+
+    if constexpr (POWER_THEN_RECIP)
+    {
+        // recip_tile_init(); recip_tile(): the reciprocal stores through ADDR_MOD_6 without reprogramming it, so it
+        // runs correctly only if the power left ADDR_MOD_6 at its dest += 2 invariant.
+        SFPU_UNARY_INIT_FN(reciprocal, sfpu::recip_init, (APPROX_MODE, is_fp32_dest_acc_en));
+        SFPU_UNARY_CALL(dest_sync, is_fp32_dest_acc_en, calculate_reciprocal, (APPROX_MODE, is_fp32_dest_acc_en, 8 /* ITERATIONS */), DST_INDEX, VectorMode::RC);
+    }
 
     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
 }

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """calculate_unary_power_iterative (``power_iterative_tile``), runtime and compile-time exponents, bit-exact
-against a golden that repeats the kernel's multiply order."""
+against a golden that repeats the kernel's multiply order. With a trailing reciprocal (pow_bw's negative-exponent
+sequence) the reciprocal must still see ADDR_MOD_6 at its dest += 2 invariant, which the power kernel restores."""
 
 from dataclasses import dataclass
 
@@ -60,6 +61,16 @@ class POWER_CONST_EXPONENT(TemplateParameter):
         )
 
 
+@dataclass
+class POWER_THEN_RECIP(TemplateParameter):
+    """Run a reciprocal over the tile after the power."""
+
+    power_then_recip: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool POWER_THEN_RECIP = {str(self.power_then_recip).lower()};"
+
+
 # Distinct per-row bases in +-[0.5, 2): x**31 stays normal, so SFPU and host fp32 multiplies agree.
 def _bases(torch_format: torch.dtype) -> torch.Tensor:
     generator = torch.Generator().manual_seed(62801)
@@ -85,7 +96,7 @@ def _golden(bases: torch.Tensor, exponent: int) -> torch.Tensor:
     return result
 
 
-def _run(data_format, exponent, const_exponent):
+def _run(data_format, exponent, const_exponent, then_recip=False):
     dest_acc = DestAccumulation.Yes if data_format.is_32_bit() else DestAccumulation.No
     formats = InputOutputFormat(data_format, data_format)
     torch_format = format_dict[data_format]
@@ -99,6 +110,7 @@ def _run(data_format, exponent, const_exponent):
             generate_input_dim([TILE_DIM, TILE_DIM], [TILE_DIM, TILE_DIM]),
             APPROX_MODE(ApproximationMode.No),
             POWER_CONST_EXPONENT(const_exponent),
+            POWER_THEN_RECIP(then_recip),
             DEST_SYNC(),
         ],
         runtimes=[POWER_EXPONENT(exponent)],
@@ -123,6 +135,10 @@ def _run(data_format, exponent, const_exponent):
         .view(torch.int32)
     )
 
+    if then_recip:
+        _check_reciprocal(res.view(torch.float32), src_A, exponent, data_format)
+        return
+
     golden = _golden(src_A, exponent).view(torch.int32)
     # A 16-bit Dest store truncates the fp32 result to bf16.
     if not data_format.is_32_bit():
@@ -140,6 +156,21 @@ def _run(data_format, exponent, const_exponent):
     )
 
 
+def _check_reciprocal(res, bases, exponent, data_format):
+    # The reciprocal rounds differently from 1/x, so compare to a tolerance far tighter than a skipped or
+    # overlapped row (a wrong ADDR_MOD_6 stride gives unrelated values).
+    expected = 1.0 / _golden(bases, exponent)
+    rtol = 2e-2 if not data_format.is_32_bit() else 1e-4
+    bad = ((res - expected).abs() > rtol * expected.abs()).nonzero().flatten().tolist()
+    assert not bad, (
+        f"1/x**{exponent} ({data_format.name}) off on {len(bad)} of {ELEMENTS_PER_TILE} lanes, first:\n"
+        + "\n".join(
+            f"  lane {i}: x = {bases[i].item():.9g}: got {res[i].item():.9g}, expected {expected[i].item():.9g}"
+            for i in bad[:16]
+        )
+    )
+
+
 @parametrize(data_format=DATA_FORMATS, exponent=runtime(EXPONENTS))
 def test_sfpu_power_iterative_runtime_exponent(data_format, exponent):
     _run(data_format, exponent, const_exponent=None)
@@ -148,3 +179,9 @@ def test_sfpu_power_iterative_runtime_exponent(data_format, exponent):
 @parametrize(data_format=DATA_FORMATS, exponent=EXPONENTS)
 def test_sfpu_power_iterative_constant_exponent(data_format, exponent):
     _run(data_format, exponent, const_exponent=exponent)
+
+
+# Exponent 0 returns before programming ADDR_MOD_6; the others program and restore it.
+@parametrize(data_format=DATA_FORMATS, exponent=[0, 1, 2, 5])
+def test_sfpu_power_iterative_then_reciprocal(data_format, exponent):
+    _run(data_format, exponent, const_exponent=exponent, then_recip=True)

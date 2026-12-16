@@ -251,13 +251,7 @@ inline void _sfpu_unary_power_fp32_(const uint32_t exponent) {
     }
 }
 
-inline void power_init() {
-    // calculate_unary_power_iterative's paired store walks dest through ADDR_MOD_6, advancing by the two
-    // rows the pair just wrote (one sfpi row is two dest counter steps), so the row loop needs no
-    // separate increment. Same contract as square_init.
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
-    math::reset_counters(p_setrwc::SET_ABD_F);
-}
+inline void power_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 /**
  * @brief Compute power operation
@@ -279,7 +273,7 @@ inline void calculate_unary_power(const uint32_t exponent) {
  * Each row runs the same multiply sequence as a single-row walk; pairing them shares the walk's
  * branches and lets each row's multiply cover the other's MUL latency, so no NOPs are needed.
  * The last squaring is skipped since its result is never used. Advances dst_reg by two rows: the second
- * store does it through ADDR_MOD_6 as programmed by @ref power_init.
+ * store does it through ADDR_MOD_6 as programmed by @ref calculate_unary_power_iterative.
  *
  * @param exp_minus_one Exponent minus one (the first factor is the base itself)
  */
@@ -310,8 +304,7 @@ sfpi_inline void _sfpu_unary_power_iterative_two_rows_(const uint32_t exp_minus_
  * @tparam APPROXIMATION_MODE Unused; the result is exact repeated multiplication in both modes.
  * @tparam ITERATIONS Number of Dest rows to process; must be even, since rows are processed in pairs.
  * @param exponent Non-negative integer exponent value
- * @note Call @ref power_init after any other SFPU init that writes ADDR_MOD_6; the row pairs advance Dest
- *       through it.
+ * @note Temporarily programs ADDR_MOD_6 to advance two rows per pair, then restores its one-row stride.
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_power_iterative(const uint32_t exponent) {
@@ -326,6 +319,8 @@ inline void calculate_unary_power_iterative(const uint32_t exponent) {
         return;
     }
     // Iterative approach for positive integer exponents
+    // The paired store advances two rows: two Dest counter steps per row.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
     const uint32_t exp_minus_one = exponent - 1;
     if (__builtin_constant_p(exponent) || exponent == 1) {
         // A constant exponent folds the walk to straight-line multiplies, and x^1 has no walk at all, so
@@ -341,6 +336,8 @@ inline void calculate_unary_power_iterative(const uint32_t exponent) {
             _sfpu_unary_power_iterative_two_rows_(exp_minus_one);
         }
     }
+    // Restore the shared ADDR_MOD_6 invariant (dest += 2) for the next op.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
 inline void sfpu_unary_pow_init() {
