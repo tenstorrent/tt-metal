@@ -12,6 +12,8 @@ import json
 import os
 import re
 import signal
+import subprocess
+import sys
 import time
 import traceback
 from glob import glob
@@ -22,7 +24,8 @@ import pytest
 import ttnn  # noqa: F401
 from loguru import logger
 
-import fasth3_ab
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # pytest.ini runs --import-mode=importlib: this folder is not on the path
+import fasth3_ab  # noqa: E402
 from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pme
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 from models.tt_dit.utils.test import ring_params
@@ -45,6 +48,21 @@ ARMS = {
 }
 ARM_KEYS = sorted({k for _, env, _ in ARMS.values() for k in env})
 SECS = ("encode", "denoising", "vae", "audio")
+QSH = os.environ.get("QUIET_SH")  # the broker-box kit's quiet.sh (a timing job sent with BROKER_BOX_QUIET=1); unset: no-op
+
+
+def _quiet(*args, wait=0):
+    """quiet.sh gate | mark start | mark end, outside every timed window."""
+    if not QSH:
+        return None
+    try:
+        p = subprocess.Popen(["bash", QSH, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if wait:
+            p.wait(timeout=wait)
+        return p
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.info(f"t2010: quiet {args}: {exc}")
+        return None
 
 
 def _sha(x):
@@ -172,7 +190,7 @@ def _run(mesh_device):
           "file": os.environ.get("H3_TRANSFORMER_FILE"), "adapter": ADAPTER,
           "mm": {k: os.environ.get(K + k) for k in ("QKV_MM_FIDELITY", "FF_UP_MM_FIDELITY", "SDPA_MM_FIDELITY", "AGMM_MODE")},
           "shifts": [os.environ.get(K + "VIDEO_SHIFT"), os.environ.get(K + "AUDIO_SHIFT")], **_host()})
-    last = None
+    last = gate = None
     for n, (arm, seed) in enumerate(todo, 1):
         need = ARMS[arm][2] * 2 + 5 if last is None else last * 1.15 + 10
         left = DEADLINE - time.time() if DEADLINE else 1e9
@@ -180,7 +198,19 @@ def _run(mesh_device):
             logger.info(f"t2010: stop before {arm} s{seed}: {left:.0f} s left, {need:.0f} s needed")
             (ROOT / "stopped").touch()
             return
+        if n == 1:
+            gate = _quiet("gate")  # waits for a quiet host while the dropped first clip runs
+        else:
+            if gate is not None:
+                try:
+                    gate.wait(timeout=160)
+                except subprocess.TimeoutExpired:
+                    logger.info("t2010: quiet gate still waits after 160 s")
+                gate = None
+            _quiet("mark", "start", wait=20)
         last = _clip(pipeline, prompt, arm, seed, n)
+        if n > 1:
+            _quiet("mark", "end", wait=20)
         (ROOT / f"done-{LABEL}-{arm}-s{seed}.json").write_text(json.dumps({"wall": last}))
         logger.info(f"t2010: clip {LABEL} {arm} s{seed} n{n}: {last:.2f} s")
     (ROOT / "done").touch()
