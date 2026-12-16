@@ -1,3 +1,5 @@
+CORRECTION 01:14 PST 12-16 (task #1948, fix round after review run 7805): the last line's "holds" is withdrawn. The clips are byte-identical with the encoder split on and off, but neither arm follows the sent voice (mean span cosine 0.06 against the 0.68 keep line), so the check cannot show that the split keeps the voice. snd1942t.py now needs both arms at or over the keep line and reads "does NOT hold" on these rows. Task #1947 fixes the voice-follow.
+
 | seed | clip | arm | voice span / whole | level dB | peak | clipped | noise floor dB | speech share | on against off, span / whole |
 |---|---|---|---|---|---|---|---|---|---|
 | 42 | untimed, the job's voice | split off | 0.10 / 0.10 | -20.81 | 0.7986 | 0 | -73.95 | 0.613 |  |

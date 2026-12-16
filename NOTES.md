@@ -158,6 +158,41 @@
 
 ## State 00:45 PST 12-16 (task #1948, run 7803): the two cells already have valid rows; nothing rerun
 
+- CORRECTED 01:14 PST 12-16 (section below): the gaps against p32 in this section and in the 00:11 / 00:21 / 00:35 PST sections (+0.13 / +0.12 "under", +0.63 / +0.74, the stage split and the +0.72 / -0.59 reconcile) are not like for like and are withdrawn; on against off stands.
 - voice-new-encsplit-off = arm `vs`, voice-new-encsplit-on = arm `vs8` of #1942's jobs 962 (blx04 00:01-00:09 PST) and 970 (00:18-00:27 PST), clips a (3 seeds, new pictures, new voice). Tables: `tt-project/t1942/results/time-job962.md`, `time-job970.md`.
 - Job 970: p32 9.38 s; off 10.12 s (+0.74); on 9.50 s (+0.12). Job 962: 9.43 / 10.06 (+0.63) / 9.57 (+0.13). Misses 0. Clips on = off on 12 of 12.
 - Sound: split does not follow the voice (0.06); not this task's fix: the coordinator's new code task owns it. No device job started here.
+
+## State 01:14 PST 12-16 (task #1948, run 7815: fix round after review round 1; notes and drivers only, no device job, nothing rerun)
+
+- CORRECTION 01:14 PST 12-16: the gap of the voice arms to the plain twin (encoder split on +0.13 s in job 962 and +0.12 s in job 970, "under
+  the 0.5 s line"; off +0.63 / +0.74 s) is NOT like for like and is withdrawn, with the stage split of that gap (00:11 PST section)
+  and its reconcile (+0.72 voice-only stages, -0.59 forwards; 00:35 PST section). Cause: drive1942.py (784ed2cc2d97, lines 309-313) gave
+  serving's 2048-row ladder and trace_audio=False only to the voice processes. Run logs of both jobs
+  (`/home/smarton/fasth3/data/t1942/out/time3-j962` and `time4-j970`, `packed sequence ... -> bucket ...`): plain 77722 -> 82688
+  (small 36282 -> 38912); voice arms 78241 / 78269 -> 79872 (small 36801 / 36829 -> 36864). So the plain twin's forwards ran on
+  82688 rows against 79872 (small 38912 against 36864; 778 / 2137 ms against 721 / 1937 ms a forward), and the voice arms ran an
+  untraced sound decode (0.40 s against 0.06 s). "The voice form runs its forwards faster" is not shown: the two forms were never
+  timed on the same padding.
+- STANDS: encoder split on against off (two voice processes, same ladder, same sound-trace state): 9.57 against 10.06 s (job 962) and
+  9.50 against 10.12 s (job 970), 0.49 and 0.62 s a clip saved; reference encode of a new voice 0.43 / 0.42 s against 0.99 s; clips
+  byte-identical on 12 of 12 pairs; 0 misses on timed clips.
+- Also corrected: the new voice of an `a` clip is the recording rolled by 16000*n samples = n/2 s at 32 kHz (the hand-over said n s).
+  Sound check: "holds" withdrawn; neither arm follows the voice (0.06 against the 0.68 keep line).
+- Not mine: task #1949 measures the arms on equal padding, task #1947 fixes the voice-follow. Sulphur and the chat were told at
+  00:56 PST (coordinator's note bc7c867431fca359); the hand-over ab2c8d2f5c876a59 is marked superseded in `tt-project/t1942/results/README.md`.
+- Kit (tt-project/t1942), so a copy does not repeat it: drive1942.py puts every process on serving's ladder and leaves the preset's
+  sound trace, and writes `ladder` and `trace_audio` in the load row; time1942.py gives a gap to p32 and a verdict only when the load
+  rows agree on both (else "not like for like"), and its own stage split is gone (the fasth3_ab table and reconcile stay);
+  snd1942t.py holds only when both arms' mean span cosine is at or over rows1886.PASS (0.68); rowsnote1942.sh takes the job folder
+  (or a pattern) as its 2nd argument. Removed, never ran: send1942c.sh, c21u08.inc, race1942.sh (without the second box it only
+  repeated the wait blx04-submit.sh and chain1942.sh make), the yyz2-c21u08 branches, plan letter r, the QUIET paths, arm vs2,
+  T1942_HEAD_START, the `cut` row. The earlier sections name these files as they were run.
+- The staged copy `/home/smarton/fasth3/data/t1942/job/` is the old kit as jobs 962 and 970 ran it: not edited. Stage the new files
+  before any new job.
+  Not run on a device: the edited driver (a voice process with the preset's sound trace and no tree warm-up; task #1949's
+  drive1949.py has the same form). A failure there is a `failed` row, not a wrong second.
+- Proof on recorded rows, no device (outputs in `tt-project/state/runs/7815/proof/`): snd1942t.py table on job 962's rows: base
+  "holds", head "does NOT hold". time1942.py on job 962's folder: base "encoder split on +0.13 s (under)", head "not like for like"
+  (the load rows record no ladder); on copies of the rows with equal ladder and trace state in the load rows the head gives
+  "+0.13 s (under)" again, with a different ladder or trace state on the plain row "not like for like".
