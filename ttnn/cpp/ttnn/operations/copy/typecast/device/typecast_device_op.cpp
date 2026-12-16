@@ -209,8 +209,6 @@ ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<TypecastDeviceOperation>, without_flag, tensor_args);
     }
-    // A shape-free call is one the row-major factory serves, which means an
-    // interleaved row-major input without sub_core_grids.
     TT_ASSERT(std::holds_alternative<TypecastRowMajorChunkedProgramFactory>(select_program_factory(args, tensor_args)));
     // The kernels take the row counts at run time. The row width sets the page
     // sizes, and with fewer rows than cores the core set follows the row count,
