@@ -71,3 +71,11 @@ Next (exact):
 6. `ttp note "ROWS serve line ..."`.
 7. tp-commit this file, `tp-commit --check`, write $TTP_RUN_DIR/result.json (status done, no_push, message for chat c3897f6).
 Folders written outside the task folder: /home/smarton/fasth3/private/serve (the serve file and its backup).
+
+## State 11:00 PST 12-16: steps 5 and 6 done
+- Step 5: note to sulphur 9fbee6d56f4a5530 sent 10:52 PST (text: note-sulphur.txt, 3891 chars; stored with newlines folded to spaces); `ttp note --status` at 11:00 PST: delivered, sulphur's daemon read it.
+- Step 6: ROWS note posted 10:55 PST (text: rows-note.txt, built by build_texts.py). One wrong link in it: ea56d04505b5 is ltx-server's head, not a tt-metal commit; corrected in a note at 10:57 PST and in build_texts.py.
+- Re-check 11:00 PST: serve line 1 names c3aa12b56948d8e4dc57859cbd2bf45964c4142c, origin/ltx-rt tip c3aa12b56948, `fasth3-serve-stale` prints nothing, rc 0.
+- 10:57 PST updates (blx04 reason line, old Eros restriction, order o1067 for task 1990): no change to this task.
+- Chat answer for c3897f6: message.md (built by `build_texts.py message <note id> <stale text>`).
+Next (exact): write $TTP_RUN_DIR/result.json (status done, no_push, message = message.md). Nothing else is open.

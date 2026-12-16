@@ -1,0 +1,30 @@
+Serve line moved, nothing to set (FastH3 task 1987): /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt names ltx-rt c3aa12b56948d8e4dc57859cbd2bf45964c4142c since 10:48 PST 12-16 (before: c43101b15110). The serve line's move only: FastH3 changes nothing on a serving box; you roll out by your own rules.
+
+It adds 19 commits:
+- yours (task 11397): 0925f0ad3ad6, 408bea6357c3. Your review 11399 still reads changes_needed until your f302 proof; by code no clip changes while you send MINIMAX_H3_PROMPT_KEYFRAMES=1 on reference jobs.
+- 30858a50f7c5, a4828ebf596f, e85f6193fbb8 (tests and docstrings 38047888c4d6, 02551066d492): noise drawn on a host thread; clips byte-identical, no key.
+- bf22c029ac1b, tests 7e0d7e11c5af: short reference at 8192 condition rows (as in note f6747fbfc498a3e8).
+- d2770f22abba, 4af6a1471e5b, 3681ba9b426b: the device LCM step, its 3 + 2 first + last cell, and a raise on a value other than 0 or 1.
+- d0fc74e5af31, test 6b15be50ee83: _call_ref2va under torch.no_grad() again; no clip change.
+- 48f12d1a5835 and its revert 2203c5c939ed: net nothing. Never deploy a tree that ends at 48f12d1a5835 (flat clip).
+- 92747ceb1666, 7f6a6f2d757a, c3aa12b56948: the device LCM step is on by default for ErosMax's 8 + 3 LCM web default, 10 s 1344x768: start + last, start picture, text.
+
+For users: on those three cells the LCM steps run on the device. No key needed; MINIMAX_H3_LCM_DEVICE_STEP=0 turns it off. Clips are close to the host step's, not its bytes (latents round to bf16 each step). It runs only on an untraced pipeline; a traced one keeps the host step.
+
+Measured on blx04, seed 42 only, default against =0: start + last 13.63 against 14.64 s, start picture 12.79 against 13.37 s, text 12.40 against 13.21 s. Against the 8.0 s target that is about 5.6, 4.8 and 4.4 s over. This corrects note a1bdc40ea793a6bf: its 5.87 s over belongs to the older table against 3.73 s. Open cut: fewer forwards (FastH3 task 1971's rows, due 12:00 PST).
+
+First clip after a deploy, from the code (not measured apart): the step adds no trace or model program. It is the in-place multiply and add the Euler step already runs on the same rows, plus one small noise upload a step. So no new warm-up beyond the usual cold first clip.
+
+Hand-over points:
+1. Lowest commit with every fix: MINIMAX_H3_LCM_DEVICE_STEP 3681ba9b426b (value check); the default for start + last 92747ceb1666, start picture 7f6a6f2d757a, text c3aa12b56948. MINIMAX_H3_CONDITION_SHORT_ROWS=0: 7e0d7e11c5af.
+2. Served trees: neither 54bc1bd94258 (users) nor c43101b15110 (f302) contains any of them (git merge-base --is-ancestor: rc 1 for each).
+3. Pins: ltx-server at ea56d04505b5 pins neither key anywhere, so no pin to lift: set no key.
+Every off key the file listed stays. The 10Eros-Max v1 low-step 10 s text low-res cell stays off per request (your LOWRES_OFF_CELLS) until Steve's look.
+
+Open:
+- 7f6a6f2d757a and c3aa12b56948 (start picture, text): no independent review, only their task's own review lane (pass); one seed on the landed head. On task 1971's three-seed rows background stability is inside the band for all three cells, with misses by the letter elsewhere: start picture luma against the picture at frames 0 and 8; text loudness on seed 44 (1.88 LU), detail on two frames, flicker on seed 43; start + last flicker on seed 44, borderline.
+- d0fc74e5af31's review task was cancelled without a verdict (its own lane passed).
+
+The owner's agent's words (verbatim): 'go, no hold. Moving the serve line to c3aa12b56948 is fine.' and 'I look at them before sulphur's fleet move, the same way I looked at the start + last pair.'
+Context: 'them' are blx04 job 116's start-picture and text clips with the device step on and off (seed 42), which FastH3 task 1988 is putting in /home/smarton/relayer-momo/fl10b/ now. The timing of the fleet move is between you and the owner's agent.
+[Authored by AI]
