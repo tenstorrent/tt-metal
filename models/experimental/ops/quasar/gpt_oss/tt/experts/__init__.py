@@ -92,9 +92,11 @@ class Experts:
         # Cache prefill sparsity (created once, reused for all prefill calls)
         self.prefill_sparsity = self._create_prefill_sparsity()
 
-        # Pre-allocate trace-safe indexed decode tables (dummy sparsity + ROW_MAJOR bias tables for
-        # ttnn.embedding gather) once at init when Quasar single-device sparse prefetch can use INDEX_LIST.
+        # Pre-allocate trace-safe indexed decode tables (dummy sparsity, ROW_MAJOR bf16 expert-id LUT,
+        # and ROW_MAJOR bias tables for ttnn.embedding gather) once at init when Quasar single-device
+        # sparse prefetch can use INDEX_LIST.
         self._indexed_dummy_sparsity = None
+        self._indexed_id_lut_rm = None
         self._indexed_bias_rm = None
         self._can_indexed_decode = self._init_indexed_decode_buffers()
 
@@ -127,6 +129,15 @@ class Experts:
             device=self.mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        # ROW_MAJOR bf16 LUT [0.0 .. E-1] gathered by UINT16 expert_indices to produce bf16 indices
+        # for ttnn.embedding without calling typecast(UINT16), which Quasar rejects as a DFB format.
+        self._indexed_id_lut_rm = ttnn.from_torch(
+            torch.arange(self.config.num_experts, dtype=torch.bfloat16).unsqueeze(0),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.bfloat16,
+            device=self.mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
 
         def _to_rm_table(bias_tile):
             bias_4d = ttnn.reshape(bias_tile, (1, 1, self.config.num_experts, int(bias_tile.shape[-1])))
@@ -143,7 +154,7 @@ class Experts:
         """True when B=1 decode can route directly via topk(prefetcher_signal_id=...) + INDEX_LIST."""
         if not self._can_indexed_decode or not prefetch.indexed_decode_enabled():
             return False
-        actual_tokens = hidden_states.volume() // self.config.hidden_size
+        actual_tokens = hidden_states.logical_volume() // self.config.hidden_size
         return actual_tokens == 1
 
     def _create_prefill_sparsity(self):
@@ -208,6 +219,7 @@ class Experts:
                 program_config=self.program_config,
                 topk_expert_indices=topk_expert_indices,
                 dummy_sparsity=self._indexed_dummy_sparsity,
+                id_lut_rm=self._indexed_id_lut_rm,
                 bias_rm=self._indexed_bias_rm,
             )
         else:

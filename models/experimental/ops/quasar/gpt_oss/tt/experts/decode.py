@@ -63,6 +63,7 @@ def _decode_forward_indexed(
     routing_weights,
     topk_expert_indices,
     dummy_sparsity,
+    id_lut_rm,
     bias_rm: dict,
     weights: ExpertWeights,
     config: ExpertConfig,
@@ -80,13 +81,15 @@ def _decode_forward_indexed(
         k, weights.intermediate_size_per_device, mesh_device, dtype=activation_dtype
     )
 
-    # Convert UINT16 TILE topk indices to ROW_MAJOR BFLOAT16 once for the 3 per-expert bias gathers.
-    # BFLOAT16 represents every integer in [0, 256] exactly (covers E=32 and E=128 without loss)
-    # and is accepted directly by ttnn.embedding on Quasar (where typecast to UINT32 is unsupported).
-    ids_bf16 = ttnn.typecast(topk_expert_indices, ttnn.bfloat16)
-    ids_bf16_rm = ttnn.to_layout(ids_bf16, ttnn.ROW_MAJOR_LAYOUT)
-    ids_bf16.deallocate(True)
-    ids_bf16_rm = ttnn.reshape(ids_bf16_rm, (1, k))
+    # Convert UINT16 TILE topk indices to ROW_MAJOR BFLOAT16 without calling typecast(UINT16),
+    # which Quasar rejects because UInt16 is not a supported DFB format:
+    # 1. to_layout(ROW_MAJOR) uses untilize_with_unpadding (declares Int16 DFB, bit-exact for 16-bit);
+    # 2. gather(ROW_MAJOR bf16 LUT [1, E], dim=-1, index=ids_rm_u16) stages UINT16 indices in a
+    #    scratchpad and emits [1, k] ROW_MAJOR BFLOAT16 exact expert IDs (0..256) for ttnn.embedding.
+    ids_rm_u16 = ttnn.to_layout(topk_expert_indices, ttnn.ROW_MAJOR_LAYOUT)
+    ids_rm_u16 = ttnn.reshape(ids_rm_u16, (1, k))
+    ids_bf16_rm = ttnn.gather(id_lut_rm, dim=-1, index=ids_rm_u16)
+    ids_rm_u16.deallocate(True)
 
     try:
         # Gate projection: [1, 1, 1, H] x [1, E, H, I] (indexed by k ids) -> compact [1, k, 1, I]
@@ -197,6 +200,7 @@ def decode_forward(
     program_config: ProgramConfig,
     topk_expert_indices=None,
     dummy_sparsity=None,
+    id_lut_rm=None,
     bias_rm: dict | None = None,
 ):
     """
@@ -213,6 +217,7 @@ def decode_forward(
         program_config: Model-specific program configs
         topk_expert_indices: Optional compact UINT16 expert id list [1, k] from ttnn.topk
         dummy_sparsity: Optional pre-allocated [1, 1, 1, E] ROW_MAJOR dummy mask for indexed mode
+        id_lut_rm: Optional pre-allocated [1, E] ROW_MAJOR BFLOAT16 expert-id LUT for indexed mode
         bias_rm: Optional dict of ROW_MAJOR [1, 1, E, width] bias tables for indexed mode
 
     Returns:
@@ -237,6 +242,7 @@ def decode_forward(
         and ep == 1
         and topk_expert_indices is not None
         and dummy_sparsity is not None
+        and id_lut_rm is not None
         and bias_rm is not None
         and int(routing_weights.shape[-1]) == config.num_experts_per_tok
     ):
@@ -245,6 +251,7 @@ def decode_forward(
             routing_weights=routing_weights,
             topk_expert_indices=topk_expert_indices,
             dummy_sparsity=dummy_sparsity,
+            id_lut_rm=id_lut_rm,
             bias_rm=bias_rm,
             weights=weights,
             config=config,
