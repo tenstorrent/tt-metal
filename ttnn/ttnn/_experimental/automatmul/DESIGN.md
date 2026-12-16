@@ -8237,6 +8237,20 @@ payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 
   Per-core map for (a): sender RISCV_0 NoC0 (in1 + in0 reads, EP_NOC0 doors), RISCV_1 NoC1 (multicast, credits, posted
   writes + fence; no DRAM read inside the open multicast); receivers RISCV_0 NoC0 (own-side il), RISCV_1 NoC1 (in0
   receive, cross reads <= 1 KiB, posted writes + fence); TRISCs none: no two RISCs of a core on one NoC.
+- **Merged tcheda/automatmul (dfb504d7acc: NWT R2, K pad, raw cache by spec, batched DRAM) into krn (406290b2cda).**
+  Conflicts: mm2d_in0_sender.cpp (the AMM_RD1 read macro next to nwt's inactive AMM_SPARSE paths; under AMM_RD1 the
+  sparsity rows' DRAM reads are capped at 1 KiB, `AMM_SP_RD_MAX` 1024) and cost2d.cpp plan_batched (nwt's L1 weight
+  latency with the fence term). Offline: the 830 prices equal the pre-merge krn's (`krn/out_p/m2` against `mrg`);
+  against dfb504d7acc (`u2dfb5`) only the fence term (2D median +0.30 %, max +1.86 %; BANDS +0.43 %, max +1.36 %; 1D
+  +0.14 %, max +0.83 %; native-sharded 0), 18 picks change configuration (9 of the 332 release runs), none mode. Audit
+  (`krn/out/m2_rel`, `m2_cov`): 858 release programs clean (doors under both tables, 0 lock exposures, fence check),
+  coverage unchanged from cov3 (the 12 refusals are the planner's GCL split refusals). Host build -Werror clean
+  (sandbox, 0 warnings); the kernels JIT on device only.
+- **Deeper in0 ring (STEP 1), note from the pricing agent (prva, 2026-12-16).** In in0r_il.cpp order 0 the credit for
+  block k waits for the core's NoC0 barrier of block k - 2 through il_go(k - 1): a 3-block loop independent of
+  nslot0. A deeper ring loosens only the slot loop unless the credit also leaves the il_go wait; orders 1-3 moved it
+  and measured slower (round 17), so a design must beat order 0 on both platforms. prva's q27_inproj zone stamps come
+  to KRN.
 
 ### 2.42 Bounds at or below their estimates; constants' provenance (PRV, 2026-12-16)
 
