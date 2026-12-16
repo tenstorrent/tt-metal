@@ -13,8 +13,8 @@ byte per element. The reader paths these tests pin:
   * bfloat8_b weight / bias: staged row 0 decoded to bf16 into the affine maps (word copies; odd C/G halfword stores);
   * bfloat8_b weight / bias under bf16 / Float32 input (TILE + ROW_MAJOR);
   * the residency regimes (1088 B pages in the L1 solve), several units per core, a large shape.
-The output contract (TILE output, output dtype = input dtype, TOLERANCES[bfloat8_b] = (0.99, 0.10)) is checked by
-run_group_norm; test_op_error_quantized_input checks the op's own error at a tighter bound.
+The output contract (TILE output, output dtype = input dtype, TOLERANCES[bfloat8_b]) is checked by run_group_norm;
+test_op_error_quantized_input checks the op's own error at a tighter bound.
 """
 
 import pytest
@@ -121,7 +121,7 @@ def test_op_error_quantized_input(device, shape, num_groups):
     out = ttnn.group_norm(tt_x, num_groups, weight=tt_g, bias=tt_b, epsilon=EPS)
     expected = torch_group_norm(xq, num_groups, gamma=gq, beta=bq, eps=EPS)
     # The output's own bfloat8_b rounding (7-bit mantissas under a shared exponent) dominates what remains.
-    check_output(out, expected, shape=shape, dtype=B8, expected_layout=TILE, tolerance=(0.9995, 0.03))
+    check_output(out, expected, shape=shape, dtype=B8, expected_layout=TILE, tolerance=(0.9995, 0.02))
 
 
 def _run_in_regime(device, assert_inputs_regime, inputs, regime):
