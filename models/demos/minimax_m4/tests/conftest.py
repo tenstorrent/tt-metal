@@ -15,15 +15,43 @@ Goldens come only from reference/golden.py (the reference seam); thresholds from
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
 from models.demos.minimax_m4.reference import golden, thresholds, weights_source
 
 _DEVICE_FIXTURES = {"mesh_device", "device"}
+_MOCK_DESC = (
+    Path(__file__).resolve().parents[4]
+    / "tests/tt_metal/tt_fabric/inter_domain/cluster_descriptors/bh_galaxy_half_a_cluster_desc.yaml"
+)
+
+
+def pytest_addoption(parser):
+    """--blaze-device cpu (t4 2026-12-16, every CPU test run): deselect every test that needs a mesh device
+    (m4_silicon) and force host-only mode (M4_HOST_ONLY=1 + the mock cluster), so nothing opens the real UMD.
+    Any test needing a mesh device is a device test and needs a device slot."""
+    try:
+        parser.addoption(
+            "--blaze-device",
+            action="store",
+            default=None,
+            choices=("cpu", "device"),
+            help="cpu: deselect mesh-device (m4_silicon) tests and force host-only mode",
+        )
+    except ValueError:  # already registered by another conftest
+        pass
+
+
+def _cpu_only(config) -> bool:
+    return config.getoption("--blaze-device", default=None) == "cpu"
 
 
 def pytest_configure(config):
+    if _cpu_only(config):
+        os.environ["M4_HOST_ONLY"] = "1"
+        os.environ.setdefault("TT_METAL_MOCK_CLUSTER_DESC_PATH", str(_MOCK_DESC))
     config.addinivalue_line("markers", "m4_silicon: MiniMax-M4 test that needs Blackhole silicon")
     config.addinivalue_line("markers", "m4_probe: MiniMax-M4 bring-up probe / perf tool, not run in CI")
     config.addinivalue_line(
@@ -61,6 +89,12 @@ def pytest_collection_modifyitems(config, items):
         need = shape[0] * shape[1] if shape else 1
         if chips < need:
             item.add_marker(pytest.mark.skip(reason=f"needs Blackhole silicon: {need} chip(s), this host sees {chips}"))
+    if _cpu_only(config):
+        keep = [i for i in items if not i.get_closest_marker("m4_silicon")]
+        dropped = [i for i in items if i.get_closest_marker("m4_silicon")]
+        if dropped:
+            config.hook.pytest_deselected(items=dropped)
+            items[:] = keep
 
 
 @pytest.fixture(scope="session")
