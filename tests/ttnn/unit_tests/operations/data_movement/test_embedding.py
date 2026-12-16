@@ -1285,3 +1285,41 @@ def test_embedding_bf8_tile_weight_rejects_bf8_row_major_output(device, expect_e
     weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "Can only typecast output embeddings when producing TILE_LAYOUT output"):
         ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat8_b)
+
+
+# An index at or past the table's row count has no row: it gets zeros, not whatever follows the
+# table in DRAM. Another tensor is allocated right after the table so a read past the end returns
+# its data. Covers each of the four reader kernels.
+@pytest.mark.parametrize(
+    "index_dtype, index_layout, output_layout, runtime_rows, padding_idx",
+    [
+        (ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, False, None),
+        (ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT, False, None),
+        (ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT, True, None),
+        (ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, False, 2),
+        (ttnn.uint32, ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, False, None),
+        (ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, False, None),
+    ],
+    ids=["rm", "tile", "runtime_rows", "padded", "tile_indices", "bf16_indices"],
+)
+def test_embedding_out_of_range_index_reads_zeros(
+    device, index_dtype, index_layout, output_layout, runtime_rows, padding_idx
+):
+    torch.manual_seed(0)
+    vocabulary_size, hidden_embedding_dim = 64, 64
+    torch_weights = torch.randn(vocabulary_size, hidden_embedding_dim).to(torch.bfloat16)
+    torch_other = (torch.arange(256 * hidden_embedding_dim) % 251 + 1000).reshape(256, -1).to(torch.bfloat16)
+    weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    other = ttnn.from_torch(torch_other, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    indices = torch.tensor([[1, 63, 64, 65, 100, 1000] + [2] * 26])
+
+    input_tensor = _indices_to_device(indices, index_dtype, index_layout, device)
+    output_tensor = ttnn.embedding(
+        input_tensor, weights, padding_idx=padding_idx, layout=output_layout, runtime_rows=runtime_rows
+    )
+
+    in_range = indices < vocabulary_size
+    expected = torch.nn.functional.embedding(indices * in_range, torch_weights) * in_range.unsqueeze(-1)
+    result = ttnn.to_torch(output_tensor).reshape(expected.shape)
+    ttnn.deallocate(other)
+    assert_equal(expected, result)
