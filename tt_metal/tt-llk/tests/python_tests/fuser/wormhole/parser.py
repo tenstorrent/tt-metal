@@ -55,6 +55,7 @@ from fuser.validator import (
     UnarySfpuMathSchema,
     eltwise_unpacker_rules,
     forced_unpackers,
+    reject,
     require_dest_tiles,
     require_src_a_tiles,
     require_src_b_tiles,
@@ -137,6 +138,19 @@ _eltwise_checks = [
 ]
 _eltwise_lofi_checks = [*_eltwise_checks, LOFI_ONLY]
 
+# Configs the WH LLK refuses (experimental/llk_math_reduce_custom.h asserts them) or
+# documents as unsupported (llk_math_transpose_dest.h)
+_block_max_16x32_no_dest_acc = reject(
+    lambda s, a, b: s._dest_acc
+    and a is not None
+    and a.tile_shape.tile_dims == (16, 32),
+    "16x32 reduce_block_max_row is not supported with dest_acc",
+)
+_transpose_dest_16b_needs_faces = reject(
+    lambda s, a, b: not s._dest_acc and not s.transpose_faces.value,
+    "TransposeDest of a 16-bit Dst always transposes the faces too: set transpose_faces",
+)
+
 _matmul_checks = [
     NO_REUSE_DEST,
     MATMUL_OPERAND_DIMS,
@@ -191,6 +205,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("ReduceBlockMaxUnpacker"),
             require_src_a_tiles((32, 32), (16, 32)),
+            _block_max_16x32_no_dest_acc,
         ],
     ),
     "ReduceBlockMaxRuntime": (
@@ -199,6 +214,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("ReduceBlockMaxRuntimeUnpacker"),
             require_src_a_tiles((32, 32), (16, 32)),
+            _block_max_16x32_no_dest_acc,
         ],
     ),
     "SubBcastColCustom": (
@@ -216,6 +232,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("TransposeDestUnpacker"),
             TRANSPOSE_WITHIN_FACE_REQUIRED,
+            _transpose_dest_16b_needs_faces,
             require_dest_tiles((32, 32)),
         ],
     ),

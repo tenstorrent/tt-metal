@@ -45,6 +45,9 @@ class EltwiseFpu(Fpu):
         broadcast_type = compute_unit.broadcast_type.cpp_enum_value
         reuse_dest = compute_unit.reuse_dest.cpp_enum_value
         acc_to_dest = compute_unit.acc_to_dest.cpp_enum_value
+        if compute_unit.reuse_dest.value != "NONE":
+            # acc_to_dest only steers the unpacker when Dst is a source
+            acc_to_dest = "false"
 
         return (
             f"// Operation {stage}: Eltwise {op} FPU\n"
