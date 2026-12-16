@@ -929,3 +929,26 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
   3. After j19: picker cells' loudness (fl5p4s, st5p4s, st10p4s, tx10p4s), 'VERDICT tx10p4: proposal' or 'miss' (never
   'go'), the final table and the chat message. 4. A later wait: write a new probe (probe-8115.sh passes at once after
   the fl6 verdict only if c9 or post2 has ended; else it keeps waiting on them, which is right).
+
+## State 14:58 PST 12-16 (run 8125, hand-off)
+- fl6 loudness re-read is in (job j17 try 2 = broker job 210, tree-8f14ca6224ce, load line refine_sound holds
+  [8,8,3,"lcm"], picture keys equal to the first read 9 of 9 in both arms). Rows:
+  /home/smarton/fasth3/data/t1971/read/fl6s/sound-fl6s.jsonl. On - off in LU: 42 +0.15, 43 -0.12, 44 +0.29, 45 +0.12,
+  46 +0.42, 47 +0.37, 48 +0.09, 49 +2.73, 50 +0.83. No clipping (peak 0.861 off, 0.867 on).
+- Posted 14:55 PST (ttp note rc 0): 'VERDICT fl6: miss' (seed 49 at 2.73 times its 1 LU bar, a real miss by the written
+  line; rule not rewritten). Text: /home/smarton/fasth3/data/t1971/verdict-fl6-reread.txt. The poster had posted
+  'ROWS fl6 loudness re-read' at 14:51 PST (key snd-fl6s, code 0).
+- For the listen: /home/smarton/fasth3/private/lcm-device-step-cells/fl6s/ (18 wavs, the two mp4 of seed 49, INDEX.txt),
+  made by /home/smarton/fasth3/data/t1971/wavs-fl6s.sh through fasth3-cpu. A write outside the task folders.
+- Loudness re-reads so far: fl10p4s pass, st6s pass, fl15s pass, fl10s pass (worst -0.45 LU), fl6s miss.
+- Chain c9: j17 try 3 (st10s, tx10s, st5s, tx5s) is refused at submit since 14:51 PST, 'blx04 held by a live stream';
+  it retries every 30 s (cap 600 tries) and then runs j19 (picker cells). Nothing to do by hand.
+- CPU list: four places on st6 motion, then fl15 motion, tx5, st5; the posters post the rows. All six lines in
+  posted-8065.txt have code 0.
+- Wake probe unchanged: `bash tt-project/t1971/probe-8115.sh` (its fl6 branch no longer fires; c9's .rc, post2's .rc, or
+  17:15 PST with st6 or fl15 motion not posted).
+- Next run: 1. `cut -f1,2,3 /home/smarton/fasth3/data/t1971/posted-8065.txt`: post again any non-zero line.
+  2. `tt-project/harness/bin/fasth3-cpu python_env/bin/python tt-project/t1971/sound1971.py j17` (st10s, tx10s, st5s,
+  tx5s) and `... j19` (fl5p4s, st5p4s, st10p4s, tx10p4s) if the posters have not posted them. 3. 'VERDICT tx10p4:
+  proposal' or 'miss' (never 'go'). 4. The final per-cell table (sources: data dir note-*.txt, posted-8065.txt, the
+  State blocks above) and the chat message. 5. Follow-up for the 109 CPU lines with no scoring route.
