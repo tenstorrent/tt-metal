@@ -62,8 +62,7 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
         "ttnn/cpp/ttnn/operations/data_movement/fold/device/kernels/dataflow/reader_dram2dfb_tiled.cpp";
     constexpr const char* WRITER_TILED =
         "ttnn/cpp/ttnn/operations/data_movement/fold/device/kernels/dataflow/writer_dfb2dram_for_tiled_input.cpp";
-    // Untilize's Metal 2.0 compute kernel that reads its block count at runtime, shared with the
-    // untilize op and kept in its directory rather than copied into fold's tree.
+    // Untilize's compute kernel, which reads its block count at runtime.
     constexpr const char* COMPUTE_UNTILIZE =
         "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks_metal2.cpp";
 
@@ -164,8 +163,6 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
     if (fp32_dest_acc_en) {
         compute_cfg.unpack_modes.insert({SRC0, UnpackMode::UnpackToDest});
     }
-    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core
-    // share one compute kernel.
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = std::filesystem::path{COMPUTE_UNTILIZE},
