@@ -11,6 +11,7 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#include "ckernel.h"
 #include "experimental/kernel_args.h"
 
 void kernel_main() {
@@ -98,12 +99,20 @@ void kernel_main() {
 
     DataflowBuffer dfb_ex_partial(dfb::ex_partial);
     DataflowBuffer dfb_ex_global(dfb::ex_global);
-    const DataflowBuffer dfb_in0(dfb::in0);
+    DataflowBuffer dfb_in0(dfb::in0);
 #ifdef READER_REPACK
     DataflowBuffer dfb_repack(dfb::repack);
     DataflowBuffer dfb_repack_out(dfb::repack_out);
 #endif
-    const DataflowBuffer dfb_out0(dfb::out0);
+    DataflowBuffer dfb_out0(dfb::out0);
+
+#if defined(TILIZE_IN) and not defined(READER_REPACK)
+    // The input shard is already in L1. Compute tilizes it without waiting but pops every page, so mark the
+    // whole shard present here to keep in0's counts balanced.
+    constexpr uint16_t in0_pages = per_core_M * per_core_N;
+    dfb_in0.reserve_back(in0_pages);
+    dfb_in0.push_back(in0_pages);
+#endif
 
     constexpr uint32_t single_tile_size_bytes = get_tile_size(dfb::ex_partial);
     // This is the stride between two consecutive local means/variances in the dfb_ex_partial
@@ -203,6 +212,11 @@ void kernel_main() {
             // Write this to dfb_ex_global
             p_global_means[0] = global_result.mean;
             p_global_vars[0] = global_result.variance;
+
+            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
+            // back, which makes those stores land before the NoC multicast reads this L1.
+            (void)ckernel::load_blocking(p_global_means);
+            (void)ckernel::load_blocking(p_global_vars);
 
             // mcast to other cores
             if constexpr (num_mcast_cores > 1) {
@@ -307,5 +321,14 @@ void kernel_main() {
         noc.async_read_barrier();
         dfb_repack_out.pop_front(per_core_N);
     }
+#endif
+
+#if not(defined(READER_REPACK) and defined(UNTILIZE_OUT))
+    // out0 is the output shard. Compute pushes the whole block into it and nothing reads it as a stream, so
+    // drain it here once compute is done. Skipped where compute pushes nothing into out0 (repack writes it
+    // directly).
+    constexpr uint16_t out0_pages = per_core_M * per_core_N;
+    dfb_out0.wait_front(out0_pages);
+    dfb_out0.pop_front(out0_pages);
 #endif
 }

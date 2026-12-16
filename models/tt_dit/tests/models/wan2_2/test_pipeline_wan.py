@@ -5,6 +5,9 @@
 import itertools
 import math
 import os
+import re
+import shutil
+from pathlib import Path
 
 import numpy as np
 import PIL
@@ -20,6 +23,7 @@ from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineCon
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelineI2V
 from models.tt_dit.pipelines.wan.quant_config import QuantConfig, set_quant_config
 from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
+from models.tt_dit.utils import vbench_bundle
 from models.tt_dit.utils.vbench import assert_vbench_quality
 
 from ....utils.test import (
@@ -28,7 +32,7 @@ from ....utils.test import (
     ring_params_req_exact_devices,
     skip_if_unsupported_num_links,
 )
-from .common import DEMO_PROMPT, check_first_frame_matches_seed, check_output_sanity, demo_image
+from .common import DEMO_PROMPT, check_first_frame_matches_seed, check_output_sanity, demo_image, vbench_scorer
 
 PROMPTS = {
     "t2v": "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage.",
@@ -66,6 +70,10 @@ CLIP_THRESHOLDS = {
 # This test runs a single prompt at a single seed, and is therefore too sensitive
 # to numeric fluctuation to support strict thresholds; the multi-prompt, multi-seed gate
 # is in test_performance_wan.py. RUN_VBENCH=0 skips this one where that gate runs instead.
+#
+# The clip scores on the device by default (see common.vbench_scorer), after the test has released it;
+# VBENCH_EXPORT_DIR instead leaves a bundle per test in a subdirectory of it, for a later
+# `vbench_bundle evaluate --bundle DIR/*/` step.
 VBENCH_THRESHOLDS = {
     "t2v": {
         720: {
@@ -145,6 +153,7 @@ VBENCH_THRESHOLDS = {
 )
 @pytest.mark.parametrize("model_type", ["t2v", "i2v"], ids=["t2v", "i2v"])
 def test_pipeline_inference(
+    vbench_after_device: list,  # first, so it is torn down after mesh_device
     mesh_device,
     mesh_shape,
     sp_axis,
@@ -159,6 +168,7 @@ def test_pipeline_inference(
     model_type,
     no_prompt,
     request,
+    tmp_path,
 ):
     # The BH 4x8 ring and the bf8 LoFi rows were only brought up for T2V.
     if model_type == "i2v" and (
@@ -176,6 +186,10 @@ def test_pipeline_inference(
 
     if tuple(mesh_device.shape) == (2, 2) and height > 480:
         pytest.skip("2x2 lacks the DRAM capacity for 720p")
+
+    run_vbench = os.environ.get("RUN_VBENCH", "1") != "0"
+    vbench_export_dir = os.environ.get("VBENCH_EXPORT_DIR")
+    scorer = vbench_scorer(export_dir=vbench_export_dir) if run_vbench else None
 
     num_frames = 81
     num_inference_steps = 40
@@ -304,20 +318,39 @@ def test_pipeline_inference(
                 f"Per-frame scores: {[f'{s:.2f}' for s in scores]}"
             )
 
-    def check_output_with_vbench(prompt, number):
-        if os.environ.get("RUN_VBENCH", "1") == "0":
+    def check_output_with_vbench(prompt, number, seed):
+        if not run_vbench:
             logger.info("RUN_VBENCH=0, skipping VBench quality gate")
             return
-        if int(ttnn.distributed_context_get_rank()) == 0:
-            thresholds = VBENCH_THRESHOLDS[model_type][resolution]
+        if int(ttnn.distributed_context_get_rank()) != 0:
+            return
+        thresholds = VBENCH_THRESHOLDS[model_type][resolution]
+        if scorer == "cpu":
             assert_vbench_quality(output_filename(number), prompt=prompt, thresholds=thresholds)
+            return
+        # A one-clip bundle, scored on the device once the test has released it (or exported).
+        test_id = re.sub(r"[^A-Za-z0-9_.-]", "_", request.node.name)
+        base = Path(vbench_export_dir) / test_id if vbench_export_dir else tmp_path / "vbench"
+        bundle = base if number == 0 else base.with_name(f"{base.name}_{number}")
+        vbench_bundle.create_bundle(bundle)
+        shutil.copyfile(output_filename(number), vbench_bundle.clip_path(bundle, 0, seed))
+        vbench_bundle.write_manifest(
+            bundle,
+            prompts=[vbench_bundle.GatePrompt(prompt, thresholds)],
+            seeds=[seed],
+            **vbench_bundle.device_scorer(),
+        )
+        if vbench_export_dir:
+            logger.info(f"VBench bundle written to {bundle}; scored after pytest")
+        else:
+            vbench_after_device.append(bundle)
 
-    def check_all(prompt, number, frames):
+    def check_all(prompt, number, seed, frames):
         # Run every check before failing, so one run reports all of them.
         failures = []
         for check in (
             lambda: check_output_with_clip(prompt, frames),
-            lambda: check_output_with_vbench(prompt, number),
+            lambda: check_output_with_vbench(prompt, number, seed),
         ):
             try:
                 check()
@@ -327,7 +360,7 @@ def test_pipeline_inference(
 
     if no_prompt:
         frames = run(prompt=prompt, number=0, seed=default_seed)
-        check_all(prompt, 0, frames)
+        check_all(prompt, 0, default_seed, frames)
     else:
         for i in itertools.count():
             new_prompt = input("Enter the input prompt, or q to exit: ")
@@ -336,4 +369,4 @@ def test_pipeline_inference(
             if prompt[0] == "q":
                 break
             frames = run(prompt=prompt, number=i, seed=i)
-            check_all(prompt, i, frames)
+            check_all(prompt, i, i, frames)

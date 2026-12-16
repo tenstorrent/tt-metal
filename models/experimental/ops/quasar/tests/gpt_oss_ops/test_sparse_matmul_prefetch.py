@@ -244,3 +244,43 @@ def test_sparse_matmul_prefetch_down_prefill(ttnn_mesh_device, monkeypatch, pref
             assert _pcc(got[e], pt_act[0, e].float() @ pt_weight[0, e].float()) > 0.99, f"expert {e} PCC failed"
         else:
             assert torch.count_nonzero(got[e]) == 0, f"masked expert {e} was not zero"
+
+
+@G.with_default_mesh()
+def test_sparse_matmul_prefetch_down_prefill_row_chunks(ttnn_mesh_device, monkeypatch, prefetch_cleanup):
+    """Prefill down with the output block too big for L1: A runs in row chunks that share the mask and nnz.
+
+    The chunk size is forced to one tile row, so the 4 tile rows of A make 4 ops whose outputs are joined.
+    """
+    _require_two_node_prefetcher(ttnn_mesh_device)
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setattr(prefetch, "_sparse_chunk_tiles", lambda *args: 1)
+    torch.manual_seed(5)
+    m = 4 * _M
+    pt_act = torch.randn(1, _E, m, _K)
+    pt_weight = torch.randn(1, _E, _K, _N)
+    activation = _device(pt_act, ttnn_mesh_device, ttnn.TILE_LAYOUT)
+    weight = _device(pt_weight, ttnn_mesh_device, ttnn.TILE_LAYOUT)
+    sparsity = _device(_mask(_ACTIVE), ttnn_mesh_device, ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG)
+    output = prefetch.sparse_matmul(
+        activation,
+        weight,
+        sparsity=sparsity,
+        nnz=len(_ACTIVE),
+        is_input_a_sparse=True,
+        program_config=_prefill_config(per_core_m=4),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        dtype=ttnn.bfloat16,
+    )
+    got = ttnn.to_torch(output).float().reshape(_E, m, _N)
+    for e in range(_E):
+        if e in _ACTIVE:
+            assert _pcc(got[e], pt_act[0, e].float() @ pt_weight[0, e].float()) > 0.99, f"expert {e} PCC failed"
+        else:
+            assert torch.count_nonzero(got[e]) == 0, f"masked expert {e} was not zero"
+
+
+def test_sparse_matmul_prefetch_uneven_nnz_is_refused(expect_error):
+    """A static nnz that cannot split over the groups is an error, not a guess."""
+    with expect_error(ValueError, "does not split evenly"):
+        prefetch._split_nnz(7, 4)

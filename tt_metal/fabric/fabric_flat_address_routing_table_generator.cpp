@@ -7,7 +7,7 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 
 #include "llrt/metal_soc_descriptor.hpp"

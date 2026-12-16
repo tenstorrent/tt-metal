@@ -2,9 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import os
 import time
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Optional, Tuple, Union
 
@@ -288,8 +290,16 @@ class TtPrefillRuntime:
         # Traced packed forward: {n: controller of the capture for n real chunks} for n < forward_chunks (the capture
         # for a full forward stays in _controller). Every capture writes the same _trace_output / _trace_indices_out.
         self._controllers_by_real_count = {}
+        # The captures replayed for forwards with a chunk at or past this runtime's full-layer cutoff (their full
+        # layers dispatch every chunk): (controller, packed captures by real-chunk count); None when there are none.
+        self._dispatch_captures = None
+        # Whether the captured full layers gather into a buffer with fewer rows than their cache (capture_trace).
+        self._full_layer_gathers_bounded = False
         # Programs each packed capture added to the program cache, by real-chunk count; every entry should be 0.
         self.capture_new_programs = {}
+        # The same for the captures with full layers dispatching (_dispatch_captures), the full forward's under
+        # forward_chunks.
+        self.dispatch_capture_new_programs = {}
 
         self._build_model(state_dict)
 
@@ -375,7 +385,7 @@ class TtPrefillRuntime:
                 self._build_mtp_predictor()
 
         self._build_start = time.perf_counter()
-        self.model = self.MODEL_CLS(
+        self.model = self._new_model(
             mesh_device=self.mesh_device,
             config=self.hf_config,
             model_cfg=model_cfg,
@@ -449,6 +459,14 @@ class TtPrefillRuntime:
             first_layer_idx=cfg.first_layer_idx,
             num_layers=cfg.num_layers,
         )
+
+    def _new_model(self, **kwargs):
+        """Construct ``MODEL_CLS`` from the shared build's arguments; a model variant adds its own."""
+        return self.MODEL_CLS(**kwargs)
+
+    def _kv_cache_seq_len(self) -> int:
+        """KVPE positions per cache slot as this rank's blocks address them (the model's ``kv_cache_seq_len``)."""
+        return self.config.max_seq_len
 
     def _build_mtp_predictor(self) -> None:
         """Build this rank's ``TtMTPPredictor``. Last rank only.
@@ -543,7 +561,8 @@ class TtPrefillRuntime:
             cache_name_prefix=MTP_CACHE_PREFIX,
             first_layer_idx=self.config.first_layer_idx,
             is_chunked=True,
-            max_seq_len=self.config.max_seq_len,
+            # The stage's KVPE slot length, as the trunk blocks address it.
+            max_seq_len=self._kv_cache_seq_len(),
             # The trunk's slots: a traced packed forward also runs the MTP layer of an empty chunk position, in the
             # scratch slot.
             slot_num=self.config.cache_num_users,
@@ -888,11 +907,7 @@ class TtPrefillRuntime:
         """The :meth:`claim_persistent_input` counterpart for a non-first rank's inbound D2D extra
         segments: the persistent MTP ids, then the indexer top-k, in segment order. None when they do
         not match ``backings`` one for one, since the drain writes them page for page."""
-        buffers = []
-        if self.config.mtp_levels:
-            buffers += [self._trace_mtp_chunk_ids, self._trace_mtp_tokens]
-        if self.receives_indexer_indices:
-            buffers.append(self._trace_indices_in)
+        buffers = self._persistent_extras()
         if (
             self.config.is_first_rank
             or len(buffers) != len(backings)
@@ -900,6 +915,15 @@ class TtPrefillRuntime:
         ):
             return None
         self._extras_are_caller_filled = True
+        return buffers
+
+    def _persistent_extras(self) -> list:
+        """The traced forward's persistent inbound D2D extras, in segment order (claim_persistent_extras)."""
+        buffers = []
+        if self.config.mtp_levels:
+            buffers += [self._trace_mtp_chunk_ids, self._trace_mtp_tokens]
+        if self.receives_indexer_indices:
+            buffers.append(self._trace_indices_in)
         return buffers
 
     def make_chunk_input(self, token_ids: list[int]) -> ttnn.Tensor:
@@ -999,9 +1023,6 @@ class TtPrefillRuntime:
             n_mtp = self._num_mtp_tokens()
             logger.info(f"TtPrefillRuntime.compile() — warming up one {chunk}-token chunk")
             stream = [0] * (chunk + n_mtp)
-            tt_input = self.make_chunk_input(stream[:chunk])
-            tt_mtp_tokens = self.make_mtp_tokens_input(stream) if n_mtp and self.config.is_first_rank else None
-            mtp_id_segments = self._mtp_zero_ids() if n_mtp and not self.config.is_first_rank else ()
             # Warm with a NO-OP completion sink rather than none at all. `zero_pad_and_ack`'s whole
             # body is gated on an ack transport being wired (tt/kv_ack.py), and the real sink is only
             # registered after compile(), so a warm pass with no sink silently skips it and leaves
@@ -1015,17 +1036,21 @@ class TtPrefillRuntime:
             # the 5.8 s above.
             prev_sink = self._layer_completion_sink
             self._layer_completion_sink = NullLayerCompletionSink()
+            # A chunk at the full-layer dispatch cutoff compiles the dispatching forward too.
+            starts = [0] if self._full_layers_from is None else [0, self._full_layers_from]
             try:
-                self.prefill_chunk(
-                    tt_input,
-                    kv_caches,
-                    slot_id=0,
-                    actual_start=0,
-                    actual_end=chunk,
-                    mtp_tokens=tt_mtp_tokens,
-                    indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
-                    mtp_id_segments=mtp_id_segments,
-                )
+                for start in starts:
+                    self.prefill_chunk(
+                        self.make_chunk_input(stream[:chunk]),
+                        kv_caches,
+                        slot_id=0,
+                        actual_start=start,
+                        actual_end=start + chunk,
+                        mtp_tokens=self.make_mtp_tokens_input(stream) if n_mtp and self.config.is_first_rank else None,
+                        indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
+                        mtp_id_segments=self._mtp_zero_ids() if n_mtp and not self.config.is_first_rank else (),
+                        **self._warm_chunk_kwargs(),
+                    )
                 ttnn.synchronize_device(self.mesh_device)
             finally:
                 self._layer_completion_sink = prev_sink
@@ -1035,6 +1060,10 @@ class TtPrefillRuntime:
             f"runtime.compile() = {warmup_ms:.2f} ms"
         )
         self.compiled = True
+
+    def _warm_chunk_kwargs(self) -> dict:
+        """Extra prefill_chunk arguments of the eager warm-up chunk (a model variant's inbound handoff)."""
+        return {}
 
     def _compile_packed(self, kv_caches: MlaKvCaches) -> None:
         """Warm the programs a packed forward can run, as MiniMax-M3 does: (i) chunks filling slots 0, 1, ...
@@ -1057,6 +1086,10 @@ class TtPrefillRuntime:
             [PrefillChunk(0, cache_read_start, cache_read_start + chunk)] + [empty] * (n - 1),
             [PrefillChunk(0, cache_read_start, cache_read_start + chunk // 2)] + [empty] * (n - 1),
         ]
+        start = self._full_layers_from
+        if start is not None:
+            # A forward at the full-layer dispatch cutoff: the dispatching programs.
+            plan.append([PrefillChunk(0, start, start + chunk)] + [empty] * (n - 1))
         logger.info(f"TtPrefillRuntime.compile() — warming first / cache-read / ragged packed forwards ({n} x {chunk})")
         prev_sink = self._layer_completion_sink
         self._layer_completion_sink = NullLayerCompletionSink()
@@ -1101,10 +1134,23 @@ class TtPrefillRuntime:
         over D2D) after every replay."""
         if not self.config.use_trace or self._trace_captured:
             return
+        # The full layers' gather buffer these captures record.
+        self._full_layer_gathers_bounded = self._full_layer_gather_buffer_bounded()
+        try:
+            if self.config.forward_chunks > 1:
+                self._capture_trace_packed(kv_caches)
+            else:
+                self._capture_trace_chunk(kv_caches)
+        except BaseException:
+            try:
+                self.release_captures()  # a capture that failed leaves none behind
+            except Exception:
+                logger.exception("[trace] releasing the captures after a failed capture")  # (re-raises the failure)
+            raise
+
+    def _capture_trace_chunk(self, kv_caches: MlaKvCaches) -> None:
+        """capture_trace() for a forward of one chunk."""
         controller = self._controller
-        if self.config.forward_chunks > 1:
-            self._capture_trace_packed(kv_caches)
-            return
         assert controller is not None, "capture_trace(): compile() must run first (prepares the trace)"
 
         # Ack registered after compile: the block runs the metadata zero_padded_kv_cache + ack routing
@@ -1125,20 +1171,19 @@ class TtPrefillRuntime:
             self._forward_traced(kv_caches)
             ttnn.synchronize_device(self.mesh_device)
 
-        controller.begin_capture()
-        out = self._forward_traced(kv_caches)
-        controller.end_capture()
-        ttnn.synchronize_device(self.mesh_device)
-        # Allocated inside the capture: the trace owns that address.
-        get_tt_ccl(self.mesh_device).set_shared_rs_input_keepalive(None)
+        region_before = controller.trace_bytes()  # (the whole trace region in use, not one controller's captures)
+        out = self._capture_into(controller, lambda: self._forward_traced(kv_caches))
+        full_bytes = controller.trace_bytes() - region_before
         # Non-last rank: the persistent output activation the replay refreshes each chunk.
         self._trace_output = out if not self.config.is_last_rank else None
         self._trace_indices_out = getattr(self.model, "last_indexer_indices", None)
-        self._trace_captured = True
         logger.info(
             f"[trace] captured {self.config.num_layers}-layer chunk forward = {controller.num_segments} segments, "
             f"{controller.trace_bytes() / (1024 * 1024):.2f} MB"
         )
+        if self._dispatch_capture_possible(full_bytes):
+            self._capture_dispatching(kv_caches)
+        self._trace_captured = True
 
     def _capture_trace_packed(self, kv_caches: MlaKvCaches) -> None:
         """capture_trace() for a packed forward, its D2H acks included (they read _packed_ack_records). A host
@@ -1156,28 +1201,26 @@ class TtPrefillRuntime:
         t0 = time.perf_counter()
         programs_before = self.mesh_device.num_program_cache_entries()
         region_before = controller.trace_bytes()  # (the whole trace region in use, not one controller's captures)
-        controller.begin_capture()
-        out = self._forward_traced(kv_caches)
-        controller.end_capture()
-        ttnn.synchronize_device(self.mesh_device)
+        out = self._capture_into(controller, lambda: self._forward_traced(kv_caches))
         full_bytes = controller.trace_bytes() - region_before
         self.capture_new_programs = {n: self.mesh_device.num_program_cache_entries() - programs_before}
-        get_tt_ccl(self.mesh_device).set_shared_rs_input_keepalive(None)
         self._trace_output = out if not self.config.is_last_rank else None
         self._trace_indices_out = getattr(self.model, "last_indexer_indices", None)
-        self._trace_captured = True
         logger.info(
             f"[trace] captured {self.config.num_layers}-layer packed forward ({n} chunks) = "
             f"{controller.num_segments} segments, {full_bytes / 2**20:.2f} MB, "
             f"{self.capture_new_programs[n]} new programs, {time.perf_counter() - t0:.1f} s"
+        )
+        # The full dispatching capture first: past the cutoff it is required, the partial ones below are optional.
+        dispatching_bytes = (
+            self._capture_dispatching(kv_caches) if self._dispatch_capture_possible(full_bytes) else None
         )
         # One more capture per real-chunk count below F, in which the empty tail skips its attention half. Each was
         # warmed in compile() (_prepare_trace_packed) and its acks by the warm forward above, so no program compiles
         # here; prefill_forward replays the one that matches the forward, or the full capture for a count that has none.
         counts = self._real_counts_with_empty_tail()
         for real in counts:
-            region = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.TRACE)
-            free = region.total_bytes_free_per_bank * region.num_banks
+            free = self._trace_room()
             if free < full_bytes:  # each of these captures is smaller than the full one
                 logger.warning(
                     f"[trace] {free / 2**20:.1f} MB of the trace region left, less than the full capture's "
@@ -1188,13 +1231,8 @@ class TtPrefillRuntime:
             t0 = time.perf_counter()
             programs_before = self.mesh_device.num_program_cache_entries()
             partial = SubDeviceTraceController(self.mesh_device)
-            self.model.set_trace_controller(partial)
-            partial.begin_capture()
-            self._forward_traced_with_empty_tail(kv_caches, real, capture=True)
-            partial.end_capture()
-            ttnn.synchronize_device(self.mesh_device)
+            self._capture_into(partial, lambda: self._forward_traced_with_empty_tail(kv_caches, real, capture=True))
             self.capture_new_programs[real] = self.mesh_device.num_program_cache_entries() - programs_before
-            get_tt_ccl(self.mesh_device).set_shared_rs_input_keepalive(None)
             self._controllers_by_real_count[real] = partial
             logger.info(
                 f"[trace] captured packed forward with {real} of {n} chunks real = {partial.num_segments} segments, "
@@ -1208,6 +1246,9 @@ class TtPrefillRuntime:
                 f"[trace] {len(self._controllers_by_real_count) + 1} packed captures; trace region in use "
                 f"{controller.trace_bytes() / 2**20:.2f} MB"
             )
+        if dispatching_bytes is not None:
+            self._capture_dispatching_partials(kv_caches, dispatching_bytes)
+        self._trace_captured = True
 
     def _meta1_dev(self, val: int) -> ttnn.Tensor:
         """One persistent 1-element uint32 replicated-DRAM metadata scalar (captured address)."""
@@ -1354,10 +1395,13 @@ class TtPrefillRuntime:
 
     def _forward_traced_with_empty_tail(self, kv_caches: MlaKvCaches, real: int, capture: bool) -> None:
         """The traced packed forward for ``real`` real chunks (the empty tail skips its attention half), with its
-        outputs copied into the full capture's persistent buffers, so the traced D2D send (captured once on those
-        buffers) serves every capture. ``capture`` False is the warm pass: the copies then go to throwaway clones,
-        which compiles the same copy programs."""
-        out = self._forward_traced_packed(kv_caches, active_chunks=real)
+        outputs copied into the full capture's persistent buffers (see _outputs_into_persistent)."""
+        self._outputs_into_persistent(self._forward_traced_packed(kv_caches, active_chunks=real), capture)
+
+    def _outputs_into_persistent(self, out, capture: bool) -> None:
+        """Copies a traced forward's output `out` and top-k into the first capture's persistent buffers, so the
+        traced D2D send (captured once on those buffers) serves every capture. ``capture`` False is a warm pass: the
+        copies then go to throwaway clones, which compiles the same copy programs."""
         idx = getattr(self.model, "last_indexer_indices", None)
         for src, dst in ((out, self._trace_output), (idx, self._trace_indices_out)):
             if src is None or (capture and dst is None):
@@ -1371,6 +1415,173 @@ class TtPrefillRuntime:
                 ttnn.deallocate(target)
         if idx is not None:
             self.model.last_indexer_indices = self._trace_indices_out if capture else None
+
+    def _dispatching_full_layers(self):
+        """Full MLAs on this rank whose dispatch cutoff a whole chunk can reach."""
+        # The MTP predictor can be the only full indexer on the last rank.
+        trace_blocks = getattr(self.model, "_trace_blocks", None)
+        blocks = trace_blocks() if trace_blocks is not None else getattr(self.model, "layers", ())
+        for block in blocks:
+            mla = getattr(block, "mla", None) or getattr(block, "attention", None)
+            mla = getattr(mla, "mla", mla)  # Kimi K3's TtK3MlaAttention wraps the ttMLA.
+            cutoff = getattr(mla, "_full_layers_from", None)
+            if cutoff is not None and cutoff + self.config.chunk_size <= self.config.max_seq_len:
+                yield mla
+
+    @cached_property
+    def _full_layers_from(self) -> Optional[int]:
+        """The first start requiring dispatch here. Other runtimes on the mesh share the planner but may have
+        different cutoffs. A dispatching trace serves every full layer once any of them needs it."""
+        return min((mla._full_layers_from for mla in self._dispatching_full_layers()), default=None)
+
+    def _full_layer_gather_buffer_bounded(self) -> bool:
+        """Check the actual buffer at capture time, after all layers have reserved their rows."""
+        return any(
+            mla._sparse_kv_gather_buffer.shape[2] < mla._sparse_kv_gather_spec["seq_len"]
+            for mla in self._dispatching_full_layers()
+        )
+
+    def _replays_dispatching(self, start: Optional[int]) -> bool:
+        """Use the deepest chunk's start. If only device metadata has it, dispatch whenever a prefix might be clipped."""
+        if self._dispatch_captures is None or self._full_layers_from is None:
+            return False
+        if start is None:
+            return self._full_layer_gathers_bounded
+        return start >= self._full_layers_from
+
+    def _set_full_layers_dispatch(self, on: bool) -> None:
+        """Makes the traced forwards that follow dispatch every chunk in their full layers (on) or gather (off); eager
+        forwards decide from the chunk start on the host."""
+        get_tt_ccl(self.mesh_device).sparse_kv_dispatch_planner.full_layers_dispatch = on
+
+    def _trace_room(self) -> int:
+        """The largest contiguous free run of the trace region (bytes per device): what one more capture can take."""
+        region = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.TRACE)
+        return region.largest_contiguous_bytes_free_per_bank * region.num_banks
+
+    def _dispatch_capture_possible(self, full_bytes: int) -> bool:
+        """Whether a second capture, with full layers dispatching, fits beside the first (`full_bytes`: the gathering
+        full forward's capture). The dispatching capture also records each full layer's plan and dispatch (measured
+        about 5% more on GLM-5.3's 39-layer stages, not bounded), and a capture that does not fit is fatal, so it
+        needs a quarter more than the gathering one."""
+        if self._full_layers_from is None:
+            return False
+        # Its copies into the first capture's outputs must not follow the MTP predictor's variant region, which ends a
+        # capture: the predictor runs on the last rank, which has no outputs.
+        assert self.mtp_predictor is None or (
+            self._trace_output is None and self._trace_indices_out is None
+        ), "an MTP predictor rank with outputs cannot take the dispatching capture"
+        free = self._trace_room()
+        need = 1.25 * full_bytes
+        if free < need and self._full_layer_gathers_bounded:
+            raise RuntimeError(
+                f"{free / 2**20:.1f} MB of the trace region left for the full-layer dispatch capture, less than the "
+                f"{need / 2**20:.1f} MB it may take, and the sparse KV gather buffer holds no prefix past the cutoff: "
+                "raise PREFILL_TRACE_REGION_SIZE"
+            )
+        if free < need:
+            logger.warning(
+                f"[trace] {free / 2**20:.1f} MB of the trace region left for the full-layer dispatch capture, less "
+                f"than the {need / 2**20:.1f} MB it may take: full layers gather at every length (raise "
+                "PREFILL_TRACE_REGION_SIZE)"
+            )
+            return False
+        return True
+
+    def _warm_dispatching(self, kv_caches: MlaKvCaches) -> None:
+        """Warms the traced forwards with full layers dispatching (each real-chunk count's too, packed), before the
+        gathering warm pass, whose outputs compile() ends with."""
+        if self._full_layers_from is None:
+            return
+        self._set_full_layers_dispatch(True)
+        try:
+            for real in self._real_counts_with_empty_tail():
+                self._forward_traced_with_empty_tail(kv_caches, real, capture=False)
+            self._outputs_into_persistent(self._forward_traced(kv_caches), capture=False)
+            ttnn.synchronize_device(self.mesh_device)
+        finally:
+            self._set_full_layers_dispatch(False)
+
+    def _capture_into(self, controller: SubDeviceTraceController, forward):
+        """Captures `forward()` into `controller`, made the model's; returns what it returns."""
+        self.model.set_trace_controller(controller)
+        try:
+            controller.begin_capture()
+            out = forward()
+            controller.end_capture()
+            ttnn.synchronize_device(self.mesh_device)
+        except BaseException:
+            # Its segments, also for a controller not yet registered where release_captures() finds it.
+            for cleanup in (controller.abort_capture, controller.release):
+                try:
+                    cleanup()
+                except BaseException:
+                    logger.exception("[trace] cleaning up a failed capture")  # (re-raises the failure)
+            raise
+        # Allocated inside the capture: the trace owns that address.
+        get_tt_ccl(self.mesh_device).set_shared_rs_input_keepalive(None)
+        return out
+
+    def _capture_dispatching(self, kv_caches: MlaKvCaches) -> int:
+        """Captures the full forward with full layers dispatching into _dispatch_captures; returns its bytes. Restores
+        the first capture's controller and gathering full layers after."""
+        dispatching = SubDeviceTraceController(self.mesh_device)
+        if self._on_layer_complete is not None:
+            dispatching.set_layer_ack_callback(self._on_layer_complete)
+        with self._full_layers_dispatching(dispatching):
+            region_before = dispatching.trace_bytes()  # (the whole trace region in use)
+            programs_before = self.mesh_device.num_program_cache_entries()
+            self._capture_into(
+                dispatching,
+                lambda: self._outputs_into_persistent(self._forward_traced(kv_caches), capture=True),
+            )
+            self.dispatch_capture_new_programs = {
+                self.config.forward_chunks: self.mesh_device.num_program_cache_entries() - programs_before
+            }
+            dispatching_bytes = dispatching.trace_bytes() - region_before
+        self._dispatch_captures = (dispatching, {})
+        logger.info(
+            f"[trace] captured the forward with full layers dispatching (forwards from "
+            f"{self._full_layers_from}); trace region in use "
+            f"{self._controller.trace_bytes() / 2**20:.2f} MB"
+        )
+        return dispatching_bytes
+
+    def _capture_dispatching_partials(self, kv_caches: MlaKvCaches, dispatching_bytes: int) -> None:
+        """Captures, with full layers dispatching, each real-chunk count with a gathering capture while the trace region
+        has room for one more (the dispatching full capture, `dispatching_bytes`, bounds each); a count without its
+        capture replays the dispatching full one."""
+        dispatching, partials = self._dispatch_captures
+        with self._full_layers_dispatching(dispatching):
+            for real in self._controllers_by_real_count:
+                if self._trace_room() < dispatching_bytes:
+                    break
+                partials[real] = SubDeviceTraceController(self.mesh_device)
+                programs_before = self.mesh_device.num_program_cache_entries()
+                self._capture_into(
+                    partials[real], lambda: self._forward_traced_with_empty_tail(kv_caches, real, capture=True)
+                )
+                self.dispatch_capture_new_programs[real] = (
+                    self.mesh_device.num_program_cache_entries() - programs_before
+                )
+        logger.info(
+            f"[trace] {len(partials) + 1} captures with full layers dispatching; trace region in use "
+            f"{self._controller.trace_bytes() / 2**20:.2f} MB"
+        )
+
+    @contextlib.contextmanager
+    def _full_layers_dispatching(self, controller: SubDeviceTraceController):
+        """Makes `controller` the runtime's and its full layers dispatch, then restores the first capture's controller
+        and gathering full layers."""
+        first = self._controller
+        self._controller = controller
+        try:
+            self._set_full_layers_dispatch(True)
+            yield
+        finally:
+            self._set_full_layers_dispatch(False)
+            self._controller = first
+            self.model.set_trace_controller(first)
 
     def _forward_traced_packed(self, kv_caches: MlaKvCaches, active_chunks: Optional[int] = None):
         """The captured/warmed packed forward: every chunk position reads its (slot, start, end) from its own
@@ -1664,6 +1875,7 @@ class TtPrefillRuntime:
         # Warm the forward of every real-chunk count with its own capture too (a capture cannot absorb a program-cache
         # miss, and a program compiled after a capture can land on trace memory). Before the full warm pass, so
         # compile() ends with that pass's output and packed top-k, which the runner's send warm-up reads.
+        self._warm_dispatching(kv_caches)
         for real in self._real_counts_with_empty_tail():
             self._forward_traced_with_empty_tail(kv_caches, real, capture=False)
         # Keep a non-last rank's output: send_warmup_inputs needs its spec.
@@ -1854,6 +2066,7 @@ class TtPrefillRuntime:
             self.make_chunk_input([0] * chunk), warm_metadata_msg, warm_mtp_tokens, warm_mtp_id_segments
         )
         ttnn.deallocate(warm_metadata_msg)
+        self._warm_dispatching(kv_caches)
         # Keep the output: send_warmup_inputs needs its spec.
         self._send_warmup_activation = self._forward_traced(kv_caches)
         ttnn.synchronize_device(self.mesh_device)
@@ -1961,7 +2174,13 @@ class TtPrefillRuntime:
             )
             # The capture for this forward's real-chunk count (validate_chunks: empties only at the tail).
             n_real = sum(not c.is_empty for c in chunks)
-            self._controllers_by_real_count.get(n_real, self._controller).replay(variant=mtp_variant)
+            start = max(c.actual_start for c in chunks if not c.is_empty)
+            controller, by_real_count = (
+                self._dispatch_captures
+                if self._replays_dispatching(start)
+                else (self._controller, self._controllers_by_real_count)
+            )
+            by_real_count.get(n_real, controller).replay(variant=mtp_variant)
             if cfg.is_last_rank:
                 return None
             return self.trace_send_segments if cfg.mtp_levels else self._trace_output
@@ -2209,7 +2428,8 @@ class TtPrefillRuntime:
                 else:
                     ttnn.copy(indexer_indices, self._trace_indices_in)
                     ttnn.deallocate(indexer_indices)
-            self._controller.replay(variant=mtp_variant)
+            controller = self._dispatch_captures[0] if self._replays_dispatching(actual_start) else self._controller
+            controller.replay(variant=mtp_variant)
 
             # Non-last rank: return the persistent output activation (replay just refreshed it) for the
             # driver to forward downstream over D2D. Last/single rank: the populated KV cache is the output.
@@ -2304,7 +2524,8 @@ class TtPrefillRuntime:
 
     def release_captures(self) -> None:
         """Release every trace capture this runtime holds: a packed runtime's captures for forwards with an empty
-        tail (one per real-chunk count), then the full capture. Idempotent; safe to call when use_trace is off.
+        tail (one per real-chunk count), the captures with full layers dispatching, then the full capture.
+        Idempotent; safe to call when use_trace is off.
 
         The first step of release_trace(), which also drops the model's sub-device managers. Public for a harness
         that holds several runtimes on ONE mesh: a capture is released under the sub-device managers it was captured
@@ -2314,6 +2535,12 @@ class TtPrefillRuntime:
         for partial in self._controllers_by_real_count.values():
             partial.release()
         self._controllers_by_real_count = {}
+        if self._dispatch_captures is not None:
+            dispatching, partials = self._dispatch_captures
+            for partial in partials.values():
+                partial.release()
+            dispatching.release()
+            self._dispatch_captures = None
         if self._controller is not None:
             self._controller.release()
             self._trace_captured = False

@@ -54,6 +54,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 
+CI_RUN = os.environ.get("CI") == "true"
 GALAXY_SP = 8
 # Galaxy-global scenario sizes: a 5k chunk over a 50k (warm) or 500k (long) cache. A 4x4 stage runs 2.5k chunks.
 CHUNK_TOKENS = 5120
@@ -77,6 +78,8 @@ REAL_DATA_TRACE = Path(
         "GLM53_MLA_REAL_DATA_TRACE", Path(GLM53Adapter.prefill_trace_default).parent / "glm53-real-prompt-517k"
     )
 )
+# Order of the captured depths in Galaxy timing target tuples.
+REAL_GATED = ("64k", "512k")
 # name -> cache tokens; the timed chunk follows the cache.
 REAL_DATA_CASES = {"64k": 61440, "128k": 128000, "256k": 256000, "512k": LONG_CACHE_TOKENS}
 # The full layers whose top-k picks the median and the most distinct rows on this prompt. (The fewest, L2's, times like
@@ -260,6 +263,8 @@ class SparsePerfCase:
     # The previous layer's record of the prefix it sent for this layer (timed in the full-layer case).
     prefix_entry: tuple | None = None
     distinct_historical_rows_chip0: int | None = None
+    # The trace-safe path's (slot, chunk start, chunk end) device scalars, when set (forwards read them on device).
+    metadata: tuple | None = None
 
     def forward(self, start: int) -> ttnn.Tensor:
         """One chunk forward at `start`; the caller owns (and deallocates) the output."""
@@ -273,7 +278,75 @@ class SparsePerfCase:
             cache_layer_idx=self.cache_layer_idx,
             index_kv_cache=self.index_kv_cache,
             indexer_indices=self.indexer_indices,
+            metadata=self.metadata,
         )
+
+
+def chunk_to_device(mesh_device, hidden: torch.Tensor, shard_dims) -> ttnn.Tensor:
+    """Upload a bf16 chunk with sequence sharded over SP and hidden size over TP."""
+    return ttnn.from_torch(
+        hidden,
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+    )
+
+
+def prefix_chunk_input(
+    mesh_device,
+    config,
+    start: int,
+    *,
+    chunk: int,
+    shard_dims,
+    real_data: "RealData | K31RealData | None" = None,
+    prompt_direction: torch.Tensor | None = None,
+) -> ttnn.Tensor:
+    """Load normalized captured input or mix a shared prompt direction with seeded token noise."""
+    if real_data is not None:
+        return chunk_to_device(mesh_device, real_data.layer_input(config, start, start + chunk), shard_dims)
+    generator = torch.Generator().manual_seed(1000 + start // chunk)
+    hidden = torch.randn(1, 1, chunk, config.hidden_size, generator=generator)
+    return chunk_to_device(
+        mesh_device, hidden.add_(prompt_direction, alpha=2).mul_(5**-0.5).to(torch.bfloat16), shard_dims
+    )
+
+
+def fill_prefix(
+    layer, kv_cache, slot, index_cache=None, *, rope, cache: int, chunk: int, chunk_input, force_kv_only=False
+):
+    """Fill the KV and index caches one chunk at a time. Synthetic runs can stop after the KV write."""
+    for start in range(0, cache, chunk):
+        hidden = chunk_input(start)
+        out = layer.forward(
+            hidden,
+            rope,
+            kv_cache,
+            actual_start=start,
+            cache_layer_idx=slot,
+            index_kv_cache=index_cache,
+            force_kv_only=force_kv_only,
+        )
+        if out is not None:
+            ttnn.deallocate(out)
+        ttnn.deallocate(hidden)
+
+
+def chunk_topk(mla, x, rope, kv_cache, *, start: int, cache_layer_idx: int, index_kv_cache) -> ttnn.Tensor:
+    """Run the full layer and free its output. The caller owns the returned top-k indices."""
+    out, indices = mla.forward(
+        x,
+        rope,
+        kv_cache,
+        actual_start=start,
+        cache_layer_idx=cache_layer_idx,
+        index_kv_cache=index_kv_cache,
+        return_indexer_indices=True,
+    )
+    ttnn.deallocate(out)
+    return indices
 
 
 def build_sparse_perf_case(
@@ -392,64 +465,38 @@ def build_sparse_perf_case(
     shard_dims = [None, None]
     shard_dims[tp_axis], shard_dims[sp_axis] = -1, -2
 
-    def to_device(hidden):
-        return ttnn.from_torch(
-            hidden,
-            device=mesh_device,
-            dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
-        )
-
     # A shared prompt direction mixed 2:1 with per-token noise reproduces the overlapping
     # top-k sets seen on the captured GLM prompt (#67278). Seed by chunk so shared layers see identical inputs.
     prompt_direction = (
         torch.randn(config.hidden_size, generator=torch.Generator().manual_seed(999)) if fill_synthetic_prefix else None
     )
-
-    def prefix_chunk(start):
-        if real_data is not None:
-            return to_device(real_data.layer_input(config, start, start + chunk))
-        generator = torch.Generator().manual_seed(1000 + start // chunk)
-        hidden = torch.randn(1, 1, chunk, config.hidden_size, generator=generator)
-        return to_device(hidden.add_(prompt_direction, alpha=2).mul_(5**-0.5).to(torch.bfloat16))
-
-    def fill_prefix(layer, kv_cache, slot, index_cache=None):
-        for start in range(0, cache, chunk):
-            hidden = prefix_chunk(start)
-            out = layer.forward(
-                hidden,
-                rope,
-                kv_cache,
-                actual_start=start,
-                cache_layer_idx=slot,
-                index_kv_cache=index_cache,
-                force_kv_only=fill_synthetic_prefix,
-            )
-            if out is not None:
-                ttnn.deallocate(out)
-            ttnn.deallocate(hidden)
+    prefix_chunk = functools.partial(
+        prefix_chunk_input,
+        mesh_device,
+        config,
+        chunk=chunk,
+        shard_dims=shard_dims,
+        real_data=real_data,
+        prompt_direction=prompt_direction,
+    )
+    fill = functools.partial(
+        fill_prefix, rope=rope, cache=cache, chunk=chunk, chunk_input=prefix_chunk, force_kv_only=fill_synthetic_prefix
+    )
 
     if fill_synthetic_prefix or real_data is not None:
-        fill_prefix(mla, kvpe_cache, cache_layer_idx, index_kv_cache)
+        fill(mla, kvpe_cache, cache_layer_idx, index_kv_cache)
         x = prefix_chunk(cache)
     else:
-        x = to_device(make_hidden(chunk, config.hidden_size, seed=42)[:, :chunk].unsqueeze(0))
+        x = chunk_to_device(
+            mesh_device, make_hidden(chunk, config.hidden_size, seed=42)[:, :chunk].unsqueeze(0), shard_dims
+        )
     case = SparsePerfCase(mla, x, rope, kvpe_cache, index_kv_cache, cache_layer_idx, tuple(shard_dims))
     if not (shared_layer or fill_synthetic_prefix):
         return case
 
-    out, indices = mla.forward(
-        x,
-        rope,
-        kvpe_cache,
-        actual_start=cache,
-        cache_layer_idx=cache_layer_idx,
-        index_kv_cache=index_kv_cache,
-        return_indexer_indices=True,
+    indices = chunk_topk(
+        mla, x, rope, kvpe_cache, start=cache, cache_layer_idx=cache_layer_idx, index_kv_cache=index_kv_cache
     )
-    ttnn.deallocate(out)
     historical_rows = None
     if fill_synthetic_prefix:
         # Sample one chip outside timing. A tied, zero-filled prefix collapses the 160 top-k lists
@@ -500,7 +547,7 @@ def build_sparse_perf_case(
         tp_axis=kv_tp_axis,
     )
     if fill_synthetic_prefix:
-        fill_prefix(shared, shared_kvpe_cache, cache_layer_idx + 1)
+        fill(shared, shared_kvpe_cache, cache_layer_idx + 1)
     return SparsePerfCase(
         shared,
         x,

@@ -10,12 +10,12 @@
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "kernels/tt_fabric_test_pattern.hpp"
 #include "llrt/hal.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
@@ -97,16 +97,28 @@ HostRdmaDriver::HostRdmaDriver() = default;
 HostRdmaDriver::~HostRdmaDriver() = default;
 
 void HostRdmaDriver::start_services(tt_metal::distributed::MeshDevice& mesh_device) {
-    for (const HostRdmaFlow& flow : flows_) {
-        if (services_.contains(flow.src_chip)) {
-            continue;
+    auto start = [&](ChipId chip, const tt_metal::distributed::MeshCoordinate& coord) {
+        if (services_.contains(chip)) {
+            return;
         }
         Service entry;
-        entry.submesh = mesh_device.create_submesh(tt_metal::distributed::MeshShape(1, 1), flow.src_coord);
-        entry.service = host_rdma::HostRdmaService::create(
-            entry.submesh, service_core(flow.src_chip), host_rdma::ServiceCore::Dram);
+        entry.submesh = mesh_device.create_submesh(tt_metal::distributed::MeshShape(1, 1), coord);
+        entry.service =
+            host_rdma::HostRdmaService::create(entry.submesh, service_core(chip), host_rdma::ServiceCore::Dram);
         log_info(tt::LogTest, "host_rdma: started {}", entry.service->describe());
-        services_.emplace(flow.src_chip, std::move(entry));
+        services_.emplace(chip, std::move(entry));
+    };
+    std::map<ChipId, uint32_t> flows_into;
+    for (HostRdmaFlow& flow : flows_) {
+        start(flow.src_chip, flow.src_coord);
+        start(flow.dst_chip, flow.dst_coord);
+        uint32_t& next = flows_into[flow.dst_chip];
+        TT_FATAL(
+            next < host_rdma::FLOWS_PER_DOMAIN,
+            "More than {} host_rdma flows go into chip {}",
+            host_rdma::FLOWS_PER_DOMAIN,
+            flow.dst_chip);
+        flow.completion_flow = next++;
     }
 }
 
@@ -169,10 +181,7 @@ void HostRdmaDriver::drive() {
                         .dst = flow.dst_node,
                         .dst_at = {flow.receiver_core, flow.receiver_ring_base + flow.receiver_offset},
                         .size = flow.request_bytes,
-                        .completion = host_rdma::Completion{
-                            .virtual_core = flow.receiver_core,
-                            .addr = flow.counter_addr,
-                            .increment = flow.counter_increment}});
+                        .flow = flow.completion_flow});
                     advance(flow.stimulus_offset, flow.request_bytes, flow.stimulus_ring_bytes);
                     advance(flow.receiver_offset, flow.request_bytes, flow.receiver_ring_bytes);
                     flow.issued++;
@@ -184,16 +193,18 @@ void HostRdmaDriver::drive() {
             }
         }
 
-        // A request has completed once its increment shows in the receiver's counter. Its slot in the stimulus ring is
-        // then free.
+        // A request has completed once it shows in its flow's counter at the destination. Its slot in the stimulus
+        // ring is then free.
         for (HostRdmaFlow& flow : flows_) {
             if (flow.completed == flow.num_requests) {
                 continue;
             }
             const uint32_t completed =
-                read_word(cluster, flow.dst_chip, flow.receiver_core, flow.counter_addr) / flow.counter_increment;
+                services_.at(flow.dst_chip).service->completions(/*source=*/0, flow.completion_flow);
             if (completed != flow.completed) {
                 flow.completed = completed;
+                write_word(
+                    cluster, flow.dst_chip, flow.receiver_core, flow.counter_addr, completed * flow.counter_increment);
                 write_word(cluster, flow.src_chip, flow.stimulus_core, flow.rdptr_addr, completed);
                 progressed = true;
             }

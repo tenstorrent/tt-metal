@@ -175,6 +175,7 @@ and `router/router_receiver.hpp`.
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_init.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_inter_domain.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/router/router_inter_domain_relay.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_receiver.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_sender.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_single_erisc.hpp"
@@ -199,6 +200,24 @@ FORCE_INLINE void run_loop(Downstreams& downstreams) {
 
 }  // namespace fabric_router
 
+// The router's memset (its zero-initialized state, at init only) in place of newlib's, ~0.4 KB of ERISC code space
+extern "C" __attribute__((used, optimize("Os"))) void* memset(void* dst, int value, size_t size) {
+    auto* p = static_cast<uint8_t*>(dst);
+    const uint32_t byte = static_cast<uint8_t>(value);
+    while (size != 0 && (reinterpret_cast<uintptr_t>(p) & 3) != 0) {
+        *p++ = byte;
+        size--;
+    }
+    const uint32_t word = byte * 0x01010101u;
+    for (; size >= 4; size -= 4, p += 4) {
+        *reinterpret_cast<uint32_t*>(p) = word;
+    }
+    while (size-- != 0) {
+        *p++ = byte;
+    }
+    return dst;
+}
+
 void kernel_main() {
     using namespace fabric_router;
     init_router();
@@ -221,6 +240,11 @@ void kernel_main() {
     if constexpr (is_sender_role) {
         sender::set_up_channels(args.connection_semaphores);
     }
+    [[maybe_unused]] relay::Target relay_target;
+    if constexpr (has_inter_domain_relay_target && is_sender_role) {
+        relay::init(relay_target, args.inter_domain_relay);
+        sender::split_target = &relay_target;
+    }
     finish_phase<Phase::SETUP_DONE>();
 
     // Phase: handshakes.
@@ -233,6 +257,9 @@ void kernel_main() {
     // Phase: downstream connections, then the forwards' command buffers.
     if constexpr (is_receiver_role) {
         receiver::open_connections(args);
+    }
+    if constexpr (has_inter_domain_relay_target && is_sender_role) {
+        relay::open(args.inter_domain_relay);
     }
     finish_phase<Phase::DOWNSTREAMS_OPEN>();
     if constexpr (is_receiver_role) {
@@ -252,7 +279,17 @@ void kernel_main() {
         router_state()->state = RouterState::INITIALIZING;
     }
 
-    if constexpr (is_inter_domain_router) {
+    if constexpr (is_inter_domain_relay) {
+        // its link is down: it relays for its lifetime and never connects
+        if constexpr (is_teardown_master) {
+            set_inter_domain_state(InterDomainState::RELAY);
+        }
+        if constexpr (is_sender_role) {
+            relay::run(relay_target);
+        } else {
+            relay::run_idle();
+        }
+    } else if constexpr (is_inter_domain_router) {
         run_inter_domain(args, [&] { run_loop(downstreams); });
     } else {
         run_loop(downstreams);

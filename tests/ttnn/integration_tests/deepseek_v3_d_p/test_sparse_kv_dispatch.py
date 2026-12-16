@@ -16,13 +16,13 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import (
     KVPE_FORMATS,
     glm_1m_topk,
     seeded_kvpe_cache,
 )
 from models.common.ci_failure import assert_perf_gate
-from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
