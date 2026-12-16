@@ -27,3 +27,8 @@
 - j2 PASSED (job 150, data/t1991/out/j2): fl10p4 11.037 / 10.901 / 11.345 s unset / =1 / =0, byte-identical yes, 0 misses; st6 7.971 / 7.961 / 8.861 s, byte-identical yes, 0 misses; aiclk 1350, load1 38-45. fl10p4 has a background/motion line within 0.002 of bar (CPU rescore decides: wait up to 15 min for that line, else push and say open); st6 motion near bar.
 - j3 (fl15, c5) still waiting for blx04 (try 45 at 11:52 PST).
 - Next on wake: after tx5 push result: `ttp note "landed: <sha> tx5 <time PST>"`; then new land branch from origin/ltx-rt in worktrees/t1991-land: cherry-pick 5313db927fb9 (fl10p4) -> ttp checks -> push; then 393ca9623532 (st6), then 8cd2ea22cf38 (fl15 after j3). Then sulphur note (landed cells only), ROWS note, box-hours add blx04 t1991, ledger entry for data/t1991, result.json message.
+
+## 12:05 PST status
+- tx5 landed b8e76868a126 (note filed). CPU rows in: fl10p4 background pass (0.97586 on vs bar 0.97467), st5 subject pass, tx5 subject pass (0.98346 vs 0.98343). Motion CPU rows (fl10p4, st6, fl15 within 0.002) still running on the scoring host; route is back (c21u08 rc=0, beanfield usable).
+- fl10p4 land branch ttp/t1991-land-fl10p4 in worktrees/t1991-land (head a3df64bf2cb3 on b8e76868a126); `ttp checks --detach` started, result in runs/8040 (checks.rc). Next: when the CPU motion row of fl10p4 passes (or 12:45 PST latest, then say open) `ttp push --detach`, note landed; then st6 (393ca9623532) same way; fl15 (8cd2ea22cf38) after j3 (blx04) and its CPU lines. Probe: tt-project/t1991/wait-cpu.sh.
+- Then sulphur note (landed cells: st5 43af2ee2c2d5, tx5 b8e76868a126, + the rest), ROWS note, box-hours, ledger entry, result.json.
