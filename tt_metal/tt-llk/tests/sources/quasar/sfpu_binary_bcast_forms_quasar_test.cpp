@@ -99,6 +99,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_sfpu/ckernel_sfpu_bcast_scalar.h"
 #include "llk_sfpu/ckernel_sfpu_binary_bcast.h"
 #include "llk_sfpu/llk_math_eltwise_binary_sfpu_macros.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -123,6 +124,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::SFPU>();
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         _llk_math_eltwise_sfpu_init_();
         if constexpr (SFPU_BCAST_FORM == FORM_MUL_SCALAR)
         {
