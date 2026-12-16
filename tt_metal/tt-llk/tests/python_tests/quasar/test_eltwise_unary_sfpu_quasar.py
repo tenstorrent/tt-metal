@@ -1951,7 +1951,8 @@ OP_CONFIGS = [
     # cross-tile carry (first=false) needs the shared C++ source to thread
     # `first = (i == 0)` through its tile loop, so it is a follow-on.
     OpConfig(MathOperation.Cumsum, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
-    # Whole-tile like cumsum: in place, carry zeroed per tile.
+    # Whole-tile like cumsum, carry zeroed per tile. Like ema_tile, the result lands one Dest tile after the
+    # input (EMA_OUTPUT_TILE_DELTA = 1), so each input tile takes two Dest tiles.
     OpConfig(MathOperation.Ema, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     # Trigonometry / inverse-hyperbolic ops: same matrix as the other transcendentals,
     # fed a uniform [0, 1] stimulus that prepare_trig_inputs maps into each op's domain.
@@ -2059,7 +2060,7 @@ _assert_op_format_pairs_partition_configs()
 
 
 # Ops whose Quasar kernel ignores approx_mode and always runs one path, labelled with that path.
-# Sqrt calls _calculate_sqrt_ with APPROX hard-coded true (sfpu_operations_quasar.h).
+# Sqrt: calculate_sqrt forwards to _calculate_sqrt_, which ignores APPROXIMATION_MODE.
 _FIXED_APPROX_MATHOPS = {MathOperation.Sqrt: ApproximationMode.Yes}
 
 
