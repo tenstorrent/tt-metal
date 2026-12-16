@@ -302,7 +302,8 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
     // would reuse stale strides and read the wrong banks. (K_DIM is pinned via q's hashed shape regardless.)
     const auto inputs = SparseSDPAProgramFactory::input_hash(attrs, t);
     // The plan depends on the free L1 (live L1 tensors), which the inputs do not pin.
-    return ttsl::hash::hash_objects(inputs, SparseSDPAProgramFactory::select_plan(attrs, t, inputs).key());
+    const auto plan = SparseSDPAProgramFactory::select_plan(attrs, t, inputs);
+    return ttsl::hash::hash_objects(inputs, plan.key(), plan.stage_pages, plan.block_shift);
 }
 
 ttsl::hash::hash_t SparseSDPAOperation::SparseSDPAProgramFactory::input_hash(

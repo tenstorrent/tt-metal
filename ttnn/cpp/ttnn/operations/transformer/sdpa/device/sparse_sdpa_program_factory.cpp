@@ -15,6 +15,9 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>  // corerange_to_cores
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>  // preferred_noc_for_dram_read
+#include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -516,6 +519,80 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan_for(
     return plan;
 }
 
+// KV staging's alignments (kv_stage::Alignment), also passed to the reader and writer.
+::sparse_sdpa::kv_stage::Alignment stage_alignment(const tt::tt_metal::distributed::MeshDevice& device) {
+    const auto props = tt::tt_metal::experimental::get_device_properties(device);
+    return {props.node_local_mem_alignment(), props.dram_alignment()};
+}
+
+// KV staging: L1 left unused below the lowest L1 tensor, and the step its page count is rounded down to (both keep
+// the program, a cache key, unchanged when that tensor moves a little).
+constexpr uint64_t STAGE_L1_HEADROOM_BYTES = 16 * 1024;
+constexpr uint32_t STAGE_PAGE_STEP = 32;
+
+// KV staging (kv_stage in kernels/sparse_sdpa_common.hpp; main's #67925 / #68547): the hottest blocks of the picks'
+// logical rows are copied into the L1 left after the op's other CBs, and picks inside them are gathered from L1. Scaled
+// FP8 row-major KV only, interleaved (the copy reads runs of one DRAM bank's consecutive pages); skipped when the cache
+// or the L1 holds no whole block, or the grid is more rectangles than one multicast covers (the plan is multicast).
+// Staging never changes the output.
+void sparse_stage_plan(
+    const SparseSDPAParams& attrs,
+    const SparseSDPAInputs& t,
+    SparseSDPAOperation::SparseSDPAProgramFactory::Plan& plan) {
+    namespace ks = ::sparse_sdpa::kv_stage;
+    const OpDims d = op_dims(attrs, t);
+    plan.stage_pages = 0;
+    plan.block_shift = 0;
+    // ACCURATE (recipe D): its compute image leaves no room in the kernel config buffer for the staging code (~3 KB of
+    // reader and 1 KB of writer text; Kimi K3.1 scaled H96 was 1.3 KB over).
+    if (!d.scaled_kv || d.paged_pool != 0 || sparse_policy(attrs, d).selection.recipe == recipes::Recipe::D) {
+        return;
+    }
+    auto* device = t.q.device();
+    const bool bc = attrs.has_block_cyclic();
+    const uint32_t chunk_local = bc ? attrs.block_cyclic->chunk_local : 0;
+    const uint32_t banks = device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+    const uint32_t kv_rows = t.kv.logical_shape()[2];
+    const uint32_t shift = ks::block_shift(kv_rows);
+    const bool can_stage =
+        !t.kv.memory_config().is_sharded() &&
+        attrs.worker_core_grid.merge_ranges().ranges().size() <= dataflow_kernel_lib::MAX_MCAST_RECTANGLES &&
+        ks::supported(bc, chunk_local, banks) && (kv_rows >> shift) > 0;
+    if (!can_stage) {
+        return;
+    }
+    const uint32_t num_cores = attrs.worker_core_grid.num_cores();
+    const uint32_t slot_bytes = d.packed_page_bytes;
+    const uint32_t run = ks::run_rows(bc, chunk_local, banks);
+    const auto align = stage_alignment(*device);
+    const uint64_t cb_align = device->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
+    const uint64_t free_l1 = recipes::recipe_free_l1(*device);
+    const auto out_dtype = SparseSDPAOperation::compute_output_specs(attrs, t).data_type();
+    // Staging pages beside a plan (0: none).
+    const auto stage_pages_for = [&](const SparseSDPAOperation::SparseSDPAProgramFactory::Plan& p) -> uint32_t {
+        const uint64_t used = sparse_layout_l1_bytes(
+            sparse_make_layout(attrs, t, out_dtype, p.split_k, p.passes, p.fused, p.group, p.q_rm_rows, p.k_rm_rows),
+            cb_align);
+        const uint64_t reserved = used + STAGE_L1_HEADROOM_BYTES + cb_align;
+        const auto pages = static_cast<uint32_t>(free_l1 > reserved ? (free_l1 - reserved) / slot_bytes : 0);
+        const uint32_t stage_pages = pages / STAGE_PAGE_STEP * STAGE_PAGE_STEP;
+        return ks::cap_blocks(stage_pages, slot_bytes, num_cores, run, align, shift) > 0 ? stage_pages : 0u;
+    };
+    const auto blocks_for = [&](uint32_t stage_pages) {
+        return ks::cap_blocks(stage_pages, slot_bytes, num_cores, run, align, shift);
+    };
+    // The staging takes the L1 the plan leaves. Unlike main's sparse_sdpa, the K row ring is not made shallower for
+    // more staged rows: the recipe compute dequantizes a slab group per init, sized by the ring (dq_slab_group), and a
+    // shallower ring costs it more than the extra staged rows save (Kimi K3.1 scaled H96 S160, 80 cores: 861 us with
+    // the two-slab ring and every free block staged, 735 us beside the plan's four-slab ring).
+    const uint32_t stage_pages = stage_pages_for(plan);
+    if (stage_pages == 0 || blocks_for(stage_pages) == 0) {
+        return;
+    }
+    plan.stage_pages = stage_pages;
+    plan.block_shift = shift;
+}
+
 SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan(
     const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
     const OpDims d = op_dims(attrs, t);
@@ -524,13 +601,17 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan sparse_resolve_plan(
     // plan keeps everything else: its passes, fused chunks, split and a step of K staging.
     const uint32_t wide = (kFp32StepTiles + d.Skt - 1) / d.Skt;
     const uint32_t n_chunks = d.topk / d.k_chunk;
-    if (!sparse_policy(attrs, d).fp32_destination || wide <= plan.group || n_chunks % wide != 0 || d.paged_pool != 0) {
-        return plan;
+    auto chosen = plan;
+    if (sparse_policy(attrs, d).fp32_destination && wide > plan.group && n_chunks % wide == 0 && d.paged_pool == 0) {
+        const auto w = sparse_resolve_plan_for(attrs, t, wide);
+        const bool keeps = w.group == wide && w.passes == plan.passes && w.fused == plan.fused &&
+                           w.split_k == plan.split_k && w.num_used == plan.num_used && w.k_rm_rows >= wide * d.k_chunk;
+        if (keeps) {
+            chosen = w;
+        }
     }
-    const auto w = sparse_resolve_plan_for(attrs, t, wide);
-    const bool keeps = w.group == wide && w.passes == plan.passes && w.fused == plan.fused &&
-                       w.split_k == plan.split_k && w.num_used == plan.num_used && w.k_rm_rows >= wide * d.k_chunk;
-    return keeps ? w : plan;
+    sparse_stage_plan(attrs, t, chosen);
+    return chosen;
 }
 
 }  // namespace
@@ -543,17 +624,21 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     auto* device = t.q.device();
     const uint64_t free_l1 = recipes::recipe_free_l1(*device);
     const int device_id = static_cast<int>(device->id());
+    // The KV staging also reads kv's length (an interleaved kv's T is not in the inputs); only scaled row-major KV
+    // stages.
+    const uint32_t kv_rows = attrs.has_scaled_kv() && !attrs.has_paged_kv() ? t.kv.logical_shape()[2] : 0u;
     struct LastCall {
         ttsl::hash::hash_t inputs = 0;
         int device_id = -1;
         uint64_t free_l1 = 0;
+        uint32_t kv_rows = 0;
         Plan plan;
     };
     thread_local LastCall last;
-    if (last.inputs == inputs && last.device_id == device_id && last.free_l1 == free_l1) {
+    if (last.inputs == inputs && last.device_id == device_id && last.free_l1 == free_l1 && last.kv_rows == kv_rows) {
         return last.plan;
     }
-    const auto key = ttsl::hash::hash_objects(inputs, device_id, free_l1);
+    const auto key = ttsl::hash::hash_objects(inputs, device_id, free_l1, kv_rows);
     static std::mutex mutex;
     static std::unordered_map<std::size_t, Plan> memo;
     Plan plan;
@@ -573,7 +658,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         }
         memo.emplace(key, plan);
     }
-    last = LastCall{.inputs = inputs, .device_id = device_id, .free_l1 = free_l1, .plan = plan};
+    last = LastCall{.inputs = inputs, .device_id = device_id, .free_l1 = free_l1, .kv_rows = kv_rows, .plan = plan};
     return plan;
 }
 
@@ -606,10 +691,39 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         attrs, t, output.dtype(), plan.split_k, plan.passes, plan.fused, plan.group, plan.q_rm_rows, plan.k_rm_rows);
     const uint32_t q_tiles = layout.q_tiles;
     desc.cbs = std::move(layout.cbs);
-    if (plan.split_k) {
+    const uint32_t stage_pages = plan.stage_pages;
+    if (stage_pages > 0) {
+        // KV staging (kv_stage): the sample slots and the staged block list, then the staged rows in slots of the kv
+        // page stride (DRAM-aligned, like the source).
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = packed_page_bytes * stage_pages,
+            .core_ranges = core_grid,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(sparse_cb::stage),
+                .data_format = d.kv_df,
+                .page_size = packed_page_bytes}}},
+        });
+    }
+    // Semaphores are re-initialized on every launch (trace replays too). Ids are fixed, so declare 0 whenever 1 is.
+    if (plan.split_k || stage_pages > 0) {
         desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
             .id = 0, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
     }
+    if (stage_pages > 0) {
+        for (const uint32_t id :
+             {::sparse_sdpa::kv_stage::COUNT_SEMAPHORE_ID, ::sparse_sdpa::kv_stage::WRITER_SEMAPHORE_ID}) {
+            desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
+                .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
+        }
+    }
+    const auto stage_align = stage_alignment(*device);
+    const std::array<uint32_t, 6> stage_ct = {
+        stage_pages,
+        num_cores,
+        static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM)),
+        stage_align.l1,
+        stage_align.dram,
+        plan.block_shift};
     const auto policy = sparse_policy(attrs, d);
 
     // ---- compile-time args ----
@@ -628,6 +742,20 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
                                      ? plan.group * k_chunk
                                  : plan.k_rm_rows == 0 || plan.k_rm_rows >= k_chunk ? k_chunk
                                                                                     : 32u;
+    // Fused dequant: K slabs reconstructed per init, the largest divisor of a chunk's slabs that fills at most half of
+    // the K row ring (and divides it), so the reader gathers into the other half meanwhile and a group never wraps the
+    // FIFO (#67681's DQ_SLAB_GROUP). The default two-slab ring gives 1.
+    uint32_t dq_slab_group = 1;
+    if (d.fused_dequant) {
+        const uint32_t ring_slabs =
+            plan.k_rm_rows == 0 ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH : plan.k_rm_rows / tt::constants::TILE_HEIGHT;
+        for (uint32_t g = std::min(Skt, ring_slabs / 2); g > 1; --g) {
+            if (Skt % g == 0 && ring_slabs % g == 0) {
+                dq_slab_group = g;
+                break;
+            }
+        }
+    }
     std::vector<uint32_t> reader_ct = {H, S, topk, k_chunk, k_dim, q_elem_bytes, kv_elem_bytes, idx_elem_bytes};
     reader_ct.insert(reader_ct.end(), block_cyclic_ct.begin(), block_cyclic_ct.end());
     reader_ct.insert(reader_ct.end(), {scaled_kv, v_dim, packed_page_bytes, split_k, fused_dequant});
@@ -641,6 +769,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          plan.q_rm_rows != 0 && q_tiles % plan.q_rm_rows == 0 ? plan.q_rm_rows : 1u,
          d.paged_pool,
          d.paged_blocks});
+    reader_ct.insert(reader_ct.end(), stage_ct.begin(), stage_ct.end());
+    reader_ct.push_back(dq_slab_group);  // GATHER_SLABS
     TT_FATAL(
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");
@@ -669,6 +799,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          d.paged_blocks,
          k_chunk,
          q_elem_bytes});
+    writer_ct.insert(writer_ct.end(), stage_ct.begin(), stage_ct.end());
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");
@@ -742,20 +873,6 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     compute_args.emplace_back("q_via_k_rm", plan.q_rm_rows == 0 ? 1u : 0u);
     compute_args.emplace_back("k_step_staged", k_step_rows > k_chunk ? 1u : 0u);
     compute_args.emplace_back("k_paged", d.paged_pool != 0 ? 1u : 0u);
-    // Fused dequant: K slabs reconstructed per init, the largest divisor of a chunk's slabs that fills at most half of
-    // the K row ring (and divides it), so the reader gathers into the other half meanwhile and a group never wraps the
-    // FIFO (#67681's DQ_SLAB_GROUP). The default two-slab ring gives 1.
-    uint32_t dq_slab_group = 1;
-    if (d.fused_dequant) {
-        const uint32_t ring_slabs =
-            plan.k_rm_rows == 0 ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH : plan.k_rm_rows / tt::constants::TILE_HEIGHT;
-        for (uint32_t g = std::min(Skt, ring_slabs / 2); g > 1; --g) {
-            if (Skt % g == 0 && ring_slabs % g == 0) {
-                dq_slab_group = g;
-                break;
-            }
-        }
-    }
     compute_args.emplace_back("dq_slab_group", dq_slab_group);
     auto compute_desc = make_kernel("compute/sparse_sdpa_compute.cpp", {}, layout.compute.config);
     compute_desc.named_compile_time_args = std::move(compute_args);
@@ -767,19 +884,38 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // Indexed KV cache: the gather page ids are offset by cache_batch_idx * T to select the cache's batch
     // slot (0 when not indexed); a paged cache's by slot_block0 tile rows. The cache-hit override re-derives this.
     const uint32_t kv_batch_page_offset = sparse_kv_page_offset(attrs, t);
-    reader_desc.emplace_common_runtime_args({t.q.buffer(), t.kv.buffer(), t.indices.buffer(), kv_batch_page_offset});
+    const uint32_t kv_rows = t.kv.logical_shape()[2];
+    reader_desc.emplace_common_runtime_args(
+        {t.q.buffer(), t.kv.buffer(), t.indices.buffer(), kv_batch_page_offset, kv_rows});
     writer_desc.emplace_common_runtime_args(
         {output.buffer(),
          t.kv.buffer(),
          kv_batch_page_offset,
          d.use_attention_sink ? t.attention_sink->buffer() : nullptr,
-         t.q.buffer()});
+         t.q.buffer(),
+         kv_rows});
     TT_FATAL(
         reader_desc.common_runtime_args.size() == ::sparse_sdpa::reader_common_arg::END &&
             writer_desc.common_runtime_args.size() == ::sparse_sdpa::writer_common_arg::END,
         "sparse_sdpa common runtime argument layout is out of sync");
     reader_desc.common_runtime_args.insert(reader_desc.common_runtime_args.end(), reader_crt.begin(), reader_crt.end());
     writer_desc.common_runtime_args.insert(writer_desc.common_runtime_args.end(), writer_crt.begin(), writer_crt.end());
+    if (stage_pages > 0) {
+        // The staging cores' NoC coordinates (kv_stage::pack_xy), in core order, after each kernel's accessor args.
+        namespace ks = ::sparse_sdpa::kv_stage;
+        std::vector<uint32_t> xy_words(ks::xy_words(num_cores), 0);
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            const auto xy = device->worker_core_from_logical_core(cores[i]);
+            TT_FATAL(
+                xy.x <= ks::COORD_MASK && xy.y <= ks::COORD_MASK,
+                "sparse_sdpa staging packs NoC coordinates in {} bits",
+                ks::COORD_BITS);
+            xy_words[i / ks::XY_PER_WORD] |= ks::xy_in_word(i, xy.x, xy.y);
+        }
+        for (auto* kernel : {&reader_desc, &writer_desc}) {
+            kernel->common_runtime_args.insert(kernel->common_runtime_args.end(), xy_words.begin(), xy_words.end());
+        }
+    }
 
     // ---- per-core work: whole tokens, or split-K (token, chunk) unit ranges ----
     const uint32_t base = S / num_cores;
@@ -820,8 +956,27 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             }
         }
         for (auto* kernel : {&reader_desc, &writer_desc, &compute_desc}) {
-            kernel->emplace_runtime_args(core, {tok_start, tok_count, head_c0, tail_c1, prev_x, prev_y});
+            kernel->emplace_runtime_args(core, {tok_start, tok_count, head_c0, tail_c1, prev_x, prev_y, i});
         }
+    }
+
+    // KV staging: core 0's reader multicasts the staged block list with its count, then LIVE once every core's copy
+    // landed (kv_stage::LIVE); every core's reader and writer (an observer: it uses the other NoC) observe the flag.
+    if (stage_pages > 0) {
+        namespace mcast = ttnn::kernel_lib::host;
+        const mcast::Mcast stage_mcast(
+            *device,
+            mcast::McastConfig{
+                .noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch()), .handshake = false},
+            core_grid,
+            num_cores,
+            mcast::McastExplicitFixedSenderConfig{.senders_per_group = {cores[0]}});  // the op's core 0
+        const std::array sender{std::ref(reader_desc)};
+        const std::array observer{std::ref(writer_desc)};
+        stage_mcast.attach(desc, "stage_mcast", sender, static_cast<uint32_t>(desc.semaphores.size()), observer);
+    } else {
+        ttnn::kernel_lib::host::attach_absent_mcast(reader_desc, "stage_mcast");
+        ttnn::kernel_lib::host::attach_absent_mcast(writer_desc, "stage_mcast");
     }
 
     desc.kernels.push_back(std::move(reader_desc));
@@ -853,6 +1008,10 @@ void SparseSDPAOperation::SparseSDPAProgramFactory::override_runtime_arguments(
     writer_args[::sparse_sdpa::writer_common_arg::ATTENTION_SINK_ADDRESS] =
         t.attention_sink.has_value() ? t.attention_sink->mesh_buffer().address() : 0u;
     writer_args[::sparse_sdpa::writer_common_arg::Q_ADDRESS] = t.q.mesh_buffer().address();
+    // kv's length rides on runtime args (it is not hashed for an interleaved kv) and bounds the KV staging.
+    const uint32_t kv_rows = t.kv.logical_shape()[2];
+    reader_args[::sparse_sdpa::reader_common_arg::KV_ROWS] = kv_rows;
+    writer_args[::sparse_sdpa::writer_common_arg::KV_ROWS] = kv_rows;
 }
 
 }  // namespace ttnn::prim

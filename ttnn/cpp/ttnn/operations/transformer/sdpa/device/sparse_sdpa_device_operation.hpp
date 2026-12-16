@@ -33,6 +33,11 @@ struct SparseSDPAOperation {
             uint32_t group = 1;      // gathered chunks per recipe step (sparse_step_group)
             uint32_t q_rm_rows = 2;  // Q tile rows the reader stages (2: one ahead of compute's tilize; 1: L1 floor)
             uint32_t k_rm_rows = 0;  // cb_k_rm rows (0: one chunk / scaled two slabs; < one chunk: 32-row gathers)
+            // KV staging (kernels/sparse_sdpa_common.hpp kv_stage; scaled FP8 row-major KV): the staging CB's pages per
+            // core (0: no staging) and the staged block's log2 rows. Hashed beside key(): they depend on the free L1
+            // and (block_shift) the cache length.
+            uint32_t stage_pages = 0;
+            uint32_t block_shift = 0;
             // Every field in one word (num_used, k_rm_rows < 2^16; passes, group < 2^8; q_rm_rows < 2^4).
             uint64_t key() const {
                 return static_cast<uint64_t>(num_used) | static_cast<uint64_t>(k_rm_rows) << 16 |
