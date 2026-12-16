@@ -14,7 +14,6 @@ from PIL import Image
 
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
-from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS
 from ....pipelines.minimax_h3.packing_ref2va import (
@@ -35,7 +34,7 @@ from ....pipelines.minimax_h3.policy import align_num_frames
 from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_snapshot
 from ....utils.video import Audio, export_video_audio_yuv
 from .common import GALAXY_MESHES
-from .common_av import assert_warm, is_host, warm_quietly, weights_dir
+from .common_av import _allgather_host_int, assert_warm, is_host, sol_kwargs_from_env, warm_quietly, weights_dir
 
 HEIGHT, WIDTH = 768, 1344
 NUM_FORWARDS = int(os.environ.get("MINIMAX_H3_FLASH_NFE", FLASH_DEFAULT_FORWARDS))
@@ -188,11 +187,10 @@ def test_flash_bench(mesh_device, reset_seeds):
     assets, cases = _assets(), _cases()
     out = Path(os.environ.get("H3_BENCH_OUT", "h3_flash_bench"))
     out.mkdir(parents=True, exist_ok=True)
-    jsonl = out / f"{TASK}.jsonl"
-
-    sol_config = MiniMaxH3SolConfig.from_env()
-    # Sol-Attn runs on the eager bucketed denoise path only.
-    sol_kwargs = {"sol_config": sol_config, "dynamic_length": False, "trace_denoise": False} if sol_config else {}
+    sol_kwargs = sol_kwargs_from_env()
+    # Dense and Sol-Attn runs, and different forward counts, are not one series: each gets its own file.
+    config = f"{TASK}_{'sol' if sol_kwargs else 'dense'}_{NUM_FORWARDS}fwd"
+    jsonl = out / f"{config}.jsonl"
     pipeline = MiniMaxH3FlashPipeline.create_pipeline(
         mesh_device=mesh_device,
         weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
@@ -209,7 +207,8 @@ def test_flash_bench(mesh_device, reset_seeds):
         for use_case in use_cases:
             case = cases[USE_CASES[use_case][2][duration]]
             assert case["duration_s"] == duration, case["id"]
-            have = _done_runs(jsonl, use_case, duration)
+            # Only rank 0 writes the file; every rank must take the same skip decision or the collectives hang.
+            have = _allgather_host_int(_done_runs(jsonl, use_case, duration))
             if have >= RUNS:
                 logger.info(f"UC{use_case} {duration}s {case['id']}: {have} runs on file, skipping")
                 continue
@@ -254,4 +253,4 @@ def test_flash_bench(mesh_device, reset_seeds):
                     handle.write(json.dumps(record) + "\n")
                 logger.info(f"UC{use_case} {duration}s {case['id']} run {run}: {record['stages']}")
             if is_host():
-                (out / f"{TASK}_summary.md").write_text(render_report(jsonl, TASK))
+                (out / f"{config}_summary.md").write_text(render_report(jsonl, TASK))

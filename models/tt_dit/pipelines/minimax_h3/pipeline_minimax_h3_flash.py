@@ -34,10 +34,9 @@ FLASH_SNAPSHOT = {
     "partition_gb": dict.fromkeys(FLASH_SUBFOLDERS.values(), 28.0),
 }
 
+# Only the 6-forward grid has been run and benchmarked; add the checkpoint's 4 and 8 once they are verified.
 FLASH_SIGMA_GRIDS: dict[int, tuple[float, ...]] = {
-    4: (1.0, 0.681872, 0.205019, 0.036496, 0.0),
     6: (1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0.0),
-    8: (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0),
 }
 FLASH_DEFAULT_FORWARDS = 6
 
@@ -159,16 +158,19 @@ def pad_time_embed_dim(state: dict[str, torch.Tensor], width: int) -> None:
         state[key] = torch.nn.functional.pad(tensor, pad)
 
 
-def flash_state_to_base(
-    state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLayout
-) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    pad_time_embed_dim(state, layout.padded_time_embed_dim)
-    endpoint = {key[len(_ENDPOINT_PREFIX) :]: state.pop(key) for key in list(state) if key.startswith(_ENDPOINT_PREFIX)}
-    if set(endpoint) != set(_TIME_EMBEDDER_KEYS):
-        raise KeyError(f"endpoint_time_embedder holds {sorted(endpoint)}, expected {sorted(_TIME_EMBEDDER_KEYS)}")
+def flash_state_to_base(state: dict[str, torch.Tensor], layout: MiniMaxH3FlashLayout) -> dict[str, torch.Tensor]:
+    """The partition's state in the base layout. The endpoint time embedder is dropped: it is embedded on host."""
+    endpoint = [key for key in state if key.startswith(_ENDPOINT_PREFIX)]
+    if {key[len(_ENDPOINT_PREFIX) :] for key in endpoint} != set(_TIME_EMBEDDER_KEYS):
+        raise KeyError(
+            f"endpoint_time_embedder holds {sorted(endpoint)}, expected {_ENDPOINT_PREFIX}{{{_TIME_EMBEDDER_KEYS}}}"
+        )
+    for key in endpoint:
+        del state[key]
     densify_lowrank(state)
+    pad_time_embed_dim(state, layout.padded_time_embed_dim)
     compact_blocks(state, layout)
-    return state, endpoint
+    return state
 
 
 _INDEX_FILE = "diffusion_pytorch_model.safetensors.index.json"
@@ -197,7 +199,6 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         self._flash_config = json.loads((directory / "config.json").read_text())
         self.flash_layout = MiniMaxH3FlashLayout.from_config(self._flash_config)
         self._flash_digest = flash_digest(directory)
-        self.densified_linears: int | None = None
         stored = self.read_flash_tensors(
             [f"{p}{k}" for p in ("time_embedder.", _ENDPOINT_PREFIX) for k in _TIME_EMBEDDER_KEYS]
         )
@@ -220,22 +221,11 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
         return ("text_encoder", "vae", "audio_vae")
 
-    @classmethod
-    def create_pipeline(
-        cls,
-        *,
-        mesh_device: ttnn.MeshDevice,
-        weights_dir: str | os.PathLike | None = None,
-        flash_path: str | os.PathLike | None = None,
-        **kwargs,
-    ) -> MiniMaxH3FlashPipeline:
-        return super().create_pipeline(
-            mesh_device=mesh_device, weights_dir=weights_dir, flash_path=flash_path, **kwargs
-        )
-
     def contract(self, num_forwards: int) -> MiniMaxH3HyperFlow:
         if num_forwards not in FLASH_SIGMA_GRIDS:
-            raise ValueError(f"Flash samples {sorted(FLASH_SIGMA_GRIDS)} forwards, got {num_forwards}")
+            raise ValueError(
+                f"num_inference_steps must be one of {[n + 1 for n in sorted(FLASH_SIGMA_GRIDS)]}, got {num_forwards + 1}"
+            )
         return MiniMaxH3HyperFlow(
             version="flash",
             gate=self.flash_layout.gate,
@@ -261,13 +251,12 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         from safetensors.torch import load_file
 
         directory = self.flash_dir / self.flash_subfolder
-        index = json.loads((directory / "diffusion_pytorch_model.safetensors.index.json").read_text())
+        index = json.loads((directory / _INDEX_FILE).read_text())
         state: dict[str, torch.Tensor] = {}
         for shard in sorted(set(index["weight_map"].values())):
             state.update(load_file(str(directory / shard)))
         factored = sum(key.endswith(".down.weight") for key in state)
-        state, _ = flash_state_to_base(state, self.flash_layout)
-        self.densified_linears = factored
+        state = flash_state_to_base(state, self.flash_layout)
         logger.info(
             f"flash {self.flash_subfolder}: {factored} factored linears densified, blocks "
             f"{list(self.flash_layout.dropped_blocks)} dropped ({len(self.flash_layout.kept_blocks)} kept), "
@@ -280,7 +269,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
 
     def read_flash_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
         directory = self.flash_dir / self.flash_subfolder
-        index = directory / "diffusion_pytorch_model.safetensors.index.json"
+        index = directory / _INDEX_FILE
         weight_map = json.loads(index.read_text())["weight_map"]
         tensors = {}
         for key in keys:
@@ -291,8 +280,6 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def _timestep_rows(
         self, timestep: torch.Tensor, endpoint: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if endpoint is None:
-            raise ValueError("Flash has no single-time mode: every step needs its endpoints")
         return self.time_embedding(timestep, endpoint), None
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:

@@ -154,9 +154,7 @@ def test_padded_time_embedding_keeps_every_modulation():
 
 def test_flash_state_to_base_end_to_end():
     layout = MiniMaxH3FlashLayout(gate=0.25, num_layers=3, dropped_blocks=(1,), time_embed_dim=16)
-    state, endpoint = flash_state_to_base(_toy_flash_state(), layout)
-    assert set(endpoint) == {"linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias"}
-    assert endpoint["linear_2.weight"].shape == (32, 40)
+    state = flash_state_to_base(_toy_flash_state(), layout)
     assert not any(k.startswith("endpoint_time_embedder.") for k in state)
     assert not any(".down." in k or ".up." in k for k in state)
     assert {k for k in state if k.startswith("transformer_blocks.")} == {
@@ -164,6 +162,24 @@ def test_flash_state_to_base_end_to_end():
         for i in (0, 1)
         for rest in ("adaln_proj.linear.weight", "adaln_proj.linear.bias", "attn.to_q.weight")
     }
+
+
+def test_flash_state_to_base_pads_a_factored_adaln_after_densifying_it():
+    layout = MiniMaxH3FlashLayout(gate=0.25, num_layers=3, dropped_blocks=(1,), time_embed_dim=16)
+    state = _toy_flash_state()
+    del state["transformer_blocks.0.adaln_proj.linear.weight"]
+    state["transformer_blocks.0.adaln_proj.linear.down.weight"] = torch.randn(6, 16)
+    state["transformer_blocks.0.adaln_proj.linear.up.weight"] = torch.randn(24, 6)
+    state = flash_state_to_base(state, layout)
+    assert state["transformer_blocks.0.adaln_proj.linear.weight"].shape == (24, layout.padded_time_embed_dim)
+
+
+def test_flash_state_to_base_needs_the_whole_endpoint_embedder(expect_error):
+    layout = MiniMaxH3FlashLayout(gate=0.25, num_layers=3, dropped_blocks=(1,), time_embed_dim=16)
+    state = _toy_flash_state()
+    del state["endpoint_time_embedder.linear_2.bias"]
+    with expect_error(KeyError, "endpoint_time_embedder"):
+        flash_state_to_base(state, layout)
 
 
 def _flash_namespace():
@@ -196,7 +212,7 @@ def test_flash_schedule_matches_reference(num_forwards):
 
 def test_flash_refuses_other_step_counts(expect_error):
     ns = _flash_namespace()
-    with expect_error(ValueError, "forwards"):
+    with expect_error(ValueError, r"num_inference_steps must be one of \[7\], got 51"):
         MiniMaxH3FlashPipeline._build_schedulers(ns, 51)
 
 
@@ -241,15 +257,13 @@ def test_host_time_embedding_matches_diffusers():
     torch.testing.assert_close(host(t, t)[:, :16], anchor, rtol=1e-5, atol=1e-2)
 
 
-def test_timestep_rows_hand_over_temb(expect_error):
+def test_timestep_rows_hand_over_temb():
     time, endpoint = _toy_embedders()
     ns = SimpleNamespace(time_embedding=MiniMaxH3FlashTimeEmbedding(time=time, endpoint=endpoint, gate=0.25, width=32))
     levels = torch.tensor([0.1, 0.4, 0.999, 1.0])
     rows, endpoint_rows = MiniMaxH3FlashPipeline._timestep_rows(ns, levels, levels + 0.05)
     assert rows.shape == (4, 32) and endpoint_rows is None
     torch.testing.assert_close(rows, ns.time_embedding(levels, levels + 0.05))
-    with expect_error(ValueError, "single-time"):
-        MiniMaxH3FlashPipeline._timestep_rows(ns, levels, None)
 
 
 def _flash_cache(tmp_path, monkeypatch, partitions):

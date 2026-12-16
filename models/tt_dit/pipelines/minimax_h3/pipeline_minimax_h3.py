@@ -2614,6 +2614,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     def _timestep_rows(
         self, timestep: torch.Tensor, endpoint: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Per-step `[slots, width]` rows for `timestep` and `endpoint`; a None endpoint means the subclass folded it in."""
         return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
 
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
