@@ -40,6 +40,16 @@
 // Plan::window_gathered) has the same runs and blocks, but its cb_window_rows is filled by the gather reader: this hart
 // does not push it, and its cells are dealt by channel tiles (CONV2D_CELL_COLUMNS): cb_out_tiles is BLOCKED by a NEO's
 // channel tiles of one tile-row, block b from NEO b mod C.
+//
+// TAPS with spans (CONV2D_SPANS; conv2d_taps_spans.hpp): the cluster's band is the ring cb_band, which this hart
+// stages before anything else, as the one producer of a ring that every NEO sees whole (ALL consumers): the
+// cluster's input rows [band_first / in_w, + band_sticks / in_w), input row r at byte r * band_row_sticks * stick_bytes
+// of the ring, each read from the input's shards (cut at a shard's end and into reads of at most band_read_bytes, at
+// most band_stage_batch of them in flight, user id 1: the weight reader's are id 0, and the gather reader issues none
+// before the band is in place). Explicit sync: one reserve of the whole ring, the reads, their barrier, one push. The
+// NEOs unpack their units as spans from the ring. The gather reader reads the other units' sticks from it: this hart
+// leaves the L1 address of the ring's first entry in the word band_base, which the two kernels share, and raises
+// band_ready once the band is in place.
 
 #include <cstdint>
 
@@ -51,6 +61,10 @@
 #include "api/tensor/tensor_accessor.h"
 #include "api/dataflow/endpoints.h"
 #include "experimental/kernel_args.h"
+#ifdef CONV2D_SPANS
+#include "api/scratchpad.h"
+#include "api/semaphore.h"
+#endif
 #ifdef CONV2D_OUT_RUN
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_taps_spans.hpp"
 #endif
@@ -85,6 +99,67 @@ void kernel_main() {
     DataflowBuffer out(dfb::cb_out_tiles);
     Noc noc;
     const auto acc_out = TensorAccessor(tensor::output);
+
+#ifdef CONV2D_SPANS
+    {
+        static_assert(W == 1, "one writer hart stages the band");
+        constexpr uint32_t in_w = get_arg(args::in_w);
+        constexpr uint32_t stick_bytes = get_arg(args::stick_bytes);
+        constexpr uint32_t in_shard_rows = get_arg(args::in_shard_rows);
+        constexpr uint32_t band_row_bytes = get_arg(args::band_row_sticks) * stick_bytes;
+        constexpr uint32_t band_entries = get_arg(args::band_entries);
+        constexpr uint32_t band_stage_batch = get_arg(args::band_stage_batch);
+        constexpr uint32_t read_sticks =
+            get_arg(args::band_read_bytes) > stick_bytes ? get_arg(args::band_read_bytes) / stick_bytes : 1;
+        static_assert(band_row_bytes >= in_w * stick_bytes, "a band row holds an input row");
+        const uint32_t band_first = get_arg(args::band_first);
+        const uint32_t band_rows = get_arg(args::band_sticks) / in_w;
+        constexpr NocOptVals band_txn = {.trid = 1};
+        const auto acc_in = TensorAccessor(tensor::input);
+        DataflowBuffer band(dfb::cb_band);
+        band.reserve_back(band_entries);
+        // The ring's first entry, where a transfer lands in it: the write pointer before the push.
+#if defined(ARCH_QUASAR)
+        Scratchpad<uint32_t>(scratch::band_base)[0] = band.get_write_ptr() - MEM_L1_UNCACHED_BASE;
+#else
+        Scratchpad<uint32_t>(scratch::band_base)[0] = band.get_write_ptr();
+#endif
+        uint32_t issued = 0;
+        for (uint32_t r = 0; r < band_rows; ++r) {
+            uint32_t stick = band_first + r * in_w;  // the input row's first stick
+            uint32_t to = r * band_row_bytes;
+            uint32_t left = in_w;
+            while (left != 0) {  // the row's pieces: a shard holds consecutive sticks back to back
+                const uint32_t shard_end = (stick / in_shard_rows + 1) * in_shard_rows;
+                const uint32_t here = left < shard_end - stick ? left : shard_end - stick;
+                const uint64_t src = acc_in.get_noc_addr(stick);
+                for (uint32_t q = 0; q < here; q += read_sticks) {
+                    const uint32_t count = here - q < read_sticks ? here - q : read_sticks;
+                    noc.async_read<NocOptions::TXN_ID>(
+                        PrecomposedUnicastEndpoint{},
+                        band,
+                        count * stick_bytes,
+                        {.noc_addr = src + q * stick_bytes},
+                        {.offset_bytes = to + q * stick_bytes},
+                        band_txn);
+                    if (++issued == band_stage_batch) {
+                        noc.async_read_barrier<NocOptions::TXN_ID>(band_txn);
+                        issued = 0;
+                    }
+                }
+                stick += here;
+                to += here * stick_bytes;
+                left -= here;
+            }
+        }
+        noc.async_read_barrier<NocOptions::TXN_ID>(band_txn);
+        band.push_back(band_entries);
+        Semaphore band_ready(sem::band_ready);
+        band_ready.up(1);
+        // Hand the hart back with id 0 in its tag register.
+        noc_async_read_set_trid(0, noc.get_noc_id());
+    }
+#endif
 
 #if defined(CONV2D_WINDOW_IN_PLACE)
     static_assert(W == 1, "one writer hart pushes the input's shard and takes the output's blocks in order");

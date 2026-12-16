@@ -49,8 +49,9 @@ inline constexpr i64 kOutDepthSubblocks = 2;
 inline constexpr i64 kWindowTilesDepth = 1;
 inline constexpr i64 kWindowDepthUnits = 2;
 inline constexpr i64 kTapsWindowDepthUnits = 3;
-// TAPS with spans: a NEO's units of padded taps come two in a row and each takes several times a spans unit's gather,
-// so its reader thread gathers them ahead while the NEO is in its spans units: the NEO's unit, the two, and one more.
+// TAPS with spans: a NEO runs its units as spans first, from the cluster's band, and the gather reader gathers the
+// units over the padded taps alone: a ring of as many of them as a NEO's run mostly has, so that its reader thread has
+// them gathered while the NEO is in its spans units.
 inline constexpr i64 kSpansWindowDepthUnits = 4;
 inline constexpr i64 kBandStageInflight = 8192;
 inline constexpr i64 kBandStageBatchMin = 8;
@@ -109,10 +110,14 @@ struct Geometry {
     std::vector<std::pair<i64, i64>> in_shard_cores;
     bool in_shards_by_plan = false;
     bool taps_regime = false;
-    // TAPS with spans (conv2d_taps_spans.hpp): a unit whose tile-rows each lie in one output row is gathered as the
-    // spans of its window rows and multiplied with the window's dense K tiles; any other unit as TAPS gathers it, with
-    // the padded taps. The prepared weight holds both: the dense K tiles (span_tiles), then the padded taps.
+    // TAPS with spans (conv2d_taps_spans.hpp): a unit whose tile-rows each lie in one output row reads the spans of
+    // its window rows in the cluster's band, which is staged row by row at a pitch of band_row_sticks sticks, and is
+    // multiplied with the window's dense K tiles; any other unit is gathered as TAPS gathers it, with the padded taps.
+    // The prepared weight holds both: the dense K tiles (span_tiles), then the padded taps.
     bool spans_regime = false;
+    // TAPS with spans: the sticks from one input row to the next in the cluster's band (0 without spans): the input
+    // row, up to whole L1 rows of 32 values, the unit in which the fused unit's unpack addresses a tile.
+    i64 band_row_sticks() const;
 
     bool banded() const;
     bool unband() const { return tiled; }
@@ -125,7 +130,7 @@ struct Geometry {
     i64 stick_bytes() const { return c_in * elem_bytes; }
     i64 stick_faces() const;
     i64 entry_slack_bytes() const;
-    // TAPS with spans: the dense K tiles of the window (0 without spans), the share of the units gathered as spans,
+    // TAPS with spans: the dense K tiles of the window (0 without spans), the share of the units read as spans,
     // the share of the tile-rows gathered as shared runs (those in one output row of the other units), and the K
     // tiles a tile-row is multiplied with on average (k_t() without spans).
     i64 span_tiles() const;

@@ -388,14 +388,23 @@ std::uint32_t spans_u32(i64 value) {
     return static_cast<std::uint32_t>(value);
 }
 
-// Whether a TAPS form of the call can gather units as spans (conv2d_taps_spans.hpp): a window row is whole K tiles,
+// Whether a TAPS form of the call can take units as spans (conv2d_taps_spans.hpp): a window row is whole K tiles,
 // consecutive positions of an output row read consecutive sticks that lie back to back in the source, no window reads
-// the padding, and some unit lies in one output row.
+// the padding, and some unit lies in one output row. A span is unpacked where it lies in the cluster's band, which the
+// writer hart stages from a height-sharded input, and the unpack addresses whole L1 rows of 32 values: every
+// tile-row's first output column is a whole number of them (the columns are multiples of gcd(32, w_out)).
 bool spans_geometry(const Geometry& geo) {
     if (!taps_geometry(geo) || !conv2d_spans::window_rows_are_tiles(spans_u32(geo.kw), spans_u32(geo.c_in))) {
         return false;
     }
     if (geo.sw != 1 || geo.dw != 1 || geo.pt || geo.pb || geo.pl || geo.pr || geo.in_pitch != geo.stick_bytes()) {
+        return false;
+    }
+    if (geo.source != Source::Shard || std::gcd(kTile, geo.w_out) * geo.c_in % kTile != 0) {
+        return false;
+    }
+    // The gather reader reads the band on its lean path (lean_gather).
+    if (geo.stick_bytes() >= kLeanBandStickBytes) {
         return false;
     }
     Geometry with_spans = geo;
@@ -566,6 +575,17 @@ i64 Geometry::entry_slack_bytes() const { return taps_regime ? (c_in_t() * kTile
 
 i64 Geometry::span_tiles() const { return spans_regime ? kh * (kw * c_in / kTile) : 0; }
 
+i64 Geometry::band_row_sticks() const {
+    if (!spans_regime) {
+        return 0;
+    }
+    i64 sticks = w;
+    while (sticks * c_in % kTile != 0) {
+        ++sticks;
+    }
+    return sticks;
+}
+
 namespace {
 // The units of the first tile-rows of the output as one run (conv2d_spans::Run): the units' kinds repeat within w_out
 // units, so the shares are counted over the first of them. Returns {units, units as spans, tile-rows of shared runs}.
@@ -619,14 +639,12 @@ double Geometry::window_tiles() const {
     if (!spans_regime) {
         return tap_tiles;
     }
-    // A unit as spans gathers a span a window row; a tile-row of shared runs a window row's runs.
+    // A unit as spans gathers nothing (it reads the band); a tile-row of shared runs a window row's runs.
     const double share = span_share();
     const double shared = shared_runs_share();
     const double tile_values = static_cast<double>(kTile * kTile);
-    const double span_values = static_cast<double>(kh * conv2d_spans::span_sticks(spans_u32(kw)) * c_in);
     const double shared_values = static_cast<double>(kh * conv2d_spans::shared_row_sticks(spans_u32(kw)) * c_in);
-    return share * span_values / tile_values + shared * shared_values / tile_values +
-           (1.0 - share - shared) * tap_tiles;
+    return shared * shared_values / tile_values + (1.0 - share - shared) * tap_tiles;
 }
 
 i64 Geometry::gather_reads() const {
@@ -651,8 +669,7 @@ double Geometry::gather_runs() const {
     }
     const double share = span_share();
     const double shared = shared_runs_share();
-    return share * static_cast<double>(kh) +
-           shared * static_cast<double>(kh * conv2d_spans::shared_runs(spans_u32(kw))) +
+    return shared * static_cast<double>(kh * conv2d_spans::shared_runs(spans_u32(kw))) +
            (1.0 - share - shared) * tap_runs;
 }
 
@@ -1062,13 +1079,21 @@ i64 Plan::band_entries() const {
     switch (kind) {
         case PlanKind::Ksplit: return rounds_per_group * m_b * geo.k_t();
         case PlanKind::Planes: return std::min(shard_bytes(), kRingCap) / geo.tile_bytes;
-        default: return ceil_div(band_sticks() * geo.stick_bytes(), geo.tile_bytes);
+        default:
+            if (kind == PlanKind::Base && geo.spans_regime) {  // cb_band: the band's input rows at their pitch
+                return ceil_div(band_sticks() / geo.w * geo.band_row_sticks() * geo.stick_bytes(), geo.tile_bytes);
+            }
+            return ceil_div(band_sticks() * geo.stick_bytes(), geo.tile_bytes);
     }
 }
 
 i64 Plan::band_bytes() const {
     switch (kind) {
-        case PlanKind::Base: return geo.unband() ? 0 : band_sticks() * geo.in_pitch;
+        case PlanKind::Base:
+            if (geo.spans_regime) {
+                return band_entries() * geo.tile_bytes;
+            }
+            return geo.unband() ? 0 : band_sticks() * geo.in_pitch;
         case PlanKind::NeoChannels:
         case PlanKind::Pad: return band_entries() * geo.tile_bytes;
         default: return 0;
@@ -2172,6 +2197,10 @@ std::optional<std::string> choose_unit_plans(
                 // TAPS with spans deals a cluster's tile-rows to its NEOs in runs, each one block of the output's
                 // shard: the output packed in place.
                 if (geo.spans_regime && !plan.out_in_place()) {
+                    return false;
+                }
+                // And its band is a ring of the compute side, which the NEOs unpack the spans from.
+                if (geo.spans_regime && plan.band_bytes() > kRingCap) {
                     return false;
                 }
                 const BaseKey key{plan.limit(), plan.clusters(), -n_b};

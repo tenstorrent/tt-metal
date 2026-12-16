@@ -4,25 +4,30 @@
 #pragma once
 
 // conv2d, base design, regime TAPS with spans (the host's Geometry::spans_regime; CONV2D_SPANS in the kernels): which
-// units are gathered as spans and where a span's K tiles lie in an entry. One definition for the host (the plan rule,
-// conv2d_codegen_plan.cpp) and for the cluster's kernels (conv2d_reader.cpp, conv2d_compute.cpp), which must agree on
-// every unit.
+// units are read as spans and where a span's K tiles lie in the cluster's band. One definition for the host (the plan
+// rule, conv2d_codegen_plan.cpp) and for the cluster's kernels (conv2d_reader.cpp, conv2d_compute.cpp,
+// conv2d_writer.cpp), which must agree on every unit.
 //
 // A span is what one window row reads for a whole tile-row: where the tile-row's 32 positions are consecutive
 // positions of one output row (unit stride, no padding, no dilation along the row), window row a of position q is the
 // kernel_w input sticks from stick q of the span on, so the 32 positions' window rows are 32 + kernel_w - 1 consecutive
-// sticks of one input row. The gather reader copies each of the kernel_h spans once, and the compute kernel unpacks
-// the window row's K tiles from it at the stick's pitch: tile row q of K tile j of the window row is the 32 values
-// from value 32 j of stick q on. With kernel_w * C_in a multiple of 32 a window row is whole K tiles, which hold
-// values (b * C_in + c) of the window row in order: the rows of a weight prepared tap-major without padding.
+// sticks of one input row. Nothing copies a span: the cluster's band holds the input rows its tile-rows read, and the
+// compute kernel unpacks the window row's K tiles where the span lies in it, at the stick's pitch: tile row q of K
+// tile j of the window row is the 32 values from value 32 j of stick q on. With kernel_w * C_in a multiple of 32 a
+// window row is whole K tiles, which hold values (b * C_in + c) of the window row in order: the rows of a weight
+// prepared tap-major without padding. The unpack addresses L1 rows of 32 values, so a span must start on one: the
+// band's input rows lie a whole number of them apart (band_stick), and every tile-row's first output column is one
+// (the host takes spans only then).
 //
 // A tile-row that crosses from one output row to the next (or holds the output's last positions) has no such span:
 // its positions are gathered tap by tap, as TAPS gathers them, and multiplied with the weight's padded taps. A unit is
-// gathered as spans where all its tile-rows have one (the fused unit's products of a K tile share the weight tile
-// across the unit's tile-rows). A cluster's tile-rows are dealt to its threads in runs, and a run's tile-rows are
-// paired by kind (Run below), so most tile-rows with a span meet another one in their unit.
+// read as spans where all its tile-rows have one (the fused unit's products of a K tile share the weight tile across
+// the unit's tile-rows). A cluster's tile-rows are dealt to its threads in runs, and a run's tile-rows are paired by
+// kind (Run below), so most tile-rows with a span meet another one in their unit. A NEO takes its run's units as
+// spans first and the others, which its gather reader thread gathers meanwhile, after them, each kind in the run's
+// order: the fused unit is set up for one source of window tiles at a time, the band or the gathered ring.
 //
-// In a unit that is not gathered as spans, a tile-row that lies in one output row is gathered as shared runs: the
+// In a unit that is not read as spans, a tile-row that lies in one output row is gathered as shared runs: the
 // padded taps' K tiles need tap (a, b)'s 32 sticks in order with a whole number of 32-value rows before them, and the
 // taps of a window row whose b have the same parity read the same sticks an even number of sticks apart. So the taps
 // of one parity share one run of sticks, tap b's K tiles starting b - b % 2 sticks into it, where gathering tap by tap
@@ -37,15 +42,6 @@ constexpr uint32_t TILE = 32;  // positions of a tile-row, values of a tile's ro
 
 // The K tiles of one window row.
 constexpr uint32_t row_tiles(uint32_t kernel_w, uint32_t in_c) { return kernel_w * in_c / TILE; }
-
-// The sticks of a span.
-constexpr uint32_t span_sticks(uint32_t kernel_w) { return TILE - 1 + kernel_w; }
-
-// From one window row's span to the next in an entry, in L1 rows one tile wide (32 values): the span, up to a whole
-// row.
-constexpr uint32_t span_rows(uint32_t kernel_w, uint32_t in_c) {
-    return (span_sticks(kernel_w) * in_c + TILE - 1) / TILE;
-}
 
 // Whether a regime can have spans at all: a window row is whole K tiles and a stick is whole face rows of 16 values.
 constexpr bool window_rows_are_tiles(uint32_t kernel_w, uint32_t in_c) {
@@ -70,7 +66,7 @@ constexpr bool tile_row_in_output_row(uint32_t row, uint32_t column, uint32_t po
 
 // A run: the consecutive tile-rows one thread takes (a gather reader thread and the NEO it feeds). Its units are pairs
 // of tile-rows of one kind, taken in the order in which the pairs complete as the run is walked: two tile-rows that
-// each lie in one output row (a unit gathered as spans), or two that do not. So the tile-rows that cross to the next
+// each lie in one output row (a unit read as spans), or two that do not. So the tile-rows that cross to the next
 // output row meet in units of their own instead of each taking a tile-row with a span into a unit over the padded
 // taps. What is left at the run's end is one unit: a tile-row of each kind, or a single tile-row taken twice.
 struct Run {
@@ -85,6 +81,15 @@ struct Unit {
     uint32_t row[2] = {0, 0};
     bool in_output_row[2] = {false, false};
 };
+
+// Whether a unit is read as spans: each of its tile-rows lies in one output row.
+constexpr bool unit_as_spans(const Unit& unit) { return unit.in_output_row[0] && unit.in_output_row[1]; }
+
+// Where stick `column` of the band's input row `row` (counted from the band's first) lies in the band, in sticks:
+// the rows are band_row_sticks apart.
+constexpr uint32_t band_stick(uint32_t row, uint32_t column, uint32_t band_row_sticks) {
+    return row * band_row_sticks + column;
+}
 
 // The run of `rows` tile-rows from `first` on.
 constexpr Run run_of(uint32_t first, uint32_t rows, uint32_t out_w) {
