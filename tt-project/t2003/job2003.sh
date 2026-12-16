@@ -5,10 +5,12 @@
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; FORM=${2:?form}
 Q=/home/smarton/fasth3/data/t2003; B=/home/smarton/fasth3/data/builds/91b739f8f40b
-W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t2003; D1808=/home/smarton/fasth3/tt-metal/tt-project/t1808
+W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t2003; S1808=/home/smarton/fasth3/tt-metal/tt-project/t1808; D1808=$Q/job
 IN=/home/smarton/fasth3/data/flash-voice-authors/in/voice; F=/home/smarton/fasth3/data/flash
 MP=/home/smarton/models/minimax-h3; PYBIN=/home/smarton/fasth3/tt-metal/python_env/bin; KILL="timeout --foreground -k 10"
-DRV=$W/tt-project/t2003/drive2003.py
+DRV=$Q/job/drive2003.py
+# the drive runs from outside the tree: two conftests in one pytest run clash on --tt-arch
+mkdir -p $Q/job && cp -f $W/tt-project/t2003/drive2003.py $Q/job/ && cp -f $S1808/drive1808.py $Q/job/
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T2003: budget $BUDGET outside 150..570"; exit 2; }
 case $FORM in
   voice)   TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0" ;;
