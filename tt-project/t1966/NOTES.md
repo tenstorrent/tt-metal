@@ -62,3 +62,9 @@ Same pass line as above, on plain first + last (no voice), card against hybrid, 
 - Picture rows read (plain31, voicer sheets frames 24/120 opened, none shows a ghost face; luma drops of -18..-32 at f120/f24 are background repaints: plain31-s43 hybrid, voicer s45 hybrid, s47 hybrid and card).
 - Running: rv2 (readv -> data/t1966/rows/r/readv.jsonl), cread (job C words/segments/cut + whose), cpic (job C pictures -> data/t1966/pic/linec, sheets private/t1966-card-file/linec).
 - Next: when all three rc exist, post 'ROWS card file 3 + 1 Euler and hybrid voice twins' (R) and 'ROWS line length test' (C, by 10:00 PST, receipt o954 milestone line-length-test), commit stage-rv.sh, tp-commit --check, box-hours for jobs 063/065/070 if missing.
+
+## 12-16 09:15 PST (run 7964) done
+- Posted 'ROWS card file 3 + 1 Euler and hybrid voice twins' 08:55 (ROWS-card-file-r.txt) and 'ROWS line length test' 09:10 (ROWS-line-length-test.txt, receipt o954 milestone line-length-test recorded). Commits 194e9f5c56c0 and the one after it.
+- Job C: c2 (25 words, 10 s) stops the filler (0 s outside, line in full 3 of 3) but voice B 0.276/0.160/0.241 (0 of 3); c1 (6 s) voice B 0.411/0.335/0.381 (3 of 3), the reader's 1.7-1.9 s outside is the line's own tail after a pause, 0 extra words.
+- Gaps: hybrid short-prompt voice twins at seeds 42/45/47 not rendered (loudness gap on the short prompt stays open). Content-word counts under medium/base/tiny not run for the 3 hybrid twins. Sheet label 'card' in pic/linec = the job C clip on the hybrid file, 'hybrid' = the 10 s short twin of job 033.
+- Dropped: nothing left to run. No serving change, no_push.

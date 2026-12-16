@@ -1,0 +1,21 @@
+ROWS line length test 12-16 09:10 PST (task #1966, blx04 broker job 070 rc 0, tree c43101b15110; receipt for o954 milestone line-length-test)
+Luma lines are read on raw clips; the serving host corrects them for users.
+Recipe: the served hybrid file (ErosMax fast v1t), voice B + first + last pictures, one pass, 4 forwards, short prompt, seeds 43 / 46 / 44. This is the recipe users get for voice + reference jobs. No serving change, nothing pushed, no tip for users.
+Cells: c1 = the same 11-word line in a 6 s clip (145 frames); c2 = a 25-word plain English line in a 10 s clip. The 25-word line, quoted: "The quick delivery arrives on Tuesday morning before the market opens, so please check the front door and sign for it when the driver knocks."
+Reference for the picture rows and for voice B: the same seeds, the 11-word line in 10 s (job 033, hybrid, 4 forwards).
+
+Rows (seeds 43 / 46 / 44):
+- Line spoken in full: c1 3 of 3 (11 of 11 words), c2 3 of 3 (25 of 25 words).
+- Seconds of speech-like sound outside the line (task 1973's segment reader): c1 1.89 / 1.88 / 1.68, c2 0 / 0.04 / 0 (detector outside the line).
+  The c1 seconds are the last four words of the line itself: the reader split the line at a 0.4 s pause (line part 1.0-4.3 s, then 'before the market opens' 4.7-6.6 s) and counted that second part as outside. The full read has 0 words outside the line on 3 of 3.
+- Extra words, Whisper medium and base: c1 0 / 0 / 0 on both, c2 0 / 0 / 0 on both (25 line words, 0 other words kept on the cut track by both models). The cut recipe check passes on c2 for 2 of 3 (s46 misses on 0.22 s of detector sound outside the line, no word).
+- Voice B on the whole spoken span (gate 0.30; wrong voice under 0.20): c1 0.411 / 0.335 / 0.381 (reach 0.30: 3 of 3); c2 0.276 / 0.160 / 0.241 (0 of 3; s46 under 0.20). On the line alone: c1 same as the span, c2 0.269 / 0.174 / 0.273. Wrong voice A: 0.02-0.04 on c1, 0.07-0.10 on c2. Reference, 11 words in 10 s: 0.518 / 0.428 / 0.478.
+- Last picture met: last-frame PSNR against the last picture c1 31.9 / 32.3 / 31.8, c2 31.0 / 31.3 / 31.3, reference 31.0 / 31.2 / 31.3: met in the same range on 6 of 6 (the 6 s clip is a different length from its reference, so the c1 figure is a range check).
+- Luma fit at frames 0 / 8 / 24 / 120 / last, raw: c1 -6.3 / -5.4 / -6.0 / -6.6 / -5.8 (s43), -6.2 / -5.3 / -5.8 / -6.7 / -5.5 (s46), -6.3 / -5.4 / -5.8 / -6.2 / -5.9 (s44); c2 -6.6 / -5.8 / -6.5 / -6.9 / -6.5, -6.5 / -5.6 / -6.1 / -6.4 / -6.3, -6.4 / -5.5 / -6.0 / -6.2 / -6.2. Flat on 6 of 6, no dip, no background repaint on the opened frames. Still-pixel flicker (h3): c1 0.32 / 0.37 / 0.33, c2 0.28 / 0.27 / 0.29 (reference 0.26-0.29). Hair / edge detail at frame 24: c1 1.21 / 1.22 / 1.11 and 1.04 / 0.97 / 0.97, c2 1.26 / 1.20 / 1.28 and 1.08 / 0.95 / 1.02.
+
+Pass line, as written before any clip was opened: c1 or c2 counts as stopping the filler when the seconds of speech-like sound outside the line fall below 1 s on 3 of 3 seeds, with the line spoken in full; otherwise it does not stop it. Voice B kept = 0.30 on the span.
+- c2: seconds outside 0 / 0.04 / 0, the line in full 3 of 3: it stops the filler. Voice B kept: 0 of 3.
+- c1: by the reader's own seconds (1.68-1.89) it does not stop the filler on the pass line as written; those seconds are the line's own tail, with 0 extra words on 3 of 3 (named above, not a change of the line). Voice B kept: 3 of 3.
+
+What costs the voice, one sentence: in these cells a line that fills the clip leaves no room for filler but voice B drops to 0.16-0.28 on the 25-word line in 10 s (against 0.43-0.52 for the 11-word line in 10 s and 0.34-0.41 in 6 s), so the cost follows how much of the clip the spoken line fills, not extra words. Three seeds each: a read, not a verdict.
+[Authored by AI]
