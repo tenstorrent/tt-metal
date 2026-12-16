@@ -135,3 +135,23 @@ stop-options and the chat `message`.
 - Draft of the chat message: `tmp/message.txt` (needs the recount verdict and the tiny result).
 - Next: read `python3 reftable1973.py /home/smarton/fasth3/data/t1973/rows/ref.jsonl --words > reftable1973.txt`, post the recount note,
   finish the message, obligation receipt for milestone extra-words-times-and-stop-options (due 09:00 PST), result.json.
+
+## State 07:45 PST (run 7919, after the 07:37 PST update)
+
+- Recount of reference-sample words: done. Job ref1973 ended rc 0 (144 rows, `/home/smarton/fasth3/data/t1973/rows/ref.jsonl`);
+  table `reftable1973.txt`; note 'ROWS reference-sample words recount' posted 07:42 PST (its text carries 07:47 PST, a slip of my clock read; text: `tmp/note8.txt`).
+  Result: 'nearly gone at 4 forwards' is in part a counting effect of Whisper medium. Content words of the sample in 6 voice
+  clips, medium / base / tiny: card 0 / 2 / 1 at 4 forwards, 3 / 3 / 3 at 8; hybrid 0 / 1 / 2 at 4, 0 / 0 / 0 at 8; 0 in all 24
+  plain clips under every model. Small words (a, by, in, with) are at chance. All 4-forward hits are on seed 46.
+- 07:37 PST update: task #1966 renders the two untested candidates of stop option (c); this task sends no device job and its
+  follow-up for that test is dropped. For task #1966's reads: the line is now a parameter of the readers (`LINE1973` in the
+  environment; default the 11-word line; found = 7 of 11 scaled, full = all but one), and `readfolder1973.sh FOLDER NAME OUTDIR
+  PROMPT.txt [threads] [base|tiny]` reads a folder of tracks in one command (words, stretches between pauses, cut recipe, the
+  three tables). The command lines with what each prints: `tmp/commands.txt` (note 'COMMANDS readers').
+  Check: the cut tables of the 36 clips come out unchanged from the changed scripts; test read `rf1973` of two tracks through
+  the wrapper with LINE1973 set to the 11-word line (rows under `/home/smarton/fasth3/data/t1973/rows/rf-test/`).
+- Hand-off: `python3 tt-project/t1973/tmp/result1973.py $TTP_RUN_DIR` (message `tmp/message.txt`, now with part 5 on the recount).
+
+- 07:46 PST: wrapper test `rf1973` (readfolder1973.sh on 2 of my clips, tiny) ended rc 0; its words, seg and cut rows equal my earlier rows of hv-long-f4-s43 and hv-long-f8-s46 (output: /home/smarton/fasth3/data/t1973/rows/rf-test/). The scaled thresholds of a 22-word line are untested.
+- Left: nothing but the hand-off (note 'COMMANDS readers', commit, obligation progress, result.json).
+- 07:47 PST: note 'COMMANDS readers' posted (text: tmp/commands.txt, 3,940 chars).

@@ -1,0 +1,92 @@
+group (forwards, file, kind, prompt) | per model: reference-sample words per clip as content+small by seed; clips with any; content / small sum; extra words; reference words per 100 extra words
+4 fwd card plain long:
+  medium: s43:0+1 s44:0+0 s46:0+1 | 2 of 3 | 0 / 2 | 42 | 4.8
+  base: s43:0+1 s44:0+3 s46:0+1 | 3 of 3 | 0 / 5 | 44 | 11.4
+  tiny: s43:0+1 s44:0+0 s46:0+1 | 2 of 3 | 0 / 2 | 42 | 4.8
+4 fwd card voice long:
+  medium: s43:0+0 s44:0+0 s46:0+1 | 1 of 3 | 0 / 1 | 37 | 2.7
+  base: s43:0+0 s44:0+2 s46:1+1 | 2 of 3 | 1 / 3 | 39 | 10.3
+  tiny: s43:0+0 s44:0+0 s46:0+1 | 1 of 3 | 0 / 1 | 35 | 2.9
+4 fwd card voice short:
+  medium: s43:0+0 s44:0+0 s46:0+0 | 0 of 3 | 0 / 0 | 9 | 0.0
+  base: s43:0+1 s44:0+0 s46:1+1 | 2 of 3 | 1 / 2 | 23 | 13.0
+  tiny: s43:0+1 s44:0+0 s46:1+1 | 2 of 3 | 1 / 2 | 32 | 9.4
+4 fwd hybrid plain long:
+  medium: s43:0+0 s44:0+0 s46:0+0 | 0 of 3 | 0 / 0 | 20 | 0.0
+  base: s43:0+1 s44:0+0 s46:0+0 | 1 of 3 | 0 / 1 | 26 | 3.8
+  tiny: s43:0+1 s44:0+0 s46:0+2 | 2 of 3 | 0 / 3 | 30 | 10.0
+4 fwd hybrid plain-near long:
+  medium: s42:0+0 s43:0+0 s44:0+0 s45:0+0 s46:0+1 s47:0+1 | 2 of 6 | 0 / 2 | 46 | 4.3
+  base: s42:0+1 s43:0+0 s44:0+0 s45:0+0 s46:0+1 s47:0+0 | 2 of 6 | 0 / 2 | 48 | 4.2
+  tiny: s42:0+1 s43:0+0 s44:0+0 s45:0+1 s46:0+1 s47:0+1 | 4 of 6 | 0 / 4 | 61 | 6.6
+4 fwd hybrid plain-near short:
+  medium: s42:0+0 s43:0+0 s44:0+0 s45:0+0 s46:0+0 s47:0+0 | 0 of 6 | 0 / 0 | 23 | 0.0
+  base: s42:0+2 s43:0+1 s44:0+0 s45:0+0 s46:0+0 s47:0+0 | 2 of 6 | 0 / 3 | 62 | 4.8
+  tiny: s42:0+0 s43:0+1 s44:0+0 s45:0+0 s46:0+0 s47:0+0 | 1 of 6 | 0 / 1 | 48 | 2.1
+4 fwd hybrid voice long:
+  medium: s43:0+0 s44:0+0 s46:0+0 | 0 of 3 | 0 / 0 | 7 | 0.0
+  base: s43:0+1 s44:0+1 s46:0+0 | 2 of 3 | 0 / 2 | 32 | 6.2
+  tiny: s43:0+1 s44:0+0 s46:0+0 | 1 of 3 | 0 / 1 | 21 | 4.8
+4 fwd hybrid voice short:
+  medium: s43:0+0 s44:0+0 s46:0+0 | 0 of 3 | 0 / 0 | 8 | 0.0
+  base: s43:0+0 s44:0+0 s46:1+1 | 1 of 3 | 1 / 1 | 28 | 7.1
+  tiny: s43:0+0 s44:0+0 s46:2+2 | 1 of 3 | 2 / 2 | 26 | 15.4
+8 fwd card voice long:
+  medium: s43:0+1 s44:0+0 s46:0+1 | 2 of 3 | 0 / 2 | 19 | 10.5
+  base: s43:0+1 s44:0+0 s46:0+2 | 2 of 3 | 0 / 3 | 34 | 8.8
+  tiny: s43:0+1 s44:0+0 s46:0+1 | 2 of 3 | 0 / 2 | 33 | 6.1
+8 fwd card voice short:
+  medium: s43:1+1 s44:0+0 s46:2+1 | 2 of 3 | 3 / 2 | 20 | 25.0
+  base: s43:1+1 s44:0+0 s46:2+1 | 2 of 3 | 3 / 2 | 29 | 17.2
+  tiny: s43:1+1 s44:0+0 s46:2+1 | 2 of 3 | 3 / 2 | 29 | 17.2
+8 fwd hybrid plain-near long:
+  medium: s42:0+0 s43:0+0 s44:0+0 s45:0+0 s46:0+0 s47:0+0 | 0 of 6 | 0 / 0 | 48 | 0.0
+  base: s42:0+0 s43:0+0 s44:0+0 s45:0+0 s46:0+0 s47:0+0 | 0 of 6 | 0 / 0 | 43 | 0.0
+  tiny: s42:0+0 s43:0+0 s44:0+0 s45:0+1 s46:0+0 s47:0+0 | 1 of 6 | 0 / 1 | 55 | 1.8
+8 fwd hybrid voice long:
+  medium: s43:0+1 s44:0+0 s46:0+0 | 1 of 3 | 0 / 1 | 26 | 3.8
+  base: s43:0+2 s44:0+0 s46:0+0 | 1 of 3 | 0 / 2 | 27 | 7.4
+  tiny: s43:0+2 s44:0+0 s46:0+1 | 2 of 3 | 0 / 3 | 29 | 10.3
+8 fwd hybrid voice short:
+  medium: s43:0+0 s44:0+0 s46:0+0 | 0 of 3 | 0 / 0 | 11 | 0.0
+  base: s43:0+1 s44:0+0 s46:0+1 | 2 of 3 | 0 / 2 | 20 | 10.0
+  tiny: s43:0+1 s44:0+0 s46:0+1 | 2 of 3 | 0 / 2 | 22 | 9.1
+
+totals (forwards, file, kind) per model: clips with any of clips | content words (per 100 extra content words) | small words (per 100 extra small words)
+4 fwd card plain base: 3 of 3 | 0 (0.0) of 28 | 5 (31.2) of 16
+4 fwd card plain medium: 2 of 3 | 0 (0.0) of 33 | 2 (22.2) of 9
+4 fwd card plain tiny: 2 of 3 | 0 (0.0) of 27 | 2 (13.3) of 15
+4 fwd card voice base: 4 of 6 | 2 (4.9) of 41 | 5 (23.8) of 21
+4 fwd card voice medium: 1 of 6 | 0 (0.0) of 35 | 1 (9.1) of 11
+4 fwd card voice tiny: 3 of 6 | 1 (2.1) of 47 | 3 (15.0) of 20
+4 fwd hybrid plain base: 1 of 3 | 0 (0.0) of 20 | 1 (16.7) of 6
+4 fwd hybrid plain medium: 0 of 3 | 0 (0.0) of 18 | 0 (0.0) of 2
+4 fwd hybrid plain tiny: 2 of 3 | 0 (0.0) of 19 | 3 (27.3) of 11
+4 fwd hybrid plain-near base: 4 of 12 | 0 (0.0) of 80 | 5 (16.7) of 30
+4 fwd hybrid plain-near medium: 2 of 12 | 0 (0.0) of 54 | 2 (13.3) of 15
+4 fwd hybrid plain-near tiny: 5 of 12 | 0 (0.0) of 77 | 5 (15.6) of 32
+4 fwd hybrid voice base: 3 of 6 | 1 (2.4) of 42 | 3 (16.7) of 18
+4 fwd hybrid voice medium: 0 of 6 | 0 (0.0) of 10 | 0 (0.0) of 5
+4 fwd hybrid voice tiny: 2 of 6 | 2 (6.5) of 31 | 3 (18.8) of 16
+8 fwd card voice base: 4 of 6 | 3 (6.7) of 45 | 5 (27.8) of 18
+8 fwd card voice medium: 4 of 6 | 3 (11.1) of 27 | 4 (33.3) of 12
+8 fwd card voice tiny: 4 of 6 | 3 (7.0) of 43 | 4 (21.1) of 19
+8 fwd hybrid plain-near base: 0 of 6 | 0 (0.0) of 31 | 0 (0.0) of 12
+8 fwd hybrid plain-near medium: 0 of 6 | 0 (0.0) of 37 | 0 (0.0) of 11
+8 fwd hybrid plain-near tiny: 1 of 6 | 0 (0.0) of 39 | 1 (6.2) of 16
+8 fwd hybrid voice base: 3 of 6 | 0 (0.0) of 34 | 4 (30.8) of 13
+8 fwd hybrid voice medium: 1 of 6 | 0 (0.0) of 31 | 1 (16.7) of 6
+8 fwd hybrid voice tiny: 4 of 6 | 0 (0.0) of 36 | 5 (33.3) of 15
+
+content words of the reference sample, with their start s:
+  medium card-short-f8-s43: [['falling', 2.14]] | 'the gris demand arrived was falling a red to ask rolls royce the quick delivery arrives on tuesday morning before the market opens'
+  medium card-short-f8-s46: [['heart', 2.74], ['fever', 3.5]] | 'the quick delivery strives a heart laxing fever the quick delivery arrives on tuesday morning before the market opens'
+  base card-short-f8-s43: [['falling', 2.12]] | 'the gris did not arrive as falling a red to astrols fall the quick delivery arrives on tuesday morning before the market opens'
+  base card-long-f4-s46: [['falling', 8.26]] | 'the quick delivery arrives on tuesday morning before the market opens fast jacks at eight tarte wendow with falling them some duby'
+  base card-short-f4-s46: [['love', 3.26]] | 'the wise to goers hires a lot of love of immediate the quick delivery arrives on tuesday morning before the market opens'
+  base hyb-short-f4-s46: [['heart', 2.74]] | 'the lace occurred as hearted to the heart lahab in video the quick delivery arrives on tuesday morning before the market opens'
+  base card-short-f8-s46: [['heart', 2.62], ['fever', 3.2]] | 'the quick delivery strides a heart lock fever the quick delivery arrives on tuesday morning before the market opens'
+  tiny card-short-f8-s43: [['falling', 2.24]] | 'the gristered nama rye was falling a red to astrals footh the quick delivery arrives on tuesday morning before the market opens'
+  tiny card-short-f4-s46: [['love', 3.34]] | 'the wise to goers highs a lot of love of e media the quick delivery arrives on tuesday morning before the market opens'
+  tiny hyb-short-f4-s46: [['heart', 2.68], ['love', 3.02]] | 'the least a quarters hearted to heart love in video the quick delivery arrives on tuesday morning before the market opens'
+  tiny card-short-f8-s46: [['heart', 2.82], ['fever', 3.58]] | 'the quick delivery strives a heart lock fuel fever the quick delivery arrives on tuesday morning before the market opens'

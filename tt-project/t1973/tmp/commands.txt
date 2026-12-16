@@ -1,0 +1,21 @@
+COMMANDS readers (task #1973, for task #1966's new clips; CPU only on yyz2-c31u02's host CPUs, no device).
+One command reads a folder of tracks on the project host (run it in /home/smarton/fasth3/tt-metal):
+  tt-project/harness/bin/ttp lock --cpu yyz2-c31u02 -- bash tt-project/t1973/readfolder1973.sh FOLDER NAME OUTDIR PROMPT.txt [threads, 4] [base|tiny]
+For a line other than the 11-word one put LINE1973="the new line" in front. A long folder: start it under ttp detach <name> --step none --idle-ok "CPU read on yyz2-c31u02" --.
+- FOLDER: .wav files, or .npy [2, N] at 32 kHz, any length. Tag = file name without the ending; seed and forwards from s<N> and f<N> in the name; kind plain when the name holds 'plain', else voice.
+- NAME: letters, digits, - and _. Work folder on the box: /mnt/raid/smarton/fasth3-t1735/t1973/in/NAME (ledger #11068; a rerun skips tracks already read).
+- OUTDIR (project host): list-NAME.tsv, words.jsonl, seg.jsonl, cut-<model>.jsonl, logs, and the tables words-table.txt, seg-table.txt, cut-<model>-table.txt.
+- PROMPT.txt: the clips' prompt (extra words are checked against it).
+It runs three steps on the box (B=/mnt/raid/smarton/fasth3-t1735, W=$B/t1973/in/NAME, each as `cd $B && nice -n 19 venv/bin/python -I ...`):
+1. Words: $W/words1973.py $B $W/list-NAME.tsv $W/prompts $W/voiceB-ref.wav $W/out/words.jsonl 4
+   Whisper medium on the whole clip. A row per track: the words with times, the span of the user's line and its words heard, the extra words before and after it with what each matches (line, prompt, sample, nothing), the pauses, the detector's segments. Table: python3 tt-project/t1973/table1973.py words.jsonl --clips
+2. Pause-based segment reader: $W/seg1973.py $B $W/list-NAME.tsv $W/out/words.jsonl $W/out/seg.jsonl 4
+   Splits the track at its pauses (30 dB under the speech level for 0.25 s, no model), reads each stretch alone with Whisper medium, and marks a stretch as the line's when it holds 4 or more well-timed line words. A row per track: stretches [a, b in s, kind (line | line-by-own-read | voice | sound), text, level in dB against the line, detector share], and outside_sound_s, outside_voice_s, outside_with_words. Table: python3 tt-project/t1973/segtable1973.py seg.jsonl --clips
+3. Cut recipe: $W/cut1973.py $B $W/list-NAME.tsv $W/out/cut-base.jsonl $B/t1973/dl-whisper-base 4   (or dl-whisper-tiny)
+   Splits at the pauses, reads each stretch with the small Whisper, keeps the run of up to 3 neighbouring stretches that gives the line best, fades out the rest, then checks the cut track with Whisper medium, the small model and the detector. A row per track: keep (the kept span in s), line_found, kept_hit (line words kept), kept_other_words, removed_s, seconds (split, stretch_reads, pick_and_fade, recipe), check (medium_line_hit, medium_other_words, small_other_words, detector_outside_keep_s). Table: python3 tt-project/t1973/cuttable1973.py cut-base.jsonl prints per clip: kept s | line words kept, other words kept | removed s | recipe s | checks | pass or MISS, then the totals.
+Limits:
+- The line: the default is the 11-word line. With LINE1973 set, 'the line is found' means 7 of 11 of its words (14 of a 22-word line) and 'full line' all but one. Run the tables with the same LINE1973. A folder holds clips of one line and one prompt: the 6 s clips and the 22-25 word clips go in two folders.
+- A line of 22-25 words may hold more than 2 pauses: the cut recipe keeps at most 3 neighbouring stretches, so check a MISS row's kept span before calling it a miss.
+- Cut recipe: 1.38 s a clip (base), 0.71 s (tiny) on 10 s clips, 4 CPU threads at host load 35-54.
+- Words of voice B's sample under three Whisper sizes: tt-project/t1973/stageref1973.sh, table reftable1973.py.
+- Tested 07:46 PST on 2 of my clips (tiny): rc 0, rows equal to my earlier ones (line, extra words, outside seconds, kept span). The scaled thresholds of a 22-word line are not tested.

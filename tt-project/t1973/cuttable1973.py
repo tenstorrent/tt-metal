@@ -3,7 +3,9 @@
 
   python3 cuttable1973.py CUT.jsonl
 """
-import json, statistics, sys
+import os, json, statistics, sys
+
+FULL = len(os.environ.get("LINE1973", "the quick delivery arrives on tuesday morning before the market opens").split()) - 1  # a full line: all its words but one at most
 from collections import defaultdict
 from pathlib import Path
 
@@ -21,8 +23,8 @@ def main():
           "medium other, small other, detector s outside | verdict")
     for r in rows:
         c = r.get("check", {})
-        ok = (r.get("line_found") and r["kept_hit"] >= 10 and r["kept_other_words"] == 0
-              and c.get("medium_line_hit", 0) >= 10 and c.get("medium_other_words", 9) == 0
+        ok = (r.get("line_found") and r["kept_hit"] >= FULL and r["kept_other_words"] == 0
+              and c.get("medium_line_hit", 0) >= FULL and c.get("medium_other_words", 9) == 0
               and c.get("small_other_words", 9) == 0 and c.get("detector_outside_keep_s", 9) <= 0.15)
         by[r["kind"]][0] += 1
         by[r["kind"]][1] += bool(ok)

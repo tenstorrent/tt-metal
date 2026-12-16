@@ -1,0 +1,20 @@
+{
+ "voice_clips_with_unwritten_sound": "18 of 18",
+ "voice_clips_full_line": "18 of 18",
+ "voice_extra_words_medium": 85,
+ "plain_near_twins_with_unwritten_sound": "18 of 18",
+ "plain_extra_words_medium": 117,
+ "plain_exact_twins_4fwd_with_extra_words": "6 of 6",
+ "filler_seconds_a_clip": "1.4-4.1",
+ "line_seconds": "3.8-5.0",
+ "cut_clean_base": "35 of 36",
+ "cut_seconds_a_clip_base": 1.38,
+ "cut_clean_tiny": "35 of 36",
+ "cut_seconds_a_clip_tiny": 0.71,
+ "ref_content_words_4fwd_card_medium_base_tiny": "0 / 2 / 1",
+ "ref_content_words_8fwd_card_medium_base_tiny": "3 / 3 / 3",
+ "ref_content_words_4fwd_hybrid_medium_base_tiny": "0 / 1 / 2",
+ "ref_content_words_8fwd_hybrid_medium_base_tiny": "0 / 0 / 0",
+ "ref_content_words_plain_24_clips": "0 / 0 / 0",
+ "device_jobs": 0
+}

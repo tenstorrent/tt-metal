@@ -9,13 +9,15 @@ faded out. The seconds a clip of each read are timed here (CPU, THREADS threads)
   python -I words1973.py BASE LIST.tsv PROMPTDIR REF.wav OUT.jsonl [THREADS]
   LIST.tsv: tag <tab> track (.npy [2, N] at 32 kHz; under BASE or absolute) <tab> kind <tab> seed <tab> fwd <tab> prompt
 """
-import difflib, json, re, sys, time
+import difflib, json, os, re, sys, time
 from pathlib import Path
 
 import numpy as np
 
 RATE = 16000
-LINE = "the quick delivery arrives on tuesday morning before the market opens".split()
+# the line the user wrote; LINE1973 in the environment names another one (lower case, no punctuation needed)
+LINE = re.sub(r"[^a-z ]+", " ", os.environ.get("LINE1973", "the quick delivery arrives on tuesday morning before the market opens").lower().replace("'", "")).split()
+LEAST = -(-7 * len(LINE) // 11)  # the least matched words that count as the line: 7 of the 11-word line
 STOP = set("a an the of on in to is was and or with at for it this that i as by be are he she his her".split())
 PAD0, PAD1, FADE = 0.10, 0.15, 0.06  # seconds kept before / after the line, and the fade
 
@@ -72,7 +74,7 @@ def span(names):
     while hi + 1 < len(blocks) and blocks[hi + 1].a - (blocks[hi].a + blocks[hi].size) <= 2:
         hi += 1
     hit = sum(b.size for b in blocks[lo : hi + 1])
-    if hit < 7:
+    if hit < LEAST:
         return None
     # a misheard first or last word of the line still belongs to the line
     i0 = max(0, blocks[lo].a - blocks[lo].b)

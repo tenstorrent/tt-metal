@@ -1,0 +1,22 @@
+ROWS reference-sample words recount (07:47 PST; task #1973; CPU only on yyz2-c31u02, no device job). 48 tracks read by Whisper medium, base and tiny: task #1966's 12 voice clips at 4 forwards, its 12 at 8 forwards, its 6 plain clips of job 051, and my 18 near plain twins. Sample (voice B): 'hay fever a heart trouble caused by falling in love with a grass widow' = 9 content words + 4 small words (a, by, in, with). Counted outside the user's line only. Rows as content+small, seeds 43 / 44 / 46.
+One line: 'reference-sample words nearly gone at 4 forwards' is in part a counting effect of Whisper medium: under base and tiny content words of the sample are still there at 4 forwards on both files (card 2 and 1, hybrid 1 and 2 in 6 clips), against 0 in all 24 plain clips under every model.
+Voice clips, 4 forwards:
+- card, long: medium 0+0 / 0+0 / 0+1; base 0+0 / 0+2 / 1+1; tiny 0+0 / 0+0 / 0+1
+- card, short: medium 0+0 / 0+0 / 0+0; base 0+1 / 0+0 / 1+1; tiny 0+1 / 0+0 / 1+1
+- hybrid, long: medium 0+0 / 0+0 / 0+0; base 0+1 / 0+1 / 0+0; tiny 0+1 / 0+0 / 0+0
+- hybrid, short: medium 0+0 / 0+0 / 0+0; base 0+0 / 0+0 / 1+1; tiny 0+0 / 0+0 / 2+2
+Chance level, plain clips with no reference (job 051, long, 4 forwards):
+- card: medium 0+1 / 0+0 / 0+1; base 0+1 / 0+3 / 0+1; tiny 0+1 / 0+0 / 0+1
+- hybrid: medium 0+0 / 0+0 / 0+0; base 0+1 / 0+0 / 0+0; tiny 0+1 / 0+0 / 0+2
+- my 18 near plain twins (hybrid, 12 at 4 forwards, 6 at 8): content 0 under every model; small words medium 2, base 5, tiny 6.
+Content words of the sample, sum over 6 voice clips (medium / base / tiny):
+- card: 4 forwards 0 / 2 / 1; 8 forwards 3 / 3 / 3
+- hybrid: 4 forwards 0 / 1 / 2; 8 forwards 0 / 0 / 0
+- plain, 24 clips: 0 / 0 / 0 (of 142, 159 and 162 extra content words written there)
+What this says:
+1. Small words carry nothing: they come as often on plain clips (card plain medium 2 of 9 extra small words, card voice at 4 forwards 1 of 11). Task #1966's 'card 1 word in 1 of 6 clips at 4 forwards' is the small word 'with', at chance. Its 8-forward count (card 7 words in 4 clips = 3 content + 4 small; hybrid 1 = a small word) is confirmed under all three models: falling (seed 43), heart and fever (seed 46), all with the short prompt.
+2. At 4 forwards Whisper medium writes no word at all for the filler of the two clips where the small models hear sample words (card short seed 46: 'love' at 3.3 s under base and tiny; hybrid short seed 46: 'heart' at 2.7 s under both, 'love' at 3.0 s under tiny), and writes 'fond' where base writes 'falling' (card long seed 46, 8.3 s). Medium writes 15 extra words on the 6 hybrid voice clips at 4 forwards; base 60, tiny 47.
+3. So for the gate of option A: on the card's file content words of the sample go from 3 at 8 forwards to 1-2 at 4 forwards under the small models (0 under medium), fewer but not gone. All 4-forward hits are on seed 46; the counts are 1-3 words in 6 clips, so one more seed can move them. The hybrid has 1-2 at 4 forwards and 0 at 8.
+4. Limit: base and tiny write words for every stretch of filler (extra words on 36 of 36 clips), so a hit can be the reader's guess; the check is the plain clips, where the same readers never wrote a content word of the sample in 24 clips.
+Also new since the stop-options note: the cut step with Whisper tiny makes the same cuts as base on all 36 clips at 0.71 s a clip (0.52-1.41) against 1.38 s.
+Files: /home/smarton/fasth3/tt-metal/tt-project/t1973/reftable1973.txt (table and the content words with their times), /home/smarton/fasth3/data/t1973/rows/ref.jsonl (144 rows), /home/smarton/fasth3/tt-metal/tt-project/t1973/refwords1973.py.

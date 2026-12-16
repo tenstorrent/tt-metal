@@ -1,0 +1,7 @@
+[
+ {
+  "title": "proposal (needs the owner's word and the serving project): mute the sound outside the user's line on voice clips",
+  "kind": "code",
+  "spec": "Not started: it changes what users hear (message id 6580: a change to what users wrote or get comes to the user as a proposal first). If the owner says yes: a host step after the sound decode, from /home/smarton/fasth3/tt-metal/tt-project/t1973/cut1973.py (98 lines): split the track at its pauses, read each stretch with a small Whisper (faster_whisper base, 142 MB, or tiny, 75 MB, from the public Systran repos), keep the stretches that hold the quoted line of the prompt, fade the rest out; cut nothing when the line is not found or there is no pause. Task #1973's rows on 36 clips: full line and no other word on 35 (voice 18 of 18, plain 17 of 18; the miss has no pause and is left uncut); 1.38 s a clip with base (0.85-1.57), 0.71 s with tiny (0.52-1.41), 4 CPU threads at host load 35-54, no device time. Known cost in the picture: 2-4 s of lips moving in silence. Needs: a switch that is off by default, a CPU test on the 36 tracks under /home/smarton/fasth3/data/t1973, the quoted-line parse for prompts with no quotes (then no cut), and the note to the serving project."
+ }
+]

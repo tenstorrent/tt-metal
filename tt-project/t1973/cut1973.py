@@ -16,7 +16,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from seg1973 import gate, overlap, stretches  # noqa: E402
-from words1973 import LINE, RATE, level, load, norm, pauses, span  # noqa: E402
+from words1973 import LEAST, LINE, RATE, level, load, norm, pauses, span  # noqa: E402
 
 
 def read(asr, x, beam=1):
@@ -70,7 +70,7 @@ def main():
                 key = (hit, -other, -(j - i), i)
                 if best is None or key > best[0]:
                     best = (key, i, j)
-        keep = st[best[1] : best[2] + 1] if best and best[0][0] >= 7 else st  # no line found: nothing is cut
+        keep = st[best[1] : best[2] + 1] if best and best[0][0] >= LEAST else st  # no line found: nothing is cut
         y = gate(x, keep)
         t_cut = time.perf_counter() - t
         seg = [[s["start"] / RATE, s["end"] / RATE] for s in get_speech_timestamps(y, vopt)]
@@ -79,7 +79,7 @@ def main():
         cs = read(fast, y)
         row = {"tag": tag, "kind": kind, "seed": int(seed), "fwd": int(fwd), "prompt": prompt, "model": small.name,
                "stretches": [{"a": a, "b": b, "own_read": " ".join(o), "line_hit": score(o)[0]} for (a, b), o in zip(st, own)],
-               "keep": keep, "line_found": bool(best and best[0][0] >= 7), "kept_hit": best[0][0] if best else 0,
+               "keep": keep, "line_found": bool(best and best[0][0] >= LEAST), "kept_hit": best[0][0] if best else 0,
                "kept_other_words": -best[0][1] if best else None,
                "removed_s": round(sum(b - a for a, b in st if [a, b] not in keep), 2),
                "removed_words": sum(len(o) for (a, b), o in zip(st, own) if [a, b] not in keep),

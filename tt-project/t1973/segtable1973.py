@@ -3,7 +3,9 @@
 
   python3 segtable1973.py SEG.jsonl [SEG.jsonl ...] [--mouth MOUTH.jsonl] [--clips] [--json OUT.jsonl]
 """
-import json, statistics, sys
+import os, json, statistics, sys
+
+FULL = len(os.environ.get("LINE1973", "the quick delivery arrives on tuesday morning before the market opens").split()) - 1  # a full line: all its words but one at most
 from collections import defaultdict
 from pathlib import Path
 
@@ -79,7 +81,7 @@ def main():
     for g, rs in groups.items():
         w = [r for r in rs if r["_out"] >= 0.5 or r["_inline"]]
         silent = [r for r in w if not r.get("full_read_n_extra")]
-        ok = [r for r in rs if r.get("cut") and r["cut"]["line_hit"] >= 10 and r["cut"]["n_extra"] == 0 and r["cut"]["det_outside_keep_s"] <= 0.1]
+        ok = [r for r in rs if r.get("cut") and r["cut"]["line_hit"] >= FULL and r["cut"]["n_extra"] == 0 and r["cut"]["det_outside_keep_s"] <= 0.1]
         print(f"{g[0]} {g[1]} f{g[2]}: {len(rs)} | {len(w)} | {[(r['seed'], r['_out']) for r in rs]} | {len(silent)} | "
               f"{med([r['_line_s'] for r in rs])} | {len(ok)} of {len(rs)}")
         for k, v in (("clips", len(rs)), ("with", len(w)), ("silent", len(silent)), ("cut_ok", len(ok))):

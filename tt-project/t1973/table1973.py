@@ -3,7 +3,9 @@
 
   python table1973.py ROWS.jsonl [ROWS.jsonl ...] [--clips] [--json OUT.jsonl]
 """
-import json, statistics, sys
+import os, json, statistics, sys
+
+FULL = len(os.environ.get("LINE1973", "the quick delivery arrives on tuesday morning before the market opens").split()) - 1  # a full line: all its words but one at most
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -78,7 +80,7 @@ def main():
                 where["before"] += 1
             if r["extra_after"]:
                 where["after"] += 1
-        cut_ok = sum(1 for r in ok if r["cut"]["line_hit"] >= 10 and r["cut"]["n_extra"] == 0)
+        cut_ok = sum(1 for r in ok if r["cut"]["line_hit"] >= FULL and r["cut"]["n_extra"] == 0)
         print(f"{g[0]} {g[1]} f{g[2]}: {len(rs)}, {sum(1 for n in ne if n)}, "
               f"{[(r['seed'], r['n_extra']) for r in ok]}, {dict(where)}, "
               f"{med([r['line_span'][1] - r['line_span'][0] for r in ok])}, {med([r['speech_end_s'] for r in ok])}, "
