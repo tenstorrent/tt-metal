@@ -251,13 +251,32 @@ struct Plan {
     i64 blk() const;
     i64 band_entries() const;
     i64 send_entries() const;
-    // PLANES
+    // PLANES: a cluster takes consecutive output tile-rows (m_b is 1, rounds_per_group the most tile-rows a cluster
+    // holds, group_rounds(m) M group m's first tile-row and its count: the call's tile-rows dealt to the M groups as
+    // evenly as whole rows allow), and its NEOs deal them among themselves and cut them into passes
+    // (conv2d_planes_rows.hpp, which the kernels follow too).
     i64 group_sticks() const;
     i64 shard_sticks() const;
     i64 shard_bytes() const;
+    // The tiles a pass of every NEO hands to the store on average, and their store: a term of the rank that sets a
+    // PLANES plan against the other designs' plan
     i64 last_tiles() const;
-    double deliver() const;
     double store() const;
+    // The most tile-rows a NEO takes, the tile-rows of a pass and the most a pass takes (a block of the output ring),
+    // the passes of the busiest NEO (the blocks every NEO pushes for each run of N_sub channel tiles), and the
+    // tile-rows of each pass of a NEO with `rows` tile-rows in a cluster of `passes` passes
+    i64 planes_neo_rows() const;
+    i64 planes_pass_rows() const;
+    i64 planes_block_rows() const;
+    i64 planes_neo_passes() const;
+    std::vector<i64> planes_passes(i64 rows, i64 passes) const;
+    // The work of such a NEO through each of its blocks (its chain at the block's end), when the wave has landed a
+    // cluster's slice, and the limit the output's store sets: the NEOs' passes hand their tiles to one store, which
+    // takes them at DRAM's rate. choose_planes_plan orders the PLANES plans by this limit
+    std::vector<double> planes_chain(i64 rows, i64 passes) const;
+    double planes_wave() const;
+    double planes_store_limit() const;
+    double deliver() const;
     // A K-ordered cut of the slice in K tile-rows: about `share_tiles` tiles a piece, at most `most` pieces
     std::vector<i64> planes_rows(i64 most, i64 share_tiles) const;
     // The plan's wave is the streamed head-first one (else the PIPE wave)

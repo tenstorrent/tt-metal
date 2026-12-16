@@ -8,11 +8,16 @@
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
 #include <set>
 #include <tuple>
+
+#include <tt_stl/assert.hpp>
+
+#include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_planes_rows.hpp"
 
 // The rule ranks plans by sums and products of doubles and compares them: a fused multiply-add rounds once where a
 // multiply and an add round twice, which can turn a tie into an order. Every expression here rounds each operation.
@@ -42,6 +47,8 @@ constexpr double kWmcDramBoundRatio = 1.5;
 // NEO_CHANNELS, KSPLIT and PLANES: a pass's fixed work; KSPLIT: an identity product, and its fixed cost against the
 // plan it is ranked against; PADGRID: its fixed cost and one NoC write of its compaction.
 constexpr double kWFusedPass = 290.0 / 32.0;
+// PLANES: the fixed work of one multicast of the wave (a share, the bias).
+constexpr double kWMulticast = 400.0 / 32.0;
 constexpr double kWAdd = 1.0;
 constexpr double kKsplitFixedTiles = 218.0;
 constexpr double kPadgridFixedTiles = 47.0;
@@ -56,7 +63,10 @@ constexpr i64 kNeoChannelsSingleMinProducts = 6;
 constexpr i64 kKsplitUnitTileRows = 2;
 constexpr i64 kKsplitMaxGroups = 4;
 constexpr i64 kKsplitDramReaders = 2;
-constexpr i64 kPlanesUnitTileRows = 2;
+// PLANES deals single tile-rows; a pass is kPlanesPassTileRows of them, and takes one more (a NEO's odd row) where DEST
+// has room for it (conv2d_planes_rows.hpp).
+constexpr i64 kPlanesUnitTileRows = 1;
+constexpr i64 kPlanesPassTileRows = 2;
 constexpr i64 kPlanesDramReaders = 2;
 // PLANES's wave: a share of the PIPE wave and of the head-first wave, in tiles, and the head-first wave's first shares
 // where a unit has one channel tile, in sixths of a whole share.
@@ -281,6 +291,23 @@ double snake_rate(i64 n) {
 }
 double snake_weight(i64 n_sub) { return kWMmSnake * snake_rate(n_sub) / snake_rate(4); }
 
+// A product of a PLANES pass of `rows` tile-rows x n_sub channel tiles in the rule's tile weights. A line of
+// accumulators (one tile-row or one channel tile) loads the same operand for every product, as the snake of one
+// channel tile does; any other pass is a walk of rows * n_sub products that loads one tile more than it has products
+// a K tile, as the snake of rows * n_sub / 2 channel tiles does.
+double planes_pass_weight(i64 rows, i64 n_sub) {
+    return rows == 1 || n_sub == 1 ? snake_weight(1) : snake_weight(rows * n_sub / 2);
+}
+
+// The dealing's arithmetic (conv2d_planes_rows.hpp) is the kernels': 32 bits.
+std::uint32_t planes_u32(i64 value) {
+    TT_FATAL(
+        value >= 0 && value <= static_cast<i64>(std::numeric_limits<std::uint32_t>::max()),
+        "conv2d codegen: {} is not a count of the PLANES dealing",
+        value);
+    return static_cast<std::uint32_t>(value);
+}
+
 // The relative cost of a product of a stair pass of `length` tiles, in kSnakeRate's unit: a K tile is `length`
 // products at 18 each, or the busier unpacker's loads at 32 a tile, whichever is more, plus kStairKBoundary.
 double stair_rate(i64 length) {
@@ -491,6 +518,9 @@ i64 Plan::n_sub() const {
     if (kind == PlanKind::Ksplit) {
         return n_blk();
     }
+    if (kind == PlanKind::Planes) {
+        return largest_divisor_at_most(n_b(), dest_tiles(geo.fp32_dest_acc_en) / kPlanesPassTileRows);
+    }
     if (window_in_place()) {
         return dealt_pass_shape(neo_tile_rows(), n_b(), geo.fp32_dest_acc_en).second;
     }
@@ -607,7 +637,7 @@ i64 Plan::out_entries() const {
         case PlanKind::Base: return kOutDepthSubblocks * (mb2() ? m_b : 1) * n_sub() * C();
         case PlanKind::NeoChannels: return out_shard_rows() / kTile * geo.n_t();
         case PlanKind::Ksplit: return rounds_per_group * blk();
-        case PlanKind::Planes: return rounds_per_group * m_b * n_b();
+        case PlanKind::Planes: return C() * planes_neo_passes() * passes() * blk();
         case PlanKind::Pad: {
             const i64 units = stair ? stair_passes() : rounds_per_group;
             return std::min(kPadgridOutDepthUnits, units) * C() * out_block();
@@ -648,6 +678,10 @@ std::pair<i64, i64> Plan::group_rounds(i64 m) const {
     const i64 first = m * rounds_per_group;
     if (kind == PlanKind::Pad) {
         return {first, ceil_div(group_span(m).second, C() * m_b)};
+    }
+    if (kind == PlanKind::Planes) {  // tile-rows: the call's, dealt to the M groups as evenly as whole rows allow
+        const auto run = conv2d_planes::EvenCut(planes_u32(geo.m_t()), planes_u32(g_m)).part(planes_u32(m));
+        return {run.first, run.count};
     }
     return {first, std::max<i64>(0, std::min(rounds_per_group, num_rounds() - first))};
 }
@@ -886,7 +920,11 @@ LimitTerms Plan::limit_terms() const {
             return terms;
         }
         case PlanKind::Planes: {
-            terms.engine = static_cast<double>(units_per_neo() * m_b * g.k_t() * n_b()) * snake_weight(n_sub());
+            // the busiest NEO's products: each of its passes over every run of N_sub channel tiles
+            terms.engine = 0.0;
+            for (const i64 rows : planes_passes(planes_neo_rows(), planes_neo_passes())) {
+                terms.engine += static_cast<double>(rows * g.k_t() * n_b()) * planes_pass_weight(rows, n_sub());
+            }
             terms.weight = static_cast<double>(g.k_t() * n_b()) * kWDramCluster;
             terms.part = static_cast<double>(g.k_t() * g.n_t()) * kWDramPart;
             return terms;
@@ -1042,8 +1080,7 @@ double Plan::chain() const {
         case PlanKind::NeoChannels:
             return limit_terms().engine + static_cast<double>(pass_units() * passes()) * kWFusedPass;
         case PlanKind::Ksplit: return limit_terms().engine + static_cast<double>(units_per_neo() * g_k) * kWFusedPass;
-        case PlanKind::Planes:
-            return limit_terms().engine + static_cast<double>(units_per_neo() * passes()) * kWFusedPass;
+        case PlanKind::Planes: return planes_chain(planes_neo_rows(), planes_neo_passes()).back();
         default: return 0.0;
     }
 }
@@ -1062,7 +1099,10 @@ i64 Plan::n_blk() const { return geo.n_t() / g_k; }
 
 i64 Plan::units_per_neo() const { return rounds_per_group / C(); }
 
-i64 Plan::blk() const { return m_b * (kind == PlanKind::Ksplit ? n_blk() : n_sub()); }
+i64 Plan::blk() const {
+    return kind == PlanKind::Planes ? planes_block_rows() * n_sub()
+                                    : m_b * (kind == PlanKind::Ksplit ? n_blk() : n_sub());
+}
 
 i64 Plan::send_entries() const { return (g_k - 1) * rounds_per_group * blk(); }
 
@@ -1081,7 +1121,47 @@ i64 Plan::shard_sticks() const {
 
 i64 Plan::shard_bytes() const { return shard_sticks() * geo.in_pitch; }
 
-i64 Plan::last_tiles() const { return ceil_div(geo.m_t() * geo.n_t(), units_per_neo() * passes()); }
+i64 Plan::last_tiles() const { return ceil_div(geo.m_t() * geo.n_t(), planes_neo_passes() * passes()); }
+
+i64 Plan::planes_neo_rows() const { return ceil_div(rounds_per_group, C()); }
+
+i64 Plan::planes_pass_rows() const { return kPlanesPassTileRows; }
+
+i64 Plan::planes_block_rows() const {
+    const i64 dest_rows = dest_tiles(geo.fp32_dest_acc_en) / n_sub();
+    return std::min({dest_rows, planes_pass_rows() + 1, planes_neo_rows()});
+}
+
+std::vector<i64> Plan::planes_passes(i64 rows, i64 passes) const {
+    const conv2d_planes::EvenCut cut(planes_u32(rows), planes_u32(passes));
+    std::vector<i64> pass_rows;
+    pass_rows.reserve(static_cast<std::size_t>(passes));
+    for (i64 p = 0; p < passes; ++p) {
+        pass_rows.push_back(cut.part(planes_u32(p)).count);
+    }
+    return pass_rows;
+}
+
+i64 Plan::planes_neo_passes() const {
+    return conv2d_planes::run_passes(
+        planes_u32(planes_neo_rows()), planes_u32(planes_pass_rows()), planes_u32(planes_block_rows()));
+}
+
+std::vector<double> Plan::planes_chain(i64 rows, i64 passes) const {
+    std::vector<double> ends;
+    ends.reserve(static_cast<std::size_t>(passes * this->passes()));
+    double work = 0.0;
+    for (const i64 pass : planes_passes(rows, passes)) {
+        for (i64 s = 0; s < this->passes(); ++s) {
+            if (pass) {  // a pass without rows is a block pushed unwritten
+                work +=
+                    static_cast<double>(pass * geo.k_t() * n_sub()) * planes_pass_weight(pass, n_sub()) + kWFusedPass;
+            }
+            ends.push_back(work);
+        }
+    }
+    return ends;
+}
 
 double Plan::deliver() const {
     if (!grid_x) {
@@ -1091,6 +1171,57 @@ double Plan::deliver() const {
 }
 
 double Plan::store() const { return static_cast<double>(last_tiles()) * kWDramPart; }
+
+double Plan::planes_wave() const {
+    // The slice's multicasts follow one another, each with its fixed cost (the bias's before the shares').
+    const i64 shares = wmc_shares();
+    const double stream = land() + static_cast<double>(shares + (wmc_bias_inject() ? 1 : 0)) * kWMulticast;
+    // The last share is multicast once the device has read every slice from DRAM.
+    const i64 last_rows = planes_head() ? head_rows().back() : ceil_div(geo.k_t(), shares);
+    const double last = limit_terms().part + static_cast<double>(last_rows * n_b()) * kWCopy + kWMulticast;
+    return std::max({stream, deliver(), last});
+}
+
+double Plan::planes_store_limit() const {
+    // The NEOs of each (tile-rows, passes): a plan has a few, its clusters and their NEOs differ by a tile-row.
+    std::map<std::pair<i64, i64>, i64> neos;
+    for (i64 m = 0; m < g_m; ++m) {
+        const std::uint32_t rows = planes_u32(group_rounds(m).second);
+        const std::uint32_t passes = conv2d_planes::cluster_passes(
+            rows, planes_u32(C()), planes_u32(planes_pass_rows()), planes_u32(planes_block_rows()));
+        const conv2d_planes::EvenCut cut = conv2d_planes::neo_cut(rows, planes_u32(C()));
+        for (i64 t = 0; t < C(); ++t) {
+            neos[{cut.part(planes_u32(t)).count, passes}] += g_n;
+        }
+    }
+    // A pass hands its tiles over when its products are done; the wave holds a NEO's first pass back.
+    const double wave = planes_wave();
+    std::vector<std::pair<double, i64>> handed;  // (when, tiles)
+    for (const auto& [shape, count] : neos) {
+        const auto [rows, passes] = shape;
+        const std::vector<i64> pass_rows = planes_passes(rows, passes);
+        const std::vector<double> ends = planes_chain(rows, passes);
+        // The NEO's first block of products follows the wave and ends no earlier than it; the later ones follow on.
+        double held = 0.0;
+        for (std::size_t b = 0; b < ends.size(); ++b) {
+            const i64 pass = pass_rows[b / static_cast<std::size_t>(this->passes())];
+            if (pass && held == 0.0) {
+                held = std::max(0.0, wave - ends[b]);
+            }
+            handed.emplace_back(ends[b] + held, count * pass * n_sub());
+        }
+    }
+    // The store takes the tiles one after another: it ends no earlier than any hand-over plus everything handed over
+    // from then on.
+    std::sort(handed.begin(), handed.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    double limit = wave;
+    i64 tiles = 0;
+    for (const auto& [when, count] : handed) {
+        tiles += count;
+        limit = std::max(limit, when + static_cast<double>(tiles) * kWDramPart);
+    }
+    return limit;
+}
 
 std::vector<i64> Plan::planes_rows(i64 most, i64 share_tiles) const {
     const i64 k_t = geo.k_t();
@@ -1882,27 +2013,24 @@ bool planes_reason(const Geometry& geo) {
     return false;
 }
 
-std::optional<Plan> choose_planes_plan(const Geometry& geo, i64 grid_x, i64 grid_y, i64 budget) {
+// Every PLANES plan the call can take on the grid within the budget.
+std::vector<Plan> planes_plans(const Geometry& geo, i64 grid_x, i64 grid_y, i64 budget) {
     const i64 m_b = kPlanesUnitTileRows;
-    const i64 units = ceil_div(geo.m_t(), m_b);
-    std::optional<std::pair<std::tuple<double, double, i64>, Plan>> best;
-    std::set<std::pair<i64, i64>> seen;
-    for (i64 g_n = 1; g_n <= geo.n_t(); ++g_n) {
+    std::vector<Plan> plans;
+    for (i64 g_n = 1; g_n <= std::min(geo.n_t(), grid_y); ++g_n) {
         if (geo.n_t() % g_n) {
             continue;
         }
-        for (i64 u = 1; u <= units; ++u) {
-            const i64 q = u * kCompute;
-            i64 g_m = ceil_div(units, q);
+        // Every count of clusters an N group can have as one rectangle on grid rows of its own (compact_cores,
+        // linear_cores): up to a grid row's clusters in one row, or whole columns over more rows (the whole grid
+        // rows where the plan has one N group). A group of one cluster has no multicast and is refused below (wmc).
+        for (i64 g_m = 1; g_m <= grid_x * (grid_y / g_n); ++g_m) {
             const i64 rows = ceil_div(g_m, grid_x);
-            if (g_n * rows > grid_y) {
+            if (g_n > 1 ? g_m % rows != 0 : (g_m > grid_x && g_m % grid_x != 0)) {
                 continue;
             }
-            g_m = g_n > 1 ? rows * ceil_div(g_m, rows) : (g_m <= grid_x ? g_m : rows * grid_x);
-            if (!seen.insert({g_n, g_m}).second) {
-                continue;
-            }
-            Plan plan = base_plan(geo, g_m, g_n, q, m_b, true, true, grid_x);
+            // rounds_per_group: the most tile-rows a cluster takes (group_rounds deals them)
+            Plan plan = base_plan(geo, g_m, g_n, ceil_div(geo.m_t(), g_m), m_b, true, true, grid_x);
             plan.kind = PlanKind::Planes;
             // plane_geometry: the plan's plane shard as its input shard
             const i64 shard = plan.shard_sticks();
@@ -1921,11 +2049,21 @@ std::optional<Plan> choose_planes_plan(const Geometry& geo, i64 grid_x, i64 grid
             if (plan.footprint_bytes() > budget) {
                 continue;
             }
-            const auto [limit, chain] = plan.rank();
-            const std::tuple<double, double, i64> key{limit, chain, plan.clusters()};
-            if (!best || key < best->first) {
-                best = std::make_pair(key, plan);
-            }
+            plans.push_back(std::move(plan));
+        }
+    }
+    return plans;
+}
+
+// The PLANES plan of a call, of `plans`: the one whose store ends first; of equals the one whose wave lands first (the
+// first passes follow the wave), then the one whose busiest NEO has less work, then the one of fewer clusters.
+std::optional<Plan> choose_planes_plan(const std::vector<Plan>& plans) {
+    std::optional<std::pair<std::tuple<double, double, double, i64>, Plan>> best;
+    for (const Plan& plan : plans) {
+        const std::tuple<double, double, double, i64> key{
+            plan.planes_store_limit(), plan.planes_wave(), plan.chain(), plan.clusters()};
+        if (!best || key < best->first) {
+            best = std::make_pair(key, plan);
         }
     }
     if (!best) {
@@ -1938,15 +2076,21 @@ std::optional<Plan> planes_choice(const Geometry& geo, const std::optional<Plan>
     if (planes_reason(geo) || !inputs.weight_bf16 || !inputs.out_dram) {
         return std::nullopt;
     }
-    auto plan = choose_planes_plan(geo, inputs.grid_x, inputs.grid_y, inputs.host_l1_budget);
+    const std::vector<Plan> plans = planes_plans(geo, inputs.grid_x, inputs.grid_y, inputs.host_l1_budget);
+    auto plan = choose_planes_plan(plans);
     if (!plan) {
         return std::nullopt;
     }
     if (!theirs) {
         return plan;
     }
-    if (plan->rank() < op_rank(*theirs)) {
-        return plan;
+    // The design is PLANES where a PLANES plan ranks before the other designs' plan, on the rank they share (it
+    // counts a plan's own last store only). The call's plan is then the one choose_planes_plan orders first, by the
+    // whole output's store, which that rank does not see.
+    for (const Plan& candidate : plans) {
+        if (candidate.rank() < op_rank(*theirs)) {
+            return plan;
+        }
     }
     return std::nullopt;
 }
