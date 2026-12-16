@@ -483,9 +483,10 @@ def _run(mesh_device):
             frames, result, row = _clip(pipeline, prompt, picture, voice, arm, seed, not first)
             warm.add(arm)
             t1 = time.perf_counter()
-            tmp = ROOT / f"frames-{arm}-s{seed}.tmp.npy"
-            np.save(tmp, frames)
-            tmp.rename(ROOT / f"frames-{arm}-s{seed}.npy")
+            if not os.environ.get("T1966_NO_FRAMES"):  # the picture reads take the mp4; no raw frames file
+                tmp = ROOT / f"frames-{arm}-s{seed}.tmp.npy"
+                np.save(tmp, frames)
+                tmp.rename(ROOT / f"frames-{arm}-s{seed}.npy")
             row = {"kind": "clip", **row, "save_s": round(time.perf_counter() - t1, 2), **_export(result, arm, seed)}
             _append(row)
             done.write_text(json.dumps(row))

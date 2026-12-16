@@ -1,0 +1,11 @@
+8-forward block (jobs 037 card, 033 hybrid; CPU read on yyz2-c31u02, read1966.py; word error = edit distance of Whisper's words to the user's 11-word line / 11; extra = Whisper words outside the matched line span; LUFS = BS.1770 integrated; peak dBFS)
+clip | card: word err / extra (before+after, ref words) / LUFS / peak | hybrid: same | card minus hybrid LUFS dB
+long s43 | 0.82 / 9 (0+9, 1) / -17.89 / -1.37 | 0.82 / 9 (0+9, 1) / -18.00 / -1.41 | +0.11
+long s46 | 1.00 / 11 (0+11, 1) / -18.38 / -0.82 | 0.91 / 10 (0+10, 0) / -18.23 / -1.58 | -0.15
+long s44 | 0.00 / 0 / -19.31 / -1.95 | 0.64 / 7 (0+7, 0) / -17.60 / -1.29 | -1.71
+short s43 | 1.09 / 12 (12+0, 2) / -20.88 / -2.54 | 0.55 / 6 (6+0, 0) / -17.23 / -1.48 | -3.65
+short s46 | 0.73 / 8 (8+0, 3) / -21.22 / -1.55 | 0.00 / 0 / -18.19 / -1.51 | -3.03
+short s44 | 0.00 / 0 / -22.48 / -1.20 | 0.45 / 5 (5+0, 0) / -17.79 / -2.55 | -4.69
+clips with extra words: card long 2 of 3, short 2 of 3; hybrid long 3 of 3, short 2 of 3.
+Seeds at 0.30 (span / line): card long 3/3, 3/3; card short 3/3, 3/3; hybrid long 1/3, 1/3; hybrid short 3/3, 3/3.
+Hybrid short at 4 forwards (job 033): word err 0.73 / 0.00 / 0.00 (s43/s46/s44), extra 8/0/0 (all before), LUFS -18.95/-18.43/-19.76.

@@ -10,3 +10,7 @@ voice B + first + last, one pass, 8 forwards, prompts long/short, seeds 43/46/44
 - Job 2 (card file, blx04 job 037) done and measured: ROWS-card-file.txt, rows1966.jsonl, table1966.py. Card file 3 of 3 voice B at 0.30 on both prompts; hybrid short 3 of 3, long 1 of 3. 'ROWS card file' note posted.
 - Job 3 (length job): kit in len/ (run1966l.sh, drive1966l.py, chain1966l.sh, env1966l.yaml, prompts, stage-measure1966l.sh, measure1966l.sh, table1966l.py), prompts3/. Staged to /home/smarton/fasth3/data/t1966l/job. Chain `chain1966l` detached (label len, 12 cells, length-15 last), waits at the blx04 broker (another FastH3 job holds the one place; submit retried every 30 s).
 - Next: when state/runs/7898/chain1966l.rc exists: bash len/stage-measure1966l.sh (detached under ttp lock --cpu yyz2-c31u02), python3 len/table1966l.py data/t1966l/rows/out/rows.jsonl t1964/whose1964.jsonl len/rows1966l.jsonl, post 'ROWS length job' (say 'one clip per cell'), box-hours, ledger, tp-commit --check, result.json.
+
+## Pass line for the picture read (12-16 PST, run 7906; written before any clip was opened, not to be rewritten)
+The card's file is not worse than the hybrid on any of these rows beyond the spread between seeds, and shows no visible artifact.
+Rows: luma fit (frames 0, 8, 24, 120, last; raw clips), sharpness of frames 0-24 as share of the picture's, hair- and edge-scale detail in the subject window, still-pixel flicker, last frame against the last picture, background stability.
