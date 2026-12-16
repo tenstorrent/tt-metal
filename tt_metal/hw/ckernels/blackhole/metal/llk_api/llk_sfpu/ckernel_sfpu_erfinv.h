@@ -19,21 +19,16 @@ namespace sfpu {
 // covers every bf16 and fp16 input (u >= -6.94) and the tail only fp32 inputs, where u reaches
 // -15.9. Both are evaluated for every lane and selected.
 //
-// Unlike Giles, the tail is a polynomial in u itself rather than in sqrt(-u) - 3, so no square
-// root is needed, and only the low-order coefficients are fp32 (an SFPLOADI pair each); the rest
-// are fp16a- or bf16-exact and issue as one SFPLOADI. The coefficients were fitted with that
-// rounding in the loop (round the top coefficient, refit the rest, repeat). Exact-arithmetic
-// relative error: 5.7e-6 on the central and 1.3e-5 on the tail polynomial. The ln(1 - x^2)
-// argument uses the log's bf16 polynomial (Wormhole uses the fp32-accurate one): its 8.9e-4
-// absolute error in u bounds the result at 2.3e-4 relative, and the fp32 log costs 12 more SFPU
-// slots per row here. Winitzki's closed form, which this replaces, was ~2e-3 relative and
-// returned 4.5e-4 for erfinv(0). Issued slots per row 74 -> 63.
+// The tail is a polynomial in u itself rather than in sqrt(-u) - 3, so no square root is needed.
+// Exact-arithmetic relative error: 5.7e-6 on the central and 1.3e-5 on the tail polynomial. The
+// ln(1 - x^2) argument uses the log's bf16 polynomial: its 8.9e-4 absolute error in u bounds the
+// result at 2.3e-4 relative.
 //
 // Evaluated in u rather than -u: the negation is free (odd coefficients change sign) and the
 // log's result feeds the polynomial directly. x = +/-1 gives u = -inf and a +inf tail
 // polynomial; |x| > 1 gives a NaN log and a NaN result. The caller multiplies by x and copies
 // its sign: SFPMUL returns +0 for a -0.0 input, and the sign of a NaN product follows the
-// operands' signs through the chain, where the previous kernel matched x on both.
+// operands' signs through the chain.
 //
 // Returns p(u) = erfinv(x) / x, not erfinv(x).
 template <bool APPROXIMATION_MODE>

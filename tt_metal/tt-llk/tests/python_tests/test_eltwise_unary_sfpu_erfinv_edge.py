@@ -30,7 +30,7 @@ NAN = float("nan")
 FP32_REL_TOL = 3e-4  # |x| <= 0.99 (measured 2.2e-4)
 FP32_GAP_REL_TOL = 2.5e-4  # 0.99 < |x| < 0.9995 (measured 1.1e-4)
 FP32_TAIL_REL_TOL = 5e-4  # 1 - |x| >= 32 * 2^-24 (measured 1.5e-4)
-# 1 - |x| < 32 * 2^-24: the fp32 cancellation in 1 - x * x dominates (measured 4.4e-3). A gross-breakage guard.
+# 1 - |x| < 32 * 2^-24: the fp32 error of 1 - x * x dominates (measured 4.4e-3). A gross-breakage guard.
 FP32_NEAR_ONE_REL_TOL = 6e-3
 BF16_REL_TOL = 8e-3  # one bf16 ulp (2^-7); measured 7.5e-3
 
@@ -185,7 +185,7 @@ def test_erfinv_gap_below_tail_fp32():
 
 def test_erfinv_tail_fp32():
     """Tail 1 - k * 2^-24. For k >= 32 the relative error stays within FP32_TAIL_REL_TOL. For k < 32
-    (1 - x * x cancels in fp32) it is only held to FP32_NEAR_ONE_REL_TOL."""
+    (1 - x * x loses precision in fp32) it is only held to FP32_NEAR_ONE_REL_TOL."""
     k_far = torch.arange(32, 8192, 8, dtype=torch.float64)
     k_near = torch.arange(1, 32, dtype=torch.float64)
     for k, bound, what in (
