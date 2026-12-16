@@ -20,6 +20,7 @@ Row u is user u. The step's next tokens and positions are written on device, so 
 import time
 
 import torch
+
 import ttnn
 
 from .batched import (

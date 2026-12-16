@@ -28,8 +28,9 @@ import struct
 import time
 
 import torch
-import ttnn
 from loguru import logger
+
+import ttnn
 
 # (vllm_batched.py DFLASH_LANE_EARLY) cap each user's accepted drafts at its last allocated KV position
 LANE_KCAP = os.environ.get("DFLASH_LANE_KCAP", os.environ.get("DFLASH_LANE_EARLY", "0")) == "1"

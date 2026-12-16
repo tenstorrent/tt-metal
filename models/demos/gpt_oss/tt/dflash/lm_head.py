@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 
 import torch
+
 import ttnn
 
 from ..fused_decode.config import LM_HEAD_DECODE_WEIGHT_DTYPE

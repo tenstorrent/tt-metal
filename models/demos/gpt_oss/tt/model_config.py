@@ -12,10 +12,10 @@ import os
 from pathlib import Path
 
 import torch
-import ttnn
 from loguru import logger
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
+import ttnn
 from models.common.utility_functions import is_blackhole, is_wormhole_b0
 from models.demos.gpt_oss.settings import configure_release_defaults, setting
 from models.demos.gpt_oss.utils.lazy_state_dict import GptOssLazyStateDict

@@ -17,8 +17,9 @@ the views' lifetime: only buffers alive at the scan are used, and check() assert
 import contextlib
 import os
 
-import ttnn
 from loguru import logger
+
+import ttnn
 
 ALIGN = 32
 

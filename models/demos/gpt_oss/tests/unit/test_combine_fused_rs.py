@@ -17,7 +17,7 @@ import torch
 import ttnn
 
 from ..test_factory import parametrize_mesh_with_fabric
-from .test_combine_custom_op import H, TOP_K, _inputs, _pcc
+from .test_combine_custom_op import TOP_K, H, _inputs, _pcc
 
 RING = 4
 

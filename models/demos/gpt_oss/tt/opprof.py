@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """(diagnosis, DFLASH_OPPROF=1) per-op device time of resumed prefills: every ttnn op called while ACTIVE is
 synchronized before and after (outermost calls only); totals per (op, caller file:line). Logged every N prefills."""
 import os

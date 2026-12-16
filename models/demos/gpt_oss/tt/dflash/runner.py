@@ -13,8 +13,9 @@ trace, replayed once per round, after one eager compile pass (capture_traces).
 import time
 
 import torch
-import ttnn
 from loguru import logger
+
+import ttnn
 
 from .capture import TargetCapture
 

@@ -18,6 +18,7 @@ and down starts on union slot i while gate|up is still computing the later slots
 Separate ops would serialize router -> gate|up -> down, each with its own launch and DRAM pipeline ramp."""
 
 import torch
+
 import ttnn
 
 from ..fused_decode.stream import EXPERT_BANK_ROT, row_placement

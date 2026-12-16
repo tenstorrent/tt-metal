@@ -20,9 +20,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import ttnn
 from loguru import logger
 
+import ttnn
 from models.demos.gpt_oss.demo.dflash_demo import parametrize_dflash_mesh
 from models.demos.gpt_oss.tt.dflash import devlook as dl
 

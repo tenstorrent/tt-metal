@@ -34,9 +34,9 @@ import os
 from dataclasses import dataclass
 
 import torch
-import ttnn
 from loguru import logger
 
+import ttnn
 from models.ttt_compat.tt.generator_vllm import GptOssForCausalLM
 
 K = 7  # drafts per round: the drafter's block (8) minus the last committed token

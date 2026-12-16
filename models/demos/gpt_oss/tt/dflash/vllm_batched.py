@@ -55,9 +55,9 @@ import os
 import time
 
 import torch
-import ttnn
 from loguru import logger
 
+import ttnn
 from models.ttt_compat.tt.common import get_padded_prefill_len
 from models.ttt_compat.tt.generator_vllm import GptOssForCausalLM
 

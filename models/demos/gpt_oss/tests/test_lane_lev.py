@@ -14,8 +14,8 @@
 
 import pytest
 import torch
-import ttnn
 
+import ttnn
 from models.demos.gpt_oss.tests.test_lane_sample import mesh  # noqa: F401 (the fixture)
 from models.demos.gpt_oss.tests.test_lane_sample import (
     EXP,

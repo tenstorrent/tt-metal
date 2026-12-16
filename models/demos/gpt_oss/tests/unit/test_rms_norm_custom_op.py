@@ -29,7 +29,6 @@ Measured on tt-metal 3e9fa176c7 (PR #69609 head, which still carries the ttnn ch
   755968 / 416000 B for bf8 rows.)
 """
 
-import os
 
 import pytest
 import torch

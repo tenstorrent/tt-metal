@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-import ttnn
 from torch import nn
 
+import ttnn
 from models.demos.gpt_oss.config import MeshConfig, ModeConfig
 from models.demos.gpt_oss.settings import flag
 from models.demos.gpt_oss.tt.norm import rms_norm as blocksq_rms_norm

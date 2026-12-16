@@ -37,8 +37,8 @@ import struct
 from pathlib import Path
 
 import torch
-import ttnn
 
+import ttnn
 from models.demos.gpt_oss.settings import setting
 from models.demos.gpt_oss.tt.topo import LINE as _LINE
 from models.demos.gpt_oss.tt.topo import hops as _hops

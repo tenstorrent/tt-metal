@@ -24,8 +24,8 @@ import os
 from pathlib import Path
 
 import torch
-import ttnn
 
+import ttnn
 from models.tt_transformers.tt.load_checkpoints import reverse_permute, reverse_permute_1d
 
 from ..fused_decode.boundary import PendingBoundary, flat_shape

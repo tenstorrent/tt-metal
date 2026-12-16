@@ -4,9 +4,9 @@
 import os
 
 import torch
-import ttnn
 from loguru import logger
 
+import ttnn
 from models.common.sampling.generator import SamplingGenerator
 from models.common.utility_functions import nearest_32
 from models.demos.gpt_oss.config import MeshConfig, Mode, ModeConfig

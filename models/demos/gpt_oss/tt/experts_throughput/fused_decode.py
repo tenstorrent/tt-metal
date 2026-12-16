@@ -31,7 +31,6 @@ path that the ThroughputExperts class can route to when fused_config is provided
 from math import prod
 
 import ttnn
-
 from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from .config import FusedMoeGptConfig, ThroughputExpertConfig

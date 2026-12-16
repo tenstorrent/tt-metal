@@ -29,9 +29,9 @@ import struct
 from pathlib import Path
 
 import torch
-import ttnn
 from loguru import logger
 
+import ttnn
 from models.demos.gpt_oss.settings import flag
 
 from .config import DECODE_BOUNDARY_PREFETCH_ALL, qkv_rope_exact_lite

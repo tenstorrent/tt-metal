@@ -13,8 +13,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
-import ttnn
 
+import ttnn
 from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 

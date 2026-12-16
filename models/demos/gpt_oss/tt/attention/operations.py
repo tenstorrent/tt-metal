@@ -4,7 +4,6 @@
 import math
 
 import ttnn
-
 from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from ..batched_prefill import batched_reduce_links, per_user_reduce, ring_reduce_scatter

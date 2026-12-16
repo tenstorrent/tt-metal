@@ -99,7 +99,7 @@ def test_plan_matches_factory():
     assert plan(11, 10, [1, 1, 32, 64], c32, c32).reload
 
 
-def _run_case(mesh_device, B, H, S, seed):
+def _run_case(mesh_device, B, H, S, seed, expect_error):
     from models.demos.gpt_oss.tt.rope import op as rope_op
 
     cos_t, sin_t = _cos_sin(S)
@@ -130,7 +130,7 @@ def _run_case(mesh_device, B, H, S, seed):
     ttnn.deallocate(routed)
 
     if not p.reload:
-        with pytest.raises(AssertionError, match="RELOAD_IMPL == 0"):
+        with expect_error(AssertionError, "RELOAD_IMPL == 0"):
             rope_op.rotary_embedding_llama_kc1(x, cos, sin, trans)
         for t in (main, x, cos, sin, trans):
             ttnn.deallocate(t)
@@ -187,10 +187,10 @@ CASES = [
 
 @parametrize_mesh_with_fabric([(1, 1)])
 @pytest.mark.parametrize("B, H, S, kc1", CASES, ids=[f"b{b}-h{h}-s{s}" for b, h, s, _ in CASES])
-def test_rope_kc1_matches_ttnn(mesh_device, device_params, B, H, S, kc1):
+def test_rope_kc1_matches_ttnn(mesh_device, device_params, B, H, S, kc1, expect_error):
     _skip_unless_blackhole(mesh_device)
     grid = mesh_device.compute_with_storage_grid_size()
-    took = _run_case(mesh_device, B, H, S, seed=S + H + B)
+    took = _run_case(mesh_device, B, H, S, seed=S + H + B, expect_error=expect_error)
     if (grid.x, grid.y) == (12, 10):
         assert took == kc1, f"expected the KC1 path {kc1} for B={B} H={H} S={S}"
 

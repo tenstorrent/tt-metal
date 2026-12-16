@@ -137,7 +137,9 @@ def chunked_sdpa_ksplit(
     """The K-split chunked SDPA (module doc), whatever the routing says. Returns a new [B, NQH, Sq, DH] TILE tensor of
     q's dtype in memory_config (DRAM interleaved by default, as ttnn)."""
     out_mem = ttnn.DRAM_MEMORY_CONFIG if memory_config is None else memory_config
-    key = _key(q, k, v, page_table, chunk_start_idx, attention_sink, program_config, compute_kernel_config, scale, out_mem)
+    key = _key(
+        q, k, v, page_table, chunk_start_idx, attention_sink, program_config, compute_kernel_config, scale, out_mem
+    )
     entry = _PROGRAMS.get(key)
     if entry is None:
         entry = _PROGRAMS[key] = _build(

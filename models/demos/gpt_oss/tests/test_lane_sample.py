@@ -16,8 +16,8 @@ import time
 
 import pytest
 import torch
-import ttnn
 
+import ttnn
 from models.demos.gpt_oss.tt.dflash.batched import _Argmax, _LaneSample
 
 PER_DEV, VOCAB = 50272, 201088

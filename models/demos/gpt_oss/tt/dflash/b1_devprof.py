@@ -11,8 +11,9 @@ import os
 import sys
 import time
 
-import ttnn
 from loguru import logger
+
+import ttnn
 
 
 def _chip_ns(mesh):

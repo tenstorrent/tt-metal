@@ -9,8 +9,8 @@ either the verify block [last token, 7 drafts] (kind 0: drafts go straight from 
 the next round's inputs)."""
 
 import torch
-import ttnn
 
+import ttnn
 from models.demos.gpt_oss.tt.topo import hops as _hops
 
 from ..fused_decode.boundary import KERNEL_DIR

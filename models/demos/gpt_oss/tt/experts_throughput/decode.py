@@ -16,7 +16,6 @@ The MoE forward pass flow is:
 from math import prod
 
 import ttnn
-
 from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from .config import AllToAllCombineConfig, AllToAllDispatchConfig, ThroughputExpertConfig, ThroughputProgramConfig

@@ -3,8 +3,9 @@
 
 import os
 
-import ttnn
 from loguru import logger
+
+import ttnn
 
 from ..batched_prefill import fill_batch_idx
 from ..sdpa import chunked_scaled_dot_product_attention

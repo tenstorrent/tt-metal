@@ -14,8 +14,8 @@ LEV_DRAFT merge, ACCEPT_JOINT in the two-user SAMPLE verify) on a 1 x 4 mesh, sy
 
 import pytest
 import torch
-import ttnn
 
+import ttnn
 from models.demos.gpt_oss.tests.test_b1_lev import (
     LEVN,
     MASK,

@@ -40,9 +40,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import ttnn
 
 import models.demos.gpt_oss.tt.dflash.batched as B
+import ttnn
 from models.demos.gpt_oss.tt.fused_decode.config import width_sharded_memory_config
 
 HIDDEN, EPS = 2880, 1e-5

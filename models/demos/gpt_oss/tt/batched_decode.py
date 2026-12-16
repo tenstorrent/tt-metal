@@ -11,7 +11,6 @@ token in row 0 of the same tile (fused_decode/, before its boundary op); with 32
 """
 
 import ttnn
-
 from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from .fused_decode.config import residual_memory_config, width_sharded_memory_config

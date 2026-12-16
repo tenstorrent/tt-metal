@@ -14,8 +14,8 @@ mesh, with synthetic LM-head lists:
 
 import pytest
 import torch
-import ttnn
 
+import ttnn
 from models.demos.gpt_oss.tests.test_lane_lev import _lev, _weights
 from models.demos.gpt_oss.tests.test_lane_sample import _bf16_key, _draw, mesh  # noqa: F401 (the fixture)
 from models.demos.gpt_oss.tt.dflash.argmax import LEV_DRAFT_SALT, ArgmaxGather
