@@ -98,9 +98,6 @@ void StridedAllGatherMinimalMatmulAsync::validate_on_program_cache_miss(
             config.compute_with_storage_grid_size.x > 0 && config.compute_with_storage_grid_size.y > 0,
             "StridedAllGatherMinimalMatmulAsync requires a non-empty compute grid");
     }
-    // MinimalMatmulConfig::transpose_core_grid pins minimal_matmul's grid
-    // orientation; this op does not read it, so refuse it rather than silently
-    // run the other orientation.
     TT_FATAL(
         !(attributes.matmul_struct.config.has_value() &&
           attributes.matmul_struct.config->transpose_core_grid.has_value()),
