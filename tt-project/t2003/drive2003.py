@@ -152,6 +152,25 @@ def _decode(self, audio_decoder, rows, num_audio_latents, num_condition_audio_ro
         row["a_equals_b_bytes"] = bool(torch.equal(wave.float(), wave_b.float()))
         # does the sound move in each call's steps, and does a later call start from the earlier call's end
         row["calls_audio_moves"] = {str(c["k"]): len({s["sha"] for s in c["steps"]}) for c in REC["calls"]}
+    # the vocoder's float output before its final clamp: same rows, untraced, ttnn.clamp as identity
+    import ttnn as _ttnn
+
+    _clamp, _tr = _ttnn.clamp, self.trace_audio
+    try:
+        _ttnn.clamp = lambda x, *a_, **k_: x
+        self.trace_audio = False
+        wave_raw = _o_decode(self, audio_decoder, rows, num_audio_latents, num_condition_audio_rows)
+    finally:
+        _ttnn.clamp, self.trace_audio = _clamp, _tr
+    _save("dec-a-wave-noclamp", wave_raw)
+    w = wave_raw.float()
+    row["noclamp"] = {
+        "peak": float(w.abs().max()),
+        "n_over_1": int((w.abs() > 1.0).sum()),
+        "n_total": int(w.numel()),
+        "clamped_equals_traced": bool(torch.equal(w.clamp(-1.0, 1.0), wave.float())),
+        "max_abs_diff_after_clamp": float((w.clamp(-1.0, 1.0) - wave.float()).abs().max()),
+    }
     REC["decodes"].append(row)
     _flush()
     return wave
