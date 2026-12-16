@@ -23,14 +23,16 @@ def _check(device, x, wkv, norm, eps, rope, expected) -> None:
     actual = ttnn.to_torch(op(inputs, rope))
     assert actual.shape == (1, 1, len(x), 512) and actual.dtype == torch.bfloat16
     assert_equal(actual, ttnn.to_torch(op(inputs, rope)), name="repeat")
+    # Blackhole ca12e0e9e06, logs/window-kv/anchored.F3KtSl, synthetic and Frozen chunk 10 L0/L2.
+    # Across both slices and 289 tokens: minimum PCC 0.9999805, peak NRMSE 0.00899, relative Linf 0.07028.
     for name, part in (("plain", slice(None, -64)), ("rotated", slice(-64, None))):
         result = measure_accuracy(
             expected[:, part].float(),
             actual[0, 0, :, part].float(),
             name=name,
-            pcc_threshold=0.98,
-            nrmse_threshold=0.2,
-            linf_threshold=1,
+            pcc_threshold=0.99995,
+            nrmse_threshold=0.012,
+            linf_threshold=0.1,
             slice_dim=0,
         )
         print(name, result)
