@@ -27,16 +27,23 @@ namespace sfpu {
 // Constants 0.5 and 1.0 are exactly representable in IEEE 754.
 // Clamping to [0, 1] gives exact boundary values (0 or 1),
 // so the final multiply produces exact 0 or exact x at transitions.
-inline void hardmish_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
+inline void hardmish_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
+    // 0.5 lives in a programmable constant register so the body does not re-load it per row.
+    sfpi::vConstFloatPrgm0 = 0.5f;
+}
 
 /**
  * hardmish(x) on ITERATIONS Dest rows, two rows per iteration with the statements interleaved: each
- * row MAD -> clamp (2x SFPSWAP) -> MUL chain is serial, so pairing two independent rows fills the
- * dependency stalls with the other row work.
+ * row's MAD -> clamp (2x SFPSWAP) -> MUL chain is serial, so pairing two independent rows fills the
+ * dependency stalls with the other row's work.
  *
  * @tparam APPROXIMATION_MODE: Unused; the kernel is exact in both modes.
+ * @tparam is_fp32_dest_acc_en: True for a 32-bit Dest; false rounds the result to the 16-bit Dest format.
+ * @tparam DEST_16BIT_FORMAT: Dest format when is_fp32_dest_acc_en is false.
  * @tparam ITERATIONS: Number of Dest rows to process; must be even.
- * @note The body programs vConstFloatPrgm0 (0.5) and ADDR_MOD_6 (dest.incr = 4) itself and restores the
+ * @note Call @ref hardmish_init after any other SFPU init that writes vConstFloatPrgm0; this reads 0.5
+ *       from vConstFloatPrgm0. The body programs ADDR_MOD_6 (dest.incr = 4) itself and restores the
  *       dest.incr = 2 invariant on exit.
  */
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, DataFormat DEST_16BIT_FORMAT, int ITERATIONS = 8>
@@ -44,8 +51,6 @@ inline void hardmish() {
     static_assert(ITERATIONS % 2 == 0, "hardmish processes two rows per iteration");
     // The paired store advances dest through ADDR_MOD_6 past the two rows just written.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
-    // 0.5 lives in a programmable constant register so the body does not re-load it per row.
-    sfpi::vConstFloatPrgm0 = 0.5f;
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS / 2; d++) {
         sfpi::vFloat x0 = sfpi::dst_reg[0];
