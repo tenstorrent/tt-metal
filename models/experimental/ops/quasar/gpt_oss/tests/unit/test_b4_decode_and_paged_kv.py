@@ -66,7 +66,7 @@ def _reference_decode_sdpa(
 
 @pytest.mark.skipif(not is_quasar(), reason="Quasar B=4 decode experts test requires Quasar")
 @pytest.mark.parametrize("use_prefetch", [False, True], ids=["direct", "prefetch"])
-@parametrize_mesh_with_fabric()
+@parametrize_mesh_with_fabric([(1, 1)])
 def test_quasar_b4_decode_experts_matches_b1(mesh_device, monkeypatch, use_prefetch):
     """B=4 decode experts (union sparsity, single pass) matches per-user B=1 decode (direct & prefetch)."""
     if tuple(mesh_device.shape) != (1, 1):
@@ -194,7 +194,7 @@ def test_quasar_b4_decode_experts_matches_b1(mesh_device, monkeypatch, use_prefe
 
 @pytest.mark.skipif(not is_quasar(), reason="Quasar B=4 DecoderLayer decode test requires Quasar")
 @pytest.mark.parametrize("layer_idx", [0, 1], ids=["layer0_swa128", "layer1_full_attn"])
-@parametrize_mesh_with_fabric()
+@parametrize_mesh_with_fabric([(1, 1)])
 def test_quasar_b4_decode_decoder_layer_matches_b1(mesh_device, monkeypatch, layer_idx):
     """End-to-end DecoderLayer B=4 decode matches independent B=1 decode across distinct positions & pages.
 
@@ -254,9 +254,19 @@ def test_quasar_b4_decode_decoder_layer_matches_b1(mesh_device, monkeypatch, lay
     grid = get_compute_grid_size(mesh_device)
     grid_cores = grid.x * grid.y
 
-    # Build a single RotarySetup at batch=1 to grab transformation mat and full cos/sin cache,
-    # and construct per-user decode cos/sin [1, B, 1, D] cleanly for any grid_cores.
+    # Build RotarySetup at B=4 (populates transformation shards on all min(B, grid_cores) cores on
+    # >=4-core grids, or DRAM-interleaved for micro-batching on small grids) plus a B=1 setup for
+    # the independent single-user baseline.
     rope_setup = RotarySetup(
+        device=mesh_device,
+        batch_size=B,
+        head_dim=D,
+        max_seq_len=max_seq_len,
+        rope_theta=10000.0,
+        rope_scaling=None,
+        datatype=ttnn.bfloat16,
+    )
+    rope_setup_b1 = RotarySetup(
         device=mesh_device,
         batch_size=1,
         head_dim=D,
@@ -266,6 +276,7 @@ def test_quasar_b4_decode_decoder_layer_matches_b1(mesh_device, monkeypatch, lay
         datatype=ttnn.bfloat16,
     )
     transformation_mats = rope_setup.get_both_trans_mats()
+    transformation_mats_b1 = rope_setup_b1.get_both_trans_mats()
 
     paged_cfg = PagedAttentionConfig(block_size=block_size, max_num_blocks=total_blocks)
     layer = DecoderLayer(
@@ -376,9 +387,11 @@ def test_quasar_b4_decode_decoder_layer_matches_b1(mesh_device, monkeypatch, lay
         # 2. Independent B=1 baseline for each user
         kv_b1 = _reset_kv()
         b1_kv_cfg = layer.self_attn.kv_mem_cfg
+        b4_trans_mats = layer.self_attn.transformation_mats
         from models.experimental.ops.quasar.gpt_oss.tt.attention.kv_cache import get_kv_memory_config
 
         layer.self_attn.kv_mem_cfg = get_kv_memory_config(mesh_device, 1, NKV, D)
+        layer.self_attn.transformation_mats = transformation_mats_b1
         ref_b1 = []
         try:
             for b in range(B):
@@ -414,6 +427,7 @@ def test_quasar_b4_decode_decoder_layer_matches_b1(mesh_device, monkeypatch, lay
                 ref_b1.append(ttnn.to_torch(ttnn.get_device_tensors(out_1_tt)[0]).float().reshape(1, H))
         finally:
             layer.self_attn.kv_mem_cfg = b1_kv_cfg
+            layer.self_attn.transformation_mats = b4_trans_mats
         out_b1 = torch.cat(ref_b1, dim=0)
     finally:
         prefetch.stop(mesh_device)
@@ -426,7 +440,7 @@ def test_quasar_b4_decode_decoder_layer_matches_b1(mesh_device, monkeypatch, lay
 
 @pytest.mark.skipif(not is_quasar(), reason="Quasar paged KV boundary recall test requires Quasar")
 @pytest.mark.parametrize("sliding_window", [None, 128], ids=["full_attn", "swa128"])
-@parametrize_mesh_with_fabric()
+@parametrize_mesh_with_fabric([(1, 1)])
 def test_quasar_paged_kv_boundary_recall(mesh_device, sliding_window):
     """Verify paged_fill_cache + paged_update_cache + paged SDPA decode across page & SWA boundaries.
 
