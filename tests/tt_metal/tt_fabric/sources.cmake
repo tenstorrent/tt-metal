@@ -64,6 +64,7 @@ set(UNIT_TESTS_FABRIC_SRC
     inter_domain/test_domain_protocol.cpp
     inter_domain/test_inter_domain.cpp
     inter_domain/test_inter_domain_cleanup.cpp
+    inter_domain/test_inter_domain_cleanup_internals.cpp
 )
 
 set(UNIT_TESTS_PHYSICAL_DISCOVERY_SRC physical_discovery/test_physical_system_descriptor.cpp)
