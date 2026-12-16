@@ -260,7 +260,7 @@ class AddOffset(TensorTransform):
             tmp = array.astype(np.float32)
             tmp += np.float32(delta)
             return tmp.astype(array.dtype)
-        return (array + np.asarray(delta, dtype=native)).astype(array.dtype, copy=False)
+        return np.asarray(array + np.asarray(delta, dtype=native), dtype=array.dtype)
 
     def forward_np(self, array: np.ndarray) -> np.ndarray:
         return self._shift(array, 1.0)
