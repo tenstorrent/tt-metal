@@ -15,6 +15,7 @@ struct UntilizeWithUnpaddingParams {
     bool fp32_dest_acc_en = false;
     bool enough_space_height = false;
     std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids = std::nullopt;
+    bool runtime_rows = false;
 };
 
 }  // namespace ttnn::prim

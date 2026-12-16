@@ -225,6 +225,11 @@ _ROUTES = [
     ("tile_split_lcm_bf16", [1, 1, 2048, 64], [1, 1, 4096, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT, "codegen"),
     # A width that is not a multiple of 32 takes the segment map.
     ("tile_unaligned_width", [1, 1, 32, 100], [1, 1, 100, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT, "codegen"),
+    # Without RUNTIME_ROWS (test_reshape_runtime_rows_routes_native), a reshape
+    # that keeps the last dim routes as any other: this small one runs native's
+    # page-map factory, the large one codegen's tile-rows program.
+    ("tile_keeps_last_dim", [1, 2, 40, 32], [1, 1, 80, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT, "native"),
+    ("tile_keeps_last_dim_c512", [1, 96, 48, 512], [1, 1, 4608, 512], ttnn.bfloat16, ttnn.TILE_LAYOUT, "codegen"),
 ]
 
 
@@ -245,6 +250,25 @@ def _check_routing(device, in_shape, out_shape, dtype, layout, route):
     out = ttnn.reshape(x, out_shape, memory_config=_DRAM)
     _assert_bits(source.reshape(out_shape), ttnn.to_torch(out), dtype)
     assert device.num_program_cache_entries() == entries, f"auto did not take {route}"
+
+
+@pytest.mark.parametrize(
+    "in_shape,out_shape", [([1, 2, 40, 32], [1, 1, 80, 32]), ([1, 96, 48, 512], [1, 1, 4608, 512])], ids=["c32", "c512"]
+)
+def test_reshape_runtime_rows_routes_native(device, in_shape, out_shape):
+    """With RUNTIME_ROWS, a reshape that keeps the last dim runs native's row
+    program, whose binaries do not depend on interleaved shapes, so a model
+    warmed at one shape does not compile at another, as with conv2d's flatten
+    after DRAM slicing."""
+    mode = ttnn.TileReshapeMapMode.RUNTIME_ROWS
+    source = _make(in_shape, ttnn.bfloat16)
+    x = _to_device(device, source, ttnn.bfloat16, ttnn.TILE_LAYOUT, _DRAM)
+    native = _force_native(x, out_shape, memory_config=_DRAM, reshape_tile_mode=mode)
+    _assert_bits(source.reshape(out_shape), ttnn.to_torch(native), ttnn.bfloat16)
+    entries = device.num_program_cache_entries()
+    out = ttnn.reshape(x, out_shape, memory_config=_DRAM, reshape_tile_mode=mode)
+    _assert_bits(source.reshape(out_shape), ttnn.to_torch(out), ttnn.bfloat16)
+    assert device.num_program_cache_entries() == entries, "auto did not take native"
 
 
 # LCM on shapes whose rank or outer dims differ from [1, 1, H, W]: the chunks run over the flattened tile rows, so they

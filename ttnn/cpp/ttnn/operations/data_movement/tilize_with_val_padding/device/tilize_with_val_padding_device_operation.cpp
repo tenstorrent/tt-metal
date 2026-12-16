@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/tilize_with_val_padding/device/tilize_with_val_padding_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <tt-metalium/discovery/hal.hpp>
@@ -99,6 +100,42 @@ TilizeWithValPaddingDeviceOperation::program_factory_t TilizeWithValPaddingDevic
         }
     }
     return TilizeWithValPaddingMultiCoreDefaultFactory{};
+}
+
+// The block factory sizes its buffers from the free L1, so its split is part of the key.
+ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& input_tensor) {
+    const auto full_hash = [&] {
+        std::optional<ttnn::operations::data_movement::BlockL1Fit> block_fit;
+        if (std::holds_alternative<TilizeWithValPaddingMultiCoreBlockInterleavedFactory>(
+                select_program_factory(operation_attributes, input_tensor))) {
+            block_fit = TilizeWithValPaddingMultiCoreBlockInterleavedFactory::block_l1_fit(
+                operation_attributes,
+                input_tensor,
+                compute_output_specs(operation_attributes, input_tensor).padded_shape());
+        }
+        auto without_flag = operation_attributes;
+        without_flag.runtime_rows = false;
+        return ttsl::hash::hash_objects_with_default_seed(without_flag, input_tensor, block_fit);
+    };
+    if (!tilize_with_val_padding_interleaved_is_shape_free(operation_attributes, input_tensor)) {
+        return full_hash();
+    }
+    const auto factory = select_program_factory(operation_attributes, input_tensor);
+    if (!std::holds_alternative<TilizeWithValPaddingMultiCoreDefaultFactory>(factory)) {
+        return full_hash();
+    }
+    return tt::tt_metal::operation::hash_operation<TilizeWithValPaddingDeviceOperation>(
+        factory.index(),
+        operation_attributes.output_padded_shape.rank(),
+        operation_attributes.output_padded_shape[-1],
+        operation_attributes.output_mem_config,
+        operation_attributes.output_dtype,
+        operation_attributes.use_multicore,
+        operation_attributes.enough_space_height,
+        operation_attributes.sub_core_grids,
+        operation_attributes.runtime_rows,
+        ttnn::operations::common::hash_spec_row_width(input_tensor));
 }
 
 void TilizeWithValPaddingDeviceOperation::validate_on_program_cache_miss(
@@ -240,24 +277,6 @@ tt::tt_metal::TensorSpec TilizeWithValPaddingDeviceOperation::compute_output_spe
             operation_attributes.output_padded_shape));
 }
 
-// The block factory sizes its buffers from the L1 free when the program is built, so what free L1
-// decides about its split is part of the key: a call whose free L1 gives a different split misses
-// and rebuilds instead of replaying buffers that would clash with what is now resident. The other
-// factories never read free L1, so their key is the default one and unrelated L1 allocations do
-// not fork it.
-ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
-    const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor) {
-    std::optional<ttnn::operations::data_movement::BlockL1Fit> block_fit;
-    if (std::holds_alternative<TilizeWithValPaddingMultiCoreBlockInterleavedFactory>(
-            select_program_factory(operation_attributes, input_tensor))) {
-        block_fit = TilizeWithValPaddingMultiCoreBlockInterleavedFactory::block_l1_fit(
-            operation_attributes,
-            input_tensor,
-            compute_output_specs(operation_attributes, input_tensor).padded_shape());
-    }
-    return ttsl::hash::hash_objects_with_default_seed(operation_attributes, input_tensor, block_fit);
-}
-
 Tensor TilizeWithValPaddingDeviceOperation::create_output_tensors(
     const TilizeWithValPaddingParams& operation_attributes, const Tensor& input_tensor) {
     return create_device_tensor(compute_output_specs(operation_attributes, input_tensor), input_tensor.device());
@@ -271,7 +290,8 @@ Tensor tilize_with_val_padding(
     const std::optional<DataType>& output_dtype,
     bool use_multicore,
     bool enough_space_height,
-    const std::optional<CoreRangeSet>& sub_core_grids) {
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    bool runtime_rows) {
     return ttnn::device_operation::launch<TilizeWithValPaddingDeviceOperation>(
         TilizeWithValPaddingParams{
             .output_padded_shape = output_padded_shape,
@@ -285,6 +305,7 @@ Tensor tilize_with_val_padding(
             .use_multicore = use_multicore,
             .enough_space_height = enough_space_height,
             .sub_core_grids = sub_core_grids,
+            .runtime_rows = runtime_rows,
         },
         input_tensor);
 }

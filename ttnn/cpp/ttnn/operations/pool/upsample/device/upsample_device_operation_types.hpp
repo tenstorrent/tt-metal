@@ -17,6 +17,9 @@ struct UpsampleParams {
     tt::tt_metal::MemoryConfig output_mem_config;
     DeviceComputeKernelConfig compute_kernel_config;
     std::optional<ttnn::operations::sliding_window::SlidingWindowConfig> sliding_window_config = std::nullopt;
+    // Opts into one program for every image size; see
+    // upsample_interleaved_is_shape_free.
+    bool runtime_shape = false;
 };
 
 }  // namespace ttnn::prim

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "untilize_with_unpadding_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/device_operation.hpp"
 
 #include <algorithm>
@@ -116,6 +117,34 @@ UntilizeWithUnpaddingDeviceOperation::program_factory_t UntilizeWithUnpaddingDev
         }
     }
     return UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory{};
+}
+
+ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const Tensor& input) {
+    const auto full_hash = [&] {
+        auto without_flag = operation_attributes;
+        without_flag.runtime_rows = false;
+        return ttsl::hash::hash_objects_with_default_seed(
+            ttsl::hash::type_hash<UntilizeWithUnpaddingDeviceOperation>, without_flag, input);
+    };
+    if (!untilize_with_unpadding_interleaved_is_shape_free(operation_attributes, input)) {
+        return full_hash();
+    }
+    const auto factory = select_program_factory(operation_attributes, input);
+    if (!std::holds_alternative<UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory>(factory)) {
+        return full_hash();
+    }
+    return tt::tt_metal::operation::hash_operation<UntilizeWithUnpaddingDeviceOperation>(
+        factory.index(),
+        operation_attributes.output_tensor_end.rank(),
+        operation_attributes.output_tensor_end[-1],
+        operation_attributes.output_mem_config,
+        operation_attributes.use_multicore,
+        operation_attributes.fp32_dest_acc_en,
+        operation_attributes.enough_space_height,
+        operation_attributes.sub_core_grids,
+        operation_attributes.runtime_rows,
+        ttnn::operations::common::hash_spec_row_width(input));
 }
 
 void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
@@ -615,7 +644,8 @@ Tensor untilize_with_unpadding(
     bool use_multicore,
     bool fp32_dest_acc_en,
     bool enough_space_height,
-    const std::optional<CoreRangeSet>& sub_core_grids) {
+    const std::optional<CoreRangeSet>& sub_core_grids,
+    bool runtime_rows) {
     return ttnn::device_operation::launch<UntilizeWithUnpaddingDeviceOperation>(
         UntilizeWithUnpaddingParams{
             .output_tensor_end = output_tensor_end,
@@ -623,7 +653,8 @@ Tensor untilize_with_unpadding(
             .use_multicore = use_multicore,
             .fp32_dest_acc_en = fp32_dest_acc_en,
             .enough_space_height = enough_space_height,
-            .sub_core_grids = sub_core_grids},
+            .sub_core_grids = sub_core_grids,
+            .runtime_rows = runtime_rows},
         input_tensor);
 }
 
