@@ -8,6 +8,7 @@
 #include <nanobind/stl/optional.h>
 
 #include "ttnn-nanobind/bind_function.hpp"
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "post_combine_reduce.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce::detail {
@@ -87,6 +88,46 @@ void bind_post_combine_reduce(nb::module_& mod) {
         nb::arg("output_memory_config") = nb::none(),
         nb::arg("combine_row_index") = nb::none(),
         nb::arg("skip_row") = std::numeric_limits<uint32_t>::max());
+
+    ttnn::bind_function<"post_combine_reduce_scatter", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+            post_combine_reduce followed by a ring reduce_scatter of its output along the embedding dim, fused into
+            one program so the two overlap.
+
+            The reduce writes its rows in ``num_row_batches`` batches, in order, on the cores the reduce-scatter
+            does not use, and the reduce-scatter sends each batch across the ring as soon as it is written. The
+            result is bit-identical to ``post_combine_reduce`` followed by
+            ``ttnn.reduce_scatter(dim=-1, cluster_axis=cluster_axis)``.
+
+            Args:
+                combine_output (ttnn.Tensor): as in post_combine_reduce.
+                weights (ttnn.Tensor): as in post_combine_reduce.
+                indices (ttnn.Tensor, optional): as in post_combine_reduce.
+                expert_dispatch_table (ttnn.Tensor, optional): as in post_combine_reduce.
+
+                cluster_axis (int, keyword-only): mesh axis of the reduce-scatter ring.
+                expert_dim (int, keyword-only): dimension to reduce over. Defaults to 3.
+                num_links (int, optional): links per direction; defaults as in reduce_scatter.
+                topology (ttnn.Topology, optional): must resolve to Ring; defaults as in reduce_scatter.
+                num_row_batches (int, keyword-only): row batches the reduce-scatter streams. Defaults to 2.
+                memory_config (ttnn.MemoryConfig, optional): output memory config. Defaults to DRAM.
+
+            Returns:
+                ttnn.Tensor: TILE_LAYOUT [batch, dispatch_group_size, seq_len, emb_dim / ring_size].
+        )doc",
+        &ttnn::operations::experimental::deepseek_prefill::post_combine_reduce::post_combine_reduce_scatter,
+        nb::arg("combine_output").noconvert(),
+        nb::arg("weights").noconvert(),
+        nb::arg("indices") = nb::none(),
+        nb::arg("expert_dispatch_table") = nb::none(),
+        nb::kw_only(),
+        nb::arg("cluster_axis"),
+        nb::arg("expert_dim") = 3,
+        nb::arg("num_links") = nb::none(),
+        nb::arg("topology").noconvert() = nb::none(),
+        nb::arg("num_row_batches") = 2,
+        nb::arg("memory_config") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce::detail

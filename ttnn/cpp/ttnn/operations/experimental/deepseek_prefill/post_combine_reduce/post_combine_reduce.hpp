@@ -8,6 +8,7 @@
 #include <limits>
 #include <optional>
 
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "ttnn/types.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce {
@@ -60,5 +61,18 @@ ttnn::Tensor post_combine_reduce(
     const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config = std::nullopt,
     const std::optional<ttnn::Tensor>& combine_row_index = std::nullopt,
     uint32_t skip_row = std::numeric_limits<uint32_t>::max());
+
+/** post_combine_reduce then a ring reduce_scatter on emb_dim, overlapped in one program. */
+ttnn::Tensor post_combine_reduce_scatter(
+    const ttnn::Tensor& combine_output,
+    const ttnn::Tensor& weights,
+    const std::optional<ttnn::Tensor>& indices,
+    const std::optional<ttnn::Tensor>& expert_dispatch_table,
+    uint32_t cluster_axis,
+    uint32_t expert_dim = 3,
+    std::optional<uint32_t> num_links = std::nullopt,
+    std::optional<tt::tt_fabric::Topology> topology = std::nullopt,
+    uint32_t num_row_batches = 2,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce
