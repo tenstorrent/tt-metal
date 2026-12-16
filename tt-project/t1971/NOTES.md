@@ -431,3 +431,11 @@ State 09:18 PST 12-16 (run 7971, 2 compactions):
   'ROWS web default forwards' by 11:45 PST, then the o1045 receipt. (2) 'ROWS lcm cells' a job for j5, j9, j4, j10,
   j11, j12 with the orders run; VERDICT lines only for cells with both orders and passing lines. (3) The table a cell,
   cells left out, result.json (no_push).
+- 09:48 PST: CPU rescore of the VBench lines within 0.002 of their bars queued through fasth3-score (detached
+  t1971-score-near-cpu, list data/t1971/score/list-near-cpu.txt, 36 clips, logs score/cpun-<cell>-<side>-s<seed>.log;
+  judge1971.py skips cpu* logs, so read them by hand: arm mean against reference mean minus reference SD).
+- Follow-ups for the final hand-off: default-on code task a passing cell, each alone (follow-up 23679; fl10 has its
+  VERDICT); st10 / tx10 for the coordinator's call with their misses; fl5 on more seeds (needs seeds per cell in the
+  kit, one short blx04 job, message id 5468); voice forms after the voice-bug fix (o954); policy.py:261-272 lists the
+  start-picture 4 + 3 LCM 10 s cell as text-only while serving sends PROMPT_KEYFRAMES=1; `continue:` for cells and
+  on-first blocks left.
