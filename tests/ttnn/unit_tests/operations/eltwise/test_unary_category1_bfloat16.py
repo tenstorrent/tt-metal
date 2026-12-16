@@ -282,10 +282,13 @@ def test_trig_ops_out_ftz(device, ttnn_op, low, high):
     assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1)
 
 
-@pytest.mark.skipif(not is_quasar(), reason="Bounds of the Quasar asin/acos kernels")
+@pytest.mark.skipif(not is_quasar(), reason="0-ULP asin/acos is only guaranteed by the Quasar kernels")
 @pytest.mark.parametrize("ttnn_op, golden_fn", [(ttnn.asin, torch.asin), (ttnn.acos, torch.acos)], ids=["asin", "acos"])
 def test_asin_acos_all_bitpatterns(device, ttnn_op, golden_fn):
-    """asin and acos on every bf16 value: correctly rounded, |x| > 1 and NaN -> NaN."""
+    """asin and acos on every bf16 value: correctly rounded, |x| > 1 and NaN -> NaN.
+
+    0 ULP is verified against ttsim's model of the SFPNONLINEAR sqrt/recip estimates.
+    """
     input_tensor = generate_bfloat16_bits(include_spl_values=True)
 
     result = ttnn.to_torch(ttnn_op(to_tt_tensor(input_tensor, device)))
