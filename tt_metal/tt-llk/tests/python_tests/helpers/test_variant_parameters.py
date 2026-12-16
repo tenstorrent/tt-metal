@@ -555,22 +555,6 @@ class SFPU_RELU_MIN_INT_THRESHOLD(TemplateParameter):
 
 
 @dataclass
-class SFPU_RELU_MAX_INT_THRESHOLD(TemplateParameter):
-    """Integer threshold for relu_max's Int32 branch (Blackhole relu_clamp_int), as a
-    two's-complement uint32. Same ``#ifdef`` arrangement as
-    :class:`SFPU_RELU_MIN_INT_THRESHOLD`; unset means the kernel's fixed 5.
-
-    The field is ``relu_max_int_threshold`` because perf-CSV header names must be unique
-    across classes (test_perf_header_gate.py).
-    """
-
-    relu_max_int_threshold: int = 5
-
-    def convert_to_cpp(self) -> str:
-        return f"#define SFPU_RELU_MAX_INT_THRESHOLD {self.relu_max_int_threshold & 0xFFFFFFFF}u"
-
-
-@dataclass
 class SFPU_RELU_MAX_THRESHOLD(TemplateParameter):
     """Float threshold for relu_max, emitted as its fp32 bit pattern.
 

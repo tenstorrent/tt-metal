@@ -1187,9 +1187,7 @@ _RELU_CLAMP_INT_SOAK_ROUNDS = 3
 
 
 @blackhole_only
-@parametrize(
-    dirtier=list(_RELU_CLAMP_INT_DIRTIERS),
-)
+@pytest.mark.parametrize("dirtier", list(_RELU_CLAMP_INT_DIRTIERS))
 def test_eltwise_unary_sfpu_relu_clamp_int_after_other_kernels(dirtier: str):
     """relu_clamp_int stays exact when it runs right after a different kernel.
 
