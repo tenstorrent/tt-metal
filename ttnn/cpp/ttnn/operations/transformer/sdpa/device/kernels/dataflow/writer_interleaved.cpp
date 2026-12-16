@@ -107,16 +107,6 @@ void kernel_main() {
     }
     constexpr uint32_t out_chunk_tiles = Sq_chunk_t * vDHt;  // non-streaming drain only
 
-    // Chunked K split (sdpa_standard_v2), args 13..: [slice index], then a sender's reducer core (x, y), or the
-    // reducer's ksplit_count - 1 sender cores (x, y). Senders write no output: their compute leaves the raw state in
-    // half A (max_A, sum_A, out_im_A) and signals; the reducer's writer pulls each sender's state into the cb_ksplit_*
-    // CBs, then drains the merged output as usual.
-    constexpr uint32_t ksplit_count = get_named_compile_time_arg_val("ksplit_count");
-    constexpr bool ksplit_enabled = ksplit_count > 1;
-    static_assert(!(ksplit_enabled && causal_chain), "K split arg slots overlap the causal chain tail");
-    const uint32_t ksplit_idx = ksplit_enabled ? get_arg_val<uint32_t>(13) : 0;
-    const bool ksplit_sender = ksplit_enabled && ksplit_idx + 1 < ksplit_count;
-
     constexpr uint32_t cb_arg_offset = q_offset_args.next_compile_time_args_offset();
     constexpr uint32_t cb_mask_in = get_compile_time_arg_val(cb_arg_offset + 0);
     constexpr uint32_t cb_identity_scale_in = get_compile_time_arg_val(cb_arg_offset + 1);
@@ -225,67 +215,6 @@ void kernel_main() {
             write_offset = write_offset_phase_2;
         }
         for (uint32_t global_q_iter = 0; global_q_iter < global_q_count; ++global_q_iter) {
-            if constexpr (ksplit_enabled) {
-                Semaphore<> ready(get_named_compile_time_arg_val("ksplit_sem_id"));
-                if (ksplit_sender) {
-                    // Compute signals once its state sits in half A; it keeps the signal page (and half A) until
-                    // the reducer acks its pull, then may overwrite half A with its next unit.
-                    CircularBuffer staged(get_named_compile_time_arg_val("cb_ksplit_signal"));
-                    staged.wait_front(1);
-                    ready.up(noc, get_arg_val<uint32_t>(14), get_arg_val<uint32_t>(15), 1u << ksplit_idx);
-                    noc.async_atomic_barrier();
-                    WAYPOINT("KSAW");
-                    Semaphore<>(get_named_compile_time_arg_val("ksplit_ack_sem_id")).down(1);
-                    WAYPOINT("KSAD");
-                    staged.pop_front(1);
-                    continue;
-                }
-                // Reducer: land each sender's state in the cb_ksplit_* CBs, one at a time (one entry each).
-                constexpr uint32_t ks_out_tiles = Sq_chunk_t * vDHt;
-                constexpr uint32_t cb_max_A = get_named_compile_time_arg_val("cb_ksplit_max_A");
-                constexpr uint32_t cb_sum_A = get_named_compile_time_arg_val("cb_ksplit_sum_A");
-                constexpr uint32_t cb_out_im_A = get_named_compile_time_arg_val("cb_ksplit_out_im_A");
-                UnicastEndpoint sender_l1;
-                for (uint32_t sender = 0; sender + 1 < ksplit_count; ++sender) {
-                    const uint32_t x = get_arg_val<uint32_t>(14 + 2 * sender);
-                    const uint32_t y = get_arg_val<uint32_t>(15 + 2 * sender);
-                    WAYPOINT("KSPW");
-                    while ((ready.value() & (1u << sender)) == 0) {
-                        invalidate_l1_cache();
-                    }
-                    WAYPOINT("KSPD");
-                    auto pull = [&](CircularBuffer& cb, uint32_t source_cb, uint32_t tiles) {
-                        cb.reserve_back(tiles);
-                        noc.async_read(
-                            sender_l1,
-                            CoreLocalMem<uint32_t>(cb.get_write_ptr()),
-                            tiles * get_tile_size(source_cb),
-                            {.noc_x = x, .noc_y = y, .addr = CircularBuffer(source_cb).get_read_ptr()},
-                            {});
-                    };
-                    CircularBuffer in_max(get_named_compile_time_arg_val("cb_ksplit_max_in"));
-                    CircularBuffer in_sum(get_named_compile_time_arg_val("cb_ksplit_sum_in"));
-                    CircularBuffer in_out(get_named_compile_time_arg_val("cb_ksplit_prev_out"));
-                    pull(in_max, cb_max_A, Sq_chunk_t);
-                    pull(in_sum, cb_sum_A, Sq_chunk_t);
-                    pull(in_out, cb_out_im_A, ks_out_tiles);
-                    noc.async_read_barrier();
-                    in_max.push_back(Sq_chunk_t);
-                    in_sum.push_back(Sq_chunk_t);
-                    in_out.push_back(ks_out_tiles);
-                    // Clear this sender's bit with a NoC atomic (other senders' bits may land meanwhile), then ack:
-                    // the sender posts its next unit only after the ack, so the bit is clear by then.
-                    noc_semaphore_inc(
-                        get_noc_addr(
-                            my_x[noc_index],
-                            my_y[noc_index],
-                            get_semaphore(get_named_compile_time_arg_val("ksplit_sem_id"))),
-                        0u - (1u << sender));
-                    noc_async_atomic_barrier();
-                    Semaphore<>(get_named_compile_time_arg_val("ksplit_ack_sem_id")).up(noc, x, y, 1);
-                }
-                noc.async_atomic_barrier();
-            }
             const auto decoded =
                 decompose_global_q_index(global_q_start + global_q_iter, q_num_chunks, NQH, use_zigzag_balancing);
             const uint32_t nb = decoded.nb;

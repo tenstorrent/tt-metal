@@ -124,11 +124,6 @@ void kernel_main() {
     // the first Q chunk of its segment and forwards it once; causal prefix chains are off under retention.
     constexpr uint32_t kv_retain_group = get_compile_time_arg_val(38);
     static_assert(!(causal_chain && kv_retain_group != 0), "causal K/V chains do not combine with K/V retention");
-    // Chunked K split (sdpa_standard_v2): this core reads only its slice of its unit's K chunks and feeds the slice to
-    // compute over the K-range ctrl CB. Host-gated to causal chunked calls without chains, windows or provided masks.
-    constexpr uint32_t ksplit_count = get_named_compile_time_arg_val("ksplit_count");
-    constexpr bool ksplit_enabled = ksplit_count > 1;
-    static_assert(!(ksplit_enabled && (causal_chain || use_windowed_narrowing || use_mask_block_map)));
 
     constexpr auto q_args = TensorAccessorArgs<39>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
@@ -231,7 +226,7 @@ void kernel_main() {
         cu_window_seqlens_eles = get_arg_val<uint32_t>(argidx++);
         windowed_q_tok_offset = get_arg_val<uint32_t>(argidx++);
         windowed_q_tok_offset_addr = get_arg_val<uint32_t>(argidx++);
-    } else if constexpr (use_mask_block_map || causal_chain || ksplit_enabled) {
+    } else if constexpr (use_mask_block_map || causal_chain) {
         argidx += 4;
     }
     // Feature tails, sent only when the feature is on (never both: chains need a plain K/V stream).
@@ -245,10 +240,6 @@ void kernel_main() {
         prev_seg_global_start = get_arg_val<uint32_t>(argidx++);
         prev_seg_count = get_arg_val<uint32_t>(argidx++);
         next_seg_global_start = get_arg_val<uint32_t>(argidx++);
-    }
-    uint32_t ksplit_idx = 0;
-    if constexpr (ksplit_enabled) {
-        ksplit_idx = get_arg_val<uint32_t>(argidx++);
     }
 
     // When chunked: only process K/V up to (chunk_start_idx + Q_chunk_length) tokens.
@@ -565,23 +556,6 @@ void kernel_main() {
                 cb_k_range.push_back(1);
             }
 
-            // K split: this core's slice [lo, hi) of the unit's causal K range, pushed before any blocking reserve.
-            uint32_t ksplit_lo = 0;
-            uint32_t ksplit_hi = 0;
-            if constexpr (ksplit_enabled) {
-                const uint32_t unit_hi_t = std::min((chunked_q_chunk_offset + q_chunk + 1) * Sq_chunk_t, Skt);
-                const uint32_t unit_k_chunks = (unit_hi_t + Sk_chunk_t - 1) / Sk_chunk_t;
-                ksplit_lo = ksplit_idx * unit_k_chunks / ksplit_count;
-                ksplit_hi = (ksplit_idx + 1) * unit_k_chunks / ksplit_count;
-                CircularBuffer cb_k_range(cb_id_windowed_k_range);
-                cb_k_range.reserve_back(1);
-                volatile tt_l1_ptr uint32_t* k_range_ptr =
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_k_range.get_write_ptr());
-                k_range_ptr[0] = ksplit_lo;
-                k_range_ptr[1] = ksplit_hi;
-                cb_k_range.push_back(1);
-            }
-
             /*
             Determine how many rows of Q will be read. Both start and end rows are
             capped by valid_Sqt, since Sq padding is independent of Sk padding.
@@ -594,11 +568,8 @@ void kernel_main() {
             // Q read is deferred into the K loop (k_chunk==0) for subblock interleaving.
             // When use_q_subblock_push is false, Q is read in full before the K loop (original behavior).
             if constexpr (!use_q_subblock_push) {
-                // (an empty K split slice computes nothing, so it takes no Q)
-                if (!ksplit_enabled || ksplit_hi > ksplit_lo) {
-                    read_chunk_with_padding<q_tile_bytes>(
-                        q_reader, cb_q_in, q_read_tile_id, q_row_tile_count, DHt, Sq_chunk_t, DHt, barrier_threshold);
-                }
+                read_chunk_with_padding<q_tile_bytes>(
+                    q_reader, cb_q_in, q_read_tile_id, q_row_tile_count, DHt, Sq_chunk_t, DHt, barrier_threshold);
             }
 
             q_chunk = chunked_q_chunk_offset + q_chunk;
@@ -632,10 +603,6 @@ void kernel_main() {
                 // Must match what this reader pushed to compute and what the writer self-computes.
                 k_loop_start = windowed_k_lo;
                 q_high_idx = windowed_k_hi * Sk_chunk_t;
-            }
-            if constexpr (ksplit_enabled) {
-                k_loop_start = ksplit_lo;
-                q_high_idx = ksplit_hi * Sk_chunk_t;
             }
 
             const uint32_t first_k_chunk = use_row_map ? block_map_first : k_loop_start;

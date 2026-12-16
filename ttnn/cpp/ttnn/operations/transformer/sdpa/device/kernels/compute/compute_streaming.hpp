@@ -1687,15 +1687,7 @@ template <
     uint32_t cb_attention_sink = INVALID_CB,
     bool use_provided_mask = false,
     bool use_windowed_narrowing = false,
-    uint32_t cb_windowed_k_range = INVALID_CB,
-    // Chunked K split (sdpa_program_factory.cpp, program_config.k_splits): ksplit_count cores share one (head, Q
-    // chunk) unit, each over a disjoint slice of its K chunks; the last (the reducer, which holds the diagonal chunk)
-    // merges the others' raw (max, sum, out) states, landed by its writer in the cb_ksplit_* CBs, and normalizes.
-    uint32_t ksplit_count = 1,
-    uint32_t cb_ksplit_max_in = INVALID_CB,
-    uint32_t cb_ksplit_sum_in = INVALID_CB,
-    uint32_t cb_ksplit_prev_out = INVALID_CB,
-    uint32_t cb_ksplit_signal = INVALID_CB>
+    uint32_t cb_windowed_k_range = INVALID_CB>
 void sdpa_standard_v2(
     const uint32_t q_chunks_per_core,
     const uint32_t k_num_chunks,
@@ -1712,10 +1704,8 @@ void sdpa_standard_v2(
     const bool use_zigzag_balancing = false,
     // K/V retention (one K chunk): Q heads per retention key, used to tell whether consecutive Q
     // chunks of this core share (batch, retention key) and so the same K and V. 0 = off.
-    const uint32_t kv_reuse_group = 0,
-    const uint32_t ksplit_idx = 0) {
+    const uint32_t kv_reuse_group = 0) {
     init_sdpa_streaming_semaphores();
-    constexpr bool ksplit_enabled = ksplit_count > 1;
 
     // use_padded_mask + is_causal_sdpa is handled at the host level (mutually exclusive).
     static_assert(
@@ -1952,7 +1942,7 @@ void sdpa_standard_v2(
 
             call_step(
                 std::false_type{},
-                is_last && !ksplit_enabled,  // a K split slice leaves its state raw (merged / normalized below)
+                is_last,
                 is_first,
                 chunk_active_Sk,
                 chunk_reduce_trigger,
@@ -1970,112 +1960,13 @@ void sdpa_standard_v2(
                 sdpa_cb_pop_front_out_of_line(prev.sum, Sq_chunk_t);
             }
 
-            if (is_last && !ksplit_enabled) {
+            if (is_last) {
                 sdpa_cb_pop_front_out_of_line(cur.max, Sq_chunk_t);
             } else {
                 std::swap(prev, cur);
             }
         }
         // Q already popped inside sdpa_inner_loop_step after Phase 1 of the last K chunk.
-
-        // K split epilogue (per unit): prev holds this slice's raw state (if it had any K chunk).
-        if constexpr (ksplit_enabled) {
-            constexpr uint32_t out_tiles = Sq_chunk_t * vDHt;
-            const bool seen = k_loop_end > k_loop_start;
-            // A single-chunk slice runs only a first K step, which leaves the packer at the QKT@V subblock width;
-            // copy_block and max_block_sfpi pack one tile per pack_tile.
-            configure_single_tile_pack(cb_max_A);
-            if (seen) {
-                // (popped by the step only on a normalizing last chunk)
-                sdpa_cb_pop_front_out_of_line(cb_q_in, Sq_chunk_t * DHt);
-            }
-            if (ksplit_idx + 1 != ksplit_count) {
-                // Sender: leave the state in half A, where the reducer's writer reads it, and signal this core's
-                // writer. An empty slice stages nothing; the reducer discards it from the same chunk counts.
-                if (seen && prev.out != cb_out_im_A) {
-                    copy_block(prev.max, cb_max_A, Sq_chunk_t);
-                    copy_block(prev.sum, cb_sum_A, Sq_chunk_t);
-                    copy_block(prev.out, cb_out_im_A, out_tiles);
-                }
-                CircularBuffer(cb_ksplit_signal).reserve_back(1);
-                CircularBuffer(cb_ksplit_signal).push_back(1);
-                // Half A is free again once the writer pops the signal page (after the reducer's ack): the packer
-                // waits for that before this core's next unit writes half A; the unpacker drops the staged state.
-                CircularBuffer(cb_ksplit_signal).reserve_back(1);
-                if (seen) {
-                    for (uint32_t cb : {cb_max_A, cb_sum_A}) {
-                        CircularBuffer(cb).wait_front(Sq_chunk_t);
-                        sdpa_cb_pop_front_out_of_line(cb, Sq_chunk_t);
-                    }
-                    CircularBuffer(cb_out_im_A).wait_front(out_tiles);
-                    sdpa_cb_pop_front_out_of_line(cb_out_im_A, out_tiles);
-                }
-            } else {
-                // Reducer: its slice ends at the unit's last K chunk (k_loop_end), so its own state exists.
-                constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
-                constexpr uint32_t qktv_h =
-                    ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
-                static_assert(Sq_chunk_t % qktv_h == 0, "K split merges walk whole SALAD row groups");
-                const AccumulatorHalf incoming = {cb_ksplit_sum_in, cb_ksplit_max_in, cb_ksplit_prev_out};
-                for (uint32_t sender = 0; sender + 1 < ksplit_count; ++sender) {
-                    const auto range =
-                        ttnn::operations::transformer::sdpa::ring_joint::ksplit_range(k_loop_end, sender, ksplit_count);
-                    if (range.empty()) {
-                        for (uint32_t cb : {cb_ksplit_max_in, cb_ksplit_sum_in}) {
-                            CircularBuffer(cb).wait_front(Sq_chunk_t);
-                            sdpa_cb_pop_front_out_of_line(cb, Sq_chunk_t);
-                        }
-                        CircularBuffer(cb_ksplit_prev_out).wait_front(out_tiles);
-                        sdpa_cb_pop_front_out_of_line(cb_ksplit_prev_out, out_tiles);
-                        continue;
-                    }
-                    // cur = exp(prev.max - m) * prev + exp(in.max - m) * in (m: the row max of both), via the K
-                    // loop's SALAD correction; consumes both, then cur becomes prev.
-                    max_block_sfpi(prev.max, incoming.max, cur.max, Sq_chunk_t);
-                    CircularBuffer(cur.out).reserve_back(out_tiles);
-                    CircularBuffer(cur.sum).reserve_back(Sq_chunk_t);
-                    exp_packthread_tile_init<EXP_APPROX_MODE>();
-                    for (uint32_t group = 0; group < Sq_chunk_t / qktv_h; ++group) {
-                        for (uint32_t side = 0; side < 2; ++side) {
-                            const AccumulatorHalf& src = side == 0 ? prev : incoming;
-                            CircularBuffer(cb_exp_max_diff).reserve_back(qktv_h);
-                            sub_exp_first_col_blocks<false, scale_fp32>(
-                                src.max, cur.max, cb_exp_max_diff, group, qktv_h);
-                            CircularBuffer(cb_exp_max_diff).push_back(qktv_h);
-                            PACK((llk_pack_reconfig_l1_acc(side)));
-                            salad_correct_fused<qktv_h, vDHt, dst_size>(
-                                src.out, src.sum, cb_exp_max_diff, cur.out, cur.sum, 0, group, group);
-                            PACK((llk_pack_reconfig_l1_acc(0)));
-                            sdpa_cb_pop_front_out_of_line(cb_exp_max_diff, qktv_h);
-                            sdpa_cb_pop_front_out_of_line(src.out, qktv_h * vDHt);
-                        }
-                    }
-                    CircularBuffer(cur.out).push_back(out_tiles);
-                    CircularBuffer(cur.sum).push_back(Sq_chunk_t);
-                    for (uint32_t cb : {prev.sum, prev.max, incoming.sum, incoming.max}) {
-                        sdpa_cb_pop_front_out_of_line(cb, Sq_chunk_t);
-                    }
-                    std::swap(prev, cur);
-                    configure_single_tile_pack(cb_max_A);
-                }
-                normalize_row_streaming<
-                    false,
-                    vDHt,
-                    dst_size,
-                    cb_col_identity,
-                    cb_recip_scratch,
-                    cb_normalized_out,
-                    scale_fp32,
-                    use_attention_sink,
-                    cb_attention_sink>(prev.sum, prev.out, Sq_chunk_t, prev.max);
-                sdpa_cb_pop_front_out_of_line(prev.max, Sq_chunk_t);
-            }
-            if constexpr (use_attention_sink) {
-                // (the reader pushes one sink tile per unit; the normalizing step pops it only on a last chunk)
-                CircularBuffer(cb_attention_sink).wait_front(1);
-                CircularBuffer(cb_attention_sink).pop_front(1);
-            }
-        }
     }
 }
 

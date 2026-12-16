@@ -7,6 +7,7 @@ import ttnn
 from loguru import logger
 
 from ..batched_prefill import fill_batch_idx
+from ..sdpa import chunked_scaled_dot_product_attention
 from .config import PREFILL_PROJ_BF16_COMPUTE, AttentionConfig, ProgramConfig
 from .operations import (
     apply_allgather_and_slice,
@@ -343,7 +344,8 @@ def prefill_forward(
 
                 ttnn.synchronize_device(mesh_device)
                 _t0 = _t.perf_counter()
-            heads = ttnn.transformer.chunked_scaled_dot_product_attention(
+            # (a K split, DFLASH_RESUME_SDPA_MAP s > 1: the model-local op in tt/sdpa; otherwise ttnn)
+            heads = chunked_scaled_dot_product_attention(
                 tt_q,
                 k_cache,
                 v_cache,

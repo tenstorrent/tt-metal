@@ -1366,22 +1366,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // Q-chunk space evenly across cores. Pair-distribute when causal + even q_num_chunks so every
     // core gets balanced light/heavy work after the shared zigzag remap (reader/writer/compute CT 32/20/29).
     const uint32_t total_q_chunks = B * NQH * q_num_chunks;
-    // Chunked K split (program_config.k_splits > 1): ksplit_count adjacent cores share each (batch, head, Q chunk)
-    // unit, each over a disjoint slice of the unit's K chunks; the last (the reducer, which holds the diagonal chunk)
-    // pulls the others' raw (max, sum, out) states over the NoC, merges and normalizes them. The grid holds
-    // num_cores / ksplit_count such core groups; each runs a contiguous run of units, one after another (an ack
-    // from the reducer frees a sender's state for its next unit). For chunks over a long cached prefix: each core
-    // reads 1 / ksplit_count of the prefix per unit, and no group re-reads the same K/V pages as its neighbors at the
-    // same time.
-    constexpr uint32_t kMaxChunkedKSplit = 8;
-    const uint32_t ksplit_requested = program_config.has_value() ? program_config->k_splits : 1;
-    const bool ksplit_eligible = ksplit_requested > 1 && is_chunked && use_causal_kernel &&
-                                 can_use_streaming_compute(fp32_dest_acc_en) && sliding_window_size.value_or(0) == 0 &&
-                                 !use_provided_mask && !use_mask_block_map && !use_mla && num_cores >= 2;
-    const uint32_t ksplit_count = ksplit_eligible ? std::min({ksplit_requested, kMaxChunkedKSplit, num_cores}) : 1;
-    const bool ksplit = ksplit_count > 1;
-    log_debug(tt::LogOp, "chunked K split: requested {}, using {}", ksplit_requested, ksplit_count);
-    const bool global_q_pair_distribute = use_causal_kernel && (q_num_chunks % 2 == 0) && !ksplit;
+    const bool global_q_pair_distribute = use_causal_kernel && (q_num_chunks % 2 == 0);
     uint32_t global_q_base_chunks_per_core = 0;
     uint32_t global_q_cores_doing_extra = 0;
     uint32_t global_q_extra_chunks_per_core = 0;
@@ -1398,7 +1383,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const uint32_t max_global_q_chunks_per_core =
         global_q_base_chunks_per_core + (global_q_cores_doing_extra > 0 ? global_q_extra_chunks_per_core : 0);
 
-    const uint32_t q_buffer_factor = (max_global_q_chunks_per_core > 1 && !ksplit) ? 2 : 1;
+    const uint32_t q_buffer_factor = (max_global_q_chunks_per_core > 1) ? 2 : 1;
 
     // Host code is responsible for determining matmul configuration
     const uint32_t dst_size = fp32_dest_acc_en ? 4 : 8;
@@ -1455,17 +1440,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         kv_chain_mode,
         input_tensor_q.dtype());
     const uint32_t global_q_first_extra_core = remainder_on_last_cores ? (num_cores - global_q_cores_doing_extra) : 0u;
-    auto global_q_range_for_core = [&](uint32_t i) -> std::pair<uint32_t, uint32_t> {
-        if (ksplit) {
-            // core i runs slice i % ksplit_count of its group's units; group g = i / ksplit_count gets a contiguous,
-            // balanced run of the units
-            const uint32_t groups = num_cores / ksplit_count, g = i / ksplit_count;
-            if (g >= groups) {
-                return {0u, 0u};
-            }
-            const uint32_t base = total_q_chunks / groups, rem = total_q_chunks % groups;
-            return {g * base + std::min(g, rem), base + (g < rem ? 1u : 0u)};
-        }
+    auto global_q_range_for_core = [&](uint32_t i) {
         return global_q_range(
             i,
             global_q_first_extra_core,
@@ -1573,7 +1548,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
 
     const uint32_t scale_packed = std::bit_cast<uint32_t>(scale.value_or(1.0f));
 
-    const bool use_zigzag_balancing = use_causal_kernel && !ksplit;
+    const bool use_zigzag_balancing = use_causal_kernel;
 
     const WriterGqaPackArgs writer_gqa_pack =
         writer_gqa_pack_args(operation_attributes.output_concat_heads, gqa_pack, q_shape[2] / TILE_HEIGHT);
@@ -1741,8 +1716,8 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         valid_Skt,                                    // arg 27: unpadded K tile count for streaming padded_k_tiles
         k_partial_col,                                // arg 28: K partial-tile col (0 = no partial)
         static_cast<uint32_t>(use_zigzag_balancing),  // arg 29: unified zigzag remap
-        static_cast<uint32_t>(use_k_range_ctrl || ksplit),  // arg 28: K-range ctrl CB (windowed, block map, K split)
-        kv_retain,  // arg 29: K/V retention, Q heads per retention key (0 = off)
+        static_cast<uint32_t>(use_k_range_ctrl),      // arg 28: K-range narrowing (windowed mode or a mask block map)
+        kv_retain,                                    // arg 29: K/V retention, Q heads per retention key (0 = off)
     };
 
     std::map<std::string, std::string> defines_map;
@@ -1863,10 +1838,6 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const uint32_t cu_window_seqlens_eles = windowed.cu_window_seqlens_eles;
     const uint32_t windowed_q_token_offset = windowed.q_token_offset;
 
-    if (ksplit) {
-        // the reader feeds each unit's K slice to compute over the windowed-narrowing ctrl CB
-        cb_ids.windowed_k_range = allocate_cb(16, 2, tt::DataFormat::Int32);
-    }
     cb_ids.identity_scale_in = allocate_tile_cb(scale_tiles, scalar_tile_size, scalar_df);
     cb_ids.col_identity = allocate_tile_cb(scale_tiles, scalar_tile_size, scalar_df);
 
@@ -1904,18 +1875,6 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     cb_ids.sum_B = allocate_tile_cb(statistics_tiles, sum_tile_size, sum_df);
     cb_ids.exp_max_diff = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
     cb_ids.out = allocate_tile_cb(out0_t, out_tile_size, out_df);
-    // K split: the reducer's landing CBs for one sender's raw state (one entry each), and the sender's
-    // compute -> writer "state staged" signal. Valid stand-ins otherwise (the kernels compile the names regardless).
-    uint32_t cb_ksplit_max_in = cb_ids.max_A;
-    uint32_t cb_ksplit_sum_in = cb_ids.sum_A;
-    uint32_t cb_ksplit_prev_out = cb_ids.out_im_A;
-    uint32_t cb_ksplit_signal = cb_ids.out_im_A;
-    if (ksplit) {
-        cb_ksplit_max_in = allocate_tile_cb(statistics_tiles, max_tile_size, max_df);
-        cb_ksplit_sum_in = allocate_tile_cb(statistics_tiles, sum_tile_size, sum_df);
-        cb_ksplit_prev_out = allocate_tile_cb(out_im_tiles, im_tile_size, im_df);
-        cb_ksplit_signal = allocate_cb(16, 1, tt::DataFormat::Int32);
-    }
 
     const auto reader_cb_compile_time_args = cb_ids.reader_compile_time_args();
     const auto writer_cb_compile_time_args = cb_ids.writer_compile_time_args();
@@ -1957,37 +1916,6 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             });
         }
     }
-
-    uint32_t ksplit_sem_id = 0;
-    uint32_t ksplit_ack_sem_id = 0;
-    if (ksplit) {
-        ksplit_sem_id = static_cast<uint32_t>(desc.semaphores.size());
-        desc.semaphores.push_back(SemaphoreDescriptor{
-            .id = ksplit_sem_id,
-            .core_type = tt::CoreType::WORKER,
-            .core_ranges = core_grid,
-            .initial_value = 0,
-        });
-        ksplit_ack_sem_id = static_cast<uint32_t>(desc.semaphores.size());
-        desc.semaphores.push_back(SemaphoreDescriptor{
-            .id = ksplit_ack_sem_id,
-            .core_type = tt::CoreType::WORKER,
-            .core_ranges = core_grid,
-            .initial_value = 0,
-        });
-    }
-    const KernelDescriptor::NamedCompileTimeArgs ksplit_named_args = {
-        {"ksplit_count", ksplit_count},
-        {"ksplit_sem_id", ksplit_sem_id},
-        {"ksplit_ack_sem_id", ksplit_ack_sem_id},
-        {"cb_ksplit_max_in", cb_ksplit_max_in},
-        {"cb_ksplit_sum_in", cb_ksplit_sum_in},
-        {"cb_ksplit_prev_out", cb_ksplit_prev_out},
-        {"cb_ksplit_signal", cb_ksplit_signal},
-        {"cb_ksplit_max_A", cb_ids.max_A},
-        {"cb_ksplit_sum_A", cb_ids.sum_A},
-        {"cb_ksplit_out_im_A", cb_ids.out_im_A},
-    };
 
     uint32_t num_phases = 1;
     uint32_t read_offset = 0;
@@ -2072,7 +2000,6 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     reader_desc.core_ranges = core_grid;
     reader_desc.compile_time_args = reader_compile_time_args;
-    reader_desc.named_compile_time_args = ksplit_named_args;
     reader_desc.defines = defines;
     reader_desc.config = ReaderConfigDescriptor{};
 
@@ -2082,7 +2009,6 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     writer_desc.core_ranges = core_grid;
     writer_desc.compile_time_args = writer_compile_time_args;
-    writer_desc.named_compile_time_args = ksplit_named_args;
     writer_desc.defines = defines;
     writer_desc.config = WriterConfigDescriptor{};
 
@@ -2091,7 +2017,6 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute_desc.core_ranges = core_grid;
     compute_desc.compile_time_args = compute_compile_time_args;
-    compute_desc.named_compile_time_args = ksplit_named_args;
     compute_desc.defines = defines;
     compute_desc.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
@@ -2167,9 +2092,6 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             reader_args.push_back(chain.prev_seg_count);
             reader_args.push_back(chain.next_seg_global_start);
         }
-        if (ksplit) {
-            reader_args.push_back(i % ksplit_count);
-        }
 
         reader_desc.emplace_runtime_args(core, reader_args);
 
@@ -2193,27 +2115,6 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             writer_args.push_back(static_cast<uint32_t>(chain.next_physical.x));
             writer_args.push_back(static_cast<uint32_t>(chain.next_physical.y));
         }
-        if (ksplit) {
-            // 13: slice; 14..: the reducer core (sender), or the sender cores (reducer), as NoC coordinates
-            const uint32_t slice = i % ksplit_count;
-            const uint32_t unit_first_core = i - slice;
-            writer_args.push_back(slice);
-            auto noc_xy = [&](uint32_t idx) {
-                const CoreCoord phys =
-                    device->worker_core_from_logical_core(CoreCoord{idx % grid_size.x, idx / grid_size.x});
-                writer_args.push_back(static_cast<uint32_t>(phys.x));
-                writer_args.push_back(static_cast<uint32_t>(phys.y));
-            };
-            if (i >= (num_cores / ksplit_count) * ksplit_count) {
-                // idle core past the last unit: no partner cores
-            } else if (slice + 1 < ksplit_count) {
-                noc_xy(unit_first_core + ksplit_count - 1);
-            } else {
-                for (uint32_t s = 0; s + 1 < ksplit_count; ++s) {
-                    noc_xy(unit_first_core + s);
-                }
-            }
-        }
         writer_desc.emplace_runtime_args(core, writer_args);
 
         compute_desc.emplace_runtime_args(
@@ -2223,8 +2124,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
              chunked_q_chunk_offset,                           // 2: phase_1
              0u,                                               // 3: phase_2 chunked offset (unused, num_phases==1)
              global_q_start,                                   // 4
-             global_q_count,                                   // 5
-             ksplit ? i % ksplit_count : 0u});                 // 6: K split slice
+             global_q_count});                                 // 5
     }
 
     desc.kernels.push_back(std::move(reader_desc));

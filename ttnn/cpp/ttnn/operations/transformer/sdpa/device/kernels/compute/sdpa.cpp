@@ -61,9 +61,6 @@ void kernel_main() {
     // Global Q scheduling args follow phase_2 slot.
     const uint32_t global_q_start = get_arg_val<uint32_t>(4);
     const uint32_t global_q_count = get_arg_val<uint32_t>(5);
-    // Chunked K split (see sdpa_standard_v2): this core's slice of its unit's K chunks; the last slice reduces.
-    constexpr uint32_t ksplit_count = get_named_compile_time_arg_val("ksplit_count");
-    const uint32_t ksplit_idx = ksplit_count > 1 ? get_arg_val<uint32_t>(6) : 0;
 
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
     constexpr uint32_t k_chunk_tiles = Sk_chunk_t * DHt;
@@ -182,12 +179,7 @@ void kernel_main() {
             cb_attention_sink,
             use_provided_mask,
             use_windowed_narrowing,
-            cb_windowed_k_range,
-            ksplit_count,
-            get_named_compile_time_arg_val("cb_ksplit_max_in"),
-            get_named_compile_time_arg_val("cb_ksplit_sum_in"),
-            get_named_compile_time_arg_val("cb_ksplit_prev_out"),
-            get_named_compile_time_arg_val("cb_ksplit_signal")>(
+            cb_windowed_k_range>(
             global_q_count,
             k_num_chunks,
             cb_out_im_A,
@@ -201,8 +193,7 @@ void kernel_main() {
             lw_mask,
             q_num_chunks,
             use_zigzag_balancing,
-            kv_reuse_group,
-            ksplit_idx);
+            kv_reuse_group);
     } else {
         // Standard SDPA path (causal, masked, chunked, etc.)
         constexpr bool use_lightweight_causal_mask = is_causal && !use_provided_mask && (sliding_window_size == 0);
