@@ -380,7 +380,7 @@ def _v41_check(name, expected, actual):
         ttnn.to_torch(actual),
         name=name,
         pcc_threshold=PCC,
-        nrmse_threshold=0.03,
+        nrmse_threshold=0.02,
     )
 
 
@@ -427,7 +427,7 @@ def test_v41_checkpoint_handoff(device):
     with safe_open(Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_01.safetensors", framework="pt") as taps:
 
         def rows(key):
-            return taps.get_slice(key)[:32].float()
+            return taps.get_slice(key)[:160].float()  # Five tiles from one 5120-token chunk.
 
         x, pre = rows("x").split([cfg.n * cfg.dim, cfg.n], dim=-1)
         streams, carry = _up(device, x[None, None]), _up(device, pre[None, None])
