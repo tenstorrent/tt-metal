@@ -31,14 +31,17 @@ def anchor(mon, chips):
 
 
 def start(mon, stage, cpf, chips, model):
-    if stage not in ((2, 3) if model == "kimi_k3_1" else (0, 3)):
+    if stage not in ((2, 3) if model == "kimi_k3_1" else (3, 5)):
         return 200000
     try:
         cache = {}
         rows = []
         counts = [0, 0]
 
+        mon.callback_ns = []
+
         def collect(batch):
+            tick = time.perf_counter_ns()
             counts[1] += batch.dropped
             for r in batch.records:
                 ident = r.runtime_id
@@ -54,6 +57,8 @@ def start(mon, stage, cpf, chips, model):
                 op = cache[ident]
                 if op >= 0:
                     rows.append((r.chip_id, r.start_timestamp, r.end_timestamp, r.frequency, ident, op))
+
+            mon.callback_ns.append((tick, time.perf_counter_ns()))
 
         first = anchor(mon, chips)
         handle = ttnn.device.RegisterProgramRealtimeProfilerCallback(collect)
@@ -104,6 +109,7 @@ def save(mon, samples, rank, leg, epoch):
             first=first,
             last=last,
             epoch=epoch,
+            callback_ns=np.array(mon.callback_ns, np.int64),
             total=counts[0],
             dropped=counts[1],
             rec=np.asarray(rows, dtype=np.float64).reshape(-1, 6),

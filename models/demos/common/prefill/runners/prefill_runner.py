@@ -1403,7 +1403,9 @@ def run_request_loop(
         if outbound.activation is not None:
             _forward_shutdown(outbound, rank, d2d_rows, d2d_width, outbound_planes)
 
-    clock = _D2DStageClock(runtime.mesh_device) if D2D_TIMING and num_ranks > 1 else None
+    from models.demos.common.prefill.runners.d2d_observe import Clock
+
+    clock = Clock(runtime.mesh_device) if num_ranks > 1 else None
     _lease_grant_receive(inbound)  # fill: grant the first receive
     while not _shutdown:
         inp = mtp_tokens = None
@@ -1493,6 +1495,8 @@ def run_request_loop(
             _lease_grant_receive(inbound)  # nothing was sent, so only the next receive is granted
             continue
         try:
+            if clock is not None:
+                clock.mark("submit")
             t = _compute_and_send(
                 runtime,
                 kv_caches,
@@ -1517,6 +1521,8 @@ def run_request_loop(
             _lease_reclaim(D2DBoundary(), outbound)
             forward_shutdown()
             raise
+        if clock is not None:
+            clock.mark("sent")
         _lease_grant_receive(inbound)
         for chunk in meta["chunks"]:
             if not chunk.is_empty:

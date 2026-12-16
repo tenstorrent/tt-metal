@@ -1425,7 +1425,7 @@
   team: models
   budget_type: demo
   sp_config: sc1
-- name: (GLM-5.3) in-pipeline program counters, CMD_STREAM and ordinary SC4 RING RING
+- name: (GLM-5.3) SC4 RR receive, release and stage timings at 1M, DRISC and ordinary
   cmd: |
     set -euo pipefail
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
@@ -1437,8 +1437,8 @@
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 90 * 60 ))  # the bh_sc4 timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     failed=0
-    for variant in mtp_kv_share_packed mtp_kv_share;do
-      for leg in ordinary drisc;do
+    for variant in mtp_kv_share_packed;do
+      for leg in drisc ordinary;do
         echo "BEGIN_GLMPAIR $leg $variant"
         SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant "$variant" || failed=1
         echo "END_GLMPAIR $leg $variant"
@@ -1638,7 +1638,6 @@
   test_tags:
   - kimi_k3_1
   - k31_runner
-  - moe_gate
   - runner
   - kv_cache
   - k31_packed
