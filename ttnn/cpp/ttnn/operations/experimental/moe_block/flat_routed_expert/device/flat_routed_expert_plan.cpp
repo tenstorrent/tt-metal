@@ -781,7 +781,10 @@ FlatRoutedExpertPlan make_plan(
         stream_mb.bounce_bytes);
     std::vector<std::vector<uint32_t>> per_slot(n_slots);
     std::vector<bool> placed(gu_all.size(), false);
-    if (p.gate_up_drisc_stream) {
+    // Diagnostic. Each process builds one plan with the requested reader and assignment.
+    const auto* seating = std::getenv("FLAT_SEAT_ASSIGNMENT");
+    const bool by_seat = seating == nullptr ? p.gate_up_drisc_stream : std::atoi(seating) != 0;
+    if (by_seat) {
         // Place GU cores onto the 2 * n_slots DRISC service seats (seat = 2*bank + noc), sorted by exact NoC hops
         // from each seat's DRISC tile (NOC0 for Seat 0, NOC1 for Seat 1) + min-max mean-hop swaps.
         const uint32_t n_seats = 2 * n_slots;
@@ -977,6 +980,13 @@ FlatRoutedExpertPlan make_plan(
         }
     }
 
+    if (seating != nullptr) {
+        std::string mapping;
+        for (const auto& core : p.gate_up_cores) {
+            mapping += " " + std::to_string(core.x) + "," + std::to_string(core.y);
+        }
+        log_info(tt::LogOp, "GU_MAPPING reader={} seats={} cores:{}", p.gate_up_drisc_stream, by_seat, mapping);
+    }
     // ---- arena (per-role layout, 2 KB aligned) ----
     p.x_ring_offset = al(p.gate_up_weight_ring_blocks * p.weight_block_tiles * p.weight_tile_bytes);
     p.h_local_offset =
