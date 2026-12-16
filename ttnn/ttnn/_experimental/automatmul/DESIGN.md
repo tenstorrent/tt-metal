@@ -7830,6 +7830,23 @@ on the 547-config set (stamped mean / rms of log(priced / measured)).
   - What 162 stood in for (§4 PRV-1, open): a door's slots held longer while its responses wait on a shared response
     link (the row-11 two-door link, round 12), which the closed form does not price; the il picks are now 7.8 % under.
 
+- **Device checks of the PRV pick moves** (Galaxy exabox 285764, bh-glx-110-a09u14 chip 0x3ffb, trees OLD d17b0c666f7 /
+  NEW d37d9a06c9c, each side's _ttnncpp.so checked; QB2 285852, p03t06 d0; sustained us, a / b; data
+  `fp_model/prv/device/out_285764`, `out_285852`; a / b spread 0.00-0.04 %, 0.2-0.6 % on q27_down prep's control):
+
+  | move | old | new | new / old | tt | verdict |
+  |---|---|---|---|---|---|
+  | PRV-6 glx q27_down_p4k inplace (chunks 6/14 -> 4/14) | 650.04 / 650.11 | 648.11 / 648.03 | 0.9969 | 870.1 | passes |
+  | PRV-6 glx q27_gateup_p4k prep (8/12 1x4 -> 4/14 1x2 tr) | 1286.02 / 1285.97 | 1285.73 / 1285.56 | 0.9997 | 1881.3 | passes (tie) |
+  | PRV-10 glx il_head 27/1 1x3 -> 18/1 1x2 (forced, NEW tree) | 725.58 / 725.74 | 721.52 / 721.64 | 0.9944 | ~750 (272081) | passes |
+  | PRV-10 qb2 q27_inproj_p128 4/8 -> 3/20 1x3 pad | 53.03 / 53.02 | 48.74 / 48.74 | 0.919 | 62.87 | passes |
+  | PRV-10 qb2 d1-d3 4/8 -> 2/32 (measured on d0 only) | 53.03 | 49.66 / 49.66 | 0.936 | 62.87 | supporting; d1-d3 arm staged |
+  | PRV-10 glx q27_inproj_p128 2/20 -> 2/32 | 54.72 / 54.70 | 55.10 / 55.11 | **1.0073** | - | **fails** (+0.7 %, at a 0.8 % higher clock) |
+  | NWT-1 glx trb_m1024 4/4/16 1x4 -> 3/5/16 1x1 tr (forced) | 177.60 / 177.60 | 168.46 / 168.48 | 0.9486 | - | passes |
+
+  Controls (same config both trees): q27_down prep 0.9984, q27_gateup inplace 1.0004. PRV-10 does not land while the
+  Galaxy q27_inproj move is slower: by the landing rule the next step is PRV-1's closed form (§4), then a re-check,
+  not 162.
 - **PRV-5, the BANDS bias read (cost_bands_sim.cpp closed chains).** astream_out reads an output core's w bias tiles
   from DRAM and waits on their barrier before its activation stream (NAT). The closed form now starts the sender's
   first issue after w page issues + PAGE_NOC's loaded first response + (w - 1) landings (DRAM input; L1 input stays
