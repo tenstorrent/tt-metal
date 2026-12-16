@@ -23,7 +23,6 @@ from dcp_oracle import (
     WRONG_LENGTH_RNG,
     Loader,
     advance_generators,
-    fake_context,
     generator_states,
     host_draws,
     perturb_generators,
@@ -46,7 +45,6 @@ from ttml.distributed_checkpointing._train_state import (
     read_train_state,
     restore_rng,
     restore_train_state,
-    this_position,
     warn_other_group_size,
     warn_unread_train_state,
 )
@@ -119,19 +117,10 @@ def test_generator_without_stored_state_warns(monkeypatch):
     assert restored == ["rng.ttml", "rng.python", "rng.numpy", "rng.ttml_init"]
 
 
-def test_capture_and_restore_default_to_this_process_position(monkeypatch, expect_error):
-    """Without a position, both take this process's position as save and load number it without ranks=: its rank in
-    its current context (0 without a distributed context, here 3 under a faked one, so a default hard-coded to 0
-    fails), never its MPI world rank, 7 here, which differs in a split launch. A negative position is refused, and so is
-    one that is not an integer, rather than truncated."""
-    assert this_position() == 0 and list(capture_rng()["ranks"]) == ["0"]
-    fake_context(monkeypatch, 3, 5, world_rank=7)
-    assert this_position() == 3
-    state = capture_rng()
-    assert list(state["ranks"]) == ["3"]
-    assert restore_rng(state)[0] == "rng.ttml"
-    with pytest.warns(UserWarning, match=r"no RNG state for position 3 \(it has positions \['0'\]\)"):
-        assert restore_rng(capture_rng(position=0)) == []
+def test_a_position_that_is_negative_or_not_an_integer_is_refused(expect_error):
+    """capture_rng and restore_rng take the rank's position in its group: a negative one is refused, and so is one
+    that is not an integer, rather than truncated."""
+    state = capture_rng(position=0)
     for call in (lambda: capture_rng(position=-1), lambda: restore_rng(state, position=-1)):
         with expect_error(ValueError, r"^position -1 is not a rank's position in its group: positions start at 0$"):
             call()

@@ -70,7 +70,7 @@ from ._index import find_latest, is_complete, read_index, step_dir_name
 from ._index import read_user_header as read_header
 from ._load import LoadResult, load
 from ._save import SaveResult, save
-from ._train_state import capture_rng, read_train_state, restore_rng
+from ._train_state import read_train_state
 
 
 __all__ = [
@@ -91,7 +91,6 @@ __all__ = [
     "VersionError",
     "assign_canonical",
     "canonical_parameters",
-    "capture_rng",
     "find_latest",
     "is_complete",
     "iter_canonical",
@@ -99,7 +98,6 @@ __all__ = [
     "read_header",
     "read_index",
     "read_train_state",
-    "restore_rng",
     "save",
     "step_dir_name",
 ]
