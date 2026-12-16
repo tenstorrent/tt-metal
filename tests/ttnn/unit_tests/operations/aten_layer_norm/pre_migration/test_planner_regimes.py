@@ -12,6 +12,12 @@ tiles, the 110-core grid of a p150b):
 - whole rows, formerly split: 4 x tile-rows >= wt with tile-rows <= cores / 2 (Whisper's encoder, BERT);
 - whole rows: tile-rows > cores / 2, or wt < 16;
 - wide: rows no single core holds (the exact split's wide groups; not affected by the limit).
+- wide, many tile-rows: the wide groups with more tile-rows per core than one block holds, the width split unevenly
+  (the last member's slice narrower: 5120 = 54 / 54 / 52 tiles). Before 2026-12-16 the last member streamed its
+  narrower rows through a ring sized for the wider slice: its reader ran past the input CB (into the CBs above it, then
+  past L1) while its compute read from the wrapped pointer -- NaN / inf / 1e19 outputs and device hangs
+  (aten_layer_norm_program_factory.cpp: such a core now gets a ring of its own rows). Wan2.2's DiT norm3 is
+  [1, 7800, 5120].
 """
 
 import pytest
@@ -46,6 +52,17 @@ REGIME_CASES = [
     pytest.param((60, 25, 1280), 1, BF16, "weight", False, id="whole_60x25x1280"),  # 60 / 40: > cores / 2
     # wide
     pytest.param((2, 32, 16384), 1, BF16, "weight_bias", True, id="wide_2x32x16384"),  # 2 / 512
+    # wide, many tile-rows; comment: tile-rows / wt, slice / last slice (tiles), tile-rows per core / block height
+    pytest.param((1, 7800, 5120), 1, BF16, "weight_bias", False, id="rows_wan_1x7800x5120"),  # 244/160 54/52 7/5
+    pytest.param((1, 2228, 5120), 1, FP32, "weight_bias", True, id="rows_1x2228x5120_fp32"),  # 70/160 54/52 2/1
+    pytest.param((1, 9548, 5120), 1, FP32, "weight_bias", False, id="rows_1x9548x5120_fp32"),  # 299/160 54/52 9/1
+    pytest.param((1, 4424, 4096), 1, FP32, "weight_bias", True, id="rows_1x4424x4096_fp32"),  # 139/128 43/42 4/3
+    pytest.param((1, 5400, 4096), 1, FP32, "weight", False, id="rows_1x5400x4096_fp32_w"),  # 169/128 43/42 5/4
+    pytest.param((1, 7800, 8192), 1, FP32, "none", True, id="rows_1x7800x8192_fp32_none"),  # 244/256 86/84 7/2
+    pytest.param((1, 6132, 8192), 1, BF16, "weight", False, id="rows_1x6132x8192_w"),  # 192/256 52/48 9/7
+    pytest.param((1, 7000, 5000), 1, FP32, "weight_bias", False, id="rows_1x7000x5000_w_pad"),  # 219/157 32/29 10/4
+    pytest.param((4, 1950, 5120), 1, BF16, "weight_bias", True, id="rows_4x1950x5120_h_pad"),  # 244/160 54/52 7/5
+    pytest.param((3, 2600, 5120), 1, FP32, "bias", False, id="rows_3x2600x5120_fp32_b"),  # 246/160 54/52 7/2
 ]
 
 

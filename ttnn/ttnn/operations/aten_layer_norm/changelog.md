@@ -636,3 +636,24 @@
   for 24 whole), hence the strict limit.
 - Tests: `tests/ttnn/unit_tests/operations/aten_layer_norm/pre_migration/test_planner_regimes.py` (golden cases by
   regime: split, whole rows formerly split, whole rows, wide; float64 reference, DEFAULT_TOLERANCES, padding zeros).
+
+## Fix 1 — wide rows over many tile-rows: the last member's input ring (2026-12-16, ln-fix)
+- Symptom: with rows too wide for one core (the exact width split's wide groups) over thousands of tile-rows, outputs
+  NaN / inf / ~1e19 or quietly wrong, and device hangs (Wan2.2's DiT norm3 [1, 7800, 5120] bfloat16 + weight + bias;
+  [1, rows, 5120] float32 + weight + bias at 2228, 2960, ..., 37800 rows; widths 4096 / 8192 alike, 8192 float32
+  even without weight / bias). Handover: torch-tt-ops poc_runs/mc_snippets/checks/ln_handover.md.
+- Cause: cb::INPUT_TILES was `block_height * block_width_tiles` pages on every core. When the width does not divide
+  evenly by the group (160 tiles over 3: 54 / 54 / 52), the group's last member streams rows of `split_last_tiles`
+  pages through that ring. The reader lands each tile-row contiguously from the write pointer and `cb_push_back` wraps
+  only on an exact hit of the ring's end, while compute's `pop_front` wraps on `>=`: once a core holds more tile-rows
+  than one block (block_height < tile-rows per core, the L1 budget's doing at these widths), a row straddles the end,
+  the reader writes on past the CB (the mask, partial, gather, output, packed affine, weight and bias CBs above it,
+  then past L1) and compute reads from the wrapped pointer. One tile-row per core (every few-row split: CLIP, Whisper
+  decode) or rows that fit one block never wrap: those plans were right. Carried over from the engine's Python
+  descriptor (`_build_row_resident`: one `CB_INPUT_TILES` of `block_height * block_width_tiles` over the split's
+  cores).
+- Fix (`aten_layer_norm_program_factory.cpp`): a core whose rows do not tile the shared ring and that streams past its
+  end gets a ring of `block_height` of its own rows (`input_ring_pages(width_tiles)`), on its own cores; the rings go
+  behind every other CB, so those keep one address on all the split's cores (the writer's exchange writes into the
+  peers' cb_gather at its own address) whatever order the CB allocator meets rings of different sizes in. Every other
+  plan builds exactly the program it built before (same CBs, same order).

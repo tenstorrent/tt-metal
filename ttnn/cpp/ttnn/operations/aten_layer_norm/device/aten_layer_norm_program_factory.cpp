@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -112,9 +113,44 @@ ProgramDescriptor AtenLayerNormProgramFactory::create_descriptor(
 
     ProgramDescriptor desc;
 
+    // ---- cb::INPUT_TILES: block_height tile-rows of block_width_tiles; a core of narrower rows may need its own ----
+    // The reader lands a tile-row as one contiguous run of pages from the write pointer and compute reads it by
+    // index from the read pointer, a row at a time; the reader's pointer wraps only when a push lands exactly on the
+    // ring's end (compute's wraps on >=). A core whose rows do not tile its ring must therefore never reach the end.
+    // The exact width split's last member holds split_last_tiles < block_width_tiles tiles of each row when the
+    // width does not divide evenly: once its tile-rows outgrow the ring of block_height * block_width_tiles pages (a
+    // core of more tile-rows than one block, e.g. 5120 wide split 54 / 54 / 52 over thousands of rows), a row
+    // straddles the end, the reader writes on past the CB (into the CBs above it, then past L1) while compute reads
+    // from the wrapped pointer: garbage outputs and device hangs. Such a core gets a ring of block_height of its own
+    // rows; every other core (one tile-row per core, or rows that tile the ring) keeps the shared ring as it was.
+    const auto input_ring_pages = [&](uint32_t width_tiles) {
+        return detail::kInputDepthBlocks * plan.block_height * width_tiles;
+    };
+    const uint32_t shared_ring_pages = input_ring_pages(plan.block_width_tiles);
+    const auto streams_past_shared_ring = [&](uint32_t width_tiles) {
+        return shared_ring_pages % width_tiles != 0 && plan.max_core_tile_rows * width_tiles > shared_ring_pages;
+    };
+    std::map<uint32_t, std::vector<CoreCoord>> own_ring_cores;  // a narrower row width (tiles) -> its cores
+    std::vector<CoreCoord> shared_ring_cores;
+    for (const detail::KernelVariant& v : plan.variants) {
+        TT_FATAL(
+            v.width_tiles >= 1 && v.width_tiles <= plan.block_width_tiles && plan.block_height >= 1,
+            "aten_layer_norm: a core row of {} tiles in a plan of {} x {} tile blocks",
+            v.width_tiles,
+            plan.block_height,
+            plan.block_width_tiles);
+        std::vector<CoreCoord>& ring_cores =
+            streams_past_shared_ring(v.width_tiles) ? own_ring_cores[v.width_tiles] : shared_ring_cores;
+        for (const uint32_t i : v.core_indices) {
+            ring_cores.push_back(plan.cores[i].core);
+        }
+    }
+    const bool one_input_ring = own_ring_cores.empty();
+
     // ---- circular buffers (the Python's order) ----
-    desc.cbs.push_back(
-        make_cb(cb::INPUT_TILES, dtype, detail::kInputDepthBlocks * plan.block_height * plan.block_width_tiles, cores));
+    if (one_input_ring) {
+        desc.cbs.push_back(make_cb(cb::INPUT_TILES, dtype, shared_ring_pages, cores));
+    }
     desc.cbs.push_back(make_cb(cb::REDUCE_MASK, dtype, 1, cores));
     if (split_rows) {
         desc.cbs.push_back(make_cb(cb::PARTIAL, DataType::FLOAT32, detail::kExactSplitPartialPages, cores));
@@ -138,6 +174,20 @@ ProgramDescriptor AtenLayerNormProgramFactory::create_descriptor(
     }
     if (has_bias) {
         desc.cbs.push_back(make_cb(cb::BIAS, bias->dtype(), plan.block_width_tiles, cores));
+    }
+    if (!one_input_ring) {
+        // Rings of different sizes on disjoint cores, behind every CB above: those keep their one address on all the
+        // split's cores (the writer's exchange writes into the peers' cb_gather at its own cb_gather address), and the
+        // rings start at the same address everywhere, whatever order the allocator meets them in.
+        const auto ranges_of = [](const std::vector<CoreCoord>& ring_cores) {
+            return CoreRangeSet(ttsl::Span<const CoreCoord>(ring_cores)).merge_ranges();
+        };
+        if (!shared_ring_cores.empty()) {
+            desc.cbs.push_back(make_cb(cb::INPUT_TILES, dtype, shared_ring_pages, ranges_of(shared_ring_cores)));
+        }
+        for (const auto& [width_tiles, ring_cores] : own_ring_cores) {
+            desc.cbs.push_back(make_cb(cb::INPUT_TILES, dtype, input_ring_pages(width_tiles), ranges_of(ring_cores)));
+        }
     }
 
     // ---- semaphores: read waves, then the split's exchange counter, then the affine multicast ----
