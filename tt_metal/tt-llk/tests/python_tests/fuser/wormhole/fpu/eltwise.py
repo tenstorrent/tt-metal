@@ -11,7 +11,7 @@ from fuser.fuser_config import GlobalConfig
 from fuser.golden.fpu.eltwise import eltwise_accumulate_golden, eltwise_golden
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
-from helpers.llk_params import MathOperation
+from helpers.llk_params import AccToDest, EltwiseBinaryReuseDestType, MathOperation
 
 
 class EltwiseFpu(Fpu):
@@ -49,9 +49,9 @@ class EltwiseFpu(Fpu):
         broadcast_type = compute_unit.broadcast_type.cpp_enum_value
         reuse_dest = compute_unit.reuse_dest.cpp_enum_value
         acc_to_dest = compute_unit.acc_to_dest.cpp_enum_value
-        if compute_unit.reuse_dest.value != "NONE":
+        if compute_unit.reuse_dest != EltwiseBinaryReuseDestType.NONE:
             # acc_to_dest only steers the unpacker when Dst is a source
-            acc_to_dest = "false"
+            acc_to_dest = AccToDest.No.cpp_enum_value
 
         return (
             f"// Operation {stage}: Eltwise {op} FPU\n"

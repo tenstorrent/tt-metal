@@ -59,6 +59,8 @@ from fuser.validator import (
     require_src_a_tiles,
 )
 from helpers.llk_params import (
+    AccToDest,
+    BroadcastType,
     MathOperation,
     ReduceDimension,
     Tilize,
@@ -187,11 +189,12 @@ _block_max_16x32_no_dest_acc = reject(
     "16x32 reduce_block_max_row is not supported with dest_acc",
 )
 _datacopy_acc_needs_broadcast = reject(
-    lambda s, a, b: s.acc_to_dest.value and s.broadcast_type.value == "NONE",
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes
+    and s.broadcast_type == BroadcastType.None_,
     "Datacopy acc_to_dest needs a broadcast: the math datacopy accumulates only for B2D broadcasts",
 )
 _transpose_dest_16b_needs_faces = reject(
-    lambda s, a, b: not s._dest_acc and not s.transpose_faces.value,
+    lambda s, a, b: not s._dest_acc and s.transpose_faces == Transpose.No,
     "TransposeDest of a 16-bit Dst always transposes the faces too: set transpose_faces",
 )
 
