@@ -231,17 +231,22 @@ QK_V = 8
 
 
 def qkv_heads_norm_rope(qkv: ttnn.Tensor, heads: int, r0: int, wq: ttnn.Tensor, wk: ttnn.Tensor, cos: ttnn.Tensor,
-                        sin_s: ttnn.Tensor, *, eps: float, half: int) -> list[ttnn.Tensor]:  # fmt: skip
-    """nlp_create_qkv_heads(qkv, heads, heads) -> q, k, v [1, H, R, 128]; q / k = qk_norm_rope(q, k, ...);
-    then each sliced to the row segments [0, r0) and [r0, R) (r0 = R: one segment) as one op. qkv [1, 1, R, 3 H 128]
-    bf16 -> [q_0, k_0, v_0] (+ [q_1, k_1, v_1]) bf16 [1, H, R_s, 128]; the same values (qk_norm_rope's compute kernel).
+                        sin_s: ttnn.Tensor, *, eps: float, half: int,
+                        kv_heads: int | None = None) -> list[ttnn.Tensor]:  # fmt: skip
+    """nlp_create_qkv_heads(qkv, heads, kv_heads) -> q [1, H, R, 128], k, v [1, Hk, R, 128] (kv_heads: H by
+    default); q / k = qk_norm_rope(q, k, ...); then each sliced to the row segments [0, r0) and [r0, R) (r0 = R: one
+    segment) as one op. qkv [1, 1, R, (H + 2 Hk) 128] bf16 -> [q_0, k_0, v_0] (+ [q_1, k_1, v_1]) bf16; the same values
+    (qk_norm_rope's compute kernel).
     """
     for t in (wq, wk, cos, sin_s):
         assert _ok(t, ttnn.float32), (t.dtype, t.layout)
     assert _ok(qkv, ttnn.bfloat16), (qkv.dtype, qkv.layout)
     D = 4 * TILE
     R = qkv.padded_shape[-2]
-    assert list(qkv.padded_shape) == [1, 1, R, 3 * heads * D] and qkv.shape[-1] == 3 * heads * D, qkv.shape
+    hk = kv_heads or heads
+    assert heads % hk == 0, (heads, hk)
+    width = (heads + 2 * hk) * D
+    assert list(qkv.padded_shape) == [1, 1, R, width] and qkv.shape[-1] == width, qkv.shape
     assert qkv.shape[-2] == R and R % TILE == 0 and r0 % TILE == 0 and 0 < r0 <= R, (qkv.shape, r0)
     assert half > 0 and half % 16 == 0 and 2 * half <= D, half
     assert list(cos.padded_shape)[-2:] == [R, D] and list(sin_s.padded_shape) == list(cos.padded_shape)
@@ -251,20 +256,22 @@ def qkv_heads_norm_rope(qkv: ttnn.Tensor, heads: int, r0: int, wq: ttnn.Tensor, 
     device = qkv.device()
     mc = qkv.memory_config()
     segs = [(0, r0)] + ([(r0, R)] if r0 < R else [])
-    outs = [[ttnn.allocate_tensor_on_device(ttnn.Shape([1, heads, b - a, D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
-                                            mc) for _ in range(3)] for a, b in segs]  # fmt: skip
+    outs = [[ttnn.allocate_tensor_on_device(ttnn.Shape([1, h, b - a, D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mc)
+             for h in (heads, hk, hk)] for a, b in segs]  # fmt: skip
     q0, k0, v0 = outs[0]
     q1, k1, v1 = outs[-1]  # one segment: the same tensors (never addressed: r < R0T always)
     io = [qkv, wq, wk, cos, sin_s] + [t for o in outs for t in o]
-    key = ("qkh", id(device), rt, r0t, heads, half, f32_bits(eps)) + tuple(
+    key = ("qkh", id(device), rt, r0t, heads, hk, half, f32_bits(eps)) + tuple(
         t.memory_config().buffer_type for t in io[:6]
     )
     hit = _PROGRAMS.get(key)
     if hit is None:
         grid = device.compute_with_storage_grid_size()
-        total = 2 * ut
+        total = ut + hk * rt
         _, cores = _plan(total, grid)
-        wd = _work_defines(total, grid) + [("V_TOTAL", str(ut)), ("QK_RMAJ", "1"), ("QK_RTM", str(rt))]
+        wd = _work_defines(total, grid) + [("V_TOTAL", str(hk * rt)), ("QK_RMAJ", "1"), ("QK_RTM", str(rt))]
+        if hk != heads:
+            wd.append(("QK_HK", str(hk)))
         f = lambda i, n: _cb(cores, i, n, ttnn.float32, F32_TILE)  # noqa: E731
         cbs = [_cb(cores, QK_X, 8, ttnn.bfloat16, BF16_TILE), f(QK_CS, 16), f(QK_W, 8), f(QK_RS, 1), f(QK_N, 4),
                f(QK_NR, 4), f(QK_ROT, 4), f(QK_Z, 1), _cb(cores, QK_V, 4, ttnn.bfloat16, BF16_TILE),

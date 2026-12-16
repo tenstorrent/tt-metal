@@ -28,7 +28,7 @@ import ttnn
 from ....layers.module import Module, ModuleList
 from ....utils import tensor
 from .eltwise_kernel import mask_kcat, norm_apply, patch_row_blocks, row_sumsq
-from .layer_kernels import gate_mul_g, qk_norm_rope, swiglu7
+from .layer_kernels import gate_mul_gseg, qkv_heads_norm_rope, swiglu7
 from .layers_magi2 import (
     TILE,
     MagiLinear,
@@ -228,23 +228,25 @@ class RefinerAttention(Module):
         return q.derived_weight("qkv gate", lambda w: ttnn.concat([q.modality_weight(VIDEO),
                                                                    g.modality_weight(VIDEO)], dim=-1))  # fmt: skip
 
-    def forward(self, q_h, k_h, v_h, seq: RefinerSequence) -> ttnn.Tensor:
-        """q_h [1, hq, R, D], k_h / v_h [1, hkv, R, D] bf16 (raw projections, this device's heads, its shard's rows)
-        -> attention [1, hq, R, D] bf16: q / k norm + RoPE, window attention."""
+    def forward(self, qkv: ttnn.Tensor, seq: RefinerSequence) -> ttnn.Tensor:
+        """qkv [1, 1, R, (hq + 2 hkv) D] bf16 (the raw projections of this device's heads, its shard's rows) ->
+        attention [1, hq, R, D] bf16: the heads split with q / k norm + RoPE in one op, window attention."""
         rope = seq.rope
-        q, k = qk_norm_rope(q_h, k_h, _video_bcast(self.q_norm), _video_bcast(self.k_norm), rope.cos, rope.sin_s,
-                            eps=self.q_norm.eps, half=rope.half)  # fmt: skip
+        q, k, v = qkv_heads_norm_rope(qkv, self.hq, qkv.shape[-2], _video_bcast(self.q_norm), _video_bcast(self.k_norm),
+                                      rope.cos, rope.sin_s, eps=self.q_norm.eps, half=rope.half,
+                                      kv_heads=self.hkv)  # fmt: skip
         if self.num_modality > 1:  # the text blocks' rows again with each row's modality weight
-            for norm, x, y in ((self.q_norm, q_h, q), (self.k_norm, k_h, k)):
-                xt = _text_part(x, seq)
-                xn = norm.exact(xt, seq.text_masks)
-                ttnn.deallocate(xt)
+            part = _text_part(qkv, seq)
+            raw = ttnn.experimental.nlp_create_qkv_heads(part, num_heads=self.hq, num_kv_heads=self.hkv,
+                                                         transpose_k_heads=False)  # fmt: skip
+            ttnn.deallocate(part)
+            for norm, x, y in ((self.q_norm, raw[0], q), (self.k_norm, raw[1], k)):
+                xn = norm.exact(x, seq.text_masks)
                 yt = seq.text_rope.apply(xn)
                 ttnn.deallocate(xn)
                 _patch_text_heads(y, yt, seq)
-        ttnn.deallocate(q_h)
-        ttnn.deallocate(k_h)
-        v = v_h
+            for t in raw:
+                ttnn.deallocate(t)
         if self.kv8:
             k8, v8 = ttnn.typecast(k, ttnn.bfloat8_b), ttnn.typecast(v, ttnn.bfloat8_b)
             ttnn.deallocate(k)
@@ -336,15 +338,12 @@ class RefinerLayer(Module):
             _col_text(lg, g, xt, seq)
             ttnn.deallocate(xt)
         ttnn.deallocate(xn)
-        q_h, k_h, v_h = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=att.hq, num_kv_heads=att.hkv,
-                                                               transpose_k_heads=False)  # fmt: skip
+        o_h = att(qkv, seq)
         ttnn.deallocate(qkv)
-        o_h = att(q_h, k_h, v_h, seq)
-        out = ttnn.experimental.nlp_concat_heads(o_h)
-        ttnn.deallocate(o_h)
-        gated = gate_mul_g(out, g, HEAD_DIM // TILE)  # bf16(out * sigmoid(the row's gate of each head))
+        # bf16(the heads side by side * sigmoid(the row's gate of each head)), one op
+        gated = gate_mul_gseg([o_h], g, HEAD_DIM // TILE)
         ttnn.deallocate(g)
-        ttnn.deallocate(out)
+        ttnn.deallocate(o_h)
         out = _row_parallel(att.linear_proj, gated, seq)
         ttnn.deallocate(gated)
         return out
@@ -577,6 +576,14 @@ class Magi2RefinerTransformer(Module):
 
     def forward(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> torch.Tensor:
         """video_tokens [T*H*W, 48] host fp32 in raster (t, h, w) order -> velocity [T*H*W, 48] fp32 on host."""
+        out = self.velocity(seq, text_rows, video_tokens)
+        v = seq.download_video(out, 48)
+        ttnn.deallocate(out)
+        return v
+
+    def velocity(self, seq: RefinerSequence, text_rows: ttnn.Tensor, video_tokens: torch.Tensor) -> ttnn.Tensor:
+        """`forward` without the download: the velocity's row-split device rows (`seq.download_video` reads them), so
+        the device can run the next forward while the host waits for this one's."""
         v = self.pre_adapter.video_embedder(seq.upload_video(video_tokens, self.pre_adapter.channels[0]),
                                             dtype=ttnn.float32)  # fmt: skip
         lay = self.layout
@@ -592,4 +599,6 @@ class Magi2RefinerTransformer(Module):
         ttnn.deallocate(h)
         h = lay.rows_local(cols)
         ttnn.deallocate(cols)
-        return seq.download_video(self.post_adapter(h, seq.masks), 48)
+        out = self.post_adapter(h, seq.masks)
+        ttnn.deallocate(h)
+        return out

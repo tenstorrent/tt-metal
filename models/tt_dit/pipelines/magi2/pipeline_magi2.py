@@ -379,7 +379,11 @@ class Magi2Pipeline:
             t0 = time.time()
             for i, t in enumerate(sched.timesteps):
                 tokens = x[0].permute(1, 2, 3, 0).reshape(-1, z)
-                vc, vu = (model(s, r, tokens) for s, r in zip(seqs, text_rows))
+                # both forwards queued before the first download: no host round trip between them on the device
+                outs = [model.velocity(s, r, tokens) for s, r in zip(seqs, text_rows)]
+                vc, vu = (s.download_video(o, z) for s, o in zip(seqs, outs))
+                for o in outs:
+                    ttnn.deallocate(o)
                 v = vu + rc.video_guidance * (vc - vu)
                 v = v.reshape(*thw, z).permute(3, 0, 1, 2).unsqueeze(0)
                 x = sched.step(v, t, x, return_dict=False)[0]

@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // layer_kernels.qkv_heads_norm_rope: reader_qk_norm_rope.cpp reading q / k straight from the qkv matmul's output
-// [1, 1, R, 3 * H * 128] (q heads, k heads, v heads; what nlp_create_qkv_heads splits) instead of the head split
-// [1, H, R, 128] tensors. Unit u: u < UT q, else k; ur = head * RT + r (RT = R / 32 = RTM): qkv page
-// r * 12 H + (is_k ? 4 H : 0) + 4 head + c. The same tiles in the same order to the compute kernel (bit-identical).
-// v: this reader also copies the v head tiles (DRAM -> L1 -> DRAM, no compute) into the per-segment v outputs
-// [1, H, R_s, 128] (segment s = CFG sequence s: rows [0, R0T) and [R0T, RT) in row tiles), its share of the
-// H * RT v units dealt like the q / k units (V_TOTAL over the same MHC_NCORES cores), interleaved with them.
+// [1, 1, R, (H + 2 Hk) * 128] (q heads, k heads, v heads; what nlp_create_qkv_heads splits; QK_HK = Hk k / v heads,
+// H by default) instead of the head split [1, H, R, 128] tensors. Unit u: u < UT q, else k; ur = head * RT + r
+// (RT = R / 32 = RTM): qkv page r * 4 (H + 2 Hk) + (is_k ? 4 H : 0) + 4 head + c. The same tiles in the same order to
+// the compute kernel (bit-identical). v: this reader also copies the v head tiles (DRAM -> L1 -> DRAM, no compute)
+// into the per-segment v outputs [1, Hk, R_s, 128] (segment s = CFG sequence s: rows [0, R0T) and [R0T, RT) in row
+// tiles), its share of the Hk * RT v units dealt like the q / k units (V_TOTAL over the same MHC_NCORES cores),
+// interleaved with them.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -43,8 +44,12 @@ void kernel_main() {
     constexpr auto v0_args = TensorAccessorArgs<sin_args.next_compile_time_args_offset()>();
     constexpr auto v1_args = TensorAccessorArgs<v0_args.next_compile_time_args_offset()>();
     constexpr uint32_t DT = 4, FP = 4096, BP = 2048, FACE = 1024;
-    constexpr uint32_t HH = UT / RTM;          // local heads
-    constexpr uint32_t ROW_PAGES = 3 * HH * DT;  // qkv pages per row tile
+    constexpr uint32_t HH = UT / RTM;  // local q heads
+#ifndef QK_HK
+#define QK_HK HH
+#endif
+    constexpr uint32_t HK = QK_HK;                     // local k / v heads
+    constexpr uint32_t ROW_PAGES = (HH + 2 * HK) * DT;  // qkv pages per row tile
     constexpr uint32_t R1T = RTM - R0T;
 
     const uint32_t core_i = core_index();
@@ -87,7 +92,7 @@ void kernel_main() {
         for (; v_done < target; ++v_done) {
             const uint32_t j = vstart + v_done;
             const uint32_t head = j / RTM, r = j - head * RTM;
-            const uint32_t src = r * ROW_PAGES + 2 * HH * DT + head * DT;
+            const uint32_t src = r * ROW_PAGES + (HH + HK) * DT + head * DT;
             for (uint32_t c = 0; c < DT; ++c) {
                 noc_async_read_page(src + c, s_qkv, v_l1 + c * BP);
             }
@@ -104,7 +109,7 @@ void kernel_main() {
     };
 
     auto unit_of = [&](uint32_t idx) -> uint32_t {
-        const uint32_t r = idx / (2 * HH), rem = idx - r * (2 * HH);
+        const uint32_t r = idx / (HH + HK), rem = idx - r * (HH + HK);
         return (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * RTM + r;
     };
     uint32_t prev_tr = 0xFFFFFFFFu, prev_cs = 0;

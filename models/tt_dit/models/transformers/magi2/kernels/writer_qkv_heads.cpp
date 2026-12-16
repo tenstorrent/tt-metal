@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // layer_kernels.qkv_heads_norm_rope writer (writer_qk_norm_rope.cpp with per-segment outputs): unit u (u < UT q,
-// else k; ur = head * RT + r) -> q_s / k_s [1, H, R_s, 128] of segment s (rows [0, R0T) and [R0T, RT) in row tiles),
+// else k; ur = head * RT + r) -> q_s [1, H, R_s, 128] / k_s [1, Hk, R_s, 128] of segment s (rows [0, R0T) and [R0T, RT) in row tiles),
 // page (head * R_sT + r - r_s) * 4 + c.
 
 #include "api/dataflow/dataflow_api.h"
@@ -27,6 +27,10 @@ void kernel_main() {
     constexpr auto k1_args = TensorAccessorArgs<q1_args.next_compile_time_args_offset()>();
     constexpr uint32_t DT = 4;
     constexpr uint32_t HH = UT / RTM;
+#ifndef QK_HK
+#define QK_HK HH
+#endif
+    constexpr uint32_t HK = QK_HK;  // k heads (GQA: fewer than the HH q heads)
     constexpr uint32_t R1T = RTM - R0T;
 
     const auto [start, count] = core_work();
@@ -39,7 +43,7 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbo(cb_out);
     for (uint32_t ui = start; ui < start + count; ++ui) {
-        const uint32_t rr = ui / (2 * HH), rem = ui - rr * (2 * HH);
+        const uint32_t rr = ui / (HH + HK), rem = ui - rr * (HH + HK);
         const uint32_t u = (rem >= HH ? UT : 0) + (rem >= HH ? rem - HH : rem) * RTM + rr;
         const bool is_k = u >= UT;
         const uint32_t ur = is_k ? u - UT : u;

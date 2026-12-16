@@ -136,18 +136,18 @@ def test_refiner_pass_time(mesh_device, low_precision):
     logger.info(f"refiner full size: latent {thw}, tokens {[s.n for s in seqs]}")
 
     def cfg_pass():
+        """As the pipeline's refiner step: both forwards queued, then both downloaded (host output: synchronous)."""
         t0 = time.time()
-        outs, fwd_s = [], []
-        for s, r in zip(seqs, rows):
-            t1 = time.time()
-            outs.append(model(s, r, tv))  # host output: synchronous
-            fwd_s.append(round(time.time() - t1, 3))
-        return time.time() - t0, outs, fwd_s
+        dev = [model.velocity(s, r, tv) for s, r in zip(seqs, rows)]
+        outs = [s.download_video(o, cfg.z_dim) for s, o in zip(seqs, dev)]
+        for o in dev:
+            ttnn.deallocate(o)
+        return time.time() - t0, outs
 
     def measure(tag):
-        first, _, _ = cfg_pass()
+        first, _ = cfg_pass()
         passes = [cfg_pass() for _ in range(2)]
-        res = {"first_s": round(first, 3), "cfg_pass_s": [round(p[0], 3) for p in passes], "fwd_s": passes[-1][2]}
+        res = {"first_s": round(first, 3), "cfg_pass_s": [round(p[0], 3) for p in passes]}
         logger.info(f"REFINER CFG PASS {tag} {json.dumps(res)}")
         assert all(torch.isfinite(o).all() for o in passes[-1][1])
         return res

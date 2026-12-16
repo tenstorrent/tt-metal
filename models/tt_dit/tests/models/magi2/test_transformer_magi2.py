@@ -26,6 +26,7 @@ from models.tt_dit.models.transformers.magi2.eltwise_kernel import (
     mask_kcat,
     moe_kcat,
     norm_apply,
+    patch_row_blocks,
     patch_rows,
     rope_apply,
     row_sumsq,
@@ -664,6 +665,15 @@ def test_kcat_kernels(mesh_device):
     expected = dst_h.clone()
     expected[sel] = src_h
     assert torch.equal(device0(dst).reshape(r, c), expected)
+    # patch_row_blocks over heads: blocks of 2 row-tiles at row-tiles 3 and 20 of each of 2 heads
+    dst_h, src_h = torch.randn(2, r, c, generator=gen).bfloat16(), torch.randn(2, 4 * 32, c, generator=gen).bfloat16()
+    dst = replicated(mesh_device, dst_h.view(1, 2, r, c))
+    starts = [h * (r // 32) + t for h in range(2) for t in (3, 20)]
+    patch_row_blocks(dst, replicated(mesh_device, src_h.view(1, 2, -1, c)), starts, 2)
+    expected = dst_h.clone()
+    for h in range(2):
+        expected[h, 3 * 32 : 5 * 32], expected[h, 20 * 32 : 22 * 32] = src_h[h, :64], src_h[h, 64:]
+    assert torch.equal(device0(dst).reshape(2, r, c), expected)
 
     heads, da = 3, 256
     a_h = torch.randn(1, heads, r, da, generator=gen).bfloat16()
@@ -753,6 +763,12 @@ def test_layer_kernels(mesh_device, rows):
         bounds = [(0, split)] + ([(split, rows)] if split < rows else [])
         expected = [ttnn.slice(t, [0, 0, a, 0], [1, heads, b, d]) for a, b in bounds for t in (qn, kn, vh)]
         _bitwise(qkv_heads_norm_rope(qkv, heads, split, wq, wk, cos, sin_s, eps=eps, half=half), expected)
+    # GQA: fewer k / v heads
+    hk = heads // 4
+    qkv = dev(torch.randn(rows, (heads + 2 * hk) * d, generator=gen) * 2)
+    qh, kh, vh = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=heads, num_kv_heads=hk, transpose_k_heads=False)
+    qn, kn = qk_norm_rope(qh, kh, wq, wk, cos, sin_s, eps=eps, half=half)
+    _bitwise(qkv_heads_norm_rope(qkv, heads, rows, wq, wk, cos, sin_s, eps=eps, half=half, kv_heads=hk), [qn, kn, vh])
 
     # PreAdapter tail: (v * m0 + a * m1 + text) * keep + (noisy * e_t + m2 * e_0)
     ce = 2048
