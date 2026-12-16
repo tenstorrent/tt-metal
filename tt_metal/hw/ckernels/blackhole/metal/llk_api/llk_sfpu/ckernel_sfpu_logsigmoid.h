@@ -148,7 +148,7 @@ inline void calculate_logsigmoid() {
     for (int d = 0; d < ITERATIONS / 2; ++d) {
         sfpi::vFloat result0;
         sfpi::vFloat result1;
-        logsigmoid_x2<is_fp32_dest_acc_en>(0, result0, result1);
+        logsigmoid_x2<is_fp32_dest_acc_en>(0 /*in*/, result0, result1);
         sfpi::dst_reg[0] = result0;
         sfpi::dst_reg[1] = result1;
         sfpi::dst_reg += 2;

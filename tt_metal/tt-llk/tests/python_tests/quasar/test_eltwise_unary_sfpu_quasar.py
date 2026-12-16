@@ -549,6 +549,22 @@ def _plant_tanhshrink_special_values(src_A: torch.Tensor) -> torch.Tensor:
     return flat.view(src_A.shape)
 
 
+# Logsigmoid inputs the [-30, 30] draw never reaches; _plant_logsigmoid_special_values puts a NaN of
+# either sign after them, which the kernel restores itself.
+LOGSIGMOID_SPECIAL_VALUES = (math.inf, -math.inf, 0.0, -0.0)
+
+
+def _plant_logsigmoid_special_values(
+    src_A: torch.Tensor, input_format: DataFormat
+) -> torch.Tensor:
+    flat = src_A.flatten().clone()
+    n = len(LOGSIGMOID_SPECIAL_VALUES)
+    flat[:n] = torch.tensor(LOGSIGMOID_SPECIAL_VALUES, dtype=flat.dtype)
+    int_dtype, pos_nan, neg_nan = _SIGNED_NAN_BITS[input_format]
+    flat.view(int_dtype)[n : n + 2] = torch.tensor([pos_nan, neg_nan], dtype=int_dtype)
+    return flat.view(src_A.shape)
+
+
 def prepare_inputs_for_operation(
     src_A: torch.Tensor,
     mathop: MathOperation,
@@ -703,6 +719,7 @@ def prepare_inputs_for_operation(
         max_val = 30.0
         src_A = min_val + src_A.to(torch.float32) * (max_val - min_val)
         src_A = src_A.to(torch_format)
+        src_A = _plant_logsigmoid_special_values(src_A, input_format)
     elif mathop == MathOperation.Mish:
         # [-20, 10] covers both forms and the x >= 8 saturation.
         min_val = -20.0
@@ -2363,6 +2380,15 @@ def run_eltwise_unary_sfpu_quasar(
         )
         return
 
+    if mathop == MathOperation.Logsigmoid:
+        # The kernel returns NaN for NaN in both formats. The Float16_b golden turns it into an
+        # infinity, so these lanes are checked here and then leave the comparison below.
+        nan_in = torch.isnan(src_A.flatten())
+        got = res_tensor.flatten()[nan_in]
+        assert bool(torch.isnan(got).all()), f"Logsigmoid of NaN is {got.tolist()}"
+        golden_tensor = golden_tensor.clone()
+        golden_tensor.flatten()[nan_in] = got
+
     assert passed_test(
         golden_tensor,
         res_tensor,
@@ -2482,6 +2508,19 @@ def run_eltwise_unary_sfpu_quasar(
             assert not bool(
                 bad.any()
             ), f"Erfc inputs {x[bad].tolist()}: got {got[bad].tolist()}, want {want[bad].tolist()}"
+
+    if mathop == MathOperation.Logsigmoid:
+        # 0 for +inf, -inf for -inf, and -ln(2) to one output step for both zeros.
+        n = len(LOGSIGMOID_SPECIAL_VALUES)
+        got = res_tensor.flatten()[:n].to(torch.float32)
+        want = golden_tensor.flatten()[:n].to(torch.float32)
+        step = torch.finfo(format_dict[formats.output_format]).eps
+        ok = (got == want) | (
+            want.isfinite() & ((got - want).abs() <= step * want.abs())
+        )
+        assert bool(
+            ok.all()
+        ), f"Logsigmoid inputs {[LOGSIGMOID_SPECIAL_VALUES[i] for i in torch.nonzero(~ok).flatten().tolist()]}: got {got[~ok].tolist()}, want {want[~ok].tolist()}"
 
     if mathop == MathOperation.Digamma:
         values = _digamma_special_values(src_A.dtype)

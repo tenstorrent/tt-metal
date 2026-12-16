@@ -37,8 +37,9 @@ ALWI void logsigmoid_tile(uint32_t idst) {
 }
 
 /**
- * Initialize logsigmoid operation: loads the constants that logsigmoid_tile reads.
- * Must be called before logsigmoid_tile.
+ * Initialize logsigmoid operation: loads the constants that logsigmoid_tile reads into vConstFloatPrgm0..2.
+ * Other SFPU inits program the same registers, so call this again after any of them, right before
+ * logsigmoid_tile, and call the other op's init again before its next tile.
  *
  * Return value: None
  */
