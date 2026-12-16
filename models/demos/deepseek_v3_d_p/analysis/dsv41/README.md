@@ -38,9 +38,9 @@ other EP widths or establish their routing and buffer feasibility.
 |---|---|---|---|---|
 | DJ mixed | 30.04 / 30.04 · 7.82 | — | — | — |
 | 1 (SP32 or SP16) | 27.13 / 27.13 · 8.40 | 46.51 / 28.52 · 7.65 | 47.32 / 24.71 · 6.69 | 46.25 / 32.29 · 9.14 |
-| 2 (SP16 or SP8) | 25.57 / 25.57 · 6.85 | 47.84 / 29.32 · 6.72 | 48.71 / 25.43 · 5.92 | 47.58 / 33.22 · 8.05 |
-| 4 (SP8 or SP4) | 29.21 / 29.21 · 6.08 | 56.99 / 34.82 · 6.25 | 57.95 / 30.12 · 5.53 | 56.73 / 39.62 · 7.51 |
-| 8 (SP4 or SP2) | 37.92 / 37.92 · 5.69 | 74.59 / 45.40 · 6.02 | 75.77 / 39.15 · 5.35 | 74.33 / 51.93 · 7.24 |
+| 2 (SP16 or SP8) | 25.57 / 25.57 · 6.86 | 47.84 / 29.32 · 6.72 | 48.70 / 25.43 · 5.92 | 47.58 / 33.22 · 8.05 |
+| 4 (SP8 or SP4) | 29.21 / 29.21 · 6.08 | 56.99 / 34.82 · 6.25 | 57.96 / 30.12 · 5.53 | 56.73 / 39.62 · 7.51 |
+| 8 (SP4 or SP2) | 37.92 / 37.92 · 5.69 | 74.59 / 45.39 · 6.02 | 75.77 / 39.15 · 5.35 | 74.33 / 51.93 · 7.24 |
 
 * DJ keeps whole query rows and four-way shared FFN. The explicit SP32 × TP1
   control replicates the shared FFN, removing the feed exchange and reducing
@@ -80,7 +80,7 @@ fixed. Each row compares identical logical work across columns.
 | Packed | 2048 × 4 | 131072 | 38.50 | 32.87 | 32.95 | 32.41 |
 | Packed deep | 2048 × 4 | 1024000 | 53.74 | 48.12 | 48.19 | 53.74 |
 | Two dependent chunks, total | 2560 × 1 | 0 | 43.81 | 42.57 | 37.26 | 70.37 |
-| Two dependent chunks, total | 2560 × 1 | 131072 | 47.36 | 46.13 | 40.81 | 75.30 |
+| Two dependent chunks, total | 2560 × 1 | 131072 | 47.36 | 46.13 | 40.81 | 75.29 |
 
 Packed deep makes L10 transfer alone 12.69 ms versus 3.55 ms packed shallow.
 Cut 8 avoids forwarding L8 history, reaching 48.37 ms deep, still above
