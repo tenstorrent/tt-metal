@@ -17,18 +17,17 @@ stride 1, batch 2, tall/wide inputs, a natural wide-reduction case (C=280 = 9 ti
 block/width sharding. A craq-sim-sized subset of the WH/BH nightly pool coverage.
 
 Case constraints (asserted per case): N*H*W % 32 == 0; torch golden needs padding <= kernel/2
-(num_threads is always 4 on Quasar: sticks are dealt round-robin to lanes and each compute lane
-derives its own share, so any per-core count is legal — see the stick*/sticks* unit cases, which
-pin remainders and idle lanes); total volume is kept
+(Quasar runs 4 lanes unless a core's output shard is under 16 B per lane: sticks are dealt round-robin
+to lanes and each compute lane derives its own share, so any per-core count is legal — see the
+stick*/sticks* unit cases, which cover remainders and idle lanes); total volume is kept
 <= ~16KB to dodge the open craq-sim halo corruption class (large kernels run single-core: halo
 exchange scales with kernel size). Cases print their banner BEFORE running so a hang names the
 case in flight; OOM/ERROR are caught per-case.
 
 Cases tagged sim_skip=... are auto-skipped when TT_METAL_SIMULATOR is set (craq-sim AND the ZeBu
-emulator both set it); the tag text records the evidence. Three classes exist: craq-sim artifacts
-(fail/hang on the sim only, exact on RTL), craq-sim ISA gaps (UnimplementedFunctionality), and
-REAL Quasar bugs that pre-date this branch (the <= 8-row-window cases: identical mismatch on sim,
-RTL, T=1/T=4 and main). QPOOL_NO_SIM_SKIP=1 forces them all to run -- do that on the emulator.
+emulator both set it); the tag text records the evidence: craq-sim artifacts (fail/hang on the sim
+only, exact on RTL) and unsupported formats. QPOOL_NO_SIM_SKIP=1 forces them all to run -- do that
+on the emulator.
 
 Run via plain pytest. QPOOL_ONLY=name1,name2 runs a subset. The suite also passes on WH silicon
 (the quasar op runs there), which serves as the cross-check leg.
@@ -264,15 +263,18 @@ MATRIX_CASES = [
     # kernel-size ladder @ C=64 (7/8/9 are chunked large kernels; single-core to bound halo volume).
     # sim_skip cases fail identically at num_threads=1 on craq-sim but pass exact-PCC on WH
     # silicon (verified 2026-09-01, full matrix) — same open sim bug class as the C>=384 sweep skips.
+    # Windows of <= 8 sticks with more than 16 channels (k2x2_s2 and the two cases after it): on Quasar a face
+    # shorter than 16 rows loses channels 16..31 of every 32-channel tile.
     (
         "k2x2_s2",
         dict(
             kernel=(2, 2),
             stride=(2, 2),
             padding=(0, 0),
-            sim_skip="Quasar pool bug, windows <= 8 rows: identical MISMATCH on craq-sim AND ZeBu RTL, at T=1 and T=4, and on main (merge-base bc294789ec3) -- pre-existing, not a sim artifact; WH silicon passes (different LLK path)",
         ),
     ),
+    ("k1x1_s1_c64", dict(channels=64, in_h=8, in_w=8, kernel=(1, 1), stride=(1, 1), padding=(0, 0))),
+    ("avg_k2x2_s2_c64", dict(pool="avg", channels=64, kernel=(2, 2), stride=(2, 2), padding=(0, 0))),
     ("k3x3_s1", dict(in_h=8, in_w=8, kernel=(3, 3), stride=(1, 1), padding=(1, 1))),
     ("k5x5_s2", dict(kernel=(5, 5), stride=(2, 2), padding=(2, 2))),
     ("k7x7_s2_large", dict(kernel=(7, 7), stride=(2, 2), padding=(3, 3), cores=1)),
@@ -359,7 +361,6 @@ UNIT_CASES = [
             stride=(1, 1),
             padding=(0, 0),
             cores=1,
-            sim_skip="Quasar pool bug, windows <= 8 rows: identical MISMATCH on craq-sim AND ZeBu RTL, at T=1 and T=4, and on main (merge-base bc294789ec3) -- pre-existing, not a sim artifact; WH silicon passes (different LLK path)",
         ),
     ),
     (
@@ -371,11 +372,11 @@ UNIT_CASES = [
             stride=(1, 1),
             padding=(0, 0),
             cores=1,
-            sim_skip="Quasar pool bug, windows <= 8 rows: identical MISMATCH on craq-sim AND ZeBu RTL, at T=1 and T=4, and on main (merge-base bc294789ec3) -- pre-existing, not a sim artifact; WH silicon passes (different LLK path)",
         ),
     ),
     ("c24_k3x3", dict(channels=24, cores=1)),
-    # Lane policy (pool_utils get_factory_parameters): num_threads is always 4; the reader deals
+    # Lane policy (pool_utils get_factory_parameters): num_threads is 4 (1 when the output shard is
+    # under 16 B per lane, see the factory); the reader deals
     # sticks round-robin (stick i -> lane i % 4) and each compute lane takes quotient (+1 for the
     # first sticks % 4 lanes). The matrix/sweep cases all have stick counts divisible by 4; these
     # pin the remainder paths: 1 stick (lanes 1..3 idle), 2 and 3 sticks (idle tail lanes), 6 and
@@ -437,6 +438,55 @@ UNIT_CASES = [
     # scratch DFB, the reader writes DFB_OUT_SHARD), so the factory gives it raw-view geometry. Found
     # by gap_b1_width_max_1stick on the ZeBu emulator (1 stick x 2 faces -> TT_FATAL at T=4).
     ("sticks2_c48_2cores", dict(channels=48, in_h=8, in_w=8, stride=(4, 4), cores=2)),
+    # 1 output stick of a 16-channel width shard is 32 B, too small for 4 lanes x 16 B raw-view entries:
+    # the factory runs it on one lane.
+    (
+        "stick1_c16_width_1x2",
+        dict(
+            channels=32,
+            in_h=4,
+            in_w=8,
+            kernel=(4, 8),
+            stride=(1, 1),
+            padding=(0, 0),
+            shard="width",
+            grid_yx=(1, 2),
+            rm_input=True,
+        ),
+    ),
+    # Large avg window (5x7 = 35 sticks -> 32 + 3) on a 16-channel c-block, run right after a max pool of the
+    # same geometry: each chunk fills only half of its 32-wide in_cb entry, so the reader must clear the ring at
+    # start or the max pool's -inf leaks into the average (#66262). This relies on the two pools placing their
+    # in_cb at the same L1 address, so keep the pair together and in this order.
+    (
+        "max_k5x7_s4x6_c16_width",
+        dict(
+            channels=32,
+            in_h=16,
+            in_w=16,
+            kernel=(5, 7),
+            stride=(4, 6),
+            padding=(0, 0),
+            shard="width",
+            grid_yx=(1, 2),
+            rm_input=True,
+        ),
+    ),
+    (
+        "avg_k5x7_s4x6_c16_width_after_max",
+        dict(
+            pool="avg",
+            channels=32,
+            in_h=16,
+            in_w=16,
+            kernel=(5, 7),
+            stride=(4, 6),
+            padding=(0, 0),
+            shard="width",
+            grid_yx=(1, 2),
+            rm_input=True,
+        ),
+    ),
     # width-sharded twin: 32 channels per core = 2 faces x 3 sticks (stride 6 keeps NHW % 32 == 0)
     (
         "sticks3_c64_width_1x2_s6",
@@ -596,7 +646,6 @@ DRAM_SLICED_CASES = [
             kernel=(2, 2),
             padding=(0, 0),
             dram_slice=("height", 2),
-            sim_skip="Quasar pool bug, windows <= 8 rows (see k2x2_s2): the same 2x2 avg pool mismatches on craq-sim unsliced too -- not a slicing issue; passes on ttsim Blackhole",
         ),
     ),
 ]

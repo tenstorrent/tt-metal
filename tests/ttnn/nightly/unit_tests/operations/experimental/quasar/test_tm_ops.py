@@ -4,6 +4,8 @@
 
 """Regression coverage for quasar TM ops."""
 
+import math
+
 import pytest
 import torch
 
@@ -1024,6 +1026,31 @@ def test_quasar_pad_rm_l1_height_sharded_to_dram_height_sharded(device, pad_w, d
     assert tt_output.memory_config().buffer_type == ttnn.BufferType.DRAM
     assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
     assert torch.equal(ttnn.to_torch(tt_output), expected)
+
+
+# Interleaved row-major pads take the default row-major factory. Its reader builds each output row from a pad-value
+# row; with front padding, or a padded row whose size isn't a multiple of the DRAM alignment, it stages each input
+# row first. The last case's padded row is 48 B in bfloat16, not a multiple of the DRAM alignment on any arch (32 B on
+# Wormhole, 64 B on Blackhole and Quasar).
+@pytest.mark.parametrize(
+    "shape, padding",
+    [
+        ((1, 2, 30, 64), ((0, 0), (0, 1), (0, 2), (0, 32))),
+        ((1, 2, 30, 64), ((0, 0), (0, 0), (1, 1), (32, 32))),
+        ((1, 2, 30, 16), ((0, 0), (0, 0), (0, 2), (0, 8))),
+    ],
+    ids=["back_padding", "front_padding", "unaligned_row"],
+)
+@pytest.mark.parametrize("dtype", _PAD_DTYPES, ids=["bfloat16", "int32"])
+def test_quasar_pad_rm_interleaved_default_factory(device, shape, padding, dtype):
+    torch.manual_seed(0)
+    torch_input = torch.randint(-100, 100, shape, dtype=torch.int32).to(_TORCH_DTYPE[dtype])
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    tt_output = ttnn.experimental.quasar.pad(tt_input, padding=padding, value=3.0)
+
+    torch_padding = [size for before_after in reversed(padding) for size in before_after]
+    assert torch.equal(ttnn.to_torch(tt_output), torch.nn.functional.pad(torch_input, torch_padding, value=3.0))
 
 
 def test_quasar_tilize_l1_output_reserved_in_budget(device):
@@ -2250,4 +2277,54 @@ def test_quasar_transpose_wh_sharded_rm_unaligned_output_rows(op, h, w, planes_p
     out = op(tt_in, 2, 3)
 
     assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    assert_equal(x.transpose(2, 3), ttnn.to_torch(out.cpu()))
+
+
+# Row-major height-sharded WH transpose through the fork's sharded factory, with whole HxW planes in each
+# shard, for output rows of every width class: H % 32 up to one face, wider than one face, above one tile,
+# and W % 32 both zero and nonzero. bfloat16 only: the fork's sharded factory takes no Float32 output.
+@pytest.mark.parametrize("w", [32, 40, 64])
+@pytest.mark.parametrize("h", [4, 8, 12, 16, 17, 20, 24, 28, 31, 32, 40, 50])
+def test_quasar_transpose_wh_sharded_rm_output_row_widths(h, w, device):
+    # The sharded row-major factory needs shard elements to be a multiple of a tile.
+    planes_per_shard = 1024 // math.gcd(h * w, 1024)
+    torch.manual_seed(0)
+    x = torch.randn((1, 2 * planes_per_shard, h, w), dtype=torch.float32).to(torch.bfloat16)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    in_mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, (planes_per_shard * h, w), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
+
+    out = ttnn.experimental.quasar.transpose(tt_in, 2, 3)
+
+    assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    assert_equal(x.transpose(2, 3), ttnn.to_torch(out.cpu()))
+
+
+# Row-major WH transpose through the fork's sharded factory of one [h, w] plane, height sharded on one core, into a
+# WIDTH_SHARDED output on the same core. Each output row of h datums is 8704 or 9216 B, more than one NoC burst on
+# Wormhole (8192 B).
+@pytest.mark.parametrize("h, w", [(4352, 8), (4608, 8)])
+def test_quasar_transpose_wh_sharded_rm_output_rows_longer_than_a_noc_burst(h, w, device):
+    torch.manual_seed(0)
+    x = torch.randn((1, 1, h, w), dtype=torch.float32).to(torch.bfloat16)
+    core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    in_mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core, (h, w), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    out_mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core, (w, h), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
+
+    out = ttnn.experimental.quasar.transpose(tt_in, 2, 3, memory_config=out_mc)
+
+    assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
     assert_equal(x.transpose(2, 3), ttnn.to_torch(out.cpu()))
