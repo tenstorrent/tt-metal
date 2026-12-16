@@ -171,6 +171,7 @@ CASES = [
     *(FlatCase("k3", "8x4", 5120, r) for r in ("uniform", "hot", "zipf", "edges")),
     FlatCase("k3", "8x4", 10240, "uniform"),
     FlatCase("k3", "4x4", 2560, "uniform"),
+    FlatCase("k3", "4x4", 10240, "edges"),
     # DeepSeek V4.1 Flash
     *(FlatCase("dsv41_flash", "8x4", 5120, r) for r in ("uniform", "hot", "zipf", "edges")),
     FlatCase("dsv41_flash", "8x4", 10240, "uniform"),
@@ -293,6 +294,23 @@ def _check_accuracy(case, device, layout=None):
         assert ok, f"{case.id}: expert {e} ({c} rows at {o}): pcc {pcc}"
     logger.info(f"ACCURACY {case.id}: worst expert pcc {worst[0]:.5f} (expert {worst[1]})")
     op.close()
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+def test_kimi_down_split(device):
+    """The packed 4x4 plan can narrow its widest slice to three columns and keep 14 cores for combine."""
+    _skip_unless_supported(device)
+    if device.compute_with_storage_grid_size().x < 12:
+        pytest.skip("38 down cores need a 12-column worker grid")
+    for local, capacity, widths in (
+        (56, 10240, [3] * 36 + [2, 2]),
+        (56, 5120, [4] * 28),
+        (28, 10240, [4] * 28),
+    ):
+        plan = weights_py.moe_block_utils.flat_routed_expert_plan(device, 3584, 3072, local, 896, capacity).as_dict()
+        assert plan["down_columns_per_core"] == widths
+        assert plan["down_first_columns"] == [sum(widths[:i]) for i in range(len(widths))]
+        assert len(plan["gate_up_cores"]) == 64 and len(plan["relay_cores"]) == 4
 
 
 @pytest.mark.timeout(1800)
