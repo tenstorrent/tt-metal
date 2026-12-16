@@ -1,0 +1,324 @@
+diff --git a/models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md b/models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+index 75e174c4674..8bfa14e676a 100644
+--- a/models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
++++ b/models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+@@ -997,3 +997,33 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt
+   json was copied to results/ by hand.
+ - Per-chunk values (rule 20): none (test only). NON-MODEL CHANGES: none. Re-run: `PYTHONPATH=$PWD python -m
+   models.demos.common.bringup gate IX.5 --spec $BRINGUP_SPEC --check` (layers 0-20 load ~3 min + ~2.7 min probe).
++
++## IX.6 (perf role): the indexer score's gate MAC as one blocked call a score tile (INDEX_SCORE_BLOCKED)
++- Expected saving (written before measuring): the change targets only the gate MAC's unpacker overhead (IL.1 zones:
++  1500-1558 of ~5900 unpacker cycles a score tile; 32 standard row-broadcast multiplies at ~47 cycles each, 8 face
++  unpacks + one context handshake a head). Whole-tile unpacks in one context should bring it near the math side's
++  ELWMUL time (IZ.1: ~1300 cycles a tile at HiFi2), i.e. -250..-700 cycles a tile = -5..-12 % of a call:
++  device -0.2..-0.5 ms a 4x2k chunk at 262k, -0.8..-1.9 ms at 1M (3 calls); host 0 (same launches). The relu packs
++  are already one 4-tile pack_block a DEST pass, so that part of IX.5's option 1 has nothing to cut.
++- Load: needs only a held TtIndexer (the op probe) and layers 0-2 (the model probe: layer 2 is the first index
++  source); no full-model load.
++- What was done:
++  - Fork option qk_blocked_mac in ds41/indexer_score: attribute (hashed), validation (needs qk_transposed), the
++    factory define INDEXER_SCORE_BLOCKED_MAC, nanobind arg, kernels/indexer_gate_mac_rows.hpp.
++  - Setting INDEX_SCORE_BLOCKED (tt/settings.py), read per call in TtIndexer.score_qk (tt/indexer.py). It is not in
++    bringup/hooks.py batch_call_settings (outside this task's paths), so the model probe flips the snapshot itself
++    (packed_common.switch).
++  - Probes: tests/perf/test_ix6_score_blocked_probe.py (op, bytes + times), test_ix6_model_probe.py (layers 0-2).
++    test_iz1_score_zones.py got the token xm and a fix: its cleanup used the pre-MW.1 key block_max_out.
++- Result: verdict no_gain (results/IX.6_report.md, probes/IX.6.json; DS41-586).
++  - Exact everywhere: 0 bytes differ.
++  - Op -111 / -70 us at 1M (steady / resumed), 0 at 131k / 262k.
++  - Model cells (3 layers) within +-0.2 ms.
++  - The gate MAC is FPU work (math 1084-1314 cycles a tile). The relu packs were already blocked.
++  - Pairing 2 q rows a mode switch: -3.5..-6 % at 1M, +2..5 % at 262k. Not kept; the kernel is saved at
++    /scratch/dnijemcevic/ix6/compute_indexer_score.pair_variant.cpp.
++- Gotchas:
++  - The direct zones run (safe runner, device profiler) makes the resident runner yield; `resident start` it again.
++  - A kernel-source edit makes the resident runner restart its process: a fresh open and load.
++- Per-chunk values (rule 20): none (a compile-time option; no new runtime argument). NON-MODEL CHANGES: none.
++- Re-run: see results/IX.6_report.md "Re-run".
+diff --git a/models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md b/models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+index 84cb8470833..74e71654652 100644
+--- a/models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
++++ b/models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+@@ -488,3 +488,4 @@ Model-specific lessons. Shared lessons: `models/demos/common/bringup/knowledge/k
+ - **[DS41-583] routed_experts_combine (4x2k, real text) is the 12-expert weight stream plus the busiest chip's gate/up FPU, not a fixed cost.** Symptom: 1006 us a layer, 20.1 ms a chunk. Cause: flat op alone: 0 experts 8 us; 12 experts x 1 tile 545 us (438 GB/s); one expert 6.7 us a tile (gate/up 85 % of LoFi peak); median chip 631, slowest (87-137 tiles vs mean 54) 926; combine +80. Fix: none (investigation); options ranked in results/MI.1_report.md. tests/perf/test_moe_combine_probe.py. Found: deepseek_v41_flash_d_p MI.1.
+ - **[DS41-584] The MoE's imbalance is per chip (~2x the mean), not per column (1.15x), and costs only the combine.** Symptom: MB.1, 1,920 layer-chunks of agentic_cc: chip tiles max/mean 1.94-2.12, flat slowest chip +260-310 us a layer (5.2-6.3 ms a chunk). Cause: one expert takes 35-86 tiles (mean chip 54); a chip's dispatch time does not follow its rows (corr -0.3). Fix: none (owner); modelled: static placement (router permutation, e / 12 kept) -2.4 ms a 4x2k chunk, 32 replicas net <= -0.6. tests/perf/test_moe_balance_probe.py, results/MB.1_report.md. Found: deepseek_v41_flash_d_p MB.1.
+ - **[DS41-585] At 1M the ring indexer score is bound by per-(score tile, head) overhead, not keys, ring or matmul.** Symptom: IX.5, 4.79 ms a call (5.24 in-chunk). Cause: head dim 64 (half the qk work) -7 %, bfp4 keys (half the bytes) -4 %, ring vs pre-gathered +2 %; 140 MB = 6 % of DRAM, 40 % of LoFi peak; 16 heads is slower than 32 (no split by heads). Fix: trim relu packs / gate MAC calls in the kernel (est. -2.4..-4.7 ms a chunk). Detail: results/IX.5_report.md. Found: deepseek_v41_flash_d_p IX.5.
++- **[DS41-586] The indexer score's gate MAC is FPU-bound: blocking its unpacks or its mode switches gains only at 1M.** Symptom: IX.6 qk_blocked_mac (one unpack context, whole-tile unpacks, same ELWMULs): 0 bytes differ, op -2.3 / -1.5 % at 1M, 0 at <= 262k; 2 q rows a switch -3.5 % at 1M, +2..5 % at 262k (slowest core). Cause: math spends 1084-1314 cycles a tile in the gate MAC (32 heads x 2 HiFi2 phases); IL.1's 47 unpacker cycles a head were a wait. Fix: none kept; cut the matmul phase (DS41-585 option 4). Detail: results/IX.6_report.md. Found: deepseek_v41_flash_d_p IX.6.
+diff --git a/models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_score_zones.py b/models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_score_zones.py
+index c9a3bfaac8a..33770f3540c 100644
+--- a/models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_score_zones.py
++++ b/models/demos/deepseek_v41_flash_d_p/tests/perf/test_iz1_score_zones.py
+@@ -158,18 +158,21 @@ class Case:
+         )
+ 
+     def free(self):
+-        for x in [self.q, self.kbuf, self.wt, self.k_local] + ([self.ep["block_max_out"]] if self.ep else []):
++        for x in [self.q, self.kbuf, self.wt, self.k_local] + list(self.ep.values()):
+             ttnn.deallocate(x)
+ 
+ 
+ def _variant(v: str) -> dict:
+     """off | on (the phase timers) | tokens joined by '+': lofi (MathFidelity.LoFi), qc64 / qc128 (q_chunk_size), xt
+-    (IL.1: qk_transposed + qk_lofi at HiFi2, relu tiles fp32)."""
++    (IL.1: qk_transposed + qk_lofi at HiFi2, relu tiles fp32), xm (with xt; IX.6: qk_blocked_mac, the blocked gate MAC).
++    """
+     toks = set(v.split("+"))
+     qc = 128 if "qc128" in toks else (64 if "qc64" in toks else 32)
+     qk = None
+     if "xt" in toks:
+         qk = dict(qk_transposed=True, qk_lofi=True)
++        if "xm" in toks:
++            qk["qk_blocked_mac"] = True
+     return dict(zones="on" in toks, fidelity="LoFi" if "lofi" in toks else "HiFi2", qc=qc, qk=qk)
+ 
+ 
+diff --git a/models/demos/deepseek_v41_flash_d_p/tt/indexer.py b/models/demos/deepseek_v41_flash_d_p/tt/indexer.py
+index 05be35ba7ff..6338e08a744 100644
+--- a/models/demos/deepseek_v41_flash_d_p/tt/indexer.py
++++ b/models/demos/deepseek_v41_flash_d_p/tt/indexer.py
+@@ -91,6 +91,12 @@ def qk_all_mode() -> str:
+     return settings.get("INDEXER_QK_LOFI_ALL")
+ 
+ 
++def score_blocked_mode() -> str:
++    """INDEX_SCORE_BLOCKED (IX.6, read per score call): the transposed score's gate MAC as one blocked call a score
++    tile ("on", the same bytes) or one broadcast multiply a head ("off")."""
++    return settings.get("INDEX_SCORE_BLOCKED")
++
++
+ def score_qchunk(sq: int, wide: bool = True, cap: int = Q_CHUNK) -> int:
+     """The score's q work unit for ``sq`` query rows a chip: the largest multiple of 32 <= the cap that divides sq
+     (indexer_score: whole q chunks; DS41-117), the cap INDEXER_QCHUNK256's at 256 rows (IQ.1) where ``wide`` (the
+@@ -688,7 +694,8 @@ class TtIndexer:
+         mode = qk_mode() if self.QK_SWITCH == "INDEXER_QK_LOFI" else qk_all_mode()
+         if mode == "off":
+             return {}
+-        return dict(qk_transposed=True, qk_lofi=True)
++        # IX.6 (INDEX_SCORE_BLOCKED): the gate MAC of each score tile as one blocked call (the same bytes)
++        return dict(qk_transposed=True, qk_lofi=True, qk_blocked_mac=score_blocked_mode() == "on")
+ 
+     @property
+     def score_cfg(self):
+diff --git a/models/demos/deepseek_v41_flash_d_p/tt/settings.py b/models/demos/deepseek_v41_flash_d_p/tt/settings.py
+index 1698b6688d2..ac0a2486ae2 100644
+--- a/models/demos/deepseek_v41_flash_d_p/tt/settings.py
++++ b/models/demos/deepseek_v41_flash_d_p/tt/settings.py
+@@ -738,6 +738,16 @@ TABLE = {
+         "srcB) for those kinds. The plain indexers follow INDEXER_QK_LOFI. Read per call (call-time, bringup/hooks.py "
+         "batch_call_settings)",
+     ),
++    "INDEX_SCORE_BLOCKED": Setting(
++        "on",
++        ("on", "off"),
++        "IX.6 (overseer 2026-12-16, IX.5 option 1): with the transposed ring score (INDEXER_QK_LOFI / _ALL on), each "
++        "score tile's gate MAC as ONE blocked call (fork option qk_blocked_mac of ttnn.bringup.ds41.ring_indexer_score: "
++        "one unpack context for all 32 heads, whole-tile SrcA / first-row-of-faces SrcB unpacks; "
++        "kernels/indexer_gate_mac_rows.hpp) instead of 32 standard mul_tiles_bcast_rows calls. The same ELWMUL "
++        "instructions in the same head and fidelity order: the same score bytes (IX.6 probe). off = the per-head "
++        "broadcast multiplies. Read per score call (tt/indexer.score_blocked_mode)",
++    ),
+     "INDEXER_BLOCK_SELECT": Setting(
+         "on",
+         ("on", "off"),
+diff --git a/ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md b/ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md
+index 39e77e7eb25..898b9f68b6d 100644
+--- a/ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md
++++ b/ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md
+@@ -144,3 +144,20 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
+   device/kernels/indexer_score_common.hpp, device/ring_indexer_score_dsa_program_factory.cpp,
+   device/indexer_score_device_operation{.cpp,.hpp,_types.hpp}, indexer_score_nanobind.cpp, README.md,
+   tests/unit/{test_block_max_compute.py (deleted), test_qk_transposed.py, test_held_mesh.py, test_block_max_output.py}.
++
++### Blocked gate MAC of the transposed score: `qk_blocked_mac` (IX.6; probe verdict no_gain)
++- What: opt-in option `qk_blocked_mac` (needs `qk_transposed`, default False = the program unchanged): each score tile's
++  gate MAC as one blocked call (`device/kernels/indexer_gate_mac_rows.hpp`): one unpack context for every head, a head's
++  fp32 relu tile unpacked whole into SrcA (W counter steps tile to tile), the gate tile's first row of faces into SrcB,
++  and the standard ELWMUL row-broadcast instructions in the same head and fidelity order (face f reads the gate row at
++  SrcB row 16 (f % 2)). Define `INDEXER_SCORE_BLOCKED_MAC`; hashed.
++- Why: deepseek_v41_flash_d_p IX.6 (IX.5 option 1: trim the per-(score tile, head) overhead, exact).
++- Measured (8x4, the model's dynamic glued call, 256 rows, q 128; tests/perf/test_ix6_score_blocked_probe.py): 0 score /
++  block-maxima values differ on every chip; -2.3 / -1.5 % a call at 1M (steady / resumed), 0 at 131k / 262k. Zones:
++  the gate MAC's unpacker 1561 -> 950 cycles a tile, math 1308 -> 1084; the gate MAC is FPU work (32 heads x 2 HiFi2
++  phases), so the call barely moves. Two q rows a mode switch (cb_qk 64 tiles) gave -3.5..-6 % at 1M but +2..5 % at
++  262k and was not kept.
++- Needed by: deepseek_v41_flash_d_p IX.6 (probe no_gain: the orchestrator reverts this entry with the code).
++- Files: device/kernels/indexer_gate_mac_rows.hpp (new), device/kernels/compute_indexer_score.cpp,
++  device/ring_indexer_score_dsa_program_factory.cpp, device/indexer_score_device_operation{.cpp,.hpp,_types.hpp},
++  indexer_score_nanobind.cpp, README.md.
+diff --git a/ttnn/ttnn/bringup/ds41/indexer_score/README.md b/ttnn/ttnn/bringup/ds41/indexer_score/README.md
+index ac2254fa9d5..58f8e4f9f56 100644
+--- a/ttnn/ttnn/bringup/ds41/indexer_score/README.md
++++ b/ttnn/ttnn/bringup/ds41/indexer_score/README.md
+@@ -144,6 +144,10 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
+   The writer's block epilogues (block_keys 8: block_max_out fp32 + block_max_pin, block_bias) work unchanged on it:
+   they read the untilized strip of the transposed-back bf16 tiles (deepseek_v41_flash_d_p IL.2: the candidate source
+   and the re-index layers; tests/unit/test_qk_transposed.py case 6).
++- `qk_blocked_mac` (ring op, fork, opt-in, default False; needs `qk_transposed`; deepseek_v41_flash_d_p IX.6): each
++  score tile's gate MAC as one blocked call (one unpack context for all heads, whole-tile SrcA / first-row-of-faces SrcB
++  unpacks, the same ELWMULs in the same order): the same bytes. Measured -2 % a call at 1M, 0 at <= 262k (the gate MAC
++  is FPU-bound). Hashed.
+ 
+ ## Diagnostics
+ - Phase timers (IZ.1): env `DS41_INDEXER_SCORE_ZONES=1` (diagnostic, read when the program is built: clear the program
+diff --git a/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.cpp b/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.cpp
+index 2c4064320d3..59a59e1b040 100644
+--- a/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.cpp
++++ b/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.cpp
+@@ -522,8 +522,9 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
+         // bring-up fork block epilogue: its presence adds a define, CBs and writer arguments
+         attrs.block_keys,
+         attrs.block_max_pin,
+-        attrs.qk_transposed,  // bring-up fork (IL.1): transposed score tiles (q in srcA)
+-        attrs.qk_lofi,        // bring-up fork (IL.1): the qk matmul at LoFi
++        attrs.qk_transposed,   // bring-up fork (IL.1): transposed score tiles (q in srcA)
++        attrs.qk_lofi,         // bring-up fork (IL.1): the qk matmul at LoFi
++        attrs.qk_blocked_mac,  // bring-up fork (IX.6): the blocked gate MAC
+         tensor_args.block_bias.has_value(),
+         tensor_args.block_max_out.has_value(),
+         tensor_args.block_bias.has_value() ? tensor_args.block_bias->logical_shape()[-1] : 0u,
+@@ -1029,6 +1030,8 @@ ttnn::Tensor launch_indexer_score(
+     // Bring-up fork (IL.1): operation_attributes_t::qk_transposed / qk_lofi.
+     bool qk_transposed = false,
+     bool qk_lofi = false,
++    // Bring-up fork (IX.6): operation_attributes_t::qk_blocked_mac.
++    bool qk_blocked_mac = false,
+     std::optional<ttnn::Tensor> block_max_output = std::nullopt,
+     uint32_t block_max_from_length = 0) {
+     // Decompose the seq-shard axes into the SP/TP roles the validation + causal geometry below reason about.
+@@ -1370,6 +1373,10 @@ ttnn::Tensor launch_indexer_score(
+     }
+     operation_attributes.qk_transposed = qk_transposed;
+     operation_attributes.qk_lofi = qk_lofi;
++    TT_FATAL(
++        !qk_blocked_mac || qk_transposed,
++        "indexer_score qk_blocked_mac: needs qk_transposed (the blocked row-broadcast gate MAC of S^T tiles)");
++    operation_attributes.qk_blocked_mac = qk_blocked_mac;
+     tensor_args.block_bias = std::move(block_bias);
+     tensor_args.block_max_out = std::move(block_max_out);
+     TT_FATAL(!lane_own_extent || lane_rows > 0, "indexer_score lane_own_extent: needs lane_rows (the lanes ring)");
+@@ -1537,6 +1544,7 @@ ttnn::Tensor ring_indexer_score_dsa(
+     bool keys_gathered,
+     bool qk_transposed,
+     bool qk_lofi,
++    bool qk_blocked_mac,
+     uint32_t full_mesh_outer_axis,
+     const std::optional<ttnn::Tensor>& block_max_output,
+     uint32_t block_max_from_length) {
+@@ -1671,6 +1679,7 @@ ttnn::Tensor ring_indexer_score_dsa(
+         keys_gathered,
+         qk_transposed,
+         qk_lofi,
++        qk_blocked_mac,
+         block_max_output,
+         block_max_from_length);
+ }
+diff --git a/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.hpp b/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.hpp
+index 722ed301ca1..c636ec69080 100644
+--- a/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.hpp
++++ b/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.hpp
+@@ -168,6 +168,8 @@ ttnn::Tensor ring_indexer_score_dsa(
+     // (operation_attributes_t::qk_transposed / qk_lofi).
+     bool qk_transposed = false,
+     bool qk_lofi = false,
++    // Bring-up fork (IX.6): the blocked gate MAC (operation_attributes_t::qk_blocked_mac; needs qk_transposed).
++    bool qk_blocked_mac = false,
+     // cluster_axis=None only: the mesh axis outermost in the K-ownership / causal rank order. 0 = row-major,
+     // 1 = column-major. Pass the SP axis when Q, K and the cache are SP-major.
+     uint32_t full_mesh_outer_axis = 0,
+diff --git a/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation_types.hpp b/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation_types.hpp
+index f153aa829b6..c6e5fb0ac8b 100644
+--- a/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation_types.hpp
++++ b/ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation_types.hpp
+@@ -246,6 +246,11 @@ struct operation_attributes_t {
+     // the keys (bfp8, <= 6) srcB's 6, so the products equal HiFi2's (K-30). HASHED.
+     bool qk_transposed{false};
+     bool qk_lofi{false};
++    // Bring-up fork option (DeepSeek-V4.1 IX.6, INDEX_SCORE_BLOCKED; needs qk_transposed; default false = the program
++    // unchanged): each score tile's gate MAC as one blocked call (one unpack context for every head, whole-tile SrcA /
++    // first-row-of-faces SrcB unpacks; kernels/indexer_gate_mac_rows.hpp) instead of a standard mul_tiles_bcast_rows a
++    // head. The same ELWMUL instructions in the same head order: the same bytes. HASHED.
++    bool qk_blocked_mac{false};
+     // The (stripes, per-stripe chunk) pair the invP remap decodes with; the product is the global chunk either way.
+     uint32_t key_stripes() const { return block_cyclic.has_value() ? block_cyclic->sp * key_stripe_split : 1; }
+     uint32_t key_stripe_chunk() const {
+diff --git a/ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp b/ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp
+index 65e5a25ca50..ce1f8785ad7 100644
+--- a/ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp
++++ b/ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp
+@@ -31,6 +31,9 @@
+ #include "block_maxima_pool.hpp"
+ #include "indexer_score_ranges.hpp"  // bring-up fork (PB.7C): per-device query-row ranges
+ #include "indexer_score_zones.hpp"   // diagnostic phase timers (IZ.1; off unless INDEXER_SCORE_ZONES)
++#ifdef INDEXER_SCORE_BLOCKED_MAC
++#include "indexer_gate_mac_rows.hpp"  // bring-up fork (IX.6, qk_blocked_mac): the S^T gate MAC as one blocked call
++#endif
+ 
+ // qk subblock height (head rows per DEST pass).
+ constexpr uint32_t heads_per_dest_pass = get_compile_time_arg_val(num_common_ct_args);
+@@ -224,6 +227,9 @@ inline void set_mul_mode() {
+     MATH((llk_math_eltwise_binary_init<ckernel::EltwiseBinaryType::ELWMUL, ckernel::BroadcastType::ROW, MATH_FIDELITY>(
+         qk_cb, w_cb, 1 /*acc_to_dest*/)));
+     UNPACK((llk_unpack_AB_init<BroadcastType::ROW>(qk_cb, w_cb)));
++#ifdef INDEXER_SCORE_BLOCKED_MAC
++    UNPACK((indexer_gate_mac_rows::unpack_init()));  // IX.6: whole-tile SrcA / first-row-of-faces SrcB unpacks
++#endif
+     return;
+ #endif
+     set_mul_reconfig<qk_cb, w_cb, acc_cb>();
+@@ -241,6 +247,11 @@ void mul_accum_chunk(uint32_t w_base, uint32_t chunk_heads, bool first, uint32_t
+     CircularBuffer qk(qk_cb);
+     qk.wait_front(chunk_heads);
+     tile_regs_acquire();
++#ifdef INDEXER_SCORE_BLOCKED_MAC
++    // IX.6: the same row-broadcast MACs, heads 0.. in order, one unpack context and one math call for the chunk
++    UNPACK((indexer_gate_mac_rows::unpack(qk_cb, w_cb, 0, w_base, chunk_heads)));
++    MATH((indexer_gate_mac_rows::math<MATH_FIDELITY>(chunk_heads)));
++#else
+     for (uint32_t head = 0; head < chunk_heads; ++head) {
+ #ifdef INDEXER_SCORE_QK_T
+         mul_tiles_bcast_rows(qk_cb, w_cb, head, w_base + head, 0);  // IL.1: S^T x the gate row
+@@ -248,6 +259,7 @@ void mul_accum_chunk(uint32_t w_base, uint32_t chunk_heads, bool first, uint32_t
+         mul_tiles_bcast_cols(qk_cb, w_cb, head, w_base + head, 0);
+ #endif
+     }
++#endif
+     tile_regs_commit();
+     tile_regs_wait();
+     pack_reconfig_l1_acc(first ? 0 : 1);  // first chunk overwrites, later chunks accumulate
+diff --git a/ttnn/ttnn/bringup/ds41/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp b/ttnn/ttnn/bringup/ds41/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp
+index 5da3d22f313..3c1aee3b218 100644
+--- a/ttnn/ttnn/bringup/ds41/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp
++++ b/ttnn/ttnn/bringup/ds41/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp
+@@ -710,6 +710,9 @@ ProgramDescriptor build_ring_program_descriptor_impl(
+         if (args.qk_lofi) {
+             compute_kernel.defines.emplace_back("INDEXER_SCORE_QK_LOFI", "1");
+         }
++        if (args.qk_blocked_mac) {  // IX.6: each score tile's gate MAC as one blocked call (same bytes)
++            compute_kernel.defines.emplace_back("INDEXER_SCORE_BLOCKED_MAC", "1");
++        }
+     }
+     // IZ.1 diagnostic: per-phase cycle sums in the three kernels (kernels/indexer_score_zones.hpp), active only under
+     // the device profiler; read when a program is built (clear the program cache to switch it within a process)
+diff --git a/ttnn/ttnn/bringup/ds41/indexer_score/indexer_score_nanobind.cpp b/ttnn/ttnn/bringup/ds41/indexer_score/indexer_score_nanobind.cpp
+index 78c39eb2669..55c5a9fcb43 100644
+--- a/ttnn/ttnn/bringup/ds41/indexer_score/indexer_score_nanobind.cpp
++++ b/ttnn/ttnn/bringup/ds41/indexer_score/indexer_score_nanobind.cpp
+@@ -193,6 +193,9 @@ void bind_indexer_score(nb::module_& mod) {
+             qk_lofi: optional bool (default False; needs qk_transposed): the qk matmul alone at LoFi (the gate
+                 multiply keeps the compute config's fidelity). With q bfloat4_b and the keys bfloat8_b the products
+                 equal HiFi2's (both operands fit LoFi's mantissa bits in this operand order).
++            qk_blocked_mac: optional bool (default False; needs qk_transposed; deepseek_v41_flash_d_p IX.6): each
++                score tile's gate MAC as one blocked call (one unpack context for all heads, whole-tile unpacks)
++                instead of one broadcast multiply a head. The same instructions in the same order: the same scores.
+ 
+         Returns: score [B, 1, Sq, T] bf16 row-major; future/pad columns -inf.
+         )doc",
+@@ -241,6 +244,7 @@ void bind_indexer_score(nb::module_& mod) {
+         nb::arg("keys_gathered") = false,
+         nb::arg("qk_transposed") = false,
+         nb::arg("qk_lofi") = false,
++        nb::arg("qk_blocked_mac") = false,
+         nb::arg("full_mesh_outer_axis") = 0,
+         nb::arg("block_max_output") = nb::none(),
+         nb::arg("block_max_from_length") = 0);

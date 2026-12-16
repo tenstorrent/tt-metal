@@ -997,3 +997,33 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   json was copied to results/ by hand.
 - Per-chunk values (rule 20): none (test only). NON-MODEL CHANGES: none. Re-run: `PYTHONPATH=$PWD python -m
   models.demos.common.bringup gate IX.5 --spec $BRINGUP_SPEC --check` (layers 0-20 load ~3 min + ~2.7 min probe).
+
+## IX.6 (perf role): the indexer score's gate MAC as one blocked call a score tile (INDEX_SCORE_BLOCKED)
+- Expected saving (written before measuring): the change targets only the gate MAC's unpacker overhead (IL.1 zones:
+  1500-1558 of ~5900 unpacker cycles a score tile; 32 standard row-broadcast multiplies at ~47 cycles each, 8 face
+  unpacks + one context handshake a head). Whole-tile unpacks in one context should bring it near the math side's
+  ELWMUL time (IZ.1: ~1300 cycles a tile at HiFi2), i.e. -250..-700 cycles a tile = -5..-12 % of a call:
+  device -0.2..-0.5 ms a 4x2k chunk at 262k, -0.8..-1.9 ms at 1M (3 calls); host 0 (same launches). The relu packs
+  are already one 4-tile pack_block a DEST pass, so that part of IX.5's option 1 has nothing to cut.
+- Load: needs only a held TtIndexer (the op probe) and layers 0-2 (the model probe: layer 2 is the first index
+  source); no full-model load.
+- What was done:
+  - Fork option qk_blocked_mac in ds41/indexer_score: attribute (hashed), validation (needs qk_transposed), the
+    factory define INDEXER_SCORE_BLOCKED_MAC, nanobind arg, kernels/indexer_gate_mac_rows.hpp.
+  - Setting INDEX_SCORE_BLOCKED (tt/settings.py), read per call in TtIndexer.score_qk (tt/indexer.py). It is not in
+    bringup/hooks.py batch_call_settings (outside this task's paths), so the model probe flips the snapshot itself
+    (packed_common.switch).
+  - Probes: tests/perf/test_ix6_score_blocked_probe.py (op, bytes + times), test_ix6_model_probe.py (layers 0-2).
+    test_iz1_score_zones.py got the token xm and a fix: its cleanup used the pre-MW.1 key block_max_out.
+- Result: verdict no_gain (results/IX.6_report.md, probes/IX.6.json; DS41-586).
+  - Exact everywhere: 0 bytes differ.
+  - Op -111 / -70 us at 1M (steady / resumed), 0 at 131k / 262k.
+  - Model cells (3 layers) within +-0.2 ms.
+  - The gate MAC is FPU work (math 1084-1314 cycles a tile). The relu packs were already blocked.
+  - Pairing 2 q rows a mode switch: -3.5..-6 % at 1M, +2..5 % at 262k. Not kept; the kernel is saved at
+    /scratch/dnijemcevic/ix6/compute_indexer_score.pair_variant.cpp.
+- Gotchas:
+  - The direct zones run (safe runner, device profiler) makes the resident runner yield; `resident start` it again.
+  - A kernel-source edit makes the resident runner restart its process: a fresh open and load.
+- Per-chunk values (rule 20): none (a compile-time option; no new runtime argument). NON-MODEL CHANGES: none.
+- Re-run: see results/IX.6_report.md "Re-run".

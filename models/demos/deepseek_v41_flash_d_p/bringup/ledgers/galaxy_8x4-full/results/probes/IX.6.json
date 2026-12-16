@@ -1,0 +1,90 @@
+{
+ "task": "IX.6",
+ "attempt": 1,
+ "key": "cc0f790ef91bd916",
+ "verdict": "no_gain",
+ "evidence": "Op level (tests/perf/test_ix6_score_blocked_probe.py, held plain TtIndexer, IX.5's ship form, one load, 2 rounds x 7 calls a side, slowest chip): the blocked gate MAC (qk_blocked_mac, exact: 0 score / maxima values differ on every chip) moves the call -2.3 / -1.5 % at 1M (steady / resumed) and nothing at 131k / 262k (+6..-31 us, noise +-30). Model level (tests/perf/test_ix6_model_probe.py, layers 0-2, median of 6): +0.09..-0.22 ms, every layer byte-identical, 0 builds. Zones (test_iz1_score_zones.py xm): the gate MAC is FPU work (math 1084-1314 cycles a tile, 32 heads x 2 HiFi2 phases); IL.1's ~47 unpacker cycles a head was a wait. The relu packs are already blocked (pack_block of 4), 4 heads a pass is the fp32 half-sync DEST capacity. Pairing 2 q rows a mode switch: -3.5..-6 % at 1M but +2..5 % at 262k (slowest core). About -0.3 ms a chunk at 1M, not IX.5's -2.4..-4.7.",
+ "op": [
+  {
+   "case": "steady 131072",
+   "off_ms": 0.833,
+   "on_ms": 0.8387
+  },
+  {
+   "case": "resumed 131072",
+   "off_ms": 0.8347,
+   "on_ms": 0.835
+  },
+  {
+   "case": "steady 262144",
+   "off_ms": 1.3965,
+   "on_ms": 1.3973
+  },
+  {
+   "case": "resumed 262144",
+   "off_ms": 1.4308,
+   "on_ms": 1.4001
+  },
+  {
+   "case": "steady 1024000",
+   "off_ms": 4.7907,
+   "on_ms": 4.68
+  },
+  {
+   "case": "resumed 1024000",
+   "off_ms": 4.7898,
+   "on_ms": 4.7197
+  }
+ ],
+ "model": [
+  {
+   "cell": "steady 4x2k 1024000",
+   "off": {
+    "wall_ms": 23.91,
+    "device_ms": 23.52
+   },
+   "on": {
+    "wall_ms": 24.0,
+    "device_ms": 23.62
+   }
+  },
+  {
+   "cell": "resumed 4x2k 1024000",
+   "off": {
+    "wall_ms": 23.96,
+    "device_ms": 23.53
+   },
+   "on": {
+    "wall_ms": 23.78,
+    "device_ms": 23.4
+   }
+  },
+  {
+   "cell": "steady 4x2k 262144",
+   "off": {
+    "wall_ms": 19.41,
+    "device_ms": 19.16
+   },
+   "on": {
+    "wall_ms": 19.29,
+    "device_ms": 19.01
+   }
+  },
+  {
+   "cell": "resumed 4x2k 262144",
+   "off": {
+    "wall_ms": 19.92,
+    "device_ms": 19.66
+   },
+   "on": {
+    "wall_ms": 19.72,
+    "device_ms": 19.44
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix6_score_blocked_probe.py"
+ ],
+ "written": "2026-12-16T01:26:02",
+ "report": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.6_report.md"
+}
