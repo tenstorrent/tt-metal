@@ -31,7 +31,7 @@ first_note() {  # <chain key>: model-free, ends with the chain
 }
 for step in "$@"; do  # no job is sent for a step run1949.sh would refuse
   IFS=: read -r L _ _ _ _ MODE <<< "$step"
-  case $MODE in check | plan=*) ;; *) echo "chain1949: step $L needs check or plan=<letters> as its 6th field"; R=2; exit 2 ;; esac
+  case $MODE in check | plan=?*) ;; *) echo "chain1949: step $L needs check or plan=<letters> as its 6th field"; R=2; exit 2 ;; esac
 done
 n=0
 for step in "$@"; do

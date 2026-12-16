@@ -300,7 +300,7 @@ def main(folder, out, log=None):
                     continue
                 start, end, n, clean, window, verdict = row
                 host += "; QUIET %s clean: %s (%s of %s clips, load1 %s to %s)" % (name, verdict, clean, n, start, end)
-            if any(q[2] and q[2][5] != "yes" for q in quiet):
+            if any(q[2] and q[2][5] != "yes" for q in quiet) or (max(load) > 8 and not all(q[2] for q in quiet)):
                 host += " (box not quiet)"
         elif max(load) > 8:
             host += " (box not quiet)"

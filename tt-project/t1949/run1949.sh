@@ -24,7 +24,7 @@ for f in $DRV $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/first.jpg $IN/las
   [ -e $f ] || { echo "T1949: missing $f"; exit 3; }
 done
 JOB=${BROKER_JOB_TAG:-${TT_DEVICE_MCP_JOB_TAG:-nojob}}; JOB=${JOB%%-*}
-case $CHECK in plan=*) L=$L-j$JOB; export T1949_PLAN=${CHECK#plan=} ;; check) export T1949_PLAN=w ;; *) echo "T1949: check or plan=<letters>, not $CHECK"; exit 2 ;; esac
+case $CHECK in plan=?*) L=$L-j$JOB; export T1949_PLAN=${CHECK#plan=} ;; check) export T1949_PLAN=w ;; *) echo "T1949: check or plan=<letters>, not $CHECK"; exit 2 ;; esac
 mkdir -p $Q/cwd $Q/tmp $Q/out/$L $Q/home
 { [ ! -e $Q/cwd/ttnn ] && [ ! -e $Q/cwd/tt_metal ]; } || { echo "T1949: $Q/cwd holds a tree"; exit 3; }
 source $PYBIN/activate

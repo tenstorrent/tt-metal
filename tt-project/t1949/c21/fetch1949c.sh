@@ -13,7 +13,8 @@ SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 mkdir -p $D/out $D/jobs $D/rows || exit 2
 rsync -a -e "$SSH" --exclude '*.py' --exclude 'stop' $BOX:$Q/out/ $D/out/ || { echo "fetch: no route or no out folder"; exit 1; }
 rsync -a -e "$SSH" $BOX:$Q/jobs/ $D/jobs/ || exit 1
-$SSH $BOX "grep -a 't1949\|1949' $L/quiet/rows.log | tail -n 20" > $D/quiet-rows.log 2> /dev/null
+$SSH $BOX "grep -a 't1949\|1949' $L/quiet/rows.log | tail -n 20" > $D/quiet-rows.log.new 2> /dev/null
+[ -s $D/quiet-rows.log.new ] && mv $D/quiet-rows.log.new $D/quiet-rows.log   # an empty read keeps the rows already here
 last() { ls -d $D/out/$NAME-$1[0-9] 2> /dev/null | sort -V | tail -n 1; }   # the last send of a step
 # job pairs: order 6525's served recipe (q4a, q4b: 4 forwards) and the 8-forward repeat (q8a, q8b)
 for pair in "q4a q4b comb4" "q8a q8b comb8f"; do

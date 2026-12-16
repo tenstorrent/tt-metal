@@ -319,6 +319,21 @@ Done:
 4. Notes: the wrong-header line and every line on the key corrected (rule: the key goes to 1 only on a tree at or
    past 5b8e5dee0004; on 54bc1bd94258 leave it unset or 0).
 
-Next: commit, lean lane on `git diff 4e0ffc5d824f..HEAD` (fix each `block:`), `ttp checks --target origin/ltx-rt`,
-remove this task's kit on yyz2-c21u08 (`/mnt/raid/smarton/fasth3-c21u08/t1949`, ledger entry 10945; after that
-`c21/fetch1949c.sh` has nothing to fetch, the local data is complete), `tp-commit --check`, result.json.
+5. Lean lane (fresh opus reviewer, skill tt-ponytail-review) on `git diff 4e0ffc5d824f..HEAD`:
+   - at f5c49933ef50: fail, 1 block (chain1949.sh still sent run1949.sh a `-` as 5th argument: a blx04 job that
+     would exit 2 at once) and 3 notes (stale stop / done files, a job with no QUIET row dropped silently, an empty
+     plan letter). All four fixed in 88ffa08d6e0a: the chain refuses a step without `check` or `plan=<letters>` before
+     it sends any job.
+   - at 88ffa08d6e0a: pass, 0 blocks, 2 notes (no QUIET row and load over 8 lost the not-quiet mark; `plan=` with no
+     letters accepted). Both fixed in the commit after it, and fetch1949c.sh keeps the saved quiet rows when a read
+     comes back empty.
+   The six tables regenerated with the final time1949.py are byte-equal to the ones on disk.
+6. `ttp checks --target origin/ltx-rt` at 88ffa08d6e0a: 4 checks passed (run 7884 `checks.log`); run again on the
+   final head.
+7. Kit on yyz2-c21u08 removed at 06:10 PST with the ledger's undo command (`/mnt/raid/smarton/fasth3-c21u08/t1949`,
+   0.5 G; /mnt/raid 216 G free), ledger entry 10945 closed. Before it: all five t1949 jobs there `completed`, none
+   running or queued; rsync dry run of out/ and jobs/: 0 files to copy. `c21/fetch1949c.sh` and `c21/job1949c.sh` now
+   need `c21/stage1949c.sh` again before they can run; the local data under /home/smarton/fasth3/data/t1949/c21 is complete.
+8. Obligations o966, o973, o983, o996: all `received` (o996 by task 1956's note b725db21c1962afd). Nothing sent to sulphur.
+
+Left: result.json (status done, `no_push`), with the chat message for c3897f6.
