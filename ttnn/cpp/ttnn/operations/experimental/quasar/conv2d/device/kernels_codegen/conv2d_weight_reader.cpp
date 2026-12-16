@@ -164,11 +164,9 @@
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
 #ifdef CONV2D_WMC
+#include "api/core_local_mem.h"
 #include "api/dataflow/endpoints.h"
 #include "api/semaphore.h"
-#endif
-#ifdef CONV2D_WMC_BIAS_ROWS
-#include "api/core_local_mem.h"
 #endif
 
 void kernel_main() {
@@ -251,6 +249,52 @@ void kernel_main() {
     };
 #endif
     Noc noc;
+#ifdef CONV2D_WMC_BANK_READS
+#if !defined(CONV2D_WMC_PIPE) || defined(CONV2D_WSLOT)
+    static_assert(
+        false, "a share's reads bank by bank (CONV2D_WMC_BANK_READS): the PIPE wave, the slice not by groups");
+#endif
+    // A share's reads on the stateful one-packet path, whole tiles: slots [begin, end) of the slice, slot e's page
+    // page_of(e) to the L1 address at_of(e). The hart issues a read on this path sooner than one through the accessor.
+    // Per DRAM bank the command buffer keeps the bank's node and the length, so the reads go bank by bank (a bank
+    // holds every `banks`-th page, `pitch` bytes apart), from bank `lead` on: a reader keeps one bank busy at a time,
+    // so the host asks for this path only where the readers at once are few (Plan::wmc_bank_reads), and each starts
+    // on a bank of its own.
+    auto read_slots =
+        [&](const auto& acc, uint32_t begin, uint32_t end, uint32_t bytes, uint32_t lead, auto page_of, auto at_of)
+            __attribute__((always_inline)) {
+                const uint32_t banks = acc.contiguous_page_stride();
+                const uint32_t pitch = acc.get_aligned_page_size();
+                const bool pow2 = (banks & (banks - 1)) == 0;
+                const uint32_t shift = __builtin_ctz(banks);
+                const CoreLocalMem<uint8_t> l1(uintptr_t{0});  // a read lands at its absolute L1 address
+                for (uint32_t i = 0; i < banks; ++i) {
+                    const uint32_t bank = (lead + i) % banks;
+                    bool open = false;
+                    uint64_t first = 0;  // the bank's page 0, as the pages found in it place it
+                    for (uint32_t e = begin; e < end; ++e) {
+                        const uint32_t page = page_of(e);
+                        const uint32_t index = pow2 ? page >> shift : page / banks;
+                        if (page - index * banks != bank) {
+                            continue;
+                        }
+                        if (!open) {
+                            const uint64_t src = acc.get_noc_addr(page);
+                            noc.set_async_read_state<NocOptions::TXN_ID, NOC_MAX_BURST_SIZE>(
+                                PrecomposedUnicastEndpoint{}, bytes, {.noc_addr = src}, NocOptVals{.trid = 0});
+                            first = src - static_cast<uint64_t>(index) * pitch;
+                            open = true;
+                        }
+                        noc.async_read_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                            PrecomposedUnicastEndpoint{},
+                            l1,
+                            bytes,
+                            {.noc_addr = first + static_cast<uint64_t>(index) * pitch},
+                            {.offset_bytes = at_of(e)});
+                    }
+                }
+            };
+#endif
 #if defined(CONV2D_WMC) && defined(CONV2D_WMC_HEAD)
     // ---- The head-first wave: see the head comment. ----
 #if defined(CONV2D_SPLIT_W) || defined(CONV2D_WMC_SUB) || defined(CONV2D_WMC_SELF)
@@ -643,7 +687,37 @@ void kernel_main() {
             }
         }
 #else
-        for (uint32_t e = share_begin; e < share_end; ++e) {
+#ifdef CONV2D_WMC_BANK_READS
+        const bool by_bank = !poll;
+        if (by_bank) {
+            // (nothing pushed yet: the rings' slots are at their first addresses)
+            read_slots(
+                acc_weight,
+                share_begin,
+                share_end,
+                tile_bytes,
+                col_start / N_b + rank,
+                [&](uint32_t e) __attribute__((always_inline)) {
+#ifdef CONV2D_WMC_SUB
+                    return slice_page(e);
+#else
+                    const uint32_t k = e / N_b;
+                    return k * n_tiles + col_start + (e - k * N_b);
+#endif
+                },
+                [&](uint32_t e) __attribute__((always_inline)) {
+#ifdef CONV2D_SPLIT_W
+                    if (e >= t_lo) {
+                        return base_hi + (e - t_lo) * stride;
+                    }
+#endif
+                    return base_lo + e * stride;
+                });
+        }
+#else
+        constexpr bool by_bank = false;
+#endif
+        for (uint32_t e = by_bank ? share_end : share_begin; e < share_end; ++e) {
 #ifdef CONV2D_WMC_SUB
             const uint32_t page = slice_page(e);
 #else
