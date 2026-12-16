@@ -23,10 +23,15 @@ void bind_tilize(nb::module_& mod) {
         tile height. ``ttnn.tilize_with_val_padding`` pads other shapes.
 
         A ``BFLOAT16``, ``FLOAT32``, ``INT32``, ``UINT32`` or ``UINT16`` TILE input whose tile height differs from that of
-        ``tile`` is re-tiled into ``tile``. One of the two tile heights must divide the other. For a sharded input with
-        more than one matrix, each matrix must keep its padded height in the output, as it does when the second-to-last
-        dimension is a multiple of both tile heights. An interleaved input needs an interleaved output. A sharded input
-        must be in L1, with shard heights that are multiples of both tile heights, and ``sub_core_grids`` set to `None`.
+        ``tile`` is re-tiled into ``tile``. One of the two tile heights must divide the other.
+
+        - Interleaved input: the output must be interleaved too.
+        - Sharded input: the input must be in L1, with shard heights that are multiples of both tile heights, and
+          ``sub_core_grids`` must be `None`. The output must be in L1, sharded with the input's memory layout or, for a
+          HEIGHT_SHARDED input, interleaved. For an input of shape ``[..., H, W]`` whose dimensions before ``H``
+          multiply to more than 1, let ``P`` be ``H`` rounded up to the input tile height: a sharded output needs ``P``
+          to be a multiple of the output tile height, and an interleaved output needs ``H`` rounded up to the output
+          tile height to equal ``P``.
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor, on device.
