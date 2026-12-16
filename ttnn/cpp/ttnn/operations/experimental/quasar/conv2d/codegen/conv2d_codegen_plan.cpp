@@ -83,13 +83,21 @@ constexpr double kSnakeRate = 18.9;
 // kHeadMaxShares, conv2d_codegen_plan.hpp).
 constexpr i64 kHeadShareTiles = 32;
 constexpr i64 kHeadReadersPart = 6;
-// NEO_CHANNELS's head-first wave (kNeoChannelsHead*): a tile page's DRAM issue, a tile's multicast stream and a
-// multicast's fixed cost on one timeline; the most shares read from DRAM at once; a last share of more tiles is halved
-// where a reader is free; the first pass group goes out in two halves where a member is free.
-constexpr double kNeoChannelsHeadIssue = 49.0;
-constexpr double kNeoChannelsHeadStream = 25.0;
+// NEO_CHANNELS's head-first wave (kNeoChannelsHead*), on one timeline from the readers' first read: a tile page's DRAM
+// issue and what a share's send waits for beside its issue (Landing: DRAM's latency and the injector's own send); a
+// tile's multicast stream where the next multicast follows at once (the receivers' L1 takes the tiles in), or its time
+// on the link and a multicast's fixed cost where the next injector first has to see the landing word (a short
+// share); a bias tile's rows read and what the bias costs beside its tiles; the most shares read from DRAM at once; a
+// last share of more tiles is halved where a reader is free; the first pass group goes out in two halves where a
+// member is free.
+constexpr double kNeoChannelsHeadIssue = 53.0;
+constexpr double kNeoChannelsHeadLanding = 500.0;
+constexpr double kNeoChannelsHeadStream = 33.0;
+constexpr double kNeoChannelsHeadLink = 20.0;
 constexpr double kNeoChannelsHeadFixed = 400.0;
-constexpr i64 kNeoChannelsHeadReaders = 4;
+constexpr double kNeoChannelsHeadBiasIssue = 17.0;
+constexpr double kNeoChannelsHeadBiasFixed = 700.0;
+constexpr i64 kNeoChannelsHeadReaders = 6;
 constexpr i64 kNeoChannelsHeadTailTiles = 96;
 constexpr bool kNeoChannelsHeadFirstHalves = true;
 // NEO_CHANNELS's wave is the streamed head-first one where the group is one rectangle and the slice fits its packed
@@ -107,26 +115,36 @@ double neo_channels_sum(const std::vector<double>& values) {
 }
 
 // The head-first wave's shares of a slice of `total` rows of `row_tiles` slots, in rows, at most `most` shares: the
-// stream's first item is the group's bias; share j + 1 is the largest that has landed from DRAM when the multicast of
-// share j is delivered (every share is issued from the start). The fewest shares whose ramp covers the slice, the last
-// one the rest; where `most` shares do not cover it, the first share as much larger as makes the ramp cover it
-// exactly. A last share over kNeoChannelsHeadTailTiles is halved where a reader is free.
+// stream's first item is the group's bias; share j + 1 is the largest that has landed from DRAM, and can be sent, when
+// the multicast of share j is delivered (every share is issued from the start). The fewest shares whose ramp covers
+// the slice, the last one the rest; where `most` shares do not cover it, the first share as much larger as makes the
+// ramp cover it exactly. A last share over kNeoChannelsHeadTailTiles is halved where a reader is free.
 std::vector<i64> neo_channels_head_ramp(i64 total, i64 row_tiles, i64 bias_tiles, i64 most) {
-    const double issue = kNeoChannelsHeadIssue, stream = kNeoChannelsHeadStream, fixed = kNeoChannelsHeadFixed;
+    const double issue = kNeoChannelsHeadIssue, landing = kNeoChannelsHeadLanding;
     const double tiles = static_cast<double>(total * row_tiles);
-    const double bias_done = bias_tiles ? static_cast<double>(bias_tiles) * (issue + stream) + fixed : 0.0;
+    const double bias_done =
+        bias_tiles ? static_cast<double>(bias_tiles) * (kNeoChannelsHeadBiasIssue + kNeoChannelsHeadStream) +
+                         kNeoChannelsHeadBiasFixed
+                   : 0.0;
+    // The tiles of a share that has landed and can be sent at `t`, and when the multicast after a share of `n` tiles
+    // sent at `t` can go.
+    auto landed = [&](double t) { return std::max(0.0, t - landing) / issue; };
+    auto next = [&](double t, double n) {
+        return std::max(t, landing + issue * n) +
+               std::max(kNeoChannelsHeadStream * n, kNeoChannelsHeadLink * n + kNeoChannelsHeadFixed);
+    };
     auto ramp = [&](double first, i64 count) {
         std::vector<double> sizes;
         double t = bias_done;
         double n = first;
         for (i64 i = 0; i < count; ++i) {
             sizes.push_back(n);
-            t = std::max(t, issue * n) + stream * n + fixed;
-            n = t / issue;
+            t = next(t, n);
+            n = landed(t);
         }
         return sizes;
     };
-    const double least = std::max(static_cast<double>(row_tiles), bias_done / issue);
+    const double least = std::max(static_cast<double>(row_tiles), landed(bias_done));
     i64 count = most;
     for (i64 c = 1; c <= most; ++c) {
         if (neo_channels_sum(ramp(least, c)) >= tiles) {
@@ -139,12 +157,11 @@ std::vector<i64> neo_channels_head_ramp(i64 total, i64 row_tiles, i64 bias_tiles
         double t = bias_done;
         i64 left = total;
         for (i64 j = 0; j < count - 1; ++j) {
-            const i64 fit = static_cast<i64>(t / issue / static_cast<double>(row_tiles));
+            const i64 fit = static_cast<i64>(landed(t) / static_cast<double>(row_tiles));
             const i64 r = std::max<i64>(1, std::min(fit, left - (count - 1 - j)));
             rows.push_back(r);
             left -= r;
-            const double share = static_cast<double>(r * row_tiles);
-            t = std::max(t, issue * share) + stream * share + fixed;
+            t = next(t, static_cast<double>(r * row_tiles));
         }
         rows.push_back(left);
     } else {
