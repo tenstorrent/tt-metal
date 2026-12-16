@@ -132,5 +132,53 @@ exit 2
     EXPECT_TRUE(std::filesystem::exists(read(root_ / "after") + ".gch"));
 }
 
+using PchChecksumDeathTest = CompilerVersionTest;
+
+// ccache with pch_external_checksum keys PCH users on <gch>.sum. It must not change when
+// the same PCH is rebuilt into different bytes, and must exist when a cached .gch is reused.
+TEST_F(PchChecksumDeathTest, SumIsStableAcrossByteDifferentRebuilds) {
+    const auto umbrella = root_ / "pch.h";
+    write(umbrella, "#include <array>\n");
+    // Like GCC, this compiler never writes the same artifact twice.
+    script(compiler_, R"(if [ "$1" = --version ]; then
+    echo "SFPI version one"
+    exit 0
+fi
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -o ]; then
+        shift
+        echo "artifact $$" > "$1"
+        exit 0
+    fi
+    shift
+done
+exit 2
+)");
+    const auto pch_root = root_ / "pch";
+    // Each death-test child has a fresh in-process PCH map, like a new JIT process.
+    const auto build_in_child = [&](const std::string& result) {
+        const auto path = ensure_pch(compiler_.string(), "O2", "", umbrella, pch_root);
+        if (path.empty()) {
+            std::_Exit(1);
+        }
+        write(root_ / (result + ".gch"), read(path + ".gch"));
+        write(root_ / (result + ".sum"), read(path + ".gch.sum"));
+        write(root_ / (result + ".path"), path);
+        std::_Exit(0);
+    };
+    ASSERT_EXIT(build_in_child("first"), ::testing::ExitedWithCode(0), "");
+    std::filesystem::remove_all(pch_root);  // a fresh cache rebuilds the PCH
+    ASSERT_EXIT(build_in_child("rebuilt"), ::testing::ExitedWithCode(0), "");
+    ASSERT_NE(read(root_ / "first.gch"), read(root_ / "rebuilt.gch"));
+    EXPECT_FALSE(read(root_ / "first.sum").empty());
+    EXPECT_EQ(read(root_ / "first.sum"), read(root_ / "rebuilt.sum"));
+
+    // A .gch left by a run that wrote no .sum still gets one.
+    std::filesystem::remove(read(root_ / "rebuilt.path") + ".gch.sum");
+    ASSERT_EXIT(build_in_child("reused"), ::testing::ExitedWithCode(0), "");
+    EXPECT_EQ(read(root_ / "rebuilt.gch"), read(root_ / "reused.gch"));
+    EXPECT_EQ(read(root_ / "first.sum"), read(root_ / "reused.sum"));
+}
+
 }  // namespace
 }  // namespace tt::jit_build

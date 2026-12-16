@@ -264,8 +264,9 @@ void JitBuildEnv::init(
     // Tools
     const static bool use_ccache = std::getenv("TT_METAL_CCACHE_KERNEL_SUPPORT") != nullptr;
     if (use_ccache) {
-        // ccache requires sloppiness settings for both PCH creation and consumption
-        this->gpp_ = "ccache sloppiness=pch_defines,time_macros ";
+        // ccache requires sloppiness settings for both PCH creation and consumption.
+        // pch_external_checksum keys PCH users on the .gch.sum that ensure_pch writes.
+        this->gpp_ = "ccache sloppiness=pch_defines,time_macros pch_external_checksum=true ";
     } else {
         this->gpp_ = "";
     }

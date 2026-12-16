@@ -5,6 +5,7 @@
 #include "pch.hpp"
 
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -85,7 +86,36 @@ std::string ensure_pch(
         return result;
     }
 
+    // GCC does not build the same .gch twice, so ccache (with pch_external_checksum) hashes
+    // <gch>.sum in place of the .gch bytes. The key stands for the .gch: it covers the compiler
+    // and its version, the flags and the umbrella text, but not the toolchain headers the
+    // umbrella includes, which change only with the compiler version. Written once, before the
+    // .gch is published, so no compile sees the .gch without it or sees it change.
+    const fs::path sum = gch.string() + ".sum";
+    const auto publish_sum = [&] {
+        if (fs::exists(sum, ec)) {
+            return;
+        }
+        const fs::path sum_temp = utils::FileRenamer::generate_temp_path(sum);
+        std::ofstream sum_file(sum_temp);
+        sum_file << key << '\n';
+        sum_file.close();
+        std::error_code rename_ec;
+        if (!sum_file.fail()) {
+            fs::rename(sum_temp, sum, rename_ec);
+        }
+        if (sum_file.fail() || rename_ec) {
+            fs::remove(sum_temp, ec);
+            log_warning(
+                tt::LogBuildKernels,
+                "Cannot write {}: {}. Kernel ccache keys on the .gch bytes instead.",
+                sum.string(),
+                rename_ec ? rename_ec.message() : "write failed");
+        }
+    };
+
     if (fs::exists(gch)) {  // built by an earlier run against this same cache
+        publish_sum();
         result = header.string();
         return result;
     }
@@ -119,6 +149,7 @@ std::string ensure_pch(
         fs::remove(temp, ec);
         return result;
     }
+    publish_sum();
     fs::rename(temp, gch, ec);
     if (ec) {
         fs::remove(temp, ec);
