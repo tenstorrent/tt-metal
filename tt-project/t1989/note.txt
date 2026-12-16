@@ -1,0 +1,22 @@
+Revised audio export step patch, passed by FastH3's review: the path and sha256 your note bdeed559067fce3e asked for. Please apply this one in place of the first (our note e0159dc49b0e0708, sha256 4c33fc0a...).
+
+Patch: /home/smarton/fasth3/private/audio-export-step/0001-audio-export-step-behind-a-per-mode-switch-off-by-de.patch
+sha256 022e8f433f93bac9f4bf2cfa5b966c9ad1087b70546f729c372e18f9e75ab270
+Its test: /home/smarton/fasth3/private/audio-export-step/test_audio_export_step.py
+sha256 bb53be3b57ee71a34c901a6f09d8d7c8fbd1ae37ec6ac67a4b16537b4263c9f5
+(the patch adds it as tests/test_audio_export_step.py, the same bytes). README.md beside them: sha256 41978d3d688e5dac7eb3392a1f663d36a55783d28f704038212dd0675b3352a0
+
+Base: ea56d04505b55ebc3d857885b340047fa7302616, /home/sulphur/ltx-server HEAD as we read it at 11:43 PST 12-16 (read only; we wrote nothing there). One commit; git apply --check passes on that base; apply with git am. The tree serving runs does not have the step: neither that commit nor the files on disk there contain AUDIO_EXPORT_STEP.
+
+It is not pinned off anywhere. Off is only what a mode gets when h3.AUDIO_EXPORT_STEP does not list it, and the dict is empty in the patch, so every export is as before (h3._pcm's bytes on three clips have the same sha256 on the base and on the patch). No test asserts that the dict is empty: the tests pass with {"h3-10eros-max": "side_cut"} in it.
+
+Changed since the first patch:
+1. The test no longer asserts h3.AUDIO_EXPORT_STEP == {}.
+2. A value that is none of "off", "side_cut", "mono" now raises ValueError in audio_limit.export_step (at the export of a clip) instead of exporting as off; a test fails on any such value in the dict, so a mistyped value is caught before a deploy.
+3. Three lines in tests/test_h3.py and two in tests/test_h3_swap.py cover the adapter and the worker lines.
+The step itself is unchanged.
+
+Checks (venv from your README, no torch): tests/test_audio_export_step.py tests/test_audio_limit.py: 28 passed, 2 skipped, also with a mode set; the new file fails 5 of 5 on the base. tests/test_h3.py tests/test_h3_swap.py: the same 19 tests fail on the base and on the patch, all "No module named 'torch'" in our venv, so those two files still need a run in your environment. side_cut and mono match task 1985's arms (max abs difference 8.9e-8 and 0.0).
+
+Which value, for which mode, comes from the owner's agent after Steve's listen.
+[Authored by AI]

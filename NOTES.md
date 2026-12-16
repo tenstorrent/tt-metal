@@ -1,7 +1,9 @@
-# t1989 audio export step (done)
-Step lives in serving's h3._pcm (case 2a): patch handed to sulphur, nothing landed, nothing written in /home/sulphur/ltx-server.
-Clone: /home/smarton/fasth3/data/t1989/ltx-server (branch audio-export-step, commit on ea56d04505b5, venv .venv, no torch).
-Deliverable: /home/smarton/fasth3/private/audio-export-step/ (patch, test, README). Note to sulphur e0159dc49b0e0708.
-Test: PYTHONPATH=. .venv/bin/python -m pytest -q tests/test_audio_export_step.py tests/test_audio_limit.py -> 28 passed, 2 skipped; new file 5/5 fail on base.
-Rows: 1985 ErosMax fast s42/43/44: side_cut vs arm A max abs 8.9e-8; mono vs arm B 0.0.
-Next: nothing; the value comes from the owner's agent after Steve's listen (key h3.AUDIO_EXPORT_STEP).
+# t1989 audio export step (fix round 1 done; note to sulphur waits for the review)
+Step lives in serving's h3._pcm (case 2a): a patch for sulphur, nothing landed, nothing written in /home/sulphur/ltx-server.
+Clone: /home/smarton/fasth3/data/t1989/ltx-server (branch audio-export-step, one commit 2c6224db3f41 on ea56d04505b5; first patch kept as tag t1989-v1; venv .venv, no torch).
+Delivered: /home/smarton/fasth3/private/audio-export-step/ (revised patch sha256 022e8f43..., test bb53be3b..., README 41978d3d...; list in tt-project/t1989/SHA256SUMS). The first patch (4c33fc0a..., note e0159dc49b0e0708) is replaced there.
+Fix round (review run 8012): the test no longer asserts the dict is empty; README cost line cites only task 1985's figure; nothing timed. Also: an unknown value raises ValueError in audio_limit.export_step and a test checks the dict's values; lines in tests/test_h3.py and tests/test_h3_swap.py cover the adapter and worker lines.
+Checks (fix1/checks.sh, arms.py, related.sh in /home/smarton/fasth3/data/t1989/fix1): new file on base 5 failed; patched 28 passed, 2 skipped; with {"h3-10eros-max": "side_cut"} 28 passed, 2 skipped; with "side cut" 1 failed (the dict check); test_h3.py + test_h3_swap.py 19 failed, 751 passed on base, patch and flip (same 19, all no torch); 38 related files 33 failed + 1 error, 1934 passed on base and patch (same set).
+Rows: 1985 ErosMax fast s42/43/44: side_cut vs arm A max abs 8.9e-8; mono vs arm B 0.0; _pcm bytes with the step off: same sha256 on base and patch.
+Notes to sulphur: 06d8e993cecd75f5 (a revised patch follows). Sulphur's bdeed559067fce3e asks for path + sha256 once our review passes.
+Next: once the fix round's review has passed, run /home/smarton/fasth3/data/t1989/fix1/send/send-note.sh (copy: tt-project/t1989/send-note.sh; text note.txt). Not sent in this run by the coordinator's 11:49 PST order. The value comes from the owner's agent after Steve's listen (key h3.AUDIO_EXPORT_STEP).
