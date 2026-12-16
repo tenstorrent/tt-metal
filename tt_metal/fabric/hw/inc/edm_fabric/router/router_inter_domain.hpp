@@ -374,7 +374,9 @@ __attribute__((noinline, cold)) void exchange_markers() {
             PACKET_WORD_SIZE_BYTES,
             given_up);
         set_inter_domain_state(InterDomainState::WAIT_PEER_MARKER);
-        const bool met = sent && wait_until([c] { return c->peer_marker != 0; }, given_up);
+        // The peer's marker counts only when the router sees it before the timeout has expired.
+        const bool met =
+            sent && wait_until([c] { return c->peer_marker != 0; }, given_up) && !timeout.expired();
         if (!met && !terminating() && !forced(request)) {
             set_inter_domain_state(InterDomainState::NOTIFY_HOST);
             uint32_t polls = 0;
