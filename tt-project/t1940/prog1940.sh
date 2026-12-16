@@ -4,7 +4,7 @@
 # progress on o948, once per stage: fwd2 (forward 2's denoised prediction), small (small pass end + learned upscale),
 # final (the full-size forward's latents). With no row for 105 min it records progress with the run's last log line.
 # After the small row it reads the first block line of the full-size forward into meas/p2-block.txt (probe stage rate).
-#   ttp detach t1940-prog --step none --idle-ok "waits on the recipe run" -- bash tt-project/t1940/prog1940.sh
+#   ttp detach t1940-prog2 --step none --idle-ok "waits on the recipe run" -- bash tt-project/t1940/prog1940.sh
 # DRY=1: prints what it would send and leaves after one round. State: /home/smarton/fasth3/data/t1940/meas/posted-<stage>,
 # pcc-<stage>.txt; an empty /home/smarton/fasth3/data/t1940/prog.stop ends it.
 set -uo pipefail
@@ -24,6 +24,7 @@ send() { # stage text [note]
     "$TTP" note "$2" < /dev/null > "$M/note-$1.out" 2>&1; say "note $1 rc $? ($n characters)"
   fi
   "$TTP" obligation progress o948 "$2" --task 1940 < /dev/null > "$M/prog-$1.out" 2>&1; say "progress $1 rc $?"
+  "$TTP" progress report result --key "t1940-$1-$(date +%H%M)" "$2" < /dev/null > /dev/null 2>&1 || true
   last=$(date +%s)
 }
 row() { # stage: pcc1940.py on what is home, then the note of that stage; 0 when sent

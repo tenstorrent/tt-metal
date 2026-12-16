@@ -22,7 +22,7 @@ esac
 [ "$(date -d "$(uptime -s)" +%s)" -gt 1797387000 ] && why="blx04 was restarted: the watchers are gone"
 [ -e "$S/7728/t1940-rec.rc" ] && [ ! -s "$R/s42/done-latents.json" ] && why="watcher t1940-rec has ended without the recipe's latents"
 [ -e "$S/7736/t1940-refdec.rc" ] && [ "$(u "$L/c31ref/PULLED")" -lt 2 ] && why="watcher t1940-refdec has ended before its two decodes"
-[ -e "$S/7745/t1940-prog.rc" ] && [ "$(u "$L/c31ref/PULLED")" -lt 2 ] && why="watcher t1940-prog has ended early"
+[ -e "$S/7745/t1940-prog2.rc" ] && [ "$(u "$L/c31ref/PULLED")" -lt 2 ] && why="watcher t1940-prog2 has ended early"
 [ "$(n "$R/STARTS-s42")" -gt "${3:-4}" ] && why="the recipe run was started again"
 [ -n "$why" ] && { echo "t1940: wake: $why"; exit 0; }
 echo "t1940: waiting (stage ${2:-time}): the recipe run in the authors' code on yyz2-c21u08 and the decodes on yyz2-c31u02"; exit 1
