@@ -43,3 +43,23 @@ Run 7885 started 05:17 PST 2026-12-16. Fork: ltx-rt 7e0d7e11c5af.
 - Running detached (run 7885): `t1965-vb` (VBench; `$TTP_RUN_DIR/t1965-vb.rc`), `t1965-a2` (job a2: the same A/B on tree-d2770f22abba, timeout 375 s; at 05:54 PST blx04 ran another owner's job 038 and task 1967's job 039 waited, the chain re-submits by itself).
 - Gates before the landing: VBench on not worse than off; job a2 exit 0, `on` rows carry "stepped on the device", shas equal a1's, saving at least 0.1 s.
 - Next step: read `t1965-vb.rc` and the 6 `VB` lines, `t1965-a2.rc` and `/home/smarton/fasth3/data/t1965/out/a2-1/rows.jsonl`; land; write result.json (table, reconcile, gap, sheet path, verdicts, follow-ups: default-on for this cell, the other LCM cells, what is left to 8.0 s, the harness owners row). If job a2 is not in by about 06:35 PST: hand off `waiting` on `ttp detach --check $TTP_RUN_DIR/t1965-a2.rc`.
+
+## State at 06:04 PST (after the 7th compaction)
+
+- VBench done, passes (`t1965-vb.rc` 0). subject / background / imaging: off s42 0.9700 / 0.9734 / 0.7045, s43 0.9733 / 0.9762 / 0.7290,
+  s44 0.9735 / 0.9783 / 0.7310; on s42 0.9698 / 0.9770 / 0.7077, s43 0.9733 / 0.9752 / 0.7291, s44 0.9738 / 0.9785 / 0.7362.
+  Means: off 0.9723 / 0.9759 / 0.7215, on 0.9723 / 0.9769 / 0.7243. Largest drop on one seed 0.0010 (background s43), under off's
+  seed-to-seed SD (0.0025). Every quality gate of step 4 is through.
+- Where the switch acts: `policy.py` `SAMPLER_LCM_DEFAULT` is empty, so a job steps with LCM only where `MINIMAX_H3_SAMPLER=lcm` is set;
+  `pipeline_minimax_h3.py` `lcm_on_device = not traced and env == "1"`: every untraced LCM job, a traced job keeps the host step.
+- `bin/fasth3-rows-owners.json` is in the harness's own repository (line 84, `beyond-list` owners [925]): a harness follow-up adds 1965.
+  No `fasth3-gap-row` in this task (switch off by default; the default-on follow-up records beyond-list 0.405).
+- Kit added: `tt-project/t1965/gate1965.py` (a2 against a1: same bytes, on clips stepped on the device, saving >= 0.1 s; prints `GATE {json}`),
+  `tt-project/t1965/finish1965.sh` (gate, then `land1965.sh`: `ttp push` from the land worktree, `landed:` note; log
+  `/home/smarton/fasth3/data/t1965/finish.log`), `tt-project/t1965/mkresult.py` (writes run 7885's result.json:
+  `python3 mkresult.py landed <sha12> '<GATE json>'` or `waiting`; a later run changes `RUN` in it to its own run folder).
+- Job a2 (the A/B on the exact land head d2770f22abba): submitted as blx04 broker job 041 at 06:00:21 PST (try 24), about 250 s of running.
+  `$TTP_RUN_DIR/t1965-a2.rc` appears when the chain ends.
+- Exact next step: when `t1965-a2.rc` is 0: `ttp detach t1965-land -- bash tt-project/t1965/finish1965.sh` (absolute path), read
+  `t1965-land.rc`, `finish.log`, `land.log`; then `python3 tt-project/t1965/mkresult.py landed <sha12> '<GATE json>'`; remove the
+  land worktree `tt-project/worktrees/t1965-land` and branch `ttp/t1965-land`; `tp-commit --check`.
