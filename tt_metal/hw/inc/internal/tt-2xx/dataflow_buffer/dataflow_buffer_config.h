@@ -194,7 +194,12 @@ constexpr uint8_t DFB_HART_FLAG_TRISC_MASK = 0x0Fu;
 // host defines DFB_SFPU_PIPELINE for exactly those. Otherwise trisc3 carried both roles for ops
 // whose tensix_trisc_mask test is false at runtime on every DFB, and that mask is no compile-time
 // constant, so nothing could drop them: issue #69923.
-#if defined(UCK_CHLKC_ISOLATE_SFPU) && defined(DFB_SFPU_PIPELINE)
+//
+// FW_BUILD stays as it was. Firmware is built once per TRISC, without any kernel's defines, and
+// trisc.cc's g_dfb_interface / g_dfb_logical_to_compact / g_dfb_tc_slots plus
+// setup_local_dfb_interfaces sit behind DFB_TRISC_HAS_INTERFACE -- an opted-in kernel links against
+// them, so gating the firmware on a kernel define would leave those symbols undefined.
+#if defined(UCK_CHLKC_ISOLATE_SFPU) && (defined(FW_BUILD) || defined(DFB_SFPU_PIPELINE))
 #define DFB_TRISC_SFPU_PIPELINE 1
 #else
 #define DFB_TRISC_SFPU_PIPELINE 0
