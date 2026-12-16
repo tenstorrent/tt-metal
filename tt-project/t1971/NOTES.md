@@ -760,3 +760,46 @@ st5 (43af2ee2c2d5) and tx5 (b8e76868a126): task 1991's landings.
 12:27 PST (run 8056): the hand-off of run 8042 was not taken (its on_pass_cmd wrote no hand-off). Written again without
 an on_pass_cmd: the harness runs nothing on a passed probe, so the next wake runs finish-nine.sh itself (step 2 above),
 after the looks.
+
+## State 13:30 PST 12-16 (run 8065)
+
+Posted in this run (texts in /home/smarton/fasth3/data/t1971/note-*.txt): nine-seed rows of fl5p4, st10p4 + st5p4,
+tx10p4 (no VERDICT line: each has a miss at 1.5 times its bar or more, or a seed over a per-seed bar); 'ROWS lcm cells
+CPU rescore, 2' (fl10 motion, st10 motion, st5 subject pass on the Beanfield host). Seconds saved over nine seeds:
+fl5p4 0.387, st10p4 0.459, st5p4 0.400, tx10p4 0.480 s a clip. The coordinator posted the first three in chat as
+'no cell goes on yet'. fl6 stays 'miss' and off (update 12:42 PST). fl5 off by the owner's word.
+
+Coordinator update 13:02 PST, three items, and what was done:
+1. CPU lines: copies to yyz2-c31u02 stopped. `ttp detach --stop` of t1971-rescore, t1971-after-j14, t1971-c8,
+   t1971-reread (they were killed, so a run folder of fasth3-score-bean may be left under
+   /mnt/raid/smarton/fasth3-score on yyz2-c31u02). The late lines score on blx04's four places:
+   `ttp detach t1971-cpu-blx04 ... fasth3-score --blx04 "<update 13:02 PST>" --local --list
+   /home/smarton/fasth3/data/t1971/score/list-blx04-a.txt` (run 8065; 36 lines, 2 were scored on the Beanfield host:
+   fl10p4 motion x6, st6 motion x6, fl15 background x6, fl15 motion x6, tx5 motion x6, st5 motion x6).
+   Read the rows: `python_env/bin/python tt-project/t1971/cpurows1971.py`. Post 'ROWS lcm cells CPU rescore, 3' with
+   where each line was scored; 'STOP fl15' at once if an fl15 row is under its bar.
+   Left for a second list after it (same command, new list): list-motion-b.txt, list-fast-b.txt, list-j14.txt,
+   list-j16.txt lines (fl5p4, fl6, st10p4, st5p4, tx10, tx10p4 and the nine-seed cells' near-bar lines).
+2. Later looks are blind: sheets without arm labels (pic1971.py burns the labels in: make label-free, side-shuffled
+   sheets before any further look; PIL is in python_env, run through fasth3-cpu).
+3. Sound rows again on the tip with task 1990's second-pass sound (8f14ca6224ce: 8 + 3 LCM and 4 + 3 LCM; the
+   3 + 2 LCM first + last job is not in policy.REFINE_SOUND_ON, so its sound is unchanged and needs no re-read).
+   Tree staged at /home/smarton/fasth3/data/t1971/tree-8f14ca6224ce (hard links of tree-02551066d492, the five changed
+   files replaced; build key still 91b739f8f40b). Jobs (e52067c9d53b), off arm sends MINIMAX_H3_LCM_DEVICE_STEP=0:
+   - j18: fl10p4s (seeds 42-44), about 210 s, 1 try.
+   - j17: st6s, fl15s, fl10s, fl6s (seeds 44, 49, 50), st10s, tx10s, st5s, tx5s: about 1207 s, 4 tries.
+   - j19: fl5p4s, st5p4s, st10p4s, tx10p4s on seeds 42-50: about 1044 s, 3 tries.
+   Chain: `ttp detach t1971-c9 --idle-ok "waits on the blx04 broker" -- bash
+   /home/smarton/fasth3/data/t1971/job/chain1971.sh c9 j18:2:1350 j17:6:1420 j19:5:1500` (run 8065; log
+   tt-project/state/runs/8065/t1971-c9.log, steps in /home/smarton/fasth3/data/t1971/chain-steps.log). At 13:10 PST
+   blx04's broker refused the submit while another owner's job waited; the chain retries by itself.
+   Outputs: /home/smarton/fasth3/data/t1971/out/j17|j18|j19/ (clips clip-<cell>-<side>-s<seed>.mp4, rows.jsonl; the load
+   row names the tree's refine_sound table).
+   Read: per cell `tt-project/harness/bin/fasth3-cpu bash tt-project/t1971/stage-pic1971.sh <cell> ...` as for the
+   earlier jobs (pair audio cosine, gated LUFS on - off, peak, clip share; bar 1 LU a seed), plus a check that each
+   new off clip's picture equals the old tree's off clip of the same seed (the sound fix changes only the sound).
+   Post 'ROWS lcm cells sound on 8f14ca6224ce'; fl6's pairs then go back to the owner's agent with those rows.
+
+Also running: t1971-dev-nine (run 8042; device-backend VBench rows of seeds 45-50, 60 lines; when its .rc exists run
+`tt-project/harness/bin/fasth3-cpu bash tt-project/t1971/finish-nine.sh` and post the rows).
+Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
