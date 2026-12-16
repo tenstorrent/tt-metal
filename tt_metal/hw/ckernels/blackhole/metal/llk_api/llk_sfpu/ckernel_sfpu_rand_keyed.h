@@ -42,7 +42,8 @@ inline std::uint32_t keyed_rand_key(std::uint32_t seed) {
 inline std::uint32_t keyed_rand_tile_key(std::uint32_t seed, std::uint32_t tile_index) {
     const std::uint32_t key = keyed_rand_key(seed);
     const std::uint32_t high = tile_index >> 22;
-    return high == 0 ? key : keyed_rand_key(key ^ keyed_rand_key(high));
+    // Adding fmix32(high), a bijection with fmix32(0) = 0, gives each high a distinct key for one seed.
+    return key + keyed_rand_key(high);
 }
 
 sfpi_inline sfpi::vUInt wang_hash32(sfpi::vUInt x) {
