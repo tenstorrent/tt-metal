@@ -15,3 +15,9 @@
 - Send the c21u08 build jobs after 21:15 PST unless the blx04 chain is in its last job; tt-buddy line (note 00da0127ed5044f1) when c21u08's
   device is no longer needed; remove c21u08 weights (v1t link, leaf, t1942 folder) right after the rows, ROWS note with df before/after (219 G free before).
 - Obligation o951: progress due by 22:28 PST.
+
+## State 21:00 PST 12-16 (run 7754)
+- blx04 job 947 (plain, 20:52:13-20:55:22 PST): p83 15.45/15.14 s (mean 15.3), p32 8.76/8.83 s (8.8), 0 warm misses; clips in /home/smarton/fasth3/data/t1942/out/plain/plain/. First-row ROWS note posted.
+- Voice job (v1, vs) is next in chain1942b: the broker's post-job health gate held the submit for a few minutes; chain polls every 30 s. Check: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7754/chain1942b.rc`; rows in /home/smarton/fasth3/data/t1942/out/c1/voice/rows.jsonl (or out/voice/...).
+- c21build starts 21:15 PST only if the voice step was not yet submitted on blx04.
+- Next: read voice rows, quality reads, ROWS notes, sulphur hand-off, c21u08 cleanup (ledger #10902), o951 progress by 22:28 PST.
