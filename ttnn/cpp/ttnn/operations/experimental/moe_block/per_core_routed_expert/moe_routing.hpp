@@ -43,6 +43,8 @@ ttnn::Tensor prepare_moe_router_gate(const ttnn::Tensor& gate);
 // for k <= 10), the ids in columns [0, k) (head h's are h * E + e, global over the heads; heads x experts < 65535;
 // 0xFFFF: no row), the weights' upper fp32 halves in [k, 2 k) and lower halves in [2 k, 3 k) (the weights exactly).
 // moe_routing_index takes it as its indices and moe_routed_combine as its weights.
+// Sigmoid routing runs in one program where the shape fits in L1 (scores, top-k and weights; the scores stay in L1),
+// with the same result.
 ttnn::Tensor moe_router(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
@@ -53,8 +55,8 @@ ttnn::Tensor moe_router(
 
 // moe_router and an all-gather of `rows` (e.g. a part of the packed x) in one program for the router scores
 // (Blackhole): the all-gather (all_gather_async's minimal default, on its worker and mux cores in the last rows of the
-// grid) moves the rows while the router scores run on the other cores; the top-k and the weights follow as in
-// moe_router. The routing is moe_router's exactly. The all-gather takes all_gather_async's arguments.
+// grid) moves the rows while the router runs on the other cores (the top-k and the weights in the same program where
+// moe_router fuses them, else after it). The routing is moe_router's exactly. The all-gather takes all_gather_async's arguments.
 // Returns (routing, gathered rows).
 std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_all_gather(
     const ttnn::Tensor& x,

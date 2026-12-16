@@ -137,7 +137,8 @@ void bind_per_core_routed_expert(::nanobind::module_& mod) {
         reference); scores = sigmoid(logits) ("sigmoid") or the logits ("softmax"); the top n_activated_experts
         experts by scores + bias (ttnn.topk, stable: ties go to the lower expert), in descending order; weights =
         route_scale * s_j / sum s_j over the selected unbiased scores (softmax: s_j = exp(logit_j - logit_0), the
-        softmax over the selected experts).
+        softmax over the selected experts). Sigmoid routing runs in one program where the shape fits in L1 (the
+        scores stay in L1), with the same result.
 
         Args:
             x (ttnn.Tensor): TILE BFLOAT16 (tokens, d) or (heads, tokens, d).

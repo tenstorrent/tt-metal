@@ -20,13 +20,17 @@
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 // x [H, T, d] bf16 TILE, gate pieces [H, kGatePieces * d, E] bf16 TILE, bias [H, 1, E] fp32 TILE ->
-// (scores, biased scores) [H, T, E] fp32 TILE.
+// (scores, biased scores) [H, T, E] fp32 TILE; or with top_k > 0, the fused router (sigmoid scores; the top-k and
+// weights in the same program, the scores kept in L1; router_topk_fused_supported): (routing, an unused tile), the
+// routing as moe_router_topk's [H, T, 3 top_k] UINT16 TILE.
 struct MoeRouterScoresDeviceOperation {
     struct operation_attributes_t {
         bool apply_sigmoid = true;
+        uint32_t top_k = 0;
+        float route_scale = 1.0f;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid");
-        auto attribute_values() const { return std::forward_as_tuple(apply_sigmoid); }
+        static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale");
+        auto attribute_values() const { return std::forward_as_tuple(apply_sigmoid, top_k, route_scale); }
     };
     struct tensor_args_t {
         Tensor x;
@@ -49,6 +53,10 @@ tt::tt_metal::ProgramDescriptor router_scores_descriptor(
     const MoeRouterScoresDeviceOperation::tensor_args_t& t,
     MoeRouterScoresDeviceOperation::tensor_return_value_t& out,
     CoreCoord grid_size);
+
+// Whether the fused router (MoeRouterScoresDeviceOperation with top_k > 0) runs this shape on grid_size's cores.
+bool router_topk_fused_supported(
+    const Tensor& x, const Tensor& gate, uint32_t top_k, bool apply_sigmoid, CoreCoord grid_size);
 
 // (scores [H, T, E] fp32 TILE, selected / selected_values: ttnn.topk's ids / values of the biased scores
 // [H, T, top_k + 1] UINT32 / fp32 TILE (not stable: ties are resolved here), biased scores [H, T, E] fp32 TILE) ->
@@ -187,7 +195,12 @@ tt::tt_metal::ProgramDescriptor routed_combine_descriptor(
 namespace ttnn::prim {
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_scores(
-    const ttnn::Tensor& x, const ttnn::Tensor& gate, const ttnn::Tensor& bias, bool apply_sigmoid);
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& gate,
+    const ttnn::Tensor& bias,
+    bool apply_sigmoid,
+    uint32_t top_k = 0,
+    float route_scale = 1.0f);
 
 ttnn::Tensor moe_router_topk(
     const ttnn::Tensor& scores,
