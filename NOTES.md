@@ -279,3 +279,12 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
 - Started 03:10 PST: `ttp detach t1952-blx ... chain1952b.sh t1952b build:build:-:-:6 b1:run:s8l,sd8l-af,wo8l-af,s4l,sd4l-af:s4l:3 b2:run:st,sd-af,wo-af:st,wo-af:3` (run 7842: t1952-blx.log, t1952-blx.rc). Steps log: /home/smarton/fasth3/data/t1952/chain-blx-steps.log.
 - The gate is closed: the route to yyz2-c21u08 is down (loopback forward refused, 03:09 and 03:15 PST), so its broker cannot be read. It opens when the route is back and that broker runs a job, or with `touch /home/smarton/fasth3/data/t1952/blx04-ok` (the coordinator's word that blx04 has serving's reload fix). After 3 h closed the step ends with 75.
 - One command for a step's rows: `bash /home/smarton/fasth3/data/t1952/job/rows1952b.sh b1-r b1-a` (first read + table with seconds a clip; tried on r4).
+
+## State 03:16 PST 12-16 (run 7842: hand-off, waiting on the blx04 chain)
+
+- Times in the two sections above run about 5 min ahead: the chain was first started 03:10 PST; the route to yyz2-c21u08 was refused at 03:09 and 03:11 PST.
+- The chain was restarted 03:13 PST as **t1952-blx2** (same steps, with `--results 'out/b*/voice/done-*.json'` so each clip counts for order o954; the first one had sent nothing). Files: run 7842's t1952-blx2.log / .rc; steps log /home/smarton/fasth3/data/t1952/chain-blx-steps.log; chain state /home/smarton/fasth3/data/t1952/t1952b.state.
+- Gate still closed at 03:14 PST (route to yyz2-c21u08 down). Opens with `touch /home/smarton/fasth3/data/t1952/blx04-ok` on the coordinator's word, or by itself when that broker answers and runs a job.
+- The card's file: sha256 de05ba910c5c360f0d5a0f51c6130dcde3c48ba76a64ccf04e2f61446a8b9c3b, 40,222,934,056 bytes.
+- Exact next step at the wake: `tail /home/smarton/fasth3/data/t1952/chain-blx-steps.log`; if a b1 job ended: `bash /home/smarton/fasth3/data/t1952/job/rows1952b.sh b1-r b1-a`, build seconds from `out/build/setup.jsonl`, then the ROWS note (list in the 03:10 section). If the chain ended at its gate (75): start it again once the coordinator gives the word. Then b2 the same way. Full measure (whisper word errors) on yyz2-c31u02 from 04:30 PST.
+- Next obligation o954 progress is due by 05:08 PST (last 03:08 PST).
