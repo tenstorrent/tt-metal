@@ -4,6 +4,8 @@
 
 #include "whole_padding_tiles.hpp"
 
+#include <algorithm>
+
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 
@@ -30,24 +32,48 @@ Tensor on_default_tile_grid(const Tensor& tensor) {
 }
 
 Tensor operand_on_input_grid(const Tensor& operand, const Tensor& input_arg, const Tensor& input) {
+    const auto& shape = operand.logical_shape();
     if (input.padded_shape() == input_arg.padded_shape() || operand.storage_type() != StorageType::DEVICE ||
-        operand.logical_shape().rank() < 2) {
+        shape.rank() < 1) {
         return operand;
     }
-    const auto& shape = operand.logical_shape();
     const auto width = static_cast<int32_t>(input.padded_shape()[-1]);
-    ttsl::SmallVector<int32_t> begins(shape.rank(), 0), ends(shape.cbegin(), shape.cend()), steps(shape.rank(), 1);
-    Tensor trimmed = operand;
-    if (operand.layout() == tt::tt_metal::Layout::TILE && static_cast<int32_t>(shape[-1]) > width) {
-        ends.back() = width;
-        trimmed = ttnn::slice(operand, begins, ends, steps);
-    } else if (
-        operand.layout() == tt::tt_metal::Layout::ROW_MAJOR && shape[-1] == tt::constants::TILE_WIDTH &&
-        static_cast<int32_t>(shape[-2] * tt::constants::TILE_WIDTH) > width) {
-        ends[ends.size() - 2] = width / static_cast<int32_t>(tt::constants::TILE_WIDTH);
-        trimmed = ttnn::slice(operand, begins, ends, steps);
+    if (operand.layout() == tt::tt_metal::Layout::TILE) {
+        if (shape.rank() == 1) {
+            const Tensor row =
+                operand_on_input_grid(ttnn::reshape(operand, ttnn::Shape({1, shape[0]})), input_arg, input);
+            return ttnn::reshape(row, ttnn::Shape({row.logical_shape()[-1]}));
+        }
+        Tensor trimmed = operand;
+        if (static_cast<int32_t>(shape[-1]) > width) {
+            ttsl::SmallVector<int32_t> begins(shape.rank(), 0), ends(shape.cbegin(), shape.cend()),
+                steps(shape.rank(), 1);
+            ends.back() = width;
+            trimmed = ttnn::slice(operand, begins, ends, steps);
+        }
+        return on_default_tile_grid(trimmed);
     }
-    return on_default_tile_grid(trimmed);
+    // A row-major operand is read as a sequence of 32-wide pages, one per 32 input columns, whatever its leading
+    // dims; the pages past the input's new padded width are dropped and the rank is kept.
+    if (operand.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        operand.padded_shape()[-1] == tt::constants::TILE_WIDTH) {
+        const auto pages = static_cast<int32_t>(operand.physical_volume() / tt::constants::TILE_WIDTH);
+        const int32_t kept = width / static_cast<int32_t>(tt::constants::TILE_WIDTH);
+        if (pages > kept) {
+            const auto page_rows =
+                ttnn::reshape(operand, ttnn::Shape({static_cast<uint32_t>(pages), tt::constants::TILE_WIDTH}));
+            const auto trimmed = ttnn::slice(
+                page_rows,
+                ttsl::SmallVector<int32_t>{0, 0},
+                ttsl::SmallVector<int32_t>{kept, static_cast<int32_t>(tt::constants::TILE_WIDTH)},
+                ttsl::SmallVector<int32_t>{1, 1});
+            ttsl::SmallVector<uint32_t> dims(std::max<size_t>(shape.rank(), 2), 1);
+            dims[dims.size() - 2] = static_cast<uint32_t>(kept);
+            dims.back() = tt::constants::TILE_WIDTH;
+            return ttnn::reshape(trimmed, ttnn::Shape(dims));
+        }
+    }
+    return operand;
 }
 
 Tensor same_shape_operand_on_input_grid(const Tensor& operand, const Tensor& input_arg, const Tensor& input) {
@@ -58,8 +84,21 @@ Tensor same_shape_operand_on_input_grid(const Tensor& operand, const Tensor& inp
 }
 
 Tensor mask_on_input_grid(const Tensor& mask, const Tensor& input_arg, const Tensor& input) {
-    if (input.padded_shape() == input_arg.padded_shape() || mask.layout() != tt::tt_metal::Layout::TILE ||
-        mask.storage_type() != StorageType::DEVICE || mask.is_sharded() || mask.logical_shape().rank() < 2) {
+    if (input.padded_shape() == input_arg.padded_shape() || mask.storage_type() != StorageType::DEVICE ||
+        mask.is_sharded() || mask.logical_shape().rank() < 2) {
+        return mask;
+    }
+    const auto width = static_cast<int32_t>(input.padded_shape()[-1]);
+    if (mask.layout() == tt::tt_metal::Layout::ROW_MAJOR) {
+        const auto& shape = mask.logical_shape();
+        if (static_cast<int32_t>(shape[-1]) <= width) {
+            return mask;
+        }
+        ttsl::SmallVector<int32_t> begins(shape.rank(), 0), ends(shape.cbegin(), shape.cend()), steps(shape.rank(), 1);
+        ends.back() = width;
+        return ttnn::slice(mask, begins, ends, steps);
+    }
+    if (mask.layout() != tt::tt_metal::Layout::TILE) {
         return mask;
     }
     // The columns past the mask's logical width still mask the input's columns, so they are exposed (a view, no copy)
@@ -67,7 +106,6 @@ Tensor mask_on_input_grid(const Tensor& mask, const Tensor& input_arg, const Ten
     auto exposed_shape = mask.logical_shape();
     exposed_shape[-1] = mask.padded_shape()[-1];
     Tensor exposed = mask.reshape(exposed_shape, mask.padded_shape());
-    const auto width = static_cast<int32_t>(input.padded_shape()[-1]);
     if (static_cast<int32_t>(exposed_shape[-1]) > width) {
         ttsl::SmallVector<int32_t> begins(exposed_shape.rank(), 0), ends(exposed_shape.cbegin(), exposed_shape.cend()),
             steps(exposed_shape.rank(), 1);
