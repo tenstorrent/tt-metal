@@ -386,6 +386,15 @@ def select_bucket(seq_len: int, ladder: tuple[int, ...]) -> int:
     )
 
 
+def _row_runs(rows: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """Half-open `(start, stop)` runs of consecutive row indices."""
+    rows = torch.unique(rows)
+    breaks = torch.nonzero(rows[1:] != rows[:-1] + 1).flatten() + 1
+    starts = torch.cat([rows[:1], rows[breaks]])
+    stops = torch.cat([rows[breaks - 1], rows[-1:]]) + 1
+    return tuple(zip(starts.tolist(), stops.tolist()))
+
+
 class SeqLen(NamedTuple):
     padded: int
     logical: int
@@ -3446,7 +3455,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         audio_start = l_len + num_cond + num_cond_audio
         video_start = audio_start + a_target
         if self.sol_config is not None:
-            transformer.set_sol_request(padded_length=rung, logical_n=layout.sequence_length, sink_tokens=video_start)
+            # ref2va interleaves reference media between the text and audio rows, so its text + audio sink is no prefix.
+            sink_ranges = (
+                _row_runs(torch.cat([layout.text_indices, layout.audio_indices])) if self.task == "ref2va" else None
+            )
+            transformer.set_sol_request(
+                padded_length=rung,
+                logical_n=layout.sequence_length,
+                sink_tokens=video_start,
+                sink_ranges=sink_ranges,
+            )
         self._tt_video_out_idx.update(
             self._output_indices(video_start, v_target, caps.video_rows, vsa_geometry), traced=traced
         )
