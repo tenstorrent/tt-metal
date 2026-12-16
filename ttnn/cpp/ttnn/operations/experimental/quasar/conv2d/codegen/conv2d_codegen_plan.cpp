@@ -783,7 +783,8 @@ i64 Plan::window_depth_blocks() const {
         return 0;
     }
     const i64 cap = kRingCap / (C() * geo.entry_tiles() * geo.tile_bytes);
-    const i64 units = geo.taps_regime ? kTapsWindowDepthUnits : kWindowDepthUnits;
+    const i64 units =
+        geo.spans_regime ? kSpansWindowDepthUnits : geo.taps_regime ? kTapsWindowDepthUnits : kWindowDepthUnits;
     const i64 depth = std::min(units * geo.row_entries() * m_b, cap);
     return mb2() && geo.row_entries() > 1 ? depth - depth % m_b : depth;
 }
