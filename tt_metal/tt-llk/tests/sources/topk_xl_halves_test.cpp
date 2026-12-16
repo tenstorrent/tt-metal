@@ -53,9 +53,7 @@ constexpr std::uint32_t RESULT_TILES     = MODE_LOCAL_SORT ? NUM_CHUNKS : 2;
 
 // SrcA/SrcB valids each entry point that transposes Dst faces consumes (it waits for them, then releases them with
 // CLR_AB): one per local sort, plus one per half_prep and combine_halves, or per combine_quarters and combine_halves.
-constexpr std::uint32_t NUM_DUMMY_VALIDS = MODE_HALVES ? NUM_CHUNKS + 3 : MODE_QUARTERS ? NUM_CHUNKS + 3 : NUM_CHUNKS;
-
-constexpr std::uint32_t ELEMENTS_PER_TILE = 1024;
+constexpr std::uint32_t NUM_DUMMY_VALIDS = (MODE_HALVES || MODE_QUARTERS) ? NUM_CHUNKS + 3 : NUM_CHUNKS;
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -282,8 +280,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            pack_src_format, pack_dst_format, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, 4 /* num_faces */);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(pack_dst_format, FACE_R_DIM, TILE_C_DIM, 4 /* num_faces */);
+            pack_src_format, pack_dst_format, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(pack_dst_format, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }
