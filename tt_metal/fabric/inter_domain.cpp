@@ -140,17 +140,12 @@ bool wait_finished(
 
 constexpr auto kRouterAnswer = std::chrono::seconds(5);
 
-const RouterChannelLayout& layout_of(const InterDomainPort& port) {
-    const auto* layout = fabric_context(port).get_builder_context().find_router_channel_layout(port.node, port.eth_chan);
-    TT_FATAL(layout != nullptr, "inter-domain: no router on {} eth channel {}", port.node, port.eth_chan);
-    return *layout;
-}
-
 // The peer increments this stream directly, so its ID must agree across both router layouts.
 uint32_t vc2_packets_received_stream(const InterDomainPort& port) {
     // VC2 follows VC0 directly on routers without VC1, as in VC2_RECEIVER_CHANNEL.
-    const uint32_t channel = layout_of(port).senders[1].empty() ? 1 : 2;
-    const auto& streams = fabric_context(port).get_builder_context().get_stream_assignment(port.node.mesh_id);
+    const auto& builder = fabric_context(port).get_builder_context();
+    const uint32_t channel = builder.get_router_channel_layout(port.node, port.eth_chan).senders[1].empty() ? 1 : 2;
+    const auto& streams = builder.get_stream_assignment(port.node.mesh_id);
     TT_FATAL(
         streams.has(StreamRole::RECEIVER_PKTS_SENT, channel, 0),
         "inter-domain: {} eth channel {}: no packets-received stream for VC2's receiver channel {}",
@@ -166,7 +161,7 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
     for (const size_t v :
          {config.handshake_addr,
           config.inter_domain_ctrl_address,
-          control_layout(port).size_of<ControlBlock>(),
+          config.inter_domain_ctrl_size,
           control_offset(port, ControlBlock::Field::command_ack),
           control_offset(port, ControlBlock::Field::peer_marker),
           control_offset(port, ControlBlock::Field::marker),
@@ -209,7 +204,8 @@ uint64_t get_inter_domain_port_asic(const InterDomainPort& port) {
 }
 
 InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint32_t domain_id) {
-    const auto& vc2_rx = layout_of(port).receivers[2].at(0);
+    const auto& builder = fabric_context(port).get_builder_context();
+    const auto& vc2_rx = builder.get_router_channel_layout(port.node, port.eth_chan).receivers[2].at(0);
     return InterDomainMetadata{
         .domain_id = domain_id,
         .vc2_receiver_channel_addr = vc2_rx.base_address,
@@ -219,14 +215,15 @@ InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint3
 }
 
 InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port) {
-    const size_t size = control_layout(port).size_of<ControlBlock>();
+    const auto addr = ctrl_addr(port);
+    const size_t size = router_config(port).inter_domain_ctrl_size;
     TT_FATAL(
         size == sizeof(InterDomainRouterControl),
         "inter-domain: the HAL's control block is {} bytes, the router's {}",
         size,
         sizeof(InterDomainRouterControl));
     InterDomainRouterControl c{};
-    fabric_context(port).get_cluster().read_core(&c, sizeof(c), router_core(port), ctrl_addr(port));
+    fabric_context(port).get_cluster().read_core(&c, sizeof(c), router_core(port), addr);
     return c;
 }
 
