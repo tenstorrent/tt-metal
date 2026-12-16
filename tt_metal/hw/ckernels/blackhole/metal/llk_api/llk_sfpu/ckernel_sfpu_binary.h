@@ -97,7 +97,7 @@ sfpi_inline sfpi::vFloat calculate_sfpu_binary_power(sfpi::vFloat base, sfpi::vF
 
 // True when calculate_sfpu_binary_two_row can serve the call: a single-instruction op with no
 // software rounding after it, over an even row count. An odd ITERATIONS takes the one-row body
-// instead; every caller passes 8 rows per face.
+// instead; callers pass 1 to 8 iterations per face, so the odd-count fallback is live code.
 template <BinaryOp BINOP, int ITERATIONS, bool software_rounding>
 inline constexpr bool use_two_row_binary =
     (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::MUL) &&

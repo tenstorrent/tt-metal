@@ -1991,12 +1991,19 @@ void call_binary_sfpu_operation(
     // therefore be 8 (one face's worth of SFPU rows), not 32 (a full tile),
     // matching how every production llk_math_eltwise_binary_sfpu_* wrapper
     // dispatches into _calculate_sfpu_binary_ / _calculate_*_shift_.
-    static_assert(ITERATIONS == 8 || ITERATIONS == 32, "Binary SFPU tests support legacy 8/32 iteration values; execution uses 8 rows per face.");
+    // ITERATIONS 1..7 selects a partial face: that many SFPU iterations in each of faces 0 and 1 (VectorMode::R).
+    static_assert(
+        (ITERATIONS >= 1 && ITERATIONS <= 8) || ITERATIONS == 32,
+        "Binary SFPU tests support 1..8 iterations per face and the legacy 32; full-face execution uses 8 rows per face.");
     static_assert(
         DST_ROUNDING == ckernel::DstRoundingMode::Default || ((BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB) && !DST_ACCUM_MODE),
         "A non-Default DST_ROUNDING is applied only for ADD/SUB/RSUB with a 16-bit Dest");
     static_assert(!(is_quant_byte_binop(BINOP) && SIGN_MAGNITUDE_FORMAT), "The 8-bit quant entry points run with SIGN_MAGNITUDE_FORMAT = false");
-    constexpr int PER_FACE_ITERATIONS = 8;
+    constexpr int PER_FACE_ITERATIONS = ITERATIONS < 8 ? ITERATIONS : 8;
+    if constexpr (ITERATIONS < 8)
+    {
+        vector_mode = ckernel::VectorMode::R;
+    }
     if constexpr (BINOP == BinaryOp::DIV)
     {
         // Route DIV to the dedicated production kernel (calculate_sfpu_binary_div),

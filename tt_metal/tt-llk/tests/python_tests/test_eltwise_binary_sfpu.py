@@ -1076,6 +1076,64 @@ def test_eltwise_binary_sfpu_mul_production_exact():
     assert_bit_exact(res, golden, "production mul")
 
 
+_PARTIAL_FACE_OPS = {
+    MathOperation.SfpuElwadd: lambda a, b: a + b,
+    MathOperation.SfpuElwsub: lambda a, b: a - b,
+    MathOperation.SfpuElwrsub: lambda a, b: b - a,
+    MathOperation.SfpuElwmul: lambda a, b: a * b,
+}
+
+
+@pytest.mark.skipif(
+    TestConfig.CHIP_ARCH != ChipArchitecture.BLACKHOLE,
+    reason="partial-face binary SFPU calls are a Blackhole kernel path",
+)
+@pytest.mark.parametrize("iterations", [1, 2, 3, 4])
+@pytest.mark.parametrize("mathop", _PARTIAL_FACE_OPS.keys(), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "formats, dest_acc",
+    [
+        (
+            InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+            DestAccumulation.Yes,
+        ),
+        (_BF16_FORMATS, DestAccumulation.No),
+    ],
+    ids=["Float32-acc_Yes", "Float16_b-acc_No"],
+)
+def test_eltwise_binary_sfpu_partial_face_in_place(
+    formats, dest_acc, mathop, iterations
+):
+    """`iterations` SFPU iterations per face over faces 0 and 1 (VectorMode::R), out == in0.
+
+    Lanes are in face order (256 per face, 16 per face row). Iteration k covers face rows
+    4 * (k // 2) .. +3 of the even (k even) or odd (k odd) columns. Those lanes hold
+    op(in0, in1); every other lane keeps in0. Small integer operands keep every result
+    exact in both formats, so the comparison is bit-exact.
+    """
+    generator = torch.Generator().manual_seed(iterations)
+    a = torch.randint(-8, 9, (_ELEMENTS_PER_TILE,), generator=generator).float()
+    b = torch.randint(-8, 9, (_ELEMENTS_PER_TILE,), generator=generator).float()
+    res, _ = sfpu_binary(
+        formats,
+        dest_acc,
+        mathop,
+        src_A_override=torch.cat([a, b]),
+        input_dimensions=_EXACT_DIMS,
+        iterations=iterations,
+        check_contract=False,
+    )
+    lane = torch.arange(_ELEMENTS_PER_TILE)
+    face, face_row, col = lane // 256, lane % 256 // 16, lane % 16
+    processed = (face < 2) & (iterations > 2 * (face_row // 4) + col % 2)
+    expected = torch.where(processed, _PARTIAL_FACE_OPS[mathop](a, b), a)
+    differ = res[:_ELEMENTS_PER_TILE].float() != expected
+    assert not differ.any(), (
+        f"{mathop.name} iterations={iterations}: {int(differ.sum())} lanes differ, "
+        f"first at lane {int(lane[differ][0])}"
+    )
+
+
 @parametrize(**DIV_SWEEP)
 def test_eltwise_binary_sfpu_div(formats, dest_acc, **run_kwargs):
     # DIV routes through the dedicated production kernel (calculate_sfpu_binary_div);
