@@ -2277,19 +2277,23 @@ class TestConfig:
     _TRISC_PCH: ClassVar[dict] = {}
 
     @staticmethod
+    def _trisc_pch_enabled() -> bool:
+        """Blackhole only (the other arches have no HAL to precompile); LLK_TRISC_PCH=0 turns it off."""
+        return (
+            TestConfig.CHIP_ARCH == ChipArchitecture.BLACKHOLE
+            and os.environ.get("LLK_TRISC_PCH") != "0"
+        )
+
+    @staticmethod
     def _trisc_pch(flags: list) -> tuple[str, frozenset] | None:
         """Precompile helpers/include/trisc_pch.h with ``flags``: (header to -include, macros its headers tested while
         undefined), or None when there is no PCH.
 
-        Blackhole only (the other arches have no HAL to precompile); LLK_TRISC_PCH=0 turns it off. Built once per flag
-        set under a file lock, so variants and xdist workers share it. GCC checks a PCH's flags when it loads it, not
-        the headers it was built from, so the PCH is reused only while every header it read is unchanged. A failed
-        build logs a warning and the TRISCs parse the headers as before.
+        Built once per flag set under a file lock, so variants and xdist workers share it. GCC checks a PCH's flags
+        when it loads it, not the headers it was built from, so the PCH is reused only while every header it read is
+        unchanged. A failed build logs a warning and the TRISCs parse the headers as before.
         """
-        if (
-            TestConfig.CHIP_ARCH != ChipArchitecture.BLACKHOLE
-            or os.environ.get("LLK_TRISC_PCH") == "0"
-        ):
+        if not TestConfig._trisc_pch_enabled():
             return None
         umbrella = TestConfig.HELPERS / "include" / "trisc_pch.h"
         key = sha256(
@@ -2511,20 +2515,24 @@ class TestConfig:
                     )
                 # The PCH is built with the compile flags of this TRISC minus the variant's own directory, so that
                 # every variant with the same flags shares it.
-                pch_args = self._trisc_pch_args(
-                    TestConfig._argv(
-                        TestConfig.ARCH_COMPUTE,
-                        TestConfig.OPTIONS_ALL,
-                        [f"-I{TestConfig.TESTS_WORKING_DIR}"],
-                        src_include_prepend,
-                        [f"-I{TestConfig.RISCV_SOURCES}"],
-                        src_include_append,
-                        local_options_compile,
-                        optional_kernel_flags,
-                        f"-DLLK_TRISC_{trisc_define}",
-                        device_print_flags,
-                    ),
-                    VARIANT_DIR / "build.h",
+                pch_args = (
+                    self._trisc_pch_args(
+                        TestConfig._argv(
+                            TestConfig.ARCH_COMPUTE,
+                            TestConfig.OPTIONS_ALL,
+                            [f"-I{TestConfig.TESTS_WORKING_DIR}"],
+                            src_include_prepend,
+                            [f"-I{TestConfig.RISCV_SOURCES}"],
+                            src_include_append,
+                            local_options_compile,
+                            optional_kernel_flags,
+                            f"-DLLK_TRISC_{trisc_define}",
+                            device_print_flags,
+                        ),
+                        VARIANT_DIR / "build.h",
+                    )
+                    if TestConfig._trisc_pch_enabled()
+                    else []
                 )
                 compile_command = TestConfig._argv(
                     [TestConfig.GXX],
