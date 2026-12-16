@@ -43,8 +43,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_p
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check, pearson
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
@@ -483,7 +482,7 @@ def _byte_rows(t: torch.Tensor) -> torch.Tensor:
 @pytest.mark.timeout(0)
 def test_two_bank_device(mesh_device, window_format, schedule):
     """Run the interleaved schedule; per chunk: pass 2 leaves every slot's pass-1 rows and the other slot's ring
-    byte-identical; at the last chunk: pass 2 is deterministic (check_determinism); per slot at the end: chunked device
+    byte-identical; at the last chunk: pass 2 is deterministic (assert_deterministic); per slot at the end: chunked device
     output and ring rows vs the single-shot reference on the device's bank A and top-k."""
     stage = _Stage(mesh_device, window_format)
     outputs = {(slot, L): [] for slot in range(NUM_SLOTS) for L in LOOP_LAYERS}
@@ -538,7 +537,7 @@ def test_two_bank_device(mesh_device, window_format, schedule):
 
 def _check_last_chunk_determinism(stage, chunk):
     """Both pass-2 layers of the schedule's last chunk, in order, on the metadata path with persistent inputs so the
-    step can be traced: repeated eager runs, trace replays and replay vs eager bit-identical (check_determinism). Pass 1
+    step can be traced: repeated eager runs, trace replays and replay vs eager bit-identical (assert_deterministic). Pass 1
     rewrites the chunk's bank-A rows and the repeats its ring rows with the same values, so the state the single-shot
     check reads afterwards is unchanged."""
     slot, start, end = chunk
@@ -549,10 +548,11 @@ def _check_last_chunk_determinism(stage, chunk):
     def step():
         return [stage.pass2_forward(L, None, None, None, sets, hidden[L], metadata) for L in LOOP_LAYERS]
 
-    failure = check_determinism(stage.mesh, step, lambda: TracedStep(stage.mesh, step))
-    for t in sets + metadata + list(hidden.values()):
-        ttnn.deallocate(t)
-    assert failure is None, f"slot {slot} chunk {start}: pass 2 is not deterministic: {failure}"
+    try:
+        assert_deterministic(stage.mesh, step, name=f"slot {slot} chunk {start}: pass 2")
+    finally:
+        for t in sets + metadata + list(hidden.values()):
+            ttnn.deallocate(t)
 
 
 def _windows(n: int, window: int) -> list[slice]:

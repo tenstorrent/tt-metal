@@ -15,7 +15,7 @@ the read layers. This is how a pipeline stage forwards a chunk's stored KV rows 
   partial ends; reads into a fresh output and into a caller's output; and fresh metadata tensors half way, so
   program-cache hits must patch the new metadata and output addresses. The layer the read skips must stay untouched in
   the copy, and the read's output carries the cache's topology.
-- Determinism: repeated eager reads and trace replays return identical rows (check_determinism).
+- Determinism: repeated eager reads and trace replays return identical rows (assert_deterministic).
 - Rejections: each validated precondition, as one mutation of a call that passes, fails with its message.
 
 The op's fabric path (one whole-mesh program with a chip table) is not reached here: these meshes open no fabric. Its
@@ -35,8 +35,7 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.attn_res.assertions import assert_bit_identical
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import assert_deterministic
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_mla_kv_cache
 from tt_py_test_utils_common.device_params import get_updated_device_params
 
@@ -303,8 +302,7 @@ def test_read_padded_kv_cache_determinism(mesh_device):
     def step():
         return _read(cache, meta[0], meta[1], chunk)
 
-    failure = check_determinism(mesh_device, step, lambda: TracedStep(mesh_device, step))
-    assert failure is None, failure
+    assert_deterministic(mesh_device, step, name="read_padded_kv_cache", outputs=["rows"])
 
 
 # A 1-element tensor ND-sharded onto DRAM bank 0: the one sharded metadata tensor a caller could pass.
