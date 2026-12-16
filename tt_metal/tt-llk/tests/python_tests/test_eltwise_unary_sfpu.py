@@ -1188,19 +1188,16 @@ _RELU_CLAMP_INT_SOAK_ROUNDS = 3
 
 @blackhole_only
 @parametrize(
-    dirtier=list(range(len(_RELU_CLAMP_INT_DIRTIERS))),
-    dest_acc=[DestAccumulation.Yes],
+    dirtier=list(_RELU_CLAMP_INT_DIRTIERS),
 )
-def test_eltwise_unary_sfpu_relu_clamp_int_after_other_kernels(
-    dirtier: int, dest_acc: DestAccumulation
-):
+def test_eltwise_unary_sfpu_relu_clamp_int_after_other_kernels(dirtier: str):
     """relu_clamp_int stays exact when it runs right after a different kernel.
 
     Each round runs the dirtying kernel on random data, then every relu case, checking the
     relu result exactly. A result that depends on state a previous program left behind
     fails here rather than intermittently in production.
     """
-    dirty_op, dirty_format = list(_RELU_CLAMP_INT_DIRTIERS.values())[dirtier]
+    dirty_op, dirty_format = _RELU_CLAMP_INT_DIRTIERS[dirtier]
     dirty_src = torch.randint(
         -(2**20), 2**20, (4096,), generator=torch.Generator().manual_seed(11)
     ).to(torch.int32)
@@ -1210,7 +1207,7 @@ def test_eltwise_unary_sfpu_relu_clamp_int_after_other_kernels(
         for relu_op, threshold in _RELU_CLAMP_INT_SOAK_CASES:
             eltwise_unary_sfpu(
                 formats=InputOutputFormat(dirty_format, dirty_format),
-                dest_acc=dest_acc,
+                dest_acc=DestAccumulation.Yes,
                 approx_mode=ApproximationMode.No,
                 mathop=dirty_op,
                 fast_mode=FastMode.No,
