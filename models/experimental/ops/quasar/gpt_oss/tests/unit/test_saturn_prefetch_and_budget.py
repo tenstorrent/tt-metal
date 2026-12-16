@@ -24,6 +24,7 @@ from models.experimental.ops.quasar.gpt_oss.tt.model_config import resolve_max_p
 from models.experimental.ops.quasar.gpt_oss.utils import quasar_dtype
 
 _MIB = 1 << 20
+_GIB = 1 << 30
 _SATURN_L1_BYTES = 3 * _MIB  # 3,145,728 B per Saturn compute node
 
 
@@ -748,13 +749,15 @@ def test_chunk_page_table_preserves_users_row_sharded_isolation(monkeypatch):
 
 
 def test_saturn_128k_paged_kv_cache_geometry_and_budget(monkeypatch, expect_error):
-    """Verify Saturn 128K paged KV geometry & memory budgets (Target 1 B=1 & Target 2 TP=8 B=4).
+    """Verify Saturn 128K paged KV geometry & tile-packed memory budgets (Target 1 B=1 & Target 2 TP=8 B=4).
 
     GPT-OSS-120B has 36 layers: 18 odd full-attention layers (128K KV) and 18 even SWA-128 layers
-    (128-token KV). Verify both uniform (all 36 layers at 128K) and hybrid (18 full + 18 SWA) budgets.
+    (128-token KV). Verify packed-format metadata overhead (MXFP8 1056 B/tile, BF8 1088 B/tile,
+    BF16 2048 B/tile) for both uniform and hybrid budgets.
     """
     # Target 1: 1-Module, TP=1, B=1, S=128K, 36 layers, 8 KV heads, head_dim=64, block_size=64.
-    t1_uniform_8bit = paged_kv_cache_geometry(
+    # Default packed 8-bit format is Quasar MXFP8 (1056 B / 32x32 tile = 1024 elem + 32 B scales).
+    t1_uniform_mxfp8 = paged_kv_cache_geometry(
         max_seq_len=128 * 1024,
         batch_size=1,
         num_kv_heads=8,
@@ -762,14 +765,15 @@ def test_saturn_128k_paged_kv_cache_geometry_and_budget(monkeypatch, expect_erro
         block_size=64,
         num_layers=36,
         tp=1,
-        bytes_per_elem=1,
+        tile_bytes=1056,
     )
-    assert t1_uniform_8bit["local_kv_heads"] == 8
-    assert t1_uniform_8bit["blocks_per_user"] == 2048
-    assert t1_uniform_8bit["total_blocks"] == 2048
-    assert t1_uniform_8bit["total_bytes"] == int(4.5 * _GIB)
+    assert t1_uniform_mxfp8["local_kv_heads"] == 8
+    assert t1_uniform_mxfp8["blocks_per_user"] == 2048
+    assert t1_uniform_mxfp8["total_blocks"] == 2048
+    assert t1_uniform_mxfp8["tile_bytes"] == 1056
+    assert t1_uniform_mxfp8["total_bytes"] == 36 * 2048 * 64 * 1056
 
-    t1_hybrid_8bit = paged_kv_cache_geometry(
+    t1_hybrid_mxfp8 = paged_kv_cache_geometry(
         max_seq_len=128 * 1024,
         batch_size=1,
         num_kv_heads=8,
@@ -777,13 +781,30 @@ def test_saturn_128k_paged_kv_cache_geometry_and_budget(monkeypatch, expect_erro
         block_size=64,
         num_layers=36,
         tp=1,
-        bytes_per_elem=1,
+        tile_bytes=1056,
         sliding_window_layers=18,
         sliding_window_size=128,
     )
-    assert t1_hybrid_8bit["full_attn_bytes"] == int(2.25 * _GIB)
-    assert t1_hybrid_8bit["swa_bytes"] == int(2.25 * _MIB)
-    assert t1_hybrid_8bit["total_bytes"] == int(2.25 * _GIB) + int(2.25 * _MIB)
+    # 18 full-attention layers at MXFP8 (1056/1024 * 2.25 GiB = 2.3203125 GiB) + 18 SWA-128 layers.
+    assert t1_hybrid_mxfp8["full_attn_bytes"] == 18 * 2048 * 64 * 1056
+    assert t1_hybrid_mxfp8["full_attn_bytes"] > int(2.25 * _GIB)
+    assert t1_hybrid_mxfp8["swa_bytes"] == 18 * 2 * 64 * 1056
+    assert t1_hybrid_mxfp8["total_bytes"] == t1_hybrid_mxfp8["full_attn_bytes"] + t1_hybrid_mxfp8["swa_bytes"]
+
+    t1_hybrid_bf8 = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=1,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=1,
+        dtype=ttnn.bfloat8_b,
+        sliding_window_layers=18,
+        sliding_window_size=128,
+    )
+    assert t1_hybrid_bf8["tile_bytes"] == 1088
+    assert t1_hybrid_bf8["full_attn_bytes"] == 18 * 2048 * 64 * 1088
 
     t1_hybrid_bf16 = paged_kv_cache_geometry(
         max_seq_len=128 * 1024,
@@ -793,15 +814,18 @@ def test_saturn_128k_paged_kv_cache_geometry_and_budget(monkeypatch, expect_erro
         block_size=64,
         num_layers=36,
         tp=1,
-        bytes_per_elem=2,
+        dtype=ttnn.bfloat16,
         sliding_window_layers=18,
         sliding_window_size=128,
     )
+    assert t1_hybrid_bf16["tile_bytes"] == 2048
     assert t1_hybrid_bf16["full_attn_bytes"] == int(4.5 * _GIB)
-    assert t1_hybrid_bf16["total_bytes"] == 2 * t1_hybrid_8bit["total_bytes"]
+    assert t1_hybrid_bf16["total_bytes"] == int(4.5 * _GIB) + int(4.5 * _MIB)
+    # Packed 8-bit formats carry per-tile metadata, so BF16 is strictly less than 2x MXFP8.
+    assert t1_hybrid_bf16["total_bytes"] < 2 * t1_hybrid_mxfp8["total_bytes"]
 
     # Target 2: 8-Module, TP=8, B=4, S=128K, 36 layers (1 local KV head per module).
-    t2_hybrid_8bit = paged_kv_cache_geometry(
+    t2_hybrid_mxfp8 = paged_kv_cache_geometry(
         max_seq_len=128 * 1024,
         batch_size=4,
         num_kv_heads=8,
@@ -809,15 +833,15 @@ def test_saturn_128k_paged_kv_cache_geometry_and_budget(monkeypatch, expect_erro
         block_size=64,
         num_layers=36,
         tp=8,
-        bytes_per_elem=1,
+        tile_bytes=1056,
         sliding_window_layers=18,
         sliding_window_size=128,
     )
-    assert t2_hybrid_8bit["local_kv_heads"] == 1
-    assert t2_hybrid_8bit["blocks_per_user"] == 2048
-    assert t2_hybrid_8bit["total_blocks"] == 8192
-    assert t2_hybrid_8bit["full_attn_bytes"] == int(1.125 * _GIB)
-    assert t2_hybrid_8bit["total_bytes"] == int(1.125 * _GIB) + int(1.125 * _MIB)
+    assert t2_hybrid_mxfp8["local_kv_heads"] == 1
+    assert t2_hybrid_mxfp8["blocks_per_user"] == 2048
+    assert t2_hybrid_mxfp8["total_blocks"] == 8192
+    assert t2_hybrid_mxfp8["full_attn_bytes"] == 18 * 8192 * 8 * 1056
+    assert t2_hybrid_mxfp8["total_bytes"] == 18 * (8192 + 8) * 8 * 1056
 
     t2_hybrid_bf16 = paged_kv_cache_geometry(
         max_seq_len=128 * 1024,
@@ -827,12 +851,12 @@ def test_saturn_128k_paged_kv_cache_geometry_and_budget(monkeypatch, expect_erro
         block_size=64,
         num_layers=36,
         tp=8,
-        bytes_per_elem=2,
+        dtype=ttnn.bfloat16,
         sliding_window_layers=18,
         sliding_window_size=128,
     )
     assert t2_hybrid_bf16["full_attn_bytes"] == int(2.25 * _GIB)
-    assert t2_hybrid_bf16["total_bytes"] == 2 * t2_hybrid_8bit["total_bytes"]
+    assert t2_hybrid_bf16["total_bytes"] == int(2.25 * _GIB) + int(2.25 * _MIB)
 
     with expect_error(ValueError, "multiple of 32"):
         paged_kv_cache_geometry(
@@ -846,3 +870,84 @@ def test_saturn_128k_paged_kv_cache_geometry_and_budget(monkeypatch, expect_erro
         mem_cfg = get_kv_memory_config(dev, max_local_batch_size=4, num_local_kv_heads=8, head_dim=64)
         assert mem_cfg.shard_spec.grid.num_cores() == expected_cores
         assert tuple(mem_cfg.shard_spec.shape) == (32, 64)
+
+
+def test_quasar_rope_setup_small_grid_uses_interleaved_batch_mats(monkeypatch):
+    """On small Quasar grids (2x1, 1x3, 2x2) with B=4 > grid_cores, RotarySetup must use the
+    actual compute grid and keep transformation_mat + get_rot_mats() DRAM-interleaved."""
+    import torch
+
+    from models.ttt_compat.tt import rope as rope_mod
+
+    monkeypatch.setattr(ttnn, "get_arch_name", lambda: "quasar")
+    monkeypatch.setattr(rope_mod, "get_rot_mats", lambda **kw: ("cos_tbl", "sin_tbl"))
+    monkeypatch.setattr(rope_mod, "replicate_tensor_to_mesh_mapper", lambda dev: None)
+
+    def _forbid_sharded(*args, **kwargs):
+        raise AssertionError("RotarySetup must not shard B=4 across unavailable cores on small Quasar grids")
+
+    monkeypatch.setattr(ttnn, "num_cores_to_corerangeset", _forbid_sharded)
+    monkeypatch.setattr(ttnn, "create_sharded_memory_config", _forbid_sharded)
+    monkeypatch.setattr(ttnn, "interleaved_to_sharded", _forbid_sharded)
+
+    class _FakeTensor:
+        def __init__(self, data, mem_cfg):
+            self.data = data
+            self._mem_cfg = mem_cfg
+            self.shape = tuple(data.shape)
+
+        def memory_config(self):
+            return self._mem_cfg
+
+        def __getitem__(self, slc):
+            return _FakeTensor(self.data[slc], self._mem_cfg)
+
+    monkeypatch.setattr(ttnn, "from_torch", lambda t, **kw: _FakeTensor(t, kw.get("memory_config")))
+    monkeypatch.setattr(ttnn, "as_tensor", lambda t, **kw: SimpleNamespace(device=kw.get("device"), shape=t.shape))
+    monkeypatch.setattr(
+        ttnn,
+        "embedding",
+        lambda idxs, tbl, **kw: _FakeTensor(torch.zeros(1, 32, 64), kw.get("memory_config")),
+    )
+    monkeypatch.setattr(ttnn, "unsqueeze_to_4D", lambda x: _FakeTensor(x.data.unsqueeze(0), x._mem_cfg))
+    monkeypatch.setattr(ttnn, "transpose", lambda x, d0, d1: _FakeTensor(x.data.transpose(d0, d1), x._mem_cfg))
+
+    for grid_xy in ((2, 1), (1, 3)):
+        dev = _fake_device(*grid_xy, dram_x=2)
+        dev.shape = (1, 1)
+        rs = rope_mod.RotarySetup(
+            device=dev, batch_size=4, head_dim=64, max_seq_len=256, rope_theta=150000.0
+        )
+        assert (rs.core_grid.x, rs.core_grid.y) == grid_xy
+        assert rs._interleaved_batch_mats is True
+        assert rs.batch_grid is None
+        assert rs.transformation_mat.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        cos, sin = rs.get_rot_mats(torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+        assert cos.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        assert sin.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        assert cos.shape[1] == 4 and sin.shape[1] == 4
+
+
+def test_attention_decode_microbatch_rejects_non_paged(monkeypatch, expect_error):
+    """When batch_size > grid_cores on a small grid, non-paged decode raises NotImplementedError."""
+    from models.experimental.ops.quasar.gpt_oss.tt.attention.decode import decode_forward as attn_decode_forward
+
+    monkeypatch.delenv("TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE", raising=False)
+    dev = _fake_device(2, 1, dram_x=2)
+    hs = SimpleNamespace(shape=(1, 1, 4, 128))
+    with expect_error(NotImplementedError, "requires paged attention"):
+        attn_decode_forward(
+            hidden_states=hs,
+            rope_mats=(None, None),
+            weights=None,
+            kv_cache=None,
+            config=SimpleNamespace(num_kv_heads=8, head_dim=64),
+            mesh_config=None,
+            mesh_device=dev,
+            program_config=None,
+            transformation_mat=None,
+            kv_mem_cfg=None,
+            position_idx=None,
+            page_table=None,
+            ccl_manager=None,
+        )

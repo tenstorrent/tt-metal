@@ -230,6 +230,12 @@ def decode_forward(
             ccl_manager=ccl_manager,
         )
 
+    if page_table is None:
+        raise NotImplementedError(
+            f"Attention decode micro-batching (batch_size={batch_size} > grid_cores={grid_cores}) "
+            "requires paged attention (page_table != None)."
+        )
+
     num_local_kv_heads = mesh_config.shard_size(config.num_kv_heads)
     rope_dram = [ttnn.to_memory_config(r, ttnn.DRAM_MEMORY_CONFIG) if r.is_sharded() else r for r in rope_mats]
     trans_dram = (
