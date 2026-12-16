@@ -225,9 +225,10 @@ inline void calculate_comp_unary_int(int scalar) {
         "calculate_comp_unary_int supports only unary_eq and unary_ne");
     // The Int32 Dest word and the host scalar are both two's complement, so the compare is on
     // the raw word (sfpi's default vInt Dest access on Blackhole is DataLayout::I32; spelled
-    // out so the intent survives a default change). Per row: load, store the default result,
-    // SFPIADD + SFPSETCC for the equality, store the other result into the enabled lanes,
-    // SFPENCC, TTINCRWC. The 1 is loaded once per call rather than once per row.
+    // out so the intent survives a default change). Per row: load, store the default result, two
+    // SFPLE compares (s <= v, then v <= s under the narrowed lane mask) that leave only the v == s
+    // lanes enabled, store the other result into them, SFPENCC, TTINCRWC. The 1 is loaded once per
+    // call rather than once per row.
     const vInt s = scalar;
     const vInt one = 1;
 
