@@ -358,3 +358,31 @@ obligation progress by 20:58 PST. About 22:35 PST: forwards 2 and 3, small-pass 
 About 23:15 PST: the full-size block rate. End: box-claim release on yyz2-c21u08, removal of my and task 1936's
 files there (ledgers 10871, 10881, 10854) under the rule of message id 5106, ledgers 10872 and 10873 when done.
 Box-hours: jobs a1, b1, c1 were booked twice (say so in the hand-off).
+
+## 19:10 PST 12-15: run 7736 hand-off (waiting)
+
+- The 19:05 PST "in work" items are done and committed (eeac0247de6c): `watch1940.sh` and `post1940.sh` take
+  NAME / CLIP / DN / L1940 from the environment (the running device-latents watcher pid 3886772 keeps its old copy);
+  `lat2rows1940.py` (self-test on the device rows: the round trip gives the same rows); `refdec1940.sh` tried with the
+  tiny latents (rows made, staged to yyz2-c31u02 `in/ref-tiny.*`, sha256 checked there) and started detached as
+  `t1940-refdec` (run 7736, pid 3617328; it first waits for a gap between sulphur's streams on blx04, then for
+  `rec/s42/done-latents.json`, then converts, stages `in/ref-s42.*` and is the decode watcher: state
+  `/home/smarton/fasth3/data/t1940/c31ref/{STARTS,PULLED,watch.stop}`, clips `c31ref/exp/ref-s42-tail22/ref_s42_tail22-*.mp4`
+  and `c31ref/exp/ref-s42/em4_ref_s42_cpu-*.mp4`, rows as POST lines in `runs/7736/t1940-refdec.log`).
+- `probe1940.sh <latest epoch> <stage> [starts]`: stages fwd1, small, tail, full, time; wakes too when a watcher
+  ended early, the recipe run was started again (STARTS-s42 above 4 lines) or blx04 was restarted.
+- Recipe run at 19:06 PST: block 11 at 977 s (88.8 s a block, the rate holds under Quad's hold); /mnt/raid on
+  yyz2-c21u08 219 G free. yyz2-c31u02: full decode of the device latents still running, load 26-28.
+
+Exact next step (wake on `probe1940.sh 1797394800 fwd1`, at the latest 20:20 PST):
+1. `tail -3 tt-project/state/runs/7720/t1940-watch.log`: the POST line of `dev-s42` is the full-decode row (sweater,
+   mouth, wall of k25, frames 215-242, against the device base 0.978 / 0.398 / 0.088); `decode_seconds` in the PULL
+   line against 6,850 s (above 7,880 s: the 15 % note with both rates). Copy
+   `c31/exp/dev-s42/em4_refvae_s42_cpu-k25.mp4` to `/home/smarton/relayer-momo/em4/em4_refvae_s42_cpu.mp4` and add its
+   README entry (see the README's existing entries for the form). ROWS note under 900 characters.
+2. `tt-project/harness/bin/fasth3-cpu python_env/bin/python -I tt-project/t1940/pcc1940.py
+   /home/smarton/fasth3/data/t1940/rec/s42 /home/smarton/fasth3/data/t1940/c21/out/s42c/lat/base-s42-f243-jc1-c1`:
+   the row "denoised prediction of forward 1". ROWS note. `ttp obligation progress o948` by 20:58 PST.
+3. Hand off waiting on `probe1940.sh <epoch of 22:45 PST> small` (small pass ends about 22:27 PST; row told for
+   23:00 PST), then `time` at 23:20 PST for the full-size block rate (confirm or move 05:30 / 07:30 PST), then `tail`
+   and `full`.
