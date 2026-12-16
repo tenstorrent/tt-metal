@@ -257,6 +257,10 @@ std::pair<bool, std::string> ReshardDeviceOperation::validate_inputs(
     }
 
     auto output_tensor_spec = compute_output_specs(args, tensor_args);
+    // Both paths copy pages without retiling, so tiles of another shape with the same page size would scramble data.
+    if (input_tensor.layout() == Layout::TILE && input_tensor.tensor_spec().tile() != output_tensor_spec.tile()) {
+        return {false, "Output tensor tile shape must match input tensor tile shape"};
+    }
     if (!CMAKE_UNIQUE_NAMESPACE::selects_legacy_factory(input_tensor, output_tensor_spec.memory_config())) {
         auto input_buffer_type = input_tensor.memory_config().buffer_type();
         auto output_buffer_type = output_tensor_spec.memory_config().buffer_type();
