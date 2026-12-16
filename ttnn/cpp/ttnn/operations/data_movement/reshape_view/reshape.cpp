@@ -9,6 +9,7 @@
 #include <variant>
 
 #include <tt_stl/assert.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/tensor/layout/tensor_layout.hpp>
 #include <ttnn/tensor/tensor_spec.hpp>
@@ -782,26 +783,40 @@ ttnn::Tensor reshape_dispatch(
             !changes_volume) {
             // tilize_with_val_padding takes neither bfloat4_b nor an 8-bit integer: bfloat4_b goes through bfloat16,
             // and an 8-bit integer through INT32, which holds every value exactly (Quasar's typecast has no UINT32
-            // output, so UINT8 does not go through UINT32).
+            // output, so UINT8 does not go through UINT32). A bfloat16 tensor is read as UINT16 (#31406: packing
+            // bfloat16 turns a NaN into an infinity), which moves its bits unchanged.
             const bool int8 = tensor.dtype() == DataType::UINT8 || tensor.dtype() == DataType::INT8;
+            const bool bf16_bits = tensor.dtype() == DataType::BFLOAT16;
             const DataType rebuild_dtype = tensor.dtype() == DataType::BFLOAT4_B ? DataType::BFLOAT16
                                            : int8                                ? DataType::INT32
+                                           : bf16_bits                           ? DataType::UINT16
                                                                                  : tensor.dtype();
             const Tensor widened =
-                rebuild_dtype != tensor.dtype()
+                bf16_bits ? ttnn::unchecked_reinterpret_dtype(tensor, DataType::UINT16)
+                : rebuild_dtype != tensor.dtype()
                     ? ttnn::typecast(tensor, rebuild_dtype, std::nullopt, std::nullopt, sub_core_grid)
                     : tensor;
+            const PadValue rebuild_pad_value = [&]() -> PadValue {
+                const PadValue value = pad_value.value_or(default_pad_value);
+                if (!bf16_bits) {
+                    return value;
+                }
+                const float as_float = std::visit([](auto v) { return static_cast<float>(v); }, value);
+                return static_cast<uint32_t>(fp32_to_bf16_bits_round_to_nearest_even(as_float));
+            }();
             const Tensor row_major = untilize_whole_padding_tiles(widened, sub_core_grid);
             Tensor retiled = ttnn::tilize_with_val_padding(
                 row_major,
                 default_padded_shape,
-                pad_value.value_or(default_pad_value),
+                rebuild_pad_value,
                 tensor.memory_config(),
-                int8 ? rebuild_dtype : tensor.dtype(),
+                (int8 || bf16_bits) ? rebuild_dtype : tensor.dtype(),
                 /*use_multicore=*/true,
                 sub_core_grid);
             if (int8) {
                 retiled = ttnn::typecast(retiled, tensor.dtype(), std::nullopt, std::nullopt, sub_core_grid);
+            } else if (bf16_bits) {
+                retiled = ttnn::unchecked_reinterpret_dtype(retiled, DataType::BFLOAT16);
             }
             return reshape_dispatch(
                 retiled,
