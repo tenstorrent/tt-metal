@@ -187,3 +187,45 @@ def test_final_ack_failure_keeps_already_completed_slot(text_config, expect_erro
     assert cache.index_rows(1, 36)[0, 0] == 120
     with expect_error(KeyError, "0"):
         cache.snapshot(0, 19)
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["wrong-end", "invalidated"])
+def test_tail_requires_live_snapshot_before_any_ack(text_config, expect_error, failed):
+    cache = PrefillHandoff(text_config)
+    sink = Mock(spec=LayerCompletionSink)
+    if failed:
+        sink.layers_completed.side_effect = RuntimeError("failed publication")
+        with expect_error(RuntimeError, "failed publication"):
+            cache.publish(_batch(_segment(0, 0, 128)), _producer(), sink)
+    else:
+        cache.publish(_batch(_segment(0, 0, 192)), _producer(), sink)
+    sink.reset_mock(side_effect=True)
+    with expect_error(ValueError, "snapshot at cap 128"):
+        cache.publish(_batch(_segment(1, 0, 64), _segment(0, 128, 141)), _producer(), sink)
+    assert not sink.mock_calls
+
+
+def test_tail_continuation_and_cold_reuse(text_config, expect_error):
+    cache = PrefillHandoff(text_config)
+    sink = Mock(spec=LayerCompletionSink)
+    cache.publish(_batch(_segment(0, 0, 128)), _producer(), sink)
+    snapshot = cache.snapshot(0, 19)
+    history = cache.index_rows(0, 36)
+    unused = Mock(side_effect=AssertionError("tail ran producer"))
+    sink.reset_mock()
+    cache.publish(_batch(_segment(0, 128, 141)), unused, sink)
+    assert sink.mock_calls == [call.layers_completed(i, i + 1, 0, 128, 141) for i in range(40)]
+    assert torch.equal(cache.snapshot(0, 19), snapshot)
+    assert cache.index_rows(0, 36) is history
+
+    sink.reset_mock()
+    cache.publish(_batch(_segment(0, 0, 13)), unused, sink)
+    assert sink.mock_calls == [call.layers_completed(i, i + 1, 0, 0, 13) for i in range(40)]
+    with expect_error(KeyError, "0"):
+        cache.snapshot(0, 19)
+    with expect_error(KeyError, "0"):
+        cache.index_rows(0, 36)
+    sink.reset_mock()
+    with expect_error(ValueError, "Missing cached prefix"):
+        cache.publish(_batch(_segment(0, 0, 192, 128)), _producer(), sink)
+    assert not sink.mock_calls

@@ -12,7 +12,7 @@ import torch
 from models.demos.common.prefill.runners.layer_completion_ring_writer import LayerCompletionSink
 
 from .dsv41_chunks import PrefillReplayChunk
-from .dsv41_packing import PackedPrefill
+from .dsv41_packing import PackedPrefill, PrefillSegment
 from .dsv41_roles import PrefillRole, prefill_roles
 from .dsv41_window import WindowCache
 
@@ -112,12 +112,8 @@ class PrefillHandoff:
         chunks = [s.replay.chunk for s in batch.segments]
         pending = {c.slot_id for c in chunks}
         try:
-            for replay in active:
-                for role in self._roles:
-                    if role.writes_compressed_kv and replay.cached_prefix:
-                        old = self._history.get((replay.chunk.slot_id, role.layer_id))
-                        if old is None or old.positions.stop < replay.cached_prefix:
-                            raise ValueError("Missing cached prefix")
+            for segment in batch.segments:
+                self._preflight(segment)
             for layer in range(self._depth):
                 if layer < len(self._roles):
                     role = self._roles[layer]
@@ -131,8 +127,31 @@ class PrefillHandoff:
                         pending.remove(c.slot_id)
         except Exception:
             for slot in pending:
-                for window in self._windows.values():
-                    window.invalidate(slot)
-                for role in self._roles:
-                    self._history.pop((slot, role.layer_id), None)
+                self._invalidate(slot)
             raise
+
+    def _invalidate(self, slot: int) -> None:
+        for window in self._windows.values():
+            window.invalidate(slot)
+        for role in self._roles:
+            self._history.pop((slot, role.layer_id), None)
+
+    def _preflight(self, segment: PrefillSegment) -> None:
+        replay = segment.replay
+        slot = replay.chunk.slot_id
+        required = replay.cached_prefix
+        if segment.cap <= replay.chunk.actual_start:
+            # Tail-only segments never reach the producer. They must already
+            # have the state served at cap, or start with no state at cap zero.
+            if not segment.cap:
+                self._invalidate(slot)
+                return
+            if not all(window.has_snapshot(slot, segment.cap) for window in self._windows.values()):
+                raise ValueError(f"Missing slot {slot} snapshot at cap {segment.cap}")
+            required = max(required, segment.cap)
+        if required:
+            for role in self._roles:
+                if role.writes_compressed_kv:
+                    old = self._history.get((slot, role.layer_id))
+                    if old is None or old.positions.stop < required:
+                        raise ValueError("Missing cached prefix")
