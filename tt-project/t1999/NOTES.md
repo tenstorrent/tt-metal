@@ -16,7 +16,8 @@
   3 minutes from other tasks' job output (t2003, t2010). The floor is 200 G.
 - Not mine, seen on the way: bin/tests/test_fasth3_blx04_last_resort.py::test_passes fails (rc 75) while a FastH3 task has
   a promised time on record: the gate's `due check` reads live records the test does not replace (today: task 1971's
-  promise of 14:20). It fails the same way with or without the lanes comment (the gate does not read the list).
+  promise of 14:20). The gate does not read the lanes list (it only names it in messages), and its one output line names
+  that promise, so the comment lines are not the cause.
 - Nothing runs for this task: no detached job, no broker job, no fetch.
 
 ## State at 15:17 PST 12-16 (run 8139): leaf written, proof chain runs detached
