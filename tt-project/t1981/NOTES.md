@@ -66,3 +66,31 @@ Write drive1981.py, run1981.sh, blx04-submit.sh, chain, read script; then, once 
 - Reader now also gives over_0p9, over_0p7, crest_db, and reads real recordings (LibriSpeech, 16 kHz) at 32 kHz as calibration rows.
 - Final read started 09:35 PST: `ttp detach t1981-read2` = final1981.sh (rc file tt-project/state/runs/7966/t1981-read2.rc); table: `python3 tt-project/t1981/tab1981.py /home/smarton/fasth3/private/audio-artifacts/model/rows.jsonl text`.
 - Next: read the table, ROWS note, obligation receipt o1043, result.json (cells erosmax-fast, old-10eros, full-h3).
+
+## 09:46 PST: final read (read3, with side/mid) done; rows and pairs in place
+
+- Coordinator update 09:41 PST (acked): task 1980 found our export, audio decoder and vocoder match the authors' code from
+  the same latents (-65 dB residual), so the sound is in the transformer's audio latents. My rows are the awaited answer
+  (by 11:00 PST). After posting: one records-only read (tasks 1940 and 1841, authors' transformer on CPU, saved sound or
+  audio latents) against the device clip of the same noise, at most 20 min, no render, no device job; note
+  'ROWS audio authors' transformer against ours'; hand-off says whether the many-hours CPU render is still needed.
+- Final rows: `/home/smarton/fasth3/private/audio-artifacts/model/rows.jsonl` (8 rows; print with `tab1981.py`).
+  Pairs (12 wavs, 16-bit 32 kHz stereo, same loudness) in `/home/smarton/fasth3/private/audio-artifacts/model/`,
+  raw wavs in `model/raw/`.
+
+| clip | LUFS | peak dBFS | clipped | >=0.9 | >4k | >8k | >12k dB | flat 0.3-8k | roll-off Hz | L/R corr | side/mid dB | WER | word prob |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| erosmax-fast-s44 | -17.13 | -0.11 | 0 | 22 | -15.06 | -20.80 | -32.28 | 0.0014 | 2734 | 0.890 | -12.35 | 0 | 0.986 |
+| erosmax-4step-s44 | -16.12 | -0.11 | 0 | 9 | -14.71 | -19.79 | -32.10 | 0.0018 | 2546 | 0.929 | -14.39 | 0 | 0.986 |
+| old-10eros-s44 | -17.38 | -1.40 | 0 | 0 | -15.46 | -22.05 | -33.15 | 0.0024 | 2500 | 0.954 | -16.31 | 0 | 0.985 |
+| full-h3-s44 | -18.44 | -2.73 | 0 | 0 | -15.52 | -21.88 | -32.20 | 0.0046 | 3156 | 0.986 | -21.64 | 0 | 0.989 |
+| full-h3-s42 | -20.64 | -3.54 | 0 | 0 | -16.10 | -21.53 | -32.89 | 0.0029 | 3093 | 0.985 | -21.35 | 0 | 0.988 |
+| erosmax-fast-rec-s42 (task 1422) | -17.96 | -0.31 | 0 | 12 | -15.39 | -21.35 | -34.41 | 0.0017 | 2625 | 0.888 | -12.26 | 0.043 | 0.977 |
+| real-speech-m (LibriSpeech, mono 16 kHz) | -26.55 | -3.63 | 0 | 0 | -20.19 | n/a | n/a | 0.0064 | 1593 | n/a | n/a | n/a | 0.940 |
+| real-speech-f | -24.84 | -6.29 | 0 | 0 | -14.00 | n/a | n/a | 0.0112 | 2593 | n/a | n/a | n/a | 0.926 |
+
+- Side/mid by band, 1-2 kHz / 2-4 kHz: ErosMax fast -8.3 / -5.9 dB, one pass 4 -11.1 / -6.7, old 10Eros -13.2 / -9.1,
+  full H3 s44 -19.4 / -14.8, s42 -22.5 / -16.2. Left and right disagree 9 to 11 dB more on ErosMax fast in the voice band.
+- Reading: no missing highs, no clipping, speech fully readable on all, full H3 included. Only on distilled: left/right
+  disagreement (9 dB more side), a more tonal voice (flatness a third to a half of full H3), peaks at full scale.
+- Next: post 'ROWS audio model' note, receipt for o1043, then the records read, then result.json.

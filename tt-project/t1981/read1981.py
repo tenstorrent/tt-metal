@@ -69,6 +69,16 @@ def spectrum(m, fs):
             "ltas_db": {f"{lo}-{hi}": db(band(lo, hi) / A.sum()) for lo, hi in BANDS}}
 
 
+def stereo(x, fs):
+    """Side (L-R)/2 against mid (L+R)/2 on speech frames, whole and by band: what one centred voice leaves outside the mono mix."""
+    f, _, Z = signal.stft(x, fs=fs, window="hann", nperseg=2048, noverlap=1536, boundary=None, padded=False)
+    M = np.abs((Z[0] + Z[1]) / 2) ** 2; S = np.abs((Z[0] - Z[1]) / 2) ** 2
+    e = M[(f >= 100) & (f <= 8000)].sum(axis=0); sp = e > np.percentile(e, 95) * 10 ** (-25 / 10)
+    M = M[:, sp].mean(axis=1); S = S[:, sp].mean(axis=1); pick = lambda lo, hi: (f >= lo) & (f < hi)
+    return {"side_mid_db": db(S.sum() / M.sum()),
+            "side_mid_band_db": {f"{lo}-{hi}": db(S[pick(lo, hi)].sum() / M[pick(lo, hi)].sum()) for lo, hi in BANDS}}
+
+
 def wav16(path, x, fs):
     import soundfile as sf
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -113,6 +123,8 @@ def main():
                 r["lr_corr"] = round(float(np.corrcoef(x[0], x[1])[0, 1]), 4)
                 r["mono_loss_db"] = round(db(np.mean(m ** 2)) - db(np.mean(x ** 2)), 2)
             r.update(spectrum(m, fs))
+            if x.shape[0] == 2:
+                r.update(stereo(x, fs))
             if native < fs:
                 r["native_rate"] = native
                 for key, lo in (("above8k_db", 8000), ("above12k_db", 12000), ("flat_4_16k", 8000)):
