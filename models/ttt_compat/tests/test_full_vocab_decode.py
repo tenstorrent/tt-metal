@@ -189,6 +189,7 @@ def test_full_vocab_decode_prepares_live_slots_after_remap_and_before_masked_sam
         temperature=[0.7, 0, 1.0],
         top_k=[128256, 1, 65],
         top_p=[0.9, 1.0, 0.8],
+        min_p=[0.05, 0.0, 0.25],
         presence_penalty=[1.0, 0.0, 1.2],
         seed=[0, None, 1],
     )
@@ -209,6 +210,7 @@ def test_full_vocab_decode_prepares_live_slots_after_remap_and_before_masked_sam
     formatted = sampler.reset_sampling_params.call_args.args[0]
     assert formatted.top_k[:3] == params.top_k
     assert formatted.top_p[:3] == [0.9, 0.0, 0.8]
+    assert formatted.min_p == params.min_p + [0.0] * 29
     assert formatted.presence_penalty[:3] == params.presence_penalty
     sampler.seed_manager.get_new_values.assert_called_once_with([0, 2])
     sampler.tt_sampling.ttnn_sampler.prepare.assert_called_once_with(seeds, [0, 2])

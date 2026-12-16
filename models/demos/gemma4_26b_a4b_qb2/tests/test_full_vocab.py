@@ -76,6 +76,15 @@ def test_original_bound_without_device_mode_or_supported_layout(monkeypatch, mod
     assert adapter.generator._validate_sampling(SamplingParams(1.0, 65, 0.9)).top_k[0] == 32
 
 
+def test_scalar_temperature_forwards_min_p_and_clears_on_reload(monkeypatch):
+    gen = make_adapter(monkeypatch, "decode_only").generator
+    wide = gen.sampler.tt_sampling.ttnn_sampler
+    gen.configure_sampling(SamplingParams(0.75, 100, 1.0, min_p=[0.05]))
+    assert wide.state.update.call_args.kwargs["min_p"] == [0.05] + [0.0] * 31
+    gen.configure_sampling(SamplingParams(0.75, 100, 1.0))
+    assert wide.state.update.call_args.kwargs["min_p"] == [0.0] * 32
+
+
 @pytest.mark.parametrize("mode", ["all", "decode_only"])
 def test_wide_k_row_movement_and_counter_reset(monkeypatch, mode):
     adapter = make_adapter(monkeypatch, mode)
