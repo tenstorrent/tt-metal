@@ -73,3 +73,8 @@ A miss: do not land; report with the frames.
 - sulphur note 7b7a0cf891f1cc37 (text: `scratch/sulphur-note.txt`).
 - Land worktree and branch `ttp/t1972-land` removed.
 - Left: result.json only. Still on blx04: `/home/smarton/fasth3/data/t1972` (machine change #11071, expires in 7 days).
+
+## State 07:58 PST 12-16 (run 7937, review round 1 fix)
+- Review sent the landing back for one fix commit (coordinator's update of 07:45 PST): a value other than 0 or 1 raises; `_denoise` docstring names `lcm_on_device`. No device job.
+- Fix commit `f32b3d546ce9` in worktree `tt-project/worktrees/t1972-land2` (branch `ttp/t1972-land2` = origin/ltx-rt 6b15be50ee83 + the fix; 17 added / 20 removed lines). Test trimmed to the listed job + two neighbours (reviewer's optional cut), uses `expect_error` (hook prefer-expect-error). 218 passed on the policy and decode-order files (`state/runs/7937/out/clip-1.log`). Committed with the same two SKIPs as before (old lines).
+- Next: base proof `ttp checks --tests ...::test_the_lcm_step_runs_on_the_device_by_default_only_for_the_listed_erosmax_job --base origin/ltx-rt`; ponytail lane -> `state/runs/7937/ponytail.json`; `ttp checks --target origin/ltx-rt`; `ttp push --detach` from the land2 worktree; `ttp note "landed: ..."`; one line to sulphur (a bad value now raises); remove land2 worktree and branch; result.json (with `message` for the chat).

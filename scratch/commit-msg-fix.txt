@@ -1,0 +1,13 @@
+minimax_h3: MINIMAX_H3_LCM_DEVICE_STEP raises on a value other than 0 or 1
+
+A value like "true" was read as 0: it turned the device step off for the
+listed ErosMax job too, without a word. `policy.lcm_device_step` now raises
+ValueError on it, as `MINIMAX_H3_PROMPT_KEYFRAMES` does. No clip changes for
+0, 1 and unset.
+
+`_denoise`'s docstring names `lcm_on_device`. The switch's test keeps the
+listed job (unset, 0, a bad value) and two neighbours (a reference request,
+Mystic); `_lists`' matching by recipe, length and anchors is tested with
+`PROMPT_TEXT_ONLY`.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
