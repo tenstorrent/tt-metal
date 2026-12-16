@@ -2,7 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Local continuation at the final pair of a native prefill chunk."""
+"""Local continuation at the final pair of a native prefill chunk.
+
+Compare FP32 mHC and BF16 local sublayers (BFP4 compressed KV and index scoring)
+to Frozen native FP32 taps. The replay supplies looked-up Engram rows, runs no
+network transport, and does not emulate native FP8 activation round trips.
+"""
 
 import json
 import os
@@ -56,10 +61,27 @@ def test_local_block(device, layer: int) -> None:
         # BF16 scores with BFP4 query/key operands can change the winning set.
         overlap = [torch.isin(ids, ref).sum().item() for ids, ref in zip(result.selected, tap("topk"), strict=True)]
         print(f"L{layer} selection overlap /512: {overlap}")
-        assert min(overlap) > 0
+        # Native chunk 10, four queries, L2 423/422 and L14 444/460 matches.
+        assert result.selected.shape == (2, 512)
+        assert (result.selected.diff(dim=1) > 0).all()
+        assert min(overlap) >= 400
     else:
         assert result.selected is None
     actual = {k: v.float() for k, v in vars(result).items() if k != "selected" and v is not None}
+    # Local diagnostics on Blackhole, b0820a264b7 tree, chunk 10, device.0CmWMa + device.ctdSHS.
+    # Worst per-row PCC / NRMSE / relative Linf. Owner hidden includes drift from recomputed selection.
+    limits = {
+        "window": (0.99998, 0.006, 0.08),  # 10 rows .999991 / .00410 / .0589
+        "pre": (0.99994, 0.01, 0.02),  # 10 rows .999971 / .00643 / .0126
+        "compressed": (0.99, 0.14, 0.4),  # 4 rows .992343 / .12361 / .3435
+        "keys": (0.99998, 0.006, 0.03),  # 4 rows .999993 / .00366 / .0176
+        "hidden": (0.99995, 0.01, 0.25),  # 6 non-owner rows .999976 / .00692 / .1940
+    }
+    if layer == 2:
+        limits["hidden"] = (0.9994, 0.035, 0.27)  # 2 rows .999692 / .02482 / .1965
+    if layer == 14:
+        limits["hidden"] = (0.995, 0.09, 0.7)  # 2 rows .997562 / .06990 / .5299
     for name, score in compare_taps(expected, actual).items():
         print(f"L{layer} {name}: {score}")
-        assert score.pcc > 0
+        pcc, nrmse, linf = limits[name]
+        assert score.pcc >= pcc and score.nrmse <= nrmse and score.linf <= linf, (layer, name, score)
