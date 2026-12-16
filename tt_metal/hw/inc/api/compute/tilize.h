@@ -15,6 +15,8 @@
 #include "llk_math_reduce_api.h"
 #ifndef ARCH_QUASAR
 #include "llk_math_matmul_api.h"
+#include "ckernel_sfpu_round_to_bfp.h"
+#include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 #endif
 #ifdef TRISC_UNPACK
@@ -145,6 +147,50 @@ ALWI void tilize_init_short_with_dt(uint32_t old_icb, uint32_t new_icb, uint32_t
 }
 #endif  // !ARCH_QUASAR
 
+namespace tilize_detail {
+
+// BFP_MANT_BITS != 0: round each tile in Dest to the grid of the block-float output format before it is
+// packed (to nearest, ties to even, as the host packer does). The packer on its own truncates to Bfp4_b.
+template <uint32_t BFP_MANT_BITS, bool INPUT_FP32, bool is_fp32_dest_acc_en>
+ALWI void tilize_block_impl(
+    uint32_t icb, uint32_t block, uint32_t ocb, uint32_t input_tile_index, uint32_t output_tile_index) {
+    UNPACK((llk_unpack_tilize_block(icb, block, input_tile_index)));
+
+    for (uint32_t t = 0; t < block; t++) {
+        // Acquire dst
+        MATH((llk_math_wait_for_dest_available()));
+        PACK((llk_packer_wait_for_math_done()));
+
+        MATH((tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>()));
+        MATH((tile_regs_return<DstClient::MATH, DstClient::UNPACK>()));
+
+        MATH((llk_math_eltwise_unary_datacopy<
+              DataCopyType::A2D,
+              is_fp32_dest_acc_en,
+              BroadcastType::NONE,
+              UnpackToDestEn>(0 /*dst index*/, icb)));
+#ifndef ARCH_QUASAR
+        if constexpr (BFP_MANT_BITS != 0) {
+            MATH(SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                is_fp32_dest_acc_en,
+                calculate_round_to_bfp,
+                (APPROX, 8 /* ITERATIONS */, BFP_MANT_BITS, INPUT_FP32),
+                0 /*dst index*/,
+                VectorMode::RC));
+        }
+        PACK((llk_pack<is_fp32_dest_acc_en, true, PackMode::Default>(0 /*tile index*/, ocb, t + output_tile_index)));
+#else
+        PACK((llk_pack<true /*out_of_order*/>(0 /*tile index*/, ocb, t + output_tile_index)));
+#endif
+        // Release dest
+        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+    }
+}
+
+}  // namespace tilize_detail
+
 // clang-format off
 /**
  * Performs the tilize operation on a block.
@@ -163,31 +209,44 @@ ALWI void tilize_init_short_with_dt(uint32_t old_icb, uint32_t new_icb, uint32_t
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tilize_block(
     uint32_t icb, uint32_t block, uint32_t ocb, uint32_t input_tile_index = 0, uint32_t output_tile_index = 0) {
-    UNPACK((llk_unpack_tilize_block(icb, block, input_tile_index)));
-
-    for (uint32_t t = 0; t < block; t++) {
-        // Acquire dst
-        MATH((llk_math_wait_for_dest_available()));
-        PACK((llk_packer_wait_for_math_done()));
-
-        MATH((tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>()));
-        MATH((tile_regs_return<DstClient::MATH, DstClient::UNPACK>()));
-
-        MATH((llk_math_eltwise_unary_datacopy<
-              DataCopyType::A2D,
-              is_fp32_dest_acc_en,
-              BroadcastType::NONE,
-              UnpackToDestEn>(0 /*dst index*/, icb)));
-#ifndef ARCH_QUASAR
-        PACK((llk_pack<is_fp32_dest_acc_en, true, PackMode::Default>(0 /*tile index*/, ocb, t + output_tile_index)));
-#else
-        PACK((llk_pack<true /*out_of_order*/>(0 /*tile index*/, ocb, t + output_tile_index)));
-#endif
-        // Release dest
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
-    }
+    tilize_detail::tilize_block_impl<0, false, is_fp32_dest_acc_en>(
+        icb, block, ocb, input_tile_index, output_tile_index);
 }
+
+#ifndef ARCH_QUASAR
+/**
+ * Initializes the rounding step of tilize_block_round_to_bfp. Call once, after tilize_init.
+ *
+ * Return value: None
+ */
+ALWI void tilize_round_to_bfp_init() { MATH(SFPU_UNARY_INIT(typecast)); }
+
+// clang-format off
+/**
+ * Performs the tilize operation on a block whose output buffer is a block-float format, and rounds every
+ * value to that format's grid before the pack: to nearest, ties to even, as the host packer does. The
+ * packer on its own truncates to Bfp4_b. Requires tilize_init followed by tilize_round_to_bfp_init.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name             | Description                                         | Type     | Valid Range | Required |
+ * |----------- |------------------|-----------------------------------------------------|----------|-------------|----------|
+ * | Template   | BFP_MANT_BITS    | Magnitude bits of the output: 7 Bfp8_b, 3 Bfp4_b    | uint32_t | 7 or 3      | True     |
+ * | Template   | INPUT_FP32       | Input buffer is Float32                             | bool     | true/false  | False    |
+ * | Function   | icb              | Input circular buffer identifier                    | uint32_t | 0 to 31     | True     |
+ * | Function   | block            | Size of tile block to work on                       | uint32_t | > 0         | True     |
+ * | Function   | ocb              | Output circular buffer identifier                   | uint32_t | 0 to 31     | True     |
+ * | Function   | input_tile_index | Index of the input tile in the icb                  | uint32_t | >= 0        | False    |
+ * | Function   | output_tile_index| Index of the output tile in the ocb                 | uint32_t | >= 0        | False    |
+ */
+// clang-format on
+template <uint32_t BFP_MANT_BITS, bool INPUT_FP32 = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void tilize_block_round_to_bfp(
+    uint32_t icb, uint32_t block, uint32_t ocb, uint32_t input_tile_index = 0, uint32_t output_tile_index = 0) {
+    tilize_detail::tilize_block_impl<BFP_MANT_BITS, INPUT_FP32, is_fp32_dest_acc_en>(
+        icb, block, ocb, input_tile_index, output_tile_index);
+}
+#endif
 
 // clang-format off
 /**

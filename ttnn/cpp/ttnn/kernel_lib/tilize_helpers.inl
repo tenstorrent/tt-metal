@@ -44,6 +44,18 @@ constexpr bool is_fp32_output_format() {
     return dfb_l1_format<output_dfb>() == static_cast<uint32_t>(DataFormat::Float32);
 }
 
+// Magnitude bits to round to before the pack, or 0 for an output the packer can be left to convert.
+// The packer truncates to Bfp4_b (it rounds to Bfp8_b first and then drops the low four bits), which
+// biases every value toward zero; the host packer rounds to nearest.
+template <uint32_t output_dfb>
+constexpr uint32_t tilize_round_to_bfp_mant_bits() {
+#ifdef ARCH_QUASAR
+    return 0;
+#else
+    return dfb_l1_format<output_dfb>() == static_cast<uint32_t>(DataFormat::Bfp4_b) ? 3 : 0;
+#endif
+}
+
 template <uint32_t block_width_tiles, uint32_t input_dfb, uint32_t output_dfb>
 constexpr bool can_use_fast_tilize() {
     return block_width_tiles < 256 && dfb_has_32x32_tiles<output_dfb>() && !get_dst_full_sync_enabled() &&
@@ -81,8 +93,11 @@ ALWI void tilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks, std::optio
     // (fast tilize truncates fp32 → tf32). Has no effect on non-fp32 formats.
     constexpr bool lossless_fp32_override =
         (fp32_mode == tilize_config::Fp32Mode::Lossless) && is_fp32_input_format<input_dfb>();
-    constexpr bool use_fast =
-        can_use_fast_tilize<block_width_tiles, input_dfb, output_dfb>() && !lossless_fp32_override;
+    // A Bfp4_b output is rounded in Dest before the pack. That needs one output tile per Dest tile,
+    // which fast tilize does not have.
+    constexpr uint32_t round_to_bfp_mant_bits = tilize_round_to_bfp_mant_bits<output_dfb>();
+    constexpr bool use_fast = can_use_fast_tilize<block_width_tiles, input_dfb, output_dfb>() &&
+                              !lossless_fp32_override && round_to_bfp_mant_bits == 0;
 
     // Determine if we're doing data type reconfiguration
     constexpr bool use_unpack_reconfig =
@@ -140,6 +155,13 @@ ALWI void tilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks, std::optio
             tilize_init(input_dfb, block_width_tiles, output_dfb);
         }
     }
+#ifndef ARCH_QUASAR
+    // Not tied to init_uninit_mode: the rounding step has its own SFPU state, which another op run
+    // between two back-to-back tilize() calls may have replaced.
+    if constexpr (round_to_bfp_mant_bits != 0) {
+        tilize_round_to_bfp_init();
+    }
+#endif
 
     // The caller's buffers, bound by reference; tilize() never constructs a DataflowBuffer of its own
     // (on Quasar one drains when it goes out of scope).
@@ -181,6 +203,11 @@ ALWI void tilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks, std::optio
 
         if constexpr (use_fast) {
             fast_tilize_block(input_dfb, block_width_tiles, output_dfb);
+        } else if constexpr (round_to_bfp_mant_bits != 0) {
+#ifndef ARCH_QUASAR
+            tilize_block_round_to_bfp<round_to_bfp_mant_bits, is_fp32_input_format<input_dfb>()>(
+                input_dfb, block_width_tiles, output_dfb);
+#endif
         } else {
             tilize_block(input_dfb, block_width_tiles, output_dfb);
         }
