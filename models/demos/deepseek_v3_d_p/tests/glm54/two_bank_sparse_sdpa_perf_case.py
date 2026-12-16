@@ -30,6 +30,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import 
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     CHUNK_TOKENS,
+    CI_RUN,
     SCENARIO_CACHE_TOKENS,
     RealData,
     chunk_topk,
@@ -326,9 +327,8 @@ class TwoBankSparseSdpaPerfCase:
         """Use recorded 1M indices or generate a seeded top-k set."""
         rows, topk = self.topk_rows
         if self.staged_layer is not None:
-            return topk_to_device(
-                self.mesh, glm_1m_topk(self.staged_layer).reshape(CHUNK_TOKENS, topk).astype(np.int32), self.prior
-            )
+            indices = glm_1m_topk(self.staged_layer, required=CI_RUN)
+            return topk_to_device(self.mesh, indices.reshape(CHUNK_TOKENS, topk).astype(np.int32), self.prior)
         host = synthetic_topk(self.prior, self.sp, self.tp, rows, topk, self.profile, seed=17 + 100 * group)
         return ttnn.from_torch(
             torch.from_numpy(host.view(np.int32)),  # uint32 bits through int32

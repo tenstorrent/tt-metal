@@ -17,13 +17,16 @@ GLM_1M_TRACE = Path("/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_
 GLM_1M_START = 1_039_360
 
 
-def glm_1m_topk(layer) -> np.ndarray:
-    """Layer `layer`'s staged top-k of the chunk's 5120 query rows, flat int64 (skips where it is not staged)."""
+def glm_1m_topk(layer, *, required=False) -> np.ndarray:
+    """Load the staged 1M top-k, skipping missing data only for optional runs."""
     from safetensors.numpy import load_file
 
     f = GLM_1M_TRACE / "dsa" / f"dsa_topk_indices_layer_{layer}" / "rows_00000000_00005120.safetensors"
     if not f.exists():
-        pytest.skip(f"1M GLM-5.3 top-k not staged: {f}")
+        reason = f"1M GLM-5.3 top-k not staged: {f}"
+        if required:
+            pytest.fail(reason)
+        pytest.skip(reason)
     return next(iter(load_file(str(f)).values())).astype(np.int64)
 
 
