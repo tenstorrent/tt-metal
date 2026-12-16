@@ -79,3 +79,16 @@ This task gives rows and pairs only: no verdict here lands anything.
 - 12:30 PST: after1998.sh (reads of one job: pairs, bgstab rows, crops with the bg window = the centre of bgstab's own static-background box, score list + `fasth3-score --device`, stage-pic with the diff panes, stage-flk, judge, secs; AFTER_PARTS=local | remote), gate1998.py (done file, 3 timed clips an arm, Sol line on the sparse arm only, 0 cache misses, sparse shas differ from srv's) and seq1998.sh (waits c1.done -> gate j1 -> local reads -> c2 (j2:2) beside the remote reads -> gate j2 -> reads -> c3 (j3:1) only if j1 and j2 took one try each). Smoke on t1971's fl10 off/on seed 42 pair: crop1998.py and bgstab.py --pairs both rc 0 (ratio_own 0.971 there; not a row of this task). Launched as `ttp detach t1998-seq`; log /home/smarton/fasth3/data/t1998/seq.log.
 - Next (at the wake, when t1998-seq.rc exists): read seq.log (gate lines, rc lines), chain-steps.log (job ids), book each job (`tt-device-mcp status -j <id>` runtime -> `bin/fasth3-box-hours add blx04 1998 <s> <what>`), chip clock from each job's "T1998 ..." line, then read/<arm>/judge-<arm>.txt, read/secs-j*.txt, bgstab-<arm>.jsonl and flk-<arm>.jsonl; look at sheets and crops in /home/smarton/fasth3/private/web-default-beyond-list/<arm>/; write INDEX.txt and the per-seed table there; `fasth3_ab.py table out/j1/rows.jsonl --reconcile srv sol3 forwards | fasth3-reconcile`; the 'ROWS beyond-list arms' note; result.json (cells sol3, qkv, sol3qkv; cells_unrunnable bf8, small03). If a gate missed (seq exit 5 or 6): quote the job log's last 20 lines and first error line, decide the next job by hand.
 - 12:21 PST: correction of the two stamps above: the lines marked 12:28 and 12:30 PST were written at about 12:19 PST (t1998-seq was launched at 12:19 PST). At 12:20 PST chain c1 is at submit try 24, refused only for the one-FastH3-job rule (job 168 of task 1996 waits behind a serving-side job); no device job of this task has run yet. Hand-off: waiting on t1998-seq.rc.
+- 13:05 PST (run 8073, woken by the coordinator's 12:47 PST update for message id 6773): no device job of this task has run
+  yet. Chain c1 is at submit try 90 (12:59 PST), refused each time by the blx04 order only (another owner's waiting jobs, one
+  FastH3 job at a time, chains with a promised time first; this spec has no `blx04 due:` line, so none is set). t1998-c1 and
+  t1998-seq (run 8032) both still run; nothing was restarted. yyz2-c21u08's lane has no ErosMax files yet (task 1999 stages
+  them; no word of READY): nothing changed there.
+  Update acted on: every arm's rows carry which of the 8 small and 3 full forwards run dense and which sparse. secs1998.py
+  prints it as `forwards` in each seconds row (read/secs-j*.txt); the per-seed table, INDEX.txt and the ROWS note carry the
+  same labels:
+    srv, srv2, qkv, small05: small 1-8 dense, full 1-3 dense
+    sol3, sol3r, sol3qkv:    small 1-8 dense, full 1-3 sparse (Sol tau 1.13, the card's 13% SLA)
+  No planned arm is dense, sparse, dense on the full forwards: the Sol arms are dense for forwards 1-8 and sparse for 9-11,
+  with no dense end. No arm is added for message id 6773's schedule (ltx-rt-mac designs it and sends its jobs).
+- Next: unchanged (the 'Next (at the wake, when t1998-seq.rc exists)' line above), plus the forwards label on every arm line.

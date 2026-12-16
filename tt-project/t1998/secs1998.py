@@ -11,6 +11,13 @@ def mean(v):
     return sum(v) / len(v) if v else None
 
 
+# Which of the 8 small and 3 full forwards run dense and which sparse (coordinator's 12:47 PST update, for message id
+# 6773's schedule: full attention early, sparse in the middle, full at the end). No arm here is dense, sparse, dense.
+DENSE11 = "small 1-8 dense, full 1-3 dense"
+SOL3 = "small 1-8 dense, full 1-3 sparse (Sol tau 1.13, the card's 13% SLA); no dense end"
+FORWARDS = {"srv": DENSE11, "srv2": DENSE11, "qkv": DENSE11, "small05": DENSE11, "sol3": SOL3, "sol3r": SOL3, "sol3qkv": SOL3}
+
+
 def fmt(x, n=3):
     return "-" if x is None else f"{x:.{n}f}"
 
@@ -38,7 +45,7 @@ def main(path, arms):
         s_steady = mean(steps[1:small]) if small > 1 else None
         f_steady = mean(steps[small + 1 : small + full]) if full > 1 else None
         out = {
-            "arm": arm, "n": len(rs), "recipe": rs[0]["recipe"], "req": rs[0]["req"], "env": rs[0].get("env"),
+            "arm": arm, "forwards": FORWARDS.get(arm.split("+")[0], "?"), "n": len(rs), "recipe": rs[0]["recipe"], "req": rs[0]["req"], "env": rs[0].get("env"),
             "wall_s": round(mean(wall), 3), "wall_sd": round(st.pstdev(wall), 3), "wall_each": wall,
             "sections_s": {k: round(v, 3) for k, v in sec.items() if v is not None},
             "sections_sum": round(sum(v for v in sec.values() if v is not None), 3),
