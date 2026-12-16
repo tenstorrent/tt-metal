@@ -22,7 +22,6 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-
 from models.tt_dit.models.transformers.magi2 import layers_magi2
 from models.tt_dit.models.transformers.magi2.layers_magi2 import text_slots
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import (
@@ -36,6 +35,7 @@ from models.tt_dit.tests.models.magi2.common import checkpoint_dir
 from models.tt_dit.tests.models.magi2.reference_shim_magi2 import stub_module
 from models.tt_dit.tests.models.magi2.reference_shim_vae_magi2 import code_dir
 from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
+
 
 # The model is trained on long structured captions (the reference's prompt-enhancement format: global caption, shot and
 # audio timelines); a short plain prompt is outside that range and gives oversaturated, speckled frames.

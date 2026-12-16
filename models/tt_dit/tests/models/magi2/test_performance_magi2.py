@@ -19,9 +19,9 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
-from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
 from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
     CLIP_FLOOR,
@@ -48,8 +48,17 @@ AUDIO_FRAMES = 250  # 10 s at 25 latent frames per second
 # need the rest of L1).
 MESH_PRODUCTION = pytest.mark.parametrize(
     ("mesh_device", "device_params"),
-    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 640_000_000,
-                           "l1_small_size": GDN_CONV1D_L1_SMALL_SIZE}, id="4x8")],  # fmt: skip
+    [
+        pytest.param(
+            (4, 8),
+            {
+                **ring_params_8k_req_exact_devices,
+                "trace_region_size": 640_000_000,
+                "l1_small_size": GDN_CONV1D_L1_SMALL_SIZE,
+            },
+            id="4x8",
+        )
+    ],  # fmt: skip
     indirect=True,
 )
 RUN_PARTS = ("text_encode_s", "preview_denoise_s", "refiner_denoise_s", "vae_decode_s", "audio_decode_s")
