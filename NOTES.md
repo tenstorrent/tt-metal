@@ -170,3 +170,40 @@ P = `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`.
   switch to drive1949.py and job1949c.sh (own warm markers `warm4-<proc>.ok`, own out folders), re-stage between jobs, new chain
   warm4 -> q4a -> q4b, then the 8-forward pair. Skip of the 8-forward steps of the running chain without a kill:
   `touch /home/smarton/fasth3/data/t1949/c21/step-qa.done step-qb.done`.
+
+## State at 02:31 PST (after compaction 8): handed off `waiting` on chain t1949-c21b
+
+Order 6525 (served 4-forward recipe) is set up and queued. What changed for it:
+- `drive1949.py`: `T1949_FORWARDS` (4 or 8, default 8). 4 = serving's "high" recipe: 5 steps, `MINIMAX_H3_PROMPT_KEYFRAMES=1`;
+  the plain arms (kind "image") also get `MINIMAX_H3_LOWRES_STEPS=0`, the voice arms (kind "ref2v") do not. Read from
+  `/home/smarton/sulphur/ltx-server/ltx_server/h3.py` (read only): `STREAM_FORWARDS = 4` (452), `job_steps` (568),
+  `LOWRES_OFF_CELLS` (367), `request_env` (921), kind (3376); load env `H3_SOL_ATTN=0` (240). No LCM, no dense-job key.
+  In the tree `MINIMAX_H3_LOWRES_STEPS=0` equals unset for v1t at 10 s (read from pipeline lines 3030-3040, 3222-3228; not measured).
+- `c21/job1949c.sh`: arg 5 = forwards (4 or 8). At 4: warm markers `warm4-<proc>.ok`, plain runs arms `p1,p1s` (the short-prompt
+  twin one rung lower: one ladder step at 4 forwards, quiet), `PER=200`.
+- `c21/after1949c.sh`: starts `chain1949c.sh` once another chain's rc file exists. `c21/fetch1949c.sh`: pairs qa/qb (comb),
+  q4a/q4b (comb4), q8a/q8b (comb8); tables in `/home/smarton/fasth3/data/t1949/c21/rows/<step or comb>/time.md`.
+- Staged on the box at 02:27 PST (`STAGE_DONE free 165 G`). Markers `step-qa.done`, `step-qb.done` touched by hand so the first
+  chain (t1949-c21, 8-forward warm-up) ends after its warm step: those two steps did NOT run.
+
+Running: `t1949-c21` (pid 2547318; warm sends, 8 forwards; warm1 rc 7 at 02:22:34 PST, `warm-plain.ok` there). Then
+`t1949-c21b` (detached 02:28 PST; rc `tt-project/state/runs/7830/t1949-c21b.rc`, log `.../t1949-c21b.log`) with steps
+fw (4-forward warm-up, up to 4 sends) -> q4a (plain + voice8) -> q4b (voice + voice8) -> ew (8-forward warm-up, skips what
+is warm) -> q8a -> q8b. Tags `r1-<step><n>`; out folders `/mnt/raid/smarton/fasth3-c21u08/t1949/out/<tag>/`.
+Told in chat (note 02:29 PST): 4-forward rows likely by 03:45 PST, 8-forward by 04:15 PST, at the latest 05:37 PST.
+
+Exact next step (the wake, standard tier):
+1. `tail -n 30 tt-project/state/runs/7830/t1949-c21b.log`; `bash tt-project/t1949/c21/fetch1949c.sh r1` (no device).
+2. Per job: ROWS note with the box, load1, chip clock, QUIET row ('clean: yes' or both loads), packed/padded rows per arm,
+   stage table (`rows/q4a`, `rows/q4b`, `rows/comb4`; then the q8 ones), byte identity split on against off (hashes in rows.jsonl),
+   the repeated-voice clip (plan b), whether the stall follows split on (12 split-on clips per pair).
+3. Speaker measure of the new voice clips through the yyz2-c31u02 runner (`/mnt/raid/smarton/fasth3-t1735/work/run1949m.sh`).
+4. Token-length part at 4 and at 8 forwards: (i) extra voice rows on the same rung = (v1 - p1) one forward x forwards;
+   (ii) one ladder step = (p1 - p1s) one forward x forwards; (iii) encode = vae_encode difference; (iv) the rest. Cuts: a finer
+   ladder step for voice clips (traces to warm, a serving change); fewer voice rows / a shorter padded voice (a tree change).
+   blx04 so far (not quiet, 8 forwards): (i) +0.010-0.011 s a forward = +0.08-0.09 s; (ii) +0.023 s a forward = +0.18 s, and 0
+   with the long served prompt (plain 78027 and voice 78574 both pad to 79872); (iii) +0.73 s split off, +0.17 s split on;
+   (iv) set-up +0.12, text encode +0.02, other +0.04.
+5. `ttp note --to sulphur` (default-on = drop the pin at `ltx_server/config.py:2464` and reload; rows; open condition from the
+   spec), receipts for o966, o973, o983, `bin/fasth3-box-hours add` if send.sh did not book the jobs, result.json.
+If q8a/q8b still run at the wake: deliver the 4-forward rows first, then hand off `waiting` on the rc file again.
