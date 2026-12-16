@@ -769,19 +769,29 @@ ttnn::Tensor reshape_dispatch(
                                             padded_shape == default_tile_padded_shape(logical_shape);
         const auto default_padded_shape = default_tile_padded_shape(tensor_shape);
         if (default_output_padding && tensor.padded_shape() != default_padded_shape) {
+            // tilize_with_val_padding takes neither bfloat4_b nor an 8-bit integer: bfloat4_b goes through bfloat16,
+            // and an 8-bit integer through the 32-bit integer of its sign, which holds every value exactly.
+            const bool int8 = tensor.dtype() == DataType::UINT8 || tensor.dtype() == DataType::INT8;
+            const DataType rebuild_dtype = tensor.dtype() == DataType::BFLOAT4_B ? DataType::BFLOAT16
+                                           : tensor.dtype() == DataType::UINT8   ? DataType::UINT32
+                                           : tensor.dtype() == DataType::INT8    ? DataType::INT32
+                                                                                 : tensor.dtype();
             const Tensor widened =
-                tensor.dtype() == DataType::BFLOAT4_B
-                    ? ttnn::typecast(tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grid)
+                rebuild_dtype != tensor.dtype()
+                    ? ttnn::typecast(tensor, rebuild_dtype, std::nullopt, std::nullopt, sub_core_grid)
                     : tensor;
             const Tensor row_major = untilize_whole_padding_tiles(widened, sub_core_grid);
-            const Tensor retiled = ttnn::tilize_with_val_padding(
+            Tensor retiled = ttnn::tilize_with_val_padding(
                 row_major,
                 default_padded_shape,
                 pad_value.value_or(default_pad_value),
                 tensor.memory_config(),
-                tensor.dtype(),
+                int8 ? rebuild_dtype : tensor.dtype(),
                 /*use_multicore=*/true,
                 sub_core_grid);
+            if (int8) {
+                retiled = ttnn::typecast(retiled, tensor.dtype(), std::nullopt, std::nullopt, sub_core_grid);
+            }
             return reshape_dispatch(
                 retiled,
                 logical_input_shape,
