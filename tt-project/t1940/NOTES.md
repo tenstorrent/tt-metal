@@ -509,3 +509,29 @@ Next wake, in order:
    by pid (t1940-rec 1019360, t1940-refdec 3617328, t1940-prog2 4045344, t1940-rows 2001459; or the stop files).
 5. Say in the hand-off: the box-hours of device jobs a1, b1 and c1 were booked twice; the block titled 20:55 PST was
    written at about 20:45 PST.
+
+## 00:02 PST 12-16: run 7794 hand-off (waiting; woken by the 23:55 PST addendum: yyz2-c31u02 restarted at 23:50 PST)
+
+Checked, nothing lost and nothing restarted:
+- yyz2-c31u02 (`uptime -s` 23:50:44 PST): no job of mine ran there at the restart (the reference decode starts only when
+  `rec/s42/done-latents.json` is home). `/mnt/raid` is mounted, 178 G free. My folder `/mnt/raid/smarton/fasth3-t1940`:
+  `MANIFEST.sha256` (7 files) and `MANIFEST-rec.sha256` (12 files) pass, `venv/bin/python` loads torch 2.14.1+cpu, the
+  video VAE file is there (5207808496 bytes), `out-dec/dev-s42*` are there. Task 1895's render there runs again (its own).
+- Project host: t1940-rec 1019360, t1940-refdec 3617328, t1940-prog2 4045344, t1940-rows 2001459 all alive.
+  `meas/pcc-small.txt` now has the row after the learned upscale: PCC 0.99416 (worst channel 0.97457, last 9 latent
+  frames 0.99851); sent by t1940-prog2 at 23:21 PST (`meas/posted-small`).
+- yyz2-c21u08, recipe run (pid 2125568, log `detach/rec-s42-r4.log`): full-size forward `kept after block 12/50 at
+  4696 s` at 23:55:38 PST, about 395 s a block with the box at load 18-20: ends about 04:05 PST, up to 04:25 PST with
+  task 1942's two quiet jobs (each stops the run for at most 600 s). Told times hold (end-pose row about 04:50 PST,
+  latest 06:10 PST; full clip about 06:50 PST, latest 08:10 PST).
+- Disk on yyz2-c21u08: `/mnt/raid` 166 G free at 23:58 PST (220 G at 20:10 PST), under the owner's 200 G floor. Mine:
+  5 G (`fasth3-t1940`) + 38 G (the low-step file in `fasth3-t1936`, ledger 10854). The lane folder `fasth3-c21u08` holds
+  558 G: about 54 G more since 20:10 PST (task 1946's staging and its leaf, ledger 10923). Sent in the 00:00 PST ROWS note.
+
+Before the end-of-task removal of `fasth3-t1936` (the low-step file): task 1946's and task 1942's jobs on that box read
+`<their folder>/in/v1t.safetensors`. Look first whether that is a hard link (then my removal frees nothing while theirs
+stays and breaks nothing) or a symlink into `fasth3-t1936` (then do not remove it while their jobs are open: say so in
+the hand-off and leave the removal to the coordinator's clean-up after task 1942's timing job).
+
+Wait and next steps: unchanged, the block '23:20 PST 12-15' above, steps 1-5, same probe
+`bash tt-project/t1940/probe1940.sh 1797436200 rows 4 1797429000`.
