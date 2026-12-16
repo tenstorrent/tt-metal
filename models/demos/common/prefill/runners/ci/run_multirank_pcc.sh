@@ -96,7 +96,7 @@ kimi_layout() {
       RUNNER_ENV+=" export PREFILL_TTNN_CACHE='$1';"
       ;;
     *_8x4)
-      # One 8x4 stage per galaxy, SP=8 on axis 0, at the 8x4 chunk and the slots measured for it.
+      # One 8x4 stage per galaxy, SP=8 on axis 0, at the 8x4 chunk and slot count.
       # Exported to runner and producer, ahead of the manifest.
       CHUNK_SIZE=5120
       : "${PREFILL_NUM_USERS:=$3}"
@@ -280,13 +280,10 @@ case "${MODEL}" in
     RUNNER_ENV="${MTP_ENV} export PREFILL_D2D_TIMING=${PREFILL_D2D_TIMING:-1};"
     PRODUCER_ENV="${MTP_ENV} export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120;"
     REQUEST_LEN=1044480
-    # Slots: glm54.json's 32, below the measured traced pipeline capacity of 35 for margin on this first multi-rank run;
-    # a chunk's time does not depend on the slot count. Capacity on the MoE block, each stage alone on one 8x4 galaxy
-    # with real weights and the 1M request: G1 binds (35 fits, 36 runs out on the DSA indexer score buffer at trace
-    # capture), G2 fits 37, and 32 fits on all four stages.
-    # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). No chunk_time: the summary
-    # does not split a looped model's acks by stage. Still demand a measurement, so a run that measured nothing
-    # cannot pass green.
+    # G1 limits capacity. Keep some margin below its previous single-stage limit of 35 slots.
+    # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). The summary reports chunk_time
+    # per stage (each rank logs the ids its passes ack under), but it is not gated yet: glm54 has no chunk_time
+    # baseline. Still demand a measurement, so a run that measured nothing cannot pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     # Four galaxies bring up 106 traced layer passes: all 4 ranks entered the request loop 235 s after launch in run
     # 45418316719 (d20054ac6ca, TtMoe). The MoE block lays out each layer's routed experts at the first forward, which
@@ -303,27 +300,6 @@ case "${MODEL}" in
       # Gated on perf_baselines.json glm54/sc1 at @1020k, as sc4 is on glm54/sc4.
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-5}"
-    fi
-    # Per-run /dev/shm names in CI (MINFRA-2672). The runner creates its layer-completion ring, the scheduler ack
-    # segment and the H2D descriptor afresh under fixed names, after removing a prior run's; a host can keep another
-    # user's leftover that this job may not remove (a root-owned ring_0 failed runs 48367813203 and 48372683094). The
-    # service id names the ack segment and the H2D descriptor, which the runner and producer both derive from it; the
-    # ring base names the runner's ring. A caller's value wins; manual runs keep the defaults (ds_prefill).
-    if [ -n "${GITHUB_RUN_ID:-}" ]; then
-      : "${PREFILL_H2D_SERVICE_ID:=glm54_${CONFIG}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT:-1}}"
-      : "${PREFILL_LAYER_COMPLETION_RING:=/tt_prefill_layer_completion_ring_${PREFILL_H2D_SERVICE_ID}}"
-    fi
-    # tt-run does not forward PREFILL_*: pass both to the ranks, and the service id to the producer.
-    if [ -n "${PREFILL_H2D_SERVICE_ID:-}" ]; then
-      [[ "${PREFILL_H2D_SERVICE_ID}" =~ ^[A-Za-z0-9_.-]+$ ]] ||
-        { echo "PREFILL_H2D_SERVICE_ID must be letters, digits, '_', '-' or '.', got '${PREFILL_H2D_SERVICE_ID}'" >&2; exit 2; }
-      RUNNER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
-      PRODUCER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
-    fi
-    if [ -n "${PREFILL_LAYER_COMPLETION_RING:-}" ]; then
-      [[ "${PREFILL_LAYER_COMPLETION_RING}" =~ ^/[A-Za-z0-9_.-]+$ ]] ||
-        { echo "PREFILL_LAYER_COMPLETION_RING must be '/' then letters, digits, '_', '-' or '.', got '${PREFILL_LAYER_COMPLETION_RING}'" >&2; exit 2; }
-      RUNNER_ENV+=" export PREFILL_LAYER_COMPLETION_RING=${PREFILL_LAYER_COMPLETION_RING};"
     fi
     ;;
   kimi_k3)
@@ -374,8 +350,8 @@ case "${MODEL}" in
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_1_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/kimi_k3_1.json"
     if [ "${VARIANT}" = _packed ]; then
-      # Four 2,560-token chunks per forward (kimi_k3_1_packed.json), the production shape, traced with D2H acks; 90
-      # slots, sized by stage 6. Same golden and PCC gate. 4x4 only: on the 8x4 layout's 5,120-token chunks the
+      # Four 2,560-token chunks per forward (kimi_k3_1_packed.json), the production shape, traced with D2H acks.
+      # Stage 6 limits the slot count. Same golden and PCC gate. 4x4 only: on the 8x4 layout's 5,120-token chunks the
       # budget would pack two, not the four production runs.
       case "${CONFIG}" in
         sc1|sc4|sc4_rr) ;;
@@ -388,10 +364,9 @@ case "${MODEL}" in
     # forward a caller's PREFILL_HF_MODEL to remote ranks).
     K31_CHECKPOINT="${PREFILL_HF_MODEL:-/mnt/weka/model-weights/llm/moonshotai/Kimi-K3.1-Pro-dequantized}"
     RUNNER_ENV="export PREFILL_HF_MODEL=$(printf %q "${K31_CHECKPOINT}"); export LOGURU_LEVEL=ERROR;"
-    # The cache root is the adapter's ttnn_cache_default and the checkpoint its hf_model_default; 76 slots measured
-    # for the 8x4 stage.
+    # The cache root is the adapter's ttnn_cache_default and the checkpoint its hf_model_default.
     kimi_layout "${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/moonshotai/Kimi-K3.1-Cache/Kimi-K3.1-Cache-prefill}" \
-      kimi_k3_1 76 "${K31_CHECKPOINT}"
+      kimi_k3_1 79 "${K31_CHECKPOINT}"
     # K3's 1M request, as K3 times it: whole chunks in both layouts (410 of 2560 at 4x4, 205 of 5120 at 8x4).
     # The golden is the 8192-token prompt of a vLLM capture and its span bounds the compare, so the first 8192
     # positions are PCC'd and the rest of the request (the trace's tokens repeated) is timed.
@@ -453,6 +428,28 @@ case "${MODEL}" in
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
+
+# Per-run /dev/shm names in CI (MINFRA-2672). The runner creates its layer-completion ring, the scheduler ack segment
+# and the H2D descriptor afresh under fixed names, after removing a prior run's; CI containers share a host's /dev/shm,
+# and a killed job can leave a root-owned ring this job may not remove. The service id names the ack segment and the
+# H2D descriptor, which the runner and producer both derive from it; the ring base names the runner's ring. A caller's
+# value wins; manual runs keep the defaults (ds_prefill).
+if [ -n "${GITHUB_RUN_ID:-}" ]; then
+  : "${PREFILL_H2D_SERVICE_ID:=${RUN_NAME}_${CONFIG}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT:-1}}"
+  : "${PREFILL_LAYER_COMPLETION_RING:=/tt_prefill_layer_completion_ring_${PREFILL_H2D_SERVICE_ID}}"
+fi
+# tt-run does not forward PREFILL_*: pass both to the ranks, and the service id to the producer.
+if [ -n "${PREFILL_H2D_SERVICE_ID:-}" ]; then
+  [[ "${PREFILL_H2D_SERVICE_ID}" =~ ^[A-Za-z0-9_.-]+$ ]] ||
+    { echo "PREFILL_H2D_SERVICE_ID must be letters, digits, '_', '-' or '.', got '${PREFILL_H2D_SERVICE_ID}'" >&2; exit 2; }
+  RUNNER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
+  PRODUCER_ENV+=" export PREFILL_H2D_SERVICE_ID=${PREFILL_H2D_SERVICE_ID};"
+fi
+if [ -n "${PREFILL_LAYER_COMPLETION_RING:-}" ]; then
+  [[ "${PREFILL_LAYER_COMPLETION_RING}" =~ ^/[A-Za-z0-9_.-]+$ ]] ||
+    { echo "PREFILL_LAYER_COMPLETION_RING must be '/' then letters, digits, '_', '-' or '.', got '${PREFILL_LAYER_COMPLETION_RING}'" >&2; exit 2; }
+  RUNNER_ENV+=" export PREFILL_LAYER_COMPLETION_RING=${PREFILL_LAYER_COMPLETION_RING};"
+fi
 
 # A PP model carries its descriptor in its rank binding, so only the discovery path needs one.
 if [ "${PP_RANKS}" -eq 0 ]; then

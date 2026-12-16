@@ -591,10 +591,10 @@ class MultirankPccHarnessTests(unittest.TestCase):
 
     # Kimi-K3 and Kimi-K3.1 share the launcher's layout handling; they differ in the request and the slot counts.
     KIMI_REQUEST_LEN = {"kimi_k3": 1049600, "kimi_k3_1": 1049600}
-    KIMI_4X4_USERS = {"kimi_k3": "127", "kimi_k3_1": "100"}
+    KIMI_4X4_USERS = {"kimi_k3": "127", "kimi_k3_1": "103"}
     # Packed holds more per forward (four chunks), so it fits fewer slots than the one-chunk run, not just one fewer.
-    KIMI_PACKED_USERS = {"kimi_k3": "110", "kimi_k3_1": "90"}
-    KIMI_8X4_USERS = {"kimi_k3": "100", "kimi_k3_1": "76"}
+    KIMI_PACKED_USERS = {"kimi_k3": "110", "kimi_k3_1": "93"}
+    KIMI_8X4_USERS = {"kimi_k3": "100", "kimi_k3_1": "79"}
 
     def kimi_4x4_cache(self, model):
         """The [4,4] cache of the checkpoint for SP on mesh axis 0, so at TP axis 1 (KimiK3Adapter.weight_cache_key),
@@ -1218,7 +1218,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
         self.assertEqual(runner["PREFILL_D2D_TIMING"], "1")
-        # Slots are the manifest's (32), as GLM-5.3's are glm53.json's: the launcher does not override them.
+        # Slots are the manifest's, as GLM-5.3's are glm53.json's: the launcher does not override them.
         self.assertNotIn("PREFILL_NUM_USERS", runner)
         # One stock producer process on runner rank 0's host: it feeds and drains acks, no PCC, no validators.
         producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
@@ -1284,6 +1284,29 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 runner = self.one_record(records, "runner")["env"]
                 producer = self.one_record(records, "producer")["env"]
                 service_id = f"glm54_{name}_123_2"
+                self.assertEqual(runner["PREFILL_H2D_SERVICE_ID"], service_id)
+                self.assertEqual(producer["PREFILL_H2D_SERVICE_ID"], service_id)
+                self.assertEqual(
+                    runner["PREFILL_LAYER_COMPLETION_RING"], f"/tt_prefill_layer_completion_ring_{service_id}"
+                )
+
+    def test_every_model_uses_per_run_shm_names_in_ci(self):
+        """In CI every model names its service and ring after the run, so a leftover on a shared host can't block it."""
+        sc1 = dict(config="sc1", hosts=self.SC4_HOSTS[:1])
+        legs = (
+            ("kimi_k3_sc1", "kimi_k3", sc1),
+            ("kimi_k3_packed_sc1", "kimi_k3", {**sc1, "args": ["--variant", "packed"]}),
+            ("kimi_k3_1_sc4", "kimi_k3_1", dict(hosts=self.SC4_HOSTS)),
+            ("mistral4_sc1", "mistral4", {}),
+        )
+        for service_prefix, model, kwargs in legs:
+            with self.subTest(service_prefix):
+                extra_env = {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"}
+                result, records = self.run_harness(model, extra_env=extra_env, **kwargs)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                runner = self.one_record(records, "runner")["env"]
+                producer = self.one_record(records, "producer")["env"]
+                service_id = f"{service_prefix}_123_2"
                 self.assertEqual(runner["PREFILL_H2D_SERVICE_ID"], service_id)
                 self.assertEqual(producer["PREFILL_H2D_SERVICE_ID"], service_id)
                 self.assertEqual(

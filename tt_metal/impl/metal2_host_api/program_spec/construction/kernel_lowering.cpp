@@ -406,6 +406,19 @@ LoweredKernel LowerKernel(
     ta_bindings.crta_layout.global_semaphore_section_words =
         static_cast<uint32_t>(kernel_spec.global_semaphore_bindings.size());
 
+    // MeshSocket bindings: one config address word each, after the GlobalSemaphore section.
+    std::vector<MeshSocketBindingHandle> mesh_socket_handles;
+    mesh_socket_handles.reserve(kernel_spec.advanced_options.mesh_socket_bindings.size());
+    for (const auto& binding : kernel_spec.advanced_options.mesh_socket_bindings) {
+        mesh_socket_handles.push_back(MeshSocketBindingHandle{
+            .accessor_name = binding.accessor_name,
+            .mesh_socket_parameter_name = binding.mesh_socket_parameter_name.get(),
+            .addr_crta_word = ta_bindings.crta_layout.vararg_section_offset});
+        ++ta_bindings.crta_layout.vararg_section_offset;
+    }
+    ta_bindings.crta_layout.mesh_socket_section_words =
+        static_cast<uint32_t>(kernel_spec.advanced_options.mesh_socket_bindings.size());
+
     // Fabric connection bindings: their per-node RTA section follows the per-node TensorBinding section and
     // precedes the RTA varargs.
     FabricConnectionBindingsForKernel fc_bindings = ResolveFabricConnectionBindingsForKernel(
@@ -423,6 +436,16 @@ LoweredKernel LowerKernel(
     std::shared_ptr<Kernel> kernel;
 
     // Kernel creation APIs accept a "is_metal2_kernel" bool, which fences Metal 2.0 JIT machinery
+    const auto inject_fabric_defines = [&](auto& defines) {
+        for (const auto& [name, value] :
+             MetalContext::instance(context_id).get_control_plane().get_fabric_kernel_defines()) {
+            defines.emplace(name, value);
+        }
+        if (!kernel_spec.advanced_options.fabric_connection_bindings.empty() &&
+            MetalContext::instance(context_id).get_control_plane().get_fabric_context().is_2D_routing_enabled()) {
+            defines.emplace("FABRIC_2D", "1");
+        }
+    };
     constexpr bool is_metal2_kernel = true;
 
     if (is_gen2_arch(hal)) {
@@ -430,6 +453,7 @@ LoweredKernel LowerKernel(
         if (kernel_spec.is_data_movement_kernel()) {
             auto config = MakeQuasarDataMovementConfig(kernel_spec);
             config.compile_args = std::move(compile_args);
+            inject_fabric_defines(config.defines);
             auto processors = GetDMProcessorSet(DMProcessorMask{static_cast<uint8_t>(risc_mask & 0xFF)});
             kernel = std::make_shared<experimental::quasar::QuasarDataMovementKernel>(
                 context_id,
@@ -469,16 +493,7 @@ LoweredKernel LowerKernel(
         if (kernel_spec.is_data_movement_kernel()) {
             auto config = MakeGen1DataMovementConfig(kernel_spec);
             config.compile_args = std::move(compile_args);
-            // As CreateKernel: fabric routing mode and packet-header sizing, for kernels that talk to the fabric.
-            for (const auto& [name, value] :
-                 MetalContext::instance(context_id).get_control_plane().get_fabric_kernel_defines()) {
-                config.defines.emplace(name, value);
-            }
-            // A kernel that binds a fabric connection compiles its 2D fabric code exactly when the fabric is 2D.
-            if (!kernel_spec.advanced_options.fabric_connection_bindings.empty() &&
-                MetalContext::instance(context_id).get_control_plane().get_fabric_context().is_2D_routing_enabled()) {
-                config.defines.emplace("FABRIC_2D", "1");
-            }
+            inject_fabric_defines(config.defines);
             kernel = std::make_shared<DataMovementKernel>(
                 context_id,
                 kernel_src,
@@ -518,6 +533,7 @@ LoweredKernel LowerKernel(
     kernel->set_scratchpad_binding_handles(std::move(sp_bindings.handles));
 
     kernel->set_global_semaphore_binding_handles(std::move(global_semaphore_handles));
+    kernel->set_mesh_socket_binding_handles(std::move(mesh_socket_handles));
     kernel->set_fabric_connection_binding_handles(std::move(fc_bindings.handles));
 
     // PrefetcherPipe accessors -> program slot ids (also part of the kernel cache key).
