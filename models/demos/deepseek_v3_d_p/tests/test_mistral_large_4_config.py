@@ -233,6 +233,7 @@ def test_manifest_selects_the_adapter_on_4x4_stages():
     assert (env["PREFILL_SP"], env["PREFILL_TP"]) == ("4", "4")
     assert "PREFILL_SP_AXIS" not in env  # SP is always on mesh axis 0 (runner_utils.SP_AXIS)
     assert env["PREFILL_SCALED_FP8_KV_CACHE"] == "1"
+    assert env["PREFILL_LAYER_ACK_D2H"] == "1"
     assert all(isinstance(value, str) for value in env.values())
 
 
