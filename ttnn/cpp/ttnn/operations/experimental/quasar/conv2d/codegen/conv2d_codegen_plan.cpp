@@ -127,6 +127,9 @@ constexpr double kNeoChannelsHeadBiasFixed = 700.0;
 constexpr i64 kNeoChannelsHeadReaders = 6;
 constexpr i64 kNeoChannelsHeadTailTiles = 96;
 constexpr bool kNeoChannelsHeadFirstHalves = true;
+// The most tiles of a share of a plan that runs a cluster's tile-rows as one pass (Plan::dest_whole), where a member
+// is free to inject the share more that halving a larger one makes.
+constexpr i64 kNeoChannelsHeadOnePassTiles = 48;
 // NEO_CHANNELS's wave is the streamed head-first one where the group is one rectangle and the slice fits its packed
 // words.
 constexpr i64 kNeoChannelsHeadMaxSliceTiles = 1024;
@@ -1975,6 +1978,20 @@ std::vector<i64> Plan::head_rows() const {
             ramp = neo_channels_head_cut(ramp, geo.k_t(), members);
         }
         std::vector<i64> rows = neo_channels_head_snap(ramp, geo.k_t());
+        // A cluster's tile-rows as one pass (dest_whole): the pass runs a K tile's products when the share that holds
+        // it has landed whole, and keeps up with the wave, so what is left after the wave's end is the last share's
+        // products. The ramp's late shares are the largest: each share over kNeoChannelsHeadOnePassTiles is halved,
+        // from the last one back, while a member is free to inject the share more.
+        if (dest_whole()) {
+            for (std::size_t j = rows.size(); j-- > 0;) {
+                while (static_cast<i64>(rows.size()) < members && rows[j] >= 2 &&
+                       rows[j] * wslot_group_tiles() > kNeoChannelsHeadOnePassTiles) {
+                    const i64 whole = rows[j];
+                    rows[j] = whole - whole / 2;
+                    rows.insert(rows.begin() + static_cast<std::ptrdiff_t>(j) + 1, whole / 2);
+                }
+            }
+        }
         const i64 shares = static_cast<i64>(rows.size());
         if (kNeoChannelsHeadFirstHalves && passes() >= shares && shares > 1 && rows[0] >= 2 && shares < members) {
             const i64 first = rows[0];
