@@ -20,7 +20,9 @@ Data: /home/smarton/fasth3/data/t1968 (job/, tree-head = a4828ebf596f's tree + h
 text -> `_draw_request_noise_beside` called with no low-res stage; voice -> `h3_request_noise` executor runs in line. MINIMAX_H3_PROMPT_REUSE=0 so every clip encodes.
 Blocks main/thread/thread/main, seeds 42-44, first clip of a block untimed (15 clips).
 
+## Status (14:10 PST 12-16)
+Ponytail lane (opus, fresh) on a4828ebf596f..46d127a38cd9: verdict pass, 4 notes, no block (double "is ignored" warning for text with LOWRES_SCALE and no LOWRES_STEPS; duplicated in-line draw call; no test of the shape-mismatch fallback). ponytail.json is written for the land head after the cherry-pick.
+Chain `ttp detach t1968-chain` (log state/runs/7895/t1968-chain.log; rc file next to it) runs `bash data/t1968/job/chain1968.sh g1 text:1 voice:1`: waits at blx04-submit.sh (device-lint refuses while another FastH3 job (task 1965 or 1967) runs or waits there). Rows: data/t1968/out/<form>-1/rows.jsonl.
 ## Next
-1. device-lint, text job, voice job (<=2 blx04 jobs, <=600 s), chain `bash chain1968.sh <name> text:1` etc. (run1968.sh args: budget label form).
-2. Pairs: group timed clips by (round, seed); sha and audio_sha equal across arms.
-3. Pass line >=0.05 s/clip and all pairs identical. Then ponytail lane, ttp checks, land branch, notes, gap-row, result.json.
+1. When the chain ends: pairs (group timed clips by (round, seed); sha and audio_sha equal across arms), mean wall_s per arm, 1-minute load; `fasth3_ab.py table rows.jsonl --reconcile main thread <parts>`; box hours `bin/fasth3-box-hours add blx04 1968 <s> <what>`.
+2. Pass line >=0.05 s/clip and all pairs identical. Then land branch (cherry-pick 0fde3bc76deb, 46d127a38cd9 onto origin/ltx-rt), ponytail.json, ttp push --detach, landed note, sulphur FYI, fasth3-gap-row, ROWS note, ttp checks, result.json.
