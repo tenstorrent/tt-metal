@@ -111,8 +111,8 @@ constexpr uint32_t grant_word_slot(uint32_t word) { return word & 0xFFFFu; }
 //   103       | accumulator on a port's core   | rows of the local ring's hand-off before this call
 //   104       | port writer                    | the call number (the ring layouts' tag)
 //   105       | accumulator reader             | the call number (the ring layouts' tag)
-//   128..159  | port (hand-off receiver)       | landed[w]: rows y writer w landed in the injection ring
-//   160..191  | accumulator on a port's core   | landed[w]: rows y writer w landed in the local ring
+//   128..167  | port (hand-off receiver)       | landed[w]: rows y writer w landed in the injection ring
+//   168..207  | accumulator on a port's core   | landed[w]: rows y writer w landed in the local ring
 //   208..223  | port writer                    | scratch: the device plan's n_inj[8], n_ret[8] (64 B aligned)
 //   224..239  | port writer                    | scratch: the header cache's key block (64 B)
 //   256..287  | port writer                    | rows consumed per source chip (accumulators increment)
@@ -124,7 +124,7 @@ constexpr uint32_t grant_word_slot(uint32_t word) { return word & 0xFFFFu; }
 // (the static_asserts below check that).
 //
 // An accumulator on its own core uses words 101 and 128.. for its local ring (no port shares the core); one on a
-// port's core uses 103 and 160.. (the port has 101 and 128..). The y writers find the landed arrays through their
+// port's core uses 103 and 168.. (the port has 101 and 128..). The y writers find the landed arrays through their
 // runtime args (flat_program.hpp kFlatYL1Args).
 inline constexpr uint32_t kMiscWords = 512;
 inline constexpr uint32_t kMiscBytes = 4 * kMiscWords;
@@ -133,15 +133,16 @@ inline constexpr uint32_t kMiscPortHandoffBase = 101;
 inline constexpr uint32_t kMiscAccHandoffBaseOnPort = 103;
 inline constexpr uint32_t kMiscPortCalls = 104;
 inline constexpr uint32_t kMiscAccCalls = 105;
+// The two landed arrays share the 80 words before plan scratch. They hold one 32-bit counter per y writer.
+inline constexpr uint32_t kMaxWriters = 40;
 inline constexpr uint32_t kMiscPortLanded = 128;
-inline constexpr uint32_t kMiscAccLandedOnPort = 160;
+inline constexpr uint32_t kMiscAccLandedOnPort = kMiscPortLanded + kMaxWriters;
 inline constexpr uint32_t kMiscPlanScratch = 208;
 inline constexpr uint32_t kMiscHeaderCacheKey = 224;
 inline constexpr uint32_t kMiscRowsConsumed = 256;
 inline constexpr uint32_t kMiscRowsReturned = 288;
 inline constexpr uint32_t kMiscTaken = 320;
-inline constexpr uint32_t kMaxWriters = 32;  // y writers at most (a landed[] array)
-inline constexpr uint32_t kMaxChips = 32;    // chips at most (a per-source array)
+inline constexpr uint32_t kMaxChips = 32;  // chips at most (a per-source array)
 
 // An accumulator's hand-off words: on its own core, or on a port's core.
 constexpr uint32_t acc_handoff_base_word(bool on_port) {
