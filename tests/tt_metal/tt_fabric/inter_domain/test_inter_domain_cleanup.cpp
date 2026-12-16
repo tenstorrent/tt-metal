@@ -589,10 +589,24 @@ public:
         return n;
     }
 
+    // Zeroes `regions` regions (Requests) at the receive address; throws when they do not fit the core's L1.
     void clear_rx(uint32_t regions = 1) const {
         const RxRecord& rx = my_rx.front();
+        IDevice* dev = device_of.at(rx.asic);
+        const uint64_t needed = uint64_t{kSenderBytes} * peer_rx.size() * regions;
+        const uint64_t available = dev->l1_size_per_core() - rx.addr;
+        if (needed > available) {
+            throw std::runtime_error(fmt::format(
+                "domain {}: {} receive regions for {} peer chips need {} bytes of L1 past {:#x}, which has {}",
+                id,
+                regions,
+                peer_rx.size(),
+                needed,
+                rx.addr,
+                available));
+        }
         std::vector<uint32_t> zeros(kSenderBytes / 4 * peer_rx.size() * regions, 0);
-        tt::tt_metal::detail::WriteToDeviceL1(device_of.at(rx.asic), kRxCore, rx.addr, zeros);
+        tt::tt_metal::detail::WriteToDeviceL1(dev, kRxCore, rx.addr, zeros);
     }
 
     uint32_t landed_when_still(uint32_t batch, uint32_t region = 0) const {
