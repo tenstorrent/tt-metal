@@ -42,7 +42,8 @@ constexpr void pack_check() {
  * 32-bit Dest), the packer ReLU `relu`, L1 accumulation off, and the one-tile pack MOP. out's base is the DFB ring
  * base, so one init serves every back() of the ring. Re-init when another op ran in between (Quasar rule) and before
  * packing to a different output: pack uses one fixed buffer descriptor, so the last pack_init picks the output base.
- * No uninit. Float16_b, or Float32 at a 32-bit Dest. Blackhole: relu must be None.
+ * No uninit. Float16_b, or Float32 at a 32-bit Dest. Restores the pass-through packer edge mask if a reduce_init
+ * programmed one. Blackhole: relu must be None.
  *
  * | Param Type | Name                | Description                                       | Type        | Valid Range        | Required |
  * |------------|---------------------|---------------------------------------------------|-------------|--------------------|----------|
