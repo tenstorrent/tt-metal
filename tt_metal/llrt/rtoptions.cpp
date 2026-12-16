@@ -282,10 +282,10 @@ enum class EnvVarID {
     // ========================================
     // FABRIC CONFIGURATION
     // ========================================
-    TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS,  // Timeout for fabric router sync in milliseconds
-    TT_METAL_FABRIC_OPT_LEVEL,               // Override fabric kernel compiler optimization level
-    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,    // Carry inter-mesh traffic on VC0, with no VC1
-    TT_TOPOLOGY_SOLVER_ENGINE,               // sat|dfs: topology mapping backend (fabric)
+    TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS, // Multi-host pre-router-sync barrier timeout in milliseconds
+    TT_METAL_FABRIC_OPT_LEVEL,                          // Override fabric kernel compiler optimization level
+    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,               // Carry inter-mesh traffic on VC0, with no VC1
+    TT_TOPOLOGY_SOLVER_ENGINE,                          // sat|dfs: topology mapping backend (fabric)
 
     // ========================================
     // JIT BUILD CONFIGURATION
@@ -2323,21 +2323,25 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // ========================================
         // FABRIC CONFIGURATION
         // ========================================
-        // TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS
-        // Timeout in milliseconds for fabric router sync
-        // Default: 5000ms
-        // Usage: export TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=8000
-        case EnvVarID::TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS:
+        // TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS
+        // Timeout in milliseconds for the multi-host barrier before device fabric router sync (0 disables timeout)
+        // Default: 300000ms (300s)
+        // Usage: export TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS=600000
+        case EnvVarID::TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS:
             try {
-                int parsed_value = std::stoi(value);
-                if (parsed_value < 0) {
-                    TT_THROW("TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS must be non-negative: {}", value);
+                std::size_t pos = 0;
+                int parsed_value = std::stoi(value, &pos);
+                if (pos != std::strlen(value)) {
+                    TT_THROW("Invalid TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS: {}", value);
                 }
-                this->fabric_router_sync_timeout_ms = static_cast<uint32_t>(parsed_value);
-            } catch (const std::invalid_argument& ia) {
-                TT_THROW("Invalid TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS: {}", value);
+                if (parsed_value < 0) {
+                    TT_THROW("TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS must be non-negative: {}", value);
+                }
+                this->fabric_pre_router_sync_barrier_timeout_ms = static_cast<uint32_t>(parsed_value);
+            } catch (const std::invalid_argument&) {
+                TT_THROW("Invalid TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS: {}", value);
             } catch (const std::out_of_range&) {
-                TT_THROW("TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS value out of range: {}", value);
+                TT_THROW("TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS value out of range: {}", value);
             }
             break;
 
