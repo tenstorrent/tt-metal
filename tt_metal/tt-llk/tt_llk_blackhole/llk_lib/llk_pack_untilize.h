@@ -21,11 +21,14 @@ using namespace ckernel::packer;
  * @brief Configure the ADDR_MOD slots used by the untilize pack MOP.
  *
  * ADDR_MOD_0 (every PACR of a row but the last) steps Z to the next tile in Dest. The row-closing PACR moves
- * y_src to the next face-row and clears Z back to the block's first tile; ADDR_MOD_1 also steps the channel 1
- * Y counter that selects the L1 output row (rows that end the L1 stream), ADDR_MOD_2 does not (rows that
- * continue it).
+ * y_src to the next face-row and clears Z back to the block's first tile, and when row_ends_stream (ADDR_MOD_1)
+ * also steps the channel 1 Y counter that selects the L1 output row. Otherwise the rows continue one L1 stream
+ * and ADDR_MOD_2 closes them. The PACR that ends a face-row pass (ADDR_MOD_2 when row_ends_stream, else ADDR_MOD_3)
+ * returns every counter the pass moved to zero.
+ *
+ * @param row_ends_stream: True to close every row with Last; must match @ref _llk_pack_untilize_mop_config_.
  */
-inline void _llk_pack_untilize_configure_addrmod_()
+inline void _llk_pack_untilize_configure_addrmod_(const bool row_ends_stream)
 {
     addr_mod_pack_t {
         .y_src = {.incr = 0, .clr = 0},
@@ -33,23 +36,6 @@ inline void _llk_pack_untilize_configure_addrmod_()
     }
         .set(ADDR_MOD_0);
 
-    addr_mod_pack_t {
-        .y_src = {.incr = 1, .clr = 0},
-        .y_dst = {.incr = 1, .clr = 0},
-        .z_src = {.incr = 0, .clr = 1},
-    }
-        .set(ADDR_MOD_1);
-
-    addr_mod_pack_t {
-        .y_src = {.incr = 1, .clr = 0},
-        .z_src = {.incr = 0, .clr = 1},
-    }
-        .set(ADDR_MOD_2);
-}
-
-// The PACR that ends a face-row pass returns every counter the pass moved to zero, so a call leaves them as the init did.
-inline void _llk_pack_untilize_configure_pass_close_addrmod_(const bool row_ends_stream)
-{
     constexpr addr_mod_pack_t pass_close {
         .y_src = {.incr = 0, .clr = 1},
         .y_dst = {.incr = 0, .clr = 1},
@@ -58,17 +44,23 @@ inline void _llk_pack_untilize_configure_pass_close_addrmod_(const bool row_ends
     };
     if (row_ends_stream)
     {
+        addr_mod_pack_t {
+            .y_src = {.incr = 1, .clr = 0},
+            .y_dst = {.incr = 1, .clr = 0},
+            .z_src = {.incr = 0, .clr = 1},
+        }
+            .set(ADDR_MOD_1);
         pass_close.set(ADDR_MOD_2);
     }
     else
     {
+        addr_mod_pack_t {
+            .y_src = {.incr = 1, .clr = 0},
+            .z_src = {.incr = 0, .clr = 1},
+        }
+            .set(ADDR_MOD_2);
         pass_close.set(ADDR_MOD_3);
     }
-}
-
-constexpr std::uint32_t _llk_pack_untilize_pass_close_addr_mod_(const bool row_ends_stream)
-{
-    return row_ends_stream ? ADDR_MOD_2 : ADDR_MOD_3;
 }
 
 /*
@@ -91,7 +83,7 @@ dense is used with num_faces == 2 and even block_ct_dim, where two 16x32 (or sma
  * @param row_ends_stream: True to close every row with Last (rows not contiguous in L1, or 32-bit Dest reads of rows of whole 16-byte units).
  * @param l1_row_step_by_cfg: True to advance the L1 destination address per row with CFGSHIFTMASK, for row strides
  *        the channel 1 Y stride field cannot hold.
- * @note @ref _llk_pack_untilize_configure_addrmod_ must have programmed the ADDR_MOD slots.
+ * @note @ref _llk_pack_untilize_configure_addrmod_ must have programmed the ADDR_MOD slots with the same row_ends_stream.
  */
 template <std::uint32_t block_ct_dim, bool narrow_row = false, bool dense = false>
 inline void _llk_pack_untilize_mop_config_(
@@ -126,28 +118,13 @@ inline void _llk_pack_untilize_mop_config_(
     tile block_ct_dim-1: row 64*(block_ct_dim-1), row 64*(block_ct_dim-1)+16
     This processes is repeated for each row of the block in dest.
     */
-    const std::uint32_t pacr_op = TT_OP_PACR(
-        p_pacr::CFG_CTXT_0,
-        p_pacr::NO_ROW_PAD_ZERO,
-        p_pacr::DST_ACCESS_STRIDED_MODE,
-        ADDR_MOD_0,
-        p_pacr::ADDR_CNT_CTXT_0,
-        0,
-        PACK_INTF_SEL,
-        0,
-        0,
-        p_pacr::NO_CTXT_CTRL,
-        0,
-        0);
-    auto program_mop = [&](ckernel::ckernel_template &tmp)
+    auto pacr = [&](const std::uint32_t addr_mod, const std::uint32_t last)
     {
-        // A PACR with Last makes the next one start at a fresh L1 address.
-        const std::uint32_t row_close_addr_mod = row_ends_stream ? ADDR_MOD_1 : ADDR_MOD_2;
-        const std::uint32_t row_close_op       = TT_OP_PACR(
+        return TT_OP_PACR(
             p_pacr::CFG_CTXT_0,
             p_pacr::NO_ROW_PAD_ZERO,
             p_pacr::DST_ACCESS_STRIDED_MODE,
-            row_close_addr_mod,
+            addr_mod,
             p_pacr::ADDR_CNT_CTXT_0,
             0,
             PACK_INTF_SEL,
@@ -155,48 +132,36 @@ inline void _llk_pack_untilize_mop_config_(
             0,
             p_pacr::NO_CTXT_CTRL,
             0,
-            row_ends_stream ? 1 : 0);
-        const std::uint32_t pass_close_op = TT_OP_PACR(
-            p_pacr::CFG_CTXT_0,
-            p_pacr::NO_ROW_PAD_ZERO,
-            p_pacr::DST_ACCESS_STRIDED_MODE,
-            _llk_pack_untilize_pass_close_addr_mod_(row_ends_stream),
-            p_pacr::ADDR_CNT_CTXT_0,
-            0,
-            PACK_INTF_SEL,
-            0,
-            0,
-            p_pacr::NO_CTXT_CTRL,
-            0,
-            1);
-
-        tmp.set_last_inner_loop_instr(row_close_op);
-        tmp.set_last_outer_loop_instr(pass_close_op);
-
-        if (l1_row_step_by_cfg)
-        {
-            const std::uint32_t replay_buf_len = 2;
-            load_replay_buf(
-                ckernel::packer::replay_buf_offset,
-                replay_buf_len,
-                []
-                {
-                    TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
-                    TTI_NOP;
-                });
-            tmp.set_end_op(TT_OP_REPLAY(ckernel::packer::replay_buf_offset, replay_buf_len, 0, 0));
-        }
-
-        tmp.program();
+            last);
     };
-    ckernel::ckernel_template tmp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pacr_op);
-    program_mop(tmp);
+    ckernel::ckernel_template tmp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pacr(ADDR_MOD_0, 0));
+    // A PACR with Last makes the next one start at a fresh L1 address.
+    tmp.set_last_inner_loop_instr(row_ends_stream ? pacr(ADDR_MOD_1, 1) : pacr(ADDR_MOD_2, 0));
+    tmp.set_last_outer_loop_instr(pacr(row_ends_stream ? ADDR_MOD_2 : ADDR_MOD_3, 1));
+
+    if (l1_row_step_by_cfg)
+    {
+        const std::uint32_t replay_buf_len = 2;
+        load_replay_buf(
+            ckernel::packer::replay_buf_offset,
+            replay_buf_len,
+            []
+            {
+                TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
+                TTI_NOP;
+            });
+        tmp.set_end_op(TT_OP_REPLAY(ckernel::packer::replay_buf_offset, replay_buf_len, 0, 0));
+    }
+
+    tmp.program();
 }
 
 /**
  * @brief Initialize the packer for an untilize pack op.
  *
- * Keeps the channel 1 Y stride (one L1 output row) in a GPR for the execute calls.
+ * Programs the ADDR_MOD slots and the MOP, a one-tile channel 0 Z stride, and a channel 1 Y stride of one L1 output
+ * row. When that stride does not fit the field or the packer's carried-offset window, the MOP steps the L1 address
+ * per row with CFGSHIFTMASK by the row size staged in SCRATCH_SEC2 instead.
  *
  * @tparam block_ct_dim: Number of input tiles per block.
  * @tparam full_ct_dim: Total number of input tiles across all blocks (must be divisible by block_ct_dim).
@@ -206,7 +171,7 @@ inline void _llk_pack_untilize_mop_config_(
  * @param pack_src_format: Source (dest register) data format.
  * @param pack_dst_format: Destination (L1) data format.
  * @param face_r_dim: Number of rows per face.
- * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param num_faces: Faces per tile, valid values = <1, 2, 4>; four faces require face_r_dim == FACE_R_DIM.
  * @note On the math thread, @ref _llk_math_eltwise_unary_datacopy_ (A2D) populates the dest register this packer reads.
  * @note Pair with @ref _llk_pack_untilize_uninit_ after the matching @ref _llk_pack_untilize_ execute calls.
  */
@@ -254,12 +219,10 @@ inline void _llk_pack_untilize_init_(
     const std::uint32_t rows_per_call = face_r_dim * ((num_faces > 2) ? 2 : 1);
     const bool l1_row_step_by_cfg =
         row_ends_stream && ((output_addr_offset > (PCK0_ADDR_CTRL_XY_REG_1_Ystride_MASK >> PCK0_ADDR_CTRL_XY_REG_1_Ystride_SHAMT)) ||
-                            (rows_per_call * output_addr_offset > 256 * 1024));
+                            (rows_per_call * output_addr_offset > PACKER_CARRIED_OUTPUT_Y_OFFSET_WINDOW_16B * 16));
 
-    _llk_pack_untilize_configure_addrmod_();
-
+    _llk_pack_untilize_configure_addrmod_(row_ends_stream);
     _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, row_ends_stream, l1_row_step_by_cfg);
-    _llk_pack_untilize_configure_pass_close_addrmod_(row_ends_stream);
 
     const std::uint32_t z_stride = TILE_NUM_FACES * FACE_R_DIM * FACE_C_DIM * datum_size_in_bytes(pack_src_format);
     cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Zstride_RMW>(z_stride);
@@ -280,8 +243,6 @@ inline void _llk_pack_untilize_init_(
         TTI_WRCFG(p_gpr_pack::TMP0, 0, SCRATCH_SEC2_val_ADDR32);
         TTI_NOP;
     }
-    TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, 0b1011);
-    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0111);
 
     // Always include setup calls for safety (as recommended by maintainer)
     // Program packer to pack out the correct number of datums per row
@@ -298,7 +259,8 @@ inline void _llk_pack_untilize_init_(
 /**
  * @brief Untilize-pack one block of tiles from the destination register to L1.
  *
- * W selects the block's first tile in Dest; the MOP runs once per face group, with Y moved to the bottom faces and the L1 row to 16 in between.
+ * Resets the packer counters and sets W to the block's first tile in Dest; the MOP runs once per face group, with Y moved
+ * to the bottom faces and the L1 row to 16 in between.
  *
  * @tparam block_ct_dim: Number of input tiles per block.
  * @tparam full_ct_dim: Total number of input tiles across all blocks.
@@ -334,12 +296,9 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
     program_packer_destination(address);
     const std::uint32_t num_faces_per_rdim_tile = (num_faces > 2) ? 2 : 1;
 
-    const std::uint32_t tile_dst_offset = tile_dst_ct_offset + tile_dst_rt_offset;
-    // The init and every call leave W at zero.
-    if (tile_dst_offset != 0)
-    {
-        TT_SETADC(p_setadc::PAC, p_setadc::CH_0, p_setadc::SET_W, tile_dst_offset);
-    }
+    TTI_SETADCXY(p_setadc::PAC, 0, 0, 0, 0, /*CH1_Y | CH0_Y | CH0_X*/ 0b1011);
+    TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, /*CH1_Z | CH0_Z*/ 0b0101);
+    TT_SETADC(p_setadc::PAC, p_setadc::CH_0, p_setadc::SET_W, tile_dst_ct_offset + tile_dst_rt_offset);
 
     ckernel::ckernel_template::run();
     if (num_faces_per_rdim_tile > 1)
@@ -348,15 +307,12 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
         TTI_SETADC(p_setadc::PAC, p_setadc::CH_1, p_setadc::SET_Y, FACE_R_DIM);
         ckernel::ckernel_template::run();
     }
-
-    if (tile_dst_offset != 0)
-    {
-        TTI_SETADCZW(p_setadc::PAC, 0, 0, 0, 0, 0b0010);
-    }
 }
 
 /**
- * Reprograms the channel 0 Z stride to its single-face default and zeroes the channel 1 strides, as set_packer_strides leaves them.
+ * @brief Restore the packer strides after an untilize pack op.
+ *
+ * Reprograms the channel 0 Z stride to its single-face default and zeroes the channel 1 X/Y strides, as set_packer_strides leaves them.
  *
  * @param pack_src_format: Source (dest register) data format used to size the default Z stride.
  * @note Pairs with @ref _llk_pack_untilize_init_.
@@ -366,6 +322,5 @@ inline void _llk_pack_untilize_uninit_(const std::uint32_t pack_src_format)
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
     const std::uint32_t z_stride = SCALE_DATUM_SIZE(pack_src_format, FACE_R_DIM * FACE_C_DIM);
     cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_0_Zstride_RMW>(z_stride);
-    TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_ZW_REG_1_Zstride_ADDR32);
     TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, PCK0_ADDR_CTRL_XY_REG_1_Xstride_ADDR32);
 }
