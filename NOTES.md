@@ -144,3 +144,13 @@ P = `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`.
 2. FIRST-style note with box, jobs and when rows are due; the stall read (b) and (c) in a note.
 3. After the jobs: tables (time1949.py), QUIET rows, ROWS note (box, load1, chip clock), byte identity, speaker
    measure, note to sulphur, `ttp obligation receipt o966` and `o973`, hand-off (`no_push`).
+
+## State at 02:14 PST (after compaction 6)
+- Written: `tt-project/t1949/c21/job1949c.sh` (bash -n ok), `drive1949.py` SEED0 b → 52, r → 56 (six a clips take 42-47).
+- Still to write: `c21/stage1949c.sh` (model: t1946/c21/stage.sh; c21.env without the split key line, job.env), `c21/chain1949c.sh`
+  (copy of t1946/c21/chain1946c.sh; task 1949; D=/home/smarton/fasth3/data/t1949/c21; BROKER_BOX_QUIET=1 for tag prefixes starting with q).
+- Then: killscan, stage, ledger entry, check mode, `ttp detach t1949-c21 --idle-ok ... --step none -- bash chain1949c.sh r1 warm:… qa:… qb:…`.
+- New fact for item (c): serving's tree 54bc1bd94258 already has the preset default `"audio_t_shard": True` (pipeline_minimax_h3.py:603,
+  read at 997-999); not a descendant of 6e3ab229be9b but the same default. So default-on for serving = drop the pin at
+  /home/smarton/sulphur/ltx-server/ltx_server/config.py:2464 (or set 1); no tree change. CPU tests: test_resolve_audio_t_shard,
+  test_requested_audio_t_factor_precedence in models/tt_dit/tests/models/minimax_h3/test_pipeline_minimax_h3.py.

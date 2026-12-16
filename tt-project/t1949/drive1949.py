@@ -52,7 +52,7 @@ K = "MINIMAX_H3_"
 ONE_PASS = (9, {K + "PROMPT_KEYFRAMES": "1"})
 ARMS = {"p1": ONE_PASS, "p1s": ONE_PASS, "v1": ONE_PASS, "v18": ONE_PASS}  # p1s: the scene's own short prompt
 RUNG = {"p1s": 77824}  # the padded rows an arm must land on; the others: T1949_RUNG (served prompts, 79872)
-SEED0 = {"w": 40, "a": 42, "b": 45, "r": 46}
+SEED0 = {"w": 40, "a": 42, "b": 52, "r": 56}  # six a clips take 42-47
 DECODES, SHORT = [], []
 QSH = os.environ.get("QUIET_SH")  # a timing job on a broker box (send.sh with BROKER_BOX_QUIET=1): the gate, then marks
 ARM_KEYS = sorted({k for _, env in ARMS.values() for k in env})
