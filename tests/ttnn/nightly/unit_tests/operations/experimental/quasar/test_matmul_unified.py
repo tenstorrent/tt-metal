@@ -1675,7 +1675,7 @@ def test_auto_config_batched_a_unbatched_b(device, sharded_out):
             (32, 400),
             (416, 416),
             False,
-            marks=pytest.mark.requires_grid_size((1, 5)),
+            marks=pytest.mark.requires_grid_size((2, 5)),
         ),
         ((1, 320, 32), (1, 32, 64), (320, 64), False),
         ((1, 128, 32), (1, 32, 128), (128, 128), False),
@@ -1695,37 +1695,52 @@ def test_auto_config_batched_a_unbatched_b(device, sharded_out):
         "128x128_4x4tiles_fp32",
     ],
 )
+@pytest.mark.parametrize("given_shard_spec", [True, False], ids=["given_shard_spec", "no_shard_spec"])
 def test_auto_config_block_sharded_caps_per_core_to_output(
-    device, a_shape, b_shape, expected_shard_shape, fp32_dest_acc_en
+    device, a_shape, b_shape, expected_shard_shape, fp32_dest_acc_en, given_shard_spec
 ):
     """BLOCK_SHARDED output, no program_config: the shard shape must follow the output size, not the L1 ladder.
 
     The auto-config used to start per_core_M/N at 16 tiles and never cap them to the output, so a 13x13 tile output
     came back with a 512x512 shard.
+
+    The unified matmul (Quasar) keeps a shard spec given in the memory config, so no_shard_spec checks the shard the
+    op picks itself.
     """
     torch.manual_seed(0)
     a, b = _randn(*a_shape), _randn(*b_shape)
     a_t = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
     b_t = ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
-    # One core per output shard: the grid holds the output, whatever placement the matmul picks.
-    shard_rows = -(-math.prod(a_shape[:-1]) // expected_shard_shape[0])
-    shard_cols = -(-b_shape[-1] // expected_shard_shape[1])
-    out_mem = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-        ttnn.BufferType.L1,
-        ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(shard_cols - 1, shard_rows - 1))}),
-            expected_shard_shape,
-            ttnn.ShardOrientation.ROW_MAJOR,
-        ),
-    )
+    # The output's tile-padded extent: each batch's M is padded to a tile before the batches are stacked.
+    padded_M = math.prod(a_shape[:-2]) * (-(-a_shape[-2] // TILE) * TILE)
+    padded_N = -(-b_shape[-1] // TILE) * TILE
+    if given_shard_spec:
+        # One core per output shard, so the grid holds the output whatever placement the matmul picks. The legacy
+        # auto-config takes a one-row or one-column (but not single-core) BLOCK_SHARDED grid as 1D and returns a
+        # WIDTH/HEIGHT_SHARDED output, so such a grid is widened to two.
+        shard_rows = -(-padded_M // expected_shard_shape[0])
+        shard_cols = -(-padded_N // expected_shard_shape[1])
+        if (shard_rows == 1) != (shard_cols == 1):
+            shard_rows, shard_cols = max(shard_rows, 2), max(shard_cols, 2)
+        out_mem = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+            ttnn.BufferType.L1,
+            _shard(_rect(0, 0, shard_cols - 1, shard_rows - 1), expected_shard_shape),
+        )
+    else:
+        out_mem = ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
     out = ttnn.experimental.quasar.matmul(
         a_t, b_t, memory_config=out_mem, compute_kernel_config=_hifi4(device, fp32_dest_acc_en=fp32_dest_acc_en)
     )
 
     mem = out.memory_config()
     assert mem.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED
-    assert tuple(mem.shard_spec.shape) == expected_shard_shape
+    shard_shape = tuple(mem.shard_spec.shape)
+    if given_shard_spec or not _on_quasar(device):
+        assert shard_shape == expected_shard_shape
+    else:
+        # The unified matmul shards C by its own placement; the shard must still not exceed the tile-padded output.
+        assert shard_shape[0] <= padded_M and shard_shape[1] <= padded_N, shard_shape
     _check(ttnn.to_torch(out), _golden(a, b), rtol=0.05, pcc=0.999)
 
 
