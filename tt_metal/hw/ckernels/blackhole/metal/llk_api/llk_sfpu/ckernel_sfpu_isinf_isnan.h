@@ -15,17 +15,11 @@
 namespace ckernel::sfpu {
 
 /**
- * @brief Programs the state _calculate_sfpu_isinf_isnan_ reads: ADDR_MOD_6 and the RWC counters.
+ * @brief Resets the RWC counters _calculate_sfpu_isinf_isnan_ starts from.
  *
- * ADDR_MOD_6 = {dest.incr = SFP_DESTREG_STRIDE}, one SFPU row per predicated store.
- *
- * @note ADDR_MOD_6 is shared: call this after any init that programs it differently, and re-run that
- *       op's init before its body if it runs after this one.
+ * The stores rely on ADDR_MOD_6 = {dest += 2}, the invariant _llk_math_hw_configure_ establishes.
  */
-inline void isinf_isnan_init() {
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = sfpi::SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
-    math::reset_counters(p_setrwc::SET_ABD_F);
-}
+inline void isinf_isnan_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 inline void isfinite_init() { isinf_isnan_init(); }
 
@@ -44,16 +38,17 @@ inline void isposinf_init() { isinf_isnan_init(); }
  *   isinf    <=> |v| == pos_inf_bits       isposinf <=> v == pos_inf_bits
  *   isnan    <=> |v| >  pos_inf_bits       isneginf <=> v == neg_inf_bits
  *   isfinite <=> |v| <= max_finite_bits
- * which is equivalent to the usual exponent/mantissa field test for each class. The bound is
- * subtracted in one SFPIADD; for the magnitude tests it cannot overflow, and for the equality tests
- * only an all-bits-zero difference matches. The default 0.0 is stored first and 1.0 is stored over it
- * on the lanes that satisfy the predicate. That store advances Dest through ADDR_MOD_6, so the row
- * loop has no TTINCRWC.
+ * which is equivalent to the usual exponent/mantissa field test for each class. The equality tests
+ * subtract the bound in one SFPIADD (only an all-bits-zero difference matches), store 0.0 first and
+ * store 1.0 over it on the matching lanes. isnan and isfinite compare |v| against the bound as a
+ * float (|v| has a clear sign bit, so the sign-magnitude order equals the integer order) and store
+ * the lane mask ANDed with the bits of 1.0, one store per row. The final store advances Dest
+ * through ADDR_MOD_6, so the row loop has no TTINCRWC.
  *
  * @tparam operation: One of isinf, isposinf, isneginf, isnan, isfinite.
  * @tparam APPROXIMATION_MODE: Unused; the predicates are exact.
  * @tparam ITERATIONS: Number of Dest rows to process.
- * @note Call @ref isinf_isnan_init first; it programs the ADDR_MOD_6 the store advances Dest through.
+ * @note Call @ref isinf_isnan_init first.
  */
 template <SfpuType operation, bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_sfpu_isinf_isnan_() {
@@ -68,26 +63,32 @@ inline void _calculate_sfpu_isinf_isnan_() {
     constexpr std::int32_t bound = operation == SfpuType::isneginf   ? neg_inf_bits
                                    : operation == SfpuType::isfinite ? max_finite_bits
                                                                      : pos_inf_bits;
-    const sfpi::vInt bound_v = bound;
+    [[maybe_unused]] const sfpi::vInt bound_v = bound;
+    [[maybe_unused]] const sfpi::vFloat bound_f = sfpi::as<sfpi::vFloat>(sfpi::vInt(bound));
+    [[maybe_unused]] const sfpi::vUInt one_bits = sfpi::as<sfpi::vUInt>(sfpi::vFloat(1.0f));
 
     // SFPU microcode
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in = sfpi::dst_reg[0];
-        sfpi::dst_reg[0] = 0.0f;
 
-        if constexpr (operation == SfpuType::isposinf || operation == SfpuType::isneginf) {
-            v_if(bound_v - sfpi::as<sfpi::vInt>(in) == 0) { sfpi::dst_reg[0].mode(ADDR_MOD_6) = 1.0f; }
-            v_endif;
+        if constexpr (operation == SfpuType::isnan || operation == SfpuType::isfinite) {
+            const sfpi::vFloat mag = sfpi::setsgn(in, 0 /*sgn*/);
+            sfpi::vUInt m;
+            if constexpr (operation == SfpuType::isnan) {
+                m = sfpi::mask(mag > bound_f);
+            } else {
+                m = sfpi::mask(mag <= bound_f);
+            }
+            // All ones or all zeros -> the bits of 1.0 or 0.0.
+            sfpi::dst_reg[0].mode(ADDR_MOD_6) = sfpi::as<sfpi::vFloat>(m & one_bits);
         } else {
-            sfpi::vInt mag = sfpi::as<sfpi::vInt>(sfpi::setsgn(in, 0 /*sgn*/));
+            sfpi::dst_reg[0] = 0.0f;
             if constexpr (operation == SfpuType::isinf) {
+                sfpi::vInt mag = sfpi::as<sfpi::vInt>(sfpi::setsgn(in, 0 /*sgn*/));
                 v_if(bound_v - mag == 0) { sfpi::dst_reg[0].mode(ADDR_MOD_6) = 1.0f; }
                 v_endif;
-            } else if constexpr (operation == SfpuType::isnan) {
-                v_if(bound_v < mag) { sfpi::dst_reg[0].mode(ADDR_MOD_6) = 1.0f; }
-                v_endif;
             } else {
-                v_if(bound_v >= mag) { sfpi::dst_reg[0].mode(ADDR_MOD_6) = 1.0f; }
+                v_if(bound_v - sfpi::as<sfpi::vInt>(in) == 0) { sfpi::dst_reg[0].mode(ADDR_MOD_6) = 1.0f; }
                 v_endif;
             }
         }
