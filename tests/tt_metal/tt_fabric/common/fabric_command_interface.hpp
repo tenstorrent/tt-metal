@@ -8,6 +8,7 @@
 #include <utility>
 
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
+#include <tt-metalium/experimental/fabric/fabric_types.hpp>  // FabricNodeId
 #include "tt_metal/llrt/hal/generated/fabric_msgs.hpp"  // RouterCommand, RouterState
 
 namespace tt::tt_fabric {
