@@ -165,10 +165,10 @@ struct Plan {
     PlanKind kind = PlanKind::Base;
     Geometry geo;
     i64 g_m = 1, g_n = 1, rounds_per_group = 1, m_b = 1;
-    // A base plan with its window in place: the tile-rows of an M group, which the plan deals to the group's NEOs in
-    // runs (NEO t takes tile-rows [t q, (t + 1) q) of the group, q = neo_tile_rows()), so a group is a multiple of C
-    // tile-rows and not whole rounds (rounds_per_group is then the rounds that would hold them). 0: the plan deals
-    // rounds
+    // A base plan with its window in place: the tile-rows of an M group, not whole rounds (rounds_per_group is then
+    // the rounds that would hold them). 0: the plan deals rounds. A group of a multiple of C tile-rows is dealt to the
+    // group's NEOs in runs of tile-rows (NEO t takes tile-rows [t q, (t + 1) q) of the group, q = neo_tile_rows()); a
+    // group of any other count of tile-rows is dealt in runs of cells (cells_dealt)
     i64 group_rows_dealt = 0;
     bool out_dram = false;
     bool weight_mcast = false;
@@ -207,6 +207,16 @@ struct Plan {
     bool window_in_place() const { return kind == PlanKind::Base && group_rows_dealt != 0; }
     // The most tile-rows of the output a NEO of a base plan takes
     i64 neo_tile_rows() const;
+    // A base plan with its window in place that deals cells (conv2d_cell_runs.hpp): a cell is one output tile, a
+    // group's cells (its tile-rows x its channel tiles, row-major) are dealt to its NEOs in runs of neo_cells() and a
+    // run is cut into at most cell_passes() passes of at most pass_cells() cells (0 where a run has no such cut),
+    // each walked in an order of its own. A NEO then takes a C-th of its group's tiles whatever the group's
+    // tile-rows, where runs of whole tile-rows give every NEO as many as the busiest
+    bool cells_dealt() const { return window_in_place() && group_rows_dealt % C() != 0; }
+    // The most output tiles a NEO of a base plan with its window in place takes: its block of the output's shard
+    i64 neo_cells() const;
+    i64 cell_passes() const;
+    i64 pass_cells() const;
     // cb_window_rows: the gather's slots, or with the window in place the tile-rows of the cluster's input shard
     i64 window_rows_entries() const;
     i64 k_lo() const;
@@ -249,7 +259,8 @@ struct Plan {
     // groups of a NEO's channel tiles; the passes a pass group makes over a whole cluster's tile-rows, pass_rows each
     // and in the last one what they leave
     i64 n_neo() const;
-    // The most tile-rows a pass holds in DEST (a base plan: its unit's, or with the window in place its pass's)
+    // The most tile-rows a pass holds in DEST (a base plan: its unit's, or with the window in place its pass's; where
+    // it deals cells, the most tile-rows a pass's cells lie on)
     i64 pass_rows() const;
     i64 passes() const;
     // The tile-rows a pass group's passes cover: a NEO's run in a base plan, else the cluster's

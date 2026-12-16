@@ -437,6 +437,16 @@ GRID_CASES = {
     # A 1x1 window in place over eleven tile-rows, two a NEO: the second cluster holds three, two for its first NEO,
     # one for its second, none for the other two.
     "inplace_1x1_128_64_8x44": (lambda device, seed=0: yolo_call(device, 8, 44, 128, 64, 1, seed=seed), "Base"),
+    # A 1x1 window in place that deals cells, nine a NEO, over four channel tiles: seventeen tile-rows, nine in the
+    # first cluster; the second cluster's last NEO has five cells of its nine, so its passes lack some of theirs;
+    "cells_1x1_64_128_8x68": (lambda device, seed=0: yolo_call(device, 8, 68, 64, 128, 1, seed=seed), "Base"),
+    # over two channel tiles, 33 tile-rows, eighteen in the first cluster: the last NEO has three cells of its nine;
+    "cells_1x1_64_64_8x132": (lambda device, seed=0: yolo_call(device, 8, 132, 64, 64, 1, seed=seed), "Base"),
+    # and with a 32-bit accumulator, where a pass holds four cells: seven cells a NEO, three for the last one.
+    "cells_1x1_64_128_8x52_fp32": (
+        lambda device, seed=0: yolo_call(device, 8, 52, 64, 128, 1, fp32_dest_acc_en=True, seed=seed),
+        "Base",
+    ),
     # PLANES on two clusters, 65 tile-rows: clusters of 32 and of 33 tile-rows, NEOs of 8 and of 9. Passes of two
     # tile-rows and one of three, over two channel tiles;
     "planes_3x3_32_64_45x46": (_planes(45, 46, 32, 64), "Planes"),
@@ -457,6 +467,9 @@ GRID_CASES = {
 SHAPE_CASES = {
     # A 1x1 window in place over three tile-rows: one cluster, a tile-row for each of three NEOs, none for the fourth.
     "inplace_1x1_128_64_8x12": (lambda device, seed=0: yolo_call(device, 8, 12, 128, 64, 1, seed=seed), "Base"),
+    # A 1x1 window in place that deals cells, nine a NEO, on four clusters: the last cluster holds six of the 33
+    # tile-rows, nine cells for each of two NEOs, six for the third, none for the fourth.
+    "cells_1x1_64_128_8x132": (lambda device, seed=0: yolo_call(device, 8, 132, 64, 128, 1, seed=seed), "Base"),
     # NEO_CHANNELS dealing single tile-rows, three a cluster: a last cluster of one tile-row, idle cores in the
     # group's box, two pass groups a NEO.
     "neo_channels_3_rows_512": (_yolo(40, 64, 512, 1, width=68), "NeoChannels"),
@@ -757,6 +770,7 @@ CACHE_CASES = [
     "resnet50_layer3_conv3_full",  # NEO_CHANNELS with two N groups: the clusters of the second send their output
     "yolov8l_1x1_768_128_80",  # the base design with its window in place: the ring is the new input's shard
     "spans_4x4_16_64_12x115",  # the base design's TAPS with spans
+    "cells_1x1_64_128_8x132",  # and dealing cells
     "resnet50_layer2_conv2_full",
     "slots_3x3_32_256_28",
     "resnet50_layer3_conv1_b16",
@@ -1012,7 +1026,7 @@ EXPECTED_PLANS = {
     },
     "yolov8l_1x1_320_128_160": {
         "design": "Plan",
-        "g_m": 29,
+        "g_m": 32,
         "g_n": 1,
         "rounds_per_group": 4,
         "m_b": 2,
@@ -1020,9 +1034,9 @@ EXPECTED_PLANS = {
         "weight_mcast": True,
         "taps_regime": False,
         "host_upload": "l1_shards",
-        "in_shard_rows": 896,
+        "in_shard_rows": 800,
         "window_in_place": True,
-        "group_rows": 28,
+        "group_rows": 25,
         "pass_rows": 4,
         "n_sub": 2,
     },
@@ -1981,6 +1995,70 @@ EXPECTED_PLANS = {
         "group_rows": 28,
         "pass_rows": 2,
         "n_sub": 3,
+    },
+    "cells_1x1_64_128_8x68": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 288,
+        "window_in_place": True,
+        "group_rows": 9,
+        "pass_rows": 3,
+        "n_sub": 2,
+    },
+    "cells_1x1_64_64_8x132": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 3,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 576,
+        "window_in_place": True,
+        "group_rows": 18,
+        "pass_rows": 3,
+        "n_sub": 2,
+    },
+    "cells_1x1_64_128_8x52_fp32": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 224,
+        "window_in_place": True,
+        "group_rows": 7,
+        "pass_rows": 2,
+        "n_sub": 2,
+    },
+    "cells_1x1_64_128_8x132": {
+        "design": "Plan",
+        "g_m": 4,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 288,
+        "window_in_place": True,
+        "group_rows": 9,
+        "pass_rows": 3,
+        "n_sub": 2,
     },
     "inplace_1x1_128_64_8x44": {
         "design": "Plan",

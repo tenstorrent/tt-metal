@@ -30,9 +30,10 @@
 // The window in place (CONV2D_WINDOW_IN_PLACE, the host's Plan::window_in_place): the program has no gather reader,
 // and cb_window_rows is the cluster's own shard of the input (borrowed, window_ring_rows entries, one a tile-row). This
 // hart reserves and pushes it whole before anything else, no byte moved; the NEOs unpack every window tile from it.
-// Such a plan deals the cluster's tile-rows to its NEOs in runs of neo_tile_rows, and cb_out_tiles, the cluster's own
-// shard of the output, is BLOCKED by a run (block t from NEO t): the NEOs packed it in place, and the writer returns
-// the credit of the block of every NEO that the cluster's window_rows tile-rows reach.
+// Such a plan deals the cluster's output tiles to its NEOs in runs of neo_run_tiles (whole tile-rows, or cells:
+// conv2d_cell_runs.hpp), and cb_out_tiles, the cluster's own shard of the output, is BLOCKED by a run (block t from
+// NEO t): the NEOs packed it in place, and the writer returns the credit of the block of every NEO that the cluster's
+// window_rows tile-rows reach.
 
 #include <cstdint>
 
@@ -80,13 +81,13 @@ void kernel_main() {
     static_assert(W == 1, "one writer hart pushes the input's shard and takes the output's blocks in order");
     static_assert(n_tiles == N_b, "the cluster's NEOs pack whole tile-rows of the output in place");
     constexpr uint32_t window_ring_rows = get_arg(args::window_ring_rows);
-    constexpr uint32_t neo_rows = get_arg(args::neo_tile_rows);  // a NEO's run of the cluster's tile-rows
-    constexpr uint32_t run_tiles = neo_rows * n_tiles;           // its block of the output's shard
-    const uint32_t cluster_rows = get_arg(args::window_rows);    // the cluster's tile-rows of the output (0: a pad)
+    constexpr uint32_t run_tiles = get_arg(args::neo_run_tiles);  // a NEO's run: its block of the output's shard
+    static_assert(run_tiles >= 1, "a NEO's run holds a tile");
+    const uint32_t cluster_rows = get_arg(args::window_rows);  // the cluster's tile-rows of the output (0: a pad)
     DataflowBuffer window(dfb::cb_window_rows);
     window.reserve_back(window_ring_rows);
     window.push_back(window_ring_rows);
-    for (uint32_t first = 0; first < cluster_rows; first += neo_rows) {
+    for (uint32_t first = 0; first < cluster_rows * n_tiles; first += run_tiles) {
         out.wait_front(run_tiles);
         out.pop_front(run_tiles);
     }
