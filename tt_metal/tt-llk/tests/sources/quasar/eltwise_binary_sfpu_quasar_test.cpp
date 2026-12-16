@@ -215,6 +215,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     LLK_ASSERT(tiles_per_block == 2 || tiles_per_block == 4, "Binary SFPU expects 2 or 4 staged tiles per block");
     LLK_ASSERT(TILE_CNT % tiles_per_block == 0, "Binary SFPU expects whole blocks of staged tiles");
     const DataFormat math_format = static_cast<DataFormat>(formats.math);
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
 
     {
         START_PERF_MEASURE("INIT")
@@ -247,7 +248,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         if constexpr (!unpack_to_dest)
         {
-            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
+            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
         }
         // SFPU uses ADDR_MOD_7 and does not overwrite the datacopy MOP's
         // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in

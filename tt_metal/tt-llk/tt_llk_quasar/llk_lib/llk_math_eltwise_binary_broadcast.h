@@ -195,8 +195,8 @@ inline void _llk_math_eltwise_binary_broadcast_init_(
     _llk_math_eltwise_binary_broadcast_addrmod_<BROADCAST_TYPE>(fidelity);
     _llk_math_eltwise_binary_broadcast_mop_config_<ELTWISE_BINARY_TYPE, BROADCAST_TYPE>(fidelity, tensor_shape, acc_to_dest);
 
-    // Each dest tile uses its total face rows, but takes at least one full face.
-    _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
+    // Each face takes at least MAX_FPU_ROWS (8) Dest rows: face_r_dim >= 8 is dense, face_r_dim < 8 is sparse with one face per 8-row slot.
+    _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();

@@ -148,11 +148,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
-    const std::uint32_t num_faces          = params.num_faces;
-    const std::uint32_t TEST_FACE_R_DIM    = params.TEST_FACE_R_DIM;
 #endif
-    const std::uint32_t num_blocks     = static_cast<std::uint32_t>(NUM_BLOCKS);
-    const std::uint32_t tiles_in_block = static_cast<std::uint32_t>(NUM_TILES_IN_BLOCK);
+    const std::uint32_t num_blocks          = static_cast<std::uint32_t>(NUM_BLOCKS);
+    const std::uint32_t tiles_in_block      = static_cast<std::uint32_t>(NUM_TILES_IN_BLOCK);
+    const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
     // Every thread opens both zones even when it has no work here: the rendezvous waits for all four.
     {
         START_PERF_MEASURE("INIT")
@@ -167,8 +166,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
             _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
 
-            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(
-                num_faces * TEST_FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(tensor_shape);
         }
         PROFILER_SYNC();
     }
