@@ -825,7 +825,7 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
   the project host's switch for the lines of fl10p4, st6, fl15, tx5 and st5 only (stricter reading). They wait: at the next wake try
   `tt-project/harness/bin/fasth3-score-bean up`, or run them on the project host's four places if the coordinator names the switch for them.
 
-## State 13:28 PST 12-16 (run 8065, after the 5th compaction): hand-off `waiting`
+## State 13:26 PST 12-16 (run 8065, after the 5th compaction): hand-off `waiting`
 
 - Update of 13:18 PST (message id 6788): fl6's look does not block; only its loudness re-read is open. Job j17's cell
   `fl6s` runs on nine seeds (drive1971.py, 893192c6f118) on tree 8f14ca6224ce. After it: 'ROWS fl6 loudness re-read: ...'
@@ -839,8 +839,8 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
 - Detached and still running (run 8065's folder holds their logs and .rc):
   - `t1971-cpu-blx04`: score/list-blx04-a.txt on the project host's four scoring places (motion lines of fl10p4, st6,
     fl15, then tx5, st5).
-  - `t1971-c9`: chain j18, j17, j19 at blx04's broker. At 13:24 PST its submit of j18.1 was still refused: another
-    owner's job waits in blx04's queue (users first); it retries by itself.
+  - `t1971-c9`: chain j18, j17, j19 at blx04's broker. Its submit of j18.1 was refused 23 times (another FastH3 job, then another
+    owner's job waiting in blx04's queue); at 13:25 PST j18.1 went in as broker job 195.
   - `t1971-post` (post1971.sh): model-free poster. Posts each CPU motion line when its six clips are scored ('STOP fl15'
     if fl15's is under its bar) and each finished sound cell's line; record in
     /home/smarton/fasth3/data/t1971/posted-8065.txt (key, ttp note's exit code, time, text). A line with a non-zero
