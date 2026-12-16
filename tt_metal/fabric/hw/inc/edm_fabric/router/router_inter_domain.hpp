@@ -180,47 +180,47 @@ FORCE_INLINE uint32_t attempt_number() {
 __attribute__((noinline, cold)) uint32_t meet_peer(uint32_t request) {
     using namespace erisc::datamover::handshake;
     auto* c = inter_domain_control();
-    const auto aborted = [request] { return abandoned(request); };
     c->peer_flag = 0;
     // every VC sends into the peer's VC2 receiver channel, wherever its layout put it
     const uint32_t first = c->peer_vc2_receiver_addr;
     const uint32_t slots = c->peer_vc2_receiver_slots;
-    if (c->peer_domain_id == c->local_domain_id || !PeerReceiverChannelProgress::encodable(first, slots) ||
-        slots < most_slots_to_send || c->peer_max_packet_size_bytes != channel_buffer_size) {
-        return 0;
+    bool connected = c->peer_domain_id != c->local_domain_id && PeerReceiverChannelProgress::encodable(first, slots) &&
+                     slots >= most_slots_to_send && c->peer_max_packet_size_bytes == channel_buffer_size;
+    if (connected) {
+        PeerReceiverChannelProgress::set_peer(first, slots);
+        const auto& rt = l1_routing_table();
+        const auto aborted = [request] { return abandoned(request); };
+        auto* info = reinterpret_cast<volatile tt_l1_ptr handshake_info_t*>(handshake_addr);
+        // Handshake word 2 maps local scratch[2] to the peer's padding[0].
+        ckernel::store_blocking(&info->scratch[2], attempt_number());
+        if (c->local_domain_id < c->peer_domain_id) {
+            fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
+                handshake_addr,
+                rt.my_mesh_id,
+                rt.my_device_id,
+                termination_signal(),
+                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
+                aborted);
+        } else {
+            fabric_receiver_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
+                handshake_addr,
+                rt.my_mesh_id,
+                rt.my_device_id,
+                termination_signal(),
+                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
+                aborted);
+        }
+        connected = info->local_value == MAGIC_HANDSHAKE_VALUE && !aborted();
+        if (connected) {
+            telemetry_block()->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
+            telemetry_block()->static_info.neighbor_device_id = info->neighbor_device_id;
+            // The disconnect marker shares the sender queue, so its writes must settle before reusing peer_marker.
+            if (wait_until([] { return rx_queue_committed(sender_txq_id); }, aborted)) {
+                return info->padding[0];
+            }
+        }
     }
-    PeerReceiverChannelProgress::set_peer(first, slots);
-    const auto& rt = l1_routing_table();
-    auto* info = reinterpret_cast<volatile tt_l1_ptr handshake_info_t*>(handshake_addr);
-    // Handshake word 2 maps local scratch[2] to the peer's padding[0].
-    ckernel::store_blocking(&info->scratch[2], attempt_number());
-    if (c->local_domain_id < c->peer_domain_id) {
-        fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-            handshake_addr,
-            rt.my_mesh_id,
-            rt.my_device_id,
-            termination_signal(),
-            DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
-            aborted);
-    } else {
-        fabric_receiver_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-            handshake_addr,
-            rt.my_mesh_id,
-            rt.my_device_id,
-            termination_signal(),
-            DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
-            aborted);
-    }
-    if (info->local_value != MAGIC_HANDSHAKE_VALUE || aborted()) {
-        return 0;
-    }
-    telemetry_block()->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
-    telemetry_block()->static_info.neighbor_device_id = info->neighbor_device_id;
-    // The disconnect marker shares the sender queue, so its writes must settle before reusing peer_marker.
-    if (!wait_until([] { return rx_queue_committed(sender_txq_id); }, aborted)) {
-        return 0;
-    }
-    return info->padding[0];
+    return 0;
 }
 
 // The acknowledgment publishes this router's decision. The hosts coordinate the two local outcomes.

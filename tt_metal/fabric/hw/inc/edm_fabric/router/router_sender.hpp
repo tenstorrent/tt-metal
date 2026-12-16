@@ -757,7 +757,7 @@ FORCE_INLINE void visit_worker(
         const uint32_t acks =
             sent || read_acks ? credits_since(reported_acks, progress.first_level_acked, progress.sent) : 0;
         if (acks != 0) {
-            progress.first_level_acked += acks;
+            progress.first_level_acked = reported_acks;
             credit_slots<CH>(state, acks, progress.first_level_acked);
         }
     }
