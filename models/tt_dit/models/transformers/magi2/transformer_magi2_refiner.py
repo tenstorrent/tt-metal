@@ -62,6 +62,10 @@ K_CHUNK = 256
 # (6 channels x 16 x 8 KB) below the window attention's L1 semaphores on that row; 24 reaches past them.
 AG_MUX_BUFFERS = 16
 WORKER_GRID = (11, 10)  # the window attention's cores: all but the CCL column
+# The all-gather matmuls and the matmul + reduce-scatters run on this many row chunks of a shard: their gathered
+# input (a ping-pong pair) and the reduce-scatter's intermediate are [rows, 4096] bf16 each, which at full size
+# (65,536 rows: 512 MB) do not fit beside what the preview leaves resident in the pipeline.
+ROW_CHUNKS = 2
 
 
 def rs_axes(layout) -> list:
@@ -176,14 +180,50 @@ def _col_text(lin: MagiLinear, y: ttnn.Tensor, xt: ttnn.Tensor, seq: RefinerSequ
     _patch_text(y, yt, seq)
 
 
+def _row_chunks(x: ttnn.Tensor) -> list[ttnn.Tensor]:
+    """x [1, 1, R, C] as ROW_CHUNKS row slices (copies)."""
+    r, c = x.shape[2], x.shape[-1]
+    step = r // ROW_CHUNKS
+    assert step * ROW_CHUNKS == r and step % TILE == 0, r
+    return [ttnn.slice(x, [0, 0, a, 0], [1, 1, a + step, c]) for a in range(0, r, step)]
+
+
+def _cat_rows(parts: list[ttnn.Tensor]) -> ttnn.Tensor:
+    """The row chunks' results in row order; the parts are deallocated."""
+    out = ttnn.concat(parts, dim=2)
+    for t in parts:
+        ttnn.deallocate(t)
+    return out
+
+
+def _ag_matmul_rows(lay: MeshLayout, xn: ttnn.Tensor, w: ttnn.Tensor, compute, **kwargs):
+    """MeshLayout.ag_matmul of xn [1, 1, R, 4096 / tp] over `_row_chunks` (a tensor, or a list with chunk_sizes)."""
+    outs = []
+    for xs in _row_chunks(xn):
+        outs.append(lay.ag_matmul(xs, w, compute, AG_MUX_BUFFERS, **kwargs))
+        ttnn.deallocate(xs)
+    if isinstance(outs[0], list):
+        return [_cat_rows(list(o)) for o in zip(*outs)]
+    return _cat_rows(outs)
+
+
+def _mmrs_rows(lay: MeshLayout, x: ttnn.Tensor, w: ttnn.Tensor, compute) -> ttnn.Tensor:
+    """MeshLayout.matmul_reduce_scatter of x over `_row_chunks`."""
+    outs = []
+    for xs in _row_chunks(x):
+        outs.append(lay.matmul_reduce_scatter(xs, w, compute))
+        ttnn.deallocate(xs)
+    return _cat_rows(outs)
+
+
 def _row_parallel(lin: MagiLinear, x: ttnn.Tensor, seq: RefinerSequence) -> ttnn.Tensor:
     """The residual's columns [1, 1, R, 4096 / tp] bf16 of a row-parallel linear of x [1, 1, R, K / tp]: the fused
     matmul + reduce-scatter (the video weight block on every row in multi-modality layers, then the text rows by the
     text block, reduce-scattered on their own)."""
     lay = lin.layout
     if lin.num_modality == 1:
-        return lay.matmul_reduce_scatter(x, lin.weight.data, lin.compute)
-    out = lay.matmul_reduce_scatter(x, lin.modality_weight(VIDEO), lin.compute)
+        return _mmrs_rows(lay, x, lin.weight.data, lin.compute)
+    out = _mmrs_rows(lay, x, lin.modality_weight(VIDEO), lin.compute)
     xt = _text_input(lay, x, seq, gather=False)
     yt = matmul(xt, lin.modality_weight(TEXT), compute=lin.compute, dtype=ttnn.bfloat16)
     ttnn.deallocate(xt)
@@ -296,12 +336,20 @@ class RefinerMLP(Module):
         """h [1, 1, R, 4096 / tp] fp32 (this device's columns) -> bf16, the same columns."""
         lay, lin = self.layout, self.up_gate_proj
         xn = _norm(self.pre_norm, h, ss, seq.head_masks, lay)
-        s = lay.ag_matmul(xn, self.swiglu_weight(), lin.compute, AG_MUX_BUFFERS,
-                          swiglu_mode=ttnn.experimental.SwigluMode.Oai)  # fmt: skip
-        if self.num_modality > 1:
-            xt = _text_input(lay, xn, seq, gather=True)
-            _col_text(lin, s, xt, seq, glu=True)
-            ttnn.deallocate(xt)
+        glu = ttnn.experimental.SwigluMode.Oai
+        if self.num_modality == 1:  # each row chunk through both linears
+            outs = []
+            for xs in _row_chunks(xn):
+                sc = lay.ag_matmul(xs, self.swiglu_weight(), lin.compute, AG_MUX_BUFFERS, swiglu_mode=glu)
+                ttnn.deallocate(xs)
+                outs.append(lay.matmul_reduce_scatter(sc, self.down_proj.weight.data, self.down_proj.compute))
+                ttnn.deallocate(sc)
+            ttnn.deallocate(xn)
+            return _cat_rows(outs)
+        s = _ag_matmul_rows(lay, xn, self.swiglu_weight(), lin.compute, swiglu_mode=glu)
+        xt = _text_input(lay, xn, seq, gather=True)
+        _col_text(lin, s, xt, seq, glu=True)
+        ttnn.deallocate(xt)
         ttnn.deallocate(xn)
         out = _row_parallel(self.down_proj, s, seq)
         ttnn.deallocate(s)
@@ -323,8 +371,7 @@ class RefinerLayer(Module):
         att = self.attention
         lay, lq, lg = att.layout, att.linear_qkv, att.linear_g
         xn = _norm(att.pre_norm, x, ss, seq.head_masks, lay)
-        qkv, g = lay.ag_matmul(xn, att.qkv_gate_weight(), lq.compute, AG_MUX_BUFFERS,
-                               chunk_sizes=[lq.local_out, lg.local_out])  # fmt: skip
+        qkv, g = _ag_matmul_rows(lay, xn, att.qkv_gate_weight(), lq.compute, chunk_sizes=[lq.local_out, lg.local_out])
         if att.num_modality > 1:
             xt = _text_input(lay, xn, seq, gather=True)
             _col_text(lq, qkv, xt, seq)

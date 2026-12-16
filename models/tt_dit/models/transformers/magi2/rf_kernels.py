@@ -116,14 +116,14 @@ def sum_parts(x: ttnn.Tensor) -> ttnn.Tensor:
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[SP_X] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
+        reader_ct = [SP_X, p, rt] + ttnn.TensorAccessorArgs(x).get_compile_time_args()
+        writer_ct = [SP_OUT, 1, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         kernels = [
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "reader_rf_parts.cpp"), core_ranges=cores,
-                                  compile_time_args=[SP_X, p, rt] + ttnn.TensorAccessorArgs(x).get_compile_time_args(),
-                                  runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0],
+                                  compile_time_args=reader_ct, runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0],
                                   config=ttnn.ReaderConfigDescriptor(), defines=wd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "writer_mhc_mix.cpp"), core_ranges=cores,
-                                  compile_time_args=[SP_OUT, 1, 1] + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
-                                  runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0],
+                                  compile_time_args=writer_ct, runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[0],
                                   config=ttnn.WriterConfigDescriptor(), defines=wd),
             ttnn.KernelDescriptor(kernel_source=os.path.join(KERNEL_DIR, "compute_rf_parts.cpp"), core_ranges=cores,
                                   compile_time_args=[SP_X, SP_OUT, p], runtime_args=ttnn.RuntimeArgs(), config=cfg,
