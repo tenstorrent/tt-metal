@@ -88,11 +88,11 @@ Note that support for this has not been propagated to the ttnn tensor level, pen
 
 ### 1.3 Programs
 
-The apis for creating and interacting with programs remain unchanged compared to not using sub-devices. Users still create a program and target a specific device with it. The infrastructure will automatically determine the used sub-devices for the program and set/track the appropriate state needed for dispatching the program.
+The apis for creating and interacting with programs remain unchanged compared to not using sub-devices. Users still create a program and target a specific device with it. The infrastructure will automatically determine the program's sub-device from the cores of its kernels, semaphores and circular/dataflow buffers and set/track the appropriate state needed for dispatching the program.
 
-Currently there are two outstanding support features that are planned to enable full generality:
-1. Programs can only span one sub-device
-2. Programs cannot be rerun on a different sub-device-manager configuration. This would need to be a new program that runs.
+Semaphores and buffers count because fast dispatch writes their configs to every core they are placed on, ordered only against the program's own sub-device: on another sub-device's cores they would overwrite the configs of the program running there. Kernels' own NoC writes do not count; to signal another sub-device, write to a global semaphore or circular buffer (sections 2 and 3).
+
+Currently a program can only span one sub-device. One that spans more is refused when it is enqueued or added to a command list.
 
 When enqueuing a program on a specific sub-device, the dispatch infrastructure will stall waiting for all programs to finish on that specific sub-device before launching the program, similar to the current dispatch of device level programs. This means that if we need the program to synchronize and stall on programs of other sub-devices, users must ensure to either insert events on the other sub-devices to wait on before launching the current program, or adding a host synchronize/stall depending on the use case.
 

@@ -363,6 +363,10 @@ constexpr size_t sender_txq_id = NAMED_CT_ARG("SENDER_TXQ_ID");
 constexpr size_t receiver_txq_id = NAMED_CT_ARG("RECEIVER_TXQ_ID");
 // The TX queues' keepalive (ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT) while the router runs, in cycles; 0 keeps the firmware's.
 constexpr uint32_t eth_txq_seq_update_timeout = NAMED_CT_ARG("ETH_TXQ_SEQ_UPDATE_TIMEOUT");
+// EXPERIMENTAL (Blackhole): bypass the link's RX FEC decoder while the router runs, and the TX queues' resend timeout
+// (ETH_TXQ_REMOTE_SEQ_TIMEOUT) in cycles, 0 keeping the firmware's. Both restored at teardown.
+constexpr bool eth_fec_decoder_bypass = NAMED_CT_ARG("ETH_FEC_DECODER_BYPASS") != 0;
+constexpr uint32_t eth_txq_resend_timeout = NAMED_CT_ARG("ETH_TXQ_RESEND_TIMEOUT");
 constexpr bool multi_txq_enabled = sender_txq_id != receiver_txq_id;
 
 // Whether a VC's receiver-to-sender ack and completion credits travel through L1 counters instead of

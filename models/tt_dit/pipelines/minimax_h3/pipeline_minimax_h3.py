@@ -86,6 +86,7 @@ from ...models.transformers.minimax_h3.adaln_tilerow import DEFAULT_MAX_MIXED_TI
 from ...models.transformers.minimax_h3.agmm_config import AgmmMode, resolve_agmm_mode
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
+from ...models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
@@ -893,6 +894,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         precompute_adaln_modulation: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        sol_config: MiniMaxH3SolConfig | None = None,
     ) -> None:
         """`dynamic_length` serves every packed length up to `max_sequence_length` with one program set per
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
@@ -912,6 +914,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
         # whole packed sequence in VSA tile order. t2va / fl2va layouts only.
         self.vsa_config = vsa_config
+        # Sol-Attn: every DiT attention runs block-sparse; eager bucketed denoise path only.
+        self.sol_config = sol_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
         self.audio_shift = AUDIO_SHIFT if audio_shift is None else float(audio_shift)
@@ -946,6 +950,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise ValueError(
                 "VSA with trace_denoise needs the bucketed path; dynamic_length re-captures per length "
                 "and would replay a stale routing plan (see tracked follow-up)"
+            )
+        if sol_config is not None and (self.dynamic_length or self.trace_denoise):
+            raise ValueError(
+                f"Sol-Attn needs the eager bucketed denoise path, got {path.name}: its routing pre-pass uploads the "
+                f"request's length as host constants. Set {_DYNAMIC_LENGTH_ENV}=0 and trace_denoise=False"
             )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
@@ -1752,6 +1761,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             agmm_mode=self.agmm_mode,
             ff1_output_dtype=self.ff1_output_dtype,
             vsa_config=self.vsa_config,
+            sol_config=self.sol_config,
         )
 
     @property
@@ -3435,6 +3445,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._tt_logical_n.update(self._logical_length(logical_n), traced=traced)
         audio_start = l_len + num_cond + num_cond_audio
         video_start = audio_start + a_target
+        if self.sol_config is not None:
+            transformer.set_sol_request(padded_length=rung, logical_n=layout.sequence_length, sink_tokens=video_start)
         self._tt_video_out_idx.update(
             self._output_indices(video_start, v_target, caps.video_rows, vsa_geometry), traced=traced
         )

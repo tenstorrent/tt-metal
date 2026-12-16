@@ -185,7 +185,7 @@ def test_tilize_polluter_tiny_matmul(
             DO_RESTORE(do_restore=do_restore),
         ],
         runtimes=[
-            TILE_COUNT(tile_dims.tile_cnt),
+            TILE_COUNT(tile_dims.output_tile_cnt),
             NUM_FACES(face.num_faces, face.num_faces_in0, face.num_faces_in1),
             UNPACK_TRANS_FACES(Transpose.No),
             UNPACK_TRANS_WITHIN_FACE(Transpose.No),
@@ -212,7 +212,7 @@ def test_tilize_polluter_tiny_matmul(
             formats.output_format,
             tile_count_A=tile_dims.tile_cnt_in0,
             tile_count_B=tile_dims.tile_cnt_in1,
-            tile_count_res=tile_dims.tile_cnt,
+            tile_count_res=tile_dims.output_tile_cnt,
         ),
         dest_acc=dest_acc,
         L1_to_L1_iterations=L1_to_L1_iterations,

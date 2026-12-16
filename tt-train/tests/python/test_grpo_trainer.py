@@ -922,6 +922,41 @@ def test_grpo_config_rejects_invalid_lr_and_clip(expect_error, override, message
         GRPOConfig(**{**_HOST_GRPO_CONFIG, **override})
 
 
+@pytest.mark.parametrize(
+    "layout, sync",
+    [
+        ({"fsdp_enabled": True, "ddp_context_enabled": False, "ddp_enabled": True}, "sync_gradients"),
+        ({"fsdp_enabled": False, "ddp_context_enabled": True, "ddp_enabled": True}, "synchronize_gradients"),
+        ({"fsdp_enabled": False, "ddp_context_enabled": False, "ddp_enabled": True}, "sync_gradients"),
+    ],
+    ids=["fsdp", "ddp_context", "named_mesh_ddp"],
+)
+def test_apply_gradients_clips_after_the_gradient_sync(monkeypatch, layout, sync):
+    """clip_grad_norm counts a replicated gradient once, so GRPO must clip the synced gradients, after the callbacks
+    that see them unclipped and before the optimizer step, whichever sync the layout takes."""
+    calls = []
+    monkeypatch.setattr(ttml, "sync_gradients", lambda params: calls.append("sync_gradients"))
+    monkeypatch.setattr(
+        ttml.core.distributed, "synchronize_gradients", lambda params: calls.append("synchronize_gradients")
+    )
+    monkeypatch.setattr(ttml.core, "clip_grad_norm", lambda params, max_norm: calls.append(f"clip {max_norm}"))
+
+    trainer = object.__new__(GRPOTrainer)
+    trainer.config = GRPOConfig(**_HOST_GRPO_CONFIG, use_clip_grad_norm=True, clip_grad_norm_max_norm=0.5)
+    trainer.model = SimpleNamespace(parameters=lambda: {})
+    trainer._batch_layout = SimpleNamespace(**layout)
+    trainer.callbacks = [SimpleNamespace(on_before_optimizer_step=lambda _trainer: calls.append("callback"))]
+    trainer._optimizer = SimpleNamespace(
+        get_lr=lambda: 1.0, step=lambda: calls.append("step"), zero_grad=lambda: calls.append("zero_grad")
+    )
+    trainer._lr_scheduler = None
+    trainer.metrics = {}
+
+    trainer._apply_gradients()
+
+    assert calls == [sync, "callback", "clip 0.5", "step", "zero_grad"]
+
+
 def test_grpo_config_rejects_weight_sync_every_for_in_process(expect_error):
     with expect_error(ValueError, "'weight_sync_every' does not apply to rollout_backend='ttml_in_process_sync'"):
         GRPOConfig(**_HOST_GRPO_CONFIG, weight_sync_every=2)
@@ -977,19 +1012,6 @@ def test_grpo_config_accepts_remote_weight_sync_schedule(
         max_staleness=max_staleness,
     )
     assert cfg.weight_sync_every == weight_sync_every
-
-
-def test_validate_clip_grad_norm_rejects_sharded_params(monkeypatch, expect_error):
-    from ttml.common.utils import validate_clip_grad_norm
-
-    replicated, sharded = object(), object()
-    monkeypatch.setattr(
-        ttml.Sharding, "from_tensor", lambda tensor: SimpleNamespace(is_fully_replicated=tensor is not sharded)
-    )
-
-    validate_clip_grad_norm(SimpleNamespace(parameters=lambda: {"a": replicated, "b": replicated}))
-    with expect_error(ValueError, "not supported with sharded parameters"):
-        validate_clip_grad_norm(SimpleNamespace(parameters=lambda: {"a": replicated, "w": sharded}))
 
 
 @pytest.mark.parametrize(
