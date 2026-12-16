@@ -64,3 +64,9 @@ the clip is > 0.05 s slower.
 - Picture: md5 of the video identical a vs b in job 137 (wrong-shape arms) and job F's pairs (same noise).
 - Landing tree t1990-land: 3f5bd8629a95 (web) and 8f14ca6224ce (picker) on top of d9b4f57fe8db (already on ltx-rt). 12 added lines.
 - Job G (chain1990g.sh, head 8f14ca6224ce): fd, wd, pd, hedge wd, wo. Submit refused while another FastH3 job runs on blx04; chain retries.
+
+## 12:58 PST 12-16: pairs 04-07 rebuilt, checks and job H pending
+- Pairs 04-07 in /home/smarton/fasth3/private/audio-pass2 rebuilt from job F (right shape); INDEX.txt corrected (web -18.04 to -20.28, picker -15.87 to -19.55, split -15.85 to -19.47 held, web hedgehog -19.37 to -19.45).
+- ROWS note with late forms posted 12:57 PST.
+- Landing head 8f14ca6224ce in worktrees/t1990-land: `ttp checks` (checks1990, run 8057 dir) at check 3/4; `ttp push` refuses until it passes. Next: `ttp push --detach` in t1990-land, then `ttp note "landed: ..."`, post landed, sulphur note (served tree 3159993419c8 does not contain it; off switch MINIMAX_H3_REFINE_SOUND=off).
+- Job H (chain1990h.sh, detached name t1990h): H1 LightX2V 4 + HyperFlow 8, H2 Mystic md/mo/mb + old 10Eros. Submit refused while another owner's jobs wait on blx04; chain retries. Read T1990PROOF lines, then final ROWS by 14:00 PST.
