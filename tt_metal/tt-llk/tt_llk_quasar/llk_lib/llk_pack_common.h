@@ -191,6 +191,8 @@ inline void _llk_pack_dest_dvalid_section_done_()
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc.
  * @note On the unpack thread, pair with @ref _llk_unpack_reduce_init_ (T0); on the math thread, pair with @ref _llk_math_reduce_init_ (T1).
  * @note Call @ref _llk_pack_reduce_mask_clear_ to restore the default pass-through masks.
+ * @note Only 32x32 tiles drop the faces outside the result. Smaller tiles with a second face along the reduced
+ *       dimension still pack it as it is in Dst (https://github.com/tenstorrent/tt-metal/issues/69850).
  */
 template <ReduceDim REDUCE_DIMENSION>
 inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape)
@@ -241,18 +243,19 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape)
     }
 
     // The result holds only faces 0 and 2 (row), 0 and 1 (column) or 0 (scalar).
-    // Mask 0 drops every datum of the other faces, whatever is left in Dst there.
-    if (tensor_shape.total_num_faces() == 4 && tensor_shape.face_r_dim == FACE_R_DIM)
+    // Mask 0 (all datums, set above) drops every datum of the other faces, whatever is left in Dst there.
+    // Only 32x32 tiles are handled: smaller tiles number their faces differently and still leak
+    // (https://github.com/tenstorrent/tt-metal/issues/69850).
+    if (tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM)
     {
+        cfg_rmw(THCON_PACKER0_REG2_EDGE_MASK_SELECT_FACE3_RMW, ckernel::pack::EDGE_MASK_FACE_ALL_ROWS_MASK_0);
         if constexpr (REDUCE_DIMENSION != ReduceDim::REDUCE_COL)
         {
             cfg_rmw(THCON_PACKER0_REG2_EDGE_MASK_SELECT_FACE1_RMW, ckernel::pack::EDGE_MASK_FACE_ALL_ROWS_MASK_0);
-            cfg_rmw(THCON_PACKER0_REG2_EDGE_MASK_SELECT_FACE3_RMW, ckernel::pack::EDGE_MASK_FACE_ALL_ROWS_MASK_0);
         }
         if constexpr (REDUCE_DIMENSION != ReduceDim::REDUCE_ROW)
         {
             cfg_rmw(THCON_PACKER0_REG2_EDGE_MASK_SELECT_FACE2_RMW, ckernel::pack::EDGE_MASK_FACE_ALL_ROWS_MASK_0);
-            cfg_rmw(THCON_PACKER0_REG2_EDGE_MASK_SELECT_FACE3_RMW, ckernel::pack::EDGE_MASK_FACE_ALL_ROWS_MASK_0);
         }
     }
 }
