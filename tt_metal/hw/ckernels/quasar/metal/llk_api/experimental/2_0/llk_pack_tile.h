@@ -42,6 +42,26 @@ __attribute__((noinline)) void llk_pack_init(const std::uint32_t num_tiles = 1, 
     ckernel::experimental::llk_detail::tdma_guard_set_base<ckernel::experimental::llk_detail::PACK0>(l1_base);
 }
 
+/** @brief Tilize pack init (Blackhole's two-descriptor form): Quasar packs a tilize like any tile (IN_DESC, pack_mode
+ * unused). */
+template <
+    ckernel::experimental::LLKMemDescriptor OUT_DESC,
+    ckernel::experimental::LLKMemDescriptor IN_DESC,
+    bool is_fp32_dest_acc_en = false,
+    PackMode pack_mode = PackMode::Tilize,
+    bool zero_output = false,
+    bool skip_addrmod_config = false,
+    bool skip_packer_strides = false>
+inline void llk_pack_init(const std::uint32_t num_tiles = 1, const std::uint32_t l1_base = 0) {
+    static_assert(
+        !zero_output && !skip_addrmod_config && !skip_packer_strides, "Quasar 2.0 llk_pack_init: default pack only.");
+    llk_pack_init<OUT_DESC, is_fp32_dest_acc_en>(num_tiles, l1_base);
+}
+
+/** @brief Quasar inits fix all state they use, so a tilize leaves nothing to undo on the packer. */
+template <ckernel::experimental::LLKMemDescriptor OUT_DESC, bool is_fp32_dest_acc_en = false>
+inline void llk_pack_tilize_uninit() {}
+
 /** @brief Pack Dest tile `tile_index` to L1 tile `l1_tile` (relative to the init's base). */
 template <
     ckernel::experimental::LLKMemDescriptor DESC,

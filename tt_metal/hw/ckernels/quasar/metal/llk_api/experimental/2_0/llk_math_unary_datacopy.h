@@ -27,7 +27,7 @@ template <
 inline void llk_math_eltwise_unary_datacopy_init() {
     static_assert(
         (type == DataCopyType::A2D) == (src_b_bcast_type == BroadcastType::NONE) && !is_int_fpu_en &&
-            pack_mode == PackMode::Default && !acc_to_dest,
+            (pack_mode == PackMode::Default || pack_mode == PackMode::Tilize) && !acc_to_dest,
         "Quasar 2.0 llk_math_eltwise_unary_datacopy_init: A2D datacopy, or B2D with a broadcast, only.");
     if constexpr (src_b_bcast_type != BroadcastType::NONE) {
         constexpr DataFormat srcb = ckernel::experimental::llk_detail::src_format(DESC.format, is_fp32_dest_acc_en);
