@@ -42,7 +42,7 @@ blocks with start at 0.2"; the 8-step turbo "covers 6-12 steps"; "LCM/simple 6-8
 upscale pass like in the workflows is still optimal"; "No cache or spectrum if doing reference, they cause accuracy
 loss"; "Non-turbo full step audio will always be better than audio on turbo versions". No CFG, no reference strength,
 no prompt wording for a reference voice. No workflow .json in the repo; the card links
-https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized (not read).
+https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized (read in the fix round: 'Fix round', d, at the end).
 Ours as served: split = 3 small (lcm) + learned upscale + 2 full; one pass = 8 forwards Euler. So we run fewer
 forwards (5) than the card's 6-12 on a voice job.
 
@@ -138,7 +138,7 @@ Done since 02:25 PST:
 - yyz2-c21u08 broker job 246 (chain t1952-c21d, label r3, step prefix `own`): rc 0 in 138 s, arms sdn-af + won-af
   (own-length encode on the two lost scenes), sound in `.../t1952/out/r3/voice/`.
   Chain t1952-c21b ran nothing (same step prefix `run` as chain 1: every chain needs its own step prefix; a chain's
-  rc 0 is no proof its job ran, read its log).
+  rc 0 is no proof its job ran, read its log). Fixed in the fix round: the marker is named by chain and step.
 - ref2va file: the single-connection fetch stalled at about 1 MiB/s; `tt-project/t1952/get1952b.sh` (6 ranges at once)
   finished it: `/home/smarton/fasth3/data/t1952/ref2va/v1r.safetensors`, 40,222,934,056 B, sha256 equal to the card's
   (GET_DONE 02:32:58 PST; SHA256SUMS beside it; ledger #10947).
@@ -324,7 +324,7 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
   - plain woman (wo-af): card 0.691 / 0.696 / 0.670 [0.041 / 0.009 / 0.018] mean 0.686; hybrid 0.543 / 0.556 / 0.520
     [0.086 / -0.011 / 0.099] mean 0.540 (equal to job 243)
   - no clipping; card -24.0 to -25.3 dBFS, hybrid -20.8 to -24.0; seconds a clip card 8.8-10.3, hybrid 8.9-10.1;
-    load 46.7 s card, 34.5 s hybrid.
+    load 46.7 s card, 34.5 s hybrid (not a cost of the card's file: job 011 read 33.5 s card, 46.4 s hybrid; 'Fix round', a).
 - Picture rows (`tt-project/t1952/pic1952.sh`, h3_clip_measures.py first_frames / still_flicker / cadence through
   fasth3-cpu; rows `out/pic-rows.jsonl`). Luma lines are read on raw clips; the serving host corrects them for users.
   Card's file against the hybrid twin from the same noise:
@@ -350,9 +350,11 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
   asked; text in `tt-project/t1952/note-sulphur-b.txt`).
 - Not read: word errors (whisper only on yyz2-c31u02, open from 04:30 PST; the name-to-line map of extra1946.py and
   measure1735.py there must be checked for the arm names st, sd-af, wo-af, s8l, s4l, sd8l-af, sd4l-af, wo8l-af).
-- Not started: the authors' code CPU run of the streamer scene (8+ h a clip): a proposal for the owner.
+- Not started: the authors' code CPU run of the streamer scene (8+ h a clip): a proposal for the owner. The owner's agent
+  (message id 6580) skips option D unless A and C both fail.
 - Kept: /home/smarton/fasth3/data/t1952 (ledger entry 10947; the card's file 40.2 GB and its cache leaf 41.5 GB) until
-  the owner decides on the card's file; the yyz2-c21u08 staging is not mine to remove.
+  the owner decides on the card's file. (Out of date: this task's kit on yyz2-c21u08 was removed by review run 7876;
+  'Fix round', g.)
 - Nothing landed; no model code changed. Branch holds notes and drivers only (`no_push`).
 
 ## State 04:01 PST 12-16 (run 7850): word errors detached, ROWS step 3c posted
@@ -427,8 +429,79 @@ with a follow-up.
   and `rows-3d.txt`: plain prompt, one pass, 4 forwards, hybrid: 4 of 6 seeds pass with the voice shifted (task 1949),
   the two weak seeds miss with the voice as recorded too (task 1956). A prompt-side fix alone does not bring every job
   over 0.30. The short job that would settle seed 43's contradiction is named in the hand-off, not run.
+  (Corrected in the fix round, f: a long-prompt row; the sentence on the prompt-side fix and the job are withdrawn.)
 - Sent: `ttp note` "ROWS step 3d" (04:55 PST). Ledger entry 10983 closed (yyz2-c31u02: no `*e1952*` name left under
   /mnt/raid/smarton/fasth3-t1735, no process of this task). Entry 10947 (blx04 data folder, 82 GB) stays for the owner.
 - No device job, no model code change, nothing landed in this run. Hand-off: done, outcome shelved, `no_push`.
 - Exact next step: none in this task. The owner decides on options A-D and on the short job; the data folder
   /home/smarton/fasth3/data/t1952 is removed (and entry 10947 closed) once the owner says the card's file is not served.
+
+## Fix round after review run 7876 (run 7888, 05:33 PST 12-16)
+
+No device job, no model code change, nothing landed (`no_push`). Head before: 8cb8bdedf4a5.
+
+- Blocking finding fixed (commit f25d219d2b2c): `tt-project/t1952/chain1952c.sh` named its step-done marker
+  `step-<prefix>.done` in a folder all chains of the task share; it is now `step-<chain>-<prefix>.done` (lines 19, 34),
+  the same key as the job tag `<chain>-<prefix><n>`. Proof with no device, `bash tt-project/t1952/chain1952c-proof.sh`
+  (a stub sender and a stub ttp, a temp folder as D; it refuses a copy that still names a real folder, box or sender):
+      head:  PASS 1 chain ca, step prefix run: sends so far: ca-run1
+             PASS 2 chain cb, the same step prefix: sends so far: ca-run1 cb-run1
+             PASS 3 chain ca again: skipped: sends so far: ca-run1 cb-run1
+             PASS 4 chain cb, a new step prefix: sends so far: ca-run1 cb-run1 cb-own1
+             markers: step-ca-run.done step-cb-own.done step-cb-run.done      rc 0
+      base (`git show 8cb8bdedf4a5:tt-project/t1952/chain1952c.sh` as the argument): PASS 1;
+             FAIL 2 chain cb, the same step prefix: sends so far 'ca-run1 ', output 'STEP run done earlier; CHAIN done',
+             rc 0 (the fault of chain t1952-c21b); FAIL 3 and 4 follow from it; markers: step-own.done step-run.done; rc 1
+      guard: a copy with `S=/home/smarton/x/send.sh` left in it: REFUSED, rc 2
+  `ttp killscan` on both scripts: no kills by name or pattern found. The three old markers in
+  /home/smarton/fasth3/data/t1952/c21 (step-run.done, step-own.done, step-lcm.done) keep their old names: no chain of
+  this task runs again (its kit on yyz2-c21u08 is removed, and no ErosMax staging goes there again).
+- a. Load seconds (`ttp note` 'CORRECTION load:' sent): 'load 46.7 s against 34.5 s' is not a cost of the card's file. Both
+  blx04 jobs loaded the card's file first and the hybrid second, each in a process of its own: job 011 33.5 s card,
+  46.4 s hybrid; job 013 46.7 s card, 34.5 s hybrid (`load_s` in out/{b1-r,b1-a,b2-r,b2-a}/voice/rows.jsonl). Means 40.1
+  and 40.5 s: the files load in the same time; the 13 s swing is between loads on a shared host. Why a load swings
+  was not looked for (no speed work here).
+- b. Table 2 of the hand-off: the card's rows and the hybrid's streamer and plain rows are blx04 job 013; the hybrid's
+  described-speaker row (0.023 / 0.142 / 0.087) is yyz2-c21u08 job 243, so that pair is across two boxes.
+- c. Section 1 of the hand-off now names the zero-pad difference (table above, row 'voice waveform') and its test: the
+  own-length arms sn, sdn-af, won-af (jobs 243, 246) leave the lost scenes at 0.14 or less.
+- d. The card's linked workflows, read (public, no token; the .json files only parsed, with
+  `python3 -I tt-project/t1952/wf1952.py <file> [<regex>]`; copies in /home/smarton/fasth3/data/t1952/tmp/wf-dl). Folder
+  https://huggingface.co/LokkenJP/TenEros_Max_optimized_learned/tree/main/SampleWorkFlowTwoPassOptimized :
+  `Newer Ref2va ErosMax/H3_Turbo_2Pass_ErosMax_v1_Ref_simple_v1g.json` (sha256 5531c6be824c...),
+  `Newer Ref2va ErosMax/H3_Turbo_2Pass_ErosMax_v1_Ref_advanced_v1g.json` (8980b2d3c7de...),
+  `Previous Hybrid ErosMax/H3_Turbo_2Pass_ErosMax_v1_simple_v4b.json` (d55df626adda...). Not read: the `long` and
+  `micro` ref2va workflows, the hybrid `advanced_refmods_v5b`, the two old folders, the prompt-enhancer workflow.
+
+  | point | the linked workflows | ours | verdict |
+  |---|---|---|---|
+  | voice input | standalone audio goes to MiniMaxH3ReferenceToVideo `ref_audios.ref_audio_N` (three LoadAudio nodes, bypassed by default); prompt tags `<Audio N>`; a reference video's soundtrack takes the first audio numbers | packing_ref2va.py (table above) | same |
+  | reference noise level, guidance, strength | none on any node: BasicGuider in both passes (no CFG, no reference scale); MiniMaxH3ReferenceToVideo has no noise or strength input | none | same |
+  | a strength control outside the authors' code | optional third-party pack ComfyUI-MiniMaxH3Mod ('RefMods': saved reference bundles appended to the conditioning; a strength and a copy count per slot; Visual / Audio / All); every slot '(none)' by default | none; the nearest arms here are the voice sample repeated (st2, sd2-af, wo2-af, job 243) | not an authors' setting; not run |
+  | sampler and steps | pass 1: BasicScheduler `simple`, 8 steps, denoise 1; learned 2D latent upscale; pass 2: `linear_quadratic`, 3 steps, denoise 0.3; KSamplerSelect `lcm` | served split: 3 small (lcm) + learned upscale + 2 full; one pass: 4 forwards (served voice form) or 8 | ours runs fewer forwards; the 8-forward one-pass arms (job 011) keep the lost scenes lost; the workflow's own 8 + 3 with a voice was not rendered here |
+  | sigma shift | MiniMaxH3SigmaShift video 12, audio 3 | pipeline_minimax_h3.py:236-237 (12.0, 3.0) | same |
+  | which pass gives the sound | 'Use first pass audio?' true by default | the refine pass's for a job with a reference soundtrack after a low-res stage (`MINIMAX_H3_REFINE_SOUND` on by default, policy.py:616-621; pipeline_minimax_h3.py:3580, 4636-4643); drive1952.py has an arm `vsr-af` with it off, not run in this task | differs in the split only; one pass takes all its sound from one pass and loses the lost scenes too |
+  | sparse attention | ref2va workflows: `sla` 13 %, start 0.2; hybrid workflow: `vsa` 10 %, start 0, dense blocks 0,1 | the tree's defaults for v1t | not compared in this task |
+  | weights | `10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix_activation_learned_HQ.safetensors` (ref2va workflows), `..._hybrid_activation_learned_HQ` (hybrid workflow): LokkenJP's repacks | the card's `..._ref2va_orthfix` (arm) and the hybrid v1t (served) | the repacks were not fetched or compared |
+
+  The advanced workflow's own notes: 'Audio references work; reliable voice cloning is not established.', 'Voice cloning
+  is not established.', 'LCM tends to give the best audio at the expense of motion and image fidelity.', 'extra
+  first-pass steps can add detail and improve audio, but gains diminish above 10–12 and more can backfire.'
+  FIRST (workflows): no voice strength, noise or guidance setting differs from ours. What differs: the forwards (8 + 3
+  against our 3 + 2 or one pass of 4), which pass gives the sound in the split, and the workflow authors' own statement
+  that voice cloning is not established.
+- e. Option D (the authors' code on CPU for the streamer scene, 8+ h a clip, not started): the owner's agent (message
+  id 6580) skips option D unless A and C both fail. Written into the options table of the hand-off and above.
+- f. The 'plain prompt, seed spread' row is a long-prompt row (the coordinator's correction of 05:09 PST: the driver of
+  tasks 1949 and 1956 sends the 500-word prompt). The sentence 'a prompt-side fix alone would not bring every job over
+  the 0.30 line' is withdrawn: task 1959 found that the prompt text moves seed 43 (same noise, 8 forwards: 0.46 short,
+  0.16 long). The seed-spread job proposed in the first version is withdrawn from this task (update of 05:12 PST): none
+  was built or sent, no s4x-f4 / f8 cells exist; the prompt question runs as task 1964. Corrected in
+  `tt-project/t1952/handoff-draft.md` and `tt-project/t1952/rows-3d.txt`.
+- g. yyz2-c21u08: this task's kit there (/mnt/raid/smarton/fasth3-c21u08/t1952) was removed by review run 7876 and
+  ledger entry 10943 is closed. A copy of everything but the weights link (163 files, sha256 equal, the 39 clips of
+  broker jobs 243 / 246 / 253) is on blx04 at /home/smarton/fasth3/data/t1952/c21-kit (blx04 ledger entry 11010, 7 days).
+  The hand-off draft's stamp is corrected (the first version said 04:55 PST).
+- Kept on blx04, not to be removed by this task: /home/smarton/fasth3/data/t1952/ref2va (the card's file and its cache;
+  task 1964 reads them, read only; a later clean-up removes them; ledger entry 10947).
+- Exact next step: none in this task. Task 1964's rows decide A against C; the owner decides on options A to C.

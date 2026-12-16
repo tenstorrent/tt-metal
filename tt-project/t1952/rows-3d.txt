@@ -22,6 +22,10 @@ worse on the plain scene in the split (mean 0.545 against 0.212; extra words on 
 No verdict changes: no arm passes the line written first.
 
 Options table, added row: plain prompt, seed spread (one pass, 4 forwards, hybrid).
+CORRECTION (05:33 PST 12-16, fix round; the coordinator's correction of 05:09 PST): the task 1949 and task 1956 rows below are
+long-prompt rows (that driver sends the 500-word prompt), so 'a prompt-side fix alone would not bring every job over the
+0.30 line' is not shown by them and is withdrawn; task 1959: seed 43, same noise, 8 forwards, 0.46 short against 0.16 long.
+The job proposed below is withdrawn from this task (it runs as task 1964); no s4x-f4 / f8 cells exist.
 - Plain woman scene on record: 0.45-0.52 at 6 and 8 forwards, seeds 42-44 (task 1946); 0.543 / 0.556 / 0.520 in the split (job 013).
 - Six seeds, voice shifted in time per clip (task 1949): 0.370 / 0.278 / 0.437 / 0.504 / 0.239 / 0.538; 4 of 6 at 0.30 or more.
   8 forwards: 0.346 / 0.164 / 0.511 / 0.390 / 0.175 / 0.500; 4 of 6.
