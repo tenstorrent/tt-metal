@@ -594,3 +594,22 @@ Next steps (next run):
 - om-f3-gbh02: t1936-f302i was 25 s from its 600 s wait at 15:59 PST (4 clips owed), then t1936-f302k (x, h, v).
 - Next: parts1936.py with so-accurate=$O/c21-c21soa added; ROWS note; which part gives the 10 %; RAW_REMOVED note;
   page; hand-off (waiting on the om-f3-gbh02 chains if they still render).
+
+## Run 7715, state at 16:10 PST (12-15), after the 3rd compaction
+
+Done on yyz2-c21u08 (all jobs of this task there are over; no further job goes there; raw low-step file removed 15:59 PST, /mnt/raid 229 G free, said in a ROWS note):
+- base (job 207) steady 6.40 s a clip, load1 17-18. noise-lo 6.42 s, noise-hi 6.40 s, upscale-plain 6.09 s (lane mode of parts1936.py: `parts1936.py --lane $O/c21-c21a` writes seconds.txt). Seconds of these three NOT yet in a ROWS note.
+- so-vae64: sweater -4.5/-6.6/-6.8 %, +0.30 s (decode), detail 3-4 % under base. so-hifi4: sweater -2.8/-4.8/-4.9 %, +3.49 s (forwards). so-accurate: sweater -0.7/-1.2/0.0 %, 6.58 against 6.40 s, no stage moves. All sent in ROWS notes (15:53, 15:58, 16:03 PST). No arm or part meets RULE.txt item 1; teeth notches (item 2) present in every arm looked at.
+- Sheet: yyz2-c21u08 (9 pairs) and yyz2-c21u08-parts so-vae64, so-hifi4 encoded; so-accurate encodes run as `t1936-sheet-c21p2` (rc in runs/7715), started 16:09 PST.
+
+Open on om-f3-gbh02 (O=/home/smarton/fasth3/data/t1936/f302/out):
+- chain `t1936-f302i` (rc and log in runs/7694) owes 4 clips of lane t1936 (upscale-plain s43, noise-lo s44, noise-hi s44, upscale-plain s44). Its job t1936ic3 (sent 16:00:19 PST) was stopped by a user job at 16:01:24 PST with no clip; t1936ic4 waits (PRE_NO jobs_running=1) for 600 s without a user generation.
+- chain `t1936-f302k` (rc in runs/7715) waits for f302i, then runs the parts in the order so-accurate (t1936soa), so-hifi4 (t1936soh), so-vae64 (t1936sov).
+- watchers `t1936-meas2` (runs/7694) and `t1936-em4` (runs/7705) must stay alive while clips come.
+
+Exact next steps:
+1. ROWS note: the om job of 16:00 PST was stopped by a user job; plus seconds of noise-lo, noise-hi, upscale-plain on yyz2-c21u08.
+2. When clips are pulled and measured: `parts1936.py $O/t1936 so-accurate=$O/t1936soa so-hifi4=$O/t1936soh so-vae64=$O/t1936sov`; `parts1936.py --lane $O/t1936`; ROWS notes beside that box's own base.
+3. Sheets (detached, fasth3-cpu): `sheet1936.sh $O/t1936 <page>/om-f3-gbh02`, `sheet1936.sh /home/smarton/fasth3/data/t1936/parts/t1936 <page>/om-f3-gbh02-parts`; then `page1936.py /home/smarton/fasth3/private/t1936-erosmax-aliasing`; ROWS note with the page path (promised 17:00-17:30 PST).
+4. `ttp detach` needs a `ttp note "scale: ..."` first in a run (written 16:09 PST in run 7715).
+5. Hand-off: result.json with `message` (chat answer), cells, no_push; remove staged files on the boxes at the task's end (ledger #10854, #10859 and the om entry; rule of message id 5106).
