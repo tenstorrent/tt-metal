@@ -95,11 +95,13 @@ def _run_sfpu_bcast_form(
     scalar_iterations=8,
     vector_mode=VectorMode.RC,
     max_ulp=1,
+    bit_exact=False,
 ):
     """Stage the four role tiles at ``tile_layout``, run ``form`` and check each output tile.
 
     ``golden_rows`` holds the expected output tiles (rows layout), ``touched`` the matching
-    lane masks: touched lanes are held to ``max_ulp`` steps, every other lane must keep the
+    lane masks: touched lanes are held to ``max_ulp`` steps (to the golden's bits when
+    ``bit_exact``, where a NaN golden lane only needs a NaN), every other lane must keep the
     data tile's bits.
     """
     formats = InputOutputFormat(
@@ -156,9 +158,19 @@ def _run_sfpu_bcast_form(
         got = _face_order_to_rows(
             res[i * MAX_TILE_ELEMENTS : (i + 1) * MAX_TILE_ELEMENTS]
         )
-        assert passed_test(
-            golden[mask], got[mask], DataFormat.Float32, max_ulp=max_ulp
-        ), f"{form}: output tile {i} differs on the lanes it computes"
+        if bit_exact:
+            want, have = golden[mask], got[mask]
+            nan = torch.isnan(want)
+            assert torch.equal(
+                nan, torch.isnan(have)
+            ), f"{form}: output tile {i} NaN lanes differ"
+            assert torch.equal(
+                _forms_bits(want[~nan]), _forms_bits(have[~nan])
+            ), f"{form}: output tile {i} differs bitwise on the lanes it computes"
+        else:
+            assert passed_test(
+                golden[mask], got[mask], DataFormat.Float32, max_ulp=max_ulp
+            ), f"{form}: output tile {i} differs on the lanes it computes"
         assert torch.equal(
             _forms_bits(got[~mask]), _forms_bits(golden[~mask])
         ), f"{form}: output tile {i} changed lanes outside the form"
@@ -276,6 +288,36 @@ def test_sfpu_mul_bcast_scalar_quasar(iterations, vector_mode, tile_layout):
         tile_layout=tile_layout,
         scalar_iterations=iterations,
         vector_mode=vector_mode,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    special=["inf", "-inf", "nan", "-0.0"],
+    tile_layout=_FORMS_TILE_LAYOUTS,
+)
+def test_sfpu_mul_bcast_scalar_special_quasar(special, tile_layout):
+    """The parked scalar is bit-transparent: an inf, NaN or -0.0 [0][0] reaches SFPMUL unchanged.
+
+    Checked bitwise, since a ULP compare cannot tell -0.0 from +0.0. SFPMUL returns +0.0 for every zero
+    product (see ckernel_sfpu_tiled_prod.h), so a -0.0 scalar gives +0.0 lanes whatever its parked sign.
+    """
+    gen = torch.Generator().manual_seed(1204)
+    data0 = _forms_uniform(gen, -4.0, 4.0)
+    data1 = _forms_uniform(gen, -4.0, 4.0)
+    scalar = _forms_poison(_forms_uniform(gen, -3.0, 3.0), _forms_scalar_mask())
+    scalar[0, 0] = float(special)
+    s = scalar[0, 0]
+    touched = _mul_bcast_scalar_touched(8, VectorMode.RC)
+    # + 0.0 turns a -0.0 product into SFPMUL's +0.0 and leaves every other value alone.
+    golden = [torch.where(touched, d * s + 0.0, d) for d in (data0, data1)]
+    _run_sfpu_bcast_form(
+        "MUL_SCALAR",
+        [data0, scalar, data1, _forms_uniform(gen, -1.0, 1.0)],
+        golden,
+        [touched, touched],
+        tile_layout=tile_layout,
+        bit_exact=True,
     )
 
 
