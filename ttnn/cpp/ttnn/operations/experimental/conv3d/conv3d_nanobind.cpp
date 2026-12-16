@@ -26,12 +26,12 @@ void bind_conv3d(nb::module_& mod) {
     ttnn::bind_function<"conv3d", "ttnn.experimental.">(
         mod,
         R"doc(
-        Applies a 3D convolution over an input made of several input planes, as ``torch.nn.functional.conv3d`` does,
-        with the input in [N, D, H, W, C] order and on the device.
+        Applies a 3D convolution over an input made of several input planes, with the input in [N, D, H, W, C] order
+        and on the device.
 
         Keyword Args:
             input_tensor (ttnn.Tensor): the input, in [N, D, H, W, C] format in ROW_MAJOR layout on the device. C must be a multiple of the weights' channel alignment, 32 by default: pad the channels with zeros up to it.
-            weight_tensor (ttnn.Tensor): the weights, in the input's data type: either in [out_channels, in_channels // groups, kernel_depth, kernel_height, kernel_width] format on the host, as in ``torch.nn.Conv3d``, which the op prepares on `device`; or prepared on the device by ``ttnn.experimental.prepare_conv3d_weights`` with the same `groups` and the same `C_in_block` and `alignment` as `config`.
+            weight_tensor (ttnn.Tensor): the weights, in the input's data type: either in [out_channels, in_channels // groups, kernel_depth, kernel_height, kernel_width] format on the host, which the op prepares on `device`; or prepared on the device by ``ttnn.experimental.prepare_conv3d_weights`` with the same `groups` and the same `C_in_block` and `alignment` as `config`.
             device (ttnn.MeshDevice, optional): the device to prepare host weights on; needed when `weight_tensor` is on the host. Defaults to `None`.
             bias_tensor (ttnn.Tensor, optional): the bias, in [1, out_channels] format in TILE layout and in the input's data type. Defaults to `None`.
             config (ttnn.Conv3dConfig, optional): the blocking and core grid of the convolution. Defaults to `None`, which uses blocks of one output element in depth, height and width and 32 output channels, the smallest input-channel block, and the device's whole compute grid.
