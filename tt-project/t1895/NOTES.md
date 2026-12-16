@@ -904,3 +904,29 @@ Next steps, in this order:
 7. o937 progress line; hand-off `waiting` on `tt-project/t1895/probe1895.sh <epoch>`.
 Times promised (notes of 15:25): ex5 s45 about 16:40; ex4 s46 about 18:30; both ex2 clips 04:00-05:30 12-16; the freeze
 and the A-R rows about 1 h after the last clip.
+
+## State at 16:08 PST 12-15 (run 7711): the urgent update of 15:55 PST wins over the plan above
+
+Coordinator's decision after ltx-rt-mac's note facac4c1c6baf89c: the ex2 pair keeps its 15-thread recipe unless a
+block computed with 15 and with 30 threads is equal byte for byte. What is done:
+- `move6367` stopped at 15:51:49 PST before it changed anything (ex2 s45 still on yyz2-d26u08, 15 threads, job
+  ref-ex2-s45x, CPUs 0,3-16).
+- ex2 s46 (yyz2-d26u08, job ref-ex2-s46x, CPUs 17-31,49-63) has run with 30 loop threads since block 46 of forward 1
+  (15:37:15 PST). Its last 15-thread state is kept on the box: `$T/keep6367/ex2-s46/blockstate-f1-b45.pt`
+  (file sha256 7068d2d6..., tensor sha256 c0a79d9d...).
+- Test (job `test6367` of run 7711, driver `author/test6367.sh`, box side `author/blocktest6367.sh`, all on
+  yyz2-c31u02 CPUs 0,3,20-31 + siblings): from ex2 s46's forward00.pt block 1 of forward 2 with 15 threads (arm t15)
+  and with 30 (arm t30); from ex2 s45's forward00.pt the same block with 15 threads. Lines go to
+  `/home/smarton/fasth3/data/t1895-author/test6367/RESULTS` (STATE, OK/FAIL, OWN), `DONE` at the end.
+  Read: (a) = s46 t15 tensor sha256 against s46 t30; t30 against OWN ex2-s46 = host equality at 30 threads;
+  (c) = s45 t15 against OWN ex2-s45 (yyz2-d26u08's own 15-thread block).
+- Next by result: (a) equal -> s46 goes on as it is, proof to ltx-rt-mac. (a) differ -> `author/back6367.sh`
+  (detached; s46 back to block 45 of forward 1 with CPUS=17-31, 15 threads throughout, job ref-ex2-s46r; the 30-thread
+  files to ref-ex2-s46/aside-30threads/). (c) equal -> `LOOP_B=0 CPUS_B=<15 real cores> move6367.sh`, then within
+  40 min `after6367.sh` with its thread arguments set to 0 (calwatch2 writes FAILED for a render that left its host).
+  (c) differ -> s45 stays, nothing moves.
+- Owed: reply to ltx-rt-mac (`ttp note --reply facac4c1c6baf89c`) with a, b, c and the sha256 values; ROWS note with
+  the new times and that the 7 processes on yyz2-d26u08 are spilled push-check pytest workers (not scoring); the
+  records of point d in `author/MANIFEST-ADDITIONS.json` (its line "ex2-s45 from forward 2 (after its move...)" is
+  not true yet); the stale s46 line of probe1895.sh; ex5 s45 decode's end (about 16:40 PST): tt-buddy line
+  (`--reply 3970f5017938a2c3`), box-list entry on yyz2-c31u02.
