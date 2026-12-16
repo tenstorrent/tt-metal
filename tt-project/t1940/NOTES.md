@@ -59,3 +59,49 @@
 - Order o946 (yyz2-d30u08, yyz2-d35u02 not ours): nothing of this task touches them; nothing changed for it.
 - Ledger: #10871 (c21u08 folder + raw file), #10872 (blx04 data folder). Task 1936's #10859, #10854 are mine to close
   at clean-up (follow-up 23027, rule of message id 5106).
+
+## State 17:10 PST 12-15 (run 7720, 8th compaction: hand-off `waiting`)
+
+Done
+- Job a (yyz2-c21u08, broker, 142 s): seed 42 base, 243 frames, with saves. Frames sha `3ee162098ec44705` = task 1936's base
+  clip. 16 tensors (226 MB) in `/home/smarton/fasth3/data/t1940/c21/out/s42a/lat/base-s42-f243-ja1-c1/` (index.json is a
+  list of call records). `16-08_denoise_refine.a.3.npy` (74592, 96) = final latents, the rows `_decode_video` took (the
+  refine updates its rows in place); 2016 condition rows first, then 72 latent frames x 1008 rows (24 ch, 48x84).
+  Also: small-pass output `08-…`, upscale out `09-…`, hand-off `10/11-…`, refine input `15-…`, noises `01…07`. Not saved:
+  latents after each small forward.
+- Job b (yyz2-c21u08, broker, 275 s): 5 s twin, label `s42f121`. The tree renders 124 frames for 121 asked (frames 17n+5,
+  latents 5n+2 = 37). Clip sha `18607de662bd31ff`, latents (118 MB) in `…/c21/out/s42f121/lat/`.
+  Last 28 frames (96-123), k25 clip: sweater 2.000 (whole clip 1.870), mouth 1.613 (2.101), wall 0.116 (0.094), hair 1.030.
+  At 10 s: sweater 0.978 (whole 1.450), mouth 0.398 (1.203), wall 0.088 (0.073), hair 0.587.
+  Read: at 5 s the last 28 frames are not a still end pose (end figure = whole-clip figure), so the window carries motion.
+  Open for the next run: slide a 28-frame window over the 5 s clip (cheap, shim1940.py with SHIM_WIN=a:b) and see if any
+  window is still; no LightX2V 5 s twin exists (no LightX2V kit in c21u08's tree).
+- `shim1940.py` checked: gives 0.978 / 0.398 / 0.088 on the device base clip, as shim.py (regflick empties sys.argv on
+  import: the copy takes its clips before the import). Rows in `/home/smarton/fasth3/data/t1940/meas/`.
+- c31u02: folder `/mnt/raid/smarton/fasth3-t1940` (ledger #10873), staged by `stage1940b.sh` (7 files). Set-up: ComfyUI
+  89f6f3d5 and the video VAE (sha256 ok) there at 17:03 PST; venv was installing. /mnt/raid 193 G free at 17:03 PST.
+- Running on c31u02 (remote detach, `survives_reboot true`, logs in `…/fasth3-t1940/detach/`):
+  - `dec-r1` (started 16:59 PST by hand): `chain1940b.sh dev-s42 22 0` = set-up, tail decode of the last 22 latent frames
+    (73 frames; the last 28 = frames 215-242), then the full decode. CPUS 21-31,0,3, 13 threads, nice 19.
+    Estimates: tail about 48 min (ends about 17:55 PST), full about 2.6 h (ends about 20:40 PST).
+  - `wts-r1` (17:05 PST): `rig1940.sh setup v1t te avae up` (92.3 G, public, no token, sha256 checked, resumable).
+- Watcher on blx04: `t1940-watch` (run 7720; `watch1940.sh`): pulls each finished decode, exports, measures, reports;
+  restarts the chain after a host restart (next name dec-r2; `$L/STARTS`). At 17:08 PST it still waited behind blx04's
+  stream guard (`ttp occupancy --wait --step test g15blx04`), so nothing was pulled yet. If it is still held when the
+  tail decode is done: pull by hand (`ttp lock --cpu yyz2-c31u02 -- ttp copy -- rsync -a --partial
+  yyz2-c31u02:/mnt/raid/smarton/fasth3-t1940/out-dec/dev-s42-tail22/ /home/smarton/fasth3/data/t1940/c31/out-dec/dev-s42-tail22/`)
+  then `bash tt-project/t1940/post1940.sh dev-s42-tail22 refvae_s42_tail22 -28:` and add the name to `$L/PULLED`.
+
+Next (in order)
+1. Read `…/c31/exp/dev-s42-tail22/shim-k25.txt` (window = last 28 frames = 215-242; |diff| to the device clip says whether
+   the reference decode takes the tree's rows as they are: a large |diff| on all regions means the latent scaling is
+   wrong, not that the decode differs). ROWS note: sweater, mouth, wall beside the device 0.978 / 0.398 / 0.088; say
+   "partial decode of the last 22 latent frames, not proven equal to the full decode until the full one is read".
+2. Write `bean/ref1940.py` from `tt-project/t1495/ref1495.py` (euler; 3 small forwards at 896x512 on the served grid,
+   shift 12/3, noise `06-…`; learned upscale; hand-off; 1 full forward from sigma 0.719 with noise `05-…`; same picture
+   first and last; per-forward saves, resume; copies to blx04), add `rec` to rig1940.sh and a waiter. Length: 5 s
+   (124 frames, noise of job b in `…/s42f121/lat/`) costs about 9 h at 13 threads, 10 s about 18 h. Decide with the
+   sliding window on the 5 s twin; cores: decode and recipe share the same 13 (stop the full decode with
+   `touch /mnt/raid/smarton/fasth3-t1940/stop` + its pid if the recipe should go first, and say so).
+3. Full decode row, clip `em4_refvae_s42_cpu.mp4` to em4 with README entry. 4. Bisect. 5. Clean-up on c21u08 (before
+   21:30 PST for any device job; removals under the rule of message id 5106), ledger #10871, #10859, #10854.
