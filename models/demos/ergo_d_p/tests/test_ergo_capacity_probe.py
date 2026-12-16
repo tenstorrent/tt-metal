@@ -4,15 +4,17 @@
 """Scratch probe: release-2 Ergo prefill DRAM capacity at long depths, and a real ~1M-token prefill.
 
 For each depth the runtime is built as the Ergo adapter builds it (weights, RoPE table, chunk metadata; the CCL
-topology follows the fabric), then the largest user count whose K and V caches allocate is found with spec-only
-allocations of the adapter's own cache spec, so n + 1 fails. That n is then allocated with the adapter's
-allocate_kv_cache, warmed up as the runner does, and one chunk of real tokens runs at the deepest position on the
-last slot, so weights, caches and a chunk's activations are all resident. If that chunk does not fit, n steps down.
+topology follows the fabric), then the largest user count whose caches allocate is found by calling the adapter's
+allocate_kv_cache for n = 1, 2, ... (global layers at full depth, local layers' slabs and window rings) until n + 1
+fails. That n is allocated again, warmed up as the runner does, and one chunk of real tokens runs at the deepest
+position on the last slot, so weights, caches and a chunk's activations are all resident. If that chunk does not fit,
+n steps down. Each depth runs untraced and with the tests' trace region reserved, as a traced runner opens the mesh.
 
 At 1,049,600, if ERGO_DOC_1M names a prompt, it then prefills chunk by chunk into the last slot, timed per chunk;
 the last chunk's layer inputs and outputs of one local and one global layer are saved, the next-token top-5 is
 logged with a 32-token greedy continuation (one-token chunks resumed mid-chunk, as a multi-turn follow-up runs), and
-if ERGO_KV_DUMP names a directory every chip's raw K and V cache shard is dumped there.
+if ERGO_KV_DUMP names a directory every chip's raw K and V cache shards are dumped there: the global layers' full-depth
+caches and the local layers' slabs.
 """
 
 import hashlib
@@ -30,7 +32,15 @@ import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens, rotated_chunk_positions
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
-from models.demos.ergo_d_p.tests.common import CHUNK_SIZE, DEVICE_PARAMS, MESH_SHAPE, MODEL_DIR, TOPOLOGY, TTFT_DOC
+from models.demos.ergo_d_p.tests.common import (
+    CHUNK_SIZE,
+    DEVICE_PARAMS,
+    MESH_SHAPE,
+    MODEL_DIR,
+    TOPOLOGY,
+    TRACE_DEVICE_PARAMS,
+    TTFT_DOC,
+)
 from models.demos.ergo_d_p.tt.tt_prefill_runtime import ErgoPrefillRuntime
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 
@@ -82,7 +92,7 @@ def _logit_row(mesh_device, logits: ttnn.Tensor, start: int, position: int, voca
     return vocab[:vocab_size].float()
 
 
-def _runtime(mesh_device, adapter, params, online_expert_swaps=True, expert_replicas=True):
+def _runtime(mesh_device, adapter, params, online_expert_swaps=True, expert_replicas=1):
     """ErgoPrefillAdapter.build_runtime's runtime, on the fabric's CCL topology."""
     hf_config = adapter.load_hf_config()
     hf_config.max_seq_len = params.max_seq_len
@@ -130,26 +140,18 @@ def _chunk(runtime, window, start, end, slot, kv, skip_lm_head=True):
 
 
 def _scan(mesh_device, adapter, hf_config, params) -> tuple[int, list]:
-    """Largest n whose K and V caches allocate (spec-only, the adapter's cache spec), and per-n DRAM."""
-    probe = adapter.allocate_kv_cache(
-        mesh_device=mesh_device, hf_config=hf_config, params=replace(params, num_layers=1, num_users=1)
-    )
-    k = probe.caches[0].k
-    memory_config, seq_local, head_dim, dtype = k.memory_config(), k.shape[2], k.shape[3], k.dtype
-    _free(probe)
+    """Largest n whose adapter KV caches (full-depth, slabs, rings) allocate, and per-n DRAM."""
     rows = []
     for n in range(1, MAX_USERS + 1):
-        shape = ttnn.Shape([n * params.num_layers, 1, seq_local, head_dim])
-        held = []
         try:
-            for _ in ("k", "v"):
-                held.append(ttnn.allocate_tensor_on_device(shape, dtype, ttnn.TILE_LAYOUT, mesh_device, memory_config))
-            rows.append({"users": n, "fits": True, **_dram(mesh_device)})
+            kv = adapter.allocate_kv_cache(
+                mesh_device=mesh_device, hf_config=hf_config, params=replace(params, num_users=n)
+            )
         except RuntimeError as error:
-            rows.append({"users": n, "fits": False, "error": str(error).splitlines()[0][:200]})
-        finally:
-            for t in held:
-                t.deallocate(True)
+            rows.append({"users": n, "fits": False, "error": str(error).splitlines()[0][:200], **_dram(mesh_device)})
+        else:
+            rows.append({"users": n, "fits": True, **_dram(mesh_device)})
+            _free(kv)
         logger.info(f"[ergo-cap] depth={params.max_seq_len} scan {rows[-1]}")
         if not rows[-1]["fits"]:
             return n - 1, rows
@@ -157,7 +159,7 @@ def _scan(mesh_device, adapter, hf_config, params) -> tuple[int, list]:
 
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
-@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS, TRACE_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("depth", DEPTHS, ids=[f"depth-{d}" for d in DEPTHS])
 @pytest.mark.timeout(5400)
 def test_prefill_capacity(mesh_device, device_params, depth):
@@ -177,7 +179,8 @@ def test_prefill_capacity(mesh_device, device_params, depth):
         kv_only_last_layer=True,
         weight_cache_path=adapter.weight_cache_path(MESH_SHAPE),
     )
-    result = {"depth": depth, "chunk": CHUNK_SIZE, "empty": _dram(mesh_device)}
+    trace_mib = device_params.get("trace_region_size", 0) // MIB
+    result = {"depth": depth, "chunk": CHUNK_SIZE, "trace_region_mib": trace_mib, "empty": _dram(mesh_device)}
     t = time.perf_counter()
     hf_config, runtime = _runtime(mesh_device, adapter, params)
     assert hf_config.num_hidden_layers == params.num_layers
@@ -213,11 +216,12 @@ def test_prefill_capacity(mesh_device, device_params, depth):
         break
     result["fit"] = fit
     logger.info(
-        f"[ergo-cap] depth={depth} RESULT max users {fit and fit['users']} (n+1={n_static + 1} fails to allocate) {fit}"
+        f"[ergo-cap] depth={depth} trace={trace_mib} MiB RESULT max users {fit and fit['users']} "
+        f"(n+1={n_static + 1} fails to allocate) {fit}"
     )
-    (RESULTS / f"capacity-{depth}.json").write_text(json.dumps(result, indent=1))
+    (RESULTS / f"capacity-{depth}-trace-{trace_mib}.json").write_text(json.dumps(result, indent=1))
     assert fit is not None, "no user count fits a chunk at the deepest position"
-    if depth == DOC_DEPTH and DOC:
+    if depth == DOC_DEPTH and DOC and not trace_mib:
         _document(mesh_device, runtime, kv, fit["users"] - 1, depth)
 
 
@@ -308,7 +312,8 @@ def _document(mesh_device, runtime, kv, slot, depth):
         out.mkdir(parents=True, exist_ok=True)
         cache = runtime._resolve_kv(kv)
         t = time.perf_counter()
-        for name, tensor in (("k", cache.k), ("v", cache.v)):
+        tensors = (("k", cache.k), ("v", cache.v), ("k_sliding", cache.k_sliding), ("v_sliding", cache.v_sliding))
+        for name, tensor in tensors:
             for i, shard in enumerate(ttnn.get_device_tensors(tensor)):
                 ttnn.dump_tensor(out / f"{name}-chip{i:02d}.tensorbin", ttnn.from_device(shard))
                 logger.info(f"[ergo-doc] dumped {name} chip {i} at {time.perf_counter() - t:.1f} s")
@@ -316,10 +321,12 @@ def _document(mesh_device, runtime, kv, slot, depth):
             **{k: summary[k] for k in ("tokens", "ids_sha256", "source", "slot", "depth")},
             "num_users": cache.num_users,
             "num_layers": cache.num_layers,
+            "sliding_capacity": cache.sliding_capacity,
+            "layer_map": cache.layer_map,
             "mesh": list(MESH_SHAPE),
             "chunk": CHUNK_SIZE,
             "layout": "prefill: chip r*cols+c holds kv head c, rows block-cyclic over SP rows in chunk/SP blocks, "
-            "batch index slot*num_layers+layer",
+            "batch index slot*n_type+ordinal from layer_map (global: k/v, local: k_sliding/v_sliding slabs)",
         }
         (out / "meta.json").write_text(json.dumps(meta, indent=1))
         logger.info(f"[ergo-doc] KV dumped to {out} in {time.perf_counter() - t:.1f} s")
