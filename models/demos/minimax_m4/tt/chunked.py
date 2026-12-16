@@ -188,9 +188,11 @@ def fused_q_heads() -> bool:
 def idx_headmax() -> str:
     """M4_IDX_HEADMAX=fused (default): ttnn.experimental.indexer_score_msa(reduce_max=True, causal=False) -- one op,
     the per-head scores stay in L1 and the max is taken in DEST (0.85 vs 11.5 ms per chip at G 40960). Used for
-    G >= M4_IDX_FUSED_MIN_G (default 10240 pooled keys, i.e. ISL >= ~32K), where it is bit-exact with loop; below that
-    ttnn.matmul picks a more precise config than the op's bf16 DEST (mean |err| vs fp32 0.073 vs 0.080), so short
-    prefixes keep the loop (KV PCC digits unchanged) at ~3 ms per layer; loop: per-head matmuls + a running
+    G >= M4_IDX_FUSED_MIN_G (default 0: every prefix length). Below ~10240 pooled keys ttnn.matmul picks a slightly
+    more precise config than the op's bf16 DEST (mean |err| vs fp32 0.073 vs 0.080), but switching op on G makes the
+    scores, and so the top-k, depend on the prefix bucket: a resumed turn then diverges from the one-pass cache from
+    L1 on (gate 2, 2026-12-16; with 0 it is byte-exact at every rotated start). Set M4_IDX_FUSED_MIN_G=10240 to get
+    the old short-prefix loop back; loop: per-head matmuls + a running
     ttnn.maximum (48 ops, no transposes); tree: one batched matmul [1,16,cl,G] + a halving tree of ttnn.maximum (13 ops,
     bit-exact with loop, but its slices copy the whole 16-head score: 42 vs 33 ms per dense layer at 128K C5120,
     2026-12-11); reduce: one matmul over all heads + ttnn.max(dim=1) (transpose + reduce + transpose)."""
@@ -537,8 +539,8 @@ class M4ChunkedAttention(M4PrefillAttention):
             q = self._rope_lead(q, tab["icos"], tab["isin"])
         with zone("idx_score"):
             mode = idx_headmax()
-            if mode == "fused" and g < int(os.getenv("M4_IDX_FUSED_MIN_G", "10240")):
-                mode = "loop"  # short prefix: the loop's matmul is more precise there (see idx_headmax)
+            if mode == "fused" and g < int(os.getenv("M4_IDX_FUSED_MIN_G", "0")):
+                mode = "loop"  # opt-in only (default 0): bucket-dependent scores, see idx_headmax
             if mode == "fused":  # [1,1,cl,G] bf16 row-major (the block pool's to_layout is then a no-op)
                 scores = ttnn.experimental.indexer_score_msa(
                     q,
