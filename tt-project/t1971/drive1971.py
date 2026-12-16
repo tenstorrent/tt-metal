@@ -229,7 +229,8 @@ JOBS = {
         _cell("st6s", 6, "l83", "st", "0"),
         _cell("fl15s", 15, "l83", "fl", "1"),
         _cell("fl10s", 10, "l83", "fl", "1"),
-        _cell("fl6s", 6, "l83", "fl", "1", seeds=(44, 49, 50)),
+        # update of 13:18 PST (message id 6788): fl6's loudness on all nine seeds, the only line still open on that cell
+        _cell("fl6s", 6, "l83", "fl", "1", seeds=NINE),
         _cell("st10s", 10, "l83", "st", "0"),
         _cell("tx10s", 10, "l83", "tx", "1", extra=DENSE),
         _cell("st5s", 5, "l83", "st", "0"),
