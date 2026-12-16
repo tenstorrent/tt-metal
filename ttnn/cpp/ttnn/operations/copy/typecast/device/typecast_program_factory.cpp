@@ -203,8 +203,6 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
     };
 
     Group<KernelSpec> kernels = {reader, writer, compute};
-    // The core groups differ only in their runtime args, so one work unit spans
-    // both.
     Group<WorkUnitSpec> work_units = {
         WorkUnitSpec{.name = "typecast", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}};
 
