@@ -62,6 +62,27 @@ size about 5.4 h a forward). ErosMax v1t loads only in ComfyUI (pruned time tabl
 (MiniMaxH3ReferenceToVideo ref_audios). models/ on c21u08's rig now holds only the upscaler: text encoder, video VAE
 and audio VAE need restaging.
 
+## State 02:10 PST (after the 4th compaction)
+Done: sources cell; FIRST note sent (sources + CPU cost: authors' CPU run not run, 8+ h for one 5-forward clip);
+obligation o954 progress recorded 02:07 PST; update of 01:57 PST acked.
+Findings for the arm job:
+- Scene 2 ("the woman pictures with the streamer's person and room") = task 1947's xd-af form: woman pictures
+  (first + last), prompt "She says clearly, in a calm voice: " + the streamer's prompt from its spoken line on. Its
+  rows in task 1947 (one pass): 0.051 / 0.165 / 0.143.
+- The woman set (/home/smarton/fasth3/private/voice-ref/set-woman: first.jpg, last.jpg, prompt.txt) is NOT on
+  yyz2-c21u08 ($T/t1946/in/scene is scenes/home): stage it to $T/t1952/in/scene-woman.
+- Voice B is 6.755 s (about 169 rows). The tree cuts a reference voice to the clip's length (references.py:188,
+  243 / 24 = 10.125 s; both authors' codes cut the same way), so "repeated to twice its length" (13.51 s) is in
+  effect 10.125 s = 1.5x the rows (about 253). Say this with the rows. A true 2x needs the cut lifted: proposal.
+- c21u08 route: chain on blx04 -> templates/broker-box/send.sh run yyz2-c21u08 1952 <tag> 570 "<what>" -- <cmd>;
+  rc 0 done, 7 stopped on time (send again, new tag), 75 nothing opened. Templates: tt-project/t1946/c21/
+  {job1946c.sh, chain1946c.sh, start1946c.sh, stage.sh, stage-c21-files.sh} (project root),
+  /home/smarton/fasth3/data/t1947/job/{drive1947.py, run1947.sh, measure1947.sh}.
+Kit plan (tt-project/t1952/ in this worktree): drive1952.py (six arms, all split as served, seeds 42-44:
+ st / st-r2 = streamer scene, refs [first=home.png, last=home.png, voice]; xd / xd-r2 = scene 2, voice first;
+ wo / wo-r2 = plain woman scene, voice first; -r2 = torch.cat([wave, wave], -1)), job1952c.sh (Q=$T/t1952; inputs
+ read in place from $T/t1946/in; kernel cache $T/t1946/cache/jit-91b739f8f40b), chain1952c.sh, stage1952.sh.
+
 ## Next
-- FIRST note (sources + CPU cost). Kit for the first arm job on yyz2-c21u08 (copy tt-project/t1946/c21 + arms of
-  /home/smarton/fasth3/data/t1947/job/drive1947.py) under tt-project/t1952/.
+- Write the kit, stage (ledger entry), check mode, broker status, launch detached chain t1952-c21; then measure
+  (ECAPA sB / sA, word errors, sound, picture rows vs twin), ROWS note, judge by the pass line.
