@@ -21,3 +21,4 @@
   notes), 6.17 / 7.06 s, backgrounds from task 1971, side against mid from task 1990, blx04 job 161 on the head.
 - Not moved: 3f5bd8629a95 and 8f14ca6224ce (landed 13:00 PST, review starting; task 1990 sends their note).
 - Nothing left to do. No device job, no measurement, no push, no Slack post; nothing changed on a serving box.
+- 13:25 PST: `ttp note --status 32f82cbead7bf192`: delivered, sulphur's daemon read it. Hand-off written to run 8081's result.json.
