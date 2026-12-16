@@ -1,0 +1,5 @@
+# Task 1982 notes (run 7973, 09:20 PST 12-16)
+- Job H = hybrid v1t, voice B + first + last, 4 forwards one pass, short prompt, seeds 42/45/47 (run1966d.sh stage hybrid/voice/4/short:42:4,short:45:4,short:47:4/260, label h; clips in data/t1966/out/h/hybrid-voice4).
+- Chain chain1982.sh detached (run dir chain1982.log/.rc), retries every 30 s at the blx04 submit checks (blx04 due 10:45, task 1982 in env). Kit committed (256ffad126f7).
+- Card's short clips: data/t1966/out/q/card-voice4 (job Q); card LUFS there: s42 -22.11 (rows/q/readv.jsonl).
+- Next when chain1982.rc exists: ttp lock --cpu yyz2-c31u02 -- bash tt-project/t1982/stage-h.sh (rows to data/t1982/rows, wavs to private/t1966-card-file/short-prompt/), then table (seed, file, LUFS, peak, voice B span/line, words) from rows/out/rows.jsonl + readv.jsonl + extra.jsonl; gap card minus hybrid; write 'ROWS hybrid short prompt loudness' (t1982/ROWS-hybrid-short-loudness.txt); if the 2-3 dB gap does not stand, `ttp note --to sulphur` as a reply to 8ffea686ac2d5764; bin/fasth3-box-hours add blx04 1982 <s> job H; tp-commit --check; result.json with message.
