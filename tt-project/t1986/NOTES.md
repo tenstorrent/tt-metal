@@ -20,6 +20,13 @@ State at 10:23 PST 12-16 (run 7992):
 - Same noise: the first draw's audio noise sha16 must be 0373310fab9b8f55 (task 1940's device noise, which converted is
   bit-equal to the authors' p1-noise-audio.npy, max abs diff 0.0).
 
+Rows before the device read (10:24 PST, authors' code on CPU, read name authors-erosmax-p1, data/t1981/reads/authors-erosmax-p1):
+- authors after pass 2 (on record): -15.33 LUFS, peak -0.09, side/mid -16.95 whole, -14.92 at 1-2 kHz, -13.78 at 2-4 kHz, 10 of 10 words (0.92)
+- authors after pass 1 (new):      -16.41 LUFS, peak -0.52, clipped 0, >=0.9: 7, flat 0.0017, side/mid -11.54 whole, -10.71 at 1-2 kHz,
+  -7.55 at 2-4 kHz, lr_corr 0.870, 10 of 10 words (0.83). So the authors' own pass 2 cuts the disagreement by 5.4 / 4.2 / 6.2 dB.
+- blx04 queue at 10:24 PST: task 1971's job 122 runs, sulphur's job 123 waits; my submit is refused until no other owner's job waits.
+- After the job: `bash tt-project/t1986/read1986.sh` does step 2 and 3 below in one go.
+
 Next steps, in order:
 1. When chain.done exists: read out/v1t/done-p31-s42.json (noise_same_as_t1940, stages), the job's seconds from run-*.log.
 2. Read: bash tt-project/t1981/stage-read1981.sh authors-erosmax-same 32000 \
