@@ -106,6 +106,37 @@ inline void _llk_unpack_tilize_reset_unpA_zw_counters_()
 }
 
 /**
+ * @brief Issue one row-wise SrcA UNPACR (used by narrow tilize and tilize-A-with-unpack-B).
+ *
+ * Every UNPACR field is an instruction immediate, so the varying fields are template arguments.
+ *
+ * @tparam addr_mode: UNPACR AddrMode (counter increments applied after the read).
+ * @tparam set_dvalid: 1 to set SrcA dvalid after the read, 0 otherwise.
+ */
+template <std::uint32_t addr_mode, std::uint32_t set_dvalid>
+inline void _llk_unpack_tilize_rowwise_unpacr_()
+{
+    TTI_UNPACR(
+        p_srcs::SrcA,
+        addr_mode,
+        0 /*CfgContextCntInc*/,
+        0 /*CfgContextId*/,
+        0 /*AddrCntContextId*/,
+        1 /*OvrdThreadId*/,
+        set_dvalid,
+        p_unpacr::RAREFYB_DISABLE,
+        0 /*ZeroWrite2*/,
+        0 /*AutoIncContextID*/,
+        0 /*RowSearch*/,
+        0 /*SearchCacheFlush*/,
+        1 /*Last*/);
+}
+
+constexpr std::uint32_t unpack_tilize_addr_mode_none      = 0b00000000; // No counter increment
+constexpr std::uint32_t unpack_tilize_addr_mode_ch1_y_inc = 0b01000000; // CH1_Y+=1: next row of the face
+constexpr std::uint32_t unpack_tilize_addr_mode_ch1_z_inc = 0b00010000; // CH1_Z+=1: next 16-row face slot
+
+/**
  * @brief Program the row-wise MOP shared by narrow tilize and tilize-A-with-unpack-B.
  *
  * Each replay iteration unpacks one 1x16 row into Ch1.Y of SrcA (or dest, which shares the SrcA
@@ -123,37 +154,11 @@ inline void _llk_unpack_tilize_rowwise_mop_config_()
         replay_buf_run_len,
         []
         {
-            TTI_UNPACR(
-                p_srcs::SrcA,
-                0b01000000 /*AddrMode: CH1_Y+=1*/,
-                0 /*CfgContextCntInc*/,
-                0 /*CfgContextId*/,
-                0 /*AddrCntContextId*/,
-                1 /*OvrdThreadId*/,
-                0 /*SetDatValid*/,
-                p_unpacr::RAREFYB_DISABLE,
-                0 /*ZeroWrite2*/,
-                0 /*AutoIncContextID*/,
-                0 /*RowSearch*/,
-                0 /*SearchCacheFlush*/,
-                1 /*Last*/);
+            _llk_unpack_tilize_rowwise_unpacr_<unpack_tilize_addr_mode_ch1_y_inc, 0 /*set_dvalid*/>();
             _llk_unpack_tilize_add_scratch_to_base_address_<THCON_SEC0_REG3_Base_address_ADDR32>();
             TTI_NOP;
 
-            TTI_UNPACR(
-                p_srcs::SrcA,
-                0b01000000 /*AddrMode: CH1_Y+=1*/,
-                0 /*CfgContextCntInc*/,
-                0 /*CfgContextId*/,
-                0 /*AddrCntContextId*/,
-                1 /*OvrdThreadId*/,
-                0 /*SetDatValid*/,
-                p_unpacr::RAREFYB_DISABLE,
-                0 /*ZeroWrite2*/,
-                0 /*AutoIncContextID*/,
-                0 /*RowSearch*/,
-                0 /*SearchCacheFlush*/,
-                1 /*Last*/);
+            _llk_unpack_tilize_rowwise_unpacr_<unpack_tilize_addr_mode_ch1_y_inc, 0 /*set_dvalid*/>();
             _llk_unpack_tilize_add_scratch_to_base_address_<THCON_SEC0_REG3_Base_cntx1_address_ADDR32>();
             TTI_NOP;
         });
@@ -181,16 +186,19 @@ inline void _llk_unpack_tilize_run_rowwise_mop_(const std::uint32_t num_rows)
 /**
  * @brief Initialize the unpacker for a tilize operation.
  *
- * Disables face transpose, configures the unpacker into tileize mode (throttle, shift amount,
- * per-tile X/Z dims) for the given block column dimension, decides whether 32-bit datums must be
- * unpacked to dest, and:
- *   - 8-bit formats: programs the 1x16 face x_dim per context and (for num_faces==4) the
- *     SCRATCH_SEC0_val preload used by the inline CFGSHIFTMASK. No MOP is programmed —
- *     the UNPACR sequence is issued inline by @ref _llk_unpack_tilize_.
- *   - non-8-bit narrow tiles (32x16: two 16x16 faces): programs the row-wise replay template via
+ * Disables haloize mode, writes unpack config word 0 (output format, throttle), decides whether
+ * 32-bit datums must be unpacked to dest, and:
+ *   - 8-bit formats: enables tileize mode with the block-row shift amount, programs the 1x16 face
+ *     x_dim per context and (for num_faces==4) the SCRATCH_SEC0_val preload used by the inline
+ *     CFGSHIFTMASK. No MOP is programmed; the UNPACR sequence is issued inline by @ref _llk_unpack_tilize_.
+ *   - non-8-bit narrow tiles (32x16: two 16x16 faces): leaves tileize mode off (tileize_mode = 0,
+ *     shift_amount = 0), sets SrcA x_end to one 1x16 row and the SrcA Y stride, preloads the dense
+ *     block-row pitch into SCRATCH_SEC0_val, and programs the row-wise replay template via
  *     @ref _llk_unpack_tilize_rowwise_mop_config_, used for both SrcA and direct-to-dest unpacking.
- *   - other non-8-bit formats: programs the whole-tile x_dim/z_dim descriptor state and the
- *     MOP template via @ref _llk_unpack_tilize_mop_config_ (Blackhole workaround).
+ *     Block-float source formats are rejected (asserted).
+ *   - other non-8-bit formats: enables tileize mode with the block-row shift amount, programs the
+ *     whole-tile x_dim/z_dim descriptor state and the MOP template via @ref _llk_unpack_tilize_mop_config_
+ *     (Blackhole workaround).
  *
  * @param unpack_src_format: Source data format of the operand in L1.
  * @param unpack_dst_format: Destination data format the operand is converted to.
@@ -289,12 +297,17 @@ inline void _llk_unpack_tilize_init_(
         // A narrow tile is stored as a column of 16-wide faces with a full block-row pitch.
         // CFGSHIFTMASK advances L1 by one dense block row after each 1x16 read, for both SrcA and
         // direct-to-dest unpacks.
+        // The row replay steps through dense datums only; it has no step over a block-float
+        // format's shared-exponent section.
+        LLK_ASSERT(!IS_BFP_FORMAT(unpack_src_format), "Narrow tilize does not support block-float source formats");
         config_unpacker_x_end<p_setadc::UNP_A>(1);
         cfg_reg_rmw_tensix<UNP0_ADDR_CTRL_XY_REG_1_Ystride_RMW>(canonical_unpA_y_stride(unpack_dst_format));
         _llk_unpack_tilize_rowwise_mop_config_();
 
-        TT_SETDMAREG(0, LOWER_HALFWORD(shift_amount), 0, LO_16(p_gpr_unpack::TMP0));
-        TT_SETDMAREG(0, UPPER_HALFWORD(shift_amount), 0, HI_16(p_gpr_unpack::TMP0));
+        // datum_size_in_bytes counts Tf32 as its 4-byte L1 container; SCALE_DATUM_SIZE (shift_amount) counts it as 1.
+        const std::uint32_t row_stride_16b = (block_c_dim * datum_size_in_bytes(unpack_src_format)) >> 4;
+        TT_SETDMAREG(0, LOWER_HALFWORD(row_stride_16b), 0, LO_16(p_gpr_unpack::TMP0));
+        TT_SETDMAREG(0, UPPER_HALFWORD(row_stride_16b), 0, HI_16(p_gpr_unpack::TMP0));
         TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
         TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, SCRATCH_SEC0_val_ADDR32);
     }
@@ -365,7 +378,10 @@ inline void _llk_unpack_tilize_(
     const bool unpack_to_dest =
         (unpack_source_format == DataFormat::UInt32) || (unpack_source_format == DataFormat::Int32) || (unpack_dest_format == DataFormat::Float32);
 
-    std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpack_src_format, tile_index) << (narrow_tile ? 0 : 1);
+    // A narrow column tile is FACE_C_DIM datums wide in L1. Like init's narrow row stride, it uses
+    // datum_size_in_bytes so a Tf32 source steps by its 4-byte L1 container.
+    std::uint32_t top_face_offset_address =
+        narrow_tile ? (tile_index * FACE_C_DIM * datum_size_in_bytes(unpack_src_format)) >> 4 : SCALE_DATUM_SIZE(unpack_src_format, tile_index) << 1;
 
     // 8-bit path: 2-context inline UNPACR sequence. AddrMode=0b00010001 advances BOTH
     // Ch0.Z (L1 input read) and Ch1.Z (SrcA output write) so face N lands in SrcA rows
@@ -454,117 +470,21 @@ inline void _llk_unpack_tilize_(
         // Flip to the other context for the next tile
         switch_config_context(unp_cfg_context);
     }
-    else if (narrow_tile)
-    {
-        // Unpack the two vertically stacked narrow faces into one SrcA/dest tile. Advance Ch1.Z
-        // between faces so the second face writes at offset 1; CFGSHIFTMASK advances the L1 read.
-        std::uint32_t address = base_address + top_face_offset_address;
-        LLK_ASSERT(is_valid_L1_address(address), "L1 base_address must be in valid L1 memory region");
-
-        _llk_unpack_tilize_reset_unpA_zw_counters_();
-        // Start every tile at row zero. Each tile also resets Ch1.Y after its last UNPACR, so this
-        // only guards against a preceding op that left Y elsewhere.
-        _llk_unpack_tilize_reset_unpA_y_counters_();
-        wait_for_next_context(2);
-
-        if (0 == unp_cfg_context)
-        {
-            cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;
-        }
-        else
-        {
-            cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
-        }
-        semaphore_post(semaphore::UNPACK_SYNC);
-
-        if (unpack_to_dest)
-        {
-            set_dst_write_addr(unp_cfg_context, unpack_src_format);
-            wait_for_dest_available();
-        }
-
-        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
-
-        // Top face: each replayed row advances Ch1.Y and the L1 base by one dense row.
-        _llk_unpack_tilize_run_rowwise_mop_(face_r_dim - 1);
-        TTI_UNPACR(
-            p_srcs::SrcA,
-            0b00010000 /*AddrMode: CH1_Z+=1*/,
-            0 /*CfgContextCntInc*/,
-            0 /*CfgContextId*/,
-            0 /*AddrCntContextId*/,
-            1 /*OvrdThreadId*/,
-            0 /*SetDatValid*/,
-            p_unpacr::RAREFYB_DISABLE,
-            0 /*ZeroWrite2*/,
-            0 /*AutoIncContextID*/,
-            0 /*RowSearch*/,
-            0 /*SearchCacheFlush*/,
-            1 /*Last*/);
-
-        // The last top-face row does not use the replayed base increment. Apply it here to
-        // reach row zero of the bottom face, then restart Ch1.Y in the next 16-row face slot.
-        _llk_unpack_tilize_add_scratch_to_active_base_address_();
-        TTI_NOP;
-        _llk_unpack_tilize_reset_unpA_y_counters_();
-
-        // Bottom face. The last row sets SrcA dvalid; dest unpacks complete through
-        // unpack_to_dest_tile_done instead. The two forms keep every UNPACR field a literal.
-        _llk_unpack_tilize_run_rowwise_mop_(face_r_dim - 1);
-        if (unpack_to_dest)
-        {
-            TTI_UNPACR(
-                p_srcs::SrcA,
-                0 /*AddrMode*/,
-                0 /*CfgContextCntInc*/,
-                0 /*CfgContextId*/,
-                0 /*AddrCntContextId*/,
-                1 /*OvrdThreadId*/,
-                0 /*SetDatValid*/,
-                p_unpacr::RAREFYB_DISABLE,
-                0 /*ZeroWrite2*/,
-                0 /*AutoIncContextID*/,
-                0 /*RowSearch*/,
-                0 /*SearchCacheFlush*/,
-                1 /*Last*/);
-        }
-        else
-        {
-            TTI_UNPACR(
-                p_srcs::SrcA,
-                0 /*AddrMode*/,
-                0 /*CfgContextCntInc*/,
-                0 /*CfgContextId*/,
-                0 /*AddrCntContextId*/,
-                1 /*OvrdThreadId*/,
-                1 /*SetDatValid*/,
-                p_unpacr::RAREFYB_DISABLE,
-                0 /*ZeroWrite2*/,
-                0 /*AutoIncContextID*/,
-                0 /*RowSearch*/,
-                0 /*SearchCacheFlush*/,
-                1 /*Last*/);
-            TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
-        }
-        // The bottom-face rows advanced Ch1.Y to its last row; leave it at zero for the next op.
-        _llk_unpack_tilize_reset_unpA_y_counters_();
-
-        if (unpack_to_dest)
-        {
-            unpack_to_dest_tile_done(unp_cfg_context, unpack_src_format);
-        }
-
-        t6_semaphore_get(semaphore::UNPACK_SYNC);
-        switch_config_context(unp_cfg_context);
-    }
     else
     {
-        // Regular non-8-bit path: whole-tile unpack via BH workaround configuration.
+        // Non-8-bit paths share the context handshake and the unpack-to-dest bracket; only the
+        // unpack body differs between narrow (row-wise replay) and regular (whole-tile MOP) tiles.
         std::uint32_t address = base_address + top_face_offset_address;
         LLK_ASSERT(is_valid_L1_address(address), "L1 base_address must be in valid L1 memory region");
 
         // Clear z/w start counters
-        TTI_SETADCZW(0b001, 0, 0, 0, 0, 0b1111);
+        _llk_unpack_tilize_reset_unpA_zw_counters_();
+        if (narrow_tile)
+        {
+            // Start every narrow tile at row zero. Each tile also resets Ch1.Y after its last UNPACR,
+            // so this only guards against a preceding op that left Y elsewhere.
+            _llk_unpack_tilize_reset_unpA_y_counters_();
+        }
 
         // Wait for free context
         wait_for_next_context(2);
@@ -592,8 +512,50 @@ inline void _llk_unpack_tilize_(
         // Stall unpacker until pending CFG writes from Trisc have completed
         TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 
-        // Run MOP
-        ckernel::ckernel_template::run();
+        if (narrow_tile)
+        {
+            // Unpack the two vertically stacked narrow faces into one SrcA/dest tile. Advance Ch1.Z
+            // between faces so the second face writes at offset 1; CFGSHIFTMASK advances the L1 read.
+
+            // Top face: each replayed row advances Ch1.Y and the L1 base by one dense row.
+            _llk_unpack_tilize_run_rowwise_mop_(face_r_dim - 1);
+            _llk_unpack_tilize_rowwise_unpacr_<unpack_tilize_addr_mode_ch1_z_inc, 0 /*set_dvalid*/>();
+
+            // The last top-face row does not use the replayed base increment. Apply it here to
+            // reach row zero of the bottom face, then restart Ch1.Y in the next 16-row face slot.
+            _llk_unpack_tilize_add_scratch_to_active_base_address_();
+            TTI_NOP;
+            _llk_unpack_tilize_reset_unpA_y_counters_();
+
+            // Bottom face. The last row sets SrcA dvalid; dest unpacks complete through
+            // unpack_to_dest_tile_done instead.
+            _llk_unpack_tilize_run_rowwise_mop_(face_r_dim - 1);
+            if (unpack_to_dest)
+            {
+                _llk_unpack_tilize_rowwise_unpacr_<unpack_tilize_addr_mode_none, 0 /*set_dvalid*/>();
+            }
+            else
+            {
+                _llk_unpack_tilize_rowwise_unpacr_<unpack_tilize_addr_mode_none, 1 /*set_dvalid*/>();
+                TTI_UNPACR_NOP(
+                    p_srcs::SrcB,
+                    0 /*Stream_Id*/,
+                    0 /*Msg_Clr_Cnt*/,
+                    p_unpacr_nop::SET_DVALID,
+                    0 /*Clr_to1_fmt_Ctrl*/,
+                    p_unpacr_nop::WAIT_LIKE_UNPACR,
+                    0 /*Bank_Clr_Ctrl*/,
+                    0 /*Src_ClrVal_Ctrl*/,
+                    p_unpacr_nop::UNP_ZEROSRC);
+            }
+            // The bottom-face rows advanced Ch1.Y to its last row; leave it at zero for the next op.
+            _llk_unpack_tilize_reset_unpA_y_counters_();
+        }
+        else
+        {
+            // Regular non-8-bit path: whole-tile unpack via BH workaround configuration.
+            ckernel::ckernel_template::run();
+        }
 
         if (unpack_to_dest)
         {
