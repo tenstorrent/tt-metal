@@ -244,8 +244,24 @@ def _assert_output_accurate(expected: torch.Tensor, actual: torch.Tensor, *, nam
     assert_accurate(expected, actual, name=name, pcc_threshold=0.999, nrmse_threshold=0.004)
 
 
-# Per case: (_device_inputs options, _run options, whether it runs at the production compute config). Every input and
-# output dtype pair at the small shape, and the production cases.
+_SILU_CASE = dict(batch=2, sequence=256, num_heads=16, value_dim=128)
+
+
+def _large_silu_gate() -> torch.Tensor:
+    """N(0, 20) gate draws with four entries at +100 and four at -100: silu must stay finite (assert_accurate fails on
+    a non-finite output)."""
+    generator = torch.Generator().manual_seed(7302)
+    gate = (torch.randn(2, 256, 2048, generator=generator) * 20.0).to(torch.bfloat16)
+    flat = gate.view(-1)
+    positions = torch.randperm(flat.numel(), generator=generator)[:8]
+    flat[positions[:4]] = 100.0
+    flat[positions[4:]] = -100.0
+    return gate
+
+
+# Per case: (_device_inputs options and an optional `gate` builder that replaces the seeded gate, _run options, whether
+# it runs at the production compute config). Every input and output dtype pair at the small shape, the production
+# cases, and the silu gate, with seeded and with large gate values.
 _CASES = {
     **{
         f"{input_id}-{output_id}": (dict(input_dtype=input_dtype), dict(output_dtype=output_dtype), False)
@@ -266,6 +282,14 @@ _CASES = {
         )
         for case in _PRODUCTION_CASES
     },
+    **{
+        case_id: (
+            dict(input_dtype=ttnn.float32, seed=7301, **_SILU_CASE, **gate),
+            dict(num_heads=_SILU_CASE["num_heads"], output_dtype=ttnn.bfloat16, silu_gate=True),
+            False,
+        )
+        for case_id, gate in (("silu-gate", {}), ("silu-gate-large-gate", dict(gate=_large_silu_gate)))
+    },
 }
 
 
@@ -274,7 +298,11 @@ def _case_inputs(
 ) -> tuple[tuple[torch.Tensor, ...], tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor], dict]:
     """Host and device inputs of a case, and its _run options."""
     input_options, options, production = _CASES[case]
-    host, device_inputs = _device_inputs(device, **input_options)
+    gate = input_options.get("gate")
+    host, device_inputs = _device_inputs(device, **{k: v for k, v in input_options.items() if k != "gate"})
+    if gate is not None:
+        host = (host[0], gate(), host[2])
+        device_inputs = (device_inputs[0], _to_device(host[1], device, dtype=ttnn.bfloat16), device_inputs[2])
     if production:
         options = {**options, "compute_kernel_config": _production_compute_kernel_config(device)}
     return host, device_inputs, options
@@ -314,6 +342,7 @@ def test_sigmoid_gated_rms_norm_is_accurate(device: ttnn.Device, case: str) -> N
         num_heads=num_heads,
         value_dim=hidden // num_heads,
         output_dtype=options.get("output_dtype", ttnn.float32),
+        silu_gate=options.get("silu_gate", False),
     )
     _assert_output_accurate(expected, ttnn.to_torch(_run_case(device_inputs, options)), name=case)
 
@@ -620,40 +649,12 @@ def test_sigmoid_gated_rms_norm_rejects_sharded_output(device: ttnn.Device, expe
         _run(input_tt, gate_tt, weight_tt, memory_config=sharded_config)
 
 
-_SILU_CASE = dict(batch=2, sequence=256, num_heads=16, value_dim=128)
-
-
 def _silu_reference(host, output_dtype, silu_gate=True):
     return _reference(host, output_dtype=output_dtype, silu_gate=silu_gate, **_SILU_CASE)
 
 
-def _silu_inputs(device, gate: torch.Tensor | None = None):
-    host, (input_tt, gate_tt, weight_tt) = _device_inputs(device, input_dtype=ttnn.float32, seed=7301, **_SILU_CASE)
-    if gate is not None:
-        host = (host[0], gate, host[2])
-        gate_tt = _to_device(gate, device, dtype=ttnn.bfloat16)
-    return host, (input_tt, gate_tt, weight_tt)
-
-
-def test_sigmoid_gated_rms_norm_silu_gate_is_accurate(device: ttnn.Device) -> None:
-    host, (input_tt, gate_tt, weight_tt) = _silu_inputs(device)
-    expected = _silu_reference(host, ttnn.bfloat16)
-    actual = ttnn.to_torch(_run(input_tt, gate_tt, weight_tt, num_heads=16, output_dtype=ttnn.bfloat16, silu_gate=True))
-    assert_accurate(expected, actual, name="silu_gate", pcc_threshold=0.999, nrmse_threshold=0.004)
-
-
-def test_sigmoid_gated_rms_norm_silu_gate_large_gate_is_finite(device: ttnn.Device) -> None:
-    generator = torch.Generator().manual_seed(7302)
-    gate = (torch.randn(2, 256, 2048, generator=generator) * 20.0).to(torch.bfloat16)
-    flat = gate.view(-1)
-    positions = torch.randperm(flat.numel(), generator=generator)[:8]
-    flat[positions[:4]] = 100.0
-    flat[positions[4:]] = -100.0
-    host, (input_tt, gate_tt, weight_tt) = _silu_inputs(device, gate)
-    expected = _silu_reference(host, ttnn.bfloat16)
-    actual = ttnn.to_torch(_run(input_tt, gate_tt, weight_tt, num_heads=16, output_dtype=ttnn.bfloat16, silu_gate=True))
-    assert torch.isfinite(actual.float()).all(), "silu_gate output has NaN/inf for large gate values"
-    assert_accurate(expected, actual, name="silu_gate large", pcc_threshold=0.999, nrmse_threshold=0.004)
+def _silu_inputs(device):
+    return _device_inputs(device, input_dtype=ttnn.float32, seed=7301, **_SILU_CASE)
 
 
 def test_sigmoid_gated_rms_norm_silu_gate_column_offset_matches_sliced_gate(device: ttnn.Device) -> None:
