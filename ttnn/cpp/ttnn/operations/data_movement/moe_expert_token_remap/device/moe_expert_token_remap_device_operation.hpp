@@ -7,9 +7,8 @@
 #include <variant>
 #include <optional>
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/core.hpp"
 #include "ttnn/device_operation.hpp"
@@ -40,11 +39,12 @@ struct MoeExpertTokenRemapDeviceOperation {
     using tensor_return_value_t = std::vector<ttnn::Tensor>;
 
     struct Multicore {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        // One program per coordinate: the reader bakes in the coordinate's linearized mesh index.
+        static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value,
-            const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
+            const ttnn::MeshCoordinateRangeSet& tensor_coords);
     };
 
     using program_factory_t = std::variant<Multicore>;

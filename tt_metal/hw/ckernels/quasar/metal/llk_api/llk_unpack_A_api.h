@@ -57,6 +57,9 @@ inline void llk_unpack_A_init_route(
 
     constexpr std::uint8_t bfd_id = unpack_a_bfd_id<BType, binary_reuse_dest, unpack_to_dest>();
     llk_unpack_program_bfd<bfd_id>(operand_id);
+    if constexpr (bfd_id == ckernel::trisc::BFD_ID_UNP1) {
+        llk_unpack_set_unp1_format(operand_id);
+    }
 
     if constexpr (binary_reuse_dest != EltwiseBinaryReuseDestType::NONE) {
         static_assert(unpack_to_dest == false, "unpack_to_dest is not yet supported on Quasar");
@@ -77,13 +80,15 @@ inline void llk_unpack_A_init_route(
                 transpose_of_faces == within_face_16x16_transpose,
                 "Quasar unpack unary supports only full transpose (transpose_of_faces and within_face_16x16_transpose "
                 "must match)");
-            // Route to UNP_DEST purely on the op-writer flag (no format inspection). A 16-bit
-            // operand is unpacked to DEST here too when the op writer requested it.
+            // The caller resolved the route: unpack_to_dest is true only for an operand that fits the DEST width.
             if constexpr (unpack_to_dest) {
                 // Transpose is not supported on UNP_DEST and is forced off inside the primitive. Tiny tiles land at
                 // the DEST layout the pack side reads (_llk_unpack_to_dest_tile_rows_).
                 _llk_unpack_unary_operand_to_dest_init_(bfd_id, tensor_shape);
             } else {
+                // On a 32-bit Dest, every SrcA-route MOP (copy, tiny tile, transpose) retags SrcB through unpacker 1,
+                // which may hold another operand's Float32. Each init that unpacks an operand into SrcB sets it back.
+                llk_unpack_set_unp1_format(operand_id);
                 if (transpose_of_faces && within_face_16x16_transpose) {
                     _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, true, DST_ACCUM_MODE, binary_reuse_dest>(
                         bfd_id, tensor_shape, 1);
@@ -94,18 +99,13 @@ inline void llk_unpack_A_init_route(
             }
         } else {
             if constexpr (unpack_to_dest) {
-                // The to-dest broadcast LLK takes no TensorShape: full-tile only (tt-metal #47597).
-                LLK_ASSERT(
-                    tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM &&
-                        tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM,
-                    "Unary broadcast to dest currently only supports 32x32 tiles (face_r_dim=16, 2x2 faces)");
                 static_assert(!acc_to_dest, "acc_to_dest is not supported when unpacking to dest");
                 // UNP_DEST does not widen or narrow: the operand width must match the DEST width.
                 LLK_ASSERT(
                     (static_cast<DataFormat>(unpack_dst_format[operand_id]) == DataFormat::Float32 ||
                      static_cast<DataFormat>(unpack_dst_format[operand_id]) == DataFormat::Int32) == DST_ACCUM_MODE,
                     "Quasar unpack-to-dest broadcast operand width must match the DEST width");
-                _llk_unpack_unary_broadcast_operands_to_dest_init_<BType>(bfd_id);
+                _llk_unpack_unary_broadcast_operands_to_dest_init_<BType>(bfd_id, tensor_shape);
             } else {
                 // The SrcB broadcast LLK takes the TensorShape; it asserts the shapes it does not support (COL).
                 _llk_unpack_unary_broadcast_operands_init_<BType, DST_ACCUM_MODE, acc_to_dest>(
@@ -122,16 +122,21 @@ inline void llk_unpack_A_init_route(
  * Overload matching Blackhole/Wormhole API signature `(transpose_of_faces, within_face_16x16_transpose, operand)`.
  *
  * When `binary_reuse_dest != NONE`, uses the binary path that reuses DEST, with UNP_A and default tile and face counts.
- * Otherwise, uses the unary path with or without broadcast. Without broadcast, `unpack_to_dest` selects the destination
- * regardless of the operand format. When true, `_llk_unpack_unary_operand_to_dest_init_` routes operands to DEST,
- * including operands with 16 bits per value. The caller borrows the section with tile_regs_borrow and returns it with
- * tile_regs_return after the copies finish. When false, `_llk_unpack_unary_operand_init_` targets UNP_A.
+ * Otherwise, uses the unary path with or without broadcast. Without broadcast, `unpack_to_dest` asks for the DEST
+ * route: an operand that fits the DEST width (`operand_fits_unpack_to_dest`) goes to DEST through
+ * `_llk_unpack_unary_operand_to_dest_init_`, and the caller borrows the section with tile_regs_borrow and returns it
+ * with tile_regs_return after the copies finish. Any other operand goes through UNP_A
+ * (`_llk_unpack_unary_operand_init_`). With a 32-bit DEST in a kernel that unpacks to DEST (`UnpackToDestEn`), that
+ * SrcA route also sets unpacker 1 to the operand's format, whatever the call site passes as `unpack_to_dest`, because
+ * every SrcA-route MOP (copy, tiny tile, transpose) retags SrcB through unpacker 1. The next init that unpacks an
+ * operand into SrcB sets unpacker 1 to that operand's format (@ref llk_unpack_set_unp1_format).
  *
  * @tparam BType: Broadcast type; BroadcastType::NONE selects the plain unary path
  * @tparam acc_to_dest: On the broadcast path, zero SrcA per tile so math can accumulate the broadcast into dest; must
  * match llk_math_eltwise_unary_datacopy_init. Rejected on the dest-reuse path and ignored on the plain unary path
  * @tparam binary_reuse_dest: Dest reuse mode; when not NONE, selects the dest-reuse sub-path
- * @tparam unpack_to_dest: When true, the unary / unary-broadcast primitive routes the operand through UNP_DEST
+ * @tparam unpack_to_dest: When true, the unary / unary-broadcast primitive routes an operand that fits the DEST width
+ * through UNP_DEST
  * @param transpose_of_faces: Non-zero enables transpose of 16x16 faces (unary/broadcast NONE path only)
  * @param within_face_16x16_transpose: Unused on Quasar. Kept for API compatibility with other architectures.
  * @param operand: The input operand logical dataflow buffer / CB id
@@ -199,13 +204,14 @@ inline void llk_unpack_A_route(
             _llk_unpack_unary_operand_<p_unpacr::UNP_A, binary_reuse_dest>(l1_tile_idx, tensor_shape);
         }
     } else if constexpr (unpack_to_dest) {
-        constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
-            get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
+        constexpr std::uint32_t dest_section_rows =
+            ckernel::trisc::get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>()
+            << ckernel::trisc::get_dest_tile_size_log2(ckernel::trisc::DstTileShape::Tile32x32);
         LLK_ASSERT(
-            dst_tile_index < dest_section_tiles,
-            "unpack-to-dest broadcast: dst_tile_index exceeds the DEST section capacity for this sync mode and DEST "
-            "width");
-        _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index);
+            dst_tile_index < dest_section_rows / _llk_unpack_to_dest_tile_rows_(tensor_shape),
+            "unpack-to-dest broadcast: dst_tile_index exceeds the DEST section capacity for this sync mode, DEST "
+            "width and tile shape");
+        _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index, tensor_shape);
         llk_unpack_set_srcb_dummy_valid();
     } else {
         _llk_unpack_unary_broadcast_operands_(l1_tile_idx, tensor_shape);
@@ -304,14 +310,16 @@ inline void llk_unpack_A_block_route(
             if constexpr (BType == BroadcastType::NONE) {
                 _llk_unpack_unary_operand_<p_unpacr::UNP_A, binary_reuse_dest>(l1_tile_idx, tensor_shape);
             } else if constexpr (unpack_to_dest) {
-                constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
-                    get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
+                constexpr std::uint32_t dest_section_rows =
+                    ckernel::trisc::
+                        get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>()
+                    << ckernel::trisc::get_dest_tile_size_log2(ckernel::trisc::DstTileShape::Tile32x32);
                 const std::uint32_t dst_tile_index = start_dst_tile_index + (tile_index - start_tile_index);
                 LLK_ASSERT(
-                    dst_tile_index < dest_section_tiles,
+                    dst_tile_index < dest_section_rows / _llk_unpack_to_dest_tile_rows_(tensor_shape),
                     "unpack-to-dest broadcast: start_dst_tile_index + ntiles exceeds the DEST section capacity for "
-                    "this sync mode and DEST width");
-                _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index);
+                    "this sync mode, DEST width and tile shape");
+                _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index, tensor_shape);
                 llk_unpack_set_srcb_dummy_valid();
             } else {
                 _llk_unpack_unary_broadcast_operands_(l1_tile_idx, tensor_shape);

@@ -359,7 +359,8 @@ void strided_all_gather_async_minimal_default_helper(
     std::optional<uint32_t> mm_block_ht,
     std::optional<uint32_t> mm_block_wt,
     const CoreCoord core_grid_offset,
-    const MMSignalAggregatorMode mm_signal_aggregator_mode) {
+    const MMSignalAggregatorMode mm_signal_aggregator_mode,
+    const bool transposed_input) {
     using namespace CMAKE_UNIQUE_NAMESPACE;
     namespace layout = strided_all_gather_async_layout;
     using tt::tt_metal::CBDescriptor;
@@ -569,8 +570,8 @@ void strided_all_gather_async_minimal_default_helper(
     TT_FATAL(!(output_tensor_shape[3] % TILE_WIDTH), "Output tensor width must be a multiple of TILE_WIDTH");
     uint32_t TILE_WIDTH = 32;
 
-    uint32_t input_tensor_Wt = input_tensor_shape[3] / TILE_WIDTH;
-    uint32_t input_tensor_Ht = input_tensor_shape[2] / TILE_WIDTH;
+    uint32_t input_tensor_Wt = input_tensor_shape[transposed_input ? 2 : 3] / TILE_WIDTH;
+    uint32_t input_tensor_Ht = input_tensor_shape[transposed_input ? 3 : 2] / TILE_WIDTH;
 
     uint32_t output_tensor_Wt = output_tensor_shape[3] / TILE_WIDTH;
     uint32_t output_tensor_Ht = output_tensor_shape[2] / TILE_WIDTH;
@@ -598,6 +599,9 @@ void strided_all_gather_async_minimal_default_helper(
 
     // The worker->fabric path goes through Mux V2 (dual-RISC forwarder+manager)
     writer_compute_defines["USE_MUX_V2"] = "1";
+    if (transposed_input) {
+        reader_compute_defines["TRANSPOSED_INPUT"] = "1";
+    }
 
     // KERNEL CREATION
     /* All gather fusion */

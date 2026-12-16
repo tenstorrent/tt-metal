@@ -13,10 +13,19 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
-from .common import log, run
+from .common import log
 from .model import PASS, SKIP, Check, Phase
+
+# The FRU reader is shared with the device tests, which log the same tray serials. run_diag.sh puts the repo root on
+# PYTHONPATH only when PYTHONPATH is unset, and the unit tests load this module by the suite path alone.
+_REPO_ROOT = str(Path(__file__).resolve().parents[5])
+if _REPO_ROOT not in sys.path:
+    sys.path.append(_REPO_ROOT)
+
+from tt_py_test_utils_common.bmc_fru import parse_fru_print, read_fru  # noqa: E402
 
 # Default provisioned tt-smi path (metal team deploy hosts; absent on debug units).
 DEFAULT_TT_SMI_PROVISIONED = "/opt/tt_metal_infra/provisioning/provisioning_repos/tt-smi"
@@ -73,65 +82,23 @@ def take_snapshot(tt_smi: str, out_path: Path) -> dict:
         return json.load(f)
 
 
-def parse_fru_print(text: str) -> list[dict]:
-    """Parse `ipmitool fru print` output into one {field: value} dict per FRU
-    device. Output is `Key : Value` lines; a `FRU Device Description` line
-    starts a new device block. Splitting on the first colon keeps values that
-    themselves contain colons (e.g. mfg date timestamps) intact.
-
-    Unpopulated fields ("---" placeholders on Galaxy BMCs) are dropped, which
-    also disposes of most of the repeated `* Extra` keys; a repeated key with a
-    real value keeps the last occurrence."""
-    devices: list[dict] = []
-    cur: dict | None = None
-    for line in text.splitlines():
-        if ":" not in line:
-            continue
-        key, _, value = line.partition(":")
-        key, value = key.strip(), value.strip()
-        if key == "FRU Device Description":
-            cur = {"description": value}
-            devices.append(cur)
-        elif cur is not None and key and value and value != "---":
-            cur[key] = value
-    return devices
-
-
-def collect_fru_info(phase: Phase, dry_run: bool) -> None:
-    """Capture the BMC FRU inventory (`ipmitool fru print`) into the report.
+def collect_fru_info(phase: Phase, dry_run: bool) -> str | None:
+    """Capture the BMC FRU inventory (`ipmitool fru print`) into the report; return the raw text when captured.
 
     Store-only forensics — board/product part numbers, serials, and mfg dates
     for correlating failures with specific hardware units. Never degrades the
     run status: PASS when captured, SKIP when ipmitool / sudo / the BMC is
-    unavailable (e.g. offline --input-snapshot dev runs).
+    unavailable (e.g. offline --input-snapshot dev runs). Read with bmc_fru.read_fru,
+    so TT_FRU_FILE, when set, stands in for the BMC.
     """
-    cmd = ["ipmitool", "fru", "print"]
-    if os.geteuid() != 0:
-        # -n: fail immediately rather than hang on a password prompt.
-        cmd = ["sudo", "-n"] + cmd
-    try:
-        cp = run(cmd, dry_run=dry_run, capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        phase.add(Check(name="host_fru_info", status=SKIP, details=f"ipmitool unavailable: {e!r}", ip="other"))
-        return
     if dry_run:
-        phase.add(Check(name="host_fru_info", status=SKIP, details=f"(dry) {' '.join(cmd)}", ip="other"))
-        return
-    if cp.returncode != 0:
-        first_err = ((cp.stderr or cp.stdout or "").strip().splitlines() or ["no output"])[0]
-        phase.add(
-            Check(
-                name="host_fru_info",
-                status=SKIP,
-                details=f"ipmitool fru print rc={cp.returncode}: {first_err}",
-                ip="other",
-            )
-        )
-        return
-    devices = parse_fru_print(cp.stdout)
+        phase.add(Check(name="host_fru_info", status=SKIP, details="(dry) ipmitool fru print", ip="other"))
+        return None
+    text, source = read_fru()
+    devices = parse_fru_print(text)
     if not devices:
-        phase.add(Check(name="host_fru_info", status=SKIP, details="no FRU devices parsed from output", ip="other"))
-        return
+        phase.add(Check(name="host_fru_info", status=SKIP, details=f"FRU from {source}", ip="other"))
+        return None
     # UBB board serials are the tray serials used for hardware-swap tracking —
     # surface them in the details; full field set is in data.devices.
     ubb_serials = [
@@ -149,8 +116,9 @@ def collect_fru_info(phase: Phase, dry_run: bool) -> None:
         Check(
             name="host_fru_info",
             status=PASS,
-            details=f"{len(devices)} FRU device(s) captured" + (f"; {detail_tail}" if detail_tail else ""),
+            details=f"{len(devices)} FRU device(s) from {source}" + (f"; {detail_tail}" if detail_tail else ""),
             data={"devices": devices},
             ip="other",
         )
     )
+    return text

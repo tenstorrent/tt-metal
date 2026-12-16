@@ -11,7 +11,9 @@ no device, no torch):
 
   key        = chained sha256 over BOUNDARY-token blocks of the prefix's token ids (vLLM's own scheme at 128 instead of
                64) salted with the serving signature (model / image / code / knob set): a hit never serves another
-               model's or image's state.
+               model's or image's state. The key of a prompt with picture (multimodal) items is also salted with each
+               item that starts below its end (``mm_key``: vLLM's item identifier and placeholder range), because an
+               item's positions hold one placeholder id whatever the pixels.
   entry      = one snapshot: n_tokens (the boundary = the resume position), the page ids of the prefix (shared
                read-only through the page table; vLLM's pool owns them in serving, the store pins them in the
                generator-owned path), where it lives (device tier: a snapshot pool entry = a virtual slot
@@ -190,6 +192,53 @@ def prefix_key(token_ids: Sequence[int], n_tokens: int, sig: str, boundary: int 
     if n_tokens <= 0 or n_tokens % boundary or n_tokens > len(token_ids):
         raise ValueError(f"prefix key needs a positive multiple of {boundary} tokens within the prompt ({n_tokens})")
     return prefix_hashes(token_ids[:n_tokens], sig, boundary, fast)[-1]
+
+
+# ------------------------------------------------------------------------------------------- multimodal keys
+def mm_key_items(items) -> Optional[tuple]:
+    """A request's multimodal items as its keys carry them: ``(identifier, offset, length)`` per item, sorted by
+    offset (vLLM's ``mm_features``: the identifier is the item's content hash, or the uuid the client gave the item,
+    which is trusted as given; offset / length the item's placeholder range). ``()`` for a request without items.
+    None when an item cannot be keyed (no identifier or no placeholder range): the state of such a request is never
+    snapshotted or attached."""
+    out = []
+    for it in items or ():
+        ident, off, length = it[0], it[1], it[2]
+        if not ident or off is None or length is None:
+            return None
+        out.append((str(ident), int(off), int(length)))
+    return tuple(sorted(out, key=lambda t: t[1]))
+
+
+def _mm_salt(items: tuple) -> bytes:
+    """the salt bytes of ``items``: each identifier length-prefixed (a client uuid may hold any character)"""
+    return b"".join(f"|{len(ident)}:{ident}@{off}+{length}".encode() for ident, off, length in items)
+
+
+def mm_key(key: str, items: tuple, n_tokens: int) -> str:
+    """The key of a prefix whose state can depend on multimodal items: the token-id key ``key`` of its first
+    ``n_tokens`` (an image's positions hold the same placeholder id for every image) salted with each item that starts
+    below n_tokens (its identifier and placeholder range). A prefix that ends at or before the first item's offset
+    keeps the token-id key: its state saw no image, so it serves text and image requests alike."""
+    sel = tuple(sorted((t for t in items if t[1] < int(n_tokens)), key=lambda t: t[1]))
+    if not sel:
+        return key
+    return hashlib.sha256(key.encode() + b"|mm" + _mm_salt(sel)).hexdigest()
+
+
+def mm_hashes(hashes: Sequence[str], items: tuple, boundary: int = BOUNDARY) -> list[str]:
+    """``hashes`` (prefix_hashes: the key of the first (j + 1) * boundary tokens) with each block's key salted as
+    ``mm_key`` salts it: the lookup keys of a prompt with multimodal items (each item's salt is built once).
+    ``items``: sorted by offset, as ``mm_key_items`` returns them (sorted again here if they are not)."""
+    items = tuple(sorted(items, key=lambda t: t[1]))
+    out, k, salt = [], 0, b""
+    for j, h in enumerate(hashes):
+        n = (j + 1) * int(boundary)
+        while k < len(items) and items[k][1] < n:
+            salt += _mm_salt(items[k : k + 1])
+            k += 1
+        out.append(h if not k else hashlib.sha256(h.encode() + b"|mm" + salt).hexdigest())
+    return out
 
 
 # ------------------------------------------------------------------------------------------------------ store

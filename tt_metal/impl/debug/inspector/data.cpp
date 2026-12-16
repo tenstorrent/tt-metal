@@ -19,7 +19,7 @@
 #include "device/device_manager.hpp"
 #include "impl/kernels/kernel.hpp"
 #include <llrt/tt_cluster.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 
 #include <fmt/format.h>
 

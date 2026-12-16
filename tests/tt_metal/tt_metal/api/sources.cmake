@@ -48,6 +48,7 @@ set(UNIT_TESTS_API_SOURCES
     test_filesystem_utils.cpp
     test_simulator_target_devices.cpp
     test_tt_memory.cpp
+    test_elf_host_shared_object.cpp
     test_graph_tracking.cpp
     test_cb_statistics.cpp
     test_buffer_region.cpp
@@ -68,6 +69,7 @@ set(UNIT_TESTS_API_SOURCES
     test_host_buffer.cpp
     test_host_write_dma.cpp
     test_kernel_compile_cache.cpp
+    test_kernel_cores.cpp
     test_kernel_creation.cpp
     test_offline_kernel_compile.cpp
     test_memory_pin.cpp

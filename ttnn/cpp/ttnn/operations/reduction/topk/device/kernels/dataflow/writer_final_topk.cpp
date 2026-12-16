@@ -9,33 +9,23 @@
 #ifdef TOPK_PREFETCHER_SIGNAL_ADDR
 #include "api/dataflow/tensor_prefetcher_signal.h"
 #endif
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    // Runtime args
-    const uint32_t dst_addr0 = get_arg_val<uint32_t>(0);  // DRAM address for TopK values output tensor
-    const uint32_t dst_addr1 = get_arg_val<uint32_t>(1);  // DRAM address for TopK indices output tensor
-
     // Compile time args
-    constexpr uint32_t values_dfb_index = get_compile_time_arg_val(0);      // Final values circular buffer
-    constexpr uint32_t output_ind_dfb_index = get_compile_time_arg_val(1);  // Final indices circular buffer
-    constexpr uint32_t Ht = get_compile_time_arg_val(2);
-    constexpr uint32_t Kt = get_compile_time_arg_val(3);
-
-    // DRAM tensor accessor configuration for output writing
-    constexpr auto interleaved_accessor0_args = TensorAccessorArgs<4>();
-    constexpr auto interleaved_accessor1_args =
-        TensorAccessorArgs<decltype(interleaved_accessor0_args)::next_compile_time_args_offset()>();
+    constexpr uint32_t Ht = get_arg(args::Ht);
+    constexpr uint32_t Kt = get_arg(args::Kt);
 
     // Memory transfer configuration
     constexpr uint32_t onetile = 1;
 
-    // Initialize DRAM tensor accessors for interleaved output format
-    const auto interleaved_accessor0 = TensorAccessor(interleaved_accessor0_args, dst_addr0);
-    const auto interleaved_accessor1 = TensorAccessor(interleaved_accessor1_args, dst_addr1);
+    // DRAM tensor accessors for interleaved output format
+    const auto interleaved_accessor0 = TensorAccessor(tensor::values);
+    const auto interleaved_accessor1 = TensorAccessor(tensor::indices);
 
     const Noc noc;
-    DataflowBuffer values_dfb(values_dfb_index);
-    DataflowBuffer indices_dfb(output_ind_dfb_index);
+    DataflowBuffer values_dfb(dfb::values);
+    DataflowBuffer indices_dfb(dfb::indices);
     const uint32_t tile_bytes_val = values_dfb.get_entry_size();
     const uint32_t tile_bytes_idx = indices_dfb.get_entry_size();
 

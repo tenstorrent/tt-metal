@@ -132,7 +132,7 @@ int main() {
     std::vector<uint32_t> b_data = create_constant_vector_of_bfloat16(tile_size_bytes, val_to_add);
 
     // Write its own tile of `a` to each device, in row-major order of the mesh, and the same tile of `b` to all of them
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const size_t words_per_device = tile_size_bytes / sizeof(uint32_t);
     size_t offset = 0;
     for (const auto& coord : device_range) {

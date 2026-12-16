@@ -133,23 +133,49 @@ class ExpertGateUpUnion(_BankStreamOp):
         extra_writer_rt,
         extra_reader_rt=None,
         pred_p=0,
+        split=False,
     ):
         """(program, io) for the fused program (dflash/moe_fused.py). pred_p > 0 (MOE_PRED): a CB (index 6) for the
-        prefetched columns of pred_p experts."""
+        prefetched columns of pred_p experts. split: w_stream is an exact MXFP4 split stream with a rounded part
+        (GPT_OSS_DECODE_SPLIT_RANKS, fused_decode/mxfp4_split.py): the union entries the router marks exact
+        (MOE_EXACT_TOP1: per row its top-1 expert, as one-user decode; an expert that is one row's top-1 and another
+        row's rank 2..4 has an exact and a rounded entry, kernels/router_topk.hpp union_ids_exact) read their exact
+        parts, the others the rounded part (UNION_SPLIT; with pred_p, the predictions' exact parts are prefetched, CBs 6
+        and 8)."""
+        from . import mxfp4_split as ms
+
         M = self.rows
-        cb_x, cb_w, cb_idx, cb_scr, cb_sc, cb_id, cb_act = 0, 1, 2, 3, 4, 5, 16
+        cb_x, cb_w, cb_idx, cb_scr, cb_sc, cb_id, cb_act, cb_w2 = 0, 1, 2, 3, 4, 5, 16, 7
         tiny = TINY_BYTES * M
+        if split:
+            part4, part2 = self.kt * ms.BFP4_BYTES, self.kx * ms.BFP2_BYTES
+            seg = 2 * part4 + part2  # [BFP4 part][BFP2 part][rounded BFP4 part] per column
+            s4, s2 = ms.gate_up_sequences(self.kx)
+            meta4, meta2 = ms.metadata_words(s4), ms.metadata_words(s2)
+            col_bytes, expert_stride = seg, 2 * self.P * seg
+        else:
+            col_bytes, expert_stride = self.col_bytes, self.expert_stride
         cbs = [
             self._cb(cb_x, ttnn.bfloat16, tiny, self.kt, tiny=True, rows=M),
-            self._cb(cb_w, self.weight_dtype, self.tile_bytes, 3 * self.kt),
+            # split: the compressed custom_mm sets the weight formats per tile; the CB format is a placeholder
+            (
+                self._cb(cb_w, ttnn.bfloat8_b, part4, 3)
+                if split
+                else self._cb(cb_w, self.weight_dtype, self.tile_bytes, 3 * self.kt)
+            ),
             self._cb(cb_idx, ttnn.uint16, 256, 1),
             self._cb(cb_scr, ttnn.bfloat16, 128 + 64 * M + 32, 1),
             self._cb(cb_sc, ttnn.bfloat16, tiny, self.max_experts, tiny=True, rows=M),
             self._cb(cb_id, self.weight_dtype, self.tile_bytes, 1),
             self._cb(cb_act, ttnn.bfloat16, tiny, 4, tiny=True, rows=M),
         ]
-        if pred_p:  # MOE_PRED: the predicted experts' prefetched columns
+        if pred_p and split:  # MOE_PRED: the predicted experts' exact parts, a page per column (BFP4 -> 6, BFP2 -> 8)
+            cbs.insert(0, self._cb(6, ttnn.bfloat8_b, part4, pred_p * 2 * self.pairs))
+            cbs.append(self._cb(8, ttnn.bfloat8_b, part2, pred_p * 2 * self.pairs))
+        elif pred_p:  # MOE_PRED: the predicted experts' prefetched columns
             cbs.insert(0, self._cb(6, self.weight_dtype, self.tile_bytes, pred_p * 2 * self.pairs * self.kt))
+        if split:
+            cbs.append(self._cb(cb_w2, ttnn.bfloat8_b, part2, 3))
         ident = bfp4_identity(self.mesh_device, self.weight_dtype)
         reader_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
@@ -158,7 +184,7 @@ class ExpertGateUpUnion(_BankStreamOp):
                 union.buffer_address(),
                 bank,
                 vc,
-                r * 2 * self.pairs * self.col_bytes,
+                r * 2 * self.pairs * col_bytes,
             ] + list(extra_reader_rt or [])
             writer_rt[core.x][core.y] = [
                 x.buffer_address(),
@@ -168,7 +194,11 @@ class ExpertGateUpUnion(_BankStreamOp):
                 union.buffer_address(),
                 ident.buffer_address(),
             ] + list(extra_writer_rt or [])
-        reader_ct = [cb_w, cb_idx, self.kt, 2 * self.pairs, self.expert_stride, self.tile_bytes]
+        if split:
+            reader_ct = [cb_w, cb_w2, cb_idx, 2 * self.pairs, expert_stride, part4, part2]
+            reader_ct += [ms.page_bytes(part4), ms.page_bytes(part2), seg]
+        else:
+            reader_ct = [cb_w, cb_idx, self.kt, 2 * self.pairs, self.expert_stride, self.tile_bytes]
         reader_ct += ttnn.TensorAccessorArgs(union).get_compile_time_args()
         act_page = self.inter_pad // TILE * tiny
         writer_ct = [cb_x, cb_act, self.kx, NBIAS, self.pairs, M, act_page, cb_sc, cb_id, cb_scr, self.tile_bytes]
@@ -177,6 +207,8 @@ class ExpertGateUpUnion(_BankStreamOp):
         compute_ct = [cb_x, cb_w, cb_act, self.kt, self.pairs]
         compute_ct += [_f32_bits(v) for v in (self.limit, -self.limit, -3.0e38, self.alpha, 1.0 / self.alpha, 1.0)]
         compute_ct += [cb_sc, cb_id]
+        if split:
+            compute_ct += [cb_w2, len(s4), len(s2), len(meta4), len(meta2)] + meta4 + meta2
         program = self._program(
             "gate_up_union",
             cbs,
@@ -186,7 +218,12 @@ class ExpertGateUpUnion(_BankStreamOp):
             writer_rt,
             compute_ct,
             "gate_up_union",
-            defines=[("ROWS", str(M))] + ([("DENSE_SILU", "1")] if self.dense_silu else []) + list(extra_defines or []),
+            defines=[("ROWS", str(M))]
+            + ([("DENSE_SILU", "1")] if self.dense_silu else [])
+            + ([("UNION_SPLIT", "1")] if split else [])
+            + ([("MOE_PRED_CB2", "8")] if split and pred_p else [])
+            + list(extra_defines or []),
+            reader="gate_up_union_split" if split else None,
         )
         return program, [w_stream, x, union, weights, ident, act]
 
@@ -281,25 +318,48 @@ class ExpertDownUnion(_BankStreamOp):
         notify_args,
         extra_reader_rt=None,
         pred_p=0,
+        split=False,
     ):
         """(program, io) for the fused program. notify_args: the writers' sender notification [1, x, y, semaphore id]
         (the fused program's boundary sender). pred_p > 0 (MOE_PRED): a CB (index 6) for the prefetched columns of
-        pred_p experts."""
+        pred_p experts. split: w_stream is the balanced split down layout (experts/weights.py load_decode_down_bal_split,
+        balanced only): the router's top-1 experts read their exact parts, the others the rounded part (UNION_SPLIT)."""
+        from . import mxfp4_split as ms
+
+        assert not split or self.balanced, "the split down streams come in the balanced layout"
         M = self.rows
         assert act.shape[-1] == TILE * M, "act_buffer's one page per tile layout"
-        cb_in0, cb_w, cb_idx, cb_scr, cb_out = 0, 1, 2, 3, 16
+        cb_in0, cb_w, cb_idx, cb_scr, cb_out, cb_w2 = 0, 1, 2, 3, 16, 7
         tiny = TINY_BYTES * M
         block = self.cols * self.seg_tiles
+        if split:
+            seg_k = self.seg_tiles - 1  # K tiles before the bias tile
+            part4, part2 = self.seg_tiles * ms.BFP4_BYTES, seg_k * ms.BFP2_BYTES
+            seg = 2 * part4 + part2
+            s4, s2 = ms.down_sequences(seg_k, 1)
+            meta4, meta2 = ms.metadata_words(s4), ms.metadata_words(s2)
+            seg_bytes, expert_stride = seg, self.C * seg
+        else:
+            seg_bytes, expert_stride = self.seg_bytes, self.expert_stride
         cbs = [
             # a ring of 4 activation slots
             self._cb(cb_in0, ttnn.bfloat16, tiny, min(4, self.max_experts) * self.seg_tiles, tiny=True, rows=M),
-            self._cb(cb_w, self.weight_dtype, self.tile_bytes, self.num_buffers * block),
+            (
+                self._cb(cb_w, ttnn.bfloat8_b, part4, 3)
+                if split
+                else self._cb(cb_w, self.weight_dtype, self.tile_bytes, self.num_buffers * block)
+            ),
             self._cb(cb_idx, ttnn.uint16, 256, 1),
             self._cb(cb_scr, ttnn.bfloat16, 128 + 64 * M + 128, 1),
             self._cb(cb_out, ttnn.bfloat16, tiny, 4, tiny=True, rows=M),
         ]
-        if pred_p:  # MOE_PRED: the predicted experts' prefetched blocks
+        if pred_p and split:  # MOE_PRED: the predicted experts' exact parts, a page per column (BFP4 -> 6, BFP2 -> 8)
+            cbs.insert(0, self._cb(6, ttnn.bfloat8_b, part4, pred_p * self.cols))
+            cbs.append(self._cb(8, ttnn.bfloat8_b, part2, pred_p * self.cols))
+        elif pred_p:  # MOE_PRED: the predicted experts' prefetched blocks
             cbs.insert(0, self._cb(6, self.weight_dtype, self.tile_bytes, pred_p * block))
+        if split:
+            cbs.append(self._cb(cb_w2, ttnn.bfloat8_b, part2, 3))
         reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
             if self.balanced:  # (slot in the bank, columns, first output column) of this core
@@ -311,7 +371,7 @@ class ExpertDownUnion(_BankStreamOp):
                 union.buffer_address(),
                 bank,
                 vc,
-                slot * self.seg_bytes,
+                slot * seg_bytes,
             ] + list(extra_reader_rt or [])
             writer_rt[core.x][core.y] = [
                 act.buffer_address(),
@@ -324,8 +384,12 @@ class ExpertDownUnion(_BankStreamOp):
                 reader_rt[core.x][core.y] = list(reader_rt[core.x][core.y]) + [ncols]
                 writer_rt[core.x][core.y] = list(writer_rt[core.x][core.y]) + [ncols]
                 compute_rt[core.x][core.y] = [ncols]
-        reader_ct = [cb_w, cb_idx, self.seg_tiles, self.cols, self.expert_stride, self.tile_bytes, self.page_bytes]
-        reader_ct.append(self.num_buffers)
+        if split:
+            reader_ct = [cb_w, cb_w2, cb_idx, expert_stride, part4, part2]
+            reader_ct += [ms.page_bytes(part4), ms.page_bytes(part2), seg]
+        else:
+            reader_ct = [cb_w, cb_idx, self.seg_tiles, self.cols, self.expert_stride, self.tile_bytes, self.page_bytes]
+            reader_ct.append(self.num_buffers)
         reader_ct += ttnn.TensorAccessorArgs(union).get_compile_time_args()
         act_page = self.inter_pad // TILE * tiny
         writer_ct = [cb_in0, cb_out, cb_scr, self.seg_tiles, M, NBIAS, self.cols, self.hidden // TILE, act_page]
@@ -333,6 +397,8 @@ class ExpertDownUnion(_BankStreamOp):
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         writer_ct += notify_args
         compute_ct = [cb_in0, cb_w, cb_out, self.seg_tiles, self.cols]
+        if split:
+            compute_ct += [cb_w2, len(s4), len(s2), len(meta4), len(meta2)] + meta4 + meta2
         program = self._program(
             "down_union",
             cbs,
@@ -343,7 +409,10 @@ class ExpertDownUnion(_BankStreamOp):
             compute_ct,
             "down_union",
             compute_rt=compute_rt if self.balanced else None,
+            reader="down_union_split" if split else None,
             defines=list(extra_defines)
+            + ([("UNION_SPLIT", "1")] if split else [])
+            + ([("MOE_PRED_CB2", "8")] if split and pred_p else [])
             + (
                 [
                     ("D_NCOLS_ARG", str(5 + len(extra_reader_rt or []))),

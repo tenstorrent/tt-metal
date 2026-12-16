@@ -14,9 +14,11 @@
 #include <limits>
 
 #include "api/core_local_mem.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "ttnn/operations/data_movement/reshape_view/codegen/kernels/riscv_copy.h"
 #include "ttnn/operations/data_movement/reshape_view/device/hostdevcommon/common.hpp"
@@ -32,33 +34,32 @@ FORCE_INLINE uint32_t copy_segment(Noc noc, uint32_t dst, uint32_t src, uint32_t
         tt::data_movement::common::tt_memmove<false, true, false, tile_bytes>(noc, dst, src, bytes);
         return last_store;
     }
+#if defined(ARCH_QUASAR)
+    // Uncached stores land in L1 for the NoC write of the tile; cached ones would wait in the RISC cache.
+    return codegen_kernels::riscv_copy_elements(dst + MEM_L1_UNCACHED_BASE, src, bytes);
+#else
     return codegen_kernels::riscv_copy_elements(dst, src, bytes);
+#endif
 }
 
 void kernel_main() {
-    const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t start_row = get_arg_val<uint32_t>(0);
-    const uint32_t end_row = get_arg_val<uint32_t>(1);
+    const uint32_t start_row = get_arg(args::start_row);
+    const uint32_t end_row = get_arg(args::end_row);
 
-    constexpr uint32_t tile_bytes = get_named_compile_time_arg_val("tile_bytes");
-    constexpr uint32_t max_entries = get_named_compile_time_arg_val("max_entries");
-    constexpr uint32_t element_bytes = get_named_compile_time_arg_val("element_bytes");
-    constexpr uint32_t map_cb = get_named_compile_time_arg_val("map_cb");
-    constexpr uint32_t input_cb = get_named_compile_time_arg_val("input_cb");
-    constexpr uint32_t output_cb = get_named_compile_time_arg_val("output_cb");
-    constexpr bool sliced = get_named_compile_time_arg_val("sliced") != 0;
-    constexpr auto output_args = TensorAccessorArgs<0>();
+    constexpr uint32_t tile_bytes = get_arg(args::tile_bytes);
+    constexpr uint32_t max_entries = get_arg(args::max_entries);
+    constexpr uint32_t element_bytes = get_arg(args::element_bytes);
+    constexpr bool sliced = get_arg(args::sliced) != 0;
     constexpr uint32_t first_entry = sliced ? 1 : 0;
     static_assert(max_entries >= first_entry, "sliced map rows lead with a header entry");
 
-    const auto output_accessor = TensorAccessor(output_args, output_addr);
+    const auto output_accessor = TensorAccessor(tensor::output);
     Noc noc;
-    CircularBuffer output_scratch(output_cb);
-    CircularBuffer map_buffer(map_cb);
-    CircularBuffer input_buffer(input_cb);
-    // Private scratch that is never pushed, so the write pointer stays at the buffer base.
-    const uint32_t output_l1 = output_scratch.get_write_ptr();
-    const CoreLocalMem<uint8_t> output_mem(output_l1);
+    Scratchpad<uint8_t> output_scratch(scratch::output);
+    DataflowBuffer map_buffer(dfb::map);
+    DataflowBuffer input_buffer(dfb::input);
+    const CoreLocalMem<uint8_t> output_mem = output_scratch.local_mem();
+    const uint32_t output_l1 = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(output_mem));
 
     // The last input tile stays at the front across rows; have_input says one is held.
     bool have_input = false;
@@ -69,7 +70,7 @@ void kernel_main() {
 
         map_buffer.wait_front(1);
         // wait_front does not invalidate. With the Blackhole L1 data cache enabled, the RISC loads below could hit
-        // lines cached from this CB slot's previous contents instead of the reader's NoC write.
+        // lines cached from this DFB entry's previous contents instead of the reader's NoC write.
         invalidate_l1_cache();
         CoreLocalMem<volatile SegmentMapData> segments(map_buffer.get_read_ptr());
         uint32_t output_page = row;

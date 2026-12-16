@@ -8,7 +8,7 @@
 #include <memory>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/topology_solver.hpp>
+#include "tt_metal/fabric/topology_solver.hpp"
 
 namespace tt::tt_fabric::detail {
 

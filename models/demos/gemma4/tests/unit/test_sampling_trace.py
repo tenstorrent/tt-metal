@@ -5,8 +5,8 @@ tokens as the eager sampler.
 
 Greedy over several steps of fresh logits (the force-argmax gather and the top-k form; #48037 corrupted from the
 second replay), a fixed request seed (eager by contract: the seed tensor is rewritten every token, so the trace is
-never taken), and an unseeded sampled request whose replays stay inside the top-k set and keep drawing (the device
-PRNG advances under replay).
+never taken), and an unseeded sampled request on the Gemma 4 sampler (``_Gemma4HostSeedManager``: a host seed every
+drawing step, so it samples eagerly, every device replica draws the same token and the draws keep changing).
 
     pytest -k "1x4" models/demos/gemma4/tests/unit/test_sampling_trace.py
 """
@@ -20,7 +20,7 @@ import ttnn
 from models.common.sampling.generator import SamplingGenerator, SamplingParams, format_sampling_params
 from models.common.utility_functions import is_blackhole
 from models.demos.gemma4.tt.generator import Gemma4Generator
-from models.demos.gemma4.tt.model import SAMPLING_TRACE_ENV, _compute_per_device_vocab
+from models.demos.gemma4.tt.model import SAMPLING_TRACE_ENV, _compute_per_device_vocab, _Gemma4SamplingGenerator
 from models.tt_transformers.tt.ccl import TT_CCL
 
 from ...config import MeshConfig, ModeConfig
@@ -116,10 +116,11 @@ def test_sampling_trace_greedy_matches_eager(mesh_device, device_params, reset_s
 )
 @parametrize_mesh_with_fabric(mesh_shapes=[(1, 4)])
 def test_sampling_trace_seeded_and_unseeded(mesh_device, device_params, reset_seeds):
-    """A fixed seed: trace call == eager call (both eager, no trace captured); unseeded top-k: replays stay in the
-    top-k set and the draws keep changing."""
+    """The Gemma 4 sampler. A fixed seed: trace call == eager call (both eager, no trace captured). Unseeded top-k:
+    a host seed every drawing step, so no trace is captured, every device replica holds the same tokens (the next
+    decode step embeds each replica's own copy) and the draws stay in the top-k set and keep changing."""
     args = _args(mesh_device, allow_force_argmax=True)
-    sampling = SamplingGenerator(args=args, mesh_device=mesh_device, tt_ccl=TT_CCL(mesh_device))
+    sampling = _Gemma4SamplingGenerator(args=args, mesh_device=mesh_device, tt_ccl=TT_CCL(mesh_device))
     top_k, num_hot = 4, 8
     per_device = args.padded_vocab_size // 4
     hot = [(i % 4) * per_device + 100 + i for i in range(num_hot)]
@@ -146,16 +147,24 @@ def test_sampling_trace_seeded_and_unseeded(mesh_device, device_params, reset_se
         assert torch.equal(eager, traced)
         assert set(eager.tolist()) <= set(hot[:top_k])
     assert all(slot["id"] is None for slot in sampling._trace_states.values()), "a seeded request took the trace"
-    # unseeded: device-advanced randomness under replay
+    # unseeded: a host seed every drawing step (eager), the same tokens on every device replica
     sampling.seed_manager.reset_seed(None, list(range(ROWS)))
     draws = []
-    for _ in range(8):
+    for step in range(8):
         sampling.seed_manager.get_new_values()
-        draws.append(_tokens(sampling.sample(logits_tt, enable_trace=True)[0]))
-    assert any(slot["id"] is not None for slot in sampling._trace_states.values()), "no sampling trace was captured"
+        tt_tokens = sampling.sample(logits_tt, enable_trace=True)[0]
+        replicas = [ttnn.to_torch(t).reshape(-1)[:ROWS].to(torch.int64) for t in ttnn.get_device_tensors(tt_tokens)]
+        for i, replica in enumerate(replicas[1:], start=1):
+            assert torch.equal(replica, replicas[0]), f"step {step}: device {i} drew other tokens than device 0"
+        draws.append(replicas[0])
+    assert all(
+        slot["id"] is None for slot in sampling._trace_states.values()
+    ), "an unseeded drawing step took the trace"
     for d in draws:
-        assert set(d.tolist()) <= set(hot[:top_k]), f"replay drew outside the top-{top_k} set: {d.tolist()}"
-    assert len({tuple(d.tolist()) for d in draws}) > 1, "every replay drew the same tokens (PRNG did not advance)"
+        assert set(d.tolist()) <= set(hot[:top_k]), f"drew outside the top-{top_k} set: {d.tolist()}"
+    assert (
+        len({tuple(d.tolist()) for d in draws}) > 1
+    ), "every step drew the same tokens (the host seeds did not change)"
     sampling.reset_trace()
 
 

@@ -13,7 +13,7 @@
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
@@ -65,11 +65,13 @@ ProgramDescriptor build_chip_program(
     const AllToAllMatmulInputs& tensor_args,
     std::vector<Tensor>& outputs,
     const ttnn::MeshCoordinate& coord) {
+    const uint32_t num_dataflow_buffers =
+        tt::tt_metal::experimental::get_device_properties(*tensor_args.input.device()).num_dataflow_buffers();
     TT_FATAL(
-        cb::ROPE_STAGE < hal::get_num_dataflow_buffers(),
+        cb::ROPE_STAGE < num_dataflow_buffers,
         "all_to_all_matmul: circular-buffer id {} exceeds the {} circular buffers of this architecture",
         cb::ROPE_STAGE,
-        hal::get_num_dataflow_buffers());
+        num_dataflow_buffers);
 
     const Tensor& input = tensor_args.input;
     const Tensor& weight = tensor_args.weight;
@@ -77,7 +79,11 @@ ProgramDescriptor build_chip_program(
     auto* mesh_device = input.device();
 
     const MeshTopology& topology = mesh_topology(
-        mesh_device, attrs.cluster_axis, attrs.num_links, attrs.topology == tt::tt_fabric::Topology::Ring);
+        mesh_device,
+        attrs.cluster_axis,
+        attrs.num_links,
+        attrs.topology == tt::tt_fabric::Topology::Ring,
+        attrs.core_grid);
     const PlanInputs inputs = plan_inputs_of(attrs, topology, input, weight);
     const Plan& plan = solve_plan(topology, inputs);
     const MeshSemaphoreAddrs res = forward_semaphore_addrs(attrs.semaphore_addresses, plan);
@@ -181,14 +187,14 @@ ProgramDescriptor build_chip_program(
         ct[reader_ct::MQ_T_FULL] = plan.Mq_t_full;
         ct[reader_ct::CAP_TILES] = landing_tiles;
     }
-    TensorAccessorArgs(*input.buffer()).append_to(reader.compile_time_args);
-    TensorAccessorArgs(*weight.buffer()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(input.mesh_tensor()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(weight.mesh_tensor()).append_to(reader.compile_time_args);
     TensorAccessorArgs(qstem ? *rope_buffer : *input.buffer()).append_to(reader.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
         common.reserve(reader_common::ARRIVAL_BASE + plan.slots_per_core_max);
-        common.push_back(input.buffer());    // IN_ADDR
-        common.push_back(weight.buffer());   // W_ADDR
+        common.push_back(input.mesh_tensor());   // IN_ADDR
+        common.push_back(weight.mesh_tensor());  // W_ADDR
         common.push_back(chip.q);            // MY_Q
         if (qstem) {
             common.push_back(rope_buffer);  // ROPE_ADDR
@@ -246,8 +252,8 @@ ProgramDescriptor build_chip_program(
         ct[writer_ct::ROW_BLOCKS] = plan.row_blocks;
         ct[writer_ct::MQ_T_FULL] = plan.Mq_t_full;
     }
-    TensorAccessorArgs(*output.buffer()).append_to(writer.compile_time_args);
-    writer.emplace_common_runtime_args({output.buffer()});
+    TensorAccessorArgs(output.mesh_tensor()).append_to(writer.compile_time_args);
+    writer.emplace_common_runtime_args({output.mesh_tensor()});
     writer.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = kComputeWriterNoc};
     TT_FATAL(
         writer.common_runtime_args.size() == writer_common::COUNT,
@@ -340,8 +346,8 @@ ProgramDescriptor build_chip_program(
         ct[port_reader_ct::ROW_BLOCKS] = plan.row_blocks;
         ct[port_reader_ct::MQ_T_FULL] = plan.Mq_t_full;
     }
-    TensorAccessorArgs(*input.buffer()).append_to(port_reader.compile_time_args);
-    port_reader.emplace_common_runtime_args({input.buffer()});
+    TensorAccessorArgs(input.mesh_tensor()).append_to(port_reader.compile_time_args);
+    port_reader.emplace_common_runtime_args({input.mesh_tensor()});
     port_reader.config =
         DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = kPortReaderNoc};
     TT_FATAL(
