@@ -408,6 +408,7 @@ static void log_dram_bank_result_table(const DramGalaxySummary& s) {
                 if (no_color != NULL && no_color[0] != '\0') {
                     row += make_center_cell(chip.banks[bank].pass ? "OK" : "NO", bank_col_width) + "|";
                 } else {
+                    // TODO: rework make_center_cell to support coloring
                     row += chip.banks[bank].pass ? " \033[32mOK\033[39m |" : " \033[31mNO\033[39m |";
                 }
             } else {
