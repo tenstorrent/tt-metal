@@ -1,6 +1,7 @@
 # DeepSeek V4.1 Flash prefill on one Blackhole Galaxy
 
 See the [GLM-5.3 probe comparison](probes.md) for 100K and 1M estimates across all layouts.
+See [Frozen residuals](calibration.md) for measured DJ gaps and sampling limits.
 
 **Replicated KV reads can reverse the baseline ranking.** The
 [implementation sensitivities](scaling.md) put TP1 ahead for 5,120 tokens
