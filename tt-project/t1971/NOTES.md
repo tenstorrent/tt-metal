@@ -410,3 +410,24 @@ State 09:18 PST 12-16 (run 7971, 2 compactions):
   (`read/<arm>/judge-<arm>.txt`, `read/secs-j8.txt`), look at sheets under
   /home/smarton/fasth3/private/web-default-forwards/, post 'ROWS web default forwards' (due 11:45 PST); then the
   per-job rows of j5, j9, j4, j10, j11, j12, the table and VERDICT lines for cells with both orders and passing lines.
+
+## State 09:46 PST 12-16 (run 7971, hand-off waiting)
+
+- Look of fl5 / st5 / tx5 (job 076, subagent, frames under data/t1971/look/): pass on every seed (fl5 seed 44
+  borderline). Nothing swims or warps. The fl5 on arm lights lamps that brighten and fade on seeds 42 and 44 (the off
+  arm lights lamps on seed 42 too, fewer and shorter): a different take, which is what the background ratio 2.08 / 2.53
+  counts. The flicker misses are not visible. fl5's start and last pictures carry a vertical seam near the left edge
+  that both arms keep. fl5 stays a MISS by the written background line; more seeds would settle it (follow-up).
+- Notes posted 09:41 PST: note-j2.txt (st10, tx10: both orders, small misses by the letter, no VERDICT from me),
+  note-j3.txt (fl5, st5, tx5: off first only).
+- Chain t1971-c4 (run 7971): j5 try 1 = job 105, exit 0 at 09:43 PST (fl10p4, st10p4, tx10p4 off, on). Then j9
+  (due 10:00), j8 forwards (due 11:30, behind task 1982's 10:45), j4, j10, j11, j12. Readers t1971-after-rest3
+  (every job but j8: read/<cell>/judge-<cell>.txt, read/secs-<job>.txt) and t1971-after-fw2 (j8: read/w62a, read/w42a,
+  read/secs-j8.txt, sheets and 2x crops under /home/smarton/fasth3/private/web-default-forwards/<arm>/).
+- o1045 progress recorded 09:44 PST (again by 11:44 PST). CPU scoring route is up (fasth3-score-bean up, 09:43 PST):
+  the near-bar VBench lines can be rescored on CPU through fasth3-score.
+- Next wake: (1) forwards: judge w62a / w42a from their judge files and secs-j8.txt, look at the sheets through a
+  subagent, reuse fl10 off (8 + 3, 14.416 s), fl10p4 (4 + 3, j5) and ef10 (3 + 1 Euler, 6.482 s), post
+  'ROWS web default forwards' by 11:45 PST, then the o1045 receipt. (2) 'ROWS lcm cells' a job for j5, j9, j4, j10,
+  j11, j12 with the orders run; VERDICT lines only for cells with both orders and passing lines. (3) The table a cell,
+  cells left out, result.json (no_push).
