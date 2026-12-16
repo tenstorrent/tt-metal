@@ -16,6 +16,11 @@ case $FORM in
   voice)   TASK=ref2va; ARMS=a2; FW=6; CACHE=$Q/dit_cache_ref; extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0" ;;
   default) TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="" ;;
   fast)    TASK=t2va; ARMS=at; FW=4; CACHE=$Q/dit_cache_fl; extra="MINIMAX_H3_FLASH_STEPS_JOB=4 H3_SOL_DENSE_JOB=1 MINIMAX_H3_LOWRES_STEPS=0" ;;
+  nofloor) TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="MINIMAX_H3_AGMM_TABLE_FLOOR=0" ;;
+  lofi6)   TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="MINIMAX_H3_SDPA_LOFI_FORWARDS=6" ;;
+  lowres0) TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="MINIMAX_H3_LOWRES_STEPS=0" ;;
+  dense)   TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="H3_SOL_DENSE_JOB=1" ;;
+  card)    TASK=t2va; ARMS=at; FW=6; CACHE=$Q/dit_cache_fl; extra="MINIMAX_H3_AGMM_TABLE_FLOOR=0 H3_SOL_DENSE_JOB=1 MINIMAX_H3_LOWRES_STEPS=0" ;;
   *) echo "T2003: form $FORM unknown"; exit 2 ;;
 esac
 for f in $DRV $D1808/drive1808.py $W/pytest.ini $B/build_Release/lib $IN/first.png $IN/prompt.txt $IN/voice.wav $PYBIN/python \

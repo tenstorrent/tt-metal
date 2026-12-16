@@ -1,5 +1,5 @@
 #!/bin/bash
-# Task 2003 on yyz2-c21u08 (body of a broker job sent with templates/broker-box/send.sh): bash run2003-box.sh <budget s> <default|fast>
+# Task 2003 on yyz2-c21u08 (body of a broker job sent with templates/broker-box/send.sh): bash run2003-box.sh <budget s> <default|fast|nofloor|lofi6|lowres0|dense|card>
 # Same as job2003.sh (blx04) with the lane's paths and env -i. Exit: 0 done, 7 stopped/out of time, 6 failed, 3 file missing, 2 usage.
 set -uo pipefail
 START=$(date +%s); BUDGET=${1:?budget s}; FORM=${2:?form}
@@ -9,6 +9,11 @@ IN=$Q/in; F=$T/models/flash; MP=$T/models/minimax-h3; PY=$T/venv/bin
 case $FORM in
   default) FW=6; extra="" ;;
   fast)    FW=4; extra="MINIMAX_H3_FLASH_STEPS_JOB=4 H3_SOL_DENSE_JOB=1 MINIMAX_H3_LOWRES_STEPS=0" ;;
+  nofloor) FW=6; extra="MINIMAX_H3_AGMM_TABLE_FLOOR=0" ;;
+  lofi6)   FW=6; extra="MINIMAX_H3_SDPA_LOFI_FORWARDS=6" ;;
+  lowres0) FW=6; extra="MINIMAX_H3_LOWRES_STEPS=0" ;;
+  dense)   FW=6; extra="H3_SOL_DENSE_JOB=1" ;;
+  card)    FW=6; extra="MINIMAX_H3_AGMM_TABLE_FLOOR=0 H3_SOL_DENSE_JOB=1 MINIMAX_H3_LOWRES_STEPS=0" ;;
   *) echo "T2003: form $FORM unknown"; exit 2 ;;
 esac
 for f in $Q/job/drive2003.py $Q/job/drive1808.py $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/first.png $IN/prompt.txt $PY/python $F/fl2va_bf16 $MP \
