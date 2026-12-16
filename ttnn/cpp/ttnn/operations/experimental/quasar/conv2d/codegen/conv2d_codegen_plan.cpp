@@ -62,8 +62,8 @@ constexpr i64 kNeoChannelsSingleTileRows = 1;
 constexpr i64 kKsplitUnitTileRows = 2;
 constexpr i64 kKsplitMaxGroups = 4;
 constexpr i64 kKsplitDramReaders = 2;
-// PLANES deals single tile-rows; a pass is kPlanesPassTileRows of them, and takes one more (a NEO's odd row) where DEST
-// has room for it (conv2d_planes_rows.hpp).
+// PLANES deals single tile-rows; a pass is kPlanesPassTileRows of them, and a NEO's last pass takes one more (its odd
+// row) where DEST has room for it and the pass is more than one channel tile wide (conv2d_planes_rows.hpp).
 constexpr i64 kPlanesUnitTileRows = 1;
 constexpr i64 kPlanesPassTileRows = 2;
 constexpr i64 kPlanesDramReaders = 2;
@@ -1231,15 +1231,29 @@ i64 Plan::planes_pass_rows() const { return kPlanesPassTileRows; }
 
 i64 Plan::planes_block_rows() const {
     const i64 dest_rows = dest_tiles(geo.fp32_dest_acc_en) / n_sub();
-    return std::min({dest_rows, planes_pass_rows() + 1, planes_neo_rows()});
+    // A pass takes a NEO's odd tile-row with it where its walk then loads fewer tiles a product. A pass one channel
+    // tile wide loads a window tile for every product whatever its tile-rows, so its odd tile-row is a pass of its
+    // own, which hands the full passes' tiles to the store without waiting for it.
+    const i64 most = n_sub() == 1 ? planes_pass_rows() : planes_pass_rows() + 1;
+    return std::min({dest_rows, most, planes_neo_rows()});
 }
 
 std::vector<i64> Plan::planes_passes(i64 rows, i64 passes) const {
-    const conv2d_planes::EvenCut cut(planes_u32(rows), planes_u32(passes));
+    const conv2d_planes::PassCut cut(
+        planes_u32(rows), planes_u32(passes), planes_u32(planes_pass_rows()), planes_u32(planes_block_rows()));
     std::vector<i64> pass_rows;
     pass_rows.reserve(static_cast<std::size_t>(passes));
     for (i64 p = 0; p < passes; ++p) {
-        pass_rows.push_back(cut.part(planes_u32(p)).count);
+        const i64 count = cut.count(planes_u32(p));
+        TT_FATAL(
+            count <= planes_block_rows(),
+            "conv2d codegen: pass {} of a PLANES run of {} tile-rows in {} passes takes {} tile-rows, a block holds {}",
+            p,
+            rows,
+            passes,
+            count,
+            planes_block_rows());
+        pass_rows.push_back(count);
     }
     return pass_rows;
 }

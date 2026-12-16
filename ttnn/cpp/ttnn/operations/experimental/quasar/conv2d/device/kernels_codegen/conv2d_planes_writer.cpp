@@ -61,11 +61,11 @@ void kernel_main() {
     // output tile-row its next pass starts at, are set up once: the loop adds up the passes' tile-rows.
     const uint32_t passes = conv2d_planes::cluster_passes(rows, C, pass_rows, block_rows);
     const conv2d_planes::EvenCut neos = conv2d_planes::neo_cut(rows, C);
-    conv2d_planes::EvenCut cuts[C];
+    conv2d_planes::PassCut cuts[C];
     uint32_t next_row[C];
     for (uint32_t t = 0; t < C; ++t) {
         const conv2d_planes::RowRun neo = neos.part(t);
-        cuts[t] = conv2d_planes::EvenCut(neo.count, passes);
+        cuts[t] = conv2d_planes::PassCut(neo.count, passes, pass_rows, block_rows);
         next_row[t] = row0 + neo.first;
     }
     const uint32_t page_bytes = out.get_entry_size();

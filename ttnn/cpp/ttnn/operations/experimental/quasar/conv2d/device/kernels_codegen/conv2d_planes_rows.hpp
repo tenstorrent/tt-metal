@@ -8,16 +8,20 @@
 // and the program factory, conv2d_codegen_planes.cpp) and for the cluster's kernels (conv2d_planes_compute.cpp,
 // conv2d_planes_writer.cpp), which must agree on every row.
 //
-// Every deal is the same even cut: a run of consecutive tile-rows cut into consecutive parts that differ by at most
-// one tile-row, the longer parts last (EvenCut).
+// The tile-rows are dealt by an even cut: a run of consecutive tile-rows cut into consecutive parts that differ by at
+// most one tile-row, the longer parts last (EvenCut).
 // - A cluster's `rows` tile-rows are cut into one part a NEO, in NEO order (neo_cut): the last NEOs take the longer
 //   runs, and a cluster of fewer tile-rows than NEOs leaves its first NEOs without rows.
 // - Every NEO of a cluster cuts its run into the same number of passes (cluster_passes): what the cluster's longest
-//   run needs for passes of `pass_rows` tile-rows, a tile-row left over joining a pass as long as that pass stays
-//   within `block_rows` (the tile-rows of a block of the output ring: what DEST holds), and making one more pass
-//   otherwise. A NEO of a shorter run has a shorter pass, or a pass without rows where it has fewer tile-rows than
-//   passes.
-// The cluster's writer takes the NEOs' blocks of a pass in NEO order. With the longer parts last, a NEO never ends a
+//   run needs for passes of `pass_rows` tile-rows, a tile-row left over joining the last pass as long as that pass
+//   stays within `block_rows` (the tile-rows of a block of the output ring: what DEST holds, and what the plan lets a
+//   pass take), and making one more pass otherwise.
+// - A NEO's run is cut into those passes full passes first (PassCut): each pass but the last takes pass_rows
+//   tile-rows (block_rows where that is fewer) while the run has them, and the last pass what is left. A NEO of a
+//   shorter run has a shorter last pass, or passes without rows at the end. The full passes come first because a
+//   NEO's first pass follows the weights' wave: a first pass of fewer tile-rows would wait for the wave where a full
+//   one keeps up with it.
+// The cluster's writer takes the NEOs' blocks of a pass in NEO order. With the longer runs last, a NEO never ends a
 // pass before a NEO the writer takes first, so no block waits in the ring behind one that is not there yet.
 
 #include <cstdint>
@@ -63,5 +67,29 @@ constexpr uint32_t run_passes(uint32_t rows, uint32_t pass_rows, uint32_t block_
 constexpr uint32_t cluster_passes(uint32_t rows, uint32_t neos, uint32_t pass_rows, uint32_t block_rows) {
     return run_passes((rows + neos - 1) / neos, pass_rows, block_rows);
 }
+
+// The cut of a NEO's run of `rows` tile-rows into its cluster's `passes` passes (cluster_passes of the same pass_rows
+// and block_rows, which keeps every pass within block_rows). With no passes (a default-constructed cut) there is
+// nothing to index.
+struct PassCut {
+    uint32_t rows = 0;    // the run's tile-rows
+    uint32_t passes = 0;  // the cluster's passes
+    uint32_t full = 1;    // the tile-rows of a pass that is not the last
+
+    constexpr PassCut() = default;
+    constexpr PassCut(uint32_t rows, uint32_t passes, uint32_t pass_rows, uint32_t block_rows) :
+        rows(rows), passes(passes), full(pass_rows < block_rows ? pass_rows : block_rows) {}
+
+    // The run's tile-rows before pass `index`.
+    constexpr uint32_t first(uint32_t index) const {
+        const uint32_t before = index * full;
+        return before < rows ? before : rows;
+    }
+
+    constexpr uint32_t count(uint32_t index) const {
+        const uint32_t left = rows - first(index);
+        return index + 1 < passes && left > full ? full : left;
+    }
+};
 
 }  // namespace conv2d_planes
