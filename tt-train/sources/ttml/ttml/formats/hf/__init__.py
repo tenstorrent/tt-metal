@@ -20,6 +20,7 @@ from ._spec import (
     HfSpecLike,
     HfSpecProvider,
     check_fused_layout,
+    check_parameter_coverage,
     sync_rope_config,
     sync_tie_word_embeddings,
 )
@@ -46,6 +47,7 @@ __all__ = [
     "WEIGHTS_INDEX_NAME",
     "WEIGHTS_NAME",
     "check_fused_layout",
+    "check_parameter_coverage",
     "export",
     "export_from_checkpoint",
     "load",

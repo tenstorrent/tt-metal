@@ -24,7 +24,7 @@ import struct
 import sys
 import tempfile
 import warnings
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -160,8 +160,14 @@ def _save_safetensors_streaming(
             del arr
 
 
-def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dtype:
-    """The numpy dtype to write. *dtype* overrides; otherwise the one dtype the parameters share."""
+def _export_dtype(
+    dtype: np.dtype | type | None,
+    stored: set[np.dtype],
+    *,
+    buffer_stored: Collection[np.dtype] = (),
+) -> np.dtype:
+    """The numpy dtype to write. *dtype* overrides; otherwise the one dtype the parameters share (allowing mapped
+    buffers to widen losslessly into it, e.g. bf16 buffers under float32 master weights)."""
     if dtype is not None:
         try:
             resolved = np.dtype(dtype)
@@ -171,10 +177,16 @@ def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dt
             names = ", ".join(sorted(item.name for item in _EXPORT_DTYPES))
             raise ValueError(f"dtype must be one of {names}; the loaders read those back. Got {dtype!r}")
         return resolved
-    if len(stored) != 1:
-        names = ", ".join(sorted(item.name for item in stored)) or "none"
-        raise ValueError(f"parameters are stored as {names}; pass dtype to write them as one dtype")
-    return next(iter(stored))
+    if len(stored) == 1:
+        param_dtype = next(iter(stored))
+        if all(np.can_cast(buf_dt, param_dtype, "safe") for buf_dt in buffer_stored):
+            return param_dtype
+    elif not stored and len(set(buffer_stored)) == 1:
+        return next(iter(buffer_stored))
+    combined = set(stored) | set(buffer_stored)
+    names = ", ".join(sorted(item.name for item in combined)) or "none"
+    what = "parameters and mapped buffers" if buffer_stored else "parameters"
+    raise ValueError(f"{what} are stored as {names}; pass dtype to write them as one dtype")
 
 
 def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarray:
@@ -257,9 +269,9 @@ def _validate_export(
     *,
     source: str,
     caller: str,
-) -> np.dtype:
+) -> tuple[np.dtype, bool]:
     """Validate *rules* against live ``TensorInfo`` or checkpoint ``Entry`` metadata (resolving tied aliases from
-    ``live_keys``) and resolve the output dtype."""
+    ``live_keys``) and return ``(written_dtype, has_buffers)``."""
     name_to_primary = dcp.alias_map(
         ((f"{_MODEL_PREFIX}{key}", entry.live_keys, key) for key, entry in entries.items()),
         _MODEL_PREFIX,
@@ -267,13 +279,17 @@ def _validate_export(
     seen_primary = resolve_rule_primaries(rules, name_to_primary, missing_msg=f"the {source} has no parameters")
     required_params = {key for key, entry in entries.items() if entry.role == "param"}
     _refuse_unmapped(required_params, seen_primary, caller=caller)
-    stored: set[np.dtype] = set()
+    param_stored: set[np.dtype] = set()
+    buffer_stored: set[np.dtype] = set()
+    has_buffers = False
     for rule in rules:
         if len(rule.ttml.tensors) == 1:
             info = entries[name_to_primary[rule.ttml.tensors[0].name]]
             check_fused_layout(rule, info.transform, info.tp_split)
         for ref in rule.ttml.tensors:
             info = entries[name_to_primary[ref.name]]
+            is_buffer = info.role == "buffer"
+            has_buffers = has_buffers or is_buffer
             check_canonical_shape(ref.name, ref.shape, info.canonical_shape)
             if dtype is None:
                 if (numpy_dtype := _STORED_DTYPE_NAMES.get(info.dtype)) is None:
@@ -281,8 +297,8 @@ def _validate_export(
                     raise ValueError(
                         f"{ref.name}: {verb} as {info.dtype}; pass dtype to export it as float32, float16, or bfloat16"
                     )
-                stored.add(numpy_dtype)
-    return _export_dtype(dtype, stored)
+                (buffer_stored if is_buffer else param_stored).add(numpy_dtype)
+    return _export_dtype(dtype, param_stored, buffer_stored=buffer_stored), has_buffers
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -670,7 +686,7 @@ def _export_from_entries(
     entries: Mapping[str, Any],
     spec: HfSpecLike | None,
     out_dir: PathLike,
-    make_stream: Callable[[tuple[str, ...]], Iterable[tuple[str, np.ndarray]]],
+    make_stream: Callable[[tuple[str, ...], bool], Iterable[tuple[str, np.ndarray]]],
     *,
     source: str,
     caller: str,
@@ -682,13 +698,13 @@ def _export_from_entries(
 ) -> Path:
     param_names = tuple(key for key, entry in entries.items() if entry.role == "param")
     resolved = resolve_spec(spec, param_names, model=model)
-    written = _validate_export(resolved.rules, entries, dtype, source=source, caller=caller)
+    written, has_buffers = _validate_export(resolved.rules, entries, dtype, source=source, caller=caller)
     ordered_spec = HfSpec(
         rules=_order_rules(resolved.rules),
         patch_hf_config=resolved.patch_hf_config,
     )
     return _write(
-        make_stream(ordered_spec.ttml_names),
+        make_stream(ordered_spec.ttml_names, has_buffers),
         ordered_spec,
         out_dir,
         dtype=written,
@@ -709,7 +725,7 @@ def export(
     spec: HfSpecLike | None = None,
     patch_hf_config: ConfigPatcher | None = None,
 ) -> Path:
-    """Write the parameters of the live *model* as a HuggingFace model directory (:func:`write`).
+    """Write the parameters (and any mapped buffers) of the live *model* as a HuggingFace model directory (:func:`write`).
 
     By default, resolves ``type(model).hf_spec(model.config, parameter_names)`` (fail-closed: raises ``TypeError`` if
     the model class does not define ``hf_spec``). Pass *spec* to override (an :class:`HfSpec`, a ``(ModelClass,
@@ -728,7 +744,7 @@ def export(
         infos,
         spec,
         out_dir,
-        lambda ordered_names: dcp.canonical_parameters(
+        lambda ordered_names, _has_buffers: dcp.canonical_parameters(
             model, names=ordered_names, roles=("param", "buffer"), preserve_order=True
         ),
         source="model",
@@ -768,23 +784,17 @@ def export_from_checkpoint(
         for key, entry in index.entries.items()
         if key.startswith(_MODEL_PREFIX) and entry.role in ("param", "buffer")
     }
-    buffer_keys = {
-        live[len(_MODEL_PREFIX) :]
-        for key, entry in entries.items()
-        if entry.role == "buffer"
-        for live in (f"{_MODEL_PREFIX}{key}", *entry.live_keys)
-        if live.startswith(_MODEL_PREFIX)
-    }
-
-    def _make_stream(ordered_names: tuple[str, ...]) -> Iterable[tuple[str, np.ndarray]]:
-        iter_role = None if any(name in buffer_keys for name in ordered_names) else "param"
-        return dcp.iter_canonical(str(ckpt_dir), role=iter_role, names=ordered_names, preserve_order=True, index=index)
-
     return _export_from_entries(
         entries,
         spec,
         out_dir,
-        _make_stream,
+        lambda ordered_names, has_buffers: dcp.iter_canonical(
+            str(ckpt_dir),
+            role=None if has_buffers else "param",
+            names=ordered_names,
+            preserve_order=True,
+            index=index,
+        ),
         source="checkpoint",
         caller="export_from_checkpoint",
         dtype=dtype,

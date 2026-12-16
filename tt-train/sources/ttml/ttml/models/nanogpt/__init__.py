@@ -11,7 +11,7 @@ using ttml's C++ operations for computation.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Optional
 
@@ -161,13 +161,21 @@ class NanoGPT(AbstractModuleBase):
 
         return logits
 
-    def load_from_safetensors(self, safetensors_path: str | os.PathLike[str]) -> LoadResult:
+    def load_from_safetensors(
+        self,
+        safetensors_path: str | os.PathLike[str],
+        *,
+        ranks: Optional[Sequence[int]] = None,
+    ) -> LoadResult:
         """Load HuggingFace GPT-2 weights from a directory of .safetensors files.
+
+        Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
 
         Args:
             safetensors_path: Directory holding the .safetensors file(s)
+            ranks: Optional rank subset under ``tt-run``
         """
-        return load_from_safetensors(self, safetensors_path)
+        return load_from_safetensors(self, safetensors_path, ranks=ranks)
 
     @classmethod
     def hf_spec(
@@ -175,11 +183,9 @@ class NanoGPT(AbstractModuleBase):
         config: NanoGPTConfig,
         parameter_names: Optional[Iterable[str]] = None,
         root: Optional[str] = None,
-        *,
-        vocab_size: Optional[int] = None,
     ) -> HfSpec:
         """The HuggingFace conversion spec for a NanoGPT built from *config*."""
-        return _build_hf_spec(config, parameter_names, root=root, vocab_size=vocab_size)
+        return _build_hf_spec(config, parameter_names, root=root)
 
 
 def create_nanogpt(config: NanoGPTConfig) -> NanoGPT:

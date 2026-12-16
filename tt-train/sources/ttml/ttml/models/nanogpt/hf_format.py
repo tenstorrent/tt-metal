@@ -13,8 +13,9 @@ declarative :class:`~ttml.formats.Transpose`. The spec names base weights with `
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Set as AbstractSet
+from collections.abc import Iterable, Sequence, Set as AbstractSet
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .. import WeightTyingType
@@ -157,6 +158,9 @@ def _make_prepare_load(config: NanoGPTConfig, *, root: str | None = None):
             )
 
         resolved_rules = _build_rules(config, parameter_names, root=resolved_root, vocab_size=vocab)
+        from ttml.formats.hf import check_parameter_coverage
+
+        check_parameter_coverage(parameter_names, resolved_rules, model_name="NanoGPT", source_file=Path(__file__).name)
         mapped_ttml = {ref.name for rule in resolved_rules for ref in rule.ttml.tensors}
         slice_rows: list[str] = []
         if pos_key in mapped_ttml and wpe_name in checkpoint.names:
@@ -190,15 +194,13 @@ def _build_hf_spec(
     config: NanoGPTConfig,
     parameter_names: Iterable[str] | None = None,
     root: str | None = None,
-    *,
-    vocab_size: int | None = None,
 ) -> HfSpec:
     """Build the declarative HuggingFace conversion spec for a NanoGPT configured by *config*."""
     from ttml.formats.hf import HfSpec
 
     wte_name = f"{_PREFIX}wte.weight"
     return HfSpec(
-        rules=_build_rules(config, parameter_names, root=root, vocab_size=vocab_size),
+        rules=_build_rules(config, parameter_names, root=root),
         patch_hf_config=partial(patch_hf_config, config),
         canonical_name=_canonical_name,
         ignored_key_suffixes=(".attn.bias", ".attn.masked_bias"),
@@ -212,13 +214,18 @@ def load_from_safetensors(
     model: AbstractModuleBase,
     safetensors_path: str | os.PathLike[str],
     config: NanoGPTConfig | None = None,
+    *,
+    ranks: Sequence[int] | None = None,
 ) -> LoadResult:
-    """Load HuggingFace GPT-2 ``.safetensors`` weights into a Python NanoGPT model, through ``ttml.formats.hf.load``."""
+    """Load HuggingFace GPT-2 ``.safetensors`` weights into a Python NanoGPT model, through ``ttml.formats.hf.load``.
+
+    Collective under ``tt-run`` unless *ranks* scopes the call (e.g. ``ranks=[0]`` when only rank 0 owns the model).
+    """
     from ttml.formats import hf as hf_format
 
     if config is None:
-        return hf_format.load(model, safetensors_path)
-    return hf_format.load(model, safetensors_path, spec=(type(model), config))
+        return hf_format.load(model, safetensors_path, ranks=ranks)
+    return hf_format.load(model, safetensors_path, spec=(type(model), config), ranks=ranks)
 
 
 load_gpt2_from_safetensors = load_from_safetensors
@@ -230,3 +237,7 @@ def __getattr__(name: str) -> Any:
 
         return LoadResult
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})
