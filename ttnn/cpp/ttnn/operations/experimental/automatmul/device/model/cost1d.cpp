@@ -1259,7 +1259,8 @@ bool il0_enabled() { return debug::get_or("1D_IL0", "") != "0"; }
 // ILNOC1 (round 12; default on since INT4): the program reads the shared-row door pair's cross banks on NoC1
 // (mode1d_program.cpp, the same hook; 1D_ILNOC1=0: off in the price and the program alike)
 // Debug hook 1D_ILNOC1 (_debug.py): "0" reads every il bank on NoC0 (price and program); default "1"
-bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0"; }
+// KRN RD1_SPLIT: the cross-door tiles (1088 B and up) would be NoC1 reads over 1 KiB: every il bank read on NoC0
+bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0" && !rd1_split(); }
 // DBK (DESIGN.md 2.33 round 17): in0r_il.cpp's block order (mode1d_program's il_order: the same choice). 0: round 12's
 // (the default); A / B arms with a second in0 slot: 1 the next credit before the cross reads' barrier (1D_ILCRED=1),
 // 2 one polling loop (1D_ILPOLL=1), 3 one event loop with no blocking wait (1D_ILEVT=1)
@@ -2189,12 +2190,16 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const int64_t n0 = Mt * ibw;
     const int64_t atb = cfg.atbv();  // activation bytes per page (NAT: the input's dtype)
     const int64_t B0 = n0 * atb;
+    const double k0 = (din && rd1_split()) ? double(rd1_pieces(double(atb))) : 1.0;  // KRN RD1_SPLIT
+    const double effr0 = k0 > 1.0 ? req_eff(std::min<double>(double(atb), RD1_MAX)) / req_eff(double(atb)) : 1.0;
     double r0, L0;
     if (din) {
         // the sender's page rate: its issue loop (one page per in0_page_cyc cycles), capped by the 8 channels at
         // CH_PG_GBPS x the block's bank balance (FITTED cap, see C)
         const double bal = c2::in0_bank_balance(Mt, Kt, ibw, nb);
-        r0 = std::min(double(atb) * f / in0_page_cyc(cfg), 8 * C::CH_PG_GBPS * bal);  // GB/s
+        // KRN RD1_SPLIT: the in0 sender reads on NoC1: a page in rd1_pieces(atb) <= 1 KiB commands (issue each, the
+        // channel at the smaller request's efficiency)
+        r0 = std::min(double(atb) * f / (in0_page_cyc(cfg) * k0), 8 * C::CH_PG_GBPS * bal * effr0);  // GB/s
         L0 = C::L_PAGE_DRAM;
     } else {
         r0 = double(atb) * f / in0_l1_page_cyc(cfg);
@@ -2214,13 +2219,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double cred = (noc::credit_chain(double(std::max<int64_t>(0, n - 1)), H) - noc::lat_oneway(H)) / fk;
     const double q_frac = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, n0)));
     // the sender RISC's issue per block: C_ISS0_BLK + pages x C_ISS0_PG (MEAS_dm s16 form 106 + 34 / page)
-    const double iss0 = (C::C_ISS0_BLK + double(n0) * C::C_ISS0_PG()) / fk;
+    const double iss0 = (C::C_ISS0_BLK + double(n0) * k0 * C::C_ISS0_PG()) / fk;
     const bool own = C::IN0_OWNSLOT;
 
     // ---- in1: every core reads its own pcn columns (one request per K row per segment), barrier per block (NoC0)
     // act_b: the block's DRAM activation bytes on the busiest channel (8 channels x the bank balance; [A] even spread,
     // register _mode1d:360), which the strip read shares
-    const double act_b = din ? double(Mt * ibw * atb) / (8 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) : 0.0;
+    const double act_b = din ? double(Mt * ibw * atb) / (8 * c2::in0_bank_balance(Mt, Kt, ibw, nb)) / effr0 : 0.0;
     std::optional<double> req1;
     // the strip request time: cost2d in1_req_us (C_REQ1_ALONE + the in0 page's mean residual service at the in0
     // stream's rate, here the lower of the read rate and the compute's consumption rate) (N2, DESIGN §2.18)

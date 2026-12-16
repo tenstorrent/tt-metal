@@ -7665,6 +7665,31 @@ fixed next, with the fused MLP's phase A.
 Audit after the change: 862 / 862 programs clean (doors under both tables, 0 lock exposures, 0 acked DRAM writes, fence
 check clean; `krn/out/posted`).
 
+**Open, outside our tree: acked DRAM writes automatmul cannot make posted** (coordinator, 2026-12-16; passed to the GLM
+QB2 hang session and to the user for the upstream decision). Our fix covers all of automatmul's own traffic; these two
+sources put acked DRAM writes on a NoC while an automatmul (or tt-metal) program reads DRAM on it:
+- the fabric routers (EDM) write every incoming payload to the local die with non-posted writes on NoC1
+  (`edm_to_local_chip_noc` = 1): tt_metal/fabric/hw/inc/edm_fabric/fabric_edm_packet_transmission.hpp:182-316
+  (`noc_async_write_one_packet_with_trid<update_counter, false>`, posted = false) and the ack waits at :123-141. A peer
+  die pushing (async CCLs into preallocated DRAM buffers) can do so while this die runs any program. Mitigation in our
+  tree (decided by the GLM session's advice, being priced): every automatmul DRAM read on NoC1 at most 1024 B per
+  command, reads above 1 KiB only on NoC0 (`amm_lock_scheme.hpp` RD1_MAX; pricing hook RD1_SPLIT, below);
+- the fast-dispatch dispatcher writes host buffer data to DRAM with non-posted writes on its non_dispatch_noc = NoC0
+  (tt_metal/impl/dispatch/topology.cpp:83 `k_dispatcher_noc`; tt_metal/impl/dispatch/kernels/cq_dispatch.cpp:650-690,
+  nonposted counters at :379-380 / :587-588). With two command queues, CQ1 host writes run while CQ0 programs run, so
+  NoC0 then carries acked DRAM writes next to our (and tt-metal's own matmuls') reads above 1 KiB. Not covered by any
+  change in our tree.
+
+**RD1_SPLIT pricing study** (debug hook `RD1_SPLIT`, default off: the default prices are unchanged, 830-run identity
+checked). 1: every NoC1 DRAM read in <= 1 KiB commands (each command its issue, a header flit per piece, the channel at
+REQ_EFF(1 KiB) = 0.93), the transposed 2D not offered (weights on NoC1), the swapped BANDS variant not offered, ILNOC1
+off; 2: as 1 with the transposed 2D re-oriented (weights NoC0, in0 split; its other terms unchanged). Against the
+posted-fence prices, release 332: 2D (2) median +0.00 %, max +0.13 % ((1): max +20.6 %, 75 cells > 1 %); BANDS median 0,
+p90 +8.9 %, max +13.0 % (the astream issue per 1 KiB command binds: dt_dn_fp32_m32, notra_m128_k4096 prep, l70_qkv,
+q27_qkvg_p128, l70_wo); 1D in0 split median +0.1 %, max +17 % (il_q27 m128 prep); ILNOC1 off up to +31 % (rejected: four
+cells over tt). Next: price (1) a stateful 1 KiB issue (per-piece cost by probe) and (2) 1024 + 64 B il cross reads with
+ILNOC1 kept; scope by the fabric bit (in the program-cache key) only if they stay expensive.
+
 **Pricing** (first principles, `noc::fence_cyc`): the closing term after the writer's last page is
 nb x C_ISS_FLOOR + 2 (L_INJ + L_EJ) + L_HOP x 29 + T_SVC_L1 + T_SVC_DRAM_X + 2 flits, nb = the banks the core's pages
 reach (<= 8), 29 = the torus round trip off the door's row and column; at the probe's placement the same pieces give

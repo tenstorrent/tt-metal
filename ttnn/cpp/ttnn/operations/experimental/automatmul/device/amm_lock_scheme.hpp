@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 #include "amm_debug.hpp"
@@ -29,5 +30,30 @@ inline constexpr bool LOCK_RD_SPLIT = LOCK_SCHEME == LockScheme::NocSplit;
 // program is built, never on a cached call) refuses every exposed program, so such a program never reaches a device.
 // Device A / B against the acked writes runs the earlier tree.
 inline bool out_posted() { return LOCK_SCHEME == LockScheme::PostedFence && debug::get_or("OUT_POSTED", "1") != "0"; }
+
+// Every DRAM read on NoC1 at most RD1_MAX bytes per command (GLM QB2 hang session, 2026-12-16: the fabric routers'
+// local writes are acked on NoC1, so NoC1 carries acks whatever automatmul does; reads above 1 KiB stay on NoC0).
+// Pricing study first (debug hook RD1_SPLIT=1, KRN 2026-12-16): NoC1 activation / il reads split, the transposed 2D
+// (weight strips on NoC1) and the swapped BANDS variant (weight on NoC1) not offered.
+inline constexpr uint32_t RD1_MAX = 1024;
+inline bool rd1_split() { const auto v = debug::get_or("RD1_SPLIT", "0"); return v == "1" || v == "2"; }
+// RD1_SPLIT=2 (pricing study): the transposed 2D re-oriented (weight strips on NoC0, the in0 pages on NoC1 split),
+// priced with the transposed geometry's other terms unchanged (its multicast routes are the transposed program's)
+inline bool rd1_tr_reorient() { return debug::get_or("RD1_SPLIT", "0") == "2"; }
+inline uint32_t rd1_pieces(double bytes) { return bytes <= RD1_MAX ? 1u : uint32_t((bytes + RD1_MAX - 1) / RD1_MAX); }
+// the GDDR channel's efficiency by request bytes: 1 / 2 / >= 4 KiB at 0.93 / 0.99 / 1.0, log-linear between (Measured:
+// cost1d REQ_EFF, the same table; DESIGN §2.18)
+inline double req_eff(double b) {
+    if (b >= 4096) {
+        return 1.0;
+    }
+    if (b <= 1024) {
+        return 0.93;
+    }
+    if (b <= 2048) {
+        return 0.93 + 0.06 * std::log2(b / 1024.0);
+    }
+    return 0.99 + 0.01 * std::log2(b / 2048.0);
+}
 
 }  // namespace ttnn::experimental::prim::automatmul

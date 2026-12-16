@@ -1021,7 +1021,7 @@ struct BlkPre {
     Blk b;  // the f- and rho-independent fields
     Io io;
     double bal = 0, cap = 0, B0 = 0, mc0c = 0, mccol0 = 0, fl0c = 0, mc1c = 0, mccol1 = 0, fl1c = 0, npk1 = 0;
-    double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0, fencec = 0;
+    double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0, fencec = 0, k0 = 1, effr = 1;
     int64_t ovb = 0, ovr = 0;
     bool resp = false;
     std::shared_ptr<const In1Pre> in1;  // P7: the per-thread In1Pre (in1_pre_shared), not a fresh one per configuration
@@ -1163,11 +1163,16 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
                                  cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px, 2048.0 * b.osc);
     }
     b.iss0pg = C::C_ISS0_PG();
+    // KRN RD1_SPLIT: the in0 sender reads on NoC1 (untransposed): each page in rd1_pieces(atb) commands of <= 1 KiB:
+    // the issue per command, each command's header flit, the channel at the smaller request's efficiency (req_eff)
+    p.k0 = (din && rd1_split() && (!tr || rd1_tr_reorient())) ? double(rd1_pieces(atb)) : 1.0;
+    p.effr = p.k0 > 1.0 ? req_eff(std::min<double>(atb, RD1_MAX)) / req_eff(atb) : 1.0;
+    b.iss0pg *= p.k0;
     p.fencec = posted_out(io, dout) ? fence_cycles(pcm, pcn) : 0.0;
     p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;  // the in0 multicast's first packet with its reservation
     // MC_RESP_PG (N1): each in0 page landing on the row links during the multicast costs its flits (33 for 2 KB),
     // no threshold; _noc.Sim gives 29.9 per page vs W8's median 30 (DESIGN §2.18 "2D in0 landing")
-    p.pgc = double(noc::flits(atb));
+    p.pgc = p.k0 > 1.0 ? p.k0 * double(noc::flits(std::min<double>(atb, RD1_MAX))) : double(noc::flits(atb));
     return p;
 }
 
@@ -1182,7 +1187,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
         // the in0 page rate (IN0_CONC, W7): the readers' aggregate (the column / row cap at f, at most 8 channels at
         // CH_PG_GBPS, times the bank balance) shared by 1 + (n - 1) rho concurrently reading rows (rho = their read
         // duty), at most one link; checked against zones k16k 7.86 / 5.55 vs 7.85 / 5.27 (DESIGN §2.4 Cost model)
-        agg = std::min(p.cap * f, 8 * C::CH_PG_GBPS) * p.bal;
+        agg = std::min(p.cap * f, 8 * C::CH_PG_GBPS * p.effr) * p.bal;  // (KRN RD1_SPLIT: effr)
         const double conc = 1.0 + double(n0s * nby - 1) * std::min(1.0, rho);
         r0 = std::min(C::LINK_B_CLK * f, agg / conc);
     } else {
@@ -3115,7 +3120,7 @@ struct LbGrid {
     const std::string* fid;
     Cfg g;  // the grid's configuration fields (sh, sw, ibw, read-ahead, sender unused)
     bool din, dout, tr, door_on = false;
-    double atb, L0, osc, iss0pg, door = 0.0, busy_b0 = 0.0, busy_b1 = 0.0;
+    double atb, L0, osc, iss0pg, door = 0.0, busy_b0 = 0.0, busy_b1 = 0.0, effr0 = 1.0;
     std::vector<std::pair<int64_t, double>> wcyc;  // writer_subblock_cycles per subblock tiles
     std::deque<LbIbw> ibws;  // (deques: the references lb_cfg hands out stay valid)
     std::deque<LbSub> subs;
@@ -3139,6 +3144,10 @@ struct LbGrid {
         L0 = din ? C::L_PAGE_DRAM : C::L_PAGE_L1;
         osc = cfg.osc();
         iss0pg = C::C_ISS0_PG();
+        if (din && rd1_split() && (!tr || rd1_tr_reorient())) {  // KRN RD1_SPLIT (as blk_pre): <= 1 KiB on NoC1
+            iss0pg *= double(rd1_pieces(atb));
+            effr0 = req_eff(std::min<double>(atb, RD1_MAX)) / req_eff(atb);
+        }
         if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {  // ISR-7 (as simulate)
             door_on = true;
             door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
@@ -3158,7 +3167,7 @@ struct LbGrid {
         LbFt o{};
         double r0;
         if (din) {
-            o.agg = std::min(in0_cap_bclk(nby, tr) * f, 8 * C::CH_PG_GBPS) * q.bal;
+            o.agg = std::min(in0_cap_bclk(nby, tr) * f, 8 * C::CH_PG_GBPS * effr0) * q.bal;
             r0 = std::min({C::LINK_B_CLK * f, o.agg, atb * f / iss0pg});
         } else {
             r0 = in0_shard_cap(atb * f / C::C_PG_L1, io, pcm, q.ibw, nby, f);
