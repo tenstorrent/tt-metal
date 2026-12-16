@@ -535,3 +535,48 @@ the hand-off and leave the removal to the coordinator's clean-up after task 1942
 
 Wait and next steps: unchanged, the block '23:20 PST 12-15' above, steps 1-5, same probe
 `bash tt-project/t1940/probe1940.sh 1797436200 rows 4 1797429000`.
+
+## 07:58 PST 12-16: run 7938, the task's end (done)
+
+Woken by the `rows` probe (the rows of the recipe's full clip were sent).
+
+**Verdict.** The authors' code on CPU is as rough as our device on the Momo case, seed 42, end pose (frames
+215-242, shim.py, export k25; lower is steadier):
+
+| clip | sweater | mouth | wall |
+|---|---|---|---|
+| device, as served (`em4_base_s42`) | 0.978 | 0.398 | 0.088 |
+| device latents through the authors' VAE decode (`em4_refvae_s42_cpu.mp4`) | 0.947 | 0.388 | 0.086 |
+| the fast recipe in the authors' code on CPU fp32 (`em4_ref_s42_cpu.mp4`) | 0.919 | 0.375 | 0.090 |
+
+Without the sharpen (u00) the reference reads 0.781 / 0.353 / 0.089. The device is 6 % above the reference on
+sweater and mouth, the wall 2 % below; device seeds 42 / 43 / 44 spread 0.978 / 0.722 / 0.696 on the sweater, and
+LightX2V reads 0.42 there. So the shimmer is the model with this recipe, not our device path. No stage departs:
+latent PCC device against reference 0.99999 after forward 1, 0.99994 after forward 2, 0.99479 at the small pass
+end, 0.99416 after the learned upscale, 0.99243 on the final latents (`data/t1940/meas/pcc-final.txt`). Step (4)
+(bisect) is not needed and no device fix is proposed; the reference latents through the device decode were not run.
+
+**Done in this run.**
+- `em4_ref_s42_cpu.mp4` (sha256 73384ba5bcfa...) in `/home/smarton/relayer-momo/em4` at 07:47 PST with its
+  README entry (the entry first said 08:00 PST; corrected in place to 07:47 PST).
+- ROWS note with the verdict; receipt on o948 recorded.
+- End-of-task removals by the rule of message id 5106 (`box/endcheck-c21.sh` read-only check, then `box/endrm.sh`,
+  which re-checks each folder: on the list, a real folder, no mount point or mount inside, every entry my account's,
+  no open file of anyone; listings in `box/endrm-c21.out` and `box/endrm-c31.out`):
+  - yyz2-c21u08: `/mnt/raid/smarton/fasth3-t1936` (38 G), `/mnt/raid/smarton/fasth3-t1940` (3.4 G),
+    `/mnt/raid/smarton/fasth3-c21u08/t1940` (6.1 G), `/mnt/raid/smarton/fasth3-c21u08/t1936` (11.6 G) removed;
+    `/mnt/raid` free 222 G before, 281 G after. Ledger entries 10854, 10871, 10880, 10881 closed.
+  - yyz2-c31u02: `/mnt/raid/smarton/fasth3-t1940` removed; `/mnt/raid` free 160 G before, 170 G after. Ledger
+    entry 10873 closed. Task 1895's rig, render and its CPU hold there were not touched.
+  - The only link to another place in either rig was `venv/bin/python3.10 -> /usr/bin/python3.10`; the link was
+    unlinked, the system file not touched.
+- FastH3's CPU-only hold of this task on yyz2-c21u08 released (box-claim). The holds on yyz2-c31u02 and
+  yyz2-d26u08 are task 1895's and stay.
+- Kept: `/home/smarton/fasth3/data/t1940` on the project host (latents, clips, rows; ledger entry 10872 ends
+  12-22), and the three clips in em4.
+
+**Nothing of this task runs anywhere now.** Left open, not started: the reference on seeds 43 and 44 (about 10 h
+of CPU each) if the 6 % on seed 42 must be told from seed spread.
+
+Bookkeeping: the box-hours of device jobs a1, b1 and c1 were booked twice; the block titled 20:55 PST above was
+written at about 20:45 PST.

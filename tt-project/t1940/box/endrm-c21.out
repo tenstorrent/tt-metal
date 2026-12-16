@@ -1,0 +1,70 @@
+LISTING /mnt/raid/smarton/fasth3-t1936 (7 entries, 0 not mine, 0 open):
+total 39280316
+drwxrwxr-x  2 smarton smarton        4096 Dec 16 00:40 .
+drwxr-xr-x 28 smarton smarton        4096 Dec 16 15:09 ..
+-rw-rw-r--  1 smarton smarton        1814 Dec 15 22:57 KEEP.txt
+-rw-rw-r--  1 smarton smarton          82 Dec 16 00:40 SHA256SUMS
+-rw-rw-r--  1 smarton smarton           0 Dec 16 00:31 get.lock
+-rw-rw-r--  1 smarton smarton         365 Dec 16 00:40 get.log
+-rw-rw-r--  1 smarton smarton        2008 Dec 15 22:08 get1936.sh
+-rw-rw-r--  1 smarton smarton 40222982712 Dec 16 00:37 v1t.safetensors
+REMOVED /mnt/raid/smarton/fasth3-t1936 rc 0 still there: no
+LISTING /mnt/raid/smarton/fasth3-t1940 (71031 entries, 0 not mine, 0 open):
+total 64
+drwxrwxr-x 14 smarton smarton 4096 Dec 16 02:02 .
+drwxr-xr-x 27 smarton smarton 4096 Dec 16 15:56 ..
+-rw-rw-r--  1 smarton smarton 1047 Dec 16 02:42 MANIFEST-rec.sha256
+-rw-rw-r--  1 smarton smarton 1302 Dec 16 02:42 MANIFEST.sha256
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 02:02 bin
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 02:02 code
+drwxrwxr-x 24 smarton smarton 4096 Dec 16 02:06 comfyui
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 12:48 detach
+drwxrwxr-x  4 smarton smarton 4096 Dec 16 02:06 dl
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 02:06 home
+drwxrwxr-x  3 smarton smarton 4096 Dec 16 02:02 in
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 02:06 models
+drwxrwxr-x  4 smarton smarton 4096 Dec 16 02:22 rec
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 02:07 setup
+drwxrwxr-x  3 smarton smarton 4096 Dec 16 02:44 tmp
+drwxrwxr-x  6 smarton smarton 4096 Dec 16 02:07 venv
+UNLINK /mnt/raid/smarton/fasth3-t1940/venv/bin/python3.10 -> /usr/bin/python3.10
+REMOVED /mnt/raid/smarton/fasth3-t1940 rc 0 still there: no
+LISTING /mnt/raid/smarton/fasth3-c21u08/t1940 (34775 entries, 0 not mine, 0 open):
+total 64
+drwxrwxr-x 13 smarton smarton 4096 Dec 16 01:47 .
+drwxrwxr-x 44 smarton smarton 4096 Dec 16 14:03 ..
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 01:46 bin
+drwxrwxr-x  3 smarton smarton 4096 Dec 16 00:39 cache
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 00:39 cwd
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 00:40 detach
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 01:46 env
+drwxrwxr-x  3 smarton smarton 4096 Dec 16 00:41 home
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 01:46 in
+-rw-rw-r--  1 smarton smarton   65 Dec 16 01:46 job.env
+-rw-r--r--  1 smarton smarton    0 Dec 16 01:47 job.lock
+-rw-rw-r--  1 smarton smarton 4279 Dec 16 01:47 job.sh
+drwxrwxr-x  5 smarton smarton 4096 Dec 16 01:47 jobs
+drwxrwxr-x  7 smarton smarton 4096 Dec 16 01:47 out
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 01:49 rc
+drwxrwxr-x  3 smarton smarton 4096 Dec 16 01:48 tmp
+REMOVED /mnt/raid/smarton/fasth3-c21u08/t1940 rc 0 still there: no
+LISTING /mnt/raid/smarton/fasth3-c21u08/t1936 (28213 entries, 0 not mine, 0 open):
+total 92
+drwxrwxr-x 12 smarton smarton  4096 Dec 15 23:55 .
+drwxrwxr-x 43 smarton smarton  4096 Dec 16 15:56 ..
+drwxrwxr-x  2 smarton smarton  4096 Dec 15 22:57 bin
+drwxrwxr-x  3 smarton smarton  4096 Dec 15 23:10 cache
+drwxrwxr-x  2 smarton smarton  4096 Dec 15 22:57 cwd
+drwxrwxr-x  2 smarton smarton  4096 Dec 15 23:33 env
+drwxrwxr-x  3 smarton smarton  4096 Dec 15 23:10 home
+drwxrwxr-x  2 smarton smarton  4096 Dec 15 22:57 in
+-rw-rw-r--  1 smarton smarton    65 Dec 15 22:57 job.env
+-rw-r--r--  1 smarton smarton     0 Dec 15 23:55 job.lock
+-rw-rw-r--  1 smarton smarton  4279 Dec 15 23:55 job.sh
+drwxrwxr-x  8 smarton smarton  4096 Dec 15 23:55 jobs
+drwxrwxr-x  9 smarton smarton  4096 Dec 15 23:55 out
+-rw-rw-r--  1 smarton smarton 16095 Dec 15 23:55 quiet.sh
+drwxrwxr-x  2 smarton smarton  4096 Dec 15 23:57 rc
+drwxrwxr-x  3 smarton smarton 20480 Dec 15 23:56 tmp
+REMOVED /mnt/raid/smarton/fasth3-c21u08/t1936 rc 0 still there: no
+FREE /mnt/raid 281G at 07:56:08 PST 12-16

@@ -1,0 +1,25 @@
+LINKS_IN 0
+BEFORE 160G
+LISTING /mnt/raid/smarton/fasth3-t1940 (71001 entries, 0 not mine, 0 open):
+total 72
+drwxrwxr-x 16 smarton smarton 4096 Dec 16 03:05 .
+drwxr-xr-x 56 smarton smarton 4096 Dec 16 15:11 ..
+-rw-rw-r--  1 smarton smarton 1047 Dec 16 02:09 MANIFEST-rec.sha256
+-rw-rw-r--  1 smarton smarton  589 Dec 16 00:54 MANIFEST.sha256
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 02:01 bin
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 02:01 code
+drwxrwxr-x 24 smarton smarton 4096 Dec 16 00:58 comfyui
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 15:40 detach
+drwxrwxr-x  8 smarton smarton 4096 Dec 16 00:59 dl
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 00:58 home
+drwxrwxr-x  3 smarton smarton 4096 Dec 16 12:51 in
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 02:20 models
+drwxrwxr-x  6 smarton smarton 4096 Dec 16 15:40 out-dec
+drwxrwxr-x  4 smarton smarton 4096 Dec 16 02:12 rec
+drwxrwxr-x  2 smarton smarton 4096 Dec 16 01:07 setup
+drwxrwxr-x  3 smarton smarton 4096 Dec 16 12:50 stage-ref
+drwxrwxr-x  3 smarton smarton 4096 Dec 16 13:27 tmp
+drwxrwxr-x  6 smarton smarton 4096 Dec 16 00:59 venv
+UNLINK /mnt/raid/smarton/fasth3-t1940/venv/bin/python3.10 -> /usr/bin/python3.10
+REMOVED /mnt/raid/smarton/fasth3-t1940 rc 0 still there: no
+FREE /mnt/raid 170G at 07:56:37 PST 12-16
