@@ -76,10 +76,35 @@ job: `off` (T1951_FLOOR=0) then `on` (T1951_FLOOR=1). Sent with
 
 - 01:37 PST: kit copied and renamed, not yet edited. No job sent. No tree change.
 - 01:42 PST: pass line committed (9eef787f1870). Kit files still to write; nothing on c21u08 yet.
+- 01:52 PST: kit written: `drive1951.py` (driver), `job1951c.sh` (the job's command on c21u08, two
+  processes in one job, modes check / warm / run), `send1951c.sh` (sender: warm-up tag w1, then timed
+  tag t1 with BROKER_BOX_QUIET=1; a job that ends 7 is sent once more as w2 / t2). Tracked copies in
+  `tt-project/t1951/`; the copies that run are in `/home/smarton/fasth3/data/t1951/job`.
+- Design change against "Job design" above: `fine` (rung 78080) runs in the floor-OFF process, last,
+  with `long`'s pictures and seeds (same noise as `long`, another rung). Off: long, short, fine.
+  On: long, and short when off got through it.
+- Box facts 01:50 PST (yyz2-c21u08): /mnt/raid 172 G free; staged leaf
+  `cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln` 39.5 G (never let a second leaf
+  be written: the body refuses when it is missing); t1946's kernel cache 748 MB; 1-minute load 18.5
+  from other accounts (the QUIET row will likely read not clean: post both loads).
+
+## Paths this task writes on yyz2-c21u08 (for the hand-off)
+
+`/mnt/raid/smarton/fasth3-c21u08/t1951/`: `job.env`, `job/`, `cache/jit-91b739f8f40b` (copy of
+t1946's kernel cache), `home`, `tmp`, `cwd`, `jobs/<tag>`, `out/<tag>/{off,on}`, `job.lock`, and what
+send.sh writes there (`job.sh`, `rc/<tag>`). Nothing else on the box.
 
 ## Next step
 
-Edit `/home/smarton/fasth3/data/t1951/job/drive1951.py` (blocks, floor override, serve ladder for
-plain, `packed sequence` in KEEP, key planes), write `job1951c.sh` and the sender, stage
-`$T/t1951` on c21u08, run the body's `check` mode, send warm-up then timed job detached, hand off
-waiting on the sender.
+1. Stage `$T/t1951` on c21u08 (df first), `bash $T/t1951/job/job1951c.sh x check` there.
+2. `ttp detach t1951-c21 --step none --idle-ok "waits on the yyz2-c21u08 broker" -- bash
+   /home/smarton/fasth3/data/t1951/job/send1951c.sh send`; note tags; `ttp obligation progress o973`.
+3. Hand off waiting on the sender. After it: rows in `/home/smarton/fasth3/data/t1951/out/<tag>/{off,on}`
+   (`rows.jsonl`, `ykeys-<block>-s<seed>.npy`, `clip-<block>-s<seed>.mp4`, `audio-...npy`), the folder
+   named in `/home/smarton/fasth3/data/t1951/timed.final`, QUIET row in `out/<tag>/QUIET`.
+   Measures: luma / detail at frames 0, 8, 24, 120 and last-frame PSNR from the key planes against each
+   clip's own shifted pictures (shift = 10 * block index + seed - 41; `_new_inputs` in the driver),
+   still flicker (`tt-project/t1923/measure1923.py`), background stability
+   (`models/tt_dit/tests/models/ltx/tools/h3_bg_stability.py`, on against off per rung), sound
+   (`tt-project/t1886/rows1886.py sound_stats`). Then the ROWS note, the judge against the pass line,
+   and the landing or the proposal.
