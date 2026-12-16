@@ -4,6 +4,10 @@
 
 #include "native_matmul.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <list>
 #include <map>
 #include <mutex>
 #include <regex>
@@ -58,14 +62,46 @@ struct Last {
 }  // namespace ttnn::experimental::automatmul::native_detail
 
 namespace ttnn::experimental::prim::automatmul {
-// a weight's planned call signatures (the Python op's w._memo / w._plans, per weight): valid for one generation
+// a weight's planned call signatures (the Python op's w._memo / w._plans, per weight): valid for one generation.
+// USE (DESIGN §2.40): bounded, least recently used first out (PLAN_CACHE_MAX)
 struct CallCache {
+    using Key = ttnn::experimental::automatmul::native_detail::Key;
+    using EntryPtr = std::shared_ptr<const ttnn::experimental::automatmul::native_detail::Entry>;
     std::mutex mu;
     uint64_t gen = 0;
-    std::map<ttnn::experimental::automatmul::native_detail::Key,
-             std::shared_ptr<const ttnn::experimental::automatmul::native_detail::Entry>>
-        plans;
+    std::list<Key> order;  // most recently used first
+    std::map<Key, std::pair<EntryPtr, std::list<Key>::iterator>> plans;
     std::optional<ttnn::experimental::automatmul::native_detail::Last> last;
+    void clear() {
+        plans.clear();
+        order.clear();
+    }
+    EntryPtr find(const Key& k) {  // (touches the entry)
+        auto it = plans.find(k);
+        if (it == plans.end()) {
+            return nullptr;
+        }
+        order.splice(order.begin(), order, it->second.second);
+        return it->second.first;
+    }
+    // -> the number of entries dropped to stay within the bound
+    uint64_t put(const Key& k, EntryPtr e) {
+        auto it = plans.find(k);
+        if (it != plans.end()) {
+            it->second.first = std::move(e);
+            order.splice(order.begin(), order, it->second.second);
+            return 0;
+        }
+        order.push_front(k);
+        plans.emplace(k, std::make_pair(std::move(e), order.begin()));
+        uint64_t dropped = 0;
+        while (plans.size() > ttnn::experimental::automatmul::plan_cache_max()) {
+            plans.erase(order.back());
+            order.pop_back();
+            ++dropped;
+        }
+        return dropped;
+    }
 };
 }  // namespace ttnn::experimental::prim::automatmul
 
@@ -82,6 +118,7 @@ namespace cost = prim::cost;
 
 std::mutex g_mu;
 MatmulStats g_stats;
+std::atomic<size_t> g_plan_cache_max{PLAN_CACHE_MAX};
 
 prim::CallCache& cache_of(const prim::WeightLayout& w) {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -504,8 +541,22 @@ Tensor matmul(
             epi.out_geo.reset();
         }
     }
-    const Key key{M, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
+    // USE (DESIGN §2.40): planned and keyed on whole input tiles (plan_rows), not the exact M: M 33 and M 64 share
+    // one plan (the programs, keyed on the exact shape, still build per M)
+    const uint32_t Mp = plan_rows(M, th);
+    const Key key{Mp, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
                   force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra};
+    auto plan_timed = [&]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto en = std::make_shared<const Entry>(
+            plan_entry(a, *layout, epi, Mp, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force, omc));
+        const uint64_t ns = uint64_t(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        std::lock_guard<std::mutex> g(g_mu);
+        g_stats.plan_ns += ns;
+        g_stats.plan_max_ns = std::max(g_stats.plan_max_ns, ns);
+        return en;
+    };
     auto& cache = cache_of(*layout);
     std::shared_ptr<const Entry> e;
     {
@@ -515,22 +566,20 @@ Tensor matmul(
             ++g_stats.calls;
         }
         if (cache.gen != generation()) {  // a debug hook, switch or new die since: re-derive every signature
-            cache.plans.clear();
+            cache.clear();
             cache.gen = generation();
         }
-        auto it = cache.plans.find(key);
-        if (it == cache.plans.end()) {
+        e = cache.find(key);
+        if (!e) {
             {
                 std::lock_guard<std::mutex> g(g_mu);
                 ++g_stats.planned;
             }
-            it = cache.plans
-                     .emplace(key, std::make_shared<const Entry>(plan_entry(a, *layout, epi, M, th, in_l1, out_l1,
-                                                                             in_sh, out_sh, output.has_value(), force,
-                                                                             omc)))
-                     .first;
+            e = plan_timed();
+            const uint64_t dropped = cache.put(key, e);
+            std::lock_guard<std::mutex> g(g_mu);
+            g_stats.evicted += dropped;
         }
-        e = it->second;
         cache.last = Last{e, M, th, epi, {}};  // (an L1S fallback's inner call records itself after this)
     }
     // NAT: the call, and whether its bias was fused (recorded on the weight's last call for matmul_io)
@@ -557,8 +606,12 @@ Tensor matmul(
                 std::lock_guard<std::mutex> g(g_mu);
                 ++g_stats.replanned;
             }
-            e = cache.plans[key] = std::make_shared<const Entry>(
-                plan_entry(a, *layout, epi, M, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force, omc));
+            e = plan_timed();
+            const uint64_t dropped = cache.put(key, e);
+            {
+                std::lock_guard<std::mutex> g(g_mu);
+                g_stats.evicted += dropped;
+            }
             cache.last = Last{e, M, th, epi, {}};
         }
         return launch_rec(*e);
@@ -651,6 +704,9 @@ void set_last_io(const prim::WeightLayout& w, const std::vector<std::string>& io
         cache.last->io = std::move(all);
     }
 }
+
+size_t plan_cache_max() { return g_plan_cache_max.load(); }
+void set_plan_cache_max(size_t n) { g_plan_cache_max.store(std::max<size_t>(1, n)); }
 
 MatmulStats matmul_stats() {
     std::lock_guard<std::mutex> lock(g_mu);

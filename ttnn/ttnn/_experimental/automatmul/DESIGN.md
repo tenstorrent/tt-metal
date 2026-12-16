@@ -4598,7 +4598,8 @@ call caches key on every property their programs depend on. Handover with the ex
     prepared weight's must match); fp32 accumulation always (an `fp32_dest_acc_en=False` request gets more accuracy
     than asked, never less; superseded by ISR-7, §2.25: `fp32_dest_acc_en=False` now runs a bf16 Dst); `packer_l1_acc` / `math_approx_mode` are the planner's. `program_config` and `core_grid`
     are ignored except `fused_activation` (taken when `activation` is None; a conflicting pair is refused) and
-    `untilize_out` (row-major output). `global_cb` and `sub_device_id` are refused: the programs use the whole worker
+    `untilize_out` (row-major output) (superseded by USE, §2.40: `core_grid` and a `program_config` grid smaller than
+    the device's are refused). `global_cb` and `sub_device_id` are refused: the programs use the whole worker
     grid, and the prefetcher's ring is a different program shape.
   - **Bias = add after the matmul,** the activation as the add's post-activation (`act(a W + b)`, ttnn.linear's
     order); with a bias the kernels write interleaved and a sharded result is made after the add. Refused with
@@ -7583,7 +7584,136 @@ stamps exists; the deterministic KRESP=rr is no better on hrv_glx and not faster
 fill and tail terms (fewer expansions); the BANDS Sim setup per plan rather than per clock (its classes, phases and
 groups depend on the clock only through the channel rates).
 
-### 2.41 Every second operand tt-metal's matmul accepts, served natively (NWT, 2026-12-16)
+### 2.40 Drop-in use: trace capture, first-call cost, the fallback, the hardware guard, the store (USE, 2026-12-16)
+
+Branch tcheda/automatmul-use, from the drop-in audit (release_2026-11-27/docs/DROPIN_AUDIT.md items 2, 3, 5, 8, 11, 12,
+16) and two user decisions relayed by the coordinator (core_grid; the fallback stays opt-in). Tests:
+`test_automatmul_use.py`; changed expectations in `test_automatmul_io.py` (program_config, refusals, model calls) and
+`test_automatmul_act.py::test_act_unsupported`.
+
+- **(1) Trace capture of an unwarmed signature: a ValueError naming the warm-up; per-core args cannot help.** tt-metal
+  exposes the capture state (`MeshCommandQueue::trace_id()`, public in `tt-metalium/execution/mesh_command_queue.hpp`).
+  But the table write happens only on a ttnn program-cache miss (`native_create`), and tt-metal refuses every
+  program-cache miss during a capture anyway: `MeshWorkloadImpl::load_binaries` TT_FATALs "Cannot load new binaries
+  during trace capture ... Warm up before capturing a trace" (tt_metal/distributed/mesh_workload.cpp:804-809). So the
+  ARGTAB=0 path (per-core args) would fail one step later, and **ttnn.linear cannot be captured on first use either**
+  (the audit's item 2 said it could; corrected here and in the README's migration notes). Decision: on a program-cache
+  miss while a capture is open on the queue ttnn dispatches to (or the store writes through), `argtab::refuse_in_capture`
+  throws std::invalid_argument (Python ValueError) "automatmul: trace capture: ... not warmed up ... run the call once
+  ... or warmup(w, Ms, ...)" before anything is built or written: in `native_create`, the LaunchSpec / MeshLaunchSpec
+  factories and `Store::write` (the collectives place tables at call time). A plan-cache miss whose program is cached
+  (a second weight of a warmed shape: host-only planning) captures as before. The fallback never catches this error.
+  Test: `test_use_trace_unwarmed` (refusal with and without fallback; warmup() refused inside a capture; a second
+  weight of a warmed shape captured and replayed bit-identically; warmup() then capture, replay = eager).
+- **(2) Plans keyed on whole input tiles; programs still on the exact shape.** Is the plan a function of Mt only? Not
+  strictly: the C++ planner reads the exact M in `call_path.cpp` (half32 at M <= 16; `M > 32`, `M > BANDS_MAX_M`; the
+  sharded conversion and bias-add bytes M x K / M x N), `bands::tile_h_for(M)` (8 / 16 / 32 rows), `hw::act_half`
+  (min(16, M) epilogue rows) and `cost_rows` (act tail); 2D and 1D start from `cdiv(M, 32)`. Measured with the offline
+  harness (scorer_acc's 332 cases, pharn on 0a122751070): every case re-planned at other M of its tile bucket (th 32:
+  the bucket's first row, +7, the midpoint, M - 1; M 32 against 17 / 24 / 31; M 16 against 1 / 8 / 15; th 16 cases at
+  their bucket's first row and M - 1): 1140 + 32 variants, 0 pick changes (prices differ by the byte terms only).
+  Decision: the plan key and the planner's M are `plan_rows(M, th)` = Mt x th, with the 32-row half-tile class
+  M <= 16 kept apart (16); for every M in a bucket the planner sees the same canonical M, so the plan does not depend
+  on call history (the M actually run is kept for last_info's geometry). All 332 release cases have M = plan_rows(M),
+  so their picks are unchanged by construction; the pick diff of this tree against 0a122751070 is 0 / 332 (full SIG
+  lines, prices included). Program-cache keys stay correct by construction: `native_launch_hash` still carries the
+  input's logical shape, and the builders read the exact M (`bands::shape5`, `act_half`'s defines at M <= 16, ROWS), so
+  a new M in a planned bucket builds its program (a JIT hit where the compile-time args are Mt-only). Keying programs
+  on padded rows was not done (it needs every builder proven Mt-only; §4 USE-2).
+  - The per-weight call cache is an LRU (`PLAN_CACHE_MAX` = 256 signatures; an evicted one is planned again: host time
+    only, the same plan). Test hook `automatmul_plan_cache_limit(n)`. Tests: `test_use_plan_cache_tiles` (M 33 / 64 / 40
+    one plan, M 16 / 8 and 17 / 32 two classes, results right), `test_use_plan_cache_lru`.
+  - `amm.warmup(w, Ms, input_dtype=, input_memory_config=, input_tile=, **matmul_kwargs)`: one real call per M on a
+    zero input, device synchronized; plans, places tables, builds and compiles (conversions included). Refused inside a
+    capture. Planning in parallel threads was not done (the tables and programs need the device anyway).
+  - Planning time is unchanged (no planner change): offline cold, one Mac core, 332 cases: median 5.65 ms, p90 14.8 ms,
+    max 78.7 ms (within the 100 ms target; the ~103 ms Galaxy-host maximum is the coordinator's figure).
+  - New counters (`amm.stats(device)`): plan_ns / plan_max_ns, evicted; the store's writes / write_ns / max bytes.
+    First-call numbers before / after: below ("Device results").
+- **(3) The opt-in fallback; core_grid refused; ttnn.linear's two missing arguments; activations outside the fused
+  list.**
+  - `fallback=True` on a call, or `AMM_FALLBACK=1` for calls that do not pass it; off by default (no silent conversion
+    to another op; user decision 2026-12-16). On ValueError / TypeError / NotImplementedError from automatmul (unknown
+    keyword arguments become a TypeError first), the call runs `ttnn.linear` (with a bias, in0_column_offset, or from
+    amm.linear) or `ttnn.matmul` with the caller's arguments (math_fidelity without a compute_kernel_config becomes one
+    with an fp32 Dst, automatmul's default). `last_info` reads `{"mode": "ttnn.linear" | "ttnn.matmul", "fallback":
+    "<type>: <message>"}` (per AutoMatmulWeight; `amm.last_info(tensor)` for a raw weight); logged once per (refusal,
+    shapes). Needs a weight ttnn reads (a ttnn tensor, or prepare_weight of one read in place); a strip weight raises
+    with the reason. Not for the trace-capture refusal. The operands automatmul does not serve yet (L1 / runtime second
+    operands, per-expert weights in other layouts, sparse_matmul) are being made native by a separate agent; the docs
+    describe the fallback as a bring-up aid, not their plan. Test: `test_use_fallback`.
+  - `core_grid`: refused with ValueError naming a rectangular sub_device_id and ttnn.matmul (user decision 2026-12-16;
+    it had been accepted and silently ignored).
+  - `program_config` (user decision 2026-12-16, same principle): a `compute_with_storage_grid_size` smaller than the
+    device's worker grid (x or y) is refused with ValueError, since ignoring it would use the cores the caller meant to
+    leave free; not checked with a sub_device_id (its rectangle confines the programs). Configs without a grid
+    (DRAM-sharded) and whole-grid configs are taken: fused_activation and untilize_out work, the tuning fields
+    (blocking, subblocks, per_core_*, num_workers_per_dram_bank, hop_cores, ...) are ignored silently and documented
+    so. Consequence: tt_transformers' 8 x 8 configs are refused on Blackhole's 11 x 10 / 12 x 10 grids (the model test's
+    2D config now carries the device grid). Tests: `test_use_program_config_grid`, `test_io_program_config`.
+  - `in0_column_offset`: converted, one ttnn.slice of a's columns [offset, offset + K) (tile-aligned offset, interleaved
+    TILE a, no transpose_a: tt-metal's conditions), recorded in last_info io. A native in-place read needs the in0
+    readers' column offset (kernels: the krn agent; §4 USE-3). `prefetcher_pipes`: empty (ttnn's default) accepted,
+    non-empty refused like global_cb. Test: `test_use_linear_arguments`.
+  - **Activations outside the fused list run after the call as one ttnn.unary_chain** (the cheap version): the strings
+    of ttnn's `string_to_unary_with_param` automatmul does not fuse (exp, sqrt, rsqrt, recip, log / log1p / log2 /
+    log10, sin / cos / sinh / cosh, abs, sign, square, xielu, hardmish, mish / mish_approx; parameters copied from
+    unary_op_utils.cpp) and a UnaryOpType / UnaryWithParam of another op. That is what ttnn.linear does for an
+    activation it does not fuse (matmul.cpp: unary_chain after). Applied after the bias (act(a W + b)); not with SwiGLU
+    or a bf4 output (unary_chain has no bf4); with a preallocated output, written by the unary_chain. Fusing them would
+    need each SFPU form in the epilogue kernels and its cycles in the price (krn / prv agents). Test:
+    `test_use_trailing_activation`; `test_io_refusals` / `test_act_unsupported` now refuse an unknown name.
+- **(4) Hardware guard.** `check_supported` in `new_device` (first sight; every prepare / wrap / reserve passes through
+  it): arch BLACKHOLE, `allocator()->get_num_banks(DRAM) == hw::NUM_BANKS` (8: the kernels address banks as p % 8) and
+  a worker grid of 11 x 10 (QB2 / p300c) or 12 x 10 (Galaxy), the grids the model and kernels were measured on;
+  anything else gets a ValueError naming ttnn.linear and the fallback. `is_galaxy()` is true for
+  ClusterType::BLACKHOLE_GALAXY only (GALAXY is the Wormhole Galaxy). Test: `test_use_hardware_guard` (the positive
+  side; no Wormhole or p100 in the pool).
+- **(5) The argument-table store: kept at 16 KB, now releasable; no CB cap.**
+  - First chunk kept at 16 KB per core (coordinator decision): a smaller one grows after the caller holds L1 buffers,
+    N13 refuses the growth and the kernels keep per-core args, which costs device time in traced replays (§2.18 N13 /
+    X7). The README's "1 KB" was stale and is fixed.
+  - `amm.reserve(device, kb)` (public; sizes the store up front), `amm.release(device)`: finishes the queues, frees
+    the store, bumps `argtab::release_epoch()`, which `native_launch_hash` carries when nonzero (the default key is
+    unchanged), so no cached program holding a released table address is launched again; refused inside a capture and
+    on a device with fused-collective tables (their cached LaunchSpecs keep the addresses). Traces captured before must
+    be released by the caller first. A refused growth or a full store logs one warning per store naming reserve().
+    Test: `test_use_store_reserve_release`.
+  - **CB-room cap: measured, not landed.** Offline, the 332 cases with the plan's room capped: 1392 KB (no effective
+    cap: the default room is ~1400 KB): 0 changes; 1344 KB (~95 % of free L1): 5 / 332 picks change, all priced slower
+    (+0.3 % to +1.6 %: l70_ff2_p4k QB2 / Galaxy, q27_gateup_p4k QB2); 1280 KB (~90 %): 9 / 332, +0.3 % to +7.0 %
+    (q27_gateup_p4k QB2 1184.3 -> 1267.1 us). No default cap can be had without slower picks; an opt-in cap was not
+    added (no new switch; the CB-clash re-plan already handles later caller allocations).
+- **(6) Docs.** README: the I/O table, the Not-supported list, the store, the bias wording, the mesh-check claim, the
+  ⌈N/32⌉ % 8 paragraph, "Migrating from ttnn.linear" (warm-up, the fallback, numerics, the hang-safety status) and
+  "Environment switches" (AMM_2D_FORCE, AMM_BATCHED, AMM_1D_PCN, AMM_GLX_WLAT, AMM_KERNEL_DIR; AMM_2D_OUT_LINKS is read
+  once per process and reset_caches() does not re-read it: documented, not changed, since it lives in cost2d.cpp,
+  the prv agent's file). SUPPORT_MATRIX: "Not yet a drop-in" rewritten, the stale paragraphs and rows, Validation
+  marked as predating the tree. The automatmul_matmul binding docstring (bias, trace, plan cache).
+- **Device results (exabox 285769, qb2-120-p03t06 die 0, tree bb9782cb450, 2026-12-16; reset first, completed, host
+  reset on exit).**
+  - Suite, one pytest process per file, all green: use 11 passed; io 594 passed, 1 skipped; raw 130 passed, 1 skipped;
+    act 127; act_fast 242; epi 118; guard 5; 1d 82; l1room 11; l1s 81 passed, 2 skipped; mlp 17; int_combos 18;
+    test_automatmul 177 passed, 2 skipped; ccl 49 (one process, 1 x 4 mesh). glxmesh not run (Galaxy only).
+  - First-call cost (firstcall.py; the base is cd20e9280f3, 0a122751070's code; same die, same process order; per
+    call the first call's wall time, device synchronized; "warm" = a second process on the same JIT cache):
+    - A new M inside an already planned tile bucket (M 100 / 110 / 120 after M 128): base 16-23 ms per call (a plan:
+      w.plan alone 17-29 ms for BANDS at those Ms), USE 0.75-1.2 ms (no plan; one 0.27 ms table write and the program build
+      from the JIT cache). Over the three weights x three Ms: base 175 ms, USE 9.5 ms.
+    - Decode M 1 / 4 / 8 / 16 (four signatures before, one class now): warm process, base 29 / 64 / 29 ms per weight,
+      USE 11 / 21 / 11 ms. Bucket M 1000-1024: base 12-29 ms, USE 9-14 ms (warm).
+    - New Mt (32 / 128 / 512 / 2048): unchanged, as it must be (warm 50-69 ms for four signatures; plan 35-51 ms of
+      it, tables 3.8-4.2 ms for 14-15 writes, 0.27 ms each). With a cold JIT cache every new kernel variant compiles:
+      ~280-390 ms per first call, the same in both trees; that is the dominant first-call cost, and warmup() or a
+      warm disk cache is its only cure.
+    - In the test (`test_use_plan_cache_tiles`, BANDS 1024 x 1024): M 33 12.7 ms (plan 5.6, 3 table writes 0.8), M 64 /
+      40 then 1.2 ms (no plan, 1 table write 0.27 ms).
+  - The store across the suite (1668 tests, the plugin reads it after each test; a fresh device per test): matmul
+    tests hold 16 KB per core and use at most 1.4 KB (test_use_plan_cache_tiles); collective tests hold 32 KB (their
+    reserve) and use at most 7.4 KB (ccl matmul_reduce_scatter_multichunk); 0 growth chunks, 0 N13 refusals, 0 full.
+    With the earlier multi-shape measurements (§2.16 store sizing: 6-10 KB for a process with several large shapes),
+    16 KB holds a model's tables without growth.
+### 2.42 Every second operand tt-metal's matmul accepts, served natively (NWT, 2026-12-16)
 
 Goal (user, standing): every operand configuration tt-metal's ttnn.matmul / ttnn.linear accepts runs natively, with no
 prepare step and no conversion, never slower than tt-metal. This entry covers the second operand (in1) and the calls
@@ -9609,10 +9739,19 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   implementation and stay valid only as recorded values). Move the guard gtest (its hand-built cases at least) into `tests/ttnn/unit_tests/gtests`,
   or bind `guard::mcast_violations` / `bcast_tree` and restore the Python cases against C++.
 
-- **NWT-1 (2026-12-16, §2.41): trb weights priced on the row loop.** [N, K] weights (trb, NAT) run matmul_block (AMM_IN1_TR) but are priced on the row loop's pair cycles
+- **USE-1 (§2.40): the table write rewrites the whole chunk.** `Store::place` writes the chunk's every word on every
+  core for each new table (16 KB x 110 cores = 1.76 MB per placement, blocking). Writing only the new table's words
+  needs one write per core (the table is a column of every core's page). First-call cost, not steady state.
+- **USE-2 (§2.40): programs keyed on padded rows.** Plans are shared per tile bucket; programs are not (the builders
+  read the exact M: bands::shape5, act_half's defines at M <= 16, ROWS). Proving every builder Mt-only above 16 rows
+  would let a new M in a planned bucket reuse the program (no build at all).
+- **USE-3 (§2.40): in0_column_offset read in place** (today one ttnn.slice): the in0 readers' column offset (kernels).
+- **USE-4 (audit items 3, 6): an on-disk plan cache / plan export-import** (pinned plans across processes and hosts)
+  was not done.
+- **NWT-1 (2026-12-16, §2.42): trb weights priced on the row loop.** [N, K] weights (trb, NAT) run matmul_block (AMM_IN1_TR) but are priced on the row loop's pair cycles
   (cost2d `mm_pair_cycles` with sw >= sh). The mechanism exists (`mmb`); turning it on for trb moves trb picks, so it
   waits for the pricing owner (PRV).
-- **NWT-2 (2026-12-16, §2.41): matmul_block 1 x 1 and the unpacker transpose unmeasured.** matmul_block's 1 x 1 subblock and the unpacker transpose's cost are not measured; R2's device job measures
+- **NWT-2 (2026-12-16, §2.42): matmul_block 1 x 1 and the unpacker transpose unmeasured.** matmul_block's 1 x 1 subblock and the unpacker transpose's cost are not measured; R2's device job measures
   them (transposed vs plain tiles, same shapes).
 
 ## 5. Contradictions between sources (latest state)

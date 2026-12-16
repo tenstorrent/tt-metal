@@ -4,6 +4,7 @@
 
 #include "automatmul_device_operation.hpp"
 #include "amm_debug.hpp"
+#include "arg_tables.hpp"
 
 #include <functional>
 
@@ -264,6 +265,13 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
     // reran A's program). An empty table adds nothing, so the default key is unchanged.
     if (const std::string dk = debug::key(); !dk.empty()) {
         combine(h, std::hash<std::string>{}(dk));
+    }
+    // USE (DESIGN §2.40): after automatmul.release() the old table addresses are gone: no program built before it may
+    // hit (0 until the first release, so the default key is unchanged)
+    if (L.arg_tables) {
+        if (const uint64_t ep = argtab::release_epoch(); ep != 0) {
+            combine(h, 0x5E1EA5EULL + ep);
+        }
     }
     return h;
 }

@@ -6,6 +6,8 @@
 #include "amm_debug.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <stdexcept>
 
 #include <algorithm>
 #include <fstream>
@@ -35,6 +37,13 @@
 #else
 #include <tt-metalium/mesh_device.hpp>
 #endif
+#if __has_include(<tt-metalium/execution/mesh_command_queue.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#else
+#include <tt-metalium/mesh_command_queue.hpp>
+#endif
+#include <tt-logger/tt-logger.hpp>
+#include "ttnn/core.hpp"
 #include <tt_stl/assert.hpp>
 
 namespace ttnn::experimental::prim::automatmul::argtab {
@@ -402,6 +411,34 @@ MeshConverted convert_mesh(
     return out;
 }
 
+// ------------------------------------------------------------------------------------------------ trace capture
+bool capturing(tt::tt_metal::distributed::MeshDevice* device) {
+    // the queue ttnn dispatches this op to, and the one the store writes through (they differ only when a caller
+    // selected another queue for ttnn)
+    try {
+        return ttnn::core::current_mesh_command_queue(*device).trace_id().has_value() ||
+               device->mesh_command_queue().trace_id().has_value();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+void refuse_in_capture(tt::tt_metal::distributed::MeshDevice* device, const char* what) {
+    if (capturing(device)) {
+        throw std::invalid_argument(
+            std::string("automatmul: trace capture: ") + what +
+            ": this call signature was not warmed up before the capture. tt-metal cannot build, load or write "
+            "anything for a new program while a trace is captured (ttnn.linear neither): run the call once before "
+            "begin_trace_capture, or warm its signatures with ttnn.experimental.automatmul.warmup(w, Ms, ...)");
+    }
+}
+
+namespace {
+std::atomic<uint64_t> g_release_epoch{0};
+}  // namespace
+
+uint64_t release_epoch() { return g_release_epoch.load(); }
+
 // ------------------------------------------------------------------------------------------------ the store
 namespace {
 std::mutex g_mu;
@@ -423,6 +460,41 @@ Store& Store::of(tt::tt_metal::distributed::MeshDevice* device) {
         s.reset(new Store(device));
     }
     return *s;
+}
+
+uint32_t Store::release(tt::tt_metal::distributed::MeshDevice* device) {
+    refuse_in_capture(device, "release()");
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_stores.find(device);
+    if (it == g_stores.end() || !it->second || it->second->device_id_ != device->id()) {
+        return 0;
+    }
+    Store& s = *it->second;
+    if (s.per_die_tables_ > 0) {
+        throw std::invalid_argument(
+            "automatmul: release(): fused-collective weights (all_gather_matmul / matmul_reduce_scatter) hold "
+            "tables in this device's store and their cached launches keep the addresses; release is not available "
+            "on a device that ran a fused collective");
+    }
+    const uint32_t freed = s.bytes_per_core();
+    // programs already enqueued may still read their tables: let them finish before the L1 is handed back
+    tt::tt_metal::distributed::Finish(ttnn::core::current_mesh_command_queue(*device));
+    tt::tt_metal::distributed::Finish(device->mesh_command_queue());
+    g_release_epoch.fetch_add(1);
+    g_stores.erase(it);  // (the buffers are freed with the store; the next call makes a new one)
+    return freed;
+}
+
+void Store::warn_refused(const char* why) {
+    if (warned_) {
+        return;
+    }
+    warned_ = true;
+    log_warning(tt::LogOp,
+                "automatmul: an argument table was not placed ({}); its kernels keep per-core runtime args, which "
+                "costs device time in traced replays. Size the store before the model's L1 tensors exist with "
+                "ttnn.experimental.automatmul.reserve(device, kb) (store: {} KB per core held, {} KB used)",
+                why, bytes_per_core() / 1024, used_bytes_per_core() / 1024);
 }
 
 Store::Store(tt::tt_metal::distributed::MeshDevice* device) : device_(device), device_id_(device->id()) {
@@ -458,6 +530,8 @@ Store::Chunk* Store::chunk_for(uint32_t need) {
     if (have + words > ARENA_MAX_WORDS) {
         words = (ARENA_MAX_WORDS - have) / 64 * 64;
         if (need > words || words == 0) {
+            ++refused_full_;
+            warn_refused("the store is at its 64 KB per core cap");
             return nullptr;
         }
     }
@@ -497,6 +571,7 @@ Store::Chunk* Store::alloc(uint32_t words) {
         }
         if (!mine) {
             ++refused_n13_;
+            warn_refused("a growth chunk would land below the caller's L1 tensors (N13)");
             return nullptr;  // (buf released here)
         }
     }
@@ -504,10 +579,23 @@ Store::Chunk* Store::alloc(uint32_t words) {
         Chunk{words, 0, addr, std::vector<std::vector<uint32_t>>(nd_, std::vector<uint32_t>(size_t(ncores) * words, 0))});
     buffers_.push_back(buf);
     chunks_.push_back(std::move(c));
+    max_bytes_ = std::max(max_bytes_, bytes_per_core());
     return chunks_.back().get();
 }
 
 void Store::write(Chunk& c) {
+    // USE: a new table means a new program; inside a trace capture tt-metal refuses the write (and the program)
+    refuse_in_capture(device_, "argument-table write");
+    const auto t0 = std::chrono::steady_clock::now();
+    ++writes_;
+    struct Timed {
+        uint64_t& ns;
+        std::chrono::steady_clock::time_point t0;
+        ~Timed() {
+            ns += uint64_t(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        }
+    } timed{write_ns_, t0};
     std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> buf;
     for (const auto& b : buffers_) {
         if (static_cast<uint32_t>(b->address()) == c.addr) {
@@ -612,6 +700,7 @@ std::optional<uint32_t> Store::place_per_die(const std::map<uint32_t, Rows>& per
     if (c == nullptr) {
         return std::nullopt;
     }
+    ++per_die_tables_;
     const uint32_t off = c->used;
     for (const auto& [d, rows] : per_die) {
         for (const auto& [core, r] : rows) {

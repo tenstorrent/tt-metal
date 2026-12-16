@@ -172,7 +172,7 @@ struct Chunk {
 std::optional<std::pair<double, Chunk>> plan_batched(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
     std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw);
-// NWT R1: sparse_matmul's item space (DESIGN §2.41 R1). items: T (b-sparse: in0 batches x E; a-sparse / both: the
+// NWT R1: sparse_matmul's item space (DESIGN §2.42 R1). items: T (b-sparse: in0 batches x E; a-sparse / both: the
 // mask's entries; indexed: k); nnz: the active items when the caller gives ttnn's nnz (0: unknown, priced at T, an upper
 // bound); zero_fill: an expanded output (inactive slots written as zeros); mask_pages / page_bytes: the mask's (or the
 // index row's) ROW_MAJOR pages.
