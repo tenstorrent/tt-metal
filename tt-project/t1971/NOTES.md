@@ -68,3 +68,57 @@ Text on 3 + 1 "holds up" only if every line above passes on all three seeds.
 - Count: 5 jobs, at most 8 submits (j1, j4, j5 may take 2 tries), 6-9.5 box-minutes each, about 60 box-minutes.
 - Launch: `ttp detach t1971-j1 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1971/job/chain1971.sh c1 j1:2`
 - Rows: /home/smarton/fasth3/data/t1971/out/j1/clips.jsonl; table: `fasth3_ab.py table clips.jsonl`.
+
+## State 07:27 PST 12-16 (run 7911) — READ THIS FIRST ON A WAKE
+
+Done: kit committed (834718a87f09), tree staged at /home/smarton/fasth3/data/t1971/tree-02551066d492, chain c1
+(`j1:2`) launched detached at 07:24 PST as `t1971-j1` (pid 2026645; log and rc in tt-project/state/runs/7911/).
+The broker refused the submit while task 1970's job 057 ran and sulphur's job 058 waited; the chain retries every
+30 s by itself. Milestone `served-recipes-read` of o1030 has its receipt.
+
+Next, in this order:
+1. `tail -3 /home/smarton/fasth3/data/t1971/chain-steps.log` (a line `j1 try 1: job N exit E`). Exit 0 or 7 is fine
+   (7: out of time, try 2 follows by itself). Exit 6/3: quote the job log's last 20 lines and first error line.
+2. Seconds: `python3 tt-project/t1971/secs1971.py /home/smarton/fasth3/data/t1971/out/j1/clips.jsonl` (one JSON line
+   an arm: es10, tsp4, ts31, fl10-off, fl10-on) and `python3 tt-project/t1971/fasth3_ab.py table <clips.jsonl>`.
+   Post `ttp note "ROWS served recipes seconds ..."` AT ONCE (due 08:30 PST, promised in chat c3897f6): 3 + 1 Euler
+   stream form (es10), 8 + 3 LCM (fl10-off), text one pass of 4 (tsp4), text 3 + 1 (ts31): whole clip, stage split
+   (text encode, picture encode, set-up, each forward, upscale, decode device + join, export), clean or not with
+   the 1-minute load, chip clock, `reconcile:` and `gap:` lines against 8.0 s (older 3.7 s line beside it), which
+   of this week's cuts act on each recipe, open cuts. Then
+   `ttp obligation receipt o1030 "<note text ref>" --milestone measured-seconds-served-recipes` and
+   `bin/fasth3-box-hours add blx04 1971 <seconds> "j1 try 1"`.
+   If job 1 has not ended by 08:15 PST: a `ttp note` with the true time at once.
+3. Launch the rest once j1's rows look sane:
+   `ttp detach t1971-c2 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1971/job/chain1971.sh c2 j2:1 j3:1 j4:2 j5:2`
+   (only after c1 has ended: `cat /home/smarton/fasth3/data/t1971/c1.done`).
+4. Text stream pair (due 10:00 PST): exports of tsp4 / ts31 under /home/smarton/fasth3/data/t1971/out/j1/ ; sheet
+   under /home/smarton/fasth3/private/t1971-text-stream/ (one pass of 4 left, 3 + 1 right, labelled mp4 pairs about
+   1280 px wide, frames 8, 24, 120, last); VBench through `tt-project/harness/bin/fasth3-score --list` (device
+   backend for the first read); background tool /home/smarton/fasth3/private/background-stability/TOOL; sound; then
+   `ttp note "ROWS text stream 3+1 ..."` with answers (1)-(3). CPU reads on yyz2-c31u02, never blx04.
+   The read kit is not built: start from task 1965's `pairs1965.py`, `gate1965.py`, `mkresult.py`, `finish1965.sh`
+   (branch `ttp/t1965-erosmax-plain-fast-first-last-10-s-the-l`, folder tt-project/t1965/).
+5. LCM cells: per job a `ttp note "ROWS lcm cells ..."`, sheets under /home/smarton/fasth3/private/lcm-device-step-cells/.
+
+### Answer (2) of the text stream note, from records (read 07:25 PST; serving's checkout read only)
+
+Why a text stream clip gets one pass of 4 today:
+- Serving commit fdb874eabe6 (11-29 12:15 PST): "H3: 10Eros-Max Turbo 10 s text at 4 forwards renders with ltx-rt's
+  low-res first steps off, that job only (user msg #6182, task #7707)"; its body: "Drop the entry once FastH3's task
+  1020 says its 20 seeds pass." This is the hold of message id 1701.
+- FastH3 task 1020 (11-29): on 20 seeds the 3 low-res forwards of that cell MISSED by the look (worse on 20 of 20
+  with a dense last forward, imaging -0.0133); the low-res default was removed for the cell on ltx-rt
+  (f8748586bc9 + 0177141a772). The 20 seeds never passed, so the entry stayed.
+- The entry has since grown: `LOWRES_OFF_CELLS` (h3.py:367) is every 4-forward text and start-picture job of 4-10 s
+  on ErosMax, Mystic and the LightX2V twins: `MINIMAX_H3_LOWRES_STEPS=0` per request (h3.py:943-945).
+- Serving commit 89079a1c252 (12-05 19:18 PST) switched 3 + 1 Euler on for ErosMax start-picture stream clips only:
+  "web, /v1, text and ref streams and other boxes keep their recipes". `stream_two_pass_job` (h3.py:764-778) needs
+  `kind == "image"`. Text on 3 + 1 was never rendered as a pair.
+- So: the hold still stands for the old recipe (3 low-res forwards, plain upscale, no refine step at full size as
+  3 + 1 has it); 3 + 1 (learned upscaler at 2/3, one full Euler refine) is a different recipe that the hold's pairs
+  do not answer. This task's pair does. The 11-29 miss was by the look: read the sheet first.
+
+Answer (3), keys for text on 3 + 1: see the rule section above (the `ts31` keys), `num_inference_steps=4`; in
+serving it is the `kind == "image"` condition of `stream_two_pass_job` plus the `LOWRES_OFF_CELLS` entry for
+(ErosMax, t2v, 4-10 s, 4) that keep text off it. Nothing is turned on by us; no note to sulphur.
