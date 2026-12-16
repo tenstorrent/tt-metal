@@ -58,6 +58,20 @@ inline void tdma_guard_set_base([[maybe_unused]] const std::uint32_t bd_base) {
 }
 
 /**
+ * @brief Check that an op's operand is based where the engine's last init programmed its buffer descriptor (debug
+ * only). Quasar addresses L1 relative to that base, so an op on another buffer without a re-init would silently read
+ * or write the init's buffer.
+ */
+template <TdmaEngine engine>
+inline void tdma_guard_check_base([[maybe_unused]] const std::uint32_t bd_base) {
+#if defined(ENABLE_LLK_ASSERT_ONLY) || defined(ENABLE_LLK_ASSERT)
+    LLK_ASSERT(
+        tdma_bd_base[engine] == bd_base,
+        "operand's buffer differs from the one its init programmed; re-init before switching buffers");
+#endif
+}
+
+/**
  * @brief TEN-4746 guard for id-free ops (debug only): a TDMA on `engine` disarms every waited/reserved DFB of this
  * thread whose ring base is the base the engine's init programmed. The guard arms per DFB id in the wait/reserve and
  * checks it in the pop/push; an id-free op knows only its descriptor, and a DFB's descriptor is based at its ring
