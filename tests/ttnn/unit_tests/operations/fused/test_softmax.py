@@ -1991,6 +1991,38 @@ def _sharded_softmax_case(device, case):
         expected = torch.softmax(x_host + causal, dim=-1)
         return expected, lambda: ttnn.scale_mask_softmax_in_place(x, 1.0, mask, program_config=pc, is_causal_mask=True)
 
+    if case == "causal_mask_height_differs_from_width":
+        # mask_Ht = 2 tiles, block_w = 4 tiles: the mask is shorter than it is wide, and the shard's
+        # block_h = 4 tiles stacks two mask-height cycles (fused_head = 2), so the default reader must
+        # rewind to the mask's first row every mask_Ht rows, not every block_w columns.
+        mask_h, w = 64, 128
+        x_host = ((torch.arange(2 * mask_h * w).reshape(1, 1, 2 * mask_h, w) * 7 + 3) % 33 - 16) / 8
+        mask_host = -(((torch.arange(mask_h * w).reshape(1, 1, mask_h, w) * 5 + 1) % 17) / 2)
+        x = put(x_host, _sharded_softmax_memory(HS, [2 * mask_h, w], (0, 0), (0, 0)))
+        mask = put(mask_host, ttnn.DRAM_MEMORY_CONFIG)
+        pc = _sharded_softmax_config([2 * mask_h, w], (0, 0))
+        expected = torch.cat(
+            [
+                torch.softmax(x_host[:, :, :mask_h, :] + mask_host, dim=-1),
+                torch.softmax(x_host[:, :, mask_h:, :] + mask_host, dim=-1),
+            ],
+            dim=2,
+        )
+        return expected, lambda: ttnn.scale_mask_softmax_in_place(x, 1.0, mask, program_config=pc, is_causal_mask=True)
+
+    if case == "causal_mask_wrong_width":
+        # The mask is half as wide as the input shard, so the default reader's per-row tile count
+        # (the shard's width) no longer matches the mask's own row stride.
+        mask_h, w = 64, 128
+        x_host = torch.zeros((1, 1, 2 * mask_h, w))
+        mask_host = torch.zeros((1, 1, mask_h, w // 2))
+        x = put(x_host, _sharded_softmax_memory(HS, [2 * mask_h, w], (0, 0), (0, 0)))
+        mask = put(mask_host, ttnn.DRAM_MEMORY_CONFIG)
+        pc = _sharded_softmax_config([2 * mask_h, w], (0, 0))
+        return torch.softmax(x_host, dim=-1), lambda: ttnn.scale_mask_softmax_in_place(
+            x, 1.0, mask, program_config=pc, is_causal_mask=True
+        )
+
     # ROW_MAJOR mask [1, 1, Wt, 32] on one [64, 64] shard
     x_host = ((torch.arange(4096).reshape(1, 1, 64, 64) * 7 + 11) % 33 - 16) / 8
     mask_host = torch.zeros((1, 1, 1, 64))
@@ -2012,6 +2044,7 @@ def _sharded_softmax_case(device, case):
         ("width_shards", "every shard must hold whole rows"),
         ("block_shards", "every shard must hold whole rows"),
         ("width_sharded_causal_mask", "must be sharded like the input"),
+        ("causal_mask_wrong_width", "A causal mask must be as wide as the input"),
     ],
 )
 def test_sharded_softmax_rejects_unsupported_geometry(device, expect_error, case, error):
@@ -2031,6 +2064,7 @@ def test_sharded_softmax_rejects_unsupported_geometry(device, expect_error, case
         "height_shards",
         "full_width_shard",
         "height_sharded_causal_mask",
+        "causal_mask_height_differs_from_width",
     ],
 )
 def test_sharded_softmax_supported_geometry(device, case):
