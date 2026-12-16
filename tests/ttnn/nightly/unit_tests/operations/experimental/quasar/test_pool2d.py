@@ -284,6 +284,11 @@ MATRIX_CASES = [
     ("wide_4x32", dict(in_h=4, in_w=32)),
     # natural wide reduction: C=280 = 9 tiles > the 8-tile cap -> three 3-tile c-blocks
     ("wide_c280_3blocks", dict(channels=280, in_h=8, in_w=4, cores=1)),
+    # large window over several c-blocks: 2 chunks x 3 c-blocks per window, 8 output sticks per thread
+    (
+        "k7x7_s1_c280_large_3blocks",
+        dict(channels=280, in_h=8, in_w=4, kernel=(7, 7), stride=(1, 1), padding=(3, 3), cores=1),
+    ),
     # avg pool: basic + chunked large kernel (7x7 window = 49 rows -> 32 + 17-row PARTIAL chunk,
     # exercising the partial-chunk stale-tail fill on the avg path); padding=0 (see _run_case)
     ("avg_k3x3_s1", dict(pool="avg", kernel=(3, 3), stride=(1, 1), padding=(0, 0), cores=1)),

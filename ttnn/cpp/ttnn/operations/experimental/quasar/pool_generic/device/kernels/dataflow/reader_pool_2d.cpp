@@ -80,9 +80,10 @@ ALWI void read_kernel_with_top_left_index(
         // FACE_WIDTH < kernel_size_hw < TILE_HEIGHT), the rows in
         // [total_elems_to_reduce, num_tilized_rows) are never overwritten by the async_reads
         // below and would otherwise contribute junk to the reduce. Fill only that tail region
-        // with the init value -- the leading rows will be fully overwritten by process_h().
-        if constexpr (!is_large_kernel) {
-            if constexpr (num_tilized_rows > total_elems_to_reduce) {
+        // with the init value -- the leading rows will be fully overwritten by process_h(). The start-up
+        // clear already set them in every in_cb entry, so refill only after zero_out_page wiped them.
+        if constexpr (!is_large_kernel && zero_pages && last_tile_is_partial) {
+            if (num_tilized_rows > total_elems_to_reduce && c_i == in_nblocks_c - 1) {
                 constexpr uint32_t row_stride_elems =
                     wide_reduction ? (MAX_TILES_PER_REDUCTION * TILE_WIDTH) : (in_ntiles_c * TILE_WIDTH);
                 constexpr uint32_t tail_offset_bytes = total_elems_to_reduce * row_stride_elems * BYTES_PER_ELEM;
@@ -258,8 +259,6 @@ void kernel_main() {
     DataflowBuffer in_shard_cb(in_shard_cb_id);
     DataflowBuffer scratch_cb(scratch_cb_id);      // [DEBUG scratch->DM]
     DataflowBuffer out_shard_cb(out_shard_cb_id);  // [DEBUG scratch->out] borrowed OUTPUT view (NoC dest)
-    // Compute reserves/pushes the WHOLE scratch CB per output stick; wait/pop the same whole-CB count so
-    // the single-tile scratch serializes and we never read a partially/overlapping-written tile.
     constexpr uint32_t scratch_npages = get_arg(args::scratch_npages);
     DataflowBuffer reader_indices_cb(in_reader_indices_cb_id);
 #ifdef HAS_CONFIG
@@ -369,6 +368,35 @@ void kernel_main() {
     // in-order lane pushes deliver exactly those sticks to its paired NEO.
     uint32_t stick_idx = 0;
 
+#ifndef OUTPUT_TILED
+    // Copy each output stick out only after the next window is pushed, so the second in_cb entry
+    // (multi_buffering_factor) gathers window n+1 while compute reduces window n. Chunks and c-blocks within a
+    // window already overlapped; the scratch wait after each window's last one did not. Not needed once compute
+    // packs straight into out_cb.
+    bool stick_pending = false;
+    uint32_t pending_stick = 0;
+    auto write_out_stick = [&](uint32_t global_stick) __attribute__((always_inline)) {
+        scratch_cb.wait_front(1);
+        const uint32_t scratch_row0_addr = scratch_cb.get_read_ptr();  // untilized row 0 = the result
+        // Scratch and the borrowed output shard are BOTH local L1 on this core, so the reduced row 0
+        // -> output-stick copy is a local L1->L1 move. Do it with a direct pointer copy rather than a
+        // NoC self-loopback async_read: on HW both are correct, but the sim's per-stick self-loopback
+        // read under multi-core load silently drops/duplicates sticks (the zero-write + adjacent-dup
+        // artifacts). A straight L1 copy is race-free and HW-faithful.
+        // The packer wrote this row behind the reader's back: drop any cached copy before reading it
+        // (BH L1 cache; on Quasar DM get_read_ptr() is already the uncached alias).
+        invalidate_l1_cache();
+        const uint32_t out_dst_addr =
+            out_shard_cb.get_write_ptr() - my_lane * out_shard_cb.get_entry_size() + global_stick * out_row_bytes;
+        volatile tt_l1_ptr uint32_t* src_w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_row0_addr);
+        volatile tt_l1_ptr uint32_t* dst_w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_dst_addr);
+        for (uint32_t w = 0; w < out_row_bytes >> 2; ++w) {
+            dst_w[w] = src_w[w];
+        }
+        scratch_cb.pop_front(1);
+    };
+#endif  // !OUTPUT_TILED
+
     while (num_segments--) {
         uint32_t start_end_segment = reader_indices_ptr[segments_counter++];
         uint16_t start = start_end_segment & 0xffff;
@@ -424,9 +452,9 @@ void kernel_main() {
 #endif
             // [DEBUG scratch->out workaround] We just fed the input for this output stick; compute reduces
             // it and packs the CORRECT full-tile reduced DEST into our scratch CB (row 0 = all channels).
-            // wait_front blocks until that push (ordering for free via the SPSC credit). Then, from this DM
-            // core (the only reliable L1 path on the sim), NoC-copy scratch row 0 -> the output tensor at
-            // this stick's row, bypassing the broken narrow pack entirely. Then release the scratch page.
+            // write_out_stick (for the previous stick) wait_fronts that push (ordering for free via the SPSC
+            // credit), then, from this DM core (the only reliable L1 path on the sim), copies scratch row 0 ->
+            // the output tensor at that stick's row, bypassing the broken narrow pack entirely, and releases it.
             //
             // OUTPUT_TILED (TILE output layout): compute packs straight into the real out_cb (borrowed
             // from the output tensor, via pre_tilize_cb -> tilize_block -> out_cb) and never produces
@@ -435,39 +463,18 @@ void kernel_main() {
             // ROW_MAJOR path's broken narrow pack, so it must be skipped here -- otherwise this wait_front
             // blocks forever on a push that will never come (the actual bug behind this fix).
 #ifndef OUTPUT_TILED
-            scratch_cb.wait_front(1);
-            {
-                const uint32_t global_stick = stick_idx;
-                const uint32_t scratch_row0_addr = scratch_cb.get_read_ptr();  // untilized row 0 = the result
-                // Scratch and the borrowed output shard are BOTH local L1 on this core, so the reduced row 0
-                // -> output-stick copy is a local L1->L1 move. Do it with a direct pointer copy rather than a
-                // NoC self-loopback async_read: on HW both are correct, but the sim's per-stick self-loopback
-                // read under multi-core load silently drops/duplicates sticks (the zero-write + adjacent-dup
-                // artifacts). A straight L1 copy is race-free and HW-faithful.
-                // The packer wrote this row behind the reader's back: drop any cached copy before reading it
-                // (BH L1 cache; on Quasar DM get_read_ptr() is already the uncached alias).
-                invalidate_l1_cache();
-                const uint32_t out_dst_addr = out_shard_cb.get_write_ptr() - my_lane * out_shard_cb.get_entry_size() +
-                                              global_stick * out_row_bytes;
-                volatile tt_l1_ptr uint32_t* src_w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_row0_addr);
-                volatile tt_l1_ptr uint32_t* dst_w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_dst_addr);
-                for (uint32_t w = 0; w < out_row_bytes >> 2; ++w) {
-                    dst_w[w] = src_w[w];
-                }
-                // limited to the first few global sticks to avoid flooding/crashing the dprint server.
-                // Distinct sensible values per stick => compute/reduce/pack is fine and the bug is in the
-                // out-copy/assembly; constant/garbage (e.g. 2.0) => compute-side or a fixed/stale read.
-                if (global_stick < 4u) {
-                    volatile tt_l1_ptr uint16_t* rp = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch_row0_addr);
-                    for (uint32_t j = 0; j < 8; ++j) {
-                    }
-                    for (uint32_t j = 60; j < 64; ++j) {
-                    }
-                }
+            if (stick_pending) {
+                write_out_stick(pending_stick);
             }
-            scratch_cb.pop_front(1);
+            stick_pending = true;
+            pending_stick = stick_idx;
 #endif  // !OUTPUT_TILED
             stick_idx++;
         }
     }
+#ifndef OUTPUT_TILED
+    if (stick_pending) {
+        write_out_stick(pending_stick);
+    }
+#endif  // !OUTPUT_TILED
 }  // kernel_main()
