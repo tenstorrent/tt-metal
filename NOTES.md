@@ -83,6 +83,48 @@ Kit plan (tt-project/t1952/ in this worktree): drive1952.py (six arms, all split
  wo / wo-r2 = plain woman scene, voice first; -r2 = torch.cat([wave, wave], -1)), job1952c.sh (Q=$T/t1952; inputs
  read in place from $T/t1946/in; kernel cache $T/t1946/cache/jit-91b739f8f40b), chain1952c.sh, stage1952.sh.
 
+## State 02:25 PST (after the 6th compaction; run 7833)
+Updates acted on: 02:17 PST (turn 7835.2: own-length encode arm (a) and the card's ref2va_orthfix file arm (b) on
+blx04; one ROWS note per job; if an arm passes say at once what serving or the tree must change; overlap with
+sulphur's task 11397 key MINIMAX_H3_PROMPT_KEYFRAMES=0: rebase on it if I land), 02:17 PST order o983 (for task 1949;
+nothing changed for it here), 02:23 PST (turn 7837.1: (1) say from code whether our prompt path adds a template or
+words, file and line, no device job; (2) each arm's prompt as a user sends it, ROWS notes name its speaker words;
+(3) do not wait for sulphur's weights-file answer).
+
+Kit (tt-project/t1952/): drive1952.py (arms, all split as served, seeds 42-44: st = streamer scene as served,
+sd-af = woman pictures with the streamer's line, person and room, wo-af = plain woman scene; `2` = voice repeated
+(cut to 10.125 s = 1.5x rows); `n` = own-length encode, pipeline._reference_audio_pad_to_max_duration False; an
+own-length arm that raises becomes an arm-failed row), job1952c.sh, chain1952c.sh, stage1952.sh (ran rc 0 at
+02:16 PST; do NOT rerun while a job runs: update the driver only by scp .new + mv to
+/mnt/raid/smarton/fasth3-c21u08/t1952/job/drive1952c.py), get1952.sh (fetch of the card's ref2va file).
+Staged on yyz2-c21u08: /mnt/raid/smarton/fasth3-c21u08/t1952 (ledger #10943); inputs' sha256 equal ours; 170 G free.
+Detached (rc files in tt-project/state/runs/7833/):
+- t1952-c21: chain 1, label r2, arms st+st2+sd-af+sd2-af+wo-af+wo2-af+sn, tags t1952c-run<n>; send logs
+  /home/smarton/fasth3/data/t1952/c21/log/<tag>.send; outputs on the box $Q/out/r2/voice (clip-<arm>-s<seed>.mp4,
+  audio-*.npy, done-*.json, rows.jsonl). Queued 02:18 PST behind task 1949's job 242 (broker job 243).
+- t1952-c21b: waits for chain 1's rc 0, then chain t1952d: sdn-af+won-af.
+- t1952-get: fetch of 10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix.safetensors (40,222,934,056 bytes, sha256
+  de05ba91...9c3b, public on HF) to /home/smarton/fasth3/data/t1952/ref2va/v1r.safetensors on blx04 (ledger #10947);
+  GET_START 02:19 PST at 29 MiB/s; done line `GET_DONE sha256 equal` in .../ref2va/get.log.
+
+blx04 kit plan for arm (b) (not written yet): run1952b.sh from /home/smarton/fasth3/data/t1947/job/run1947.sh
+(Q=/home/smarton/fasth3/data/t1952; T1952_* env; as-served process with /home/sulphur/models/v1/v1t.safetensors and
+a ref2va process with v1r.safetensors, arms st+sd-af+wo-af each, under one label; own TT_DIT_CACHE_DIR
+/home/smarton/fasth3/data/t1952/dit_cache = symlinks to /home/smarton/fasth3/data/t1942/dit_cache/minimax-h3/* plus
+my own leaf comfy_pruned_v1r_40222934056_resident_adaln, built by a device job with the resumable writer
+(tt-project/t1946/c21/drive1946b.py, T1588_BUILD=1; job1946c.sh:86-127 shows the call)); blx04-submit.sh, spec and
+chain as /home/smarton/fasth3/data/t1947/job/{blx04-submit.sh, job-x-1.spec, chain1947.sh}; FASTH3_BLX04_REASON and
+the spec's `blx04 reason:` line = "the ref2va file's weights and device cache live only on blx04". Before any device
+job: header check of v1r against v1t (keys, shapes). Send only while the c21u08 broker has a job running or waiting,
+or once blx04 has serving's reload fix (about 03:30-03:40 PST); one FastH3 job at a time; at most 600 s.
+Measure route: task 1947's measure1947.sh runs on yyz2-c31u02 (closed to me before 04:30 PST); no ECAPA environment
+found on yyz2-c21u08 or yyz2-d26u08: measure at a wake after 04:30 PST with a copy of measure1947.sh unless an allowed
+route is found sooner.
+Obligation o954: progress recorded 02:07 PST; milestone served-tree-rows (task 1946's ROWS note in chat c3897f6, due
+03:00 PST) not yet checked.
+
 ## Next
-- Write the kit, stage (ledger entry), check mode, broker status, launch detached chain t1952-c21; then measure
-  (ECAPA sB / sA, word errors, sound, picture rows vs twin), ROWS note, judge by the pass line.
+- Read rc files and send logs; once GET_DONE: header check, blx04 kit, device-lint, launch by the rule of message
+  id 6516. Per finished job: measure, one ROWS note (arm, scene, seeds, sB with wrong-voice control, speaker words in
+  the prompt, pass or miss). Note on the card's words for the hybrid and the ref2va file; note on the prompt path.
+- Hand off `waiting` on the rc files by about 03:18 PST if jobs still run.
