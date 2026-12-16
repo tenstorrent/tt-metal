@@ -26,13 +26,23 @@ namespace {
 
 // Returns each core's row range and, for tiled input, its block count. A block
 // is a row of input tiles for tiled input and one input row (stick) for
-// row-major input.
-metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& output) {
+// row-major input. With tensors_only, it returns only the tensors, for a cache
+// hit whose key holds the full shapes.
+metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& output, bool tensors_only) {
     const metal2::KernelSpecName READER{"reader"};
     const metal2::KernelSpecName WRITER{"writer"};
     const metal2::KernelSpecName COMPUTE{"compute"};
     const metal2::TensorParamName INPUT{"input"};
     const metal2::TensorParamName OUTPUT{"output"};
+
+    metal2::ProgramRunArgs run_args;
+    run_args.tensor_args = {
+        {INPUT, metal2::TensorArgument{input.mesh_tensor()}},
+        {OUTPUT, metal2::TensorArgument{output.mesh_tensor()}},
+    };
+    if (tensors_only) {
+        return run_args;
+    }
 
     const bool is_tiled_layout = input.layout() == Layout::TILE;
     const auto& output_shape = output.padded_shape();
@@ -45,6 +55,8 @@ metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& o
         input_cb_required_pages = input.padded_shape()[-1] / tile_shape[1];
         work_units_to_split /= tile_shape[0];
     }
+    // The cores in core_group_1 each take work_per_core_group_1 blocks. The
+    // cores in core_group_2 each take work_per_core_group_2 blocks, one fewer.
     const auto [num_cores, all_cores, core_group_1, core_group_2, work_per_core_group_1, work_per_core_group_2] =
         split_work_to_cores(grid, work_units_to_split);
 
@@ -81,15 +93,10 @@ metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& o
 
         blocks_processed += blocks_per_core;
     }
-    metal2::ProgramRunArgs run_args;
     run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
     if (is_tiled_layout) {
         run_args.kernel_run_args.push_back(std::move(compute_run_args));
     }
-    run_args.tensor_args = {
-        {INPUT, metal2::TensorArgument{input.mesh_tensor()}},
-        {OUTPUT, metal2::TensorArgument{output.mesh_tensor()}},
-    };
     return run_args;
 }
 
@@ -108,14 +115,8 @@ metal2::ProgramRunArgs UpsampleMultiCoreInterleavedProgramFactory::override_runt
     const Tensor& input_tensor,
     Tensor& output_tensor,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    if (!upsample_interleaved_is_shape_free(operation_attributes, input_tensor)) {
-        // The hash holds the full shapes, so only the tensors change.
-        metal2::ProgramRunArgs run_args;
-        run_args.tensor_args.insert({metal2::TensorParamName{"input"}, input_tensor.mesh_tensor()});
-        run_args.tensor_args.insert({metal2::TensorParamName{"output"}, output_tensor.mesh_tensor()});
-        return run_args;
-    }
-    return interleaved_run_args(input_tensor, output_tensor);
+    const bool shape_free = upsample_interleaved_is_shape_free(operation_attributes, input_tensor);
+    return interleaved_run_args(input_tensor, output_tensor, /*tensors_only=*/!shape_free);
 }
 
 ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFactory::create_program_artifacts(
@@ -339,7 +340,7 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
 
     // Per-core runtime args
     return ttnn::device_operation::ProgramArtifacts{
-        .spec = std::move(spec), .run_params = interleaved_run_args(input, output)};
+        .spec = std::move(spec), .run_params = interleaved_run_args(input, output, /*tensors_only=*/false)};
 }
 
 }  // namespace ttnn::prim
