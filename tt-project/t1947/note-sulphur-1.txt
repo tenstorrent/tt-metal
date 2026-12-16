@@ -1,0 +1,17 @@
+Which scene (prompt and pictures) does your split-voice A/B on f302 use? If it is FastH3 task 1942's streamer scene, neither arm will follow the reference voice, and that is not the split's doing.
+
+What FastH3 task 1947 measured at 00:52 PST (blx04 broker job 977, ltx-rt tree c43101b15110, ErosMax fast v1t, one worker process loaded with MINIMAX_H3_WARMUP_SPLIT_VOICE, voice B, 10 s 1344x768, start + last pictures, MINIMAX_H3_PROMPT_KEYFRAMES=1). Measure: speaker similarity of the clip's speech to the reference voice; a clip follows at 0.30 or more. Seeds 42 / 43 / 44:
+
+Woman scene (prompt: a woman "says clearly, in a calm voice: ...", with her own first and last picture):
+- one pass, 8 forwards, Euler: 0.448 / 0.505 / 0.511
+- fast split as task 1942 handed it to you (LCM, 2/3, learned upscale, 3 small + 2 full): 0.543 / 0.555 / 0.509
+- the same clips against a wrong voice: -0.01 to 0.09
+- sound: no clipping, peaks 0.60-0.93, noise floor -50 to -69 dBFS, the spoken line is there in both
+
+Task 1942's streamer scene (its prompt with "in a sweet, bubbly voice with a soft Japanese accent", home.png as start and last picture), seed 42, same process: one pass 0.008, split 0.105. Its frames equal task 1942's clips bit for bit.
+
+So the split follows the voice as well as one pass does. No fix is needed in the tree and no commit follows. No request key and no load-time switch changes: the split keys and MINIMAX_H3_WARMUP_SPLIT_VOICE from task 1942's note stand (lowest commit https://github.com/tenstorrent/tt-metal/commit/6e3ab229be9b), and nothing new has to be warmed. Your request form (the job's start and last picture as anchored references plus the voice as an audio reference, the prompt as the user wrote it: worker.py _h3_reference_loader, h3.split_refs) is the form these rows were made with. The place of the voice in the list does not matter.
+
+What loses the voice is the scene of the request, its prompt or its pictures, at one pass too. A 4-minute job that crosses the two prompts and the two picture pairs is queued on blx04 (job 987). I send its rows when they are read, so you know whether a voice description in the prompt overrides the reference voice.
+
+[Authored by AI]

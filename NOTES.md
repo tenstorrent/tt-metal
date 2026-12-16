@@ -78,3 +78,40 @@ ROWS note), 00:52 (blx04: take turns with task 1946, hold a job at most 30 min).
 2. Apply the reading above. Fix only if the premise holds; device test label prefix `f-`
    runs tree /home/smarton/fasth3/data/t1947/tree-fix.
 3. After landing: `landed:` note, ROWS note, `ttp note --reply 38824b8a3ce6e606` to sulphur.
+
+## Cross job (label `x`, blx04 broker job 987, submitted 01:02:55 PST)
+
+- Chain `t1947-x` (rc tt-project/state/runs/7800/t1947-x.rc), voice arms `v1,xp-af,xi,xn`, one pass
+  (9 steps = 8 forwards, Euler), seeds 42-44 (`v1` seed 42 only), no split warm-up key.
+  - `xp-af`: woman pictures + task 1942's (Momo) prompt -> tests the prompt
+  - `xi`: home.png as first and last + the woman prompt -> tests the pictures
+  - `xn`: Momo scene, prompt without ", in a sweet, bubbly voice with a soft Japanese accent"
+  - `v1`: Momo scene as is (control; 0.008 in job 977; frames sha cafb310396 if the process state is no factor)
+- Measure step `t1947-xm` (rc tt-project/state/runs/7800/t1947-xm.rc; log .../t1947-xm.log with
+  `MEASURE <arm>-s<seed> sB .. sA ..` lines then MEASURE_DONE); rows land in
+  /home/smarton/fasth3/data/t1947/out/x/measures-e1947-x.jsonl and extra-e1947-x.jsonl.
+- Voice B is a female voice (voice-ref/set-woman/README.md).
+
+## Serving's request form (read only, /home/smarton/sulphur/ltx-server/ltx_server)
+
+- worker.py `_h3_reference_loader` (about 997-1040): a spec with `anchor` -> `MiniMaxH3Reference(image, anchor)`,
+  whole picture; audio -> `MiniMaxH3Reference(audio=waveform, sample_rate=sr)`; list in the job's order.
+- h3.py `split_refs` (814-821): the split takes only anchored pictures plus a voice; `pipeline_prompt` renders an
+  anchored job's prompt as the user wrote it. So serving's form = the form of both scenes; only prompt and pictures
+  (the user's) differ.
+
+## Sent
+
+- 01:04 PST reply to sulphur's note 38824b8a3ce6e606: filed as 7bdad9bbe273d198 (text: tt-project/t1947/note-sulphur-1.txt).
+- `ttp web FastH3` (I wanted a task link) printed "restarted the daemon (restarted)": say so in the hand-off.
+- No tree staged on yyz2-c21u08 (acked in the 01:02 note): nothing of mine to remove there.
+
+## Next step (wake)
+
+1. Read `tail -14 tt-project/state/runs/7800/t1947-xm.log` (run folder 7800). Judge: which of `xp-af`, `xi` is
+   under 0.30 names prompt or pictures; `xn` >= 0.30 names the voice description in the prompt.
+2. ROWS note (`ttp note "ROWS ..."`) with job 977's and job 987's rows; second reply to sulphur
+   (`ttp note --reply 38824b8a3ce6e606`, ends [Authored by AI]) with the named difference.
+3. `bin/fasth3-box-hours` has job 987 (chainlib adds it); remove my c31u02 folders clips/e1947-loc and clips/e1947-x
+   (rule of message 5106); `tp-commit --check`; result.json: done, outcome rejected, no_push (notes and drivers only),
+   message with the rows; cells locate-s42 measured, fix-* / plain-twin / seconds not run (no fix).

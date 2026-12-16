@@ -57,6 +57,10 @@ ARMS = {
     "6f-af": (7, {K + "PROMPT_KEYFRAMES": "1", K + "LOWRES_STEPS": "0"}),
     "6f-al": (7, {K + "PROMPT_KEYFRAMES": "1", K + "LOWRES_STEPS": "0"}),
     "1p-af": (9, {K + "PROMPT_KEYFRAMES": "1"}),
+    # one pass, the two scenes crossed: which of task 1942's prompt and pictures loses the voice
+    "xp-af": (9, {K + "PROMPT_KEYFRAMES": "1"}),  # the woman pictures, task 1942's prompt
+    "xi": (9, {K + "PROMPT_KEYFRAMES": "1"}),  # task 1942's picture, the woman prompt
+    "xn": (9, {K + "PROMPT_KEYFRAMES": "1"}),  # task 1942's scene, the prompt without its voice description
     "1p-al": (9, {K + "PROMPT_KEYFRAMES": "1"}),
     "vs": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
     "vs-af": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
@@ -292,6 +296,14 @@ def _run(mesh_device):
     warm = set()
     for arm in ARMS_ON:
         prompt, picture = scenes[arm.endswith("-af")]
+        if arm == "xp-af":
+            prompt = scenes[False][0]
+        elif arm == "xi":
+            prompt = scenes[True][0]
+        elif arm == "xn":
+            cut = ", in a sweet, bubbly voice with a soft Japanese accent"
+            assert cut in prompt
+            prompt = prompt.replace(cut, "")
         for seed in SEEDS[:1] if arm in ONE_SEED else SEEDS:
             done = ROOT / f"done-{arm}-s{seed}.json"
             if done.exists():
