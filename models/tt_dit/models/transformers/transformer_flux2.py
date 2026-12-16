@@ -260,14 +260,10 @@ class Flux2Transformer(Module):
         head split and merge take the row count at run time, so a new image size
         compiles none of them; None keeps one program per row count.
 
-        `row_independent_matmul_config` gives the linear layers on the image
-        and prompt tokens one matmul config for every row count (see
-        `get_matmul_config`), so a new image size compiles no new matmul. On a
-        Ring topology this does not hold for the single blocks' proj_mlp, whose
-        all-gather matmul picks its config per row count. The configs are
-        measured for FLUX.2 klein only. A model without measured configs, such
-        as FLUX.2-dev, should leave it off, because it would get untuned
-        configs and lose the faster 1D kernel for small inputs."""
+        `row_independent_matmul_config` gives every matmul whose row count
+        follows the image size one config for all row counts, so a new image
+        size compiles no new matmul program, except the single blocks' proj_mlp
+        on a Ring topology."""
         super().__init__()
 
         inner_dim = num_attention_heads * attention_head_dim
