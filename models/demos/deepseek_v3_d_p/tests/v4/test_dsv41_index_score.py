@@ -13,9 +13,12 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal, measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.v4.dsv41_bfp4 import reference_bfp4
 from models.demos.deepseek_v3_d_p.tt.v4.dsv41_checkpoint import PrefillCheckpoint
+from models.demos.deepseek_v3_d_p.tt.v4.dsv41_compressed_kv import TtCompressedKV
+from models.demos.deepseek_v3_d_p.tt.v4.dsv41_index_key import TtIndexKey
 from models.demos.deepseek_v3_d_p.tt.v4.dsv41_index_query import TtV41IndexQuery
 from models.demos.deepseek_v3_d_p.tt.v4.dsv41_index_score import score_index_keys
 from models.demos.deepseek_v3_d_p.tt.v4.dsv41_index_select import select_index_keys
+from models.demos.deepseek_v3_d_p.tt.v4.dsv41_roles import prefill_roles
 from models.demos.deepseek_v3_d_p.tt.v4.rope import TtV41RoPE
 
 
@@ -57,8 +60,15 @@ def test_long_scores(device) -> None:
     args = tuple(_upload(device, x) for x in (q, w, k))
     actual = ttnn.to_torch(score_index_keys(*args))
     assert_equal(actual, ttnn.to_torch(score_index_keys(*args)), name="repeat")
+    # Blackhole c004ec5ead8 device.gOtx43, worst PCC .999998, NRMSE .00167, relative Linf .01387.
     metrics = measure_accuracy(
-        expected, actual.float(), name="long", slice_dim=0, pcc_threshold=0.9999, nrmse_threshold=0.005
+        expected,
+        actual.float(),
+        name="long",
+        slice_dim=0,
+        pcc_threshold=0.99999,
+        nrmse_threshold=0.002,
+        linf_threshold=0.02,
     )
     print(metrics)
     assert metrics.ok, metrics.failures
@@ -77,26 +87,34 @@ def test_frozen_scores(device) -> None:
     with safe_open(chunk / "layer_02.safetensors", framework="pt") as taps:
         x, latent, ids = [taps.get_slice(name)[:64] for name in ("attn_norm", "q_resid", "topk")]
     with safe_open(chunk.parent / "kv_cache/layer_2.safetensors", framework="pt") as taps:
-        keys = taps.get_slice("index_k_cache_layer_2")[:25632]
+        prefix = taps.get_slice("index_k_cache_layer_2")[: start // 2]
     names = [f"layers.2.attn.indexer.{name}.weight" for name in ("wq_b", "weights_proj")]
-    params = PrefillCheckpoint(root).load(*names)
+    checkpoint = PrefillCheckpoint(root)
+    params = checkpoint.load(*names)
     query = TtV41IndexQuery(device, wq_b=params[names[0]], weights_proj=params[names[1]])
     rope = TtV41RoPE(device, start + torch.arange(64), theta=cfg["compress_rope_theta"], scaling=cfg["rope_scaling"])
     q, w = query(_upload(device, latent[None, None]), _upload(device, x[None, None]), rope)
-    scores = score_index_keys(q, w, _upload(device, keys))
+    role = prefill_roles(cfg)[2]
+    compressed = TtCompressedKV(device, checkpoint, role, cfg).forward(_upload(device, x), start=start)
+    suffix = TtIndexKey(device, checkpoint, role, cfg).forward(compressed)
+    scores = score_index_keys(q, w, ttnn.concat([_upload(device, prefix), suffix], dim=0))
     chosen = ttnn.to_torch(select_index_keys(scores, start=start))
     recall = torch.stack([torch.isin(gold, got).float().mean() for gold, got in zip(ids, chosen, strict=True)])
     print("ID recall mean/min", recall.mean().item(), recall.min().item())
-    visible = torch.arange(len(keys)) < ((start + torch.arange(64) + 1) // 2)[:, None]
+    visible = torch.arange(scores.shape[1]) < ((start + torch.arange(64) + 1) // 2)[:, None]
     assert torch.equal(expected.isfinite(), visible)
+    # Native FP32 vs device projections and BFP4. Blackhole c004ec5ead8 device.gOtx43
+    # with all keys from cache, worst PCC .96627, NRMSE .06738, relative Linf .3113,
+    # recall mean .8327 and min .7832. Allow margin for recomputing the final 32 keys.
     metrics = measure_accuracy(
         expected.float().masked_fill(~visible, 0),
         ttnn.to_torch(scores).float().masked_fill(~visible, 0),
         name="native",
         slice_dim=0,
-        pcc_threshold=0.9,
-        nrmse_threshold=0.3,
+        pcc_threshold=0.96,
+        nrmse_threshold=0.075,
+        linf_threshold=0.35,
     )
     print(metrics)
     assert metrics.ok, metrics.failures
-    assert recall.mean() >= 0.7
+    assert recall.mean() >= 0.82 and recall.min() >= 0.77
