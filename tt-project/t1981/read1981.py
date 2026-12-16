@@ -93,12 +93,14 @@ def main():
     X = {}; rows = {}
     with open(out / "read.jsonl", "a") as fh:
         for label, f in clips:
-            fs = fs0
+            fs = native = fs0
             if f.endswith(".npy"):
                 x = np.load(f, allow_pickle=False).astype(np.float64)
             else:  # a recording (wav, flac) at its own rate: a calibration row, no pair
                 import soundfile as sf
-                x, fs = sf.read(f, always_2d=True); x = x.T.astype(np.float64)
+                x, fs = sf.read(f, always_2d=True); x = x.T.astype(np.float64); native = fs
+                if fs != fs0:  # read at the clips' rate, so bands and flatness use the same bins; bands above its own Nyquist are dropped below
+                    x = signal.resample_poly(x, fs0, fs, axis=1); fs = fs0
             x = np.squeeze(x); x = x[None] if x.ndim == 1 else x
             x = x.T if x.shape[0] > x.shape[1] else x
             X[label] = x; m = x.mean(axis=0); l = lufs(m, fs)
@@ -109,12 +111,16 @@ def main():
                 r["lr_corr"] = round(float(np.corrcoef(x[0], x[1])[0, 1]), 4)
                 r["mono_loss_db"] = round(db(np.mean(m ** 2)) - db(np.mean(x ** 2)), 2)
             r.update(spectrum(m, fs))
+            if native < fs:
+                r["native_rate"] = native
+                for key, lo in (("above8k_db", 8000), ("above12k_db", 12000), ("flat_4_16k", 8000)):
+                    r[key] = None if native / 2 <= lo else r[key]
             if asr is not None:
                 y = signal.resample_poly(m, 16000, fs).astype(np.float32)
                 segs, _ = asr.transcribe(y, language="en", beam_size=5, temperature=0.0, word_timestamps=True)
                 segs = list(segs); ws = [w for s in segs for w in (s.words or [])]
                 words = [t for t in (re.sub(r"[^a-z']", "", w.word.lower()) for w in ws) if t]
-                r.update({"text": " ".join(s.text.strip() for s in segs), "word_err": wer(words), "words": len(words),
+                r.update({"text": " ".join(s.text.strip() for s in segs), "word_err": wer(words) if f.endswith(".npy") else None, "words": len(words),
                           "word_prob": round(float(np.mean([w.probability for w in ws])), 3) if ws else None,
                           "min_word_prob": round(float(np.min([w.probability for w in ws])), 3) if ws else None,
                           "seg_logprob": round(float(np.mean([s.avg_logprob for s in segs])), 3) if segs else None,
