@@ -5,7 +5,9 @@
 #include "tt_metal/distributed/replay_memory_hazards.hpp"
 
 #include <algorithm>
+#include <map>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -91,14 +93,19 @@ void check_overwrite_range(
 
 void check_no_persistent_l1_overlap(
     const PersistentL1Arena& persistent_l1,
+    std::optional<RangeList>& persistent_all_cache,
+    std::unordered_map<CoreCoord, RangeList>& persistent_by_core_cache,
     const std::optional<CoreRangeSet>& cores,
     DeviceAddr begin,
     DeviceAddr end,
     std::string_view label) {
     if (cores.has_value()) {
         for (const CoreCoord& core : corerange_to_cores(*cores)) {
-            const auto occupied = persistent_l1.occupied_ranges(core);
-            if (const auto overlap = find_first_overlap(occupied, begin, end)) {
+            auto [it, inserted] = persistent_by_core_cache.try_emplace(core);
+            if (inserted) {
+                it->second = persistent_l1.occupied_ranges(core);
+            }
+            if (const auto overlap = find_first_overlap(it->second, begin, end)) {
                 TT_FATAL(
                     false,
                     "{} L1 range [{:#x}, {:#x}) on core {} overlaps a live PersistentL1Arena allocation at "
@@ -113,8 +120,10 @@ void check_no_persistent_l1_overlap(
         }
         return;
     }
-    const auto occupied = persistent_l1.occupied_ranges();
-    if (const auto overlap = find_first_overlap(occupied, begin, end)) {
+    if (!persistent_all_cache.has_value()) {
+        persistent_all_cache = persistent_l1.occupied_ranges();
+    }
+    if (const auto overlap = find_first_overlap(*persistent_all_cache, begin, end)) {
         TT_FATAL(
             false,
             "{} L1 range [{:#x}, {:#x}) overlaps a live PersistentL1Arena allocation at [{:#x}, {:#x})",
@@ -166,6 +175,21 @@ void EphemeralL1Footprints::append(
     }
 }
 
+void EphemeralL1Footprints::deduplicate() {
+    auto key = [](const EphemeralL1Region& r) {
+        return std::tie(r.sub_device_id, r.device_range, r.core_range, r.begin, r.end);
+    };
+    std::sort(regions.begin(), regions.end(), [&](const EphemeralL1Region& a, const EphemeralL1Region& b) {
+        return key(a) < key(b);
+    });
+    regions.erase(
+        std::unique(
+            regions.begin(),
+            regions.end(),
+            [&](const EphemeralL1Region& a, const EphemeralL1Region& b) { return key(a) == key(b); }),
+        regions.end());
+}
+
 RecordedCoreUsage make_recorded_core_usage(
     const distributed::MeshCoordinateRange& device_range, const ProgramImpl& program) {
     RecordedCoreUsage usage{.device_range = device_range, .logical_cores = {}};
@@ -196,6 +220,16 @@ void verify_ephemeral_l1_footprints(
 
     const auto mesh_l1_ranges = mesh_allocator->get_allocated_ranges(BufferType::L1);
     std::unordered_map<SubDeviceId, RangeList> sub_device_l1_ranges;
+    std::unordered_map<CoreCoord, RangeList> persistent_l1_by_core;
+    std::map<std::pair<ChipId, uint32_t>, RangeList> per_core_l1_by_bank;
+
+    auto get_per_core_l1 = [&](ChipId dev_id, const AllocatorImpl& phys_alloc, uint32_t bank_id) -> const RangeList& {
+        auto [it, inserted] = per_core_l1_by_bank.try_emplace(std::pair{dev_id, bank_id});
+        if (inserted) {
+            it->second = phys_alloc.get_l1_per_core_allocations(bank_id);
+        }
+        return it->second;
+    };
 
     for (const auto& region : footprints.regions) {
         if (const auto overlap = find_first_overlap(mesh_l1_ranges, region.begin, region.end)) {
@@ -247,7 +281,7 @@ void verify_ephemeral_l1_footprints(
                     if (bank_ids == nullptr || bank_ids->empty()) {
                         continue;
                     }
-                    const auto per_core_ranges = phys_alloc->get_l1_per_core_allocations(bank_ids->front());
+                    const auto& per_core_ranges = get_per_core_l1(dev->id(), *phys_alloc, bank_ids->front());
                     if (const auto overlap = find_first_overlap(per_core_ranges, region.begin, region.end)) {
                         TT_FATAL(
                             false,
@@ -267,8 +301,11 @@ void verify_ephemeral_l1_footprints(
 
         if (!persistent_all.empty()) {
             for (const CoreCoord& core : region.core_range) {
-                const auto occupied = persistent_l1.occupied_ranges(core);
-                if (const auto overlap = find_first_overlap(occupied, region.begin, region.end)) {
+                auto [it, inserted] = persistent_l1_by_core.try_emplace(core);
+                if (inserted) {
+                    it->second = persistent_l1.occupied_ranges(core);
+                }
+                if (const auto overlap = find_first_overlap(it->second, region.begin, region.end)) {
                     TT_FATAL(
                         false,
                         "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core {} overlaps a live "
@@ -330,6 +367,17 @@ void verify_bound_tensor_footprints(
     std::optional<RangeList> l1_ranges;
     std::optional<RangeList> l1_small_ranges;
     std::unordered_map<uint32_t, RangeList> sub_device_ranges;
+    std::optional<RangeList> persistent_all_cache;
+    std::unordered_map<CoreCoord, RangeList> persistent_by_core_cache;
+    std::map<std::pair<ChipId, uint32_t>, RangeList> per_core_l1_by_bank;
+
+    auto get_per_core_l1 = [&](ChipId dev_id, const AllocatorImpl& phys_alloc, uint32_t bank_id) -> const RangeList& {
+        auto [it, inserted] = per_core_l1_by_bank.try_emplace(std::pair{dev_id, bank_id});
+        if (inserted) {
+            it->second = phys_alloc.get_l1_per_core_allocations(bank_id);
+        }
+        return it->second;
+    };
 
     auto get_lockstep_ranges = [&](const AllocatorImpl& allocator,
                                    BufferType buffer_type,
@@ -389,7 +437,7 @@ void verify_bound_tensor_footprints(
                 if (bank_ids == nullptr || bank_ids->empty()) {
                     continue;
                 }
-                const auto per_core_allocs = phys_alloc->get_l1_per_core_allocations(bank_ids->front());
+                const auto& per_core_allocs = get_per_core_l1(dev->id(), *phys_alloc, bank_ids->front());
                 check_overwrite_range(
                     per_core_allocs,
                     entry.address,
@@ -403,6 +451,8 @@ void verify_bound_tensor_footprints(
                     lockstep_l1, entry.address, region.size_per_bank, std::nullopt, nullptr, std::nullopt, "L1", label);
                 check_no_persistent_l1_overlap(
                     persistent_l1,
+                    persistent_all_cache,
+                    persistent_by_core_cache,
                     CoreRangeSet(CoreRange(entry.core)),
                     entry.address,
                     entry.address + region.size_per_bank,
@@ -434,7 +484,7 @@ void verify_bound_tensor_footprints(
                             if (bank_ids == nullptr || bank_ids->empty()) {
                                 continue;
                             }
-                            const auto per_core_allocs = phys_alloc->get_l1_per_core_allocations(bank_ids->front());
+                            const auto& per_core_allocs = get_per_core_l1(dev->id(), *phys_alloc, bank_ids->front());
                             check_overwrite_range(
                                 per_core_allocs,
                                 region.address,
@@ -448,7 +498,7 @@ void verify_bound_tensor_footprints(
                     } else {
                         const uint32_t num_banks = phys_alloc->get_num_banks(BufferType::L1);
                         for (uint32_t bank_id = 0; bank_id < num_banks; ++bank_id) {
-                            const auto per_core_allocs = phys_alloc->get_l1_per_core_allocations(bank_id);
+                            const auto& per_core_allocs = get_per_core_l1(dev->id(), *phys_alloc, bank_id);
                             check_overwrite_range(
                                 per_core_allocs,
                                 region.address,
@@ -463,7 +513,13 @@ void verify_bound_tensor_footprints(
                 }
             }
             check_no_persistent_l1_overlap(
-                persistent_l1, region.cores, region.address, region.address + region.size_per_bank, label);
+                persistent_l1,
+                persistent_all_cache,
+                persistent_by_core_cache,
+                region.cores,
+                region.address,
+                region.address + region.size_per_bank,
+                label);
         }
     }
 }

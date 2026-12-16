@@ -41,6 +41,7 @@ struct EphemeralL1Footprints {
     void clear();
     void append(
         const ProgramImpl& program, SubDeviceId sub_device_id, const distributed::MeshCoordinateRange& device_range);
+    void deduplicate();
 };
 
 // Logical cores a recorded program targets on a mesh coordinate range, used to re-check service-core claims at replay.

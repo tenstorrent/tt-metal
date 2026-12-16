@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
@@ -1310,7 +1311,11 @@ TEST_F(MeshTraceTestSuite, ReplayRejectsL1BufferOverlappingStaticCircularBufferR
         ReplicatedBufferConfig{.size = static_cast<DeviceAddr>(cb_size) * num_l1_banks},
         DeviceLocalBufferConfig{.page_size = page_size, .buffer_type = BufferType::L1},
         mesh_device_.get());
-    EXPECT_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true), std::runtime_error);
+    if (trace_allocation_tracking_enabled()) {
+        EXPECT_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true), std::runtime_error);
+    } else {
+        EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
+    }
 
     // Releasing the colliding L1 buffer allows replay to succeed again.
     l1_buffer.reset();
@@ -1356,9 +1361,73 @@ TEST_F(MeshTraceTestSuite, ReplayRejectsL1OverlapAfterCircularBufferSizeMutatedB
         ReplicatedBufferConfig{.size = static_cast<DeviceAddr>(cb_size) * num_l1_banks},
         DeviceLocalBufferConfig{.page_size = page_size, .buffer_type = BufferType::L1},
         mesh_device_.get());
-    EXPECT_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true), std::runtime_error);
+    if (trace_allocation_tracking_enabled()) {
+        EXPECT_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true), std::runtime_error);
+    } else {
+        EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
+    }
 
     l1_buffer.reset();
+    EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
+    mesh_device_->release_mesh_trace(trace_id);
+}
+
+// Mid-capture L1 buffer overlapping an earlier traced node's static CB region: allowed by default (opt-in check),
+// rejected on replay when TT_METAL_TRACE_ALLOC_TRACKING=1 until the overlapping buffer is released.
+TEST_F(MeshTraceTestSuite, ReplayMidCaptureL1BufferOverlappingEarlierStaticCircularBufferRegion) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const CoreRange cores({0, 0}, {0, 0});
+    const uint32_t l1_size = mesh_device_->l1_size_per_core();
+    const uint32_t l1_unreserved_base = mesh_device_->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const uint32_t l1_small_size = mesh_device_->allocator()->get_bank_size(BufferType::L1_SMALL);
+    const uint32_t allocatable_l1 = l1_size - l1_unreserved_base - l1_small_size;
+    const uint32_t page_size = 2048;
+    const uint32_t half_pages = ((allocatable_l1 / 2) / page_size) + 2;
+    const uint32_t cb_size = half_pages * page_size;
+
+    Program cb_program = CreateProgram(*mesh_device_);
+    CircularBufferConfig cb_config(cb_size, {{CBIndex::c_0, tt::DataFormat::Float16_b}});
+    cb_config.set_page_size(CBIndex::c_0, page_size);
+    CreateCircularBuffer(cb_program, cores, cb_config);
+    CreateKernel(
+        cb_program,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+        cores,
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+
+    Program follow_up_program = CreateProgram(*mesh_device_);
+    CreateKernel(
+        follow_up_program,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+        cores,
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+
+    MeshWorkload cb_workload;
+    cb_workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(cb_program));
+    MeshWorkload follow_up_workload;
+    follow_up_workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(follow_up_program));
+
+    EnqueueMeshWorkload(cq, cb_workload, /*blocking=*/true);
+    EnqueueMeshWorkload(cq, follow_up_workload, /*blocking=*/true);
+
+    const uint32_t num_l1_banks = mesh_device_->allocator()->get_num_banks(BufferType::L1);
+    const auto trace_id = mesh_device_->begin_mesh_trace(cq);
+    EnqueueMeshWorkload(cq, cb_workload, /*blocking=*/false);
+    // Allocate an L1 buffer mid-capture that overlaps cb_workload's static CB region and survives past end_mesh_trace.
+    auto mid_capture_l1_buffer = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = static_cast<DeviceAddr>(cb_size) * num_l1_banks},
+        DeviceLocalBufferConfig{.page_size = page_size, .buffer_type = BufferType::L1},
+        mesh_device_.get());
+    EnqueueMeshWorkload(cq, follow_up_workload, /*blocking=*/false);
+    mesh_device_->end_mesh_trace(cq, trace_id);
+
+    if (trace_allocation_tracking_enabled()) {
+        EXPECT_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true), std::runtime_error);
+    } else {
+        EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
+    }
+
+    mid_capture_l1_buffer.reset();
     EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
     mesh_device_->release_mesh_trace(trace_id);
 }

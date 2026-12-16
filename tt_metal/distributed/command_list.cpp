@@ -425,6 +425,7 @@ private:
     EphemeralL1Footprints ephemeral_l1_footprints;
     std::vector<RecordedCoreUsage> recorded_cores;
     std::vector<experimental::PrefetcherPipeLivenessRecord> prefetcher_pipe_records;
+    std::unordered_set<uint64_t> seen_pipe_ids;
     distributed::TensorPrefetcherManager::CapturedRequests tensor_prefetcher_requests;
 };
 
@@ -453,7 +454,7 @@ private:
     void validate() const;
     // Fails on any memory hazard: buffer overlap (DRAM/L1/L1_SMALL/CrossNodeDFB), static CB/DFB/scratchpad collision,
     // newly claimed service cores, or dead PrefetcherPipe state.
-    void verify_memory_hazards() const;
+    void verify_no_dram_overlap() const;
     void release_resources() noexcept;
 
     MeshDevice* mesh_device = nullptr;
@@ -524,7 +525,7 @@ void CommandList::Impl::deallocate() {
     release_resources();
 }
 
-void CommandList::Impl::verify_memory_hazards() const {
+void CommandList::Impl::verify_no_dram_overlap() const {
     detail::verify_no_service_cores_claimed(*mesh_device, registry.recorded_cores, "Command-list replay");
     detail::verify_ephemeral_l1_footprints(*mesh_device, registry.ephemeral_l1_footprints, "Command-list");
     detail::verify_bound_tensor_footprints(*mesh_device, registry.tensor_regions, "Command-list");
@@ -535,7 +536,7 @@ void CommandList::Impl::verify_memory_hazards() const {
 void CommandList::Impl::replay(bool blocking, bool check_dram_overlap) const {
     validate();
     if (check_dram_overlap) {
-        verify_memory_hazards();
+        verify_no_dram_overlap();
     }
     // Queued ahead of the commands, as trace replay does, so the prefetcher can start filling the pipes while the
     // consumers are dispatched. Queued under the same API lock as the commands, after the list is accepted, so a
@@ -1131,10 +1132,7 @@ void CommandListBuilderImpl::add(
     std::vector<BoundTensorFootprint> new_auxiliary_regions;
     std::vector<RecordedCoreUsage> new_recorded_cores;
     std::vector<experimental::PrefetcherPipeLivenessRecord> new_pipe_records;
-    std::unordered_set<uint64_t> seen_pipe_ids;
-    for (const auto& existing : prefetcher_pipe_records) {
-        seen_pipe_ids.insert(*existing.identity);
-    }
+    std::unordered_set<uint64_t> new_pipe_ids;
     std::map<std::pair<const ::tt::tt_metal::detail::ProgramImpl*, std::string>, size_t> region_slot_of;
     for (auto& [device_range, program] : workload.get_programs()) {
         const auto& program_impl = program.impl();
@@ -1169,8 +1167,8 @@ void CommandListBuilderImpl::add(
         for (const auto& [core, participants] : program_impl.get_per_core_prefetcher_pipes()) {
             (void)core;
             for (const auto& participant : participants) {
-                if (participant.liveness_record.has_value() &&
-                    seen_pipe_ids.insert(*participant.pipe_identity).second) {
+                if (participant.liveness_record.has_value() && !seen_pipe_ids.contains(*participant.pipe_identity) &&
+                    new_pipe_ids.insert(*participant.pipe_identity).second) {
                     new_pipe_records.push_back(*participant.liveness_record);
                 }
             }
@@ -1203,6 +1201,7 @@ void CommandListBuilderImpl::add(
         auxiliary_buffer_regions.end(), new_auxiliary_regions.begin(), new_auxiliary_regions.end());
     recorded_cores.insert(recorded_cores.end(), new_recorded_cores.begin(), new_recorded_cores.end());
     prefetcher_pipe_records.insert(prefetcher_pipe_records.end(), new_pipe_records.begin(), new_pipe_records.end());
+    seen_pipe_ids.insert(new_pipe_ids.begin(), new_pipe_ids.end());
     for (auto& [name, slots] : new_region_slots) {
         auto& all_slots = tensor_region_slots[name];
         all_slots.insert(all_slots.end(), slots.begin(), slots.end());
@@ -1216,10 +1215,6 @@ void CommandListBuilderImpl::add_tensor_prefetcher_request(
     mesh_device.impl()
         .tensor_prefetcher(&mesh_device)
         .capture(tensor_prefetcher_requests, prefetcher_pipes, device_subset, input_tensors);
-    std::unordered_set<uint64_t> seen_pipe_ids;
-    for (const auto& existing : prefetcher_pipe_records) {
-        seen_pipe_ids.insert(*existing.identity);
-    }
     for (const auto& pipe_ref : prefetcher_pipes) {
         const auto& pipe_impl = pipe_ref.get().impl();
         if (seen_pipe_ids.insert(*pipe_impl.identity()).second) {
@@ -1247,6 +1242,7 @@ CommandList CommandListBuilderImpl::build(MeshCommandQueue& cq) const {
     assembly.registry.tensor_region_slots = tensor_region_slots;
     assembly.registry.auxiliary_buffer_regions = auxiliary_buffer_regions;
     assembly.registry.ephemeral_l1_footprints = ephemeral_l1_footprints;
+    assembly.registry.ephemeral_l1_footprints.deduplicate();
     assembly.registry.recorded_cores = recorded_cores;
     assembly.registry.prefetcher_pipe_records = prefetcher_pipe_records;
     auto command_buffer = allocate_and_commit(cq, assembly.descriptor, assembly.serialized_ranges);
@@ -1273,6 +1269,7 @@ void CommandListBuilderImpl::clear() {
     ephemeral_l1_footprints.clear();
     recorded_cores.clear();
     prefetcher_pipe_records.clear();
+    seen_pipe_ids.clear();
     tensor_prefetcher_requests = {};
 }
 
