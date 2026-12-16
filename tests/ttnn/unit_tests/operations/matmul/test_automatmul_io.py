@@ -295,6 +295,22 @@ def test_io_k_not_multiple_of_32(device):
         amm.prepare_weight(device, torch.randn(1000, 256))
 
 
+@pytest.mark.parametrize("K, N, wmc", [(8, 2816, "l1"), (32, 2816, "l1"), (8, 2816, "dram"), (40, 1024, "dram"),
+                                       (1000, 512, "dram")])
+def test_io_k_padded(device, K, N, wmc):
+    """NWT: a plain ttnn weight whose K is not a multiple of 32 runs on its padded tiles, as tt-metal (Kt of the padded
+    shapes; the padding is zero in both operands). gemma4-26B's MoE combine: [1, 1, 32, 8] @ [8, 2816] from L1."""
+    torch.manual_seed(0)
+    memc = ttnn.L1_MEMORY_CONFIG if wmc == "l1" else ttnn.DRAM_MEMORY_CONFIG
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    t = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memc)
+    a, a_q = act(device, (1, 1, 32, K), mc=memc)
+    y = amm.matmul(a, t)
+    w = amm._raw_weight(t, None)
+    assert w.last_info["io"] == [], w.last_info
+    check(f"k_padded:K{K}:N{N}:{wmc}", w, y, a_q @ ttnn.to_torch(t).float(), shape=[1, 1, 32, N])
+
+
 # ---------------------------------------------------------------------------------------------- bias
 @pytest.mark.parametrize("bshape", ["1x1x1xN", "1xN", "N", "1x1xMxN"])
 @pytest.mark.parametrize("activation", [None, "silu", "gelu"])

@@ -7723,6 +7723,15 @@ same-spec weight of a model was wrapped and planned once per weight. Now one ent
 the other raw-cache tests find entries by spec. Remaining in R3: batched in1 in L1 and fp32 batched in1 (the batched
 mode's reader takes them through the TensorAccessor; the wrap checks, the L1 serving price in plan_batched).
 
+#### K % 32 != 0 (coordinator's item 4)
+
+tt-metal compares K in whole tiles of the padded shapes (MDO `validate_matmul_matrix_dimensions`) and computes over the
+padded tile, whose padding is zero in both operands (ttnn tilizes with zero padding). automatmul's raw-weight wrap
+already took the padded K; only the call's check compared the activation's logical K with it. It now compares whole
+tiles (`matmul_io.cpp`, `native_matmul.cpp`), so gemma4-26B's MoE combine ([1, 1, 32, 8] @ [8, 2816] from L1) runs
+natively with no host conversion. `prepare_weight` from torch keeps its K % 32 refusal (an extra, not tt's surface).
+Test: `test_io_k_padded` (K 8 / 32 / 40 / 1000, L1 and DRAM weights).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

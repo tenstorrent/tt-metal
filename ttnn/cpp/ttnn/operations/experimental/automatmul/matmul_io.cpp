@@ -348,7 +348,10 @@ Tensor io_impl(
     const size_t rank = lshape.rank();
     const uint32_t th = a.tensor_spec().tile().get_height();
     const uint32_t a_K = tra_native ? lshape[-2] : lshape[-1];
-    if (a_K != layout->K) {
+    // NWT: K is compared in whole tiles, as tt-metal's matmul (validate_matmul_matrix_dimensions: Kt of the padded
+    // shapes): a logical K that is not a multiple of 32 (gemma4-26B's MoE combine, K = 8) runs on the padded tile, whose
+    // padding is zero in both operands as tt-metal assumes. layout->K is the weight's padded K.
+    if ((a_K + 31) / 32 * 32 != layout->K) {
         refuse("input K = " + std::to_string(a_K) + " does not match weight K = " + std::to_string(layout->K));
     }
     uint32_t B = 1;
