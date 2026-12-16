@@ -13,12 +13,12 @@ CHAIN_BOX=blx04; CHAIN_TASK=1942
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 R=0; trap 'echo $R > "$M"' EXIT
 for step in "$@"; do
-  IFS=: read -r L PARMS VARMS TRIES <<< "$step"
+  IFS=: read -r L PARMS VARMS TRIES VF <<< "$step"
   ok=6
   for t in $(seq 1 "$TRIES"); do
     SPEC=$D/job-$L-$t.spec
     printf '%s\n' "ID=momo-t1942-$L-$t" TASK=t1942 "CONFIG=momo-t1942-$L-$t" TIMEOUT=600 WORKDIR=$Q ENV=$D/env1942.yaml \
-      "CMD=bash $D/run1942.sh 570 $L $PARMS $VARMS" \
+      "CMD=bash $D/run1942.sh 570 $L $PARMS $VARMS ${VF:+- $VF}" \
       "# blx04 reason: the ErosMax weights and a built tree are on blx04; no other dev box has them (task 1942)" > $SPEC
     chain_job $L.$t $D/blx04-submit.sh $SPEC || true
     echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $L try $t: job ${CHAIN_JOB_ID:-none} exit ${CHAIN_JOB_EXIT:-none}" | tee -a $Q/chain-steps.log

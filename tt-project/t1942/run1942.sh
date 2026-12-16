@@ -3,12 +3,13 @@
 # ErosMax fast (v1t) on the ltx-rt tip tree c43101b15110 (build 91b739f8f40b), the Momo start+end picture job (10 s
 # 1344x768), seeds 42-44. Two processes one after the other in this job (a pipeline's task is a load-time property:
 # plain arms on t2va, voice arms on ref2va), one label folder per job series; a saved clip is not rendered again.
+# A 6th argument names another voice file (5th: check or -).
 # Exit: 0 every clip is saved, 7 stopped or out of time (send again), 6 failed, 3 a file is missing, 2 usage.
 set -uo pipefail
-START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label}; PARMS=${3:?plain arms or -}; VARMS=${4:?voice arms or -}; CHECK=${5:-}
+START=$(date +%s); BUDGET=${1:?budget s}; L=${2:?label}; PARMS=${3:?plain arms or -}; VARMS=${4:?voice arms or -}; CHECK=${5:--}; VOICEFILE=${6:-}
 Q=/home/smarton/fasth3/data/t1942; B=/home/smarton/fasth3/data/builds/91b739f8f40b; DRV=$Q/job/drive1942.py
 W=$Q/tree; IN=/home/smarton/fasth3/data/t1912/in; V=/home/sulphur/models/v1
-VOICE=/home/smarton/fasth3/data/t1905/kit/in/voices/male3.wav
+VOICE=${VOICEFILE:-/home/smarton/fasth3/data/t1905/kit/in/voices/male3.wav}
 LEAF=$Q/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T1942: budget $BUDGET is outside 150..570"; exit 2; }
 for f in $DRV $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/home.png $IN/prompt.txt $V/v1t.safetensors \
