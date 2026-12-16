@@ -5777,7 +5777,7 @@ def _wan_ring_joint_sdpa_runner(runtime, mesh_config, model):
 
     live = []
 
-    def run(inputs=(Q, K, V), **config):
+    def run(inputs=(Q, K, V), precision=None, **config):
         program_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=grid,
             q_chunk_size=q_chunk_size,
@@ -5808,6 +5808,7 @@ def _wan_ring_joint_sdpa_runner(runtime, mesh_config, model):
             worker_sub_device_id=runtime.worker_sub_device_id,
             ccl_column=None,
             ccl_core_grid_offset=(0, grid[1]),
+            precision=precision,
         )
         assert tt_out.buffer_address() not in earlier, "the output landed on an earlier call's address"
         live.append(tt_out)
@@ -5818,16 +5819,20 @@ def _wan_ring_joint_sdpa_runner(runtime, mesh_config, model):
 
 @pytest.mark.parametrize("model_name", ["wan2_2_1xGLX"])
 def test_ring_joint_attention_sdpa_streaming_fp32_dest_takes_streaming_path(model_name):
-    """With fp32 dest, streaming_fp32_dest changes the compute path: same inputs, different bytes (the streaming path
-    packs a bf16 score block), both at the fp32-dest thresholds."""
+    """streaming_fp32_dest (deprecated) is a numerics request: without precision= it runs the FP32 recipe for the
+    compute config's fidelity (the runtime's HiFi2: BALANCED), byte for byte, at the fp32-dest thresholds, which the
+    default STANDARD recipe does not give. precision= wins over it."""
     runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, fp32_dest_acc_en=True)
     try:
         run, reference, _ = _wan_ring_joint_sdpa_runner(runtime, MESH_CONFIG, MODEL_CONFIGS[model_name])
-        legacy = run()
+        standard = run()
         streaming = run(streaming_fp32_dest=True)
-        assert_pcc_rmse(reference, legacy, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "legacy fp32 dest")
+        balanced = run(precision=ttnn.SDPAPrecision.BALANCED)
+        overridden = run(streaming_fp32_dest=True, precision=ttnn.SDPAPrecision.STANDARD)
         assert_pcc_rmse(reference, streaming, DEFAULT_PCC_THRESHOLD_FP32, DEFAULT_RMSE_THRESHOLD, "streaming_fp32_dest")
-        assert not torch.equal(legacy, streaming), "streaming_fp32_dest gave the legacy path's bytes"
+        assert torch.equal(streaming, balanced), "streaming_fp32_dest did not run the BALANCED recipe"
+        assert torch.equal(overridden, standard), "precision= did not win over streaming_fp32_dest"
+        assert not torch.equal(standard, streaming), "streaming_fp32_dest gave the STANDARD recipe's bytes"
     finally:
         close_ring_joint_sdpa_runtime(runtime)
 
@@ -5948,7 +5953,8 @@ def test_ring_joint_attention_sdpa_concat_heads_and_v_in_row():
         close_ring_joint_sdpa_runtime(runtime)
 
 
-# One case per refusal of output_concat_heads, v_heads_in_row, streaming_fp32_dest and ccl_row_sdpa_start_x: (changes
+# One case per refusal of output_concat_heads, v_heads_in_row and ccl_row_sdpa_start_x (streaming_fp32_dest is a numerics
+# request mapped to precision=, which every one of its former refusals runs: none left): (changes
 # to a valid non-causal MHA call, text of that refusal). "v": "row" passes V and its gathered buffer as
 # [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid,
 # "overlap" for the last all-gather core; "full_height": the SDPA grid takes every core row; "sub_device_skips_last_row":
@@ -6012,55 +6018,6 @@ OPT_IN_REFUSALS = {
     "in_row_dynamic_local_n": (
         {"v_heads_in_row": True, "v": "row", "dynamic_local_n": True},
         "dynamic_local_n is not supported with v_heads_in_row",
-    ),
-    "streaming_bf16_dest": ({"streaming_fp32_dest": True}, "streaming_fp32_dest requires fp32_dest_acc_en=true"),
-    "streaming_k_splits": (
-        {"fp32": True, "streaming_fp32_dest": True, "k_splits": 2},
-        "streaming_fp32_dest is not supported with k_splits > 1",
-    ),
-    "streaming_causal": (
-        {"fp32": True, "streaming_fp32_dest": True, "is_causal": True},
-        "streaming_fp32_dest supports non-causal, unbalanced attention only",
-    ),
-    "streaming_balanced": (
-        {"fp32": True, "streaming_fp32_dest": True, "is_balanced": True},
-        "streaming_fp32_dest supports non-causal, unbalanced attention only",
-    ),
-    "streaming_gqa": (
-        {"fp32": True, "streaming_fp32_dest": True, "gqa": True},
-        "streaming_fp32_dest supports MHA with its own V only",
-    ),
-    "streaming_joint": (
-        {"fp32": True, "streaming_fp32_dest": True, "joint": True},
-        "streaming_fp32_dest does not support joint tensors",
-    ),
-    "streaming_cross": (
-        {"fp32": True, "streaming_fp32_dest": True, "is_cross": True},
-        "streaming_fp32_dest does not support cross attention, sliding windows",
-    ),
-    "streaming_sliding": (
-        {"fp32": True, "streaming_fp32_dest": True, "sliding_window_size": 128},
-        "streaming_fp32_dest does not support cross attention, sliding windows",
-    ),
-    "streaming_kv_actual_isl": (
-        {"fp32": True, "streaming_fp32_dest": True, "kv_actual_isl": 256},
-        "streaming_fp32_dest does not support cross attention, sliding windows",
-    ),
-    "streaming_chunked": (
-        {"fp32": True, "streaming_fp32_dest": True, "chunked": True},
-        "streaming_fp32_dest does not support cross attention, sliding windows",
-    ),
-    "streaming_bf8_kv": (
-        {"fp32": True, "streaming_fp32_dest": True, "bf8_kv": True},
-        "streaming_fp32_dest does not support cross attention, sliding windows",
-    ),
-    "streaming_dynamic_local_n": (
-        {"fp32": True, "streaming_fp32_dest": True, "dynamic_local_n": True},
-        "streaming_fp32_dest does not support dynamic_local_n",
-    ),
-    "streaming_matmul_fidelity": (
-        {"fp32": True, "streaming_fp32_dest": True, "matmul_math_fidelity": ttnn.MathFidelity.LoFi},
-        "streaming_fp32_dest does not support matmul_math_fidelity",
     ),
     "ccl_row_column_major": ({"x0": 4, "column_major": True}, "needs the all-gather on the row right below"),
     "ccl_row_start_past_grid": ({"x0": "grid"}, "needs a start column < grid.x"),

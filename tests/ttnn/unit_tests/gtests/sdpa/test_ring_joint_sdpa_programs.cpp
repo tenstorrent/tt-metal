@@ -21,7 +21,6 @@
 #include "tt_metal/test_utils/env_vars.hpp"
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/global_semaphore.hpp"
-#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_device_operation.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_program_factory.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -115,8 +114,6 @@ TEST_P(RingJointSdpaProgramsTest, RingMergesLinearKeepsOneProgramPerChip) {
             .q_chunk_size = 128,
             .k_chunk_size = 128,
             .exp_approx_mode = false},
-        ttnn::init_device_compute_kernel_config(
-            mesh_device->arch(), std::nullopt, tt::tt_metal::MathFidelity::HiFi2, true, false, false),
         ttnn::experimental::prim::RingAttentionAllGatherAsyncParams(
             /*dim=*/2,
             /*num_links=*/2,
