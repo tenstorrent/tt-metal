@@ -32,6 +32,7 @@
 //   an odd number of the pass's cells, a circuit none.
 // - run_cut finds a cut of the run's cells on each strip into such passes, as few as DEST allows or one more. Where
 //   it finds none the run is not dealt this way (the plan rule's check, the kernel's static_assert).
+//   A largest pass is the run's first.
 // - A shorter run (the last cluster's) keeps the full run's cut and leaves out the cells it lacks: the kernel walks
 //   what is left of a pass in the walk's order, with a load of both operands where the walk is broken.
 
@@ -338,6 +339,17 @@ constexpr RunCut run_cut(uint32_t first_col, uint32_t run_cells, uint32_t n_b, u
             return RunCut{};
         }
     }
+    // A largest pass first: a NEO's first pass takes its K tiles as the wave's shares land, and what it holds is
+    // done by the time the last share has.
+    uint32_t largest = 0;
+    for (uint32_t u = 1; u < cut.passes; ++u) {
+        largest = cut.pass[u].count > cut.pass[largest].count ? u : largest;
+    }
+    const PassCells first = cut.pass[largest];
+    for (uint32_t u = largest; u > 0; --u) {
+        cut.pass[u] = cut.pass[u - 1];
+    }
+    cut.pass[0] = first;
     cut.found = true;
     return cut;
 }

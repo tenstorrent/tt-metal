@@ -522,21 +522,28 @@ enum class WalkKind : uint32_t { Table, Trail, Circuit };
 // A pass of at most L cells as its loop reads it, by product j: win[j] its tile-row (the first stick's offset in the
 // shard, in L1 rows one tile wide), wt[j] its channel tile scaled by the weight ring's stride, dst[j] its accumulator
 // in DEST, out[j] its tile's place in the NEO's block of the output. The accumulators of a channel tile follow one
-// another in DEST, col_dst[c] the first of channel tile c's and col_cells[c] their count: one load of its bias for
-// all of them. Bit j of the masks is product j (fresh_*: the operand it loads afresh; clr_*: the source registers it
-// releases).
+// another in DEST: one load of its bias for all of them, bias_col[i] the i-th of the pass's channel tiles,
+// bias_dst[i] its first accumulator and bias_cells[i] their count. Bit j of the masks is product j (fresh_*: the
+// operand it loads afresh; clr_*: the source registers it releases).
 template <uint32_t L>
 struct Pass {
     uint32_t win[L];
     uint32_t wt[L];
     uint8_t dst[L];
     uint8_t out[L];
-    uint8_t col_dst[conv2d_cells::kMaxColumns];
-    uint8_t col_cells[conv2d_cells::kMaxColumns];
+    uint8_t bias_col[conv2d_cells::kStripColumns];
+    uint8_t bias_dst[conv2d_cells::kStripColumns];
+    uint8_t bias_cells[conv2d_cells::kStripColumns];
+    uint8_t bias_loads;
     uint8_t count;
     uint8_t fresh_wt, fresh_win, clr_ab, clr_b;
     WalkKind walk;
 };
+
+// A pass after the NEO's first loads the weight tile of its first product ahead of its bias: the weight's unpacker is
+// free from the pass before, and the tile is in SrcA when the broadcasts, which take the window's unpacker and SrcB
+// only, are done. Not with a 32-bit accumulator, whose broadcast takes SrcA too.
+constexpr bool kWeightAhead = !compute_kernel_lib::get_fp32_dest_acc_enabled();
 
 // The bytes the passes' table may take on a thread's stack: a budget of this kernel's. The table cannot be a global,
 // which the cluster's NEOs would share.
@@ -561,15 +568,18 @@ ALWI void math_alt(const uint8_t* dst) {
 // pass's table. Of the first product's two loads the first is the one whose unpacker did not load the last tile of the
 // K tile before, the other unpacker being still busy with that tile: a trail and a circuit's walk as the table has it
 // follow a walk that ended on a fresh window tile, a circuit's turned walk one that ended on a fresh weight tile.
-// wt_k: the weight ring's tile of (k, channel 0); win_k: the K tile's column of the shard's first tile-row.
+// wt_k: the weight ring's tile of (k, channel 0); win_k: the K tile's column of the shard's first tile-row;
+// wt_loaded: the first product's weight tile is loaded already (the pass's first K tile, see kWeightAhead).
 template <uint32_t N, bool turned>
-ALWI void unpack_alt(const uint32_t* wt, uint32_t wt_k, const uint32_t* win, uint32_t win_k) {
+ALWI void unpack_alt(const uint32_t* wt, uint32_t wt_k, const uint32_t* win, uint32_t win_k, bool wt_loaded) {
     constexpr uint32_t first = turned ? 1 % N : 0;
     if constexpr (turned) {
         mm_tilize_in0_unpack_in0(dfb::cb_window_rows, win_k + win[first]);
         mm_tilize_in0_unpack_in1(dfb::cb_weight, wt_k + wt[first]);
     } else {
-        mm_tilize_in0_unpack_in1(dfb::cb_weight, wt_k + wt[first]);
+        if (!wt_loaded) {
+            mm_tilize_in0_unpack_in1(dfb::cb_weight, wt_k + wt[first]);
+        }
         mm_tilize_in0_unpack_in0(dfb::cb_window_rows, win_k + win[first]);
     }
 #pragma GCC unroll 8
@@ -622,16 +632,40 @@ ALWI void unpack_k(
 }
 
 // The K tiles of a pass, each k_tile(the weight ring's tile of (k, channel 0), the K tile's column of the shard's
-// first tile-row) `reps` times. With `shares` (the NEO's first pass) a K tile waits for the wave's share that holds its
-// weight tile-row, as the shares land; the passes after it find the whole slice. Each thread runs its own half of
-// k_tile (the other's compiles to nothing), and both take the same branches.
-template <typename KTile>
-ALWI void k_tiles(bool shares, uint32_t reps, uint32_t weight_front, uint32_t front, uint32_t s_wt, KTile&& k_tile) {
+// first tile-row, whether the first product's weight tile is loaded already) `reps` times, behind the pass's bias: the
+// bias row broadcast down the 32 rows of every accumulator, its own channel tile's, an exact copy onto which the
+// products add, under the product's set-up (the window's unpacker reads the bias in between).
+// With `shares` (the NEO's first pass) a K tile waits for the wave's share that holds its weight tile-row, as the
+// shares land; the passes after it find the whole slice.
+// The first product's window tile follows the last bias row through the same unpacker, and what the unpack thread
+// computes between the two is on the NEO's chain: which walk the pass takes is decided before k_tiles, and here
+// nothing but the loop's own start lies between them.
+// Each thread runs its own half (the other's compiles to nothing), and both take the same branches.
+template <uint32_t L, typename KTile>
+ALWI void k_tiles(
+    const Pass<L>& pass,
+    bool shares,
+    uint32_t reps,
+    uint32_t weight_front,
+    uint32_t front,
+    uint32_t s_wt,
+    KTile&& k_tile) {
     constexpr uint32_t K_t = get_arg(args::k_tiles);
     constexpr uint32_t T = K_t * kColumns;
     const uint32_t S = get_arg(args::wmc_shares);  // the wave's shares; 1 on a plan without the wave
     uint32_t q = 0, landed = shares ? 0 : T;
     uint32_t wt_k = weight_front;
+    bool wt_loaded = kWeightAhead && !shares;
+    if (wt_loaded) {
+        mm_tilize_in0_unpack_in1(dfb::cb_weight, weight_front + pass.wt[0]);
+    }
+#ifdef CONV2D_HAS_BIAS
+    mm_tilize_in0_bcast_row_begin(dfb::cb_bias);
+    for (uint32_t i = 0; i < pass.bias_loads; ++i) {
+        mm_tilize_in0_bcast_row(dfb::cb_bias, pass.bias_col[i], pass.bias_dst[i], 1, pass.bias_cells[i]);
+    }
+    mm_tilize_in0_bcast_row_end(dfb::cb_window_rows);
+#endif
     for (uint32_t k = 0; k < K_t; ++k) {
         if ((k + 1) * kColumns > landed) {  // the share holding weight tile-row k
             while ((q + 1) * T / S < (k + 1) * kColumns) {
@@ -641,7 +675,8 @@ ALWI void k_tiles(bool shares, uint32_t reps, uint32_t weight_front, uint32_t fr
             unpack_wait_front_stream(dfb::cb_weight, landed);
         }
         for (uint32_t rp = 0; rp < reps; ++rp) {
-            k_tile(wt_k, front + k);
+            k_tile(wt_k, front + k, wt_loaded);
+            wt_loaded = false;
         }
         wt_k += kColumns * s_wt;
     }
@@ -658,19 +693,19 @@ ALWI bool whole_pass(
         }
         if constexpr ((kCuts.circuits >> N) & 1) {
             uint32_t turn = 0;
-            k_tiles(shares, reps, weight_front, front, s_wt, [&](uint32_t wt_k, uint32_t win_k) {
+            k_tiles(pass, shares, reps, weight_front, front, s_wt, [&](uint32_t wt_k, uint32_t win_k, bool wt_loaded) {
                 if (turn) {
-                    unpack_alt<N, true>(pass.wt, wt_k, pass.win, win_k);
+                    unpack_alt<N, true>(pass.wt, wt_k, pass.win, win_k, false);
                     math_alt<N, true>(pass.dst);
                 } else {
-                    unpack_alt<N, false>(pass.wt, wt_k, pass.win, win_k);
+                    unpack_alt<N, false>(pass.wt, wt_k, pass.win, win_k, wt_loaded);
                     math_alt<N, false>(pass.dst);
                 }
                 turn ^= 1;
             });
         } else {
-            k_tiles(shares, reps, weight_front, front, s_wt, [&](uint32_t wt_k, uint32_t win_k) {
-                unpack_alt<N, false>(pass.wt, wt_k, pass.win, win_k);
+            k_tiles(pass, shares, reps, weight_front, front, s_wt, [&](uint32_t wt_k, uint32_t win_k, bool wt_loaded) {
+                unpack_alt<N, false>(pass.wt, wt_k, pass.win, win_k, wt_loaded);
                 math_alt<N, false>(pass.dst);
             });
         }
@@ -695,8 +730,9 @@ ALWI void pass_k_tiles(
                                          whole_pass<8, L>(pass, shares, reps, weight_front, front, s_wt))) {
         return;
     }
-    k_tiles(shares, reps, weight_front, front, s_wt, [&](uint32_t wt_k, uint32_t win_k) {
-        unpack_k<L>(pass.count, pass.fresh_wt, pass.fresh_win, pass.wt, wt_k, pass.win, win_k);
+    k_tiles(pass, shares, reps, weight_front, front, s_wt, [&](uint32_t wt_k, uint32_t win_k, bool wt_loaded) {
+        // every walk's first product takes a fresh weight tile: bit 0
+        unpack_k<L>(pass.count, pass.fresh_wt & ~(wt_loaded ? 1u : 0u), pass.fresh_win, pass.wt, wt_k, pass.win, win_k);
         math_k<L>(pass.count, pass.clr_ab, pass.clr_b, pass.dst);
     });
 }
@@ -710,7 +746,9 @@ void kernel_main() {
     static_assert(row_entries == 1 && K_t == entry_tiles, "one entry a tile-row: the tile-row's whole window");
     constexpr uint32_t N_b = get_arg(args::n_block_tiles);
     static_assert(get_arg(args::n_tiles) == N_b, "the cluster packs whole tile-rows of the output in place");
-    static_assert(N_b >= 2 && N_b <= conv2d_cells::kMaxColumns, "the walks are worked out for these channel tiles");
+    static_assert(
+        N_b > conv2d_cells::kStripColumns && N_b <= conv2d_cells::kMaxColumns,
+        "the plan rule deals cells over more than one strip of channel tiles");
     constexpr uint32_t activation = get_arg(args::activation);
     static_assert(activation <= ACT_RELU, "unknown activation code");
     constexpr uint32_t tag_threads = get_arg(args::tag_threads);
@@ -777,19 +815,25 @@ void kernel_main() {
         cells::Pass<L>& pass = passes[num_passes];
         uint32_t fresh_wt = 0, fresh_win = 0, clr_ab = 0, clr_b = 0;
         uint32_t last_row = ~0u, last_col = ~0u;
-        // The pass's accumulators by channel tile: the cells of each, then the first accumulator of each.
-        for (uint32_t c = 0; c < conv2d_cells::kMaxColumns; ++c) {
-            pass.col_cells[c] = 0;
-        }
+        // The pass's accumulators by channel tile: the cells of each, then the first accumulator of each, and the
+        // pass's channel tiles (those of one strip) for its bias.
+        uint8_t col_cells[conv2d_cells::kMaxColumns] = {};
         for (uint32_t j = 0; j < cells_u.count; ++j) {
             if (cells_u.cell[j] < run.count) {
-                ++pass.col_cells[(run.first + cells_u.cell[j]) % N_b];
+                ++col_cells[(run.first + cells_u.cell[j]) % N_b];
             }
         }
         uint8_t next_dst[conv2d_cells::kMaxColumns];
+        pass.bias_loads = 0;
         for (uint32_t c = 0, at = 0; c < conv2d_cells::kMaxColumns; ++c) {
-            pass.col_dst[c] = next_dst[c] = at;
-            at += pass.col_cells[c];
+            next_dst[c] = at;
+            if (col_cells[c] != 0 && pass.bias_loads < conv2d_cells::kStripColumns) {
+                pass.bias_col[pass.bias_loads] = c;
+                pass.bias_dst[pass.bias_loads] = at;
+                pass.bias_cells[pass.bias_loads] = col_cells[c];
+                ++pass.bias_loads;
+            }
+            at += col_cells[c];
         }
         uint32_t count = 0;
         for (uint32_t j = 0; j < cells_u.count; ++j) {
@@ -851,18 +895,6 @@ void kernel_main() {
         const cells::Pass<L>& pass = passes[u];
         const uint32_t count = pass.count;
         tile_regs_acquire();
-#ifdef CONV2D_HAS_BIAS
-        // The bias row broadcast down the 32 rows of every accumulator, its own channel tile's: an exact copy, onto
-        // which the product adds. A channel tile's accumulators share one load of its bias, and the product's set-up
-        // stays as it is: the window's unpacker reads the bias in between.
-        mm_tilize_in0_bcast_row_begin(dfb::cb_bias);
-        for (uint32_t c = 0; c < N_b; ++c) {
-            if (pass.col_cells[c] != 0) {
-                mm_tilize_in0_bcast_row(dfb::cb_bias, c, pass.col_dst[c], 1, pass.col_cells[c]);
-            }
-        }
-        mm_tilize_in0_bcast_row_end(dfb::cb_window_rows);
-#endif
         cells::pass_k_tiles<L>(pass, u == 0, reps, weight_front, front, s_wt);
         tile_regs_commit();
         // the borrowed output shard: every tile of the pass at its place in this NEO's block
