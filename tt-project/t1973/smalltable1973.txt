@@ -1,0 +1,41 @@
+model: clips | seconds a clip median (min-max) | line found (7+ of 11) | full line (11 of 11) | start edge within 0.3 s of medium | end edge within 0.3 s | clips where a cut at its edges keeps a medium extra word | clips where it clips the line (0.2 s or more)
+dl-whisper-base: 36 | 1.01 (0.84-1.77) | 36 | 36 | 27 of 36 | 34 of 36 | 0 [] | 8 ['hv-long-f4-s44', 'hv-short-f4-s44', 'hv-short-f4-s46', 'hv-short-f8-s46', 'hv-short-sound-f8-s46', 'p-long-f4-s43']
+dl-whisper-tiny: 36 | 0.56 (0.41-0.66) | 36 | 36 | 26 of 36 | 36 of 36 | 0 [] | 9 ['hv-short-f4-s44', 'hv-short-f4-s46', 'hv-short-f8-s46', 'hv-short-sound-f8-s46', 'p-long-f4-s42', 'p-long-f8-s44']
+
+words beyond the 11 of the line, per clip: medium (beam 5) | base | tiny, and the base model's text
+hv-long-f4-s43: 0 | 12 | 12 | base: the quick delivery arrives on tuesday morning before the market opens to lana chamson kin lays then whats behind the hess wau duer
+hv-long-f4-s44: 0 | 5 | 7 | base: the quick delivery arrives on tuesday morning before the market opens a fake yellowographs actor dranquian
+hv-long-f4-s46: 7 | 9 | 11 | base: the quick delivery arrives on tuesday morning before the market opens then quit vintarne waibau for la flemfe once you
+hv-long-f8-s43: 9 | 12 | 13 | base: the quick delivery arrives on tuesday morning before the market opens a slurried charm so that gihardis ham with clease his scraved woover
+hv-long-f8-s44: 7 | 5 | 5 | base: the quick delivery arrives on tuesday morning before the market opens yenlar drives of trayth thane
+hv-long-f8-s46: 10 | 7 | 11 | base: the quick delivery arrives on tuesday morning before the market opens their qnv y round foglelep once you
+hv-long-nosound-f8-s43: 8 | 10 | 13 | base: the quick delivery arrives on tuesday morning before the market opens athorics trouble with yihar dya stan with khrothas krav lava
+hv-long-nosound-f8-s44: 4 | 6 | 6 | base: the quick delivery arrives on tuesday morning before the market opens alieta will the drives of trickson
+hv-long-nosound-f8-s46: 8 | 11 | 9 | base: the quick delivery arrives on tuesday morning before the market opens fast tracks of eight tied why buying pho gram up woes
+hv-short-f4-s43: 8 | 10 | 10 | base: this the caprabime is finally ready to our smulse house the quick delivery arrives on tuesday morning before the market opens
+hv-short-f4-s44: 0 | 7 | 5 | base: debt throw their eye lame on tries the quick delivery arrives on tuesday morning before the market opens
+hv-short-f4-s46: 0 | 10 | 11 | base: the lace occurred as hard as a heartlaugh in video the quick delivery arrives on tuesday morning before the market opens
+hv-short-f8-s43: 6 | 6 | 7 | base: this the cavalar with fart rate the quick delivery arrives on tuesday morning before the market opens
+hv-short-f8-s44: 5 | 5 | 5 | base: what i bave on trust the quick delivery arrives on tuesday morning before the market opens
+hv-short-f8-s46: 0 | 9 | 10 | base: the quick delirures drive so hard loved in fannyo the quick delivery arrives on tuesday morning before the market opens
+hv-short-sound-f8-s43: 8 | 6 | 7 | base: anne is called rivered to asmalstosk the quick delivery arrives on tuesday morning before the market opens
+hv-short-sound-f8-s44: 5 | 5 | 5 | base: the quick delivery arrives on tuesday morning before the market opens yerl vibrives a train fan
+hv-short-sound-f8-s46: 0 | 8 | 10 | base: the quick delivery arrives on la climial larson the quick delivery arrives on tuesday morning before the market opens
+p-long-f4-s42: 9 | 14 | 15 | base: the quick delivery arrives on tuesday morning before the market opens then im charged for a sooner set cook do my lottle to dinner here
+p-long-f4-s43: 5 | 5 | 5 | base: the quick delivery arrives on tuesday morning before the market opens did david tom searching lights
+p-long-f4-s44: 4 | 3 | 4 | base: the quick delivery arrives on tuesday morning before the market opens reclead amphropium livestowter
+p-long-f4-s45: 11 | 12 | 13 | base: the quick delivery arrives on tuesday morning before the market opens their lead smart house to fair and laudless road and mr trumperna
+p-long-f4-s46: 11 | 11 | 13 | base: the quick delivery arrives on tuesday morning before the market opens a clamor and matured set weak and unriding rying when qualchered
+p-long-f4-s47: 6 | 3 | 5 | base: the quick delivery arrives on tuesday morning before the market opens invagating redone transdurenic
+p-long-f8-s42: 12 | 14 | 13 | base: the quick delivery arrives on tuesday morning before the market opens and chilludge darted us in our sacred you might haunt on to dinner here
+p-long-f8-s43: 5 | 6 | 5 | base: the quick delivery arrives on tuesday morning before the market opens as quick dricked dives toms mornings
+p-long-f8-s44: 6 | 6 | 7 | base: the quick delivery arrives on tuesday morning before the market opens the clay chom from him layestown
+p-long-f8-s45: 11 | 12 | 14 | base: the quick delivery arrives on tuesday morning before the market opens their legs mark less different all this robe and tertruper name moments
+p-long-f8-s46: 12 | 10 | 12 | base: the quick delivery arrives on tuesday morning before the market opens the clamor mentares some veek and on rine rying emphalctions
+p-long-f8-s47: 2 | 2 | 3 | base: the quick delivery arrives on tuesday morning before the market opens intacting redundras
+p-short-f4-s42: 0 | 16 | 13 | base: i have caught a pluck poplin eggs that a cover is and can joy or moat the quick delivery arrives on tuesday morning before the market opens
+p-short-f4-s43: 10 | 12 | 10 | base: the quick delivery arrives on tuesday morning before the market opens not a tour in special ladies time with appears to be reporting
+p-short-f4-s44: 6 | 6 | 6 | base: the quick delivery arrives on tuesday the quick delivery arrives on tuesday morning before the market opens
+p-short-f4-s45: 7 | 7 | 7 | base: the quick delivery arrives on tuesday morning the quick delivery arrives on tuesday morning before the market opens
+p-short-f4-s46: 0 | 15 | 15 | base: the quick delivery arrives on tuesday morning before the market opens and im irma jairts im videl o penn and i have a nine morning appointment
+p-short-f4-s47: 0 | 10 | 9 | base: high tresha mishai and high tuesday shakes to the everett the quick delivery arrives on tuesday morning before the market opens

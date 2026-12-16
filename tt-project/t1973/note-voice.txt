@@ -1,0 +1,24 @@
+long prompt, 4 forwards:
+- seed 43: line 0.7-5.2 s; after, 5.8-9.7 s: 0 words in the full read; read alone: 'if lana charmson can laze them whats i in the haswell doer'
+- seed 44: line 0.9-5.4 s; after, 6.7-9.3 s: 0 words in the full read; read alone: 'afeyel agravs aktudrantian'
+- seed 46: line 0.9-5.4 s; after, 6.2-9.8 s: 'thank you very much for your time' (7)
+long prompt, 8 forwards:
+- seed 43: line 0.7-5.2 s; after, 5.8-9.8 s: 'aslare chams tadaq yahad islam with kliss hiskrav wawr' (9)
+- seed 44: line 0.9-6.0 s; after, 7.1-9.4 s: 'yen la drives of tr s than' (7)
+- seed 46: line 0.9-5.4 s; after, 6.2-9.8 s: 'there quem vi tat wai raum faag lep wan siu' (10)
+long-nosound prompt, 8 forwards:
+- seed 43: line 0.7-5.2 s; after, 5.8-9.9 s: 'authorics trouble with yihardistan with kreuztheskrab w w' (8)
+- seed 44: line 0.9-6.0 s; after, 6.9-9.5 s: 'elie wuthagraves of triktsan' (4)
+- seed 46: line 0.9-5.3 s; after, 5.8-9.6 s: 'fast tracks of tide y buying fagremat worse' (8)
+short prompt, 4 forwards:
+- seed 43: line 5.1-9.7 s; before, 0.9-4.4 s: 'this the kaperbeim is finally ready to arslauspaus' (8)
+- seed 44: line 5.1-9.8 s; before, 0.9-3.5 s: 0 words in the full read; read alone: 'det fro der eileem on tris'
+- seed 46: line 5.3-9.7 s; before, 1.0-4.1 s: 0 words in the full read; read alone: 'the waist a quarters harder to part lahub in viviu'
+short prompt, 8 forwards:
+- seed 43: line 5.1-9.7 s; before, 0.7-3.2 s: 'thus the kaverlaar was far dreight' (6)
+- seed 44: line 5.1-9.8 s; before, 1.8-3.6 s: 'why i bathe on tracts' (5)
+- seed 46: line 5.3-9.8 s; before, 0.9-4.1 s: 0 words in the full read; read alone: 'the quick sealer roars dry to hard luff in fenio'
+short-sound prompt, 8 forwards:
+- seed 43: line 5.1-9.7 s; before, 1.7-4.5 s: 'anne is called rivereid to ask mals task' (8)
+- seed 44: line 1.1-6.1 s; after, 7.1-9.4 s: 'jeroel drives a train fan' (5)
+- seed 46: line 5.3-9.8 s; before, 0.9-4.5 s: 0 words in the full read; the small Whisper model hears 'the quick delivery arrives on la climial larson' (the line begun once and dropped)

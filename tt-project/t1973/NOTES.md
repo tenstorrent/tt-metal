@@ -84,3 +84,21 @@ Next: `python3 tt-project/t1973/segtable1973.py <rows>/seg-hv.jsonl <rows>/seg-p
 notes ('ROWS extra words' second note, plain twin, cause, stop options), the o954 milestone receipt
 (`extra-words-times-and-stop-options`, due 09:00 PST), result.json with cells transcripts, plain-twin, cause,
 stop-options and the chat `message`.
+
+## State at 07:24 PST 12-16 (run 7919, after the 5th compaction)
+
+Done and in this folder: `smalltable1973.txt` (base and tiny Whisper: full line in 36 of 36, 2 or more extra words
+in 36 of 36; base 1.01 s a clip, tiny 0.56 s, 4 threads), `segtable1973.txt` + `seg1973.jsonl` (stretch read: 35 of
+36 clips hold 1.4-4.1 s of voice-like sound outside the line's stretch, the 36th says the line's start twice),
+`note-voice.txt` / `note-plain.txt` (per-clip note lines; 5 rows hand-fixed, do not regenerate without redoing them),
+`cut1973.py` + `stagecut1973.sh` (the cut a server could run, timed: pause split, base-model read of each stretch,
+keep the run of stretches that holds the line, fade the rest).
+
+Running: detached `cut1973base` on yyz2-c31u02 (rows to /home/smarton/fasth3/data/t1973/rows/cut-base.jsonl, 36 rows).
+Check: `ttp detach --check $TTP_RUN_DIR/cut1973base.rc`.
+
+Next: post 'ROWS extra words (2 of 3)' (voice, note-voice.txt), '(3 of 3)' (plain, note-plain.txt), the cause and
+stop-option note; summarise cut-base.jsonl into `cuttable1973.txt`; milestone receipt
+`ttp obligation receipt o954 "<evidence>" --milestone extra-words-times-and-stop-options` (due 09:00 PST), then the
+o954 receipt; clean /home/smarton/fasth3/data/t1973/part; result.json with cells transcripts, plain-twin, cause,
+stop-options and the chat `message`.
