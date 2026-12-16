@@ -371,9 +371,9 @@ TEST_F(UnitMeshFixture, DfbSerializeGlobalHeader1Sx1S) {
     EXPECT_EQ(ghdr->hart_desc[4].blob_start, ghdr->hart_desc[0].blob_start + ghdr->hart_desc[0].blob_len);
     EXPECT_EQ(ghdr->dfb_signal_region_off, ghdr->hart_desc[4].blob_start + ghdr->hart_desc[4].blob_len);
 
-    // Signal region: one byte slot per hart (zeroed), then dfb_expected_signal[NUM_DFBS]; only the
-    // transfer-size padding follows it.
-    EXPECT_EQ(DFB_SIGNAL_SLOT_BYTES, 12u);
+    // Signal region: one byte slot per hart plus one per Neo for trisc3 (zeroed), then
+    // dfb_expected_signal[NUM_DFBS]; only the transfer-size padding follows it.
+    EXPECT_EQ(DFB_SIGNAL_SLOT_BYTES, 16u);
     const size_t signal_end = static_cast<size_t>(ghdr->dfb_signal_region_off) + DFB_SIGNAL_REGION_BYTES;
     EXPECT_LE(signal_end, nbytes);
     EXPECT_LT(nbytes - signal_end, 16u);
@@ -1750,12 +1750,28 @@ TEST_F(UnitMeshFixture, DfbTrisc3RoleMask) {
         ASSERT_GT(nbytes, 0u);
         const auto* ghdr = reinterpret_cast<const dfb_global_header_t*>(buf.data());
         constexpr uint8_t neo0_hart = ::dfb::TENSIX_RISC_OFFSET;
-        ASSERT_EQ(ghdr->participation_mask[neo0_hart], 1u);
+        ASSERT_EQ(ghdr->hart_desc[neo0_hart].num_entries, 1u);
         const auto* entry =
-            reinterpret_cast<const dfb_hart_init_entry_t*>(buf.data() + ghdr->hart_blob_offset[neo0_hart]);
+            reinterpret_cast<const dfb_hart_init_entry_t*>(buf.data() + ghdr->hart_desc[neo0_hart].blob_start);
         EXPECT_EQ(entry->flags & DFB_HART_FLAG_TRISC_MASK, c.expected_mask);
         const bool neo_produces = (c.producer_risc_mask & (1u << neo0_hart)) != 0;
         EXPECT_EQ((entry->flags & DFB_HART_FLAG_IS_PRODUCER) != 0, neo_produces);
+
+        // Producer-ready signalling: the Neo hart's blob is shared by its TRISCs, so trisc3 publishes
+        // its own slot. A trisc3-produced DFB flags the hart PRODUCER_T3 and its consumers wait on
+        // that slot; otherwise the producing hart's own slot (DM2, or Neo0 for the pack TRISC).
+        const bool t3_produces = neo_produces && (c.expected_mask & DFB_TRISC_ROLE_PRODUCER_T3) != 0;
+        const uint8_t expected_hart_flags = !neo_produces ? 0u
+                                            : t3_produces ? DFB_HART_DESC_FLAG_PRODUCER_T3
+                                                          : DFB_HART_DESC_FLAG_PRODUCER;
+        EXPECT_EQ(ghdr->hart_desc[neo0_hart].flags, expected_hart_flags);
+        constexpr uint32_t dm2_hart = 2;
+        const uint32_t producer_slot =
+            !neo_produces ? dm2_hart : neo0_hart + (t3_produces ? DFB_TRISC3_SIGNAL_SLOT_OFFSET : 0u);
+        ASSERT_LT(producer_slot, DFB_SIGNAL_SLOT_BYTES);
+        const auto* dfb_expected =
+            reinterpret_cast<const uint32_t*>(buf.data() + ghdr->dfb_signal_region_off + DFB_SIGNAL_SLOT_BYTES);
+        EXPECT_EQ(dfb_expected[dfbs[0]->device_slot], 1u << producer_slot);
     }
 }
 
