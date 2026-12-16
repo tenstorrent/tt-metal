@@ -19,7 +19,8 @@
 // A tile-row that crosses from one output row to the next (or holds the output's last positions) has no such span:
 // its positions are gathered tap by tap, as TAPS gathers them, and multiplied with the weight's padded taps. A unit is
 // gathered as spans where all its tile-rows have one (the fused unit's products of a K tile share the weight tile
-// across the unit's tile-rows).
+// across the unit's tile-rows). A cluster's tile-rows are dealt to its threads in runs, and a run's tile-rows are
+// paired by kind (Run below), so most tile-rows with a span meet another one in their unit.
 //
 // In a unit that is not gathered as spans, a tile-row that lies in one output row is gathered as shared runs: the
 // padded taps' K tiles need tap (a, b)'s 32 sticks in order with a whole number of 32-value rows before them, and the
@@ -51,14 +52,6 @@ constexpr bool window_rows_are_tiles(uint32_t kernel_w, uint32_t in_c) {
     return in_c % (TILE / 2) == 0 && (kernel_w * in_c) % TILE == 0;
 }
 
-// The first tile-row of the unit thread `thread` of `threads` takes in round `round`, as the gather reader gathers it:
-// a thread without a unit in the last round takes the round's first unit again.
-constexpr uint32_t unit_first_tile_row(
-    uint32_t round, uint32_t thread, uint32_t threads, uint32_t unit_tile_rows, uint32_t m_tiles) {
-    const uint32_t unit = round * threads + thread;
-    return (unit * unit_tile_rows >= m_tiles ? round * threads : unit) * unit_tile_rows;
-}
-
 // The output column of tile-row `row`'s first position.
 constexpr uint32_t tile_row_column(uint32_t row, uint32_t out_w) { return row * TILE % out_w; }
 
@@ -75,21 +68,80 @@ constexpr bool tile_row_in_output_row(uint32_t row, uint32_t column, uint32_t po
     return row * TILE + TILE <= positions && column + TILE <= out_w;
 }
 
-constexpr bool tile_row_in_output_row(uint32_t row, uint32_t positions, uint32_t out_w) {
-    return tile_row_in_output_row(row, tile_row_column(row, out_w), positions, out_w);
+// A run: the consecutive tile-rows one thread takes (a gather reader thread and the NEO it feeds). Its units are pairs
+// of tile-rows of one kind, taken in the order in which the pairs complete as the run is walked: two tile-rows that
+// each lie in one output row (a unit gathered as spans), or two that do not. So the tile-rows that cross to the next
+// output row meet in units of their own instead of each taking a tile-row with a span into a unit over the padded
+// taps. What is left at the run's end is one unit: a tile-row of each kind, or a single tile-row taken twice.
+struct Run {
+    uint32_t next = 0, end = 0;  // the tile-rows not yet walked
+    uint32_t column = 0;         // the output column of tile-row `next`'s first position
+    uint32_t held[2] = {0, 0};   // the tile-row of each kind that waits for its partner ([1]: in one output row)
+    bool holds[2] = {false, false};
+};
+
+// A unit: its two tile-rows, and whether each lies in one output row.
+struct Unit {
+    uint32_t row[2] = {0, 0};
+    bool in_output_row[2] = {false, false};
+};
+
+// The run of `rows` tile-rows from `first` on.
+constexpr Run run_of(uint32_t first, uint32_t rows, uint32_t out_w) {
+    Run run;
+    run.next = first;
+    run.end = first + rows;
+    run.column = tile_row_column(first, out_w);
+    return run;
 }
 
-// Whether the unit of `unit_tile_rows` tile-rows from `first_tile_row` on is gathered as spans: each of its tile-rows
-// (a tile-row past the output's last is the last one again) is 32 consecutive positions of one output row.
-constexpr bool unit_as_spans(
-    uint32_t first_tile_row, uint32_t unit_tile_rows, uint32_t m_tiles, uint32_t positions, uint32_t out_w) {
-    for (uint32_t i = 0; i < unit_tile_rows; ++i) {
-        const uint32_t row = first_tile_row + i < m_tiles ? first_tile_row + i : m_tiles - 1;
-        if (!tile_row_in_output_row(row, positions, out_w)) {
-            return false;
+// The units of a run of `rows` tile-rows.
+constexpr uint32_t run_units(uint32_t rows) { return (rows + 1) / 2; }
+
+// The run's next unit (run_units of them; no division: a kernel calls this for every unit).
+constexpr Unit next_unit(Run& run, uint32_t positions, uint32_t out_w) {
+    Unit unit;
+    while (run.next != run.end) {
+        const uint32_t row = run.next++;
+        const bool in_row = tile_row_in_output_row(row, run.column, positions, out_w);
+        run.column = column_after(run.column, TILE % out_w, out_w);
+        if (run.holds[in_row]) {
+            run.holds[in_row] = false;
+            unit.row[0] = run.held[in_row];
+            unit.row[1] = row;
+            unit.in_output_row[0] = unit.in_output_row[1] = in_row;
+            return unit;
         }
+        run.held[in_row] = row;
+        run.holds[in_row] = true;
     }
-    return true;
+    // The run's end: the tile-rows still held, the one in an output row second (a single one twice).
+    const uint32_t first = run.holds[0] ? 0 : 1;
+    const uint32_t second = run.holds[1] ? 1 : 0;
+    unit.row[0] = run.held[first];
+    unit.row[1] = run.held[second];
+    unit.in_output_row[0] = first == 1;
+    unit.in_output_row[1] = second == 1;
+    run.holds[0] = run.holds[1] = false;
+    return unit;
+}
+
+// A thread's run in a cluster whose tile-rows start at `cluster_first`, `cluster_rows` of them: thread t takes
+// tile-rows [t * thread_rows, (t + 1) * thread_rows) of the cluster, as far as the cluster has them.
+constexpr uint32_t thread_run_rows(uint32_t thread, uint32_t thread_rows, uint32_t cluster_rows) {
+    const uint32_t first = thread * thread_rows;
+    const uint32_t left = cluster_rows > first ? cluster_rows - first : 0;
+    return left < thread_rows ? left : thread_rows;
+}
+
+// The tile-rows of the cluster that computes `rounds` rounds of `threads` units of `unit_tile_rows` tile-rows from
+// round `round_start` on: those the output has.
+constexpr uint32_t cluster_tile_rows(
+    uint32_t round_start, uint32_t rounds, uint32_t threads, uint32_t unit_tile_rows, uint32_t m_tiles) {
+    const uint32_t first = round_start * threads * unit_tile_rows;
+    const uint32_t left = m_tiles > first ? m_tiles - first : 0;
+    const uint32_t rows = rounds * threads * unit_tile_rows;
+    return left < rows ? left : rows;
 }
 
 // Shared runs. The parities of b that a window row's taps have.

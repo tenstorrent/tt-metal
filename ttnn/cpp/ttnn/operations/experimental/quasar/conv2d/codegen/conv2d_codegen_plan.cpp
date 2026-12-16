@@ -5,6 +5,7 @@
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_plan.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
@@ -565,18 +566,31 @@ i64 Geometry::entry_slack_bytes() const { return taps_regime ? (c_in_t() * kTile
 
 i64 Geometry::span_tiles() const { return spans_regime ? kh * (kw * c_in / kTile) : 0; }
 
+namespace {
+// The units of the first tile-rows of the output as one run (conv2d_spans::Run): the units' kinds repeat within w_out
+// units, so the shares are counted over the first of them. Returns {units, units as spans, tile-rows of shared runs}.
+std::array<i64, 3> spans_unit_counts(const Geometry& geo) {
+    const i64 rows = std::min(geo.m_t(), 2 * geo.w_out);
+    conv2d_spans::Run run = conv2d_spans::run_of(0, spans_u32(rows), spans_u32(geo.w_out));
+    const i64 units = conv2d_spans::run_units(spans_u32(rows));
+    i64 as_spans = 0, shared = 0;
+    for (i64 unit = 0; unit < units; ++unit) {
+        const conv2d_spans::Unit u = conv2d_spans::next_unit(run, spans_u32(geo.m()), spans_u32(geo.w_out));
+        if (u.in_output_row[0] && u.in_output_row[1]) {
+            ++as_spans;
+        } else {
+            shared += u.in_output_row[0] + u.in_output_row[1];
+        }
+    }
+    return {units, as_spans, shared};
+}
+}  // namespace
+
 double Geometry::span_share() const {
     if (!spans_regime) {
         return 0.0;
     }
-    // The units' places in an output row repeat within w_out units: the share is counted over the first of them.
-    constexpr i64 unit_rows = 2;
-    const i64 units = std::min(ceil_div(m_t(), unit_rows), w_out);
-    i64 as_spans = 0;
-    for (i64 unit = 0; unit < units; ++unit) {
-        as_spans += conv2d_spans::unit_as_spans(
-            spans_u32(unit * unit_rows), spans_u32(unit_rows), spans_u32(m_t()), spans_u32(m()), spans_u32(w_out));
-    }
+    const auto [units, as_spans, shared] = spans_unit_counts(*this);
     return static_cast<double>(as_spans) / static_cast<double>(units);
 }
 
@@ -584,20 +598,8 @@ double Geometry::shared_runs_share() const {
     if (!spans_regime) {
         return 0.0;
     }
-    // Counted over the units span_share() counts.
     constexpr i64 unit_rows = 2;
-    const i64 units = std::min(ceil_div(m_t(), unit_rows), w_out);
-    i64 shared = 0;
-    for (i64 unit = 0; unit < units; ++unit) {
-        if (conv2d_spans::unit_as_spans(
-                spans_u32(unit * unit_rows), spans_u32(unit_rows), spans_u32(m_t()), spans_u32(m()), spans_u32(w_out))) {
-            continue;
-        }
-        for (i64 i = 0; i < unit_rows; ++i) {
-            const i64 row = std::min(unit * unit_rows + i, m_t() - 1);
-            shared += conv2d_spans::tile_row_in_output_row(spans_u32(row), spans_u32(m()), spans_u32(w_out));
-        }
-    }
+    const auto [units, as_spans, shared] = spans_unit_counts(*this);
     return static_cast<double>(shared) / static_cast<double>(units * unit_rows);
 }
 
@@ -2165,6 +2167,11 @@ std::optional<std::string> choose_unit_plans(
                     return false;
                 }
                 if (plan.footprint_bytes() > budget) {
+                    return false;
+                }
+                // TAPS with spans deals a cluster's tile-rows to its NEOs in runs, each one block of the output's
+                // shard: the output packed in place.
+                if (geo.spans_regime && !plan.out_in_place()) {
                     return false;
                 }
                 const BaseKey key{plan.limit(), plan.clusters(), -n_b};

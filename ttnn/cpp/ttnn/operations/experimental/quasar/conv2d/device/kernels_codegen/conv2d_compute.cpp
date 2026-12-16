@@ -174,6 +174,10 @@ ALWI void tilize_entries(In& rows, Out& tiles, uint32_t count) {
 // gathers it by. In a unit over the padded taps the reader gathers a tile-row that lies in one output row as shared
 // runs (the taps of a window row with b of one parity in one run of sticks): such a tile-row's K tiles start at the
 // tap's first stick in its run, the other tile-row's at the tap's block.
+// A cluster's tile-rows are dealt to its NEOs in runs, and a NEO's units are pairs of its run's tile-rows by kind
+// (conv2d_spans::Run): cb_out_tiles, the cluster's own shard of the output, is BLOCKED by a NEO's run (CONV2D_OUT_RUN),
+// which the NEO reserves before its first unit, packs every unit's tile-rows at their places in, and pushes after
+// its last.
 #if defined(CONV2D_FUSED_TILIZE) || defined(CONV2D_MB2)
 // One row of 32 datums in L1 is two face rows: the unit of the tilize row pitch (32x32 tiles).
 constexpr uint32_t FACE_ROWS_A_TILE_ROW = 2;
@@ -1145,10 +1149,10 @@ void kernel_main() {
     constexpr uint32_t spans_positions = get_arg(args::out_positions);
     constexpr uint32_t spans_m_tiles = get_arg(args::m_tiles);
     constexpr uint32_t spans_threads = get_arg(args::compute_threads);
-    // Output columns from a tile-row to the next and from a unit to this NEO's next, and the last tile-row's.
-    constexpr uint32_t spans_row_step = conv2d_spans::TILE % spans_out_w;
-    constexpr uint32_t spans_unit_step = spans_threads * M_b * conv2d_spans::TILE % spans_out_w;
-    constexpr uint32_t spans_last_column = conv2d_spans::tile_row_column(spans_m_tiles - 1, spans_out_w);
+    // A NEO's run of the cluster's tile-rows (conv2d_spans::Run) and its block of the borrowed output shard.
+    constexpr uint32_t neo_rows = get_arg(args::neo_tile_rows);
+    constexpr uint32_t run_tiles = neo_rows * get_arg(args::n_block_tiles);
+    static_assert(run_tiles == get_arg(args::neo_run_tiles), "the writer takes the same block for a NEO's run");
 #else
     constexpr uint32_t span_tiles = 0;
 #endif
@@ -1212,14 +1216,18 @@ void kernel_main() {
     const uint32_t run_left = cluster_rows > run_first ? cluster_rows - run_first : 0;
     const uint32_t own_rows = run_left < neo_rows ? run_left : neo_rows;
     const uint32_t num_units = (own_rows + pass_rows - 1) / pass_rows;
+#elif defined(CONV2D_SPANS)
+    // This NEO's run of the cluster's tile-rows, the one its gather reader thread gathers, and its units.
+    const uint32_t round_start = get_arg(args::round_start);  // the cluster's first round
+    const uint32_t run_first = round_start * spans_threads * M_b + neo * neo_rows;
+    const uint32_t own_rows = conv2d_spans::thread_run_rows(
+        neo,
+        neo_rows,
+        conv2d_spans::cluster_tile_rows(round_start, get_arg(args::num_rounds), spans_threads, M_b, spans_m_tiles));
+    const uint32_t num_units = conv2d_spans::run_units(own_rows);
+    conv2d_spans::Run run = conv2d_spans::run_of(run_first, own_rows, spans_out_w);
 #else
     const uint32_t num_units = get_arg(args::num_rounds);  // one unit a round of the cluster
-#endif
-#ifdef CONV2D_SPANS
-    const uint32_t round_start = get_arg(args::round_start);  // the cluster's first round: unit u is round u's from it
-    // The output column of this NEO's unit of the round: taken once, then stepped.
-    uint32_t unit_column =
-        conv2d_spans::tile_row_column((round_start * spans_threads + neo) * M_b, spans_out_w);
 #endif
     const uint32_t reps = tag_threads ? neo + 1 : 1;
     // The next K tile's walk (mb2::product_k): A and B in turn. The unpack and the math thread each count their own,
@@ -1259,6 +1267,11 @@ void kernel_main() {
         out.reserve_back(run_tiles);  // this NEO's block of the borrowed output shard: its run
     }
 #endif
+#ifdef CONV2D_OUT_RUN
+    if (num_units != 0) {
+        out.reserve_back(run_tiles);  // this NEO's block of the borrowed output shard: its run
+    }
+#endif
     uint32_t q = 0, landed = 0;  // the wave's shares waited for (unit 0, subblock 0)
     for (uint32_t u = 0; u < num_units; ++u) {
 #ifdef CONV2D_HAS_BIAS
@@ -1291,25 +1304,9 @@ void kernel_main() {
 #endif
         const uint32_t unit_w0 = mm_tilize_in0_in1_front(dfb::cb_weight);
 #ifdef CONV2D_SPANS
-        // Which of the unit's tile-rows lie in one output row, by the rule the reader gathers them by. The unit's
-        // output column is stepped from the unit before (unit_column); a padded slot's unit and a tile-row past the
-        // last one are placed on their own.
-        const uint32_t unit_row0 =
-            conv2d_spans::unit_first_tile_row(round_start + u, neo, spans_threads, M_b, spans_m_tiles);
-        uint32_t row_column = unit_row0 == ((round_start + u) * spans_threads + neo) * M_b
-                                  ? unit_column
-                                  : conv2d_spans::tile_row_column(unit_row0, spans_out_w);
-        unit_column = conv2d_spans::column_after(unit_column, spans_unit_step, spans_out_w);
-        bool row_in_output_row[M_b];
-        for (uint32_t i = 0; i < M_b; ++i) {
-            const bool past = unit_row0 + i >= spans_m_tiles;
-            row_in_output_row[i] = conv2d_spans::tile_row_in_output_row(
-                past ? spans_m_tiles - 1 : unit_row0 + i,
-                past ? spans_last_column : row_column,
-                spans_positions,
-                spans_out_w);
-            row_column = conv2d_spans::column_after(row_column, spans_row_step, spans_out_w);
-        }
+        // The unit's tile-rows and which of them lie in one output row, by the rule the reader gathers them by.
+        const conv2d_spans::Unit unit = conv2d_spans::next_unit(run, spans_positions, spans_out_w);
+        const bool* const row_in_output_row = unit.in_output_row;
         // The unit's K tiles: the dense ones where the reader gathered it as spans (every tile-row in one output
         // row), else the padded taps, which the reader gathered a tile-row in one output row as shared runs for.
         const bool unit_as_spans = row_in_output_row[0] && row_in_output_row[1];
@@ -1407,6 +1404,15 @@ void kernel_main() {
                 }
             }
             tile_regs_release();
+#elif defined(CONV2D_OUT_RUN)
+            // the borrowed output shard (g_n = 1): the subblock at its tile-rows' places in this NEO's block
+            tile_regs_wait();
+            for (uint32_t i = 0; i < M_b; ++i) {
+                for (uint32_t d = 0; d < N_sub; ++d) {
+                    pack_tile<true>(i * N_sub + d, dfb::cb_out_tiles, (unit.row[i] - run_first) * N_b + col0 + d);
+                }
+            }
+            tile_regs_release();
 #elif defined(CONV2D_OUT_UNIT)
             // the borrowed output shard (g_n = 1): the subblock at its place in the unit's block, (i, col0 + d)
             tile_regs_wait();
@@ -1455,7 +1461,7 @@ void kernel_main() {
 #endif
 #endif
     }
-#ifdef CONV2D_WINDOW_IN_PLACE
+#if defined(CONV2D_WINDOW_IN_PLACE) || defined(CONV2D_OUT_RUN)
     if (num_units != 0) {
         out.push_back(run_tiles);
     }
@@ -1469,9 +1475,10 @@ void kernel_main() {
         dummy_unpack(dfb::cb_weight);
     }
 #endif
-#if defined(CONV2D_WMC_PADS) || defined(CONV2D_WINDOW_IN_PLACE)
-    // A NEO without a unit (a pad, which only receives the wave; with the window in place also a NEO whose run the
-    // cluster's tile-rows do not reach) waits for the resident rings like any other and frees them below.
+#if defined(CONV2D_WMC_PADS) || defined(CONV2D_WINDOW_IN_PLACE) || defined(CONV2D_SPANS)
+    // A NEO without a unit (a pad, which only receives the wave; with the cluster's tile-rows dealt in runs also a
+    // NEO whose run the cluster's tile-rows do not reach) waits for the resident rings like any other and frees them
+    // below.
     if (num_units == 0) {
         weight.wait_front(T);
 #ifdef CONV2D_HAS_BIAS

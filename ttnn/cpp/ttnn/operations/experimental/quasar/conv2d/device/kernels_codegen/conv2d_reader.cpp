@@ -100,6 +100,8 @@
 //
 // A NEO with no unit in the last round recomputes the round's first unit; the writer stores it again (identical
 // bytes). Inside a unit, a tile-row past the last one (M_b > 1 only) repeats the last tile-row.
+// TAPS with spans deals the cluster's tile-rows in runs instead: thread t gathers the units of its run
+// (conv2d_spans::Run: pairs of the run's tile-rows by kind), as many as the cluster's tile-rows give it.
 //
 // Rotated rounds: a 1x1 gather straight from the source on a plan of several N groups and several rounds a group
 // (Plan::rounds_rotated, CONV2D_ROT) takes the cluster's rounds in a rotated order, round_rot first (the host spreads
@@ -958,6 +960,20 @@ void kernel_main() {
 #ifdef CONV2D_ROT
     const uint32_t round_rot = get_arg(args::round_rot);  // this cluster's first round (Plan::round_rot)
 #endif
+#ifdef CONV2D_SPANS
+    // This thread's run of the cluster's tile-rows (conv2d_spans::Run), the one its NEO computes: its units, by the
+    // rule the NEO follows.
+    static_assert(M_b == 2, "a run's units are pairs of tile-rows");
+    constexpr uint32_t thread_rows = get_arg(args::neo_tile_rows);
+    const uint32_t own_rows = conv2d_spans::thread_run_rows(
+        t, thread_rows, conv2d_spans::cluster_tile_rows(round_start, num_rounds, C, M_b, m_tiles));
+    conv2d_spans::Run run = conv2d_spans::run_of(round_start * C * M_b + t * thread_rows, own_rows, out_w);
+    for (uint32_t u = 0; u < conv2d_spans::run_units(own_rows); ++u) {
+        const conv2d_spans::Unit unit_rows = conv2d_spans::next_unit(run, positions, out_w);
+        const bool unit_as_spans = unit_rows.in_output_row[0] && unit_rows.in_output_row[1];
+        for (uint32_t i = 0; i < M_b; ++i) {
+            const uint32_t row = unit_rows.row[i];
+#else
     for (uint32_t lr = 0; lr < num_rounds; ++lr) {
 #ifdef CONV2D_ROT
         const uint32_t lr_rot = lr + round_rot < num_rounds ? lr + round_rot : lr + round_rot - num_rounds;
@@ -979,14 +995,10 @@ void kernel_main() {
         if (unit * M_b >= m_tiles) {
             unit = round * C;  // padded slot: recompute the round's first unit
         }
-#ifdef CONV2D_SPANS
-        // Whether the unit is gathered as spans: the rule the NEO follows for the same unit.
-        const bool unit_as_spans = conv2d_spans::unit_as_spans(
-            conv2d_spans::unit_first_tile_row(round, t, C, M_b, m_tiles), M_b, m_tiles, positions, out_w);
-#endif
         for (uint32_t i = 0; i < M_b; ++i) {
             const uint32_t row_raw = unit * M_b + i;
             const uint32_t row = row_raw < m_tiles ? row_raw : m_tiles - 1;
+#endif
             const uint32_t p0 = row * TILE_ROWS;
             // The tile-row's first position as (image, output row, output column).
             const uint32_t img0 = p0 / (out_h * out_w);
@@ -1104,7 +1116,7 @@ void kernel_main() {
                     const uint32_t ii = oi0 * stride_h + a * dil_h;
                     read_run(a * span_block_bytes, (img0 * in_h + ii) * in_w_stride + oj0, span_sticks, 1, a);
                 }
-            } else if (conv2d_spans::tile_row_in_output_row(row, positions, out_w)) {
+            } else if (unit_rows.in_output_row[i]) {
                 // --- shared runs: the sticks of window row a's taps of one parity, one run ---
                 for (uint32_t a = 0; a < kernel_h; ++a) {
                     const uint32_t row_stick = (img0 * in_h + oi0 * stride_h + a * dil_h) * in_w_stride + oj0;
