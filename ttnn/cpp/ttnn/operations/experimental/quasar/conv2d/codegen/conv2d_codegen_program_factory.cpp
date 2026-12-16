@@ -180,15 +180,42 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     const i64 neo_blocks = plan.rounds_per_group * plan.m_b * (plan.n_b() / plan.n_sub());
     const bool out_blocked = !plan.out_dram && one_writer &&
                              (out_direct || out_shadow || neo_blocks <= plan.out_entries() / (plan.n_sub() * plan.C()));
-    const i64 out_block = (out_direct || out_shadow) ? plan.m_b * geo.n_t() : plan.n_sub();
-    const bool sub_blocked = out_blocked && !out_shadow;
-
     // The window's way into the NEOs: gathered entry by entry into cb_window_rows by the gather reader, or in place
     // (Plan::window_in_place): cb_window_rows is then the cluster's own shard of the input, an entry a tile-row, which
-    // the writer hart pushes whole and every NEO sees whole; the program has no gather reader.
+    // the writer hart pushes whole and every NEO sees whole; the program has no gather reader. Such a plan deals the
+    // cluster's tile-rows to its NEOs in runs, so a block of the borrowed output is a NEO's run.
     const bool window_in_place = plan.window_in_place();
+    const i64 out_block = window_in_place              ? plan.neo_tile_rows() * geo.n_t()
+                          : (out_direct || out_shadow) ? plan.m_b * geo.n_t()
+                                                       : plan.n_sub();
+    const bool sub_blocked = out_blocked && !out_shadow;
     const TensorParamName kInput{"input"};
     if (window_in_place) {
+        TT_FATAL(
+            out_direct && plan.mb2() && geo.row_entries() == 1 && !geo.taps_regime,
+            "conv2d codegen: a window in place needs the output packed in place ({}), the fused unit ({}) of one entry "
+            "a tile-row ({}) and no taps regime ({})",
+            out_direct,
+            plan.mb2(),
+            geo.row_entries(),
+            geo.taps_regime);
+        TT_FATAL(
+            plan.group_rows_dealt % C == 0,
+            "conv2d codegen: a group of {} tile-rows is not a whole number of tile-rows for each of its {} NEOs",
+            plan.group_rows_dealt,
+            C);
+        TT_FATAL(
+            out_block <= cg::kRingBlockTiles,
+            "conv2d codegen: a NEO's run of the output is {} tiles, a block of its ring at most {}",
+            out_block,
+            cg::kRingBlockTiles);
+        TT_FATAL(
+            geo.m() % cg::kTile == 0 && geo.in_shard_rows == std::min(plan.out_shard_rows(), geo.m()),
+            "conv2d codegen: a window in place needs the input's shards ({} sticks) to be the output's ({} of {} "
+            "positions)",
+            geo.in_shard_rows,
+            plan.out_shard_rows(),
+            geo.m());
         const auto& memory = input.memory_config();
         TT_FATAL(
             memory.buffer_type() == tt::tt_metal::BufferType::L1 &&
@@ -527,7 +554,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
              {"CONV2D_WMC_SUB", sub_major},
              {"CONV2D_FUSED_TILIZE", cg::fused_tilize(plan)},
              {"CONV2D_OUT_BLOCKED", sub_blocked},
-             {"CONV2D_OUT_UNIT", sub_blocked && out_block != plan.n_sub()},
+             {"CONV2D_OUT_UNIT", sub_blocked && !window_in_place && out_block != plan.n_sub()},
              {"CONV2D_OUT_SHADOW", out_shadow},
              {"CONV2D_MB2", plan.mb2()},
              {"CONV2D_MB2_ONE", plan.mb2() && geo.row_entries() == 1},
@@ -574,13 +601,14 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     if (geo.taps_regime) {
         set_args(compute.compile_time_args, {{"window_row_faces", geo.stick_faces()}});
     }
-    const std::vector<std::pair<std::string, i64>> window_ring_ct = {{"window_ring_rows", plan.window_rows_entries()}};
+    const std::vector<std::pair<std::string, i64>> window_ring_ct = {
+        {"window_ring_rows", plan.window_rows_entries()}, {"neo_tile_rows", plan.neo_tile_rows()}};
     if (window_in_place) {
         set_args(compute.compile_time_args, window_ring_ct);
-    }
-    compute.runtime_arg_schema.runtime_arg_names = {"num_rounds", "band_rows"};
-    if (window_in_place) {
-        compute.runtime_arg_schema.runtime_arg_names.push_back("window_rows");
+        set_args(compute.compile_time_args, {{"pass_tile_rows", plan.pass_rows()}});
+        compute.runtime_arg_schema.runtime_arg_names = {"window_rows"};
+    } else {
+        compute.runtime_arg_schema.runtime_arg_names = {"num_rounds", "band_rows"};
     }
     if (shares_arg) {
         compute.runtime_arg_schema.runtime_arg_names.push_back("wmc_shares");
@@ -624,7 +652,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     set_args(writer.compile_time_args, threads_ct);
     set_args(writer.compile_time_args, unit_ct);
     set_args(writer.compile_time_args, channel_ct);
-    writer.runtime_arg_schema.runtime_arg_names = {"num_rounds", "round_start", "col_start"};
+    if (window_in_place) {
+        writer.runtime_arg_schema.runtime_arg_names = {"window_rows"};
+    } else {
+        writer.runtime_arg_schema.runtime_arg_names = {"num_rounds", "round_start", "col_start"};
+    }
     if (rotated) {
         writer.runtime_arg_schema.runtime_arg_names.push_back("round_rot");
     }
@@ -655,7 +687,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     struct CoreArgs {
         i64 num_rounds = 0, round_start = 0, col_start = 0, band_first = 0, band_sticks = 0, band_rows = 0;
         i64 round_rot = 0;
-        // The output tile-rows of the cluster's rounds that the output has (the last round may be short of them).
+        // A plan that deals tile-rows (its window in place): the tile-rows of M group m, from the first of its shard.
         i64 window_rows = 0;
     };
     std::vector<std::pair<CoreCoord, CoreArgs>> per_core;
@@ -667,14 +699,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             std::tie(a.band_first, a.band_sticks) = plan.band_of(m);
             a.band_rows = plan.band_rows_of(m);
             a.round_rot = plan.round_rot(n, a.num_rounds);
-            const i64 round_rows = C * plan.m_b;
-            a.window_rows = std::min(a.num_rounds * round_rows, geo.m_t() - a.round_start * round_rows);
-            TT_FATAL(
-                a.num_rounds == 0 || a.window_rows > (a.num_rounds - 1) * round_rows,
-                "conv2d codegen: M group {} has {} rounds for {} tile-rows",
-                m,
-                a.num_rounds,
-                a.window_rows);
+            if (window_in_place) {
+                a.window_rows = std::min(plan.group_rows_dealt, geo.m_t() - m * plan.group_rows_dealt);
+                TT_FATAL(a.window_rows >= 1, "conv2d codegen: M group {} of {} has no tile-row", m, plan.g_m);
+            }
             per_core.emplace_back(cores[n * plan.g_m + m], a);
         }
     }
@@ -705,10 +733,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         }
         weight_args_values.runtime_arg_values["col_start"][core] = u32(a.col_start);
         auto& c = compute_args.runtime_arg_values;
-        c["num_rounds"][core] = u32(a.num_rounds);
-        c["band_rows"][core] = u32(a.band_rows);
         if (window_in_place) {
             c["window_rows"][core] = u32(a.window_rows);
+        } else {
+            c["num_rounds"][core] = u32(a.num_rounds);
+            c["band_rows"][core] = u32(a.band_rows);
         }
         if (out_shadow) {
             c["col_start"][core] = u32(a.col_start);
@@ -717,9 +746,13 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             c["wmc_shares"][core] = plan.wmc() ? wmc_values.at("wmc_num_inj").at(core) : 1u;
         }
         auto& w = writer_args.runtime_arg_values;
-        w["num_rounds"][core] = u32(a.num_rounds);
-        w["round_start"][core] = u32(a.round_start);
-        w["col_start"][core] = u32(a.col_start);
+        if (window_in_place) {
+            w["window_rows"][core] = u32(a.window_rows);
+        } else {
+            w["num_rounds"][core] = u32(a.num_rounds);
+            w["round_start"][core] = u32(a.round_start);
+            w["col_start"][core] = u32(a.col_start);
+        }
         if (rotated) {
             w["round_rot"][core] = u32(a.round_rot);
         }

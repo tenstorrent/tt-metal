@@ -32,6 +32,8 @@ inline constexpr i64 kTile = 32;
 inline constexpr i64 kFace = 16;
 // The largest ring on the compute side: a uint16 extent in 16 B units.
 inline constexpr i64 kRingCap = 1'048'560;
+// The most tiles of a block of a BLOCKED ring that a NEO packs or unpacks (the count of one tile-counter operation)
+inline constexpr i64 kRingBlockTiles = 1023;
 // L1 kept back from the unreserved region for the runtime's own use.
 inline constexpr i64 kL1ReserveBytes = 65536;
 
@@ -138,6 +140,11 @@ struct Plan {
     PlanKind kind = PlanKind::Base;
     Geometry geo;
     i64 g_m = 1, g_n = 1, rounds_per_group = 1, m_b = 1;
+    // A base plan with its window in place: the tile-rows of an M group, which the plan deals to the group's NEOs in
+    // runs (NEO t takes tile-rows [t q, (t + 1) q) of the group, q = neo_tile_rows()), so a group is a multiple of C
+    // tile-rows and not whole rounds (rounds_per_group is then the rounds that would hold them). 0: the plan deals
+    // rounds
+    i64 group_rows_dealt = 0;
     bool out_dram = false;
     bool weight_mcast = false;
     i64 grid_x = 0;
@@ -168,8 +175,11 @@ struct Plan {
     i64 gather_inflight() const;
     // The base plan's window is unpacked in place: cb_window_rows is the cluster's own shard of the input, the fused
     // one-entry unit unpacks every window tile from it, and nothing is gathered (a unit-stride 1x1 window without
-    // padding on a host input the plan sharded into its clusters' L1, with one N group)
-    bool window_in_place() const;
+    // padding on a host input the plan sharded into its clusters' L1, with one N group and the output packed in
+    // place). Such a plan deals tile-rows (group_rows_dealt)
+    bool window_in_place() const { return kind == PlanKind::Base && group_rows_dealt != 0; }
+    // The most tile-rows of the output a NEO of a base plan takes
+    i64 neo_tile_rows() const;
     // cb_window_rows: the gather's slots, or with the window in place the tile-rows of the cluster's input shard
     i64 window_rows_entries() const;
     i64 k_lo() const;
@@ -212,8 +222,11 @@ struct Plan {
     // groups of a NEO's channel tiles; the passes a pass group makes over a whole cluster's tile-rows, pass_rows each
     // and in the last one what they leave (last_pass_rows)
     i64 n_neo() const;
+    // The most tile-rows a pass holds in DEST (a base plan: its unit's, or with the window in place its pass's)
     i64 pass_rows() const;
     i64 passes() const;
+    // The tile-rows a pass group's passes cover: a NEO's run in a base plan, else the cluster's
+    i64 pass_tile_rows() const;
     i64 pass_units() const;
     i64 last_pass_rows() const;
     double land() const;
