@@ -885,7 +885,9 @@ BATCHED_L1 = {
 @pytest.mark.parametrize("case", list(BATCHED_L1))
 def test_io_batched_weight_l1(device, case):
     """NWT R3: batched second operands in L1 (runtime operands: a GDN recurrence's fp32 state, attention's K / V),
-    interleaved or sharded by batch, any float dtype: read in place by the batched mode, nothing converted."""
+    interleaved or sharded by batch, any float dtype. Refused for now (NWT-3, DESIGN 2.43: the batched mode measured
+    1.0-2.2x slower than tt-metal's reuse program on these shapes, exabox 285977); the read-in-place check below runs
+    again once NWT-3 lands (AMM_NWT3=1)."""
     c = BATCHED_L1[case]
     lead, M, K, N = c["lead"], c["M"], c["K"], c["N"]
     B = lead[0] * lead[1]
@@ -899,6 +901,11 @@ def test_io_batched_weight_l1(device, case):
         mc = ttnn.L1_MEMORY_CONFIG
     t = ttnn.from_torch(src, dtype=c["wdt"], layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
     a, a_q = act(device, (*lead, M, K), dtype=c["idt"], mc=ttnn.L1_MEMORY_CONFIG)
+    if os.environ.get("AMM_NWT3", "0") != "1":
+        with pytest.raises(ValueError, match="NWT-3"):
+            amm.matmul(a, t, transpose_b=c["trb"], compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi2),
+                       memory_config=ttnn.L1_MEMORY_CONFIG)
+        return
     y = amm.matmul(a, t, transpose_b=c["trb"], compute_kernel_config=ckc(device, ttnn.MathFidelity.HiFi2),
                    memory_config=ttnn.L1_MEMORY_CONFIG)
     w = amm._raw_weight(t, "HiFi2", c["trb"])

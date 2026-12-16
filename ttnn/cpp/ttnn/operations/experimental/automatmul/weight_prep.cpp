@@ -311,6 +311,9 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     // TensorAccessor) when DRAM interleaved / HEIGHT_SHARDED by batch, or (NWT R3: runtime operands such as attention's
     // or a GDN recurrence's state, tt-metal's reuse config) L1 interleaved / HEIGHT or BLOCK_SHARDED with whole
     // batches per shard (shard width N, shard height a multiple of K: matmul_device_operation.cpp:2205-2236)
+    if (batch > 1 && in_l1) {  // NWT-3 (DESIGN 2.43, coordinator 2026-12-16): refused until the batched mode beats tt
+        refuse("a batched second operand in L1 ([..., B, K, N]: attention's K / V, a GDN recurrence's state) is refused for now (NWT-3, DESIGN 2.43: the batched mode measured 1.0-2.2x slower than tt-metal's reuse program on these shapes, exabox 285977); keep it in DRAM, or use ttnn.matmul");
+    }
     if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
         mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
         !(in_l1 && mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED)) {

@@ -7874,6 +7874,28 @@ the other raw-cache tests find entries by spec.
 
 #### R3 (second part): batched second operands in L1, any float dtype
 
+**Refused for now (NWT-3, coordinator 2026-12-16).** Device check exabox 285977 (QB2 qb2-120-p03t06 die 0, tree
+4849e400fc0, `bl1_probe.py` ABBA, sustained us) against tt-metal's best config on the same operands:
+
+| cell | amm (priced) | tt best (config) | amm / tt |
+|---|---|---|---|
+| GDN recurrence B4 x H8 (32 x [1, 128] @ [128, 128] fp32 state, L1 interleaved) | 10.87 (4.46) | 6.44 (reuse pcn4 ibw4; default 9.63) | 1.689 |
+| GDN recurrence B32 x H12 (384 batches) | 59.26 (8.39) | 40.67 (reuse pcn4 ibw1; default 55.46) | 1.457 |
+| Q K^T, K in L1, transpose_b (8 heads, S 256) | 4.44 (3.84) | 4.36 (reuse pcn8 ibw4) | 1.018 |
+| P V, V L1 HEIGHT_SHARDED one head per core | 6.30 (3.87) | 2.92 (reuse pcn4 ibw8; default refuses) | 2.155 |
+
+Every cell is slower than tt-metal's reuse program, and plan_batched's L1-bank serving price misses by 1.2-7x: a
+mechanism is missing (NWT-3). Until the batched mode is at or below tt's reuse program on these shapes, a batched
+second operand in L1 is refused as before R3 (`wrap_weight`, `_wrap_checks`: ValueError naming NWT-3); a call that
+was refused stays refused rather than running slower than tt-metal. `test_io_batched_weight_l1` expects the refusal
+(AMM_NWT3=1 runs the read-in-place check). The rest of R3 (the raw cache by spec, K % 32, batched DRAM) and R2 land.
+The same job: PCC (pcc_r3 16 passed, pcc_raw 132 passed / 1 skipped, io regressions 49 passed); gpt-oss down (M 32,
+K 23552, N 3072 logical 2880, transposed tiles) 85.80 / 85.79 vs tt 89.58 / 89.58 (dsalt r3 ci46 ibw32): 0.958, the
+untransposed twin 85.28 / 85.29 vs 86.71 / 86.52 (dsmc cpb2 co48 ibw4): 0.985; il M 128 transposed 0.764 (plain
+0.443), il M 1024 transposed 0.827 (plain 0.634).
+
+The design below is what NWT-3 builds on:
+
 - Accepted as tt-metal's configs take them: L1 interleaved (MultiCore / reuse / 2D / 1D), and L1 HEIGHT or BLOCK_SHARDED
   with whole batches per shard (shard width N, shard height a multiple of K: tt-metal's reuse config,
   MDO:2205-2236); float32 as well as bf16 / bf8 / bf4 (`_wrap_checks`, `wrap_weight`). transpose_b needs an interleaved
