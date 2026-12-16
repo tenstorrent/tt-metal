@@ -200,6 +200,24 @@ FORCE_INLINE void run_loop(Downstreams& downstreams) {
 
 }  // namespace fabric_router
 
+// The router's memset (its zero-initialized state, at init only) in place of newlib's, ~0.4 KB of ERISC code space
+extern "C" __attribute__((used, optimize("Os"))) void* memset(void* dst, int value, size_t size) {
+    auto* p = static_cast<uint8_t*>(dst);
+    const uint32_t byte = static_cast<uint8_t>(value);
+    while (size != 0 && (reinterpret_cast<uintptr_t>(p) & 3) != 0) {
+        *p++ = byte;
+        size--;
+    }
+    const uint32_t word = byte * 0x01010101u;
+    for (; size >= 4; size -= 4, p += 4) {
+        *reinterpret_cast<uint32_t*>(p) = word;
+    }
+    while (size-- != 0) {
+        *p++ = byte;
+    }
+    return dst;
+}
+
 void kernel_main() {
     using namespace fabric_router;
     init_router();
