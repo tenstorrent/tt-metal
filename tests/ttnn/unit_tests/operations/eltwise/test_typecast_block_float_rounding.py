@@ -19,10 +19,12 @@ def _source_values(kind, shape):
         # bfloat4_b's is 2, so the odd multiples of 1/16 (and of 1) are exact ties.
         return (torch.randint(-255, 256, shape).float() / 16.0).clamp(-15.9375, 15.9375)
     if kind == "above_ties":
-        # One float32 step above an odd multiple of 1/128 (a bfloat8_b tie, and for every eighth a bfloat4_b one), with
-        # 1.0 in every 16-value block. The extra step is below 2^-23 of the block, so the host's alignment drops it and
-        # the value rounds as the tie.
-        ties = (torch.randint(0, 64, shape) * 2 + 1).float() / 128.0
+        # One float32 step above a tie, with 1.0 in every 16-value block: half the values sit above odd multiples of
+        # 1/128 (bfloat8_b ties) and half above odd multiples of 1/8 (bfloat4_b ties). The extra step is below 2^-23 of
+        # the block, so the host's alignment drops it and the value rounds as the tie.
+        bf8_ties = (torch.randint(0, 64, shape) * 2 + 1).float() / 128.0
+        bf4_ties = (torch.randint(0, 4, shape) * 2 + 1).float() / 8.0
+        ties = torch.where(torch.rand(shape) < 0.5, bf8_ties, bf4_ties)
         x = torch.nextafter(ties, torch.tensor(2.0)) * torch.where(torch.rand(shape) < 0.5, -1.0, 1.0)
         x[..., 0::16] = 1.0
         return x
