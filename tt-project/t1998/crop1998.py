@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Task 1998: 2x crops of same-noise pairs (pairs1998.py's file): the two most detailed windows of the left clip's
-frame, shown at 2x (nearest, the clip's own pixels), left | right, with the start picture's window first at frames 8
+"""Task 1998: 2x crops of same-noise pairs (pairs1998.py's file): two windows of the left clip (subject: the most detail at frame 8;
+bg: still background, the least change from frame 8 to 24 among the textured windows), shown at 2x (nearest, the clip's own pixels), left | right, with the start picture's window first at frames 8
 and 24.
 
 python3 crop1998.py PAIRS.tsv OUT_DIR "LEFT LABEL" "RIGHT LABEL" [frame ...]   (default frames 8 24 120)
-Writes OUT_DIR/<tag>-crop2x-f<frame>-<a|b>.png and prints one line a file. Run through fasth3-cpu."""
+Writes OUT_DIR/<tag>-crop2x-f<frame>-<subject|bg>.png and prints one line a file. Run through fasth3-cpu."""
 import subprocess
 import sys
 import tempfile
@@ -24,23 +24,22 @@ def frame(clip, n, tmp):
     return Image.open(p).convert("RGB").copy()
 
 
-def windows(im):
-    """The two windows (x, y) with the most Laplacian energy that do not overlap."""
+def windows(im, im2):
+    """Two windows (x, y) that do not overlap: 'subject' = the most Laplacian energy; 'bg' = still background, the
+    least mean |im2 - im| (frames 8 and 24 of the left clip) among the windows with at least the median energy."""
     g = np.asarray(im.convert("L"), dtype=np.float32)
     lap = np.abs(4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:])
     lap = np.pad(lap, 1)
+    mov = np.abs(np.asarray(im2.convert("L"), dtype=np.float32) - g)
     c = np.pad(lap.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
-    cand = []
-    for y in range(0, g.shape[0] - H + 1, STRIDE):
-        for x in range(0, g.shape[1] - W + 1, STRIDE):
-            cand.append((c[y + H, x + W] - c[y, x + W] - c[y + H, x] + c[y, x], x, y))
-    cand.sort(reverse=True)
-    best = [cand[0][1:]]
-    for _, x, y in cand[1:]:
-        if abs(x - best[0][0]) >= W or abs(y - best[0][1]) >= H:
-            best.append((x, y))
-            break
-    return best
+    m = np.pad(mov.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    box = lambda t, x, y: float(t[y + H, x + W] - t[y, x + W] - t[y + H, x] + t[y, x])
+    cand = [(box(c, x, y), box(m, x, y), x, y) for y in range(0, g.shape[0] - H + 1, STRIDE) for x in range(0, g.shape[1] - W + 1, STRIDE)]
+    sx, sy = max(cand)[2:]
+    med = float(np.median([e for e, *_ in cand]))
+    still = [(mv, x, y) for e, mv, x, y in cand if e >= med and (abs(x - sx) >= W or abs(y - sy) >= H)]
+    bx, by = min(still)[1:]
+    return [("subject", sx, sy), ("bg", bx, by)]
 
 
 def panel(im, box, text, font):
@@ -64,11 +63,12 @@ def main():
                 continue
             left, right, tag = f[:3]
             pic = Image.open(f[5]).convert("RGB") if len(f) > 5 and f[5] != "-" else None
+            wins = windows(frame(left, 8, tmp), frame(left, 24, tmp))  # the same two windows at every frame
             for n in frames:
                 a, b = frame(left, n, tmp), frame(right, n, tmp)
                 if pic is not None and pic.size != a.size:
                     pic = pic.resize(a.size, Image.LANCZOS)
-                for k, (x, y) in zip("ab", windows(a)):
+                for k, x, y in wins:
                     box = (x, y, x + W, y + H)
                     ps = [panel(pic, box, "start picture", font)] if pic is not None and n <= 24 else []
                     ps += [panel(a, box, "%s  frame %d" % (ll, n), font), panel(b, box, "%s  frame %d" % (rl, n), font)]

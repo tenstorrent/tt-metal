@@ -19,7 +19,7 @@ Per pair:
     pic1998.py sheet   --names A B --labels "left text" "right text" --out DIR --ffmpeg BIN --pairs-file TSV [--diff]
                        [--rows rows-L.jsonl]
 TSV: left mp4, right mp4, tag, left audio npy, right audio npy, first picture, last picture ('-' = none).
-Sheet: DIR/<TAG>.mp4 = left | right (640x366 each, 1280 wide; with --diff the difference |left - right| x4 (luma)
+Sheet: DIR/<TAG>.mp4 = left | right (640x366 each, 1280 wide; with --diff each side's own frame difference, |frame - the one before| x8 (luma),
 beneath), one libx264 encode, the LEFT's sound; DIR/<TAG>-f{8,24,120,last,worst}.png = left | right stills.
 """
 import argparse
@@ -274,13 +274,15 @@ def dt(text, x=8, y=8, size=18):
 def encode(ff, left, right, dst, labels, diff):
     w, h = 640, 366
     if diff:
+        # below each colour video its own frame difference: |frame - the one before| x8 (luma, taken at the clip's size)
+        td = "tblend=all_mode=difference,lutyuv=y='clip(val*8\\,0\\,255)':u=128:v=128,scale=%d:%d:flags=area,setsar=1" % (w, h)
         g = (
-            "[0:v]scale=%d:%d:flags=area,setsar=1,format=yuv420p,split=2[h][h2];"
-            "[1:v]scale=%d:%d:flags=area,setsar=1,format=yuv420p,split=2[c][c2];"
-            "[h]%s[hl];[c]%s[cl];[hl][cl]hstack=shortest=1[top];"
-            "[h2][c2]blend=all_mode=difference,lutyuv=y='clip(val*4\\,0\\,255)':u=128:v=128,%s,pad=1280:%d:320:0:black[bot];"
+            "[0:v]format=yuv420p,split=2[h][h2];[1:v]format=yuv420p,split=2[c][c2];"
+            "[h]scale=%d:%d:flags=area,setsar=1,%s[hl];[c]scale=%d:%d:flags=area,setsar=1,%s[cl];[hl][cl]hstack=shortest=1[top];"
+            "[h2]%s,%s[hd];[c2]%s,%s[cd];[hd][cd]hstack=shortest=1[bot];"
             "[top][bot]vstack=shortest=1,format=yuv420p[v]"
-        ) % (w, h, w, h, dt(labels[0] + "  f%{n}"), dt(labels[1] + "  f%{n}"), dt("|left - right| x4 (luma)"), h)
+        ) % (w, h, dt(labels[0] + "  f%{n}"), w, h, dt(labels[1] + "  f%{n}"),
+             td, dt("left: frame minus the one before, abs, x8"), td, dt("right: frame minus the one before, abs, x8"))
     else:
         g = ("[0:v]scale=%d:%d:flags=area,setsar=1,format=yuv420p,%s[hl];[1:v]scale=%d:%d:flags=area,setsar=1,format=yuv420p,%s[cl];"
              "[hl][cl]hstack=shortest=1,format=yuv420p[v]") % (w, h, dt(labels[0] + "  f%{n}"), w, h, dt(labels[1] + "  f%{n}"))

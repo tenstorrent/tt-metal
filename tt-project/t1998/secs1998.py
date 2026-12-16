@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Task 1998: seconds a clip by arm from a job's clips.jsonl (timed clips only), with the stage split.
-python3 secs1998.py <clips.jsonl> [arm ...]"""
+python3 secs1998.py <clips.jsonl> [arm | arm+arm ...]   (a+b: the blocks a and b as one arm)"""
 import json
 import statistics as st
 import sys
@@ -19,8 +19,9 @@ def main(path, arms):
     rows = [json.loads(l) for l in open(path) if l.strip()]
     rows = [r for r in rows if r.get("row") == "clip" and r.get("kind") == "timed"]
     by = {}
+    join = {a: arg for arg in arms if "+" in arg for a in arg.split("+")}  # srv+srv2: both blocks as one arm
     for r in rows:
-        by.setdefault(r["arm"], []).append(r)
+        by.setdefault(join.get(r["arm"], r["arm"]), []).append(r)
     for arm, rs in by.items():
         if arms and arm not in arms:
             continue
