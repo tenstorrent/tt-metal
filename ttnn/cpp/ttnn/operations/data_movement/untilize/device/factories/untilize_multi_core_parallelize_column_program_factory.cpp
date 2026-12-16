@@ -130,8 +130,6 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreParallelizeColumnProgr
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    // per_core_block_cnt is a runtime arg, so the full cores and the cliff core
-    // share one compute kernel.
     ComputeHardwareConfig compute_cfg{.enable_32_bit_dest = fp32_dest_acc_en};
     if (operations::data_movement::needs_fp32_unpack_to_dest(fp32_dest_acc_en, a.dtype())) {
         compute_cfg.unpack_modes.insert({SRC0, UnpackMode::UnpackToDest});
