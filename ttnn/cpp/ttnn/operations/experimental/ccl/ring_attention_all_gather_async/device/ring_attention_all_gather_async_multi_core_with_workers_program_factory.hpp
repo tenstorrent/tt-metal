@@ -29,6 +29,9 @@ inline constexpr uint32_t kBackwardSemaphoreIdx = 0;
 inline constexpr uint32_t kHaloReaderSemaphoreArg = 0;
 inline constexpr uint32_t kHaloWriterSemaphoreArg = 2;
 inline constexpr uint32_t kHaloSemaphoreIdx = 2;
+// Receiver-ready credit, semaphores[3], in writer arg 4.
+inline constexpr uint32_t kHaloWriterCreditSemaphoreArg = 4;
+inline constexpr uint32_t kHaloCreditSemaphoreIdx = 3;
 
 // One GlobalSemaphore address baked into a kernel's runtime args, with the cores that run that kernel.
 // The cores are recorded once at create time, so a cache hit writes only them.
@@ -172,6 +175,14 @@ struct RingAttentionBalance {
     std::vector<CoreCoord> writer_cores_noc;
 };
 
+// Receiver-ready credit to one feeding exchange.
+struct RingAttentionHaloCredit {
+    bool send_backward = false;
+    uint32_t route_arg0 = 0;
+    uint32_t route_arg1 = 0;
+    std::vector<CoreCoord> sender_noc;
+};
+
 // Sliding attention exchanges one or two predecessor tails into compact output slots.
 struct RingAttentionNeighborHaloConfig {
     uint32_t send_to_next_start_Ht;
@@ -211,6 +222,11 @@ struct RingAttentionNeighborHaloConfig {
     uint32_t chain_semaphore_id = 0;
     uint32_t successor_noc_x = 0;
     uint32_t successor_noc_y = 0;
+    // One credit per receiver; grants to feeding exchanges.
+    uint32_t credits_expected = 1;
+    std::vector<RingAttentionHaloCredit> credits;
+    // Neighbour for credits against the data direction.
+    std::optional<MeshCoordinate> credit_transport_coord;
 
     bool multicast() const { return !hop_origin_rows.empty(); }
     bool collects_arrivals() const { return hop == 1; }
@@ -260,7 +276,7 @@ constexpr uint32_t kNeighborReaderFirstOriginFieldOffset = 5;
 constexpr uint32_t kNeighborReaderSecondOriginFieldOffset = 6;
 constexpr uint32_t kNeighborReaderHaloPagesFieldOffset = 7;
 
-constexpr uint32_t kNeighborWriterRuntimeArgHeaderCount = 4;
+constexpr uint32_t kNeighborWriterRuntimeArgHeaderCount = 5;
 constexpr uint32_t kNeighborWriterTensorDescriptorFieldCount = 7;
 constexpr uint32_t kNeighborWriterInputTileStartFieldOffset = 2;
 constexpr uint32_t kNeighborWriterInputTileEndFieldOffset = 3;
