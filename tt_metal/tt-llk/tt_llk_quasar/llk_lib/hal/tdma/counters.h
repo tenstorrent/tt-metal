@@ -5,30 +5,31 @@
 #pragma once
 
 #include <cstdint>
-#include <type_traits>
 
-#include "../unpack/types.h"
 #include "../utils/helpers.h"
 #include "../utils/operation.h"
 #include "../utils/validate.h"
 #include "ckernel_ops.h"
 
 /**
- * @brief Quasar TDMA Src/Dst Tile, Face (Z), and Row (Y) index counter operations.
+ * @brief Quasar TDMA Src/Dst Tile, Face (Z), and Row (Y) index counter handles.
  *
  * Encodes and issues SET_{SRC,DST}_TILE_FACE_ROW_IDX and INC_{SRC,DST}_TILE_FACE_ROW_IDX.
  *
- * All operations accept @ref Target, @ref hal::unpack::Engine, or @ref hal::unpack::Destination
- * directly as the `TargetEng` template parameter so templated unpacker code needs no explicit
- * conversion (`hal::unpack::Destination::Dest` routes to `Target::Unpacker0`, never `Packer0`).
+ * Hardware provides five independent engine counter sets (`Unpacker0..2`, `Packer0..1`) plus three
+ * broadcast targets (`AllUnpackers`, `AllPackers`, `All`). Access per-engine counters via
+ * `hal::unpack::Unpacker{0,1,2}.counters()` / `hal::pack::Packer{0,1}.counters()`, broadcast groups
+ * via @ref AllUnpackers / @ref AllPackers / @ref All, or any @ref Target via @ref handle<Target>.
  *
  * Hardware counter widths and encoding constraints:
  * - @ref Field::Tile: 18-bit unsigned wrapping counter (`0..TILE_IDX_MAX`).
  * - @ref Field::Face (also Z-counter for Tilize/Untilize), @ref Field::Row (Y-counter), and
- *   @ref Field::All: 11-bit on SET (`0..FACE_ROW_IDX_MAX`).
- * - @ref increment_src / @ref increment_dst / @ref decrement_src / @ref decrement_dst target
- *   @ref Field::Tile only: INC on Face/Row/All uses power-of-2 exponent encoding and ignores
- *   engine selection (incrementing all 5 TDMA engines regardless of @ref Target).
+ *   @ref Field::All: 11-bit effective SET width (`0..FACE_ROW_IDX_MAX`); although internal
+ *   Z-counter storage is wider, `SET_*_TILE_FACE_ROW_IDX` under `Field::Face` loads only the low
+ *   11 bits.
+ * - `increment_src` / `increment_dst` / `decrement_src` / `decrement_dst` target @ref Field::Tile
+ *   only: INC on Face/Row/All uses power-of-2 exponent encoding and ignores engine selection
+ *   (incrementing all 5 TDMA engines regardless of @ref Target).
  *
  * @note Pipeline ordering (no ADDRMOD -> UNPACR/PACR interlock): unlike Blackhole's SETADC/INCADC
  *       which commit at issue, Quasar SET/INC_*_TILE_FACE_ROW_IDX execute on the ADDRMOD path
@@ -36,7 +37,7 @@
  *       instruction pipelines. Hardware stalls an ADDRMOD op behind an older in-flight
  *       UNPACR/PACR targeting the same engine from the same thread, but does not interlock a
  *       subsequent UNPACR/PACR behind an in-flight ADDRMOD counter update. Direct `set_*` /
- *       `reset_*` / `increment_*` / `decrement_*` issued immediately before a raw UNPACR/PACR
+ *       `reset*` / `increment_*` / `decrement_*` issued immediately before a raw UNPACR/PACR
  *       without intervening cycles (e.g. MOP expansion or synchronization) is unguarded.
  * @note `WRAP_TILE_DIM` interaction: `THCON_{UNPACKER,PACKER}*_REG0.WRAP_TILE_DIM` wrap detection
  *       is gated on an active UNPACR/PACR address update (unpacker Src / packer Dst tile counters
@@ -74,25 +75,6 @@ enum class Field : std::uint8_t
     All  = 0b11u, ///< All three of Tile, Face, and Row simultaneously.
 };
 
-/** @brief Return whether @p target is a valid 3-bit TDMA counter target selection. */
-constexpr bool is_valid(const Target target)
-{
-    return hal::to_underlying(target) <= hal::to_underlying(Target::All);
-}
-
-/** @brief Return whether @p field is Tile, Face, Row, or All. */
-constexpr bool is_valid(const Field field)
-{
-    return hal::to_underlying(field) <= hal::to_underlying(Field::All);
-}
-
-/** @brief Maximum value accepted by SET for @p field (`0x3ffff` for Tile, `0x7ff` otherwise). */
-constexpr std::uint32_t max_set_value(const Field field)
-{
-    hal::detail::require(is_valid(field), "TDMA counter Field must be Tile, Face, Row, or All");
-    return field == Field::Tile ? TILE_IDX_MAX : FACE_ROW_IDX_MAX;
-}
-
 namespace detail
 {
 
@@ -102,43 +84,38 @@ enum class Channel : std::uint8_t
     Dst = 1u,
 };
 
-template <auto TargetEng>
-constexpr std::uint32_t target_bits()
+constexpr bool is_valid(const Target target)
 {
-    using T = std::remove_cv_t<decltype(TargetEng)>;
-    if constexpr (std::is_same_v<T, Target>)
-    {
-        static_assert(is_valid(TargetEng), "TDMA counter Target must be in [Unpacker0, All]");
-        return hal::to_underlying(TargetEng);
-    }
-    else if constexpr (std::is_same_v<T, hal::unpack::Engine>)
-    {
-        static_assert(hal::unpack::detail::is_valid(TargetEng), "Unpack Engine must be Unpacker0, Unpacker1, or Unpacker2");
-        return hal::to_underlying(TargetEng);
-    }
-    else if constexpr (std::is_same_v<T, hal::unpack::Destination>)
-    {
-        static_assert(hal::unpack::detail::is_valid(TargetEng), "Unpack Destination must be SrcA, SrcB, SrcS, or Dest");
-        return hal::to_underlying(hal::unpack::engine_of(TargetEng));
-    }
-    else
-    {
-        static_assert(
-            std::is_same_v<T, Target> || std::is_same_v<T, hal::unpack::Engine> || std::is_same_v<T, hal::unpack::Destination>,
-            "TDMA counter target must be hal::tdma::counters::Target, hal::unpack::Engine, or hal::unpack::Destination");
-        return 0u;
-    }
+    return hal::to_underlying(target) <= hal::to_underlying(Target::All);
 }
 
-template <Channel Ch, auto TargetEng, Field F>
-constexpr hal::Operation encode_set(const std::uint32_t value)
+constexpr bool is_valid(const Field field)
 {
+    return hal::to_underlying(field) <= hal::to_underlying(Field::All);
+}
+
+} // namespace detail
+
+/** @brief Maximum value accepted by SET for @p field (`0x3ffff` for Tile, `0x7ff` otherwise). */
+constexpr std::uint32_t max_set_value(const Field field)
+{
+    hal::detail::require(detail::is_valid(field), "TDMA counter Field must be Tile, Face, Row, or All");
+    return field == Field::Tile ? TILE_IDX_MAX : FACE_ROW_IDX_MAX;
+}
+
+namespace detail
+{
+
+template <Channel Ch, Target Tgt, Field F>
+inline constexpr __attribute__((always_inline)) hal::Operation encode_set(const std::uint32_t value)
+{
+    static_assert(is_valid(Tgt), "TDMA counter Target must be in [Unpacker0, All]");
     static_assert(is_valid(F), "TDMA counter Field must be Tile, Face, Row, or All");
     constexpr std::uint32_t limit = max_set_value(F);
     hal::detail::require(value <= limit, "TDMA counter SET value exceeds hardware counter width (18b for Tile, 11b for Face/Row/All)");
 
     constexpr std::uint32_t field_bits  = hal::to_underlying(F);
-    constexpr std::uint32_t engine_bits = target_bits<TargetEng>();
+    constexpr std::uint32_t engine_bits = hal::to_underlying(Tgt);
     if constexpr (Ch == Channel::Src)
     {
         return hal::detail::make_operation(TT_OP_SET_SRC_TILE_FACE_ROW_IDX(field_bits, engine_bits, value));
@@ -149,11 +126,12 @@ constexpr hal::Operation encode_set(const std::uint32_t value)
     }
 }
 
-template <Channel Ch, auto TargetEng>
-constexpr hal::Operation encode_increment(const std::uint32_t delta)
+template <Channel Ch, Target Tgt>
+inline constexpr __attribute__((always_inline)) hal::Operation encode_increment(const std::uint32_t delta)
 {
+    static_assert(is_valid(Tgt), "TDMA counter Target must be in [Unpacker0, All]");
     constexpr std::uint32_t field_bits  = hal::to_underlying(Field::Tile);
-    constexpr std::uint32_t engine_bits = target_bits<TargetEng>();
+    constexpr std::uint32_t engine_bits = hal::to_underlying(Tgt);
     if constexpr (Ch == Channel::Src)
     {
         return hal::detail::make_operation(TT_OP_INC_SRC_TILE_FACE_ROW_IDX(field_bits, engine_bits, delta));
@@ -164,136 +142,176 @@ constexpr hal::Operation encode_increment(const std::uint32_t delta)
     }
 }
 
-template <Channel Ch, auto TargetEng>
-constexpr hal::Operation encode_checked_increment(const std::uint32_t delta)
+template <Channel Ch, Target Tgt>
+inline constexpr __attribute__((always_inline)) hal::Operation encode_checked_increment(const std::uint32_t delta)
 {
     hal::detail::require(delta <= TILE_IDX_MAX, "TDMA tile counter increment must fit in 18 bits (<= TILE_IDX_MAX)");
-    return encode_increment<Ch, TargetEng>(delta);
+    return encode_increment<Ch, Tgt>(delta);
 }
 
-template <Channel Ch, auto TargetEng>
-constexpr hal::Operation encode_checked_decrement(const std::uint32_t amount)
+template <Channel Ch, Target Tgt>
+inline constexpr __attribute__((always_inline)) hal::Operation encode_checked_decrement(const std::uint32_t amount)
 {
     hal::detail::require(amount <= TILE_IDX_MAX, "TDMA tile counter decrement must fit in 18 bits (<= TILE_IDX_MAX)");
-    return encode_increment<Ch, TargetEng>((0u - amount) & TILE_IDX_MAX);
+    return encode_increment<Ch, Tgt>((0u - amount) & TILE_IDX_MAX);
 }
 
 } // namespace detail
 
-// ---------------- Src counters ----------------
-
-/** @brief Encode SET_SRC_TILE_FACE_ROW_IDX (defaults to @ref Field::Tile). */
-template <auto TargetEng, Field F = Field::Tile>
-constexpr __attribute__((always_inline)) hal::Operation set_src_operation(const std::uint32_t value)
+/**
+ * @brief Zero-size handle to one TDMA engine's (or broadcast group's) Src/Dst index counters.
+ *
+ * Returned by `hal::unpack::Unpacker{0,1,2}.counters()` and `hal::pack::Packer{0,1}.counters()`,
+ * exposed for broadcast groups as @ref AllUnpackers / @ref AllPackers / @ref All, or instantiated
+ * generically via @ref handle<Tgt>.
+ */
+template <Target Tgt>
+class Handle
 {
-    return detail::encode_set<detail::Channel::Src, TargetEng, F>(value);
-}
+    static_assert(detail::is_valid(Tgt), "TDMA counter Target must be in [Unpacker0, All]");
 
-/** @brief Issue SET_SRC_TILE_FACE_ROW_IDX (defaults to @ref Field::Tile). */
-template <auto TargetEng, Field F = Field::Tile>
-inline __attribute__((always_inline)) void set_src(const std::uint32_t value)
-{
-    hal::run(set_src_operation<TargetEng, F>(value));
-}
+public:
+    /** @brief Return the underlying @ref Target selector for this counter handle. */
+    static constexpr Target target()
+    {
+        return Tgt;
+    }
 
-/** @brief Encode a zero-reset of Src Tile, Face, and Row counters simultaneously (`Field::All`, `0`). */
-template <auto TargetEng>
-constexpr __attribute__((always_inline)) hal::Operation reset_src_operation()
-{
-    return set_src_operation<TargetEng, Field::All>(0u);
-}
+    /** @brief Encode single TDMA counter instructions for @p Tgt without issuing them (for MOP or replay use). */
+    class Operations
+    {
+    public:
+        /** @brief Encode SET_SRC_TILE_FACE_ROW_IDX (defaults to @ref Field::Tile). */
+        template <Field F = Field::Tile>
+        constexpr __attribute__((always_inline)) hal::Operation set_src(const std::uint32_t value) const
+        {
+            return detail::encode_set<detail::Channel::Src, Tgt, F>(value);
+        }
 
-/** @brief Reset Src Tile, Face, and Row counters to 0 for @p TargetEng. */
-template <auto TargetEng>
-inline __attribute__((always_inline)) void reset_src()
-{
-    hal::detail::run_immediate<reset_src_operation<TargetEng>()>();
-}
+        /** @brief Encode a zero-reset of Src Tile, Face, and Row counters simultaneously (`Field::All`, `0`). */
+        constexpr __attribute__((always_inline)) hal::Operation reset_src() const
+        {
+            return detail::encode_set<detail::Channel::Src, Tgt, Field::All>(0u);
+        }
 
-/** @brief Encode an 18-bit linear Src Tile counter increment (INC_SRC_TILE_FACE_ROW_IDX, Tile only). */
-template <auto TargetEng>
-constexpr __attribute__((always_inline)) hal::Operation increment_src_operation(const std::uint32_t delta)
-{
-    return detail::encode_checked_increment<detail::Channel::Src, TargetEng>(delta);
-}
+        /** @brief Encode an 18-bit linear Src Tile counter increment (`INC_SRC_TILE_FACE_ROW_IDX`, Tile only). */
+        constexpr __attribute__((always_inline)) hal::Operation increment_src(const std::uint32_t delta) const
+        {
+            return detail::encode_checked_increment<detail::Channel::Src, Tgt>(delta);
+        }
 
-/** @brief Increment the 18-bit Src Tile counter for @p TargetEng by @p delta. */
-template <auto TargetEng>
-inline __attribute__((always_inline)) void increment_src(const std::uint32_t delta)
-{
-    hal::run(increment_src_operation<TargetEng>(delta));
-}
+        /** @brief Encode a modular 18-bit backward Src Tile counter step (`(0 - amount) & TILE_IDX_MAX`). */
+        constexpr __attribute__((always_inline)) hal::Operation decrement_src(const std::uint32_t amount) const
+        {
+            return detail::encode_checked_decrement<detail::Channel::Src, Tgt>(amount);
+        }
 
-/** @brief Encode a modular 18-bit backward Src Tile counter step (`(0 - amount) & TILE_IDX_MAX`). */
-template <auto TargetEng>
-constexpr __attribute__((always_inline)) hal::Operation decrement_src_operation(const std::uint32_t amount)
-{
-    return detail::encode_checked_decrement<detail::Channel::Src, TargetEng>(amount);
-}
+        /** @brief Encode SET_DST_TILE_FACE_ROW_IDX (defaults to @ref Field::Tile). */
+        template <Field F = Field::Tile>
+        constexpr __attribute__((always_inline)) hal::Operation set_dst(const std::uint32_t value) const
+        {
+            return detail::encode_set<detail::Channel::Dst, Tgt, F>(value);
+        }
 
-/** @brief Step the 18-bit Src Tile counter backward by @p amount (modulo `2^18`). */
-template <auto TargetEng>
-inline __attribute__((always_inline)) void decrement_src(const std::uint32_t amount)
-{
-    hal::run(decrement_src_operation<TargetEng>(amount));
-}
+        /** @brief Encode a zero-reset of Dst Tile, Face, and Row counters simultaneously (`Field::All`, `0`). */
+        constexpr __attribute__((always_inline)) hal::Operation reset_dst() const
+        {
+            return detail::encode_set<detail::Channel::Dst, Tgt, Field::All>(0u);
+        }
 
-// ---------------- Dst counters ----------------
+        /** @brief Encode an 18-bit linear Dst Tile counter increment (`INC_DST_TILE_FACE_ROW_IDX`, Tile only). */
+        constexpr __attribute__((always_inline)) hal::Operation increment_dst(const std::uint32_t delta) const
+        {
+            return detail::encode_checked_increment<detail::Channel::Dst, Tgt>(delta);
+        }
 
-/** @brief Encode SET_DST_TILE_FACE_ROW_IDX (defaults to @ref Field::Tile). */
-template <auto TargetEng, Field F = Field::Tile>
-constexpr __attribute__((always_inline)) hal::Operation set_dst_operation(const std::uint32_t value)
-{
-    return detail::encode_set<detail::Channel::Dst, TargetEng, F>(value);
-}
+        /** @brief Encode a modular 18-bit backward Dst Tile counter step (`(0 - amount) & TILE_IDX_MAX`). */
+        constexpr __attribute__((always_inline)) hal::Operation decrement_dst(const std::uint32_t amount) const
+        {
+            return detail::encode_checked_decrement<detail::Channel::Dst, Tgt>(amount);
+        }
+    };
 
-/** @brief Issue SET_DST_TILE_FACE_ROW_IDX (defaults to @ref Field::Tile). */
-template <auto TargetEng, Field F = Field::Tile>
-inline __attribute__((always_inline)) void set_dst(const std::uint32_t value)
-{
-    hal::run(set_dst_operation<TargetEng, F>(value));
-}
+    /** @brief Return an encoding view for @p Tgt. */
+    constexpr Operations operation() const
+    {
+        return {};
+    }
 
-/** @brief Encode a zero-reset of Dst Tile, Face, and Row counters simultaneously (`Field::All`, `0`). */
-template <auto TargetEng>
-constexpr __attribute__((always_inline)) hal::Operation reset_dst_operation()
-{
-    return set_dst_operation<TargetEng, Field::All>(0u);
-}
+    /** @brief Issue SET_SRC_TILE_FACE_ROW_IDX (defaults to @ref Field::Tile). */
+    template <Field F = Field::Tile>
+    inline __attribute__((always_inline)) void set_src(const std::uint32_t value) const
+    {
+        hal::run(Operations {}.template set_src<F>(value));
+    }
 
-/** @brief Reset Dst Tile, Face, and Row counters to 0 for @p TargetEng. */
-template <auto TargetEng>
-inline __attribute__((always_inline)) void reset_dst()
-{
-    hal::detail::run_immediate<reset_dst_operation<TargetEng>()>();
-}
+    /** @brief Reset Src Tile, Face, and Row counters to 0 for @p Tgt. */
+    inline __attribute__((always_inline)) void reset_src() const
+    {
+        hal::detail::run_immediate<Operations {}.reset_src()>();
+    }
 
-/** @brief Encode an 18-bit linear Dst Tile counter increment (INC_DST_TILE_FACE_ROW_IDX, Tile only). */
-template <auto TargetEng>
-constexpr __attribute__((always_inline)) hal::Operation increment_dst_operation(const std::uint32_t delta)
-{
-    return detail::encode_checked_increment<detail::Channel::Dst, TargetEng>(delta);
-}
+    /** @brief Increment the 18-bit Src Tile counter for @p Tgt by @p delta. */
+    inline __attribute__((always_inline)) void increment_src(const std::uint32_t delta) const
+    {
+        hal::run(Operations {}.increment_src(delta));
+    }
 
-/** @brief Increment the 18-bit Dst Tile counter for @p TargetEng by @p delta. */
-template <auto TargetEng>
-inline __attribute__((always_inline)) void increment_dst(const std::uint32_t delta)
-{
-    hal::run(increment_dst_operation<TargetEng>(delta));
-}
+    /** @brief Step the 18-bit Src Tile counter backward by @p amount (modulo `2^18`). */
+    inline __attribute__((always_inline)) void decrement_src(const std::uint32_t amount) const
+    {
+        hal::run(Operations {}.decrement_src(amount));
+    }
 
-/** @brief Encode a modular 18-bit backward Dst Tile counter step (`(0 - amount) & TILE_IDX_MAX`). */
-template <auto TargetEng>
-constexpr __attribute__((always_inline)) hal::Operation decrement_dst_operation(const std::uint32_t amount)
-{
-    return detail::encode_checked_decrement<detail::Channel::Dst, TargetEng>(amount);
-}
+    /** @brief Issue SET_DST_TILE_FACE_ROW_IDX (defaults to @ref Field::Tile). */
+    template <Field F = Field::Tile>
+    inline __attribute__((always_inline)) void set_dst(const std::uint32_t value) const
+    {
+        hal::run(Operations {}.template set_dst<F>(value));
+    }
 
-/** @brief Step the 18-bit Dst Tile counter backward by @p amount (modulo `2^18`). */
-template <auto TargetEng>
-inline __attribute__((always_inline)) void decrement_dst(const std::uint32_t amount)
-{
-    hal::run(decrement_dst_operation<TargetEng>(amount));
-}
+    /** @brief Reset Dst Tile, Face, and Row counters to 0 for @p Tgt. */
+    inline __attribute__((always_inline)) void reset_dst() const
+    {
+        hal::detail::run_immediate<Operations {}.reset_dst()>();
+    }
+
+    /** @brief Increment the 18-bit Dst Tile counter for @p Tgt by @p delta. */
+    inline __attribute__((always_inline)) void increment_dst(const std::uint32_t delta) const
+    {
+        hal::run(Operations {}.increment_dst(delta));
+    }
+
+    /** @brief Step the 18-bit Dst Tile counter backward by @p amount (modulo `2^18`). */
+    inline __attribute__((always_inline)) void decrement_dst(const std::uint32_t amount) const
+    {
+        hal::run(Operations {}.decrement_dst(amount));
+    }
+
+    /**
+     * @brief Reset both Src and Dst Tile, Face, and Row counters to 0 for @p Tgt.
+     *
+     * Issues `reset_src()` followed by `reset_dst()` (two instructions; not exposed on
+     * @ref Operations since a `hal::Operation` encodes a single instruction).
+     */
+    inline __attribute__((always_inline)) void reset() const
+    {
+        reset_src();
+        reset_dst();
+    }
+};
+
+/** @brief Generic accessor for counter handle @p Tgt. */
+template <Target Tgt>
+inline constexpr Handle<Tgt> handle {};
+
+/** @brief Broadcast counter handle targeting all three unpackers (`Unpacker0..2`). */
+inline constexpr Handle<Target::AllUnpackers> AllUnpackers {};
+
+/** @brief Broadcast counter handle targeting both packers (`Packer0..1`). */
+inline constexpr Handle<Target::AllPackers> AllPackers {};
+
+/** @brief Broadcast counter handle targeting all five TDMA engines (`Unpacker0..2` and `Packer0..1`). */
+inline constexpr Handle<Target::All> All {};
 
 } // namespace hal::tdma::counters

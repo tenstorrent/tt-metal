@@ -4,6 +4,7 @@
 
 #pragma once
 
-// Public umbrella header for Quasar TDMA buffer descriptors and index counters.
+// Public umbrella header for Quasar TDMA shared types, buffer descriptors, and index counters.
 #include "tdma/buffer_descriptor.h"
 #include "tdma/counters.h"
+#include "tdma/types.h"

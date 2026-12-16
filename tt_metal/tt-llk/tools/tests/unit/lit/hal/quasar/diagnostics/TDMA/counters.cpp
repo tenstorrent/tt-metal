@@ -5,16 +5,12 @@
 // clang-format off
 // RUN: %split-file %s %t
 //
-// Positive constexpr bit-level encoding parity across all 4 opcodes, 8 targets, hal::unpack::Engine, and 4 fields:
+// Positive constexpr bit-level encoding parity across all 4 opcodes, 8 targets, Handle<Target>, broadcast handles, and 4 fields:
 // RUN: %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/positive.cpp
 //
-// Forged enum and wrong target-type rejections (static_assert):
+// Forged enum rejections (static_assert):
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-target.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_TARGET
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-field.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_FIELD
-// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-target-inc.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_TARGET
-// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-unpack-engine.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_UNPACK_ENGINE
-// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-unpack-dest.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_UNPACK_DEST
-// RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/raw-int-target.cpp 2>&1 | FileCheck %s --check-prefix=WRONG_TARGET_TYPE
 //
 // Value width bounds (18-bit Tile, 11-bit Face/Row/All):
 // RUN: not %{quasar_tensix_compile} %{quasar_unpack_thread} -UENABLE_LLK_ASSERT -c %t/set-tile-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
@@ -29,9 +25,6 @@
 
 // INVALID_TARGET: error: static assertion failed: TDMA counter Target must be in [Unpacker0, All]
 // INVALID_FIELD: error: static assertion failed: TDMA counter Field must be Tile, Face, Row, or All
-// INVALID_UNPACK_ENGINE: error: static assertion failed: Unpack Engine must be Unpacker0, Unpacker1, or Unpacker2
-// INVALID_UNPACK_DEST: error: static assertion failed: Unpack Destination must be SrcA, SrcB, SrcS, or Dest
-// WRONG_TARGET_TYPE: error: static assertion failed: TDMA counter target must be hal::tdma::counters::Target, hal::unpack::Engine, or hal::unpack::Destination
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
 // CONSTEXPR_SET_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"TDMA counter SET value exceeds hardware counter width (18b for Tile, 11b for Face/Row/All)"))'
 // CONSTEXPR_SET_OOB: error: '__builtin_trap()' is not a constant expression
@@ -49,7 +42,6 @@
 namespace counters = hal::tdma::counters;
 
 using Tgt = counters::Target;
-using Unp = hal::unpack::Engine;
 using Fld = counters::Field;
 
 // Bit-level encoding:
@@ -69,39 +61,41 @@ static_assert(counters::max_set_value(Fld::Face) == 0x7ffu);
 static_assert(counters::max_set_value(Fld::Row) == 0x7ffu);
 static_assert(counters::max_set_value(Fld::All) == 0x7ffu);
 
-// Direct hal::unpack::Engine acceptance + default Field::Tile + all 8 Targets / 4 Fields.
-static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Unp::Unpacker0>(0x3ffffu)) == expected_word(0x06u, 0u, 0u, 0x3ffffu));
-static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Unp::Unpacker1, Fld::Face>(0x7ffu)) == expected_word(0x06u, 1u, 1u, 0x7ffu));
-static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Unp::Unpacker2, Fld::Row>(0x7ffu)) == expected_word(0x06u, 2u, 2u, 0x7ffu));
-static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Tgt::Unpacker0>(0x3ffffu)) == expected_word(0x06u, 0u, 0u, 0x3ffffu));
-static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Tgt::Packer0, Fld::All>(0x7ffu)) == expected_word(0x06u, 3u, 3u, 0x7ffu));
-static_assert(static_cast<std::uint32_t>(counters::set_dst_operation<Tgt::Packer1>(0x12345u)) == expected_word(0x0du, 0u, 4u, 0x12345u));
-static_assert(static_cast<std::uint32_t>(counters::set_dst_operation<Tgt::AllUnpackers, Fld::Face>(42u)) == expected_word(0x0du, 1u, 5u, 42u));
-static_assert(static_cast<std::uint32_t>(counters::set_dst_operation<Tgt::AllPackers, Fld::Row>(7u)) == expected_word(0x0du, 2u, 6u, 7u));
-static_assert(static_cast<std::uint32_t>(counters::reset_dst_operation<Tgt::All>()) == expected_word(0x0du, 3u, 7u, 0u));
-static_assert(static_cast<std::uint32_t>(counters::reset_src_operation<Unp::Unpacker2>()) == expected_word(0x06u, 3u, 2u, 0u));
+// Zero-size Handle<Target> & broadcast handle properties.
+static_assert(sizeof(counters::handle<Tgt::Unpacker0>) == 1u);
+static_assert(sizeof(counters::AllUnpackers) == 1u);
+static_assert(sizeof(counters::AllPackers) == 1u);
+static_assert(sizeof(counters::All) == 1u);
+static_assert(counters::handle<Tgt::Packer1>.target() == Tgt::Packer1);
+static_assert(counters::AllUnpackers.target() == Tgt::AllUnpackers);
+static_assert(counters::AllPackers.target() == Tgt::AllPackers);
+static_assert(counters::All.target() == Tgt::All);
 
-// Direct hal::unpack::Destination acceptance (Dest must map to Unpacker0 = 0, never Packer0 = 3).
-using Route = hal::unpack::Destination;
-static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Route::SrcA>(10u)) == expected_word(0x06u, 0u, 0u, 10u));
-static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Route::SrcB>(11u)) == expected_word(0x06u, 0u, 1u, 11u));
-static_assert(static_cast<std::uint32_t>(counters::set_src_operation<Route::SrcS>(12u)) == expected_word(0x06u, 0u, 2u, 12u));
-static_assert(static_cast<std::uint32_t>(counters::set_dst_operation<Route::Dest>(13u)) == expected_word(0x0du, 0u, 0u, 13u));
-static_assert(static_cast<std::uint32_t>(counters::increment_dst_operation<Route::Dest>(1u)) == expected_word(0x0eu, 0u, 0u, 1u));
+// All 8 Targets / 4 Fields.
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Unpacker0>.operation().set_src(0x3ffffu)) == expected_word(0x06u, 0u, 0u, 0x3ffffu));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Unpacker1>.operation().set_src<Fld::Face>(0x7ffu)) == expected_word(0x06u, 1u, 1u, 0x7ffu));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Unpacker2>.operation().set_src<Fld::Row>(0x7ffu)) == expected_word(0x06u, 2u, 2u, 0x7ffu));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Packer0>.operation().set_src<Fld::All>(0x7ffu)) == expected_word(0x06u, 3u, 3u, 0x7ffu));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Packer1>.operation().set_dst(0x12345u)) == expected_word(0x0du, 0u, 4u, 0x12345u));
+static_assert(static_cast<std::uint32_t>(counters::AllUnpackers.operation().set_dst<Fld::Face>(42u)) == expected_word(0x0du, 1u, 5u, 42u));
+static_assert(static_cast<std::uint32_t>(counters::AllPackers.operation().set_dst<Fld::Row>(7u)) == expected_word(0x0du, 2u, 6u, 7u));
+static_assert(static_cast<std::uint32_t>(counters::All.operation().reset_dst()) == expected_word(0x0du, 3u, 7u, 0u));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Unpacker2>.operation().reset_src()) == expected_word(0x06u, 3u, 2u, 0u));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Packer0>.operation().reset_dst()) == expected_word(0x0du, 3u, 3u, 0u));
 
 // Increment & modular 18-bit decrement (Tile only).
-static_assert(static_cast<std::uint32_t>(counters::increment_src_operation<Unp::Unpacker0>(0x3ffffu)) == expected_word(0x07u, 0u, 0u, 0x3ffffu));
-static_assert(static_cast<std::uint32_t>(counters::increment_dst_operation<Tgt::Packer0>(17u)) == expected_word(0x0eu, 0u, 3u, 17u));
-static_assert(static_cast<std::uint32_t>(counters::decrement_src_operation<Unp::Unpacker0>(0u)) == expected_word(0x07u, 0u, 0u, 0u));
-static_assert(static_cast<std::uint32_t>(counters::decrement_src_operation<Tgt::Unpacker0>(1u)) == expected_word(0x07u, 0u, 0u, 0x3ffffu));
-static_assert(static_cast<std::uint32_t>(counters::decrement_dst_operation<Tgt::Packer1>(0x3ffffu)) == expected_word(0x0eu, 0u, 4u, 1u));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Unpacker0>.operation().increment_src(0x3ffffu)) == expected_word(0x07u, 0u, 0u, 0x3ffffu));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Packer0>.operation().increment_dst(17u)) == expected_word(0x0eu, 0u, 3u, 17u));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Unpacker0>.operation().decrement_src(0u)) == expected_word(0x07u, 0u, 0u, 0u));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Unpacker0>.operation().decrement_src(1u)) == expected_word(0x07u, 0u, 0u, 0x3ffffu));
+static_assert(static_cast<std::uint32_t>(counters::handle<Tgt::Packer1>.operation().decrement_dst(0x3ffffu)) == expected_word(0x0eu, 0u, 4u, 1u));
 
 //--- forged-target.cpp
 #include "hal/tdma/counters.h"
 
 void probe()
 {
-    hal::tdma::counters::set_src<static_cast<hal::tdma::counters::Target>(8)>(0u);
+    (void)hal::tdma::counters::handle<static_cast<hal::tdma::counters::Target>(8)>;
 }
 
 //--- forged-field.cpp
@@ -109,39 +103,7 @@ void probe()
 
 void probe()
 {
-    hal::tdma::counters::set_src<hal::tdma::counters::Target::Unpacker0, static_cast<hal::tdma::counters::Field>(4)>(0u);
-}
-
-//--- forged-target-inc.cpp
-#include "hal/tdma/counters.h"
-
-void probe()
-{
-    hal::tdma::counters::increment_dst<static_cast<hal::tdma::counters::Target>(8)>(1u);
-}
-
-//--- forged-unpack-engine.cpp
-#include "hal/tdma/counters.h"
-
-void probe()
-{
-    hal::tdma::counters::set_src<static_cast<hal::unpack::Engine>(3)>(0u);
-}
-
-//--- forged-unpack-dest.cpp
-#include "hal/tdma/counters.h"
-
-void probe()
-{
-    hal::tdma::counters::set_dst<static_cast<hal::unpack::Destination>(4)>(0u);
-}
-
-//--- raw-int-target.cpp
-#include "hal/tdma/counters.h"
-
-void probe()
-{
-    hal::tdma::counters::set_src<0u>(0u);
+    hal::tdma::counters::handle<hal::tdma::counters::Target::Unpacker0>.set_src<static_cast<hal::tdma::counters::Field>(4)>(0u);
 }
 
 //--- set-tile-oob.cpp
@@ -149,7 +111,7 @@ void probe()
 
 extern "C" void probe()
 {
-    hal::tdma::counters::set_src<hal::tdma::counters::Target::Unpacker0>(0x40000u);
+    hal::tdma::counters::handle<hal::tdma::counters::Target::Unpacker0>.set_src(0x40000u);
 }
 
 //--- set-face-oob.cpp
@@ -157,7 +119,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tdma::counters::set_src<hal::unpack::Engine::Unpacker0, hal::tdma::counters::Field::Face>(0x800u);
+    hal::tdma::counters::handle<hal::tdma::counters::Target::Unpacker0>.set_src<hal::tdma::counters::Field::Face>(0x800u);
 }
 
 //--- set-row-oob.cpp
@@ -165,7 +127,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tdma::counters::set_dst<hal::tdma::counters::Target::Packer0, hal::tdma::counters::Field::Row>(0x800u);
+    hal::tdma::counters::handle<hal::tdma::counters::Target::Packer0>.set_dst<hal::tdma::counters::Field::Row>(0x800u);
 }
 
 //--- set-all-oob.cpp
@@ -173,7 +135,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tdma::counters::set_dst<hal::tdma::counters::Target::Packer0, hal::tdma::counters::Field::All>(0x800u);
+    hal::tdma::counters::handle<hal::tdma::counters::Target::Packer0>.set_dst<hal::tdma::counters::Field::All>(0x800u);
 }
 
 //--- inc-oob.cpp
@@ -181,7 +143,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tdma::counters::increment_src<hal::unpack::Engine::Unpacker0>(0x40000u);
+    hal::tdma::counters::handle<hal::tdma::counters::Target::Unpacker0>.increment_src(0x40000u);
 }
 
 //--- dec-oob.cpp
@@ -189,20 +151,20 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::tdma::counters::decrement_dst<hal::tdma::counters::Target::Packer0>(0x40000u);
+    hal::tdma::counters::handle<hal::tdma::counters::Target::Packer0>.decrement_dst(0x40000u);
 }
 
 //--- constexpr-face-oob.cpp
 #include "hal/tdma/counters.h"
 
-constexpr auto bad = hal::tdma::counters::set_src_operation<hal::unpack::Engine::Unpacker0, hal::tdma::counters::Field::Face>(0x800u);
+constexpr auto bad = hal::tdma::counters::handle<hal::tdma::counters::Target::Unpacker0>.operation().set_src<hal::tdma::counters::Field::Face>(0x800u);
 
 //--- constexpr-inc-oob.cpp
 #include "hal/tdma/counters.h"
 
-constexpr auto bad = hal::tdma::counters::increment_src_operation<hal::tdma::counters::Target::Unpacker0>(0x40000u);
+constexpr auto bad = hal::tdma::counters::handle<hal::tdma::counters::Target::Unpacker0>.operation().increment_src(0x40000u);
 
 //--- constexpr-dec-oob.cpp
 #include "hal/tdma/counters.h"
 
-constexpr auto bad = hal::tdma::counters::decrement_dst_operation<hal::tdma::counters::Target::Packer0>(0x40000u);
+constexpr auto bad = hal::tdma::counters::handle<hal::tdma::counters::Target::Packer0>.operation().decrement_dst(0x40000u);
