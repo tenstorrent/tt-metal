@@ -198,8 +198,9 @@ std::string existing_dir(const char* path) {
     return path;
 }
 
-// The user's home directory from the passwd entry, used when HOME is unset. Service
-// accounts often have a home they can't write (e.g. /), so that counts as none.
+// The user's home directory from the passwd entry, used when HOME is unset. It counts only
+// if it is ours, writable, and not group/world-writable: service accounts often have homes
+// like / or /tmp.
 std::string passwd_home_dir() {
     const long size_hint = sysconf(_SC_GETPW_R_SIZE_MAX);
     std::vector<char> buf(size_hint > 0 ? static_cast<size_t>(size_hint) : 16384);
@@ -209,7 +210,9 @@ std::string passwd_home_dir() {
         return {};
     }
     std::string home = existing_dir(result->pw_dir);
-    if (home.empty() || access(home.c_str(), W_OK) != 0) {
+    struct stat st{};
+    if (home.empty() || stat(home.c_str(), &st) != 0 || st.st_uid != geteuid() || (st.st_mode & 022) != 0 ||
+        access(home.c_str(), W_OK) != 0) {
         return {};
     }
     return home;
@@ -231,7 +234,7 @@ std::string get_per_user_tmp_cache_root() {
         TT_THROW("Cannot create cache directory {}: {}. Set TT_METAL_CACHE.", root, std::strerror(errno));
     }
     struct stat st{};
-    if (lstat(root.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid || (st.st_mode & 077) != 0) {
+    if (lstat(root.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid || (st.st_mode & 0777) != 0700) {
         TT_THROW("{} is not a directory owned by uid {} with mode 0700. Set TT_METAL_CACHE.", root, uid);
     }
     return root + "/";

@@ -72,8 +72,9 @@ std::string passwd_home() {
     if (getpwuid_r(geteuid(), &pw, buf.data(), buf.size(), &result) != 0 || result == nullptr) {
         return {};
     }
-    std::error_code ec;
-    if (!fs::is_directory(result->pw_dir, ec) || access(result->pw_dir, W_OK) != 0) {
+    struct stat st{};
+    if (stat(result->pw_dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022) != 0 ||
+        access(result->pw_dir, W_OK) != 0) {
         return {};
     }
     return result->pw_dir;
@@ -122,7 +123,7 @@ TEST_F(DefaultCacheRootTest, PerUserTmpRootIsPrivate) {
     ASSERT_EQ(lstat(per_user_root().c_str(), &st), 0);
     EXPECT_TRUE(S_ISDIR(st.st_mode));
     EXPECT_EQ(st.st_uid, geteuid());
-    EXPECT_EQ(st.st_mode & 077, 0u);
+    EXPECT_EQ(st.st_mode & 0777, 0700u);
 }
 
 TEST_F(DefaultCacheRootTest, PerUserTmpRootRejectsSymlink) {
@@ -137,6 +138,14 @@ TEST_F(DefaultCacheRootTest, PerUserTmpRootRejectsOpenMode) {
     fs::create_directories(per_user_root());
     fs::permissions(per_user_root(), fs::perms::owner_all | fs::perms::others_all);
     EXPECT_ANY_THROW(get_per_user_tmp_cache_root());
+}
+
+TEST_F(DefaultCacheRootTest, PerUserTmpRootRejectsNoOwnerAccess) {
+    ScopedEnv tmpdir("TMPDIR", tmp_.c_str());
+    fs::create_directories(per_user_root());
+    fs::permissions(per_user_root(), fs::perms::owner_read | fs::perms::owner_write);
+    EXPECT_ANY_THROW(get_per_user_tmp_cache_root());
+    fs::permissions(per_user_root(), fs::perms::owner_all);
 }
 
 TEST_F(DefaultCacheRootTest, PerUserTmpRootIgnoresMissingTmpdir) {
