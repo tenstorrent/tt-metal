@@ -63,3 +63,6 @@ Run 7885 started 05:17 PST 2026-12-16. Fork: ltx-rt 7e0d7e11c5af.
 - Exact next step: when `t1965-a2.rc` is 0: `ttp detach t1965-land -- bash tt-project/t1965/finish1965.sh` (absolute path), read
   `t1965-land.rc`, `finish.log`, `land.log`; then `python3 tt-project/t1965/mkresult.py landed <sha12> '<GATE json>'`; remove the
   land worktree `tt-project/worktrees/t1965-land` and branch `ttp/t1965-land`; `tp-commit --check`.
+- 06:10 PST: job a2 runs as broker job 041 (started 06:10:09 PST). Coordinator update (order o954, voice clips with first + last lose
+  the voice, for tasks 1946/1947/1952/1959/1964/1966): nothing changes here (switch off by default, off byte-identical); acked; the
+  hand-off says so and puts the voice forms behind that bug's fix in the other-cells follow-up.
