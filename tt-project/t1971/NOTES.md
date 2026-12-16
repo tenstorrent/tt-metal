@@ -952,3 +952,27 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
   tx5s) and `... j19` (fl5p4s, st5p4s, st10p4s, tx10p4s) if the posters have not posted them. 3. 'VERDICT tx10p4:
   proposal' or 'miss' (never 'go'). 4. The final per-cell table (sources: data dir note-*.txt, posted-8065.txt, the
   State blocks above) and the chat message. 5. Follow-up for the 109 CPU lines with no scoring route.
+
+## State 15:58 PST 12-16 (run 8152: the unsent cells move to the ErosMax lane on yyz2-c21u08)
+- Update of 15:32 PST (urgent): c9's unsent jobs go to the lane on yyz2-c21u08 through tt-buddy's broker
+  (templates/broker-box/send.sh), not blx04. c9 stopped 15:40 PST with `ttp detach --stop t1971-c9`
+  (state/runs/8065/t1971-c9.rc = 137); nothing of this task is in any broker's queue. Dropped as posted: j17's st6s,
+  fl15s, fl10s, fl6s and j18's fl10p4s. Unsent: j17's st10s, tx10s, st5s, tx5s and j19 (fl5p4s, st5p4s, st10p4s, tx10p4s).
+- Update of 15:48 PST (order 6872) is task 2010's: its jobs and task 2017's proof job go ahead of mine on that box.
+- Lane: /mnt/raid/smarton/fasth3-c21u08, build-91b739f8f40b, tree-4f60c90b109a (the ltx-rt tip; staged there by
+  another task; checked 15:56 PST: COMMIT is the full sha and all 14924 file and link lines equal `git archive`,
+  lists in /home/smarton/fasth3/data/t1971/stage/). No second copy staged. Free 208180 MiB at 15:56 PST (start line
+  202 GiB = 206848 MiB, stop line 201 GiB).
+- New files: run1971-box.sh (the lane body: budget and label j17-cN / j19-cN, exit 0 done / 7 cut on time / 6 failed /
+  3 missing / 75 nothing started), stage1971-box.sh (`job` makes <lane>/t1971 with body, driver, inputs, job.env and
+  the four done files of j17; `tree` is not needed any more), drive1971.py's T1971_COLD1_S (lane only, 130: a block's
+  first clip on a box that never ran it took 136 s there against 6 s warm, by task 1999's rows; marker files
+  warm-<block> in the output folder; unset on blx04, where nothing changes).
+- Next step: write chain1971-box.sh (model: tt-project/t1999/chain1999.sh; one job at a time, pre-check of room,
+  chips, HOLD files; give way while a sender of task 2010 or 2017 is alive; after each job move clips, ykeys and audio
+  to /home/smarton/fasth3/data/t1971/out/c21-<job>/ and copy rows and logs), `bash stage1971-box.sh job`, killscan,
+  the ledger entry for the folder, the note with the job count, then
+  `ttp detach t1971-c21 --step none --idle-ok "waits on the yyz2-c21u08 broker" -- bash tt-project/t1971/chain1971-box.sh j17:5 j19:7`.
+  After a job's cells are done: `fasth3-cpu python_env/bin/python tt-project/t1971/sound1971.py c21-j17` (c21-j19) and
+  post 'ROWS lcm cells sound on 4f60c90b109a (yyz2-c21u08)' and the VERDICT lines myself (the posters read only blx04's
+  out/j17..j19).

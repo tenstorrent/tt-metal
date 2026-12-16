@@ -73,6 +73,10 @@ RECIPES = {
     "p4": {"sampler": None, "stages": [0, 4], "steps": 5, "clip_s": 10.5},
 }
 LOAD_S, COLD_S, EXPORT_S = 60, 35, 2  # rough seconds: the load, a shape's first clip in a process, one export
+# A box whose kernel cache has not run a block yet (the lane on yyz2-c21u08: 136 s against 6 s for a first clip):
+# T1971_COLD1_S more seconds are counted for a cell's first block's first clip there, half of it for a later block's,
+# until that block's first clip has ended once on the box (file warm-<block> in the output folder). 0 (blx04): off.
+COLD1_S = float(os.environ.get("T1971_COLD1_S") or 0)
 KEEP = (
     "packed sequence",
     "low-res first stage",
@@ -304,8 +308,15 @@ def clip_s(cell):
 def cell_s(cell, first, shapes):
     """Rough seconds of a cell in a process that has run `shapes`."""
     clips = order(cell, first)
-    cold = 0 if shape_of(cell) in shapes else COLD_S
+    cold = (0 if shape_of(cell) in shapes else COLD_S) + sum(cold1(cell, b) for b in {c["arm"] for c in clips})
     return len(clips) * clip_s(cell) + cold + EXPORT_S * sum(c["export"] for c in clips)
+
+
+def cold1(cell, block):
+    """Seconds more for a block's first clip on a box that has not run the block yet (COLD1_S above)."""
+    if not COLD1_S or (ROOT / f"warm-{block}").exists():
+        return 0
+    return COLD1_S if block in (cell["name"], f"{cell['name']}-{cell['sides'][0]}") else COLD1_S / 2
 
 
 def cell_need(cell, shapes):
@@ -580,12 +591,15 @@ def _run_cell(pipeline, prompt, picture, cell, first, n0, shapes):
     for clip in order(cell, first):
         n = n0 + len(rows)
         rough = clip_s(cell) + (0 if shape_of(cell) in shapes else COLD_S) + (EXPORT_S if clip["export"] else 0)
+        rough += cold1(cell, clip["arm"]) if clip["kind"] == "warm" else 0
         if _stop(max(FIRST_S if n == 0 else 25, 1.25 * rough + 10), n, clip["arm"]):
             return None
         if clip["kind"] == "warm":
             _forget(pipeline)
         frames, audio, result, row = _clip(pipeline, prompt, _pictures(picture, clip["shift"]), cell, clip)
         shapes.add(shape_of(cell))
+        if COLD1_S:
+            (ROOT / f"warm-{clip['arm']}").touch()
         row["n"] = n
         if clip["export"]:
             t = time.perf_counter()
