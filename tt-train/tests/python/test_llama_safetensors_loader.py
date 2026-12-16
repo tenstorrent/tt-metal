@@ -1675,14 +1675,14 @@ class TestWrite:
         assert np.array_equal(got["t1.weight"], expected_nm[1:], equal_nan=True)
         np.testing.assert_array_equal(got["w.weight"], w_t.T.astype(ml_dtypes.bfloat16))
 
-        # Cross-shard multi-target split detaches the parent buffer immediately so the parent is freed before shard 2.
+        # Cross-shard multi-target split detaches the parent buffer while up.weight still sits in pending for shard 2.
         import gc
         import weakref
 
-        fused_same = WeightRule.fuse("gu", (TensorRef("gate.weight", (2, 2)), TensorRef("up.weight", (2, 2))))
+        fused_same = WeightRule.fuse("gu", (TensorRef("gate.weight", (4, 2)), TensorRef("up.weight", (2, 2))))
         extra_rule = WeightRule.one_to_one("tail", "tail.weight", (2, 2))
-        gu_expected = np.arange(8, dtype=np.float32).reshape(4, 2).astype(ml_dtypes.bfloat16)
-        tail_val = np.arange(8, 12, dtype=np.float32).reshape(2, 2).astype(ml_dtypes.bfloat16)
+        gu_expected = np.arange(12, dtype=np.float32).reshape(6, 2).astype(ml_dtypes.bfloat16)
+        tail_val = np.arange(12, 16, dtype=np.float32).reshape(2, 2).astype(ml_dtypes.bfloat16)
         parent_ref: list[weakref.ReferenceType[np.ndarray]] = []
 
         def cross_shard_stream():
@@ -1691,6 +1691,7 @@ class TestWrite:
             yield "gu", gu_local
             del gu_local
             gc.collect()
+            # Shard 1 (16 B = gate.weight) has flushed; shard 2 (16 B = up.weight + tail.weight) still holds up.weight.
             assert parent_ref[0]() is None, "cross-shard multi-target views must detach from parent buffer"
             yield "tail", tail_val
 
@@ -1699,12 +1700,71 @@ class TestWrite:
             HfSpec(rules=(fused_same, extra_rule)),
             tmp_path / "same_dtype",
             dtype=ml_dtypes.bfloat16,
-            max_shard_size=8,
+            max_shard_size=16,
         )
         assert_same_tensors(
             read_safetensors_dir(out_same),
-            {"gate.weight": gu_expected[:2], "up.weight": gu_expected[2:], "tail.weight": tail_val},
+            {"gate.weight": gu_expected[:4], "up.weight": gu_expected[4:], "tail.weight": tail_val},
         )
+
+        # N->1 split rule releases all N source arrays immediately after combining (buf must not pin them).
+        split_rule = WeightRule.split((TensorRef("pa", (2, 2)), TensorRef("pb", (2, 2))), "ab.weight")
+        split_refs: list[weakref.ReferenceType[np.ndarray]] = []
+        pa_val = np.arange(4, dtype=np.float32).reshape(2, 2)
+        pb_val = np.arange(4, 8, dtype=np.float32).reshape(2, 2)
+
+        def split_stream():
+            a_loc = pa_val.copy()
+            b_loc = pb_val.copy()
+            split_refs.extend((weakref.ref(a_loc), weakref.ref(b_loc)))
+            yield "pa", a_loc
+            del a_loc
+            yield "pb", b_loc
+            del b_loc
+            gc.collect()
+            assert split_refs[0]() is None and split_refs[1]() is None, "N->1 rule_buffers must release source arrays"
+            yield "tail", tail_val.astype(np.float32)
+
+        out_split = hf_format.write(
+            split_stream(),
+            HfSpec(rules=(split_rule, extra_rule)),
+            tmp_path / "split_release",
+            dtype=np.float32,
+            max_shard_size=32,
+        )
+        assert_same_tensors(
+            read_safetensors_dir(out_split),
+            {"ab.weight": np.concatenate([pa_val, pb_val], axis=0), "tail.weight": tail_val.astype(np.float32)},
+        )
+
+        # _detach_views_if_needed detaches 1->1 foreign/sliced views and ttml-side CustomTransform, keeping owned 1->1 zero-copy.
+        from ttml.formats.hf._writer import _detach_views_if_needed
+
+        raw_1 = np.arange(16, dtype=np.float32).reshape(4, 4)
+        view_t = raw_1.T
+        rule_1 = WeightRule.one_to_one("a", "a.w", (4, 4))
+        cm_1 = {"a.w": view_t}
+        _detach_views_if_needed(cm_1, rule_1, {"a.w": "model.safetensors"})
+        assert cm_1["a.w"] is view_t
+
+        big_buf = np.arange(64, dtype=np.float32).reshape(8, 8)
+        cm_slice = {"a.w": big_buf[:4, :4]}
+        _detach_views_if_needed(cm_slice, rule_1, {"a.w": "model.safetensors"})
+        assert cm_slice["a.w"].flags.owndata
+
+        cm_foreign = {"a.w": np.frombuffer(bytearray(64), dtype=np.float32).reshape(4, 4)}
+        _detach_views_if_needed(cm_foreign, rule_1, {"a.w": "model.safetensors"})
+        assert cm_foreign["a.w"].flags.owndata
+
+        rule_ttml_ct = WeightRule(
+            ttml=GroupLayout(
+                (TensorRef("x", (8, 4), transforms=(CustomTransform(lambda x: x, lambda x: x),)),), "single"
+            ),
+            target=GroupLayout((TensorRef("a", (4, 4)), TensorRef("b", (4, 4))), "concat_rows"),
+        )
+        cm_ct = {"a": raw_1[:], "b": raw_1[:]}
+        _detach_views_if_needed(cm_ct, rule_ttml_ct, {"a": "model.safetensors", "b": "model.safetensors"})
+        assert cm_ct["a"].flags.owndata and cm_ct["b"].flags.owndata
 
     def test_save_safetensors_streaming_dtypes_metadata_endianness_and_edge_cases(self, tmp_path, expect_error):
         from safetensors import safe_open
@@ -1805,7 +1865,13 @@ class TestWrite:
         with expect_error(IsADirectoryError, "expected file in hf_source_dir"):
             hf_format.write([], self.SPEC, tmp_path / "out_ds", dtype=np.float32, hf_source_dir=dir_src)
 
-        # _prepare_config_json rejects NaN/Infinity and distinguishes True from 1.
+        # _prepare_config_json rejects NaN/Infinity in both source JSON and patcher output, and distinguishes True from 1.
+        src_nan = tmp_path / "src_nan"
+        src_nan.mkdir()
+        (src_nan / "config.json").write_text('{"model_type": "llama", "rms_norm_eps": NaN, "torch_dtype": "float32"}\n')
+        with expect_error(ValueError, "non-standard JSON constant"):
+            hf_format.write([], self.SPEC, tmp_path / "nan_src_out", dtype=np.float32, hf_source_dir=src_nan)
+
         src_cfg = tmp_path / "src_cfg"
         src_cfg.mkdir()
         (src_cfg / "config.json").write_text(
@@ -2237,12 +2303,18 @@ class TestWrite:
         cast_3d = writer_mod._cast_for_export("w", strided_3d, np.dtype(np.float16))
         assert np.array_equal(cast_3d, strided_3d.astype(np.float16), equal_nan=True)
 
-        # Late-block overflow after an all-NaN/Inf leading block is still caught.
+        # Late-block overflow after an all-NaN/Inf leading block is still caught (for both bf16 and float32).
         late_ovf = np.array(
             [[np.nan, np.inf], [-np.inf, np.nan], [1.0, 2.0], [3.0, 65504.0]], dtype=ml_dtypes.bfloat16
         )[:, ::-1]
         with expect_error(ValueError, "w: converting bfloat16 tensor to float16 overflows"):
             writer_mod._cast_for_export("w", late_ovf, np.dtype(np.float16))
+        late_f32 = np.array([[np.nan, np.inf], [-np.inf, np.nan], [1.0, 2.0], [3.0, 65520.0]], dtype=np.float32)
+        with expect_error(ValueError, "w: converting float32 tensor to float16 overflows"):
+            writer_mod._cast_for_export("w", late_f32, np.dtype(np.float16))
+        all_nan_f32 = np.array([np.nan, np.inf, -np.inf, np.nan, np.nan], dtype=np.float32)
+        cast_all_nan = writer_mod._cast_for_export("w", all_nan_f32, np.dtype(np.float16))
+        assert np.array_equal(cast_all_nan, all_nan_f32.astype(np.float16), equal_nan=True)
         # bf16 rounds 65504 up to 65536, which overflows float16.
         with expect_error(ValueError, "w: converting bfloat16 tensor to float16 overflows"):
             writer_mod._cast_for_export(

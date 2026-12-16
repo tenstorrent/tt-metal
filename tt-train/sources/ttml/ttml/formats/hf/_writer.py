@@ -176,12 +176,8 @@ def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dt
     return next(iter(stored))
 
 
-def _finite_range_f32_blocks(value: np.ndarray) -> tuple[np.float32 | None, np.float32 | None]:
-    """Finite min and max of a non-empty 2-byte float array computed in float32 blocks.
-
-    NumPy's reductions on ``ml_dtypes.bfloat16`` are unvectorised (~25x slower than casting); widening to float32 is
-    exact and bounds temporary memory to ``_RANGE_BLOCK`` elements.
-    """
+def _finite_range_blocks(value: np.ndarray, *, widen_f32: bool) -> tuple[Any, Any]:
+    """Finite min and max of a non-empty float array computed in ``_RANGE_BLOCK`` chunks to cap temporary memory."""
     lo = hi = None
     if value.flags.c_contiguous or value.flags.f_contiguous:
         flat = value.ravel(order="K")
@@ -194,7 +190,7 @@ def _finite_range_f32_blocks(value: np.ndarray) -> tuple[np.float32 | None, np.f
         flat = np.ascontiguousarray(value)
         blocks = (flat[s : s + _RANGE_BLOCK] for s in range(0, flat.size, _RANGE_BLOCK))
     for raw_blk in blocks:
-        blk = raw_blk.astype(np.float32)
+        blk = raw_blk.astype(np.float32) if widen_f32 else raw_blk
         blo, bhi = blk.min(), blk.max()
         if not (np.isfinite(blo) and np.isfinite(bhi)):
             finite = blk[np.isfinite(blk)]
@@ -206,6 +202,15 @@ def _finite_range_f32_blocks(value: np.ndarray) -> tuple[np.float32 | None, np.f
         if hi is None or bhi > hi:
             hi = bhi
     return lo, hi
+
+
+def _finite_range_f32_blocks(value: np.ndarray) -> tuple[np.float32 | None, np.float32 | None]:
+    """Finite min and max of a non-empty 2-byte float array computed in float32 blocks.
+
+    NumPy's reductions on ``ml_dtypes.bfloat16`` are unvectorised (~25x slower than casting); widening to float32 is
+    exact and bounds temporary memory to ``_RANGE_BLOCK`` elements.
+    """
+    return _finite_range_blocks(value, widen_f32=True)
 
 
 def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarray:
@@ -226,11 +231,7 @@ def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarr
             else:
                 lo, hi = value.min(), value.max()
                 if is_float and not (np.isfinite(lo) and np.isfinite(hi)):
-                    finite = value[np.isfinite(value)]
-                    if finite.size > 0:
-                        lo, hi = finite.min(), finite.max()
-                    else:
-                        lo = hi = None
+                    lo, hi = _finite_range_blocks(value, widen_f32=False)
             if lo is not None:
                 cast_lo = np.asarray(lo).astype(target)
                 cast_hi = np.asarray(hi).astype(target)
@@ -549,6 +550,7 @@ def _write(
                 buf = rule_buffers.setdefault(rule_idx, {})
                 buf[name] = array
                 ttml_vals = rule_buffers.pop(rule_idx) if len(buf) == len(rule.ttml.tensors) else None
+                del buf
             del array
             if ttml_vals is None:
                 continue
