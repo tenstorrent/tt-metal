@@ -99,6 +99,8 @@ void bind_gather_operation(nb::module_& mod) {
 
             The input and index tensors must use the same layout.
 
+            TILE tensors, including `out`, must use 32x32 tiles.
+
         Memory Support:
             - Interleaved: DRAM and L1
             - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; TILE input and index tensors can also be HEIGHT_SHARDED in DRAM
