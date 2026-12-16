@@ -1,0 +1,41 @@
+# Task 2016: Mystic 8 + 3 LCM, device run of the refine-sound default path on the ltx-rt tip
+
+Times PST (America/Los_Angeles). Order o1067 (message id 6709), last open piece. Continues task 1990.
+
+## Pass rule (written 14:25 PST 12-16, before the job; never rewritten)
+
+One blx04 broker job, one model load, Mystic 0.25 fuse (v1tm025), two passes 8 + 3 LCM, 10 s 1344x768, Momo seed 42,
+the same start noise in both arms, pipeline not patched (hooks only wrap a function and call the original).
+
+1. Arm `default` (MINIMAX_H3_REFINE_SOUND unset) returns the refine pass's sound: the rows `_decode_audio` is given are the
+   rows the refine pass's own `_denoise` returned, and they differ from the rows `_denoise_refine` was given.
+2. Arm `off` (MINIMAX_H3_REFINE_SOUND=off) returns the first pass's sound: the rows `_decode_audio` is given are the rows
+   `_denoise_refine` was given, and they differ from the rows the refine pass's own `_denoise` returned.
+3. The video stream md5 (`ffmpeg -map 0:v -c copy -f md5`) is identical between the two arms.
+
+All three hold = the Mystic row of `policy.REFINE_SOUND_ON` is hit on the tip: yes. Line 1 fails = no: then find why the key
+does not match (weights digest, forwards, sampler; the wrapped `refine_sound_listed` records its arguments and result),
+report it, propose the fix with its CPU test as a follow-up. No fix is written here.
+
+Rows per arm: side against mid (whole band and voice band), LUFS, peak dBFS, clipped samples, words read.
+
+## State
+
+- Tip of origin/ltx-rt at 14:15 PST 12-16: c24324150f4f044c71ec81d5e1b0fd7fe500cc45 (the commit that added the Mystic row). Build key 91b739f8f40b
+  (/home/smarton/fasth3/data/builds/91b739f8f40b, reused).
+- Tree: /home/smarton/fasth3/data/t2016/tree (detached worktree at the tip). Job folder /home/smarton/fasth3/data/t2016/job (copy of
+  this folder's kit). Out: /home/smarton/fasth3/data/t2016/out/my.
+- Kit: drive2016.py (arms default, off; T2016PROOF line a clip), run2016.sh, chain2016.sh (one chain_job, CHAIN_BOX=blx04),
+  blx04-submit.sh (template copy, names only), env2016.yaml, unset.inc, read2016.sh (rows and md5).
+- blx04 reason: the routes to yyz2-c21u08, f201 and f202 are down since 13:37 PST 12-16 and the Mystic weights and task
+  1990's kit are on blx04. blx04 due: 17:00.
+- 14:36 PST: no-device check of the driver against the staged tip passed (check2016.py, through fasth3-cpu): the table at
+  the tip has the Mystic row [8, 8, 3, lcm] under key f0e1d2f0ad0c...; the header digest of
+  /home/sulphur/models/v1/v1tm025.safetensors is that key; the pipeline module's `refine_sound` and `refine_sound_listed`
+  can be wrapped (the originals are called); the proof logic names `refine` and `first_pass` right on a stand-in with the
+  tip's nesting. The device job still has to show the served request reaches that lookup with these arguments.
+- 14:36 PST: `ttp occupancy blx04 --step test` exits 75 (a live realtime stream of sulphur holds blx04). The chain is
+  launched with `ttp detach` (step test), which waits for the box itself; the submit script's users-first check stays.
+- Next step: `ttp detach t2016-chain --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t2016/job/chain2016.sh`
+  (one job M1, TIMEOUT 560, plan my:momo.default.42,momo.off.42). When /home/smarton/fasth3/data/t2016/chain.done is
+  there: `bash tt-project/t2016/read2016.sh words`, judge against the pass rule, write the ROWS note below, hand off.
