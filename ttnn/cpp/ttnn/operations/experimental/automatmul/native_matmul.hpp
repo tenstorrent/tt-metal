@@ -28,7 +28,21 @@ namespace ttnn::experimental::automatmul {
 
 struct MatmulStats {
     uint64_t calls = 0, planned = 0, replanned = 0;
+    // USE (DESIGN §2.40): host time spent planning new call signatures (sum and largest, ns), and plan-cache entries
+    // dropped by the per-weight LRU bound (PLAN_CACHE_MAX)
+    uint64_t plan_ns = 0, plan_max_ns = 0, evicted = 0;
 };
+// USE (DESIGN §2.40): call signatures kept per weight layout (least recently used dropped past it; a dropped one is
+// planned again on its next call: host time only, the same plan)
+inline constexpr size_t PLAN_CACHE_MAX = 256;
+// USE (DESIGN §2.40): the rows a call signature is planned and keyed on: whole input tiles (Mt * th), with the
+// half-tile class M <= 16 of 32-row tiles kept apart (call_path's 16-row view of a 32-row tile needs M <= 16)
+inline uint32_t plan_rows(uint32_t M, uint32_t th) {
+    if (th == 32 && M <= 16) {
+        return 16;
+    }
+    return (M + th - 1) / th * th;
+}
 
 // y = act(a @ W). force: nullopt, "BANDS", "2D", "ROWS", "P<P>c<cs>k<ks>" (experiments)
 Tensor matmul(
@@ -61,7 +75,8 @@ void share_last(const ttnn::experimental::prim::automatmul::WeightLayout& from,
 //      tiles); block-float in tiny tiles or with a bias: bf16, then typecast.
 //   memory_config / output: as matmul(); DRAM-sharded or L1 shard specs the writers do not address are converted from
 //      an interleaved result; a preallocated output of another dtype / placement / layout is filled by a copy.
-//   bias: added after the matmul (ttnn::add, the activation applied after it: act(a W + b), as ttnn.linear).
+//   bias: act(a W + b), as ttnn.linear: fused into the kernels (BANDS, GATHER, 2D, 1D; NAT), else added after the
+//      call by ttnn::add with the activation after it (ROWS, SwiGLU, a full [M, N] bias).
 //   transpose_a: NAT-4: read in place (1D / 2D) for an interleaved [K, M] input in 32x32 tiles of one batch with an
 //      interleaved output; otherwise a's last two dims are transposed first (ttnn::transpose).
 //   sub_device_id: NAT-4: planned and run on that sub-device's worker rectangle (1D / 2D plans; a view of the weight

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 
 #if __has_include(<tt-metalium/mesh/mesh_device.hpp>)  // tt-metal main (the old path warns there)
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -20,7 +21,14 @@
 #include <tt-metalium/mesh_device.hpp>
 #endif
 
+#if __has_include(<tt-metalium/mesh/allocator.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/mesh/allocator.hpp>
+#else
+#include <tt-metalium/allocator.hpp>
+#endif
+
 #include "automatmul.hpp"
+#include "device/amm_hw.hpp"
 #include "device/arg_tables.hpp"
 #include "device/model/clock.hpp"
 #include "device/model/cost_bands.hpp"
@@ -156,8 +164,9 @@ const std::map<double, std::string>& glx_default() {
 bool is_galaxy() {
 #if defined(AMM_HAVE_CLUSTER_TYPE)
     try {
+        // USE (DESIGN §2.40): a Blackhole Galaxy only (ClusterType::GALAXY is the Wormhole Galaxy)
         const auto t = tt::tt_metal::GetClusterType();
-        return t == tt::tt_metal::ClusterType::GALAXY || t == tt::tt_metal::ClusterType::BLACKHOLE_GALAXY;
+        return t == tt::tt_metal::ClusterType::BLACKHOLE_GALAXY;
     } catch (const std::exception&) {
         return false;
     }
@@ -250,6 +259,26 @@ std::optional<std::string> firmware_version(tt::tt_metal::distributed::MeshDevic
     return std::nullopt;
 }
 
+void check_supported(tt::tt_metal::distributed::MeshDevice* device) {
+    // USE (DESIGN §2.40): what the cost model and the kernels were built and measured on: Blackhole dies with the 8 GDDR
+    // banks (hw::NUM_BANKS, bank-id addressing p % 8 in the kernels) and a QB2 (p300c, 11 x 10) or Galaxy (12 x 10)
+    // worker grid. Anything else gets a ValueError instead of wrong addresses or a hang.
+    const auto arch = device->arch();
+    const auto g = device->compute_with_storage_grid_size();
+    const uint32_t banks = device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+    const bool grid_ok = g.y == 10 && (g.x == 11 || g.x == 12);
+    if (arch == tt::ARCH::BLACKHOLE && banks == prim::hw::NUM_BANKS && grid_ok) {
+        return;
+    }
+    const std::string what = arch == tt::ARCH::BLACKHOLE ? "Blackhole" : (arch == tt::ARCH::WORMHOLE_B0 ? "Wormhole" : "this architecture");
+    throw std::invalid_argument(
+        "automatmul: unsupported device: " + what + " with " + std::to_string(banks) + " DRAM banks and a " +
+        std::to_string(g.x) + " x " + std::to_string(g.y) +
+        " worker grid. automatmul supports Blackhole dies with 8 DRAM banks and an 11 x 10 (QB2 / p300c) or 12 x 10 "
+        "(Galaxy) worker grid; use ttnn.linear / ttnn.matmul here (or pass fallback=True to "
+        "ttnn.experimental.automatmul.matmul / linear with a ttnn weight, which then calls them)");
+}
+
 std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed::MeshDevice* device, uint32_t store_kb) {
     bool installed = false;
     std::pair<std::optional<std::string>, bool> out;
@@ -257,6 +286,7 @@ std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed
         std::lock_guard<std::mutex> lock(g_die_mu);
         auto it = g_seen.find(device);
         if (it == g_seen.end()) {
+            check_supported(device);  // USE: refused before anything is set up on the device
             const char* ov = std::getenv("AMM_DIE_CONTOUR");
             const auto ids = (ov && *ov) ? std::nullopt : chip_ids(device);
             std::optional<std::string> key;

@@ -19,13 +19,16 @@
 
 namespace ttnn::experimental::automatmul {
 
+// USE (DESIGN §2.40): std::invalid_argument unless the device is a Blackhole die with 8 DRAM banks and an 11 x 10 or
+// 12 x 10 worker grid (what the model and kernels support); new_device() checks it on first sight
+void check_supported(tt::tt_metal::distributed::MeshDevice* device);
 // -> (key, True if a measured contour is in use); idempotent per device
 std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed::MeshDevice* device, uint32_t store_kb = 16);
 // the dies' ASIC unique ids (logical device id order), nullopt if the cluster descriptor cannot be read
 std::optional<std::vector<uint64_t>> chip_ids(tt::tt_metal::distributed::MeshDevice* device);
 std::optional<std::string> firmware_version(tt::tt_metal::distributed::MeshDevice* device);
 // GLX: the first die's chip TDP limit in W (hwmon power1_max), and the measured Galaxy default contour for a cap
-// a Blackhole Galaxy cluster (cluster type GALAXY / BLACKHOLE_GALAXY)
+// a Blackhole Galaxy cluster (cluster type BLACKHOLE_GALAXY; USE: not a Wormhole GALAXY)
 bool galaxy();
 std::optional<double> tdp_limit_w(tt::tt_metal::distributed::MeshDevice* device);
 std::optional<ttnn::experimental::prim::automatmul::clk::Contour> default_contour(std::optional<double> tdp);

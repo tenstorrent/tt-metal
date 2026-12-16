@@ -89,6 +89,8 @@ void to_sub_device(tt::tt_metal::ProgramDescriptor& pd, std::vector<bands::IoSlo
 
 AutomatmulSpecProgramFactory::cached_program_t AutomatmulSpecProgramFactory::create(
     const AutomatmulParams& operation_attributes, const AutomatmulInputs& tensor_args, Tensor& output) {
+    // USE (DESIGN §2.40): a program-cache miss inside a trace capture cannot run (tt-metal refuses its binaries)
+    argtab::refuse_in_capture(tensor_args.a.device(), "a new program");
     const LaunchSpec& spec = *operation_attributes.spec;
     // Kernel handles are the descriptor's kernel indices (Program(ProgramDescriptor) creates them in order).
     tt::tt_metal::Program program{spec.program};
@@ -116,6 +118,7 @@ AutomatmulMeshSpecFactory::cached_mesh_workload_t AutomatmulMeshSpecFactory::cre
     const ttnn::MeshCoordinateRangeSet& /*tensor_coords*/,
     const AutomatmulInputs& tensor_args,
     Tensor& output) {
+    argtab::refuse_in_capture(tensor_args.a.device(), "a new program");  // USE (DESIGN §2.40)
     const auto& ms = *operation_attributes.mesh_spec;
     const auto addr = io_addresses(tensor_args, output);
     tt::tt_metal::distributed::MeshWorkload workload;
@@ -237,6 +240,9 @@ NativeCachedProgram native_create(
     const AutomatmulParams& operation_attributes, const AutomatmulInputs& tensor_args, Tensor& output) {
     const NativeLaunch& L = *operation_attributes.native;
     const Tensor& a = tensor_args.a;
+    // USE (DESIGN §2.40): only a ttnn program-cache miss gets here; inside a trace capture tt-metal refuses the new
+    // program's binaries (and our table write) anyway: say so in automatmul's words, before anything is built
+    argtab::refuse_in_capture(a.device(), "a new program");
     const auto addr = io_addresses(tensor_args, output);
     auto [pd, io_slots] = native_descriptor(L, tensor_args, output);
     guard::check_program(pd, cost::geometry(*L.weight));  // GRD: K5 / K6 / K7 before launch (DESIGN.md §1.2 K6)
