@@ -15,3 +15,8 @@ Next: read rows, fill buckets, decide Cut A / Cut B.
 ## State 2026-12-16 12:00 PST
 - Chain (pid 702589) still retrying the blx04 submit (try 34 at 11:58 PST): one other owner's job waits there and another FastH3 job holds the one-job slot. No device seconds spent yet. Spec updates (c21u08 scoring note, 1995 goes first) change no plan: CPU scoring for quality rows if Cut B changes clips.
 - Next: when /home/smarton/fasth3/tt-metal/tt-project/state/runs/8026/t1996-a.rc exists, read out/a1/rows.jsonl and out/a2/rows.jsonl and decide Cut A / Cut B.
+
+## State 2026-12-16 12:40 PST
+- First chain (ca) failed both jobs (173 and the a1 job, exit 6, 40 s, no device time of value): driver assert read pme._LCM_DEVICE_STEP_ENV, which lives in policy.LCM_DEVICE_STEP_ENV on this tree. Fixed in data/t1996/job/drive1996.py (not in git; driver is outside the repo).
+- Chain relaunched as cb (t1996-b, run 8058 log): `chain1996.sh cb a1:2:1600 a2:2:1600`; rc file state/runs/8058/t1996-b.rc. Rows: out/a1, out/a2 (their old rows.jsonl hold only a load row).
+- Next: when the rc exists, read rows, build the bucket table, decide Cut A / Cut B.
