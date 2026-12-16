@@ -9,9 +9,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -114,6 +116,10 @@ public:
     uint32_t id = 0, peer = 0, failed = 0;
     fs::path dir;
     std::string test;
+    uint32_t order = 0;   // tests this process started before this one
+    std::string reached;  // the last step this process wrote
+    std::string raised;   // what step or open threw
+    bool fabric_on = false;
     std::shared_ptr<distributed::MeshDevice> mesh;
     std::map<uint64_t, IDevice*> device_of;
     std::map<uint64_t, distributed::MeshCoordinate> coord_of;
@@ -126,25 +132,72 @@ public:
     bool single_process = true;
     std::shared_future<void> finish;
 
-    bool is_failed() const { return id == failed; }
+    Domain() = default;
+    Domain(const Domain&) = delete;
+    Domain& operator=(const Domain&) = delete;
 
-    // Include the test name because rendezvous files persist across tests in the same run.
-    fs::path file(uint32_t domain, const std::string& what) const {
-        return dir / fmt::format("d{}.{}.{}", domain, test, what);
+    // However the test body ends (its end, a fatal assertion, an exception, a skip), the domain is closed, and a body
+    // that ended early tells the peer so (`left`), naming its last step and why.
+    ~Domain() {
+        if (test.empty()) {
+            return;
+        }
+        if (std::uncaught_exceptions() > 0 || ::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) {
+            const auto why = fmt::format("domain {} left {} after step '{}': {}", id, test, reached, why_left());
+            log_error(tt::LogTest, "{}", why);
+            try {
+                put(file(id, "left"), why);
+            } catch (const std::exception& e) {
+                ADD_FAILURE() << "domain " << id << ": could not tell the peer: " << e.what();
+            }
+        }
+        try {
+            close();
+        } catch (const std::exception& e) {
+            exit_invocation(fmt::format("closing the domain threw: {}", e.what()));
+        }
     }
 
-    // Both processes must use the same unique step name. The rendezvous throws on timeout.
-    void step(const std::string& what, const std::string& text = "") const {
-        log_info(tt::LogTest, "domain {}: {}", id, what);
-        const fs::path out = file(id, what);
+    bool is_failed() const { return id == failed; }
+
+    // Include the test's order and name because rendezvous files persist across tests and repeats in the same run.
+    fs::path file(uint32_t domain, const std::string& what) const {
+        return dir / fmt::format("d{}.{}.{}.{}", domain, order, test, what);
+    }
+    fs::path exit_file(uint32_t domain) const { return dir / fmt::format("d{}.exit", domain); }
+
+    static void put(const fs::path& out, const std::string& text) {
         const fs::path tmp = out.string() + ".tmp";
         std::ofstream(tmp) << text;
         fs::rename(tmp, out);
+    }
+
+    [[noreturn]] void raise(const std::string& what) {
+        raised = what;
+        throw std::runtime_error(what);
+    }
+
+    // Both processes must use the same unique step name. Throws once the peer has left this test or exited, without
+    // writing the step, or after kStepTimeout.
+    void step(const std::string& what, const std::string& text = "") {
+        log_info(tt::LogTest, "domain {}: {}", id, what);
+        put(file(id, what), text);
+        reached = what;
         const fs::path in = file(peer, what);
         const auto deadline = Clock::now() + kStepTimeout;
         while (!fs::exists(in)) {
+            for (const auto& gone : {file(peer, "left"), exit_file(peer)}) {
+                // a peer writes its steps before it leaves
+                if (fs::exists(gone) && !fs::exists(in)) {
+                    std::ifstream f(gone);
+                    raise(fmt::format(
+                        "domain {}: {}",
+                        id,
+                        std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>())));
+                }
+            }
             if (Clock::now() > deadline) {
-                throw std::runtime_error(fmt::format("domain {}: domain {} never reached {}", id, peer, what));
+                raise(fmt::format("domain {}: domain {} never reached {}", id, peer, what));
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
@@ -154,8 +207,11 @@ public:
         return {std::istreambuf_iterator<char>(in), {}};
     }
 
+    // Throws, after the start step and before the peer can act, when the board is not at the baseline a fresh open
+    // leaves (leftovers).
     void open() {
         SetFabricConfig(FabricConfig::FABRIC_2D);
+        fabric_on = true;
         mesh = distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
         const auto& control_plane = MetalContext::instance().get_control_plane();
         const auto& mesh_graph = control_plane.get_mesh_graph();
@@ -198,6 +254,10 @@ public:
                 *node.mesh_id,
                 node.chip_id});
         }
+        // before "meta": past it the peer can connect, and its router then writes into this one's control block
+        if (const auto dirt = leftovers(); !dirt.empty()) {
+            raise(fmt::format("domain {}: the board was not clean at the start of {}:{}", id, test, dirt));
+        }
         std::ostringstream o;
         for (const auto& p : mine) {
             o << "port " << p.asic << " " << p.chan << " " << p.peer_asic << " " << p.peer_chan << " "
@@ -225,17 +285,144 @@ public:
         }
     }
 
-    // Closing a mesh can block on outstanding work, so a stuck queue requires process termination.
+    // A fresh open's baseline, what it leaves however the last test ended: router firmware reloaded, each router's
+    // control block zeroed before it starts (configure_fabric_cores) and then DRAIN as its state, RUN as each router's
+    // command so no router stays paused (ControlPlane::write_routing_info_to_devices), sender-channel bookkeeping
+    // zeroed, and each exit table zeroed by open. Worker L1 outside the exit tables keeps its contents: a test clears
+    // the regions it reads (clear_rx; start_senders zeroes the hooks it uses). Returns each departure from that
+    // baseline, empty when there is none.
+    std::string leftovers() const {
+        if (ports.empty()) {
+            return "";  // the test skips; without inter-domain fabric the exit tables cannot be read
+        }
+        InterDomainRouterControl fresh{};
+        fresh.state = InterDomainState::DRAIN;
+        std::string out;
+        for (const auto& port : ports) {
+            const auto c = control_when(
+                               port,
+                               [](const InterDomainRouterControl& now) { return now.state == InterDomainState::DRAIN; },
+                               std::chrono::seconds(5))
+                               .value_or(get_inter_domain_control(port));
+            if (std::memcmp(&c, &fresh, sizeof(c)) != 0) {
+                out += fmt::format(
+                    "\n  {} eth channel {}: state {}, command {:#x} ack {:#x}, domains {} {}, connects {} failed {}, "
+                    "drained {} {} confirmed {} {}, wave {}/{} recorded {}, peer marker {} flag {:#x}, split {}, "
+                    "disconnect timeout {} (fresh: state DRAIN, every other word 0)",
+                    port.node,
+                    port.eth_chan,
+                    static_cast<uint32_t>(c.state),
+                    c.command,
+                    c.command_ack,
+                    c.local_domain_id,
+                    c.peer_domain_id,
+                    c.connects,
+                    c.connect_failures,
+                    c.drained_packets,
+                    c.sender_drained_packets,
+                    c.confirmed_drained_packets,
+                    c.confirmed_sender_drained_packets,
+                    c.marker_count,
+                    c.marker_target,
+                    c.wave_drops_recorded,
+                    c.peer_marker,
+                    c.peer_flag,
+                    c.split_enabled,
+                    c.disconnect_timeout_ms);
+            }
+        }
+        for (const auto& [asic, handler] : handler_of) {
+            const auto t = get_inter_domain_exit_table(*mesh, handler);
+            const InterDomainExitTable zero{};
+            if (std::memcmp(&t, &zero, sizeof(t)) != 0) {
+                out += fmt::format(
+                    "\n  chip {} exit table: accepted {}, rejected {}, first entry domain {} exit {:#x} (fresh: all 0)",
+                    asic,
+                    t.accepted,
+                    t.rejected,
+                    t.entries[0].domain_id,
+                    t.entries[0].exit);
+            }
+        }
+        return out;
+    }
+
+    // Closing a mesh can block on outstanding work. Work still enqueued is first unblocked (unblock_work); work that
+    // still does not finish ends the process (exit_invocation). Safe to call again once closed.
     void close() {
-        if (finish.valid() && finish.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-            log_error(tt::LogTest, "domain {}: enqueued work never finished; exiting without closing the device", id);
-            std::_Exit(1);
+        if (finish.valid() && !finished_within(std::chrono::seconds(0))) {
+            unblock_work();
+            if (!finished_within(kFinishDeadline)) {
+                exit_invocation(
+                    "enqueued work never finished, with its holds released and this domain's routers resumed and "
+                    "forced to DRAIN, so the mesh device cannot be closed");
+            }
         }
         if (mesh) {
             mesh->close();
             mesh.reset();
         }
-        SetFabricConfig(FabricConfig::DISABLED);
+        if (fabric_on) {
+            SetFabricConfig(FabricConfig::DISABLED);
+            fabric_on = false;
+        }
+    }
+
+    // What lets a test's enqueued work end once the test has: every sender's holds released, this domain's routers
+    // resumed, and the cleanup toward the peer, which drops what they hold and stops new requests. A cleanup error is
+    // reported as a test failure.
+    void unblock_work() {
+        log_error(tt::LogTest, "domain {}: {}: enqueued work has not finished; unblocking it to close", id, test);
+        for (const auto& [asic, dev] : device_of) {
+            std::vector<uint32_t> all{std::numeric_limits<uint32_t>::max()};
+            tt::tt_metal::detail::WriteToDeviceL1(
+                dev, kTxCore, dev->allocator()->get_base_allocator_addr(HalMemType::L1) + kHoldOffset + 4, all);
+        }
+        FabricCommandInterface routers(MetalContext::instance().get_control_plane());
+        for (const auto& port : ports) {
+            routers.issue_command_to_router(port.node, port.eth_chan, RouterCommand::RUN);
+        }
+        try {
+            cleanup(peer, true, std::chrono::seconds(30), std::chrono::milliseconds(0), true);
+        } catch (const std::exception& e) {
+            ADD_FAILURE() << "domain " << id << ": the cleanup that unblocks enqueued work threw: " << e.what();
+        }
+    }
+
+    // Ends the process: the tests after this one in the invocation do not run. The peer learns it at its next step.
+    [[noreturn]] void exit_invocation(const std::string& why) const {
+        const auto message = fmt::format(
+            "domain {} exited in {} after step '{}': {}; the tests after it in this invocation do not run",
+            id,
+            test,
+            reached,
+            why);
+        log_error(tt::LogTest, "{}", message);
+        try {
+            put(exit_file(id), message);
+        } catch (const std::exception& e) {
+            log_error(tt::LogTest, "domain {}: could not tell the peer: {}", id, e.what());
+        }
+        std::fflush(nullptr);
+        std::_Exit(1);
+    }
+
+    // Why the body ended early: what step or open threw, another exception, else the test's first fatal failure or
+    // skip.
+    std::string why_left() const {
+        if (!raised.empty()) {
+            return raised;
+        }
+        if (std::uncaught_exceptions() == 0) {
+            const auto* result = ::testing::UnitTest::GetInstance()->current_test_info()->result();
+            for (int i = 0; i < result->total_part_count(); ++i) {
+                const auto& part = result->GetTestPartResult(i);
+                if (part.fatally_failed() || part.skipped()) {
+                    return part.summary();
+                }
+            }
+        }
+        return "an exception, whose message follows in this domain's log";
     }
 
     std::optional<PortRecord> peer_end(size_t i) const {
@@ -659,34 +846,36 @@ public:
     }
 };
 
-std::optional<Domain> start() {
+// False without a peer process. Otherwise meets the peer at this test before either opens its domain, so the peer's
+// previous test has closed its domain, whenever it ended; throws when the peer has exited.
+bool start(Domain& d) {
+    static uint32_t started = 0;
     const auto id = env_u32("TT_INTER_DOMAIN_ID");
     const auto peer = env_u32("TT_INTER_DOMAIN_PEER_ID");
     const char* dir = std::getenv("TT_INTER_DOMAIN_DIR");
     if (!id || !peer || dir == nullptr) {
-        return std::nullopt;
+        return false;
     }
-    Domain d;
     d.id = *id;
     d.peer = *peer;
     d.failed = env_u32("TT_INTER_DOMAIN_FAILED_ID").value_or(std::max(*id, *peer));
     d.dir = dir;
+    d.order = started++;
     d.test = ::testing::UnitTest::GetInstance()->current_test_info()->name();
-    return d;
+    d.step("start");
+    return true;
 }
 
-#define START_OR_SKIP(d)                                                       \
-    auto started_domain = start();                                             \
-    if (!started_domain) {                                                     \
+#define START_OR_SKIP(d)                                                        \
+    Domain d;                                                                   \
+    if (!start(d)) {                                                            \
         GTEST_SKIP() << "needs a peer process: see run_inter_domain_sanity.sh"; \
-    }                                                                          \
-    Domain& d = *started_domain;                                               \
-    d.open();                                                                  \
-    if (!d.single_process || d.mine.empty()) {                                 \
-        d.close();                                                             \
+    }                                                                           \
+    d.open();                                                                   \
+    if (!d.single_process || d.mine.empty()) {                                  \
+        d.close();                                                              \
         GTEST_SKIP() << "needs one process per domain with a router";           \
     }
-
 
 bool same_block(const InterDomainRouterControl& a, const InterDomainRouterControl& b) {
     return std::memcmp(&a, &b, sizeof(a)) == 0;
