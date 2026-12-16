@@ -123,7 +123,7 @@
 #define NOC_SENT_BYTE_ENABLE_6 (NOC_REGS_START_ADDR + 0xE0)
 #define NOC_SENT_BYTE_ENABLE_7 (NOC_REGS_START_ADDR + 0xE4)
 
-// Quasar-only: the fence checks only 64 B of a byte-enable/inline write; put fence ranges on 256-byte boundaries.
+// AIHWE-6388: the fence checks only 64 B of a byte-enable/inline write; put fence ranges on 256-byte boundaries.
 #define NOC_SEC_FENCE_RANGE(cnt) (NOC_REGS_START_ADDR + 0x400 + ((cnt) * 4))      // 32 inst
 #define NOC_SEC_FENCE_ATTRIBUTE(cnt) (NOC_REGS_START_ADDR + 0x480 + ((cnt) * 4))  // 8 inst
 #define NOC_SEC_FENCE_MASTER_LEVEL (NOC_REGS_START_ADDR + 0x4A0)

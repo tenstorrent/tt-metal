@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Device checks for Quasar hardware errata. One ERRATA_* define picks the check; runtime arg `trip` = 0 runs the
+// permitted input, 1 the input the check must stop (a watcher assert that hangs this core).
+// Each ERRATA_AIHWE_<n> define names the Jira ticket (AIHWE-<n>) of the erratum its check serves.
+
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/debug/assert.h"
+#include "experimental/kernel_args.h"
+#include "internal/tt-2xx/quasar/overlay/addrgen_state.h"
+#include "internal/tt-2xx/quasar/overlay/cmdbuff_api.hpp"
+
+void kernel_main() {
+    const uint32_t trip = get_arg(args::trip);
+    const uint32_t scratch = get_arg(args::scratch);
+
+#if defined(ERRATA_AIHWE_6388_INLINE_WRITE_BYTE_ENABLE)
+    noc_inline_dw_write(get_noc_addr(scratch), 0xA5A5A5A5, trip ? 0x3 : 0xF);
+    noc_async_write_barrier();
+#else
+#error "watcher_quasar_errata.cpp: no ERRATA_* define selected"
+#endif
+}
