@@ -33,7 +33,6 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
     SHARED_ROLES,
     SP_AXIS,
     TP_AXIS,
-    build_two_bank_sparse_sdpa_perf_case,
     two_bank_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_moe_impl
@@ -212,13 +211,13 @@ def _setup(request, layer, data):
 @pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
-def test_glm54_two_bank_transformer_block_first_full_and_shared_perf(request, mesh_device, device_params, layer, data):
+def test_glm54_two_bank_transformer_block_first_full_and_shared_perf(
+    request, mesh_device, device_params, make_two_bank_case, layer, data
+):
     """Time the first full TransformerBlock and its shared successor with and without a pre-send."""
     real_data = _setup(request, layer, data)
     prior = REAL_DATA_CASES[data]
-    case = build_two_bank_sparse_sdpa_perf_case(
-        request,
-        mesh_device,
+    case = make_two_bank_case(
         prior,
         real_data=real_data,
         groups=((real_data.layer, real_data.layer + 1, real_data.layer + 2),),
@@ -246,14 +245,14 @@ def test_glm54_two_bank_transformer_block_first_full_and_shared_perf(request, me
 @pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
-def test_glm54_two_bank_transformer_block_full_perf(request, mesh_device, device_params, layer, data):
+def test_glm54_two_bank_transformer_block_full_perf(
+    request, mesh_device, device_params, make_two_bank_case, layer, data
+):
     """Run the L58 group during setup, then time the next full TransformerBlock."""
     real_data = _setup(request, layer, data)
     first_data = real_data_for(CAPTURE_MODEL, "L58-median")
     prior = REAL_DATA_CASES[data]
-    case = build_two_bank_sparse_sdpa_perf_case(
-        request,
-        mesh_device,
+    case = make_two_bank_case(
         prior,
         real_data=first_data,
         second_real_data=real_data,

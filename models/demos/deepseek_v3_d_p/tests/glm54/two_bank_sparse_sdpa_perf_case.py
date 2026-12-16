@@ -568,14 +568,14 @@ class TwoBankSparseSdpaPerfCase:
             built.append(was_built)
             return joint, was_built
 
-        mla._kv_send, index.joint_for = recording_send, recording_joint_for
-        try:
-            with patch.object(index, "start_chunk", wraps=index.start_chunk) as start_chunk:
-                free(step())
-            ttnn.synchronize_device(self.mesh)
-            assert start_chunk.call_count == int(role == "first_full"), f"{role}: {start_chunk.call_count} chunk starts"
-        finally:
-            del mla._kv_send, index.joint_for
+        with (
+            patch.object(mla, "_kv_send", recording_send),
+            patch.object(index, "joint_for", recording_joint_for),
+            patch.object(index, "start_chunk", wraps=index.start_chunk) as start_chunk,
+        ):
+            free(step())
+        ttnn.synchronize_device(self.mesh)
+        assert start_chunk.call_count == int(role == "first_full"), f"{role}: {start_chunk.call_count} chunk starts"
         print(f"production path {role} (layer {layer}): sends {parts}, joint list built {built}")
         assert (parts, built) == want, f"{role}: got {(parts, built)}, expected {want}"
 
@@ -592,13 +592,6 @@ class TwoBankSparseSdpaPerfCase:
         self.mla_by_layer.clear()
         self.transformer_blocks.clear()
         gc.collect()
-
-
-def build_two_bank_sparse_sdpa_perf_case(request, mesh_device, prior: int, **kwargs) -> TwoBankSparseSdpaPerfCase:
-    """Build a case and release its tensors at test teardown, including on failure."""
-    case = TwoBankSparseSdpaPerfCase(mesh_device, prior, **kwargs)
-    request.addfinalizer(case.free)
-    return case
 
 
 def two_bank_mesh_params():

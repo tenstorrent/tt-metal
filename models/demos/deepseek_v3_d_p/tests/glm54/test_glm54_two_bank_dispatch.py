@@ -11,6 +11,8 @@ Full-grid attention must match bit for bit. Overlapping attention with a pre-sen
 changes the core count and reduction order, so that case uses the pre-send tolerance.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from loguru import logger
@@ -20,7 +22,6 @@ from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check  # noqa: E402
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
     LOOP_LAYERS,
-    build_two_bank_sparse_sdpa_perf_case,
     two_bank_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
@@ -56,14 +57,9 @@ def _attention_outputs(case, presend: bool):
             recorded[_layer] = [q_copy, ttnn.clone(out, memory_config=ttnn.DRAM_MEMORY_CONFIG)]
             return out
 
-        mla._finish_sparse_chunked_attn = wrapper
-    try:
-        for layer in LOOP_LAYERS:
+        with patch.object(mla, "_finish_sparse_chunked_attn", wrapper):
             free(case.forward(layer, presend=presend))
-        ttnn.synchronize_device(case.mesh)
-    finally:
-        for layer in LOOP_LAYERS:
-            del case.mla_by_layer[layer]._finish_sparse_chunked_attn
+    ttnn.synchronize_device(case.mesh)
     return recorded
 
 
@@ -84,10 +80,8 @@ def _dense_reference(case, layer, q_copy):
 @pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("presend", [False, True], ids=["inline", "presend"])
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
-def test_glm54_two_bank_dispatch_matches_dense_gather(request, mesh_device, device_params, layer, presend):
-    case = build_two_bank_sparse_sdpa_perf_case(
-        request, mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,)
-    )
+def test_glm54_two_bank_dispatch_matches_dense_gather(make_two_bank_case, mesh_device, device_params, layer, presend):
+    case = make_two_bank_case(GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,))
     recorded = _attention_outputs(case, presend)
     failures = []
     refs = {}
@@ -150,7 +144,7 @@ DISPATCH_CEILINGS_US = {
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
-def test_glm54_two_bank_dispatch_perf(request, mesh_device, device_params, layer):
+def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_params, layer):
     """Time the six dispatch steps as mean host time per traced replay.
 
     The joint list has 128 window entries and 2,048 top-k entries. Its width
@@ -160,9 +154,7 @@ def test_glm54_two_bank_dispatch_perf(request, mesh_device, device_params, layer
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
     require_high_power("GLM-5.4 two-bank dispatch perf")
-    case = build_two_bank_sparse_sdpa_perf_case(
-        request, mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,)
-    )
+    case = make_two_bank_case(GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,))
     first = LOOP_LAYERS[0]
     free(case.forward(first))  # Build the joint list and record dispatches.
     ttnn.synchronize_device(mesh_device)
