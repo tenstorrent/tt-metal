@@ -34,9 +34,9 @@ metal2::ProgramRunArgs tensor_run_args(const Tensor& input, const Tensor& output
     return run_args;
 }
 
-// Returns each core's row range and, for tiled input, its block count. A block
-// is a row of input tiles for tiled input and one input row (stick) for
-// row-major input.
+// Returns the run args of every core: its row range and, for tiled input, its
+// block count. A block is a row of input tiles for tiled input and one input
+// row (stick) for row-major input.
 metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& output) {
     const metal2::KernelSpecName READER{"reader"};
     const metal2::KernelSpecName WRITER{"writer"};
