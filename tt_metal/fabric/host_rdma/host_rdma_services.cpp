@@ -35,11 +35,13 @@ static_assert(HostRdmaChipService::FLOWS == host_rdma::FLOWS_PER_DOMAIN);
 
 std::string node_name(const FabricNodeId& node) { return fmt::format("{}:{}", *node.mesh_id, node.chip_id); }
 
-// Every fabric node the control plane knows, local or not.
+// Every fabric node of the mesh graph: this rank's meshes and its peers' (get_user_physical_mesh_ids covers only the
+// meshes this rank holds, which would leave a pipeline's other stages unreachable).
 std::vector<FabricNodeId> all_nodes(const tt::tt_fabric::ControlPlane& control_plane) {
     std::vector<FabricNodeId> nodes;
-    for (const auto mesh : control_plane.get_user_physical_mesh_ids()) {
-        const auto chips_in_mesh = control_plane.get_physical_mesh_shape(mesh).mesh_size();
+    const auto& mesh_graph = control_plane.get_mesh_graph();
+    for (const auto mesh : mesh_graph.get_mesh_ids()) {
+        const auto chips_in_mesh = mesh_graph.get_mesh_shape(mesh).mesh_size();
         for (uint32_t chip = 0; chip < chips_in_mesh; ++chip) {
             nodes.emplace_back(mesh, chip);
         }
