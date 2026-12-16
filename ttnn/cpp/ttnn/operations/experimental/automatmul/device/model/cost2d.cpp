@@ -4784,7 +4784,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     //    unless WFLUSH.
                     auto price_l1 = [&](bool v_in, bool v_split, bool v_tt2, bool v_wf) -> double {
                         const double lat = C::L_PAGE_L1 * fk;
-                        const double fw = double(noc::flits(double(w_tb))), fa = double(noc::flits(atb));
+                        const double fw = double(noc::flits(double(w_tb)));
                         const double fo = noc::wr_flits(ocb);
                         const double nreq = double(ibw * pcn), nin0 = double(Mt * ibw);
                         const double in0_l1 = !io.din ? std::max(C::C_ISS0_BLK + nin0 * C::C_PG_L1, nin0 * atb / RD1_L1_B_CLK)
