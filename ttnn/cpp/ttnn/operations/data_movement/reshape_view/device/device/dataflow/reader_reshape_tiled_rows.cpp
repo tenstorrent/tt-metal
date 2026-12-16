@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Reader of the tiled reshape that keeps the last dim (reshape_tiled_rows.hpp).
-// It pushes the input tiles the runs need, once per change, in the writer's order.
+// Reader for the tiled reshape that keeps the last dim (see
+// reshape_tiled_rows.hpp). It reads the input tiles in the order the writer uses
+// them and pushes each one once, when the runs move on to a new input tile.
 
 #include <stdint.h>
 

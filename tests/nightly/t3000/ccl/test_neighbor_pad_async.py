@@ -556,8 +556,9 @@ def run_neighbor_pad_2d_sizes(mesh_device, sizes, pad, runtime_shape, persistent
 @pytest.mark.parametrize("persistent", [False, True], ids=["new_output", "persistent"])
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
 def test_neighbor_pad_async_2d_runtime_shape_one_program(mesh_device, pad, persistent, device_params):
-    # One program serves every H and W, and each output matches the golden. The
-    # input comes from from_torch on the host, so all counted entries are the op's.
+    # Every H and W must be served by the same program, and each call's output must
+    # match the golden output. The input is written with from_torch on the host, so
+    # every cache entry counted here comes from neighbor_pad_async.
     entries = run_neighbor_pad_2d_sizes(mesh_device, NEIGHBOR_PAD_2D_SIZES, pad, True, persistent)
     assert entries == [entries[0]] * len(entries), entries
 
@@ -573,8 +574,9 @@ def test_neighbor_pad_async_2d_without_runtime_shape_keeps_one_program_per_shape
 def run_neighbor_pad_flag_matches_per_shape(
     mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad, shape_free=True
 ):
-    # Each size runs with and without runtime_shape, and the outputs must match.
-    # Where the op is shape-free, flagged calls after the first size add no entry.
+    # Each size runs once with runtime_shape and once without, and the two outputs
+    # must be equal. Where the op can use one program for all sizes, the calls with
+    # runtime_shape must not add a cache entry after the first size.
     mesh_shape = tuple(mesh_device.shape)
     grid = mesh_device.compute_with_storage_grid_size()
     crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})

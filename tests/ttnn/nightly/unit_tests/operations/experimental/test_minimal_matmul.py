@@ -234,8 +234,9 @@ def test_linear_flat_cache_across_rows(device, K, N):
     logger.debug(f"program cache entries after the sweep: {entries}; PCC per (rows, N): {pcc_by_rows}")
 
 
-# A pinned grid orientation keeps one program for row counts on both sides of N;
-# unpinned, the grid transposes once M > N, which needs a second program.
+# With a pinned grid orientation, row counts below and above N share one
+# program. Without it, the op transposes the grid once M > N, which compiles a
+# second program.
 @pytest.mark.parametrize("transpose_core_grid", [None, False, True], ids=["default", "untransposed", "transposed"])
 def test_linear_pinned_orientation_across_rows(device, transpose_core_grid):
     torch.manual_seed(0)

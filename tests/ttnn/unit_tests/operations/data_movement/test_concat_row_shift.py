@@ -2,9 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# TILE concat along the rows with runtime_rows, for inputs whose rows aren't
-# whole tiles: bit-exact against torch, zero rows past the last input, and one
-# program for every row count at a fixed batch shape and width.
+# These tests run a tiled concat along the rows with runtime_rows, on inputs
+# whose row counts are not whole tiles. The result must match torch exactly, the
+# rows after the last input must be zero, and every row count with the same
+# batch shape and width must use one program.
 
 import pytest
 import torch

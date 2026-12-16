@@ -221,9 +221,10 @@ def test_typecast_row_major_chunked_program_cache_hit(device):
 
 
 def test_typecast_row_major_one_program_over_row_counts(device):
-    # With runtime_rows, every row count of the same row width shares one program
-    # from one row per core up, as in FLUX.2's image conversion at many sizes.
-    # The tensors stay alive so that each call gets new buffers.
+    # With runtime_rows, the row-major program takes the row count at run time, so
+    # every row count with the same row width shares one program, as long as each
+    # core gets at least one row. This matches FLUX.2's image conversion at many
+    # image sizes. The tensors are kept alive so that each call gets new buffers.
     grid = device.compute_with_storage_grid_size()
     device.cache_entries_counter.reset()
     kept = []
@@ -279,8 +280,9 @@ def test_typecast_row_major_without_runtime_rows_keeps_one_program_per_row_count
 @pytest.mark.parametrize("runtime_rows", [False, True])
 def test_typecast_row_major_padded_heights(device, runtime_rows):
     # Untilizing a height-sharded tiled tensor to DRAM keeps its padding rows
-    # (#63647). The work split counts logical rows, so two heights padded to the
-    # same 32 rows get separate programs.
+    # (#63647), and the typecast kernels skip those rows. The work split therefore
+    # counts only the logical rows, so two heights that pad to the same 32 rows still
+    # get separate programs.
     height_sharded = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         ttnn.BufferType.L1,

@@ -67,8 +67,9 @@ inline WelfordStats<std::uint16_t> unpad_welford_stats(const WelfordStats<std::u
 }
 
 /**
- * @brief Rounds a merge's float stats to bfloat16, first leaving out the image
- *        padding when the mesh scale is above 1 (see unpad_welford_stats).
+ * @brief Rounds the float statistics of a merge to bfloat16. When the mesh
+ *        scale is above 1, it first removes the image padding from them (see
+ *        unpad_welford_stats).
  */
 inline WelfordStats<std::uint16_t> finish_merged_stats(const WelfordStats<float>& merged, float mesh_scale) {
     if (mesh_scale > 1.0f) {
@@ -160,9 +161,11 @@ inline WelfordStats<float> combine_welford_stats(const float* means, const float
 }
 
 /**
- * @brief Combines equal-count bfloat16 subgroup stats into fp32 stats, with the
- *        sizes at run time (array_size >= 1). Always inlined, so constant sizes
- *        fold in.
+ * @brief Combines bfloat16 statistics of subgroups with equal counts into fp32
+ *        statistics. The number of subgroups and their size are given at run
+ *        time, and array_size must be at least 1. The function is always
+ *        inlined, so a caller with constant sizes, such as the template below,
+ *        gets them folded in at compile time.
  */
 template <std::uint32_t STRIDE, typename T>
 inline __attribute__((always_inline)) WelfordStats<float> combine_welford_stats_fp32(

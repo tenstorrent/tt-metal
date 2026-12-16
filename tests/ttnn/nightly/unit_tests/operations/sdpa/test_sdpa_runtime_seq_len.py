@@ -85,9 +85,12 @@ def _run(
     def q_buffer_factor(sq: int) -> int:
         return 2 if -(-b * nh * -(-sq // q_chunk) // num_cores) > 1 else 1
 
-    # The scale is a compile-time arg, so a random one makes the compute binary new:
-    # the first length must compile it, and no other length may add one. It comes
-    # from secrets because the tests seed random.
+    # The scale is a compile-time argument of the compute kernel. A random scale
+    # therefore gives a compute binary that no earlier run has built, so the first
+    # length must compile it and no later length may add another one. The scale is
+    # drawn with the secrets module, not the random module, because the test suite
+    # seeds the random module. A seeded random module would give the same scale in
+    # every run, and the check would then pass without testing anything.
     scale = d**-0.5 * (1 + secrets.randbits(20) / 2**24)
     before = _sdpa_kernel_builds()
     sdpa(*inputs(*lengths[0]), scale)

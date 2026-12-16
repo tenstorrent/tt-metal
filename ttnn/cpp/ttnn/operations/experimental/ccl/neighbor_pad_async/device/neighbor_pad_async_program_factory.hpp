@@ -15,8 +15,8 @@
 
 namespace ttnn::experimental::prim {
 
-// True when one program serves every size of the padded dims: runtime_shape, a
-// padded dim other than 0 and an interleaved output.
+// Returns true when one program can serve every size of the padded dims. This
+// needs runtime_shape, a padded dim other than 0 and an interleaved output.
 bool neighbor_pad_async_is_shape_free(const NeighborPadAsyncParams& args, const NeighborPadAsyncInputs& tensor_args);
 
 struct NeighborPadAsyncMeshWorkloadFactory {

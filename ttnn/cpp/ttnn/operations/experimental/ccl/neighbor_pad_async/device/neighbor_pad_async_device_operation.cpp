@@ -159,8 +159,11 @@ ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<NeighborPadAsyncDeviceOperation>, args, tensor_args);
     }
-    // The kernels take the sizes of the padded dims and the dims between as runtime
-    // args, so the hash leaves them out. logical_h stays in, through the attributes.
+    // The kernels take the sizes of the padded dims, and of the dims between them,
+    // as runtime args, so the hash leaves those sizes out. The dims before the
+    // padded dim and the row width stay in the hash, because they set the fabric
+    // cores' work split and the page size. logical_h also stays in, as one of the
+    // attributes.
     const auto& input = tensor_args.input_tensor;
     const auto& shape = input.padded_shape();
     uint32_t outer_dim_size = 1;

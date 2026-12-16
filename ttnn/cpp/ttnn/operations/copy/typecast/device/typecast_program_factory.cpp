@@ -179,8 +179,9 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    // One compute kernel serves both core groups, since the item count per core
-    // is a runtime arg. entries_per_page still compiles in a row-major width.
+    // Both core groups use the same compute kernel, because the number of items per
+    // core is a runtime arg. For a row-major tensor, the row width still reaches the
+    // compiled binaries through entries_per_page.
     const KernelSpec compute{
         .unique_id = COMPUTE,
         .source = kComputeSource,
