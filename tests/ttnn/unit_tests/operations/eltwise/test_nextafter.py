@@ -283,12 +283,65 @@ _DENORMAL_EDGES = {
 }
 
 
+# The same pins for Blackhole. Its SFPU returns 0 where Wormhole lands on +/-FLT_MIN for a denormal
+# in0 stepping toward a negative in1, and flushes denormal results.
+_DENORMAL_EDGES_BLACKHOLE = {
+    ttnn.float32: [
+        (0x007FFFFF, 0xBF800000, 0x00000000),
+        (0x007FFFFF, 0x80800000, 0x00000000),
+        (0x007FFFFF, 0x3F800000, 0x00800000),
+        (0x807FFFFF, 0xBF800000, 0x80800000),
+        (0x807FFFFF, 0x3F800000, 0x80000000),
+        (0x00000001, 0xBF800000, 0x00000000),
+        (0x00000000, 0x007FFFFF, 0x00000000),
+        (0x00000000, 0x807FFFFF, 0x80000000),
+        (0x80000000, 0x007FFFFF, 0x00000000),
+        (0x80000000, 0x807FFFFF, 0x80000000),
+        (0x00000000, 0x80000001, 0x80000000),
+        (0x80000000, 0x00000001, 0x00000000),
+        (0x00000001, 0x80000001, 0x00000000),
+        (0x80000001, 0x00000001, 0x80000000),
+        (0x007FFFFF, 0x00000000, 0x00000000),
+        (0x00800000, 0x00000000, 0x00000000),
+        (0x00800000, 0x3F800000, 0x00800001),
+        (0x00800000, 0xBF800000, 0x00000000),
+        (0x80800000, 0x00000000, 0x80000000),
+        (0x80800000, 0x3F800000, 0x80000000),
+        (0x80800000, 0xBF800000, 0x80800001),
+        (0x00800001, 0x00000000, 0x00800000),
+        (0x007FFFFF, 0x007FFFFE, 0x00000000),
+    ],
+    ttnn.bfloat16: [
+        (0x007F0000, 0xBF800000, 0x00000000),
+        (0x007F0000, 0x80800000, 0x00000000),
+        (0x007F0000, 0x3F800000, 0x00000000),
+        (0x807F0000, 0xBF800000, 0x00000000),
+        (0x807F0000, 0x3F800000, 0x00000000),
+        (0x00010000, 0xBF800000, 0x00000000),
+        (0x00000000, 0x007F0000, 0x00000000),
+        (0x00000000, 0x807F0000, 0x00000000),
+        (0x007F0000, 0x00000000, 0x00000000),
+        (0x00800000, 0x00000000, 0x00000000),
+        (0x00800000, 0x3F800000, 0x00810000),
+        (0x00800000, 0xBF800000, 0x00000000),
+        (0x80800000, 0x00000000, 0x00000000),
+        (0x80800000, 0x3F800000, 0x00000000),
+        (0x80800000, 0xBF800000, 0x80810000),
+        (0x00010000, 0x80010000, 0x00000000),
+    ],
+}
+
+
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
 def test_nextafter_denormal_edges(device, dtype):
-    """Pins the Wormhole results for denormal and zero operands, which the other tests filter out."""
-    if not ttnn.device.is_wormhole_b0(device):
-        pytest.skip("_DENORMAL_EDGES holds Wormhole bit patterns; other archs run a different kernel")
-    in0, in1, expected = (list(col) for col in zip(*_DENORMAL_EDGES[dtype]))
+    """Pins the results for denormal and zero operands, which the other tests filter out."""
+    if ttnn.device.is_wormhole_b0(device):
+        edges = _DENORMAL_EDGES
+    elif ttnn.device.is_blackhole(device):
+        edges = _DENORMAL_EDGES_BLACKHOLE
+    else:
+        pytest.skip("_DENORMAL_EDGES holds Wormhole and Blackhole bit patterns; other archs run a different kernel")
+    in0, in1, expected = (list(col) for col in zip(*edges[dtype]))
     n = len(in0)
     torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
     a = torch.cat([_from_bits(in0), torch.ones(1024 - n)]).reshape(1, 1, 32, 32).to(torch_dtype)
