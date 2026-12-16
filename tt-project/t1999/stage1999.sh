@@ -29,7 +29,7 @@ room() {  # room <bytes the copy adds>
   [ $left -ge 205 ] || { say "STOP disk rule: the copy would leave $left GiB, under 205"; exit 4; }
 }
 boxcpu() {  # a CPU-only command on the box: the shared cpu lock only to start, 5 minutes at most; then no lock, nice 19
-  ttp lock --cpu $BOX --timeout 300 -- $SSH $BOX "$1"; local rc=$?
+  ttp lock --cpu --timeout 300 $BOX -- $SSH $BOX "$1"; local rc=$?
   if [ $rc = 75 ]; then say "cpu lock not given within 5 min: running without it at nice 19"; $SSH $BOX "$1"; rc=$?; fi
   return $rc
 }
