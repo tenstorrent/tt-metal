@@ -17,22 +17,30 @@ aggressive a_res=1.0, isolating the projection-matmul variable from the mHC math
 Sinkhorn's own robustness to large logits is covered by the op's nightly test.
 """
 
+import json
+import os
+from pathlib import Path
+
 import pytest
 import torch
 import torch.nn.functional as F
 from loguru import logger
+from safetensors import safe_open
 
 import ttnn
 from models.common.utility_functions import comp_pcc
+from models.demos.deepseek_v3.utils.test_utils import load_state_dict
 from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import (
     MHCConfig,
     MHCHead,
     MHCWrap,
     mhc_expand,
+    parametrize,
     sinkhorn_knopp,
 )
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCHead, TtMHCWrap
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand as tt_mhc_expand
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -364,3 +372,75 @@ def test_mhc_wrap_real_sublayer(device, T, f_kind):
     ref_out = _ref_wrap(cfg, fn, base, scale)(x, ref_f)
     d_out = ttnn.to_torch(TtMHCWrap(device, cfg, fn, base, scale)(_up_x(device, x), dev_f))
     _check(f"wrap-real[{f_kind}] T={T}", ref_out, d_out)
+
+
+def _v41_check(name, expected, actual):
+    assert_accurate(
+        expected.reshape(1, 1, expected.shape[0], -1),
+        ttnn.to_torch(actual),
+        name=name,
+        pcc_threshold=PCC,
+        nrmse_threshold=0.03,
+    )
+
+
+def test_v41_pre_handoff(device, expect_error):
+    """Current pre goes to the next sublayer. comb[input, output] mixes the original streams."""
+    cfg = MHCConfig(dim=5120, norm_eps=1e-20)
+    g = torch.Generator().manual_seed(41)
+    # Small inputs distinguish Flash's RMS epsilon from the V4 Pro default.
+    x = torch.randn(32, cfg.n, cfg.dim, generator=g) * 1e-4
+    pre = torch.rand(32, cfg.n, generator=g)
+    streams, carry = _up_x(device, x[None]), _up(device, pre[None, None])
+    for step, seed in (("attn", 10), ("ffn", 20)):
+        fn, base, scale = _params(cfg, 0.1, seed)
+        wrap = TtMHCWrap(device, cfg, fn, base, scale)
+        flat = x.flatten(1)
+        logits = F.linear(F.rms_norm(flat, (flat.shape[-1],), eps=cfg.norm_eps), fn)
+        next_pre, post, comb = parametrize(logits, scale, base, cfg)
+        collapsed = torch.einsum("ti,tih->th", pre, x)
+        x = torch.einsum("tij,tih->tjh", comb, x) + post.unsqueeze(-1) * collapsed.unsqueeze(1)
+        pre = next_pre
+        for name, ref, got in zip(("pre", "post", "comb"), (pre, post, comb), wrap.hc_mixes(streams)):
+            _v41_check(f"{step}.{name}", ref, got)
+        streams, carry = wrap.forward_with_pre(streams, carry, lambda h: h)
+        _v41_check(f"{step}.streams", x, streams)
+        _v41_check(f"{step}.carry", pre, carry)
+    with expect_error(ValueError, "one pre coefficient"):
+        wrap.forward_with_pre(streams, streams, lambda h: h)
+
+
+def test_v41_checkpoint_handoff(device):
+    """Replay a native FP32 layer-1 dump from Frozen, substituting only the attention/MLP outputs."""
+    if not os.getenv("DSV41_GOLDEN_CHUNK"):
+        pytest.skip("Set DSV41_GOLDEN_CHUNK to a native chunk directory and DSV41_HF to the checkpoint")
+    hf = Path(os.environ["DSV41_HF"])
+    text = json.loads((hf / "config.json").read_text())["text_config"]
+    cfg = MHCConfig(
+        dim=text["hidden_size"],
+        n=text["hc_mult"],
+        sinkhorn_iters=text["hc_sinkhorn_iters"],
+        eps=text["hc_eps"],
+        norm_eps=text["rms_norm_eps"],
+    )
+    weights = load_state_dict(hf, "layers.1")
+    with safe_open(Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_01.safetensors", framework="pt") as taps:
+
+        def rows(key):
+            return taps.get_slice(key)[:32].float()
+
+        x, pre = rows("x").split([cfg.n * cfg.dim, cfg.n], dim=-1)
+        streams, carry = _up(device, x[None, None]), _up(device, pre[None, None])
+        for step, output, residual in (("attn", "attn_out", "h_mid"), ("ffn", "mlp_out", "out")):
+            wrap = TtMHCWrap(device, cfg, *(weights[f"hc_{step}_{k}"] for k in ("fn", "base", "scale")))
+            mixes = rows(f"{step}_hc").split([cfg.n, cfg.n, cfg.n**2], dim=-1)
+            for name, ref, got in zip(("pre", "post", "comb"), mixes, wrap.hc_mixes(streams)):
+                _v41_check(f"{step}.{name}", ref, got)
+
+            def sublayer(h):
+                _v41_check(f"{step}.collapse", rows(f"{step}_in"), h)
+                return _up(device, rows(output)[None, None])
+
+            streams, carry = wrap.forward_with_pre(streams, carry, sublayer)
+            _v41_check(f"{step}.streams", rows(residual)[:, : cfg.n * cfg.dim], streams)
+            _v41_check(f"{step}.carry", mixes[0], carry)

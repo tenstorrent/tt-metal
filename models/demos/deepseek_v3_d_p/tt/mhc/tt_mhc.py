@@ -27,6 +27,8 @@ ttnn sublayer takes, so F needs no reshape to contract over the sequence.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 
 import ttnn
@@ -274,6 +276,20 @@ class TtMHCWrap(LightweightModule):
         """
         pre, post, comb = self.hc_mixes(x)
         return self._collapse(x, pre), post, comb
+
+    def forward_with_pre(
+        self, x: ttnn.Tensor, pre: ttnn.Tensor, sublayer: Callable[[ttnn.Tensor], ttnn.Tensor]
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """DeepSeek V4.1 uses the preceding sublayer's pre [1,1,T,n] for this collapse.
+
+        Return the updated packed streams and the pre coefficients for the next
+        sublayer (attention to FFN, FFN to the next layer). All tensors are fp32.
+        """
+        if tuple(pre.shape) != (1, 1, x.shape[-2], self.n):
+            raise ValueError(f"Expected one pre coefficient per token and stream, got {pre.shape}")
+        next_pre, post, comb = self.hc_mixes(x)
+        h = sublayer(self._collapse(x, pre))
+        return self.hc_post(h, x, post, comb), next_pre
 
     def hc_post(self, x, residual, post, comb):
         """x: F's output [1,1,T,C]; residual: [1,1,T,n*C] -> [1,1,T,n*C].
