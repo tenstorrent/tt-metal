@@ -65,10 +65,8 @@ sfpi_inline sfpi::vFloat _sfpu_binary_fmod_(sfpi::vFloat a, sfpi::vFloat b) {
     v_if(a == b) { result = sfpi::vFloat(0.0f); }
     v_endif;
 
-    // fmod takes the sign of a. SFPMUL rather than copysgn: it is a MAD with a +0 addend, so a
-    // zero result is always +0 (the sign of a zero result is not preserved, also for a = -0).
-    // Placed after the a == b override so that a dies here and the sign copy needs no register move.
-    result = result * sfpi::copysgn(sfpi::vFloat(1.0f), a);
+    // fmod takes the sign of a, including a zero result (fmod(-0, b) = -0).
+    result = sfpi::copysgn(result, a);
 
     // Handle division by zero - return NaN
     v_if(b == sfpi::vFloat(0.0f)) { result = sfpi::vFloat(std::numeric_limits<float>::quiet_NaN()); }

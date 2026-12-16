@@ -3396,7 +3396,7 @@ _FMOD_IEEE_CASES = {
         (3.0, 1.0),
         (-3.0, 1.0),
     ],
-    # -0.0 and +0.0 dividends; zero results by value
+    # -0.0 and +0.0 dividends; zero results keep the sign of a
     "zero_dividend": [
         (a, b) for a in (0.0, -0.0) for b in (2.0, -2.0, 0.5, 7.25, 1e30, -1e30)
     ],
@@ -3415,9 +3415,10 @@ _FMOD_IEEE_CASES = {
 }
 
 # Characterization, not a spec: these pin the current non-IEEE results as a regression tripwire, and the listed
-# behaviors are accepted, not endorsed. a == b gives 0 for inf/inf, NaN/NaN and -0/-0 (0/0 is NaN), a NaN operand or
+# behaviors are accepted, not endorsed. a == b gives a zero with the sign of a for inf/inf, NaN/NaN and -0/-0 (0/0 is NaN), a NaN operand or
 # a zero divisor with a != b gives NaN, a finite a over an infinite b gives NaN (torch gives a), and quotients above
-# about 2^22 lose the remainder. Each entry is (a bits, b bits, result bits); NaN matches any NaN, zero any zero.
+# about 2^22 lose the remainder. Each entry is (a bits, b bits, result bits); NaN matches any NaN, zero sign is
+# compared. The result takes the sign of a (copysgn), also for the wrong magnitudes of large quotients and for a == b.
 _FMOD_PINNED_CASES = {
     "zero_divisor": [
         (0x3F800000, 0x00000000, 0x7FC00000),
@@ -3429,7 +3430,7 @@ _FMOD_PINNED_CASES = {
         (0x00000000, 0x00000000, 0x7FC00000),
         (0x00000000, 0x80000000, 0x7FC00000),
         (0x80000000, 0x00000000, 0x7FC00000),
-        (0x80000000, 0x80000000, 0x00000000),
+        (0x80000000, 0x80000000, 0x80000000),
     ],
     "inf_dividend": [
         (0x7F800000, 0x40000000, 0x7FC00000),
@@ -3441,7 +3442,7 @@ _FMOD_PINNED_CASES = {
         (0xFF800000, 0xC0000000, 0x7FC00000),
         (0xFF800000, 0x3F000000, 0x7FC00000),
         (0xFF800000, 0x7F800000, 0x7FC00000),
-        (0xFF800000, 0xFF800000, 0x00000000),
+        (0xFF800000, 0xFF800000, 0x80000000),
     ],
     "inf_divisor": [
         (0x40B00000, 0x7F800000, 0x7FC00000),
@@ -3477,12 +3478,12 @@ _FMOD_PINNED_CASES = {
         (0x4A800002, 0x3F800000, 0x00000000),
         (0x4B000001, 0x3F800000, 0x00000000),
         (0x4B800001, 0x3F800000, 0x00000000),
-        (0xCA800002, 0x3F800000, 0x00000000),
-        (0x501502F9, 0x40400000, 0xC3FD0000),
-        (0xD01502F9, 0x40400000, 0x43FD0000),
-        (0x60AD78EC, 0x40E00000, 0xD4000000),
-        (0x7F61B1E6, 0x3F8CCCCD, 0xF3200000),
-        (0x7F61B1E6, 0x012355E6, 0xFF800000),
+        (0xCA800002, 0x3F800000, 0x80000000),
+        (0x501502F9, 0x40400000, 0x43FD0000),
+        (0xD01502F9, 0x40400000, 0xC3FD0000),
+        (0x60AD78EC, 0x40E00000, 0x54000000),
+        (0x7F61B1E6, 0x3F8CCCCD, 0x73200000),
+        (0x7F61B1E6, 0x012355E6, 0x7F800000),
         (0x4B400001, 0x40400000, 0x3F800000),
     ],
     "extreme_normals": [
@@ -3515,11 +3516,10 @@ def _fmod_edge_run(pairs):
     )
 
 
-def _fmod_same_by_value(got, want):
-    # Zeros and NaNs match by value: the kernel does not preserve the sign of a zero result and the NaN payload is unspecified.
+def _fmod_same_bits_or_nan(got, want):
+    # Bit-exact, zero sign included; NaNs match any NaN (the payload is unspecified).
     both_nan = torch.isnan(got) & torch.isnan(want)
-    both_zero = (got == 0) & (want == 0)
-    return (fp32_bits_as_int32(got) == fp32_bits_as_int32(want)) | both_nan | both_zero
+    return (fp32_bits_as_int32(got) == fp32_bits_as_int32(want)) | both_nan
 
 
 def _fmod_report(name, a, b, got, want, same):
@@ -3534,11 +3534,14 @@ def _fmod_report(name, a, b, got, want, same):
 @skip_for_wormhole
 @pytest.mark.parametrize("case", list(_FMOD_IEEE_CASES))
 def test_eltwise_binary_sfpu_fmod_edges(case):
-    # Against torch.fmod, subnormal operands read as zero, zeros and NaNs compared by value.
+    # Against torch.fmod, subnormal operands read as zero, zero sign compared, NaNs by value.
     a, b, got = _fmod_edge_run(_FMOD_IEEE_CASES[case])
-    a, b = (torch.where(x.abs() < _FMOD_TINY, torch.zeros_like(x), x) for x in (a, b))
+    a, b = (
+        torch.where(x.abs() < _FMOD_TINY, torch.copysign(torch.zeros_like(x), x), x)
+        for x in (a, b)
+    )
     want = torch.fmod(a, b)
-    _fmod_report(case, a, b, got, want, _fmod_same_by_value(got, want))
+    _fmod_report(case, a, b, got, want, _fmod_same_bits_or_nan(got, want))
 
 
 @skip_for_quasar
@@ -3553,4 +3556,4 @@ def test_eltwise_binary_sfpu_fmod_edges_pinned(case):
         fp32_bits_as_int32(x).to(torch.int64) & 0xFFFFFFFF for x in (a, b)
     )
     want = _fp32_from_bits([expected[(int(x), int(y))] for x, y in zip(a_bits, b_bits)])
-    _fmod_report(case, a, b, got, want, _fmod_same_by_value(got, want))
+    _fmod_report(case, a, b, got, want, _fmod_same_bits_or_nan(got, want))
