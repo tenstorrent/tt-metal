@@ -107,7 +107,7 @@ result it has alone after a board reset. Set `TIMEOUT` for the whole set.
 - Each case opens its domain fresh. The two processes meet at the case's `start` step before either opens, so the
   peer's previous case has closed its domain, however it ended.
 - After opening and before the peer can act, each case checks every inter-domain port's control block (state DRAIN,
-  every other word 0) and every exit table (all 0); otherwise it fails with "the board was not clean".
+  every other word 0); otherwise it fails with "the board was not clean". Opening zeroes every exit table.
 - A case whose body ends early (fatal failure, exception, skip) writes `left`, naming its last step and why. The peer,
   waiting at a step of the same case, fails it with that message within one 50 ms poll.
 - A case always closes its domain. Work still enqueued is unblocked first: holds released, the domain's routers

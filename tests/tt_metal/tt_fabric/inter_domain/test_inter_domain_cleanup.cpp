@@ -172,6 +172,11 @@ public:
         std::ofstream(tmp) << text;
         fs::rename(tmp, out);
     }
+    // The text of `in`; empty when it cannot be read.
+    static std::string get(const fs::path& in) {
+        std::ifstream f(in);
+        return {std::istreambuf_iterator<char>(f), {}};
+    }
 
     [[noreturn]] void raise(const std::string& what) {
         raised = what;
@@ -190,11 +195,7 @@ public:
             for (const auto& gone : {file(peer, "left"), exit_file(peer)}) {
                 // a peer writes its steps before it leaves
                 if (fs::exists(gone) && !fs::exists(in)) {
-                    std::ifstream f(gone);
-                    raise(fmt::format(
-                        "domain {}: {}",
-                        id,
-                        std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>())));
+                    raise(fmt::format("domain {}: {}", id, get(gone)));
                 }
             }
             if (Clock::now() > deadline) {
@@ -203,10 +204,7 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }
-    std::string peer_text(const std::string& what) const {
-        std::ifstream in(file(peer, what));
-        return {std::istreambuf_iterator<char>(in), {}};
-    }
+    std::string peer_text(const std::string& what) const { return get(file(peer, what)); }
 
     // Throws, after the start step and before the peer can act, when the board is not at the baseline a fresh open
     // leaves (leftovers).
@@ -290,12 +288,9 @@ public:
     // control block zeroed before it starts (configure_fabric_cores) and then DRAIN as its state, RUN as each router's
     // command so no router stays paused (ControlPlane::write_routing_info_to_devices), sender-channel bookkeeping
     // zeroed, and each exit table zeroed by open. Worker L1 outside the exit tables keeps its contents: a test clears
-    // the regions it reads (clear_rx; start_senders zeroes the hooks it uses). Returns each departure from that
-    // baseline, empty when there is none.
+    // the regions it reads (clear_rx; start_senders zeroes the hooks it uses). Returns each control block's departure
+    // from that baseline, empty when there is none.
     std::string leftovers() const {
-        if (ports.empty()) {
-            return "";  // the test skips; without inter-domain fabric the exit tables cannot be read
-        }
         InterDomainRouterControl fresh{};
         fresh.state = InterDomainState::DRAIN;
         std::string out;
@@ -330,19 +325,6 @@ public:
                     c.peer_flag,
                     c.split_enabled,
                     c.disconnect_timeout_ms);
-            }
-        }
-        for (const auto& [asic, handler] : handler_of) {
-            const auto t = get_inter_domain_exit_table(*mesh, handler);
-            const InterDomainExitTable zero{};
-            if (std::memcmp(&t, &zero, sizeof(t)) != 0) {
-                out += fmt::format(
-                    "\n  chip {} exit table: accepted {}, rejected {}, first entry domain {} exit {:#x} (fresh: all 0)",
-                    asic,
-                    t.accepted,
-                    t.rejected,
-                    t.entries[0].domain_id,
-                    t.entries[0].exit);
             }
         }
         return out;
@@ -433,6 +415,15 @@ public:
             }
         }
         return std::nullopt;
+    }
+
+    // Every port's control block, in `ports` order.
+    std::vector<InterDomainRouterControl> controls() const {
+        std::vector<InterDomainRouterControl> out;
+        for (const auto& port : ports) {
+            out.push_back(get_inter_domain_control(port));
+        }
+        return out;
     }
 
     std::vector<uint64_t> peer_chips() const {
@@ -921,12 +912,18 @@ bool start(Domain& d) {
     }                                                                           \
     d.open();                                                                   \
     if (!d.single_process || d.mine.empty()) {                                  \
-        d.close();                                                              \
         GTEST_SKIP() << "needs one process per domain with a router";           \
     }
 
 bool same_block(const InterDomainRouterControl& a, const InterDomainRouterControl& b) {
     return std::memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+// Expects every port's control block as `was` holds it (Domain::controls).
+void expect_unchanged(const Domain& d, const std::vector<InterDomainRouterControl>& was) {
+    for (size_t i = 0; i < d.ports.size(); ++i) {
+        EXPECT_TRUE(same_block(was[i], get_inter_domain_control(d.ports[i]))) << d.ports[i].node;
+    }
 }
 
 template <typename F>
@@ -998,7 +995,6 @@ TEST(InterDomainCleanup, CleanupAfterReceiverHang) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     if (healthy_chips < 2) {
-        d.close();
         GTEST_SKIP() << "the healthy domain needs a chip besides the exit chip to send through a forwarding channel";
     }
     const auto cables = d.connect(1);
@@ -1042,14 +1038,9 @@ TEST(InterDomainCleanup, CleanupAfterReceiverHang) {
         EXPECT_EQ(landed + c.sender_drained_packets, sent)
             << "landed " << landed << ", dropped " << c.sender_drained_packets;
 
-        std::vector<InterDomainRouterControl> was;
-        for (const auto& port : d.ports) {
-            was.push_back(get_inter_domain_control(port));
-        }
+        const auto was = d.controls();
         EXPECT_TRUE(d.cleanup(d.peer).empty());
-        for (size_t i = 0; i < d.ports.size(); ++i) {
-            EXPECT_TRUE(same_block(was[i], get_inter_domain_control(d.ports[i]))) << d.ports[i].node;
-        }
+        expect_unchanged(d, was);
 
         const uint32_t late = d.start_senders(cable, 1);
         EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "senders into a router in DRAIN never finished";
@@ -1090,7 +1081,6 @@ TEST(InterDomainCleanup, ReconnectAfterStaleCredit) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     if (healthy_chips < 2) {
-        d.close();
         GTEST_SKIP() << "the healthy domain needs a chip besides the exit chip to send through a forwarding channel";
     }
     const auto cables = d.connect();
@@ -1155,7 +1145,6 @@ void sender_ignores_credit_counts(bool from_exit_chip) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     if (!from_exit_chip && healthy_chips < 2) {
-        d.close();
         GTEST_SKIP() << "the healthy domain needs a chip besides the exit chip to send through a forwarding channel";
     }
     const auto cables = d.connect(1);
@@ -1260,14 +1249,9 @@ TEST(InterDomainCleanup, CleanupUnknownPeer) {
         --unknown;
     }
     const auto expect_untouched = [&](uint32_t peer) {
-        std::vector<InterDomainRouterControl> was;
-        for (const auto& port : d.ports) {
-            was.push_back(get_inter_domain_control(port));
-        }
+        const auto was = d.controls();
         EXPECT_TRUE(d.cleanup(peer, false, std::chrono::seconds(3)).empty()) << "peer " << peer;
-        for (size_t i = 0; i < d.ports.size(); ++i) {
-            EXPECT_TRUE(same_block(was[i], get_inter_domain_control(d.ports[i]))) << d.ports[i].node;
-        }
+        expect_unchanged(d, was);
     };
     expect_untouched(unknown);
     expect_untouched(d.peer);
@@ -1281,18 +1265,13 @@ TEST(InterDomainCleanup, CleanupUnknownPeer) {
 TEST(InterDomainCleanup, CleanupRefusesASubmesh) {
     START_OR_SKIP(d);
     const auto cables = d.connect();
-    std::vector<InterDomainRouterControl> was;
-    for (const auto& port : d.ports) {
-        was.push_back(get_inter_domain_control(port));
-    }
+    const auto was = d.controls();
     const auto submesh =
         d.mesh->create_submesh(distributed::MeshShape(ttsl::SmallVector<uint32_t>(d.mesh->shape().dims(), 1)));
     EXPECT_THAT(
         error_of([&] { force_disconnect_inter_domain_peer(*submesh, d.peer); }),
         HasSubstr("needs a root mesh device, not a submesh"));
-    for (size_t i = 0; i < d.ports.size(); ++i) {
-        EXPECT_TRUE(same_block(was[i], get_inter_domain_control(d.ports[i]))) << d.ports[i].node;
-    }
+    expect_unchanged(d, was);
     d.step("checked");
     d.done(cables);
 }
@@ -1302,18 +1281,13 @@ TEST(InterDomainCleanup, CleanupAfterHealthyDisconnect) {
     const auto cables = d.connect();
     d.disconnect_all(cables);
     d.step("disconnected");
-    std::vector<InterDomainRouterControl> was;
-    for (const auto& port : d.ports) {
-        was.push_back(get_inter_domain_control(port));
-    }
+    const auto was = d.controls();
     for (size_t i : cables) {
         EXPECT_EQ(was[i].state, InterDomainState::DRAIN);
         EXPECT_EQ(was[i].peer_domain_id, d.peer);
     }
     EXPECT_TRUE(d.cleanup(d.peer).empty());
-    for (size_t i = 0; i < d.ports.size(); ++i) {
-        EXPECT_TRUE(same_block(was[i], get_inter_domain_control(d.ports[i]))) << d.ports[i].node;
-    }
+    expect_unchanged(d, was);
     d.done();
 }
 
@@ -1415,7 +1389,6 @@ TEST(InterDomainCleanup, CleanupStopsAtAStuckRouter) {
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     const auto cables = d.cables();
     if (healthy_chips < 2 || cables.size() < 2) {
-        d.close();
         GTEST_SKIP() << "needs a domain of more than one chip and more than one cable";
     }
     d.connect_all(cables);
@@ -1461,7 +1434,6 @@ TEST(InterDomainCleanup, CleanupConfirmsWithSenderMarkers) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     if (healthy_chips < 2) {
-        d.close();
         GTEST_SKIP() << "a domain of one chip confirms its wave with no marker";
     }
     const auto cables = d.connect();
@@ -1506,7 +1478,6 @@ TEST(InterDomainCleanup, CleanupWaveTimeout) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     if (healthy_chips < 2) {
-        d.close();
         GTEST_SKIP() << "a domain of one chip confirms its wave with no marker";
     }
     const auto cables = d.connect();
@@ -1557,7 +1528,6 @@ TEST(InterDomainCleanup, CleanupConfirmsSomeWaves) {
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     const auto cables = d.cables();
     if (healthy_chips < 2 || cables.size() < 2) {
-        d.close();
         GTEST_SKIP() << "needs a domain of more than one chip and more than one cable";
     }
     d.connect_all(cables);
@@ -1600,7 +1570,6 @@ TEST(InterDomainCleanup, CleanupCountsPacketsFromTheFailedDomain) {
     START_OR_SKIP(d);
     const size_t failed_chips = d.is_failed() ? d.my_rx.size() : d.peer_rx.size();
     if (failed_chips < 2) {
-        d.close();
         GTEST_SKIP() << "the failed domain needs a chip besides the exit chip to send through a forwarding channel";
     }
     const auto cables = d.connect();
@@ -1980,7 +1949,6 @@ TEST(InterDomainCleanup, DisconnectIgnoresAnOldSessionMarker) {
 TEST(InterDomainCleanup, ReconnectWhileThePeerStillSends) {
     START_OR_SKIP(d);
     if (d.my_rx.size() < 2 || d.peer_rx.size() < 2) {
-        d.close();
         GTEST_SKIP() << "each domain needs a chip besides the exit chip to send through a forwarding channel";
     }
     const auto cables = d.connect(1);
@@ -2072,7 +2040,6 @@ void resumes_a_blocked_worker(uint32_t rounds, bool every_chip) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     if (every_chip && healthy_chips < 2) {
-        d.close();
         GTEST_SKIP() << "the healthy domain needs a chip besides the exit chip to send through a forwarding channel";
     }
     const auto cables = d.cables();

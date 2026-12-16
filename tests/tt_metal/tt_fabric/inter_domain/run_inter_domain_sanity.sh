@@ -75,7 +75,7 @@ selected=$(awk '
     /^  [[:alnum:]_\/]+( |$)/ && suite !~ /^DISABLED_/ && $1 !~ /^DISABLED_/ { print suite $1 }
 ' <<< "$listing" | LC_ALL=C sort -u)
 # AllAtOnce reads each router's packet count, which routers keep only when built with bandwidth telemetry
-# (InterDomain cases only: other suites build their routers as they do run alone)
+# (InterDomain cases only: other suites build their routers as they do when run alone)
 if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && $'\n'$selected == *$'\n'InterDomain.* &&
       ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
     export TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH"
