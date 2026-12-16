@@ -187,8 +187,9 @@ def one(a, dest):
         if not same or not wav.is_file():
             run([CPU, "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", clip, "-vn", "-map", "0:a:0", "-c:a", "pcm_s16le", wav], 120)
     row = last_row(name)
-    if not same or old.get("reader") != mark["reader"] or row is None or not wav.is_file():
-        run(["bash", K / "stage-read2001.sh", name, rate, f"{name}={sound}"], 235)
+    local = os.environ.get("READ2001_LOCAL") == "1"  # yyz2-c31u02 has no route: the rows that need no recogniser, read here
+    if not same or old.get("reader") != mark["reader"] or row is None or not wav.is_file() or ("word_err" not in row and not local):
+        run(["bash", K / ("local-read2001.sh" if local else "stage-read2001.sh"), name, rate, f"{name}={sound}"], 235)
         log = (Q / "reads" / name / "read.log").read_text().splitlines()
         if not log or log[-1].strip() != "rc=0":
             raise RuntimeError(f"the reader did not end with rc=0: see {Q}/reads/{name}/read.log")
@@ -226,23 +227,28 @@ def rows_text(got, missing, failed, stamp):
          "authors' reference: none for this scene",
          f'spoken line ({len(LINE.split())} words): "{LINE}"',
          "Read by tt-project/t2001/read2001.py (task 1981's reader) on yyz2-c31u02 from the raw vocoder output (float, as rendered);",
+         "a clip whose word error says 'not read' was read by the same reader on the project host (blx04), where no speech recogniser runs;",
          "an mp4-only clip (Console) is read from its own sound track decoded to wav. Rows only, no ranking.",
          ""]
     w = max([len(g["a"]["name"]) for g in got] + [4]) + 2
-    L.append(f"{'clip':<{w}}{'side against mid, dB (speech frames)':<40}{'loudness':>9}{'peak':>8}{'clipped':>9}{'above 12 kHz':>14}{'word':>7}")
-    L.append(f"{'':<{w}}{'whole':>8}{'1-2 kHz':>9}{'2-4 kHz':>9}{'300-3400 Hz':>13} {'LUFS':>9}{'dBFS':>8}{'samples':>9}{'dB to whole':>14}{'error':>7}")
+    L.append(f"{'clip':<{w}}{'side against mid, dB (speech frames)':<40}{'loudness':>9}{'peak':>8}{'clipped':>9}{'above 12 kHz':>14}{'word':>9}")
+    L.append(f"{'':<{w}}{'whole':>8}{'1-2 kHz':>9}{'2-4 kHz':>9}{'300-3400 Hz':>13} {'LUFS':>9}{'dBFS':>8}{'samples':>9}{'dB to whole':>14}{'error':>9}")
     for g in got:
         r = g["row"]
         b = r.get("side_mid_band_db") or {}
         L.append(f"{g['a']['name']:<{w}}{num(r.get('side_mid_db')):>8}{num(b.get('1000-2000')):>9}{num(b.get('2000-4000')):>9}{num(b.get('300-3400')):>13} "
-                 f"{num(r.get('lufs')):>9}{num(r.get('peak_dbfs')):>8}{r.get('clipped', 'n/a'):>9}{num(r.get('above12k_whole_db')):>14}{num(r.get('word_err'), 3):>7}")
+                 f"{num(r.get('lufs')):>9}{num(r.get('peak_dbfs')):>8}{r.get('clipped', 'n/a'):>9}{num(r.get('above12k_whole_db')):>14}"
+                 f"{(num(r.get('word_err'), 3) if 'word_err' in r else 'not read'):>9}")
     L += ["", "per clip, more:"]
     for g in got:
         r = g["row"]
         L.append(f"  {g['a']['name']} (arm {g['a']['arm']}): {r.get('channels')} channel(s), {r.get('native_rate', r.get('rate'))} Hz, {r.get('dur_s')} s; "
                  f"side against mid over every sample {num(r.get('side_mid_all_db'))} dB; left/right correlation {num(r.get('lr_corr'), 4)}; "
                  f"level above 12 kHz against the voice band {num(r.get('above12k_db'))} dB")
-        L.append(f"    heard ({r.get('words')} words, mean word probability {num(r.get('word_prob'), 3)}): \"{r.get('text')}\"")
+        if "word_err" in r:
+            L.append(f"    heard ({r.get('words')} words, mean word probability {num(r.get('word_prob'), 3)}): \"{r.get('text')}\"")
+        else:
+            L.append("    words: not read (recogniser host unreachable); this clip's other rows were read on the project host with the same reader")
     L += ["",
           "how each row is read:",
           "  side against mid: power of side (L-R)/2 over power of mid (L+R)/2, in dB, on the frames with speech (within 25 dB of the loud",
@@ -347,7 +353,8 @@ def main():
         except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError, KeyError) as e:
             failed.append((a, f"{type(e).__name__}: {str(e)[:200]}"))
             print(f"deliver2001: {a['name']}: NOT delivered: {type(e).__name__}: {e}", flush=True)
-    stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    os.environ["TZ"] = "America/Los_Angeles"; time.tzset()
+    stamp = time.strftime("%Y-%m-%d %H:%M %Z")
     for n, text in (("ROWS.txt", rows_text(got, missing, failed, stamp)), ("INDEX.txt", index_text(got, missing, failed, stamp))):
         (dest / f".{n}.part").write_text(text)
         os.replace(dest / f".{n}.part", dest / n)

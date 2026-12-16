@@ -94,3 +94,31 @@ State at 12:50 PST 12-16 (run 8054).
   and name or remove the lane folder `/mnt/raid/smarton/fasth3-c21u08/t2001/`.
 - If run2001c.sh is used again: give the lane job a working directory where `models/` resolves to
   `/mnt/raid/smarton/fasth3-c21u08/t2001/trees/c3aa12b56948/models`.
+
+## State of 14:08 PST (run 8104)
+
+Coordinator's update of 13:55 PST acted on: do not wait for yyz2-c31u02 (no route since 13:37 PST; Quad's 13:55-22:30 PST),
+the wake probe waits on the Flash chain's rc alone, the four /tmp/t2001-*.txt files are now in the run folder 8104.
+
+- Console (g) delivered 13:59 PST, read on the project host: `local-read2001.sh` (the same read2001.py with `--asr none`
+  through fasth3-cpu), switched on in deliver2001.py by `READ2001_LOCAL=1`. Its row: side against mid -14.71 / -12.58 /
+  -12.41 / -15.51 dB (whole / 1-2 kHz / 2-4 kHz / voice band), -10.15 LUFS, peak -0.18 dBFS, 0 clipped, above 12 kHz
+  -31.82 dB; word error 'not read'. ROWS.txt says which clips were read where.
+- Check of the local reader: arm a's raw sound read here gives the numbers of the yyz2-c31u02 read (-16.67 LUFS, peak
+  -0.37, correlation 0.8481, above 12 kHz -36.66) and the same wav (sha256 9880239a39ab...). Test folder removed.
+- Seven of eight arms are in /home/smarton/relayer-momo/mallow/ (a-g). Flash (h): chain t2001-chain4 (pid 2016932, log
+  tt-project/state/runs/8054/t2001-chain4.log) is still refused at the submit, try 18 at 14:05 PST: "blx04 held by a
+  live stream" or "1 other FastH3 job(s) already run or wait there". yyz2-c21u08 has no route (checked 14:02 PST).
+- The steps after the chain are scripted: `finish2001.py`, the wait's on_pass_cmd. It needs the Flash clip
+  (out/fl/done-fl6-s42.json), runs deliver2001.py with READ2001_LOCAL=1, checks line h of ROWS.txt and the h block of
+  INDEX.txt (box blx04, commit c3aa12b56948, a broker job, keys), posts "ROWS mallow all" and the receipts of o1078 and
+  o1079 once (marker files finish.noted, finish.o1078, finish.o1079 in the data folder) and writes the `done` hand-off
+  with the chat message built from ROWS.txt. Anything not as expected: exit 1, a model run reads the tail.
+  `python3 -I -B tt-project/t2001/finish2001.py --dry` prints the message from the files as they are.
+
+Next step if a model run wakes: read the tail finish2001.py printed (no clip: see chain-steps.log and the job's log in
+out/fl/; a row or INDEX line off: fix arms.tsv or the file it names), then run finish2001.py again by hand with
+`TTP_RESULT=$TTP_RUN_DIR/result.json`.
+Left for the follow-up the hand-off names: word error of g and h (deliver2001.py without READ2001_LOCAL once
+yyz2-c31u02 answers, after 22:30 PST), and removing /mnt/raid/smarton/fasth3-c21u08/t2001/ and
+/mnt/raid/smarton/fasth3-t1735/t2001/ on the far boxes.
