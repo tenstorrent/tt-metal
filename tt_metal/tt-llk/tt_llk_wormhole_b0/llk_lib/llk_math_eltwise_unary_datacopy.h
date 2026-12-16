@@ -41,8 +41,8 @@ inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
 
 // An A2D copy into an FP32 Dst moves with MOVA2D when SrcA holds an 8-bit-exponent float. With SrcA read as TF32
 // (ALU_FORMAT_SPEC_REG_SrcA_override, set around the copy) MOVA2D writes each datum to Dst32b bit for bit, so -0.0,
-// NaN and subnormals survive; the ELWADD (0 + x) it replaces turns them into +0.0, inf and 0. FP16 keeps ELWADD:
-// its 5-bit exponent does not read as TF32.
+// NaN and subnormals survive, which an ELWADD (0 + x) would turn into +0.0, inf and 0. FP16 keeps ELWADD: its 5-bit
+// exponent does not read as TF32.
 inline bool eltwise_unary_a2d_fp32_uses_mova2d(const std::uint32_t dst_format)
 {
     if (dst_format == 255) // unset; it masks to Bfp2_b
@@ -273,9 +273,9 @@ inline void _llk_math_eltwise_unary_datacopy_(
             if (is_fp32_dest_acc_en && a2d_mop_is_fp32_mova2d)
             {
                 LLK_ASSERT(eltwise_unary_a2d_fp32_uses_mova2d(dst_format), "A2D datacopy dst_format differs from the format its init programmed");
-                // MOVA2D flushes -0.0 and subnormals while the Src zero flag is enabled, and a format reconfig after
-                // the init may have enabled it.
-                math::_configure_preserve_zero_flag_state_();
+                // MOVA2D flushes -0.0 and subnormals while the Src zero flag is enabled, so a format reconfig after the
+                // init must not leave the copy with a different flag than its init chose.
+                math::_configure_src_zero_flag_(math::copy_zero_flag_disable);
                 // The override is read when an FPU instruction enters the FPU: drain the instructions before the
                 // copy before setting it, and the copy before restoring the baseline (_llk_math_hw_configure_: no
                 // override, SrcA_val 0).

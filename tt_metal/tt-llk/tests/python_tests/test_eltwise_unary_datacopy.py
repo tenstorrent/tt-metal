@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
 )
 from helpers.data_format_inference import unpacks_to_dest
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
     DataCopyGolden,
@@ -16,6 +17,7 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
+    DestAccumulation,
     DestSync,
     PerfRunType,
     Tilize,
@@ -129,6 +131,22 @@ def get_datacopy_input_dimensions(dest_acc, tile_dimensions):
     ]
 
 
+# bf16 encodings an FP32 Dst must hold exactly: +-0, +-inf, +-NaN (without payload: the harness writes NaNs to L1
+# as the canonical qNaN), and the smallest and largest subnormals of both signs.
+BF16_SPECIAL_BITS = [
+    0x0000,
+    0x8000 - 0x10000,
+    0x7F80,
+    0xFF80 - 0x10000,
+    0x7FC0,
+    0xFFC0 - 0x10000,
+    0x0001,
+    0x007F,
+    0x8001 - 0x10000,
+    0x807F - 0x10000,
+]
+
+
 # Shared with perf_eltwise_unary_datacopy.py so the two sweeps stay aligned.
 DATACOPY_SWEEP = dict(
     formats=DATACOPY_FORMATS,
@@ -154,6 +172,7 @@ def _run_unary_datacopy_test(
     input_dimensions,
     *,
     quantize_golden_input: bool = False,
+    specials: bool = False,
     is_perf: bool = False,
     perf_report=None,
     run_types=None,
@@ -183,6 +202,11 @@ def _run_unary_datacopy_test(
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
     )
+    if specials:
+        src_A = src_A.clone()
+        src_A[: len(BF16_SPECIAL_BITS)] = torch.tensor(
+            BF16_SPECIAL_BITS, dtype=torch.int16
+        ).view(torch.bfloat16)
 
     if tilize == Tilize.No:
         generate_golden = get_golden_generator(DataCopyGolden)
@@ -265,6 +289,12 @@ def _run_unary_datacopy_test(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
+    if specials:
+        expected_bits = src_A.to(torch.float32).view(torch.int32)
+        assert torch.equal(
+            res_tensor.to(torch.float32).view(torch.int32), expected_bits
+        )
+        return
     assert passed_test(golden_tensor, res_tensor, formats.output_format)
 
 
@@ -296,4 +326,22 @@ def test_eltwise_unary_datacopy_sub_byte_bfp(
         tilize,
         input_dimensions,
         quantize_golden_input=True,
+    )
+
+
+@parametrize(
+    formats=[InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32)],
+    input_dimensions=[[32, 32], [64, 64]],
+)
+def test_eltwise_unary_datacopy_fp32_dest_keeps_special_values(
+    formats, input_dimensions
+):
+    """A bf16 copy into an FP32 Dst is exact: -0.0, inf, NaN and subnormals come out bit for bit."""
+    _run_unary_datacopy_test(
+        formats,
+        DestAccumulation.Yes,
+        [32, 32],
+        Tilize.No,
+        input_dimensions,
+        specials=True,
     )

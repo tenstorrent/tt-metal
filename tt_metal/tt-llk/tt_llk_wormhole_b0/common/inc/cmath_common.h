@@ -199,13 +199,17 @@ inline void _configure_preserve_zero_flag_state_()
 // flushed (zero-substituted) to produce a clean 0. Src format carries extra high bits, so mask to 0x1F.
 // preserve = false flushes float -0.0 and subnormals to +0.0 for callers that want them gone; UInt16 is
 // kept regardless, since zero-substitution would wipe every value with a zero low byte.
+// The value the last copy init chose; a copy that runs after a format reconfig re-applies it (see
+// _llk_math_eltwise_unary_datacopy_).
+static bool copy_zero_flag_disable = true;
+
 inline void _configure_copy_zero_flag_state_(const std::uint32_t src_dst_format, const bool preserve = true)
 {
     const std::uint32_t fmt = src_dst_format & 0x1F;
     // Wormhole fp8 is Lf8 (e5m2) only; Fp8_e4m3 is a Blackhole-only DataFormat.
-    const bool flush_fp8 = (fmt == static_cast<std::uint32_t>(DataFormat::Lf8));
-    _configure_src_zero_flag_<ZeroFlagAt::init_either>(
-        (preserve || fmt == static_cast<std::uint32_t>(DataFormat::UInt16)) && !flush_fp8); // copy_init: once or more in a kernel's init
+    const bool flush_fp8   = (fmt == static_cast<std::uint32_t>(DataFormat::Lf8));
+    copy_zero_flag_disable = (preserve || fmt == static_cast<std::uint32_t>(DataFormat::UInt16)) && !flush_fp8;
+    _configure_src_zero_flag_<ZeroFlagAt::init_either>(copy_zero_flag_disable); // copy_init: once or more in a kernel's init
 }
 
 // After a raw cfg write that bypassed the setter, mark the tracked value unknown so the next

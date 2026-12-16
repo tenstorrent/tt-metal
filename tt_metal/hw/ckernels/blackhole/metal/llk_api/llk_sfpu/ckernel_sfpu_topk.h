@@ -355,11 +355,14 @@ inline void _topk_stamp_tile_rank_range_(std::uint32_t dst_tile_index, std::uint
             } else {
                 TTI_SFPAND(0, p_sfpu::LREG14, p_sfpu::LREG0, 0);  // clear the stale tag field only
             }
-            // Zero exponent -> +0.0, so -0.0, +0.0 and the subnormals form one tie class: ((w << 1) >> 24) == 0
-            // exactly for those encodings (a 32-bit Dst holds a bf16 subnormal exactly; ELWADD used to flush it).
+            // -0.0 -> +0.0: (w << 1) == 0 exactly for the two zero encodings. A bf16 key (TAG_BITS == 16) also folds
+            // its subnormals, ((w << 1) >> 24) == 0, so they tie with zero as the 16-bit DEST engines' keys do; an fp32
+            // key with a narrow tag (the MoE gate's) keeps its subnormals.
             TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
             TTI_SFPSHFT(1, 0, p_sfpu::LREG1, 1);
-            TTI_SFPSHFT((-24) & 0xFFF, 0, p_sfpu::LREG1, 1);
+            if constexpr (TAG_BITS == 16) {
+                TTI_SFPSHFT((-24) & 0xFFF, 0, p_sfpu::LREG1, 1);
+            }
             TTI_SFPSETCC(0, p_sfpu::LREG1, 0, sfpi::SFPSETCC_MOD1_LREG_EQ0);
             TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0);  // zero lanes -> +0.0
             TOPK_SFPENCC_ALL_LANES_ON();
