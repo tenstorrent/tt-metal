@@ -8,9 +8,9 @@ The ranks of a save or load form a group: by default every rank of the current c
 launches, or this process's sub-context when tt-run splits the job), or the ranks the caller lists in ``ranks=``. A
 group of several ranks talks over an MPI communicator of its own, made from the current context on the group's first
 save or load and kept for the life of the process: a duplicate of the context's for every rank of it, or a sub-context
-of the listed ranks made with ``create_sub_context``, in which only they take part. No message of the coordinator can
-then be matched with any other traffic, except while a sub-context is made (see ``_transport``). A rank's position in
-its group is its ``rank`` here. The rules callers follow are in the package docstring.
+of the listed ranks made with ``create_sub_context`` under DCP's tag, in which only they take part. No message of the
+coordinator can then be matched with any other traffic. A rank's position in its group is its ``rank`` here. The
+rules callers follow are in the package docstring.
 
 Save and load each run as a fixed sequence of phases. A phase is one named step of local work that every rank reaches at
 the same point (collecting its live tensors, writing its shards or, on rank 0 alone, merging the ranks' plan parts),
@@ -270,8 +270,8 @@ class Group:
     def allgather(self, value: int) -> list[int]:
         if _FATAL is not None:
             raise CheckpointFatalError(
-                f"rank {self.rank}: an exchange between the ranks already failed in this process ({_FATAL}); no "
-                "further exchange is attempted"
+                f"rank {self.rank}{self.numbering}: an exchange between the ranks already failed in this process "
+                f"({_FATAL}); no further exchange is attempted"
             )
         try:
             return self.transport.allgather_int(int(value))
@@ -409,7 +409,8 @@ def current_group(ranks: Sequence[int] | None = None) -> Group:
     ``ranks`` that is not a valid list is refused before any message is sent, as a ``CheckpointError`` naming the
     check with the ``TypeError`` or ``ValueError`` as its cause, as an argument checked in a phase would be; so is a
     group of some ranks of the context where the launch cannot make its communicator (tagged sub-contexts need a job
-    launched by mpirun, prterun or tt-run), which every member finds alike. After a failed exchange (``_FATAL``) every
+    launched by mpirun, prterun or tt-run, and an MPI with ``MPI_Comm_create_from_group``), which every member finds
+    alike. After a failed exchange (``_FATAL``) every
     call raises ``CheckpointFatalError`` at once."""
     if _FATAL is not None:
         raise CheckpointFatalError(
@@ -421,8 +422,9 @@ def current_group(ranks: Sequence[int] | None = None) -> Group:
         if 1 < len(members) < size and not current_world().supports_tagged_sub_context():
             raise ValueError(
                 f"ranks {list(members)} lists {len(members)} of the {size} ranks of the current context, a group "
-                "whose communicator needs tagged sub-contexts, which this launch does not support (a job launched by "
-                "mpirun, prterun or tt-run does); here ranks= takes a single rank or every rank"
+                "whose communicator needs tagged sub-contexts, which this launch or MPI does not support (they need a "
+                "job launched by mpirun, prterun or tt-run, and an MPI with MPI_Comm_create_from_group); here ranks= "
+                "takes a single rank or every rank"
             )
     except (TypeError, ValueError) as err:
         raise CheckpointError(f"checking the arguments failed: {describe_error(err)}") from err

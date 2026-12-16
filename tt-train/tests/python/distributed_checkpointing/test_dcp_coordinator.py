@@ -823,7 +823,7 @@ def test_a_group_of_some_ranks_needs_tagged_sub_contexts(monkeypatch, expect_err
     with expect_error(
         CheckpointError,
         r"^checking the arguments failed: ValueError: ranks \[1, 2\] lists 2 of the 3 ranks of the current context, a "
-        r"group whose communicator needs tagged sub-contexts, which this launch does not support",
+        r"group whose communicator needs tagged sub-contexts, which this launch or MPI does not support",
     ) as raised:
         _coordinator.current_group([1, 2])
     assert type(raised.value.__cause__) is ValueError and made == []
