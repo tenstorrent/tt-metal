@@ -217,8 +217,39 @@ def test_create_qwen3_config_from_hf_and_patch_hf_config(expect_error):
     incomplete_llama3 = SimpleNamespace(
         **{**v4_default.__dict__, "rope_parameters": {"rope_type": "llama3", "factor": 8.0}}
     )
-    with expect_error(ValueError, "llama3 rope scaling requires 'factor' and 'original_max_position_embeddings'"):
+    with expect_error(ValueError, "requires positive 'factor' and positive int 'original_max_position_embeddings'"):
         create_qwen3_config_from_hf(incomplete_llama3, SEQ)
+
+    for bad_rp in (
+        {"rope_type": "llama3", "factor": 0.0, "original_max_position_embeddings": 8192},
+        {"rope_type": "llama3", "factor": False, "original_max_position_embeddings": 8192},
+        {"rope_type": "llama3", "factor": 8.0, "original_max_position_embeddings": 0},
+        {"rope_type": "llama3", "factor": float("nan"), "original_max_position_embeddings": 8192},
+    ):
+        with expect_error(ValueError, "requires positive 'factor'"):
+            create_qwen3_config_from_hf(SimpleNamespace(**{**v4_default.__dict__, "rope_parameters": bad_rp}), SEQ)
+
+    with expect_error(ValueError, "low_freq_factor < high_freq_factor"):
+        create_qwen3_config_from_hf(
+            SimpleNamespace(
+                **{
+                    **v4_default.__dict__,
+                    "rope_parameters": {
+                        "rope_type": "llama3",
+                        "factor": 8.0,
+                        "original_max_position_embeddings": 8192,
+                        "low_freq_factor": 4.0,
+                        "high_freq_factor": 2.0,
+                    },
+                }
+            ),
+            SEQ,
+        )
+
+    with expect_error(ValueError, "rope type '' is not supported"):
+        create_qwen3_config_from_hf(
+            SimpleNamespace(**{**v4_default.__dict__, "rope_parameters": {"rope_type": ""}}), SEQ
+        )
 
 
 def test_qwen3_shim_ranks_wrapper_dispatch_and_checkpoint_guards(tmp_path, monkeypatch, expect_error):

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device-free tests for PR 3's shared ``ttml.formats.hf`` additions: mapped buffers, ``check_parameter_coverage``,
+"""Device-free tests for shared ``ttml.formats.hf`` helpers: mapped buffers, ``check_parameter_coverage``,
 ``resolve_tied_name``, ``sync_rope_config(..., clear_scaling=True)``, and ``_export_dtype`` buffer widening."""
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def test_check_parameter_coverage_and_resolve_tied_name_validation(expect_error)
     with expect_error(RuntimeError, r"(?s)no rule feeds.*M/extra.*Update TestModel\.hf_spec"):
         check_parameter_coverage({"M/w", "M/extra"}, (rule,), model_name="TestModel")
 
-    # Input validation guards (PR 1/2/2b hardening parity)
+    # Input validation guards
     with expect_error(ValueError, "model_name must be a non-empty str"):
         check_parameter_coverage({"M/w"}, (rule,), model_name="")
     with expect_error(ValueError, "model_name must be a non-empty str"):
@@ -79,6 +79,12 @@ def test_check_parameter_coverage_and_resolve_tied_name_validation(expect_error)
         resolve_tied_name("M/", None)
     with expect_error(ValueError, "candidates must be non-empty"):
         resolve_tied_name("M", None, candidates=())
+    with expect_error(ValueError, "must not start or end with '/'"):
+        resolve_tied_name("M", None, candidates=("/fc/weight",))
+    with expect_error(TypeError, "names must be an iterable"):
+        resolve_tied_name("M", "prefix/M/tok_emb/weight_extra")
+    # One-shot iterator works without exhausting on candidate[0].
+    assert resolve_tied_name("M", iter(["M/tok_emb/weight"])) == "M/tok_emb/weight"
 
 
 def test_sync_rope_config_clear_scaling_and_dual_key_theta():
@@ -120,6 +126,55 @@ def test_sync_rope_config_clear_scaling_and_dual_key_theta():
     preserve = {"rope_scaling": {"type": "yarn", "factor": 40}, "rope_theta": 10000.0}
     sync_rope_config(SimpleNamespace(rope_theta=10000.0), preserve)
     assert preserve["rope_scaling"] == {"type": "yarn", "factor": 40}
+
+    # Preserved scaling with dual-key rope_parameters + rope_scaling or embedded rope_theta syncs theta cleanly.
+    preserve_dual = {
+        "rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0},
+        "rope_scaling": {"rope_type": "yarn", "factor": 4.0},
+    }
+    sync_rope_config(SimpleNamespace(rope_theta=500000.0), preserve_dual)
+    assert transformers.Qwen3Config(**preserve_dual).rope_parameters["rope_theta"] == 500000.0
+
+    # Llama3 dual-key & embedded-theta configs preserve updated rope_theta on transformers reload.
+    rs_llama3 = SimpleNamespace(
+        scaling_factor=8.0, high_freq_factor=4.0, low_freq_factor=1.0, original_context_length=8192
+    )
+    llama3_dual = {
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        "rope_scaling": {"rope_type": "default"},
+    }
+    sync_rope_config(SimpleNamespace(rope_theta=500000.0, rope_scaling=rs_llama3), llama3_dual)
+    assert transformers.Qwen3Config(**llama3_dual).rope_parameters["rope_theta"] == 500000.0
+
+    llama3_embedded = {
+        "rope_theta": 10000.0,
+        "rope_scaling": {
+            "rope_type": "llama3",
+            "rope_theta": 10000.0,
+            "factor": 8.0,
+            "high_freq_factor": 4.0,
+            "low_freq_factor": 1.0,
+            "original_max_position_embeddings": 8192,
+            "mscale": 1.0,
+        },
+    }
+    sync_rope_config(SimpleNamespace(rope_theta=500000.0, rope_scaling=rs_llama3), llama3_embedded)
+    assert "rope_theta" not in llama3_embedded["rope_scaling"] and "mscale" not in llama3_embedded["rope_scaling"]
+    assert transformers.LlamaConfig(**llama3_embedded).rope_parameters["rope_theta"] == 500000.0
+
+    # Unscaled rope_scaling with null rope_theta, extra YaRN keys, or conflicting type is cleared.
+    for bad_scaling in (
+        {"rope_type": "default", "rope_theta": None},
+        {"rope_type": "default", "factor": 40, "mscale": 1.0},
+        {"rope_type": "default", "type": "yarn"},
+    ):
+        cfg_bad = {"model_type": "deepseek_v3", "rope_theta": 10000.0, "rope_scaling": dict(bad_scaling)}
+        sync_rope_config(cfg_ds, cfg_bad, clear_scaling=True)
+        assert cfg_bad["rope_scaling"] is None
+        assert transformers.DeepseekV3Config(**cfg_bad).rope_parameters == {
+            "rope_type": "default",
+            "rope_theta": 50000.0,
+        }
 
 
 def test_apply_to_ttml_errors_stacked_middle_dim_and_write_preserves_existing_config(tmp_path, expect_error):
