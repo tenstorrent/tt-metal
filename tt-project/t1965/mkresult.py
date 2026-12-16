@@ -155,6 +155,10 @@ if mode == "landed":
                 "Same-noise pairs pass: VBench not worse (0.9723/0.9759/0.7215 -> 0.9723/0.9769/0.7243), look clean, background ratio 1.02/1.09/0.94 inside the 1.116 line; audio cosine 0.15 on seed 42 is a first-pass miss, reported. "
                 "Gap: 8.32 s at load 46-50 and 8.22 s at load 26-29 against 8.0 s; about 8.08 s on the quiet-host base (estimate). No gap row written (switch off by default). Coordinator update on order o954 (voice clips with first + last lose the voice): nothing changed for it here: the switch is off by default and off is byte-identical, so it is not in the served voice path; the voice forms are put behind that fix in the other-cells follow-up. The chat message was not sent by ttp notify: it is the `message` field. Nothing sent to sulphur. "
                 + reuse
+                + "\nwhy this size: the code change is 52 added lines (3 files, the switch and its CPU test) and is already on ltx-rt as "
+                + f"{sha}; the 1096 lines the check counts are this task's device-job drivers and hand-off kit under tt-project/t1965/ "
+                "(the A/B driver 407, the copy of fasth3_ab.py 196, the hand-off builder 193, the pairs, gate, chain and submit scripts), "
+                "which stay on the task branch, never go to ltx-rt (no_push) and hold no code to split off."
             ),
             "message": head
             + "Seconds (blx04 broker job, 05:37-05:42 PST, both arms in one job, same noise, 6 timed clips an arm):\n\n"
