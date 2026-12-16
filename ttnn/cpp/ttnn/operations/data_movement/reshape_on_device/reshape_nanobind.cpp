@@ -43,10 +43,10 @@ void bind_reshape(nb::module_& mod) {
                 X (int): the last dimension of the output.
 
             Keyword Args:
-                memory_config (ttnn.MemoryConfig, optional): Memory configuration of the output. It must be interleaved. When `X` equals the last dimension of the input, it must be `None` or the input's memory configuration. Defaults to `None`, which uses the input's memory configuration.
+                memory_config (ttnn.MemoryConfig, optional): Memory configuration of the output. Defaults to `None`, which uses the input's memory configuration. When `X` differs from the last dimension of the input, it must be interleaved.
 
             Returns:
-                ttnn.Tensor: the output tensor, of shape ``[W, Z, Y, X]``, with the input's dtype and layout. When `X` equals the last dimension of the input, the output is a view that shares the input's device buffer.
+                ttnn.Tensor: the output tensor, of shape ``[W, Z, Y, X]``, with the input's dtype and layout. When `X` equals the last dimension of the input and `memory_config` is `None` or the input's memory configuration, the output is a view that shares the input's device buffer; with another `memory_config`, it is a copy in that memory configuration.
 
             Note:
                 Supported dtypes and layouts:
@@ -73,6 +73,7 @@ void bind_reshape(nb::module_& mod) {
 
             Memory Support:
                 - Interleaved: DRAM and L1
+                - Sharded output: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED and WIDTH_SHARDED in DRAM
         )doc";
 
     ttnn::bind_function<"reshape_on_device">(
