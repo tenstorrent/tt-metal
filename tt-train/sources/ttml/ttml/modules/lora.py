@@ -4,8 +4,9 @@
 
 import math
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -227,10 +228,13 @@ class LoraLinear(AbstractModuleBase):
         for axis_name in partial_axes(self.weight.tensor):
             mark_partial(self.lora_A, axis_name)
             mark_partial(self.lora_B, axis_name)
+        self._adapter_disabled: bool = False
 
     def forward(self, x):
         bias = self.bias.tensor if self.bias is not None else None
         base = ttml.ops.linear.linear(x, self.weight.tensor, bias)
+        if self._adapter_disabled:
+            return base
         lora_input = x
         if self.get_run_mode() == RunMode.TRAIN and self.dropout_prob > 0.0:
             lora_input = ttml.ops.dropout.dropout(x, self.dropout_prob)
@@ -309,6 +313,7 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         self.lora_B = Parameter(_create_lora_B(config.rank, self.out_features, mapper=lora_B_mapper))
         # On a fused base layer lora_B's rows are in the same per-shard [Q_d | K_d | V_d] order as the base output's.
         self.lora_B.checkpoint_layout = lora_b_layout(self.weight)
+        self._adapter_disabled: bool = False
 
     def forward(self, x):
         bias_t = self.bias.tensor if self.bias is not None else None
@@ -317,6 +322,8 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         base = ttml.ops.linear.linear(x, self.weight.tensor, bias_t)
         if self.gather_output:
             base = gather_features(base, self.cluster_axis)
+        if self._adapter_disabled:
+            return base
         # lora_A is replicated so it operates on the full input; lora_B is
         # column-sharded, producing a sharded update that must be gathered
         # whenever the base path is gathered.
@@ -368,6 +375,7 @@ class LoraRowParallelLinear(AbstractModuleBase):
         if self.sequence_parallel:
             # It multiplies the sequence-sharded sum, so like the base bias it sees only this rank's tokens.
             mark_partial(self.lora_B, self.axis_name)
+        self._adapter_disabled: bool = False
 
     def forward(self, x):
         x = shard_features(x, self.cluster_axis)
@@ -375,6 +383,8 @@ class LoraRowParallelLinear(AbstractModuleBase):
         base = sum_tp_partials(base, self.cluster_axis, self.sequence_parallel)
         if self.bias is not None:
             base = ttml.ops.binary.add(base, self.bias.tensor)
+        if self._adapter_disabled:
+            return base
         # lora_A is row-sharded (each device sees a slice of in_features), so its partial
         # projections are summed exactly like the base path's before the replicated lora_B.
         lora_input = x
@@ -391,6 +401,8 @@ _LORA_MODULE_MAP: dict[type, type] = {
     RowParallelLinear: LoraRowParallelLinear,
     LinearLayer: LoraLinear,
 }
+
+_LORA_LAYER_TYPES = (LoraLinear, LoraColumnParallelLinear, LoraRowParallelLinear)
 
 
 class LoraModel(AbstractModuleBase):
@@ -500,6 +512,23 @@ class LoraModel(AbstractModuleBase):
         for param_path, tensor in model.parameters().items():
             if any(prefix in param_path for prefix in trainable_modules):
                 tensor.set_requires_grad(True)
+
+    @property
+    def config(self) -> Any:
+        return getattr(self.model, "config", None)
+
+    @contextmanager
+    def disable_adapter(self) -> Iterator[None]:
+        """Temporarily bypass all LoRA adapter branches so forward() computes the frozen base model."""
+        lora_modules = [m for m in self.modules() if isinstance(m, _LORA_LAYER_TYPES)]
+        prev = [(m, m._adapter_disabled) for m in lora_modules]
+        for m in lora_modules:
+            m._adapter_disabled = True
+        try:
+            yield
+        finally:
+            for m, state in prev:
+                m._adapter_disabled = state
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         return self.model(*args, **kwargs)

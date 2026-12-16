@@ -829,5 +829,88 @@ class TestLoraTrainEvalMode:
             assert block.attention.qkv_linear.get_run_mode() == RunMode.TRAIN
 
 
+# =============================================================================
+# Disable Adapter Context Manager Tests
+# =============================================================================
+
+
+class TestLoraDisableAdapter:
+    """Test LoraModel.disable_adapter() bypasses LoRA branches and restores state."""
+
+    def test_disable_adapter_matches_base_output_llama(self, toy_llama_config):
+        model = Llama(toy_llama_config)
+        model.eval()
+
+        batch_size = 2
+        seq_len = toy_llama_config.max_position_embeddings
+        tokens = np.random.randint(0, toy_llama_config.vocab_size, size=(batch_size, 1, 1, seq_len)).astype(np.uint32)
+        input_tensor = ttml.autograd.Tensor.from_numpy(
+            tokens, layout=ttnn.Layout.ROW_MAJOR, new_type=ttnn.DataType.UINT32
+        )
+
+        with ttml.common.utils.no_grad():
+            base_logits = model(input_tensor, None).to_numpy(ttnn.DataType.FLOAT32)
+
+        lora_config = LoraConfig(rank=4, alpha=8.0, target_modules=["qkv_linear", "out_linear"])
+        lora_model = LoraModel(model, lora_config)
+        lora_model.eval()
+
+        # Populate non-zero lora_B weights so the adapted forward differs from the base model.
+        rng = np.random.default_rng(123)
+        for name, param in lora_model.parameters().items():
+            if name.endswith("lora_B"):
+                shape = tuple(param.shape())
+                nonzero = rng.normal(0.0, 0.2, size=shape).astype(np.float32)
+                param.assign(ttml.autograd.Tensor.from_numpy(nonzero, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16))
+
+        with ttml.common.utils.no_grad():
+            adapted_logits = lora_model(input_tensor, None).to_numpy(ttnn.DataType.FLOAT32)
+        assert not np.allclose(adapted_logits, base_logits, atol=1e-4), "Non-zero LoRA should perturb logits"
+
+        with lora_model.disable_adapter():
+            for m in lora_model.modules():
+                if isinstance(m, LoraLinear):
+                    assert m._adapter_disabled is True
+            with ttml.common.utils.no_grad():
+                disabled_logits = lora_model(input_tensor, None).to_numpy(ttnn.DataType.FLOAT32)
+            np.testing.assert_array_equal(disabled_logits, base_logits)
+
+        for m in lora_model.modules():
+            if isinstance(m, LoraLinear):
+                assert m._adapter_disabled is False
+        with ttml.common.utils.no_grad():
+            restored_logits = lora_model(input_tensor, None).to_numpy(ttnn.DataType.FLOAT32)
+        np.testing.assert_array_equal(restored_logits, adapted_logits)
+
+    def test_disable_adapter_restores_on_exception(self, toy_llama_config):
+        model = Llama(toy_llama_config)
+        lora_config = LoraConfig(rank=4, alpha=8.0, target_modules=["qkv_linear", "out_linear"])
+        lora_model = LoraModel(model, lora_config)
+        lora_layers = [m for m in lora_model.modules() if isinstance(m, LoraLinear)]
+        assert lora_layers
+
+        with pytest.raises(RuntimeError, match="boom"):
+            with lora_model.disable_adapter():
+                assert all(m._adapter_disabled for m in lora_layers)
+                raise RuntimeError("boom")
+
+        assert all(not m._adapter_disabled for m in lora_layers)
+
+    def test_disable_adapter_nested(self, toy_llama_config):
+        model = Llama(toy_llama_config)
+        lora_config = LoraConfig(rank=4, alpha=8.0, target_modules=["qkv_linear"])
+        lora_model = LoraModel(model, lora_config)
+        lora_layers = [m for m in lora_model.modules() if isinstance(m, LoraLinear)]
+        assert lora_layers
+
+        assert all(not m._adapter_disabled for m in lora_layers)
+        with lora_model.disable_adapter():
+            assert all(m._adapter_disabled for m in lora_layers)
+            with lora_model.disable_adapter():
+                assert all(m._adapter_disabled for m in lora_layers)
+            assert all(m._adapter_disabled for m in lora_layers)
+        assert all(not m._adapter_disabled for m in lora_layers)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
