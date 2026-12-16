@@ -955,6 +955,9 @@ struct Unrecorded {
 
 inline constexpr std::string_view k_not_yet_described = "Not yet described.";
 inline constexpr std::string_view k_not_read_by_router = "Not read by the router.";
+inline constexpr std::string_view k_eth_fec_decoder_bypass =
+    "Experimental Blackhole link setting (TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS): the teardown master router bypasses "
+    "the link's RX FEC decoder and sets the TX queues' resend timeout (router_init.hpp). Not yet described.";
 inline constexpr std::string_view k_erisc_role_unused =
     "Not read by the router: an ERISC's roles come from the channels it services (is_sender_role and is_receiver_role "
     "in router_common.hpp), which each channel's serviced_by_eriscs shows.";
@@ -1019,6 +1022,10 @@ inline constexpr auto k_unrecorded_compile_time_args = std::to_array<Unrecorded>
     {"NUM_DS_OR_LOCAL_TENSIX_CONNECTIONS", k_not_yet_described},
     {"LOCAL_RELAY_NUM_BUFFERS", k_not_yet_described},
     {"TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID", k_not_yet_described},
+
+    // Experimental Ethernet link settings
+    {"ETH_FEC_DECODER_BYPASS", k_eth_fec_decoder_bypass},
+    {"ETH_TXQ_RESEND_TIMEOUT", k_eth_fec_decoder_bypass},
 
     // Fed by the streaming profiler
     {"LINK_SYNC_ROLE", k_link_sync},
