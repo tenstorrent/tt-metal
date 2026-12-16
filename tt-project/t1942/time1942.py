@@ -3,6 +3,7 @@
 # Per clip: the stage split and the host state. Per plan letter (a: new pictures and voice, b: new pictures, voice of
 # the clip before, r: the inputs of the clip before again): each arm's mean, the gap of vs to p32, and the project's
 # table and reconcile (fasth3_ab.py over the two untimed clips and that letter's clips, then fasth3-reconcile).
+# Writes time.md and note.txt (the ROWS note's text) in <out dir>.
 import json
 import re
 import statistics
@@ -88,17 +89,23 @@ def main(folder, out):
                 sum((r.get("misses") or {}).values()),
             )
         )
+    gaps = []  # one line per plan letter for the ROWS note
     for letter, what in LETTERS.items():
         text.append("\n## %s: %s" % (letter, what))
-        mean = {}
+        mean, count = {}, {}
         for arm in ("p32", "vs"):
             got = [split(r) for r in rows if r["arm"] == arm and r["plan"] == letter]
             if got:
-                mean[arm] = {c: statistics.mean(g[c] for g in got) for c in COLS}
+                mean[arm], count[arm] = {c: statistics.mean(g[c] for g in got) for c in COLS}, len(got)
                 walls = ", ".join("%.2f" % g["wall"] for g in got)
                 text.append("%s: %d clips, wall %.2f s (%s)" % (arm, len(got), mean[arm]["wall"], walls))
         if len(mean) == 2:
             text.append("vs minus p32: " + ", ".join("%s %+.2f" % (c, mean["vs"][c] - mean["p32"][c]) for c in COLS))
+            v, p = mean["vs"]["wall"], mean["p32"]["wall"]
+            gaps.append(
+                "%s: vs %.2f s (%d clips), p32 %.2f s (%d), gap %+.2f s"
+                % (what, v, count["vs"], p, count["p32"], v - p)
+            )
         recs = out / f"ab-{letter}.jsonl"
         recs.write_text("".join(json.dumps(record(r, job)) + "\n" for r in rows if r["plan"] in ("w", letter)))
         ab = [sys.executable, str(BIN / "fasth3_ab.py"), "table", str(recs)]
@@ -108,6 +115,21 @@ def main(folder, out):
             res = subprocess.run([str(BIN / "fasth3-reconcile")], input=doc, capture_output=True, text=True)
             said = res.stdout.strip() or "within 0.1 s"
             text.append("reconcile p32 -> vs over %s: %s (exit %d)" % (CHANGED, said, res.returncode))
+    timed = [r for r in rows if r["timed"]]
+    miss = {arm: sum(sum((r.get("misses") or {}).values()) for r in timed if r["arm"] == arm) for arm in ("p32", "vs")}
+    load = [r["before"]["load1"] for r in timed] or [0]
+    note = (
+        "ROWS t1942 timing, %s on blx04, plain split (p32) and voice split (vs) in one job, raw rows (the read follows). "
+        % job
+    )
+    note += "Whole clip, 10 s 1344x768, start + last pictures: " + "; ".join(gaps or ["no arm pair has timed clips"])
+    note += ". Program-cache misses on timed clips: p32 %d, vs %d. Host load1 %.0f-%.0f." % (
+        miss["p32"],
+        miss["vs"],
+        min(load),
+        max(load),
+    )
+    (out / "note.txt").write_text(note + "\n")
     (out / "time.md").write_text("\n".join(text) + "\n")
     print("\n".join(text))
 
