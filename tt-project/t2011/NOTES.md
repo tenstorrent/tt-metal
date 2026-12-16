@@ -1,5 +1,48 @@
 # Task 2011: Flash sparse schedule test (ltx-rt-mac note 301cc257529f9b3f, chat c3897f6, obligation o1081)
 
+## CURRENT STATE, 15:37 PST 12-16 (run 8145): driver fixed, pilot chain waits for blx04's FastH3 slot. READ THIS FIRST
+This section replaces what the older sections below say about the driver (dropped first pass, repeat, dref, table_ok,
+masks.npz, sha256 3852cf8299f9, pid 1639410). The reads' order (section 'State at 15:08 PST') still holds.
+- Why: ltx-rt-mac's audit note a2bee89b2f220e1c (relayed as an urgent update): the old driver only rejected an entirely
+  dense sparse arm, and counted renders loosely. No job ever ran on the old driver; out/ was empty.
+- Commit ce78336ff538 (fasth3-opt): drive2011.py sha256 c04127dfbd39557b49031a6e695949e35fd425120caf9af0ac5a5e8003dc33ae,
+  chain2011.sh de8c60dda8bad2fb17a6f4828aa97d83d21ab2983d99827afda3956631fd6345, probe2011.sh rewritten;
+  job2011.sh unchanged (5a780d46823f...).
+- Accept rule (drive2011.py `_reject`): 49 blocks at load (else 'prerequisite missing', no render); the whole actual 6x49
+  table equals `_expected(arm, 49)` (D all 'D'; M234 forwards 2-4 49 'S'; N forwards 3-6 and NE forwards 3-4: 45 'S' with
+  blocks 0, 1, 47, 48 'D'; '.' = not called, 'm' = mixed); noise is the hooked draw and its four full sha256 equal the
+  accepted D row of the seed; frame shape. A reject writes row["rejected"] = "prerequisite missing: <why>", keeps frames
+  and sound, writes out/<arm>/failed and out/failed; the job exits 6 and the chain ends. Trace guard kept.
+- Render count: one full render per cell (no warm-up, dense reference or repeat). out/renders.jsonl has a row per call
+  (stage, arm, seed, full, outcome, wall_s); caps 5 (stage pilot) and 11 (all). Pilot = D, M234, N, NE on seed 42 = 4.
+  Held-out (a stage name other than pilot, e.g. `held`): D + at most 2 survivors on seeds 51, 52 = at most 6.
+- Rows: out/<arm>/results.jsonl kind "clip": accepted / rejected, expected, table, calls, n_blocks, sol_schedule,
+  sol_preset, attention, noise (full sha256), frames_sha, audio_sha, cold {first_call_of_process,
+  first_sparse_forward_of_process}, instrumented, mask_read_s_by_forward, clean_sparse_forward, masks (density_real,
+  share_padding, sink shares; file out/<arm>/masks-s42.npz), load1, aiclk, wall_s, steps. Forward indices are 0-based
+  in rows. out/setup.jsonl has the load row (n_blocks_at_load) and a kind "bindings" row (argv, file hashes, named env
+  values, tree head and diff hash, mapped libraries: hash those offline, plus the cache and weight manifests and the
+  broker receipts from `tt-device-mcp status` RECENT and chain-steps.log; what cannot be had reads 'missing').
+- Mask reads: inside the one render of M234 and N on seed 42, every sparse forward but the last (left clean for timing).
+- Chain: relaunched 15:32 PST, `ttp detach t2011-pilot --idle-ok ... -- bash tt-project/t2011/chain2011.sh pilot D:42
+  M234:42 N:42 NE:42`; rc /home/smarton/fasth3/tt-metal/tt-project/state/runs/8145/t2011-pilot.rc, pid in
+  /home/smarton/fasth3/data/t2011/chain-pilot.pid (2019238), log /home/smarton/fasth3/data/t2011/chain.log (UTC times).
+  At 15:35 PST: refused, task 2010's job runs on blx04 and a sulphur job waits. It retries every 30 s, 600 tries (5 h).
+- Wait probe: `bash tt-project/t2011/probe2011.sh` passes on out/done-pilot, out/failed, chain-pilot.done, the chain's
+  process gone, or 17:30 PST.
+- Sent: thread reply 01a356dfed730441 (new hash, accept rule, render count, the two departures: own D is the matched
+  dense because task 2003's D is from tree bde2c13000cc; S6 unrunnable), RATE note 15:36 PST (rows likely 16:40 PST,
+  conservative 17:30 PST), obligation o1081 progress 15:36 PST.
+- If M234 is rejected as all dense (the request keys do not engage on a pipeline loaded dense): the job stops with 2 of 5
+  pilot renders used. Then `touch /home/smarton/fasth3/data/t2011/load-sol` (T2011_LOAD_SOL=1), `rm out/M234/failed`,
+  and run `chain2011.sh pilot M234:42 N:42 NE:42` (5 pilot renders in all = the cap; D's row stays). An arm's `failed`
+  file must be removed by hand before a rerun. A second reject is the result: report 'prerequisite missing', no more renders.
+- Next: when the probe passes, read out/renders.jsonl and each row's accepted / rejected first, then the reads of the
+  15:08 PST section (sheet D 42 -> boxes -> masks freeze BEFORE any sparse output is opened -> rows, side, blind,
+  stills -> tables, seconds with cold / instrumented marks and the reconcile -> snd2011.sh -> fasth3-score), D's bytes
+  against task 2003's twin (other tree: a repeat read only), `bin/fasth3-box-hours add blx04 2011 <s> <what>` per job,
+  the ROWS note, held-out seeds, INDEX.txt, the terminal reply on thread 301cc257529f9b3f, `ttp obligation receipt o1081`.
+
 State of 13:46 PST 12-16 (run 8087). Nothing rendered yet.
 
 ## Decided
