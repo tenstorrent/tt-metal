@@ -148,7 +148,8 @@ residue belongs to the form: 0.7-1.1 s over 8.0 s, up to about 1.3 s. Open cuts,
 What went out wrong (ROWS notes of 01:08 and 01:09 PST, the receipt on o966 of 01:09 PST): 'ErosMax plain first +
 last at both rungs', 'plain at 79872 reads 1.88-1.91 s', '0.016 ms a row', 'about 160 ms of the 203 sit on rung
 82688 itself, not on the plain form', '231 and 428 rows longer are the two prompts on record', '2 x 25-29 ms'.
-Corrected by one ROWS note and a progress line on o966 in run 7823.
+Corrected by one ROWS note (01:29 PST) and a progress line on o966 (01:30 PST) in run 7823. The scratch files of
+run 7809 in /tmp are removed.
 
 ## Exact next step
 
@@ -156,4 +157,5 @@ None in this task. The proposed job is task 1951 now (running; the coordinator p
 `_serve_ladder` on the plain process too, floor off against floor on at 77824 and 79872. Its spec names '77953 and
 78150 rows' as prompts on record: those are voice clips. Its floor-off arm gives the plain form on serving's ladder;
 the residue needs one of the two rows named under (b). A floor default for ErosMax also needs the 768x1344 cell's
-background row (Flash's finding above).
+background row (Flash's finding above). Task 1949's job (sent 01:25 PST on blx04, o966's progress line) runs the
+plain twin and the voice arms with a served-length prompt on rung 79872, one pass: its steady forwards give P.
