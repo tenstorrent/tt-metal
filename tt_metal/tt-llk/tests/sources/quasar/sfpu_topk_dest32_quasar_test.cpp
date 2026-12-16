@@ -95,6 +95,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_eltwise_sfpu_common.h"
 #include "llk_sfpu/ckernel_sfpu_topk.h"
 #include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -120,6 +121,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const DataFormat value_format = static_cast<DataFormat>(TOPK_VALUE_FORMAT);
     _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(value_format, value_format);
+    _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
 
     // Base SFPU init, ADDR_MOD_6, and the mode's index-tracking bit and constants (topk_tile_init).
     SFPU_UNARY_INIT_FN(topk_local_sort, sfpu::topk_init, (APPROX, TOPK_FUSED_STABLE, TOPK_RANK_STAMPED, TOPK_TAG_BITS));
