@@ -282,7 +282,7 @@ def _run(mesh_device):
         assert int(voice[1]) == 32000, voice[1]
     warm_s = None
     warm_lines = []
-    if PROC == "voice" and os.environ.get(pme.WARMUP_SPLIT_VOICE_ENV) and not (ROOT / "warmed").exists():
+    if PROC == "voice" and os.environ.get(pme.WARMUP_SPLIT_VOICE_ENV):
         handle = logger.add(
             lambda m: (
                 warm_lines.append(m.record["message"][:300])
@@ -350,8 +350,6 @@ def _run(mesh_device):
             row = {"kind": "clip", **row, "save_s": round(time.perf_counter() - t1, 2), **_export(result, arm, seed)}
             _append(row)
             done.write_text(json.dumps(row))
-    if PROC == "voice":
-        (ROOT / "warmed").touch()
     (ROOT / "stopped").unlink(missing_ok=True)
     (ROOT / "done").touch()
     _append({"kind": "done", "total_s": round(time.perf_counter() - t0, 1)})

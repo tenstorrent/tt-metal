@@ -12,7 +12,6 @@ from pathlib import Path
 
 BIN = Path("/home/smarton/fasth3/tt-metal/tt-project/harness/bin")
 UPSCALE = re.compile(r"learned latent upscale to \S+ ([\d.]+)s")
-REF = re.compile(r"reference encode ([\d.]+) s")
 LETTERS = {"a": "new pictures, new voice", "b": "new pictures, voice of the clip before", "r": "same inputs again"}
 COLS = ("wall", "text encode", "picture/voice encode", "small steps", "upscale", "full steps", "denoise other")
 COLS += ("decode", "sound decode", "other", "export")
@@ -32,7 +31,6 @@ def clips(folder):
 def split(r):
     sec, se, text = r["sections_s"], r["step_end_s"], " ".join(x for _, x in r["lines"])
     up = sum(float(x) for x in UPSCALE.findall(text))
-    ref = REF.search(text)
     return {
         "wall": r["wall_s"],
         "text encode": sec.get("encoder", 0.0),
@@ -45,7 +43,6 @@ def split(r):
         "sound decode": sec.get("audio", 0.0),
         "other": r["wall_s"] - sum(sec.values()),
         "export": r.get("export_s") or 0.0,
-        "ref_encode_line": float(ref.group(1)) if ref else None,
         "small ms": round(1000 * (se[2] - se[0]) / 2),
         "full ms": round(1000 * (se[4] - se[3])),
     }

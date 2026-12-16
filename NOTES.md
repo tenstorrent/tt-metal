@@ -9,13 +9,15 @@
   p83 15.45/15.14, p32 8.76/8.83, v1 17.6, vs 8.76/8.85 (951) and 8.82/8.87 (956).
   CAVEAT (review round 1): every clip of a job sent the same pictures and the same voice, so the timed clips reused the prompt,
   keyframe and reference encodes. "+0.05 s over p32" holds only for a repeated voice. A new voice per clip pays the voice encode
-  (0.86 s reference encode on the first v1 clip) plus the text encode (~0.35 s): my estimate 0.7-1.2 s more, to be measured.
+  (0.86 s reference encode on the first v1 clip, pictures included): my estimate 0.7-1.2 s more, to be measured. The text encode
+  does not add to the gap: its reuse key holds the pictures but not the voice, so new pictures cost both arms the same.
 - Keep rule, stated once: an arm keeps the voice when the ECAPA span cosine against the sent voice is >= 0.68 (rows1886.PASS;
   rows1942.py reads it from there). The twin column is context only.
 - Voice match: no arm keeps the voice with first + last pictures. male3 span 0.03-0.19 (v1 0.03/0.07/0.19, vs 0.11/0.08/0.06),
   voice B span -0.04-0.10; plain controls 0.03-0.11. vs is not worse than v1. That the voice is not followed is task 1946's bug
   (orders 6465, 6470): not fixed here.
-- Picture rows now come from the shared measures (pic1942.py: rows1886.measure_pair + measure1923.flick; re-run 22:27 PST on the kept
+- Picture rows now come from the shared measures (pic1942.py: rows1886.measure_pair + measure1923.flick; run through fasth3-cpu as
+  `pic1942.py <data>/out <data>/rows/pic.jsonl p83:plain/plain~v1:voice/voice p32:plain/plain~vs:voice/voice` (rowsB: voiceB/voice); re-run 22:27 PST on the kept
   clips, old rows kept as rows*/pic.before-fix.jsonl). Luma and PSNR moved by at most 0.05 / 0.01. Flicker changed scale
   (the private copy read 0.25-0.31): shared measure p83 0.056, p32 0.069, v1 0.125 (voice B 0.126), vs 0.073 (voice B 0.074).
   Sheet README restated; the sulphur note carries the flicker line.
