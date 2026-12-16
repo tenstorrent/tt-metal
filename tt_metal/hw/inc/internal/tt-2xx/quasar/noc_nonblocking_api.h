@@ -56,7 +56,7 @@
 
 #include "tensix_neo_reg.h"
 
-// Quasar-only: the per-VC initiator throttler (NOC_CFG 0x2C..0x30) desynchronises the router state machine for that
+// AIHWE-6386: the per-VC initiator throttler (NOC_CFG 0x2C..0x30) desynchronises the router state machine for that
 // VC, so it stays at reset (0).
 constexpr uint32_t NOC_THROTTLER_RESET_VALUE = 0;
 static_assert(
