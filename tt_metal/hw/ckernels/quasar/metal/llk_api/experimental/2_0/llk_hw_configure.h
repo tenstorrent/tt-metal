@@ -49,15 +49,29 @@ enum TdmaEngine : std::uint32_t { UNP0 = 0, UNP1 = 1, PACK0 = 2 };
 inline thread_local std::uint32_t tdma_bd_base[3];
 #endif
 
-/** @brief Record the buffer-descriptor base an init programmed on `engine` (debug only). */
 /** @brief Pack0 edge-mask state, kept in pack-thread local memory: Default = pass-through, Reduce = reduce mask. */
 enum class PackerMode : std::uint8_t { Default, Reduce };
 inline thread_local PackerMode packer_mode = PackerMode::Default;
 
+/** @brief Record the buffer-descriptor base an init programmed on `engine` (debug only). */
 template <TdmaEngine engine>
 inline void tdma_guard_set_base([[maybe_unused]] const std::uint32_t bd_base) {
 #if defined(ENABLE_LLK_ASSERT_ONLY) || defined(ENABLE_LLK_ASSERT)
     tdma_bd_base[engine] = bd_base;
+#endif
+}
+
+/**
+ * @brief Check that an op's operand is based where the engine's last init programmed its buffer descriptor (debug
+ * only). Quasar addresses L1 relative to that base, so an op on another buffer without a re-init would silently read
+ * or write the init's buffer.
+ */
+template <TdmaEngine engine>
+inline void tdma_guard_check_base([[maybe_unused]] const std::uint32_t bd_base) {
+#if defined(ENABLE_LLK_ASSERT_ONLY) || defined(ENABLE_LLK_ASSERT)
+    LLK_ASSERT(
+        tdma_bd_base[engine] == bd_base,
+        "operand's buffer differs from the one its init programmed; re-init before switching buffers");
 #endif
 }
 

@@ -70,7 +70,8 @@ ALWI void pack_init(LLKOperand<Format, Shape> out) {
  * Id-free pack. Copies one tile from DST to output tile `itile` of `out`. Formats and geometry were programmed at
  * pack_init. Blackhole: the pack address is `tile_address(out, itile)` (out.l1_address is the buffer base); uses
  * out-of-order (absolute) addressing and does not auto-advance an internal fifo pointer like legacy pack_tile does.
- * Quasar: L1 tile out.entry_idx + itile * out.stride_tiles, relative to the pack_init's base.
+ * Quasar: L1 tile out.entry_idx + itile * out.stride_tiles, relative to the pack_init's base, so `out` must be based
+ * where the last pack_init programmed: re-init before packing to another buffer (an LLK-assert build checks this).
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
@@ -84,6 +85,10 @@ ALWI void pack_init(LLKOperand<Format, Shape> out) {
 template <DataFormat Format, TensorShape Shape>
 ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uint32_t ifrom_dst) {
     detail::pack_check<Format, Shape>();
+#ifdef ARCH_QUASAR
+    PACK((ckernel::experimental::llk_detail::tdma_guard_check_base<ckernel::experimental::llk_detail::PACK0>(
+        out.l1_address)));
+#endif
     // out_of_order_output=true: pack to the absolute address (no fifo_wr_tile_ptr bump).
     PACK((llk_pack<
           LLKOperand<Format, Shape>::descriptor,
