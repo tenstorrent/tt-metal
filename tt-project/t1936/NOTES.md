@@ -641,3 +641,25 @@ yyz2-c21u08 base 0.978/0.722/0.696 and 0.398/0.251/0.266 (our LightX2V: 0.42/0.3
 om-f3-gbh02 (parts in reverse order): <rows>.
 Sheet: /home/smarton/fasth3/private/t1936-erosmax-aliasing/index.html; clips in /home/smarton/relayer-momo/em4."
 - Run 7715 handed off `waiting` at 16:13 PST: `retry_when` = the rc file of `t1936-after` exists, or 17:35 PST has passed (epoch 1797384900; then the wake answers with the rows that exist and says what om-f3-gbh02 still owes). Page rewritten 16:12 PST (4 lanes, 48 videos; the om parts lane appears once its view exists).
+
+## Run 7719, wrap-up after the update of 16:20 PST (message id 6390: the arm round is closed), state at 16:40 PST
+- Chains ended 16:18 PST by process group, before job ic4 could be sent: t1936-f302i, t1936-f302k, t1936-after.
+  Watchers t1936-meas2 and t1936-em4 stopped 16:32 PST with `ttp detach --stop` (measures and em4 were complete:
+  53 clips + README). `ttp detach --list` shows nothing running. No job of this task is in any broker
+  (om-f3-gbh02: last submit t1936ic3 = job 860, stopped by a user's job 16:01 PST; blx04 chain ended earlier).
+- Serving project told (note 362f000d5932b439, reply to 23d74495720e8d0a): om-f3-gbh02 free of our jobs from 16:18 PST.
+- Routes from blx04 to om-f3-gbh02 and yyz2-c21u08 read as down from about 16:16 PST (last single check 16:24:47 PST:
+  `route (bridge or tunnel) down: the loopback forward refused the connection`). No tunnel or retry loop of mine.
+  So: NOT removed: my files on om-f3-gbh02 under /mnt/sulphur/fasth3 (ledger #10846, ends 12-18 00:00 PST): a
+  follow-up in result.json removes them by the rule of message id 5106 when the route is back. Left on purpose on
+  yyz2-c21u08 for the new task: job folder and leaf (#10859), /mnt/raid/smarton/fasth3-t1936 with get1936.sh (#10854).
+- HANDOVER.md written (commit 7808fa822db1), ROWS note 16:30 PST. Sheet page rewritten 16:29 PST with the om lane's
+  seconds (seconds.txt by `parts1936.py --lane`), 4 lanes, links checked (244, none missing); ROWS note 16:33 PST.
+- om-f3-gbh02 lane seconds (steady): base 6.45 s; samp-euler-lcm -0.02 s; samp-lcm-euler +0.26 s (small pass 782
+  against 710 ms a step); noise-lo -0.06 s, noise-hi -0.03 s (one steady clip each). Its sweater and mouth rows
+  equal yyz2-c21u08's where both exist (base, noise-lo, noise-hi seeds 42, 43; upscale-plain seed 42).
+- blx04 lane clip seconds (rows.jsonl of out/arms and out/speedoff; no quiet option, no timing rows): base 6.42-6.72,
+  samp-lcm 6.54-6.56 (6.95 first), refine3 10.50-10.74, full 15.3-15.4, speed-off (all three parts) 9.98-10.33 s.
+- Conclusion under RULE.txt: no arm goes forward (item 1 on 0 of 3 seeds for every arm and part except noise-hi on
+  1 of 3; item 2: notches in every arm). Item 5 was measured on the blx04 lane only (the other lanes have no full clip).
+- Hand-off: done, no_push, message = the chat answer arm by arm; follow-up: the om-f3-gbh02 clean-up.
