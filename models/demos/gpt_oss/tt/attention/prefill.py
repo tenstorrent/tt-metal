@@ -267,18 +267,21 @@ def prefill_forward(
                 k_chunk_size=k_,
             )
         ] + candidates
-    _rmap = os.environ.get("DFLASH_RESUME_SDPA_MAP")  # "S1:q,k;S2:q,k": the first entry with seq_len <= S wins
+    _rmap = os.environ.get("DFLASH_RESUME_SDPA_MAP")  # "S1:q,k[,s];S2:q,k[,s]": the first entry with seq_len <= S wins
     if chunk is not None and _rmap and not config.sliding_window:
         for ent_ in _rmap.replace("/", ";").split(";"):
             b_, qk_ = ent_.split(":")
             if seq_len <= int(b_):
-                q_, k_ = (int(x) for x in qk_.split(","))
+                # (s: K split, SDPAProgramConfig.k_splits: s adjacent cores share each (head, Q chunk), each over 1/s of
+                # the cached prefix, so a short suffix over a long prefix fills the grid without re-reading the prefix)
+                v_ = [int(x) for x in qk_.split(",")]
                 candidates = [
                     ttnn.SDPAProgramConfig(
                         compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
                         exp_approx_mode=False,
-                        q_chunk_size=q_,
-                        k_chunk_size=k_,
+                        q_chunk_size=v_[0],
+                        k_chunk_size=v_[1],
+                        k_splits=v_[2] if len(v_) > 2 else 1,
                     )
                 ] + candidates
                 break
