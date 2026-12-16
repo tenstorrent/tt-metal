@@ -1,5 +1,6 @@
 # Threshold pack relu of a 32-bit Dst into a Float16 output: ReLU runs before the exponent is
-# narrowed, so the threshold is programmed as BF16 bits.
+# narrowed, so the threshold is programmed as BF16 bits. 0.3 isn't exact in BF16 or FP16, so the
+# golden has to use the same encoding as the packer.
 
 supported_archs: ["blackhole"]
 
@@ -7,8 +8,11 @@ dest_acc: true
 
 operands:
   - {name: "input_A", dims: [32, 32], format: "Float16", stimuli: [-1.0, 1.1]}
+  - {name: "input_B", dims: [32, 32], format: "Float16", stimuli: [0.29, 0.31]}
   - {name: "out_min_thresh", dims: [32, 32], format: "Float16"}
   - {name: "out_max_thresh", dims: [32, 32], format: "Float16"}
+  - {name: "out_min_thresh_inexact", dims: [32, 32], format: "Float16"}
+  - {name: "out_max_thresh_inexact", dims: [32, 32], format: "Float16"}
 
 operations:
   - math:
@@ -19,3 +23,11 @@ operations:
       - {type: "Fpu", in0: "input_A", operation: "Datacopy", unpacker: "UnpackerA"}
     pack:
       - {output: "out_max_thresh", packer: "Packer", pack_relu: "MAX_THRESHOLD_RELU", relu_threshold: 0.5}
+  - math:
+      - {type: "Fpu", in0: "input_B", operation: "Datacopy", unpacker: "UnpackerA"}
+    pack:
+      - {output: "out_min_thresh_inexact", packer: "Packer", pack_relu: "MIN_THRESHOLD_RELU", relu_threshold: 0.3}
+  - math:
+      - {type: "Fpu", in0: "input_B", operation: "Datacopy", unpacker: "UnpackerA"}
+    pack:
+      - {output: "out_max_thresh_inexact", packer: "Packer", pack_relu: "MAX_THRESHOLD_RELU", relu_threshold: 0.3}

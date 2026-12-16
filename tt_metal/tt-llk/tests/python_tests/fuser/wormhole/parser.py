@@ -385,6 +385,28 @@ PackEntrySchema = Union[
     WormholePackSchema,
 ]
 
+# test_unpack_tilize.py skips a Bfp8_b input: its shared exponents don't survive a row-major read
+_tilize_no_bfp8_input = reject(
+    lambda node, config: isinstance(node.unpacker, UnpackerTilizeA)
+    and node.src_a.data_format == DataFormat.Bfp8_b,
+    "tilize unpackers do not support a Bfp8_b input",
+)
+
+# The experimental custom ops' own tests run only these in0 formats
+# (test_eltwise_bcast_col_custom.py, test_reduce_block_max.py)
+_CUSTOM_OP_IN0_FORMATS = {
+    SubBcastColCustomUnpacker: (DataFormat.Float16_b, DataFormat.Float32),
+    ReduceBlockMaxUnpacker: (DataFormat.Float16_b,),
+    ReduceBlockMaxRuntimeUnpacker: (DataFormat.Float16_b,),
+}
+_custom_op_tested_formats = reject(
+    lambda node, config: any(
+        isinstance(node.unpacker, u) and node.src_a.data_format not in f
+        for u, f in _CUSTOM_OP_IN0_FORMATS.items()
+    ),
+    "this experimental op is tested only with other in0 formats",
+)
+
 # llk_math_eltwise_unary_datacopy.h asserts "acc_to_dest broadcast needs a set dst_format other than UInt16"
 _datacopy_acc_no_uint16 = reject(
     lambda node, config: isinstance(node.fpu, DatacopyFpu)
@@ -400,6 +422,8 @@ class OperationSchema(OperationSchemaBase):
     _fpu_format_checks: ClassVar = [
         *WH_BH_FPU_FORMAT_CHECKS,
         NO_UINT16_DEST_ACC,
+        _tilize_no_bfp8_input,
+        _custom_op_tested_formats,
         _datacopy_acc_no_uint16,
     ]
     _pack_format_checks: ClassVar = WH_BH_PACK_FORMAT_CHECKS

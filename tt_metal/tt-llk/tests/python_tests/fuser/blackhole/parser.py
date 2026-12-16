@@ -14,6 +14,7 @@ and one to OUTPUT_DIMS for output dimension computation.
 
 from typing import Annotated, ClassVar, List, Union
 
+from fuser.fpu_node import FpuNode
 from fuser.validator import (
     DATACOPY_TILE_32X32_ONLY,
     DEST_TO_SRCA_NEEDS_ACC,
@@ -79,7 +80,7 @@ from .fpu.reduce_block_max import ReduceBlockMaxFpu
 from .fpu.reduce_block_max_runtime import ReduceBlockMaxRuntimeFpu
 from .fpu.sub_bcast_col_custom import SubBcastColCustomFpu
 from .fpu.transpose_dest import TransposeDestFpu
-from .packer.packer import Packer
+from .packer.packer import Packer, self_tilized
 from .packer.untilize import PackUntilize
 from .sfpu.binary import BinarySfpu
 from .sfpu.ternary import TernarySfpu
@@ -478,6 +479,7 @@ class OperationSchema(OperationSchemaBase):
             raise ValueError(
                 "UnpackerTilizeA cannot be combined with PackUntilize on BH"
             )
+        # The reduce mask doesn't hold under _llk_pack_untilize_, in either PackMode
         if any(getattr(p, "packer", None) == "PackUntilize" for p in self.pack) and any(
             getattr(m, "operation", None) == "Reduce"
             and getattr(m, "reduce_dim", None) != ReduceDimension.Row
@@ -485,6 +487,19 @@ class OperationSchema(OperationSchemaBase):
         ):
             raise ValueError(
                 "a column or scalar Reduce cannot be packed with PackUntilize on BH"
+            )
+
+    def validate_formats(self, operation, config, blocks):
+        super().validate_formats(operation, config, blocks)
+        # The packer's tilize workaround is set once per operation, and these inputs need it off
+        widths = {
+            self_tilized(node)
+            for node in operation.math_nodes
+            if isinstance(node, FpuNode) and isinstance(node.unpacker, UnpackerTilizeA)
+        }
+        if len(widths) > 1:
+            raise ValueError(
+                "UnpackerTilizeA inputs in one operation must all be 8-bit or all wider"
             )
 
     def _arch_kwargs(self) -> dict:

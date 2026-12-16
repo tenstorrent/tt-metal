@@ -52,6 +52,7 @@ from fuser.validator import (
 from helpers.constraints import is_valid_quasar_fpu_path
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
+    AccToDest,
     BroadcastType,
     MathFidelity,
     MathOperation,
@@ -90,6 +91,12 @@ from .unpacker.unpack_ab import UnpackerAB
 _broadcast_required = reject(
     lambda s, a, b: s.broadcast_type == BroadcastType.None_,
     "UnaryBroadcast requires a broadcast_type",
+)
+
+# The Quasar datacopy generator never accumulates into Dst
+_datacopy_no_acc_to_dest = reject(
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes,
+    "Quasar Datacopy does not support acc_to_dest",
 )
 
 _no_transpose_mismatch = reject(
@@ -235,6 +242,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("UnpackerA", "UnpackerTilizeA"),
             NO_BROADCAST,
+            _datacopy_no_acc_to_dest,
             NO_TRANSPOSE_UNPACK_TO_DEST,
             _no_transpose_mismatch,
             TRANSPOSE_NEEDS_FULL_TILE,

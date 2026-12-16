@@ -1050,10 +1050,10 @@ class OperationSchemaBase(BaseModel):
                 errors.append(f"Pack entry {index}\n    {e}")
         packs = [n for n in operation.pack_nodes if isinstance(n, PackNode)]
         if (
-            any(getattr(m, "operation", None) == "Reduce" for m in self.math)
+            operation.reduce_dim is not None
             and len({n.output.data_format for n in packs}) > 1
         ):
-            errors.append("packs of a Reduce's result must share one output format")
+            errors.append("packs of a reduce's result must share one output format")
         if errors:
             raise ValueError("\n".join(errors))
 
