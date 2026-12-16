@@ -31,11 +31,6 @@ namespace nanobind_detail {
 using tt::tt_metal::CoreCoord;
 using tt::tt_metal::distributed::MeshDevice;
 
-// A plan as Python holds it (plans are shared and immutable).
-struct PlanHandle {
-    std::shared_ptr<const FlatRoutedExpertPlan> plan;
-};
-
 nb::list cores(const std::vector<CoreCoord>& cs) {
     nb::list l;
     for (const auto& c : cs) {
@@ -85,7 +80,7 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["static_l1_bytes"] = p.static_l1_bytes;
     d["coordinator_cores"] = cores(p.coordinator_cores);
     d["gate_up_cores"] = cores(p.gate_up_cores);
-    d["relay_cores"] = cores(p.relay_cores);
+    d["relay_cores"] = cores(p.x_feeder_cores);
     d["down_cores"] = cores(p.down_cores);
     return d;
 }
@@ -184,7 +179,7 @@ void bind_flat_routed_expert(nb::module_& mod) {
         R"doc(
         Flat spatially pipelined routed experts (Blackhole): every local expert's GLU FFN of a chip in ONE program
         that streams each expert's weights once through a spatial pipeline (the gate/up cores read their weight
-        blocks from DRAM, x relays read / tilize the row-major dispatch buffer and feed it along unicast snakes, down
+        blocks from DRAM, x feeders read / tilize the row-major dispatch buffer and feed it along unicast snakes, down
         cores write y at each expert's region). The routing's counts / regions rows are read on device, so one cached
         program serves every routing.
 
