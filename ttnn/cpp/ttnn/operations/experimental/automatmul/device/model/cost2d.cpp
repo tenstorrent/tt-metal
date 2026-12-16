@@ -59,6 +59,7 @@
 #include "clock.hpp"
 #include "cost2d_internal.hpp"
 #include "noc.hpp"
+#include "il_req.hpp"
 #include "../amm_hw.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost2d {
@@ -784,6 +785,120 @@ double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t N
                      occ, per});
 }
 
+// PRV-2 (DESIGN §2.45): the strip read's response links. Debug hook 2D_RESP (_debug.py): "1" adds the busiest response
+// link to the in1 block read; default off until its 10 release pick moves are measured (§2.45). Read once per
+// debug::set generation, per thread.
+bool resp_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_RESP", "") == "1";
+        gen = g;
+    }
+    return on;
+}
+// PRV-3 (DESIGN §2.45): Q_RD per request path. Debug hook 2D_QPATH (_debug.py): "1" derives Q per request path instead
+// of the lumped Q_RD 48; default off until its pick moves are measured (§2.45). Read once per debug::set generation,
+// per thread.
+bool qpath_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_QPATH", "") == "1";
+        gen = g;
+    }
+    return on;
+}
+
+// PRV-2 / PRV-3 (DESIGN §2.45): the in1 strip read on the die's routes. Each in1 sender (untransposed: row 0, logical
+// column x, reading on NoC0; transposed: column 0, logical row x, reading on NoC1: program_2d's n_in1s) reads its
+// columns' segments, one request per K row and segment, from the segment bank's door on its NoC (noc::EP_NOC0 /
+// EP_NOC1).
+// - resp_fl: the busiest response link's flits per K block. A response leaves its door and follows the NoC's dimension
+//   order (NoC0: +x then +y; NoC1: -y then -x) to the sender; a link moves one flit per cycle (noc::LINK_B), so a link
+//   carrying the responses of several doors (the row-11 pair of NoC0, the x = 0 / x = 9 door columns of NoC1) passes
+//   their flits one after another. Each response is noc::flits(bytes) (its data flits + the header). As ILCF2's
+//   busiest-link bound (cost1d il_load): the max over links of the flits crossing it, no constant.
+// - q_frac: the share of a block's requests a sender keeps in flight before its issue waits (IN1_PACED). Per request
+//   path (sender -> door), the requests held below the sender: its NIU queue (il_req::NIU_Q = 20, ttsim's 16 + 4) and,
+//   shared by the n senders reading that door, the door's accepted reads (noc::DOOR_RD 8) plus one request VC buffer
+//   per backed-up hop of the request route (noc::REQ_VC_BUF 16 requests, a read request is one flit): Q = NIU_Q +
+//   (DOOR_RD + REQ_VC_BUF h) / n (NTP 266622: 72 requests below row 7 = 8 door reads + 4 x 16). A sender's issue waits
+//   on the first of its paths to fill: Q_s = min over its doors; q_frac = min over senders of min(1, Q_s / requests).
+struct In1Paths {
+    double resp_fl = 0.0;
+    double q_frac = 1.0;
+};
+In1Paths in1_paths(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
+                   uint32_t perm, bool tr, const std::vector<int>& px) {
+    In1Paths o;
+    const int nc = tr ? 1 : int(nbx);
+    if (int(px.size()) < nc || (tr && nbx > 10)) {
+        return o;
+    }
+    const int noc = tr ? 1 : 0;
+    const auto& segs = segments_2d(Nt_full, perm);
+    std::vector<double> lk(size_t(noc::GX * noc::GY * 2), 0.0);
+    std::array<int64_t, 8> nrd{};  // senders reading each door
+    struct Rq {
+        int x, b;
+        int64_t n;
+    };
+    std::vector<Rq> rq;
+    for (int64_t x = 0; x < nbx; ++x) {
+        const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+        const noc::XY s = tr ? noc::XY{px[0], int(x) + 2} : noc::XY{px[size_t(x)], 2};
+        std::array<bool, 8> rd{};
+        for (const auto& [c0, w, bank] : segs) {
+            const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
+            if (lo >= hi) {
+                continue;
+            }
+            const double fl = double(noc::flits(double((hi - lo) * w_tb))) * double(ibw);
+            const noc::XY d = tr ? noc::EP_NOC1[size_t(bank)] : noc::EP_NOC0[size_t(bank)];
+            int X = d.first, Y = d.second;
+            if (!tr) {  // NoC0: +x along the door's row, then +y down the sender's column
+                for (; X != s.first; X = (X + 1) % noc::GX) {
+                    lk[size_t((Y * noc::GX + X) * 2)] += fl;
+                }
+                for (; Y != s.second; Y = (Y + 1) % noc::GY) {
+                    lk[size_t((Y * noc::GX + X) * 2 + 1)] += fl;
+                }
+            } else {  // NoC1: -y up the door's column, then -x along the sender's row
+                for (; Y != s.second; Y = (Y - 1 + noc::GY) % noc::GY) {
+                    lk[size_t((Y * noc::GX + X) * 2 + 1)] += fl;
+                }
+                for (; X != s.first; X = (X - 1 + noc::GX) % noc::GX) {
+                    lk[size_t((Y * noc::GX + X) * 2)] += fl;
+                }
+            }
+            rd[size_t(bank)] = true;
+            rq.push_back({int(x), int(bank), ibw});
+        }
+        for (int b = 0; b < 8; ++b) {
+            nrd[size_t(b)] += rd[size_t(b)] ? 1 : 0;
+        }
+    }
+    o.resp_fl = *std::max_element(lk.begin(), lk.end());
+    std::vector<double> qs(size_t(nbx), INF);
+    std::vector<int64_t> nq(size_t(nbx), 0);
+    for (const auto& r : rq) {
+        const noc::XY s = tr ? noc::XY{px[0], r.x + 2} : noc::XY{px[size_t(r.x)], 2};
+        const noc::XY d = tr ? noc::EP_NOC1[size_t(r.b)] : noc::EP_NOC0[size_t(r.b)];
+        const double h = double(noc::hops(noc, s, d));
+        const double q = double(il_req::NIU_Q) +
+                         (double(noc::DOOR_RD) + double(noc::REQ_VC_BUF) * h) / double(std::max<int64_t>(1, nrd[size_t(r.b)]));
+        qs[size_t(r.x)] = std::min(qs[size_t(r.x)], q);
+        nq[size_t(r.x)] += r.n;
+    }
+    for (int64_t x = 0; x < nbx; ++x) {
+        if (nq[size_t(x)] > 0) {
+            o.q_frac = std::min(o.q_frac, std::min(1.0, qs[size_t(x)] / double(nq[size_t(x)])));
+        }
+    }
+    return o;
+}
+
 // PSF step 2: in1_block_us split into its f-independent part (the strip shape, the doors' requests), prepared once per
 // configuration, and its evaluation at an AICLK (the same operations in the same order: the same value)
 struct In1Pre {
@@ -795,8 +910,11 @@ struct In1Pre {
     bool door = false;
     std::array<std::vector<int64_t>, 8> reqs;
     std::array<std::vector<double>, 8> req_fl;  // P7: door_read_cycles' flit floor of each request (f-independent)
+    In1Paths paths{};  // PRV-2 / PRV-3: the response links and request paths (set with a die geometry)
+    bool has_paths = false;
     In1Pre(int64_t pcn_, int64_t nbx_, int64_t nt0_, int64_t Nt_, int64_t Nt_full_, int64_t ibw_, int64_t w_tb_,
-           bool il_, bool trb_, int64_t Kt_, uint32_t l1b_, uint32_t shr_, uint32_t shc_, uint32_t perm_)
+           bool il_, bool trb_, int64_t Kt_, uint32_t l1b_, uint32_t shr_, uint32_t shc_, uint32_t perm_,
+           bool tr_ = false, const std::vector<int>* px_ = nullptr)
         : pcn(pcn_), nbx(nbx_), nt0(nt0_), Nt(Nt_), Nt_full(Nt_full_), ibw(ibw_), w_tb(w_tb_), Kt(Kt_), il(il_), trb(trb_),
           l1b(l1b_), shr(shr_), shc(shc_), perm(perm_) {
         generic = il && l1b;
@@ -817,9 +935,15 @@ struct In1Pre {
                     }
                 }
             }
+            if (px_) {  // PRV-2 / PRV-3 (DESIGN §2.45)
+                paths = in1_paths(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, perm, tr_, *px_);
+                has_paths = true;
+            }
         }
     }
-    double eval(double f, double req_us, bool tr) const {
+    // resp: add the busiest response link (PRV-2; the estimate's blk_at; the grid bounds take the read without it, a
+    // smaller value, so they stay bounds)
+    double eval(double f, double req_us, bool tr, bool resp = false) const {
         if (generic) {
             return in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req_us, tr, il, trb, Kt, l1b, shr, shc, perm);
         }
@@ -853,8 +977,9 @@ struct In1Pre {
             }
             occ = t / (f * 1e3);
         }
+        const double rl = (resp && has_paths && resp_enabled()) ? paths.resp_fl / (f * 1e3) : 0.0;  // PRV-2
         return std::max({s.link / (C::LINK_B_CLK * f * 1e3), double(s.nreq_max) * req_us,
-                         agg ? s.tot / (agg * 1e3) : 0.0, occ, per});
+                         agg ? s.tot / (agg * 1e3) : 0.0, occ, per, rl});
     }
 };
 
@@ -863,7 +988,8 @@ struct In1Pre {
 // same values. P7: held by shared_ptr (a grid's bound terms keep theirs across a memo reset)
 std::shared_ptr<const In1Pre> in1_pre_shared(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full,
                                              int64_t ibw, int64_t w_tb, bool il, bool trb, int64_t Kt, uint32_t l1b,
-                                             uint32_t shr, uint32_t shc, uint32_t perm) {
+                                             uint32_t shr, uint32_t shc, uint32_t perm, bool tr = false,
+                                             const std::vector<int>* px = nullptr) {
     using Key = std::array<int64_t, 15>;
     struct H {
         size_t operator()(const Key& k) const {
@@ -875,11 +1001,20 @@ std::shared_ptr<const In1Pre> in1_pre_shared(int64_t pcn, int64_t nbx, int64_t n
         }
     };
     thread_local std::unordered_map<Key, std::shared_ptr<const In1Pre>, H> memo;
-    const Key k{pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, int64_t(il) | (int64_t(trb) << 1) | (int64_t(cmo_enabled()) << 2),
+    Key k{pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, int64_t(il) | (int64_t(trb) << 1) | (int64_t(cmo_enabled()) << 2),
                 Kt, l1b, shr, shc, perm, 0, 0};
+    if (px) {  // PRV-2 / PRV-3: the die's columns (each < 32: 5 bits; 12 in slot 13, the rest and tr in slot 14)
+        int64_t a0 = 0, a1 = 1;
+        for (size_t i = 0; i < px->size(); ++i) {
+            (i < 12 ? a0 : a1) = ((i < 12 ? a0 : a1) << 5) | int64_t((*px)[i] & 31);
+        }
+        k[13] = a0;
+        k[14] = (a1 << 2) | 2 | int64_t(tr);
+    }
     auto& e = memo[k];
     if (!e) {
-        auto p = std::make_shared<const In1Pre>(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, shr, shc, perm);
+        auto p = std::make_shared<const In1Pre>(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, shr, shc, perm,
+                                                tr, px);
         if (memo.size() > 65536) {
             memo.clear();
             memo.emplace(k, p);
@@ -1122,8 +1257,11 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // ---- in1
     const double B1 = double(ibw * pcn * w_tb);
     p.tb_c = double(pcm * pcn * ibw) * cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw) + c_blk(sh * sw, nb);
+    // PRV-2 / PRV-3: the die's physical columns (cfg.out_px, set on every candidate with a known die; else the
+    // default die's, noc::Die's east-anchor rule)
+    static const std::vector<int> px_default = noc::Die().phys_x;
     p.in1 = in1_pre_shared(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc,
-                           cfg.out_perm);
+                           cfg.out_perm, tr, cfg.out_px.empty() ? &px_default : &cfg.out_px);
     if (!p.in1->generic) {
         p.shp = p.in1->s;  // (In1Pre's s is this in1_shape call at f = 1: the same value)
     }
@@ -1217,7 +1355,7 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     }
     const double req1 = in1_req_us(f, in0_gbps, atb);
     const In1Pre& q = *p.in1;
-    b.rd1 = q.eval(f, req1, b.tr);
+    b.rd1 = q.eval(f, req1, b.tr, true);
     const In1Shape shp = q.generic ? in1_shape(q.pcn, q.nbx, q.nt0, q.Nt, q.Nt_full, q.ibw, q.w_tb, q.il, q.trb, q.Kt,
                                                q.l1b, f, q.shr, q.shc, q.perm)
                                    : p.shp;
@@ -1228,6 +1366,9 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     // still in flight when it may go on). [A]: CP s6's in0 queue mechanism carried over to in1 (register SW, DESIGN
     // §2.0 "fitted or assumed residue")
     b.q1 = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, nreq1)));
+    if (q.has_paths && qpath_enabled()) {  // PRV-3 (DESIGN §2.45): per request path, not the lumped Q_RD
+        b.q1 = q.paths.q_frac;
+    }
     b.iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
     b.sem = C::PKT_CYC / fk;
     double mc1 = p.mc1c / fk;
