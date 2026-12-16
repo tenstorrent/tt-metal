@@ -604,32 +604,19 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_gelu_derivative_polynomial() {
-    if constexpr (APPROXIMATION_MODE) {
-        // H4 and H5 are held in LRegs for the whole loop; H6..H8 come from the programmable
-        // constants (gelu_derivative_polynomial_init<true>).
-        sfpi::vFloat h4 = GELU_DERIV_H4;
-        sfpi::vFloat h5 = GELU_DERIV_H5;
+    // Approximation mode: H4 and H5 are held in LRegs for the whole loop; H6..H8 come from the
+    // programmable constants (gelu_derivative_polynomial_init<true>). Accurate mode: plain floats.
+    const HoistedIf<APPROXIMATION_MODE> h4 = GELU_DERIV_H4;
+    const HoistedIf<APPROXIMATION_MODE> h5 = GELU_DERIV_H5;
 #pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::vFloat val = sfpi::dst_reg[0];
-            sfpi::vFloat result = calculate_gelu_derivative_simple<true, is_fp32_dest_acc_en>(val, h4, h5);
-            if constexpr (!is_fp32_dest_acc_en) {
-                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-            }
-            sfpi::dst_reg[0] = result;
-            sfpi::dst_reg++;
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat val = sfpi::dst_reg[0];
+        sfpi::vFloat result = calculate_gelu_derivative_simple<APPROXIMATION_MODE, is_fp32_dest_acc_en>(val, h4, h5);
+        if constexpr (!is_fp32_dest_acc_en) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
-    } else {
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::vFloat val = sfpi::dst_reg[0];
-            sfpi::vFloat result = calculate_gelu_derivative_simple<false, is_fp32_dest_acc_en>(val);
-            if constexpr (!is_fp32_dest_acc_en) {
-                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-            }
-            sfpi::dst_reg[0] = result;
-            sfpi::dst_reg++;
-        }
+        sfpi::dst_reg[0] = result;
+        sfpi::dst_reg++;
     }
 }
 
