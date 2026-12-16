@@ -144,7 +144,7 @@ bool wait_finished(
 constexpr auto kRouterAnswer = std::chrono::seconds(5);
 
 // The peer increments this stream directly, so its ID must agree across both router layouts.
-uint32_t vc2_packets_received_stream(const InterDomainPort& port) {
+uint32_t vc2_packets_received_stream_id(const InterDomainPort& port) {
     // VC2 follows VC0 directly on routers without VC1, as in VC2_RECEIVER_CHANNEL.
     const auto& builder = fabric_context(port).get_builder_context();
     const uint32_t channel = builder.get_router_channel_layout(port.node, port.eth_chan).senders[1].empty() ? 1 : 2;
@@ -175,7 +175,7 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
           config.to_sender_channel_remote_completion_counters_base_addr,
           config.receiver_channel_remote_ack_counters_base_addr,
           config.receiver_channel_remote_completion_counters_base_addr,
-          size_t{vc2_packets_received_stream(port)},
+          size_t{vc2_packets_received_stream_id(port)},
           // the receiver indexes its per-sender-channel credit arrays (NUM_SENDER_CHANNELS) by the peer's channel id
           config.num_used_sender_channels,
           // a VC2 route spans the larger domain's grid: both ends size their headers alike
