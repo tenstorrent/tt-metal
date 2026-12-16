@@ -14,7 +14,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd); WIN=eval; CLAIM_MIN=${CLAIM_MIN:-300}; STRICT=${STRICT:-1}
 : ${SB:?SB=4|8|16}; case $SB in 4|8|16) ;; *) echo "SB=4|8|16"; exit 8;; esac
 . $HERE/serve_spec_lib_v2.sh  # v2 lib is frozen and unchanged: sourced as is
-SPEC=${SPEC:-$S4/serve_spec/b${SB}_1m_e4m3_tip_k${SK}_vlm_l1s${L1S}_qsarows.spec.json}
+case $SPEC in *_qsarows.spec.json) ;; *) SPEC=${SPEC%.spec.json}_qsarows.spec.json;; esac  # the lib set SPEC (default or env); v10 always runs the _qsarows variant
 O=${O:-$B7/serve_spec/eval10_b${SB}_$(date -u +%m%d_%H%MZ)}; STEPS=${STEPS:-"imgsmoke agentx tau"}; B=$SB; DUR=${DUR:-1800}; TIER=1048576; AXC=$S4/agentx_window/agentx_client_v4.py
 GPQA_BUDGET_S=${GPQA_BUDGET_S:-5400}; TAU_BUDGET_S=${TAU_BUDGET_S:-9000}; IMG_BUDGET_S=${IMG_BUDGET_S:-2700}
 CSV=$S4/gpqa_data/gpqa_diamond.csv; EVAL=$P/b8/b8-vision/eval
