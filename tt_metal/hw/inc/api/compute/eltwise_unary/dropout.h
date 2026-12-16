@@ -5,6 +5,9 @@
 #pragma once
 
 #include "api/compute/common_globals.h"
+#ifdef ARCH_QUASAR
+#include "api/compute/eltwise_unary/rand.h"
+#endif
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_dropout.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
@@ -77,10 +80,9 @@ ALWI void dropout_kernel_init(uint32_t seed = 0) {
 ALWI void dropout_keyed_tile(
     uint32_t idst, uint32_t seed, uint32_t tile_index, uint32_t probability, uint32_t scale_factor) {
 #ifdef ARCH_QUASAR
-    constexpr uint32_t stream_seed_multiplier = 0x9E3779B9U;
     // The seed is a RISC write to config: wait for the previous tile's SFPU work so it can't draw from it.
     MATH(tensix_sync());
-    dropout_kernel_init(seed + tile_index * stream_seed_multiplier);
+    dropout_kernel_init(detail::keyed_fallback_tile_seed(seed, tile_index));
     dropout_tile(idst, probability, scale_factor);
 #else
     MATH(uint32_t face_index = tile_index * 4);
