@@ -96,7 +96,7 @@ struct RxInfo {
     uint32_t x = 0, y = 0, addr = 0;
     uint32_t mesh = 0, chip = 0, reserved = 0;
 };
-static_assert(sizeof(PortInfo) == 72 && std::has_unique_object_representations_v<PortInfo>);
+static_assert(sizeof(PortInfo) == 80 && std::has_unique_object_representations_v<PortInfo>);
 static_assert(sizeof(RxInfo) == 32 && std::has_unique_object_representations_v<RxInfo>);
 
 using RxMap = std::map<uint64_t, RxInfo>;
