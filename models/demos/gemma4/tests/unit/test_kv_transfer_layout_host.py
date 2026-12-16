@@ -1,19 +1,24 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Host-only unit tests for Gemma4ForCausalLM.get_kv_transfer_layout and _align_resume_offsets.
-
-Covers uniform and HMA-shared KV pools, GQA-replicated global heads (26B-A4B, 31B),
-pair-sharded global KV, E2B/E4B kv_shared_layer_map sink layers, dtype tile sizes,
-refusal of bounded sliding rings / lane-sharded KV / multi-DP submeshes, and
-LCM resume-offset alignment across heterogeneous layer block sizes.
+"""Host-only unit tests for Gemma4ForCausalLM P/D KV transfer, sliding retention,
+vision restart alignment, pair-shard page-size validation, and LCM resume alignment.
 """
 
+import math
 from types import SimpleNamespace
 
 import pytest
-import ttnn
+import torch
 
-from models.demos.gemma4.tt.generator_vllm import Gemma4ForCausalLM
+import ttnn
+from models.demos.gemma4.tt.generator_vllm import (
+    Gemma4ForCausalLM,
+    Gemma4UnifiedVisionForConditionalGeneration,
+    Gemma4VisionForConditionalGeneration,
+    gemma4_mm_items_to_restore,
+    gemma4_mm_restart_outside_vision_items,
+)
+from models.demos.gemma4.tt.kv_pair_shard import KV_PAIR_SHARD_ENV
 from models.ttt_compat.tt.generator import Generator
 
 
@@ -57,13 +62,36 @@ def _kv_config(num_blocks: int, groups: list[list[str]]):
     )
 
 
+def _gemma4_31b_vllm_config(block_size: int):
+    layer_types = ["sliding_attention"] * 5 + ["full_attention"]
+    text_config = SimpleNamespace(
+        layer_types=layer_types,
+        num_key_value_heads=16,
+        head_dim=256,
+        num_global_key_value_heads=4,
+        global_head_dim=512,
+        sliding_window=1024,
+    )
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(text_config=text_config), dtype=torch.bfloat16),
+        cache_config=SimpleNamespace(block_size=block_size, cache_dtype="auto"),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, data_parallel_size=1),
+    )
+
+
 def test_uniform_mode_26b_a4b_tp4_replicated_global_heads():
     """26B-A4B on TP=4 (HYBRID=0): sliding has 2 heads/chip x 256, global has 1 replicated head/chip x 512."""
     adapter = _make_adapter()
     num_blocks = 16
     per_layer = [
-        [_FakeTensor((num_blocks, 2, 64, 256), ttnn.bfloat16, chips=4), _FakeTensor((num_blocks, 2, 64, 256), ttnn.bfloat16, chips=4)],
-        [_FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=4), _FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=4)],
+        [
+            _FakeTensor((num_blocks, 2, 64, 256), ttnn.bfloat16, chips=4),
+            _FakeTensor((num_blocks, 2, 64, 256), ttnn.bfloat16, chips=4),
+        ],
+        [
+            _FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=4),
+            _FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=4),
+        ],
     ]
     names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
     layout = adapter.get_kv_transfer_layout([per_layer], _kv_config(num_blocks, [names]))
@@ -97,8 +125,9 @@ def test_hma_shared_buffer_31b_tp4_bfp8():
         )
 
 
-def test_pair_shard_31b_tp8_one_to_one_chip_shards():
+def test_pair_shard_31b_tp8_one_to_one_chip_shards(monkeypatch):
     """31B on TP=8 with GEMMA4_KV_PAIR_SHARD=1 emits 8 single-chip shards matching each chip's half-block."""
+    monkeypatch.setenv(KV_PAIR_SHARD_ENV, "1")
     adapter = _make_adapter()
     num_blocks = 24
     shared_k = _FakeTensor((num_blocks, 2, 64, 256), ttnn.bfloat8_b, chips=8)
@@ -115,13 +144,78 @@ def test_pair_shard_31b_tp8_one_to_one_chip_shards():
         (shared_v, 34816, expected_shards),
     )
 
+    bad_k = _FakeTensor((num_blocks, 2, 256, 256), ttnn.bfloat8_b, chips=8)
+    bad_v = _FakeTensor((num_blocks, 2, 256, 256), ttnn.bfloat8_b, chips=8)
+    with pytest.raises(ValueError, match="SDPA_CHUNK_ALIGN"):  # allow-pytest.raises: host test
+        adapter.get_kv_transfer_layout([[[bad_k, bad_v]]], cfg)
+
+
+def test_pair_shard_get_kv_cache_spec_validates_page_size(monkeypatch):
+    """GEMMA4_KV_PAIR_SHARD=1 accepts page sizes 64 and 128 and rejects 256."""
+    monkeypatch.setenv(KV_PAIR_SHARD_ENV, "1")
+    monkeypatch.setattr(Gemma4ForCausalLM, "_HYBRID_KV_CACHE_GROUPS_ENABLED", True)
+    monkeypatch.setattr(ttnn, "get_num_devices", lambda: 8, raising=False)
+
+    for ok_bs in (64, 128):
+        specs = Gemma4ForCausalLM.get_kv_cache_spec(_gemma4_31b_vllm_config(ok_bs))
+        assert specs["model.layers.5.self_attn"].head_size == 256
+
+    with pytest.raises(ValueError, match="SDPA_CHUNK_ALIGN"):  # allow-pytest.raises: host test
+        Gemma4ForCausalLM.get_kv_cache_spec(_gemma4_31b_vllm_config(256))
+
+
+@pytest.mark.parametrize(
+    ("prompt_tokens", "block_size", "expected_sliding_bs", "expected_full_bs", "expected_restart"),
+    [
+        (1472, 128, 128, 256, 1280),
+        (1250, 64, 64, 128, 1152),
+        (1190, 64, 64, 128, 1152),
+    ],
+)
+def test_hma_sliding_window_retains_full_window_for_d_restart(
+    monkeypatch, prompt_tokens, block_size, expected_sliding_bs, expected_full_bs, expected_restart
+):
+    """SlidingWindowSpec retains the full 1024-token model window for D's earliest recomputed query."""
+    monkeypatch.delenv(KV_PAIR_SHARD_ENV, raising=False)
+    monkeypatch.setattr(Gemma4ForCausalLM, "_HYBRID_KV_CACHE_GROUPS_ENABLED", True)
+    monkeypatch.setattr(
+        Gemma4ForCausalLM,
+        "model_capabilities",
+        {**Gemma4ForCausalLM.model_capabilities, "supports_prefix_caching": True},
+    )
+    monkeypatch.setattr(ttnn, "get_num_devices", lambda: 4, raising=False)
+
+    specs = Gemma4ForCausalLM.get_kv_cache_spec(_gemma4_31b_vllm_config(block_size))
+    sliding_spec = specs["model.layers.0.self_attn"]
+    model_window = 1024
+    resume_align = math.lcm(128, expected_sliding_bs, expected_full_bs)
+    assert sliding_spec.sliding_window == model_window + resume_align
+
+    # Upstream SlidingWindowManager skips max(0, num_computed - spec.sliding_window + 1)
+    # and nulls skipped // sliding_bs leading blocks.
+    skipped = max(0, prompt_tokens - sliding_spec.sliding_window + 1)
+    first_allocated_key = (skipped // expected_sliding_bs) * expected_sliding_bs
+
+    # Upstream NixlBaseConnectorScheduler transfers the last cdiv(spec.sliding_window, bs) + 1 blocks.
+    total_blocks = math.ceil(prompt_tokens / expected_sliding_bs)
+    blocks_per_sw = math.ceil(sliding_spec.sliding_window / expected_sliding_bs) + 1
+    first_transferred_key = max(0, total_blocks - blocks_per_sw) * expected_sliding_bs
+
+    restart = ((prompt_tokens - 1) // resume_align) * resume_align
+    assert restart == expected_restart
+    first_required_key = max(0, restart - model_window + 1)
+    assert first_allocated_key <= first_required_key
+    assert first_transferred_key <= first_required_key
+
 
 def test_e2b_kv_shared_sink_layers_declare_empty_parts():
     """E2B/E4B sink layers in kv_shared_layer_map return () so only source layers transfer KV."""
     adapter = _make_adapter(kv_shared_map={2: 0, 3: 1})
     num_blocks = 8
-    k0, v0 = _FakeTensor((num_blocks, 1, 128, 256), ttnn.bfloat16, chips=1), _FakeTensor((num_blocks, 1, 128, 256), ttnn.bfloat16, chips=1)
-    k1, v1 = _FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=1), _FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=1)
+    k0 = _FakeTensor((num_blocks, 1, 128, 256), ttnn.bfloat16, chips=1)
+    v0 = _FakeTensor((num_blocks, 1, 128, 256), ttnn.bfloat16, chips=1)
+    k1 = _FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=1)
+    v1 = _FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=1)
     per_layer = [[k0, v0], [k1, v1], [k0, v0], [k1, v1]]
     names = [f"model.layers.{i}.self_attn" for i in range(4)]
 
@@ -133,18 +227,45 @@ def test_e2b_kv_shared_sink_layers_declare_empty_parts():
     assert layout[names[3]] == ()
 
 
-def test_refuses_bounded_sliding_lanes_and_multi_dp():
+def test_vision_restart_handles_wrapped_boi_and_lcm_alignment():
+    """Wrapped Gemma 4 images ([BOI=255999, IMG=258880, ..., EOI=258881]) rewind cleanly under 128 and 256 alignment."""
+    boi, img, eoi = 255999, 258880, 258881
+    prompt = torch.full((1, 400), 42, dtype=torch.long)
+    prompt[0, 31] = boi
+    prompt[0, 32:288] = img
+    prompt[0, 288] = eoi
+
+    # 400-token HMA case (align=256): restart 399 -> 256 cuts [31, 289) -> must rewind to 0 and mark user 0 to restore.
+    aligned_256 = [(399 // 256) * 256]
+    restarted_256 = gemma4_mm_restart_outside_vision_items(aligned_256, prompt, [[31]], [[258]], [img], align=256)
+    assert restarted_256 == [0]
+    assert gemma4_mm_items_to_restore(restarted_256, [400], [[31]], [[258]]) == [0]
+
+    # 340-token uniform case (align=128): restart 339 -> 256 cuts [31, 289) -> must rewind to 0.
+    aligned_128 = [(339 // 128) * 128]
+    restarted_128 = gemma4_mm_restart_outside_vision_items(aligned_128, prompt, [[31]], [[258]], [img], align=128)
+    assert restarted_128 == [0]
+    assert gemma4_mm_items_to_restore(restarted_128, [340], [[31]], [[258]]) == [0]
+
+
+def test_refuses_vision_pd_bounded_sliding_lanes_and_multi_dp():
     cfg = _kv_config(8, [["model.layers.0.self_attn"]])
     k = _FakeTensor((8, 1, 64, 256), chips=1)
     v = _FakeTensor((8, 1, 64, 256), chips=1)
 
-    with pytest.raises(ValueError, match="GEMMA4_BOUNDED_SLIDING_KV_CACHE=0"):
+    for vision_cls in (Gemma4VisionForConditionalGeneration, Gemma4UnifiedVisionForConditionalGeneration):
+        vis = object.__new__(vision_cls)
+        vis.data_parallel = 1
+        with pytest.raises(ValueError, match="P/D KV transfer"):  # allow-pytest.raises: host test
+            vis.get_kv_transfer_layout([[[k, v]]], cfg)
+
+    with pytest.raises(ValueError, match="BOUNDED_SLIDING"):  # allow-pytest.raises: host test
         _make_adapter(bounded_sliding=True).get_kv_transfer_layout([[[k, v]]], cfg)
 
-    with pytest.raises(ValueError, match="lane-sharded KV"):
+    with pytest.raises(ValueError, match="lane-sharded KV"):  # allow-pytest.raises: standalone --noconftest host test
         _make_adapter(lanes=True).get_kv_transfer_layout([[[k, v]]], cfg)
 
-    with pytest.raises(ValueError, match="single DP submesh"):
+    with pytest.raises(ValueError, match="single DP submesh"):  # allow-pytest.raises: standalone --noconftest host test
         _make_adapter().get_kv_transfer_layout([[[k, v]], [[k, v]]], cfg)
 
 
