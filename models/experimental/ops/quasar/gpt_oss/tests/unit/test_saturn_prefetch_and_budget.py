@@ -928,10 +928,22 @@ def test_zero_sync_prefetch_uses_op_signals_without_host_sync(monkeypatch):
 
     assert len(allocated_slots) == 3
     assert events == [
-        ("copy", 0), ("signal", 0), ("wait", 0, True), ("sparse_mm", 0),
-        ("copy", 1), ("signal", 0), ("wait", 0, True), ("sparse_mm", 1),
-        ("copy", 2), ("signal", 0), ("wait", 0, True), ("sparse_mm", 2),
-        ("copy", 0), ("signal", 0), ("wait", 0, True), ("sparse_mm", 0),
+        ("copy", 0),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 0),
+        ("copy", 1),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 1),
+        ("copy", 2),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 2),
+        ("copy", 0),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 0),
     ]
 
     prefetch.stop(dev)
