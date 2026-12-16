@@ -21,9 +21,11 @@ namespace sfpu {
 // ToDo: use sfpi API
 
 // _trunc_body_ reads the constant 23 from LReg3 and never writes it. The per-row loops in this
-// file load it once per call (_load_trunc_k23_) and instantiate the bodies with LOAD_K23 = false;
-// sfpi does not allocate LReg3 inside those loops (checked on the math ELF). Callers that wrap the
-// bodies in their own sfpi code (rdiv, fmod, remainder) keep the default and load it per element.
+// file load it once per call (_load_trunc_k23_) and instantiate the bodies with LOAD_K23 = false.
+// The compiler does not see that load, so this is correct only while sfpi allocates no LReg3 inside
+// those loops: the math ELF must have no LReg3 write in them other than the hoisted SFPLOADI. Callers
+// that wrap the bodies in their own sfpi code (rdiv, fmod, remainder) keep the default and load it
+// per element.
 sfpi_inline void _load_trunc_k23_() { TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_SHORT, 23); }
 
 // compute truncate to zero
@@ -93,7 +95,7 @@ template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 sfpi_inline void _calculate_floor_() {
     _load_trunc_k23_();
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::dst_reg[0] = _floor_body_<false>(sfpi::dst_reg[0]);
+        sfpi::dst_reg[0] = _floor_body_<false /*LOAD_K23*/>(sfpi::dst_reg[0]);
         sfpi::dst_reg++;
     }
 }
@@ -102,7 +104,7 @@ template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 sfpi_inline void _calculate_ceil_() {
     _load_trunc_k23_();
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::dst_reg[0] = _ceil_body_<false>(sfpi::dst_reg[0]);
+        sfpi::dst_reg[0] = _ceil_body_<false /*LOAD_K23*/>(sfpi::dst_reg[0]);
         sfpi::dst_reg++;
     }
 }
@@ -111,7 +113,7 @@ template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 sfpi_inline void _calculate_trunc_() {
     _load_trunc_k23_();
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::dst_reg[0] = _trunc_body_<false>(sfpi::dst_reg[0]);
+        sfpi::dst_reg[0] = _trunc_body_<false /*LOAD_K23*/>(sfpi::dst_reg[0]);
         sfpi::dst_reg++;
     }
 }
@@ -121,7 +123,7 @@ sfpi_inline void _calculate_frac_() {
     _load_trunc_k23_();
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::dst_reg[0] = x - _trunc_body_<false>(x);
+        sfpi::dst_reg[0] = x - _trunc_body_<false /*LOAD_K23*/>(x);
         sfpi::dst_reg++;
     }
 }
