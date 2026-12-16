@@ -85,17 +85,10 @@ def _run(
     def q_buffer_factor(sq: int) -> int:
         return 2 if -(-b * nh * -(-sq // q_chunk) // num_cores) > 1 else 1
 
-    # The JIT cache keeps binaries on disk across runs and commits, so a kernel
-    # that an earlier run compiled per length would add no binary here. The
-    # scale is a compile-time arg of the compute kernel, so the test draws one
-    # of about 700,000 scales, which no earlier run has likely built: its
-    # compute binary is then in this process's build directory, and no length
-    # may add one there. That proves that the compute kernel doesn't compile
-    # per length. The draw uses secrets, since tests seed the random module.
-    # The reader and writer don't take the scale, so for them the check holds
-    # only where an earlier run hasn't built their binaries, and only at a
-    # length that adds no program: a new Q buffer factor changes the reader's
-    # compile args. Nothing in the cache is removed.
+    # The scale is a compile-time arg of the compute kernel, so a random one makes
+    # its binary new in this run: the first length must compile it, and no other
+    # length may add one. It comes from secrets, not random: the tests seed
+    # random, so the scale would repeat every run and the check pass vacuously.
     scale = d**-0.5 * (1 + secrets.randbits(20) / 2**24)
     before = _sdpa_kernel_builds()
     sdpa(*inputs(*lengths[0]), scale)
