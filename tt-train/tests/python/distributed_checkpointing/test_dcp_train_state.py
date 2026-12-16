@@ -122,7 +122,8 @@ def test_generator_without_stored_state_warns(monkeypatch):
 def test_capture_and_restore_default_to_this_process_position(monkeypatch, expect_error):
     """Without a position, both take this process's position as save and load number it without ranks=: its rank in
     its current context (0 without a distributed context, here 3 under a faked one, so a default hard-coded to 0
-    fails), never its MPI world rank, 7 here, which differs in a split launch. A negative position is refused."""
+    fails), never its MPI world rank, 7 here, which differs in a split launch. A negative position is refused, and so is
+    one that is not an integer, rather than truncated."""
     assert this_position() == 0 and list(capture_rng()["ranks"]) == ["0"]
     fake_context(monkeypatch, 3, 5, world_rank=7)
     assert this_position() == 3
@@ -134,6 +135,10 @@ def test_capture_and_restore_default_to_this_process_position(monkeypatch, expec
     for call in (lambda: capture_rng(position=-1), lambda: restore_rng(state, position=-1)):
         with expect_error(ValueError, r"^position -1 is not a rank's position in its group: positions start at 0$"):
             call()
+    for position in (1.5, "1"):
+        for call in (lambda: capture_rng(position=position), lambda: restore_rng(state, position=position)):
+            with expect_error(TypeError, r"cannot be interpreted as an integer"):
+                call()
 
 
 def test_a_rank_restores_only_its_own_entry():

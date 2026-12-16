@@ -38,6 +38,7 @@ when it refuses a state), then the dataloader, then the generators. A component 
 
 from __future__ import annotations
 
+import operator
 import os
 import random
 import sys
@@ -74,12 +75,14 @@ def this_position() -> int:
 
 
 def _position(position: int | None) -> int:
-    """``position`` checked, or this process's position (``this_position``) when it is ``None``."""
+    """``position`` checked (an integer, 0 or more), or this process's position (``this_position``) when it is
+    ``None``."""
     if position is None:
         return this_position()
-    if int(position) < 0:
+    position = operator.index(position)  # 1.5 or "1" is refused, not truncated, as ranks= refuses it
+    if position < 0:
         raise ValueError(f"position {position} is not a rank's position in its group: positions start at 0")
-    return int(position)
+    return position
 
 
 def _mt19937_text_tokens() -> int:
@@ -92,7 +95,7 @@ def capture_rng(position: int | None = None) -> dict:
     numpy, ttml.init and torch when it is imported. A multi-rank save merges every rank's entry into one block, keyed
     by the ranks' positions in the saving group. By default ``position`` is this process's rank in its current
     context, its position when every rank saves; a rank listed alone in ``ranks=`` is position 0. A negative
-    ``position`` is a ``ValueError``."""
+    ``position`` is a ``ValueError``, one that is not an integer a ``TypeError``."""
     return {"format": RNG_FORMAT, "ranks": {str(_position(position)): capture_process_rng()}}
 
 
@@ -165,7 +168,8 @@ def restore_rng(state: dict, position: int | None = None) -> list[str]:
     """Restore the generators ``capture_rng`` recorded for ``position`` (by default this process's position, as
     ``capture_rng`` takes it); returns the names restored (``rng.ttml``, ``rng.python``, ``rng.numpy``,
     ``rng.ttml_init``, ``rng.torch``). A position without an entry keeps its generators, with a warning; torch's is
-    restored only when torch is imported. A negative ``position`` is a ``ValueError``."""
+    restored only when torch is imported. A negative ``position`` is a ``ValueError``, one that is not an integer a
+    ``TypeError``."""
     position = _position(position)
     _check_rng_format(state)
     entries = state["ranks"]
