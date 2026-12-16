@@ -455,7 +455,7 @@ plus: paused minutes = (forward 2 + forward 3 seconds in `rec/s42/p1-fwd-{1,2}.j
 slower block rate seen at 20:10 PST (94 s against 88 s); pace outside the pauses over 15 % down: a note with the
 cores. If the small rows are not out by 23:10 PST: a ROWS note with the new time before 23:20 PST.
 
-## 23:25 PST 12-15: run 7784 hand-off (woken by the `rate` probe's latest-wake time)
+## 23:20 PST 12-15: run 7784 hand-off (woken by the `rate` probe's latest-wake time)
 
 State of step (3), the fast recipe in the authors' code on yyz2-c21u08 (run rec-s42-r4, pid 2125541 there):
 - Small pass ended 22:35 PST with no pause: forwards took 4509.0, 4603.4 and 4711.2 s. Learned upscale done 22:37 PST (116 s).
