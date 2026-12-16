@@ -123,7 +123,7 @@ uint32_t out_ready_addr = GlobalSemaphore(global_sem::out_ready).address();
 
 ## MeshSockets
 
-A device-to-device `MeshSocket` is a user-managed resource, like a `GlobalSemaphore`: the program declares a parameter, one data-movement kernel on each endpoint node binds it, and each execution supplies the object. The declarations are experimental and live in advanced options: `ProgramSpec::advanced_options.mesh_socket_parameters`, `KernelSpec::advanced_options.mesh_socket_bindings`, and `ProgramRunArgs::advanced_options.mesh_socket_args` (`experimental/metal2_host_api/mesh_socket_parameter.hpp`, `advanced_options.hpp`). `H2DSocket` and `D2HSocket` (host-to-device and device-to-host streams over PCIe) are separate classes, not kinds of `MeshSocket`. They have no binding; they are [Appendix A](../audit/metal2_audit.md#h2d--d2h-socket--unsupported).
+A device-to-device `MeshSocket` is a user-managed resource, like a `GlobalSemaphore`: the program declares a parameter, one data-movement kernel on each endpoint node binds it, and each execution supplies the object. The declarations are experimental and live in advanced options: `ProgramSpec::advanced_options.mesh_socket_parameters`, `KernelSpec::advanced_options.mesh_socket_bindings`, and `ProgramRunArgs::advanced_options.mesh_socket_args` (`experimental/metal2_host_api/mesh_socket_parameter.hpp`, `advanced_options.hpp`).
 
 ```cpp
 // Legacy (per coordinate, per endpoint core):
