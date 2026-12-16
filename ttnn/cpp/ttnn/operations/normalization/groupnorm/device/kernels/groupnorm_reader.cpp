@@ -99,10 +99,11 @@ FORCE_INLINE uint32_t float_bits_median3(uint32_t a, uint32_t b, uint32_t c) {
     constexpr uint32_t MASK = SIGN | (SIGN - 1);
     auto key = [](uint32_t u) { return (u & SIGN) ? (~u & MASK) : (u | SIGN); };
     const uint32_t ka = key(a), kb = key(b), kc = key(c);
-    if ((ka <= kb) == (kb <= kc)) {
+    // Each test is two-sided and non-strict, so equal samples still pick the median (a == b < c returns a).
+    if ((ka <= kb && kb <= kc) || (kc <= kb && kb <= ka)) {
         return b;
     }
-    if ((kb <= ka) == (ka <= kc)) {
+    if ((kb <= ka && ka <= kc) || (kc <= ka && ka <= kb)) {
         return a;
     }
     return c;

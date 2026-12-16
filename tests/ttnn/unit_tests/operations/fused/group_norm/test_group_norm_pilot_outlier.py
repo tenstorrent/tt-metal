@@ -66,15 +66,9 @@ def _memory_config(kind, HW):
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, spec)
 
 
-@pytest.mark.parametrize("sigma", [25.0, 100.0])
-@pytest.mark.parametrize("where", ["row0", "pilot_mid", "other"])
-@pytest.mark.parametrize("HW", [256, 4096])
-@pytest.mark.parametrize("kind", ["dram", "height", "block"])
-def test_pilot_outlier_bf16(device, kind, HW, where, sigma):
-    row = {"row0": 0, "pilot_mid": 32 * (HW // 64), "other": HW // 2 + 3}[where]
-    pilot_row = 0 if kind != "dram" else 32 * (HW // 64)
-    factor = PILOT_HIT_FACTOR if row == pilot_row else FLOOR_FACTOR
-    x = _input(HW, row, sigma)
+def _check_against_floor(device, kind, HW, x, factor):
+    """Runs bf16 group_norm with random gamma / beta on `x` and checks rel RMS <= factor x the bf16 rounding floor and
+    the max abs error."""
     torch.manual_seed(1)
     gamma = torch.rand(C) + 0.5
     beta = torch.rand(C) - 0.5
@@ -95,6 +89,33 @@ def test_pilot_outlier_bf16(device, kind, HW, where, sigma):
     print(f"\nrel RMS {err:.5f} (floor {floor:.5f}), max abs {max_abs:.4f}")
     assert err <= factor * floor, f"rel RMS {err:.5f} > {factor} x bf16 floor {floor:.5f}"
     assert max_abs <= MAX_ABS, f"max abs error {max_abs:.4f} > {MAX_ABS}"
+
+
+@pytest.mark.parametrize("sigma", [25.0, 100.0])
+@pytest.mark.parametrize("where", ["row0", "pilot_mid", "other"])
+@pytest.mark.parametrize("HW", [256, 4096])
+@pytest.mark.parametrize("kind", ["dram", "height", "block"])
+def test_pilot_outlier_bf16(device, kind, HW, where, sigma):
+    row = {"row0": 0, "pilot_mid": 32 * (HW // 64), "other": HW // 2 + 3}[where]
+    pilot_row = 0 if kind != "dram" else 32 * (HW // 64)
+    factor = PILOT_HIT_FACTOR if row == pilot_row else FLOOR_FACTOR
+    _check_against_floor(device, kind, HW, _input(HW, row, sigma), factor)
+
+
+@pytest.mark.parametrize("kind", ["dram", "height", "block"])
+def test_pilot_median_with_tied_samples_bf16(device, kind):
+    """The pilot is the median of the group's first, middle and last channel at the pilot row. With the first two
+    equal and the last an outlier below them, the median is the tied value, so the result stays at the floor."""
+    HW = 4096
+    pilot_row = 0 if kind != "dram" else 32 * (HW // 64)
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, HW, C)
+    cg = C // G
+    for g in range(G):
+        x[0, 0, pilot_row, g * cg] = 0.25
+        x[0, 0, pilot_row, g * cg + cg // 2] = 0.25
+        x[0, 0, pilot_row, g * cg + cg - 1] = -100.0
+    _check_against_floor(device, kind, HW, x.to(torch.bfloat16).float(), FLOOR_FACTOR)
 
 
 # A non-zero-mean group: Q accumulates x * (x - k), so an error in x - k is weighted by x, which a zero-mean group
