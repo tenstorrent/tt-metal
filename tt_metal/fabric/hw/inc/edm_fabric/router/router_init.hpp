@@ -143,6 +143,61 @@ __attribute__((noinline)) void restore_keepalive() {
     }
 }
 
+// EXPERIMENTAL (Blackhole): RX FEC decoder bypass. rx_pcs_Cfg_2 bit 8 skips the RS(544,514) decoder on this link's RX
+// side (the TX side still encodes and the link stays up), about 110 ns less per link. A frame with errors is then
+// dropped by the MAC (bad FCS) instead of corrected, and the sending TX queue resends it once
+// ETH_TXQ_REMOTE_SEQ_TIMEOUT passes without an ack, so the router also shortens that timeout. The teardown master
+// applies both at init and restores the firmware's values at teardown; a process that dies without a teardown leaves
+// them until a reset.
+constexpr bool sets_fec_decoder_bypass = eth_fec_decoder_bypass && is_teardown_master;
+constexpr bool sets_resend_timeout = eth_txq_resend_timeout != 0 && is_teardown_master;
+#if defined(ARCH_BLACKHOLE)
+constexpr uint32_t eth_rx_pcs_cfg_2_addr = 0xFFBA3634;  // rx_pcs_Cfg_2, in the MAC/PCS block at 0xFFBA0000
+constexpr uint32_t eth_rx_fec_decoder_bypass_bit = 1u << 8;
+#endif
+struct FirmwareLinkSettings {
+    uint32_t rx_pcs_cfg_2;
+    uint32_t sender_queue_resend_timeout;
+    uint32_t receiver_queue_resend_timeout;
+};
+FirmwareLinkSettings firmware_link_settings;  // the firmware's values, restored at teardown
+
+__attribute__((noinline)) void set_link_settings() {
+#if defined(ARCH_BLACKHOLE)
+    if constexpr (sets_resend_timeout) {
+        firmware_link_settings.sender_queue_resend_timeout =
+            eth_txq_reg_read(sender_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT);
+        eth_txq_reg_write(sender_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT, eth_txq_resend_timeout);
+        if constexpr (receiver_txq_id != sender_txq_id) {
+            firmware_link_settings.receiver_queue_resend_timeout =
+                eth_txq_reg_read(receiver_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT);
+            eth_txq_reg_write(receiver_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT, eth_txq_resend_timeout);
+        }
+    }
+    if constexpr (sets_fec_decoder_bypass) {
+        volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(eth_rx_pcs_cfg_2_addr);
+        firmware_link_settings.rx_pcs_cfg_2 = *cfg;
+        *cfg = firmware_link_settings.rx_pcs_cfg_2 | eth_rx_fec_decoder_bypass_bit;
+    }
+#endif
+}
+
+__attribute__((noinline)) void restore_link_settings() {
+#if defined(ARCH_BLACKHOLE)
+    if constexpr (sets_fec_decoder_bypass) {
+        *reinterpret_cast<volatile uint32_t*>(eth_rx_pcs_cfg_2_addr) = firmware_link_settings.rx_pcs_cfg_2;
+    }
+    if constexpr (sets_resend_timeout) {
+        eth_txq_reg_write(
+            sender_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT, firmware_link_settings.sender_queue_resend_timeout);
+        if constexpr (receiver_txq_id != sender_txq_id) {
+            eth_txq_reg_write(
+                receiver_txq_id, ETH_TXQ_REMOTE_SEQ_TIMEOUT, firmware_link_settings.receiver_queue_resend_timeout);
+        }
+    }
+#endif
+}
+
 // Zeroes one block of L1 credit counters (a word per sender channel): this router's receiver's first-level-ack and
 // completion counts, which its credit frames carry to the remote sender, or the block where the remote receiver's
 // credit frames land for this router's sender.
@@ -155,6 +210,7 @@ FORCE_INLINE void zero_credit_counters(size_t block_addr) {
 __attribute__((noinline)) void init_txqs() {
     eth_txq_reg_write(sender_txq_id, ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD, DEFAULT_NUM_ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD);
     set_keepalive();
+    set_link_settings();
     if constexpr (receiver_txq_id != sender_txq_id) {
         if constexpr (is_receiver_role) {
             // The receiver's queue carries completion credits; its counters start at 0. The block holds a count per
@@ -396,6 +452,7 @@ __attribute__((noinline, cold)) void teardown() {
     noc_clear_packet_tags(noc_index);  // tagged writes do not reset the command buffers' transaction IDs
 #endif
     sync_erisc(Phase::TEARDOWN_DONE);
+    restore_link_settings();
     restore_keepalive();
     if constexpr (is_teardown_master) {
         *edm_status() = tt::tt_fabric::EDMStatus::TERMINATED;
