@@ -95,24 +95,36 @@ class TtLanguageModel(LightweightModule):
         """``(first row, rows)`` of each prefill chunk of a ``rows``-row prompt."""
         return prefill_chunk_spans(rows, self.chunk_rows)
 
-    def host_last_token_selector(self, prompt_len: int, rows: int) -> ttnn.Tensor:
-        """Picks the prompt's last token out of a ``rows``-row prefill's last chunk, on host: ``[1, 1, TILE,
-        last chunk rows]``, row 0 one-hot at the token's row. A prompt pads to a multiple of
-        ``PREFILL_ROW_ALIGN`` rows, fewer than a prefill chunk, so the last token is always in the last chunk."""
+    def host_logit_row_selector(self, prompt_len: int, rows: int, logit_rows: int = 1) -> ttnn.Tensor:
+        """Picks the prompt's last token and the ``logit_rows - 1`` rows after it out of a ``rows``-row prefill's
+        last chunk, on host: ``[1, 1, TILE, last chunk rows]``, row ``j`` one-hot at prefill row
+        ``prompt_len - 1 + j``. A prompt pads to a multiple of ``PREFILL_ROW_ALIGN`` rows, fewer than a prefill
+        chunk, so the last token is in the last chunk unless rows after it push the padding into a new chunk
+        (``selects_last_chunk``)."""
+        assert self.selects_last_chunk(prompt_len, rows, logit_rows), (
+            f"prefill rows {prompt_len - 1} to {prompt_len + logit_rows - 2} are not all in the last chunk of "
+            f"{rows} rows"
+        )
         start, chunk_rows = self.chunk_spans(rows)[-1]
-        assert start < prompt_len <= rows, f"a {prompt_len}-token prompt does not end in the last chunk of {rows} rows"
         selector = torch.zeros(1, 1, TILE, chunk_rows)
-        selector[0, 0, 0, prompt_len - 1 - start] = 1.0
+        picked = torch.arange(logit_rows)
+        selector[0, 0, picked, prompt_len - 1 + picked - start] = 1.0
         return ttnn.from_torch(selector, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    def selects_last_chunk(self, prompt_len: int, rows: int, logit_rows: int) -> bool:
+        """Whether a ``rows``-row prefill's last chunk holds the prompt's last token and the
+        ``logit_rows - 1`` rows after it, and a tile row holds their logits."""
+        start, _ = self.chunk_spans(rows)[-1]
+        return logit_rows <= TILE and start < prompt_len and prompt_len - 1 + logit_rows <= rows
 
     @property
     def vocab(self) -> int:
         return sum(chunk.n for chunk in self.lm_head)
 
-    def _next_token_logits(self, x) -> ttnn.Tensor:
-        """The logits of row 0 of ``x`` ``[1, 1, TILE, hidden]``, sharded as the decode residual, as
-        ``[1, 1, 1, vocab]`` row-major in DRAM: reading one row back moves a 32nd of the tile row.
-        Consumes ``x``."""
+    def _head_logits(self, x, logit_rows: int = 1) -> ttnn.Tensor:
+        """The logits of the first ``logit_rows`` rows of ``x`` ``[1, 1, TILE, hidden]``, sharded as the decode
+        residual, as ``[1, 1, logit_rows, vocab]`` row-major in DRAM: reading one row back moves a 32nd of the
+        tile row. Consumes ``x``."""
         normed = self.norm(x, **self.decode_norm)
         ttnn.deallocate(x)
         sharded = ttnn.to_memory_config(normed, self.lm_head[0].input_memory_config)
@@ -124,7 +136,9 @@ class TtLanguageModel(LightweightModule):
             ttnn.deallocate(logits)
             rows.append(
                 ttnn.untilize_with_unpadding(
-                    interleaved, output_tensor_end=(0, 0, 0, chunk.n - 1), memory_config=DECODE_MEMORY_CONFIG
+                    interleaved,
+                    output_tensor_end=(0, 0, logit_rows - 1, chunk.n - 1),
+                    memory_config=DECODE_MEMORY_CONFIG,
                 )
             )
             ttnn.deallocate(interleaved)
@@ -134,13 +148,16 @@ class TtLanguageModel(LightweightModule):
             ttnn.deallocate(chunk_row)
         return row
 
-    def prefill(self, x, chunks: list[PrefillChunk], last_token_selector: ttnn.Tensor) -> ttnn.Tensor:
+    def prefill(
+        self, x, chunks: list[PrefillChunk], logit_row_selector: ttnn.Tensor, logit_rows: int = 1
+    ) -> ttnn.Tensor:
         """Writes the prompt ``x`` ``[1, 1, rows, hidden]`` to the caches from index 0, chunk by chunk,
         each chunk through every layer before the next. Consumes ``x``.
 
         Returns the logits after the prompt's last token, ``[1, 1, 1, vocab]`` row-major in DRAM, as
-        ``decode`` does. The ``host_last_token_selector`` on device picks that token from the last chunk,
-        so the prompt length is data the prefill reads, not part of its ops.
+        ``decode`` does; with ``logit_rows``, also after each of the rows that follow it,
+        ``[1, 1, logit_rows, vocab]``. The ``host_logit_row_selector`` on device picks those rows from the
+        last chunk, so the prompt length is data the prefill reads, not part of its ops.
         """
         hidden = x.shape[-1]
         for chunk in chunks:
@@ -153,12 +170,12 @@ class TtLanguageModel(LightweightModule):
                 ttnn.deallocate(h)
         ttnn.deallocate(x)
         last = ttnn.matmul(
-            last_token_selector, h, memory_config=DECODE_MEMORY_CONFIG, compute_kernel_config=self.compute_config
+            logit_row_selector, h, memory_config=DECODE_MEMORY_CONFIG, compute_kernel_config=self.compute_config
         )
         ttnn.deallocate(h)
         last_sharded = ttnn.interleaved_to_sharded(last, self.residual_memory_config)
         ttnn.deallocate(last)
-        return self._next_token_logits(last_sharded)
+        return self._head_logits(last_sharded, logit_rows)
 
     def decode(self, x, cos, sin, cache_index) -> ttnn.Tensor:
         """Writes the token in row 0 of ``x`` ``[1, 1, DECODE_ROWS, hidden]`` at ``cache_index``. Consumes ``x``.
@@ -169,4 +186,4 @@ class TtLanguageModel(LightweightModule):
         ttnn.deallocate(x)
         for layer, cache in zip(self.layers, self.caches):
             residual = layer.forward_decode(residual, cos, sin, cache_index, cache)
-        return self._next_token_logits(residual)
+        return self._head_logits(residual)

@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from typing import Callable, NamedTuple
 
@@ -10,13 +11,14 @@ import torch.nn.functional as F
 
 import ttnn
 from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
+from models.experimental.alpamayo2_edge.tt.positions import TtDecodePositions
 from models.experimental.alpamayo2_edge.tt.frame_store import FrameKeys, FrameStore, SlotPlan, StoreShape
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import PREFILL_INPUT_MEMORY_CONFIG, prefill_rows
 from models.experimental.alpamayo2_edge.tt.text.prefill import prefill_chunks
 from models.experimental.alpamayo2_edge.tt.text.rope import host_prefill_tables
 from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
-from models.experimental.alpamayo2_edge.tt.trace import PendingToken, StepOutputs, TtTrace, copy_to_device
+from models.experimental.alpamayo2_edge.tt.trace import PendingTokens, StepOutputs, TtTrace, copy_to_device
 from models.experimental.alpamayo2_edge.tt.vision.frames import select_frames
 from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
 
@@ -25,6 +27,11 @@ def prompt_len(inputs: ModelInputs) -> int:
     if inputs.input_ids.shape[0] != 1:
         raise ValueError(f"the model prefills one prompt, got a batch of {inputs.input_ids.shape[0]}")
     return inputs.input_ids.shape[1]
+
+
+def host_row_tile(values: torch.Tensor) -> ttnn.Tensor:
+    """``[n]`` ids or flags as a uint32 ``[1, 1, 1, n]`` tile on host."""
+    return ttnn.from_torch(values.reshape(1, 1, 1, -1), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT)
 
 
 def host_indices(indices: torch.Tensor) -> ttnn.Tensor:
@@ -38,6 +45,7 @@ class PrefillShape(NamedTuple):
     rows: int
     encoded_grids: tuple  # the grids of the frames the tower encodes
     store: StoreShape | None  # None without frame keys
+    drafted: bool  # with rows after the prompt for a draft of its chain of thought
 
 
 @dataclass(frozen=True)
@@ -59,17 +67,22 @@ class PrefillInputs:
     """
 
     patches: list[ttnn.Tensor]  # one per frame group, as the vision tower runs them
-    token_ids: ttnn.Tensor  # uint32 [1, rows], token id 0 past the prompt
+    token_ids: ttnn.Tensor  # uint32 [1, rows], the draft after the prompt, then token id 0
     # uint32 [1, rows]: each row's table row. A text row takes its token embedding, an image row its image token,
     # from the tower if its frame is encoded and else from the store, so the gather copies the image tokens exactly.
     source_rows: ttnn.Tensor
     cos: list[ttnn.Tensor]  # one per prefill chunk
     sin: list[ttnn.Tensor]
-    last_token_selector: ttnn.Tensor  # TtLanguageModel.host_last_token_selector
+    logit_row_selector: ttnn.Tensor  # TtLanguageModel.host_logit_row_selector
     # None unless the prompt has frame keys and encodes frames: uint32 [1, k * slot_rows], the table rows of
     # the k encoded frames' tokens, a slot each (SlotPlan.write_rows), and their slots (SlotPlan.host_slot_table).
     store_write_rows: ttnn.Tensor | None = None
     store_write_slots: ttnn.Tensor | None = None
+    # None without draft rows; else uint32 [1, 1, 1, draft tokens + 1] tiles, as TtTokenSampler.draw_draft reads them.
+    # The draft, then the vocabulary size, which no draw takes.
+    draft_expected: ttnn.Tensor | None = None
+    # One in the row that takes the anchor, else zero.
+    draft_anchor: ttnn.Tensor | None = None
 
     def tensors(self) -> list[ttnn.Tensor]:
         """Every tensor, in field order."""
@@ -106,12 +119,25 @@ class TtTracedPrefill:
     keeps its shape, encodes only the frames the previous keyed prompt did not list. A stream whose ticks each add
     one frame per camera then encodes those frames only, at one shape from tick to tick. The store outlives the
     inputs, so a prompt without keys leaves it as it is.
+
+    A drafted prompt (``plan`` with ``drafted``) has the sampler's ``draft_tokens`` rows after it for a draft of
+    its chain of thought, such as a stream's previous one, at the rows and rotary positions decode steps would give them. The
+    sampler draws after the prompt and after each draft row (``TtTokenSampler.draw_draft``), and the prefill
+    leaves the decode positions after the draft tokens it keeps, so the decode steps continue from there.
     """
 
     def __init__(
-        self, device, vision: TtVisionTower, language_model: TtLanguageModel, text_config, sampler: TtTokenSampler
+        self,
+        device,
+        vision: TtVisionTower,
+        language_model: TtLanguageModel,
+        text_config,
+        sampler: TtTokenSampler,
+        positions: TtDecodePositions,
     ):
         self.device = device
+        self.draft_tokens = sampler.draft_tokens
+        self.positions = positions
         self.vision = vision
         self.language_model = language_model
         self.text_config = text_config
@@ -123,25 +149,45 @@ class TtTracedPrefill:
         self.store = FrameStore(device, text_config.hidden)
         self.trace = TtTrace(device, self.forward)
 
-    def plan(self, inputs: ModelInputs, frame_keys: FrameKeys | None = None) -> FramePlan:
-        """Which frames the prefill of ``inputs`` encodes and where it stores them. Changes nothing; the plan
-        holds until the next keyed prefill, so a prompt is planned once and the plan passed to
-        ``needs_new_inputs`` and the prefill.
+    def plan(self, inputs: ModelInputs, frame_keys: FrameKeys | None = None, drafted: bool = False) -> FramePlan:
+        """Which frames the prefill of ``inputs`` encodes and where it stores them, and whether it has draft rows.
+        Changes nothing; the plan holds until the next keyed prefill, so a prompt is planned once and the plan
+        passed to ``needs_new_inputs`` and the prefill.
 
         Raises:
-            ValueError: A batch of prompts, or frame keys for no frames, not one per frame or not distinct.
+            ValueError: A batch of prompts; frame keys for no frames, not one per frame or not distinct; draft
+                rows for a prefill without them, or past the prefill chunk the prompt ends in.
         """
         grid_thw = inputs.image_grid_thw
-        rows = prefill_rows(prompt_len(inputs))
+        n = prompt_len(inputs)
+        if drafted and not self.draft_tokens:
+            raise ValueError("this prefill has no draft rows")
+        rows = prefill_rows(n + (self.draft_tokens if drafted else 0))
+        if drafted and not self.drafts(n):
+            raise ValueError(f"the draft rows after a {n}-token prompt cross into another prefill chunk")
         if frame_keys is None:
             encoded, slots = tuple(range(len(grid_thw))), None
         else:
             slots = self.store.plan(frame_keys, self.vision.frame_tokens(grid_thw))
             encoded = slots.new_frames
         grids = tuple(map(tuple, grid_thw[list(encoded)].tolist()))
-        return FramePlan(encoded, slots, PrefillShape(rows, grids, slots.shape if slots else None))
+        return FramePlan(encoded, slots, PrefillShape(rows, grids, slots.shape if slots else None, drafted))
 
-    def host_inputs(self, inputs: ModelInputs, plan: FramePlan) -> PrefillInputs:
+    def drafts(self, n: int) -> bool:
+        """Whether an ``n``-token prompt can take draft rows: they and the prompt's last token must share its last
+        prefill chunk."""
+        return bool(self.draft_tokens) and self.language_model.selects_last_chunk(
+            n, prefill_rows(n + self.draft_tokens), self.draft_tokens + 1
+        )
+
+    def host_inputs(
+        self, inputs: ModelInputs, plan: FramePlan, draft: Sequence[int] = (), anchor_index: int | None = None
+    ) -> PrefillInputs:
+        """With draft rows, ``anchor_index`` is required: the index of the chain-of-thought token the anchor takes,
+        so the row that draws it takes the anchor; an index past the draws marks none. ``draft`` needs draft
+        rows."""
+        assert plan.shape.drafted or not draft, "a draft needs a drafted plan"
+        assert not plan.shape.drafted or anchor_index is not None, "a drafted plan needs the anchor's index"
         n = prompt_len(inputs)
         rows = plan.shape.rows
         grid_thw = inputs.image_grid_thw
@@ -166,26 +212,48 @@ class TtTracedPrefill:
             store_write_rows = host_indices(plan.slots.write_rows(tower_rows))
             store_write_slots = plan.slots.host_slot_table()
 
-        cos, sin = host_prefill_tables(
-            self.text_config, inputs.position_ids[:, 0], rows, self.language_model.chunk_rows
-        )
+        token_ids, position_ids = inputs.input_ids[0], inputs.position_ids[:, 0]
+        logit_rows = 1
+        draft_expected = draft_anchor = None
+        if plan.shape.drafted:
+            assert len(draft) <= self.draft_tokens, f"a {len(draft)}-token draft exceeds {self.draft_tokens} rows"
+            token_ids = torch.cat([token_ids, torch.tensor(draft, dtype=token_ids.dtype)])
+            # A decoded token's rotary position is its cache row plus the rope delta, the same on every axis.
+            draft_positions = torch.arange(n, n + self.draft_tokens) + int(inputs.rope_deltas.reshape(-1)[0])
+            position_ids = torch.cat([position_ids, draft_positions.expand(3, -1).to(position_ids.dtype)], dim=1)
+            logit_rows = self.draft_tokens + 1
+            expected = torch.full((logit_rows,), self.language_model.vocab, dtype=torch.int32)
+            expected[: len(draft)] = torch.tensor(draft, dtype=torch.int32)
+            anchor = (torch.arange(logit_rows) == anchor_index).to(torch.int32)
+            draft_expected, draft_anchor = host_row_tile(expected), host_row_tile(anchor)
+        cos, sin = host_prefill_tables(self.text_config, position_ids, rows, self.language_model.chunk_rows)
         return PrefillInputs(
             patches=self.vision.host_patches(select_frames(inputs.patches, grid_thw, plan.encoded), encoded_grids),
-            token_ids=host_indices(F.pad(inputs.input_ids[0], (0, rows - n))),
+            token_ids=host_indices(F.pad(token_ids, (0, rows - len(token_ids)))),
             source_rows=host_indices(source_rows),
             cos=cos,
             sin=sin,
-            last_token_selector=self.language_model.host_last_token_selector(n, rows),
+            logit_row_selector=self.language_model.host_logit_row_selector(n, rows, logit_rows),
             store_write_rows=store_write_rows,
             store_write_slots=store_write_slots,
+            draft_expected=draft_expected,
+            draft_anchor=draft_anchor,
         )
 
     def needs_new_inputs(self, plan: FramePlan) -> bool:
         return plan.shape != self.shape
 
-    def write(self, inputs: ModelInputs, plan: FramePlan, seed: int):
-        """Writes a prompt's inputs to the device, over the current ones if it has their shape, else to new ones,
-        and the sampler's ``seed``; with frame keys, readies the store for the prefill that writes it.
+    def write(
+        self,
+        inputs: ModelInputs,
+        plan: FramePlan,
+        seed: int,
+        draft: Sequence[int] = (),
+        anchor_index: int | None = None,
+    ):
+        """Writes a prompt's inputs, and its draft's with draft rows, to the device, over the current ones if it
+        has their shape, else to new ones, and the sampler's ``seed``; with frame keys, readies the store for the
+        prefill that writes it.
 
         Raises:
             ValueError: A stale plan (``FrameSlots``), before any change.
@@ -193,7 +261,7 @@ class TtTracedPrefill:
         if plan.slots is not None:
             self.store.check(plan.slots)
         self.sampler.set_seed(seed)
-        host = self.host_inputs(inputs, plan)
+        host = self.host_inputs(inputs, plan, draft, anchor_index)
         if plan.shape != self.shape:
             # Before the store: a store of a new shape comes with a new prefill shape, and no trace may outlive
             # the store it reads.
@@ -236,35 +304,65 @@ class TtTracedPrefill:
     def forward(self) -> StepOutputs:
         """Fills the KV cache with the written prompt from index 0 and, with frame keys, stores its encoded
         frames. Runs on device only; returns the next token's logits ``[1, 1, 1, vocab]`` and the token the
-        sampler draws from them into its ``token``."""
+        sampler draws from them into its ``token``. With draft rows, returns the logits after the prompt and
+        each draft row and the draws ``TtTokenSampler.draw_draft`` checks the draft against, and advances the
+        decode positions past the draft tokens it keeps."""
         table = self.gather_table()
         x = self.gather(self.inputs.source_rows, table)
         if self.inputs.store_write_rows is not None:
             # The table holds a copy of the store, so overwriting slots leaves this prompt's gather intact.
             self.store_encoded_frames(table)
         ttnn.deallocate(table)
-        logits = self.language_model.prefill(x, self.chunks, self.inputs.last_token_selector)
-        return StepOutputs(logits, self.sampler(logits))
+        if not self.shape.drafted:
+            logits = self.language_model.prefill(x, self.chunks, self.inputs.logit_row_selector)
+            return StepOutputs(logits, self.sampler(logits))
+        logits = self.language_model.prefill(
+            x, self.chunks, self.inputs.logit_row_selector, logit_rows=self.draft_tokens + 1
+        )
+        drawn, accepted = self.sampler.draw_draft(logits, self.inputs.draft_anchor, self.inputs.draft_expected)
+        self.positions.advance_by(accepted)
+        ttnn.deallocate(accepted)
+        return StepOutputs(logits, drawn)
 
-    def _run(self, inputs: ModelInputs, plan: FramePlan, seed: int, read: Callable = lambda outputs: None):
+    def _run(
+        self,
+        inputs: ModelInputs,
+        plan: FramePlan,
+        seed: int,
+        read: Callable = lambda outputs: None,
+        draft: Sequence[int] = (),
+        anchor_index: int | None = None,
+    ):
         """Writes the prompt, queues its prefill and returns ``read`` of the outputs (``TtTrace``)."""
-        self.write(inputs, plan, seed)
+        self.write(inputs, plan, seed, draft, anchor_index)
         out = self.trace(read)
         if plan.slots is not None:
             self.store.record(plan.slots)
         return out
 
-    def launch(self, inputs: ModelInputs, plan: FramePlan, *, seed: int) -> PendingToken:
+    def launch(
+        self,
+        inputs: ModelInputs,
+        plan: FramePlan,
+        *,
+        seed: int,
+        draft: Sequence[int] = (),
+        anchor_index: int | None = None,
+    ) -> PendingTokens:
         """Prefills the prompt without waiting for it; returns the token drawn with ``seed``, which the next
-        decode step reads, on its way to the host."""
-        return self._run(inputs, plan, seed, StepOutputs.read_token)
+        decode step reads, on its way to the host. With draft rows, returns every row's draw
+        (``TtTokenSampler.draw_draft``) instead: ``draft`` is checked against them, and the row at
+        ``anchor_index`` takes the anchor."""
+        return self._run(inputs, plan, seed, StepOutputs.read_token, draft, anchor_index)
 
     def queue(self, inputs: ModelInputs, plan: FramePlan, *, seed: int):
-        """Prefills the prompt, reading nothing back."""
+        """Prefills the prompt, reading nothing back. Not for a drafted plan."""
+        assert not plan.shape.drafted, "a drafted prefill is launched"
         self._run(inputs, plan, seed)
 
     def read_logits(self, inputs: ModelInputs, plan: FramePlan, *, seed: int) -> torch.Tensor:
-        """Prefills the prompt and waits for the next token's logits, ``[vocab]``."""
+        """Prefills the prompt and waits for the next token's logits, ``[vocab]``. Not for a drafted plan."""
+        assert not plan.shape.drafted, "a drafted prefill is launched"
         return self._run(inputs, plan, seed, StepOutputs.read_logits)
 
     def release(self):
