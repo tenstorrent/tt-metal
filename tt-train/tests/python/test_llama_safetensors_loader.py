@@ -1244,7 +1244,7 @@ class TestWeightRulesAndTransforms:
         with expect_error(TypeError, "rotary_dim must be int"):
             unpermute_proj_rows(w_ph2, 2, rotary_dim=2.0)
 
-        # apply_to_target does not scan unrelated entries in values; bare class & bad types raise TypeError.
+        # apply_to_target does not scan unrelated entries in values; invalid shape/rank/skip_transforms raise cleanly.
         rule_off = WeightRule.one_to_one("t", "h", (4, 4), transforms=AddOffset(1.0))
         out_off = apply_to_target({"t": np.ones((1, 1, 4, 4), np.float32), "unrelated": [[1, 2], [3]]}, rule_off)
         assert out_off["h"].shape == (4, 4)
@@ -1256,6 +1256,30 @@ class TestWeightRulesAndTransforms:
             apply_to_ttml(
                 {"q_hf": np.zeros((8, 4), np.float32)}, WeightRule.one_to_one("q", "q_hf", (8, 4)), skip_transforms=None
             )
+        # Non-commuting multi-transform chains exercise reversed(transforms) in both shape and NumPy paths.
+        scale2 = CustomTransform(to_ttml=lambda x: x * 2.0, to_target=lambda x: x / 2.0)
+        rule_chain = WeightRule.one_to_one("c_t", "c_h", (4, 6), transforms=(AddOffset(1.0), scale2))
+        x_chain = np.arange(24, dtype=np.float32).reshape(4, 6)
+        ttml_chain = apply_to_ttml({"c_h": x_chain}, rule_chain)["c_t"]
+        np.testing.assert_array_equal(ttml_chain, (x_chain + 1.0) * 2.0)
+        np.testing.assert_array_equal(apply_to_target({"c_t": ttml_chain}, rule_chain)["c_h"], x_chain)
+
+        rule_tr_rope = WeightRule.one_to_one("tr_t", "tr_h", (6, 8), transforms=(Transpose(), RopePermute(2)))
+        assert rule_tr_rope.ttml.tensors[0].shape == (8, 6)
+        x_tr_rope = np.arange(48, dtype=np.float32).reshape(6, 8)
+        ttml_tr_rope = apply_to_ttml({"tr_h": x_tr_rope}, rule_tr_rope)["tr_t"]
+        np.testing.assert_array_equal(ttml_tr_rope, unpermute_proj_rows(x_tr_rope.T, 2))
+        np.testing.assert_array_equal(apply_to_target({"tr_t": ttml_tr_rope}, rule_tr_rope)["tr_h"], x_tr_rope)
+
+        rule_split_chain = WeightRule.split(
+            (TensorRef("sa", (4, 6)), TensorRef("sb", (4, 6))),
+            "s_h",
+            target_transforms=(Transpose(), RopePermute(2)),
+        )
+        assert rule_split_chain.target.tensors[0].shape == (6, 8)
+        x_sc = np.arange(48, dtype=np.float32).reshape(6, 8)
+        ttml_sc = apply_to_ttml({"s_h": x_sc}, rule_split_chain)
+        np.testing.assert_array_equal(apply_to_target(ttml_sc, rule_split_chain)["s_h"], x_sc)
         # Mixed bfloat16 + int32 promotes cleanly via float64.
         rule_mix = WeightRule.fuse("m", (TensorRef("a", (2, 2)), TensorRef("b", (2, 2))))
         assert (
@@ -1930,10 +1954,13 @@ class TestWrite:
 
             resolve_spec((BadReturnModel, object()), ("a",))
 
-        # _natural_key handles Unicode superscript digits without crashing.
+        # _natural_key handles Unicode superscript and non-ASCII decimal digits without crashing or splitting.
         from ttml.formats.hf._writer import _natural_key
 
+        assert _natural_key("²") == ((1, "²"),)
+        assert _natural_key("layer0²") == ((1, "layer"), (0, 0), (1, "²"))
         assert _natural_key("layer²") == ((1, "layer²"),)
+        assert _natural_key("layer٢") == ((1, "layer٢"),)
 
     def test_f32_to_bf16_rounds_nearest_even_and_failed_nested_out_dir_cleans_parents(self, tmp_path, expect_error):
         # Half-ULP tie-to-even values: 0x3f808000 -> 0x3f80 (even), 0x3f818000 -> 0x3f82 (even), 0x3f808001 -> 0x3f81.
@@ -2032,6 +2059,7 @@ class TestWrite:
 
         # 1. Sharded -> sharded: failing on the second staged replacement restores every prior shard.
         out = tmp_path / "sharded"
+        resolved_out = out.resolve()
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         before_files = sorted(p.name for p in out.iterdir())
         real_replace = os.replace
@@ -2039,7 +2067,7 @@ class TestWrite:
 
         def fail_second_install(src, dst):
             nonlocal installs
-            if Path(dst).parent == out and Path(src).parent.name.startswith(".hf_export_"):
+            if Path(dst).parent == resolved_out and Path(src).parent.name.startswith(".hf_export_"):
                 installs += 1
                 if installs == 2:
                     raise OSError("injected replace failure")
@@ -2054,12 +2082,13 @@ class TestWrite:
         # 2. Single-file -> sharded: failing on the second staged replacement removes new shards and keeps the prior file.
         monkeypatch.setattr(os, "replace", real_replace)
         single_out = tmp_path / "single"
+        resolved_single_out = single_out.resolve()
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, single_out, dtype=np.float32)
         installs = 0
 
         def fail_second_single(src, dst):
             nonlocal installs
-            if Path(dst).parent == single_out and Path(src).parent.name.startswith(".hf_export_"):
+            if Path(dst).parent == resolved_single_out and Path(src).parent.name.startswith(".hf_export_"):
                 installs += 1
                 if installs == 2:
                     raise OSError("injected replace failure")
@@ -2288,8 +2317,10 @@ class TestWrite:
 
         # Non-contiguous 1-D, 2-D, and 3-D strided bf16 views exercise chunked contiguous range scanning (multi-block).
         monkeypatch.setattr(writer_mod, "_RANGE_BLOCK", 4)
-        strided_1d = np.array([np.nan, np.inf, -np.inf, 1.0, 2.0, -3.0, 4.0, 5.0], dtype=ml_dtypes.bfloat16)[::-2]
-        assert not strided_1d.flags.c_contiguous and not strided_1d.flags.f_contiguous
+        strided_1d = np.array([np.nan, np.inf, -np.inf, 1.0, 2.0, -3.0, 4.0, 5.0, -6.0, 7.0], dtype=ml_dtypes.bfloat16)[
+            ::-2
+        ]
+        assert strided_1d.size > 4 and not strided_1d.flags.c_contiguous and not strided_1d.flags.f_contiguous
         cast_1d = writer_mod._cast_for_export("w", strided_1d, np.dtype(np.float16))
         assert np.array_equal(cast_1d, strided_1d.astype(np.float16), equal_nan=True)
 
@@ -2331,7 +2362,7 @@ class TestWrite:
         a = np.zeros((4, 2), np.float32)
         b = np.zeros((4, 2), np.float32)
 
-        # Invalid config.json, a failing patcher, and a non-JSON-serializable patch all fail BEFORE reading parameters.
+        # Invalid config.json and a non-JSON-serializable patch both fail BEFORE reading parameters.
         def unread_params():
             raise AssertionError("parameters must not be read when config.json preparation fails")
             yield  # pragma: no cover
@@ -2453,6 +2484,7 @@ class TestWrite:
         new_a = old_a + 10.0
         new_b = old_b + 10.0
         out = tmp_path / "out"
+        resolved_out = out.resolve()
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         before = {p.name: p.read_bytes() for p in out.iterdir()}
 
@@ -2461,7 +2493,7 @@ class TestWrite:
 
         def fail_install_then_restore(src, dst):
             nonlocal installs
-            if Path(dst).parent == out and Path(src).parent.name.startswith(".hf_export_"):
+            if Path(dst).parent == resolved_out and Path(src).parent.name.startswith(".hf_export_"):
                 installs += 1
                 if installs == 2:
                     raise OSError("install failed")
@@ -2473,7 +2505,7 @@ class TestWrite:
         with expect_error(RuntimeError, r"prior files are preserved in .*\.backup") as exc_info:
             hf_format.write([("a", new_a), ("b", new_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         # Staging dir was kept beside out_dir (not inside it) with the backed-up files byte-identical to originals.
-        kept = list(tmp_path.glob(f".hf_export_{out.name}_*"))
+        kept = list(resolved_out.parent.glob(f".hf_export_{resolved_out.name}_*"))
         assert len(kept) == 1
         backup_dir = kept[0] / ".backup"
         assert backup_dir.is_dir()
@@ -2485,13 +2517,14 @@ class TestWrite:
 
         # Ctrl-C during rollback warns with reprs + backup path and re-raises KeyboardInterrupt (not RuntimeError).
         out_kb = tmp_path / "out_kb"
+        resolved_out_kb = out_kb.resolve()
         monkeypatch.setattr(os, "replace", real_replace)
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, out_kb, dtype=np.float32, max_shard_size=40)
         installs_kb = 0
 
         def fail_install_then_interrupt_restore(src, dst):
             nonlocal installs_kb
-            if Path(dst).parent == out_kb and Path(src).parent.name.startswith(".hf_export_"):
+            if Path(dst).parent == resolved_out_kb and Path(src).parent.name.startswith(".hf_export_"):
                 installs_kb += 1
                 if installs_kb == 2:
                     raise KeyboardInterrupt()
@@ -2503,7 +2536,7 @@ class TestWrite:
         with pytest.warns(RuntimeWarning, match=r"KeyboardInterrupt\(\).*KeyboardInterrupt\(\).*\.backup"):
             with expect_error(KeyboardInterrupt, r"^$"):
                 hf_format.write([("a", new_a), ("b", new_b)], self.SPEC, out_kb, dtype=np.float32, max_shard_size=40)
-        kept_kb = list(tmp_path.glob(f".hf_export_{out_kb.name}_*"))
+        kept_kb = list(resolved_out_kb.parent.glob(f".hf_export_{resolved_out_kb.name}_*"))
         assert len(kept_kb) == 1 and (kept_kb[0] / ".backup").is_dir()
 
     def test_nfs_post_commit_cleanup_error_warns_instead_of_failing(self, tmp_path, monkeypatch):

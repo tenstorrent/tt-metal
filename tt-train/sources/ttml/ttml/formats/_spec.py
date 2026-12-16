@@ -35,6 +35,11 @@ CombineKind = Literal["single", "concat_rows", "concat_cols", "stack_dim0"]
 _COMBINE_KINDS: frozenset[str] = frozenset({"single", "concat_rows", "concat_cols", "stack_dim0"})
 _BF16 = np.dtype(ml_dtypes.bfloat16)
 _FLOAT_DTYPES = frozenset({np.dtype(np.float32), _BF16, np.dtype(np.float16)})
+_NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
+
+
+def _native_dtype(dt: np.dtype) -> np.dtype:
+    return dt if dt.byteorder in ("=", "|") else dt.newbyteorder("=")
 
 
 def validate_positive_int(value: Any, *, what: str) -> int:
@@ -252,7 +257,7 @@ class AddOffset(TensorTransform):
     def _shift(self, array: np.ndarray, sign: float) -> np.ndarray:
         if not isinstance(array, np.ndarray):
             raise TypeError(f"AddOffset expects np.ndarray, got {type(array).__name__}")
-        native = array.dtype if array.dtype.byteorder in ("=", "|") else array.dtype.newbyteorder("=")
+        native = _native_dtype(array.dtype)
         if native not in _FLOAT_DTYPES and not np.issubdtype(native, np.floating):
             raise ValueError(f"AddOffset requires a floating-point array, got {array.dtype}")
         delta = sign * self.delta
@@ -323,7 +328,7 @@ def _apply_shape_transforms(
 def _normalize_transforms(transforms: Any, *, owner: str) -> tuple[TensorTransform, ...]:
     if isinstance(transforms, TensorTransform):
         return (transforms,)
-    if isinstance(transforms, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(transforms, Iterable):
+    if isinstance(transforms, _NON_SEQ_ITERABLES) or not isinstance(transforms, Iterable):
         raise TypeError(f"{owner}: transforms must be an iterable of TensorTransform, got {type(transforms).__name__}")
     result = tuple(transforms)
     for tr in result:
@@ -345,7 +350,7 @@ class TensorRef:
             raise TypeError(f"TensorRef.name must be str, got {type(self.name).__name__}")
         if not self.name:
             raise ValueError("TensorRef.name must be non-empty")
-        if isinstance(self.shape, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(self.shape, Iterable):
+        if isinstance(self.shape, _NON_SEQ_ITERABLES) or not isinstance(self.shape, Iterable):
             raise TypeError(
                 f"{self.name}: TensorRef.shape must be an iterable of positive ints, got {type(self.shape).__name__}"
             )
@@ -407,9 +412,7 @@ class GroupLayout:
     def __post_init__(self) -> None:
         if isinstance(self.tensors, TensorRef):
             tensors = (self.tensors,)
-        elif isinstance(self.tensors, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
-            self.tensors, Iterable
-        ):
+        elif isinstance(self.tensors, _NON_SEQ_ITERABLES) or not isinstance(self.tensors, Iterable):
             raise TypeError(f"GroupLayout.tensors must be an iterable of TensorRef, got {type(self.tensors).__name__}")
         else:
             tensors = tuple(self.tensors)
@@ -485,7 +488,7 @@ class WeightRule:
         combine: CombineKind | None = None,
     ) -> WeightRule:
         """Convenience constructor for 1 TTML <-> N target (e.g. fused ``qkv_linear``, ``w_gate_up``, stacked EP)."""
-        if isinstance(targets, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(targets, Iterable):
+        if isinstance(targets, _NON_SEQ_ITERABLES) or not isinstance(targets, Iterable):
             raise TypeError(f"WeightRule.fuse targets must be an iterable of TensorRef, got {type(targets).__name__}")
         refs = tuple(targets)
         if not refs:
@@ -510,9 +513,7 @@ class WeightRule:
         combine: CombineKind | None = None,
     ) -> WeightRule:
         """Convenience constructor for N TTML <-> 1 target (target fuses tensors TTML holds separately)."""
-        if isinstance(ttml_tensors, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
-            ttml_tensors, Iterable
-        ):
+        if isinstance(ttml_tensors, _NON_SEQ_ITERABLES) or not isinstance(ttml_tensors, Iterable):
             raise TypeError(
                 f"WeightRule.split ttml_tensors must be an iterable of TensorRef, got {type(ttml_tensors).__name__}"
             )
@@ -535,7 +536,7 @@ class WeightRule:
 
 def validate_rules(rules: Any, *, source: str = "rules") -> tuple[WeightRule, ...]:
     """Validate that *rules* is a non-empty iterable of :class:`WeightRule` with unique TTML and target names."""
-    if isinstance(rules, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(rules, Iterable):
+    if isinstance(rules, _NON_SEQ_ITERABLES) or not isinstance(rules, Iterable):
         raise TypeError(f"{source} must be an iterable of WeightRule, got {type(rules).__name__}")
     materialized = tuple(rules)
     if not materialized:
@@ -591,9 +592,7 @@ def check_canonical_shape(
     TTML stores 1-D logical tensors as ``[1, ..., 1, cols]`` (rank >= 2), 2-D tensors as ``[1, ..., rows, cols]``
     (rank >= 2), and 3-D dim-0 stacked tensors as ``[D, 1, ..., rows, cols]`` (rank >= 3).
     """
-    if isinstance(expected_shape, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
-        expected_shape, Iterable
-    ):
+    if isinstance(expected_shape, _NON_SEQ_ITERABLES) or not isinstance(expected_shape, Iterable):
         raise TypeError(
             f"{name}: expected_shape must be an iterable of positive ints, got {type(expected_shape).__name__}"
         )
@@ -601,9 +600,7 @@ def check_canonical_shape(
     ndim = len(expected)
     if ndim not in (1, 2, 3):
         raise ValueError(f"{name}: expected a 1-D, 2-D, or 3-D expected_shape, got {expected}")
-    if isinstance(canonical_shape, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
-        canonical_shape, Iterable
-    ):
+    if isinstance(canonical_shape, _NON_SEQ_ITERABLES) or not isinstance(canonical_shape, Iterable):
         raise TypeError(
             f"{name}: canonical_shape must be an iterable of positive ints, got {type(canonical_shape).__name__}"
         )
@@ -638,7 +635,7 @@ def _promoted_dtype(blocks: list[np.ndarray]) -> np.dtype | None:
         np.result_type(*(block.dtype for block in blocks))
         return None
     except TypeError:
-        native_dtypes = [b.dtype if b.dtype.byteorder in ("=", "|") else b.dtype.newbyteorder("=") for b in blocks]
+        native_dtypes = [_native_dtype(b.dtype) for b in blocks]
         if all(dt in _FLOAT_DTYPES or np.issubdtype(dt, np.floating) or dt.kind in ("i", "u") for dt in native_dtypes):
             # Mixed float16 + bfloat16 (or bfloat16 + wider ints) have no common numpy dtype; promote via float32.
             return np.result_type(np.float32, *(dt for dt in native_dtypes if dt != _BF16))
@@ -650,9 +647,7 @@ def _normalize_skip(
 ) -> tuple[type[TensorTransform], ...]:
     if isinstance(skip_transforms, type):
         types: tuple[Any, ...] = (skip_transforms,)
-    elif isinstance(skip_transforms, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
-        skip_transforms, Iterable
-    ):
+    elif isinstance(skip_transforms, _NON_SEQ_ITERABLES) or not isinstance(skip_transforms, Iterable):
         raise TypeError(
             f"skip_transforms must be an iterable of TensorTransform subclasses, got {type(skip_transforms).__name__}"
         )

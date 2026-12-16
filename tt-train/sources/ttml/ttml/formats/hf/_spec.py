@@ -44,7 +44,7 @@ class HfSpec(FormatSpec):
     """Model-specific conversion contract between canonical TTML parameters and a HuggingFace checkpoint.
 
     Model classes declare ``@classmethod def hf_spec(cls, config, parameter_names=None) -> HfSpec``; ``ttml.formats.hf``
-    executes the spec's declarative :class:`~ttml.formats.WeightRule` entries and owns reading/writing the safetensors
+    executes the spec's declarative :class:`~ttml.formats.WeightRule` entries and owns writing the safetensors
     directory.
     """
 
