@@ -190,15 +190,15 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
 
     n_layouts = len(specs) + int(include_pool_state)
     assert len(stage_layouts) == n_layouts, f"expected {n_layouts} gathered layouts, got {len(stage_layouts)}"
-    if include_pool_state and (validate_stage_layout_contiguous(stage_layouts[-1]) != total or any(
-            (a["first_layer"], a["count"]) != (b["first_layer"], b["count"])
-            for a, b in zip(stage_layouts[0], stage_layouts[-1]))):
-        raise RuntimeError("latent and pool_window layouts must cover the same per-stage layer ranges")
     total = validate_stage_layout_contiguous(stage_layouts[0])
     if len(specs) > 1 and (validate_stage_layout_contiguous(stage_layouts[1]) != total or any(
             (a["first_layer"], a["count"]) != (b["first_layer"], b["count"])
             for a, b in zip(stage_layouts[0], stage_layouts[1]))):
         raise RuntimeError("latent and index_k layouts must cover the same per-stage layer ranges")
+    if include_pool_state and (validate_stage_layout_contiguous(stage_layouts[-1]) != total or any(
+            (a["first_layer"], a["count"]) != (b["first_layer"], b["count"])
+            for a, b in zip(stage_layouts[0], stage_layouts[-1]))):
+        raise RuntimeError("latent and pool_window layouts must cover the same per-stage layer ranges")
 
     table = ttnn.experimental.disaggregation.KvChunkAddressTable({
         **{config_name(i): _make_config(total, seq, users, tok // k, nbytes // k)
