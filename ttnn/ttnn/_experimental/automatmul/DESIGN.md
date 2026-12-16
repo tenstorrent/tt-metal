@@ -7880,6 +7880,57 @@ per bank: 0 of the 332 release prices change. Release 332 against the posted-fen
   (coordinator): cheap -> unconditional; else scoped to fabric enabled on a multi-device mesh, the bit in the
   program-cache key.
 
+**RDP probe results and the scope decision (exabox 285845, QB2 p01t01 die 0, AICLK 1.35 GHz, reads only;
+`krn/rdp/out_285845`).**
+- Issue per command, one core, an 8 KiB run cut into 1 KiB pieces (the arm with no per-page address arithmetic):
+  plain noc_async_read 34.4 cycles, stateful with_state 28.4, stateful grouped per bank 33.6, two command buffers
+  alternating 47. The stateful issue saves ~6 cycles a piece: the floor is the RISC's poll (§2.18 N1), not one command
+  buffer. (The 2 KiB / 1088 B arms read 60-80 cycles per command: the probe's own `% span` per page, not the NoC.)
+- One door (bank 1, NoC1), 8 / 16 / 32 readers: cycles per read 17.7-18.4 at 64 B (T_REQ_MIN 18), 24.3-25.5 at 1024 B,
+  25.2-25.8 at 1088 B (42.3-43.1 B/clk), 44-46 at 2048 B (45-46.5 B/clk). A 1088 B tile as 1024 + 64 B costs the door
+  2 x ~21 = 42 cycles (25.9 B/clk). Small reads are bounded by the per-request floor, not by the DOOR_RD slot hold
+  ((162 + 2) / 8 = 20.5 cycles at 64 B is not reached). Whether DOOR_RD slots are per door or pooled per bank is not
+  tested here (one door only).
+- BANDS-like load (12 / 24 NoC1 activation readers, 32 NoC0 16 KiB readers): per-core page time plain -> split /
+  grouped +4.5 / +2.4 % (2 KiB pages), +5.9 % (8 KiB runs); aggregate -5 to -8 % at 24 readers.
+- Repriced at RD1_WS 28 (`krn/out_p/ws28`, `pd_il28`: the planner's own picks under the split): BANDS p90 +7.6 %, max
+  +13.0 %; 1D max +16.7 % (il_q27_inproj_m128 inplace, p90 +8.9 %); margin.py projects il_q27_inproj_m128 inplace over
+  tt (QB2 0.917 -> 1.07, Galaxy 0.98 -> 1.067).
+- **Decision (coordinator, 2026-12-16): scoped.** NoC1 DRAM reads <= 1 KiB only on a fabric-enabled multi-device mesh
+  (tt::tt_fabric::GetFabricConfig() != DISABLED), the bit in the program-cache key (a program cached before fabric was
+  enabled is not reused after). Before implementing: every release cell's best pick planned under the bit against tt;
+  a cell still over 1.0 needs a mechanism-level answer. Implementation after the collectives fix.
+
+**Collectives fix (item 3), state.** The collectives always run with fabric enabled, so all three rules hold for them
+at once: their own DRAM writes posted with a fence; every NoC1 DRAM read <= 1 KiB (the EDM routers write incoming
+payloads to local DRAM acked on NoC1 during the collective); NoC0 reads above 1 KiB only next to posted writes.
+- Done (286d7b5c5ca): `guard::dram::check_program` on every die's program in ccl_ops.cpp `convert()`, before the table
+  conversion. It refuses today's collective programs (no audit table entries for the x* kernels; acked writes): KRN
+  branch only until the rewrite lands.
+- DRAM traffic to change (kernel: RISC / NoC by default; `swap` and CCL_SWAP flip xag_rd / xag_wr, and xrd's `snd0`
+  flips rd / wr):
+  - xag_rd (NCRISC, NoC1): x pages of TB (2048 B) -> split to <= 1 KiB.
+  - xag_wr (BRISC, NoC0): the gathered pages into G, acked (`noc_async_write`, write barrier at the end) -> posted +
+    fence; its fabric sends are not DRAM writes of this die.
+  - xfu_in0_sender: DRAM activation pages (tb) on its NoC -> <= 1 KiB where NoC1; its stash writes go to L1.
+  - xrs_in0_receiver: stash writes to L1 only.
+  - xrs_in1_receiver_writer: the DRAM output acked, then `xrs_signal_written()` -> posted + fence, and the signal after
+    the fence (below).
+  - mm2d_in1_sender_writer / receiver writers under XRS_SIG (Mm2dExtra::posted false): output acked; strip reads up to
+    4352 B on NoC0 and in0 2048 B pages on NoC1 -> posted + fence (posted true), in0 pages on NoC1 <= 1 KiB.
+  - xrd_rd: partial reads PKT (4 KiB, a bank pair) and the residual -> NoC0 only, or <= 1 KiB pieces on NoC1.
+  - xrd_wr / xrd_fin: output writes PKT acked -> posted + fence.
+  - xrs_resid.h: residual pages TB (2048 B) -> <= 1 KiB where on NoC1.
+- **Fence before every XRS signal (ordering).** `xrs_signal_written()` today runs `noc_async_write_barrier()` and then
+  increments the RS workers' "written" semaphores: the workers then read that block from DRAM. With posted writes the
+  write barrier no longer waits for anything, so the signal must follow the fence: per bank written in the phase, the
+  64 B read of the last 64 B written there, same door and VC, then `noc_async_read_barrier()`, and only after the
+  barrier returns the semaphore increments. A signal issued before the fence read returns lets a worker read stale
+  data (the ORD probe's control D: stale on the newest write in every arm). The fence state (banks written, last
+  addresses) restarts per phase.
+- Audit: table entries for every x* kernel (read sizes, NoC, posted / acked), CCL cases in `krn/cases_cov.txt`
+  (ccl=ag / ccl=rs, done); then the race test on a QB2 mesh with fabric.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
