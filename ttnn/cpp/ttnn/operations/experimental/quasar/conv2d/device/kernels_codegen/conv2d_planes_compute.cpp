@@ -25,9 +25,9 @@
 // an N group as evenly as whole rows allow) are dealt to its NEOs and cut into passes by conv2d_planes_rows.hpp, the
 // one definition the host and the writer share: NEO t takes a run of consecutive tile-rows, the runs differing by at
 // most one row and the longer ones last, and every NEO of the cluster cuts its run into the same number of passes:
-// passes of pass_tile_rows (two) tile-rows for the cluster's longest run, whose odd row joins its last pass where a
-// block of the output ring holds three tile-rows (block_tile_rows) and is a pass of its own otherwise. A NEO's full
-// passes come first. A NEO without rows computes nothing.
+// passes of pass_tile_rows tile-rows (the plan's: two, or one) for the cluster's longest run, whose odd row joins its
+// last pass where a block of the output ring holds three tile-rows (block_tile_rows) and is a pass of its own
+// otherwise. A NEO's full passes come first. A NEO without rows computes nothing.
 //
 // A pass is its tile-rows x N_sub channel tiles x the whole K, the accumulators in DEST (tile-row i, channel tile d at
 // DEST tile i N_sub + d), the bias row broadcast into DEST first, the ReLU by the packer. A NEO runs its passes

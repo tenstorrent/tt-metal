@@ -1420,8 +1420,8 @@ EXPECTED_PLANS = {
         "wmc_bias_inject": True,
         "head_bias_rows": True,
         "neo_rows": 7,
-        "neo_passes": [2, 2, 2, 1],
-        "block_rows": 2,
+        "neo_passes": [1, 1, 1, 1, 1, 1, 1],
+        "block_rows": 1,
         "n_sub": 1,
     },
     "yolov8l_1x1_1024_256_80": {
