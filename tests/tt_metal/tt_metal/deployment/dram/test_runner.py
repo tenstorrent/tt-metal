@@ -253,10 +253,13 @@ def parse_evs(evs: list[Event], bdfs: dict[str, str]) -> Iterator[TestRun]:
     yield from runs
 
 
-def table(title: str, headers: list[str], rows: list[list]) -> str:
+def table(title: str, headers: list[str], rows: list[list], *, color_status: bool = False) -> str:
     rows_str = [[str(x) for x in row] for row in rows]
     all_rows = [headers] + rows_str
     widths = [max(len(row[i]) for row in all_rows) for i in range(len(headers))]
+    status_colors = (
+        {"PASS": "\033[32m", "OK": "\033[32m", "FAIL": "\033[31m", "FAILED": "\033[31m"} if color_status else {}
+    )
 
     sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
     out = []
@@ -266,7 +269,12 @@ def table(title: str, headers: list[str], rows: list[list]) -> str:
     out.append("| " + " | ".join(headers[i].ljust(widths[i]) for i in range(len(headers))) + " |")
     out.append(sep)
     for row in rows_str:
-        out.append("| " + " | ".join(row[i].ljust(widths[i]) for i in range(len(headers))) + " |")
+        cells = []
+        for value, width in zip(row, widths):
+            color = status_colors.get(value)
+            text = f"{color}{value}\033[39m" if color else value
+            cells.append(text + " " * (width - len(value)))
+        out.append("| " + " | ".join(cells) + " |")
     out.append(sep)
     return "\n".join(out)
 
@@ -281,7 +289,7 @@ def print_summary(runs: list[TestRun], outf: TextIO = stdout):
     for r in runs:
         rows.append([shortname(r.name), r.status])
 
-    print(table("Test summary", headers, rows), file=outf)
+    print(table("Test summary", headers, rows, color_status=outf is stdout), file=outf)
 
 
 def print_test_summary(r: TestRun, bdfs: dict[str, str], outf: TextIO = stdout):
@@ -304,7 +312,7 @@ def print_test_summary(r: TestRun, bdfs: dict[str, str], outf: TextIO = stdout):
 
     rows.sort(key=lambda x: x[1])
 
-    print(table(f"{shortname(r.name)} summary", header, rows), file=outf)
+    print(table(f"{shortname(r.name)} summary", header, rows, color_status=outf is stdout), file=outf)
 
 
 def print_test_summaries(runs: list[TestRun], bdfs: dict[str, str], outf: TextIO = stdout):

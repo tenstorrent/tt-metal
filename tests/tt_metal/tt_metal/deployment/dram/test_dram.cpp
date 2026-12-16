@@ -400,7 +400,7 @@ static void log_dram_bank_result_table(const DramGalaxySummary& s) {
 
         for (size_t bank = 0; bank < num_dram_channels; ++bank) {
             if (bank < chip.banks.size()) {
-                row += make_center_cell(chip.banks[bank].pass ? "OK" : "NO", bank_col_width) + "|";
+                row += chip.banks[bank].pass ? " \033[32mOK\033[39m |" : " \033[31mNO\033[39m |";
             } else {
                 row += make_center_cell("--", bank_col_width) + "|";
             }
