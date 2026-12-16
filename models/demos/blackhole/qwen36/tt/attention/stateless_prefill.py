@@ -10,10 +10,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen36.tt.prefill_matmul import prefill_linear
-from models.experimental.gated_attention_gated_deltanet.tt.ttnn_gated_attention import (
-    _get_sdpa_compute_kernel_config,
-    _get_sdpa_program_config,
-)
+from models.experimental.gated_attention_gated_deltanet.tt.ttnn_gated_attention import _get_sdpa_program_config
 
 
 def _sdpa_program_config(device, B, H, S):
@@ -117,7 +114,8 @@ def stateless_attention_prefill(attn, x, cos, sin, trans_mat):
         is_causal=True,
         scale=D**-0.5,
         program_config=_sdpa_program_config(attn.device, B, Hq, S),
-        compute_kernel_config=_get_sdpa_compute_kernel_config(),
+        # Was HiFi2 with fp32_dest_acc_en.
+        precision=ttnn.SDPAPrecision.BALANCED,
     )
     for t in (q, k, v):
         ttnn.deallocate(t)
