@@ -34,15 +34,14 @@
 // The kernel's threads share its globals (ONE data segment of 4 KB a kernel, not one a thread: a single table would be
 // overwritten by every thread), so the piece table has a row of tables a thread, eight bytes an entry.
 //
-// Regime STAIR (CONV2D_PADGRID_STAIR): the M group's staircase path (stair_tile, the compute kernel's function) in
-// passes of L = stair_len tiles, dealt to the NEOs in turn: NEO t's pass u is the path's pass u * C + t, its tile j
-// position (u * C + t) * L + j of the path, packed j-th and pushed as it is packed, and every pass moves the column by
-// L (a short pass pushes its unused entries empty). Its tile-rows get a slot of the table each (a new slot where a
-// tile's tile-row is not the previous tile's). Where the data segment holds a table for every pass of a NEO, they are
-// all worked out before the NEO's first tile, while the band is staged and the first pass runs: a pass's table takes a
-// thread about as long to work out as the pass's writes take to issue, and worked out between two passes it makes the
-// writer of short passes fall behind its NEO pass by pass. Else there is one table, worked out before each pass's
-// first tile.
+// Regime STAIR (CONV2D_PADGRID_STAIR): the M group's staircase path (conv2d_padgrid_stair.hpp, the compute kernel's
+// definition too) in passes of L = stair_len tiles, dealt to the NEOs in turn: NEO t's pass u is the path's pass
+// u * C + t, its tile j position (u * C + t) * L + j of the path, packed j-th and pushed as it is packed, and every
+// pass moves the column by L (a short pass pushes its unused entries empty). Its tile-rows get a slot of the table
+// each (a new slot where a tile's tile-row is not the previous tile's). Where the data segment holds a table for every
+// pass of a NEO, they are all worked out before the NEO's first tile, while the band is staged and the first pass
+// runs, so that between two passes the writer only issues writes and does not fall behind its NEO. Else there is one
+// table, worked out before each pass's first tile.
 
 #include <cstdint>
 
@@ -54,6 +53,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_padgrid_stair.hpp"
 
 // A piece of a tile-row: its destination as an offset in one of the (at most two) shards the tile-row's real rows lie
 // in (a tile-row's real rows are at most 32 consecutive output rows; a shard is whole tiles high), its source offset
@@ -63,22 +63,6 @@ struct Piece {
     uint16_t src_in;
     uint16_t bytes_sel;
 };
-
-#ifdef CONV2D_PADGRID_STAIR
-// Regime STAIR: the tile of position q of the group's path (the compute kernel's stair_tile, the same function).
-inline __attribute__((always_inline)) void stair_tile(
-    uint32_t q, uint32_t rows, uint32_t n_b, uint32_t& r, uint32_t& c) {
-    const uint32_t s = q / (2 * rows);
-    const uint32_t w = q - s * 2 * rows;
-    uint32_t i = w, x = 0;
-    if (n_b - 2 * s >= 2) {
-        i = w >> 1;
-        x = (w & 1) ^ (i & 1);
-    }
-    r = (s & 1) ? rows - 1 - i : i;
-    c = 2 * s + x;
-}
-#endif
 
 void kernel_main() {
     constexpr uint32_t C = get_arg(args::compute_threads);
@@ -240,12 +224,13 @@ void kernel_main() {
     // tile, never stored), each tile's slot and channel tile, and the slots' pieces.
     uint8_t counts[TABLES], slot_of[TABLES][L], ch_of[TABLES][L];
     auto pass_table = [&](uint32_t u, uint32_t tab) __attribute__((always_inline)) {
-        const uint32_t first = (u * C + t) * L;
-        const uint32_t count = tiles > first ? (tiles - first < L ? tiles - first : L) : 0;
+        const conv2d_padgrid::StairPass dealt = conv2d_padgrid::stair_pass(u, C, t, L, tiles);
+        const uint32_t first = dealt.first;
+        const uint32_t count = dealt.count;
         uint32_t slots = 0, prev = ~0u;
         for (uint32_t j = 0; j < count; ++j) {
             uint32_t r, c;
-            stair_tile(first + j, rows, N_b, r, c);
+            conv2d_padgrid::stair_tile(first + j, rows, N_b, r, c);
             if (r != prev) {
                 row_table(tab, slots++, row_start + r);
                 prev = r;
