@@ -17,6 +17,7 @@
 #include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
+#include "../model/cost1d.hpp"
 
 namespace ttnn::experimental::prim::automatmul::mode1d {
 
@@ -364,8 +365,14 @@ Mode1DProgram build_1d_program(
         segs.push_back(std::move(seg));
     }
     hw::Defines in1_def{{"SKIP_MCAST", "1"}};
+    // BLK (DESIGN.md 2.46): the [N, K] weight's K strips, q = ibw / 8 tiles per read (the price's cost1d::trb8_q)
+    const uint32_t trb8 = cost1d::trb8_q(cost1d::trb8_weight(w), ibw, sw, w.tb);
     if (w.trb) {
         in1_def.emplace_back("AMM_IN1_COLREAD", "1");  // [N, K]: column-major tile order (consecutive banks)
+        if (trb8) {
+            TT_FATAL(il && sh == 1 && sw == 1, "automatmul 1D: the [N, K] K-strip read needs sw = 1");
+            in1_def.emplace_back("AMM_IN1_TRB8", std::to_string(trb8));
+        }
     }
     if (bias) {
         in1_def.emplace_back("FUSE_BIAS", "1");
@@ -609,6 +616,9 @@ Mode1DProgram build_1d_program(
         }
         if (w.tr_tiles()) {  // NWT R2: [N, K] or transposed-tile storage: matmul_block (no row loop)
             k.defines.emplace_back("AMM_IN1_TR", "1");
+            if (trb8) {  // BLK: the in1 block column-major and K-permuted (the reader's AMM_IN1_TRB8 placement)
+                k.defines.emplace_back("AMM_IN1_TRB8", std::to_string(trb8));
+            }
         } else {
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }

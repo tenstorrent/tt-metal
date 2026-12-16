@@ -468,6 +468,15 @@ double in0_page_cyc(const Cfg& cfg) { return noc::c_iss(!cfg.in0_amm ? "in0_tt" 
 // The strip read's shape per K block: link = the busiest core's bytes, nreq_max = its requests, occ = the busiest
 // bank's bytes, rsz = the byte-weighted mean request size. An interleaved weight is read one tile per request, its
 // banks loaded evenly (occ = block bytes x n / 8: tt-metal's interleaved page map, DRM-16)
+bool trb8_weight(const WeightLayout& w) {
+    // BLK (DESIGN.md 2.46): see cost1d.hpp
+    return w.il && w.trb && w.tr_tiles() && w.l1_banks == 0 && w.batch == 1 && w.tb % 64 == 0 &&
+           debug::get_or("1D_TRB8", "") != "0";
+}
+uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb) {
+    return weight_ok && ibw % 8 == 0 && sw == 1 && (ibw / 8) * tb <= 16384 ? ibw / 8 : 0;
+}
+
 In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
                    const Cfg* il_cfg) {
     In1Shape r;
@@ -490,6 +499,10 @@ In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb
                 }
             }
             r.occ = double(*std::max_element(cnt.begin(), cnt.end()) * w_tb);
+            if (il_cfg->trb8) {  // BLK (DESIGN.md 2.46): 8 reads of q tiles per column and block, same bank loads
+                r.rsz = double(int64_t(il_cfg->trb8) * w_tb);
+                r.nreq_max = 8 * pcn;
+            }
         }
         return r;
     }
@@ -1127,6 +1140,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.trb = kw.trb;
                                 c.mmb = kw.mmb;
                                 c.kt = uint32_t(Kt);
+                                c.trb8 = trb8_q(kw.trb8, uint32_t(ibw), uint32_t(sw), uint32_t(w_tb));
                                 c.tra = kw.tra;
                                 c.l1b = kw.l1b;
                                 c.l1shr = kw.l1shr;
@@ -3300,6 +3314,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.il = w.il;
     kw.trb = w.trb;
     kw.mmb = w.ttr && w.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block priced
+    kw.trb8 = trb8_weight(w);  // BLK (DESIGN.md 2.46)
     kw.tra = epi.tra;        // NAT-4
     kw.l1b = w.l1_banks;     // NAT-4
     kw.l1shr = w.l1_shr;

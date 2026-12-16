@@ -47,6 +47,8 @@ ones this package applies (the ops' arguments):
                       min(16, cores))
   1D_ILDOOR=1         C++: ILCF2's door bound from the measured door (285773: per-read floor, DOOR_LAT 144) instead of
                       the unloaded slot loop at DOOR_LAT 162; only with 1D_ILLATE=1 (DESIGN.md 2.42 PRV-10, 2.44; held)
+  1D_TRB8=0           C++: an in-place [N, K] weight (transpose_b) read tile by tile in 1D (the earlier program and price)
+                      instead of BLK's K strips (8 reads of ibw / 8 tiles per column and block; DESIGN.md 2.46)
   1D_ILLATE=1         C++: DBK (a)'s in1 block = the later of one unloaded reader block (T1) and the latest row's landing
                       behind the busiest door's block (DESIGN.md 2.44; held with 1D_ILDOOR=1)
   2D_RESP=1           C++: the 2D in1 block read also bounded by its busiest response link's flits on the die's
@@ -88,7 +90,7 @@ KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1"})
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "1D_TRB8"})
 
 
 def _check(names, where):
