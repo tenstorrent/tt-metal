@@ -226,6 +226,9 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
          dst_size,
          acc_tile,
          bf16_tile});
+    // reduce_max (no relu, synthesized gate) and the packer gate (relu, learned gate) are exclusive by their
+    // predicates; keep it explicit, the compute kernel has one PHASE 2 per row.
+    TT_FATAL(!(packer_gate.enabled && args.reduce_max), "indexer_score: reduce_max and the packer gate are exclusive");
     // Packer gate: one extra tile carries the reader's per-(q row, head) gate sign masks.
     make_cb(cb_w_arg, Hi * QC + (packer_gate.enabled ? 1 : 0), tt::DataFormat::Float16_b, bf16_tile);
     make_cb(cb_mask_arg, args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile);

@@ -61,6 +61,7 @@ constexpr uint32_t cb_meta_derived = get_compile_time_arg_val(num_common_ct_args
 // MiniMax-M4: max over the plane's heads instead of the gate-mul sum (host: MSA, G==1, full strip, all heads
 // resident, no fuse_single). The synthesized gate in cb_w is waited (credit protocol) but not applied.
 constexpr bool reduce_max = get_compile_time_arg_val(num_common_ct_args + 13) != 0;
+static_assert(!(reduce_max && packer_gate), "reduce_max (M4 head max) and the packer gate are exclusive");
 
 // k-cols sharing ONE dest acquire in the blocked-custom mul (dest-bounded). One unpack context per head
 // (w[h] + ct_dim qk cols), so unpack-context sync is paid 1/ct_dim of the per-tile bcast-mul rate.
