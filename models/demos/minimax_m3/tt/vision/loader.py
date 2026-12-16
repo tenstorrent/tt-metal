@@ -14,8 +14,7 @@ from typing import Dict
 
 import torch
 
-from models.demos.minimax_m3.reference.model import SafetensorsWeights
-from models.demos.minimax_m3.utils.checkpoint import is_aux_key, plain_key
+from models.common.quantized_checkpoint import SafetensorsWeights, is_aux_key, plain_key
 
 _WANT = ("vision_tower.", "multi_modal_projector.", "patch_merge_mlp.")
 _MERGE_PREFIX = "patch_merge_mlp."

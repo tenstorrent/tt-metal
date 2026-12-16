@@ -131,7 +131,12 @@ CASES = [
         ],
         "kwargs": {
             "layout": {"k": "layout", "v": "TILE"},
-            "memory_config": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": None, "k": "mem"},
+            "memory_config": {
+                "layout": "HEIGHT_SHARDED",
+                "buffer": "L1",
+                "shard": {"grid": [[0, 0, 0, 0]], "shape": [32, 128], "orientation": "ROW_MAJOR"},
+                "k": "mem",
+            },
         },
         "outs": [
             {
@@ -139,16 +144,24 @@ CASES = [
                 "shape": [1, 1, 32, 128],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": None},
+                "mem": {
+                    "layout": "HEIGHT_SHARDED",
+                    "buffer": "L1",
+                    "shard": {"grid": [[0, 0, 0, 0]], "shape": [32, 128], "orientation": "ROW_MAJOR"},
+                },
             }
         ],
-        "notes": "RotarySetup.get_rot_mats rot_idxs padded to 32",
+        "notes": (
+            "RotarySetup.get_rot_mats rot_idxs padded to 32 | fix: prefetcher HEIGHT shard sp"
+            "ec (TILE_SIZE, head_dim) restored (rope.py:985); grid = the cores holding the 32"
+            " rows (model: batch_size_per_device_group prefetcher worker cores)"
+        ),
         "id": "01_1x32_u32_i-dram_20303b",
         "kernel_key": ["ttnn.embedding", "EmbeddingsFused(OUT_SELF_LOOP)", "GENERIC", "UINT32", "HS-L1"],
         "covers": {
             "models": ["llama3.1-8b"],
             "merged_calls": 1,
-            "sources": ["models/ttt_compat/tt/rope.py:718", "models/ttt_compat/tt/rope.py:721"],
+            "sources": ["models/ttt_compat/tt/rope.py:1001", "models/ttt_compat/tt/rope.py:998"],
         },
     },
     {
@@ -187,7 +200,7 @@ CASES = [
         "outs": [
             {
                 "k": "t",
-                "shape": [1, 1, 32, 256],
+                "shape": [1, 32, 256],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {
@@ -200,7 +213,8 @@ CASES = [
         "notes": (
             "hand-authored: 32 uint32 indices into 64x256 RM table, TILE out width-sharded [3"
             "2,128] on 2 cores (fused OUT_SELF_LOOP path) || original: token embedding straig"
-            "ht into DECODE_RESIDUAL_MEMCFG; weight column-split (dim/4)"
+            "ht into DECODE_RESIDUAL_MEMCFG; weight column-split (dim/4) | fix: out shape [1,"
+            "32,256] (embedding.cpp reshapes to [batch, seq, hidden])"
         ),
         "id": "02_1x1x1x32_u32_i-dram_87c801",
         "kernel_key": ["ttnn.embedding", "EmbeddingsFused(OUT_SELF_LOOP)", "GENERIC", "UINT32", "WS-L1"],

@@ -41,6 +41,7 @@ inline void llk_unpack_AB_reduce_block_max_row_init_runtime(
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandB_id);
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
+    llk_unpack_set_unp1_format(operandB_id);
 
     _llk_unpack_AB_reduce_block_max_row_init_runtime_<is_fp32_dest_acc_en>(
         block_ct_dim, respect_trigger, bfd_a, bfd_b, tensor_shape);

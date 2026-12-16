@@ -406,6 +406,19 @@ LoweredKernel LowerKernel(
     ta_bindings.crta_layout.global_semaphore_section_words =
         static_cast<uint32_t>(kernel_spec.global_semaphore_bindings.size());
 
+    // MeshSocket bindings: one config address word each, after the GlobalSemaphore section.
+    std::vector<MeshSocketBindingHandle> mesh_socket_handles;
+    mesh_socket_handles.reserve(kernel_spec.advanced_options.mesh_socket_bindings.size());
+    for (const auto& binding : kernel_spec.advanced_options.mesh_socket_bindings) {
+        mesh_socket_handles.push_back(MeshSocketBindingHandle{
+            .accessor_name = binding.accessor_name,
+            .mesh_socket_parameter_name = binding.mesh_socket_parameter_name.get(),
+            .addr_crta_word = ta_bindings.crta_layout.vararg_section_offset});
+        ++ta_bindings.crta_layout.vararg_section_offset;
+    }
+    ta_bindings.crta_layout.mesh_socket_section_words =
+        static_cast<uint32_t>(kernel_spec.advanced_options.mesh_socket_bindings.size());
+
     // Fabric connection bindings: their per-node RTA section follows the per-node TensorBinding section and
     // precedes the RTA varargs.
     FabricConnectionBindingsForKernel fc_bindings = ResolveFabricConnectionBindingsForKernel(
@@ -520,6 +533,7 @@ LoweredKernel LowerKernel(
     kernel->set_scratchpad_binding_handles(std::move(sp_bindings.handles));
 
     kernel->set_global_semaphore_binding_handles(std::move(global_semaphore_handles));
+    kernel->set_mesh_socket_binding_handles(std::move(mesh_socket_handles));
     kernel->set_fabric_connection_binding_handles(std::move(fc_bindings.handles));
 
     // PrefetcherPipe accessors -> program slot ids (also part of the kernel cache key).
