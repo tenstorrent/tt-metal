@@ -1084,3 +1084,34 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
 - Per-chunk values (rule 20): none touched (a test; begin_chunk's `last` is an existing per-call argument).
 - Needs the full model: the gate's one load is the determinism unit's (40 layers at seq 524288); no extra load.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate GL.3 --spec $BRINGUP_SPEC --check`.
+
+## GL.5 fix 3 (OWNER 2026-12-16): slimmed long-history tests
+- test_long_golden_l02.py, the one-chunk form (default `LG_BUILD=last`, the ladder's `last` rung method): the golden's
+  state at 516096 (`g.state(i, at=p0)`: fixed-size states from the snapshot, growing ones sliced) goes into the device
+  caches through `state.load_prefix`, plus the slot's id history (engram tails). Then only chunk 63 runs, on layers 0-2.
+  The golden had every state the device needs, so it was not rebuilt. `LG_BUILD=full` (opt-in) is the 64-chunk build on
+  every held layer (GL.3's form). The forced paths are asserted on the last chunk. That chunk's block top-k calls are
+  verified against the plain top-k of the same scores (`_Bsel`: tie rows counted, mismatches must be 0).
+- OV-152: the existing err_state_* run over all 524288 positions, where the loaded prefix dilutes the chunk's own rows
+  ~64x. New gated check `lg_chunk_err_<name>_L0i` (`_chunk_check`) covers the growing states on the chunk's rows
+  (compress_kv / index_k rows [258048, 262144), topk_idx rows [516096, 524288)) and the fixed-size states in full.
+  Limit = calib x max(the official golden's drift on the same rows, one rounding / one miss), using drift.py's own
+  `_float_entry` / `_overlap_res` on `<rung dir>-official`. A missing official golden fails the check. CPU check: with
+  the native golden as the device output, 0 failures; with the official golden, 0. With reversed chunk rows it fails:
+  compress_kv 1.23 > 0.202, index_k 1.01 > 0.236, topk_idx 0.597 > 0.297. Limits at 512k: 0.202 / 0.236 / 0.297.
+- The state has no row-range read-back (tt/model.py State.to_torch, outside this step's paths). So each layer's state
+  is read once and shared by check_states (through `_Read`) and `_chunk_check`, instead of being read twice.
+- test_long_paths_consistency.py: the shipped side `s` vs ONE forced side `f` (block top-k on every eligible call +
+  gather engine at every history, BSEL_CHECK on the same grid, inside a region the region's, DS41-427). The old sides
+  a / c / fe / fea / ag are gone. Tie accounting and the 'every forced path ran' assertion are kept. The previous chunk
+  still runs with every long path off before each side, so both sides start from the same bytes.
+- Per-chunk values (rule 20): none touched (tests only; call-time switches and load_prefix already existed).
+- Needs the full model: no extra load. The gate's one load (the determinism unit's request) serves both units.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate GL.5 --spec $BRINGUP_SPEC --check`;
+  the full build: `LG_BUILD=full` in front of the golden unit's command (resident submit).
+- Gate (one load, 2026-12-16): determinism rc 0 in 489 s. test_long_golden_l02 passed in 36 s after the load (was
+  685 s): prefix load 1.1 s, chunk 63 14.2 s, 1 block top-k call verified (8192 rows, 7796 tie rows, 0 mismatches).
+  Layers rel 0.022 / 0.030 / 0.052 (limits 0.057 / 0.074 / 0.114). Chunk rows: compress_kv 0.026 (limit 0.202),
+  index_k 0.029 (0.236), topk_idx 0.081 (0.297). test_long_paths_consistency passed in 273 s. Side times: s 10.7-13.9 s,
+  f 26.6-51.4 s. lc_*_paths_on 1 at all 4 (case, position) pairs. At 1024000, s == f byte for byte. At 262144, s and f
+  differ only from layer 2, f's first tie layer (s takes neither path there).

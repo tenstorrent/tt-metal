@@ -744,3 +744,14 @@ remote was 7b10bb24cb9 at hand-off, local ahead (ledger / skill / framework comm
 - Trace page (owner's machine-loss trace): https://claude.ai/artifact/PE84hCbsmsXA2jZWj6aK5U (slug
   b3fe129a-bdab-4cf9-bfd5-32bfbb587783). Calculator: https://claude.ai/artifact/3yWQYDWMauxQzszq6H9JRh.
 - The new session must re-arm the watch and the 15-minute heartbeat (cron), and check the orchestrator.
+
+### 2026-12-16 ~10:15 GL.5 (slim long-history tests): test review, abort, F366 commit
+- test-reviewer on GL.5's tests: test_long_golden_l02.py one-chunk form MISSING ASSERT (err_state_* over all positions;
+  the loaded golden prefix dilutes the chunk's own rows ~64x, a wholly wrong chunk would pass). Aborted attempt 1, note
+  OV-152 (assert lg_chunk_err_* on the chunk's own rows vs calib x the official drift on the same rows).
+  test_long_paths_consistency.py KEEP. Gate kept as two calls (resident runner shares the load; per-unit checkpoints).
+- Attempt 2's brief told the agent to revert core/gate.py (my uncommitted F366 charged to it). Paused, aborted (OV-153),
+  committed F366 + selftest 025a49e500e, resumed --until GL.4 (tmux orch).
+- 10:25 owner YES to fixed long draws in the no-rebuild check. Task ND.1 written (held, tasks.yaml is locked while GL.5
+  runs): /scratch/dnijemcevic/handoff_20261216_ix6/ND.1_held_task.yaml. Append to tasks.yaml when the run stops after GL.4,
+  then resume --until ND.1. Gate: test_no_rebuild.py only (+ the framework's determinism unit).

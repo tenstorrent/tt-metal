@@ -1,0 +1,76 @@
+{
+ "used": [
+  {
+   "id": "DS41-427",
+   "how": "test_long_paths_consistency: f's BSEL_CHECK plain top-k runs on the same grid as the block top-k (inside an engine region the region's), so region-grid tie order is not counted as a mismatch; s vs f diffs allowed only from the first tie layer",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-311",
+   "how": "both tests take the indexer / single_gather hooks from the held model's own module (type(...).__module__ / __globals__), not a fresh import",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-589",
+   "how": "test_long_golden_l02 keeps LG_PATHS=forced as default: at 512k the shipped thresholds take the long paths at most on the last chunk",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-279",
+   "how": "the golden test raises target.seq to the rung's history so the load's position tables reach 524288",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "The deepseek State has no row-range read-back (State.to_torch reads every position); a test checking one chunk's rows of a 512k state still reads all of it (the test shares one read between check_states and the chunk check)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "tests only; no padding or inflated work"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "no packed ladder / A/B / leakage sweep in this step; the consistency test's cases are unchanged (single, 4x2k)"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no perf ladder or A/B in this step"
+  },
+  {
+   "id": "OV-152",
+   "answer": "done",
+   "evidence": "test_long_golden_l02._chunk_check: lg_chunk_err_<name>_L0i on the last chunk's rows (compress_kv/index_k [258048,262144), topk_idx [516096,524288), fixed-size states in full) asserted <= calib x max(official golden's drift on the same rows, one rounding/one miss); CPU check: native and official as device pass, reversed chunk rows fail (compress_kv 1.23>0.202, index_k 1.01>0.236, topk_idx 0.597>0.297). One shared state read (no row-range read API in tt/model.py State). LG_BUILD=full kept opt-in; test_long_paths_consistency kept as is"
+  },
+  {
+   "id": "OV-153",
+   "answer": "done",
+   "evidence": "core/gate.py untouched (git diff shows no change to it)"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GL.5",
+  "role": "fix",
+  "attempt": 3,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T10:21:22",
+  "head": "025a49e500e",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.5.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GL.5.fix.3.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_l02.py"
+  ]
+ }
+}

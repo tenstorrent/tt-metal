@@ -26,6 +26,12 @@
  "GL.3": {
   "determinism_max_abs_diff": 0.0
  },
+ "GL.5": {
+  "lc_4x2k_p1024000_paths_on": 1,
+  "lc_4x2k_p262144_paths_on": 1,
+  "lc_single_p1024000_paths_on": 1,
+  "lc_single_p262144_paths_on": 1
+ },
  "IX.7": {
   "err_final_hidden_c8192_from0": 0.138747,
   "err_final_hidden_c8192_from0_limit": 0.258611,
