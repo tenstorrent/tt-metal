@@ -41,17 +41,19 @@ struct LLKMemDescriptor {
 // Round up to the 16-byte L1 word granularity (matches tt_metal's L1_ALIGNMENT on Blackhole).
 constexpr std::uint32_t round_up_l1_words(std::uint32_t bytes) { return (bytes + 15u) >> 4; }
 
-#ifndef ARCH_QUASAR  // BH absolute tile addressing; Quasar indexes tiles via the buffer descriptor.
 // clang-format off
 /**
- * (internal) Per-tile L1 stride in 16-byte words, for absolute (out-of-order) tile addressing (base +
- * t*stride). The id-free stand-in for the CB's fifo_page_size, which the shipping factories set to one
+ * (internal) One tile's L1 size in 16-byte words, the size the host gives a tile of this format (tt::tile_size).
+ * Blackhole uses it as the per-tile stride for absolute tile addressing (base + t*stride); Quasar uses it to turn
+ * a DataflowBuffer entry cursor into a tile index (an entry may hold several tiles). The id-free stand-in for the CB's fifo_page_size, which the shipping factories set to one
  * tile's size. Geometry-exact for both branches, so partial / tiny tiles stride correctly:
  *   * Block floats (Bfp8/Bfp4/Bfp2): a tile is [packed mantissas | shared-exponent section], scaled by
  *     geometry to match tt_metal Tile::get_tile_size -- mantissa bytes scale with storage width (Bfp8
  *     1 B/datum, Bfp4 1/2, Bfp2 1/4), exponent section is round_up(face_r_dim * total_num_faces, 16).
  *     (GET_L1_HEADERLESS_TILE_SIZE assumes a full 32x32 tile and is unsafe for a partial BFP tile.)
  *   * Linear formats (Float32/Float16/int): the geometry-exact datum-count size (SCALE_DATUM_SIZE >> 4).
+ *   * Quasar: linear formats are datums x storage width; Mx formats are [one scale byte per 32-element block,
+ *     padded to 16 B | elements at the storage width]. 0 only for the Src-register-only formats (never in L1).
  *
  * | Param Type | Name   | Description                       | Type        | Valid Range | Required |
  * |------------|--------|-----------------------------------|-------------|-------------|----------|
@@ -60,6 +62,34 @@ constexpr std::uint32_t round_up_l1_words(std::uint32_t bytes) { return (bytes +
  */
 // clang-format on
 constexpr std::uint32_t tile_stride_words(DataFormat format, TensorShape shape) {
+#ifdef ARCH_QUASAR
+    const std::uint32_t n = shape.total_tensor_size();
+    const std::uint32_t mx_scale_bytes = round_up_l1_words(n / 32u) * 16u;
+    switch (format) {
+        case DataFormat::Float32:
+        case DataFormat::Tf32:
+        case DataFormat::Int32: return round_up_l1_words(n * 4u);
+        case DataFormat::Float16:
+        case DataFormat::Float16_b:
+        case DataFormat::Int16:
+        case DataFormat::UInt16: return round_up_l1_words(n * 2u);
+        case DataFormat::Fp8R:
+        case DataFormat::Fp8P:
+        case DataFormat::Int8:
+        case DataFormat::UInt8: return round_up_l1_words(n);
+        case DataFormat::Int4:
+        case DataFormat::UInt4: return round_up_l1_words(n / 2u);
+        case DataFormat::MxFp8R:
+        case DataFormat::MxFp8P:
+        case DataFormat::MxFp6R:
+        case DataFormat::MxFp6P:
+        case DataFormat::MxInt8: return round_up_l1_words(mx_scale_bytes + n);
+        case DataFormat::MxFp4:
+        case DataFormat::MxInt4: return round_up_l1_words(mx_scale_bytes + n / 2u);
+        case DataFormat::MxInt2: return round_up_l1_words(mx_scale_bytes + n / 4u);
+        default: return 0u;
+    }
+#else
     // The size macros are the legacy numeric-format path; convert the typed format once here.
     const std::uint32_t fmt = static_cast<std::uint32_t>(format);
     if (!IS_BFP_FORMAT(fmt)) {
@@ -80,8 +110,8 @@ constexpr std::uint32_t tile_stride_words(DataFormat format, TensorShape shape) 
         default: break;                                                               // Bfp8 / Bfp8_b
     }
     return round_up_l1_words(mantissa_bytes + exp_bytes);
-}
 #endif
+}
 
 // NOTE (matmul partial_face): the id-free matmul computes partial_face inline at its two call sites, NOT via
 // a shared helper, because UNPACK and MATH use DIFFERENT thresholds:
@@ -106,12 +136,10 @@ constexpr std::uint32_t tile_stride_words(DataFormat format, TensorShape shape) 
  * constexpr so it is usable in the compute-op static_asserts. `s`: the tile geometry to check.
  */
 constexpr bool is_legal_tile_shape(TensorShape s) {
-    const bool fr =
-        (s.face_r_dim == 1 || s.face_r_dim == 2 || s.face_r_dim == 4 || s.face_r_dim == 8 || s.face_r_dim == 16);
     const bool grid =
         (s.num_faces_r_dim == 1 || s.num_faces_r_dim == 2) && (s.num_faces_c_dim == 1 || s.num_faces_c_dim == 2);
     const std::uint8_t nf = s.total_num_faces();
-    return fr && (s.face_c_dim == 16) && grid && (nf == 1 || nf == 2 || nf == 4);
+    return is_valid_face_r_dim(s.face_r_dim) && (s.face_c_dim == 16) && grid && (nf == 1 || nf == 2 || nf == 4);
 }
 
 #ifndef ARCH_QUASAR  // BH register-format derivation (data_format_derive.h / IS_BFP_FORMAT).
@@ -148,15 +176,6 @@ constexpr bool is_block_float_format(DataFormat f) { return IS_BFP_FORMAT(static
  * to reject that combination at compile time.
  */
 constexpr bool is_partial_height(TensorShape s) { return s.total_row_dim() < TILE_R_DIM; }
-
-/**
- * (internal) True iff two operands carry the same tile geometry (a two-input op requires matching shapes).
- * Used by the binary-op static_asserts. `a`, `b`: the two tile geometries to compare.
- */
-constexpr bool same_tile_shape(TensorShape a, TensorShape b) {
-    return a.face_r_dim == b.face_r_dim && a.face_c_dim == b.face_c_dim && a.num_faces_r_dim == b.num_faces_r_dim &&
-           a.num_faces_c_dim == b.num_faces_c_dim;
-}
 
 }  // namespace experimental
 }  // namespace ckernel
