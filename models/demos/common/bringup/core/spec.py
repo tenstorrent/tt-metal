@@ -505,7 +505,13 @@ class Spec:
             # F67: the serving chunk is one fixed size on every box, owner limit serving.max_chunk; tests stay below it
             cap = int(self.get("serving.max_chunk"))
             chunks = [("deploy.chunk", dep.get("chunk")), ("target.chunk", (self.raw.get("target") or {}).get("chunk"))]
-            chunks += [(f"ladder rung {r.get('name')}", r.get("chunk")) for r in self.data.get("ladder") or []]
+            # owner 2026-12-16: a test-only rung (`test_chunk: true`, e.g. the long-history goldens at the 8192 chunk the
+            # ladders run) may exceed the limit; the serving default stays serving.max_chunk
+            chunks += [
+                (f"ladder rung {r.get('name')}", r.get("chunk"))
+                for r in self.data.get("ladder") or []
+                if not r.get("test_chunk")
+            ]
             chunks += [
                 (f"scaled.ladder rung {r.get('name')}", r.get("chunk"))
                 for r in (self.raw.get("scaled") or {}).get("ladder") or []

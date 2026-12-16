@@ -745,3 +745,15 @@ def test_x3_asks_for_the_full_prefill_only_from_a_stack_without_gaps(fx, monkeyp
     assert x3()["prefill_ms_full"] == "> 0"
     monkeypatch.setattr(Spec, "layers", lambda self: [0, 2])  # F125: DeepSeek-V4.1's 0-3,14,20,21,24 never times it
     assert "prefill_ms_full" not in x3() and x3()["timeline_ok"] == "== 1"
+
+
+def test_a_test_chunk_rung_may_exceed_the_serving_chunk_limit(fx):
+    """Owner 2026-12-16 (DeepSeek-V4.1 GL.1): a test-only rung marked `test_chunk: true` may use a chunk above
+    serving.max_chunk (the long-history goldens at the 8192 chunk the ladders run); any other rung may not."""
+    good = boxes_spec(fx).raw
+    base = {k: good[k] for k in ("deploy", "boxes", "run", "layers")}
+    rung = {"name": "s16384_l02", "seq": 16384, "chunk": 8192}
+    plain = Spec.load(fx(**{**base, "box": None, "ladder": [rung]}))
+    assert any("serving.max_chunk" in e for e in plain.validate()), plain.validate()
+    test = Spec.load(fx(**{**base, "box": None, "ladder": [dict(rung, test_chunk=True)]}))
+    assert not any("serving.max_chunk" in e for e in test.validate()), test.validate()
