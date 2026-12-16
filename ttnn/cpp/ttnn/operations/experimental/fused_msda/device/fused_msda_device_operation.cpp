@@ -33,6 +33,8 @@ using tt::tt_metal::TensorMemoryLayout;
 // one-line change in the kernels, but it has to stay in sync, so it is checked
 // here rather than discovered as a stack smash on device.
 constexpr uint32_t MAX_LEVELS = 8;
+// The reader's runtime args: the counts plus 2 + 10 words per level, within a kernel's 4096.
+static_assert(FusedMSDAOperation::max_host_valid_counts + 2 + 10 * MAX_LEVELS <= 4096);
 
 // Largest H_l or W_l the op accepts: the largest it is tested at. Neither path
 // needs it lower: the corner word's index field holds extents up to 361 (see
@@ -348,6 +350,12 @@ void FusedMSDAOperation::validate_on_program_cache_miss(
         "fused_msda: output_memory_config memory_layout must be INTERLEAVED");
     const auto s = derive_shapes(attrs, args);
     if (!attrs.num_valid_queries.empty()) {
+        TT_FATAL(
+            attrs.num_valid_queries.size() <= max_host_valid_counts,
+            "fused_msda: a num_valid_queries list covers at most {} batches, got {}; pass num_valid_queries_tensor "
+            "instead",
+            max_host_valid_counts,
+            attrs.num_valid_queries.size());
         TT_FATAL(
             attrs.num_valid_queries.size() == s.batch,
             "fused_msda: num_valid_queries needs one count per batch ({}), got {}",

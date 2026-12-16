@@ -220,7 +220,10 @@ void bind_fused_msda(nb::module_& mod) {
             * :attr:`num_valid_queries`: optional list of B counts, each in [0, Q] and at
               least one nonzero. Only queries [0, num_valid_queries[b]) of batch b are
               computed; None computes every query. Changing the counts reuses the cached
-              program, and a captured trace replays the counts it was captured with.
+              program, and a captured trace replays the counts it was captured with. The
+              list travels in the kernels' runtime args, so it covers at most 1024
+              batches; pass num_valid_queries_tensor beyond that. Without counts any
+              number of batches works.
             * :attr:`num_valid_queries_tensor`: the counts as a uint32 ROW_MAJOR
               INTERLEAVED tensor on value's device, all B of them in the last dim (one
               unpadded page; (B,) is the natural shape). The kernels read it on every
