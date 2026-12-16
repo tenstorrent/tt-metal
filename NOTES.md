@@ -39,9 +39,15 @@ The last step skips the noise draw and the re-upload of latents and levels. It i
 
 - The refine noise is already drawn in a host thread beside the low-res stage
   (pipeline_minimax_h3.py 3521-3525). No cut there.
-- The traced forward blocks: `block_stack` runs `ttnn.execute_trace(..., blocking=True)`
-  (tracing.py 296-297; H3 passes no `tracer_blocking_execution`). So the host cannot draw the next
-  step's noise beside the forward unless a thread does it or the trace runs non-blocking.
+- CORRECTION (03:30 PST): the 4x8 denoise forward is eager, not a blocking trace (`trace_denoise` is
+  quad-only, pipeline line 631; job 241's load row shows serving's ladder, which only applies untraced).
+  `transformer(**inputs)` returns after host dispatch; `local_device_to_torch(velocity)` blocks until the
+  device is done. So the host is free in between: cut A is a reorder, no thread needed.
+- The middle 0-step `_denoise` returns at once (pipeline 5109-5110).
+- Draw time on yyz2-c21u08's host (load 9.9, nice 19): `torch.randn` (32256, 128) 18.5 ms,
+  (72576, 128) 42 ms (single-threaded), audio 0.1 ms. Cut A estimate: 2 x 18.5 + 42 = 0.079 s a clip.
+- Other `lcm_step` callers: only tests/models/minimax_h3/test_scheduler_minimax_h3.py (lines 175-192,
+  pass a generator as 4th argument): keep that signature working.
 - LCM step on the host (pipeline 5540-5569): read both velocities, `lcm_step` in float32 (draws
   `torch.randn` on non-last steps, video then audio from one generator), pad, upload latents and levels.
 - minimax_h3 has no stage timing tree: a profile needs host timers in the driver.
@@ -66,8 +72,17 @@ Stop condition not met: A is a host step off the recipe's needs, C and D need a 
 3. Job 2: A/B in one process, arms as blocks, seeds 42-44, 2 untimed + 3 timed clips an arm, quiet.
 4. Land A alone if it passes. Limit: 4 device jobs, 40 box-minutes.
 
+## State (03:32 PST, 4th compaction)
+
+- Kit copied (sed 1951 -> 1954) to `tt-project/t1954/{send1954.sh,job1954.sh,drive1954.py}`, not yet adapted.
+- No box folder, no ledger entry, no device job, no code change yet.
+
 ## Next step
 
-Build the kit under `tt-project/t1954/` (renamed copies of task 1951's kit at
-`/home/smarton/fasth3/data/t1951/job/`), make `/mnt/raid/smarton/fasth3-c21u08/t1954` with its
-ledger entry, device-lint, send job 1 detached.
+1. Adapt the kit: modes prof (warm-up + host timers) and ab (blocks off/on/off/on), one process, no
+   private lock, `fasth3_ab.py` beside the driver. Data folder `/home/smarton/fasth3/data/t1954/`.
+2. Ledger entry, `/mnt/raid/smarton/fasth3-c21u08/t1954` (job.env, job/, jit cache copy of task 1951's),
+   device-lint, `ttp occupancy`, send job 1 with `ttp detach`.
+3. Code cut A: scheduler `lcm_noise(i, shape, dtype, generator)` + `lcm_step(..., noise=)`; pipeline draws
+   both noises after `transformer(**inputs)` and before the first readback. CPU test: byte-identical.
+4. Job 2 (A/B, quiet), ROWS note, land if it passes, final table.
