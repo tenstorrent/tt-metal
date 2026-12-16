@@ -135,6 +135,14 @@ def test_sync_rope_config_clear_scaling_and_dual_key_theta():
     sync_rope_config(SimpleNamespace(rope_theta=500000.0), preserve_dual)
     assert transformers.Qwen3Config(**preserve_dual).rope_parameters["rope_theta"] == 500000.0
 
+    preserve_embedded = {
+        "rope_theta": 10000.0,
+        "rope_scaling": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0},
+    }
+    sync_rope_config(SimpleNamespace(rope_theta=500000.0), preserve_embedded)
+    assert preserve_embedded["rope_scaling"]["rope_theta"] == 500000.0
+    assert transformers.Qwen3Config(**preserve_embedded).rope_parameters["rope_theta"] == 500000.0
+
     # Llama3 dual-key & embedded-theta configs preserve updated rope_theta on transformers reload.
     rs_llama3 = SimpleNamespace(
         scaling_factor=8.0, high_freq_factor=4.0, low_freq_factor=1.0, original_context_length=8192
