@@ -57,19 +57,20 @@ def test_threshold(device):
 
 
 def test_frozen_selection(device):
-    """Frozen native L8, s56320_c5120 chunk 10. Capture the first 64 rows
-    entering ds41_ref.lowest_index_topk as 'scores' before running this test.
+    """Frozen 554541d6bae native L2, s56320_c5120 chunk 10. Replay _indexer with
+    attn_norm and q_resid rows [:64], state.index_k[2] from index_k_cache_layer_2
+    [:25632] and start 51200. Save the input to lowest_index_topk as scores.
     """
     if not os.getenv("DSV41_INDEX_SCORES"):
         pytest.skip("Set DSV41_INDEX_SCORES, DSV41_GOLDEN_CHUNK and DSV41_HF for native Flash parity")
     with safe_open(os.environ["DSV41_INDEX_SCORES"], framework="pt") as taps:
         scores = taps.get_tensor("scores")
-    with safe_open(Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_08.safetensors", framework="pt") as taps:
+    with safe_open(Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_02.safetensors", framework="pt") as taps:
         expected = taps.get_slice("topk")[:64]
     roles = prefill_roles(json.loads((Path(os.environ["DSV41_HF"]) / "config.json").read_text())["text_config"])
-    assert roles[8].runs_indexer and not roles[9].runs_indexer
-    selections = {8: _select(device, scores, 51200)}
-    for layer in (8, 9):
+    assert roles[2].runs_indexer and not roles[3].runs_indexer
+    selections = {2: _select(device, scores, 51200)}
+    for layer in (2, 3):
         assert_equal(expected, ttnn.to_torch(selections[roles[layer].topk_source]), name=f"L{layer} shared keys")
 
 
