@@ -64,7 +64,7 @@ UNPACK_TILIZE_TILE_SIZES = [
 # first starts at a nonzero l1_tile_idx.
 MULTI_RUN_BLOCK_CT_DIM = {2: 1, 4: 2, 8: 4, 16: 8}
 
-# Unpack-to-dest rows whose last MOP run is shorter than the others (block_ct_dim does not divide the row), per sync
+# Unpack-to-dest rows whose last run is shorter than the others (block_ct_dim does not divide the row), per sync
 # mode, as (tile rows, tiles per row, block_ct_dim): a 32-bit Dest holds 4 tiles per Half section and 8 per Full
 # section, and all tiles of the input stay in the section. The last run has 1 to 3 tiles here.
 UNPACK_TO_DEST_REMAINDER_RUNS = {

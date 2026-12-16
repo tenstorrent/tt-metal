@@ -40,7 +40,8 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
             tensor_shape.total_num_faces() == NUM_FACES, "unpack-to-dest tilize supports only 32x32 tiles on Quasar");
         llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operand_id);
         constexpr std::uint8_t bfd_id = ckernel::trisc::BFD_ID_UNP0;
-        // One MOP run unpacks a whole chunk: the row, or a section's worth of it if the row is longer.
+        // One MOP run unpacks a full chunk: the row, or a section's worth of it if the row is longer. A shorter last
+        // chunk bypasses the MOP.
         constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
             get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
         const std::uint32_t chunk_tiles = full_ct_dim < dest_section_tiles ? full_ct_dim : dest_section_tiles;
@@ -64,11 +65,11 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
  * sized to full_ct_dim by llk_unpack_tilize_init, or one tile per run past the MOP loop length.
  *
  * With UnpackToDestEn the call unpacks one chunk of dest_chunk_tiles tiles, starting at tile chunk_first_tile of the
- * row, into DEST tiles 0 .. dest_chunk_tiles - 1 of the section the caller has borrowed: one MOP run, whose loop
- * length llk_unpack_tilize_init set to the chunk length (the row, or the section capacity if the row is longer). A
- * shorter last chunk issues its UNPACR_TILIZE instructions directly and leaves the MOP as it is. This call does not borrow: the caller wraps it in
- * tile_regs_borrow / tile_regs_return, one loan per chunk, and the chunks must be those of the math and pack loops of
- * tilize_block, which lend and release one section per chunk.
+ * row, into DEST tiles 0 .. dest_chunk_tiles - 1 of the section the caller has borrowed. A full chunk is one MOP run,
+ * whose loop length llk_unpack_tilize_init set to the chunk length (the row, or the section capacity if the row is
+ * longer). A shorter last chunk issues its UNPACR_TILIZE instructions directly and leaves the MOP as it is. This call
+ * does not borrow: the caller wraps it in tile_regs_borrow / tile_regs_return, one loan per chunk, and the chunks must
+ * be those of the math and pack loops of tilize_block, which lend and release one section per chunk.
  *
  * @param operand          The input dataflow buffer identifier.
  * @param block_c_tiles    Number of tiles in one block row. Must equal the init's full_ct_dim, which sizes the MOP run;
