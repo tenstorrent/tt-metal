@@ -28,10 +28,10 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     CoreRange core = sub_core_grids.has_value() ? corerange_to_cores(sub_core_grids.value()).at(0) : default_core;
     CoreRangeSet core_ranges{core};
 
-    tt::DataFormat input_dfb_data_format = datatype_to_dataformat_converter(a.dtype());
+    tt::DataFormat input_dfb_data_format = detail::get_dfb_data_format(a.dtype(), a.device()->arch());
     uint32_t input_single_tile_size = tt::tile_size(input_dfb_data_format);
 
-    tt::DataFormat output_dfb_data_format = datatype_to_dataformat_converter(output.dtype());
+    tt::DataFormat output_dfb_data_format = detail::get_dfb_data_format(output.dtype(), a.device()->arch());
     uint32_t output_single_tile_size = tt::tile_size(output_dfb_data_format);
 
     bool fp32_llk_acc = a.dtype() == DataType::FLOAT32 || a.dtype() == DataType::FP8_E4M3 ||
