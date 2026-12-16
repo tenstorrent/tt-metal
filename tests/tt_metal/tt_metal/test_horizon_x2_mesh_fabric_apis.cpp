@@ -408,7 +408,8 @@ void HorizonConnectionManagerCommon(
 // HorizonFabricMcastCommon
 //
 // Mcast helper for unicast and scatter write tests.
-// Sets mcast_e=1 for D0->D1, mcast_w=1 for D1->D0.
+// Anchors the range at the source chip, which the range excludes:
+// mcast_e=1 for D0->D1, mcast_w=1 for D1->D0.
 // noc_packet_type: 0 = NOC_UNICAST_WRITE, 4 = NOC_UNICAST_SCATTER_WRITE.
 // with_state: false = stateless API, true = set_state + with_state.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -460,7 +461,7 @@ void HorizonFabricMcastCommon(
                      {"src_l1_addr",
                       "dst_noc_x",
                       "dst_noc_y",
-                      "dst_dev_id",
+                      "anchor_dev_id",
                       "dst_l1_addr_a",
                       "dst_l1_addr_b",
                       "chunk_size_a",
@@ -484,7 +485,7 @@ void HorizonFabricMcastCommon(
             {{"src_l1_addr", src_buf->address()},
              {"dst_noc_x", static_cast<uint32_t>(tgt_virt.x)},
              {"dst_noc_y", static_cast<uint32_t>(tgt_virt.y)},
-             {"dst_dev_id", static_cast<uint32_t>(tgt_chip)},
+             {"anchor_dev_id", static_cast<uint32_t>(src_chip)},
              {"dst_l1_addr_a", recv_buf_a->address()},
              {"dst_l1_addr_b", recv_buf_b->address()},
              {"chunk_size_a", chunk_size_a},

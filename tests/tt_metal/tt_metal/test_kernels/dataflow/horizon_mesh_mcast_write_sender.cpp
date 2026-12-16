@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Mesh-API multicast write sender. Dispatches at runtime on noc_packet_type
-// (0=unicast, 4=scatter) and with_state (0/1). dst_dev_id is the anchor device.
+// (0=unicast, 4=scatter) and with_state (0/1). anchor_dev_id is the anchor device.
 
 #include "api/dataflow/dataflow_api.h"
 #include "experimental/kernel_args.h"
@@ -17,7 +17,7 @@ void kernel_main() {
     const uint32_t src_l1_addr = get_arg(args::src_l1_addr);
     const uint32_t dst_noc_x = get_arg(args::dst_noc_x);
     const uint32_t dst_noc_y = get_arg(args::dst_noc_y);
-    const uint32_t dst_dev_id = get_arg(args::dst_dev_id);
+    const uint32_t anchor_dev_id = get_arg(args::anchor_dev_id);
     const uint32_t dst_l1_addr_a = get_arg(args::dst_l1_addr_a);
     const uint32_t dst_l1_addr_b = get_arg(args::dst_l1_addr_b);
     const uint32_t chunk_size_a = get_arg(args::chunk_size_a);
@@ -44,7 +44,7 @@ void kernel_main() {
         static_cast<uint8_t>(mcast_w),
         static_cast<uint8_t>(mcast_n),
         static_cast<uint8_t>(mcast_s)};
-    const uint8_t anchor = static_cast<uint8_t>(dst_dev_id);
+    const uint8_t anchor = static_cast<uint8_t>(anchor_dev_id);
 
     if (noc_pkt_type == HORIZON_NOC_UNICAST_SCATTER_WRITE) {
         NocUnicastScatterCommandHeader scatter_hdr({noc_addr_a, noc_addr_b}, {static_cast<uint16_t>(chunk_size_a)});
