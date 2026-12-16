@@ -80,12 +80,20 @@ def needs_stripped_pixels(start, spans, grids, live):
     return any(int(o) + int(n) > int(start) for o, n, *_ in stripped)
 
 
+def drain_gate_on() -> bool:
+    """DSV41_PFOPT_DRAIN_GATE=1: ``tower_update`` waits for P's in-flight chunks only when a request of the step carries pixels (default off)"""
+    return os.environ.get("DSV41_PFOPT_DRAIN_GATE", "0") == "1"
+
+
 def tower_update(vbook, requests, mm_spans=None, mesh_device=None, p_inflight=False, sync=None):
     """the step's tower work, before P's chunk: ``vbook.update_many(requests, mm_spans)`` -> {user: VisionSeq or None}. ``p_inflight``: P returned with
     work still enqueued (an early return / queued read-backs): the device is synchronized first (``sync`` or ttnn.synchronize_device(mesh_device)).
     """
     if not requests:
         return {}
+    if p_inflight and drain_gate_on() and not any(r[3] is not None for r in requests):
+        # update_many runs the tower (its collectives) only for rows with pixels: a text-only step issues none, so P's chunks may stay in flight
+        p_inflight = False
     if p_inflight:
         if sync is not None:
             sync()
