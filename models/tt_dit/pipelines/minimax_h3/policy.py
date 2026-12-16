@@ -477,11 +477,16 @@ LCM_DEVICE_STEP_ENV = "MINIMAX_H3_LCM_DEVICE_STEP"
 #: The jobs whose LCM steps run on the device by default, in `PROMPT_TEXT_ONLY`'s form (its first pass is
 #: `PROMPT_TEXT_ONLY_FIRST_PASS` too): ErosMax's 3 + 2 job with a start and a last frame, judged against the host step
 #: from the same noise on three seeds: VBench subject / background / imaging 0.9723 / 0.9769 / 0.7243 against
-#: 0.9723 / 0.9759 / 0.7215, the background as stable, the sound alike, the denoise 0.27 s shorter.
+#: 0.9723 / 0.9759 / 0.7215, the background as stable, the sound alike, the denoise 0.27 s shorter. And its 8 + 3
+#: job (the web default), the same way: the background as stable, the clip 0.77 s shorter in both job orders, the
+#: still-pixel flicker 6% higher on one seed of three, inside the seed spread.
 LCM_DEVICE_STEP_ON: Mapping[
     str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int, str], ...]
 ] = {
-    EROS_MAX_V1_TURBO: (((1344, 768), 10, ("first", "last"), 3, 3, 2, "lcm"),),
+    EROS_MAX_V1_TURBO: (
+        ((1344, 768), 10, ("first", "last"), 3, 3, 2, "lcm"),
+        ((1344, 768), 10, ("first", "last"), 8, 8, 3, "lcm"),
+    ),
 }
 
 
