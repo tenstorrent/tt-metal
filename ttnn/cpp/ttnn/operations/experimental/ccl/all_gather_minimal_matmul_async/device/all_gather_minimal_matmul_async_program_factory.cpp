@@ -266,18 +266,18 @@ static inline void append_accessors(
 
 // The fused GLU of a (gate, up) tile pair as the MoE experts' kernels take it (moe_block
 // common/kernels/expert_activation.hpp): its kind and constants as named compile-time args of the compute kernel -
-// SiTU-GLU with the caller's betas, GPT-OSS's clamped SwiGLU with swiglu_oai, else SiLU (swiglu_last_chunk's SwiGLU
-// chunk: always SiLU, as validation refuses the betas and swiglu_oai without fuse_swiglu)
+// SiTU-GLU with the caller's betas, GPT-OSS's clamped SwiGLU with swiglu_mode Oai, else SiLU (swiglu_last_chunk's
+// SwiGLU chunk: always SiLU, as validation refuses the betas without fuse_swiglu and swiglu_mode sets fuse_swiglu)
 static void append_glu_activation_args(
     tt::tt_metal::KernelDescriptor& compute_kernel,
     std::optional<float> situ_beta,
     std::optional<float> situ_linear_beta,
-    bool swiglu_oai) {
+    ttnn::experimental::prim::SwigluMode swiglu_mode) {
     namespace moe_block = ttnn::operations::experimental::moe_block;
     moe_block::ExpertActivation glu{.kind = moe_block::ExpertActivationKind::Silu};
     if (situ_beta.has_value()) {
         glu = {.kind = moe_block::ExpertActivationKind::Situ, .beta = situ_beta, .linear_beta = situ_linear_beta};
-    } else if (swiglu_oai) {
+    } else if (swiglu_mode == ttnn::experimental::prim::SwigluMode::Oai) {
         glu = {.kind = moe_block::ExpertActivationKind::SwigluOai, .limit = 7.0f, .alpha = 1.702f};
     }
     auto& compute_args = compute_kernel.named_compile_time_args;
@@ -330,7 +330,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     bool swiglu_last_chunk = false,
     std::optional<float> situ_beta = std::nullopt,
     std::optional<float> situ_linear_beta = std::nullopt,
-    bool swiglu_oai = false) {
+    ttnn::experimental::prim::SwigluMode swiglu_mode = ttnn::experimental::prim::SwigluMode::Off) {
     tt::tt_metal::ProgramDescriptor desc;
     auto* device = input_tensor.device();
 
@@ -1936,7 +1936,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
              {"in1_chain_increasing", in1_noc == tt::tt_metal::NOC::NOC_0}});
     }
     if (fuse_swiglu || grouped_n) {
-        append_glu_activation_args(desc.kernels[kComputeKernelIdx], situ_beta, situ_linear_beta, swiglu_oai);
+        append_glu_activation_args(desc.kernels[kComputeKernelIdx], situ_beta, situ_linear_beta, swiglu_mode);
     }
 
     // Each block goes from its sender core across its row or column of the grid (in1 down the columns, in0 along the
@@ -2090,7 +2090,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
     bool swiglu_last_chunk,
     std::optional<float> situ_beta,
     std::optional<float> situ_linear_beta,
-    bool swiglu_oai) {
+    ttnn::experimental::prim::SwigluMode swiglu_mode) {
     return ::detail::all_gather_minimal_matmul_async_factory_helper(
         input_tensor,
         weight_tensor,
@@ -2133,7 +2133,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
         swiglu_last_chunk,
         situ_beta,
         situ_linear_beta,
-        swiglu_oai);
+        swiglu_mode);
 }
 
 tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
@@ -2235,7 +2235,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         attributes.swiglu_last_chunk,
         attributes.situ_beta,
         attributes.situ_linear_beta,
-        attributes.swiglu_oai);
+        attributes.swiglu_mode);
 }
 
 AllGatherMinimalMatmulAsyncProgramFactory::cached_mesh_workload_t

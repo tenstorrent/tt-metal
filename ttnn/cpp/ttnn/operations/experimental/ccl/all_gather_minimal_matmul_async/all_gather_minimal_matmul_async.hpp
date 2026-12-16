@@ -51,6 +51,6 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     bool swiglu_last_chunk = false,
     std::optional<float> situ_beta = std::nullopt,
     std::optional<float> situ_linear_beta = std::nullopt,
-    bool swiglu_oai = false);
+    ttnn::experimental::prim::SwigluMode swiglu_mode = ttnn::experimental::prim::SwigluMode::Off);
 
 }  // namespace ttnn

@@ -48,7 +48,7 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     bool swiglu_last_chunk,
     std::optional<float> situ_beta,
     std::optional<float> situ_linear_beta,
-    bool swiglu_oai) {
+    ttnn::experimental::prim::SwigluMode swiglu_mode) {
     return ttnn::prim::all_gather_minimal_matmul_async(
         input_tensor,
         weight_tensor,
@@ -85,7 +85,7 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
         swiglu_last_chunk,
         situ_beta,
         situ_linear_beta,
-        swiglu_oai);
+        swiglu_mode);
 }
 
 }  // namespace ttnn
