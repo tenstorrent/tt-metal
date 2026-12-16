@@ -11,9 +11,9 @@
 #include "api/core_local_mem.h"
 
 // Data-movement helpers of the fused chunk_gdn hand-off for the two operations the Device 2.0 API has no wrapper
-// for: an atomic increment and a polled wait on a plain L1 word. The producers' credit words credit[h][slot] are
-// BH x NBUF words inside a CB tile, not host-allocated semaphores, so Semaphore<> (constructed from a semaphore id)
-// cannot name them and Noc has no atomic-increment method. Both helpers are the primitives the 2.0 Semaphore<>
+// for: an atomic increment and a polled wait on a plain L1 word. The producers' credit words credit[h][slot] and the
+// receivers' VALID flags are words of the dl hand-off region, not host-allocated semaphores, so Semaphore<> cannot
+// name them and Noc has no atomic-increment method. Both helpers are the primitives the 2.0 Semaphore<>
 // methods compile to (up(noc, x, y, v) and wait(v)), applied to an arbitrary address.
 namespace gdn_handoff {
 

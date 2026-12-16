@@ -5,8 +5,10 @@
 #include "kernels/dataflow/chunk_gdn_fused_map.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <utility>
 #include <variant>
 
@@ -173,11 +175,12 @@ void ChunkGdnDeviceOperation::validate_on_program_cache_miss(
     // (fused_pool_feasible). The fields come from ChunkGdnFusedProgramConfig, or from the cost model when
     // unset (chunk_gdn below).
     TT_FATAL(attrs.np >= 1, "chunk_gdn_fused: np must be >= 1 (got {})", attrs.np);
+    TT_FATAL(attrs.handoff_arena != nullptr, "chunk_gdn_fused: the hand-off arena is not allocated");
     TT_FATAL(attrs.nv >= 1, "chunk_gdn_fused: nv must be >= 1 (got {})", attrs.nv);
     const uint32_t Vt = attrs.val_dim / TILE_WIDTH;
     TT_FATAL(Vt % attrs.nv == 0, "chunk_gdn_fused: nv ({}) must divide Vt ({})", attrs.nv, Vt);
     TT_FATAL(attrs.nv <= grid.x, "chunk_gdn_fused: nv ({}) exceeds the grid width {}", attrs.nv, grid.x);
-    // Per-(head, slot) credit words live in one fp32 tile of the u/mask CB.
+    // Per-(head, slot) credit words live in one fp32 tile of the sync words.
     constexpr uint32_t kCreditWords = tt::tile_size(tt::DataFormat::Float32) / sizeof(uint32_t);
     TT_FATAL(
         attrs.BH * attrs.nbuf <= kCreditWords,
@@ -292,51 +295,27 @@ ChunkGdnDeviceOperation::tensor_return_value_t ChunkGdnDeviceOperation::create_o
     return outs;
 }
 
+std::array<uint32_t, kNumHandoffs> fused_handoff_tiles(const ChunkGdnParams& attrs) {
+    const uint32_t Ct = attrs.chunk_size / tt::constants::TILE_HEIGHT;
+    const uint32_t Kt = attrs.key_dim / tt::constants::TILE_WIDTH;
+    const uint32_t Vt = attrs.val_dim / tt::constants::TILE_WIDTH;
+    std::array<uint32_t, kNumHandoffs> tiles{};
+    tiles[kHandoffVbeta] = Ct * Vt * attrs.nbuf;
+    tiles[kHandoffNkd] = Ct * Kt * attrs.nbuf;
+    tiles[kHandoffQdecay] = Ct * Kt * attrs.nbuf;
+    tiles[kHandoffIntra] = Ct * Ct * attrs.nbuf;
+    tiles[kHandoffKdecT] = Kt * Ct * attrs.nbuf;
+    tiles[kHandoffDl] = attrs.nbuf + gdn_handoff::kSyncTiles + (attrs.handoff_checks ? 1 : 0);
+    tiles[kHandoffTinv] = Ct * Ct * attrs.nbuf;
+    return tiles;
+}
+
 tt::tt_metal::operation::Hash ChunkGdnDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& in) {
     auto keyed = attrs;
     keyed.head_offset = 0;
+    keyed.handoff_arena = nullptr;
     return tt::tt_metal::operation::hash_operation<ChunkGdnDeviceOperation>(keyed, in);
-}
-
-std::vector<tt::tt_metal::DynamicRuntimeArg> ChunkGdnDeviceOperation::get_dynamic_runtime_args(
-    const operation_attributes_t& attrs,
-    const tensor_args_t& in,
-    tensor_return_value_t&,
-    const std::optional<ttnn::MeshCoordinate>&) {
-    std::vector<tt::tt_metal::DynamicRuntimeArg> args;
-    if (attrs.impl != ChunkGdnImpl::Fused) {
-        return args;  // the mono program runs every head (head_offset 0, validated)
-    }
-    const auto grid = in.q.device()->compute_with_storage_grid_size();
-    const FusedPlacement layout = fused_placement(grid.x, grid.y, attrs.BH, attrs.nv, attrs.np, attrs.placement);
-    const uint32_t h0 = attrs.head_offset;
-    const uint32_t NV = attrs.nv;
-    args.reserve(layout.producers.size() + 2 * attrs.BH * NV);
-    // Every producer of the pool reads items of every head it serves at head_offset + h.
-    for (const CoreCoord& pc : layout.producers) {
-        args.push_back(
-            {.kernel_idx = fused_rt::kPrepReaderKernel,
-             .core = pc,
-             .arg_idx = fused_rt::kPrepReaderHeadOffsetArg,
-             .value = h0});
-    }
-    for (uint32_t h = 0; h < attrs.BH; h++) {
-        for (uint32_t v = 0; v < NV; v++) {
-            const CoreCoord& rc = layout.receivers[h * NV + v];
-            args.push_back(
-                {.kernel_idx = fused_rt::kReceiverReaderKernel,
-                 .core = rc,
-                 .arg_idx = fused_rt::kReceiverHeadOffsetArg,
-                 .value = h0});
-            args.push_back(
-                {.kernel_idx = fused_rt::kScanWriterKernel,
-                 .core = rc,
-                 .arg_idx = fused_rt::kScanWriterHeadArg,
-                 .value = in.o_out.has_value() ? h0 + h : h});  // as the factory: wave-local into own outputs
-        }
-    }
-    return args;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1015,6 +994,18 @@ std::vector<Tensor> chunk_gdn(
         .initial_state = initial_state,
         .o_out = o_out,
         .final_state_out = final_state_out};
+    // The fused program's hand-off L1, reserved on every core for this call and released when it returns, after the
+    // program is enqueued.
+    std::optional<tt::tt_metal::experimental::SRAMArena> handoff_arena;
+    if (attrs.impl == ChunkGdnImpl::Fused) {
+        const auto tiles = fused_handoff_tiles(attrs);
+        handoff_arena.emplace(tt::tt_metal::experimental::SRAMArena::allocate(
+            *q.device(),
+            tt::tt_metal::experimental::LockstepSRAMArenaProperties{
+                .per_bank_size =
+                    std::accumulate(tiles.begin(), tiles.end(), 0u) * tt::tile_size(tt::DataFormat::Float32)}));
+        attrs.handoff_arena = &*handoff_arena;
+    }
     return ttnn::device_operation::launch<ChunkGdnDeviceOperation>(attrs, tensor_args);
 }
 

@@ -17,71 +17,21 @@
 #include "kernels/dataflow/chunk_gdn_handoff.hpp"
 
 #include <algorithm>
-#include <cstring>
+#include <bit>
 #include <set>
 #include <string>
 #include <vector>
 
-#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::tt_metal;
 using namespace tt::constants;
 
 namespace ttnn::prim {
-
-// CB index plan — kept in sync with the prep/scan compute + dataflow kernels.
-// Uniquely named (pcb) so it does not ODR-clash with the sibling factory's pcb:: under unity builds.
-namespace pcb {
-constexpr uint32_t q = tt::CBIndex::c_0;
-constexpr uint32_t k = tt::CBIndex::c_1;
-constexpr uint32_t v = tt::CBIndex::c_2;
-constexpr uint32_t g = tt::CBIndex::c_3;
-constexpr uint32_t beta = tt::CBIndex::c_4;
-constexpr uint32_t eye = tt::CBIndex::c_5;
-constexpr uint32_t tril = tt::CBIndex::c_6;
-constexpr uint32_t ones = tt::CBIndex::c_7;
-constexpr uint32_t S = tt::CBIndex::c_8;
-constexpr uint32_t decay = tt::CBIndex::c_9;
-constexpr uint32_t decay_exp = tt::CBIndex::c_10;
-constexpr uint32_t decayfac = tt::CBIndex::c_11;  // prep; reused as scan's v_new scratch
-constexpr uint32_t lmask = tt::CBIndex::c_12;
-constexpr uint32_t Tinv = tt::CBIndex::c_13;
-constexpr uint32_t vbeta = tt::CBIndex::c_14;
-constexpr uint32_t kbeta = tt::CBIndex::c_15;
-constexpr uint32_t out = tt::CBIndex::c_16;
-constexpr uint32_t u = tt::CBIndex::c_17;
-constexpr uint32_t w = tt::CBIndex::c_18;
-constexpr uint32_t qdecay = tt::CBIndex::c_19;
-constexpr uint32_t intra = tt::CBIndex::c_20;
-constexpr uint32_t s2 = tt::CBIndex::c_21;
-constexpr uint32_t vnew = tt::CBIndex::c_22;
-constexpr uint32_t ointer = tt::CBIndex::c_23;
-constexpr uint32_t kdec_t = tt::CBIndex::c_24;
-constexpr uint32_t supd = tt::CBIndex::c_25;
-constexpr uint32_t stmp = tt::CBIndex::c_26;
-constexpr uint32_t final_s = tt::CBIndex::c_27;
-constexpr uint32_t scr1 = tt::CBIndex::c_28;
-constexpr uint32_t scr2 = tt::CBIndex::c_29;
-constexpr uint32_t scr3 = tt::CBIndex::c_30;
-constexpr uint32_t s3 = tt::CBIndex::c_31;
-// SCAN aliases. The scan-side indices of the seven per-chunk inputs equal PREP'S OUTPUT indices
-// (v_beta=14, nkd=18=w, q_decay=19, intra=20, k_dec_t=24, dl=22=vnew — prep's compute pushes dl
-// into its vnew slot — t_inv=13), so the fused program can declare one hand-off CB set on the
-// producer/receiver core union. Scan's v_new scratch took the 11 freed by dl. Pure renumber:
-// the phased path is numerically identical (CB indices never affect the math).
-constexpr uint32_t dl = vnew;             // 22: scan reads dl into prep's dl slot
-constexpr uint32_t scan_vnew = decayfac;  // 11: scan's v_new scratch
-constexpr uint32_t kdec = out;            // 16: prep's k_dec scratch on the scan's o slot
-}  // namespace pcb
-// The seven hand-off CBs and the u/mask CB must agree with the fused program and every GDN kernel.
-static_assert(
-    pcb::Tinv == gdn_handoff::kCbTinv && pcb::vbeta == gdn_handoff::kCbVbeta && pcb::w == gdn_handoff::kCbNkd &&
-        pcb::qdecay == gdn_handoff::kCbQdecay && pcb::intra == gdn_handoff::kCbIntra &&
-        pcb::kdec_t == gdn_handoff::kCbKdecT && pcb::vnew == gdn_handoff::kCbDl && pcb::u == gdn_handoff::kCbU,
-    "phased CB indices drifted from kernels/dataflow/chunk_gdn_handoff.hpp");
 
 namespace {
 
@@ -95,7 +45,7 @@ struct PrepWorkDist {
     std::vector<CoreCoord> cores;  // used cores, in assignment order
     std::vector<uint32_t> wi_start;
     std::vector<uint32_t> wi_count;
-    CoreRangeSet core_set;  // all used cores (kernel placement + CB alloc)
+    CoreRangeSet core_set;  // all used cores (kernel placement + buffer alloc)
 };
 
 // `core_cap` bounds how many cores we may use (defaults to the whole grid). Perf A/B only:
@@ -189,12 +139,39 @@ ScanWorkDist distribute_scan(CoreCoord grid, uint32_t BH, uint32_t Vt, bool forc
     return d;
 }
 
+// One fp32 (or `fmt`) dataflow buffer of n_tiles tiles, bound at `producer` and `consumer` under `name` (the kernels'
+// accessor name). Every fp32 buffer a compute kernel reads unpacks through SrcA/B, as the kernels expect.
+void add_gdn_dfb(
+    ProgramSpec& spec,
+    ComputeHardwareConfig& compute_hw,
+    const KernelSpec& compute,
+    const char* name,
+    uint32_t n_tiles,
+    KernelSpec& producer,
+    KernelSpec& consumer,
+    tt::DataFormat fmt = tt::DataFormat::Float32) {
+    const DFBSpecName dfb_name{name};
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = dfb_name,
+        .entry_size = tt::tile_size(fmt),
+        .num_entries = n_tiles,
+        .data_format_metadata = fmt,
+    });
+    producer.dfb_bindings.push_back(
+        DFBBinding{.dfb_spec_name = dfb_name, .accessor_name = name, .endpoint_type = DFBEndpointType::PRODUCER});
+    consumer.dfb_bindings.push_back(
+        DFBBinding{.dfb_spec_name = dfb_name, .accessor_name = name, .endpoint_type = DFBEndpointType::CONSUMER});
+    if (&consumer == &compute && fmt == tt::DataFormat::Float32) {
+        compute_hw.unpack_modes.insert({dfb_name, UnpackMode::UnpackToSrc});
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // PREP
 // ---------------------------------------------------------------------------
-tt::tt_metal::ProgramDescriptor ChunkGdnPrepProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts ChunkGdnPrepProgramFactory::create_program_artifacts(
     const ChunkGdnPrepParams& attrs, const ChunkGdnPrepInputs& in, std::vector<Tensor>& outputs) {
     const uint32_t BH = attrs.BH;
     const uint32_t NC = attrs.num_chunks;
@@ -203,17 +180,14 @@ tt::tt_metal::ProgramDescriptor ChunkGdnPrepProgramFactory::create_descriptor(
     const uint32_t Vt = attrs.val_dim / TILE_WIDTH;
 
     const uint32_t cc = Ct * Ct, ck = Ct * Kt, cv = Ct * Vt, kc = Kt * Ct;
-    // Packed WY-inverse quadrant masks the prep reader always loads into the cb_u/cb_mask slot.
-    constexpr uint32_t kPrepMaskTiles = gdn_handoff::kMaskTiles;
-    constexpr uint32_t kPrepOutBuf =
-        2;  // two items of output capacity: the writer's DRAM drain of item i does not gate item i+1
-    // Scratch, sized to what prep_chunk holds. The compute kernel pushes blocks of one size per CB and the packer
+    // two items of output capacity: the writer's DRAM drain of item i does not gate item i+1
+    constexpr uint32_t kPrepOutBuf = 2;
+    // Scratch, sized to what prep_chunk holds. The compute kernel pushes blocks of one size per buffer and the packer
     // and unpacker address a block without wrapping inside it, so each capacity is that block size: scr1 carries
     // decay_row (Ct); kdec k_dec (ck); scr2 the WY inverse's tmpT (1); scr3 negN (cc) and the qk-norm's diagonal
     // tile (Ct <= cc). supd/stmp hold the normalized q/k (ck) or, at Ct == 2, one diagonal inverse each;
     // S/final_s/s2/s3 are invert_block's single-tile private scratch A..D; ointer its tmpN and the Ct == 2
-    // off-diagonal block; the vnew slot carries the one dl*I tile. Prep holds no [K,V] state, so nothing
-    // here is kv-sized (the mono op's plan was, and prep inherited it: ~750 KB of idle L1 at K = V = 128).
+    // off-diagonal block; dl carries the one dl*I tile. Prep holds no [K,V] state, so nothing here is kv-sized.
     const uint32_t scr1_tiles = Ct, scr2_tiles = 1, scr3_tiles = cc, kdec_tiles = ck, qk_tiles = ck, one_tile = 1;
 
     const tt::DataFormat df_io = tt::DataFormat::Float16_b;  // bf16 q/k/v
@@ -224,178 +198,168 @@ tt::tt_metal::ProgramDescriptor ChunkGdnPrepProgramFactory::create_descriptor(
     // layout — for perf A/B only.
     const uint32_t total_work = BH * NC;
     const uint32_t core_cap = attrs.prep_serial ? BH : ~0u;
-    auto dist = distribute_prep(device->compute_with_storage_grid_size(), total_work, core_cap);
-    const CoreRangeSet& cores = dist.core_set;
+    const auto dist = distribute_prep(device->compute_with_storage_grid_size(), total_work, core_cap);
     const uint32_t n_used = static_cast<uint32_t>(dist.cores.size());
 
-    ProgramDescriptor desc;
-    auto add_cb = [&](uint32_t idx, uint32_t n_tiles, uint32_t nbuf = 1, tt::DataFormat fmt = tt::DataFormat::Float32) {
-        const uint32_t ts = tt::tile_size(fmt);
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = n_tiles * nbuf * ts,
-            .core_ranges = cores,
-            .format_descriptors = {
-                {CBFormatDescriptor{.buffer_index = static_cast<uint8_t>(idx), .data_format = fmt, .page_size = ts}}}});
-    };
-
-    // The mono op's CB indices (the prep and scan kernels share its math header), in its declaration
-    // order; sizes are prep's own (measured layout-neutral: the fused producers already run this plan
-    // behind the hand-off ring). The scan's cb_out slot carries prep's k_dec scratch.
-    add_cb(pcb::q, ck, 1, df_io);
-    add_cb(pcb::k, ck, 1, df_io);
-    add_cb(pcb::v, cv, 1, df_io);
-    add_cb(pcb::g, Ct);
-    add_cb(pcb::beta, Ct);
-    add_cb(pcb::eye, cc);
-    add_cb(pcb::tril, cc);
-    add_cb(pcb::ones, cc);
-    add_cb(pcb::S, one_tile);  // invert_block scratch A
-    add_cb(pcb::decay, Ct);
-    add_cb(pcb::decay_exp, Ct);
-    add_cb(pcb::decayfac, Ct + 1);  // + the dl = exp(g_sum) column tile
-    add_cb(pcb::lmask, cc);
-    add_cb(pcb::Tinv, cc, kPrepOutBuf);
-    add_cb(pcb::vbeta, cv, kPrepOutBuf);
-    add_cb(pcb::kbeta, ck);
-    add_cb(pcb::kdec, kdec_tiles);
-    add_cb(pcb::u, kPrepMaskTiles);  // the three WY quadrant masks (cb_mask in the kernel)
-    add_cb(pcb::w, ck, kPrepOutBuf);
-    add_cb(pcb::qdecay, ck, kPrepOutBuf);
-    add_cb(pcb::intra, cc, kPrepOutBuf);
-    add_cb(pcb::s2, one_tile);                 // invert_block scratch C
-    add_cb(pcb::vnew, one_tile, kPrepOutBuf);  // cb_dl in the prep kernel: the dl*I tile
-    add_cb(pcb::ointer, one_tile);             // invert_block's tmpN; Ct == 2: the off-diagonal inverse block
-    add_cb(pcb::kdec_t, kc, kPrepOutBuf);
-    add_cb(pcb::supd, qk_tiles);
-    add_cb(pcb::stmp, qk_tiles);
-    add_cb(pcb::final_s, one_tile);  // invert_block scratch B
-    add_cb(pcb::scr1, scr1_tiles);
-    add_cb(pcb::scr2, scr2_tiles);
-    add_cb(pcb::scr3, scr3_tiles);
-    add_cb(pcb::s3, one_tile);  // invert_block scratch D
-
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const TensorParamName Q{"q"}, K{"k"}, V{"v"}, G{"g"}, BETA{"beta"};
+    // Outputs, in output order: v_beta, nkd, q_decay, intra, k_dec_t, dl, t_inv.
+    const char* out_names[7] = {"v_beta", "nkd", "q_decay", "intra", "k_dec_t", "dl", "t_inv"};
     const std::string kdir = "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/";
-    const std::vector<uint32_t> ct_args = {Ct, Kt, Vt};
 
-    std::vector<uint32_t> reader_ct = ct_args;
-    TensorAccessorArgs(*in.q.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.k.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.v.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.g.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.beta.buffer()).append_to(reader_ct);
-    // OPT-A: trailing compile args after all TensorAccessorArgs — 1 => read that tensor flat token-major.
-    reader_ct.push_back(attrs.v_flat ? 1u : 0u);
-    reader_ct.push_back(attrs.qk_flat ? 1u : 0u);
-
-    std::vector<uint32_t> writer_ct = ct_args;
-    for (auto& t : outputs) {
-        TensorAccessorArgs(*t.buffer()).append_to(writer_ct);
+    ProgramSpec spec;
+    spec.name = "chunk_gdn_prep";
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = Q, .spec = in.q.tensor_spec()},
+        TensorParameter{.unique_id = K, .spec = in.k.tensor_spec()},
+        TensorParameter{.unique_id = V, .spec = in.v.tensor_spec()},
+        TensorParameter{.unique_id = G, .spec = in.g.tensor_spec()},
+        TensorParameter{.unique_id = BETA, .spec = in.beta.tensor_spec()},
+    };
+    for (uint32_t i = 0; i < 7; i++) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = TensorParamName{out_names[i]}, .spec = outputs[i].tensor_spec()});
     }
 
-    KernelDescriptor reader;
-    reader.kernel_source = kdir + "dataflow/reader_chunk_gdn_prep.cpp";
-    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader.core_ranges = cores;
-    reader.compile_time_args = reader_ct;
-    // The prep program's five binaries sit within a few hundred bytes of the 69 KB TENSIX
-    // kernel-config ring buffer once the watcher's NoC sanitizer and waypoints are compiled in
-    // (Program size (71536) too large for kernel config buffer (70656) in the Qwen3.6 unit legs).
-    // The reader and writer are not on the critical path (prep is compute-bound), so build them
-    // for size like ccl_worker_builder.cpp does for its overflowing dataflow kernels.
-    reader.opt_level = KernelBuildOptLevel::Os;
-    reader.config = ReaderConfigDescriptor{};
-    reader.runtime_args.reserve(n_used);
-
-    KernelDescriptor writer;
-    writer.kernel_source = kdir + "dataflow/writer_chunk_gdn_prep.cpp";
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = cores;
-    writer.compile_time_args = writer_ct;
-    writer.opt_level = KernelBuildOptLevel::Os;
-    writer.config = WriterConfigDescriptor{};
-    writer.runtime_args.reserve(n_used);
-
-    KernelDescriptor compute;
-    compute.kernel_source = kdir + "compute/chunk_gdn_prep.cpp";
-    compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute.core_ranges = cores;
-    // Compute gets extra args for the in-kernel q/k L2-norm (OPT-B): QK_NORM flag, and scale/eps as
-    // fp32 bit patterns. QK_NORM is only enabled for Ct==1 (attrs.qk_norm gated on chunk_size==32).
-    auto f32_bits = [](float f) {
-        uint32_t u;
-        std::memcpy(&u, &f, sizeof(u));
-        return u;
+    const KernelSpec::CompileTimeArgs ct_args = {{"Ct", Ct}, {"Kt", Kt}, {"Vt", Vt}};
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = kdir + "dataflow/reader_chunk_gdn_prep.cpp",
+        // The prep program's binaries sit within a few hundred bytes of the kernel-config buffer once the watcher
+        // is compiled in; the reader and writer are not on the critical path (prep is compute-bound), so build
+        // them for size.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::Os},
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = Q, .accessor_name = "q"},
+                TensorBinding{.tensor_parameter_name = K, .accessor_name = "k"},
+                TensorBinding{.tensor_parameter_name = V, .accessor_name = "v"},
+                TensorBinding{.tensor_parameter_name = G, .accessor_name = "g"},
+                TensorBinding{.tensor_parameter_name = BETA, .accessor_name = "beta"},
+            },
+        .compile_time_args = ct_args,
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"wi_start", "wi_count"}, .common_runtime_arg_names = {"NC", "HV", "Hk", "T"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    std::vector<uint32_t> compute_ct = ct_args;
-    compute_ct.push_back(attrs.qk_norm ? 1u : 0u);
-    compute_ct.push_back(f32_bits(attrs.scale));
-    compute_ct.push_back(f32_bits(1e-6f));
-    compute.compile_time_args = compute_ct;
-    compute.defines = gdn_prep_defines(attrs.tinv, false /*hoist_reconfig*/);
-    compute.config = gdn_compute_config(attrs.compute_kernel_config);
-    compute.runtime_args.reserve(n_used);
+    // OPT-A: 1 => read that tensor flat token-major.
+    reader.compile_time_args.emplace("v_flat", attrs.v_flat ? 1u : 0u);
+    reader.compile_time_args.emplace("qk_flat", attrs.qk_flat ? 1u : 0u);
 
-    auto* q_buf = in.q.buffer();
-    auto* k_buf = in.k.buffer();
-    auto* v_buf = in.v.buffer();
-    auto* g_buf = in.g.buffer();
-    auto* beta_buf = in.beta.buffer();
-    auto* vb_buf = outputs[0].buffer();    // v_beta
-    auto* nkd_buf = outputs[1].buffer();   // nkd = -(k_beta*decay_exp)
-    auto* qd_buf = outputs[2].buffer();    // q_decay
-    auto* it_buf = outputs[3].buffer();    // intra
-    auto* kdec_buf = outputs[4].buffer();  // k_dec_t
-    auto* dl_buf = outputs[5].buffer();    // dl
-    auto* ti_buf = outputs[6].buffer();    // t_inv
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = kdir + "dataflow/writer_chunk_gdn_prep.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::Os},
+        .compile_time_args = ct_args,
+        .runtime_arg_schema = {.runtime_arg_names = {"wi_start", "wi_count"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+    for (const char* name : out_names) {
+        writer.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = TensorParamName{name}, .accessor_name = name});
+    }
+
+    // The in-kernel q/k L2-norm (OPT-B): QK_NORM, and scale/eps as fp32 bit patterns. QK_NORM is only
+    // enabled for Ct==1 (attrs.qk_norm gated on chunk_size==32).
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = kdir + "compute/chunk_gdn_prep.cpp",
+        .compiler_options =
+            {.defines = gdn_prep_defines(attrs.tinv, false /*hoist_reconfig*/), .opt_level = KernelBuildOptLevel::O3},
+        .compile_time_args = ct_args,
+        .runtime_arg_schema = {.runtime_arg_names = {"n_items"}},
+        .hw_config = ComputeHardwareConfig{},
+    };
+    compute.compile_time_args.emplace("QK_NORM", attrs.qk_norm ? 1u : 0u);
+    compute.compile_time_args.emplace("SCALE_BITS", std::bit_cast<uint32_t>(attrs.scale));
+    compute.compile_time_args.emplace("EPS_BITS", std::bit_cast<uint32_t>(1e-6f));
+    ComputeHardwareConfig compute_hw = gdn_compute_hw_config(attrs.compute_kernel_config);
+
+    // The buffers in the kernels' plan order (the mono op's, which the prep and scan kernels share).
+    auto add = [&](const char* name,
+                   uint32_t n_tiles,
+                   KernelSpec& producer,
+                   KernelSpec& consumer,
+                   tt::DataFormat fmt = tt::DataFormat::Float32) {
+        add_gdn_dfb(spec, compute_hw, compute, name, n_tiles, producer, consumer, fmt);
+    };
+    add("q", ck, reader, compute, df_io);
+    add("k", ck, reader, compute, df_io);
+    add("v", cv, reader, compute, df_io);
+    add("g", Ct, reader, compute);
+    add("beta", Ct, reader, compute);
+    add("eye", cc, reader, compute);
+    add("tril", cc, reader, compute);
+    add("ones", cc, reader, compute);
+    add("S", one_tile, compute, compute);  // invert_block scratch A
+    add("decay", Ct, compute, compute);
+    add("decay_exp", Ct, compute, compute);
+    add("decayfac", Ct + 1, compute, compute);  // + the dl = exp(g_sum) column tile
+    add("lmask", cc, compute, compute);
+    add("Tinv", cc * kPrepOutBuf, compute, writer);
+    add("vbeta", cv * kPrepOutBuf, compute, writer);
+    add("kbeta", ck, compute, compute);
+    add("kdec", kdec_tiles, compute, compute);
+    add("mask", gdn_handoff::kMaskTiles, reader, compute);  // the three WY quadrant masks
+    add("nkd", ck * kPrepOutBuf, compute, writer);
+    add("qdecay", ck * kPrepOutBuf, compute, writer);
+    add("intra", cc * kPrepOutBuf, compute, writer);
+    add("s2", one_tile, compute, compute);  // invert_block scratch C
+    add("dl", one_tile * kPrepOutBuf, compute, writer);
+    add("ointer", one_tile, compute, compute);  // invert_block's tmpN; Ct == 2: the off-diagonal inverse block
+    add("kdec_t", kc * kPrepOutBuf, compute, writer);
+    add("supd", qk_tiles, compute, compute);
+    add("stmp", qk_tiles, compute, compute);
+    add("final_s", one_tile, compute, compute);  // invert_block scratch B
+    add("scr1", scr1_tiles, compute, compute);
+    add("scr2", scr2_tiles, compute, compute);
+    add("scr3", scr3_tiles, compute, compute);
+    add("s3", one_tile, compute, compute);  // invert_block scratch D
+    compute.hw_config = std::move(compute_hw);
+
+    spec.kernels.push_back(std::move(reader));
+    spec.kernels.push_back(std::move(writer));
+    spec.kernels.push_back(std::move(compute));
+    spec.work_units.push_back(
+        WorkUnitSpec{.name = "chunk_gdn_prep", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = dist.core_set});
 
     // Each used core processes its contiguous slice [wi_start, wi_start+wi_count) of the BH*NC
     // work-items. wi is the flat DRAM tile index (h*NC + c); the reader derives (head, chunk) from it.
+    // NC, HV, Hk serve the reader's flat branches and the gate reads, T the gates' source.
     const uint32_t T = in.g.logical_shape()[1];
-    const uint32_t g_tile_bytes = in.g.buffer()->page_size();
-    const uint32_t beta_tile_bytes = in.beta.buffer()->page_size();
+    KernelRunArgs reader_args{
+        .kernel = READER, .common_runtime_arg_values = {{"NC", NC}, {"HV", attrs.HV}, {"Hk", attrs.Hk}, {"T", T}}};
+    KernelRunArgs writer_args{.kernel = WRITER};
+    KernelRunArgs compute_args{.kernel = COMPUTE};
     for (uint32_t i = 0; i < n_used; i++) {
-        const auto& core = dist.cores[i];
-        const uint32_t wi_start = dist.wi_start[i];
-        const uint32_t wi_count = dist.wi_count[i];
-        // Trailing runtime args NC, HV, Hk serve the reader's flat branches (V_FLAT/QK_FLAT) and the gate reads;
-        // then the work-item stride (1: contiguous here), the kickoff wait (0: no staggering on the phased
-        // prep), four words the fused producer map occupies, and the gates' source (tokens, tile sizes).
-        reader.emplace_runtime_args(
-            core,
-            {wi_start,
-             wi_count,
-             q_buf,
-             k_buf,
-             v_buf,
-             g_buf,
-             beta_buf,
-             NC,
-             attrs.HV,
-             attrs.Hk,
-             1u,
-             0u,
-             0u,
-             0u,
-             0u,
-             0u,
-             T,
-             g_tile_bytes,
-             beta_tile_bytes});
-        writer.emplace_runtime_args(
-            core, {wi_start, wi_count, vb_buf, nkd_buf, qd_buf, it_buf, kdec_buf, dl_buf, ti_buf});
-        compute.emplace_runtime_args(core, {wi_count});
+        const CoreCoord& core = dist.cores[i];
+        reader_args.runtime_arg_values["wi_start"][core] = dist.wi_start[i];
+        reader_args.runtime_arg_values["wi_count"][core] = dist.wi_count[i];
+        writer_args.runtime_arg_values["wi_start"][core] = dist.wi_start[i];
+        writer_args.runtime_arg_values["wi_count"][core] = dist.wi_count[i];
+        compute_args.runtime_arg_values["n_items"][core] = dist.wi_count[i];
     }
-
-    desc.kernels.push_back(std::move(reader));
-    desc.kernels.push_back(std::move(writer));
-    desc.kernels.push_back(std::move(compute));
-    return desc;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_args), std::move(writer_args), std::move(compute_args)};
+    run_args.tensor_args = {
+        {Q, in.q.mesh_tensor()},
+        {K, in.k.mesh_tensor()},
+        {V, in.v.mesh_tensor()},
+        {G, in.g.mesh_tensor()},
+        {BETA, in.beta.mesh_tensor()},
+    };
+    for (uint32_t i = 0; i < 7; i++) {
+        run_args.tensor_args.emplace(TensorParamName{out_names[i]}, outputs[i].mesh_tensor());
+    }
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 // ---------------------------------------------------------------------------
 // SCAN
 // ---------------------------------------------------------------------------
-tt::tt_metal::ProgramDescriptor ChunkGdnScanProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts ChunkGdnScanProgramFactory::create_program_artifacts(
     const ChunkGdnScanParams& attrs, const ChunkGdnScanInputs& in, std::vector<Tensor>& outputs) {
     const uint32_t BH = attrs.BH;
     const uint32_t NC = attrs.num_chunks;
@@ -404,65 +368,28 @@ tt::tt_metal::ProgramDescriptor ChunkGdnScanProgramFactory::create_descriptor(
     const uint32_t Vt_full = attrs.val_dim / TILE_WIDTH;
 
     // o output is fp32 (matches the scan op's compute_output_specs; a bf16 o degraded full-model
-    // quality and was removed). cb_out format must match, else the writer strides wrong.
+    // quality and was removed). The out buffer's format must match, else the writer strides wrong.
     const tt::DataFormat df_io = tt::DataFormat::Float32;
 
     auto* device = in.v_beta.device();
     // Value-parallel fan-out: each core runs one (head, v-block) sequential scan.
-    auto sdist = distribute_scan(device->compute_with_storage_grid_size(), BH, Vt_full, attrs.force_serial);
+    const auto sdist = distribute_scan(device->compute_with_storage_grid_size(), BH, Vt_full, attrs.force_serial);
     const CoreRangeSet& cores = sdist.core_set;
-    const uint32_t Vt = sdist.Vtl;  // per-core V-block width; CBs/compute use this
+    const uint32_t Vt = sdist.Vtl;  // per-core V-block width; buffers/compute use this
     const uint32_t n_used = static_cast<uint32_t>(sdist.cores.size());
 
     // V-independent tensors (nkd, q_decay, intra, k_dec_t, T_inv, dl) are read in FULL; only the
-    // V-dependent CBs (v_beta/state/out/scratch) shrink to the per-core V-block width Vt(=Vtl).
+    // V-dependent buffers (v_beta/state/out/scratch) shrink to the per-core V-block width Vt(=Vtl).
     const uint32_t cc = Ct * Ct, ck = Ct * Kt, cv = Ct * Vt, kv = Kt * Vt, kc = Kt * Ct;
 
-    ProgramDescriptor desc;
-    auto add_cb = [&](uint32_t idx, uint32_t n_tiles, uint32_t nbuf = 1, tt::DataFormat fmt = tt::DataFormat::Float32) {
-        const uint32_t ts = tt::tile_size(fmt);
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = n_tiles * nbuf * ts,
-            .core_ranges = cores,
-            .format_descriptors = {
-                {CBFormatDescriptor{.buffer_index = static_cast<uint8_t>(idx), .data_format = fmt, .page_size = ts}}}});
-    };
-
-    // Per-chunk inputs (streamed from DRAM). u-slot holds v_beta, w-slot holds nkd. nbuf=1: the
-    // deep-fan-out nbuf=2 prefetch of PR #53804 is deliberately NOT carried in this tree, so the
-    // phased path's performance stays identical to main and is a fixed reference for the
-    // fused-vs-phased A/Bs built on top of it.
     // Per-head multicast of the shared V-independent inputs (nkd, q_decay, intra, k_dec_t, dl,
     // t_inv): the head's v-block-0 core (leftmost of its 1xNV row rectangle) reads them from DRAM
-    // once and multicasts into the sibling cores' CBs — the siblings would otherwise re-read
+    // once and multicasts into the sibling cores' buffers — the siblings would otherwise re-read
     // identical DRAM pages (NV-fold read amplification). Needs NV >= 2 to have anyone to share
-    // with; NV == 1 keeps the plain reader on every core (today's behavior, bit-exact either way).
+    // with; NV == 1 keeps the plain reader on every core (bit-exact either way). The sender writes
+    // each group into the same entries of the siblings' buffers at its own buffer's address: one
+    // buffer spec over all the scan cores has one address on all of them.
     const bool do_mcast = attrs.use_mcast && sdist.NV > 1;
-
-    // Handshake semaphore ids. Passed to the reader as its two trailing compile-time args (below),
-    // so the kernel-side constants can never drift from the SemaphoreDescriptor ids here.
-    constexpr uint32_t sem_ready_id = 0;
-    constexpr uint32_t sem_valid_id = 1;
-
-    add_cb(pcb::vbeta, cv, 1);  // v_beta (prep's vbeta slot, 14)
-    add_cb(pcb::w, ck, 1);      // nkd (prep's w slot)
-    add_cb(pcb::qdecay, ck, 1);
-    add_cb(pcb::intra, cc, 1);
-    add_cb(pcb::kdec_t, kc, 1);
-    add_cb(pcb::dl, 1, 1);
-    add_cb(pcb::Tinv, cc, 1);  // t_inv (WY inverse)
-    // State: cb_S is reader-produced (chunk 0 only); s2/s3 are compute-only ping-pong.
-    add_cb(pcb::S, kv);
-    add_cb(pcb::s2, kv);
-    add_cb(pcb::s3, kv);
-    // Outputs.
-    add_cb(pcb::out, cv, 2, df_io);
-    add_cb(pcb::final_s, kv);
-    // Scratch.
-    add_cb(pcb::scan_vnew, cv);
-    add_cb(pcb::ointer, cv);
-    add_cb(pcb::eye, 1);  // the reader-written identity tile (scan_step's I @ v_beta)
-
     CoreRangeSet sender_set, receiver_set;
     if (do_mcast) {
         std::set<CoreRange> s_crs, r_crs;
@@ -471,157 +398,191 @@ tt::tt_metal::ProgramDescriptor ChunkGdnScanProgramFactory::create_descriptor(
         }
         sender_set = CoreRangeSet{s_crs};
         receiver_set = CoreRangeSet{r_crs};
-        // Handshake semaphores, declared on ALL scan cores so each id resolves to the same L1
-        // address on sender and receivers (the sender multicasts the VALID flag into the
-        // receivers' copies). id 0 = ready (receivers inc the sender's copy once per chunk after
-        // reserving CB space; returns to 0 every chunk), id 1 = valid (sender mcasts VALID after
-        // the data mcasts; each kernel resets its local copy to 0 at teardown — the sender only
-        // AFTER its write barrier, since its copy is the async mcast payload source). Replay
-        // safety does not hinge on the end state: receivers reset valid before every ready inc,
-        // and dispatch re-initializes semaphore values on every enqueue.
-        // Ids reach reader_chunk_gdn_scan.cpp as its two trailing compile-time args (appended
-        // after the accessor chains below) — no kernel-side mirror constants to keep in sync.
-        desc.semaphores.push_back(SemaphoreDescriptor{
-            .id = sem_ready_id, .core_type = tt::CoreType::WORKER, .core_ranges = cores, .initial_value = 0});
-        desc.semaphores.push_back(SemaphoreDescriptor{
-            .id = sem_valid_id, .core_type = tt::CoreType::WORKER, .core_ranges = cores, .initial_value = 0});
     }
 
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName RECEIVER{"receiver"};  // only when do_mcast
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const SemaphoreSpecName READY{"ready"};
+    const SemaphoreSpecName VALID_SEM{"valid"};
+    // Inputs in input order, then the outputs.
+    const char* in_names[8] = {"v_beta", "nkd", "q_decay", "intra", "k_dec_t", "dl", "t_inv", "initial_state"};
+    const Tensor* in_tensors[8] = {
+        &in.v_beta, &in.nkd, &in.q_decay, &in.intra, &in.k_dec_t, &in.dl, &in.t_inv, &in.initial_state};
+    const TensorParamName O{"o"}, FINAL_STATE{"final_state"};
     const std::string kdir = "ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/device/kernels/";
-    // ct arg 2 = per-core Vt(=Vtl); arg 4 = Vt_full (full V in tiles) for the readers'/writer's
-    // V-slice row stride. Compute reads only args 0..2 (Ct, Kt, Vt) so the extra arg is harmless.
-    const std::vector<uint32_t> ct_args = {Ct, Kt, Vt, Vt_full};
 
-    std::vector<uint32_t> reader_ct = ct_args;
-    TensorAccessorArgs(*in.v_beta.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.nkd.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.q_decay.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.intra.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.k_dec_t.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.dl.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.t_inv.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*in.initial_state.buffer()).append_to(reader_ct);
-    // Trailing compile-time args AFTER the accessor chain: the handshake semaphore ids. Appended
-    // unconditionally — the plain (no-mcast) reader has no semaphores and ignores them — so the
-    // trailing-arg offsets stay uniform across all three reader compile variants.
-    reader_ct.push_back(sem_ready_id);
-    reader_ct.push_back(sem_valid_id);
-
-    // Mcast receivers read only their private V-sliced tensors (v_beta, s0) from DRAM; the shared
-    // block arrives over the NoC. Their accessor chain therefore has just those two blocks.
-    std::vector<uint32_t> receiver_ct;
-    if (do_mcast) {
-        receiver_ct = ct_args;
-        TensorAccessorArgs(*in.v_beta.buffer()).append_to(receiver_ct);
-        TensorAccessorArgs(*in.initial_state.buffer()).append_to(receiver_ct);
-        receiver_ct.push_back(sem_ready_id);
-        receiver_ct.push_back(sem_valid_id);
+    ProgramSpec spec;
+    spec.name = "chunk_gdn_scan";
+    for (uint32_t i = 0; i < 8; i++) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = TensorParamName{in_names[i]}, .spec = in_tensors[i]->tensor_spec()});
     }
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = O, .spec = outputs[0].tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = FINAL_STATE, .spec = outputs[1].tensor_spec()});
 
-    std::vector<uint32_t> writer_ct = ct_args;
-    TensorAccessorArgs(*outputs[0].buffer()).append_to(writer_ct);
-    TensorAccessorArgs(*outputs[1].buffer()).append_to(writer_ct);
+    // Vt is the per-core V-block width, Vt_full the full V (the readers'/writer's V-slice row stride).
+    const KernelSpec::CompileTimeArgs ct_args = {{"Ct", Ct}, {"Kt", Kt}, {"Vt", Vt}, {"Vt_full", Vt_full}};
+    auto bind_tensors = [&](KernelSpec& k, std::initializer_list<uint32_t> which) {
+        for (const uint32_t i : which) {
+            k.tensor_bindings.push_back(
+                TensorBinding{.tensor_parameter_name = TensorParamName{in_names[i]}, .accessor_name = in_names[i]});
+        }
+    };
 
     // Plain reader (no mcast) or mcast sender — the full accessor set either way.
-    KernelDescriptor reader;
-    reader.kernel_source = kdir + "dataflow/reader_chunk_gdn_scan.cpp";
-    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader.core_ranges = do_mcast ? sender_set : cores;
-    reader.compile_time_args = reader_ct;
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = kdir + "dataflow/reader_chunk_gdn_scan.cpp",
+        .compile_time_args = ct_args,
+        .runtime_arg_schema = {.runtime_arg_names = {"h", "vb"}, .common_runtime_arg_names = {"NC"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+    bind_tensors(reader, {0, 1, 2, 3, 4, 5, 6, 7});
+    // Mcast receivers read only their private V-sliced tensors (v_beta, s0) from DRAM; the shared
+    // block arrives over the NoC.
+    KernelSpec receiver{
+        .unique_id = RECEIVER,
+        .source = kdir + "dataflow/reader_chunk_gdn_scan.cpp",
+        .compiler_options = {.defines = {{"GDN_MCAST_RECEIVER", "1"}}},
+        .compile_time_args = ct_args,
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"h", "vb", "sender_x", "sender_y"}, .common_runtime_arg_names = {"NC"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+    bind_tensors(receiver, {0, 7});
     if (do_mcast) {
-        reader.defines = {{"GDN_MCAST_SENDER", "1"}};
+        reader.compiler_options.defines.emplace("GDN_MCAST_SENDER", "1");
+        reader.runtime_arg_schema.runtime_arg_names = {"h", "vb", "rcv_x0", "rcv_y0", "rcv_x1", "rcv_y1"};
+        reader.runtime_arg_schema.common_runtime_arg_names = {"NC", "num_dests"};
+        // Handshake semaphores on all scan cores: ready (receivers inc the sender's copy once per chunk after
+        // reserving; returns to 0 every chunk) and valid (the sender multicasts VALID from its own copy after the
+        // data multicasts). Dispatch zeroes both on every launch.
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = READY, .target_nodes = cores.merge_ranges()});
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = VALID_SEM, .target_nodes = cores.merge_ranges()});
+        for (KernelSpec* k : {&reader, &receiver}) {
+            k->semaphore_bindings.push_back(SemaphoreBinding{.semaphore_spec_name = READY, .accessor_name = "ready"});
+            k->semaphore_bindings.push_back(
+                SemaphoreBinding{.semaphore_spec_name = VALID_SEM, .accessor_name = "valid"});
+        }
     }
-    reader.config = ReaderConfigDescriptor{};
-    reader.runtime_args.reserve(do_mcast ? BH : n_used);
 
-    KernelDescriptor receiver;  // used only when do_mcast
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = kdir + "dataflow/writer_chunk_gdn_scan.cpp",
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = O, .accessor_name = "o"},
+                TensorBinding{.tensor_parameter_name = FINAL_STATE, .accessor_name = "final_state"},
+            },
+        .compile_time_args = ct_args,
+        .runtime_arg_schema = {.runtime_arg_names = {"h", "vb"}, .common_runtime_arg_names = {"NC", "out_row_offset"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = kdir + "compute/chunk_gdn_scan.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .compile_time_args = {{"Ct", Ct}, {"Kt", Kt}, {"Vt", Vt}},
+        .runtime_arg_schema = {.common_runtime_arg_names = {"NC"}},
+        .hw_config = ComputeHardwareConfig{},
+    };
+    ComputeHardwareConfig compute_hw = gdn_compute_hw_config(attrs.compute_kernel_config);
+
+    // Per-chunk inputs (streamed from DRAM, single-buffered: the phased path is the fixed reference for the fused
+    // A/Bs), the state (S is reader-produced for chunk 0; s2/s3 are the compute's ping-pong), the outputs, the
+    // scratch and the reader-written identity tile (scan_step's I @ v_beta). The reader and, with mcast, the
+    // receiver kernel produce the inputs on their own cores.
+    auto add = [&](const char* name,
+                   uint32_t n_tiles,
+                   bool from_reader,
+                   KernelSpec& consumer,
+                   tt::DataFormat fmt = tt::DataFormat::Float32) {
+        add_gdn_dfb(spec, compute_hw, compute, name, n_tiles, from_reader ? reader : compute, consumer, fmt);
+        if (from_reader && do_mcast) {
+            receiver.dfb_bindings.push_back(reader.dfb_bindings.back());
+        }
+    };
+    add("vbeta", cv, true, compute);
+    add("nkd", ck, true, compute);
+    add("qdecay", ck, true, compute);
+    add("intra", cc, true, compute);
+    add("kdec_t", kc, true, compute);
+    add("dl", 1, true, compute);
+    add("Tinv", cc, true, compute);
+    add("S", kv, true, compute);
+    add("s2", kv, false, compute);
+    add("s3", kv, false, compute);
+    add("out", cv * 2, false, writer, df_io);
+    add("final_s", kv, false, writer);
+    add("vnew", cv, false, compute);
+    add("ointer", cv, false, compute);
+    add("eye", 1, true, compute);
+    compute.hw_config = std::move(compute_hw);
+
+    spec.kernels.push_back(std::move(reader));
     if (do_mcast) {
-        receiver.kernel_source = kdir + "dataflow/reader_chunk_gdn_scan.cpp";
-        receiver.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        receiver.core_ranges = receiver_set;
-        receiver.compile_time_args = receiver_ct;
-        receiver.defines = {{"GDN_MCAST_RECEIVER", "1"}};
-        receiver.config = ReaderConfigDescriptor{};
-        receiver.runtime_args.reserve(n_used - BH);
+        spec.kernels.push_back(std::move(receiver));
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = "chunk_gdn_scan_senders", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = sender_set});
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = "chunk_gdn_scan_receivers", .kernels = {RECEIVER, WRITER, COMPUTE}, .target_nodes = receiver_set});
+    } else {
+        spec.work_units.push_back(
+            WorkUnitSpec{.name = "chunk_gdn_scan", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = cores});
     }
+    spec.kernels.push_back(std::move(writer));
+    spec.kernels.push_back(std::move(compute));
 
-    KernelDescriptor writer;
-    writer.kernel_source = kdir + "dataflow/writer_chunk_gdn_scan.cpp";
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = cores;
-    writer.compile_time_args = writer_ct;
-    writer.config = WriterConfigDescriptor{};
-    writer.runtime_args.reserve(n_used);
-
-    KernelDescriptor compute;
-    compute.kernel_source = kdir + "compute/chunk_gdn_scan.cpp";
-    compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute.core_ranges = cores;
-    compute.compile_time_args = ct_args;
-    compute.config = gdn_compute_config(attrs.compute_kernel_config);
-    compute.runtime_args.reserve(n_used);
-
-    auto* vb_buf = in.v_beta.buffer();
-    auto* nkd_buf = in.nkd.buffer();
-    auto* qd_buf = in.q_decay.buffer();
-    auto* it_buf = in.intra.buffer();
-    auto* kdec_buf = in.k_dec_t.buffer();
-    auto* dl_buf = in.dl.buffer();
-    auto* ti_buf = in.t_inv.buffer();
-    auto* s0_buf = in.initial_state.buffer();
-    auto* o_buf = outputs[0].buffer();
-    auto* fs_buf = outputs[1].buffer();
-
+    KernelRunArgs reader_args{.kernel = READER, .common_runtime_arg_values = {{"NC", NC}}};
+    KernelRunArgs receiver_args{.kernel = RECEIVER, .common_runtime_arg_values = {{"NC", NC}}};
+    KernelRunArgs writer_args{.kernel = WRITER, .common_runtime_arg_values = {{"NC", NC}, {"out_row_offset", 0u}}};
+    if (do_mcast) {
+        reader_args.common_runtime_arg_values.emplace("num_dests", sdist.NV - 1);
+    }
     for (uint32_t i = 0; i < n_used; i++) {
-        const auto& core = sdist.cores[i];
+        const CoreCoord& core = sdist.cores[i];
         const uint32_t h = sdist.head[i];
         const uint32_t vb = sdist.vblk[i];
-        if (!do_mcast) {
-            reader.emplace_runtime_args(
-                core, {h, vb, NC, vb_buf, nkd_buf, qd_buf, it_buf, kdec_buf, dl_buf, ti_buf, s0_buf});
-        } else if (vb == 0) {
+        auto& args = (do_mcast && vb != 0) ? receiver_args : reader_args;
+        args.runtime_arg_values["h"][core] = h;
+        args.runtime_arg_values["vb"][core] = vb;
+        if (do_mcast && vb == 0) {
             // Sender. Its receivers are the 1x(NV-1) rectangle immediately to its right (the
             // row-aligned placement guarantees cores[i+1 .. i+NV-1] are this head's remaining
             // v-blocks on the same row). Rectangle in VIRTUAL worker coords; the reader kernel
-            // runs on NOC_0 (ReaderConfigDescriptor -> preferred_noc_for_dram_read), whose mcast
-            // orientation is top-left -> bottom-right, so the coords go UNSWAPPED.
+            // runs on NOC_0, whose mcast orientation is top-left -> bottom-right, so the coords go UNSWAPPED.
             const CoreCoord rcv_start = device->worker_core_from_logical_core(sdist.cores[i + 1]);
             const CoreCoord rcv_end = device->worker_core_from_logical_core(sdist.cores[i + sdist.NV - 1]);
-            reader.emplace_runtime_args(
-                core,
-                {h,
-                 vb,
-                 NC,
-                 vb_buf,
-                 nkd_buf,
-                 qd_buf,
-                 it_buf,
-                 kdec_buf,
-                 dl_buf,
-                 ti_buf,
-                 s0_buf,
-                 static_cast<uint32_t>(rcv_start.x),
-                 static_cast<uint32_t>(rcv_start.y),
-                 static_cast<uint32_t>(rcv_end.x),
-                 static_cast<uint32_t>(rcv_end.y),
-                 sdist.NV - 1});
-        } else {
-            // Receiver: needs only its private tensors + the sender's coords for the ready inc.
+            args.runtime_arg_values["rcv_x0"][core] = static_cast<uint32_t>(rcv_start.x);
+            args.runtime_arg_values["rcv_y0"][core] = static_cast<uint32_t>(rcv_start.y);
+            args.runtime_arg_values["rcv_x1"][core] = static_cast<uint32_t>(rcv_end.x);
+            args.runtime_arg_values["rcv_y1"][core] = static_cast<uint32_t>(rcv_end.y);
+        } else if (do_mcast) {
+            // Receiver: the sender's coords for the ready inc.
             const CoreCoord snd = device->worker_core_from_logical_core(sdist.cores[i - vb]);
-            receiver.emplace_runtime_args(
-                core, {h, vb, NC, vb_buf, s0_buf, static_cast<uint32_t>(snd.x), static_cast<uint32_t>(snd.y)});
+            args.runtime_arg_values["sender_x"][core] = static_cast<uint32_t>(snd.x);
+            args.runtime_arg_values["sender_y"][core] = static_cast<uint32_t>(snd.y);
         }
-        writer.emplace_runtime_args(core, {h, vb, NC, o_buf, fs_buf});
-        compute.emplace_runtime_args(core, {NC});
+        writer_args.runtime_arg_values["h"][core] = h;
+        writer_args.runtime_arg_values["vb"][core] = vb;
     }
-
-    desc.kernels.push_back(std::move(reader));
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {
+        std::move(reader_args),
+        std::move(writer_args),
+        KernelRunArgs{.kernel = COMPUTE, .common_runtime_arg_values = {{"NC", NC}}},
+    };
     if (do_mcast) {
-        desc.kernels.push_back(std::move(receiver));
+        run_args.kernel_run_args.push_back(std::move(receiver_args));
     }
-    desc.kernels.push_back(std::move(writer));
-    desc.kernels.push_back(std::move(compute));
-    return desc;
+    for (uint32_t i = 0; i < 8; i++) {
+        run_args.tensor_args.emplace(TensorParamName{in_names[i]}, in_tensors[i]->mesh_tensor());
+    }
+    run_args.tensor_args.emplace(O, outputs[0].mesh_tensor());
+    run_args.tensor_args.emplace(FINAL_STATE, outputs[1].mesh_tensor());
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim

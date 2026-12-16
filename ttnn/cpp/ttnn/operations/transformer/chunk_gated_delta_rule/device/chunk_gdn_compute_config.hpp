@@ -7,7 +7,7 @@
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -19,7 +19,8 @@ namespace ttnn::prim {
 // The one compute configuration for every chunk_gated_delta_rule program (mono, phased, fused). The
 // kernels keep the recurrent state and the WY inverse in fp32 DEST at HiFi4 and nothing else has been
 // validated, so other arithmetic is rejected; dst_full_sync_en passes through, other knobs are unused.
-inline void validate_gdn_compute_config(const DeviceComputeKernelConfig& cfg) {
+// Each factory lists every fp32 DFB its compute kernel reads as UnpackToSrc, the kernels' unpack route.
+inline tt::tt_metal::ComputeHardwareConfig gdn_compute_hw_config(const DeviceComputeKernelConfig& cfg) {
     using tt::tt_metal::MathFidelity;
     TT_FATAL(
         cfg.math_fidelity == MathFidelity::HiFi4 && cfg.fp32_dest_acc_en && !cfg.math_approx_mode,
@@ -30,21 +31,6 @@ inline void validate_gdn_compute_config(const DeviceComputeKernelConfig& cfg) {
         static_cast<int>(MathFidelity::HiFi4),
         cfg.fp32_dest_acc_en,
         cfg.math_approx_mode);
-}
-
-inline tt::tt_metal::ComputeConfigDescriptor gdn_compute_config(const DeviceComputeKernelConfig& cfg) {
-    validate_gdn_compute_config(cfg);
-    return tt::tt_metal::ComputeConfigDescriptor{
-        .math_fidelity = cfg.math_fidelity,
-        .fp32_dest_acc_en = cfg.fp32_dest_acc_en,
-        .dst_full_sync_en = cfg.dst_full_sync_en,
-        .math_approx_mode = cfg.math_approx_mode};
-}
-
-// The same configuration for a Metal 2.0 compute kernel. Its factory lists every fp32 DFB the kernel reads as
-// UnpackToSrc, the kernels' unpack route.
-inline tt::tt_metal::ComputeHardwareConfig gdn_compute_hw_config(const DeviceComputeKernelConfig& cfg) {
-    validate_gdn_compute_config(cfg);
     return ttnn::to_compute_hardware_config(cfg);
 }
 
@@ -96,13 +82,13 @@ inline void validate_gdn_tinv(GdnTinv tinv, uint32_t chunk_size, const Tensor& a
 
 // Compile-time defines of the prep compute kernel: GDN_TINV_SFPU selects the solve; GDN_HOIST_RECONFIG is the
 // fused producer's hoisted WY-path reconfigs (chunk_gdn_math.hpp, kGdnHoistReconfig).
-inline tt::tt_metal::KernelDescriptor::Defines gdn_prep_defines(GdnTinv tinv, bool hoist_reconfig) {
-    tt::tt_metal::KernelDescriptor::Defines defines;
+inline tt::tt_metal::KernelSpec::CompilerOptions::Defines gdn_prep_defines(GdnTinv tinv, bool hoist_reconfig) {
+    tt::tt_metal::KernelSpec::CompilerOptions::Defines defines;
     if (hoist_reconfig) {
-        defines.emplace_back("GDN_HOIST_RECONFIG", "1");
+        defines.emplace("GDN_HOIST_RECONFIG", "1");
     }
     if (tinv == GdnTinv::SFPU_FP32) {
-        defines.emplace_back("GDN_TINV_SFPU", "1");
+        defines.emplace("GDN_TINV_SFPU", "1");
     }
     return defines;
 }

@@ -11,130 +11,105 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #if defined(GDN_FUSED_PRODUCER)
 #include "chunk_gdn_fused_map.hpp"
-#include "chunk_gdn_fused_rt_args.hpp"
 #endif
-#include "chunk_gdn_handoff.hpp"
 #include "chunk_gdn_gate_read.hpp"
-
-constexpr uint32_t cb_q = 0, cb_k = 1, cb_v = 2, cb_g = 3, cb_beta = 4;
-constexpr uint32_t cb_eye = 5, cb_tril = 6, cb_ones = 7;
-// Three 32x32 WY-inverse quadrant masks (Qtl|Qbr|Q10) packed into one [1,1,32,96] tensor.
-// Loaded once into the cb_u slot (17), which the stable-form prep no longer uses.
-constexpr uint32_t cb_mask = 17;
 
 // The constants are built in L1 from one face of ones (kernel_main): these two NoC helpers sit out of line because
 // the prep program's binaries run close to the kernel-config budget in watcher builds.
 constexpr uint32_t kFaceWords = 256, kFaceBytes = kFaceWords * 4;
-__attribute__((noinline)) static void zero_cb(const Noc& noc, const CircularBuffer& cb, uint32_t bytes) {
+template <typename Dfb>
+__attribute__((noinline)) static void zero_cb(const Noc& noc, const Dfb& cb, uint32_t bytes) {
     noc.async_write_zeros(cb, bytes);
 }
 // Loopback copy of the face at src_addr (this core's L1) to byte offset `offset` of cb's write slot.
-__attribute__((noinline)) static void copy_face(
-    const Noc& noc, uint32_t src_addr, const CircularBuffer& cb, uint32_t offset) {
+template <typename Dfb>
+__attribute__((noinline)) static void copy_face(const Noc& noc, uint32_t src_addr, const Dfb& cb, uint32_t offset) {
     UnicastEndpoint self;
     const auto src = noc_traits_t<UnicastEndpoint>::src_args_type{
         .noc_x = my_x[noc.get_noc_id()], .noc_y = my_y[noc.get_noc_id()], .addr = src_addr};
     noc.async_read(self, cb, kFaceBytes, src, {.offset_bytes = offset});
 }
-static_assert(cb_mask == gdn_handoff::kCbU, "mask CB index drifted from chunk_gdn_handoff.hpp");
 
 void kernel_main() {
-    constexpr uint32_t Ct = get_compile_time_arg_val(0);
-    constexpr uint32_t Kt = get_compile_time_arg_val(1);
-    constexpr uint32_t Vt = get_compile_time_arg_val(2);
-
-    constexpr auto q_a = TensorAccessorArgs<3>();
-    constexpr auto k_a = TensorAccessorArgs<q_a.next_compile_time_args_offset()>();
-    constexpr auto v_a = TensorAccessorArgs<k_a.next_compile_time_args_offset()>();
-    constexpr auto g_a = TensorAccessorArgs<v_a.next_compile_time_args_offset()>();
-    constexpr auto b_a = TensorAccessorArgs<g_a.next_compile_time_args_offset()>();
-    // OPT-A: trailing compile args (after all TensorAccessorArgs). 1 => read that tensor FLAT token-major.
-    constexpr uint32_t V_FLAT = get_compile_time_arg_val(b_a.next_compile_time_args_offset());
-    constexpr uint32_t QK_FLAT = get_compile_time_arg_val(b_a.next_compile_time_args_offset() + 1);
+    constexpr uint32_t Ct = get_arg(args::Ct);
+    constexpr uint32_t Kt = get_arg(args::Kt);
+    constexpr uint32_t Vt = get_arg(args::Vt);
+    // OPT-A: 1 => read that tensor FLAT token-major.
+    constexpr uint32_t V_FLAT = get_arg(args::v_flat);
+    constexpr uint32_t QK_FLAT = get_arg(args::qk_flat);
 
     // A work-item is a flat (head, chunk) index — exactly the DRAM tile-group index h*NC + c.
 #if defined(GDN_FUSED_PRODUCER)
     // Fused producer p of the map (chunk_gdn_fused_map.hpp): its wi_count items in map order.
-    const uint32_t p = get_arg_val<uint32_t>(0);
+    const uint32_t p = get_arg(args::p);
 #else
-    // Chunk-parallel: this core handles the work-items wi_start + n * wi_stride, n < wi_count.
-    const uint32_t wi_start = get_arg_val<uint32_t>(0);
+    // Chunk-parallel: this core handles the work-items wi_start + n, n < wi_count.
+    const uint32_t wi_start = get_arg(args::wi_start);
 #endif
-    const uint32_t wi_count = get_arg_val<uint32_t>(1);
-    const uint32_t q_addr = get_arg_val<uint32_t>(2);
-    const uint32_t k_addr = get_arg_val<uint32_t>(3);
-    const uint32_t v_addr = get_arg_val<uint32_t>(4);
-    const uint32_t g_addr = get_arg_val<uint32_t>(5);
-    const uint32_t b_addr = get_arg_val<uint32_t>(6);
+    const uint32_t wi_count = get_arg(args::wi_count);
     // Flat metadata (used by V_FLAT/QK_FLAT): NC = chunks/head, HV = value-head count, Hk = key-head count.
-    const uint32_t NC = get_arg_val<uint32_t>(7);
-    const uint32_t HV = get_arg_val<uint32_t>(8);
-    const uint32_t Hk = get_arg_val<uint32_t>(9);
-    // Cycles to wait before the first read: the fused factory's kickoff stagger, 0 for the phased prep.
-    const uint32_t kickoff_wait_cycles = get_arg_val<uint32_t>(11);
-    // The gates' source: tokens T (rows past it are zero) and the tile size of each tensor (fp32 or bf16).
-    const uint32_t T = get_arg_val<uint32_t>(16);
-    const uint32_t g_tile_bytes = get_arg_val<uint32_t>(17);
-    const uint32_t b_tile_bytes = get_arg_val<uint32_t>(18);
+    const uint32_t NC = get_arg(args::NC);
+    const uint32_t HV = get_arg(args::HV);
+    const uint32_t Hk = get_arg(args::Hk);
+    // The gates' source: tokens T (rows past it are zero).
+    const uint32_t T = get_arg(args::T);
 #if defined(GDN_FUSED_PRODUCER)
+    // Cycles to wait before the first read: the fused factory's kickoff stagger.
+    const uint32_t kickoff_wait_cycles = get_arg(args::kickoff_wait_cycles);
     // The producer map: BH, then (NPH, NX, num, den) as in chunk_gdn_fused_map.hpp.
     const GdnFusedMap map{
-        get_arg_val<uint32_t>(10),
-        NC,
-        get_arg_val<uint32_t>(12),
-        get_arg_val<uint32_t>(13),
-        get_arg_val<uint32_t>(14),
-        get_arg_val<uint32_t>(15)};
+        get_arg(args::BH), NC, get_arg(args::NPH), get_arg(args::NX), get_arg(args::num), get_arg(args::den)};
     // The DRAM row of this program's head 0: the map's heads start at 0, the tensors' at head_offset.
-    const uint32_t head_offset = get_arg_val<uint32_t>(fused_rt::kPrepReaderHeadOffsetArg);
+    const uint32_t head_offset = get_arg(args::head_offset);
     auto item_wi = [&](uint32_t n) {
         const GdnFusedItem it = gdn_fused_item(map, p, n);
         return (head_offset + it.h) * NC + it.c;
     };
 #else
-    // Work-item stride: 1 for a contiguous slice (phased prep).
-    const uint32_t wi_stride = get_arg_val<uint32_t>(10);
-    auto item_wi = [&](uint32_t n) { return wi_start + n * wi_stride; };
+    auto item_wi = [&](uint32_t n) { return wi_start + n; };
 #endif
 
-    // Mixed precision: q/k/v are bf16; the constants are fp32, as are the gate CBs the compute reads (their
-    // sources are fp32 or bf16; the accessors page at the source's tile size).
-    const uint32_t tb_io = get_tile_size(cb_q);
-    const uint32_t tb_f = get_tile_size(cb_g);
-    const auto q_acc = TensorAccessor(q_a, q_addr, tb_io);
-    const auto k_acc = TensorAccessor(k_a, k_addr, tb_io);
-    const auto v_acc = TensorAccessor(v_a, v_addr, tb_io);
-    const auto g_acc = TensorAccessor(g_a, g_addr, g_tile_bytes);
-    const auto b_acc = TensorAccessor(b_a, b_addr, b_tile_bytes);
-    const gdn_gate::Source g_src = gdn_gate::source(T, HV, g_tile_bytes);
-    const gdn_gate::Source b_src = gdn_gate::source(T, HV, b_tile_bytes);
+    DataflowBuffer q(dfb::q), k(dfb::k), v(dfb::v), g(dfb::g), beta(dfb::beta);
+    DataflowBuffer eye(dfb::eye), tril(dfb::tril), ones(dfb::ones);
+    // The three 32x32 WY-inverse quadrant masks (Qtl|Qbr|Q10).
+    DataflowBuffer mask(dfb::mask);
+
+    // Mixed precision: q/k/v are bf16; the constants are fp32, as are the gate buffers the compute reads (their
+    // sources are fp32 or bf16; each accessor pages at its tensor's own tile size).
+    const uint32_t tb_io = q.get_tile_size();
+    const uint32_t tb_f = g.get_tile_size();
+    const auto q_acc = TensorAccessor(tensor::q);
+    const auto k_acc = TensorAccessor(tensor::k);
+    const auto v_acc = TensorAccessor(tensor::v);
+    const auto g_acc = TensorAccessor(tensor::g);
+    const auto b_acc = TensorAccessor(tensor::beta);
+    const gdn_gate::Source g_src = gdn_gate::source(T, HV, g_acc.get_aligned_page_size());
+    const gdn_gate::Source b_src = gdn_gate::source(T, HV, b_acc.get_aligned_page_size());
 
     constexpr uint32_t cc = Ct * Ct;
     constexpr uint32_t ck = Ct * Kt;
     constexpr uint32_t cv = Ct * Vt;
 
     Noc noc;
-    CircularBuffer g_cb(cb_g), beta_cb(cb_beta);
 
-    // Reserve `n` tiles of a CB and post their reads; no barrier, no push. The caller ends a flight with
-    // `noc.async_read_barrier()` and pushes every CB it reserved.
-    auto issue = [&](const auto& acc, uint32_t cb_id, uint32_t base, uint32_t n, uint32_t tb) {
-        CircularBuffer cb(cb_id);
-        cb.reserve_back(n);
+    // Reserve `n` tiles of a buffer and post their reads; no barrier, no push. The caller ends a flight with
+    // `noc.async_read_barrier()` and pushes every buffer it reserved.
+    auto issue = [&](const auto& acc, auto& dst, uint32_t base, uint32_t n, uint32_t tb) {
+        dst.reserve_back(n);
         for (uint32_t t = 0; t < n; t++) {
-            noc.async_read(acc, cb, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
+            noc.async_read(acc, dst, tb, {.page_id = base + t}, {.offset_bytes = t * tb});
         }
     };
-    auto publish = [](uint32_t cb_id, uint32_t n) { CircularBuffer(cb_id).push_back(n); };
 
     // Flat-v token-major read: fetch head hv's chunk c out of the flat [B,T,HV*V] tile grid
     // (row stride HV*Vt tiles, column offset hv*Vt), packing the [Ct,Vt] block contiguously into
-    // cb_v in the SAME row-major order the head-major read produces (CB idx rt*Vt+ct) — so the
+    // v in the SAME row-major order the head-major read produces (entry rt*Vt+ct) — so the
     // compute sees byte-identical tiles regardless of source layout. Requires pad==0 (T=NC*Ct*32).
     auto issue_v_flat = [&](uint32_t hc) {
         const uint32_t bh = hc / NC;
@@ -143,12 +118,11 @@ void kernel_main() {
         const uint32_t b = bh / HV;
         const uint32_t row_stride = HV * Vt;                   // tiles per token-row in flat v
         const uint32_t batch_base = b * NC * Ct * row_stride;  // b * (T/32) * row_stride
-        CircularBuffer cbv(cb_v);
-        cbv.reserve_back(cv);
+        v.reserve_back(cv);
         for (uint32_t rt = 0; rt < Ct; rt++) {
             for (uint32_t ct = 0; ct < Vt; ct++) {
                 const uint32_t page = batch_base + (c * Ct + rt) * row_stride + hv * Vt + ct;
-                noc.async_read(v_acc, cbv, tb_io, {.page_id = page}, {.offset_bytes = (rt * Vt + ct) * tb_io});
+                noc.async_read(v_acc, v, tb_io, {.page_id = page}, {.offset_bytes = (rt * Vt + ct) * tb_io});
             }
         }
     };
@@ -156,7 +130,7 @@ void kernel_main() {
     // Flat-q/k token-major read: work-item is value-head hv; its key-head is hk = hv / G (GQA group
     // size G = HV/Hk). Fetch [Ct,Kt] for (hk, chunk c) from the flat [B,T,Hk*K] grid (row stride Hk*Kt,
     // col offset hk*Kt), packed row-major into `cb` — identical layout to the head-major read.
-    auto issue_qk_flat = [&](const auto& acc, uint32_t cb_id, uint32_t hc) {
+    auto issue_qk_flat = [&](const auto& acc, auto& dst, uint32_t hc) {
         const uint32_t G = HV / Hk;
         const uint32_t bh = hc / NC;
         const uint32_t c = hc % NC;
@@ -165,12 +139,11 @@ void kernel_main() {
         const uint32_t hk = hv / G;
         const uint32_t row_stride = Hk * Kt;
         const uint32_t batch_base = b * NC * Ct * row_stride;
-        CircularBuffer cb(cb_id);
-        cb.reserve_back(ck);
+        dst.reserve_back(ck);
         for (uint32_t rt = 0; rt < Ct; rt++) {
             for (uint32_t kt = 0; kt < Kt; kt++) {
                 const uint32_t page = batch_base + (c * Ct + rt) * row_stride + hk * Kt + kt;
-                noc.async_read(acc, cb, tb_io, {.page_id = page}, {.offset_bytes = (rt * Kt + kt) * tb_io});
+                noc.async_read(acc, dst, tb_io, {.page_id = page}, {.offset_bytes = (rt * Kt + kt) * tb_io});
             }
         }
     };
@@ -181,30 +154,30 @@ void kernel_main() {
     // binaries sit close to the kernel-config budget in watcher builds).
     auto issue_item = [&](uint32_t hc) __attribute__((noinline)) {
         if constexpr (QK_FLAT) {
-            issue_qk_flat(q_acc, cb_q, hc);
-            issue_qk_flat(k_acc, cb_k, hc);
+            issue_qk_flat(q_acc, q, hc);
+            issue_qk_flat(k_acc, k, hc);
         } else {
-            issue(q_acc, cb_q, hc * ck, ck, tb_io);
-            issue(k_acc, cb_k, hc * ck, ck, tb_io);
+            issue(q_acc, q, hc * ck, ck, tb_io);
+            issue(k_acc, k, hc * ck, ck, tb_io);
         }
         if constexpr (V_FLAT) {
             issue_v_flat(hc);
         } else {
-            issue(v_acc, cb_v, hc * cv, cv, tb_io);
+            issue(v_acc, v, hc * cv, cv, tb_io);
         }
-        gdn_gate::issue(noc, g_acc, g_cb, hc / NC, hc % NC, Ct, g_src, tb_f);
-        gdn_gate::issue(noc, b_acc, beta_cb, hc / NC, hc % NC, Ct, b_src, tb_f);
+        gdn_gate::issue(noc, g_acc, g, hc / NC, hc % NC, Ct, g_src, tb_f);
+        gdn_gate::issue(noc, b_acc, beta, hc / NC, hc % NC, Ct, b_src, tb_f);
     };
     auto settle_item = [&](uint32_t hc) __attribute__((noinline)) {
-        gdn_gate::settle(g_cb, hc / NC, hc % NC, Ct, g_src, tb_f);
-        gdn_gate::settle(beta_cb, hc / NC, hc % NC, Ct, b_src, tb_f);
+        gdn_gate::settle(g, hc / NC, hc % NC, Ct, g_src, tb_f);
+        gdn_gate::settle(beta, hc / NC, hc % NC, Ct, b_src, tb_f);
     };
     auto publish_item = [&]() __attribute__((noinline)) {
-        publish(cb_q, ck);
-        publish(cb_k, ck);
-        publish(cb_v, cv);
-        publish(cb_g, Ct);
-        publish(cb_beta, Ct);
+        q.push_back(ck);
+        k.push_back(ck);
+        v.push_back(cv);
+        g.push_back(Ct);
+        beta.push_back(Ct);
     };
 
     // Constants in L1: eye and tril (diagonal included) [Ct x Ct tiles], ones [Ct x Ct tiles], the quadrant masks
@@ -213,7 +186,6 @@ void kernel_main() {
     // barrier). fill_constants: one face of ones by RISC stores, NoC loopback copies of that face, the diagonal
     // patterns by RISC stores; the caller ends the copies with a read barrier and pushes the four CBs.
     constexpr uint32_t kOne = 0x3F800000u;
-    CircularBuffer eye(cb_eye), tril(cb_tril), ones(cb_ones), mask(cb_mask);
     auto zero_constants = [&]() {
         eye.reserve_back(cc);
         tril.reserve_back(cc);
@@ -243,7 +215,7 @@ void kernel_main() {
             }
         }
         asm volatile("fence");
-        auto copy = [&](const CircularBuffer& cb, uint32_t tile, uint32_t face) {
+        auto copy = [&](const auto& cb, uint32_t tile, uint32_t face) {
             copy_face(noc, ones_face, cb, tile * tb_f + face * kFaceBytes);
         };
         for (uint32_t t = 0; t < cc; t++) {
@@ -273,9 +245,11 @@ void kernel_main() {
 
     // Kickoff: the first item's reads in flight while the constants are filled; one barrier for both.
     zero_constants();
+#if defined(GDN_FUSED_PRODUCER)
     if (kickoff_wait_cycles != 0) {
         riscv_wait(kickoff_wait_cycles);
     }
+#endif
     const uint32_t hc0 = wi_count > 0 ? item_wi(0) : 0;
     {
         DeviceZoneScopedN("rd_kick");

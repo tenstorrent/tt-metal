@@ -8,53 +8,31 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
-#include "chunk_gdn_handoff.hpp"
-
-// CB indices (prep compute's output slots), checked against the shared map.
-constexpr uint32_t cb_Tinv = 13, cb_vbeta = 14, cb_nkd = 18, cb_qdecay = 19, cb_intra = 20;
-constexpr uint32_t cb_kdec_t = 24, cb_dl = 22;
-static_assert(
-    cb_Tinv == gdn_handoff::kCbTinv && cb_vbeta == gdn_handoff::kCbVbeta && cb_nkd == gdn_handoff::kCbNkd &&
-        cb_qdecay == gdn_handoff::kCbQdecay && cb_intra == gdn_handoff::kCbIntra &&
-        cb_kdec_t == gdn_handoff::kCbKdecT && cb_dl == gdn_handoff::kCbDl,
-    "prep output CB indices drifted from chunk_gdn_handoff.hpp");
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    constexpr uint32_t Ct = get_compile_time_arg_val(0);
-    constexpr uint32_t Kt = get_compile_time_arg_val(1);
-    constexpr uint32_t Vt = get_compile_time_arg_val(2);
-
-    // Accessors in output order: v_beta, nkd, q_decay, intra, k_dec_t, dl, t_inv.
-    constexpr auto vb_a = TensorAccessorArgs<3>();
-    constexpr auto nkd_a = TensorAccessorArgs<vb_a.next_compile_time_args_offset()>();
-    constexpr auto qd_a = TensorAccessorArgs<nkd_a.next_compile_time_args_offset()>();
-    constexpr auto it_a = TensorAccessorArgs<qd_a.next_compile_time_args_offset()>();
-    constexpr auto kc_a = TensorAccessorArgs<it_a.next_compile_time_args_offset()>();
-    constexpr auto dl_a = TensorAccessorArgs<kc_a.next_compile_time_args_offset()>();
-    constexpr auto ti_a = TensorAccessorArgs<dl_a.next_compile_time_args_offset()>();
+    constexpr uint32_t Ct = get_arg(args::Ct);
+    constexpr uint32_t Kt = get_arg(args::Kt);
+    constexpr uint32_t Vt = get_arg(args::Vt);
 
     // Chunk-parallel: drain this core's contiguous work-item slice [wi_start, wi_start+wi_count).
     // Work-item index == flat DRAM tile-group index (h*NC + c), so no h/c needed here.
-    const uint32_t wi_start = get_arg_val<uint32_t>(0);
-    const uint32_t wi_count = get_arg_val<uint32_t>(1);
-    const uint32_t vb_addr = get_arg_val<uint32_t>(2);
-    const uint32_t nkd_addr = get_arg_val<uint32_t>(3);
-    const uint32_t qd_addr = get_arg_val<uint32_t>(4);
-    const uint32_t it_addr = get_arg_val<uint32_t>(5);
-    const uint32_t kc_addr = get_arg_val<uint32_t>(6);
-    const uint32_t dl_addr = get_arg_val<uint32_t>(7);
-    const uint32_t ti_addr = get_arg_val<uint32_t>(8);
+    const uint32_t wi_start = get_arg(args::wi_start);
+    const uint32_t wi_count = get_arg(args::wi_count);
 
-    const uint32_t tb = get_tile_size(cb_vbeta);  // all outputs are fp32 -> same tile size
-    const auto vb_acc = TensorAccessor(vb_a, vb_addr, tb);
-    const auto nkd_acc = TensorAccessor(nkd_a, nkd_addr, tb);
-    const auto qd_acc = TensorAccessor(qd_a, qd_addr, tb);
-    const auto it_acc = TensorAccessor(it_a, it_addr, tb);
-    const auto kc_acc = TensorAccessor(kc_a, kc_addr, tb);
-    const auto dl_acc = TensorAccessor(dl_a, dl_addr, tb);
-    const auto ti_acc = TensorAccessor(ti_a, ti_addr, tb);
+    DataflowBuffer vbeta(dfb::vbeta), Tinv(dfb::Tinv), nkd(dfb::nkd), intra(dfb::intra);
+    DataflowBuffer qdecay(dfb::qdecay), kdec_t(dfb::kdec_t), dl(dfb::dl);
+
+    const uint32_t tb = vbeta.get_tile_size();  // all outputs are fp32 -> same tile size
+    const auto vb_acc = TensorAccessor(tensor::v_beta);
+    const auto nkd_acc = TensorAccessor(tensor::nkd);
+    const auto qd_acc = TensorAccessor(tensor::q_decay);
+    const auto it_acc = TensorAccessor(tensor::intra);
+    const auto kc_acc = TensorAccessor(tensor::k_dec_t);
+    const auto dl_acc = TensorAccessor(tensor::dl);
+    const auto ti_acc = TensorAccessor(tensor::t_inv);
 
     constexpr uint32_t cc = Ct * Ct;
     constexpr uint32_t ck = Ct * Kt;
@@ -63,26 +41,24 @@ void kernel_main() {
 
     Noc noc;
 
-    auto drain = [&](uint32_t cb_id, const auto& acc, uint32_t n, uint32_t chunk_base) {
-        CircularBuffer cb(cb_id);
-        cb.wait_front(n);
-        auto src = use<CircularBuffer::AddrSelector::READ_PTR>(cb);
+    auto drain = [&](auto& src, const auto& acc, uint32_t n, uint32_t chunk_base) {
+        src.wait_front(n);
         for (uint32_t t = 0; t < n; t++) {
             noc.async_write(src, acc, tb, {.offset_bytes = t * tb}, {.page_id = chunk_base + t});
         }
         noc.async_write_barrier();
-        cb.pop_front(n);
+        src.pop_front(n);
     };
 
     // Drain roughly in the compute's push order (v_beta, t_inv, nkd, intra, q_decay, k_dec_t, dl).
     for (uint32_t i = 0; i < wi_count; i++) {
         const uint32_t hc = wi_start + i;  // flat (head, chunk) index
-        drain(cb_vbeta, vb_acc, cv, hc * cv);
-        drain(cb_Tinv, ti_acc, cc, hc * cc);
-        drain(cb_nkd, nkd_acc, ck, hc * ck);
-        drain(cb_intra, it_acc, cc, hc * cc);
-        drain(cb_qdecay, qd_acc, ck, hc * ck);
-        drain(cb_kdec_t, kc_acc, kc, hc * kc);
-        drain(cb_dl, dl_acc, 1, hc * 1);
+        drain(vbeta, vb_acc, cv, hc * cv);
+        drain(Tinv, ti_acc, cc, hc * cc);
+        drain(nkd, nkd_acc, ck, hc * ck);
+        drain(intra, it_acc, cc, hc * cc);
+        drain(qdecay, qd_acc, ck, hc * ck);
+        drain(kdec_t, kc_acc, kc, hc * kc);
+        drain(dl, dl_acc, 1, hc * 1);
     }
 }

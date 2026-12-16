@@ -16,18 +16,17 @@
 //   6. VALID multicast to the rectangle (unlinked: ends the chain)
 //   7. pop the seven CBs (the writes have completed, so compute may reuse the slots)
 //
-// Addressing: the seven hand-off CBs are declared on the UNION of producer and receiver cores, so this
-// core's CB base == every receiver's CB base. Six shared CBs: the receiver reserves/pushes n tiles per
+// Addressing: the seven hand-off CBs sit at fixed offsets of the hand-off arena, one L1 address on every core, so
+// this core's CB base == every receiver's CB base. Six shared CBs: the receiver reserves/pushes n tiles per
 // chunk, so its slot for chunk c is base + (c % NBUF)*n*tile. v_beta: the CB is producer-sized
 // (cv*NBUF tiles) but a receiver reserves only Ct*Vtl per chunk, so its ring has NV*NBUF slots and its
 // slot for chunk c is base + ((c*Ct*Vtl) mod (cv*NBUF))*tile; row r of receiver v's slice is source
 // tiles [r*Vt + v*Vtl, +Vtl) of this core's front slot.
 //
-// Credit words: BH x NBUF words credit[h][slot] at CB_CREDIT's base + CREDIT_OFF — the last tile of the
-// union-declared u/mask CB, hence the same L1 address on every core. Dispatch re-initializes only
-// Semaphore objects per launch, so this kernel zeroes the words itself and then bumps the SEM_INIT
-// semaphore on each receiver of every head it serves; a receiver credits nothing before all its
-// producers have done so.
+// Sync words (gdn_handoff::kSync*), in the dl hand-off region behind its NBUF entries, hence the same L1 address on
+// every core: BH x NBUF credit words credit[h][slot], then the NBUF VALID flags valid[slot], whose copies here are
+// the payload of this kernel's remote sets. This kernel zeroes its credit words and then bumps the SEM_INIT semaphore
+// on each receiver of every head it serves; a receiver credits nothing before all its producers have done so.
 //
 // Receiver coordinates: common runtime args, HEAD_WORDS per head — the multicast rectangle, already
 // ORDERED for this kernel's NoC (NOC_1 wants bottom-right -> top-left; coordinates themselves are
@@ -35,10 +34,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/dataflow/endpoints.h"
-#include "internal/local_mem/address_access.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "hostdevcommon/common_values.hpp"
 #include "chunk_gdn_handoff_dm.hpp"
@@ -47,6 +45,7 @@
 #include "api/debug/ring_buffer.h"
 #include "api/debug/waypoint.h"
 #include "chunk_gdn_handoff.hpp"
+#include "experimental/kernel_args.h"
 
 // Runtime checks of the protocol's invariants (chunk_gdn_handoff_protocol.md, "Runtime checks"): compiled only
 // where the watcher's ASSERT is, so release kernels are unchanged.
@@ -56,74 +55,40 @@
 #define GDN_HANDOFF_WATCHER_CHECKS 0
 #endif
 
-// CB indices (prep compute's output slots == the scan side's hand-off slots), checked against the shared map.
-constexpr uint32_t cb_Tinv = 13, cb_vbeta = 14, cb_nkd = 18, cb_qdecay = 19, cb_intra = 20;
-constexpr uint32_t cb_kdec_t = 24, cb_dl = 22;
-static_assert(
-    cb_Tinv == gdn_handoff::kCbTinv && cb_vbeta == gdn_handoff::kCbVbeta && cb_nkd == gdn_handoff::kCbNkd &&
-        cb_qdecay == gdn_handoff::kCbQdecay && cb_intra == gdn_handoff::kCbIntra &&
-        cb_kdec_t == gdn_handoff::kCbKdecT && cb_dl == gdn_handoff::kCbDl,
-    "hand-off CB indices drifted from chunk_gdn_handoff.hpp");
-
 void kernel_main() {
-    constexpr uint32_t Ct = get_compile_time_arg_val(0);
-    constexpr uint32_t Kt = get_compile_time_arg_val(1);
-    constexpr uint32_t Vt = get_compile_time_arg_val(2);          // FULL V in tiles: this core's v_beta width
-    constexpr uint32_t SEM_VALID = get_compile_time_arg_val(3);   // producer -> receivers: "chunk c landed"
-    constexpr uint32_t SEM_INIT = get_compile_time_arg_val(4);    // producer -> receivers: "credit words zeroed"
-    constexpr uint32_t NBUF = get_compile_time_arg_val(5);        // hand-off CB depth (slots), from the factory
-    constexpr uint32_t NV = get_compile_time_arg_val(6);          // receivers per head
-    constexpr uint32_t CB_CREDIT = get_compile_time_arg_val(7);   // union-declared CB holding the credit words
-    constexpr uint32_t CREDIT_OFF = get_compile_time_arg_val(8);  // byte offset of credit[0] in that CB
-    constexpr bool UNICAST = get_compile_time_arg_val(9) != 0;    // A/B: NV unicast writes instead of multicasts
-    constexpr bool POSTED =
-        get_compile_time_arg_val(10) != 0;  // A/B (unicast only): posted data, ordered VALID, no barrier
-    // The protocol tag is the LAST compile-time arg: a trailing-arg drift against the factory fails here.
-    static_assert(
-        kernel_compile_time_args.size() == 12 && kernel_compile_time_args.back() == gdn_handoff::kHandoffTag,
-        "writer_chunk_gdn_fused: compile-time arg layout drifted from chunk_gdn_fused_program_factory.cpp");
+    constexpr uint32_t Ct = get_arg(args::Ct);
+    constexpr uint32_t Kt = get_arg(args::Kt);
+    constexpr uint32_t Vt = get_arg(args::Vt);             // FULL V in tiles: this core's v_beta width
+    constexpr uint32_t NBUF = get_arg(args::NBUF);         // hand-off depth (slots), from the factory
+    constexpr uint32_t NV = get_arg(args::NV);             // receivers per head
+    constexpr bool UNICAST = get_arg(args::unicast) != 0;  // A/B: NV unicast writes instead of multicasts
+    constexpr bool POSTED = get_arg(args::posted) != 0;    // A/B (unicast only): posted data, ordered VALID, no barrier
     static_assert(!POSTED || UNICAST, "posted hand-off requires the unicast transport");
     // Derived, not passed: the only way a compile-time check can tell NV from Vtl.
     static_assert(NV >= 1 && Vt % NV == 0, "NV receivers must tile the full V width");
     constexpr uint32_t Vtl = Vt / NV;  // per-receiver V-slice width (tiles)
-    // The slot addressing assumes one tile size across the seven hand-off CBs (all fp32).
-    static_assert(
-        get_dataformat(cb_vbeta) == DataFormat::Float32 && get_dataformat(cb_Tinv) == DataFormat::Float32 &&
-            get_dataformat(cb_nkd) == DataFormat::Float32 && get_dataformat(cb_qdecay) == DataFormat::Float32 &&
-            get_dataformat(cb_intra) == DataFormat::Float32 && get_dataformat(cb_kdec_t) == DataFormat::Float32 &&
-            get_dataformat(cb_dl) == DataFormat::Float32,
-        "hand-off CBs must be fp32");
-    static_assert(
-        get_tile_size(cb_Tinv) == get_tile_size(cb_vbeta) && get_tile_size(cb_nkd) == get_tile_size(cb_vbeta) &&
-            get_tile_size(cb_qdecay) == get_tile_size(cb_vbeta) && get_tile_size(cb_intra) == get_tile_size(cb_vbeta) &&
-            get_tile_size(cb_kdec_t) == get_tile_size(cb_vbeta) && get_tile_size(cb_dl) == get_tile_size(cb_vbeta),
-        "hand-off CBs must share one tile size");
-    // One VALID semaphore per slot, none colliding with the init semaphore, all within the program's cap.
-    static_assert(
-        NBUF >= 1 && SEM_VALID + NBUF <= gdn_handoff::kMaxSemaphores,
-        "valid[slot] semaphore ids exceed the program's semaphore cap");
-    static_assert(
-        SEM_INIT < SEM_VALID || SEM_INIT >= SEM_VALID + NBUF, "init semaphore collides with a valid[slot] id");
-    // The credit words live in the tile behind the mask tiles of the u CB.
-    static_assert(
-        CREDIT_OFF % 4 == 0 && CREDIT_OFF == gdn_handoff::kMaskTiles * get_tile_size(CB_CREDIT),
-        "credit words must sit in the tile behind the mask tiles of the u CB");
+    static_assert(NBUF >= 1, "the hand-off needs at least one slot");
 
-    const uint32_t p = get_arg_val<uint32_t>(0);        // this producer's index in the map
-    const uint32_t n_items = get_arg_val<uint32_t>(1);  // its item count
-    const uint32_t BH = get_arg_val<uint32_t>(2);       // heads: credit words to zero, head-table entries
-    const uint32_t NC = get_arg_val<uint32_t>(3);
-    const GdnFusedMap map{
-        BH, NC, get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7)};
-    // The heads this producer serves, one bit each: words 8 .. 8 + ceil(BH / 32) - 1.
-    auto serves_head = [](uint32_t h) { return (get_arg_val<uint32_t>(8 + h / 32) >> (h % 32)) & 1u; };
-    // Common args, per head: the rectangle word x0 | y0 << 8 | x1 << 16 | y1 << 24, then the receivers'
+    const uint32_t p = get_arg(args::p);              // this producer's index in the map
+    const uint32_t n_items = get_arg(args::n_items);  // its item count
+    const uint32_t BH = get_arg(args::BH);            // heads: credit words to zero, head-table entries
+    const uint32_t NC = get_arg(args::NC);
+    const GdnFusedMap map{BH, NC, get_arg(args::NPH), get_arg(args::NX), get_arg(args::num), get_arg(args::den)};
+    // The heads this producer serves, one bit each.
+    const auto head_mask = get_arg(args::head_mask);
+    auto serves_head = [&](uint32_t h) { return (head_mask[h / 32] >> (h % 32)) & 1u; };
+    // Per head: the rectangle word x0 | y0 << 8 | x1 << 16 | y1 << 24, then the receivers'
     // coords x | y << 8, two per word (receiver v in the low half of word 1 + v/2 when v is even).
     constexpr uint32_t HEAD_WORDS = 1 + (NV + 1) / 2;
-    auto rect_word = [](uint32_t h) { return get_common_arg_val<uint32_t>(h * HEAD_WORDS); };
-    auto rcv_word = [](uint32_t h, uint32_t v) {
-        return (get_common_arg_val<uint32_t>(h * HEAD_WORDS + 1 + v / 2) >> (16 * (v % 2))) & 0xFFFFu;
+    const auto heads = get_arg(args::heads);
+    auto rect_word = [&](uint32_t h) { return heads[h * HEAD_WORDS]; };
+    auto rcv_word = [&](uint32_t h, uint32_t v) {
+        return (heads[h * HEAD_WORDS + 1 + v / 2] >> (16 * (v % 2))) & 0xFFFFu;
     };
+
+    // The seven hand-off buffers, in the hand-off arena (one fp32 tile size).
+    DataflowBuffer vbeta(dfb::vbeta), Tinv(dfb::Tinv), nkd(dfb::nkd), intra(dfb::intra);
+    DataflowBuffer qdecay(dfb::qdecay), kdec_t(dfb::kdec_t), dl(dfb::dl);
 
     constexpr uint32_t cc = Ct * Ct;
     constexpr uint32_t ck = Ct * Kt;
@@ -132,17 +97,30 @@ void kernel_main() {
     constexpr uint32_t cvl = Ct * Vtl;       // a receiver's v_beta tiles per chunk
     constexpr uint32_t VB_RING = cv * NBUF;  // a receiver's v_beta ring, in tiles
 
-    constexpr uint32_t tb = get_tile_size(cb_vbeta);  // all hand-off CBs are fp32 -> same tile size (asserted above)
+    const uint32_t tb = vbeta.get_tile_size();  // all hand-off buffers are fp32 -> same tile size
 
     Noc noc;
     UnicastEndpoint ucast_dst;  // unicast destination endpoint (VALID flags, unicast transport)
-    Semaphore<> init(SEM_INIT);
-    // Per-slot VALID flags: semaphore ids SEM_VALID + s, s = c % NBUF. The remote set
-    // (multicast or unicast) sources its 4-byte payload from this core's LOCAL copy of the SAME-id
-    // word — read asynchronously, when the NIU processes the command. Preset all NBUF to VALID once;
-    // any later write to these words must be preceded by a barrier (see the teardown).
+    Semaphore<> init(sem::init);
+
+    // Hand-off buffer base addresses, captured BEFORE any pop (read_ptr starts at the buffer base, and
+    // the hand-off arena makes each base identical on every receiver).
+    const uint32_t base_vbeta = vbeta.get_read_ptr();
+    const uint32_t base_Tinv = Tinv.get_read_ptr();
+    const uint32_t base_kd = nkd.get_read_ptr();
+    const uint32_t base_intra = intra.get_read_ptr();
+    const uint32_t base_qdecay = qdecay.get_read_ptr();
+    const uint32_t base_kdec_t = kdec_t.get_read_ptr();
+    const uint32_t base_dl = dl.get_read_ptr();
+    const uint32_t sync = base_dl + NBUF * tb;  // the sync words behind dl's NBUF entries
+
+    // Per-slot VALID flags valid[s], s = c % NBUF. The remote set (multicast or unicast) sources its 4-byte payload
+    // from this core's LOCAL copy of the same word — read asynchronously, when the NIU processes the command. Preset
+    // all NBUF to VALID once; any later write to these words must be preceded by a barrier.
+    const uint32_t valid_base = sync + gdn_handoff::kSyncFlagTile * tb;
+    CoreLocalMem<volatile uint32_t> valid(valid_base);
     for (uint32_t s = 0; s < NBUF; s++) {
-        Semaphore<>(SEM_VALID + s).set(VALID);
+        valid[s] = VALID;
     }
 
     // The current item's receivers: coords of the NV receivers and the multicast rectangle of its head.
@@ -161,31 +139,39 @@ void kernel_main() {
         my1 = r >> 24;
     };
 
-    // Send chunk c's VALID to the current head's receivers: their word for slot (c % NBUF).
+    MulticastEndpoint mcast_dst;
+    // Send chunk c's VALID to the current head's receivers: their word for slot (c % NBUF), at the same address.
     auto set_valid = [&](uint32_t slot) {
+        const uint32_t word = valid_base + 4 * slot;
         if constexpr (POSTED || UNICAST) {
-            // One non-posted 4-byte write of this core's word into the same-id word of each receiver (the same
-            // L1 offset on every core), so the teardown barrier drains it. POSTED: ordered behind this item's
-            // posted data writes: same NIU, same write command buffer, same VC (NOC_UNICAST_WRITE_VC), same
-            // destination => delivered in issue order. UNICAST: issued after the data barrier.
-            const uint32_t word = get_semaphore(SEM_VALID + slot);
+            // One non-posted 4-byte write of this core's word into each receiver's, so the teardown barrier drains
+            // it. POSTED: ordered behind this item's posted data writes: same NIU, same write command buffer, same VC
+            // (NOC_UNICAST_WRITE_VC), same destination => delivered in issue order. UNICAST: issued after the data
+            // barrier.
             for (uint32_t v = 0; v < NV; v++) {
                 noc.async_write(
                     CoreLocalMem<uint32_t>(word), ucast_dst, 4, {}, {.noc_x = rx[v], .noc_y = ry[v], .addr = word});
             }
         } else {
-            Semaphore<>(SEM_VALID + slot).set_multicast(noc, mx0, my0, mx1, my1, NV);  // unlinked: ends the chain
+            noc.async_write_multicast(  // unlinked: ends the chain
+                CoreLocalMem<uint32_t>(word),
+                mcast_dst,
+                4,
+                NV,
+                {},
+                {.noc_x_start = mx0, .noc_y_start = my0, .noc_x_end = mx1, .noc_y_end = my1, .addr = word},
+                /*linked=*/false);
         }
     };
 
     // Credit words credit[h][slot] (BH x NBUF): zero them, then tell every receiver of every head this
     // producer serves (init barrier).
-    CoreLocalMem<volatile uint32_t> credit(CircularBuffer(CB_CREDIT).get_read_ptr() + CREDIT_OFF);
+    CoreLocalMem<volatile uint32_t> credit(sync + gdn_handoff::kSyncCreditTile * tb);
 #ifdef GDN_HANDOFF_CHECKS
-    // C8 canary words: one per slot in the tile behind the credit tile (same address on every core of the union).
-    // This core's own words are the payload source of the remote writes into the receivers' words.
-    constexpr uint32_t CANARY_OFF = CREDIT_OFF + get_tile_size(CB_CREDIT);
-    CoreLocalMem<volatile uint32_t> canary(CircularBuffer(CB_CREDIT).get_read_ptr() + CANARY_OFF);
+    // C8 canary words: one per slot (same address on every core). This core's own words are the payload source of the
+    // remote writes into the receivers' words.
+    const uint32_t canary_base = sync + gdn_handoff::kSyncCanaryTile * tb;
+    CoreLocalMem<volatile uint32_t> canary(canary_base);
 #endif
     for (uint32_t i = 0; i < BH * NBUF; i++) {
         credit[i] = 0;
@@ -200,17 +186,6 @@ void kernel_main() {
         }
     }
 
-    // Hand-off CB base addresses, captured BEFORE any pop (read_ptr starts at the CB base, and
-    // the union declaration makes each base identical on every receiver).
-    const uint32_t base_vbeta = CircularBuffer(cb_vbeta).get_read_ptr();
-    const uint32_t base_Tinv = CircularBuffer(cb_Tinv).get_read_ptr();
-    const uint32_t base_kd = CircularBuffer(cb_nkd).get_read_ptr();
-    const uint32_t base_intra = CircularBuffer(cb_intra).get_read_ptr();
-    const uint32_t base_qdecay = CircularBuffer(cb_qdecay).get_read_ptr();
-    const uint32_t base_kdec_t = CircularBuffer(cb_kdec_t).get_read_ptr();
-    const uint32_t base_dl = CircularBuffer(cb_dl).get_read_ptr();
-
-    MulticastEndpoint mcast_dst;
     auto send_unicast = [&](uint32_t src_addr, uint32_t v, uint32_t n, uint32_t dst_addr) {
         if constexpr (POSTED) {
             noc.async_write<NocOptions::POSTED>(
@@ -228,9 +203,9 @@ void kernel_main() {
                 {.noc_x = rx[v], .noc_y = ry[v], .addr = dst_addr});
         }
     };
-    // One LINKED multicast of a shared CB's front slot into the head's rectangle (NV unicasts with UNICAST).
-    auto send_shared = [&](uint32_t cb_id, uint32_t n, uint32_t dst_addr) {
-        const uint32_t addr = CircularBuffer(cb_id).get_read_ptr();
+    // One LINKED multicast of a shared buffer's front slot into the head's rectangle (NV unicasts with UNICAST).
+    auto send_shared = [&](const auto& src, uint32_t n, uint32_t dst_addr) {
+        const uint32_t addr = src.get_read_ptr();
         if constexpr (UNICAST) {
             for (uint32_t v = 0; v < NV; v++) {
                 send_unicast(addr, v, n, dst_addr);
@@ -273,13 +248,13 @@ void kernel_main() {
         WAYPOINT("TXCB");
         {
             DeviceZoneScopedN("tx_wait_cb");
-            CircularBuffer(cb_vbeta).wait_front(cv);
-            CircularBuffer(cb_Tinv).wait_front(cc);
-            CircularBuffer(cb_nkd).wait_front(ck);
-            CircularBuffer(cb_intra).wait_front(cc);
-            CircularBuffer(cb_qdecay).wait_front(ck);
-            CircularBuffer(cb_kdec_t).wait_front(kc);
-            CircularBuffer(cb_dl).wait_front(1);
+            vbeta.wait_front(cv);
+            Tinv.wait_front(cc);
+            nkd.wait_front(ck);
+            intra.wait_front(cc);
+            qdecay.wait_front(ck);
+            kdec_t.wait_front(kc);
+            dl.wait_front(1);
         }
 
         // All NV receivers of head h have reserved chunk c's slot. Exactly NV — an over-credit
@@ -290,13 +265,13 @@ void kernel_main() {
 #if GDN_HANDOFF_WATCHER_CHECKS
         {
             const uint32_t kslot = n % NBUF;
-            ASSERT(CircularBuffer(cb_vbeta).get_read_ptr() == base_vbeta + kslot * cv * tb);
-            ASSERT(CircularBuffer(cb_Tinv).get_read_ptr() == base_Tinv + kslot * cc * tb);
-            ASSERT(CircularBuffer(cb_nkd).get_read_ptr() == base_kd + kslot * ck * tb);
-            ASSERT(CircularBuffer(cb_intra).get_read_ptr() == base_intra + kslot * cc * tb);
-            ASSERT(CircularBuffer(cb_qdecay).get_read_ptr() == base_qdecay + kslot * ck * tb);
-            ASSERT(CircularBuffer(cb_kdec_t).get_read_ptr() == base_kdec_t + kslot * kc * tb);
-            ASSERT(CircularBuffer(cb_dl).get_read_ptr() == base_dl + kslot * 1 * tb);
+            ASSERT(vbeta.get_read_ptr() == base_vbeta + kslot * cv * tb);
+            ASSERT(Tinv.get_read_ptr() == base_Tinv + kslot * cc * tb);
+            ASSERT(nkd.get_read_ptr() == base_kd + kslot * ck * tb);
+            ASSERT(intra.get_read_ptr() == base_intra + kslot * cc * tb);
+            ASSERT(qdecay.get_read_ptr() == base_qdecay + kslot * ck * tb);
+            ASSERT(kdec_t.get_read_ptr() == base_kdec_t + kslot * kc * tb);
+            ASSERT(dl.get_read_ptr() == base_dl + kslot * 1 * tb);
         }
 #endif
         const CoreLocalMem<volatile uint32_t> credit_word = credit + (h * NBUF + slot);
@@ -335,7 +310,7 @@ void kernel_main() {
         {
             DeviceZoneScopedN("tx_issue");
             // v_beta slices: row r of receiver v's slice <- this slot's tiles [r*Vt + v*Vtl, +Vtl).
-            const uint32_t vb_src = CircularBuffer(cb_vbeta).get_read_ptr();
+            const uint32_t vb_src = vbeta.get_read_ptr();
             const uint32_t vb_dst = base_vbeta + ((c * cvl) % VB_RING) * tb;
             for (uint32_t v = 0; v < NV; v++) {
                 for (uint32_t r = 0; r < Ct; r++) {
@@ -343,12 +318,12 @@ void kernel_main() {
                 }
             }
             // The six shared tensors, linked, into the rectangle.
-            send_shared(cb_Tinv, cc, base_Tinv + slot * cc * tb);
-            send_shared(cb_nkd, ck, base_kd + slot * ck * tb);
-            send_shared(cb_intra, cc, base_intra + slot * cc * tb);
-            send_shared(cb_qdecay, ck, base_qdecay + slot * ck * tb);
-            send_shared(cb_kdec_t, kc, base_kdec_t + slot * kc * tb);
-            send_shared(cb_dl, 1, base_dl + slot * 1 * tb);
+            send_shared(Tinv, cc, base_Tinv + slot * cc * tb);
+            send_shared(nkd, ck, base_kd + slot * ck * tb);
+            send_shared(intra, cc, base_intra + slot * cc * tb);
+            send_shared(qdecay, ck, base_qdecay + slot * ck * tb);
+            send_shared(kdec_t, kc, base_kdec_t + slot * kc * tb);
+            send_shared(dl, 1, base_dl + slot * 1 * tb);
 #ifdef GDN_HANDOFF_CHECKS
             // C8: the chunk index as the LAST data write of the item, into every receiver's canary word for this
             // slot; the receiver asserts it after VALID (a witness of data-before-flag, I4, and of the slot being
@@ -359,8 +334,8 @@ void kernel_main() {
 #else
             canary[slot] = c;
 #endif
-            // Raw: this same address is sent to every remote receiver's canary word (same offset on every core).
-            const uint32_t canary_addr = local_mem::detail::AddressAccess::address(canary + slot);
+            // This same address is every remote receiver's canary word for the slot.
+            const uint32_t canary_addr = canary_base + 4 * slot;
             for (uint32_t v = 0; v < NV; v++) {
                 if constexpr (POSTED) {
                     noc.async_write<NocOptions::POSTED>(
@@ -400,7 +375,7 @@ void kernel_main() {
         // C7: the flag carries the chunk's sequence value c + 1 instead of VALID; the receiver waits for exactly
         // that value, so a flag of the wrong chunk or a stale one can never pass (I2, I6). The barrier above acked
         // the previous remote set sourced from this local word, so rewriting it here is safe (I7).
-        Semaphore<>(SEM_VALID + slot).set(c + 1);
+        valid[slot] = c + 1;
 #endif
         {
             DeviceZoneScopedN("tx_valid");
@@ -411,19 +386,16 @@ void kernel_main() {
 #endif
 
         // Free the slots for compute's next chunk only now (the writes have completed).
-        CircularBuffer(cb_vbeta).pop_front(cv);
-        CircularBuffer(cb_Tinv).pop_front(cc);
-        CircularBuffer(cb_nkd).pop_front(ck);
-        CircularBuffer(cb_intra).pop_front(cc);
-        CircularBuffer(cb_qdecay).pop_front(ck);
-        CircularBuffer(cb_kdec_t).pop_front(kc);
-        CircularBuffer(cb_dl).pop_front(1);
+        vbeta.pop_front(cv);
+        Tinv.pop_front(cc);
+        nkd.pop_front(ck);
+        intra.pop_front(cc);
+        qdecay.pop_front(ck);
+        kdec_t.pop_front(kc);
+        dl.pop_front(1);
     }
 
-    // Barrier BEFORE resetting the local valid word: set_multicast reads its payload from that
-    // word asynchronously, so resetting first could multicast INVALID for the final chunk and
-    // deadlock the receivers at valid.wait(VALID). Only after all nonposted writes are acked is
-    // the local reset safe (payload-source rule).
+    // No VALID set may still be reading its local payload word at kernel exit.
     noc.async_write_barrier();
     if constexpr (POSTED) {
         noc.async_writes_flushed<NocOptions::POSTED>();  // no posted write may be in flight at kernel exit
@@ -439,8 +411,5 @@ void kernel_main() {
         ASSERT(gdn_handoff::read_word(credit + i) == 0);
     }
 #endif
-    for (uint32_t s = 0; s < NBUF; s++) {
-        Semaphore<>(SEM_VALID + s).set(INVALID);  // restore the semaphores' initial value
-    }
     WAYPOINT("DONE");
 }

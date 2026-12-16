@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Shared math functions for the chunk_gdn prep and scan compute kernels.
-// The kernel .cpp files are calling prep_chunk / scan_step below. CB ids are passed in as plain
-// uint32_t (via the GdnPrepCbs / GdnScanCbs structs for the composition functions), so the same
-// bodies run under different CB maps.
+// The kernel .cpp files are calling prep_chunk / scan_step below. The kernels build their dataflow buffers once and
+// pass them by reference (via the GdnPrepDfbs / GdnScanDfbs structs for the composition functions); the helpers hand
+// the buffers' ids to the LLK calls.
 //
 
 #pragma once
@@ -23,7 +23,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
 #include "api/compute/reconfig_data_format.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 
 // GDN_HOIST_RECONFIG (a per-kernel define, set by the fused factory on the producer compute
 // kernel only): hoist the packer/unpacker format reconfigs out of the WY hot path (invert16 /
@@ -51,7 +51,10 @@ inline constexpr bool kGdnTinvSfpu = true;
 inline constexpr bool kGdnTinvSfpu = false;
 #endif
 
-inline void WAIT(uint32_t cb, uint32_t n) { CircularBuffer(cb).wait_front(n); }
+template <typename Dfb>
+ALWI void WAIT(Dfb& cb, uint32_t n) {
+    cb.wait_front(n);
+}
 // Ct is a template parameter of prep_chunk, so every per-tile loop in the helpers below unrolls fully; at Ct == 2
 // that puts the prep program over the 70,656 B kernel-config buffer. The Ct == 2 build passes the tile count
 // through this identity-asm so the compiler treats it as a runtime value and compiles each loop body once
@@ -63,7 +66,10 @@ inline uint32_t tiles_dim(uint32_t v) {
     }
     return v;
 }
-inline void POP(uint32_t cb, uint32_t n) { CircularBuffer(cb).pop_front(n); }
+template <typename Dfb>
+ALWI void POP(Dfb& cb, uint32_t n) {
+    cb.pop_front(n);
+}
 
 // out[Mt,Nt] = A[Mt,Kt] @ (tr ? B[Nt,Kt]^T : B[Kt,Nt]). Inputs must be available.
 // Output tiles per DST acquire. With fp32 accumulation DST holds 8 tiles and the math/pack half-sync
@@ -74,9 +80,11 @@ inline void POP(uint32_t cb, uint32_t n) { CircularBuffer(cb).pop_front(n); }
 #endif
 inline constexpr uint32_t kDstTiles = GDN_DST_TILES;
 
-inline void mm(
-    uint32_t a, uint32_t b, uint32_t o, uint32_t Mt, uint32_t Kt, uint32_t Nt, bool tr, bool skip_reconfig = false) {
-    CircularBuffer(o).reserve_back(Mt * Nt);
+template <typename Dfb>
+ALWI void mm(
+    Dfb& a_dfb, Dfb& b_dfb, Dfb& o_dfb, uint32_t Mt, uint32_t Kt, uint32_t Nt, bool tr, bool skip_reconfig = false) {
+    const uint32_t a = a_dfb.get_id(), b = b_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(Mt * Nt);
     if (!skip_reconfig) {
         pack_reconfig_data_format(o);  // mixed bf16/fp32 CBs: set packer to this output's format
         // matmul_tiles(a,b): in0=a->srcB, in1=b->srcA. Reconfig unpack src formats to match (the
@@ -100,7 +108,7 @@ inline void mm(
                 tile_regs_release();
             }
         }
-        CircularBuffer(o).push_back(Mt * Nt);
+        o_dfb.push_back(Mt * Nt);
         return;
     }
     const uint32_t n_out = Mt * Nt;
@@ -123,15 +131,17 @@ inline void mm(
         }
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(Mt * Nt);
+    o_dfb.push_back(Mt * Nt);
 }
 
 // Elementwise binary op selector for ew() / ewt().
 enum class EwOp : uint8_t { Add, Sub, Mul };
 
 // out = A (op) B elementwise, n tiles.
-inline void ew(uint32_t a, uint32_t b, uint32_t o, uint32_t n, EwOp op, bool skip_reconfig = false) {
-    CircularBuffer(o).reserve_back(n);
+template <typename Dfb>
+ALWI void ew(Dfb& a_dfb, Dfb& b_dfb, Dfb& o_dfb, uint32_t n, EwOp op, bool skip_reconfig = false) {
+    const uint32_t a = a_dfb.get_id(), b = b_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(n);
     if (!skip_reconfig) {
         pack_reconfig_data_format(o);
         reconfig_data_format(a, b);  // binary(a,b): a->srcA, b->srcB
@@ -158,7 +168,7 @@ inline void ew(uint32_t a, uint32_t b, uint32_t o, uint32_t n, EwOp op, bool ski
             pack_tile(0, o, i);
             tile_regs_release();
         }
-        CircularBuffer(o).push_back(n);
+        o_dfb.push_back(n);
         return;
     }
     for (uint32_t i0 = 0; i0 < n; i0 += kDstTiles) {
@@ -180,7 +190,7 @@ inline void ew(uint32_t a, uint32_t b, uint32_t o, uint32_t n, EwOp op, bool ski
         }
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(n);
+    o_dfb.push_back(n);
 }
 
 // The SFPU DST<->DST ops are inlined LLK bodies of several hundred bytes each and the fused windows below call
@@ -208,12 +218,14 @@ template <VectorMode Mode = VectorMode::RC>
 // dl_tile), so faces 1 and 3 of o_exp / o_fac are never read.
 // EarlyPush: publish o_decay right after its pack instead of after the release; Ct == 1 only (one tile is the
 // whole block).
-template <bool ColExp = false, bool EarlyPush = false>
-inline void decay_all(
-    uint32_t tril, uint32_t ones, uint32_t g, uint32_t o_decay, uint32_t o_exp, uint32_t o_fac, uint32_t Ct) {
-    CircularBuffer(o_decay).reserve_back(Ct);
-    CircularBuffer(o_exp).reserve_back(Ct);
-    CircularBuffer(o_fac).reserve_back(Ct + 1);
+template <bool ColExp = false, bool EarlyPush = false, typename Dfb>
+ALWI void decay_all(
+    Dfb& tril_dfb, Dfb& ones_dfb, Dfb& g_dfb, Dfb& o_decay_dfb, Dfb& o_exp_dfb, Dfb& o_fac_dfb, uint32_t Ct) {
+    const uint32_t tril = tril_dfb.get_id(), ones = ones_dfb.get_id(), g = g_dfb.get_id(),
+                   o_decay = o_decay_dfb.get_id(), o_exp = o_exp_dfb.get_id(), o_fac = o_fac_dfb.get_id();
+    o_decay_dfb.reserve_back(Ct);
+    o_exp_dfb.reserve_back(Ct);
+    o_fac_dfb.reserve_back(Ct + 1);
     pack_reconfig_data_format(o_decay);  // all fp32
     reconfig_data_format(g, tril);       // matmul(tril|ones, g): in0->srcB, g->srcA
     matmul_init(tril, g, 0);
@@ -238,7 +250,7 @@ inline void decay_all(
         tile_regs_wait();
         pack_tile(0, o_decay, i);
         if constexpr (EarlyPush) {
-            CircularBuffer(o_decay).push_back(Ct);
+            o_decay_dfb.push_back(Ct);
         }
         pack_tile(3, o_exp, i);
         pack_tile(1, o_fac, i);
@@ -250,17 +262,20 @@ inline void decay_all(
         tile_regs_release();
     }
     if constexpr (!EarlyPush) {
-        CircularBuffer(o_decay).push_back(Ct);
+        o_decay_dfb.push_back(Ct);
     }
-    CircularBuffer(o_exp).push_back(Ct);
-    CircularBuffer(o_fac).push_back(Ct + 1);
+    o_exp_dfb.push_back(Ct);
+    o_fac_dfb.push_back(Ct + 1);
 }
 
 // L_mask[i,j] = tril * exp(decay_i - decay_j), one DST pass per output tile: decay_i (col broadcast of
 // `decay`) in DST0, decay_j (row broadcast of `decay_row`) in DST1, then SFPU: DST0 -= DST1, the tril
 // tile is copied to DST1 and applied before the exp (the upper triangle would overflow) and again after.
-inline void lmask_fused(uint32_t ones, uint32_t decay, uint32_t decay_row, uint32_t tril, uint32_t o, uint32_t Ct) {
-    CircularBuffer(o).reserve_back(Ct * Ct);
+template <typename Dfb>
+ALWI void lmask_fused(Dfb& ones_dfb, Dfb& decay_dfb, Dfb& decay_row_dfb, Dfb& tril_dfb, Dfb& o_dfb, uint32_t Ct) {
+    const uint32_t ones = ones_dfb.get_id(), decay = decay_dfb.get_id(), decay_row = decay_row_dfb.get_id(),
+                   tril = tril_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(Ct * Ct);
     pack_reconfig_data_format(o);
     for (uint32_t mi = 0; mi < Ct; mi++) {
         for (uint32_t ni = 0; ni < Ct; ni++) {
@@ -285,16 +300,19 @@ inline void lmask_fused(uint32_t ones, uint32_t decay, uint32_t decay_row, uint3
             tile_regs_release();
         }
     }
-    CircularBuffer(o).push_back(Ct * Ct);
+    o_dfb.push_back(Ct * Ct);
 }
 
 // lmask_fused for one tile (Ct == 1) that also forms the nkd column in the same DST pass: the front tile of `dexp`
 // is copied to DST2, negated and packed as the one tile of `o_neg`. A separate function so the Ct == 2 build's
 // lmask_fused instantiation stays as it was.
-inline void lmask_negexp_fused(
-    uint32_t ones, uint32_t decay, uint32_t decay_row, uint32_t tril, uint32_t o, uint32_t dexp, uint32_t o_neg) {
-    CircularBuffer(o).reserve_back(1);
-    CircularBuffer(o_neg).reserve_back(1);
+template <typename Dfb>
+ALWI void lmask_negexp_fused(
+    Dfb& ones_dfb, Dfb& decay_dfb, Dfb& decay_row_dfb, Dfb& tril_dfb, Dfb& o_dfb, Dfb& dexp_dfb, Dfb& o_neg_dfb) {
+    const uint32_t ones = ones_dfb.get_id(), decay = decay_dfb.get_id(), decay_row = decay_row_dfb.get_id(),
+                   tril = tril_dfb.get_id(), o = o_dfb.get_id(), dexp = dexp_dfb.get_id(), o_neg = o_neg_dfb.get_id();
+    o_dfb.reserve_back(1);
+    o_neg_dfb.reserve_back(1);
     pack_reconfig_data_format(o);
     tile_regs_acquire();
     reconfig_data_format(ones, decay);  // bcast(a, b): a->srcA, b->srcB
@@ -318,15 +336,17 @@ inline void lmask_negexp_fused(
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, o, 0);
-    CircularBuffer(o).push_back(1);
+    o_dfb.push_back(1);
     pack_tile(2, o_neg, 0);
     tile_regs_release();
-    CircularBuffer(o_neg).push_back(1);
+    o_neg_dfb.push_back(1);
 }
 
 // dl*I: the identity tile scaled by column 0 of tile `col_tile` of `col` (dl in every row).
-inline void dl_tile(uint32_t eye, uint32_t col, uint32_t col_tile, uint32_t o) {
-    CircularBuffer(o).reserve_back(1);
+template <typename Dfb>
+ALWI void dl_tile(Dfb& eye_dfb, Dfb& col_dfb, uint32_t col_tile, Dfb& o_dfb) {
+    const uint32_t eye = eye_dfb.get_id(), col = col_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(1);
     pack_reconfig_data_format(o);
     reconfig_data_format(eye, col);  // bcast(a,col): a->srcA, col->srcB
     mul_bcast_cols_init(eye, col);
@@ -336,13 +356,15 @@ inline void dl_tile(uint32_t eye, uint32_t col, uint32_t col_tile, uint32_t o) {
     tile_regs_wait();
     pack_tile(0, o, 0);
     tile_regs_release();
-    CircularBuffer(o).push_back(1);
+    o_dfb.push_back(1);
 }
 
 // out[Mt,Nt] = -(A[Mt,Nt] * col[Mt,1]): the broadcast product lands in DST, the sign flip is an exact SFPU op on
 // it before the pack (the same values as negating the column first, without staging the negated column).
-inline void bcast_cols_mul_neg(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
-    CircularBuffer(o).reserve_back(Mt * Nt);
+template <typename Dfb>
+ALWI void bcast_cols_mul_neg(Dfb& a_dfb, Dfb& col_dfb, Dfb& o_dfb, uint32_t Mt, uint32_t Nt) {
+    const uint32_t a = a_dfb.get_id(), col = col_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(Mt * Nt);
     pack_reconfig_data_format(o);
     reconfig_data_format(a, col);  // bcast(a,col): a->srcA, col->srcB
     mul_bcast_cols_init(a, col);
@@ -358,7 +380,7 @@ inline void bcast_cols_mul_neg(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt
             tile_regs_release();
         }
     }
-    CircularBuffer(o).push_back(Mt * Nt);
+    o_dfb.push_back(Mt * Nt);
 }
 
 // negN = -strictly_lower(kk * L_mask), kk = k_beta @ k^T, one DST pass per output tile: kk lands in
@@ -366,8 +388,11 @@ inline void bcast_cols_mul_neg(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt
 // -- 0 on the diagonal, -1 elsewhere -- is formed in DST2 from the eye tile and multiplied in, which drops the
 // diagonal and flips the sign of the strictly-lower part exactly (the upper triangle is already zero from
 // L_mask).
-inline void negn_fused(uint32_t kbeta, uint32_t k, uint32_t lmask, uint32_t eye, uint32_t o, uint32_t Ct, uint32_t Kt) {
-    CircularBuffer(o).reserve_back(Ct * Ct);
+template <typename Dfb>
+ALWI void negn_fused(Dfb& kbeta_dfb, Dfb& k_dfb, Dfb& lmask_dfb, Dfb& eye_dfb, Dfb& o_dfb, uint32_t Ct, uint32_t Kt) {
+    const uint32_t kbeta = kbeta_dfb.get_id(), k = k_dfb.get_id(), lmask = lmask_dfb.get_id(), eye = eye_dfb.get_id(),
+                   o = o_dfb.get_id();
+    o_dfb.reserve_back(Ct * Ct);
     pack_reconfig_data_format(o);
     for (uint32_t mi = 0; mi < Ct; mi++) {
         for (uint32_t ni = 0; ni < Ct; ni++) {
@@ -393,13 +418,15 @@ inline void negn_fused(uint32_t kbeta, uint32_t k, uint32_t lmask, uint32_t eye,
             tile_regs_release();
         }
     }
-    CircularBuffer(o).push_back(Ct * Ct);
+    o_dfb.push_back(Ct * Ct);
 }
 
 // intra = (q @ k^T) * L_mask, one DST pass per output tile: qk in DST0 (Kt products), L_mask copied to
 // DST1 and multiplied in on the SFPU.
-inline void intra_fused(uint32_t q, uint32_t k, uint32_t lmask, uint32_t o, uint32_t Ct, uint32_t Kt) {
-    CircularBuffer(o).reserve_back(Ct * Ct);
+template <typename Dfb>
+ALWI void intra_fused(Dfb& q_dfb, Dfb& k_dfb, Dfb& lmask_dfb, Dfb& o_dfb, uint32_t Ct, uint32_t Kt) {
+    const uint32_t q = q_dfb.get_id(), k = k_dfb.get_id(), lmask = lmask_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(Ct * Ct);
     pack_reconfig_data_format(o);
     for (uint32_t mi = 0; mi < Ct; mi++) {
         for (uint32_t ni = 0; ni < Ct; ni++) {
@@ -420,7 +447,7 @@ inline void intra_fused(uint32_t q, uint32_t k, uint32_t lmask, uint32_t o, uint
             tile_regs_release();
         }
     }
-    CircularBuffer(o).push_back(Ct * Ct);
+    o_dfb.push_back(Ct * Ct);
 }
 
 // ---- fused qk-norm (C5). rowsum(x^2) is the diagonal of x @ x^T, so the per-row inverse rms comes out of one
@@ -431,16 +458,18 @@ inline void intra_fused(uint32_t q, uint32_t k, uint32_t lmask, uint32_t o, uint
 // the Kt products x[mi,ki] @ x[mi,ki]^T accumulate the row sums of squares on the diagonal of DST0 (the
 // off-diagonal x_i.x_j are discarded); the identity is copied to DST1 and applied before and after the SFPU chain
 // (+eps, rsqrt, *scale), so the off-diagonal rsqrt(eps) never leaves DST.
-inline void inv_rms_diag(
-    uint32_t x,
-    uint32_t eye,
-    uint32_t o,
+template <typename Dfb>
+ALWI void inv_rms_diag(
+    Dfb& x_dfb,
+    Dfb& eye_dfb,
+    Dfb& o_dfb,
     uint32_t Ct,
     uint32_t Kt,
     uint32_t eps_bits,
     uint32_t scale_bits,
     bool do_scale) {
-    CircularBuffer(o).reserve_back(Ct);
+    const uint32_t x = x_dfb.get_id(), eye = eye_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(Ct);
     pack_reconfig_data_format(o);
     for (uint32_t mi = 0; mi < Ct; mi++) {
         tile_regs_acquire();
@@ -469,12 +498,14 @@ inline void inv_rms_diag(
         pack_tile(0, o, mi);
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(Ct);
+    o_dfb.push_back(Ct);
 }
 
 // out[mi, ki] = D[mi] @ x[mi, ki]: block-diagonal left multiply (D holds Ct diagonal tiles), one product per tile.
-inline void mm_diag(uint32_t d, uint32_t x, uint32_t o, uint32_t Ct, uint32_t Kt) {
-    CircularBuffer(o).reserve_back(Ct * Kt);
+template <typename Dfb>
+ALWI void mm_diag(Dfb& d_dfb, Dfb& x_dfb, Dfb& o_dfb, uint32_t Ct, uint32_t Kt) {
+    const uint32_t d = d_dfb.get_id(), x = x_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(Ct * Kt);
     pack_reconfig_data_format(o);
     reconfig_data_format(x, d);  // matmul(d, x): d->srcB, x->srcA
     matmul_init(d, x, 0);
@@ -488,12 +519,14 @@ inline void mm_diag(uint32_t d, uint32_t x, uint32_t o, uint32_t Ct, uint32_t Kt
             tile_regs_release();
         }
     }
-    CircularBuffer(o).push_back(Ct * Kt);
+    o_dfb.push_back(Ct * Kt);
 }
 
 // out[Mt,Nt] = A[Mt,Nt] * col[Mt,1]  (broadcast the single column of `col` across N)
-inline void bcast_cols_mul(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, uint32_t Nt) {
-    CircularBuffer(o).reserve_back(Mt * Nt);
+template <typename Dfb>
+ALWI void bcast_cols_mul(Dfb& a_dfb, Dfb& col_dfb, Dfb& o_dfb, uint32_t Mt, uint32_t Nt) {
+    const uint32_t a = a_dfb.get_id(), col = col_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(Mt * Nt);
     pack_reconfig_data_format(o);
     reconfig_data_format(a, col);  // bcast(a,col): a->srcA, col->srcB
     mul_bcast_cols_init(a, col);
@@ -507,12 +540,14 @@ inline void bcast_cols_mul(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, ui
             tile_regs_release();
         }
     }
-    CircularBuffer(o).push_back(Mt * Nt);
+    o_dfb.push_back(Mt * Nt);
 }
 
 // out[0] = copy of src[src_tile] (single 32x32 tile). src must be available.
-inline void cpy_t(uint32_t src, uint32_t src_tile, uint32_t o, bool skip_reconfig = false) {
-    CircularBuffer(o).reserve_back(1);
+template <typename Dfb>
+ALWI void cpy_t(Dfb& src_dfb, uint32_t src_tile, Dfb& o_dfb, bool skip_reconfig = false) {
+    const uint32_t src = src_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(1);
     if (!skip_reconfig) {  // see mm() for the skip_reconfig contract
         pack_reconfig_data_format(o);
         reconfig_data_format_srca(src);
@@ -524,12 +559,14 @@ inline void cpy_t(uint32_t src, uint32_t src_tile, uint32_t o, bool skip_reconfi
     tile_regs_wait();
     pack_tile(0, o, 0);
     tile_regs_release();
-    CircularBuffer(o).push_back(1);
+    o_dfb.push_back(1);
 }
 
 // out[0] = a[ai] (op) b[bi], single tile; Add or Mul. (Like ew but with free tile indices.)
-inline void ewt(uint32_t a, uint32_t ai, uint32_t b, uint32_t bi, uint32_t o, EwOp op, bool skip_reconfig = false) {
-    CircularBuffer(o).reserve_back(1);
+template <typename Dfb>
+ALWI void ewt(Dfb& a_dfb, uint32_t ai, Dfb& b_dfb, uint32_t bi, Dfb& o_dfb, EwOp op, bool skip_reconfig = false) {
+    const uint32_t a = a_dfb.get_id(), b = b_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(1);
     if (!skip_reconfig) {  // see mm() for the skip_reconfig contract
         pack_reconfig_data_format(o);
         reconfig_data_format(a, b);
@@ -549,14 +586,16 @@ inline void ewt(uint32_t a, uint32_t ai, uint32_t b, uint32_t bi, uint32_t o, Ew
     tile_regs_wait();
     pack_tile(0, o, 0);
     tile_regs_release();
-    CircularBuffer(o).push_back(1);
+    o_dfb.push_back(1);
 }
 
 // (I32 - Nq)^-1 for a strictly-lower 16-block Nq isolated in one 16-quadrant (rest zero),
 // nilpotent at 16. Horner in 15 terms -> out (single tile); the other diagonal quadrant is I.
 // Small block + short chain keeps fp32 bounded where a 32x32/31-term Horner cancels.
 // cb_eye holds the identity (tile 0 = I32).
-inline void invert16(uint32_t nq, uint32_t out, uint32_t tmp, uint32_t cb_eye) {
+template <typename Dfb>
+ALWI void invert16(Dfb& nq_dfb, Dfb& out_dfb, Dfb& tmp_dfb, Dfb& eye_dfb) {
+    const uint32_t nq = nq_dfb.get_id(), out = out_dfb.get_id(), tmp = tmp_dfb.get_id(), cb_eye = eye_dfb.get_id();
     // Hot path: 15 alternating single-tile matmul/add rounds per call, ~4 calls per chunk. All
     // four CBs are fp32, so the unpacker/packer format registers never change across the loop —
     // reconfigure ONCE up front instead of inside every mm()/ew() call (their per-call
@@ -567,8 +606,9 @@ inline void invert16(uint32_t nq, uint32_t out, uint32_t tmp, uint32_t cb_eye) {
         pack_reconfig_data_format(out);    // out and tmp are both fp32: one packer config serves all
         reconfig_data_format(cb_eye, nq);  // all operands fp32: one unpack config serves mm and ew
     }
-    auto add1 = [&](uint32_t a, uint32_t b, uint32_t o) {  // o = a + b, 1 tile
-        CircularBuffer(o).reserve_back(1);
+    auto add1 = [&](uint32_t a, uint32_t b, Dfb& o_dfb) {  // o = a + b, 1 tile
+        const uint32_t o = o_dfb.get_id();
+        o_dfb.reserve_back(1);
         if (!kGdnHoistReconfig) {  // per-call reconfigs, exactly as the plain ew() would issue
             pack_reconfig_data_format(o);
             reconfig_data_format(a, b);
@@ -580,12 +620,12 @@ inline void invert16(uint32_t nq, uint32_t out, uint32_t tmp, uint32_t cb_eye) {
         tile_regs_wait();
         pack_tile(0, o, 0);
         tile_regs_release();
-        CircularBuffer(o).push_back(1);
+        o_dfb.push_back(1);
     };
-    add1(cb_eye, nq, out);  // out = I + Nq
-    CircularBuffer(out).wait_front(1);
+    add1(cb_eye, nq, out_dfb);  // out = I + Nq
+    out_dfb.wait_front(1);
     for (uint32_t m = 2; m < 16; m++) {  // sum_{k<16} Nq^k
-        CircularBuffer(tmp).reserve_back(1);
+        tmp_dfb.reserve_back(1);
         if (!kGdnHoistReconfig) {  // per-call reconfigs, exactly as the plain mm() would issue
             pack_reconfig_data_format(tmp);
             reconfig_data_format(out, nq);
@@ -597,29 +637,22 @@ inline void invert16(uint32_t nq, uint32_t out, uint32_t tmp, uint32_t cb_eye) {
         tile_regs_wait();
         pack_tile(0, tmp, 0);
         tile_regs_release();
-        CircularBuffer(tmp).push_back(1);
-        CircularBuffer(tmp).wait_front(1);
-        CircularBuffer(out).pop_front(1);
-        add1(cb_eye, tmp, out);  // out = I + Nq @ out
-        CircularBuffer(out).wait_front(1);
-        CircularBuffer(tmp).pop_front(1);
+        tmp_dfb.push_back(1);
+        tmp_dfb.wait_front(1);
+        out_dfb.pop_front(1);
+        add1(cb_eye, tmp, out_dfb);  // out = I + Nq @ out
+        out_dfb.wait_front(1);
+        tmp_dfb.pop_front(1);
     }
 }
 
 // Assemble the 2x2 tile-block matrix [[s0[t0], s1[t1]], [s2[t2], s3[t3]]] into o (4 tiles).
-inline void asm4(
-    uint32_t s0,
-    uint32_t t0,
-    uint32_t s1,
-    uint32_t t1,
-    uint32_t s2,
-    uint32_t t2,
-    uint32_t s3,
-    uint32_t t3,
-    uint32_t o) {
-    const uint32_t src[4] = {s0, s1, s2, s3};
+template <typename Dfb>
+ALWI void asm4(Dfb& s0, uint32_t t0, Dfb& s1, uint32_t t1, Dfb& s2, uint32_t t2, Dfb& s3, uint32_t t3, Dfb& o_dfb) {
+    const uint32_t o = o_dfb.get_id();
+    const uint32_t src[4] = {s0.get_id(), s1.get_id(), s2.get_id(), s3.get_id()};
     const uint32_t tl[4] = {t0, t1, t2, t3};
-    CircularBuffer(o).reserve_back(4);
+    o_dfb.reserve_back(4);
     pack_reconfig_data_format(o);
     for (uint32_t i = 0; i < 4; i++) {
         reconfig_data_format_srca(src[i]);
@@ -631,7 +664,7 @@ inline void asm4(
         pack_tile(0, o, i);
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(4);
+    o_dfb.push_back(4);
 }
 
 // Invert one 32x32 diagonal tile-block: out[0] = (I32 - negN)^-1, negN = src[tile] (strictly-lower
@@ -643,64 +676,65 @@ inline void asm4(
 // cb_eye = identity; masks (single tiles): cb_mask[0]=Qtl, [1]=Qbr, [2]=Q10 (bottom-left).
 // tmpN/tmpT = scratch. Private scratch A..D: single-tile-capable fp32 CBs, NOT drained by any
 // writer while this runs, and none may alias src, out, tmpN, or tmpT.
-inline void invert_block(
-    uint32_t src,
+template <typename Dfb>
+ALWI void invert_block(
+    Dfb& src,
     uint32_t tile,
-    uint32_t out,
-    uint32_t tmpN,
-    uint32_t tmpT,
-    uint32_t cb_eye,
-    uint32_t cb_mask,
-    uint32_t A,
-    uint32_t B,
-    uint32_t C,
-    uint32_t D) {
+    Dfb& out,
+    Dfb& tmpN,
+    Dfb& tmpT,
+    Dfb& cb_eye,
+    Dfb& cb_mask,
+    Dfb& A,
+    Dfb& B,
+    Dfb& C,
+    Dfb& D) {
     // Every CB this function touches is fp32, so one packer+unpacker format config up front
     // serves the whole body; the per-call reconfigs inside cpy_t/ewt/mm are skipped (they are
     // unconditional register writes and this body issues ~9 such calls per invocation, twice per
     // chunk). Op order and pack boundaries are unchanged — bit-exact with the unhoisted form.
     if (kGdnHoistReconfig) {
-        pack_reconfig_data_format(out);
-        reconfig_data_format(cb_eye, src);
+        pack_reconfig_data_format(out.get_id());
+        reconfig_data_format(cb_eye.get_id(), src.get_id());
     }
     cpy_t(src, tile, tmpN, kGdnHoistReconfig);
-    CircularBuffer(tmpN).wait_front(1);  // negN -> tmpN[0]
+    tmpN.wait_front(1);  // negN -> tmpN[0]
     // Bi00 = (I-N00)^-1  (N00 = top-left quadrant of negN; top-right is already 0)
     ewt(tmpN, 0, cb_mask, 0, A, EwOp::Mul, kGdnHoistReconfig);
-    CircularBuffer(A).wait_front(1);  // N00
+    A.wait_front(1);  // N00
     invert16(A, B, tmpT, cb_eye);
-    CircularBuffer(B).wait_front(1);
-    CircularBuffer(A).pop_front(1);  // Bi00 -> B
+    B.wait_front(1);
+    A.pop_front(1);  // Bi00 -> B
     // Bi11 = (I-N11)^-1  (N11 = bottom-right quadrant)
     ewt(tmpN, 0, cb_mask, 1, A, EwOp::Mul, kGdnHoistReconfig);
-    CircularBuffer(A).wait_front(1);  // N11
+    A.wait_front(1);  // N11
     invert16(A, C, tmpT, cb_eye);
-    CircularBuffer(C).wait_front(1);
-    CircularBuffer(A).pop_front(1);  // Bi11 -> C
+    C.wait_front(1);
+    A.pop_front(1);  // Bi11 -> C
     // off = Bi11 @ N10 @ Bi00  (N10 = bottom-left quadrant; result lives only there)
     ewt(tmpN, 0, cb_mask, 2, A, EwOp::Mul, kGdnHoistReconfig);
-    CircularBuffer(A).wait_front(1);  // N10
-    CircularBuffer(tmpN).pop_front(1);
+    A.wait_front(1);  // N10
+    tmpN.pop_front(1);
     mm(C, A, tmpT, 1, 1, 1, false, kGdnHoistReconfig);
-    CircularBuffer(tmpT).wait_front(1);
-    CircularBuffer(A).pop_front(1);  // Bi11@N10
+    tmpT.wait_front(1);
+    A.pop_front(1);  // Bi11@N10
     mm(tmpT, B, A, 1, 1, 1, false, kGdnHoistReconfig);
-    CircularBuffer(A).wait_front(1);
-    CircularBuffer(tmpT).pop_front(1);  // @Bi00 -> A(off)
+    A.wait_front(1);
+    tmpT.pop_front(1);  // @Bi00 -> A(off)
     // out = Qtl*Bi00 + Qbr*Bi11 + off
     ewt(B, 0, cb_mask, 0, D, EwOp::Mul, kGdnHoistReconfig);
-    CircularBuffer(D).wait_front(1);
-    CircularBuffer(B).pop_front(1);  // Bi00_tl -> D
+    D.wait_front(1);
+    B.pop_front(1);  // Bi00_tl -> D
     ewt(C, 0, cb_mask, 1, B, EwOp::Mul, kGdnHoistReconfig);
-    CircularBuffer(B).wait_front(1);
-    CircularBuffer(C).pop_front(1);  // Bi11_br -> B
+    B.wait_front(1);
+    C.pop_front(1);  // Bi11_br -> B
     ewt(D, 0, B, 0, C, EwOp::Add, true);
-    CircularBuffer(C).wait_front(1);
-    CircularBuffer(D).pop_front(1);
-    CircularBuffer(B).pop_front(1);
+    C.wait_front(1);
+    D.pop_front(1);
+    B.pop_front(1);
     ewt(C, 0, A, 0, out, EwOp::Add, true);
-    CircularBuffer(C).pop_front(1);
-    CircularBuffer(A).pop_front(1);  // + off -> out
+    C.pop_front(1);
+    A.pop_front(1);  // + off -> out
 }
 
 #if defined(GDN_TINV_SFPU)
@@ -708,8 +742,10 @@ inline void invert_block(
 //   negN   : fp32 CB whose front tile is -strictly_lower(N) (unit diagonal implicit), front-waited by the caller.
 //   cb_eye : CB holding the identity tile.
 //   out    : fp32 CB that receives T_inv (one tile pushed).
-inline void sfpu_tinv(uint32_t negN, uint32_t cb_eye, uint32_t out) {
-    CircularBuffer(out).reserve_back(1);
+template <typename Dfb>
+ALWI void sfpu_tinv(Dfb& negN_dfb, Dfb& cb_eye_dfb, Dfb& out_dfb) {
+    const uint32_t negN = negN_dfb.get_id(), cb_eye = cb_eye_dfb.get_id(), out = out_dfb.get_id();
+    out_dfb.reserve_back(1);
     // copy_tile reads the identity through SrcA; the solve's DEST loads and stores are fp32 under fp32 dest
     // accumulation.
     reconfig_data_format_srca(cb_eye);
@@ -724,13 +760,15 @@ inline void sfpu_tinv(uint32_t negN, uint32_t cb_eye, uint32_t out) {
     tile_regs_wait();
     pack_tile(DST_X, out, 0);
     tile_regs_release();
-    CircularBuffer(out).push_back(1);
+    out_dfb.push_back(1);
 }
 #endif
 
 // out[1,Ct] row-form = transpose of col[Ct,1]; produces Ct tiles (each row0 = a 32-chunk of col).
-inline void transpose_col(uint32_t in, uint32_t o, uint32_t Ct) {
-    CircularBuffer(o).reserve_back(Ct);
+template <typename Dfb>
+ALWI void transpose_col(Dfb& in_dfb, Dfb& o_dfb, uint32_t Ct) {
+    const uint32_t in = in_dfb.get_id(), o = o_dfb.get_id();
+    o_dfb.reserve_back(Ct);
     pack_reconfig_data_format(o);
     reconfig_data_format_srca(in);  // unary: in->srcA
     transpose_init(in);
@@ -742,32 +780,33 @@ inline void transpose_col(uint32_t in, uint32_t o, uint32_t Ct) {
         pack_tile(0, o, i);
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(Ct);
+    o_dfb.push_back(Ct);
 }
 
-// CB map for prep_chunk — one field per CB the body touches. dl/mask/kdec are the prep kernel's
-// aliases (cb_dl = the vnew slot, cb_mask = the u slot, cb_kdec = the out slot); the map carries the resolved ids.
-// The packer and unpacker address a block as the CB pointer plus the tile offset and wrap only between blocks, so
-// every CB pushed by this kernel receives blocks of one size and its capacity is a multiple of that size:
+// The buffers of prep_chunk, one per buffer the body touches, built once by the kernel.
+// The packer and unpacker address a block as the buffer pointer plus the tile offset and wrap only between blocks, so
+// every buffer pushed by this kernel receives blocks of one size and its capacity is a multiple of that size:
 // scr1 = decay_row (Ct), kdec = k_dec (ck), scr2 / ointer = single tiles, scr3 = cc (Ct at the qk-norm, Ct <= cc).
-struct GdnPrepCbs {
-    uint32_t q, k, v, g, beta;
-    uint32_t eye, tril, ones, S;
-    uint32_t decay, decay_exp, decayfac, lmask, Tinv, vbeta, kbeta;
-    uint32_t w, qdecay, intra, s2, ointer, kdec_t, supd, stmp, final_s;
-    uint32_t scr1, scr2, scr3, s3;
-    uint32_t dl;    // alias of the vnew slot in prep (1 tile used)
-    uint32_t mask;  // alias of the u slot in prep (3 quadrant-mask tiles)
-    uint32_t kdec;  // alias of the out slot in prep (ck tiles: k_dec before its transpose)
+template <typename Dfb>
+struct GdnPrepDfbs {
+    Dfb &q, &k, &v, &g, &beta;
+    Dfb &eye, &tril, &ones, &S;
+    Dfb &decay, &decay_exp, &decayfac, &lmask, &Tinv, &vbeta, &kbeta;
+    Dfb &w, &qdecay, &intra, &s2, &ointer, &kdec_t, &supd, &stmp, &final_s;
+    Dfb &scr1, &scr2, &scr3, &s3;
+    Dfb& dl;    // the dl*I tile
+    Dfb& mask;  // the 3 quadrant-mask tiles
+    Dfb& kdec;  // k_dec before its transpose (ck tiles)
 };
 
-// CB map for scan_step — one field per CB the body touches (the state CBs S/s2/s3/final are
+// The buffers of scan_step, one per buffer the body touches (the state buffers S/s2/s3/final are
 // selected per chunk by the caller and passed as cur_S/dst).
-struct GdnScanCbs {
-    uint32_t dl, Tinv, out;
-    uint32_t vbeta, nkd, qdecay, intra;
-    uint32_t vnew, ointer, kdec_t;
-    uint32_t eye;  // one 32x32 identity tile (fp32), written by the reader at kernel start
+template <typename Dfb>
+struct GdnScanDfbs {
+    Dfb &dl, &Tinv, &out;
+    Dfb &vbeta, &nkd, &qdecay, &intra;
+    Dfb &vnew, &ointer, &kdec_t;
+    Dfb& eye;  // one 32x32 identity tile (fp32), written by the reader at kernel start
 };
 
 // PHASE A (prep): one state-independent (head, chunk) work-item. No recurrent state here; the
@@ -776,8 +815,8 @@ struct GdnScanCbs {
 // Ct/Kt/Vt/qk_norm are TEMPLATE parameters (not runtime args): the shape branches below must compile
 // out exactly as the monolithic kernel's `if constexpr` did, or the Ct==2 prep program overflows the
 // 70 KB kernel-config buffer (found on QB2 at chunk_size=64: 73344 > 70656 bytes).
-template <uint32_t Ct, uint32_t Kt, uint32_t Vt, bool qk_norm>
-inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_bits) {
+template <uint32_t Ct, uint32_t Kt, uint32_t Vt, bool qk_norm, typename Dfb>
+ALWI void prep_chunk(const GdnPrepDfbs<Dfb>& cb, uint32_t scale_bits, uint32_t eps_bits) {
     constexpr uint32_t cc = Ct * Ct;
     constexpr uint32_t ck = Ct * Kt;
     constexpr uint32_t cv = Ct * Vt;
@@ -797,7 +836,8 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
     // In-kernel L2-norm of q,k over K (fold q's scale). Consumes the raw reader q/k
     // and produces normalized q->cb.supd, k->cb.stmp (both free in Ct==1). The rest of the chunk
     // then reads Q/Kk instead of cb.q/cb.k. scr1/scr2/scr3 are free here (used only later). ----
-    uint32_t Q = cb.q, Kk = cb.k;
+    Dfb* Q = &cb.q;
+    Dfb* Kk = &cb.k;
     // The solve build waits for the normalized q/k at their first readers (Kk at k_beta, Q at intra); the Horner
     // build drains them here, at its size limit.
     constexpr bool kLateNormWaits = qk_norm && kGdnTinvSfpu;
@@ -825,8 +865,8 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
             }
             POP(cb.scr3, Ct);
             POP(cb.k, ck);
-            Q = cb.supd;
-            Kk = cb.stmp;
+            Q = &cb.supd;
+            Kk = &cb.stmp;
         }
     }
 
@@ -839,9 +879,9 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
         // on a one-tile block), so it is placed only where the next block reads the result.
         bcast_cols_mul(cb.v, cb.beta, cb.vbeta, ct, Vt);
         if constexpr (kLateNormWaits) {
-            WAIT(Kk, ck);  // the normalized k's first reader
+            WAIT(*Kk, ck);  // the normalized k's first reader
         }
-        bcast_cols_mul(Kk, cb.beta, cb.kbeta, ct, Kt);
+        bcast_cols_mul(*Kk, cb.beta, cb.kbeta, ct, Kt);
         POP(cb.beta, Ct);
         POP(cb.v, cv);
     }
@@ -883,7 +923,7 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
         // negN = -(strictly_lower(kk * L_mask)) = -A_strict, kept in cb.scr3: one DST pass per tile (kk from the
         // matmul, L_mask and the (I - 1) mask applied on the SFPU) instead of four packed blocks.
         WAIT(cb.kbeta, ck);
-        negn_fused(cb.kbeta, Kk, cb.lmask, cb.eye, cb.scr3, ct, Kt);
+        negn_fused(cb.kbeta, *Kk, cb.lmask, cb.eye, cb.scr3, ct, Kt);
         WAIT(cb.scr3, cc);
     }
 
@@ -916,13 +956,13 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
             // order, same pack boundaries -> bit-exact with the unrolled form.
             {
                 const uint32_t neg_tile[2] = {0, 3};
-                const uint32_t inv_out[2] = {cb.supd, cb.stmp};
+                Dfb* const inv_out[2] = {&cb.supd, &cb.stmp};
 #pragma GCC unroll 1
                 for (uint32_t i = 0; i < 2; i++) {
                     invert_block(
                         cb.scr3,
                         neg_tile[i],
-                        inv_out[i],
+                        *inv_out[i],
                         cb.ointer,
                         cb.scr2,
                         cb.eye,
@@ -990,39 +1030,40 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
         GDN_ZONE("pp_intra");
         // ---- intra = (q@k^T) * L_mask ; q_decay = q*decay_exp ; k_dec_t ----
         if constexpr (kLateNormWaits) {
-            WAIT(Q, ck);  // the normalized q's first reader
+            WAIT(*Q, ck);  // the normalized q's first reader
         }
-        intra_fused(Q, Kk, cb.lmask, cb.intra, ct, Kt);  // intra = (q @ k^T) * L_mask, one DST pass per tile
+        intra_fused(*Q, *Kk, cb.lmask, cb.intra, ct, Kt);  // intra = (q @ k^T) * L_mask, one DST pass per tile
         POP(cb.lmask, cc);
     }
     {
         GDN_ZONE("pp_qdecay");
-        bcast_cols_mul(Q, cb.decay_exp, cb.qdecay, ct, Kt);
-        POP(Q, ck);
+        bcast_cols_mul(*Q, cb.decay_exp, cb.qdecay, ct, Kt);
+        POP(*Q, ck);
     }
     {
         GDN_ZONE("pp_kdec");
         WAIT(cb.decayfac, Ct + 1);
-        bcast_cols_mul(Kk, cb.decayfac, cb.kdec, ct, Kt);  // k * exp(decay_last-decay)
+        bcast_cols_mul(*Kk, cb.decayfac, cb.kdec, ct, Kt);  // k * exp(decay_last-decay)
         WAIT(cb.kdec, ck);
-        POP(Kk, ck);
+        POP(*Kk, ck);
         // decayfac[Ct] (dl) is read at pp_dl.
         // k_dec_t = transpose(k_dec) [K,C]: transpose each [Ct,Kt] tile block into [Kt,Ct].
-        CircularBuffer(cb.kdec_t).reserve_back(Kt * Ct);
-        pack_reconfig_data_format(cb.kdec_t);
-        reconfig_data_format_srca(cb.kdec);  // unary: in->srcA
-        transpose_init(cb.kdec);
+        const uint32_t kdec = cb.kdec.get_id(), kdec_t = cb.kdec_t.get_id();
+        cb.kdec_t.reserve_back(Kt * Ct);
+        pack_reconfig_data_format(kdec_t);
+        reconfig_data_format_srca(kdec);  // unary: in->srcA
+        transpose_init(kdec);
         for (uint32_t ki = 0; ki < Kt; ki++) {
             for (uint32_t ci = 0; ci < Ct; ci++) {
                 tile_regs_acquire();
-                transpose_tile(cb.kdec, ci * Kt + ki, 0);
+                transpose_tile(kdec, ci * Kt + ki, 0);
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_tile(0, cb.kdec_t, ki * Ct + ci);
+                pack_tile(0, kdec_t, ki * Ct + ci);
                 tile_regs_release();
             }
         }
-        CircularBuffer(cb.kdec_t).push_back(Kt * Ct);
+        cb.kdec_t.push_back(Kt * Ct);
         POP(cb.kdec, ck);
     }
 
@@ -1042,8 +1083,8 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
 // PHASE B (scan): one chunk of the sequential recurrence. cur_S = the state input CB for this
 // chunk (reader-fed cb_S at chunk 0, then the compute-only ping-pong), dst = where the updated
 // state goes (the other ping-pong CB, or the final-state CB on the last chunk).
-template <uint32_t Ct, uint32_t Kt, uint32_t Vt>
-inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
+template <uint32_t Ct, uint32_t Kt, uint32_t Vt, typename Dfb>
+ALWI void scan_step(const GdnScanDfbs<Dfb>& cb, Dfb& cur_S, Dfb& dst) {
     constexpr uint32_t cc = Ct * Ct;
     constexpr uint32_t ck = Ct * Kt;
     constexpr uint32_t cv = Ct * Vt;
@@ -1054,6 +1095,10 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
     // for the whole step: skip the per-call reconfigs (the producer does the same under
     // GDN_HOIST_RECONFIG). Formats are identical either way => bit-exact.
     constexpr bool H = true;
+    const uint32_t S_id = cur_S.get_id(), dst_id = dst.get_id(), eye = cb.eye.get_id(), vbeta = cb.vbeta.get_id();
+    const uint32_t nkd = cb.nkd.get_id(), ointer = cb.ointer.get_id(), out = cb.out.get_id();
+    const uint32_t qdecay = cb.qdecay.get_id(), intra = cb.intra.get_id(), vnew = cb.vnew.get_id();
+    const uint32_t dl = cb.dl.get_id(), kdec_t = cb.kdec_t.get_id();
 
     // v_new = T_inv @ (v_beta + nkd@S), nkd = -(k_beta*decay_exp) from prep -- apply the inverse
     // after the subtraction so the WY inverse's fp error is not amplified by the cancellation (vs the
@@ -1069,8 +1114,8 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
         WAIT(cb.nkd, ck);
         WAIT(cb.vbeta, cv);
         WAIT(cur_S, kv);
-        CircularBuffer(cb.ointer).reserve_back(cv);
-        matmul_init(cb.nkd, cur_S, 0);  // one init serves both products: matmul_tiles binds its CBs per call
+        cb.ointer.reserve_back(cv);
+        matmul_init(nkd, S_id, 0);  // one init serves both products: matmul_tiles binds its CBs per call
         for (uint32_t t0 = 0; t0 < cv; t0 += kDstTiles) {
             const uint32_t nb = (cv - t0 < kDstTiles) ? (cv - t0) : kDstTiles;
             tile_regs_acquire();
@@ -1079,18 +1124,18 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
                 const uint32_t mi = t / Vt;
                 const uint32_t ni = t - mi * Vt;
                 for (uint32_t ki = 0; ki < Kt; ki++) {
-                    matmul_tiles(cb.nkd, cur_S, mi * Kt + ki, ki * Vt + ni, j);  // DST[j]  = nkd @ S
+                    matmul_tiles(nkd, S_id, mi * Kt + ki, ki * Vt + ni, j);  // DST[j]  = nkd @ S
                 }
-                matmul_tiles(cb.eye, cb.vbeta, 0, t, j);  // DST[j] += I @ v_beta
+                matmul_tiles(eye, vbeta, 0, t, j);  // DST[j] += I @ v_beta
             }
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t j = 0; j < nb; j++) {
-                pack_tile(j, cb.ointer, t0 + j);
+                pack_tile(j, ointer, t0 + j);
             }
             tile_regs_release();
         }
-        CircularBuffer(cb.ointer).push_back(cv);
+        cb.ointer.push_back(cv);
         POP(cb.nkd, ck);
         WAIT(cb.ointer, cv);  // the next block's unpacker must not run ahead of this block's packer
         POP(cb.vbeta, cv);
@@ -1113,8 +1158,8 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
         GDN_ZONE("st_o");
         WAIT(cb.qdecay, ck);
         WAIT(cb.intra, cc);
-        CircularBuffer(cb.out).reserve_back(cv);
-        matmul_init(cb.qdecay, cur_S, 0);
+        cb.out.reserve_back(cv);
+        matmul_init(qdecay, S_id, 0);
         for (uint32_t t0 = 0; t0 < cv; t0 += kDstTiles) {
             const uint32_t nb = (cv - t0 < kDstTiles) ? (cv - t0) : kDstTiles;
             tile_regs_acquire();
@@ -1123,20 +1168,20 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
                 const uint32_t mi = t / Vt;
                 const uint32_t ni = t - mi * Vt;
                 for (uint32_t ki = 0; ki < Kt; ki++) {
-                    matmul_tiles(cb.qdecay, cur_S, mi * Kt + ki, ki * Vt + ni, j);
+                    matmul_tiles(qdecay, S_id, mi * Kt + ki, ki * Vt + ni, j);
                 }
                 for (uint32_t kc_ = 0; kc_ < Ct; kc_++) {
-                    matmul_tiles(cb.intra, cb.vnew, mi * Ct + kc_, kc_ * Vt + ni, j);
+                    matmul_tiles(intra, vnew, mi * Ct + kc_, kc_ * Vt + ni, j);
                 }
             }
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t j = 0; j < nb; j++) {
-                pack_tile(j, cb.out, t0 + j);
+                pack_tile(j, out, t0 + j);
             }
             tile_regs_release();
         }
-        CircularBuffer(cb.out).push_back(cv);
+        cb.out.push_back(cv);
         POP(cb.qdecay, ck);
         POP(cb.intra, cc);
     }
@@ -1146,30 +1191,30 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
         GDN_ZONE("st_snew");
         WAIT(cb.kdec_t, kc);
         WAIT(cb.dl, 1);
-        CircularBuffer(dst).reserve_back(kv);
-        matmul_init(cb.dl, cur_S, 0);
+        dst.reserve_back(kv);
+        matmul_init(dl, S_id, 0);
         for (uint32_t t0 = 0; t0 < kv; t0 += kDstTiles) {
             const uint32_t nb = (kv - t0 < kDstTiles) ? (kv - t0) : kDstTiles;
             tile_regs_acquire();
             for (uint32_t j = 0; j < nb; j++) {
-                matmul_tiles(cb.dl, cur_S, 0, t0 + j, j);
+                matmul_tiles(dl, S_id, 0, t0 + j, j);
             }
             for (uint32_t j = 0; j < nb; j++) {
                 const uint32_t t = t0 + j;
                 const uint32_t mi = t / Vt;
                 const uint32_t ni = t - mi * Vt;
                 for (uint32_t kc_ = 0; kc_ < Ct; kc_++) {
-                    matmul_tiles(cb.kdec_t, cb.vnew, mi * Ct + kc_, kc_ * Vt + ni, j);
+                    matmul_tiles(kdec_t, vnew, mi * Ct + kc_, kc_ * Vt + ni, j);
                 }
             }
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t j = 0; j < nb; j++) {
-                pack_tile(j, dst, t0 + j);
+                pack_tile(j, dst_id, t0 + j);
             }
             tile_regs_release();
         }
-        CircularBuffer(dst).push_back(kv);
+        dst.push_back(kv);
         POP(cb.kdec_t, kc);
         POP(cb.dl, 1);
     }

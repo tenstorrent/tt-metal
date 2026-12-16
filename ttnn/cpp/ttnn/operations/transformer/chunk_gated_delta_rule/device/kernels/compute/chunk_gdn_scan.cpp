@@ -15,82 +15,67 @@
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 // Scan-only: batch four fp32 output tiles per DST acquire in the shared math helpers.
 // The prep kernel stays per-tile (its Ct=2 binary is at the kernel-config-buffer limit).
 #define GDN_DST_TILES 4
 #include "chunk_gdn_math.hpp"
-#include "../dataflow/chunk_gdn_handoff.hpp"
-
-namespace {
-
-// The seven per-chunk inputs live at PREP'S OUTPUT indices (v_beta=14, nkd=18, q_decay=19,
-// intra=20, k_dec_t=24, dl=22, t_inv=13) so the fused program can declare ONE hand-off CB set on
-// the producer/receiver core union. That put dl at 22 (the slot prep's compute pushes dl into)
-// and moved the v_new scratch to the freed 11.
-constexpr uint32_t cb_dl = 22, cb_Tinv = 13;
-constexpr uint32_t cb_S = 8, cb_out = 16;
-constexpr uint32_t cb_vbeta = 14, cb_nkd = 18, cb_qdecay = 19, cb_intra = 20;
-constexpr uint32_t cb_s2 = 21, cb_vnew = 11, cb_ointer = 23, cb_kdec_t = 24;
-constexpr uint32_t cb_final = 27;
-constexpr uint32_t cb_eye = 5;  // one 32x32 identity tile, written by the reader (scan_step's I @ v_beta operand)
-static_assert(
-    cb_Tinv == gdn_handoff::kCbTinv && cb_vbeta == gdn_handoff::kCbVbeta && cb_nkd == gdn_handoff::kCbNkd &&
-        cb_qdecay == gdn_handoff::kCbQdecay && cb_intra == gdn_handoff::kCbIntra &&
-        cb_kdec_t == gdn_handoff::kCbKdecT && cb_dl == gdn_handoff::kCbDl,
-    "scan input CB indices drifted from ../dataflow/chunk_gdn_handoff.hpp");
-constexpr uint32_t cb_s3 = 31;
-
-constexpr GdnScanCbs CBS{
-    .dl = cb_dl,
-    .Tinv = cb_Tinv,
-    .out = cb_out,
-    .vbeta = cb_vbeta,
-    .nkd = cb_nkd,
-    .qdecay = cb_qdecay,
-    .intra = cb_intra,
-    .vnew = cb_vnew,
-    .ointer = cb_ointer,
-    .kdec_t = cb_kdec_t,
-    .eye = cb_eye};
-
-}  // namespace
 
 void kernel_main() {
-    constexpr uint32_t Ct = get_compile_time_arg_val(0);
-    constexpr uint32_t Kt = get_compile_time_arg_val(1);
-    constexpr uint32_t Vt = get_compile_time_arg_val(2);
-    const uint32_t NC = get_arg_val<uint32_t>(0);
+    constexpr uint32_t Ct = get_arg(args::Ct);
+    constexpr uint32_t Kt = get_arg(args::Kt);
+    constexpr uint32_t Vt = get_arg(args::Vt);
+    const uint32_t NC = get_arg(args::NC);
 
-    compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_out);
+    DataflowBuffer dl(dfb::dl), Tinv(dfb::Tinv), S(dfb::S), out(dfb::out), vbeta(dfb::vbeta), nkd(dfb::nkd);
+    DataflowBuffer qdecay(dfb::qdecay), intra(dfb::intra), s2(dfb::s2), vnew(dfb::vnew), ointer(dfb::ointer);
+    DataflowBuffer kdec_t(dfb::kdec_t), final_s(dfb::final_s), eye(dfb::eye), s3(dfb::s3);
+    using Dfb = decltype(dl);
+    // eye: one 32x32 identity tile written by the reader (scan_step's I @ v_beta operand).
+    const GdnScanDfbs<Dfb> dfbs{
+        .dl = dl,
+        .Tinv = Tinv,
+        .out = out,
+        .vbeta = vbeta,
+        .nkd = nkd,
+        .qdecay = qdecay,
+        .intra = intra,
+        .vnew = vnew,
+        .ointer = ointer,
+        .kdec_t = kdec_t,
+        .eye = eye};
 
-    WAIT(cb_eye, 1);  // the reader's identity tile (never popped)
+    compute_kernel_hw_startup(nkd.get_id(), vbeta.get_id(), out.get_id());
+
+    WAIT(eye, 1);  // the reader's identity tile (never popped)
 
     for (uint32_t c = 0; c < NC; c++) {
-        // State uses three single-producer CBs:
-        //   cb_S      : reader-produced initial state, consumed only by chunk 0.
-        //   cb_s2/cb_s3: compute-only ping-pong for chunk outputs.
-        const uint32_t cur_S = (c == 0) ? cb_S : ((c & 1u) ? cb_s2 : cb_s3);
-        const uint32_t nxt_S = (c & 1u) ? cb_s3 : cb_s2;
+        // State uses three single-producer buffers:
+        //   S      : reader-produced initial state, consumed only by chunk 0.
+        //   s2/s3  : compute-only ping-pong for chunk outputs.
+        Dfb& cur_S = (c == 0) ? S : ((c & 1u) ? s2 : s3);
+        Dfb& nxt_S = (c & 1u) ? s3 : s2;
         const bool last = (c == NC - 1);
-        const uint32_t dst = last ? cb_final : nxt_S;
+        Dfb& dst = last ? final_s : nxt_S;
 
 #if defined(PROFILE_KERNEL)
         {
             // Diagnostic only (Tracy device runs): wait for all seven inputs up front so the zone below
             // measures pure compute.
             DeviceZoneScopedN("scan_wait_in");
-            WAIT(cb_nkd, Ct * Kt);
-            WAIT(cb_vbeta, Ct * Vt);
-            WAIT(cb_Tinv, Ct * Ct);
-            WAIT(cb_qdecay, Ct * Kt);
-            WAIT(cb_intra, Ct * Ct);
-            WAIT(cb_kdec_t, Kt * Ct);
-            WAIT(cb_dl, 1);
+            WAIT(nkd, Ct * Kt);
+            WAIT(vbeta, Ct * Vt);
+            WAIT(Tinv, Ct * Ct);
+            WAIT(qdecay, Ct * Kt);
+            WAIT(intra, Ct * Ct);
+            WAIT(kdec_t, Kt * Ct);
+            WAIT(dl, 1);
         }
 #endif
         {
             DeviceZoneScopedN("scan_step");
-            scan_step<Ct, Kt, Vt>(CBS, cur_S, dst);
+            scan_step<Ct, Kt, Vt>(dfbs, cur_S, dst);
         }
     }
 }

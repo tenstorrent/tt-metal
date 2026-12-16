@@ -21,16 +21,16 @@
 #pragma once
 
 #include "chunk_gdn_compute_config.hpp"
-#include "kernels/dataflow/chunk_gdn_fused_rt_args.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <variant>
 #include <vector>
 
+#include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/experimental/program_descriptor_patching.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operation.hpp"
@@ -88,7 +88,7 @@ struct ChunkGdnParams {
     // sender uses. Requires unicast.
     bool posted = false;
     // Debug: compile the hand-off protocol's run-time checks into the fused writer and receiver (see
-    // chunk_gdn_handoff_protocol.md, "Runtime checks"); adds one canary tile to the u/mask CB.
+    // chunk_gdn_handoff_protocol.md, "Runtime checks"); adds one canary tile to the sync words.
     bool handoff_checks = false;
     // Test-only fault injection with handoff_checks (gdn_handoff::HandoffFault); 0 = none.
     uint32_t handoff_fault = 0;
@@ -110,6 +110,9 @@ struct ChunkGdnParams {
     bool output_final_state = false;
     tt::tt_metal::MemoryConfig output_mem_config;
     DeviceComputeKernelConfig compute_kernel_config;
+    // Fused only, per call and not part of the program (compute_program_hash clears it): the L1 the hand-off DFBs are
+    // placed in (fused_handoff_tiles), reserved by chunk_gdn and released after the launch.
+    const tt::tt_metal::experimental::SRAMArena* handoff_arena = nullptr;
 };
 
 // rows = heads in the tensors (params.rows); the program computes BH of them from head_offset. On a flat path
@@ -139,24 +142,33 @@ struct ChunkGdnMonoProgramFactory {
         const ChunkGdnParams&, const ChunkGdnInputs&, std::vector<Tensor>&);
 };
 
-// NP producers -> NV receivers per head over the NoC (chunk_gdn_fused_program_factory.cpp).
-struct ChunkGdnFusedProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
-        const ChunkGdnParams&, const ChunkGdnInputs&, std::vector<Tensor>&);
+// The fused program's hand-off DFBs, in the receivers' reserve order. Each producer DFB and its receiver DFB sit at the
+// same offset of one SRAM arena, at one address on every core, so a producer writes a receiver's slot at its own DFB's
+// address; the dl region also holds the sync words behind its NBUF entries (gdn_handoff::kSync*).
+enum FusedHandoff : uint32_t {
+    kHandoffVbeta,
+    kHandoffNkd,
+    kHandoffQdecay,
+    kHandoffIntra,
+    kHandoffKdecT,
+    kHandoffDl,
+    kHandoffTinv,
+    kNumHandoffs
 };
+// fp32 tiles of each hand-off region, laid out one after another; their sum is the arena's size.
+std::array<uint32_t, kNumHandoffs> fused_handoff_tiles(const ChunkGdnParams& attrs);
 
-// The fused program's runtime args that carry head_offset, by kernel (the factory's push order) and
-// position; the factory emits them and get_dynamic_runtime_args re-applies them on cache hits.
-// The arg positions live in kernels/dataflow/chunk_gdn_fused_rt_args.hpp (global ::fused_rt), which the kernels
-// include too; they are pulled in here so the host addresses them by the same names.
-namespace fused_rt {
-constexpr uint32_t kPrepReaderKernel = 0;
-constexpr uint32_t kReceiverReaderKernel = 3;
-constexpr uint32_t kScanWriterKernel = 5;
-using ::fused_rt::kPrepReaderHeadOffsetArg;
-using ::fused_rt::kReceiverHeadOffsetArg;
-using ::fused_rt::kScanWriterHeadArg;
-}  // namespace fused_rt
+// NP producers -> NV receivers per head over the NoC (chunk_gdn_fused_program_factory.cpp). A cache hit re-sends the
+// args that carry head_offset (the waves of one plan share the program), every tensor binding and the arena.
+struct ChunkGdnFusedProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const ChunkGdnParams&, const ChunkGdnInputs&, std::vector<Tensor>&);
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const ChunkGdnParams&,
+        const ChunkGdnInputs&,
+        std::vector<Tensor>&,
+        const std::optional<ttnn::MeshCoordinate>& = std::nullopt);
+};
 
 struct ChunkGdnDeviceOperation {
     using operation_attributes_t = ChunkGdnParams;
@@ -171,12 +183,6 @@ struct ChunkGdnDeviceOperation {
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
     // Every attribute but head_offset, and the tensors' specs: the waves of one plan share a program.
     static tt::tt_metal::operation::Hash compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
-    // The head_offset-carrying runtime args of the fused program (fused_rt), re-applied on every cache hit.
-    static std::vector<tt::tt_metal::DynamicRuntimeArg> get_dynamic_runtime_args(
-        const operation_attributes_t&,
-        const tensor_args_t&,
-        tensor_return_value_t&,
-        const std::optional<ttnn::MeshCoordinate>&);
 };
 
 // ---------------------------------------------------------------------------------------------------
