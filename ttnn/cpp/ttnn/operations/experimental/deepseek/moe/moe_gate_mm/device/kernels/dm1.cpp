@@ -6,70 +6,38 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "ckernel_defs.h"
 #include "api/tile_constants.h"
 #include "api/debug/dprint_pages.h"
 
 void kernel_main() {
-    // Compile time arguments
-    constexpr uint32_t layer_id = get_named_compile_time_arg_val("layer_id");
-    constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
-    constexpr uint32_t collector_physical_x = get_named_compile_time_arg_val("collector_physical_x");
-    constexpr uint32_t collector_physical_y = get_named_compile_time_arg_val("collector_physical_y");
-    constexpr uint32_t num_mask_receivers = get_named_compile_time_arg_val("num_mask_receivers");
+    constexpr uint32_t collector_physical_x = get_arg(args::collector_physical_x);
+    constexpr uint32_t collector_physical_y = get_arg(args::collector_physical_y);
+    constexpr uint32_t num_mask_receivers = get_arg(args::num_mask_receivers);
+    constexpr auto mask_receiver_xy = get_arg(args::mask_receiver_xy);
 
-    constexpr auto in_args = TensorAccessorArgs<0>();
-    constexpr auto w_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
-    constexpr auto out_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    const uint32_t vchannel = get_arg(args::vchannel);
+    const uint32_t is_send_core = get_arg(args::is_send_core);
+    const uint32_t neighbor1_physical_x = get_arg(args::neighbor1_physical_x);
+    const uint32_t neighbor1_physical_y = get_arg(args::neighbor1_physical_y);
+    const uint32_t neighbor2_physical_x = get_arg(args::neighbor2_physical_x);
+    const uint32_t neighbor2_physical_y = get_arg(args::neighbor2_physical_y);
+    const uint32_t core_id = get_arg(args::core_id);
 
-    // Run-time arguments
-    uint32_t argidx = 0;
-    const auto dram_bank_id = get_arg_val<uint32_t>(argidx++);
-    const auto vchannel = get_arg_val<uint32_t>(argidx++);
-    const auto in_addr = get_arg_val<uint32_t>(argidx++);
-    const auto w_addr = get_arg_val<uint32_t>(argidx++);
-    const auto out_addr = get_arg_val<uint32_t>(argidx++);
-    const auto partial_semaphore = get_arg_val<uint32_t>(argidx++);
-    const auto is_send_core = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor1_physical_x = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor1_physical_y = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor2_physical_x = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor2_physical_y = get_arg_val<uint32_t>(argidx++);
-    const auto core_id = get_arg_val<uint32_t>(argidx++);
-    const auto collector_semaphore = get_arg_val<uint32_t>(argidx++);
-
-    // CBs
-    constexpr auto cb_r2c_w_id = tt::CBIndex::c_0;
-    constexpr auto cb_s2c_in_id = tt::CBIndex::c_1;
-    constexpr auto cb_c2w_rdy_id = tt::CBIndex::c_2;
-    constexpr auto cb_w2c_in2_id = tt::CBIndex::c_3;
-    constexpr auto cb_s2c_out_id = tt::CBIndex::c_4;
-    constexpr auto cb_w2c_in3_id = tt::CBIndex::c_5;
-    constexpr auto cb_w2c_in4_id = tt::CBIndex::c_6;
-    constexpr auto cb_w2c_in5_id = tt::CBIndex::c_7;
-    constexpr auto cb_w2c_in6_id = tt::CBIndex::c_8;
-    constexpr auto cb_w2c_in7_id = tt::CBIndex::c_9;
-
-    // Aliases
-    constexpr auto cb_w2c_in8_id = tt::CBIndex::c_6;
-
-    CircularBuffer cb_c2w_rdy(cb_c2w_rdy_id);
-    CircularBuffer cb_w2c_in2(cb_w2c_in2_id);
-    CircularBuffer cb_s2c_out(cb_s2c_out_id);
-    CircularBuffer cb_w2c_in3(cb_w2c_in3_id);
-    CircularBuffer cb_w2c_in4(cb_w2c_in4_id);
-    CircularBuffer cb_w2c_in5(cb_w2c_in5_id);
-    CircularBuffer cb_w2c_in6(cb_w2c_in6_id);
-    CircularBuffer cb_w2c_in7(cb_w2c_in7_id);
-    CircularBuffer cb_w2c_in8(cb_w2c_in8_id);
+    DataflowBuffer cb_c2w_rdy(dfb::c2w_rdy);
+    DataflowBuffer cb_w2c_in2(dfb::w2c_in2);
+    DataflowBuffer cb_w2c_in4(dfb::w2c_in4);
+    DataflowBuffer cb_w2c_in5(dfb::w2c_in5);
+    DataflowBuffer cb_w2c_in6(dfb::w2c_in6);
+    DataflowBuffer cb_c2w_top8(dfb::c2w_top8);
+    DataflowBuffer cb_c2w_mask(dfb::c2w_mask);
 
     // Tile sizes
-    constexpr uint32_t in_tile_size = get_tile_size(cb_s2c_in_id);
-    constexpr uint32_t w_tile_size = get_tile_size(cb_r2c_w_id);
-    constexpr uint32_t out_tile_size = get_tile_size(cb_s2c_out_id);
+    constexpr uint32_t out_tile_size = get_tile_size(dfb::c2w_rdy);
 
     // NOC Packet size
     constexpr uint32_t noc_packet_size = 8192;
@@ -83,9 +51,9 @@ void kernel_main() {
     //-------------------------------------------------------------------------
     // This kernel issues everything on NoC 1 (the writer NoC on Wormhole).
     Noc noc_obj(1);
-    Semaphore<> partial_sem(partial_semaphore);
+    Semaphore<> partial_sem(sem::partial);
 
-    const uint32_t local_src_addr = cb_s2c_out.get_write_ptr();
+    const uint32_t local_src_addr = cb_c2w_rdy.get_read_ptr();
     const uint32_t local_dst_addr = cb_w2c_in2.get_write_ptr();
 
     //-------------------------------------------------------------------------
@@ -106,7 +74,7 @@ void kernel_main() {
     // Group scores: data exists in 1st and 4th row of the first face of the bfloat16 tile
     constexpr uint32_t group_score_offset1 = 0;
     constexpr uint32_t group_score_offset2 = 4 * group_score_size;
-    const uint32_t local_group_score_base_addr = cb_c2w_rdy.get_write_ptr();
+    const uint32_t local_group_score_base_addr = cb_c2w_rdy.get_read_ptr();
     const uint32_t local_group_score_src_addr1 = local_group_score_base_addr + group_score_offset1;
     const uint32_t local_group_score_src_addr2 = local_group_score_base_addr + group_score_offset2;
 
@@ -115,7 +83,7 @@ void kernel_main() {
 
     // The collector counts group-score and top8 arrivals on its own semaphore. Sharing the partial
     // semaphore let an early increment satisfy the collector's partial wait and get zeroed.
-    Semaphore<> collector_sem(collector_semaphore);
+    Semaphore<> collector_sem(sem::collector);
 
     //-------------------------------------------------------------------------
     // Group masks (1 collector core -> 7 cores)
@@ -127,7 +95,7 @@ void kernel_main() {
     constexpr uint32_t partials_size = 2 * tt::constants::FACE_HW * sizeof(uint16_t);  // values and indices
 
     // Top8 partials: data exists in first 16 rows
-    const uint32_t local_top8_partials_src_addr = cb_w2c_in8.get_write_ptr();
+    const uint32_t local_top8_partials_src_addr = cb_c2w_top8.get_read_ptr();
 
     const uint32_t local_top8_dst_base_addr = cb_w2c_in6.get_write_ptr();
     const uint32_t local_top8_dst_addr = local_top8_dst_base_addr + core_id * partials_size;
@@ -246,7 +214,7 @@ void kernel_main() {
         cb_w2c_in5.push_back(1);
 
         // Wait for compute to send the top-8 values and indices
-        cb_w2c_in8.wait_front(1);
+        cb_c2w_top8.wait_front(1);
 
         noc_obj.set_async_write_state<NocOptions::POSTED | NocOptions::CUSTOM_VC, NOC_MAX_BURST_SIZE>(
             UnicastEndpoint{},
@@ -266,7 +234,7 @@ void kernel_main() {
         collector_sem.up(noc_obj, collector_physical_x, collector_physical_y, 1, vchannel);
         noc_obj.async_writes_flushed<NocOptions::POSTED>();
 
-        cb_w2c_in8.pop_front(1);
+        cb_c2w_top8.pop_front(1);
         noc_obj.async_atomic_barrier();
     }
 
@@ -302,13 +270,14 @@ void kernel_main() {
         //-----------------------------------------------------------------
         // Get the group masks
         //-----------------------------------------------------------------
-        cb_w2c_in5.wait_front(1);
+        cb_c2w_mask.wait_front(1);
+        const uint32_t local_group_masks_src_addr = cb_c2w_mask.get_read_ptr();
         // Unicast each worker. The ring rectangle includes a dispatch core when dispatch is on a row.
         for (uint32_t receiver = 0; receiver < num_mask_receivers; ++receiver) {
-            const uint32_t receiver_x = get_arg_val<uint32_t>(argidx + (receiver * 2));
-            const uint32_t receiver_y = get_arg_val<uint32_t>(argidx + (receiver * 2) + 1);
+            const uint32_t receiver_x = mask_receiver_xy[receiver * 2];
+            const uint32_t receiver_y = mask_receiver_xy[(receiver * 2) + 1];
             noc_obj.async_write<NocOptions::CUSTOM_VC>(
-                CoreLocalMem<uint32_t>(local_group_masks_addr),
+                CoreLocalMem<uint32_t>(local_group_masks_src_addr),
                 UnicastEndpoint{},
                 /*size_bytes=*/2048,
                 {},
@@ -317,13 +286,13 @@ void kernel_main() {
         }
         noc_obj.async_write_barrier();
         for (uint32_t receiver = 0; receiver < num_mask_receivers; ++receiver) {
-            const uint32_t receiver_x = get_arg_val<uint32_t>(argidx + (receiver * 2));
-            const uint32_t receiver_y = get_arg_val<uint32_t>(argidx + (receiver * 2) + 1);
+            const uint32_t receiver_x = mask_receiver_xy[receiver * 2];
+            const uint32_t receiver_y = mask_receiver_xy[(receiver * 2) + 1];
             partial_sem.up(noc_obj, receiver_x, receiver_y, 1);
         }
         noc_obj.async_atomic_barrier();
 
-        cb_w2c_in5.pop_front(1);
+        cb_c2w_mask.pop_front(1);
 
         cb_w2c_in6.reserve_back(4);
 

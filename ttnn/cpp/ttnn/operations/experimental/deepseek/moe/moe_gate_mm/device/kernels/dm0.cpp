@@ -5,9 +5,10 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 // Triple buffering constants
 #define NUM_SLOTS 3  // 3 slots in CB
@@ -27,52 +28,20 @@
     } while (0)
 
 void kernel_main() {
-    // Compile time arguments
-    constexpr uint32_t layer_id = get_named_compile_time_arg_val("layer_id");
-    constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
-    constexpr uint32_t collector_physical_x = get_named_compile_time_arg_val("collector_physical_x");
-    constexpr uint32_t collector_physical_y = get_named_compile_time_arg_val("collector_physical_y");
-    constexpr uint32_t first_physical_x = get_named_compile_time_arg_val("first_physical_x");
-    constexpr uint32_t first_physical_y = get_named_compile_time_arg_val("first_physical_y");
+    constexpr uint32_t num_in_tiles = get_arg(args::num_in_tiles);
 
-    constexpr auto in_args = TensorAccessorArgs<0>();
-    constexpr auto w_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
-    constexpr auto out_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    const uint32_t dram_bank_id = get_arg(args::dram_bank_id);
+    const uint32_t vchannel = get_arg(args::vchannel);
+    const uint32_t is_send_core = get_arg(args::is_send_core);
 
-    // Run-time arguments
-    uint32_t argidx = 0;
-    const auto dram_bank_id = get_arg_val<uint32_t>(argidx++);
-    const auto vchannel = get_arg_val<uint32_t>(argidx++);
-    const auto in_addr = get_arg_val<uint32_t>(argidx++);
-    const auto w_addr = get_arg_val<uint32_t>(argidx++);
-    const auto out_addr = get_arg_val<uint32_t>(argidx++);
-    const auto partial_semaphore = get_arg_val<uint32_t>(argidx++);
-    const auto is_send_core = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor1_physical_x = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor1_physical_y = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor2_physical_x = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor2_physical_y = get_arg_val<uint32_t>(argidx++);
-    const auto core_id = get_arg_val<uint32_t>(argidx++);
-    const auto collector_semaphore = get_arg_val<uint32_t>(argidx++);
+    DataflowBuffer cb_r2c_w(dfb::r2c_w);
+    DataflowBuffer cb_s2c_in(dfb::s2c_in);
 
-    // CBs
-    constexpr auto cb_r2c_w_id = tt::CBIndex::c_0;
-    constexpr auto cb_s2c_in_id = tt::CBIndex::c_1;
-    constexpr auto cb_c2w_rdy_id = tt::CBIndex::c_2;
-    constexpr auto cb_w2c_in2_id = tt::CBIndex::c_3;
-    constexpr auto cb_s2c_out_id = tt::CBIndex::c_4;
-    constexpr auto cb_w2c_in3_id = tt::CBIndex::c_5;
-    constexpr auto cb_w2c_in4_id = tt::CBIndex::c_6;
-    constexpr auto cb_w2c_in5_id = tt::CBIndex::c_7;
-    constexpr auto cb_w2c_in6_id = tt::CBIndex::c_8;
-    constexpr auto cb_w2c_in7_id = tt::CBIndex::c_9;
+    // The input shard is resident in L1: hand it to compute whole.
+    cb_s2c_in.reserve_back(num_in_tiles);
+    cb_s2c_in.push_back(num_in_tiles);
 
-    CircularBuffer cb_r2c_w(cb_r2c_w_id);
-
-    // Tile sizes
-    constexpr uint32_t in_tile_size = get_tile_size(cb_s2c_in_id);
-    constexpr uint32_t w_tile_size = get_tile_size(cb_r2c_w_id);
-    constexpr uint32_t out_tile_size = get_tile_size(cb_s2c_out_id);
+    constexpr uint32_t w_tile_size = get_tile_size(dfb::r2c_w);
 
     // NOC Packet size
     constexpr uint32_t noc_packet_size = 8192;
@@ -98,7 +67,7 @@ void kernel_main() {
     constexpr uint32_t w_bytes_per_txn = w_tiles_per_txn * w_tile_size;
 
     // This core reads its own DRAM bank of w, by byte offset into the tensor's region of that bank
-    const auto w_accessor = TensorAccessor(w_args, w_addr);
+    const auto w_accessor = TensorAccessor(tensor::w);
     const BankView w_bank(w_accessor);
 
     const Noc noc;

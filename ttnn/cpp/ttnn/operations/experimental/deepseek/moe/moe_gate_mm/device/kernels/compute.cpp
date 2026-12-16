@@ -12,7 +12,8 @@
 #include "api/compute/matmul.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 #include "bias_bcast_sfpu.h"
 #include "top2_sum_sfpu.h"
@@ -21,56 +22,36 @@
 #include "top8_merge_sfpu.h"
 
 void kernel_main() {
-    constexpr uint32_t layer_id = get_named_compile_time_arg_val("layer_id");
-    constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
-    constexpr uint32_t collector_physical_x = get_named_compile_time_arg_val("collector_physical_x");
-    constexpr uint32_t collector_physical_y = get_named_compile_time_arg_val("collector_physical_y");
-    constexpr uint32_t first_physical_x = get_named_compile_time_arg_val("first_physical_x");
-    constexpr uint32_t first_physical_y = get_named_compile_time_arg_val("first_physical_y");
-    constexpr uint32_t column_id = get_named_compile_time_arg_val("column_id");
+    constexpr uint32_t column_id = get_arg(args::column_id);
+    constexpr uint32_t num_in_tiles = get_arg(args::num_in_tiles);
 
-    // Run-time arguments
-    uint32_t argidx = 0;
-    const auto dram_bank_id = get_arg_val<uint32_t>(argidx++);
-    const auto vchannel = get_arg_val<uint32_t>(argidx++);
-    const auto in_addr = get_arg_val<uint32_t>(argidx++);
-    const auto w_addr = get_arg_val<uint32_t>(argidx++);
-    const auto out_addr = get_arg_val<uint32_t>(argidx++);
-    const auto partial_semaphore = get_arg_val<uint32_t>(argidx++);
-    const auto is_send_core = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor1_physical_x = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor1_physical_y = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor2_physical_x = get_arg_val<uint32_t>(argidx++);
-    const auto neighbor2_physical_y = get_arg_val<uint32_t>(argidx++);
-    const auto core_id = get_arg_val<uint32_t>(argidx++);
-    const auto collector_semaphore = get_arg_val<uint32_t>(argidx++);
+    const uint32_t is_send_core = get_arg(args::is_send_core);
+    const uint32_t core_id = get_arg(args::core_id);
 
-    // CBs
-    constexpr auto cb_r2c_w_id = tt::CBIndex::c_0;
-    constexpr auto cb_s2c_in_id = tt::CBIndex::c_1;
-    constexpr auto cb_c2w_rdy_id = tt::CBIndex::c_2;
-    constexpr auto cb_w2c_in2_id = tt::CBIndex::c_3;
-    constexpr auto cb_s2c_out_id = tt::CBIndex::c_4;
-    constexpr auto cb_w2c_in3_id = tt::CBIndex::c_5;
-    constexpr auto cb_w2c_in4_id = tt::CBIndex::c_6;
-    constexpr auto cb_w2c_in5_id = tt::CBIndex::c_7;
-    constexpr auto cb_w2c_in6_id = tt::CBIndex::c_8;
-    constexpr auto cb_w2c_in7_id = tt::CBIndex::c_9;
+    // Dataflow buffers
+    constexpr uint32_t cb_r2c_w_id = dfb::r2c_w;
+    constexpr uint32_t cb_s2c_in_id = dfb::s2c_in;
+    constexpr uint32_t cb_c2w_rdy_id = dfb::c2w_rdy;
+    constexpr uint32_t cb_w2c_in2_id = dfb::w2c_in2;
+    constexpr uint32_t cb_s2c_out_id = dfb::s2c_out;
+    constexpr uint32_t cb_w2c_in3_id = dfb::w2c_in3;
+    constexpr uint32_t cb_w2c_in4_id = dfb::w2c_in4;
+    constexpr uint32_t cb_w2c_in5_id = dfb::w2c_in5;
+    constexpr uint32_t cb_w2c_in6_id = dfb::w2c_in6;
+    constexpr uint32_t cb_c2w_top8_id = dfb::c2w_top8;
+    constexpr uint32_t cb_c2w_mask_id = dfb::c2w_mask;
 
-    // Aliases
-    constexpr auto cb_w2c_in8_id = tt::CBIndex::c_6;
-
-    CircularBuffer cb_r2c_w(cb_r2c_w_id);
-    CircularBuffer cb_s2c_in(cb_s2c_in_id);
-    CircularBuffer cb_c2w_rdy(cb_c2w_rdy_id);
-    CircularBuffer cb_w2c_in2(cb_w2c_in2_id);
-    CircularBuffer cb_s2c_out(cb_s2c_out_id);
-    CircularBuffer cb_w2c_in3(cb_w2c_in3_id);
-    CircularBuffer cb_w2c_in4(cb_w2c_in4_id);
-    CircularBuffer cb_w2c_in5(cb_w2c_in5_id);
-    CircularBuffer cb_w2c_in6(cb_w2c_in6_id);
-    CircularBuffer cb_w2c_in7(cb_w2c_in7_id);
-    CircularBuffer cb_w2c_in8(cb_w2c_in8_id);
+    DataflowBuffer cb_r2c_w(cb_r2c_w_id);
+    DataflowBuffer cb_s2c_in(cb_s2c_in_id);
+    DataflowBuffer cb_c2w_rdy(cb_c2w_rdy_id);
+    DataflowBuffer cb_w2c_in2(cb_w2c_in2_id);
+    DataflowBuffer cb_s2c_out(cb_s2c_out_id);
+    DataflowBuffer cb_w2c_in3(cb_w2c_in3_id);
+    DataflowBuffer cb_w2c_in4(cb_w2c_in4_id);
+    DataflowBuffer cb_w2c_in5(cb_w2c_in5_id);
+    DataflowBuffer cb_w2c_in6(cb_w2c_in6_id);
+    DataflowBuffer cb_c2w_top8(cb_c2w_top8_id);
+    DataflowBuffer cb_c2w_mask(cb_c2w_mask_id);
 
     // NOC Packet size
     constexpr uint32_t noc_packet_size = 8192;
@@ -109,6 +90,8 @@ void kernel_main() {
 
     // Unpacker A is for weight, so Float16_b
     reconfig_data_format_srca(cb_r2c_w_id);
+
+    cb_s2c_in.wait_front(num_in_tiles);
 
     if (is_send_core) {
         // Initialize matmul: input @ weight -> output
@@ -161,15 +144,16 @@ void kernel_main() {
 
         cb_c2w_rdy.reserve_back(1);
         // Since neighbor1 is farther, we send it first (dst 1)
-        pack_tile</*out_of_order_output=*/true>(1, cb_s2c_out_id, /*output_tile_index=*/0);
+        pack_tile</*out_of_order_output=*/true>(1, cb_c2w_rdy_id, /*output_tile_index=*/0);
         cb_c2w_rdy.push_back(1);
 
         cb_c2w_rdy.reserve_back(1);
-        pack_tile</*out_of_order_output=*/true>(0, cb_s2c_out_id, /*output_tile_index=*/0);
+        pack_tile</*out_of_order_output=*/true>(0, cb_c2w_rdy_id, /*output_tile_index=*/0);
         cb_c2w_rdy.push_back(1);
 
         tile_regs_release();
 
+        cb_s2c_in.pop_front(num_in_tiles);
         return;
     }
 
@@ -219,6 +203,8 @@ void kernel_main() {
             /*rt_dim=*/1,
             /*kt_dim=*/1);
     }
+
+    cb_s2c_in.pop_front(num_in_tiles);
 
     add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w2c_in2_id);
 
@@ -316,13 +302,13 @@ void kernel_main() {
         top8_tile(/*tile_index=*/core_id, /*dst_index=*/0);
 
         cb_w2c_in5.pop_front(1);
-        cb_w2c_in8.reserve_back(1);
+        cb_c2w_top8.reserve_back(1);
 
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, cb_w2c_in8_id);
+        pack_tile(0, cb_c2w_top8_id);
         tile_regs_release();
-        cb_w2c_in8.push_back(1);
+        cb_c2w_top8.push_back(1);
     }
 
     //-------------------------------------------------------------------------
@@ -347,10 +333,10 @@ void kernel_main() {
         // Pack this out for other cores to get the group masks
         tile_regs_commit();
         tile_regs_wait();
-        cb_w2c_in5.reserve_back(1);
-        pack_tile</*out_of_order_output=*/true>(0, cb_w2c_in5_id, /*output_tile_index=*/0);
+        cb_c2w_mask.reserve_back(1);
+        pack_tile</*out_of_order_output=*/true>(0, cb_c2w_mask_id, /*output_tile_index=*/0);
         tile_regs_release();
-        cb_w2c_in5.push_back(1);
+        cb_c2w_mask.push_back(1);
 
         // Get top 8 from adjusted scores, and mask them
         tile_regs_acquire();
@@ -358,10 +344,11 @@ void kernel_main() {
         transpose_tile(cb_s2c_out_id, 0, 0);
         cb_s2c_out.pop_front(1);
 
-        cb_w2c_in5.wait_front(1);
+        // dm1 pops the masks once they are sent; compute only reads them.
+        cb_c2w_mask.wait_front(1);
 
-        copy_init(cb_w2c_in5_id);
-        copy_tile(cb_w2c_in5_id, 0, 2);
+        copy_init(cb_c2w_mask_id);
+        copy_tile(cb_c2w_mask_id, 0, 2);
 
         top8_tile_init();
         top8_tile(/*tile_index=*/core_id, /*dst_index=*/0);
