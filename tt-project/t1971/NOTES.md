@@ -135,3 +135,45 @@ serving it is the `kind == "image"` condition of `stream_two_pass_job` plus the 
   /home/smarton/fasth3/private/t1971-text-stream/ and /home/smarton/fasth3/private/lcm-device-step-cells/.
 - result.json `message` goes to the user's chat verbatim: per-form recipe table, whether the 8.0 s rows were on a
   served recipe (no: the 3 + 2 LCM test split), seconds of the served recipes, per-cell table, text stream answer.
+
+## State 08:36 PST 12-16 (run 7951) — READ THIS FIRST ON A WAKE (newer than the 07:27 block)
+
+Done:
+- Job 1 = blx04 job 067 (08:25:00-08:32:37 PST, exit 0, 457 s; box-hours row added). ltx-rt 02551066d492, ErosMax, 10 s
+  1344x768, chip clock 1350 MHz at both readings, 1-minute host load 20-34 (not clean), 0 cache misses on timed clips,
+  first clip of each block dropped. Rows: `/home/smarton/fasth3/data/t1971/out/j1/{rows,clips}.jsonl`;
+  per arm: `python3 tt-project/t1971/secs1971.py <clips.jsonl> [arm ...]`.
+  | arm | recipe | clip s (3 seeds; es10: 6) | denoise | note |
+  | es10 | 3 small + 1 full Euler, first + last | 5.969 (SD 0.089) | 4.321 | no export |
+  | tsp4 | text, one pass of 4 Euler | 8.705 | 7.326 | export 0.287 apart |
+  | ts31 | text, 3 small + 1 full Euler | 5.639 | 4.239 | 3.07 s less than tsp4 |
+  | fl10-off | 8 + 3 LCM first + last (as served) | 14.416 (SD 0.010) | 12.450 | |
+  | fl10-on | same, MINIMAX_H3_LCM_DEVICE_STEP=1 | 13.651 (SD 0.036) | 11.679 | 0.765 s saved |
+  | fl10b-off | the same cell, second block | 14.406 (SD 0.083) | 12.417 | |
+  | fl10b-on | | 13.634 (SD 0.020) | 11.656 | 0.772 s saved |
+  Steps fl10-off: 0.842, 0.745, 0.751, 0.752, 0.748, 0.759, 0.756, 0.67 small; 2.479, 2.011, 1.934 full; on: 0.77, 0.668 x6,
+  0.654 small; 2.392, 1.928, 1.913 full (small steps give 0.59 s, full steps 0.20 s).
+- Note 'ROWS served recipes seconds' posted about 08:31 PST (text: `/home/smarton/fasth3/data/t1971/tmp/note-secs.txt`);
+  obligation o1030 milestone `measured-seconds-served-recipes` has its receipt. Still due: `ttp obligation progress o1030`
+  at least every 2 h (last: about 08:31 PST).
+- Read kit committed (7d18b9ed6f10): pic1971.py (measure + sheet), pairs1971.py (pair TSV + shifted pictures),
+  stage-pic1971.sh (stage to yyz2-c31u02, run, fetch, delete; ledger #11090 for the staging folder).
+
+Running, detached from run 7951 (logs `tt-project/state/runs/7951/<name>.log`, done: `.rc` beside it):
+- `t1971-read-ts`: text stream pair tsp4 | ts31 -> `/home/smarton/fasth3/data/t1971/read/ts/{rows-ts.jsonl,table-ts.md}`,
+  sheet `/home/smarton/fasth3/private/t1971-text-stream/` (text-s42..44.mp4 + stills).
+- `t1971-read-fl10`: fl10-off | fl10-on -> `/home/smarton/fasth3/data/t1971/read/fl10/`, sheet
+  `/home/smarton/fasth3/private/lcm-device-step-cells/fl10/`.
+- `t1971-score-j1`: device-backend VBench of 12 clips (list `/home/smarton/fasth3/data/t1971/score/list-j1.txt`, logs
+  `score/<arm>-s<seed>.log`, each gets a `VB {json}` line).
+- `t1971-c2`: chain c2 = j2:1 j3:1 j4:2 j5:2 on blx04 (launched 08:34 PST; steps in
+  `/home/smarton/fasth3/data/t1971/chain-steps.log`; outputs `out/j2..j5`).
+
+Next steps, in order:
+1. Text stream note, due 10:00 PST (order o1033): read table-ts.md + rows, VB lines of tsp4/ts31, look at the stills
+   (worst, 8, 24, 120, last), apply the text stream rule above, post `ttp note "ROWS text stream 3+1 ..."` with seconds
+   8.71 s against 5.64 s and the answers (1)-(3) ((2), (3) are in the 07:27 block).
+2. `ROWS lcm cells` note for fl10 (seconds 14.42 -> 13.65 and 14.41 -> 13.63, VBench, background, look, sound, pass/miss).
+3. Per later job (j2..j5): `fasth3-box-hours add`, pairs1971.py per off/on cell, stage-pic1971.sh, fasth3-score --device
+   --list, a `ROWS lcm cells` line, then the final table. fl10b exports (if any) can be a second pair set of fl10.
+4. result.json in the run folder of the run that ends the task.
