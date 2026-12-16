@@ -1,0 +1,48 @@
+diff --git a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+index 9c0400d0f722..03390f3c3599 100644
+--- a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
++++ b/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py
+@@ -4805,8 +4805,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
+         if steps is None:
+             request = (self._lowres_weights(), num_latent_frames, latent_height, latent_width, total)
+             steps, scale = LOWRES_DEFAULTS.get(request, (0, None))
+-            if LOWRES_SCALE_ENV in os.environ:
+-                self._log(f"{LOWRES_SCALE_ENV} is ignored: it applies only with {LOWRES_STEPS_ENV}")
+         else:
+             steps, scale = int(steps), os.environ.get(LOWRES_SCALE_ENV, "1/2")
+         if steps <= 0:
+@@ -4855,8 +4853,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
+     ) -> tuple[int, int, int] | str | None:
+         """`_lowres_stage` for this request's rows: a stage does not run on condition rows that have no low-res form
+         (a `ref2va` request with no `lowres_job`, a frame job that did not ask for the stage itself), and that is
+-        its reason then."""
++        its reason then. The request's one log line of a `MINIMAX_H3_LOWRES_SCALE` set with no
++        `MINIMAX_H3_LOWRES_STEPS` is written here."""
+         stage = self._lowres_stage(total, num_latent_frames, latent_height, latent_width)
++        if LOWRES_SCALE_ENV in os.environ and LOWRES_STEPS_ENV not in os.environ:
++            self._log(f"{LOWRES_SCALE_ENV} is ignored: it applies only with {LOWRES_STEPS_ENV}")
+         no_form = lowres_job is None and (
+             layout.num_condition_audio_rows or (layout.num_condition_video_rows and lowres_condition_rows is None)
+         )
+diff --git a/models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py b/models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py
+index e23223ab5636..d332d066b276 100644
+--- a/models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py
++++ b/models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py
+@@ -951,6 +951,17 @@ def test_the_request_noise_is_drawn_on_the_host_while_the_prompt_is_encoded(monk
+     assert torch.equal(lowres[2]["audio"][voice_rows:], audio)
+ 
+ 
++@pytest.mark.parametrize("form", ["text", "first"])
++def test_a_request_logs_a_lowres_scale_with_no_steps_once(monkeypatch, form):
++    """`MINIMAX_H3_LOWRES_SCALE` does nothing without `MINIMAX_H3_LOWRES_STEPS`, and the request's log says so in one
++    line: a text request, which asks for its stage ahead of the prompt encode as well, does not say it twice."""
++    log = []
++    _frame_request(monkeypatch, {LOWRES_SCALE_ENV: "2/3"}, log=log, text=form == "text")
++
++    ignored = f"{LOWRES_SCALE_ENV} is ignored: it applies only with {LOWRES_STEPS_ENV}"
++    assert [line for line in log if "is ignored" in line] == [ignored]
++
++
+ def _refine_draws(monkeypatch) -> list:
+     """The refine-noise draws of the requests that follow: the latent shape each one asked for."""
+     draws, draw = [], MiniMaxH3Pipeline._refine_noise
