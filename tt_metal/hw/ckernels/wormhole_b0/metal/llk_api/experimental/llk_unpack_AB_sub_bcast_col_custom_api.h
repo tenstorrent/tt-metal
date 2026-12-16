@@ -41,10 +41,10 @@ inline void llk_unpack_AB_sub_bcast_col_custom(
     const std::uint32_t offset_address_b = get_local_cb_interface(operandB_id).fifo_page_size * tile_index_b;
     const std::uint32_t address_b = base_address_b + offset_address_b;
 
-    _llk_unpack_AB_sub_bcast_col_custom_(
-        address_a,
-        address_b,
-        ct_dim,
-        get_local_cb_interface(operandA_id).fifo_page_size,
-        unpack_src_format[operandA_id]);
+    if (IS_BFP_FORMAT(unpack_src_format[operandA_id])) {
+        _llk_unpack_AB_sub_bcast_col_custom_<true>(
+            address_a, address_b, ct_dim, get_local_cb_interface(operandA_id).fifo_page_size);
+    } else {
+        _llk_unpack_AB_sub_bcast_col_custom_<false>(address_a, address_b, ct_dim);
+    }
 }

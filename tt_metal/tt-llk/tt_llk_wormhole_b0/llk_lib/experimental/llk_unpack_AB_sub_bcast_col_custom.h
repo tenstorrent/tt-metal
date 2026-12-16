@@ -35,19 +35,19 @@ inline void _llk_unpack_AB_sub_bcast_col_init_custom_(const ckernel::TensorShape
 }
 
 // Custom blocked unpack: one SrcB tile + ct_dim SrcA tiles.
+// @tparam is_block_float_a Whether SrcA is a block float format. Then tile i is read from
+//         address_a + i * tile_size_a: stepping the W counter only advances the datum index within
+//         the data section, while each block float tile in L1 starts with its own exponent section.
+//         Other formats step the W counter, which is cheaper.
 // @param address_a L1 address of the first SrcA tile; the ct_dim SrcA tiles are contiguous.
 // @param address_b L1 address of the SrcB tile.
 // @param ct_dim Number of SrcA tiles.
-// @param tile_size_a Size of one SrcA tile in L1, in 16-byte words. Used only for a block float SrcA.
-// @param src_format_a L1 format of SrcA. For a block float format, tile i is read from
-//        address_a + i * tile_size_a: stepping the W counter only advances the datum index within the
-//        data section, while each block float tile in L1 starts with its own exponent section.
-//        Other formats step the W counter, which is cheaper.
+// @param tile_size_a Size of one SrcA tile in L1, in 16-byte words. Used only when is_block_float_a.
+template <bool is_block_float_a>
 inline void _llk_unpack_AB_sub_bcast_col_custom_(
-    const std::uint32_t address_a, const std::uint32_t address_b, const std::uint32_t ct_dim, const std::uint32_t tile_size_a, const std::uint32_t src_format_a)
+    const std::uint32_t address_a, const std::uint32_t address_b, const std::uint32_t ct_dim = 1, const std::uint32_t tile_size_a = 0)
 {
-    const bool step_address_a = ct_dim > 1 && IS_BFP_FORMAT(src_format_a);
-    LLK_ASSERT(!step_address_a || (tile_size_a > 0 && tile_size_a <= 0xffff), "SrcA tile size must fit the address-step register");
+    LLK_ASSERT(!is_block_float_a || ct_dim == 1 || (tile_size_a > 0 && tile_size_a <= 0xffff), "SrcA tile size must fit the address-step register");
 
     // Start from a clean A/B tile index for each blocked sub call.
     TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
@@ -63,14 +63,19 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(
     TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 
     // SrcA base address register of the context this call programmed.
-    const std::uint32_t base_address_a_reg = (0 == unp_cfg_context) ? THCON_SEC0_REG3_Base_address_ADDR32 : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
-    if (step_address_a)
+    [[maybe_unused]] const std::uint32_t base_address_a_reg = !is_block_float_a        ? 0
+                                                              : (0 == unp_cfg_context) ? THCON_SEC0_REG3_Base_address_ADDR32
+                                                                                       : THCON_SEC0_REG3_Base_cntx1_address_ADDR32;
+    if constexpr (is_block_float_a)
     {
-        // TMP0 holds the current SrcA tile address, TMP1 the step to the next tile.
-        TT_SETDMAREG(0 /*Payload_SigSelSize*/, LOWER_HALFWORD(address_a), 0 /*SetSignalsMode*/, LO_16(p_gpr_unpack::TMP0));
-        TT_SETDMAREG(0 /*Payload_SigSelSize*/, UPPER_HALFWORD(address_a), 0 /*SetSignalsMode*/, HI_16(p_gpr_unpack::TMP0));
-        TT_SETDMAREG(0 /*Payload_SigSelSize*/, LOWER_HALFWORD(tile_size_a), 0 /*SetSignalsMode*/, LO_16(p_gpr_unpack::TMP1));
-        TT_SETDMAREG(0 /*Payload_SigSelSize*/, 0, 0 /*SetSignalsMode*/, HI_16(p_gpr_unpack::TMP1));
+        if (ct_dim > 1)
+        {
+            // TMP0 holds the current SrcA tile address, TMP1 the step to the next tile.
+            TT_SETDMAREG(0 /*Payload_SigSelSize*/, LOWER_HALFWORD(address_a), 0 /*SetSignalsMode*/, LO_16(p_gpr_unpack::TMP0));
+            TT_SETDMAREG(0 /*Payload_SigSelSize*/, UPPER_HALFWORD(address_a), 0 /*SetSignalsMode*/, HI_16(p_gpr_unpack::TMP0));
+            TT_SETDMAREG(0 /*Payload_SigSelSize*/, LOWER_HALFWORD(tile_size_a), 0 /*SetSignalsMode*/, LO_16(p_gpr_unpack::TMP1));
+            TT_SETDMAREG(0 /*Payload_SigSelSize*/, 0, 0 /*SetSignalsMode*/, HI_16(p_gpr_unpack::TMP1));
+        }
     }
 
     constexpr std::uint8_t ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0 = 0b00'00'00'00;
@@ -80,15 +85,19 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(
 
     for (std::uint32_t tile = 0; tile < ct_dim; tile++)
     {
-        if (step_address_a && tile > 0)
+        if constexpr (is_block_float_a)
         {
-            // Point the SrcA base address at the next tile.
-            TTI_ADDDMAREG(0 /*OpBisConst*/, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP1);
-            TT_REG2FLOP(1 /*SizeSel*/, 0 /*TargetSel*/, 0 /*ByteOffset*/, 0 /*ContextId_2*/, base_address_a_reg - THCON_CFGREG_BASE_ADDR32, p_gpr_unpack::TMP0);
-            TTI_NOP;
+            if (tile > 0)
+            {
+                // Point the SrcA base address at the next tile.
+                TTI_ADDDMAREG(0 /*OpBisConst*/, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP1);
+                TT_REG2FLOP(
+                    1 /*SizeSel*/, 0 /*TargetSel*/, 0 /*ByteOffset*/, 0 /*ContextId_2*/, base_address_a_reg - THCON_CFGREG_BASE_ADDR32, p_gpr_unpack::TMP0);
+                TTI_NOP;
+            }
         }
         TTI_UNPACR(p_srcs::SrcA, ADDRMOD_CH1Y_0_CH1Z_0_CH0Y_0_CH0Z_0, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        if (!step_address_a)
+        if constexpr (!is_block_float_a)
         {
             TTI_INCADCZW(p_setadc::UNP_A, 0, 0, 1, 0);
         }

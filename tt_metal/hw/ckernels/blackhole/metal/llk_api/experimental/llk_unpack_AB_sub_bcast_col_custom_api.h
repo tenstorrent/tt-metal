@@ -44,10 +44,10 @@ inline void llk_unpack_AB_sub_bcast_col_custom(
     LLK_ASSERT(cb_access_within_bounds(operandA_id, tile_index_a, ct_dim), "Indexed tile read exceeds CB boundary");
     LLK_ASSERT(cb_access_within_bounds(operandB_id, tile_index_b, 1), "Indexed tile read exceeds CB boundary");
 
-    _llk_unpack_AB_sub_bcast_col_custom_(
-        address_a,
-        address_b,
-        ct_dim,
-        get_local_cb_interface(operandA_id).fifo_page_size,
-        unpack_src_format[operandA_id]);
+    if (IS_BFP_FORMAT(unpack_src_format[operandA_id])) {
+        _llk_unpack_AB_sub_bcast_col_custom_<true>(
+            address_a, address_b, ct_dim, get_local_cb_interface(operandA_id).fifo_page_size);
+    } else {
+        _llk_unpack_AB_sub_bcast_col_custom_<false>(address_a, address_b, ct_dim);
+    }
 }
