@@ -76,6 +76,8 @@ def main():
                 before, after = ws, []
             ex = before + after
             tail = r["tag"].split("-", 1)[1]  # e.g. short-f8-s43
+            if not (Path(wavd) / f"{tail}.npy").exists():
+                continue  # no track kept for this row's kind in this folder
             x = np.load(str(Path(wavd) / f"{tail}.npy"), allow_pickle=False).astype(np.float64)
             x = x.mean(axis=0) if x.ndim == 2 else x
             o = {"file": label, "tag": r["tag"], "prompt": r["prompt"], "seed": r["seed"], "fwd": r["fwd"], "words": r["words"],

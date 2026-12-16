@@ -1,0 +1,31 @@
+ROWS card file 3 + 1 Euler and hybrid voice twins 12-16 08:55 PST (task #1966; blx04 broker job 065 (job R), tree c43101b15110, 10 s 1344x768, seeds as named, same noise per seed)
+Luma lines are read on raw clips; the serving host corrects them for users.
+No serving change was made and nothing was pushed; these are rows.
+
+Recipes and who gets them:
+- 3 small + 1 full Euler, plain first + last pictures: this is what users get for quality 'fast' with pictures (the hybrid file, commit 998618dae9). Users do NOT get the card's file in any recipe yet; its 3 + 1 row is a read of the option only.
+- 4 forwards one pass, voice B + first + last, hybrid file (the twins below): this is what users get for voice + reference jobs and for quality high.
+- The promised "job R rows follow" in the sulphur note (8ffea686ac2d5764, "a serving plan to propose, not to deploy") are these.
+
+Plain 3 + 1 Euler, seeds 46 / 43 (long prompt), card file against hybrid:
+- Line spoken in full: card 11 words / 24 words (s46 / s43; s43 adds 13 extra words after the line), hybrid 11 / 11 (extra words 0 / 0). Card extras echo no reference-sample word (no voice B here).
+- Luma fit at frames 0 / 8 / 24 / 120 / last: card s46 -5.1 / -4.6 / -5.0 / -5.0 / -4.8, s43 -5.2 / -4.8 / -5.2 / -5.8 / -5.1 (flat, no dip). Hybrid s46 -7.2 / -6.1 / -6.5 / -6.3 / -6.1 (flat), s43 -6.1 / -4.8 / -6.5 / -32.1 / -5.0 (background repaint around frame 120, back at the last frame).
+- Ghost (second face): no on 4 of 4, read on the opened frames 24 / 120 / last.
+- Still-pixel flicker (h3): card 0.22 / 0.20, hybrid 0.26 / 0.34. Background swim, card against hybrid: ratio 0.91 / 0.88 (card steadier).
+- Hair / edge detail at frame 24 (share of the picture's): card 1.40 / 1.39 and 1.07 / 1.06, hybrid 1.25 / 1.27 and 0.97 / 1.04. Last frame against last picture, PSNR: card 33.2 / 32.8, hybrid 31.6 / 32.9.
+- Loudness LUFS (peak dBFS): card -16.45 (-0.19) / -16.46 (0.0), hybrid -17.58 (-0.36) / -16.76 (-1.51).
+
+Hybrid voice twins, voice B + first + last, 4 forwards one pass, LONG prompt, seeds 42 / 45 / 47 (the card's rows are in ROWS card file voice 2):
+- Voice B on the whole spoken span (gate 0.30): hybrid 0.349 / 0.327 / 0.269, card 0.623 / 0.535 / 0.571. Reach 0.30: hybrid 2 of 3, card 3 of 3. On the line alone: hybrid 0.270 / 0.254 / 0.269 (0 of 3), card 0.580 / 0.535 / 0.494 (3 of 3). Wrong voice A: -0.03 to 0.05.
+- Line spoken in full 3 of 3. Extra words: hybrid 9 / 11 / 0, card 10 / 0 / 9. Words of the reference sample among the extras (the extra-words reader, one Whisper model, any word of the sample): hybrid 1 / 1 / 0, card 2 / 0 / 0.
+- Loudness LUFS (peak dBFS), hybrid beside card, same seeds and prompt: -19.18 (-1.41) / -19.56 (-1.50) / -18.41 (-1.07) against -20.3 (-1.4) / -19.0 (-2.1) / -19.5 (-1.1). The two files are about as loud on the long prompt (hybrid 0.5 dB louder on average). The loudness gap seen on the card's short prompt (-22.1 / -22.5 / -21.6) has no hybrid short-prompt twin: those were not rendered in job R, so that comparison is open.
+- Luma fit at frames 0 / 8 / 24 / 120 / last: hybrid s42 -6.7 / -5.8 / -6.0 / -6.8 / -6.7 (flat); s45 -6.4 / -5.4 / -7.1 / -24.8 / -6.2 (dip, background repaint); s47 -6.3 / -9.3 / -21.3 / -28.3 / -5.9 (dip, repaint). Card: s42 / s45 flat at -4 to -5, s47 -5.5 / -25.6 / -26.0 / -26.5 / -4.5 (room repainted from frame 8).
+- Ghost: no on 6 of 6 (hybrid and card). Flicker h3: hybrid 0.26 / 0.35 / 0.31, card 0.22 / 0.21 / 0.41. Last-frame PSNR: hybrid 30.7 / 31.3 / 31.7, card 32.7 / 32.4 / 33.7.
+
+Counts over every seed read, 4 forwards one pass (dip or repaint, not ghost faces):
+- Plain: card 1 of 6 at 4 forwards (s46 ghost, dip); at 3 + 1 Euler 0 of 2. Hybrid 1 of 6 at 4 forwards (s47); at 3 + 1 Euler 1 of 2 (s43).
+- Voice, long prompt: card 1 of 6 (s47); hybrid 4 of 6 (s43, s44, s45, s47). Voice, short prompt: card 0 of 6; hybrid 0 of 3 (seeds 43 / 46 / 44, the only short twins).
+- Content words of voice B's sample (hay, fever, heart, trouble, caused, falling, love, grass, widow): not counted under medium / base / tiny for the three hybrid twins in this job; the counts in ROWS card file voice 2 stand unchanged. The one hit I saw in the twins' extra text is 'love' (s45).
+
+What it means, in numbers only: on the long prompt the card's file holds voice B at 0.54-0.62 on the span on 3 of 3 seeds where the hybrid reaches 0.30 on 2 of 3 and never on the line alone; the hybrid twins dip on 2 of 3 seeds here. 3 seeds is a read, not a verdict; no short-prompt hybrid twin exists at these seeds.
+[Authored by AI]
