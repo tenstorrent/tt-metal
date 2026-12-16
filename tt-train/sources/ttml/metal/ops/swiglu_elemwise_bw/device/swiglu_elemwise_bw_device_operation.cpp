@@ -19,6 +19,9 @@ void SwigluElemwiseBwDeviceOperation::validate_on_program_cache_miss(
     check_device_tensor(tensor_args.linear1, "SwigluElemwiseBw", "linear1");
     check_device_tensor(tensor_args.gate, "SwigluElemwiseBw", "gate");
     check_device_tensor(tensor_args.dL_dprod, "SwigluElemwiseBw", "dL_dprod");
+    check_default_tiles(tensor_args.linear1, "SwigluElemwiseBw", "linear1");
+    check_default_tiles(tensor_args.gate, "SwigluElemwiseBw", "gate");
+    check_default_tiles(tensor_args.dL_dprod, "SwigluElemwiseBw", "dL_dprod");
 
     const auto& expected_logical_shape = tensor_args.linear1.logical_shape();
     const auto& expected_padded_shape = tensor_args.linear1.padded_shape();
@@ -46,6 +49,8 @@ void SwigluElemwiseBwDeviceOperation::validate_on_program_cache_miss(
     if (tensor_args.preallocated_dL_dlinear1.has_value()) {
         check_device_tensor(
             tensor_args.preallocated_dL_dlinear1.value(), "SwigluElemwiseBw", "preallocated_dL_dlinear1");
+        check_default_tiles(
+            tensor_args.preallocated_dL_dlinear1.value(), "SwigluElemwiseBw", "preallocated_dL_dlinear1");
         check_same_device(
             tensor_args.preallocated_dL_dlinear1.value(),
             tensor_args.linear1,
@@ -66,6 +71,7 @@ void SwigluElemwiseBwDeviceOperation::validate_on_program_cache_miss(
     }
     if (tensor_args.preallocated_dL_dgate.has_value()) {
         check_device_tensor(tensor_args.preallocated_dL_dgate.value(), "SwigluElemwiseBw", "preallocated_dL_dgate");
+        check_default_tiles(tensor_args.preallocated_dL_dgate.value(), "SwigluElemwiseBw", "preallocated_dL_dgate");
         check_same_device(
             tensor_args.preallocated_dL_dgate.value(),
             tensor_args.linear1,

@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -35,7 +34,7 @@ inline GluActivation glu_activation_from_name(const std::string_view name, const
 }
 
 // Fails unless the swigluoai kernels take these constants: alpha in [kSwigluOaiMinAlpha, kSwigluOaiMaxAlpha] and a
-// positive, finite limit. `op` names the caller in the message.
+// positive limit of at most kSwigluOaiMaxLimit. `op` names the caller in the message.
 inline void check_swigluoai_constants(const float alpha, const float limit, const std::string_view op) {
     TT_FATAL(
         alpha >= kSwigluOaiMinAlpha && alpha <= kSwigluOaiMaxAlpha,
@@ -44,7 +43,12 @@ inline void check_swigluoai_constants(const float alpha, const float limit, cons
         kSwigluOaiMinAlpha,
         kSwigluOaiMaxAlpha,
         alpha);
-    TT_FATAL(std::isfinite(limit) && limit > 0.0F, "{}: limit must be positive. Got: {}", op, limit);
+    TT_FATAL(
+        limit > 0.0F && limit <= kSwigluOaiMaxLimit,
+        "{}: limit must be positive and at most {}. Got: {}",
+        op,
+        kSwigluOaiMaxLimit,
+        limit);
 }
 
 }  // namespace ttml::metal

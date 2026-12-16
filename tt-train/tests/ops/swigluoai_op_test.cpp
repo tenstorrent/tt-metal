@@ -46,6 +46,7 @@ using ttml::test_utils::device_with_empty_program_cache;
 using ttml::test_utils::expect_each_within_bf16_ulp;
 using ttml::test_utils::expect_new_buffers;
 using ttml::test_utils::expect_unchanged;
+using ttml::test_utils::filled_on_device_in_tiles;
 using ttml::test_utils::two_core_group_rows_shape;
 using ttml::test_utils::zeros_on_device;
 
@@ -609,7 +610,9 @@ TEST_F(SwigluOaiOpTest, RejectsConstantsOutsideTheirRange) {
             ThrowsMessage<std::runtime_error>(HasSubstr("alpha must be in")))
             << "backward, alpha " << alpha;
     }
-    for (const float limit : {0.0F, -1.0F, kFloatInf, kFloatNaN}) {
+    const std::vector<float> bad_limits = {
+        0.0F, -1.0F, std::nextafter(ttml::metal::kSwigluOaiMaxLimit, kFloatInf), 8192.0F, kFloatInf, kFloatNaN};
+    for (const float limit : bad_limits) {
         EXPECT_THAT(
             [&] { (void)ttml::metal::swigluoai_elemwise_fw(tensor, tensor, 1.702F, limit); },
             ThrowsMessage<std::runtime_error>(HasSubstr("limit must be positive")))
@@ -656,6 +659,85 @@ TEST_F(SwigluOaiOpTest, NIGHTLY_AlphaRangeEndsAndALimitThatIsNotBf16) {
         EXPECT_EQ(mismatches, 0U) << "alpha " << c.alpha << ", limit " << c.limit << ": results beyond " << kMaxUlp
                                   << " bf16 ULP or of the wrong class" << first_mismatches.str();
     }
+}
+
+// The largest limit next to the largest dL/dh, at the alpha whose switch to the 2^64-scaled products comes earliest
+// (just above 64 / 9, at gate -8): the scaled gradient is closest to the top of fp32 here and must not overflow.
+// gate runs across the switch, up sits at and inside both limits.
+TEST_F(SwigluOaiOpTest, LargestLimitWithTheLargestGradient) {
+    using namespace ttml;
+    const Constants c{.alpha = 7.125F, .limit = metal::kSwigluOaiMaxLimit};
+    const std::vector<float> gates = {-7.5F, -7.9375F, -8.0F, -8.5F, -9.0F, -12.0F, -16.0F, 2.0F};
+    const std::vector<float> ups = {c.limit, 1020.0F, -c.limit, 1.0F};
+    const std::vector<float> dhs = {kBf16Max, -kBf16Max, 1.0F, kSmallestNormal};
+    const std::vector<std::size_t> shape = {1U, 1U, 32U, 32U};
+    xt::xarray<float> gate = xt::zeros<float>(shape);
+    xt::xarray<float> up = xt::zeros<float>(shape);
+    xt::xarray<float> dh = xt::zeros<float>(shape);
+    for (size_t i = 0; i < gate.size(); ++i) {
+        gate.data()[i] = gates[i % gates.size()];
+        up.data()[i] = ups[(i / gates.size()) % ups.size()];
+        dh.data()[i] = dhs[(i / (gates.size() * ups.size())) % dhs.size()];
+    }
+    auto* device = &autograd::ctx().get_device();
+    const auto gate_tt = core::from_xtensor(gate, device);
+    const auto up_tt = core::from_xtensor(up, device);
+    const auto dh_tt = core::from_xtensor(dh, device);
+    ASSERT_TRUE(core::to_xtensor(gate_tt) == gate) << "the gates must be bf16 values";
+    ASSERT_TRUE(core::to_xtensor(up_tt) == up) << "the up values must be bf16 values";
+
+    const auto h = core::to_vector(metal::swigluoai_elemwise_fw(gate_tt, up_tt, c.alpha, c.limit));
+    const auto grads = metal::swiglu_elemwise_bw(gate_tt, up_tt, dh_tt, swigluoai(c));
+    const auto dgate = core::to_vector(grads.dL_dlinear1);
+    const auto dup = core::to_vector(grads.dL_dgate);
+    const auto dh_stored = core::to_vector(dh_tt);
+    ASSERT_EQ(h.size(), gate.size());
+
+    size_t mismatches = 0;
+    size_t large = 0;
+    std::ostringstream first_mismatches;
+    for (size_t i = 0; i < h.size(); ++i) {
+        const double g = gate.data()[i];
+        const double u = up.data()[i];
+        const double d = dh_stored[i];
+        const double expected_h = forward_reference(g, u, c);
+        const auto expected = backward_reference(g, u, d, c);
+        large += std::isfinite(expected.dgate) && std::abs(expected.dgate) > 1.0e18 ? 1U : 0U;
+        const bool ok = matches(h[i], expected_h) && matches(dgate[i], expected.dgate) && matches(dup[i], expected.dup);
+        if (!ok && mismatches++ < 8U) {
+            first_mismatches << "\n  gate " << g << ", up " << u << ", dL/dh " << d << ": h " << h[i] << " (expected "
+                             << expected_h << "), dgate " << dgate[i] << " (expected " << expected.dgate << "), dup "
+                             << dup[i] << " (expected " << expected.dup << ")";
+        }
+    }
+    EXPECT_GT(large, 0U) << "the case must reach a large finite gate gradient";
+    EXPECT_EQ(mismatches, 0U) << "results beyond " << kMaxUlp << " bf16 ULP or of the wrong class"
+                              << first_mismatches.str();
+}
+
+// A tensor in 16x32 tiles has the padded shape of one in 32x32 tiles and twice the tile rows: the factories count
+// rows in the tensor's own tiles and everything else in 32x32 ones.
+TEST_F(SwigluOaiOpTest, RejectsTilesOtherThan32x32) {
+    const std::vector<uint32_t> shape = {1U, 1U, 32U, 32U};
+    const auto narrow = filled_on_device_in_tiles(shape, 0.5F, {16U, 32U});
+    const auto regular = zeros_on_device(shape);
+    const auto throws = [](const std::string& name) {
+        return ThrowsMessage<std::runtime_error>(HasSubstr(name + " tiles must be 32x32, got 16x32"));
+    };
+    EXPECT_THAT([&] { (void)ttml::metal::swigluoai_elemwise_fw(narrow, regular); }, throws("gate"));
+    EXPECT_THAT([&] { (void)ttml::metal::swigluoai_elemwise_fw(regular, narrow); }, throws("up"));
+    EXPECT_THAT(
+        [&] { (void)ttml::metal::swigluoai_elemwise_fw(regular, regular, 1.702F, 7.0F, narrow); },
+        throws("preallocated_output"));
+    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(narrow, regular, regular); }, throws("linear1"));
+    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(regular, narrow, regular); }, throws("gate"));
+    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(regular, regular, narrow); }, throws("dL_dprod"));
+    EXPECT_THAT(
+        [&] { (void)ttml::metal::swiglu_elemwise_bw(regular, regular, regular, {}, narrow); },
+        throws("preallocated_dL_dlinear1"));
+    EXPECT_THAT(
+        [&] { (void)ttml::metal::swiglu_elemwise_bw(regular, regular, regular, {}, std::nullopt, narrow); },
+        throws("preallocated_dL_dgate"));
 }
 
 TEST(GluActivationTest, FromNameTakesTheConstantsForSwigluOaiOnly) {

@@ -22,14 +22,17 @@ void SwigluoaiElemwiseFwDeviceOperation::validate_on_program_cache_miss(
     const auto& gate = tensor_args.gate;
     const auto& up = tensor_args.up;
     check_device_tensor(gate, kOp, "gate");
+    check_default_tiles(gate, kOp, "gate");
     check_tile_padding(gate, kOp, "gate");
     check_device_tensor(up, kOp, "up");
+    check_default_tiles(up, kOp, "up");
     check_same_device(up, gate, kOp, "up", "gate");
     check_shape(up, kOp, "up", gate.logical_shape());
 
     if (tensor_args.preallocated_output.has_value()) {
         const auto& out = *tensor_args.preallocated_output;
         check_device_tensor(out, kOp, "preallocated_output");
+        check_default_tiles(out, kOp, "preallocated_output");
         check_same_device(out, gate, kOp, "preallocated_output", "gate");
         check_shape(out, kOp, "preallocated_output", gate.logical_shape());
     }

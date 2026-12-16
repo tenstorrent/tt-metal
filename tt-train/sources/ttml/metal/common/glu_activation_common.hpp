@@ -28,6 +28,12 @@ inline constexpr float kSwigluOaiDefaultLimit = 7.0F;
 inline constexpr float kSwigluOaiMinAlpha = 0.00390625F;  // 2^-8
 inline constexpr float kSwigluOaiMaxAlpha = 8.0F;
 
+// The largest limit swigluoai's SFPU routines take. At the switch gate the gradient routine forms
+// (up + 1) * a'(g) * dL/dh at 2^64 times its value, with up + 1 as large as limit + 1. For dL/dh at the top of BF16
+// that product stays in fp32 while (limit + 1) * (t - 1) * exp(-t) * 2^64 < 1, t = alpha * |switch gate|. Over the
+// alpha range t is smallest just above alpha = 64 / 9 (56.9), which allows limit + 1 up to about 4,900.
+inline constexpr float kSwigluOaiMaxLimit = 1024.0F;
+
 // alpha and limit as swigluoai's SFPU routines read them, from the bit patterns of two fp32 values that reach a
 // compute kernel as compile-time arguments.
 template <uint32_t alpha_bits, uint32_t limit_bits>

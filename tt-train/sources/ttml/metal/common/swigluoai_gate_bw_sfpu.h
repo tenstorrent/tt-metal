@@ -14,8 +14,8 @@
 // evaluated in fp32 registers and rounded to BF16 once.
 //
 // `Constants` gives the activation's two numbers as `static constexpr float alpha` (in [kSwigluOaiMinAlpha,
-// kSwigluOaiMaxAlpha], see glu_activation_common.hpp) and `static constexpr float limit` (positive; the bounds on
-// up + 1 in the comments below are those of a BF16 limit).
+// kSwigluOaiMaxAlpha], see glu_activation_common.hpp) and `static constexpr float limit` (positive, at most
+// kSwigluOaiMaxLimit; the bounds on up + 1 in the comments below are those of a BF16 limit).
 //
 // Where alpha * gate is below -131.75, exp(alpha * gate) * 2^64 is below the smallest normal and both gradients are
 // zero, as in swiglu_gate_bw_sfpu.h for gate below -131.75.
@@ -51,6 +51,9 @@ inline void calculate_swigluoai_gate_bw() {
     static_assert(
         Constants::alpha >= kSwigluOaiMinAlpha && Constants::alpha <= kSwigluOaiMaxAlpha,
         "swigluoai: alpha is outside the range the routine's 2^64-scaled products are built for");
+    static_assert(
+        Constants::limit > 0.0f && Constants::limit <= kSwigluOaiMaxLimit,
+        "swigluoai: limit is outside the range the routine's 2^64-scaled products are built for");
     constexpr int kTile = 32;  // SFPU rows per 32x32 tile
     constexpr float limit = Constants::limit;
     constexpr float alpha = Constants::alpha;
