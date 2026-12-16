@@ -45,7 +45,7 @@ AUDIO_FRAMES = 250  # 10 s at 25 latent frames per second
 
 
 # The whole run in one process: l1_small as small as the text encoder's conv1d allows (the full-size refiner's K pieces
-# need the rest of L1).
+# need the rest of L1); no trace region (the pipeline runs untraced), its DRAM goes to the models.
 MESH_PRODUCTION = pytest.mark.parametrize(
     ("mesh_device", "device_params"),
     [
@@ -53,7 +53,7 @@ MESH_PRODUCTION = pytest.mark.parametrize(
             (4, 8),
             {
                 **ring_params_8k_req_exact_devices,
-                "trace_region_size": 640_000_000,
+                "trace_region_size": 0,
                 "l1_small_size": GDN_CONV1D_L1_SMALL_SIZE,
             },
             id="4x8",
@@ -212,7 +212,7 @@ def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
                          refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"), low_precision=low_precision)  # fmt: skip
-    counts = count_stage_programs(pipe, mesh_device)
+    counts = count_stage_programs(pipe, mesh_device, dram=True)
     for clip, prompt in enumerate((PROMPT, PROMPT2), 1):
         pipe.timings = {}
         result = pipe(prompt, seed=SEED)

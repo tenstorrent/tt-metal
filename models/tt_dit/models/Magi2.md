@@ -64,8 +64,9 @@ pytest models/tt_dit/tests/models/magi2/test_performance_magi2.py::test_pipeline
 The test makes two clips with different prompts in one process and checks their CLIP scores; the second clip's
 `FULL RUN ... clip 2` log line gives the steady-state times.
 
-From Python, with a 4x8 mesh opened with `FABRIC_1D_RING` (8 KB fabric packets), `trace_region_size=640_000_000`
-and `l1_small_size=24576` (the device parameters of `test_pipeline_full_size`):
+From Python, with a 4x8 mesh opened with `FABRIC_1D_RING` (8 KB fabric packets), `trace_region_size=0`
+(the pipeline runs untraced by default; `trace=True` needs a trace region, e.g. 640_000_000) and `l1_small_size=24576`
+(the device parameters of `test_pipeline_full_size`):
 
 ```python
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import Magi2Pipeline

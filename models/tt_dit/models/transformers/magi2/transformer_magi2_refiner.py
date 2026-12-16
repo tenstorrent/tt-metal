@@ -169,12 +169,49 @@ def _gate(lin: MagiLinear, xn: ttnn.Tensor) -> ttnn.Tensor:
     return out
 
 
-def _row_parallel(lin: MagiLinear, x: ttnn.Tensor, seq: RefinerSequence) -> ttnn.Tensor:
-    """The residual's columns [1, 1, R, 4096 / tp] bf16 of a row-parallel linear of x [1, 1, R, K / tp]."""
+def _rows(x: ttnn.Tensor, a: int, b: int) -> ttnn.Tensor:
+    return ttnn.slice(x, [0, 0, a, 0], [1, 1, b, x.shape[-1]])
+
+
+def _row_chunks(seq: RefinerSequence, rows: int, num_modality: int):
+    """The chunks of a shard's rows the linears run on, one per TP part (16,384 rows at full size: a [chunk, 4096]
+    bf16 temporary is 128 MB): (start, end, the chunk's modality masks (multi-modality layers), its text row ranges
+    from its start)."""
+    step = rows // seq.layout.tp
+    for a in range(0, rows, step):
+        b = a + step
+        masks = [_rows(m, a, b) for m in list(seq.head_masks)[:num_modality]] if num_modality > 1 else None
+        trows = [(s - a, e - a) for s, e in seq.text_rows if a <= s < b]
+        assert all(e <= step for _, e in trows), (a, b, trows)
+        yield a, b, masks, trows
+        for m in masks or []:
+            ttnn.deallocate(m)
+
+
+def _cat_rows(parts: list[ttnn.Tensor]) -> ttnn.Tensor:
+    if len(parts) == 1:
+        return parts[0]
+    out = ttnn.concat(parts, dim=2)
+    for t in parts:
+        ttnn.deallocate(t)
+    return out
+
+
+def _col_parallel_input(lay: MeshLayout, xn: ttnn.Tensor, a: int, b: int) -> ttnn.Tensor:
+    """Rows a .. b of xn [1, 1, R, 4096 / tp] with all 4096 columns (gathered over TP)."""
+    xs = _rows(xn, a, b)
+    x = lay.ccl_manager.all_gather(xs, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
+    ttnn.deallocate(xs)
+    return x
+
+
+def _row_parallel(lin: MagiLinear, x: ttnn.Tensor, masks, text_rows) -> ttnn.Tensor:
+    """The residual's columns [1, 1, r, 4096 / tp] bf16 of a row-parallel linear of x [1, 1, r, K / tp] (one row
+    chunk; `masks`, `text_rows`: the chunk's, see `_row_chunks`)."""
     lay = lin.layout
     if lin.num_modality == 1:
         return lay.matmul_reduce_scatter(x, lin.weight.data, lin.compute)
-    y = _mm_linear(lin, x, seq.head_masks, seq.text_rows)
+    y = _mm_linear(lin, x, masks, text_rows)
     out = reduce_scatter(lay.ccl_manager, y, dim=3, mesh_axis=lay.tp_axis)
     ttnn.deallocate(y)
     return out
@@ -240,18 +277,21 @@ class RefinerMLP(Module):
         """h [1, 1, R, 4096 / tp] fp32 (this device's columns) -> bf16, the same columns."""
         lay, lin = self.layout, self.up_gate_proj
         xn = _norm(self.pre_norm, h, ss, seq.head_masks, lay)
-        if self.num_modality == 1:
-            u = lay.ag_matmul(xn, lin.weight.data, lin.compute, AG_MUX_BUFFERS)
-        else:
-            x = lay.ccl_manager.all_gather(xn, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
-            u = _mm_linear(lin, x, seq.head_masks, seq.text_rows)
-            ttnn.deallocate(x)
+        parts = []
+        for a, b, masks, trows in _row_chunks(seq, xn.shape[2], self.num_modality):
+            if self.num_modality == 1:
+                xs = _rows(xn, a, b)
+                u = lay.ag_matmul(xs, lin.weight.data, lin.compute, AG_MUX_BUFFERS)
+            else:
+                xs = _col_parallel_input(lay, xn, a, b)
+                u = _mm_linear(lin, xs, masks, trows)
+            ttnn.deallocate(xs)
+            s = swiglu7(u)
+            ttnn.deallocate(u)
+            parts.append(_row_parallel(self.down_proj, s, masks, trows))
+            ttnn.deallocate(s)
         ttnn.deallocate(xn)
-        s = swiglu7(u)
-        ttnn.deallocate(u)
-        d = _row_parallel(self.down_proj, s, seq)
-        ttnn.deallocate(s)
-        return d
+        return _cat_rows(parts)
 
 
 class RefinerLayer(Module):
@@ -269,14 +309,18 @@ class RefinerLayer(Module):
         att = self.attention
         lay, lq, lg = att.layout, att.linear_qkv, att.linear_g
         xn = _norm(att.pre_norm, x, ss, seq.head_masks, lay)
-        if att.num_modality == 1:
-            qkv = lay.ag_matmul(xn, lq.weight.data, lq.compute, AG_MUX_BUFFERS)
-            g = _gate(lg, xn)
-        else:
-            x_full = lay.ccl_manager.all_gather(xn, dim=3, mesh_axis=lay.tp_axis, use_hyperparams=True)
-            g = _mm_linear(lg, x_full, seq.head_masks, seq.text_rows)
-            qkv = _mm_linear(lq, x_full, seq.head_masks, seq.text_rows)
-            ttnn.deallocate(x_full)
+        gs, qkvs = [], []
+        for a, b, masks, trows in _row_chunks(seq, xn.shape[2], att.num_modality):
+            if att.num_modality == 1:
+                xs = _rows(xn, a, b)
+                qkvs.append(lay.ag_matmul(xs, lq.weight.data, lq.compute, AG_MUX_BUFFERS))
+            else:
+                xs = _col_parallel_input(lay, xn, a, b)
+                gs.append(_mm_linear(lg, xs, masks, trows))
+                qkvs.append(_mm_linear(lq, xs, masks, trows))
+            ttnn.deallocate(xs)
+        g = _gate(lg, xn) if att.num_modality == 1 else _cat_rows(gs)
+        qkv = _cat_rows(qkvs)
         ttnn.deallocate(xn)
         q_h, k_h, v_h = ttnn.experimental.nlp_create_qkv_heads(qkv, num_heads=att.hq, num_kv_heads=att.hkv,
                                                                transpose_k_heads=False)  # fmt: skip
@@ -287,9 +331,13 @@ class RefinerLayer(Module):
         gated = gate_mul_g(out, g, HEAD_DIM // TILE)  # bf16(out * sigmoid(the row's gate of each head))
         ttnn.deallocate(g)
         ttnn.deallocate(out)
-        a = _row_parallel(att.linear_proj, gated, seq)
+        parts = []
+        for r0, r1, masks, trows in _row_chunks(seq, gated.shape[2], att.num_modality):
+            xs = _rows(gated, r0, r1)
+            parts.append(_row_parallel(att.linear_proj, xs, masks, trows))
+            ttnn.deallocate(xs)
         ttnn.deallocate(gated)
-        return a
+        return _cat_rows(parts)
 
     def mlp_out(self, h: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence) -> ttnn.Tensor:
         """mlp(h) bf16 for h [1, 1, R, 4096 / tp] fp32, this device's columns (`ss`: see `_norm`)."""

@@ -97,15 +97,22 @@ def test_build_refiner_cache(mesh_device):
     assert pipe.refiner.cache_exists(cache)
 
 
-def count_stage_programs(pipe, mesh_device) -> dict:
+STAGES = ("encode_prompts", "sample", "refine", "decode_video", "decode_audio")
+LOADS = ("load_text_encoder", "load_transformer", "load_refiner", "load_vae", "load_audio_decoder")
+
+
+def count_stage_programs(pipe, mesh_device, dram: bool = False) -> dict:
     """Wraps the pipeline's stages so each records the device's program cache entries when it returns; the returned
-    dict (stage -> entries) fills on every call."""
+    dict (stage -> entries) fills on every call. `dram`: also logs the DRAM use after each stage and model load."""
     counts = {}
-    for name in ("encode_prompts", "sample", "refine", "decode_video", "decode_audio"):
+    for name in STAGES + (LOADS if dram else ()):
 
         def wrapped(*args, _fn=getattr(pipe, name), _name=name, **kwargs):
             out = _fn(*args, **kwargs)
-            counts[_name] = mesh_device.num_program_cache_entries()
+            if _name in STAGES:
+                counts[_name] = mesh_device.num_program_cache_entries()
+            if dram:
+                log_dram(mesh_device, f"after {_name}")
             return out
 
         setattr(pipe, name, wrapped)
@@ -216,7 +223,8 @@ def test_pipeline_magi2_refined(mesh_device, tmp_path, monkeypatch):
     monkeypatch.setattr(layers_magi2, "TEXT_BUCKETS", ())
     exact = pipe(PROMPT2, seed=SEED, decode_audio=False)["video_latent"]
     assert torch.equal(exact, second["video_latent"])
-    # a coarser bucket runs other program configs, whose rounding the 105 denoising steps amplify: compare two steps
+    # a coarser bucket runs other program configs, whose rounding the denoising steps and the MoE's top-k near-ties
+    # amplify: compare 2 + 1 steps
     monkeypatch.setattr(pipe.config, "num_inference_steps", 2)
     monkeypatch.setattr(pipe.refiner_config, "num_inference_steps", 1)
     short = pipe(PROMPT2, seed=SEED, decode_audio=False)
@@ -225,7 +233,8 @@ def test_pipeline_magi2_refined(mesh_device, tmp_path, monkeypatch):
     for key in ("preview_latent", "video_latent"):
         a, b = coarse[key], short[key]
         pcc = torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1].item()
-        logger.info(f"DIAG bucket 2048 vs 768, 2 + 1 steps, {key}: PCC {pcc:.6f}, max diff {(a - b).abs().max():.4f}")
+        logger.info(f"bucket 2048 vs 768, 2 + 1 steps, {key}: PCC {pcc:.6f}, max diff {(a - b).abs().max():.4f}")
+        assert torch.isfinite(a).all() and pcc > 0.98, (key, pcc)
 
     rc = pipe.refiner_config
     for name, prompt, result in (("refined", PROMPT, first), ("refined_2", PROMPT2, second)):
