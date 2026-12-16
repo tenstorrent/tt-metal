@@ -989,9 +989,18 @@ _UNARY_BITWISE_OPS = [
 ]
 
 
-def _unary_bitwise_values(high):
-    rng = random.Random(0)
-    return [0, 1, 0xF5, high] + [rng.randint(0, high) for _ in range(252)]
+_UNARY_BITWISE_FACES = 16  # 64x64 input: 4 tiles of 4 faces
+
+
+def _unary_bitwise_spec(high):
+    # Distinct values per face, so a result landing on the wrong face or tile does not pass.
+    def face_values(face):
+        rng = random.Random(face)
+        return [0, 1, 0xF5, high] + [rng.randint(0, high) for _ in range(252)]
+
+    return StimuliSpec.custom_faces(
+        {face: face_values(face) for face in range(_UNARY_BITWISE_FACES)}, seed=0
+    )
 
 
 @skip_for_quasar
@@ -1010,7 +1019,7 @@ def test_eltwise_unary_sfpu_int32_bitwise(mathop, dest_acc, input_dimensions):
         mathop,
         FastMode.No,
         input_dimensions,
-        spec_A=StimuliSpec.custom(values=_unary_bitwise_values(2**31 - 2), seed=0),
+        spec_A=_unary_bitwise_spec(2**31 - 2),
     )
 
 
@@ -1031,7 +1040,7 @@ def test_eltwise_unary_sfpu_uint16_bitwise(mathop, dest_acc, input_dimensions):
         mathop,
         FastMode.No,
         input_dimensions,
-        spec_A=StimuliSpec.custom(values=_unary_bitwise_values(0xFFFF), seed=0),
+        spec_A=_unary_bitwise_spec(0xFFFF),
     )
 
 

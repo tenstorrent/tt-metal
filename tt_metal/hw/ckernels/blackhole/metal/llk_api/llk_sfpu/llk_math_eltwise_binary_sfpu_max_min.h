@@ -11,6 +11,9 @@
 
 namespace ckernel {
 
+constexpr int MAX_MIN_TILE_ROWS = 32;  // SFPU rows in a whole tile
+constexpr int MAX_MIN_FACE_ROWS = 8;   // SFPU rows in one face
+
 /*
  * Binary max/min dispatch.
  *
@@ -20,7 +23,7 @@ namespace ckernel {
  * full-tile call (VectorMode::RC) the kernel is invoked once for all 32 rows
  * under VectorMode::RC_custom: the store-side ADDR_MOD_6 dest increment carries
  * the dest RWC across the face boundaries exactly where the per-face
- * SETRWC(CR_D += 8) x2 would have put it, so every load/store address is
+ * SETRWC step (CR_D += 16) would have put it, so every load/store address is
  * unchanged and the drain is issued once per tile. The other vector modes
  * keep the per-face path.
  */
@@ -32,7 +35,7 @@ inline void llk_math_eltwise_binary_sfpu_max_min(
             DST_SYNC,
             DST_ACCUM,
             calculate_binary_max_min,
-            (IS_MAX_OP, 32 /* ITERATIONS: whole tile */),
+            (IS_MAX_OP, MAX_MIN_TILE_ROWS),
             dst_index_in0,
             dst_index_in1,
             dst_index_out,
@@ -42,7 +45,7 @@ inline void llk_math_eltwise_binary_sfpu_max_min(
             DST_SYNC,
             DST_ACCUM,
             calculate_binary_max_min,
-            (IS_MAX_OP, 8 /* ITERATIONS: one face */),
+            (IS_MAX_OP, MAX_MIN_FACE_ROWS),
             dst_index_in0,
             dst_index_in1,
             dst_index_out,
@@ -57,7 +60,7 @@ inline void llk_math_eltwise_binary_sfpu_max_min_int32(
         DST_SYNC,
         DST_ACCUM,
         calculate_binary_max_min_int32,
-        (IS_MAX_OP, IS_UNSIGNED, 32 /* ITERATIONS: whole tile */),
+        (IS_MAX_OP, IS_UNSIGNED, MAX_MIN_TILE_ROWS),
         dst_index_in0,
         dst_index_in1,
         dst_index_out,

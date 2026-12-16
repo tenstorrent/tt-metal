@@ -1281,6 +1281,8 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     else if constexpr (OPERATION == SfpuType::bitwise_and || OPERATION == SfpuType::bitwise_or || OPERATION == SfpuType::bitwise_xor)
     {
         // calculate_sfpu_unary_bitwise stores through ADDR_MOD_6; the Int32 and UInt16 layouts are separate branches.
+        // The scalar matches UNARY_BITWISE_SCALAR in sfpu_dispatch_constants.py.
+        constexpr std::uint32_t BITWISE_SCALAR = 0x70FF00F5u;
         constexpr UnaryBitwiseOp BW = (OPERATION == SfpuType::bitwise_and)  ? UnaryBitwiseOp::AND
                                       : (OPERATION == SfpuType::bitwise_or) ? UnaryBitwiseOp::OR
                                                                             : UnaryBitwiseOp::XOR;
@@ -1293,7 +1295,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
                 (APPROX_MODE, BW, DataFormat::UInt16, ITERATIONS),
                 dst_index,
                 vector_mode,
-                0x70FF00F5u /* scalar */);
+                BITWISE_SCALAR);
         }
         else
         {
@@ -1304,7 +1306,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
                 (APPROX_MODE, BW, DataFormat::Int32, ITERATIONS),
                 dst_index,
                 vector_mode,
-                0x70FF00F5u /* scalar */);
+                BITWISE_SCALAR);
         }
     }
     else if constexpr (OPERATION == SfpuType::logical_not_unary)
@@ -2543,20 +2545,25 @@ void call_binary_sfpu_operation(
         constexpr bool IS_MAX      = (BINOP == BinaryOp::MAX_INT32 || BINOP == BinaryOp::MAX_UINT32);
         constexpr bool IS_UNSIGNED = (BINOP == BinaryOp::MAX_UINT32 || BINOP == BinaryOp::MIN_UINT32);
 #ifdef ARCH_BLACKHOLE
-        // Mirrors binary_{max,min}_{int32,uint32}_tile: one 32-row call per tile (the replay
-        // record and its tail are issued once per tile instead of once per face).
-        llk_math_eltwise_binary_sfpu_max_min_int32<DST_SYNC_MODE, DST_ACCUM_MODE, IS_MAX, IS_UNSIGNED>(dst_index_in0, dst_index_in1, dst_index_out);
-#else
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_binary_max_min_int32,
-            (IS_MAX, IS_UNSIGNED, PER_FACE_ITERATIONS),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_out,
-            vector_mode);
+        if (vector_mode == VectorMode::RC)
+        {
+            // Mirrors binary_{max,min}_{int32,uint32}_tile: one 32-row call per tile (the replay
+            // record and its tail are issued once per tile instead of once per face).
+            llk_math_eltwise_binary_sfpu_max_min_int32<DST_SYNC_MODE, DST_ACCUM_MODE, IS_MAX, IS_UNSIGNED>(dst_index_in0, dst_index_in1, dst_index_out);
+        }
+        else
 #endif
+        {
+            SFPU_BINARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_binary_max_min_int32,
+                (IS_MAX, IS_UNSIGNED, PER_FACE_ITERATIONS),
+                dst_index_in0,
+                dst_index_in1,
+                dst_index_out,
+                vector_mode);
+        }
     }
     else if constexpr (BINOP == BinaryOp::REMAINDER_INT32)
     {
