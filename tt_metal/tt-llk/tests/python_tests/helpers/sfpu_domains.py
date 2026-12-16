@@ -267,6 +267,12 @@ _OP_DOMAIN_REGISTRY: dict[
         StimuliSpec.uniform(-2.0, 2.0),
         StimuliSpec.uniform(intervals=[(-10.0, -0.1), (0.1, 10.0)]),
     ),
+    # div_no_nan: div's draw. A zero divisor is the one place it differs from div, and the
+    # edge sweep drives it through the B = 0 entry in _OP_SINGULARITIES.
+    MathOperation.SfpuDivNoNan: OperandSpecs(
+        StimuliSpec.uniform(-2.0, 2.0),
+        StimuliSpec.uniform(intervals=[(-10.0, -0.1), (0.1, 10.0)]),
+    ),
     MathOperation.SfpuElwrsub: _u(-1.0, 1.0),
     # pow: a**b as exp(b ln a), with a relative error roughly flat in the operands; the
     # bounds pair with the rtol SfpuElwpow declares. a <= 16 would make it an overflow test.
@@ -398,6 +404,7 @@ _SFPU_BINARY_OPS: frozenset[MathOperation] = frozenset(
         MathOperation.SfpuElwsub,
         MathOperation.SfpuElwmul,
         MathOperation.SfpuElwdiv,
+        MathOperation.SfpuDivNoNan,
         MathOperation.SfpuElwpow,
         MathOperation.SfpuElwrsub,
         MathOperation.SfpuXlogy,
@@ -546,6 +553,8 @@ _OP_SINGULARITIES: dict[
     MathOperation.Acosh: {Operand.A: ((1.0, _ABOVE),)},
     # Binary: the singularity sits on one operand. fmod and remainder divide by B.
     MathOperation.SfpuElwdiv: {Operand.B: ((0.0, _BOTH),)},
+    # Not a pole for div_no_nan, but the jump to 0 there is what defines it.
+    MathOperation.SfpuDivNoNan: {Operand.B: ((0.0, _BOTH),)},
     MathOperation.SfpuXlogy: {Operand.B: ((0.0, _ABOVE),)},
     MathOperation.SfpuElwpow: {Operand.A: ((0.0, _ABOVE),)},
     MathOperation.SfpuBinaryFmod: {Operand.B: ((0.0, _BOTH),)},
@@ -572,6 +581,7 @@ _GUARD_BAND: dict[tuple[MathOperation, Operand], float] = {
     (MathOperation.Acosh, Operand.A): 0.0,
     (MathOperation.Erfinv, Operand.A): 1e-6,
     (MathOperation.SfpuElwdiv, Operand.B): 1e-6,
+    (MathOperation.SfpuDivNoNan, Operand.B): 1e-6,
     (MathOperation.SfpuXlogy, Operand.B): 1e-6,
     (MathOperation.SfpuElwpow, Operand.A): 1e-6,
 }
@@ -1212,6 +1222,8 @@ BINARY_SPECIALS_READY_OPS: frozenset[MathOperation] = frozenset(
 _BINARY_SPECIALS_NOT_READY: frozenset[MathOperation] = frozenset(
     {
         MathOperation.SfpuElwdiv,
+        # The divide with its zero-divisor arm, so as SfpuElwdiv.
+        MathOperation.SfpuDivNoNan,
         # At these special pairs (gate, up) the kernel and its golden differ: (-100, +inf) gives nan where
         # the golden gives -inf; (-100, -inf) gives nan where the golden gives +inf.
         MathOperation.SfpuSiluGlu,

@@ -1748,8 +1748,8 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
 {
     static_assert(!(is_quant_byte_binop(BINOP) && SIGN_MAGNITUDE_FORMAT), "The 8-bit quant entry points run with SIGN_MAGNITUDE_FORMAT = false");
     if constexpr (
-        BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL || BINOP == BinaryOp::DIV || BINOP == BinaryOp::RSUB ||
-        BINOP == BinaryOp::XLOGY)
+        BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL || BINOP == BinaryOp::DIV || BINOP == BinaryOp::DIV_NO_NAN ||
+        BINOP == BinaryOp::RSUB || BINOP == BinaryOp::XLOGY)
     {
         // BinaryOps without a dedicated SfpuType use the baseline binary init
         // (config reg + counter reset).
@@ -2065,12 +2065,14 @@ void call_binary_sfpu_operation(
         "A non-Default DST_ROUNDING is applied only for ADD/SUB/RSUB with a 16-bit Dest");
     static_assert(!(is_quant_byte_binop(BINOP) && SIGN_MAGNITUDE_FORMAT), "The 8-bit quant entry points run with SIGN_MAGNITUDE_FORMAT = false");
     constexpr int PER_FACE_ITERATIONS = 8;
-    if constexpr (BINOP == BinaryOp::DIV)
+    if constexpr (BINOP == BinaryOp::DIV || BINOP == BinaryOp::DIV_NO_NAN)
     {
         // Route DIV to the dedicated production kernel (calculate_sfpu_binary_div),
         // matching what div_binary_tile() dispatches. The generic calculate_sfpu_binary
         // DIV path is a legacy variant that production never uses, so isolating the real
         // kernel here lets the perf/functional harness measure and guard it directly.
+        // DIV_NO_NAN is the same kernel with its zero-divisor arm, as
+        // div_no_nan_binary_tile() dispatches it.
         // is_fp32_dest_acc_en = DST_ACCUM_MODE selects the fp32 residual + bf16 rounding.
         SFPU_BINARY_CALL(
             DST_SYNC_MODE,

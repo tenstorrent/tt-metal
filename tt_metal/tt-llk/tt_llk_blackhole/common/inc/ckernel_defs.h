@@ -401,6 +401,8 @@ enum class BinaryOp : std::uint8_t
     DEQUANT_INT8              = 60,
     // _float_to_int32_positive_ on raw fp32 words (in0 -> out), the conversion inside the pow kernels.
     FLOAT_TO_INT32_POSITIVE = 61,
+    // calculate_sfpu_binary_div with its zero-divisor arm yielding zero.
+    DIV_NO_NAN = 68,
 };
 
 enum class PackMode : std::uint8_t
