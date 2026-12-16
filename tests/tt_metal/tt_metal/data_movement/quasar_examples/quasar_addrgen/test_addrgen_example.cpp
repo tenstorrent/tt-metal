@@ -5,8 +5,6 @@
 // Example tests for the Quasar hardware address generator API.
 
 #include <cstdint>
-#include <map>
-#include <string>
 #include "device_fixture.hpp"
 #include "dm_common.hpp"
 #include <tt-metalium/execution/distributed.hpp>
@@ -28,8 +26,7 @@ bool run_addrgen_test(
     const std::string& kernel_path,
     uint32_t src_stride_en,
     uint32_t dst_stride_en,
-    uint32_t num_of_addresses,
-    const std::map<std::string, std::string>& defines = {}) {
+    uint32_t num_of_addresses) {
     const KernelSpecName DM_KERNEL{"addrgen"};
     const NodeCoord node{0, 0};
 
@@ -43,9 +40,6 @@ bool run_addrgen_test(
              {"num_of_addresses", num_of_addresses}},
         .hw_config = DataMovementHardwareConfig{},
     };
-    for (const auto& [name, value] : defines) {
-        dm_kernel_spec.compiler_options.defines[name] = value;
-    }
 
     WorkUnitSpec main_wu{
         .name = "main",
@@ -181,19 +175,6 @@ TEST_F(QuasarAddrgenOps, PeekPopSeparatedAihwe6506) {
     }
     EXPECT_TRUE(
         unit_tests::dm::quasar_addrgen::run_addrgen_test(devices_[0], unit_tests::dm::quasar_addrgen::k1D, 1, 1, 10));
-}
-
-// AIHWE-6506: the overlay can drop a RoCC address generator command; the workaround puts a RoCC no-op before a
-// value-returning address generator instruction that follows another non-push one, an entry or a call, and between a
-// push and the next instruction to the same address generator.
-// Checks the same loop in inline asm with no tt.rocc.nop: on the emulator or silicon an instruction is dropped and the
-// core hangs on a result that never comes. Disabled: it can hang the device.
-TEST_F(QuasarAddrgenOps, DISABLED_PeekPopBackToBackAihwe6506) {
-    if (unit_tests::dm::quasar_addrgen::should_skip_test()) {
-        GTEST_SKIP() << "Test requires Quasar";
-    }
-    EXPECT_TRUE(unit_tests::dm::quasar_addrgen::run_addrgen_test(
-        devices_[0], unit_tests::dm::quasar_addrgen::k1D, 1, 1, 10, {{"AIHWE_6506_BACK_TO_BACK", "1"}}));
 }
 
 }  // namespace tt::tt_metal
