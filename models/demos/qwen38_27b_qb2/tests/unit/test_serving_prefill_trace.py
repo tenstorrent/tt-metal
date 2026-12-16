@@ -82,11 +82,12 @@ class ServingPrefillTraceTests(unittest.TestCase):
             tokens=object(),
             positions=object(),
             rope_indices=object(),
-            sampler=SimpleNamespace(seeds_tt_tensor=object()),
+            sampler=SimpleNamespace(seeds_tt_tensor=object(), grammar_bitmask_tensor=None),
             prefill_prepared=None,
             prefill_signatures=set(),
             trace=None,
             sample_trace=None,
+            grammar_sample_trace=None,
             prefill_trace=None,
             prefill_sample_trace=None,
             prefill_sample_input=None,
@@ -253,7 +254,7 @@ class ServingPrefillTraceTests(unittest.TestCase):
         self.assertFalse(self.gen.prefill_prepared["trace_sampling"])
         self.assertIsNot(self.gen.prefill_prepared, serving)
 
-    def capture(self, *, serving, fail_sampling=False, fallback=False):
+    def capture(self, *, serving, fail_sampling=False, fallback=False, grammar=False):
         next_trace = 0
 
         def begin(mesh, *, cq_id):
@@ -262,14 +263,16 @@ class ServingPrefillTraceTests(unittest.TestCase):
             self.events.append(("begin", next_trace))
             return next_trace
 
-        def sample(output):
-            self.events.append(("sample", output))
+        def sample(output, *, apply_grammar=False):
+            self.events.append(("grammar-sample" if apply_grammar else "sample", output))
             if fail_sampling and output is self.owned:
                 raise RuntimeError("Controlled fourth-capture failure")
 
         self.ops.begin_trace_capture = begin
         self.ops.end_trace_capture = lambda mesh, trace, **kw: self.events.append(("end", trace))
         self.gen.prefill_prepared = {"output": self.owned, "trace_sampling": serving}
+        if grammar:
+            self.gen.sampler.grammar_bitmask_tensor = object()
         if fallback:
             self.gen.prefill_prepared = None
             self.gen.prefill_sample_input = self.owned
@@ -286,6 +289,26 @@ class ServingPrefillTraceTests(unittest.TestCase):
         fourth = self.events.index(("begin", 4))
         self.assertEqual(self.events[fourth : fourth + 3], [("begin", 4), ("sample", self.owned), ("end", 4)])
         self.assertEqual(self.gen.counters["prefill_sampling_trace_captures"], 1)
+
+    def test_grammar_warms_and_captures_a_masked_sampler_over_the_decode_logits(self):
+        self.capture(serving=False, grammar=True)
+        self.assertEqual(
+            (self.gen.trace, self.gen.sample_trace, self.gen.grammar_sample_trace, self.gen.prefill_trace),
+            (1, 2, 3, 4),
+        )
+        warm = self.events[: self.events.index(("sync",))]
+        self.assertIn(("grammar-sample", "decode-logits"), warm)
+        third = self.events.index(("begin", 3))
+        self.assertEqual(
+            self.events[third : third + 3], [("begin", 3), ("grammar-sample", "decode-logits"), ("end", 3)]
+        )
+        self.assertEqual(self.gen.counters["grammar_sampling_trace_captures"], 1)
+
+    def test_release_drops_the_grammar_sampler(self):
+        self.gen.grammar_sample_trace = "decode-grammar-sample"
+        self.gen._release_traces()
+        self.assertEqual(self.events, [("release", "decode-grammar-sample")])
+        self.assertIsNone(self.gen.grammar_sample_trace)
 
     def test_release_publishes_resident_state_after_releasing_traces(self):
         self.gen.trace = "decode"

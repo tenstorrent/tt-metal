@@ -60,7 +60,7 @@ class Qwen38Generator:
         self.remaining_steps = None
         self.owns_cache = True
         self.cache = None
-        self.trace = self.sample_trace = None
+        self.trace = self.sample_trace = self.grammar_sample_trace = None
         self.prefill_trace = None
         self.prefill_sample_trace = None
         self.prefill_sample_input = None
@@ -125,10 +125,17 @@ class Qwen38Generator:
         return history[: self.history_count, 0, 0, :].long()
 
     def _release_traces(self, *, keep_prefill=False):
-        for trace in (self.trace, self.sample_trace, self.prefill_trace, self.prefill_sample_trace):
+        for trace in (
+            self.trace,
+            self.sample_trace,
+            self.grammar_sample_trace,
+            self.prefill_trace,
+            self.prefill_sample_trace,
+        ):
             if trace is not None:
                 ttnn.release_trace(self.mesh, trace)
-        self.trace = self.sample_trace = self.prefill_trace = self.prefill_sample_trace = None
+        self.trace = self.sample_trace = self.grammar_sample_trace = None
+        self.prefill_trace = self.prefill_sample_trace = None
         if getattr(self.model, "_resident_decode_bucket", None) is not None:
             self.model.flush_decode_bucket()
         self.trace_records_history = None
@@ -508,8 +515,8 @@ class Qwen38Generator:
         ttnn.plus_one(self.rope_indices)
         return logits
 
-    def _sampling_step(self, logits):
-        self.sampler(logits, tt_out_tok=self.tokens)
+    def _sampling_step(self, logits, *, apply_grammar=False):
+        self.sampler(logits, tt_out_tok=self.tokens, apply_grammar=apply_grammar)
         ttnn.plus_one(self.sampler.seeds_tt_tensor)
 
     def sample_prefill(self, logits):
@@ -601,8 +608,11 @@ class Qwen38Generator:
         rope_backup = ttnn.clone(self.rope_indices)
         seed_backup = ttnn.clone(self.sampler.seeds_tt_tensor)
         cursor_backup = ttnn.clone(self.history_cursor) if record_history else None
+        grammar = self.sampler.grammar_bitmask_tensor is not None
         warm = self._model_step()
         self._sampling_step(warm)
+        if grammar:
+            self._sampling_step(warm, apply_grammar=True)
         if record_history:
             self._append_history()
         for state, name, tensor in backups:
@@ -621,7 +631,7 @@ class Qwen38Generator:
         ttnn.synchronize_device(self.mesh)
         captured = []
         open_trace = None
-        prefill_trace = prefill_sample_trace = None
+        grammar_sample_trace = prefill_trace = prefill_sample_trace = None
         try:
             open_trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
             captured.append(open_trace)
@@ -635,6 +645,16 @@ class Qwen38Generator:
                 self._append_history()
             ttnn.end_trace_capture(self.mesh, open_trace, cq_id=0)
             open_trace = None
+            if grammar:
+                # The mask is applied to a copy, so both samplers read the same unmasked logits.
+                open_trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                captured.append(open_trace)
+                grammar_sample_trace = open_trace
+                self._sampling_step(logits, apply_grammar=True)
+                if record_history:
+                    self._append_history()
+                ttnn.end_trace_capture(self.mesh, open_trace, cq_id=0)
+                open_trace = None
             if self.prefill_prepared is not None:
                 # Record only after decode logits have acquired a stable address.
                 # The real prefill already warmed this exact graph. Recording it
@@ -666,11 +686,13 @@ class Qwen38Generator:
                 ttnn.release_trace(self.mesh, trace)
             raise
         self.trace, self.sample_trace = captured[:2]
+        self.grammar_sample_trace = grammar_sample_trace
         self.prefill_trace = prefill_trace
         self.prefill_sample_trace = prefill_sample_trace
         self.trace_records_history = record_history
         self.logits = logits
         self.counters["trace_captures"] += 2
+        self.counters["grammar_sampling_trace_captures"] += int(grammar)
         self.counters["prefill_trace_captures"] += int(self.prefill_trace is not None)
         self.counters["prefill_sampling_trace_captures"] += int(self.prefill_sample_trace is not None)
 
