@@ -36,14 +36,20 @@ inline void llk_unpack_AB_init(
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
 
-    // Keep the Metal binary pipeline full-tile until its tiny-tile paths have integration coverage
-    // (tt-metal #47597). The broadcast LLK still indexes L1 in whole tiles.
-    LLK_ASSERT(
-        get_operand_tensor_shape(operandA_id).total_num_faces() == ckernel::MAX_NUM_FACES,
-        "this path indexes L1 in whole tiles, so it supports full 32x32 tiles only");
-    LLK_ASSERT(
-        get_operand_tensor_shape(operandB_id).total_num_faces() == ckernel::MAX_NUM_FACES,
-        "this path indexes L1 in whole tiles, so it supports full 32x32 tiles only");
+    if constexpr (BType == BroadcastType::NONE) {
+        // Both operands are unpacked with the shape of operand A.
+        LLK_ASSERT(
+            get_operand_tensor_shape(operandA_id) == get_operand_tensor_shape(operandB_id),
+            "unpack_AB: both operands must have the same tile shape");
+    } else {
+        // The broadcast LLK indexes L1 in whole tiles (tt-metal #47597).
+        LLK_ASSERT(
+            get_operand_tensor_shape(operandA_id).total_num_faces() == ckernel::MAX_NUM_FACES,
+            "this path indexes L1 in whole tiles, so it supports full 32x32 tiles only");
+        LLK_ASSERT(
+            get_operand_tensor_shape(operandB_id).total_num_faces() == ckernel::MAX_NUM_FACES,
+            "this path indexes L1 in whole tiles, so it supports full 32x32 tiles only");
+    }
 
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operandA_id);
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
