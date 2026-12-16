@@ -132,12 +132,17 @@ Tensor accumulation_invoke(
                     dtype.value_or(input_tensor.dtype()),
                     input_tensor.tensor_spec().page_config(),
                     memory_config.value_or(input_tensor.memory_config()))),
-            input_tensor.device());
+            input_tensor.device(),
+            input_tensor.tensor_topology());
     }
 
     if (input_rank == 0) {
         if (!optional_out.has_value()) {
-            return ttnn::clone(input_tensor, dtype, memory_config, /*compute_kernel_config=*/std::nullopt);
+            // clone rejects an integer -> float conversion; typecast covers every dtype change.
+            if (dtype.has_value() && *dtype != input_tensor.dtype()) {
+                return ttnn::typecast(input_tensor, *dtype, memory_config);
+            }
+            return ttnn::clone(input_tensor, std::nullopt, memory_config, /*compute_kernel_config=*/std::nullopt);
         }
         ttnn::copy(input_tensor, optional_out.value());
         return optional_out.value();

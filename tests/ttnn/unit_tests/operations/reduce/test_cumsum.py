@@ -766,9 +766,12 @@ def test_cumsum_quasar_bf16_tile_axis_still_runs(device):
 
 @pytest.mark.parametrize("op", [ttnn.cumsum, ttnn.cumprod], ids=["cumsum", "cumprod"])
 @pytest.mark.parametrize("shape", [[], [2, 0, 32]], ids=["rank0", "zero_volume"])
-def test_accumulation_empty_input_honors_dtype(device, op, shape):
-    torch_input = torch.full(shape, 1.5, dtype=torch.bfloat16)
-    input_tensor = ttnn.from_torch(torch_input, device=device, layout=ttnn.Layout.TILE)
+@pytest.mark.parametrize(
+    "torch_dtype, ttnn_dtype", [(torch.bfloat16, ttnn.bfloat16), (torch.int32, ttnn.int32)], ids=["bf16", "int32"]
+)
+def test_accumulation_empty_input_honors_dtype(device, op, shape, torch_dtype, ttnn_dtype):
+    torch_input = torch.full(shape, 3, dtype=torch_dtype)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn_dtype, device=device, layout=ttnn.Layout.TILE)
     output = op(input_tensor, dim=0, dtype=ttnn.float32)
     assert output.dtype == ttnn.float32
     assert list(output.shape) == shape
