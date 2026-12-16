@@ -2,16 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Full 4x8 mesh, one boot: spec2 Stage B (DSV41_SPEC2_SAMPLED) off / on over real decoding of the 40-layer model.
 
-Setup as tests/test_fusedec_round_prof.py (``_setup``, FD_* variables; FD_REAL=1, FD_PROMPTS = a prompt json); the Stage B buffers are allocated
-in every arm (DSV41_SPEC2_ALLOC=1) and the flag is switched at capture time: per arm the spec traces are released, and every run starts from a
-fresh prefill + drafter seeding of the same prompts (same state in every arm). Per arm (S2R_ARMS, default off,on,off,on) and k in the runner
+Setup as tests/test_fusedec_round_prof.py's synthetic mode (``_setup``, FD_* variables, FD_REAL=0: GSM8K token windows at fixed positions,
+no prefill); the Stage B buffers are allocated in every arm (DSV41_SPEC2_ALLOC=1) and the flag is switched at capture time: per arm the spec
+traces are released and recaptured, and every run starts from the same restored state. The context is synthetic, so the acceptance numbers
+here are not those of real text (the served runs measure acceptance); round / device ms and the greedy exactness are what this test is for. Per arm (S2R_ARMS, default off,on,off,on) and k in the runner
 set (3, 5), three served-path runs of ``SpecRunner.run`` (the split round A | S | B1 | B2 with sampled rows):
   g  every row greedy (temperature 0): tokens, accept counts and drafts of every round must equal the first off arm's (greedy rows bit-exact);
   m  even users greedy, odd users sampled: the greedy users' tokens / accept counts compared with the first off arm (mixed batches);
   s  every row sampled (temperature S2R_T, top-p S2R_P, a seeded generator per user): accept counts per position, tokens per round, round ms
      (host-inclusive ``_round`` walls of the run) and the device wall of A + S + B1 + B2 replayed back to back.
 Results: S2R_OUT (json) and S2R lines in the log.
-Env: S2R_ARMS, S2R_TOK (tokens per user per run, default 384), S2R_T (1.0), S2R_P (0.95), S2R_KS (3,5), plus FD_* of test_fusedec_round_prof.py.
+Env: S2R_ARMS, S2R_TOK (tokens per user per run, default 144, < 150), S2R_T (1.0), S2R_P (0.95), S2R_KS (3,5), plus FD_* of test_fusedec_round_prof.py.
 """
 
 import json
@@ -26,7 +27,7 @@ import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tests import test_fusedec_round_prof as RP
 
 ARMS = os.environ.get("S2R_ARMS", "off,on,off,on").split(",")
-NTOK = int(os.environ.get("S2R_TOK", "384"))
+NTOK = int(os.environ.get("S2R_TOK", "144"))
 TEMP = float(os.environ.get("S2R_T", "1.0"))
 TOPP = float(os.environ.get("S2R_P", "0.95"))
 KS = [int(k) for k in os.environ.get("S2R_KS", "3,5").split(",")]
@@ -84,44 +85,38 @@ def _dev_wall(md, r, reps=20, outer=3):
 @pytest.mark.timeout(10800)
 @torch.no_grad()
 def test_spec2_round(mesh_device):
-    from models.common.sampling import SamplingParams
-    from models.tt_transformers.tt.common import preprocess_inputs_prefill
-
-    assert RP.REAL, "FD_REAL=1"
     os.environ["DSV41_SPEC2_ALLOC"] = "1"
     os.environ.setdefault("DSV41_SPEC2_STATS", "1")
     md = mesh_device
     B = RP.B
-    gen, _, _, _ = RP._setup(md, None)
+    gen, runner0, X0, base0 = RP._setup(md, None)
     spec = gen.spec
     assert hasattr(spec, "runners") and all(
         k in spec.runners for k in KS
     ), f"runner set {list(getattr(spec, 'runners', {}))}"
-    args = gen.fd_args
-    # (the prompt file read directly: simple_text_demo.load_inputs creates a context cache dir inside the read-only image tree)
-    rows = json.load(open(RP.PROMPTS))
-    prompts = [rows[b % len(rows)]["prompt"] for b in range(B)]
-    toks, _, pos, _ = preprocess_inputs_prefill(
-        prompts[:B], args.tokenizer, [args], instruct=True, max_generated_tokens=NTOK + 64, max_prefill_len=RP.MAX_CTX
+    master = spec.seedr if hasattr(spec, "seedr") else runner0
+    if RP.REAL:
+        raise AssertionError("FD_REAL=0: the synthetic setup (no prefill) of test_fusedec_round_prof._setup")
+    # synthetic context (no prefill): GSM8K token windows at fixed positions; every run starts from the same restored state and stays
+    # below 150 new positions (the drafter / window rings of the positions before ``base`` are not overwritten), so arms are comparable
+    Xw = torch.cat([X0, X0[:, :1].repeat(1, 8)], dim=1)[:, :8]
+    lens = base0
+    snaps = None
+    _log(
+        f"B={B} synthetic blocks at positions {base0.tolist()} arms {ARMS} ks {KS} tokens/user {NTOK} T {TEMP} top-p {TOPP}"
     )
-    toks = torch.stack(toks).view(B, -1)
-    lens = torch.as_tensor(pos).long()
-    kw = dict(
-        prompt_lens=pos, sampling_params=SamplingParams(temperature=0, top_k=1, top_p=1.0), enable_trace=True, chunk=512
-    )
-    gen.prefill_forward_text(toks, **kw)  # (compile / trace capture of the prefill)
-    _log(f"B={B} prompt lens {lens.tolist()} arms {ARMS} ks {KS} tokens/user {NTOK} T {TEMP} top-p {TOPP}")
 
     def fresh(k):
-        first, _ = gen.prefill_forward_text(toks, **kw)
-        first = first.view(-1)[:B]
-        X, base = spec.seed(
-            toks, lens, first
-        )  # (after a release: compile + capture of every runner of the set with the arm's flag)
-        seedr = spec.seedr
-        Xk = torch.cat([X[:, :1], seedr.d_final[:, :k]], dim=1)
+        nonlocal snaps
+        if master.tid is None:
+            master._capture_all(lambda nn: Xw[:, :nn], base0)
+            snaps = master.dec.snapshot_states()
+        master.dec.restore_states(snaps)
+        for r_ in spec.runners.values():
+            if r_.s2 is not None:
+                r_.s2.qok[:] = False
         ttnn.synchronize_device(md)
-        return Xk, base
+        return Xw[:, : k + 1].clone(), base0.clone()
 
     res = {"B": B, "arms": [], "lens": lens.tolist()}
     ref = {}
