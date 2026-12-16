@@ -207,3 +207,14 @@ Exact next step (the wake, standard tier):
 5. `ttp note --to sulphur` (default-on = drop the pin at `ltx_server/config.py:2464` and reload; rows; open condition from the
    spec), receipts for o966, o973, o983, `bin/fasth3-box-hours add` if send.sh did not book the jobs, result.json.
 If q8a/q8b still run at the wake: deliver the 4-forward rows first, then hand off `waiting` on the rc file again.
+
+## State at 03:31 PST (run 7848, after compaction 1 of this run)
+
+Done and read (yyz2-c21u08, tt-buddy's broker, quiet option, tree c43101b15110, sound trace on, serving's ladder, 6 timed clips an arm, AICLK 1350, cache misses 0):
+- 4 forwards (served recipe, order 6525), jobs r1-q4a1 + r1-q4b1: plain p1 9.55 s, plain short prompt p1s 9.46 s, voice split off v1 10.52 s (+0.97), voice split on v18 9.96 s (+0.41 = encode +0.17, set-up +0.12, forwards +0.08, text +0.02, other +0.02). v18 - v1 = -0.57 (encode -0.56). Repeated voice: v1 9.84, v18 9.81-9.85. Hashes on against off: pictures 9 of 9, sound 8 of 8. QUIET rows `clean: no` for both (load1 7.95 > 7.52, 10 of 19 clean; 7.59 > 9.61, 6 of 14 clean). ROWS note sent.
+- 8 forwards, job r1-q8a1 (QUIET `clean: yes`, 13 of 13, load1 7.16 > 4.93, window 03:20:14-03:27:21 PST): p1 17.26 s, v18 17.64 s (+0.38 = encode +0.17, set-up +0.12, forwards +0.08, text +0.01); repeated voice v18 17.51.
+- Per step (rows.jsonl step_end_s): steady forward p1 1.902 (4 fw job) / 1.910 (8 fw job), p1s 1.878, v1 = v18 1.920. First step end p1 1.99-2.00, voice 2.13 (set-up +0.13).
+- Tables: `/home/smarton/fasth3/data/t1949/c21/rows/{q4a,q4b,comb4,q8a}/time.md` (time1949.py's header says "8 forwards" also for the q4 jobs: wrong label, the q4 jobs are 4 forwards).
+- Speaker measure of the 4-forward clips started on yyz2-c31u02: label `e1949b` (`clips/e1949b/wav/`, runner `work/run1949n.sh <label>`, output `work/measures-e1949b.jsonl`, `work/extra-e1949b.jsonl`, done marker `work/measures-e1949b.done`). First rows: v18-s42 sB 0.370 sA 0.031, v18-s43 sB 0.278 sA 0.046.
+
+Open in this run: job r1-q8b1 (chain t1949-c21b, rc `tt-project/state/runs/7830/t1949-c21b.rc`), speaker rows, note to sulphur, receipts o966 / o973 / o983, box hours, result.json.
