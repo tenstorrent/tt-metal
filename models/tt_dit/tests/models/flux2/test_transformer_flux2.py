@@ -108,8 +108,10 @@ def test_transformer(
     # has no such configs, so its matmuls compile a program per row count. The
     # other cases run FLUX.2-dev. All of klein's blocks together stay below the
     # PCC threshold of this test, also without row capacity and matmul flag,
-    # so the all_blocks case keeps FLUX.2-dev.
-    second_size = pinned_rows and single_blocks
+    # so the all_blocks case keeps FLUX.2-dev. On a Ring topology the single
+    # block's proj_mlp runs an all-gather matmul, which picks its config per
+    # row count and ignores the flag, so the check does not run there.
+    second_size = pinned_rows and single_blocks and topology != ttnn.Topology.Ring
     checkpoint = "black-forest-labs/FLUX.2-klein-4B" if second_size else "black-forest-labs/FLUX.2-dev"
     model_name = model_location_generator(checkpoint, model_subdir="transformer")
     config = diffusers.Flux2Transformer2DModel.load_config(model_name, subfolder="transformer")

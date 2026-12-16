@@ -431,6 +431,38 @@ def test_row_independent_linear_one_program(mesh_device: ttnn.MeshDevice, in_fea
     assert added[1:] == [0, 0, 0], f"programs added per row count: {added}"
 
 
+def _config_blocks(config: ttnn.MinimalMatmulConfig) -> tuple:
+    return (
+        config.M_block_size,
+        config.K_block_size,
+        config.N_block_size,
+        config.subblock_h,
+        config.subblock_w,
+        config.transpose_core_grid,
+    )
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_row_independent_config_from_table(mesh_device: ttnn.MeshDevice) -> None:
+    """With row_independent, get_matmul_config returns the measured blocks of
+    every table entry for this architecture, looked up by shape, grid and mesh.
+    The test counts the entries that differ from the untuned config, since only
+    those show that the lookup found the table."""
+    arch = "blackhole" if "blackhole" in ttnn.get_arch_name() else "wormhole"
+    differing = 0
+    for (table_arch, mesh_shape), (grid, configs) in _ROW_INDEPENDENT_CONFIGS.items():
+        if table_arch != arch:
+            continue
+        core_grid = ttnn.CoreCoord(*grid)
+        for (K, N), blocks in configs.items():
+            actual = _config_blocks(get_matmul_config(64, K, N, core_grid, row_independent=True, mesh_shape=mesh_shape))
+            assert actual == blocks, f"{arch} {mesh_shape} ({K}, {N}) gave {actual}, the table has {blocks}"
+            # No table has a 9x9 mesh, so this is the untuned config.
+            untuned = _config_blocks(get_matmul_config(64, K, N, core_grid, row_independent=True, mesh_shape=(9, 9)))
+            differing += untuned != blocks
+    assert differing > 0, "no table entry differs from the untuned config"
+
+
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 @pytest.mark.parametrize(("in_features", "out_features"), [(640, 1024), (1024, 96)], ids=["wide", "narrow"])
 def test_row_independent_linear_untuned(mesh_device: ttnn.MeshDevice, in_features: int, out_features: int) -> None:

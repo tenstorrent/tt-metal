@@ -745,9 +745,8 @@ _ROW_INDEPENDENT_SHARED_CONFIGS: dict[str, tuple[tuple[int, int], dict[tuple[int
     ),
 }
 _row_independent_config_cache: dict[tuple, ttnn.MinimalMatmulConfig] = {}
-_row_independent_warned: set[tuple] = set()
-# The untuned config for a shape that has no measured entry follows the M > N
-# rule at this row count when it pins the grid orientation. The largest inputs
+# The untuned config for a shape that has no measured entry pins the grid
+# orientation that the M > N rule gives at this row count. The largest inputs
 # take most of the device time, so the pin should suit large row counts. The
 # measurement in the commit that added MinimalMatmulConfig.transpose_core_grid
 # found both pinned orientations within a few percent of the M > N rule.
@@ -765,7 +764,7 @@ def _row_independent_matmul_config(
     some sizes. This config is fixed per shape and pins the grid orientation, so
     it compiles one program. It comes from the table of measured configs. A
     shape, grid or mesh that the table has no entry for gets an untuned config
-    instead, and a warning once per shape. The untuned config uses the default
+    instead, with one warning per shape, grid and mesh. The untuned config uses the default
     blocks, 8x8x8 with 2x2 subblocks, which do not depend on M and which
     `minimal_matmul` runs at any row count. Only the N block shrinks to the
     subblock width when N has fewer than 8 tiles, as in the default config.
@@ -783,12 +782,10 @@ def _row_independent_matmul_config(
                 blocks = configs[(K, N)]
                 break
         if blocks is None:
-            if key not in _row_independent_warned:
-                _row_independent_warned.add(key)
-                log_warning(
-                    f"No measured row-independent matmul config for (K, N) = ({K}, {N}) on a "
-                    f"{core_grid.x}x{core_grid.y} grid and a {mesh_shape} mesh; using an untuned one"
-                )
+            log_warning(
+                f"No measured row-independent matmul config for (K, N) = ({K}, {N}) on a "
+                f"{core_grid.x}x{core_grid.y} grid and a {mesh_shape} mesh; using an untuned one"
+            )
             subblock_h, subblock_w = 2, 2
             n_block = 8 if math.ceil(N / 32) >= 8 else subblock_w
             blocks = (8, 8, n_block, subblock_h, subblock_w, _UNTUNED_REFERENCE_ROWS > N)
