@@ -613,3 +613,30 @@ Exact next steps:
 3. Sheets (detached, fasth3-cpu): `sheet1936.sh $O/t1936 <page>/om-f3-gbh02`, `sheet1936.sh /home/smarton/fasth3/data/t1936/parts/t1936 <page>/om-f3-gbh02-parts`; then `page1936.py /home/smarton/fasth3/private/t1936-erosmax-aliasing`; ROWS note with the page path (promised 17:00-17:30 PST).
 4. `ttp detach` needs a `ttp note "scale: ..."` first in a run (written 16:09 PST in run 7715).
 5. Hand-off: result.json with `message` (chat answer), cells, no_push; remove staged files on the boxes at the task's end (ledger #10854, #10859 and the om entry; rule of message id 5106).
+
+## Run 7715, state at 16:16 PST (12-15): the mechanical end runs detached; a wake reads and writes the hand-off
+
+(Correction to the entry above: `t1936-sheet-c21p2` ended 16:08:34 PST, 9 pairs, 0 bad.)
+- ROWS note sent 16:11 PST: om job of 16:00 PST stopped by a user's job, new times; seconds of noise-lo 6.42, noise-hi 6.40, upscale-plain 6.09 against base 6.40 s on yyz2-c21u08.
+- New scripts: `note1936.py <folder> <head> [--tail <text>] <arm>...` (ROWS text from table.txt + seconds.txt, split under 900 chars) and `after1936.sh` (detached as `t1936-after`, rc `tt-project/state/runs/7715/t1936-after.rc`, log beside it; state files in /home/smarton/fasth3/data/t1936/after/: lane, part-soa, part-soh, part-sov, sheet-first, sheet; unsent notes as unsent-*.txt there). It waits for chain f302i (lane t1936) and f302k (parts), runs parts1936.py (lane mode and view /home/smarton/fasth3/data/t1936/parts/t1936), sends the ROWS notes with rows and seconds, encodes the om sheets, writes the page and sends the sheet note (a first time at 17:05 PST with what is there). Ends 0 when all is in, 75 after 16200 s.
+- `t1936-sheet-om` (rc in runs/7715) encodes the om lane pairs that exist (started 16:11 PST).
+- Item 2 look, so-accurate s42 on yyz2-c21u08 (3x still beside base): notches on the lower teeth edge present in both, not gone, not clearly weaker.
+
+The wake (after `t1936-after.rc` exists):
+1. `tail -n 30 tt-project/state/runs/7715/t1936-after.log`; `ls /home/smarton/fasth3/data/t1936/after/` (send any unsent-*.txt by hand, under 900 chars).
+2. Read `/home/smarton/fasth3/data/t1936/parts/t1936/table.txt` + `seconds.txt` and `$O/t1936/table.txt` + `seconds.txt` (STEADY / DELTA lines only). Item 2 look on om stills: `<page>/om-f3-gbh02/c/<arm>-s42-teeth.png`, `<page>/om-f3-gbh02-parts/c/<part>-s42-teeth.png` beside `base-s42-teeth.png` (join with `ffmpeg -i a -i b -filter_complex hstack`; PIL is not installed).
+3. Clean-up at the task's end (no arm passes, no landing needs the files; rule of message id 5106: only my own files, find -xdev shows no symlink or mount to another place, no process uses them):
+   - yyz2-c21u08: `rm -rf --one-file-system /mnt/raid/smarton/fasth3-t1936` (ledger #10854); `/mnt/raid/smarton/fasth3-c21u08/t1936` and the leaf `/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln` (ledger #10859; the leaf sits in the lane's shared cache: remove it only if no process of anyone reads it; else leave it and say so). Then `ttp machines change close <id>`.
+   - om-f3-gbh02 (ledger #10846): `cd /mnt/sulphur/fasth3 && rm -rf in/drive_flash1936.py in/t1936 tasks/t1936.env tasks/t1936b.env tasks/t1936so.env out/t1936 out/t1936so` plus the part folders out/t1936soa, out/t1936soh, out/t1936sov and their tasks/*.env (check names with ls first). #10851 (ROUTE hold line) stays as the serving project asked.
+4. `ttp obligation receipt o948` after the rows, sheet and answer are delivered; `tp-commit --check`.
+5. result.json (run dir of the wake): status done, `no_push`, `message` for the chat, cells (base, samp-euler-lcm, samp-lcm-euler, noise-lo, noise-hi, upscale-plain, refine3, speed-off), tried, artifacts, what the serving project answered (note 1421b247ab73a74a answered by 23d74495720e8d0a: a generation through a front door on f302 is a user's job, keep the 600 s wait; its own guest jobs t9485 / t11193 wait behind mine).
+
+Draft of the chat message (fill the om figures in):
+"ErosMax fast aliasing (teeth, lips, sweater), Momo seeds 42-44: no recipe or sampler arm meets the rule written before the clips. Arm to take forward: none. shim.py at the end pose on the export as served, sweater / mouth, seeds 42/43/44, each beside the base of its own box:
+yyz2-c21u08 base 0.978/0.722/0.696 and 0.398/0.251/0.266 (our LightX2V: 0.42/0.321/0.312 and 0.251/0.278/0.16), 6.40 s a clip.
+- noise-lo 0.965/0.730/0.750, 0.384/0.240/0.236, 6.42 s. noise-hi 0.817/0.773/0.752, 0.315/0.355/0.310, wall flicker doubles (0.20 against 0.09), 6.40 s. upscale-plain 1.021/0.878/0.820, 0.632/0.570/0.460, 6.09 s (-0.31 s).
+- speed-off split: VAE tile overlap 64 alone: sweater -4.5/-6.6/-6.8 %, +0.30 s (decode), detail of frames 0-24 3-4 % under base. hifi4 math alone: -2.8/-4.8/-4.9 %, +3.49 s (forwards 1228 against 706 ms a step). accurate alone: -0.7/-1.2/0.0 %, no stage moves (6.58 against 6.40 s, one clip with +0.36 s ahead of its first forward). So the 10 % of speed-off is VAE 64 plus hifi4; accurate gives about 1 %. The rule needs a fall of 25 % of the distance to LightX2V (sweater 0.14 on seed 42): no part reaches it.
+- blx04 lane: refine3 no change; samp-lcm and samp-lcm-euler worse on seeds 43, 44; samp-euler-lcm equal to base; noise-held not to be read (the switch fills the frame with noise).
+- Teeth at 3x: the notches are present in every arm and part looked at, not gone and not clearly weaker.
+om-f3-gbh02 (parts in reverse order): <rows>.
+Sheet: /home/smarton/fasth3/private/t1936-erosmax-aliasing/index.html; clips in /home/smarton/relayer-momo/em4."
