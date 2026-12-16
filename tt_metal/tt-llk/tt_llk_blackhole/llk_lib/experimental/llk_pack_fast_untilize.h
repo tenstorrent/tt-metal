@@ -323,15 +323,6 @@ inline void _llk_pack_fast_untilize_block_(const std::uint32_t address, const st
     _llk_pack_fast_untilize_restore_pack_counters_<false>();
 }
 
-// The packer carries the destination Y offset (ADC.Y * Ystride) relative to the
-// last-programmed L1 base. On BH silicon that carried offset is only reliably
-// preserved inside a ~256 KiB window; beyond it the high address bits are
-// dropped and rows overwrite each other (verified on silicon: BF16 full_ct_dim
-// 133/256 corrupt without a rebase, FP32 corrupts from ~ct 137). The window is
-// not in the public BH ISA docs; 256 KiB is the silicon-characterized bound
-// used here.
-constexpr std::uint32_t PACKER_CARRIED_OUTPUT_Y_OFFSET_WINDOW_16B = 256 * 1024 / 16;
-
 // Emit one phase (16 output rows) as `runs_per_phase` runs of `rows_per_run`
 // rows. Each run reprograms the L1 base and resets the destination Y counter so
 // the carried offset within a run never leaves the window, while the source
