@@ -153,6 +153,9 @@ JOBS = {
     "j3": [
         _cell("fl15", 15, "l83", "fl", "1", sides=Z3, seeds=(42,)),
     ],
+    "j4": [
+        _cell("fl6", 6, "l83", "fl", "1", sides=Z3, seeds=(42,)),
+    ],
 }
 
 

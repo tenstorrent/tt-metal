@@ -16,7 +16,7 @@ IN=/home/smarton/fasth3/data/t1912/in; V=/home/sulphur/models/v1
 LEAF=$T/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "T1991: budget $BUDGET is outside 150..570"; exit 2; }
 J=${L%-*}
-case "$J" in j1) ;; j2) W=${T1991_TREE:-$Q/tree-393ca9623532} ;; j3) W=${T1991_TREE:-$Q/tree-8cd2ea22cf38} ;; *) echo "T1991: label $L is not j1-, j2- or j3-<try>"; exit 2 ;; esac
+case "$J" in j1) ;; j2) W=${T1991_TREE:-$Q/tree-393ca9623532} ;; j3) W=${T1991_TREE:-$Q/tree-8cd2ea22cf38} ;; j4) W=${T1991_TREE:-$Q/tree-55e58787eb09} ;; *) echo "T1991: label $L is not j1-, j2-, j3- or j4-<try>"; exit 2 ;; esac
 [ "$J" != "$L" ] || { echo "T1991: label $L is not j1-<try>"; exit 2; }
 for f in $DRV $Q/job/fasth3_ab.py $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/home.png $IN/prompt.txt $V/v1t.safetensors \
     $V/upscaler.safetensors $LEAF/proj_in.weight.tensorbin $T/dit_cache/minimax-h3/text_encoder $T/job/unset.inc; do
