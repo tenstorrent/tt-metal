@@ -28,10 +28,10 @@
 // i is the i % 16-th row of faces 2 * (i / 16) and 2 * (i / 16) + 1, each 16
 // elements.
 //
-// The runtime args are start_tile, num_tiles (this core's range of output
-// tiles), out_tile_rows (output tile rows per block). The varargs are
-// in_rows[N] (each input's logical rows), then in_tile_rows[N] (each input's
-// tile rows per block).
+// The runtime args are start_tile and num_tiles (this core's range of output
+// tiles). The common args, the same on every core, are out_tile_rows (output
+// tile rows per block) and the varargs in_rows[N] (each input's logical rows),
+// then in_tile_rows[N] (each input's tile rows per block).
 void kernel_main() {
     const uint32_t start_tile = get_arg(args::start_tile);
     const uint32_t num_tiles = get_arg(args::num_tiles);
@@ -48,7 +48,7 @@ void kernel_main() {
 
     uint32_t out_rows = 0;
     for (uint32_t i = 0; i < num_tensors; ++i) {
-        out_rows += get_vararg(i);
+        out_rows += get_common_vararg(i);
     }
 
     DataflowBuffer dfb_out(dfb::out);
@@ -124,8 +124,8 @@ void kernel_main() {
             }
             uint32_t tensor_idx = 0;
             uint32_t src_row = out_row;
-            while (src_row >= get_vararg(tensor_idx)) {
-                src_row -= get_vararg(tensor_idx);
+            while (src_row >= get_common_vararg(tensor_idx)) {
+                src_row -= get_common_vararg(tensor_idx);
                 ++tensor_idx;
             }
             const uint32_t src_row_in_tile = src_row % tile_height;
@@ -133,9 +133,10 @@ void kernel_main() {
             // input's last row, whichever comes first.
             const uint32_t run_rows = std::min(
                 std::min(tile_height - out_row_in_tile, tile_height - src_row_in_tile),
-                get_vararg(tensor_idx) - src_row);
+                get_common_vararg(tensor_idx) - src_row);
             const uint32_t page =
-                (block * get_vararg(in_tile_rows_offset + tensor_idx) + src_row / tile_height) * width_tiles + tile_col;
+                (block * get_common_vararg(in_tile_rows_offset + tensor_idx) + src_row / tile_height) * width_tiles +
+                tile_col;
             if (out_row_in_tile == 0 && src_row_in_tile == 0 && run_rows == tile_height) {
                 // A whole source tile in place is read straight into the
                 // output slot.
