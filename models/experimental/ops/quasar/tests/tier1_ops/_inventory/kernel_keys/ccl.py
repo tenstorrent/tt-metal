@@ -1019,14 +1019,16 @@ def _key_send_recv(r):
 
 
 def _key_neighbor_pad(r):
-    """neighbor_pad_async program_factory.cpp:67-523 (neighbours always Linear)."""
+    """neighbor_pad_async program_factory.cpp:67-523 (neighbours always Linear). First/last device are runtime
+    args (program_factory.cpp:486-488, 574-575) and ring_size is a numeric arg, so a line of 2 runs the same
+    kernels as a longer line: the class is only n1 vs line2+."""
     dims = _arg(r, "dim", 1)
     two = isinstance(dims, list) and len(dims) == 2
     n = _ring_size(r)
     return (
         "NeighborPadAsyncMeshWorkloadFactory",
         "two_pad_dims" if two else "one_pad_dim",
-        _rclass("Linear", n),
+        "n1" if n <= 1 else "line2+",
         _axis_cls(r),
         "mode:%s" % _arg(r, "padding_mode", default="zeros"),
         "t_front_pad" if int(_arg(r, "t_front_pad", default=0) or 0) > 0 else "-",
@@ -1356,6 +1358,8 @@ def _mesh_candidates(r, policy):
         topo_cls = _rclass(topo, n, even_req)
     if op == "ttnn.mesh_partition":
         topo_cls = "line3+" if n > 2 else "line2"  # no fabric traffic: only axis size > 1 matters
+    if op == "ttnn.experimental.neighbor_pad_async" and n >= 2:
+        topo_cls = "line2"  # first/last device are runtime args: 2 devices exercise both directions
     res = []
     series = _n_series(topo_cls, n)
     if op == "ttnn.mesh_partition":
@@ -2457,7 +2461,44 @@ def _shapes_a2a_combine(rec):
     return "hidden -> %d" % H
 
 
+def _shapes_high_bw(rec):
+    """high_bw_all_gather with an ND-sharded input (quasar/high_bw_all_gather/device/device_operation.cpp:325-397):
+    output == input padded with dim * n (batch 1 when input_batch_index is set), input_batch_index < input batch,
+    gathered_dim_size in (0, out[dim]] and % n == 0. The generic cut shrinks the input below its ND shard and leaves
+    output / gathered_dim_size at the original sizes; rebuild them together. Input width = shard width, 2 shard
+    rows, batch = input_batch_index + 1; gathered_dim_size stays 'full' when it was the whole output, else n tiles."""
+    x = _tget(rec, "input_tensor", 0)
+    if x is None or (_mem(x) or {}).get("layout") != "ND_SHARDED":
+        return False
+    sh = ((_mem(x) or {}).get("shard") or {}).get("shape")
+    dim = int(_arg(rec, "dim", 1, default=2))
+    if not isinstance(sh, list) or len(sh) != len(x["shape"]) or dim != len(x["shape"]) - 2:
+        return False
+    n = _ring_size(rec)
+    kw = rec.get("kwargs") or {}
+    idx = _arg(rec, "input_batch_index")
+    gds = _arg(rec, "gathered_dim_size")
+    out = _tget(rec, "output_tensor")
+    full = out is not None and gds is not None and gds == out["shape"][dim]
+    rows = 2 * sh[-2]
+    batch = (int(idx) + 1) if idx is not None else 1
+    x["shape"] = [batch] + [1] * (len(sh) - 3) + [rows, sh[-1]]
+    o_shape = [1 if idx is not None else batch] + [1] * (len(sh) - 3) + [rows * n, sh[-1]]
+    for o in ([out] if out is not None else []) + list(rec.get("outs") or []):
+        if _is_t(o):
+            o["shape"] = list(o_shape)
+    if gds is not None:
+        kw["gathered_dim_size"] = {"k": "lit", "v": rows * n if full else n * 32}
+    return "nd-sharded input [%s] -> out %s, gathered_dim_size %s" % (
+        ",".join(map(str, x["shape"])),
+        o_shape,
+        (kw.get("gathered_dim_size") or {}).get("v"),
+    )
+
+
 _COUPLED_SHAPES = {
+    "ttnn.experimental.high_bw_all_gather": _shapes_high_bw,
+    "ttnn.experimental.quasar.high_bw_all_gather": _shapes_high_bw,
     "ttnn.experimental.all_gather_minimal_matmul_async": _shapes_agmm,
     "ttnn.experimental.strided_all_gather_minimal_matmul_async": _shapes_sagmm,
     "ttnn.experimental.minimal_matmul_strided_reduce_scatter_async": _shapes_mmsrs,
@@ -2467,7 +2508,26 @@ _COUPLED_SHAPES = {
 _shrink_fused_fit = shrink
 
 
-def shrink(record) -> dict:  # noqa: F811 (extends the fused-op grid fitting shrink above)
+def _fill_output_shard(rec):
+    """A sharded output memory_config recorded without its shard spec (the model builds it from the runtime shape)
+    TT_FATALs in TensorLayout ("MemoryConfig must have Shard Spec", tensor_layout.cpp:124-126) when the op computes
+    its output spec from it. Take the shard of the recorded (shrunk) output, when that output has the same layout."""
+    mc = (rec.get("kwargs") or {}).get("memory_config")
+    if not (isinstance(mc, dict) and mc.get("k") == "mem") or mc.get("shard") is not None:
+        return False
+    lay = mc.get("layout") or ""
+    if not lay.endswith("_SHARDED") or lay == "ND_SHARDED":
+        return False
+    outs = [o for o in rec.get("outs") or [] if _is_t(o)]
+    m = _mem(outs[0]) if outs else None
+    if not m or m.get("layout") != lay or not isinstance(m.get("shard"), dict):
+        return False
+    mc["shard"] = copy.deepcopy(m["shard"])
+    _note(rec, "memory_config shard spec taken from the recorded output (%s)" % m["shard"].get("shape"))
+    return True
+
+
+def _shrink_coupled(record):
     out = _shrink_fused_fit(record)
     fn = _COUPLED_SHAPES.get(record.get("op"))
     if fn is None or kernel_key(record)[0] in (UNRESOLVED, "UNKNOWN_OP"):
@@ -2480,6 +2540,15 @@ def shrink(record) -> dict:  # noqa: F811 (extends the fused-op grid fitting shr
     if msg and kernel_key(c) == kernel_key(record):
         _note(c, "coupled per-device shapes cut (%s)" % msg)
         return c
+    return out
+
+
+def shrink(record) -> dict:  # noqa: F811 (extends the fused-op grid fitting shrink above)
+    out = _shrink_coupled(record)
+    if kernel_key(record)[0] not in (UNRESOLVED, "UNKNOWN_OP"):
+        c = copy.deepcopy(out)
+        if _fill_output_shard(c) and kernel_key(c) == kernel_key(record):
+            return c
     return out
 
 

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Hardware-free tests of the matmul L1 fit check and the LOOP_FACTOR template/runtime dual."""
+"""Hardware-free tests of the matmul L1 fit check and the template-only LOOP_FACTOR."""
 
 from helpers.format_config import DataFormat
 from helpers.matmul_sweep import matmul_fits_l1
@@ -28,9 +28,8 @@ def test_matmul_too_large_for_l1_does_not_fit():
     assert not matmul_fits_l1(FLOAT16_B, 8, 8, 64)
 
 
-def test_loop_factor_is_a_template_and_a_runtime_parameter():
+def test_loop_factor_is_a_template_parameter_only():
     param = LOOP_FACTOR(7)
     assert isinstance(param, TemplateParameter)
-    assert isinstance(param, RuntimeParameter)
+    assert not isinstance(param, RuntimeParameter)
     assert param.convert_to_cpp() == "constexpr std::uint32_t LOOP_FACTOR = 7;"
-    assert param.convert_to_struct_fields() == ("std::uint32_t LOOP_FACTOR;", "I")

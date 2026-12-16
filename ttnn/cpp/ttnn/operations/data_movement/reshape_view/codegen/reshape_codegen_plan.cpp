@@ -11,6 +11,7 @@
 #include <limits>
 #include <numeric>
 
+#include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
@@ -166,9 +167,20 @@ bool lcm_bit_exact(tt::tt_metal::DataType dtype) {
            dtype == DataType::BFLOAT16 || dtype == DataType::UINT16;
 }
 
+tt::DataFormat lcm_dfb_format(tt::tt_metal::DataType dtype) {
+    using tt::tt_metal::DataType;
+    return (dtype == DataType::BFLOAT16 || dtype == DataType::UINT16)
+               ? tt::DataFormat::UInt16
+               : tt::tt_metal::datatype_to_dataformat_converter(dtype);
+}
+
+bool lcm_format_supported(const Tensor& input) {
+    return tt::is_data_format_supported(lcm_dfb_format(input.dtype()), input.device()->arch());
+}
+
 std::optional<LcmPlan> lcm_tile_geometry(
     const Tensor& input, const ttnn::Shape& logical_output_shape, uint32_t grid_cores) {
-    if (!lcm_bit_exact(input.dtype())) {
+    if (!lcm_bit_exact(input.dtype()) || !lcm_format_supported(input)) {
         return std::nullopt;
     }
     const auto& in_shape = input.logical_shape();
