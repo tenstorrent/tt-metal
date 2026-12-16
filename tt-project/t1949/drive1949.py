@@ -299,7 +299,7 @@ def _timing(pipeline, prompt, picture, voice):
                 _quiet("mark", "end")
             timed_a += letter == "a"
             heard |= {"voice_sha": _sha(wave[0])} if wave else {}
-            _append({"kind": "clip", "plan": letter, **heard, **row, **_export(result, arm, seed)})
+            _append({"kind": "clip", "plan": letter, **heard, **row, **(_export(result, arm, seed) if i else {})})
     return True
 
 
