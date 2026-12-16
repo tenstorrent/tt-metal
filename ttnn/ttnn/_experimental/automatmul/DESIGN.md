@@ -8209,6 +8209,83 @@ landed and 1D_ILDOOR stays off. This records why, and what the data says the mis
   and nwt 2/6 amm before 2/15). The device check: zone stamps of each row's block landings and in0 arrivals in
   q27_inproj_p128 2/20 vs 2/32 on one Galaxy chip (where the doors idle between blocks), and the same on QB2 4/8.
 
+**PRVA (2026-12-16, branch `tcheda/automatmul-prva`): the latest row's landing in DBK (a)'s chains; ILDOOR with it.**
+Tools: `qwen38-mm-bw/fp_model/prva/` (`device/`: the zone patch and job scripts; the offline harness is prv2's with
+`dbg3_patch.py`, which also prints IL0's closed-form terms, and `ilan3.py`, which reprices every measured il record plus
+the seven §2.44 configs at their stamped clocks). **Status: the candidate is on the branch; landing waits for the device
+check, exabox QB2 286027 and Galaxy 286026.**
+- **The structure of order 0 (in0r_il.cpp / mm2d_in1_sender_writer.cpp, per core).**
+  - RISCV_0 issues in1 block k (posting il_go(k)) only after it has pushed block k - 1. That push follows its own NoC0
+    barrier of k - 1 and the NoC1 RISC's count, and the count follows in0 block k - 1's arrival: this is edge (a).
+  - The NoC1 RISC credits in0 block k at the start of its iteration k. Iteration k - 1 ended only after il_go(k - 1),
+    so the credit for k also waits for the core's NoC0 barrier of k - 2.
+  - Three loops therefore carry a row's block landing Λ, i.e. the time from in0 block k's arrival to that row's in1
+    block k + 1 having landed:
+    1. the in0 slot loop of nslot0 + 1 blocks: Λ, compute, then the credit, multicast and flag of block
+       k + 1 + nslot0. DBK (a) priced this loop with Λ = T1, one unloaded reader block;
+    2. the il_go loop of 3 blocks: Λ, then the credit, multicast and flag. Note: it does not depend on nslot0, so a
+       deeper in0 ring alone leaves it in place (sent to krn);
+    3. the fill and the drain.
+- **The mechanism priced.** In order 0 every row issues block k + 1 right after in0 block k, so a block's requests
+  reach the door together. The door serves them first in, first out, in the order its route tree merges them (§2.30,
+  §2.33 round 18), and the row whose requests merge last lands only when the door has served its whole block. Hence
+  Λ = max(T1, IL_ISS0 + IL_RT + Rb / nb), where Rb is ILCF2's read bound (the busiest door's or link's work) and nb the
+  number of blocks.
+  - It enters every use of il_T1 in IL0's closed form: the slot loop over (nslot0 + 1) blocks (nslot0 stays a
+    parameter, so the price follows the planned nslot0 3 -> 4-5), block 0's in1, each block's in1 delivery
+    S1(j) = S0(j - 1) + Λ, and the drain.
+  - No new constant: IL_ISS0, IL_RT and Rb already exist.
+  - Debug hook `1D_ILLATE=0` restores T1 (A / B only).
+  - `1D_ILDOOR` is on by default from here on (`1D_ILDOOR=0`: the 162 loop, A / B only). The two land together, never
+    ILDOOR alone.
+- **Offline (stamped clocks, us; old = the default before this change, new = ILDOOR + the latest row's landing, DBK-1's
+  tail kept):**
+
+  | config | measured | old | ILDOOR alone | new |
+  |---|---|---|---|---|
+  | QB2 q27_inproj_p128 4/8 (285852) | 53.03 | 47.43 | 46.85 | 47.05 |
+  | QB2 3/20 | 48.74 | 48.09 | 45.18 | 46.53 |
+  | QB2 2/32 | 49.66 | 48.04 | 45.31 | 47.44 |
+  | Galaxy 2/20 (285764) | 54.71 | 53.72 | 51.74 | 52.91 |
+  | Galaxy 2/32 | 55.11 | 53.66 | 50.91 | 53.23 |
+  | nwt il M128 2/15 tt (285806, at 1.35 GHz) | 52.16 | 42.78 | 42.78 | 42.78 |
+  | nwt 2/6 amm | 46.91 | 42.35 | 42.35 | 42.35 |
+
+  - All three required orders hold with the new price: QB2 3/20 < 4/8, Galaxy 2/20 < 2/32, nwt 2/6 < 2/15. The old
+    price had the first two wrong.
+  - Accuracy on the 547-config set (stamped / solved clock, mean / rms log error):
+    - overall -0.010 / 0.067 and +0.002 / 0.057 before; -0.011 / 0.067 and +0.001 / 0.057 after;
+    - il (83 configs): +0.024 / 0.108 and +0.035 / 0.100 before; +0.020 / 0.109 and +0.031 / 0.102 after;
+    - il, ILNOC1 on only, plus the seven configs above: +0.006 / 0.105 (47) and -0.083 / 0.100 (7) after, against
+      +0.011 / 0.103 and -0.072 / 0.096 before.
+    So accuracy is neutral; what changes is the order.
+- **Picks (harness against dfb504d7acc).**
+  - 332 cases: 3 picks change; 5 prices change with the same pick (at most 11 %).
+    - The 5 price moves are all ILDOOR's lower door floor at the planner's solved clocks. t5120_m128 2/10:
+      Galaxy 92.26 -> 81.86 us (measured 87.31 at 0.867 GHz), QB2 66.44 -> 60.99 (measured 73.94). il_q27 m128 and m32
+      move by 1.5-2.1 %.
+    - Galaxy il_head: 27/1 1x3 pad -> 18/1 1x2. Measured in 285764 on the a09u14 chip 0: 721.5 vs 725.6 us, tt 876.6,
+      so it passes.
+    - q27_inproj_p128: QB2 4/8 1x2 -> 3/16 1x3 pad, and Galaxy 2/20 1x2 -> 3/16 1x3 pad. Neither is measured; both
+      are arms in 286027 / 286026.
+  - Per-die sets: the same q27_inproj_p128 move on QB2 d1-d3, nothing else.
+  - Planning time: median 5.7 ms, max 80.4 ms.
+- **What it does not explain (open, needs the stamps).**
+  - The remaining 3-11 % on q27_inproj_p128.
+  - The il-bound deep configs, whose price is ILCF2's door bound: nwt 2/15 -18 %, il_q27 m128 qb2 2/16 -20 %,
+    t5120 qb2 2/10 -18 %.
+  - In 273902's zones (il_q27 m128 2/16) the slowest row's block lands 2-3 door blocks after its issue (9-13 us
+    against Λ = 4.9 us), at about the time the fast rows finish block k + 1. The merge shares starve it while faster
+    rows have work, and the stalls come through the il_go edge: I0_MCAST(k) starts about BAR_max(k - 2) + 1.15 us.
+  - The multicast itself runs about 11 % over mz at both depths, an in0 term that is not yet priced.
+  - DBK-1's fitted tail is not replaced: without it il_head over-shoots (18/16 -30 %).
+- **Device check (planned, submitted).**
+  - Zones from `device/prva_zones.py`, applied in the container tree only: I1_RSV / I1_GO / I1_BAR / I1_DONE,
+    X_RSV / X_GO / X_VAL / X_BAR, plus the existing I0_* and C_WAIT / C_PACK.
+  - Configs: q27_inproj_p128 4/8, 3/20, 2/32 and 3/16 on QB2 d0; 2/20, 2/32 and 3/16 on the Galaxy chip.
+  - Arms are timed, zoned, timed, then a reverse timed pass.
+  - Landing rule: each new pick measures at or below the old one (QB2 4/8, Galaxy 2/20) within noise, and below tt.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -10077,6 +10154,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   block depth (QB2 q27_inproj_p128 ibw 8 / 20 / 32: 440 / 685 / 1465 cycles; Galaxy ibw 20 / 32: 500 / 1260; nwt M128
   ibw 15: ~1.4 k, ibw 6: ~70): NTP's depth mechanism, today only in DBK-1's fitted tail (0 on all of these). Next:
   that loss in closed form, then ILDOOR with it.
+  **Update (PRVA, §2.44):** DBK (a)'s reader block is now the latest row's landing behind the busiest door's block,
+  max(T1, IL_ISS0 + IL_RT + Rb / nb), and ILDOOR is on with it. Both are default on the branch pending 286026 / 286027.
+  This fixes the three orders. The il-bound deep misses and the share starvation (the slowest row 2-3 blocks late) stay
+  open; the stamps are for them.
 - **PRV-2 (2026-12-16, §2.42): the 2D read of an in-place weight.** 26 of 72 measured inplace / prep pairs run
   >= 1.9 % slower in place, priced alike (ws_p512 -35..-39 %, bs_* in place -3..-18 %); the in-place 2D read (one strip
   per bank through out_perm) lacks the response-side mechanisms. Next item.

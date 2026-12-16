@@ -45,8 +45,10 @@ ones this package applies (the ops' arguments):
                       A / B only)
   1D_ILR_THREADS=n    C++: the request-level refine's worker count under 1D_ILCF=0 (measurement only; default
                       min(16, cores))
-  1D_ILDOOR=1         C++: ILCF2's door bound from the measured door (285773: per-read floor, DOOR_LAT 144) instead of
-                      the unloaded slot loop at DOOR_LAT 162 (DESIGN.md 2.42 PRV-10; held off until PRV-1 lands)
+  1D_ILDOOR=0         C++: ILCF2's door bound from the unloaded slot loop at DOOR_LAT 162 instead of the measured door
+                      (285773: per-read floor, DOOR_LAT 144; default since PRVA, DESIGN.md 2.42 PRV-10, 2.44; A / B only)
+  1D_ILLATE=0         C++: DBK (a)'s in1 block = one unloaded reader block (T1) instead of the later of T1 and the latest
+                      row's landing behind the busiest door's block (DESIGN.md 2.44; A / B only)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
