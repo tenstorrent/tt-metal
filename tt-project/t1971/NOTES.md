@@ -497,3 +497,12 @@ Next steps, in order:
 4. j13: 'ROWS lcm cell fl5 nine seeds' (ratio per seed 42-50, median, lamp count per arm over 18 clips; rule in
    the 09:47 update, written before the clips). VERDICT fl5 only on a pass; a miss goes as a proposal with pairs.
 5. Final table and result.json; `tp-commit --check` clean; o1045 progress.
+
+## State 10:55 PST 12-16 (run 7999, after its 4th compaction; run limit about 12:26 PST)
+- Posted this run: 'ROWS web default forwards', 'ROWS lcm cells job 109' (VERDICT st5 0.74 s, tx5 0.78 s), 'ROWS lcm cells fl10p4, st10p4, tx10p4', 'ROWS lcm cells fl6, st6, fl5p4, st5p4' (note files in /home/smarton/fasth3/data/t1971/note-*.txt).
+- j12 (job 129, on first): fl15 24.605 / 23.761 = 0.844 s saved; st6 8.633 / 7.834 = 0.799 s. j11 (job 126, off first): fl15 0.790 s, fl6 on first 0.869 s.
+- j13 = job 131 (fl5 seeds 45-50, cell fl5n) ended exit 0 at 10:51:48 PST; reader `t1971-after-j13` (run 7999) is on it.
+- fl15's read failed in the reader of run 7971 (no error line); rerun detached as `t1971-read-fl15` (run 7999). After it: `python3 tt-project/t1971/judge1971.py fl15 > /home/smarton/fasth3/data/t1971/read/fl15/judge-fl15.txt` if the judge file is missing; then a look on the sheets in /home/smarton/fasth3/private/lcm-device-step-cells/fl15/.
+- CPU rescore: `t1971-score-near-cpu2` (list-near-cpu2.txt, 54 clips) runs on yyz2-d26u08; `t1971-score-near-cpu3` (score-after.sh, list-near-cpu3.txt, adds fl6, st6, fl5p4, st5p4) starts after it. Logs score/cpun-<cell>-<side>-s<seed>.log.
+- Draft of 'ROWS web default gap list' is in /home/smarton/fasth3/data/t1971/note-gap.txt (3,838 characters): post it after j13's rows.
+- Next: (1) fl15 + st6 second order note; (2) fl5 nine seeds note (rule of 09:47 PST: median ratio at most 1.25 AND lamps in at most one more clip of on than off, all 18 clips; look by a subagent); (3) gap list note; (4) CPU rescore note when the cpun logs have VB lines; (5) final table and result.json (`waiting` on the rescore's rc if it has not ended).
