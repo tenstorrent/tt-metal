@@ -606,7 +606,7 @@ void bind_fabric_api(nb::module_& mod) {
         .def_ro("own_domain_slot", &HostRdmaChipService::own_domain_slot);
 
     nb::class_<HostRdmaServices>(mod, "HostRdmaServices", R"(
-        The host RDMA service running on every local chip of a mesh. Wrapped by ttnn.host_rdma_services.
+        The host RDMA service running on every local chip of a mesh. Wrapped by ttnn._host_rdma_services.
     )")
         .def("chips", &HostRdmaServices::chips, nb::rv_policy::copy)
         .def("read_completions", &HostRdmaServices::read_completions, nb::arg("source"))

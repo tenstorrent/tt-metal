@@ -787,7 +787,7 @@ ttnn/api/ttnn/prefetcher_pipe.hpp @jbaumanTT @abhullar-tt
 ttnn/ttnn/_experimental/tensor_prefetcher_matmul.py @jbaumanTT @abhullar-tt
 # Bindings and tests for fabric, mesh sockets and disaggregation.
 ttnn/cpp/ttnn-nanobind/fabric.* @nsextonTT @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT
-ttnn/ttnn/host_rdma_services.py @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT @kzhaoTT
+ttnn/ttnn/_host_rdma_services.py @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT @kzhaoTT
 tests/ttnn/unit_tests/test_host_rdma_services.py @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT @kzhaoTT
 ttnn/cpp/ttnn-nanobind/mesh_socket.* @nsextonTT @tenstorrent/metalium-developers-metal-distributed
 tests/ttnn/unit_tests/base_functionality/*fabric* @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads

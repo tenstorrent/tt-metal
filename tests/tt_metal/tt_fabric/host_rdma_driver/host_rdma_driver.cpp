@@ -5,7 +5,7 @@
 // host_rdma_driver: functional tests against the host RDMA services a model runner started.
 //
 // Runs as its own process while the runner holds the chips. It knows the services only from the map files the runner
-// published (host_rdma_services.py, TT_METAL_HOST_RDMA_MAP_DIR) and the model's memory only from the KV chunk table
+// published (_host_rdma_services.py, TT_METAL_HOST_RDMA_MAP_DIR) and the model's memory only from the KV chunk table
 // the runner exported, as a KV manager would. It opens its own UMD cluster and attaches a HostRdmaClient to each
 // service.
 //

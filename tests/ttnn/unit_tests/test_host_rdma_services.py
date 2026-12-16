@@ -2,14 +2,14 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""ttnn.host_rdma_services without a device: the native module is a stand-in."""
+"""ttnn._host_rdma_services without a device: the native module is a stand-in."""
 
 import json
 from types import SimpleNamespace
 
 import pytest
 
-from ttnn.host_rdma_services import DOMAIN_ENV, FABRIC_HOST_RDMA_ENV, MAP_DIR_ENV, HostRdmaServices, map_file_name
+from ttnn._host_rdma_services import DOMAIN_ENV, FABRIC_HOST_RDMA_ENV, MAP_DIR_ENV, HostRdmaServices, map_file_name
 
 
 def _chip(asic_id, chip_id):

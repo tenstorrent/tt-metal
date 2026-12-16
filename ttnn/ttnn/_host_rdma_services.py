@@ -19,6 +19,8 @@ fabric domain the runner's chips are in; writes from that domain count in slot "
 
     with HostRdmaServices(mesh_device, rank=rank):
         ...
+
+Internal: this module wraps tt_metal's internal host_rdma_services API and may change without deprecation, like it.
 """
 
 from __future__ import annotations

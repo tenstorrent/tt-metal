@@ -14,7 +14,7 @@ from typing import Optional
 
 import torch
 from loguru import logger
-from ttnn.host_rdma_services import HostRdmaServices
+from ttnn._host_rdma_services import HostRdmaServices
 from ttnn.stream_hang_detection import StreamHangDetector
 
 import ttnn
