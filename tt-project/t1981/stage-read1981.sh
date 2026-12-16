@@ -12,7 +12,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --pair) args="$args --pair $2"; shift 2;;
     *=remote:*) args="$args ${1%%=*}=${1#*=remote:}"; shift;;
-    *) l=${1%%=*}; f=${1#*=}; rsync -a -e "$S" "$f" $H:$R/in/$l.npy; args="$args $l=$R/in/$l.npy"; shift;;
+    *) l=${1%%=*}; f=${1#*=}; e=${f##*.}; rsync -a -e "$S" "$f" $H:$R/in/$l.$e; args="$args $l=$R/in/$l.$e"; shift;;
   esac
 done
 $S $H "cd $B && nice -n 19 venv/bin/python -I $B/t1981/read1981.py $R $RATE $args > $R/read.log 2>&1; echo rc=\$? >> $R/read.log; tail -n 2 $R/read.log | cut -c1-200"
