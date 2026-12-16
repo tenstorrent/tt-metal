@@ -683,7 +683,14 @@ REFINE_SOUND_ON: Mapping[str, tuple[tuple[int, int, int, str], ...]] = {
     # ErosMax fast, 3 + 1 forwards with Euler (blx04 job 137, Momo seed 42, same noise): side against mid -13.22 /
     # -11.28 / -9.96 dB before and -15.51 / -14.21 / -11.11 after, the authors' final sound -16.95 / -14.92 / -13.78
     # (3.7 dB off before, 2.7 after); loudness, clipping, noise and words not worse, the picture the same bytes.
-    EROS_MAX_V1_TURBO: ((3, 3, 1, "euler"),),
+    EROS_MAX_V1_TURBO: (
+        (3, 3, 1, "euler"),
+        # ErosMax web default, 8 + 3 forwards with LCM (blx04 job 161, Momo seed 42 and Hedgehog seed 44, same noise):
+        # side against mid whole -18.04 -> -20.28 dB (Hedgehog -19.37 -> -19.45), 1-2 kHz -16.93 -> -19.76,
+        # 2-4 kHz -11.95 -> -12.24; no clipped sample after, peak and noise not higher, speech onset moved 20 ms,
+        # the picture the same bytes, the clip 14.4 -> 14.2 s.
+        (8, 8, 3, "lcm"),
+    ),
 }
 
 
