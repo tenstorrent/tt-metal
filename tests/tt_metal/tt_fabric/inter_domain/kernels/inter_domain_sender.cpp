@@ -13,11 +13,25 @@
 #define MALFORMED 0
 #endif
 
+// Hold number `n` (from 1), where `hold` is not null: `n` stored in hold[0], then a wait until the host stores `n` or
+// more in hold[1].
+void wait_for_release(volatile tt_l1_ptr uint32_t* hold, uint32_t n) {
+    if (hold == nullptr) {
+        return;
+    }
+    hold[0] = n;
+    do {
+        invalidate_l1_cache();
+    } while (hold[1] < n);
+}
+
 // To each destination in turn over one connection, its own data, by the route to the target chip:
 //   0: the cable's own connection, on the exit chip
 //   1: a router's on the exit chip's mesh, to the exit chip and out the cable (its direction bit)
 //   2: a router's toward the exit chip's mesh, which routes the rest by the packet's domain exit
 //   3: a unicast inside one domain, with the final destination as the target and no cable override
+// Test hooks, each off at address 0: after each data packet it publishes, the run's count of them into `progress`;
+// a hold (wait_for_release) before each request but the first and before the close.
 void kernel_main() {
     size_t i = 0;
     const uint32_t src_addr = get_arg_val<uint32_t>(i++);
@@ -28,6 +42,8 @@ void kernel_main() {
     const uint32_t exit_chip = get_arg_val<uint32_t>(i++);
     const uint32_t exit_mesh = get_arg_val<uint32_t>(i++);
     const uint32_t out_cable = get_arg_val<uint32_t>(i++);  // the cable's direction bit on the exit chip
+    auto* progress = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
+    auto* hold = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(header_addr);
     for (uint32_t w = 0; w < sizeof(PACKET_HEADER_TYPE) / sizeof(uint32_t); w++) {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header_addr)[w] = 0;
@@ -50,7 +66,12 @@ void kernel_main() {
     auto sender = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(i);
 
     sender.open();
+    uint32_t holds = 0;
+    uint32_t published = 0;
     for (uint32_t d = 0; d < num_dsts; d++) {
+        if (d != 0) {
+            wait_for_release(hold, ++holds);
+        }
         const size_t a = dsts + d * 5;
         const uint32_t dst_x = get_arg_val<uint32_t>(a);
         const uint32_t dst_y = get_arg_val<uint32_t>(a + 1);
@@ -74,7 +95,11 @@ void kernel_main() {
             sender.wait_for_empty_write_slot();
             sender.send_payload_without_header_non_blocking_from_address(src + offset, packet_size);
             sender.send_payload_flush_blocking_from_address(header_addr, sizeof(PACKET_HEADER_TYPE));
+            if (progress != nullptr) {
+                *progress = ++published;
+            }
         }
     }
+    wait_for_release(hold, ++holds);
     sender.close();
 }

@@ -387,6 +387,11 @@ struct WorkerChannel {
     static constexpr uint32_t read_counter_addr = SenderChannelInterfaces::read_counter_addr(CH);
     static constexpr uint8_t credit_cmd_buf = CommandBuffers::worker_credits[CH];
 
+    // An inter-domain router's slots credited between its sessions: the packets it dropped in DRAIN and, at each link
+    // reset, the slots a session sent that its completions had not credited. A session's counters start at 0 but the
+    // worker's credit count is absolute, so every credit adds them.
+    static inline uint32_t credited_between_sessions = 0;
+
     static FORCE_INLINE bool connected(const SenderChannelState<CH>& state) {
         return state.connection_state != tt::tt_fabric::connection_interface::unused_connection_value;
     }
@@ -404,11 +409,13 @@ struct WorkerChannel {
         return false;
     }
 
-    // `returned` slots in all: into the read counter and, while a worker is connected, from there into the worker's L1.
+    // `returned` slots in all, with `credited_between_sessions`: into the read counter and, while a worker is
+    // connected, from there into the worker's L1.
     // With presets the command is all preset (preset_credit): the credit waits for the buffer and sends it.
     __attribute__((noinline)) static void credit(uint32_t returned, bool worker_connected) {
         constexpr uint32_t source = read_counter_addr;
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(source) = returned;
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(source) =
+            returned + (is_inter_domain_router ? credited_between_sessions : 0);
         if (worker_connected) {
             if constexpr (CommandBuffers::presets) {
                 noc_wwrite_with_state<
@@ -471,7 +478,8 @@ private:
     // returned so far sent. Its own function, so the pass calls one function per channel.
     __attribute__((noinline)) static uint32_t connection_event(
         uint32_t semaphore, uint32_t expected, uint32_t returned) {
-        const uint32_t state = open_or_close_worker_connection(interface(), semaphore, expected, returned);
+        const uint32_t state = open_or_close_worker_connection(
+            interface(), semaphore, expected, returned + (is_inter_domain_router ? credited_between_sessions : 0));
         if (expected == tt::tt_fabric::connection_interface::unused_connection_value &&
             state != tt::tt_fabric::connection_interface::unused_connection_value) {
             preset_credit();
@@ -850,6 +858,9 @@ struct CarriedForwarding {
         return carried_forwarding.template get<CH>();
     }
 };
+// An inter-domain router's worker channels' states between its sessions: DRAIN serves them, each session starts from
+// them and leaves its own in them (carry_worker_channels), and the link reset restarts their session counts.
+Each<SenderChannels::worker_channels, SenderChannelState> carried_workers;
 
 struct SenderChannelStates {
     Each<SenderChannels::serviced_vcs, SenderVcState> vcs;
@@ -1202,6 +1213,33 @@ FORCE_INLINE void start_forwarding_channels(SenderChannelStates& states) {
     }
 }
 
+// An inter-domain router's worker channel states between carried_workers and the session's: at a session's start
+// (TO_SESSION) each as DRAIN left it, and back when run() returns. (MASK: the worker channels left to copy.)
+template <bool TO_SESSION, uint32_t MASK = SenderChannels::worker_channels, typename LoopCopy>
+FORCE_INLINE void carry_worker_channels(LoopCopy& loop_copy, SenderChannelStates& states) {
+    if constexpr (MASK != 0) {
+        constexpr size_t CH = lowest_bit(MASK);
+        constexpr size_t VC = SenderChannel<CH>::vc;
+        auto& carried = carried_workers.template get<CH>();
+        if constexpr (CH == SenderVc<VC>::worker_channel) {
+            auto& session = states.template progress_for<VC>(loop_copy).worker;
+            if constexpr (TO_SESSION) {
+                session = carried;
+            } else {
+                carried = session;
+            }
+        } else {
+            auto& session = states.other_workers.template get<CH>();
+            if constexpr (TO_SESSION) {
+                session = carried;
+            } else {
+                carried = session;
+            }
+        }
+        carry_worker_channels<TO_SESSION, without_lowest_bit(MASK)>(loop_copy, states);
+    }
+}
+
 // The sender loop: rounds of passes over the sender channels, with router commands between runs of rounds. A function
 // of its own: its code depends only on this body, and once-per-round work is out of line (router_round.hpp).
 __attribute__((noinline)) void run() {
@@ -1217,6 +1255,9 @@ __attribute__((noinline)) void run() {
             return states.loop_local_progress();
         }
     }();
+    if constexpr (is_inter_domain_router) {
+        carry_worker_channels</*TO_SESSION=*/true>(loop_copy, states);
+    }
     uint32_t channels_in_flight = 0;  // the channels kept in memory with packets not yet completed (or acked)
 
     SenderRound round;
@@ -1232,6 +1273,9 @@ __attribute__((noinline)) void run() {
             }
             after_round<false>(round, loop_copy, states, [] { return false; });
         }
+    }
+    if constexpr (is_inter_domain_router) {
+        carry_worker_channels</*TO_SESSION=*/false>(loop_copy, states);
     }
 }
 

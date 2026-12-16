@@ -106,16 +106,30 @@ Before traffic starts, each rank reports whether its local connections succeeded
 results and fail the case if any rank reports a failure. The connection result deadline allows an additional
 35 seconds per selected cable for a peer’s connect and abort calls. The overall job timeout still applies.
 
+### InterDomainCleanup
+
+Run a case from [test_inter_domain_cleanup.cpp](test_inter_domain_cleanup.cpp) with its suite name, for example
+`TEST=InterDomainCleanup.WorkerKeepsItsConnection`. Use one mesh and one host rank per domain with a router.
+Both ranks must run on the launching host. They coordinate through files in `$OUT/rendezvous`. Domain 1 uses
+devices A and domain 2 uses devices B. `TT_INTER_DOMAIN_FAILED_ID` selects the peer that plays the failed
+domain (default 2).
+
+| Case | What it checks |
+| --- | --- |
+| `CleanupAfterReceiverStall` | Forwarded sends finish while the peer routers are paused. The healthy side needs at least two chips. |
+| `WorkerKeepsItsConnection` | A worker held open across a link reset sends again after reconnect. |
+
 ### Environment
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `TEST` | `Sanity` | gtest filter suffix. |
+| `TEST` | `Sanity` | gtest filter suffix under `InterDomain.`, or with a `.` the whole filter (`InterDomainCleanup.<case>`). |
 | `OUT` | `mktemp -d` | Log directory. |
 | `TIMEOUT` | `600` | `tt-run --job-timeout`, seconds. `tt-triage` runs 30 s before it. |
 | `TT_INTER_DOMAIN_FABRIC` | `FABRIC_2D` | `FabricConfig` name, e.g. a torus config. |
 | `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds for ordinary traffic cases. Lifecycle cases have fixed lengths. |
 | `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Seconds per wait for received data, idle routers or a peer lifecycle event, including the wait for a mesh to reopen. |
+| `TT_INTER_DOMAIN_FAILED_ID` | `2` | `InterDomainCleanup`: the domain (1 or 2) that plays the failed one. |
 | `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
 | `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
 | `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`, reused across runs. Two runs at once on one host need different roots, and with `--hosts` the root must be at the same path on every host. |

@@ -18,6 +18,10 @@
 #     its MGD, or TT_INTER_DOMAIN_ROUTING_PLANES_<domain 0 or 1>=<planes>.
 #   VC1 pass-through is selected by the fabric builder when an MGD's meshes are more than one inter-mesh hop apart
 #     (the quad descriptors). Export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH to force it on a shorter graph.
+# TEST selects a case of InterDomain, or with its suite one of another, e.g. TEST=InterDomainCleanup.WorkerKeepsItsConnection.
+# Cleanup tests require one process per domain, all on this host; they number the domains 1 (A) and 2 (B).
+# TT_INTER_DOMAIN_FAILED_ID selects the simulated failed domain (default 2).
+# A successful run requires both domains to execute at least one test and pass every selected test.
 set -u
 usage="usage: $0 [--hosts <host,...>] <devices A> <devices B> [MGD A] [MGD B]"
 HOSTS=""
@@ -47,10 +51,18 @@ MGD_B=${4:-$MGD_A}
 OUT=${OUT:-$(mktemp -d)}
 mkdir -p "$OUT"
 rm -f "$OUT/triage.log"  # an earlier run's would read as this run's hang
+# InterDomainCleanup's rendezvous files: an earlier run's would read as this run's
+RENDEZVOUS=$OUT/rendezvous
+mkdir -p "$RENDEZVOUS"
+rm -f "$RENDEZVOUS"/d[12].*
 BIN=$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests
 TIMEOUT=${TIMEOUT:-600}
 TEST=${TEST:-Sanity}
-filter="InterDomain.$TEST"
+if [[ $TEST == *.* ]]; then
+    filter=$TEST
+else
+    filter="InterDomain.$TEST"
+fi
 # AllAtOnce reads each router's packet count, which routers keep only when built with bandwidth telemetry
 if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
     export TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH"
@@ -88,6 +100,9 @@ write_overlay() {
                 echo "    env_overrides:"
                 echo "      TT_VISIBLE_DEVICES: \"$devs\""
                 echo "      TT_METAL_CACHE: \"$CACHE_ROOT/r${#world_dom[@]}\""
+                echo "      TT_INTER_DOMAIN_ID: \"$((dom + 1))\""
+                echo "      TT_INTER_DOMAIN_PEER_ID: \"$((2 - dom))\""
+                echo "      TT_INTER_DOMAIN_DIR: \"$RENDEZVOUS\""
                 world_dom+=("$dom")
                 world_mesh+=("$m")
                 world_hrank+=("$h")

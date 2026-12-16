@@ -66,6 +66,9 @@ InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 // Both hosts must confirm success before sending. If only one connects, disconnect that end.
 // Requires a live router in DRAIN, a timeout of 1 to 2^32 - 1 ms, matching layout fingerprints and no pending request.
 // A failed precondition throws std::runtime_error without modifying the port.
+// Before connecting, wait for senders on the port's chip to finish. Packets published after the last drain
+// pass can reach the new peer.
+//
 // On timeout, requests ABORT and waits up to 5 s. Without acknowledgment, throws std::runtime_error with the
 // outcome unresolved. After acknowledgment, SERVICE_TRAFFIC means success even after ABORT. In DRAIN, the call
 // restores the previous peer ID and throws std::runtime_error. Success enables any auxiliary split.
@@ -78,6 +81,10 @@ void connect_inter_domain(
 // Requires a live router. Disables any auxiliary split and returns in DRAIN with no pending request.
 // An idle port needs no command. Otherwise waits up to `timeout` for the peer's marker unless `force` is set.
 // On timeout, forces disconnect and throws std::runtime_error if the router has not reached DRAIN within 5 s.
+//
+// Link reset preserves worker connections and returns outstanding credits. In DRAIN, the router discards
+// packets from workers and forwarding channels, returns their credits and counts them in sender_drained_packets.
+// Stop producers before a graceful disconnect.
 void disconnect_inter_domain(
     const InterDomainPort& port, bool force = false, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 

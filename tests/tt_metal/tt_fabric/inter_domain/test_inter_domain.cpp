@@ -707,6 +707,8 @@ protected:
                 dst.chip,
                 dst.mesh,
                 0,
+                0,  // test hooks off
+                0,
                 1,
                 dst.x,
                 dst.y,
@@ -1143,6 +1145,8 @@ protected:
                 0,
                 0,
                 0,
+                0,  // test hooks off
+                0,
                 1,
                 to.x,
                 to.y,
@@ -1306,6 +1310,8 @@ protected:
                         behind ? behind->chip_id : 0,
                         behind ? *behind->mesh_id : 0,
                         out_cable,
+                        0,  // test hooks off
+                        0,
                         1,  // one destination
                         to.x,
                         to.y,
@@ -1856,6 +1862,8 @@ private:
             exit.chip,
             exit.mesh,
             exit.action,
+            0,  // test hooks off
+            0,
             static_cast<uint32_t>(send.to.size())};
         const uint32_t slot_offset =
             (invalid ? static_cast<uint32_t>(local_rx_.size()) : slot_of(local_rx_, send.from)) * kBytes;

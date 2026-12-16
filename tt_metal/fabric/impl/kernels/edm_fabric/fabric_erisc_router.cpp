@@ -272,7 +272,7 @@ void kernel_main() {
             relay::run_idle();
         }
     } else if constexpr (is_inter_domain_router) {
-        run_inter_domain(args, [&] { run_loop(downstreams); });
+        run_inter_domain([&] { run_loop(downstreams); });
     } else {
         run_loop(downstreams);
     }
