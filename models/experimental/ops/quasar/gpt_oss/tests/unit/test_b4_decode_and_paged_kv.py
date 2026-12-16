@@ -420,9 +420,7 @@ def test_quasar_b4_decode_decoder_layer_matches_b1(mesh_device, monkeypatch, lay
 
     for b in range(B):
         pcc = _pcc(out_b4[b], out_b1[b])
-        logger.info(
-            f"[b4_decode_decoder] layer={layer_idx} user={b} pos={positions[b]}: pcc={pcc:.6f}"
-        )
+        logger.info(f"[b4_decode_decoder] layer={layer_idx} user={b} pos={positions[b]}: pcc={pcc:.6f}")
         assert pcc >= 0.995, f"layer {layer_idx} user {b} B=4 vs B=1 PCC {pcc:.6f} < 0.995"
 
 
@@ -528,9 +526,9 @@ def test_quasar_paged_kv_boundary_recall(mesh_device, sliding_window):
         ttnn.experimental.paged_update_cache(v_cache, tt_v_tok, update_idxs_tensor=pos_tt, page_table=tt_pt_full)
 
     # Prepare decode sinks [NH, 32] pre-divided by scale (matches attention/weights.py).
-    decode_sinks_pt = torch.nn.functional.pad(
-        sinks_pt.view(-1, 1), (0, ttnn.TILE_SIZE - 1), "constant", value=0.0
-    ) / scale
+    decode_sinks_pt = (
+        torch.nn.functional.pad(sinks_pt.view(-1, 1), (0, ttnn.TILE_SIZE - 1), "constant", value=0.0) / scale
+    )
     tt_decode_sinks = ttnn.from_torch(
         decode_sinks_pt.to(torch.bfloat16),
         device=mesh_device,
@@ -581,9 +579,7 @@ def test_quasar_paged_kv_boundary_recall(mesh_device, sliding_window):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         got = ttnn.to_torch(ttnn.get_device_tensors(out_tt)[0]).float().reshape(NH, D)
-        ref = _reference_decode_sdpa(
-            q_pt, k_seq, v_seq, cur_pos=cur_pos, sliding_window=sliding_window, sinks=sinks_pt
-        )
+        ref = _reference_decode_sdpa(q_pt, k_seq, v_seq, cur_pos=cur_pos, sliding_window=sliding_window, sinks=sinks_pt)
         pcc = _pcc(got, ref)
         logger.info(f"[paged_kv_recall] swa={sliding_window} cur_pos={cur_pos}: pcc={pcc:.6f}")
         assert pcc >= 0.999, f"swa={sliding_window} cur_pos={cur_pos} PCC {pcc:.6f} < 0.999"

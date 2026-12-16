@@ -139,9 +139,7 @@ def _decode_forward_batch(
     tt_sdpa_tensor.deallocate(True)
 
     o_proj_mem_cfg = (
-        ttnn.DRAM_MEMORY_CONFIG
-        if (is_quasar() and batch_size > 1)
-        else ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG
+        ttnn.DRAM_MEMORY_CONFIG if (is_quasar() and batch_size > 1) else ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG
     )
     tt_out = prefetch.experimental_linear(
         tt_sdpa_out, weights.o_proj, dtype=ttnn.bfloat16, memory_config=o_proj_mem_cfg
@@ -233,9 +231,7 @@ def decode_forward(
         )
 
     num_local_kv_heads = mesh_config.shard_size(config.num_kv_heads)
-    rope_dram = [
-        ttnn.to_memory_config(r, ttnn.DRAM_MEMORY_CONFIG) if r.is_sharded() else r for r in rope_mats
-    ]
+    rope_dram = [ttnn.to_memory_config(r, ttnn.DRAM_MEMORY_CONFIG) if r.is_sharded() else r for r in rope_mats]
     trans_dram = (
         ttnn.to_memory_config(transformation_mat, ttnn.DRAM_MEMORY_CONFIG)
         if (transformation_mat is not None and transformation_mat.is_sharded())
