@@ -536,6 +536,8 @@ class M4ChunkedAttention(M4PrefillAttention):
             block_ids = ttnn.experimental.topk_large_indices(
                 ttnn.to_layout(blocks, ttnn.ROW_MAJOR_LAYOUT), k=c.topk_blocks
             )
+            if getattr(self, "topk_tap", None) is not None:  # probe only (test_m4_bucket_topk_probe)
+                self.topk_tap.append((blocks, block_ids))
         with zone("expand"):  # device (tt/expand.py); host path: D2H block ids, torch expand/clamp/sort, H2D
             if dev:
                 offs = _const(
