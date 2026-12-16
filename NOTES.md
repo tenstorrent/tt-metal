@@ -237,3 +237,24 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
 - Milestone served-tree-rows of o954 receipted 03:00 PST (task 1946's ROWS note of 01:06 PST).
 - Next: the blx04 kit for the ref2va arm (`tt-project/t1952/run1952b.sh`, own blx04-submit.sh), sent only while the
   yyz2-c21u08 broker is busy or once blx04 has serving's reload fix (message id 6516).
+
+## State 03:08 PST 12-16 (run 7842, 3rd compaction): blx04 kit for the card's ref2va file, being written
+
+- Job 253 (yyz2-c21u08, label r4, arms s8l + sd8l-af + s4l + sd4l-af) was at 9 of 12 clips at 03:05 PST. When chain
+  t1952-c21e ends: copy `out/r4/voice/{audio-*.npy,rows.jsonl,done-*.json}` to `/home/smarton/fasth3/data/t1952/out/r4/voice/`,
+  run first1952.py (`first-r4.jsonl`), ROWS note. Seconds a clip there: 8 forwards 18.7-19.4, 4 forwards 10.1.
+- Finding for the ref2va arm: the tree's ErosMax fast tables are keyed by the file stem (`EROS_MAX_TURBO_STEMS`,
+  `policy.SOL_DEFAULT_ON_WEIGHTS`, `policy.PRUNED_SPEED_DEFAULTS_OFF` hold `v1t`; neither c43101b15110 nor the ltx-rt
+  tip 408bea6357c3 holds `v1tva`). So the card's file is loaded through a link named `v1t.safetensors`
+  (`/home/smarton/fasth3/data/t1952/ref2va/as-v1t/v1t.safetensors -> ../v1r.safetensors`): same defaults as the hybrid,
+  cache name `comfy_pruned_v1t_40222934056_resident_adaln` (the size differs from the hybrid's 40222982712). Serving's
+  planned name `v1tva.safetensors` would run with the pruned speed defaults on and no ErosMax preset unless the tree's
+  tables get that stem: say so in the report.
+- Kit (tt-project/t1952/, staged to /home/smarton/fasth3/data/t1952/job/): run1952b.sh (modes build | run; process r =
+  the card's file with TT_DIT_CACHE_DIR=/home/smarton/fasth3/data/t1952/dit_cache, whose module folders are links to
+  task 1942's; process a = the served hybrid from the same job for the seconds), drive1952b.py (sed copy of
+  tt-project/t1946/c21/drive1946b.py), blx04-submit.sh (template copy, names only, reason set), env1952.yaml,
+  chain1952b.sh (chain_job, CHAIN_BOX=blx04, CHAIN_TASK=1952; gate: sends only while the yyz2-c21u08 broker has a job
+  running or queued, or the file /home/smarton/fasth3/data/t1952/blx04-ok exists).
+- Steps: build (up to 6 tries of 570 s); b1 = r: s8l, sd8l-af, wo8l-af, s4l, sd4l-af (one pass LCM) + a: s4l;
+  b2 = r: st, sd-af, wo-af (the split) + a: st, wo-af. Outputs out/<label>-r/voice and out/<label>-a/voice.
