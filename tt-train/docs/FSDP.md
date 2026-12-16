@@ -339,9 +339,11 @@ the backward, to rebuild the activations the block's backward needs.
 Both forwards all-gather the block's weights. The block's backward follows
 the second forward at once, so the wrapped forward keeps the weights it
 gathered for it, and `backward_pre` finds them gathered. Each weight is
-all-gathered twice per step, as without checkpointing, instead of three
-times. The backward would gather the weights anyway, so this costs no
-memory.
+all-gathered twice per micro-batch, as without checkpointing, instead of
+three times. The backward would gather the weights anyway, so with one FSDP
+unit per checkpointed block, as `train.py` and the GRPO trainer wrap
+models, this costs no memory. Units nested inside one checkpointed block
+stay gathered together from the recompute until each one's backward.
 
 The wrapped forward tells the second run by
 `AutoContext.is_backward_in_progress()`, which is true while

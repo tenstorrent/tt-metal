@@ -293,8 +293,9 @@ def test_micro_batches_add_their_bf16_mean_shards(fsdp_mesh):
 
 # Two micro-batches, each loss scaled by 1/2 as SFTTrainer scales it, against one backward on both micro-batches'
 # samples at once: the same mean gradient. The single backward sums the two samples inside the matmuls, while the
-# micro-batches round each one's gradient to bf16 first and add the shards after the reduce-scatter. The roundings that
-# differ are at most three, each within half a bf16 step (2^-8) of the largest element.
+# micro-batches round each one's gradient to bf16 first and add the shards after the reduce-scatter. Measured on this
+# test, the worst element is off by 1.31 x 2^-8 of the largest one with the bf16 reduce and 0.80 x 2^-8 with the fp32
+# reduce, within the 4 x 2^-8 the atol allows.
 @pytest.mark.requires_device
 @pytest.mark.parametrize("reduce_dtype", [None, ttnn.DataType.FLOAT32], ids=["bf16", "fp32"])
 def test_micro_batches_match_one_batch_of_their_samples(fsdp_mesh, reduce_dtype):
