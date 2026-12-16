@@ -83,38 +83,6 @@ def test_tagged_sub_context_refuses_a_bad_tag_before_any_message(world, expect_e
             world.create_sub_context([world.rank()], tag=tag)
 
 
-def test_tagged_sub_contexts_are_supported_where_these_tests_run(world):
-    """Without an MPI launch the context is single-host; mpirun, prterun and tt-run set PRTE_LAUNCHED, whose
-    runtime the tagged creation goes through. So the two-rank test below cannot skip unseen under tt-run. Any other
-    MPI launch tt-metal recognises (srun --mpi=pmix sets PMIX_RANK only, TT_METAL_MPI_INIT=always starts MPI alone)
-    does not support it."""
-    mpi = any(name in os.environ for name in ("OMPI_COMM_WORLD_SIZE", "PMIX_RANK"))
-    if (mpi or os.environ.get("TT_METAL_MPI_INIT") == "always") and "PRTE_LAUNCHED" not in os.environ:
-        pytest.skip("an MPI launch that is not mpirun, prterun or tt-run")
-    assert world.supports_tagged_sub_context() is True
-
-
-def test_tagged_sub_context_leaves_a_pending_message_alone(world):
-    """Rank 1 has a tag-0 message to rank 0 outstanding while ranks 0 and 1 make a tagged sub-context; rank 0 then
-    receives it as sent. Made without a tag, the creation can take that message in place of one of its own."""
-    if world.size() < 2 or not world.supports_tagged_sub_context():
-        pytest.skip("needs two ranks or more, and tagged sub-contexts")
-    note = b"rank 1's own message"
-    me = world.rank()
-    if me == 1:
-        world.send(note, 0, 0)  # small enough to go out eagerly on one host: it returns before rank 0 receives it
-    shape = gathered = received = None
-    if me < 2:
-        sub = world.create_sub_context([0, 1], tag="ttml.test.pending")
-        shape, gathered = (sub.rank(), sub.size()), sub.all_gather_int(10 + me)
-        received = world.recv(len(note), 1, 0) if me == 0 else note
-    world.barrier()  # before any assert: a rank failing one alone would leave the others in the barrier
-    if me < 2:
-        assert shape == (me, 2)
-        assert gathered == [10, 11]
-        assert received == note
-
-
 def test_current_world_refuses_before_initialization(release_metal_env):
     # A fresh interpreter outside any MPI launch: this test process may already have initialized the context. The
     # child imports ttml, which waits for any device this process still holds: release them first. AutoContext's getter

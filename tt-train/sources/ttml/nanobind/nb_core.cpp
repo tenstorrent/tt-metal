@@ -395,16 +395,9 @@ void py_module(nb::module_& m) {
         auto py_dist_ctx = static_cast<nb::class_<DistributedContext>>(py_distributed.attr("DistributedContext"));
         py_dist_ctx.def_static(
             "get_current_world",
-            []() -> std::shared_ptr<DistributedContext> {
-                // get_current_world() would create the distributed context itself (starting MPI under an MPI
-                // launcher); a process that never asked for it is refused.
-                if (!DistributedContext::is_initialized()) {
-                    throw std::runtime_error(
-                        "the distributed context is not initialized: call ttnn.init_distributed_context() or "
-                        "AutoContext.get_instance().initialize_distributed_context() first");
-                }
-                return DistributedContext::get_current_world();
-            },
+            // AutoContext's getter refuses a process that never initialized the distributed context, which
+            // get_current_world() would otherwise create (starting MPI under an MPI launcher).
+            []() { return ttml::autograd::ctx().get_distributed_context(); },
             "This process's current world: the whole MPI job, or its own sub-context when tt-run split the job. "
             "Raises when the distributed context is not initialized.");
         py_dist_ctx.def("size", [](DistributedContext& self) { return *self.size(); });
