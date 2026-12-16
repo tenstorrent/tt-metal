@@ -139,6 +139,7 @@ __attribute__((noinline, cold)) void drop_worker_packets() {
         state, *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(WorkerChannel<CH>::connection_semaphore_addr));
 }
 
+// Producers need credits even in DRAIN so upstream routers and workers can finish outstanding sends.
 FORCE_INLINE void drop_sender_packets() {
     for_each_index<NUM_SENDER_CHANNELS>([](auto i) {
         constexpr size_t CH = decltype(i)::value;
@@ -156,7 +157,8 @@ FORCE_INLINE void drop_sender_packets() {
     });
 }
 
-// Producers need credits even in DRAIN so upstream routers and workers can finish outstanding sends.
+// Publishes DRAIN and waits for a numbered CONNECT, acknowledging other requests without leaving DRAIN.
+// Returns zero at termination.
 FORCE_INLINE uint32_t drain() {
     auto* c = inter_domain_control();
     set_inter_domain_state(InterDomainState::DRAIN);

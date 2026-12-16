@@ -691,24 +691,22 @@ __attribute__((noinline)) Split split_relay(uint32_t slot) {
 // path its VC takes.
 template <size_t CH>
 FORCE_INLINE bool split_packet(SenderChannelState<CH>& state) {
-    if constexpr (is_inter_domain_router && SenderChannel<CH>::worker && SenderChannel<CH>::vc != 2) {
-        const uint32_t slot = state.progress.next_slot_addr;
-        const Split split = split_relay(slot);
-        if (split == Split::RELAYED) {
-            state.progress.next_slot_addr = slot == SenderChannel<CH>::last_slot_addr
-                                                ? SenderChannel<CH>::first_slot_addr
-                                                : slot + channel_buffer_size;
-            increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
-            ++state.credit_offset;
-            credit_slots<CH>(
-                state,
-                1,
-                SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
-        }
-        return split != Split::NO;
-    } else {
+    if constexpr (((SenderChannels::worker_channels >> CH) & 1u) == 0 || vc_of_sender_channel(CH) == 2) {
         return false;
     }
+    const uint32_t slot = state.progress.next_slot_addr;
+    const Split split = split_relay(slot);
+    if (split == Split::RELAYED) {
+        state.progress.next_slot_addr =
+            slot == SenderChannel<CH>::last_slot_addr ? SenderChannel<CH>::first_slot_addr : slot + channel_buffer_size;
+        increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
+        if constexpr (is_inter_domain_router && SenderChannel<CH>::worker) {
+            ++state.credit_offset;
+        }
+        credit_slots<CH>(
+            state, 1, SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
+    }
+    return split != Split::NO;
 }
 
 // The loop-local VC's worker channel, on the loop's copy of its state (visited every pass): send if it has a packet and
