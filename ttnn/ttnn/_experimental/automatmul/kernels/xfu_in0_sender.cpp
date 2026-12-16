@@ -30,6 +30,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "amm_rd1.h"  // KRN: amm_dram_read, NoC1 DRAM reads <= 1 KiB per command (also without XRS: XAG, decoupled RS)
 #ifdef XRS
 #include "xrs_resid.h"
 #endif
