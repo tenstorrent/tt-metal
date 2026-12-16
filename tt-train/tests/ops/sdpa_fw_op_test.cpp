@@ -2898,6 +2898,51 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_RingRunsMainProgram) {
     EXPECT_GE(paired_cases, 20U) << "the ring shards here must reach main's paired mode";
 }
 
+TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_WideHeadsKeepPairs) {
+    // At D = 256 an uncut causal schedule is main's heavy/light pairs, not longest first (kPairsFromQkTiles in
+    // sdpa_fw_config.cpp): Qwen3.8 TP4 at S = 8k ran 7.6% slower placed longest first. A schedule that cuts
+    // stays free to (Qwen3.8 TP4 at S = 1k), and D = 128 keeps longest first.
+    using namespace ttml::metal::ops::sdpa_fw::device;
+    constexpr uint64_t budget = 1'300'000U;  // a test budget a little under a Blackhole core's L1, as DefaultPick
+    const auto items_per_core = [](const SDPAForwardSchedule& schedule) {
+        std::vector<std::vector<uint32_t>> items(schedule.per_core.size());
+        for (uint32_t core = 0; core < schedule.per_core.size(); ++core) {
+            for (const WorkUnit& unit : schedule.per_core[core]) {
+                for (uint32_t item = unit.item; item < unit.item + unit.num_items; ++item) {
+                    items[core].push_back(item);
+                }
+            }
+            std::sort(items[core].begin(), items[core].end());
+        }
+        return items;
+    };
+    for (const uint32_t cores : {110U, 130U}) {
+        SCOPED_TRACE(fmt::format("{} cores", cores));
+        // Qwen3.8 TP4 at 8k and 16k, Gemma-7B at 8k: D = 256, uncut.
+        for (const auto& [heads, St] :
+             std::vector<std::pair<uint32_t, uint32_t>>{{6U, 256U}, {6U, 512U}, {16U, 256U}}) {
+            SCOPED_TRACE(fmt::format("Hq={} St={}", heads, St));
+            const SDPAForwardShape shape = causal_shape(1U, heads, heads == 6U ? 1U : heads, St, 8U);
+            const ttml::metal::SDPAForwardProgramConfig config{};
+            const SDPAForwardChunks chunks = resolve_chunks(config, shape, budget, cores);
+            const SDPAForwardSchedule picked = schedule_for(config, shape, chunks, cores);
+            EXPECT_EQ(picked.num_slots, 0U);
+            check_schedule(shape, chunks, picked, 1U);
+            const SDPAForwardSchedule pairs = make_schedule(shape, chunks, cores, 1U, /* causal_pairs */ true);
+            EXPECT_EQ(items_per_core(picked), items_per_core(pairs)) << "an uncut D = 256 schedule is main's pairs";
+            // The same shape at D = 128 goes longest first.
+            const SDPAForwardShape narrow = causal_shape(1U, heads, heads == 6U ? 1U : heads, St, 4U);
+            const SDPAForwardSchedule lpt = make_schedule(narrow, chunks, cores, kDefaultMaxPieces);
+            EXPECT_NE(items_per_core(lpt), items_per_core(make_schedule(narrow, chunks, cores, 1U, true)));
+        }
+        // Qwen3.8 TP4 at 1k still cuts.
+        const SDPAForwardShape short_shape = causal_shape(1U, 6U, 1U, 32U, 8U);
+        const ttml::metal::SDPAForwardProgramConfig config{};
+        const SDPAForwardChunks chunks = resolve_chunks(config, short_shape, budget, cores);
+        EXPECT_GT(schedule_for(config, short_shape, chunks, cores).num_slots, 0U);
+    }
+}
+
 // main's program on device, through the single-chip op: a shard that reaches the paired placement (144
 // pairs over the grid) and one that falls back to blocks of rows (4 pairs on 8 cores). Nightly: 16 s, and
 // NIGHTLY_RingChunking_SingleDevice already runs the rows placement; the host-side ring coverage above
