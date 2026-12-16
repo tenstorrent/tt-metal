@@ -111,8 +111,10 @@ class TT_CCL:
 
         self.ring_attention_ccl_core_grid_offset = (full_compute_grid.x - 1, 0)
 
-        # create global semaphore handles
-        self.ring_attention_ccl_semaphore_handles = create_global_semaphores(mesh_device, self.sub_device_crs, 0)
+        # Reserve the same two L1 words up front. Sparse layers never use
+        # dense ring attention. Assign each word to a single protocol for
+        # the lifetime of this mesh, even when both models share it.
+        self._unclaimed_attention_semaphores = create_global_semaphores(mesh_device, self.sub_device_crs, 0)
 
         self.barrier_semaphore_idx = [0, 0, 0]
         self.barrier_semaphore_handles = [[], [], []]
@@ -568,6 +570,28 @@ class TT_CCL:
                 ),
             )
         return self.mla_chunked_kv_buffers[key]
+
+    def _claim_attention_semaphore(self):
+        if self._unclaimed_attention_semaphores:
+            return self._unclaimed_attention_semaphores.pop(0)
+        return ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0)
+
+    def get_ring_attention_semaphores(self):
+        """Claim both handles at dense MLA construction, before trace capture."""
+        return self.get_layer_shared(
+            "ring_attention_semaphores", lambda: [self._claim_attention_semaphore() for _ in range(2)]
+        )
+
+    def get_window_history_semaphore(self):
+        """Only history transfers may increment this persistent tree counter."""
+
+        def claim():
+            semaphore = self._claim_attention_semaphore()
+            # No peer may enter the gather until initialization lands everywhere.
+            ttnn.synchronize_device(self.mesh_device)
+            return semaphore
+
+        return self.get_layer_shared("glm54_window_semaphore", claim)
 
     def get_layer_shared(self, key, build):
         """The object ``build()`` made for ``key`` on this mesh, built on first use: state a model variant's layers

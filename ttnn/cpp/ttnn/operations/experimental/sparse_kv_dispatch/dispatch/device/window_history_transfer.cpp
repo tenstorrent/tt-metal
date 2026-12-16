@@ -30,7 +30,9 @@ struct Inputs {
     Tensor workspace, history, slot, start, end;
 };
 
-auto& destination(const Params& p, const Inputs& t) { return p.mode == WindowTransfer::SAVE ? t.history : t.workspace; }
+auto& destination(const Params& p, const Inputs& t) {
+    return p.mode == WindowTransfer::RESTORE ? t.workspace : t.history;
+}
 
 struct Factory {
     struct shared_variables_t {};
@@ -55,16 +57,18 @@ struct Factory {
         }
         const uint32_t stride = t.workspace.buffer()->aligned_page_size();
         k.named_compile_time_args = {
-            {"save", p.mode == WindowTransfer::SAVE},
+            {"save", p.mode != WindowTransfer::RESTORE},
+            {"paired", p.mode == WindowTransfer::SAVE_RESTORE},
             {"stripe", t.workspace.logical_shape()[2] / 2},
             {"stride", stride},
             {"rows_per_packet", std::min<uint32_t>(32, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() / stride)},
             {"payload", t.workspace.logical_shape()[3] * t.workspace.element_size()},
             {"layers", p.layers},
             {"slots", p.slots}};
-        // Two disjoint staging areas, reused at the same address on every device.
+        // One outgoing area and one independent landing area per direction.
+        const uint32_t buffers = p.mode == WindowTransfer::SAVE_RESTORE ? 3 : 2;
         desc.cbs.push_back(CBDescriptor{
-            .total_size = 2 * window * stride + 256,
+            .total_size = buffers * window * stride + 256,
             .core_ranges = k.core_ranges,
             .format_descriptors = {
                 {CBFormatDescriptor{.buffer_index = 0, .data_format = tt::DataFormat::RawUInt8, .page_size = 64}}}});
@@ -176,6 +180,7 @@ struct Operation {
     static void validate_on_program_cache_hit(const Params& p, const Inputs& t) {
         auto* mesh = t.workspace.device();
         TT_FATAL(p.layer < p.layers, "Invalid history layer");
+        TT_FATAL(p.mode != WindowTransfer::SAVE_RESTORE || p.layer + 1 < p.layers, "Missing successor history");
         TT_FATAL(
             p.semaphore && p.semaphore->device() == mesh && std::get<0>(p.semaphore->attribute_values()).contains(core),
             "Expected a persistent history semaphore on core (0,0)");

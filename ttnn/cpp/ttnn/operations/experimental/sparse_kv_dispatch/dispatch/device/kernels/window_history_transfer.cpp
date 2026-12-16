@@ -15,7 +15,8 @@ using dataflow_kernel_lib::addr_to_l1_ptr;
 
 void kernel_main() {
     constexpr uint32_t chips = 32, window = 128;
-    constexpr bool save = get_named_compile_time_arg_val("save");
+    constexpr bool paired = get_named_compile_time_arg_val("paired");
+    constexpr bool first_save = get_named_compile_time_arg_val("save");
     constexpr uint32_t stripe = get_named_compile_time_arg_val("stripe");
     constexpr uint32_t chunk = chips * stripe;
     constexpr uint32_t stride = get_named_compile_time_arg_val("stride");
@@ -29,7 +30,7 @@ void kernel_main() {
     const auto hist = TensorAccessor(hist_args, get_common_arg_val<uint32_t>(1), stride);
     const uint32_t scalars = (get_write_ptr(0) + 63u) & ~63u;
     const uint32_t outgoing = scalars + 192;
-    const uint32_t incoming = outgoing + window * stride;
+    const uint32_t landing = outgoing + window * stride;
     for (uint32_t i = 0; i < 3; ++i) {
         const auto meta = TensorAccessor(meta_args, get_common_arg_val<uint32_t>(2 + i));
         noc_async_read(meta.get_noc_addr(0), scalars + i * 64, 4);
@@ -58,9 +59,13 @@ void kernel_main() {
     // data notifications cannot arrive until that peer has joined the tree.
     // Reuse two aligned words in the staging CB, outside the metadata reads.
     const uint32_t release = scalars + 16;
-    const uint32_t arrived = scalars + 32;
+    const uint32_t first_arrived = scalars + 32;
+    const uint32_t second_arrived = scalars + 48;
     *addr_to_l1_ptr(release) = 0;
-    *addr_to_l1_ptr(arrived) = 0;
+    *addr_to_l1_ptr(first_arrived) = 0;
+    if constexpr (paired) {
+        *addr_to_l1_ptr(second_arrived) = 0;
+    }
     // Four-way reduction and broadcast tree. Each child sends exactly once
     // before waiting for its parent to release it. Thus a child cannot enter
     // the next gather until this gather consumed all its siblings' signals.
@@ -93,82 +98,94 @@ void kernel_main() {
         return;
     }
     const uint32_t entry = slot * layers + get_common_arg_val<uint32_t>(5);
-    const uint32_t owner = entry % chips;
-    const uint32_t base = entry / chips * window;
-    const uint32_t n = save ? std::min(window, end - start) : std::min(window - 1, start);
-    const uint32_t first = (save ? end : start) - n;
-    // Chunk, stripe, ring and history boundaries are multiples of 32, so
-    // both physical spans share the low five bits of the absolute position.
-    constexpr uint32_t packet = get_named_compile_time_arg_val("rows_per_packet");
-    const auto span = [&](uint32_t i) { return std::min(packet, std::min(n - i, 32u - (first + i) % 32u)); };
-    const uint32_t offset = (start % chunk + 2 * chunk + first - start) % (2 * chunk);
-    const auto row = [&](uint32_t i) { return (offset + i) % (2 * chunk); };
-    const auto chip = [&](uint32_t i) { return row(i) / stripe % chips; };
-    const auto page = [&](uint32_t i) { return row(i) / chunk * stripe + row(i) % stripe; };
-    const auto history = [&](uint32_t i) { return base + (first + i) % window; };
-    const auto src = [&](uint32_t i) { return save ? chip(i) : owner; };
-    const auto dst = [&](uint32_t i) { return save ? owner : chip(i); };
-    barrier();  // Every peer has reserved its landing area and finished the previous layer.
-    if (!save && !start && me == owner) {
-        for (uint32_t i = 0; i < stride / 4; ++i) {
-            addr_to_l1_ptr(outgoing)[i] = 0;
+    // Both receivers must be ready at entry. A fast peer may send the restore
+    // while the save owner is still waiting, even to that same owner.
+    barrier();
+    const auto transfer = [&](bool save, uint32_t index, uint32_t incoming, uint32_t arrived) {
+        const uint32_t owner = index % chips;
+        const uint32_t base = index / chips * window;
+        const uint32_t n = save ? std::min(window, end - start) : std::min(window - 1, start);
+        const uint32_t first = (save ? end : start) - n;
+        // Chunk, stripe, ring and history boundaries are multiples of 32, so
+        // both physical spans share the low five bits of the absolute position.
+        constexpr uint32_t packet = get_named_compile_time_arg_val("rows_per_packet");
+        const auto span = [&](uint32_t i) { return std::min(packet, std::min(n - i, 32u - (first + i) % 32u)); };
+        const uint32_t offset = (start % chunk + 2 * chunk + first - start) % (2 * chunk);
+        const auto row = [&](uint32_t i) { return (offset + i) % (2 * chunk); };
+        const auto chip = [&](uint32_t i) { return row(i) / stripe % chips; };
+        const auto page = [&](uint32_t i) { return row(i) / chunk * stripe + row(i) % stripe; };
+        const auto history = [&](uint32_t i) { return base + (first + i) % window; };
+        const auto src = [&](uint32_t i) { return save ? chip(i) : owner; };
+        const auto dst = [&](uint32_t i) { return save ? owner : chip(i); };
+        if (!save && !start && me == owner) {
+            for (uint32_t i = 0; i < stride / 4; ++i) {
+                addr_to_l1_ptr(outgoing)[i] = 0;
+            }
+            for (uint32_t i = 0; i < window; ++i) {
+                noc_async_write(outgoing, hist.get_noc_addr(base + i), stride);
+            }
         }
-        for (uint32_t i = 0; i < window; ++i) {
-            noc_async_write(outgoing, hist.get_noc_addr(base + i), stride);
+        uint32_t expected = 0;
+        for (uint32_t i = 0; i < n; i += span(i)) {
+            if (src(i) == me) {
+                noc_async_read(
+                    save ? ws.get_noc_addr(page(i)) : hist.get_noc_addr(history(i)),
+                    outgoing + i * stride,
+                    span(i) * stride);
+            } else if (dst(i) == me && (i == 0 || dst(i - 1) != me || src(i - 1) != src(i))) {
+                ++expected;
+            }
         }
-    }
-    uint32_t expected = 0;
-    for (uint32_t i = 0; i < n; i += span(i)) {
-        if (src(i) == me) {
-            noc_async_read(
-                save ? ws.get_noc_addr(page(i)) : hist.get_noc_addr(history(i)),
-                outgoing + i * stride,
-                span(i) * stride);
-        } else if (dst(i) == me && (i == 0 || dst(i - 1) != me || src(i - 1) != src(i))) {
-            ++expected;
-        }
-    }
-    noc_async_read_barrier();
-    for (uint32_t i = 0; i < n; i += span(i)) {
-        if (src(i) != me) {
-            continue;
-        }
-        const uint32_t address = outgoing + i * stride;
-        const uint32_t rows = span(i);
-        if constexpr (stride > payload) {
-            for (uint32_t r = 0; r < rows; ++r) {
-                for (uint32_t j = payload / 4; j < stride / 4; ++j) {
-                    addr_to_l1_ptr(address + r * stride)[j] = 0;
+        noc_async_read_barrier();
+        for (uint32_t i = 0; i < n; i += span(i)) {
+            if (src(i) != me) {
+                continue;
+            }
+            const uint32_t address = outgoing + i * stride;
+            const uint32_t rows = span(i);
+            if constexpr (stride > payload) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    for (uint32_t j = payload / 4; j < stride / 4; ++j) {
+                        addr_to_l1_ptr(address + r * stride)[j] = 0;
+                    }
+                }
+            }
+            if (dst(i) != me) {
+                auto& sender = route(dst(i));
+                fabric_unicast_noc_unicast_write(
+                    &sender,
+                    header,
+                    address,
+                    rows * stride,
+                    tt::tt_fabric::NocUnicastCommandHeader{
+                        safe_get_noc_addr(my_x[0], my_y[0], incoming + i * stride, 0)},
+                    1);
+                noc_async_writes_flushed();
+                if (i + rows == n || dst(i + rows) != dst(i) || src(i + rows) != me) {
+                    bump(dst(i), arrived);
                 }
             }
         }
-        if (dst(i) != me) {
-            auto& sender = route(dst(i));
-            fabric_unicast_noc_unicast_write(
-                &sender,
-                header,
-                address,
-                rows * stride,
-                tt::tt_fabric::NocUnicastCommandHeader{safe_get_noc_addr(my_x[0], my_y[0], incoming + i * stride, 0)},
-                1);
-            noc_async_writes_flushed();
-            if (i + rows == n || dst(i + rows) != dst(i) || src(i + rows) != me) {
-                bump(dst(i), arrived);
+        if (expected) {
+            kda_counter::wait_and_consume(arrived, expected);
+        }
+        for (uint32_t i = 0; i < n; i += span(i)) {
+            if (dst(i) == me) {
+                noc_async_write(
+                    (src(i) == me ? outgoing : incoming) + i * stride,
+                    save ? hist.get_noc_addr(history(i)) : ws.get_noc_addr(page(i)),
+                    span(i) * stride);
             }
         }
+        noc_async_write_barrier();
+    };
+    transfer(first_save, entry, landing, first_arrived);
+    if constexpr (paired) {
+        // The local write barrier drains reads of outgoing before reuse. History
+        // entries differ, and the preceding rows restored to the two-chunk
+        // workspace cannot alias any current row a slower peer is still saving.
+        transfer(false, entry + 1, landing + window * stride, second_arrived);
     }
-    if (expected) {
-        kda_counter::wait_and_consume(arrived, expected);
-    }
-    for (uint32_t i = 0; i < n; i += span(i)) {
-        if (dst(i) == me) {
-            noc_async_write(
-                (src(i) == me ? outgoing : incoming) + i * stride,
-                save ? hist.get_noc_addr(history(i)) : ws.get_noc_addr(page(i)),
-                span(i) * stride);
-        }
-    }
-    noc_async_write_barrier();
     barrier();  // No layer may publish readiness or reuse workspace before the DRAM writes land.
     close_connections(connections);
 }

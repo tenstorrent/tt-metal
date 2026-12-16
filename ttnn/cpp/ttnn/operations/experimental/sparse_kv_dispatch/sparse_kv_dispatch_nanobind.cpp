@@ -19,11 +19,13 @@ namespace ttnn::operations::experimental::sparse_kv_dispatch::detail {
 void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
     nb::enum_<WindowTransfer>(mod, "WindowTransfer")
         .value("RESTORE", WindowTransfer::RESTORE)
-        .value("SAVE", WindowTransfer::SAVE);
+        .value("SAVE", WindowTransfer::SAVE)
+        .value("SAVE_RESTORE", WindowTransfer::SAVE_RESTORE);
     ttnn::bind_function<"window_history_transfer", "ttnn.experimental.">(
         mod,
         "Restore or save a packed 128-row pass-2 history. Collective on a 32-chip mesh. "
-        "RESTORE clears the selected history at start zero. All peers must provide identical metadata "
+        "SAVE_RESTORE saves layer and restores layer + 1. RESTORE clears the selected history at start zero. All peers "
+        "must provide identical metadata "
         "and serialize calls using a dedicated persistent gather semaphore initialized to zero.",
         &window_history_transfer,
         nb::arg("workspace"),
