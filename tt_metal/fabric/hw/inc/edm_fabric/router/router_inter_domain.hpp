@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "ckernel.h"
 #include "router_init.hpp"
 #include "router_receiver.hpp"
 #include "router_sender.hpp"
@@ -155,7 +156,7 @@ template <typename Aborted>
 FORCE_INLINE bool exchange_flags(uint32_t peer_attempt, uint32_t attempt, Aborted aborted) {
     auto* c = inter_domain_control();
     // The disconnect marker and connect flag share a transmit line but occupy separate words.
-    store_in_l1(c->marker[1], flag_word(peer_attempt, attempt));
+    ckernel::store_blocking(&c->marker[1], flag_word(peer_attempt, attempt));
     const uint32_t expected = flag_word(attempt, peer_attempt);
     const auto flag_landed = [c, expected] { return c->peer_flag == expected; };
     return ReceiverLinkTransport::send_with_context_switch(
@@ -192,7 +193,7 @@ __attribute__((noinline, cold)) uint32_t meet_peer(uint32_t request) {
     const auto& rt = l1_routing_table();
     auto* info = reinterpret_cast<volatile tt_l1_ptr handshake_info_t*>(handshake_addr);
     // Handshake word 2 maps local scratch[2] to the peer's padding[0].
-    store_in_l1(info->scratch[2], attempt_number());
+    ckernel::store_blocking(&info->scratch[2], attempt_number());
     if (c->local_domain_id < c->peer_domain_id) {
         fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
             handshake_addr,
@@ -236,7 +237,7 @@ __attribute__((noinline, cold)) bool connect(uint32_t request, uint32_t peer_att
         c->connect_failures++;
     }
     set_inter_domain_state(connected ? InterDomainState::SERVICE_TRAFFIC : InterDomainState::DRAIN);
-    store_in_l1(c->command_ack, request);
+    ckernel::store_blocking(&c->command_ack, request);
     return connected;
 }
 
@@ -263,7 +264,7 @@ __attribute__((noinline, cold)) void exchange_markers() {
             request = inter_domain_request();
             return terminating() || forced(request);
         };
-        store_in_l1(c->marker[0], c->connects);
+        ckernel::store_blocking(&c->marker[0], c->connects);
         const bool sent = SenderLinkTransport::send_with_context_switch(
             reinterpret_cast<uint32_t>(&c->marker[0]),
             reinterpret_cast<uint32_t>(&c->peer_marker),
