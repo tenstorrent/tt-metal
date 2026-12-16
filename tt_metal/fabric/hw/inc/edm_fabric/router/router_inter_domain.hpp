@@ -10,12 +10,12 @@
 
 namespace fabric_router {
 
-FORCE_INLINE bool sync_requested(Phase phase) {
-    return (read_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>() & 0x1FFF) ==
-           (0x0A00 | static_cast<uint32_t>(phase));
+FORCE_INLINE bool sync_requested(EriscSyncPhase phase) {
+    return (read_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>() & k_erisc_sync_mask) ==
+           make_erisc_sync_value(EriscSyncStep::START, phase);
 }
 
-template <Phase PHASE>
+template <EriscSyncPhase PHASE>
 FORCE_INLINE bool finish_step(bool outcome, InterDomainState s) {
     if constexpr (!is_teardown_master) {
         while (!sync_requested(PHASE)) {
@@ -38,7 +38,7 @@ constexpr bool is_receive_relay_channel() {
 }
 
 FORCE_INLINE void drain() {
-    while (!sync_requested(Phase::DRAINED)) {
+    while (!sync_requested(EriscSyncPhase::DRAINED)) {
         for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx) {
             if constexpr (!is_receive_relay_channel<decltype(rx)::value>()) {
                 constexpr uint32_t stream = to_receiver_packets_sent_streams[decltype(rx)::value];
@@ -228,27 +228,27 @@ FORCE_INLINE void run_inter_domain(const RuntimeArgs& args, Loop&& loop) {
         } else {
             receiver::drain();
         }
-        if (!finish_step<Phase::DRAINED>(on, InterDomainState::CONNECT)) {
+        if (!finish_step<EriscSyncPhase::DRAINED>(on, InterDomainState::CONNECT)) {
             break;
         }
         if constexpr (is_teardown_master) {
             on = sender::connect();
         }
-        if (!finish_step<Phase::PEER_CONNECTED>(on, InterDomainState::SERVICE_TRAFFIC)) {
+        if (!finish_step<EriscSyncPhase::PEER_CONNECTED>(on, InterDomainState::SERVICE_TRAFFIC)) {
             continue;
         }
         loop();
         if constexpr (is_teardown_master) {
             on = sender::start_disconnect();
         }
-        if (!finish_step<Phase::SERVICE_DONE>(on, InterDomainState::DISCONNECT)) {
+        if (!finish_step<EriscSyncPhase::SERVICE_DONE>(on, InterDomainState::DISCONNECT)) {
             break;
         }
         init_context_switch_state();
         if constexpr (is_teardown_master) {
             sender::exchange_markers();
         }
-        sync_erisc(Phase::MARKERS_EXCHANGED);
+        sync_erisc(EriscSyncPhase::MARKERS_EXCHANGED);
         if constexpr (is_receiver_role) {
             receiver::reset_link();
         }
