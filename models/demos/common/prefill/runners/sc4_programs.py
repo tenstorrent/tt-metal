@@ -31,7 +31,7 @@ def anchor(mon, chips):
 
 
 def start(mon, stage, cpf, chips, model):
-    if stage not in ((2, 3) if model == "kimi_k3_1" else (0, 3)):
+    if stage not in ((2, 3) if model == "kimi_k3_1" else (0, 3, 5)):
         return 200000
     try:
         cache = {}

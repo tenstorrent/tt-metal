@@ -1638,7 +1638,6 @@
   test_tags:
   - kimi_k3_1
   - k31_runner
-  - moe_gate
   - runner
   - kv_cache
   - k31_packed
