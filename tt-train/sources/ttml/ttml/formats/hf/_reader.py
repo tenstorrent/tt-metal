@@ -12,6 +12,7 @@ coordination.
 from __future__ import annotations
 
 import functools
+import json
 import os
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack
@@ -88,6 +89,10 @@ class HfCheckpoint:
         if allowed_dtypes is None:
             self._allowed_dtypes: tuple[str, ...] | None = None
         else:
+            if isinstance(allowed_dtypes, memoryview):
+                raise TypeError(
+                    f"allowed_dtypes must be an iterable of dtype names, not {type(allowed_dtypes).__name__}"
+                )
             validated_dtypes = validate_str_iterable(allowed_dtypes, source="allowed_dtypes", item_desc="dtype names")
             if not validated_dtypes:
                 raise ValueError("allowed_dtypes must be non-empty or None")
@@ -300,8 +305,23 @@ def _check_missing_sources(
     return resolved
 
 
+def _sig_sort_key(item: Any) -> str:
+    return json.dumps(item, sort_keys=True, separators=(",", ":"))
+
+
 def _arg_sig(value: Any) -> Any:
-    return _callable_sig(value) if callable(value) else repr(value)
+    if callable(value):
+        return _callable_sig(value)
+    if isinstance(value, (list, tuple)):
+        return (type(value).__name__, [_arg_sig(v) for v in value])
+    if isinstance(value, (set, frozenset)):
+        return (type(value).__name__, sorted((_arg_sig(v) for v in value), key=_sig_sort_key))
+    if isinstance(value, Mapping):
+        return (
+            "mapping",
+            sorted(((_arg_sig(k), _arg_sig(v)) for k, v in value.items()), key=_sig_sort_key),
+        )
+    return repr(value)
 
 
 def _callable_sig(fn: Any) -> Any:

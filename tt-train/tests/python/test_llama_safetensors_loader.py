@@ -501,12 +501,14 @@ class TestCoverage:
         import ttml.models.llama.hf_format as llama_hf_format
 
         assert llama_hf_format.LoadResult is LoadResult
+        assert "LoadResult" in dir(llama_hf_format)
         sys.modules.pop("ttml.models.llama.safetensors_loader", None)
         with pytest.warns(DeprecationWarning, match="ttml.models.llama.safetensors_loader is deprecated"):
             mod = importlib.import_module("ttml.models.llama.safetensors_loader")
         assert mod.load_from_safetensors is load_from_safetensors
         assert mod.patch_hf_config is patch_hf_config
         assert mod.LoadResult is LoadResult
+        assert "LoadResult" in dir(mod)
 
     @pytest.mark.parametrize("survivor", ["Llama/fc/weight", "Llama/tok_emb/weight"])
     def test_tying_feeds_whichever_name_survived(self, survivor):
@@ -605,13 +607,20 @@ class TestSources:
         with HfCheckpoint(d_diff) as ckpt, expect_error(RuntimeError, "differs from embed"):
             _check_tied_embeddings(ckpt, rules, ("embed", "head"))
 
-        # NaN in identical positions counts as equal (equal_nan=True), including bf16.
+        # NaN in identical positions counts as equal (equal_nan=True), including mixed BF16/F32 (bypasses uint16 fast path).
         d_nan = tmp_path / "nan"
         d_nan.mkdir()
         emb_nan = emb.astype(ml_dtypes.bfloat16)
         emb_nan[3, 0] = ml_dtypes.bfloat16(np.nan)
-        save_checkpoint(d_nan, {"embed": emb_nan, "head": emb_nan.copy()})
+        save_checkpoint(d_nan, {"embed": emb_nan, "head": emb_nan.astype(np.float32)})
         with HfCheckpoint(d_nan) as ckpt:
+            _check_tied_embeddings(ckpt, rules, ("embed", "head"))
+        d_nan_diff = tmp_path / "nan_diff"
+        d_nan_diff.mkdir()
+        head_nan_diff = emb_nan.astype(np.float32)
+        head_nan_diff[0, 0] = 999.0
+        save_checkpoint(d_nan_diff, {"embed": emb_nan, "head": head_nan_diff})
+        with HfCheckpoint(d_nan_diff) as ckpt, expect_error(RuntimeError, "differs from embed"):
             _check_tied_embeddings(ckpt, rules, ("embed", "head"))
 
         # Shape mismatch between head and embed is refused without reading tensor data.
@@ -1657,8 +1666,11 @@ class TestLoad:
             tied_embeddings=("embed", "head"),
             prepare_load=lambda ckpt, names, sp: None,
         )
+
         # Positional HfSpec(rules, patch_hf_config) keeps patch_hf_config as the second field; both types remain hashable.
-        patcher = lambda c: None
+        def patcher(c):
+            return None
+
         assert HfSpec((r,), patcher).patch_hf_config is patcher
         assert isinstance(hash(spec), int) and isinstance(hash(Llama.hf_spec(coverage_config())), int)
         with expect_error(TypeError, "does not support item assignment"):
@@ -1676,22 +1688,23 @@ class TestLoad:
             HfSpec(rules=(r,), aliases=["a"])
         with expect_error(ValueError, "must be non-empty"):
             HfSpec(rules=(r,), aliases={"a": ""})
-        with expect_error(TypeError, "ignored_key_suffixes must be an iterable"):
-            HfSpec(rules=(r,), ignored_key_suffixes=".inv_freq")
-        with expect_error(TypeError, "ignored_key_suffixes must be an iterable"):
-            HfSpec(rules=(r,), ignored_key_suffixes={".inv_freq": False})
+        for bad_suffixes in (".inv_freq", {".inv_freq": False}, memoryview(b"")):
+            with expect_error(TypeError, "ignored_key_suffixes must be an iterable"):
+                HfSpec(rules=(r,), ignored_key_suffixes=bad_suffixes)
+        with expect_error(TypeError, "tied_embeddings must be a"):
+            HfSpec(rules=(r,), tied_embeddings=memoryview(b"ab"))
         with expect_error(ValueError, "length 2"):
             HfSpec(rules=(r,), tied_embeddings=("only_one",))
         with expect_error(ValueError, "must differ"):
             HfSpec(rules=(r,), tied_embeddings=("embed", "embed"))
         with expect_error(TypeError, "prepare_load must be callable"):
             HfSpec(rules=(r,), prepare_load="bad")
-        with expect_error(TypeError, "iterable of parameter names"):
-            HfLoadPlan(allow_row_padding={"p": False})
-        with expect_error(TypeError, "iterable of parameter names"):
-            HfLoadPlan(slice_rows={"p": 4})
-        with expect_error(TypeError, "iterable of parameter names"):
-            HfLoadPlan(slice_rows="p")
+        for bad_pad in ({"p": False}, memoryview(b"")):
+            with expect_error(TypeError, "iterable of parameter names"):
+                HfLoadPlan(allow_row_padding=bad_pad)
+        for bad_slice in ({"p": 4}, "p", memoryview(b"")):
+            with expect_error(TypeError, "iterable of parameter names"):
+                HfLoadPlan(slice_rows=bad_slice)
 
     def test_fail_closed_spec_forms_open_checkpoint_and_load_result_str(self, tmp_path, monkeypatch, expect_error):
         w = np.arange(8, dtype=np.float32).reshape(4, 2)
@@ -1725,6 +1738,61 @@ class TestLoad:
                 hf_format.load(model, ckpt, canonical_name=lambda n: n)
             res2 = hf_format.load(model, ckpt)
             assert res2.loaded == ("p1",)
+        with expect_error(TypeError, "allowed_dtypes must be an iterable"):
+            HfCheckpoint(tmp_path, allowed_dtypes=memoryview(b""))
+
+        # Explicit spec forms: (ModelClass, cfg), callable, bare class refusal, canonical_name override,
+        # prepare_load rules override & invalid return type, slice_rows/allow_row_padding guards, and fused layout check.
+        assert hf_format.load(no_spec_model, tmp_path, spec=(type(model), model.config)).loaded == ("p1",)
+        assert hf_format.load(no_spec_model, tmp_path, spec=lambda _names: spec).loaded == ("p1",)
+        assert hf_format.load(
+            no_spec_model,
+            tmp_path,
+            spec=HfSpec(rules=(WeightRule.one_to_one("p1", "w", (4, 2)),)),
+            canonical_name=lambda n: n.removeprefix("raw_"),
+        ).loaded == ("p1",)
+        with expect_error(TypeError, "pass \\(StubModel, config\\)"):
+            hf_format.load(no_spec_model, tmp_path, spec=type(model))
+        with expect_error(TypeError, "canonical_name must be callable"):
+            hf_format.load(model, tmp_path, canonical_name="bad")
+        bad_plan_spec = HfSpec(rules=(WeightRule.one_to_one("p1", "w", (4, 2)),), prepare_load=lambda *_: "bad")
+        with expect_error(TypeError, "must return an HfLoadPlan or None"):
+            hf_format.load(no_spec_model, tmp_path, spec=bad_plan_spec)
+        override_rules_spec = HfSpec(
+            rules=(WeightRule.one_to_one("p_unused", "raw_w", (4, 2)),),
+            prepare_load=lambda *_: HfLoadPlan(rules=(WeightRule.one_to_one("p1", "raw_w", (4, 2)),)),
+        )
+        assert hf_format.load(model, tmp_path, spec=override_rules_spec).loaded == ("p1",)
+
+        # slice_rows rejects non-1-to-1 / transformed / 1-D / short checkpoint; allow_row_padding rejects 1-D.
+        d_guards = tmp_path / "guards"
+        d_guards.mkdir()
+        save_checkpoint(
+            d_guards,
+            {
+                "v1d": np.ones(4, np.float32),
+                "short2d": np.ones((2, 2), np.float32),
+                "tr2d": np.ones((2, 4), np.float32),
+            },
+        )
+        m_g, _, _, _ = self._stub_model(
+            monkeypatch, {"p1d": (1, 1, 1, 4), "p2d": (1, 1, 4, 2), "ptr": (1, 1, 4, 2)}, has_hf_spec=False
+        )
+        g_spec = HfSpec(
+            rules=(
+                WeightRule.one_to_one("p1d", "v1d", (4,)),
+                WeightRule.one_to_one("p2d", "short2d", (4, 2)),
+                WeightRule.one_to_one("ptr", "tr2d", (2, 4), transforms=(Transpose(),)),
+            )
+        )
+        with expect_error(ValueError, "1-to-1 untransformed 2-D"):
+            hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("p1d",))
+        with expect_error(ValueError, "1-to-1 untransformed 2-D"):
+            hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("ptr",))
+        with expect_error(RuntimeError, r"implies \[>= 4, 2\]"):
+            hf_format.load(m_g, d_guards, spec=g_spec, slice_rows=("p2d",))
+        with expect_error(ValueError, "supports only 2-D"):
+            hf_format.load(m_g, d_guards, spec=g_spec, allow_row_padding=("p1d",))
 
     def test_loads_n_to_1_split_rule_and_nm_repack_through_hf_load(self, tmp_path, monkeypatch):
         """``hf.load`` streams target-fused (N TTML <-> 1 HF) and N <-> M rules directly through DCP."""
@@ -2052,20 +2120,20 @@ class TestLoad:
         sym_res, sym_err = _run_ranks(2, symlink_same_logical)
         assert not sym_err and all(val.loaded == ("p1", "p2") for val in sym_res.values()), (sym_res, sym_err)
 
-        # CustomTransform agreement sig is process-stable (including functools.partial wrapping callables).
+        # CustomTransform agreement sig is process-stable (including functools.partial wrapping callables & containers).
         import functools
 
         def make_ct():
             def helper(x):
                 return x
 
-            def fwd(fn, x):
+            def fwd(fn, bag, x, *, opts):
                 return fn(x)
 
             def inv(x):
                 return x
 
-            return CustomTransform(functools.partial(fwd, helper), inv)
+            return CustomTransform(functools.partial(fwd, helper, [helper], opts={1, "a", helper}), inv)
 
         r_a = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(make_ct(),))
         r_b = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(make_ct(),))
@@ -2080,13 +2148,13 @@ class TestLoad:
         ), phase_err
         assert reshards == [0, 0]
 
-        # GRPO remote-rollout regression: 2-rank world where only rank 0 loads with ranks=[0] then sends handshake,
-        # while rank 1 blocks on recv_bytes without calling hf.load.
+        # GRPO remote-rollout regression: 2-rank world where only rank 0 loads via load_from_safetensors(..., ranks=[0])
+        # then sends handshake, while rank 1 blocks on recv_bytes without calling load.
         def grpo_remote_rollout(group, _fake):
             tls.rank = group.rank
             tls.group = group
             if group.rank == 0:
-                res = hf_format.load(M(), d1, ranks=[0])
+                res = load_from_safetensors(M(), d1, ranks=[0])
                 group.transport.send_bytes(b"ready", 1)
                 return res.loaded
             return group.transport.recv_bytes(5, 0)
