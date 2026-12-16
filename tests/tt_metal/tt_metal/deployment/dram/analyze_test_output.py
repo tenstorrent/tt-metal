@@ -33,7 +33,21 @@ columns = [
     "bank",
     "status",
     "error rate",
+    "write_gbps",
+    "read_gbps",
+    "write_bpc",
+    "read_bpc",
 ] + patterns
+
+# Added after the pattern columns when the JSON holds EDC data (DRAM_TEST_EDC_CHECK=1).
+edc_columns = [
+    "temp_top_c",
+    "temp_bottom_c",
+    "corr_rd",
+    "corr_wr",
+    "uncorr_rd",
+    "uncorr_wr",
+]
 
 
 @dataclass
@@ -42,6 +56,10 @@ class Bank:
     total_bytes: int
     passed: bool
     patterns: dict
+    write_gbps: float = 0.0
+    read_gbps: float = 0.0
+    write_bpc: float = 0.0
+    read_bpc: float = 0.0
 
 
 @dataclass
@@ -101,31 +119,65 @@ def process_test(test: dict) -> Test:
         for b, bank in ch["banks"].items():
             pat: dict = extract_errors(test["errors"], c, b)
             errors = bank["read_errors"] + bank["write_errors"]
-            banks[b] = Bank(errors, bank["checked_bytes"], errors == 0, pat)
+            banks[b] = Bank(
+                errors,
+                bank["checked_bytes"],
+                errors == 0,
+                pat,
+                bank.get("write_gbps", 0.0),
+                bank.get("read_gbps", 0.0),
+                bank.get("write_bpc", 0.0),
+                bank.get("read_bpc", 0.0),
+            )
 
         chips[c] = Chip(c, bdf, banks)
 
     return Test(test["name"], test["name"].split("_")[1], test["status"] != "FAILED", chips)
 
 
-def prepare_rows(tests: list[Test]):
+def prepare_rows(tests: list[Test], edc: list[dict]):
+    # The EDC read is per (chip, GDDR module). A bank row takes the module with the same index as the bank.
+    edc_by_module = {(e["dev_id"], str(e["module"])): e for e in edc}
     rows = []
     for t in tests:
         for c in t.chips:
             ch = t.chips[c]
             for b in ch.banks:
                 bank = ch.banks[b]
-                error_rate = bank.errors / bank.total_bytes * 1e6
+                # total_bytes is 0 when the log has mismatches for the bank but no DRAM_BW line.
+                error_rate = bank.errors / bank.total_bytes * 1e6 if bank.total_bytes else None
+                if error_rate is None:
+                    error_rate_text = "n/a" if bank.errors else "0"
+                else:
+                    error_rate_text = f"{error_rate:.2f}ppm" if error_rate else "0"
                 row = [
                     t.short_name,
                     ch.id,
                     ch.bdf,
                     b,
                     "OK" if bank.passed else "FAIL",
-                    f"{error_rate:.2f}ppm" if error_rate else "0",
+                    error_rate_text,
+                    f"{bank.write_gbps:.2f}",
+                    f"{bank.read_gbps:.2f}",
+                    f"{bank.write_bpc:.2f}",
+                    f"{bank.read_bpc:.2f}",
                 ]
 
                 row += ["FAIL" if bank.patterns.get(p, False) else "OK" for p in patterns]
+
+                if edc:
+                    e = edc_by_module.get((ch.id, b))
+                    if e is None:
+                        row += [""] * len(edc_columns)
+                    else:
+                        row += [
+                            f'{e["temp_top"]:.1f}',
+                            f'{e["temp_bottom"]:.1f}',
+                            e["corr_rd"],
+                            e["corr_wr"],
+                            e["uncorr_rd"],
+                            e["uncorr_wr"],
+                        ]
 
                 rows.append(row)
 
@@ -162,9 +214,15 @@ def main():
     with open(inf, "r") as f:
         data = json.load(f)
 
+    # test_runner.py writes {"runs": [...], "edc": [...]}; older versions wrote a bare list of runs.
+    edc: list[dict] = []
+    if isinstance(data, dict):
+        edc = data.get("edc", [])
+        data = data["runs"]
+
     tests = [process_test(t) for t in data]
-    rows = prepare_rows(tests)
-    write_csv(outf, rows, columns)
+    rows = prepare_rows(tests, edc)
+    write_csv(outf, rows, columns + edc_columns if edc else columns)
 
 
 if __name__ == "__main__":
