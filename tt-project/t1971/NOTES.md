@@ -711,3 +711,40 @@ yyz2-c21u08: one ssh read at 11:59 PST gave rc=0 (device scoring open again; CPU
 - ssh read of yyz2-c21u08 at 11:59 PST: rc=0 (the one read of this wake). Device scoring open again.
 - Still to post: 'ROWS lcm cell fl6, nine seeds' + 'VERDICT fl6: miss' with pairs; fl5p4 lamp row; nine-seed rows of
   st10p4, st5p4, tx10p4, fl5p4; CPU rescore lines (tx5 first); receipts o1030, o1045.
+
+## State 12:20 PST 12-16 (run 8042): fl6 nine-seed rows and 'VERDICT fl6: miss' posted; the other nine-seed reads wait
+
+Times: the two blocks above labelled 12:02 and 12:06 PST were written at 12:01 and 12:04 PST (commit times).
+
+Posted this run (texts in /home/smarton/fasth3/data/t1971/): note-fl6nine.txt ('ROWS lcm cell fl6, nine seeds'),
+note-fl6verdict.txt ('VERDICT fl6: miss': lamp row seed 50 +11.31 against the 8 line; loudness seed 49 +1.59 LU against 1;
+flicker, background and look pass over nine seeds), note-cpu-1.txt (CPU rows: tx5 subject on 0.98346 against bar 0.98343,
+pass by 0.00003; fl10p4 background on 0.97586 against bar 0.97467, pass), note-fl5p4lamp.txt (lamp row of fl5p4, a row only).
+fl6 look of seeds 45-50: pass on 6 of 6 (blind subagent, frames in data/t1971/look/fl6n/); lights differ between the arms
+on seeds 45, 46, 47, 48 and 50. VBench rows of fl6's seeds 45-50 are not in yet (they cannot turn the miss): add them to
+the final table.
+
+fl5p4 blind lamp count (rule of 09:47 PST as for fl5; sheets by `lampsheets1971.sh fl5p4 j4 j16`, blind.txt written before
+the key was opened): off 3 of 9 (seeds 42, 44, 48), on 3 of 9 (seeds 42, 44, 48): inside the rule. Record:
+data/t1971/lamps-fl5p4/count.txt.
+
+Obligations o1030 and o1045 both read 'received' (`ttp obligation show`): nothing left to record.
+
+Detached and alive at 12:17 PST (pids from ps): after-job.sh j14 (run 7999's t1971-after-j14; reads st10p4n, then st5p4n,
+tx10p4n), after-job.sh j16 (child of run 7999's t1971-reread; reads fl5p4n), rescore.sh (run 7999's t1971-rescore: list
+motion-a now, then fast-b, motion-b), and run 8042's t1971-dev-nine (`fasth3-score-device --list score/list-dev-nine.txt`:
+the 60 clips of seeds 45-50 on yyz2-c21u08's broker; it was still copying clips at 12:17 PST).
+Lists changed: list-fast-b.txt has fl15 first, no fl5 lines, and at lines 13-24 the 12 background lines of tx10p4n
+(logs score/cpuf-tx10p4n-<arm>-s<seed>.log: the CPU background rows of seeds 45-50 the tx10p4 rule asks for); copies
+before each change: list-fast-b.with-fl5.txt, list-fast-b.before-tx10p4n.txt, list-motion-b.with-fl5.txt.
+
+Next run, in this order:
+1. Looks first, before any digest line is read: a blind subagent on the worst-frame sheets and pair clips of fl5p4n,
+   st5p4n, st10p4n and tx10p4n (/home/smarton/fasth3/private/lcm-device-step-cells/<cell>n/), by the look rule at the top.
+2. `tt-project/harness/bin/fasth3-cpu bash tt-project/t1971/finish-nine.sh`, then read data/t1971/read/digest-nine.txt
+   (judge, nine-seed lines, misses with bars, seconds of j14 and j16, CPU rows).
+3. Post 'ROWS lcm cell fl5p4, nine seeds' (median background ratio at most 1.25, lamp count above, looks, misses with
+   bars) and 'ROWS lcm cells nine seeds st10p4, st5p4, tx10p4'; a VERDICT line only where the written rule is met.
+4. CPU rescore rows as they come (`cpurows1971.py`): motion of tx5, fl10p4, st6; fl15 background and motion ('STOP fl15'
+   at once if a row is under its bar); the others after.
+5. The final per-cell table and the hand-off (follow-ups: item 6 of 'Next run' further up).

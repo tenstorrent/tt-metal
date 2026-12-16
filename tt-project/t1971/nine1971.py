@@ -69,6 +69,16 @@ if cell == "fl6":
     lu = [r[R]["sound"]["lufs"] - r[L]["sound"]["lufs"] for r in rows]
     print("loudness on - off (LU) by seed 42-50: %s | over 1 LU: %s" % (
         fmt(lu), ",".join("s" + s for s, x in zip(seeds, lu) if abs(x) > 1) or "none"))
+elif cell.startswith("fl5"):
+    # nine-seed rule of fl5 and fl5p4 (09:47 PST): the median of the nine per-seed background ratios is at most 1.25;
+    # the lamp count is a blind look (lampsheets1971.sh), not judged here
+    med = st.median(ratio)
+    print("  fl5 rule: median ratio %.3f (at most 1.25): %s | seeds over 1.25: %s" % (
+        med, "pass" if med <= 1.25 else "MISS", ",".join(s for s, x in zip(seeds, ratio) if x > 1.25) or "none"))
+    lu = [r[R]["sound"]["lufs"] - r[L]["sound"]["lufs"] for r in rows]
+    print("loudness on - off (LU) by seed 42-50: %s | over 1 LU: %s" % (
+        fmt(lu), ",".join("s" + s for s, x in zip(seeds, lu) if abs(x) > 1) or "none"))
+    rule("head shift f1-8", hs, +1, 2)
 elif cell.startswith("st"):
     rule("head shift f1-8", hs, +1, 2)
 else:
