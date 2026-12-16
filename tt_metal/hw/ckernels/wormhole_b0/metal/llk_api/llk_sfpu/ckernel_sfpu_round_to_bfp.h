@@ -24,6 +24,20 @@ namespace sfpu {
 // to the grid, and subtracting the constant back is exact. A value that rounds up past the largest mantissa is clamped
 // back to it, as the host does, and the result is scaled back. Blocks of inf/NaN, or whose largest value is at least
 // 2^127 (no exact down-scale to [1, 2) exists for them), are left to the packer.
+// The host aligns each mantissa to the block exponent with a right shift, which drops the bits below 2^-23 of the
+// block scaled to [1, 2), and rounds what is left. Clearing those bits of a scaled value v (the lowest 127 - exponent
+// of its mantissa, all of them below 2^-23) keeps a value just above a tie on the host's side of it.
+sfpi_inline sfpi::vFloat round_to_bfp_host_aligned(sfpi::vFloat v) {
+    const sfpi::vInt dropped = 127 - sfpi::exexp(v, sfpi::ExponentMode::Biased);
+    v_if(dropped >= 24) { v = 0.0f; }
+    v_elseif(dropped > 0) {
+        v = sfpi::as<sfpi::vFloat>(
+            sfpi::shft(sfpi::shft(sfpi::as<sfpi::vUInt>(v), 0 - dropped, sfpi::ShiftMode::Logical), dropped));
+    }
+    v_endif;
+    return v;
+}
+
 template <bool APPROXIMATION_MODE, int ITERATIONS, std::uint32_t MANT_BITS>
 inline void calculate_round_to_bfp() {
     static_assert(MANT_BITS == 7 || MANT_BITS == 3, "Bfp8_b keeps 7 mantissa bits, Bfp4_b 3");
@@ -51,8 +65,10 @@ inline void calculate_round_to_bfp() {
         v_if(block_exp > 0 && block_exp < 254) {
             const sfpi::vFloat to_unit = sfpi::setexp(sfpi::vFloat(1.0f), 254 - block_exp);
             const sfpi::vFloat from_unit = sfpi::setexp(sfpi::vFloat(1.0f), block_exp);
-            const sfpi::vFloat even_rounded = (even * to_unit + ROUNDING_CONSTANT) - ROUNDING_CONSTANT;
-            const sfpi::vFloat odd_rounded = (odd * to_unit + ROUNDING_CONSTANT) - ROUNDING_CONSTANT;
+            const sfpi::vFloat even_rounded =
+                (round_to_bfp_host_aligned(even * to_unit) + ROUNDING_CONSTANT) - ROUNDING_CONSTANT;
+            const sfpi::vFloat odd_rounded =
+                (round_to_bfp_host_aligned(odd * to_unit) + ROUNDING_CONSTANT) - ROUNDING_CONSTANT;
             sfpi::dst_reg[0] =
                 sfpi::copysgn(sfpi::min(sfpi::abs(even_rounded), sfpi::vFloat(LARGEST)) * from_unit, even);
             sfpi::dst_reg[1] = sfpi::copysgn(sfpi::min(sfpi::abs(odd_rounded), sfpi::vFloat(LARGEST)) * from_unit, odd);

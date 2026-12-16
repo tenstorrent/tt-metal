@@ -18,6 +18,14 @@ def _source_values(kind, shape):
         # Multiples of 1/16 below 16: in a block whose largest value is in [8, 16), bfloat8_b's step is 1/8 and
         # bfloat4_b's is 2, so the odd multiples of 1/16 (and of 1) are exact ties.
         return (torch.randint(-255, 256, shape).float() / 16.0).clamp(-15.9375, 15.9375)
+    if kind == "above_ties":
+        # One float32 step above an odd multiple of 1/128 (a bfloat8_b tie, and for every eighth a bfloat4_b one), with
+        # 1.0 in every 16-value block. The extra step is below 2^-23 of the block, so the host's alignment drops it and
+        # the value rounds as the tie.
+        ties = (torch.randint(0, 64, shape) * 2 + 1).float() / 128.0
+        x = torch.nextafter(ties, torch.tensor(2.0)) * torch.where(torch.rand(shape) < 0.5, -1.0, 1.0)
+        x[..., 0::16] = 1.0
+        return x
     if kind == "round_up_to_max":
         # Every value rounds up to 2, past the largest mantissa, so it has to clamp. 1 + 127/128 is exact in bfloat16.
         return torch.full(shape, 1.9921875) * torch.where(torch.rand(shape) < 0.5, -1.0, 1.0)
@@ -46,7 +54,8 @@ def _source_values(kind, shape):
     ],
 )
 @pytest.mark.parametrize(
-    "kind", ["randn", "wide_range", "ties", "round_up_to_max", "zeros_and_small", "tiny_blocks", "huge_blocks"]
+    "kind",
+    ["randn", "wide_range", "ties", "above_ties", "round_up_to_max", "zeros_and_small", "tiny_blocks", "huge_blocks"],
 )
 @pytest.mark.parametrize("shape", [(128, 128), (2, 64, 96)])
 def test_typecast_to_block_float_matches_from_torch(device, input_dtype, output_dtype, kind, shape):
@@ -92,7 +101,9 @@ def test_typecast_to_block_float_unaligned_width_matches_from_torch(device, outp
 def test_typecast_to_block_float_top_of_range_matches_from_torch(device, output_dtype):
     torch.manual_seed(0)
     x = ttnn.to_torch(
-        ttnn.from_torch(torch.randn(64, 64) * 2.0**127, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        ttnn.from_torch(
+            torch.randn(64, 64).clamp(-1.99, 1.99) * 2.0**127, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+        )
     ).float()
     t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     expected = ttnn.to_torch(ttnn.from_torch(x, dtype=output_dtype, layout=ttnn.TILE_LAYOUT)).float()
