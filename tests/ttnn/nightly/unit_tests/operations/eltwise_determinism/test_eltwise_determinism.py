@@ -126,6 +126,11 @@ def _make_torch(shape, torch_dtype, values, seed):
         out = raw * 98.0 + 2.0
     elif values == "mid":  # [3, 10]  -- multigammaln_bw
         out = raw * 7.0 + 3.0
+    elif values == "special":  # (-100, 100) with NaN, +inf and -inf spread through it -- the classifiers
+        out = raw * 200.0 - 100.0
+        flat = out.view(-1)
+        for offset, value in enumerate((float("nan"), float("inf"), -float("inf"))):
+            flat[offset::7] = value
     else:  # "range": (-100, 100)
         out = raw * 200.0 - 100.0
     return out.to(torch_dtype)
@@ -181,7 +186,9 @@ def _as_bytes(tensor):
 
 
 def _outputs_of(result, count):
-    return [result[i] for i in range(count)] if isinstance(result, (list, tuple)) else [result]
+    outputs = list(result) if isinstance(result, (list, tuple)) else [result]
+    assert len(outputs) >= count, f"expected {count} outputs, got {len(outputs)}"
+    return outputs[:count]
 
 
 def _relu6(x):
@@ -221,11 +228,11 @@ UNARY_OPS = [
     OpSpec("hardtanh", ttnn.hardtanh, torch.nn.functional.hardtanh),
     OpSpec("i0", ttnn.i0, torch.i0, values="small"),
     OpSpec("identity", ttnn.identity, lambda x: x),
-    OpSpec("isfinite", ttnn.isfinite, torch.isfinite),
-    OpSpec("isinf", ttnn.isinf, torch.isinf),
-    OpSpec("isnan", ttnn.isnan, torch.isnan),
-    OpSpec("isneginf", ttnn.isneginf, torch.isneginf),
-    OpSpec("isposinf", ttnn.isposinf, torch.isposinf),
+    OpSpec("isfinite", ttnn.isfinite, torch.isfinite, values="special"),
+    OpSpec("isinf", ttnn.isinf, torch.isinf, values="special"),
+    OpSpec("isnan", ttnn.isnan, torch.isnan, values="special"),
+    OpSpec("isneginf", ttnn.isneginf, torch.isneginf, values="special"),
+    OpSpec("isposinf", ttnn.isposinf, torch.isposinf, values="special"),
     OpSpec("lez", ttnn.lez, lambda x: x <= 0),
     OpSpec("lgamma", ttnn.lgamma, torch.lgamma, values="positive"),
     OpSpec("log", ttnn.log, torch.log, values="positive"),
@@ -600,6 +607,7 @@ def test_eltwise_deterministic_and_correct(device, spec, dtype):
 
     # Correctness. Determinism alone would also hold for an op that is consistently wrong.
     expected = _golden_for(spec, torch_operands, device)
+    assert len(expected) == spec.outputs, f"expected {spec.outputs} golden outputs, got {len(expected)}"
     actual = _outputs_of(last, spec.outputs)
     mismatches = []
     for out_index, (want, got) in enumerate(zip(expected, actual)):
