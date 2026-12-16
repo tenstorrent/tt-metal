@@ -390,9 +390,12 @@ static void log_dram_bank_result_table(const DramGalaxySummary& s) {
     log_info(tt::LogTest, "{}", header);
     log_info(tt::LogTest, "{}", make_separator());
 
+    std::vector<std::pair<std::string, std::string>> rows;
+    rows.reserve(s.chips.size());
+
     for (const auto& chip : s.chips) {
         std::string row = "|";
-        const auto bdf = pci_bdf_for_device_id(chip.device_id);
+        auto bdf = pci_bdf_for_device_id(chip.device_id);
         const auto [ubb_tray, location] = test_dram_ubb_tray_and_location_from_bdf(bdf);
         row += make_left_cell(bdf, bdf_col_width) + "|";
         row += make_left_cell(ubb_tray, ubb_col_width) + "|";
@@ -406,7 +409,12 @@ static void log_dram_bank_result_table(const DramGalaxySummary& s) {
             }
         }
 
-        log_info(tt::LogTest, "{}", row);
+        rows.emplace_back(std::move(bdf), std::move(row));
+    }
+
+    std::ranges::stable_sort(rows, {}, &std::pair<std::string, std::string>::first);
+    for (const auto& row : rows) {
+        log_info(tt::LogTest, "{}", row.second);
     }
 
     log_info(tt::LogTest, "{}", make_separator());
