@@ -912,8 +912,8 @@ extern "C" void (__builtin_rvtt_ttreplay)(volatile unsigned long *, unsigned, un
         IP,                                                          \
         TT_OP_SFPLUTFP32(lreg_dest, instr_mod1),                     \
         TT_IP_FLAGS(0x95, (instr_mod1), false, false, false, false), \
-        TT_IP_REG(lreg_dest) /*DST_MASK*/,                           \
-        TT_IP_REG(3) /*SRC_MASK*/)
+        (TT_IP_IF(instr_mod1, 0xff00) ? TT_IP_REGS_UNKNOWN_MASK : TT_IP_REG(lreg_dest)) /*DST_MASK*/, \
+        (TT_IP_REG(3) | TT_IP_REG(11) | TT_IP_REG(12) | TT_IP_REG(13) | TT_IP_REG(14) | TT_IP_REG_IF(7, instr_mod1, 0xff00)) /*SRC_MASK*/)
 #define TT_SFPLUTFP32(lreg_dest, instr_mod1)        TT_IP_SFPLUTFP32(::ckernel::instrn_buffer, lreg_dest, instr_mod1)
 #define TTI_SFPLUTFP32(lreg_dest, instr_mod1)       TT_IP_SFPLUTFP32(nullptr, lreg_dest, instr_mod1)
 
