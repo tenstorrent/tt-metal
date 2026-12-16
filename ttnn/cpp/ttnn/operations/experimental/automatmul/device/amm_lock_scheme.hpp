@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 #include "amm_debug.hpp"
 
@@ -41,6 +42,17 @@ inline bool rd1_split() { const auto v = debug::get_or("RD1_SPLIT", "0"); return
 // priced with the transposed geometry's other terms unchanged (its multicast routes are the transposed program's)
 inline bool rd1_tr_reorient() { return debug::get_or("RD1_SPLIT", "0") == "2"; }
 inline uint32_t rd1_pieces(double bytes) { return bytes <= RD1_MAX ? 1u : uint32_t((bytes + RD1_MAX - 1) / RD1_MAX); }
+// RD1_WS (pricing study, RISC cycles; unset: the plain split, every piece a full request at its kernel's issue cost):
+// the stateful 1 KiB issue (set_state once per bank, then one with_state per piece, as wstream) costs each further
+// piece of a split read RD1_WS cycles. -> the read's issue in full requests of c_full cycles.
+inline double rd1_ws() {
+    const auto v = debug::get_or("RD1_WS", "");
+    return v.empty() ? -1.0 : std::stod(v);
+}
+inline double rd1_iss(double pieces, double c_full) {
+    const double ws = rd1_ws();
+    return (pieces <= 1.0 || ws < 0.0) ? pieces : 1.0 + (pieces - 1.0) * ws / c_full;
+}
 // the GDDR channel's efficiency by request bytes: 1 / 2 / >= 4 KiB at 0.93 / 0.99 / 1.0, log-linear between (Measured:
 // cost1d REQ_EFF, the same table; DESIGN §2.18)
 inline double req_eff(double b) {

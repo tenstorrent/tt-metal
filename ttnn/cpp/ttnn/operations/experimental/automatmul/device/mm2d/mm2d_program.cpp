@@ -180,6 +180,12 @@ Mm2dProgram build_batched_program(
         if (w.trb) {
             k.defines.emplace_back("AMM_IN1_COLREAD", "1");
         }
+        // KRN (DESIGN.md 2.41): a DRAM interleaved output's pages go posted, the writer fencing its own
+        // (amm_ow_fence.h), as build_mm2d_program (exabox 285792: the launch check refused the acked batched writer,
+        // five test_io_batched_weight cases)
+        if (!io.out_l1 && !io.out_sharded && out_posted()) {
+            k.defines.emplace_back("AMM_OUT_POSTED", "1");
+        }
         if (dbuf > 2) {
             k.defines.emplace_back("AMM_IN1_PIPE", "1");
             k.defines.emplace_back("IN1_NSLOT", std::to_string(dbuf));

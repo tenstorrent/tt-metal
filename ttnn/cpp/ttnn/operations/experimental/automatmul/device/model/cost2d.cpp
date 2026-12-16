@@ -1167,7 +1167,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // the issue per command, each command's header flit, the channel at the smaller request's efficiency (req_eff)
     p.k0 = (din && rd1_split() && (!tr || rd1_tr_reorient())) ? double(rd1_pieces(atb)) : 1.0;
     p.effr = p.k0 > 1.0 ? req_eff(std::min<double>(atb, RD1_MAX)) / req_eff(atb) : 1.0;
-    b.iss0pg *= p.k0;
+    b.iss0pg *= rd1_iss(p.k0, C::C_ISS0_PG());  // (RD1_WS: the stateful split)
     p.fencec = posted_out(io, dout) ? fence_cycles(pcm, pcn) : 0.0;
     p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;  // the in0 multicast's first packet with its reservation
     // MC_RESP_PG (N1): each in0 page landing on the row links during the multicast costs its flits (33 for 2 KB),
@@ -4685,7 +4685,9 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     // block's read latency (in0 page or in1 block, whichever lands later)
                     const double tail = comp_us + act_us + out_us;
                     const double lat0 = std::max(io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1, C::L_RD_IN1);
-                    const double core = lat0 + double(q) * (double(nb) * blk + tail);
+                    // KRN (DESIGN.md 2.41): a posted DRAM output closes with the writer's fence (no ack per subblock)
+                    const double fen = posted_out(io, io.dout) ? fence_cycles(Mt, pcn) / fk : 0.0;
+                    const double core = lat0 + double(q) * (double(nb) * blk + tail) + fen;
                     const double dram_b = (io.din ? double(B) * Mt * Kt * atb * s : 0.0) +
                                           (io.dout ? double(B) * Mt * Nt * ocb : 0.0);
                     // the weight: interleaved over the 8 channels; height-sharded by batch (NAT-14) a batch lives in

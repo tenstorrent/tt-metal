@@ -7830,6 +7830,56 @@ per-subblock RTT_W_DRAM_CYC is dropped (posted pages are flushed, not acked). 33
 (`krn/out_p`): prices +0.0-1.9 % (median 2D +0.30 %, BANDS +0.43 %, 1D +0.14 %, native-sharded 0), 20 of 830 picks change
 configuration (none changes mode); each needs device A / B evidence.
 
+**Job A, first device check of 14df34418f0 (exabox, 2026-12-16).** QB2 285792 (p03t06, die 0): smoke 1d 82 passed, mlp
+17, forced paths + rows 9 (1 skipped), io 589 passed and 5 refused: `test_io_batched_weight` (below). Its race / soak
+did not run (p_race.py built the NoC1 consumer first inside the trace capture; fixed: one untraced pass of the trace
+body before the capture, its comparisons counted as data). QB2 285844 (p01t01, race + soak only): BANDS, 1D, 1D il, 2D
+100 k producer calls each, 0 mismatching words on both consumer NoCs (warm pass too), comparator self-check 1 in every
+case; the ROWS case's shape (1024, 2048, 256) has no ROWS config (now qsa_kv (4096, 2560, 256), run after the RDP probe
+in 285845); Galaxy 285793 and the soak: see below when they end.
+
+**Missed builder: the batched 2D program (NAT round 3, `build_batched_program`).** Its in1 sender / writer read 1088 B
+weight tiles and wrote the DRAM output acked on NoC0; the launch check refused it on device (285792, the five
+`test_io_batched_weight` cases), so nothing unsafe ran. Fixed: AMM_OUT_POSTED on that kernel under the same condition as
+`build_mm2d_program` (a DRAM interleaved output), and `plan_batched` adds the writer's fence once per core
+(`fence_cycles`). Device check of the batched tests: next device job.
+
+**Audit coverage: every builder, not only the release picks (coordinator, 2026-12-16).** The 830-run audit built only
+what the release cases pick: BANDS, 1D, 2D, native-sharded 2D. Never built before: ROWS (`wdist.cpp`), GATHER
+(`l1s_astream.cpp`), the batched 2D (`SKIP_MCAST` sender / writer), the fused MLP (`mlp_*.cpp`), the 2D interleaved
+output blocks (`mm2d_in1_rw_ob.cpp`; nob > 1 is off in the planner since exabox 237696, reachable through a program
+config only) and every collective (AllGather, FusedAG, FusedRS / RS1 / RSD: `xag_*`, `xfu_in0_sender`, `xrs_*`,
+`xrd_*`). `krn_audit` now takes `plan=` (BANDS / 1D / 2D / ROWS / P), `B=` (batched weight), `mlp=1`, `nob=` (forced
+output blocks on the planned 2D chunk), `ccl=ag|rs` (the collectives on ccl_replay.cpp's fake QB2 ring, CclEnv stubs),
+and prints each program's kernels; `krn/cases_cov.txt` holds one or more cases per builder and kernel variant. Result:
+every non-collective builder clean (doors, 0 lock exposures, fence check; ROWS, GATHER, batched, MLP, nob 2 included).
+Collectives: the audit table has no entries for `xag_rd`, `xag_wr`, `xfu_in0_sender`, `xrs_*`, `xrd_*` (TABLE_FAIL), and
+the 2D programs they launch (Mm2dExtra::posted false) are exposed (strip reads to 4352 B with acked output writes on
+NoC0; in0 2048 B pages with acked receiver writes on NoC1). The collectives' launches (ccl_ops.cpp convert) run
+`guard::check_program` (K5-K7) but not `guard::dram::check_program`: the collectives fix (posted writes + fence, the XRS
+signals after the fence, NoC1 reads <= 1 KiB) adds both the table entries and the launch check.
+
+**RD1_SPLIT cost cuts, pricing study (debug-only hooks, default prices unchanged; 830-run identity checked).** `RD1_WS`:
+the cycles per further <= 1 KiB piece with the stateful issue (set_state once per bank, one with_state per piece, as
+wstream): `rd1_iss` prices a split read as one full request plus (pieces - 1) x RD1_WS / the kernel's issue cost (BANDS
+act_reqs_row, 1D in0 r0 / iss0, 2D iss0pg). `RD1_IL=1` keeps ILNOC1 under RD1_SPLIT with each cross tile read as 1024 B
+plus (w_tb - 1024) B (il_load counts both commands' requests, flits and door slots; `RD1_ILX=0` leaves the cross tiles
+whole, to isolate the in0 part). `IL_DOORSLOT=1` counts DOOR_RD slots per door (each NIU its own 8) instead of pooled
+per bank: 0 of the 332 release prices change. Release 332 against the posted-fence prices (`krn/out_p`, `krn/rstat.py`):
+- BANDS activation split: RD1_WS 34 (the plain split) p90 +8.7 %, max +13.0 %; 24: +6.4 / +13.0 %; 16: +3.1 / +11.5 %
+  (notra_m128_k4096 prep); 8: 0 / +4.6 %; 0: 0 (the issue binds, never the channel's 1 KiB efficiency).
+- 1D in0 split (cross tiles whole): ws 32 max +19.6 %; 16: +8.0 % (p90 +1.9 %); 8: +3.2 %; 0: +0.2 %.
+- il cross tiles 1024 + 64 B: with the slots pooled per bank (the model as written) max +64 % (worse than ILNOC1 off,
+  +31 %); per door +13.4 % alone (il_q27_inproj_m128 inplace, any ws): the 64 B piece holds a door slot for the whole
+  door latency. 1D total at ws 16 per door: max +13.4 %, p90 +4.4 %.
+- 2D with the transposed program re-oriented: max +0.13 % (ws 16: +0.05 %). DESIGN 2.18 N1 / 2.25 record issue loops
+  under ~24 instructions at the 32-cycle poll floor: if with_state sits there too, the stateful issue saves little on
+  one command buffer. The RDP probe (exabox 285845, `krn/rdp`, reads only) measures the per-command issue (plain, split,
+  stateful per page, stateful per bank, two command buffers), a door's reads per cycle by request size (whether a 64 B
+  read holds a slot as long as a tile), and BANDS-like activation readers under NoC0 weight load. Decision rule
+  (coordinator): cheap -> unconditional; else scoped to fabric enabled on a multi-device mesh, the bit in the
+  program-cache key.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
