@@ -16,7 +16,8 @@ ReshapeViewDeviceOperation::program_factory_t ReshapeViewDeviceOperation::select
     if (tensor_args.input.layout() == Layout::ROW_MAJOR) {
         return ReshapeViewRMProgramFactory{};
     }
-    if (reshape_view_tiled_keeps_last_dim(operation_attributes, tensor_args.input)) {
+    if (operation_attributes.runtime_rows &&
+        reshape_view_tiled_keeps_last_dim(operation_attributes, tensor_args.input)) {
         return ReshapeViewTiledRowsProgramFactory{};
     }
     return ReshapeViewTiledProgramFactory{};
