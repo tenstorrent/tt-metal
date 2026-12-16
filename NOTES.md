@@ -201,3 +201,24 @@ noise. Host timers cost under 1 ms a clip; the streaming profiler was not run (n
 Rows: `/home/smarton/fasth3/data/t1954/out/p1/` (profile), `/home/smarton/fasth3/data/t1954/out/a1/rows.jsonl`
 (A/B, 17 clip rows, clips and key planes beside it). No sheet: the landed cut is byte-identical.
 Device jobs: 2 of the 4 planned (135 s + 263 s) on yyz2-c21u08; my folder there is removed.
+
+## Final state (04:55 PST 12-16, run 7868)
+
+- Cut A landed: 30858a50f7c5 on origin/ltx-rt at 04:37 PST (`ttp checks` exit 0 at 04:36, `ttp push` exit 0;
+  ponytail lane pass on that head; the added test passed its 3 reruns; land log
+  `/home/smarton/fasth3/data/t1954/land.log`). 3rd commit after c43101b15110; c43101b15110 and the served
+  54bc1bd94258 are its ancestors and neither has the cut.
+- The A/B job's tree (staged c43101b15110 + my files) had the same source as the landed head: the diff of
+  69838b46eec4 against 30858a50f7c5 outside tt-project/ and NOTES.md is empty.
+- Recomputed from `out/a1/rows.jsonl`: in-line 8.483 s, early 8.448 s, 6 of 6 pairs byte-identical.
+- Gap row: `beyond-list` saved 0.03 s (tp-commit 4668b282b512, tt-project/t879/measured.json).
+- sulphur note f3ed72210f2edc10 (sent 04:40 PST, one minute before the coordinator's update; it lacks the
+  time the commit reached ltx-rt and the sentence that tonight's move to c43101b15110 stays; no second note
+  sent, as the update says). Obligation o1001: progress and milestone receipt recorded. The coordinator
+  posted the commit in chat c3897f6. `serve:` line of LTX-RT-SERVE.txt not touched.
+- Land worktree and branch `ttp/t1954-land` removed. Box hours recorded (135 s + 263 s on yyz2-c21u08).
+- Not done here, handed on as `continue:` follow-ups: G (start noise in a host thread, est. up to 0.098 s,
+  byte-identical, A/B on blx04) and B (LCM step on the device, est. 0.2-0.3 s, not byte-identical).
+  Why not here: my kit ran on yyz2-c21u08's ErosMax staging, removed at 04:45 PST; a blx04 kit, its A/B,
+  the landing and the waits between them need about $20 of the $28 left, and B is larger than that.
+- Hand-off: result.json `done`, `no_push` (the code reached ltx-rt through my own `ttp push`).
