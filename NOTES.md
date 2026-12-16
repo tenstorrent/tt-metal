@@ -112,3 +112,14 @@
   then the note to sulphur (keys, MINIMAX_H3_AUDIO_T_SHARD=1 host setting, lowest commit c17e9ede81bb, served tree lacks it,
   warm, rows) if a new voice lands under 0.5 s with the split on and the sound check holds, a ROWS note that it went out,
   obligations receipts, result.json (`message` for the chat, no_push).
+
+## State 00:20 PST 12-16 (run 7789): job 962 ended 0, rows read, ROWS note posted by the rows step
+
+- Job 962 on blx04 (00:01:13-00:09:24 PST, exit 0, one try): folder `/home/smarton/fasth3/data/t1942/out/time3-j962/{plain,voice8,voice}`, table `/home/smarton/fasth3/data/t1942/rows-time1/time.md`, note `rows-time1/note.txt` (posted).
+- a clips (new pictures, new voice a clip, 3 an arm): p32 9.43 s; vs (encoder split off) 10.06 s, gap +0.63 (over the 0.5 s line); vs8 (on) 9.57 s, gap +0.13 (under). b clip (same voice, new file, 1 an arm): vs 9.24, vs8 9.42.
+- Reference encode, new voice: off 0.99 s (voice alone 0.67), on 0.43 s (voice alone 0.13). No hang with the split on (4 new-voice encodes after sound decodes).
+- Stage split of the gap, vs8 minus p32: picture/voice encode +0.13, sound decode +0.34, small steps -0.10, full steps -0.29, other +0.04, export +0.02. The voice form (ref2va, pictures as references) runs its forwards faster than the plain twin (fl2va, anchors first + last): 721 / 1937 against 778 / 2137 ms a forward; the same was in jobs 947 / 956 (8.80 against 8.85 s). So the voice-only stages add +0.52 s and the forwards give 0.39 s back.
+- First reference encode of the process with the split on: 58.6 s (291 compile lines in the log: kernels of the split encoder were not in this job's kernel cache), off 7.0 s; warm at load 88.6 s on against 34.2 s off. One load each: the warm figure with a filled kernel cache is not measured.
+- Caveats: blx04, one job, load1 23-49 (p32 23-24, vs 23-29, vs8 41-49), AICLK 1212-1350, no QUIET row on blx04.
+- Tree: the split's device hang (serving's pin, config.py:2460) was fixed by 5b8e5dee0004; 6e3ab229be9b turns the 4x8 preset's split on again and holds b660986d6069 (split-voice form); c17e9ede81bb is its test. Served tree 54bc1bd94258 holds none of them. Lowest commit for the hand-over: 6e3ab229be9b; tested at tip c43101b15110.
+- Next: sound check (snd1942t.py prep, rows1886.py ecapa, snd1942t.py table; commands in the section above), note to sulphur, ROWS note that it went out, remove the kit on yyz2-c21u08 and close ledger entry 10929, receipts for o956 / o953 / o951, sheet README line, result.json (message for the chat, no_push).
