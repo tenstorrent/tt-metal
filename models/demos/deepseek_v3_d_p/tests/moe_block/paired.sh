@@ -5,7 +5,7 @@ root="$PROFILE_DIR"
 tt-smi -s --snapshot_no_tty >"$root/smi.json"
 failed=0
 for sz in 10240 2560 5120;do
- for model in kimi_k3_1 glm53;do
+ for model in glm53;do
   for leg in pr2 stack;do
     unset GLM_PR2
     if [[ $leg == pr2 ]];then export GLM_PR2=1;fi

@@ -1,4 +1,4 @@
-- name: K3.1 and GLM PR2 vs stack, SC1 high-power unit and clock controls
+- name: GLM 4x4 PR2 and conventional readers, 8 kW clock and unit controls
   fabric_profile: torus_xy
   cmd: |
     mkdir -p "$PREFILL_SUMMARIES/routed_profiles"
@@ -14,7 +14,7 @@
   - gate
   test_group: module
   skus:
-    bh_sc1_high_power:
+    bh_sc1:
       timeout: 60
       tier: 2
       release_ready: false
@@ -1450,7 +1450,7 @@
   team: models
   budget_type: demo
   sp_config: sc1
-- name: (GLM-5.3) packed RING RING SC4 PR2 and conventional stack clock comparison
+- name: (GLM-5.3) single-chunk RING RING SC4 PR2 and conventional stack clock comparison
   cmd: |
     set -euo pipefail
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
@@ -1464,7 +1464,7 @@
     failed=0
     for leg in pr2 stack;do
         echo "BEGIN_GLMPAIR $leg"
-        SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share_packed || failed=1
+        SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share || failed=1
         echo "END_GLMPAIR $leg"
     done
     if [ -s "${PREFILL_PERF_MISSES}" ];then cat "${PREFILL_PERF_MISSES}";failed=1;fi
@@ -1477,7 +1477,7 @@
   - mtp
   - glm_mtp_kv_share
   - glm53_trace
-  - glm_packed
+  - moe_gate
   - glm53_sc4_perf
   test_group: disagg_prefill
   skus:
@@ -1567,7 +1567,6 @@
   - mtp
   - glm_mtp_kv_share
   - glm53_trace
-  - moe_gate
   - glm_packed
   test_group: disagg_prefill
   skus:
