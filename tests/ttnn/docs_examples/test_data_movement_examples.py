@@ -143,7 +143,7 @@ def test_scatter(device):
 
 
 def test_fill_implicit_tile_padding(device):
-    # Create a TILE tensor of shape [1, 1, 40, 20]: its 32x32 tiles span [1, 1, 64, 32], and the rest is tile padding
+    # Create a TILE tensor of shape [1, 1, 40, 20]. Its 32x32 tiles span [1, 1, 64, 32], and the rest is tile padding
     input_tensor = ttnn.rand((1, 1, 40, 20), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
 
     # Write -inf into the tile padding; the values inside the shape are unchanged
