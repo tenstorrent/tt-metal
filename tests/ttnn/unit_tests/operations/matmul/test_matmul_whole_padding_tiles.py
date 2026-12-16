@@ -119,3 +119,27 @@ def test_matmul_padded_operand_on_offset_sub_device(device):
         device.clear_loaded_sub_device_manager()
         device.remove_sub_device_manager(manager)
     assert_equal(expected, result)
+
+
+@pytest.mark.parametrize(
+    "b_logical_shape, b_padded_shape",
+    [([64, 96], [64, 128]), ([64, 96], [96, 96])],
+    ids=["extra_cols", "extra_rows"],
+)
+def test_matmul_transposed_tile_b_with_whole_padding_tiles(device, b_logical_shape, b_padded_shape):
+    """A transposed-tile B is rebuilt with the same values: the untilize reads its tiles by their transposed layout, so
+    the product matches the one with a default-padded transposed-tile B."""
+    torch.manual_seed(0)
+    transposed = ttnn.Tile((32, 32), transpose_tile=True)
+    torch_a = torch.randn([64, 64]).bfloat16()
+    torch_b_full = torch.randn(b_padded_shape).bfloat16()
+    torch_b = torch_b_full[: b_logical_shape[0], : b_logical_shape[1]].contiguous()
+    a = _plain(device, torch_a)
+    full = ttnn.from_torch(torch_b_full, layout=ttnn.TILE_LAYOUT, device=device, tile=transposed)
+    b = ttnn.reshape(full, ttnn.Shape(b_logical_shape), ttnn.Shape(b_padded_shape))
+    assert list(b.padded_shape) == b_padded_shape and b.tile.transpose_of_faces
+
+    expected = ttnn.to_torch(
+        ttnn.matmul(a, ttnn.from_torch(torch_b, layout=ttnn.TILE_LAYOUT, device=device, tile=transposed))
+    )
+    assert_equal(expected, ttnn.to_torch(ttnn.matmul(a, b)))
