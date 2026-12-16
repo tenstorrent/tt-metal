@@ -118,8 +118,9 @@ ROW = 2 * H
 def mhc(rows: int, *, residual: bool = False) -> Work:
     """Fused mix/collapse + RMS, optionally after updating four BF16 streams.
 
-    FP32 4H x 24 mix matrix padded to 32 (DJ tt/mhc.py), BF16 scale. FP32 incoming
-    pre and outgoing mixes. For a residual-only boundary charge streams and
+    FP32 TILE weights (DJ tt/mhc.py), scale (tt/norm.py), incoming
+    pre and outgoing mixes (tt/host_alloc.py). Incoming pre shares the
+    previous mix tile. For a residual-only boundary charge streams and
     branch separately instead of calling this with residual=True.
     """
     _check(rows)
@@ -127,10 +128,14 @@ def mhc(rows: int, *, residual: bool = False) -> Work:
         raise ValueError("expected residual flag")
     stream = _tiles(rows, 4 * H)
     branch = _tiles(rows, H)
+    # Each FP32 tile occupies two BF16 tiles worth of bytes.
+    weight = 2 * _tiles(4 * H, 24)
+    scale = 2 * _tiles(1, H)
+    mixes = 2 * _tiles(rows, 24)
     return Work(
         2 * rows * 4 * H * 24,
-        stream + 4 * H * 32 * 4 + ROW + (branch + rows * 96 if residual else rows * 16),
-        branch + rows * 96 + (stream if residual else 0),
+        stream + weight + scale + mixes + (branch if residual else 0),
+        branch + mixes + (stream if residual else 0),
         fidelity=2,
         missing=("mix transforms, coefficient reuse, residual and RMS arithmetic",),
         untimed=(

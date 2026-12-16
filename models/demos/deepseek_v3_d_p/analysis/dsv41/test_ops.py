@@ -37,9 +37,10 @@ def test_fused_residual():
     before = mhc(32)
     after = mhc(32, residual=True)
     assert after.flops == before.flops == 31457280
-    # Additional branch and 20 FP32 coefficients per row, four updated streams.
-    assert after.read_bytes - before.read_bytes == 330240
-    assert after.write_bytes - before.write_bytes == 1310720
+    # 640 BF16 stream tiles, 640 FP32 weight tiles, 160 FP32 scale tiles,
+    # one FP32 mix tile. The residual reads 160 more BF16 branch tiles.
+    assert (before.read_bytes, before.write_bytes) == (4591616, 331776)
+    assert (after.read_bytes, after.write_bytes) == (4919296, 1642496)
 
 
 def test_served_and_working_formats():
