@@ -163,12 +163,10 @@ inline WelfordStats<float> combine_welford_stats(const float* means, const float
 /**
  * @brief Combines bfloat16 statistics of subgroups with equal counts into fp32
  *        statistics. The number of subgroups and their size are given at run
- *        time, and array_size must be at least 1. The function is always
- *        inlined, so a caller with constant sizes, such as the template below,
- *        gets them folded in at compile time.
+ *        time, and array_size must be at least 1.
  */
 template <std::uint32_t STRIDE, typename T>
-inline __attribute__((always_inline)) WelfordStats<float> combine_welford_stats_fp32(
+inline WelfordStats<float> combine_welford_stats_fp32(
     T means, T vars, std::uint32_t array_size, std::uint32_t count_per_value) {
     static_assert(
         std::is_same_v<std::remove_volatile_t<std::remove_pointer_t<T>>, std::uint16_t>,
