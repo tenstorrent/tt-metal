@@ -36,7 +36,7 @@ def test_conv2d(device):
 
 @pytest.mark.parametrize("device_params", [dict(l1_small_size=16384)], indirect=True)
 def test_conv1d(device):
-    # An [N, L, C] input and [out_channels, in_channels, kernel_size] weights, as in torch.nn.Conv1d
+    # An [N, L, C] input and [out_channels, in_channels, kernel_size] weights
     batch_size, in_channels, out_channels, input_length, kernel_size = 1, 32, 64, 128, 3
     input_tensor = ttnn.from_torch(torch.randn(batch_size, input_length, in_channels), dtype=ttnn.bfloat16)
     weight_tensor = ttnn.from_torch(torch.randn(out_channels, in_channels, kernel_size), dtype=ttnn.bfloat16)
