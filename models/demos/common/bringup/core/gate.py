@@ -399,6 +399,14 @@ MODEL_LEVEL_TEST = re.compile(
     r"models/demos/common/bringup/tests/test_(ladder|profile|positions|contract|contract_acks|smoke|batch)\.py"
 )
 DETERMINISM_TEST = re.compile(r"\btest_determinism\.py\b")
+DETERMINISM_FILE = "models/demos/common/bringup/tests/test_determinism.py"  # F366
+
+
+def is_determinism_unit(u: str) -> bool:
+    """F366: the framework's determinism unit of a gate (with_determinism names it <task>#test_determinism)."""
+    return u.split("#", 1)[-1].split(".", 1)[0] == "test_determinism"
+
+
 DETERMINISM_METRIC = "determinism_max_abs_diff"
 
 
@@ -1087,6 +1095,17 @@ def run_units(
         else ("", "")
     )
     under = unders[0]
+    # F366 (owner 2026-12-16: "the determinism unit re-runs only when the code it runs changed"): the determinism unit's
+    # under-test key leaves out the gate's other test files (a new or edited test of the gate never re-runs it)
+    unders_det = (
+        stamps.under_test_key(spec.repo, spec, under_test_paths(task, tasks), with_bytes=True, tests={DETERMINISM_FILE})
+        if delta is not None
+        else ("", "")
+    )
+
+    def ukey(u, full):
+        return (unders_det if full else unders_det[0]) if is_determinism_unit(u) else (unders if full else under)
+
     aliases = store.aliases() if store is not None else {}  # FIX.31
     rc, reused, stop = 0, [], False
     sids = {u: sid for u, _, _, sid in plan if sid}
@@ -1099,7 +1118,7 @@ def run_units(
             return False
         uenv = dict(env, **{M.TASK_ENV: unit_base(u)})
         d = delta.get(u) if delta is not None and not fresh and u not in rerun else None
-        if only is None and _kept(d, unders, cmd, uenv, limits, len(plan) == 1, aliases, spec.repo):
+        if only is None and _kept(d, ukey(u, True), cmd, uenv, limits, len(plan) == 1, aliases, spec.repo):
             return False
         if u in (pre or {}):
             return False
@@ -1180,7 +1199,7 @@ def run_units(
                 nrec = {"stamp": st, "verdict": NOT_RUN, "rc": rc, "s": 0.0, "metrics": {}}
                 store.put(u, sid, dict(nrec, by=tid, t=t, why=why), [], tid)
                 if delta is not None:
-                    delta.put(u, dict(_delta_rec(NOT_RUN, und, cmd, uenv, sid, {}, 0.0, spec.repo), why=why))
+                    delta.put(u, dict(_delta_rec(NOT_RUN, unders_det[0] if is_determinism_unit(u) else und, cmd, uenv, sid, {}, 0.0, spec.repo), why=why))
                 recorded[u] = {"verdict": NOT_RUN, "dv": NOT_RUN, "rc": rc, "extra": "", "s": 0.0, "why": why}
                 continue
             hang = rc == SAFE_HANG_RC and _uses_safe_runner(cmd)
@@ -1218,7 +1237,7 @@ def run_units(
             if delta is not None:
                 infra = rc != 0 and bool(INFRA_STOP.search(text))
                 dv = "STOPPED" if infra else ("PASS" if verdict == "PASS" else "FAIL")
-                delta.put(u, _delta_rec(dv, und, cmd, uenv, sid, got, secs, spec.repo))
+                delta.put(u, _delta_rec(dv, unders_det[0] if is_determinism_unit(u) else und, cmd, uenv, sid, got, secs, spec.repo))
             recorded[u] = {"verdict": verdict, "dv": dv, "rc": rc, "extra": extra, "s": secs}
             if first_bad is None and (rc != 0 or (delta is not None and verdict != "PASS")):
                 first_bad = (u, rc)
@@ -1237,7 +1256,7 @@ def run_units(
             if (
                 only is None
                 and u not in recorded
-                and _kept(d, unders, cmd, uenv, limits, len(plan) == 1, aliases, spec.repo)
+                and _kept(d, ukey(u, True), cmd, uenv, limits, len(plan) == 1, aliases, spec.repo)
             ):
                 _merge_metrics(results, tid, d["metrics"])
                 srec = store.get(u, d.get("sid")) if store is not None and d.get("sid") else None
@@ -1264,7 +1283,7 @@ def run_units(
                     keep = {k2: v for k2, v in rec.items() if k2 not in ("outputs", "_from", "stamp")}
                     store.put(u, sid, dict(keep, stamp=st, cmd_text=cmd, via=how), outs, tid)
                 if delta is not None:
-                    delta.put(u, _delta_rec("PASS", under, cmd, uenv, sid, rec["metrics"], 0.0, spec.repo))
+                    delta.put(u, _delta_rec("PASS", ukey(u, False), cmd, uenv, sid, rec["metrics"], 0.0, spec.repo))
                 reused.append(u)
                 note(k, n, u, "KEPT", 0.0)
                 continue
@@ -1278,6 +1297,9 @@ def run_units(
                         spec.repo, spec, under_test_paths(task, tasks), with_bytes=True, tests=gate_tests(task, tasks)
                     )
                     under = unders[0]
+                    unders_det = stamps.under_test_key(
+                        spec.repo, spec, under_test_paths(task, tasks), with_bytes=True, tests={DETERMINISM_FILE}
+                    )
             if len(plan) > 1:
                 f.write(f"# {u}\n$ {cmd}\n")
             f.flush()
@@ -1408,7 +1430,7 @@ def run_units(
                             lf.seek(start)
                             infra = rc != 0 and bool(INFRA_STOP.search(lf.read()))
                         dv = "STOPPED" if infra else ("PASS" if verdict == "PASS" else "FAIL")
-                        delta.put(u, _delta_rec(dv, under, cmd, uenv, sid, got, round(time.time() - t0, 1), spec.repo))
+                        delta.put(u, _delta_rec(dv, ukey(u, False), cmd, uenv, sid, got, round(time.time() - t0, 1), spec.repo))
                         stop = verdict != "PASS"  # F169: a unit whose metrics missed stops the gate here too
                         note(k, n, u, dv, round(time.time() - t0, 1))
             if rc != 0 or stop:
@@ -1429,7 +1451,7 @@ def run_units(
                         rec = {"stamp": st2, "verdict": NOT_RUN, "rc": shared[u2]["rc"], "s": 0.0, "metrics": {}}
                         store.put(u2, sid2, dict(rec, by=tid, t=time.strftime("%Y-%m-%dT%H:%M:%S"), why=why), [], tid)
                     if delta is not None:
-                        delta.put(u2, dict(_delta_rec(NOT_RUN, under, cmd2, u2env, sid2, {}, 0.0, spec.repo), why=why))
+                        delta.put(u2, dict(_delta_rec(NOT_RUN, ukey(u2, False), cmd2, u2env, sid2, {}, 0.0, spec.repo), why=why))
                     note(k2, n, u2, NOT_RUN, 0.0)
                 f.flush()
                 break
@@ -1588,7 +1610,12 @@ def delta_status(spec: Spec, ledger: Ledger, tid: str) -> list[tuple[str, str]]:
     for u, cmd in units:
         d = delta.get(u)
         uenv = dict(env, **{M.TASK_ENV: unit_base(u)})
-        if _kept(d, under, cmd, uenv, limits, len(units) == 1, aliases, spec.repo):
+        key = under
+        if is_determinism_unit(u):  # F366
+            key = stamps.under_test_key(
+                spec.repo, spec, under_test_paths(task, tasks), with_bytes=True, tests={DETERMINISM_FILE}
+            )
+        if _kept(d, key, cmd, uenv, limits, len(units) == 1, aliases, spec.repo):
             out.append((u, f"kept (PASS at {d.get('t')})"))
         elif not d:
             out.append((u, "not run"))

@@ -3602,3 +3602,13 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   committed the no-gain change); the overseer killed it and reverted by hand. attempt_loop now checks the probe record
   of any perf-step task before its gate: no_gain ends it as perf_no_gain does (revert, keep the evidence, REJECTED).
   Selftest: test_perf_probe.py::test_a_no_gain_probe_ends_an_ab_mode_none_perf_task_before_its_gate (fails without).
+
+## F366: the determinism unit re-ran whenever another test file of the gate changed (2026-12-16, DeepSeek-V4.1 GL.3 / GL.5)
+
+The kept-unit key of every unit of a gate counted all the gate's test modules (F349), so editing one test (the
+long-golden check) made the model determinism unit (~4-5 min) stale too. Owner rule (2026-12-16): the determinism
+unit re-runs only when the code it runs changed. `gate.run_units` now keys `<task>#test_determinism` with
+`tests={DETERMINISM_FILE}` (the model's code, forks, ttnn / tt_metal, helpers, conftest and goldens still count) at
+every kept / delta-record / --status site. Selftest: selftest/test_determinism_own_key.py.
+Lesson: the overseer's uncommitted framework edit, left in the tree while an agent ran, was charged to the agent
+("changed files outside the allowed paths (revert them)"); commit framework edits at a pause before resuming.
