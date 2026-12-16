@@ -51,9 +51,8 @@ sfpi_inline sfpi::vFloat _sfpu_binary_fmod_(sfpi::vFloat a, sfpi::vFloat b) {
 
     // Post-correction: the reciprocal error can put trunc(a/b) one (or, for quotients
     // above 2^22, several) unit(s) off. The result must satisfy 0 <= result < |b|:
-    // result >= |b| means the truncation was too low, result < 0 too high. The second
-    // negative step keeps the correction identical to the signed kernel, which adds |b|
-    // once for |result| >= |b| and once more for a result still below zero.
+    // result >= |b| means the truncation was too low, result < 0 too high (twice for a
+    // result still below zero after one step).
     v_if(result >= b_abs) { result = result - b_abs; }
     v_endif;
     v_if(result < sfpi::vFloat(0.0f)) { result = result + b_abs; }

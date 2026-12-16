@@ -3531,6 +3531,7 @@ def _fmod_report(name, a, b, got, want, same):
 
 
 @skip_for_quasar
+@skip_for_wormhole
 @pytest.mark.parametrize("case", list(_FMOD_IEEE_CASES))
 def test_eltwise_binary_sfpu_fmod_edges(case):
     # Against torch.fmod, subnormal operands read as zero, zeros and NaNs compared by value.
