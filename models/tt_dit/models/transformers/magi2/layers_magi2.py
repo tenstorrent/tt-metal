@@ -216,6 +216,10 @@ class MeshLayout:
         self.mesh_device, self.ccl_manager, self.sp_axis, self.tp_axis = mesh_device, ccl_manager, sp_axis, tp_axis
         self.rs_rows = False
         self._gathered: dict = {}
+        # the fused matmul + reduce-scatter's permanent L1 counter arrays, made while L1 holds nothing else: made at
+        # first use they would sit below whatever L1 buffers are live then and cap later ops' circular buffers
+        ccl_manager.get_mm_progress_counters_buffer()
+        ccl_manager.get_mm_credit_counters_buffer()
 
     @property
     def sp(self) -> int:
@@ -321,7 +325,7 @@ class MeshLayout:
         grid = self.mesh_device.compute_with_storage_grid_size()
         params = get_fused_mmrs_config(x.padded_shape[-2], x.padded_shape[-1], w.padded_shape[-1], grid, ccl.num_links)
         l1_handoff = params["mm_window_blocks"] is not None
-        _, out = ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
+        mm, out = ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
             input_tensor=x, weight_tensor=w, dim=3, multi_device_global_semaphore=ccl.get_rs_ping_pong_semaphore(
                 self.tp_axis), **params, memory_config_mm=ttnn.L1_MEMORY_CONFIG if l1_handoff else dram,
             rs_intermediate_mem_config=dram, rs_output_mem_config=dram, topology=ccl.topology,
@@ -330,6 +334,7 @@ class MeshLayout:
             dtype=ttnn.bfloat16, mm_progress_counters=ccl.get_mm_progress_counters_buffer(),
             mm_credit_counters=ccl.get_mm_credit_counters_buffer() if l1_handoff else None,
         )  # fmt: skip
+        ttnn.deallocate(mm)
         return out
 
     def a2a_ok(self, x: ttnn.Tensor) -> bool:
