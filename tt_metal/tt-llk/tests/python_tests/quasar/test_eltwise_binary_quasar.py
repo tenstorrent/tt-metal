@@ -59,7 +59,11 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_WITHIN_FACE,
     generate_input_dim,
 )
-from helpers.tile_constants import TINY_NX16_TILE_SIZES, is_mx_unsupported_tile_dims, SUPPORTED_TILE_SIZES
+from helpers.tile_constants import (
+    SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
