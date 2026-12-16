@@ -21,6 +21,7 @@ import ttnn
 from models.tt_dit.models.transformers.magi2 import reference_magi2 as ref
 from models.tt_dit.models.transformers.magi2 import transformer_magi2_refiner as tr
 from models.tt_dit.models.transformers.magi2.eltwise_kernel import mask_kcat
+from models.tt_dit.models.transformers.magi2.layer_kernels import swiglu7
 from models.tt_dit.models.transformers.magi2.layers_magi2 import MeshLayout, matmul, sdpa_setup
 from models.tt_dit.models.transformers.magi2.rf_kernels import add_sumsq, side_merge
 from models.tt_dit.models.transformers.magi2.window_attention_magi2 import (
@@ -291,3 +292,60 @@ def test_text_block_matmul(mesh_device):
         logger.info(f"text block {name}: bit-identical {torch.equal(a, b)}, max diff {(a - b).abs().max():.3e}")
         assert not b[..., 100:, :].any() and not a[..., 100:, :].any(), "rows of no modality must give zeros"
         check(f"text block {name}", b, a, pcc=0.99999, rmse=0.002)
+
+
+@GALAXY
+@pytest.mark.timeout(600)
+def test_fused_swiglu7(mesh_device):
+    """The single-modality MLP's up_gate with swiglu7 fused into the all-gather matmul (GPT-OSS SwiGLU on the fp32
+    products) vs the all-gather matmul then the swiglu7 kernel (on the bf16-rounded products)."""
+    layout = mesh_layout(mesh_device)
+    gen = torch.Generator().manual_seed(48)
+    mlp = tr.RefinerLayer(layout, 2).mlp
+    lin = mlp.up_gate_proj
+    w = torch.randn(2 * tr.INTERMEDIATE, tr.HIDDEN, generator=gen) * 2 * tr.HIDDEN**-0.5  # products past +-7 too
+    lin.load_torch_state_dict({"weight": w})
+    rows = 4096
+    x = tensor.from_torch(torch.randn(1, 1, rows, tr.HIDDEN, generator=gen), device=mesh_device, dtype=ttnn.bfloat16,
+                          mesh_axes=[None, None, None, layout.tp_axis])  # fmt: skip
+    fused = layout.ag_matmul(x, mlp.swiglu_weight(), lin.compute, swiglu_mode=ttnn.experimental.SwigluMode.Oai)
+    unfused = swiglu7(layout.ag_matmul(x, lin.weight.data, lin.compute))
+    a = torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(unfused)])
+    b = torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(fused)])
+    check("fused swiglu7 vs swiglu7 kernel", b, a, pcc=BF16_PCC, rmse=BF16_RMSE)
+
+
+@GALAXY
+@pytest.mark.timeout(600)
+def test_mm_linear(mesh_device):
+    """`_mm_linear` (video rows by the video block, text rows by the text block) vs the video block on every row and
+    the K-concatenated matmul on the text rows, at the test size, for each multi-modality linear."""
+    layout = mesh_layout(mesh_device)
+    gen = torch.Generator().manual_seed(49)
+    layer = tr.RefinerLayer(layout, 0)
+    seq = tr.RefinerSequence(layout, LATENT, N_TEXT)
+    att, mlp = layer.attention, layer.mlp
+    linears = {"qkv": att.linear_qkv, "g": att.linear_g, "proj": att.linear_proj, "up_gate": mlp.up_gate_proj,
+               "down": mlp.down_proj}  # fmt: skip
+    rows = seq.rows.padded_len // layout.sp
+    masks = list(seq.head_masks)
+    for name, lin in linears.items():
+        w = torch.randn(3 * lin.out_features, lin.in_features, generator=gen) * lin.in_features**-0.5
+        lin.load_torch_state_dict({"weight": w})
+        k = lin.in_features if lin.mode == "col" else lin.local_in
+        x = layout.rows(torch.randn(1, 1, seq.rows.padded_len, k, generator=gen), dtype=ttnn.bfloat16)
+        got = tr._mm_linear(lin, x, masks, [(a, b) for a, b in seq.text_rows if b <= rows])
+        y = matmul(x, lin.modality_weight(tr.VIDEO), compute=lin.compute, dtype=ttnn.bfloat16)
+        kc = matmul(mask_kcat(x, masks), lin.kcat_weight(), compute=lin.compute, dtype=ttnn.bfloat16)
+        a = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(got)])
+        v = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(y)])
+        c = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(kc)])
+        is_text = torch.zeros(rows, dtype=torch.bool)
+        for r0, r1 in seq.text_rows:
+            if r1 <= rows:
+                is_text[r0:r1] = True
+        logger.info(f"mm_linear {name}: video rows equal {torch.equal(a[..., ~is_text, :], v[..., ~is_text, :])}, "
+                    f"text rows max diff {(a[..., is_text, :] - c[..., is_text, :]).abs().max():.3e}, "
+                    f"video rows vs kcat max diff {(v[..., ~is_text, :] - c[..., ~is_text, :]).abs().max():.3e}")  # fmt: skip
+        assert torch.equal(a[..., ~is_text, :], v[..., ~is_text, :]), name
+        check(f"mm_linear {name} text rows", a[..., is_text, :], c[..., is_text, :], pcc=0.99999, rmse=0.002)

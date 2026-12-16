@@ -249,8 +249,28 @@ class RefinerAttention(Module):
         return out
 
 
+def swiglu_pairs(w: ttnn.Tensor) -> ttnn.Tensor:
+    """[K, 2n] (gate | up) -> [K, 2n] with gate tile p at column tile 2p and up tile p at 2p + 1, the fused SwiGLU's
+    layout (exact copies, on device)."""
+    k, n2 = w.shape[-2], w.shape[-1]
+    nt = n2 // (2 * TILE)
+    # bfloat8_b: whole tiles move, so each tile's shared exponents stay as they are (exact round trip)
+    w16 = to_bf16(w)
+    rm = ttnn.to_layout(w16, ttnn.ROW_MAJOR_LAYOUT)
+    p = ttnn.permute(ttnn.reshape(rm, [k, 2, nt, TILE]), (0, 2, 1, 3))
+    out = ttnn.to_layout(ttnn.reshape(p, [k, n2]), ttnn.TILE_LAYOUT)
+    for t in (rm, p) + ((w16,) if w16 is not w else ()):
+        ttnn.deallocate(t)
+    if w.dtype != ttnn.bfloat16:
+        typed = ttnn.typecast(out, w.dtype)
+        ttnn.deallocate(out)
+        out = typed
+    return out
+
+
 class RefinerMLP(Module):
-    """swiglu7 MLP, intermediate 10920 (2730 per TP shard of the weights, zero-padded to 2752)."""
+    """swiglu7 MLP, intermediate 10920 (2730 per TP shard of the weights, zero-padded to 2752). Single-modality layers
+    fuse swiglu7 (GPT-OSS's clamped SwiGLU) into the up_gate all-gather matmul."""
 
     def __init__(self, layout: MeshLayout, *, num_modality: int):
         super().__init__()
@@ -260,6 +280,10 @@ class RefinerMLP(Module):
                                        segments=[INTERMEDIATE] * 2, out_perm=deinterleave_perm(2 * INTERMEDIATE))  # fmt: skip
         self.down_proj = MagiLinear(INTERMEDIATE, HIDDEN, layout=layout, mode="row", num_modality=num_modality)
 
+    def swiglu_weight(self) -> ttnn.Tensor:
+        """This device's up_gate columns as tile pairs (`swiglu_pairs`)."""
+        return self.up_gate_proj.derived_weight("swiglu pairs", swiglu_pairs)
+
     def forward(self, h: ttnn.Tensor, ss: ttnn.Tensor | None, seq: RefinerSequence) -> ttnn.Tensor:
         """h [1, 1, R, 4096 / tp] fp32 (this device's columns) -> bf16, the same columns."""
         lay, lin = self.layout, self.up_gate_proj
@@ -268,13 +292,14 @@ class RefinerMLP(Module):
         for a, b, masks, trows in _row_chunks(seq, xn.shape[2], self.num_modality):
             if self.num_modality == 1:
                 xs = _rows(xn, a, b)
-                u = lay.ag_matmul(xs, lin.weight.data, lin.compute, AG_MUX_BUFFERS)
+                s = lay.ag_matmul(xs, self.swiglu_weight(), lin.compute, AG_MUX_BUFFERS,
+                                  swiglu_mode=ttnn.experimental.SwigluMode.Oai)  # fmt: skip
             else:
                 xs = _col_parallel_input(lay, xn, a, b)
                 u = _mm_linear(lin, xs, masks, trows)
+                s = swiglu7(u)
+                ttnn.deallocate(u)
             ttnn.deallocate(xs)
-            s = swiglu7(u)
-            ttnn.deallocate(u)
             parts.append(_row_parallel(self.down_proj, s, masks, trows))
             ttnn.deallocate(s)
         ttnn.deallocate(xn)
@@ -483,7 +508,7 @@ class Magi2RefinerTransformer(Module):
     def keep_forward_weights(self) -> None:
         """The pipeline's resident weights (as Magi2PreviewTransformer.keep_forward_weights), made now and the loaded
         weights they replace freed: the multi-modality layers' video and text weight blocks, the single-modality
-        layers' qkv + gate weights."""
+        layers' qkv + gate and SwiGLU-pair up_gate weights."""
         for layer in self.layers:
             att, mlp = layer.attention, layer.mlp
             if att.num_modality > 1:
@@ -491,7 +516,8 @@ class Magi2RefinerTransformer(Module):
                     lin.keep_modality_blocks((VIDEO, TEXT))
             else:
                 att.qkv_gate_weight()
-                for lin in (att.linear_qkv, att.linear_g):
+                mlp.swiglu_weight()
+                for lin in (att.linear_qkv, att.linear_g, mlp.up_gate_proj):
                     ttnn.deallocate(lin.weight.data)
         ttnn.synchronize_device(self.layout.mesh_device)
 

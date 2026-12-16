@@ -298,23 +298,27 @@ class MeshLayout:
         return xc
 
     def ag_matmul(self, xc: ttnn.Tensor, w: ttnn.Tensor, compute, mux_buffers: int = 24,
-                  chunk_sizes: list[int] | None = None) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
+                  chunk_sizes: list[int] | None = None,
+                  swiglu_mode=ttnn.experimental.SwigluMode.Off) -> ttnn.Tensor | list[ttnn.Tensor]:  # fmt: skip
         """x @ w for x split along its columns over TP (xc [1, 1, R, K / tp]) and w [K, N] (bf16 out): the fused
         all-gather matmul. `mux_buffers`: fabric buffers per channel of its muxes (their cores' L1 grows with it).
-        `chunk_sizes`: the output's columns as separate tensors of these widths (a list)."""
+        `chunk_sizes`: the output's columns as separate tensors of these widths (a list). `swiglu_mode`: a SwiGLU of
+        w's tile-pair-interleaved [gate | up] columns fused (output N / 2 wide)."""
         from ....utils.matmul import get_agmm_config
 
         ccl = self.ccl_manager
         m, k, n = xc.padded_shape[-2], w.padded_shape[-2], w.padded_shape[-1]
+        glu = swiglu_mode != ttnn.experimental.SwigluMode.Off
         _, cfg, workers = get_agmm_config(m, k, n, full_grid=self.mesh_device.compute_with_storage_grid_size(),
-                                          cluster_size=self.tp, num_links=ccl.num_links, force_transpose=True)  # fmt: skip
+                                          cluster_size=self.tp, num_links=ccl.num_links, fuse_swiglu=glu,
+                                          force_transpose=True)  # fmt: skip
         buf = ccl.get_ag_ping_pong_buffer(xc.shape, -1, self.tp_axis, dtype=xc.dtype)
         outs = ttnn.experimental.all_gather_minimal_matmul_async(
             input_tensor=xc, weight_tensor=w, bias_tensor=None, config=cfg, compute_kernel_config=compute,
             persistent_output_buffer=buf, multi_device_global_semaphore=ccl.get_ag_ping_pong_semaphore(self.tp_axis),
             num_links=ccl.num_links, topology=ccl.topology, cluster_axis=self.tp_axis, barrier_semaphore=None,
             force_transpose=True, num_workers_per_link=workers, num_buffers_per_channel=mux_buffers,
-            chunks=len(chunk_sizes) if chunk_sizes else 1, chunk_sizes=chunk_sizes or [],
+            chunks=len(chunk_sizes) if chunk_sizes else 1, chunk_sizes=chunk_sizes or [], swiglu_mode=swiglu_mode,
             dtype=ttnn.bfloat16)  # fmt: skip
         return outs if chunk_sizes else outs[0]
 
