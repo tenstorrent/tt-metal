@@ -414,8 +414,12 @@ static bool auto_config_reads_nd_dram_b(
 // Matmul walks an interleaved TILE operand's tiles on the default tile grid of its logical shape and takes its
 // tile counts from the padded shape. An operand whose padded shape has whole tiles past that grid (e.g. from
 // tilize_with_val_padding) is returned rebuilt on it; nullopt means the operand can be used as is.
-static std::optional<ttnn::Tensor> rebuilt_on_default_tile_grid(const ttnn::Tensor& tensor) {
-    if (tensor.layout() != Layout::TILE || tensor.storage_type() != StorageType::DEVICE || tensor.is_sharded()) {
+static std::optional<ttnn::Tensor> rebuilt_on_default_tile_grid(
+    const ttnn::Tensor& tensor, const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    // The rebuild goes through the default-tile tilize, so a tiny-tile operand stays as it is.
+    if (tensor.layout() != Layout::TILE || tensor.storage_type() != StorageType::DEVICE || tensor.is_sharded() ||
+        tensor.tensor_spec().tile().get_height() != tt::constants::TILE_HEIGHT ||
+        tensor.tensor_spec().tile().get_width() != tt::constants::TILE_WIDTH) {
         return std::nullopt;
     }
     const auto& logical = tensor.logical_shape();
@@ -444,7 +448,13 @@ static std::optional<ttnn::Tensor> rebuilt_on_default_tile_grid(const ttnn::Tens
     if (tensor.padded_shape() == default_padded_shape) {
         return std::nullopt;
     }
-    return ttnn::reshape(tensor, tensor.logical_shape());
+    // The rebuild's kernels run on the matmul's sub-device.
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grid;
+    if (sub_device_id.has_value()) {
+        sub_core_grid = tensor.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
+    }
+    return ttnn::reshape(
+        tensor, tensor.logical_shape(), std::nullopt, std::nullopt, ttnn::TileReshapeMapMode::CACHE, sub_core_grid);
 }
 
 static ttnn::Tensor bound_matmul(
@@ -463,9 +473,9 @@ static ttnn::Tensor bound_matmul(
     }
 
     {
-        const auto a = rebuilt_on_default_tile_grid(input_tensor_a);
-        const auto b = rebuilt_on_default_tile_grid(input_tensor_b);
-        const auto c = bias.has_value() ? rebuilt_on_default_tile_grid(*bias) : std::nullopt;
+        const auto a = rebuilt_on_default_tile_grid(input_tensor_a, parameters.sub_device_id);
+        const auto b = rebuilt_on_default_tile_grid(input_tensor_b, parameters.sub_device_id);
+        const auto c = bias.has_value() ? rebuilt_on_default_tile_grid(*bias, parameters.sub_device_id) : std::nullopt;
         if (a.has_value() || b.has_value() || c.has_value()) {
             return bound_matmul(
                 a.value_or(input_tensor_a),
