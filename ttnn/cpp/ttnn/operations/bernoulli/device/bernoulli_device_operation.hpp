@@ -11,7 +11,8 @@
 #include "ttnn/device_operation.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/distributed/types.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 namespace ttnn::operations::bernoulli {
 
@@ -37,15 +38,13 @@ struct BernoulliDeviceOperation {
     using tensor_return_value_t = Tensor;
 
     struct BernoulliProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output);
 
-        // Re-derives the per-dispatch seed (hash-excluded) and the input/output addresses from the
-        // same builder create_descriptor uses, writing them in place on every cache hit.
-        static void override_runtime_arguments(
-            tt::tt_metal::Program& program,
+        // Re-applies the hash-excluded seed and the input/output bindings on every cache hit.
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output,
