@@ -57,9 +57,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            // The MATH_ISOLATE tile loop below only sets dvalid, so SrcB keeps whatever an earlier launch left in it.
-            // Unpack the scaler face into both SrcB banks here, so the run does not depend on the launches before it.
-            // The math thread clears these two dvalids in its INIT.
+            // The MATH_ISOLATE tile loop below only sets dvalid (_perf_unpack_loop_set_valid issues UNPACR_NOP with
+            // UNP_SET_DVALID and moves no data), so SrcB would keep whatever an earlier launch left in it. The reduce
+            // multiplies by that SrcB scaler tile, which is one in production and in the functional test. Unpack the
+            // scaler face into both SrcB banks here, once and outside the timed TILE_LOOP, so SrcB holds the one in
+            // every launch, whatever ran before it. The math thread clears these two dvalids in its INIT.
             TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
             TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
             for (std::uint32_t bank = 0; bank < 2; bank++)
@@ -67,12 +69,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 TT_UNPACR1_FACE_INC(0, 0, 0, 0, bfd_b, 1 /*Set Dvalid*/);
             }
         }
-        // Profiler marker ids hash __LINE__. This #line keeps the marker line numbers below the same in every run type
-        // other than MATH_ISOLATE, so their ELFs do not depend on the lines of the block above. The four #line values
-        // (here and at the start of the math and pack sections) go together: recompute all four when lines above them
-        // change. perf_unpack_reduce_col_tilizeA_strided_quasar.py::test_strided_reduce_kernel_zone_lines checks the
-        // resulting zone lines.
-#line 57
         PROFILER_SYNC();
     }
     {
@@ -115,8 +111,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifdef LLK_TRISC_MATH
-// Profiler marker ids hash __LINE__; this #line keeps the marker line numbers of the other run types.
-#line 99
 
 #include "llk_math_common.h"
 #include "llk_math_reduce.h"
@@ -156,9 +150,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Consume the two SrcB scaler dvalids the unpack thread sets in its INIT; the data stays in SrcB.
             _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(2);
         }
-        // Profiler marker ids hash __LINE__. This #line keeps the marker line numbers below the same in every run type
-        // other than MATH_ISOLATE, so their ELFs do not depend on the lines of the block above.
-#line 132
         PROFILER_SYNC();
     }
     {
@@ -204,8 +195,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifdef LLK_TRISC_PACK
-// Profiler marker ids hash __LINE__; this #line keeps the marker line numbers of the other run types.
-#line 177
 
 #include "ckernel_buf_desc.h"
 #include "llk_pack.h"
