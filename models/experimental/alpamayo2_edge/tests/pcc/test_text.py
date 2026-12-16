@@ -68,7 +68,7 @@ def test_language_model(device, cfg, sample_inputs, official):
     chunks = prefill_chunks(
         rows, model.chunk_rows, [ttnn.to_device(c, device) for c in cos], [ttnn.to_device(s, device) for s in sin]
     )
-    selector = ttnn.to_device(model.host_last_token_selector(seq, rows), device)
+    selector = ttnn.to_device(model.host_logit_row_selector(seq, rows), device)
     logits = [
         logits_to_torch(
             model.prefill(_prompt_embeddings(model, inputs, official["vision"], rows, device), chunks, selector)

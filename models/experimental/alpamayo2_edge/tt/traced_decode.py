@@ -10,7 +10,7 @@ from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
 from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
-from models.experimental.alpamayo2_edge.tt.trace import PendingToken, StepOutputs, TtTrace
+from models.experimental.alpamayo2_edge.tt.trace import PendingTokens, StepOutputs, TtTrace
 
 
 class TtTracedDecode:
@@ -51,7 +51,7 @@ class TtTracedDecode:
         if token is not None:
             self.sampler.set_token(token)
 
-    def launch(self, token: int | None = None) -> PendingToken:
+    def launch(self, token: int | None = None) -> PendingTokens:
         """Decodes ``token`` if given, else the one the previous step drew, without waiting for it; returns
         the token it draws, on its way to the host."""
         self._set_token(token)

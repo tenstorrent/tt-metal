@@ -47,21 +47,33 @@ def test_e2e_perf(device, cfg, sample_inputs):
 
 @traced_model
 @pytest.mark.timeout(1500)
-def test_stream_perf(device, cfg, sample_inputs):
+@pytest.mark.parametrize("drafted", [False, True], ids=["plain", "drafted"])
+def test_stream_perf(device, cfg, sample_inputs, drafted):
+    """With ``drafted``, each tick from the second on is drafted by the CoT of the tick before."""
     ticks = [stream_tick(sample_inputs, t) for t in range(STREAM_UNTIMED_TICKS + TIMED_RUNS)]
     with Alpamayo2EdgeTT.from_pretrained(device, cfg) as model:
         prefill = model.prefill_step
+        draft = None
+
+        def tick(inputs, keys):
+            nonlocal draft
+            result = model.run(inputs, seed=cases.SEED, frame_keys=keys, cot_draft=draft)
+            if drafted:
+                draft = result.prediction.cot_tokens[0].tolist()
+            return result
+
         for inputs, keys in ticks[:STREAM_UNTIMED_TICKS]:
-            model.run(inputs, seed=cases.SEED, frame_keys=keys)
+            tick(inputs, keys)
         trace_id = prefill.trace.trace_id
         runs = []
         for inputs, keys in ticks[STREAM_UNTIMED_TICKS:]:
-            assert len(prefill.plan(inputs, keys).encoded) == len(CAMERA_FRAME_COUNTS)
-            runs.append(model.run(inputs, seed=cases.SEED, frame_keys=keys))
+            assert len(prefill.plan(inputs, keys, drafted=drafted).encoded) == len(CAMERA_FRAME_COUNTS)
+            runs.append(tick(inputs, keys))
             assert prefill.trace.trace_id == trace_id, "a steady tick captured the prefill again"
 
     seconds = [run.seconds for run in runs]
     logger.info(
-        f"stream, {len(CAMERA_FRAME_COUNTS)} new frames a tick: mean of {TIMED_RUNS} "
-        f"{sum(seconds) / TIMED_RUNS * 1e3:.1f} ms (min {min(seconds) * 1e3:.1f}, max {max(seconds) * 1e3:.1f})"
+        f"stream{', drafted' if drafted else ''}, {len(CAMERA_FRAME_COUNTS)} new frames a tick: mean of {TIMED_RUNS} "
+        f"{sum(seconds) / TIMED_RUNS * 1e3:.1f} ms (min {min(seconds) * 1e3:.1f}, max {max(seconds) * 1e3:.1f}); "
+        f"CoT lengths {[run.prediction.cot_tokens.shape[1] for run in runs]}"
     )

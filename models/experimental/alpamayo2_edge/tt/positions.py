@@ -8,7 +8,7 @@ import ttnn
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_ROWS
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
-from models.experimental.alpamayo2_edge.tt.trace import copy_to_device
+from models.experimental.alpamayo2_edge.tt.trace import add_in_place, copy_to_device
 
 # An anchor position past every rotary table, so no step reaches it.
 NO_ANCHOR = 2**31 - 1
@@ -24,8 +24,9 @@ class TtDecodePositions:
     sampled token, which caps the chain of thought: it holds that step's rotary position, in
     ``rope_position``'s layout, so ``at_anchor`` compares the two directly.
 
-    The host writes them once per prompt and every decode step adds one to the first three inside its
-    trace, so after the step that decodes the anchor, ``cache_index`` is the prefix length the expert
+    The host writes them once per prompt. Inside their traces, a drafted prefill adds the count of draft tokens it
+    keeps (``advance_by``) and every decode step adds one to the first three, so after the step that decodes the
+    anchor, ``cache_index`` is the prefix length the expert
     attends over and ``expert_positions`` are its action tokens' positions. Until the first ``write``, no
     step draws the anchor.
     """
@@ -71,3 +72,12 @@ class TtDecodePositions:
         """Device-only, so a trace can take it."""
         for t in (self.cache_index, self.rope_position, self.expert_positions):
             ttnn.plus_one(t)
+
+    def advance_by(self, steps: ttnn.Tensor):
+        """``advance`` ``steps`` times, ``steps`` a uint32 ``[1, 1, 1, 1]`` tile on device. Device-only."""
+        # The cache index is int32, as the cache updates read it.
+        index_steps = ttnn.typecast(steps, ttnn.int32)
+        add_in_place(self.cache_index, index_steps)
+        ttnn.deallocate(index_steps)
+        for t in (self.rope_position, self.expert_positions):
+            add_in_place(t, steps)

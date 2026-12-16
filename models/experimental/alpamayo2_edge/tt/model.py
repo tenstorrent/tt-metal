@@ -16,11 +16,16 @@ the cap, and stays there as the next step's input; each step advances the cache 
 on device (``TtDecodePositions``), where the flow reads them. The host reads the drawn tokens back, a step
 behind the device, only to stop at the anchor. A forced chain of thought is written to the step's input
 instead. ``action_to_traj`` runs on the host.
+
+A draft of the chain of thought, such as a stream's previous one, is decoded by the prefill after the prompt and
+checked there on device. The prefill advances the decode positions past the draft tokens it keeps, and the decode
+steps start there; the host reads the prefill's draws to know how many steps to launch.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 import torch
@@ -38,7 +43,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LE
 from models.experimental.alpamayo2_edge.tt.positions import TtDecodePositions
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
 from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
-from models.experimental.alpamayo2_edge.tt.trace import PendingToken
+from models.experimental.alpamayo2_edge.tt.trace import PendingTokens
 from models.experimental.alpamayo2_edge.tt.traced_decode import TtTracedDecode
 from models.experimental.alpamayo2_edge.tt.traced_prefill import FramePlan, TtTracedPrefill, prompt_len
 from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
@@ -46,6 +51,8 @@ from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
 # The default cap on sampled CoT tokens; past it the device draws the anchor as the next token. It bounds the
 # decode steps per decision. The official capture keeps upstream's larger MAX_NEW_TOKENS.
 COT_CAP = 8
+# The most draft tokens a prefill checks: a chain of thought at the default cap, its anchor included.
+DRAFT_TOKENS = COT_CAP + 1
 # Euler steps of the flow; the checkpoint's config runs 10. Halving them halves the flow's device time and keeps the
 # trajectories within the accuracy the model is held to.
 FLOW_STEPS = 5
@@ -91,13 +98,13 @@ class Alpamayo2EdgeTT:
         self.precision = precision if precision is not None else precision_from_env()
         self.vision = TtVisionTower.from_checkpoint(device, cfg, self.precision)
         language_model = TtLanguageModel.from_checkpoint(device, cfg, self.precision, max_cache_len)
-        sampler = TtTokenSampler(device, cfg.tokens, language_model.vocab)
+        self.sampler = TtTokenSampler(device, cfg.tokens, language_model.vocab, draft_tokens=DRAFT_TOKENS)
         # A prompt's rope delta is at most zero (an image advances the position by max(h, w), no more than its
         # h * w tokens), so a table of max_cache_len positions covers every cache index.
         rope = TtDecodeRope(device, cfg.text, max_cache_len)
         self.positions = TtDecodePositions(device, cfg.action.n_waypoints)
-        self.prefill_step = TtTracedPrefill(device, self.vision, language_model, cfg.text, sampler)
-        self.decode_step = TtTracedDecode(device, language_model, rope, sampler, self.positions)
+        self.prefill_step = TtTracedPrefill(device, self.vision, language_model, cfg.text, self.sampler, self.positions)
+        self.decode_step = TtTracedDecode(device, language_model, rope, self.sampler, self.positions)
         # The flow's inputs are allocated here, before any trace is captured, so no replay overwrites them. The
         # action tokens' positions are text positions, so the decode's table serves them: `validate_supported`
         # holds the expert to the language model's rotary frequencies.
@@ -135,6 +142,8 @@ class Alpamayo2EdgeTT:
         max_new_tokens: int = COT_CAP,
         read_cot_logits: bool = False,
         frame_keys: FrameKeys | None = None,
+        cot_draft: Sequence[int] | None = None,
+        greedy: bool = False,
     ) -> TtRun:
         """The trajectory of one prompt, with its CoT and wall time.
 
@@ -150,13 +159,25 @@ class Alpamayo2EdgeTT:
                 camera and capture time). The image tokens of keyed frames stay on device while keyed prompts
                 list them and the store keeps its shape (`StoreShape`: frame count, largest frame in whole
                 tiles); a keyed prompt encodes only the frames the store does not hold. See `TtTracedPrefill`.
+            cot_draft: A guess of a sampled CoT, such as the previous CoT of a stream, the anchor only last; only
+                its first `DRAFT_TOKENS` ids count. The prefill decodes the draft after the prompt and draws each
+                CoT token with the seed its decode step would take. The draft is kept up to its first token that
+                differs from that draw; the draw takes its place, and the decode steps continue from there. The
+                CoT is drawn as without a draft, though the prefill's logits may differ from the decode's at a
+                near tie. Prompts with a draft have their own prefill shape, so a stream passes one from its
+                second tick (an empty one at its first keeps the shape). A prompt whose draft rows would cross a
+                prefill chunk runs without its draft.
+            greedy: Draws the most likely token in place of sampling.
 
         Raises:
             ValueError: Arguments that do not fit the prompt or the cache, checked before any device work.
         """
         n = prompt_len(inp)
-        self._check_args(n, forced_cot, noise, max_new_tokens, read_cot_logits)
-        plan = self.prefill_step.plan(inp, frame_keys)
+        draft = None if cot_draft is None else [int(t) for t in cot_draft][:DRAFT_TOKENS]
+        if draft is not None and forced_cot is None and not self.prefill_step.drafts(n):
+            draft = None
+        self._check_args(n, forced_cot, noise, max_new_tokens, read_cot_logits, draft)
+        plan = self.prefill_step.plan(inp, frame_keys, drafted=draft is not None)
         if noise is None:
             acfg = self.cfg.action
             noise = torch.randn(1, acfg.n_waypoints, acfg.action_dim, generator=torch.Generator().manual_seed(seed))
@@ -174,13 +195,14 @@ class Alpamayo2EdgeTT:
         # Command queue 0 runs these writes after the previous prompt's flow and before this prompt's prefill;
         # once the prefill starts, the host writes nothing but the tokens of a forced CoT.
         self.flow.set_noise(noise[0])
+        self.sampler.set_greedy(greedy)
         # Step i decodes at cache row n + i and draws token i + 1, so the anchor takes the place of token `cap`.
         self.positions.write(n, int(inp.rope_deltas.reshape(-1)[0]), anchor_row=n + cap - 1)
         if forced_cot is not None:
             tokens = forced_cot.tolist()
             cot_logits = self._decode_forced(inp, plan, sampling_seed, tokens, read_cot_logits)
         else:
-            tokens, cot_logits = self._decode_sampled(inp, plan, sampling_seed, max_new_tokens), None
+            tokens, cot_logits = self._decode_sampled(inp, plan, sampling_seed, cap, draft), None
         actions = self.flow()[None]
         xyz, rot = action_to_traj(actions, inp.ego_history_xyz, inp.ego_history_rot, self.cfg.action)
         return TtRun(
@@ -189,10 +211,15 @@ class Alpamayo2EdgeTT:
             seconds=time.perf_counter() - start,
         )
 
-    def _check_args(self, n, forced_cot, noise, max_new_tokens, read_cot_logits):
+    def _check_args(self, n, forced_cot, noise, max_new_tokens, read_cot_logits, draft):
         """Raises on arguments `run` cannot serve."""
         acfg = self.cfg.action
         anchor = self.cfg.tokens.future_start
+        if draft is not None:
+            if forced_cot is not None:
+                raise ValueError("a draft is for a sampled CoT")
+            if anchor in draft[:-1] or not all(0 <= t < self.sampler.vocab for t in draft):
+                raise ValueError("a CoT draft is vocabulary ids with the anchor last if at all")
         if forced_cot is not None:
             if forced_cot.ndim != 1 or (forced_cot == anchor).nonzero().flatten().tolist() != [len(forced_cot) - 1]:
                 raise ValueError("a forced CoT is one row of ids with the anchor last and only there")
@@ -208,8 +235,9 @@ class Alpamayo2EdgeTT:
                 f"a {n}-token prompt and {cot_rows} CoT tokens may reach the expert's cache rows at "
                 f"{self.max_chain_rows}"
             )
-        if prefill_rows(n) > self.max_cache_len:
-            raise ValueError(f"a {n}-token prompt does not fit the {self.max_cache_len}-row KV cache")
+        prefill_len = n + (DRAFT_TOKENS if draft is not None else 0)
+        if prefill_rows(prefill_len) > self.max_cache_len:
+            raise ValueError(f"a {n}-token prompt and its draft rows do not fit the {self.max_cache_len}-row KV cache")
         noise_shape = (1, acfg.n_waypoints, acfg.action_dim)
         if noise is not None and tuple(noise.shape) != noise_shape:
             raise ValueError(f"noise must be {list(noise_shape)}, got {list(noise.shape)}")
@@ -231,23 +259,34 @@ class Alpamayo2EdgeTT:
         self.decode_step.queue(tokens[-1])
         return torch.stack(logits)[None]
 
-    def _decode_sampled(self, inp: ModelInputs, plan: FramePlan, seed: int, max_new_tokens: int) -> list[int]:
+    def _decode_sampled(
+        self, inp: ModelInputs, plan: FramePlan, seed: int, cap: int, draft: list[int] | None
+    ) -> list[int]:
         """Prefills `inp` and decodes the drawn tokens until the anchor, which is decoded too and which the
-        device draws itself at the cap.
+        device draws itself as token `cap`.
 
         Step i decodes token i and draws token i + 1. Each step is queued before the host reads the token the
         step before it drew, so the device does not wait for the host; when that token is the anchor, the
-        step already queued is the one that decodes it.
+        step already queued is the one that decodes it. With a draft, the host reads the prefill's draws first:
+        a draft kept up to its anchor leaves no step to queue.
         """
         anchor = self.cfg.tokens.future_start
-        first = self.prefill_step.launch(inp, plan, seed=seed)
-        # The draw of the step that decodes tokens[-1].
-        pending: PendingToken = self.decode_step.launch()
-        tokens = [first.result()]
+        if draft is None:
+            first = self.prefill_step.launch(inp, plan, seed=seed)
+            # The draw of the step that decodes tokens[-1].
+            pending: PendingTokens = self.decode_step.launch()
+            tokens = [first.result()]
+        else:
+            drawn = self.prefill_step.launch(inp, plan, seed=seed, draft=draft, anchor_index=cap).tokens()
+            kept = TtTokenSampler.accepted_draft(drawn, draft)
+            if kept == len(draft) and draft and draft[-1] == anchor:
+                return draft
+            tokens = draft[:kept] + [drawn[kept]]
+            pending = self.decode_step.launch()
         while tokens[-1] != anchor:
-            if len(tokens) > max_new_tokens:
+            if len(tokens) > cap:
                 # The cache holds no more rows than that for the chain of thought.
-                raise RuntimeError(f"the device drew no anchor after {max_new_tokens} tokens")
+                raise RuntimeError(f"the device drew no anchor after {cap} tokens")
             queued = self.decode_step.launch()
             tokens.append(pending.result())
             pending = queued
