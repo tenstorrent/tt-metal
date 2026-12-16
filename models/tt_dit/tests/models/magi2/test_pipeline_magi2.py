@@ -23,6 +23,8 @@ from PIL import Image
 
 import ttnn
 
+from models.tt_dit.models.transformers.magi2 import layers_magi2
+from models.tt_dit.models.transformers.magi2.layers_magi2 import text_slots
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import (
     NEGATIVE_PROMPT,
     Magi2Config,
@@ -167,7 +169,7 @@ def test_pipeline_magi2(mesh_device, low_precision, tmp_path):
 
 @MESH
 @pytest.mark.timeout(3600)
-def test_pipeline_magi2_refined(mesh_device, tmp_path):
+def test_pipeline_magi2_refined(mesh_device, tmp_path, monkeypatch):
     refiner_cache = os.environ.get("MAGI2_REFINER_CACHE")
     if not refiner_cache:
         pytest.skip("set MAGI2_REFINER_CACHE (test_build_refiner_cache writes it)")
@@ -176,6 +178,10 @@ def test_pipeline_magi2_refined(mesh_device, tmp_path):
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"), refiner_cache_dir=refiner_cache)  # fmt: skip
     # three calls on the same pipeline: the models load in the first and stay; the second prompt has another length in
     # the same text bucket (no new programs); the third repeats the first exactly
+    tok = pipe._tokenizer()
+    lengths = [tok([p], return_tensors="pt")["input_ids"].shape[1] for p in (PROMPT, PROMPT2)]
+    logger.info(f"prompt token counts {lengths}, text slots {[text_slots(n) for n in lengths]}")
+    assert lengths[0] != lengths[1] and text_slots(lengths[0]) == text_slots(lengths[1])
     results = []
     for prompt in (PROMPT, PROMPT2, PROMPT):
         pipe.timings = {}
@@ -190,6 +196,16 @@ def test_pipeline_magi2_refined(mesh_device, tmp_path):
     first, second, third = results
     assert torch.equal(first["video_latent"], third["video_latent"])
     assert not torch.equal(first["video_latent"], second["video_latent"])
+    # the bucket's padding changes nothing: the second prompt with its text rows unpadded (tile-rounded) gives the same
+    # latent; with a coarser bucket (empty refiner text blocks, more preview rows: other program configs) a close one
+    monkeypatch.setattr(layers_magi2, "TEXT_BUCKETS", ())
+    exact = pipe(PROMPT2, seed=SEED, decode_audio=False)["video_latent"]
+    assert torch.equal(exact, second["video_latent"])
+    monkeypatch.setattr(layers_magi2, "TEXT_BUCKETS", (2048,))
+    coarse = pipe(PROMPT2, seed=SEED, decode_audio=False)["video_latent"]
+    pcc = torch.corrcoef(torch.stack([coarse.flatten(), second["video_latent"].flatten()]))[0, 1].item()
+    logger.info(f"bucket 2048 vs 768: PCC {pcc:.6f}, max diff {(coarse - second['video_latent']).abs().max():.4f}")
+    assert torch.isfinite(coarse).all() and pcc > 0.999
 
     rc = pipe.refiner_config
     for name, prompt, result in (("refined", PROMPT, first), ("refined_2", PROMPT2, second)):
