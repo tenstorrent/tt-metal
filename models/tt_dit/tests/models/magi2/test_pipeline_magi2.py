@@ -325,7 +325,9 @@ def test_pipeline_magi2_images(mesh_device, tmp_path):
     first = call("i2v", prompt, images)
     out_dir = output_dir(tmp_path, "i2v")
     write_video(first["video"], pipe.config.fps, out_dir)
-    logger.info(f"i2v: first frame vs <Figure 1> PCC {first_frame_pcc(first['video'], images['<Figure 1>'], pipe):.3f}")
+    f0 = first_frame_pcc(first["video"], images["<Figure 1>"], pipe)
+    logger.info(f"i2v: first frame vs <Figure 1> PCC {f0:.3f}")
+    assert f0 > 0.5
     assert check_frames(first["video"], out_dir, prompt) >= CLIP_FLOOR
     call("i2v_2", prompt + " The camera holds still.", images)
     programs = mesh_device.num_program_cache_entries()
