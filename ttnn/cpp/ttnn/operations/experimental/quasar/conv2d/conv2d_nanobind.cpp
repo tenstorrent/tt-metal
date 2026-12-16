@@ -210,6 +210,8 @@ void bind_conv2d_route(nb::module_& mod) {
                         result["head_bias_rows"] = head && plan.geo.has_bias && cg::head_bias_rows(plan);
                         result["n_neo"] = plan.n_neo();
                         result["pass_rows"] = plan.pass_rows();
+                        result["dest_whole"] = plan.dest_whole();
+                        result["band_in_place"] = plan.band_in_place();
                         result["n_sub"] = plan.n_sub();
                         result["wslot"] = plan.wslot();
                         nb::list cores;
