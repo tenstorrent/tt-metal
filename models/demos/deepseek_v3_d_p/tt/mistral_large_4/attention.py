@@ -39,6 +39,7 @@ pasted as on the owning layer (ATTN_CHUNK_KV).
 import torch
 
 import ttnn
+from models.common.sdpa_precision import sdpa_precision_for
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4 import mm_configs, seqbuf, tp_reduce
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.layout import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.tt.mistral_large_4.rope import (
@@ -793,7 +794,8 @@ class TtAttention:
             kv_format=ttnn.transformer.SparseKVFormat.BF16,
             scale=self.scale,
             k_chunk_size=k_chunk,
-            compute_kernel_config=self.sdpa_cfg,
+            # The recipe the ATTN_SDPA_FIDELITY / ATTN_FP32_ACC config ran (HiFi2 FP32 by default: BALANCED).
+            precision=sdpa_precision_for(self.sdpa_cfg),
             block_cyclic_sp_axis=SP_AXIS,
             block_cyclic_chunk_local=self.rows,
             block_cyclic_cache_tp_sharded=False,
