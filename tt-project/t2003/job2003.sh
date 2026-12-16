@@ -51,7 +51,7 @@ PID=$!; wait $PID; r=$?
 [ $STOP = 1 ] && { wait $PID; r=$?; }
 echo "T2003 $FORM: pytest rc $r, done=$([ -e $O/done ] && echo yes || echo no), log $RUNLOG"
 grep -n -m 3 -E "Error|FAILED|Traceback|refus" $RUNLOG | cut -c1-300
-grep -E "T1808 (ROW|loaded|stops|FAILED|leaf)|T2003" $RUNLOG | cut -c1-400 | head -n 20
+grep -e "T1808 ROW" -e "T1808 loaded" -e "T1808 stops" -e "T1808 FAILED" -e "T1808 leaf" -e "T2003" $RUNLOG | cut -c1-400 | head -n 20
 tail -n 6 $RUNLOG | cut -c1-300
 echo "T2003 end after $(($(date +%s) - START)) s"
 if [ -e $O/done ]; then exit 0; elif [ -e $O/failed ]; then exit 6; else exit 7; fi
