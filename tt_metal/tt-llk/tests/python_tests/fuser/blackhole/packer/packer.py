@@ -6,12 +6,27 @@ from typing import List
 
 from fuser.base_packer import Packer as BasePacker
 from fuser.block_data import BlockData
+from fuser.fpu_node import FpuNode
 from fuser.fuser_config import GlobalConfig
 from fuser.golden.pack.pack import pack_golden
 from fuser.indexing import InvocationGranularity
 from fuser.l1_operation import L1Operation
 from fuser.pack_node import PackNode
+from helpers.format_config import DataFormat
 from helpers.tile_shape import cpp_tensor_shape
+
+from ..unpacker.tilize_a import UnpackerTilizeA
+
+# The BH tilize unpacker tilizes these datums itself, so the packer's tilize workaround must not run on them
+TILIZE_SELF_FORMATS = (DataFormat.Fp8_e4m3, DataFormat.Int8, DataFormat.UInt8)
+
+
+def self_tilized(node) -> bool:
+    return (
+        isinstance(node, FpuNode)
+        and isinstance(node.unpacker, UnpackerTilizeA)
+        and node.unpack_A_src in TILIZE_SELF_FORMATS
+    )
 
 
 class Packer(BasePacker):
@@ -33,13 +48,8 @@ class Packer(BasePacker):
         block: BlockData,
     ) -> str:
         bh_pack_mode = operation.bh_tilize.pack_mode_value
-        # The tilize unpacker tilizes 8-bit datums itself, so the packer's tilize workaround must not run on them
         skip_workaround = str(
-            any(
-                getattr(node, "unpacker", None).__class__.__name__ == "UnpackerTilizeA"
-                and node.unpack_A_src.name in ("Fp8_e4m3", "Int8", "UInt8")
-                for node in operation.math_nodes
-            )
+            any(self_tilized(node) for node in operation.math_nodes)
         ).lower()
         return (
             f"    _llk_pack_init_<{bh_pack_mode}, false /* zero_output */, false /* skip_addrmod_config */>(\n"
