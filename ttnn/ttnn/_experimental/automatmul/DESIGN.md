@@ -7624,10 +7624,12 @@ required since tt accepts them; R7 after the hang fix).
 **Hang rules for every new mode (static shape).** No new DRAM writer: new modes write through the scheme the response-VC
 fix lands (KRN: posted DRAM writes with a per-bank 64 B read of the last written address as the completion fence; no
 acked DRAM write remains). New DRAM reads are bank-id addressed for the issuing RISC's `noc_index` (doors D1-D4 as
-every kernel today, no explicit coordinates, static VCs). Reads > 1024 B are safe under posted writes; the split to
-<= 1024 B commands exists only as the path KRN's one scheme constant selects, never a switch of its own. Small control
-reads (a sparse mask, indices) are <= 1024 B per command anyway. L1 reads (R3) touch no DRAM door. Each new kernel gets
-an entry in KRN's `amm_dram_audit.hpp` table and must audit clean.
+every kernel today, no explicit coordinates, static VCs). AGENT_RULES (2026-12-16) also keeps every DRAM read over
+1 KiB on NoC0 and every NoC1 DRAM read <= 1024 B per command, because tt-metal's fabric router writes DRAM acked on
+NoC1 and we do not control it: the new readers split NoC1 reads to 1 KiB (`amm_sparse.h` RD_MAX), and the sparse in0
+sender reuses the batched in0 sender's page reads, which KRN's scheme constant splits on NoC1. Small control reads (a
+sparse mask, indices) are <= 1024 B per command anyway. L1 reads (R3) touch no DRAM door. Each new kernel gets an entry
+in KRN's `amm_dram_audit.hpp` table and must audit clean.
 
 #### R2: transposed-tile weights (done offline)
 
@@ -7708,6 +7710,18 @@ from the BRISC mailbox. The count is sent by the in1 reader-writer on RISCV_0: t
 
 **Open / not done:** the new in1 reader-writer (after KRN's merge), the C++ entry and binding (`automatmul_sparse_matmul`), `amm.sparse_matmul` with ttnn's signature,
 the planner's call (`Planner` on a sparse signature), the tests, the device job.
+
+#### R3 (first part): the raw-weight cache keyed on the spec, not the address
+
+`_raw_key` no longer carries the buffer address. The layout and its plans never depended on it (interleaved pages
+start at bank 0 whatever the address; sharded pages follow the spec, which is in the key), and the call takes the
+address from the tensor it is given (the program factory patches it through the io slots; the program cache key has no
+address). Before, a runtime second operand re-allocated every call (attention, qwen36's GDN state, gemma4's MoE combine)
+was wrapped and planned on every call (milliseconds per call: slower than tt-metal; DROPIN_AUDIT item 21), and every
+same-spec weight of a model was wrapped and planned once per weight. Now one entry per spec. Test:
+`test_automatmul_raw.py::test_raw_cache_runtime_operand` (DRAM and L1; no new entry, no new plan, both results right);
+the other raw-cache tests find entries by spec. Remaining in R3: batched in1 in L1 and fp32 batched in1 (the batched
+mode's reader takes them through the TensorAccessor; the wrap checks, the L1 serving price in plan_batched).
 
 ## 3. Rejected or removed: do not retry
 

@@ -21,9 +21,10 @@
 // semantics) the inactive items are ranked the same way and group g writes zeros to its share of them.
 //
 // DRAM rules (AGENT_RULES): the mask / index pages are read by bank id through their TensorAccessor built for this RISC's
-// noc_index (the bank's door for this NoC, static VC). Each read command is at most AMM_SP_RD_MAX bytes: the response-VC
-// fix's scheme decides it (posted DRAM writes: no limit needed; KRN's scheme constant sets AMM_SP_RD_MAX once merged);
-// a mask row is E x 2 B, 128 B for E = 64, so the default never splits in the surveyed models.
+// noc_index (the bank's door for this NoC, static VC). Response-VC lock (AGENT_RULES 2026-12-16: posted output writes
+// with a read-back fence, every DRAM read over 1 KiB on NoC0, every NoC1 DRAM read <= 1024 B per command, since
+// tt-metal's fabric router writes DRAM acked on NoC1): a read issued on NoC1 is split to <= 1024 B commands; on NoC0 to
+// AMM_SP_RD_MAX (KRN's scheme constant once merged; default the NoC burst). A mask row is E x 2 B, 128 B for E = 64.
 #pragma once
 
 #include <stdint.h>
@@ -37,13 +38,16 @@
 
 namespace amm_sp {
 
-// one DRAM / L1 page into L1 in commands of at most AMM_SP_RD_MAX bytes
+// the largest DRAM read command on this RISC's NoC (NoC1: 1024 B, the response-VC rule)
+constexpr uint32_t RD_MAX = noc_index == 1 ? (AMM_SP_RD_MAX < 1024 ? AMM_SP_RD_MAX : 1024) : AMM_SP_RD_MAX;
+
+// one DRAM / L1 page into L1 in commands of at most RD_MAX bytes
 inline void read_page(uint64_t src, uint32_t dst, uint32_t bytes) {
-    while (bytes > AMM_SP_RD_MAX) {
-        noc_async_read(src, dst, AMM_SP_RD_MAX);
-        src += AMM_SP_RD_MAX;
-        dst += AMM_SP_RD_MAX;
-        bytes -= AMM_SP_RD_MAX;
+    while (bytes > RD_MAX) {
+        noc_async_read(src, dst, RD_MAX);
+        src += RD_MAX;
+        dst += RD_MAX;
+        bytes -= RD_MAX;
     }
     if (bytes) {
         noc_async_read(src, dst, bytes);
