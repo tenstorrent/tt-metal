@@ -1088,3 +1088,45 @@ touch this task). Nothing restarted, nothing changed on a box.
 - Wake: `tt-project/t1895/probe1895.sh 1797453000` (12:30 PST 12-16, ahead of the 13:00 PST line agreed with tt-buddy
   for yyz2-d26u08). Next step as in the 18:35 PST section. After a restart on yyz2-c31u02 also put the new remote
   job name (ref-ex2-s45-rN) into the probe's list in place of ref-ex2-s45y.
+
+## State at 00:10 PST 12-16 (run 7796, hand-off waiting)
+
+Run 7796 acted on the update of 22:43 PST and the orders of 23:55 and 23:58 PST 12-15.
+
+- ex2 s45: yyz2-c31u02 was restarted (up since 23:50:44 PST 12-15, tt-buddy's broker recovery). The waiter
+  rewatchb-ex2s45 (run 7711, still running) started the render again by itself at 23:54:53 PST as remote job
+  **ref-ex2-s45-r1** (python pid 23980, nice 19, cores 6-20, 15 threads, one copy). Forwards 1-3 read back from
+  forward00-02.pt; forward 4 goes on after block 7 from blockstate-f4-b07.pt (tensor sha256 7172bcfb...1998, file
+  sha256 92d72060...ad3a); block 8 computed again; about 13 min lost. After the restart: blocks 8, 9, 10 took 221, 204,
+  210 s (244-251 s before; load 15-21). At 00:06:36 PST: block 10 of forward 4, 160 of 300 blocks (150 of 282 computed).
+  Record: `author/order6367/ex2-s45-restart-1.txt`; ltx-rt-mac told (note 75dfa71cc45d567c, a reply to
+  facac4c1c6baf89c); `RESTARTS.seen` = `RESTARTS` (1 line).
+- Nothing else of ours was lost on yyz2-c31u02: forward00-02.pt, blockstate-f4-b06/b07.pt, RESUMED.txt and hold/ are
+  there. Project host: forward00-02.pt whole, blockstate-f3-b41/b48.pt whole; the copy of blockstate-f4-b07.pt was cut
+  (125 MB of 1671 MB); blockcopy (run 7684) runs its rsync from yyz2-c31u02 again since 00:06 PST.
+- ex2 s46 on yyz2-d26u08 (job ref-ex2-s46r, pid 200114, cores 0,3-31): block 12 of forward 4 at 00:05:11 PST, 162 of
+  300 (152 of 282 computed). Forward 3 took 197.51 min (252 s a block); forward 4 so far 206-277 s, mean 226 s; load 26.
+  No FastH3 process other than the render loads the box: the other load is tt-project's check suite spilled there
+  (pytest -n 8 and `ttp checks`, nice 19, CPUs 48-63 = the sibling threads of cores 16-31) and root's wekanode
+  (2 x 99.9 %). Nothing of ours to nice or move; nothing touched.
+- Times (estimates, in the note of 00:08 PST): s45 clip 08:45-10:40 PST 12-16 (132 blocks at 212-251 s, decode
+  50-80 min: measured 48.8 and 77.1 min on ex4 s46 and ex5 s46); s46 clip 09:05-11:05 PST (130 blocks at 226-268 s),
+  up to 1 h 55 min earlier than the 11:00-12:50 PST told in the chat. Latest 13:00 PST stands for both.
+- The probe is new (commit 583b21820dc6): `tt-project/t1895/probe1895.sh 1797454800` passes only on (a) a clip:
+  `rows/CASE/eps.json` on the project host (or `state/CASE/rewatch.done` over 45 min old without it), (b) a restart:
+  RESTARTS longer than RESTARTS.seen, a waiter ended without the clip, or the current remote job (ref-CASE-rN, N =
+  lines of RESTARTS; before a restart ref-ex2-s46r) gone for over 15 min with no new start, (c) 13:00 PST 12-16. Once
+  both cases have `state/CASE/CLIP-SEEN` it passes on finalwait's end. No wake for rates, loads, block-look age or dead
+  side watchers: read those at the wake a clip or a restart causes.
+- o937 progress recorded 00:08 PST.
+
+**Next step at a wake:** read the probe's line.
+- A clip (eps.json): read `rows/CASE/eps.json` and calwatch3.log (it posts the clip's note and the o937 line itself),
+  read the other render's block and rate, write one `ttp note` if a told time moved by over 30 min, then
+  `touch /home/smarton/fasth3/data/t1895-author/state/CASE/CLIP-SEEN` and wait again with the same probe.
+- A restart: as above (RESTARTS, one copy, record in `author/order6367/`, `--reply` to ltx-rt-mac, new time in a note,
+  `cp RESTARTS RESTARTS.seen`). A waiter ended without the clip or a job gone over 15 min: restart the way the waiter
+  does (`author/rewatch6367.sh`), never two copies.
+- Both clips seen and finalwait ended: `rows/final/FINAL.txt`, A-R rows to ltx-rt-mac (rule RULE-v2-author as frozen,
+  no verdict, notes under 900 characters by `--reply`), ROWS note, o937 receipt, release our hold-list entries.
+- 13:00 PST 12-16 with a clip not done: a ROWS note with the real end time; yyz2-d26u08's hold entry (agreed 14:00 PST).
