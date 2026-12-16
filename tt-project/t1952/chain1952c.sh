@@ -16,7 +16,7 @@ NAME=${1:?name}; shift
 say() { echo "$(TZ=America/Los_Angeles date +'%H:%M:%S PST') $*"; }
 for step in "$@"; do
   IFS=: read -r pre cmd max what <<< "$step"; cmd=${cmd//,/ }
-  [ -e $D/step-$pre.done ] && { say "STEP $pre done earlier"; continue; }
+  [ -e $D/step-$NAME-$pre.done ] && { say "STEP $pre done earlier"; continue; }
   busy=0; ok=
   for n in $(seq 1 $max); do
     tag=$NAME-$pre$n
@@ -31,7 +31,7 @@ for step in "$@"; do
     grep -aE 'T1952 ROW|leaf built|build stopped|T1588 |job1952c' $D/log/$tag.send | tail -n 12 | cut -c1-200
     ttp progress report result --key c21-$tag "yyz2-c21u08 job $tag ($pre) rc $rc: $(grep -aE 'RESULT' $D/log/$tag.send | tail -n 1 | cut -c1-160)" > /dev/null 2>&1
     case $rc in
-      0) date +%s > $D/step-$pre.done; ok=0; break ;;
+      0) date +%s > $D/step-$NAME-$pre.done; ok=0; break ;;
       7) ;;
       75) grep -aq 'RESULT FAILED' $D/log/$tag.send && { say "STEP $pre: the job refused ($(grep -a 'RESULT FAILED' $D/log/$tag.send | tail -n 1 | cut -c1-160))"; exit 3; }
           busy=$((busy + 1)); [ $busy -le 10 ] || exit 75; sleep 120 ;;
