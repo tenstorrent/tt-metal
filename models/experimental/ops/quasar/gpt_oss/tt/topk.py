@@ -17,17 +17,32 @@ from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_cache_file_name
 
 
-def topk_router(g, experts_per_token, use_throughput_experts, softmax_compute_config=None):
+def topk_router(
+    g,
+    experts_per_token,
+    use_throughput_experts,
+    softmax_compute_config=None,
+    *,
+    prefetcher_signal_id=None,
+    return_compact_weights=False,
+):
     typecast_needed = False
     if g.dtype != ttnn.bfloat16:
         g_og = g
         typecast_needed = True
         g = ttnn.typecast(g, dtype=ttnn.bfloat16)
 
-    expert_weights, expert_indices = ttnn.topk(g, k=experts_per_token, dim=-1, sorted=True)
+    if prefetcher_signal_id is not None:
+        expert_weights, expert_indices = ttnn.topk(
+            g, k=experts_per_token, dim=-1, sorted=True, prefetcher_signal_id=prefetcher_signal_id
+        )
+        prefetch.mark_indices_signaled(g.device(), expert_indices, signal_id=prefetcher_signal_id)
+    else:
+        expert_weights, expert_indices = ttnn.topk(g, k=experts_per_token, dim=-1, sorted=True)
     # ttnn.scatter needs input and src in one dtype and the weights are bfloat16, so take the zeros from the bfloat16 g.
     # zeros_like(g, dtype=...) on a bfloat8_b g would fill on host and write to device, which trace capture rejects.
-    dense_zeros = None if use_throughput_experts else ttnn.zeros_like(g)
+    need_dense_scatter = not (use_throughput_experts or return_compact_weights)
+    dense_zeros = ttnn.zeros_like(g) if need_dense_scatter else None
     if typecast_needed:
         g.deallocate(True)
         g = g_og
@@ -42,7 +57,7 @@ def topk_router(g, experts_per_token, use_throughput_experts, softmax_compute_co
     expert_weights = ttnn.softmax(
         expert_weights, dim=1, numeric_stable=True, compute_kernel_config=softmax_compute_config
     )
-    if use_throughput_experts:
+    if not need_dense_scatter:
         return expert_indices, expert_weights
     else:
         return expert_indices, ttnn.scatter(dense_zeros, dim=1, index=expert_indices, src=expert_weights)
@@ -138,7 +153,7 @@ class TopKRouter:
                 cache_file_name=get_cache_file_name(self.tensor_cache_path, f"fused_bias_B{B}"),
             )
 
-    def __call__(self, hidden_states, use_throughput_experts):
+    def __call__(self, hidden_states, use_throughput_experts, *, indexed_decode: bool = False):
         # Compute actual token count from the tensor volume before reshape,
         # since shape[0] after reshape returns the tile-padded dimension
         # (e.g. 8 tokens padded to 32 in TILE_LAYOUT).
@@ -160,8 +175,18 @@ class TopKRouter:
             compute_kernel_config=self.compute_config,
         )
 
+        signal_id = None
+        if indexed_decode and actual_tokens == 1 and not use_throughput_experts:
+            prefetch.ensure_started(router_logits.device())
+            signal_id = prefetch.index_signal_id()
+
         expert_indices, expert_weights = topk_router(
-            router_logits, self.top_k, use_throughput_experts, self.softmax_compute_config
+            router_logits,
+            self.top_k,
+            use_throughput_experts,
+            self.softmax_compute_config,
+            prefetcher_signal_id=signal_id,
+            return_compact_weights=signal_id is not None,
         )
         ttnn.deallocate(router_logits)
         return expert_indices, expert_weights
