@@ -51,6 +51,7 @@ void kernel_main() {
     constexpr uint32_t taken_fwd_semaphore_id = get_compile_time_arg_val(27);
     constexpr uint32_t taken_bwd_semaphore_id = get_compile_time_arg_val(28);
     constexpr bool stage_in_l1 = get_compile_time_arg_val(29) == 1;  // running sums wait for their sender in L1
+    constexpr uint32_t batch = get_compile_time_arg_val(30);         // batch entries of in0
     // The injector forwards the block its compute kernel transposed, so the rest of the chain gets it ready to use.
     constexpr bool forward_transposed = transpose_a && is_injector_core;
 
@@ -145,7 +146,7 @@ void kernel_main() {
 
                     uint32_t in0_start_address = cb_in0.get_write_ptr();
                     if constexpr (is_injector_core) {
-                        read_in0_block<K_block_tiles, transpose_a>(
+                        read_in0_block<K_block_tiles, transpose_a, stripe_tiles, batch, ring_size>(
                             in0_reader,
                             mmrs::kIn0Cb,
                             in0_tile_size,

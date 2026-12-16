@@ -39,6 +39,7 @@
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 
 namespace {
@@ -127,6 +128,7 @@ struct Problem {
     Shape shape;
     uint32_t ring_size = 0;
     bool transpose_a = false;
+    uint32_t batch = 1;    // M is the rows of all batch entries
     std::vector<float> x;  // per device [M, K], or [K, M] with transpose_a
     std::vector<float> w_kn;
     std::vector<float> w_nk;
@@ -280,15 +282,20 @@ void expect_sharded_along(const ttnn::Tensor& y, int dim) {
 
 xt::xarray<float> gather_stripes(const Problem& p, const ttnn::Tensor& out) {
     const auto& s = p.shape;
-    const uint32_t rows = s.M / p.ring_size;
+    const uint32_t entry_rows = s.M / p.batch;
+    const uint32_t rows = entry_rows / p.ring_size;
     xt::xarray<float> y = xt::zeros<float>({s.M, s.N});
     const auto device_tensors = ttnn::distributed::get_device_tensors(out);
     EXPECT_EQ(device_tensors.size(), p.ring_size);
     for (uint32_t d = 0; d < device_tensors.size(); ++d) {
+        EXPECT_EQ(device_tensors[d].logical_shape()[-2], rows);
         xt::xarray<float> stripe = ttml::core::to_xtensor(device_tensors[d]);
-        EXPECT_EQ(stripe.size(), static_cast<size_t>(rows) * s.N);
-        stripe.reshape({rows, s.N});
-        xt::view(y, xt::range(d * rows, (d + 1) * rows), xt::all()) = stripe;
+        EXPECT_EQ(stripe.size(), static_cast<size_t>(p.batch) * rows * s.N);
+        stripe.reshape({p.batch, rows, s.N});
+        for (uint32_t b = 0; b < p.batch; ++b) {
+            const uint32_t row0 = (b * entry_rows) + (d * rows);
+            xt::view(y, xt::range(row0, row0 + rows), xt::all()) = xt::view(stripe, b);
+        }
     }
     return y;
 }
@@ -550,6 +557,35 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, Rank4Operands) {
         SCOPED_TRACE(describe(opt));
         run(p, in, opt);
     }
+}
+
+TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, BatchEntries) {
+    constexpr uint32_t batch = 3;
+    // Two N blocks per core, so the batch entries travel in both ring directions.
+    const ttnn::CoreCoord grid{4, 2};
+    const Block block{8, 8, 1, 4, 1};
+    Problem p = make_problem({batch * 1024, 64, 128}, ring_size());
+    p.batch = batch;
+    ASSERT_GT(plan(p.shape, block, grid, 2, true, false).N_blocks, 1U);
+    DeviceInputs in = upload(p, false, 2, true);
+    for (auto& x : in.x) {
+        x = ttnn::reshape(x, ttnn::Shape({batch, 1, p.shape.M / batch, p.shape.K}));
+    }
+    run(p, in, {.num_links = 2, .bidirectional = true, .block = block, .num_calls = 2, .grid = grid});
+}
+
+// With transpose_a the batch entries stack along K: the product is that of the [K, M] matrix.
+TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, TransposeABatchEntries) {
+    constexpr uint32_t batch = 2;
+    const ttnn::CoreCoord grid{4, 2};
+    const Block block{8, 8, 1, 4, 1};
+    const Problem p = make_problem({512, batch * 128, 384}, ring_size(), false, true);
+    ASSERT_GT(plan(p.shape, block, grid, 2, true, true).N_blocks, 1U);
+    DeviceInputs in = upload(p, false, 2, true);
+    for (auto& x : in.x) {
+        x = ttnn::reshape(x, ttnn::Shape({batch, 1, p.shape.K / batch, p.shape.M}));
+    }
+    run(p, in, {.num_links = 2, .bidirectional = true, .block = block, .num_calls = 2, .grid = grid});
 }
 
 TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, SeveralMAndNBlocksPerCore) {
@@ -862,8 +898,13 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, RejectsBadCalls) {
     expect_rejected(c, "input must use the default 32x32 tile");
 
     c = good;
-    c.x = zeros(ttnn::Shape({2, 1, s.M / 2, s.K}));
+    c.w = zeros(ttnn::Shape({2, 1, s.K / 2, s.N}));
     expect_rejected(c, "before the last two must be 1");
+
+    c = good;
+    c.x = zeros(ttnn::Shape({2, 1, 48, s.M}));
+    c.transpose_a = true;
+    expect_rejected(c, "batch entries stack along K");
 
     c = good;
     c.semaphores = {good.semaphores[0]};

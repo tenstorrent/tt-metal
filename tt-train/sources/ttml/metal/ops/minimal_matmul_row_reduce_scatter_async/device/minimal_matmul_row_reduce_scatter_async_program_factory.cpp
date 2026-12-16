@@ -162,9 +162,14 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
 
     const bool transpose_a = operation_attributes.transpose_a;
     const bool transpose_b = operation_attributes.transpose_b;
-    // in0 is stored [M, K], or [K, M] with transpose_a, and in1 [K, N], or [N, K] with transpose_b.
-    const uint32_t K = input_tensor.padded_shape()[transpose_a ? -2 : -1];
+    // in0 is stored [M, K], or [K, M] with transpose_a, and in1 [K, N], or [N, K] with transpose_b. in0's dims before
+    // its last two are batch entries, stacked along its rows as stored: along M, or along K with transpose_a.
+    const auto& in0_shape = input_tensor.padded_shape();
+    const uint32_t entries = input_tensor.physical_volume() / (in0_shape[-2] * in0_shape[-1]);
+    const uint32_t K = transpose_a ? entries * in0_shape[-2] : in0_shape[-1];
     const uint32_t M = input_tensor.physical_volume() / K;
+    // The batch entries the kernels map rows for: those stacked along M.
+    const uint32_t batch = transpose_a ? 1 : entries;
     const uint32_t N = weight_tensor.padded_shape()[transpose_b ? -2 : -1];
     const uint32_t M_tiles = M / tt::constants::TILE_HEIGHT;
     const uint32_t K_tiles = K / tt::constants::TILE_WIDTH;
@@ -354,6 +359,7 @@ MinimalMatmulRowReduceScatterAsyncProgramFactory::create_at(
             taken_semaphore_ids[0],
             taken_semaphore_ids[1],
             static_cast<uint32_t>(stage_in_l1),
+            batch,
         };
         TT_FATAL(
             args.size() == mmrs::kDmScalarCtArgs, "The data movers read {} scalar arguments", mmrs::kDmScalarCtArgs);
