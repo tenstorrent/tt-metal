@@ -31,9 +31,10 @@
 //
 // UNP_B also loads the row of a row broadcast into Dest (_llk_unpack_matmul_tilize_in0_load_bcast_row_, with
 // _llk_math_matmul_reuse_bcast_row_ on the math thread): the first row of a tile of a tiled buffer, e.g. a bias, between
-// two blocks of products. Such a load leaves the configuration of the init as it is, so input 0's loads follow it
-// with no init, once UNP_B's buffer descriptor is input 0's again and _llk_unpack_matmul_tilize_in0_bcast_row_done_ has
-// cleared its counters.
+// two blocks of products. Such a load names the buffer descriptor of its own buffer and leaves the configuration of
+// the init as it is, so input 0's loads follow it with no init, once _llk_unpack_matmul_tilize_in0_bcast_row_done_ has
+// cleared UNP_B's counters. With the tiled buffer on a descriptor other than input 0's, neither is programmed again
+// between the blocks.
 
 /**
  * @brief Configures UNP_B to tilize input 0 from row-major L1 into SrcB and UNP_A to unpack input 1 tiles into SrcA.
@@ -121,8 +122,8 @@ inline void _llk_unpack_matmul_tilize_in0_load_in1_(const std::uint32_t in1_buf_
  * @param l1_tile_idx: Index of the tile from the buffer descriptor's base.
  * @note Call @ref _llk_unpack_matmul_tilize_in0_init_ first. 32x32 tiles only, in the register format of input 0.
  * @note Both source registers must be free: issue it where the last product released both. Before the next input 0
- *       load, call @ref _llk_unpack_matmul_tilize_in0_bcast_row_done_ and program input 0's buffer descriptor again
- *       if this load's is another one.
+ *       load, call @ref _llk_unpack_matmul_tilize_in0_bcast_row_done_. Input 0's loads name input 0's own buffer
+ *       descriptor: keep the tiled buffer on another one, or program input 0's again.
  */
 template <bool EN_32BIT_DEST>
 inline void _llk_unpack_matmul_tilize_in0_load_bcast_row_(const std::uint32_t buf_desc_id, const std::uint32_t l1_tile_idx)

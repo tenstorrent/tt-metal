@@ -84,6 +84,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
 
+#ifdef MATMUL_TILIZE_IN0_BCAST_ROW
+    // C on a buffer descriptor of its own beside A's: neither is programmed again between the sections.
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1_ALT>(shape, L1_ADDRESS(buffer_C[0]), formats.unpack_A_src);
+    constexpr std::uint8_t bfd_rows = ckernel::trisc::BFD_ID_UNP1_ALT;
+#endif
+
     _llk_unpack_matmul_tilize_in0_init_(shape, shape, IN0_ROW_PITCH_FACES);
 
     const std::uint32_t num_products = rt_block * CT_DIM;
@@ -91,14 +97,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         const std::uint32_t r0 = block * rt_block;
 #ifdef MATMUL_TILIZE_IN0_BCAST_ROW
-        // The section's rows: UNPACKER1 reads C's tiles, one load an output column, then A again.
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(shape, L1_ADDRESS(buffer_C[0]), formats.unpack_A_src);
+        // The section's rows: UNPACKER1 reads C's tiles through its second buffer descriptor, one load an output
+        // column, then A again through its first.
         for (std::uint32_t c = 0; c < CT_DIM; c++)
         {
-            _llk_unpack_matmul_tilize_in0_load_bcast_row_<is_fp32_dest_acc_en>(bfd_in0, c);
+            _llk_unpack_matmul_tilize_in0_load_bcast_row_<is_fp32_dest_acc_en>(bfd_rows, c);
         }
         _llk_unpack_matmul_tilize_in0_bcast_row_done_();
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
 #endif
         for (std::uint32_t k = 0; k < KT_DIM; k++)
         {

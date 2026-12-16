@@ -206,7 +206,8 @@ ALWI void mm_tilize_in0_math(uint32_t idst, MatmulRelease release) {
  * Initializes the row broadcast into DST that runs under the matmul's set-up (mm_tilize_in0_bcast_row). Call it once,
  * beside mm_tilize_in0_init; a later mm_tilize_in0_init leaves it as it is. It programs two address modifiers the
  * matmul does not use and leaves them so: another operation set up on the math thread afterwards must not rely on
- * their reset values.
+ * their reset values. On the unpack thread it gives the buffer of the rows a buffer descriptor of its own beside
+ * in0's, so the broadcasts and the products follow each other with no buffer set up again.
  *
  * Return value: None
  *
@@ -218,19 +219,20 @@ ALWI void mm_tilize_in0_math(uint32_t idst, MatmulRelease release) {
  */
 // clang-format on
 ALWI void mm_tilize_in0_bcast_row_init(uint32_t in0_cb, uint32_t in1_cb, uint32_t row_cb) {
+    UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_init(row_cb)));
     MATH((llk_math_matmul_reuse_bcast_row_init(in0_cb, in1_cb, row_cb)));
 }
 
 // clang-format off
 /**
- * Aims in0's unpacker at the buffer of the rows, for the mm_tilize_in0_bcast_row calls up to
- * mm_tilize_in0_bcast_row_end. No in0 load in between. Unpack thread only.
+ * Opens the mm_tilize_in0_bcast_row calls of a block, up to mm_tilize_in0_bcast_row_end. No in0 load in between.
+ * Unpack thread only.
  *
  * Return value: None
  *
- * | Argument | Description                                    | Type     | Valid Range | Required |
- * |----------|------------------------------------------------|----------|-------------|----------|
- * | row_cb   | The identifier of the tiled buffer of the rows | uint32_t | 0 to 31     | True     |
+ * | Argument | Description                                                                          | Type     | Valid Range | Required |
+ * |----------|--------------------------------------------------------------------------------------|----------|-------------|----------|
+ * | row_cb   | The identifier of the tiled buffer of the rows, as passed to mm_tilize_in0_bcast_row_init | uint32_t | 0 to 31 | True |
  */
 // clang-format on
 ALWI void mm_tilize_in0_bcast_row_begin(uint32_t row_cb) {
@@ -262,7 +264,8 @@ ALWI void mm_tilize_in0_bcast_row(
 
 // clang-format off
 /**
- * Aims in0's unpacker back at in0 after the mm_tilize_in0_bcast_row calls of a block. Unpack thread only.
+ * Closes the mm_tilize_in0_bcast_row calls of a block: in0's unpacker is as mm_tilize_in0_init left it for the in0
+ * loads that follow. Unpack thread only.
  *
  * Return value: None
  *

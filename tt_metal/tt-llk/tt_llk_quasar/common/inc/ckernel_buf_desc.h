@@ -34,9 +34,12 @@ enum class L1AccessMode : std::uint8_t
 // One fixed BFD id per TDMA engine, inside the owning thread's partition of the table; LLK-internal.
 // Correctness needs TTSync TRACK_GLOBAL_CFG enabled (on at reset, see set_ttsync_enables): it makes a
 // BD re-program wait for in-flight UNPACR/PACR using that entry.
-//   unpack: UNP0=0, UNP1=1 | pack: PACK0=16 | SFPU thread: PACK1=24, UNP2_SLICE0/1=25/26 (one engine, UNPACR2)
+//   unpack: UNP0=0, UNP1=1, UNP1_ALT=2 | pack: PACK0=16 | SFPU thread: PACK1=24, UNP2_SLICE0/1=25/26 (one engine, UNPACR2)
+// UNP1_ALT is a second entry for UNP1: an operation that reads a second buffer through UNP1 between its loads of the
+// first keeps that buffer there, so going from one buffer to the other re-programs no entry (and waits for no load).
 constexpr std::uint8_t BFD_ID_UNP0        = 0;
 constexpr std::uint8_t BFD_ID_UNP1        = 1;
+constexpr std::uint8_t BFD_ID_UNP1_ALT    = 2;
 constexpr std::uint8_t BFD_ID_PACK0       = 16;
 constexpr std::uint8_t BFD_ID_PACK1       = 24;
 constexpr std::uint8_t BFD_ID_UNP2_SLICE0 = 25;
@@ -132,7 +135,7 @@ inline void program_bfd(const TensorShape& tensor_shape, const std::uint32_t l1_
 {
     // Cross-thread table writes are not ordered by TTSync, so each thread may only write its own partition.
     static_assert(
-        (ckernel::TRISC_ID == 0 && BFD_ID <= BFD_ID_UNP1) || (ckernel::TRISC_ID == 2 && BFD_ID == BFD_ID_PACK0) ||
+        (ckernel::TRISC_ID == 0 && BFD_ID <= BFD_ID_UNP1_ALT) || (ckernel::TRISC_ID == 2 && BFD_ID == BFD_ID_PACK0) ||
             (ckernel::TRISC_ID == 3 && BFD_ID >= BFD_ID_PACK1 && BFD_ID <= BFD_ID_UNP2_SLICE1),
         "BFD id not owned by the compiling thread (math owns none)");
     const auto buf_desc = construct_buf_desc<MODE>(tensor_shape, l1_base_addr, l1_data_format);
