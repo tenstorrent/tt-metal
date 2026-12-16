@@ -262,7 +262,7 @@ def test_msa_layer_vs_ref(mesh_device, device_params, seq_len, reset_seeds):
         scale=scale,
         num_groups=NIDX,
         block_size=BLOCK,
-        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0),
+        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024),
     )
     bs_d = ttnn.to_torch(ttnn.get_device_tensors(bs_dev)[0]).float()[:, :NIDX]  # [1,NIDX,S,nblk]
     sc = scale * (iq @ ik.transpose(-1, -2))
