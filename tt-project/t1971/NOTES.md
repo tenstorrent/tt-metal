@@ -287,3 +287,25 @@ Job 072 = j2 ended 08:53:48 PST, exit 0, 340 s (box hours added). `t1971-after-j
   6.047 -> 5.857 (0.190), sum 0.735; denoise stage 11.701 -> 10.977 (0.724, stage rest grew 0.011); whole clip 0.715.
 - ef10 (stream form 3 + 1 Euler, start + last, new prompt, seconds only): 6.482 s (text encode 0.395).
 j6 = job 074 (st10r, tx10r, switch on first, seconds only) queued 08:54 PST. Then j3, j4 (2), j5 (2).
+
+## State 09:08 PST (run 7951, after the 6th compaction)
+- Posted (rc 0): `ROWS lcm cells fl10` (text in /home/smarton/fasth3/data/t1971/note-fl10.txt) and
+  `ROWS lcm cells job 074` (note-j6.txt). Update 08:57 PST (old Eros restriction) acked: no step changes.
+- fl10 verdict as posted: 0.765 s saved (off-first order only); every line passes but h3 still-pixel
+  flicker on seed 44 (off 1.791, 1.842, 1.893; on 1.909, 1.822, 2.228). Common mask
+  (read/fl10/flk-fl10.jsonl): 1.868/1.844, 1.806/1.784, 1.946/2.056 (seed 44 still 6% higher; on's mean
+  1.895 inside off's 1.873 +- 0.070). Reported as a miss by the letter, borderline, pairs to the owner.
+- j6 = job 074 (exit 0, 08:59:27 PST; switch on first): st10r on 12.682 (SD 0.093) -> off 13.545
+  (SD 0.032) = 0.863 s; tx10r on 12.350 (0.029) -> off 13.168 (0.133) = 0.818 s. Both orders show the
+  saving on st10 and tx10. Box hours added (330 s).
+- CPU motion list for j1 (`t1971-score-j1-motion-cpu`): yyz2-d26u08 marked not free in Quad's status
+  file, 0 of 12 scored at 09:05 PST. If its .rc is 75: wait on `tt-project/harness/bin/fasth3-score-bean up`,
+  then rerun `fasth3-score --list /home/smarton/fasth3/data/t1971/score/list-j1-motion-cpu.txt` detached.
+  The motion line (always within 0.002 of its bar: off SD about 0.0005) rests on device rows until then.
+  CPU motion lists for later jobs: only for cells that pass every other line.
+- Detached from run 7951: `t1971-after-j2` (reads st10, tx10, device rows), `t1971-c2b` (chain: j3, j4 x2,
+  j5 x2 left), `t1971-after-rest` (after-rest.sh: after-job.sh for j3, j4, j5 as each step ends).
+- Next step on wake: read `read/st10/table-st10.md`, `read/tx10/table-tx10.md`, look at the worst-frame
+  stills of both sheets, device VB rows (`grep -h -o 'VB {.*' score/st10-*.log score/tx10-*.log`), apply
+  the written rules, post `ROWS lcm cells` for job 072's quality rows; then the same per job j3, j4, j5
+  (seconds: `secs1971.py out/<j>/clips.jsonl`; box hours per job from c2.state); then the per-cell table.
