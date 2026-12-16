@@ -4376,5 +4376,5 @@ tasks:
     prior_work: the s56320 golden (manifest chunk_times_s ~1700 s a 5120 chunk for 40 layers on 16 cores), the seed rung (layer subset), LF.1 (long-history
       tests), reference/generate_golden.py, reference/drift.py.
   gate:
-    cmd: test -s models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.1_golden.sh && python -m pytest --collect-only -q models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_l02.py
+    cmd: test -s models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.1_golden.sh && python_env/bin/python -m pytest --collect-only -q models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_l02.py
     metrics: {}
