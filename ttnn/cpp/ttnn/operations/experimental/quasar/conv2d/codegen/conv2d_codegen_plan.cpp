@@ -1093,8 +1093,6 @@ i64 Plan::pass_tile_rows() const { return kind == PlanKind::Base ? neo_tile_rows
 
 i64 Plan::pass_units() const { return ceil_div(pass_tile_rows(), pass_rows()); }
 
-i64 Plan::last_pass_rows() const { return pass_tile_rows() - (pass_units() - 1) * pass_rows(); }
-
 double Plan::land() const {
     const Geometry& g = geo;
     switch (kind) {

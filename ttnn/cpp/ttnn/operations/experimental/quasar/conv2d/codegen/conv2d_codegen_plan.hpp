@@ -228,7 +228,7 @@ struct Plan {
 
     // NEO_CHANNELS: a NEO's channel tiles; a pass's tile-rows (its accumulators are pass_rows x n_sub); the pass
     // groups of a NEO's channel tiles; the passes a pass group makes over a whole cluster's tile-rows, pass_rows each
-    // and in the last one what they leave (last_pass_rows)
+    // and in the last one what they leave
     i64 n_neo() const;
     // The most tile-rows a pass holds in DEST (a base plan: its unit's, or with the window in place its pass's)
     i64 pass_rows() const;
@@ -236,7 +236,6 @@ struct Plan {
     // The tile-rows a pass group's passes cover: a NEO's run in a base plan, else the cluster's
     i64 pass_tile_rows() const;
     i64 pass_units() const;
-    i64 last_pass_rows() const;
     double land() const;
     double chain() const;
     std::pair<double, double> rank() const;
