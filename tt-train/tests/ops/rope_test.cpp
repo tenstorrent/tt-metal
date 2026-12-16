@@ -770,6 +770,45 @@ TEST_F(RoPETest, RotaryDimEndingInsideATile) {
     check([&](const autograd::TensorPtr& in) { return ops::rope(in, params, ids); }, {3U, 17U});
 }
 
+// Heads wider than 128 channels (Qwen3.5: 256, RoPE on the first 64) rotate with bf16 accumulation, the kernel's limit
+// for them: the rotated channels match the host reference up to bf16 rounding and the others pass through bit for bit,
+// forward and backward, with scalar and per-row positions.
+TEST_F(RoPETest, WideHeadRotates) {
+    constexpr uint32_t batch = 2U;
+    constexpr uint32_t num_heads = 2U;
+    constexpr uint32_t seq_len = 32U;
+    constexpr uint32_t max_seq_len = 64U;
+    constexpr uint32_t head_dim = 256U;
+    constexpr float theta = 100.0F;
+
+    for (uint32_t rotary_dim : {head_dim, 64U}) {
+        SCOPED_TRACE(fmt::format("rotary_dim={}", rotary_dim));
+        const auto params = ops::build_rope_params(max_seq_len, head_dim, theta, ops::RopeScalingParams{}, rotary_dim);
+        const auto cos_cache = core::to_xtensor(params.cos_cache);
+        const auto sin_cache = core::to_xtensor(params.sin_cache);
+        const auto x = random_bf16({batch, num_heads, seq_len, head_dim});
+        const auto dout = random_bf16({batch, num_heads, seq_len, head_dim});
+
+        const auto check = [&](auto rope_fn, const std::vector<uint32_t>& starts) {
+            const auto [out, grad] = rope_and_grad(x, dout, rope_fn);
+            const auto want_out = host_rope(x, cos_cache, sin_cache, starts, /*inverse=*/false);
+            const auto want_grad = host_rope(dout, cos_cache, sin_cache, starts, /*inverse=*/true);
+            EXPECT_TRUE(xt::allclose(channels(out, 0U, rotary_dim), channels(want_out, 0U, rotary_dim), 2e-2, 5e-2));
+            EXPECT_TRUE(xt::allclose(channels(grad, 0U, rotary_dim), channels(want_grad, 0U, rotary_dim), 2e-2, 5e-2));
+            EXPECT_TRUE(channels(out, rotary_dim, head_dim) == channels(x, rotary_dim, head_dim));
+            EXPECT_TRUE(channels(grad, rotary_dim, head_dim) == channels(dout, rotary_dim, head_dim));
+        };
+
+        for (uint32_t start : {0U, 17U}) {
+            SCOPED_TRACE(fmt::format("token_position={}", start));
+            check([&](const autograd::TensorPtr& in) { return ops::rope(in, params, start); }, {start, start});
+        }
+        SCOPED_TRACE("rope_positions");
+        const auto ids = consecutive_positions({3U, 17U}, seq_len);
+        check([&](const autograd::TensorPtr& in) { return ops::rope(in, params, ids); }, {3U, 17U});
+    }
+}
+
 TEST_F(RoPETest, RotaryDimMustBeEvenNonZeroAndAtMostHeadDim) {
     for (uint32_t rotary_dim : {0U, 63U, 160U}) {
         SCOPED_TRACE(fmt::format("rotary_dim={}", rotary_dim));

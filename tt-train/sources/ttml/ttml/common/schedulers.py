@@ -234,6 +234,20 @@ def linear_warmup_lambda(warmup_steps: int):
     return lr_lambda
 
 
+def warmup_cosine_lambda(warmup_steps: int, total_steps: int, min_factor: float = 0.0):
+    """``step -> factor``: linear warmup to 1 over ``warmup_steps`` (as :func:`linear_warmup_lambda`), then cosine
+    decay from 1 to ``min_factor`` at ``total_steps``, constant after."""
+    warmup = linear_warmup_lambda(warmup_steps)
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return warmup(step)
+        progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
+        return min_factor + (1.0 - min_factor) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return lr_lambda
+
+
 class LambdaScheduler(_ClosedFormScheduler):
     def __init__(self, optimizer, lr_lambda):
         super().__init__(optimizer)

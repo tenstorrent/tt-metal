@@ -380,7 +380,8 @@ class SFTTrainer:
         If *compute_loss_func* was provided it is called instead of the
         default masked cross-entropy.
         """
-        logits = self.model(batch.input_ids, self._attention_mask)  # [B, 1, T, V]
+        mask = self._attention_mask if batch.attention_mask is None else batch.attention_mask
+        logits = self.model(batch.input_ids, mask, **(batch.model_kwargs or {}))  # [B, 1, T, V]
         if self._compute_loss_override is not None:
             return self._compute_loss_override(logits, batch)
 

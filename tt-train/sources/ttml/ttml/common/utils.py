@@ -176,6 +176,16 @@ def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = No
 
     With ``rotary_dim``, only the first ``rotary_dim`` rows of each head are reordered (``half = rotary_dim // 2``)
     and the other rows keep their place, for models whose RoPE turns only part of each head."""
+    return _reorder_rope_rows(w, n_heads, rotary_dim, to_pairs=True)
+
+
+def permute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
+    """Inverse of :func:`unpermute_proj_rows`, for export: axis 0 from TTML's interleaved RoPE pairs back to HF's
+    per-head ``[first_half, second_half]``; with ``rotary_dim``, only the first ``rotary_dim`` rows of each head."""
+    return _reorder_rope_rows(w, n_heads, rotary_dim, to_pairs=False)
+
+
+def _reorder_rope_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None, to_pairs: bool) -> np.ndarray:
     rows = w.shape[0]
     if rows % n_heads != 0:
         raise RuntimeError(f"rows {rows} not divisible by n_heads {n_heads}")
@@ -185,12 +195,15 @@ def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = No
             raise RuntimeError(f"rotary_dim {rotary_dim} must be even and in (0, rows per head {per_head})")
         tail = w.shape[1:]
         heads = w.reshape(n_heads, per_head, *tail)
-        rotated = unpermute_proj_rows(heads[:, :rotary_dim].reshape(n_heads * rotary_dim, *tail), n_heads)
+        rotated = _reorder_rope_rows(
+            heads[:, :rotary_dim].reshape(n_heads * rotary_dim, *tail), n_heads, None, to_pairs
+        )
         out = np.concatenate([rotated.reshape(n_heads, rotary_dim, *tail), heads[:, rotary_dim:]], axis=1)
         return out.reshape(w.shape)
     if per_head % 2 != 0:
         raise RuntimeError(f"rows per head {per_head} must be even")
-    return w.reshape(n_heads, 2, per_head // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
+    halves = (2, per_head // 2) if to_pairs else (per_head // 2, 2)
+    return w.reshape(n_heads, *halves, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
 
 
 def initialize_device(yaml_config: dict):
@@ -318,17 +331,20 @@ def build_causal_mask(T: int, device: bool = False):
     return ttml.autograd.Tensor.from_numpy(m, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
 
 
-def scaled_dot_product_attention_auto(query, key, value, mask=None):
-    """Fused SDPA when q_seq == k_seq and the mask is None or [1, 1, q_seq, q_seq], composite otherwise."""
+def scaled_dot_product_attention_auto(query, key, value, mask=None, gate=None):
+    """Fused SDPA when q_seq == k_seq and the mask is None or [1, 1, q_seq, q_seq], composite otherwise.
+
+    With ``gate`` (shaped like the output, (B, H, S, Dv)) the result is sdpa * sigmoid(gate), applied in the fused
+    kernels. The composite SDPA has no gate: a gated call that would take it raises NotImplementedError."""
     # TODO: #39558
     q_seq = query.shape()[2]
-    fused = q_seq == key.shape()[2] and (mask is None or list(mask.shape()) == [1, 1, q_seq, q_seq])
-    sdpa = (
-        ttml.ops.attention.scaled_dot_product_attention
-        if fused
-        else ttml.ops.attention.scaled_dot_product_attention_composite
-    )
-    return sdpa(query, key, value, mask)
+    if q_seq == key.shape()[2] and (mask is None or list(mask.shape()) == [1, 1, q_seq, q_seq]):
+        return ttml.ops.attention.scaled_dot_product_attention(query, key, value, mask, gate=gate)
+    if gate is not None:
+        raise NotImplementedError(
+            "an output gate needs the fused SDPA: q_seq == k_seq and a mask of None or [1, 1, q_seq, q_seq]"
+        )
+    return ttml.ops.attention.scaled_dot_product_attention_composite(query, key, value, mask)
 
 
 def build_rope_params_from_config(config, head_dim: int) -> "ttml.ops.rope.RotaryEmbeddingParams":

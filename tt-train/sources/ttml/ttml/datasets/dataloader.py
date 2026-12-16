@@ -4,6 +4,8 @@
 
 """Batch dataclass and TTMLDataloader abstract base class."""
 
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
@@ -28,11 +30,17 @@ class Batch:
         i.e. ``loss_mask *= (B * T) / loss_mask.sum()`` after zeroing prompt/pad
         positions.  Both :func:`~ttml.datasets.sft_collate_fn` and the gsm8k
         collate function follow this convention.
+
+    Optional, per batch (e.g. packed sequences):
+        attention_mask: [B, 1, T, T] — used instead of the trainer's fixed mask when set.
+        model_kwargs:   extra keyword arguments for the model's forward.
     """
 
     input_ids: Any
     labels: Any
     loss_mask: Any
+    attention_mask: Any = None
+    model_kwargs: dict[str, Any] | None = None
 
 
 class TTMLDataloader(ABC):

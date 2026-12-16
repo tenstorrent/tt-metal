@@ -117,6 +117,10 @@ ttnn::Tensor rotate_per_head(
     const ttnn::Tensor& x, const ttnn::Tensor& cos, const ttnn::Tensor& sin, const ttnn::Tensor& trans_mat) {
     const auto shape = x.logical_shape();
     const auto flat = ttnn::reshape(x, ttnn::Shape{1U, shape[0] * shape[1], shape[2], shape[3]});
+    // The kernel holds a row of head tiles in the destination registers, which fit 4 tiles in fp32: a head wider than
+    // 128 (e.g. Qwen3.5's 256) accumulates in bf16. Channels past rotary_dim (cos 1, sin 0) still pass through exactly.
+    auto config = core::ComputeKernelConfig::precise();
+    config.fp32_dest_acc_en = shape[3] <= 128U;
     // after setting is_decode_mode to and converting all required tensors' memory layout to SHARDED, receiving DRAM OOM
     // errors
     const auto rotated = ttnn::experimental::rotary_embedding_llama(
@@ -126,7 +130,7 @@ ttnn::Tensor rotate_per_head(
         trans_mat,
         /*is_decode_mode=*/false,
         /*memory_config=*/std::nullopt,
-        /*compute_kernel_config=*/core::ComputeKernelConfig::precise());
+        /*compute_kernel_config=*/config);
     return ttnn::reshape(rotated, shape);
 }
 
