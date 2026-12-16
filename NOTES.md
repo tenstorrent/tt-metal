@@ -218,3 +218,32 @@ Done and read (yyz2-c21u08, tt-buddy's broker, quiet option, tree c43101b15110, 
 - Speaker measure of the 4-forward clips started on yyz2-c31u02: label `e1949b` (`clips/e1949b/wav/`, runner `work/run1949n.sh <label>`, output `work/measures-e1949b.jsonl`, `work/extra-e1949b.jsonl`, done marker `work/measures-e1949b.done`). First rows: v18-s42 sB 0.370 sA 0.031, v18-s43 sB 0.278 sA 0.046.
 
 Open in this run: job r1-q8b1 (chain t1949-c21b, rc `tt-project/state/runs/7830/t1949-c21b.rc`), speaker rows, note to sulphur, receipts o966 / o973 / o983, box hours, result.json.
+
+## State at 03:55 PST (2026-12-16), run 7848: all rows in, sizing of the cuts, hand-off next
+
+Done (no device job queued or running, nothing detached):
+- 4-forward rows (jobs r1-q4a1, r1-q4b1) and 8-forward rows (r1-q8a1, r1-q8b1) on yyz2-c21u08, tree c43101b15110,
+  tables in /home/smarton/fasth3/data/t1949/c21/rows/{q4a,q4b,comb4,q8a,q8b,comb8f}/time.md.
+  New voice over the plain twin (6 timed clips an arm): 4 forwards split off +0.97 s, split on +0.41 s;
+  8 forwards split off +0.96 s, split on +0.38-0.39 s. Repeated voice +0.24 to +0.30 s. Split on against off:
+  pictures 9 of 9 and sound 8 of 8 byte-identical at both step counts.
+- Speaker rows: 4 forwards mean 0.39 (4 of 6 at 0.30 or more), 8 forwards mean 0.35 (4 of 6); wrong voice 0.005-0.096.
+- Notes to sulphur: 0a4724f1d2cff1f9 (03:39 PST; it crossed with the coordinator's hand-over 757d296f4cf9db75) and
+  the one correcting note 10f62d82830b7941 (on tree 54bc1bd94258 removing the pin leaves the split off: set the key to 1).
+- Coordinator update of 03:40 PST acked: no second hand-over; owed: the sizing of the cuts from records and code.
+
+Sizing of the cuts (estimates from records and code, no device job):
+- set-up +0.12-0.13 s: base H3 pipeline has no short condition buffer; Flash has (`condition_video_short_rows = 8192`,
+  pipeline_minimax_h3_flash.py:283, commit dc803793a692: set-up 0.19-0.20 -> 0.09-0.10 s, clips byte-equal 9 of 9).
+  Setting it on the base pipeline: about -0.10 s a clip, small change (one attribute + CPU tests), one device job.
+- ladder step +0.09 s at 4 forwards (only against a plain twin one rung lower): a rung just above the voice form
+  (78574 packed; 78848, or 78592 at the 256 alignment of the 4x8 mesh) drops about 1024 padded rows at about
+  11 us a row a forward: about -0.04 to -0.05 s at 4 forwards. Serving's ladder setting plus its warm traces.
+- voice's 547 rows +0.04-0.07 s at 4 forwards: 2 rows per 25 ms of voice (references.py, hop 800, stereo), so only a
+  shorter voice cuts them (half the voice: about -0.02 to -0.035 s); recipe change at serving, needs a voice-follow check.
+- voice encode +0.17 s: +0.06 s also for a seen voice (per-request resample and hash, reference path for the two
+  pictures), +0.11 s the encoder's device run at the fixed 604 hops. The worker's cache removes the 0.11 s for a seen
+  voice (measured). A shorter fixed encoder length (402 hops for a 10 s clip): at most about -0.04 s, not small.
+
+Next step: `ttp note` with the sizing, obligation receipts o983, o966, o973, `tp-commit --check`, result.json
+(status done, no_push, message for chat c3897f6, follow-up code task for the set-up cut).
