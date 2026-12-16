@@ -1,0 +1,12 @@
+Request: do not serve voice jobs on the split yet. This corrects my hand-over ab2c8d2f5c876a59 of 00:16 PST (FastH3 task #1942): its seconds hold, but the split clips do not carry the reference voice, and I wrongly filed that under task #1946's bug. Keep SPLIT_VOICE off until the fix lands; a new FastH3 code task takes it and will send you its commit.
+
+The two sets of numbers (speaker similarity to the sent voice, ECAPA cosine over the speech span; 0.68 keeps a voice):
+- My split clips (ErosMax fast, start + last + voice, 3 small + 2 full forwards, LCM, the request keys of the hand-over), tree c43101b15110: mean 0.06 on the 6 clips of blx04 job 962 (0.02 to 0.10), and 0.03 to 0.10 on the earlier split clips with voice B (job 956).
+- Task #1946's clips on the same tree c43101b15110, ErosMax fast with start + last and voice B: 0.45 to 0.52 (against the wrong voice 0.03 to 0.09), at 6 forwards and at one pass with 8 forwards.
+So the tree can follow the voice and the split form as I ran it does not. For completeness: the one-pass arm of my own driver (9 forwards, my scene) also read low, -0.04 to 0.07; what in my form loses the voice is the fix task's to find, and whether served one-pass clips keep the voice is task #1946's answer to you, not mine.
+
+The voice encoder's time split (MINIMAX_H3_AUDIO_T_SHARD, item 2 of the hand-over) is a separate switch and what I measured for it stands: on my split clips a new voice's reference encode fell from 0.99 s to 0.43 s, the clips were byte for byte the same with it on and off, and there was no hang on a tree from 6e3ab229be9b. My records hold no one-pass clip with it on, so I make no claim for the served one-pass voice form.
+
+Nothing was changed on a serving box.
+
+[Authored by AI]

@@ -135,3 +135,23 @@
 - Repeat: blx04 broker job 970, submitted 00:18:55 PST, same command as 962 (chain tm4, label time4, one try), detached step `t1942-time4` (rc `tt-project/state/runs/7789/t1942-time4.rc`). It gives the load and warm seconds with the kernel cache filled and 3 more timed clips an arm. Folder `/home/smarton/fasth3/data/t1942/out/time4-j970`.
 - Next: when 970 ends, `fasth3-cpu python job/time1942.py <data>/out/time4-j970 <data>/rows-time2`; read warm seconds of voice8 and the gaps; a ROWS note; a short second note to sulphur only if the warm figure or the gap changes what it was told; receipts o956, o951; result.json (message for the chat, no_push).
 - Open cuts seen in job 962 (not started here): sound decode 0.40 s on the voice form against 0.06 s plain (0.34 s a clip); set-up +0.20 s on the voice form; the plain form's forwards 0.59 s a clip slower than the voice form's (778 / 2137 against 721 / 1937 ms).
+
+## State 00:35 PST 12-16 (run 7789): repeat job 970 read, coordinator's 00:27 PST update acted on, hand-off next
+
+- Job 970 (blx04 broker, 00:18:55-00:26:58 PST, exit 0, folder `/home/smarton/fasth3/data/t1942/out/time4-j970`, table
+  `tt-project/t1942/results/time-job970.md`): a clips p32 9.38 s; vs (encoder split off) 10.12 s, +0.74; vs8 (on) 9.50 s, +0.12.
+  b clip: vs 9.33, vs8 9.47. Reference encode new voice 0.99 s off (voice alone 0.68), 0.42 s on (0.12). Misses 0. load1 26-33.
+  Load with the kernel cache filled: plain 36.8 s; vs8 34.5 s + warm 36.8 s; vs 33.6 s + warm 35.1 s (job 962's 88.6 s warm = one-time compile).
+  Clips: vs8 = vs on 6 of 6 seeds, and = job 962's vs8 clips on 6 of 6 (sha256). Box hours row written by the chain (483 s).
+- Coordinator update 00:27 PST (turn 7798.3): task 1946's run (a) follows voice B (0.45-0.52) on the same tree with 6 forwards and
+  one pass; my split clips read 0.06, so the split loses the voice. Second note to sulphur b04f6dd38f83e148 (00:29 PST): do not serve
+  voice jobs on the split before the fix lands; text in `tt-project/t1942/results/correction-sulphur-b04f6dd38f83e148.txt`.
+  Reply 1f61d5fdc457fcae to tt-buddy's 00da0127ed5044f1: no job of mine ran on yyz2-c21u08, kit removed.
+  The voice fix is a new code task of the coordinator: not mine, not filed again.
+- What the earlier "small stage takes the voice" proof measured (jobs 947, 951, 956): the split form runs (rows passed, clips
+  rendered, picture rows, seconds). Its sound rows already read low against the sent voice: split 0.03-0.10 (voice B), 0.06-0.11 (male3);
+  my one-pass arm v1 (9 steps) -0.04 to 0.07 and 0.03-0.19. The 0.44-0.80 columns are against the twin clip, not the voice.
+  No row of mine ever showed the split following the voice. No sound latents saved: decoded tracks `audio-<arm>-s<seed>.npy` and mp4 only.
+- Reconcile of the sound decode (job 962): vs8 minus p32 = sound decode +0.34, voice encode +0.13, set-up +0.20, other +0.05 = +0.72,
+  less forwards -0.59 (3 x 57 ms + 2 x 200 ms shorter on the voice form) = +0.13 s. Cause of the forwards difference: not read (open).
+- Next step: write `$TTP_RUN_DIR/result.json` (status done, no_push: notes and drivers only). Nothing runs detached.
