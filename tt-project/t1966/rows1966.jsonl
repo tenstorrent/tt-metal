@@ -1,0 +1,12 @@
+{"file": "hybrid", "prompt": "long", "seed": 43, "sB_span": 0.266, "sB_line": 0.1763, "sA_span": 0.0473, "sA_line": 0.0202, "words": 20, "speech_s": 7.5}
+{"file": "hybrid", "prompt": "long", "seed": 46, "sB_span": 0.1477, "sB_line": 0.1331, "sA_span": 0.0344, "sA_line": 0.0392, "words": 21, "speech_s": 7.22}
+{"file": "hybrid", "prompt": "long", "seed": 44, "sB_span": 0.3425, "sB_line": 0.3217, "sA_span": 0.045, "sA_line": 0.0514, "words": 17, "speech_s": 6.7}
+{"file": "hybrid", "prompt": "short", "seed": 43, "sB_span": 0.5054, "sB_line": 0.4618, "sA_span": 0.0555, "sA_line": 0.0348, "words": 17, "speech_s": 6.36}
+{"file": "hybrid", "prompt": "short", "seed": 46, "sB_span": 0.3258, "sB_line": 0.3258, "sA_span": 0.0683, "sA_line": 0.0683, "words": 11, "speech_s": 6.96}
+{"file": "hybrid", "prompt": "short", "seed": 44, "sB_span": 0.5107, "sB_line": 0.4801, "sA_span": 0.0873, "sA_line": 0.0796, "words": 16, "speech_s": 5.92}
+{"file": "card", "prompt": "long", "seed": 43, "sB_span": 0.6264, "sB_line": 0.5739, "sA_span": -0.0091, "sA_line": 0.0152, "words": 20, "speech_s": 7.52}
+{"file": "card", "prompt": "long", "seed": 46, "sB_span": 0.5977, "sB_line": 0.5665, "sA_span": 0.0456, "sA_line": 0.048, "words": 22, "speech_s": 7.16}
+{"file": "card", "prompt": "long", "seed": 44, "sB_span": 0.5307, "sB_line": 0.5307, "sA_span": 0.0764, "sA_line": 0.0764, "words": 11, "speech_s": 7.66}
+{"file": "card", "prompt": "short", "seed": 43, "sB_span": 0.7178, "sB_line": 0.6664, "sA_span": 0.023, "sA_line": 0.0211, "words": 23, "speech_s": 7.12}
+{"file": "card", "prompt": "short", "seed": 46, "sB_span": 0.6374, "sB_line": 0.5875, "sA_span": 0.0353, "sA_line": 0.0423, "words": 19, "speech_s": 7.02}
+{"file": "card", "prompt": "short", "seed": 44, "sB_span": 0.6998, "sB_line": 0.6998, "sA_span": -0.0191, "sA_line": -0.0191, "words": 11, "speech_s": 7.68}
