@@ -1224,6 +1224,10 @@ class TestWeightRulesAndTransforms:
         be_bf = bf.astype(np.dtype(ml_dtypes.bfloat16).newbyteorder(">"))
         np.testing.assert_array_equal(off.forward_np(be_bf).astype(np.float32), np.array([2.0, 3.0, 4.0], np.float32))
         np.testing.assert_array_equal(off.inverse_np(off.forward_np(be_bf)).astype(np.float32), bf.astype(np.float32))
+        scalar_f32 = np.array(2.5, dtype=">f4")
+        scalar_fwd = off.forward_np(scalar_f32)
+        assert isinstance(scalar_fwd, np.ndarray) and scalar_fwd.dtype == scalar_f32.dtype
+        assert off.inverse_np(scalar_fwd).item() == 2.5
         with expect_error(ValueError, "floating-point"):
             off.forward_np(np.array([1, 2], dtype=np.int32))
         with expect_error(ValueError, "finite"):
@@ -1768,8 +1772,8 @@ class TestWrite:
     def test_hardened_validation_symlinks_config_json_and_shard_size(self, tmp_path, expect_error):
         from ttml.formats.hf import sync_rope_config
 
-        # max_shard_size validation rejects bool, <= 0, non-finite, and invalid units/strings.
-        for bad in (0, -5, "-5GB", "0GB", "nanGB", "infGB", "5XB"):
+        # max_shard_size validation rejects bool, <= 0, non-finite/overflowing scaled values, and invalid units/strings.
+        for bad in (0, -5, "-5GB", "0GB", "nanGB", "infGB", "1e308KB", "1e300GB", "5XB"):
             with expect_error(ValueError, "max_shard_size"):
                 hf_format.write([], self.SPEC, tmp_path / "ms", dtype=np.float32, max_shard_size=bad)
         for bad_t in (False, True, float("nan"), 1.5):

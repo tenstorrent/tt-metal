@@ -96,9 +96,10 @@ def _validate_max_shard_size(max_shard_size: int | str) -> int:
             num = float(raw[:-2].strip())
         except ValueError as err:
             raise ValueError(f"could not parse max_shard_size {max_shard_size!r}: {err}") from None
-        if not math.isfinite(num) or num <= 0:
+        scaled = num * _SHARD_SIZE_UNITS[unit]
+        if not math.isfinite(scaled) or scaled <= 0:
             raise ValueError(f"max_shard_size must be finite and positive, got {max_shard_size!r}")
-        size = int(num * _SHARD_SIZE_UNITS[unit])
+        size = int(scaled)
         if size <= 0:
             raise ValueError(f"max_shard_size must be at least 1 byte, got {max_shard_size!r}")
         return size
@@ -408,13 +409,15 @@ def _detach_views_if_needed(
     rule: WeightRule,
     tensor_to_filename: Mapping[str, str],
 ) -> None:
-    """Copy multi-target views when keeping them would pin dead bytes or cross a shard boundary.
+    """Copy non-owning views when keeping them would pin dead/foreign bytes or cross a shard boundary.
 
     Runs in its own frame so temporary loop references to backing arrays never outlive this call.
     """
-    if len(casted_map) <= 1:
+    if not casted_map:
         return
-    has_custom = any(isinstance(tr, CustomTransform) for ref in rule.target.tensors for tr in ref.transforms)
+    has_custom = any(
+        isinstance(tr, CustomTransform) for ref in (*rule.ttml.tensors, *rule.target.tensors) for tr in ref.transforms
+    )
     views_by_base: dict[int, tuple[Any, list[str]]] = {}
     for hf_name, arr in casted_map.items():
         if not arr.flags.owndata:
