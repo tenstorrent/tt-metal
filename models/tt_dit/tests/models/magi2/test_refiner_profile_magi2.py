@@ -122,3 +122,32 @@ def test_refiner_host_split(mesh_device):
                 logger.info(f"HOST SPLIT pass {p} n={s.n}: " + " ".join(f"{k} {v:.3f}" for k, v in split.items()))
             log_dram(mesh_device, f"after pass {p}")
         ttnn.synchronize_device(mesh_device)
+        s = seqs[0]
+        for p in range(2):
+            t0 = time.time()
+            dv = s.upload_video(tv, model.pre_adapter.channels[0])
+            ttnn.synchronize_device(mesh_device)
+            t1 = time.time()
+            s.download_video(dv, 48)
+            t2 = time.time()
+            ttnn.deallocate(dv)
+            logger.info(f"HOST IO pass {p}: upload_video {t1 - t0:.3f} download_video {t2 - t1:.3f}")
+
+    from models.tt_dit.pipelines.magi2.pipeline_magi2 import flow_unipc_scheduler, set_flow_timesteps
+
+    rc, z = pipe.refiner_config, cfg.z_dim
+    sched = flow_unipc_scheduler(rc.shift)
+    set_flow_timesteps(sched, rc.num_inference_steps, rc.shift)
+    x = torch.randn(1, z, *thw, generator=gen)
+    for t in sched.timesteps:
+        t0 = time.time()
+        tokens = x[0].permute(1, 2, 3, 0).reshape(-1, z)
+        t1 = time.time()
+        vc, vu = tokens * 0.5, tokens * 0.25
+        t2 = time.time()
+        v = vu + rc.video_guidance * (vc - vu)
+        v = v.reshape(*thw, z).permute(3, 0, 1, 2).unsqueeze(0)
+        t3 = time.time()
+        x = sched.step(v, t, x, return_dict=False)[0]
+        t4 = time.time()
+        logger.info(f"HOST STEP t={int(t)}: tokens {t1 - t0:.3f} cfg {t3 - t2:.3f} sched {t4 - t3:.3f}")
