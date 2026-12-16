@@ -79,3 +79,10 @@ Run 7885 started 05:17 PST 2026-12-16. Fork: ltx-rt 7e0d7e11c5af.
   final result.json (with the chat message) into the run's own folder; `mkresult.py waiting` writes the wait on the
   landing. After the landing: remove worktree `t1965-land` and branch `ttp/t1965-land`.
 - Order o954 (the voice bug): nothing changed here for it; the switch is off by default and off is byte-identical.
+
+## Landed, 06:18 PST
+
+- `ttp push` exit 0: [d2770f22abba](https://github.com/tenstorrent/tt-metal/commit/d2770f22abba) is the tip of
+  ltx-rt (fast-forward from a4828ebf596f). The `landed:` note is posted. Land worktree and branch removed.
+- Final hand-off written with `mkresult.py landed d2770f22abba "$(cat tt-project/t1965/gate-a2.json)"` (status done,
+  outcome landed, `no_push`, the cells, 6 follow-ups, the chat message). Nothing is left for this task.

@@ -139,6 +139,15 @@ if mode == "landed":
         {
             "status": "done",
             "outcome": "landed",
+            "cells": {
+                "cpu-test": "pass: the device-step arithmetic against the host step, in ttp checks on the land head",
+                "ab-seconds": "0.275 s a clip saved (job a1, denoise 6.661 -> 6.386 s); 0.271 s on the exact head (job a2)",
+                "pairs-s42": "pass: VBench not worse, look clean; PCC 0.994, export PSNR 31.3 dB, audio cosine 0.147 (first-pass miss, reported)",
+                "pairs-s43": "pass: VBench not worse (largest drop 0.0010, background), look clean; PCC 0.998, export PSNR 35.4 dB, audio cosine 0.750",
+                "pairs-s44": "pass: VBench not worse, look clean; PCC 0.998, export PSNR 33.4 dB, audio cosine 0.746",
+                "background": "inside: ratio 1.022 / 1.085 / 0.939 against the 1.116 line, static cameras",
+                "landing": f"landed {sha} on ltx-rt, switch off by default",
+            },
             "no_push": f"the code reached ltx-rt through this task's own ttp push from the land branch ttp/t1965-land: {sha}; the task branch holds only notes and kit above it",
             "summary": (
                 f"Landed {sha} on ltx-rt: MINIMAX_H3_LCM_DEVICE_STEP=1 (off by default) steps an untraced LCM job on the device; off is byte-identical (all off clips carry task 1962's shas). "
