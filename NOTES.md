@@ -11,7 +11,7 @@ Both detached jobs of run 7808 keep running:
 - `t1949-rows2` (rc `state/runs/7808/t1949-rows2.rc`): tables in `/home/smarton/fasth3/data/t1949/rows-{time1,short1}/`
   (`time.md`, `note.txt`), a ROWS note per job, model-free.
 Wait probe: `bash /home/smarton/fasth3/data/t1949/job/wait1949.sh` (copy in `tt-project/t1949/`): passes when job
-time1 ended, the chain ended, or task 1946's yyz2-c21u08 staging file exists while the chain has no job id.
+time1 ended, the chain ended, or task 1946's yyz2-c21u08 staging file exists while job time1 has not started on blx04 (then: stop the chain with `ttp detach --stop t1949-chain2` only after the same job is sent to yyz2-c21u08, kill job 000 by its id, never both run).
 Kit (commit a9998e800401): every arm runs `prompt-long.txt` (500 words) on the 79872 rung (`T1949_RUNG`, the driver
 stops an arm on another rung); `p1s` = plain with the short prompt (77824); sound trace on in every arm, as served.
 NOT done: speaker measure on yyz2-c31u02 (label e1949a), reading the tables, note to sulphur, step 3 cuts,
