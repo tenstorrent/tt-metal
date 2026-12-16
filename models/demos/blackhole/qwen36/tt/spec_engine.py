@@ -508,7 +508,7 @@ def spec_memory_costs(
         + _tile_bytes([1, 1, rows, dim_frac], bf)  # rows_out (drafter feed)
         + _rm_bytes([1, 1, ids_lanes], i32)  # ids_out
     )
-    block_bytes = 2 * n_local_kv * int(block_size) * head_dim * int(kv_dtype_bytes)
+    block_bytes = round(2 * n_local_kv * int(block_size) * head_dim * kv_dtype_bytes)
     buckets = _MASK_BUCKETS_DEFAULT if mask_buckets is None else mask_buckets
     engine = (
         sum(_tile_bytes([1, 1, 1, b], bf) for b in buckets)  # _last_sel
@@ -526,7 +526,7 @@ def spec_memory_costs(
         groups = -(-n_gdn // max(1, L - n_gdn))  # MambaSpec groups: one GDN layer per attention layer slot each
         ctrl_words = -(-(1 + B + 2 * B * nv_tp) // 16) * 16
         fixed["gdn_verify"] = groups * (_rm_bytes([ctrl_words], i32) + _rm_bytes([B, 2 * T * nv_tp], i32))
-    per_token = {"mtp_kv": 2 * n_local_kv * head_dim * int(kv_dtype_bytes)}
+    per_token = {"mtp_kv": round(2 * n_local_kv * head_dim * kv_dtype_bytes)}
     for d in (per_seq, fixed, per_token):
         d["total"] = sum(d.values())
     return {"per_seq": per_seq, "fixed": fixed, "per_token": per_token}
@@ -547,7 +547,10 @@ def _device_bytes(t):
     if t is None:
         return 0
     shape = getattr(t, "padded_shape", None) or t.shape
-    return math.prod(int(d) for d in shape) * _elem_bytes(t.dtype)
+    n = math.prod(int(d) for d in shape)
+    if t.dtype == ttnn.bfloat8_b:  # block float: 1088 bytes per 1024-element tile (1024 mantissas + 64 exponents)
+        return n * 1088 // 1024
+    return n * _elem_bytes(t.dtype)
 
 
 class MTPSpecEngine:

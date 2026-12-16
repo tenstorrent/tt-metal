@@ -370,6 +370,24 @@ def test_spec_memory_costs_per_token_and_log(qwen38_text_config):
         logger.info(f"[spec_memory_costs] B=1 K=3 {k} (MiB/device): {_mib(c[k])}")
 
 
+def test_spec_memory_costs_bf8_kv_about_half(qwen38_text_config):
+    tc = qwen38_text_config
+    bf16 = spec_memory_costs(tc, 4, 1, 3, kv_dtype_bytes=2)
+    bf8 = spec_memory_costs(tc, 4, 1, 3, kv_dtype_bytes=1088 / 1024)
+    assert bf8["per_token"]["mtp_kv"] == 544 and bf16["per_token"]["mtp_kv"] == 1024
+    ratio = bf8["fixed"]["mtp_scratch_block"] / bf16["fixed"]["mtp_scratch_block"]
+    assert abs(ratio - 0.53125) < 1e-3
+
+
+def test_kv_bf8_flag_default_and_bytes(monkeypatch):
+    from models.demos.blackhole.qwen36.tt.kv_cache_spec import kv_cache_bf8_enabled, paged_kv_dtype_bytes
+
+    monkeypatch.delenv("QWEN_SDPA_BF8", raising=False)
+    assert kv_cache_bf8_enabled() and paged_kv_dtype_bytes() == 1088 / 1024
+    monkeypatch.setenv("QWEN_SDPA_BF8", "0")
+    assert not kv_cache_bf8_enabled() and paged_kv_dtype_bytes() == 2
+
+
 def test_spec_memory_costs_scaling_and_totals(qwen38_text_config):
     tc, nb = qwen38_text_config, 72
     for K in (1, 3):
