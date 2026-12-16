@@ -15,6 +15,7 @@ import queue
 import time
 from dataclasses import dataclass
 from multiprocessing.managers import BaseManager
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -225,6 +226,17 @@ class RLBridgeClient:
 
     def publish_lora(self, version: int, adapter_dir: str) -> dict[str, Any]:
         return dict(self.control.publish_lora(int(version), str(adapter_dir)))
+
+    def publish_lora_bytes(self, version: int, adapter_dir: str | Path) -> dict[str, Any]:
+        adapter_path = Path(adapter_dir)
+        files = {
+            p.name: p.read_bytes()
+            for p in adapter_path.iterdir()
+            if p.is_file() and p.name in ("adapter_config.json", "adapter_model.safetensors")
+        }
+        if not files:
+            raise FileNotFoundError(f"No PEFT adapter files found in {adapter_path}")
+        return dict(self.control.publish_lora_bytes(int(version), files))
 
     def request_stop(self) -> None:
         self.control.request_stop()

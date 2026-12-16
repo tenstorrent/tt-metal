@@ -85,6 +85,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--device-id", type=int, default=None, help="Optional single TT chip device id")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--connect-timeout-s", type=float, default=60.0)
+    p.add_argument(
+        "--upload-lora-over-bridge",
+        action="store_true",
+        help="Stream exported PEFT adapter bytes over BaseManager to remote rollout server",
+    )
     p.add_argument("--stop-server", action="store_true", help="Call request_stop() when training finishes")
     return p.parse_args(argv)
 
@@ -447,8 +452,11 @@ def main(argv: list[str] | None = None) -> None:
                     adapter_path,
                     base_model_name_or_path=base_model_name,
                 )
-                tokenizer.save_pretrained(str(adapter_path))
-                published_info = client.publish_lora(step, str(adapter_path))
+                if args.upload_lora_over_bridge:
+                    published_info = client.publish_lora_bytes(step, adapter_path)
+                else:
+                    tokenizer.save_pretrained(str(adapter_path))
+                    published_info = client.publish_lora(step, str(adapter_path))
 
             agg: dict[str, Any] = {
                 "step": step,
