@@ -16,7 +16,9 @@ Only the configuration gpt-oss calls is supported, and every other input is reje
   * emb not a multiple of 1024 (one emb slice: the C++ slices only 1024-aligned rows; gpt-oss's is 2880);
   * an interleaved output memory config (L1 by default, as the C++ wrapper).
 
-The returned tensor is a new [..., tokens, emb] bf16 TILE tensor in output_memory_config, as the C++ op allocates it.
+The returned tensor is a new [..., tokens, emb] bf16 TILE tensor in output_memory_config, as the C++ op allocates it,
+or output_tensor when one is given (a preallocated bf16 TILE interleaved tensor of the same volume, e.g. a ttnn.narrow
+row view of a larger output: DFLASH_PCR_OUT in prefill_routed.py), written in place.
 
 Caching: the program depends only on the call's shapes, dtypes, memory layouts, expert_dim and skip_row (see _key),
 never on buffer addresses, which are per-core runtime args (the kernels read them with get_arg_val). _PROGRAMS maps the
@@ -113,6 +115,7 @@ def post_combine_reduce(
     output_memory_config=None,
     combine_row_index=None,
     skip_row=UINT32_MAX,
+    output_tensor=None,
 ):
     """ttnn.experimental.deepseek_prefill.post_combine_reduce, row-indexed combine with the dispatch-table skip (module
     doc). Returns the [..., tokens, emb] bf16 TILE output: out[t] = sum over the slots j whose expert indices[t, j] is
@@ -121,7 +124,9 @@ def post_combine_reduce(
     assert (
         indices is not None and expert_dispatch_table is not None
     ), "indices and expert_dispatch_table are required (only the dispatch-table expert skip is ported)"
-    if output_memory_config is None:
+    if output_tensor is not None:
+        output_memory_config = output_tensor.memory_config()
+    elif output_memory_config is None:
         output_memory_config = ttnn.L1_MEMORY_CONFIG  # the C++ wrapper's default
     device = combine_output.device()
     key = _key(
@@ -139,13 +144,21 @@ def post_combine_reduce(
     # compute_output_specs: the logical combine shape ([*row index shape, emb]) without its expert dim
     combine_shape = list(key[_KEY_ROW_INDEX_SHAPE]) + [key[_KEY_COMBINE_SHAPE][-1]]
     out_shape = combine_shape[:expert_dim] + combine_shape[expert_dim + 1 :]
-    out = ttnn.empty.function(
-        out_shape,
-        dtype=combine_output.dtype,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=output_memory_config,
-    )
+    if output_tensor is not None:
+        # (the C++ op's output_tensor check: same dtype, TILE, the output's volume and width)
+        assert output_tensor.dtype == combine_output.dtype, "output_tensor dtype must match combine_output dtype"
+        assert output_tensor.layout == ttnn.TILE_LAYOUT, "output_tensor must be TILE layout"
+        assert output_tensor.shape[-1] == out_shape[-1], f"output_tensor width must be {out_shape[-1]}"
+        assert output_tensor.logical_volume() == _volume(out_shape), "output_tensor volume must match the output's"
+        out = output_tensor
+    else:
+        out = ttnn.empty.function(
+            out_shape,
+            dtype=combine_output.dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=output_memory_config,
+        )
     if entry is None:
         entry = _build(
             key,
@@ -183,6 +196,13 @@ def post_combine_reduce(
         entry.descs[addrs] = desc
     ttnn.generic_op.function([combine_output, weights, indices, expert_dispatch_table, combine_row_index, out], desc)
     return out
+
+
+def _volume(shape):
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n
 
 
 def _validate(combine, weights, indices, table, row_index, combine_shape, expert_dim, out_mem):

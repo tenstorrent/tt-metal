@@ -16,6 +16,8 @@ Every helper keeps each user's rows bit-identical to the batch-1 prefill of that
   sequence-parallel prefill of each user would; gathers and partitions run on the [B, 1, *, W] view.
 """
 
+import os
+
 import torch
 import ttnn
 
@@ -88,7 +90,9 @@ def ring_reduce_scatter(x, cluster_axis, num_links, topology=_ring_topology(), m
     kw = {}
     nbytes = _input_bytes(x)
     if topology == ttnn.Topology.Ring and nbytes is not None and nbytes > DIRECT_REDUCE_SCATTER_MAX_BYTES:
-        kw["chunks_per_sync"] = RING_REDUCE_SCATTER_CHUNKS_PER_SYNC
+        # URX_RS_CPS_UNSET=1 (default off): the ring's own default chunks_per_sync (bit-identical, ring sums alike)
+        if os.environ.get("URX_RS_CPS_UNSET", "0") != "1":
+            kw["chunks_per_sync"] = RING_REDUCE_SCATTER_CHUNKS_PER_SYNC
         if x.memory_config().buffer_type == ttnn.BufferType.L1:
             # The intermediate otherwise takes the input's L1 and stays allocated, low in L1, under every later
             # program's circular buffers (an 8K prefill's L1 combine output: the next 16K prefill's SDPA no longer fit).

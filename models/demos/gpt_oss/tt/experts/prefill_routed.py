@@ -270,6 +270,25 @@ def _l1_if_fits(nbytes, held=0):
     return ttnn.L1_MEMORY_CONFIG if nbytes <= ROUTED_L1_CAP_BYTES - held else ttnn.DRAM_MEMORY_CONFIG
 
 
+def pcr_out():
+    """DFLASH_PCR_OUT=1 (default off): the combine writes each block straight into its narrow row view of the
+    preallocated bf16 output (combine op output_tensor), instead of its own output plus a bf16 -> bf16 typecast copy.
+    Bit-exact. "file:PATH" turns it on while PATH exists (in-boot A/B)."""
+    v = os.environ.get("DFLASH_PCR_OUT", "0")
+    if v.startswith("file:"):
+        return os.path.exists(v[5:])
+    return v == "1"
+
+
+def fuse_rs_min():
+    """URX_FUSE_RS_MIN (tokens, default 0 = off): from this batch-1 sequence length on, a sequence-parallel (scatter)
+    prefill whose combine is one block runs the combine fused with the ring reduce-scatter of its output in one
+    program (ttnn.experimental.deepseek_prefill.post_combine_reduce with URX_FUSE_RS=1: the combine produces the row
+    slices in the order the ring reads them and signals each finished slice). Bit-exact vs combine +
+    ring_reduce_scatter."""
+    return int(os.environ.get("URX_FUSE_RS_MIN", "0") or "0")
+
+
 def _narrowable(t, dim, start):
     """True when ttnn.narrow can view t from row start along dim (zero-copy): t is DRAM-interleaved, dim is its first
     dimension larger than 1, and the range starts on DRAM bank 0 (start page a multiple of the bank count)."""
@@ -1449,10 +1468,12 @@ class RoutedPrefillExperts:
         ttnn.deallocate(pos)
         return pos_tm, pos_sm
 
-    def _chunk(self, x, indices, weights, out=None, out_start=0, block_tokens=None, reduce_block=None):
+    def _chunk(self, x, indices, weights, out=None, out_start=0, block_tokens=None, reduce_block=None, fuse_rs=None):
         """Partial MoE output of this device's experts for one chunk.
         block_tokens / reduce_block (batched TP prefill): combine block_tokens rows at a time and return
         reduce_block(block, rows) of each block instead of the blocks (the block is freed after).
+        fuse_rs = (cluster axis, links) (URX_FUSE_RS_MIN, one block, no out): returns [the reduce-scattered
+        [1, 1, C / N, H] DRAM rows] from the combine fused with the ring reduce-scatter, as ring_reduce_scatter would.
 
         x: [1, 1, C, H] (any float dtype, TILE); indices: [C, k] uint16 TILE; weights: [C, k] bf16 TILE.
         Returns the [1, 1, Cs, H] bf8 TILE blocks of the output in token order (ROUTED_COMBINE_BLOCK tokens each, the
@@ -1565,6 +1586,44 @@ class RoutedPrefillExperts:
                 # Zero-copy row views where the block starts on DRAM bank 0 (every block start at the default size).
                 block = [_row_view(pos_tm, 0, s, e - s), _row_view(w_rm, 0, s, e - s), _row_view(idx_rm, 1, s, e - s)]
             (pos_s, _), (w_s, _), (idx_s, _) = block
+            if fuse_rs is not None:
+                # URX_FUSE_RS: the ttnn op reads it (and its axis / links / chunks_per_sync) on each call
+                assert s == 0 and e == C and out is None and reduce_block is None and same_dtype
+                f_axis, f_links = fuse_rs
+                os.environ.update(
+                    URX_FUSE_RS="1", URX_FUSE_RS_AXIS=str(f_axis), URX_FUSE_RS_LINKS=str(f_links), URX_FUSE_RS_CPS="128"
+                )
+                try:
+                    pieces.append(
+                        ttnn.experimental.deepseek_prefill.post_combine_reduce(
+                            out_rm,
+                            w_s,
+                            idx_s,
+                            self.dispatch_table,
+                            expert_dim=1,
+                            output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            combine_row_index=pos_s,
+                            skip_row=consts["spare"],
+                        )
+                    )
+                finally:
+                    os.environ["URX_FUSE_RS"] = "0"
+                continue
+            if out is not None and same_dtype and reduce_block is None and pcr_out():
+                combine_reduce(
+                    out_rm,
+                    w_s,
+                    idx_s,
+                    self.dispatch_table,
+                    expert_dim=1,
+                    combine_row_index=pos_s,
+                    skip_row=consts["spare"],
+                    output_tensor=ttnn.narrow(out, 2, out_start + s, e - s),
+                )
+                for t, owned in block:
+                    if owned:
+                        ttnn.deallocate(t)
+                continue
             part = combine_reduce(
                 out_rm,
                 w_s,
@@ -1694,6 +1753,19 @@ class RoutedPrefillExperts:
                 ttnn.deallocate(out)
                 out = None
                 np_end = seq_len
+        _fmin = fuse_rs_min()
+        if (
+            _fmin
+            and seq_len >= _fmin
+            and scatter
+            and batch_size == 1
+            and out is None
+            and np_end == seq_len
+            and seq_len <= C
+            and seq_len <= Cs
+            and self.out_dtype == ttnn.bfloat16
+        ):
+            return self._chunk(x, topk_indices, topk_weights, fuse_rs=(axis, links))[0]
         if out is None and seq_len > Cs:
             out = ttnn.empty(
                 (1, 1, seq_len, self.hidden_size),

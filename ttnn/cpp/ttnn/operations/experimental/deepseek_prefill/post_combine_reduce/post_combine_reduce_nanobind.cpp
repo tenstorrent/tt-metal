@@ -86,7 +86,8 @@ void bind_post_combine_reduce(nb::module_& mod) {
         nb::arg("expert_dim") = 3,
         nb::arg("output_memory_config") = nb::none(),
         nb::arg("combine_row_index") = nb::none(),
-        nb::arg("skip_row") = std::numeric_limits<uint32_t>::max());
+        nb::arg("skip_row") = std::numeric_limits<uint32_t>::max(),
+        nb::arg("output_tensor") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce::detail
