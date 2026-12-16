@@ -104,7 +104,9 @@ def run_apply_device_delay_test(
 
 @pytest.mark.parametrize("trace_mode", [False])
 @pytest.mark.parametrize(
-    "mesh_shape, mesh_device", [pytest.param((2, 4), (2, 4), id="2x4_grid")], indirect=["mesh_device"]
+    "mesh_shape, mesh_device",
+    [pytest.param((2, 4), (2, 4), id="2x4_grid"), pytest.param((1, 1), (1, 1), id="1x1_grid")],
+    indirect=["mesh_device"],
 )
 @pytest.mark.parametrize("base_delay", [10000])
 @pytest.mark.parametrize("num_iters, warmup_iters", [(5, 5)])
@@ -152,7 +154,9 @@ def test_apply_device_delay_t3000(
 )
 @pytest.mark.parametrize("trace_mode", [True])
 @pytest.mark.parametrize(
-    "mesh_shape, mesh_device", [pytest.param((2, 4), (2, 4), id="2x4_grid")], indirect=["mesh_device"]
+    "mesh_shape, mesh_device",
+    [pytest.param((2, 4), (2, 4), id="2x4_grid"), pytest.param((1, 1), (1, 1), id="1x1_grid")],
+    indirect=["mesh_device"],
 )
 def test_apply_device_delay_trace_t3000(
     mesh_device,
@@ -164,6 +168,7 @@ def test_apply_device_delay_trace_t3000(
 
     # Create a complex delay pattern
     delays = [[10000, 12000, 14000, 16000], [11000, 0, 15000, 17000]]
+    delays = [row[: mesh_shape[1]] for row in delays[: mesh_shape[0]]]
 
     run_apply_device_delay_test(
         mesh_device=mesh_device,
