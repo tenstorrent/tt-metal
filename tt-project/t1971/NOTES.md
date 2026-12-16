@@ -264,3 +264,26 @@ Floor at 8 + 3: forwards alone 10.4-10.8 s; with a-f taken about 11.8-12.2 s. 8.
 
 Next: VB lines (`grep -h -o 'VB {.*' data/t1971/score/*.log`), the 'ROWS text stream 3+1' note (due 10:00 PST), the
 `ROWS lcm cells` fl10 note, then after-job.sh j2 when job 072 ends.
+
+## State 08:57 PST
+
+Posted 08:54 PST: 'ROWS text stream 3+1' (answers 1-3, split of the 8.71 s row for steer b) and its part 2 (sized list for the web
+default). Texts: `data/t1971/note-ts.txt`, `note-web.txt`. Text stream VBench, one pass / 3+1 seed means: subject 0.9856 / 0.9855,
+background 0.9753 / 0.9755, imaging 0.7446 / 0.7375 (CPU rows), motion 0.9946 / 0.9950, dynamic 0 / 0 (device rows): VBench passes,
+the pair misses on background s44, loudness, detail and the look.
+
+fl10 VBench (device backend) off / on seed means: subject 0.9701 / 0.9697 (off SD 0.0033), background 0.9755 / 0.9761 (SD 0.0018),
+motion 0.99367 / 0.99359 (SD 0.00048; bar 0.99319, on 0.0004 above it: inside 0.002, CPU rows queued), dynamic 1 / 1,
+imaging 0.7369 / 0.7359 (SD 0.024). All pass on the device backend.
+Queued 08:53 PST: `t1971-score-j1-motion-cpu` (CPU motion_smoothness, fl10 off/on and tsp4/ts31, 12 rows, logs
+`score/cpum-<arm>-s<seed>.log`, list `score/list-j1-motion-cpu.txt`).
+Launched 08:55 PST: `t1971-flk-fl10` (flk1971.py: fl10 flicker on a common still mask, rows `read/fl10/flk-fl10.jsonl`).
+
+Job 072 = j2 ended 08:53:48 PST, exit 0, 340 s (box hours added). `t1971-after-j2` launched 08:56 PST. Seconds (ErosMax 8 + 3 LCM,
+10 s 1344x768, off then on in one process, first clip of a block dropped, 1350 MHz, load 25-29, 0 misses):
+- st10 (start picture): 13.427 (SD 0.179) -> 12.670 (SD 0.076): 0.757 s saved. Steps: small 5.725 -> 5.150 (0.575), full
+  6.095 -> 5.897 (0.198), sum 0.773; denoise stage 11.821 -> 11.062 (0.759, stage rest grew 0.014); whole clip 0.757.
+- tx10 (text): 13.097 (SD 0.029) -> 12.382 (SD 0.052): 0.715 s saved. Steps: small 5.651 -> 5.106 (0.545), full
+  6.047 -> 5.857 (0.190), sum 0.735; denoise stage 11.701 -> 10.977 (0.724, stage rest grew 0.011); whole clip 0.715.
+- ef10 (stream form 3 + 1 Euler, start + last, new prompt, seconds only): 6.482 s (text encode 0.395).
+j6 = job 074 (st10r, tx10r, switch on first, seconds only) queued 08:54 PST. Then j3, j4 (2), j5 (2).
