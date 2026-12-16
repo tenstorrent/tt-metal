@@ -115,3 +115,35 @@ ROWS note), 00:52 (blx04: take turns with task 1946, hold a job at most 30 min).
 3. `bin/fasth3-box-hours` has job 987 (chainlib adds it); remove my c31u02 folders clips/e1947-loc and clips/e1947-x
    (rule of message 5106); `tp-commit --check`; result.json: done, outcome rejected, no_push (notes and drivers only),
    message with the rows; cells locate-s42 measured, fix-* / plain-twin / seconds not run (no fix).
+
+## Cross job 987 rows (blx04, 01:05-01:10 PST, 243 s in the process, one pass, no warm-up key)
+
+sB (sA) on seeds 42 / 43 / 44:
+- `v1` Momo scene as is, seed 42: 0.008 (0.096), frames sha cafb31039630 again
+- `xp-af` woman pictures + Momo prompt: 0.091 / 0.028 / 0.064 (0.052 / 0.103 / 0.167), 10 words (Momo's line)
+- `xi` home.png first + last + woman prompt: 0.159 / 0.156 / 0.183 (0.000 / 0.043 / 0.071), 15-19 words, wer_line 0.36-0.73
+- `xn` Momo scene, voice description cut: 0.090 / -0.002 / 0.126 (0.035 / 0.067 / 0.035)
+Named: task 1942's prompt and its picture each lose the voice at one pass, the prompt more. ROWS note sent 01:14 PST.
+Rows: /home/smarton/fasth3/data/t1947/out/x/measures-e1947-x.jsonl.
+
+## Prompt-part job (label `y`, chain t1947-y, measure t1947-ym; started 01:14 PST, behind task 1946's job 991)
+
+One pass, seeds 42-44, arms (drive1947.py):
+- `xl-af` woman pictures, woman prompt with Momo's spoken line (the line; short-speech limit of the measure)
+- `xd-af` woman pictures, Momo prompt with "She says clearly, in a calm voice:" in place of its first sentences (the person kept)
+- `xc-af` woman pictures, Momo's delivery words and line + the woman scene's person and room
+- `xw` the woman's first.jpg as first and last, voice last, woman prompt (the form against the face)
+Read: `grep ^MEASURE tt-project/state/runs/7800/t1947-ym.log`; rows land in /home/smarton/fasth3/data/t1947/out/y/.
+
+## 01:11 PST update: the c21u08 staging removal is mine
+
+- Task 1947 staged nothing on yyz2-c21u08. The weights staging is task 1946's (file
+  /home/smarton/fasth3/data/t1946/job/c21u08-staging.txt, not written at 01:16 PST; /mnt/raid 214 G free then).
+- Plan: after the `y` rows, hand off waiting on task 1946's end (probe:
+  `ttp task FastH3 show 1946 | grep -qE 'status: (done|needs_review|failed)'`), then on the wake:
+  1. read the staging file for the folder(s) task 1946 staged for the voice bug (weights; no tree of mine);
+  2. `bash tt-project/t1947/rm-c21u08.sh <folder>` (checks of message id 5106, then rm --one-file-system, then df);
+  3. close the staging's ledger entry (`ttp machines change list yyz2-c21u08`, `ttp machines change close <id>`);
+  4. `ttp note "ROWS disk c21u08 <time PST>: <free G> G free ..."`; result.json done, outcome rejected, no_push.
+  Never remove /mnt/raid/smarton/fasth3-c21u08/build-*, models/, or other tasks' folders (t1936, t1940): only what the
+  staging file names as staged for the voice bug.

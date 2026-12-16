@@ -61,6 +61,11 @@ ARMS = {
     "xp-af": (9, {K + "PROMPT_KEYFRAMES": "1"}),  # the woman pictures, task 1942's prompt
     "xi": (9, {K + "PROMPT_KEYFRAMES": "1"}),  # task 1942's picture, the woman prompt
     "xn": (9, {K + "PROMPT_KEYFRAMES": "1"}),  # task 1942's scene, the prompt without its voice description
+    # one pass, parts of task 1942's prompt on the woman pictures, and the woman's face in task 1942's picture form
+    "xl-af": (9, {K + "PROMPT_KEYFRAMES": "1"}),  # the woman prompt with task 1942's spoken line
+    "xd-af": (9, {K + "PROMPT_KEYFRAMES": "1"}),  # task 1942's prompt, its delivery words made calm (the person kept)
+    "xc-af": (9, {K + "PROMPT_KEYFRAMES": "1"}),  # task 1942's delivery words and line, the woman scene's person
+    "xw": (9, {K + "PROMPT_KEYFRAMES": "1"}),  # the woman's first picture as first and last, voice last, woman prompt
     "1p-al": (9, {K + "PROMPT_KEYFRAMES": "1"}),
     "vs": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
     "vs-af": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
@@ -304,6 +309,26 @@ def _run(mesh_device):
             cut = ", in a sweet, bubbly voice with a soft Japanese accent"
             assert cut in prompt
             prompt = prompt.replace(cut, "")
+        elif arm in ("xl-af", "xd-af", "xc-af", "xw"):
+            momo, woman = scenes[False][0], scenes[True][0]
+            line_m = "\"Stop it, you're gonna make me... no, I'm already blushing!\""
+            line_w = '"The quick delivery arrives on Tuesday morning before the market opens."'
+            head_m = momo[: momo.index(line_m)]
+            assert line_w in woman and head_m.endswith("accent: ")
+            if arm == "xl-af":
+                prompt = woman.replace(line_w, line_m)
+            elif arm == "xd-af":
+                prompt = "She says clearly, in a calm voice: " + momo[momo.index(line_m) :]
+            elif arm == "xc-af":
+                prompt = (
+                    head_m
+                    + line_m
+                    + " "
+                    + woman[: woman.index(" She looks straight")]
+                    + " The room is quiet, with no music."
+                )
+            else:
+                prompt, picture = woman, scenes[True][1][0]
         for seed in SEEDS[:1] if arm in ONE_SEED else SEEDS:
             done = ROOT / f"done-{arm}-s{seed}.json"
             if done.exists():
