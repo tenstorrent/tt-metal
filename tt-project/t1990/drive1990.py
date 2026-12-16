@@ -87,8 +87,8 @@ T1940 = {
     "audio_after_small_pass": "fdf7958a45d14b42",
 }
 DRAWS, STAGES, LABEL, VARIANT = [], {}, [""], {}
-OLD_RETURN = "return video_rows, audio_rows if own_sound and layout.num_condition_audio_rows else first_pass_sound"
-NEW_RETURN = "return video_rows, audio_rows if own_sound else first_pass_sound"
+OLD_RETURN = "return video_rows, audio_rows if own_sound else first_pass_sound"
+NEW_RETURN = "return video_rows, audio_rows"
 
 
 def _refined_sound(pipeline):
