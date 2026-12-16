@@ -8,29 +8,20 @@
 #include "api/compute/common.h"
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    constexpr uint32_t layer_id = get_named_compile_time_arg_val("layer_id");
-    constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
-    constexpr uint32_t reduce_semaphore_id = get_named_compile_time_arg_val("reduce_semaphore_id");
-
     // Run-time arguments
-    uint32_t argidx = 0;
-    const auto dram_bank_id = get_arg_val<uint32_t>(argidx++);
-    const auto vchannel = get_arg_val<uint32_t>(argidx++);
-    const auto in_addr = get_arg_val<uint32_t>(argidx++);
-    const auto w_addr = get_arg_val<uint32_t>(argidx++);
-    const auto out_addr = get_arg_val<uint32_t>(argidx++);
+    const uint32_t dram_bank_id = get_arg(args::dram_bank_id);
 
-    // CBs
-    constexpr auto cb_r2c_w_id = tt::CBIndex::c_0;
-    constexpr auto cb_s2c_in_id = tt::CBIndex::c_1;
-    constexpr auto cb_c2w_out_id = tt::CBIndex::c_2;
-
-    CircularBuffer cb_r2c_w(cb_r2c_w_id);
-    CircularBuffer cb_s2c_in(cb_s2c_in_id);
-    CircularBuffer cb_c2w_out(cb_c2w_out_id);
+    // DFBs. s2c_in is the input's shard, read in place: the matmul indexes it from its read pointer.
+    DataflowBuffer cb_r2c_w(dfb::r2c_w);
+    DataflowBuffer cb_s2c_in(dfb::s2c_in);
+    DataflowBuffer cb_c2w_out(dfb::c2w_out);
+    const uint32_t cb_r2c_w_id = cb_r2c_w.get_id();
+    const uint32_t cb_s2c_in_id = cb_s2c_in.get_id();
+    const uint32_t cb_c2w_out_id = cb_c2w_out.get_id();
 
     // Constants for the kernel
     constexpr uint32_t num_w_tiles_w = matmul_wo_ring::NUM_W_TILES_W;

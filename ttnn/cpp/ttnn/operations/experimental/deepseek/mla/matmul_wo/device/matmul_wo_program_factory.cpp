@@ -7,34 +7,27 @@
 #include <tt_stl/assert.hpp>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace ttnn::operations::experimental::deepseek::mla {
 
+using namespace tt::tt_metal;
+
 namespace {
-
-using tt::tt_metal::CBDescriptor;
-using tt::tt_metal::CBFormatDescriptor;
-using tt::tt_metal::ComputeConfigDescriptor;
-using tt::tt_metal::CoreCoord;
-using tt::tt_metal::CoreRangeSet;
-using tt::tt_metal::KernelDescriptor;
-using tt::tt_metal::ReaderConfigDescriptor;
-using tt::tt_metal::SemaphoreDescriptor;
-using tt::tt_metal::WriterConfigDescriptor;
-
-constexpr uint32_t kReduceSemaphoreId = 0;
 
 std::vector<CoreCoord> find_collector_core_coords(
     const CoreCoord& full_grid_size, const std::set<CoreCoord>& dram_cores_set, size_t num_collectors) {
@@ -57,42 +50,25 @@ std::vector<CoreCoord> find_collector_core_coords(
     return {};
 }
 
-CBDescriptor make_cb(
-    tt::CBIndex index,
-    tt::DataFormat data_format,
-    bool is_tile,
-    uint32_t tiles_per_cb,
-    const CoreRangeSet& core_ranges,
-    tt::tt_metal::Buffer* buffer) {
-    const uint32_t bytes_per_tile = is_tile ? tt::tile_size(data_format) : tt::datum_size(data_format);
-    CBDescriptor cb_desc;
-    cb_desc.total_size = tiles_per_cb * bytes_per_tile;
-    cb_desc.core_ranges = core_ranges;
-    cb_desc.format_descriptors.push_back(CBFormatDescriptor{
-        .buffer_index = static_cast<uint8_t>(index),
-        .data_format = data_format,
-        .page_size = bytes_per_tile,
-    });
-    cb_desc.buffer = buffer;
-    return cb_desc;
-}
-
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor MatmulWODeviceOperation::create_descriptor(
+ttnn::device_operation::ProgramArtifacts MatmulWOProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
+    const auto& input_tensor = tensor_args.input_tensor;
+    const auto& partials_tensor = std::get<1>(tensor_return_value);
+    auto* device = input_tensor.device();
+
     // Get the cores for the program
     const auto dram_bank2core_coords =
-        tensor_args.input_tensor.device()->get_optimal_dram_bank_to_logical_worker_assignment(
-            tt::tt_metal::NOC::RISCV_0_default);
+        device->get_optimal_dram_bank_to_logical_worker_assignment(tt::tt_metal::NOC::RISCV_0_default);
 
     const uint32_t num_cores = dram_bank2core_coords.size();
     auto dram_cores = CoreRangeSet(dram_bank2core_coords);
 
     // Let us find 7 cores that are not taken by the DRAM reader/writer kernels
-    const auto full_grid_size = tensor_args.input_tensor.device()->compute_with_storage_grid_size();
+    const auto full_grid_size = device->compute_with_storage_grid_size();
 
     // Let us create a set of DRAM cores so we can do an easy find operation
     const auto dram_cores_set = std::set<CoreCoord>(dram_bank2core_coords.begin(), dram_bank2core_coords.end());
@@ -116,155 +92,191 @@ tt::tt_metal::ProgramDescriptor MatmulWODeviceOperation::create_descriptor(
     std::vector<uint32_t> collector_core_physical_coords;
     collector_core_physical_coords.reserve(2 * collector_core_coords.size());
     for (const auto& core_coord : collector_core_coords) {
-        const auto physical_core_coord = tensor_args.input_tensor.device()->worker_core_from_logical_core(core_coord);
+        const auto physical_core_coord = device->worker_core_from_logical_core(core_coord);
         collector_core_physical_coords.push_back(physical_core_coord.x);
         collector_core_physical_coords.push_back(physical_core_coord.y);
     }
 
-    // Put them in defines for kernel to access
-    const KernelDescriptor::Defines kernel_defines = {
-        {"COLLECTOR_CORE_COORDS", ttnn::operations::ccl::common::stringify(collector_core_physical_coords)}};
+    const KernelSpecName DM0{"dm0"};
+    const KernelSpecName DM1{"dm1"};
+    const KernelSpecName COMPUTE{"compute"};
+    const KernelSpecName DM1_COLLECTOR{"dm1_collector"};
+    const KernelSpecName COMPUTE_COLLECTOR{"compute_collector"};
 
-    // CBs used in the Matmul WO operation
+    const DFBSpecName R2C_W_DFB{"r2c_w"};
+    const DFBSpecName S2C_IN_DFB{"s2c_in"};
+    const DFBSpecName C2W_OUT_DFB{"c2w_out"};
+    const DFBSpecName S2C_IN2_DFB{"s2c_in2"};
+    const DFBSpecName S2C_OUT_DFB{"s2c_out"};
+
+    const SemaphoreSpecName REDUCE_SEM{"reduce"};
+
+    const TensorParamName INPUT_TENSOR{"input"};
+    const TensorParamName W_TENSOR{"w"};
+    const TensorParamName OUTPUT_TENSOR{"output"};
+    const TensorParamName PARTIALS_TENSOR{"partials"};
+
+    ProgramSpec spec;
+    spec.name = "matmul_wo";
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = INPUT_TENSOR, .spec = input_tensor.tensor_spec()},
+        TensorParameter{.unique_id = W_TENSOR, .spec = tensor_args.w_tensor.tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT_TENSOR, .spec = tensor_args.output_tensor.tensor_spec()},
+        TensorParameter{.unique_id = PARTIALS_TENSOR, .spec = partials_tensor.tensor_spec()},
+    };
+
+    // Dataflow buffers used in the Matmul WO operation
     /*
         ------------------------------------------------------------------------------------
-        |     Name       |   CB Index    |   Dtype    | Tile? | Tiles/CB |  Total size (B) |
+        |     Name       |   Cores      |   Dtype    | Tile? | Tiles/DFB|  Total size (B) |
         ------------------------------------------------------------------------------------
-        | cb_r2c_w       | CBIndex::c_0  | Bfp8_b     | true  |    7*3*2 |      45696      |
-        | cb_s2c_in(sh)  | CBIndex::c_1  | Float16_b  | true  |    512   |      1048576    |
-        | cb_c2w_out     | CBIndex::c_2  | Float16_b  | true  |    28    |      57344      |
-        | cb_s2c_in2(sh) | CBIndex::c_3  | Float16_b  | true  |    48    |      98304      |
-        | cb_s2c_out(sh) | CBIndex::c_4  | Float16_b  | true  |    4     |      8192       |
+        | r2c_w          | DRAM         | Bfp8_b     | true  |    7*3*2 |      45696      |
+        | s2c_in(sh)     | DRAM         | Float16_b  | true  |    512   |      1048576    |
+        | c2w_out        | DRAM         | Float16_b  | true  |    28    |      57344      |
+        | s2c_in2(sh)    | collector    | Float16_b  | true  |    48    |      98304      |
+        | s2c_out(sh)    | collector    | Float16_b  | true  |    4     |      8192       |
         ------------------------------------------------------------------------------------
     */
-
-    auto* input_buffer = tensor_args.input_tensor.buffer();
-    auto* weight_buffer = tensor_args.w_tensor.buffer();
-    auto* output_buffer = tensor_args.output_tensor.buffer();
-    auto* partials_buffer = std::get<1>(tensor_return_value).buffer();
-    TT_FATAL(input_buffer != nullptr, "matmul_wo input tensor buffer is null");
-    TT_FATAL(weight_buffer != nullptr, "matmul_wo weight tensor buffer is null");
-    TT_FATAL(output_buffer != nullptr, "matmul_wo output tensor buffer is null");
-    TT_FATAL(partials_buffer != nullptr, "matmul_wo partials tensor buffer is null");
-
-    tt::tt_metal::ProgramDescriptor program_desc;
-    // Buffer* runtime args and CBDescriptor::buffer are patched on a program-cache hit.
-    program_desc.cbs = {
-        make_cb(tt::CBIndex::c_0, tt::DataFormat::Bfp8_b, true, 7 * 3 * 2, dram_cores, nullptr),
-        make_cb(tt::CBIndex::c_2, tt::DataFormat::Float16_b, true, 28, dram_cores, nullptr),
-        make_cb(
-            tt::CBIndex::c_3,
-            tt::DataFormat::Float16_b,
-            true,
-            kPartialTilesPerCollector,
-            collector_cores,
-            partials_buffer),
-        make_cb(tt::CBIndex::c_1, tt::DataFormat::Float16_b, true, 512, dram_cores, input_buffer),
-        make_cb(tt::CBIndex::c_4, tt::DataFormat::Float16_b, true, 4, collector_cores, output_buffer),
+    const uint32_t w_tile_size = tt::tile_size(tt::DataFormat::Bfp8_b);
+    const uint32_t bf16_tile_size = tt::tile_size(tt::DataFormat::Float16_b);
+    auto add_dfb = [&](const DFBSpecName& name,
+                       tt::DataFormat data_format,
+                       uint32_t entry_size,
+                       uint32_t num_entries,
+                       std::optional<TensorParamName> borrowed_from = std::nullopt) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = name,
+            .entry_size = entry_size,
+            .num_entries = num_entries,
+            .data_format_metadata = data_format,
+            .borrowed_from = std::move(borrowed_from),
+        });
     };
+    add_dfb(R2C_W_DFB, tt::DataFormat::Bfp8_b, w_tile_size, 7 * 3 * 2);
+    add_dfb(C2W_OUT_DFB, tt::DataFormat::Float16_b, bf16_tile_size, 28);
+    add_dfb(S2C_IN2_DFB, tt::DataFormat::Float16_b, bf16_tile_size, kPartialTilesPerCollector, PARTIALS_TENSOR);
+    add_dfb(S2C_IN_DFB, tt::DataFormat::Float16_b, bf16_tile_size, 512, INPUT_TENSOR);
+    add_dfb(S2C_OUT_DFB, tt::DataFormat::Float16_b, bf16_tile_size, 4, OUTPUT_TENSOR);
 
-    // Create compile args for the program
-    const auto tensors =
-        std::vector<tt::tt_metal::Buffer*>{input_buffer, weight_buffer, output_buffer, partials_buffer};
+    // The reduce semaphore is counted on the collectors and bumped from the DRAM cores.
+    spec.semaphores.push_back(
+        SemaphoreSpec{.unique_id = REDUCE_SEM, .target_nodes = dram_cores.merge(collector_cores)});
 
-    std::vector<uint32_t> compile_args;
-    for (const auto* buffer : tensors) {
-        tt::tt_metal::TensorAccessorArgs(*buffer).append_to(compile_args);
-    }
+    const std::string kernel_dir = "ttnn/cpp/ttnn/operations/experimental/deepseek/mla/matmul_wo/device/kernels/";
 
-    const KernelDescriptor::NamedCompileTimeArgs named_compile_time_args = {
-        {"layer_id", operation_attributes.layer_id},
-        {"num_cores", num_cores},
-        {"reduce_semaphore_id", kReduceSemaphoreId},
-    };
-
-    // Create semaphores for reducing the partials at the end
-    program_desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = kReduceSemaphoreId,
-        .core_type = tt::CoreType::WORKER,
-        .core_ranges = collector_cores,
-        .initial_value = 0,
-    });
-
-    const std::string dm0_kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek/mla/matmul_wo/device/kernels/dm0.cpp";
-    const std::string dm1_kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek/mla/matmul_wo/device/kernels/dm1.cpp";
-    const std::string compute_kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek/mla/matmul_wo/device/kernels/compute.cpp";
-    const std::string dm1_collector_kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek/mla/matmul_wo/device/kernels/dm1_collector.cpp";
-    const std::string compute_collector_kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/deepseek/mla/matmul_wo/device/kernels/compute_collector.cpp";
-
-    KernelDescriptor dm0_kernel{
-        .kernel_source = dm0_kernel_source,
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = dram_cores,
-        .compile_time_args = compile_args,
-        .named_compile_time_args = named_compile_time_args,
-        .defines = kernel_defines,
-        .config = ReaderConfigDescriptor{},
-    };
-
-    KernelDescriptor dm1_kernel{
-        .kernel_source = dm1_kernel_source,
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = dram_cores,
-        .compile_time_args = compile_args,
-        .named_compile_time_args = named_compile_time_args,
-        .defines = kernel_defines,
-        .config = WriterConfigDescriptor{},
-    };
-
-    KernelDescriptor compute_kernel{
-        .kernel_source = compute_kernel_source,
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = dram_cores,
-        .compile_time_args = compile_args,
-        .named_compile_time_args = named_compile_time_args,
-        .defines = kernel_defines,
-        .config =
-            ComputeConfigDescriptor{
-                .math_fidelity = tt::tt_metal::MathFidelity::LoFi,
-                .fp32_dest_acc_en = false,
-                .dst_full_sync_en = false,
-                .bfp8_pack_precise = false,
-                .math_approx_mode = true,
+    // s2c_in is the input's shard, read in place by the compute (never pushed); dm0 is its producer only so the
+    // DFB has one on every DRAM core.
+    KernelSpec dm0_kernel{
+        .unique_id = DM0,
+        .source = kernel_dir + "dm0.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = R2C_W_DFB, .accessor_name = "r2c_w", .endpoint_type = DFBEndpointType::PRODUCER},
+                DFBBinding{
+                    .dfb_spec_name = S2C_IN_DFB, .accessor_name = "s2c_in", .endpoint_type = DFBEndpointType::PRODUCER},
             },
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = W_TENSOR, .accessor_name = "w"}},
+        .compile_time_args = {{"layer_id", operation_attributes.layer_id}},
+        .runtime_arg_schema = {.runtime_arg_names = {"dram_bank_id", "vchannel"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+
+    KernelSpec dm1_kernel{
+        .unique_id = DM1,
+        .source = kernel_dir + "dm1.cpp",
+        .compiler_options =
+            {.defines =
+                 {{"COLLECTOR_CORE_COORDS", ttnn::operations::ccl::common::stringify(collector_core_physical_coords)}}},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = C2W_OUT_DFB,
+                    .accessor_name = "c2w_out",
+                    .endpoint_type = DFBEndpointType::CONSUMER},
+            },
+        .semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = REDUCE_SEM, .accessor_name = "reduce"}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = PARTIALS_TENSOR, .accessor_name = "partials"}},
+        .compile_time_args = {{"num_cores", num_cores}},
+        .runtime_arg_schema = {.runtime_arg_names = {"dram_bank_id", "vchannel"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+
+    // math_approx_mode, no fp32 dest, double-buffered dest, bfp8 pack not precise: the legacy settings.
+    const ComputeHardwareConfig compute_hw{
+        .fpu_math_fidelity = MathFidelity::LoFi,
+        .sfpu_precision_mode = Precision::Approximate,
+        .enable_32_bit_dest = false,
+        .double_buffer_dest = true,
+    };
+
+    KernelSpec compute_kernel{
+        .unique_id = COMPUTE,
+        .source = kernel_dir + "compute.cpp",
+        // A compute kernel's legacy default optimization level is O3; the Metal 2.0 default is O2.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = R2C_W_DFB, .accessor_name = "r2c_w", .endpoint_type = DFBEndpointType::CONSUMER},
+                DFBBinding{
+                    .dfb_spec_name = S2C_IN_DFB, .accessor_name = "s2c_in", .endpoint_type = DFBEndpointType::CONSUMER},
+                DFBBinding{
+                    .dfb_spec_name = C2W_OUT_DFB,
+                    .accessor_name = "c2w_out",
+                    .endpoint_type = DFBEndpointType::PRODUCER},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"dram_bank_id"}},
+        .hw_config = compute_hw,
     };
 
     //-------------------------------------------------------------------------
     // Collector cores - these collect all data and reduce them.
     //-------------------------------------------------------------------------
-    KernelDescriptor dm1_collector_kernel{
-        .kernel_source = dm1_collector_kernel_source,
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = collector_cores,
-        .compile_time_args = compile_args,
-        .named_compile_time_args = named_compile_time_args,
-        .defines = kernel_defines,
-        .config = WriterConfigDescriptor{},
+    // s2c_out is the output's shard, packed by the compute and never popped; dm1_collector is its consumer only so
+    // the DFB has one on every collector.
+    KernelSpec dm1_collector_kernel{
+        .unique_id = DM1_COLLECTOR,
+        .source = kernel_dir + "dm1_collector.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = S2C_IN2_DFB,
+                    .accessor_name = "s2c_in2",
+                    .endpoint_type = DFBEndpointType::PRODUCER},
+                DFBBinding{
+                    .dfb_spec_name = S2C_OUT_DFB,
+                    .accessor_name = "s2c_out",
+                    .endpoint_type = DFBEndpointType::CONSUMER},
+            },
+        .semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = REDUCE_SEM, .accessor_name = "reduce"}},
+        .compile_time_args = {{"num_cores", num_cores}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    KernelDescriptor compute_collector_kernel{
-        .kernel_source = compute_collector_kernel_source,
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = collector_cores,
-        .compile_time_args = compile_args,
-        .named_compile_time_args = named_compile_time_args,
-        .defines = kernel_defines,
-        .config =
-            ComputeConfigDescriptor{
-                .math_fidelity = tt::tt_metal::MathFidelity::LoFi,
-                .fp32_dest_acc_en = false,
-                .dst_full_sync_en = false,
-                .bfp8_pack_precise = false,
-                .math_approx_mode = true,
+    KernelSpec compute_collector_kernel{
+        .unique_id = COMPUTE_COLLECTOR,
+        .source = kernel_dir + "compute_collector.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = S2C_IN2_DFB,
+                    .accessor_name = "s2c_in2",
+                    .endpoint_type = DFBEndpointType::CONSUMER},
+                DFBBinding{
+                    .dfb_spec_name = S2C_OUT_DFB,
+                    .accessor_name = "s2c_out",
+                    .endpoint_type = DFBEndpointType::PRODUCER},
             },
+        .compile_time_args = {{"num_cores", num_cores}},
+        .hw_config = compute_hw,
     };
 
     // Set the runtime arguments for the kernels
+    KernelRunArgs dm0_run_args{.kernel = DM0};
+    KernelRunArgs dm1_run_args{.kernel = DM1};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
     std::vector<uint32_t> vchannels;
     vchannels.reserve(dram_bank2core_coords.size());
     uint32_t dram_bank = 0;
@@ -286,34 +298,37 @@ tt::tt_metal::ProgramDescriptor MatmulWODeviceOperation::create_descriptor(
         }
         vchannels.push_back(vchannel);
 
-        KernelDescriptor::RTArgList runtime_args;
-        runtime_args.reserve(6);
-        runtime_args.push_back(dram_bank);
-        runtime_args.push_back(vchannel);
-        runtime_args.push_back(input_buffer);
-        runtime_args.push_back(weight_buffer);
-        runtime_args.push_back(output_buffer);
-        runtime_args.push_back(partials_buffer);
-        dm0_kernel.emplace_runtime_args(core, runtime_args);
-        dm1_kernel.emplace_runtime_args(core, runtime_args);
-        compute_kernel.emplace_runtime_args(core, runtime_args);
+        AddRuntimeArgsForNode(
+            dm0_run_args.runtime_arg_values, core, {{"dram_bank_id", dram_bank}, {"vchannel", vchannel}});
+        AddRuntimeArgsForNode(
+            dm1_run_args.runtime_arg_values, core, {{"dram_bank_id", dram_bank}, {"vchannel", vchannel}});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"dram_bank_id", dram_bank}});
         dram_bank++;
     }
 
-    uint32_t core_id = 0;
-    for (const auto& core : collector_core_coords) {
-        dm1_collector_kernel.emplace_runtime_args(core, {core_id});
-        compute_collector_kernel.emplace_runtime_args(core, {core_id});
-        core_id++;
-    }
+    spec.kernels.push_back(std::move(dm0_kernel));
+    spec.kernels.push_back(std::move(dm1_kernel));
+    spec.kernels.push_back(std::move(compute_kernel));
+    spec.kernels.push_back(std::move(dm1_collector_kernel));
+    spec.kernels.push_back(std::move(compute_collector_kernel));
+    spec.work_units.push_back(WorkUnitSpec{.name = "dram", .kernels = {DM0, DM1, COMPUTE}, .target_nodes = dram_cores});
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "collector", .kernels = {DM1_COLLECTOR, COMPUTE_COLLECTOR}, .target_nodes = collector_cores});
 
-    program_desc.kernels.reserve(5);
-    program_desc.kernels.push_back(std::move(dm0_kernel));
-    program_desc.kernels.push_back(std::move(dm1_kernel));
-    program_desc.kernels.push_back(std::move(compute_kernel));
-    program_desc.kernels.push_back(std::move(dm1_collector_kernel));
-    program_desc.kernels.push_back(std::move(compute_collector_kernel));
-    return program_desc;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(std::move(dm0_run_args));
+    run_args.kernel_run_args.push_back(std::move(dm1_run_args));
+    run_args.kernel_run_args.push_back(std::move(compute_run_args));
+    run_args.kernel_run_args.push_back(KernelRunArgs{.kernel = DM1_COLLECTOR});
+    run_args.kernel_run_args.push_back(KernelRunArgs{.kernel = COMPUTE_COLLECTOR});
+    run_args.tensor_args = {
+        {INPUT_TENSOR, input_tensor.mesh_tensor()},
+        {W_TENSOR, tensor_args.w_tensor.mesh_tensor()},
+        {OUTPUT_TENSOR, tensor_args.output_tensor.mesh_tensor()},
+        {PARTIALS_TENSOR, partials_tensor.mesh_tensor()},
+    };
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::mla

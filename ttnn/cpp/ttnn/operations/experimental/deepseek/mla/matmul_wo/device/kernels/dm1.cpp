@@ -4,43 +4,26 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "matmul_wo_ring_common.h"
 
 void kernel_main() {
     // Compile time arguments
-    constexpr uint32_t layer_id = get_named_compile_time_arg_val("layer_id");
-    constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
-    constexpr uint32_t reduce_semaphore_id = get_named_compile_time_arg_val("reduce_semaphore_id");
-
-    constexpr auto in_args = TensorAccessorArgs<0>();
-    constexpr auto w_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
-    constexpr auto out_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
-    constexpr auto partials_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    constexpr uint32_t num_cores = get_arg(args::num_cores);
 
     // Run-time arguments
-    uint32_t argidx = 0;
-    const auto dram_bank_id = get_arg_val<uint32_t>(argidx++);
-    const auto vchannel = get_arg_val<uint32_t>(argidx++);
-    const auto in_addr = get_arg_val<uint32_t>(argidx++);
-    const auto w_addr = get_arg_val<uint32_t>(argidx++);
-    const auto out_addr = get_arg_val<uint32_t>(argidx++);
-    const auto partials_addr = get_arg_val<uint32_t>(argidx++);
+    const uint32_t dram_bank_id = get_arg(args::dram_bank_id);
+    const uint32_t vchannel = get_arg(args::vchannel);
 
-    // CBs
-    constexpr auto cb_r2c_w_id = tt::CBIndex::c_0;
-    constexpr auto cb_s2c_in_id = tt::CBIndex::c_1;
-    constexpr auto cb_c2w_out_id = tt::CBIndex::c_2;
-
-    CircularBuffer cb_c2w_out(cb_c2w_out_id);
+    // DFBs
+    DataflowBuffer cb_c2w_out(dfb::c2w_out);
 
     // Tile sizes
-    constexpr uint32_t in_tile_size = get_tile_size(cb_s2c_in_id);
-    constexpr uint32_t w_tile_size = get_tile_size(cb_r2c_w_id);
-    constexpr uint32_t out_tile_size = get_tile_size(cb_c2w_out_id);
+    constexpr uint32_t out_tile_size = get_tile_size(dfb::c2w_out);
 
     // Constants for the kernel
     constexpr uint32_t num_w_tiles_w = matmul_wo_ring::NUM_W_TILES_W;
@@ -56,7 +39,7 @@ void kernel_main() {
     constexpr uint8_t collector_core_coords[num_collectors][2] = COLLECTOR_CORE_COORDS;
 
     // The partials land in collector i's shard of the partials tensor, which backs that collector's c_3
-    const auto partials = TensorAccessor(partials_args, partials_addr);
+    const auto partials = TensorAccessor(tensor::partials);
     const ShardView partials_shards(partials);
 
     constexpr uint32_t collector_dst_stride = num_cores * out_tile_size;
@@ -78,7 +61,7 @@ void kernel_main() {
     // NoC 1 (this writer kernel's noc_index). Each partial tile is a posted write, followed by an increment of
     // that collector's semaphore on the same NoC and VC, so the increment lands after the tile.
     const Noc noc;
-    Semaphore<> reduce_semaphore(reduce_semaphore_id);
+    Semaphore<> reduce_semaphore(sem::reduce);
 
     for (uint32_t iter_id = 0; iter_id < num_iters; ++iter_id) {
         cb_c2w_out.wait_front(num_n_tiles_per_iter);
