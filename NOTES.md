@@ -189,3 +189,29 @@ set-pier, set-woman, t1773). speechbrain in the ecapa venv is 1.1.2 (`speechbrai
 
 Exact next step: measure jobs 243 and 246 (first read on blx04), post one ROWS note per job; then the blx04 kit and
 the 8-forwards arm; then the lists of update 02:37 PST items (2) and (3).
+
+## State 02:50 PST 12-16 (run 7842): first read of jobs 243 and 246 done, ROWS notes posted
+
+First read = ECAPA cosine on the whole clip (no whisper on blx04), `tt-project/t1952/first1952.py`, rows in
+`/home/smarton/fasth3/data/t1952/out/first-r2r3.jsonl` (27 rows; the sound copied to `out/{r2,r3}/voice/`).
+Calibrated: wo-af equals task 1947's vs-af whole-clip rows exactly (0.543 / 0.556 / 0.520). Loud-span values are
+within 0.03 of whole-clip. All arms ran the split (3 small + 2 full, LCM), not the served one pass of 4.
+
+| job | arm | scene and form | sB 42 / 43 / 44 | sA (wrong voice) | by the line |
+|---|---|---|---|---|---|
+| 243 | st | streamer, as served split | 0.100 / 0.016 / 0.047 | 0.103 / 0.130 / 0.080 | lost (baseline) |
+| 243 | st2 | streamer, voice repeated (1.5x rows) | 0.077 / 0.070 / 0.076 | 0.081 / 0.117 / 0.075 | miss |
+| 243 | sn | streamer, own-length encode | 0.102 / 0.026 / 0.066 | 0.106 / 0.104 / 0.056 | miss |
+| 243 | sd-af | woman pictures + streamer line, person, room | 0.023 / 0.142 / 0.087 | 0.119 / 0.114 / 0.116 | lost (baseline) |
+| 243 | sd2-af | same, voice repeated | 0.047 / 0.081 / 0.152 | 0.117 / 0.139 / 0.160 | miss |
+| 246 | sdn-af | same, own-length encode | 0.046 / 0.064 / 0.136 | 0.103 / 0.135 / 0.141 | miss |
+| 243 | wo-af | plain woman, as served split | 0.543 / 0.556 / 0.520 (mean 0.540) | 0.086 / -0.011 / 0.099 | guard baseline |
+| 243 | wo2-af | plain woman, voice repeated | 0.466 / 0.462 / 0.557 (mean 0.495) | 0.051 / 0.021 / 0.042 | guard kept (-0.045) |
+| 246 | won-af | plain woman, own-length encode | 0.536 / 0.529 / 0.495 (mean 0.520) | 0.097 / -0.032 / 0.079 | guard kept (-0.020) |
+
+Sound: clip share 0.0 everywhere; loudness -19.7 to -24.0 dBFS. Seconds a clip (timed seeds 43, 44): 8.6-9.7 in
+every arm. Word errors and picture rows not read (whisper only on yyz2-c31u02 from 04:30 PST).
+
+Left: (1) 8 forwards against 4 on the lost scenes unless a record answers it; (2) speed defaults list against the
+card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (3) the ref2va file's job on blx04
+(kit not written; rule of message id 6516); (4) full measure on yyz2-c31u02 from 04:30 PST.
