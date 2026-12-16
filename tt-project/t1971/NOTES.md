@@ -122,3 +122,16 @@ Why a text stream clip gets one pass of 4 today:
 Answer (3), keys for text on 3 + 1: see the rule section above (the `ts31` keys), `num_inference_steps=4`; in
 serving it is the `kind == "image"` condition of `stream_two_pass_job` plus the `LOWRES_OFF_CELLS` entry for
 (ErosMax, t2v, 4-10 s, 4) that keep text off it. Nothing is turned on by us; no note to sulphur.
+
+### For the final hand-off (keep)
+
+- Follow-ups to name: a default-on landing per passing LCM cell (each alone); voice forms after the fix of the
+  voice bug (order o954: voice forms stay out here, task 1966's jobs go first on blx04); the mismatch that tip
+  policy.py:261-272 lists the start-picture 4 + 3 LCM 10 s cell as text-only while serving sends
+  PROMPT_KEYFRAMES=1 for it (the kit follows serving); no Euler device-step task (the Euler step is on the device).
+- Order o1033 changed: job 1 got the text stream pair (cells tsp4, ts31; recipe p4 in drive1971.py), quality 'fast'
+  (ef10) moved to job 2, fl10's second round became cell fl10b (try 2 of job 1).
+- Outside writes: /home/smarton/fasth3/data/t1971 (ledger #11066); later the sheet folders
+  /home/smarton/fasth3/private/t1971-text-stream/ and /home/smarton/fasth3/private/lcm-device-step-cells/.
+- result.json `message` goes to the user's chat verbatim: per-form recipe table, whether the 8.0 s rows were on a
+  served recipe (no: the 3 + 2 LCM test split), seconds of the served recipes, per-cell table, text stream answer.
