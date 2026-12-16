@@ -923,7 +923,7 @@ def test_the_request_noise_is_drawn_on_the_host_while_the_prompt_is_encoded(monk
     frames, voice_rows = form.count("first") + form.count("last"), 0
     if form.startswith("voice"):
         monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
-        _encoded, (lowres, _full, _refine), _draws = _voice_request(monkeypatch, asked, ("first", "last"), seed=5)
+        _encoded, (lowres, _full, _refine), _draws = _voice_request(monkeypatch, _asks(2, 2), ("first", "last"), seed=5)
         voice_rows = len(VOICE_ROWS)
     else:
         _encoded, (lowres, _full), _draws = _frame_request(
@@ -931,7 +931,9 @@ def test_the_request_noise_is_drawn_on_the_host_while_the_prompt_is_encoded(monk
         )
 
     assert waited == [True]
-    assert len(threads) == 2 and threading.current_thread() not in threads
+    # The request's two draws, on the one thread (a refine pass's own draw comes after them, on its thread).
+    assert [thread.name for thread in threads[:2]] == ["h3_request_noise_0"] * 2
+    assert threading.current_thread() not in threads
     _condition, video, audio = draw(
         torch.Generator().manual_seed(5),
         condition_latent_shapes=((1, 48, 84),) * frames,
