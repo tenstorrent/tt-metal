@@ -313,7 +313,7 @@ double output_ulp(tt::DataFormat format, double value) {
 // Smallest normal magnitude of the output format. The device flushes a subnormal result to zero.
 double smallest_normal(tt::DataFormat format) {
     if (format == tt::DataFormat::Float16) {
-        return std::ldexp(1.0, -14);
+        return 0x1p-14;
     }
     if (format == tt::DataFormat::Float16_b || format == tt::DataFormat::Float32) {
         return std::numeric_limits<float>::min();
