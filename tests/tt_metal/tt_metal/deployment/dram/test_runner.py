@@ -52,7 +52,9 @@ def table(title: str, headers: list[str], rows: list[list], *, color_status: boo
     all_rows = [headers] + rows_str
     widths = [max(len(row[i]) for row in all_rows) for i in range(len(headers))]
     status_colors = (
-        {"PASS": "\033[32m", "OK": "\033[32m", "FAIL": "\033[31m", "FAILED": "\033[31m"} if color_status else {}
+        {"PASS": "\033[32m", "OK": "\033[32m", "FAIL": "\033[31m", "FAILED": "\033[31m"}
+        if color_status and not os.getenv("NO_COLOR")
+        else {}
     )
 
     sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
