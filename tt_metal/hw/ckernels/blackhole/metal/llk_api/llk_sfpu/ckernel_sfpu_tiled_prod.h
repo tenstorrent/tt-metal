@@ -44,9 +44,9 @@ static_assert(
     "calculate_tiled_prod: the recording, the replays and the tail must store every element once");
 
 inline void tiled_prod_init() {
-    // ADDR_MOD_6: dest += SFP_DESTREG_STRIDE, one SFPU row (main's ADDR_MOD_6 invariant). The SFPSTOREs of
-    // calculate_tiled_prod name it directly (Blackhole has no addr_mod base) so each store advances the Dest
-    // counter; its SFPLOADs keep ADDR_MOD_7 (no increment).
+    // ADDR_MOD_6: dest += SFP_DESTREG_STRIDE, one SFPU row. The SFPSTOREs of calculate_tiled_prod name it
+    // directly (Blackhole has no addr_mod base) so each store advances the Dest counter; its SFPLOADs keep
+    // ADDR_MOD_7 (no increment). Other ops program ADDR_MOD_6 for themselves, so this init must run after them.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
     // The product's 1.0 seed, read by the first SFPMUL (see calculate_tiled_prod).
     vConstFloatPrgm0 = 1.0f;
@@ -64,7 +64,7 @@ inline void tiled_prod_init() {
  * in a register from face to face, so every store lands inside the tile being processed; a
  * per-face call with a ninth, carry-over store would write the first rows of the next Dest tile,
  * which belongs to another tile of the batch or to the packer's half.
- * @note Call @ref tiled_prod_init after any other SFPU init: the stores advance Dest through
+ * @note Call @ref tiled_prod_init after any other op's init, FPU inits included: the stores advance Dest through
  * ADDR_MOD_6, the first multiply reads 1.0 from vConstFloatPrgm0, and the body overwrites replay
  * slots [0, TILED_PROD_REPLAY_LEN).
  */
@@ -78,9 +78,9 @@ inline void calculate_tiled_prod() {
         "calculate_tiled_prod: ITERATIONS steps of SFP_DESTREG_STRIDE Dest rows must cover one face");
     constexpr int STEPS = static_cast<int>(TILE_NUM_FACES) * ITERATIONS;  // 32 elements per lane
     static_assert(STEPS == TILED_PROD_STEPS, "calculate_tiled_prod: one call covers one tile");
-    // Per element the chain is LOAD the next v ; STORE the product ; MUL (product *= v). The load
-    // sits in the MUL -> STORE latency slot of the previous element, so sfpi needs no SFPNOP except
-    // before the last store, and the store advances the Dest counter (ADDR_MOD_6, see
+    // Per element the chain is LOAD the next v ; STORE the product ; MUL (product *= v). Blackhole stalls
+    // an SFPU instruction that reads the previous SFPMUL's result, so no SFPNOP is needed (the tail's MUL
+    // is followed directly by its STORE), and the store advances the Dest counter (ADDR_MOD_6, see
     // tiled_prod_init) instead of a TTINCRWC. Two elements of that body are recorded once and
     // replayed; the product is their only carried value, and sfpi multiplies it in place, so each
     // replay picks it up where the previous one left it.
@@ -93,19 +93,20 @@ inline void calculate_tiled_prod() {
     // sfpi records repeated instruction sequences into the replay buffer on its own and treats
     // lltt::record as one more instruction, so with back-to-back calls (an unrolled tile loop) it
     // can record a window that contains this kernel's record and nest one recording in another,
-    // which hangs the core. The empty asm statements (no instruction is emitted) keep its windows
-    // out of the head, the recorded body and the tail.
+    // which hangs the core. The empty asm statements (no instruction is emitted) fence the call's head
+    // from the recording and its tail from whatever follows, so no sfpi window spans two calls.
     asm volatile("" ::: "memory");
     vFloat v = dst_reg[0];
     vFloat result = vConstFloatPrgm0 * v;
     asm volatile("" ::: "memory");
-    lltt::record<lltt::Exec>(TILED_PROD_REPLAY_SLOT, TILED_PROD_REPLAY_LEN);
+    load_replay_buf<Exec>(TILED_PROD_REPLAY_SLOT, TILED_PROD_REPLAY_LEN, [&v, &result] {
 #pragma GCC unroll TILED_PROD_ELEMENTS_PER_REPLAY
-    for (int k = 0; k < TILED_PROD_ELEMENTS_PER_REPLAY; k++) {
-        v = dst_reg[1];
-        dst_reg[0].mode(ADDR_MOD_6) = result;
-        result *= v;
-    }
+        for (int k = 0; k < TILED_PROD_ELEMENTS_PER_REPLAY; k++) {
+            v = dst_reg[1];
+            dst_reg[0].mode(ADDR_MOD_6) = result;
+            result *= v;
+        }
+    });
     // The replays store the elements between the recording's and the tail's (TILED_PROD_TAIL_STORES).
 #pragma GCC unroll TILED_PROD_REPLAYS
     for (int i = 0; i < TILED_PROD_REPLAYS; i++) {
