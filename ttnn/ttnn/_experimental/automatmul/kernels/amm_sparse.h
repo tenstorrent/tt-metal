@@ -111,6 +111,17 @@ inline uint32_t index_items(uint32_t k, uint32_t g, uint32_t G, volatile uint16_
     return n;
 }
 
+// A compact output of `cap` slots (ttnn's nnz with a [1, nnz, M, N] output): group g's item j goes to slot g + j G, so
+// only its first ceil((cap - g) / G) items have a slot. A mask with more active entries than nnz (tt-metal hangs then)
+// writes nothing out of bounds here: the extra items are dropped (the in0 sender and the in1 reader-writer agree).
+inline uint32_t cap_items(uint32_t n, uint32_t g, uint32_t G, uint32_t cap) {
+    uint32_t m = 0;
+    for (uint32_t s = g; s < cap && m < n; s += G) {
+        ++m;
+    }
+    return m;
+}
+
 // An item's operands. D0: E (b-sparse) or 1; E: experts; idx: the index row (indexed mode) or nullptr; a_sparse: the
 // activation has one batch per slot (indexed a-sparse) rather than one shared row block (indexed b-sparse).
 struct Item {

@@ -62,5 +62,6 @@ Tensor automatmul_native_launch(
     const ttnn::experimental::prim::automatmul::NativeLaunch& launch,
     const std::optional<Tensor>& w2 = std::nullopt,
     const std::optional<Tensor>& hidden = std::nullopt,
-    const std::optional<Tensor>& bias = std::nullopt);
+    const std::optional<Tensor>& bias = std::nullopt,
+    const std::optional<Tensor>& sparsity = std::nullopt);  // NWT R1: sparse_matmul's mask / index row
 }  // namespace ttnn::prim

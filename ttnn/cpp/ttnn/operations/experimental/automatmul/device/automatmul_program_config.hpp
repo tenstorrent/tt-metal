@@ -39,6 +39,27 @@ struct AutomatmulBandsProgramConfig {
     auto attribute_values() const { return std::forward_as_tuple(P, cs, ks, tile_h, swap, act, compact, l1b_kb); }
 };
 
+// NWT R1 (DESIGN.md 2.43 R1): sparse_matmul on the batched mode's program shape (Automatmul2DChunk::sparse). The item
+// space of kernels/amm_sparse.h: T items over the mask's pages (pages rows of E bf16 entries; b-sparse: t = ab E + e,
+// in0 batch t / D0 with D0 = E; a-sparse / both: D0 = 1), or k slots of an index row (indexed: expert ids[j]).
+struct AutomatmulSparse {
+    uint32_t T = 0;           // items (mask entries, or k)
+    uint32_t E = 1;           // entries per mask row (the weight's experts in mask mode)
+    uint32_t D0 = 1;          // E (b-sparse: the activation row block shared by the experts) or 1
+    uint32_t pages = 1;       // mask rows (1: the index row)
+    uint32_t page_bytes = 0;  // bytes of a mask row / the index row
+    uint32_t k = 0;           // indexed: ids (0: mask mode)
+    bool a_sparse = false;    // indexed: one activation batch per slot (else the one shared row block)
+    bool zero_fill = false;   // an expanded output: the inactive slots written as zeros
+    uint32_t cap = 0;         // a compact output [1, nnz, M, N]: nnz slots, item j of group g at slot g + j G
+
+    static constexpr auto attribute_names =
+        std::forward_as_tuple("T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap");
+    auto attribute_values() const {
+        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap);
+    }
+};
+
 // One program of a 2D multicast call (_mm2d.program_2d; tt-metal's MatmulMultiCoreReuseMultiCastProgramConfig program
 // reading the weight from the strip layout). A call runs its chunks as consecutive programs into one output.
 struct Automatmul2DChunk {
@@ -57,14 +78,15 @@ struct Automatmul2DChunk {
     uint32_t nobw = 1;          // ... of pcn columns along N (PF, AMM_NOBW)
     uint32_t bq = 0;            // NAT round 3: the batched mode: batches per core (0: not batched)
     uint32_t bg = 1;            // ... batch groups (cores: Nt / pcn columns x bg groups)
+    std::optional<AutomatmulSparse> sparse;  // NWT R1: sparse_matmul (bq: the most items a group can get)
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "Mt", "Nt", "mt0", "nt0", "ibw", "sub_h", "sub_w", "rem", "pcm", "pcn", "l1acc", "read_ahead", "cb_budget",
-        "in0_amm", "tr", "nob", "nobw", "bq", "bg");
+        "in0_amm", "tr", "nob", "nobw", "bq", "bg", "sparse");
     auto attribute_values() const {
         return std::forward_as_tuple(
             Mt, Nt, mt0, nt0, ibw, sub_h, sub_w, rem, pcm, pcn, l1acc, read_ahead, cb_budget, in0_amm, tr, nob, nobw,
-            bq, bg);
+            bq, bg, sparse);
     }
 };
 

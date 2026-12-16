@@ -62,6 +62,21 @@ Tensor automatmul_matmul(
     const std::optional<Tensor>& bias,
     bool transpose_a,
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt);  // NAT-4
+// NWT R1: ttnn.sparse_matmul's semantics (native_matmul.hpp sparse_matmul)
+Tensor automatmul_sparse_matmul(
+    const Tensor& a,
+    const Tensor& b,
+    const AutomatmulLayout& layout,
+    const std::optional<Tensor>& sparsity,
+    const std::optional<Tensor>& indices,
+    std::optional<uint32_t> nnz,
+    bool is_input_a_sparse,
+    bool is_input_b_sparse,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::string& kernel_dir,
+    bool arg_tables);
 Tensor automatmul_mlp_call(
     const Tensor& a,
     const Tensor& w_gu,
