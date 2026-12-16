@@ -404,14 +404,48 @@ __attribute__((noinline)) void init_receive_relay_target(const InterDomainReceiv
     t.free_slots = 0;
 }
 
-// Whether a packet off an inter-domain router's link (its VC2 channel) claims more than a slot holds. Its copy would
-// read past its slot and overrun the slot it is copied into (a downstream router's, or the owner's relay ring), so it
-// is dropped: not forwarded, relayed or delivered, its slot retired and credited as any other. The owner's receive
-// relay is not tested again: the aux router that fills it already was.
+// Whether a scatter write in the slot at `slot_addr` would make local delivery (deliver) index past its addresses or
+// chunk sizes, or read past its `payload_size` bytes of payload: a chunk count outside 2 to 4, a last chunk that is a
+// no-op or a semaphore increment whose value would lie past the chunk sizes (a fourth chunk), or chunks before the last
+// (each a write of its chunk size) longer than the payload. Out of line: scatter writes only.
+inline __attribute__((noinline)) bool scatter_out_of_bounds(uint32_t slot_addr, uint32_t payload_size) {
+    using namespace tt::tt_fabric;
+    const auto& scatter =
+        reinterpret_cast<tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr)->command_fields.unicast_scatter_write;
+    const uint32_t chunks = scatter.chunk_count;
+    if (chunks - NOC_SCATTER_WRITE_MIN_CHUNKS > NOC_SCATTER_WRITE_MAX_CHUNKS - NOC_SCATTER_WRITE_MIN_CHUNKS) {
+        return true;
+    }
+    const uint32_t last =
+        (scatter.chunk_encoding >> ((chunks - 1) * NOC_SCATTER_CHUNK_ENCODING_BITS)) & NOC_SCATTER_CHUNK_ENCODING_MASK;
+    if (last == CHUNK_ENCODING_NOP ||
+        (last != CHUNK_ENCODING_UNICAST_WRITE && chunks == NOC_SCATTER_WRITE_MAX_CHUNKS)) {
+        return true;
+    }
+    uint32_t written = 0;
+    for (uint32_t c = 0; c + 1 < chunks; c++) {
+        written += scatter.chunk_size[c];
+    }
+    return written > payload_size;
+}
+
+// Whether a packet off an inter-domain router's link (its VC2 channel), in the slot at `slot_addr`, is one local
+// delivery cannot carry out within its slot: a payload longer than a slot holds (its copy would read past its slot and
+// overrun the slot it is copied into, a downstream router's or the owner's relay ring), a send type past the unicast
+// writes, atomic increments and scatter write that 2D delivery handles, or a scatter write out of bounds
+// (scatter_out_of_bounds). It is dropped: not forwarded, relayed or delivered, its slot retired and credited as any
+// other. The owner's receive relay is not tested again: the aux router that fills it already was.
 template <size_t VC>
-FORCE_INLINE bool oversized(uint32_t payload_size_bytes) {
+FORCE_INLINE bool malformed(uint32_t payload_size_bytes, tt::tt_fabric::NocSendType type, uint32_t slot_addr) {
     if constexpr (is_inter_domain_router && VC == 2) {
-        return payload_size_bytes > buffer_slot::max_payload_size_bytes;
+        if (payload_size_bytes > buffer_slot::max_payload_size_bytes) {
+            return true;
+        }
+        if (type >= tt::tt_fabric::NocSendType::NOC_UNICAST_SCATTER_WRITE) {
+            return type != tt::tt_fabric::NocSendType::NOC_UNICAST_SCATTER_WRITE ||
+                   scatter_out_of_bounds(slot_addr, payload_size_bytes);
+        }
+        return false;
     } else {
         return false;
     }
@@ -483,7 +517,7 @@ FORCE_INLINE bool handle(
     uint32_t header_word,
     uint32_t route_word) {
     const auto packet = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word);
-    if (oversized<VC>(packet.payload_size_bytes)) {
+    if (malformed<VC>(packet.payload_size_bytes, packet.noc_send_type, progress.next_slot_addr)) {
         retire<VC>(progress, sources, source_channel(packet.src_ch_id));
         return true;
     }

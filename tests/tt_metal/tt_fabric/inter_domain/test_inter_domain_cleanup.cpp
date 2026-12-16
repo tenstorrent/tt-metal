@@ -94,6 +94,7 @@ struct Requests {
     bool every_chip = false;    // every chip sends, the exit chip on the worker channel, in one workload
     bool progress = false;      // each sender counts the packets it published (Domain::published_when_still)
     bool hold = false;          // each sender holds between requests and before its close (Domain::held, release)
+    uint32_t malformed = 0;     // every data packet one the peer drops: the sender kernel's MALFORMED
 };
 
 class Domain {
@@ -472,7 +473,7 @@ public:
                 DataMovementConfig{
                     .processor = DataMovementProcessor::RISCV_0,
                     .noc = NOC::RISCV_0_default,
-                    .defines = {{"FABRIC_2D", "1"}}});
+                    .defines = {{"FABRIC_2D", "1"}, {"MALFORMED", std::to_string(requests.malformed)}}});
             std::vector<uint32_t> args = {
                 base + kSrcOffset,
                 base + kHeaderOffset,
@@ -1287,6 +1288,36 @@ TEST(InterDomainCleanup, PeerDropsALandingOutsideTheDomain) {
         EXPECT_EQ(get_inter_domain_control(d.ports[cable]).state, InterDomainState::SERVICE_TRAFFIC);
         sent = d.start_senders(cable, 1, true);
         EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "traffic after the dropped batch never finished";
+    }
+    d.step("resent");
+    landed = d.landed_at_failed("relanded", 1);
+    if (!d.is_failed()) {
+        EXPECT_EQ(landed, sent);
+    }
+    d.done(cables);
+}
+
+// The peer's receiver drops a packet whose send type its delivery does not handle and a scatter write whose first
+// chunk is longer than its payload, their slots still credited back; later traffic lands.
+TEST(InterDomainCleanup, PeerDropsAMalformedPacket) {
+    START_OR_SKIP(d);
+    const auto cables = d.connect(1);
+    const size_t cable = cables.front();
+    uint32_t sent = 0;
+    if (!d.is_failed()) {
+        for (uint32_t malformed : {1u, 2u}) {
+            d.start_senders(cable, 0, true, {.malformed = malformed});
+            EXPECT_TRUE(d.finished_within(kFinishDeadline))
+                << "malformed " << malformed << ": the dropped packets' slots were never credited";
+        }
+    }
+    d.step("sent");
+    uint32_t landed = d.landed_at_failed("landed", 0);
+    if (!d.is_failed()) {
+        EXPECT_EQ(landed, 0u) << "a malformed packet landed";
+        EXPECT_EQ(get_inter_domain_control(d.ports[cable]).state, InterDomainState::SERVICE_TRAFFIC);
+        sent = d.start_senders(cable, 1, true);
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "traffic after the dropped batches never finished";
     }
     d.step("resent");
     landed = d.landed_at_failed("relanded", 1);
