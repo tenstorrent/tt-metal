@@ -47,3 +47,8 @@
 - Job 974 (o-1213 6f-af,1p-af) was queued before the fix; it reads the fixed script when it starts.
 - chain-c (detached) resends s-served 1p-af after chain-b2 ends.
 - Next: read both jobs' clips, copy audio-*.npy to c31u02, run scripts/run1946m.sh, post ROWS notes, sulphur note, rows page, box-hours, result.json.
+
+## 00:45 PST 12-16 (run 7806)
+- Sulphur scorer reply sent (note b5fb42fa4935b0b6; 'ROWS sulphur' line written). Disk of c21u08 done earlier (214 G free, ledger 10923 closed).
+- Live: broker job 974 (o-1213 6f-af,1p-af) queued behind sulphur's job 973; chain-b2 waits on it; chain-c (served 1p-af resend, fixed PYTHONPATH) starts after chain-b2 ends (state/runs/7799/t1946-chain-b2.rc).
+- Next: after each job read out/<label>/voice, copy audio-*.npy to c31u02 clips/e1946<x>/wav, scripts/run1946m.sh, ROWS + sulphur notes, rows page, box-hours, result.json.
