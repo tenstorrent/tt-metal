@@ -14,9 +14,25 @@ from pathlib import Path
 import ttnn
 
 
+def local_ranges(mesh):
+    """The fast-dispatch wait dereferences every coordinate in the event.
+
+    The local bounding box can contain holes. In that case record one range
+    per local chip. Every range remains on the original command queue.
+    """
+    view = mesh.get_view()
+    box = view.get_local_mesh_coord_range()
+    if all(view.is_local(p) for p in box):
+        return (box,)
+    ranges = tuple(ttnn.MeshCoordinateRange(p, p) for p in box if view.is_local(p))
+    assert ranges
+    return ranges
+
+
 class Clock:
     def __init__(self, mesh):
         self.mesh = mesh
+        self.ranges = local_ranges(mesh)
         self.rows = []
         self.gc_events = []
         self.epoch = time.time_ns() - time.perf_counter_ns()
@@ -28,15 +44,19 @@ class Clock:
     def mark(self, label):
         self.row[label] = (time.perf_counter_ns(), time.thread_time_ns())
 
+    def record(self):
+        return tuple(ttnn.record_event(self.mesh, device_range=box) for box in self.ranges)
+
     def mark_post(self):
         self.row = {}
         self.mark("loop")
-        self.event = ttnn.record_event(self.mesh)
+        self.events = self.record()
         self.mark("posted")
 
     def wait_post(self):
         self.mark("wait")
-        ttnn.event_synchronize(self.event)
+        for event in self.events:
+            ttnn.event_synchronize(event)
         self.mark("post")
 
     def mark_recv(self):
@@ -44,7 +64,8 @@ class Clock:
 
     def wait_free(self):
         self.mark("reclaim")
-        ttnn.event_synchronize(ttnn.record_event(self.mesh))
+        for event in self.record():
+            ttnn.event_synchronize(event)
         self.mark("free")
 
     def log(self, rank, c, meta=None):
@@ -65,6 +86,7 @@ class Clock:
                         host=socket.gethostname(),
                         epoch=self.epoch,
                         end_epoch=end_epoch,
+                        ranges=[repr(box) for box in self.ranges],
                         rows=self.rows,
                         gc=self.gc_events,
                     )
