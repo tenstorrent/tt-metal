@@ -40,6 +40,11 @@ void kernel_main() {
     noc_inline_dw_write(get_noc_addr(scratch), 0x8610 + trip);
 #endif
     noc_async_write_barrier();
+#elif defined(ERRATA_AIHWE_6651_2605_IDMA_ACCUM)
+    // Compile-only: the test builds this kernel and never runs it.
+    if (trip) {
+        overlay::idma_l1_atomic_accum_cmdbuf<overlay::CMDBUF_0>(scratch, scratch + 256, 64);
+    }
 #else
 #error "watcher_quasar_errata.cpp: no ERRATA_* define selected"
 #endif

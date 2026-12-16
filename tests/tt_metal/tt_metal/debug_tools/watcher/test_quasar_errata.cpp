@@ -188,3 +188,29 @@ TEST_F(MeshWatcherFixture, QuasarInlineMulticastRefusedAtCompileAihwe8610) {
         EXPECT_NE(std::string(e.what()).find("is not supported on Quasar"), std::string::npos) << e.what();
     }
 }
+
+// AIHWE-6651, AIHWE-2605: the iDMA accumulate helper has no caller. Its guards (it runs alone on the iDMA path, and
+// only the accumulate operation is allowed) sit in templates, which the compiler checks only when a kernel uses them.
+// Checks that a kernel that calls the helper builds. Compile-only: the kernel is never run.
+TEST_F(MeshWatcherFixture, QuasarIdmaAccumulateHelperBuildsAihwe6651Aihwe2605) {
+    if (!is_quasar()) {
+        GTEST_SKIP() << "Quasar-only check";
+    }
+    const auto& mesh_device = this->devices_[0];
+    const KernelSpecName kernel{"errata"};
+    KernelSpec spec{
+        .unique_id = kernel,
+        .source = kErrataKernel,
+        .num_threads = 1,
+        .compiler_options = {.defines = {{"ERRATA_AIHWE_6651_2605_IDMA_ACCUM", "1"}}},
+        .runtime_arg_schema = {.runtime_arg_names = {"trip", "scratch"}},
+        .hw_config = DataMovementHardwareConfig{},
+    };
+    ProgramSpec program_spec{
+        .name = "idma_accumulate_helper",
+        .kernels = {spec},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {kernel}, .target_nodes = NodeCoord{CoreCoord{0, 0}}}},
+    };
+    Program program(*mesh_device, program_spec);
+    EXPECT_NO_THROW(program.impl().compile(mesh_device->impl().get_devices()[0]));
+}
