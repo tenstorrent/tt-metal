@@ -194,11 +194,13 @@ namespace {
 // The compute kernel in MakeMinimalValidProgramSpec consumes "dfb_0".
 constexpr const char* kComputeKernel = "compute_kernel";
 
-ProgramSpec SpecWithCompute2xx(std::optional<ComputeHardwareConfig::Compute2XXConfig> cfg) {
+// Copies rather than moves: the assignment is in a loop, so moving would hand a
+// moved-from value to a second compute kernel.
+ProgramSpec SpecWithCompute2xx(const std::optional<ComputeHardwareConfig::Compute2XXConfig>& cfg) {
     ProgramSpec spec = MakeMinimalValidProgramSpec();
     for (auto& kernel : spec.kernels) {
         if (kernel.is_compute_kernel()) {
-            std::get<ComputeHardwareConfig>(kernel.hw_config).config_2xx = std::move(cfg);
+            std::get<ComputeHardwareConfig>(kernel.hw_config).config_2xx = cfg;
         }
     }
     return spec;
