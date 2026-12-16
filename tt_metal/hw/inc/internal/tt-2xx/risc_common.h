@@ -261,7 +261,8 @@ inline __attribute__((always_inline)) void invalidate_l1_icache() { __asm__ __vo
 // See overlay_addresses.h for register definitions and geometry.
 
 // Invalidate a single 64B cache line: written back to TL1 first if it is dirty, then dropped from L2 and every
-// core's L1 D$, so the next read comes from TL1.
+// core's L1 D$, so the next read comes from TL1. A dirty line is written back whole, over anything the NoC or host
+// wrote to the same line meanwhile, so callers must flush before handing a region to the NoC or host.
 inline __attribute__((always_inline)) void invalidate_l2_cache_line(uintptr_t addr) {
     __asm__ __volatile__("fence" ::: "memory");
     volatile uint64_t* inv_reg = (volatile uint64_t*)L2_INVALIDATE_ADDR;
