@@ -1001,7 +1001,7 @@ def test_the_text_rung_73728_serves_only_the_10_s_request_it_was_measured_on(mon
     assert rungs(9, (2878, 2879, 3008)) == [71168, 76800, 76800]
 
 
-def test_flash_uploads_a_short_reference_at_its_short_rows():
+def test_flash_uploads_a_short_reference_at_its_short_rows(monkeypatch):
     short, cap = object(), object()
     fake = SimpleNamespace(
         _tt_cond_video=cap,
@@ -1017,7 +1017,9 @@ def test_flash_uploads_a_short_reference_at_its_short_rows():
     assert pick(8193, 149632) == (cap, 149632)  # a video-clip reference
     assert pick(2016, 2112) == (cap, 2112)  # the plain twin: its cap is below the short rows
     fake.condition_video_short_rows = pm.MiniMaxH3Pipeline.condition_video_short_rows
-    assert pick(2016, 149632) == (cap, 149632)  # every other model
+    assert pick(2016, 149632) == (short, 8192)  # every other model
+    monkeypatch.setenv(pm._CONDITION_SHORT_ENV, "0")
+    assert pick(2016, 149632) == (cap, 149632)  # the off switch
 
 
 def test_a_short_condition_stream_keeps_its_caps_rows_in_the_source_table(monkeypatch):

@@ -263,6 +263,7 @@ _PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"
 #: two keyframes.
 _PROMPT_REUSE_KEPT = 4
 _KEYFRAME_REUSE_ENV = "MINIMAX_H3_KEYFRAME_REUSE"
+_CONDITION_SHORT_ENV = "MINIMAX_H3_CONDITION_SHORT_ROWS"  # =0: every request uploads its cap's condition rows
 #: Keyframe sets a pipeline keeps the VAE rows of, for a request that sends the same pictures again.
 _KEYFRAME_REUSE_KEPT = 4
 #: A refine pass draws its fresh noise at the request's seed plus this, clear of the first pass's draws.
@@ -1020,8 +1021,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     _audio_encoder_t_sharded: bool | None = None  # the split `_build_audio_encoder` gave `_audio_encoder`
     #: Rows of a second, shorter condition-video upload buffer; None: the cap's alone. A request whose condition
     #: rows fit sends and projects these rows instead of the cap's. The source-table rows from the stream's end to
-    #: the cap are never read (`_assembly_indices`), so the result is the same.
-    condition_video_short_rows: int | None = None
+    #: the cap are never read (`_assembly_indices`), so the result is the same. Start + last + six sheet pictures
+    #: (1008 rows each on 1344x768) fit; a longer reference takes the cap's rows.
+    condition_video_short_rows: int | None = 8192
 
     def __init__(
         self,
@@ -2400,6 +2402,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     def _condition_video_buffer(self, num_cond: int, cap: int) -> tuple[StateTensor, int]:
         """The upload buffer of a request's condition-video rows and its row count."""
         short = self.condition_video_short_rows
+        if os.environ.get(_CONDITION_SHORT_ENV, "1").strip() == "0":
+            short = None
         if short is not None and num_cond <= short < cap:
             return self._tt_cond_video_short, short
         return self._tt_cond_video, cap

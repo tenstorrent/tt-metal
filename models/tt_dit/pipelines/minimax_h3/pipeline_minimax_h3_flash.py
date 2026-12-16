@@ -279,8 +279,6 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _all_dense = False  # whether the request at hand has `FLASH_DENSE_FORWARDS` forwards, set by `__call__`
     _text_job = False  # whether the request at hand has no picture and no reference, set by `__call__`
     _sheet_job = False  # whether it has a picture reference that is no start or last picture, set by `__call__`
-    # Start + last + six sheet pictures (1008 rows each on 1344x768) fit; a longer reference takes the cap's rows.
-    condition_video_short_rows = 8192
     # A reference voice gets the rows of an encode at its own length, as the authors' code gives them: the zeros of
     # the fixed 604 hops change its last rows. On the device it still runs at that one length (encoder `pad_samples`).
     _reference_audio_pad_to_max_duration = False
