@@ -109,6 +109,8 @@ def post(mon, rank):
     final = scheduler_stats()
     leg = "drisc" if os.getenv("MOE_FLAT_DRISC_GU") == "1" else "ordinary"
     epoch = time.time_ns() - clock()
+    from models.demos.common.prefill.runners.sc4_programs import save
+    save(mon, samples, rank, leg, epoch)
     first = max(int(a[0, 0]) for a in samples.values())
     last = min(int(a[-1, 0]) for a in samples.values())
     # Round to the host's millisecond boundary so timestamps are shared across ranks.

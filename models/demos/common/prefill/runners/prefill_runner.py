@@ -2171,7 +2171,10 @@ def _serve_request(
             if n_warm:
                 logger.info(f"[migration] drained {n_warm} D2H warm-up ack records from the trace capture")
             layer_ack_service.start()
-        monitor.start(105,chips=16//layout.hosts_per_stage[stage],parallel=1,period_ns=200000)
+        from models.demos.common.prefill.runners.sc4_programs import start
+        local_chips = 16 // layout.hosts_per_stage[stage]
+        period = start(monitor,stage,FORWARD_CHUNKS,local_chips,ADAPTER.name)
+        monitor.start(105,chips=local_chips,parallel=1,period_ns=period)
 
     if rank == master_rank and os.environ.get(model_descriptor.PATH_ENV):
         _write_model_descriptor(service_id, ack_shm_name)
@@ -2212,6 +2215,7 @@ def _serve_request(
             recv_handoff=recv_handoff,
             hang_detector=hang_detector,
         )
+        monitor.clean_end = True
         if output_check.enabled() and runtime.config.is_last_rank:
             kv = kv_caches.kvpe
             num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users

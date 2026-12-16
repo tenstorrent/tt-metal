@@ -1425,7 +1425,7 @@
   team: models
   budget_type: demo
   sp_config: sc1
-- name: (GLM-5.3) packed RING RING SC4 CMD_STREAM and ordinary stack clock comparison
+- name: (GLM-5.3) in-pipeline program counters, CMD_STREAM and ordinary SC4 RING RING
   cmd: |
     set -euo pipefail
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
@@ -1456,6 +1456,7 @@
   - glm53_trace
   - glm_packed
   - glm53_sc4_perf
+  - moe_gate
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -1609,7 +1610,7 @@
   team: models
   budget_type: demo
   sp_config: sc1
-- name: (Kimi-K3.1) disaggregated prefill 8x[4,4] [RING,RING] KV accuracy 8k@2.5k + perf 1M@2.5k, SC4
+- name: (Kimi-K3.1) in-pipeline program counters, CMD_STREAM and ordinary SC4 RING RING
   cmd: |
     set -euo pipefail
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
