@@ -888,6 +888,55 @@ def test_the_refine_noise_is_drawn_on_the_host_while_the_first_pass_runs(monkeyp
     assert torch.equal(made[0][0], patchify_video_latents(noise, PATCH))
 
 
+@pytest.mark.parametrize("last_frame", [False, True])
+def test_the_request_noise_is_drawn_on_the_host_while_the_prompt_is_encoded(monkeypatch, last_frame):
+    """The request's start noise, and the rows a low-res first stage cuts from it, hang on the seed and the shape
+    alone. Neither waits for the prompt encode: a host thread makes both while the encoder holds the mesh, and the
+    stage starts from the bytes the same draw and cut give on one thread."""
+    cut_done, threads, waited = threading.Event(), [], []
+    draw, cut = pipeline_minimax_h3.draw_request_latents, pipeline_minimax_h3.lowres_noise_rows
+    encode = MiniMaxH3Pipeline._encode_request_prompt
+
+    def draw_latents(*args, **shape):
+        threads.append(threading.current_thread())
+        return draw(*args, **shape)
+
+    def cut_rows(rows, num_frames, *shape):
+        cut_from = cut(rows, num_frames, *shape)
+        if num_frames == 72:  # the video rows: the conditioning noise is cut after the frames' encode
+            threads.append(threading.current_thread())
+            cut_done.set()
+        return cut_from
+
+    def encode_prompt(self, *args):
+        # The encode waits for the draw and the cut: ones made only after it, on this thread, never come.
+        waited.append(cut_done.wait(60))
+        return encode(self, *args)
+
+    monkeypatch.setattr(pipeline_minimax_h3, "draw_request_latents", draw_latents)
+    monkeypatch.setattr(pipeline_minimax_h3, "lowres_noise_rows", cut_rows)
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_encode_request_prompt", encode_prompt)
+    asked = {LOWRES_STEPS_ENV: "2", LOWRES_SCALE_ENV: "2/3"}
+    _encoded, (lowres, _full), _draws = _frame_request(monkeypatch, asked, last_frame, seed=5)
+    frames = 1 + last_frame
+
+    assert waited == [True]
+    assert len(threads) == 2 and threading.current_thread() not in threads
+    _condition, video, audio = draw(
+        torch.Generator().manual_seed(5),
+        condition_latent_shapes=((1, 48, 84),) * frames,
+        latent_channels=CHANNELS,
+        num_latent_frames=72,
+        latent_height=48,
+        latent_width=84,
+        num_audio_latents=pipeline_minimax_h3.audio_latent_num_frames(get_num_frames(10)),
+        audio_latent_channels=3,
+        patch_size=PATCH,
+    )
+    assert torch.equal(lowres[1][frames * 16 * 28 :], cut(video, 72, 48, 84, CHANNELS, PATCH, 32, 56))
+    assert torch.equal(lowres[2]["audio"], audio)  # the last draw off the generator: the order is the reference's
+
+
 def _refine_draws(monkeypatch) -> list:
     """The refine-noise draws of the requests that follow: the latent shape each one asked for."""
     draws, draw = [], MiniMaxH3Pipeline._refine_noise
