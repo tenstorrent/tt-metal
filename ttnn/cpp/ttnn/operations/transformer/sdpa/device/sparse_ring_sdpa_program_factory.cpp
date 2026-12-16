@@ -4,6 +4,7 @@
 
 #include "ttnn/operations/transformer/sdpa/device/sparse_ring_sdpa_program_factory.hpp"
 
+#include <numeric>
 #include <string>
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
@@ -330,10 +331,14 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
         return c;
     }
     constexpr uint32_t kMaxScratchBytes = 512 * 1024;  // the balance core's L1 holds the cost pages and the plan
+    // Wormhole keeps the kernel's local scratch in this CB too (its local data memory is too small).
+    const uint32_t local_in_l1 = tensor_args.input_q.device()->arch() == tt::ARCH::WORMHOLE_B0
+                                     ? (sparse_balance::local_scratch_bytes(c.q_blocks, split.max_bins()) + 3) / 4 * 4
+                                     : 0u;
     const auto scratch = [&](uint32_t devices) {
         return sparse_balance::Scratch(devices, c.cores, c.cost_words, c.q_blocks, c.swappable, c.units).words *
                    sizeof(uint32_t) +
-               64;
+               64 + local_in_l1;
     };
     c.core = *core;
     c.on = scratch(1) <= kMaxScratchBytes;
@@ -344,8 +349,12 @@ BalanceConfig make_balance_config(const SparseRingSDPAParams& args, const Sparse
     for (auto* device : mesh->get_devices()) {
         same_noc = same_noc && device->worker_core_from_logical_core(c.core) == noc;
     }
-    c.remote = c.on && same_noc && args.ring_size > 1 && !args.all_gather_operation_attributes.full_mesh &&
-               tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig()) &&
+    // Wormhole: the cross-device exchange compiled into the gather writer (RING_ATTENTION_BALANCE) puts that NCRISC
+    // kernel past WH's 16 KB instruction RAM, so Wormhole balances within each device only.
+    const bool writer_fits = mesh->arch() != tt::ARCH::WORMHOLE_B0;
+    c.remote = c.on && writer_fits && same_noc && args.ring_size > 1 &&
+               !args.all_gather_operation_attributes.full_mesh &&
+               tt::tt_fabric::is_1d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh)) &&
                scratch(args.ring_size) <= kMaxScratchBytes && same_dram_banks_on_every_device(mesh);
     c.devices = c.remote ? static_cast<uint32_t>(args.ring_size) : 1u;
     c.scratch_bytes = scratch(c.devices);
@@ -574,6 +583,27 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // The (batch, head, Q block) units are divided evenly across the cores, in flat order.
     const uint32_t all_heads_num_q_chunks = B * NH * num_local_q_chunks;
     const uint32_t max_q_per_core = tt::div_up(all_heads_num_q_chunks, num_cores);
+    // Static Q-block permutation within each head: position j of a head is Q block (j * q_perm_stride) % Q. The flat
+    // split hands each core a run of positions, so with a stride near Q / golden ratio (coprime to Q: a bijection)
+    // every core gets Q blocks spread over the whole head instead of one contiguous run. A policy whose dense rows
+    // are a prefix of each shard (MiniMax-H3's exempt prefix tiles) then loads a head group's cores evenly instead of
+    // piling the dense rows onto its first cores. Head groups, producers and the work per position are unchanged;
+    // with load balancing the unit tables place every block instead.
+    const uint32_t q_perm_stride = [&]() -> uint32_t {
+        const uint32_t q = num_local_q_chunks;
+        if (q < 3) {
+            return 1u;
+        }
+        const auto target = static_cast<uint32_t>(std::lround(static_cast<double>(q) * 0.6180339887498949));
+        for (uint32_t d = 0; d < q; ++d) {
+            for (const uint32_t s : {target + d, target - d}) {
+                if (s > 1 && s < q && std::gcd(s, q) == 1) {
+                    return s;
+                }
+            }
+        }
+        return 1u;
+    }();
 
     log_debug(tt::LogOp, "max_q_per_core: {}", max_q_per_core);
 
@@ -1087,8 +1117,14 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     // relaunched under whatever L1 buffers were allocated since. The headroom leaves room for those; without it the
     // 4x8 omni pipeline's CBs at rung 147712 ended 832 B above a later launch's lowest buffer.
     constexpr uint32_t kL1Headroom = 4096;
+    // Wormhole: the reader keeps its seven per-chunk tables (896 B) in an L1 scratch CB instead of NCRISC's ~2.2 KB
+    // stack (main's #68447 layout: 2 KB per TRISC, slice 3 the reader's; the recipe compute keeps its state on the
+    // stack). Blackhole keeps them on the stack.
+    const bool stack_scratch = mesh_device->arch() == tt::ARCH::WORMHOLE_B0;
+    constexpr uint32_t kStackScratchBytes = 4 * 2048;  // 2 KB per TRISC + 2 KB for the reader's tables
+    const uint64_t reserved_l1 = kL1Headroom + (stack_scratch ? kStackScratchBytes : 0u);
     const uint64_t available_l1 = ttnn::operations::core::available_program_l1_capacity(mesh_device);
-    const uint64_t usable_l1 = available_l1 > kL1Headroom ? available_l1 - kL1Headroom : 0;
+    const uint64_t usable_l1 = available_l1 > reserved_l1 ? available_l1 - reserved_l1 : 0;
     uint32_t max_slots = std::min(kResidentMaxSlots, max_q_per_core);
     if (args.q_blocks_per_pass.has_value()) {
         max_slots = std::min(max_slots, *args.q_blocks_per_pass);
@@ -1259,6 +1295,20 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     const uint32_t cb_col_identity = recipe_ring_cb::col_identity;
     const uint32_t cb_out = recipe_ring_cb::out;
     const uint32_t cb_sparse_plan = kSparsePlanCb;
+    // Wormhole: the reader keeps its per-chunk tables in slice 3 of a 4 x 2 KB L1 scratch CB (stack_scratch above;
+    // slices 0-2 are left to the compute threads). Blackhole keeps them on the stack.
+    constexpr uint32_t kStackScratchCb = 24;
+    const uint32_t cb_stack_scratch = stack_scratch ? kStackScratchCb : 0u;
+    if (stack_scratch) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = kStackScratchBytes,
+            .core_ranges = core_grid_set,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(kStackScratchCb),
+                .data_format = tt::DataFormat::UInt8,
+                .page_size = kStackScratchBytes}}},
+        });
+    }
     // Without the pooled route the bias CB is not allocated; the kernels still take an id (and its tile size), so
     // they get Q's, which they never touch through it.
     const uint32_t cb_pooled_bias = pooled_route ? kPooledBiasCb : cb_q_in;
@@ -1473,6 +1523,8 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         // Logical length in tokens, for the on-device pooled-column bias.
         {"sparse_logical_n", compile_time_logical_n},
         {"cb_sparse_plan", cb_sparse_plan},
+        // Wormhole only (0 elsewhere, unread): the compute kernel's L1 scratch for its stack tables.
+        {"cb_stack_scratch", cb_stack_scratch},
         {"cb_pooled_bias", cb_pooled_bias},
         // Real tokens per block: given (block_counts) or the geometric lengths; see the CB layout above.
         {"has_block_counts", has_block_counts ? 1u : 0u},
@@ -1492,6 +1544,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         // logical_n_tensor: the length is read on device; its words follow the block counts in the counts page.
         {"logical_n_tensor", has_logical_n_tensor ? 1u : 0u},
         {"length_words_offset", length_words_offset},
+        {"q_perm_stride", q_perm_stride},
     };
     for (auto* kernel : {&reader_kernel, &writer_kernel, &compute_kernel}) {
         kernel->named_compile_time_args = named_args;
