@@ -430,7 +430,24 @@ def overall_status(report: dict, known_dropped=()) -> str:
     return FAIL if crashed or final.startswith("FAIL") else PASS if final == "PASS" else WARN
 
 
+def _stops_its_recording(run: Callable[..., tuple[int, dict]]) -> Callable[..., tuple[int, dict]]:
+    """However the pipeline ends, the recording it started stops: a caller that
+    catches its exception is not left polling and leasing."""
+
+    @functools.wraps(run)
+    def wrapper(*args, **kwargs) -> tuple[int, dict]:
+        before = telemetry_record.active()
+        try:
+            return run(*args, **kwargs)
+        finally:
+            if telemetry_record.active() is not before:
+                telemetry_record.stop()
+
+    return wrapper
+
+
 @_clears_capture
+@_stops_its_recording
 def run_diag(
     tier: str,
     *,

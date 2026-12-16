@@ -129,7 +129,8 @@ def collector_path(name: str, labels: dict) -> str:
 
 
 def _unescape(raw: bytes) -> str:
-    return _UNESCAPE_RE.sub(rb"\1", raw).decode("utf-8", "replace")
+    # A label value escapes a backslash, a double quote and a line feed: \\, \" and \n.
+    return _UNESCAPE_RE.sub(lambda m: b"\n" if m.group(1) == b"n" else m.group(1), raw).decode("utf-8", "replace")
 
 
 @dataclass(frozen=True)
@@ -174,18 +175,21 @@ class Differ:
 
     Bodies are compared line by line, so only the lines that differ from the
     previous body are parsed; a series is parsed once and remembered by its line
-    up to the value.
+    up to the value. A series whose labels change, as a link's remote_* labels
+    do when its far end does, is a change even when its value is not.
     """
 
     def __init__(self) -> None:
         self.families: dict[str, str] = {}
         self.values: dict[str, object] = {}
+        self._labels: dict[str, dict] = {}
         self._series: dict[bytes, Series | None] = {}
         self._lines: set | None = None
 
     def reset(self) -> None:
         """Forget the last body, so that the next one comes back whole as ``new``."""
         self.values = {}
+        self._labels = {}
         self._lines = None
 
     def diff(self, body: bytes) -> Diff:
@@ -221,9 +225,10 @@ class Differ:
             before = self.values.get(path, _UNSEEN)
             if before is _UNSEEN:
                 new.append((series, value))
-            elif before != value or type(before) is not type(value):
+            elif before != value or type(before) is not type(value) or series.labels != self._labels[path]:
                 changed.append((series, value))
             self.values[path] = value
+            self._labels[path] = series.labels
         removed = set()
         for line in gone:
             series = self._series.get(line.rpartition(b" ")[0])
@@ -231,6 +236,7 @@ class Differ:
                 removed.add(series.path)
         for path in removed:
             del self.values[path]
+            del self._labels[path]
         return Diff(previous is None, new, changed, sorted(removed), len(samples), unparsed)
 
     def _learn_families(self, lines: list) -> None:

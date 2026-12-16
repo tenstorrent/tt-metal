@@ -124,6 +124,23 @@ class DifferTest(unittest.TestCase):
         self.assertEqual([(s.path, v) for s, v in diff.changed], [(INFO, "0.7.7")])
         self.assertEqual((diff.new, diff.removed), ([], []))
 
+    def test_a_label_that_changes_alone_is_an_update(self) -> None:
+        def link(remote_chip: bytes) -> bytes:
+            return (
+                b"# HELP tt_ethernet_link_up Boolean metric from Tenstorrent\n# TYPE tt_ethernet_link_up gauge\n"
+                b'tt_ethernet_link_up{hostname="h",tray="1",chip="3",channel="4",remote_chip="%s"} 1\n'
+            ) % remote_chip
+
+        d = Differ()
+        d.diff(link(b"1"))
+        self.assertEqual(d.diff(link(b"1")).changed, [])
+        diff = d.diff(link(b"2"))
+        self.assertEqual(
+            [(s.path, s.labels["remote_chip"], v) for s, v in diff.changed],
+            [("h/tray1/chip3/channel4/tt_ethernet_link_up", "2", True)],
+        )
+        self.assertEqual((diff.new, diff.removed), ([], []))
+
     def test_series_that_go_are_removed_and_come_back_new(self) -> None:
         d = Differ()
         d.diff(body(1000))
@@ -136,7 +153,7 @@ class DifferTest(unittest.TestCase):
     def test_labels_are_unescaped_and_values_may_hold_spaces(self) -> None:
         text = (
             b"# HELP tt_process String metric from Tenstorrent (value stored in label)\n# TYPE tt_process gauge\n"
-            b'tt_process{command_line="sh -c \\"echo a\\\\b\\"",hostname="h",pid="9",value="sh"} 1\n\n'
+            b'tt_process{command_line="sh -c \\"echo a\\\\b\\"\\nls",hostname="h",pid="9",value="sh"} 1\n\n'
             b"# HELP tt_x Floating-point metric from Tenstorrent\n# TYPE tt_x gauge\n"
             b'tt_x{hostname="h",tray="1",chip="0"} NaN\n\n'
             b'tt_y{hostname="h"} 7\n\n'
@@ -145,7 +162,7 @@ class DifferTest(unittest.TestCase):
         got = {s.path: (s, v) for s, v in diff.new}
         process, name = got["h/processes/9/tt_process"]
         self.assertEqual(name, "sh")
-        self.assertEqual(process.labels["command_line"], 'sh -c "echo a\\b"')
+        self.assertEqual(process.labels["command_line"], 'sh -c "echo a\\b"\nls')
         self.assertIsNone(got["h/tray1/chip0/tt_x"][1])
         # No HELP line: the value still reads as a number.
         self.assertEqual(got["h/tt_y"][1], 7)
