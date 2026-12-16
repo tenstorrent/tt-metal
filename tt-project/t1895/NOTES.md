@@ -1205,7 +1205,7 @@ hold only if task 1940 no longer needs it (else update its note).
   the project host (`state/ex2-s45/`), only the copy of its clip to yyz2-c21u08 was in flight.
 - Order o1077 (message 6745) is for tasks 1971 and 1998; nothing here changed for it.
 
-### 12:32 PST 12-16 (run 8036, hand-off waiting): helpers restarted with paced rig reads; next step
+### 12:30 PST 12-16 (run 8036, hand-off waiting): helpers restarted with paced rig reads; next step
 
 - yyz2-c21u08 gave no answer again at 12:27:41 PST (rc 124 in 15 s; reads so far: 11:55 PST rc 0, 12:08 PST rc 124,
   12:27 PST rc 124). No reset, kill, tunnel or key of ours; its route is Quad's and tt-buddy's to clear.
