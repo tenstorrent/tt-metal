@@ -559,11 +559,13 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
                 " {} eth channel {} ({} of {} markers);", port.node, port.eth_chan, now.marker_count, now.marker_target);
             continue;
         }
+        // The read that saw the wave complete read the drop counters before marker_count, so they are read again.
+        const auto now = get_inter_domain_control(port);
         // The counters go before the word, so an interrupted call leaves the wave for a retry to record.
         write_words(
             port,
             control_offset(port, ControlBlock::Field::confirmed_sender_drained_packets),
-            {c->sender_drained_packets, c->drained_packets});
+            {now.sender_drained_packets, now.drained_packets});
         write_words(port, control_offset(port, ControlBlock::Field::wave_drops_recorded), {1});
     }
     if (!missing.empty()) {
