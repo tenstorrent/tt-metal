@@ -48,7 +48,9 @@ struct RandTile : RandTileTag, UnaryOp<RandTile<DstSlot>, DstSlot> {
 ///
 /// Tile i of the chain is tile `start_tile + i` of the stream, and each of its values is a function of
 /// (seed, that tile index, element position) alone, so it does not depend on which core runs it or on what ran
-/// before. Nothing is seeded, so init is an ordinary static SFPU init.
+/// before. On Wormhole and Blackhole nothing is seeded, so init is an ordinary static SFPU init. Quasar has no counter
+/// hash and reseeds the shared SFPU PRNG from (seed, tile index) on every tile, overwriting any state a stream-based
+/// generator (RandTile) left there.
 ///
 /// @code
 ///   eltwise_chain(IterationShape::tiles(num_tiles),
