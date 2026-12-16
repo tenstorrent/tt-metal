@@ -149,6 +149,33 @@ class TestSteps(unittest.TestCase):
             self.assertEqual(rec["never"], [])
 
 
+class TestStateDir(unittest.TestCase):
+    """The leg file follows HC_BUSBAR_LEG_FILE, then TMPDIR; diag_runner's snapshot default follows TMPDIR (a full root disk)."""
+
+    def where(self, code, **env):
+        base = {k: v for k, v in os.environ.items() if k not in ("HC_BUSBAR_LEG_FILE", "TMPDIR")}
+        out = subprocess.run(
+            [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(SUITE_DIR)!r}); {code}"],
+            env={**base, **env},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return out.stdout.strip()
+
+    def test_leg_file_dir(self):
+        leg = "import diag.busbar as b; print(b.LEG_FILE)"
+        tail = f"health-check-{os.getuid()}/busbar_leg.json"
+        self.assertEqual(self.where(leg), f"/var/tmp/{tail}")
+        self.assertEqual(self.where(leg, TMPDIR="/data/t"), f"/data/t/{tail}")
+        self.assertEqual(self.where(leg, TMPDIR="/data/t", HC_BUSBAR_LEG_FILE="/data/s/leg.json"), "/data/s/leg.json")
+
+    def test_snapshot_default(self):
+        snap = "import diag_runner as d; print(d.build_diag_arg_parser().parse_args(['--tier', 'daily']).snapshot_out)"
+        self.assertEqual(self.where(snap), "/tmp/diag_snapshot.json")
+        self.assertEqual(self.where(snap, TMPDIR="/data/t"), "/data/t/diag_snapshot.json")
+
+
 class TestGlueCopies(unittest.TestCase):
     def test_busbar_and_galaxy_glue_read_part_logs_alike(self):
         """galaxy/glue.py keeps its own copy so a caller's galaxy_dir runs alone; the two must not drift apart."""
