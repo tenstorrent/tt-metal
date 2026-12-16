@@ -156,7 +156,7 @@ Tensor layer_norm_pre_all_gather(
             .norm_type = norm_type,
             .dtype = dtype,
             .memory_config = memory_config.value_or(input.memory_config()),
-            .compute_kernel_config = compute_kernel_config,
+            .compute_kernel_config = without_unsupported_compute_config_fields(compute_kernel_config),
             .program_config = program_config,
             .use_2d_core_grid = use_2d_core_grid,
             .fast_and_approximate_mode = fast_and_approximate_mode,
