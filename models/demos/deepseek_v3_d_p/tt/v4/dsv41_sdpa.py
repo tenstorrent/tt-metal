@@ -18,6 +18,9 @@ class TtV41SDPA(LightweightModule):
         self.device = device
         self.heads = len(sink)
         self.scale = 512**-0.5
+        self.compute = ttnn.types.BlackholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        )
         # sparse_sdpa scales the sink along with QK. The checkpoint already
         # stores the final logit, with no corresponding value vector.
         self.sink = ttnn.from_torch(
@@ -42,7 +45,13 @@ class TtV41SDPA(LightweightModule):
         history from zero. All nonnegative ids must name populated rows and
         only a suffix may be -1. Causality belongs to the two index producers.
         """
-        if len(q.shape) != 4 or tuple(q.shape)[:2] != (1, self.heads) or q.shape[3] != 512 or q.dtype != ttnn.bfloat16:
+        if (
+            len(q.shape) != 4
+            or not q.shape[2]
+            or tuple(q.shape)[:2] != (1, self.heads)
+            or q.shape[3] != 512
+            or q.dtype != ttnn.bfloat16
+        ):
             raise ValueError("Expected BF16 [1, heads, tokens, 512] queries")
         rows = q.shape[2]
         if (compressed is None) != (selected is None) or (window is None and compressed is None):
@@ -57,6 +66,7 @@ class TtV41SDPA(LightweightModule):
         if compressed is not None:
             if (
                 len(compressed.shape) != 2
+                or not compressed.shape[0]
                 or compressed.shape[1] != 512
                 or compressed.dtype != ttnn.bfloat16
                 or selected.shape != (rows, 512)
@@ -94,5 +104,6 @@ class TtV41SDPA(LightweightModule):
             scale=self.scale,
             k_chunk_size=128,
             attention_sink=self.sink,
+            compute_kernel_config=self.compute,
         )
         return ttnn.to_layout(out, ttnn.TILE_LAYOUT)

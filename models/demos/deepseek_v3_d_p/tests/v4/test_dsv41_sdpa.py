@@ -50,13 +50,16 @@ def _check(device, q, sink, window=None, compressed=None, selected=None):
         logits = q[0, :, i].bfloat16().float() @ kv.T / 512**0.5
         probs = torch.cat((logits, sink[:, None]), dim=1).softmax(dim=1)
         expected[0, :, i] = probs[:, :-1] @ kv
+    # Blackhole 04bffef3685 + HiFi4/FP32 (device.i4mAoV), worst token/head PCC, NRMSE, relative Linf.
+    # Synthetic across all three paths: 0.999600 / 0.03018 / 0.1152. Frozen L2 chunk 10
+    # last eight rows, 64 heads: 0.999498 / 0.03170 / 0.1701.
     result = measure_accuracy(
         expected.flatten(0, 2),
         actual.float().flatten(0, 2),
         name="sdpa",
-        pcc_threshold=0.998,
-        nrmse_threshold=0.09,
-        linf_threshold=0.6,
+        pcc_threshold=0.999,
+        nrmse_threshold=0.045,
+        linf_threshold=0.24,
         slice_dim=0,
     )
     print(result)
