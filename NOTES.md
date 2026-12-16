@@ -1,21 +1,44 @@
 # Task 1949: voice encoder's time split on the served one-pass voice form
 
-State at 01:30 PST 2026-12-16 (run 7808 handed off `waiting` at its 8th compaction; no code change, no landing).
-**blx04 broker job 000 (job time1) was sent at 01:25 PST and is queued** (log
-`/var/log/tt-device-broker/2026-12-16_092538_000.log`); the chain posted the FIRST note and the o966 progress itself.
-Both detached jobs of run 7808 keep running:
-- `t1949-chain2` (rc `state/runs/7808/t1949-chain2.rc`): job time1 (arms p1, v18, v1; plan w,w,a,a,a,b), then job
-  short1 (plain only: served-length prompt p1 against short prompt p1s). State
-  `/home/smarton/fasth3/data/t1949/tm1.state`, steps `chain-steps.log`, rows
-  `/home/smarton/fasth3/data/t1949/out/{time1,short1}-j<job>/{plain,voice8,voice}/rows.jsonl`.
-- `t1949-rows2` (rc `state/runs/7808/t1949-rows2.rc`): tables in `/home/smarton/fasth3/data/t1949/rows-{time1,short1}/`
-  (`time.md`, `note.txt`), a ROWS note per job, model-free.
-Wait probe: `bash /home/smarton/fasth3/data/t1949/job/wait1949.sh` (copy in `tt-project/t1949/`): passes when job
-time1 ended, the chain ended, or task 1946's yyz2-c21u08 staging file exists while job time1 has not started on blx04 (then: stop the chain with `ttp detach --stop t1949-chain2` only after the same job is sent to yyz2-c21u08, kill job 000 by its id, never both run).
-Kit (commit a9998e800401): every arm runs `prompt-long.txt` (500 words) on the 79872 rung (`T1949_RUNG`, the driver
-stops an arm on another rung); `p1s` = plain with the short prompt (77824); sound trace on in every arm, as served.
-NOT done: speaker measure on yyz2-c31u02 (label e1949a), reading the tables, note to sulphur, step 3 cuts,
-`ttp obligation receipt o966`, final hand-off.
+State at 01:56 PST 2026-12-16 (run 7830, 3rd compaction; no code change, no landing; branch holds notes and kit only).
+
+## Results so far (blx04 jobs 000 = time1 and 007 = short1; sound trace on in every arm, serving's ladder)
+Tables: `/home/smarton/fasth3/data/t1949/rows-time1/time.md`, `rows-short1/time.md`. Loads: plain 32.9 s, voice split
+on 33.2 s, voice split off 45.4 s. Rows packed/padded: plain 78027/79872, voice 78574/79872. load1 24.6-32.1 (job
+000), 24.7-40.0 (job 007), AICLK 1350, box not quiet.
+```
+arm | wall | text enc | pic/voice enc | set-up | forwards | denoise other | pic decode | sound decode | other | one forward
+p1  | 17.36 | 0.38 | 0.20 | 0.10 | 15.33 | 0.01 | 1.22 | 0.07 | 0.05 | 1.917
+v1  | 18.37 | 0.40 | 0.93 | 0.22 | 15.42 | 0.02 | 1.22 | 0.07 | 0.08 | 1.927
+v18 | 18.60 | 0.42 | 0.36 | 1.01 (0.21-2.58) | 15.42 | 0.02 | 1.24 | 0.07 | 0.06 | 1.928
+```
+Clip walls: p1 17.40/17.34/17.35; v1 (split off) 18.36/18.34/18.39; v18 (split on) s42 17.83, s43 17.81, s44 20.15
+(a 2.4 s stall before the first forward on s44). v1 - p1 = +1.00 s; v18 - p1 = +1.23 s mean, +0.46 s on the 2 clean
+clips. Split on against off: pictures 5 of 5 byte-identical, sound 4 of 4. The repeated-voice `b` clip did not run.
+Short job: p1 78027/79872 wall 17.41 (forward 1.919); p1s 77511/77824 wall 17.06 (forward 1.896): +0.35 s =
+picture encode +0.18, forwards +0.18.
+Speaker (yyz2-c31u02 `/mnt/raid/smarton/fasth3-t1735/work/measures-e1949a.jsonl`, `extra-e1949a.jsonl`; I wrote
+`work/run1949m.sh`, `clips/e1949a/wav/*.npy` there): to the sent voice v1-s42 0.346, v18-s42 0.346, v18-s43 0.164,
+v18-s44 0.511; to the wrong voice 0.019-0.077; plain twins 0.062-0.112; clip share 0.0; voice rms -19.0..-20.0 dBFS.
+The 0.30 line holds on 2 of 3 split-on clips; split on and off are the same bytes.
+Posted: FIRST note, two model-free ROWS notes, my ROWS note of about 01:50 PST (rows a/b/c of the 01:28 addendum),
+`update:` ack of order 6516, obligation progress o966 and o973 at about 01:50 PST.
+NOT done: answers to the coordinator's 01:52 PST reconcile lines (below), the repeat job, note to sulphur,
+obligation receipts, hand-off.
+
+## Coordinator 01:52 PST: four lines to answer in NOTES and one more ROWS note (logs of jobs 000 and 007 first)
+1. ab-check split on against off: mine on slower by 0.23 s, task 1942 (jobs 962, 970) on faster by 0.49 / 0.62 s.
+   Per-clip seconds, on minus off per stage, which holds. If the logs cannot tell: one job (both arms + plain) to
+   yyz2-c21u08 with BROKER_BOX_QUIET=1, a warm-up job first, at most 600 s each.
+2. What 'set-up' holds and what differs voice against plain; beside task 1942's 'a new voice on one pass: 0.86 s
+   encode, 18.75 s against 17.55 s'; the cut that removes it and what it needs.
+3. reconcile: split off minus plain (+1.00 s) by stage; short job: which stage holds the 0.17 s beside the forwards.
+4. gap: 0.5 s line; each open cut with seconds a clip; the gap left.
+Order 6516: jobs go to yyz2-c21u08 first (send.sh, quiet, warm-up job first), blx04 only while c21u08's broker has
+a job running or waiting. Nothing written on yyz2-c21u08 yet. Design of the c21u08 kit: `tt-project/t1949/c21/`
+(job1949c.sh from `tt-project/t1946/c21/job1946c.sh`, stage and chain likewise; Q=/mnt/raid/smarton/fasth3-c21u08/t1949,
+1946's staging read only, own env file without the AUDIO_T_SHARD line, inputs `$T/t1946/in/scene-vd` + voiceB-ref.wav,
+kernel cache `$T/t1946/cache/jit-91b739f8f40b` never by two jobs at once, warm-up job then the QUIET job).
 
 ## Order 6511 (01:22 PST): do not serialize on blx04
 Send a job to whichever of blx04 and yyz2-c21u08 starts it sooner. Task 1946 stages ErosMax weights and tree
@@ -91,16 +114,8 @@ P = `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`.
   211-288, test_audio_minimax_h3.py:905) still need their exact ids.
 
 ## Next step
-1. Probe passes with `job time1 ended`: read `/home/smarton/fasth3/data/t1949/rows-time1/time.md` (rows packed and
-   padded per arm must read 79872, sound-trace state per arm, load1, AICLK, clip hashes split on against off). If the
-   job ended 6, read the `failed` row of the arm's rows.jsonl and the last 20 lines of its `run-*.log` first.
-2. Speaker measure on yyz2-c31u02: copy `out/time1-j000/{voice,voice8}/audio-*.npy` to
-   `/mnt/raid/smarton/fasth3-t1735/clips/e1949a/wav/`, run there as `work/run1946m.sh` does (extra1946.py and
-   measure1735.py with label e1949a, detached, `.done` marker); pass line sB >= 0.30 with sA near 0. Post a ROWS
-   note with the speaker rows and the sound's own rows.
-3. `rows-short1/time.md` when job short1 ended (the labelled short-prompt row).
-4. Note to sulphur (the split is on by default in the tree since 6e3ab229be9b, load-time key, its pin to 0 can go
-   for one-pass voice loads on a tree at or past it, split cells stay off only by its pin, warm cost at load, the
-   rows); `ttp obligation receipt o966`.
-5. Step 3: size the set-up cut from the set-up row; a fix is its own commit with a both-arms job, or a
-   `continue:` follow-up. Then the hand-off (`no_push`: the branch holds notes and drivers only).
+1. Answer the four lines above from `out/time1-j000/*/run-*.log`, `rows.jsonl` and time1949.py's stage bounds; post
+   one ROWS note; write them here.
+2. The repeat (p1 + v18, 5-6 timed clips, one repeated-voice clip): yyz2-c21u08 first, blx04 only while that broker
+   is busy. Then ROWS note with box, load1, AICLK and the QUIET row.
+3. Note to sulphur; `ttp obligation receipt o966` and `o973`; hand-off (`no_push`).
