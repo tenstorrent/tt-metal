@@ -173,6 +173,16 @@ def _python_parameters(model, params) -> tuple[dict[int, list[str]], dict[int, d
     return names, declarations
 
 
+def _grouped_buffers(model, root: str) -> list[tuple[str, Any, tuple[str, ...]]]:
+    """Group ``_named_buffers(model)`` by object identity while keeping buffer references alive."""
+    names: dict[int, list[str]] = {}
+    tensors: dict[int, Any] = {}
+    for name, tensor in _named_buffers(model):  # the autograd tensors the Buffer wrappers registered
+        tensors[id(tensor)] = tensor
+        names.setdefault(id(tensor), []).append(f"{MODEL_PREFIX}{root}/{name.replace('.', '/')}")
+    return [(keys[0], tensors[ident], tuple(sorted(set(keys)))) for ident, keys in names.items()]
+
+
 def collect_model_names(model, *, include_buffers: bool = False) -> tuple[tuple[str, ...], dict[str, str]]:
     """Collect parameter names and tied-alias map without resharding FSDP or reading device buffers.
 
@@ -193,14 +203,8 @@ def collect_model_names(model, *, include_buffers: bool = False) -> tuple[tuple[
     ]
     if include_buffers:
         root = _root_name(model, raw_params)
-        buf_names: dict[int, list[str]] = {}
-        for bname, btensor in _named_buffers(model):
-            buf_names.setdefault(id(btensor), []).append(f"{root}/{bname.replace('.', '/')}")
-        for fqns in buf_names.values():
-            primary_buf = fqns[0]
-            entries.append(
-                (f"{MODEL_PREFIX}{primary_buf}", tuple(sorted(f"{MODEL_PREFIX}{n}" for n in fqns)), primary_buf)
-            )
+        for primary_key, _, live_keys in _grouped_buffers(model, root):
+            entries.append((primary_key, live_keys, primary_key[len(MODEL_PREFIX) :]))
     return param_names, alias_map(entries, MODEL_PREFIX)
 
 
@@ -321,20 +325,13 @@ def only_trainable(live: list[LiveTensor]) -> list[LiveTensor]:
 def _collect_buffers(model, root: str) -> list[LiveTensor]:
     """Buffers are state a training step updates without the optimizer (a MoE's load-balancing bias): saved and
     loaded like parameters, under role ``"buffer"``. A buffer reachable under several names is one entry."""
-    names: dict[int, list[str]] = {}
-    tensors: dict[int, Any] = {}
-    for name, tensor in _named_buffers(model):  # the autograd tensors the Buffer wrappers registered
-        tensors[id(tensor)] = tensor
-        names.setdefault(id(tensor), []).append(f"{MODEL_PREFIX}{root}/{name.replace('.', '/')}")
     live: list[LiveTensor] = []
-    for ident, keys in names.items():
-        tensor = tensors[ident]
+    for primary_key, tensor, live_keys in _grouped_buffers(model, root):
         value = tensor.get_value(NATIVE)
         label = label_of(value)
         local_shape = tuple(int(n) for n in value.shape)
-        live_keys = tuple(sorted(set(keys)))
         info = TensorInfo(
-            keys[0],
+            primary_key,
             "buffer",
             dtype_name(value),
             layout_name(value),
@@ -344,7 +341,7 @@ def _collect_buffers(model, root: str) -> list[LiveTensor]:
             live_keys,
             tp_split=tp_split(label, None, len(local_shape)),
         )
-        live.append(LiveTensor(keys[0], tensor, info))
+        live.append(LiveTensor(primary_key, tensor, info))
     return live
 
 

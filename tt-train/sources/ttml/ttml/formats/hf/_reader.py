@@ -11,9 +11,11 @@ coordination.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import os
+import zlib
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -42,8 +44,7 @@ from ._spec import (
     normalize_rules_to_primaries,
     resolve_spec,
     validate_aliases,
-    validate_allow_row_padding,
-    validate_slice_rows,
+    validate_str_collection,
 )
 
 SliceKey = slice | int | tuple[slice | int, ...]
@@ -266,13 +267,12 @@ def _check_tied_embeddings(
 
 
 def _check_missing_sources(
-    checkpoint: HfCheckpoint,
     rules: Sequence[WeightRule],
     source: Callable[[str], str | None],
     *,
     tied_embeddings: tuple[str, str] | None = None,
 ) -> dict[str, str]:
-    """Raise an informative error if any HF tensor required by *rules* is absent from *checkpoint*, else return the
+    """Raise an informative error if any HF tensor required by *rules* is absent from *source*, else return the
     resolved ``{hf_name: checkpoint_key}`` map."""
     resolved: dict[str, str] = {}
     missing: dict[str, list[str]] = {}
@@ -309,31 +309,59 @@ def _sig_sort_key(item: Any) -> str:
     return json.dumps(item, sort_keys=True, separators=(",", ":"))
 
 
-def _arg_sig(value: Any) -> Any:
+def _arg_sig(value: Any, _seen: frozenset[int] = frozenset()) -> Any:
+    if isinstance(value, np.ndarray):
+        crc = (
+            0
+            if (value.size == 0 or value.dtype.hasobject)
+            else zlib.crc32(np.ascontiguousarray(value).reshape(-1).view(np.uint8))
+        )
+        return ("ndarray", list(value.shape), str(value.dtype), crc)
     if callable(value):
-        return _callable_sig(value)
-    if isinstance(value, (list, tuple)):
-        return (type(value).__name__, [_arg_sig(v) for v in value])
-    if isinstance(value, (set, frozenset)):
-        return (type(value).__name__, sorted((_arg_sig(v) for v in value), key=_sig_sort_key))
-    if isinstance(value, Mapping):
+        return _callable_sig(value, _seen)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        obj_id = id(value)
+        if obj_id in _seen:
+            return ("cycle", type(value).__qualname__)
+        next_seen = _seen | {obj_id}
+        return (
+            "dataclass",
+            type(value).__module__,
+            type(value).__qualname__,
+            [(f.name, _arg_sig(getattr(value, f.name), next_seen)) for f in dataclasses.fields(value)],
+        )
+    if isinstance(value, (list, tuple, set, frozenset, Mapping)):
+        obj_id = id(value)
+        if obj_id in _seen:
+            return ("cycle", type(value).__name__)
+        next_seen = _seen | {obj_id}
+        if isinstance(value, (list, tuple)):
+            return (type(value).__name__, [_arg_sig(v, next_seen) for v in value])
+        if isinstance(value, (set, frozenset)):
+            return (type(value).__name__, sorted((_arg_sig(v, next_seen) for v in value), key=_sig_sort_key))
         return (
             "mapping",
-            sorted(((_arg_sig(k), _arg_sig(v)) for k, v in value.items()), key=_sig_sort_key),
+            sorted(((_arg_sig(k, next_seen), _arg_sig(v, next_seen)) for k, v in value.items()), key=_sig_sort_key),
         )
+    if type(value).__repr__ is object.__repr__:
+        return ("object", type(value).__module__, type(value).__qualname__)
     return repr(value)
 
 
-def _callable_sig(fn: Any) -> Any:
+def _callable_sig(fn: Any, _seen: frozenset[int] = frozenset()) -> Any:
     """Process-stable identifier for a callable (avoids ASLR memory addresses from default ``repr``)."""
     if fn is None:
         return None
     if isinstance(fn, functools.partial):
+        obj_id = id(fn)
+        if obj_id in _seen:
+            return ("cycle", "partial")
+        next_seen = _seen | {obj_id}
         return (
             "partial",
-            _callable_sig(fn.func),
-            [_arg_sig(a) for a in fn.args],
-            sorted((k, _arg_sig(v)) for k, v in (fn.keywords or {}).items()),
+            _callable_sig(fn.func, next_seen),
+            [_arg_sig(a, next_seen) for a in fn.args],
+            sorted((k, _arg_sig(v, next_seen)) for k, v in (fn.keywords or {}).items()),
         )
     return (
         getattr(fn, "__module__", None),
@@ -351,7 +379,7 @@ def _transform_sig(tr: TensorTransform) -> Any:
             _callable_sig(tr.shape_to_ttml),
             _callable_sig(tr.shape_to_target),
         )
-    return repr(tr)
+    return _arg_sig(tr)
 
 
 def _rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:
@@ -415,11 +443,11 @@ def load(
             raise TypeError(f"canonical_name must be callable or None, got {type(canonical_name).__name__}")
         caller_aliases = validate_aliases(aliases, source="aliases") if aliases is not None else {}
         caller_pad_allowed = (
-            validate_allow_row_padding(allow_row_padding, source="allow_row_padding")
+            validate_str_collection(allow_row_padding, source="allow_row_padding")
             if allow_row_padding is not None
             else None
         )
-        caller_slice_rows = validate_slice_rows(slice_rows, source="slice_rows") if slice_rows is not None else None
+        caller_slice_rows = validate_str_collection(slice_rows, source="slice_rows") if slice_rows is not None else None
 
         param_names, pre_by_name = dcp.model_parameter_aliases(model)
         resolved = resolve_spec(spec, param_names, model=model)
@@ -430,15 +458,16 @@ def load(
             if isinstance(directory, HfCheckpoint)
             else stack.enter_context(HfCheckpoint(directory, resolved_canon))
         )
-        normalized_rules = normalize_rules_to_primaries(resolved.rules, pre_by_name, require_known=False)
-        normalized_spec = replace(resolved, rules=normalized_rules)
 
         plan_aliases: Mapping[str, str] = {}
         plan_pad: tuple[str, ...] = ()
         plan_slices: tuple[str, ...] = ()
-        active_rules = normalized_rules
+        active_rules = resolved.rules
 
         if resolved.prepare_load is not None:
+            normalized_rules = normalize_rules_to_primaries(resolved.rules, pre_by_name, require_known=False)
+            normalized_spec = replace(resolved, rules=normalized_rules)
+            active_rules = normalized_rules
             load_plan = resolved.prepare_load(ckpt, frozenset(param_names), normalized_spec)
             if load_plan is not None:
                 if not isinstance(load_plan, HfLoadPlan):
@@ -469,15 +498,19 @@ def load(
             if name not in ttml_to_rule:
                 raise ValueError(f"{name}: slice_rows names a parameter not in spec")
             rule, ref = ttml_to_rule[name]
+            target_ref = rule.target.tensors[0]
             if (
-                len(rule.ttml.tensors) != 1
+                rule.ttml.combine != "single"
+                or rule.target.combine != "single"
+                or len(rule.ttml.tensors) != 1
                 or len(rule.target.tensors) != 1
                 or len(ref.shape) != 2
-                or rule.target.tensors[0].transforms
+                or len(target_ref.shape) != 2
+                or target_ref.transforms
                 or ref.transforms
             ):
                 raise ValueError(f"{name}: slice_rows supports only a 1-to-1 untransformed 2-D HF tensor")
-            row_slices[name] = rule.target.tensors[0].shape[0]
+            row_slices[name] = target_ref.shape[0]
 
         for name in pad_allowed:
             if name not in ttml_to_rule:
@@ -492,7 +525,7 @@ def load(
             alias = merged_aliases.get(name)
             return alias if alias in ckpt.names else None
 
-        resolved_sources = _check_missing_sources(ckpt, active_rules, source, tied_embeddings=resolved.tied_embeddings)
+        resolved_sources = _check_missing_sources(active_rules, source, tied_embeddings=resolved.tied_embeddings)
 
         # Map target tensor name -> spec rows when its 1-to-1 TTML parameter requests row slicing.
         target_slices = {ttml_to_rule[name][0].target.tensors[0].name: n_rows for name, n_rows in row_slices.items()}
