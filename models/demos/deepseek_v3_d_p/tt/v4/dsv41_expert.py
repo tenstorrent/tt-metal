@@ -7,8 +7,8 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 
 
-class TtV41RoutedExpert(LightweightModule):
-    """One local expert using decoded FP4 matrices in checkpoint orientation."""
+class _TtV41Expert(LightweightModule):
+    """Local clamped SwiGLU with decoded matrices in checkpoint orientation."""
 
     def __init__(
         self, device: ttnn.MeshDevice, *, w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor, swiglu_limit: float
@@ -32,6 +32,17 @@ class TtV41RoutedExpert(LightweightModule):
         gate = ttnn.matmul(x, self.gate, compute_kernel_config=self.compute)
         up = ttnn.matmul(x, self.up, compute_kernel_config=self.compute)
         return ttnn.clamped_silu_glu(gate, up, self.limit)
+
+
+class TtV41SharedExpert(_TtV41Expert):
+    """Shared expert with decoded FP8 weights and no routing multiplier."""
+
+    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        return ttnn.matmul(self._activate(x), self.down, compute_kernel_config=self.compute)
+
+
+class TtV41RoutedExpert(_TtV41Expert):
+    """One local routed expert with decoded FP4 weights."""
 
     def forward(self, x: ttnn.Tensor, route_weights: ttnn.Tensor) -> ttnn.Tensor:
         """Return weighted [tokens, hidden] rows in supplied order, before expert reduction."""
