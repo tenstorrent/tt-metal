@@ -49,6 +49,38 @@ inline void _llk_unpack_tilize_mop_config_(const bool unpack_to_dest = false)
 }
 
 /**
+ * @brief Program the row-wise MOP used for narrow tiles.
+ *
+ * Each replay iteration unpacks one 1x16 row and advances the active context's L1 base address by
+ * one dense block row. The execute path supplies the last row of each face separately.
+ */
+inline void _llk_unpack_narrow_tilize_mop_config_(const bool unpack_to_dest)
+{
+    constexpr std::uint32_t replay_buf_run_len  = 6;
+    constexpr std::uint32_t replay_buf_half_len = replay_buf_run_len >> 1;
+    const std::uint32_t unpack_src              = unpack_to_dest ? 0 : p_srcs::SrcA;
+
+    load_replay_buf(
+        0,
+        replay_buf_run_len,
+        [unpack_src]
+        {
+            TTI_UNPACR(unpack_src, 0b01000000 /*CH1_Y+=1*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_address_ADDR32);
+            TTI_NOP;
+
+            TTI_UNPACR(unpack_src, 0b01000000 /*CH1_Y+=1*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+            TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
+            TTI_NOP;
+        });
+
+    const std::uint32_t replay_cntx0 = TT_OP_REPLAY(0, replay_buf_half_len, 0, 0);
+    const std::uint32_t replay_cntx1 = TT_OP_REPLAY(replay_buf_half_len, replay_buf_half_len, 0, 0);
+    ckernel_unpack_template tmp(false, false, replay_cntx0, 0, 0, 0, replay_cntx1, 0, 0);
+    tmp.program();
+}
+
+/**
  * @brief Initialize the unpacker for a tilize operation.
  *
  * Disables face transpose, configures the unpacker into tileize mode (throttle, shift amount,
@@ -57,7 +89,9 @@ inline void _llk_unpack_tilize_mop_config_(const bool unpack_to_dest = false)
  *   - 8-bit formats: programs the 1x16 face x_dim per context and (for num_faces==4) the
  *     SCRATCH_SEC0_val preload used by the inline CFGSHIFTMASK. No MOP is programmed —
  *     the UNPACR sequence is issued inline by @ref _llk_unpack_tilize_.
- *   - non-8-bit formats: programs the whole-tile x_dim/z_dim descriptor state and the
+ *   - non-8-bit narrow tiles: programs the two-face row-wise replay template via
+ *     @ref _llk_unpack_narrow_tilize_mop_config_ for SrcA or direct-to-dest unpacking.
+ *   - other non-8-bit formats: programs the whole-tile x_dim/z_dim descriptor state and the
  *     MOP template via @ref _llk_unpack_tilize_mop_config_ (Blackhole workaround).
  *
  * @param unpack_src_format: Source data format of the operand in L1.
@@ -80,18 +114,16 @@ inline void _llk_unpack_tilize_init_(
 {
     LLK_ASSERT(face_r_dim == 1 || face_r_dim == 2 || face_r_dim == 4 || face_r_dim == 8 || face_r_dim == 16, "face_r_dim must be 1, 2, 4, 8, or 16 for tilize");
     LLK_ASSERT(num_faces == 2 || num_faces == 4, "num_faces must be 2 or 4 for tilize");
+    LLK_ASSERT(!narrow_tile || num_faces == 2, "A narrow tilize tile has exactly two vertically stacked faces");
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(0);
 
     // Program Ch1.Z stride from unpack_dst_format's datum size, required by the
     // UNPACR AddrMode 0b00010001 used on the 8-bit tilize path.
     cfg_reg_rmw_tensix<UNP0_ADDR_CTRL_ZW_REG_1_Zstride_RMW>(canonical_unpA_z_stride(unpack_dst_format));
 
-    // Clear Ch1.X and Ch1.Y start-counts once at init. Tilize's UNPACRs never
-    // increment Ch1.X or Ch1.Y (AddrMode 0b00010001 sets only Ch0.Z++/Ch1.Z++),
-    // so the counts stay at 0 through the whole tilize_block. With the counts at
-    // 0, Ch1.X/Y strides multiply out of the SrcA write address (SrcA_row =
-    // Ch1.Z*Zstride + Ch1.Y*Ystride + Ch1.X*Xstride + Base) and need not be
-    // programmed here.
+    // Clear Ch1.X and Ch1.Y start-counts once at init. Regular tilize's UNPACRs never increment
+    // them, while the narrow row-wise execute path resets Y for every tile and face. With X/Y at 0,
+    // their strides multiply out of the write address and need not otherwise be programmed here.
     TTI_SETADCXY(0b001, 0, 0, 0, 0, 0b1111);
 
     // Z_dim = num_faces, the per-operand baseline. The non-8-bit branch below overwrites it with 1,
@@ -122,8 +154,8 @@ inline void _llk_unpack_tilize_init_(
     unpack_config_u config   = {0};
     config.f.out_data_format = unpack_dst_format;
     config.f.throttle_mode   = 2;
-    config.f.tileize_mode    = 1;
-    config.f.shift_amount    = shift_amount;
+    config.f.tileize_mode    = narrow_tile ? 0 : 1;
+    config.f.shift_amount    = narrow_tile ? 0 : shift_amount;
 
     TT_SETDMAREG(0, LOWER_HALFWORD(config.val[0]), 0, LO_16(p_gpr_unpack::TMP0));
     TT_SETDMAREG(0, UPPER_HALFWORD(config.val[0]), 0, HI_16(p_gpr_unpack::TMP0));
@@ -152,6 +184,20 @@ inline void _llk_unpack_tilize_init_(
             TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, SCRATCH_SEC0_val_ADDR32);
         }
     }
+    else if (narrow_tile)
+    {
+        // A narrow tile is stored as a column of 16-wide faces with a full block-row pitch.
+        // CFGSHIFTMASK advances L1 by one dense block row after each 1x16 read, for both SrcA and
+        // direct-to-dest unpacks.
+        config_unpacker_x_end<p_setadc::UNP_A>(1);
+        cfg_reg_rmw_tensix<UNP0_ADDR_CTRL_XY_REG_1_Ystride_RMW>(canonical_unpA_y_stride(unpack_dst_format));
+        _llk_unpack_narrow_tilize_mop_config_(unpack_to_dest);
+
+        TT_SETDMAREG(0, LOWER_HALFWORD(shift_amount), 0, LO_16(p_gpr_unpack::TMP0));
+        TT_SETDMAREG(0, UPPER_HALFWORD(shift_amount), 0, HI_16(p_gpr_unpack::TMP0));
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+        TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, SCRATCH_SEC0_val_ADDR32);
+    }
     else
     {
         // Whole-tile unpacking (non-8-bit BH workaround): x_dim covers the entire tile, z_dim=1
@@ -178,8 +224,13 @@ inline void _llk_unpack_tilize_init_(
  *     4 UNPACRs + CFGSHIFTMASK for num_faces=4) plus a SrcB SET_DVALID + UNP_ZEROSRC handshake.
  *     Emits 1 DVALID per tile. No MOP; `face_r_dim` is not consumed by the sequence itself
  *     (already programmed via init's SCRATCH_SEC0_val preload) but drives the init-time preload.
- *   - non-8-bit formats: runs the whole-tile MOP programmed at init, and — when unpacking
+ *   - non-8-bit narrow tiles: replays the row-wise MOP for the two vertically stacked faces.
+ *   - other non-8-bit formats: runs the whole-tile MOP programmed at init, and — when unpacking
  *     32-bit datums to dest — manages the dest write address and completion handshake.
+ *
+ * Wormhole's block_ct_dim is folded into Blackhole's init-time ct_dim/L1 stride programming, so
+ * execute only needs tile_index. Similarly, init consumes num_faces to configure the 8-bit inline
+ * sequence or whole-tile descriptor; the narrow geometry is defined as exactly two faces.
  *
  * @param base_address: L1 base address of the source tile buffer.
  * @param tile_index: Column tile index selecting which tile to unpack.
@@ -194,13 +245,14 @@ inline void _llk_unpack_tilize_init_(
 inline void _llk_unpack_tilize_(
     const std::uint32_t base_address,
     const std::uint32_t tile_index,
-    std::uint32_t unpack_src_format                 = 0,
-    std::uint32_t unpack_dst_format                 = 0,
-    [[maybe_unused]] const std::uint32_t face_r_dim = FACE_R_DIM,
-    const std::uint32_t num_faces                   = 4,
-    const bool narrow_tile                          = false)
+    std::uint32_t unpack_src_format = 0,
+    std::uint32_t unpack_dst_format = 0,
+    const std::uint32_t face_r_dim  = FACE_R_DIM,
+    const std::uint32_t num_faces   = 4,
+    const bool narrow_tile          = false)
 {
     LLK_ASSERT(num_faces == 2 || num_faces == 4, "num_faces must be 2 or 4 for tilize");
+    LLK_ASSERT(!narrow_tile || num_faces == 2, "A narrow tilize tile has exactly two vertically stacked faces");
 
     volatile std::uint32_t tt_reg_ptr* cfg = get_cfg_pointer(); // get pointer to registers for current state ID
 
@@ -301,9 +353,81 @@ inline void _llk_unpack_tilize_(
         // Flip to the other context for the next tile
         switch_config_context(unp_cfg_context);
     }
+    else if (narrow_tile)
+    {
+        // Unpack the two vertically stacked narrow faces into one SrcA/dest tile. Advance Ch1.Z
+        // between faces so the second face writes at offset 1; CFGSHIFTMASK advances the L1 read.
+        std::uint32_t address = base_address + top_face_offset_address;
+        LLK_ASSERT(is_valid_L1_address(address), "L1 base_address must be in valid L1 memory region");
+
+        TTI_SETADCZW(0b001, 0, 0, 0, 0, 0b1111);
+        // The row-wise sequence leaves Ch1.Y at the last row of the bottom face.
+        // Restart every tile at row zero; otherwise only the next tile's bottom
+        // face (which explicitly resets Y below) is written to the correct rows.
+        TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b1010);
+        wait_for_next_context(2);
+
+        if (0 == unp_cfg_context)
+        {
+            cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address;
+        }
+        else
+        {
+            cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = address;
+        }
+        semaphore_post(semaphore::UNPACK_SYNC);
+
+        if (unpack_to_dest)
+        {
+            set_dst_write_addr(unp_cfg_context, unpack_src_format);
+            wait_for_dest_available();
+        }
+
+        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+
+        const std::uint32_t unpack_src = unpack_to_dest ? 0 : p_srcs::SrcA;
+
+        // Top face: each replayed row advances Ch1.Y and the L1 base by one dense row.
+        if (face_r_dim > 1)
+        {
+            ckernel_unpack_template::run(face_r_dim - 1, unp_cfg_context == 0 ? 0 : 0xffff);
+        }
+        TTI_UNPACR(unpack_src, 0b00010000 /*CH1_Z+=1*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+
+        // The last top-face row does not use the replayed base increment. Apply it here to
+        // reach row zero of the bottom face, then restart Ch1.Y in the next 16-row face slot.
+        if (0 == unp_cfg_context)
+        {
+            TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_address_ADDR32);
+        }
+        else
+        {
+            TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
+        }
+        TTI_NOP;
+        TTI_SETADCXY(p_setadc::UNP_A, 0, 0, 0, 0, 0b1010);
+
+        if (face_r_dim > 1)
+        {
+            ckernel_unpack_template::run(face_r_dim - 1, unp_cfg_context == 0 ? 0 : 0xffff);
+        }
+        TTI_UNPACR(unpack_src, 0, 0, 0, 0, 1, unpack_to_dest ? 0 : 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        if (!unpack_to_dest)
+        {
+            TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+        }
+
+        if (unpack_to_dest)
+        {
+            unpack_to_dest_tile_done(unp_cfg_context, unpack_src_format);
+        }
+
+        t6_semaphore_get(semaphore::UNPACK_SYNC);
+        switch_config_context(unp_cfg_context);
+    }
     else
     {
-        // Non-8-bit path: whole-tile unpack via BH workaround configuration (x_dim covers full tile).
+        // Regular non-8-bit path: whole-tile unpack via BH workaround configuration.
         std::uint32_t address = base_address + top_face_offset_address;
         LLK_ASSERT(is_valid_L1_address(address), "L1 base_address must be in valid L1 memory region");
 
@@ -360,8 +484,9 @@ inline void _llk_unpack_tilize_(
  *
  * Reverts the config @ref _llk_unpack_tilize_init_ wrote: tile-descriptor Z dim (dropped to 1 by
  * the non-8-bit init path) and X dim (written by that path only, never by the 8-bit one), unpack
- * config word 0 (clearing tilize and haloize mode) and Tile_x_dim_cntx0. x-start/x-end and the MOP
- * are reprogrammed by the next operation's init, so they are not restored here.
+ * config word 0 (clearing tilize and haloize mode), Tile_x_dim_cntx0, and the Ch1.Y counter used by
+ * the narrow row-wise path. x-start/x-end and the MOP are reprogrammed by the next operation's init,
+ * so they are not restored here.
  *
  * @param unpack_dst_format: Destination data format to restore in the unpack config.
  * @param tensor_shape: Tile geometry; total_num_faces() restores the descriptor Z dimension
@@ -391,6 +516,8 @@ inline void _llk_unpack_tilize_uninit_(const std::uint32_t unpack_dst_format, co
     // Load unpack config[0]
     TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC0_REG2_Out_data_format_ADDR32);
     cfg_reg_rmw_tensix<THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32, 0, 0xffffffff>(canonical_unpA_tile_x_dim_cntx(face_r_dim));
+    // Narrow tilize advances Ch1.Y once per row. Leave no row offset behind for the next unpack op.
+    TTI_SETADCXY(0b001, 0, 0, 0, 0, 0b1010);
     TTI_NOP;
 }
 

@@ -86,6 +86,10 @@ inline void _llk_pack_configure_addrmod_()
  * @param tile_c_dim: Tile column dimension (datums).
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  * @param num_tiles: Number of tiles processed per MOP run.
+ * @note Unlike Wormhole, no pack_dst_format, partial_face, or narrow_tile MOP arguments are needed.
+ *       Blackhole has one packer: face_r_dim/tile_c_dim select its interfaces and loop counts, while
+ *       configure_pack/set_packer_config handle BFP partial-face exponent sizing. Narrow tilize uses
+ *       the Default MOP through pack_init_apply rather than the full-width row-unswizzling MOP.
  * @note @ref _llk_pack_configure_addrmod_ must have programmed the ADDR_MOD slots for the same pack_mode.
  */
 template <PackMode pack_mode = PackMode::Default, bool zero_output = false>
@@ -347,14 +351,6 @@ inline void _llk_pack_mop_config_(
             0,
             1));
 
-        // if (partial_face) {
-        //     tmp.set_start_op(TT_OP_PACR(p_pacr::CFG_CTXT_0, p_pacr::NO_ROW_PAD_ZERO, p_pacr::DST_ACCESS_NORMAL_MODE, ADDR_MOD_0, p_pacr::ADDR_CNT_CTXT_0,
-        //     ZERO_OUTPUT_FLAG, p_pacr::ALL_INTF_ACTIVE, 0, MEGAROW, 0, 0, 1)); // Don't close the tile, point to the next face
-        //     tmp.set_loop_op0(TT_OP_INCADCXY(p_setadc::PAC, 0, 0, 1, 0)); // Inc ch0_y+=1 (addr_mod_0 will increment by 15)
-        //     tmp.set_loop_op1(TT_OP_PACR(p_pacr::CFG_CTXT_0, p_pacr::NO_ROW_PAD_ZERO, p_pacr::DST_ACCESS_NORMAL_MODE, ADDR_MOD_1, p_pacr::ADDR_CNT_CTXT_0,
-        //     ZERO_OUTPUT_FLAG, p_pacr::ALL_INTF_ACTIVE, 0, MEGAROW, 0, 0, 1)); // Close the tile
-        // }
-
         tmp.program();
     }
 }
@@ -396,6 +392,18 @@ inline void pack_init_apply(
         !mutex_ADC || pack_mode == PackMode::Default,
         "mutex_ADC is supported for PackMode::Default only: other modes issue ADC instructions from inside the MOP, "
         "which the mutex cannot cover");
+
+    if constexpr (pack_mode == PackMode::Tilize)
+    {
+        // Narrow tiles already leave unpack in row-major face order, so they must not go through
+        // the two-column row-unswizzling MOP.
+        if (tile_c_dim < TILE_C_DIM)
+        {
+            pack_init_apply<PackMode::Default, zero_output, skip_addrmod_config, skip_packer_strides, mutex_ADC>(
+                pack_src_format, face_r_dim, tile_c_dim, num_faces, num_tiles);
+            return;
+        }
+    }
 
     if constexpr (!skip_addrmod_config)
     {
