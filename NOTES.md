@@ -52,3 +52,8 @@
 - wait2 passed: fl10p4 motion 0.99368 vs bar 0.99350 pass (background pass too). st6 and fl15 motion rows not in yet.
 - fl10p4 land branch ttp/t1991-land-fl10p4 reset to origin/ltx-rt c24324150f4f + cherry-pick: head 1fc7ecd1a7bc (8 lines). Ponytail lane (opus): pass. `ttp checks --detach` in runs/8118, waiting (spill host down, blx04 quiet gate). Device check was on tree-393ca9623532 (before the sound commits; byte-identical unset==on, 0 misses).
 - On checks pass: tt-project/t1991/push-fl10p4.sh (ttp push --detach), then `ttp note "landed: <sha> fl10p4 <time PST>"`. Then st6 (393ca9623532) and fl15 (8cd2ea22cf38) when their motion rows pass: probe wait2 only shows one line; check `python3 tt-project/t1971/cpurows1971.py fl10p4 st6 fl15` from project root.
+
+## 14:47 PST (run 8122)
+- fl10p4 checks rc 0 on 1fc7ecd1a7bc; `ttp push --detach` started 14:46 PST, marker state/pushes/t1991-20261216-224605-3199408.json (probe: ttp push --result <marker>).
+- st6 and fl15 motion rows still not in (fl15 background pass 0.97325 vs 0.97139). Wait: python3 /home/smarton/fasth3/tt-metal/tt-project/t1971/cpurows1971.py fl10p4 st6 fl15 (task 1971 stall: one scoring place only; coordinator asked it to fix).
+- Next: after push result -> `ttp note "landed: <sha> fl10p4 <time PST>"`; then st6 (393ca9623532), fl15 (8cd2ea22cf38) each alone when its motion row passes (rebase onto ltx-rt tip, checks, ponytail, push); test-only commit (follow-up 24348); sulphur note, ROWS note, box-hours, result.json.
