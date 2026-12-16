@@ -331,7 +331,7 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_round_to_bfp,
-            (APPROX, 8 /* ITERATIONS */, 7 /* MANT_BITS */),
+            (APPROX, 8 /* ITERATIONS */, 7 /* MANT_BITS */, true /* INPUT_FP32 */),
             idst,
             VectorMode::RC));
     } else if constexpr (in_format == DataFormat::Bfp4_b && out_format == DataFormat::UInt16) {
@@ -409,7 +409,7 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_round_to_bfp,
-            (APPROX, 8 /* ITERATIONS */, 3 /* MANT_BITS */),
+            (APPROX, 8 /* ITERATIONS */, 3 /* MANT_BITS */, true /* INPUT_FP32 */),
             idst,
             VectorMode::RC));
     } else if constexpr (

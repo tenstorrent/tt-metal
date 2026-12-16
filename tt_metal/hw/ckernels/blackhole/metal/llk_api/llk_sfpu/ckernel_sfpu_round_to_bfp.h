@@ -26,7 +26,9 @@ namespace sfpu {
 // 2^127 (no exact down-scale to [1, 2) exists for them), are left to the packer.
 // The host aligns each mantissa to the block exponent with a right shift, which drops the bits below 2^-23 of the
 // block scaled to [1, 2), and rounds what is left. Clearing those bits of a scaled value v (the lowest 127 - exponent
-// of its mantissa, all of them below 2^-23) keeps a value just above a tie on the host's side of it.
+// of its mantissa, all of them below 2^-23) keeps a value just above a tie on the host's side of it. Only a Float32
+// source has such bits near a tie: a bfloat16 or bfloat8_b value with any of them is below 2^-16 of its block, which
+// rounds to 0 either way.
 sfpi_inline sfpi::vFloat round_to_bfp_host_aligned(sfpi::vFloat v) {
     const sfpi::vInt dropped = 127 - sfpi::exexp(v, sfpi::ExponentMode::Biased);
     v_if(dropped >= 24) { v = 0.0f; }
@@ -38,7 +40,7 @@ sfpi_inline sfpi::vFloat round_to_bfp_host_aligned(sfpi::vFloat v) {
     return v;
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS, std::uint32_t MANT_BITS>
+template <bool APPROXIMATION_MODE, int ITERATIONS, std::uint32_t MANT_BITS, bool INPUT_FP32 = false>
 inline void calculate_round_to_bfp() {
     static_assert(MANT_BITS == 7 || MANT_BITS == 3, "Bfp8_b keeps 7 mantissa bits, Bfp4_b 3");
     constexpr float ROUNDING_CONSTANT = 1.5f * static_cast<float>(1u << (24 - MANT_BITS));
@@ -65,10 +67,14 @@ inline void calculate_round_to_bfp() {
         v_if(block_exp > 0 && block_exp < 254) {
             const sfpi::vFloat to_unit = sfpi::setexp(sfpi::vFloat(1.0f), 254 - block_exp);
             const sfpi::vFloat from_unit = sfpi::setexp(sfpi::vFloat(1.0f), block_exp);
-            const sfpi::vFloat even_rounded =
-                (round_to_bfp_host_aligned(even * to_unit) + ROUNDING_CONSTANT) - ROUNDING_CONSTANT;
-            const sfpi::vFloat odd_rounded =
-                (round_to_bfp_host_aligned(odd * to_unit) + ROUNDING_CONSTANT) - ROUNDING_CONSTANT;
+            sfpi::vFloat even_scaled = even * to_unit;
+            sfpi::vFloat odd_scaled = odd * to_unit;
+            if constexpr (INPUT_FP32) {
+                even_scaled = round_to_bfp_host_aligned(even_scaled);
+                odd_scaled = round_to_bfp_host_aligned(odd_scaled);
+            }
+            const sfpi::vFloat even_rounded = (even_scaled + ROUNDING_CONSTANT) - ROUNDING_CONSTANT;
+            const sfpi::vFloat odd_rounded = (odd_scaled + ROUNDING_CONSTANT) - ROUNDING_CONSTANT;
             sfpi::dst_reg[0] =
                 sfpi::copysgn(sfpi::min(sfpi::abs(even_rounded), sfpi::vFloat(LARGEST)) * from_unit, even);
             sfpi::dst_reg[1] = sfpi::copysgn(sfpi::min(sfpi::abs(odd_rounded), sfpi::vFloat(LARGEST)) * from_unit, odd);
