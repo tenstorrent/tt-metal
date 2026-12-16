@@ -85,7 +85,8 @@ void connect_inter_domain(
 
 // Serialize commands on this port. Requires a live router and a `timeout` of 1 to 2^32 - 1 ms; a precondition
 // failure throws std::runtime_error without modifying the port. Returns in DRAIN with no pending request.
-// Disables splitting onto an auxiliary port even if the port is already idle.
+// Disables splitting onto an auxiliary port even if the port is already idle. Stops no requests: the caller stops them
+// (stop_inter_domain_requests) before a graceful disconnect, since what a handler sends after it is dropped in DRAIN.
 //
 // A graceful disconnect from service requires the peer's marker within `timeout`, which the router times. Without it
 // the router enters NOTIFY_HOST, which a late marker does not leave, and the call throws std::runtime_error naming that
@@ -111,12 +112,15 @@ InterDomainExitTable get_inter_domain_exit_table(
 
 // Opens `port` as the exit toward its connected domain on each of `handlers`: a request the handler looks up after
 // the call is accepted and leaves by `port`. Loads the entry, or reopens it after a stop; an entry the handler
-// already holds for that domain is replaced. A sender that already holds a connection to another port's router keeps
+// already holds for that domain is replaced. First it closes, as stop_inter_domain_requests does, every other open
+// entry whose exit is `port` (its chip and cable direction), so a request for a domain the port served before is
+// rejected. A sender that already holds a connection to another port's router keeps
 // sending on that connection, so replace an entry only while no such sender runs. Call it once both hosts have
 // confirmed the connect.
 // Requires a live router in SERVICE_TRAFFIC with no unfinished request, and a free entry in every table; a failed
-// precondition throws std::runtime_error with no table written. One block read, then one table read and at most
-// two flushed writes per handler; does not wait on a handler. Serialize the calls that name one handler.
+// precondition throws std::runtime_error with no table written. One block read, then one table read, one flushed
+// write per entry closed and at most two more flushed writes per handler; does not wait on a handler. Serialize the
+// calls that name one handler.
 void set_inter_domain_exit(const InterDomainPort& port, std::span<const InterDomainRequestHandler> handlers);
 
 // Stops new requests toward `peer_domain_id` on each of `handlers`: clears its exit for that domain, so the next

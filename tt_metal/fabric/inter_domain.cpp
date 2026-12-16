@@ -613,6 +613,7 @@ void set_inter_domain_exit(const InterDomainPort& port, std::span<const InterDom
 
     // Every table is read and given an entry before any is written.
     std::vector<size_t> picks;  // each handler's entry: the one holding the domain, else the first free one
+    std::vector<std::vector<size_t>> closes;  // each handler's other open entries whose exit is `port`
     for (const auto& handler : handlers) {
         const auto table = read_exit_table(fabric, handler);
         std::optional<size_t> pick;
@@ -634,8 +635,17 @@ void set_inter_domain_exit(const InterDomainPort& port, std::span<const InterDom
             domain,
             INTER_DOMAIN_EXIT_ENTRIES);
         picks.push_back(*pick);
+        auto& names_port = closes.emplace_back();
+        for (size_t i = 0; i < INTER_DOMAIN_EXIT_ENTRIES; ++i) {
+            if (i != *pick && table.entries[i].exit == exit) {
+                names_port.push_back(i);
+            }
+        }
     }
     for (size_t k = 0; k < handlers.size(); ++k) {
+        for (size_t i : closes[k]) {
+            write_exit_table_word(fabric, handlers[k], exit_entry_offset(i, offsetof(InterDomainExitEntry, exit)), 0);
+        }
         write_exit_table_word(
             fabric, handlers[k], exit_entry_offset(picks[k], offsetof(InterDomainExitEntry, domain_id)), domain);
         write_exit_table_word(
