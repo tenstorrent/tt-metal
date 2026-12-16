@@ -457,6 +457,17 @@ change that keeps every output byte identical (thread placement, scheduling, a c
 by its own unit test (marked ISOLATION_TEST when F339 asks) and nothing else: no accuracy suite, no deep sweep, no ladder.
 The full accuracy / isolation / ladder gate is for changes that touch device programs, served data or numerics.
 
+Review every new test's design before it runs; cut what is not needed (owner, 2026-12-16, binding: "you are the
+overseer, your mission is to detect stupid tests, tests that we don't need"). Before a test written by an agent goes
+into a gate, read what it runs and ask what each part is for. The standard form for a check at a long history is ONE
+chunk at that position: the history filled (or loaded from the golden's state before the last chunk, as the ladder's
+`last` rung), then the chunk measured or compared (e.g. 512k -> 512k + 8k). Never build the whole history chunk by
+chunk on the device unless the question is the device's own history build, and then say so and run it rarely.
+Expensive checks (a readback of large tensors, a second reference op, per-call verification) run on one or a few
+calls, not on every call of every chunk. DeepSeek-V4.1 GL.3, 2026-12-16: a layers 0-2 golden check at 512k built all
+64 chunks on the device layer by layer, with a block-top-k verification and an 8192 x 512 readback on every call;
+the one-chunk form (golden state at 516,096 + the last chunk) checks the same long-history paths in seconds.
+
 Before parking a fix "for the owner", look for the variant inside the rules and queue that (owner, 2026-12-04,
 DeepSeek-V4.1: the MoE fold and the snapshot fan-out were parked as "touches the MoE" / "changes the tt-d-gen contract";
 the owner asked twice "why do you need my decision". A fan-out once a chunk kept the contract; the owner allows a change
