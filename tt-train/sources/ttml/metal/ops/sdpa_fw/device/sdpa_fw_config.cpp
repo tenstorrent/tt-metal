@@ -534,6 +534,34 @@ double makespan_us(
     return makespan;
 }
 
+// Heavy/light chunk pairs (main's causal placement) when the chunk count is even and the pairs cover the
+// cores and fit the runtime args; empty otherwise.
+std::vector<CoreUnits> paired_units(
+    const SDPAForwardShape& shape, const SDPAForwardChunks& chunks, uint32_t num_cores) {
+    const uint32_t q_num_chunks = shape.St / chunks.Sq_chunk_t;
+    const uint32_t num_stacks = shape.batch * shape.q_heads / chunks.heads_per_item;
+    if (q_num_chunks % 2U != 0U || num_stacks * (q_num_chunks / 2U) < num_cores) {
+        return {};
+    }
+    std::vector<CoreUnits> per_core =
+        whole_units_of(ttml::metal::split_items_paired(num_stacks, q_num_chunks, num_cores));
+    if (!fits_runtime_args(per_core)) {
+        per_core.clear();
+    }
+    return per_core;
+}
+
+// From this head width on, an uncut causal schedule keeps main's heavy/light pairs instead of going longest
+// first. The model ranks the two placements right up to D = 128 but not at D = 256, where it under-rates
+// longest first (pred/meas 0.93 to 0.98 against 1.25 to 1.38 at D <= 128). p150b, 110 cores, warmup 3 and
+// 20 launches, longest first against pairs at the same chunking (us):
+//   D = 256: qwen3_8_tp4_s8192 6562.5 / 6098.4 (+7.6%), gemma7b_h16_s8k 17598.4 / 17512.7 (+0.5%),
+//            qwen38_h6kv1_s16k 26121.6 / 26561.3 (-1.7%)
+//   D <= 128: longest first 1.6% (llama3_8b_s16k) to 43% (gpt2s_h12_s2k) faster on every shape where
+//            the two placements differ
+// So at D = 256 the uncut program is main's, never slower than it; a cut schedule still has to beat it.
+constexpr uint32_t kPairsFromQkTiles = 8U;
+
 }  // namespace
 
 SDPAForwardSchedule make_schedule(
@@ -553,9 +581,18 @@ SDPAForwardSchedule make_schedule(
         // can not keep more cores busy than there are items, and the idle cores are dropped below.
         const uint32_t uncut_cores = max_pieces > 1U ? num_cores : std::min(num_cores, total_items);
         schedule = schedule_pieces(shape, chunks, uncut_cores, 1U);
+        if (shape.qWt >= kPairsFromQkTiles) {
+            std::vector<CoreUnits> pairs = paired_units(shape, chunks, num_cores);
+            if (!pairs.empty()) {
+                const double pairs_us = makespan_us(shape, chunks, pairs, num_cores);
+                schedule = SDPAForwardSchedule{.per_core = std::move(pairs), .predicted_us = pairs_us};
+            }
+        }
         if (max_pieces > 1U) {
             SDPAForwardSchedule cut = schedule_pieces(shape, chunks, num_cores, max_pieces);
-            if (!cut.per_core.empty() && (schedule.per_core.empty() || cut.predicted_us < schedule.predicted_us)) {
+            // A cut run that finds nothing to cut is longest first again; it must not displace the pairs.
+            if (!cut.per_core.empty() && cut.num_slots > 0U &&
+                (schedule.per_core.empty() || cut.predicted_us < schedule.predicted_us)) {
                 schedule = std::move(cut);
             }
         }
@@ -563,14 +600,7 @@ SDPAForwardSchedule make_schedule(
     if (schedule.per_core.empty() && shape.mask_type == AttentionMaskType::Causal) {
         // Longest-first scatters a stack's items over the cores, so its lists outgrow the runtime args at
         // about 112 items per core. Heavy/light pairs balance nearly as well and fold into a few runs.
-        const uint32_t q_num_chunks = shape.St / chunks.Sq_chunk_t;
-        const uint32_t num_stacks = shape.batch * shape.q_heads / chunks.heads_per_item;
-        if (q_num_chunks % 2U == 0U && num_stacks * (q_num_chunks / 2U) >= num_cores) {
-            schedule.per_core = whole_units_of(ttml::metal::split_items_paired(num_stacks, q_num_chunks, num_cores));
-            if (!fits_runtime_args(schedule.per_core)) {
-                schedule.per_core.clear();
-            }
-        }
+        schedule.per_core = paired_units(shape, chunks, num_cores);
     }
     if (schedule.per_core.empty()) {
         schedule.per_core =
