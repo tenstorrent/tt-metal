@@ -21,6 +21,7 @@
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_placement.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_cell_runs.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_taps_spans.hpp"
 
 namespace ttnn::prim {
 
@@ -337,10 +338,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     };
 
     const bool banded = geo.banded();
-    // TAPS with spans: the band is a ring of the compute side (cb_band), which the writer hart stages before anything
-    // else (one producer: every NEO sees the ring whole), and every NEO waits for once and unpacks its units as spans
-    // from; the gather reader reads the other units' sticks from it, at the address the writer leaves in a word that
-    // the two kernels share.
+    // TAPS with spans: the band is a ring of the compute side (cb_band), which the writer hart reserves and pushes (one
+    // producer: every NEO sees the ring whole) and the NEOs unpack their units as spans from; the gather reader's
+    // threads stage it and read the other units' sticks from it, at the address the writer leaves in a word that the
+    // two kernels share, and tell the writer through the semaphore band_ready what of it has landed.
     const bool spans = geo.spans_regime;
     tt::tt_metal::Group<ScratchpadSpec> scratchpads;
     if (spans) {
@@ -418,16 +419,25 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             !rotated,
             page_pitch,
             geo.stick_bytes());
-        // The band: input rows of a height-sharded input at a pitch of whole L1 rows of 32 values.
+        // The band: input rows of a height-sharded input at a pitch of whole L1 rows of 32 values, laid out in rounds
+        // (a row of each thread) of whole tiles, from an image without padding above it.
         TT_FATAL(
             geo.source == cg::Source::Shard && geo.band_row_sticks() >= geo.w &&
-                geo.band_row_sticks() * geo.c_in % cg::kTile == 0,
-            "conv2d codegen: spans need a height-sharded input ({}) and a band row of whole L1 rows ({} sticks of {} "
-            "channels for {} input sticks)",
+                geo.band_row_sticks() * geo.c_in % cg::kTile == 0 &&
+                conv2d_spans::band_rounds_are_tiles(u32(plan.C()), u32(geo.band_row_sticks()), u32(geo.c_in)) &&
+                geo.pt == 0,
+            "conv2d codegen: spans need a height-sharded input ({}), a band row of whole L1 rows and a round of {} of "
+            "them of whole tiles ({} sticks of {} channels for {} input sticks) and no padding above the image ({})",
             geo.source == cg::Source::Shard,
+            plan.C(),
             geo.band_row_sticks(),
             geo.c_in,
-            geo.w);
+            geo.w,
+            geo.pt);
+        TT_FATAL(
+            plan.band_rounds() >= 1,
+            "conv2d codegen: spans need a band of at least one round ({})",
+            plan.band_rounds());
         // The cluster's tile-rows are dealt to its NEOs in runs, each NEO's run one block of the output's shard.
         TT_FATAL(
             plan.out_in_place() && geo.n_t() == plan.n_b() &&
@@ -507,12 +517,16 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
          {"in_c_tiles", geo.c_in_t()},
          {"page_pitch", page_pitch},
          {"band_stage_batch", plan.band_stage_batch()}});
-    if (band_chunk) {
+    if (band_chunk || spans) {
         set_args(reader.compile_time_args, {{"band_read_bytes", cg::kBandReadBytes}});
     }
     set_args(reader.compile_time_args, {{"window_depth_blocks", plan.window_depth_blocks()}});
     if (spans) {
-        set_args(reader.compile_time_args, {{"neo_tile_rows", run_rows}, {"band_row_sticks", geo.band_row_sticks()}});
+        set_args(
+            reader.compile_time_args,
+            {{"neo_tile_rows", run_rows},
+             {"band_row_sticks", geo.band_row_sticks()},
+             {"band_push_rounds", cg::kBandPushRounds}});
     }
     if (window_gathered) {
         set_args(reader.compile_time_args, {{"window_block_rows", plan.group_rows_dealt}});
@@ -734,7 +748,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
              {"neo_tile_rows", run_rows},
              {"neo_run_tiles", out_block},
              {"band_row_sticks", geo.band_row_sticks()},
-             {"band_entries", plan.band_entries()}});
+             {"band_entries", plan.band_entries()},
+             {"band_push_rounds", cg::kBandPushRounds}});
     }
     // A NEO's run of the cluster's output tiles, by tile-rows or by cells: its block of the borrowed output.
     const std::vector<std::pair<std::string, i64>> window_ring_ct = {
@@ -754,7 +769,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         compute.runtime_arg_schema.runtime_arg_names = {"num_rounds", "band_rows"};
     }
     if (spans) {
-        append(compute.runtime_arg_schema.runtime_arg_names, {"round_start", "band_first"});
+        compute.runtime_arg_schema.runtime_arg_names.push_back("round_start");
     }
     if (shares_arg) {
         compute.runtime_arg_schema.runtime_arg_names.push_back("wmc_shares");
@@ -807,22 +822,25 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         set_args(writer.compile_time_args, {{"neo_run_tiles", out_block}});
     }
     if (spans) {
-        TT_FATAL(W == 1, "conv2d codegen: spans need one writer hart, which stages the band ({} harts)", W);
+        TT_FATAL(W == 1, "conv2d codegen: spans need one writer hart, which pushes the band ({} harts)", W);
         writer.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_band"}, "cb_band"));
-        writer.tensor_bindings.push_back({.tensor_parameter_name = kInput, .accessor_name = "input"});
         writer.semaphore_bindings.push_back(
             {.semaphore_spec_name = tt::tt_metal::SemaphoreSpecName{kBandReady}, .accessor_name = kBandReady});
         writer.scratchpad_bindings.push_back(
             {.scratchpad_spec_name = tt::tt_metal::ScratchpadSpecName{kBandBase}, .accessor_name = kBandBase});
         set_args(
             writer.compile_time_args,
-            {{"in_w", geo.w},
-             {"stick_bytes", geo.stick_bytes()},
-             {"in_shard_rows", geo.in_shard_rows},
+            {{"in_h", geo.h},
+             {"in_c", geo.c_in},
+             {"out_h", geo.h_out},
+             {"out_w", geo.w_out},
+             {"out_positions", geo.m()},
+             {"stride_h", geo.sh},
+             {"window_reach_rows", geo.dh * (geo.kh - 1)},
+             {"neo_tile_rows", run_rows},
              {"band_row_sticks", geo.band_row_sticks()},
              {"band_entries", plan.band_entries()},
-             {"band_read_bytes", cg::kBandReadBytes},
-             {"band_stage_batch", plan.band_stage_batch()}});
+             {"band_push_rounds", cg::kBandPushRounds}});
     }
     writer.tensor_bindings.push_back({.tensor_parameter_name = kOutput, .accessor_name = "output"});
     set_args(writer.compile_time_args, threads_ct);
@@ -832,9 +850,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         writer.runtime_arg_schema.runtime_arg_names = {"window_rows"};
     } else {
         writer.runtime_arg_schema.runtime_arg_names = {"num_rounds", "round_start", "col_start"};
-    }
-    if (spans) {
-        append(writer.runtime_arg_schema.runtime_arg_names, {"band_first", "band_sticks"});
     }
     if (rotated) {
         writer.runtime_arg_schema.runtime_arg_names.push_back("round_rot");
@@ -925,7 +940,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         }
         if (spans) {
             c["round_start"][core] = u32(a.round_start);
-            c["band_first"][core] = u32(a.band_first);
         }
         if (out_shadow) {
             c["col_start"][core] = u32(a.col_start);
@@ -940,10 +954,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             w["num_rounds"][core] = u32(a.num_rounds);
             w["round_start"][core] = u32(a.round_start);
             w["col_start"][core] = u32(a.col_start);
-        }
-        if (spans) {
-            w["band_first"][core] = u32(a.band_first);
-            w["band_sticks"][core] = u32(a.band_sticks);
         }
         if (rotated) {
             w["round_rot"][core] = u32(a.round_rot);
