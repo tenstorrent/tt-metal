@@ -510,13 +510,24 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "mistral_large_4",
             config="sc1_4x4",
             hosts=self.SC4_HOSTS[:1],
-            extra_env={"PREFILL_SCALED_FP8_KV_CACHE": "0", "PREFILL_NUM_USERS": "1"},
+            extra_env={"PREFILL_SCALED_FP8_KV_CACHE": "0"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         # (the harness's ranks inherit the caller's env; tt-run's do not: the launch is what must carry it)
         launch = " ".join(self.one_record(records, "runner_launch")["args"])
         self.assertIn("export PREFILL_SCALED_FP8_KV_CACHE=0;", launch)
         self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_NUM_USERS"], "1")
+
+    def test_ml4_bf16_respects_explicit_slot_override(self):
+        result, records = self.run_harness(
+            "mistral_large_4",
+            config="sc1_4x4",
+            hosts=self.SC4_HOSTS[:1],
+            extra_env={"PREFILL_SCALED_FP8_KV_CACHE": "0", "PREFILL_NUM_USERS": "2"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_NUM_USERS"], "2")
+        self.assertEqual(self.one_record(records, "producer")["env"]["PREFILL_NUM_USERS"], "1")
 
     def test_ml4_kv_error_bars_fail_the_gate_when_breached_unechoed_or_short(self):
         reasons = {

@@ -387,8 +387,12 @@ case "${MODEL}" in
     # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/mistral_large_4_4x4.json"
-    # Both legs reserve the manifest's KV slots. The producer still sends one request by default.
-    SC1_NUM_USERS=${PREFILL_NUM_USERS:-$(manifest_env PREFILL_NUM_USERS)}
+    # Five slots were measured with scaled FP8 only. Keep the BF16 fallback at one unless explicitly overridden.
+    if [ "${PREFILL_SCALED_FP8_KV_CACHE:-1}" = 0 ]; then
+      SC1_NUM_USERS=${PREFILL_NUM_USERS:-1}
+    else
+      SC1_NUM_USERS=${PREFILL_NUM_USERS:-$(manifest_env PREFILL_NUM_USERS)}
+    fi
     CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
     PP_4X4_HOSTS=1
     PP_RANKS=2
@@ -425,7 +429,7 @@ case "${MODEL}" in
     # validated. No CI leg runs it and no bars are committed; a host test keeps the switch working (the KV table
     # publishes the bf16 cache as stored, 32 x 1152 B = 36,864 B chunks: test_kv_chunk_table.py::
     # test_mistral_large_4_table_publishes_72_kv_rows_as_stored[bf16-fallback]). When the fallback is needed,
-    # use PREFILL_SCALED_FP8_KV_CACHE=0 PREFILL_NUM_USERS=1 for one slot. The scaled-FP8 bars still apply. A
+    # use PREFILL_SCALED_FP8_KV_CACHE=0 for one slot. The scaled-FP8 bars still apply. A
     # breach fails the gate, and says only that bf16 reads worse than scaled FP8 on that layer. Every layer's measured
     # PCC and NRMSE land in <run dir>/prefill_summaries/pcc/mistral_large_4/pcc_verdict/rank*.json either way.
     ;;
