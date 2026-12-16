@@ -14,6 +14,7 @@ Implements the Qwen3 architecture:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
@@ -58,6 +59,10 @@ class Qwen3Config:
     rope_scaling: Qwen3RopeScalingConfig = field(default_factory=Qwen3RopeScalingConfig)
 
 
+def _is_positive_finite_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+
+
 def create_qwen3_config_from_hf(
     hf_config,
     max_sequence_length: int,
@@ -65,26 +70,40 @@ def create_qwen3_config_from_hf(
 ) -> Qwen3Config:
     """Create a Qwen3Config from a HuggingFace config object."""
     rope_params = getattr(hf_config, "rope_parameters", None) or getattr(hf_config, "rope_scaling", None) or {}
-    rope_type = (
-        (rope_params.get("rope_type") or rope_params.get("type") or "default")
-        if isinstance(rope_params, dict)
-        else "default"
-    )
+    raw_rope_type = rope_params.get("rope_type") if isinstance(rope_params, dict) else None
+    if raw_rope_type is None and isinstance(rope_params, dict):
+        raw_rope_type = rope_params.get("type")
+    rope_type = "default" if raw_rope_type is None else raw_rope_type
     if rope_type == "llama3":
         factor = rope_params.get("factor")
         orig_len = rope_params.get("original_max_position_embeddings")
-        if factor is None or orig_len is None:
+        if (
+            not _is_positive_finite_number(factor)
+            or isinstance(orig_len, bool)
+            or not isinstance(orig_len, int)
+            or orig_len <= 0
+        ):
             raise ValueError(
-                "llama3 rope scaling requires 'factor' and 'original_max_position_embeddings' "
+                "llama3 rope scaling requires positive 'factor' and positive int 'original_max_position_embeddings' "
                 f"(got factor={factor!r}, original_max_position_embeddings={orig_len!r})"
             )
-        high_freq = rope_params.get("high_freq_factor")
-        low_freq = rope_params.get("low_freq_factor")
+        raw_high = rope_params.get("high_freq_factor")
+        raw_low = rope_params.get("low_freq_factor")
+        high_freq = 4.0 if raw_high is None else raw_high
+        low_freq = 1.0 if raw_low is None else raw_low
+        if (
+            not (_is_positive_finite_number(high_freq) and _is_positive_finite_number(low_freq))
+            or low_freq >= high_freq
+        ):
+            raise ValueError(
+                "llama3 rope scaling requires positive finite low_freq_factor < high_freq_factor "
+                f"(got low_freq_factor={low_freq!r}, high_freq_factor={high_freq!r})"
+            )
         rope_scaling = Qwen3RopeScalingConfig(
-            scaling_factor=factor,
+            scaling_factor=float(factor),
             original_context_length=orig_len,
-            high_freq_factor=4.0 if high_freq is None else high_freq,
-            low_freq_factor=1.0 if low_freq is None else low_freq,
+            high_freq_factor=float(high_freq),
+            low_freq_factor=float(low_freq),
         )
     elif rope_type == "default":
         rope_scaling = Qwen3RopeScalingConfig()
