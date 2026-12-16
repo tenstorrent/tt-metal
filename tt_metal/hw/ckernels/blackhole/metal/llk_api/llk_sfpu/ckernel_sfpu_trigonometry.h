@@ -448,6 +448,8 @@ inline void calculate_atan() {
     }
 }
 
+// narrow_dest: the result is rounded to a 16-bit Dest, which stores a -NaN as -inf.
+template <bool narrow_dest>
 sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
     sfpi::lreg_pressure _;
 
@@ -488,9 +490,16 @@ sfpi_inline sfpi::vFloat sfpu_asin_fp32(sfpi::vFloat x) {
 
     r = sfpi::copysgn(r, x);
 
-    // Domain error for |x| > 1.
-    v_if(half_d < 0.0f) { r = std::numeric_limits<float>::quiet_NaN(); }
-    v_endif;
+    // Domain error for |x| > 1 (half_d < 0). For a 16-bit Dest a NaN input (half_d > 0.5f in the
+    // float total order) also takes +NaN, stored as +inf: the copysgn above would hand a -NaN
+    // input's sign to its result, stored as -inf.
+    if constexpr (narrow_dest) {
+        v_if(half_d < 0.0f || half_d > 0.5f) { r = std::numeric_limits<float>::quiet_NaN(); }
+        v_endif;
+    } else {
+        v_if(half_d < 0.0f) { r = std::numeric_limits<float>::quiet_NaN(); }
+        v_endif;
+    }
 
     return r;
 }
@@ -557,13 +566,8 @@ inline void calculate_asin() {
         sfpi::vFloat result;
 
         // Both dest modes run sfpu_asin_fp32; a 16-bit Dest rounds its result once.
-        result = sfpu_asin_fp32(in);
+        result = sfpu_asin_fp32<!is_fp32_dest_acc_en>(in);
         if constexpr (!is_fp32_dest_acc_en) {
-            // sfpu_asin_fp32's copysgn hands a NaN the input's sign, and a 16-bit Dest stores
-            // -NaN as -inf. Clear it so a NaN stays +inf: |asin| is at most pi/2, so the only
-            // non-finite result is a NaN.
-            v_if(!sfpi::is_finite(result)) { result = sfpi::setsgn(result, 0 /*sgn*/); }
-            v_endif;
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
         }
 

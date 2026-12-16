@@ -2466,3 +2466,40 @@ def test_exponential_clamp_negative(clamp_negative: bool):
     assert torch.all(
         is_valid
     ), f"Test failed: {(~is_valid).sum()} elements outside tolerance (atol={atol}, rtol={rtol})"
+
+
+# asin/acos/atan on a 16-bit Dest: a NaN input, either sign, and asin/acos's out-of-domain input
+# must store as +inf. A -NaN reaching the narrowing as -NaN would store as -inf.
+@parametrize(
+    mathop=[MathOperation.Asin, MathOperation.Acos, MathOperation.Atan],
+    input_dimensions=[[64, 64]],
+)
+def test_eltwise_unary_sfpu_inverse_trig_nan_sign_bf16(mathop, input_dimensions):
+    formats = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    src_A = torch.full((num_elements,), 0.5, dtype=torch.float32)
+    src_A[0] = float("nan")
+    src_A[1] = _NEGATIVE_NAN
+    src_A[2] = 2.0
+    src_B = torch.zeros(num_elements, dtype=torch.float32)
+
+    res = torch.tensor(
+        eltwise_unary_sfpu(
+            formats=formats,
+            dest_acc=DestAccumulation.No,
+            approx_mode=ApproximationMode.No,
+            mathop=mathop,
+            fast_mode=FastMode.No,
+            input_dimensions=input_dimensions,
+            src_A=src_A,
+            src_B=src_B,
+            check_golden=False,
+        ),
+        dtype=torch.float32,
+    )
+
+    assert res[0] == float("inf"), f"{mathop.name}(+NaN) returned {res[0].item()!r}"
+    assert res[1] == float("inf"), f"{mathop.name}(-NaN) returned {res[1].item()!r}"
+    if mathop != MathOperation.Atan:
+        assert res[2] == float("inf"), f"{mathop.name}(2.0) returned {res[2].item()!r}"
+    assert torch.isfinite(res[3:]).all(), f"{mathop.name}(0.5) is not finite"
