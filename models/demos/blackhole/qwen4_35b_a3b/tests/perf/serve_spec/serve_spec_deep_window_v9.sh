@@ -1,0 +1,62 @@
+#!/bin/bash
+# v9 (K-H e2e, D-784 follow-up): scorer OFF (S0) vs ON (S1, QWEN4_QSA_SCORE_ROWS=1) at deep context; same build/env otherwise (served env D: paged e4m3 pool, MOE_STREAM, 4 lanes, ctx 1048576).
+# Depth = FILL filler tokens + 529 real GSM8K ids per lane, prefilled by generate_wide's forced-accept rounds (cheapest honest way); QWEN4_G2_RESERVE_ROWS = depth + new + margin. No AR ref (cached ref is ctx 2304 only).
+#   env: FILL (32768) NEW (256) CELLS ("S0 S1") TREE (scratch = serve_spec + wide_acc merge) CELL_TO (14400) REF_PROMPTS. Stop rule as v8: hang/DeviceTimeout -> SIGTERM only, exit 9.
+#!/bin/bash
+# Stop rule: DeviceTimeout / 'Setting power state failed' / a hang (cell timeout) -> SIGTERM only, no reset, the claim is kept if a process still holds a chip, exit 9.
+# exit: 0 done | 3 preflight/load/claim (retry) | 4 CHIP_HOLD | 9 hang / device error | 2 a cell crashed (the window continues to the next variant, rc kept)
+P=${P:-/home/ttuser/ssinghal/qwen4_program}; CH=${CH:-$P/bin/chips.sh}; TREE=${TREE:-/home/ttuser/ssinghal/wt/qwen4_kh_e2e}; BUILT=${BUILT:-/home/ttuser/ssinghal/wt/qwen4_merged_build}
+PY=${PY:-/home/ttuser/ssinghal/main/tt-metal/python_env/bin/python}; TASK=${TASK:-qwen4-khe2e}; T=models/demos/blackhole/qwen4_35b_a3b; WD=$T/tests/perf/wide
+HERE=$(cd "$(dirname "$0")" && pwd); SPEC=${SPEC:-$P/b7/b7-serving/s4/serve_spec/b4_1m_e4m3_tip_k7_vlm_l1s6144.spec.json}
+SRVLOG=${SRVLOG:-$P/b7/b7-serving/serve_spec/eval_b4_1216_1013Z/server.log}
+OUT=${OUT:-$P/serve_spec_repro/kh_e2e_$(date -u +%m%d_%H%MZ)}; mkdir -p "$OUT/req" "$OUT/log" "$OUT/prompts"; LOG=$OUT/window.log
+CELL_TO=${CELL_TO:-14400}; LOAD_MAX=${LOAD_MAX:-4}; CELLS=${CELLS:-"S0 S1"}; FILL=${FILL:-32768}; NEW=${NEW:-256}; REF_PROMPTS=${REF_PROMPTS:-$P/serve_spec_repro/run_1216_v6/prompts}; KH_CACHE=${KH_CACHE-$P/cache/b7-serving}; TIME_CPUS=${TIME_CPUS:-0-3}
+say() { echo "$(date -u +%H:%M:%SZ) $*" | tee -a "$LOG"; }
+host() { nice -n 19 taskset -c "${HOST_CPU:-13}" env OMP_NUM_THREADS=1 "$@"; }
+[ -e $P/CHIP_HOLD ] && { say "CHIP_HOLD present"; exit 4; }
+for f in $TREE/$WD/g2_run.py $TREE/$WD/e2e_prompts.py $SPEC $BUILT/build; do [ -e "$f" ] || { say "PREFLIGHT: $f missing"; exit 3; }; done
+l=$(cut -d' ' -f1 /proc/loadavg); awk -v l=$l -v m=$LOAD_MAX 'BEGIN{exit !(l<=m)}' || [ "${FORCE:-0}" = 1 ] || { say "PREFLIGHT: load1 $l > $LOAD_MAX"; exit 3; }
+say "repro window: tree=$TREE ($(git -C $TREE rev-parse --short HEAD)) out=$OUT spec=$SPEC load1=$l cells=$CELLS fill=$FILL"
+cp -n $REF_PROMPTS/e2e_prompts_v1.json $REF_PROMPTS/repro_prompts_v1.json $REF_PROMPTS/repro_prompts_v1_meta.json $OUT/prompts/
+host $PY -I $HERE/serve_spec_deep_prompts_v9.py $OUT/prompts $OUT/prompts $FILL $NEW | tee -a "$LOG"
+[ -s $OUT/prompts/deep_prompts_v9.json ] || { say "prompt build failed"; exit 4; }
+PF=$OUT/prompts/deep_prompts_v9.json; RESERVE=$(( (FILL + 529 + NEW + 64 + 255) / 256 * 256 ))
+# D extra env = the model-side QWEN4_* of the served spec json (server / path / admission keys and what the cells set themselves excluded)
+DENV=$($PY -I - "$SPEC" <<'PYEOF'
+import json, re, sys
+e = json.load(open(sys.argv[1]))["device_model_spec"]["env_vars"]
+skip = re.compile(r"QWEN4_(ADMISSION|BOOT_FACTS|DFL_|DRAFT_|DRAM_|PREFIX_|SERVER_ROUND_LOG|STEP_TIMING|VISION_ROOT|WEIGHTS_ROOT|PAGED_KV_ROW_BYTES|WIDE|V2_READ0)")
+print(" ".join(f"{k}={v}" for k, v in sorted(e.items()) if k.startswith("QWEN4_") and not skip.match(k)))
+PYEOF
+)
+WBASE="QWEN4_WIDE=8 QWEN4_WIDE_WIDTHS=8 QWEN4_QSA_INDEX_K2=1 QWEN4_DFL_TAPS=1 QWEN4_V2_READ0=8 QWEN4_WIDE_FEED=dev QWEN4_WIDE_PLE_BATCH=1 QWEN4_WIDE_COMMIT_BATCH=1 QWEN4_WIDE_GDN=chunk"
+CHUNK="QWEN4_GDN_COMMIT_WIDE=1 QWEN4_GDN_DEPTH_OUT=1 QWEN4_GDN_DEPTH_IN_ITEMS=1 QWEN4_GDN_TAPS_PACKED=1 QWEN4_GDN_OUTLINE=1 QWEN4_GDN_CHUNK_OPT=127 QWEN4_GDN_FILL_UNROLL=1"
+PG="QWEN4_QSA_LIVE_LANES=1 QWEN4_VERDICT_ADVANCE=0 QWEN4_PAGED_KV=1 QWEN4_PAGED_IDX=1 QWEN4_PAGED_IDX_V2=1"
+NP="QWEN4_QSA_LIVE_LANES=1 QWEN4_VERDICT_ADVANCE=0"
+vextra() { echo "$PG QWEN4_KV_FMT=e4m3 $DENV QWEN4_G2_RESERVE_ROWS=$RESERVE $([ $1 = S1 ] && echo QWEN4_QSA_SCORE_ROWS=1)"; }
+$CH acquire $TASK 240 0 1 2 3 | tee -a "$LOG"; [ "${PIPESTATUS[0]}" = 0 ] || { say "no claim"; exit 3; }
+rel() { if fuser /dev/tenstorrent/* >/dev/null 2>&1; then say "a process still holds a chip: claim KEPT"; else $CH release $TASK | tee -a "$LOG"; fi; }
+trap rel EXIT; trap 'exit 143' TERM INT
+SCRUB=$(compgen -e | grep '^QWEN4_' | sed 's/^/-u /' | tr '\n' ' ')
+CACHE=""; [ -n "$KH_CACHE" ] && CACHE="export TT_METAL_CACHE=$KH_CACHE;"
+RC=0
+cell() { # cell <label> <path> <context-or-0> <extra env...>
+  local lab=$1 path=$2 ctx=$3; shift 3; local envs="$*"
+  [ "$path" = ar ] && local wide="" || local wide="$WBASE $CHUNK"
+  local ca=""; [ "$ctx" != 0 ] && ca="--context $ctx"
+  local a="--path $path --users 4 --prompts-file $PF --kinds '' --new-tokens $NEW $ca --ti-dir '' --al-gate 0 --token-gate info --requests-out $OUT/req/$lab.jsonl --out $OUT/log/$lab.jsonl --rounds-out $OUT/log/${lab}_rounds.jsonl"
+  [ "$path" != ar ] && a="$a --ring prefill --cold-quartets 0 --drafter mesh --draft-merge host --trace-mb 1024 --trace-draft"
+  rm -f $OUT/req/$lab.jsonl; $CH renew $TASK 240 >/dev/null 2>&1; local t1=$(date +%s)
+  say "cell $lab ($path ctx=$ctx): $wide $envs"
+  timeout -s TERM $CELL_TO $CH run $TASK -- bash -c ". $P/b5/b5-model/p0/p0_tree_env_v1.sh $TREE $BUILT && cd $TREE && $CACHE env $SCRUB TT_METAL_OPERATION_TIMEOUT_SECONDS=120 OMP_NUM_THREADS=1 $wide $envs bash -c \"env | grep ^QWEN4_ | sort > $OUT/env_${lab#spec_}.txt\" && env $SCRUB TT_METAL_OPERATION_TIMEOUT_SECONDS=120 OMP_NUM_THREADS=1 $wide $envs taskset -c $TIME_CPUS $PY $TREE/$WD/g2_run.py $a" 2>&1 \
+    | grep -v -E "UMD|info +\|" | tee $OUT/log/$lab.log | grep -E '^\{"ev": "(built|verdict)"|levers on|DeviceTimeout|power state|Traceback|FATAL' | cut -c1-500 | tee -a "$LOG"
+  RC=${PIPESTATUS[0]}; say "cell $lab rc=$RC $(( $(date +%s) - t1 )) s"
+  if [ $RC = 124 ] || grep -qE "DeviceTimeout|Setting power state failed" $OUT/log/$lab.log; then
+    say "STOP: hang / device error in $lab (SIGTERM only, no reset): see $OUT/log/$lab.log"; exit 9; fi
+  grep -h "levers on" $OUT/log/$lab.log | head -n1 > $OUT/banner_${lab#spec_}.txt
+}
+for v in $CELLS; do
+  cell $v spec_chunk 1048576 $(vextra $v)
+done
+host $PY -I $HERE/serve_spec_deep_cmp_v9.py $OUT 2>&1 | tee $OUT/report.txt | tee -a "$LOG"
+say "window done"; exit 0
