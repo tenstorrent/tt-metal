@@ -1,0 +1,1 @@
+{"clips": [17, 17], "same_bytes": 17, "on_stepped": 8, "on_clips": 8, "off": {"n": 6, "denoise_s": 6.638, "sections_sum_s": 8.503, "load1": [22.5, 31.2], "aiclk": [1350]}, "on": {"n": 6, "denoise_s": 6.367, "sections_sum_s": 8.2, "load1": [25.7, 29.0], "aiclk": [1350]}, "saved_s": 0.271, "done": true, "pass": true}

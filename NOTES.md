@@ -66,3 +66,16 @@ Run 7885 started 05:17 PST 2026-12-16. Fork: ltx-rt 7e0d7e11c5af.
 - 06:10 PST: job a2 runs as broker job 041 (started 06:10:09 PST). Coordinator update (order o954, voice clips with first + last lose
   the voice, for tasks 1946/1947/1952/1959/1964/1966): nothing changes here (switch off by default, off byte-identical); acked; the
   hand-off says so and puts the voice forms behind that bug's fix in the other-cells follow-up.
+
+## State at 06:20 PST (after the 8th compaction)
+
+- Job a2 (blx04 broker job 041, the exact land head d2770f22abba, 06:10-06:15 PST, exit 0): gate passes. All 17 clips
+  byte-equal to job a1's, all 8 switch-on clips stepped on the device, denoise 6.638 -> 6.367 s (0.271 s saved), clip
+  8.53 -> 8.22 s at host load 23-31, 1350 MHz. The GATE line is in `tt-project/t1965/gate-a2.json`.
+- Landing: started 06:15 PST, detached as `t1965-land` in run 7885 (`finish1965.sh`: the gate again, then
+  `land1965.sh`: `ttp push` from the land worktree, then the `landed:` note). Outcome: run 7885's `t1965-land.rc`
+  and `/home/smarton/fasth3/data/t1965/land.log` (`land: landed <sha>`).
+- Hand-off: `python3 tt-project/t1965/mkresult.py landed <sha12> "$(cat tt-project/t1965/gate-a2.json)"` writes the
+  final result.json (with the chat message) into the run's own folder; `mkresult.py waiting` writes the wait on the
+  landing. After the landing: remove worktree `t1965-land` and branch `ttp/t1965-land`.
+- Order o954 (the voice bug): nothing changed here for it; the switch is off by default and off is byte-identical.

@@ -28,7 +28,7 @@ quality = f"""Quality on same-noise pairs, seeds 42 / 43 / 44 (sheets: `{SHEET}`
 
 reconcile = """Reconcile (off minus on): forwards 0.200 s (3 x 0.711 + 2 x 1.932 against 3 x 0.666 + 2 x 1.907) + stage set-up 0.087 s = 0.287 s in the parts the switch changes; the one read-back after the last step takes 0.012 s back: 0.275 s. Residue to the clip's 0.302 s: text encode 0.044 s (the switch does not touch it: host noise at load 42-50), every other part under 0.02 s.
 ab-check: task #1954's profile put the host LCM step without its noise draw at 0.294 s a clip (latent uploads 0.182 + velocity read-back and the fp32 step 0.112); the A/B measures 0.275 s: they agree (`fasth3-reconcile bucket` passes). The noise draw (0.029-0.045 s a clip in task #1954's job) stays on the host, beside the forward. No profiler ran here.
-Gap: 8.32 s a clip with the switch on, at host load 46-50, against the 8.0 s target: 0.32 s left (4.62 s to the older 3.7 s line). From the quiet-host base (8.45 s after cut A, less task #1962's 0.10 s, less 0.275 s) about 8.08 s: about 0.08 s left. That is an estimate, not a measured clip."""
+Gap: 8.32 s a clip with the switch on at host load 46-50 (job a1) and 8.22 s at load 26-29 (job a2), against the 8.0 s target: 0.32 s and 0.22 s left (4.62 s and 4.52 s to the older 3.7 s line). From the quiet-host base (8.45 s after cut A, less task #1962's 0.10 s, less 0.275 s) about 8.08 s: about 0.08 s left. That is an estimate, not a measured clip."""
 
 left = """What is left to 8.0 s after this cut and task #1962's (from task #1954's profile and this job's table):
 - Forwards: 5.80 s of device time (3 x 0.67 + 2 x 1.91). No host cut on record; each 1 % is 0.058 s.
@@ -121,7 +121,7 @@ if mode == "landed":
     a2 = (
         f"Device test on the exact head (job a2, blx04): all {gate['clips'][1]} clips carry the bytes of job a1's clips, "
         f"all {gate['on_clips']} switch-on clips were stepped on the device, denoise {gate['off']['denoise_s']} -> {gate['on']['denoise_s']} s "
-        f"({gate['saved_s']} s saved, host load {gate['off']['load1'][0]}-{gate['on']['load1'][1]}, chip clock {gate['on']['aiclk'][0]} MHz)."
+        f"({gate['saved_s']} s saved, clip 8.53 -> 8.22 s, host load {min(gate['off']['load1'][0], gate['on']['load1'][0])}-{max(gate['off']['load1'][1], gate['on']['load1'][1])}, chip clock {gate['on']['aiclk'][0]} MHz)."
     )
     metrics["a2_saved_s"] = gate["saved_s"]
     metrics["a2_denoise_off_on_s"] = [gate["off"]["denoise_s"], gate["on"]["denoise_s"]]
@@ -144,7 +144,7 @@ if mode == "landed":
                 f"Landed {sha} on ltx-rt: MINIMAX_H3_LCM_DEVICE_STEP=1 (off by default) steps an untraced LCM job on the device; off is byte-identical (all off clips carry task 1962's shas). "
                 f"blx04 job a1 (6 timed clips an arm, seeds 42-44, load 42-50, 1350 MHz): denoise 6.661 -> 6.386 s, 0.275 s a clip saved, clip 8.622 -> 8.320 s; job a2 on the exact head: {gate['saved_s']} s saved, clips byte-equal to a1's. "
                 "Same-noise pairs pass: VBench not worse (0.9723/0.9759/0.7215 -> 0.9723/0.9769/0.7243), look clean, background ratio 1.02/1.09/0.94 inside the 1.116 line; audio cosine 0.15 on seed 42 is a first-pass miss, reported. "
-                "Gap: 8.32 s at load 46-50 against 8.0 s; about 8.08 s on the quiet-host base (estimate). No gap row written (switch off by default). Coordinator update on order o954 (voice clips with first + last lose the voice): nothing changed for it here: the switch is off by default and off is byte-identical, so it is not in the served voice path; the voice forms are put behind that fix in the other-cells follow-up. The chat message was not sent by ttp notify: it is the `message` field. Nothing sent to sulphur. "
+                "Gap: 8.32 s at load 46-50 and 8.22 s at load 26-29 against 8.0 s; about 8.08 s on the quiet-host base (estimate). No gap row written (switch off by default). Coordinator update on order o954 (voice clips with first + last lose the voice): nothing changed for it here: the switch is off by default and off is byte-identical, so it is not in the served voice path; the voice forms are put behind that fix in the other-cells follow-up. The chat message was not sent by ttp notify: it is the `message` field. Nothing sent to sulphur. "
                 + reuse
             ),
             "message": head
@@ -167,16 +167,16 @@ elif mode == "waiting":
     out.update(
         {
             "status": "waiting",
-            "waiting_for": "blx04's broker: job a2 (the A/B on the exact land head d2770f22abba) waits behind another owner's job",
-            "retry_after_s": 900,
+            "waiting_for": "the ttp push of d2770f22abba to ltx-rt (its checks), started detached in run 7885 as t1965-land",
+            "retry_after_s": 600,
             "wake_tier": "light",
-            "retry_when": "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7885/t1965-a2.rc",
-            "on_pass_cmd": "bash /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1965/tt-project/t1965/finish1965.sh",
-            "next_step": "read /home/smarton/fasth3/data/t1965/finish.log (GATE line, land exit); landed: `python3 tmp/mkresult.py landed <sha12> '<GATE json>'` in the worktree writes the final hand-off (copy it to the new run folder's result.json), then remove worktree t1965-land and branch ttp/t1965-land; gate failed: quote the job log's last 20 lines and first error line, land nothing",
+            "retry_when": "/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7885/t1965-land.rc",
+            "next_step": 'read /home/smarton/fasth3/tt-metal/tt-project/state/runs/7885/t1965-land.rc and the tail of /home/smarton/fasth3/data/t1965/land.log; `land: landed <sha>` there: in the worktree run `python3 tt-project/t1965/mkresult.py landed <sha12> "$(cat tt-project/t1965/gate-a2.json)"` (it writes the final hand-off to the waking run\'s folder), then remove worktree t1965-land and branch ttp/t1965-land; push failed: quote its first error line and last 20 lines, and hand the land head to the review instead (`mkresult.py` has no mode for that: status done without no_push, the numbers as they are)',
             "summary": (
-                "Everything but the device test on the exact head is done. Land head d2770f22abba (52 added lines, switch off by default): ttp checks passed, ponytail pass. blx04 job a1 (the head less a docstring): denoise 6.661 -> 6.386 s, 0.275 s a clip saved, off byte-identical to ltx-rt. "
+                "All cells but the landing are done; the landing runs: ttp push of d2770f22abba (52 added lines, switch off by default) from the land worktree, detached as t1965-land; its script writes the `landed:` note. ttp checks and the ponytail lane passed on that head. "
+                "blx04 job a1: denoise 6.661 -> 6.386 s, 0.275 s a clip saved, off byte-identical to ltx-rt. Job a2 on the exact head: 0.271 s saved (6.638 -> 6.367 s), all 17 clips byte-equal to job a1's, all 8 switch-on clips stepped on the device, clip 8.53 -> 8.22 s at load 23-31. "
                 "Pairs pass: VBench 0.9723/0.9759/0.7215 -> 0.9723/0.9769/0.7243, look clean, background inside the line; audio cosine 0.15 on seed 42 is a first-pass miss. "
-                "Job a2 (the same A/B on the exact head) waits on blx04's broker; finish1965.sh gates it against job a1 and lands with ttp push on a pass. NOTES.md has every number; tmp/mkresult.py builds the final hand-off."
+                "Order o954 (the voice bug) changes nothing here: the switch is off by default and off is byte-identical. tt-project/t1965/mkresult.py builds the final hand-off with the chat message; NOTES.md has every number."
             ),
         }
     )
