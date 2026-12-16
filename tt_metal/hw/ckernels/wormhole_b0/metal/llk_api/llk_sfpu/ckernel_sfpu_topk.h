@@ -218,8 +218,7 @@ inline void _topk_fuse_tile_() {
     TTI_SFPSETCC(0, p_sfpu::LREG2, 0, sfpi::SFPSETCC_MOD1_LREG_EQ0);
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0);
     TOPK_SFPENCC_ALL_LANES_ON();
-    // Exponent 255 -> clear the mantissa, so a NaN ties with the infinity of its sign as the FPU datacopy's
-    // output did. An infinity is unchanged.
+    // Exponent 255 -> clear the mantissa, so a NaN ties with the infinity of its sign; an infinity is unchanged.
     TTI_SFPIADD((-255) & 0xFFF, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_GTE0);
     TTI_SFPSHFT((-23) & 0xFFF, 0, p_sfpu::LREG0, 1);
     TTI_SFPSHFT(23, 0, p_sfpu::LREG0, 1);
@@ -380,8 +379,8 @@ inline void _topk_stamp_tile_rank_range_(std::uint32_t dst_tile_index, std::uint
             TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0);  // zero lanes -> +0.0
             TOPK_SFPENCC_ALL_LANES_ON();
             if constexpr (TAG_BITS == 16) {
-                // Exponent 255 -> clear the mantissa, so a NaN ties with the infinity of its sign as the FPU datacopy's
-                // output did. An infinity is unchanged.
+                // Exponent 255 -> clear the mantissa, so a NaN ties with the infinity of its sign; an infinity is
+                // unchanged.
                 TTI_SFPIADD(
                     (-255) & 0xFFF,
                     p_sfpu::LREG1,
