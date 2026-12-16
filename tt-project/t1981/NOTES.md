@@ -1,0 +1,36 @@
+# t1981: audio artifacts, distilled recipes against full H3 (same prompt and seed)
+
+Order: owner's agent, message id 6650 (08:41 PST 12-16), chat c3897f6. Obligation o1043, milestone
+`model-distilled-vs-full`, due 11:00 PST. Run dir of the first run: tt-project/state/runs/7966.
+
+## State (09:03 PST 12-16)
+- Charter has no exception for message id 6650 yet (`grep -c 6650 tt-project/harness/CHARTER.md` = 0).
+  Coordinator update 08:57 PST: its batch adds them (to B1, B3, B5). Until the grep passes: no device job,
+  no read or measure of ErosMax or old 10Eros clip sound. Prepare only.
+- No job submitted, nothing rendered, nothing read.
+
+## Records (text only so far)
+- Scene ex4 (hedgehog), prompt and pictures in /home/smarton/fasth3/data/t1422/cases.json (also t1143, t1315),
+  seeds 42-44, 10 s (243 frames), 1344x768. Spoken lines: "Welcome to Greenfield! We have the best new garden
+  tools!" and "Hold on... Does this dirt make carrots grow instantly? Asking for a friend."
+- Full base H3: only #1143 h3-ex4s-10-f49-d-s44 (start picture only, 49 forwards, 121 s a clip), sound only as
+  AAC in private/full-steps/clips/. No raw vocoder output: render needed.
+- ErosMax v1t first+last, raw aud.npy (32 kHz): data/t1422/out/srv/srv-ex4fl-10-f3r1-2e-s{42,43,44} (fast 3+1),
+  srv-ex4fl-10-f4-eu-s{42,43,44} (one pass 4), tree 74d30a3909cd; data/t1315/out/v1t/v1t-ex4fl-10-sv-s{42,43,44}.
+- Old 10Eros q7a first+last 4 forwards, raw aud.npy: data/t1315/out/q7a/q7a-ex4fl-10-sv-s{42,43,44}
+  (tree f08d45a1ebf1).
+- Authors'-code CPU render of ErosMax fast seed 42 is #1940; it has no decoded sound (not usable).
+- Serving (sulphur ltx_server/h3.py, read only): base H3 FULL_STEPS=50; old 10Eros EROS_STEPS=5 (4 forwards);
+  ErosMax fast = 3 small + learned upscaler + 1 full, Euler; "quality high" exists only for ErosMax and Flash, so
+  "full H3 quality high" = base H3 at 50 steps.
+
+## Plan
+- All arms on the served tree c43101b15110 (tree /home/smarton/fasth3/data/t1942/tree, build
+  /home/smarton/fasth3/data/builds/91b739f8f40b), ex4 first+last, seed 44 (then 42, 43 for full H3 if time).
+- Job A (blx04 broker, <=600 s): base H3, 50 steps. Job B: ErosMax fast (p31), then old 10Eros (one clip).
+- Reads on yyz2-c31u02 (venv /mnt/raid/smarton/fasth3-t1735/venv): band energy >4/8/12 kHz against the speech
+  band, flatness, clipped samples, LUFS, Whisper word error and confidence (tt-project/t1966/read1966.py pattern).
+- Pairs (distilled | full H3, same loudness, 16-bit wav): /home/smarton/fasth3/private/audio-artifacts/model/.
+
+## Next step
+Write drive1981.py, run1981.sh, blx04-submit.sh, chain, read script; then, once the grep passes, submit.
