@@ -8,12 +8,10 @@
 
 #include "api/debug/assert.h"
 
-// These helpers serve a tiled reshape of [A, in_rows, C] to [B, out_rows, C]
-// with A * in_rows == B * out_rows. The last dim stays, so each output row is
-// one input row, and the rows keep their order. Both kernels walk an output
-// tile's rows in runs that stay within one input tile and within one 16-row
-// half of both tiles, so that each run is one contiguous span per face column
-// of 32x32 tiles with 16x16 faces.
+// Helpers for a tiled reshape from [A, in_rows, C] to [B, out_rows, C], where
+// each output row is one input row, in order. The kernels copy an output tile's
+// rows in runs that stay within one input tile and within one 16-row half of
+// both tiles, so a run is one contiguous span per face column.
 namespace ttnn::prim::reshape_rows {
 
 constexpr uint32_t TILE_ROWS = 32;
