@@ -775,9 +775,10 @@ inline void bitonic_topk_ph3_st4_to_1(bool sort_dir) {
 // The per-phase store16/load16 round trip this drops is an identity only for in-format data. The
 // Wormhole port carries the same caveat: a float-mode store16 flushes denormals, so holding values
 // in LREGs across phases can change their tie order against +-0, which moves the returned index
-// even though the values themselves are unchanged. Quasar's TopK values are FP16B and its SFPSWAP
-// uses the fp32 compare, which treats -0 == +0, so the sweep sees no difference; an FP32-value
-// path added later should re-check this.
+// even though the values themselves are unchanged. The key modes (FUSED, RANK_STAMPED) move their
+// words as INT32 (topk_value_sfpmem), so for them the round trip is an exact identity. The plain
+// mode's SFPSWAP uses the fp32 compare, which treats -0 == +0, and its sweep (FP16B values) sees no
+// difference; plain FP32 values on a 32-bit Dest should re-check this.
 
 /**
  * @brief One 16-datum group of the fused phase pass: phases [PH_LO, PH_HI] back to back in LREGs.

@@ -42,6 +42,7 @@ from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import PerfRunType, create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     INPUT_DIMENSIONS,
