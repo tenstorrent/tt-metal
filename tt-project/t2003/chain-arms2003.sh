@@ -7,20 +7,15 @@ Q=/home/smarton/fasth3/data/t2003; D=/home/smarton/fasth3/tt-metal/tt-project/wo
 CHAIN_SSH=; CHAIN_BOX=blx04; CHAIN_TASK=2003; CHAIN_LOG=$Q/chain.log
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
 REASON="yyz2-c21u08's route is down (loopback forward refused) so the Flash text arms of task 2003 run here, one job at a time, after the voice job"
-export FASTH3_BLX04_REASON="$REASON" FASTH3_BLX04_DUE=14:15 FASTH3_BLX04_TASK=2003
+export FASTH3_BLX04_REASON="$REASON" FASTH3_BLX04_DUE=15:30 FASTH3_BLX04_TASK=2003
 FORMS=${*:-card}
-# the voice job goes first: wait for its end (done, or its chain gave up)
-while [ ! -e $Q/out/voice/done ] && ! grep -q "voice try 3:" $Q/chain-steps.log 2>/dev/null; do
-  grep -q "voice try [12]: job [0-9]* exit [016]" $Q/chain-steps.log 2>/dev/null && break
-  sleep 20
-done
 for M in $FORMS; do
 for t in 1 2; do
-  SPEC=$D/job-$M-$t.spec; CHAIN_STATE=$Q/$M.state
-  printf '%s\n' "ID=audio-t2003-$M-$t" TASK=t2003 "CONFIG=audio-t2003-$M-$t" TIMEOUT=600 WORKDIR=$Q ENV=$D/env2003.yaml \
-    "CMD=bash $D/job2003.sh 570 $M" "# blx04 reason: $REASON" "# blx04 due: 14:15" > /tmp/job-$M-$t.spec
-  cp /tmp/job-$M-$t.spec $Q/job-$M-$t.spec
-  chain_job $M.$t $D/blx04-submit.sh $Q/job-$M-$t.spec || true
+  SPEC=$D/job-$M-r$t.spec; CHAIN_STATE=$Q/$M.state
+  printf '%s\n' "ID=audio-t2003-$M-r$t" TASK=t2003 "CONFIG=audio-t2003-$M-r$t" TIMEOUT=600 WORKDIR=$Q ENV=$D/env2003.yaml \
+    "CMD=bash $D/job2003.sh 570 $M" "# blx04 reason: $REASON" "# blx04 due: 15:30" > /tmp/job-$M-r$t.spec
+  cp /tmp/job-$M-r$t.spec $Q/job-$M-r$t.spec
+  chain_job $M.$t $D/blx04-submit.sh $Q/job-$M-r$t.spec || true
   ok=${CHAIN_JOB_EXIT:-6}
   echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $M try $t: job ${CHAIN_JOB_ID:-none} exit $ok" | tee -a $Q/chain-steps.log
   $TTP note "t2003: $M job ${CHAIN_JOB_ID:-none} ended with rc $ok (try $t); files in $Q/out/$M"
