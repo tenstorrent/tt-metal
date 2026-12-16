@@ -7874,7 +7874,8 @@ the other raw-cache tests find entries by spec.
 
 #### R3 (second part): batched second operands in L1, any float dtype
 
-**Refused for now (NWT-3, coordinator 2026-12-16).** Device check exabox 285977 (QB2 qb2-120-p03t06 die 0, tree
+**Refused until NWT-3 (coordinator 2026-12-16); since NWT-3 round 3 (exabox 286156) only a batch-sharded L1 weight
+(P V's V) is refused; an interleaved one runs natively, below tt-metal's reuse program (NWT-3 below).** Device check exabox 285977 (QB2 qb2-120-p03t06 die 0, tree
 4849e400fc0, `bl1_probe.py` ABBA, sustained us) against tt-metal's best config on the same operands:
 
 | cell | amm (priced) | tt best (config) | amm / tt |
@@ -7888,7 +7889,7 @@ Every cell is slower than tt-metal's reuse program, and plan_batched's L1-bank s
 mechanism is missing (NWT-3). Until the batched mode is at or below tt's reuse program on these shapes, a batched
 second operand in L1 is refused as before R3 (`wrap_weight`, `_wrap_checks`: ValueError naming NWT-3); a call that
 was refused stays refused rather than running slower than tt-metal. `test_io_batched_weight_l1` expects the refusal
-(AMM_NWT3=1 runs the read-in-place check). The rest of R3 (the raw cache by spec, K % 32, batched DRAM) and R2 land.
+for the batch-sharded case only (AMM_NWT3=1 runs it). The rest of R3 (the raw cache by spec, K % 32, batched DRAM) and R2 land.
 The same job: PCC (pcc_r3 16 passed, pcc_raw 132 passed / 1 skipped, io regressions 49 passed); gpt-oss down (M 32,
 K 23552, N 3072 logical 2880, transposed tiles) 85.80 / 85.79 vs tt 89.58 / 89.58 (dsalt r3 ci46 ibw32): 0.958, the
 untransposed twin 85.28 / 85.29 vs 86.71 / 86.52 (dsmc cpb2 co48 ibw4): 0.985; il M 128 transposed 0.764 (plain
@@ -7911,7 +7912,7 @@ The design below is what NWT-3 builds on:
 - Test: `test_io_batched_weight_l1` (the GDN recurrence with an fp32 / bf16 activation, attention Q K^T with K in L1
   and transpose_b, P V with V L1 HEIGHT_SHARDED one head per core).
 
-#### NWT-3: the batched mode with its second operand in L1 (2026-12-16, in progress)
+#### NWT-3: the batched mode with its second operand in L1 (2026-12-16; interleaved lifted, batch-sharded refused)
 
 **Mechanisms found (zone stamps, exabox 286023 / 286127, QB2 qb2-120-p03t06 die 0; one process per arm, tt-metal's
 reuse config in the same job).** Everything in these cells is data movement; compute is a few hundred cycles per batch.
@@ -7959,8 +7960,40 @@ QKt 8:8:4 4.64 vs 4.35; PV INPLACE 4.26 vs 3.91. Planning 10-30 ms. Pick diff ov
 **Device (286127, sustained us, amm / tt reuse best, PCC 0.99999 every arm):** B384 SPLIT+WFLUSH 28.59 / 40.66 =
 0.703; B4 x H8 whole batches + WFLUSH 6.131 / 6.387 = 0.960; QKt 8:8:4 WFLUSH 4.351 / 4.361 = 0.998; PV INPLACE +
 WFLUSH 3.907 / 2.922 = 1.34 (the in0 read, mechanism 3). B384 with the weight in DRAM unchanged (95.7 vs tt 115.7).
-The refusal stays (AMM_NWT3=1 lifts it) until PV is at or below tt and the default picks are measured (round 3, job
-286156: PCC through pytest, the default picks, the in0 sender without transaction ids).
+Round 3 (below) measured the default picks.
+
+**Round 3 (exabox 286156, QB2 qb2-120-p01t01 die 0, tree 3f48e7cd9f3, tree.tar md5 c87633fc78bee313fcebd3c3b63061cf;
+AMM_NWT3=1; one process per arm, tt-metal's reuse config in the same job, its arms repeated at the end: same within
+0.02 %).** `test_automatmul_io.py -k batched`: 14 passed (the four L1 cells, the INPLACE moved-weight test, the
+batched DRAM / sharded-io / transposed-tile / output-tensor cases). Default picks (no forcing; the pick is the same on
+this merge, offline bdrv):
+
+| cell (layout) | amm default pick (variant) | priced | amm sustained us | tt reuse (pcn:ibw) | amm / tt | PCC | status |
+|---|---|---|---|---|---|---|---|
+| GDN B32 x H12 = 384 batches, fp32 state (L1 interleaved) | 4:96:1 (TT2 + WFLUSH + SPLIT) | 25.92 | 28.437 | 40.702 (4:1) | 0.699 | 0.999994 | native |
+| GDN B4 x H8 = 32 batches (L1 interleaved) | 4:32:1 (TT2 + WFLUSH) | 5.41 | 6.374 | 6.388 (4:4) | 0.998 | 0.999993 | native |
+| Q K^T, K L1 interleaved, transpose_b (8 heads, S 256) | 4:16:2 (TT2 + WFLUSH) | 3.84 | 4.145 | 4.361 (8:4) | 0.950 | 0.999995 | native |
+| P V, V L1 HEIGHT_SHARDED one head per core | 4:8:2 (INPLACE + WFLUSH) | 3.54 | 3.976 | 2.919 (4:8) | 1.362 | 0.999994 | refused |
+| GDN 384 batches, weight in DRAM (no-regression twin) | 1:32:1 (DRAM path, unchanged) | 59.80 | 95.676 | 115.473 (4:1) | 0.829 | 0.999994 | native (as before) |
+
+Forced arms of the same job: B4 4:32:4 TT2+WF 6.115 (4:32:2 6.338); QKt 8:8:4 TT2+WF 4.361 (8:8:2 5.091); B384 4:96:1
+SPLIT 28.431. Phase B (the in0 sender without transaction ids, `nwt3_ntrid.py`: plain reads + read barrier) against
+phase A: P V 4.359 vs 3.976 (+9.6 %; zones: the in0 reads' sum per core 1430 vs 948 cycles, span 5758 vs 5209), Q K^T
+4.161 vs 4.145, B384 SPLIT 28.65 vs 28.43, B4 default 6.374 vs 6.374, B4 SPLIT 4:32:4 8.889 (round 2 with ids 9.0; its
+NoC1 in0 + odd-half read 7107 cycles per core vs 7545). The transaction ids are not P V's loss and stay.
+
+P V at the default pick (zones, phase A, slowest core): the in0 reads are 948 cycles of a 5209-cycle span. The NoC1
+RISC's first read starts ~500 cycles after its kernel start, and the in1 RISC (the output writer) ends ~1100 cycles
+after the last pack; the unpacker idles ~700 cycles before the last block's matmul. That loss is not priced (open:
+NWT-3b).
+
+**Per layout (coordinator 2026-12-16):** a batched second operand **L1 interleaved** (a GDN recurrence's state,
+attention's K) runs natively: every default pick measured is at or below tt-metal's reuse program. A batch-sharded L1
+weight (HEIGHT / BLOCK_SHARDED by whole batches: P V's V) stays refused (`wrap_weight`, `_wrap_checks`: ValueError
+naming NWT-3, 1.36x tt, 286156) until P V is at or below tt; AMM_NWT3=1 lifts it for the device rounds. The
+`AMM_BL1_DBG` offline print was removed. Merge of tcheda/automatmul 71b221af90e: -Werror build clean; pick diff over
+the 830-case set (332 release cases + 498 per-die QB2 d1-d3 rows) against 71b221af90e: 0 changed, every price
+identical.
 
 #### K % 32 != 0 (coordinator's item 4)
 
@@ -10408,8 +10441,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   max-link-load bound and slower with more bytes in flight per core; L1_SAT (590 B/cycle per NoC) is fitted to one
   point. A derived congestion model (wormhole holds, credit stalls: noc.hpp NOC_LOW) would replace it.
 - **NWT-3b (2026-12-16, §2.43 NWT-3): the NoC1 RISC's L1 reads at ~10 B/cycle per reader** (RD1_L1, Measured), half the
-  NoC0 reader's rate and slower than tt-metal's NoC1 reader on PV; it keeps PV at 1.34x tt and makes SPLIT lose on one
-  batch per core. Round 3 (286156) tests the transaction ids.
+  NoC0 reader's rate and slower than tt-metal's NoC1 reader on PV; it makes SPLIT lose on one batch per core. Round 3
+  (286156): not the transaction ids (without them P V 4.359 vs 3.976 us). P V's default pick (4:8:2, INPLACE) is 1.36x
+  tt with the in0 reads only 948 of 5209 cycles: the rest (the NoC1 RISC's ~500-cycle start, the output writer's
+  ~1100-cycle tail, an unpacker idle before the last block) is unpriced; the batch-sharded layout stays refused until
+  it is found.
 - **NWT-2 (2026-12-16, §2.43): matmul_block's per-call cost at prefill.** Measured (285806): +5.6-11 % over the row
   loop on a compute-bound 2D plan (subblock 1 x 3) where the model prices +3.2 %; +0.4 % when DRAM-bound. Earlier note: 1 x 1 subblock and the unpacker transpose's cost are not measured; R2's device job measures
   them (transposed vs plain tiles, same shapes).
