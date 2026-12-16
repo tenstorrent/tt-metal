@@ -166,9 +166,10 @@ struct SDPAForwardSchedule {
 // core; every core runs its senders first, then its whole items, then its mergers, so a merger never
 // waits for a piece behind another merger. The cut schedule is kept only when the cost model predicts it
 // faster than the same items uncut (with items at one to two per core the mergers land on cores the whole
-// items already fill, and cutting loses). At D >= 256 the uncut alternative is main's heavy/light pairs
-// rather than longest first, where they apply (kPairsFromQkTiles). Everything else: contiguous blocks. When the lists
-// would not fit the runtime args, tries one piece per item, then heavy/light chunk pairs, then contiguous blocks.
+// items already fill, and cutting loses). At D >= 256 the uncut schedule is main's heavy/light pairs
+// instead of longest first, where they apply (kPairsFromQkTiles). Everything else: contiguous blocks.
+// When the lists would not fit the runtime args, tries one piece per item, then heavy/light chunk pairs,
+// then contiguous blocks.
 // causal_pairs skips longest first: causal items go straight to the heavy/light chunk pairs (main's
 // placement), or to contiguous blocks when the pairs do not apply; max_pieces is then 1.
 SDPAForwardSchedule make_schedule(
