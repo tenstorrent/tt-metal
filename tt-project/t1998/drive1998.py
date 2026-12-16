@@ -653,7 +653,13 @@ def _run(mesh_device):
         )
         pipeline._prepare_transformer()
         ladder = _serve_ladder(pipeline)
-        assert pme._LCM_DEVICE_STEP_ENV == DEVICE_STEP, pme._LCM_DEVICE_STEP_ENV
+        # the switch's name: the pipeline module up to head 02551066d492, policy.py from the tip that lists the jobs
+        dev_env = getattr(pme, "_LCM_DEVICE_STEP_ENV", None)
+        if dev_env is None:
+            from models.tt_dit.pipelines.minimax_h3 import policy as _policy
+
+            dev_env = _policy.LCM_DEVICE_STEP_ENV
+        assert dev_env == DEVICE_STEP, dev_env
         assert isinstance(pipeline._prompt_reuse, dict) and isinstance(pipeline._keyframe_reuse, dict)
         prompt = (IN / "prompt.txt").read_text().strip() + TAIL
         picture = Image.open(IN / "home.png").convert("RGB")

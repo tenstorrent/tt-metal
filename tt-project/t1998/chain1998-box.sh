@@ -51,6 +51,7 @@ runjob() { # $1 job, $2 tries, $3 what -> 0 done; 6, 7, 75 or 3 as in the head
   while :; do
     n=$((n + 1)); tag=$job-$n
     [ $n -le "$tries" ] || { say "$job: not done after $tries tries"; return 7; }
+    [ ! -e $H/broker/$tag.skip ] || continue # a try that failed for a cause fixed since (the .skip file says which)
     r=$(code $tag)
     if [ -z "$r" ]; then
       if [ ! -s $H/broker/$tag.job ]; then # not sent yet: look at the box, let tasks 2010 and 2017 go first
