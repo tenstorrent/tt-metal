@@ -91,8 +91,8 @@ void set_split(const InterDomainPort& port, bool enabled) {
 }
 
 // Request numbering relies on a single host writer per port.
-uint32_t send_command(const InterDomainPort& port, uint32_t replaced, InterDomainCommand command) {
-    const uint32_t request = next_inter_domain_request(replaced, command);
+uint32_t send_command(const InterDomainPort& port, InterDomainCommand command, uint32_t previous_request) {
+    const uint32_t request = next_inter_domain_request(previous_request, command);
     write_word(port, control_offset(port, ControlBlock::Field::command), request);
     return request;
 }
@@ -323,11 +323,11 @@ void connect_inter_domain(
     write_word(port, control_offset(port, ControlBlock::Field::peer_vc2_receiver_addr), peer.vc2_receiver_channel_addr);
     write_word(port, control_offset(port, ControlBlock::Field::peer_vc2_receiver_slots), peer.vc2_receiver_channel_slots);
     write_word(port, control_offset(port, ControlBlock::Field::peer_max_packet_size_bytes), peer.max_packet_size_bytes);
-    const uint32_t request = send_command(port, before.command, InterDomainCommand::CONNECT);
+    const uint32_t request = send_command(port, InterDomainCommand::CONNECT, before.command);
 
     const bool aborted = !wait_finished(port, request, Clock::now() + timeout, {});
     if (aborted) {
-        const uint32_t abort = send_command(port, request, InterDomainCommand::ABORT);
+        const uint32_t abort = send_command(port, InterDomainCommand::ABORT, request);
         if (!wait_finished(port, abort, Clock::now() + kRouterAnswer, {})) {
             const auto now = get_inter_domain_control(port);
             TT_THROW(
@@ -395,15 +395,15 @@ void disconnect_inter_domain(const InterDomainPort& port, bool force, std::chron
         warn_oversized_drops(before.oversized_drops);
         return;
     }
-    const uint32_t request =
-        send_command(port, before.command, force ? InterDomainCommand::FORCE_DISCONNECT : InterDomainCommand::DISCONNECT);
+    const uint32_t request = send_command(
+        port, force ? InterDomainCommand::FORCE_DISCONNECT : InterDomainCommand::DISCONNECT, before.command);
     if (!wait_finished(port, request, Clock::now() + timeout, {InterDomainState::DRAIN})) {
         log_warning(
             tt::LogFabric,
             "inter-domain: {} eth channel {}: no disconnect from the peer, forcing",
             port.node,
             port.eth_chan);
-        const uint32_t fallback = send_command(port, request, InterDomainCommand::FORCE_DISCONNECT);
+        const uint32_t fallback = send_command(port, InterDomainCommand::FORCE_DISCONNECT, request);
         TT_FATAL(
             wait_finished(port, fallback, Clock::now() + kRouterAnswer, {InterDomainState::DRAIN}),
             "inter-domain: {} eth channel {}: router did not go back to DRAIN",
