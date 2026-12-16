@@ -273,3 +273,9 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
 - Chain (detached as t1952-blx): steps build (leaf of the card's file), b1 (card file: s8l, sd8l-af, wo8l-af, s4l, sd4l-af; hybrid: s4l), b2 (card file: st, sd-af, wo-af; hybrid: st, wo-af). The gate sends only while yyz2-c21u08's broker runs a job or /home/smarton/fasth3/data/t1952/blx04-ok exists (message id 6516).
 - Next: when a step ends (chain-blx-steps.log, t1952b.done in the data folder), run first1952.py on out/b1-r/voice out/b1-a/voice (then b2) and post a ROWS note at once: sha256 of the card's file (ref2va/SHA256SUMS), how to load it (H3_TRANSFORMER_FILE + H3_TRANSFORMER_LAYOUT=comfy_pruned under the stem v1t, or v1tva added to the tree's stem tables), what must be built and warmed (leaf comfy_pruned_<stem>_40222934056_resident_adaln, build time in out/build/setup.jsonl), clip seconds beside the hybrid's from the same job, pass or miss by the line.
 - If the card's file misses too: stop, hand off the numbers with the authors' CPU run (8+ h a clip) as a proposal, not started.
+
+## State 03:20 PST 12-16: chain t1952-blx started, at its gate
+
+- Started 03:10 PST: `ttp detach t1952-blx ... chain1952b.sh t1952b build:build:-:-:6 b1:run:s8l,sd8l-af,wo8l-af,s4l,sd4l-af:s4l:3 b2:run:st,sd-af,wo-af:st,wo-af:3` (run 7842: t1952-blx.log, t1952-blx.rc). Steps log: /home/smarton/fasth3/data/t1952/chain-blx-steps.log.
+- The gate is closed: the route to yyz2-c21u08 is down (loopback forward refused, 03:09 and 03:15 PST), so its broker cannot be read. It opens when the route is back and that broker runs a job, or with `touch /home/smarton/fasth3/data/t1952/blx04-ok` (the coordinator's word that blx04 has serving's reload fix). After 3 h closed the step ends with 75.
+- One command for a step's rows: `bash /home/smarton/fasth3/data/t1952/job/rows1952b.sh b1-r b1-a` (first read + table with seconds a clip; tried on r4).
