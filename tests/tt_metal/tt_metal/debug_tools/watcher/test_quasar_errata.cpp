@@ -137,3 +137,17 @@ TEST_F(MeshWatcherFixture, QuasarWatcherSnoopPacketTagAihwe4616Aihwe6502) {
         },
         this->devices_[0]);
 }
+
+// AIHWE-6064: an addrgen register-file read at offset 0xC8 or above returns X, which hangs the core's TileLink
+// crossbar.
+// Checks that a read below the end of the register file completes and a read at its size trips a watcher assert.
+TEST_F(MeshWatcherFixture, QuasarWatcherAddrgenRegRangeAihwe6064) {
+    if (!is_quasar()) {
+        GTEST_SKIP() << "Quasar-only check";
+    }
+    this->RunTestOnDevice(
+        [](MeshWatcherFixture* f, std::shared_ptr<distributed::MeshDevice> d) {
+            run_errata_check(f, d, "ERRATA_AIHWE_6064_ADDRGEN_REG_RANGE", !on_ttsim());
+        },
+        this->devices_[0]);
+}

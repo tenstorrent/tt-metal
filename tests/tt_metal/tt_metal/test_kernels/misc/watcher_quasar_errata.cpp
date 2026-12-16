@@ -23,6 +23,10 @@ void kernel_main() {
 #elif defined(ERRATA_AIHWE_4616_6502_SNOOP_TAG)
     overlay::setup_packet_tags_cmdbuf<overlay::CMDBUF_0>({.snoop = trip != 0});
     overlay::setup_packet_tags_cmdbuf<overlay::CMDBUF_0>({});
+#elif defined(ERRATA_AIHWE_6064_ADDRGEN_REG_RANGE)
+    const uint32_t offset = trip ? TT_ROCC_ACCEL_TT_ROCC_CPU0_ADDRESS_GEN_R_REG_FILE_SIZE
+                                 : TT_ROCC_ACCEL_TT_ROCC_CPU0_ADDRESS_GEN_R_MISC_REG_OFFSET;
+    (void)overlay::read_reg_addrgen<overlay::ADDRGEN_0>(offset);
 #else
 #error "watcher_quasar_errata.cpp: no ERRATA_* define selected"
 #endif
