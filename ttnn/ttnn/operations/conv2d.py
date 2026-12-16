@@ -73,7 +73,7 @@ def prepare_conv_transpose2d_weights(
     ``ttnn.prepare_conv_transpose2d_bias`` with them.
 
     Keyword Args:
-        weight_tensor (ttnn.Tensor): the weights, in [in_channels, out_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout, as in ``torch.nn.ConvTranspose2d``.
+        weight_tensor (ttnn.Tensor): the weights, in [in_channels, out_channels // groups, kernel_height, kernel_width] format on the host in ROW_MAJOR layout.
         input_memory_config (ttnn.MemoryConfig): the memory configuration of the convolution's input.
         input_layout (ttnn.Layout): the layout of the convolution's input.
         weights_format (str): the order of the weights' dimensions: ``"IOHW"``.
@@ -95,7 +95,7 @@ def prepare_conv_transpose2d_weights(
         conv_config (ttnn.Conv2dConfig, optional): the convolution's config. Its `weights_dtype` sets the data type of the prepared weights. Defaults to `None`.
         compute_config (ttnn.DeviceComputeKernelConfig, optional): the convolution's compute kernel configuration. Defaults to `None`.
         dram_slice_config (ttnn.Conv2dSliceConfig, optional): the convolution's DRAM slice config. Defaults to `None`.
-        mirror_kernel (bool, optional): whether to flip the kernel along its height and width, which turns weights in the ``torch.nn.ConvTranspose2d`` orientation into the kernel the convolution needs. Pass `False` for weights that are already flipped. Defaults to `True`.
+        mirror_kernel (bool, optional): whether to flip the kernel along its height and width, as a transposed convolution of `weight_tensor` needs. Pass `False` for weights that are already flipped. Defaults to `True`.
 
     Returns:
         ttnn.Tensor: the prepared weights, on the device in TILE layout, in `conv_config.weights_dtype`, or in the data type of `weight_tensor` when it isn't set.
