@@ -74,6 +74,8 @@ def _dtypes_from_env():
     unknown = [n for n in names if n not in _DTYPES]
     if unknown:
         raise ValueError(f"ELTWISE_DETERMINISM_DTYPES: unknown {unknown}; known are {sorted(_DTYPES)}")
+    if not names:
+        raise ValueError("ELTWISE_DETERMINISM_DTYPES must select at least one dtype")
     return [(_DTYPES[n], n) for n in names]
 
 
@@ -116,11 +118,11 @@ def _make_torch(shape, torch_dtype, values, seed):
         out = raw * 1.98 - 0.99
     elif values == "small":  # (-1, 1) scaled -- exp-family, avoids overflow
         out = raw * 2.0 - 1.0
-    elif values == "gamma":  # [1, 100]     -- digamma, lgamma, multigammaln
+    elif values == "gamma":  # [1, 100]     -- digamma, lgamma
         out = raw * 99.0 + 1.0
     elif values == "above_one":  # (1, 100]  -- acosh
         out = raw * 99.0 + 1.0001
-    elif values == "well_above_one":  # [2, 100] -- acosh_bw, whose derivative blows up at x == 1
+    elif values == "well_above_one":  # [2, 100] -- acosh_bw, whose derivative blows up at x == 1, and multigammaln
         out = raw * 98.0 + 2.0
     elif values == "mid":  # [3, 10]  -- multigammaln_bw
         out = raw * 7.0 + 3.0
@@ -234,7 +236,8 @@ UNARY_OPS = [
     OpSpec("logical_not", ttnn.logical_not, torch.logical_not),
     OpSpec("ltz", ttnn.ltz, lambda x: x < 0),
     OpSpec("mish", ttnn.mish, lambda x: x * torch.tanh(torch.nn.functional.softplus(x))),
-    OpSpec("multigammaln", ttnn.multigammaln, lambda x: torch.mvlgamma(x, 2), values="gamma"),
+    # ttnn.multigammaln is the p=4 multivariate log-gamma, defined for x > 1.5.
+    OpSpec("multigammaln", ttnn.multigammaln, lambda x: torch.mvlgamma(x, 4), values="well_above_one"),
     OpSpec("neg", ttnn.neg, torch.neg),
     OpSpec("nez", ttnn.nez, lambda x: x != 0),
     OpSpec("rad2deg", ttnn.rad2deg, torch.rad2deg),
