@@ -10,6 +10,7 @@ T=$ROOT/tt-project/t1971
 D=/home/smarton/fasth3/data/t1971
 O=$D/out/$J
 PY=$ROOT/python_env/bin/python
+exec 9> $D/after-$J.lock; flock 9  # one read of a job at a time (an early read of the finished cells, then the rest)
 PIC=${T1971_PICTURE:-/home/smarton/fasth3/data/t1912/in/home.png}
 SHEETS=/home/smarton/fasth3/private/lcm-device-step-cells
 [ -d "$O" ] || { echo "after-job: no $O"; exit 1; }
