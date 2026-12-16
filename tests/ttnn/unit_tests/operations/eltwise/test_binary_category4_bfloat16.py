@@ -248,8 +248,8 @@ def test_ldexp_nonfinite_exponent(device):
 @pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
 @pytest.mark.parametrize("scalar", [float("inf"), -float("inf"), 300.0, -300.0, 253.999, 0.00390625])
 def test_ldexp_scalar_kernel_fallback(device, ttnn_op, scalar):
-    """A scalar outside [-126, 127], or one whose 2**scalar rounds to 1 in bfloat16, runs the fused kernel's float32
-    body, rounding once:
+    """A scalar outside [-126, 127], or one whose 2**scalar rounds to 1 in bfloat16, runs the fused kernel, rounding
+    once. ±inf and 253.999, which bfloat16 cannot hold, take its float32 body; 300, -300 and 1/256 its bfloat16 body:
     ldexp(±0, 253.999) stays 0 and ldexp(max bfloat16, 1/256) rounds to inf. The bfloat16 output holds no NaN and no
     -0: 0 * 2**inf and inf * 2**-inf (NaN in float32) come back as inf, and a zero as +0."""
     inf = float("inf")
@@ -354,8 +354,8 @@ def test_ldexp_scalar_block_float_overflows_to_inf(device, ttnn_op):
 
 
 def test_ldexp_scalar_exponent_format_keys_program_cache(device):
-    """A bfloat16 exponent runs the bfloat16 body and one bfloat16 cannot hold the float32 body, so the two compile
-    different programs for the same input."""
+    """An exponent bfloat16 holds runs the bfloat16 body and one it cannot hold runs the float32 body, so the two
+    compile different programs for the same input."""
     tt_a = to_tt_tensor(torch.ones(1, 32), device)
     device.clear_program_cache()
     ttnn.ldexp(tt_a, -300.0)
@@ -796,6 +796,7 @@ def _check_prelu_scalar(input_a, golden, result):
         (ttnn.ldexp, "ldexp", 127.0),
         (ttnn.ldexp_, "ldexp", 1.0),
         (ttnn.ldexp, "ldexp", 0.3),
+        (ttnn.ldexp, "ldexp", -0.3),
         (ttnn.ldexp, "ldexp", -127.5),
         (ttnn.ldexp, "ldexp", 200.25),
         (ttnn.ldexp_, "ldexp", -200.0),
