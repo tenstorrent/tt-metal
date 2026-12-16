@@ -1007,3 +1007,29 @@ def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp
         dcp.inspect_model(object(), roles={"param": 1})
     with expect_error(TypeError, "Index or None"):
         dcp.iter_canonical("unused", index="bad")
+
+    # preserve_order=True groups non-adjacent aliases of one tied parameter at the first alias's position (single read).
+    tied_info = info("model/tok_emb", TP2_ROWS, a.shape, Identity())
+    tied_info = dataclasses.replace(tied_info, live_keys=("model/tok_emb", "model/head"))
+    tied_live = [
+        LiveTensor(key="model/tok_emb", tensor=None, info=tied_info, fused_name=False),
+        LiveTensor(
+            key="model/blocks/2/w",
+            tensor=None,
+            info=info("model/blocks/2/w", TP2_ROWS, b.shape, Identity()),
+            fused_name=False,
+        ),
+    ]
+    read_keys: list[str] = []
+    monkeypatch.setattr(canonical_module, "collect_model", lambda m: tied_live)
+    monkeypatch.setattr(
+        canonical_module,
+        "_read_live",
+        lambda live, chunks: (read_keys.append(live.key), by_key[live.key].copy())[1],
+    )
+    grouped = [
+        name
+        for name, _ in dcp.canonical_parameters(object(), names=["head", "blocks/2/w", "tok_emb"], preserve_order=True)
+    ]
+    assert grouped == ["head", "tok_emb", "blocks/2/w"]
+    assert read_keys == ["model/tok_emb", "model/blocks/2/w"]

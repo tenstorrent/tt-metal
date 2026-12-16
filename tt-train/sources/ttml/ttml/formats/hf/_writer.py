@@ -75,7 +75,11 @@ _STORED_DTYPE_NAMES: Mapping[str, np.dtype] = {
 _SAFETENSORS_DTYPE_TAGS: Mapping[np.dtype, str] = {dt: tag for tag, dt in HF_FLOAT_DTYPES.items()}
 _EXPORT_DTYPES = frozenset(HF_FLOAT_DTYPES.values())
 _RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
-_INT_RE = re.compile(r"(\d+)")
+_INT_RE = re.compile(r"([0-9]+)")
+
+
+def _native_dtype(dt: np.dtype) -> np.dtype:
+    return dt if dt.byteorder in ("=", "|") else dt.newbyteorder("=")
 
 
 _SHARD_SIZE_UNITS: Mapping[str, int] = {"TB": 10**12, "GB": 10**9, "MB": 10**6, "KB": 10**3}
@@ -131,7 +135,7 @@ def _save_safetensors_streaming(
     for name, raw in tensors.items():
         if name == "__metadata__":
             raise ValueError("'__metadata__' is reserved by the safetensors format and cannot be a tensor name")
-        native = raw.dtype if raw.dtype.byteorder in ("=", "|") else raw.dtype.newbyteorder("=")
+        native = _native_dtype(raw.dtype)
         tag = _SAFETENSORS_DTYPE_TAGS.get(native)
         if tag is None:
             raise ValueError(f"{name}: unsupported safetensors dtype {raw.dtype}")
@@ -215,7 +219,7 @@ def _finite_range_f32_blocks(value: np.ndarray) -> tuple[np.float32 | None, np.f
 
 def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarray:
     """Cast *value* to *target*, refusing non-real dtypes and narrowing casts that overflow finite values."""
-    native = value.dtype if value.dtype.byteorder in ("=", "|") else value.dtype.newbyteorder("=")
+    native = _native_dtype(value.dtype)
     is_float = native in _EXPORT_DTYPES or np.issubdtype(native, np.floating)
     is_int = native.kind in ("i", "u")
     if not (is_float or is_int):
