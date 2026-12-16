@@ -75,8 +75,9 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
 // saturates every bfloat16 a, b / 2 is in [-126.75, 127], so y is computed by exp2's bfloat16 body (its mantissa split)
 // without a's exponent ever entering it, and a * y lies between a and the result. The multiplies themselves saturate
 // to a signed inf or flush to zero, and they keep a zero or an inf a as it is (a bfloat16 DEST holds no -0, even for a
-// plain multiply). The rounding of y counts twice; with a cubic for 2^u instead of exp2's quadratic the result is
-// within one bfloat16 ulp.
+// plain multiply). The rounding of y counts twice; with a quintic for 2^u instead of exp2's quadratic, every pair of
+// bfloat16 operands whose product lies within 2^-12 of the overflow midpoint lands on the same side as the exact
+// product (the closest lies 2^-21.3 from it), and the rest of the range is within one bfloat16 ulp.
 sfpi_inline sfpi::vFloat _sfpu_ldexp_bf16_(sfpi::vFloat a, sfpi::vFloat b) {
     // Biased as exp2 takes it, w = b / 2 + 127 is in [0.25, 254]. Below 1, y would be subnormal, which the multiplies
     // read as 0, although a * 2^-253 is normal for |a| >= 2^127. So y takes max(w, 1) and the product min(w, 1): a
@@ -87,10 +88,17 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_bf16_(sfpi::vFloat a, sfpi::vFloat b) {
     const sfpi::vInt z = _float_to_int32_for_exp_21f_(xlog2);
     const sfpi::vInt exponential_part = sfpi::exexp(sfpi::as<sfpi::vFloat>(z), sfpi::ExponentMode::Biased);
     sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(sfpi::exman(sfpi::as<sfpi::vFloat>(z)), sfpi::RoundMode::Nearest);
-    // 2^u for u = frac / 2^23 in [0, 1), with the 2^-23 folded into the coefficients: 1 + a relative minimax cubic,
-    // within 2^-13.5 and in [1, 2) as setexp needs. exp2's own quadratic is within 2^-9.2, enough for a bfloat16 exp2
-    // but not once it is squared: near the top of the range it rounds products below the overflow midpoint up to inf.
-    frac = ((sfpi::vConstFloatPrgm2 * frac + sfpi::vConstFloatPrgm1) * frac + sfpi::vConstFloatPrgm0) * frac + 1.0f;
+    // 2^u for u = frac / 2^23 in [0, 1), with the 2^-23 folded into the coefficients: 1 + a relative minimax quintic,
+    // within 2^-21.9 as evaluated in float32 and in [1, 2) as setexp needs. The two leading coefficients are bfloat16
+    // values, each a single immediate load. exp2's own quadratic (2^-9.2) and a cubic (2^-13.5) both round products
+    // just below the overflow midpoint up to inf once y is squared: the cubic does so for 90 of the 426 pairs within
+    // 2^-12 of it.
+    frac = ((((sfpi::vFloat(0x1.eap-125f) * frac + sfpi::vFloat(0x1.28p-99f)) * frac + sfpi::vConstFloatPrgm2) * frac +
+             sfpi::vConstFloatPrgm1) *
+                frac +
+            sfpi::vConstFloatPrgm0) *
+               frac +
+           1.0f;
     const sfpi::vFloat y = sfpi::setexp(frac, exponential_part);
     // A non-finite b goes through the clamp too: b = -inf gives 0, or inf for an inf a, and b = +inf gives a signed
     // inf, or 0 for a zero a, the limit of ldexp(0, b) over finite b. The fp32 form returns NaN for 0 * 2^inf and
@@ -120,7 +128,7 @@ inline void calculate_sfpu_ldexp(
 }
 
 // The fp32 polynomial's last three coefficients, the ones exp2_init loads for an fp32 destination, or the bfloat16
-// cubic's, none of which fits a single immediate load.
+// quintic's lower three, none of which fits a single immediate load.
 template <bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_ldexp_init() {
     if constexpr (is_fp32_dest_acc_en) {
@@ -128,9 +136,9 @@ inline void calculate_sfpu_ldexp_init() {
         sfpi::vConstFloatPrgm1 = 0x1.ebfba0p-3f;
         sfpi::vConstFloatPrgm2 = 0x1.c6afd8p-5f;
     } else {
-        sfpi::vConstFloatPrgm0 = 0x1.63e64cp-24f;
-        sfpi::vConstFloatPrgm1 = 0x1.d23868p-49f;
-        sfpi::vConstFloatPrgm2 = 0x1.3ba90ep-73f;
+        sfpi::vConstFloatPrgm0 = 0x1.62e450p-24f;
+        sfpi::vConstFloatPrgm1 = 0x1.ebe5a6p-49f;
+        sfpi::vConstFloatPrgm2 = 0x1.c8d526p-74f;
     }
 }
 

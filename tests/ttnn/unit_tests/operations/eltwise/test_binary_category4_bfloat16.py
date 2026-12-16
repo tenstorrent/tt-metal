@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
+import math
 import pytest
 import ttnn
 from tests.ttnn.utils_for_testing import assert_allclose, assert_equal, assert_with_ulp
@@ -281,8 +282,8 @@ def test_ldexp_scalar_kernel_fallback(device, ttnn_op, scalar):
 def test_ldexp_scalar_fraction_overflow_boundary(device, ttnn_op, scalar):
     """A non-integer scale above 0 near the overflow boundary rounds as the exact product: a multiply by
     bfloat16(2**scalar) would give inf for (207/128) * 2**127 * 2**0.3 and the largest bfloat16 for max / 2 * 2**1.0039.
-    max * 2**0.0028228759765625 and (55/32) * 2**127 * 2**0.2158203125 lie 2**-18.8 and 2**-21.3 below the overflow
-    midpoint, closer than the bfloat16 body's error, so a fractional scalar runs the float32 body.
+    max * 2**0.0028228759765625 and (55/32) * 2**127 * 2**0.2158203125, which lie 2**-18.8 below and 2**-21.3 above
+    the overflow midpoint, run the bfloat16 body.
     """
     bf16_max = torch.finfo(torch.bfloat16).max
     near_top = 55 / 32 * 2.0**127
@@ -302,6 +303,42 @@ def test_ldexp_scalar_fraction_overflow_boundary(device, ttnn_op, scalar):
     assert torch.equal(result, golden), f"{ttnn_op.__name__}(a, {scalar}): {result} vs {golden}"
 
 
+def _ldexp_overflow_midpoint_pairs():
+    """Every pair of positive bfloat16 operands whose exact product lies within 2**-12 of the overflow midpoint
+    2**128 * (1 - 2**-9), the one past which a product rounds to inf."""
+    values = (torch.arange(0x0080, 0x7F80, dtype=torch.int32) << 16).view(torch.float32).double()
+    midpoint = 2.0**128 * (1 - 2.0**-9)
+    exponents = torch.cat([torch.zeros(1, dtype=torch.float64), values])
+    target = torch.log2(midpoint / values)
+    lo = torch.searchsorted(exponents, target + math.log2(1 - 2.0**-12))
+    hi = torch.searchsorted(exponents, target + math.log2(1 + 2.0**-12))
+    a = torch.cat([values[i].repeat(int(hi[i] - lo[i])) for i in range(len(values))])
+    b = torch.cat([exponents[lo[i] : hi[i]] for i in range(len(values))])
+    return a, b
+
+
+@pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
+def test_ldexp_overflow_midpoint_pairs(device, ttnn_op):
+    """The bfloat16 body rounds 2**(b/2) twice; each of the 426 pairs within 2**-12 of the overflow midpoint (the
+    closest 2**-21.3 from it) still lands on the same side as the exact product, for both signs of a."""
+    a, b = _ldexp_overflow_midpoint_pairs()
+    assert a.numel() == 213
+    input_a = torch.cat([a, -a]).bfloat16().reshape(1, -1)
+    input_b = torch.cat([b, b]).bfloat16().reshape(1, -1)
+    golden = _ldexp_exact(input_a, input_b)
+    tt_a = to_tt_tensor(input_a, device)
+    tt_b = to_tt_tensor(input_b, device)
+    if ttnn_op.__name__.endswith("_"):
+        ttnn_op(tt_a, tt_b)
+        result = ttnn.to_torch(tt_a)
+    else:
+        result = ttnn.to_torch(ttnn_op(tt_a, tt_b))
+    wrong = torch.isinf(result) != torch.isinf(golden)
+    assert (
+        not wrong.any()
+    ), f"{ttnn_op.__name__}: {int(wrong.sum())} pairs, e.g. a={input_a[wrong][:3]} b={input_b[wrong][:3]}"
+
+
 @pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
 def test_ldexp_scalar_block_float_overflows_to_inf(device, ttnn_op):
     """A block-float input takes the fused kernel: a host multiply would run on the FPU, which gives 0 for an overflowing
@@ -317,8 +354,8 @@ def test_ldexp_scalar_block_float_overflows_to_inf(device, ttnn_op):
 
 
 def test_ldexp_scalar_exponent_format_keys_program_cache(device):
-    """An integer exponent runs the bfloat16 body and a fractional one the float32 body, so the two compile different
-    programs for the same input."""
+    """A bfloat16 exponent runs the bfloat16 body and one bfloat16 cannot hold the float32 body, so the two compile
+    different programs for the same input."""
     tt_a = to_tt_tensor(torch.ones(1, 32), device)
     device.clear_program_cache()
     ttnn.ldexp(tt_a, -300.0)

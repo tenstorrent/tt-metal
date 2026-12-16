@@ -75,11 +75,9 @@ struct BinaryNgDeviceOperation {
         std::optional<tt::tt_metal::Shape> c_tensor_shape_in_pages;
         // Parameters of the op being run, for ops that take any; empty for ops that do not.
         std::optional<binary::BinaryOpParams> op_params;
-        // A non-integer or non-finite ldexp scalar exponent, or one bfloat16 cannot hold (301), is passed as a FLOAT32
-        // tile, which turns on fp32 DST and the kernel's float32 body. The bfloat16 body is within one ulp, which can
-        // round a product just below the overflow midpoint up to inf; an integer exponent gives an exact product,
-        // never near that midpoint. So an integer exponent takes the input's format, and a bfloat16 or block-float
-        // input keeps the bfloat16 body.
+        // An ldexp scalar exponent that bfloat16 cannot hold (252.5), or a non-finite one, is passed as a FLOAT32 tile,
+        // which turns on fp32 DST and the kernel's float32 body. Others take the input's format, so a bfloat16 or
+        // block-float input keeps the bfloat16 body.
         bool ldexp_fp32_exponent = false;
 
         DataType get_dtype() const;
