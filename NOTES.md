@@ -121,3 +121,30 @@ uploads 0.182 + rest 0.112.
    from origin/ltx-rt with 69838b46eec4 cherry-picked, `ttp checks --tests <test file> --base origin/ltx-rt`,
    `ttp checks --target origin/ltx-rt`, ponytail lane, `ttp push --detach`, landed note, `bin/fasth3-gap-row`.
 3. Final table, result.json (`message`), follow-ups G, B, C.
+
+## State (04:00 PST, 8th compaction: finish the landing of cut A, then hand off)
+
+Job 2 (A/B of cut A, tag a1, broker job 259, 03:46-03:50 PST, 263 s, tree of 69838b46eec4; NOT clean: QUIET row
+'clean: no', 4 of 12 timed clips clean, load 7.69 at the start, 9.50 at the end, peak 12.16; 1350 MHz):
+picture and sound byte-identical on 6 of 6 pairs. Means over 6 timed clips an arm: clip 8.483 in line, 8.448
+early (saved 0.035); denoise 6.653 / 6.624 (saved 0.029); encodes 0.533 / 0.528; decode 1.191 / 1.195; audio
+0.059 / 0.058. The three steps the cut touches saved 0.045; the two it does not touch were 0.014 slower in the
+early arm (load drift). Pairs' denoise saving: +0.052, -0.059, -0.024, +0.109, +0.010, +0.085.
+Read: 0.03-0.045 s a clip, under the 0.05 s line. Decision under message id 3135: go ahead (one small
+byte-identical commit a revert undoes), land it alone. Clip time now 8.45 s; gap to 8.0 s about 0.45 s.
+Rows: `/home/smarton/fasth3/data/t1954/out/a1/rows.jsonl` (17 clip rows), `out/p1/` for the profile.
+
+Coordinator update 03:53 PST: no job on yyz2-c21u08 after 04:30 PST; `c21 jobs done` note posted; a later job
+goes to blx04 with baseline and arm in one job and the line
+`blx04 reason: the ErosMax staging on yyz2-c21u08 was removed (message id 6511)`.
+Box: my folder `/mnt/raid/smarton/fasth3-c21u08/t1954` removed (removal rule checked), ledger 10971 closed,
+ledger 10979 (the slip) self-closing. Device jobs used: 2 of 4 (135 s + 263 s).
+
+Candidate C (learned upscale) closed: task 1355's trace A/B measured no gain (0.322 -> 0.337 s).
+
+## Next step
+
+1. Land cut A: land branch from origin/ltx-rt (408bea6357c3) with 69838b46eec4 cherry-picked, `ttp checks`,
+   ponytail lane, `ttp push --detach`, `ttp note "landed: ..."`, `bin/fasth3-gap-row`.
+2. result.json with the table. Follow-ups: G (start noise off the main thread, est. up to 0.098 s,
+   byte-identical, A/B on blx04), B (LCM step on the device, est. 0.2-0.3 s, not byte-identical).
