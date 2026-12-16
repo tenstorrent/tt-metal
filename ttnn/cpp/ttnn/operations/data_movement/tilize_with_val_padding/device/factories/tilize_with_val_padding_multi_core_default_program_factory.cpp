@@ -386,9 +386,6 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     };
 
     McdRunArgs run_args = mcd_run_args(operation_attributes, a, output, shape_free);
-    // A shape-free program gives every core the same vararg count. Otherwise
-    // the run count differs per core, which is what the per-node vararg-count
-    // override says.
     if (shape_free) {
         reader.advanced_options.num_runtime_varargs = SHAPE_FREE_MAX_RUNS * SHAPE_FREE_WORDS_PER_RUN;
     } else {
