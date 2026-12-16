@@ -272,6 +272,14 @@ def lane_cycles(lane):
     return lane[0] if isinstance(lane[0][0], list) else [lane[0]]
 
 
+def local_weights(ln):
+    """A singleton cycle needs neither forwarding nor fabric muxes, even on a multi-chip mesh."""
+    size = len(lane_cycles(ln[0])[0])
+    if size == 2:
+        raise ValueError("weight forwarding needs cycles of at least three chips")
+    return size == 1
+
+
 def slot_packets(cfg: GroupConfig, sc: StreamConfig):
     """(gate / up packets, packets) a slot as the schedule model times it: 2 KT gate/up tiles and an owner's PAIRS x
     DCOLS down tiles (5 x 5 groups: 12 / 16 packets; the cores' slices are 10 + 4 (owners) and 8 + 8 (row 4) packets,

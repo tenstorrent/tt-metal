@@ -21,7 +21,7 @@
 //     29 lists (L1), 30 (unused), 31 WGU, 32 WDN, then TensorAccessorArgs of x, the token lists, the own slices.
 // RT: 0 J, 1 the lane's experts, 2-6 the group's NoC columns, 7-11 its NoC rows, 12 x, 13 token lists, 14 own slices,
 //     15 CH0 (this core's first chunk of an expert), 16 x gather reads in flight (StreamConfig.fk_x_reads /
-//     fk_x_rows_top; core 0: FK_XW0).
+//     fk_x_rows_top; core 0: FK_XW0). FK_FIXED_READS omits word 16. FK_FEED needs words 16 and 17.
 // Scratch words (16 B apart): 6 h tile flag, 7 x block flag (this RISC's).
 #include "api/dataflow/dataflow_api.h"
 #include "read_vc.hpp"
@@ -54,7 +54,6 @@ void kernel_main() {
 #ifndef FK_XW0
 #define FK_XW0 8
 #endif
-    constexpr uint32_t XW0 = FK_XW0;
     constexpr uint32_t WGU = get_compile_time_arg_val(31), WDN = get_compile_time_arg_val(32);
     constexpr uint32_t hcolf = get_compile_time_arg_val(33);
     constexpr auto xargs = TensorAccessorArgs<34>();
@@ -100,8 +99,11 @@ void kernel_main() {
     auto mine = [&](uint32_t q) { return q % NCOL == C; };
     const uint32_t F0 = C;
 #endif
-    // (the h hub's BRISC loop is longer: more gather reads in flight keep its gather on time)
-    const uint32_t XWJ = J == 0 ? XW0 : get_arg_val<uint32_t>(16);  // (x reads in flight: core 0's FK_XW0, else RT 16)
+#ifdef FK_FIXED_READS
+    constexpr uint32_t XWJ = FK_FIXED_READS;
+#else
+    const uint32_t XWJ = J == 0 ? FK_XW0 : get_arg_val<uint32_t>(16);
+#endif
     auto W = [](uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); };
 
     volatile tt_l1_ptr uint32_t* counts = W(counts_l1);

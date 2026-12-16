@@ -204,6 +204,18 @@ class StreamConfig:
     # the muxes vs the DRAM NOC1 endpoint rows (stream.fit_mux_rows): "move" a used mux on such a row to the nearest
     # free row of its rectangle's band, "warn" (log only), "off"
     mux_rows_fit: str = "warn"
+    # Omit the last writer argument when every row-four tilizer has the same read depth.
+    fk_fixed_reads: bool = False
+
+    def fixed_gather_depth(self):
+        """Depth shared by all full-K writers, or None for the per-core runtime ABI."""
+        if not self.fk_fixed_reads:
+            return None
+        if not self.fk_t4 or self.fk_feed:
+            raise ValueError("fixed reads require row-four tilizers without a feeder")
+        if type(self.fk_t4_reads) is not int or self.fk_t4_reads <= 0:
+            raise ValueError("fixed reads require one positive fk_t4_reads value")
+        return self.fk_t4_reads
 
 
 def torus_stream(shape, oneway=False, **kw):
@@ -249,6 +261,15 @@ def chip_stream(**kw):
     kw.setdefault("own_reads", 2)
     kw.setdefault("y_ring", 3)
     return StreamConfig(cycles=[[(0, 0)]], oneway=True, place=False, **kw)
+
+
+def stationary_stream(shape, **kw):
+    """Independent local experts on each chip. Routes select the rows, weights stay on the owner."""
+    rows, cols = shape
+    if rows <= 0 or cols <= 0:
+        raise ValueError("stationary_stream requires a non-empty mesh")
+    cycles = [[(r, c)] for r in range(rows) for c in range(cols)]
+    return replace(chip_stream(**kw), cycles=cycles, subcycles=True, mux_rows_fit="off")
 
 
 def bfp8_stream(sc: StreamConfig):

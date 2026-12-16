@@ -56,7 +56,7 @@ from models.demos.weight_streaming.common import (
     stamps_tensor,
 )
 from models.demos.weight_streaming.config import FK_BK, NCOL, NR, NW, OWN_ROWS, PAYLOAD, GroupConfig, StreamConfig
-from models.demos.weight_streaming.schedule import lanes, lane_cycles
+from models.demos.weight_streaming.schedule import lane_cycles, lanes, local_weights
 from models.demos.weight_streaming.weights import chunk_base
 
 fabric_mux = ttnn.experimental.fabric_mux
@@ -196,7 +196,7 @@ def lane_placement(mesh, cfg: GroupConfig, sc: StreamConfig):
     ln = lanes((R, Cn), sc)
     chips = [(r, c) for r in range(R) for c in range(Cn)]
     perm = {rc: tuple(range(G)) for rc in chips}
-    if sc.place:
+    if sc.place and not local_weights(ln):
         mcfg = fabric_mux.Config(  # (a V1 config only for eth_x's queries)
             mesh_device=mesh,
             num_full_size_channels=cfg.GC,
@@ -236,8 +236,7 @@ def build_stream(
     G, GC = cfg.G, cfg.GC
     assert GC == NR * NCOL and cfg.PAIRS == OWN_ROWS * NCOL and cfg.KT == 120 and cfg.HT == 120
     ln = lanes((R, Cn), sc)
-    nofab = R * Cn == 1  # (config.chip_stream: every expert the chip's own, nothing forwarded, no muxes)
-    assert nofab or len(lane_cycles(ln[0])[0]) >= 3, "lanes need cycles of 3+ chips"
+    nofab = local_weights(ln)
     # (one-way lanes: group g's packets on its own mux (direction 0), its credits on header-only channels of its
     # partner g ^ 1's mux - the partner's direction 0 is g's direction 1; one mux a group)
     oneway = sc.oneway
@@ -567,8 +566,7 @@ def build_stream_fk(
     assert GC == NR * NCOL and cfg.PAIRS == OWN_ROWS * NCOL and cfg.KT == 120 and cfg.HT == 120
     BK, XB = FK_BK, cfg.KT // FK_BK
     ln = lanes((R, Cn), sc)
-    nofab = R * Cn == 1
-    assert nofab or len(lane_cycles(ln[0])[0]) >= 3, "lanes need cycles of 3+ chips"
+    nofab = local_weights(ln)
     oneway = sc.oneway
     nmux = 1 if oneway else 2
     rects = [group_cores(sc, q) for q in range(G)]
@@ -647,6 +645,10 @@ def build_stream_fk(
     XST = sc.fk_xst
     # (scratch: WS_FK_XW0 the h hub's (core 0) gather reads in flight; its BRISC loop is the longest)
     xw0_defs = [("FK_XW0", os.environ["WS_FK_XW0"])] if os.environ.get("WS_FK_XW0") else []
+    # A fixed gather depth keeps the writer runtime arguments within one 64-byte line.
+    fixed_reads = sc.fixed_gather_depth()
+    if fixed_reads is not None:
+        xw0_defs.append(("FK_FIXED_READS", str(fixed_reads)))
     # x gather reads in flight of core j of rectangle q (StreamConfig.fk_x_reads / fk_x_rows_top; core 0 FK_XW0)
     xr_core = lambda q, j: sc.fk_x_reads + (sc.origins[q][1] == 0 and j % NR < sc.fk_x_rows_top)
     if sc.fk_t4:
@@ -691,7 +693,9 @@ def build_stream_fk(
                 for j, (x, y) in sub:
                     _, _, k0, _, ds, _, _ = cfg.core_geom(j)
                     wr = [j, E] + cx + ry + [x_t.buffer_address(), idx_t.buffer_address()]
-                    wr_rt[x][y] = wr + [ws_t.buffer_address(), ch0[j], xr_core(pm[g], j)]
+                    wr_rt[x][y] = wr + [ws_t.buffer_address(), ch0[j]]
+                    if fixed_reads is None:
+                        wr_rt[x][y].append(xr_core(pm[g], j))
                     if feed:
                         fxy = noc(mesh, *spares[pm[g]])
                         wr_rt[x][y].append(fxy[0] | fxy[1] << 8)
