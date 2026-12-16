@@ -1474,6 +1474,8 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     named_args["WAIT_FOR_HOST_SIGNAL"] = static_cast<uint32_t>(this->wait_for_host_signal ? 1 : 0);
     named_args["SWITCH_INTERVAL"] = static_cast<uint32_t>(this->firmware_context_switch_interval);
     named_args["ETH_TXQ_SEQ_UPDATE_TIMEOUT"] = this->eth_txq_seq_update_timeout;
+    named_args["ETH_FEC_DECODER_BYPASS"] = this->eth_fec_decoder_bypass ? 1 : 0;
+    named_args["ETH_TXQ_RESEND_TIMEOUT"] = this->eth_txq_resend_timeout;
     named_args["FUSE_RECEIVER_FLUSH_AND_COMPLETION_PTR"] = this->fuse_receiver_flush_and_completion_ptr;
     named_args["ENABLE_DEADLOCK_AVOIDANCE"] = final_enable_deadlock_avoidance ? 1 : 0;
     if (final_enable_deadlock_avoidance) {
@@ -1745,8 +1747,10 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     get_telemetry_compile_time_args(risc_id, named_args);
 
     if (this->fabric_context_.get_rtoptions().get_streaming_profiler_enabled()) {
+        const bool is_receiver_risc =
+            should_risc_service_receiver_channels(config.arch, config.num_riscv_cores, risc_id);
         tt::tt_metal::streaming_profiler::link_sync::add_router_compile_args(
-            this->fabric_context_, risc_id, this->local_fabric_node_id, this->my_eth_core_logical, named_args);
+            this->fabric_context_, is_receiver_risc, this->local_fabric_node_id, this->my_eth_core_logical, named_args);
     }
 
     // Addresses are emitted unconditionally because the regions are now always reserved, so the
@@ -2228,6 +2232,14 @@ void FabricEriscDatamoverBuilder::setup_inter_domain_relay(
         my_eth_channel);
     // marks the target channel as having a static producer (it waits for this router to connect)
     const auto spec = target.build_connection_to_fabric_channel(0, absolute_channel_id, vc_relative_channel_id);
+    // a relayed packet goes whole, at this domain's size: only a router's own link splits for a peer with smaller ones
+    TT_FATAL(
+        spec.buffer_size_bytes == config.channel_buffer_size_bytes,
+        "inter-domain router {} chan {} relays {} B packets into {} B slots",
+        local_fabric_node_id,
+        my_eth_channel,
+        config.channel_buffer_size_bytes,
+        spec.buffer_size_bytes);
     inter_domain_relay_ = InterDomainRelay{
         .noc_x = static_cast<uint32_t>(target.get_noc_x()),
         .noc_y = static_cast<uint32_t>(target.get_noc_y()),
@@ -2372,6 +2384,11 @@ void FabricEriscDatamoverBuilder::set_wait_for_host_signal(bool wait_for_host_si
 
 void FabricEriscDatamoverBuilder::set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType type) {
     this->firmware_context_switch_type = type;
+}
+
+void FabricEriscDatamoverBuilder::set_eth_fec_decoder_bypass(bool bypass, uint32_t txq_resend_timeout_cycles) {
+    this->eth_fec_decoder_bypass = bypass;
+    this->eth_txq_resend_timeout = txq_resend_timeout_cycles;
 }
 
 void FabricEriscDatamoverBuilder::set_eth_txq_seq_update_timeout(uint32_t cycles) {
