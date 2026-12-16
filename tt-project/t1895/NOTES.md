@@ -1022,3 +1022,49 @@ block computed with 15 and with 30 threads is equal byte for byte. What is done:
 - Next step: wake by `tt-project/t1895/probe1895.sh 1797387600` (18:20 PST): read ex4 s46 (clip about 18:35 PST) and
   the ex5 s45 calibration (`calwatch-ex5s45`), send their ROWS notes, o937 progress, measure the block rate of each
   ex2 render alone on its box and correct the times.
+
+## State at 18:35 PST 12-15 (run 7734, hand-off waiting)
+
+Run 7734 acted on the updates of 16:55, 17:25 and 18:20 PST 12-15.
+
+- /tmp: the three flagged files and the other task files found there are in the task folder
+  (`author/order6367/`, `drafts/`, `drafts/h-12-14/`), commit 427bb97f4117. Nothing of the task is left in /tmp.
+- ex4 s46: the render job included the decode. Clip done 18:04 PST on yyz2-c21u08 (243 frames, export sha256
+  fd62775af69308aa); calwatch3 calibrated it by 18:06 PST (rows/ex4-s46/eps.json, three runs identical) and posted the
+  note and the o937 line itself. No decode had to be started. **4 of 6 clips done** (ex4 s45, ex4 s46, ex5 s45, ex5 s46).
+- Live renders (BLOCK-LOOK at hand-off: s45 `1797388337 1 1 132 run.log blockstate-f2-b28.pt`; s46 `1797388337 1 1 23 run.log blockstate-f2-b28.pt`):
+  - ex2 s45 on yyz2-c31u02, cores 6-20, 15 threads, remote job ref-ex2-s45y of run 7711. 243 s a computed block
+    before 18:00 PST, 267 s after (+10 %, load 27.7). Clip about 10:45 PST 12-16, at the latest 13:00 PST.
+  - ex2 s46 on yyz2-d26u08, cores 0,3-31, 15 threads, remote job ref-ex2-s46r of run 7711. 221 s before, 232 s after
+    (+5 %, load 19.7). Clip about 09:30 PST 12-16, at the latest 13:00 PST.
+  - Flash drops blocks 7, 22 and 23 of 50 (they repeat the hash of the block before in every forward of both
+    renders): 47 computed blocks a forward. Not a fault.
+- After the move of ex2 s45 (16:45 PST): blocks 1-8 of forward 2 computed on yyz2-c31u02 equal the blocks saved on
+  yyz2-d26u08 before the move, 8 of 8 tensor sha256 (`author/order6367/ex2-s45-forward2-blocks-1-8-two-hosts.txt`).
+  The first box's run.log and progress.jsonl up to the move are kept in
+  `state/ex2-s45/d26u08-until-move.*` on the project host (hashes equal to the box).
+- `author/copy1895a.list` still named yyz2-d26u08 for ex2 s45: fixed to yyz2-c31u02 (copy1895b reads it each pass).
+- Hold list of tt-buddy: FastH3's entry on yyz2-c31u02 now runs until 14:00 PST 12-16 (task 1895 cores 6-20,
+  task 1940 cores 0-3,21-31); the yyz2-d26u08 entry until 17:54 PST 12-16 is unchanged.
+- New watcher `rate1895` (run 7734, `author/rate1895.sh`, list `author/rate1895.list`): every 20 min the seconds a
+  computed block of each render (last 20 block lines of run.log, newest forward only) against 243 s / 221 s; over
+  115 % on two looks in a row: one ROWS note with both block times and the box's 1-minute load, once a case
+  (`state/CASE/RATE.log`, `RATE-OVER`, `RATE-NOTED`). First look 18:31 PST: 251 s and 228 s (+3 % each; the window
+  spans 18:00). Stop file: `state/rate.stop`.
+- Watchers alive at 18:30 PST: blockwatch, blockcopy (run 7684); calwatch3, rewatchb-ex2s45, rewatchb-ex2s46
+  (run 7711); finalwait, copy1895b (run 7675); rate1895 (run 7734). No RESTARTS file exists: no restart so far.
+  blockwatch and the restart waiters test the render's process (pid, command line) and its newest block state.
+- `probe1895.sh` rewritten (commits cf60d9cfbfc9, 6db6f0a40ab4): names only the two ex2 renders; wakes on FAILED,
+  GONE, a RESTARTS line not yet in RESTARTS.seen, a restart waiter that ended before rewatch.done, a BLOCK-LOOK over
+  30 min old without rewatch.done, a dead watcher, calwatch3 ended without the final step, finalwait ended, the epoch.
+- Notes sent 18:30-18:35 PST: ROWS note (4 of 6, times, block times against the 15 % line); reply to ltx-rt-mac
+  (df4e86d26fb4ebe1, on facac4c1c6baf89c); reply to tt-buddy (743c110467036432, on 3970f5017938a2c3); o937 progress
+  18:30 PST. calwatch3 records the o937 line about every 110 min and posts each clip's note when it ends.
+  Drafts in `drafts/run7734/`.
+
+Next step (the wake): if the probe says a restart happened: read `state/CASE/RESTARTS`, check that exactly one
+render runs on the box, write the restart into `author/order6367/` (time, box up-since, the block state it resumed
+from with its sha256), tell ltx-rt-mac via `--reply`, then `cp RESTARTS RESTARTS.seen`. If the final step has ended:
+read `rows/final/FINAL.txt` and `finalwait.log` of run 7675, send the A-R rows (rule RULE-v2-author as frozen, no
+verdict of ours) to ltx-rt-mac under 900 characters a note via `--reply`, ROWS note, o937 receipt, release the
+hold-list entries on yyz2-d26u08 and yyz2-c31u02 (task 1940 still uses c31u02: only our part of the note).
