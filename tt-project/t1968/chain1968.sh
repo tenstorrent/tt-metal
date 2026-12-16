@@ -18,7 +18,7 @@ for step in "$@"; do
   for t in $(seq 1 "$TRIES"); do
     SPEC=$D/job-$L-$t.spec
     printf '%s\n' "ID=erosmax-t1968-$L-$t" TASK=t1968 "CONFIG=erosmax-t1968-$L-$t" TIMEOUT=600 WORKDIR=$Q ENV=$D/env1968.yaml \
-      "CMD=bash $D/run1968.sh 570 $L-$t" \
+      "CMD=bash $D/run1968.sh 570 $L-$t $L" \
       "# blx04 reason: ErosMax weights are staged only on blx04 since the yyz2-c21u08 staging was removed (message id 6511)" > $SPEC
     chain_job $L.$t $D/blx04-submit.sh $SPEC || true
     echo "$(TZ=America/Los_Angeles date '+%H:%M:%S PST') $L try $t: job ${CHAIN_JOB_ID:-none} exit ${CHAIN_JOB_EXIT:-none}" | tee -a $Q/chain-steps.log
