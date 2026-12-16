@@ -276,6 +276,19 @@ def regression_body(rows, ctx, annotate=None):
     return lines
 
 
+def thread_split(text):
+    """The channel shows the head and the first line after it; the rest goes in a reply under the post."""
+    head, _, body = text.partition("\n\n")
+    first, _, rest = body.partition("\n")
+    if not rest.strip():
+        return text, ""
+    return f"{head}\n{first} _Details in the thread._", rest.strip("\n")
+
+
+def payload(channel, text, thread=""):
+    return {"channel": channel, "text": text, **({"thread": thread} if thread else {})}
+
+
 def _emit_outputs(**values):
     path = os.environ.get("GITHUB_OUTPUT")
     if not path:
@@ -390,7 +403,8 @@ def main(argv=None):
             )
 
     with open(a.out, "w") as fh:
-        json.dump({"channel": a.channel, "text": text}, fh)
+        short, thread = thread_split(text) if status == "regressed" else (text, "")
+        json.dump(payload(a.channel, short, thread), fh)
 
     _emit_outputs(
         status=status,
