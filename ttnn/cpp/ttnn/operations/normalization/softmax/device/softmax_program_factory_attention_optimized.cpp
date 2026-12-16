@@ -249,9 +249,9 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         // L1 budget so the reader can prefetch row r+1 while compute runs numeric-stable max/sub/exp on
         // row r, and the writer can drain row r-1 concurrently without stalling compute. Each row pads
         // only to row_stride so both slots stay aligned with zero mid-row FIFO wrap.
-        constexpr double kDoubleBufferL1Fraction = 0.75;
-        const std::uint32_t l1_double_buffer_limit_bytes =
-            static_cast<std::uint32_t>(device->l1_size_per_core() * kDoubleBufferL1Fraction);
+        constexpr double kDoubleBufferL1Fraction = 0.50;
+        const std::uint32_t l1_double_buffer_limit_bytes = static_cast<std::uint32_t>(
+            device->allocator()->get_bank_size(BufferType::L1) * kDoubleBufferL1Fraction);
         const std::uint32_t double_buffered_row_tiles = 2 * row_stride;
         if (in0_t < double_buffered_row_tiles) {
             const std::uint32_t extra_in0_bytes = (double_buffered_row_tiles - in0_t) * in0_tile_size;
