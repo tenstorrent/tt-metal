@@ -34,3 +34,10 @@ Same pass line as above, on plain first + last (no voice), card against hybrid, 
 - 'ROWS card file plain' posted 07:27, 'FACTS card file hand-over' posted 07:35 (FACTS-card-file-handover.txt); receipt card-file-plain-first-last recorded. Job P sound files kept in data/t1966/keep/plain4/ (#1973 told).
 - Length job: old chain1966l was stopped (rc 137) before it submitted; relaunched as `chain1966l2` (same cells, tries 2), waiting for blx04's one FastH3 place. Next: when state/runs/7927/chain1966l2.rc exists, bash len/stage-measure1966l.sh, table1966l.py, post 'ROWS length job' ('one clip per cell'), box-hours, tp-commit --check, result.json.
 - Open: plain job on seeds 42, 45, 47 proposed (not started).
+
+## 07:45 PST 12-16 (run 7932): jobs Q and R, written before any new clip is opened
+- Chain `chain1966c` (data/t1966/job): job Q = plain first + last, no voice, 4 forwards one pass, seeds 42/45/47, card then hybrid; plus voice B + first + last on the card file, long and short prompt, same seeds (order 6623). Job R = served 3 small + 1 full Euler (quality 'fast', PROMPT_KEYFRAMES=1; the stream form with 0 is not run) plain first + last on seeds 46, 43, card then hybrid; then the hybrid's voice twins (long prompt, 42/45/47), which Q had no room for.
+- Pass line (unchanged, never rewritten): "The card's file is not worse than the hybrid on any of these rows beyond the spread between seeds, and shows no visible artifact." Added by order 6623: any 'ghost: yes' on a card clip is a fail of the card file for that job kind. Counts are given over six plain seeds (43/46/44 and 42/45/47) and six voice seeds, apart.
+- Luma lines are read on raw clips; the serving host corrects them for users. A miss is reported with numbers, not as a verdict on A.
+- Recipe labels: 4-forward one pass = served for text streams/quality high and for reference + voice jobs, NOT what users get for pictures-only fast; 3+1 Euler = what users get for quality 'fast' with pictures (998618dae9).
+- Staging: out/q/, out/r/ under data/t1966; stage scripts stage-q.sh, stage-r.sh (written next), rows in data/t1966/rows, sheet in private/t1966-card-file/plain4b/.
