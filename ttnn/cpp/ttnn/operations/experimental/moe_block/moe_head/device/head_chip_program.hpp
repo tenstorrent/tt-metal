@@ -251,7 +251,7 @@ private:
         named_arg(
             kernel_descriptor,
             moe_head_named_args::kRoutingPlannerNone,
-            buffers.merged && buffers.row_blocks > 1 && model.planner_instances <= model.num_planner_only_cores);
+            buffers.row_blocks > 1 && model.planner_instances <= model.num_planner_only_cores);
     }
     std::pair<Args, Args> planner_args() const;
     // (the first marked: its kernel opens the connection with build_from_args on the runtime args the args table keeps)

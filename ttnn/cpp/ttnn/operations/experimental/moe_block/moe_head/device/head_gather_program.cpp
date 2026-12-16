@@ -196,11 +196,6 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
             }
         }
     }
-    if (model.config.layout.owner_down) {
-        TT_FATAL(
-            owner::resume_hidden(u32(transfers.size())) < transfers.size(),
-            "moe_head: latent stream ends before the remaining hidden packets");
-    }
     out.push_back(u32(transfers.size()));
     out.insert(out.end(), transfers.begin(), transfers.end());
     const Arg fence = mailbox + model.handoff_bytes * sizing.engine_columns * sizing.engine_rows;
@@ -221,9 +216,6 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
         out.push_back(value);
     }
     out.insert(out.end(), sends.begin(), sends.end());
-    if (model.config.layout.owner_down) {
-        add(out, position);
-    }
     return out;
 }
 
@@ -345,9 +337,6 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         }
     }
     const std::vector<std::pair<const char*, int64_t>> port_named_args = {
-        {owner::enabled, model.config.layout.owner_down},
-        {owner::local_delta, model.config.layout.owner_down ? sizing.at("lat") - sizing.at("hown") : 0},
-        {owner::remote_delta, model.config.layout.owner_down ? sizing.at("lat") - sizing.at("arrf") : 0},
         {names::kXPriorityRows, priority_rows},
         {names::kKStepTiles, sizing.k_step_tiles},
         {names::kRowTilesPerCore, sizing.row_tiles_per_core},

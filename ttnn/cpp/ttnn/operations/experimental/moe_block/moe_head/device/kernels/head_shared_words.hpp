@@ -86,9 +86,9 @@ inline constexpr Field kUnitEntry{0, 8}, kUnitBlock{kUnitEntry.end(), 8}, kUnitM
 inline constexpr Field kRangeBegin{0, 8}, kRangeEnd{kRangeBegin.end(), 8};
 static_assert(kMaxPortCores < kRangeEnd.limit());
 
-// (a core word: NoC x | y << 8 | half << 16 | matmul core index << 20 | its pass columns << 27)
+// A pass can span the whole producer block, so its width needs the same eight bits as its tile count.
 inline constexpr Field kCoreNocX{0, 8}, kCoreNocY{kCoreNocX.end(), 8}, kCoreHalf{kCoreNocY.end(), 1};
-inline constexpr Field kCoreIndex{20, 7}, kCorePassColumns{kCoreIndex.end(), 5};
+inline constexpr Field kCoreIndex{kCoreHalf.end(), 7}, kCorePassColumns{kCoreIndex.end(), 8};
 
 // (the router-done word: the matmul cores counting on it | it gates chunk 0's zone credit << 16 | it gates the
 // latent's "started" << 17)
@@ -110,7 +110,7 @@ inline constexpr Field kOperationKind{0, 7}, kOperationDeferred{kOperationKind.e
 // (a hand-offs word: hand-offs a chunk | how many of the last are deferred relays' << 16)
 inline constexpr Field kHandoffCount{0, 16}, kHandoffsDeferred{kHandoffCount.end(), 16};
 
-static_assert(kCoreHalf.end() <= kCoreIndex.shift && kCorePassColumns.end() == 32, "the core word's layout");
+static_assert(kCorePassColumns.bits == kCountBits && kCorePassColumns.end() == 32, "the core word's layout");
 static_assert(kCoreIndex.limit() == kMaxPortCores, "a core word's index: every port core");
 static_assert(kCountsBlocks == 4 && kPairCount1.end() == 32 && kCountsNoBlock == 0xFF, "the counts word's layout");
 

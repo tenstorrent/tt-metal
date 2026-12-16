@@ -35,7 +35,7 @@ struct ReduceScatterUnit {
 
 // A matmul core that sends at least one block on this port
 struct ReduceScatterCore {
-    uint32_t word;    // NoC x | y << 8 | half << 16 | matmul core index << 20 | its pass columns << 27
+    uint32_t word;    // NoC coordinates, half, matmul core index and pass width
     uint32_t counts;  // its tiles of each block (tiles_of_block)
     uint32_t noc_x() const { return moe_head_reduce_scatter_words::kCoreNocX.get(word); }
     uint32_t noc_y() const { return moe_head_reduce_scatter_words::kCoreNocY.get(word); }
@@ -149,7 +149,8 @@ FORCE_INLINE void for_each_reduce_scatter_piece(
 // core read - its FINB is free for chunk m + 1; after the last the mailbox words re-armed.
 FORCE_INLINE void reduce_scatter_gather(
     const ReduceScatterArgs& args, uint32_t& packets_pushed, uint32_t chunk, uint32_t* handoffs_seen) {
-    if (args.num_units == 0) {
+    // A link can have a route but no producers. Its peer never returns a zone credit.
+    if (args.num_cores == 0) {
         return;
     }
     if (chunk == 0) {
@@ -213,7 +214,8 @@ FORCE_INLINE void reduce_scatter_send(
     uint32_t& packets_popped,
     uint32_t chunk) {
     using PacketHeader = std::remove_cv_t<std::remove_pointer_t<Header>>;
-    if (args.num_units == 0) {
+    // A link can have a route but no producers. Its peer never returns a zone credit.
+    if (args.num_cores == 0) {
         return;
     }
     const uint32_t credits_before_chunk_0 = args.router_done_gates_zone() ? 1 : 0;

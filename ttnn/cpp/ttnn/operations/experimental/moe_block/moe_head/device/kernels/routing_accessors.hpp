@@ -13,11 +13,8 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 
 namespace routing_exchange {
-// One program may run all the blocks, or the host may launch a program per block.
-// Senders and planners must agree before any core accesses the packet payload.
-inline bool barrier_only() {
-    return get_named_compile_time_arg_val(moe_head_named_args::kRoutingPlannerIdle) || !row_block::is_last();
-}
+// All ports synchronize on each row block. Only the final block exchanges routing data.
+inline bool barrier_only() { return !row_block::is_last(); }
 }  // namespace routing_exchange
 
 // The routing kernels' DRAM tensors' accessor args, after the kernel's own positional compile-time args, from the named

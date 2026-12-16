@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The whole MoE block (MoE head -> sparse dispatch -> flat experts + combine -> MoE tail) for every model it runs:
-accuracy, determinism and per-op device time, each its own test function, all parametrized by the same test cases.
+accuracy, determinism and per-op device time. PERF_ONLY adds timing cases without another host reference.
 
 * A model config (BlockModel, MODELS) is what a model brings: its block dims (through TtMoEBlockFfn), seeded random
   weights, the host reference on them, and - Kimi-K3 - its real layers and golden activations on Weka.
@@ -26,7 +26,7 @@ default) - they skip without them, and fail in CI."""
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import pytest
@@ -418,7 +418,7 @@ BLOCK_US = {
     "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 209.0, 2432.6, 219.0),
-    "kimi_k3_1-xy4-2560": (258.1, 115.4, 2308.5, 126.4),
+    "kimi_k3_1-xy4-2560": (274.7, 115.4, 2308.5, 126.4),
     "kimi_k3_1-xy4-5120-packed-2560@0-2560@2560": (490.2, 190.6, 2691.2, 216.8),
     "kimi_k3_1-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1003.5, 361.2, 2973.0, 392.2),
     "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
@@ -769,7 +769,7 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
     sd = m.state_dict(R * C)
     try:
         if mesh == "xy4":
-            # Exercise both a change of down ownership and a same-pack cache hit.
+            # Exercise a single head pack across different row chunk counts.
             a, b = 2560, 5120
         else:
             keys = {}
@@ -787,13 +787,16 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
                 pytest.skip(f"{model} {mesh}: all chunks pack the layer's weights alike")
             a, b = pick
 
-        runs = {c: _setup(BlockCase(model, mesh, c), mesh_device, COMBINE_SNAP, landing=None, sd=sd) for c in (a, b)}
+        cases = {c: BlockCase(model, mesh, c) for c in (a, b)}
+        if mesh == "xy4":
+            cases[b] = replace(cases[b], chunks=((0, 0, a), (1, a, b)))
+        runs = {c: _setup(case, mesh_device, COMBINE_SNAP, landing=None, sd=sd) for c, case in cases.items()}
         outputs = {}
         for first, other in ((a, b), (b, a)):
             ffn = runs[first].ffn
             for c in (first, other, first):
-                y = ffn(runs[c].x_tt)
-                host = _to_host(y, mesh_device, c, H, BlockCase(model, mesh, c))
+                y = replace(runs[c], ffn=ffn)()
+                host = _to_host(y, mesh_device, c, H, cases[c])
                 ttnn.deallocate(y)
                 assert torch.isfinite(host).all()
                 if c in outputs:
@@ -801,13 +804,8 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
                 else:
                     outputs[c] = host
             if mesh == "xy4":
-                short, long = (ffn._weights(ffn._block(c)).head for c in (a, b))
-                for name in ("w", "w_router", "router_bias", "router_index"):
-                    assert getattr(short, name).buffer_address() == getattr(long, name).buffer_address()
-                if model == "kimi_k3_1" and mesh_device.dram_grid_size().x == 8:
-                    assert short.down.buffer_address() != long.down.buffer_address()
-                else:
-                    assert short.down is long.down is None
+                short, long = (ffn._weights(ffn._block(c, runs[c].F)).head for c in (a, b))
+                assert short is long, "changing row chunks should reuse the prepared head"
                 del short, long
             # Release the first adapter's routed experts before packing the next one.
             runs[first].ffn = None

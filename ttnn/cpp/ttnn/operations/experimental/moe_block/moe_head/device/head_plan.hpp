@@ -55,7 +55,6 @@ struct HeadShape {
     std::optional<uint32_t> latent;
     uint32_t fold = 1;
     uint32_t links = 2;
-    uint32_t dram_banks = 8;  // Galaxy default for planning without a mesh
     // gate / up holds DEST over a shard's K (a SiTU activation, long enough to hide)
     bool gate_up_holds_dest = false;
     bool ring = false;  // the TP axis wraps
@@ -88,6 +87,9 @@ struct HeadShape {
         return tokens_per_chip() * row_blocks;
     }  // a chip's owned tokens of the whole chunk (every block's)
     uint32_t experts_per_chip() const { return router_candidates / fold / num_chips(); }
+    RoutingShape routing() const {
+        return {num_chips(), tokens_per_chip_all_blocks(), top_k, experts_per_chip(), accumulators, fold};
+    }
     bool operator==(const HeadShape&) const = default;
 };
 
@@ -114,8 +116,6 @@ struct HeadLayout {
     uint32_t router_iterations = 1;
     // the x family sizes divide half the whole K's steps, not half a shard's
     bool whole_k_families = false;
-    bool separate_down = false;  // share gate/up, latent and router across both down shardings
-    bool owner_down = false;     // down weights sharded by output instead of input
     // Preserve K accumulation order when trimming the row grid changes the gate/up pass count.
     uint32_t segment_steps = 0;
 

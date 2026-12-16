@@ -201,10 +201,6 @@ class PrefillModelAdapter(ABC):
         checkpoint implements it."""
         raise NotImplementedError(f"{type(self).__name__}: the MoE block's non-routed weights")
 
-    def moe_block_down_weight(self, layer_idx: int, hf_config=None):
-        """The shared down matrix for a second head layout. Adapters can read just this tensor."""
-        return self.moe_block_nonrouted_weights(layer_idx, hf_config)["down"]
-
     def moe_block_routed_cache(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
         """The TtMoe tensorbin cache the MoE block reads a layer's routed experts from when its caller gives no
         cache_path; None: the caller must give it."""

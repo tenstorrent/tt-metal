@@ -6,7 +6,7 @@
 //  * ReduceScatterPlan: the SE down + reduce-scatter's tiling and transport schedule (over plan_transport).
 //  * SharedExpertSizing: the matmul cores' arena plan.
 //  * router_layout / router_min_bytes: the router cores' arena regions.
-//  * routing_exchange_sizes / worst_rows / slot_bytes: the routing exchange's buffers.
+//  * RoutingShape: the routing exchange's buffers.
 //  * routing_paths: the routing exchange's senders.
 // A requirement a layout does not meet is a SizingError saying which one, with its numbers.
 
@@ -78,8 +78,8 @@ using Regions = std::vector<std::pair<std::string, int64_t>>;
 int64_t region_bytes(const Regions& regions, const std::string& name);  // (the named region's int; SizingError if none)
 
 inline constexpr int64_t kArenaMax = 1344 * 1024;  // the arena's largest size a core
-// The kernels' args blocks (head_workload.cpp head_args_to_dram): a region past the arena's regions on every arena core
-// - the RISCV_0 kernel's block, the RISCV_1 kernel's, the compute kernel's page. Taken off the arena's cap.
+// Per-core space beyond the arena for both dataflow argument blocks. The compute argument page
+// shares the RISCV_0 allocation (head_workload.cpp).
 inline constexpr int64_t kHeadArgsBytes = 12 * 1024;
 // The compute kernel's DEST: half-sync, kDestTiles fp32 tiles a half
 inline constexpr uint32_t kDestTiles = 4;
@@ -278,8 +278,7 @@ struct SharedExpertSizing {
                                latent_tiles = 0, w_ring_slots = 0, h_slots = 1, prep_full_column_tiles = 0,
                                prep_block_column_tiles = 0;
     int64_t latent_pages = 0, x_own_tiles = 0, w_own_tiles = 0, accumulator_pages = 0;
-    std::vector<int64_t> gate_up_region_tiles;  // prefix before down in each logical stream
-    std::vector<int64_t> weight_region_tiles;   // largest assignment per (column, logical weight row) across ranks
+    std::vector<int64_t> weight_region_tiles;  // largest assignment per (column, logical weight row) across ranks
     std::vector<uint32_t> family0_columns, family1_columns;  // the x families' owner columns
     std::vector<uint32_t> column_pairs, column_first_pair, latent_column_tiles, latent_column_first_tile;
     std::vector<std::vector<uint32_t>> gate_up_pass_widths;
@@ -334,35 +333,28 @@ struct SharedExpertSizing {
 // arrivals_first (row blocks): the peers' logits arrivals before the bias, so the last block's routing planner overlays
 // them once all router rows are written. Earlier blocks leave the region intact because a peer
 // one block ahead can already be writing the next logits there.
-// full_expert_tiles: the bias's expert tiles (0: expert_tiles; else a "part" region too).
 std::pair<Regions, int64_t> router_layout(
-    uint32_t tp_size,
-    uint32_t expert_tiles,
-    uint32_t top_k,
-    uint32_t full_expert_tiles = 0,
-    bool arrivals_first = false);
+    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, bool arrivals_first = false);
 int64_t router_min_bytes(uint32_t tp_size, uint32_t experts, uint32_t top_k);
 
 // ---- the routing exchange ----
 int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances);
-int64_t routing_slot_bytes(uint32_t tokens_per_chip, uint32_t top_k, uint32_t experts_per_chip, uint32_t instances);
-int64_t routing_worst_rows(uint32_t num_chips, uint32_t tokens_per_chip, uint32_t top_k, uint32_t experts_per_chip);
 struct RoutingSizes {
     uint32_t planner_instances;
     int64_t entries_capacity, planner_l1_bytes, port_l1_bytes;
     bool fits;
     std::string reason;
 };
-// instances: the planner's instances (0: min(8, experts_per_chip, accumulators)).
-RoutingSizes routing_exchange_sizes(
-    uint32_t num_chips,
-    uint32_t tokens_per_chip,
-    uint32_t top_k,
-    uint32_t experts_per_chip,
-    uint32_t accumulators,
-    int64_t rows_capacity,
-    uint32_t instances = 0,
-    uint32_t tokens_per_page = 32);
+
+// A folded router can choose multiple candidates belonging to the same expert.
+// Count the picks independently in the packet and in the receiving planner.
+struct RoutingShape {
+    uint32_t num_chips, tokens_per_chip, top_k, experts_per_chip, accumulators, fold;
+    uint32_t max_picks_per_chip() const { return std::min(top_k, experts_per_chip * fold); }
+    int64_t slot_bytes(uint32_t instances) const;
+    int64_t worst_rows() const;
+    RoutingSizes sizes(uint32_t instances) const;
+};
 
 // The routing planner's instances on the router cores (num_router_cores of them, one each - its BRISC, NOC1): the
 // most instances (<= num_router_cores + num_planner_only_cores, experts_per_chip, accumulators, kPlannerCores) whose
@@ -387,20 +379,15 @@ struct PlannerPlace {
     }
 };
 PlannerPlace place_planner(
-    uint32_t num_chips,
-    uint32_t tokens_per_chip,
-    uint32_t top_k,
-    uint32_t experts_per_chip,
-    uint32_t accumulators,
+    const RoutingShape& routing,
     uint32_t num_router_cores,
     int64_t overlay,
     int64_t router_bytes,
     int64_t arena,
     uint32_t num_planner_only_cores = 0);
-// The routing planner's instances at most, one a core (place_planner), and so the planner-only cores a
-// head takes at most (row blocks: planner_only_cores) - under routing_exchange_sizes' 16 instances. (source not
-// recorded) TODO: record where 14 comes from
-inline constexpr uint32_t kPlannerCores = 14;
+// Each planner instance writes a count in the first 64-byte control line. The last two
+// words hold parity and chip ID. The port sender checks the bound at compile time.
+inline constexpr uint32_t kPlannerCores = 64 / sizeof(uint32_t) - 2;
 // The cells no head piece takes, (x, y): left of the mover column (the grid's last), past the matmul cores
 // (engine_columns x engine_rows), less the router cores placed under the matmul cores (the first `under` of rows
 // engine_rows .. by row, columns 0 .. engine_columns); the planner-only cores (row blocks) are the first of them.

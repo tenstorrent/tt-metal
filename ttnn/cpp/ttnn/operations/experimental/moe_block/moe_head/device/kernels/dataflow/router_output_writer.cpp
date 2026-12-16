@@ -325,15 +325,6 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
         noc_semaphore_wait(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.planner_rows_word), routing_exchange_router_row_tiles);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.planner_rows_word) = 0;  // (re-arm: all increments landed)
-        if constexpr (routing_planner::compute_helpers) {
-            if (!args.planner_region_base || !routing_planner::has_helper(args.planner) ||
-                routing_exchange::barrier_only()) {
-                for (uint32_t i = 0; i < 2; ++i) {
-                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                        args.done_words + routing_planner::helper_offset(i)) = routing_planner::no_job;
-                }
-            }
-        }
         if (args.planner_region_base) {  // (no instance here: fewer planner instances than router cores)
             routing_planner::plan(args.planner, args.planner_region_base);
         }

@@ -102,7 +102,7 @@ inline constexpr const char* kRoutingPlannerTokensPerPage = "routing_planner_tok
 inline constexpr const char* kRoutingPlannerSlotBytes = "routing_planner_slot_bytes";
 inline constexpr const char* kRoutingPlannerRowsCapacity = "routing_planner_rows_capacity";
 inline constexpr const char* kRoutingPlannerEntriesCapacity = "routing_planner_entries_capacity";
-inline constexpr const char* kRoutingPlannerIdle = "routing_planner_idle";  // 1: an earlier row block's own program
+
 inline constexpr const char* kRoutingPlannerNone = "routing_planner_none";  // 1: no instance on this kernel's cores
 
 // ---- the router cores (router_common.hpp, router_input_feeder, router_compute, router_output_writer) ----
@@ -181,7 +181,7 @@ inline constexpr const char* kCacheRouterWeights = "cache_router_weights";
 inline constexpr const char* kReuseRouterX = "reuse_router_x";
 inline constexpr const char* kRouterXByStep = "router_x_by_step";
 inline constexpr const char* kRouterKChunkTiles = "router_k_chunk_tiles";
-inline constexpr const char* kRouterDoneCredit = "router_done_credit";  // 1: the router overlay's done credit
+inline constexpr const char* kRouterDoneCredit = "router_done_credit";    // 1: the router overlay's done credit
 inline constexpr const char* kRouterOutDeferred = "router_out_deferred";  // 1: the last router out from the W loop
 inline constexpr const char* kRouterAccessorOffset = "router_accessor_compile_time_args_offset";
 inline constexpr const char* kWAcknowledgeFlagId = "w_acknowledge_flag_id";

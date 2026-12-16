@@ -14,7 +14,6 @@
 //    the live row chunks to its NCRISC and compute
 // Note: row multicasts on NoC 0, column multicasts (shared_expert_column_dataflow) on NoC 1: same-NoC row and column
 //  multicasts stall each other
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/owner_down.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_shared_words.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
@@ -26,10 +25,6 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/padded_rows.hpp"
 // Named compile-time args (head_engine_program.cpp engine(), head_named_args.hpp; the engine's three kernels take the
 // same list of the shared expert's values)
-namespace owner = moe_head_owner;
-constexpr bool separate_down = get_named_compile_time_arg_val(owner::separate) != 0;
-constexpr bool owner_down = get_named_compile_time_arg_val(owner::enabled) != 0;
-constexpr uint32_t owner_cb_base = get_named_compile_time_arg_val(owner::cb_base);
 
 namespace names = moe_head_named_args;
 constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngineColumns);
@@ -86,7 +81,6 @@ using ArgTable = const volatile tt_l1_ptr uint32_t*;
 // This kernel's args (head_engine_program.cpp engine(): the core's list, its block of the DRAM table -
 // head_workload.cpp head_args_to_dram; common arg 0 is ewords), read once by kernel_main
 struct RowDataflowArgs {
-    uint32_t y_address = 0, owner_rank = 0;
     uint32_t phase_words_address;  // common [0]: the router-phase words (ewords)
     uint32_t column;               // [0] my column
     uint32_t row;                  // [1] my row
@@ -105,7 +99,7 @@ struct RowDataflowArgs {
     uint32_t x_loaded_word;
     ArgTable port_table;
     uint32_t x_loaded_semaphore_id;
-    // (then the router-done word and y's address: not mine) the reduce-scatter hand-offs: count, the mailbox word,
+    // Reduce-scatter hand-offs: count, the mailbox word,
     // (NoC x, y) a hand-off; the last deferred_handoffs are deferred relays'
     uint32_t handoffs;
     uint32_t deferred_handoffs;
@@ -156,11 +150,7 @@ RowDataflowArgs read_row_dataflow_args() {
     args.x_loaded_word = moe_block_args::arg(ports_at + 1);
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
     args.x_loaded_semaphore_id = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
-    uint32_t handoffs_at = ports_at + 5 + 2 * args.ports;  // (past the router-done word and y's address)
-    if constexpr (owner_down) {
-        args.y_address = moe_block_args::arg(handoffs_at - 1);
-        args.owner_rank = moe_block_args::arg(handoffs_at++);
-    }
+    const uint32_t handoffs_at = ports_at + 3 + 2 * args.ports;
     args.handoffs = moe_head_reduce_scatter_words::kHandoffCount.get(moe_block_args::arg(handoffs_at));
     args.deferred_handoffs = moe_head_reduce_scatter_words::kHandoffsDeferred.get(moe_block_args::arg(handoffs_at));
     args.handoff_mailbox_word = moe_block_args::arg(handoffs_at + 1);
@@ -193,23 +183,6 @@ FORCE_INLINE void send_deferred_handoffs(const RowDataflowArgs& args, uint32_t& 
         ++next;
     }
 }
-
-// Long calls use the same pass-major gate/up weights as the short call.
-// A column can finish several noncontiguous K positions. Only release
-// the prefix for which every contributing column has arrived.
-struct HiddenPrefix {
-    uint32_t tiles[owner::columns]{};
-    constexpr HiddenPrefix() {
-        uint32_t k = 0;
-        for (uint32_t column = 0; column < owner::columns; ++column) {
-            while (k < owner::input_tiles && owner::producer(owner::pairs.by_k[k]) <= column) {
-                ++k;
-            }
-            tiles[column] = k * owner::tile_rows;
-        }
-    }
-};
-constexpr HiddenPrefix hidden_prefix{};
 
 void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& remote_groups) {
     const uint32_t x_address = args.x_address + block * row_block::kXStrideBytes;  // (block b's x)
@@ -419,21 +392,6 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(x_ready_semaphore_id));
     uint32_t deferred_next = 0, deferred_end = 0;  // (the last chunk's deferred hand-offs still to send)
     for (uint32_t chunk = 0; chunk < live_chunks; ++chunk) {
-        // Columns that project the latent first can hand it off while feeding
-        // the last shard. The H exchange drains any remaining handoffs.
-        uint32_t sent_h = 0;
-        auto announce_hidden = [&]() {
-            while (sent_h < args.column_pairs[args.column] &&
-                   cb_pages_available_at_front(cb_h_local, 2 * (sent_h + 1))) {
-                const uint32_t pass = sent_h + owner::first_pass(args.column);
-                const uint32_t dst = get_semaphore(owner::pass_ready + pass);
-                for (uint32_t port = args.row / owner::lanes; port < owner::ranks; port += 2) {
-                    noc_semaphore_inc(get_noc_addr(args.port_noc_x(port), args.port_noc_y(port), dst), 1);
-                }
-                ++sent_h;
-            }
-        };
-
         bool latent_pending = latent_enabled;
         auto send_latent = [&]() {
             DeviceZoneScopedN("SE-LHAND");
@@ -452,9 +410,8 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                 cb_reserve_back(cb_h_gathered, shared_expert_h_slots * h_gathered_tiles);
             }
             // segment-major: each segment (own first, then as each lands) through every pass before the next
-            for (uint32_t visit = 0; visit < shards + (owner_down ? 2 : 0); ++visit) {
-                const auto [shard, first_pass, stop] = owner::gate_visit(visit, gate_up_passes, owner_down);
-                for (uint32_t pass = first_pass; pass < stop; ++pass) {
+            for (uint32_t shard = 0; shard < shards; ++shard) {
+                for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
                     if constexpr (latent_enabled && gate_up_holds_dest) {
                         if (shard + 1 == shards && latent_pending &&
                             cb_pages_available_at_front(latent_cb, (chunk + 1) * latent_pages)) {
@@ -469,18 +426,13 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                         }
                     }
                     for (uint32_t step = 0; step < steps_per_shard; ++step) {
-                        if constexpr (owner_down) {
-                            if (shard >= 2) {
-                                announce_hidden();
-                            }
-                        }
                         const uint32_t position = shard * steps_per_shard + step;
                         cb_reserve_back(cb_x, row_tiles_per_core * k_step_tiles);
                         // The UNPACK thread consumes the segment once per pass, wrapping
                         // back to its first page. The data stays resident through all passes.
                         // The router has already populated the first local shard.
                         const bool from_router = reuse_x && chunk == 0 && shard == 0;
-                        if (from_router || (pass != first_pass && x_steps_cached == steps_per_shard)) {
+                        if (from_router || (pass != 0 && x_steps_cached == steps_per_shard)) {
                             cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
                             continue;
                         }
@@ -500,72 +452,6 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                     }
                 }
             }
-        }
-        if constexpr (owner_down) {
-            const uint32_t rank = args.owner_rank;
-            constexpr uint32_t out = owner_cb_base + owner::Output;
-
-            cb_reserve_back(cb_x, x_steps_cached * row_tiles_per_core * k_step_tiles);
-            cb_wait_front(cb_h_local, row_tiles_per_core * max_column_pairs);
-            announce_hidden();
-            if (latent_pending) {
-                send_latent();
-            }
-            const uint32_t src = get_read_ptr(cb_h_local);
-            constexpr uint32_t arrival_cb = get_named_compile_time_arg_val(names::kReduceScatterArrivalForwardCb);
-            const uint32_t slot_base = get_read_ptr(arrival_cb);
-            for (uint32_t visit = 0; visit < owner::visits; ++visit) {
-                const uint32_t group = owner::group(visit);
-                const uint32_t source = owner::source(rank, visit);
-                const uint32_t sender = owner::receiver(source, group);
-                constexpr uint32_t tiles = owner::group_tiles;
-                cb_reserve_back(cb_h_gathered, tiles);
-                credit_row(sender);
-                if (args.column == sender) {
-                    uint32_t pos = slot_base + owner::slot(group);
-                    if (visit < owner::groups) {
-                        for (uint32_t z = 0; z < owner::k_step; ++z) {
-                            const uint32_t i = owner::pairs.by_k[group * owner::k_step + z];
-                            const uint32_t x = owner::producer(i);
-                            const uint32_t off = owner::local_index(i);
-                            noc_async_read(
-                                get_noc_addr(args.column_noc_x(x), args.row_noc_y, src + owner::pair_bytes * off),
-                                pos + owner::pair_bytes * z,
-                                owner::pair_bytes);
-                        }
-                        noc_async_read_barrier();
-                    } else {
-                        noc_semaphore_wait_min(
-                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(owner::group_ready + group)),
-                            1);
-                    }
-                    multicast_row(pos, get_write_ptr(cb_h_gathered), owner::group_bytes, visit % 2);
-                }
-                wait_for_row(visit % 2);
-                cb_push_back(cb_h_gathered, tiles);
-            }
-            const uint32_t n = owner::width(args.column), first = owner::first_column(args.column);
-            constexpr auto y_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
-            const auto output = TensorAccessor(y_args, args.y_address, moe_block_tiles::kBf16TileBytes);
-            const auto address = get_read_ptr(out);
-            for (uint32_t j = 0; j < owner::tile_rows * n; j += owner::output_batch) {
-                const auto end = std::min(j + owner::output_batch, owner::tile_rows * n);
-                cb_wait_front(out, end);
-
-                for (uint32_t i = j; i < end; i++) {
-                    const uint32_t tile = (owner::tile_rows * args.row + i / n) * owner::output_tiles + first + i % n;
-                    noc_async_write(
-                        address + moe_block_tiles::kBf16TileBytes * i,
-                        output.get_noc_addr(tile),
-                        moe_block_tiles::kBf16TileBytes);
-                }
-            }
-            noc_async_write_barrier();
-
-            cb_pop_front(out, owner::tile_rows * n);
-            cb_pop_front(cb_h_local, row_tiles_per_core * max_column_pairs);
-            noc_async_atomic_barrier();
-            return;
         }
         {  // (its own zone: the hand-offs below are not h exchange)
             DeviceZoneScopedN("SE-HX");
@@ -599,39 +485,15 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                     if (column == args.column) {
                         cb_wait_front(cb_h_local, tiles);
                         const uint32_t src = get_read_ptr(cb_h_local);
-                        if constexpr (separate_down) {
-                            for (uint32_t i = 0; i < args.column_pairs[column]; ++i) {
-                                const uint32_t index = received / owner::tile_rows + i;
-                                const uint32_t target = destination + owner::pairs.by_column[index] * owner::pair_bytes;
-                                const uint32_t pos = src + i * owner::pair_bytes;
-                                if (i + 1 == args.column_pairs[column]) {
-                                    multicast_row(pos, target, owner::pair_bytes, column);
-                                } else {
-                                    noc_async_write_multicast_loopback_src(
-                                        pos,
-                                        get_noc_multicast_addr(
-                                            args.row_first_noc_x,
-                                            args.row_noc_y,
-                                            args.row_last_noc_x,
-                                            args.row_noc_y,
-                                            target),
-                                        owner::pair_bytes,
-                                        engine_columns,
-                                        /*linked=*/true);
-                                }
-                            }
-                        } else {
-                            multicast_row(
-                                src,
-                                destination + received * moe_block_tiles::kBf16TileBytes,
-                                live_tiles * moe_block_tiles::kBf16TileBytes,
-                                column);
-                        }
+                        multicast_row(
+                            src,
+                            destination + received * moe_block_tiles::kBf16TileBytes,
+                            live_tiles * moe_block_tiles::kBf16TileBytes,
+                            column);
                     }
                     wait_for_row(column);
                     received += live_tiles;
-                    const uint32_t complete = separate_down ? hidden_prefix.tiles[column] : received;
-                    while (published + h_step_tiles <= complete) {
+                    while (published + h_step_tiles <= received) {
                         cb_push_back(cb_h_gathered, h_step_tiles);
                         published += h_step_tiles;
                     }

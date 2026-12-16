@@ -269,7 +269,7 @@ HeadWorkload build_head_workload(
         shifted.addresses[SOURCE_Y] += block * buffers.y_stride;
         return shifted;
     };
-    const bool merged = buffers.merged && buffers.row_blocks > 1;
+    const bool merged = buffers.row_blocks > 1;
     // (row blocks in one program: what moves from one block to the next, per block - row_block.hpp's named args)
     namespace names = moe_head_named_args;
     const uint32_t route_stride = model.tokens_per_chip * 4 * route_words(model.num_chips);

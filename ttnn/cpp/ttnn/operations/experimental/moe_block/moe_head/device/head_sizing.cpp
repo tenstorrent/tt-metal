@@ -1279,7 +1279,6 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
     // Only the L1 buffers need the grid-wide maximum. Each DRAM region
     // holds the largest assignment for its own stream across ring positions.
     weight_region_tiles.resize(engine_columns * engine_rows);
-    gate_up_region_tiles.resize(weight_region_tiles.size());
     const uint32_t positions = reduce_scatter.column_rotation ? reduce_scatter.tp_size : 1;
     const uint32_t gate_up_blocks = gate_up_passes * num_k_steps;
     for (uint32_t position = 0; position < positions; ++position) {
@@ -1295,17 +1294,13 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
             }
             max_down_column_tiles = std::max(max_down_column_tiles, column_tiles);
             for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
-                int64_t sum = 0, gate_up_tiles = 0;
+                int64_t sum = 0;
                 for (uint32_t block = core_y; block < w_blocks_per_chunk; block += engine_rows) {
                     sum += block < gate_up_blocks
                                ? k_step_tiles * gate_up_pass_widths[column][block / num_k_steps]
                                : down_k_step_tiles * passes[(block - gate_up_blocks) / down_k_steps].width;
-                    if (block < gate_up_blocks) {
-                        gate_up_tiles = sum;
-                    }
                 }
                 const uint32_t region = column * engine_rows + core_y;
-                gate_up_region_tiles[region] = gate_up_tiles;
                 weight_region_tiles[region] = std::max(weight_region_tiles[region], sum);
                 w_own_tiles = std::max(w_own_tiles, sum);
             }
@@ -1638,8 +1633,7 @@ bool SharedExpertSizing::final_rows() const {
 // the router cores / the routing exchange
 
 std::pair<Regions, int64_t> router_layout(
-    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, uint32_t full_expert_tiles, bool arrivals_first) {
-    full_expert_tiles = full_expert_tiles ? full_expert_tiles : expert_tiles;
+    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, bool arrivals_first) {
     // (bytes; the 16 B entries: flags / CB pages kFlagBytes each)
     constexpr size_t kBiasRegion = 4, kArrivalsRegion = 5;  // (layout's "bias" and "arr")
     Regions layout = {
@@ -1647,10 +1641,8 @@ std::pair<Regions, int64_t> router_layout(
         {"sc", int64_t(expert_tiles) * kFp32TileBytes},
         {"idx", int64_t(expert_tiles) * kBf16TileBytes},
         {"best", kFp32TileBytes},
-        {"bias", int64_t(full_expert_tiles) * kFp32TileBytes},
+        {"bias", int64_t(expert_tiles) * kFp32TileBytes},
         {"arr", int64_t(tp_size - 1) * expert_tiles * kFp32TileBytes},
-        // (8 flags: no router kernel addresses it now - kept, the offsets past it stay)
-        {"finc", kFlagBytes * 8},
         // (CB pages: ROUTER_CB_PACK_TO_UNPACK 2, ROUTER_CB_READY 2)
         {"psync", kFlagBytes * 2},
         {"rdy", kFlagBytes * 2},
@@ -1662,9 +1654,6 @@ std::pair<Regions, int64_t> router_layout(
         {"route", 32 * 4 * 2},
         {"msync", kFlagBytes},  // (the PACK -> MATH word: router_math_sync_offset)
     };
-    if (full_expert_tiles != expert_tiles) {
-        layout.emplace_back("part", 2 * kFp32TileBytes);
-    }
     if (arrivals_first) {
         std::swap(layout[kBiasRegion], layout[kArrivalsRegion]);
     }
@@ -1679,7 +1668,7 @@ std::pair<Regions, int64_t> router_layout(
 
 int64_t router_min_bytes(uint32_t tp_size, uint32_t experts, uint32_t top_k) {
     const uint32_t expert_tiles = experts / 32;
-    return router_layout(tp_size, expert_tiles, top_k, expert_tiles).second;
+    return router_layout(tp_size, expert_tiles, top_k).second;
 }
 
 int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances) {
@@ -1688,38 +1677,31 @@ int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances) {
         int64_t(instances) * align_to_16(2 * (int64_t(experts_per_chip) + 1)));
 }
 
-int64_t routing_slot_bytes(uint32_t tokens_per_chip, uint32_t top_k, uint32_t experts_per_chip, uint32_t instances) {
+int64_t RoutingShape::slot_bytes(uint32_t instances) const {
     return align_to_64(
-        routing_header_bytes(experts_per_chip, instances) +
-        4 * int64_t(tokens_per_chip) * std::min(top_k, experts_per_chip));
+        routing_header_bytes(experts_per_chip, instances) + 4 * int64_t(tokens_per_chip) * max_picks_per_chip());
 }
 
-int64_t routing_worst_rows(uint32_t num_chips, uint32_t tokens_per_chip, uint32_t top_k, uint32_t experts_per_chip) {
-    return (int64_t(num_chips) * tokens_per_chip * std::min(top_k, experts_per_chip) + 31) / 32 * 32 +
+int64_t RoutingShape::worst_rows() const {
+    return 32 * ceil_div(int64_t(num_chips) * tokens_per_chip * max_picks_per_chip(), 32) +
            32 * int64_t(experts_per_chip);
 }
 
-RoutingSizes routing_exchange_sizes(
-    uint32_t num_chips,
-    uint32_t tokens_per_chip,
-    uint32_t top_k,
-    uint32_t experts_per_chip,
-    uint32_t accumulators,
-    int64_t rows_capacity,
-    uint32_t instances,
-    uint32_t tokens_per_page) {
-    instances = instances ? instances : std::min({8u, experts_per_chip, accumulators});
+RoutingSizes RoutingShape::sizes(uint32_t instances) const {
+    constexpr uint32_t tokens_per_page = 32;
+    const int64_t rows_capacity = worst_rows();
     const int64_t global_experts = int64_t(num_chips) * experts_per_chip;
     const int64_t routing_header_padded_bytes = routing_header_bytes(experts_per_chip, instances);
-    const int64_t routing_slot_capacity_bytes = routing_slot_bytes(tokens_per_chip, top_k, experts_per_chip, instances);
+    const int64_t routing_slot_capacity_bytes = slot_bytes(instances);
     const int64_t owned_accumulators_max = (accumulators + instances - 1) / instances;
     const int64_t slice_tokens = moe_head_routing_words::max_slice_tokens(tokens_per_chip, instances);
     const int64_t cursor_stride = moe_head_routing_words::cursor_stride(tokens_per_chip, instances);
     const int64_t instance_block_bytes = align_to_16(2 * (int64_t(experts_per_chip) + 1));
-    const int64_t max_picks_per_chip = std::min(top_k, experts_per_chip);
-    const int64_t uncapped_entries = (ceil_div(int64_t(num_chips) * tokens_per_chip * max_picks_per_chip, instances) +
-                                      int64_t(num_chips) * tokens_per_chip + 31) /
-                                     32 * 32;
+    // An instance can cross its share boundary by up to one whole expert.
+    const int64_t tokens = int64_t(num_chips) * tokens_per_chip;
+    const int64_t max_expert_entries = tokens * std::min(top_k, fold);
+    const int64_t uncapped_entries =
+        32 * ceil_div(ceil_div(tokens * max_picks_per_chip(), instances) + max_expert_entries, 32);
     const int64_t entries_capacity = std::min(uncapped_entries, rows_capacity);
     const int64_t instance_rows = std::min(entries_capacity + 32 * int64_t(experts_per_chip), rows_capacity);
     const int64_t chips_per_instance = (int64_t(num_chips) + instances - 1) / instances;
@@ -1742,14 +1724,20 @@ RoutingSizes routing_exchange_sizes(
     std::vector<std::string> reasons;
     if (num_chips > moe_block_plan_words::kMaxChips || accumulators > moe_block_plan_words::kAccMax || top_k % 2 ||
         tokens_per_chip % tokens_per_page ||
-        !(1 <= instances && instances <= std::min({experts_per_chip, accumulators, 16u}))) {
+        !(1 <= instances && instances <= std::min({experts_per_chip, accumulators, kPlannerCores}))) {
         reasons.push_back(
             "shape: N " + std::to_string(num_chips) + " <= 32, A " + std::to_string(accumulators) +
             " <= " + std::to_string(moe_block_plan_words::kAccMax) + ", K " + std::to_string(top_k) + " even, S " +
             std::to_string(tokens_per_chip) + " % " + std::to_string(tokens_per_page) + ", M " +
-            std::to_string(instances) + " <= min(EPC, A, 16)");
+            std::to_string(instances) + " <= min(EPC, A, " + std::to_string(kPlannerCores) + ")");
     }
     namespace routing_words = moe_head_routing_words;  // (the planner's local counters, its entries' fields)
+    // Expert totals hold counts. Row cursors hold zero-based offsets within one instance.
+    if (max_expert_entries > UINT16_MAX || instance_rows > UINT16_MAX + 1) {
+        reasons.push_back(
+            "16-bit routing fields: expert entries " + std::to_string(max_expert_entries) + ", instance rows " +
+            std::to_string(instance_rows));
+    }
     if (global_experts > routing_words::kLocalCounterWords) {
         reasons.push_back(
             "local counters: N EPC " + std::to_string(global_experts) + " > " +
@@ -1775,11 +1763,7 @@ RoutingSizes routing_exchange_sizes(
 }
 
 PlannerPlace place_planner(
-    uint32_t num_chips,
-    uint32_t tokens_per_chip,
-    uint32_t top_k,
-    uint32_t experts_per_chip,
-    uint32_t accumulators,
+    const RoutingShape& routing,
     uint32_t num_router_cores,
     int64_t overlay,
     int64_t router_bytes,
@@ -1787,12 +1771,10 @@ PlannerPlace place_planner(
     uint32_t num_planner_only_cores) {
     PlannerPlace place;
     place.num_planner_only_cores = num_planner_only_cores;
-    const int64_t rows_capacity = routing_worst_rows(num_chips, tokens_per_chip, top_k, experts_per_chip);
-    uint32_t instances =
-        std::min({num_router_cores + num_planner_only_cores, experts_per_chip, accumulators, kPlannerCores});
+    uint32_t instances = std::min(
+        {num_router_cores + num_planner_only_cores, routing.experts_per_chip, routing.accumulators, kPlannerCores});
     for (; instances > 0; --instances) {
-        place.sizes = routing_exchange_sizes(
-            num_chips, tokens_per_chip, top_k, experts_per_chip, accumulators, rows_capacity, instances);
+        place.sizes = routing.sizes(instances);
         place.step = align_to_64(place.sizes.planner_l1_bytes);
         const bool uses_routers = instances > num_planner_only_cores;
         place.router_region_start = uses_routers && place.step > overlay ? align_to_64(router_bytes) : 0;

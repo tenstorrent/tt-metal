@@ -30,9 +30,7 @@
 #endif
 #include "api/debug/kernel_profiler.hpp"
 
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/routing_placement.hpp"
 // Named compile-time args (head_router_program.cpp, the router's compute kernel)
-constexpr bool owner_down = get_named_compile_time_arg_val(moe_head_owner::enabled) != 0;
 namespace names = moe_head_named_args;
 // (score tiles a token column: router candidates / 32)
 constexpr uint32_t expert_tiles = get_named_compile_time_arg_val(names::kExpertTiles);
@@ -97,49 +95,6 @@ inline void router_topk_key() {
         sfpi::dst_reg[0].mode<sfpi::DataLayout::U32>() = (score & score_bits) | (id & id_bits);
         sfpi::dst_reg++;
     }
-}
-
-template <uint32_t tile>
-inline void router_max_against() {
-    constexpr uint32_t offset = tile * 32;
-    TTI_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::INT32, ADDR_MOD_7, offset);
-    TTI_SFPLOAD(p_sfpu::LREG5, InstrModLoadStore::INT32, ADDR_MOD_7, offset + 4);
-    TTI_SFPLOAD(p_sfpu::LREG6, InstrModLoadStore::INT32, ADDR_MOD_7, offset + 8);
-    TTI_SFPLOAD(p_sfpu::LREG7, InstrModLoadStore::INT32, ADDR_MOD_7, offset + 12);
-    TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG4, p_sfpswap::ALL_ROWS_MAX);
-    TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpswap::ALL_ROWS_MAX);
-    TTI_SFPSWAP(0, p_sfpu::LREG2, p_sfpu::LREG6, p_sfpswap::ALL_ROWS_MAX);
-    TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG7, p_sfpswap::ALL_ROWS_MAX);
-}
-// Merge two runs of 16 in registers, then fold the running winners
-// from DEST tile 2. Only the last pair must return to DEST tile 0.
-inline void router_join16(bool fold, bool last) {
-    bool init = true;
-    for (uint32_t half = 0; half < 2; half++) {
-        for (uint32_t parity = 0; parity < 2; parity++) {
-            uint32_t offset = half * 16 + parity * 2;
-            TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
-            set_dst_write_addr(offset);
-            bitonic_topk_load16<true, true>(4, 8);
-            router_max_against<1>();
-            bitonic_topk_ph3_st4_to_1<false, true>(false, init, 8);
-            bitonic_topk_store16<true, false, true>(4, 8);
-            set_dst_write_addr(offset + 64);
-            bitonic_topk_load16<true, true>(4, 8);
-            router_max_against<1>();
-            bitonic_topk_ph3_st4_to_1<false, true>(true, init, 8);
-            set_dst_write_addr(offset);
-            router_max_against<0>();
-            bitonic_topk_ph3_st4_to_1<false, true>(fold, init, 8);
-            if (fold) {
-                router_max_against<4>();
-                bitonic_topk_ph3_st4_to_1<false, true>(false, init, 8);
-            }
-            set_dst_write_addr(offset + (last ? 0 : 128));
-            bitonic_topk_store16<true, false, true>(4, 8);
-        }
-    }
-    topk_replay_init = 0;
 }
 }  // namespace ckernel::sfpu
 #endif
@@ -275,11 +230,7 @@ void process_row_block(const RouterComputeArgs& args) {
             // the picks' weights exactly; the key's low bits are the id)
             for (uint32_t tile = 0; tile < expert_tiles; ++tile) {
                 // Padded rows consume every notification even when they skip the math.
-                constexpr uint32_t prefix_parts = moe_head_owner::logits_prefix_parts(owner_down);
-                for (uint32_t part = 1; logits_prefix_tiles && part <= prefix_parts; ++part) {
-                    if (live && tile != part * (logits_prefix_tiles / prefix_parts)) {
-                        continue;
-                    }
+                if (logits_prefix_tiles && (!live || tile == logits_prefix_tiles)) {
                     cb_wait_front(cb_ready, 1);
                     cb_pop_front(cb_ready, 1);
                 }
@@ -374,11 +325,6 @@ void process_row_block(const RouterComputeArgs& args) {
                         copy_tile(cb_scores, tile + 1, 1);
                     }
                     key_local_sort(0, 0, log2_sort_run - 1);
-                    if constexpr (owner_down && sort_run == 16 && expert_tiles % 2 == 0) {
-                        MATH((_llk_math_eltwise_unary_sfpu_params_(
-                            ckernel::sfpu::router_join16, 0, VectorMode::RC_custom, fold, tile + 2 == expert_tiles)));
-                        continue;
-                    }
                     for (uint32_t merge = 0; merge + 1 < merge_rounds; ++merge) {
                         key_merge(0, merge, sort_run);
                         key_rebuild(0, false, merge, sort_run, log2_sort_run, false);
@@ -493,41 +439,6 @@ void process_row_block(const RouterComputeArgs& args) {
     }  // (router iterations)
 }
 
-// MATH and PACK have finished their rows. Use their local memory for
-// six experts per token slice, spilling wider partitions to the same
-// per-expert L1 cursor slots as the dataflow processors.
-static void place_rows(uint32_t done_words, uint32_t worker) {
-    namespace plan = routing_planner;
-    auto* word = reinterpret_cast<volatile uint32_t*>(done_words + plan::helper_offset(worker));
-    uint32_t job;
-    while ((job = *word) < plan::no_job) {
-    }
-    if (job != plan::no_job) {
-        asm volatile("fence" ::: "memory");
-        auto* block = reinterpret_cast<plan::Step6Block*>(job);
-        constexpr uint32_t local_size = 6 * 32;
-        alignas(4) uint16_t local[local_size];
-        uint32_t injections[plan::link_port_words] = {};
-        plan::step6_range<local_size>(
-            block->args,
-            block->region_base,
-            block->first_expert,
-            block->first_row,
-            block->expert_regions,
-            block->boundaries[worker],
-            block->boundaries[worker + 1],
-            plan::instances,
-            false,
-            injections,
-            local);
-        for (uint32_t i = 0; i < plan::link_port_words; ++i) {
-            block->helper_injections[worker][i] = injections[i];
-        }
-        asm volatile("fence" ::: "memory");
-    }
-    *word = 0;
-}
-
 void kernel_main() {
     moe_block_args::load();  // (this core's args: the page the reader hands over)
     const RouterComputeArgs args = read_router_compute_args(
@@ -538,10 +449,6 @@ void kernel_main() {
     for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args);
-        if constexpr (routing_planner::compute_helpers) {
-            MATH((place_rows(args.done_words, 0)));
-            PACK((place_rows(args.done_words, 1)));
-        }
         row_block::end(block);
     }
 }

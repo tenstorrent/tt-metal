@@ -6,7 +6,7 @@
 // exchange.
 //
 // HeadModel is everything the build derives from the planned layout and the mesh, once a block (the engine's sizing,
-// the reduce-scatter plan, the gather's rings / ports / copy cores, the router cores and their layout, the routing
+// the reduce-scatter plan, the gather's rings and ports, the router cores and their layout, the routing
 // exchange's senders, paths and planner instances, the persistent words each piece needs). build_head_workload makes
 // the per-chip programs from a model, the persistent words' addresses and the tensors:
 //  * the arena is an L1 tensor given to the op (by default one the block's resources keep), not one allocated each
@@ -90,7 +90,6 @@ struct HeadWordsSpec {
 enum HeadSource : uint16_t {
     SOURCE_X = 0,            // [rows, H / TP] this chip's shard
     SOURCE_W,                // the shared expert's weights in the engine's layout
-    SOURCE_DOWN,             // down projection when stored separately
     SOURCE_Y,                // the shared expert's reduced output
     SOURCE_ROWS,             // the owners' joint routing rows
     SOURCE_DISPATCH_BUFFER,  // the dispatch buffer
@@ -122,11 +121,9 @@ struct HeadBuffers {
     std::array<uint32_t, kHeadMaxSources> addresses{};
     // row blocks (the head's row blocks k): k, this call's block of its split, its split (chunk_splits)
     uint32_t row_blocks = 1, block = 0, split = 0;
-    // row blocks in one program (merged, k > 1): the call runs every block of its split - x and y hold them
-    // all, block l's at l x stride a bank (B) further; the block words' address (kernels/row_block.hpp)
-    bool merged = false;
     // a padded forward given as the forward's metadata words (moe_head's metadata=, at SOURCE_START; SOURCE_END absent)
     bool padded_forward_metadata = false;
+    // One launch loops over all row blocks. Strides are bytes per bank.
     uint32_t x_stride = 0, y_stride = 0, row_block_words = 0;
     tt::tt_metal::Buffer* operator[](HeadSource source) const { return buffers[source]; }
 };
@@ -170,25 +167,17 @@ HeadTensorShapes head_tensor_shapes(const HeadModel& model);
 
 // The shared expert's and the router's weights in the head's layouts: host row-major floats - gate / up [Is, H],
 // down [H, Is], latent_down [Hr, H] (or empty), router_w [E, H], router_b [E].
-struct MoEHeadWeights {
-    Tensor w;                    // the engine's per-core W regions, bank-sharded (DRAM)
-    Tensor w_router;             // W_r^T [E, H / TP] a chip, bf16 TILE
-    Tensor router_bias;          // [E, 32] fp32 TILE
-    Tensor router_index;         // [E, 32] uint16 TILE
-    std::optional<Tensor> down;  // only for a layout with separate down weights
-    // Only the packer can certify the gate/up and latent tile order for reuse.
-    std::optional<ttsl::hash::hash_t> shared_layout = std::nullopt;
+struct HeadDeviceWeights {
+    Tensor w, router_w, router_bias, router_index;
 };
-
-MoEHeadWeights prepare_head_weights(
+HeadDeviceWeights prepare_head_weights(
     const HeadModel& model,
     const std::vector<float>& gate,
     const std::vector<float>& up,
     const std::vector<float>& down,
     const std::vector<float>& latent_down,
     const std::vector<float>& router_w,
-    const std::vector<float>& router_b,
-    const std::optional<MoEHeadWeights>& shared);
+    const std::vector<float>& router_b);
 
 // The cores the arena spans (the matmul cores, the router cores, the ports, the watcher) and its bytes a core.
 CoreRangeSet head_arena_cores(const HeadModel& model);

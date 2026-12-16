@@ -39,9 +39,8 @@ struct MoEHeadParams {
 struct MoEHeadInputs {
     // ({}: Tensor() is explicit; a designated initializer copy-initializes the members it leaves out)
     // NOLINTBEGIN(readability-redundant-member-init)
-    Tensor x{};  // [1, 1, rows, H / TP] bf16 TILE, DRAM: this chip's shard of the residual
-    Tensor w{};  // the shared expert's weights (prepare_moe_head_weights)
-    std::optional<Tensor> down;
+    Tensor x{};             // [1, 1, rows, H / TP] bf16 TILE, DRAM: this chip's shard of the residual
+    Tensor w{};             // the shared expert's weights (prepare_moe_head_weights)
     Tensor w_router{};      // W_r^T [E, H / TP] bf16 TILE
     Tensor router_bias{};   // [E, 32] fp32 TILE
     Tensor router_index{};  // [E, 32] uint16 TILE

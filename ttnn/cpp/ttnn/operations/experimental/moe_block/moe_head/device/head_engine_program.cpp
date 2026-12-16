@@ -58,11 +58,7 @@ Args ChipProgram::latent_column_dataflow_args(uint32_t core_y) const {
         return {};
     }
     // One arrival per nonempty remote slice, even when it spans two tile rows.
-    uint32_t arrivals = 0;
-    for (uint32_t slot = 0; slot + 1 < sizing.shards; ++slot) {
-        const auto sender = model.config.layout.owner_down ? owner::prep_row(core_y, slot) : core_y;
-        arrivals += sizing.latent_rows(sender, position).second != 0;
-    }
+    const uint32_t arrivals = sizing.latent_rows(core_y, position).second ? sizing.shards - 1 : 0;
     return {arrivals, engine_arrival_words[2]};
 }
 
@@ -150,13 +146,12 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
         for (uint32_t chunk = 0; chunk < sizing.row_chunks; ++chunk) {
             const uint32_t chunk_offset = u32(chunk * sizing.latent_pages * kBf16TileBytes);
             for (uint32_t i = 0; i < row_tiles_per_core; ++i) {
-                auto append = [&](uint32_t source, uint32_t sender, uint32_t zone) {
-                    // The sender still determines the token. Only the worker writing it changes.
-                    const uint32_t row = sender * row_tiles_per_core + i;
-                    if (row / owner_chunk_row_tiles != position) {
-                        return;
-                    }
-                    const uint32_t tile = chunk * owner_chunk_row_tiles + row % owner_chunk_row_tiles;
+                const uint32_t row = core_y * row_tiles_per_core + i;
+                if (row / owner_chunk_row_tiles != position) {
+                    continue;
+                }
+                const uint32_t tile = chunk * owner_chunk_row_tiles + row % owner_chunk_row_tiles;
+                auto append = [&](uint32_t source, uint32_t zone) {
                     out.emplace_back(
                         chunk_offset + zone + i * row_bytes,
                         sizing.latent_column_tiles[core_x],
@@ -164,13 +159,10 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
                         first_row + tile * 32,
                         (source * sizing.latent_tiles + sizing.latent_column_first_tile[core_x]) * 64);
                 };
-                append(position, core_y, 0);
+                append(position, 0);
                 for (uint32_t slot = 0; slot + 1 < num_shards; ++slot) {
-                    const uint32_t sender = model.config.layout.owner_down ? owner::prep_row(core_y, slot) : core_y;
                     append(
-                        slot < position ? slot : slot + 1,
-                        sender,
-                        latent_zone_offset + slot * row_tiles_per_core * row_bytes);
+                        slot < position ? slot : slot + 1, latent_zone_offset + slot * row_tiles_per_core * row_bytes);
                 }
             }
         }
@@ -209,11 +201,7 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
 }
 
 std::vector<uint32_t> ChipProgram::prep_compute(size_t num_prefix_args, uint32_t core_x, uint32_t core_y) const {
-    // The owner projection has no down passes or scatter entries. It only needs dispatch prep.
-    std::vector<uint32_t> out{0};
-    if (!model.config.layout.owner_down) {
-        out = reduce_scatter.compute_args(position, core_x, core_y);
-    }
+    auto out = reduce_scatter.compute_args(position, core_x, core_y);
     namespace words = moe_head_reduce_scatter_words;
     uint32_t insert_at = 1;
     for (uint32_t i = 1; i <= out.front(); ++i) {
@@ -327,38 +315,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         sizing.h_slots * row_tiles_per_core * sizing.shared_expert_tiles * kBf16TileBytes,
         bf16,
         kBf16TileBytes);
-    constexpr uint32_t owner_cb_base = kReduceScatterFinalFreeCb + 1;
-    auto buffer = [&](owner::Buffer index, uint32_t offset, uint32_t count, tt::DataFormat format, uint32_t bytes) {
-        cbs.push_back(
-            arena_cb(buffers[SOURCE_ARENA], owner_cb_base + index, offset, count * bytes, format, bytes, all_cores));
-        return offset + count * bytes;
-    };
-    if (model.config.layout.owner_down) {
-        // The first two W slots fit entirely in the old W source. Gate/up
-        // drains the input queue before the remaining slots overwrite it.
-        const auto w_start = u32(sizing.at("wown"));
-        const auto w_end = buffer(
-            owner::Weights,
-            w_start,
-            owner::slots * owner::slot_tiles,
-            weight_format(model.config.w_dtype),
-            sizing.w_tile_bytes);
-        TT_FATAL(
-            w_start + 2 * owner::slot_tiles * sizing.w_tile_bytes <= sizing.at("win") && w_end <= sizing.at("hown"),
-            "Output-owner down panel ring overlaps live gate/up data");
-        constexpr uint32_t outputs = owner::tile_rows * owner::max_width;
-        auto offset = u32(sizing.at("xown"));
-        for (auto id : {owner::Scratch, owner::Held}) {
-            offset = buffer(id, offset, 2 * outputs, fp32, kFp32TileBytes);
-        }
-        offset = buffer(owner::Output, offset, outputs, bf16, kBf16TileBytes);
-        TT_FATAL(offset <= w_start, "Output-owner reduction exceeds X storage");
-        offset = buffer(owner::Packed, u32(sizing.at("acc")), 2 * outputs, bf16, kBf16TileBytes);
-        offset = buffer(owner::Relay, offset, outputs, bf16, kBf16TileBytes);
-        TT_FATAL(
-            offset <= sizing.at("words") && sizing.at("arrf") + owner::slot(owner::groups) <= sizing.at("outf"),
-            "Output-owner down exceeds gate/up or arrival storage");
-    }
     auto reduce_scatter_size = [&](const std::string& name) { return region_bytes(sizing.reduce_scatter_sizes, name); };
     add_cb(kReduceScatterHoldCb, "hold", reduce_scatter_size("hold"), fp32, kFp32TileBytes);
     add_cb(kReduceScatterFinalBlockCb, "finb", reduce_scatter_size("finb"), bf16, kBf16TileBytes);
@@ -453,7 +409,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         tail.push_back(u32(model.virtual_core(port).y));
     }
     tail.push_back(kXLoadedSemaphore);
-    tail.push_back(router_done);
     const auto family_table = sizing.family_table();
     const auto logits_destinations = engine_destinations();
     const uint32_t engine_tiles = sizing.rows / 32;
@@ -481,10 +436,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             }
             add(brisc_args, sizing.column_pairs);
             add(brisc_args, tail);
-            add(brisc_args, source_arg(SOURCE_Y));
-            if (model.config.layout.owner_down) {
-                add(brisc_args, position);
-            }
             add(brisc_args, reduce_scatter_row_dataflow_args(core_x, core_y));
             add(brisc_args, latent_row_dataflow_args(core_x, core_y));
             // (the router logits' args)
@@ -532,21 +483,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             }
             add(ncrisc_args, shard_order);
             add(ncrisc_args, tail);
+            add(ncrisc_args, router_done);
             add(ncrisc_args, reduce_scatter_column_dataflow_args(core_x, core_y));
             add(ncrisc_args, latent_column_dataflow_args(core_y));
-            if (model.config.layout.separate_down) {
-                // The read index is relative to the whole logical weight stream.
-                // Subtract its gate/up prefix once, outside the device loop.
-                const uint32_t offset =
-                    model.config.layout.owner_down
-                        ? 0
-                        : (model.down_region_offsets[region] - u32(sizing.gate_up_region_tiles[region])) *
-                              sizing.w_tile_bytes;
-                add(ncrisc_args, source_arg(SOURCE_DOWN) + offset);
-            }
-            if (model.config.layout.owner_down) {
-                add(ncrisc_args, core_x);
-            }
             add(ncrisc_args, prep_column_dataflow_args(core_x, core_y));
             row_args.emplace_back(CoreCoord(core_x, core_y), brisc_args);
             column_args.emplace_back(CoreCoord(core_x, core_y), ncrisc_args);
@@ -564,9 +503,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     const bool owner_form = sizing.row_chunks > 1 && sizing.shards > 1;
     const bool latent = sizing.latent_tiles != 0;
     std::vector<std::pair<const char*, int64_t>> engine_named_args = {
-        {owner::cb_base, owner_cb_base},
-        {owner::enabled, model.config.layout.owner_down},
-        {owner::separate, model.config.layout.separate_down},
         // (the row / column dataflow's and the compute's grid and steps)
         {names::kEngineColumns, engine_columns},
         {names::kEngineRows, engine_rows},
@@ -671,7 +607,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         all_cores,
         data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_0));
     row_dataflow.compile_time_args = std::move(x_accessor_args);
-    append_accessor(row_dataflow.compile_time_args, buffers[SOURCE_Y]);
     set_engine_named_args(row_dataflow);
     for (const auto& [core, args] : row_args) {
         set_runtime_args(row_dataflow, core, args);
@@ -718,10 +653,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         compute_config.unpack_to_dest_mode[SHARED_EXPERT_CB_PARTIAL_SUMS] =
             tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-        if (model.config.layout.owner_down) {
-            compute_config.unpack_to_dest_mode[owner_cb_base + owner::Scratch] =
-                tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-        }
         auto compute = kernel("compute/shared_expert_compute.cpp", all_cores, compute_config);
         set_engine_named_args(compute);
         compute.named_compile_time_args.emplace_back(kExpertActivationArgName, activation_code);
@@ -735,14 +666,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 Args full;
                 add(full, gate_up);
                 add(full, expert_start(column + 1) - expert_start(column));
-                if (model.config.layout.owner_down) {
-                    const bool forward = core_y < owner::lanes;
-                    const bool direct = (position % 2 == 0) == forward;
-                    // Local contribution is held to the end. Reproduce the two
-                    // neighbor and opposite rank BF16 roundings of the ring.
-                    const uint32_t slots = 3 | ((direct ? 1u : 2u) << 2) | ((direct ? 2u : 1u) << 4);
-                    add(full, Args{owner::width(column) * owner::tile_rows, slots, u32(forward)});
-                }
                 add(full, prep_compute(full.size(), column, core_y));
                 set_runtime_args(compute, CoreCoord(column, core_y), full);
             }

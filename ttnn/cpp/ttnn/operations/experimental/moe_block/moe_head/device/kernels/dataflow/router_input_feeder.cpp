@@ -19,13 +19,11 @@
 #include "api/debug/kernel_profiler.hpp"
 
 // Named compile-time args (head_router_program.cpp, the router's dataflow kernels)
-constexpr bool owner_down = get_named_compile_time_arg_val(moe_head_owner::enabled) != 0;
 namespace names = moe_head_named_args;
 constexpr uint32_t expert_tiles = get_named_compile_time_arg_val(names::kExpertTiles);  // (score tiles a token column)
 // (the chips summing a logits partial each)
 constexpr uint32_t tp_size = get_named_compile_time_arg_val(names::kTpSize);
-constexpr uint32_t logits_parts =
-    get_named_compile_time_arg_val(names::kLogitsPrefixTiles) ? moe_head_owner::logits_prefix_parts(owner_down) + 1 : 1;
+constexpr uint32_t logits_parts = get_named_compile_time_arg_val(names::kLogitsPrefixTiles) ? 2 : 1;
 constexpr uint32_t top_k = get_named_compile_time_arg_val(names::kTopK);
 // (router iterations: my row tile of each; 1: one)
 constexpr uint32_t router_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
@@ -71,12 +69,9 @@ InputFeederArgs read_input_feeder_args(const volatile tt_l1_ptr uint32_t* args, 
 
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
 void process_row_block(const InputFeederArgs& args, uint32_t block) {
-    {  // (the top-K's done words: zero before anyone can write them - they are written after the scores; with the
-       // split word 128 too, the partner's best K landed - the arena is call scratch: stale, it let the merge take a
-       // stale page, the picks a call behind)
-        // (and kLiveRowTiles, the last: the BRISC's live row tiles, written after my cb_bias push - in block 0 only: in
-        // a later row block the bias is already there, so the BRISC may write it before I get here; I clear it after
-        // its last read instead)
+    {
+        // Reset the scratch flags before publishing the bias. On later blocks the BRISC can
+        // already have written kLiveRowTiles, so clear that word only after its last read.
         const uint32_t words_to_clear = block == 0 ? router_done_words::kCount : router_done_words::kCount - 1;
         for (uint32_t i = 0; i < words_to_clear; ++i) {
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kStride * i) = 0;
@@ -152,9 +147,9 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
             // The CB gates UNPACK. PACK waits on a separate completion word.
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kPartialsIn) = 1;
         }
-        for (uint32_t part = 2; part <= logits_parts; ++part) {
-            wait_for_part(part);
-            // Each further ready page only gates UNPACK. The first holds the metadata.
+        if constexpr (logits_parts == 2) {
+            wait_for_part(2);
+            // The tail only gates UNPACK. The first page holds the metadata.
             cb_reserve_back(cb_ready, 1);
             cb_push_back(cb_ready, 1);
         }

@@ -320,26 +320,14 @@ std::shared_ptr<const HeadModel> make_head_model(
 
     // Each bank packs its own regions consecutively.
     model.weight_banks = u32(mesh.dram_grid_size().x);
-    std::vector<int64_t> bank_tiles(model.weight_banks), down_tiles(model.weight_banks);
+    std::vector<int64_t> bank_tiles(model.weight_banks);
     model.weight_region_offsets.resize(sizing.weight_region_tiles.size());
-    if (layout.separate_down) {
-        TT_FATAL(model.weight_banks == owner::banks, "Unexpected DRAM grid for shared gate/up weights");
-        model.down_region_offsets.resize(model.weight_region_offsets.size());
-    }
     for (size_t region = 0; region < sizing.weight_region_tiles.size(); ++region) {
         const auto bank = region % model.weight_banks;
         model.weight_region_offsets[region] = u32(bank_tiles[bank]);
-        auto tiles = sizing.weight_region_tiles[region];
-        if (layout.separate_down) {
-            model.down_region_offsets[region] = u32(down_tiles[bank]);
-            down_tiles[bank] += tiles - sizing.gate_up_region_tiles[region];
-            tiles = sizing.gate_up_region_tiles[region];
-        }
-        bank_tiles[bank] += tiles;
+        bank_tiles[bank] += sizing.weight_region_tiles[region];
     }
     model.weight_bank_pages = u32(*std::max_element(bank_tiles.begin(), bank_tiles.end()));
-    model.down_bank_pages =
-        layout.owner_down ? owner::weight_pages_per_bank : u32(*std::max_element(down_tiles.begin(), down_tiles.end()));
 
     // the movers: ports, the watcher, the router cores - a router core a row tile of one router iteration
     model.router_iterations = layout.router_iterations;
@@ -384,25 +372,6 @@ std::shared_ptr<const HeadModel> make_head_model(
             model.chips[{row, ring_position}] = gather_chip;
         }
     }
-    // Shapes alone cannot distinguish two permutations of the same tiles. Exclude
-    // only the down stream, which is repacked for the new schedule.
-    if (layout.separate_down) {
-        std::vector<uint32_t> positions;
-        for (const auto& [coord, chip] : model.chips) {
-            positions.push_back(chip.gather_ring.position);
-        }
-        model.shared_layout = ttsl::hash::hash_objects_with_default_seed(
-            tp_size,
-            shape.shared_expert_dim,
-            shape.latent.value_or(0),
-            sizing.k_step_tiles,
-            sizing.column_first_pair,
-            sizing.latent_column_first_tile,
-            sizing.gate_up_pass_widths,
-            sizing.gate_up_pass_latent,
-            model.weight_region_offsets,
-            positions);
-    }
     for (auto& [coord, gather_chip] : model.chips) {
         for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
             const auto& peer = gather_chip.gather_ring.peer(direction);
@@ -428,62 +397,20 @@ std::shared_ptr<const HeadModel> make_head_model(
             gather_chip.gather_ring.links[static_cast<int>(direction)] = links;
         }
     }
-    {
-        std::set<std::pair<size_t, size_t>> allowed;
-        for (uint32_t y = 0; y < model.grid.y; ++y) {
-            allowed.insert({model.mover_column, y});
-        }
-        for (auto& [coord, gather_chip] : model.chips) {
-            std::set<std::pair<size_t, size_t>> taken;
-            auto below = [&]() {  // (at NoC column 0: the free cell of the lowest virtual y)
-                std::optional<CoreCoord> best;
-                for (const auto& [x, y] : allowed) {
-                    if (taken.contains({x, y})) {
-                        continue;
-                    }
-                    const CoreCoord cell(x, y);
-                    if (!best || model.virtual_core(cell).y < model.virtual_core(*best).y) {
-                        best = cell;
-                    }
-                }
-                TT_FATAL(best.has_value(), "moe_head: the mover column has too few cores for the ports");
-                taken.insert({best->x, best->y});
-                return *best;
-            };
-            for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
-                for (uint32_t link = 0; link < model.gather_links; ++link) {
-                    gather_chip.ports.emplace_back(direction, link, below());
-                }
-            }
-            std::vector<uint32_t> column_rows;
-            column_rows.reserve(model.grid.y);
-            for (uint32_t y = 0; y < model.grid.y; ++y) {
-                column_rows.push_back(y);
-            }
-            const uint32_t middle = column_rows[column_rows.size() / 2];
-            std::vector<uint32_t> walk;
-            for (uint32_t y : column_rows) {
-                if (y >= middle) {
-                    walk.push_back(y);
-                }
-            }
-            for (uint32_t y : column_rows) {
-                if (y < middle) {
-                    walk.push_back(y);
-                }
-            }
+    // Every chip uses the same port placement, ordered by virtual NoC y.
+    std::vector<CoreCoord> movers;
+    for (uint32_t y = 0; y < model.grid.y; ++y) {
+        movers.emplace_back(model.mover_column, y);
+    }
+    std::sort(movers.begin(), movers.end(), [&](const CoreCoord& a, const CoreCoord& b) {
+        return model.virtual_core(a).y < model.virtual_core(b).y;
+    });
+    TT_FATAL(movers.size() >= 2 * model.gather_links, "moe_head: too few mover cores for the ports");
+    for (auto& [coord, chip] : model.chips) {
+        for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
             for (uint32_t link = 0; link < model.gather_links; ++link) {
-                for (uint32_t y : walk) {
-                    if (!taken.contains({model.mover_column, y})) {
-                        gather_chip.copy.emplace_back(model.mover_column, y);
-                        taken.insert({model.mover_column, y});
-                        break;
-                    }
-                }
+                chip.ports.emplace_back(direction, link, movers[chip.ports.size()]);
             }
-            TT_FATAL(
-                gather_chip.copy.size() == model.gather_links,
-                "moe_head: the mover column has too few cores for the copy cores");
         }
     }
     // (the ring's far side: the way the fabric's routing sends a packet: the ties ring_direction reads)
@@ -541,7 +468,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.router_cores.resize(model.router_row_tiles_per_iteration);
     {
         std::tie(model.router_offsets, model.router_bytes) =
-            router_layout(tp_size, model.expert_tiles, model.top_k, model.expert_tiles, shape.row_blocks > 1);
+            router_layout(tp_size, model.expert_tiles, model.top_k, shape.row_blocks > 1);
         TT_FATAL(
             model.router_bytes <= model.arena_bytes,
             "moe_head: router cores need {} B of the arena's {}",
@@ -561,8 +488,8 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.splits = shape.splits;
     model.experts_per_chip = shape.experts_per_chip();
     model.accumulators = shape.accumulators;
-    model.rows_capacity =
-        u32(routing_worst_rows(model.num_chips, model.tokens_per_chip_all_blocks, model.top_k, model.experts_per_chip));
+    const auto routing = shape.routing();
+    model.rows_capacity = u32(routing.worst_rows());
     {
         const uint32_t router_core_count = u32(model.router_cores.size());
         // (row blocks: planner-only cores in the cells no head piece takes)
@@ -579,17 +506,8 @@ std::shared_ptr<const HeadModel> make_head_model(
             model.planner_cores.emplace_back(free_cells[i].first, free_cells[i].second);
         }
         const int64_t bias = region_bytes(model.router_offsets, "bias");
-        const auto placement = place_planner(
-            model.num_chips,
-            model.tokens_per_chip_all_blocks,
-            model.top_k,
-            model.experts_per_chip,
-            model.accumulators,
-            router_core_count,
-            bias,
-            model.router_bytes,
-            model.arena_bytes,
-            num_planner_only);
+        const auto placement =
+            place_planner(routing, router_core_count, bias, model.router_bytes, model.arena_bytes, num_planner_only);
         TT_FATAL(placement.ok, "moe_head: routing planner: no room ({})", placement.sizes.reason);
         model.planner_instances = placement.planner_instances;
         model.entries_capacity = u32(placement.sizes.entries_capacity);
@@ -600,8 +518,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.routing_header_padded_bytes = routing_header_bytes(model.experts_per_chip, model.planner_instances);
     model.expert_count_block_bytes = align_to_16(2 * int64_t(model.experts_per_chip));
     model.instance_block_bytes = align_to_16(2 * (int64_t(model.experts_per_chip) + 1));
-    model.routing_slot_capacity_bytes = routing_slot_bytes(
-        model.tokens_per_chip_all_blocks, model.top_k, model.experts_per_chip, model.planner_instances);
+    model.routing_slot_capacity_bytes = routing.slot_bytes(model.planner_instances);
     model.max_payload_bytes = int64_t(model.payload) / 64 * 64;
     for (const auto& [coord, _] : model.chips) {
         model.serves[coord.first * model.mesh_columns + coord.second] = model.serve(coord);

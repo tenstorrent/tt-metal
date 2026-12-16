@@ -23,28 +23,24 @@ plan: counts, regions, token_index, table, plan - the resources' tensors). `prep
 shared expert's and the router's weights in the head's layouts (`prepare_head_weights`) from host tensors. The first call plans the head, builds the host model and
 creates the persistent words in the resources (`moe_head/...`); later calls only launch.
 
-### Reusing Kimi weights across lengths
+### Weight layout and reuse
 
-Kimi K3.1 can share weights across lengths on an eight-bank Blackhole 4×4 Ring × Ring mesh. The planner
-checks the actual gate/up pass order, packet capacity and available L1 before selecting output ownership.
-Other bank counts use the ordinary projection. The FFN keeps one gate/up and latent tensor and one set of
-router tensors per layer for that layout. The two down tensors are allocated on demand. Their BF8 tiles have
-identical contents and different owners.
+Each tensor-parallel rank owns the input rows of the shared expert's down matrix
+that correspond to its local gate/up outputs. It projects those activations locally,
+then reduce-scatter sums the partial results and delivers each output shard to its rank.
+The same protocol handles one or more row chunks.
 
-| Input tokens | Down weight partition | How each rank gets its output |
-| --- | --- | --- |
-| 2,560 | Output columns | Exchange hidden activations and project each source on the output rank |
-| 5,120 or 10,240 | Input rows | Project local activations and reduce-scatter the partial outputs |
+The packer stores gate/up, optional latent and down tiles in one bank-sharded tensor.
+Each bank stores its regions consecutively. Only the end of each bank needs padding
+to match the busiest bank. The router weights, bias and expert indices stay separate.
+Reuse the pack on the same mesh and layer when the engine grid, tiles per core, K step
+and weight dtype match. Changing only the row chunks or router iterations does not
+require another pack. Keep the tensors alive while any captured trace references them.
 
-The common tensor packs gate/up pairs in the order they become available on the short
-schedule. For longer calls each sender multicasts the pairs to their original K offsets.
-The receiver releases each complete K step as soon as all its producers have sent it.
-Both schedules preserve the accumulation order and rounding points.
-
-When switching layouts, the adapter reads only the shared expert's down matrix. With
-`prepare_moe_head_weights(shared=...)`, pass the same layer's pack and `None` for the other
-host tensors. The packer checks tile order, chip positions and device tensor layouts.
-The caller must keep the buffers alive while a captured trace references them.
+For example, Kimi K3.1 on an eight-bank Blackhole 4×4 Ring × Ring mesh uses the
+same 11×10 grid, two tile rows per core and 14-tile K step for one, two or four
+packed requests of 2,560 tokens. Together they retain 41.85 MiB per chip per layer
+for the combined BF8 tensor. This excludes router tensors, routed experts and workspace.
 
 Design notes:
 - the arena is an L1 tensor given to the op (`arena=`; by default one the resources keep, which holds that L1 for
@@ -109,8 +105,7 @@ block b's first SP row = b S C), the router's owner page and route words (`row_b
 Each intermediate block sends a 64-byte synchronization packet per destination. The same parity counters and
 arrival barrier protect the next block. Only the final block builds the routing plan. It reads all blocks' routing rows
 and reuses the router's dead buffers up to the bias (`router_layout(arr_first)`) when the planner fits.
-For a padded chunk the planner counts only real tokens from each block
-(`padded_real_owned`: a prefix of the owned order `b S + t`). Heads with blocks also take planner-only cores
+For packed or padded requests, `TokenRows::real` selects the live spans of each row block. Heads with blocks also take planner-only cores
 (`dataflow/routing_planner_core.cpp`, up to `kPlannerCores`) so the planner does not share a router core's L1 with the
 router's buffers. The host builds block 0's program; a cache miss also builds block 1's and the last block's and checks
 that every argument that differs by the block is one of those deltas (`row_block_detail::check_row_block_args`).
@@ -177,7 +172,7 @@ and the watcher, head_router_program.cpp for the router and planner cores):
 | `dataflow/router_input_feeder.cpp` | router cores | RISCV_1 (NCRISC), NoC 0 | reads the bias and expert-index tiles from DRAM; hands the compute the HOLD-ready page and the other chips' logits partials in a fixed order; builds tokens 8 .. 15 of the joint routing rows |
 | `compute/router_compute.cpp` | router cores | compute | the logits' sum, the scores, top-K, the route words |
 | `dataflow/router_output_writer.cpp` | router cores | RISCV_0 (BRISC), NoC 1 | builds tokens 0 .. 7 of the joint routing rows, writes the routing rows and route words to DRAM, the router iterations' go words; runs the core's routing planner instance |
-| `dataflow/routing_planner_core.cpp` | planner-only cores (row blocks) | RISCV_0 (BRISC), NoC 1; RISCV_1 (NCRISC), NoC 0 | waits for every router core's rows, then the routing planner (the NCRISC instance gets no region today) |
+| `dataflow/routing_planner_core.cpp` | planner-only cores (row blocks) | RISCV_0 (BRISC), NoC 1 | waits for all router rows, then runs the routing planner |
 
 In this op the side that reads into a core runs on BRISC (RISCV_0) and the side that sends out of it on NCRISC
 (RISCV_1) - the opposite of tt-metal's Reader / Writer config convention - and the NoCs are pinned per kernel: row and
@@ -211,8 +206,7 @@ gather when every column has router work and gate/up takes one pass. In that cas
 shared-expert compute left to hide scoring after the gather.
 
 The host picks the largest prefix up to half a partial that keeps the packet count unchanged.
-The output-owner schedule divides the prefix into two equal parts, so the host counts
-packets for each part separately. If no split fits, the port sends the whole partial.
+If no split fits, the port sends the whole partial.
 
 Within a bank, the port sends each part across all slots before moving to the next part. Each part ends with
 a fused arrival increment. The feeder releases one ready page per part once every source has delivered it,
@@ -267,7 +261,7 @@ time. The planner checks the packet count for each producer. It keeps the produc
 splitting them would require an extra packet. Only the last packet signals arrival. The output writer
 converts pass order back to the original tensor order.
 
-Each column packs its activated gate/up pairs in `[K][row]` tile order. With ordinary packing the row
+Each column packs its activated gate/up pairs in `[K][row]` tile order. The row
 multicast concatenates only the live tiles from each sender. The first down pass can consume each complete K
 step as soon as it arrives. Later passes reuse the same buffer. Tile `(k, row)` is at `k *
 row_tiles_per_core + row`, so the down projection keeps its K order and accumulation boundaries. UNPACK

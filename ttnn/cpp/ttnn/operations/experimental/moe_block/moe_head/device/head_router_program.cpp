@@ -14,7 +14,6 @@ namespace ttnn::operations::experimental::moe_block::moe_head {
 void ChipProgram::routing_args(KernelDescriptor& kernel_descriptor) const {
     namespace names = moe_head_named_args;
     for (const auto& [name, value] : std::vector<std::pair<const char*, int64_t>>{
-             {names::kRoutingPlannerIdle, !buffers.merged && buffers.block + 1 < buffers.row_blocks},
              {names::kRoutingExchangeRouterCores, int64_t(model.planner_cores.size())},
              {names::kRoutingExchangeRouterRowTiles, model.router_row_tiles},
              {names::kRoutingExchangeNumChips, model.num_chips},
@@ -27,9 +26,7 @@ void ChipProgram::routing_args(KernelDescriptor& kernel_descriptor) const {
         named_arg(kernel_descriptor, name, value);
     }
     // (this chip's index: a per-chip define - chip_values)
-    if (!std::holds_alternative<tt::tt_metal::ComputeConfigDescriptor>(kernel_descriptor.config)) {
-        define(kernel_descriptor, "ROUTING_EXCHANGE_MY_CHIP", integer_literal(my_chip));
-    }
+    define(kernel_descriptor, "ROUTING_EXCHANGE_MY_CHIP", integer_literal(my_chip));
 }
 
 // The routing planner's parameters, for routing_planner::plan: the named args routing_planner_* (and the routing
@@ -52,9 +49,6 @@ void ChipProgram::planner_args_named(
              {names::kRoutingPlannerEntriesCapacity, model.entries_capacity},
              {names::kRoutingPlannerAccessorsOffset, accessor_compile_time_args_offset}}) {
         named_arg(kernel_descriptor, name, value);
-    }
-    if (std::holds_alternative<tt::tt_metal::ComputeConfigDescriptor>(kernel_descriptor.config)) {
-        return;  // The shared placement routine reads chip and port IDs from the job.
     }
     for (const auto& [name, value] : std::vector<std::pair<std::string, int64_t>>{
              {"ROUTING_PLANNER_MY_CHIP", my_chip},
@@ -288,7 +282,6 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
     namespace names = moe_head_named_args;
     // (the router's kernels' values are named args; their positional compile-time args are the accessors' alone)
     auto router_named_args = [&](KernelDescriptor& kernel_descriptor) {
-        named_arg(kernel_descriptor, owner::enabled, model.config.layout.owner_down);
         named_arg(kernel_descriptor, names::kExpertTiles, expert_tiles);
         named_arg(kernel_descriptor, names::kTpSize, tp_size);
         named_arg(kernel_descriptor, names::kTopK, top_k);
@@ -389,9 +382,6 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         routing_accessors(input_feeder);
         auto router_compute = kernel("compute/router_compute.cpp", router_core_set, compute_config);
         router_named_values(router_compute);
-        // MATH and PACK share the planner's placement routine once their
-        // routing rows are ready. The addresses come from the BRISC mailbox.
-        planner_args_named(router_compute, 0);
         if (model.config.sqrt_softplus) {  // (defines: the SFPU headers it includes, and the LLK's own INP_FLOAT32)
             define(router_compute, "ROUTER_SQRTSOFTPLUS");
             define(router_compute, "INP_FLOAT32", "1");
@@ -458,7 +448,6 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_1));
         planner_kernel.compile_time_args = routing_compile_time_args;
         planner_args_named(planner_kernel, 0);
-        named_arg(planner_kernel, owner::enabled, false);
         padded_chunk_args(planner_kernel, padded);
         for (uint32_t i = 0; i < planner_only_cores.size(); ++i) {
             Args args;

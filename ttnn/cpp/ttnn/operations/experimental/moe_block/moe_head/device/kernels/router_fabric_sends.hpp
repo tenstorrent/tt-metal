@@ -85,12 +85,11 @@ FORCE_INLINE RouterLogitsStreamArgs read_router_logits_stream_args(uint32_t& arg
 // Each bank is a contiguous range of slots, grouped by destination.
 // A split bank sends every slot's prefix before returning to the first slot for the tails.
 // All phases use the original slot addresses and finish with a fused increment.
-template <uint32_t prefix_tiles, uint32_t prefix_parts = 1>
+template <uint32_t prefix_tiles>
 struct RouterLogitsStream {
-    static_assert(prefix_tiles % prefix_parts == 0);
     const RouterLogitsStreamArgs& args;
     uint32_t begin = 0, slot = 0, end = args.first_bank_slots;
-    uint32_t part = 0;
+    bool sent_prefix = false;
     uint32_t routed_unit = 0xFFFFFFFFu;  // (the unit the header is routed to: a route a unit, not a packet)
 
     // the header was routed elsewhere (tell_started): route it again at the next packet
@@ -120,9 +119,9 @@ struct RouterLogitsStream {
             const uint32_t sub_block_bytes = args.tiles_per_sub_block * moe_block_tiles::kFp32TileBytes;
             const uint32_t source_address = args.partials_address + slot * sub_block_bytes;
             const uint32_t destination_address = args.arrival_zone_address + unit_slot * sub_block_bytes;
-            constexpr uint32_t prefix_bytes = prefix_tiles / prefix_parts * moe_block_tiles::kFp32TileBytes;
-            const uint32_t limit = prefix_bytes && part < prefix_parts ? (part + 1) * prefix_bytes : sub_block_bytes;
-            for (uint32_t offset = part * prefix_bytes; offset < limit; offset += args.packet_bytes) {
+            constexpr uint32_t prefix_bytes = prefix_tiles * moe_block_tiles::kFp32TileBytes;
+            const uint32_t limit = prefix_bytes && !sent_prefix ? prefix_bytes : sub_block_bytes;
+            for (uint32_t offset = sent_prefix ? prefix_bytes : 0; offset < limit; offset += args.packet_bytes) {
                 const uint32_t bytes = std::min(limit - offset, args.packet_bytes);
                 const uint64_t destination_noc_address = get_noc_addr(noc_x, noc_y, destination_address + offset);
                 noc_async_writes_flushed();  // (the header's previous packet has left)
@@ -150,8 +149,8 @@ struct RouterLogitsStream {
                     source_address + offset, bytes, reinterpret_cast<uint32_t>(header));
             }
             ++slot;
-            if (prefix_tiles && slot == end && part < prefix_parts) {
-                ++part;
+            if (prefix_tiles && slot == end && !sent_prefix) {
+                sent_prefix = true;
                 slot = begin;
             }
         }
@@ -164,7 +163,7 @@ struct RouterLogitsStream {
     // Each bank is unit-major. With a single bank, wait for the engine
     // credit protocol to refill the same slots on every iteration.
     void next_iteration() {
-        part = 0;
+        sent_prefix = false;
         rearm();
         if (args.first_bank_slots < args.num_slots) {
             begin = end;
@@ -301,6 +300,7 @@ struct RoutingExchangeSend {
             // Clear the control line so a reused slot cannot expose the preceding payload.
             constexpr uint32_t control_bytes = moe_head_alignment::kAlignBytes;
             constexpr uint32_t control_words = control_bytes / sizeof(uint32_t);
+            static_assert(exchange::planner_instances + 2 <= control_words);
             auto* control = reinterpret_cast<uint32_t*>(packet_address);
             uint32_t bytes = control_bytes;
             if (routing_exchange::barrier_only()) {

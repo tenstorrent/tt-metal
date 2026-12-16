@@ -6,7 +6,6 @@
 // senders, the shared expert's sizing and reduce-scatter plan, the router and planner cores, the arena regions.
 // Built once a configuration (make_head_model, head_model.cpp). Internal to moe_head.
 #pragma once
-#include "kernels/owner_down.hpp"
 
 #include <array>
 
@@ -32,7 +31,6 @@ struct GatherRing {
 struct GatherChip {
     GatherRing gather_ring;
     std::vector<std::tuple<XDirection, uint32_t, CoreCoord>> ports;  // (direction, link, logical core), plan order
-    std::vector<CoreCoord> copy;
     CoreCoord port(XDirection direction, uint32_t link) const {
         for (const auto& [port_direction, port_link, core] : ports) {
             if (port_direction == direction && port_link == link) {
@@ -55,8 +53,6 @@ struct SendKey {
     }
 };
 
-namespace owner = moe_head_owner;
-
 class HeadModel {
 public:
     HeadProgramConfig config;
@@ -69,13 +65,10 @@ public:
     uint32_t payload = 0;
     std::optional<ReduceScatterPlan> reduce_scatter;
     std::optional<SharedExpertSizing> sizing;
-    std::optional<ttsl::hash::hash_t> shared_layout;
     uint32_t weight_banks = 0;
     std::vector<uint32_t> weight_region_offsets;  // tiles from the start of the region's DRAM bank
-    std::vector<uint32_t> down_region_offsets;
-    uint32_t down_bank_pages = 0;
     uint32_t weight_bank_pages = 0;
-    tt::tt_metal::TensorSpec weight_spec(uint32_t bank_pages) const;
+    tt::tt_metal::TensorSpec weight_spec() const;
     // gather
     uint32_t k_shard_tiles = 0, k_steps_per_shard = 0, tiles_per_packet = 0, group = 0;
     // The engine processes all passes of a segment before advancing to the next
@@ -238,7 +231,6 @@ public:
         return {router_row_tiles_per_iteration, gather_links, destinations};
     }
     // Start scoring the largest prefix up to half a row that costs no extra packets.
-    // The output-owner schedule sends the prefix in two equal, independently framed parts.
     uint32_t logits_prefix_tiles() const {
         if (tp_size < 2 || !max_payload_bytes) {
             return 0;
@@ -246,11 +238,9 @@ public:
         const auto packets = [&](uint32_t tiles) {
             return head_math::ceil_div(int64_t(tiles) * kFp32TileBytes, max_payload_bytes);
         };
-        const uint32_t parts = owner::logits_prefix_parts(config.layout.owner_down);
         const auto whole = packets(expert_tiles);
-        for (uint32_t tiles = expert_tiles / 2 / parts; tiles > 0; --tiles) {
-            const uint32_t prefix = tiles * parts;
-            if (parts * packets(tiles) + packets(expert_tiles - prefix) == whole) {
+        for (uint32_t prefix = expert_tiles / 2; prefix > 0; --prefix) {
+            if (packets(prefix) + packets(expert_tiles - prefix) == whole) {
                 return prefix;
             }
         }

@@ -371,14 +371,6 @@ class KimiK3Adapter(MLAPrefillAdapter):
         prefill runner's $PREFILL_HF_MODEL (its K3 runs set only that)."""
         return Path(os.environ.get("KIMI_K3_CKPT") or os.environ.get("PREFILL_HF_MODEL") or "")
 
-    def moe_block_down_weight(self, layer_idx: int, hf_config=None):
-        """Read just the shared down projection when the head changes its output ownership."""
-        from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import SHARED_EXPERT_KEYS, layer_prefix, load_tensors
-
-        ckpt = self.moe_block_checkpoint()
-        key = layer_prefix(ckpt, layer_idx) + SHARED_EXPERT_KEYS["down_proj"]
-        return load_tensors(ckpt, {"down": key})["down"].float()
-
     def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
         """The layer's gate, shared expert and latent pair for the MoE block, from moe_block_checkpoint (float32)."""
         from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import (
