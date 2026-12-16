@@ -41,7 +41,7 @@ uint32_t mci_num_blocks(const Tensor& input) {
 }
 
 struct MciRunArgs {
-    ProgramRunArgs run_args;
+    ProgramRunArgs program_run_args;
     // The writer's vararg count per core, which the spec declares.
     std::map<CoreCoord, uint32_t> writer_varargs_per_node;
 };
@@ -147,9 +147,9 @@ MciRunArgs mci_run_args(
         tile_start_id += num_tiles_per_core;
     }
 
-    result.run_args.kernel_run_args = {
+    result.program_run_args.kernel_run_args = {
         std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
-    result.run_args.tensor_args = {
+    result.program_run_args.tensor_args = {
         {MCI_INPUT, input.mesh_tensor()},
         {MCI_OUTPUT, output.mesh_tensor()},
     };
@@ -197,7 +197,7 @@ ProgramRunArgs UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::override
         };
         return run_args;
     }
-    return mci_run_args(operation_attributes, input, output, /*shape_free=*/true).run_args;
+    return mci_run_args(operation_attributes, input, output, /*shape_free=*/true).program_run_args;
 }
 
 ttnn::device_operation::ProgramArtifacts
@@ -306,9 +306,6 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
         compute_hw_config.unpack_modes = {{MCI_IN, UnpackMode::UnpackToDest}};
     }
 
-    // The full and the cliff cores share one compute kernel. The block count
-    // per core is a runtime arg, so the groups differ only in their runtime
-    // args and the binary does not depend on the height.
     Group<KernelSpec> kernels = {
         std::move(reader),
         KernelSpec{
@@ -344,14 +341,11 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
         });
     }
 
-    MciRunArgs run_args = mci_run_args(operation_attributes, input, output, shape_free);
-    // A shape-free program gives every core the same vararg count. Otherwise
-    // the run count differs per core, which is what the per-node vararg-count
-    // override says.
+    MciRunArgs mci_args = mci_run_args(operation_attributes, input, output, shape_free);
     if (shape_free) {
         writer.advanced_options.num_runtime_varargs = SHAPE_FREE_MAX_RUNS * SHAPE_FREE_WORDS_PER_RUN;
     } else {
-        for (const auto& [core, num_varargs] : run_args.writer_varargs_per_node) {
+        for (const auto& [core, num_varargs] : mci_args.writer_varargs_per_node) {
             writer.advanced_options.num_runtime_varargs_per_node[core] = num_varargs;
         }
     }
@@ -375,7 +369,7 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
 
     return ttnn::device_operation::ProgramArtifacts{
         .spec = std::move(spec),
-        .run_params = std::move(run_args.run_args),
+        .run_params = std::move(mci_args.program_run_args),
     };
 }
 
