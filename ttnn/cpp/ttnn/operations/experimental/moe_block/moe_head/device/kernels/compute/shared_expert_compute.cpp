@@ -458,7 +458,8 @@ static void paired_projection() {
                    width = owner_down ? owner::output_batch : (cols == 8 ? 4 : 3);
     const uint32_t order = moe_block_args::arg(gate_up_passes + 2);
     const bool forward = moe_block_args::arg(gate_up_passes + 3);
-    constexpr uint32_t k = 16, stride = 8, ranks = 4;
+    constexpr uint32_t k = pair::slice_tiles, stride = owner_down ? owner::k_step : pair::panel;
+    constexpr uint32_t ranks = pair::ranks;
     reconfig_data_format(w, h);
     pack_reconfig_data_format(scratch);
     cb_reserve_back(scratch, 2 * cols);

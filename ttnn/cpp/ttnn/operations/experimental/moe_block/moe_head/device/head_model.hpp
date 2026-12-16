@@ -58,6 +58,10 @@ struct SendKey {
 
 namespace owner = moe_head_owner;
 namespace pair = moe_head_pair;
+constexpr uint32_t kPairedWeightTileBytes = tt::tile_size(tt::DataFormat::Bfp8_b);
+constexpr uint32_t kPairedWeightsOffset =
+    pair::arena_bytes - pair::hidden_tiles * pair::max_width * kPairedWeightTileBytes;
+
 class HeadModel {
 public:
     HeadProgramConfig config;
@@ -79,11 +83,13 @@ public:
     // lengths. Keep the ordinary down layout for longer calls sharing this key.
     bool pack_paired_down() const {
         const auto& shape = config.shape;
-        return weight_banks == pair::banks && mesh_rows == 4 && mesh_columns == 4 && ring && wrap_y &&
-               !shape.transposed && !shape.latent && shape.hidden_dim == 6144 && shape.shared_expert_dim == 512 &&
-               shape.router_candidates == 256 && shape.w_dtype == WeightDtype::Bf8 && gather_links == 2 &&
-               sizing->engine_columns == 11 && sizing->engine_rows == 10 && sizing->row_tiles_per_core == 2 &&
-               sizing->k_step_tiles == 6;
+        return weight_banks == pair::banks && mesh_rows == 4 && mesh_columns == pair::ranks && ring && wrap_y &&
+               !shape.transposed && !shape.latent &&
+               shape.hidden_dim == pair::output_columns * tt::constants::TILE_WIDTH &&
+               shape.shared_expert_dim == pair::slice_tiles * tt::constants::TILE_WIDTH &&
+               shape.router_candidates == 256 && shape.w_dtype == WeightDtype::Bf8 && gather_links == pair::links &&
+               sizing->engine_columns == pair::columns && sizing->engine_rows == pair::rows &&
+               sizing->row_tiles_per_core == pair::tile_rows && sizing->k_step_tiles == 6;
     }
     bool paired_down = false;
     tt::tt_metal::TensorSpec weight_spec(uint32_t bank_pages) const;

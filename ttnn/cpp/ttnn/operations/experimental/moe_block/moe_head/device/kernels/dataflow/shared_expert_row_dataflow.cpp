@@ -217,7 +217,6 @@ struct HiddenPrefix {
 };
 constexpr HiddenPrefix hidden_prefix{};
 
-// One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
 // After the gate/up row gather, send strips from different columns in
 // parallel. Each diagonal leader multicasts a complete rank as it arrives.
 static void paired_row(const RowDataflowArgs& args) {
@@ -226,35 +225,38 @@ static void paired_row(const RowDataflowArgs& args) {
     const uint32_t xmin = args.row_first_noc_x, xmax = args.row_last_noc_x, side = args.paired[1], n = args.paired[3];
     const uint32_t ready = get_semaphore(pair::row_ready);
     auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready);
-    const auto yo = TensorAccessor(x_args, args.paired[0], 2048);
+    const auto yo = TensorAccessor(x_args, args.paired[0], pair::tile_bytes);
     const uint32_t start = get_write_ptr(h);
     const uint32_t source = get_read_ptr(cb_h_gathered);
     // A local row multicast produced [K][row]. Each designated core extracts a single strip.
-    for (uint32_t j = 0; j < 2; ++j) {
+    for (uint32_t j = 0; j < pair::tile_rows; ++j) {
         const auto* desc = args.paired + 4 + 4 * j;
         if (!desc[3]) {
             continue;
         }
         uint32_t tx = desc[0], ty = desc[1], dest = args.x_own_address + desc[2], sig = get_semaphore(desc[3]);
-        uint32_t count = x == 0 ? 16 : 8;
+        const uint32_t count = x == 0 ? pair::slice_tiles : pair::strip;
 
         for (uint32_t k = 0; k < count; ++k) {
-            uint32_t offset = (x && x % 2 == 0 ? 8 : 0) + k;
-            noc_async_write(source + (offset * 2 + j) * 2048, get_noc_addr(tx, ty, dest + k * 2048), 2048);
+            const uint32_t offset = (x && x % pair::links == 0 ? pair::strip : 0) + k;
+            noc_async_write(
+                source + (offset * pair::tile_rows + j) * pair::tile_bytes,
+                get_noc_addr(tx, ty, dest + k * pair::tile_bytes),
+                pair::tile_bytes);
         }
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(tx, ty, sig), 1);
     }
-    cb_reserve_back(h, 64);
+    cb_reserve_back(h, pair::hidden_tiles);
 
-    for (uint32_t slice = 0; slice < 4; ++slice) {
+    for (uint32_t slice = 0; slice < pair::ranks; ++slice) {
         if (x == row) {
             noc_semaphore_wait_min(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(pair::hidden_ready + slice)),
-                slice ? 2 : 1);
-            const uint32_t part = start + slice * 16 * get_tile_size(h);
+                slice ? pair::links : 1);
+            const uint32_t part = start + slice * pair::slice_tiles * get_tile_size(h);
             noc_async_write_multicast(
-                part, get_noc_multicast_addr(xmin, y, xmax, y, part), 16 * get_tile_size(h), cols - 1);
+                part, get_noc_multicast_addr(xmin, y, xmax, y, part), pair::slice_tiles * get_tile_size(h), cols - 1);
             noc_async_write_barrier();
             *flag = slice + 1;
             noc_semaphore_set_multicast(ready, get_noc_multicast_addr(xmin, y, xmax, y, ready), cols - 1);
@@ -262,26 +264,31 @@ static void paired_row(const RowDataflowArgs& args) {
         } else {
             noc_semaphore_wait_min(flag, slice + 1);
         }
-        cb_push_back(h, 16);
+        cb_push_back(h, pair::slice_tiles);
     }
 
     cb_wait_front(out, n);
 
     const uint32_t bytes = get_tile_size(out);
-    if (row < 5) {
+    if (row < pair::owners) {
         for (uint32_t i = 0; i < n; i++) {
-            noc_async_write_page(row * 192 + side * 96 + col + i, yo, get_read_ptr(out) + i * bytes);
+            noc_async_write_page(
+                row * pair::output_columns + side * pair::half_columns + col + i, yo, get_read_ptr(out) + i * bytes);
         }
         noc_async_write_barrier();
     } else {
-        const uint32_t index = row < 7 ? row - 5 : row - 7;
+        constexpr uint32_t backward_start = pair::owners + pair::local_rows_forward;
+        const bool forward = row < backward_start;
+        const uint32_t index = forward ? row - pair::owners : row - backward_start;
         const uint32_t port_x = args.port_noc_x(0);
         for (uint32_t first = col; first < col + n;) {
-            const uint32_t link = first / 48;
-            const uint32_t port_y = args.port_noc_y((row < 7 ? 0 : 2) + link);
-            const uint32_t remaining = 48 - first % 48;
+            const uint32_t link = first / pair::link_columns;
+            const uint32_t port_y = args.port_noc_y((forward ? 0 : pair::links) + link);
+            const uint32_t offset = first % pair::link_columns;
+            const uint32_t remaining = pair::link_columns - offset;
             const uint32_t count = col + n - first < remaining ? col + n - first : remaining;
-            const uint32_t dst = args.x_own_address + pair::output_offset + (index * 48 + first % 48) * bytes;
+            const uint32_t dst =
+                args.x_own_address + pair::output_offset + (index * pair::link_columns + offset) * bytes;
             noc_async_write(
                 get_read_ptr(out) + (first - col) * bytes, get_noc_addr(port_x, port_y, dst), count * bytes);
             noc_async_write_barrier();

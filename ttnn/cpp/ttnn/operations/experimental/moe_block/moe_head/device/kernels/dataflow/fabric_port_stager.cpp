@@ -79,7 +79,7 @@ static void receive_paired(const FabricPortStagerArgs& args) {
     const uint32_t direct = get_semaphore(pair::direct_ready), far = get_semaphore(pair::far_ready),
                    output = get_semaphore(pair::output_ready);
     const uint32_t base = args.x_own_address + pair::wire_offset, gather = args.x_own_address + pair::hidden_offset,
-                   bytes = 2048;
+                   bytes = pair::tile_bytes;
     const uint32_t arrived = pair::hidden_ready + 1;
     auto word = [](uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); };
 
@@ -87,30 +87,31 @@ static void receive_paired(const FabricPortStagerArgs& args) {
     auto deliver = [&](uint32_t source, uint32_t rank, uint32_t row) {
         const uint32_t x = args.paired[3 + pair::owners + 2 * row];
         const uint32_t y = args.paired[3 + pair::owners + 2 * row + 1];
-        const uint32_t target = gather + (rank * 16 + link * 8) * bytes;
-        noc_async_write(base + source * bytes, get_noc_addr(x, y, target), 8 * bytes);
+        const uint32_t target = gather + (rank * pair::slice_tiles + link * pair::strip) * bytes;
+        noc_async_write(base + source * bytes, get_noc_addr(x, y, target), pair::strip * bytes);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(arrived + rank - 1)), 1);
     };
-    for (uint32_t j = 0; j < 10; ++j) {
+    for (uint32_t j = 0; j < pair::rows; ++j) {
         noc_semaphore_wait_min(word(direct), j + 1);
-        deliver(pair::direct + j * 8, forward ? 2 : 1, j);
+        deliver(pair::direct + j * pair::strip, forward ? 2 : 1, j);
     }
 
-    for (uint32_t j = 0; j < 5; ++j) {
+    for (uint32_t j = 0; j < pair::owners; ++j) {
         noc_semaphore_wait_min(word(far), j + 1);
-        deliver(pair::far + j * 8, 3, args.paired[3 + j]);
+        deliver(pair::far + j * pair::strip, 3, args.paired[3 + j]);
     }
 
-    const uint32_t count = forward ? 2 : 3;
+    const uint32_t count = pair::remote_rows(forward);
     for (uint32_t j = 0; j < count; ++j) {
-        const uint32_t page = (j + (forward ? 0 : 2)) * 192 + (1 - side) * 96 + link * 48;
-        for (uint32_t i = 0; i < 48; ++i) {
-            if (i % 12 == 0) {
-                noc_semaphore_wait_min(word(output), j * 4 + i / 12 + 1);
+        const uint32_t page = (j + (forward ? 0 : pair::local_rows_forward)) * pair::output_columns +
+                              (1 - side) * pair::half_columns + link * pair::link_columns;
+        for (uint32_t i = 0; i < pair::link_columns; ++i) {
+            if (i % pair::segment == 0) {
+                noc_semaphore_wait_min(word(output), j * (pair::link_columns / pair::segment) + i / pair::segment + 1);
             }
-            const auto yo = TensorAccessor(x_accessor_args, args.paired[2], 2048);
-            noc_async_write_page(page + i, yo, base + (pair::incoming + 48 * j + i) * bytes);
+            const auto yo = TensorAccessor(x_accessor_args, args.paired[2], bytes);
+            noc_async_write_page(page + i, yo, base + (pair::incoming + pair::link_columns * j + i) * bytes);
         }
     }
     noc_async_write_barrier();

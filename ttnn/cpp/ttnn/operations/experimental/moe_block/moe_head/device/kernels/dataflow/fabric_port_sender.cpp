@@ -548,7 +548,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
             const uint32_t x = args.paired[0], y = args.paired[1], forward = args.paired[2];
             const uint32_t direct = get_semaphore(pair::direct_ready), far = get_semaphore(pair::far_ready),
                            output = get_semaphore(pair::output_ready);
-            const uint32_t bytes = 2048, base = args.x_own_address + pair::wire_offset;
+            const uint32_t bytes = pair::tile_bytes, base = args.x_own_address + pair::wire_offset;
             constexpr uint32_t group = packets_per_group;
             auto& headers = packet_headers;
 
@@ -562,13 +562,13 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
             };
             uint32_t slot = 0;
             auto send = [&](uint32_t src, uint32_t dst, uint32_t tiles, uint32_t event) {
-                for (uint32_t i = 0; i < tiles; i += 3) {
+                for (uint32_t i = 0; i < tiles; i += pair::packet_tiles) {
                     if (slot == group) {
                         noc_async_writes_flushed();
                         slot = 0;
                     }
                     auto* header = headers[slot++];
-                    const uint32_t count = tiles - i < 3 ? tiles - i : 3;
+                    const uint32_t count = tiles - i < pair::packet_tiles ? tiles - i : pair::packet_tiles;
                     const auto target = get_noc_addr(x, y, base + (dst + i) * bytes);
                     if (i + count == tiles) {
                         header->to_noc_fused_unicast_write_atomic_inc(
@@ -583,24 +583,26 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                 }
             };
 
-            for (uint32_t j = 0; j < 10; ++j) {
-                wait(get_semaphore(pair::send_hidden + j / pair::group_rows), j == 9 ? 1 : 3);
-                send(base + j * 8 * bytes, pair::direct + j * 8, 8, direct);
+            for (uint32_t j = 0; j < pair::rows; ++j) {
+                wait(
+                    get_semaphore(pair::send_hidden + j / pair::group_rows),
+                    j == pair::rows - 1 ? 1 : pair::group_rows);
+                send(base + j * pair::strip * bytes, pair::direct + j * pair::strip, pair::strip, direct);
             }
 
-            for (uint32_t j = 0; j < 5; ++j) {
+            for (uint32_t j = 0; j < pair::owners; ++j) {
                 const uint32_t row = args.paired[3 + j];
                 wait(direct, row + 1);
-                send(base + (pair::direct + row * 8) * bytes, pair::far + j * 8, 8, far);
+                send(base + (pair::direct + row * pair::strip) * bytes, pair::far + j * pair::strip, pair::strip, far);
             }
 
-            for (uint32_t j = 0; j < (forward ? 2u : 3u); ++j) {
-                wait(get_semaphore(pair::send_output + j), 48);
-                for (uint32_t t = 0; t < 48; t += 12) {
+            for (uint32_t j = 0; j < pair::remote_rows(forward); ++j) {
+                wait(get_semaphore(pair::send_output + j), pair::link_columns);
+                for (uint32_t t = 0; t < pair::link_columns; t += pair::segment) {
                     send(
-                        (args.x_own_address + pair::output_offset) + (j * 48 + t) * bytes,
-                        pair::incoming + j * 48 + t,
-                        12,
+                        (args.x_own_address + pair::output_offset) + (j * pair::link_columns + t) * bytes,
+                        pair::incoming + j * pair::link_columns + t,
+                        pair::segment,
                         output);
                 }
             }

@@ -362,13 +362,13 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             offset <= sizing.at("words") && sizing.at("arrf") + owner::slot(owner::groups) <= sizing.at("outf"),
             "Output-owner down exceeds gate/up or arrival storage");
     } else if (model.paired_down) {
-        buffer(pair::Hidden, pair::hidden_offset, 64, bf16, kBf16TileBytes);
+        buffer(pair::Hidden, pair::hidden_offset, pair::hidden_tiles, bf16, kBf16TileBytes);
         buffer(
             pair::Weights,
-            pair::weights_offset,
-            64 * pair::max_width,
+            kPairedWeightsOffset,
+            pair::hidden_tiles * pair::max_width,
             weight_format(model.config.w_dtype),
-            pair::weight_bytes);
+            kPairedWeightTileBytes);
         uint32_t offset = pair::scratch_offset;
         for (auto id : {pair::Scratch, pair::Held}) {
             offset = buffer(id, offset, 2 * pair::max_width, fp32, kFp32TileBytes);
@@ -377,7 +377,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         for (auto id : {pair::Relay, pair::Output}) {
             offset = buffer(id, offset, pair::max_width, bf16, kBf16TileBytes);
         }
-        TT_FATAL(offset <= sizing.at("hown"), "paired projection overlaps the local gate/up result");
+        TT_FATAL(
+            offset == pair::scratch_end && offset <= sizing.at("hown"), "Invalid paired projection scratch layout");
     }
     auto reduce_scatter_size = [&](const std::string& name) { return region_bytes(sizing.reduce_scatter_sizes, name); };
     add_cb(kReduceScatterHoldCb, "hold", reduce_scatter_size("hold"), fp32, kFp32TileBytes);
@@ -614,7 +615,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                         pair::width(position, core_x),
                         panel,
                         (core_x + panel) % pair::banks,
-                        page * pair::weight_bytes,
+                        page * kPairedWeightTileBytes,
                         u32(model.engine_virtual_core(core_x, (core_y + 1) % engine_rows).y)});
             }
             add(ncrisc_args, prep_column_dataflow_args(core_x, core_y));
@@ -819,8 +820,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 if (model.paired_down) {
                     // Recreate the original tree. The opposite rank rounds to BF16
                     // before the relay and the owner sums the forward path first.
-                    const auto forward = position % 2 == 0 && column < 10;
-                    const auto delta = core_y < 5 ? 0u : core_y < 7 ? 1u : 3u;
+                    const auto forward = position % 2 == 0 && column < pair::columns - 1;
+                    const auto delta = pair::row_owner_delta(core_y);
                     const uint32_t order[] = {2u, forward ? 1u : 3u, forward ? 3u : 1u, 0u};
                     uint32_t slots = 0;
                     for (uint32_t i = 0; i < pair::ranks; ++i) {

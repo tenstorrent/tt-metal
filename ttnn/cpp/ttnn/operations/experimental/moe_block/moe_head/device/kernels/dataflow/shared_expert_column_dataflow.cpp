@@ -357,8 +357,9 @@ static void paired_column(const ColumnDataflowArgs& args) {
     const uint32_t turn = get_semaphore(pair::turn), ready = get_semaphore(pair::column_ready);
     auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready);
 
-    const uint32_t blocks = 8, tiles = n * 8;
-    static_assert(NUM_DRAM_BANKS == 8);
+    constexpr uint32_t blocks = pair::panels;
+    const uint32_t tiles = n * pair::panel;
+    static_assert(NUM_DRAM_BANKS == pair::banks);
     const uint32_t bytes = tiles * get_tile_size(w);
     const uint32_t addr = get_write_ptr(w) + rank * bytes;
     constexpr uint32_t ahead = 3;

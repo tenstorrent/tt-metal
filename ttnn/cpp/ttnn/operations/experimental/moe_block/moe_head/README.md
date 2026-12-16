@@ -82,8 +82,8 @@ aligned it is the natural order: the first `e - s` tokens real. The router kerne
 (the named arg `padded_chunk`, common args 2..11), so a trace replays with the values of the moment. A chip's
 padding tokens get no routes: the planner (`routing_planner::plan`) counts, stages and plans only the real ones
 (counts, regions, token index, table, plan hold no padding row) and the route words of the rest are zero (no dispatch). The combine's accumulators write zeros for
-a token with no rows. The shared expert still computes every row (its padding rows are discarded downstream). Without
-the scalars the programs are the unpadded ones (a padded and an unpadded call hash apart).
+a token with no rows. The shared expert uses a fixed matrix layout for the trace. Changing the live token count does not replan it.
+Padded and unpadded calls use separate program cache entries.
 
 ## Row blocks
 
@@ -138,6 +138,13 @@ offset by the piece).
 up to it (`MoEBlock` pads x and drops those rows of the output); the padding rows are a padded chunk's padding tokens
 (the head always takes actual_start / actual_end then: `(0, chunk)` when the caller has none; common arg 6 is the
 caller's SP row, `HeadShape.row_tokens`).
+
+For a single chunk with row reduce-scatter, the matrix grid can skip tiles beyond the maximum
+number of rows that can hold real tokens. The two gather directions need whole pairs of tile rows.
+For example, 320 rows per SP rank occupy ten tiles. TP4 reserves twelve tiles so each rank has
+three routing slots. The matrix grid can use ten core rows with one tile each while keeping the
+three-tile routing stride. The planner preserves the K segment boundaries and the order of FP32
+additions. Latent heads scatter columns and keep the full grid to preserve their reduction order.
 
 ## Host plan
 
@@ -264,6 +271,24 @@ per row across all four destinations, down from 24. Every rank uses the same col
 destination slice. The total number of packets stays the same, though the per-direction split can change. The down
 weights, matrix passes, port handoffs and output writes follow that assignment. Prepare weights
 with the target fabric's packet capacity and the same planner as the consuming head.
+
+### Paired down projection
+
+On Blackhole, a full 640-token shard per SP rank can use a paired projection for the GLM 5.3
+layout on 4×4 Ring × Ring. The host checks the BF8 weight layout, two links per direction,
+packet capacity and L1 buffer lifetimes. Other shard sizes continue to use reduce-scatter.
+
+Each TP rank exchanges its 512 hidden features before projecting. Even ranks compute the first
+3,072 output columns and odd ranks compute the other half. Each rank handles five local tile rows
+and five for its neighbors. It sends the missing output halves back to their owners. This uses
+480 hidden and 480 output BF16 tile hops per chip, down from 2,880 partial-output tile hops.
+The reduction reproduces the ring's addition order and intermediate BF16 rounding.
+
+Pack the ordinary streams and paired panels into the same weight tensor so that changing the
+sequence length can reuse it. The panels start after the longest ordinary stream across DRAM banks.
+Regenerate prepared weights when switching from the old layout.
+
+### Latent and shared projections
 
 A producer with multiple latent-only passes can run those passes first while other columns
 compute gate and up. The packer publishes the contiguous latent group once the last K shard
