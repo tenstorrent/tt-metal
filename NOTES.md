@@ -288,3 +288,26 @@ card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (
 - The card's file: sha256 de05ba910c5c360f0d5a0f51c6130dcde3c48ba76a64ccf04e2f61446a8b9c3b, 40,222,934,056 bytes.
 - Exact next step at the wake: `tail /home/smarton/fasth3/data/t1952/chain-blx-steps.log`; if a b1 job ended: `bash /home/smarton/fasth3/data/t1952/job/rows1952b.sh b1-r b1-a`, build seconds from `out/build/setup.jsonl`, then the ROWS note (list in the 03:10 section). If the chain ended at its gate (75): start it again once the coordinator gives the word. Then b2 the same way. Full measure (whisper word errors) on yyz2-c31u02 from 04:30 PST.
 - Next obligation o954 progress is due by 05:08 PST (last 03:08 PST).
+
+## State 03:42 PST 12-16 (run 7850): job 011 rows (the card's ref2va file, one pass LCM), header read
+
+- blx04 jobs: 009 build (leaf built in 80.4 s, 41.46 GB, first create 227.2 s), 011 b1 (exit 0), 013 b2 (the split) running at 03:41 PST.
+- Job 011, ECAPA whole clip sB (sA), seeds 42 / 43 / 44, line 0.30 on 3 of 3 with sA under 0.20. ROWS step 3a posted 03:38 PST.
+  - card file s8l (streamer, 8 forwards): 0.097 / 0.068 / 0.044 (0.075 / 0.080 / 0.058): miss
+  - card file s4l (streamer, 4 forwards): 0.093 / 0.016 / 0.045 (0.036 / 0.042 / 0.061): miss
+  - card file sd8l-af (woman pictures + calm-voice sentence + streamer's line, person, room; 8 forwards): 0.351 / 0.176 / 0.436 (0.149 / 0.138 / 0.117): miss, 2 of 3 (hybrid job 253: 0.088 / 0.074 / 0.046)
+  - card file sd4l-af (same, 4 forwards): 0.173 / 0.082 / 0.362 (0.108 / 0.067 / 0.126): miss, 1 of 3 (hybrid 0.012 / 0.027 / 0.055)
+  - card file wo8l-af (plain woman, 8 forwards): 0.707 / 0.720 / 0.777 (0.032 / -0.023 / 0.099); the hybrid reads 0.45-0.56 on this scene in every form on record
+  - hybrid s4l from the same job: 0.006 / 0.040 / -0.006, equal to yyz2-c21u08 job 253
+  - no clipping; card file -20.4 to -25.5 dBFS, hybrid -19.1 to -21.3; seconds a clip 4 forwards 10.0-10.4 (hybrid 10.1-10.6), 8 forwards 18.2-18.9
+  - rows: /home/smarton/fasth3/data/t1952/out/first-b1-r.jsonl, first-b1-a.jsonl
+- Header read (tt-project/t1952/hdr1952.py, meta1952.py; headers only): the hybrid v1t has 534 tensors, the card's file 532; the
+  2 extra are `adaln_mean` and `adaln_basis`; every shared key has the same shape and dtype (BF16).
+  Metadata: served v1t = merge (alpha 0.43, spectral stages) of `10Eros_Max_8stepTurbo2d_v1.0_hybrid_test3` and
+  `OLD_10Eros_Max_h3_8stepTURBO_beta7`; the card's file = `minimax_h3_ref2va_pruned_bf16` (the authors' reference-trained
+  base) merged linearly (alpha 1.0) with `10Eros_Max_8stepTurbo_v1.0_hybrid`, plus `ref2va_orth_patch` (blocks 25-49
+  mlp.fc1/fc2, source minimax_h3_ref2va - minimax_h3_fl2va_pruned rank-256). So 'full reference weights' is no longer an
+  assumption: the served hybrid holds no reference-trained base, the card's file does.
+- Coordinator update 03:40 PST: say whether the card's file lifts a plain-prompt control; no job added (wo8l-af and b2's wo-af cover it).
+- Next: `bash /home/smarton/fasth3/data/t1952/job/rows1952b.sh b2-r b2-a` when job 013 ends, ROWS step 3b, note to sulphur
+  (rows, sha256, load route, stem caveat; no change asked), hand-off as a proposal (the line is missed on the streamer scene).
