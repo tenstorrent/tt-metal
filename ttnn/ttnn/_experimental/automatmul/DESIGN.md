@@ -7770,7 +7770,7 @@ estimate. Each bound was checked against every candidate's estimate (pruned ones
 **Constants (PRV-4 onward).** Each change below was run on the 332 + 498 suites against the commit before and repriced
 on the 547-config set (stamped mean / rms of log(priced / measured)).
 
-- **PRV-4, DELIVER and DOOR_LAT (il_req.hpp, cost1d ILCF2) — source found, derivation refuted, value held.**
+- **PRV-4, DELIVER and DOOR_LAT (il_req.hpp, cost1d ILCF2) — source found, derivation refuted (superseded by PRV-10).**
   - DELIVER = 14 is fp_model/drm/ilsim/ilsim.cpp's `t + DELIVER + COUNT` = ttsim-perf's BH NOC_DELIVER 11 (a head
     flit at the NIU to its first beat in L1) + NOC_COUNT 3 (to the status counter), noc_perf.h. ttsim itself marks a
     data response done at tail_in + NOC_DELIVER - 2 + NOC_COUNT = head + FL + 11, so the ttsim-consistent value in
@@ -7800,6 +7800,29 @@ on the 547-config set (stamped mean / rms of log(priced / measured)).
     RT_DRAM - RT_L1 + NOC_L1_READ (6, ttsim); plus (c) a door in another row (expected RT + 108); plus the one-door
     saturation at 64 / 256 / 576 / 1088 B (slot hold = (DOOR_LAT + FL) / 8 per read against a flat per-request floor).
     One NoC, one door per bank, reads only (the DRAM door rule).
+- **PRV-10, the door measured (exabox 285773, qb2-120-p03t06 d0; probe `fp_model/prv/device/probe`, il_probe.cpp's
+  window loop plus a mode reading a Tensix L1 page; NoC0 only, MRISC doors, reads only).** Supersedes PRV-4's hold.
+  - One reader, one request in flight, reader NoC0 (1, 2), cycles per request: DRAM bank 1 (door (0, 2), 17 hops)
+    416.3 / 425.2 / 443.2 at 64 / 576 / 1088 B; L1 page at (2, 2) (17 hops) 278.7 / 287.2 / 296.5; 29 hops (bank 2
+    at (0, 9); L1 (2, 3)): DRAM +99.5 / +110.1 / +111.9, L1 +112.0 / +111.5 / +110.2 (9.2-9.3 per hop: HOP 9 holds).
+  - DOOR_LAT (accept to response head) = RT_DRAM - RT_L1 + NOC_L1_READ 6 - the response's streaming beyond its flits
+    (1088 B at 47 B/clk: 23.1 vs 18 flits) = 143.6 / 141.7 / 147.6: **144** (noc::DOOR_LAT_CYC), not 162.
+  - One door at saturation (bank 2, 16 readers x 15 in flight): 15.77 / 16.50 / 18.04 / 23.23 cycles per read at 64 /
+    256 / 576 / 1088 B (4.06 / 15.51 / 31.94 / 46.84 B/clk; 576 B reproduces IBW 269155's 18.0; 1088 B is the
+    channel). The unloaded slot loop (DOOR_RD 8 slots each held DOOR_LAT + FL) would cap 64 B reads at
+    (144 + 2) / 8 = 18.3 cycles: refuted (a door holds >= 10 reads, or holds them shorter than DOOR_LAT + FL).
+  - The price: ILCF2's third read bound is now the busiest door's reads x the measured per-read time at saturation
+    (noc::door_read_floor, linear between the 64 / 256 / 576 B points, 18.04 above, where the channel binds); the
+    unloaded slot term and DELIVER leave the default price. 3 release picks move, the same 3 as PRV-4's 134: glx
+    il_head 27/1 1x3 pad -> 18/1 1x2 (-2.7 % priced), glx q27_inproj_p128 2/20 -> 2/32 (-3.3 %), qb2 q27_inproj_p128
+    4/8 -> 3/20 1x3 pad (-4.5 %; d1-d3 4/8 -> 2/32). 6 il prices fall (glx / qb2 t5120 -12.0 / -8.2 %).
+  - Accuracy: all -0.0103 / 0.0671 -> -0.0109 / 0.0675; il picks -0.060 / 0.093 -> -0.078 / 0.106, non-picks +0.056 /
+    0.113 -> +0.049 / 0.111. Measured evidence so far: glx q27_inproj 2/32 53.0 us (hrv 263925, ILNOC1 off) vs 2/20
+    56.0-56.3 (272353), other chip and tree: the new pick about 5.5 % faster (est.). Galaxy job 285764 measures il_head
+    27/1 vs 18/1 and q27_inproj 2/20 vs 2/32 on one chip; the qb2 move needs a QB2 arm.
+  - What 162 stood in for (§4 PRV-1, open): a door's slots held longer while its responses wait on a shared response
+    link (the row-11 two-door link, round 12), which the closed form does not price; the il picks are now 7.8 % under.
+
 - **PRV-5, the BANDS bias read (cost_bands_sim.cpp closed chains).** astream_out reads an output core's w bias tiles
   from DRAM and waits on their barrier before its activation stream (NAT). The closed form now starts the sender's
   first issue after w page issues + PAGE_NOC's loaded first response + (w - 1) landings (DRAM input; L1 input stays
@@ -9719,6 +9742,18 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **USE-3 (§2.40): in0_column_offset read in place** (today one ttnn.slice): the in0 readers' column offset (kernels).
 - **USE-4 (audit items 3, 6): an on-disk plan cache / plan export-import** (pinned plans across processes and hosts)
   was not done.
+
+- **PRV-1 (2026-12-16, §2.42 PRV-10): the il read's missing mechanism.** With the door measured (DOOR_LAT 144, the
+  per-read floor), the il closed form prices the il picks 7.8 % under the device (n 19). Round 12's mechanism (a door's
+  slots held while its responses wait on the row-11 link shared by banks 0 and 4) is in il_req (A / B) but not in
+  ILCF2; the next step is its closed form: the slot hold = DOOR_LAT + FL + the response's wait at the shared link (its
+  load from il_load), with the slot count the 285773 bound allows (>= 10).
+- **PRV-2 (2026-12-16, §2.42): the 2D read of an in-place weight.** 26 of 72 measured inplace / prep pairs run
+  >= 1.9 % slower in place, priced alike (ws_p512 -35..-39 %, bs_* in place -3..-18 %); the in-place 2D read (one strip
+  per bank through out_perm) lacks the response-side mechanisms. Next item.
+- **PRV-3 (2026-12-16, §2.42): Q_RD.** FITTED (48); 2D picks are sensitive to it (24: 7 picks, 2D rms 0.0620 ->
+  0.0596). Derivation: per path, the requests held below the reader (NTP 266622: the door's accepted reads + 16 flits
+  per backed-up hop) shared by the path's streams.
 
 ## 5. Contradictions between sources (latest state)
 

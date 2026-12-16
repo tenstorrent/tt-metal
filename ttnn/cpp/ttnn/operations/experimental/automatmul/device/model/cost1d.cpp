@@ -2306,18 +2306,15 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         // the door channel's time per read: w_tb bytes at CH_GBPS (fixed in ns: CH_GBPS / f B per cycle)
         const double door_cyc = double(w_tb) / (noc::CH_GBPS / f);
         const double FLc = double(w_tb / 64 + 1);  // flits per response packet (64 B flits + the header)
-        // DOOR_LAT: accept to response start = the unloaded round trip less the hops (a request and its response cross
-        // one x ring (17) and one y ring (12): 29 hops of il_req::HOP) and DELIVER (437 - 261 - 14 = 162). DESIGN §4
-        // IBW-1 round 9 (DOOR_LAT). FITTED in effect (PRV-4, DESIGN §2.42): the derivation does not hold (IL_RT's probe
-        // crossed 17 hops; the RISC issue / barrier and FL are not taken out), and IBW 269155's one-door 576 B floor
-        // (18.0 cycles per read with DOOR_RD 8 slots) bounds DOOR_LAT + FL(576 B) <= 144, i.e. DOOR_LAT <= 134. Kept
-        // until the door-latency microbenchmark (DESIGN §2.42) measures it: 134 moves 3 il picks, worsens il accuracy
-        const double door_lat = IL_RT - 29.0 * il_req::HOP - il_req::DELIVER;
         const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
         // R: three hard bounds on the read, maxed: the busiest response link's packets x FL cycles each; the busiest
-        // door's reads x its channel time; the door slot loop: DOOR_RD slots, each held from accept until the response
-        // tail leaves (door_lat + FL), so at most DOOR_RD reads per (door_lat + FL). DESIGN §2.33 round 12 / 13
-        const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, nbmax * (door_lat + FLc) / double(noc::DOOR_RD)});
+        // door's reads x its channel time; the busiest door's reads x the door's measured per-read time at
+        // saturation (noc::door_read_floor). PRV-10 (DESIGN §2.42): the third was the unloaded slot loop, DOOR_RD 8
+        // slots each held DOOR_LAT + FL with DOOR_LAT = IL_RT - 29 HOP - DELIVER = 162. 285773 measured DOOR_LAT =
+        // 144 and a door serving 64 B reads every 15.77 cycles, faster than 8 x (144 + 2) allows: the unloaded loop
+        // is no bound. What 162 stood in for is a door's slots held longer while its responses wait on a shared link
+        // (round 12): open (§4 PRV-1).
+        const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, nbmax * noc::door_read_floor(double(w_tb))});
         // each reader's own chain: nb blocks of (block issue IL_ISS0 + IL_ISS per request of the widest reader + one
         // round trip); a second lower bound on the read end (round 13)
         const double chain = double(nb) * (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT);
