@@ -88,20 +88,20 @@
 // tails are, so that they are finite (stored by the hart itself: 16 values).
 //
 // TAPS with spans (CONV2D_SPANS, with CONV2D_TAPS; conv2d_taps_spans.hpp): a unit whose tile-rows are each 32
-// consecutive positions of one output row is gathered as spans. Its tile-row's entry holds, for each window row a, the
-// 32 + kW - 1 consecutive input sticks the 32 positions' window rows read (one NoC read: the sticks lie back to back in
-// the source), window row a's span at a * span_rows L1 rows of 32 values. The taps of a window row overlap from one
-// position to the next, so a span holds each stick once where the tap blocks hold it kW times: the entry is
-// kH * (32 + kW - 1) sticks instead of kH * kW * 32. The fused unit unpacks a span's K tiles at the stick's pitch, as
-// it unpacks a tap's block. In every other unit, a tile-row that crosses to the next output row, or holds the output's
-// last positions, is gathered as TAPS gathers it; a tile-row in one output row is gathered as shared runs: for each
-// window row, one run of sticks for the taps of even b and one for those of odd b, back to back up to the end of the
-// taps' blocks, which the fused unit unpacks each tap's K tiles from.
+// consecutive positions of one output row is not gathered at all: its NEO unpacks the spans of its window rows where
+// they lie in the cluster's band. The band is the ring cb_band, which the writer hart stages (conv2d_writer.cpp: the
+// cluster's input rows, band_row_sticks sticks from one to the next) and whose L1 address it leaves in the word
+// band_base before it raises band_ready; this kernel stages nothing and reads the band from there. It gathers the
+// other units, in the run's order: a tile-row that crosses to the next output row, or holds the output's last
+// positions, as TAPS gathers it; a tile-row in one output row as shared runs: for each window row, one run of sticks
+// for the taps of even b and one for those of odd b, back to back up to the end of the taps' blocks, which the fused
+// unit unpacks each tap's K tiles from.
 //
 // A NEO with no unit in the last round recomputes the round's first unit; the writer stores it again (identical
 // bytes). Inside a unit, a tile-row past the last one (M_b > 1 only) repeats the last tile-row.
 // TAPS with spans deals the cluster's tile-rows in runs instead: thread t gathers the units of its run
-// (conv2d_spans::Run: pairs of the run's tile-rows by kind), as many as the cluster's tile-rows give it.
+// (conv2d_spans::Run: pairs of the run's tile-rows by kind) that are not read as spans, as many as the cluster's
+// tile-rows give it.
 //
 // Rotated rounds: a 1x1 gather straight from the source on a plan of several N groups and several rounds a group
 // (Plan::rounds_rotated, CONV2D_ROT) takes the cluster's rounds in a rotated order, round_rot first (the host spreads
@@ -199,22 +199,18 @@ void kernel_main() {
         (static_cast<int32_t>(out_h) - 1) * stride_h + (static_cast<int32_t>(kernel_h) - 1) * dil_h < in_h &&
         (static_cast<int32_t>(out_w) - 1) * stride_w + (static_cast<int32_t>(kernel_w) - 1) * dil_w < in_w;
 #ifdef CONV2D_SPANS
-    // Spans (the host's Geometry::spans_regime): window row a's span of span_sticks sticks at a * span_block_bytes of
-    // the entry.
-    constexpr uint32_t span_sticks = conv2d_spans::span_sticks(kernel_w);
-    constexpr uint32_t span_block_bytes = conv2d_spans::span_rows(kernel_w, in_c) * TILE_ROWS * elem_bytes;
+    // Spans (the host's Geometry::spans_regime).
     static_assert(
         conv2d_spans::window_rows_are_tiles(kernel_w, in_c) && taps_pad_free && stride_w == 1 && dil_w == 1 &&
             get_arg(args::page_pitch) == stick_bytes,
         "spans: a window row of whole K tiles that reads consecutive sticks, back to back in the source, of the image");
     static_assert(
-        span_sticks * stick_bytes <= span_block_bytes && kernel_h * span_block_bytes <= taps * tap_block_bytes,
-        "spans: an entry of tap blocks holds the window rows' spans");
-    static_assert(span_sticks * stick_bytes <= NOC_MAX_BURST_SIZE, "spans: a span is one packet");
-    static_assert(
-        conv2d_spans::shared_run_sticks(kernel_w, 0) <= span_sticks &&
+        conv2d_spans::shared_run_sticks(kernel_w, 0) * stick_bytes <= NOC_MAX_BURST_SIZE &&
             conv2d_spans::shared_row_sticks(kernel_w) <= kernel_w * TILE_ROWS,
-        "spans: a shared run is no longer than a span, and a window row's runs fit its taps' blocks");
+        "spans: a shared run is one packet, and a window row's runs fit its taps' blocks");
+    // The band's rows: band_row_sticks sticks from one input row to the next (the host's Geometry::band_row_sticks).
+    constexpr uint32_t band_row_sticks = get_arg(args::band_row_sticks);
+    static_assert(band_row_sticks >= static_cast<uint32_t>(in_w), "spans: a band row holds an input row");
 #endif
 #else
     // DENSE: one entry a tile-row, rows of entry_tiles*32 values (the host's Geometry::dense: C_in % 32 != 0).
@@ -322,7 +318,22 @@ void kernel_main() {
     uint32_t inflight = 0;            // entries issued and not pushed, besides the open one (depth 2: 0 or 1)
     uint32_t parity = 0;
 
-#ifdef CONV2D_BAND
+#if defined(CONV2D_BAND) && defined(CONV2D_SPANS)
+    // The band is the ring cb_band, staged by the writer hart: input row r of the cluster's band_sticks / in_w rows
+    // from row band_first / in_w on, at byte r * band_row_sticks * stick_bytes from the address in band_base, in place
+    // once band_ready is raised. A stick of the band is named here by where it lies in it: stick `col` of input row
+    // `row` is band_stick(row) + col, and read_run reads it band_first sticks before that from the band's start.
+    uint32_t spans_band_base = 0;
+    const uint32_t band_first_row = band_first / in_w_stride;
+    if (band_sticks != 0) {
+        Semaphore band_ready(sem::band_ready);
+        band_ready.wait_min(1);
+        spans_band_base = Scratchpad<uint32_t>(scratch::band_base)[0];
+    }
+    auto band_stick = [&](uint32_t row) __attribute__((always_inline)) -> uint32_t {
+        return band_first + (row - band_first_row) * band_row_sticks;
+    };
+#elif defined(CONV2D_BAND)
     // stage_band: the cluster's band of input sticks [band_first, band_first + band_sticks), stick s at byte
     // s * page_pitch, staged once by the R gather threads together (thread t every R-th stick: one page read
     // each, the input being interleaved), then released when all R have raised band_ready. The band is written
@@ -506,8 +517,10 @@ void kernel_main() {
     // --- the lean gather's issue path ---
 #if defined(CONV2D_BAND) || defined(CONV2D_UNBAND)
     // The band as a NoC source: this cluster's own L1 (a loopback read).
-#ifdef CONV2D_UNBAND
+#if defined(CONV2D_UNBAND)
     const uint32_t band_base = band_l1;
+#elif defined(CONV2D_SPANS)
+    const uint32_t band_base = spans_band_base;
 #else
     const uint32_t band_base = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(band.local_mem()));
 #endif
@@ -611,6 +624,9 @@ void kernel_main() {
             return;
         }
 #endif
+#ifdef CONV2D_SPANS
+        static_assert(lean, "spans: the band is read on the lean path");
+#else
         const uint32_t src = (stick - band_first) * page_pitch;
         auto band_read = [&](uint32_t from, uint32_t to, uint32_t bytes) __attribute__((always_inline)) {
 #ifdef CONV2D_UNBAND
@@ -628,6 +644,7 @@ void kernel_main() {
                 band_read(src + k * step * page_pitch, dst + k * stick_bytes, stick_bytes);
             }
         }
+#endif
         return;
 #endif
         Piece& piece = pieces[a];
@@ -962,7 +979,7 @@ void kernel_main() {
 #endif
 #ifdef CONV2D_SPANS
     // This thread's run of the cluster's tile-rows (conv2d_spans::Run), the one its NEO computes: its units, by the
-    // rule the NEO follows.
+    // rule the NEO follows. The NEO reads a unit as spans in the band: nothing is gathered for it.
     static_assert(M_b == 2, "a run's units are pairs of tile-rows");
     constexpr uint32_t thread_rows = get_arg(args::neo_tile_rows);
     const uint32_t own_rows = conv2d_spans::thread_run_rows(
@@ -970,7 +987,9 @@ void kernel_main() {
     conv2d_spans::Run run = conv2d_spans::run_of(round_start * C * M_b + t * thread_rows, own_rows, out_w);
     for (uint32_t u = 0; u < conv2d_spans::run_units(own_rows); ++u) {
         const conv2d_spans::Unit unit_rows = conv2d_spans::next_unit(run, positions, out_w);
-        const bool unit_as_spans = unit_rows.in_output_row[0] && unit_rows.in_output_row[1];
+        if (conv2d_spans::unit_as_spans(unit_rows)) {
+            continue;
+        }
         for (uint32_t i = 0; i < M_b; ++i) {
             const uint32_t row = unit_rows.row[i];
 #else
@@ -1110,16 +1129,10 @@ void kernel_main() {
             // again for every tap) repeats the segment arithmetic for each of the taps, 16 times with a 4x4 window.
             begin_entry();
 #ifdef CONV2D_SPANS
-            if (unit_as_spans) {
-                // --- spans: window row a's sticks of the tile-row's 32 positions, one run ---
-                for (uint32_t a = 0; a < kernel_h; ++a) {
-                    const uint32_t ii = oi0 * stride_h + a * dil_h;
-                    read_run(a * span_block_bytes, (img0 * in_h + ii) * in_w_stride + oj0, span_sticks, 1, a);
-                }
-            } else if (unit_rows.in_output_row[i]) {
+            if (unit_rows.in_output_row[i]) {
                 // --- shared runs: the sticks of window row a's taps of one parity, one run ---
                 for (uint32_t a = 0; a < kernel_h; ++a) {
-                    const uint32_t row_stick = (img0 * in_h + oi0 * stride_h + a * dil_h) * in_w_stride + oj0;
+                    const uint32_t row_stick = band_stick(img0 * in_h + oi0 * stride_h + a * dil_h) + oj0;
                     for (uint32_t parity = 0; parity < conv2d_spans::shared_runs(kernel_w); ++parity) {
                         read_run(
                             conv2d_spans::shared_run_first_stick(kernel_h, kernel_w, a, parity) * stick_bytes,
@@ -1160,7 +1173,11 @@ void kernel_main() {
                                 continue;
                             }
                         }
+#ifdef CONV2D_SPANS
+                        const uint32_t row_stick = band_stick(img * in_h + ii);
+#else
                         const uint32_t row_stick = (img * in_h + ii) * in_w_stride;
+#endif
                         for (uint32_t b = 0; b < kernel_w; ++b, dst += tap_block_bytes) {
                             const int32_t jj0 = jj + static_cast<int32_t>(b) * dil_w;
                             if constexpr (taps_pad_free) {

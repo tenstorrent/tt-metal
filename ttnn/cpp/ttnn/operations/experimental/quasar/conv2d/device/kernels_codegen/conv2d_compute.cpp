@@ -105,6 +105,8 @@
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #endif
 #ifdef CONV2D_SPANS
+#include <numeric>
+
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_taps_spans.hpp"
 #if !defined(CONV2D_TAPS) || !defined(CONV2D_MB2_ONE) || defined(CONV2D_WINDOW_IN_PLACE)
 #error "CONV2D_SPANS: the one-entry fused unit of TAPS over a gathered window"
@@ -163,21 +165,25 @@ ALWI void tilize_entries(In& rows, Out& tiles, uint32_t count) {
 // with it the window must be gathered as dense im2col rows, one NoC read per (position, window row). The fused unit's
 // mm_tilize_in0_init takes the row pitch of its row-major source.
 //
-// TAPS with spans (CONV2D_SPANS; conv2d_taps_spans.hpp): the reader gathers a unit whose tile-rows each lie in one
-// output row as spans, one a window row: the 32 + kW - 1 consecutive sticks its 32 positions' window rows read, window
-// row a's span span_rows L1 rows after the one before it. At the stick's pitch, tile row r of the tile that starts
-// j L1 rows into a span is values [32 j, 32 j + 32) of position r's window row: K tile j of the window row, every value
-// of it a value of the window (a window row is whole K tiles). The prepared weight has these dense K tiles first
-// (rows (a*kW + b) * C_in + c, unpadded: span_tiles tiles), then the padded taps. A unit as spans runs its products
-// over the dense K tiles, half as many where C_in is 16; any other unit over the padded taps, as TAPS does. Both read
-// their entries at the same pitch, and which a unit is follows from its tile-rows alone, by the rule the reader
-// gathers it by. In a unit over the padded taps the reader gathers a tile-row that lies in one output row as shared
-// runs (the taps of a window row with b of one parity in one run of sticks): such a tile-row's K tiles start at the
-// tap's first stick in its run, the other tile-row's at the tap's block.
+// TAPS with spans (CONV2D_SPANS; conv2d_taps_spans.hpp): a unit whose tile-rows each lie in one output row reads its
+// window rows as spans, where they lie in the cluster's band: the 32 + kW - 1 consecutive sticks of an input row that
+// the tile-row's 32 positions' window row reads. The band is the ring cb_band (an ALL ring that the writer hart
+// stages: the cluster's input rows, a whole number of L1 rows from one to the next), which every NEO waits for once
+// and pops at the end. At the stick's pitch, tile row r of the tile that starts j L1 rows into a span is values
+// [32 j, 32 j + 32) of position r's window row: K tile j of the window row, every value of it a value of the window
+// (a window row is whole K tiles). The prepared weight has these dense K tiles first (rows (a*kW + b) * C_in + c,
+// unpadded: span_tiles tiles), then the padded taps. A unit as spans runs its products over the dense K tiles, half as
+// many where C_in is 16; any other unit over the padded taps, as TAPS does, from the entries the reader gathers for
+// it: there the reader gathers a tile-row that lies in one output row as shared runs (the taps of a window row with b
+// of one parity in one run of sticks), and such a tile-row's K tiles start at the tap's first stick in its run, the
+// other tile-row's at the tap's block. Both sources are read at the stick's pitch, and which a unit is follows from
+// its tile-rows alone, by the rule the reader skips or gathers it by.
 // A cluster's tile-rows are dealt to its NEOs in runs, and a NEO's units are pairs of its run's tile-rows by kind
-// (conv2d_spans::Run): cb_out_tiles, the cluster's own shard of the output, is BLOCKED by a NEO's run (CONV2D_OUT_RUN),
-// which the NEO reserves before its first unit, packs every unit's tile-rows at their places in, and pushes after
-// its last.
+// (conv2d_spans::Run). The product has one source of window tiles a set-up, so a NEO runs all its units as spans
+// first, then sets the product up again for cb_window_rows and runs the others, each kind in the run's order (its
+// reader thread gathers the others in that order meanwhile). cb_out_tiles, the cluster's own shard of the output, is
+// BLOCKED by a NEO's run (CONV2D_OUT_RUN), which the NEO reserves before its first unit, packs every unit's tile-rows
+// at their places in, and pushes after its last.
 #if defined(CONV2D_FUSED_TILIZE) || defined(CONV2D_MB2)
 // One row of 32 datums in L1 is two face rows: the unit of the tilize row pitch (32x32 tiles).
 constexpr uint32_t FACE_ROWS_A_TILE_ROW = 2;
@@ -264,19 +270,20 @@ ALWI void math_walk() {
 
 // The unpacks of math_walk in its order: product 0 takes both operands; after it walk A takes the window (SrcB) at an
 // odd product and the weight (SrcA) at an even one, walk B the other way round.
-// win0 / win1: tile-row 0's / 1's tile of the K tile in cb_window_rows (mm_tilize_in0_front_row plus the column);
-// w_cb, w0: the weight ring and its tile of (k, channel 0); s_wt: the ring's stride.
-template <uint32_t n_b, bool walk_a>
+// win0 / win1: tile-row 0's / 1's tile of the K tile in win_cb, the ring the product is set up for (cb_window_rows:
+// mm_tilize_in0_front_row plus the column); w_cb, w0: the weight ring and its tile of (k, channel 0); s_wt: the
+// ring's stride.
+template <uint32_t n_b, bool walk_a, uint32_t win_cb = dfb::cb_window_rows>
 ALWI void unpack_walk(uint32_t win0, uint32_t win1, uint32_t w_cb, uint32_t w0, uint32_t s_wt) {
     constexpr uint32_t P = 2 * n_b;
     mm_tilize_in0_unpack_in1(w_cb, w0);
-    mm_tilize_in0_unpack_in0(dfb::cb_window_rows, win0);
+    mm_tilize_in0_unpack_in0(win_cb, win0);
 #pragma GCC unroll 8
     for (uint32_t j = 1; j < P; ++j) {
         const uint32_t i = walk_a ? ((j + 1) >> 1) & 1 : (j >> 1) & 1;
         const uint32_t d = walk_a ? j >> 1 : ((j + 1) >> 1) % n_b;
         if (((j & 1) == 1) == walk_a) {
-            mm_tilize_in0_unpack_in0(dfb::cb_window_rows, i ? win1 : win0);
+            mm_tilize_in0_unpack_in0(win_cb, i ? win1 : win0);
         } else {
             mm_tilize_in0_unpack_in1(w_cb, w0 + d * s_wt);
         }
@@ -287,13 +294,13 @@ ALWI void unpack_walk(uint32_t win0, uint32_t win1, uint32_t w_cb, uint32_t w0, 
 // even n_b: an odd n_b takes walk A at every K tile (walk A's channel index does not wrap). Each thread runs its own
 // half (the other compiles to nothing) and counts the walks itself, in step: both make the same calls in the same
 // order.
-template <uint32_t n_b>
+template <uint32_t n_b, uint32_t win_cb = dfb::cb_window_rows>
 ALWI void product_k(uint32_t walk, uint32_t win0, uint32_t win1, uint32_t w_cb, uint32_t w0, uint32_t s_wt) {
     if (n_b % 2 == 1 || walk == 0) {
-        unpack_walk<n_b, true>(win0, win1, w_cb, w0, s_wt);
+        unpack_walk<n_b, true, win_cb>(win0, win1, w_cb, w0, s_wt);
         math_walk<n_b, true>();
     } else {
-        unpack_walk<n_b, false>(win0, win1, w_cb, w0, s_wt);
+        unpack_walk<n_b, false, win_cb>(win0, win1, w_cb, w0, s_wt);
         math_walk<n_b, false>();
     }
 }
@@ -1118,15 +1125,26 @@ void kernel_main() {
 #ifdef CONV2D_SPANS
     // Spans: the weight's first span_tiles K tiles are the window's dense ones, span_row_tiles a window row, which a
     // unit as spans multiplies with; the padded taps follow. Dense K tile k is tile column k % span_row_tiles of the
-    // span of window row k / span_row_tiles, span_block_rows L1 rows after the span before it.
+    // span of window row k / span_row_tiles, which lies span_row_step L1 rows (dil_h input rows of the band) after
+    // the span of the window row before it.
     constexpr uint32_t span_row_tiles = conv2d_spans::row_tiles(get_arg(args::kernel_w), get_arg(args::in_c));
-    constexpr uint32_t span_block_rows = conv2d_spans::span_rows(get_arg(args::kernel_w), get_arg(args::in_c));
     constexpr uint32_t span_tiles = get_arg(args::taps) / get_arg(args::kernel_w) * span_row_tiles;
     static_assert(
         conv2d_spans::window_rows_are_tiles(get_arg(args::kernel_w), get_arg(args::in_c)) &&
-            get_arg(args::window_row_faces) * 16 == get_arg(args::in_c) && span_tiles < K_t &&
-            entry_tiles * 32 >= get_arg(args::taps) / get_arg(args::kernel_w) * span_block_rows,
-        "spans: window rows of whole K tiles read at the stick's pitch, their spans within an entry");
+            get_arg(args::window_row_faces) * 16 == get_arg(args::in_c) && span_tiles < K_t,
+        "spans: window rows of whole K tiles read at the stick's pitch");
+    // The band (cb_band): band_entries entries, the cluster's input rows band_row_sticks sticks apart. A span starts
+    // on an L1 row of 32 values: the band's rows are whole L1 rows apart, and so is every tile-row's first output
+    // column from the row's first stick (the columns are multiples of column_step).
+    constexpr uint32_t band_entries = get_arg(args::band_entries);
+    constexpr uint32_t band_row_sticks = get_arg(args::band_row_sticks);
+    constexpr uint32_t column_step = std::gcd(conv2d_spans::TILE, get_arg(args::out_w));
+    static_assert(
+        band_row_sticks * get_arg(args::in_c) % conv2d_spans::TILE == 0 &&
+            column_step * get_arg(args::in_c) % conv2d_spans::TILE == 0,
+        "spans: the band's rows and the tile-rows' first columns are whole L1 rows of 32 values");
+    constexpr uint32_t span_row_step =
+        get_arg(args::dil_h) * band_row_sticks * get_arg(args::in_c) / conv2d_spans::TILE;
     constexpr uint32_t spans_kernel_w = get_arg(args::kernel_w);
     constexpr uint32_t spans_kernel_h = get_arg(args::taps) / spans_kernel_w;
     static_assert(
@@ -1225,13 +1243,42 @@ void kernel_main() {
         neo_rows,
         conv2d_spans::cluster_tile_rows(round_start, get_arg(args::num_rounds), spans_threads, M_b, spans_m_tiles));
     const uint32_t num_units = conv2d_spans::run_units(own_rows);
-    // The run's units, laid out here once: the rule walks the run's tile-rows, and what a thread computes between a
-    // unit's last product and the next unit's first load is on the NEO's chain.
+    // The run's units, laid out here once, in the order the NEO takes them: the units as spans, then the others, each
+    // kind in the run's order (the rule walks the run's tile-rows, and what a thread computes between a unit's last
+    // product and the next unit's first load is on the NEO's chain). span_win: where each tile-row of a unit as spans
+    // has window row 0's span in the band, in L1 rows of 32 values from the band's first stick: the tile-row's first
+    // position reads input row (image, output row * stride_h) from its output column on.
     conv2d_spans::Unit units[conv2d_spans::run_units(neo_rows)];
+    uint32_t span_win[conv2d_spans::run_units(neo_rows)][M_b];
+    uint32_t num_span_units = 0;
     {
-        conv2d_spans::Run run = conv2d_spans::run_of(run_first, own_rows, spans_out_w);
-        for (uint32_t u = 0; u < num_units; ++u) {
-            units[u] = conv2d_spans::next_unit(run, spans_positions, spans_out_w);
+        constexpr uint32_t image_positions = get_arg(args::out_h) * spans_out_w;
+        const uint32_t band_first_row = get_arg(args::band_first) / get_arg(args::in_w);
+        uint32_t laid = 0;
+        for (uint32_t kind = 0; kind < 2; ++kind) {
+            const bool as_spans = kind == 0;
+            conv2d_spans::Run run = conv2d_spans::run_of(run_first, own_rows, spans_out_w);
+            for (uint32_t u = 0; u < num_units; ++u) {
+                const conv2d_spans::Unit unit = conv2d_spans::next_unit(run, spans_positions, spans_out_w);
+                if (conv2d_spans::unit_as_spans(unit) != as_spans) {
+                    continue;
+                }
+                if (as_spans) {
+                    for (uint32_t i = 0; i < M_b; ++i) {
+                        const uint32_t position = unit.row[i] * conv2d_spans::TILE;
+                        const uint32_t in_image = position % image_positions;
+                        const uint32_t input_row = position / image_positions * get_arg(args::in_h) +
+                                                   in_image / spans_out_w * get_arg(args::stride_h);
+                        span_win[laid][i] = conv2d_spans::band_stick(
+                                                input_row - band_first_row, in_image % spans_out_w, band_row_sticks) *
+                                            get_arg(args::in_c) / conv2d_spans::TILE;
+                    }
+                }
+                units[laid++] = unit;
+            }
+            if (as_spans) {
+                num_span_units = laid;
+            }
         }
     }
 #else
@@ -1248,6 +1295,9 @@ void kernel_main() {
 #ifdef CONV2D_HAS_BIAS
     DataflowBuffer bias(dfb::cb_bias);
 #endif
+#ifdef CONV2D_SPANS
+    DataflowBuffer band(dfb::cb_band);
+#endif
     const uint32_t s_wt = weight.get_consumer_stride_tiles();
 
     // Matmul maps in0 (the windows) to SrcB and in1 (the weight) to SrcA.
@@ -1259,10 +1309,26 @@ void kernel_main() {
         out_relu(true);  // the packer's ReLU, never turned off
     }
     // The product is set up once for the kernel, on the unpackers' formats of the startup above: nothing between two
-    // passes changes it (the bias broadcast runs under it).
+    // passes changes it (the bias broadcast runs under it). With spans it is set up for the band first, where the NEO
+    // has a unit as spans, and once more for cb_window_rows before the NEO's first other unit (both rings hold the
+    // input's sticks, read at the same pitch).
+#ifdef CONV2D_SPANS
+    if (num_span_units != 0) {
+        mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, window_row_pitch<entry_tiles>());
+    } else {
+        mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
+    }
+#else
     mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
+#endif
 #ifdef CONV2D_HAS_BIAS
     mm_tilize_in0_bcast_row_init(dfb::cb_window_rows, dfb::cb_weight, dfb::cb_bias);
+#endif
+#ifdef CONV2D_SPANS
+    // The cluster's band, once: the ring's cursor does not move before the pop at the kernel's end, so the band's
+    // first stick's place is taken once.
+    band.wait_front(band_entries);
+    const uint32_t band_front = mm_tilize_in0_front_row(dfb::cb_band);
 #endif
 
 #ifdef CONV2D_WINDOW_IN_PLACE
@@ -1287,7 +1353,20 @@ void kernel_main() {
             bias.wait_front(N_b);
         }
 #endif
-#ifndef CONV2D_WINDOW_IN_PLACE
+#if defined(CONV2D_SPANS)
+        // The unit's tile-rows and which of them lie in one output row, by the rule the reader skips or gathers them
+        // by. A unit as spans reads the band; the others, after them, the entries the reader gathered: both
+        // tile-rows' windows.
+        const conv2d_spans::Unit& unit = units[u];
+        const bool* const row_in_output_row = unit.in_output_row;
+        const bool unit_as_spans = u < num_span_units;
+        if (!unit_as_spans) {
+            if (u == num_span_units && u != 0) {
+                mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
+            }
+            unpack_wait_front_stream(dfb::cb_window_rows, M_b);
+        }
+#elif !defined(CONV2D_WINDOW_IN_PLACE)
         unpack_wait_front_stream(dfb::cb_window_rows, M_b);  // both tile-rows' windows
 #endif
 #if defined(CONV2D_OUT_SHADOW)
@@ -1304,6 +1383,18 @@ void kernel_main() {
         // others.
         const uint32_t unit_rows = own_rows / num_units + (u < own_rows % num_units ? 1 : 0);
         const uint32_t unit_win0 = run_win + unit_first * tile_row_step;
+#elif defined(CONV2D_SPANS)
+        // A unit as spans: its tile-rows' spans of window row 0 in the band. Any other unit: this NEO's front entry
+        // and the one a pop of it leads to.
+        constexpr uint32_t unit_rows = M_b;
+        uint32_t unit_win0, unit_win1;
+        if (unit_as_spans) {
+            unit_win0 = band_front + span_win[u][0];
+            unit_win1 = band_front + span_win[u][1];
+        } else {
+            unit_win0 = mm_tilize_in0_front_row(dfb::cb_window_rows);
+            unit_win1 = mm_tilize_in0_next_row(dfb::cb_window_rows, 1);
+        }
 #else
         // This NEO's front entry and the one a pop of it leads to.
         constexpr uint32_t unit_rows = M_b;
@@ -1311,18 +1402,6 @@ void kernel_main() {
         const uint32_t unit_win1 = mm_tilize_in0_next_row(dfb::cb_window_rows, 1);
 #endif
         const uint32_t unit_w0 = mm_tilize_in0_in1_front(dfb::cb_weight);
-#ifdef CONV2D_SPANS
-        // The unit's tile-rows and which of them lie in one output row, by the rule the reader gathers them by.
-        const conv2d_spans::Unit& unit = units[u];
-        const bool* const row_in_output_row = unit.in_output_row;
-        // The unit's K tiles: the dense ones where the reader gathered it as spans (every tile-row in one output
-        // row), else the padded taps, which the reader gathered a tile-row in one output row as shared runs for.
-        const bool unit_as_spans = row_in_output_row[0] && row_in_output_row[1];
-        const uint32_t k_first = unit_as_spans ? 0 : span_tiles;
-        const uint32_t k_end = unit_as_spans ? span_tiles : K_t;
-#else
-        constexpr uint32_t k_first = 0, k_end = K_t;
-#endif
         for (uint32_t s = 0; s < num_sub; ++s) {
             const uint32_t col0 = s * N_sub;
             tile_regs_acquire();
@@ -1334,38 +1413,69 @@ void kernel_main() {
             for (uint32_t d = 0; d < N_sub; ++d) {
                 mm_tilize_in0_bcast_row(dfb::cb_bias, col0 + d, d, N_sub, unit_rows);
             }
+#ifdef CONV2D_SPANS
+            mm_tilize_in0_bcast_row_end(unit_as_spans ? dfb::cb_band : dfb::cb_window_rows);
+#else
             mm_tilize_in0_bcast_row_end(dfb::cb_window_rows);
 #endif
-            const uint32_t pass_w0 = unit_w0 + col0 * s_wt;  // the weight at the pass's first channel
-            for (uint32_t k = k_first; k < k_end; ++k) {
-#ifdef CONV2D_SPANS
-                // Any unit may be the first to read a K tile: the unit's are the dense ones or the padded taps.
-                const bool share_due = (k + 1) * N_b > landed;
-#else
-                const bool share_due = u == 0 && s == 0 && (k + 1) * N_b > landed;
 #endif
-                if (share_due) {  // the share holding weight tile-row k
+            const uint32_t pass_w0 = unit_w0 + col0 * s_wt;  // the weight at the pass's first channel
+#ifdef CONV2D_SPANS
+            // The share of the wave that holds weight tile-row k, where no unit has waited for it yet: any unit may be
+            // the first to read a K tile (the unit's are the dense ones or the padded taps).
+            auto wait_share = [&](uint32_t k) __attribute__((always_inline)) {
+                if ((k + 1) * N_b > landed) {
                     while ((q + 1) * T / S < (k + 1) * N_b) {
                         ++q;
                     }
                     landed = (q + 1) * T / S;
                     unpack_wait_front_stream(dfb::cb_weight, landed);
                 }
-#if defined(CONV2D_SPANS)
-                // K tile k in tile-row i's entry (col[i]): a dense tile of a window row's span, or a tile column of a
-                // tap, from the tap's block or, in a tile-row gathered as shared runs, from the tap's first stick in
-                // its run
-                uint32_t col[M_b];
-                if (unit_as_spans) {
-                    col[0] = col[1] = (k / span_row_tiles) * span_block_rows + k % span_row_tiles;
-                } else {
+            };
+            if (unit_as_spans) {
+                // The dense K tiles: K tile k of each tile-row from its span in the band.
+                for (uint32_t k = 0; k < span_tiles; ++k) {
+                    wait_share(k);
+                    const uint32_t col = (k / span_row_tiles) * span_row_step + k % span_row_tiles;
+                    for (uint32_t rp = 0; rp < reps; ++rp) {
+                        mb2::product_k<N_sub, dfb::cb_band>(
+                            walk, unit_win0 + col, unit_win1 + col, dfb::cb_weight, pass_w0 + k * N_b * s_wt, s_wt);
+                        walk ^= 1;
+                    }
+                }
+            } else {
+                // The padded taps: K tile k is a tile column of a tap, from the tap's block in the tile-row's entry
+                // or, in a tile-row gathered as shared runs, from the tap's first stick in its run.
+                for (uint32_t k = span_tiles; k < K_t; ++k) {
+                    wait_share(k);
                     const uint32_t tap = (k - span_tiles) / tap_cols;
                     const uint32_t tap_col = (k - span_tiles) % tap_cols;
+                    uint32_t col[M_b];
                     for (uint32_t i = 0; i < M_b; ++i) {
                         col[i] = (row_in_output_row[i] ? shared_tap_rows.of[tap] : tap * tap_block_rows) + tap_col;
                     }
+                    for (uint32_t rp = 0; rp < reps; ++rp) {
+                        mb2::product_k<N_sub>(
+                            walk,
+                            unit_win0 + col[0],
+                            unit_win1 + col[1],
+                            dfb::cb_weight,
+                            pass_w0 + k * N_b * s_wt,
+                            s_wt);
+                        walk ^= 1;
+                    }
                 }
-#elif defined(CONV2D_TAPS)
+            }
+#else
+            for (uint32_t k = 0; k < K_t; ++k) {
+                if (u == 0 && s == 0 && (k + 1) * N_b > landed) {  // the share holding weight tile-row k
+                    while ((q + 1) * T / S < (k + 1) * N_b) {
+                        ++q;
+                    }
+                    landed = (q + 1) * T / S;
+                    unpack_wait_front_stream(dfb::cb_weight, landed);
+                }
+#if defined(CONV2D_TAPS)
                 // K tile k: tile column k % tap_cols of tap k / tap_cols' block
                 const uint32_t col = (k / tap_cols) * tap_block_rows + k % tap_cols;
 #else
@@ -1382,17 +1492,13 @@ void kernel_main() {
                         pass_w0 + k * N_b * s_wt,
                         s_wt);
 #else
-#ifdef CONV2D_SPANS
-                    mb2::product_k<N_sub>(
-                        walk, unit_win0 + col[0], unit_win1 + col[1], dfb::cb_weight, pass_w0 + k * N_b * s_wt, s_wt);
-#else
                     mb2::product_k<N_sub>(
                         walk, unit_win0 + col, unit_win1 + col, dfb::cb_weight, pass_w0 + k * N_b * s_wt, s_wt);
-#endif
                     walk ^= 1;
 #endif
                 }
             }
+#endif
             tile_regs_commit();
 #if defined(CONV2D_WINDOW_IN_PLACE)
             // the borrowed output shard: the pass at its place in this NEO's block, (unit_first + i, col0 + d)
@@ -1462,7 +1568,9 @@ void kernel_main() {
         unit_first += unit_rows;
 #else
 #ifdef CONV2D_SPANS
-        rows.pop_front(M_b);  // the unit's entries in one pop: this NEO's slots are whole units, so they never wrap
+        if (!unit_as_spans) {
+            rows.pop_front(M_b);  // the unit's entries in one pop: this NEO's slots are whole units, so they never wrap
+        }
 #else
         rows.pop_front(1);  // one entry at a time: the pair may wrap around this NEO's slots
         rows.pop_front(1);
@@ -1475,12 +1583,16 @@ void kernel_main() {
     }
 #endif
 #ifdef CONV2D_SPANS
-    // A NEO whose units were all gathered as spans has waited for the dense K tiles alone: it waits for the rest of
-    // the slice before it frees it below (and dummy_unpack orders the pop after this wait, as for a NEO without a
-    // unit).
+    // A NEO whose units were all read as spans has waited for the dense K tiles alone: it waits for the rest of the
+    // slice before it frees it below (and dummy_unpack orders the pop after this wait, as for a NEO without a unit).
     if (num_units != 0 && landed < T) {
         weight.wait_front(T);
         dummy_unpack(dfb::cb_weight);
+    }
+    // A NEO without a unit as spans has not unpacked the band it waited for at the top: its pop below is ordered
+    // after that wait the same way.
+    if (num_span_units == 0) {
+        dummy_unpack(dfb::cb_band);
     }
 #endif
 #if defined(CONV2D_WMC_PADS) || defined(CONV2D_WINDOW_IN_PLACE) || defined(CONV2D_SPANS)
@@ -1512,6 +1624,9 @@ void kernel_main() {
 #endif
 #ifdef CONV2D_WINDOW_IN_PLACE
         rows.pop_front(window_ring_rows);
+#endif
+#ifdef CONV2D_SPANS
+        band.pop_front(band_entries);
 #endif
     }
 }

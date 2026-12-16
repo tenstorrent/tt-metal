@@ -503,6 +503,9 @@ GRID_CASES = {
     # PADGRID's STAIR with three passes a NEO over three channel tiles: more piece tables than the writer keeps, so
     # it works one out before every pass.
     "stair_3x3_32_96_28": (_resnet(28, 28, 32, 96, (3, 3), (1, 1), (1, 1), n=2), "Pad"),
+    # TAPS with spans in runs of three units, output rows of a tile-row and a half: a NEO's run takes one unit from
+    # the band between two units with a tile-row that crosses to the next output row, over an input of two shards.
+    "spans_4x4_16_64_26x51": (_resnet(26, 51, 16, 64, (4, 4), n=1), "Base"),
 }
 # Calls no model makes, for what the models' calls leave out of a design: (builder, design).
 SHAPE_CASES = {
@@ -543,8 +546,8 @@ SHAPE_CASES = {
     # rectangle of the grid (the wave through the pipe).
     "slots_3x3_32_256_28": (_resnet(28, 28, 32, 256, (3, 3), (1, 1), (1, 1), n=2), "Pad"),
     "slots_3x3_32_64_28": (_resnet(28, 28, 32, 64, (3, 3), (1, 1), (1, 1), n=8), "Pad"),
-    # TAPS with spans, a small folded stem: output rows of three and a half tile-rows, so units gathered as spans and
-    # units with a tile-row that crosses to the next output row, and a last tile-row of sixteen positions.
+    # TAPS with spans, a small folded stem: output rows of three and a half tile-rows, so units unpacked from the
+    # band and units with a tile-row that crosses to the next output row, and a last tile-row of sixteen positions.
     "spans_4x4_16_64_12x115": (_resnet(12, 115, 16, 64, (4, 4), n=1), "Base"),
 }
 ALL_CASES = {**CASES, **GRID_CASES, **SHAPE_CASES}
@@ -1971,6 +1974,20 @@ EXPECTED_PLANS = {
         "spans_regime": True,
         "host_upload": "",
         "in_shard_rows": 46,
+        "window_in_place": False,
+    },
+    "spans_4x4_16_64_26x51": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 3,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": True,
+        "spans_regime": True,
+        "host_upload": "",
+        "in_shard_rows": 663,
         "window_in_place": False,
     },
     "resnet50_layer1_conv2_lofi": {
