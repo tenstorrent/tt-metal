@@ -14,14 +14,11 @@ namespace sfpu {
 
 // result = lut(x) + 0.5 over the 3-entry 8-bit SFPLUT table in LReg0/1/2 (sigmoid_appx_init).
 //
-// Raw TTI rather than sfpi::lut: sfpi writes the LUT result back into LReg3, the register SFPLUT
-// reads its input from, so every row is a serial load / lut / addi / store chain plus a TTINCRWC
-// (5 slots, and the SFPU stalls on each adjacency). The hardware leaves the LUT destination free,
-// so the rows alternate their result between LReg4 and LReg5 and pipeline: each row's load and
-// store sit between the previous row's SFPLUT and its SFPADDI (4 slots per row). The two-row
-// steady state is recorded once and replayed; the stores walk dest through ADDR_MOD_6 (dest += 2,
-// programmed by sigmoid_appx_init), so no TTINCRWC per row. Same SFPLUT mode and SFPADDI immediate
-// as before; only the destination registers and the schedule change.
+// Software-pipelined raw TTI, 4 slots per row: rows alternate their LUT result between LReg4 and
+// LReg5, and each row's load and store sit between the previous row's SFPLUT and its SFPADDI. The
+// two-row steady state is recorded into the replay buffer on every call and replayed. Stores walk
+// dest through ADDR_MOD_6 (dest += 2, programmed by sigmoid_appx_init), so there is no TTINCRWC per
+// row. Requires ADDR_MOD_6 = dest + 2 and ADDR_MOD_7 = 0 on entry.
 template <int ITERATIONS = 8>
 inline void calculate_sigmoid_appx() {
     static_assert(ITERATIONS >= 4 && ITERATIONS % 2 == 0, "calculate_sigmoid_appx pipelines rows in pairs");
@@ -57,8 +54,8 @@ inline void calculate_sigmoid_appx() {
 }
 
 inline void sigmoid_appx_init() {
-    // calculate_sigmoid_appx stores through ADDR_MOD_6: dest += 2 per row, the same programming
-    // typecast and the fp32 exp use.
+    // calculate_sigmoid_appx stores through ADDR_MOD_6 and needs dest += 2 per row: the invariant hw_configure sets,
+    // programmed here again so the kernel does not depend on it. ADDR_MOD_7 must be 0.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 
     // Load the 3 fp16b LUT coefficients into LReg0-2

@@ -205,8 +205,8 @@ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void gelu_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     if constexpr (APPROXIMATION_MODE) {
-        // calculate_gelu_appx stores through ADDR_MOD_6: dest += 2 per row, the same programming
-        // typecast and the fp32 exp use.
+        // calculate_gelu_appx stores through ADDR_MOD_6 and needs dest += 2 per row: the invariant hw_configure sets,
+        // programmed here again so the kernel does not depend on it. ADDR_MOD_7 must be 0.
         addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 
         sfpi::vConstFloatPrgm0 = 0.5f;
@@ -234,13 +234,11 @@ void gelu_init() {
 // result = 0.5 * x + lut(x): 6-entry SFPLUTFP32 table in LReg0-2/4-6 and 0.5 in vConstFloatPrgm0
 // (LReg12), both loaded by gelu_init<true>.
 //
-// Raw TTI rather than sfpi::lut: sfpi already lands the LUT result in LReg7, but serialises every
-// row as load / lut / mad / store plus a TTINCRWC (5 slots, and the SFPU stalls on each
-// adjacency). Pipelined, the next row's SFPLOAD and the previous row's SFPSTORE sit between the
-// MAD and the LUT that feeds it (4 slots per row). The steady-state body is recorded once and
-// replayed; the store walks dest through ADDR_MOD_6 (dest += 2, programmed by gelu_init<true>), so
-// no TTINCRWC per row. Same LUT mode bits and the same x * LReg12 + lut MAD as before; only the
-// register roles and the schedule change.
+// Software-pipelined raw TTI, 4 slots per row: the next row's SFPLOAD and the previous row's
+// SFPSTORE sit between the MAD and the LUT that feeds it. The steady-state body is recorded into
+// the replay buffer on every call and replayed. Stores walk dest through ADDR_MOD_6 (dest += 2,
+// programmed by gelu_init<true>), so there is no TTINCRWC per row. Requires ADDR_MOD_6 = dest + 2
+// and ADDR_MOD_7 = 0 on entry.
 template <int ITERATIONS>
 inline void calculate_gelu_appx() {
     static_assert(ITERATIONS >= 2, "calculate_gelu_appx pipelines at least two rows");

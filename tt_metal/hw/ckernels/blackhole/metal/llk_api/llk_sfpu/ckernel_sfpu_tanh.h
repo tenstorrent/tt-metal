@@ -153,15 +153,11 @@ inline void calculate_tanh() {
         // Slopes in LReg0/1/2 packed hi/lo, intercepts in LReg4/5/6 -- where WH and BH keep a
         // 6-entry SFPLUTFP32 table, loaded by tanh_init. gelu_appx uses the same six registers.
         //
-        // Raw TTI rather than sfpi::lut: sfpi writes the LUT result back into LReg3, the register
-        // SFPLUTFP32 reads its input from, so every row is a serial load / lut / store chain plus
-        // a TTINCRWC (4 slots, and the SFPU stalls on each adjacency). The hardware leaves the LUT
-        // destination free, so the result goes to LReg7 and the rows pipeline: the next row's
-        // SFPLOAD and the previous row's SFPSTORE sit between a LUT and its consumer (3 slots per
-        // row). The steady-state body is recorded once and replayed; the store walks dest through
-        // ADDR_MOD_6 (dest += 2, programmed by tanh_init<true>), so no TTINCRWC per row. Same
-        // instruction and mode bits as before; only the destination register and the schedule
-        // change.
+        // Software-pipelined raw TTI, 3 slots per row: the LUT result goes to LReg7, and the next
+        // row's SFPLOAD and the previous row's SFPSTORE sit between a LUT and its consumer. The
+        // steady-state body is recorded into the replay buffer on every call and replayed. Stores
+        // walk dest through ADDR_MOD_6 (dest += 2, programmed by tanh_init<true>), so there is no
+        // TTINCRWC per row. Requires ADDR_MOD_6 = dest + 2 and ADDR_MOD_7 = 0 on entry.
         static_assert(ITERATIONS >= 2, "calculate_tanh<true> pipelines at least two rows");
         constexpr unsigned LUT_MODE = sfpi::SFPLUTFP32_MOD0_FP16_6ENTRY_TABLE1 | sfpi::SFPLUTFP32_MOD0_SGN_RETAIN;
 
@@ -241,8 +237,8 @@ inline void tanh_init() {
         // test_tanh_lut_consistency.py checks all four against the header, and holds the two
         // arch copies of this table together.
         //
-        // calculate_tanh<true> stores through ADDR_MOD_6: dest += 2 per row, the same programming
-        // typecast and the fp32 exp use.
+        // calculate_tanh<true> stores through ADDR_MOD_6 and needs dest += 2 per row: the invariant hw_configure sets,
+        // programmed here again so the kernel does not depend on it. ADDR_MOD_7 must be 0.
         addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 
         sfpi::l_reg[sfpi::LRegs::LReg0] = sfpi::vLut16ss(0.96191406f, 0.57617188f);
