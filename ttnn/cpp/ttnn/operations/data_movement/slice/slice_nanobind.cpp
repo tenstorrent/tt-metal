@@ -66,7 +66,7 @@ void bind_slice(nb::module_& mod) {
             output_tensor (ttnn.Tensor, optional): Pre-allocated output tensor. Its shape must match the slice output. Defaults to `None`.
             pad_value (float, optional): Fill value for the implicit tile padding of a TILE output. It is applied when a unit-step slice, with start indices in the last two dims that are multiples of 32, changes the size of one of the last two dims to a size that is not a multiple of 32. Defaults to `None`, which leaves the padding undefined.
             sub_core_grids (ttnn.CoreRangeSet, optional): sub core grids for the operation. Defaults to `None`.
-            runtime_rows (bool, optional): For an interleaved TILE slice with unit steps and list bounds, one program serves every row count of the input and of the slice, with each core's share set on every call. Defaults to `False`.
+            runtime_rows (bool, optional): For an interleaved TILE slice with unit steps and list bounds, one program serves every row count of the input. It also serves every row count of the slice whose output has at least as many tiles as the grid has cores; a smaller output gets one program per tile count. Each core's share is set on every call. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: the output tensor.
