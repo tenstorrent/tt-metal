@@ -550,7 +550,7 @@ def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
         mistral_large_4_hf_config,
     )
     from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, ssmax_position_terms_host
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MAX_KV_TOKENS
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MAX_SEQ_LEN
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
 
     def build_probe(runtime, state_dict):
@@ -566,12 +566,12 @@ def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
         num_layers=1,
         mesh_shape=tuple(mesh_device.shape),
         chunk_size=ML4_CHUNK,
-        max_seq_len=MAX_KV_TOKENS,
+        max_seq_len=MAX_SEQ_LEN,
         model_cfg=MistralLarge4Config,
         use_trace=True,
         is_last_rank=False,
     )
-    runtime = TtPrefillRuntime(mesh_device, mistral_large_4_hf_config(max_seq=MAX_KV_TOKENS), {}, config)
+    runtime = TtPrefillRuntime(mesh_device, mistral_large_4_hf_config(max_seq=MAX_SEQ_LEN), {}, config)
     caches = SimpleNamespace(kvpe=None, index=None)
     sp, tp = config.sp_factor, config.tp_factor
     local = ML4_CHUNK // sp
@@ -583,9 +583,9 @@ def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
             (2560, 5120),
             (31936, 32247),
             (32192, 32503),
-            (MAX_KV_TOKENS - ML4_CHUNK - 32, MAX_KV_TOKENS - 33),
+            (MAX_SEQ_LEN - ML4_CHUNK - 32, MAX_SEQ_LEN - 33),
             # A runtime call can also pad beyond the cache, even though the common runner never does.
-            (MAX_KV_TOKENS - 32, MAX_KV_TOKENS),
+            (MAX_SEQ_LEN - 32, MAX_SEQ_LEN),
             (0, 1),
         ]:
             msg = _packed_metadata_msg(mesh_device, 1, start, end)

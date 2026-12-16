@@ -14,7 +14,7 @@ trace, PCC bars and checkpoint key layout, and every one of them would apply her
 ``check_binding`` accepts the 4x4 tray-half stage with SP on axis 0 only, and only the layers of one of the two stages
 of one Galaxy (``is_galaxy_stage``): [0, 35) or [35, 72), the manifest's ``PREFILL_PP_LAYER_COUNTS``. Layer 35, the KV
 source, sits on stage 1 with all its consumers, so only the activation crosses the cut; any other split is refused. It
-validates the stage's chunk and KV window (against the measured ``MAX_KV_TOKENS`` and ``MAX_CHUNK_SIZE``).
+validates the chunk size, each slot's KV window and the aggregate KV budget per stage.
 ``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
@@ -37,7 +37,8 @@ STAGE_SP_AXIS = 0
 # The one split this model runs: stage 1 starts at layer 35, the KV source, so its KV record never crosses the cut.
 STAGE_CUT = 35
 # The KV tokens a stage holds (user slots x window) and the chunk size its 4x4 stages ran at (the manifest's).
-MAX_KV_TOKENS = 1_064_960
+MAX_SEQ_LEN = 1_064_960
+MAX_KV_TOKENS = 5 * MAX_SEQ_LEN
 MAX_CHUNK_SIZE = 2560
 
 
@@ -114,7 +115,7 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         """Reject a stage this model does not run: any mesh but the 4x4 tray-half stage with SP on axis 0 and TP on the
         ring (``STAGE_MESH_SHAPE``, ``STAGE_SP_AXIS``: the layout its weight cache is built for and measured on); any
         layers but one of the two stages of one Galaxy (``is_galaxy_stage``); a chunk or KV window the cache layout
-        cannot stripe; and more KV tokens or larger chunks than were measured (``MAX_KV_TOKENS``, ``MAX_CHUNK_SIZE``).
+        cannot stripe; or a window, aggregate KV allocation or chunk larger than measured.
         """
         from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
 
@@ -157,16 +158,18 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
                 f"{what}: max_seq_len {params.max_seq_len} is not a multiple of chunk_size {params.chunk_size}"
             )
 
-        # The traced 35+37 pipeline (scaled FP8, 2,560-token chunks) passed all 72 layers' KV checks
-        # with one 1,064,960-token slot and with two 532,480-token slots. Each slot received the same
-        # 7,680-token prompt, round-robin for two slots. Five slots at 20,480 tokens were exercised
-        # only on partial stages (layers 0–3 and 35–39) in test_ml4_prefill_chunk_traced_matches_eager.
-        # The aggregate budget excludes two full windows. No independent slot limit has been measured.
-        if self.kv_cache_slots(params) * params.max_seq_len > MAX_KV_TOKENS or params.chunk_size > MAX_CHUNK_SIZE:
+        # The traced 35+37 pipeline with scaled FP8 KV reserved five full windows and ran 408 chunks
+        # of 2,560 tokens per slot round-robin. Shorter windows can share the same aggregate budget.
+        slots = self.kv_cache_slots(params)
+        if (
+            params.max_seq_len > MAX_SEQ_LEN
+            or slots * params.max_seq_len > MAX_KV_TOKENS
+            or params.chunk_size > MAX_CHUNK_SIZE
+        ):
             raise ValueError(
-                f"{what}: {self.kv_cache_slots(params)} user slot(s) x {params.max_seq_len} tokens at "
-                f"{params.chunk_size}-token chunks: this model is measured up to {MAX_KV_TOKENS} KV tokens a stage at "
-                f"chunks up to {MAX_CHUNK_SIZE} tokens"
+                f"{what}: {slots} user slot(s) x {params.max_seq_len} tokens at {params.chunk_size}-token chunks: "
+                f"measured limits are {MAX_SEQ_LEN} tokens per slot, {MAX_KV_TOKENS} KV tokens per stage "
+                f"and {MAX_CHUNK_SIZE} tokens per chunk"
             )
 
     def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:

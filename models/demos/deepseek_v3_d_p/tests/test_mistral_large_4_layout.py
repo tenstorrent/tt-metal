@@ -96,13 +96,18 @@ def test_binding_refuses_any_stage_but_the_two_of_one_galaxy(first, count, expec
         get_adapter("mistral_large_4").check_binding(stage_params(first, count))
 
 
+def test_binding_accepts_more_shorter_slots_within_the_same_kv_budget():
+    get_adapter("mistral_large_4").check_binding(stage_params(num_users=10, max_seq_len=532_480))
+
+
 @pytest.mark.parametrize(
     "first, count, overrides",
     [
-        pytest.param(35, 37, dict(num_users=2), id="two-users-at-the-1m-window"),
+        pytest.param(35, 37, dict(num_users=6), id="six-users-at-the-1m-window"),
+        pytest.param(0, 35, dict(num_users=1, max_seq_len=1_085_440), id="oversized-single-window"),
         pytest.param(0, 35, dict(chunk_size=5120), id="chunk-larger-than-measured"),
     ],
 )
 def test_binding_refuses_more_than_was_measured(first, count, overrides, expect_error):
-    with expect_error(ValueError, "this model is measured up to 1064960 KV tokens a stage at chunks up to 2560 tokens"):
+    with expect_error(ValueError, "1064960 tokens per slot, 5324800 KV tokens per stage and 2560 tokens per chunk"):
         get_adapter("mistral_large_4").check_binding(stage_params(first, count, **overrides))

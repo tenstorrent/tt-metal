@@ -382,11 +382,13 @@ case "${MODEL}" in
   mistral_large_4)
     # All 72 layers as two 4x4 stages, one per tray half of one galaxy (the only binding the adapter accepts), bound
     # by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on mesh axis 0,
-    # 2560-token chunks, one slot, and the cut, layers [0, 35) and [35, 72) (its PREFILL_PP_LAYER_COUNTS, the only split
+    # 2560-token chunks, five slots, and the cut, layers [0, 35) and [35, 72) (its PREFILL_PP_LAYER_COUNTS, the only split
     # the adapter accepts). The golden is the adapter's prefill_trace_default, the serving
     # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/mistral_large_4_4x4.json"
+    # Both legs reserve the manifest's KV slots. The producer still sends one request by default.
+    SC1_NUM_USERS=${PREFILL_NUM_USERS:-$(manifest_env PREFILL_NUM_USERS)}
     CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
     PP_4X4_HOSTS=1
     PP_RANKS=2
@@ -422,8 +424,8 @@ case "${MODEL}" in
     # The bf16 row-major KV fallback, PREFILL_SCALED_FP8_KV_CACHE=0 (forwarded to every rank below): supported, not
     # validated. No CI leg runs it and no bars are committed; a host test keeps the switch working (the KV table
     # publishes the bf16 cache as stored, 32 x 1152 B = 36,864 B chunks: test_kv_chunk_table.py::
-    # test_mistral_large_4_table_publishes_72_kv_rows_as_stored[bf16-fallback]). When the fallback is needed, check
-    # it on demand with PREFILL_SCALED_FP8_KV_CACHE=0 on this leg. It still gates on the scaled-FP8 bars above: a
+    # test_mistral_large_4_table_publishes_72_kv_rows_as_stored[bf16-fallback]). When the fallback is needed,
+    # use PREFILL_SCALED_FP8_KV_CACHE=0 PREFILL_NUM_USERS=1 for one slot. The scaled-FP8 bars still apply. A
     # breach fails the gate, and says only that bf16 reads worse than scaled FP8 on that layer. Every layer's measured
     # PCC and NRMSE land in <run dir>/prefill_summaries/pcc/mistral_large_4/pcc_verdict/rank*.json either way.
     ;;

@@ -480,6 +480,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
         result, records = self.run_harness("mistral_large_4", config="sc1_4x4", hosts=self.SC4_HOSTS[:1])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         producer = self.one_record(records, "producer")["env"]
+        runner = self.one_record(records, "runner")["env"]
+        self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "5"))
+        self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
         self.assertEqual(producer["PREFILL_KV_ERROR_BARS"], f"{self.root}/metal/{KV_BARS}")
         self.assertEqual(producer["PREFILL_STANDALONE_CHUNKED_PCC"], "0.97")
         self.assertIn(
@@ -507,12 +510,13 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "mistral_large_4",
             config="sc1_4x4",
             hosts=self.SC4_HOSTS[:1],
-            extra_env={"PREFILL_SCALED_FP8_KV_CACHE": "0"},
+            extra_env={"PREFILL_SCALED_FP8_KV_CACHE": "0", "PREFILL_NUM_USERS": "1"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         # (the harness's ranks inherit the caller's env; tt-run's do not: the launch is what must carry it)
         launch = " ".join(self.one_record(records, "runner_launch")["args"])
         self.assertIn("export PREFILL_SCALED_FP8_KV_CACHE=0;", launch)
+        self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_NUM_USERS"], "1")
 
     def test_ml4_kv_error_bars_fail_the_gate_when_breached_unechoed_or_short(self):
         reasons = {
@@ -1301,12 +1305,14 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         runner = self.one_record(records, "runner")["env"]
         self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/mistral_large_4_4x4.json"))
+        self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "5"))
         # One stock producer process: it feeds the 1M request and drains the acks, no PCC, no KV bars.
         producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
         self.assertEqual(producer_mpi[0]["args"][producer_mpi[0]["args"].index("-np") + 1], "1")
         producer = self.one_record(records, "producer")["env"]
         self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0")
         self.assertEqual(producer["PREFILL_PRODUCER_DRAIN_ACKS"], "1")
+        self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
         self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 2560))
         self.assertTrue(producer["PREFILL_TRACE_DIR"].endswith("golden_traces/ml4-glm53-1m-text-perf"))
         self.assertNotIn("PREFILL_KV_ERROR_BARS", producer)
