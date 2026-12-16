@@ -92,7 +92,7 @@ def continuation_fill_rows(valid_seq_len, rows, host_cut):
     """Rows of the padded chunk the unbounded K/V fill writes, or None for the whole chunk.
 
     With the continuation's host fill cut (``PrefillContinuation.fill_table`` with ``valid_cols``) the columns
-    past the prompt's real blocks are the null block 0, so the chunk is filled whole: one ``paged_fill_cache``
+    past the prompt's real blocks are ``FILL_SKIP_BLOCK``, so the chunk is filled whole: one ``paged_fill_cache``
     program per bucket, where the tile-rounded valid length keyed a kernel build per new prompt length (its
     writer compiles per input height; 12B P300X2 2026-10-30: 0.8-2.1 s on the first hit of each length). The
     legacy device-sliced, batched and demo tables may hold real blocks past the prompt, so they keep the
@@ -1459,8 +1459,8 @@ def _prefill_forward_single(
     # Hybrid kv-cache groups: ``chunk_page_table`` is sliced from the full-attention group's table, but a
     # sliding layer's blocks live in its own ``page_table``; slice that at the chunk's block range (eager only).
     _own_chunk_slice = None
-    # The continuation's host fill cut nulls the columns past the chunk's real blocks (``valid_cols``), so the
-    # padded chunk is written whole: the pad rows past the prompt land in the null block 0 and the fill runs one
+    # The continuation's host fill cut marks the columns past the chunk's real blocks (``valid_cols``) as skipped, so
+    # the padded chunk is passed whole: the pad rows past the prompt are not written and the fill runs one
     # ``paged_fill_cache`` program per bucket instead of one per tile-rounded valid length (its writer compiles
     # per input height: every new prompt length past the hit cost a kernel build, ~0.8-2 s, 2026-10-30).
     _host_cut = None
@@ -1788,7 +1788,7 @@ def _prefill_forward_single(
                 # through extra page-table columns; valid_seq_len caps the fill.
                 # Extra columns pad with 0 (vLLM null block).
                 k_fill, v_fill = tt_k, tt_v
-                # The host fill cut already routes the rows past the prompt's blocks to the null block, so the
+                # The host fill cut already skips the rows past the prompt's blocks, so the
                 # padded chunk is filled whole (a fixed height per bucket; ``continuation_fill_rows``).
                 tile_end = continuation_fill_rows(valid_seq_len, int(tt_k.shape[-2]), _host_cut)
                 if tile_end is not None:
