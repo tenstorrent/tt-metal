@@ -1,38 +1,22 @@
-# Task 1954 copy (from task 1942's kit): one plain process per floor arm, serving's 2048-row ladder for the plain
-# process too, the block-table floor named for rungs 77824 and 79872 when T1954_FLOOR=1 (the base pipeline names none).
-# Blocks (T1954_BLOCKS), each one untimed clip (seed 41) then the timed seeds, the same shifted pictures in both
-# processes, so a floor-on clip has the noise and inputs of its floor-off twin:
-#   long   the kit prompt plus a tail: the full forward packs past 77824 rows -> rung 79872 (a prompt of served length)
-#   short  the kit prompt: 77722 rows -> rung 77824
-#   fine   the long prompt with 256-row steps added to the ladder -> rung 78080 (same pictures and seeds as `long`, so
-#          the pair is from the same noise; its kept picture encode is read from the stage split)
-# T1954_SEEDS empty: the warm-up job (untimed clips only).
-# Task 1942 box driver: ErosMax (v1t) first + last clips, 10 s 1344x768, every arm from the same start noise.
-# Two processes (a pipeline's task is a load-time property, job1954c.sh starts one per PROC):
-#   plain (task t2va, pictures as image/last_image, no voice):
-#     p83  8 small + 3 full, LCM: the plain cell serving sends today (h3.py TWO_PASS_ENV, f302's 15.2 s)
-#     p32  3 small + 2 full, LCM: the plain twin on the split recipe (h3.py split_recipe 3+2)
-#   voice (task ref2va, first + last pictures as anchored references plus the voice clip):
-#     v1   one pass, 8 full forwards, Euler (what a voice job runs today: lcm_job is off for ref2v)
-#     vs   3 small + 2 full, LCM, the split keys exactly as h3.py sends them with SPLIT_VOICE on; the load carries
-#          MINIMAX_H3_WARMUP_SPLIT_VOICE with the same keys and the driver calls warm_split_voice() as serving does
-#     vs2  2 small + 2 full (the 2+2 split), when asked for
-# Order: arm blocks (an arm's step schedule needs its own AdaLN rows: 117+ rows over all arms is over 128), each
-# block seed 42, 43, 44; an arm's first clip of the process is not timed. A saved clip is skipped by a resend.
-# T1954_PLAN (the timing job): one block per arm, a clip per letter, seeds 42 upward, so that a timed clip pays the
-# input encodes a new request pays (the pipeline keeps the encodes of inputs it has seen):
-#   w  the job's own picture and voice, not timed (the first two clips of a process)
-#   a  first and last pictures and a voice this process has not seen
-#   b  new pictures, the job's voice again from a new file with the same bytes (how serving stores the voice a
-#      stream repeats on every clip)
-#   r  the inputs of the clip before again
+# Task 1954 box driver: ErosMax fast (v1t) plain first + last clips, 10 s 1344x768, 3 small + learned upscale + 2 full
+# forwards under LCM, serving's 2048-row ladder, the long prompt (the full forward lands on rung 79872). One process.
+# T1954_MODE:
+#   prof  2 untimed clips, then seeds 42-44 with host timers around the pipeline's steps (prof-s<seed>.json), then two
+#         clips under a stack sampler (samp-s<seed>.json). The staged tree is not changed. Also the warm-up of the box.
+#   ab    the noise-draw cut against the draw in line, both in this process on the same inputs and noise. Order from
+#         fasth3_ab.plan(): round 1 inline then early, round 2 early then inline (the second block of a round repeats
+#         the first block's pictures, so its picture encode is a kept one: each arm has one block of each kind).
+#         The arm `inline` makes lcm_step draw its noise after the read-back, as the tree did before the cut.
+# Rows: rows.jsonl (row: load | clip | cut | done | failed); a clip row is a fasth3_ab.py record.
 import hashlib
+import inspect
 import json
 import os
-import shutil
 import signal
 import socket
 import subprocess
+import sys
+import threading
 import time
 import traceback
 from glob import glob
@@ -40,51 +24,39 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import ttnn  # noqa: F401
+import torch
+import ttnn
 from loguru import logger
 from PIL import Image, ImageChops
 
-from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pme
-from models.tt_dit.pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference, decode_reference_audio
-from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
-from models.tt_dit.utils.test import ring_params
-from models.tt_dit.utils.video import Audio, export_video_audio_yuv
+sys.path.insert(0, str(Path(__file__).parent))
+import fasth3_ab  # noqa: E402
+
+from models.tt_dit.models.transformers.minimax_h3 import transformer_minimax_h3 as tmod  # noqa: E402
+from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3 as pme  # noqa: E402
+from models.tt_dit.pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler  # noqa: E402
+from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir  # noqa: E402
+from models.tt_dit.utils.test import ring_params  # noqa: E402
+from models.tt_dit.utils.video import Audio, export_video_audio_yuv  # noqa: E402
 
 ROOT = Path(os.environ["T1954_ROOT"])
 IN = Path(os.environ["T1954_IN"])
-VOICE = Path(os.environ.get("T1954_VOICE") or "/nonexistent")
-PROC = os.environ.get("T1954_PROC", "plain")  # plain | voice
+MODE = os.environ.get("T1954_MODE", "prof")  # T1954_DRIVER_MODES: prof | ab
 DEADLINE = float(os.environ.get("T1954_DEADLINE") or 0)
-SEEDS = [int(s) for s in os.environ.get("T1954_SEEDS", "42,43,44").split(",") if s]
-ARMS_ON = os.environ.get("T1954_ARMS", "p32").split(",")
-PLAN = [p for p in os.environ.get("T1954_PLAN", "").split(",") if p]
+FIRST_S = float(os.environ.get("T1954_FIRST_S") or 60)
+SEEDS = (42, 43, 44)
 FRAMES, H, W = 243, 768, 1344
-
+STEPS = [3, 2]
 K = "MINIMAX_H3_"
-# arm: (num_inference_steps, per-request keys); a key an arm does not name is removed before its clip.
-SPLIT = {K + "SAMPLER": "lcm", K + "LOWRES_SCALE": "2/3", K + "LOWRES_UPSCALE": "learned", K + "REFINE_STEPS": "2"}
-ARMS = {
-    "p83": (
-        9,
-        {
-            K + "PROMPT_KEYFRAMES": "1",
-            K + "SAMPLER": "lcm",
-            K + "LOWRES_SCALE": "2/3",
-            K + "LOWRES_UPSCALE": "learned",
-            K + "LOWRES_STEPS": "8",
-            K + "REFINE_STEPS": "3",
-        },
-    ),
-    "p32": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
-    "v1": (9, {K + "PROMPT_KEYFRAMES": "1"}),
-    "vs": (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"}),
-    "vs2": (3, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "2"}),
+ENV = {
+    K + "PROMPT_KEYFRAMES": "1",
+    K + "SAMPLER": "lcm",
+    K + "LOWRES_SCALE": "2/3",
+    K + "LOWRES_UPSCALE": "learned",
+    K + "REFINE_STEPS": "2",
+    K + "LOWRES_STEPS": "3",
 }
-# vs8: the keys of vs in a process whose voice encoder was built with its time split (MINIMAX_H3_AUDIO_T_SHARD=1, a
-# load-time key, so job1954c.sh gives the arm a process of its own; vs runs with the key at 0, as serving pins it).
-ARMS["vs8"] = ARMS["vs"]
-QSH = os.environ.get("QUIET_SH")  # a timing job on a broker box (send.sh with BROKER_BOX_QUIET=1): the gate, then marks
-ARM_KEYS = sorted({k for _, env in ARMS.values() for k in env})
+QSH = os.environ.get("QUIET_SH")  # send.sh with BROKER_BOX_QUIET=1: the gate, then marks around each timed clip
 KEEP = (
     "packed sequence",
     "low-res first stage",
@@ -93,22 +65,20 @@ KEEP = (
     "denoise breakdown",
     "sampler:",
     "adaLN tables",
-    "text-only prompt",
-    "keyframe",
-    "prompt encode",
-    "presentation tokens",
     "program cache misses",
     "is ignored",
-    "decod",
     "does not run",
-    "audio",
-    "voice",
-    "reference",
-    "encode",
-    "trace",
-    "(dispatch)",
-    "blend",
-    "VAE decode profile",
+)
+KEYS_AT = (0, 8, 24, 120, 242)
+TAIL = (
+    " The room behind her stays exactly as it is: the shelf with plush toys and figurines keeps every item in place,"
+    " the string lights glow steadily without flickering, the posters on the wall stay sharp and readable, and the"
+    " pastel bedding and pillows do not move. Her hair falls naturally over her shoulders and sways only slightly as"
+    " she moves; individual strands stay crisp. Her oversized hoodie keeps its soft fabric texture and its folds"
+    " follow her arms. Her face keeps the same features throughout: the same eyes, the same smile, natural skin"
+    " texture with soft indoor lighting from the monitor in front of her and warm light from the lamps behind."
+    " The camera does not move, zoom or refocus. Colors stay constant from the first frame to the last, with no"
+    " brightness shifts, no added saturation and no flashes. Motion is smooth and natural at normal speed."
 )
 
 
@@ -116,7 +86,7 @@ def _append(row):
     row = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **row}
     with open(ROOT / "rows.jsonl", "a") as f:
         f.write(json.dumps(row) + "\n")
-    logger.info("T1954 ROW " + json.dumps(row)[:1500])
+    logger.info("T1954 ROW " + json.dumps(row)[:1200])
 
 
 def _sha(x):
@@ -130,138 +100,201 @@ def _host():
             clk.append(int(Path(p).read_text().split()[0]))
         except (OSError, ValueError, IndexError):
             pass
-    mem = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines() if ":" in line)
-    return {
-        "load1": round(os.getloadavg()[0], 2),
-        "aiclk": [min(clk), max(clk)] if clk else None,
-        "mem_avail_gb": round(int(mem["MemAvailable"].split()[0]) / 2**20, 1),
-    }
+    return {**fasth3_ab.host_state(), "aiclk": [min(clk), max(clk)] if clk else None}
 
 
 def _serve_ladder(pipeline):
     # what serving does after its load: 2048-row steps between the tree's buckets (untraced denoise only)
+    ladder, step = pipeline.bucket_ladder, 2048
+    assert pipeline.bucket_denoise and not pipeline.trace_denoise and not pipeline.dynamic_length, "not serving's form"
+    assert not step % (pipeline.sp_factor * 32)
+    top = min(131072, ladder[-1])
+    pipeline.bucket_ladder = tuple(sorted(set(ladder) | set(range(step * -(-ladder[0] // step), top + 1, step))))
+    return list(pipeline.bucket_ladder)
+
+
+# ---- host timers (prof) ----------------------------------------------------------------------------------------
+EVENTS, T0, MISSING = [], [0.0], []
+
+
+def _timed(name, call, floor=0.0):
+    def run(*a, **k):
+        t = time.perf_counter()
+        try:
+            return call(*a, **k)
+        finally:
+            d = time.perf_counter() - t
+            if d >= floor:
+                EVENTS.append((name, round(t - T0[0], 5), round(d, 5), threading.current_thread().name[:12]))
+
+    return run
+
+
+def _wrap(owner, attr, floor=0.0):
+    """Times owner.attr (a module's function or a class's method, static method or other descriptor)."""
+    name = f"{getattr(owner, '__name__', owner)}.{attr}".split(".", 1)[-1] if inspect.ismodule(owner) else attr
     try:
-        ladder, sp = pipeline.bucket_ladder, pipeline.sp_factor
-        step = 2048
-        if (
-            pipeline.bucket_denoise
-            and not pipeline.trace_denoise
-            and not pipeline.dynamic_length
-            and not step % (sp * 32)
-        ):
-            top = min(131072, ladder[-1])
-            pipeline.bucket_ladder = tuple(
-                sorted(set(ladder) | set(range(step * -(-ladder[0] // step), top + 1, step)))
-            )
-        return list(pipeline.bucket_ladder)
-    except AttributeError as exc:
-        logger.warning(f"t1954: the tree's ladder is kept ({exc})")
-        return None
+        raw = inspect.getattr_static(owner, attr)
+    except AttributeError:
+        MISSING.append(f"{getattr(owner, '__name__', owner)}.{attr}")
+        return
+    if inspect.ismodule(owner):
+        setattr(owner, attr, _timed(name, raw, floor))
+    elif isinstance(raw, staticmethod):
+        setattr(owner, attr, staticmethod(_timed(name, raw.__func__, floor)))
+    elif isinstance(raw, classmethod):
+        MISSING.append(f"{owner.__name__}.{attr} (class method)")
+    else:
+
+        def method(self, *a, **k):
+            return _timed(name, raw.__get__(self, type(self)), floor)(*a, **k)
+
+        setattr(owner, attr, method)
 
 
-def _refs(pictures, voice):
-    refs = [MiniMaxH3Reference(image=p, anchor=a) for p, a in zip(pictures, ("first", "last"))]
-    wave, rate = voice
-    refs.append(MiniMaxH3Reference(audio=wave, sample_rate=rate))
-    return refs
+def _install_timers(pipeline):
+    P = pme.MiniMaxH3Pipeline
+    for attr in (
+        "_denoise",
+        "_denoise_lowres",
+        "_denoise_refine",
+        "_lowres_stage",
+        "_learned_upscale",
+        "_refine_noise",
+        "_before_denoise",
+        "_condition_video_buffer",
+        "_device_metadata",
+        "_pad_host_rows",
+    ):
+        _wrap(P, attr)
+    for attr in ("local_device_to_torch", "build_packed_sequence", "lowres_noise_rows", "lowres_handoff_rows"):
+        _wrap(pme, attr)
+    _wrap(pme, "draw_request_latents")
+    for cls in [c for c in vars(tmod).values() if inspect.isclass(c) and "block_stack" in vars(c)]:
+        for attr in ("forward", "prologue", "block_stack", "epilogue", "prepare_static_sources"):
+            _wrap(cls, attr)
+    for attr in ("lcm_step", "scale_noise"):
+        _wrap(MiniMaxH3Scheduler, attr)
+    held = getattr(pipeline, "_tt_video", None)
+    if held is not None:
+        _wrap(type(held), "update")
+    else:
+        MISSING.append("pipeline._tt_video")
+    _wrap(torch, "randn", 0.001)
+    for attr in ("synchronize_device", "to_torch", "from_torch"):
+        _wrap(ttnn, attr, 0.0005)
+    # the timers' own cost, a bucket of its own: one timed no-op call
+    noop = _timed("noop", lambda: None)
+    t = time.perf_counter()
+    for _ in range(20000):
+        noop()
+    per_call = (time.perf_counter() - t) / 20000
+    del EVENTS[:]
+    return per_call
 
 
-def _clip(pipeline, prompt, pictures, voice, arm, seed, timed):
-    steps, env = ARMS[arm]
-    for k in ARM_KEYS:
-        os.environ.pop(k, None)
-    os.environ.update(env)
-    lines = []
-    t0 = time.perf_counter()
+class _Sampler(threading.Thread):
+    """The main thread's stack every 2 ms; a sample carries the time since the one before (a call that holds the GIL
+    delays the sample, and its time goes to the stack seen right after it)."""
+
+    def __init__(self, tid):
+        super().__init__(name="t1954-sampler", daemon=True)
+        self.tid, self.halt, self.stacks, self.samples = tid, threading.Event(), {}, []
+
+    def run(self):
+        last = time.perf_counter()
+        while not self.halt.is_set():
+            time.sleep(0.002)
+            now, f, stack = time.perf_counter(), sys._current_frames().get(self.tid), []
+            while f is not None and len(stack) < 40:
+                co = f.f_code
+                stack.append(f"{co.co_filename.rsplit('/', 1)[-1]}:{co.co_name}:{f.f_lineno}")
+                if co.co_name == "__call__" and co.co_filename.endswith("pipeline_minimax_h3.py"):
+                    break
+                f = f.f_back
+            key = self.stacks.setdefault(tuple(stack), len(self.stacks))
+            self.samples.append((round(last - T0[0], 4), round(now - last, 4), key))
+            last = now
+
+
+# ---- clips -----------------------------------------------------------------------------------------------------
+def _clip(pipeline, prompt, pictures, seed):
+    os.environ.update(ENV)
+    lines, sections, opened, step_end = [], {}, {}, []
 
     def sink(message):
         text = message.record["message"]
-        if len(lines) < 80 and any(k in text for k in KEEP):
-            lines.append([round(time.perf_counter() - t0, 3), text[:300]])
+        if len(lines) < 80 and (fasth3_ab.keep(text) or any(k in text for k in KEEP)):
+            lines.append(text[:300])
 
-    sections, opened, step_end = {}, {}, []
-
-    def on_event(ev):  # the pipeline's sections and step ends, for fasth3_ab.py's split
+    def on_event(ev):
         now, kind = time.perf_counter(), type(ev).__name__
         if kind == "SectionStart":
             opened[ev.name] = now
+            EVENTS.append((f"section:{ev.name}:start", round(now - T0[0], 5), 0.0, "main"))
         elif kind == "SectionEnd":
             sections[ev.name] = round(sections.get(ev.name, 0.0) + now - opened.pop(ev.name, now), 3)
+            EVENTS.append((f"section:{ev.name}:end", round(now - T0[0], 5), 0.0, "main"))
         elif kind == "DenoiseStep":
             step_end.append(round(now - opened.get("denoising", now), 3))
+            EVENTS.append(("step:end", round(now - T0[0], 5), 0.0, "main"))
 
-    kw = dict(seed=seed, num_inference_steps=steps, num_frames=FRAMES, height=H, width=W, on_event=on_event)
-    if PROC == "plain":
-        kw.update(image=pictures[0], last_image=pictures[1])
-    else:
-        kw.update(references=_refs(pictures, voice))
     before = _host()
     handle = logger.add(sink, level="INFO")
+    del EVENTS[:]
     try:
-        t0 = time.perf_counter()
-        result = pipeline(prompt, **kw)
+        T0[0] = t0 = time.perf_counter()
+        result = pipeline(
+            prompt,
+            seed=seed,
+            num_inference_steps=4,
+            num_frames=FRAMES,
+            height=H,
+            width=W,
+            on_event=on_event,
+            image=pictures[0],
+            last_image=pictures[1],
+        )
         wall = time.perf_counter() - t0
     finally:
         logger.remove(handle)
-    after = _host()
     frames = np.asarray(result.video)
+    audio = result.audio[0]
+    audio = audio.detach().cpu().float().numpy() if hasattr(audio, "detach") else np.asarray(audio, dtype=np.float32)
     seq = getattr(pipeline, "last_seq_len", None)
     row = {
-        "arm": arm,
+        "row": "clip",
         "seed": seed,
-        "timed": timed,
-        "steps": steps,
-        "proc": PROC,
-        "env": {k: os.environ[k] for k in ARM_KEYS if k in os.environ},
         "wall_s": round(wall, 3),
         "sections_s": sections,
         "step_end_s": step_end,
-        "pid": os.getpid(),
-        "frames": list(frames.shape),
-        "dtype": str(frames.dtype),
+        "stage_steps": STEPS,
         "sha": _sha(frames),
+        "audio_sha": _sha(audio),
         "seq": [int(seq.logical), int(seq.padded)] if seq is not None else None,
         "misses": dict(getattr(pipeline, "last_program_cache_misses", {}) or {}),
         "before": before,
-        "after": after,
-        "lines": lines,
+        "log": lines,
+        **_host(),
     }
-    return frames, result, row
+    return frames, audio, result, row
 
 
-def _export(result, arm, seed):
-    """The clip with its sound as an mp4 (timed apart: the stage split's export), and the waveform as .npy."""
-    audio = getattr(result, "audio", None)
-    if audio is None:
-        return {"export_s": None, "audio": None}
-    a = audio[0]
-    a = a.detach().cpu().float().numpy() if hasattr(a, "detach") else np.asarray(a, dtype=np.float32)
-    rate = int(result.sampling_rate)
-    np.save(ROOT / f"audio-{arm}-s{seed}.npy", a)
-    t1 = time.perf_counter()
-    part = ROOT / f"clip-{arm}-s{seed}.part.mp4"
+def _export(result, frames, audio, tag):
+    np.save(ROOT / f"ykeys-{tag}.npy", np.ascontiguousarray(frames[list(KEYS_AT), :H, :]))
+    np.save(ROOT / f"audio-{tag}.npy", audio)
+    part = ROOT / f"clip-{tag}.part.mp4"
     export_video_audio_yuv(
-        np.ascontiguousarray(np.asarray(result.video)),
+        np.ascontiguousarray(frames),
         str(part),
         fps=24,
-        audio=Audio(waveform=audio[0], sampling_rate=rate),
+        audio=Audio(waveform=result.audio[0], sampling_rate=int(result.sampling_rate)),
     )
-    part.rename(ROOT / f"clip-{arm}-s{seed}.mp4")
-    return {"export_s": round(time.perf_counter() - t1, 2), "audio": {"shape": list(a.shape), "rate": rate}}
+    part.rename(ROOT / f"clip-{tag}.mp4")
 
 
-def _new_inputs(picture, voice, n):
-    """Inputs no kept encode of this process matches: the picture shifted (first and last differ), the voice rolled
-    (same length, so the same sequence length and warmed traces)."""
-    pictures = (ImageChops.offset(picture, 16 * n, 0), ImageChops.offset(picture, 16 * n + 8, 0))
-    return pictures, voice and (voice[0].roll(16000 * n, -1), voice[1])
-
-
-def _stored_again(i):
-    """The job's voice as serving stores a repeated voice: a new file with the same bytes, decoded again."""
-    copy = ROOT / f"voice-{i}{VOICE.suffix}"
-    shutil.copyfile(VOICE, copy)
-    return decode_reference_audio(str(copy))
+def _pictures(picture, n):
+    return ImageChops.offset(picture, 16 * n, 0), ImageChops.offset(picture, 16 * n + 8, 0)
 
 
 def _quiet(*args):
@@ -269,60 +302,90 @@ def _quiet(*args):
         subprocess.run(["bash", QSH, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-FLOOR = os.environ.get("T1954_FLOOR") == "1"
-FLOOR_RUNGS = (77824, 79872)
-BLOCKS = [b for b in os.environ.get("T1954_BLOCKS", "long,short").split(",") if b]
-FIRST_S = float(os.environ.get("T1954_FIRST_S") or 60)
-BLOCK_IX = {"long": 0, "short": 1, "fine": 0}  # fine reads long's pictures: the same noise, another rung
-KEYS_AT = (0, 8, 24, 120, 242)
-TAIL = (
-    " The room behind her stays exactly as it is: the shelf with plush toys and figurines keeps every item in place,"
-    " the string lights glow steadily without flickering, the posters on the wall stay sharp and readable, and the"
-    " pastel bedding and pillows do not move. Her hair falls naturally over her shoulders and sways only slightly as"
-    " she moves; individual strands stay crisp. Her oversized hoodie keeps its soft fabric texture and its folds"
-    " follow her arms. Her face keeps the same features throughout: the same eyes, the same smile, natural skin"
-    " texture with soft indoor lighting from the monitor in front of her and warm light from the lamps behind."
-    " The camera does not move, zoom or refocus. Colors stay constant from the first frame to the last, with no"
-    " brightness shifts, no added saturation and no flashes. Motion is smooth and natural at normal speed."
-)
-if FLOOR:
-    # the base pipeline names no floor rungs; this process names the two rungs under test before the build reads them
-    pme.MiniMaxH3Pipeline._table_floor_rungs = lambda self: FLOOR_RUNGS
-
-
 def _left():
     return DEADLINE - time.time() if DEADLINE else 1e9
 
 
-def _block(pipeline, label, prompt, picture, state):
-    bi, done = BLOCK_IX[label], 0
-    for i, (seed, timed) in enumerate([(41, False)] + [(s, True) for s in SEEDS]):
-        need = 25 if i else (FIRST_S if state["first"] else 45)
-        why = "stop file" if (ROOT / "stop").exists() else ("deadline" if _left() < need else "")
-        if why:
-            _append({"kind": "cut", "block": label, "why": why, "left_s": round(_left(), 1), "timed": done})
-            return False
-        shift = 10 * bi + (seed - 41)
-        pictures, _ = _new_inputs(picture, None, shift)
-        if timed and not state["gated"]:
+def _stop(first, done):
+    need = FIRST_S if first else 25
+    why = "stop file" if (ROOT / "stop").exists() else ("deadline" if _left() < need else "")
+    if why:
+        _append({"row": "cut", "why": why, "left_s": round(_left(), 1), "clips": done})
+    return bool(why)
+
+
+# ---- the cut's arms (ab) ---------------------------------------------------------------------------------------
+LATE = object()
+RAW = {}
+
+
+def _arm(name):
+    """inline: lcm_noise hands the pipeline a marker and lcm_step then draws after the read-back (the tree before the
+    cut). early: the tree as it is."""
+    S = MiniMaxH3Scheduler
+    if not RAW:
+        RAW.update(lcm_noise=S.lcm_noise, lcm_step=S.lcm_step)
+    if name == "early":
+        S.lcm_noise, S.lcm_step = RAW["lcm_noise"], RAW["lcm_step"]
+        return
+
+    def lcm_step(self, i, sample, model_output, generator=None, noise=None):
+        return RAW["lcm_step"](self, i, sample, model_output, generator, None if noise is LATE else noise)
+
+    S.lcm_noise, S.lcm_step = (lambda self, i, sample, generator: LATE), lcm_step
+
+
+def _run_ab(pipeline, prompt, picture):
+    assert hasattr(MiniMaxH3Scheduler, "lcm_noise"), "the tree has no noise-draw cut: nothing to compare"
+    arms = {"inline": STEPS, "early": STEPS}
+    order = [dict(c, round=1) for c in fasth3_ab.plan(arms, SEEDS)]
+    order += [dict(c, round=2) for c in fasth3_ab.plan(dict(reversed(arms.items())), SEEDS)[1:]]
+    gated = False
+    for n, clip in enumerate(order):
+        if _stop(n == 0, n):
+            return
+        timed = clip["kind"] == "timed"
+        # a timed clip's pictures are its round's and seed's; an untimed clip has pictures of its own
+        shift = 10 * clip["round"] + clip["seed"] - 41 if timed else 100 + n
+        _arm(clip["arm"])
+        if timed and not gated:
             _quiet("gate")
-            state["gated"] = True
+            gated = True
         if timed:
             _quiet("mark", "start")
-        frames, result, row = _clip(pipeline, prompt, pictures, None, "p32", seed, timed)
+        frames, audio, result, row = _clip(pipeline, prompt, _pictures(picture, shift), clip["seed"])
         if timed:
             _quiet("mark", "end")
-        state["first"] = False
-        row = {"kind": "clip", "block": label, "floor": FLOOR, "shift": shift, "prompt_chars": len(prompt), **row}
+        _append({**row, **clip, "shift": shift, "n": n})
         if timed:
-            keys = np.ascontiguousarray(np.asarray(frames)[list(KEYS_AT), :H, :])
-            np.save(ROOT / f"ykeys-{label}-s{seed}.npy", keys)
-            row.update(_export(result, label, seed))
-            done += 1
-        _append(row)
-        del frames, result
-    (ROOT / f"block-{label}.done").write_text(str(done))
-    return True
+            _export(result, frames, audio, f"{clip['arm']}-r{clip['round']}-s{clip['seed']}")
+        del frames, audio, result
+    _arm("early")
+
+
+def _run_prof(pipeline, prompt, picture):
+    order = [("warm", 41, 100), ("warm", 41, 101)] + [("timers", s, s - 41) for s in SEEDS]
+    order += [("sampler", 42, 21), ("sampler", 43, 22)]
+    per_call = None
+    for n, (kind, seed, shift) in enumerate(order):
+        if _stop(n == 0, n):
+            return
+        if kind == "timers" and per_call is None:
+            per_call = _install_timers(pipeline)
+            _append({"row": "timers", "per_call_s": per_call, "missing": MISSING})
+        sampler = _Sampler(threading.main_thread().ident) if kind == "sampler" else None
+        if sampler:
+            sampler.start()
+        frames, audio, result, row = _clip(pipeline, prompt, _pictures(picture, shift), seed)
+        if sampler:
+            sampler.halt.set()
+            sampler.join()
+            stacks = [list(s) for s, _ in sorted(sampler.stacks.items(), key=lambda kv: kv[1])]
+            (ROOT / f"samp-{n}-s{seed}.json").write_text(json.dumps({"stacks": stacks, "samples": sampler.samples}))
+        if kind != "warm":
+            (ROOT / f"prof-{n}-{kind}-s{seed}.json").write_text(json.dumps({"events": list(EVENTS), "row": row}))
+        _append({**row, "arm": kind, "kind": "warm" if kind == "warm" else "timed", "shift": shift, "n": n})
+        del frames, audio, result
 
 
 def _run(mesh_device):
@@ -334,39 +397,24 @@ def _run(mesh_device):
     )
     pipeline._prepare_transformer()
     ladder = _serve_ladder(pipeline)
-    prompt = (IN / "prompt.txt").read_text().strip()
+    prompt = (IN / "prompt.txt").read_text().strip() + TAIL
     picture = Image.open(IN / "home.png").convert("RGB")
     assert picture.size == (W, H), picture.size
     _append(
         {
-            "kind": "load",
-            "floor": FLOOR,
-            "floor_rungs": list(pipeline._table_floor_rungs()),
-            "floor_rows": sorted(pipeline._table_floor_rows()),
-            "ladder_near": [r for r in (ladder or pipeline.bucket_ladder) if 75000 <= r <= 84000],
-            "ladder_len": len(pipeline.bucket_ladder),
+            "row": "load",
+            "mode": MODE,
+            "ladder_near": [r for r in ladder if 75000 <= r <= 84000],
+            "ladder_len": len(ladder),
             "load_s": round(time.perf_counter() - t0, 2),
             "host": socket.gethostname(),
-            "blocks": BLOCKS,
-            "seeds": SEEDS,
+            "torch_threads": torch.get_num_threads(),
             **_host(),
         }
     )
-    state = {"first": True, "gated": False}
-    for label in BLOCKS:
-        text = prompt if label == "short" else prompt + TAIL
-        if label == "fine":
-            pipeline.bucket_ladder = tuple(sorted(set(pipeline.bucket_ladder) | set(range(77824, 79873, 256))))
-        try:
-            if not _block(pipeline, label, text, picture, state):
-                break
-        except Exception:
-            if label != "fine":
-                raise
-            _append({"kind": "block-failed", "block": label, "error": traceback.format_exc()[-1500:]})
-            break
+    {"prof": _run_prof, "ab": _run_ab}[MODE](pipeline, prompt, picture)
     (ROOT / "done").touch()
-    _append({"kind": "done", "total_s": round(time.perf_counter() - t0, 2), **_host()})
+    _append({"row": "done", "total_s": round(time.perf_counter() - t0, 2), **_host()})
 
 
 _MESHES = [
@@ -380,7 +428,7 @@ def test_t1954(mesh_device):
     try:
         _run(mesh_device)
     except Exception:
-        _append({"kind": "failed", "error": traceback.format_exc()[-1500:]})
+        _append({"row": "failed", "error": traceback.format_exc()[-1500:]})
         logger.error("T1954 FAILED\n" + traceback.format_exc()[-3000:])
         (ROOT / "failed").touch()
         raise
