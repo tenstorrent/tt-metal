@@ -10,11 +10,12 @@ Q=/home/smarton/fasth3/data/t2011; D=$Q/job; TTP=/home/smarton/fasth3/tt-metal/t
 DUE=${T2011_DUE:-16:00}
 CHAIN_SSH=; CHAIN_BOX=blx04; CHAIN_TASK=2011; CHAIN_LOG=$Q/chain.log
 CHAIN_SUBMIT_WAIT=30; CHAIN_SUBMIT_TRIES=600
-REASON="the guest lanes f202 and f201 and the broker lane yyz2-c21u08 do not answer (route down, 13:37-13:41 PST 12-16); rows promised in chat for $DUE PST"
+REASON="the voice form's weights and cache (ref2va_bf16) are only on blx04: yyz2-c21u08 and f201 hold fl2va_bf16 only, f201 is held by a live stream and /mnt/raid on yyz2-c21u08 is near its 200 G floor (checked 15:18 PST 12-16); rows promised in chat for $DUE PST"
 export FASTH3_BLX04_DUE=$DUE FASTH3_BLX04_TASK=2011 FASTH3_BLX04_REASON="$REASON"
 mkdir -p $D $Q/out
 cp -f $S/blx04-submit.sh $S/job2011.sh $S/env2011.yaml $S/drive2011.py $D/
 rm -f $Q/chain-$STAGE.done
+echo $$ > $Q/chain-$STAGE.pid
 CHAIN_STATE=$Q/$STAGE.state
 for t in 1 2 3 4; do
   [ -e $Q/out/done-$STAGE ] && break

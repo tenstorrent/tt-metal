@@ -10,9 +10,18 @@ The sparse arms share tau 1.25, the tree's 64-token blocks, pooled term and sink
 environment before each request (the pipeline reads them per request). The dense edge blocks of N and NE are kept by a
 wrapper of the pipeline's _before_step, the one source of that override: it is valid only on an untraced denoise.
 
-Per pass the driver records a table of 6 forwards by n blocks from what the attention modules ran ('S' sparse, 'D'
-dense, '.' not called), the sigmas, the times of the stages and forwards, and on the first pass of M234 and N the block
-masks of a few layers. Each arm's first pass is dropped for seconds; the kept clip of a seed is the pass after it.
+One full render per cell (arm, seed), and no other pipeline call: no warm-up pass, no dense reference pass, no repeat
+for seconds (ltx-rt-mac's correction a2bee89b2f220e1c). renders.jsonl in the out folder counts every full render (one
+that returned or raised); a render is refused at 5 in the pilot stage and at 11 in all. A render stopped by the job's
+limit is a 'partial' row and is not counted.
+
+Per render the driver records a table of 6 forwards by n blocks from what the attention modules ran ('S' sparse, 'D'
+dense, 'm' both, '.' not called), the calls per block, the sigmas and the times of the stages and forwards. A render is
+accepted only when the whole table equals the arm's expected one on 49 blocks, the noise is the hooked draw and, where
+a dense row of the seed exists, the same as its noise: else the arm is 'prerequisite missing', its frames stay, and
+the job stops (no further render until someone has looked). The masks of a few layers are read inside the one render
+of M234 and N on seed 42, on every sparse forward but the last, which stays a clean one; the row marks the forwards
+with reads, the first call of the process and the first sparse call of the process (cold parts).
 """
 import functools
 import hashlib
@@ -20,6 +29,7 @@ import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 from glob import glob
@@ -36,6 +46,7 @@ import ttnn  # noqa: E402
 from models.tt_dit.models.transformers.minimax_h3 import attention_minimax_h3 as am  # noqa: E402
 from models.tt_dit.models.transformers.minimax_h3 import sol_prepass as sp  # noqa: E402
 
+d._sha = lambda t: hashlib.sha256(t.detach().contiguous().numpy().tobytes()).hexdigest()  # whole noise hashes
 logger = d.logger
 pf = d.pf
 STAGE = os.environ["T2011_STAGE"]
@@ -52,11 +63,17 @@ SOL_KEYS = ("H3_SOL_ATTN", "H3_SOL_TAU", "H3_SOL_DENSE_STEPS", "H3_SOL_DENSE_LAY
             "H3_SOL_PRESET")
 MASK_ARMS = ("M234", "N")
 MASK_CAP_S, MASK_HARD_S = 40.0, 70.0
+PILOT_CAP, TOTAL_CAP, N_BLOCKS = 5, 11, 49
 CELLS = [(c.split(":")[0], [int(s) for s in c.split(":")[1].split(",")]) for c in os.environ["T2011_CELLS"].split()]
 assert all(a in ARMS for a, _ in CELLS), CELLS
+ENV_KEYS = ("TT_METAL_HOME", "LD_LIBRARY_PATH", "PYTHONPATH", "TT_DIT_CACHE_DIR", "MINIMAX_H3_MODEL_PATH",
+            "MINIMAX_H3_FLASH_PATH", "MINIMAX_H3_DYNAMIC_LENGTH", "LTX_TRACED", "MINIMAX_H3_WARMUP_SKIP_DECODE_WARM",
+            "MINIMAX_H3_LOWRES_STEPS", "TT_METAL_OPERATION_TIMEOUT_SECONDS", "HF_HUB_OFFLINE", "T1808_ARMS", "T1808_TASK",
+            "T1808_FLASH", "T1808_IN_VOICE", "T1808_IN_PICS", "T1808_BUILD", "T1808_SHA", "T1808_ROOT", "T1808_DEADLINE",
+            "T2011_CELLS", "T2011_STAGE", "T2011_LOAD_SOL")
 LINES = ("packed sequence", "condition rows", "attention:", "denoise breakdown", "sampler:", "adaLN", "program cache",
          "device (dispatch)", "blend")
-CUR = {"edges": False, "fwd": None, "block": None, "calls": {}, "sparse": set(), "idx": {}, "n": None, "tdense": {},
+CUR = {"edges": False, "fwd": None, "block": None, "calls": {}, "sparse": {}, "idx": {}, "n": None, "tdense": {},
        "mask": None, "notes": []}
 
 
@@ -101,7 +118,8 @@ def _forward(self, *a, **k):
 def _sol_attention(self, *a, **k):
     i = CUR["idx"].get(id(self))
     if i is not None and CUR["fwd"] is not None:
-        CUR["sparse"].add((CUR["fwd"], i))
+        key = (CUR["fwd"], i)
+        CUR["sparse"][key] = CUR["sparse"].get(key, 0) + 1
         CUR["block"] = i
     return _attn_sol(self, *a, **k)
 
@@ -129,7 +147,7 @@ def _want(m, f, b):
 def _read_mask(pre, mask, m):
     f, b = CUR["fwd"], CUR["block"]
     m["calls"].append([f, b])
-    if f is None or b is None or not _want(m, f, b):
+    if f is None or b is None or f == m["clean"] or not _want(m, f, b):
         return
     t = time.time()
     geo = pre.geo
@@ -179,7 +197,9 @@ def _shares(m, sink):
     for r, mp in zip(m["rows"], m["maps"]):
         kept = mp.astype(np.float64) * qv[:, :, None] * kv[None, None, :]
         total = kept.sum()
-        row = dict(r, density_real=round(float(total / max(1.0, heads * qv.sum() * kv.sum())), 5))
+        row = dict(r, density_real=round(float(total / max(1.0, heads * qv.sum() * kv.sum())), 5),
+                   share_padding=round(float(1.0 - total / max(1.0, float(mp.sum(dtype=np.float64)))), 5),
+                   real_blocks=[int(qv.sum()), int(qv.size)])
         if sink is not None:
             qs, ks = (tok < sink) & qv, (tok.reshape(-1) < sink) & kv
             qr, kr = qv & ~qs, kv & ~ks
@@ -197,9 +217,99 @@ def _table():
     n = CUR["n"] or 0
     rows = []
     for f in range(d.FORWARDS):
-        rows.append("".join("S" if (f, i) in CUR["sparse"] else ("D" if CUR["calls"].get((f, i)) else ".")
-                            for i in range(n)))
+        rows.append("".join(_cell(CUR["calls"].get((f, i), 0), CUR["sparse"].get((f, i), 0)) for i in range(n)))
     return rows
+
+
+def _cell(calls, sparse):
+    return "." if not calls else "D" if not sparse else "S" if sparse == calls else "m"
+
+
+def _calls():
+    """Per forward: [blocks called, fewest calls of a block, most calls of a block, sparse calls]."""
+    n = CUR["n"] or 0
+    out = []
+    for f in range(d.FORWARDS):
+        c = [CUR["calls"].get((f, i), 0) for i in range(n)]
+        out.append([sum(v > 0 for v in c), min(c) if c else 0, max(c) if c else 0,
+                    sum(CUR["sparse"].get((f, i), 0) for i in range(n))])
+    return out
+
+
+def _reject(arm, row, dense_noise):
+    """Why the render is not this arm's clip, or None. The whole dispatch table must be the expected one."""
+    n = row["n_blocks"]
+    if n != N_BLOCKS:
+        return f"{n} blocks, not {N_BLOCKS}: the protected blocks were given for {N_BLOCKS}"
+    want = _expected(arm, n)
+    if row["table"] != want:
+        bad = [f"forward {f + 1}: " + ("no attention call" if set(got) == {"."} else
+               f"{sum(a != b for a, b in zip(got, exp))} of {n} blocks differ (ran {got.count('S')} sparse, "
+               f"{got.count('D')} dense, {got.count('.')} not called, {got.count('m')} mixed; expected "
+               f"{exp.count('S')} sparse)") for f, (got, exp) in enumerate(zip(row["table"], want)) if got != exp]
+        return "dispatch table differs from the arm's: " + "; ".join(bad)
+    noise = row["noise"]
+    if not noise.get("video") or not noise.get("hooked"):
+        return f"the same-noise rule did not draw this request: {noise}"
+    if dense_noise is not None:
+        diff = [k for k in ("video", "audio", "sheet", "cond_anchor") if noise.get(k) != dense_noise.get(k)]
+        if diff:
+            return f"noise differs from the dense render of the seed in {diff}"
+    if row["shape"][1:] != [d.H * 3 // 2, d.W]:
+        return f"frames are {row['dtype']} {row['shape']}"
+    return None
+
+
+def _renders(base):
+    """(full renders of the pilot stage, full renders in all) from the count file."""
+    p = base / "renders.jsonl"
+    rows = [json.loads(ln) for ln in p.read_text().splitlines() if ln.strip()] if p.exists() else []
+    full = [r for r in rows if r.get("full")]
+    return sum(r.get("stage") == "pilot" for r in full), len(full)
+
+
+def _counted(base, row):
+    with open(base / "renders.jsonl", "a") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+def _dense_noise(base, seed):
+    p = base / "D" / "results.jsonl"
+    if not p.exists():
+        return None
+    for ln in p.read_text().splitlines():
+        r = json.loads(ln) if ln.strip() else {}
+        if r.get("kind") == "clip" and r.get("seed") == seed and r.get("accepted"):
+            return r["noise"]
+    return None
+
+
+def _bindings():
+    """What the process runs: the files' hashes, the command, the tree's state, the libraries it mapped."""
+    here = Path(os.environ["T2011_DIR"])
+    out = {"argv": sys.argv, "python": sys.executable, "cwd": os.getcwd(), "ttnn": getattr(ttnn, "__file__", None),
+           "files": {}, "env": {k: os.environ.get(k) for k in ENV_KEYS}}
+    for f in (Path(__file__), here / "drive1808.py", here / "job2011.sh", here / "env2011.yaml", here / "blx04-submit.sh"):
+        out["files"][f.name] = hashlib.sha256(f.read_bytes()).hexdigest() if f.exists() else None
+    tree = Path(am.__file__).resolve().parent
+    for name, cmd in (("head", ["rev-parse", "HEAD"]), ("status", ["status", "--porcelain", "--untracked-files=no"]),
+                      ("diff", ["diff", "HEAD"])):
+        try:
+            r = subprocess.run(["git", "-C", str(tree), *cmd], capture_output=True, timeout=30)
+            text = r.stdout
+            out["tree_" + name] = (hashlib.sha256(text).hexdigest() if name == "diff" else
+                                   text.decode(errors="replace").strip()[:600])
+            if name == "diff":
+                out["tree_diff_bytes"] = len(text)
+        except Exception as exc:  # noqa: BLE001
+            out["tree_" + name] = f"missing: {type(exc).__name__}"
+    try:
+        libs = sorted({ln.split()[-1] for ln in open("/proc/self/maps") if ".so" in ln and "/" in ln.split()[-1]
+                       and any(s in ln.split()[-1] for s in ("ttnn", "tt_metal", "tt_stl", "libdevice", "tracy"))})
+        out["libs"] = [[p_, os.path.getsize(p_), int(os.path.getmtime(p_))] for p_ in libs][:40]
+    except Exception as exc:  # noqa: BLE001
+        out["libs"] = f"missing: {type(exc).__name__}"
+    return out
 
 
 def _expected(arm, n):
@@ -232,18 +342,9 @@ def _audio_sha(result):
             return None
         w = a[0] if isinstance(a, (list, tuple)) or getattr(a, "ndim", 0) == 3 else a
         arr = np.asarray(w.detach().cpu().float()) if hasattr(w, "detach") else np.asarray(w, dtype=np.float32)
-        return hashlib.sha256(np.ascontiguousarray(arr).tobytes()).hexdigest()[:20]
+        return hashlib.sha256(np.ascontiguousarray(arr).tobytes()).hexdigest()
     except Exception as exc:  # noqa: BLE001
         return f"error {type(exc).__name__}"
-
-
-def _psnr(a, b):
-    se = 0.0
-    for i in range(0, a.shape[0], 16):
-        x = a[i:i + 16].astype(np.int16) - b[i:i + 16].astype(np.int16)
-        se += float((x.astype(np.int32) ** 2).sum())
-    mse = se / a.size
-    return 99.0 if mse == 0 else round(float(10 * np.log10(255.0 ** 2 / mse)), 2)
 
 
 def _set_env(arm):
@@ -302,8 +403,16 @@ def _run(mesh_device):
              "load_s": round(time.time() - t0, 1), "leaf": dict(d.LEAF), "ladder": ladder, "forwards": d.FORWARDS,
              "tree": os.environ.get("T1808_SHA"), "build": os.environ.get("T1808_BUILD"), "aiclk": clk0,
              "load1": d._load1(), "lines": d.KEPT[:8]}
+    blocks = getattr(getattr(pipeline, "_transformer", None), "transformer_blocks", None)
+    setup["n_blocks_at_load"] = len(blocks) if blocks is not None else None
     d._append("setup.jsonl", setup)
     logger.info(f"T2011 loaded: {json.dumps(setup, default=str)[:1500]}")
+    if blocks is not None and len(blocks) != N_BLOCKS:  # known before any render: none is spent on it
+        why = f"prerequisite missing: the loaded transformer has {len(blocks)} blocks, not {N_BLOCKS}"
+        d._append("setup.jsonl", {"kind": "prerequisite missing", "stage": STAGE, "why": why})
+        (base / "failed").write_text(why + "\n")
+        logger.info(f"T2011 {why}; no render")
+        return
     st = {}
 
     def on_event(ev):
@@ -318,24 +427,37 @@ def _run(mesh_device):
 
     prompt, call, names, pfile = d._inputs("a2")
     d._append("setup.jsonl", {"kind": "inputs", "refs": names, "prompt_sha": hashlib.sha256(Path(pfile).read_bytes()).hexdigest()})
-    # a job with no dense cell of its own times one dense pass, so every job has both sides of its seconds
-    state = {"clips": 0, "wall": None, "dref": any(a == "D" for a, _ in cells)}
+    try:
+        d._append("setup.jsonl", {"kind": "bindings", "stage": STAGE, **_bindings()})
+    except Exception as exc:  # noqa: BLE001 (a missing binding is reported as missing, never a reason to render again)
+        d._append("setup.jsonl", {"kind": "bindings", "stage": STAGE, "missing": f"{type(exc).__name__}: {str(exc)[:300]}"})
+    state = {"calls": 0, "wall": None, "sparse": False}
 
-    def one(arm, seed, kind, masks):
-        """One request. Returns (row, frames, result) or None when the job must stop or the arm failed."""
+    def halt(arm, seed, why):
+        """A render that is not its arm's clip stops the job: no further render before someone has looked."""
+        (base / arm / "failed").write_text(why + "\n")
+        (base / "failed").write_text(f"arm {arm} seed {seed}: {why}\n")
+        logger.info(f"T2011 arm {arm} seed {seed}: {why}; the job stops here")
+
+    def one(arm, seed, masks):
+        """One full render. Returns (row, frames, result), "stop", "cap", or None when the call raised."""
         root = base / arm
-        need = (150.0 if not state["clips"] else 60.0) + (MASK_HARD_S if masks else 0.0) if kind == "first" else (
-            (state["wall"] or 20.0) * 1.3 + 30.0)
+        need = (90.0 if not state["calls"] else (state["wall"] or 20.0) * 1.3 + 30.0) + (MASK_HARD_S if masks else 0.0)
+        need += 0.0 if state["sparse"] or not ARMS[arm][2] else 40.0  # the first sparse forwards of a process
         left = d.DEADLINE - time.time() if d.DEADLINE else None
         if d._stop_asked() or (left is not None and left < need):
             why = "stop asked" if d._stop_asked() else f"{left:.0f} s left, {need:.0f} needed"
-            logger.info(f"T2011 stops before arm {arm} seed {seed} ({kind}): {why}")
-            (base / "stopped").write_text(f"before arm {arm} seed {seed} ({kind}): {why}\n")
+            logger.info(f"T2011 stops before arm {arm} seed {seed}: {why}")
+            (base / "stopped").write_text(f"before arm {arm} seed {seed}: {why}\n")
             return "stop"
+        pilot, total = _renders(base)
+        if total >= TOTAL_CAP or (STAGE == "pilot" and pilot >= PILOT_CAP):
+            logger.info(f"T2011 render cap: {pilot} pilot and {total} full renders counted; arm {arm} seed {seed} not run")
+            return "cap"
         _set_env(arm)
-        CUR.update(fwd=None, block=None, calls={}, sparse=set(), tdense={},
+        CUR.update(fwd=None, block=None, calls={}, sparse={}, tdense={},
                    mask={"thr": [], "hit": set(), "rows": [], "maps": [], "calls": [], "errors": [], "spent": 0.0,
-                         "last": None, "skipped": 0, "geo": None} if masks else None)
+                         "last": None, "skipped": 0, "geo": None, "clean": max(ARMS[arm][2])} if masks else None)
         st.clear()
         st.update(steps=[], sections=[], t1=time.time())
         del d.KEPT[:]
@@ -344,36 +466,55 @@ def _run(mesh_device):
         kw = dict(seed=seed, on_event=on_event, num_inference_steps=d.FORWARDS + 1, num_frames=d.FRAMES, height=d.H,
                   width=d.W)
         load, clk = d._load1(), _aiclk()
+        count = {"stage": STAGE, "arm": arm, "seed": seed, "proc_call": state["calls"], "pid": os.getpid(),
+                 "t": round(time.time(), 1)}
         st["t1"] = t1 = time.time()
         try:
             result = pipeline(prompt, **call, **kw)
         except d.Stop:
-            (base / "stopped").write_text(f"in arm {arm} seed {seed} ({kind}) after {len(st['steps'])} forwards\n")
+            (base / "stopped").write_text(f"in arm {arm} seed {seed} after {len(st['steps'])} forwards\n")
+            _counted(base, dict(count, full=False, outcome=f"partial: stopped after {len(st['steps'])} forwards",
+                                wall_s=round(time.time() - t1, 2)))
+            state["calls"] += 1
             return "stop"
-        except Exception as exc:  # noqa: BLE001 (a failed render is kept as its error row)
-            d._fail(f"pipeline call, arm {arm} seed {seed} ({kind}); table {_table()}", exc)
+        except Exception as exc:  # noqa: BLE001 (a failed render is kept as its error row, and counted)
+            _counted(base, dict(count, full=True, outcome=f"raised {type(exc).__name__}", wall_s=round(time.time() - t1, 2)))
+            state["calls"] += 1
+            d._fail(f"pipeline call, arm {arm} seed {seed}; table {_table()}", exc)
             return None
         wall = time.time() - t1
+        _counted(base, dict(count, full=True, outcome="returned", wall_s=round(wall, 2)))
         m, CUR["mask"] = CUR["mask"], None
-        state["clips"] += 1
-        if kind != "first":
-            state["wall"] = wall
         frames = np.ascontiguousarray(np.asarray(result.video))
         seq = getattr(pipeline, "last_seq_len", None)
         table = _table()
         attn = [ln for ln in d.KEPT if "attention:" in ln]
-        row = {"kind": kind, "stage": STAGE, "arm": arm, "seed": seed, "env": dict(ARMS[arm][0]), "edges": ARMS[arm][1],
+        ran_sparse = sorted({f for f, _ in CUR["sparse"]})
+        read_by = {}
+        for r in (m["rows"] if m is not None else []):
+            read_by[r["fwd"]] = round(read_by.get(r["fwd"], 0.0) + r["s"], 2)
+        row = {"kind": "clip", "stage": STAGE, "arm": arm, "seed": seed, "env": dict(ARMS[arm][0]), "edges": ARMS[arm][1],
                "edge_blocks": list(_edge_blocks(CUR["n"])) if ARMS[arm][1] and CUR["n"] else [],
                "wall_s": round(wall, 3), "steps": st["steps"], "sections": st["sections"], "table": table,
-               "table_ok": table == _expected(arm, CUR["n"] or 0), "n_blocks": CUR["n"],
+               "calls": _calls(), "n_blocks": CUR["n"],
                "tdense": [CUR["tdense"].get(f) for f in range(d.FORWARDS)], "trace_denoise": traced,
                "sol_schedule": str(getattr(pipeline, "_sol_schedule", None))[:240], "sol_preset": preset,
                "attention": attn[-2:], "lines": [ln for ln in d.KEPT if "attention:" not in ln][:24],
                "seq": [int(seq.logical), int(seq.padded)] if seq is not None else None, "noise": dict(d.NOISE),
                "misses": str(getattr(pipeline, "last_program_cache_misses", None))[:60],
-               "load1": [load, d._load1()], "aiclk": [clk, _aiclk()], "shape": list(frames.shape),
-               "frames_sha": hashlib.sha256(frames.tobytes()).hexdigest()[:20], "audio_sha": _audio_sha(result),
-               "instrumented": bool(masks)}
+               "load1": [load, d._load1()], "aiclk": [clk, _aiclk()], "shape": list(frames.shape), "dtype": str(frames.dtype),
+               "frames_sha": hashlib.sha256(frames.tobytes()).hexdigest(), "audio_sha": _audio_sha(result),
+               # the parts of the seconds that are not a steady forward: the first call of the process (every stage and
+               # forward 1 cold), the first sparse forward of the process, and the forwards with a mask read (seconds each)
+               "cold": {"proc_call": state["calls"], "first_call_of_process": not state["calls"],
+                        "first_sparse_forward_of_process": None if state["sparse"] or not ran_sparse else ran_sparse[0]},
+               "instrumented": bool(masks), "mask_read_s_by_forward": read_by,
+               "clean_sparse_forward": max(ARMS[arm][2]) if masks else None, "pid": os.getpid()}
+        state["calls"] += 1
+        state["sparse"] = state["sparse"] or bool(ran_sparse)
+        clean = wall - sum(read_by.values())
+        if not row["cold"]["first_call_of_process"]:
+            state["wall"] = clean if state["wall"] is None else min(state["wall"], clean)
         if m is not None:
             sink = None
             for ln in attn:
@@ -382,7 +523,7 @@ def _run(mesh_device):
             try:
                 rows = _shares(m, sink) if m["maps"] else []
                 if m["maps"]:
-                    np.savez_compressed(root / "masks.npz", maps=np.stack(m["maps"]), geo=np.array(m["geo"]),
+                    np.savez_compressed(root / f"masks-s{seed}.npz", maps=np.stack(m["maps"]), geo=np.array(m["geo"]),
                                         fwd=np.array([r["fwd"] for r in m["rows"]]),
                                         block=np.array([r["block"] for r in m["rows"]]), sink=np.array(sink or -1))
             except Exception as exc:  # noqa: BLE001
@@ -393,6 +534,7 @@ def _run(mesh_device):
                             "route_blocks": sorted({c[1] for c in m["calls"] if c[1] is not None})[:60]}
         return row, frames, result
 
+    capped = []
     for arm, todo in cells:
         root = d.ROOT = base / arm
         root.mkdir(parents=True, exist_ok=True)
@@ -401,75 +543,45 @@ def _run(mesh_device):
                                         "why": "the denoise is traced: a per-block dense override is not valid"})
             (root / "failed").write_text("prerequisite missing: traced denoise\n")
             continue
-        masks = arm in MASK_ARMS and not (root / "masks.npz").exists()
-        got = one(arm, todo[0], "first", masks)
-        if got == "stop":
-            d.ROOT = base
-            return
-        if got is None:
-            continue
-        row0, frames0, _ = got
-        y0 = frames0[:, :d.H].copy()
-        del frames0
-        d._append("results.jsonl", row0)
-        logger.info(f"T2011 ROW {json.dumps(row0, default=str)[:1800]}")
-        if arm != "D" and not any("S" in r for r in row0["table"]):
-            (root / "failed").write_text("prerequisite missing: the request ran no sparse attention\n")
-            logger.info(f"T2011 arm {arm}: no sparse dispatch, arm dropped; table {row0['table']}")
-            continue
-        if not state["dref"]:
-            state["dref"] = True
-            d.ROOT = base / "dref"
-            d.ROOT.mkdir(parents=True, exist_ok=True)
-            got = one("D", 42, "dref", False)
+        for seed in todo:
+            got = one(arm, seed, arm in MASK_ARMS and seed == 42)
             if got == "stop":
                 d.ROOT = base
                 return
-            if got is not None:
-                d._append("results.jsonl", got[0])
-                logger.info(f"T2011 ROW {json.dumps(got[0], default=str)[:1200]}")
-                del got
-            d.ROOT = root
-        bad = False
-        for j, seed in enumerate(todo):
-            got = one(arm, seed, "clip", False)
-            if got == "stop":
+            if got == "cap":
+                capped.append(f"{arm}:{seed}")
+                continue
+            if got is None:  # the call raised: its error row and the arm's `failed` are written
+                (base / "failed").write_text(f"arm {arm} seed {seed}: the pipeline call raised (see {root}/error.txt)\n")
                 d.ROOT = base
                 return
-            if got is None:
-                bad = True
-                break
             row, frames, result = got
-            assert frames.dtype == np.uint8 and frames.shape[1:] == (d.H * 3 // 2, d.W), (frames.dtype, frames.shape)
-            assert d.NOISE.get("video"), "the noise hook saw no draw"
             out = root / f"s{seed}"
             out.mkdir(parents=True, exist_ok=True)
-            row["y"] = [round(float(v), 3) for v in frames[:, :d.H].mean(axis=(1, 2), dtype=np.float64)]
-            if j == 0:  # the dropped first pass of the arm ran the same request: its distance is the repeat figure
-                row["first_pass"] = {"same_bytes": row["frames_sha"] == row0["frames_sha"],
-                                     "psnr_y": _psnr(frames[:, :d.H], y0), "instrumented": row0["instrumented"],
-                                     "audio_same": row["audio_sha"] == row0["audio_sha"]}
-            frames.tofile(out / "frames.yuv")  # stays on the box
+            if frames.ndim == 3 and frames.shape[1] >= d.H:
+                row["y"] = [round(float(v), 3) for v in frames[:, :d.H].mean(axis=(1, 2), dtype=np.float64)]
+            frames.tofile(out / "frames.yuv")  # stays on the box; a render that is not accepted keeps its frames too
             try:
                 row["sound"] = d._sound(result, out)
             except Exception as exc:  # noqa: BLE001 (the picture rows stand without the sound file)
                 row["sound"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+            why = _reject(arm, row, None if arm == "D" else _dense_noise(base, seed))
+            row["accepted"] = why is None
+            row["expected"] = _expected(arm, row["n_blocks"] or 0)
+            if arm != "D" and _dense_noise(base, seed) is None:
+                row["noise_vs_dense"] = "no accepted dense row of this seed yet: compare when it exists"
+            if why is not None:
+                row["rejected"] = "prerequisite missing: " + why
             d._append("results.jsonl", row)
-            (out / "done").write_text("ok\n")
             logger.info(f"T2011 ROW {json.dumps({k: v for k, v in row.items() if k != 'y'}, default=str)[:1800]}")
             del frames, result
-        del y0
-        if not bad and len(todo) == 1:  # a second timed pass of the same request, for the seconds
-            got = one(arm, todo[0], "repeat", False)
-            if got == "stop":
+            if why is not None:
+                halt(arm, seed, row["rejected"])
                 d.ROOT = base
                 return
-            if got is not None:
-                d._append("results.jsonl", got[0])
-                logger.info(f"T2011 ROW {json.dumps(got[0], default=str)[:1200]}")
-                del got
+            (out / "done").write_text("ok\n")
     d.ROOT = base
-    done_file.write_text("all cells\n")
+    done_file.write_text("all cells\n" + (f"not run at the render cap: {' '.join(capped)}\n" if capped else ""))
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), d.GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
