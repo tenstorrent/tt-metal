@@ -7,8 +7,9 @@
 // per DFB entry; divides block, so DFB counts are tiles / entry).
 //   * tilize: per tile row, tilize_block of `block` tiles from a row-major in DFB (rows `block` tiles wide) to out.
 //     tilize_block self-syncs Dest.
-//   * untilize: per tile row, per column block: copy_block of `block` tiles into Dest, then pack_untilize_dest_block
-//     packs them to the row-major out DFB (rows `full` tiles wide) in the kernel's Dest section.
+//   * untilize: per tile row, per column block: copy_block of `block` tiles into Dest (Float32: copy_direct_to_dest
+//     under one Dest borrow, compute_api_2_0_copy.h), then pack_untilize_dest_block packs them to the row-major out DFB
+//     (rows `full` tiles wide) in the kernel's Dest section.
 
 #include <cstdint>
 
@@ -21,6 +22,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/llk_operand_from_tokens.h"
 #include "experimental/kernel_args.h"
+#include "tests/tt_metal/tt_metal/test_kernels/compute/compute_api_2_0_copy.h"
 
 namespace ex = ckernel::experimental;
 
@@ -49,14 +51,14 @@ void kernel_main() {
             in.pop_front(block / entry);
         }
     } else {
-        ex::copy_src_to_dest_init(in.template front<In>());
+        copy_init(in.template front<In>());
         ex::pack_untilize_dest_init<block, full>(out.template back<Out>());
         for (std::uint32_t r = 0; r < rows; ++r) {
             out.reserve_back(full / entry);
             for (std::uint32_t c = 0; c < full / block; ++c) {
                 in.wait_front(block / entry);
                 ckernel::tile_regs_acquire();
-                ex::copy_src_to_dest_block<block, 1>(in.template front<In>(), 0);
+                copy_block<block>(in.template front<In>());
                 ckernel::tile_regs_commit();
                 ckernel::tile_regs_wait();
                 ex::pack_untilize_dest_block<block, full>(out.template back<Out>(), c);
