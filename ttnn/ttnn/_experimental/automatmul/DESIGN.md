@@ -7830,13 +7830,15 @@ per-subblock RTT_W_DRAM_CYC is dropped (posted pages are flushed, not acked). 33
 (`krn/out_p`): prices +0.0-1.9 % (median 2D +0.30 %, BANDS +0.43 %, 1D +0.14 %, native-sharded 0), 20 of 830 picks change
 configuration (none changes mode); each needs device A / B evidence.
 
-**Job A, first device check of 14df34418f0 (exabox, 2026-12-16).** QB2 285792 (p03t06, die 0): smoke 1d 82 passed, mlp
-17, forced paths + rows 9 (1 skipped), io 589 passed and 5 refused: `test_io_batched_weight` (below). Its race / soak
-did not run (p_race.py built the NoC1 consumer first inside the trace capture; fixed: one untraced pass of the trace
-body before the capture, its comparisons counted as data). QB2 285844 (p01t01, race + soak only): BANDS, 1D, 1D il, 2D
-100 k producer calls each, 0 mismatching words on both consumer NoCs (warm pass too), comparator self-check 1 in every
-case; the ROWS case's shape (1024, 2048, 256) has no ROWS config (now qsa_kv (4096, 2560, 256), run after the RDP probe
-in 285845); Galaxy 285793 and the soak: see below when they end.
+**Job A, first device check of 14df34418f0 (exabox, 2026-12-16).** No mismatch anywhere. QB2 285792 (p03t06, die 0):
+smoke 1d 82 passed, mlp 17, forced paths + rows 9 (1 skipped), io 589 passed and 5 refused (`test_io_batched_weight`,
+below); its race / soak did not run (p_race.py built the NoC1 consumer first inside the trace capture; fixed: one
+untraced pass of the trace body before the capture, its comparisons counted as data). QB2 285844 (p01t01, race + soak):
+BANDS, 1D, 1D il, 2D 100 k producer calls each, 0 mismatching words on both consumer NoCs, warm pass 0, comparator
+self-check 1 in every case; soak q27_gateup_p4k 600 s (206,200 calls) 0. The ROWS case's shape (1024, 2048, 256) has no
+ROWS config: qsa_kv (4096, 2560, 256) ROWS, 100 k calls, 0 (285845 pass 2). Galaxy 285793 (a09u14, chip 0x3ffb): the
+same smoke (the same 5 batched refusals), BANDS / 1D / 1D il / 2D 100 k calls 0, soak 600 s (200,000 calls) 0; Galaxy
+ROWS goes into job B. Every start / end / exit reset rc 0.
 
 **Missed builder: the batched 2D program (NAT round 3, `build_batched_program`).** Its in1 sender / writer read 1088 B
 weight tiles and wrote the DRAM output acked on NoC0; the launch check refused it on device (285792, the five
