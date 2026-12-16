@@ -21,6 +21,7 @@ from ._spec import (
     HfSpecProvider,
     check_fused_layout,
     check_parameter_coverage,
+    resolve_tied_name,
     sync_rope_config,
     sync_tie_word_embeddings,
 )
@@ -51,6 +52,7 @@ __all__ = [
     "export",
     "export_from_checkpoint",
     "load",
+    "resolve_tied_name",
     "sync_rope_config",
     "sync_tie_word_embeddings",
     "write",

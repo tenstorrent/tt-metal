@@ -66,7 +66,7 @@ def test_deepseek_ep2_tp2_load_export_and_offline_export(tp_mesh, tmp_path):
     head_composer = ttml.core.distributed.concat_mesh_to_tensor_composer(device, 2)
     head_arr = model.parameters()["DeepSeek/head/weight"].to_numpy(ttnn.DataType.FLOAT32, composer=head_composer)
     head_arr = head_arr.reshape(-1, DIM)
-    assert head_arr.shape[0] > VOCAB
+    assert head_arr.shape[0] == 128
     assert not head_arr[VOCAB:].any(), "head padding rows across TP shards must be zeros"
 
     # Independent reference check: forward logits under EP=2 + TP=2 must match transformers.DeepseekV3ForCausalLM.
@@ -91,9 +91,11 @@ def test_deepseek_ep2_tp2_load_export_and_offline_export(tp_mesh, tmp_path):
     live_dir = tmp_path / "live_export"
     hf.export(model, live_dir, hf_source_dir=source)
     assert_same_tensors(read_safetensors_dir(live_dir), read_safetensors_dir(source))
+    assert (live_dir / "config.json").read_bytes() == (source / "config.json").read_bytes()
 
     ckpt_dir = tmp_path / "dcp_ckpt"
     dcp.save(str(ckpt_dir), model=model)
     offline_dir = tmp_path / "offline_export"
     hf.export_from_checkpoint(ckpt_dir, (DeepSeek, cfg), offline_dir, hf_source_dir=source)
     assert_same_tensors(read_safetensors_dir(offline_dir), read_safetensors_dir(source))
+    assert (offline_dir / "config.json").read_bytes() == (source / "config.json").read_bytes()

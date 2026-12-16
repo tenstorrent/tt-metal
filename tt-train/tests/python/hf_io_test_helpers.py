@@ -2,13 +2,17 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared synthetic HuggingFace checkpoint fixtures for Qwen3 and DeepSeek HF I/O tests."""
+"""Shared synthetic HuggingFace checkpoint fixtures and assertion helpers for Qwen3, NanoGPT, and DeepSeek HF I/O tests."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
+import ttml
+import ttml.distributed_checkpointing as dcp
+import ttnn
+from ttml.common.utils import build_causal_mask
 from ttml.models import WeightTyingType
 from ttml.models.deepseek import DeepSeekConfig
 from ttml.models.qwen3 import Qwen3Config
@@ -106,7 +110,7 @@ DEEPSEEK_ROPE_THETA = 10000.0
 DEEPSEEK_ROUTE_SCALE = 2.5
 
 # BF16 logit parity bounds against transformers float32 reference. Set to 2x the dense-model bound (32/8) for MLA +
-# sigmoid top-k MoE routing sensitivity; zeroing e_score_correction_bias shifts logits by ~118 peak / ~59 p99 ULP.
+# sigmoid top-k MoE routing sensitivity; zeroing e_score_correction_bias or swapping experts exceeds 90 peak / 50 p99 ULP.
 DEEPSEEK_LOGITS_MAX_ULP = 64.0
 DEEPSEEK_LOGITS_P99_ULP = 16.0
 
@@ -144,12 +148,16 @@ def hf_deepseek(directory, *, q_lora_rank: int = 32):
         rms_norm_eps=1e-6,
         tie_word_embeddings=False,
     )
-    torch.manual_seed(0)
+    # Seed 7 with 2x gate scale keeps every token's MoE group-routing margin >= 0.08 (>10 BF16 ULPs) so BF16 rounding
+    # cannot flip group selection while exercising both expert groups and preserving negative-control sensitivity.
+    torch.manual_seed(7)
     model = transformers.DeepseekV3ForCausalLM(config).eval()
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name.endswith("norm.weight"):
                 param.copy_(torch.rand_like(param) + 0.5)
+            elif name.endswith("mlp.gate.weight"):
+                param.copy_(torch.randn_like(param) * (2.0 * DEEPSEEK_DIM**-0.5))
             else:
                 param.copy_(torch.randn_like(param) * DEEPSEEK_DIM**-0.5)
         for name, buf in model.named_buffers():
@@ -197,4 +205,110 @@ def ttml_deepseek_config(
         rms_norm_eps=1e-6,
         use_tp=use_tp,
         moe_axis_name=moe_axis_name,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared test assertion & fake-DCP metadata helpers
+# ---------------------------------------------------------------------------
+
+
+def assert_hf_spec_root_contract(model_cls, cfg, anchor_suffix: str, expect_error) -> None:
+    """Verify pure-data config, ``resolve_root`` input guards, and explicit/inferred root prefixes on ``hf_spec``."""
+    assert not hasattr(cfg, "hf_spec") and not hasattr(cfg, "hf_layout") and not hasattr(cfg, "patch_hf_config")
+    with expect_error(TypeError, "iterable of parameter names"):
+        model_cls.hf_spec(cfg, f"Root/{anchor_suffix}")
+    with expect_error(TypeError, "parameter_names elements must be str"):
+        model_cls.hf_spec(cfg, [123])  # type: ignore[list-item]
+    with expect_error(ValueError, "non-empty"):
+        model_cls.hf_spec(cfg, [""])
+    with expect_error(TypeError, "root must be str or None"):
+        model_cls.hf_spec(cfg, root=42)  # type: ignore[arg-type]
+    with expect_error(ValueError, "non-empty"):
+        model_cls.hf_spec(cfg, root="")
+
+    assert f"Custom/{anchor_suffix}" in model_cls.hf_spec(cfg, root="Custom").ttml_names
+    assert (
+        f"Wrapper/backbone/{anchor_suffix}"
+        in model_cls.hf_spec(cfg, [f"Wrapper/backbone/{anchor_suffix}", "Adapter/lora_a"]).ttml_names
+    )
+    assert f"Explicit/{anchor_suffix}" in model_cls.hf_spec(cfg, [f"Other/{anchor_suffix}"], root="Explicit").ttml_names
+    assert callable(model_cls.hf_spec(cfg).patch_hf_config)
+
+
+def assert_hf_reloaded_matches(model_cls, export_dir, source_dir, **from_pretrained_kwargs) -> None:
+    """Reload *export_dir* and *source_dir* via ``from_pretrained`` and assert bit-identical state dicts."""
+    torch = pytest.importorskip("torch")
+
+    reloaded = model_cls.from_pretrained(str(export_dir), **from_pretrained_kwargs)
+    original = model_cls.from_pretrained(str(source_dir), **from_pretrained_kwargs)
+    reloaded_sd = reloaded.state_dict()
+    original_sd = original.state_dict()
+    assert reloaded_sd.keys() == original_sd.keys()
+    for name, expected in original_sd.items():
+        assert torch.equal(reloaded_sd[name], expected), f"mismatch on {name}"
+
+
+def ttml_causal_logits(model, ids: np.ndarray, seq_len: int, vocab: int, *, use_mask: bool = True) -> np.ndarray:
+    """Run a single-device TTML eval forward pass and return ``(seq_len, vocab)`` float32 logits."""
+    model.eval()
+    tokens = ttml.autograd.Tensor.from_numpy(
+        ids.astype(np.uint32).reshape(1, 1, 1, seq_len),
+        ttnn.Layout.ROW_MAJOR,
+        ttnn.DataType.UINT32,
+    )
+    mask = build_causal_mask(seq_len, device=True) if use_mask else None
+    logits = model(tokens, mask)
+    got = logits.to_numpy(ttnn.DataType.FLOAT32).reshape(seq_len, -1)[:, :vocab]
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    return got
+
+
+def make_fake_tensor_info(
+    key: str,
+    shape: tuple[int, ...],
+    *,
+    dtype: str = "F32",
+    role: str = "param",
+    live_keys: tuple[str, ...] | None = None,
+) -> dcp.TensorInfo:
+    """Build a replicated host-side ``dcp.TensorInfo`` for device-free ``formats.hf`` tests."""
+    label = dcp.Label.normalized([dcp.Placement.replicate()], [1], [(0,)], rank=len(shape))
+    prefixed = key if key.startswith("model/") else f"model/{key}"
+    return dcp.TensorInfo(
+        key=prefixed,
+        role=role,
+        dtype=dtype,
+        layout="TILE",
+        label=label,
+        local_shape=shape,
+        transform=dcp.Identity(),
+        live_keys=(prefixed,) if live_keys is None else live_keys,
+        tp_split=(1,) * len(shape),
+    )
+
+
+def make_fake_dcp_entry(
+    key: str,
+    shape: tuple[int, ...],
+    *,
+    dtype: str = "F32",
+    role: str = "param",
+    live_keys: tuple[str, ...] | None = None,
+    chunks: list[dcp.Chunk] | None = None,
+) -> dcp.Entry:
+    """Build a replicated ``dcp.Entry`` whose *key* is already full (e.g. ``"model/M/w"`` or ``"optimizer/..."``)."""
+    label = dcp.Label.normalized([dcp.Placement.replicate()], [1], [(0,)], rank=len(shape))
+    return dcp.Entry(
+        key=key,
+        role=role,
+        dtype=dtype,
+        layout="TILE",
+        global_shape=shape,
+        canonical_shape=shape,
+        transform=dcp.Identity(),
+        label=label,
+        tp_split=(1,) * len(shape),
+        chunks=[] if chunks is None else chunks,
+        live_keys=(key,) if live_keys is None else live_keys,
     )
