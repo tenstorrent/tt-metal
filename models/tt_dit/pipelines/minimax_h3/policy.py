@@ -469,6 +469,38 @@ def sampler(env: Mapping[str, str], weights: str | None, job: tuple[str, int], a
     return "lcm" if attention in SAMPLER_LCM_DEFAULT.get(weights, {}).get(job, ()) else "euler"
 
 
+#: `MINIMAX_H3_LCM_DEVICE_STEP=1`: every LCM job of an untraced pipeline keeps its latents on the device and uploads
+#: each step's noise instead of the stepped latents. They then round to bf16 at every step, so its clips are close to
+#: the host step's, not its bytes. `=0`: none does (the off switch of `LCM_DEVICE_STEP_ON`). Unset, `lcm_device_step`
+#: picks per job.
+LCM_DEVICE_STEP_ENV = "MINIMAX_H3_LCM_DEVICE_STEP"
+#: The jobs whose LCM steps run on the device by default, in `PROMPT_TEXT_ONLY`'s form (its first pass is
+#: `PROMPT_TEXT_ONLY_FIRST_PASS` too): ErosMax's 3 + 2 job with a start and a last frame, judged against the host step
+#: from the same noise on three seeds: VBench subject / background / imaging 0.9723 / 0.9769 / 0.7243 against
+#: 0.9723 / 0.9759 / 0.7215, the background as stable, the sound alike, the denoise 0.27 s shorter.
+LCM_DEVICE_STEP_ON: Mapping[
+    str, tuple[tuple[tuple[int, int], int | None, tuple[str, ...], int, int, int, str], ...]
+] = {
+    EROS_MAX_V1_TURBO: (((1344, 768), 10, ("first", "last"), 3, 3, 2, "lcm"),),
+}
+
+
+def lcm_device_step(
+    env: Mapping[str, str],
+    weights: str | None,
+    keyframe_anchors: Sequence[str],
+    recipe: tuple[int, int, int],
+    size: tuple[int, int],
+    num_latent_frames: int,
+) -> bool:
+    """Whether a job's LCM steps run on the device, on an untraced pipeline: what `MINIMAX_H3_LCM_DEVICE_STEP` says,
+    else whether `LCM_DEVICE_STEP_ON` lists the job (`_lists`)."""
+    asked = env.get(LCM_DEVICE_STEP_ENV)
+    if asked is not None:
+        return asked == "1"
+    return _lists(LCM_DEVICE_STEP_ON, env, weights, keyframe_anchors, recipe, size, num_latent_frames)
+
+
 #: `H3_VAE_TILE_OVERLAP=<px>` sets the video decode's tile overlap of every job of the process (64 is the VAE's own
 #: and the off switch of `VAE_TILE_OVERLAP_32`). Unset, `vae_tile_overlap` picks per job.
 VAE_TILE_OVERLAP_ENV = "H3_VAE_TILE_OVERLAP"

@@ -24,6 +24,7 @@ from ....pipelines.minimax_h3.policy import (
     CHROMA_RAMP_TRIM_ENV,
     EROS_MAX_V1_TURBO,
     EROS_MAX_V1_TURBO_MYSTIC,
+    LCM_DEVICE_STEP_ENV,
     LOWRES_UPSCALE_ENV,
     REFINE_STEPS_ENV,
     get_num_frames,
@@ -177,6 +178,17 @@ def test_a_job_sets_the_decode_tile_overlap_before_its_video_decode(monkeypatch)
         _run(pipeline, None)
         assert "video" in calls and pipeline.overlaps == [(None, False)]
         assert pipeline.fidelities == [(fidelity, False)], value
+
+
+def test_a_traced_pipeline_never_steps_lcm_on_the_device(monkeypatch):
+    """`MINIMAX_H3_LCM_DEVICE_STEP=1` reaches an untraced pipeline's `_denoise`, never a traced one's: its cold
+    request runs untraced, and stepped on the device it would give one seed two clips."""
+    monkeypatch.setenv(LCM_DEVICE_STEP_ENV, "1")
+    for traced in (False, True):
+        pipeline = _pipeline(True, [])
+        pipeline.trace_denoise = traced
+        _run(pipeline, None)
+        assert [kwargs["lcm_on_device"] for kwargs in pipeline.denoises] == [not traced]
 
 
 def _lowres(pipeline, left=lambda scheduler: SimpleNamespace(num_inference_steps=2), stage=(2, 32, 56)):

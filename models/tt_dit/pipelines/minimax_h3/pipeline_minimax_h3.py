@@ -184,6 +184,7 @@ from .policy import (
     decodable_canvases,
     get_num_frames,
     image_keyframe_anchors,
+    lcm_device_step,
     pdd_step_nodes,
     prompt_keyframes,
     prompt_references,
@@ -264,9 +265,6 @@ _PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"
 _PROMPT_REUSE_KEPT = 4
 _KEYFRAME_REUSE_ENV = "MINIMAX_H3_KEYFRAME_REUSE"
 _CONDITION_SHORT_ENV = "MINIMAX_H3_CONDITION_SHORT_ROWS"  # =0: every request uploads its cap's condition rows
-#: =1: an untraced LCM job keeps its latents on the device and uploads each step's noise instead of the stepped
-#: latents. They then round to bf16 at every step, so its clips are close to the host step's, not its bytes.
-_LCM_DEVICE_STEP_ENV = "MINIMAX_H3_LCM_DEVICE_STEP"
 #: Keyframe sets a pipeline keeps the VAE rows of, for a request that sends the same pictures again.
 _KEYFRAME_REUSE_KEPT = 4
 #: A refine pass draws its fresh noise at the request's seed plus this, clear of the first pass's draws.
@@ -3590,6 +3588,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     self._refine_noise, seed, num_latent_frames, latent_height, latent_width, num_audio_latents
                 )
                 beside.shutdown(wait=False)  # the thread ends with the draw
+            ratio = self.vae_config.spatial_compression_ratio
+            # Never a traced pipeline: a step's noise is a fresh device tensor, and a captured trace leaves it no
+            # room. Its cold request runs untraced, but stepping that one on the device would give its seed two clips.
+            lcm_on_device = not self.trace_denoise and lcm_device_step(
+                os.environ,
+                self._tile_overlap_weights() if reference_kinds is None else None,
+                keyframe_anchors,
+                (int(os.environ.get(LOWRES_STEPS_ENV, 0)), scheduler.num_inference_steps, refine_steps(os.environ)),
+                (latent_width * ratio, latent_height * ratio),
+                num_latent_frames,
+            )
             video_rows, audio_rows, scheduler, audio_scheduler = self._denoise_lowres(
                 transformer,
                 layout,
@@ -3608,6 +3617,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 lowres_condition_rows,
                 lowres_job,
                 lowres_noise,
+                lcm_on_device,
                 stage=first_pass,
             )
             video_rows, audio_rows = self._denoise(
@@ -3631,6 +3641,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 vsa_grid=vsa_grid,
                 keep_prompt=refine is not None,
                 canvas=(latent_height, latent_width),
+                lcm_on_device=lcm_on_device,
             )
             if refine is not None:
                 video_rows, audio_rows = self._denoise_refine(
@@ -3651,6 +3662,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     keep_color=keep_color,
                     own_sound=isinstance(first_pass, tuple) and refine_sound(os.environ),
                     canvas=(latent_height, latent_width),
+                    lcm_on_device=lcm_on_device,
                 )
                 ttnn.deallocate(prompt_embeds)
 
@@ -4875,6 +4887,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         lowres_condition_rows: torch.Tensor | None = None,
         lowres_job: tuple[MiniMaxH3PackedSequence, dict] | None = None,
         lowres_noise: Future | None = None,
+        lcm_on_device: bool = False,
         *,
         stage: tuple[int, int, int] | str | None,
     ) -> tuple[torch.Tensor, torch.Tensor, MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
@@ -4948,6 +4961,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             num_latent_frames=num_latent_frames,
             keyframe_anchors=keyframe_anchors,
             sampler_noise=sampler_noise,
+            lcm_on_device=lcm_on_device,
             **job,
         )
         if pdd is not None:
@@ -4969,8 +4983,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return not (self.trace_denoise or self.dynamic_length or ttnn.using_distributed_env())
 
     def _tile_overlap_weights(self) -> str | None:
-        """What `VAE_TILE_OVERLAP_32` names this pipeline's weights by. Only a t2va pipeline's own transformer file
-        can be listed: an adapter pipeline and the reference weights have no name there."""
+        """What `VAE_TILE_OVERLAP_32` and `LCM_DEVICE_STEP_ON` name this pipeline's weights by. Only a t2va
+        pipeline's own transformer file can be listed: an adapter pipeline and the reference weights have no name
+        there."""
         listed = type(self) is MiniMaxH3Pipeline and self.task == "t2va"
         return self._lowres_weights() if listed else None
 
@@ -5157,6 +5172,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         vsa_grid: tuple[int, int, int] | None = None,
         keep_prompt: bool = False,
         canvas: tuple[int, int] | None = None,
+        lcm_on_device: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
@@ -5175,8 +5191,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         The steps are Euler's, on the device, or LCM's where `policy.sampler` says so: those keep the target rows
         in fp32 on the host, read each forward's output back and upload the noised rows, drawing off `sampler_noise`
-        the video rows' noise, then the audio rows', at each step (with `MINIMAX_H3_LCM_DEVICE_STEP=1` an untraced
-        job steps them on the device too and uploads only that noise).
+        the video rows' noise, then the audio rows', at each step.
         """
         if not len(scheduler.timesteps):
             return video_rows, audio_rows  # a low-res stage ran every forward, ahead of a refine pass
@@ -5544,11 +5559,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         step_cache, valid_rows = self._step_cache(transformer, rung, layout.sequence_length, step_cache_default)
         lcm_rows = None
-        lcm_on_device = False
         if lcm:
             lcm_rows = (video_rows[num_cond:].float().clone(), audio_rows[num_cond_audio:].float().clone())
-            # Untraced only: a step's noise is a fresh device tensor, and a captured trace leaves it no room.
-            lcm_on_device = not traced and os.environ.get(_LCM_DEVICE_STEP_ENV) == "1"
             self._log(f"sampler: lcm, {len(timesteps)} steps" + (", stepped on the device" if lcm_on_device else ""))
 
         def forward(**inputs):
