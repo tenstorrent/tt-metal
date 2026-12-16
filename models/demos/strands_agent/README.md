@@ -27,3 +27,50 @@ B=32: one question repeated 32 times in one call, split into forwards of at most
 ```bash
 pytest -sv models/demos/strands_agent/tests/test_perf.py
 ```
+
+## FastAPI server
+`models/demos/strands_agent/serve/` serves the upstream `POST /v1/systemone` API on 127.0.0.1 only, on one chip.
+One device worker process batches the questions of concurrent requests into shared forwards; tokenization runs in the server process.
+
+1. Install the server packages into `python_env` (tested with fastapi 0.162.0 and uvicorn 0.54.0):
+   ```bash
+   uv pip install fastapi "uvicorn[standard]"
+   ```
+2. With the environment from [Run the e2e test](#run-the-e2e-test) set, start the server:
+   ```bash
+   python -m models.demos.strands_agent.serve.server --port 8000
+   ```
+   The defaults give the best measured performance; `--help` lists the other options.
+   The first start downloads `StrandsAgents/strands-decider-2B-qwen3.5-v1-2610` and `Qwen/Qwen3.5-2B-Base` from Hugging Face
+   and converts the weights into `TT_CACHE_PATH`, so it takes longer. Later starts are ready in about 22 s.
+   After the first download, `HF_HUB_OFFLINE=1` runs without network. `STRANDS_DECIDER_MODEL` and `HF_MODEL` select local checkpoint dirs.
+3. Wait until the log prints `model ready after X s`. `GET /health` returns 503 `starting` until then, and 200 `"status": "ok"` after.
+   ```bash
+   curl -s localhost:8000/health
+   ```
+4. Send a request:
+   ```bash
+   curl -s localhost:8000/v1/systemone -H 'Content-Type: application/json' -d '{
+     "state": "Help! My payouts have been failing for 3 days!",
+     "questions": {"urgent": {"type": "noul", "instructions": "Does this convey urgency?"}}
+   }'
+   ```
+5. Stop the server with Ctrl+C. It closes the device before it exits.
+
+### Endpoints
+- `POST /v1/systemone`: `state` (str, dict or list), `questions`, optional `model` (ignored), `images` (must be empty).
+  Returns `model`, `answers`, `usage`, `latency_ms`. 422 for bad questions, 503 while starting or after a worker failure.
+- `GET /health`: status and settings.
+- `GET /metrics?reset=false`: request counts, percentiles (latency, encode, queue wait, device), batch size histograms (one count per batch).
+
+### Benchmark and tests
+`client.py` checks the answers and measures latency and throughput. The server does not need it; any HTTP client works.
+```bash
+# quick check: send the example requests and save the answers
+python -m models.demos.strands_agent.serve.client --wait-ready 900 --save /tmp/answers.json
+# load test: 3000 requests of 128 tokens, 128 in flight over 4 client processes; prints latency percentiles and req/s
+python -m models.demos.strands_agent.serve.client --load 3000 --concurrency 128 --route --tokens 128 --procs 4
+# batcher unit tests (CPU only)
+pytest -q models/demos/strands_agent/serve/test_batcher.py
+```
+`client.py --help` lists the other options (open-loop `--rate`, `--questions` per request).
