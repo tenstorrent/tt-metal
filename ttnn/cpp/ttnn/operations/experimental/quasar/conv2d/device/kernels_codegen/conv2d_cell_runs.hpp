@@ -67,26 +67,26 @@ constexpr uint32_t kMaxSearchSteps = 96;
 // The most sets the search keeps as the pass of one cell.
 constexpr uint32_t kMaxPassSets = 256;
 
-// A run of consecutive cells: its first cell within what it is a part of, and its length.
-// A gathered block of a cluster's tile-rows (the host's Plan::window_gathered) lies in groups, one for each gather
-// thread that fills one, in the ring's order: groups of kGroupRows tile-rows, the last one with what is left. A NEO
-// takes a C-th of the cluster's strips of channel tiles on every group, and a strip's cells on a group are cut into
-// passes as a run of a cluster of one strip is.
+// A gathered block of a cluster's tile-rows (the host's Plan::window_gathered) lies in groups, in the ring's order:
+// up to kMaxGroups groups of kGroupRows tile-rows, the last one with what is left. The gather has a thread a group
+// (block_groups threads), each filling its group's slots of the ring, as many as the largest group's tile-rows
+// (group_depth). A NEO takes a C-th of the cluster's strips of channel tiles on every group, and a strip's cells on
+// a group are cut into passes as a run of a cluster of one strip is.
 constexpr uint32_t kGroupRows = 4;
-constexpr uint32_t block_groups(uint32_t block_rows, uint32_t threads) {
+constexpr uint32_t kMaxGroups = 4;
+constexpr uint32_t block_groups(uint32_t block_rows) {
     const uint32_t groups = block_rows / kGroupRows;
-    return groups < 1 ? 1 : groups > threads ? threads : groups;
+    return groups < 1 ? 1 : groups > kMaxGroups ? kMaxGroups : groups;
 }
 constexpr uint32_t group_first(uint32_t group) { return group * kGroupRows; }
-constexpr uint32_t group_rows(uint32_t group, uint32_t block_rows, uint32_t threads) {
-    const uint32_t groups = block_groups(block_rows, threads);
+constexpr uint32_t group_rows(uint32_t group, uint32_t block_rows) {
+    const uint32_t groups = block_groups(block_rows);
     return group >= groups ? 0 : group + 1 < groups ? kGroupRows : block_rows - group_first(group);
 }
-// The entries of a thread's share of the block's ring: the largest group's tile-rows.
-constexpr uint32_t group_depth(uint32_t block_rows, uint32_t threads) {
-    return group_rows(block_groups(block_rows, threads) - 1, block_rows, threads);
-}
+// The entries of a group's slots of the block's ring: the largest group's tile-rows.
+constexpr uint32_t group_depth(uint32_t block_rows) { return group_rows(block_groups(block_rows) - 1, block_rows); }
 
+// A run of consecutive cells: its first cell within what it is a part of, and its length.
 struct CellRun {
     uint32_t first;
     uint32_t count;

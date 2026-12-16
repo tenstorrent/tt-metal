@@ -491,11 +491,11 @@ static_assert(
     "a NEO's channel tiles are whole strips");
 // The block's tile-rows lie in groups (conv2d_cells::group_rows); a strip's cells on a group are cut on their own.
 constexpr uint32_t kBlockRows = kNeos * kRunCells / kColumns;
-constexpr uint32_t kGroups = conv2d_cells::block_groups(kBlockRows, kNeos);
+constexpr uint32_t kGroups = conv2d_cells::block_groups(kBlockRows);
 template <uint32_t group>
 constexpr conv2d_cells::RunCut group_cut = conv2d_cells::run_cut(
     0,
-    conv2d_cells::group_rows(group, kBlockRows, kNeos) * conv2d_cells::kStripColumns,
+    conv2d_cells::group_rows(group, kBlockRows) * conv2d_cells::kStripColumns,
     conv2d_cells::kStripColumns,
     compute_kernel_lib::DEST_AUTO_LIMIT);
 
@@ -879,12 +879,12 @@ void kernel_main() {
     cells::Pass<L> passes[max_passes];
     uint32_t num_passes = 0;
 #ifdef CONV2D_CELL_COLUMNS
-    uint32_t group_pass[cells::kNeos + 1] = {};
+    uint32_t group_pass[conv2d_cells::kMaxGroups + 1] = {};
     for (uint32_t group = 0; group < cells::kGroups; ++group) {
         group_pass[group] = num_passes;
         const conv2d_cells::RunCut& cut = cells::cut_of(group);
         const uint32_t row_base = conv2d_cells::group_first(group);
-        const uint32_t group_rows = conv2d_cells::group_rows(group, cells::kBlockRows, cells::kNeos);
+        const uint32_t group_rows = conv2d_cells::group_rows(group, cells::kBlockRows);
         const uint32_t have_rows = cluster_rows > row_base ? cluster_rows - row_base : 0;
         const conv2d_cells::CellRun run = {
             0, (have_rows < group_rows ? have_rows : group_rows) * conv2d_cells::kStripColumns};
@@ -974,7 +974,7 @@ void kernel_main() {
         }
     }
 #ifdef CONV2D_CELL_COLUMNS
-    for (uint32_t group = cells::kGroups; group <= cells::kNeos; ++group) {
+    for (uint32_t group = cells::kGroups; group <= conv2d_cells::kMaxGroups; ++group) {
         group_pass[group] = num_passes;
     }
 #endif
@@ -990,12 +990,11 @@ void kernel_main() {
     }
 #endif
 #ifdef CONV2D_CELL_COLUMNS
-    constexpr uint32_t group_slots = window_ring_rows / cells::kNeos;
+    constexpr uint32_t group_slots = window_ring_rows / cells::kGroups;
     static_assert(
-        group_slots == conv2d_cells::group_depth(cells::kBlockRows, cells::kNeos) &&
-            group_slots * cells::kNeos == window_ring_rows,
+        group_slots == conv2d_cells::group_depth(cells::kBlockRows) && group_slots * cells::kGroups == window_ring_rows,
         "a gather thread's slots hold the largest group of the block's tile-rows");
-    for (uint32_t group = 0; group < cells::kNeos; ++group) {
+    for (uint32_t group = 0; group < cells::kGroups; ++group) {
         rows.wait_front(group_slots);
         const uint32_t front = mm_tilize_in0_front_row(dfb::cb_window_rows);
         if (group_pass[group] == group_pass[group + 1]) {
@@ -1031,7 +1030,7 @@ void kernel_main() {
     // The group's tile-rows that the cluster has: a block of the output each, packed above.
     if (group_pass[group] != group_pass[group + 1]) {
         const uint32_t row_base = conv2d_cells::group_first(group);
-        const uint32_t group_rows = conv2d_cells::group_rows(group, cells::kBlockRows, cells::kNeos);
+        const uint32_t group_rows = conv2d_cells::group_rows(group, cells::kBlockRows);
         const uint32_t have_rows = cluster_rows - row_base < group_rows ? cluster_rows - row_base : group_rows;
         for (uint32_t i = 0; i < have_rows; ++i) {
             if (i != 0) {
