@@ -16,9 +16,8 @@
 // REINIT times mm_no_mop_reinit_short, which SDPA runs before most matmul subblocks: unpack reprograms both
 // operand descriptors and the matmul init, math reprograms the ALU formats and re-records the replay image
 // (every Quasar LLK records at replay slot 0, so an interleaved op overwrites it). Pack and SFPU have no reinit.
-// REINIT runs after TILE_LOOP, as SDPA runs it after the previous matmul block. Code between INIT and TILE_LOOP
-// changes how the compiler builds the math TILE_LOOP: an out-of-line reinit there slowed the small-block
-// MATH_ISOLATE TILE_LOOP by up to 13% on the simulator, an inlined one sped it up by up to 9%.
+// REINIT runs after TILE_LOOP, as SDPA runs it after the previous matmul block; code between INIT and TILE_LOOP
+// changes how the compiler builds the math TILE_LOOP.
 
 #include <algorithm>
 #include <cstdint>
