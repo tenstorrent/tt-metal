@@ -216,7 +216,12 @@ StridedAllGatherMinimalMatmulAsync::tensor_return_value_t StridedAllGatherMinima
         attributes.strided_all_gather_async_struct,
         StridedAllGatherAsyncInputs{tensor_args.input_tensor, tensor_args.persistent_output_buffer});
 
-    // Matmul outputs: one per chunk (chunks == 1 by default), appended after the all-gather output.
+    // Matmul outputs: one per chunk (chunks == 1 by default), appended after the all-gather output. The matmul
+    // allocator splits N by chunks before validate runs.
+    TT_FATAL(
+        attributes.matmul_struct.chunks >= 1,
+        "StridedAllGatherMinimalMatmulAsync requires chunks >= 1, got chunks={}",
+        attributes.matmul_struct.chunks);
     auto minimal_matmul_output_tensors_vec = matmul_device_operation_t::create_output_tensors(
         attributes.matmul_struct, {strided_all_gather_output_tensor, tensor_args.weight_tensor});
 
