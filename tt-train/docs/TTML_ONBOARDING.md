@@ -1267,6 +1267,19 @@ TEST(OpsTest, MatmulBackward) {
 }
 ```
 
+### **Where a test goes**
+
+Test each behaviour once, in one language:
+
+- **Ops and kernels** (`ttml::ops`, `ttml::metal`): C++ gtests in `tests/ops/`. The merge gate runs only these
+  (`ttml_tests` without the `NIGHTLY_` tests), so they are the tests that keep a bad change out of main. Numerics
+  against a float64 reference, edge cases, program-cache hits and preallocated outputs belong here. Send NaN and
+  infinities as raw bf16 bits: the Python upload stores a NaN as an infinity.
+- **Python** (`tests/python/`): these run only in the L2 nightly, after the merge. Use them for code written in
+  Python (modules, models, trainers, autograd functions defined in Python). For a C++ op, only check its binding:
+  one call per entry point, its defaults, and the error type that reaches Python.
+- Do not mirror a C++ test in Python, or a Python test in C++.
+
 ### **Nightly Tests**
 
 Long-running tests are prefixed with `NIGHTLY_`:

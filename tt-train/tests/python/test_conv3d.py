@@ -4,7 +4,8 @@
 
 """``ttml.ops.conv.conv3d`` against ``torch.nn.functional.conv3d``.
 
-A few cases against the torch reference; the full case matrix lives in the C++ test. ttml takes channels-last
+Cases the C++ test (tests/ops/conv3d_op_test.cpp, merge gate) does not cover, against the torch reference: the
+fp32-storage autocast path and the wide patch-embed widths, plus the binding's errors. ttml takes channels-last
 activations ``[N, D, H, W, C]``; PyTorch uses ``[N, C, D, H, W]``. Weights are in the PyTorch layout
 ``[C_out, C_in, kD, kH, kW]`` in both.
 """
@@ -102,24 +103,6 @@ def _run_case(
         assert not x_ttml.is_grad_initialized(), "frozen input received a gradient"
     _assert_close(w_ttml.get_grad_tensor().to_numpy(FP32), w_torch.grad.numpy(), "grad_weight")
     _assert_close(b_ttml.get_grad_tensor().to_numpy(FP32).reshape(C_out), b_torch.grad.numpy(), "grad_bias")
-
-
-def test_conv3d_batch_stride_padding():
-    _run_case(N=2, spatial=(5, 6, 7), stride=(2, 2, 2), padding=(1, 1, 1))
-
-
-def test_conv3d_dilation_with_stride_and_padding():
-    _run_case(N=2, spatial=(7, 8, 9), dilation=(2, 1, 2), stride=(1, 2, 1), padding=(2, 1, 2))
-
-
-def test_conv3d_padding_beyond_kernel_span():
-    # span = 2 * (3 - 1) = 4; padding 5 takes the dX crop path with a dilated kernel
-    _run_case(spatial=(5, 6, 7), dilation=(2, 2, 2), padding=(5, 5, 5))
-
-
-@pytest.mark.parametrize("layout", [ttnn.Layout.ROW_MAJOR, ttnn.Layout.TILE], ids=["row_major", "tile"])
-def test_conv3d_unaligned_channels_with_batch(layout):
-    _run_case(N=2, C_in=24, C_out=40, padding=(1, 1, 1), layout=layout)
 
 
 # fp32 storage exercises the autocast path (parameters held in float32, computed in bf16), not fp32 compute.
