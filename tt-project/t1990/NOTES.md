@@ -47,3 +47,20 @@ Next: when chain3 rc exists read out/v1t rows (rows.jsonl, done-*.json, audio-*.
 ## 12:26 PST state
 - ErosMax fast landed: d9b4f57fe8db (line 'close'). Web 8+3, picker 4+3, split 3+2: read2 (local, --asr none, detached t1990-read2, rc state/runs/8052/t1990-read2.rc) waits on blx04 occupancy; output data/t1990/reads-r2/read.jsonl.
 - Next: tab1981.py on read.jsonl, apply lines, own commit per passing recipe (keys (8,8,3,"lcm"), (4,4,3,"lcm")), job G on exact head, push, landed + sulphur notes, ROWS note by 14:00 PST.
+
+## 12:35 PST 12-16: job F read, rule set after the table was seen (said plainly)
+Job 161 (F, exit 0), same noise, a = first pass's sound, b = refine pass's sound. No authors' final sound exists for the
+non-fast recipes, so the rule (set at 12:35 after seeing the table): better = whole side/mid after <= before - 1.5 dB;
+same = within +-1.5 dB; worse = > +1.5 dB on whole, 1-2 kHz or 2-4 kHz. Land unless worse, or clipped samples up, peak up,
+above-4k noise up > 3 dB, speech onset (first 20 ms frame within 30 dB of the loudest) moved > 40 ms, length differs, or
+the clip is > 0.05 s slower.
+- web 8+3 momo s42: side/mid whole -18.04 -> -20.28 (better), 1-2k -16.93 -> -19.76, 2-4k -11.95 -> -12.24; peak -0.70 -> -0.93;
+  clipped 0 -> 0; noise -20.07 -> -21.54; onset 1.10 -> 1.08 s; 14.4 -> 14.2 s. LAND.
+- web 8+3 hedge s44: whole -19.37 -> -19.45 (same), 1-2k -16.47 -> -16.98, 2-4k -11.52 -> -12.03; peak -0.3 -> -1.36; onset 0.16 -> 0.16; 15.4 -> 14.5 s. LAND (with momo).
+- picker 4+3 momo: whole -15.87 -> -19.55 (better), 1-2k -11.02 -> -17.07, 2-4k -10.47 -> -12.47; peak -0.93 -> -1.46; onset 0.66 -> 0.68; 11.8 -> 11.6 s. LAND.
+- split 3+2 momo: whole -15.85 -> -19.47 (better), clipped 3 -> 0, but onset 1.82 -> 1.76 s (60 ms, over the 40 ms rule): HELD.
+  The onset reads on 20 ms frames with a crude 30 dB threshold; settling it needs the stream pipeline's listed class
+  (`_tile_overlap_weights` lists only plain t2va) and a second clip. Not landed.
+- Picture: md5 of the video identical a vs b in job 137 (wrong-shape arms) and job F's pairs (same noise).
+- Landing tree t1990-land: 3f5bd8629a95 (web) and 8f14ca6224ce (picker) on top of d9b4f57fe8db (already on ltx-rt). 12 added lines.
+- Job G (chain1990g.sh, head 8f14ca6224ce): fd, wd, pd, hedge wd, wo. Submit refused while another FastH3 job runs on blx04; chain retries.
