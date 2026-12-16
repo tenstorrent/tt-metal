@@ -819,3 +819,8 @@ Order o1080 (12:52 PST, user msg 6773) changed nothing in this task.
   line was scored; 'STOP fl15' if an fl15 row is under its bar); the sound rows of out/j18, out/j17, out/j19 through stage-pic1971.sh
   (post 'ROWS lcm cells sound on 8f14ca6224ce'; fl6's pairs go back with them); finish-nine.sh once t1971-dev-nine.rc exists; any later
   look on label-free sheets; then the table per cell.
+- Correction, 13:18 PST: t1971-cpu-exabox ended at once with exit 75, no row scored: 'no qualified exabox node is listed in
+  harness/bin/fasth3-score-nodes.txt'. The 109 lines of score/list-exabox-b.txt (tx10, fl5p4, fl6, st10p4, st5p4, tx10p4, lists j14 and
+  j16) have no route now: exabox has no listed node, the copies to yyz2-c31u02 are stopped by the 13:02 PST update, and that update names
+  the project host's switch for the lines of fl10p4, st6, fl15, tx5 and st5 only (stricter reading). They wait: at the next wake try
+  `tt-project/harness/bin/fasth3-score-bean up`, or run them on the project host's four places if the coordinator names the switch for them.
