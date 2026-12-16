@@ -267,8 +267,9 @@
   model_family: Qwen
   skus:
     bh_quietbox_2:
-      # Passing runs take 37-44 min; cold weight conversion and a slow /mnt/MLPerf weight load add several minutes on top.
-      timeout: 60
+      # Longest recent Qwen3.6 run 44 min, plus about 7 min cold weight conversion (no TT_CACHE_PATH), minus the removed
+      # test_spec_batched_lossless; 57 keeps the bh_quietbox_2 unit_tier1 bucket at its 502-min budget.
+      timeout: 57
       tier: 1
   owner_id: U08HL8X1ECD # Aniruddha Tupe
   team: models
