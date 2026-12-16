@@ -210,7 +210,7 @@ Mm2dProgram build_batched_program(
         if (l1acc_en) {
             k.defines.emplace_back("PACKER_L1_ACC", "1");
         }
-        if (w.trb) {
+        if (w.tr_tiles()) {  // NWT R2: [N, K] or transposed-tile storage
             k.defines.emplace_back("AMM_IN1_TR", "1");
         } else {
             k.defines.emplace_back("AMM_FAST_MM", "1");
@@ -732,7 +732,7 @@ Mm2dProgram build_mm2d_program(
         k.core_ranges = all_cores;
         k.compile_time_args = comp_ct;
         k.defines = comp_def;
-        if (w.trb) {  // NAT: transposed in1 tiles: matmul_block (no row loop, so no remainder subblock)
+        if (w.tr_tiles()) {  // NAT / NWT R2: transposed in1 tiles: matmul_block (no row loop, so no remainder subblock)
             TT_FATAL(!rem, "automatmul 2D: an [N, K] weight needs whole subblocks (no AMM_REM_W)");
             k.defines.emplace_back("AMM_IN1_TR", "1");
         } else {

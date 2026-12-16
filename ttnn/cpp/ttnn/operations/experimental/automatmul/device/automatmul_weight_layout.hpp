@@ -54,6 +54,14 @@ struct WeightLayout {
     // with the tile indices swapped and each tile transposed in the unpacker, as tt-metal's transpose_b). 1D / 2D only.
     bool il = false;
     bool trb = false;
+    // NWT R2: the weight's tiles are stored transposed (ttnn.Tile((32, 32), transpose_tile=True): transpose within face
+    // and of faces, e.g. gpt-oss's packed experts): tile indices natural, each tile transposed back in the unpacker
+    // (matmul_block's transpose argument, as tt-metal's IN1_TRANSPOSE_TILE). Any layout: strips, tile by tile, batched.
+    bool ttr = false;
+    // the compute transposes each in1 tile (matmul_block's transpose, no row loop): [N, K] storage (trb) transposes
+    // the tiles, transposed storage (ttr) transposes them back; both cancel, as tt-metal's get_matmul_tile flips the
+    // transpose flag under transpose_b (matmul_utilities.cpp get_matmul_tile)
+    bool tr_tiles() const { return trb != ttr; }
     // NAT round 3: a batched weight [1, B, K, N] (per head / per expert; il): B independent [K, N] matrices, batch b's
     // tile (k, n) at page (b Kt + k) Nt + n; the batched mode only
     uint32_t batch = 1;
@@ -93,6 +101,12 @@ struct WeightLayout {
     // the C++ call path's per-weight state (planned call signatures, the last call): native_matmul.cpp; not content
     mutable std::shared_ptr<CallCache> call_cache;
 };
+
+// NWT R2: hw::mm_pair_cycles' `fast` argument for this weight: transposed in1 tiles run matmul_block (no row loop),
+// otherwise the default rule (fast_mm(th) and sw >= sh)
+inline std::optional<bool> mm_fast_of(const WeightLayout& w) {
+    return w.tr_tiles() ? std::optional<bool>(false) : std::nullopt;
+}
 
 // A fused activation, normalised as _hw.act_key + act_variant: (op, p0, p1, p2), p2 carrying the implementation bits.
 struct ActKey {

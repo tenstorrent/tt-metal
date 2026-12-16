@@ -321,6 +321,14 @@ def _wrap_checks(t, transposed=False):
             raise ValueError("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 "
                              "interleaved, WIDTH or BLOCK_SHARDED, or ttnn.experimental.automatmul.prepare_weight(device, w)")
         return "l1_tiles" if mc.buffer_type == ttnn.BufferType.L1 else "interleaved_tiles"
+    if batched and mc.buffer_type == ttnn.BufferType.L1:
+        raise ValueError("a batched second operand in L1 ([..., B, K, N]: attention's K / V, a GDN recurrence's state) is refused for now (NWT-3, DESIGN 2.43: the batched mode measured 1.0-2.2x slower than tt-metal's reuse program on these shapes, exabox 285977); keep it in DRAM, or use ttnn.matmul")
+    if batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and (
+            t.dtype in _DTYPES or t.dtype == ttnn.float32) and (
+            mc.memory_layout in (ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED)):
+        # NAT round 3: a batched weight [..., B, K, N] (per head / per expert) in DRAM, any float dtype: read in place
+        # by the batched mode (L1: NWT-3, refused above)
+        return "batched"
     if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
             ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED) + (
             (ttnn.TensorMemoryLayout.HEIGHT_SHARDED,) if batched else ()):
@@ -483,14 +491,16 @@ def input_tile_height(w, M):
     return w.tile_h_for(M)
 
 
-# Raw ttnn weights passed to matmul: wrapped once (in place) and cached per tensor buffer. The key is everything the
-# wrapper (its checks, layout and plans) depends on: device, buffer address, logical and padded shape, dtype, layout
-# (TILE / ROW_MAJOR), tile shape, the whole memory config (layout, buffer type, shard grid / shape / orientation, ND
-# shard spec), fidelity and transpose_b. Another tensor later allocated at the same address with all of these equal
-# reuses the entry, which is correct: the weight is read in place from that address on every call. Any difference
-# (a freed weight's address reused by a different-shaped, -typed, -laid-out or -sharded one) is a new entry, so the
-# refusal checks and the planner run again. The entry does not keep the tensor alive between calls. (The program cache
-# key also carries the weight tensor's spec: native_launch_hash.)
+# Raw ttnn weights passed to matmul: wrapped once (in place) and cached per tensor spec. NWT R3 (2026-12-16): the key
+# is everything the wrapper (its checks, layout and plans) depends on, and not the buffer address: device, logical and
+# padded shape, dtype, layout (TILE / ROW_MAJOR), tile shape and transpose, the whole memory config (layout, buffer type,
+# shard grid / shape / orientation, ND shard spec), fidelity and transpose_b. The layout and its plans never depend on
+# the address (interleaved pages start at bank 0 whatever the address; a sharded buffer's pages follow its spec), and
+# the call takes the address from the tensor it is given (the program factory patches it through the io slots; the
+# program cache key carries no address: native_launch_hash). So a runtime second operand re-allocated every call
+# (attention, GDN state, MoE combine) and every same-spec weight of a model share one entry: one wrap and one plan per
+# call signature instead of one per address (the per-address key re-planned every call: milliseconds, slower than
+# tt-metal; DROPIN_AUDIT item 21). The entry does not keep the tensor alive between calls.
 _RAW = collections.OrderedDict()
 _RAW_MAX = 1024
 RAW_DEFAULT_FIDELITY = "HiFi2"  # ttnn.linear's default for a bf16 activation without a program config
@@ -500,9 +510,9 @@ def _raw_key(t, fid, transposed=False):
     """_RAW's key of a raw weight tensor (see above). fid: the fidelity name."""
     mc = t.memory_config()
     ss = mc.shard_spec
-    return (id(t.device()), t.buffer_address(), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
+    return (id(t.device()), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
             mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid, bool(transposed), t.layout,
-            tuple(t.tile.tile_shape), str(mc))
+            tuple(t.tile.tile_shape), bool(t.tile.transpose_within_face), str(mc))
 
 
 def _raw_weight(t, fidelity, transposed=False):

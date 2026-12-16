@@ -93,7 +93,7 @@ uint64_t WeightLayout::content_hash() const {
                        uint64_t(tb), uint64_t(pairs), uint64_t(n_half), uint64_t(out_perm), uint64_t(kt8), uint64_t(kr),
                        uint64_t(gx), uint64_t(gy), uint64_t(dst_fp32), uint64_t(il), uint64_t(trb), uint64_t(batch),
                        uint64_t(bpb), uint64_t(l1_banks), uint64_t(l1_shr), uint64_t(l1_shc), uint64_t(ox), uint64_t(oy),
-                       uint64_t(subdev)}) {
+                       uint64_t(subdev), uint64_t(ttr)}) {
         combine(h, v);
     }
     for (const auto& [c, v] : co) {

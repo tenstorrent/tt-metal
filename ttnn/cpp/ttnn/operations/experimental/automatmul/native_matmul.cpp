@@ -453,7 +453,10 @@ Tensor matmul(
     }
     // NAT-4 transpose_a: a is [..., K, M] (the 1D / 2D in0 reads swap the tile strides, compute transposes the tiles)
     const uint32_t a_K = tra ? shape[-2] : shape[-1];
-    if (a_K != layout->K) {
+    // NWT: K is compared in whole tiles, as tt-metal's matmul (validate_matmul_matrix_dimensions: Kt of the padded
+    // shapes): a logical K that is not a multiple of 32 (gemma4-26B's MoE combine, K = 8) runs on the padded tile, whose
+    // padding is zero in both operands as tt-metal assumes. layout->K is the weight's padded K.
+    if ((a_K + 31) / 32 * 32 != layout->K) {
         refuse("input K = " + std::to_string(a_K) + " does not match weight K = " + std::to_string(layout->K));
     }
     if (a.layout() != tt::tt_metal::Layout::TILE) {

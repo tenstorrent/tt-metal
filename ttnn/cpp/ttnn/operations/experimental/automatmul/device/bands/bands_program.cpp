@@ -605,7 +605,8 @@ BandsProgram build_bands_program(
         ck.runtime_args.emplace_back(
             CoreCoord{c.first, c.second}, std::vector<uint32_t>{member ? 1u : 0u, mw != wa ? 1u : 0u, ks_role, ks - 1});
     }
-    ck.defines = hw::fast_mm_defines(th);
+    // NWT R2: transposed-tile storage: each in1 tile transposed in the unpacker (matmul_block, no row loop)
+    ck.defines = w.tr_tiles() ? hw::Defines{{"AMM_IN1_TR", "1"}} : hw::fast_mm_defines(th);
     if (otb_raw % 64 || debug::get("TOUT") == std::optional<std::string>("reconf")) {
         // NAT-4: a block-float output in tiny tiles: the packer reconfigured to cb_out before the final pack in every
         // path (SPILL 0 packed it on the hw-startup configuration and returned garbage at M 16)

@@ -98,6 +98,7 @@ struct Cfg {
     // NAT: a tile-by-tile weight (WeightLayout::il): bank loads per K block from the page map (kt: the weight's K tiles;
     // trb: stored [N, K], tile (k, n) at page n Kt + k)
     bool il = false, trb = false;
+    bool mmb = false;  // NWT R2: transposed-tile storage (WeightLayout::ttr): matmul_block runs, priced as such
     uint32_t kt = 0;
     std::optional<Geo> geo;  // absent: tt_cfg (tt-metal's own program)
     std::optional<double> oscale;  // epilogue keys, present only when not the default
@@ -133,6 +134,7 @@ struct CandKw {
     std::vector<Place> places{Place::Blind, Place::Near, Place::Rows};
     bool w_interleaved = false, pair = false;
     bool il = false, trb = false;  // NAT: WeightLayout::il / trb (the read's bank map)
+    bool mmb = false;              // NWT R2: WeightLayout::ttr: matmul_block priced
     double oscale = 1.0;
     uint32_t ocb = 2048;
     uint32_t atb = 2048;  // activation bytes per tile (hw::dt_tile_bytes(idt, 32))
