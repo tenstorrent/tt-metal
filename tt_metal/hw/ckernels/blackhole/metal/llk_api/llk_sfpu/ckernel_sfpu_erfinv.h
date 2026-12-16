@@ -22,7 +22,8 @@ namespace sfpu {
 // The tail is a polynomial in u itself rather than in sqrt(-u) - 3, so no square root is needed.
 // Exact-arithmetic relative error: 5.7e-6 on the central and 1.3e-5 on the tail polynomial. The
 // ln(1 - x^2) argument uses the log's bf16 polynomial: its 8.9e-4 absolute error in u bounds the
-// result at 2.3e-4 relative.
+// result at 2.3e-4 relative. The argument is formed as (1 - x) * (1 + x): the factor that goes to zero
+// near |x| = 1 is exact, which keeps the tail accurate there.
 //
 // Evaluated in u rather than -u: the negation is free (odd coefficients change sign) and the
 // log's result feeds the polynomial directly. x = +/-1 gives u = -inf and a +inf tail
@@ -33,7 +34,7 @@ namespace sfpu {
 // Returns p(u) = erfinv(x) / x, not erfinv(x).
 template <bool APPROXIMATION_MODE>
 sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
-    sfpi::vFloat u = calculate_log_body<false, false, false>(1.0f - x * x, 0);
+    sfpi::vFloat u = calculate_log_body<false, false, false>((1.0f - x) * (1.0f + x), 0);
 
     // Central polynomial, u in [-7, 0], degree 7.
     sfpi::vFloat p = -0x1.3p-22f;
