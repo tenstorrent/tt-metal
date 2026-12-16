@@ -337,3 +337,63 @@ def test_interleaved_to_sharded_grid_sized_after_normalizing(device):
         padded, ttnn.CoreCoord(3, 1), [64, 32], ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.ShardOrientation.ROW_MAJOR
     )
     assert_equal(torch_input, ttnn.to_torch(result))
+
+
+@pytest.mark.parametrize(
+    "logical_shape, padded_shape, shard_shape",
+    [
+        ([1, 1, 3, 100, 158], [1, 1, 3, 128, 160], [2, 96, 96]),
+        ([2, 2, 3, 64, 96], [2, 2, 3, 64, 96], [1, 64, 64]),
+    ],
+)
+def test_tilize_with_val_padding_rank_5_to_nd_sharded(device, logical_shape, padded_shape, shard_shape):
+    """A rank-5 tilize into ND-sharded memory gets its rank back through a reshape, which redistributes the shards."""
+    torch.manual_seed(0)
+    torch_input = torch.randn(logical_shape).bfloat16()
+    row_major = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 3))])
+    memory_config = ttnn.MemoryConfig(
+        buffer_type=ttnn.BufferType.L1,
+        nd_shard_spec=ttnn.NdShardSpec(ttnn.Shape(shard_shape), grid, ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    result = ttnn.tilize_with_val_padding(row_major, ttnn.Shape(padded_shape), 0.0, memory_config=memory_config)
+    assert list(result.shape) == logical_shape
+    assert_equal(torch_input, ttnn.to_torch(result))
+
+
+@pytest.mark.parametrize(
+    "logical_shape, padded_shape",
+    [
+        ([1, 1, 64, 96], [1, 1, 64, 128]),
+        ([1, 1, 50, 70], [1, 1, 96, 128]),
+        ([3, 40, 72], [3, 64, 128]),
+        ([2, 2, 1, 64, 96], [2, 2, 1, 64, 128]),
+    ],
+)
+@pytest.mark.parametrize("pad_value", [None, -2.5])
+def test_reshape_rebuild_keeps_bfloat16_bits(device, logical_shape, padded_shape, pad_value):
+    """Rebuilding a bfloat16 tensor on the default tile grid keeps every bit, NaNs included (packing bfloat16 would turn
+    them into infinities, #31406), and pads with the requested value."""
+    torch.manual_seed(0)
+    full = (torch.randn(padded_shape) * 100).bfloat16()
+    logical = tuple(slice(0, d) for d in logical_shape)
+    values = full[logical].clone()
+    bits = values.view(torch.int16).view(-1)
+    bits[5], bits[6], bits[7], bits[-3] = 0x7FC0, -0x0040, 0x7F81, 0x7F80
+    full[logical] = values
+    viewed = ttnn.reshape(
+        ttnn.from_torch(full, layout=ttnn.TILE_LAYOUT, device=device),
+        ttnn.Shape(logical_shape),
+        ttnn.Shape(padded_shape),
+    )
+    assert list(viewed.padded_shape) == padded_shape
+    kwargs = {} if pad_value is None else {"pad_value": pad_value}
+    rebuilt = ttnn.reshape(viewed, viewed.shape, **kwargs)
+    assert list(rebuilt.padded_shape) != padded_shape
+    result = ttnn.to_torch(rebuilt).contiguous()
+    assert torch.equal(result.view(torch.int16), values.contiguous().view(torch.int16))
+    padded_readback = ttnn.from_device(rebuilt).to_torch_with_padded_shape()
+    if pad_value is not None:
+        padding = torch.ones(list(rebuilt.padded_shape), dtype=torch.bool)
+        padding[logical] = False
+        assert (padded_readback[padding] == torch.tensor(pad_value).bfloat16()).all()
