@@ -9,7 +9,8 @@
 // writes them again on every program-cache hit, with the arena's CBs (common/args_table.hpp write_program_addresses).
 //
 // Contract (what the caller provides and may rely on):
-//  * Cores: the flat expert occupies FlatRoutedExpertPlan::arena_cores() (gate/up, down, relays, idle gate/up cores).
+//  * Cores: the flat expert occupies FlatRoutedExpertPlan::arena_cores() (gate/up, down, X feeders, idle gate/up
+//  cores).
 //    The caller's kernels go on other cores. The flat expert creates 16 semaphores (ids 0..15) on its cores only, and
 //    its CBs on its cores only (ids 0, 1, 2, 3, 6, 7, 16).
 //  * L1: every arena-backed CB lies inside `tensors.arena` (>= plan.arena_tiles x 32 rows a core, sharded over at
@@ -51,7 +52,7 @@ class MeshDevice;
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
 // Buffers whose addresses the flat expert's runtime args carry (re-applied on every program-cache hit).
-enum class FlatAddr : uint8_t { X, Y, Counts, Regions, Ids, GateUp, Down, Done, Arena, Words, TokenIndex, Count };
+enum class FlatAddr : uint8_t { X, Y, Counts, Regions, Ids, GateUp, Down, Done, Arena, TokenIndex, Count };
 
 struct FlatAddrPatch {
     tt::tt_metal::KernelHandle kernel;
