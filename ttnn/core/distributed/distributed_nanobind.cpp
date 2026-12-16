@@ -9,7 +9,10 @@
 
 #include <tt_stl/reflection.hpp>
 #include <cstddef>
+#include <limits>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <optional>
 #include <sstream>
 #include <vector>
@@ -36,6 +39,9 @@
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
+#include <tt-metalium/discovery/metal_device_properties.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <internal/mesh_device.hpp>
@@ -160,6 +166,11 @@ void py_module_types(nb::module_& mod) {
     nb::class_<MeshMapperConfig::Shard>(mod, "PlacementShard");
 
     nb::class_<MeshDevice>(mod, "MeshDevice", nb::dynamic_attr());
+    // Weakly referenceable so tests can observe when a MetalEnv is released.
+    nb::class_<MetalEnv>(
+        mod, "MetalEnv", nb::is_weak_referenceable(), "Runtime environment for one homogeneous cluster of devices.");
+    nb::class_<MetalDeviceProperties>(
+        mod, "MetalDeviceProperties", "Hardware properties of the devices in a MetalEnv.");
     nb::class_<MeshDeviceView>(mod, "MeshDeviceView");
     nb::class_<MeshShape>(mod, "MeshShape", "Shape of a mesh device.");
     nb::class_<MeshCoordinate>(mod, "MeshCoordinate", "Coordinate within a mesh device.");
@@ -715,6 +726,8 @@ void py_module(nb::module_& mod) {
 
     auto py_mesh_to_tensor = static_cast<nb::class_<MeshToTensor>>(mod.attr("CppMeshToTensor"));
 
+    // Process-default context. Kept as its own function, unchanged, so the default-context path is a separate API
+    // that can be deprecated later without touching the MetalEnv path below.
     mod.def(
         "open_mesh_device",
         nb::overload_cast<
@@ -735,6 +748,113 @@ void py_module(nb::module_& mod) {
         nb::arg("offset") = nb::none(),
         nb::arg("physical_device_ids") = nb::cast(std::vector<int>{}),
         nb::arg("worker_l1_size") = DEFAULT_WORKER_L1_SIZE);
+
+    // Overload that opens the mesh in the given MetalEnv. env is the first parameter so nb::keep_alive<0, 1> ties the
+    // returned mesh to the MetalEnv it was opened from. The env-less overload above is kept as its own function.
+    mod.def(
+        "open_mesh_device",
+        [](MetalEnv& env,
+           size_t l1_small_size,
+           size_t trace_region_size,
+           size_t num_command_queues,
+           const tt::tt_metal::DispatchCoreConfig& dispatch_core_config,
+           const std::optional<MeshShape>& mesh_shape,
+           const std::optional<MeshCoordinate>& offset,
+           const std::vector<int>& physical_device_ids,
+           size_t worker_l1_size) -> std::shared_ptr<MeshDevice> {
+            if (num_command_queues > std::numeric_limits<uint8_t>::max()) {
+                throw std::invalid_argument(
+                    "num_command_queues must be at most " + std::to_string(std::numeric_limits<uint8_t>::max()));
+            }
+            return MeshDevice::open_mesh_device(
+                env,
+                tt::tt_metal::distributed::MeshDeviceConfig(mesh_shape, offset, physical_device_ids),
+                tt::tt_metal::distributed::OpenMeshDeviceOptions{
+                    .l1_small_size = l1_small_size,
+                    .trace_region_size = trace_region_size,
+                    .num_command_queues = static_cast<uint8_t>(num_command_queues),
+                    .dispatch_core_config = dispatch_core_config,
+                    .worker_l1_size = worker_l1_size,
+                });
+        },
+        nb::kw_only(),
+        nb::arg("env"),
+        nb::arg("l1_small_size"),
+        nb::arg("trace_region_size"),
+        nb::arg("num_command_queues"),
+        nb::arg("dispatch_core_config"),
+        nb::arg("mesh_shape") = nb::none(),
+        nb::arg("offset") = nb::none(),
+        nb::arg("physical_device_ids") = nb::cast(std::vector<int>{}),
+        nb::arg("worker_l1_size") = DEFAULT_WORKER_L1_SIZE,
+        nb::keep_alive<0, 1>());
+
+    auto py_metal_env = static_cast<nb::class_<MetalEnv>>(mod.attr("MetalEnv"));
+    py_metal_env
+        .def(
+            "__init__",
+            [](MetalEnv* self, std::optional<std::string> mock_cluster_desc_path) {
+                // MetalEnv is neither copyable nor movable, so construct it in place.
+                new (self) MetalEnv(MetalEnvDescriptor{.mock_cluster_desc_path = std::move(mock_cluster_desc_path)});
+            },
+            nb::arg("mock_cluster_desc_path") = nb::none(),
+            R"doc(
+            Create a MetalEnv for the physical cluster, or for a mock cluster.
+
+            Only one MetalEnv for the physical cluster may exist at a time. Any number of mock MetalEnvs may exist.
+
+            Args:
+                mock_cluster_desc_path (str, optional): A cluster descriptor path, or a bare filename such as
+                    ``"wormhole_N150.yaml"`` that is searched for in the known cluster descriptor directories.
+                    ``None`` selects the physical cluster. An empty string is not a mock cluster.
+
+            Raises:
+                RuntimeError: If the cluster cannot be initialized, or a physical MetalEnv already exists.
+            )doc")
+        .def_prop_ro(
+            "is_mock_device",
+            [](const MetalEnv& env) { return env.get_descriptor().is_mock_device(); },
+            "True if this MetalEnv is backed by a mock cluster.")
+        .def(
+            "get_num_pcie_devices",
+            &MetalEnv::get_num_pcie_devices,
+            "Return the total number of PCIe devices in this environment.")
+        .def(
+            "get_num_available_devices",
+            &MetalEnv::get_num_available_devices,
+            "Return the number of available devices in this environment.")
+        .def(
+            "get_device_properties",
+            &MetalEnv::get_device_properties,
+            nb::keep_alive<0, 1>(),
+            R"doc(
+            Return the hardware properties of the devices in this environment.
+
+            The returned object keeps this MetalEnv alive.
+            )doc");
+
+    static_cast<nb::class_<MetalDeviceProperties>>(mod.attr("MetalDeviceProperties"))
+        .def_prop_ro("arch_name", &MetalDeviceProperties::arch_name, "Human-readable name of the architecture.")
+        .def_prop_ro(
+            "node_local_mem_size",
+            &MetalDeviceProperties::node_local_mem_size,
+            "Size in bytes of each Tensix core's node local memory.")
+        .def_prop_ro(
+            "max_worker_node_local_mem_unreserved_size",
+            &MetalDeviceProperties::max_worker_node_local_mem_unreserved_size,
+            "Maximum usable worker node local memory in bytes when the ring-buffer size is 0.")
+        .def_prop_ro(
+            "node_local_mem_alignment",
+            &MetalDeviceProperties::node_local_mem_alignment,
+            "Required address alignment in bytes for node local memory allocations.")
+        .def_prop_ro(
+            "dram_alignment",
+            &MetalDeviceProperties::dram_alignment,
+            "Required address alignment in bytes for DRAM allocations.")
+        .def_prop_ro(
+            "num_dataflow_buffers",
+            &MetalDeviceProperties::num_dataflow_buffers,
+            "Maximum number of dataflow buffers per core.");
     // Release GIL: close can block a long time; other threads need it to run Python (e.g. real-time profiler
     // callbacks).
     mod.def("close_mesh_device", &close_mesh_device, nb::arg("mesh_device"), nb::call_guard<nb::gil_scoped_release>());

@@ -650,6 +650,7 @@ def open_mesh_device(
     offset: Optional[ttnn.MeshCoordinate] = None,
     physical_device_ids: List[int] = [],
     worker_l1_size: int = ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
+    env: Optional[ttnn.MetalEnv] = None,
 ):
     """
     Open a mesh device with the specified configuration.
@@ -666,6 +667,8 @@ def open_mesh_device(
         offset (ttnn.MeshCoordinate, optional): Offset in logical mesh coordinates for the mesh device. Defaults to None.
         physical_device_ids (List[int], optional): List of physical device IDs to use. Defaults to [].
         worker_l1_size (int, optional): Size of the usable worker L1 memory. Defaults to ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE.
+        env (ttnn.MetalEnv, optional): The MetalEnv the mesh is opened in. Defaults to None, which opens the mesh in the
+            process-default context. The returned mesh keeps the MetalEnv alive.
 
     Returns:
         ttnn._ttnn.multi_device.MeshDevice: The opened mesh device.
@@ -673,6 +676,21 @@ def open_mesh_device(
     """
     # Fetch the matmul config model if it was turned on but isn't there yet (ttnn/ttnn/matmul_model/__init__.py)
     ttnn.matmul_model.download_if_enabled()
+    if env is not None:
+        # Use the raw C++ default config: the ttnn.DispatchCoreConfig wrapper resolves against the process-default
+        # context, which opens a second physical cluster when a physical MetalEnv is already open.
+        return ttnn._ttnn.multi_device.open_mesh_device(
+            env=env,
+            l1_small_size=l1_small_size,
+            trace_region_size=trace_region_size,
+            num_command_queues=num_command_queues,
+            dispatch_core_config=dispatch_core_config or ttnn._ttnn.device.DispatchCoreConfig(),
+            mesh_shape=mesh_shape,
+            offset=offset,
+            physical_device_ids=physical_device_ids,
+            worker_l1_size=worker_l1_size,
+        )
+    # Process-default context. Kept as its own call so it can be deprecated separately.
     return ttnn._ttnn.multi_device.open_mesh_device(
         l1_small_size=l1_small_size,
         trace_region_size=trace_region_size,
