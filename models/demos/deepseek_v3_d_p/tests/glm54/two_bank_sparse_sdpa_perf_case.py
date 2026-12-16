@@ -225,6 +225,7 @@ class TwoBankSparseSdpaPerfCase:
         second_real_data: RealData | None = None,
         module_factory=None,
         raw_input: bool = False,
+        distinct_bank_a: bool = False,
     ):
         self.mesh, self.prior, self.profile = mesh_device, prior, topk_profile
         self.real, self.second_real = real_data, second_real_data
@@ -312,7 +313,7 @@ class TwoBankSparseSdpaPerfCase:
             self.hidden = self._chunk_input(timed_data, prior)
         self.hidden_raw = self._raw_chunk_input(timed_data, prior) if raw_input else None
         t0 = time.perf_counter()
-        self._fill_bank_a()
+        self._fill_bank_a(distinct_bank_a)
         self._fill_ring()
         ttnn.synchronize_device(mesh_device)
         self._pass1_weights = None
@@ -368,15 +369,15 @@ class TwoBankSparseSdpaPerfCase:
         host = ttnn.to_torch(ttnn.get_device_tensors(topk)[0]).to(torch.int64) & 0xFFFFFFFF
         return int(host[(host < self.prior)].unique().numel())
 
-    def _packed_rows(self, seed: int) -> ttnn.Tensor:
-        """Generate one chunk of scaled-FP8 rows, identical on each chip."""
+    def _packed_rows(self, seed: int, *, shard=False) -> ttnn.Tensor:
+        """Shard a full chunk for accuracy checks, or replicate a chip's rows for timing setup."""
         storage = self.cache.storage
         rows = seeded_kvpe_cache(
             self.mesh,
             1,
-            CHUNK_TOKENS // (self.sp * self.tp),
+            CHUNK_TOKENS if shard else CHUNK_TOKENS // (self.sp * self.tp),
             "fp8",
-            ttnn.ReplicateTensorToMesh(self.mesh),
+            ttnn.ShardTensorToMesh(self.mesh, dim=2) if shard else ttnn.ReplicateTensorToMesh(self.mesh),
             seed,
         )
         rows.update_tensor_topology(storage.tensor_topology())  # each chip writes its own rows of the chunk
@@ -394,22 +395,27 @@ class TwoBankSparseSdpaPerfCase:
                 cluster_axis=None,
             )
 
-    def _fill_bank_a(self) -> None:
+    def _fill_bank_a(self, distinct: bool) -> None:
         """Fill bank A through the timed chunk. For captured groups, pass 1 fills the full MLA
         Block's slot and the shared slots stay zero. Seed all other slots.
         """
         real_groups = [g for g in range(len(self.groups)) if self.group_data[g] is not None]
         real_slots = {self.ids.index(layer) for g in real_groups for layer in self.groups[g]}
-        self._fill_bank_a_synthetic([slot for slot in range(self.cache_layers) if slot not in real_slots])
+        synthetic = [slot for slot in range(self.cache_layers) if slot not in real_slots]
+        if distinct:
+            for slot in synthetic:
+                self._fill_bank_a_synthetic([slot], seed=1000 + slot * FILL_VARIANTS, shard=True)
+        else:
+            self._fill_bank_a_synthetic(synthetic)
         for g in real_groups:
             self.pass1_natural[g] = self._fill_bank_a_real(self.groups[g][0], self.group_data[g])
             self.topks[g] = topk_to_device(self.mesh, self.pass1_natural[g], self.prior)
 
-    def _fill_bank_a_synthetic(self, slots) -> None:
+    def _fill_bank_a_synthetic(self, slots, *, seed=1000, shard=False) -> None:
         """Fill the selected slots through the normal cache write path."""
         if not slots:
             return
-        variants = [self._packed_rows(1000 + v) for v in range(FILL_VARIANTS)]
+        variants = [self._packed_rows(seed + v, shard=shard) for v in range(FILL_VARIANTS)]
         for c in range(self.max_positions // CHUNK_TOKENS):
             self._write_chunk(variants[c % FILL_VARIANTS], c * CHUNK_TOKENS, slots)
         free(variants)

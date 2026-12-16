@@ -28,6 +28,7 @@ from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.measure.trace import segmented_traced_us
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
 
 
 def _per_chip(t):
@@ -44,23 +45,37 @@ def _bitwise_failure(expected, actual, layer):
     return None
 
 
+def _overwrite_receiver_prefix(case, compact):
+    """Replace only the receiver's bank-A rows, leaving the window in the compact buffer intact."""
+    sender = case.mla_by_layer[LOOP_LAYERS[0]]
+    plan = sender._sparse_dispatch_plan(sender._two_bank._joint[1], sender._pass2_prefix_rows, None)
+    storage = case.cache.storage
+    slot = sender._sparse_dispatch_slot_kwargs(storage, sender._cache_batch_idx(0, 0), case.metadata)
+    sender._kv_send(storage, compact, plan, Part.PREFIX, slot)
+
+
 def _attention_outputs(case, presend: bool):
     """Capture each layer's query and attention output before the buffers are reused."""
     recorded = {}
+    wrong_prefix = None
     for layer in LOOP_LAYERS:
         mla = case.mla_by_layer[layer]
         original = mla._finish_sparse_chunked_attn
 
         def wrapper(*, tt_q, _layer=layer, _original=original, **kw):
+            nonlocal wrong_prefix
             q_copy = ttnn.clone(tt_q, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             out = _original(tt_q=tt_q, **kw)
             recorded[_layer] = [q_copy, ttnn.clone(out, memory_config=ttnn.DRAM_MEMORY_CONFIG)]
+            if presend and _layer == LOOP_LAYERS[1]:
+                _overwrite_receiver_prefix(case, kw["kvpe_dev"].storage)
+                wrong_prefix = _original(tt_q=ttnn.clone(q_copy, memory_config=ttnn.DRAM_MEMORY_CONFIG), **kw)
             return out
 
         with patch.object(mla, "_finish_sparse_chunked_attn", wrapper):
             free(case.forward(layer, presend=presend))
     ttnn.synchronize_device(case.mesh)
-    return recorded
+    return recorded, wrong_prefix
 
 
 def _dense_reference(case, layer, q_copy):
@@ -81,8 +96,8 @@ def _dense_reference(case, layer, q_copy):
 @pytest.mark.parametrize("presend", [False, True], ids=["inline", "presend"])
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
 def test_glm54_two_bank_dispatch_matches_dense_gather(make_two_bank_case, mesh_device, device_params, layer, presend):
-    case = make_two_bank_case(GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,))
-    recorded = _attention_outputs(case, presend)
+    case = make_two_bank_case(GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,), distinct_bank_a=True)
+    recorded, wrong_prefix = _attention_outputs(case, presend)
     failures = []
     refs = {}
     outputs = {}
@@ -115,11 +130,18 @@ def test_glm54_two_bank_dispatch_matches_dense_gather(make_two_bank_case, mesh_d
         elif mismatch is not None:
             failures.append(mismatch)
         free([ref, q_copy])
-    # Negative control. Swapping the two references must break equality.
-    other = dict(zip(LOOP_LAYERS, reversed(LOOP_LAYERS)))
-    for loop_layer in LOOP_LAYERS:
-        if _bitwise_failure(refs[other[loop_layer]], outputs[loop_layer], loop_layer) is None:
-            failures.append(f"layer {loop_layer}: equals layer {other[loop_layer]}'s reference (control)")
+    if presend:
+        receiver = LOOP_LAYERS[1]
+        control = _per_chip(wrong_prefix)
+        if not all(torch.isfinite(t).all() for t in control):
+            failures.append("wrong-prefix control produced non-finite values")
+        elif _bitwise_failure(refs[receiver], control, receiver) is None:
+            failures.append("receiver still matches dense gather with the sender's prefix")
+        free(wrong_prefix)
+    else:
+        for current, other in zip(LOOP_LAYERS, reversed(LOOP_LAYERS)):
+            if _bitwise_failure(refs[other], outputs[current], current) is None:
+                failures.append(f"layer {current}: equals layer {other}'s reference (control)")
     free([recorded[L][1] for L in LOOP_LAYERS])
     assert not failures, "; ".join(failures)
 
@@ -150,7 +172,6 @@ def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_pa
     The joint list has 128 window entries and 2,048 top-k entries. Its width
     requires k_chunk=128. Only steps with a ceiling can fail on time.
     """
-    from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
     require_high_power("GLM-5.4 two-bank dispatch perf")
