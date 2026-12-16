@@ -21,12 +21,15 @@ struct ReshapeViewTiledProgramFactory {
         Tensor& tensor_return_value);
 };
 
-// Runs a tiled reshape from [A, R_in, C] to [B, R_out, C] for rank-3 tensors
-// with 32x32 tiles, where each output row is one input row, in order. The
-// kernels work out which input rows each output tile needs from the shapes,
-// which they get as runtime args, so no page map is needed. This factory runs
-// only with TileReshapeMapMode::RUNTIME_ROWS, on the calls that
-// native_takes_row_factory in reshape.cpp selects.
+// This factory runs a tiled reshape that keeps the last dim, from [A, R_in, C]
+// to [B, R_out, C] for rank-3 tensors with standard 32x32 tiles. Each output
+// row is one input row, in order. The kernels compute which input rows each
+// output tile takes from the shapes, passed as runtime args, so it needs no
+// host-built page map and no DRAM for one. For interleaved tensors its
+// binaries do not depend on the shapes; a sharded tensor's accessor compiles
+// its shard shape in. It runs only with TileReshapeMapMode::RUNTIME_ROWS.
+// reshape.cpp's native_takes_row_factory keeps the calls this accepts away from
+// codegen; both use reshape_tiled_rows_layout.
 bool reshape_view_tiled_keeps_last_dim(const ReshapeViewParams& operation_attributes, const Tensor& input);
 bool reshape_view_tiled_keeps_last_dim(
     const Tensor& input, const ttnn::Shape& output_shape, const ttnn::Shape& output_padded_shape);
@@ -51,9 +54,10 @@ struct ReshapeViewTiledRowsProgramFactory {
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
-// Returns true when one row-factory program can serve every shape with the same
-// last dim. This needs runtime_rows, an interleaved input and output, and no sub
-// core grid.
+// Returns true when a row-factory program serves every shape with the same last
+// dim. That needs runtime_rows, a tiled reshape that keeps the last dim, an
+// interleaved input and output and no sub core grid. The program then runs on
+// the whole grid, and the cores past the work get no tiles.
 bool reshape_view_tiled_rows_is_shape_free(const ReshapeViewParams& operation_attributes, const Tensor& input);
 
 }  // namespace ttnn::prim

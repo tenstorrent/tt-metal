@@ -210,9 +210,9 @@ ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
             ttsl::hash::type_hash<TypecastDeviceOperation>, without_flag, tensor_args);
     }
     TT_ASSERT(std::holds_alternative<TypecastRowMajorChunkedProgramFactory>(select_program_factory(args, tensor_args)));
-    // The kernels take the row counts as runtime args, so the key leaves them out.
-    // It keeps the row width, which sets the page sizes. With fewer rows than cores
-    // it also keeps the row count, because the set of cores then depends on it.
+    // The kernels take the row counts at run time. The row width sets the page
+    // sizes, and with fewer rows than cores the core set follows the row count,
+    // so those stay in the key.
     const auto grid = input.device()->compute_with_storage_grid_size();
     const uint32_t num_rows = ttnn::operations::common::folded_rows(input);
     const uint32_t rows_key = num_rows >= grid.x * grid.y ? 0 : num_rows;

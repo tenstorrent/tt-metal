@@ -47,9 +47,10 @@ void emplace_u32_runtime_args(KernelDescriptor& kernel, const CoreCoord& core, c
     kernel.emplace_runtime_args(core, list);
 }
 
-// Holds the cores of a call and how its work is split over the fabric cores.
-// For a padded dim other than 0, both depend only on the attributes and on the
-// dims before the padded dim.
+// Holds the cores of a call and the split of its work over the fabric cores.
+// For a padded dim other than 0 they follow the attributes and the dims before
+// the padded one only, so a shape-free program keeps them (see
+// neighbor_pad_async_is_shape_free).
 struct NeighborPadLayout {
     uint32_t num_links = 0;       // H fabric links, capped so the fabric cores fit the grid width
     uint32_t pad2_num_links = 0;  // W fabric links, capped the same way
@@ -57,9 +58,9 @@ struct NeighborPadLayout {
     uint32_t num_w_fabric_cores = 0;
     uint32_t outer_dim_size = 1;           // product of the dims before the padded one
     uint32_t num_sticks_per_halo_dim = 1;  // sticks per row of the padded dim; splits the work only for dim 0
-    // The H fabric cores on row 0 that get work. Each core in core_group_1 takes
-    // dims_per_core_group_1 units, and each core in core_group_2 takes one unit
-    // fewer (dims_per_core_group_2).
+    // The H fabric cores, on row 0, that get work. Each core in core_group_1
+    // takes dims_per_core_group_1 units, and each of the others one unit fewer,
+    // dims_per_core_group_2.
     CoreRangeSet worker_core_ranges;
     CoreRangeSet core_group_1;
     uint32_t dims_per_core_group_1 = 0;
@@ -143,8 +144,8 @@ std::pair<uint32_t, uint32_t> w_link_t_range(
 }
 
 // Holds the sizes of one call that reach the kernels only as runtime args. The
-// program builder writes them with the set_* functions below, and a shape-free
-// cache hit rewrites them with the same functions.
+// builder writes them with the set_* functions below, and a shape-free cache
+// hit rewrites just them with the same functions.
 struct NeighborPadShapeRuntimeArgs {
     uint32_t input_halo_dim_size = 0;             // padded dim, input
     uint32_t output_halo_dim_size = 0;            // padded dim, output
@@ -223,9 +224,10 @@ constexpr uint32_t w2_h_in_from_end = 3;
 constexpr uint32_t w2_h_out_from_end = 1;
 }  // namespace w_writer_arg
 
-// These functions write the shape values into each kernel's runtime args. The
-// args are a std::vector<uint32_t> in the program builder and RuntimeArgsData
-// on a cache hit. first_dim is the first outer dim of the H fabric core's link.
+// These functions write the shape values to their positions in each kernel's
+// runtime args. The args containers are std::vector<uint32_t> in the builder
+// and RuntimeArgsData on a cache hit. first_dim is the first outer dim of the
+// H fabric core's link.
 template <typename Args>
 void set_h_reader_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t first_dim) {
     namespace a = h_reader_arg;
@@ -265,10 +267,10 @@ void set_local_writer_shape_crta(Args& args, const NeighborPadShapeRuntimeArgs& 
     args[a::t_front_pad_stick_offset] = v.t_front_pad_stick_offset;
 }
 
-// Returns the local-copy args {unit_offset, units, fill_offset, fill_count} for
-// core i of num_cores. The units are the rows to copy, and the fill is the rows
-// of zeros that pad the T dim before the first frame. Both are split evenly over
-// the cores. The reader uses only the first two values.
+// Returns the local-copy args {unit_offset, units, fill_offset, fill_count} of
+// core i of num_cores. The units are the rows to copy and the fill the T front
+// padding's zero sticks, each split evenly over the cores. The reader takes the
+// first two.
 std::array<uint32_t, 4> local_copy_work(const NeighborPadShapeRuntimeArgs& v, uint32_t num_cores, uint32_t i) {
     using ttnn::runtime_length::balanced_range;
     const auto [units_start, units_end] = balanced_range(i, v.local_copy_units, num_cores);
@@ -356,9 +358,9 @@ void NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
     // semaphore refresh below.
     std::optional<NeighborPadLayout> layout;
     if (neighbor_pad_async_is_shape_free(operation_attributes, tensor_args)) {
-        // This program serves every size of the padded dims, so rewrite the args that
-        // depend on those sizes, using the same functions as the program builder. The
-        // cores and all other args are the same for every size.
+        // The program serves every size of the padded dims, so rewrite the args
+        // that follow them, through the same functions the builder writes them
+        // with. The cores and the rest of the args are the same for every size.
         TT_FATAL(coord.has_value(), "neighbor_pad_async: a shape-free cache hit needs the mesh coordinate");
         const Tensor& input_tensor = tensor_args.input_tensor;
         const NeighborPadLayout& cores = layout.emplace(neighbor_pad_layout(operation_attributes, input_tensor));

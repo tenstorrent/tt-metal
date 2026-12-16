@@ -304,9 +304,9 @@ ttnn::Tensor concat_native(
         return ttnn::operations::data_movement::concat_impl(input_tensors, dim, groups, mem_config, sub_core_grids);
     }
 
-    // With runtime_rows, a tiled concat along the rows uses
-    // ConcatTiledRowShiftProgramFactory. Without it, inputs whose row counts are not
-    // whole tiles are untilized, concatenated in row-major layout and tilized again.
+    // With runtime_rows, a tile row concat uses ConcatTiledRowShiftProgramFactory;
+    // without it, inputs whose rows are not whole tiles go through untilize ->
+    // row-major concat -> retilize below.
     if (runtime_rows && ttnn::prim::can_use_tiled_row_shift_concat(
                               input_tensors, static_cast<uint32_t>(dim), groups, mem_config, sub_core_grids)) {
         return ttnn::operations::data_movement::concat_impl(

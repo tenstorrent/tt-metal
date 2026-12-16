@@ -561,9 +561,9 @@ uint32_t reshape_view_tiled_rows_num_output_pages(const ReshapeViewParams& opera
 }
 
 // Returns the cores the program runs on. A shape-free program runs on the whole
-// grid, so that the set of cores does not depend on the shape, and the cores
-// past the work get no tiles. Any other program runs on the cores that
-// split_work_to_cores gives work to.
+// grid, and the cores past the work get an empty tile range, so the core set
+// does not follow the shape. Any other program runs on the cores that
+// split_work_to_cores gives work.
 tt::tt_metal::CoreRangeSet reshape_view_tiled_rows_program_cores(
     const ReshapeViewParams& operation_attributes,
     const Tensor& input,
