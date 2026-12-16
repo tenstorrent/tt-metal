@@ -4,10 +4,8 @@
 # A step is a label; it is sent again while its job ends with 7 (stopped or out of time), at most <tries> times (a
 # timing step, plan=..., measures every arm again in a folder of the new job's own). Jobs go through the blx04 broker
 # by blx04-submit.sh, one at a time, each ending by itself inside 600 s.
-# No hold behind other tasks (coordinator update 01:11 PST 12-16): device-lint inside blx04-submit.sh orders the
-# FastH3 jobs on blx04, and chain_job sends again while it refuses.
-# The FIRST note goes out the moment the first job has its id; a note with the state goes out at 02:30 PST if no job
-# has started by then (coordinator update 00:56 PST).
+# device-lint inside blx04-submit.sh orders the FastH3 jobs on blx04, and chain_job sends again while it refuses.
+# The FIRST note goes out the moment the first job has its id.
 set -o pipefail
 source /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh
 NAME=${1:?name}; shift
@@ -20,17 +18,13 @@ REASON="the ErosMax weights, the trees and the job kits of tasks 1942 and 1946 a
 R=0; trap 'echo $R > "$M"' EXIT
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 first_note() {  # <chain key>: model-free, ends with the chain
-  local key=$1 late=$(date -d '2026-12-16 10:30:00 UTC' +%s) said=0 id
+  local key=$1 id
   while kill -0 $$ 2>/dev/null; do
     id=$(awk -F'\t' -v k="$key" '$1 == k && $2 == "job" { print $3 }' "$CHAIN_STATE" 2>/dev/null | tail -n 1)
     if [ -n "$id" ]; then
       $TTP note "FIRST: t1949 job $id sent to the blx04 broker at $(now): the plain first + last twin, the voice form with the encoder split off and with it on, one pass 8 forwards, ErosMax fast 10 s 1344x768, a new voice per timed clip, seeds 42-44, all arms in this one job. Padding, the same in every arm: every arm runs one prompt of served length (500 words: the scene's prompt plus a plain description of the same shot), so the plain twin and the voice form both pad their full forward to the 79872 rung of serving's 2048-row ladder (a rung every 2048 rows up to 131072), which serving sets in h3_dense_ladder, ltx_server/worker.py:1210 of the serving project (H3_BUCKET_STEP = 2048), for every H3 pipeline its worker builds; my driver puts the same rungs on each process, logs the rows packed and padded per clip and stops an arm whose first clip is not on 79872. The sound trace is on in every arm, as serving runs both forms; each row says traced or not. The plain twin with the short prompt (77824) does not fit this job: it follows as a labelled row from a small job of its own. Rows follow about 20 minutes after the job starts."
       $TTP obligation progress o966 "blx04 broker job $id sent $(now): plain twin, voice with the encoder split off and on, served-length prompt on the 79872 rung; rows in $Q/out" > /dev/null 2>&1 || true
       return 0
-    fi
-    if [ $said = 0 ] && [ "$(date +%s)" -ge "$late" ]; then
-      said=1
-      $TTP note "t1949: my blx04 job has not started by 02:30 PST: it waits its turn at the blx04 broker (one FastH3 job at a time, another owner's waiting job first). New time for the rows: about 25 minutes after it is sent; the FIRST note names that minute."
     fi
     sleep 10
   done

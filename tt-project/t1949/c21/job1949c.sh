@@ -1,6 +1,6 @@
 #!/bin/bash
 # Task 1949, box side on yyz2-c21u08 (a broker box): one device job of the voice time-split timing (drive1949.py, ErosMax
-# fast v1t, one pass 8 forwards, 10 s 1344x768, start + last pictures) on tree c43101b15110 + build 91b739f8f40b. It runs only
+# fast v1t, one pass of 4 or 8 forwards, 10 s 1344x768, start + last pictures) on tree c43101b15110 + build 91b739f8f40b. It runs only
 # as the command of the broker kit's job.sh (templates/broker-box: tt-buddy's broker, -t 600, preemptable, body 570 s at
 # most), never by hand and never direct:
 #   job1949c.sh <label> run   <processes joined by +> [<plan letters joined by +>]   the timed job (send it with BROKER_BOX_QUIET=1)
@@ -30,7 +30,7 @@ nap() { sleep $1 & wait $!; }   # a trapped signal ends the wait at once
 case $LABEL in ''|*[!a-z0-9-]*) echo "label: a-z, 0-9 and -"; exit 75 ;; esac
 case $MODE in run|warm|check) ;; *) echo "mode: run, warm or check"; exit 75 ;; esac
 case $FWD in 8) WM=warm; PER=240 ;; 4) WM=warm4; PER=200 ;; *) echo "forwards: 4 or 8"; exit 75 ;; esac
-case $PLAN in ''|*[!abrw+]*) echo "plan: letters w, a, b, r joined by +"; exit 75 ;; esac
+case $PLAN in ''|*[!abw+]*) echo "plan: letters w, a, b joined by +"; exit 75 ;; esac
 for P in ${PROCS//+/ }; do case $P in plain|voice8|voice) ;; *) echo "process: plain, voice8 or voice"; exit 75 ;; esac; done
 needs() {
   local f
@@ -92,7 +92,7 @@ run_one() {  # run_one <process> <deadline> <plan with commas>: 0 done, 7 stoppe
     MINIMAX_H3_MODEL_PATH=$T/models-t1946/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 \
     MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 H3_SOL_ATTN=0 MINIMAX_H3_AUDIO_T_SHARD=$shard \
     T1949_ROOT=$ROOT T1949_ARMS=$arms T1949_PROC=$proc T1949_DEADLINE=$PDL T1949_PLAN=$plan T1949_IN=$IN/scene-vd \
-    T1949_VOICE=$IN/voiceB-ref.wav T1949_SEEDS=42,43,44 T1949_PROMPT=$Q/job/prompt-long.txt T1949_RUNG=79872 T1949_FORWARDS=$FWD "${EXTRA[@]}" \
+    T1949_VOICE=$IN/voiceB-ref.wav T1949_PROMPT=$Q/job/prompt-long.txt T1949_RUNG=79872 T1949_FORWARDS=$FWD "${EXTRA[@]}" \
     nice -n 5 $T/venv/bin/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider --timeout=$((DL - t0 + 45)) \
     "$DRV" -k test_t1949 > $J/$P.log 2>&1 &
   PID=$!   # env execs nice, nice execs python: $! is the driver itself

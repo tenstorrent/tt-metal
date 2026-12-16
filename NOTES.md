@@ -46,7 +46,9 @@ Reconcile lines 1-4 of 01:52 PST: answered and posted (text: `tt-project/t1949/r
     Flash off); serving pins 0 at sulphur `ltx_server/config.py:2464`; serving's H3 tree 54bc1bd94258 is NOT a
     descendant of 6e3ab229be9b (`git merge-base --is-ancestor` rc 1; check its preset with `git show
     54bc1bd94258:models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py | grep -n audio_t_shard`), so on serving's
-    side the change is the pin 0 -> 1 (or its removal on a tree at or past 6e3ab229be9b); CPU tests
+    side the change is the pin 0 -> 1 (or its removal on a tree at or past 6e3ab229be9b), and it sets the key to 1
+    only on a tree at or past 5b8e5dee0004; on 54bc1bd94258 leave it unset or 0 (that tree lacks hang fix
+    5b8e5dee0004 of task 1891; task 1956's note b725db21c1962afd); CPU tests
     `test_pipeline_minimax_h3.py::test_resolve_audio_t_shard`, `::test_requested_audio_t_factor_precedence`.
     Against: load-time key (one loaded model cannot be on for one-pass cells and off for split cells; split cells
     wait for task 1947), the one stalled clip, voice-follow 0.164 on 1 of 3 clips (same bytes on and off), split-on
@@ -151,8 +153,10 @@ P = `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`.
   (copy of t1946/c21/chain1946c.sh; task 1949; D=/home/smarton/fasth3/data/t1949/c21; BROKER_BOX_QUIET=1 for tag prefixes starting with q).
 - Then: killscan, stage, ledger entry, check mode, `ttp detach t1949-c21 --idle-ok ... --step none -- bash chain1949c.sh r1 warm:… qa:… qb:…`.
 - New fact for item (c): serving's tree 54bc1bd94258 already has the preset default `"audio_t_shard": True` (pipeline_minimax_h3.py:603,
-  read at 997-999); not a descendant of 6e3ab229be9b but the same default. So default-on for serving = drop the pin at
-  /home/smarton/sulphur/ltx-server/ltx_server/config.py:2464 (or set 1); no tree change. CPU tests: test_resolve_audio_t_shard,
+  read at 997-999); not a descendant of 6e3ab229be9b but the same default. [WRONG, corrected twice below: that default
+  sits in the 4x32 preset, and 54bc1bd94258 lacks hang fix 5b8e5dee0004. The key at
+  /home/smarton/sulphur/ltx-server/ltx_server/config.py:2464 goes to 1 only on a tree at or past 5b8e5dee0004; on
+  54bc1bd94258 leave it unset or 0. The split comes to serving with its tree move.] CPU tests: test_resolve_audio_t_shard,
   test_requested_audio_t_factor_precedence in models/tt_dit/tests/models/minimax_h3/test_pipeline_minimax_h3.py.
 
 ## State at 02:21 PST (after compaction 7)
@@ -204,7 +208,7 @@ Exact next step (the wake, standard tier):
    blx04 so far (not quiet, 8 forwards): (i) +0.010-0.011 s a forward = +0.08-0.09 s; (ii) +0.023 s a forward = +0.18 s, and 0
    with the long served prompt (plain 78027 and voice 78574 both pad to 79872); (iii) +0.73 s split off, +0.17 s split on;
    (iv) set-up +0.12, text encode +0.02, other +0.04.
-5. `ttp note --to sulphur` (default-on = drop the pin at `ltx_server/config.py:2464` and reload; rows; open condition from the
+5. `ttp note --to sulphur` (default-on = drop the pin at `ltx_server/config.py:2464` and reload [corrected below: only on a tree at or past 5b8e5dee0004; on 54bc1bd94258 leave it unset or 0]; rows; open condition from the
    spec), receipts for o966, o973, o983, `bin/fasth3-box-hours add` if send.sh did not book the jobs, result.json.
 If q8a/q8b still run at the wake: deliver the 4-forward rows first, then hand off `waiting` on the rc file again.
 
@@ -214,7 +218,7 @@ Done and read (yyz2-c21u08, tt-buddy's broker, quiet option, tree c43101b15110, 
 - 4 forwards (served recipe, order 6525), jobs r1-q4a1 + r1-q4b1: plain p1 9.55 s, plain short prompt p1s 9.46 s, voice split off v1 10.52 s (+0.97), voice split on v18 9.96 s (+0.41 = encode +0.17, set-up +0.12, forwards +0.08, text +0.02, other +0.02). v18 - v1 = -0.57 (encode -0.56). Repeated voice: v1 9.84, v18 9.81-9.85. Hashes on against off: pictures 9 of 9, sound 8 of 8. QUIET rows `clean: no` for both (load1 7.95 > 7.52, 10 of 19 clean; 7.59 > 9.61, 6 of 14 clean). ROWS note sent.
 - 8 forwards, job r1-q8a1 (QUIET `clean: yes`, 13 of 13, load1 7.16 > 4.93, window 03:20:14-03:27:21 PST): p1 17.26 s, v18 17.64 s (+0.38 = encode +0.17, set-up +0.12, forwards +0.08, text +0.01); repeated voice v18 17.51.
 - Per step (rows.jsonl step_end_s): steady forward p1 1.902 (4 fw job) / 1.910 (8 fw job), p1s 1.878, v1 = v18 1.920. First step end p1 1.99-2.00, voice 2.13 (set-up +0.13).
-- Tables: `/home/smarton/fasth3/data/t1949/c21/rows/{q4a,q4b,comb4,q8a}/time.md` (time1949.py's header says "8 forwards" also for the q4 jobs: wrong label, the q4 jobs are 4 forwards).
+- Tables: `/home/smarton/fasth3/data/t1949/c21/rows/{q4a,q4b,comb4,q8a}/time.md` (at head 4e0ffc5d824f time1949.py's header said "blx04, one pass 8 forwards" on every table: wrong box on all of them and wrong forward count on the q4 jobs. The rows are from yyz2-c21u08; q4 jobs 4 forwards, q8 jobs 8 forwards. Fixed in 2aa0598cb038: the header comes from the rows, and the tables are regenerated).
 - Speaker measure of the 4-forward clips started on yyz2-c31u02: label `e1949b` (`clips/e1949b/wav/`, runner `work/run1949n.sh <label>`, output `work/measures-e1949b.jsonl`, `work/extra-e1949b.jsonl`, done marker `work/measures-e1949b.done`). First rows: v18-s42 sB 0.370 sA 0.031, v18-s43 sB 0.278 sA 0.046.
 
 Open in this run: job r1-q8b1 (chain t1949-c21b, rc `tt-project/state/runs/7830/t1949-c21b.rc`), speaker rows, note to sulphur, receipts o966 / o973 / o983, box hours, result.json.
@@ -229,7 +233,9 @@ Done (no device job queued or running, nothing detached):
   pictures 9 of 9 and sound 8 of 8 byte-identical at both step counts.
 - Speaker rows: 4 forwards mean 0.39 (4 of 6 at 0.30 or more), 8 forwards mean 0.35 (4 of 6); wrong voice 0.005-0.096.
 - Notes to sulphur: 0a4724f1d2cff1f9 (03:39 PST; it crossed with the coordinator's hand-over 757d296f4cf9db75) and
-  the one correcting note 10f62d82830b7941 (on tree 54bc1bd94258 removing the pin leaves the split off: set the key to 1).
+  the one correcting note 10f62d82830b7941 (on tree 54bc1bd94258 removing the pin leaves the split off). Its advice
+  to set the key to 1 there was wrong and is withdrawn by task 1956's note b725db21c1962afd: the key goes to 1 only on
+  a tree at or past 5b8e5dee0004; on 54bc1bd94258 leave it unset or 0.
 - Coordinator update of 03:40 PST acked: no second hand-over; owed: the sizing of the cuts from records and code.
 
 Sizing of the cuts (estimates from records and code, no device job):
@@ -250,8 +256,12 @@ Next step: `ttp note` with the sizing, obligation receipts o983, o966, o973, `tp
 
 Correction of the "New fact for item (c)" line above (checked again 03:50 PST): on serving's tree 54bc1bd94258 the
 `"audio_t_shard": True` of pipeline_minimax_h3.py:603 sits in the (4, 32) preset (lines 585-606); the (4, 8) preset
-(lines 564-578) has none. So on 54bc1bd94258 dropping the pin leaves the split off: the key must be set to 1. Dropping
-the pin is enough only on a tree at or past 6e3ab229be9b (c43101b15110 is). Sent to sulphur as note 10f62d82830b7941.
+(lines 564-578) has none. So on 54bc1bd94258 dropping the pin leaves the split off. Dropping the pin is enough only
+on a tree at or past 6e3ab229be9b (c43101b15110 is). Sent to sulphur as note 10f62d82830b7941, which also said to set
+the key to 1 on 54bc1bd94258: wrong, that tree lacks hang fix 5b8e5dee0004 (task 1891). Second correction (04:08 PST,
+task 1956's note b725db21c1962afd, acked by sulphur with note 3e6fd8121e8793b6): set the key to 1 only on a tree at
+or past 5b8e5dee0004; on 54bc1bd94258 leave it unset or 0. The split comes to serving with its tree move to
+c43101b15110.
 Receipts recorded 03:48 PST for o983, o966, o973. Sizing note posted 03:47 PST. Left: result.json.
 
 ## Fix round after review round 1 (run 7859), state at 04:22 PST 12-16: paused until 04:58 PST
@@ -286,3 +296,29 @@ Next, in this order:
    leave it unset or 0 (coordinator update 04:13 PST; task 1956's note b725db21c1962afd is the correction sulphur has).
 5. py_compile, bash -n, `ttp killscan` on the changed scripts, the kit copies in /home/smarton/fasth3/data/t1949/job/,
    commit, the lean lane on `git diff 4e0ffc5d824f..HEAD`, `ttp checks --target origin/ltx-rt`, hand-off.
+
+## Fix round, run 7884, state at 05:40 PST 12-16: steps 1-4 done, lean lane and checks next
+
+CPU only in this run: no device job, no note to sulphur, nothing pushed (`no_push`).
+
+Done:
+1. Tables regenerated from the saved rows with the fixed time1949.py (2aa0598cb038): q4a, q4b, comb4, q8a, q8b,
+   comb8f under `/home/smarton/fasth3/data/t1949/c21/rows/`. Headers now name yyz2-c21u08 and 4 or 8 forwards, each
+   carries its jobs' QUIET rows; `recs.jsonl` equal to the old ones (`rows-4e0ffc5d/`), no second changed.
+2. `drive1949.py`: second clip loop, SEEDS, the `r` letter, the decode-watch device reads and the `ttnn` import are
+   gone; PLAN is required; the input shift counts across arms (`n = k * len(PLAN) + i`), so a second arm of one
+   process never gets inputs the first already encoded. Read of the saved rows for that concern: in job r1-q4a1 the
+   short-prompt arm's picture/voice encode is 0.173-0.184 s a timed clip against 0.188-0.201 s for p1; a hit on the
+   kept encode reads 0.005 s. So no row of the 4-forward tables holds a cache hit, and the "p1 minus p1s" row stands
+   (wall +0.09 s, forwards +0.09 s).
+3. `run1949.sh` (5th argument required: `check` or `plan=<letters>`, else exit 2; one model path; no done-json skip),
+   `chain1949.sh` (history comments, late note), `c21/job1949c.sh`, `c21/fetch1949c.sh` (pairs q4a/q4b/comb4 and
+   q8a/q8b/comb8f, quiet log as 3rd argument); `wait1949.sh` and `c21/after1949c.sh` deleted. py_compile, `bash -n`,
+   `ttp killscan` clean; `run1949.sh 570 chk p1 - check` collects 1 test, rc 0. Kit copies in
+   `/home/smarton/fasth3/data/t1949/job/` equal the worktree's.
+4. Notes: the wrong-header line and every line on the key corrected (rule: the key goes to 1 only on a tree at or
+   past 5b8e5dee0004; on 54bc1bd94258 leave it unset or 0).
+
+Next: commit, lean lane on `git diff 4e0ffc5d824f..HEAD` (fix each `block:`), `ttp checks --target origin/ltx-rt`,
+remove this task's kit on yyz2-c21u08 (`/mnt/raid/smarton/fasth3-c21u08/t1949`, ledger entry 10945; after that
+`c21/fetch1949c.sh` has nothing to fetch, the local data is complete), `tp-commit --check`, result.json.

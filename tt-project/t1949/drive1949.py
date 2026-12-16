@@ -6,13 +6,11 @@
 #          arm v18 with =1 (the voice encoder's time split, a load-time key)
 # Every process gets serving's padding ladder (ltx_server/worker.py h3_dense_ladder: a rung every 2048 rows), and
 # every clip row carries the rows packed and the rows padded to (seq). The audio trace is left as the preset has
-# it (on), as serving's ref2va worker runs: the first clip of a process captures it, later clips replay it. Each
-# clip row has what serving's audio-trace guard reads before the decode (programs, rungs, bytes allocated).
+# it (on), as serving's ref2va worker runs: the first clip of a process captures it, later clips replay it.
 # T1949_PLAN: one block per arm, a clip per letter, so that a timed clip pays the input encodes a new request pays:
 #   w  the job's own pictures and voice, not timed (seeds 40, 41)
-#   a  first and last pictures and a voice this process has not seen (seeds 42, 43, 44)
-#   b  new pictures, the job's voice again from a new file with the same bytes (seed 45)
-#   r  the inputs of the clip before again
+#   a  first and last pictures and a voice this process has not seen (seeds 42 and up)
+#   b  new pictures, the job's voice again from a new file with the same bytes (seed 52)
 import hashlib
 import json
 import os
@@ -27,7 +25,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import ttnn  # noqa: F401
 from loguru import logger
 from PIL import Image, ImageChops
 
@@ -42,9 +39,8 @@ IN = Path(os.environ["T1949_IN"])
 VOICE = Path(os.environ["T1949_VOICE"])
 PROC = os.environ["T1949_PROC"]  # plain | voice
 DEADLINE = float(os.environ.get("T1949_DEADLINE") or 0)
-SEEDS = [int(s) for s in os.environ.get("T1949_SEEDS", "42,43,44").split(",")]
 ARMS_ON = os.environ["T1949_ARMS"].split(",")
-PLAN = [p for p in os.environ.get("T1949_PLAN", "").split(",") if p]
+PLAN = os.environ["T1949_PLAN"].split(",")
 FRAMES, H, W = 243, 768, 1344
 
 K = "MINIMAX_H3_"
@@ -57,7 +53,7 @@ ONE_PASS = (FWD + 1, {K + "PROMPT_KEYFRAMES": "1"})
 PLAIN = (FWD + 1, {**ONE_PASS[1], **({K + "LOWRES_STEPS": "0"} if FWD == 4 else {})})
 ARMS = {"p1": PLAIN, "p1s": PLAIN, "v1": ONE_PASS, "v18": ONE_PASS}  # p1s: the scene's own short prompt
 RUNG = {"p1s": 77824}  # the padded rows an arm must land on; the others: T1949_RUNG (served prompts, 79872)
-SEED0 = {"w": 40, "a": 42, "b": 52, "r": 56}  # six a clips take 42-47
+SEED0 = {"w": 40, "a": 42, "b": 52}  # six a clips take 42-47
 DECODES, SHORT = [], []
 QSH = os.environ.get("QUIET_SH")  # a timing job on a broker box (send.sh with BROKER_BOX_QUIET=1): the gate, then marks
 ARM_KEYS = sorted({k for _, env in ARMS.values() for k in env})
@@ -142,26 +138,13 @@ def _refs(pictures, voice):
 
 
 def _watch_decode(pipeline):
-    """Around the sound decode: its seconds and what serving's audio-trace guard reads (worker.py _h3_device_state,
-    _h3_allocated): compiled programs, bound rungs, bytes allocated per bank. Read only, nothing is dropped here."""
+    """The sound decode's seconds and whether it ran traced."""
     inner = pipeline._decode_audio
 
-    def state():
-        mesh = pipeline.mesh_device
-        out = [int(mesh.num_program_cache_entries()), len(getattr(pipeline, "_buckets", None) or ())]
-        for kind in ("DRAM", "L1"):
-            try:
-                view = ttnn.get_memory_view(mesh, getattr(ttnn.BufferType, kind))
-                out.append(int(view.total_bytes_allocated_per_bank))
-            except Exception:  # noqa: BLE001
-                out.append(None)
-        return out
-
     def decode(*args, **kwargs):
-        before, t = state(), time.perf_counter()
+        t = time.perf_counter()
         out = inner(*args, **kwargs)
-        spent = round(time.perf_counter() - t, 3)
-        DECODES.append({"before": before, "after": state(), "decode_s": spent, "traced": bool(pipeline.trace_audio)})
+        DECODES.append({"decode_s": round(time.perf_counter() - t, 3), "traced": bool(pipeline.trace_audio)})
         return out
 
     pipeline._decode_audio = decode
@@ -276,9 +259,10 @@ def _timing(pipeline, prompt, picture, voice):
     """The T1949_PLAN blocks: every clip's row has its plan letter; a resend starts in a folder of its own.
     Out of time with two timed new-input clips of the arm saved: the arm ends there (a `cut` row, repetitions cut)."""
     gated = False
-    for arm in ARMS_ON:
+    for k, arm in enumerate(ARMS_ON):
         pictures, wave, timed_a, seen = picture, voice, 0, {}
         for i, letter in enumerate(PLAN):
+            n = k * len(PLAN) + i  # counts across arms: no arm gets inputs an earlier arm of the process encoded
             if (ROOT / "stop").exists() or (DEADLINE and DEADLINE - time.time() < (60 if not i else 25)):
                 left = round(DEADLINE - time.time(), 1)
                 if timed_a >= 2 and not (ROOT / "stop").exists():
@@ -294,9 +278,9 @@ def _timing(pipeline, prompt, picture, voice):
                 _quiet("mark", "start")
             heard = {}
             if letter in "ab":
-                pictures, new_wave = _new_inputs(picture, voice, i)
+                pictures, new_wave = _new_inputs(picture, voice, n)
                 t0 = time.time()
-                wave = new_wave if letter == "a" else voice and _stored_again(i)
+                wave = new_wave if letter == "a" else voice and _stored_again(n)
                 heard = {"voice_decode_s": round(time.time() - t0, 3)} if voice and letter == "b" else {}
             seed = SEED0[letter] + seen.get(letter, 0)
             seen[letter] = seen.get(letter, 0) + 1
@@ -375,48 +359,13 @@ def _run(mesh_device):
             "trace_audio": bool(getattr(pipeline, "trace_audio", False)),
             "ladder": ladder,
             "voice": str(VOICE),
-            "seeds": SEEDS,
             "arms": ARMS_ON,
             "plan": PLAN,
             **_host(),
         }
     )
-    if PLAN and not _timing(pipeline, prompt, picture, voice):
+    if not _timing(pipeline, prompt, picture, voice):
         return
-    warm = set()
-    for arm in () if PLAN else ARMS_ON:
-        for seed in SEEDS:
-            done = ROOT / f"done-{arm}-s{seed}.json"
-            if done.exists():
-                continue
-            first = arm not in warm
-            if (ROOT / "stop").exists() or (DEADLINE and DEADLINE - time.time() < (60 if first else 25)):
-                _append({"kind": "stopped", "before": f"{arm}-s{seed}", "left_s": round(DEADLINE - time.time(), 1)})
-                (ROOT / "stopped").touch()
-                return
-            if first and seed != SEEDS[0]:
-                # a resend: the arm's first clip of this process is its seed-42 clip again, not saved
-                saved = ROOT / f"done-{arm}-s{SEEDS[0]}.json"
-                _, _, row = _clip(pipeline, prompt, picture, voice, arm, SEEDS[0], False)
-                row.pop("lines")
-                _append(
-                    {
-                        "kind": "warm",
-                        **row,
-                        "saved_sha": json.loads(saved.read_text())["sha"] if saved.exists() else None,
-                    }
-                )
-                warm.add(arm)
-                first = False
-            frames, result, row = _clip(pipeline, prompt, picture, voice, arm, seed, not first)
-            warm.add(arm)
-            t1 = time.perf_counter()
-            tmp = ROOT / f"frames-{arm}-s{seed}.tmp.npy"
-            np.save(tmp, frames)
-            tmp.rename(ROOT / f"frames-{arm}-s{seed}.npy")
-            row = {"kind": "clip", **row, "save_s": round(time.perf_counter() - t1, 2), **_export(result, arm, seed)}
-            _append(row)
-            done.write_text(json.dumps(row))
     (ROOT / "stopped").unlink(missing_ok=True)
     (ROOT / "done").touch()
     _append({"kind": "done", "total_s": round(time.perf_counter() - t0, 1)})
