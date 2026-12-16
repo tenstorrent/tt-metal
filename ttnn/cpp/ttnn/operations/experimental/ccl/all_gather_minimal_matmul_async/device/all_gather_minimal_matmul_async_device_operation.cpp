@@ -345,6 +345,11 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
             2 * tt::constants::TILE_WIDTH);
     }
 
+    if (attributes.swiglu_oai) {
+        TT_FATAL(
+            attributes.fuse_swiglu && !attributes.situ_beta.has_value() && !attributes.situ_linear_beta.has_value(),
+            "all_gather_minimal_matmul_async swiglu_oai selects the fused GLU: it needs fuse_swiglu and no SiTU betas");
+    }
     if (attributes.situ_beta.has_value() || attributes.situ_linear_beta.has_value()) {
         TT_FATAL(
             attributes.fuse_swiglu,
@@ -818,7 +823,8 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     bool transpose_b,
     bool swiglu_last_chunk,
     std::optional<float> situ_beta,
-    std::optional<float> situ_linear_beta) {
+    std::optional<float> situ_linear_beta,
+    bool swiglu_oai) {
     using OperationType = ttnn::experimental::prim::AllGatherMinimalMatmulAsyncOp;
 
     auto kernel_config_val = init_device_compute_kernel_config(
@@ -873,7 +879,8 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
         transpose_b,
         swiglu_last_chunk,
         situ_beta,
-        situ_linear_beta};
+        situ_linear_beta,
+        swiglu_oai};
     // With gather_in1 the weight is the gathered operand and the activation the local one.
     auto tensor_args = OperationType::tensor_args_t{
         gather_in1 ? weight_tensor : input_tensor,
