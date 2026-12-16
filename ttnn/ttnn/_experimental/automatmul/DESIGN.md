@@ -9751,6 +9751,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **PRV-2 (2026-12-16, §2.42): the 2D read of an in-place weight.** 26 of 72 measured inplace / prep pairs run
   >= 1.9 % slower in place, priced alike (ws_p512 -35..-39 %, bs_* in place -3..-18 %); the in-place 2D read (one strip
   per bank through out_perm) lacks the response-side mechanisms. Next item.
+- **PRV-4 (2026-12-16, §2.42; nwt 285806): matmul_block's cost, with NWT-1.** il M1024 K2880 N5760, 2D ibw 15, 1x3,
+  the same plan: transposed tiles (matmul_block) 222.1 us vs the untransposed twin's 210.3 / 200.2 (+5.6..11 %), priced
+  +3.2 % by p5's form (2.2 + (3.5 / kd)(4 / sw) per pair); DRAM-bound gpt-oss gate_up +0.4 %. NWT-1 (trb priced on
+  matmul_block, `kw.mmb = w.tr_tiles()`, offline: 1 release pick, trb rms 0.036 -> 0.030; its device arm is in 285764)
+  lands with matmul_block's per-call and per-subblock cost derived from its MOP (the LLK's instruction sequence per
+  call and per subblock), not p5's fit, checked against 285806 and nwt R2's 1 x 1 / transpose numbers.
+- **PRV-5 (2026-12-16, nwt 285806): an il miss at M 128.** il M128 K2880 N5760 untransposed: the pick (1D ibw 15) ran
+  52.16 us; the config the transposed weight picked (1D ibw 6, amm in0) ran 46.91 even with matmul_block's extra cost:
+  the pick about 11 % slow on that die. In the il set for PRV-1 / DBK (deep blocks: the barrier tail grows with ibw).
+  Offline (bf8 HiFi2, d0 columns): before PRV-10 the planner picks 2/15 tt in0 (45.74 priced); with PRV-10 it picks
+  2/9 amm in0 (43.31), toward the measured faster config; both are priced 7-15 % under the device (PRV-1).
 - **PRV-3 (2026-12-16, §2.42): Q_RD.** FITTED (48); 2D picks are sensitive to it (24: 7 picks, 2D rms 0.0620 ->
   0.0596). Derivation: per path, the requests held below the reader (NTP 266622: the door's accepted reads + 16 flits
   per backed-up hop) shared by the path's streams.
