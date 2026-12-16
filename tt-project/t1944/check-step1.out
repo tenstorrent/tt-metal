@@ -1,0 +1,74 @@
+host=bh-glx-803-c21u08 2026-12-15 21:52:27 PST
+use check: hits=0 procs=1025 cwd-readable=6; accounts of the rest (command lines read only): root=990 UNKNOWN=14 nobody=6 smarton=2 systemd-timesync=1 systemd-resolve=1 
+use-hits=0
+folder: directory drwxrwxr-x smarton:smarton; realpath=/mnt/raid/smarton/fasth3-t1841; parents: /mnt/raid drwxr-xr-x root /mnt/raid/smarton drwxr-xr-x smarton 
+not owned by smarton: 0
+mount points at or under it: 0
+entries on another device: 0
+entries: 49360 symlinks: 77
+size: 1.6G (1615187968 bytes)
+== symlinks whose own target is outside (direct):
+model/vae	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae
+model/scheduler	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/scheduler
+model/audio_scheduler	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_scheduler
+model/audio_vae	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_vae
+model/tokenizer	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/tokenizer
+model/processor	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/processor
+model/model_index.json	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/model_index.json
+snd/work/ecapa-run/hyperparams.yaml	/mnt/raid/smarton/fasth3-t1735/dl-ecapa/hyperparams.yaml
+snd/work/ecapa-run/classifier.ckpt	/mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/classifier.ckpt
+snd/work/ecapa-run/label_encoder.ckpt	/mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/label_encoder.txt
+snd/work/ecapa-run/mean_var_norm_emb.ckpt	/mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/mean_var_norm_emb.ckp
+snd/work/ecapa-run/embedding_model.ckpt	/mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/embedding_model.ckpt
+venv/bin/python	/usr/bin/python3.10
+== symlinks that end outside when followed to the end (full):
+model/vae	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae
+model/scheduler	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/scheduler
+model/audio_scheduler	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_scheduler
+model/audio_vae	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_vae
+model/tokenizer	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/tokenizer
+model/processor	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/processor
+model/model_index.json	/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/model_index.json
+snd/work/ecapa-run/hyperparams.yaml	/mnt/raid/smarton/fasth3-t1735/dl-ecapa/hyperparams.yaml
+snd/work/ecapa-run/classifier.ckpt	/mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/classifier.ckpt
+snd/work/ecapa-run/label_encoder.ckpt	/mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/label_encoder.txt
+snd/work/ecapa-run/mean_var_norm_emb.ckpt	/mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/mean_var_norm_emb.ckp
+snd/work/ecapa-run/embedding_model.ckpt	/mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/embedding_model.ckpt
+venv/bin/python	/usr/bin/python3.10
+venv/bin/python3.10	python
+venv/bin/python3	python
+== links into it from our other folders on /mnt/raid/smarton:
+== top level:
+total 104
+drwxrwxr-x 18 smarton smarton  4096 Dec 14 11:08 .
+drwxr-xr-x 30 smarton smarton  4096 Dec 16 05:08 ..
+-rw-rw-r--  1 smarton smarton 12221 Dec 14 08:13 MANIFEST.sha256
+-rw-rw-r--  1 smarton smarton   184 Dec 14 08:13 SEED.sha256
+drwxrwxr-x  3 smarton smarton  4096 Dec 15 02:05 bin
+-rw-rw-r--  1 smarton smarton     3 Dec 14 09:09 chain-a.rc
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 09:09 detach
+-rw-rw-r--  1 smarton smarton     0 Dec 14 08:27 hash-flash.log
+-rw-rw-r--  1 smarton smarton     0 Dec 14 08:26 hash-h3.log
+-rw-rw-r--  1 smarton smarton     0 Dec 14 08:29 hash-in.log
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 08:16 home
+drwxrwxr-x  3 smarton smarton  4096 Dec 14 05:28 in
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 08:29 model
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 05:17 noise-voice-s42
+drwxrwxr-x  4 smarton smarton  4096 Dec 14 08:16 q
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 08:29 ref-voice-s42
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 08:26 run
+drwxrwxr-x  3 smarton smarton  4096 Dec 14 06:34 seed
+-rw-rw-r--  1 smarton smarton   192 Dec 14 08:29 setup.ok
+drwxrwxr-x  4 smarton smarton  4096 Dec 14 11:08 snd
+drwxrwxr-x  3 smarton smarton  4096 Dec  7 19:09 src-flash
+-rw-rw-r--  1 smarton smarton    41 Dec 14 08:13 src-flash.commit
+-rw-rw-r--  1 smarton smarton     0 Dec 14 09:09 stop
+drwxrwxr-x  7 smarton smarton  4096 Dec 14 08:26 uv-cache
+drwxrwxr-x  5 smarton smarton  4096 Dec 14 08:26 venv
+-rw-rw-r--  1 smarton smarton  2055 Dec 14 08:26 venv.log
+-rw-rw-r--  1 smarton smarton     0 Dec 14 08:26 venv.ok
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 08:29 wchk
+drwxrwxr-x  2 smarton smarton  4096 Dec 14 08:29 weights
+== df:
+/dev/nvme5n1    880G  665G  216G  76% /mnt/raid
+== end

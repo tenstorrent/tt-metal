@@ -1,0 +1,9 @@
+host=bh-glx-803-c21u08 2026-12-15 21:53:59 PST step 4
+use check: hits=0 procs=1026 cwd-readable=6; accounts of the rest (command lines read only): root=992 UNKNOWN=14 nobody=6 smarton=2 systemd-timesync=1 systemd-resolve=1 
+before removal: not-owned=0 mounts=0 outside-direct=0 outside-full=0 other-device=0
+size before: 1615163392 bytes
+df before: 713051693056 230902689792 | /dev/nvme5n1    880G  665G  216G  76% /mnt/raid
+rm rc=0; folder now: ls: cannot access '/mnt/raid/smarton/fasth3-t1841': No such file or directory
+df after: 711436529664 232517853184 | /dev/nvme5n1    880G  663G  217G  76% /mnt/raid
+neighbours untouched: /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae /usr/bin/python3.10 
+== end

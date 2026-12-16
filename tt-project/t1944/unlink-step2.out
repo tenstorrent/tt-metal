@@ -1,0 +1,28 @@
+host=bh-glx-803-c21u08 2026-12-15 21:53:20 PST step 2+3
+use check: hits=0 procs=1036 cwd-readable=14; accounts of the rest (command lines read only): root=990 UNKNOWN=14 nobody=6 ubuntu=2 smarton=2 systemd-timesync=1 
+written in the last 24 h (mtime or ctime): 24
+containers that mount it: 0
+unlinked model/audio_scheduler (was -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_scheduler)
+unlinked model/audio_vae (was -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_vae)
+unlinked model/model_index.json (was -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/model_index.json)
+unlinked model/processor (was -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/processor)
+unlinked model/scheduler (was -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/scheduler)
+unlinked model/tokenizer (was -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/tokenizer)
+unlinked model/vae (was -> /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae)
+unlinked snd/work/ecapa-run/classifier.ckpt (was -> /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89a)
+unlinked snd/work/ecapa-run/embedding_model.ckpt (was -> /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89a)
+unlinked snd/work/ecapa-run/hyperparams.yaml (was -> /mnt/raid/smarton/fasth3-t1735/dl-ecapa/hyperparams.yaml)
+unlinked snd/work/ecapa-run/label_encoder.ckpt (was -> /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89a)
+unlinked snd/work/ecapa-run/mean_var_norm_emb.ckpt (was -> /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89a)
+unlinked venv/bin/python (was -> /usr/bin/python3.10)
+unlinked=13
+== step 3
+folder: directory drwxrwxr-x smarton:smarton; realpath=/mnt/raid/smarton/fasth3-t1841; parents: /mnt/raid drwxr-xr-x root /mnt/raid/smarton drwxr-xr-x smarton 
+not owned by smarton: 0
+mount points at or under it: 0
+entries on another device: 0
+entries: 49347 symlinks: 64
+symlinks whose own target is outside (direct): 0
+symlinks that end outside when followed (full): 0
+targets untouched: /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/model_index.json /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae /usr/bin/python3.10 
+== end
