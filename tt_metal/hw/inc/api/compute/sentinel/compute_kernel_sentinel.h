@@ -64,7 +64,7 @@ public:
 #ifdef TT_METAL_COMPUTE_KERNEL_SENTINEL_TESTING_ENABLED
     void record_reconfig_call(uint8_t call_bit);
     bool verify_calls(uint8_t expected_calls);
-    uint8_t recorded_calls() const { return m_state_spy.recorded_calls(); }
+    uint8_t recorded_calls() const;
 #endif
 
 private:
@@ -199,6 +199,11 @@ template <>
 ALWI bool ComputeKernelSentinelImpl<true>::verify_calls(uint8_t expected_calls) {
     return m_state_spy.verify_calls(expected_calls);
 }
+
+template <>
+ALWI uint8_t ComputeKernelSentinelImpl<true>::recorded_calls() const {
+    return m_state_spy.recorded_calls();
+}
 #endif
 #endif  // TT_METAL_COMPUTE_KERNEL_SENTINEL_ENABLED
 
@@ -303,6 +308,11 @@ template <>
 ALWI bool ComputeKernelSentinelImpl<false>::verify_calls(uint8_t expected_calls) {
     (void)expected_calls;
     return false;
+}
+
+template <>
+ALWI uint8_t ComputeKernelSentinelImpl<false>::recorded_calls() const {
+    return 0;
 }
 #endif
 
