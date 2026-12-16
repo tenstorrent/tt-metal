@@ -59,7 +59,8 @@ constexpr uint32_t NOC_OVERLAY_WR_RESP_VC = 13;
 constexpr uint32_t NOC_OVERLAY_MCAST_REQ_VC = 8;
 constexpr uint32_t NOC_OVERLAY_MCAST_RESP_VC = 14;
 
-// Quasar-only: NIU write-path deadlock; read data and write acks must use different response VCs.
+// AIHWE-6383: the NIU deadlocks when read data and non-posted write acks share a response VC, so they use
+// different response VCs.
 static_assert(
     NOC_OVERLAY_RD_RESP_VC != NOC_OVERLAY_WR_RESP_VC && NOC_OVERLAY_RD_RESP_VC != NOC_OVERLAY_MCAST_RESP_VC,
     "read data and write acks must use different response VCs");

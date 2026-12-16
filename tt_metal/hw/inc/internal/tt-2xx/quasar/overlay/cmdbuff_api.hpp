@@ -66,7 +66,8 @@ constexpr uint32_t CMDBUF_WR_RESP_VC = 13;
 constexpr uint32_t CMDBUF_MCAST_REQ_VC = 8;
 /* Multicast response virtual channel - used by both command buffers */
 constexpr uint32_t CMDBUF_MCAST_RESP_VC = 14;
-/* Quasar-only: NIU write-path deadlock; read data and write acks must use different response VCs. */
+/* AIHWE-6383: the NIU deadlocks when read data and non-posted write acks share a response VC, so they use
+ * different response VCs. */
 static_assert(
     CMDBUF_RD_RESP_VC != CMDBUF_WR_RESP_VC && CMDBUF_RD_RESP_VC != CMDBUF_MCAST_RESP_VC,
     "read data and write acks must use different response VCs");
@@ -436,7 +437,7 @@ inline __attribute__((always_inline)) void setup_vcs_cmdbuf(NocVcs vcs) {
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(CMDBUF, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_RESP_VC_REG_OFFSET / 8, resp_vc);
 }
 
-/* Quasar-only: NIU write-path deadlock; reads answer only on CMDBUF_RD_RESP_VC, writes and atomics never do. */
+/* AIHWE-6383: reads answer only on CMDBUF_RD_RESP_VC; writes and atomics never do. */
 constexpr bool resp_vc_range_ok(bool is_read, uint32_t first, uint32_t last) {
     return is_read ? (first == CMDBUF_RD_RESP_VC && last == CMDBUF_RD_RESP_VC)
                    : (last < CMDBUF_RD_RESP_VC || first > CMDBUF_RD_RESP_VC);
