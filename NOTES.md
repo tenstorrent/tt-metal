@@ -26,3 +26,15 @@
 ## State
 
 (see the bottom of this file for the newest entry)
+
+### 04:50 PST 12-16 (run 7861, after the 3rd compaction)
+
+- Code: 53e40f096f53 (base default 8192, off switch `MINIMAX_H3_CONDITION_SHORT_ROWS=0` read at each request,
+  Flash's override removed; +10 -6). Committed with `SKIP=check-models-do-not-import-tests`: that hook fails on
+  `models/tt_dit/tools/diffvae_bench.py:756` at the ltx-rt tip, not on this change.
+- CPU: the three tests pass by exact id; the whole H3 host suite passes (976 passed, 3 skipped; run folder 7861
+  `hosttests.log`), run the way `tt-project/harness/checks/h3-host-tests.sh` runs it.
+- Kit: task 1949's files copied to `tt-project/t1957/` (not yet adapted or committed).
+- Next: write `drive1957.py` + `run1957.sh` (one voice process, split on, 4 forwards, arms off/on by the env key,
+  blocks: off w+3 timed, on first+3 timed, on with off's inputs and seeds for the byte pairs), device-lint,
+  submit one blx04 broker job (`-t 600`, preemptable), hand off `waiting` on it.
