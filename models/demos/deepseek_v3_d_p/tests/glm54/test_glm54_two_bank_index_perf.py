@@ -21,6 +21,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
     two_bank_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
@@ -82,7 +83,7 @@ class _IndexBuild:
 
 def _report_index_build(device_params, mesh_device, name, step):
     """Report host times and check traced output against eager output."""
-    untraced, traced, pcc = measure_host(mesh_device, step)
+    untraced, traced, pcc = measure_host(mesh_device, step, check_output=assert_equal)
     case, results = INDEX_CASE[name], {}
     label = f"{case} two-bank {BOX.name} {INDEX_SCENARIO}"
     for mode, samples in zip(MODES, (untraced, traced)):
