@@ -125,3 +125,13 @@ stop-options and the chat `message`.
   result.json with cells transcripts, plain-twin, cause, stop-options and the chat message.
 - Outside writes: blx04 /home/smarton/fasth3/data/t1973 (ledger #11065); yyz2-c31u02
   /mnt/raid/smarton/fasth3-t1735/t1973 (ledger #11068; now also copies of task #1966's 18 + 6 tracks under t1966/).
+
+## State 07:35 PST (after the 7th compaction)
+- Tiny-model cut read (`/home/smarton/fasth3/data/t1973/rows/cut-tiny.jsonl`, table `cuttable1973-tiny.txt`): same kept spans as base on all 36 clips;
+  strict table voice 18 of 18, plain 16 of 18 (misses p-short-f4-s43, no pause; p-short-f4-s44 only by the detector threshold, 0.17 s);
+  by words 35 of 36; 0.71 s a clip (0.52-1.41), host load about 54.
+- Job `ref1973` (reference-sample words under medium, base, tiny; 48 tracks) runs detached: check
+  `tt-project/harness/bin/ttp detach --check $TTP_RUN_DIR/ref1973.rc`; rows land in `/home/smarton/fasth3/data/t1973/rows/ref.jsonl`.
+- Draft of the chat message: `tmp/message.txt` (needs the recount verdict and the tiny result).
+- Next: read `python3 reftable1973.py /home/smarton/fasth3/data/t1973/rows/ref.jsonl --words > reftable1973.txt`, post the recount note,
+  finish the message, obligation receipt for milestone extra-words-times-and-stop-options (due 09:00 PST), result.json.
