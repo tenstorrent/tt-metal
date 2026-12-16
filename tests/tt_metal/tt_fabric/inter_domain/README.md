@@ -88,12 +88,14 @@ knobs below is set.
 | `PeerDropsAChipPastItsMesh` | Each exit sends to a chip one past the end of each peer mesh. Use multiple meshes (`0:1 2:3`) to exercise the per-mesh bound. |
 | `PeerDropsALandingOutsideTheDomain` | Each exit sends to an invalid mesh. |
 | `PeerDropsAMalformedPacket` | Each exit sends an unsupported send type and a scatter write whose first chunk exceeds its payload. |
+| `ConnectTimeoutRestoresPeer` | After an idle disconnect, each host tries to connect while its peer waits. The failed request is acknowledged, the old peer ID survives and a fresh round succeeds. |
 | `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
 
 Append `Reverse` to each asymmetric case name to swap the roles, for example `TEST=LateJoinReverse`.
 Each `PeerDrops*` case sends 64 packets per invalid header and destination mesh in both directions. The
 receivers check that the reserved region stays clear and a valid `AllPairs` round completes on the same links.
-The lifecycle cases and `PeerDrops*` use fixed connection counts independent of `TT_INTER_DOMAIN_ROUNDS`.
+The lifecycle cases, `PeerDrops*` and `ConnectTimeoutRestoresPeer` use fixed connection counts independent of
+`TT_INTER_DOMAIN_ROUNDS`.
 
 On a multi-chip survivor, look for `received Down`, distinct endpoint IDs and `checked 1024 words` before
 `sending Resume`. A permanent departure has no `Resume`. A single-chip survivor logs `no survivor transfer`.

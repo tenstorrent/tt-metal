@@ -343,7 +343,7 @@ void log_router(const InterDomainPort& port) {
         int(port.eth_chan),
         port.plane,
         port.link_trained ? "live" : "relaying",
-        enchantum::to_string(get_inter_domain_state(port)),
+        enchantum::to_string(get_inter_domain_control(port).state),
         status,
         semaphores);
 }
@@ -352,7 +352,8 @@ void log_router(const InterDomainPort& port) {
 bool wait_settled(const std::vector<InterDomainPort>& ports) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     auto settled = [](const InterDomainPort& p) {
-        return get_inter_domain_state(p) == (p.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY);
+        return get_inter_domain_control(p).state ==
+               (p.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY);
     };
     while (!std::all_of(ports.begin(), ports.end(), settled)) {
         if (std::chrono::steady_clock::now() > deadline) {
@@ -648,7 +649,7 @@ protected:
         protocol_.local->all_reduce<uint32_t>({&submitted, 1}, {&total, 1}, distributed::multihost::ReduceOp::SUM);
         ASSERT_EQ(total, cables_.size() * chip_of_mesh.size()) << "domain " << domain_ << " invalid batches";
         for (const auto& send : sends) {
-            EXPECT_EQ(get_inter_domain_state(*send.cable->port), InterDomainState::SERVICE_TRAFFIC)
+            EXPECT_EQ(get_inter_domain_control(*send.cable->port).state, InterDomainState::SERVICE_TRAFFIC)
                 << send.cable->exit.asic;
         }
     }
@@ -886,7 +887,8 @@ protected:
                 .split_owner = port.split_owner_chan ? static_cast<int32_t>(*port.split_owner_chan) : -1,
                 .md = get_inter_domain_metadata(port, domain_)});
             EXPECT_EQ(
-                get_inter_domain_state(port), port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
+                get_inter_domain_control(port).state,
+                port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
                 << port.node << " chan " << int(port.eth_chan);
             relaying += !port.link_trained;
         }
@@ -1245,7 +1247,7 @@ protected:
             step("ready");
             for (const auto& [port, q] : cables) {
                 connect_inter_domain(port, domain_, q.md);
-                EXPECT_EQ(get_inter_domain_state(port), InterDomainState::SERVICE_TRAFFIC);
+                EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
             }
             step("connected");
 
@@ -1477,11 +1479,11 @@ protected:
 
             for (const auto& [port, q] : cables) {
                 disconnect_inter_domain(port);
-                EXPECT_EQ(get_inter_domain_state(port), InterDomainState::DRAIN);
+                EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
             }
             for (const auto& port : ports) {
                 if (!port.link_trained) {
-                    EXPECT_EQ(get_inter_domain_state(port), InterDomainState::RELAY);
+                    EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::RELAY);
                 }
             }
             step("done");
@@ -1524,7 +1526,7 @@ private:
                 .chip = port.node.chip_id,
                 .plane = port.plane,
                 .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
-            ASSERT_EQ(get_inter_domain_state(port), InterDomainState::DRAIN);
+            ASSERT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
         }
 
         log_info(
@@ -1618,7 +1620,7 @@ private:
                 connected = false;
                 break;
             }
-            const auto state = get_inter_domain_state(*cable.port);
+            const auto state = get_inter_domain_control(*cable.port).state;
             if (state != InterDomainState::SERVICE_TRAFFIC) {
                 log_error(
                     tt::LogTest,
@@ -1648,7 +1650,7 @@ private:
         for (const auto& [_, cable] : cables_) {
             if (cable.port) {
                 disconnect_inter_domain(*cable.port);
-                ASSERT_EQ(get_inter_domain_state(*cable.port), InterDomainState::DRAIN);
+                ASSERT_EQ(get_inter_domain_control(*cable.port).state, InterDomainState::DRAIN);
             }
         }
         protocol_.announce(Lifecycle::Disconnected);
@@ -2076,6 +2078,36 @@ private:
 };
 
 TEST_F(InterDomain, Sanity) { run(Mode::Sanity); }
+
+TEST_F(InterDomain, ConnectTimeoutRestoresPeer) {
+    run(Mode::Sanity, 1);
+    for (uint32_t caller : {0u, 1u}) {
+        protocol_.begin_attempt();
+        if (domain_ == caller) {
+            for (const auto& [_, cable] : cables_) {
+                if (!cable.port) {
+                    continue;
+                }
+                const auto& port = *cable.port;
+                const auto idle = get_inter_domain_control(port);
+                disconnect_inter_domain(port);
+                EXPECT_EQ(get_inter_domain_control(port).command, idle.command) << port.node;
+
+                auto missing = cable.peer.md;
+                missing.domain_id = 2;  // the two live domains are 0 and 1
+                EXPECT_THROW(connect_inter_domain(port, domain_, missing, std::chrono::seconds(2)), std::runtime_error);
+                const auto after = get_inter_domain_control(port);
+                EXPECT_EQ(after.state, InterDomainState::DRAIN) << port.node;
+                EXPECT_EQ(after.peer_domain_id, peer_domain_) << port.node;
+                const auto connect = next_inter_domain_request(idle.command, InterDomainCommand::CONNECT);
+                EXPECT_EQ(after.command, next_inter_domain_request(connect, InterDomainCommand::ABORT)) << port.node;
+                EXPECT_EQ(after.command_ack, after.command) << port.node;
+            }
+        }
+        protocol_.world->barrier();
+    }
+    run(Mode::Sanity, 1);
+}
 
 TEST_F(InterDomain, RepeatedReconnect) {
     run(Mode::Sanity, 3);
