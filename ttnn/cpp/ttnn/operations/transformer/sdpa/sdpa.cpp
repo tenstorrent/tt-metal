@@ -3,12 +3,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cmath>
+#include <limits>
 #include <utility>
 
 #include "ttnn/operations/transformer/sdpa/sdpa.hpp"
 
+#include <tt-metalium/data_formats/tile_constants.hpp>
+
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/data_movement/clone/clone.hpp"
+#include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/transformer/sdpa/device/sdpa_device_operation.hpp"
 #include "ttnn/operations/transformer/sdpa/device/joint_sdpa_device_operation.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_device_operation.hpp"
@@ -72,8 +77,21 @@ ttnn::Tensor scaled_dot_product_attention(
     if (attn_mask.has_value()) {
         const float effective_scale =
             scale.value_or(1.0f / std::sqrt(static_cast<float>(input_tensor_q.padded_shape()[-1])));
+        // The kernel reads the last partial K tile of the mask as is, so its padding columns must
+        // be -inf or the padded keys get a share of the softmax. Block-float masks can't hold -inf
+        // next to finite values in a row, so only bfloat16 masks are filled.
+        const bool fill_k_padding = attn_mask->logical_shape()[-1] % tt::constants::TILE_WIDTH != 0 &&
+                                    attn_mask->dtype() == DataType::BFLOAT16 &&
+                                    attn_mask->layout() == Layout::TILE;
         if (effective_scale != 1.0f) {
             effective_mask = ttnn::multiply(attn_mask.value(), 1.0f / effective_scale);
+        } else if (fill_k_padding) {
+            // fill_implicit_tile_padding writes in place; keep the caller's mask unchanged.
+            effective_mask = ttnn::clone(attn_mask.value(), std::nullopt, std::nullopt, std::nullopt);
+        }
+        if (fill_k_padding) {
+            effective_mask =
+                ttnn::fill_implicit_tile_padding(*effective_mask, -std::numeric_limits<float>::infinity());
         }
     }
 
