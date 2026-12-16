@@ -8,7 +8,9 @@
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 using std::uint32_t;
 
@@ -16,21 +18,12 @@ using std::uint32_t;
 // full_in0 is sender-major; matmul_block does not reduce over kt_dim.
 using namespace ckernel;
 void kernel_main() {
-    constexpr uint32_t M_tiles = get_compile_time_arg_val(0);
-    constexpr uint32_t K_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t Kc_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t Nc_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t K_blocks = get_compile_time_arg_val(4);
-    constexpr uint32_t inA_K_tiles_per_core = get_compile_time_arg_val(5);
-
-    const uint32_t k_idx = get_arg_val<uint32_t>(0);
-    const uint32_t is_base = get_arg_val<uint32_t>(1);
-
-    constexpr uint32_t full_in0_cb_id = tt::CBIndex::c_3;
-    constexpr uint32_t in1_cb_id = tt::CBIndex::c_1;
-    constexpr uint32_t out_cb_id = tt::CBIndex::c_2;
-    constexpr uint32_t partial_cb_id = tt::CBIndex::c_4;
-    constexpr uint32_t reduce_cb_id = tt::CBIndex::c_5;
+    constexpr uint32_t M_tiles = get_arg(args::M_tiles);
+    constexpr uint32_t K_tiles = get_arg(args::K_tiles);
+    constexpr uint32_t Kc_tiles = get_arg(args::Kc_tiles);
+    constexpr uint32_t Nc_tiles = get_arg(args::Nc_tiles);
+    constexpr uint32_t K_blocks = get_arg(args::K_blocks);
+    constexpr uint32_t inA_K_tiles_per_core = get_arg(args::inA_K_tiles_per_core);
 
     constexpr uint32_t full_in0_num_tiles = M_tiles * K_tiles;
     constexpr uint32_t in1_num_tiles = Kc_tiles * Nc_tiles;
@@ -42,21 +35,33 @@ void kernel_main() {
     constexpr uint32_t out_block_w = 1;
     constexpr uint32_t in0_block_w = inA_K_tiles_per_core;
 
-    CircularBuffer full_in0_cb(full_in0_cb_id);
-    CircularBuffer in1_cb(in1_cb_id);
-    CircularBuffer out_cb(out_cb_id);
-    CircularBuffer partial_cb(partial_cb_id);
-    CircularBuffer reduce_cb(reduce_cb_id);
+    DataflowBuffer full_in0(dfb::full_in0);
+    DataflowBuffer in1(dfb::in1);
+#ifdef DRAIN_ONLY
+    // A core of the broadcast rectangle off the B grid: it only receives the gathered A.
+    compute_kernel_hw_startup(dfb::full_in0, dfb::in1);
+    full_in0.wait_front(full_in0_num_tiles);
+    in1.wait_front(in1_num_tiles);
+    dummy_unpack(dfb::full_in0);
+    full_in0.pop_front(full_in0_num_tiles);
+    in1.pop_front(in1_num_tiles);
+#else
+    const uint32_t k_idx = get_arg(args::k_idx);
+    const uint32_t is_base = get_arg(args::is_base);
 
-    compute_kernel_hw_startup<SrcOrder::Reverse>(full_in0_cb_id, in1_cb_id, partial_cb_id);
+    DataflowBuffer out(dfb::out);
+    DataflowBuffer partial(dfb::partial);
+    DataflowBuffer reduce(dfb::reduce);
 
-    full_in0_cb.wait_front(full_in0_num_tiles);
-    in1_cb.wait_front(in1_num_tiles);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::full_in0, dfb::in1, dfb::partial);
 
-    matmul_block_init(full_in0_cb_id, in1_cb_id, false, out_block_w, out_block_h, in0_block_w);
+    full_in0.wait_front(full_in0_num_tiles);
+    in1.wait_front(in1_num_tiles);
+
+    matmul_block_init(dfb::full_in0, dfb::in1, false, out_block_w, out_block_h, in0_block_w);
 
     const uint32_t k_offset = k_idx * Kc_tiles;
-    partial_cb.reserve_back(block_num_tiles);
+    partial.reserve_back(block_num_tiles);
     for (uint32_t nc = 0; nc < Nc_tiles; ++nc) {
         tile_regs_acquire();
         for (uint32_t kc = 0; kc < Kc_tiles; ++kc) {
@@ -65,48 +70,58 @@ void kernel_main() {
             const uint32_t kc_local = k_global - sender * inA_K_tiles_per_core;
             const uint32_t in0_tile = sender * sender_slice_tiles + kc_local;
             const uint32_t in1_tile = kc * Nc_tiles + nc;
-            matmul_block(
-                full_in0_cb_id, in1_cb_id, in0_tile, in1_tile, 0, false, out_block_w, out_block_h, in0_block_w);
+            matmul_block(dfb::full_in0, dfb::in1, in0_tile, in1_tile, 0, false, out_block_w, out_block_h, in0_block_w);
         }
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t mt = 0; mt < out_block_h; ++mt) {
-            pack_tile<true>(mt, partial_cb_id, mt * Nc_tiles + nc);
+            pack_tile<true>(mt, dfb::partial, mt * Nc_tiles + nc);
         }
         tile_regs_release();
     }
-    partial_cb.push_back(block_num_tiles);
-    full_in0_cb.pop_front(full_in0_num_tiles);
+    partial.push_back(block_num_tiles);
+    full_in0.pop_front(full_in0_num_tiles);
+#ifdef ARCH_QUASAR
+    // Quasar firmware waits at exit until every bound DFB is empty.
+    in1.pop_front(in1_num_tiles);
+#endif
 
     if (is_base == 0) {
         return;
     }
 
-    reduce_cb.wait_front(reduce_num_tiles);
+    reduce.wait_front(reduce_num_tiles);
 
-    reconfig_data_format(reduce_cb_id, reduce_cb_id);
-    pack_reconfig_data_format(out_cb_id);
-    add_init(reduce_cb_id, reduce_cb_id, true /* acc_to_dest */);
+    reconfig_data_format(dfb::reduce, dfb::reduce);
+    pack_reconfig_data_format(dfb::out);
+    add_init(dfb::reduce, dfb::reduce, true /* acc_to_dest */);
 
-    out_cb.reserve_back(block_num_tiles);
+    out.reserve_back(block_num_tiles);
     for (uint32_t mt = 0; mt < M_tiles; ++mt) {
         for (uint32_t nc = 0; nc < Nc_tiles; ++nc) {
             const uint32_t tile_in_block = mt * Nc_tiles + nc;
             tile_regs_acquire();
             for (uint32_t block = 0; block < K_blocks; block += 2) {
                 add_tiles(
-                    reduce_cb_id,
-                    reduce_cb_id,
+                    dfb::reduce,
+                    dfb::reduce,
                     block * block_num_tiles + tile_in_block,
                     (block + 1) * block_num_tiles + tile_in_block,
                     0);
             }
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile<true>(0, out_cb_id, tile_in_block);
+            pack_tile<true>(0, dfb::out, tile_in_block);
             tile_regs_release();
         }
     }
-    out_cb.push_back(block_num_tiles);
-    reduce_cb.pop_front(reduce_num_tiles);
+    out.push_back(block_num_tiles);
+    reduce.pop_front(reduce_num_tiles);
+#ifdef ARCH_QUASAR
+    // out is the output shard and has no other consumer.
+    out.wait_front(block_num_tiles);
+    dummy_unpack(dfb::out);
+    out.pop_front(block_num_tiles);
+#endif
+#endif
 }

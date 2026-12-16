@@ -4,35 +4,32 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
 
 // Gathers width(K)-sharded A onto every core via two-hub gather/broadcast.
 void kernel_main() {
-    constexpr uint32_t in0_cb_index = get_compile_time_arg_val(0);
-    constexpr uint32_t full_in0_cb_index = get_compile_time_arg_val(1);
-    constexpr uint32_t shard_num_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t tile_size_bytes = get_compile_time_arg_val(3);
-    constexpr uint32_t num_senders = get_compile_time_arg_val(4);
-    constexpr uint32_t num_receivers = get_compile_time_arg_val(5);
-    uint32_t mcast_x_start = get_compile_time_arg_val(6);
-    uint32_t mcast_y_start = get_compile_time_arg_val(7);
-    uint32_t mcast_x_end = get_compile_time_arg_val(8);
-    uint32_t mcast_y_end = get_compile_time_arg_val(9);
-    constexpr uint32_t stage_sem_id = get_compile_time_arg_val(10);
-    constexpr uint32_t done_sem_id = get_compile_time_arg_val(11);
-    constexpr uint32_t hub0_noc_x = get_compile_time_arg_val(12);
-    constexpr uint32_t hub0_noc_y = get_compile_time_arg_val(13);
-    constexpr uint32_t hub1_noc_x = get_compile_time_arg_val(14);
-    constexpr uint32_t hub1_noc_y = get_compile_time_arg_val(15);
-    constexpr uint32_t split_H = get_compile_time_arg_val(16);
-    constexpr uint32_t in1_cb_index = get_compile_time_arg_val(17);
-    constexpr uint32_t in1_num_tiles = get_compile_time_arg_val(18);
+    constexpr uint32_t shard_num_tiles = get_arg(args::shard_num_tiles);
+    constexpr uint32_t tile_size_bytes = get_arg(args::tile_size_bytes);
+    constexpr uint32_t num_senders = get_arg(args::num_senders);
+    constexpr uint32_t num_receivers = get_arg(args::num_receivers);
+    uint32_t mcast_x_start = get_arg(args::mcast_x_start);
+    uint32_t mcast_y_start = get_arg(args::mcast_y_start);
+    uint32_t mcast_x_end = get_arg(args::mcast_x_end);
+    uint32_t mcast_y_end = get_arg(args::mcast_y_end);
+    constexpr uint32_t hub0_noc_x = get_arg(args::hub0_noc_x);
+    constexpr uint32_t hub0_noc_y = get_arg(args::hub0_noc_y);
+    constexpr uint32_t hub1_noc_x = get_arg(args::hub1_noc_x);
+    constexpr uint32_t hub1_noc_y = get_arg(args::hub1_noc_y);
+    constexpr uint32_t split_H = get_arg(args::split_H);
+    constexpr uint32_t in1_num_tiles = get_arg(args::in1_num_tiles);
 
-    const uint32_t is_sender = get_arg_val<uint32_t>(0);
-    const uint32_t sender_id = get_arg_val<uint32_t>(1);
-    const uint32_t role = get_arg_val<uint32_t>(2);
+    const uint32_t is_sender = get_arg(args::is_sender);
+    const uint32_t sender_id = get_arg(args::sender_id);
+    const uint32_t role = get_arg(args::role);
 
     constexpr uint32_t full_num_tiles = num_senders * shard_num_tiles;
     const uint32_t shard_size_bytes = shard_num_tiles * tile_size_bytes;
@@ -44,16 +41,16 @@ void kernel_main() {
     }
 
     Noc noc;
-    CircularBuffer in0_cb(in0_cb_index);
-    CircularBuffer in1_cb(in1_cb_index);
-    CircularBuffer full_in0_cb(full_in0_cb_index);
-    Semaphore<> stage_sem(stage_sem_id);
-    Semaphore<> done_sem(done_sem_id);
+    const LocalTensorAccessor<uint32_t> in0(tensor::in0);
+    DataflowBuffer in1(dfb::in1);
+    DataflowBuffer full_in0(dfb::full_in0);
+    Semaphore<> stage_sem(sem::stage);
+    Semaphore<> done_sem(sem::done);
     UnicastEndpoint hub;
 
-    in1_cb.reserve_back(in1_num_tiles);
-    in1_cb.push_back(in1_num_tiles);
-    full_in0_cb.reserve_back(full_num_tiles);
+    in1.reserve_back(in1_num_tiles);
+    in1.push_back(in1_num_tiles);
+    full_in0.reserve_back(full_num_tiles);
 
     const bool is_hub0 = (role == 1);
     const bool is_hub1 = (role == 2);
@@ -64,10 +61,10 @@ void kernel_main() {
         const uint32_t hub_y = owned_by_hub0 ? hub0_noc_y : hub1_noc_y;
         const uint32_t dst_offset_bytes = sender_id * shard_size_bytes;
 
-        // full_in0_cb is at the same L1 offset on every core, so the local write ptr is the remote dst addr.
-        const uint32_t dst_l1_addr = full_in0_cb.get_write_ptr() + dst_offset_bytes;
+        // full_in0 is at the same L1 offset on every core, so the local write ptr is the remote dst addr.
+        const uint32_t dst_l1_addr = full_in0.get_write_ptr() + dst_offset_bytes;
         noc.async_write(
-            in0_cb, hub, shard_size_bytes, {.offset_bytes = 0}, {.noc_x = hub_x, .noc_y = hub_y, .addr = dst_l1_addr});
+            in0, hub, shard_size_bytes, {.offset_bytes = 0}, {.noc_x = hub_x, .noc_y = hub_y, .addr = dst_l1_addr});
         noc.async_write_barrier();
         stage_sem.up(noc, hub_x, hub_y, 1);
         noc.async_atomic_barrier();
@@ -82,9 +79,10 @@ void kernel_main() {
         if (region_count > 0) {
             stage_sem.wait(region_count);
 
+            // Nothing is pushed yet, so the read pointer (the multicast source) is the write pointer.
             noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
-                use<CircularBuffer::AddrSelector::WRITE_PTR>(full_in0_cb),
-                full_in0_cb,
+                full_in0,
+                full_in0,
                 region_size_bytes,
                 num_receivers,
                 {.offset_bytes = region_offset_bytes},
@@ -105,7 +103,7 @@ void kernel_main() {
     }
 
     done_sem.wait(2);
-    full_in0_cb.push_back(full_num_tiles);
+    full_in0.push_back(full_num_tiles);
 
     noc.async_write_barrier();
     noc.async_read_barrier();
