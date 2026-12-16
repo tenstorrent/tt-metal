@@ -57,3 +57,10 @@
 - fl10p4 checks rc 0 on 1fc7ecd1a7bc; `ttp push --detach` started 14:46 PST, marker state/pushes/t1991-20261216-224605-3199408.json (probe: ttp push --result <marker>).
 - st6 and fl15 motion rows still not in (fl15 background pass 0.97325 vs 0.97139). Wait: python3 /home/smarton/fasth3/tt-metal/tt-project/t1971/cpurows1971.py fl10p4 st6 fl15 (task 1971 stall: one scoring place only; coordinator asked it to fix).
 - Next: after push result -> `ttp note "landed: <sha> fl10p4 <time PST>"`; then st6 (393ca9623532), fl15 (8cd2ea22cf38) each alone when its motion row passes (rebase onto ltx-rt tip, checks, ponytail, push); test-only commit (follow-up 24348); sulphur note, ROWS note, box-hours, result.json.
+
+## 15:27 PST (after compaction)
+- Landed: st6 a24e689d67af (checks run 8141 rc 0, ponytail pass); test-only commit 4f60c90b109a (hand-written refine-sound cells for the four served recipes + comment cut; fails on a changed picker row and on a dropped Mystic row, the table-driven test passes both). Landed notes made.
+- Sulphur note b8e86a05b4a82f7b + correction f54733153d1f90d8 sent (served tree 54bc1bd94258 has none of the cells; no pin in ltx-server).
+- Box-hours already recorded for j1-j4 (jobs 140,145,150,174,178); ledger entry #11136 exists.
+- Open: fl15 (8cd2ea22cf38) waits for its CPU motion row (partial: off 43, on 42). Probe tt-project/t1991/wait4.sh. On pass: from worktrees/t1991-land new branch off origin/ltx-rt, cherry-pick 8cd2ea22cf38 (--no-verify commit), ttp checks --detach, ponytail lane (opus subagent, write $TTP_RUN_DIR/ponytail.json), push-script like push-st6.sh, landed note. Row under bar: do not land.
+- Then: ROWS note "ROWS web default st5 tx5 default-on" (st5 43af2ee2c2d5, tx5 b8e76868a126, fl10p4 1fc7ecd1a7bc, st6 a24e689d67af, fl15 if landed), tp-commit, result.json.
