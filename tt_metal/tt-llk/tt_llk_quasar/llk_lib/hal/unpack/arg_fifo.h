@@ -98,8 +98,8 @@ constexpr std::uintptr_t arg_fifo_base(const Engine engine)
  * @brief Zero-size TRISC MMIO handle to one unpacker engine's private 8-deep argument FIFO.
  *
  * Each TRISC owns an independent 8-entry argument FIFO per unpacker engine
- * (`UNPACKER_ARG_MAILBOX_BASE0..2`). `SrcA`, `Dest`, and `SrcBMetadata` share
- * `ArgFifo<Engine::Unpacker0>`.
+ * (`UNPACKER_ARG_MAILBOX_BASE0..2`). `Unpacker0` (including `.to_dest()` and `.to_metadata()`)
+ * shares `ArgFifo<Engine::Unpacker0>`.
  *
  * @tparam Eng: Physical unpacker engine (@ref Engine::Unpacker0, Unpacker1, or Unpacker2).
  *

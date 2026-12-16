@@ -7,8 +7,11 @@
 // RUN: %{quasar_tensix_compile} %{quasar_unpack_thread} -UENABLE_LLK_ASSERT -fno-ipa-icf -c %t/codegen.cpp -o %t/codegen.o
 // RUN: %{quasar_objdump} -drz %t/codegen.o > %t/codegen.dump
 // RUN: %{quasar_compare_codegen} %t/codegen.dump
+// RUN: %{quasar_objdump} -h %t/codegen.o | FileCheck %s --check-prefix=NO_RODATA
 // RUN: %{quasar_tensix_compile} %{quasar_unpack_thread} -DENABLE_LLK_ASSERT -c %t/asserts.cpp -o %t/asserts.o
 // RUN: %{quasar_objdump} -d %t/asserts.o | FileCheck %s --check-prefix=ASSERT
+//
+// NO_RODATA-NOT: .rodata
 // clang-format on
 
 // Compare each hal::tdma::counters function with its adjacent reference_ function.
@@ -30,7 +33,6 @@ namespace counters = hal::tdma::counters;
 namespace mop      = hal::mop;
 
 using Tgt = counters::Target;
-using Unp = hal::unpack::Engine;
 using Fld = counters::Field;
 
 //--- codegen.cpp
@@ -38,11 +40,12 @@ using Fld = counters::Field;
 
 extern "C" __attribute__((noinline, used)) void set_src_dst_constants()
 {
-    counters::set_src<Unp::Unpacker0>(0x3ffffu);
-    counters::set_dst<Unp::Unpacker1, Fld::Face>(0x7ffu);
-    counters::set_src<Tgt::Packer0, Fld::Row>(15u);
-    counters::set_dst<Tgt::AllPackers, Fld::All>(0u);
-    counters::reset_src<Tgt::All>();
+    counters::handle<Tgt::Unpacker0>.set_src(0x3ffffu);
+    counters::handle<Tgt::Unpacker1>.set_dst<Fld::Face>(0x7ffu);
+    counters::handle<Tgt::Packer0>.set_src<Fld::Row>(15u);
+    counters::AllPackers.set_dst<Fld::All>(0u);
+    counters::All.reset_src();
+    counters::AllUnpackers.reset();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_set_src_dst_constants()
@@ -52,13 +55,15 @@ extern "C" __attribute__((noinline, used)) void reference_set_src_dst_constants(
     TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::ROW_SEL, 3 /*Packer0*/, 15u);
     TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, 6 /*AllPackers*/, 0u);
     TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, 7 /*All*/, 0u);
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, 5 /*AllUnpackers*/, 0u);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, 5 /*AllUnpackers*/, 0u);
 }
 
 extern "C" __attribute__((noinline, used)) void set_runtime_values(const std::uint32_t tile, const std::uint32_t face, const std::uint32_t row)
 {
-    counters::set_src<Unp::Unpacker2>(tile);
-    counters::set_dst<Tgt::Packer1, Fld::Face>(face);
-    counters::set_src<Tgt::AllUnpackers, Fld::Row>(row);
+    counters::handle<Tgt::Unpacker2>.set_src(tile);
+    counters::handle<Tgt::Packer1>.set_dst<Fld::Face>(face);
+    counters::AllUnpackers.set_src<Fld::Row>(row);
 }
 
 extern "C" __attribute__((noinline, used)) void reference_set_runtime_values(const std::uint32_t tile, const std::uint32_t face, const std::uint32_t row)
@@ -70,10 +75,10 @@ extern "C" __attribute__((noinline, used)) void reference_set_runtime_values(con
 
 extern "C" __attribute__((noinline, used)) void inc_dec_constants()
 {
-    counters::increment_src<Unp::Unpacker0>(4u);
-    counters::increment_dst<Tgt::Packer0>(0x3ffffu);
-    counters::decrement_src<Tgt::Unpacker0>(12u);
-    counters::decrement_dst<Tgt::Packer1>(0u);
+    counters::handle<Tgt::Unpacker0>.increment_src(4u);
+    counters::handle<Tgt::Packer0>.increment_dst(0x3ffffu);
+    counters::handle<Tgt::Unpacker0>.decrement_src(12u);
+    counters::handle<Tgt::Packer1>.decrement_dst(0u);
 }
 
 extern "C" __attribute__((noinline, used)) void reference_inc_dec_constants()
@@ -86,8 +91,8 @@ extern "C" __attribute__((noinline, used)) void reference_inc_dec_constants()
 
 extern "C" __attribute__((noinline, used)) void inc_dec_runtime(const std::uint32_t step, const std::uint32_t rewind)
 {
-    counters::increment_src<Unp::Unpacker1>(step);
-    counters::decrement_dst<Tgt::Packer0>(rewind);
+    counters::handle<Tgt::Unpacker1>.increment_src(step);
+    counters::handle<Tgt::Packer0>.decrement_dst(rewind);
 }
 
 extern "C" __attribute__((noinline, used)) void reference_inc_dec_runtime(const std::uint32_t step, const std::uint32_t rewind)
@@ -101,9 +106,9 @@ extern "C" __attribute__((noinline, used)) void program_mop_with_counters()
 {
     mop::program(mop::loop(
         1u,
-        counters::reset_dst_operation<Unp::Unpacker0>(),
-        mop::loop(4u, counters::increment_src_operation<Unp::Unpacker0>(1u)),
-        counters::decrement_src_operation<Tgt::Unpacker0>(4u)));
+        counters::handle<Tgt::Unpacker0>.operation().reset_dst(),
+        mop::loop(4u, counters::handle<Tgt::Unpacker0>.operation().increment_src(1u)),
+        counters::handle<Tgt::Unpacker0>.operation().decrement_src(4u)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_mop_with_counters()
@@ -131,12 +136,12 @@ extern "C" __attribute__((noinline, used)) void reference_program_mop_with_count
 
 extern "C" __attribute__((noinline, used)) void assert_valid_constants()
 {
-    counters::set_src<Unp::Unpacker0>(0x3ffffu);
-    counters::set_dst<Tgt::Packer0, Fld::Face>(0x7ffu);
-    counters::set_src<Tgt::Packer0, Fld::Row>(0x7ffu);
-    counters::reset_dst<Tgt::All>();
-    counters::increment_src<Unp::Unpacker0>(0x3ffffu);
-    counters::decrement_dst<Tgt::Packer0>(0x3ffffu);
+    counters::handle<Tgt::Unpacker0>.set_src(0x3ffffu);
+    counters::handle<Tgt::Packer0>.set_dst<Fld::Face>(0x7ffu);
+    counters::handle<Tgt::Packer0>.set_src<Fld::Row>(0x7ffu);
+    counters::All.reset();
+    counters::handle<Tgt::Unpacker0>.increment_src(0x3ffffu);
+    counters::handle<Tgt::Packer0>.decrement_dst(0x3ffffu);
 }
 
 // ASSERT-LABEL: <assert_valid_constants>:
@@ -145,7 +150,7 @@ extern "C" __attribute__((noinline, used)) void assert_valid_constants()
 
 extern "C" __attribute__((noinline, used)) void assert_runtime_set_tile(const std::uint32_t value)
 {
-    counters::set_src<Tgt::Unpacker0>(value);
+    counters::handle<Tgt::Unpacker0>.set_src(value);
 }
 
 // ASSERT-LABEL: <assert_runtime_set_tile>:
@@ -153,7 +158,7 @@ extern "C" __attribute__((noinline, used)) void assert_runtime_set_tile(const st
 
 extern "C" __attribute__((noinline, used)) void assert_runtime_set_face(const std::uint32_t value)
 {
-    counters::set_dst<Tgt::Packer0, Fld::Face>(value);
+    counters::handle<Tgt::Packer0>.set_dst<Fld::Face>(value);
 }
 
 // ASSERT-LABEL: <assert_runtime_set_face>:
@@ -161,7 +166,7 @@ extern "C" __attribute__((noinline, used)) void assert_runtime_set_face(const st
 
 extern "C" __attribute__((noinline, used)) void assert_runtime_set_all(const std::uint32_t value)
 {
-    counters::set_src<Tgt::Unpacker0, Fld::All>(value);
+    counters::handle<Tgt::Unpacker0>.set_src<Fld::All>(value);
 }
 
 // ASSERT-LABEL: <assert_runtime_set_all>:
@@ -169,7 +174,7 @@ extern "C" __attribute__((noinline, used)) void assert_runtime_set_all(const std
 
 extern "C" __attribute__((noinline, used)) void assert_runtime_increment(const std::uint32_t delta)
 {
-    counters::increment_src<Tgt::Unpacker0>(delta);
+    counters::handle<Tgt::Unpacker0>.increment_src(delta);
 }
 
 // ASSERT-LABEL: <assert_runtime_increment>:
@@ -177,7 +182,7 @@ extern "C" __attribute__((noinline, used)) void assert_runtime_increment(const s
 
 extern "C" __attribute__((noinline, used)) void assert_runtime_decrement(const std::uint32_t amount)
 {
-    counters::decrement_dst<Tgt::Packer0>(amount);
+    counters::handle<Tgt::Packer0>.decrement_dst(amount);
 }
 
 // ASSERT-LABEL: <assert_runtime_decrement>:
