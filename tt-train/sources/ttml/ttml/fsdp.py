@@ -173,7 +173,8 @@ class FSDPState:
         self._accumulated: dict[int, Any] = {}
         # Between ``backward_pre`` and ``backward_post``. A module with several
         # tensor outputs fires ``backward_pre`` once per output; the gradients
-        # are set aside at the first.
+        # are set aside at the first. A backward that raises in between leaves
+        # both behind; ``drop_unfinished_backward`` clears them.
         self._in_backward = False
 
     # -- managed-param management --------------------------------------------
@@ -303,6 +304,16 @@ class FSDPState:
 
         self._in_backward = False
         self.sharded_state = _ShardedState.SHARDED
+
+    def drop_unfinished_backward(self) -> None:
+        """Forget the set-aside shards and the in-backward flag of a backward that raised before ``backward_post``.
+
+        Called by every forward outside a backward, where neither can belong to a backward still running. Otherwise
+        the next ``backward_post`` would add the stale shards to the new gradient, also after ``zero_grad()``, which
+        doesn't reach them.
+        """
+        self._in_backward = False
+        self._accumulated.clear()
 
     # -- low-level helpers ---------------------------------------------------
 
@@ -677,6 +688,8 @@ def _wrap_forward(module: AbstractModuleBase) -> None:
     """Replace ``module.forward`` with an FSDP-aware version (idempotent guard).
 
     The wrapped forward:
+      0. Outside a backward, calls ``drop_unfinished_backward``: what a
+         backward that raised left behind must not reach the next one.
       1. Calls ``pre_forward`` (unshard managed params).
       2. Wraps the first tensor argument in ``autograd_callback`` whose
          callback is ``backward_post`` — fires late in backward topo order.
@@ -688,14 +701,17 @@ def _wrap_forward(module: AbstractModuleBase) -> None:
          as the memory-efficient runner's gradient checkpointing runs one.
          The module's backward follows it at once, so the weights stay
          gathered for it and ``backward_pre`` finds them gathered: two
-         all-gathers per parameter per step instead of three.
+         all-gathers per parameter per micro-batch instead of three.
     """
     state: FSDPState = module._fsdp_state  # set by fully_shard before us
     original_forward = module.forward
 
     def new_forward(*args, **kwargs):
         context = ttml.autograd.AutoContext.get_instance()
-        recompute = context.is_backward_in_progress() and context.get_gradient_mode() == ttml.autograd.GradMode.ENABLED
+        in_backward = context.is_backward_in_progress()
+        recompute = in_backward and context.get_gradient_mode() == ttml.autograd.GradMode.ENABLED
+        if not in_backward:
+            state.drop_unfinished_backward()
         state.pre_forward()  # Unshard managed params.
 
         # TODO: This is quite hacky. We should probably redesign the autograd graph

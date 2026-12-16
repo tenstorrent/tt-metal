@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -136,6 +137,20 @@ TEST_F(AutogradTest, BackwardInProgressCoversNestedBackward) {
     outer->backward();
     EXPECT_FALSE(context.is_backward_in_progress());
     EXPECT_EQ(seen, (std::vector<bool>{true, true, true}));
+}
+
+// A grad function that throws still ends the backward: otherwise every later forward with gradients on would look like
+// a recompute to ttml.fsdp, which keeps a recompute's weights gathered.
+TEST_F(AutogradTest, BackwardInProgressEndsWhenAGradFunctionThrows) {
+    auto& context = ttml::autograd::ctx();
+    const std::vector<float> values = {1.F, 2.F, 3.F, 4.F};
+    const auto value = ttml::core::from_vector(values, ttnn::Shape({1, 1, 1, 4}), &context.get_device());
+    auto out = ttml::autograd::autograd_callback(ttml::autograd::create_tensor(value, /* requires_grad */ true), []() {
+        throw std::runtime_error("grad function failed");
+    });
+
+    EXPECT_THROW(out->backward(), std::runtime_error);
+    EXPECT_FALSE(context.is_backward_in_progress());
 }
 
 TEST_F(AutogradTest, BroadCastBatchTest) {

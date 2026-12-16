@@ -261,14 +261,24 @@ class _SequenceParallelLlamaBlock(AbstractModuleBase):
         return ttml.ops.distributed.all_gather(x, SEQUENCE_DIM, tp, ttml.ops.distributed.GradOutputType.REPLICATED)
 
 
-# Each block, and the trainable parameters FSDP leaves whole: "tp" took their only dim larger than one.
+# Each block, the trainable parameters FSDP leaves whole ("tp" took their only dim larger than one), and the module
+# inside it that a model would wrap first, as train.py wraps each block before the root.
 BLOCKS = {
-    "linears": (lambda: TPBlock(DIM), ("up/bias",)),
-    "lora": (_lora_block, ()),
-    "fused_swiglu": (lambda: DeepSeekMLP(DIM, 2 * DIM, tp_axis_name="tp"), ()),
-    "sequence_parallel_llama": (lambda: _SequenceParallelLlamaBlock(RunnerType.Default), ()),
-    "sequence_parallel_llama_memory_efficient": (lambda: _SequenceParallelLlamaBlock(RunnerType.MemoryEfficient), ()),
+    "linears": (lambda: TPBlock(DIM), ("up/bias",), None),
+    "lora": (_lora_block, (), None),
+    "fused_swiglu": (lambda: DeepSeekMLP(DIM, 2 * DIM, tp_axis_name="tp"), (), None),
+    "sequence_parallel_llama": (lambda: _SequenceParallelLlamaBlock(RunnerType.Default), (), "block"),
+    "sequence_parallel_llama_memory_efficient": (
+        lambda: _SequenceParallelLlamaBlock(RunnerType.MemoryEfficient),
+        (),
+        "block",
+    ),
 }
+# Every block wrapped at its root only, and each one with an inner module also with that module wrapped first: under
+# the memory-efficient runner, the wrapped Llama block is what the recompute runs.
+FSDP_TP_RUNS = [pytest.param(block, False, id=block) for block in BLOCKS] + [
+    pytest.param(block, True, id=f"{block}-inner_wrapped") for block, (_, _, inner) in BLOCKS.items() if inner
+]
 STAGES = ("weights", "step 1 gradient", "step 2 gradient", "update")
 # Measured with and without FSDP: the linears, the fused SwiGLU and the sequence-parallel Llama block (under either
 # runner) agree bit for bit. LoRA's gradients are bit for bit the same on each device before they are reduced, but its
@@ -305,9 +315,9 @@ def _relative_error(actual: dict, expected: dict) -> float:
 
 
 class TestFSDPxTP:
-    @pytest.mark.parametrize("block", BLOCKS)
-    def test_training_matches_the_block_without_fsdp(self, fsdp_tp_mesh, block):
-        make, left_whole = BLOCKS[block]
+    @pytest.mark.parametrize("block, wrap_inner", FSDP_TP_RUNS)
+    def test_training_matches_the_block_without_fsdp(self, fsdp_tp_mesh, block, wrap_inner):
+        make, left_whole, inner = BLOCKS[block]
         fsdp = fsdp_tp_mesh.axis_index("fsdp")
         shape, mapper = (fsdp_tp_mesh.axis_size("fsdp"), 1, DIM, DIM), fsdp_tp_mesh.axis_mapper("fsdp", tdim=0)
         x, weighting = _input(shape, mapper, scale=1.0), _input(shape, mapper, seed=1, scale=1.0)
@@ -316,6 +326,8 @@ class TestFSDPxTP:
             ttml.common.utils.set_seed(0)
             model = make()
             if use_fsdp:
+                if wrap_inner:
+                    ttml.fsdp.fully_shard(getattr(model, inner))
                 ttml.fsdp.fully_shard(model)
                 trainable = {name: t for name, t in model.parameters().items() if t.get_requires_grad()}
                 whole = [name for name, t in trainable.items() if ttml.Sharding.from_tensor(t).shard_dim(fsdp) is None]
