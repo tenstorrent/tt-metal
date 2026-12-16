@@ -23,6 +23,7 @@ import gzip
 import http.client
 import json
 import re
+import shutil
 import socket
 import statistics
 import threading
@@ -386,9 +387,12 @@ class Recorder:
         self._pollers: list[_Poller] = []
 
     def start(self) -> None:
+        # One directory holds one recording: what an earlier run left in it would mix with this one.
+        if (self.out_dir / "markers.jsonl").exists():
+            shutil.rmtree(self.out_dir)
         raw_dir = self.out_dir / "raw"
         raw_dir.mkdir(parents=True, exist_ok=True)
-        self._markers = (self.out_dir / "markers.jsonl").open("a", buffering=1)
+        self._markers = (self.out_dir / "markers.jsonl").open("w", buffering=1)
         self.started_ms = now_ms()
         if self.lease_ms:
             self._lease()
