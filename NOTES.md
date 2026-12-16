@@ -112,6 +112,19 @@ send.sh writes there (`job.sh`, `rc/<tag>`). Nothing else on the box.
   run on data. Start picture for it: `/home/smarton/fasth3/data/t1912/in/home.png`.
 - No tree change yet. No rows yet.
 
+- 01:56 PST: warm-up job 236 had not started (no `jobs/w1` on the box): it waits behind another project's job 235.
+- 01:58 PST: table step detached behind the sender: `ttp detach t1951-rows ... after-send.sh` (waits for the sender's
+  rc file, at most 70 min, then runs `rows1951.py` on the folder in `timed.final` through fasth3-cpu; output in
+  `/home/smarton/fasth3/data/t1951/rows-table.log`, table in `<folder>/table.json`). Log
+  `.../runs/7821/t1951-rows.log`. **retry_when of the hand-off**:
+  `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7821/t1951-rows.rc`
+  If `rows-table.log` is missing or the step ended 3, 4 or 5: read `.../runs/7821/t1951-c21.log` and
+  `chain-steps.log` tails first, then step 1 below.
+- `rows1951.py` checked on a made-up folder (runs end to end); flicker 1 s and background pair 11 s a clip pair on
+  an earlier clip, so the whole table takes about 3 min.
+- Coordinator 01:57 PST: task 1950's corrected notes are at 53d0f83956ec; 77953 and 78150 rows are voice clips, not
+  plain prompts; told in chat: rows likely by 03:16 PST (a note with a new time before 03:16 PST if later).
+
 ## Next step
 
 1. When the sender has ended: `cat /home/smarton/fasth3/data/t1951/timed.final` (the folder of the timed job),
