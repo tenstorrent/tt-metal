@@ -15,7 +15,7 @@
       uv pip install -r models/demos/deepseek_v3/reference/deepseek/requirements.txt
       python3 -m pytest --maxfail=0 models/demos/deepseek_v3_d_p/tests/pcc/test_moe_gate_prefill2d.py -k "torus-xy-8x4"
     '
-  test_type: moe_gate
+  test_type: moe_gate_unit
   test_tags:
   - moe
   - gate
@@ -328,7 +328,6 @@
   test_tags:
   - kimi_k3
   - moe
-  - moe_gate
   test_group: module
   skus:
     bh_sc1:
@@ -370,7 +369,6 @@
   - kimi_k3_1
   - moe
   - k3_mla_perf
-  - moe_gate
   test_group: module
   skus:
     bh_sc1_high_power:
@@ -675,7 +673,6 @@
   - glm_moe
   - sparse_kv_dispatch
   - glm_multiuser
-  - moe_gate
   test_group: module
   skus:
     bh_sc1:
@@ -747,7 +744,6 @@
   - glm_sparse_mla_perf
   - moe
   - glm_moe
-  - moe_gate
   test_group: module
   skus:
     bh_sc1_high_power:
@@ -913,7 +909,6 @@
   - mistral4_moe
   - mistral4_prefill_transformer
   - mistral4_chunked_padded
-  - moe_gate
   test_group: module
   skus:
     bh_sc1:
@@ -1275,7 +1270,6 @@
   - glm_5_4
   - runner
   - mtp
-  - moe_gate
   test_group: disagg_prefill
   skus:
     bh_sc4:
@@ -1302,7 +1296,6 @@
   - runner
   - mtp
   - glm54_sc1
-  - moe_gate
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:
@@ -1400,7 +1393,6 @@
   - mtp
   - glm_mtp_kv_share
   - accuracy
-  - moe_gate
   test_group: disagg_prefill
   skus:
     bh_sc1:
@@ -1470,12 +1462,12 @@
     echo "===== both runs passed ====="
   test_type: k3_prefill_runner_24l
   test_tags:
+  - moe_gate
   - kimi_k3
   - k3_runner
   - runner
   - kv_cache
   - k3_packed
-  - moe_gate
   test_group: disagg_prefill
   skus:
     bh_sc1_high_power:
