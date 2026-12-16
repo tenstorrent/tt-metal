@@ -433,3 +433,24 @@ Exact next step (wake on `probe1940.sh 1797403920 rate`, at the latest 22:52 PST
    `em4_ref_s42_cpu.mp4` beside the device's (POST lines in `runs/7736/t1940-refdec.log`), copy to em4 with a README
    entry, the verdict ("reference as rough" or the first stage that departs), `ttp obligation receipt o948`, and the
    end-of-task removals (the 18:16 and 19:05 blocks: ledger 10871, 10880, 10881, 10854, 10872, 10873, box-claim).
+
+## 20:55 PST 12-15: run 7755 hand-off (waiting; woken by the 20:35 PST update)
+
+- Update taken (data of 20:35 PST, and the copy of order o951 which is task 1942's): task 1942's timed broker jobs
+  on yyz2-c21u08 (from about 21:15 PST, BROKER_BOX_QUIET=1, 3-4 jobs, up to about 10 min each) pause the recipe run
+  by stop signal. Checked: `rec1940.sh look` counts processes by /proc cmdline, so a stopped run is alive; the
+  watcher restarts only at two looks with alive=0 and skips an empty look (lock held, ssh down). No restart follows
+  a pause. Never restart the run for a zero rate in such a window.
+- State 20:42 PST: forward 2 not home yet (`rec/s42/` has p1-fwd-0 only), load 17.5 on yyz2-c21u08, t1940-prog2
+  (pid 4045344), t1940-rec (pid 1019360) alive, prog2's log still empty. Quad holds the box lock 20:30-21:15 PST
+  (exclusive): `ttp lock --cpu yyz2-c21u08` waits until then, so forward 2 comes home after 21:15 PST; my own read
+  with a 100 s timeout ended rc 143 for that reason (not a route fault; plain `ssh ... 'date; uptime'` took 1 s).
+- Times told in the ROWS note of 20:50 PST (paused minutes added, at most about 40): small-pass rows and upscale at
+  the latest 23:20 PST (was 22:35 PST), full-size block rate at the latest 23:55 PST, end-pose row at the latest
+  06:10 PST 12-16, full clip at the latest 08:10 PST. o948 is due 09:00 PST 12-16.
+- Nothing of mine runs on yyz2-c31u02 during Quad's smoke there (20:35-21:40 PST).
+
+Exact next step (wake on `probe1940.sh 1797405000 rate`, at the latest 23:10 PST): steps 1-4 of the 20:15 PST block,
+plus: paused minutes = (forward 2 + forward 3 seconds in `rec/s42/p1-fwd-{1,2}.json`) - 2 x 4,509 s, less the 6 %
+slower block rate seen at 20:10 PST (94 s against 88 s); pace outside the pauses over 15 % down: a note with the
+cores. If the small rows are not out by 23:10 PST: a ROWS note with the new time before 23:20 PST.
