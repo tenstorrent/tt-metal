@@ -9,6 +9,6 @@ b-erosmax-fast-fixed	fixed	v1t	npy	blx04	-	d9b4f57fe8db	ErosMax (v1t.safetensors
 c-old10eros-4	q4	q7a	npy	blx04	-	c3aa12b56948	old 10Eros (q7a.safetensors)	4 Euler forwards, one pass	as it was served; assumed: the model the first render (sand.mp4) used is not confirmed
 d-lightx2v-4	lx4	lx	npy	blx04	-	c3aa12b56948	base H3 + LightX2V first+last adapter	4 forwards	-
 e-hyperflow-8	hf8	hf	npy	blx04	-	c3aa12b56948	base H3 + HyperFlow adapter	8 forwards	-
-f-h3-full-50	full50	base	npy	-	-	c3aa12b56948	base H3	50 steps (49 forwards)	no step cache
+f-h3-full-50	full50	base	npy	blx04	193	c3aa12b56948	base H3	50 steps (49 forwards)	no step cache
 g-console-lightx2v	console	console	mp4	TT Console	-	none	TT Console model tenstorrent/minimax-h3-fl2va-lightx2v	Console's own (not set by the request)	one request, same prompt, pictures, seed 42, duration 10; the file is what Console returned
-h-flash-6	fl6	fl	npy	-	-	c3aa12b56948	HyperFlow Flash	6 Euler forwards, one pass, full size	as served (mode h3-hyperflow-flash, web default quality "high")
+h-flash-6	fl6	fl	npy	yyz2-c21u08	309	c3aa12b56948	HyperFlow Flash	6 Euler forwards, one pass, full size	as served (mode h3-hyperflow-flash, web default quality "high")

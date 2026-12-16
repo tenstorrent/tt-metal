@@ -55,3 +55,16 @@ State at 12:50 PST 12-16 (run 8054).
 - Next: deliver arms fixed/bad/q4 to /home/smarton/relayer-momo/mallow/ (clips, wavs, pictures, ROWS.txt,
   INDEX.txt), note "ROWS mallow a/b ..."; then Console, the c21u08 arms, "ROWS mallow all", the receipt for
   obligation o1078, result.json. Order o1080 (step times, sparse attention) is not this task's.
+
+## State 13:30 PST 12-16 (run 8054, after 8 compactions: hand-off)
+- Delivered to /home/smarton/relayer-momo/mallow/ (mp4, wav, png each; ROWS.txt, INDEX.txt): a bad, b fixed, c old 10Eros 4
+  (blx04 job 180), d LightX2V 4, e HyperFlow 8 (blx04 job 188), f full H3 50 (blx04 job 193). Note "ROWS mallow a/b" posted 13:29 PST.
+- Flash (h): yyz2-c21u08 broker job 309 (tag c21-fl-1), queued 13:22 PST, sent by the detached chain t2001-chainc
+  (tt-project/t2001/chainc2001.sh, lane script run2001c.sh; rc file tt-project/state/runs/8054/t2001-chainc.rc; state in
+  /home/smarton/fasth3/data/t2001/c21/). It fetches out/fl/ back and touches /home/smarton/fasth3/data/t2001/chainc.done.
+  Box folder /mnt/raid/smarton/fasth3-c21u08/t2001/ is ours (remove it when the task ends).
+- Console (g): see below; one POST only. Clip goes to /home/smarton/fasth3/data/t2001/out/console/clip-console-s42.mp4.
+- Next step after a new clip lands: `python3 -I tt-project/t2001/deliver2001.py` (about 30 s an arm; skips done arms; rewrites
+  ROWS.txt and INDEX.txt), then `ttp note "ROWS mallow all ..."` and `ttp obligation receipt o1078 "<evidence>"`.
+- arms.tsv: box and job columns set by hand for f (blx04, 193) and h (yyz2-c21u08, 309): fix h's job id if the chain resubmits.
+- Orders: o1079 = Flash arm added (fl6). o1080 and o1077 are other tasks' work: nothing changed here.
