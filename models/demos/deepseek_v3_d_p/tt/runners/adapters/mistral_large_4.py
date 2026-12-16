@@ -157,8 +157,11 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
                 f"{what}: max_seq_len {params.max_seq_len} is not a multiple of chunk_size {params.chunk_size}"
             )
 
-        # Measured on the 4x4 stages of the manifest's layout (1M window, one user, 2560-token chunks): larger KV or
-        # chunks than that were not run.
+        # The 35+37 pipeline ran one slot with a 1,064,960-token allocation and 2,560-token chunks.
+        # Two full windows exceed this budget. Five slots at 20,480 tokens were exercised only on
+        # partial stages (layers 0–3 and 35–39) in test_ml4_prefill_chunk_traced_matches_eager.
+        # This bounds aggregate KV storage. No independent slot ceiling or maximum at shorter
+        # windows has been established for the full pipeline.
         if self.kv_cache_slots(params) * params.max_seq_len > MAX_KV_TOKENS or params.chunk_size > MAX_CHUNK_SIZE:
             raise ValueError(
                 f"{what}: {self.kv_cache_slots(params)} user slot(s) x {params.max_seq_len} tokens at "

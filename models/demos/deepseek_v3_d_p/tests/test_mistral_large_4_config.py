@@ -17,25 +17,18 @@ from pathlib import Path
 
 import pytest
 
-from models.demos.common.prefill.adapter import (
-    PrefillModelAdapter,
-    PrefillRunParams,
-    adapter_of_model_config,
-    get_adapter,
-)
-from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
+from models.demos.common.prefill.adapter import PrefillModelAdapter, adapter_of_model_config, get_adapter
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
+from models.demos.deepseek_v3_d_p.tests.ml4_cases import manifest_env, stage_params
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_impl_of
-from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
 from models.demos.deepseek_v3_d_p.utils import kv_cache_utils, kv_sharing
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
-MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
 STAGES = [(0, 35), (35, 37)]  # the default layout: two 4x4 stages on one Galaxy, cut at 35 (the manifest's)
 BLACKHOLE_DRAM_BANKS = 8
 MESH_WITH_8_DRAM_BANKS = types.SimpleNamespace(dram_grid_size=lambda: types.SimpleNamespace(x=BLACKHOLE_DRAM_BANKS))
@@ -199,37 +192,8 @@ def test_adapter_defaults_are_its_own(monkeypatch):
 # ---------------------------------------------------------------------------
 # Manifest and binding
 # ---------------------------------------------------------------------------
-def _manifest_env() -> dict:
-    with MANIFEST.open(encoding="utf-8") as f:
-        return json.load(f)["env"]
-
-
-def _params(first_layer_idx=0, num_layers=35, **overrides) -> PrefillRunParams:
-    env = _manifest_env()
-    fields = dict(
-        mesh_shape=(int(env["PREFILL_SP"]), int(env["PREFILL_TP"])),
-        num_layers=num_layers,
-        first_layer_idx=first_layer_idx,
-        is_first_rank=first_layer_idx == 0,
-        is_last_rank=first_layer_idx + num_layers == MistralLarge4Config.NUM_LAYERS,
-        max_seq_len=int(env["PREFILL_MAX_SEQ_LEN"]),
-        chunk_size=int(env["PREFILL_CHUNK_SIZE"]),
-        num_users=int(env["PREFILL_NUM_USERS"]),
-        capacity_factor=8,
-        num_links=1,
-        gate_mode_name="GPT_DEVICE",
-        kv_only_last_layer=False,
-        weight_cache_path=None,
-        sp_axis=SP_AXIS,
-        tp_axis=TP_AXIS,
-        tp_shard_kv=env["PREFILL_TP_SHARD_KV"] == "1",
-    )
-    fields.update(overrides)
-    return PrefillRunParams(**fields)
-
-
 def test_manifest_selects_the_adapter_on_4x4_stages():
-    env = _manifest_env()
+    env = manifest_env()
     assert type(get_adapter(env["PREFILL_MODEL"])) is MistralLarge4Adapter
     assert (env["PREFILL_SP"], env["PREFILL_TP"]) == ("4", "4")
     assert "PREFILL_SP_AXIS" not in env  # SP is always on mesh axis 0 (runner_utils.SP_AXIS)
@@ -240,7 +204,7 @@ def test_manifest_selects_the_adapter_on_4x4_stages():
 def test_manifest_window_is_the_smallest_that_holds_the_model_limit():
     """The window is a multiple of the 2560-token chunk and of the 4x4 deduped cache's bank quantum
     (16 chips x 32 tokens x 8 banks = 4096), so of 20480; one step less no longer holds 1,048,576 positions."""
-    env = _manifest_env()
+    env = manifest_env()
     window, chunk = int(env["PREFILL_MAX_SEQ_LEN"]), int(env["PREFILL_CHUNK_SIZE"])
     assert chunk == 2560
     assert window % 20480 == 0
@@ -268,13 +232,13 @@ def test_manifest_window_is_the_smallest_that_holds_the_model_limit():
 def test_binding_rejects_what_it_does_not_run(overrides, message, expect_error):
     adapter = get_adapter("mistral_large_4")
     with expect_error(ValueError, message):
-        adapter.check_binding(_params(**overrides))
+        adapter.check_binding(stage_params(**overrides))
 
 
 def test_binding_rejects_ttmoe(monkeypatch, expect_error):
     monkeypatch.setenv("MOE_IMPL", "ttmoe")
     with expect_error(ValueError, "runs on the MoE block only"):
-        get_adapter("mistral_large_4").check_binding(_params())
+        get_adapter("mistral_large_4").check_binding(stage_params())
 
 
 def test_build_runtime_checks_the_binding(expect_error):
@@ -283,7 +247,7 @@ def test_build_runtime_checks_the_binding(expect_error):
     hf_config = adapter.load_hf_config()
     with expect_error(ValueError, "runs on 4x4 tray-half stages"):
         adapter.build_runtime(
-            mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=_params(mesh_shape=(6, 4))
+            mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=stage_params(mesh_shape=(6, 4))
         )
 
 
@@ -298,7 +262,7 @@ def test_each_stage_allocates_a_kvpe_slot_per_layer_and_an_index_slot_per_full_l
     hf_config = adapter.load_hf_config()
     kvpe_layers, index_layers = [], []
     for first, count in STAGES:
-        params = _params(first, count)
+        params = stage_params(first, count)
         seen.clear()
         caches = adapter.allocate_kv_cache(mesh_device=MESH_WITH_8_DRAM_BANKS, hf_config=hf_config, params=params)
         assert (caches.kvpe, caches.index) == ("kvpe", "index")

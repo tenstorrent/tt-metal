@@ -10,77 +10,33 @@ from the uncapped control.
 
 from __future__ import annotations
 
-import importlib.util
-import os
-import sys
 from functools import cache
-from pathlib import Path
 
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import INDEX_FILE
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
-from models.demos.deepseek_v3_d_p.tests.test_mla import _ML4_FABRIC_PAYLOAD
-from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
+from models.demos.deepseek_v3_d_p.tests.ml4_cases import ML4_STAGE_4X4
+from models.demos.deepseek_v3_d_p.tests.ml4_trace import (
+    CHECKPOINT_DIR,
+    MOCK,
+    NUM_LINKS,
+    needs_checkpoint,
+    needs_trace,
+    trace_reader,
+)
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
 CONFIG = mistral_large_4_hf_config()
-ADAPTER = MistralLarge4Adapter()
-CHECKPOINT_DIR = Path(ADAPTER.hf_model_path)
-# The adapter's golden trace (PREFILL_TRACE_DIR overrides); its reader, debug_trace_io.py, sits one level up.
-TRACE_DIR = Path(os.environ.get("PREFILL_TRACE_DIR") or ADAPTER.test_prefill_trace_default)
-TRACE_ROOT = TRACE_DIR.parent
-MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
-
-MESH_SHAPE, SP_AXIS, TP_AXIS = (4, 4), 0, 1
-NUM_LINKS = 1  # the prefill runtime's default
-
-needs_checkpoint = pytest.mark.skipif(
-    not (CHECKPOINT_DIR / INDEX_FILE).is_file(),
-    reason=f"no Mistral Large 4 checkpoint at {CHECKPOINT_DIR}",
-)
-needs_trace = pytest.mark.skipif(not (TRACE_DIR / "index.json").is_file(), reason=f"no golden trace at {TRACE_DIR}")
-
-_ML4_STAGE_4X4 = pytest.mark.parametrize(
-    "mesh_device,device_params",
-    [
-        pytest.param(
-            MESH_SHAPE,
-            torus_x_device_params(
-                fabric_payload_size=_ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE
-            ),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_SHAPE, topology="mesh-4x4"),
-            id="torus-x-4x4",
-        ),
-    ],
-    indirect=True,
-)
-
 # Two 4x4 runs at b17fed0a59a, 32 steps each. Mean absolute log-probability error on the trace's top 100
 # was 0.11372 with the cap and 29.89473 without. Top-1 agreement was 1.0 in both cases.
 LOGPROB_MEAN_ERROR_GATE = 0.15
 TOP1_AGREEMENT_GATE = 0.9
 # ttnn.softcap vs torch on the same BF16 logits had max error 0.0844. Two BF16 ulps in [16, 32) give 0.25.
 SOFTCAP_OP_MAX_ERROR = 0.25
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# Shared helpers
-# ---------------------------------------------------------------------------------------------------------------
-
-
-@cache
-def _trace():
-    """The trace's own reader (debug_trace_io.py next to the traces), loaded without touching sys.path."""
-    spec = importlib.util.spec_from_file_location("ml4_debug_trace_io", TRACE_ROOT / "debug_trace_io.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # its dataclasses look their module up there
-    spec.loader.exec_module(module)
-    return module.ChunkedTraceReader(TRACE_DIR)
 
 
 def _topk_hidden_rows(reader, steps: int) -> list[int]:
@@ -102,10 +58,6 @@ def _logprob_error(logits: torch.Tensor, reader, steps: int) -> tuple[float, flo
     return error.mean().item(), error.max().item(), top1
 
 
-def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
-    return torch.corrcoef(torch.stack([a.flatten().double(), b.flatten().double()]))[0, 1].item()
-
-
 @cache
 def _checkpoint():
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
@@ -118,7 +70,7 @@ def _checkpoint():
 # ---------------------------------------------------------------------------------------------------------------
 
 
-@_ML4_STAGE_4X4
+@ML4_STAGE_4X4
 @needs_checkpoint
 @needs_trace
 @pytest.mark.timeout(900)
@@ -129,7 +81,7 @@ def test_ml4_lm_head_softcap_vs_trace(mesh_device, device_params):
 
     if MOCK:
         pytest.skip("device test")
-    reader, ckpt = _trace(), _checkpoint()
+    reader, ckpt = trace_reader(), _checkpoint()
     steps = ttnn.TILE_SIZE
     rows = _topk_hidden_rows(reader, steps)
     hidden = torch.cat([reader.get_decoder_output(CONFIG.num_hidden_layers - 1, rows=r).reshape(1, -1) for r in rows])

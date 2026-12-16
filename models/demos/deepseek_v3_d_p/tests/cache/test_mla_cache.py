@@ -12,7 +12,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import profiler
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_x_device_params
-from models.demos.deepseek_v3_d_p.tests.test_mla import _ML4_FABRIC_PAYLOAD, direct_q_config_weights
+from models.demos.deepseek_v3_d_p.tests.ml4_cases import ML4_FABRIC_PAYLOAD, direct_q_config_weights
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -154,7 +154,7 @@ def test_mla_weights_cold_warm_cache(mesh_device, device_params, config_only, va
     [
         pytest.param(
             (4, 4),
-            torus_x_device_params(fabric_payload_size=_ML4_FABRIC_PAYLOAD),
+            torus_x_device_params(fabric_payload_size=ML4_FABRIC_PAYLOAD),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             id="torus-x-4x4",
         ),

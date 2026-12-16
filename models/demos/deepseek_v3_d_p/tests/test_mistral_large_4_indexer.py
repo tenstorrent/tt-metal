@@ -35,9 +35,8 @@ from ttnn.device import is_blackhole
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.indexer import ML4Indexer
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, runs_indexer
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import runs_indexer
 from models.demos.deepseek_v3_d_p.reference.mla_reference import create_mla_reference
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
     device_selection,
     shard_grid,
@@ -47,10 +46,11 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tests.test_mla import (
-    _DIRECT_Q_CASES,
-    _ML4_FABRIC_PAYLOAD,
-    ssmax_lerope_config_weights,
+from models.demos.deepseek_v3_d_p.tests.ml4_cases import (
+    INDEXER_CHUNKS,
+    ML4_STAGE_4X4,
+    indexer_config,
+    indexer_layer_weights,
 )
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, TtIndexerBase
@@ -60,28 +60,7 @@ from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.kv_sharing import owns_kv
 
-# case -> (ssmax_lerope_config_weights' case, which sets the hidden width and attention heads; index_topk). "ml4" is
-# the model's top-k and 4x4-stage chunk; "reduced" keeps the model's 32 x 128 indexer heads.
-_CASES = {"reduced": ("reduced-sparse", 256), "ml4": ("ml4", MistralLarge4Config.INDEX_TOPK)}
-_CHUNKS = 2
 _SP_AXIS, _TP_AXIS = 0, 1
-
-# One 4x4 prefill stage as test_mla's _ML4_STAGE_4X4 opens it, with the model's L1_SMALL (the adapter's): a layer
-# stack's sparse KV gather does not fit the 1152 B the single-layer dense tests reserve.
-_ML4_STAGE_4X4 = pytest.mark.parametrize(
-    "mesh_device,device_params",
-    [
-        pytest.param(
-            (4, 4),
-            torus_x_device_params(
-                fabric_payload_size=_ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE
-            ),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4",
-        ),
-    ],
-    indirect=True,
-)
 
 # Worst clean chunk in two 4x4 runs at b17fed0a59a against the shared CPU reference. Round each error
 # (1 - recall, 1 - PCC, NRMSE) up to two significant digits for the gate.
@@ -96,62 +75,12 @@ OUTPUT_PCC_GATE = 0.98
 _GATE_MESSAGE = "indexer"
 
 
-def _layer_weights(config, layer, seed):
-    """(oracle weights, device weights) of `layer`: ssmax_lerope_config_weights' attention, plus the indexer's
-    tensors under HF names, seeded by `seed`. The device dict names k_norm's bias as ttMLA's cache does."""
-    _, weights = ssmax_lerope_config_weights(_CASES[config.case][0], layer)
-    weights = dict(weights)
-    if config.indexer_types[layer] == "full":
-        g = torch.Generator().manual_seed(seed)
-        hidden, heads, width = config.hidden_size, config.index_n_heads, config.index_head_dim
-
-        def linear(out_features, in_features):
-            return (torch.randn(out_features, in_features, generator=g) * 0.02).to(torch.bfloat16)
-
-        def around(n, centre, std):
-            return (centre + std * torch.randn(n, generator=g)).to(torch.bfloat16)
-
-        weights.update(
-            {
-                "indexer.q_input_norm.weight": around(hidden, 1.0, 0.1),
-                "indexer.q_input_norm.bias": around(hidden, 0.0, 0.3),
-                "indexer.wq_b.weight": linear(heads * width, hidden),
-                "indexer.softmax_scaling.scale": torch.empty(heads).uniform_(-0.08, 0.17, generator=g).bfloat16(),
-                "indexer.softmax_scaling.bias": torch.empty(heads).uniform_(0.9, 1.2, generator=g).bfloat16(),
-                "indexer.wk.weight": linear(width, hidden),
-                "indexer.k_norm.weight": around(width, 1.0, 0.1),
-                "indexer.k_norm.bias": around(width, 0.0, 0.1),
-                "indexer.weights_proj.weight": linear(heads, hidden),
-            }
-        )
-    device = dict(weights)
-    if "indexer.k_norm.bias" in device:
-        device["indexer.k_norm_bias.weight"] = device.pop("indexer.k_norm.bias")
-    return weights, device
-
-
 def _hidden(rows, width, seed):
     """Layer input rows with a per-row scale U(0.5, 2) and offset N(0, 1), as a normalized residual's rows vary."""
     g = torch.Generator().manual_seed(seed)
     x = torch.randn(rows, width, generator=g)
     x = x * torch.empty(rows, 1).uniform_(0.5, 2.0, generator=g) + torch.randn(rows, 1, generator=g)
     return x.to(torch.bfloat16)
-
-
-def _config(case):
-    weights_case, topk = _CASES[case]
-    config, _ = ssmax_lerope_config_weights(weights_case)
-    chunk = _DIRECT_Q_CASES[weights_case][2]
-    config.case = case
-    config.index_topk = topk
-    config.max_seq_len = _CHUNKS * chunk
-    return config, chunk
-
-
-def ml4_layer_config_weights(layer, *, case="ml4"):
-    """Config and device weights for a sparse ML4 layer. The perf gate uses the full-size default."""
-    config, _ = _config(case)
-    return config, _layer_weights(config, layer, seed=100 + layer)[1]
 
 
 @torch.no_grad()
@@ -175,7 +104,7 @@ def _oracle(config, layers, weights, hidden, chunk):
             selected.scatter_(1, topk + 1, True)
             mask = selected[None, None, :, 1:]
         output, _, _ = mla(x[None], position_ids=torch.arange(len(x))[None], attention_mask=mask)
-        for c in range(_CHUNKS):
+        for c in range(INDEXER_CHUNKS):
             end = (c + 1) * chunk
             rows = slice(c * chunk, end)
             result[(c, layer)] = (output[0, rows], topk[rows], None if scores is None else scores[rows, :end])
@@ -242,8 +171,9 @@ def _check_chunk(case, label, positions, k, device_topk, device_logits, expected
 
 def _build_window(mesh_device, device_params, config, chunk, layers, device_weights, weight_cache_path=None):
     """The layers' ttMLA (from `device_weights`, or from a TTNN cache built at `weight_cache_path` and read alone),
-    the indexed rope tables and the KVPE and index-key caches for _CHUNKS chunks of `chunk`, as the model runs them."""
-    seq_len = _CHUNKS * chunk
+    the indexed rope tables and the KVPE and index-key caches for INDEXER_CHUNKS chunks of `chunk`, as the model runs them.
+    """
+    seq_len = INDEXER_CHUNKS * chunk
     mesh_shape = list(mesh_device.shape)
     if weight_cache_path is not None:
         for layer in layers:
@@ -323,13 +253,13 @@ def _to_device(mesh_device, rows, chunk):
 
 
 def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None):
-    """The layers over _CHUNKS chunks against the oracle (_check_chunk and the output gate). With `weight_cache_path`
+    """The layers over INDEXER_CHUNKS chunks against the oracle (_check_chunk and the output gate). With `weight_cache_path`
     each layer's TTNN cache is built there first (ttMLA.build_ttnn_cache) and the layers load from it alone."""
-    config, chunk = _config(case)
+    config, chunk = indexer_config(case)
     assert runs_indexer(config, layers[0]), f"layer {layers[0]} reuses a top-k: start the window at a full layer"
     assert all(owns_kv(config, layer) for layer in layers), "KV sharing is not part of this test"
-    seq_len = _CHUNKS * chunk
-    weights = {layer: _layer_weights(config, layer, seed=100 + layer) for layer in layers}
+    seq_len = INDEXER_CHUNKS * chunk
+    weights = {layer: indexer_layer_weights(config, layer, seed=100 + layer) for layer in layers}
     hidden = {layer: _hidden(seq_len, config.hidden_size, seed=200 + layer) for layer in layers}
     expected = _oracle(config, layers, {l: w[0] for l, w in weights.items()}, hidden, chunk)
 
@@ -347,7 +277,7 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
 
     monkeypatch.setattr(TtIndexerBase, "score", capture_score)
     t0 = time.perf_counter()
-    for c in range(_CHUNKS):
+    for c in range(INDEXER_CHUNKS):
         start = c * chunk
         positions = torch.arange(start, start + chunk)
         indices = None
@@ -399,7 +329,7 @@ _NOPE_LAYER = 3
 _SHARED_WINDOW = (16, 17)
 
 
-@_ML4_STAGE_4X4
+@ML4_STAGE_4X4
 @pytest.mark.parametrize(
     "case,layers",
     [
@@ -416,13 +346,13 @@ _SHARED_WINDOW = (16, 17)
 def test_ml4_indexer_chunked_prefill(mesh_device, device_params, monkeypatch, case, layers):
     """Mistral Large 4's indexer in ttMLA over two chunks against the oracle: each full layer's top-k recall and
     score PCC, and every layer's attention output (a shared layer's from the full layer's device top-k)."""
-    config, _ = _config(case)
+    config, _ = indexer_config(case)
     assert [config.indexer_types[l] for l in _SHARED_WINDOW] == ["full", "shared"]
     assert config.no_rope_layers[0] and not config.no_rope_layers[_NOPE_LAYER]
     _run(mesh_device, device_params, monkeypatch, case, layers)
 
 
-@_ML4_STAGE_4X4
+@ML4_STAGE_4X4
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(0)
 def test_ml4_mla_full_shared_is_deterministic(mesh_device, device_params):
@@ -432,16 +362,16 @@ def test_ml4_mla_full_shared_is_deterministic(mesh_device, device_params):
     shared layer's attention on that top-k - and check_determinism runs it RUNS times eager and RUNS times replayed from
     one trace, every output (both layers' attention outputs and the top-k) compared on device with the first eager
     run's."""
-    config, chunk = _config("ml4")
+    config, chunk = indexer_config("ml4")
     layers = _SHARED_WINDOW
     assert [config.indexer_types[l] for l in layers] == ["full", "shared"]
-    weights = {layer: _layer_weights(config, layer, seed=100 + layer)[1] for layer in layers}
+    weights = {layer: indexer_layer_weights(config, layer, seed=100 + layer)[1] for layer in layers}
     mla, rope_tensors, kvpe_cache, index_kv_cache = _build_window(
         mesh_device, device_params, config, chunk, layers, weights
     )
     full, shared = mla
     failures = []
-    for c in range(_CHUNKS):
+    for c in range(INDEXER_CHUNKS):
         start = c * chunk
         inputs = [
             _to_device(mesh_device, _hidden(chunk, config.hidden_size, seed=300 + 10 * c + i), chunk) for i in (0, 1)
@@ -484,7 +414,7 @@ def test_ml4_mla_full_shared_is_deterministic(mesh_device, device_params):
     assert not failures, "Mistral Large 4 full -> shared MLA is not deterministic:\n" + "\n".join(failures)
 
 
-@_ML4_STAGE_4X4
+@ML4_STAGE_4X4
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(0)
 def test_ml4_indexer_from_weight_cache(mesh_device, device_params, monkeypatch, tmp_path):
@@ -532,7 +462,7 @@ def _rope_on_nope_indexer(monkeypatch):
     monkeypatch.setattr(TtIndexerBase, "__init__", rotating_init)
 
 
-@_ML4_STAGE_4X4
+@ML4_STAGE_4X4
 @pytest.mark.parametrize(
     "mutate,layer",
     [(_no_ssmax, 0), (_unnormalized_queries, 0), (_rope_on_nope_indexer, _NOPE_LAYER)],

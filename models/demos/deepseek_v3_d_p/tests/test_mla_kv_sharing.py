@@ -31,8 +31,7 @@ from ttnn.device import is_blackhole
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
-from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_indexer import ml4_layer_config_weights
-from models.demos.deepseek_v3_d_p.tests.test_mla import _ML4_FABRIC_PAYLOAD
+from models.demos.deepseek_v3_d_p.tests.ml4_cases import ML4_FABRIC_PAYLOAD, ml4_layer_config_weights
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -52,7 +51,7 @@ SOURCE_SLOT, CONSUMER_SLOT, TWIN_SLOT = 0, 1, 2
 NUM_SLOTS = 3
 
 DEVICE_PARAMS = torus_x_device_params(
-    fabric_payload_size=_ML4_FABRIC_PAYLOAD,
+    fabric_payload_size=ML4_FABRIC_PAYLOAD,
     l1_small_size=MistralLarge4Config.L1_SMALL_SIZE,
     trace_region_size=16 * 1024 * 1024,
 )

@@ -43,6 +43,7 @@ from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import is_moe as layer_is_moe
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
@@ -55,17 +56,15 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     topk_rows,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal, measure_accuracy
-from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_dense_lm_head import (
-    _ML4_STAGE_4X4,
+from models.demos.deepseek_v3_d_p.tests.ml4_cases import MESH_SHAPE, ML4_STAGE_4X4
+from models.demos.deepseek_v3_d_p.tests.ml4_trace import (
     ADAPTER,
-    MESH_SHAPE,
     MOCK,
     NUM_LINKS,
-    SP_AXIS,
-    TP_AXIS,
-    _trace,
     needs_checkpoint,
     needs_trace,
+    rows_to_mesh,
+    trace_reader,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
@@ -182,29 +181,6 @@ def _family(layer: int) -> str:
     return f"moe-{rope}-{'own' if layer_runs_indexer(CONFIG, layer) else 'shared'}-idx"
 
 
-def _cache_path():
-    """The prepared ML4 weight cache of a 4x4 SP-axis-0 stage, or a skip naming the variable to set."""
-    root = os.environ.get(ADAPTER.ttnn_cache_env)
-    if not root:
-        pytest.skip(f"set {ADAPTER.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
-    os.environ["PREFILL_TTNN_CACHE"] = root
-    return ADAPTER.weight_cache_path(MESH_SHAPE, SP_AXIS)
-
-
-def _to_mesh(mesh_device, rows: torch.Tensor):
-    """Host rows ``[chunk, hidden]`` as the block's input: rows over SP, hidden over TP, bf16 tiles in DRAM."""
-    dims = [None, None]
-    dims[SP_AXIS], dims[TP_AXIS] = -2, -1
-    return ttnn.from_torch(
-        rows.to(torch.bfloat16).reshape(1, 1, *rows.shape),
-        device=mesh_device,
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=tuple(dims)),
-    )
-
-
 def _indices_to_mesh(mesh_device, selection: torch.Tensor, shape: tuple):
     """A chunk's host selection ``[chunk, k]`` (key positions, -1 for none) as the indices a full layer of this stage
     returns (``ttMLA.indexer_indices_shape`` per chip, uint32 with the no-key sentinel 0xFFFFFFFF): SP position s
@@ -273,12 +249,11 @@ class Measured:
     exact: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
 
 
-def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> Measured:
+def _run_layer(mesh_device, device_params, layer: int, chunks: int, cache) -> Measured:
     """Layer ``layer`` over the trace's first ``chunks`` chunks, teacher-forced; returns its streams vs the trace's."""
     tokens = chunks * CHUNK
     rows = slice(0, tokens)
-    reader = _trace()
-    cache = _cache_path()
+    reader = trace_reader()
     from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as W
 
     if not W.layer_cache_complete(cache, layer, mesh_device, CONFIG):
@@ -355,7 +330,7 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> Measured:
     for c in range(chunks):
         start = c * CHUNK
         chunk_rows = slice(start, start + CHUNK)
-        tt_x = _to_mesh(mesh_device, layer_input[chunk_rows])
+        tt_x = rows_to_mesh(mesh_device, layer_input[chunk_rows])
         injected = (
             None
             if runs_indexer
@@ -464,15 +439,15 @@ _LAYERS = [
 ]
 
 
-@_ML4_STAGE_4X4
+@ML4_STAGE_4X4
 @needs_checkpoint
 @needs_trace
 @pytest.mark.parametrize("layer", _LAYERS)
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(900)
-def test_ml4_layer_vs_trace(mesh_device, device_params, layer):
+def test_ml4_layer_vs_trace(mesh_device, device_params, layer, ml4_prepared_cache):
     """One decoder layer from the weight cache, fed the trace's input for its first three 4x4 chunks: its output, KV,
     top-k selection and routing against the trace's."""
     if MOCK:
         pytest.skip("device test")
-    _check(layer, _run_layer(mesh_device, device_params, layer, _CHUNKS))
+    _check(layer, _run_layer(mesh_device, device_params, layer, _CHUNKS, ml4_prepared_cache))

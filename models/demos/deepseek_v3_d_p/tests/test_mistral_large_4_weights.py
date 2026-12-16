@@ -53,15 +53,6 @@ def checkpoint():
     return ML4Checkpoint(CHECKPOINT_DIR)
 
 
-def _cache_path(monkeypatch) -> Path:
-    """The prepared cache's mesh directory, by the adapter's weight_cache_path rule under the test cache root."""
-    root = os.environ.get(ADAPTER.ttnn_cache_env)
-    if not root:
-        pytest.skip(f"set {ADAPTER.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
-    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
-    return ADAPTER.weight_cache_path(MESH_SHAPE, SP_AXIS)
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # Shapes and names, from the config alone
 # ---------------------------------------------------------------------------------------------------------------
@@ -184,9 +175,9 @@ def _expected_stems(layer: int) -> set[str]:
 
 @needs_mock
 @pytest.mark.parametrize("layer", REAL_LAYERS)
-def test_prepared_layer_cache(monkeypatch, mock_mesh, layer):
+def test_prepared_layer_cache(ml4_prepared_cache, mock_mesh, layer):
     """The layer's cache holds exactly what the build writes, and the start-up check calls it complete."""
-    cache = _cache_path(monkeypatch)
+    cache = ml4_prepared_cache
     stems = {p.name.split("_dtype_")[0] for p in cache.iterdir() if p.name.startswith(f"layer_{layer}.")}
     assert stems == _expected_stems(layer)
     assert W.layer_cache_complete(cache, layer, mock_mesh, CONFIG), f"layer {layer} cache incomplete at {cache}"
@@ -198,12 +189,12 @@ def test_prepared_layer_cache(monkeypatch, mock_mesh, layer):
 @needs_checkpoint
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("layer, slot", [(1, 0), (39, 7)])
-def test_routed_expert_slot_holds_the_block_expert(monkeypatch, mock_mesh, checkpoint, layer, slot):
+def test_routed_expert_slot_holds_the_block_expert(ml4_prepared_cache, mock_mesh, checkpoint, layer, slot):
     """Chip n's cached slot ``slot`` holds checkpoint expert perm[n * 8 + slot], with perm the MoE block's own map
     (moe_block_ffn.block_order_perm), as that expert's bfloat4_b conversion."""
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import block_order_perm
 
-    cache = _cache_path(monkeypatch)
+    cache = ml4_prepared_cache
     epc = 8  # 128 experts on the 4x4 stage
     perm = block_order_perm(mock_mesh, epc, SP_AXIS)
     for proj, native in (("gate", "w1"), ("up", "w3"), ("down", "w2")):

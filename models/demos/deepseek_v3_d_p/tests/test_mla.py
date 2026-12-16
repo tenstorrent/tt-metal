@@ -20,11 +20,10 @@ from ttnn.device import is_blackhole
 
 import ttnn
 from models.common.utility_functions import hf_cache_layer_kv
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.reference.mla_reference import create_mla_reference
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    moe_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
     torus_y_device_params,
@@ -33,6 +32,7 @@ from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import RUNS, check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_host
+from models.demos.deepseek_v3_d_p.tests.ml4_cases import DIRECT_Q_CASES, ML4_FABRIC_PAYLOAD, ssmax_lerope_config_weights
 from models.demos.deepseek_v3_d_p.tests.reference_runners import run_reference_mla
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers, resolve_has_indexer
@@ -50,7 +50,6 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     reverse_reorder_tensor_chunks,
     rotated_chip_positions,
 )
-from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS, PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.chunked_prefill_utils import (
@@ -1518,57 +1517,6 @@ def test_mla_chunked_prefill(
 # ---------------------------------------------------------------------------------------------------
 # Direct Q (config.q_lora_rank None, Mistral Large 4): q = q_proj(hidden), with no q latent.
 #
-# The layer under test is Mistral Large 4's attention with ONLY its direct-Q difference: dense (no
-# indexer), RoPE on, own KV, no SSMax, no LeRoPE. The other differences are separate features that
-# ttMLA refuses until they exist (ttMLA.check_supported), so the full model config cannot build a
-# layer yet. The CPU side is MLAReference, whose q_lora_rank-None branch is the same q_proj -> heads
-# -> [nope | rope] split as transformers' MistralLarge4TextAttention.
-#
-# Weights are synthetic (the checkpoint's reader is another work item), so this catches a wrong
-# projection, head order or shard order, not numeric sensitivity to the real weights.
-_ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(MistralLarge4Config, moe_fabric_payload(MistralLarge4Config))
-# (hidden_size, num_attention_heads, chunk, valid tokens per chunk). "reduced" runs a full and a
-# half-padded chunk; "ml4" is the model's width, head count and 4x4-stage chunk (640 rows per chip
-# group), with a second chunk that attends to the first through the cache.
-_DIRECT_Q_CASES = {
-    "reduced": (1536, 16, 640, [640, 320]),
-    "ml4": (MistralLarge4Config.EMB_SIZE, MistralLarge4Config.NUM_ATTENTION_HEADS, 2560, [2560, 2560]),
-    # A sparse (indexer) layer's reduced case: sparse attention holds every head on each chip, 32 at least.
-    "reduced-sparse": (1536, 32, 1024, [1024, 1024]),
-}
-
-
-def direct_q_config_weights(case, layer_idx=0):
-    """(config, weights) for a direct-Q case: Mistral Large 4's attention config without SSMax and LeRoPE, and
-    seeded random weights in the HF attention's key names and shapes for layer `layer_idx`. The config keeps the
-    model's per-layer schedules: layer 0 is a RoPE layer, layer 3 a NoPE layer, whose q is nope only and whose
-    latent has no rope part (HF MistralLarge4TextAttention)."""
-    hidden_size, num_heads, _, _ = _DIRECT_Q_CASES[case]
-    config = mistral_large_4_hf_config()
-    config.hidden_size = hidden_size
-    config.num_attention_heads = num_heads
-    config.ssmax_scaling = False
-    config.lerope = False
-    config.attention_dropout = 0.0  # read by the reference attention only
-    qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
-    uses_rope = config.no_rope_layers[layer_idx]
-    rope_dim = config.qk_rope_head_dim if uses_rope else 0
-    nope_dim = qk_head_dim - rope_dim
-    generator = torch.Generator().manual_seed(4)
-
-    def linear(out_features, in_features):
-        return (torch.randn(out_features, in_features, generator=generator) * 0.02).to(torch.bfloat16)
-
-    weights = {
-        "q_proj.weight": linear(num_heads * qk_head_dim, hidden_size),
-        "kv_a_proj_with_mqa.weight": linear(config.kv_lora_rank + rope_dim, hidden_size),
-        "kv_a_layernorm.weight": torch.ones(config.kv_lora_rank, dtype=torch.bfloat16),
-        "kv_b_proj.weight": linear(num_heads * (nope_dim + config.v_head_dim), config.kv_lora_rank),
-        "o_proj.weight": linear(hidden_size, num_heads * config.v_head_dim),
-    }
-    return config, weights
-
-
 # One 4x4 prefill stage (a Galaxy tray half) as Mistral Large 4 lays it out: SP=4 on the axis-0 line,
 # TP=4 on the axis-1 ring, the fabric opened at the model's packet size.
 _ML4_STAGE_4X4 = pytest.mark.parametrize(
@@ -1576,7 +1524,7 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
     [
         pytest.param(
             (4, 4),
-            torus_x_device_params(fabric_payload_size=_ML4_FABRIC_PAYLOAD, **_CHUNKED_DEVICE_PARAMS),
+            torus_x_device_params(fabric_payload_size=ML4_FABRIC_PAYLOAD, **_CHUNKED_DEVICE_PARAMS),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             id="torus-x-4x4",
         ),
@@ -1619,24 +1567,6 @@ SSMAX_LEROPE_BARS = {
         "k_pe": dict(pcc_threshold=0.999919, nrmse_threshold=0.016),  # 0.999920, 0.01501
     },
 }
-
-
-def ssmax_lerope_config_weights(case, layer_idx=0):
-    """direct_q_config_weights with the model's SSMax and LeRoPE on: a per-head scale and bias and the model's
-    alpha, seeded over the ranges of the released checkpoint (scale -0.08..0.17, bias 0.9..1.2, exp(alpha)
-    0.70..2.54), so the factor falls and rises with position across heads."""
-    config, weights = direct_q_config_weights(case, layer_idx)
-    config.ssmax_scaling = True
-    config.lerope = True
-    generator = torch.Generator().manual_seed(8)
-
-    def uniform(n, low, high):
-        return torch.empty(n).uniform_(low, high, generator=generator)
-
-    config.lerope_alpha = uniform(config.qk_rope_head_dim // 2, math.log(0.70), math.log(2.54))
-    weights["softmax_scaling.scale"] = uniform(config.num_attention_heads, -0.08, 0.17).to(torch.bfloat16)
-    weights["softmax_scaling.bias"] = uniform(config.num_attention_heads, 0.9, 1.2).to(torch.bfloat16)
-    return config, weights
 
 
 def _lerope_rotate(config, x, positions):
@@ -1747,7 +1677,7 @@ def _run_ssmax_lerope_chunked_prefill(
 ):
     """_run_chunked_prefill for an SSMax/LeRoPE layer against the CPU reference; every forward's assembled query is
     also compared with the host's (_check_ssmax_lerope_query), read where the forward itself produces it."""
-    _, _, chunk, iters_isl = _DIRECT_Q_CASES[case]
+    _, _, chunk, iters_isl = DIRECT_Q_CASES[case]
     config, weights = ssmax_lerope_config_weights(case, layer_idx)
     chunk_inputs = []
     checked = []
@@ -1897,7 +1827,7 @@ def test_mla_ssmax_lerope_stems_near_one_million_positions(mesh_device, device_p
     Stems only: a block at these positions needs a million-token KV prefix and a CPU reference of it. The layer
     is built with a two-chunk KV cache; the rotation tables cover every position, as a full-length run's do."""
     case = "ml4"
-    hidden_size, _, chunk, _ = _DIRECT_Q_CASES[case]
+    hidden_size, _, chunk, _ = DIRECT_Q_CASES[case]
     config, weights = ssmax_lerope_config_weights(case)
     sp_axis, tp_axis = 0, 1
     sp = mesh_device.shape[sp_axis]

@@ -18,6 +18,7 @@ is temperature-independent and acts as the control for whether the two paths agr
 test_ml4_prefill_chunk_traced_matches_eager runs the same traced-vs-eager comparison for Mistral Large 4 on its 4x4
 pipeline stages with real weights, byte for byte, with a determinism repeat (see its section below).
 """
+
 import gc
 import math
 import time
@@ -355,10 +356,10 @@ ML4_STAGES = {"L0-3": (0, 4), "L35-39": (35, 5)}
 def _ml4_device_params():
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
     from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
-    from models.demos.deepseek_v3_d_p.tests.test_mla import _ML4_FABRIC_PAYLOAD
+    from models.demos.deepseek_v3_d_p.tests.ml4_cases import ML4_FABRIC_PAYLOAD
 
     return torus_x_device_params(
-        fabric_payload_size=_ML4_FABRIC_PAYLOAD,
+        fabric_payload_size=ML4_FABRIC_PAYLOAD,
         l1_small_size=MistralLarge4Config.L1_SMALL_SIZE,
         trace_region_size=ML4_TRACE_REGION_SIZE,
     )
@@ -603,15 +604,14 @@ def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
 @pytest.mark.parametrize("stages", list(ML4_STAGES), ids=list(ML4_STAGES))
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(1200)
-def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device_params, stages):
+def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device_params, stages, ml4_prepared_cache):
     """Mistral Large 4 stages with real weights: traced prefill_chunk replays == eager, and each twice == itself, byte
     for byte, across a fresh request and a partial continuation using the vLLM trace's tokens."""
     import json
 
     from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
-    from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_dense_lm_head import MOCK, TRACE_DIR, _trace
-    from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_trace import _cache_path, _to_mesh
+    from models.demos.deepseek_v3_d_p.tests.ml4_trace import MOCK, TRACE_DIR, rows_to_mesh, trace_reader
     from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as W
     from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
@@ -623,7 +623,7 @@ def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device
     if not (TRACE_DIR / "metadata.json").is_file():
         pytest.skip(f"no golden trace at {TRACE_DIR}")
     hf_config = mistral_large_4_hf_config(max_seq=ML4_MAX_SEQ_LEN)
-    cache = _cache_path()
+    cache = ml4_prepared_cache
     first, n = ML4_STAGES[stages]
     for layer in range(first, first + n):
         if not W.layer_cache_complete(cache, layer, mesh_device, hf_config):
@@ -635,7 +635,7 @@ def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device
         token_ids = (list(md["token_ids"]) + list(md["completion_token_ids"]))[:tokens]
         assert len(token_ids) == tokens
     else:
-        hidden = _trace().get_decoder_input(first, rows=slice(0, tokens)).float()
+        hidden = trace_reader().get_decoder_input(first, rows=slice(0, tokens)).float()
 
     # Rotate both token ids and downstream activations as the runner does. Invalid rows are zero.
     sp = mesh_device.shape[mistral_large_4.STAGE_SP_AXIS]
@@ -648,7 +648,7 @@ def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device
         else:
             rows = torch.zeros(ML4_CHUNK, hidden.shape[-1])
             rows[positions < end] = hidden[positions[positions < end] + shift]
-            chunk_inputs.append(lambda rt, rows=rows: _to_mesh(mesh_device, rows))
+            chunk_inputs.append(lambda rt, rows=rows: rows_to_mesh(mesh_device, rows))
 
     formats = [MlaKvCacheFormat.SCALED_FP8]
     if first == 0:

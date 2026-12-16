@@ -375,7 +375,7 @@ def build_sparse_perf_case(
         assert not shared_layer and real_data is None and not fill_synthetic_prefix, "ML4: the full layer only"
         # ML4's attention at the model's width with synthetic weights (test_mistral_large_4_indexer's ML4 case);
         # imported here so that importing this module does not import a test module.
-        from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_indexer import ml4_layer_config_weights
+        from models.demos.deepseek_v3_d_p.tests.ml4_cases import ml4_layer_config_weights
 
         ml4_config, weights = ml4_layer_config_weights(mla_layer_idx)
         ml4_config.max_seq_len = total

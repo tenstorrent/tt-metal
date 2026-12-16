@@ -314,15 +314,12 @@ def test_partial_cache_cannot_change_checkpoint(tmp_path, indexer_cache, monkeyp
 
 
 @pytest.fixture
-def linked_cache(tmp_path, monkeypatch, mesh_device):
+def linked_cache(tmp_path, monkeypatch, mesh_device, ml4_prepared_cache):
     """The prepared cache (``$TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE``) as a directory of symlinks under the adapter's
     weight_cache_path rule: start-up reads through them, and anything it writes lands here, never in the shared
     cache. Yields (the linked mesh directory, the real one)."""
-    root = os.environ.get(MistralLarge4Adapter.ttnn_cache_env)
-    if not root:
-        pytest.skip(f"set {MistralLarge4Adapter.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
-    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
-    real = MistralLarge4Adapter().weight_cache_path(MESH_SHAPE, SP_AXIS)
+    real = ml4_prepared_cache
+    root = os.environ["PREFILL_TTNN_CACHE"]
     monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
     linked = MistralLarge4Adapter().weight_cache_path(MESH_SHAPE, SP_AXIS)
     assert linked.relative_to(tmp_path) == real.relative_to(root)
@@ -342,10 +339,10 @@ def _device_params() -> dict:
     """The 4x4 stage's mesh as the ML4 attention and indexer device tests open it ([LINE, RING], the MoE block's
     fabric payload, the model's L1_SMALL)."""
     from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
-    from models.demos.deepseek_v3_d_p.tests.test_mla import _ML4_FABRIC_PAYLOAD
+    from models.demos.deepseek_v3_d_p.tests.ml4_cases import ML4_FABRIC_PAYLOAD
 
     return torus_x_device_params(
-        fabric_payload_size=_ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE
+        fabric_payload_size=ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE
     )
 
 
