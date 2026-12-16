@@ -4839,11 +4839,6 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                                  comp + lk.wr / double(q));
                             tc = std::max(tc, ph);
                         }
-                        if (std::getenv("AMM_BL1_DBG")) {  // (offline probe only)
-                            std::fprintf(stderr, "bl1 pcn %lld G %lld ibw %lld in %d sp %d tt2 %d wf %d: in1 %.0f in0 %.0f comp %.0f tail %.0f core %.0f tc %.0f t %.3f\n",
-                                         (long long)pcn, (long long)G, (long long)ibw, v_in, v_split, v_tt2, v_wf, in1, in0, comp, tail, core, tc,
-                                         period(tc / fk, uint32_t(cores)));
-                        }
                         return period(tc / fk, uint32_t(cores));
                     };
                     // NWT-3: an L1 weight is priced per variant (BL1_*): AMM_BL1 forces one; else every variant its
