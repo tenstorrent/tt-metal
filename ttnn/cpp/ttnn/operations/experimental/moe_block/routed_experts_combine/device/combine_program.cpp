@@ -585,7 +585,11 @@ CombineHandles add_combine_program(
     const auto& pc = plan.row_slot;
     const uint32_t SLOT = pc.slot_bytes, ISLOT = pc.slot_bytes, NT = pc.row_tiles;
     const uint32_t words_off = plan.arena_bytes;  // (the y writers' words, past the combine's bytes)
-    TT_FATAL(flat.writers.size() <= 32, "routed_experts_combine: {} y writers > 32", flat.writers.size());
+    TT_FATAL(
+        flat.writers.size() <= combine_formats::kMaxWriters,
+        "routed_experts_combine: {} y writers > {}",
+        flat.writers.size(),
+        combine_formats::kMaxWriters);
     auto virt = [&](const CoreCoord& c) { return mesh_device.worker_core_from_logical_core(c); };
     auto idx = [&](ChipCoord c) { return topo.index(c); };
     auto fh = [&](ChipCoord s, ChipCoord d) { return plan.hops.at(s, d, topo); };  // (the fabric's own first hop)

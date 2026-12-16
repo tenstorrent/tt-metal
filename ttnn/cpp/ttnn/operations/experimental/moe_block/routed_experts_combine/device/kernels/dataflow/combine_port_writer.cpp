@@ -268,7 +268,7 @@ void kernel_main() {
     // With the accumulators on the ports: the port reader's L1 hand-off and the accumulator writer's output rows run
     // here
     uint32_t hW = 0, hdid = 0, hQ = 0, o_addr = 0, n_tok = 0, acc_me = 0;
-    uint32_t hwx[32], hwy[32];
+    uint32_t hwx[combine_formats::kMaxWriters], hwy[combine_formats::kMaxWriters];
     if constexpr (accumulators_on_ports) {
         hW = moe_block_args::arg(a++);
         hdid = moe_block_args::arg(a++);
