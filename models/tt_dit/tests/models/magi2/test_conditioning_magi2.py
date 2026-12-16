@@ -184,7 +184,8 @@ def test_image_encoding_matches_reference():
     # by file: the preview shim (other tests here) replaces the `inference.model` package with a stub
     with _torch_compile_disabled():
         vae2_2 = shim._load("magi2_reference_vae2_2", os.path.join(code_dir(), "inference/model/vae2_2.py"))
-    ref_vae = vae2_2.get_vae2_2(os.path.join(ckpt, "vae", "Wan2.2_VAE.pth"), device="cpu")
+    # as get_vae2_2 (fp32), built on the CPU (its default device is CUDA)
+    ref_vae = vae2_2.Wan2_2_VAE(vae_pth=os.path.join(ckpt, "vae", "Wan2.2_VAE.pth"), device="cpu").to(torch.float32)
     offload = SimpleNamespace(maybe_load=lambda *a: None, maybe_offload=lambda *a: None)
     ref = engine_defs(["_encode_image", "resizepad"], load_image=load_image, OffloadUtils=offload)
     engine = SimpleNamespace(image_broadcaster=_Broadcaster(), video_processor=VideoProcessor(vae_scale_factor=32),
