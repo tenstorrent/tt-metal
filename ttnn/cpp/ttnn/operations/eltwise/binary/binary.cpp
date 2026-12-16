@@ -1512,6 +1512,12 @@ std::optional<float> ldexp_scalar_multiplier(
     if (!(s >= -126.0 && s <= 127.0)) {
         return std::nullopt;
     }
+    // A non-integer s > 0 has an inexact multiplier, whose rounding can put a product on the wrong side of the
+    // overflow boundary: (207/128) * 2^127 * 2^0.3 rounds to the largest bfloat16, but times bfloat16(2^0.3) it
+    // overflows. The fused kernel rounds those products once.
+    if (s > 0.0 && s != std::floor(s)) {
+        return std::nullopt;
+    }
     const auto multiplier = static_cast<float>(std::exp2(s));
     // The multiplier is packed as float32 for a float32 tensor and as bfloat16 (round to nearest even) otherwise.
     const uint32_t bits = std::bit_cast<uint32_t>(multiplier);

@@ -276,12 +276,32 @@ def test_ldexp_scalar_kernel_fallback(device, ttnn_op, scalar):
         assert torch.equal(result[kept], golden[kept]), f"ldexp(tensor, {scalar}): every result flushes or is inf"
 
 
-def test_ldexp_mixed_dtype_rejected(device):
+@pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
+@pytest.mark.parametrize("scalar", [0.3, 1.00390625])
+def test_ldexp_scalar_fraction_overflow_boundary(device, ttnn_op, scalar):
+    """A non-integer scale above 0 near the overflow boundary rounds as the exact product: a multiply by
+    bfloat16(2**scalar) would give inf for (207/128) * 2**127 * 2**0.3 and the largest bfloat16 for max / 2 * 2**1.0039.
+    """
+    bf16_max = torch.finfo(torch.bfloat16).max
+    input_a = torch.tensor(
+        [[207 / 128 * 2.0**127, bf16_max / 2, -(207 / 128) * 2.0**127, -bf16_max / 2]]
+    ).bfloat16()
+    golden = _ldexp_exact(input_a, torch.full(input_a.shape, scalar))
+    tt_a = ttnn.from_torch(input_a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    if ttnn_op.__name__.endswith("_"):
+        ttnn_op(tt_a, scalar)
+        result = ttnn.to_torch(tt_a)
+    else:
+        result = ttnn.to_torch(ttnn_op(tt_a, scalar))
+    assert torch.equal(result, golden), f"{ttnn_op.__name__}(a, {scalar}): {result} vs {golden}"
+
+
+def test_ldexp_mixed_dtype_rejected(device, expect_error):
     """LDEXP takes same-dtype pairs only, so every accepted pair reaches the fused kernel rather than EXP2 and a
     multiply."""
     tt_a = to_tt_tensor(torch.ones((32, 32), dtype=torch.bfloat16), device)
     tt_b = to_tt_tensor(torch.ones((32, 32)), device, dtype=ttnn.float32)
-    with pytest.raises(RuntimeError, match="Mixed dtype is not supported"):
+    with expect_error(RuntimeError, "Mixed dtype is not supported"):
         ttnn.ldexp(tt_a, tt_b)
 
 
