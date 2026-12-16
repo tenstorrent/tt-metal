@@ -92,7 +92,7 @@ inline constexpr int DOOR_RD = 8, DOOR_HOL_N = 20000;
 // + 5 register writes + ~13 loop instructions; loops under ~24 instructions sit at 32. Measured: N1 disassembly
 // (fp_model/n1/isa_loops) and zones. DESIGN §2.18 N1 "Issue cost per request", §2.25 ISR.
 inline constexpr double C_ISS_FLOOR = 32.0;
-// KRN (DESIGN.md 2.40): the posted output writes' fence (kernels/amm_ow_fence.h): after the writer's last posted page,
+// KRN (DESIGN.md 2.41): the posted output writes' fence (kernels/amm_ow_fence.h): after the writer's last posted page,
 // one 64 B read per bank it wrote (nbanks, issued back to back at C_ISS_FLOOR each), then the read barrier: the last
 // read's round trip. Derived from lat_read's pieces: FENCE_RT_HOPS = 17 + 12, a unicast and its reply cover each torus
 // ring once when the core shares neither the door's row nor its column (the worst case over a core's 8 doors);

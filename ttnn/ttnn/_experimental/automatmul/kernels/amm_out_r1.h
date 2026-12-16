@@ -17,7 +17,7 @@
 // other behind it (wormhole head-of-line). Flit-level model (fp_model/n15/wsim.py) and probe P41 (exabox 238931, W1's
 // 84 writers alone): all on VC 1 19.0-19.8 k cycles, split by side 16.9-17.6 k (VC 0 or 3 alike), one row 17.6-17.9 ->
 // 15.6-15.7 k; VC = bank & 3 instead 28 k (worse: avoid).
-// AMM_OUT_POSTED (KRN, DESIGN.md 2.40; host: a DRAM output): the pages go posted and the writer completes them itself
+// AMM_OUT_POSTED (KRN, DESIGN.md 2.41; host: a DRAM output): the pages go posted and the writer completes them itself
 // before it returns (amm_ow_fence.h: one 64 B read per bank of the last write there, same door and VC).
 #pragma once
 #include <stdint.h>

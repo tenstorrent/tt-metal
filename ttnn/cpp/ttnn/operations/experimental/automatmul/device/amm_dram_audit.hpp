@@ -668,7 +668,7 @@ inline void check_program(const tt::tt_metal::ProgramDescriptor& pd, const Doors
     const auto ops = program_ops(pd);
     auto fail = [&](const std::string& rule, const std::string& text) {
         throw std::runtime_error("automatmul " + what + ": " + rule + ": " + text +
-                                 " (DESIGN.md 2.40; AGENT_RULES DRAM door rule / Response-VC lock)");
+                                 " (DESIGN.md 2.41; AGENT_RULES DRAM door rule / Response-VC lock)");
     };
     if (const auto d = door_findings(ops, doors); !d.empty()) {
         fail(d[0].rule, d[0].text);

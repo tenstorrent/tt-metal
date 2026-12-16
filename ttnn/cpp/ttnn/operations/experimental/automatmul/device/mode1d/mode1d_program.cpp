@@ -400,7 +400,7 @@ Mode1DProgram build_1d_program(
         if (w.out_perm && !il) {  // N14: the interleaved read comes out in natural column order
             ow_def.emplace_back("AMM_OUT_PERM_WB", std::to_string(w.out_perm));
         }
-        if (out_posted()) {  // KRN (DESIGN.md 2.40): posted output pages, the writer's own fence (amm_ow_fence.h)
+        if (out_posted()) {  // KRN (DESIGN.md 2.41): posted output pages, the writer's own fence (amm_ow_fence.h)
             ow_def.emplace_back("AMM_OUT_POSTED", "1");
         }
     }

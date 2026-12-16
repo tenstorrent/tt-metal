@@ -14,7 +14,7 @@
 // last grid row has out_last_num_nonzero_subblocks_h subblock rows, the last of out_last_subblock_h rows; blocks past
 // last_num_blocks_h_dim are popped unwritten; the last nonzero subblock column is out_last_subblock_w wide with
 // padded_subblock_tiles_addr_skip bytes of padding per row; the padded subblock columns are popped unwritten.
-// AMM_OUT_POSTED (KRN, DESIGN.md 2.40): the pages go posted through the writer's AmmOwFence (amm_ow_fence.h; set
+// AMM_OUT_POSTED (KRN, DESIGN.md 2.41): the pages go posted through the writer's AmmOwFence (amm_ow_fence.h; set
 // `fence` before the first step), which the kernel finishes at its end.
 #pragma once
 #include <stdint.h>

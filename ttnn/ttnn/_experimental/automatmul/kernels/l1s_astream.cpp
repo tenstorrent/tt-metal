@@ -41,7 +41,7 @@
 #endif
 #endif
 
-// AMM_OUT_POSTED (KRN, DESIGN.md 2.40; host: an interleaved DRAM output, OUT_MODE 0): the pages go posted through
+// AMM_OUT_POSTED (KRN, DESIGN.md 2.41; host: an interleaved DRAM output, OUT_MODE 0): the pages go posted through
 // amm_ow_fence.h (VC NOC_UNICAST_WRITE_VC, noc_async_write_page's), finished before the slots are popped
 #ifdef AMM_OUT_POSTED
 #include "amm_ow_fence.h"

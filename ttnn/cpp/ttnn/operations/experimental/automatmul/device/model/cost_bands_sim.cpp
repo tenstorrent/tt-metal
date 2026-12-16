@@ -2106,7 +2106,7 @@ std::tuple<double, double, Detail> Sim::run() {
         const double iss =
             nt.at(m) ? us(C::C_WPAGE0 + C::C_WPAGE * double(std::max<int64_t>(wpt * nt.at(m) - 1, 0))) : 0.0;
         // member end = max(its own write issue, the write phase from the first member's output) + the write barrier
-        // (L_WR_US DRAM, L_L1_US L1); KRN (DESIGN.md 2.40): a posted DRAM output closes with the fence instead
+        // (L_WR_US DRAM, L_L1_US L1); KRN (DESIGN.md 2.41): a posted DRAM output closes with the fence instead
         // (noc::fence_cyc over the banks of the member's pages)
         const double lwr = pl.out_l1 ? C::L_L1_US
                            : out_posted()

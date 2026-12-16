@@ -471,7 +471,7 @@ double writer_cycles(const std::string& mem, double st, const std::string& col, 
     return y;
 }
 
-// KRN (DESIGN.md 2.40): a DRAM output written posted (every automatmul program unless io.posted is false or debug hook
+// KRN (DESIGN.md 2.41): a DRAM output written posted (every automatmul program unless io.posted is false or debug hook
 // OUT_POSTED=0); its writer closes with the fence (noc::fence_cyc) over the banks its pcm x pcn pages reach
 bool posted_out(const Io& io, bool dout) { return dout && io.posted && out_posted(); }
 double fence_cycles(int64_t pcm, int64_t pcn) { return noc::fence_cyc(int(std::min<int64_t>(8, pcm * pcn))); }
@@ -1157,7 +1157,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // issue (C_WPG per page) + the idle round trip (RTT_W_DRAM_CYC; none with the in-place weight's flush-only writer,
     // out_perm), and the output phase = the busiest door / link (out_write_cycles) from the first packed subblock
     if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
-        // KRN (DESIGN.md 2.40): posted pages: a flush per subblock, no ack round trip (the fence closes the kernel)
+        // KRN (DESIGN.md 2.41): posted pages: a flush per subblock, no ack round trip (the fence closes the kernel)
         p.wc = C::C_WPG * b.tiles * b.osc + ((cfg.out_perm || posted_out(io, dout)) ? 0.0 : C::RTT_W_DRAM_CYC);
         p.odc = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
                                  cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px, 2048.0 * b.osc);

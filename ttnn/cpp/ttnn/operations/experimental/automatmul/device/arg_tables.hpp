@@ -99,11 +99,27 @@ MeshConverted convert_mesh(
     bool enabled = true,
     const std::function<bool(const std::string&)>& is_wrappable = wrappable);
 
+// USE (DESIGN §2.40): true while a trace is being captured on the device's current command queue (tt-metal's
+// MeshCommandQueue::trace_id()). tt-metal refuses every new program (and every buffer write) during a capture, so an
+// automatmul call signature first seen inside a capture cannot run there.
+bool capturing(tt::tt_metal::distributed::MeshDevice* device);
+// throws std::invalid_argument (Python ValueError) naming the warm-up when capturing(device)
+void refuse_in_capture(tt::tt_metal::distributed::MeshDevice* device, const char* what);
+// USE: incremented by every Store::release(): the native launch hash carries it (when nonzero), so no cached program
+// that holds a released table address is ever launched again
+uint64_t release_epoch();
+
 // The per-device table store (_dispatch.ArgArena): L1 HEIGHT_SHARDED chunks over the whole grid, content-keyed tables,
-// first chunk 1 KB per core, doubling, capped at 64 KB per core; never freed.
+// first chunk 16 KB per core (X7, DESIGN §2.18 N13: made at the first prepare / wrap on the device, while L1 is
+// normally empty, so it sits at the top of L1 and does not have to grow under the caller's tensors), doubling, capped
+// at 64 KB per core; freed only by release() (USE).
 class Store {
 public:
     static Store& of(tt::tt_metal::distributed::MeshDevice* device);
+    // USE: free the device's store (its chunks and tables) and bump release_epoch(). Refused (std::invalid_argument)
+    // during a trace capture and while fused-collective tables are placed (their cached launches hold the addresses).
+    // Traces captured before must be released by the caller first. -> bytes per core freed
+    static uint32_t release(tt::tt_metal::distributed::MeshDevice* device);
     std::optional<uint32_t> place(const Rows& rows);
     // X2 (the fused collectives): one table at one address, each die (row-major mesh index) its own rows; dies not
     // listed get nothing (_dispatch.ArgArena.place(per_die=...))
@@ -112,7 +128,12 @@ public:
     uint32_t used_bytes_per_core() const;
     size_t chunks() const { return chunks_.size(); }
     uint32_t refused_n13() const { return refused_n13_; }
+    uint32_t refused_full() const { return refused_full_; }
     bool broken() const { return broken_; }
+    // USE: table writes (one blocking chunk write per new table) and their host time (ns); the largest store held
+    uint64_t writes() const { return writes_; }
+    uint64_t write_ns() const { return write_ns_; }
+    uint32_t max_bytes_per_core() const { return max_bytes_; }
     // at least kb KB per core now (call while L1 is empty: the store then sits at the top of L1); the fused
     // collectives' weights ask ARENA_CCL_KB (32)
     void reserve(uint32_t kb = 16);
@@ -135,7 +156,12 @@ private:
     std::vector<std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>> buffers_;
     std::map<std::vector<uint32_t>, uint32_t> tables_;  // content key -> address
     bool broken_ = false;
-    uint32_t refused_n13_ = 0;
+    uint32_t refused_n13_ = 0, refused_full_ = 0;
+    uint64_t writes_ = 0, write_ns_ = 0;
+    uint32_t max_bytes_ = 0;
+    uint32_t per_die_tables_ = 0;  // place_per_die tables (the fused collectives)
+    bool warned_ = false;          // the one-time refusal warning
+    void warn_refused(const char* why);
 };
 
 }  // namespace ttnn::experimental::prim::automatmul::argtab

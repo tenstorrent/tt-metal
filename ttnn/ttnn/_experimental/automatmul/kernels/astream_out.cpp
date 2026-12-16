@@ -48,7 +48,7 @@
 #else
 #define AMM_WVC(page) NOC_UNICAST_WRITE_VC
 #endif
-// AMM_OUT_POSTED (KRN, DESIGN.md 2.40; host: a DRAM interleaved output): the output (and ROWS_HALF_ZERO's zero halves)
+// AMM_OUT_POSTED (KRN, DESIGN.md 2.41; host: a DRAM interleaved output): the output (and ROWS_HALF_ZERO's zero halves)
 // goes posted through amm_ow_fence.h, finished before the slots are popped
 #ifdef AMM_OUT_POSTED
 #include "amm_ow_fence.h"

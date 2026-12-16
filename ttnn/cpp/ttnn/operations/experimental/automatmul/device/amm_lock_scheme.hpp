@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// The response-VC lock scheme (KRN, 2026-12-16; DESIGN.md 2.40; AGENT_RULES "Response-VC lock"): the one place that says
+// The response-VC lock scheme (KRN, 2026-12-16; DESIGN.md 2.41; AGENT_RULES "Response-VC lock"): the one place that says
 // how every automatmul program stays clear of the lock, for the builders and for other readers' defaults (NWT's
 // AMM_RD_SPLIT reads LOCK_RD_SPLIT).
 //   PostedFence: every automatmul DRAM output write is posted (no ack) and the writer completes it itself with one 64 B

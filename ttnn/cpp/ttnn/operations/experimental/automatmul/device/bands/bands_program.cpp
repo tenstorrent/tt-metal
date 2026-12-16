@@ -549,7 +549,7 @@ BandsProgram build_bands_program(
     if (!gather && !io.out_l1 && noc1_a) {  // BSM2 out_wvc_defines: DRAM output on NoC1, banks 4-7 on VC 3
         ak.defines.emplace_back("AMM_OUT_WVC", "1");
     }
-    // KRN (DESIGN.md 2.40): a DRAM interleaved output's pages go posted, each writer fencing its own (amm_ow_fence.h)
+    // KRN (DESIGN.md 2.41): a DRAM interleaved output's pages go posted, each writer fencing its own (amm_ow_fence.h)
     if (!io.out_l1 && !io.out_sharded && !(gather && gather->og.has_value()) && out_posted()) {
         ak.defines.emplace_back("AMM_OUT_POSTED", "1");
     }

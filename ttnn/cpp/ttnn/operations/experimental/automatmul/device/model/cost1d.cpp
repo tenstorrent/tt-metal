@@ -2267,7 +2267,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double w = wdc.first / fk, door_cyc = wdc.second;
     const double p_act = double(sh * sw) * act_cyc / fk +
                          (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
-    // KRN (DESIGN.md 2.40): a DRAM output goes posted; the writer's closing step is the fence (noc::fence_cyc over the
+    // KRN (DESIGN.md 2.41): a DRAM output goes posted; the writer's closing step is the fence (noc::fence_cyc over the
     // banks of its Mt x pcn pages) in place of the last subblock's ack round trip
     const double rtt = !dout ? C::RTT_W_L1_CYC
                              : (out_posted() ? noc::fence_cyc(int(std::min<int64_t>(8, Mt * pcn))) : C::RTT_W_DRAM_CYC);

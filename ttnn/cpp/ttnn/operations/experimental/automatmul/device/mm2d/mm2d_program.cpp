@@ -488,7 +488,7 @@ Mm2dProgram build_mm2d_program(
     if (!io.out_l1) {  // ISR-7: DRAM output pages of banks 4-7 on static VC 3 where a writer writes on NoC1 (DESIGN 2.24)
         perm_def.emplace_back("AMM_OUT_WVC", "1");
     }
-    // KRN (DESIGN.md 2.40): a DRAM interleaved output's pages go posted, each writer fencing its own (amm_ow_fence.h);
+    // KRN (DESIGN.md 2.41): a DRAM interleaved output's pages go posted, each writer fencing its own (amm_ow_fence.h);
     // not for the collectives' programs (extra.posted false: their XRS signals need acked writes)
     const bool posted = !io.out_l1 && !io.out_sharded && extra.posted && out_posted();
     if (posted) {

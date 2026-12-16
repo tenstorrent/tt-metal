@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-// AMM_OUT_POSTED (KRN, DESIGN.md 2.40): DRAM output pages are written posted (no acknowledgement), so no program has an
+// AMM_OUT_POSTED (KRN, DESIGN.md 2.41): DRAM output pages are written posted (no acknowledgement), so no program has an
 // acked DRAM write next to a DRAM read > 1 KiB on one NoC (AGENT_RULES "Response-VC lock", rule (b)). The writer
 // completes its own writes before it ends (fence A of the ORD probe, exabox 285744: 0 stale of 48 M checked reps where
 // the unfenced control was stale on up to every rep and on earlier writes):

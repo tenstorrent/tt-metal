@@ -82,7 +82,7 @@ struct Io {
     // (0: interleaved). The in0 senders whose rows lie in one shard read its pages from that one core: their responses
     // share its NoC port (LINK_B_CLK per cycle), split over the shard columns a K block spans (in0_shard_cap).
     uint32_t in_mh = 0, in_kw = 0;
-    // KRN (DESIGN.md 2.40): a DRAM output written posted, completed by each writer's fence (the program's default);
+    // KRN (DESIGN.md 2.41): a DRAM output written posted, completed by each writer's fence (the program's default);
     // false: acked writes (the collectives' programs, whose XRS signals wait for the acks)
     bool posted = true;
 };

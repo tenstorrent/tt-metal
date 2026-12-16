@@ -32,7 +32,7 @@
 // NoC1 doors share its westbound links, and on one VC a page held at one door blocks the other door's pages behind it
 // (wormhole head-of-line; DESIGN.md 2.18 N15, BSM2, 2.24 ISR-7). One tile per NoC per bank either way (doors unchanged).
 #ifdef AMM_OUT_POSTED
-// KRN (DESIGN.md 2.40): a DRAM output's pages go posted through amm_fence (amm_ow_fence.h), finished at the kernel end
+// KRN (DESIGN.md 2.41): a DRAM output's pages go posted through amm_fence (amm_ow_fence.h), finished at the kernel end
 #include "amm_ow_fence.h"
 #define AMM_2D_OWRITE(pid)                                                                                              \
     do {                                                                                                                \

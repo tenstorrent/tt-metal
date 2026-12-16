@@ -212,8 +212,9 @@ def test_act_forms_and_cache(device):
 def test_act_unsupported(device):
     _, w = weight(device, 2560, 4160, "bf8", "HiFi2")
     a = ttnn.from_torch(torch.randn(1, 1, 32, 2560), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    # (USE, DESIGN.md §2.40: "exp" and ttnn.linear's other unfused strings run after the call; an unknown name raises)
     with pytest.raises(ValueError, match="not supported|cannot be fused"):
-        amm.matmul(a, w, activation="exp")
+        amm.matmul(a, w, activation="not_an_activation")
 
 
 def test_act_sfpu_cycles(device):
