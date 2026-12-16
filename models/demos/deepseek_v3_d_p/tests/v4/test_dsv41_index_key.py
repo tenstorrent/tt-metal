@@ -52,18 +52,34 @@ def test_index_key(device, layer: int) -> None:
     positions = start + torch.arange(len(frozen)) * role.compress_ratio
     tail = rotated_tail(normalized, positions, compressed=True, inverse=False)
     expected = torch.cat((normalized[:, :64], tail.bfloat16()), dim=-1)
+    # Blackhole 6794da019fb, chunk 10, device.tnuBnH, worst per-row PCC / NRMSE / relative Linf
+    # across 67 L20 and 33 L2 rows. Same-latent Torch .999990 / .004563 / .03681,
+    # native FP32 .999989 / .004693 / .04141. The separate logical E2M1 comparison
+    # includes codec error against that same native target (.989642 / .1497 / .9927).
     assert_accurate(
-        expected, keys, name="projection", slice_dim=0, pcc_threshold=0.999, nrmse_threshold=0.04, linf_threshold=0.2
+        expected,
+        keys,
+        name="projection",
+        slice_dim=0,
+        pcc_threshold=0.99998,
+        nrmse_threshold=0.006,
+        linf_threshold=0.05,
     )
     assert_accurate(
-        frozen, keys.float(), name="native", slice_dim=0, pcc_threshold=0.99, nrmse_threshold=0.15, linf_threshold=0.6
+        frozen,
+        keys.float(),
+        name="native",
+        slice_dim=0,
+        pcc_threshold=0.99998,
+        nrmse_threshold=0.006,
+        linf_threshold=0.055,
     )
     assert_accurate(
         frozen,
         index_fp4_round_trip(keys.float()),
         name="logical",
         slice_dim=0,
-        pcc_threshold=0.96,
-        nrmse_threshold=0.3,
-        linf_threshold=1.0,
+        pcc_threshold=0.985,
+        nrmse_threshold=0.17,
+        linf_threshold=1.1,
     )
