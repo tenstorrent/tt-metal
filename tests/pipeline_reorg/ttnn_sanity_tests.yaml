@@ -481,12 +481,9 @@
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
 
-# With TT_METAL_LIGHTWEIGHT_KERNEL_ASSERTS set, the sharded group_norm kernels in oft_ops/test_group_norm.py do not fit
-# their code space (TT_THROW in tt_elffile.cpp), so this entry always runs without lightweight kernel asserts.
-# Issue: https://github.com/tenstorrent/tt-metal/issues/69923
 - name: "ttnn quasar oft ops"
   cmd: >-
-    env -u TT_METAL_LIGHTWEIGHT_KERNEL_ASSERTS TTNN_GRAPH_OPS_UINT32_AS_INT32=1 TTNN_GRAPH_OPS_BF8_AS_BF16=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/oft_ops/
+    TTNN_GRAPH_OPS_UINT32_AS_INT32=1 TTNN_GRAPH_OPS_BF8_AS_BF16=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/oft_ops/
   skus:
     sim_quasar:
       timeout: 16
