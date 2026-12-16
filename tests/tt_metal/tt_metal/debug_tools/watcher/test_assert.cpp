@@ -743,7 +743,8 @@ namespace {
 // A DM and a TRISC claim the same word many times, as two asserting cores would. Exactly one must win each round.
 void RunAssertClaimRaceTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     constexpr uint32_t scratch_bytes = 256;
-    constexpr uint32_t iterations = 1000;
+    // ttsim advances one cycle per host read, so 1000 rounds take over 20 minutes there.
+    const uint32_t iterations = MetalContext::instance().rtoptions().is_ttsim_simulator() ? 100 : 1000;
     const NodeCoord node{0, 0};
 
     distributed::DeviceLocalBufferConfig local_cfg{.page_size = scratch_bytes, .buffer_type = BufferType::L1};
