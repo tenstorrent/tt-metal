@@ -96,7 +96,7 @@ Args ChipProgram::send_block(const SendKey& key) const {
     return out;
 }
 
-std::function<Args(uint32_t)> ChipProgram::planner_args() const {
+std::pair<Args, Args> ChipProgram::planner_args() const {
     std::map<uint32_t, std::tuple<CoreCoord, uint32_t, int64_t>> where;
     for (const auto& [key, destinations] : senders) {
         const CoreCoord core = model.core_of(coord, key);
@@ -121,72 +121,35 @@ std::function<Args(uint32_t)> ChipProgram::planner_args() const {
     // (routing_planner.hpp PlannerArgs::first_hop: the fabric's first hop from me to each chip, kFirstHopsPerWord a
     // word)
     add(head, FirstHops{.N = model.num_chips, .dirs = model.config.shape.first_hops}.packed_row(my_chip));
-    std::vector<uint32_t> planner_core_coordinates;
+    // The instance id separates the two common parts of the per-chip planner table.
+    Args tail;
     for (uint32_t instance = 0; instance < model.planner_instances; ++instance) {
         const auto planner_core = model.virtual_core(model.planner_cores[model.instance_core(instance)]);
-        planner_core_coordinates.push_back(u32(planner_core.x));
-        planner_core_coordinates.push_back(u32(planner_core.y));
+        tail.push_back(u32(planner_core.x));
+        tail.push_back(u32(planner_core.y));
     }
-    Args instance_args;
     for (int64_t planner_base : model.planner_bases) {
-        instance_args.push_back(arena_base + u32(planner_base));
+        tail.push_back(arena_base + u32(planner_base));
     }
-    Args destination_args;
     for (uint32_t chip = 0; chip < model.num_chips; ++chip) {
         const auto& [core, slot, slot_base] = where.at(chip);
         const auto destination_core = model.virtual_core(core);
-        add(destination_args,
+        add(tail,
             Args{
                 u32(destination_core.x),
                 u32(destination_core.y),
                 arena_base + u32(slot_base) + slot * u32(model.routing_slot_capacity_bytes)});
     }
-    Args port_args;
     for (const auto& [key, _] : senders) {
         const auto sender_core = model.virtual_core(model.core_of(coord, key));
         const bool second_y = key.y && key != y_keys[0];
-        add(port_args, Args{u32(sender_core.x), u32(sender_core.y), routing_words.at(second_y ? "ready2" : "ready")});
+        add(tail, Args{u32(sender_core.x), u32(sender_core.y), routing_words.at(second_y ? "ready2" : "ready")});
     }
-    const Args tail = {routing_words.at("go"), routing_words.at("parts"), routing_words.at("ex")};
-    return [this, head, planner_core_coordinates, instance_args, destination_args, port_args, tail](uint32_t instance) {
-        Args args = head;
-        add(args, Args{instance});
-        add(args, planner_core_coordinates);
-        add(args, instance_args);
-        add(args, destination_args);
-        add(args, port_args);
-        add(args, tail);
-        add(args, u32(model.instance_core(instance) < model.router_cores.size()));
-        return args;
-    };
-}
-
-Args ChipProgram::routing_output_writer_args(uint32_t router_core_index) const {
-    std::vector<uint32_t> planner_core_coordinates;
-    for (const auto& planner_core : model.planner_cores) {  // (every planner core: told when my rows are written)
-        const auto planner_virtual_core = model.virtual_core(planner_core);
-        planner_core_coordinates.push_back(u32(planner_virtual_core.x));
-        planner_core_coordinates.push_back(u32(planner_virtual_core.y));
-    }
-    Args args = {routing_words.at("rows")};
-    const int32_t instance = model.instance_at(router_core_index);
-    add(args, instance < 0 ? Arg{0u} : arena_base + u32(model.planner_bases[instance]));
-    add(args, planner_core_coordinates);
-    if (instance >= 0) {
-        add(args, planner_args()(u32(instance)));
-    }
-    return args;
-}
-
-Args ChipProgram::planner_core_args(uint32_t core_index) const {
-    const int32_t instance = model.instance_at(core_index);
-    const Arg rows = routing_words.at("rows");
-    if (instance < 0) {
-        return {rows, 0u};
-    }
-    Args args = {rows, arena_base + u32(model.planner_bases[instance])};
-    add(args, planner_args()(u32(instance)));
-    return args;
+    add(tail, Args{routing_words.at("go"), routing_words.at("parts"), routing_words.at("ex")});
+    TT_FATAL(
+        head.size() + tail.size() + 2 == planner_arg_words(model.num_chips, model.planner_instances, senders.size()),
+        "moe_head: planner argument table disagrees with L1 fit");
+    return {std::move(head), std::move(tail)};
 }
 
 // ---- the router cores' kernels ----
@@ -249,6 +212,27 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
     }
     std::vector<std::pair<CoreCoord, Args>> input_feeder_runtime_args, router_compute_runtime_args,
         output_writer_runtime_args;
+    const auto [planner_head, planner_tail] = planner_args();
+    Args planner_coordinates;
+    for (const auto& core : model.planner_cores) {
+        const auto coord = model.virtual_core(core);
+        add(planner_coordinates, Args{u32(coord.x), u32(coord.y)});
+    }
+    auto append_planner = [&](Args& args, uint32_t core_index) {
+        const int32_t instance = model.instance_at(core_index);
+        const bool router = core_index < model.router_cores.size();
+        add(args, routing_words.at("rows"));
+        add(args, instance < 0 ? Arg{0u} : arena_base + u32(model.planner_bases[instance]));
+        if (router) {
+            add(args, planner_coordinates);
+        }
+        if (instance >= 0) {
+            add(args, planner_head);
+            add(args, u32(instance));
+            add(args, planner_tail);
+            add(args, u32(router));
+        }
+    };
     for (uint32_t router_core_index = 0; router_core_index < model.router_cores.size(); ++router_core_index) {
         const CoreCoord core = model.router_cores[router_core_index];
         Args feeder_args = {source_arg(SOURCE_ROUTER_BIAS), source_arg(SOURCE_ROUTER_INDEX), router_arrival0};
@@ -288,7 +272,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             add(writer_args, u32(router_core_index == 0));
             add(writer_args, iteration_args);
         }
-        add(writer_args, routing_output_writer_args(router_core_index));
+        append_planner(writer_args, router_core_index);
         output_writer_runtime_args.emplace_back(core, writer_args);
     }
     for (const auto& runtime_args_list :
@@ -477,8 +461,9 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         named_arg(planner_kernel, owner::enabled, false);
         padded_chunk_args(planner_kernel, padded);
         for (uint32_t i = 0; i < planner_only_cores.size(); ++i) {
-            set_runtime_args(
-                planner_kernel, planner_only_cores[i], planner_core_args(u32(model.router_cores.size()) + i));
+            Args args;
+            append_planner(args, u32(model.router_cores.size()) + i);
+            set_runtime_args(planner_kernel, planner_only_cores[i], args);
         }
         set_common(planner_kernel, common_with_padding);
         routing_accessors(planner_kernel);

@@ -176,6 +176,8 @@ struct MoEHeadWeights {
     Tensor router_bias;          // [E, 32] fp32 TILE
     Tensor router_index;         // [E, 32] uint16 TILE
     std::optional<Tensor> down;  // only for a layout with separate down weights
+    // Only the packer can certify the gate/up and latent tile order for reuse.
+    std::optional<ttsl::hash::hash_t> shared_layout = std::nullopt;
 };
 
 MoEHeadWeights prepare_head_weights(

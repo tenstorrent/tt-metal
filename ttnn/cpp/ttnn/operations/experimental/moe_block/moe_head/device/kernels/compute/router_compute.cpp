@@ -98,27 +98,6 @@ inline void router_topk_key() {
         sfpi::dst_reg++;
     }
 }
-// For the unfolded router the ID is the expert row. Add the bias and
-// construct the key in one pass, leaving the unmodified score in tile 0.
-template <uint32_t id_mask>
-inline void router_biased_key(uint32_t tile) {
-    // The lane supplies bits 0-1, the vector supplies bits 2-4, and the tile
-    // supplies the remaining bits. No generated ID extends into the score.
-    static_assert(expert_tiles * 32 <= id_mask + 1);
-    TOPK_SFPENCC_ALL_LANES_ON();
-    const sfpi::vUInt id_bits = id_mask;
-    const sfpi::vUInt score_bits = ~id_bits;
-    const sfpi::vUInt row = sfpi::as<sfpi::vUInt>(sfpi::vConstTileId >> 4) + tile * 32u;
-#pragma GCC unroll 8
-    for (uint32_t vector = 0; vector < kRouterVectorsPerTile; ++vector) {
-        sfpi::vFloat weight = sfpi::dst_reg[0];
-        sfpi::vFloat bias = sfpi::dst_reg[2 * kRouterVectorsPerTile];
-        sfpi::vUInt score = sfpi::as<sfpi::vUInt>(weight + bias);
-        sfpi::vUInt id = row + (vector / 16 * 16 + vector % 8 / 2 * 4);
-        sfpi::dst_reg[kRouterVectorsPerTile].mode<sfpi::DataLayout::U32>() = (score & score_bits) | id;
-        sfpi::dst_reg++;
-    }
-}
 
 template <uint32_t tile>
 inline void router_max_against() {
@@ -170,9 +149,7 @@ inline void router_join16(bool fold, bool last) {
 template <uint32_t remaining>
 ALWI void add_router_partials(const uint32_t* offsets, uint32_t tile) {
     constexpr uint32_t count = std::min(remaining, uint32_t{3});
-    if constexpr (!owner_down) {
-        copy_init(cb_arrivals);
-    }
+    copy_init(cb_arrivals);
     for (uint32_t i = 0; i < count; ++i) {
         copy_tile(cb_arrivals, offsets[i] + tile, 1 + i);
     }
@@ -287,9 +264,6 @@ void process_row_block(const RouterComputeArgs& args) {
             cb_reserve_back(cb_scores, expert_tiles);
             cb_wait_front(cb_expert_index, expert_tiles);
             pack_reconfig_data_format(cb_logits);
-            if constexpr (owner_down) {
-                reconfig_data_format_srca(cb_logits);
-            }
             uint32_t offsets[tp_size];
             for (uint32_t src = 0; src < remote_sources; ++src) {
                 offsets[src] = args.arrival_order[src] * expert_tiles;
@@ -313,9 +287,7 @@ void process_row_block(const RouterComputeArgs& args) {
                     break;
                 }
                 tile_regs_acquire();
-                if constexpr (!owner_down) {
-                    reconfig_data_format_srca(cb_logits);
-                }
+                reconfig_data_format_srca(cb_logits);
                 copy_init(cb_logits);
                 copy_tile(cb_logits, owner_block * expert_tiles + tile, 0);
                 if constexpr (remote_sources > 0) {
@@ -338,26 +310,17 @@ void process_row_block(const RouterComputeArgs& args) {
                     sigmoid_tile_init();
                     sigmoid_tile(0);
 #endif
-                    // The output-owner path copies only FP32 tiles. The SFPU
-                    // operations above leave the logits copy setup intact.
-                    if constexpr (!owner_down) {
-                        reconfig_data_format_srca(remote_sources ? cb_arrivals : cb_logits, cb_bias);
-                        copy_init(cb_bias);
-                    }
+                    reconfig_data_format_srca(remote_sources ? cb_arrivals : cb_logits, cb_bias);
+                    copy_init(cb_bias);
                     copy_tile(cb_bias, tile, 2);
-                    if constexpr (owner_down) {
-                        MATH((_llk_math_eltwise_unary_sfpu_params_(
-                            ckernel::sfpu::router_biased_key<expert_id_bits_mask>, 0, VectorMode::RC_custom, tile)));
-                    } else {
-                        add_binary_tile_init();
-                        add_binary_tile(0, 2, 1);
-                        // -> the top-K's keys: the expert ids into the low mantissa bits (router_topk_key: the id tile
-                        // two on, DEST 3)
-                        reconfig_data_format_srca(cb_bias, cb_expert_index);
-                        copy_init(cb_expert_index);
-                        copy_tile(cb_expert_index, tile, 3);
-                        router_topk_key_tile<expert_id_bits_mask>(1);
-                    }
+                    add_binary_tile_init();
+                    add_binary_tile(0, 2, 1);
+                    // -> the top-K's keys: the expert ids into the low mantissa bits (router_topk_key: the id tile
+                    // two on, DEST 3)
+                    reconfig_data_format_srca(cb_bias, cb_expert_index);
+                    copy_init(cb_expert_index);
+                    copy_tile(cb_expert_index, tile, 3);
+                    router_topk_key_tile<expert_id_bits_mask>(1);
                 }
                 tile_regs_commit();
                 tile_regs_wait();

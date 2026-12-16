@@ -309,53 +309,16 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.ring = shape.ring && shape.tp_size > 2;
     model.wrap_y = shape.sp_ring && shape.sp_rows > 2;
     model.gather_links = shape.links;
-    model.payload = u32(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
+    model.payload = shape.payload;
     model.tiles_per_packet = port_packet_tiles(layout.k_step_tiles, model.payload);
     model.luts = luts;
-    const uint32_t tp_size = model.tp_size, engine_columns = layout.engine_columns, engine_rows = layout.engine_rows,
-                   row_tiles_per_core = layout.row_tiles_per_core;
-
-    // the engine: the reduce-scatter plan and the shared expert's sizing at the planned layout
-    model.reduce_scatter.emplace(
-        tp_size,
-        model.ring,
-        engine_columns,
-        engine_rows,
-        row_tiles_per_core,
-        shape.hidden_dim / 32,
-        shape.reduce_scatter_dim(),
-        shape.links,
-        kWidePassTiles / row_tiles_per_core,
-        model.tiles_per_packet,
-        layout.compact_reduce_scatter_zones,
-        !shape.gate_up_holds_dest,
-        shape.tokens_per_chip() / 32 / layout.row_chunks);
-    SharedExpertArgs sizing_args;
-    sizing_args.rows = layout.matrix_rows();
-    sizing_args.hidden_dim = shape.hidden_dim;
-    sizing_args.shared_expert_dim = shape.shared_expert_dim;
-    sizing_args.engine_columns = engine_columns;
-    sizing_args.engine_rows = engine_rows;
-    sizing_args.row_tiles_per_core = row_tiles_per_core;
-    sizing_args.k_step_tiles = layout.k_step_tiles;
-    sizing_args.shards = tp_size;
-    sizing_args.reduce_scatter = &*model.reduce_scatter;
-    if (shape.latent) {
-        sizing_args.latent = *shape.latent / 32 / tp_size;
-    }
-    sizing_args.router = std::make_pair(
-        shape.router_candidates / 32, shape.hidden_dim / tp_size / 32);  // (the router logits on the matmul cores)
-    sizing_args.router_iterations = layout.router_iterations;
-    sizing_args.arena_max = arena_cap_of(config.l1_free, config.cb_floor);
-    sizing_args.w_dtype = shape.w_dtype;
-    sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
-    sizing_args.whole_k_families = layout.whole_k_families;
-    sizing_args.segment_steps = layout.segment_steps;
-    model.sizing.emplace(sizing_args);
+    const uint32_t tp_size = model.tp_size, engine_columns = layout.engine_columns, engine_rows = layout.engine_rows;
+    model.reduce_scatter = make_reduce_scatter_plan(shape, layout);
+    model.sizing =
+        size_shared_expert(shape, layout, *model.reduce_scatter, arena_cap_of(config.l1_free, config.cb_floor));
     const SharedExpertSizing& sizing = *model.sizing;
 
-    // Keep the existing bank assignment. Each bank packs its own regions
-    // in order, then the paired panels start at the same page on every bank.
+    // Each bank packs its own regions consecutively.
     model.weight_banks = u32(mesh.dram_grid_size().x);
     std::vector<int64_t> bank_tiles(model.weight_banks), down_tiles(model.weight_banks);
     model.weight_region_offsets.resize(sizing.weight_region_tiles.size());
@@ -374,7 +337,7 @@ std::shared_ptr<const HeadModel> make_head_model(
         }
         bank_tiles[bank] += tiles;
     }
-    model.pair_weight_start = u32(*std::max_element(bank_tiles.begin(), bank_tiles.end()));
+    model.weight_bank_pages = u32(*std::max_element(bank_tiles.begin(), bank_tiles.end()));
     model.down_bank_pages =
         layout.owner_down ? owner::weight_pages_per_bank : u32(*std::max_element(down_tiles.begin(), down_tiles.end()));
 
@@ -420,6 +383,25 @@ std::shared_ptr<const HeadModel> make_head_model(
             gather_chip.gather_ring.schedule = {forward, backward};
             model.chips[{row, ring_position}] = gather_chip;
         }
+    }
+    // Shapes alone cannot distinguish two permutations of the same tiles. Exclude
+    // only the down stream, which is repacked for the new schedule.
+    if (layout.separate_down) {
+        std::vector<uint32_t> positions;
+        for (const auto& [coord, chip] : model.chips) {
+            positions.push_back(chip.gather_ring.position);
+        }
+        model.shared_layout = ttsl::hash::hash_objects_with_default_seed(
+            tp_size,
+            shape.shared_expert_dim,
+            shape.latent.value_or(0),
+            sizing.k_step_tiles,
+            sizing.column_first_pair,
+            sizing.latent_column_first_tile,
+            sizing.gate_up_pass_widths,
+            sizing.gate_up_pass_latent,
+            model.weight_region_offsets,
+            positions);
     }
     for (auto& [coord, gather_chip] : model.chips) {
         for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
@@ -687,19 +669,6 @@ std::shared_ptr<const HeadModel> make_head_model(
         2 * int64_t(model.max_y_packets) * model.routing_slot_capacity_bytes <= model.arena_bytes,
         "moe_head: the watcher core: no L1 for the Y buffers");
     // (the kernels' args blocks past every region: arena_cap_of kept kHeadArgsBytes free above the cap)
-    // Reserve the overlay only for complete 640-token SP shards. In particular
-    // neither a repeated block nor a chunk with padding may borrow these slots.
-    model.paired_down =
-        model.pack_paired_down() && shape.rows == pair::owners * pair::ranks * tt::constants::TILE_HEIGHT &&
-        model.row_blocks == 1 && shape.splits == 1 && (!shape.row_tokens || shape.row_tokens == shape.rows) &&
-        model.tiles_per_packet >= pair::packet_tiles && sizing.args.arena_max >= pair::arena_bytes &&
-        model.x_gather_cb_offset + model.x_gather_cb_bytes <= pair::output_offset &&
-        sizing.at("wown") <= pair::scratch_offset && sizing.at("hown") >= pair::scratch_end &&
-        sizing.at("words") + 256 <= pair::hidden_offset &&
-        pair::prep_offset + 2 * sizing.prep_full_column_tiles * kBf16TileBytes <= kPairedWeightsOffset;
-    if (model.paired_down) {
-        model.arena_bytes = std::max<int64_t>(model.arena_bytes, pair::arena_bytes);
-    }
     model.args_offset = align_to_64(model.arena_bytes);
     return model_pointer;
 }

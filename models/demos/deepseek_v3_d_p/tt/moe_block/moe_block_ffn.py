@@ -509,9 +509,13 @@ class TtMoEBlockFfn:
         res = block.resources
         t0 = time.time()
         head, w_up = self._heads.get(head_key), self._w_up
+        # The two down schedules share a gate/up, latent and router pack within this layer.
+        shared = None
+        if head is None and head_key.separate_down:
+            shared = self._heads.get(head_key._replace(owner_down=not head_key.owner_down))
         need_host = head is None or (self.dims.latent_dim is not None and w_up is None)
         fut, pool = None, None
-        if need_host and self.host_sd is None:
+        if need_host and shared is None and self.host_sd is None:
             # (the checkpoint read + dequant on a thread while the routed experts' tensorbins load: ~9 s of a K3
             # layer's ~50 s hidden behind the NFS-bound reads)
             from concurrent.futures import ThreadPoolExecutor
@@ -534,20 +538,26 @@ class TtMoEBlockFfn:
             self._routed_w[routed_key] = routed
         t1 = time.time()
         if need_host:
-            w = self._host_sd_weights() if self.host_sd is not None else fut.result()
+            if shared is not None:
+                if self.host_sd is not None:
+                    down = self.host_sd["shared_expert_weights"]["down_proj"].float()
+                else:
+                    down = self.adapter.moe_block_down_weight(self.layer_idx, self.hf_config)
+                w = {"down": down}
+            else:
+                w = self._host_sd_weights() if self.host_sd is not None else fut.result()
             if pool is not None:
                 pool.shutdown()
-            host = lambda k: ttnn.from_torch(w[k], dtype=ttnn.float32)  # noqa: E731
+
+            def host(k):
+                return ttnn.from_torch(w[k], dtype=ttnn.float32) if k in w else None
+
             if head is None:
-                # A short and a long call can reuse everything except the down projection.
-                shared = None
-                if head_key.separate_down:
-                    shared = self._heads.get(head_key._replace(owner_down=not head_key.owner_down))
                 head = ttnn.experimental.moe_block.prepare_moe_head_weights(
                     host("gate"),
                     host("up"),
                     host("down"),
-                    host("latent_down") if "latent_down" in w else None,
+                    host("latent_down"),
                     host("router_weight"),
                     host("router_bias"),
                     resources=res,

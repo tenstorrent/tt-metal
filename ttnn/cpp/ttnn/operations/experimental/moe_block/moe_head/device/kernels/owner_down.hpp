@@ -17,8 +17,10 @@ constexpr uint32_t output_tiles = 56, input_tiles = 48, k_step = 8;
 constexpr uint32_t groups = input_tiles / k_step, visits = groups * ranks;
 constexpr uint32_t stripe_rows = 2, stripes = k_step / stripe_rows;
 constexpr uint32_t weight_pages_per_bank = visits * output_tiles * k_step / banks;
-constexpr uint32_t max_width = 6, slot_tiles = k_step * max_width, slots = 4;
-constexpr uint32_t first_column(uint32_t x) { return 5 * x + (x != 0); }
+constexpr uint32_t max_width = (output_tiles + columns - 1) / columns, slot_tiles = k_step * max_width, slots = 4;
+constexpr uint32_t first_column(uint32_t x) {
+    return (output_tiles / columns) * x + (x < output_tiles % columns ? x : output_tiles % columns);
+}
 constexpr uint32_t width(uint32_t x) { return first_column(x + 1) - first_column(x); }
 // Begin with the local contribution. Interleave the remaining three ranks
 // by group to consume each incoming activation before reusing its slot.
@@ -36,6 +38,8 @@ constexpr uint32_t pair_bytes = tile_rows * moe_block_tiles::kBf16TileBytes, gro
 constexpr uint32_t output_batch = 4;  // FP32 DEST tiles per final add
 constexpr uint32_t group_ready = 4, pass_ready = group_ready;
 constexpr uint32_t credit = group_ready + groups, ready = credit + 1, sem_end = ready + 1;
+constexpr const char* cb_base = "owner_cb_base";
+enum Buffer : uint32_t { Weights, Scratch, Held, Packed, Relay, Output };
 constexpr const char* enabled = "output_owner_down";
 constexpr const char* separate = "separate_down_weights";
 constexpr const char* local_delta = "owner_hidden_before_latent";
@@ -55,20 +59,31 @@ constexpr Visit gate_visit(uint32_t i, uint32_t passes, bool interleave) {
 
 // Four columns produce five pairs, the other seven start on pass two
 // and produce four. Enumerate their results in pass-major order.
-constexpr uint32_t wide_columns = input_tiles - 4 * columns;
-constexpr uint32_t wide_tiles = 5 * wide_columns;
-constexpr uint32_t first_pass(uint32_t x) { return x < wide_columns ? 0 : 2; }
+constexpr uint32_t narrow = input_tiles / columns, wide = narrow + 1;
+constexpr uint32_t wide_columns = input_tiles % columns, wide_tiles = wide * wide_columns;
+constexpr uint32_t first_pass(uint32_t x) { return x < wide_columns ? 0 : groups - narrow; }
 constexpr uint32_t producer(uint32_t index) {
-    return index < wide_tiles ? index / 5 : wide_columns + (index - wide_tiles) / 4;
+    return index < wide_tiles ? index / wide : wide_columns + (index - wide_tiles) / narrow;
 }
-constexpr uint32_t local_index(uint32_t index) { return index < wide_tiles ? index % 5 : (index - wide_tiles) % 4; }
+constexpr uint32_t local_index(uint32_t index) {
+    return index < wide_tiles ? index % wide : (index - wide_tiles) % narrow;
+}
+constexpr bool produces(uint32_t x, uint32_t pass) {
+    const uint32_t count = x < wide_columns ? wide : narrow;
+    return pass >= first_pass(x) && pass < first_pass(x) + count;
+}
+// The busier port carries three latent transfers per column. Resume at the
+// measured overlap point for each port, before the final latent transfer.
+constexpr uint32_t resume_hidden(uint32_t transfers) { return transfers == 3 * columns ? 18 : 9; }
+
 struct PairOrder {
-    uint32_t by_k[input_tiles]{}, by_column[input_tiles]{};
+    uint32_t by_k[input_tiles]{}, by_column[input_tiles]{}, producers[groups]{};
     constexpr PairOrder() {
         uint32_t k = 0;
         for (uint32_t pass = 0; pass < groups; ++pass) {
             for (uint32_t i = 0; i < input_tiles; ++i) {
                 if (first_pass(producer(i)) + local_index(i) == pass) {
+                    ++producers[pass];
                     by_k[k] = i;
                     by_column[i] = k++;
                 }

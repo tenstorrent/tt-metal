@@ -196,6 +196,11 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
             }
         }
     }
+    if (model.config.layout.owner_down) {
+        TT_FATAL(
+            owner::resume_hidden(u32(transfers.size())) < transfers.size(),
+            "moe_head: latent stream ends before the remaining hidden packets");
+    }
     out.push_back(u32(transfers.size()));
     out.insert(out.end(), transfers.begin(), transfers.end());
     const Arg fence = mailbox + model.handoff_bytes * sizing.engine_columns * sizing.engine_rows;
@@ -365,7 +370,6 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         {names::kLatentChunkBytes, sizing.row_chunks > 1 ? sizing.latent_pages * kBf16TileBytes : 0},
         {names::kReduceScatterPasses, num_passes}};
     auto set_port_named_args = [&](KernelDescriptor& kernel_descriptor) {
-        named_arg(kernel_descriptor, pair::enabled, model.paired_down);
         for (const auto& [name, value] : port_named_args) {
             named_arg(kernel_descriptor, name, value);
         }
@@ -396,7 +400,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
     const bool interleave = model.router_iterations > 1 || sizing.row_chunks > 1 ||
                             (model.ring && (model.x_segments_per_shard == 1 || overlap_scoring));
     named_arg(sender, names::kInterleaveLogits, logits_first && interleave);
-    named_arg(sender, names::kPollBeforeRelay, model.paired_down || !logits_first);
+    named_arg(sender, names::kPollBeforeRelay, !logits_first);
     named_arg(sender, names::kRouterIterations, model.router_iterations);
     named_arg(sender, names::kLogitsPrefixTiles, model.logits_prefix_tiles());
     named_arg(sender, names::kBufferedLogits, model.buffered_logits);
@@ -414,39 +418,11 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         add(reader_args, entries);
         add(reader_args, tables);
         add(reader_args, Args{x_loaded, sizing.engine_columns * sizing.engine_rows});
-        Args pair_args;
-        if (model.paired_down) {
-            const auto delta = direction == XDirection::Forward ? 1u : 3u;
-            const auto previous = (position + pair::ranks - delta) % pair::ranks;
-            const auto next = (position + delta) % pair::ranks;
-            const auto port = model.virtual_core(core);
-            add(pair_args, Args{u32(port.x), u32(port.y), u32(delta == 1)});
-            add(reader_args, Args{u32(delta == 1), position % 2, source_arg(SOURCE_Y)});
-            // The five rows common to consecutive ranks are the ones requiring a second hop.
-            uint32_t sent = 0, received = 0;
-            for (uint32_t i = 0; i < pair::rows; ++i) {
-                for (uint32_t j = 0; j < pair::rows; ++j) {
-                    if (pair::source_row(position, i) == pair::source_row(next, j)) {
-                        add(pair_args, i);
-                        ++sent;
-                    }
-                    if (pair::source_row(previous, i) == pair::source_row(position, j)) {
-                        add(reader_args, j);
-                        ++received;
-                    }
-                }
-            }
-            TT_FATAL(sent == pair::owners && received == pair::owners, "paired projection relay rows");
-            for (uint32_t r = 0; r < pair::rows; ++r) {
-                const auto leader = model.engine_virtual_core(r, r);
-                add(reader_args, Args{u32(leader.x), u32(leader.y)});
-            }
-        }
         add(reader_args, reduce_scatter_args);
         add(reader_args, latent_block(direction, link));
         set_runtime_args(reader, core, reader_args);
 
-        Args blocks = std::move(pair_args);
+        Args blocks;
         add(blocks, reduce_scatter_args);
         add(blocks, port_block(direction, link));
         add(blocks, latent_block(direction, link));

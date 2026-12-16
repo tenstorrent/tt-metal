@@ -42,7 +42,7 @@ MoEHeadWeights prepare_head_weights(
     const uint32_t hidden_dim = shape.hidden_dim, intermediate = shape.shared_expert_dim * model.tp_size,
                    intermediate_per_chip = shape.shared_expert_dim, tp_size = model.tp_size;
     TT_FATAL(
-        gate.size() == size_t(intermediate) * hidden_dim && up.size() == gate.size(),
+        shared || (gate.size() == size_t(intermediate) * hidden_dim && up.size() == gate.size()),
         "moe_head: gate / up must be [Is {}, H {}]",
         intermediate,
         hidden_dim);
@@ -53,28 +53,45 @@ MoEHeadWeights prepare_head_weights(
         intermediate);
     const uint32_t latent = shape.latent.value_or(0);
     TT_FATAL(
-        latent_down.size() == size_t(latent) * hidden_dim,
+        shared || latent_down.size() == size_t(latent) * hidden_dim,
         "moe_head: latent_down must be [Hr {}, H {}]",
         latent,
         hidden_dim);
     const uint32_t router_candidates = shape.router_candidates;
     TT_FATAL(
-        router_w.size() == size_t(router_candidates) * hidden_dim && router_b.size() == router_candidates,
+        shared || (router_w.size() == size_t(router_candidates) * hidden_dim && router_b.size() == router_candidates),
         "moe_head: the router must be [E {}, H {}]",
         router_candidates,
         hidden_dim);
     auto& mesh = *model.mesh;
-    const uint32_t banks = model.weight_banks, bank_pages = model.weight_bank_pages();
+    const uint32_t banks = model.weight_banks, bank_pages = model.weight_bank_pages;
     const auto& layout = model.config.layout;
     const uint32_t host_columns = banks * 32;
     const auto spec = model.weight_spec(bank_pages);
     const auto down_spec = layout.separate_down ? model.weight_spec(model.down_bank_pages) : spec;
-    std::vector<Tensor> shards, down_shards;
+    const uint32_t hidden_per_chip = hidden_dim / tp_size;
+    const tt::tt_metal::TensorSpec router_w_spec(
+        ttnn::Shape({router_candidates, hidden_per_chip}),
+        tt::tt_metal::TensorLayout(
+            DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+    const tt::tt_metal::TensorSpec bias_spec(
+        ttnn::Shape({router_candidates, 32}),
+        tt::tt_metal::TensorLayout(
+            DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+    const tt::tt_metal::TensorSpec index_spec(
+        ttnn::Shape({router_candidates, 32}),
+        tt::tt_metal::TensorLayout(DataType::UINT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     if (shared) {
+        const auto matches = [&](const Tensor& tensor, const tt::tt_metal::TensorSpec& expected) {
+            return tensor.is_allocated() && tensor.device() == &mesh && tensor.tensor_spec() == expected;
+        };
         TT_FATAL(
-            layout.separate_down && shared->down && shared->w.device() == &mesh && shared->w.tensor_spec() == spec,
-            "moe_head: incompatible shared gate/up weights");
+            model.shared_layout && shared->shared_layout == model.shared_layout && shared->down &&
+                matches(shared->w, spec) && matches(shared->w_router, router_w_spec) &&
+                matches(shared->router_bias, bias_spec) && matches(shared->router_index, index_spec),
+            "moe_head: incompatible shared weight layout, mesh or router tensors");
     }
+    std::vector<Tensor> shards, down_shards;
     for (uint32_t chip_index = 0; chip_index < model.num_chips; ++chip_index) {
         const uint32_t mesh_row = chip_index / model.mesh_columns, mesh_column = chip_index % model.mesh_columns;
         const uint32_t ring_position = model.chips.at({mesh_row, mesh_column}).gather_ring.position;
@@ -203,34 +220,6 @@ MoEHeadWeights prepare_head_weights(
                 }
             }
         }
-        if (model.pack_paired_down()) {
-            // One contiguous read per panel. Rotate the panel's bank across
-            // columns, ordering the input ranks as local, neighbors, opposite.
-            for (uint32_t x = 0; x < sizing.engine_columns; ++x) {
-                const auto first = pair::first_column(ring_position, x);
-                const auto width = pair::width(ring_position, x);
-                for (uint32_t panel = 0; panel < pair::panels; ++panel) {
-                    const auto bank = (x + panel) % banks;
-                    const auto start = model.pair_weight_start + first * pair::panel;
-                    const auto src = (ring_position + pair::rank_order[panel / 2]) % pair::ranks;
-                    for (uint32_t k = 0; k < pair::panel; ++k) {
-                        for (uint32_t col = 0; col < width; ++col) {
-                            const uint32_t page = start + k * width + col;
-                            for (uint32_t r = 0; r < 32; ++r) {
-                                const size_t row = size_t(page) * 32 + r;
-                                const auto input =
-                                    src * intermediate_per_chip + ((panel % 2) * pair::panel + k) * 32 + r;
-                                const auto output = ((ring_position % 2) * pair::half_columns + first + col) * 32;
-                                for (uint32_t lane = 0; lane < 32; ++lane) {
-                                    host[row * host_columns + bank * 32 + lane] =
-                                        down[size_t(output + lane) * intermediate + input];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
         if (!shared) {
             shards.push_back(Tensor::from_vector(std::move(host), spec));
         }
@@ -244,6 +233,7 @@ MoEHeadWeights prepare_head_weights(
     };
     MoEHeadWeights out = shared ? *shared : MoEHeadWeights();
     if (layout.separate_down) {
+        out.shared_layout = model.shared_layout;
         out.down = upload(down_shards, down_spec);
     }
     if (shared) {
@@ -251,11 +241,6 @@ MoEHeadWeights prepare_head_weights(
     }
     out.w = upload(shards, spec);
     // the router: W_r [E, H / TP] (the chip's H slice) bf16, the bias and the expert index as [E, 32] tiles
-    const uint32_t hidden_per_chip = hidden_dim / tp_size;
-    const tt::tt_metal::TensorSpec router_w_spec(
-        ttnn::Shape({router_candidates, hidden_per_chip}),
-        tt::tt_metal::TensorLayout(
-            DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     std::vector<Tensor> router_shards;
     for (uint32_t chip_index = 0; chip_index < model.num_chips; ++chip_index) {
         const uint32_t mesh_column = chip_index % model.mesh_columns;
@@ -279,13 +264,6 @@ MoEHeadWeights prepare_head_weights(
             expert_index[size_t(expert) * 32 + lane] = static_cast<uint16_t>(expert);
         }
     }
-    const tt::tt_metal::TensorSpec bias_spec(
-        ttnn::Shape({router_candidates, 32}),
-        tt::tt_metal::TensorLayout(
-            DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
-    const tt::tt_metal::TensorSpec index_spec(
-        ttnn::Shape({router_candidates, 32}),
-        tt::tt_metal::TensorLayout(DataType::UINT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     std::vector<Tensor> bias_shards(model.num_chips, Tensor::from_vector(bias, bias_spec)),
         index_shards(model.num_chips, Tensor::from_vector(expert_index, index_spec));
     out.router_bias =

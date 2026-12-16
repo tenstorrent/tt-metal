@@ -6,7 +6,6 @@
 // senders, the shared expert's sizing and reduce-scatter plan, the router and planner cores, the arena regions.
 // Built once a configuration (make_head_model, head_model.cpp). Internal to moe_head.
 #pragma once
-#include "kernels/paired_down.hpp"
 #include "kernels/owner_down.hpp"
 
 #include <array>
@@ -57,10 +56,6 @@ struct SendKey {
 };
 
 namespace owner = moe_head_owner;
-namespace pair = moe_head_pair;
-constexpr uint32_t kPairedWeightTileBytes = tt::tile_size(tt::DataFormat::Bfp8_b);
-constexpr uint32_t kPairedWeightsOffset =
-    pair::arena_bytes - pair::hidden_tiles * pair::max_width * kPairedWeightTileBytes;
 
 class HeadModel {
 public:
@@ -74,28 +69,13 @@ public:
     uint32_t payload = 0;
     std::optional<ReduceScatterPlan> reduce_scatter;
     std::optional<SharedExpertSizing> sizing;
+    std::optional<ttsl::hash::hash_t> shared_layout;
     uint32_t weight_banks = 0;
     std::vector<uint32_t> weight_region_offsets;  // tiles from the start of the region's DRAM bank
     std::vector<uint32_t> down_region_offsets;
     uint32_t down_bank_pages = 0;
-    uint32_t pair_weight_start = 0;
-    // The FFN caches weights by grid, row tile count and K step across sequence
-    // lengths. Keep the ordinary down layout for longer calls sharing this key.
-    bool pack_paired_down() const {
-        const auto& shape = config.shape;
-        return weight_banks == pair::banks && mesh_rows == 4 && mesh_columns == pair::ranks && ring && wrap_y &&
-               !shape.transposed && !shape.latent &&
-               shape.hidden_dim == pair::output_columns * tt::constants::TILE_WIDTH &&
-               shape.shared_expert_dim == pair::slice_tiles * tt::constants::TILE_WIDTH &&
-               shape.router_candidates == 256 && shape.w_dtype == WeightDtype::Bf8 && gather_links == pair::links &&
-               sizing->engine_columns == pair::columns && sizing->engine_rows == pair::rows &&
-               sizing->row_tiles_per_core == pair::tile_rows && sizing->k_step_tiles == 6;
-    }
-    bool paired_down = false;
+    uint32_t weight_bank_pages = 0;
     tt::tt_metal::TensorSpec weight_spec(uint32_t bank_pages) const;
-    uint32_t weight_bank_pages() const {
-        return pair_weight_start + (pack_paired_down() ? pair::weight_pages_per_bank : 0);
-    }
     // gather
     uint32_t k_shard_tiles = 0, k_steps_per_shard = 0, tiles_per_packet = 0, group = 0;
     // The engine processes all passes of a segment before advancing to the next

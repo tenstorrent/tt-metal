@@ -206,6 +206,8 @@ struct InstanceArgs {
     uint32_t port_y(uint32_t port) const { return words[ports_at + 3 * port + 1]; }
     uint32_t port_semaphore(uint32_t port) const { return words[ports_at + 3 * port + 2]; }
 };
+// Only the single-iteration output-owner schedule releases both compute
+// threads before placement. Other schedules keep the BRISC as sole writer.
 constexpr bool compute_helpers = get_named_compile_time_arg_val(moe_head_owner::enabled) != 0;
 // Once the joint routing rows are done, the BRISC reuses the MATH
 // and PACK completion words. A value of 1 is the original row signal,

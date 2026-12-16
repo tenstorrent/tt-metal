@@ -69,6 +69,9 @@ class _FakeOps:
         self, gate, up, down, latent_down, rw, rb, *, resources, dtypes, accumulators, shared=None
     ):
         lay = resources.head_lay
+        if shared is not None:
+            assert gate is up is latent_down is rw is rb is None
+            assert down is not None
         packed = (
             "head",
             lay.engine_columns,
@@ -76,7 +79,7 @@ class _FakeOps:
             lay.row_tiles_per_core,
             lay.k_step_tiles,
             lay.owner_down,
-            round(float(gate.sum()), 3),
+            shared[-1] if shared is not None else round(float(gate.sum()), 3),
         )
         self.heads.append((packed, shared))
         return packed

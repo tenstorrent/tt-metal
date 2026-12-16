@@ -199,9 +199,7 @@ std::string cores_check(
                " KB > the arena's " + kilobytes(arena_cap) + " KB";
     }
     arena = std::max({arena, align_to_64(port_bytes), align_to_64(2 * int64_t(max_y_packets) * slot_bytes)});
-    // Mirror ChipProgram::planner_args. The per-instance table holds only x, y and region base.
-    const int64_t planner_args_length = 10 + 8 + ceil_div(num_chips, 16) + 1 + 3 * int64_t(planner_instances) +
-                                        3 * int64_t(num_chips) + 3 * int64_t(max_senders) + 4;
+    const int64_t planner_args_length = planner_arg_words(num_chips, planner_instances, max_senders);
     const int64_t iteration_args =
         layout.router_iterations > 1 ? 8 + 2 * links + layout.engine_columns + layout.engine_rows : 0;
     const int64_t writer_args = 10 + iteration_args + 2 + 2 * (num_router_cores + num_planner_only_cores);
@@ -399,6 +397,48 @@ std::string describe_layout(const HeadLayout& layout) {
            (layout.whole_k_families ? ", x families over the whole K" : "");
 }
 
+ReduceScatterPlan make_reduce_scatter_plan(const HeadShape& shape, const HeadLayout& layout) {
+    return ReduceScatterPlan(
+        shape.tp_size,
+        shape.ring && shape.tp_size > 2,
+        layout.engine_columns,
+        layout.engine_rows,
+        layout.row_tiles_per_core,
+        shape.hidden_dim / 32,
+        shape.reduce_scatter_dim(),
+        shape.links,
+        kWidePassTiles / layout.row_tiles_per_core,
+        port_packet_tiles(layout.k_step_tiles, shape.payload),
+        layout.compact_reduce_scatter_zones,
+        !shape.gate_up_holds_dest,
+        shape.tokens_per_chip() / 32 / layout.row_chunks);
+}
+
+SharedExpertSizing size_shared_expert(
+    const HeadShape& shape, const HeadLayout& layout, const ReduceScatterPlan& scatter, int64_t arena_cap) {
+    SharedExpertArgs sizing_args;
+    sizing_args.rows = layout.matrix_rows();
+    sizing_args.hidden_dim = shape.hidden_dim;
+    sizing_args.shared_expert_dim = shape.shared_expert_dim;
+    sizing_args.engine_columns = layout.engine_columns;
+    sizing_args.engine_rows = layout.engine_rows;
+    sizing_args.row_tiles_per_core = layout.row_tiles_per_core;
+    sizing_args.k_step_tiles = layout.k_step_tiles;
+    sizing_args.shards = shape.tp_size;
+    if (shape.latent) {
+        sizing_args.latent = *shape.latent / 32 / shape.tp_size;
+    }
+    sizing_args.router = std::make_pair(
+        shape.router_candidates / 32, shape.hidden_dim / shape.tp_size / 32);  // (the logits on the matmul cores)
+    sizing_args.router_iterations = layout.router_iterations;
+    sizing_args.arena_max = arena_cap;
+    sizing_args.w_dtype = shape.w_dtype;
+    sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
+    sizing_args.whole_k_families = layout.whole_k_families;
+    sizing_args.segment_steps = layout.segment_steps;
+    return SharedExpertSizing(sizing_args, scatter);
+}
+
 namespace head_plan_detail {
 
 // (sized engine or nullopt, arena bytes, why not)
@@ -412,42 +452,8 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
     std::optional<ReduceScatterPlan> reduce_scatter;
     std::optional<SharedExpertSizing> sizing;
     try {
-        reduce_scatter.emplace(
-            shape.tp_size,
-            shape.ring && shape.tp_size > 2,
-            layout.engine_columns,
-            layout.engine_rows,
-            layout.row_tiles_per_core,
-            shape.hidden_dim / 32,
-            shape.reduce_scatter_dim(),
-            shape.links,
-            kWidePassTiles / layout.row_tiles_per_core,
-            port_packet_tiles(layout.k_step_tiles, shape.payload),
-            layout.compact_reduce_scatter_zones,
-            !shape.gate_up_holds_dest,
-            shape.tokens_per_chip() / 32 / layout.row_chunks);
-        SharedExpertArgs sizing_args;
-        sizing_args.rows = layout.matrix_rows();
-        sizing_args.hidden_dim = shape.hidden_dim;
-        sizing_args.shared_expert_dim = shape.shared_expert_dim;
-        sizing_args.engine_columns = layout.engine_columns;
-        sizing_args.engine_rows = layout.engine_rows;
-        sizing_args.row_tiles_per_core = layout.row_tiles_per_core;
-        sizing_args.k_step_tiles = layout.k_step_tiles;
-        sizing_args.shards = shape.tp_size;
-        sizing_args.reduce_scatter = &*reduce_scatter;
-        if (shape.latent) {
-            sizing_args.latent = *shape.latent / 32 / shape.tp_size;
-        }
-        sizing_args.router = std::make_pair(
-            shape.router_candidates / 32, shape.hidden_dim / shape.tp_size / 32);  // (the logits on the matmul cores)
-        sizing_args.router_iterations = layout.router_iterations;
-        sizing_args.arena_max = arena_cap;
-        sizing_args.w_dtype = shape.w_dtype;
-        sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
-        sizing_args.whole_k_families = layout.whole_k_families;
-        sizing_args.segment_steps = layout.segment_steps;
-        sizing.emplace(sizing_args);
+        reduce_scatter = make_reduce_scatter_plan(shape, layout);
+        sizing = size_shared_expert(shape, layout, *reduce_scatter, arena_cap);
     } catch (const ArenaTooLarge& error) {
         return {
             std::nullopt,
@@ -582,26 +588,54 @@ std::pair<double, Parts> head_cost(
     return {total_us, parts};
 }
 
+// The owner protocol relies on the same per-column order for packing, multicasts and packet waits.
+static bool owner_passes_match(const SharedExpertSizing& sizing) {
+    namespace owner = moe_head_owner;
+    if (sizing.gate_up_passes != owner::groups) {
+        return false;
+    }
+    for (uint32_t x = 0; x < owner::columns; ++x) {
+        if (sizing.gate_up_pass_widths[x].size() != owner::groups ||
+            sizing.gate_up_pass_latent[x].size() != owner::groups) {
+            return false;
+        }
+        for (uint32_t pass = 0; pass < owner::groups; ++pass) {
+            const auto width = sizing.gate_up_pass_widths[x][pass] - sizing.gate_up_pass_latent[x][pass];
+            if (width != (owner::produces(x, pass) ? 2u : 0u)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Across lengths, pack the same gate/up and latent streams. Only down
 // changes ownership when a single row chunk can exchange H directly.
 static bool separate_down_weights(const HeadShape& shape, const HeadLayout& layout) {
     namespace owner = moe_head_owner;
-    return shape.tp_size == owner::ranks && shape.sp_rows == 4 && shape.ring && shape.sp_ring && !shape.transposed &&
-           shape.links == 2 && shape.hidden_dim == 7168 && shape.shared_expert_dim == 1536 && shape.latent == 3584 &&
-           shape.router_candidates == 896 && shape.fold == 1 && shape.top_k == 16 && shape.gate_up_holds_dest &&
-           shape.w_dtype == WeightDtype::Bf8 && shape.accumulators == 24 && shape.grid == kHeadGrid &&
-           port_packet_tiles(layout.k_step_tiles, shape.payload) >= 3 && layout.engine_columns == owner::columns &&
-           layout.engine_rows == owner::rows && layout.row_tiles_per_core == owner::tile_rows &&
-           layout.k_step_tiles == 14;
+    // The weight stream follows a fixed bank rotation, grid and pair permutation.
+    const bool compatible = shape.dram_banks == owner::banks && shape.tp_size == owner::ranks &&
+                            layout.engine_columns == owner::columns && layout.engine_rows == owner::rows &&
+                            layout.row_tiles_per_core == owner::tile_rows && shape.w_dtype == WeightDtype::Bf8 &&
+                            shape.hidden_dim == owner::output_tiles * owner::ranks * tt::constants::TILE_WIDTH &&
+                            shape.shared_expert_dim == owner::input_tiles * tt::constants::TILE_WIDTH &&
+                            shape.latent == shape.hidden_dim / 2 && shape.gate_up_holds_dest &&
+                            port_packet_tiles(layout.k_step_tiles, shape.payload) >= 3;
+    // Limit the exchange and router overlap to the measured Kimi 4x4 schedule.
+    const bool tuned = shape.sp_rows == 4 && shape.ring && shape.sp_ring && !shape.transposed && shape.links == 2 &&
+                       shape.grid == kHeadGrid && shape.router_candidates == 896 && shape.fold == 1 &&
+                       shape.top_k == 16 && shape.accumulators == 24 && layout.k_step_tiles == 14;
+    return compatible && tuned;
 }
 
 static bool supports_owner_down(const HeadShape& shape, const HeadLayout& layout, const SharedExpertSizing& sizing) {
     namespace owner = moe_head_owner;
     const auto panel_bytes = owner::slot_tiles * sizing.w_tile_bytes;
-    return layout.separate_down && shape.rows == 640 && shape.row_blocks == 1 && shape.splits == 1 &&
-           shape.forward_chunks == 1 && (!shape.row_tokens || shape.row_tokens == shape.rows) &&
-           layout.row_chunks == 1 && layout.router_iterations == 1 && !layout.whole_k_families &&
-           !layout.compact_reduce_scatter_zones && sizing.at("wown") + 2 * panel_bytes <= sizing.at("win") &&
+    return layout.separate_down && shape.rows == owner::rows * owner::tile_rows * tt::constants::TILE_HEIGHT &&
+           shape.row_blocks == 1 && shape.splits == 1 && shape.forward_chunks == 1 &&
+           (!shape.row_tokens || shape.row_tokens == shape.rows) && layout.row_chunks == 1 &&
+           layout.router_iterations == 1 && !layout.whole_k_families && !layout.compact_reduce_scatter_zones &&
+           sizing.at("wown") + 2 * panel_bytes <= sizing.at("win") &&
            sizing.at("wown") + owner::slots * panel_bytes <= sizing.at("hown");
 }
 
@@ -711,7 +745,8 @@ std::vector<HeadPlanned> head_plan_layouts(
                             .whole_k_families = whole_k_families};
                         sized = head_size(shape, layout, arena_max);
                         if (sized.sizing) {
-                            layout.separate_down = separate_down_weights(shape, layout);
+                            layout.separate_down =
+                                separate_down_weights(shape, layout) && owner_passes_match(*sized.sizing);
                             layout.owner_down = supports_owner_down(shape, layout, *sized.sizing);
                             break;
                         }

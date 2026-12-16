@@ -109,6 +109,7 @@ void bind_moe_head(nb::module_& mod) {
         Keyword args:
             resources, dtypes, accumulators, l1_free: as moe_head.
             shared: reuse a compatible pack from the same layer and mesh. Only down is packed again.
+                Pass None for the other host tensors when reusing a pack.
 
         Returns:
             MoEHeadWeights (device tensors).

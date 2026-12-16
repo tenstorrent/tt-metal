@@ -250,8 +250,7 @@ struct SharedExpertArgs {
     uint32_t engine_columns = kHeadEngineColumns, engine_rows = kHeadEngineRows, row_tiles_per_core = 1,
              k_step_tiles = 16;
     uint32_t shards = 1;
-    const ReduceScatterPlan* reduce_scatter = nullptr;  // the down + reduce-scatter's plan (required)
-    std::optional<uint32_t> latent;                     // tiles a chip
+    std::optional<uint32_t> latent;        // tiles a chip
     std::pair<uint32_t, uint32_t> router;  // (expert tiles, router K tiles): the router logits, on the engine
     uint32_t router_iterations = 1;        // the router stage over row_chunks / router_iterations row chunks at a time
     int64_t arena_max = kArenaMax;
@@ -264,9 +263,12 @@ struct SharedExpertArgs {
 };
 
 struct SharedExpertSizing {
-    explicit SharedExpertSizing(const SharedExpertArgs& sizing_args);  // throws SizingError / ArenaTooLarge
+    SharedExpertSizing(
+        const SharedExpertArgs& sizing_args,
+        const ReduceScatterPlan& reduce_scatter);  // throws SizingError / ArenaTooLarge
 
-    SharedExpertArgs args;  // (args.reduce_scatter: not owned - valid while the caller's ReduceScatterPlan is)
+    SharedExpertArgs args;
+    bool scatter_columns;
     uint32_t engine_columns, engine_rows, row_tiles_per_core, chunk_row_tiles, rows, hidden_dim, shared_expert_dim,
         shards;
     uint32_t row_chunks, hidden_tiles, shared_expert_tiles, k_step_tiles, num_k_steps, k_steps_per_shard, family0_size,

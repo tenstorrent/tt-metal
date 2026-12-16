@@ -9,7 +9,6 @@
 // buffers. The sender forwards credits and re-arms the port for the next call.
 // Note: in this op the reading side runs on BRISC (RISCV_0) and the sending side on NCRISC (RISCV_1), opposite to
 //  tt-metal's Reader/Writer config convention, on purpose
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/paired_down.hpp"
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
@@ -28,8 +27,6 @@ using namespace tt::tt_fabric;
 
 // Named compile-time args besides x_gather.hpp's (head_gather_program.cpp ChipProgram::gather): the router iterations
 // (1: one) - the logits of every iteration and a "started" round each; and whether the logits go ahead of the x gather
-namespace pair = moe_head_pair;
-constexpr bool paired_down = get_named_compile_time_arg_val(pair::enabled) != 0;
 
 namespace names = moe_head_named_args;
 constexpr uint32_t router_logits_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
@@ -50,7 +47,6 @@ struct RouterLogitsFenceArgs {
 // This kernel's runtime args (head_gather_program.cpp ChipProgram::gather, `args`), read once in kernel_main. Words [4
 // .. 12] are 0 on a port without a peer (no neighbour in its direction).
 struct FabricPortSenderArgs {
-    const volatile tt_l1_ptr uint32_t* paired = nullptr;
     uint32_t x_own_address;  // [0] the matmul cores' x-own L1 (the neighbour's: the same address)
     uint32_t gather_link;    // [1] my fabric link
     uint32_t ready_address;  // [2] the "ready" fence word
@@ -94,11 +90,6 @@ FORCE_INLINE FabricPortSenderArgs read_fabric_port_sender_args() {
     arg_index += 3 * args.num_entries;
     args.destination_tables.words = moe_block_args::arg_pointer(arg_index);
     arg_index += XGatherDestinationTables::num_words;
-    if constexpr (paired_down) {
-        // Peer port coordinates, direction and the strips for the second hop.
-        args.paired = moe_block_args::arg_pointer(arg_index);
-        arg_index += 3 + pair::owners;
-    }
     args.reduce_scatter = read_reduce_scatter_args(arg_index);
     args.logits = read_router_logits_stream_args(arg_index);
     args.latent_all_to_all = read_latent_all_to_all_args(arg_index);
@@ -195,7 +186,6 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
     uint32_t zone_credits_forwarded = 0;
     RouterLogitsStream<
         get_named_compile_time_arg_val(names::kLogitsPrefixTiles),
-        paired_down,
         moe_head_owner::logits_prefix_parts(owner_down)>
         logits_stream{args.logits};
     // (the latent's end-to-end fence: my fence word, the "started" count my sends need (one a destination chip), then
@@ -462,7 +452,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                         }
                     });
             }
-            const uint32_t reduce_scatter_target = paired_down ? 0 : reduce_scatter_chunks_after_gather(chunk);
+            const uint32_t reduce_scatter_target = reduce_scatter_chunks_after_gather(chunk);
             if (reduce_scatter_chunks < reduce_scatter_target) {
                 poll_interleaved_sends();
                 for (; reduce_scatter_chunks < reduce_scatter_target; ++reduce_scatter_chunks) {
@@ -543,70 +533,6 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                 noc_semaphore_wait_min(logits_fence_word, logits_fence.fence_count);
             }
             logits_stream.poll(connection, logits_header, true);  // (whatever is left of the logits)
-        }
-        if constexpr (paired_down) {
-            const uint32_t x = args.paired[0], y = args.paired[1], forward = args.paired[2];
-            const uint32_t direct = get_semaphore(pair::direct_ready), far = get_semaphore(pair::far_ready),
-                           output = get_semaphore(pair::output_ready);
-            const uint32_t bytes = pair::tile_bytes, base = args.x_own_address + pair::wire_offset;
-            constexpr uint32_t group = packets_per_group;
-            auto& headers = packet_headers;
-
-            noc_async_writes_flushed();
-            auto wait = [&](uint32_t a, uint32_t n) {
-                auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a);
-                while (*flag < n) {
-                    invalidate_l1_cache();
-                    poll_interleaved_sends();
-                }
-            };
-            uint32_t slot = 0;
-            auto send = [&](uint32_t src, uint32_t dst, uint32_t tiles, uint32_t event) {
-                for (uint32_t i = 0; i < tiles; i += pair::packet_tiles) {
-                    if (slot == group) {
-                        noc_async_writes_flushed();
-                        slot = 0;
-                    }
-                    auto* header = headers[slot++];
-                    const uint32_t count = tiles - i < pair::packet_tiles ? tiles - i : pair::packet_tiles;
-                    const auto target = get_noc_addr(x, y, base + (dst + i) * bytes);
-                    if (i + count == tiles) {
-                        header->to_noc_fused_unicast_write_atomic_inc(
-                            NocUnicastAtomicIncFusedCommandHeader{target, get_noc_addr(x, y, event), 1, true},
-                            count * bytes);
-                    } else {
-                        header->to_noc_unicast_write(NocUnicastCommandHeader{target}, count * bytes);
-                    }
-                    connection.wait_for_empty_write_slot();
-                    connection.send_current_slot_non_blocking(
-                        src + i * bytes, count * bytes, reinterpret_cast<uint32_t>(header));
-                }
-            };
-
-            for (uint32_t j = 0; j < pair::rows; ++j) {
-                wait(
-                    get_semaphore(pair::send_hidden + j / pair::group_rows),
-                    j == pair::rows - 1 ? 1 : pair::group_rows);
-                send(base + j * pair::strip * bytes, pair::direct + j * pair::strip, pair::strip, direct);
-            }
-
-            for (uint32_t j = 0; j < pair::owners; ++j) {
-                const uint32_t row = args.paired[3 + j];
-                wait(direct, row + 1);
-                send(base + (pair::direct + row * pair::strip) * bytes, pair::far + j * pair::strip, pair::strip, far);
-            }
-
-            for (uint32_t j = 0; j < pair::remote_rows(forward); ++j) {
-                wait(get_semaphore(pair::send_output + j), pair::link_columns);
-                for (uint32_t t = 0; t < pair::link_columns; t += pair::segment) {
-                    send(
-                        (args.x_own_address + pair::output_offset) + (j * pair::link_columns + t) * bytes,
-                        pair::incoming + j * pair::link_columns + t,
-                        pair::segment,
-                        output);
-                }
-            }
-            noc_async_writes_flushed();
         }
         routing_exchange.poll(connection, routing_exchange_header, true, ROUTING_EXCHANGE_MY_CHIP);  // (the routing)
         noc_async_writes_flushed();

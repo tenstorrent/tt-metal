@@ -65,12 +65,12 @@ struct MoEHeadOutputs {
 // dims): gate / up [Is, H] (the shared expert's), down [H, Is], latent_down [Hr, H] (a latent model), router_weight
 // [E, H] (E the router's candidates), router_bias [E]. Every chip gets its TP slice (the plan's positions).
 MoEHeadWeights prepare_moe_head_weights(
-    const Tensor& gate,
-    const Tensor& up,
+    const std::optional<Tensor>& gate,
+    const std::optional<Tensor>& up,
     const Tensor& down,
     const std::optional<Tensor>& latent_down,
-    const Tensor& router_weight,
-    const Tensor& router_bias,
+    const std::optional<Tensor>& router_weight,
+    const std::optional<Tensor>& router_bias,
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,

@@ -152,8 +152,7 @@ private:
     Args prep_column_dataflow_args(uint32_t core_x, uint32_t core_y) const;
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> prep_units(
         uint32_t core_x, uint32_t core_y) const;
-    std::vector<uint32_t> prep_compute(
-        const std::vector<uint32_t>& compute_args, size_t num_prefix_args, uint32_t core_x, uint32_t core_y) const;
+    std::vector<uint32_t> prep_compute(size_t num_prefix_args, uint32_t core_x, uint32_t core_y) const;
     std::vector<Args> engine_destinations() const;
     XDirection latent_direction(uint32_t from, uint32_t to) const;
     // (push peer_coord's (direction, link) port: its fabric chip/mesh word, then its noc word)
@@ -254,9 +253,7 @@ private:
             moe_head_named_args::kRoutingPlannerNone,
             buffers.merged && buffers.row_blocks > 1 && model.planner_instances <= model.num_planner_only_cores);
     }
-    std::function<Args(uint32_t)> planner_args() const;
-    Args routing_output_writer_args(uint32_t router_core_index) const;
-    Args planner_core_args(uint32_t core_index) const;
+    std::pair<Args, Args> planner_args() const;
     // (the first marked: its kernel opens the connection with build_from_args on the runtime args the args table keeps)
     Args fabric_connection_args(const Coord& peer, uint32_t link, const CoreCoord& core) {
         std::vector<uint32_t> words;

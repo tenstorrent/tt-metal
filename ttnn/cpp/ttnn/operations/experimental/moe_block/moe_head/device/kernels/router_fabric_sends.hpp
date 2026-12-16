@@ -85,7 +85,7 @@ FORCE_INLINE RouterLogitsStreamArgs read_router_logits_stream_args(uint32_t& arg
 // Each bank is a contiguous range of slots, grouped by destination.
 // A split bank sends every slot's prefix before returning to the first slot for the tails.
 // All phases use the original slot addresses and finish with a fused increment.
-template <uint32_t prefix_tiles, bool yield_after_prefix = false, uint32_t prefix_parts = 1>
+template <uint32_t prefix_tiles, uint32_t prefix_parts = 1>
 struct RouterLogitsStream {
     static_assert(prefix_tiles % prefix_parts == 0);
     const RouterLogitsStreamArgs& args;
@@ -153,9 +153,6 @@ struct RouterLogitsStream {
             if (prefix_tiles && slot == end && part < prefix_parts) {
                 ++part;
                 slot = begin;
-                if (yield_after_prefix && !blocking) {
-                    return;
-                }
             }
         }
     }

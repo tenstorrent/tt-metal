@@ -1063,8 +1063,9 @@ std::vector<uint32_t> ReduceScatterPlan::compute_args(uint32_t position, uint32_
 // ---------------------------------------------------------------------------------------------------------------------
 // SharedExpertSizing
 
-SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
+SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, const ReduceScatterPlan& reduce_scatter) :
     args(sizing_args),
+    scatter_columns(reduce_scatter.scatter == -1),
     engine_columns(sizing_args.engine_columns),
     engine_rows(sizing_args.engine_rows),
     row_tiles_per_core(sizing_args.row_tiles_per_core),
@@ -1234,26 +1235,22 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                        ? int64_t(row_chunks > 1 ? sizing_args.shards : 1) * row_tiles_per_core * max_latent_column_tiles
                        : 0;
     const uint32_t max_down_pass_width = kWidePassTiles / row_tiles_per_core;
-    const ReduceScatterPlan* reduce_scatter = sizing_args.reduce_scatter;
-    if (reduce_scatter == nullptr) {
-        fail("moe_head shared expert: no reduce-scatter plan");
-    }
     {
-        if (!(reduce_scatter->max_pass_width == max_down_pass_width &&
-              reduce_scatter->row_tiles_per_core == row_tiles_per_core &&
-              reduce_scatter->engine_columns == engine_columns && reduce_scatter->engine_rows == engine_rows)) {
+        if (!(reduce_scatter.max_pass_width == max_down_pass_width &&
+              reduce_scatter.row_tiles_per_core == row_tiles_per_core &&
+              reduce_scatter.engine_columns == engine_columns && reduce_scatter.engine_rows == engine_rows)) {
             fail(
                 "moe_head shared expert: the RS plan's tiling (engine_columns " +
-                std::to_string(reduce_scatter->engine_columns) + " engine_rows " +
-                std::to_string(reduce_scatter->engine_rows) + " row_tiles_per_core " +
-                std::to_string(reduce_scatter->row_tiles_per_core) + " pwmax " +
-                std::to_string(reduce_scatter->max_pass_width) + ") is not the matmul cores' (engine_columns " +
+                std::to_string(reduce_scatter.engine_columns) + " engine_rows " +
+                std::to_string(reduce_scatter.engine_rows) + " row_tiles_per_core " +
+                std::to_string(reduce_scatter.row_tiles_per_core) + " pwmax " +
+                std::to_string(reduce_scatter.max_pass_width) + ") is not the matmul cores' (engine_columns " +
                 std::to_string(engine_columns) + " engine_rows " + std::to_string(engine_rows) +
                 " row_tiles_per_core " + std::to_string(row_tiles_per_core) + " pwmax " +
                 std::to_string(max_down_pass_width) + ")");
         }
     }
-    down_passes = reduce_scatter->column_passes(0, 0).size();
+    down_passes = reduce_scatter.column_passes(0, 0).size();
     down_k_step_tiles = 1;
     for (uint32_t divisor = 1; divisor <= 8; ++divisor) {
         if (shared_expert_tiles % divisor == 0) {
@@ -1283,11 +1280,11 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     // holds the largest assignment for its own stream across ring positions.
     weight_region_tiles.resize(engine_columns * engine_rows);
     gate_up_region_tiles.resize(weight_region_tiles.size());
-    const uint32_t positions = reduce_scatter->column_rotation ? reduce_scatter->tp_size : 1;
+    const uint32_t positions = reduce_scatter.column_rotation ? reduce_scatter.tp_size : 1;
     const uint32_t gate_up_blocks = gate_up_passes * num_k_steps;
     for (uint32_t position = 0; position < positions; ++position) {
         for (uint32_t column = 0; column < engine_columns; ++column) {
-            const auto passes = reduce_scatter->column_passes(position, column);
+            const auto passes = reduce_scatter.column_passes(position, column);
             if (passes.size() != down_passes) {
                 fail("moe_head shared expert: uneven down pass count");
             }
@@ -1333,26 +1330,26 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     {
         uint32_t max_hold_tiles = 0, max_final_block_tiles = 0;
         size_t max_handoffs = 0;
-        for (uint32_t position = 0; position < reduce_scatter->tp_size; ++position) {
+        for (uint32_t position = 0; position < reduce_scatter.tp_size; ++position) {
             for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
                 for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
                     max_hold_tiles =
-                        std::max(max_hold_tiles, reduce_scatter->hold_offsets(position, core_x, core_y).second);
-                    max_handoffs = std::max(max_handoffs, reduce_scatter->handoffs(position, core_x, core_y).size());
+                        std::max(max_hold_tiles, reduce_scatter.hold_offsets(position, core_x, core_y).second);
+                    max_handoffs = std::max(max_handoffs, reduce_scatter.handoffs(position, core_x, core_y).size());
                 }
             }
         }
         for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
             for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
                 max_final_block_tiles =
-                    std::max(max_final_block_tiles, reduce_scatter->final_block_tiles(core_x, core_y));
+                    std::max(max_final_block_tiles, reduce_scatter.final_block_tiles(core_x, core_y));
             }
         }
         reduce_scatter_regions = {
             {"hold", int64_t(std::max(1u, max_hold_tiles)) * kFp32TileBytes},
             {"finb", int64_t(std::max(1u, max_final_block_tiles)) * kBf16TileBytes},
-            {"arrf", int64_t(reduce_scatter->zone_tiles(ReduceScatterDirection::Forward)) * kBf16TileBytes},
-            {"arrb", int64_t(reduce_scatter->zone_tiles(ReduceScatterDirection::Backward)) * kBf16TileBytes},
+            {"arrf", int64_t(reduce_scatter.zone_tiles(ReduceScatterDirection::Forward)) * kBf16TileBytes},
+            {"arrb", int64_t(reduce_scatter.zone_tiles(ReduceScatterDirection::Backward)) * kBf16TileBytes},
             {"outf", 8 * kBf16TileBytes},
             {"finc", kFlagBytes * int64_t(std::max<size_t>(8, max_handoffs))},
             {"psync", kFlagBytes * int64_t(std::max<uint32_t>(8, down_passes))},
@@ -1452,12 +1449,12 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                 fail("the router logits on the engine: router_expert_tiles_per_column x its row group in DEST");
             }
             int64_t zone_growth = 0;
-            if (reduce_scatter->compact_reduce_scatter_zones) {
+            if (reduce_scatter.compact_reduce_scatter_zones) {
                 for (ReduceScatterDirection direction :
                      {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
-                    zone_growth += (int64_t(reduce_scatter->transport.slots[static_cast<int>(direction)]) *
-                                        reduce_scatter->core_block_tiles -
-                                    reduce_scatter->zone_tiles(direction)) *
+                    zone_growth += (int64_t(reduce_scatter.transport.slots[static_cast<int>(direction)]) *
+                                        reduce_scatter.core_block_tiles -
+                                    reduce_scatter.zone_tiles(direction)) *
                                    kBf16TileBytes;
                 }
             }
@@ -1634,9 +1631,7 @@ std::pair<uint32_t, uint32_t> SharedExpertSizing::latent_rows(uint32_t core_y, u
 }
 
 bool SharedExpertSizing::final_rows() const {
-    const ReduceScatterPlan* reduce_scatter = args.reduce_scatter;
-    return reduce_scatter->scatter == -1 && row_chunks > 1 && shards > 1 &&
-           (chunk_row_tiles / shards) % row_tiles_per_core != 0;
+    return scatter_columns && row_chunks > 1 && shards > 1 && (chunk_row_tiles / shards) % row_tiles_per_core != 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

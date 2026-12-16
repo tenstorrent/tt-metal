@@ -90,15 +90,12 @@ namespace hidden_packet {
 constexpr uint32_t per_group = 6, packets = owner::groups * per_group;
 constexpr uint32_t offset(uint32_t i) { return (i % per_group) / 3 * owner::k_step + 3 * (i % 3); }
 constexpr uint32_t tiles(uint32_t i) { return i % 3 == 2 ? 2 : 3; }
-constexpr uint32_t producers(uint32_t pass) {
-    return pass < 2 ? owner::wide_columns : pass == 5 ? owner::columns - owner::wide_columns : owner::columns;
-}
 // A packet can straddle two passes. Its consumer must have seen the
 // completion count for the later pass before reading either fragment.
 constexpr uint32_t first_packet(uint32_t pass) {
     uint32_t first_tile = 0;
     for (uint32_t p = 0; p < pass; ++p) {
-        first_tile += producers(p) * owner::tile_rows;
+        first_tile += owner::pairs.producers[p] * owner::tile_rows;
     }
     return first_tile / owner::group_tiles * per_group + (first_tile % owner::group_tiles) / owner::k_step * 3 +
            (first_tile % owner::k_step) / 3;
@@ -113,9 +110,6 @@ constexpr uint32_t wait_pass(uint32_t i) {
     }
     return owner::groups;
 }
-// In the measured schedule the busier port sends 18 of its 33 latent
-// transfers before resuming H. The other ports send nine.
-constexpr uint32_t resume(uint32_t transfers) { return transfers == 3 * owner::columns ? 18 : 9; }
 }  // namespace hidden_packet
 
 // Each producer packs the whole chunk before notifying its ports. Its first
@@ -140,7 +134,7 @@ FORCE_INLINE void latent_all_to_all_gather(
             const uint32_t pass = hidden_packet::wait_pass(idx);
             if (pass < owner::groups) {
                 auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(owner::pass_ready + pass));
-                noc_semaphore_wait_min(ready, hidden_packet::producers(pass) * owner::lanes);
+                noc_semaphore_wait_min(ready, owner::pairs.producers[pass] * owner::lanes);
             }
             const uint32_t n = hidden_packet::tiles(idx);
             const uint32_t first = (idx / hidden_packet::per_group) * owner::group_tiles + hidden_packet::offset(idx);
@@ -180,7 +174,7 @@ FORCE_INLINE void latent_all_to_all_gather(
     }
     for (uint32_t i = 0; i < args.num_transfers; ++i) {
         if constexpr (owner_down) {
-            if (i == hidden_packet::resume(args.num_transfers)) {
+            if (i == owner::resume_hidden(args.num_transfers)) {
                 stage_hidden(hidden_packet::split, hidden_packet::packets);
             }
         }
@@ -283,7 +277,7 @@ FORCE_INLINE void latent_all_to_all_send(
     }
     for (uint32_t i = 0; i < args.num_transfers; ++i) {
         if constexpr (owner_down) {
-            if (i == hidden_packet::resume(args.num_transfers)) {
+            if (i == owner::resume_hidden(args.num_transfers)) {
                 send_hidden(hidden_packet::split, hidden_packet::packets);
             }
         }

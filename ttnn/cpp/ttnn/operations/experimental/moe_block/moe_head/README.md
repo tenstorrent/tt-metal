@@ -25,11 +25,11 @@ creates the persistent words in the resources (`moe_head/...`); later calls only
 
 ### Reusing Kimi weights across lengths
 
-For Kimi K3.1 on the Blackhole 4×4 Ring×Ring grid, the planner can set
-`separate_down` when the engine uses 11 columns, 10 rows, two row tiles per core and
-K steps of 14 tiles. The FFN keeps one gate/up and latent tensor and one set of
-router tensors per layer for that layout. The two down tensors are allocated on
-demand. Their BF8 tiles have identical contents and different owners.
+Kimi K3.1 can share weights across lengths on an eight-bank Blackhole 4×4 Ring × Ring mesh. The planner
+checks the actual gate/up pass order, packet capacity and available L1 before selecting output ownership.
+Other bank counts use the ordinary projection. The FFN keeps one gate/up and latent tensor and one set of
+router tensors per layer for that layout. The two down tensors are allocated on demand. Their BF8 tiles have
+identical contents and different owners.
 
 | Input tokens | Down weight partition | How each rank gets its output |
 | --- | --- | --- |
@@ -41,10 +41,10 @@ schedule. For longer calls each sender multicasts the pairs to their original K 
 The receiver releases each complete K step as soon as all its producers have sent it.
 Both schedules preserve the accumulation order and rounding points.
 
-When calling `prepare_moe_head_weights` directly, pass `shared=` only for another
-pack from the same layer, mesh and compatible layout. In this case the function
-uses the existing gate/up, latent and router tensors and prepares the requested
-down tensor. Keep those tensors alive while a captured trace references them.
+When switching layouts, the adapter reads only the shared expert's down matrix. With
+`prepare_moe_head_weights(shared=...)`, pass the same layer's pack and `None` for the other
+host tensors. The packer checks tile order, chip positions and device tensor layouts.
+The caller must keep the buffers alive while a captured trace references them.
 
 Design notes:
 - the arena is an L1 tensor given to the op (`arena=`; by default one the resources keep, which holds that L1 for
@@ -188,8 +188,7 @@ data-movement kernel's header comment states its cores, RISC, NoC and responsibi
 Each column projects a contiguous range of expert tiles. The host gives every column the same base count
 and distributes the remainder one tile per column. When a row block has one chunk and every column has
 work, the extra tiles go in the middle. This keeps the first H senders light and reduces the time the
-row waits for the last columns to release X. For example, Kimi K3.1 splits 28 tiles across 11 columns
-as `2 2 3 3 3 3 3 3 2 2 2`. With multiple chunks or idle columns, the extra tiles go at the end.
+row waits for the last columns to release X. With multiple chunks or idle columns, the extra tiles go at the end.
 The weight reader and compute kernel use the same range boundaries.
 
 During router logits, each column lead can prefetch its entire slice of router weights into the unused shared
@@ -200,11 +199,10 @@ directly into a credited receiver slot. Router and shared-expert weights use the
 The sender links each payload to a ready signal and waits for its own copy of the signal before reusing
 the source word. The receivers acknowledge slot reuse separately.
 
-For each direction, the host stripes FP32 router partials across links in bank, destination and router
-core order. It visits the farthest destination first and continues the stripe across destinations. With
-five router cores, two destinations and two links, each link sends five partials instead of six on one
-and four on the other. The stripe uses at most one link per router core so each destination uses the
-same links for data and credits. The port reads the destination and remote core from one word per slot.
+For each direction, the host stripes FP32 router partials across links in bank, destination and router core
+order. It visits the farthest destination first and continues the stripe across destinations. The stripe
+uses at most one link per router core so each destination uses the same links for data and credits. The port
+reads the destination and remote core from one word per slot.
 
 A port can send ready logits between activation packet groups. This frees router slots when the
 head needs several chunks or router iterations. For a single chunk and iteration, ports on a TP
@@ -213,26 +211,19 @@ gather when every column has router work and gate/up takes one pass. In that cas
 shared-expert compute left to hide scoring after the gather.
 
 The host picks the largest prefix up to half a partial that keeps the packet count unchanged.
-For example, 12 FP32 tiles of 4,096 bytes need five packets with a 10,304-byte payload. Splitting
-6 + 6 would take six packets. Sending 5 + 7 takes five and lets scoring start after the first five
-tiles arrive. The output-owner schedule divides the prefix into two equal parts, so the host counts
+The output-owner schedule divides the prefix into two equal parts, so the host counts
 packets for each part separately. If no split fits, the port sends the whole partial.
 
-Within a bank, the port sends each part across all slots before moving to the next part. Each part
-ends with a fused arrival increment. The feeder releases one ready page per part once every source
-has delivered it, and clears the source counters after the last part. Scoring keeps the original
-FP32 order. Padded rows consume every ready page even when they skip scoring. Each iteration keeps
-its slots until scoring finishes.
+Within a bank, the port sends each part across all slots before moving to the next part. Each part ends with
+a fused arrival increment. The feeder releases one ready page per part once every source has delivered it,
+and clears the source counters after the last part. Scoring preserves the FP32 order and uses the supplied
+expert index tensor for tie breaking. Padded rows consume every ready page even when they skip scoring. Each
+iteration keeps its slots until scoring finishes.
 
 For multi-pass gate/up with partial sums in L1, the planner can transfer two K steps together.
 It prefers the wider layout when both fit, their predicted costs tie, each original X step fills a
 packet, both layouts retain X for every pass, and the gather segments and router chunks cover the
 same K tiles. A single chunk on a TP line keeps the smaller step for earlier relays.
-
-On Blackhole 8×4 Ring×Ring, Mistral Large 4 transfers 12 K tiles per handoff and accumulates
-every six tiles. The receiver waits once for X and weights and uses two offsets in each buffer. It
-packs both FP32 partial sums in the original order before releasing the buffers. This halves the
-handoffs while keeping the packet count and weight precision unchanged.
 
 On a balanced ring the last activation shard comes from the opposite chip. With row reduce-scatter,
 that same chip needs the first output rows sent over two hops. The gather can finish those rows first
@@ -240,12 +231,9 @@ when the final K segment has two separately signaled steps and each engine row h
 The host rounds the destination up to a whole stripe of links. This schedule requires one row chunk,
 complete stripes and at least one stripe remaining.
 
-For example, GLM 5.3 at 2,560 tokens on a 4×4 ring uses ten engine rows and two links per direction.
-Five tile rows span three engine rows, rounded to four for equal work per link. The stager waits for
-both steps, then sends both for those four engine rows before sending either for the remaining six.
-The watcher waits for all incoming lanes at each boundary and releases both step owners for those
-rows. The packet count, total increments and per-row K order stay fixed. Padding advances the same
-counters. Direct transfers and intermediate relays keep their original step order.
+The watcher waits for all incoming lanes at each boundary before releasing both step owners. The packet
+count, total increments and per-row K order stay fixed. Padding advances the same counters. Direct transfers
+and intermediate relays keep their original step order.
 
 The router, gate/up projections and H gather share the row multicast flags. For a reused X slot, each
 receiver reserves buffer space and credits the step owner. The owner waits for the whole row and resets
@@ -253,12 +241,10 @@ its counter before sending the payload and its linked ready signal. Each receive
 before it can credit the next transfer, so credits from successive transfers cannot mix. H reserves
 the whole row at once and only its first sender collects credits.
 
-For column reduce-scatter, each producer sends its own contiguous block of down-projection results.
-A packet cannot span producers. The planner groups output columns so each block fills whole packets
-where possible. It keeps the even split unless the new one saves packets, keeps the same maximum
-width and pass count, and does not increase the busiest link's payload per row. With two tile rows and
-three tiles per packet, a width of three fills two packets. For 56 columns across 11 producers this
-reduces the packet count per row of cores from 44 to 38.
+For column reduce-scatter, each producer sends its own contiguous block of down-projection results. A packet
+cannot span producers. The planner groups output columns so each block fills whole packets where possible.
+It keeps the even split unless the new one saves packets, keeps the same maximum width and pass count, and
+does not increase the busiest link's payload per row.
 
 On a four-rank ring, packet alignment can give the same producers the widest blocks on every
 destination. When each row stays within one reduction half and the link assignment repeats evenly
@@ -266,27 +252,8 @@ across rows, the planner tries rotating the widths by a fixed number of columns 
 It keeps the original assignment unless rotation reduces the busiest producer's total width.
 Ties between improvements favor the smallest peak link payload within a row.
 
-For 56 output tiles per destination across 11 columns, the busiest producer handles 21 tiles
-per row across all four destinations, down from 24. Every rank uses the same column for a given
-destination slice. The total number of packets stays the same, though the per-direction split can change. The down
-weights, matrix passes, port handoffs and output writes follow that assignment. Prepare weights
-with the target fabric's packet capacity and the same planner as the consuming head.
-
-### Paired down projection
-
-On Blackhole, a full 640-token shard per SP rank can use a paired projection for the GLM 5.3
-layout on 4×4 Ring × Ring. The host checks the BF8 weight layout, two links per direction,
-packet capacity and L1 buffer lifetimes. Other shard sizes continue to use reduce-scatter.
-
-Each TP rank exchanges its 512 hidden features before projecting. Even ranks compute the first
-3,072 output columns and odd ranks compute the other half. Each rank handles five local tile rows
-and five for its neighbors. It sends the missing output halves back to their owners. This uses
-480 hidden and 480 output BF16 tile hops per chip, down from 2,880 partial-output tile hops.
-The reduction reproduces the ring's addition order and intermediate BF16 rounding.
-
-Pack the ordinary streams and paired panels into the same weight tensor so that changing the
-sequence length can reuse it. The panels start after the longest ordinary stream across DRAM banks.
-Regenerate prepared weights when switching from the old layout.
+Down weights, matrix passes, port handoffs and output writes follow the same assignment.
+Prepare weights with the target fabric's packet capacity and the consuming head's planner.
 
 ### Latent and shared projections
 
@@ -295,19 +262,16 @@ compute gate and up. The packer publishes the contiguous latent group once the l
 is complete. The row processor signals the ports while feeding the remaining passes.
 Both port kernels visit the early columns first, so an unfinished column cannot hold up that group.
 
-On a four-rank ring with the relay overlapped, the final chunk can send the first destination
-one pass at a time. The planner checks the packet count for each producer. For example, two rows
-of six columns split into two six-tile sends, each filling two packets. A producer with only three
-columns sends all six tiles together because a four-tile and a two-tile send would cost an extra
-packet. The port waits for a single handoff from that producer on the last pass. Only the last
-packet signals arrival. The output writer converts pass order back to the original tensor order.
+On a four-rank ring with the relay overlapped, the final chunk can send the first destination one pass at a
+time. The planner checks the packet count for each producer. It keeps the producer's tiles together whenever
+splitting them would require an extra packet. Only the last packet signals arrival. The output writer
+converts pass order back to the original tensor order.
 
-Each column packs its activated gate/up pairs in `[K][row]` tile order. With ordinary packing the row multicast concatenates
-only the live tiles from each sender. For example, when 11 columns share 16 pairs, the gather holds
-16 tiles per row instead of 22. The first down pass can consume each complete K step as soon as it
-arrives. Later passes reuse the same buffer. Tile `(k, row)` is at `k * row_tiles_per_core + row`,
-so the down projection keeps its K order and accumulation boundaries. UNPACK releases H after
-reading the last down pass. The next chunk can then reuse the tail of H for X while packing
+Each column packs its activated gate/up pairs in `[K][row]` tile order. With ordinary packing the row
+multicast concatenates only the live tiles from each sender. The first down pass can consume each complete K
+step as soon as it arrives. Later passes reuse the same buffer. Tile `(k, row)` is at `k *
+row_tiles_per_core + row`, so the down projection keeps its K order and accumulation boundaries. UNPACK
+releases H after reading the last down pass. The next chunk can then reuse the tail of H for X while packing
 and reduction finish.
 
 Without a latent projection, columns with fewer pairs go first in the multicast. They can send while

@@ -15,7 +15,6 @@
 // Note: row multicasts on NoC 0, column multicasts (shared_expert_column_dataflow) on NoC 1: same-NoC row and column
 //  multicasts stall each other
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/owner_down.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/paired_down.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_shared_words.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
@@ -30,9 +29,7 @@
 namespace owner = moe_head_owner;
 constexpr bool separate_down = get_named_compile_time_arg_val(owner::separate) != 0;
 constexpr bool owner_down = get_named_compile_time_arg_val(owner::enabled) != 0;
-namespace pair = moe_head_pair;
-constexpr bool paired_down = get_named_compile_time_arg_val(pair::enabled) != 0;
-constexpr uint32_t pair_base = get_named_compile_time_arg_val(pair::cb_base);
+constexpr uint32_t owner_cb_base = get_named_compile_time_arg_val(owner::cb_base);
 
 namespace names = moe_head_named_args;
 constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngineColumns);
@@ -89,7 +86,7 @@ using ArgTable = const volatile tt_l1_ptr uint32_t*;
 // This kernel's args (head_engine_program.cpp engine(): the core's list, its block of the DRAM table -
 // head_workload.cpp head_args_to_dram; common arg 0 is ewords), read once by kernel_main
 struct RowDataflowArgs {
-    ArgTable paired = nullptr;
+    uint32_t y_address = 0, owner_rank = 0;
     uint32_t phase_words_address;  // common [0]: the router-phase words (ewords)
     uint32_t column;               // [0] my column
     uint32_t row;                  // [1] my row
@@ -161,11 +158,8 @@ RowDataflowArgs read_row_dataflow_args() {
     args.x_loaded_semaphore_id = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
     uint32_t handoffs_at = ports_at + 5 + 2 * args.ports;  // (past the router-done word and y's address)
     if constexpr (owner_down) {
-        args.paired = moe_block_args::arg_pointer(handoffs_at - 1);
-        ++handoffs_at;
-    } else if constexpr (paired_down) {
-        args.paired = moe_block_args::arg_pointer(handoffs_at - 1);  // Y, side, columns, two hidden strip destinations
-        handoffs_at += 3 + 4 * row_tiles_per_core;
+        args.y_address = moe_block_args::arg(handoffs_at - 1);
+        args.owner_rank = moe_block_args::arg(handoffs_at++);
     }
     args.handoffs = moe_head_reduce_scatter_words::kHandoffCount.get(moe_block_args::arg(handoffs_at));
     args.deferred_handoffs = moe_head_reduce_scatter_words::kHandoffsDeferred.get(moe_block_args::arg(handoffs_at));
@@ -216,91 +210,6 @@ struct HiddenPrefix {
     }
 };
 constexpr HiddenPrefix hidden_prefix{};
-
-// After the gate/up row gather, send strips from different columns in
-// parallel. Each diagonal leader multicasts a complete rank as it arrives.
-static void paired_row(const RowDataflowArgs& args) {
-    constexpr uint32_t h = pair_base + pair::Hidden, out = pair_base + pair::Output, cols = engine_columns;
-    const uint32_t row = args.row, col = args.paired[2], x = args.column, y = args.row_noc_y;
-    const uint32_t xmin = args.row_first_noc_x, xmax = args.row_last_noc_x, side = args.paired[1], n = args.paired[3];
-    const uint32_t ready = get_semaphore(pair::row_ready);
-    auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready);
-    const auto yo = TensorAccessor(x_args, args.paired[0], pair::tile_bytes);
-    const uint32_t start = get_write_ptr(h);
-    const uint32_t source = get_read_ptr(cb_h_gathered);
-    // A local row multicast produced [K][row]. Each designated core extracts a single strip.
-    for (uint32_t j = 0; j < pair::tile_rows; ++j) {
-        const auto* desc = args.paired + 4 + 4 * j;
-        if (!desc[3]) {
-            continue;
-        }
-        uint32_t tx = desc[0], ty = desc[1], dest = args.x_own_address + desc[2], sig = get_semaphore(desc[3]);
-        const uint32_t count = x == 0 ? pair::slice_tiles : pair::strip;
-
-        for (uint32_t k = 0; k < count; ++k) {
-            const uint32_t offset = (x && x % pair::links == 0 ? pair::strip : 0) + k;
-            noc_async_write(
-                source + (offset * pair::tile_rows + j) * pair::tile_bytes,
-                get_noc_addr(tx, ty, dest + k * pair::tile_bytes),
-                pair::tile_bytes);
-        }
-        noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(tx, ty, sig), 1);
-    }
-    cb_reserve_back(h, pair::hidden_tiles);
-
-    for (uint32_t slice = 0; slice < pair::ranks; ++slice) {
-        if (x == row) {
-            noc_semaphore_wait_min(
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(pair::hidden_ready + slice)),
-                slice ? pair::links : 1);
-            const uint32_t part = start + slice * pair::slice_tiles * get_tile_size(h);
-            noc_async_write_multicast(
-                part, get_noc_multicast_addr(xmin, y, xmax, y, part), pair::slice_tiles * get_tile_size(h), cols - 1);
-            noc_async_write_barrier();
-            *flag = slice + 1;
-            noc_semaphore_set_multicast(ready, get_noc_multicast_addr(xmin, y, xmax, y, ready), cols - 1);
-            noc_async_write_barrier();
-        } else {
-            noc_semaphore_wait_min(flag, slice + 1);
-        }
-        cb_push_back(h, pair::slice_tiles);
-    }
-
-    cb_wait_front(out, n);
-
-    const uint32_t bytes = get_tile_size(out);
-    if (row < pair::owners) {
-        for (uint32_t i = 0; i < n; i++) {
-            noc_async_write_page(
-                row * pair::output_columns + side * pair::half_columns + col + i, yo, get_read_ptr(out) + i * bytes);
-        }
-        noc_async_write_barrier();
-    } else {
-        constexpr uint32_t backward_start = pair::owners + pair::local_rows_forward;
-        const bool forward = row < backward_start;
-        const uint32_t index = forward ? row - pair::owners : row - backward_start;
-        const uint32_t port_x = args.port_noc_x(0);
-        for (uint32_t first = col; first < col + n;) {
-            const uint32_t link = first / pair::link_columns;
-            const uint32_t port_y = args.port_noc_y((forward ? 0 : pair::links) + link);
-            const uint32_t offset = first % pair::link_columns;
-            const uint32_t remaining = pair::link_columns - offset;
-            const uint32_t count = col + n - first < remaining ? col + n - first : remaining;
-            const uint32_t dst =
-                args.x_own_address + pair::output_offset + (index * pair::link_columns + offset) * bytes;
-            noc_async_write(
-                get_read_ptr(out) + (first - col) * bytes, get_noc_addr(port_x, port_y, dst), count * bytes);
-            noc_async_write_barrier();
-            const uint32_t arrived = get_semaphore(pair::send_output + index);
-            noc_semaphore_inc(get_noc_addr(port_x, port_y, arrived), count);
-            first += count;
-        }
-        noc_async_atomic_barrier();
-    }
-
-    cb_pop_front(out, n);
-}
 
 void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& remote_groups) {
     const uint32_t x_address = args.x_address + block * row_block::kXStrideBytes;  // (block b's x)
@@ -593,8 +502,8 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
             }
         }
         if constexpr (owner_down) {
-            const uint32_t rank = args.paired[1];
-            constexpr uint32_t out = pair_base + pair::Output;
+            const uint32_t rank = args.owner_rank;
+            constexpr uint32_t out = owner_cb_base + owner::Output;
 
             cb_reserve_back(cb_x, x_steps_cached * row_tiles_per_core * k_step_tiles);
             cb_wait_front(cb_h_local, row_tiles_per_core * max_column_pairs);
@@ -636,7 +545,8 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                 cb_push_back(cb_h_gathered, tiles);
             }
             const uint32_t n = owner::width(args.column), first = owner::first_column(args.column);
-            const auto output = TensorAccessor(x_args, args.paired[0], moe_block_tiles::kBf16TileBytes);
+            constexpr auto y_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+            const auto output = TensorAccessor(y_args, args.y_address, moe_block_tiles::kBf16TileBytes);
             const auto address = get_read_ptr(out);
             for (uint32_t j = 0; j < owner::tile_rows * n; j += owner::output_batch) {
                 const auto end = std::min(j + owner::output_batch, owner::tile_rows * n);
@@ -728,11 +638,6 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                 }
             }
             cb_pop_front(cb_h_local, tiles);
-            if constexpr (paired_down) {
-                paired_row(args);
-                noc_async_atomic_barrier();
-                return;
-            }
             if (latent_pending) {
                 send_latent();
             }

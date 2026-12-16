@@ -151,7 +151,7 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
     const auto shapes = head_tensor_shapes(*attrs.model);
     const auto& model = *attrs.model;
     TT_FATAL(
-        args.w.tensor_spec() == model.weight_spec(model.weight_bank_pages()),
+        args.w.tensor_spec() == model.weight_spec(model.weight_bank_pages),
         "moe_head: shared weights do not match the planned DRAM layout. Reprepare the head weights.");
     TT_FATAL(args.down.has_value() == attrs.config.layout.separate_down, "moe_head: unexpected down weight layout");
     if (args.down) {
