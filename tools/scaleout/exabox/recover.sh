@@ -676,7 +676,8 @@ run_cross_host_port_down() {
             "${MPI_EXTRA_ARGS[@]}" \
             --host "$HOSTS" \
             --timeout "$CROSS_HOST_PORT_DOWN_TIMEOUT_S" \
-            ./build/tools/scaleout/run_cluster_validation \
+            --mca mpi_ft_enable 1 \
+            ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation \
             "${DESCRIPTOR_ARGS[@]}" \
             --cross-host-port-down
     else
@@ -684,10 +685,10 @@ run_cross_host_port_down() {
         _bin_cmd=$(printf '%q ' ./build/tools/scaleout/run_cluster_validation \
             "${DESCRIPTOR_ARGS[@]}" \
             --cross-host-port-down)
-        timeout --signal=TERM --kill-after=30s "$CROSS_HOST_PORT_DOWN_TIMEOUT_S" mpirun --host "$HOSTS" \
+        timeout --signal=TERM --kill-after=30s "$CROSS_HOST_PORT_DOWN_TIMEOUT_S" mpirun --host "$HOSTS" --mca mpi_ft_enable 1 \
             "${MPI_IF_ARGS[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
-            bash -c "set -o pipefail; h=\$(hostname); $_bin_cmd 2>&1 | while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done"
+            ./build/tools/scaleout/tt-run-rank -- bash -c "h=\$(hostname); exec $_bin_cmd > >(while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done) 2>&1"
     fi
 }
 
@@ -1221,17 +1222,18 @@ elif [[ "$SKIP_VALIDATION" == false ]]; then
                 "${DOCKER_ARG_FLAGS[@]}" \
                 "${MPI_EXTRA_ARGS[@]}" \
                 --host "$HOSTS" \
-                ./build/tools/scaleout/run_cluster_validation \
+                --mca mpi_ft_enable 1 \
+                ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation \
                 "${round_args[@]}"
         else
             # Bare [host] tag on the rank (only the rank knows its hostname); tag_stream
-            # adds the time. pipefail keeps run_cluster_validation's real exit code.
+            # adds the time. exec keeps the binary's exit code; tt-run-rank stops every rank when one fails.
             local _bin_cmd
             _bin_cmd=$(printf '%q ' ./build/tools/scaleout/run_cluster_validation "${round_args[@]}")
-            mpirun --host "$HOSTS" \
+            mpirun --host "$HOSTS" --mca mpi_ft_enable 1 \
                 "${MPI_IF_ARGS[@]}" \
                 "${MPI_EXTRA_ARGS[@]}" \
-                bash -c "set -o pipefail; h=\$(hostname); $_bin_cmd 2>&1 | while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done"
+                ./build/tools/scaleout/tt-run-rank -- bash -c "h=\$(hostname); exec $_bin_cmd > >(while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done) 2>&1"
         fi
     }
 

@@ -129,6 +129,15 @@ def resolve_canvas_size(aspect_width: float, aspect_height: float) -> tuple[int,
     return max(multiple, round(height / multiple) * multiple), max(multiple, round(width / multiple) * multiple)
 
 
+def align_num_frames(num_frames: int) -> int:
+    """Snap a frame count up to the next ``17n + 5`` the video VAE can encode."""
+    if num_frames < 1:
+        raise ValueError(f"num_frames must be positive, got {num_frames}")
+    while num_frames % MINIMAX_H3_FRAMES_PER_CHUNK != MINIMAX_H3_LATENTS_PER_CHUNK:
+        num_frames += 1
+    return num_frames
+
+
 def video_latent_num_frames(num_frames: int) -> int:
     """Latent frame count for an aligned ``17n + 5`` frame count, i.e. ``5n + 2``."""
     if num_frames % MINIMAX_H3_FRAMES_PER_CHUNK != MINIMAX_H3_LATENTS_PER_CHUNK:

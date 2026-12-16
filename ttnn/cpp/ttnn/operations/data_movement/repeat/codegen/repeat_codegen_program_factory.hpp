@@ -8,8 +8,7 @@
 #include <cstdint>
 #include <optional>
 
-#include <tt-metalium/program_descriptors.hpp>
-
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
@@ -19,11 +18,13 @@ inline constexpr uint32_t kRepeatBatch = 4;
 
 // Two batches: the writers wait for the next batch while the previous one is still in flight.
 inline constexpr uint32_t kRepeatCbDepth = 2 * kRepeatBatch;
+inline constexpr uint32_t kLastDimRmDoublingBatch = 8;
 
 struct RepeatRmCbPlan {
     uint32_t slot_bytes = 0;
     uint32_t batch = 0;
     uint32_t depth = 0;
+    bool doubling = false;
 };
 
 // When only one slot fits, the reader and writer take turns on it.
@@ -75,10 +76,11 @@ struct RepeatCodegenInputs {
 };
 
 // Sized to the L1 free now; the cache key and the factory must both call it after the output is allocated.
-std::optional<RepeatRmCbPlan> rm_cb_plan_for_call(const Tensor& input, const tt::tt_metal::TensorSpec& output_spec);
+std::optional<RepeatRmCbPlan> rm_cb_plan_for_call(
+    const Tensor& input, const tt::tt_metal::TensorSpec& output_spec, const RepeatCodegenParams& params);
 
 struct RepeatCodegenProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const RepeatCodegenParams& operation_attributes,
         const RepeatCodegenInputs& tensor_args,
         Tensor& tensor_return_value);

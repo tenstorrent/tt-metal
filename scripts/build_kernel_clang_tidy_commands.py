@@ -26,8 +26,8 @@ SFPI-GCC invocation is translated into an equivalent clang one:
 
   * compiler -> clang++ with --target=riscv32-unknown-elf -march=... -mabi=...
     (mapped from -mcpu=tt-wh / tt-bh / tt-wh-tensix / ...)
-  * SFPI-GCC-only flags dropped: -ftt-nttp -ftt-constinit -ftt-consteval
-    -ftt-no-dyninit, -mno-tt-fix-whbhebreak, --param=min-pagesize=0,
+  * SFPI-GCC-only flags dropped: -ftt-*, -fno-tt-*, -mtt-*, -mno-tt-*
+    --param=min-pagesize=0,
     -fno-tree-loop-distribute-patterns, every -flto* spelling, dep-file flags
     (-MMD/-MF)
   * -std=c++17 -> -std=c++20 (the dropped -ftt-nttp/-ftt-constinit/
@@ -40,6 +40,10 @@ SFPI-GCC invocation is translated into an equivalent clang one:
   * int32_t: riscv32 GCC/newlib define int32_t as `long`; clang's default is
     `int`. sfpi.h static_asserts int32_t == long (see the comment there about
     misconfigured analysis tools), so __INT32_TYPE__ et al are overridden.
+
+The RISC-V target map, ILP32 type overrides, and shared noise suppressions live
+in `tt_metal/jit_build/sfpi_clang_config.json` and are loaded by both this
+script and `scripts/generate_clangd_compile_commands.py`.
 
 No mock/stub SFPI headers are needed: SFPI >= 7.x ships an analysis-tool
 fallback (include/tensix_builtins.h detects a non-SFPI compiler, defines the
@@ -88,9 +92,6 @@ SFPI_GXX_RE = re.compile(r"riscv(32)?-tt-elf-g\+\+$")
 
 # Flags dropped verbatim (SFPI-GCC-only or irrelevant/harmful for parsing).
 DROP_EXACT = {
-    "--param=min-pagesize=0",
-    "-fno-tree-loop-distribute-patterns",
-    "-mno-tt-fix-whbhebreak",
     "-MMD",
     "-MD",
     "-MP",
@@ -100,6 +101,12 @@ DROP_EXACT = {
 # Flags dropped by prefix.
 DROP_PREFIX = (
     "-ftt-",  # SFPI-GCC extensions (-ftt-nttp, -ftt-constinit, ...)
+    "-fno-tt-",
+    "-mtt-",  # SFPI-GCC cpu-specific options
+    "-mno-tt-",
+    "-ftree-",  # all tree-related options
+    "-fno-tree-",
+    "--param=",  # compilation parameters
     "-fdump-",  # GCC dump flags (TT_METAL_JIT_ANALYTICS / build-map modes)
     # Every LTO spelling, matched by prefix so the build's choice can change without
     # breaking lint again. clang's -flto= accepts only thin|full, so GCC's job-count
@@ -110,36 +117,24 @@ DROP_PREFIX = (
 # Flags that consume the NEXT argv element and are dropped with it.
 DROP_WITH_ARG = {"-MF", "-o"}
 
+# Shared SFPI->Clang translation tables (also read by scripts/generate_clangd_compile_commands.py).
+_SFPI_CLANG_CONFIG_PATH = Path(__file__).resolve().parent.parent / "tt_metal" / "jit_build" / "sfpi_clang_config.json"
+with open(_SFPI_CLANG_CONFIG_PATH, encoding="utf-8") as _cfg_file:
+    _SFPI_CLANG_CONFIG = json.load(_cfg_file)
+
 # -mcpu=<tt cpu> -> (clang --target, -march, -mabi, sfpi libstdc++ multilib dir)
 MCPU_MAP = {
-    "tt-wh": ("riscv32-unknown-elf", "rv32im", "ilp32", "wh-ilp32"),
-    "tt-wh-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "wh-ilp32"),
-    "tt-bh": ("riscv32-unknown-elf", "rv32im", "ilp32", "bh-ilp32"),
-    "tt-bh-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "bh-ilp32"),
-    # Quasar, untested. Names as emitted by qa_hal.cpp, where DM is rv64.
-    "tt-qsr32-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "qsr32-ilp32"),
-    "tt-qsr64-rocc": ("riscv64-unknown-elf", "rv64im", "lp64", "qsr64-lp64"),
+    cpu: (info["target"], info["march"], info["mabi"], info["multilib"])
+    for cpu, info in _SFPI_CLANG_CONFIG["mcpu_map"].items()
 }
 
 # riscv32 GCC/newlib type-model overrides (int32_t is `long` there; sfpi.h
 # static_asserts this -- see the "analysis tools sometimes are misconfigured"
 # comment in sfpi.h).
-INT32_OVERRIDES = [
-    "-U__INT32_TYPE__",
-    "-D__INT32_TYPE__=long int",
-    "-U__UINT32_TYPE__",
-    "-D__UINT32_TYPE__=long unsigned int",
-    "-U__INT_LEAST32_TYPE__",
-    "-D__INT_LEAST32_TYPE__=long int",
-    "-U__UINT_LEAST32_TYPE__",
-    "-D__UINT_LEAST32_TYPE__=long unsigned int",
-]
+INT32_OVERRIDES = list(_SFPI_CLANG_CONFIG["ilp32_type_overrides"])
 
 # Diagnostics that are pure GCC/clang divergence noise for device code.
-NOISE_SUPPRESSIONS = [
-    "-Wno-unknown-attributes",  # rvtt_l1_ptr / rvtt_reg_ptr address-space attrs
-    "-Wno-missing-template-arg-list-after-template-kw",  # error-by-default in clang>=20, GCC accepts
-]
+NOISE_SUPPRESSIONS = list(_SFPI_CLANG_CONFIG["common_noise_suppressions"])
 
 # Matches the per-kernel JIT cache dir layout:
 #   <cache>/<key>/kernels/<kernel_name>/<hash>/<target>/
@@ -362,7 +357,15 @@ def dedupe_key(entry, mode):
 def find_clang_tidy(explicit):
     if explicit:
         return explicit
-    for name in ("clang-tidy-21", "clang-tidy-20", "clang-tidy-19", "clang-tidy-18", "clang-tidy-17", "clang-tidy"):
+    for name in (
+        "clang-tidy-23",
+        "clang-tidy-21",
+        "clang-tidy-20",
+        "clang-tidy-19",
+        "clang-tidy-18",
+        "clang-tidy-17",
+        "clang-tidy",
+    ):
         if shutil.which(name):
             return name
     return None

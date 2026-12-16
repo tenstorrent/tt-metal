@@ -5,16 +5,17 @@
 #pragma once
 
 /**
- * Rational P(x)/Q(x) evaluator for SFPU activations. Carries over the parity evaluator from the
- * Blackhole header of the same name; the other variants there have no Quasar users yet.
+ * Rational P(x)/Q(x) evaluator for SFPU activations, carried over from the Blackhole header of the
+ * same name.
  *
  * For an odd numerator and even denominator (erf, atanh, erfinv) both polynomials are evaluated in
  * the x^2 basis, halving the multiply-add count. The two Horner chains are independent, so their
  * SFPMADs interleave and hide pipeline latency.
  *
  * The interleaved (non-parity) evaluator, the segment unroller and the piecewise_rational_eval entry
- * point are the Blackhole ones, for the ported erf / erfc / digamma kernels; only the reciprocal is
- * spelled the Quasar way. The Blackhole range-reduction variants still have no Quasar users.
+ * point are the Blackhole ones; only the reciprocal is spelled the Quasar way. Digamma calls the
+ * interleaved evaluator directly, so the unroller and the entry point have no Quasar users, like the
+ * Blackhole range-reduction variants.
  */
 
 #include <array>

@@ -32,7 +32,7 @@ inline void calculate_sfpu_binary_bitwise(
     // single SFPAND/SFPOR/SFPXOR the raw path used (no constant materialization), while the loads,
     // store and dst walk are left to the compiler.
     constexpr sfpi::DataLayout layout =
-        (INSTRUCTION_MODE == InstrModLoadStore::LO16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
+        (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
     using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
 
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
@@ -52,9 +52,8 @@ inline void calculate_sfpu_binary_bitwise(
             result = a ^ b;
         }
 
-        // The store advances the destination by one SFPU row through ADDR_MOD_6 (dest += 2,
-        // what dst_reg++ does), programmed by eltwise_binary_sfpu_configure_addrmod for the
-        // bitwise SfpuTypes; it replaces the separate TTINCRWC per row.
+        // The store advances the destination by one SFPU row through ADDR_MOD_6 (dest += 2
+        // invariant, what dst_reg++ does); it replaces the separate TTINCRWC per row.
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>(ADDR_MOD_6) = result;
     }
 }

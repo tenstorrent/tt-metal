@@ -26,6 +26,10 @@ from ..fused_decode.union import ExpertDownUnion, ExpertGateUpUnion
 
 MOE = [("MOE_FUSED", "1")]
 EARLY_WSEM = 12  # the router releases gate|up / down on the union, the routing weights follow (this semaphore)
+# exact top-1 layers (GPT_OSS_DECODE_SPLIT_RANKS): predicted experts prefetched (an exact expert's parts are 1.55x a
+# rounded one's, so fewer fit the prefetch CBs; measured per round at 1K: 1 -> 0.04 ms, 2 -> 0.08 ms faster than none,
+# 3 no faster than none)
+SPLIT_PRED_P = 2
 PRED_P = 3  # predicted experts per layer prefetched during the boundary + router (the router keeps 8 per layer)
 
 
@@ -132,18 +136,41 @@ class MoEFused:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
 
-    def __call__(self, pending, router_ws, union, weights, gate_up_ws, act, down_ws, partial, layer=0):
+    def __call__(
+        self,
+        pending,
+        router_ws,
+        union,
+        weights,
+        gate_up_ws,
+        act,
+        down_ws,
+        partial,
+        layer=0,
+        transposed=False,
+        split=False,
+    ):
         """pending: the attn-site PendingBoundary (its partial sent by o_proj); runs the boundary, router, gate|up and
-        down and sends the down partial to the moe site. Sets pending.residual_out / pending.x."""
+        down and sends the down partial to the moe site. Sets pending.residual_out / pending.x. transposed: the expert
+        weights are transposed BFP4 tiles (the GPTQ-rounded decode streams, GPT_OSS_DECODE_SPLIT_NATIVE). split: the
+        exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS): gate_up_ws is the split stream, down_ws its balanced
+        split copy; as one-user decode, each row reads its top-1 expert's exact MXFP4 parts and its other experts'
+        GPTQ-rounded part: the router (MOE_EXACT_TOP1, kernels/router_topk.hpp union_ids_exact) gives an expert that
+        is one row's top-1 and another row's rank 2..4 an exact and a rounded union entry, each weighted for its own
+        rows; SPLIT_PRED_P experts are prefetched (the exact parts of the predictions the router flags as some row's
+        top-1, the rounded part of the others)."""
         # the router releases gate|up / down on the union, the softmax weights follow (semaphore EARLY_WSEM;
         # kernels/stream_linear_writer.cpp MOE_EARLY_UNION)
         MOE_ = MOE + [("MOE_WSEM", str(EARLY_WSEM))]
+        # (not W_FP32_FOLD: decode's FP32 fold of custom_mm's split accumulators, GPT_OSS_DECODE_SPLIT_NATIVE_FOLD, left
+        # the teacher-forced agreement with decode unchanged in the union kernels: every disagreement is a BF16 near-tie)
+        W_T = [("W_TRANSPOSED", "1")] if transposed else []
         b, mesh = self.boundary, self.mesh
         ctr = self.counters.buffer_address()
         rx, ry = self.router_noc.x, self.router_noc.y
         gd = _noc(mesh, self.G) + _noc(mesh, self.D)
         router_rt = [ctr, len(gd)] + [v for p in gd for v in (p.x, p.y)]
-        P = PRED_P
+        P = SPLIT_PRED_P if split else PRED_P
         pred_addr = self.pred.buffer_address() + 32 * layer
         pdef = [("MOE_PRED", str(P)), ("MOE_PRED_SEM", "4"), ("MOE_PRED_CB", "6")]
         router_rt += [pred_addr, 2 * (self.G.num_cores() + self.D.num_cores())]
@@ -153,7 +180,11 @@ class MoEFused:
             (union, weights),
             build_only=True,
             consumer_cores=self.R.merge(self.G),
-            extra_defines=MOE_ + self.split_defines + pdef + [("MOE_EARLY_UNION", "1")],
+            extra_defines=MOE_
+            + self.split_defines
+            + pdef
+            + [("MOE_EARLY_UNION", "1")]
+            + ([("MOE_EXACT_TOP1", "1")] if split else []),
             extra_writer_rt=router_rt,
         )
         x = pending.x
@@ -174,10 +205,11 @@ class MoEFused:
             weights,
             gate_up_ws,
             act,
-            extra_defines=MOE_ + pdef + _wait_n(b),
+            extra_defines=MOE_ + pdef + _wait_n(b) + W_T,
             extra_writer_rt=[ctr, rx, ry, pred_addr],
             extra_reader_rt=[rx, ry, pred_addr],
             pred_p=P,
+            split=split,
         )
         dprog, dio = self.down(
             act,
@@ -185,11 +217,12 @@ class MoEFused:
             weights,
             down_ws,
             partial,
-            extra_defines=MOE_ + pdef,
+            extra_defines=MOE_ + pdef + W_T,
             extra_writer_rt=[ctr, rx, ry, n_g, pred_addr],
             notify_args=[1, b.noc_xy[0], b.noc_xy[1], 2],
             extra_reader_rt=[rx, ry, pred_addr],
             pred_p=P,
+            split=split,
         )
         mesh_program = ttnn.MeshProgramDescriptor()
         for coord in b.coords:

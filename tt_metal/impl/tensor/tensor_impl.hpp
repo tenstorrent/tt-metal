@@ -4,17 +4,22 @@
 
 #pragma once
 
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/distributed_host_buffer.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/host_buffer.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/float8.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/data_formats/float8.hpp>
 
 #include <tt_stl/small_vector.hpp>
 #include <tt_stl/span.hpp>
 #include <vector>
+
+namespace tt::tt_metal {
+class HostTensor;
+class MeshTensor;
+}  // namespace tt::tt_metal
 
 namespace tt::tt_metal::tensor_impl {
 
@@ -35,11 +40,20 @@ struct LocalHostShard {
 struct LocalHostShards {
     ttsl::SmallVector<LocalHostShard> shards;
     size_t size_bytes = 0;
+    size_t max_shard_bytes = 0;
 };
 
 // Host presence does not imply destination ownership on a mesh shared by multiple processes.
 LocalHostShards select_local_host_shards(
     const DistributedHostBuffer& host_buffer, const distributed::MeshDevice& mesh_device);
+
+/// Throws unless `host_tensor` has the logical shape, dtype, page config and padded shape of `device_tensor`, which a
+/// write into the device tensor's buffer requires.
+void validate_host_tensor_matches(const HostTensor& host_tensor, const MeshTensor& device_tensor);
+
+/// Re-encodes `tensor` with `spec`, which has the same logical shape but other padding, such as the padding a memory
+/// config adds when the tensor is written to a device.
+HostTensor to_padding_of(const HostTensor& tensor, const TensorSpec& spec);
 
 // Converts logical data into physical data based on tensor spec
 // - Logical data: Flat container of row major data corresponding to some ND logical shape

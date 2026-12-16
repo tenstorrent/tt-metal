@@ -26,23 +26,25 @@
 #include <limits>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include "context/metal_env_accessor.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming_types.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <llrt/tt_cluster.hpp>
 
 #include "tt_metal/fabric/channel_trimming_export.hpp"
@@ -59,8 +61,10 @@ namespace tt::tt_fabric::fabric_router_tests {
 // ============================================================================
 // Type alias for the capture results struct used throughout these tests
 // ============================================================================
-using CaptureResults =
-    FabricDatapathUsageL1Results<true, builder_config::MAX_NUM_VCS, builder_config::num_max_sender_channels>;
+using CaptureResults = FabricDatapathUsageL1Results<
+    true,
+    builder_config::MAX_NUM_VCS,
+    builder_config::num_max_sender_channels_without_vc2_forwarding>;
 
 // ============================================================================
 // Helper: Result of reading capture data from a single ETH core
@@ -673,7 +677,7 @@ TEST_F(ChannelTrimming1DFixture, UnicastPacketSizeTracking) {
         }
 
         // Check each sender channel that has its bit set — packet size invariants
-        for (size_t ch = 0; ch < builder_config::num_max_sender_channels; ch++) {
+        for (size_t ch = 0; ch < builder_config::num_max_sender_channels_without_vc2_forwarding; ch++) {
             if (!(used_bitfield & (1u << ch))) {
                 continue;
             }
@@ -1377,6 +1381,13 @@ TEST(ChannelTrimmingFastPath, UsesSharedSpeedyEligibilityPredicate) {
     EXPECT_TRUE(vc0_speedy_path_enabled(4, true, info));
     info.terminal_or_source_only = false;
     EXPECT_FALSE(vc0_speedy_path_enabled(4, true, info));
+}
+
+TEST(ChannelTrimmingFastPath, Vc0TrimKeepsDeadlockAvoidanceWhereVc1Forwards) {
+    EXPECT_TRUE(deadlock_avoidance_after_trim(true, false, false));
+    EXPECT_FALSE(deadlock_avoidance_after_trim(true, true, false));  // VC0 trimmed, nothing else forwards
+    EXPECT_TRUE(deadlock_avoidance_after_trim(true, true, true));    // VC1 still forwards over the ring
+    EXPECT_FALSE(deadlock_avoidance_after_trim(false, false, true));
 }
 
 namespace {

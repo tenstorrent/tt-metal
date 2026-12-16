@@ -62,7 +62,7 @@ def test_quasar_conv2d_split_program_tilize_only(mesh_device):
         pytest.xfail(
             "WH conv_tilize_only wedges in fast_tilize_block (MATH MOVB2D / PACK PACR; genuine, asserts-on). "
             "Not sync-mode, not borrowed-output (fix #3 refuted), not compute-driving (== standalone tilize). "
-            "Suspect = im2col input act DFB / LLK fast_tilize DEST-recycle. WH-split is parity; parked."
+            "Suspect = im2col input act DFB / LLK fast_tilize DEST-recycle. WH-split is parity; parked. (#69465)"
         )
 
     # Stem-like tilize-path conv, shrunk to fit L1 on the emulator: 4x4 / s1 / p0, in=32 (K = 32*4*4 = 16

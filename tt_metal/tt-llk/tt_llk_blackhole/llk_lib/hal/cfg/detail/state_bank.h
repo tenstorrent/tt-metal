@@ -19,8 +19,7 @@ extern std::uint32_t cfg_state_id;
 namespace hal::cfg::detail
 {
 
-// This duplicates ckernel::get_cfg_pointer.
-// TODO(njokovic) issue #58443: Remove ckernel:: implementation when HAL is applied to all kernels.
+// TODO: #58443 Remove the duplicate ckernel::get_cfg_pointer.
 
 /**
  * @brief Return the state-CFG MMIO bank selected by the software state tracker.
@@ -30,8 +29,11 @@ namespace hal::cfg::detail
  */
 inline volatile std::uint32_t tt_reg_ptr* state_cfg_bank()
 {
-    const std::uint32_t bank_offset = (ckernel::cfg_state_id == 0) ? 0u : StateCfgWordCount;
-    return reinterpret_cast<volatile std::uint32_t tt_reg_ptr*>(TENSIX_CFG_BASE) + bank_offset;
+    if (ckernel::cfg_state_id == 0)
+    {
+        return reinterpret_cast<volatile std::uint32_t tt_reg_ptr*>(TENSIX_CFG_BASE);
+    }
+    return reinterpret_cast<volatile std::uint32_t tt_reg_ptr*>(TENSIX_CFG_BASE) + StateCfgWordCount;
 }
 
 } // namespace hal::cfg::detail

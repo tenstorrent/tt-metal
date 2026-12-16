@@ -19,8 +19,8 @@
 #include "ttnn/operations/experimental/quasar/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/matmul_device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/utilities/matmul_utilities.hpp"
+#include "ttnn/operations/matmul/device/utilities/activation_conflict.hpp"
 #include "ttnn/operations/experimental/quasar/reshape_view/reshape.hpp"
-#include "ttnn/operations/experimental/quasar/matmul/device/sparse/sparse_matmul_device_operation.hpp"
 
 namespace ttnn::operations::experimental::quasar::matmul {
 
@@ -121,20 +121,36 @@ static bool get_post_process_bias(
         const bool bias_is_batched = detail::is_input_batched(bias.value().logical_shape());
         return !bias_is_one_row || bias_is_batched || fp32_dest_acc_en;
     }
+    if (bias.has_value() && program_config.has_value() &&
+        std::holds_alternative<MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig>(program_config.value())) {
+        // The DRAM-sharded reader reads each bank's bias bytes contiguously, like the weights, so only a bias
+        // width-sharded over the same DRAM banks as the weights can be fused.
+        const auto& bias_mem_config = bias.value().memory_config();
+        const auto& b_mem_config = input_tensor_b_adjusted.memory_config();
+        const bool bias_sharded_like_b =
+            bias_mem_config.buffer_type() == tt::tt_metal::BufferType::DRAM &&
+            bias_mem_config.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED &&
+            bias_mem_config.shard_spec().has_value() && b_mem_config.shard_spec().has_value() &&
+            bias_mem_config.shard_spec()->grid == b_mem_config.shard_spec()->grid &&
+            bias_mem_config.shard_spec()->shape[1] == b_mem_config.shard_spec()->shape[1];
+        if (!bias_sharded_like_b) {
+            return true;
+        }
+    }
     if (bias.has_value()) {
-        // Quasar: the mcast_1d m2 factory wires FUSE_BIAS with the in1/bias DM reader carrying
+        // Quasar: the mcast_1d and DRAM-sharded m2 factories wire FUSE_BIAS with the in1/bias DM reader carrying
         // disable_dfb_implicit_sync_for_all (the bmm_large..._fused_bias TILE_COUNTERS fix), so the bias is fused
-        // into the 1D-mcast matmul when it is tile-aligned. Other configs add it after the op through the Quasar
+        // into those matmuls when it is tile-aligned. Other configs add it after the op through the Quasar
         // binary add, whose DFB factory broadcasts the bias row for bf16 operands of one dtype.
         if (input_tensor_a_adjusted.device()->arch() == tt::ARCH::QUASAR) {
             const auto& q_tile_shape = input_tensor_a_adjusted.tensor_spec().tile().get_tile_shape();
             const uint32_t q_tile_height = transpose_a ? q_tile_shape[1] : q_tile_shape[0];
             const bool bias_tile_aligned = bias.value().padded_shape()[-2] == q_tile_height;
-            const bool is_1d_mcast =
+            const bool fuses_bias =
                 program_config.has_value() &&
-                std::holds_alternative<MatmulMultiCoreReuseMultiCast1DProgramConfig>(program_config.value());
-            // fuse (post_process=false) for the wired 1D-mcast + tile-aligned bias; else post-process
-            return !(is_1d_mcast && bias_tile_aligned);
+                (std::holds_alternative<MatmulMultiCoreReuseMultiCast1DProgramConfig>(program_config.value()) ||
+                 std::holds_alternative<MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig>(program_config.value()));
+            return !(fuses_bias && bias_tile_aligned);
         }
         // Fused matmul+bias does not support batched weights; apply bias via add().
         if (detail::is_input_batched(input_tensor_b_adjusted.logical_shape())) {
@@ -189,6 +205,7 @@ static ttnn::Tensor bound_matmul(
     const std::optional<const ttnn::Tensor>& bias,
     ttnn::prim::qsr::MatmulParams& parameters,
     std::optional<ttnn::Tensor>& optional_output_tensor) {
+    ::ttnn::operations::matmul::utilities::resolve_activation_conflict(parameters);
     if (input_tensor_a.logical_shape().rank() == 0 || input_tensor_b.logical_shape().rank() == 0) [[unlikely]] {
         TT_THROW(
             "ttnn.matmul: Both arguments to matmul need to be at least 1D, but got shapes {} and {}",
@@ -268,6 +285,9 @@ static ttnn::Tensor bound_matmul(
         input_tensor_b_adjusted = ttnn::transpose(input_tensor_b, -1, -2, input_tensor_b.memory_config());
     }
 
+    // The output shape below is computed from the untransposed inputs, so it needs the caller's flags.
+    const bool transpose_a_requested = parameters.transpose_a;
+    const bool transpose_b_requested = parameters.transpose_b;
     // We need to change the transpose_a and transpose_b flags if we manually transposed
     // the input tensors
     if (needs_manual_transpose_a) {
@@ -286,6 +306,10 @@ static ttnn::Tensor bound_matmul(
         input_tensor_b_adjusted,
         parameters.transpose_a,
         get_fp32_dest_acc_en(matmul_struct.compute_kernel_config));
+    // The reuse factory has no fused bias, whether the config was given or auto-selected.
+    if (bias.has_value() && std::holds_alternative<MatmulMultiCoreReuseProgramConfig>(chosen_program_config)) {
+        post_process_bias = true;
+    }
 
     // Activations the op does not fuse run after it, in order: a unified config's when the bias is added after the op
     // (the kernels run it on the finished sum), then the caller's unless a user grid has the op fuse it into its auto
@@ -304,14 +328,24 @@ static ttnn::Tensor bound_matmul(
         parameters.user_fused_activation = std::nullopt;
     }
 
+    // A post-added bias can broadcast the matmul result up to the output's shape, so the matmul then writes its own.
+    std::optional<Tensor> matmul_output_tensor = optional_output_tensor;
+    if (post_process_bias && optional_output_tensor.has_value() &&
+        optional_output_tensor->logical_shape().volume() !=
+            utilities::compute_matmul_output_shape(
+                input_tensor_a_adjusted, input_tensor_b_adjusted, parameters.transpose_a, parameters.transpose_b)
+                .volume()) {
+        matmul_output_tensor = std::nullopt;
+    }
+
     auto attributes = ttnn::prim::qsr::create_matmul_attributes(
-        input_tensor_a_adjusted, input_tensor_b_adjusted, parameters, {optional_output_tensor});
+        input_tensor_a_adjusted, input_tensor_b_adjusted, parameters, {matmul_output_tensor});
 
     auto output_tensor = ttnn::prim::qsr::matmul(
                              input_tensor_a_adjusted,
                              input_tensor_b_adjusted,
                              post_process_bias ? std::nullopt : bias,
-                             optional_output_tensor,
+                             matmul_output_tensor,
                              attributes)
                              .at(0);
 
@@ -319,7 +353,7 @@ static ttnn::Tensor bound_matmul(
         output_tensor = ttnn::operations::experimental::quasar::reshape(
             output_tensor,
             utilities::compute_matmul_output_shape(
-                input_tensor_a, input_tensor_b, attributes.transpose_a, attributes.transpose_b));
+                input_tensor_a, input_tensor_b, transpose_a_requested, transpose_b_requested));
     }
 
     // Apply bias as post-processing if needed
@@ -345,7 +379,7 @@ static ttnn::Tensor bound_matmul(
     }
 
     const auto& matmul_shape = utilities::compute_matmul_output_shape(
-        input_tensor_a, input_tensor_b, attributes.transpose_a, attributes.transpose_b);
+        input_tensor_a, input_tensor_b, transpose_a_requested, transpose_b_requested);
 
     ttnn::Shape result_shape = (bias.has_value()) ? utilities::compute_matmul_with_bias_output_shape(
                                                         matmul_shape, bias.value().logical_shape())
@@ -386,7 +420,8 @@ Tensor matmul(
     const std::optional<const tt::tt_metal::Tile>& output_tile,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<const GlobalCircularBuffer>& global_cb,
-    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
+    const PrefetcherPipeList& prefetcher_pipes) {
     std::optional<CoreCoord> user_core_coord;
     if (core_grid.has_value()) {
         user_core_coord = CoreCoord(core_grid->x, core_grid->y);
@@ -411,7 +446,8 @@ Tensor matmul(
         transpose_b,
         output_tile,
         global_cb,
-        sub_device_id};
+        sub_device_id,
+        prefetcher_pipes};
 
     return bound_matmul(
         input_tensor_a,
@@ -436,7 +472,8 @@ Tensor linear(
     const std::optional<const tt::tt_metal::Tile>& output_tile,
     std::optional<ttnn::Tensor> optional_output_tensor,
     const std::optional<const GlobalCircularBuffer>& global_cb,
-    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
+    const PrefetcherPipeList& prefetcher_pipes) {
     std::optional<CoreCoord> user_core_coord;
     if (core_grid.has_value()) {
         user_core_coord = CoreCoord(core_grid->x, core_grid->y);
@@ -457,7 +494,8 @@ Tensor linear(
         transpose_b,
         output_tile,
         global_cb,
-        sub_device_id};
+        sub_device_id,
+        prefetcher_pipes};
     return bound_matmul(input_tensor_a, input_tensor_b, bias, matmul_params, optional_output_tensor);
 }
 
@@ -607,44 +645,6 @@ Tensor addmm(
     }
 
     return out_tensor;
-}
-
-Tensor sparse_matmul(
-    const Tensor& input_tensor_a,
-    const Tensor& input_tensor_b,
-    const Tensor& sparsity,
-    const MatmulProgramConfig& program_config,
-    const std::optional<uint32_t> nnz,
-    bool is_input_a_sparse,
-    bool is_input_b_sparse,
-    const std::optional<const MemoryConfig>& memory_config,
-    const std::optional<const DataType> dtype,
-    const std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    const std::optional<const CoreGrid> core_grid,
-    const std::optional<const tt::tt_metal::Tile>& output_tile,
-    const std::optional<Tensor>& optional_output_tensor,
-    const std::optional<const GlobalCircularBuffer>& global_cb,
-    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
-    std::optional<CoreCoord> user_core_coord =
-        core_grid.has_value() ? std::make_optional(CoreCoord(core_grid->x, core_grid->y)) : std::nullopt;
-
-    return ttnn::prim::qsr::sparse_matmul(
-               input_tensor_a,
-               input_tensor_b,
-               sparsity,
-               optional_output_tensor,
-               nnz,
-               is_input_a_sparse,
-               is_input_b_sparse,
-               memory_config,
-               dtype,
-               program_config,
-               compute_kernel_config,
-               user_core_coord,
-               output_tile,
-               global_cb,
-               sub_device_id)
-        .at(0);
 }
 
 }  // namespace ttnn::operations::experimental::quasar::matmul

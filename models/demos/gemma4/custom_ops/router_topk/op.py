@@ -51,8 +51,8 @@ class RouterTopk:
     @classmethod
     def supports(cls, num_experts: int, top_k: int, packed: bool = False, e_loc: int | None = None) -> bool:
         """Whether the router programs can take ``num_experts`` logits columns and a top-``top_k``: the expert
-        count is a tile multiple up to MAX_EXPERTS (the row tile's columns; the kernel ranks a row from a
-        ``uint32_t key[E]`` on its stack) and k <= 32; the PACKED form also needs 32-byte rows of 2k bf16 (k a
+        count is a tile multiple up to MAX_EXPERTS (the logits buffer holds E / 32 row tiles, and the packed form's
+        ids are exact in bf16 below 256) and k <= 32; the PACKED form also needs 32-byte rows of 2k bf16 (k a
         multiple of 8); the gathered form's local expert count ``e_loc`` (when given) is even and at most
         MAX_LOCAL_EXPERTS (the leader's 64-byte gather slots and staging rows). A model outside this (the CI's
         reduced-expert configurations) keeps the shared ttnn chain; callers decide with this, the programs assert."""
