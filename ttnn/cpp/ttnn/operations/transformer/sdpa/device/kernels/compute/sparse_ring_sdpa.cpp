@@ -32,6 +32,10 @@
 #pragma GCC optimize("Os")
 #elif defined(TRISC_MATH)
 #pragma GCC optimize("O2")
+#elif defined(ARCH_WORMHOLE) && defined(TRISC_PACK)
+// Wormhole: the 10 s production programs were 16 B over the kernel config buffer at O2. The pack thread builds for size
+// (its stack keeps ~140 B to spare); the unpack thread stays at O2, whose stack chain is shallower than at Os.
+#pragma GCC optimize("Os")
 #endif
 
 #define REDUCE_OP (PoolType::MAX)
@@ -336,7 +340,15 @@ ALWI bool last_active_ring_iter(uint32_t mask, uint32_t ring_iter) {
 // The plan records, static: the TRISC stacks hold only the step's frame.
 uint32_t plan_copy[kPlanInL1 ? 1 : resident_slots * kRec];
 // Per slot, its kept blocks of the current chunk (the step's row masks), and the slots whose state has seen no key.
+// Wormhole unpack / pack: in the thread's stack-scratch slice after the recipe's block-mask tables (local memory is
+// short, recipe_tail.hpp RecipeRingTables), bound at kernel start.
+#if defined(ARCH_WORMHOLE) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+static_assert(recipe::ring_tables_cb != 0, "the Wormhole sparse ring keeps its tables in the stack-scratch CB");
+static_assert(sizeof(RecipeRingTables) + resident_slots * sizeof(uint32_t) <= 2048, "one thread's scratch slice");
+uint32_t* slot_blocks;
+#else
 uint32_t slot_blocks[resident_slots];
+#endif
 uint32_t fresh_slots;
 
 // Steps the window of slots [w0, w1) of one head (the stacked chunk starts at slot s <= w0) with their kept blocks
@@ -406,6 +418,10 @@ __attribute__((optimize("Os"))) void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(q, k, qk);
     recipe_mm_init(q, k, true, 1, 1, 1);
+    recipe_ring_tables_bind();
+#if defined(ARCH_WORMHOLE) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+    slot_blocks = reinterpret_cast<uint32_t*>(recipe_ring_tables_l1 + 1);
+#endif
     // The reduce scaler and the column identity stay fronted for the whole kernel.
     CircularBuffer(identity_scale).wait_front(1);
     CircularBuffer(col_identity).wait_front(1);

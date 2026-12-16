@@ -123,7 +123,23 @@ static uint32_t recipe_mask_row0;
 // Block mask (recipe::ring_mask == 3): the valid columns (0-32) of each K tile of the current chunk, set by the
 // wrapper.
 constexpr uint32_t kRecipeRingBlockTableTiles = 64;
+#if defined(ARCH_WORMHOLE) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+// Wormhole: a TRISC has 2 KB of local memory, about 1 KB of it the firmware's CB table, and the sparse ring's unpack
+// and pack stack chains (kernel_main > step > fused chunk > LLK, ~530-630 B) do not fit beside these block-mask tables
+// (224 B). With recipe::ring_tables_cb the two threads keep them in their slices of that CB's L1 (bound at kernel start
+// by recipe_ring_tables_bind); other builds keep them in local memory, as on Blackhole.
+struct RecipeRingTables {
+    uint8_t tile_valid[kRecipeRingBlockTableTiles];
+    uint32_t row_blocks[32];
+    uint8_t psum_w[32];
+};
+static RecipeRingTables* recipe_ring_tables_l1;
+static uint8_t recipe_ring_tile_valid_ldm[kRecipeRingBlockTableTiles];
+#define recipe_ring_tile_valid \
+    (recipe::ring_tables_cb != 0 ? recipe_ring_tables_l1->tile_valid : recipe_ring_tile_valid_ldm)
+#else
 static uint8_t recipe_ring_tile_valid[kRecipeRingBlockTableTiles];
+#endif
 
 // Block mask rows (recipe::ring_block_tiles): per Q tile row of the chunk, its kept blocks (bit j: K tiles
 // [j * ring_block_tiles, (j + 1) * ring_block_tiles)), set by the wrapper; a row sees tile t's valid columns only if
@@ -131,7 +147,13 @@ static uint8_t recipe_ring_tile_valid[kRecipeRingBlockTableTiles];
 // are fully masked on the reduce path. Rows whose state has seen no key yet (recipe_ring_rows_fresh, bit per row:
 // the wrapper zeroed O and l and set the max to the masked value) take the reduce path within the fused chunk (a
 // redo), whose rescale by exp(scale (masked - m)) = 0 wipes the initial state.
+#if defined(ARCH_WORMHOLE) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+static uint32_t recipe_ring_row_blocks_ldm[32];
+#define recipe_ring_row_blocks \
+    (recipe::ring_tables_cb != 0 ? recipe_ring_tables_l1->row_blocks : recipe_ring_row_blocks_ldm)
+#else
 static uint32_t recipe_ring_row_blocks[32];
+#endif
 // K tiles per block (a nonzero divisor in builds without block mask rows).
 constexpr uint32_t kRecipeRingBlockDiv = recipe::ring_block_tiles != 0 ? recipe::ring_block_tiles : 1;
 static uint32_t recipe_ring_rows_fresh;
@@ -139,7 +161,27 @@ static uint32_t recipe_ring_rows_fresh;
 static uint32_t recipe_ring_skip_groups;
 static uint32_t recipe_ring_fresh_groups;
 // Per fused-chunk group, its started row-sum columns (the first computed QK piece's width; 0: none yet).
+#if defined(ARCH_WORMHOLE) && (defined(TRISC_UNPACK) || defined(TRISC_PACK))
+static uint8_t recipe_ring_psum_w_ldm[32];
+#define recipe_ring_psum_w (recipe::ring_tables_cb != 0 ? recipe_ring_tables_l1->psum_w : recipe_ring_psum_w_ldm)
+#else
 static uint8_t recipe_ring_psum_w[32];
+#endif
+// Binds the unpack and pack threads' block-mask tables (Wormhole sparse ring: their slices, 0 and 1, of
+// recipe::ring_tables_cb's L1); a no-op elsewhere. Called on every thread at kernel start, before any table is written:
+// get_tile_address pairs the unpack thread's mailbox writes with the math and pack threads' reads.
+ALWI void recipe_ring_tables_bind() {
+#if defined(ARCH_WORMHOLE)
+    if constexpr (recipe::ring_tables_cb != 0) {
+        [[maybe_unused]] const uint32_t base = ckernel::get_tile_address(recipe::ring_tables_cb, 0);
+#if defined(TRISC_UNPACK)
+        recipe_ring_tables_l1 = reinterpret_cast<RecipeRingTables*>(base);
+#elif defined(TRISC_PACK)
+        recipe_ring_tables_l1 = reinterpret_cast<RecipeRingTables*>(base + 2048);
+#endif
+    }
+#endif
+}
 // The fused chunk's K tiles are all full (no partial block tile): a subblock whose blocks a group keeps runs whole.
 static bool recipe_ring_full_tiles;
 // Ring kernels without block mask rows: the fused chunk's K tiles before the first one masked whole by key padding
