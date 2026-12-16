@@ -6,3 +6,4 @@ Next: when `FASTH3_BLX04_REASON=... bin/fasth3-blx04-last-resort` exits 0, run
   ttp detach t2005-chain --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t2005/job/chain2005.sh c1 p1:3:prime pf:1:prof:32
 Prime (FIFO 1, no CSV) compiles the profiled kernels into data/t2005/jit_prof, then the prof job (32 MiB, CSV at mesh close).
 Then: write split2005.py (CSV + prof json -> chip time per op group per clip), bucket table, ab-check/gap/reconcile lines; fold only if removable ops >= 0.05 s a clip.
+Update 12:56 PST: chain c1 launched (ttp detach t2005-chain, rc file state/runs/8067/t2005-chain.rc; chain log t2005-chain.log, data/t2005/chain-steps.log); it retries the blx04 gate every ~36 s. Kit committed d3b1d59161c0.
