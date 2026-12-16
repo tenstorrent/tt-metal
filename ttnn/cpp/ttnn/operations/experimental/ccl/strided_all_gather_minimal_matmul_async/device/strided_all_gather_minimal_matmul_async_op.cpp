@@ -27,9 +27,6 @@ void StridedAllGatherMinimalMatmulAsync::validate_on_program_cache_miss(
     TT_FATAL(
         tensor_args.fused_ternary_input_a.has_value() == tensor_args.fused_ternary_input_b.has_value(),
         "StridedAllGatherMinimalMatmulAsync fused addcmul requires both ternary inputs (a and b) or neither.");
-    // MinimalMatmulConfig::transpose_core_grid pins minimal_matmul's grid
-    // orientation; this op does not read it, so refuse it rather than silently
-    // run the other orientation.
     TT_FATAL(
         !(attributes.matmul_struct.config.has_value() &&
           attributes.matmul_struct.config->transpose_core_grid.has_value()),
