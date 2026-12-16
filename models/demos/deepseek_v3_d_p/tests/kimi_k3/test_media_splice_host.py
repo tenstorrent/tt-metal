@@ -17,8 +17,10 @@ import pytest
 import torch
 
 from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
+from models.demos.common.prefill.media.fetch import fetch_media, image_rows
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
@@ -27,8 +29,7 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
     assert_placeholder_positions,
     chip_major_positions,
 )
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice, fetch_media
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
 from models.experimental.kimi_k3_moonvit_v2.service import format as service_format
 
 PLACEHOLDER = PLACEHOLDER_TOKEN_ID
@@ -144,7 +145,9 @@ def test_media_manifest_holds_every_image_a_forward_can_carry(expect_error):
         raw = pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
         assert decode_media_refs(raw, forward_chunks, max_refs) == refs
         hidden = 8
-        _, rows_of, failed = fetch_media(StubEmbeddingReader(hidden), hidden, refs)
+        _, rows_of, failed = fetch_media(
+            StubEmbeddingReader(service_format, hidden), refs, image_rows(service_format, hidden)
+        )
         assert failed == {}
         plan = plan_media_splice(refs, chunks, rows_of, sp=sp, chunk_local=chunk // sp, by_position=True)
         assert int(plan.is_img.sum()) == forward_chunks * sum(image_tokens)
@@ -241,7 +244,7 @@ def test_4x4_device_test_setup_crosses_the_chunk_boundary():
 
 def test_stub_reader_matches_the_encoder_layout(expect_error):
     hidden = 16
-    reader = StubEmbeddingReader(hidden)
+    reader = StubEmbeddingReader(service_format, hidden)
     key = stub_media_key(4, 1)
     buf = reader.fetch(key)
     assert service_format.Header.read(buf).kind == "image"
@@ -259,18 +262,18 @@ def test_stub_reader_matches_the_encoder_layout(expect_error):
     with expect_error(StoreUnavailable, "closed"):
         reader.fetch(key)
 
-    fresh = StubEmbeddingReader(hidden)
+    fresh = StubEmbeddingReader(service_format, hidden)
     bad = bytearray(16 + hidden * 2)
     struct.pack_into("<B15x", bad, 0, 1)
     foreign = SimpleNamespace(fetch_batch=lambda reqs: [memoryview(bad)])
     with expect_error(ValueError, "unknown media kind"):
-        fetch_media(foreign, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
+        fetch_media(foreign, [MediaRef(0, 0, 1, b"k" * 32)], image_rows(service_format, hidden))
     # Every ref is checked against its value up front, not only the refs plan_media_splice asks for.
     with expect_error(ValueError, "stored value has 4 tokens"):
-        fetch_media(fresh, hidden, [MediaRef(0, 0, 4, key), MediaRef(1, 0, 8, key)])
+        fetch_media(fresh, [MediaRef(0, 0, 4, key), MediaRef(1, 0, 8, key)], image_rows(service_format, hidden))
     # Without a chunk failure sink, a key's error is raised.
     with expect_error(Missing, (b"k" * 32).hex()):
-        fetch_media(fresh, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
+        fetch_media(fresh, [MediaRef(0, 0, 1, b"k" * 32)], image_rows(service_format, hidden))
     # The stub's fetch_batch fails only the request it can't serve.
     zero_tokens = stub_media_key(0, 2)
     got = fresh.fetch_batch([FetchRequest(key), FetchRequest(zero_tokens), FetchRequest(b"k" * 32)])
@@ -424,7 +427,7 @@ def test_adapter_falls_back_to_the_stub_reader_then_refuses(monkeypatch, expect_
     monkeypatch.delenv("PREFILL_MEDIA_STORE_MASTER", raising=False)
     monkeypatch.setenv("PREFILL_MEDIA_STUB_EMBEDDINGS", "1")
     reader = KimiK3Adapter._open_media_reader(SimpleNamespace(hidden_size=64), _reader_params())
-    assert isinstance(reader, StubEmbeddingReader) and reader.hidden == 64
+    assert isinstance(reader, StubEmbeddingReader) and reader.hidden == 64 and reader.media_format is service_format
     monkeypatch.delenv("PREFILL_MEDIA_STUB_EMBEDDINGS")
     with expect_error(ValueError, "PREFILL_MEDIA_STORE_MASTER"):
         KimiK3Adapter._open_media_reader(SimpleNamespace(hidden_size=64), _reader_params())
@@ -539,7 +542,7 @@ def test_the_encoder_stub_encode_decodes_to_its_bf16_rows():
     key = b"k" * 32
     reader = SimpleNamespace(fetch_batch=lambda reqs: [memoryview(bytes(slot))])
     ref = MediaRef(0, 0, item.n_tokens, key)
-    rows = fetch_media(reader, hidden, [ref])[1](ref)
+    rows = fetch_media(reader, [ref], image_rows(service_format, hidden))[1](ref)
     assert rows.dtype == np.uint16 and rows.shape == (item.n_tokens, hidden)
     header = 16  # format.py: one kind byte, padded to 16 so the rows stay aligned
     expected = np.frombuffer(bytes(slot), np.uint16, offset=header).reshape(item.n_tokens, hidden)
@@ -747,7 +750,7 @@ def test_traced_runtime_stages_every_forward_and_hands_no_refs_on(monkeypatch, e
     runtime.model = SimpleNamespace(
         media_refs_hook=None, traced_media=Traced(), chunk_failure_sink=None, media_failures=Counter()
     )
-    runtime.media_embedding_reader = StubEmbeddingReader(8)
+    runtime.media_embedding_reader = StubEmbeddingReader(service_format, 8)
     runtime.config = SimpleNamespace(
         is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=2, num_users=2, max_seq_len=64
     )
@@ -1169,7 +1172,7 @@ def _not_image(hidden=8):
 
 def _reader(bad):
     """The stub reader, with bad[key] (an error or a stored value) in place of those keys' values."""
-    stub = StubEmbeddingReader(8)
+    stub = StubEmbeddingReader(service_format, 8)
     return SimpleNamespace(
         fetch_batch=lambda reqs: [bad[r.media_key] if r.media_key in bad else stub.fetch_batch([r])[0] for r in reqs]
     )
@@ -1274,3 +1277,264 @@ def test_the_layer_completion_sink_also_takes_chunk_failures():
     assert runtime._layer_completion_sink is sink and runtime.model.chunk_failure_sink is sink
     runtime.set_chunk_failure_sink(d2h_sink)
     assert runtime.model.chunk_failure_sink is d2h_sink
+
+
+# --- Per-chip splice through the transformer, on 4x4 and on SP=4 x TP=2. No device. -------------------
+#
+# The traced host tests above run TP=2 with SP on mesh axis 1, and they do not shard lookup or is_img.
+# These build the splice the way TtKimiK3Transformer does (eager _splice_media and traced
+# enable_traced_media) and read each chip's shard. SP=4 x TP=2 is here because a square mesh hides a
+# buffer sized by the TP count, or an SP count taken from the TP axis.
+
+
+_MESHES = ((4, 4), (4, 2))  # (SP, TP) on axes (SP_AXIS, TP_AXIS); SP stays 4, matching CHUNK_LOCAL above
+_HOST_HIDDEN = 16  # splits over both TP widths, and every column differs
+
+
+class _ShardMapper:
+    """What ShardTensor2dMesh returns: the shard dims and the mesh_shape the caller passed."""
+
+    def __init__(self, dims, mesh_shape):
+        self.dims, self.mesh_shape = tuple(dims), tuple(mesh_shape)
+
+
+class _MeshTensor:
+    """One tensor the way the mesh holds it: a shard per chip, plus the dims it was sharded with."""
+
+    def __init__(self, shards, topology, name=""):
+        self.shards, self.topology, self.name = shards, topology, name
+
+    def tensor_topology(self):
+        return self.topology
+
+    def update_tensor_topology(self, topology):
+        self.topology = topology
+
+
+def _shard_over_mesh(tensor, mesh_shape, dims):
+    """ShardTensor2dMesh: dims[axis] is the tensor dim split across mesh_shape[axis], or None to replicate."""
+    chips = {}
+    for coord in np.ndindex(*mesh_shape):
+        sl = [slice(None)] * tensor.ndim
+        for axis, dim in enumerate(dims):
+            if dim is None:
+                continue
+            n = mesh_shape[axis]
+            if tensor.shape[dim] % n:
+                raise RuntimeError(f"dim {dim} of {tuple(tensor.shape)} does not split over {n} on mesh axis {axis}")
+            step = tensor.shape[dim] // n
+            sl[dim] = slice(coord[axis] * step, (coord[axis] + 1) * step)
+        chips[coord] = tensor[tuple(sl)].contiguous().clone()
+    return chips
+
+
+def _install_mesh_ttnn(monkeypatch):
+    """ttnn's mesh calls, kept on host. Sharding uses the mesh_shape ShardTensor2dMesh was given, and
+    copy_host_to_device_tensor_regions snapshots the rows it is given."""
+    import ttnn
+
+    def shard_tensor_2d_mesh(mesh_device, dims, mesh_shape):
+        return _ShardMapper(dims, mesh_shape)
+
+    def from_torch(t, mesh_mapper, **kwargs):
+        shards = _shard_over_mesh(t, mesh_mapper.mesh_shape, mesh_mapper.dims)
+        return _MeshTensor(shards, mesh_mapper.dims)
+
+    def allocate(shape, dtype, layout, mesh_device, memory_config):
+        _, height, cols = shape
+        shards = {c: np.full((height, cols), 7, np.int16) for c in np.ndindex(*mesh_device.shape)}
+        return _MeshTensor(shards, None, "table")
+
+    def write_regions(table, regions):
+        for coord, offset, rows in regions:
+            chip = table.shards[coord]
+            row, rest = divmod(int(offset), chip.shape[1] * 2)
+            if rest or rows.shape[1] != chip.shape[1]:
+                raise AssertionError(f"region {coord} offset {offset} rows {rows.shape} chip {chip.shape}")
+            # Snapshot, the way copy_host_to_device_tensor_regions does: rows may be a view of the reader's buffer.
+            chip[row : row + len(rows)] = np.array(rows, copy=True).view(np.int16)
+
+    def copy(host, dst):
+        for coord, shard in host.shards.items():
+            got, want = tuple(shard.shape), tuple(dst.shards[coord].shape)
+            if got != want:
+                raise RuntimeError(f"{dst.name} on chip {coord}: host shard {got} != buffer {want}")
+            dst.shards[coord] = shard.clone()
+        dst.topology = "replaced"  # copy_host_to_device_tensor drops the declared topology
+
+    monkeypatch.setattr(ttnn, "ShardTensor2dMesh", shard_tensor_2d_mesh)
+    monkeypatch.setattr(ttnn, "from_torch", from_torch)
+    monkeypatch.setattr(ttnn, "Shape", list)
+    monkeypatch.setattr(ttnn, "MeshCoordinate", lambda *coord: coord)
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", allocate)
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor_regions", write_regions)
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", copy)
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: None)
+
+
+def _splice_model(monkeypatch, mesh, reader=None):
+    """A first-rank transformer whose _splice_media / enable_traced_media build the splice. ttnn stays on host."""
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3 import media_splice as media_splice_module
+
+    _install_mesh_ttnn(monkeypatch)
+    monkeypatch.setattr(media_splice_module, "splice_media", lambda emb, buffers: emb)
+    return _bare_transformer(
+        mesh_device=SimpleNamespace(shape=tuple(mesh)),
+        sp_axis=SP_AXIS,
+        tp_axis=TP_AXIS,
+        embed=SimpleNamespace(emb_dim=_HOST_HIDDEN),
+        media_embedding_reader=reader,
+        chunk_failure_sink=None,
+        media_failures=Counter(),
+        traced_media=None,
+    )
+
+
+def _image_rows(hidden):
+    """Distinct per key, row and column, so a swapped rank, a swapped TP slice or an off-by-one cannot match.
+
+    A stub key starts with the same four magic bytes; the token count and the index follow them."""
+
+    def rows_of(ref):
+        seed = int.from_bytes(ref.media_key[4:12], "little") % 10007
+        idx = np.arange(ref.num_tokens * hidden, dtype=np.int32)
+        return ((idx + seed) % 20000 + 1).astype(np.int16).reshape(ref.num_tokens, hidden)
+
+    return rows_of
+
+
+def _assert_mesh_shards(splice, mesh, chunks, refs, rows_of, text):
+    """Each chip's lookup, is_img and table columns, read on the production axes, against the rows the refs name.
+    ``text`` is the token embeddings in chip-major order, [sp, s_local, hidden]. ``mesh`` is (SP, TP)."""
+    import math
+
+    import ttnn
+
+    sp, tp = mesh
+    b = splice.buffers
+    s_local = len(chunks) * CHUNK_LOCAL
+    cols = _HOST_HIDDEN // tp
+    assert (splice.sp, splice.sp_axis, splice.tp_axis) == (sp, SP_AXIS, TP_AXIS)
+    assert tuple(splice.mesh_shape) == mesh and b.tp == tp
+    # by_position: lookup dim 0 and the is_img sequence dim are sharded on the SP axis.
+    lookup_dims, is_img_dims = [None, None], [None, None]
+    lookup_dims[SP_AXIS], is_img_dims[SP_AXIS] = 0, 2
+    assert tuple(b.lookup.topology) == tuple(lookup_dims), b.lookup.topology
+    assert tuple(b.is_img.topology) == tuple(is_img_dims), b.is_img.topology
+    chips = set(np.ndindex(*mesh))
+    assert set(b.lookup.shards) == chips and set(b.is_img.shards) == chips and set(b.table.shards) == chips
+    for shard in b.lookup.shards.values():
+        assert tuple(shard.shape) == (1, 1, s_local), tuple(shard.shape)
+    for shard in b.is_img.shards.values():
+        assert tuple(shard.shape) == (1, 1, s_local, 1), tuple(shard.shape)
+    table_h = next(iter(b.table.shards.values())).shape[0]
+    assert table_h == math.ceil((s_local + 1) / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+    for chip in b.table.shards.values():
+        assert not chip[0].any()  # row 0 is the zero row, on every chip
+
+    def chip_at(sp_row, tp_col):
+        coord = [0, 0]
+        coord[SP_AXIS], coord[TP_AXIS] = sp_row, tp_col
+        return tuple(coord)
+
+    positions = chip_major_positions(chunks, sp, CHUNK_LOCAL)
+    for r in range(sp):
+        parts = []
+        for t in range(tp):
+            lookup = b.lookup.shards[chip_at(r, t)].reshape(-1)
+            is_img = b.is_img.shards[chip_at(r, t)].reshape(-1)
+            table = b.table.shards[chip_at(r, t)]
+            out = np.empty((s_local, cols), np.int16)
+            for i in range(s_local):
+                out[i] = table[int(lookup[i])] if int(is_img[i]) else text[r, i, t * cols : (t + 1) * cols]
+            parts.append(out)
+        got = np.concatenate(parts, axis=1)
+        for i in range(s_local):
+            k, pos = i // CHUNK_LOCAL, int(positions[r, i])
+            c = chunks[k]
+            want = text[r, i]
+            if not c.is_empty:
+                for ref in refs:
+                    if ref.chunk_index == k and max(ref.start_pos, c.actual_start) <= pos < min(
+                        ref.end_pos, c.actual_end
+                    ):
+                        want = rows_of(ref)[pos - ref.start_pos]
+                        break
+            elif int(b.is_img.shards[chip_at(r, 0)].reshape(-1)[i]):
+                raise AssertionError(f"empty chunk {k} spliced at SP rank {r}")
+            np.testing.assert_array_equal(got[i], want, err_msg=f"SP rank {r} local {i} (chunk {k} pos {pos})")
+
+
+def _four_chunk_forward():
+    """Two chunks of slot 0 (an image crossing the boundary), slot 1 with its own image at overlapping positions,
+    and an empty chunk that must stay text."""
+    ch = SP * CHUNK_LOCAL
+    chunks = [
+        PrefillChunk(0, 0, ch),
+        PrefillChunk(0, ch, 2 * ch),
+        PrefillChunk(1, 0, ch),
+        PrefillChunk(9, 0, 0),
+    ]
+    span = stub_media_key(20, 1)
+    refs = [
+        MediaRef(0, 10, 26, stub_media_key(16, 0)),
+        MediaRef(0, 120, 140, span),
+        MediaRef(1, 120, 140, span),
+        MediaRef(2, 4, 12, stub_media_key(8, 3)),
+    ]
+    return chunks, refs
+
+
+@pytest.mark.parametrize("mesh", _MESHES, ids=["4x4", "sp4xtp2"])
+def test_transformer_splice_matches_each_chips_shard(monkeypatch, mesh):
+    """Eager _splice_media and traced enable_traced_media. The buffers cover every SP rank, lookup and is_img are
+    sharded on the SP axis, and each chip's columns are that chip's slice of the image row. A second, smaller eager
+    forward must not keep the first forward's image positions."""
+    chunks, refs = _four_chunk_forward()
+    rows_of = _image_rows(_HOST_HIDDEN)
+    s_local = len(chunks) * CHUNK_LOCAL
+    text = np.random.default_rng(0).integers(-20000, -1, (mesh[SP_AXIS], s_local, _HOST_HIDDEN)).astype(np.int16)
+    model = _splice_model(monkeypatch, mesh)
+    emb = SimpleNamespace(shape=(1, 1, s_local, _HOST_HIDDEN // mesh[TP_AXIS]))
+    assert model._splice_media(emb, chunks, refs, rows_of=rows_of) is emb
+    _assert_mesh_shards(model._media_splice, mesh, chunks, refs, rows_of, text)
+
+    # One image, eight tokens, on the same buffers: the other positions are text again.
+    small = [MediaRef(0, 30, 38, stub_media_key(8, 5))]
+    assert model._splice_media(emb, chunks, small, rows_of=rows_of) is emb
+    _assert_mesh_shards(model._media_splice, mesh, chunks, small, rows_of, text)
+    assert model._media_splice._s_local == s_local
+
+    model.enable_traced_media(mesh[SP_AXIS] * s_local)
+    model.traced_media.stage(chunks, refs, rows_of=rows_of)
+    _assert_mesh_shards(model.traced_media, mesh, chunks, refs, rows_of, text)
+
+
+def test_splice_media_places_the_decoded_stored_rows(monkeypatch):
+    """_splice_media reads the stored image through the reader and places those rows. Reversing the decoded rows, or
+    passing the wrong hidden to the fetch, leaves the wrong values in the table."""
+    mesh = (SP, 2)
+    hidden = _HOST_HIDDEN
+    n = 8
+    key = stub_media_key(n, 7)
+    original = (np.arange(n * hidden, dtype=np.uint16) + 11).reshape(n, hidden)
+    buf = bytearray(service_format.stored_nbytes(n, hidden))
+    view = memoryview(buf)
+    service_format.Header("image").write(view)
+    service_format.embeddings(view, hidden)[:] = original
+
+    def fetch_batch(reqs):
+        return [memoryview(buf)]
+
+    model = _splice_model(monkeypatch, mesh, reader=SimpleNamespace(fetch_batch=fetch_batch))
+    chunks = [PrefillChunk(0, 0, SP * CHUNK_LOCAL)]
+    ref = MediaRef(0, 8, 16, key)
+    s_local = CHUNK_LOCAL
+    text = np.random.default_rng(1).integers(-20000, -1, (mesh[SP_AXIS], s_local, hidden)).astype(np.int16)
+    emb = SimpleNamespace(shape=(1, 1, s_local, hidden // mesh[TP_AXIS]))
+    model._splice_media(emb, chunks, [ref])
+
+    def rows_of(ref):
+        return np.array(original, copy=True).view(np.int16)
+
+    _assert_mesh_shards(model._media_splice, mesh, chunks, [ref], rows_of, text)

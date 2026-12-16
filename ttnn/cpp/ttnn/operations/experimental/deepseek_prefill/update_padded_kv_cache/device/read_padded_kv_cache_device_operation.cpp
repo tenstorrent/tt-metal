@@ -234,9 +234,9 @@ tt::tt_metal::ProgramDescriptor Op::ProgramFactory::create_descriptor(
     kernel.core_ranges = all_cores;
     kernel.config = ReaderConfigDescriptor{};
     kernel.compile_time_args = {kRowsCbIndex, kReadMetaCbIndex, kReadBatchRows};
-    TensorAccessorArgs(cache.buffer()).append_to(kernel.compile_time_args);
-    TensorAccessorArgs(output.buffer()).append_to(kernel.compile_time_args);
-    TensorAccessorArgs(tensor_args.slot_idx.buffer()).append_to(kernel.compile_time_args);
+    TensorAccessorArgs(cache.mesh_tensor()).append_to(kernel.compile_time_args);
+    TensorAccessorArgs(output.mesh_tensor()).append_to(kernel.compile_time_args);
+    TensorAccessorArgs(tensor_args.slot_idx.mesh_tensor()).append_to(kernel.compile_time_args);
     kernel.emplace_common_runtime_args({
         linear_coord,
         linear_factor,
@@ -248,8 +248,8 @@ tt::tt_metal::ProgramDescriptor Op::ProgramFactory::create_descriptor(
                                                                // on device; patched on every cache hit
         tensor_args.kv_actual_global.mesh_buffer().address(),  // smuggled-rta-ok: as above
     });
-    kernel.emplace_common_runtime_args({cache.buffer()});
-    kernel.emplace_common_runtime_args({output.buffer()});
+    kernel.emplace_common_runtime_args({cache.mesh_tensor()});
+    kernel.emplace_common_runtime_args({output.mesh_tensor()});
     kernel.named_compile_time_args.emplace_back(
         "chip_table_offset", static_cast<uint32_t>(kernel.compile_time_args.size()));
     kernel.named_compile_time_args.emplace_back("chip_table_size", static_cast<uint32_t>(chip_table.size()));

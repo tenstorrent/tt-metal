@@ -31,10 +31,10 @@ from quasar.test_reduce_quasar import (
     reduce_is_reduce_to_one_modes,
     reduce_tile_dimensions,
 )
-from quasar.test_reduce_quasar import test_reduce_quasar as run_reduce_quasar
 from quasar.test_reduce_quasar import (
-    test_reduce_quasar_mxfp4_2x_gapool as run_reduce_quasar_mxfp4_2x_gapool,
+    test_reduce_mxfp4_2x_gapool_quasar as run_reduce_mxfp4_2x_gapool_quasar,
 )
+from quasar.test_reduce_quasar import test_reduce_quasar as run_reduce_quasar
 
 # Quasar has no Bfp8_b, so its extension is the shared pairs plus the MX smoke pair.
 REDUCE_PERF_FORMATS = (
@@ -92,7 +92,7 @@ def _run_reduce_quasar_perf(
     dest_acc=reduce_dest_acc_modes,
     reduce_dim=CORE_REDUCE_DIMS,
     pool_type=PERF_POOL_TYPES,
-    # Core formats keep both fidelities so they pair with WH/BH; init lowers Float16_b itself.
+    # Core formats keep every fidelity so they pair with WH/BH; init lowers Float16_b itself.
     math_fidelity=lambda formats, pool_type: perf_math_fidelities(
         pool_type,
         None if formats in CORE_FORMATS else get_valid_math_fidelities(formats),
@@ -136,7 +136,6 @@ def test_perf_reduce_quasar(
 @parametrize(
     **SCALAR_REPRESENTATIVE,
     tile_dimensions=CORE_TILE_DIMENSIONS,
-    is_reduce_to_one=[False],
     **PERF_MEASUREMENT,
 )
 def test_perf_reduce_scalar_quasar(
@@ -170,6 +169,7 @@ def test_perf_reduce_scalar_quasar(
 
 
 # HiFi4 past the Float16_b LoFi cap, as for the core rows, so these pair with WH/BH.
+# The reduce-to-one rows are Quasar only: the WH/BH block-length sweep runs False only.
 @pytest.mark.perf
 @pytest.mark.quasar
 @pytest.mark.nightly
@@ -177,7 +177,12 @@ def test_perf_reduce_scalar_quasar(
     **BLOCK_LENGTH_REPRESENTATIVE,
     math_fidelity=[MathFidelity.HiFi4],
     tile_dimensions=CORE_TILE_DIMENSIONS,
-    is_reduce_to_one=[False],
+    # Production reduce_helpers_compute.inl REDUCE_ROW folds Wt tiles into DEST tile 0 in one section.
+    is_reduce_to_one=lambda formats, reduce_dim, pool_type, tile_cnt: (
+        reduce_is_reduce_to_one_modes(formats, reduce_dim, pool_type)
+        if tile_cnt > 1
+        else [False]
+    ),
     tile_cnt=BLOCK_LENGTH_TILE_COUNTS,
     **PERF_MEASUREMENT,
 )
@@ -217,7 +222,7 @@ def test_perf_reduce_block_length_quasar(
 @pytest.mark.quasar
 @pytest.mark.skipif(
     is_4row_arch(),
-    reason="MxFp4_2x GAPOOL reduce is not implemented on the 4-row Quasar architecture",
+    reason="MxFp4_2x register formats do not exist on the 4-row Quasar variant (no FP4 packing in its source registers)",
 )
 @parametrize(
     register_format_hint=[DataFormat.MxFp4_2x_A, DataFormat.MxFp4_2x_B],
@@ -242,7 +247,7 @@ def test_perf_reduce_block_length_quasar(
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
-def test_perf_reduce_quasar_mxfp4_2x_gapool(
+def test_perf_reduce_mxfp4_2x_gapool_quasar(
     perf_report,
     register_format_hint,
     formats,
@@ -255,7 +260,7 @@ def test_perf_reduce_quasar_mxfp4_2x_gapool(
     loop_factor,
     is_perf,
 ):
-    run_reduce_quasar_mxfp4_2x_gapool(
+    run_reduce_mxfp4_2x_gapool_quasar(
         register_format_hint,
         formats,
         dest_acc,

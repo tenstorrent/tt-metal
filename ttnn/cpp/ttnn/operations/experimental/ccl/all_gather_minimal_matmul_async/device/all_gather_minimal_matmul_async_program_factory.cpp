@@ -242,25 +242,25 @@ static inline void append_accessors(
     const std::optional<const ttnn::Tensor>& ternary_b_tensor = std::nullopt,
     bool is_injector_core = false,
     const std::optional<const ttnn::Tensor>& fsdp_local_weight_tensor = std::nullopt) {
-    tt::tt_metal::TensorAccessorArgs(*main_tensor.buffer()).append_to(args);
+    tt::tt_metal::TensorAccessorArgs(main_tensor.mesh_tensor()).append_to(args);
     for (const auto& output_tensor : output_tensors) {
-        tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(args);
     }
     if (bias_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*bias_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(bias_tensor.value().mesh_tensor()).append_to(args);
     }
     if (is_injector_core) {
-        tt::tt_metal::TensorAccessorArgs(*ag_input_tensor.buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ag_input_tensor.mesh_tensor()).append_to(args);
     }
     if (fsdp_local_weight_tensor.has_value()) {
         // FSDP-sharded local weight (for in1 kernel reading its own K-slice from DRAM)
-        tt::tt_metal::TensorAccessorArgs(*fsdp_local_weight_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(fsdp_local_weight_tensor.value().mesh_tensor()).append_to(args);
     }
     if (ternary_a_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*ternary_a_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ternary_a_tensor.value().mesh_tensor()).append_to(args);
     }
     if (ternary_b_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*ternary_b_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ternary_b_tensor.value().mesh_tensor()).append_to(args);
     }
 }
 
@@ -2009,8 +2009,8 @@ AgmmGroupedNSplit agmm_grouped_n_split(
     uint32_t N_block_tiles,
     uint32_t in0_parallel_axis_cores,
     uint32_t in1_parallel_axis_cores) {
-    TT_FATAL(transpose_core_grid, "swiglu_last_chunk needs the transposed core grid (M > N or force_transpose)");
     TT_FATAL(!(fabric_2d || mcast || linear), "swiglu_last_chunk is proven on the 1D fabric Ring unicast path only");
+    TT_FATAL(transpose_core_grid, "swiglu_last_chunk needs the transposed core grid (M > N or force_transpose)");
     AgmmGroupedNSplit split;
     for (size_t c = 0; c + 1 < chunk_sizes.size(); c++) {
         TT_FATAL(

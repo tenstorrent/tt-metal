@@ -47,6 +47,8 @@ struct InterDomainMetadata {
     uint32_t completion_region_base = 0;
     uint32_t assigned_domain_credit_slot = 0;
     uint32_t flows_per_domain = 0;
+    uint32_t completion_core_x = 0;
+    uint32_t completion_core_y = 0;
 };
 
 // This host's inter-domain ports on the fabric `mesh_device` runs on.
