@@ -8897,6 +8897,39 @@ def test_capture_survives_a_device_opened_and_closed_inside_it(tmp_path, detaile
     assert report["graph"][0]["node_type"] == "capture_start" and report["graph"][-1]["node_type"] == "capture_end"
 
 
+def test_capture_survives_a_closed_device_collected_inside_it():
+    """A closed device whose program cache outlives it, freed by a garbage collection during a capture.
+
+    The root conftest's device fixture sets device.cache_entries_counter = CacheEntriesCounter(device), a reference
+    cycle, so the closed device's program cache is freed only by a later collection, which can run while a capture is
+    active. ttnn.add's program has circular buffers, so freeing it tracks their deallocation on a device the capture
+    hasn't seen, and the capture used to read that closed device's allocator and segfault.
+    """
+    from tests.tests_common.cache_entries_counter import CacheEntriesCounter
+
+    if ttnn.graph.is_graph_capture_active():
+        pytest.skip("graph reporting is already on for this run, so this capture would nest inside the fixture's")
+    gc_was_enabled = gc.isenabled()
+    gc.disable()  # keep the cycle alive until the capture is active
+    try:
+        device = ttnn.CreateDevice(0)
+        device.cache_entries_counter = CacheEntriesCounter(device)
+        a = ttnn.from_torch(torch.rand((32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+        b = ttnn.add(a, a)
+        del a, b
+        ttnn.close_device(device)
+        del device
+        ttnn.graph.begin_graph_capture()
+        try:
+            gc.collect()
+        finally:
+            ttnn.graph.end_graph_capture()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+    assert not ttnn.graph.is_graph_capture_active()
+
+
 # mesh_device depends on silicon_arch_name, which conftest only parametrizes for tests that name it at collection.
 @pytest.mark.usefixtures("silicon_arch_name")
 def test_multihost_graph_report(request):
