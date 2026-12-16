@@ -51,3 +51,10 @@ Write drive1981.py, run1981.sh, blx04-submit.sh, chain, read script; then, once 
 - Job B (v1t: p31 fast as served, p4 one pass 4; q7a: q4), then job A (base H3 full50: 50 steps, step cache off, no sparse attention; seed 44, then 42 if time), both blx04 broker, 600 s.
 - Outputs: /home/smarton/fasth3/data/t1981/out/<base|v1t|q7a>/audio-<arm>-s<seed>.npy (raw vocoder output), rows.jsonl; chain done marker /home/smarton/fasth3/data/t1981/chain.done; chain log chain-steps.log.
 - Next: `ttp detach t1981-chain --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t1981/job/chain1981.sh`; then read script + pair maker (pairs to /home/smarton/fasth3/private/audio-artifacts/model/), Whisper reads on yyz2-c31u02 (t1966 reader), ROWS note, obligation o1043 receipt, result.json.
+
+## 09:26 PST: chain running, read kit ready
+- Chain launched 09:16 PST as `ttp detach t1981-chain` (log tt-project/state/runs/7966/t1981-chain.log, rc file beside it); job B = broker job 095 submitted 09:24 PST; job A follows.
+- read1981.py + stage-read1981.sh (reads and pairs on yyz2-c31u02), final1981.sh (after the chain: reads the new clips, makes the pairs, copies them to /home/smarton/fasth3/private/audio-artifacts/model/).
+- Record read done (/home/smarton/fasth3/data/t1981/reads/rec/read.jsonl): ErosMax fast s42-44, one pass 4 s44 (task 1422, tree 74d30a3909cd), old 10Eros s44 (task 1315): LUFS -16.1..-18.0, peak -1.4..0.0 dBFS (1 clipped sample on fast s43), above 4 kHz -14.7..-15.5 dB, above 8 kHz -19.5..-22.1 dB, above 12 kHz -32.1..-34.4 dB against the 300-3400 Hz band, flatness 0.3-8 kHz 0.0010..0.0024, Whisper word error 0..0.043, mean word probability 0.977..0.986.
+- Cards (subagent read): base H3 README: 32 kHz stereo, shift 12 video / 3 audio, CFG-distilled, no step count or sampler given; ErosMax card (tt-project/t1422/CARD.md): Euler/simple 4-8 steps, two-pass LCM 8 + 3; old Eros: 8 steps Euler, shift 12/3 (t1315/NOTES.md:33); none says anything about sound quality.
+- Next: when the chain ends, `bash tt-project/t1981/final1981.sh`, read rows, ROWS note, obligation receipt, result.json.
