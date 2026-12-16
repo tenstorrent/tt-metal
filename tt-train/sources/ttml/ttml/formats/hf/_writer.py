@@ -477,6 +477,8 @@ def _write(
     written = _export_dtype(dtype, set())
     if not isinstance(spec, HfSpec):
         raise TypeError(f"spec must be an HfSpec, got {type(spec).__name__}")
+    if spec.check_export is not None:
+        spec.check_export()
     resolved_patch = chain_config_patchers(spec.patch_hf_config, patch_hf_config)
 
     rules = spec.rules
@@ -745,10 +747,13 @@ def export(
     infos = dcp.inspect_model(model, roles=("param", "buffer"))
     param_names = tuple(key for key, info in infos.items() if info.role == "param")
     resolved = resolve_spec(spec, param_names, model=model)
+    if resolved.check_export is not None:
+        resolved.check_export()
     written, _ = _validate_export(resolved.rules, infos, dtype, source="model", caller="export")
     ordered_spec = HfSpec(
         rules=_order_rules(resolved.rules),
         patch_hf_config=resolved.patch_hf_config,
+        check_export=resolved.check_export,
     )
     ordered_names = ordered_spec.ttml_names
     return _write(
@@ -791,12 +796,15 @@ def export_from_checkpoint(
     }
     param_names = tuple(key for key, entry in entries.items() if entry.role == "param")
     resolved = resolve_spec(spec, param_names)
+    if resolved.check_export is not None:
+        resolved.check_export()
     written, has_buffers = _validate_export(
         resolved.rules, entries, dtype, source="checkpoint", caller="export_from_checkpoint"
     )
     ordered_spec = HfSpec(
         rules=_order_rules(resolved.rules),
         patch_hf_config=resolved.patch_hf_config,
+        check_export=resolved.check_export,
     )
     ordered_names = ordered_spec.ttml_names
     iter_role = None if has_buffers else "param"

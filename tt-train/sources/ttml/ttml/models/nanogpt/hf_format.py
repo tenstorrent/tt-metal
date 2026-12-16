@@ -10,8 +10,8 @@ declarative :class:`~ttml.formats.Transpose`. The spec names base weights with `
 ``transformers`` v4 and v5; the loader also accepts unprefixed hub checkpoints (``h.0.attn.c_attn.weight``).
 
 Note: ``positional_embedding_type="fixed"`` models store a non-trainable sinusoidal tensor rather than a parameter or
-buffer, so ``wpe.weight`` is omitted from their rules and exported checkpoints (HF ``GPT2LMHeadModel`` has no fixed
-sinusoidal positional mode).
+buffer; loading a GPT-2 checkpoint ignores ``wpe.weight`` (reported in ``LoadResult.unused``), while exporting to HF
+GPT-2 format is refused because ``GPT2LMHeadModel`` has no fixed sinusoidal positional mode.
 """
 
 from __future__ import annotations
@@ -125,18 +125,26 @@ def _build_rules(
     return _build_rules_for_root(config, resolved_root, names, vocab_size=vocab_size)
 
 
+def _reject_fixed_pos_export() -> None:
+    raise ValueError(
+        "HF GPT2LMHeadModel has no fixed sinusoidal positional embedding mode; "
+        "cannot export NanoGPT with positional_embedding_type='fixed'"
+    )
+
+
 def patch_hf_config(config: NanoGPTConfig, hf_config: dict[str, Any]) -> None:
     """Keep a copied GPT-2 ``config.json`` consistent with the exported NanoGPT weights."""
     from ttml.formats.hf import sync_tie_word_embeddings
 
     pos_type = _validate_pos_type(config)
+    if pos_type == "fixed":
+        _reject_fixed_pos_export()
     # GPT-2 defaults tie_word_embeddings=True when omitted.
     sync_tie_word_embeddings(config.weight_tying == WeightTyingType.Enabled, hf_config, default=True)
-    if pos_type == "trainable":
-        if hf_config.get("n_positions", 1024) != config.block_size:
-            hf_config["n_positions"] = config.block_size
-        if "n_ctx" in hf_config and hf_config["n_ctx"] != config.block_size:
-            hf_config["n_ctx"] = config.block_size
+    if hf_config.get("n_positions", 1024) != config.block_size:
+        hf_config["n_positions"] = config.block_size
+    if "n_ctx" in hf_config and hf_config["n_ctx"] != config.block_size:
+        hf_config["n_ctx"] = config.block_size
     for key, value in (
         ("vocab_size", config.vocab_size),
         ("n_embd", config.n_embd),
@@ -216,6 +224,7 @@ def _build_hf_spec(
     from ttml.formats.hf import HfSpec
 
     wte_name = f"{_PREFIX}wte.weight"
+    pos_type = _validate_pos_type(config)
     return HfSpec(
         rules=_build_rules(config, parameter_names, root=root),
         patch_hf_config=partial(patch_hf_config, config),
@@ -224,6 +233,7 @@ def _build_hf_spec(
         aliases={"lm_head.weight": wte_name},
         tied_embeddings=(wte_name, "lm_head.weight"),
         prepare_load=partial(_prepare_load, config, root),
+        check_export=_reject_fixed_pos_export if pos_type == "fixed" else None,
     )
 
 

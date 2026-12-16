@@ -226,6 +226,20 @@ def test_apply_to_ttml_errors_stacked_middle_dim_and_write_preserves_existing_co
     )
     assert (out / "config.json").read_bytes() == sentinel
 
+    # HfSpec.check_export validates callability, stays hashable, and refuses export before creating out_dir.
+    with expect_error(TypeError, "HfSpec.check_export must be callable or None"):
+        HfSpec(rules=(w_rule,), check_export="not-callable")  # type: ignore[arg-type]
+
+    def _refuse() -> None:
+        raise ValueError("export refused by spec")
+
+    refused_spec = HfSpec(rules=(w_rule,), check_export=_refuse)
+    assert isinstance(hash(refused_spec), int)
+    refused_out = tmp_path / "refused_out"
+    with expect_error(ValueError, "export refused by spec"):
+        hf.write([("M/w", np.zeros((2, 4), np.float32))], refused_spec, refused_out, dtype=np.float32)
+    assert not refused_out.exists()
+
 
 def test_export_dtype_buffer_only_and_widening_rules(expect_error):
     bf16 = np.dtype(ml_dtypes.bfloat16)

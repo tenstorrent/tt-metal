@@ -125,6 +125,8 @@ class HfSpec(FormatSpec):
     tied_embeddings: tuple[str, str] | None = None
     # Called before FSDP reshard with (checkpoint, param_names, spec); ``param_names`` holds ``role == "param"`` names.
     prepare_load: Callable[[HfCheckpoint, AbstractSet[str], HfSpec], HfLoadPlan | None] | None = None
+    # Called before reading parameters or writing files during export; raise to refuse HF-incompatible configs.
+    check_export: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -165,6 +167,8 @@ class HfSpec(FormatSpec):
             object.__setattr__(self, "tied_embeddings", (embed_key, head_key))
         if self.prepare_load is not None and not callable(self.prepare_load):
             raise TypeError(f"HfSpec.prepare_load must be callable or None, got {type(self.prepare_load).__name__}")
+        if self.check_export is not None and not callable(self.check_export):
+            raise TypeError(f"HfSpec.check_export must be callable or None, got {type(self.check_export).__name__}")
 
     def __hash__(self) -> int:
         return hash(
@@ -176,6 +180,7 @@ class HfSpec(FormatSpec):
                 self.ignored_key_suffixes,
                 self.tied_embeddings,
                 self.prepare_load,
+                self.check_export,
             )
         )
 
