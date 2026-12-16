@@ -13,11 +13,31 @@
 #define MALFORMED 0
 #endif
 
-// To each destination in turn over one connection, its own data, by the route to the target chip:
-//   0: the cable's own connection, on the exit chip
-//   1: a router's on the exit chip's mesh, to the exit chip and out the cable (its direction bit)
+// The exit toward `domain` in this core's exit table, looked up once per request: the entry's exit word, counted as
+// accepted, or 0 when no entry holds an open exit for that domain, counted as rejected. The cache is invalidated
+// first, so an entry the host changed is seen. The host stores an entry's domain before a nonzero exit, in one
+// 16-byte line, so a nonzero exit read here belongs to the domain read after it.
+uint32_t request_exit(volatile tt_l1_ptr tt::tt_fabric::InterDomainExitTable* table, uint32_t domain) {
+    invalidate_l1_cache();
+    for (uint32_t e = 0; e < tt::tt_fabric::INTER_DOMAIN_EXIT_ENTRIES; e++) {
+        const uint32_t exit = table->entries[e].exit;
+        if (tt::tt_fabric::inter_domain_exit_open(exit) && table->entries[e].domain_id == domain) {
+            table->accepted = table->accepted + 1;
+            return exit;
+        }
+    }
+    table->rejected = table->rejected + 1;
+    return 0;
+}
+
+// To each destination in turn over one connection, its own data, by the route to the exit its exit table holds for
+// `dst_domain`, or in mode 3 to the destination itself; at the first destination the table rejects, it sends nothing
+// more. The route by mode:
+//   0: the cable's own connection, on the exit chip; the table decides only whether a request is sent
+//   1: a router's on the exit chip's mesh, to the exit chip and out the cable (the exit's action)
 //   2: a router's toward the exit chip's mesh, which routes the rest by the packet's domain exit
-//   3: a unicast inside one domain, with the final destination as the target and no cable override
+//   3: a unicast inside one domain, with the final destination as the target and no cable override; no exit table
+//      lookup
 // Test hooks, each off at address 0: after each data packet it publishes, the run's count of them into `progress`;
 // a hold before each request but the first and before the close.
 void kernel_main() {
@@ -27,26 +47,13 @@ void kernel_main() {
     const uint32_t num_packets = get_arg_val<uint32_t>(i++);
     const uint32_t packet_size = get_arg_val<uint32_t>(i++);
     const uint32_t route = get_arg_val<uint32_t>(i++);
-    const uint32_t exit_chip = get_arg_val<uint32_t>(i++);
-    const uint32_t exit_mesh = get_arg_val<uint32_t>(i++);
-    const uint32_t out_cable = get_arg_val<uint32_t>(i++);  // the cable's direction bit on the exit chip
+    auto* table = reinterpret_cast<volatile tt_l1_ptr tt::tt_fabric::InterDomainExitTable*>(get_arg_val<uint32_t>(i++));
+    const uint32_t dst_domain = get_arg_val<uint32_t>(i++);
     auto* progress = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
     auto* hold = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(header_addr);
     for (uint32_t w = 0; w < sizeof(PACKET_HEADER_TYPE) / sizeof(uint32_t); w++) {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header_addr)[w] = 0;
-    }
-    if (route != 0) {
-        fabric_set_unicast_route(header, exit_chip, exit_mesh);
-    }
-    if (route == 1) {
-        for (uint32_t b = 0; b < sizeof(header->route_buffer); b++) {
-            if (header->route_buffer[b] & Routing2DCodec::ACTION_LOCAL_DELIVER) {
-                header->route_buffer[b] = out_cable;
-            }
-        }
-    } else if (route == 2) {
-        header->routing_fields.value = exit_mesh | (exit_chip << 16) | (out_cable << 24);
     }
     const uint32_t num_dsts = get_arg_val<uint32_t>(i++);
     const size_t dsts = i;
@@ -62,6 +69,29 @@ void kernel_main() {
             noc_semaphore_wait_min(&hold[1], holds);
         }
         const size_t a = dsts + d * 5;
+        if (route == 3) {
+            fabric_set_unicast_route(header, get_arg_val<uint32_t>(a + 4), get_arg_val<uint32_t>(a + 3));
+        } else {
+            const uint32_t exit = request_exit(table, dst_domain);
+            if (exit == 0) {
+                break;
+            }
+            const uint32_t exit_mesh = exit & 0xFFFF;
+            const uint32_t exit_chip = (exit >> 16) & 0xFF;
+            const uint32_t out_cable = exit >> 24;  // the cable's direction bit on the exit chip
+            if (route != 0) {
+                fabric_set_unicast_route(header, exit_chip, exit_mesh);
+            }
+            if (route == 1) {
+                for (uint32_t b = 0; b < sizeof(header->route_buffer); b++) {
+                    if (header->route_buffer[b] & Routing2DCodec::ACTION_LOCAL_DELIVER) {
+                        header->route_buffer[b] = out_cable;
+                    }
+                }
+            } else if (route == 2) {
+                header->routing_fields.value = exit;
+            }
+        }
         const uint32_t dst_x = get_arg_val<uint32_t>(a);
         const uint32_t dst_y = get_arg_val<uint32_t>(a + 1);
         const uint32_t dst_addr = get_arg_val<uint32_t>(a + 2);

@@ -118,6 +118,7 @@ domain (default 2).
 | --- | --- |
 | `CleanupAfterReceiverStall` | Forwarded sends finish while the peer routers are paused. The healthy side needs at least two chips. |
 | `WorkerKeepsItsConnection` | A worker held open across a link reset sends again after reconnect. |
+| `RequestsStopAtTheGate` | Stopping an exit lets the accepted request finish and rejects the next request. Reopening restores delivery. |
 
 ### Environment
 
