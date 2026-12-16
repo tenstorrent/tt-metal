@@ -544,3 +544,28 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
   /home/smarton/fasth3/data/exabox/) with each entry's own undo, then `ttp machines change close <id>`.
 - Local marks left as they are: tt-project/t1516/state/bad.bh-glx-120-b04u08 and bad.bh-glx-120-b05u08 (b05u08 is
   Quad's to repair; a passing pre-check of ours clears its mark).
+
+## Run 7972 (task 1697, 12-16 09:07-09:20 PST): ledger settled after the coordinator's keep decision
+
+- Decision (04:35 EST 12-10): the exabox lane keeps its tree. Renewed with `ttp machines change edit <id> --expires 7d`:
+  7943, 8180 (tree, t1451 folder, 119 G) and 8867 (b03u08's .fit); each now ends 2026-12-23 09:13 PST.
+- Run folders: six had no fetched copy, against the line above ("all fetched"): the five b05u08 pre-check runs of 12-08
+  (8226, 8228-8231) and stage-check-b04u08-1209T020909 (8410). Fetched first with `submit.sh fetch` (9-12 files each).
+  Then every file of the 12 run folders on exabox was set beside its local copy (name and size): equal, except per
+  stage run a build cache under home/ (54 KB, left out by fetch) and, in stage-a09u20-1208T015537 and
+  stage-b03u08-1210T085607, the two raw clips srv/*.yuv (376,233,984 B each, over fetch's 300 MB limit). Their sha256
+  (parts/clips.sha256, fetched) equals blx04's twins /home/smarton/fasth3/data/t1422/out/srv/<clip>.yuv (match.md).
+- Undo: 8078's own undo (two `submit.sh cancel`: nothing to stop, both runs RUN_RC=0, jobs ended), then one call under
+  `ttp lock exabox` removed the 12 run folders (each checked: plain folder, owner smarton, driver dead, run.rc there),
+  3.0 G in all. 8078's undo does not remove its two a09u20 folders; removed with the rest, as the decision drops the
+  run folders. After it: t1451, trees/t1451, jit/t1451 and nodes/bh-glx-120-b03u08.fit exist. Closed: 8078, 8226,
+  8228, 8229, 8230, 8231, 8410, 8440, 8442, 8866, 8868.
+- 8875 (b03u08's .ok): the file is not on exabox (nodes/ has only bh-glx-120-b03u08.fit and .txt) and was never
+  written: wait1516.sh line 86 adds the ledger entry on RUN_RC=0 but writes no mark, and the lane's stage job does not
+  either (only tt-project/t800/stage.sh writes .ok; task 1451 wrote a09u20's by hand). Closed 8875 with that reason
+  instead of renewing it; no mark written (not part of this task). So `auto` does not take b03u08 yet: fh-submit.sh
+  answers "staged: not cleared yet". To clear it, on the evidence of job 269553 (rc 0) and match.md:
+  `echo '<UTC stamp> cleared by t1516 run stage-b03u08-1210T085607 (job 269553): rc 0, both smoke clips byte-equal to blx04' > /data/smarton/fasth3/nodes/bh-glx-120-b03u08.ok`
+  plus its line in alloc.log and a ledger entry (undo: rm -f of the mark).
+- Seen, not changed: `submit.sh nodes` at 09:14 PST counted 6 pending jobs of the shared account (other projects') as
+  "our jobs ... on 6 node(s) (limit 4 nodes)". Nothing of FastH3's is queued or running on exabox.
