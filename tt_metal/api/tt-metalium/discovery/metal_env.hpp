@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/discovery/metal_device_properties.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
@@ -69,6 +70,9 @@ public:
 
     /// @return Number of available devices in this environment.
     uint32_t get_num_available_devices() const;
+
+    /// @return The cluster type of this environment.
+    ClusterType get_cluster_type() const;
 
     /// @return Hardware properties of the devices in this environment. The returned object is a non-owning view
     /// and is valid only while this MetalEnv is alive.

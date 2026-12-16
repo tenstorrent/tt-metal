@@ -35,9 +35,10 @@ class DispatchCoreConfig(_DispatchCoreConfig):
         type: Optional[DispatchCoreType] = None,
         axis: Optional[DispatchCoreAxis] = None,
         fabric_tensix_config=None,
+        env=None,
     ):
         resolved_config = ttnn._ttnn.device.create_dispatch_core_config(
-            type=type, axis=axis, fabric_tensix_config=fabric_tensix_config
+            type=type, axis=axis, fabric_tensix_config=fabric_tensix_config, env=env
         )
         super().__init__(resolved_config.type, resolved_config.axis)
 

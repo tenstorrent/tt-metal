@@ -15,8 +15,7 @@ namespace device {
 
 namespace {
 
-tt::tt_metal::DispatchCoreType cluster_aware_dispatch_core_type() {
-    const auto cluster_type = tt::tt_metal::GetClusterType();
+tt::tt_metal::DispatchCoreType cluster_aware_dispatch_core_type(tt::tt_metal::ClusterType cluster_type) {
     if (cluster_type == tt::tt_metal::ClusterType::N300 || cluster_type == tt::tt_metal::ClusterType::T3K ||
         cluster_type == tt::tt_metal::ClusterType::N300_2x2) {
         return tt::tt_metal::DispatchCoreType::ETH;
@@ -24,15 +23,16 @@ tt::tt_metal::DispatchCoreType cluster_aware_dispatch_core_type() {
     return tt::tt_metal::DispatchCoreType::WORKER;
 }
 
-tt::tt_metal::DispatchCoreAxis default_dispatch_core_axis(tt::tt_fabric::FabricTensixConfig fabric_tensix_config) {
-    if (tt::tt_metal::hal::get_arch() == tt::ARCH::BLACKHOLE &&
-        fabric_tensix_config != tt::tt_fabric::FabricTensixConfig::MUX) {
+tt::tt_metal::DispatchCoreAxis default_dispatch_core_axis(
+    tt::ARCH arch, tt::tt_fabric::FabricTensixConfig fabric_tensix_config) {
+    if (arch == tt::ARCH::BLACKHOLE && fabric_tensix_config != tt::tt_fabric::FabricTensixConfig::MUX) {
         return tt::tt_metal::DispatchCoreAxis::COL;
     }
     return tt::tt_metal::DispatchCoreAxis::ROW;
 }
 
 void validate_dispatch_core_config(
+    tt::ARCH arch,
     std::optional<tt::tt_metal::DispatchCoreType> type,
     std::optional<tt::tt_metal::DispatchCoreAxis> axis,
     tt::tt_fabric::FabricTensixConfig fabric_tensix_config) {
@@ -41,11 +41,27 @@ void validate_dispatch_core_config(
         TT_THROW("COL axis is not supported for ETH dispatch core type");
     }
 
-    if (axis.has_value() && axis.value() == tt::tt_metal::DispatchCoreAxis::ROW &&
-        tt::tt_metal::hal::get_arch() == tt::ARCH::BLACKHOLE &&
+    if (axis.has_value() && axis.value() == tt::tt_metal::DispatchCoreAxis::ROW && arch == tt::ARCH::BLACKHOLE &&
         fabric_tensix_config != tt::tt_fabric::FabricTensixConfig::MUX) {
         TT_THROW("ROW dispatch core axis is not supported for blackhole arch unless fabric tensix MUX is enabled");
     }
+}
+
+tt::tt_metal::DispatchCoreConfig resolve_cluster_aware_dispatch_config(
+    tt::ARCH arch,
+    tt::tt_metal::ClusterType cluster_type,
+    std::optional<tt::tt_metal::DispatchCoreType> type,
+    std::optional<tt::tt_metal::DispatchCoreAxis> axis,
+    tt::tt_fabric::FabricTensixConfig fabric_tensix_config) {
+    validate_dispatch_core_config(arch, type, axis, fabric_tensix_config);
+
+    const auto resolved_axis = axis.value_or(default_dispatch_core_axis(arch, fabric_tensix_config));
+    // When the type is not specified, the default depends on the axis: COL is only supported on WORKER
+    // dispatch cores, so it must not fall back to the cluster-aware (potentially ETH) default type.
+    const auto resolved_type = type.value_or(
+        resolved_axis == tt::tt_metal::DispatchCoreAxis::COL ? tt::tt_metal::DispatchCoreType::WORKER
+                                                             : cluster_aware_dispatch_core_type(cluster_type));
+    return tt::tt_metal::DispatchCoreConfig(resolved_type, resolved_axis);
 }
 
 }  // namespace
@@ -54,15 +70,19 @@ tt::tt_metal::DispatchCoreConfig create_cluster_aware_dispatch_config(
     std::optional<tt::tt_metal::DispatchCoreType> type,
     std::optional<tt::tt_metal::DispatchCoreAxis> axis,
     tt::tt_fabric::FabricTensixConfig fabric_tensix_config) {
-    validate_dispatch_core_config(type, axis, fabric_tensix_config);
+    const auto arch = tt::tt_metal::hal::get_arch();
+    const auto cluster_type = type.has_value() ? tt::tt_metal::ClusterType::INVALID : tt::tt_metal::GetClusterType();
+    return resolve_cluster_aware_dispatch_config(arch, cluster_type, type, axis, fabric_tensix_config);
+}
 
-    const auto resolved_axis = axis.value_or(default_dispatch_core_axis(fabric_tensix_config));
-    // When the type is not specified, the default depends on the axis: COL is only supported on WORKER
-    // dispatch cores, so it must not fall back to the cluster-aware (potentially ETH) default type.
-    const auto resolved_type = type.value_or(
-        resolved_axis == tt::tt_metal::DispatchCoreAxis::COL ? tt::tt_metal::DispatchCoreType::WORKER
-                                                             : cluster_aware_dispatch_core_type());
-    return tt::tt_metal::DispatchCoreConfig(resolved_type, resolved_axis);
+tt::tt_metal::DispatchCoreConfig create_cluster_aware_dispatch_config(
+    const tt::tt_metal::MetalEnv& env,
+    std::optional<tt::tt_metal::DispatchCoreType> type,
+    std::optional<tt::tt_metal::DispatchCoreAxis> axis,
+    tt::tt_fabric::FabricTensixConfig fabric_tensix_config) {
+    const auto arch = env.get_device_properties().arch();
+    const auto cluster_type = type.has_value() ? tt::tt_metal::ClusterType::INVALID : env.get_cluster_type();
+    return resolve_cluster_aware_dispatch_config(arch, cluster_type, type, axis, fabric_tensix_config);
 }
 
 std::shared_ptr<MeshDevice> open_mesh_device(

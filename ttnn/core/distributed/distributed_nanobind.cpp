@@ -333,15 +333,33 @@ void py_module(nb::module_& mod) {
             &MeshDevice::create_submesh,
             nb::arg("submesh_shape"),
             nb::arg("offset") = nb::none(),
-            nb::keep_alive<1, 0>())  // Keep MeshDevice alive as long as SubmeshDevice is alive
+            nb::keep_alive<0, 1>())  // Keep parent MeshDevice (and its MetalEnv) alive as long as SubmeshDevice is
+                                     // alive
         .def(
             "create_submeshes",
-            &MeshDevice::create_submeshes,
-            nb::arg("submesh_shape"),
-            nb::keep_alive<1, 0>())  // Keep MeshDevice alive as long as SubmeshDevices are alive
+            [](nb::object self_obj, const MeshShape& submesh_shape) {
+                auto& self = nb::cast<MeshDevice&>(self_obj);
+                nb::list result;
+                for (auto& submesh : self.create_submeshes(submesh_shape)) {
+                    nb::object child_obj = nb::cast(std::move(submesh));
+                    nb::detail::keep_alive(child_obj.ptr(), self_obj.ptr());
+                    result.append(std::move(child_obj));
+                }
+                return result;
+            },
+            nb::arg("submesh_shape"))
         .def(
             "get_submeshes",
-            &MeshDevice::get_submeshes,
+            [](nb::object self_obj) {
+                auto& self = nb::cast<MeshDevice&>(self_obj);
+                nb::list result;
+                for (auto& submesh : self.get_submeshes()) {
+                    nb::object child_obj = nb::cast(std::move(submesh));
+                    nb::detail::keep_alive(child_obj.ptr(), self_obj.ptr());
+                    result.append(std::move(child_obj));
+                }
+                return result;
+            },
             R"doc(
               Get the submeshes created on this MeshDevice.
 

@@ -244,14 +244,19 @@ void device_module(nb::module_& m_device) {
         "create_dispatch_core_config",
         [](std::optional<tt::tt_metal::DispatchCoreType> type,
            std::optional<tt::tt_metal::DispatchCoreAxis> axis,
-           std::optional<tt::tt_fabric::FabricTensixConfig> fabric_tensix_config) {
-            return ttnn::device::create_cluster_aware_dispatch_config(
-                type, axis, fabric_tensix_config.value_or(tt::tt_fabric::FabricTensixConfig::DISABLED));
+           std::optional<tt::tt_fabric::FabricTensixConfig> fabric_tensix_config,
+           const tt::tt_metal::MetalEnv* env) {
+            const auto fabric_cfg = fabric_tensix_config.value_or(tt::tt_fabric::FabricTensixConfig::DISABLED);
+            if (env != nullptr) {
+                return ttnn::device::create_cluster_aware_dispatch_config(*env, type, axis, fabric_cfg);
+            }
+            return ttnn::device::create_cluster_aware_dispatch_config(type, axis, fabric_cfg);
         },
         nb::kw_only(),
         nb::arg("type") = nb::none(),
         nb::arg("axis") = nb::none(),
         nb::arg("fabric_tensix_config") = nb::none(),
+        nb::arg("env") = nb::none(),
         "Build a cluster/arch-aware DispatchCoreConfig (TTNN default that prefers maximum available worker cores).");
 
     m_device.def(

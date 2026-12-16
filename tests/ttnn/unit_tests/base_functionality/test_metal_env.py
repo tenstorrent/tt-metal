@@ -14,6 +14,7 @@ import ttnn
 MOCK_WORMHOLE_1_CHIP = "wormhole_N150.yaml"
 
 HAS_PHYSICAL_HARDWARE = os.path.exists("/dev/tenstorrent")
+HAS_DEFAULT_MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
 
 
 def test_metal_env_mock_queries():
@@ -69,6 +70,10 @@ def test_get_device_properties_keeps_env_alive():
     assert env_ref() is None
 
 
+@pytest.mark.skipif(
+    not (HAS_PHYSICAL_HARDWARE or HAS_DEFAULT_MOCK),
+    reason="needs Tenstorrent hardware in /dev/tenstorrent or TT_METAL_MOCK_CLUSTER_DESC_PATH",
+)
 def test_open_mesh_device_without_env_is_unchanged():
     """env=None keeps opening the mesh in the process-default context."""
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
@@ -125,6 +130,47 @@ def test_open_mesh_device_overload_with_env_opens_in_given_env():
         dispatch_core_config=ttnn._ttnn.device.DispatchCoreConfig(),
         mesh_shape=ttnn.MeshShape(1, 1),
     )
+    try:
+        assert mesh.get_num_devices() == 1
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+def test_submesh_keeps_env_alive_after_root_wrapper_is_dropped():
+    """A submesh returned by create_submesh / create_submeshes / get_submeshes keeps its MetalEnv alive."""
+    for get_child in (
+        lambda m: m.create_submesh(ttnn.MeshShape(1, 1)),
+        lambda m: m.create_submeshes(ttnn.MeshShape(1, 1))[0],
+        lambda m: (m.create_submesh(ttnn.MeshShape(1, 1)), m.get_submeshes()[0])[1],
+    ):
+        env = ttnn.MetalEnv(mock_cluster_desc_path=MOCK_WORMHOLE_1_CHIP)
+        env_ref = weakref.ref(env)
+        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=env)
+        child = get_child(mesh)
+        del mesh, env
+        gc.collect()
+        try:
+            assert env_ref() is not None
+            assert child.get_num_devices() == 1
+        finally:
+            ttnn.close_mesh_device(child)
+        del child
+        gc.collect()
+        assert env_ref() is None
+
+
+def test_dispatch_core_config_resolves_in_supplied_env():
+    """DispatchCoreConfig(env=...) resolves against the supplied env without touching the default context."""
+    env = ttnn.MetalEnv(mock_cluster_desc_path=MOCK_WORMHOLE_1_CHIP)
+    default_cfg = ttnn.DispatchCoreConfig(env=env)
+    assert default_cfg.type == ttnn.DispatchCoreType.WORKER
+    assert default_cfg.axis == ttnn.DispatchCoreAxis.ROW
+
+    explicit_cfg = ttnn.DispatchCoreConfig(type=ttnn.DispatchCoreType.WORKER, axis=ttnn.DispatchCoreAxis.ROW, env=env)
+    assert explicit_cfg.type == ttnn.DispatchCoreType.WORKER
+    assert explicit_cfg.axis == ttnn.DispatchCoreAxis.ROW
+
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), dispatch_core_config=explicit_cfg, env=env)
     try:
         assert mesh.get_num_devices() == 1
     finally:

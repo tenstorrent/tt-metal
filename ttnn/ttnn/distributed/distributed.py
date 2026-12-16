@@ -677,14 +677,12 @@ def open_mesh_device(
     # Fetch the matmul config model if it was turned on but isn't there yet (ttnn/ttnn/matmul_model/__init__.py)
     ttnn.matmul_model.download_if_enabled()
     if env is not None:
-        # Use the raw C++ default config: the ttnn.DispatchCoreConfig wrapper resolves against the process-default
-        # context, which opens a second physical cluster when a physical MetalEnv is already open.
         return ttnn._ttnn.multi_device.open_mesh_device(
             env=env,
             l1_small_size=l1_small_size,
             trace_region_size=trace_region_size,
             num_command_queues=num_command_queues,
-            dispatch_core_config=dispatch_core_config or ttnn._ttnn.device.DispatchCoreConfig(),
+            dispatch_core_config=dispatch_core_config or ttnn.DispatchCoreConfig(env=env),
             mesh_shape=mesh_shape,
             offset=offset,
             physical_device_ids=physical_device_ids,

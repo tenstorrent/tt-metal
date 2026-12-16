@@ -6,6 +6,7 @@
 
 #include <optional>
 
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 
@@ -24,6 +25,12 @@ using MeshDevice = tt::tt_metal::distributed::MeshDevice;
 //   axis:  Blackhole without fabric tensix MUX -> COL; otherwise ROW.
 // Throws if type == ETH and axis == COL, or if axis == ROW on Blackhole without fabric tensix MUX.
 tt::tt_metal::DispatchCoreConfig create_cluster_aware_dispatch_config(
+    std::optional<tt::tt_metal::DispatchCoreType> type = std::nullopt,
+    std::optional<tt::tt_metal::DispatchCoreAxis> axis = std::nullopt,
+    tt::tt_fabric::FabricTensixConfig fabric_tensix_config = tt::tt_fabric::FabricTensixConfig::DISABLED);
+
+tt::tt_metal::DispatchCoreConfig create_cluster_aware_dispatch_config(
+    const tt::tt_metal::MetalEnv& env,
     std::optional<tt::tt_metal::DispatchCoreType> type = std::nullopt,
     std::optional<tt::tt_metal::DispatchCoreAxis> axis = std::nullopt,
     tt::tt_fabric::FabricTensixConfig fabric_tensix_config = tt::tt_fabric::FabricTensixConfig::DISABLED);
