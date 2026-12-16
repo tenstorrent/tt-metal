@@ -404,3 +404,15 @@ with a follow-up.
   above and in `tt-project/t1952/rows-3c.txt` (read line and option 1).
 - Still open in this run: word errors (job `t1952-wer` of run 7850, starts 04:30 PST), ROWS step 3d, ledger entry
   10983, the hand-off (done, shelved, no_push) with the proposal and the options table.
+
+## State 04:24 PST 12-16 (run 7862): waiting on the word errors only
+
+- Done in this run: the motion-or-blur order (section above), the note, the correction to sulphur, obligation progress.
+- Draft of the final chat message: `tt-project/t1952/handoff-draft.md` (all rows and the options table with the
+  corrected option A; only `<TIME>` and `<WORD ERRORS>` are open).
+- Exact next step (wake): `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7850/t1952-wer.rc`;
+  read `/home/smarton/fasth3/data/t1952/out/wer-rows.txt`; post "ROWS step 3d" (split first, then one pass 8 against
+  4); `ssh yyz2-c31u02 'ls /mnt/raid/smarton/fasth3-t1735/clips | grep e1952'` must be empty, then
+  `ttp machines change close 10983`; fill the draft, write result.json: done, outcome shelved, `no_push`, `message`
+  from the draft; `ttp obligation receipt o954`. If the rc is not 0: quote the last 20 log lines and the first error
+  line, rerun the same `measure1952.sh` command detached (it skips finished specs).
