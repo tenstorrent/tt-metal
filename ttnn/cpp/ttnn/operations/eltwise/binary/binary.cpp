@@ -1504,8 +1504,10 @@ std::optional<float> ldexp_scalar_multiplier(
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> post_activations,
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> lhs_activations,
     ttsl::Span<const operations::unary::EltwiseUnaryWithParam> rhs_activations) {
-    if (!tt::tt_metal::is_floating_point(lhs.dtype()) || !post_activations.empty() || !lhs_activations.empty() ||
-        !rhs_activations.empty() || (output_dtype == DataType::FLOAT32 && lhs.dtype() != DataType::FLOAT32)) {
+    // A block-float multiply runs on the FPU, which turns an overflowing product into 0 instead of inf.
+    if (!tt::tt_metal::is_floating_point(lhs.dtype()) || is_block_float(lhs.dtype()) || !post_activations.empty() ||
+        !lhs_activations.empty() || !rhs_activations.empty() ||
+        (output_dtype == DataType::FLOAT32 && lhs.dtype() != DataType::FLOAT32)) {
         return std::nullopt;
     }
     const double s = std::visit([](auto value) { return static_cast<double>(value); }, rhs);

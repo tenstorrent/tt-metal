@@ -296,6 +296,20 @@ def test_ldexp_scalar_fraction_overflow_boundary(device, ttnn_op, scalar):
     assert torch.equal(result, golden), f"{ttnn_op.__name__}(a, {scalar}): {result} vs {golden}"
 
 
+@pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
+def test_ldexp_scalar_block_float_overflows_to_inf(device, ttnn_op):
+    """A block-float input takes the fused kernel: a host multiply would run on the FPU, which gives 0 for an overflowing
+    product."""
+    input_a = torch.full((32, 32), 2.0**18)
+    tt_a = ttnn.from_torch(input_a, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    if ttnn_op.__name__.endswith("_"):
+        ttnn_op(tt_a, 127.0)
+        result = ttnn.to_torch(tt_a)
+    else:
+        result = ttnn.to_torch(ttnn_op(tt_a, 127.0, dtype=ttnn.bfloat16))
+    assert torch.isinf(result).all() and (result > 0).all(), f"{ttnn_op.__name__}: {result.flatten()[:4]}"
+
+
 def test_ldexp_mixed_dtype_rejected(device, expect_error):
     """LDEXP takes same-dtype pairs only, so every accepted pair reaches the fused kernel rather than EXP2 and a
     multiply."""
