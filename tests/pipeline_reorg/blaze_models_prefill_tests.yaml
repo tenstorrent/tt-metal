@@ -184,6 +184,8 @@
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_topk_recall_counts_each_trace_key_once \
           models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_kimi_k31_index_and_kda_share_one_table \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_index_key_basis_follows_the_model_config \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_chunked_reference_cache \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_indexer_precision_rejects_bf16_compute_with_bfp_keys \
           models/demos/deepseek_v3_d_p/tests/test_chunked_trace_helpers.py::test_single_file_read_past_the_end_raises \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_golden.py \
           models/demos/common/prefill/long_context_accuracy/tests \

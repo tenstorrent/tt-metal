@@ -74,6 +74,7 @@ struct CallDtypes {
     tt::tt_metal::DataType weight;
     tt::tt_metal::DataType wp;
     tt::tt_metal::DataType affine;
+    tt::tt_metal::DataType cache;
 };
 
 // Inputs of the geometry: everything it depends on, without the L1 budget.

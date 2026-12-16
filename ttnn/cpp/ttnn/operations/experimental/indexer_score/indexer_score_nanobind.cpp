@@ -35,7 +35,7 @@ void bind_indexer_score(nb::module_& mod) {
 
         Args:
             q: [B, Hi, Sq, D] bf16 or bfp8_b tiled (post non-interleaved RoPE)
-            k: [B, 1, T, D] bf16 or bfp8_b tiled, single shared head
+            k: [B, 1, T, D] bf16, bfp8_b or bfp4_b tiled, single shared head
             weights: [B, 1, Sq, Hi] bf16 tiled learned per-head gates (scale
                 pre-folded).
             chunk_start_idx: absolute global position of rank 0's query row 0
@@ -54,7 +54,7 @@ void bind_indexer_score(nb::module_& mod) {
                 ring) runs fewer, wider matmul passes.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
-                are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
+                are both block float); fp32_dest_acc_en / dst_full_sync_en must
                 stay false (the custom LLK is validated for bf16 DEST half-sync).
             cache_batch_idx: optional int. Selects the batch slot of a shared
                 [B, 1, T, D] k cache (which may then be ND-sharded across DRAM
@@ -136,7 +136,7 @@ void bind_indexer_score(nb::module_& mod) {
 
         Args:
             q: [B, Hi, Sq, D] bf16 or bfp8_b tiled (post non-interleaved RoPE)
-            k: [B, 1, T, D] bf16 or bfp8_b tiled, single shared head
+            k: [B, 1, T, D] bf16, bfp8_b or bfp4_b tiled, single shared head
             chunk_start_idx: absolute global position of rank 0's query row 0
                 (causality: key t visible to query s iff t <= chunk_start + s).
                 OMIT on a mesh -> deduced as T - sp_ring*Sq; single device: set to
@@ -155,7 +155,7 @@ void bind_indexer_score(nb::module_& mod) {
                 elements, tile-aligned). All heads stay resident in L1.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
-                are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
+                are both block float); fp32_dest_acc_en / dst_full_sync_en must
                 stay false (the custom LLK is validated for bf16 DEST half-sync).
             cache_batch_idx: optional int. Selects the batch slot of a shared
                 [B, 1, T, D] k cache (which may then be ND-sharded across DRAM
@@ -241,10 +241,10 @@ void bind_indexer_score(nb::module_& mod) {
 
         Args:
             q: [B, Hi, Sq, D] bf16/bfp8_b tiled (post non-interleaved RoPE); see indexer_score_dsa
-            k: [B, 1, T, D] bf16/bfp8_b tiled PERSISTENT all-gather OUTPUT buffer, T = sp*sll. B must be 1
+            k: [B, 1, T, D] bf16/bfp8_b/bfp4_b tiled PERSISTENT all-gather OUTPUT buffer, T = sp*sll. B must be 1
                 when cache_batch_idx is set; the gather fills remote SP shards in place
             weights: [B, 1, Sq, Hi] bf16 tiled learned per-head gates (scale pre-folded)
-            k_local: [B, 1, sll, D] bf16/bfp8_b tiled, interleaved or ND-sharded DRAM -- this chip's SP
+            k_local: [B, 1, sll, D] bf16/bfp8_b/bfp4_b tiled, interleaved or ND-sharded DRAM -- this chip's SP
                 shard and the all-gather INPUT; sll = T/sp; must match k's dtype
             ag_multi_device_global_semaphore: list of the all-gather's out-ready global semaphores; requires
                 >= 2 (the forward and backward ring directions)
@@ -262,7 +262,8 @@ void bind_indexer_score(nb::module_& mod) {
                 Query/chunk geometry is in token units; k, k_local, output width, and
                 kv_len are compressed-key rows.
             program_config: IndexerScoreProgramConfig work-unit knobs; see indexer_score_dsa.
-            compute_kernel_config: optional DeviceComputeKernelConfig (only math_fidelity honored)
+            compute_kernel_config: optional DeviceComputeKernelConfig. Only math_fidelity is honored.
+                Defaults to LoFi when q and k are both block float, otherwise HiFi2.
             cache_batch_idx: optional int selecting one k_local cache slot; only that slot is gathered into
                 k slot 0. See indexer_score_dsa.
             kv_len: optional int, valid tile-aligned key prefix in (0, T]. With block-cyclic K, transport is

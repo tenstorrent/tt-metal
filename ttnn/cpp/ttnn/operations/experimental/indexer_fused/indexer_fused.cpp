@@ -425,16 +425,17 @@ Resolved resolve(
         }
     }
     const auto& cs = index_kv_cache.logical_shape();
-    const bool cache_bad_before_div = index_kv_cache.dtype() != DataType::BFLOAT8_B ||
-                                      index_kv_cache.layout() != Layout::TILE || cs.rank() != 4 || cs[1] != 1 ||
-                                      cs[3] != D || cs[2] % tt::constants::TILE_HEIGHT != 0;
+    const bool key_format_ok =
+        index_kv_cache.dtype() == DataType::BFLOAT8_B || index_kv_cache.dtype() == DataType::BFLOAT4_B;
+    const bool cache_bad_before_div = !key_format_ok || index_kv_cache.layout() != Layout::TILE || cs.rank() != 4 ||
+                                      cs[1] != 1 || cs[3] != D || cs[2] % tt::constants::TILE_HEIGHT != 0;
     if (num_layers <= 0) {
         value_error(fmt::format("indexer_fused: num_layers must be positive, got {}", num_layers));
     }
     if (cache_bad_before_div || static_cast<int64_t>(cs[0]) % num_layers != 0 || layer_idx < 0 ||
         layer_idx >= num_layers || index_kv_cache.memory_config().buffer_type() != BufferType::DRAM) {
         value_error(fmt::format(
-            "indexer_fused: index_kv_cache must be (U*L, 1, T_local, 128) bfloat8_b TILE in DRAM, got {}",
+            "indexer_fused: index_kv_cache must be (U*L, 1, T_local, 128) bfloat8_b or bfloat4_b TILE in DRAM, got {}",
             shape_list(cs)));
     }
     if (!dram_or_l1_interleaved(hidden_states)) {
@@ -514,7 +515,7 @@ Resolved resolve(
         .mesh_cols = mesh_shape[1],
     };
     const planner::PlanInputs inputs =
-        plan_inputs_of(r.params, hidden_states, qr, wk, wq_b, weights_proj, k_norm_weight);
+        plan_inputs_of(r.params, hidden_states, qr, wk, wq_b, weights_proj, k_norm_weight, index_kv_cache);
     const planner::Blocking blocking = blocking_for(
         *mesh,
         inputs,

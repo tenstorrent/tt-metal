@@ -23,11 +23,14 @@ semaphores go to L1_SMALL (needs the L1_SMALL carve-out at mesh-open).
 from __future__ import annotations
 
 import os
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
+
+if TYPE_CHECKING:
+    import ttnn
 
 
 class GLM53Adapter(MLAPrefillAdapter):
@@ -105,6 +108,15 @@ class GLM53Adapter(MLAPrefillAdapter):
             "down": t[sp + "down_proj.weight"].float(),
         }
 
+    @property
+    def indexer_cache_dtypes(self) -> dict[str, ttnn.DataType]:
+        import ttnn
+
+        # GLM-5.2 and GLM-5.4 inherit the allocator but retain their fixed cache format.
+        if self.name != GLM53Adapter.name:
+            return {}
+        return {"bfloat8_b": ttnn.bfloat8_b, "bfloat4_b": ttnn.bfloat4_b}
+
     def allocate_kv_cache(self, *, mesh_device, hf_config, params) -> MlaKvCaches:
         """GLM is sparse (DSA), so it owns TWO device caches, returned as a KvCaches tuple (the runner
         hands the whole tuple to every runtime call; the runtime pulls index 0 as the primary KV cache
@@ -112,7 +124,7 @@ class GLM53Adapter(MLAPrefillAdapter):
 
           * index 0 — the MLA KVPE cache sparse_sdpa reads natively: scaled FP8 by default, or bf16
             ROW_MAJOR on request; never the dense bf8/TILE cache. All layers.
-          * index 1 — the lightning-indexer's per-user block-cyclic KEY cache (bfp8 TILE, ``index_head_dim``
+          * index 1 — the lightning-indexer's per-user block-cyclic KEY cache (bfp8 or bfp4 TILE, ``index_head_dim``
             wide). GLM-5.3 cross-layer reuse: only ``full`` layers own an indexer and write this cache
             (``shared`` layers reuse a prior full layer's top-k and never write), so it is sized to the
             FULL-layer count, not all layers — each full layer writes its compacted rank slot (see
@@ -126,6 +138,12 @@ class GLM53Adapter(MLAPrefillAdapter):
         from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
         from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
         from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
+
+        index_dtype = params.indexer_cache_dtype
+        if index_dtype is None:
+            index_dtype = ttnn.bfloat8_b
+        elif index_dtype not in self.indexer_cache_dtypes.values():
+            raise ValueError(f"{self.name} does not support indexer_cache_dtype={index_dtype}")
 
         # KV dedup: seq_len/(sp*tp) rows per device instead of seq_len/sp. Both caches must use the same
         # tp_axis as the write op and the migration table.
@@ -163,7 +181,7 @@ class GLM53Adapter(MLAPrefillAdapter):
                 sp_axis=params.sp_axis,
                 num_kvpe_cache_layers=num_index_layers,
                 num_users=self.kv_cache_slots(params),
-                dtype=ttnn.bfloat8_b,
+                dtype=index_dtype,
                 tp_axis=kv_tp_axis,
                 bank_aligned=bank_aligned,
             )

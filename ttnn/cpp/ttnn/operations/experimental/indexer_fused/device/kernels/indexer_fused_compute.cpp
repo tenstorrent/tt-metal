@@ -13,7 +13,7 @@
 //                   cb_relay_acc before the arrival lands, the arrival is added in the packer (fp32 L1 accumulation)
 //   combine(k)      FIN rows, one DEST window per row: the fp32 partial (unpack-to-dest), each arrival added in DEST
 //                   as I @ arrival as soon as it lands (fewer hops first), the key LayerNorm in place (SFPU, then
-//                   * gamma + beta on the FPU) -> cb_k_cache (bf8); rope_hadamard: -> cb_k_norm (fp32), RoPE at the
+//                   * gamma + beta on the FPU) -> cb_k_cache; rope_hadamard: -> cb_k_norm (fp32), RoPE at the
 //                   rows' positions + rotation (indexer_fused_rope.hpp) -> cb_k_cache
 //   combine(w)      RELAY rows FWD then BWD; FIN rows -> cb_weights_out (bf16)
 //   then, before the next block, cb_kw_send is padded to its end, so every block's entries start at its base (where

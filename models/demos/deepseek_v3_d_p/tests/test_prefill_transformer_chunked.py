@@ -60,6 +60,7 @@ from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
     merge_device_mismatch_markers,
     mismatch_report,
 )
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import measure_index_keys
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
     full_indexer_rank,
@@ -523,7 +524,7 @@ def _record_indexer_k_cache_pcc(
         logger.info("  (no indexer_k golden layers present -- skipping)")
         return
     p = blockcyclic_positions(stripes, chunk_size, seq_len_cache)
-    rope = config.index_head_dim // 2  # [rope | nope]
+    failures = []
     idx_min_pcc = {}
     for i in layers:
         # Compact index cache (GLM-5.3 cross-layer reuse): layer i's slot is its full-indexer rank, not i.
@@ -531,14 +532,22 @@ def _record_indexer_k_cache_pcc(
         dev_cache = unrotate_cache_layer(cache_full[full_indexer_rank(config, i)], p, total_len)[start:]
         dev_cache = rotate_index_keys(config, dev_cache)  # into the golden's natural basis
         g = _load_layer_rows(trace_dir, layout, "dsa", i, f"indexer_k_layer_{i}", start, total_len)
-        pcc_rope, pcc_nope = cache_half_pccs(g, dev_cache, rope, pe_interleave=False)
-        idx_min_pcc[i] = min(pcc_nope, pcc_rope)
-        logger.info(f"  indexer cache layer {i} PCC: nope={pcc_nope:.6f} rope={pcc_rope:.6f}")
+        # Keep the vLLM gate separate from matched CPU gates. This trace includes upstream drift.
+        result = measure_index_keys(
+            g,
+            dev_cache,
+            name=f"vLLM index cache layer {i}",
+            pcc_threshold=INDEXER_K_PCC_THRESHOLD,
+            nrmse_threshold=None,
+        )
+        failures.extend(result.failures)
+        idx_min_pcc[i] = result.pcc
+        logger.info(f"  indexer cache layer {i} min PCC={result.pcc:.6f}, max NRMSE={result.nrmse:.6f}")
         if idx_min_pcc[i] < INDEXER_K_PCC_THRESHOLD:
             logger.warning(f"  indexer-K cache layer {i} PCC {idx_min_pcc[i]:.6f} below {INDEXER_K_PCC_THRESHOLD}")
     idx_min = min(idx_min_pcc.values())
     logger.info(f"Indexer-K cache min PCC across {len(layers)} captured layers: {idx_min:.6f}")
-    assert idx_min >= INDEXER_K_PCC_THRESHOLD, f"Indexer-K cache min PCC {idx_min:.6f} < {INDEXER_K_PCC_THRESHOLD}"
+    assert not failures, failures
 
 
 def _to_tp_stripe_major(bc, sp, tp, local, head_dim, seq_len_cache):

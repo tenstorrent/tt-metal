@@ -18,6 +18,7 @@
 
 #include <tt_stl/assert.hpp>           // TT_FATAL
 #include <tt-metalium/data_formats/tile_constants.hpp>  // tt::constants::TILE_WIDTH
+#include <tt-metalium/memory/tensor/tensor_types.hpp>   // cb_dataformat_for
 #include <tt-metalium/vocabulary/core_coord.hpp>        // CoreCoord
 
 #include "ttnn/distributed/types.hpp"                 // ttnn::MeshCoordinate
@@ -55,10 +56,7 @@ inline uint32_t k_cols_per_pass_for(uint32_t KC) {
     return largest_divisor_leq(KC, dest_tiles);
 }
 
-// q (srcB) and k (srcA) are matmul inputs; either may be bfp8_b to halve its footprint (w stays bf16).
-inline tt::DataFormat matmul_input_format(const Tensor& t) {
-    return t.dtype() == tt::tt_metal::DataType::BFLOAT8_B ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
-}
+inline tt::DataFormat matmul_input_format(const Tensor& t) { return tt::tt_metal::cb_dataformat_for(t.dtype()); }
 
 // Work-unit shape that sizes the circular buffers shared by both factories.
 struct IndexerCbShape {

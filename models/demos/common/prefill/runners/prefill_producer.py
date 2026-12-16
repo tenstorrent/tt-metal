@@ -465,6 +465,17 @@ def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(decoded))
 
 
+def _decode_bfp4_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
+    # BFP4 index keys have the same exponent groups as BFP8. Align each sign/magnitude
+    # nibble with the top four bits of a BFP8 mantissa, low nibble first.
+    packed = np.frombuffer(raw, dtype=np.uint8).reshape(-1, _BFP4_TILE_BYTES)
+    expanded = np.empty((len(packed), _BFP8_TILE_BYTES), dtype=np.uint8)
+    expanded[:, :64] = packed[:, :64]
+    expanded[:, 64::2] = packed[:, 64:] << 4
+    expanded[:, 65::2] = packed[:, 64:] & 0xF0
+    return _decode_bfp8_chunk(expanded.tobytes(), head_dim)
+
+
 def _decode_bf16_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     TILE = 32
     n_tiles = head_dim // TILE
@@ -490,6 +501,7 @@ def _decode_row_major_chunk(raw: bytes, head_dim: int, dtype: torch.dtype) -> to
 
 
 _KV_CHUNK_TOKENS = 32
+_BFP4_TILE_BYTES = 576
 _BFP8_TILE_BYTES = 1088
 _SCALED_FP8_LATENT_DIM = 512
 _SCALED_FP8_SCALE_BLOCK = 128
@@ -523,6 +535,8 @@ def _decode_scaled_fp8_kv_rows(rows: torch.Tensor, head_dim: int) -> torch.Tenso
 
 
 def _decode_kv_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
+    if head_dim % 32 == 0 and len(raw) == (head_dim // 32) * _BFP4_TILE_BYTES:
+        return _decode_bfp4_chunk(raw, head_dim)
     if head_dim % 32 == 0 and len(raw) == (head_dim // 32) * _BFP8_TILE_BYTES:
         return _decode_bfp8_chunk(raw, head_dim)
 

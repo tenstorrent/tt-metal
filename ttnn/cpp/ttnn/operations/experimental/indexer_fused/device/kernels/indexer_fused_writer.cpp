@@ -9,7 +9,7 @@
 //             entry itself
 //   landing   per (part, direction): once every expected fabric arrival has landed, re-arm the counter and push the
 //             landing credit (the reader is busy with the multicast rounds while the first arrivals land)
-//   cache     fin-k rows inside [kv_actual_global, ceil32(valid_global)): 4 bf8 tiles each, at the stripe's local
+//   cache     fin-k rows inside [kv_actual_global, ceil32(valid_global)): 4 tiles each, at the stripe's local
 //             row of slot * num_layers + layer_idx (rows outside the window are consumed, not written)
 //   weights   fin-w rows: Hw bf16 tiles each at TP-rank-local row m - p * Rb
 // Per row block (the cell's rows in passes of Rp), its tables in cb_meta_writer (L1, not the RISC stack). Between

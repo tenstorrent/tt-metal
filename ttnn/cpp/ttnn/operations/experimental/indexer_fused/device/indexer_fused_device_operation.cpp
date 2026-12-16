@@ -165,7 +165,8 @@ planner::PlanInputs plan_inputs_of(
     const Tensor& wk,
     const Tensor& wq_b,
     const Tensor& weights_proj,
-    const Tensor& k_norm_weight) {
+    const Tensor& k_norm_weight,
+    const Tensor& index_kv_cache) {
     auto* mesh = hidden_states.device();
     const CoreCoord grid = mesh->compute_with_storage_grid_size();
     const auto& hs = hidden_states.logical_shape();
@@ -189,7 +190,8 @@ planner::PlanInputs plan_inputs_of(
                 .qr = qr.dtype(),
                 .weight = wk.dtype(),
                 .wp = weights_proj.dtype(),
-                .affine = k_norm_weight.dtype()},
+                .affine = k_norm_weight.dtype(),
+                .cache = index_kv_cache.dtype()},
         .rope = attrs.rope,
     };
 }
@@ -203,7 +205,8 @@ std::shared_ptr<const planner::Plan> plan_of(const IndexerFusedParams& attrs, co
             tensors.wk,
             tensors.wq_b,
             tensors.weights_proj,
-            tensors.k_norm_weight),
+            tensors.k_norm_weight,
+            tensors.index_kv_cache),
         planner::Blocking{
             .kb_q = attrs.kb_q,
             .rope_rows = attrs.rope_rows,
