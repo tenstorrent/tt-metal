@@ -40,7 +40,10 @@ struct RandWorkSplit {
     std::uint32_t units_per_core_group_1 = 0;
     std::uint32_t units_per_core_group_2 = 0;
     std::vector<CoreCoord> cores;
-    // Index of this device's first tile in the stream: each shard of a sharded output draws its own tiles.
+    // Index of this device's first tile in the stream: each shard of a sharded output draws its own tiles. A shard's
+    // values equal the matching part of a single-device rand of the whole tensor only when its tiles are a contiguous
+    // run of that tensor's tiles: a leading dim sharded into whole tiles (e.g. dim -2 in multiples of 32 rows with
+    // the dims above it 1). Width sharding or a shard height that pads to a tile gives other, still distinct, tiles.
     std::uint32_t device_tile_offset = 0;
 };
 

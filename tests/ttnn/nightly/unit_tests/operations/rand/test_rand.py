@@ -726,7 +726,9 @@ def test_rand_mesh_shard_matches_single_device(mesh_device):
 
     Each value is a function of the seed and its tile's index in the stream, and the
     device at linear shard index `d` numbers its tiles from d * tiles_per_shard. Sharding
-    along dim 0 gives each device a contiguous run of the full tensor's tiles.
+    along dim 0 into whole tiles gives each device a contiguous run of the full tensor's tiles;
+    other layouts (width sharding, shards that pad to a tile) draw distinct tiles that don't
+    match a single-device rand.
     """
     num_devices = mesh_device.get_num_devices()
     if num_devices < 2:
