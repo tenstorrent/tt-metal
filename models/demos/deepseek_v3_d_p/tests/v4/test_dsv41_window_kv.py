@@ -45,19 +45,25 @@ def test_window_kv(device) -> None:
     wkv = torch.randn(512, 128, generator=gen)
     norm = torch.randn(512, generator=gen)
     # Isolate the fastest pair. Its phase equals the position in radians.
+    norm[-62:] = 0
+    eps = 1e-5
+    positions = torch.arange(len(x)) + 127
+    rope = TtV41RoPE(device, positions, theta=10000)
+
+    def check_pair(x: torch.Tensor, wkv: torch.Tensor, norm: torch.Tensor) -> None:
+        expected = F.rms_norm(F.linear(x, wkv), (512,), norm, eps)
+        pair = torch.view_as_complex(expected[:, -64:-62])
+        expected[:, -64:-62] = torch.view_as_real(pair * torch.exp(1j * positions.float()))
+        _check(device, x, wkv, norm, eps, rope, expected)
+
+    # Row 25 nearly cancels. Match BF16 operands to isolate accumulation and rotation error.
+    check_pair(x.bfloat16().float(), wkv.bfloat16().float(), norm.bfloat16().float())
     # Anchor the active pair to avoid near-zero denominators in per-token errors.
     x[:, 0] = 1
     wkv[-64:-62] = 0
     wkv[-64:-62, 0] = torch.tensor([8.0, -4.0])
     norm[-64:-62] = 1
-    norm[-62:] = 0
-    eps = 1e-5
-    positions = torch.arange(len(x)) + 127
-    rope = TtV41RoPE(device, positions, theta=10000)
-    expected = F.rms_norm(F.linear(x, wkv), (512,), norm, eps)
-    pair = torch.view_as_complex(expected[:, -64:-62])
-    expected[:, -64:-62] = torch.view_as_real(pair * torch.exp(1j * positions.float()))
-    _check(device, x, wkv, norm, eps, rope, expected)
+    check_pair(x, wkv, norm)
 
 
 @pytest.mark.parametrize("layer", [0, 2])
