@@ -28,3 +28,7 @@ job 067 (out/j1), same seeds 42-44, noise and pictures. Rows only either way; no
 ```
 
 ## State
+- 11:30 PST 12-16: kit copied from t1971 (names only; l82 recipe; job j1 = w83a, w82a (exported), w82r, w83r (seconds only), device LCM step ON in all; `python drive1994.py plan j1`: 17 clips, about 364 s, 1 job of 570 s). Tree = task 1971's (read only) tree-02551066d492; data in /home/smarton/fasth3/data/t1994 (ledger #11150); pairs folder /home/smarton/fasth3/private/web-default-forwards/w82a/.
+- Chain `t1994-c1` (run 8022): `j1:2:1600` through the blx04 broker; submit waits behind other FastH3 jobs (tasks 1990, 1971, 1991 go first); rc tt-project/state/runs/8022/t1994-c1.rc; steps in data/t1994/chain-steps.log; rows in data/t1994/out/j1/{rows,clips}.jsonl.
+- Order 6732 (11:28 PST): nothing lands and nothing goes to sulphur; name the pairs folder and its index in 'ROWS web default 8 + 2'; the owner's agent looks first.
+- Next: when the chain ends, readers: pairs1994.py out/j1 w83a w82a <dest>; stage-pic1994.sh / stage-flk1994.sh under `ttp lock --cpu yyz2-c31u02`; crop1994.py; fasth3-score --device --list; judge1994.py w82a --forwards; secs1994.py; look at worst frame per seed; post ROWS + VERDICT per the rule above; fasth3-box-hours add blx04 1994 <s> j1.
