@@ -217,6 +217,20 @@ def test_lcm_noise_drawn_ahead_steps_to_the_same_bytes():
         assert torch.equal(inline.get_state(), ahead.get_state())
 
 
+def test_lcm_step_coefficients_step_as_lcm_step_does():
+    """The device applies a step as ``keep * sample + gain * model_output + back * noise``: ``lcm_step`` with the
+    same noise, on the steps that add noise back and on the one that lands on sigma 0."""
+    scheduler = MiniMaxH3Scheduler(shift=VIDEO_SHIFT)
+    scheduler.set_timesteps(4)
+    draw = torch.Generator().manual_seed(11)
+    sample, velocity, noise = (torch.randn(6, 128, generator=draw) for _ in range(3))
+    for i in range(scheduler.num_inference_steps):
+        keep, gain, back = scheduler.lcm_step_coefficients(i)
+        stepped = keep * sample + gain * velocity + back * noise
+        torch.testing.assert_close(stepped, scheduler.lcm_step(i, sample, velocity, draw, noise), rtol=1e-5, atol=1e-6)
+    assert (keep, back) == (1.0, 0.0)
+
+
 def test_lcm_noise_generator_is_seed_plus_one_and_wraps():
     def draw(generator):
         return torch.randn(4, generator=generator)

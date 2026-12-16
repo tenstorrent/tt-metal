@@ -264,6 +264,9 @@ _PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"
 _PROMPT_REUSE_KEPT = 4
 _KEYFRAME_REUSE_ENV = "MINIMAX_H3_KEYFRAME_REUSE"
 _CONDITION_SHORT_ENV = "MINIMAX_H3_CONDITION_SHORT_ROWS"  # =0: every request uploads its cap's condition rows
+#: =1: an untraced LCM job keeps its latents on the device and uploads each step's noise instead of the stepped
+#: latents. They then round to bf16 at every step, so its clips are close to the host step's, not its bytes.
+_LCM_DEVICE_STEP_ENV = "MINIMAX_H3_LCM_DEVICE_STEP"
 #: Keyframe sets a pipeline keeps the VAE rows of, for a request that sends the same pictures again.
 _KEYFRAME_REUSE_KEPT = 4
 #: A refine pass draws its fresh noise at the request's seed plus this, clear of the first pass's draws.
@@ -5131,7 +5134,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         The steps are Euler's, on the device, or LCM's where `policy.sampler` says so: those keep the target rows
         in fp32 on the host, read each forward's output back and upload the noised rows, drawing off `sampler_noise`
-        the video rows' noise, then the audio rows', at each step.
+        the video rows' noise, then the audio rows', at each step (with `MINIMAX_H3_LCM_DEVICE_STEP=1` an untraced
+        job steps them on the device too and uploads only that noise).
         """
         if not len(scheduler.timesteps):
             return video_rows, audio_rows  # a low-res stage ran every forward, ahead of a refine pass
@@ -5499,9 +5503,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         step_cache, valid_rows = self._step_cache(transformer, rung, layout.sequence_length, step_cache_default)
         lcm_rows = None
+        lcm_on_device = False
         if lcm:
             lcm_rows = (video_rows[num_cond:].float().clone(), audio_rows[num_cond_audio:].float().clone())
-            self._log(f"sampler: lcm, {len(timesteps)} steps")
+            # Untraced only: a step's noise is a fresh device tensor, and a captured trace leaves it no room.
+            lcm_on_device = not traced and os.environ.get(_LCM_DEVICE_STEP_ENV) == "1"
+            self._log(f"sampler: lcm, {len(timesteps)} steps" + (", stepped on the device" if lcm_on_device else ""))
 
         def forward(**inputs):
             if step_cache is None:
@@ -5567,6 +5574,27 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                         ttnn.add_(self._tt_video.value, video_velocity)
                         ttnn.multiply_(audio_velocity, float(audio_scheduler.step_coefficient(i)))
                         ttnn.add_(self._tt_audio.value, audio_velocity)
+                    elif lcm_on_device:
+                        for rows, velocity, schedule, held, capacity in (
+                            (lcm_rows[0], video_velocity, scheduler, self._tt_video, caps.video_rows),
+                            (lcm_rows[1], audio_velocity, audio_scheduler, self._tt_audio, caps.audio_rows),
+                        ):
+                            keep, gain, back = schedule.lcm_step_coefficients(i)
+                            # Drawn as the host step draws it, and uploaded, while the device still computes
+                            # the forward: neither costs clip time.
+                            noise = schedule.lcm_noise(i, rows, sampler_noise)
+                            ttnn.multiply_(velocity, gain)
+                            if noise is None:
+                                ttnn.add_(held.value, velocity)
+                                continue
+                            noise = from_torch(
+                                self._pad_host_rows(back * noise, capacity).reshape(1, 1, capacity, -1),
+                                device=self.mesh_device,
+                            )
+                            ttnn.multiply_(held.value, keep)
+                            ttnn.add_(held.value, velocity)
+                            ttnn.add_(held.value, noise)
+                            ttnn.deallocate(noise)
                     else:
                         # The step's noise needs no model output: drawn here, video then audio as the step
                         # draws them, it costs no clip time while the device still computes the forward.
@@ -5622,7 +5650,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             ttnn.synchronize_device(self.mesh_device)
         if ttnn.using_distributed_env():
             ttnn.distributed_context_barrier()
-        if lcm_rows is None:
+        if lcm_rows is None or lcm_on_device:
             video_rows[num_cond:] = (
                 local_device_to_torch(self._tt_video.value)
                 .reshape(-1, video_rows.shape[-1])[:v_target]

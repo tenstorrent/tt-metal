@@ -212,6 +212,13 @@ class MiniMaxH3Scheduler:
             noise = torch.randn(clean.shape, generator=generator, dtype=clean.dtype)
         return (1.0 - sigma_next) * clean + sigma_next * noise
 
+    def lcm_step_coefficients(self, i: int) -> tuple[float, float, float]:
+        """``lcm_step(i, ...)`` as ``keep * sample + gain * model_output + back * noise``, for applying the
+        step on device; ``back`` is 0 for a step that lands on sigma 0. Matches ``lcm_step`` up to fp32 ulp.
+        """
+        sigma, sigma_next = float(self.sigmas[i]), max(float(self.sigmas[i + 1]), 0.0)
+        return 1.0 - sigma_next, sigma * (1.0 - sigma_next), sigma_next
+
     @staticmethod
     def lcm_noise_generator(seed: int) -> torch.Generator:
         """The CPU generator an LCM run draws its fresh noise from: seeded with ``seed + 1``, wrapped into
