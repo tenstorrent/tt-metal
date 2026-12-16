@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <cmath>
 #include <functional>
 #include <initializer_list>
@@ -1093,46 +1094,86 @@ FlatRoutedExpertPlan make_plan(
             banks,
             nbanks);
         std::vector<std::vector<uint32_t>> pat(ND, std::vector<uint32_t>(banks, 0));
-        uint32_t total = 0;
-        for (uint32_t d = 0; d < ND; ++d) {
-            total += p.down_columns_per_core[d] * banks;
-        }
-        const auto capb = even_caps(total);
-        const uint32_t whole = ND / banks;
-        std::vector<uint32_t> load(banks, 0), next(ND, 0), cores_in(banks, 0);
-        std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pairs;
-        for (uint32_t b = 0; b < banks; ++b) {
+        const char* layout = std::getenv("MOE_KIMI_PACK");
+        const uint32_t mode = layout ? std::atoi(layout) : 1u;
+        TT_FATAL(mode < 3, "Unknown down bank pattern");
+        if (mode == 0) {
+            uint32_t total = 0;
             for (uint32_t d = 0; d < ND; ++d) {
-                pairs.emplace_back(bank_hops(b, p.down_cores[d]), b, d);
+                total += p.down_columns_per_core[d] * banks;
             }
-        }
-        std::sort(pairs.begin(), pairs.end());
-        for (const auto& [h, b, d] : pairs) {
-            const uint32_t w = p.down_columns_per_core[d] * banks;
-            if (next[d] == 0 && cores_in[b] < whole && load[b] + w <= capb[b]) {
-                std::fill(pat[d].begin(), pat[d].end(), b);
-                next[d] = banks;
-                load[b] += w;
-                ++cores_in[b];
+            const auto capb = even_caps(total);
+            const uint32_t whole = ND / banks;
+            std::vector<uint32_t> load(banks, 0), next(ND, 0), cores_in(banks, 0);
+            std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pairs;
+            for (uint32_t b = 0; b < banks; ++b) {
+                for (uint32_t d = 0; d < ND; ++d) {
+                    pairs.emplace_back(bank_hops(b, p.down_cores[d]), b, d);
+                }
             }
-        }
-        for (const auto& [h, b, d] : pairs) {
-            const uint32_t w = p.down_columns_per_core[d];
-            while (next[d] < banks && load[b] + w <= capb[b]) {
-                pat[d][next[d]++] = b;
-                load[b] += w;
+            std::sort(pairs.begin(), pairs.end());
+            for (const auto& [h, b, d] : pairs) {
+                const uint32_t w = p.down_columns_per_core[d] * banks;
+                if (next[d] == 0 && cores_in[b] < whole && load[b] + w <= capb[b]) {
+                    std::fill(pat[d].begin(), pat[d].end(), b);
+                    next[d] = banks;
+                    load[b] += w;
+                    ++cores_in[b];
+                }
             }
-        }
-        for (uint32_t d = 0; d < ND; ++d) {
-            while (next[d] < banks) {
-                uint32_t b = 0;  // (the bank furthest under its cap)
-                for (uint32_t bb = 1; bb < banks; ++bb) {
-                    if (int(capb[bb]) - int(load[bb]) > int(capb[b]) - int(load[b])) {
-                        b = bb;
+            for (const auto& [h, b, d] : pairs) {
+                const uint32_t w = p.down_columns_per_core[d];
+                while (next[d] < banks && load[b] + w <= capb[b]) {
+                    pat[d][next[d]++] = b;
+                    load[b] += w;
+                }
+            }
+            for (uint32_t d = 0; d < ND; ++d) {
+                while (next[d] < banks) {
+                    uint32_t b = 0;  // (the bank furthest under its cap)
+                    for (uint32_t bb = 1; bb < banks; ++bb) {
+                        if (int(capb[bb]) - int(load[bb]) > int(capb[b]) - int(load[b])) {
+                            b = bb;
+                        }
+                    }
+                    pat[d][next[d]++] = b;
+                    load[b] += p.down_columns_per_core[d];
+                }
+            }
+        } else {
+            std::vector<uint32_t> next(ND, 0);
+            std::vector<std::array<uint32_t, 2>> remaining(banks, {ND - extra, extra});
+            std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pairs;
+            for (uint32_t b = 0; b < banks; ++b) {
+                for (uint32_t d = 0; d < ND; ++d) {
+                    pairs.emplace_back(bank_hops(b, p.down_cores[d]), b, d);
+                }
+            }
+            std::sort(pairs.begin(), pairs.end());
+            for (const auto& [h, b, d] : pairs) {
+                auto& left = remaining[b][d < extra];
+                if (next[d] == 0 && left >= banks) {
+                    std::fill(pat[d].begin(), pat[d].end(), b);
+                    next[d] = banks;
+                    left -= banks;
+                }
+            }
+            for (const auto& [h, b, d] : pairs) {
+                auto& left = remaining[b][d < extra];
+                const uint32_t n = std::min(banks - next[d], left);
+                std::fill_n(pat[d].begin() + next[d], n, b);
+                next[d] += n;
+                left -= n;
+            }
+            if (mode == 2 && ND == 38 && extra == 36 && banks == 8) {
+                // Test-only. Interleave shared readers instead of staging a short run against each bank.
+                for (uint32_t d = 0; d < ND; ++d) {
+                    std::vector<uint32_t> banks_for_core;
+                    std::unique_copy(pat[d].begin(), pat[d].end(), std::back_inserter(banks_for_core));
+                    for (uint32_t j = 0; j < banks; ++j) {
+                        pat[d][j] = banks_for_core[j % banks_for_core.size()];
                     }
                 }
-                pat[d][next[d]++] = b;
-                load[b] += p.down_columns_per_core[d];
             }
         }
         // Region bases: a core naming bank b in c entries takes c consecutive regions in b, from one base for all of
