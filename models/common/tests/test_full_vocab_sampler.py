@@ -3,6 +3,7 @@
 """Check model sampling controls and trace lifetime without hardware."""
 
 import math
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -38,6 +39,27 @@ def test_positive_top_p_underflow_keeps_only_first_maximum(sampler, k):
     assert controls["top_k"][:2] == [1, 32]
     assert controls["top_p"][:2] == [1.0, 0.75]
     assert controls["temperature"][:2] == [0.0, 1.0]
+
+
+def test_batched_prefill_without_min_p_clears_previous_thresholds(sampler):
+    """A plugin prefill without a min_p field acquires a scalar default during scatter."""
+    from models.common.sampling import scatter_sampling_params_to_slots
+
+    @dataclass
+    class PrefillParams:
+        temperature: list[float]
+        top_k: list[int]
+        top_p: list[float]
+
+    params = PrefillParams([1.0] * 32, [32, 100] + [1] * 30, [1.0] * 32)
+    batch = scatter_sampling_params_to_slots(params, [3, 5])
+    for threshold, expected in [(0.05, 0.05), (batch.min_p, 0.0)]:
+        sampler.set_params(batch.top_k, batch.top_p, batch.temperature, min_p=threshold)
+        sampler.prepare(None, [3, 5], prefill=True)
+        controls = sampler.state.update.call_args.kwargs
+        assert controls["min_p"] == [expected] * 32
+        assert controls["top_k"][3] == 32
+        assert controls["top_k"][5] == 100
 
 
 def test_min_p_reuses_controls_and_clears_on_reload(sampler):

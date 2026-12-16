@@ -994,7 +994,7 @@ class TTSampling(LightweightModule):
         empty_slots: list[int] | None = None,
         log_probs_enable_temperature: list[bool] | None = None,
         request_seeded: bool = False,
-        min_p: list[float] | None = None,
+        min_p: float | list[float] | None = None,
     ):
         """Update sampling parameters (k, p, temperature, logprobs) dynamically.
 
@@ -1005,7 +1005,7 @@ class TTSampling(LightweightModule):
         if full_vocab is not None:
             # Preserve k before the legacy candidate sampler normalizes it.
             full_vocab.set_params(k, p, temp, min_p=min_p)
-        elif min_p is not None and any(min_p):
+        elif not is_default_value(min_p, 0.0):
             raise ValueError("Nonzero min_p requires FullVocabSampler")
         k, temp = self._normalize_device_params(k, temp)
         if log_probs_enable_temperature is None:

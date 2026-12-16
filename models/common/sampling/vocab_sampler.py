@@ -124,7 +124,10 @@ class FullVocabSampler:
             0.0 if limit == 1 or inv == 0 else 1.0 / float(inv)
             for limit, inv in zip(self.k, inverse_temperature, strict=True)
         ]
-        self.min_p = [0.0] * 32 if min_p is None else list(min_p)
+        # Scattering a plugin batch without min_p restores the scalar default.
+        if min_p is None:
+            min_p = 0.0
+        self.min_p = [float(min_p)] * len(self.k) if isinstance(min_p, (int, float)) else list(min_p)
         self.dirty = True
 
     def prepare(self, seeds, active_slots, *, prefill=False, counters=None):
