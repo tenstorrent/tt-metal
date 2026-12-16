@@ -65,3 +65,11 @@ A miss: do not land; report with the frames.
 - Push started 07:24 PST: marker `/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1972-20261216-152407-2037499.json`; probe `ttp push --result <marker>`.
 - Note to sulphur drafted: `scratch/sulphur-note.txt` (put the landed sha in place of @SHA@; check `git merge-base --is-ancestor <sha> c43101b15110`).
 - After the push lands: `ttp note "landed: ..."`; `fasth3-gap-row beyond-list 0.30 <sha> 1972` after adding 1972 to the row's owners in `tt-project/harness/bin/fasth3-rows-owners.json` (tp-commit); send the sulphur note; remove the land worktree and branch `ttp/t1972-land`; result.json.
+
+## State 07:33 PST 12-16: landed, gap row, sulphur note: all cells done
+- Landed 07:26 PST: ltx-rt 4af6a1471e5b (02551066d492..4af6a1471e5b; the push's checks ran on yyz2-c31u02). `ttp note "landed: ..."` sent.
+- Gap row: `fasth3-gap-row beyond-list 0.30 4af6a1471e5b 1972` -> tt-metal root commit f276aa5418e3 (tt-project/t879/measured.json); gap left by the tool 6.64 s. Owners: 1972 added to `beyond-list` in the harness repo's `bin/fasth3-rows-owners.json`, harness commit 8a950d98 (tp-commit does not take that file: the harness has its own repo). `tp-commit --check`: none.
+- Served tree c43101b15110 does not contain 4af6a1471e5b (`git merge-base --is-ancestor` rc 1).
+- sulphur note 7b7a0cf891f1cc37 (text: `scratch/sulphur-note.txt`).
+- Land worktree and branch `ttp/t1972-land` removed.
+- Left: result.json only. Still on blx04: `/home/smarton/fasth3/data/t1972` (machine change #11071, expires in 7 days).
