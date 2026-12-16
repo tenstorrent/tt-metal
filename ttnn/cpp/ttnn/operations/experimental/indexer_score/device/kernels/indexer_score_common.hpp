@@ -9,12 +9,13 @@
 
 #include <cstdint>
 
+#include "indexer_schedule.hpp"
 #include "indexer_score_cb.hpp"          // shared host/device CB-index argument layout (CbArg)
 #include "indexer_score_work_split.hpp"  // shared host/device causal work-split formula
 
 namespace iscore = ttnn::operations::experimental::indexer_score;
 
-// Common dim args 0..9 (same in every kernel). chunk_start is NOT here -- it's a per-device RUNTIME arg,
+// Common dim args 0..8 (same in every kernel). chunk_start is NOT here -- it's a per-device RUNTIME arg,
 // so distinct values reuse one program.
 constexpr uint32_t num_heads = get_compile_time_arg_val(0);         // indexer heads
 constexpr uint32_t q_len_tiles = get_compile_time_arg_val(1);       // q chunk rows, in tiles
@@ -22,16 +23,10 @@ constexpr uint32_t k_len_tiles = get_compile_time_arg_val(2);       // total k p
 constexpr uint32_t head_dim_tiles = get_compile_time_arg_val(3);    // head dim, in tiles
 constexpr uint32_t q_tiles_per_unit = get_compile_time_arg_val(4);  // q-tile-rows per work unit (q_chunk knob)
 constexpr uint32_t k_tiles_per_unit = get_compile_time_arg_val(5);  // k tiles per work unit (k_chunk knob)
-constexpr uint32_t heads_per_group = get_compile_time_arg_val(6);   // heads resident at once (head_group knob)
-constexpr uint32_t num_out_groups = get_compile_time_arg_val(7);    // output groups; score [B, num_out_groups, Sq, T]
-constexpr uint32_t block_tiles = get_compile_time_arg_val(8);       // block-max-pool width in k-tiles; 0 = no pooling
-constexpr uint32_t key_compression_ratio = get_compile_time_arg_val(9);  // query tokens represented by one K row
-// The fused ring factory's block maxima output: each k-tile of the unpooled score rows is also row-max reduced, one
-// maximum per 32-key block, for valid lengths from the BlockMaxFrom runtime arg. block_max_row_bytes: the writer's
-// scratch row pitch for them (see writer_indexer_score.cpp).
-constexpr bool block_max_out = get_compile_time_arg_val(10) != 0;
-constexpr uint32_t block_max_row_bytes = get_compile_time_arg_val(11);
-constexpr uint32_t num_dim_args = 12;
+constexpr uint32_t num_out_groups = get_compile_time_arg_val(6);    // output groups; score [B, num_out_groups, Sq, T]
+constexpr uint32_t block_tiles = get_compile_time_arg_val(7);       // block-max-pool width in k-tiles; 0 = no pooling
+constexpr uint32_t key_compression_ratio = get_compile_time_arg_val(8);  // query tokens represented by one K row
+constexpr uint32_t num_dim_args = 9;
 
 // Heads summed per output plane. num_out_groups==1 sums all heads into one plane; >1 partitions into
 // num_out_groups groups of reduce_heads each, summed within a group (per-group planes).
@@ -62,34 +57,51 @@ constexpr uint32_t num_common_ct_args = num_dim_args + iscore::num_cb_args;
 // One partial causal tile per compressed-key residue, followed by one all--inf tile.
 constexpr uint32_t num_mask_tiles = key_compression_ratio + 1;
 
-// True when heads don't all fit L1 resident, so they stream in groups.
-constexpr bool stream_heads = heads_per_group < num_heads;
+// 1 = sum_h w[h] * relu(q[h].k^T) (DSA), 0 = sum_h w[h] * (q[h].k^T) (MSA).
+constexpr bool apply_relu = get_named_compile_time_arg_val("apply_relu") != 0;
+// k columns per matmul DEST pass (host: largest divisor of KC <= 8, the half-sync bf16 DEST capacity).
+constexpr uint32_t k_cols_per_pass = get_named_compile_time_arg_val("k_cols_per_pass");
 
-// Fused single-head k-column batch: score columns matmul'd per DEST acquire on the compute side, and the
-// k-tile sub-chunk the reader streams+pushes so compute consumes a batch while the reader fetches the next
-// (read/compute overlap). Sized to the usable DEST tile capacity in half-sync bf16 (the 16-tile DEST is
-// split into two 8-tile banks so math and pack ping-pong) -> one score column per DEST reg, 8 per acquire.
-// Shared so the producer (reader) and consumer (compute) granularities can't drift apart.
-constexpr uint32_t mm_col_batch = 8;
+// The fused ring factory's block maxima output: each k-tile of the unpooled score rows is also row-max reduced, one
+// maximum per 32-key block, for valid lengths from the BlockMaxFrom runtime arg. block_max_row_bytes: the writer's
+// scratch row pitch for them (see writer_indexer_score.cpp).
+constexpr bool block_max_out = get_named_compile_time_arg_val("block_max_out") != 0;
+constexpr uint32_t block_max_row_bytes = get_named_compile_time_arg_val("block_max_row_bytes");
 
-// Packer gate (host: packer_gate_for): |w| folded into a bf16 copy of q, each matmul pass of one head over
-// packer_gate_cols k-columns relu-packed into L1-accumulated positive-w-row and negative-w-row sums.
-constexpr bool packer_gate = get_named_compile_time_arg_val("packer_gate") != 0;
-constexpr uint32_t packer_gate_cols = get_named_compile_time_arg_val("packer_gate_cols");
+// Fused ring: K starts follow the ring's arrival order (runtime args) instead of the contiguous band split.
+constexpr bool fused_ring_enabled = get_named_compile_time_arg_val("fused_ring") != 0;
+
+// Banded schedule: each core owns a (group-phase x band) rectangle. Its groups stream in group_phases phases
+// (group = row_group + phase * group_stride); each phase walks band_count k-bands, one QC x KC unit each.
+constexpr uint32_t schedule_blocks = get_named_compile_time_arg_val("schedule_blocks");
+constexpr uint32_t schedule_cols = get_named_compile_time_arg_val("schedule_cols");
+constexpr uint32_t group_phases = get_named_compile_time_arg_val("schedule_groups");
+constexpr uint32_t group_stride = get_named_compile_time_arg_val("schedule_group_rows");
+
+/** This core's schedule, from its identity (runtime arg 0). */
+inline indexer_schedule::CoreSchedule core_schedule() {
+    return indexer_schedule::for_core<fused_ring_enabled>(
+        get_arg_val<uint32_t>(0),
+        group_stride,
+        {get_named_compile_time_arg_val("schedule_ring_size"),
+         get_named_compile_time_arg_val("schedule_units"),
+         0,
+         0,
+         schedule_blocks,
+         schedule_cols});
+}
 
 // Derived tile counts for the per-unit circular-buffer blocks.
-constexpr uint32_t q_group_tiles = heads_per_group * q_tiles_per_unit * head_dim_tiles;  // [QC][HB][Dt]
-// Gate sign tile (packer gate): word q_row * num_heads + head = the head's negative-w rows of that q tile-row
+constexpr uint32_t q_group_tiles = num_heads * q_tiles_per_unit * head_dim_tiles;  // [QC][Hi][Dt]
+// Gate sign tile (relu only): word q_row * num_heads + head = the head's negative-w rows of that q tile-row
 // (bit r = tile row r), after the [QC][Hi] gate tiles.
 constexpr uint32_t w_sign_tile = num_heads * q_tiles_per_unit;
-constexpr uint32_t w_group_tiles = w_sign_tile + (packer_gate ? 1 : 0);  // [QC][Hi] (+ sign tile)
-constexpr uint32_t k_chunk_tiles = k_tiles_per_unit * head_dim_tiles;    // [KC][Dt], or [Dt][KC]
+constexpr uint32_t w_group_tiles = w_sign_tile + (apply_relu ? 1 : 0);  // [QC][Hi] (+ sign tile)
+constexpr uint32_t k_chunk_tiles = k_tiles_per_unit * head_dim_tiles;   // [Dt][KC]
 
-// k chunk tile slot of (k column, head-dim step): column-major [KC][Dt], or k-step-major [Dt][KC] on the
-// packer gate so one matmul step reads packer_gate_cols consecutive columns.
-constexpr uint32_t k_chunk_tile(uint32_t k_col, uint32_t dim_tile) {
-    return packer_gate ? dim_tile * k_tiles_per_unit + k_col : k_col * head_dim_tiles + dim_tile;
-}
+// k chunk tile slot of (k column, head-dim step): k-step-major [Dt][KC], so one matmul step reads
+// k_cols_per_pass consecutive columns.
+constexpr uint32_t k_chunk_tile(uint32_t k_col, uint32_t dim_tile) { return dim_tile * k_tiles_per_unit + k_col; }
 
 // Thin wrapper binding the shared work-split formula to this kernel's CT dims: unmasked prefix
 // k-tiles of absolute q-tile-row q_row_abs in a unit. chunk_start_tiles is the per-device runtime
