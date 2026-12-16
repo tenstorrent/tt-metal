@@ -423,6 +423,9 @@ of 32.</p>
 <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code> <cite>input_a</cite> can be copied into a <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code> or <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> <cite>input_b</cite>, and a <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code>
 <cite>input_a</cite> into a <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code> <cite>input_b</cite> when its values are not NaN or -0.0.</p>
 <p>On Blackhole, <cite>input_a</cite> and <cite>input_b</cite> can also be <code class="docutils literal notranslate"><span class="pre">FP8_E4M3</span></code> tensors in ROW_MAJOR layout.</p>
+<p>On Quasar, <cite>input_a</cite> and <cite>input_b</cite> can also be <code class="docutils literal notranslate"><span class="pre">MXFP8_E4M3</span></code>, <code class="docutils literal notranslate"><span class="pre">MXFP8_E5M2</span></code>, <code class="docutils literal notranslate"><span class="pre">MXFP6_E2M3</span></code>,
+<code class="docutils literal notranslate"><span class="pre">MXFP6_E3M2</span></code>, <code class="docutils literal notranslate"><span class="pre">MXFP4</span></code>, <code class="docutils literal notranslate"><span class="pre">MXINT8</span></code>, <code class="docutils literal notranslate"><span class="pre">MXINT4</span></code> or <code class="docutils literal notranslate"><span class="pre">MXINT2</span></code> tensors in TILE layout,
+both of the same dtype. Use <code class="docutils literal notranslate"><span class="pre">ttnn.typecast</span></code> to convert to or from an MX dtype.</p>
 </div>
 <dl class="simple">
 <dt>Memory Support:</dt>

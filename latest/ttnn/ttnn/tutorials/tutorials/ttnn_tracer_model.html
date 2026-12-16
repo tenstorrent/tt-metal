@@ -254,11 +254,7 @@
 <li class="toctree-l3"><a class="reference internal" href="#Model-and-Config-downloading">Model and Config downloading</a></li>
 </ul>
 </li>
-<li class="toctree-l2"><a class="reference internal" href="#Example-3:-Tracing-a-BERT-Layer">Example 3: Tracing a BERT Layer</a><ul>
-<li class="toctree-l3"><a class="reference internal" href="#Example-4:-Trace-models-written-using-ttnn">Example 4: Trace models written using ttnn</a></li>
-<li class="toctree-l3"><a class="reference internal" href="#Close-the-device">Close the device</a></li>
-</ul>
-</li>
+<li class="toctree-l2"><a class="reference internal" href="#Example-3:-Tracing-a-BERT-Layer">Example 3: Tracing a BERT Layer</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="../../onboarding.html">Onboarding New Functionality</a></li>
@@ -323,8 +319,9 @@
   <section id="TT-NN-Tracer-and-BERT-Model-Visualization-Tutorial">
 <h1>TT-NN Tracer and BERT Model Visualization Tutorial<a class="headerlink" href="#TT-NN-Tracer-and-BERT-Model-Visualization-Tutorial" title="Permalink to this heading"></a>
 </h1>
-<p>This tutorial demonstrates how to use TT-NN’s tracer functionality to visualize tensor operations and computational graphs. We’ll explore: 1. Basic tensor operation tracing with PyTorch tensors 2. TT-NN tensor operations with reshaping 3. Tracing a BERT self-attention layer 4. Running and tracing a full BERT model for question answering</p>
+<p>This tutorial demonstrates how to use TT-NN’s tracer functionality to visualize tensor operations and computational graphs. We’ll explore: 1. Basic tensor operation tracing with PyTorch tensors 2. TT-NN tensor operations with reshaping 3. Tracing a BERT self-attention layer</p>
 <p>The tracer is a powerful debugging and optimization tool that helps understand how operations are executed on Tenstorrent hardware.</p>
+<p>A device BERT trace lives in tests/ttnn/integration_tests/bert/test_tracer_bert.py.</p>
 <section id="Import-Libraries">
 <h2>Import Libraries<a class="headerlink" href="#Import-Libraries" title="Permalink to this heading"></a>
 </h2>
@@ -424,8 +421,8 @@ visualize(tensor)
 <section id="Model-and-Config-downloading">
 <h2>Model and Config downloading<a class="headerlink" href="#Model-and-Config-downloading" title="Permalink to this heading"></a>
 </h2>
-<p>We define three functions to download the weights and configuration from Hugging Face.</p>
-<p>For practical purposes, we can also specify a <code class="docutils literal notranslate"><span class="pre">TTNN_TUTORIALS_MODELS_CLIP_PATH</span></code> environment variable to avoid downloading the model. If it is defined, then model and configuration will be loaded from the location indicated by <code class="docutils literal notranslate"><span class="pre">TTNN_TUTORIALS_MODELS_CLIP_PATH</span></code>.</p>
+<p>We define a function that downloads a <code class="docutils literal notranslate"><span class="pre">BertConfig</span></code> and builds a <code class="docutils literal notranslate"><span class="pre">BertSelfOutput</span></code> with fresh weights from that config.</p>
+<p>Set <code class="docutils literal notranslate"><span class="pre">TTNN_TUTORIALS_MODELS_TRACER_PATH</span></code> to a cache directory that contains <code class="docutils literal notranslate"><span class="pre">config_google_bert.json</span></code> to skip the download. The function then reads that config file instead of requesting it from Hugging Face.</p>
 <div class="nbinput nblast docutils container">
 <div class="prompt highlight-none notranslate">
 <div class="highlight"><pre><span></span>[ ]:
@@ -442,40 +439,12 @@ visualize(tensor)
     if cache_dir is not None:
         model_location = Path(cache_dir) / Path("config_google_bert.json")
 
-    # Load model weights (download if cache_dir was not set)
+    # Load the BERT config (download it if the cache directory was not set)
     config = transformers.BertConfig.from_pretrained(model_location)
     model = transformers.models.bert.modeling_bert.BertSelfOutput(config).eval()
 
     return model, config
-
-
-def download_ttnn_bert_config(model_name: str) -&gt; transformers.BertConfig:
-    config_location = model_name  # By default, download from Hugging Face
-
-    # If TTNN_TUTORIALS_MODELS_TRACER_PATH is set, use it as the cache directory to avoid requests to Hugging Face
-    cache_dir = os.getenv("TTNN_TUTORIALS_MODELS_TRACER_PATH")
-    if cache_dir is not None:
-        config_location = Path(cache_dir) / Path("config_ttnn_bert.json")
-
-    # Load config (download if cache_dir was not set)
-    config = transformers.BertConfig.from_pretrained(config_location)
-
-    return config
-
-
-def download_ttnn_bert_model(model_name: str, config: transformers.BertConfig) -&gt; transformers.BertForQuestionAnswering:
-    model_location = model_name  # By default, download from Hugging Face
-
-    # If TTNN_TUTORIALS_MODELS_TRACER_PATH is set, use it as the cache directory to avoid requests to Hugging Face
-    cache_dir = os.getenv("TTNN_TUTORIALS_MODELS_TRACER_PATH")
-    if cache_dir is not None:
-        model_location = Path(cache_dir)
-
-    # Load model weights (download if cache_dir was not set)
-    model = transformers.BertForQuestionAnswering.from_pretrained(model_location, config=config).eval()
-
-    return model
-</pre></div>
+<br></pre></div>
 </div>
 </div>
 </section>
@@ -510,134 +479,6 @@ visualize(output)
 </pre></div>
 </div>
 </div>
-<section id="Example-4:-Trace-models-written-using-ttnn">
-<h2>Example 4: Trace models written using ttnn<a class="headerlink" href="#Example-4:-Trace-models-written-using-ttnn" title="Permalink to this heading"></a>
-</h2>
-<div class="nbinput nblast docutils container">
-<div class="prompt highlight-none notranslate">
-<div class="highlight"><pre><span></span>[ ]:
-</pre></div>
-</div>
-<div class="input_area highlight-none notranslate">
-<div class="highlight"><pre><span></span># Configure the dispatch core type based on the architecture
-# ETH cores are used on newer architectures, WORKER cores on Grayskull
-dispatch_core_type = ttnn.device.DispatchCoreType.ETH
-if os.environ.get("ARCH_NAME") and "grayskull" in os.environ.get("ARCH_NAME"):
-    dispatch_core_type = ttnn.device.DispatchCoreType.WORKER
-
-# Open device with custom configuration
-# - l1_small_size: Set L1 memory allocation to 8KB for small tensors
-# - dispatch_core_config: Configure which cores handle dispatch operations
-device = ttnn.open_device(
-    device_id=0,
-    l1_small_size=8192,
-    dispatch_core_config=ttnn.device.DispatchCoreConfig(dispatch_core_type)
-)
-</pre></div>
-</div>
-</div>
-<div class="nbinput nblast docutils container">
-<div class="prompt highlight-none notranslate">
-<div class="highlight"><pre><span></span>[ ]:
-</pre></div>
-</div>
-<div class="input_area highlight-none notranslate">
-<div class="highlight"><pre><span></span>from models.demos.bert.tt import ttnn_bert
-from models.demos.bert.tt import ttnn_optimized_bert
-from ttnn.model_preprocessing import preprocess_model_parameters
-
-
-def ttnn_bert(bert):
-    """
-    Run and trace a complete BERT model for question answering.
-
-    Args:
-        bert: Either ttnn_bert or ttnn_optimized_bert module
-    """
-    # Use a larger BERT model fine-tuned for question answering
-    model_name = "phiyodr/bert-large-finetuned-squad2"
-    config = download_ttnn_bert_config(model_name)
-
-    # Limit to 1 layer for faster execution in this demo
-    # Full BERT-large has 24 layers
-    config.num_hidden_layers = 1
-
-    # Set batch size and sequence length for input
-    batch_size = 8
-    sequence_size = 384  # Standard for question answering tasks
-
-    # ===== Model Parameter Preprocessing =====
-    # Convert model parameters to TT-NN format and optimize for device
-    # This includes weight packing, layout conversion, and memory placement
-    model = download_ttnn_bert_model(model_name, config)
-    parameters = preprocess_model_parameters(
-        initialize_model=lambda: model,
-        custom_preprocessor=bert.custom_preprocessor,
-        device=device,
-    )
-
-    # ===== Trace BERT Inference =====
-    with trace():
-        # Create dummy input tensors
-        # input_ids: Token IDs from vocabulary
-        input_ids = torch.randint(0, config.vocab_size, (batch_size, sequence_size)).to(torch.uint32)
-
-        # token_type_ids: Segment IDs (0 for question, 1 for context in QA)
-        torch_token_type_ids = torch.ones((batch_size, sequence_size), dtype=torch.uint32)
-
-        # position_ids: Position embeddings (usually just 0 to sequence_length-1)
-        torch_position_ids = torch.ones((batch_size, sequence_size), dtype=torch.uint32)
-
-        # attention_mask: Mask for padding tokens (only for optimized version)
-        # Shape differs between regular and optimized BERT implementations
-        torch_attention_mask = torch.zeros(1, sequence_size, dtype=torch.bfloat16) if bert == ttnn_optimized_bert else None
-
-        # Preprocess inputs for TT-NN format
-        # This converts PyTorch tensors to device tensors with appropriate layout
-        ttnn_bert_inputs = bert.preprocess_inputs(
-            input_ids,
-            torch_token_type_ids,
-            torch_position_ids,
-            torch_attention_mask,
-            device=device,
-        )
-
-        # Run BERT model for question answering
-        # Returns start and end logits for answer span prediction
-        output = bert.bert_for_question_answering(
-            config,
-            *ttnn_bert_inputs,
-            parameters=parameters,
-        )
-
-        # Move output back from device to host for visualization
-        output = ttnn.from_device(output)
-
-    # Visualize the complete BERT computation graph
-    return visualize(output)
-
-
-# Run the optimized BERT implementation
-# This version includes TT-NN specific optimizations for better performance
-ttnn_bert(ttnn_optimized_bert)
-</pre></div>
-</div>
-</div>
-</section>
-<section id="Close-the-device">
-<h2>Close the device<a class="headerlink" href="#Close-the-device" title="Permalink to this heading"></a>
-</h2>
-<div class="nbinput nblast docutils container">
-<div class="prompt highlight-none notranslate">
-<div class="highlight"><pre><span></span>[ ]:
-</pre></div>
-</div>
-<div class="input_area highlight-none notranslate">
-<div class="highlight"><pre><span></span>ttnn.close_device(device)
-</pre></div>
-</div>
-</div>
-</section>
 </section>
 
 

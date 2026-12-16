@@ -433,6 +433,9 @@ of 32.</p>
 give a <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code> or <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> output, and a <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> input a <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code> output when its
 values are not NaN or -0.0.</p>
 <p>On Blackhole, the input and the output can also be <code class="docutils literal notranslate"><span class="pre">FP8_E4M3</span></code> tensors in ROW_MAJOR layout.</p>
+<p>On Quasar, the input and the output can also be <code class="docutils literal notranslate"><span class="pre">MXFP8_E4M3</span></code>, <code class="docutils literal notranslate"><span class="pre">MXFP8_E5M2</span></code>, <code class="docutils literal notranslate"><span class="pre">MXFP6_E2M3</span></code>,
+<code class="docutils literal notranslate"><span class="pre">MXFP6_E3M2</span></code>, <code class="docutils literal notranslate"><span class="pre">MXFP4</span></code>, <code class="docutils literal notranslate"><span class="pre">MXINT8</span></code>, <code class="docutils literal notranslate"><span class="pre">MXINT4</span></code> or <code class="docutils literal notranslate"><span class="pre">MXINT2</span></code> tensors in TILE layout,
+both of the same dtype. Use <code class="docutils literal notranslate"><span class="pre">ttnn.typecast</span></code> to convert to or from an MX dtype.</p>
 </div>
 <dl class="simple">
 <dt>Memory Support:</dt>
