@@ -19,9 +19,23 @@ No device job, no tree change, no push. CPU measures on yyz2-c31u02 only.
   The one difference on a same-seed pair is the prompt: seed 43 at 8 forwards reads 0.505 (short, blx04) /
   0.413 (vd, yyz2-c21u08) against 0.164 (long). No seed-46 voice clip with the short prompt is on record.
 
+- Step 2 read (rows1959.jsonl, derived1959.json, refs1959.json; the note is ROWS-note.txt, posted about 05:02 PST):
+  weak clips = the model's own voice for the long prompt, moved a little towards the reference.
+  On the line alone, to the sent voice: s43 0.16-0.19, s46 0.10-0.23, passing 44/45/47 0.39-0.51, s42 0.29-0.33,
+  s52 0.21-0.24, no-voice clips -0.01-0.10. To the no-voice clips: weak 0.68 (0.54-0.78), passing 0.46, no-voice among
+  themselves 0.80 (other seed same prompt 0.77, same seed 0.91). Pitch does not separate (all 169-204 Hz, ref 167 Hz).
+  Side read, not in the note: invented speech after the line often scores nearer the reference than the line itself
+  (s43 rolled 0.185 line / 0.359 after; s44 8 fwd 0.396 / 0.620; s47 the other way), which is why task 1949's rolled
+  clips read about 0.10 higher on the whole span. Short segments, noisy.
+- Step 3 final: the long prompt = the short prompt of 1p-af (first 364 bytes, sha 10dea3052e2cefd3) + 19 sentences
+  (516 tokens), two of them on the sound. That is the one recipe difference; rung equal (79872).
+  The drivers record the voice differently (1946: path; 1956: hash of the decoded wave), both read voiceB-ref.wav.
+- Step 4 verdict: the prompt, with the seed deciding how far it goes; no request key; not the noise alone.
+  Open: length or the two sound sentences; seed 46 on the short prompt.
+  Job named for the coordinator (message id 5468), not run: ErosMax fast one pass 8 fwd, voice B unshifted + first +
+  last not offset, seeds 43, 46, 44, prompts short / long / short + 2 sound sentences / long without them, 12 clips,
+  about 5 min by estimate, blx04 through its broker; measure with whose1959.py on yyz2-c31u02.
+
 ## Next
-1. rsync out/ back to /home/smarton/fasth3/data/t1959/out/, read DER / PLAIN / ROW lines, judge whose voice.
-2. Copy rows.jsonl, derived.json, refs.json to tt-project/t1959/ and commit (tp-commit).
-3. Note "ROWS weak seeds <HH:MM PST>", verdict, the device job named for the coordinator (message id 5468).
-4. Remove /mnt/raid/smarton/fasth3-t1735/t1959 on yyz2-c31u02 (removal rule), close ledger 10990.
-5. ttp obligation receipt o954, result.json in tt-project/state/runs/7867/.
+1. Remove /mnt/raid/smarton/fasth3-t1735/t1959 on yyz2-c31u02 (removal rule), close ledger 10990.
+2. ttp obligation receipt o954, result.json in tt-project/state/runs/7867/.

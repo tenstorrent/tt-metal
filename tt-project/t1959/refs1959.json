@@ -1,0 +1,64 @@
+{
+ "line": "the quick delivery arrives on tuesday morning before the market opens",
+ "voices": {
+  "A": {
+   "ref_pitch": {
+    "f0_med": 97.4,
+    "f0_p10": 70.2,
+    "f0_p90": 400.0,
+    "voiced_s": 4.03
+   },
+   "utterance_f0_med": [
+    84.4,
+    90.4,
+    90.4,
+    94.7,
+    95.4,
+    97.0,
+    97.4,
+    98.9,
+    101.8,
+    117.9,
+    132.3,
+    149.8
+   ],
+   "same_speaker_cos_min": 0.6347,
+   "same_speaker_cos_median": 0.8169
+  },
+  "B": {
+   "ref_pitch": {
+    "f0_med": 167.4,
+    "f0_p10": 142.7,
+    "f0_p90": 254.1,
+    "voiced_s": 3.44
+   },
+   "utterance_f0_med": [
+    146.1,
+    153.8,
+    156.4,
+    161.1,
+    161.2,
+    163.4,
+    166.0,
+    167.4,
+    171.7,
+    172.1,
+    172.4,
+    177.6
+   ],
+   "same_speaker_cos_min": 0.4712,
+   "same_speaker_cos_median": 0.6608
+  }
+ },
+ "A_ref_to_B_ref": 0.0019,
+ "sent_file": {
+  "dur_s": 6.755,
+  "to_B_ref": 0.9975,
+  "pitch": {
+   "f0_med": 167.4,
+   "f0_p10": 142.7,
+   "f0_p90": 254.1,
+   "voiced_s": 3.44
+  }
+ }
+}
