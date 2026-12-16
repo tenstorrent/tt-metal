@@ -136,9 +136,9 @@ struct InterDomainRouterControl {
     // Bits 15..0 encode the echoed local attempt and bits 31..16 the peer's attempt. Each half holds
     // (attempt % 65535) + 1. A zero word means no flag.
     uint32_t peer_flag;
-    uint32_t padding2[2];
-    // A plane owner can split traffic onto a same-side auxiliary router. The host owns this line independently
-    // of the peer's flag writes.
+    uint32_t padding2[2];  // Keep host writes off the peer's flag line.
+    // a router owning a plane with a same-side aux router (scenario 3): nonzero while it splits onto the aux router,
+    // which the host sets when the aux router connects and clears before it disconnects
     uint32_t split_enabled;
     uint32_t padding3[3];
 };

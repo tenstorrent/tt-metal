@@ -170,7 +170,6 @@ FORCE_INLINE bool exchange_flags(uint32_t peer_attempt, uint32_t attempt, Aborte
 
 FORCE_INLINE bool abandoned(uint32_t request) { return terminating() || inter_domain_request() != request; }
 
-// Both successful and failed handshakes consume attempt numbers.
 FORCE_INLINE uint32_t attempt_number() {
     auto* c = inter_domain_control();
     return c->connects + c->connect_failures + 1;

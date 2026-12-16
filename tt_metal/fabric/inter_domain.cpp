@@ -138,7 +138,6 @@ bool wait_finished(
         .has_value();
 }
 
-// The time a router takes to finish a request that waits on nothing but itself.
 constexpr auto kRouterAnswer = std::chrono::seconds(5);
 
 const RouterChannelLayout& layout_of(const InterDomainPort& port) {
@@ -341,6 +340,7 @@ void disconnect_inter_domain(const InterDomainPort& port, bool force, std::chron
         "inter-domain: {} eth channel {} has no connectable router (its link is down or it has none)",
         port.node,
         port.eth_chan);
+    // nothing more splits onto it: what already did drains with the rest of its traffic
     set_split(port, false);
     const auto before = get_inter_domain_control(port);
     if (drained(before)) {
