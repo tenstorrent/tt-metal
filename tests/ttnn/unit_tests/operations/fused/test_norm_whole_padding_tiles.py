@@ -211,12 +211,8 @@ def test_norm_rank_one_tile_affine_with_whole_padding_tiles(device, norm, affine
     def rank_one_at_width_128(t):
         if t.shape[-1] == 128:
             return tile(t)
-        row = ttnn.tilize_with_val_padding(
-            ttnn.from_torch(t.reshape(1, -1), layout=ttnn.ROW_MAJOR_LAYOUT, device=device),
-            ttnn.Shape([32, 128]),
-            _PAD_VALUE,
-        )
-        return ttnn.reshape(row, ttnn.Shape([t.shape[-1]]), ttnn.Shape([128]))
+        row_major = ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        return ttnn.tilize_with_val_padding(row_major, ttnn.Shape([32, 128]), _PAD_VALUE)
 
     plain = tile(torch_input)
     expected = ttnn.to_torch(norm(plain, weight=tile(torch_gamma[:96]), bias=tile(torch_beta[:96])))
