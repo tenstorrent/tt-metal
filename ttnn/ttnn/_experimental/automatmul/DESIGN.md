@@ -8127,7 +8127,10 @@ posted-fence prices, release 332: 2D (2) median +0.00 %, max +0.13 % ((1): max +
 p90 +8.9 %, max +13.0 % (the astream issue per 1 KiB command binds: dt_dn_fp32_m32, notra_m128_k4096 prep, l70_qkv,
 q27_qkvg_p128, l70_wo); 1D in0 split median +0.1 %, max +17 % (il_q27 m128 prep); ILNOC1 off up to +31 % (rejected: four
 cells over tt). Next: price (1) a stateful 1 KiB issue (per-piece cost by probe) and (2) 1024 + 64 B il cross reads with
-ILNOC1 kept; scope by the fabric bit (in the program-cache key) only if they stay expensive.
+ILNOC1 kept; scope by the fabric bit (in the program-cache key) only if they stay expensive. In that scope too (merge
+of NWT-3, 2026-12-16): the batched mode's in0 sender (mm2d_in0_sender.cpp on RISCV_1 / NoC1, build_batched_program;
+before NWT-3 and in every L1 variant) reads a DRAM activation at full tile size with no AMM_RD1; the audit calls it SAFE
+only because the fabric-write term applies to fabric programs, so the fabric bit must give it AMM_RD1 (and its price).
 
 **Pricing** (first principles, `noc::fence_cyc`): the closing term after the writer's last page is
 nb x C_ISS_FLOOR + 2 (L_INJ + L_EJ) + L_HOP x 29 + T_SVC_L1 + T_SVC_DRAM_X + 2 flits, nb = the banks the core's pages
