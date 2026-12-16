@@ -6,6 +6,8 @@ lists EVERY lever explicitly per B.  ``expected_levers`` runs ``apply_lever_defa
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 from unittest import mock
 
@@ -43,7 +45,9 @@ def expected_levers(B: int, k: int = 1) -> dict:
     """``{env name: value}`` the frozen decode turns on for the MTP V2 ring round at batch ``B`` (computed on a scratch environment, the live one is untouched)."""
     m = _model()  # imports ttnn: it must see the real environment (a first import inside the scratch one segfaults)
     scratch = {n: v for n, v in os.environ.items() if not n.startswith("QWEN4_")} | {"QWEN4_MTP_K": str(k)}
-    with mock.patch.dict(os.environ, scratch, clear=True):
+    with mock.patch.dict(os.environ, scratch, clear=True), contextlib.redirect_stdout(
+        io.StringIO()
+    ):  # the scratch run prints a 'levers on' banner of the TABLE, not of the server env (D-772)
         m.apply_lever_defaults(B, v2=True, ring=True)
         return {n: v for n, v in os.environ.items() if n.startswith("QWEN4_") and n != "QWEN4_MTP_K"}
 
