@@ -41,6 +41,14 @@ inline void llk_unpack_AB_init(
         LLK_ASSERT(
             get_operand_tensor_shape(operandA_id) == get_operand_tensor_shape(operandB_id),
             "unpack_AB: both operands must have the same tile shape");
+        // An MX tile stores all its scales before all its data, but a 2-face tile is unpacked one face at a time,
+        // so the second face would read its scales from the data. Only 1- and 4-face MX tiles are supported.
+        const std::uint32_t num_faces = get_operand_tensor_shape(operandA_id).total_num_faces();
+        LLK_ASSERT(
+            !(is_mx_format(static_cast<DataFormat>(unpack_src_format[operandA_id])) ||
+              is_mx_format(static_cast<DataFormat>(unpack_src_format[operandB_id]))) ||
+                num_faces == 1 || num_faces == ckernel::MAX_NUM_FACES,
+            "unpack_AB: MX operands support 32x32 and 16x16 tiles only");
     } else {
         // The broadcast LLK indexes L1 in whole tiles (tt-metal #47597).
         LLK_ASSERT(
