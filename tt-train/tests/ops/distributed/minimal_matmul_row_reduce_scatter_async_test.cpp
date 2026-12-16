@@ -561,24 +561,31 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, Rank4Operands) {
 
 TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, BatchEntries) {
     constexpr uint32_t batch = 3;
+    // Two N blocks per core, so the batch entries travel in both ring directions.
+    const ttnn::CoreCoord grid{4, 2};
+    const Block block{8, 8, 1, 4, 1};
     Problem p = make_problem({batch * 1024, 64, 128}, ring_size());
     p.batch = batch;
+    ASSERT_GT(plan(p.shape, block, grid, 2, true, false).N_blocks, 1U);
     DeviceInputs in = upload(p, false, 2, true);
     for (auto& x : in.x) {
         x = ttnn::reshape(x, ttnn::Shape({batch, 1, p.shape.M / batch, p.shape.K}));
     }
-    run(p, in, {.num_links = 2, .bidirectional = true, .num_calls = 2});
+    run(p, in, {.num_links = 2, .bidirectional = true, .block = block, .num_calls = 2, .grid = grid});
 }
 
 // With transpose_a the batch entries stack along K: the product is that of the [K, M] matrix.
 TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, TransposeABatchEntries) {
     constexpr uint32_t batch = 2;
+    const ttnn::CoreCoord grid{4, 2};
+    const Block block{8, 8, 1, 4, 1};
     const Problem p = make_problem({512, batch * 128, 384}, ring_size(), false, true);
+    ASSERT_GT(plan(p.shape, block, grid, 2, true, true).N_blocks, 1U);
     DeviceInputs in = upload(p, false, 2, true);
     for (auto& x : in.x) {
         x = ttnn::reshape(x, ttnn::Shape({batch, 1, p.shape.K / batch, p.shape.M}));
     }
-    run(p, in, {.num_links = 2, .bidirectional = true, .num_calls = 2});
+    run(p, in, {.num_links = 2, .bidirectional = true, .block = block, .num_calls = 2, .grid = grid});
 }
 
 TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, SeveralMAndNBlocksPerCore) {
