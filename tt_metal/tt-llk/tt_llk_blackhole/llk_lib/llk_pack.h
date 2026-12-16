@@ -88,8 +88,9 @@ inline void _llk_pack_configure_addrmod_()
  * @param num_tiles: Number of tiles processed per MOP run.
  * @note Unlike Wormhole, no pack_dst_format, partial_face, or narrow_tile MOP arguments are needed.
  *       Blackhole has one packer: face_r_dim/tile_c_dim select its interfaces and loop counts, while
- *       configure_pack/set_packer_config handle BFP partial-face exponent sizing. Narrow tilize uses
- *       the Default MOP through pack_init_apply rather than the full-width row-unswizzling MOP.
+ *       configure_pack/set_packer_config handle BFP partial-face exponent sizing.
+ * @note The Tilize MOP unswizzles rows across two face columns, so it assumes full-width
+ *       (tile_c_dim == TILE_C_DIM) tiles.
  * @note @ref _llk_pack_configure_addrmod_ must have programmed the ADDR_MOD slots for the same pack_mode.
  */
 template <PackMode pack_mode = PackMode::Default, bool zero_output = false>
@@ -377,6 +378,9 @@ namespace llk_pack_internal_bh
  * @param num_tiles: Number of tiles processed per MOP run.
  * @note Init owns the packer X (datum) counter (SETADCXX): every init programs its own value, mirroring
  *       the Wormhole contract. On Blackhole the value is always a single row (FACE_C_DIM - 1).
+ * @note PackMode::Tilize with tile_c_dim < TILE_C_DIM (narrow tiles) falls back to PackMode::Default:
+ *       narrow tilize unpack already leaves the faces in row-major order, and the Tilize MOP's row
+ *       unswizzling assumes full-width tiles.
  * @note mutex_ADC has to match the value given to @ref _llk_pack_ ; guarding only one of the two
  *       leaves unguarded SETADC issues. Supported for PackMode::Default only.
  */
