@@ -81,10 +81,8 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
     indirect=True,
 )
 
-# Gates per case: top-k recall, the main gate, and the scores' PCC (structural) and NRMSE (precision) against the
-# oracle. The clean values are bit-identical on repeat and on both 4x4 tray halves, so each is the case's worst clean
-# chunk with only the log's rounding as margin: its error (1 - recall, 1 - PCC, NRMSE) rounded up to two significant
-# digits; the clean value is beside it. The faults, on the oracle: recall 0.72 .. 0.89, score PCC 0.69 .. 0.94, score NRMSE 0.45 .. 1.42.
+# Keep the original chain's recall and score limits for both implementations. The comments below
+# record the chain's worst clean chunks. The fused path must meet the same limits.
 SCORE_BARS = {
     "reduced": {"pcc_threshold": 0.99949, "nrmse_threshold": 0.043},  # 0.99950, 0.04234
     "ml4": {"pcc_threshold": 0.99968, "nrmse_threshold": 0.038},  # 0.99969, 0.03714
@@ -320,7 +318,7 @@ def _to_device(mesh_device, rows, chunk):
     )
 
 
-def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None):
+def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None, *, force_chain=False):
     """The layers over _CHUNKS chunks against the oracle (_check_chunk and the output gate). With `weight_cache_path`
     each layer's TTNN cache is built there first (ttMLA.build_ttnn_cache) and the layers load from it alone."""
     config, chunk = _config(case)
@@ -335,6 +333,9 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
         mesh_device, device_params, config, chunk, layers, {l: w[1] for l, w in weights.items()}, weight_cache_path
     )
 
+    assert mla[0]._indexer._use_fused_stem
+    if force_chain:
+        monkeypatch.setattr(mla[0]._indexer, "_use_fused_stem", False)
     logits = []
     score = TtIndexerBase.score
 
@@ -423,6 +424,14 @@ def test_ml4_indexer_chunked_prefill(mesh_device, device_params, monkeypatch, ca
 @_ML4_STAGE_4X4
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(0)
+def test_ml4_indexer_direct_query_fallback(mesh_device, device_params, monkeypatch):
+    """Check the direct-query SSMax fallback against the same oracle as the fused path."""
+    _run(mesh_device, device_params, monkeypatch, "reduced", (0,), force_chain=True)
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
 def test_ml4_mla_full_shared_is_deterministic(mesh_device, device_params):
     """The MLA block's determinism owner for Mistral Large 4 (SSMax, LeRoPE, direct Q and the indexer): the model's
     full -> shared window (16 -> 17, model dimensions, top-k 2048) over two chunks, the second at an offset through the
@@ -493,14 +502,16 @@ def test_ml4_indexer_from_weight_cache(mesh_device, device_params, monkeypatch, 
 
 
 def _no_ssmax(monkeypatch):
-    def unscaled(self, q, position_terms, dtype):
-        if q.dtype == dtype:
-            return q
-        cast = ttnn.typecast(q, dtype)
-        ttnn.deallocate(q)
-        return cast
+    # Replace the device's per-head SSMax factors with 0 * log(pos+1) + 1.
+    # The oracle still receives the checkpoint coefficients.
+    from models.demos.deepseek_v3_d_p.tt.mla import indexer
 
-    monkeypatch.setattr(TtIndexerBase, "_ssmax_scale_rows", unscaled)
+    make_weight = indexer.ssmax_weight_host
+
+    def unscaled(scale, bias, head_dim):
+        return make_weight(torch.zeros_like(scale), torch.ones_like(bias), head_dim)
+
+    monkeypatch.setattr(indexer, "ssmax_weight_host", unscaled)
 
 
 def _unnormalized_queries(monkeypatch):

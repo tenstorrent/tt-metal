@@ -15,6 +15,7 @@ v3.1 (no indexer weights → ttMLA never builds it).
 import os
 import time
 from dataclasses import dataclass
+from itertools import cycle
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -629,21 +630,16 @@ class TtIndexerBase:
         self._q_hadamard_per_call = self._index_hadamard is not None and self._index_rope_dim != 0
         if self._index_hadamard is not None and self._index_rope_dim == 0 and self._idx_wq_b is not None:
             self._idx_wq_b = self._fold_q_hadamard(self._idx_wq_b)
-        # Fixed per layer: the stem (write_k, the q projection / heads / RoPE / Hadamard, the head weights). Where the
-        # op covers the configuration, ttnn.experimental.indexer_fused (_fused_stem) is the only stem: a Blackhole TP
-        # group (tp_factor > 1), the NoPE stem without rotation (Kimi-K3.1) and interleaved RoPE + Hadamard (GLM-5.3).
-        # The TTNN chain (_chain_stem) stays only for what the op does not take: non-Blackhole, TP = 1, key-only
-        # layers (the MTP kv-only layers write k and nothing else), DS-V3.2's half-split RoPE (_rope_perm), RoPE
-        # without the Hadamard rotation, or a Hadamard without RoPE. Do not add callers or features to the chain for
-        # Kimi / GLM; once the op covers the rest, the chain goes. Same weights as the chain: no extra memory.
+        # Latent Q uses the fused projection. Direct Q reduces over TP first and uses the
+        # same Q cores for SSMax. On its NoPE layers only the keys still need the rotation.
         rope = self._index_rope_dim != 0
+        rotated = self._index_hadamard is not None
         self._use_fused_stem = (
             self._is_blackhole
             and self.tp_factor > 1
             and not key_only
-            and not self._queries_from_hidden  # indexer_fused projects a q latent, not the hidden state
             and self._rope_perm is None
-            and rope == (self._index_hadamard is not None)
+            and ((self._ssmax and rotated) if self._queries_from_hidden else rope == rotated)
         )
         if self._use_fused_stem:
             # The op's shape limits a layer fixes at build, so a configuration that breaks them fails here rather than on
@@ -663,9 +659,44 @@ class TtIndexerBase:
                 sp_axis=sp_axis,
                 tp_axis=tp_axis,
                 epsilon=self._index_k_norm_eps,
-                rotation=self._index_hadamard if rope else None,
+                rotation=self._index_hadamard,
                 num_links=ccl_num_links,
             )
+
+            if self._queries_from_hidden:
+                width = config.hidden_size // self.tp_factor
+                self._q_norm_resources = tt_ccl.get_layer_shared(
+                    ("indexer_q_layernorm", self.active_seq_len_local, width, tp_axis, ccl_num_links),
+                    lambda: self._build_q_norm_resources(width),
+                )
+
+    def _build_q_norm_resources(self, width):
+        """Keep two sets of stats and semaphores across trace replays to absorb TP skew."""
+        mesh = self.mesh_device
+        recip = ttnn.from_torch(
+            torch.arange(1, width + 1, dtype=torch.float32).reciprocal().reshape(1, 1, 1, width),
+            device=mesh,
+            dtype=ttnn.float32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        x = ttnn.empty(
+            (1, 1, self.active_seq_len_local, width),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        pairs = []
+        for _ in range(2):
+            semaphores = [ttnn.create_global_semaphore(mesh, self.tt_ccl.sub_device_crs, 0)]
+            stats = ttnn.experimental.dit_fused_distributed_layernorm_create_stats_buffer(
+                x, self.tp_axis, mesh, num_links=self.ccl_num_links
+            )
+            pairs.append((semaphores, stats))
+        ttnn.deallocate(x)
+        ttnn.synchronize_device(mesh)
+        return recip, cycle(pairs)
 
     @property
     def tp_shard_kv_axis(self):
@@ -894,11 +925,43 @@ class TtIndexerBase:
         """This TP rank's query rows from the hidden state: wq_b(q_input_norm(hidden)), [1, 1, S/(sp*tp), H_idx*D_idx]
         bf16, the rows linear(qr_local, wq_b) gives on the q-latent path.
 
-        hidden_states [1, 1, S/sp, hidden/tp] is sharded over TP on hidden, so the LayerNorm needs each row's global
-        mean and variance: every chip reduces its slice (layer_norm_pre_all_gather, fp32 sums), the partial sums are
-        gathered over TP, and each chip normalizes its slice with them (layer_norm_post_all_gather, its slice of the
-        weight and bias). wq_b is sharded on hidden the same way, so the fused matmul + reduce-scatter over rows sums
-        the slices and leaves this rank its own rows."""
+        Each TP rank owns a slice of hidden and wq_b. The distributed LayerNorm shares row statistics
+        across ranks in one program on the fused path. The matmul reduces the partial projections over
+        TP and scatters the resulting rows to their owners."""
+        if self._use_fused_stem:
+            recip, pairs = self._q_norm_resources
+            semaphores, stats = next(pairs)
+            normed = ttnn.experimental.dit_fused_distributed_layernorm(
+                hidden_states,
+                self.tp_axis,
+                self.mesh_device,
+                semaphores,
+                topology=self.tp_ccl_topology,
+                epsilon=self._index_k_norm_eps,
+                weight=self._idx_q_norm_w,
+                bias=self._idx_q_norm_b,
+                persistent_output_buffer=stats,
+                num_preferred_links=self.ccl_num_links,
+                dtype=ttnn.bfloat16,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                reciprocals=recip,
+            )
+        else:
+            normed = self._normalize_query_rows(hidden_states)
+        q = ttnn.experimental.matmul_reduce_scatter_prefill(
+            normed,
+            self._idx_wq_b,
+            cluster_axis=self.tp_axis,
+            scatter_dim=-2,
+            topology=self.tp_ccl_topology,
+            num_links=self.ccl_num_links,
+            # Keep every matmul grid row for ML4's 640-row TP4 indexer projection.
+            use_column_major_ccl=self._use_fused_stem and self.tp_factor == 4 and self.active_seq_len_local == 640,
+        )
+        ttnn.deallocate(normed)
+        return q
+
+    def _normalize_query_rows(self, hidden_states):
         stats = ttnn.layer_norm_pre_all_gather(
             hidden_states, compute_kernel_config=self.hifi4_fp32_compute_kernel_config, dtype=ttnn.float32
         )
@@ -918,7 +981,7 @@ class TtIndexerBase:
             cluster_axis=self.tp_axis,
         )
         ttnn.deallocate(stats)
-        normed = ttnn.layer_norm_post_all_gather(
+        return ttnn.layer_norm_post_all_gather(
             hidden_states,
             gathered,
             epsilon=self._index_k_norm_eps,
@@ -928,16 +991,6 @@ class TtIndexerBase:
             dtype=ttnn.bfloat16,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        q = ttnn.experimental.matmul_reduce_scatter_prefill(
-            normed,
-            self._idx_wq_b,
-            cluster_axis=self.tp_axis,
-            scatter_dim=-2,
-            topology=self.tp_ccl_topology,
-            num_links=self.ccl_num_links,
-        )
-        ttnn.deallocate(normed)
-        return q
 
     def _ssmax_scale_rows(self, q: ttnn.Tensor, position_terms: ttnn.Tensor, dtype) -> ttnn.Tensor:
         """SSMax (HF MistralLarge4TextSoftmaxScaling on the indexer queries): q's rows [1, 1, S/(sp*tp), H_idx*D_idx]
@@ -1091,9 +1144,11 @@ class TtIndexerBase:
         metadata,
         query_scale_terms,
     ):
-        """The unfused stem: write_k, then the q projection / heads / RoPE / Hadamard, then the head weights. Kept only
-        for the configurations indexer_fused does not take (see _use_fused_stem in __init__); Kimi-K3.1 and GLM-5.3
-        run _fused_stem."""
+        """Run separate K, Q and head-weight ops for configurations outside the fused stem's contract.
+
+        Blackhole TP groups use the fused path for supported Kimi, GLM and ML4 layers.
+        See _use_fused_stem in __init__ for the exact conditions.
+        """
         a = self.index_args
         self.write_k(
             hidden_states,
@@ -1203,7 +1258,7 @@ class TtIndexerBase:
         metadata,
         query_scale_terms,
     ):
-        assert query_scale_terms is None, "the fused indexer has no SSMax"
+        assert (query_scale_terms is not None) == self._ssmax
         # cache_layer_idx arrives mapped (score() applies _cache_slot).
         # Positions: the runtime's persistent metadata tensors (read on device, rewritten between trace replays), else
         # host ints, which allocate nothing and are baked into a trace at capture, as the chain's are.
@@ -1212,10 +1267,8 @@ class TtIndexerBase:
         else:
             end_pos = start_pos + seq_len * self.sp_factor
             slot, kv, valid = int(cache_user_id), int(start_pos), int(end_pos if actual_end is None else actual_end)
-        # The op takes hidden_states interleaved in DRAM or L1 (GLM-5.3's chunked attn_norm writes L1, Kimi-K3.1's
-        # DRAM: both go in as they are) and qr DRAM interleaved. From ttMLA, qr always arrives so (_q_a_norm_rows
-        # writes DRAM, TP-local: qr_tp_local=True), so the mesh_partition below is dead there, as in _chain_stem. The
-        # conversions only serve other callers (e.g. a sharded input).
+        # Hidden states may be interleaved in L1 or DRAM. The fused Q cores consume
+        # TP-local DRAM rows of either the latent or the two SSMax position terms.
         dram = ttnn.DRAM_MEMORY_CONFIG
         h_mc = hidden_states.memory_config()
         h_as_is = h_mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED and h_mc.buffer_type in (
@@ -1223,7 +1276,13 @@ class TtIndexerBase:
             ttnn.BufferType.L1,
         )
         h = hidden_states if h_as_is else ttnn.to_memory_config(hidden_states, dram)
-        q_in = qr if qr_tp_local else ttnn.mesh_partition(qr, dim=2, cluster_axis=self.tp_axis)
+        projected_q = None
+        if self._queries_from_hidden:
+            assert qr is None
+            projected_q = self._hidden_query_rows(h)
+            q_in = ttnn.mesh_partition(query_scale_terms, dim=2, cluster_axis=self.tp_axis)
+        else:
+            q_in = qr if qr_tp_local else ttnn.mesh_partition(qr, dim=2, cluster_axis=self.tp_axis)
         if q_in.memory_config() != dram:
             q_in = ttnn.to_memory_config(q_in, dram)
         q, weights = ttnn.experimental.indexer_fused(
@@ -1232,7 +1291,7 @@ class TtIndexerBase:
             self._idx_wk,
             self._idx_knorm_w,
             self._idx_knorm_b,
-            self._idx_wq_b,
+            self._idx_ssmax if self._queries_from_hidden else self._idx_wq_b,
             self._idx_wproj,
             index_kv_cache,
             slot,
@@ -1240,8 +1299,13 @@ class TtIndexerBase:
             valid,
             layer_idx=cache_layer_idx,
             rope_tensors=rope_tensors if self._index_rope_dim != 0 else None,
+            projected_q=projected_q,
+            # HiFi2 misses ML4's indexer score error gate with SSMax.
+            compute_kernel_config=self.hifi4_fp32_compute_kernel_config if self._queries_from_hidden else None,
             **self._fused_args,
         )
+        if projected_q is not None:
+            ttnn.deallocate(projected_q)
         if h is not hidden_states:
             ttnn.deallocate(h)
         if q_in is not qr:
