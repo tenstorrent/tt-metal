@@ -139,7 +139,7 @@ Table: `tt-project/t1970/p1-1-gate.txt` (rows: `/home/smarton/fasth3/data/t1970/
   files, the `ttp note` lines; reused: task 1965's kit, chainlib, fasth3_ab.py, fasth3-reconcile, the blx04-submit
   template, build 91b739f8f40b.
 
-## Run 7941 (07:53-08:10 PST): job 061, the verdict, the land head
+## Run 7941 (from 07:53 PST): job 061, the verdict, the land head
 
 - Job 061 (blx04 broker, chain `chain1970b`, swapped order: head 90c025da513e first, ltx-rt 02551066d492 second,
   07:44:48-07:51:16 PST, AICLK 1350, 377 s after a 607 s wait): byte-equal 15 of 15 pairs, picture and sound.
@@ -168,20 +168,27 @@ Table: `tt-project/t1970/p1-1-gate.txt` (rows: `/home/smarton/fasth3/data/t1970/
 - Ponytail lane on 506d7a066743 (fresh opus subagent): pass, `$TTP_RUN_DIR/ponytail.json` of run 7941. Notes: the
   `k.load()` loop (pipeline_minimax_h3.py:3089) and `pictures = None` (:3087) do nothing; both go with the
   follow-up on the open cuts, so the landed patch is the measured one.
-- `ttp push --detach` refused: `ttp checks` must pass on the head first. `ttp checks --detach` started 08:02 PST
+- `ttp push --detach` refused: `ttp checks` must pass on the head first. `ttp checks --detach` started 08:00 PST
   (pid 934038, output `runs/7941/checks.out`, rc `runs/7941/checks.rc`). The worktree stays on
   `ttp/t1970-piece1-land` while it runs; this notes commit was made without a switch.
 
+## Landed (08:05 PST)
+
+- `ttp checks` passed on 506d7a066743 (4 checks; the added test rerun 5 times). `ttp push --detach` rebased it over
+  one more ltx-rt commit (3681ba9b426b, MINIMAX_H3_LCM_DEVICE_STEP raises on a bad value) and pushed
+  **48f12d1a583590083739422dd4fa419584e91e04** to ltx-rt at 08:05 PST; patch-id 5b3b7dd2c57c4d2e, the measured
+  patch. The four ltx-rt commits since the measured base touch the pipeline file only at the LCM decision and a
+  moved `torch.no_grad()` decorator, not at the picture code. No device job on the landed head.
+- `ttp note "landed: 48f12d1a5835 ..."` sent.
+- Gap row: `fasth3-gap-row beyond-list 0.01 48f12d1a5835 1970` (plain; tp-commit 13a20bb03100 in the project root;
+  gap left 6.63 s on the page's 3.73 s line). 0.01 s is the pooled wall of both jobs and both forms (-0.011 s); the
+  3 + 1 Euler form's wall alone is flat (+0.002 s), its encode part -0.013 s.
+- Owners: 1970 added to beyond-list in `tt-project/harness/bin/fasth3-rows-owners.json`. tp-commit refuses that
+  file (the harness is a repository of its own), so it is commit b59e6ca3 on the harness repository's main, that
+  path only, as task 1972 did (8a950d98). `tp-commit --check` lists nothing.
+- sulphur note 76d5043eb8576af2 (commit, rows, serve line c43101b15110 does not contain it, nothing to set).
+- Serve line check: `git merge-base --is-ancestor 48f12d1a5835 c43101b15110` exits 1.
+
 ## Next step
 
-1. `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/7941` (exit 0: finished). Passed:
-   in the worktree (on `ttp/t1970-piece1-land`, head 506d7a066743, clean) `ttp push --detach`; copy
-   `runs/7941/ponytail.json` into the new run folder first. Failed: read `checks.out`; a failure that is the same
-   on origin/ltx-rt is `ttp checks --target origin/ltx-rt`'s to excuse; the two touched files pass by exact path.
-2. After `pushed <sha>`: `ttp note "landed: <sha> minimax_h3: a frame request shrinks and hashes its pictures on a
-   host thread beside the prompt encode"`; `fasth3-gap-row` (usage first; row beyond-list, 0.01, sha, 1970); add
-   1970 to beyond-list's owners in `tt-project/harness/bin/fasth3-rows-owners.json` (project root, tp-commit);
-   `ttp note --to sulphur` (commit, rows, serve line c43101b15110 does not contain it; no key to set; ends
-   `[Authored by AI]`); `sulphur note <id>` here; `git switch` back to the task branch; `tp-commit --check`.
-3. Hand-off in the run's result.json (message for the chat: per piece landed or not, seconds, byte rows, clip time
-   against 8.0 s; piece 2's split and the forms its path covers).
+None for piece 1. Piece 2 stays stopped at its stop condition. Open cuts are in the hand-off's follow-ups.
