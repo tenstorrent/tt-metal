@@ -38,3 +38,24 @@
   pme.lowres_noise_rows, pme.lowres_handoff_rows. Frames sha of base seed 42 must stay 3ee162098ec44705.
   Job script: copy of t1936/job1936c.sh -> t1940/job1940c.sh (Q=$T/t1940); stage script copy of stage1936c.sh.
 - Next: write driver + job + stage, stage, send job 1 (10 s with saves), then 5 s twin; beside it stage the ComfyUI decode rig on c31u02.
+
+## State 16:45 PST 12-15 (run 7720)
+
+- Device chain running: `ttp detach t1940-c21` (log `tt-project/state/runs/7720/t1940-c21.log`, rc `.../t1940-c21.rc`;
+  check `tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7720/t1940-c21.rc`).
+  Started 16:40 PST, raw low-step file present on yyz2-c21u08 (sha256 equal). Step a: label `s42a`, env `s42.env`
+  (seed 42, 243 frames, `T1940_SAVE=1`); step b: label `s42f121`, env `s42f121.env` (121 frames, the 5 s twin).
+  Results land in `/home/smarton/fasth3/data/t1940/c21/out/<label>/` (clips, rows.jsonl, `lat/<arm>-s42-f<N>-j<job>-c<n>/index.json` + .npy).
+  Clip of step a must have frames sha prefix `3ee162098ec44705` (task 1936's base clip of that box).
+- Files: `gen1940.py` (makes `box/drive1940.py` from task 1936's driver: recorder of stage-boundary tensors behind
+  `T1940_SAVE=1`, `T1940_FRAMES`), `job1940c.sh`, `stage1940c.sh` (staged: 12 files equal on the box), `chain1940.sh`.
+- Not saved in job a: latents after forwards 1 and 2 of the small pass (they stay on the device under Euler).
+- LightX2V 5 s twin: no kit runs on c21u08's tree (task 1912's was wired to yyz2-d30u08, not ours since order o946).
+  Plan: judge 5 s from the ErosMax 5 s twin's own end window beside its 10 s rows; LightX2V 5 s only if cheap.
+- yyz2-c31u02: cores 21-31 and 0,3 (1 and 2 carry the box's wekanode), nice 19. Nothing staged there yet.
+  Next: stage ComfyUI 89f6f3d5 + venv + video VAE in `/mnt/raid/smarton/fasth3-t1940` (job1495.sh pattern), decode the
+  `_decode_video` rows of job a with `tt-project/t1342/xdec1342.py` (fp32), export k25 on blx04, shim.py row,
+  `em4_refvae_s42_cpu.mp4` + README entry.
+- Order o946 (yyz2-d30u08, yyz2-d35u02 not ours): nothing of this task touches them; nothing changed for it.
+- Ledger: #10871 (c21u08 folder + raw file), #10872 (blx04 data folder). Task 1936's #10859, #10854 are mine to close
+  at clean-up (follow-up 23027, rule of message id 5106).
