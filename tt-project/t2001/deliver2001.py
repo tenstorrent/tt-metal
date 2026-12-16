@@ -144,6 +144,22 @@ def wav_info(p):
         return f"header not read here ({e})"
 
 
+def probe(clip):
+    """Picture and sound track of an mp4-only clip, as ffprobe reads the file its sender returned."""
+    r = subprocess.run([CPU, "ffprobe", "-v", "error", "-show_entries",
+                        "stream=codec_type,codec_name,width,height,avg_frame_rate,nb_frames,sample_rate,channels:format=duration", "-of", "json", str(clip)],
+                       timeout=120, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        j = json.loads(r.stdout[r.stdout.index("{"):])
+        v = next(s for s in j["streams"] if s["codec_type"] == "video")
+        s = next(s for s in j["streams"] if s["codec_type"] == "audio")
+        n, d = (int(x) for x in v["avg_frame_rate"].split("/"))
+        return (f"{v['width']}x{v['height']}, {v['nb_frames']} frames, {n / d:g} fps, {v['codec_name']}, {float(j['format']['duration']):.3f} s; "
+                f"sound track {s['codec_name'].upper()}, {s['sample_rate']} Hz, {s['channels']} channel(s)")
+    except (ValueError, KeyError, StopIteration, ZeroDivisionError) as e:
+        return f"ffprobe not read here ({type(e).__name__})"
+
+
 def one(a, dest):
     """Reader, picture and the three files of one arm. Returns the facts INDEX.txt and ROWS.txt print."""
     name, arm, d = a["name"], a["arm"], Q / "out" / a["dir"]
@@ -198,7 +214,7 @@ def one(a, dest):
         files.append((t.name, t.stat().st_size, h))
     box, job, commit = facts(a, d)
     return {"a": a, "row": row, "done": done, "files": files, "box": box, "job": job, "commit": commit, "wav": wav_info(dest / f"{name}.wav"),
-            "order": order(d, arm), "src": str(clip)}
+            "order": order(d, arm), "src": str(clip), "probe": probe(clip) if a["sound"] == "mp4" else None}
 
 
 def num(v, nd=2):
@@ -244,6 +260,7 @@ def rows_text(got, missing, failed, stamp):
 
 def index_text(got, missing, failed, stamp):
     first, prompt, srcclip = Q / "in/first.png", Q / "in/prompt.txt", Path("/home/smarton/relayer-momo/mallow/src/sand-slack.mp4")
+    ext = [a["name"] for a in [g["a"] for g in got] + [a for a, _ in failed] + missing if a["sound"] == "mp4"]
     L = ["INDEX: the mallow clips (task 2001). Written " + stamp + " by tt-project/t2001/deliver2001.py from tt-project/t2001/arms.tsv.",
          "",
          "scene: frame 0 of sand-slack.mp4, cropped and scaled to 1344x768, as first and last picture",
@@ -253,6 +270,7 @@ def index_text(got, missing, failed, stamp):
          f"  prompt file   ({prompt}) sha256 {sha(prompt)}",
          "  seed 42, 243 frames, 24 fps, 1344x768",
          "the clips keep the raw pipeline sound and picture: serving's post steps (video filter, sound set to -18 dB, frame 0 pinned) are not applied.",
+         *([f"not so for {', '.join(ext)}: the file TT Console returned, unchanged (Console's own post steps, AAC sound track)."] if ext else []),
          "per clip: <name>.mp4 = the clip, copied unchanged; <name>.wav = its raw sound (the vocoder output, 16-bit PCM; mp4-only clip: its sound",
          "track decoded); <name>.png = waveform and spectrogram of left, right, mid and side, the same scales in every picture. Rows: ROWS.txt.",
          "authors' reference: none for this scene",
@@ -263,6 +281,12 @@ def index_text(got, missing, failed, stamp):
         took = "not recorded"
         if "plan_clip_s" in dn:
             took = f"{dn['plan_clip_s']} s (plan_clip_s: wall seconds of this clip's pipeline call, as the driver logged it" + (f"; {g['order']}" if g["order"] else "") + ")"
+        ours = a["sound"] != "mp4"  # an mp4-only clip is one request to TT Console (console2001.py), not a run of our pipeline
+        if not ours:
+            keys = "none of ours: " + (f"{dn.get('requests')} request (POST /v1/video/jobs: model, prompt, duration {dn.get('duration')}, seed, first and last picture as JPEG; no size, "
+                                       "no step count)" if g["done"] else "no done json beside the clip")
+            if "post_to_completed_s" in dn:
+                took = f"{dn['post_to_completed_s']} s from sending the request to status {dn.get('status')} (Console's whole job, any queue wait included; polled every 5 s)"
         L += [a["name"],
               f"  arm: {a['arm']}",
               f"  model: {a['model']}",
@@ -272,10 +296,11 @@ def index_text(got, missing, failed, stamp):
               f"  commit: {g['commit']}",
               f"  keys: {keys}",
               f"  box: {g['box']}",
-              f"  broker job: {g['job']}",
+              f"  {'broker job' if ours else 'Console job'}: {g['job']}",
               f"  render time: {took}",
               *([f"  rendered: {dn['at']}"] if "at" in dn else []),
               f"  source: {g['src']}",
+              *([] if ours else [f"  clip: as TT Console returned it, copied unchanged (Console's own post steps; its sound is the AAC track, not raw vocoder output): {g['probe']}"]),
               f"  sound file: {g['wav']}",
               "  files:"]
         L += [f"    {n_}  {size} bytes  sha256 {h}" for n_, size, h in g["files"]] + [""]
