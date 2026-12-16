@@ -2,9 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The packed-SwiGLU metal ops and their autograd wrapper, mirroring tests/python/test_swiglu_packed.py so
-// that the merge gate, which runs only ttml_tests, covers them. `packed` is [.., R, 2*I] = [gate | up];
-// the ops read the two column halves in place:
+// The packed-SwiGLU metal ops and their autograd wrapper. tests/python/test_swiglu_packed.py only checks the
+// Python bindings. `packed` is [.., R, 2*I] = [gate | up]; the ops read the two column halves in place:
 //     h        = silu(gate) * up
 //     dL/dgate = dL/dh * up * silu'(gate),   silu'(x) = s * (1 + x * (1 - s)),  s = sigmoid(x)
 //     dL/dup   = dL/dh * silu(gate)
@@ -50,7 +49,7 @@ using ttml::test_utils::expect_within_bf16_ulp;
 using ttml::test_utils::two_core_group_units;
 using ttml::test_utils::zeros_on_device;
 
-// Forward: the bounds of the python suite, whose observed worst case is 1.24 ULP.
+// Forward: the observed worst case is 1.24 ULP, so this leaves about 2x headroom.
 constexpr double kMaxUlp = 2.5;
 constexpr double kMaxUlpP99 = 2.5;
 // Backward: both gradients are rounded to bf16 once from fp32, so every element is within 1 ULP (measured
