@@ -37,7 +37,13 @@
 - Then: fetch (rsync out/ and jobs/), copy out/nv1/voice8/audio-*.npy to yyz2-c31u02 clips/e1956b/wav/ as
   v18u0-s43.npy and v18u0-s46.npy, run work/run1949n.sh e1956b, read work/measures-e1956b.jsonl.
 
+## Second job's rows (04:26) - done
+- Broker job 261, rc 0, 102 s. Label e1956b on yyz2-c31u02 (names v18u0-s43, v18u0-s46).
+- Unshifted voice, pictures not offset: seed 43 sB 0.174 (sA 0.016, peak 0.851, rms -19.1 dBFS), seed 46 sB 0.118
+  (sA 0.039, peak 0.820, rms -19.8 dBFS). No clipping.
+- Final verdict: neither the shift nor the picture offset; the seed. Both ROWS notes written.
+- Folder on yyz2-c21u08 removed, ledger entries 10987 and 10988 closed. Notes 'c21 job sent 261', 'c21 jobs done' written.
+- Kept on yyz2-c31u02: clips/e1956a, clips/e1956b (6 sound files) and work/measures-e1956{a,b}.jsonl, as other labels.
+
 ## Left
-- Second job's rows and a second ROWS note; remove the folder on yyz2-c21u08 and close ledger entry 10988;
-  notes 'c21 job sent <id>' and 'c21 jobs done'; result.json with the chat message.
-- Order 6556 (task 1952) changes nothing here.
+- Nothing but result.json (chat message in it). Order 6556 (task 1952) changes nothing here.
