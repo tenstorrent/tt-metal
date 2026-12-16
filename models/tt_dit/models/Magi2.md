@@ -9,7 +9,7 @@ decoder and audio decoder.
 ## Details
 
 - Text encoder: Qwen3.5-27B (`hidden_states[-3]`), tensor-parallel over 8 devices along mesh axis 1, the 4 rows
-  replicas. Prompts are padded to a length bucket (512, 1024, 2048, 4096 tokens), so a new prompt compiles nothing.
+  replicas. Prompts are padded to a length bucket (512, 1024, 2048, 4096 or 7040 tokens), so a new prompt compiles nothing.
 - Preview DiT: 40 layers, hidden 3072 with a 4-stream mHC residual, 36 multi-head MoE layers (12 heads x 256
   experts). 896x512, 100 UniPC steps with CFG (conditional and unconditional in one forward).
 - Refiner DiT: 30 layers, hidden 4096, block-sparse window attention. 1920x1088, 5 UniPC steps with CFG.
@@ -44,13 +44,14 @@ its tensor cache.
 - The [`sand-ai/MAGI-2-preview`](https://huggingface.co/sand-ai/MAGI-2-preview) checkpoint (`preview/`,
   `refiner/`, `text_encoder/`, `turbo_vae/`, `stable-audio-open-1.0/`)
 - The Qwen3.5-27B text encoder: MAGI-2's `text_encoder/` files in a directory named `Qwen3.5-27B` (the qwen36 model
-  code picks its configuration from the directory name). Its weight cache is written under `TT_CACHE_PATH`.
+  code picks its configuration from the directory name). Its weight cache is written under `TT_CACHE_PATH`, per
+  mesh shape (a cache built on a 1x8 mesh is not reused; the first 4x8 run rebuilds it).
 
 ## How to Run
 
 ```bash
 export MAGI2_CKPT=/path/to/MAGI-2-preview            # the checkpoint directory
-export MAGI2_TEXT_ENCODER=/path/to/Qwen3.5-27B       # default: $MAGI2_CKPT/text_encoder
+export MAGI2_TEXT_ENCODER=/path/to/Qwen3.5-27B       # required: a directory named Qwen3.5-27B
 export MAGI2_DIT_CACHE=/path/to/magi2_dit_cache      # preview DiT tensor cache (written on the first run)
 export MAGI2_REFINER_CACHE=/path/to/magi2_rf_cache   # refiner tensor cache (written on the first run)
 export MAGI2_OUTPUT=/path/to/output                  # optional: where the videos go

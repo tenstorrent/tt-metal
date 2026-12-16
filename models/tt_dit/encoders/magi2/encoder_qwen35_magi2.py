@@ -83,8 +83,8 @@ class Qwen35TextEncoderMagi2:
     ):
         """Config and weights from the checkpoint dir in HF_MODEL (MAGI-2 `text_encoder`). `hf_state_dict`
         (Qwen3_5TextModel or Qwen3_5ForCausalLM keys) replaces the checkpoint weights and is not cached. Needs a 1xN
-        or RxN mesh: TP along axis 1, the rows replicas. Prompts are right-padded to the smallest of `sequence_length_buckets` (below `max_seq_len`) and
-        `max_seq_len` that holds them."""
+        or RxN mesh: TP along axis 1, the rows replicas. Prompts are right-padded to the smallest of
+        `sequence_length_buckets` (below `max_seq_len`) and `max_seq_len` that holds them."""
         assert mesh_device.get_num_devices() > 1, "runs the qwen36 TP prefill path"
         args = Qwen36ModelArgs(mesh_device=mesh_device, max_batch_size=1, max_seq_len=max_seq_len, enable_mtp=False)
         args.n_layers -= skip_layer

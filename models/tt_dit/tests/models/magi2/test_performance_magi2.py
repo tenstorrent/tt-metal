@@ -58,7 +58,7 @@ MESH_PRODUCTION = pytest.mark.parametrize(
             },
             id="4x8",
         )
-    ],  # fmt: skip
+    ],
     indirect=True,
 )
 RUN_PARTS = ("text_encode_s", "preview_denoise_s", "refiner_denoise_s", "vae_decode_s", "audio_decode_s")
