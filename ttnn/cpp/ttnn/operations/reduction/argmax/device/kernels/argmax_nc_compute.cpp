@@ -35,9 +35,11 @@
  * SFPCONFIG macro collision: `binary_max_min_init` and `where_tile_init` both
  * write SFPCONFIG macros 0 and 1, so they can't coexist in the same kernel.
  *
- * NaN follows PyTorch: a NaN outranks every number and the first NaN wins. So
- * the running max is kept when new_val <= max_val (false if either is NaN) or
- * when max_val is already NaN (max_val != max_val):
+ * NaN follows PyTorch for fp32 inputs: a NaN outranks every number and the
+ * first NaN wins. So the running max is kept when new_val <= max_val (false if
+ * either is NaN) or when max_val is already NaN (max_val != max_val). bf16
+ * inputs go through SrcA, where a NaN becomes an infinity of the same sign, so
+ * for them -NaN, or a NaN after +inf, still differs from PyTorch.
  *
  *   keep   = (max_val != max_val) ? 1 : (new_val <= max_val)
  *   max    = where<Float32>(keep, max, new_val)
