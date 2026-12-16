@@ -895,7 +895,7 @@ def test_topk_multicore_values_beyond_first_tile_row(num_rows, largest, device):
 
 
 # ---------------------------------------------------------------------------
-# Large-k Blackhole routing: ttnn.topk with bf16, dim=-1, largest=True,
+# Large-k routing (Wormhole, Blackhole): ttnn.topk with bf16, any dim, largest=True,
 # stable=False and 64 < k <= 2048 is routed at the composite level through
 # ttnn.experimental.topk_large_indices (fused untilize+clamp to lowest-finite
 # bf16 — the private topk_route_prep device op, exercised by EVERY routed
@@ -915,24 +915,26 @@ def test_topk_multicore_values_beyond_first_tile_row(num_rows, largest, device):
 from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 
 
-def run_topk_large_k_routed_test(N, C, H, W, k, device):
+def run_topk_large_k_routed_test(N, C, H, W, k, device, dim=-1):
     torch.manual_seed(2005)
     shape = [N, C, H, W]
+    reduced = shape[dim]
     torch_input = torch.randn(shape, dtype=torch.bfloat16) * 0.9
     ttnn_input = ttnn.from_torch(torch_input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
 
-    pyt_values, _ = torch.topk(torch_input, k, dim=-1, largest=True, sorted=True)
+    pyt_values, _ = torch.topk(torch_input, k, dim=dim, largest=True, sorted=True)
 
-    ttnn_values, ttnn_indices = ttnn.topk(ttnn_input, k, dim=-1, largest=True, sorted=True)
+    ttnn_values, ttnn_indices = ttnn.topk(ttnn_input, k, dim=dim, largest=True, sorted=True)
 
     # Index dtype contract must match the stock device op: UINT16 iff the
     # tile-padded width fits 16 bits -- every width up to and including 65536,
     # whose largest index is 65535 -- else UINT32.
-    padded_w = 32 * ((W + 31) // 32)
+    padded_w = 32 * ((reduced + 31) // 32)
     uint16_expected = padded_w <= UINT16_MAX + 1
     assert ttnn_indices.dtype == (ttnn.uint16 if uint16_expected else ttnn.uint32)
 
-    desired_shape = [N, C, H, k]
+    desired_shape = list(shape)
+    desired_shape[dim] = k
     assert list(ttnn_values.shape) == desired_shape
     assert list(ttnn_indices.shape) == desired_shape
 
@@ -945,11 +947,28 @@ def run_topk_large_k_routed_test(N, C, H, W, k, device):
 
     # Indices: value-based validation (tie order is unspecified).
     assert torch_indices.min() >= 0
-    assert torch_indices.max() < W
-    gathered = torch.gather(torch_input, -1, torch_indices)
+    assert torch_indices.max() < reduced
+    gathered = torch.gather(torch_input, dim, torch_indices)
     assert_equal(gathered, torch_values)
-    for row_indices in torch_indices.reshape(-1, k):
+    for row_indices in torch_indices.movedim(dim, -1).reshape(-1, k):
         assert row_indices.unique().numel() == k
+
+
+@pytest.mark.skipif(
+    not (is_blackhole() or is_wormhole_b0()), reason="routing predicate covers Wormhole and Blackhole only"
+)
+@pytest.mark.parametrize(
+    "N, C, H, W, dim, k",
+    (
+        (1, 1, 25281, 1, 2, 50),  # OFT heatmap column, 25281 - non-pow2
+        (1, 1, 4096, 1, 2, 100),  # k > 64, 100 - non-multiple of 16: slice before the transpose back
+        (1, 1, 25281, 64, 2, 50),  # 64 columns
+        (1, 25281, 1, 32, 1, 50),  # dim 1
+    ),
+)
+def test_topk_routed_non_last_dim(N, C, H, W, dim, k, device):
+    # A non-last dim is transposed to last, then routed off the single-core factory like dim=-1 (#34962).
+    run_topk_large_k_routed_test(N, C, H, W, k, device, dim=dim)
 
 
 @pytest.mark.skipif(
@@ -1155,6 +1174,22 @@ def test_topk_large_k_routing_engages(device):
     ttnn.graph.begin_graph_capture()
     ttnn.topk(ttnn_input, 32, dim=-1, largest=True, sorted=True)
     assert not ran_large_indices(ttnn.graph.end_graph_capture())
+
+    # Non-last dim (#34962): a [25281, 1] column transposes to a non-pow2 row, off the stock multi-core
+    # gates -> routed.
+    column = torch.randn(1, 1, 25281, 1, dtype=torch.bfloat16)
+    column = ttnn.from_torch(column, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+    ttnn.graph.begin_graph_capture()
+    ttnn.topk(column, 50, dim=2, largest=True, sorted=True)
+    assert ran_large_indices(ttnn.graph.end_graph_capture())
+
+    # A [4096, 1] column is one tile row after the transpose: routed like the same row on dim=-1, since the
+    # composite beats the stock low-Ht bitonic on device (73.8 -> 23.5 us with the transposes).
+    column = torch.randn(1, 1, 4096, 1, dtype=torch.bfloat16)
+    column = ttnn.from_torch(column, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+    ttnn.graph.begin_graph_capture()
+    ttnn.topk(column, 50, dim=2, largest=True, sorted=True)
+    assert ran_large_indices(ttnn.graph.end_graph_capture())
 
 
 @pytest.mark.parametrize(
