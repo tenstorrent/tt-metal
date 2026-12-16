@@ -235,8 +235,9 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any], *, clear_scaling: b
     """
     rs = getattr(config, "rope_scaling", None)
     has_llama3 = rs is not None and rs.scaling_factor != 0.0 and rs.original_context_length != 0
-    is_unscaled = clear_scaling or (rs is not None and not has_llama3)
-    if isinstance(hf_config.get("rope_parameters"), dict):
+    is_unscaled = not has_llama3 and (clear_scaling or rs is not None)
+    has_rope_params = isinstance(hf_config.get("rope_parameters"), dict)
+    if has_rope_params:
         cur = hf_config["rope_parameters"]
         if has_llama3:
             expected = {
@@ -262,9 +263,14 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any], *, clear_scaling: b
     elif hf_config.get("rope_theta", 10000.0) != config.rope_theta:
         hf_config["rope_theta"] = config.rope_theta
 
-    if not has_llama3 and not is_unscaled:
-        return
     cur_scaling = hf_config.get("rope_scaling")
+    if not has_llama3 and not is_unscaled:
+        if isinstance(cur_scaling, dict):
+            if "rope_theta" in cur_scaling and cur_scaling["rope_theta"] != config.rope_theta:
+                hf_config["rope_scaling"] = {**cur_scaling, "rope_theta": config.rope_theta}
+            if has_rope_params and hf_config.get("rope_theta", 10000.0) != config.rope_theta:
+                hf_config["rope_theta"] = config.rope_theta
+        return
     if has_llama3:
         expected_scaling = {
             "rope_type": "llama3",
@@ -275,7 +281,19 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any], *, clear_scaling: b
         }
         cur_is_matching = (
             isinstance(cur_scaling, dict)
-            and cur_scaling.get("rope_type", cur_scaling.get("type")) == "llama3"
+            and set(cur_scaling).issubset(
+                {
+                    "rope_type",
+                    "type",
+                    "factor",
+                    "high_freq_factor",
+                    "low_freq_factor",
+                    "original_max_position_embeddings",
+                }
+            )
+            and cur_scaling.get("rope_type", "llama3") == "llama3"
+            and cur_scaling.get("type", "llama3") == "llama3"
+            and ("rope_type" in cur_scaling or "type" in cur_scaling)
             and cur_scaling.get("factor") == rs.scaling_factor
             and cur_scaling.get("high_freq_factor") == rs.high_freq_factor
             and cur_scaling.get("low_freq_factor") == rs.low_freq_factor
@@ -283,15 +301,17 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any], *, clear_scaling: b
         )
         if not cur_is_matching:
             hf_config["rope_scaling"] = expected_scaling
+        if has_rope_params and hf_config.get("rope_theta", 10000.0) != config.rope_theta:
+            hf_config["rope_theta"] = config.rope_theta
     elif isinstance(cur_scaling, dict):
-        # Clear any dict rope_scaling when unscaled if it specifies non-default scaling, accompanies rope_parameters
-        # (transformers v5 prefers a dict rope_scaling over rope_parameters), or embeds a stale rope_theta.
-        cur_type = cur_scaling.get("rope_type", cur_scaling.get("type", "default"))
-        inner_theta = cur_scaling.get("rope_theta")
+        # Clear any dict rope_scaling when unscaled unless it is a clean default dict with no rope_parameters
+        # sibling (transformers v5 prefers a dict rope_scaling over rope_parameters) and no stale/null rope_theta.
         if (
-            cur_type != "default"
-            or isinstance(hf_config.get("rope_parameters"), dict)
-            or (inner_theta is not None and inner_theta != config.rope_theta)
+            cur_scaling.get("rope_type", "default") != "default"
+            or cur_scaling.get("type", "default") != "default"
+            or not set(cur_scaling).issubset({"rope_type", "type", "rope_theta"})
+            or has_rope_params
+            or ("rope_theta" in cur_scaling and cur_scaling["rope_theta"] != config.rope_theta)
         ):
             hf_config["rope_scaling"] = None
 
@@ -493,7 +513,7 @@ def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]
 
 def resolve_tied_name(
     root: str,
-    names: AbstractSet[str] | None,
+    names: Iterable[str] | None,
     candidates: Sequence[str] = ("fc/weight", "tok_emb/weight"),
 ) -> str:
     """Return the first ``f"{root}/{suffix}"`` present in *names*, defaulting to ``candidates[0]``."""
@@ -502,10 +522,14 @@ def resolve_tied_name(
     validated = validate_str_collection(candidates, source="candidates", item_desc="candidate suffixes")
     if not validated:
         raise ValueError("candidates must be non-empty")
+    for suffix in validated:
+        if not suffix.strip("/") or suffix.startswith("/") or suffix.endswith("/"):
+            raise ValueError(f"candidates elements must not start or end with '/', got {suffix!r}")
     if names is not None:
+        name_set = set(validate_str_collection(names, source="names"))
         for suffix in validated:
             cand = f"{root}/{suffix}"
-            if cand in names:
+            if cand in name_set:
                 return cand
     return f"{root}/{validated[0]}"
 
