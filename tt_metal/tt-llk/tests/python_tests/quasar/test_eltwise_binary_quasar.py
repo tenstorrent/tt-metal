@@ -59,7 +59,7 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_WITHIN_FACE,
     generate_input_dim,
 )
-from helpers.tile_constants import is_mx_unsupported_tile_dims
+from helpers.tile_constants import TINY_NX16_TILE_SIZES, is_mx_unsupported_tile_dims
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
@@ -488,6 +488,37 @@ def test_eltwise_binary_dest_depth_quasar(
         False,
         (32, 32),
         False,
+        [PerfRunType.L1_TO_L1],
+        1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    mathop=[MathOperation.Elwadd, MathOperation.Elwsub, MathOperation.Elwmul],
+    dest_sync=lambda: quasar_dest_sync_modes(),
+    tile_dimensions=TINY_NX16_TILE_SIZES,
+    input_dimensions=runtime(
+        lambda dest_sync, tile_dimensions: generate_reduced_input_dimensions(
+            DestAccumulation.No, dest_sync, construct_tile_shape(tile_dimensions)
+        )
+    ),
+)
+def test_eltwise_binary_nx16_quasar(
+    formats, mathop, dest_sync, tile_dimensions, input_dimensions
+):
+    """Functional-only regression for the Nx16 Dest tile stride (#66594)."""
+    test_eltwise_binary(
+        formats,
+        mathop,
+        MathFidelity.LoFi,
+        dest_sync,
+        DestAccumulation.No,
+        input_dimensions,
+        False,  # acc_to_dest
+        tile_dimensions,
+        False,  # enable_direct_indexing
         [PerfRunType.L1_TO_L1],
         1,
     )

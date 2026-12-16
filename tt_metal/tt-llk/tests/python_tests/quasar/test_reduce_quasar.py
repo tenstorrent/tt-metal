@@ -59,7 +59,11 @@ from helpers.test_variant_parameters import (
     UNPACKER_ENGINE_SEL,
     generate_input_dim,
 )
-from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
+from helpers.tile_constants import (
+    SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
@@ -574,3 +578,28 @@ def test_reduce_mxfp4_2x_gapool_quasar(
     )
 
     assert test_passed, "Assert against golden failed"
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    tile_dimensions=TINY_NX16_TILE_SIZES,
+    reduce_dim=[ReduceDimension.Row, ReduceDimension.Column, ReduceDimension.Scalar],
+    pool_type=POOL_TYPES,
+)
+def test_reduce_quasar_nx16(formats, tile_dimensions, reduce_dim, pool_type):
+    """Functional-only regression for the Nx16 Dest tile stride (#66594): a 2x2 grid of
+    one-face tiles, so tiles after the first land in later 8-row Dest slots."""
+    test_reduce_quasar(
+        formats,
+        tile_dimensions,
+        DestAccumulation.No,
+        reduce_dim,
+        pool_type,
+        MathFidelity.LoFi,
+        is_reduce_to_one=False,
+        dest_sync=DEST_SYNC().dest_sync,  # DestSync.Half
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
+        distinct_tile_magnitudes=True,
+    )
