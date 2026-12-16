@@ -98,3 +98,55 @@ def test_scale_mask_softmax_mask_with_whole_padding_tiles(device):
     expected = run(lambda t, _: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=device))
     result = run(lambda t, shape: _padded(device, t, shape))
     assert_equal(expected, result)
+
+
+def test_scale_mask_softmax_mask_over_the_padded_width(device):
+    """A mask as wide as the input's padded width keeps applying to the input's columns once the input is rebuilt."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([2, 1, 64, 96]).bfloat16()
+    torch_mask = torch.where(torch.rand([2, 1, 1, 128]) < 0.3, -1e4, 0.0).bfloat16()
+
+    def tile(t):
+        return ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = ttnn.to_torch(ttnn.scale_mask_softmax(tile(torch_input), scale=0.5, mask=tile(torch_mask[..., :96])))
+    result = ttnn.to_torch(
+        ttnn.scale_mask_softmax(_padded(device, torch_input, [2, 1, 64, 128]), scale=0.5, mask=tile(torch_mask))
+    )
+    assert_equal(expected, result)
+
+
+def test_scale_mask_softmax_mask_padding_masks_input_columns(device):
+    """On an input already on the default grid, a mask whose -inf padding covers real input columns is left as is."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 32, 96]).bfloat16()
+    torch_mask = torch.where(torch.rand([1, 1, 1, 64]) < 0.3, -1e4, 0.0).bfloat16()
+    mask_rm = ttnn.from_torch(torch_mask, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    padded_mask = ttnn.tilize_with_val_padding(mask_rm, ttnn.Shape([1, 1, 32, 96]), -float("inf"))
+    full_mask = torch.cat([torch_mask, torch.full([1, 1, 1, 32], -float("inf")).bfloat16()], dim=-1)
+
+    def tile(t):
+        return ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = ttnn.to_torch(ttnn.scale_mask_softmax(tile(torch_input), scale=0.5, mask=tile(full_mask)))
+    result = ttnn.to_torch(ttnn.scale_mask_softmax(tile(torch_input), scale=0.5, mask=padded_mask))
+    assert_equal(expected, result)
+
+
+@pytest.mark.parametrize("norm", [ttnn.layer_norm, ttnn.rms_norm], ids=["layer_norm", "rms_norm"])
+def test_norm_row_major_affine_over_the_padded_width(device, norm):
+    """Row-major gamma and beta with a page for each 32 columns of the input's padded width (4 for 128) are trimmed
+    to the rebuilt input's 3 pages."""
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 64, 96]).bfloat16()
+    torch_gamma = torch.randn([1, 1, 4, 32]).bfloat16()
+    torch_beta = torch.randn([1, 1, 4, 32]).bfloat16()
+
+    def rm(t):
+        return ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    kwargs = lambda n: dict(weight=rm(torch_gamma[:, :, :n]), bias=rm(torch_beta[:, :, :n]))
+    plain = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    expected = ttnn.to_torch(norm(plain, **kwargs(3)))
+    result = ttnn.to_torch(norm(_padded(device, torch_input, [1, 1, 64, 128]), **kwargs(4)))
+    assert_equal(expected, result)

@@ -87,11 +87,14 @@ Tensor scale_mask_softmax(
 
     // Operation
     using operations::normalization::detail::on_default_tile_grid;
-    auto input_tensor_4D = ttnn::unsqueeze_to_4D(on_default_tile_grid(input_tensor));
+    using operations::normalization::detail::operand_on_input_grid;
+    const Tensor input_on_grid = on_default_tile_grid(input_tensor);
+    auto input_tensor_4D = ttnn::unsqueeze_to_4D(input_on_grid);
     auto output_tensor = prim::scale_mask_softmax(
         input_tensor_4D,
         scale,
-        mask.has_value() ? std::optional<const Tensor>(on_default_tile_grid(*mask)) : std::nullopt,
+        mask.has_value() ? std::optional<const Tensor>(operand_on_input_grid(*mask, input_tensor, input_on_grid))
+                         : std::nullopt,
         memory_config.value_or(input_tensor.memory_config()),
         is_causal_mask,
         compute_kernel_config,
