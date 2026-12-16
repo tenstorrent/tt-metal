@@ -334,8 +334,6 @@ FORCE_INLINE void run_inter_domain(const RuntimeArgs& args, Loop&& loop) {
         if (!finish_step<Phase::PEER_CONNECTED>(on, InterDomainState::SERVICE_TRAFFIC)) {
             continue;
         }
-        // PEER_CONNECTED makes the master's acknowledgment the common starting point for both ERISCs.
-        served_request = inter_domain_control()->command_ack;
         loop();
         if constexpr (is_teardown_master) {
             on = sender::start_disconnect();

@@ -59,9 +59,6 @@ FORCE_INLINE volatile tt_l1_ptr InterDomainRouterControl* inter_domain_control()
 
 constexpr bool is_teardown_master = MY_ERISC_ID == 0 || NUM_ACTIVE_ERISCS == 1;  // a single ERISC may be ERISC 1
 
-// Each ERISC tracks the request independently so both observe a disconnect.
-uint32_t served_request;
-
 // Only the teardown master owns command_ack. Both ERISCs must leave service before it acknowledges a disconnect.
 __attribute__((noinline, cold)) bool ends_service(uint32_t request) {
     const InterDomainCommand command = inter_domain_command_of(request);
@@ -71,14 +68,14 @@ __attribute__((noinline, cold)) bool ends_service(uint32_t request) {
     if constexpr (is_teardown_master) {
         inter_domain_control()->command_ack = request;
     }
-    served_request = request;
     return false;
 }
 
 FORCE_INLINE bool disconnect_requested() {
     if constexpr (is_inter_domain_router) {
-        const uint32_t request = inter_domain_control()->command;
-        return request != served_request && ends_service(request);
+        const auto* c = inter_domain_control();
+        const uint32_t request = c->command;
+        return inter_domain_request_pending(request, c->command_ack) && ends_service(request);
     } else {
         return false;
     }
