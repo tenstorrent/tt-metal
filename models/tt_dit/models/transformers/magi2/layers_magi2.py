@@ -269,9 +269,9 @@ class MeshLayout:
             hit = self._gathered[(id(w), dim)] = (w, ttnn.reshape(g, [*list(w.shape)[:-2], *shape]))
         return hit[1]
 
-    def release_gathered(self) -> None:
-        """Frees the gathered copies of weights that have been deallocated."""
-        for key in [k for k, (w, _) in self._gathered.items() if not w.is_allocated()]:
+    def release_gathered(self, w: ttnn.Tensor) -> None:
+        """Frees the gathered copies of weight `w`."""
+        for key in [k for k, (src, _) in self._gathered.items() if src is w]:
             ttnn.deallocate(self._gathered.pop(key)[1])
 
     def rows_full_mm(self, xn: ttnn.Tensor, lin: MagiLinear, small: tuple = ()) -> ttnn.Tensor | None:
@@ -567,7 +567,7 @@ class MagiLinear(Module):
             hit = self.__dict__.pop(name, None)
             if hit is not None:
                 ttnn.deallocate(hit[1])
-        self.layout.release_gathered()
+        self.layout.release_gathered(self.weight.data)
 
     def _arrange_out(self, w: torch.Tensor) -> torch.Tensor:
         """[M * out, ...] -> per-device blocks [tp, M, local_out, ...] flattened to [tp * M * local_out, ...]."""
@@ -623,6 +623,14 @@ class MagiLinear(Module):
         return self._derived_weight(
             "_w0", lambda w: ttnn.slice(w, [0, 0], [w.shape[0], w.shape[-1] // self.num_modality])
         )
+
+    def keep_forward_layouts(self) -> None:
+        """A multi-modality linear's resident form: the K-concatenated and video-block weights its forward reads, made
+        now; the weight as loaded freed (no later saving, retyping or eviction)."""
+        assert self.num_modality > 1 and self.bias is None
+        self.kcat_weight()
+        self._video_weight()
+        ttnn.deallocate(self.weight.data)
 
     def _modsplit(self, x: ttnn.Tensor, masks, dtype) -> ttnn.Tensor:
         """y = x @ W_video on every row, then the tail row-tiles (`masks.tail`: the local row-tile ranges holding audio

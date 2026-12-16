@@ -70,8 +70,10 @@ def _text_features(gen: torch.Generator) -> list[torch.Tensor]:
 
 @MESH
 @pytest.mark.timeout(900)
-def test_preview_step_time(mesh_device):
-    pipe = Magi2Pipeline(mesh_device, checkpoint_dir())
+@pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
+def test_preview_step_time(mesh_device, low_precision):
+    tag = "low_precision" if low_precision else "lossless"
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), low_precision=low_precision)
     pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
     model, cfg = pipe.transformer, pipe.config
     (t_len, h, w), n_audio = pipe.latent_shape(cfg.seconds, cfg.width, cfg.height)
@@ -112,10 +114,7 @@ def test_preview_step_time(mesh_device):
         return res
 
     summary = {"seconds": cfg.seconds, "latent": [t_len, h, w], "audio_tokens": n_audio,
-               "tokens": [s.n for s in seqs], "lossless": measure("lossless")}  # fmt: skip
-    model.set_low_precision()
-    model.prepare_expert_weights()
-    summary["low_precision"] = measure("low_precision")
+               "tokens": [s.n for s in seqs], tag: measure(tag)}  # fmt: skip
     logger.info(f"FULL SIZE STEP {json.dumps(summary)}")
 
 

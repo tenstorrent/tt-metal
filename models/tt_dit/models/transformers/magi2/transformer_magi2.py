@@ -689,6 +689,23 @@ class Magi2PreviewTransformer(Module):
             ttnn.synchronize_device(self.layout.mesh_device)
         return len(moes)
 
+    def keep_forward_weights(self) -> None:
+        """The pipeline's resident weights, after loading (and the low-precision configuration): the layouts the
+        forward derives from the loaded weights made now instead of in the first step, and the loaded weights it then
+        no longer reads freed. Multi-modality linears keep their K-concatenated and video-block weights, the MoE
+        layers their stacked merge / fc2 weight. The model can no longer be saved, retyped or evicted."""
+        for layer in self.block.layers:
+            att, mlp = layer.attention, layer.mlp
+            if att.num_modality > 1:
+                for lin in (att.linear_qkv, att.linear_g, att.linear_proj):
+                    lin.keep_forward_layouts()
+            if isinstance(mlp, MultiHeadMoELayer):
+                mlp.keep_forward_weights()
+            elif mlp.num_modality > 1:
+                for lin in (mlp.up_gate_proj, mlp.down_proj):
+                    lin.keep_forward_layouts()
+        ttnn.synchronize_device(self.layout.mesh_device)
+
     def set_low_precision(self) -> None:
         """The lossy low-precision configuration: bf16 linears' weights in bfloat8_b (HiFi2, fp32 accumulation; the
         MoE split linear on HiFi2 too); the routed experts' own configuration (CoreMultiHeadMoE.set_low_precision);

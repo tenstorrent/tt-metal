@@ -492,6 +492,16 @@ class Magi2RefinerTransformer(Module):
             att.kv8 = True
         logger.info("refiner DiT: low-precision configuration (LoFi, bf8 weights, bf8 attention K / V)")
 
+    def keep_forward_weights(self) -> None:
+        """The pipeline's resident weights (as Magi2PreviewTransformer.keep_forward_weights): the multi-modality
+        layers' K-concatenated and video-block weights made now, their loaded weights freed."""
+        for layer in self.layers:
+            att, mlp = layer.attention, layer.mlp
+            if att.num_modality > 1:
+                for lin in (att.linear_qkv, att.linear_g, att.linear_proj, mlp.up_gate_proj, mlp.down_proj):
+                    lin.keep_forward_layouts()
+        ttnn.synchronize_device(self.layout.mesh_device)
+
     def sequence(self, video_thw: tuple[int, int, int], n_text: int) -> RefinerSequence:
         return RefinerSequence(self.layout, video_thw, n_text, rope_bands=self.rope_bands)
 

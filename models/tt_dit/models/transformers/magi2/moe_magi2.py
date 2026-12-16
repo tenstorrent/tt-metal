@@ -286,6 +286,14 @@ class MultiHeadMoELayer(Module):
                 mod._kcat = None
         return self._sum_w[1]
 
+    def keep_forward_weights(self) -> None:
+        """The resident form (see Magi2PreviewTransformer.keep_forward_weights): the stacked merge / fc2 weight made
+        now and the three weights it is made from freed; the modality fc1 as MagiLinear.keep_forward_layouts."""
+        self._sum_weight()
+        for t in self._sum_w[0]:
+            ttnn.deallocate(t)
+        self.modality_specific_shared_expert_fc1.keep_forward_layouts()
+
     def deallocate_weights(self) -> None:
         if self._sum_w is not None:
             ttnn.deallocate(self._sum_w[1])

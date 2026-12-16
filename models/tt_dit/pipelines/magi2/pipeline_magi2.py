@@ -266,6 +266,7 @@ class Magi2Pipeline:
             self.transformer.set_low_precision()
         # the expert weights made now (one sync), not on each MoE layer's first call in the first step
         self.transformer.prepare_expert_weights()
+        self.transformer.keep_forward_weights()
 
     def latent_shape(self, seconds: float, width: int, height: int) -> tuple[tuple[int, int, int], int]:
         """((T, h, w) video latent, audio latent frames) of a clip."""
@@ -336,6 +337,7 @@ class Magi2Pipeline:
             logger.info(f"refiner DiT cache written to {cache_dir} in {time.time() - t0:.0f} s")
         if self.low_precision:
             self.refiner.set_low_precision()
+        self.refiner.keep_forward_weights()
 
     def refiner_latent_shape(self, preview_t: int) -> tuple[int, int, int]:
         rc = self.refiner_config
