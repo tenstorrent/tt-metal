@@ -42,7 +42,7 @@ uint32_t mcd_num_pages_in_row(const Tensor& a) {
 }
 
 struct McdRunArgs {
-    ProgramRunArgs run_args;
+    ProgramRunArgs program_run_args;
     // The reader's vararg count per core, which the spec declares.
     std::map<CoreCoord, uint32_t> reader_varargs_per_node;
 };
@@ -146,11 +146,11 @@ McdRunArgs mcd_run_args(
         tile_start_id += num_tiles_per_core;
     }
 
-    result.run_args.kernel_run_args.push_back(std::move(reader_ra));
-    result.run_args.kernel_run_args.push_back(std::move(writer_ra));
-    result.run_args.kernel_run_args.push_back(std::move(compute_ra));
-    result.run_args.tensor_args.emplace(MCD_INPUT, TensorArgument{a.mesh_tensor()});
-    result.run_args.tensor_args.emplace(MCD_OUTPUT, TensorArgument{output.mesh_tensor()});
+    result.program_run_args.kernel_run_args.push_back(std::move(reader_ra));
+    result.program_run_args.kernel_run_args.push_back(std::move(writer_ra));
+    result.program_run_args.kernel_run_args.push_back(std::move(compute_ra));
+    result.program_run_args.tensor_args.emplace(MCD_INPUT, TensorArgument{a.mesh_tensor()});
+    result.program_run_args.tensor_args.emplace(MCD_OUTPUT, TensorArgument{output.mesh_tensor()});
     return result;
 }
 
@@ -192,7 +192,7 @@ ProgramRunArgs TilizeWithValPaddingMultiCoreDefaultFactory::override_runtime_arg
         run_args.tensor_args.emplace(MCD_OUTPUT, TensorArgument{tensor_return_value.mesh_tensor()});
         return run_args;
     }
-    return mcd_run_args(operation_attributes, input_tensor, tensor_return_value, /*shape_free=*/true).run_args;
+    return mcd_run_args(operation_attributes, input_tensor, tensor_return_value, /*shape_free=*/true).program_run_args;
 }
 
 ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFactory::create_program_artifacts(
@@ -385,11 +385,11 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
         .hw_config = compute_hw,
     };
 
-    McdRunArgs run_args = mcd_run_args(operation_attributes, a, output, shape_free);
+    McdRunArgs mcd_args = mcd_run_args(operation_attributes, a, output, shape_free);
     if (shape_free) {
         reader.advanced_options.num_runtime_varargs = SHAPE_FREE_MAX_RUNS * SHAPE_FREE_WORDS_PER_RUN;
     } else {
-        for (const auto& [core, num_varargs] : run_args.reader_varargs_per_node) {
+        for (const auto& [core, num_varargs] : mcd_args.reader_varargs_per_node) {
             reader.advanced_options.num_runtime_varargs_per_node[core] = num_varargs;
         }
     }
@@ -418,7 +418,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     }
 
     return ttnn::device_operation::ProgramArtifacts{
-        .spec = std::move(spec), .run_params = std::move(run_args.run_args)};
+        .spec = std::move(spec), .run_params = std::move(mcd_args.program_run_args)};
 }
 
 }  // namespace ttnn::prim
