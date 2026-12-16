@@ -220,7 +220,19 @@ JOBS = {
     ],
     # update of 11:22 PST: fl5p4 at seeds 45-50, the job right behind j14 when j14 rendered fl6n
     "j16": [_cell("fl5p4n", 5, "l43", "fl", "1", seeds=(45, 46, 47, 48, 49, 50))],
+    # update of 12:42 PST (follow-up 24108): the sound rows again on the head with task 1990's second-pass sound for
+    # the web default 8 + 3: the default-on cells and fl6 (its seeds 44, 49, 50: lamp and loudness), off then on.
+    # On that head the table turns these cells on, so the off arm sends the switch as 0 (OFF_ZERO).
+    "j17": [
+        _cell("fl10s", 10, "l83", "fl", "1"),
+        _cell("fl6s", 6, "l83", "fl", "1", seeds=(44, 49, 50)),
+        _cell("st10s", 10, "l83", "st", "0"),
+        _cell("tx10s", 10, "l83", "tx", "1", extra=DENSE),
+        _cell("st5s", 5, "l83", "st", "0"),
+        _cell("tx5s", 5, "l83", "tx", "1"),
+    ],
 }
+OFF_ZERO = JOB == "j17"  # the off arm sets the switch to 0, the off switch of the default-on table
 
 
 def request_env(cell):
@@ -405,10 +417,12 @@ def _forget(pipeline):
 
 
 def _side(name):
-    """off (and a single block): the switch unset, the host LCM step. on: MINIMAX_H3_LCM_DEVICE_STEP=1."""
+    """off (and a single block): the switch unset (j17: 0), the host LCM step. on: MINIMAX_H3_LCM_DEVICE_STEP=1."""
     os.environ.pop(DEVICE_STEP, None)
     if name == "on":
         os.environ[DEVICE_STEP] = "1"
+    elif OFF_ZERO:
+        os.environ[DEVICE_STEP] = "0"
 
 
 # ---- clips -------------------------------------------------------------------------------------------------------
@@ -583,7 +597,12 @@ def _run(mesh_device):
         )
         pipeline._prepare_transformer()
         ladder = _serve_ladder(pipeline)
-        assert pme._LCM_DEVICE_STEP_ENV == DEVICE_STEP, pme._LCM_DEVICE_STEP_ENV
+        named = getattr(pme, "_LCM_DEVICE_STEP_ENV", None)  # later heads keep the name in policy.py
+        if named is None:
+            from models.tt_dit.pipelines.minimax_h3 import policy
+
+            named = policy.LCM_DEVICE_STEP_ENV
+        assert named == DEVICE_STEP, named
         assert isinstance(pipeline._prompt_reuse, dict) and isinstance(pipeline._keyframe_reuse, dict)
         prompt = (IN / "prompt.txt").read_text().strip() + TAIL
         picture = Image.open(IN / "home.png").convert("RGB")
