@@ -795,6 +795,18 @@ class Magi2PreviewTransformer(Module):
                                   device=self.layout.mesh_device)  # fmt: skip
         return self._tracer(h, tracer_blocking_execution=False)
 
+    def release_run_buffers(self) -> None:
+        """Frees what a forward leaves for the next one that is not a weight: the MoE layers' last routing and the
+        row-split masks of the last sequence."""
+        for m in self._all_modules():
+            if getattr(m, "last_routing", None) is not None:
+                ttnn.deallocate(m.last_routing)
+                m.last_routing = None
+        if self.block._lmasks is not None:
+            for t in self.block._lmasks[1]:
+                ttnn.deallocate(t)
+            self.block._lmasks = None
+
     def release_trace(self) -> None:
         if self._tracer is not None:
             self._tracer.release_trace()

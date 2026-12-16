@@ -49,6 +49,17 @@ def ccl_pool(ccl_manager) -> dict:
     return _POOLS[ccl_manager]
 
 
+def release_pool(ccl_manager) -> None:
+    """Frees the pool's buffers (with the devices idle); later calls make them again."""
+    pool = _POOLS.pop(ccl_manager, None)
+    if not pool:
+        return
+    ttnn.synchronize_device(ccl_manager.mesh_device)
+    for entry in pool.values():
+        for t in entry[0] if isinstance(entry, list) else [entry]:  # gathers: [buffers, index]; side outputs: a tensor
+            ttnn.deallocate(t)
+
+
 def gather_buffers(ccl_manager, k: ttnn.Tensor, sp_axis: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """The gathered K and V buffers of a ring call with K (and V) `k` [B, H, rows, D] over `sp_axis`: the other pair
     than the previous call's of that shape."""

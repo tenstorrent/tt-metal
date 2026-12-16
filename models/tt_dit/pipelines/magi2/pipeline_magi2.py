@@ -31,6 +31,7 @@ from loguru import logger
 import ttnn
 
 from ...models.transformers.magi2.layers_magi2 import MeshLayout
+from ...models.transformers.magi2.ops_magi2 import release_pool
 from ...models.transformers.magi2.transformer_magi2 import Magi2PreviewTransformer, PreviewSequencePair
 from ...models.vae.vae_turbo_magi2 import TurboVAEDDecoder
 from ...parallel.config import ParallelFactor, VaeHWParallelConfig
@@ -282,27 +283,31 @@ class Magi2Pipeline:
         gen = torch.Generator().manual_seed(seed)
         latent = torch.randn(1, c.z_dim, t_len, h, w, generator=gen)
         audio = torch.randn(1, n_audio, c.audio_channels, generator=gen)
-        seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)])
-        pair = PreviewSequencePair(*seqs)
-        text_rows = model.pair_text_rows([model.prepare_text(s, x) for s, x in zip(seqs, (text, null_text))])
-        logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
+        # the run's activation buffers (CCL gathers) are freed at its end: made again on the next call
+        with self.layout.ccl_manager.transient_ping_pong_buffers():
+            seqs = model.cfg_sequences((t_len, h, w), n_audio, [x.shape[0] for x in (text, null_text)])
+            pair = PreviewSequencePair(*seqs)
+            text_rows = model.pair_text_rows([model.prepare_text(s, x) for s, x in zip(seqs, (text, null_text))])
+            logger.info(f"preview: latent {tuple(latent.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
 
-        v_sched, a_sched = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
-        set_flow_timesteps(v_sched, steps, c.shift)
-        set_flow_timesteps(a_sched, steps, c.shift)
-        t0 = time.time()
-        for i, t in enumerate(v_sched.timesteps):
-            tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
-            (vc, ac), (vu, au) = model.forward_cfg(pair, text_rows, tv, audio[0], float(t))
-            v = vu + c.video_guidance * (vc - vu)
-            a = au + c.audio_guidance * (ac - au)
-            v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
-            latent = v_sched.step(v, t, latent, return_dict=False)[0]
-            audio = a_sched.step(a.unsqueeze(0), t, audio, return_dict=False)[0]
-            if i == 0:
-                self.timings["preview_first_step_s"] = time.time() - t0
-            logger.info(f"step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")
-        model.release_trace()
+            v_sched, a_sched = flow_unipc_scheduler(c.shift), flow_unipc_scheduler(c.shift)
+            set_flow_timesteps(v_sched, steps, c.shift)
+            set_flow_timesteps(a_sched, steps, c.shift)
+            t0 = time.time()
+            for i, t in enumerate(v_sched.timesteps):
+                tv = latent[0].permute(1, 2, 3, 0).reshape(-1, c.z_dim)
+                (vc, ac), (vu, au) = model.forward_cfg(pair, text_rows, tv, audio[0], float(t))
+                v = vu + c.video_guidance * (vc - vu)
+                a = au + c.audio_guidance * (ac - au)
+                v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
+                latent = v_sched.step(v, t, latent, return_dict=False)[0]
+                audio = a_sched.step(a.unsqueeze(0), t, audio, return_dict=False)[0]
+                if i == 0:
+                    self.timings["preview_first_step_s"] = time.time() - t0
+                logger.info(f"step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")
+            model.release_trace()
+        model.release_run_buffers()
+        release_pool(self.layout.ccl_manager)
         self.timings["preview_denoise_s"] = time.time() - t0
         self.timings["preview_s_per_step"] = self.timings["preview_denoise_s"] / steps
         return latent, audio
@@ -347,22 +352,25 @@ class Magi2Pipeline:
         gen = torch.Generator().manual_seed(seed + 1)
         sigma = zero_snr_sigmas()[rc.noise_value]
         x = x * sigma + torch.randn(x.shape, generator=gen) * (1 - sigma**2) ** 0.5
-        seqs = [model.sequence(thw, t.shape[0]) for t in (text, null_text)]
-        text_rows = [model.prepare_text(s, t) for s, t in zip(seqs, (text, null_text))]
-        logger.info(f"refiner: latent {tuple(x.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
-        sched = flow_unipc_scheduler(rc.shift)
-        set_flow_timesteps(sched, steps, rc.shift)
-        z = self.config.z_dim
-        t0 = time.time()
-        for i, t in enumerate(sched.timesteps):
-            tokens = x[0].permute(1, 2, 3, 0).reshape(-1, z)
-            vc, vu = (model(s, r, tokens) for s, r in zip(seqs, text_rows))
-            v = vu + rc.video_guidance * (vc - vu)
-            v = v.reshape(*thw, z).permute(3, 0, 1, 2).unsqueeze(0)
-            x = sched.step(v, t, x, return_dict=False)[0]
-            if i == 0:
-                self.timings["refiner_first_step_s"] = time.time() - t0
-            logger.info(f"refiner step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")
+        # the run's activation buffers (CCL gathers) are freed at its end: made again on the next call
+        with self.layout.ccl_manager.transient_ping_pong_buffers():
+            seqs = [model.sequence(thw, t.shape[0]) for t in (text, null_text)]
+            text_rows = [model.prepare_text(s, t) for s, t in zip(seqs, (text, null_text))]
+            logger.info(f"refiner: latent {tuple(x.shape)}, {seqs[0].n} / {seqs[1].n} tokens (cond / uncond)")
+            sched = flow_unipc_scheduler(rc.shift)
+            set_flow_timesteps(sched, steps, rc.shift)
+            z = self.config.z_dim
+            t0 = time.time()
+            for i, t in enumerate(sched.timesteps):
+                tokens = x[0].permute(1, 2, 3, 0).reshape(-1, z)
+                vc, vu = (model(s, r, tokens) for s, r in zip(seqs, text_rows))
+                v = vu + rc.video_guidance * (vc - vu)
+                v = v.reshape(*thw, z).permute(3, 0, 1, 2).unsqueeze(0)
+                x = sched.step(v, t, x, return_dict=False)[0]
+                if i == 0:
+                    self.timings["refiner_first_step_s"] = time.time() - t0
+                logger.info(f"refiner step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")
+        release_pool(self.layout.ccl_manager)
         self.timings["refiner_denoise_s"] = time.time() - t0
         self.timings["refiner_s_per_step"] = self.timings["refiner_denoise_s"] / steps
         return x
