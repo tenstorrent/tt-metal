@@ -1049,3 +1049,25 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   bytes: `<packed env> IX7_LAYERS=0,1,2 IX7_REPEAT=2 IX7_OUT=<file> scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix7_score_bytes.py` (resident submit) on each side, then
   `test_ix7_score_bytes.compare(a, b)`.
+
+## GL.1 (fix role, OWNER 2026-12-16): prepare the 512k CPU golden of layers 0-2
+- What: spec rungs `s524288_l02` (seq 524288, chunk 8192, layers [0, 1, 2], text agentic_cc, step_dump_layers [],
+  layer0_input dumped) and the smoke `s16384_l02` (same form, 2 chunks); `serving.max_chunk: 8192` in the spec (F67's
+  5120 refused 8192 rungs; owner to confirm); results/GL.1_golden.sh (native + official concurrently on the two core
+  halves, nice 19, 16 threads, then --set and the mirror sync); tests/packed/test_long_golden_l02.py.
+- NON-MODEL CHANGE (framework golden tooling, allowed by the brief): reference/generate_golden.py: rung `layers`
+  (golden_layers), rung `text` (rung_tokens: never repeated), `layer0_input: dumped` (layer 0's input and `embed` only at
+  dumped chunks); reference/drift.py: official_golden_entries (a plain rung reads drift from `<dir>-official` instead
+  of a third pass; checked identical to the replay on s16384_l02, 11 of 11 entries).
+- Decisions: 8192 (the device's chunk; 524288 % 5120 != 0; the single gather engine needs >= 8192); no step dumps
+  (the device test reads only outputs and states; 512k ~4.6 + 2.9 GB); the device test forces the block top-k and the
+  gather engine (DS41-589: at 512k the shipped thresholds take them at most on the last chunk).
+- Smoke (final code): native 81 / 85 s a chunk, official 97 / 99 s, script 233 s. Extrapolated (indexer bench
+  1.43 / 1.0 us per key per 64-query block): 512k ~2.1 h wall, 1M ~4.7 h (results/GL.1_report.md).
+- Gotchas: every load's max_seq is now 524288 (hooks._max_seq takes the longest rung). The GL.1 gate refuses its own
+  collect-only command (DS41-588: tasks.yaml device: true; core/gate.py _python_touches_device on `-m pytest`).
+  Two concurrent generate_golden passes must not share a metrics file (the script sets BRINGUP_RECORD_TASK per pass).
+- Per-chunk values (rule 20): none touched (CPU tooling and a test; the test's forced paths are existing call-time
+  switches).
+- Re-run: `RUNG=s524288_l02 bash models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.1_golden.sh`
+  (smoke: RUNG=s16384_l02); device: see the test's docstring (resident submit, BRINGUP_CHUNK=8192).

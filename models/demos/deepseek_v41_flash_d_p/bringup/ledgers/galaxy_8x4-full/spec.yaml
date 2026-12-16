@@ -94,6 +94,25 @@ ladder:
   chunk: 5120
   step_dump_layers: *id001
   outs_every_chunk: true
+# GL.1 (OWNER 2026-12-16): CPU goldens at a 512k history for layers 0-2 (layer 2: the first index / KV source), to check
+# the long-history paths (block top-k, the gather engine, sparse attention over a real history) against the truth.
+# 8192-token chunks (the chunk the device serves; 524288 is not a multiple of 5120), the agentic_cc traces (1,076,193
+# real tokens: never repeated), only the last chunk's layer outputs + the final state (results/GL.1_report.md: sizes).
+# s16384_l02 is the same form over 2 chunks (the smoke of results/GL.1_golden.sh).
+- name: s16384_l02
+  seq: 16384
+  chunk: 8192
+  layers: [0, 1, 2]
+  text: agentic_cc
+  step_dump_layers: []
+  layer0_input: dumped
+- name: s524288_l02
+  seq: 524288
+  chunk: 8192
+  layers: [0, 1, 2]
+  text: agentic_cc
+  step_dump_layers: []
+  layer0_input: dumped
 block_types:
   swa:
     layers:
@@ -298,6 +317,10 @@ contract:
 serving:
   server_repo: /scratch/$USER/tt-d-gen-dsv4disag  # tt-d-gen jazpur/dsv4-disag @ 05e48380113 (owner 2026-12-02; switched after DG.1 passed)
   require_engine: true
+  # GL.1 (OWNER 2026-12-16: long goldens at "the chunk the device runs (8192 ...)"): the device serves 8192-row chunks
+  # (single 8192, packed 4 x 2k; every ladder runs BRINGUP_CHUNK=8192) and the single gather engine needs >= 8192
+  # (SINGLE_GATHER_MIN_CHUNK); F67's default 5120 refused the 8192 rungs s16384_l02 / s524288_l02. Owner to confirm.
+  max_chunk: 8192
   owner_answers:
   - '1 decode-side cache: bf16 row-major per position, lossless, the contract''s five config names and order'
   - '2 window KV: TP-dedup (1.25 GiB per chip per slot at 512K on galaxy_4x4); fp8 rows only with server tooling support'

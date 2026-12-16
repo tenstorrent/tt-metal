@@ -1,0 +1,74 @@
+{
+ "used": [
+  {
+   "id": "DS41-241",
+   "how": "every pass of the golden (native, official, --set) at BRINGUP_CPU_THREADS=16: the reference's fp32 sums depend on the thread count",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-311",
+   "how": "the device test patches use_block_select / BSEL_CHECK / force_block_select in both the held indexers' module globals and sys.modules' indexer",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-279",
+   "how": "the device test raises target.seq in memory only when the load's tables (table_seq) do not reach the rung's history",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the GL.1 gate refuses its own collect-only command: device: true + core/gate.py _python_touches_device cannot resolve `-m pytest` (DS41-588)",
+  "at 512k the single path's shipped thresholds take the block top-k only at the last chunk and never the gather engine (layer 2 ratio 2; DS41-589)",
+  "serving.max_chunk (F67, 5120) refuses any 8192 ladder rung although every device ladder runs BRINGUP_CHUNK=8192",
+  "generate_golden stores the model-level `embed` (168 MB at 8192) and layer 0's input on every chunk; a long rung needs layer0_input: dumped",
+  "hooks._max_seq takes the longest ladder rung: a long rung raises every model load's tables"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no kernel or fork limit met; nothing padded or duplicated (CPU golden tooling, a spec rung, a device test)"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "no packed ladder, A/B or report table of ladder walls in this task (a single-request accuracy test of layers 0-2)"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no perf ladder or A/B; the test is an accuracy check of one request from chunk 0 (the steady single path), no timing quoted as a perf result"
+  }
+ ],
+ "non_model_change": "models/demos/common/bringup/reference/generate_golden.py, reference/drift.py: rung layers / text / layer0_input and drift from the official golden (framework golden tooling, allowed by the brief); none upstream",
+ "cited_only": [
+  "DS41-588",
+  "DS41-589"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "GL.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-16T06:56:42",
+  "head": "1d4142369d6",
+  "touched": [
+   "models/demos/common/bringup/reference/drift.py",
+   "models/demos/common/bringup/reference/generate_golden.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.1_golden.sh",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GL.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/GL.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_l02.py"
+  ]
+ }
+}

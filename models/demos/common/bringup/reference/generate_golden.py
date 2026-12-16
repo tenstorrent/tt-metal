@@ -16,6 +16,11 @@ Boundaries are stored for every chunk if the rung sets ``full_dumps``, else only
 the contract read every layer's ``out`` and state). ``outs_every_chunk`` (F160) also stores every layer's ``out`` on the
 chunks that are not dumped (per-chunk layer errors over a long rung without per-step dumps).
 Rungs with ``golden: <other>`` reuse that rung's golden and are skipped here.
+GL.1 (owner 2026-12-16, long-history goldens): a rung that owns its golden may set ``layers`` (the golden then holds
+those layers only, the reference runs 0..max of them) and ``text`` (a reference/texts.py text, e.g. ``agentic_cc``,
+instead of the canonical prompt; refused when it would repeat), and ``layer0_input: dumped``: layer 0's block input and
+the model's ``embed`` (the embedding of the tokens, which the ladder computes itself and drift never feeds) stored only
+at the dumped chunks, not on every chunk (a 64-chunk 8192 rung: 43 + 11 GB).
 
 State: each layer stores its own names (``spec.state_names``). Tensors in ``state.fixed`` (recurrent state, conv tail)
 do not grow along the sequence, so the state at a chunk start cannot be sliced from the final one: they are also stored
@@ -58,6 +63,31 @@ def run_starts(selected: list[int]) -> list[int]:
     return [layer for k, layer in enumerate(selected) if k == 0 or selected[k - 1] != layer - 1]
 
 
+def golden_layers(spec, rung: dict) -> list[int]:
+    """The layers a rung's own golden holds: its ``layers`` (GL.1), else the spec's subset."""
+    from models.demos.common.bringup.core.spec import parse_layers
+
+    if "layers" in rung and not rung.get("golden"):
+        return sorted(parse_layers(rung["layers"], spec.num_layers))
+    return spec.layers()
+
+
+def rung_tokens(spec, rung: dict, seq: int) -> tuple[torch.Tensor, dict | None]:
+    """The rung's token ids: its ``text`` (reference/texts.py, GL.1) or the canonical prompt (text_tokens). A text
+    shorter than the rung is refused: a golden never runs a repeated text."""
+    which = rung.get("text")
+    if not which:
+        return text_tokens(spec, seq), None
+    from models.demos.common.bringup.reference import texts
+
+    ids, info = texts.tokens(spec, seq, which)
+    if info["repeats"] > 1:
+        raise SystemExit(
+            f"rung {rung['name']}: text {which!r} has {info['n']} tokens < seq {seq}; never a repeated text"
+        )
+    return ids, info
+
+
 def reuse(spec, rung: dict, out, numerics: str) -> None:
     """An existing golden (this run's, e.g. made under another rung name, or a prior bring-up's: same checkpoint and
     reference): check that it is for the same rung and layers and is intact, and record the gate's metrics instead of
@@ -65,7 +95,12 @@ def reuse(spec, rung: dict, out, numerics: str) -> None:
     from models.demos.common.bringup.reference.golden import Golden
 
     m = json.loads((out / "manifest.json").read_text())
-    want = {"seq": rung["seq"], "chunk": rung["chunk"], "layers": spec.layers(), "model": spec.data["hf_id"]}
+    want = {
+        "seq": rung["seq"],
+        "chunk": rung["chunk"],
+        "layers": golden_layers(spec, rung),
+        "model": spec.data["hf_id"],
+    }
     want["numerics"] = numerics  # F128: a golden made before F128 has none: it is the official one (move it)
     m.setdefault("numerics", "official")
     bad = {k: (m.get(k), v) for k, v in want.items() if m.get(k) != v}
@@ -141,7 +176,7 @@ def main(argv=None):
     (tmp / "kv_cache").mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
-    selected = spec.layers()
+    selected = golden_layers(spec, rung)
     full_stack = max(selected) == spec.num_layers - 1
     run_layers = None if full_stack else list(range(max(selected) + 1))
     # F128: the target computes in fp32; the margin's source at the shipped code's own dtype and roundings
@@ -155,12 +190,13 @@ def main(argv=None):
     prompt_rec = prompt.load(spec)
     if prompt_rec is None:
         raise SystemExit(f"no canonical prompt at {prompt.prompt_path(spec)}; the intake step (R.1) builds it")
-    tokens = text_tokens(spec, seq)
+    tokens, text_info = rung_tokens(spec, rung, seq)
     n_chunks = seq // chunk
     dumped = list(range(n_chunks)) if rung.get("full_dumps") else [n_chunks - 1]
     step_layers = rung.get("step_dump_layers")  # F159: per-step boundaries only for these layers
     step_layers = set(selected) if step_layers is None else set(step_layers)
     outs_every_chunk = bool(rung.get("outs_every_chunk"))  # F160
+    l0_every = rung.get("layer0_input", "every_chunk") != "dumped"  # GL.1
     print(f"reference loaded in {time.time() - t0:.0f}s; seq={seq} chunk={chunk}; storing layers {selected}")
 
     # F65: a layer that reads other layers' state needs them in the golden, and their fixed-size state as of the end
@@ -207,9 +243,10 @@ def main(argv=None):
                 li = int(li)
                 # F161: a layer without step dumps keeps only its out (its in is the previous layer's out, bit for bit)
                 keep = dump and (li in step_layers or key == "out") or (outs_every_chunk and key == "out")
-                if li in selected and (keep or (key == "in" and li in starts)):
+                # a run start's input every chunk (the device restarts there); layer 0's is the embedding (GL.1)
+                if li in selected and (keep or (key == "in" and li in starts and (li or dump or l0_every))):
                     per_layer[li][key] = store_dtype(t.detach().clone(), keep_fp32, key)
-            elif name != "logits" and (full_stack or name != "final_norm"):
+            elif name != "logits" and (full_stack or name != "final_norm") and (name != "embed" or dump or l0_every):
                 model_t[name] = store_dtype(t.detach().clone(), keep_fp32, name)
 
         s = c * chunk
@@ -282,14 +319,16 @@ def main(argv=None):
         "n_chunks": n_chunks,
         "layers": selected,
         "subset": selected != list(range(spec.num_layers)),
+        **({"text_name": text_info["name"], "text_sha256": text_info["sha256"]} if text_info else {}),
         "run_starts": sorted(starts),
         "full_dumps": bool(rung.get("full_dumps")),
         "dumped_chunks": dumped,
         "step_dump_layers": sorted(step_layers),
         "outs_every_chunk": outs_every_chunk,
+        "layer0_input": "every_chunk" if l0_every else "dumped",
         "compute_dtype": str(dtype).split(".")[-1],
         "numerics": numerics,
-        "text": prompt_rec["source"],
+        "text": text_info["source"] if text_info else prompt_rec["source"],
         "prompt_wrap": prompt_rec["wrap"],
         "prompt_sha256": prompt_rec["sha256"],
         "chunk_times_s": [round(t, 1) for t in chunk_times],

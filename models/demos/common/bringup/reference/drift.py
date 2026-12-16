@@ -21,6 +21,11 @@ rung, ``contract_state_<name>_L<i>`` entries: the state as the contract reads it
 ``tests.contract_tail_pad`` early; growing states over [0, that length rounded down to 32), fixed ones at it).
 Records drift_<rung>_<metric> and drift_metrics for the gate. A G task's pass pins every drift file into the frozen
 block of each task gated on an end-to-end limit (pin()): a drift changed outside its G task fails those gates.
+
+GL.1 (owner 2026-12-16): when the replay is a plain run (a layer range from layer 0, no golden prefix, no contract tail,
+the stack not ending at the model's last layer), it is exactly what generate_golden --numerics official computed (the
+same reference, layers, tokens, chunks and stored dtypes): the entries are then read from that official golden
+(``<rung dir>-official``) when it is complete and has the same tokens, instead of a third CPU pass (512k: hours).
 """
 
 from __future__ import annotations
@@ -217,6 +222,42 @@ def entries(s, ref, g: Golden, layers: list[int], rep: dict, first: int) -> dict
     return out
 
 
+def official_golden_entries(s, g: Golden, layers: list[int]) -> dict | None:
+    """GL.1: ``entries`` from the official golden of the same rung (generate_golden --numerics official), or None when
+    there is none that matches (then the caller replays). Only for a plain run (see the module docstring)."""
+    from models.demos.common.bringup.reference.golden import OFFICIAL_SUFFIX
+    from models.demos.common.bringup.testing.ladder import index_overlap
+
+    od = g.dir.with_name(g.dir.name + OFFICIAL_SUFFIX)
+    if not (od / "manifest.json").exists():
+        return None
+    o = Golden(od)
+    m = o.manifest
+    if (
+        m.get("numerics") != "official"
+        or (m.get("seq"), m.get("chunk")) != (g.seq, g.chunk)
+        or not set(layers) <= set(m.get("layers") or [])
+        or not torch.equal(o.tokens(), g.tokens())
+    ):
+        print(f"note: {od} is not this rung's official run (numerics / seq / chunk / layers / tokens): replaying")
+        return None
+    last, out = g.n_chunks - 1, {}
+    for i in layers:
+        out[f"layer_L{i:02d}"] = _float_entry(o.layer(last, i)["out"], g.layer(last, i)["out"])
+        got = o.state(i)
+        for name, want in g.state(i).items():
+            if want.is_floating_point():
+                out[f"state_{name}_L{i:02d}"] = _float_entry(got[name], want)
+            else:
+                out[f"state_{name}_L{i:02d}"] = {
+                    "overlap": index_overlap(got[name].reshape(want.shape), want),
+                    "overlap_res": _overlap_res(want),
+                    "region": None,
+                }
+    print(f"drift entries from the official golden {od} (GL.1: the replay would recompute it)")
+    return out
+
+
 def contract_entries(s, ref, g: Golden, layers: list[int], rep: dict, tail_at: int, growing: str = "full") -> dict:
     """The states as the contract reads them back: growing ones over [0, tail_at rounded down to BLOCK) of the full
     run (``growing`` "tail", F264: of the run whose last chunk ends at tail_at), fixed ones after the last chunk
@@ -320,6 +361,12 @@ def compute(s, rung_name: str) -> dict:
         raise SystemExit(f"{g.dir}: numerics {g.manifest.get('numerics', 'official')!r}, want 'native' (F128)")
     layers = rung_layers(s, rung, g)
     first = g.n_chunks - 1 if rung.get("prefix_from_golden") else 0
+    plain = not first and layers == list(range(layers[-1] + 1)) and layers[-1] != s.num_layers - 1
+    if plain and contract_rung(s) != rung_name:  # GL.1: the official golden is this replay
+        got = official_golden_entries(s, g, layers)
+        if got is not None:
+            metrics.record(f"drift_from_official_golden_{rung_name}", 1)
+            return got
     dtype = getattr(torch, str(s.get("reference.shipped_dtype")))
     run_layers = None if layers[-1] == s.num_layers - 1 else list(range(max(layers) + 1))
     ref = reference_at(s, "official", layers=run_layers, dtype=dtype)

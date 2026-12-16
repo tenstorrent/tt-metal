@@ -683,6 +683,78 @@
   },
   "waiting": null
  },
+ "GL.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "d1c542c477ef07a93fa29d59fb5e95118de926bc",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "bdc0fb38-9d96-4d89-9f50-d6df995346dd"
+  },
+  "attempt": 2,
+  "attempts": 1,
+  "duration_s": 7.4,
+  "history": [
+   {
+    "status": "FAIL",
+    "t": "2026-12-16T06:56:44"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-16T06:57:10",
+    "why": "Overseer: attempt 1's work is done; the gate failed on MY ledger error (device: true with a CPU-only check). Fixing the task and re-running the gate; no agent work needed."
+   },
+   {
+    "attempt": 2,
+    "from": "RUNNING",
+    "role": "fix",
+    "status": "RESUMED",
+    "t": "2026-12-16T06:57:40"
+   },
+   {
+    "s": 2.7,
+    "status": "FAIL",
+    "t": "2026-12-16T06:57:53"
+   },
+   {
+    "status": "STOPPED",
+    "t": "2026-12-16T06:57:53"
+   },
+   {
+    "s": 7.4,
+    "status": "PASS",
+    "t": "2026-12-16T06:58:40"
+   }
+  ],
+  "last_run": "2026-12-16T06:58:38",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/GL.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "fix",
+  "stamp": {
+   "reused": [],
+   "units": {
+    "GL.1": "2b595e2f4d8eb35a"
+   }
+  },
+  "started": "2026-12-16T06:58:30",
+  "status": "PASS",
+  "units": {
+   "GL.1": "PASS"
+  },
+  "waiting": null
+ },
  "HS.1": {
   "ab_pending": null,
   "agent": {
