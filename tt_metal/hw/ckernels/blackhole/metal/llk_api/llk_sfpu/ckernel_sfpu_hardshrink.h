@@ -49,8 +49,7 @@ inline void calculate_hardshrink(uint32_t param0) {
     // lambda is passed as full FP32, so both input and lambda undergo the same
     // FP32→FP19b truncation, keeping comparisons consistent.
     sfpi::vFloat lambda = Converter::as_float(param0);
-    // Two rows per body: the second row's store carries the Dest
-    // increment (ADDR_MOD_6, set above), which drops the per-row TTINCRWC.
+    // Two rows per body: the second row's store advances Dest (ADDR_MOD_6).
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS; d += 2) {
         sfpi::vFloat v0 = sfpi::dst_reg[0];

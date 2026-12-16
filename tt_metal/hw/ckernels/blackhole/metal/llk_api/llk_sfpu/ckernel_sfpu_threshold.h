@@ -45,8 +45,7 @@ inline void _calculate_threshold_(T threshold, T value) {
         v_threshold = Converter::as_float(threshold);
         v_value = Converter::as_float(value);
     }
-    // Two rows per body: the second row's store carries the Dest
-    // increment (ADDR_MOD_6, set above), which drops the per-row TTINCRWC.
+    // Two rows per body: the second row's store advances Dest (ADDR_MOD_6).
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS; d += 2) {
         sfpi::vFloat in0 = sfpi::dst_reg[0];
