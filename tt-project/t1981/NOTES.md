@@ -94,3 +94,21 @@ Write drive1981.py, run1981.sh, blx04-submit.sh, chain, read script; then, once 
 - Reading: no missing highs, no clipping, speech fully readable on all, full H3 included. Only on distilled: left/right
   disagreement (9 dB more side), a more tonal voice (flatness a third to a half of full H3), peaks at full scale.
 - Next: post 'ROWS audio model' note, receipt for o1043, then the records read, then result.json.
+
+## 09:53 PST: both notes posted; records read of the authors' transformer done
+
+- 'ROWS audio model' note posted about 09:46 PST (text: /home/smarton/fasth3/data/t1981/rows-note.txt). Mono listening aids for pairs 1 and 2
+  (`mono1981.py`): `model/<pair>-mono-a-then-b.wav`.
+- Coordinator's extra read (records only, no render): note 'ROWS audio authors' transformer against ours' posted 09:52 PST
+  (text: /home/smarton/fasth3/data/t1981/authors-note.txt).
+  - Flash with a voice, seed 42, same start noise (task 1841's files: `private/flash-ref-weights/voice/final-authors-a2-s42.wav` against
+    `data/flash-voice-arms/out/vpic/a2/s42/audio.npy`), authors' code on CPU | our device: LUFS -15.90 | -15.59, peak -0.0 | 0.0 dBFS,
+    clipped 61 | 86, above 4 / 8 / 12 kHz -15.25 / -27.69 / -41.65 | -15.49 / -27.29 / -43.46 dB, flatness 0.0028 | 0.0027,
+    roll-off 1062 | 1031 Hz, L/R corr 0.950 | 0.932, side/mid -15.88 | -14.50 dB, word probability 0.915 | 0.911.
+    Both sides alike: the sound is the model's, not our device transformer's. Pair and rows: `/home/smarton/fasth3/private/audio-artifacts/authors/`.
+  - ErosMax fast: task 1940 kept the authors' final audio latents (`data/t1940/rec/s42/p2-latent-audio.npy`, (1, 32, 2, 405), per-channel std
+    0.31-0.61, mean 0.45: the scale of normalized latents; our device latents of task 1980, normalized, have 0.50), no wav. Not decoded here.
+    Decode route: reorder to (2, 32, 405), `x * latents_std + latents_mean` (audio_vae/config.json), then `tt-project/t1980/ref1980.py` on
+    yyz2-c31u02. Device side of the same noise: only the mp4 track of `data/t1940/c21/out/s42c/base-s42-*.mp4`.
+  - The many-hours CPU render is not needed: task 1940 already holds its result.
+- Left: nothing in this task. Follow-ups in result.json (decode of task 1940's latents; the cause of the left/right disagreement on distilled recipes).
