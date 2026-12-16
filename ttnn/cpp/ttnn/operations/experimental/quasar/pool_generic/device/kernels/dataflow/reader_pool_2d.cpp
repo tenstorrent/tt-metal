@@ -381,24 +381,19 @@ void kernel_main() {
     // packs straight into out_cb.
     bool stick_pending = false;
     uint32_t pending_stick = 0;
+    Noc out_noc;
+    UnicastEndpoint out_self_ep;
     auto write_out_stick = [&](uint32_t global_stick) __attribute__((always_inline)) {
         scratch_cb.wait_front(1);
-        const uint32_t scratch_row0_addr = scratch_cb.get_read_ptr();  // untilized row 0 = the result
-        // Scratch and the borrowed output shard are BOTH local L1 on this core, so the reduced row 0
-        // -> output-stick copy is a local L1->L1 move. Do it with a direct pointer copy rather than a
-        // NoC self-loopback async_read: on HW both are correct, but the sim's per-stick self-loopback
-        // read under multi-core load silently drops/duplicates sticks (the zero-write + adjacent-dup
-        // artifacts). A straight L1 copy is race-free and HW-faithful.
-        // The packer wrote this row behind the reader's back: drop any cached copy before reading it
-        // (BH L1 cache; on Quasar DM get_read_ptr() is already the uncached alias).
-        invalidate_l1_cache();
-        const uint32_t out_dst_addr =
-            out_shard_cb.get_write_ptr() - my_lane * out_shard_cb.get_entry_size() + global_stick * out_row_bytes;
-        volatile tt_l1_ptr uint32_t* src_w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_row0_addr);
-        volatile tt_l1_ptr uint32_t* dst_w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_dst_addr);
-        for (uint32_t w = 0; w < out_row_bytes >> 2; ++w) {
-            dst_w[w] = src_w[w];
-        }
+        // Untilized row 0 = the result. Scratch and the borrowed output shard are both local L1: copy the row with a
+        // local NoC read (DM-core loads and stores are slow on Quasar).
+        out_noc.async_read(
+            out_self_ep,
+            out_shard_cb,
+            out_row_bytes,
+            experimental::local_addr(scratch_cb.get_read_ptr(), out_noc.get_noc_id()),
+            {.offset_bytes = global_stick * out_row_bytes - my_lane * out_shard_cb.get_entry_size()});
+        out_noc.async_read_barrier();
         scratch_cb.pop_front(1);
     };
 #endif  // !OUTPUT_TILED
