@@ -217,6 +217,21 @@ if [[ "$DEV_MODE" == true ]]; then
     fi
 fi
 
+# --- Activate venv ---
+cd "$REPO_DIR"
+if [[ -f python_env/bin/activate ]]; then
+    source python_env/bin/activate
+fi
+
+# --- ttnn must import before the device is touched ---
+# A probe that dies on import (e.g. ttnn._ttnn missing while the build is still running) never opens a device, so it
+# must not mark the device dirty or try to reset it.
+if ! TTNN_IMPORT_OUT=$(python3 -c "import ttnn" 2>&1); then
+    echo "TT_PROBE_ERROR: ttnn does not import (is the build finished?); the device was not touched"
+    tail -n 5 <<< "$TTNN_IMPORT_OUT"
+    exit 3
+fi
+
 # --- Acquire flock (hardware only) ---
 if [[ "$SIM_MODE" == false ]]; then
     # Read-only, created world-writable when missing: works on a lock file another user created (tt-device-lock.sh).
@@ -229,19 +244,8 @@ if [[ "$SIM_MODE" == false ]]; then
 
     if [[ -f "$DIRTY_FLAG" ]]; then
         echo "TT_PROBE: Device dirty from previous run, resetting..."
-        if ! tt_device_reset; then
-            echo "TT_PROBE_ERROR: Device reset failed"
-            exit 3
-        fi
-        rm -f "$DIRTY_FLAG"
-        echo "TT_PROBE: Device reset complete"
+        tt_device_clear_dirty TT_PROBE python3 || exit 3
     fi
-fi
-
-# --- Activate venv ---
-cd "$REPO_DIR"
-if [[ -f python_env/bin/activate ]]; then
-    source python_env/bin/activate
 fi
 
 # --- Mark dirty and run ---

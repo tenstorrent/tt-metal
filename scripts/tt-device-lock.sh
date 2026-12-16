@@ -20,6 +20,13 @@
 # there with O_CREAT (exec 9>file) fails even when the file is world-writable. Every lock file is created
 # world-writable only when missing and opened read-only (flock needs no write access).
 # tt_device_reset        tt-smi -r of this run's boards
+# tt_device_health_probe <python>
+#                        opens the device as the test fixtures do (a fabric mesh over every chip on a multi-chip board);
+#                        returns 0 when that works. Run it with the device lock held.
+# tt_device_clear_dirty <prefix> <python>
+#                        with the lock held and the dirty flag set: tt-smi -r, then removes the flag. When tt-smi cannot
+#                        run here (exit 126/127, e.g. not executable for this user), runs tt_device_health_probe instead
+#                        and removes the flag only when it passes. Returns non-zero, flag left in place, otherwise.
 
 tt_device_lock_setup() {
     TT_DEVICE_LOCK_FILE="/tmp/tt-device.lock"
@@ -71,4 +78,45 @@ tt_device_lock_chips() {
 
 tt_device_reset() {
     env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}"
+}
+
+tt_device_health_probe() {
+    local out
+    out="$(LOGURU_LEVEL=ERROR timeout 180 "$1" -c '
+import sys, ttnn
+if ttnn.GetNumAvailableDevices() > 1:
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device()
+    ttnn.close_mesh_device(mesh)
+    ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+else:
+    ttnn.close_device(ttnn.open_device(device_id=0))
+sys.stdout.write("TT_DEVICE_HEALTH_OK")
+' 2>&1)" && [[ "$out" == *TT_DEVICE_HEALTH_OK* ]] && return 0
+    echo "tt-device-lock: device health probe failed:" >&2
+    grep -v '^ *[0-9]*\. ' <<< "$out" | tail -n 10 >&2  # without the C++ backtrace frames
+    return 1
+}
+
+tt_device_clear_dirty() {
+    local prefix=$1 python=$2 rc
+    tt_device_reset
+    rc=$?
+    if [[ $rc -eq 0 ]]; then
+        rm -f "$TT_DEVICE_DIRTY_FLAG"
+        echo "${prefix}: Device reset complete"
+        return 0
+    fi
+    if [[ $rc -ne 126 && $rc -ne 127 ]]; then
+        echo "${prefix}_ERROR: Device reset (tt-smi -r) failed"
+        return 1
+    fi
+    echo "${prefix}: tt-smi cannot run here (exit ${rc}), so no reset is possible; opening the device to check it instead..."
+    if tt_device_health_probe "$python"; then
+        rm -f "$TT_DEVICE_DIRTY_FLAG"
+        echo "${prefix}: Device health probe passed; dirty flag cleared WITHOUT a reset"
+        return 0
+    fi
+    echo "${prefix}_ERROR: tt-smi cannot run here and the device health probe failed; the device needs a reset"
+    return 1
 }

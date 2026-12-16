@@ -509,12 +509,10 @@ if [[ "$SIM_MODE" == false ]]; then
     # --- Check if device needs reset from previous hang ---
     if [[ -f "$DIRTY_FLAG" ]]; then
         echo "SAFE_PYTEST: Device marked dirty from previous hang, resetting..."
-        if ! tt_device_reset; then
-            echo "SAFE_PYTEST_ERROR: Device reset (tt-smi -r) failed"
-            exit 3
-        fi
-        rm -f "$DIRTY_FLAG"
-        echo "SAFE_PYTEST: Device reset complete"
+        # The venv is activated further down; the health probe (used when tt-smi cannot run) needs its python.
+        _probe_python=python3
+        [[ -x "${REPO_DIR}/python_env/bin/python3" ]] && _probe_python="${REPO_DIR}/python_env/bin/python3"
+        tt_device_clear_dirty SAFE_PYTEST "$_probe_python" || exit 3
     fi
 else
     # Simulator: no device lock to acquire, so start the total-run clock here (the
