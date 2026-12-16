@@ -50,7 +50,7 @@ Each leg runs `tests/run_llk_perf_wormhole.sh` or `tests/run_llk_perf_blackhole.
 
 ## Splitting the suite into legs
 `--perf-splits N --perf-group G` cuts the collected tests, in collection order, into N contiguous chunks of equal estimated time. The estimate for a test is its measured duration from the last run of the same kind, or, when there is none, its module's cost from `tests/perf_split_costs.json` (`perf_split_costs_sol.json` for SoL).
-The durations come from the `test-durations-*` artifacts of a previous run, summed by `perf/sum_split_durations.py`. `llk-perf-impl.yaml` takes them from the run that measures the same way: the SoL nightly for SoL, the merge gate for `L1_TO_L1` only, and the non-SoL nightly for the rest.
+The durations come from the `test-durations-*` artifacts of a previous run, summed by `perf/sum_split_durations.py`. `llk-perf-impl.yaml` takes them from the run that measures the same way: the SoL nightly for SoL, the merge gate for Blackhole `L1_TO_L1` only, the branch-point legs of the PR gate for Wormhole `L1_TO_L1` only, and the non-SoL nightly for the rest.
 
 ## Compile offload
 The SoL nightly compiles each leg on a CPU runner (`llk-perf-shadow-compile`) and the board only runs the ELFs. If a board cannot use the CPU build, it compiles the leg itself and the fallback is reported to the LLK CI status channel.
@@ -125,7 +125,7 @@ The code positions decide the outcome. The fingerprint only separates `review` f
 
 # Merge gate
 
-The merge gate is part of `merge-gate.yaml`. It measures Blackhole only; Wormhole runs in the [PR gate](#pr-gate). It runs for a merge queue entry only if the entry changes an LLK perf input. `.github/scripts/llk-perf-inputs-changed.sh` decides that from the entry's own diff (`base_sha..HEAD`). Wormhole and Blackhole LLK code, `tt_metal/hw/ckernels`, the test infra, SFPI version files, `tt-llk/perf/` and the perf workflows count. Quasar-only paths, docs, accuracy tests and functional tests that no `perf_*.py` imports do not.
+The merge gate is part of `merge-gate.yaml`. It measures Blackhole only; Wormhole runs in the [PR gate](#pr-gate). It runs for a merge queue entry only if the entry changes an LLK perf input. `.github/scripts/llk-perf-inputs-changed.sh` decides that from the entry's own diff (`base_sha..HEAD`). Blackhole LLK code, shared LLK code, the test infra, SFPI version files, `tt-llk/perf/` and the perf workflows count. Quasar-only and Wormhole-only paths, docs, accuracy tests and functional tests that no `perf_*.py` imports do not.
 
 ## Merge baseline
 The merge gate measures the queue head and uploads it as `merge_baseline`. The entry behind it in the queue has that commit as its base, so it finds a baseline measured on exactly the code it merges onto.

@@ -173,6 +173,8 @@ jobs:
 
       # Durations do not scale between run types or to speed of light, so the
       # source is the run that measures the same way, not the same pipeline.
+      # The merge gate measures Blackhole only; for Wormhole the same way is the
+      # PR gate's branch-point legs, which measure main.
       - name: Fetch test durations
         id: durations
         continue-on-error: true
@@ -180,17 +182,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          ARCH: ${{ inputs.architecture }}
           RUN_TYPES: ${{ inputs.perf-run-types }}
           SOL: ${{ inputs.speed-of-light }}
         run: |
           if [ "$SOL" = true ]; then
             set -- llk-perf.yaml main schedule
+          elif [ "$RUN_TYPES" = L1_TO_L1 ] && [ "$ARCH" = wormhole ]; then
+            set -- llk-perf-gate.yaml "" pull_request 'test-durations-wormhole-*-base'
           elif [ "$RUN_TYPES" = L1_TO_L1 ]; then
             set -- merge-gate.yaml "" merge_group
           else
             set -- llk-perf-gate.yaml main schedule
           fi
-          .github/scripts/llk-fetch-test-durations.sh "$1" "$2" "$3" split-durations
+          .github/scripts/llk-fetch-test-durations.sh "$1" "$2" "$3" split-durations "${4:-test-durations-*}"
       # The legs read the outcome of this upload, so an artifact fault here
       # falls back to the tables instead of skipping every leg.
       - name: Upload test durations for the legs

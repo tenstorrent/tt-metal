@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Sum the test durations of the newest run of $1 that stored any, into $4.
+# Sum the test durations of the newest run of $1 that stored any matching
+# artifact pattern $5 (default test-durations-*), into $4.
 # Most merge-queue runs skip the LLK perf legs, so the window has to be wide;
 # the artifact listing keeps a miss to one cheap API call, not a download.
 set -euo pipefail
@@ -15,7 +16,7 @@ for run in $(gh run list "${ARGS[@]}" --json databaseId --jq '.[].databaseId'); 
   grep -q '^test-durations-' <<<"$names" || continue
   # A half-finished download must not be summed with the next run's files.
   DOWNLOAD="$(mktemp -d)"
-  gh run download "$run" -p 'test-durations-*' -D "$DOWNLOAD" && break
+  gh run download "$run" -p "${5:-test-durations-*}" -D "$DOWNLOAD" && break
 done
 
 python3 "$ROOT/tt_metal/tt-llk/perf/sum_split_durations.py" "$DOWNLOAD" "$4"
