@@ -174,6 +174,8 @@ AddressableCoreType get_core_type(uint8_t noc_id, uint8_t x, uint8_t y, bool& is
 }
 
 // TODO(PGK): remove soft reset when fw is downloaded at init
+// A register access must be exactly 4 B: on Quasar-based chips a NOC register read wider than 8 B returns the first
+// 8 B repeated, and a wider write drops the rest (AIHWE-8572).
 inline bool debug_valid_reg_addr(
     uint64_t addr, uint64_t len, AddressableCoreType core_type = AddressableCoreType::TENSIX) {
     uint32_t num_streams;
