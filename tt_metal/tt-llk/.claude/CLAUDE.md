@@ -137,6 +137,10 @@ Key layers above tt-llk:
 2. **Compute API** (`tt_metal/hw/inc/api/compute/`) — update if the public interface changes
 3. **TTNN bypass files** — some TTNN operations directly include LLK headers, bypassing the API
 
+## Quasar Perf Check
+
+A Quasar LLK PR gets a report-only perf check when it has the label `qsr-perf-check`, and once when it enters the merge queue. Add the label only when the PR is ready for review, not while you are still changing it: each push to a labelled PR starts a new run.
+
 ## MCP Integration
 
 This repo uses three MCP servers: DeepWiki, Atlassian (Confluence), and Glean.
