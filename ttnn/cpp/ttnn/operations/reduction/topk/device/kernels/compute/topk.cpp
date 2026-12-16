@@ -192,8 +192,12 @@ void kernel_main() {
 
     // Initialize kernel components
     // This kernel has no SrcB operand: every tile it unpacks goes to SrcA or straight to the dest register.
-    // Both source registers are set up from the input values buffer, because the SrcB setup also takes
-    // effect when only SrcA is unpacked, and the format of the input indices buffer is not valid there.
+    // The data format of the buffer that compute_kernel_hw_startup gets for SrcB still matters. On Quasar,
+    // with a 32-bit dest register, each SrcA unpack also reads one row of the same buffer through the SrcB
+    // unpacker, using whatever data format compute_kernel_hw_startup set for SrcB.
+    // With a 32-bit dest register, the buffers that this kernel unpacks to SrcA hold input values, and the
+    // integer data format of the input indices buffer is not valid for a read of such a buffer. The input
+    // values buffer is therefore given for SrcB as well as for SrcA.
     compute_kernel_hw_startup(input_val_dfb_index, output_val_dfb_index);
     ckernel::topk_tile_init<false, rank_stamped>();
     constexpr auto tie_order = ckernel::topk_tie_order_from_global_direction(largest != 0);
