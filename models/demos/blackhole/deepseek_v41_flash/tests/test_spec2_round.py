@@ -26,7 +26,10 @@ import torch
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tests import test_fusedec_round_prof as RP
 
-ARMS = os.environ.get("S2R_ARMS", "off,on,off,on").split(",")
+ARMS = os.environ.get("S2R_ARMS", "off,tog,on,off,on").split(
+    ","
+)  # tog = flag off with DSV41_DRAFT_MCHAIN=0 DSV41_DRAFT_MADD=0
+KINDS = os.environ.get("S2R_KINDS", "g,g2,m,s").split(",")  # g2 = g repeated in the same arm (determinism control)
 NTOK = int(os.environ.get("S2R_TOK", "144"))
 TEMP = float(os.environ.get("S2R_T", "1.0"))
 TOPP = float(os.environ.get("S2R_P", "0.95"))
@@ -39,7 +42,7 @@ def _log(m):
 
 
 def _cfg(kind, B):
-    if kind == "g":
+    if kind in ("g", "g2"):
         return dict(temperature=0.0, top_k=1, top_p=1.0, gens=torch.Generator().manual_seed(7))
     gens = [torch.Generator().manual_seed(1000 + b) for b in range(B)]
     if kind == "s":
@@ -50,6 +53,49 @@ def _cfg(kind, B):
         top_p=[1.0 if b % 2 == 0 else TOPP for b in range(B)],
         gens=gens,
     )
+
+
+def _trace_walls(md, r, reps=20):
+    """Each trace of the split round replayed alone (synchronized), ms: A, S, B1, B2."""
+    parts = [("A", lambda: ttnn.execute_trace(md, r.tid_a, cq_id=0, blocking=False))]
+    parts.append(
+        ("S", (lambda: ttnn.execute_trace(md, r.tid_s2, cq_id=0, blocking=False)) if r.s2_on else r.tid_s.replay)
+    )
+    if r.split_tail:
+        parts += [
+            ("B1", lambda: ttnn.execute_trace(md, r.tid_b1, cq_id=0, blocking=False)),
+            ("B2", lambda: ttnn.execute_trace(md, r.tid_b2, cq_id=0, blocking=False)),
+        ]
+    out = {}
+    for name, fn in parts:
+        fn()
+        ttnn.synchronize_device(md)
+        ms = []
+        for _ in range(3):
+            t = time.perf_counter()
+            for _ in range(reps):
+                fn()
+            ttnn.synchronize_device(md)
+            ms.append((time.perf_counter() - t) / reps * 1e3)
+        out[name] = statistics.median(ms)
+    return out
+
+
+def _first_diff(ref, cur, users):
+    """ref / cur: per round (a, m, d, conf) -> first (round, user, field, ref value, value) that differs over ``users``, or None."""
+    for i, (x, y) in enumerate(zip(ref, cur)):
+        for f, name in enumerate(("tokens a", "accept m", "drafts d", "conf")):
+            u, v = x[f], y[f]
+            if u is None and v is None:
+                continue
+            if (u is None) != (v is None):
+                return (i, None, name, None, None)
+            for b in users:
+                if not torch.equal(u[b], v[b]):
+                    return (i, b, name, u[b].tolist(), v[b].tolist())
+    if len(ref) != len(cur):
+        return (min(len(ref), len(cur)), None, "rounds", len(ref), len(cur))
+    return None
 
 
 def _dev_wall(md, r, reps=20, outer=3):
@@ -121,14 +167,22 @@ def test_spec2_round(mesh_device):
     res = {"B": B, "arms": [], "lens": lens.tolist()}
     ref = {}
     ok = True
+    tog0 = {k_: os.environ.get(k_) for k_ in ("DSV41_DRAFT_MCHAIN", "DSV41_DRAFT_MADD")}
     for ai, arm in enumerate(ARMS):
         on = arm == "on"
         os.environ["DSV41_SPEC2_SAMPLED"] = "1" if on else "0"
+        for k_, v_ in tog0.items():  # (call-time flags, read at capture)
+            if arm == "tog":
+                os.environ[k_] = "0"
+            elif v_ is None:
+                os.environ.pop(k_, None)
+            else:
+                os.environ[k_] = v_
         spec.release()
         arec = {"arm": arm, "i": ai, "runs": []}
         for k in KS:
             r = spec.runners[k]
-            for kind in ("g", "m", "s"):
+            for kind in KINDS:
                 X, base = fresh(k)
                 assert r.s2_on == on or r.tid_s2 is None, (r.s2_on, on)
                 rounds = []
@@ -136,7 +190,14 @@ def test_spec2_round(mesh_device):
 
                 def rec(Xr, b_, force=None, lazy_tail=False, _o=orig):
                     a, mm, d = _o(Xr, b_, force, lazy_tail)
-                    rounds.append((a.clone(), mm.clone(), None if d is None else d.clone()))
+                    rounds.append(
+                        (
+                            a.clone(),
+                            mm.clone(),
+                            None if d is None else d.clone(),
+                            None if r.conf is None else r.conf.clone(),
+                        )
+                    )
                     return a, mm, d
 
                 r._round = rec
@@ -162,22 +223,28 @@ def test_spec2_round(mesh_device):
                 )
                 if kind == "s":
                     item["dev_ms"] = _dev_wall(md, r)
-                key = (k, kind)
-                if kind in ("g", "m"):
-                    users = range(B) if kind == "g" else range(0, B, 2)
-                    sig = [(out[b], r.m_hist[b]) for b in users]
-                    dr = [d[list(users)].tolist() for _, _, d in rounds if d is not None] if kind == "g" else None
+                    item["trace_ms"] = _trace_walls(md, r)
+                key = (k, "g" if kind == "g2" else kind)
+                if kind in ("g", "g2", "m"):
+                    users = list(range(B)) if kind != "m" else list(range(0, B, 2))
                     if key not in ref:
-                        ref[key] = (sig, dr)
+                        ref[key] = rounds
                         item["same_as_ref"] = None
                     else:
-                        same = sig == ref[key][0] and (dr is None or dr == ref[key][1])
-                        item["same_as_ref"] = same
-                        ok &= same
+                        fd = _first_diff(ref[key], rounds, users)
+                        item["same_as_ref"] = fd is None
+                        item["first_diff"] = fd
+                        if fd is not None:
+                            _log(
+                                f"DIFF arm {arm}#{ai} k={k} {kind}: first difference vs the first off arm at round {fd[0]} user {fd[1]} {fd[2]}: ref {fd[3]} got {fd[4]}"
+                            )
+                        tok_m_same = fd is None or fd[2] in ("drafts d", "conf")
+                        item["tokens_m_same"] = tok_m_same
+                        ok &= tok_m_same
                 arec["runs"].append(item)
                 _log(
                     f"arm {arm}#{ai} k={k} {kind}: rounds {st['rounds']} round_ms {st['round_ms']:.2f} tok/round {st['tok_per_round']:.3f} "
-                    f"alpha {[round(x, 3) for x in alpha]} dev_ms {item.get('dev_ms', float('nan')):.2f} same {item.get('same_as_ref')} stats {item['stats']}"
+                    f"alpha {[round(x, 3) for x in alpha]} dev_ms {item.get('dev_ms', float('nan')):.2f} traces {item.get('trace_ms')} same {item.get('same_as_ref')} stats {item['stats']}"
                 )
         res["arms"].append(arec)
         json.dump(res, open(OUT, "w"), indent=1)
@@ -201,8 +268,29 @@ def test_spec2_round(mesh_device):
                 f"SUMMARY B={B} k={k}: round ms off {a['round_ms']:.2f} on {b['round_ms']:.2f}; dev ms off {a['dev_ms']:.2f} on {b['dev_ms']:.2f}; "
                 f"tok/round off {a['tok_per_round']:.3f} on {b['tok_per_round']:.3f}; tok/ms on/off {tps(b) / tps(a):.3f}"
             )
+    # drafts / confidences gate only when the same-arm repeat of the first off arm (g2 vs g) shows them deterministic in this harness
+    first = res["arms"][0]["runs"] if res["arms"] else []
+    ctrl = [it["same_as_ref"] for it in first if it["kind"] == "g2"]
+    res["draft_determinism_control"] = ctrl
+    if ctrl and all(ctrl):
+        full = all(
+            it.get("same_as_ref") in (None, True)
+            for a in res["arms"]
+            for it in a["runs"]
+            if it["kind"] in ("g", "g2", "m")
+        )
+        _log(
+            f"control g2 == g in the first off arm: drafts gate on; greedy rows fully exact (tokens, m, drafts, conf) across arms: {full}"
+        )
+        ok &= full
+    else:
+        _log(
+            f"control g2 vs g in the first off arm not exact ({ctrl}): drafts / confidences are not deterministic run to run here; gate on tokens and m only"
+        )
     res["summary"] = summ
     res["greedy_exact"] = ok
     json.dump(res, open(OUT, "w"), indent=1)
-    _log(f"greedy rows exact across arms: {ok}")
+    _log(
+        f"greedy rows: tokens and accept counts exact across arms: {ok} (drafts / confidences: see DIFF lines and the g2 control)"
+    )
     assert ok
