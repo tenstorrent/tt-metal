@@ -20,6 +20,9 @@ Run 7929, 12-16 PST. Scope per the coordinator's update of 07:37 PST: land only 
   for `[text]`, passes with the fix; test_lowres_steps + test_flash 304 passed; opus review: no findings).
   Side effect to know: a Flash request that is not a text job then logs the (true) line once as well.
 
+## Landed
+07:46 PST 12-16: `ttp push --detach` from the land worktree put d0fc74e5af31 + 6b15be50ee83 on ltx-rt
+(4af6a1471e5b..6b15be50ee83). `ttp checks` on 6b15be50ee83: 4 checks passed. `landed:` note sent.
+
 ## Next step
-`ttp checks` on the land head, then `ttp push --detach` from the land worktree, then
-`ttp note "landed: <sha> ..."` and result.json (`no_push`: landed through the land branch).
+None for this task. Open: the log-once fix (finding 3), as the patch above, for a follow-up.
