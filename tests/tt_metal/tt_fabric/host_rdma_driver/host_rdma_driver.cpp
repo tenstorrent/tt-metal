@@ -61,6 +61,10 @@ struct Options {
     fs::path kv_table;
     uint32_t chunks = 64;
     std::chrono::milliseconds timeout{10000};
+    // Cross-host test (--cross-phase plan|prepare|post|verify --cross-dir <shared dir>): writes from this host's chips
+    // to another host's, which no one process can both post and check; each phase runs on the host that owns it.
+    std::string cross_phase;
+    fs::path cross_dir;
 };
 
 // A DRAM view's endpoint on a chip: the core a NoC transaction reaches it through, and the offset of its range.
@@ -112,6 +116,10 @@ Options parse(int argc, char** argv) {
             o.kv_table = value();
         } else if (arg == "--chunks") {
             o.chunks = static_cast<uint32_t>(std::stoul(value()));
+        } else if (arg == "--cross-phase") {
+            o.cross_phase = value();
+        } else if (arg == "--cross-dir") {
+            o.cross_dir = value();
         } else if (arg == "--timeout-s") {
             o.timeout = std::chrono::seconds(std::stoul(value()));
         } else {
@@ -218,6 +226,8 @@ public:
         }
         for (const auto& [asic_text, entry] : map.items()) {
             const uint64_t asic = std::stoull(asic_text);
+            map_nodes_[node_key(
+                FabricNodeId(MeshId{entry.at("mesh").get<uint32_t>()}, entry.at("chip").get<uint32_t>()))] = asic;
             const auto umd = umd_by_asic.find(asic);
             if (umd == umd_by_asic.end()) {
                 fmt::print("asic {:#x}: not on this host, skipped\n", asic);
@@ -371,7 +381,239 @@ public:
         }
     }
 
+    // --- Cross-host test: chips of one host write into chips of another. -----------------------------------------
+
+    // Source host: pairs this host's slot-0 chunks with spare-slot chunks on chips of other hosts that the source's
+    // service reaches, and writes the plan. The destinations' DRAM endpoints are resolved by their own host (prepare).
+    void cross_plan() {
+        const kv::KvChunkAddressTable table = kv::import_from_protobuf_file(o_.kv_table.string());
+        const auto& cfg = table.config(0);
+        TT_FATAL(cfg.num_slots >= 2, "the KV table has {} slot(s); the copies go into a spare one", cfg.num_slots);
+        const uint32_t spare = cfg.num_slots - 1;
+        const uint32_t positions = cfg.max_sequence_length / cfg.chunk_n_tokens;
+        std::vector<Chunk> sources;
+        std::map<std::string, std::vector<kv::KvCacheLocation>> remote_spares;  // by node
+        for (uint32_t layer = 0; layer < cfg.num_layers; ++layer) {
+            for (uint32_t p = 0; p < positions; ++p) {
+                const uint32_t position = p * cfg.chunk_n_tokens;
+                if (auto c = chunk(table, table.lookup(layer, position, 0))) {
+                    sources.push_back(*c);
+                }
+                const kv::KvCacheLocation loc = table.lookup(layer, position, spare);
+                if (loc.size_bytes == 0) {
+                    continue;
+                }
+                const FabricNodeId node = table.get_device_group(loc.device_group_index).fabric_node_ids.front();
+                if (map_nodes_.contains(node_key(node)) && !is_local(node)) {
+                    remote_spares[node_key(node)].push_back(loc);
+                }
+            }
+        }
+        nlohmann::json plan = nlohmann::json::array();
+        for (size_t i = 0; i < sources.size() && plan.size() < o_.chunks; ++i) {
+            const Chunk& src = sources[i];
+            for (auto& [node, spares] : remote_spares) {
+                if (spares.empty() || spares.back().size_bytes != src.bytes || !reaches(src.chip, parse_node(node))) {
+                    continue;
+                }
+                const kv::KvCacheLocation dst = spares.back();
+                spares.pop_back();
+                plan.push_back(
+                    {{"src_asic", chips_[src.chip].asic},
+                     {"src_x", src.at.virtual_core.x},
+                     {"src_y", src.at.virtual_core.y},
+                     {"src_addr", src.at.addr},
+                     {"bytes", src.bytes},
+                     {"dst_node", node},
+                     {"dst_asic", map_nodes_.at(node)},
+                     {"dst_noc_addr", dst.noc_addr},
+                     {"flow", static_cast<uint32_t>(plan.size() % chips_[src.chip].flows)}});
+                break;
+            }
+        }
+        TT_FATAL(!plan.empty(), "no slot-0 chunk here has a spare-slot chunk on another host's chip it reaches");
+        write_json(o_.cross_dir / "plan.json", plan);
+        fmt::print("cross plan: {} write(s) from this host's chips to other hosts' chips\n", plan.size());
+    }
+
+    // Destination host: resolves each write's destination on this host's chips, fills it, and records the counters.
+    void cross_prepare() {
+        nlohmann::json plan = read_json(o_.cross_dir / "plan.json");
+        size_t here = 0;
+        for (auto& w : plan) {
+            const auto chip = local_index(w.at("dst_asic").get<uint64_t>());
+            if (!chip) {
+                continue;
+            }
+            const uint64_t noc_addr = w.at("dst_noc_addr").get<uint64_t>();
+            const DramView& v = chips_[*chip].dram_views.at(kv::addr_channel(noc_addr));
+            const Chunk dst{
+                .chip = *chip,
+                .at = {{v.core.x, v.core.y}, static_cast<uint32_t>(v.address_offset + kv::addr_local(noc_addr))},
+                .bytes = w.at("bytes").get<uint32_t>()};
+            w["dst_x"] = dst.at.virtual_core.x;
+            w["dst_y"] = dst.at.virtual_core.y;
+            w["dst_addr"] = dst.at.addr;
+            w["counter_before"] = counter(chips_[*chip], w.at("flow").get<uint32_t>());
+            clear(dst);
+            ++here;
+        }
+        write_json(o_.cross_dir / "plan.json", plan);
+        fmt::print("cross prepare: {} destination(s) on this host cleared\n", here);
+    }
+
+    // Source host: records each source's bytes and posts the writes.
+    void cross_post() {
+        const nlohmann::json plan = read_json(o_.cross_dir / "plan.json");
+        size_t posted = 0;
+        for (size_t i = 0; i < plan.size(); ++i) {
+            const auto& w = plan[i];
+            const auto chip = local_index(w.at("src_asic").get<uint64_t>());
+            if (!chip) {
+                continue;
+            }
+            TT_FATAL(w.contains("dst_addr"), "write {} was not prepared on its destination host", i);
+            const Chunk src{
+                .chip = *chip,
+                .at =
+                    {{w.at("src_x").get<uint32_t>(), w.at("src_y").get<uint32_t>()}, w.at("src_addr").get<uint32_t>()},
+                .bytes = w.at("bytes").get<uint32_t>()};
+            const auto data = read(src);
+            std::ofstream(o_.cross_dir / fmt::format("data_{}.bin", i), std::ios::binary)
+                .write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size() * 4));
+            const host_rdma::WriteRequest request{
+                .src = src.at,
+                .dst = parse_node(w.at("dst_node").get<std::string>()),
+                .dst_at =
+                    {{w.at("dst_x").get<uint32_t>(), w.at("dst_y").get<uint32_t>()}, w.at("dst_addr").get<uint32_t>()},
+                .size = src.bytes,
+                .flow = w.at("flow").get<uint32_t>()};
+            chips_[*chip].client->write_batch(std::span<const host_rdma::WriteRequest>(&request, 1));
+            ++posted;
+        }
+        drain();
+        fmt::print("cross post: {} write(s) posted\n", posted);
+    }
+
+    // Destination host: each write lands, byte for byte, and its flow's counter reaches the count posted on it.
+    void cross_verify() {
+        const nlohmann::json plan = read_json(o_.cross_dir / "plan.json");
+        std::map<std::pair<size_t, uint32_t>, uint32_t> expected;  // (dst chip, flow) -> counter once all land
+        for (const auto& w : plan) {
+            if (const auto chip = local_index(w.at("dst_asic").get<uint64_t>())) {
+                auto [it, fresh] = expected.try_emplace({*chip, w.at("flow").get<uint32_t>()}, 0);
+                if (fresh) {
+                    it->second = w.at("counter_before").get<uint32_t>();
+                }
+                it->second++;
+            }
+        }
+        size_t passed = 0;
+        size_t here = 0;
+        for (size_t i = 0; i < plan.size(); ++i) {
+            const auto& w = plan[i];
+            const auto chip = local_index(w.at("dst_asic").get<uint64_t>());
+            if (!chip) {
+                continue;
+            }
+            ++here;
+            const uint32_t bytes = w.at("bytes").get<uint32_t>();
+            std::vector<uint32_t> data(bytes / 4);
+            std::ifstream(o_.cross_dir / fmt::format("data_{}.bin", i), std::ios::binary)
+                .read(reinterpret_cast<char*>(data.data()), bytes);
+            const Chunk dst{
+                .chip = *chip,
+                .at =
+                    {{w.at("dst_x").get<uint32_t>(), w.at("dst_y").get<uint32_t>()}, w.at("dst_addr").get<uint32_t>()},
+                .bytes = bytes};
+            const uint32_t flow = w.at("flow").get<uint32_t>();
+            const auto deadline = std::chrono::steady_clock::now() + o_.timeout;
+            uint32_t now = counter(chips_[*chip], flow);
+            const uint32_t want = expected.at({*chip, flow});
+            while (now < want && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+                now = counter(chips_[*chip], flow);
+            }
+            const std::string what = fmt::format(
+                "asic {:#x} DRAM {:#x} -> {} DRAM {:#x} flow {} ({} B)",
+                w.at("src_asic").get<uint64_t>(),
+                w.at("src_addr").get<uint32_t>(),
+                name(chips_[*chip]),
+                dst.at.addr,
+                flow,
+                bytes);
+            if (now < want) {
+                fail(fmt::format("{}: completion counter {}, expected {}", what, now, want));
+                continue;
+            }
+            const auto got = read(dst);
+            if (got != data) {
+                const auto bad = std::mismatch(got.begin(), got.end(), data.begin());
+                fail(fmt::format(
+                    "{}: data differs at word {} (got {:#x}, want {:#x})",
+                    what,
+                    bad.first - got.begin(),
+                    *bad.first,
+                    *bad.second));
+                continue;
+            }
+            ++passed;
+        }
+        fmt::print("cross verify: {}/{} writes from another host landed and counted\n", passed, here);
+        if (here == 0) {
+            fail("cross verify: no write in the plan lands on this host");
+        }
+    }
+
+    void run_cross_phase() {
+        if (o_.cross_phase == "plan") {
+            cross_plan();
+        } else if (o_.cross_phase == "prepare") {
+            cross_prepare();
+        } else if (o_.cross_phase == "post") {
+            cross_post();
+        } else if (o_.cross_phase == "verify") {
+            cross_verify();
+        } else {
+            throw std::invalid_argument("--cross-phase is plan, prepare, post or verify");
+        }
+    }
+
+    bool cross() const { return !o_.cross_phase.empty(); }
+
 private:
+    static std::string node_key(const FabricNodeId& node) { return fmt::format("{}:{}", *node.mesh_id, node.chip_id); }
+
+    bool is_local(const FabricNodeId& node) const {
+        return std::any_of(chips_.begin(), chips_.end(), [&](const Chip& c) { return c.node == node; });
+    }
+
+    std::optional<size_t> local_index(uint64_t asic) const {
+        for (size_t i = 0; i < chips_.size(); ++i) {
+            if (chips_[i].asic == asic) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Whether the service on chip `src` has a channel toward `node` (on this host or another).
+    bool reaches(size_t src, const FabricNodeId& node) const {
+        const auto it = chips_[src].info.channels_toward.find(node);
+        return it != chips_[src].info.channels_toward.end() && !it->second.empty();
+    }
+
+    static nlohmann::json read_json(const fs::path& path) {
+        std::ifstream in(path);
+        return nlohmann::json::parse(in);
+    }
+
+    static void write_json(const fs::path& path, const nlohmann::json& doc) {
+        const fs::path tmp = path.string() + ".tmp";
+        std::ofstream(tmp) << doc.dump(1);
+        fs::rename(tmp, path);
+    }
+
     // Whether the service on chip `src` has a channel toward chip `dst` (not every pair of meshes is connected).
     bool reaches(size_t src, size_t dst) const {
         const auto it = chips_[src].info.channels_toward.find(chips_[dst].node);
@@ -487,6 +729,7 @@ private:
     tt::umd::Cluster cluster_{tt::umd::ClusterOptions{.num_host_mem_ch_per_mmio_device = 0}};
     std::vector<Chip> chips_;
     std::vector<std::pair<Chunk, Chunk>> pairs_;
+    std::map<std::string, uint64_t> map_nodes_;  // every map chip's node "<mesh>:<chip>" -> asic, any host
 };
 
 }  // namespace
@@ -495,6 +738,11 @@ int main(int argc, char** argv) {
     try {
         Driver driver(parse(argc, argv));
         driver.attach();
+        if (driver.cross()) {
+            driver.run_cross_phase();
+            fmt::print("{} ({} failure(s))\n", failures == 0 ? "PASS" : "FAIL", failures);
+            return failures == 0 ? 0 : 1;
+        }
         driver.test_alive();
         driver.plan_from_kv_table();
         driver.test_loopback();
