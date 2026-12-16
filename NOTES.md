@@ -32,3 +32,9 @@
 - tx5 landed b8e76868a126 (note filed). CPU rows in: fl10p4 background pass (0.97586 on vs bar 0.97467), st5 subject pass, tx5 subject pass (0.98346 vs 0.98343). Motion CPU rows (fl10p4, st6, fl15 within 0.002) still running on the scoring host; route is back (c21u08 rc=0, beanfield usable).
 - fl10p4 land branch ttp/t1991-land-fl10p4 in worktrees/t1991-land (head a3df64bf2cb3 on b8e76868a126); `ttp checks --detach` started, result in runs/8040 (checks.rc). Next: when the CPU motion row of fl10p4 passes (or 12:45 PST latest, then say open) `ttp push --detach`, note landed; then st6 (393ca9623532) same way; fl15 (8cd2ea22cf38) after j3 (blx04) and its CPU lines. Probe: tt-project/t1991/wait-cpu.sh.
 - Then sulphur note (landed cells: st5 43af2ee2c2d5, tx5 b8e76868a126, + the rest), ROWS note, box-hours, ledger entry, result.json.
+
+## 12:42 PST (run 8060, after compaction)
+- fl6 code commit 55e58787eb09 (table entry + test; negative-list entry removed), driver j4 commit 16a6dc2bb779 (run1991.sh maps j4 to data/t1991/tree-55e58787eb09). `ttp checks` for fl6 runs from its land branch later (system python has no ttnn; policy test cannot run by plain pytest here).
+- blx04 job: chain c6 (ttp detach t1991c6, `chain1991.sh c6 j4:2:1330`) waits for blx04 (another FastH3 job there); rows will be out/j4/rows.jsonl; chain end marker data/t1991/c6.done.
+- CPU motion rows for fl10p4, st6, fl15 still pending (all three within 0.002 of a bar -> wait for their CPU lines). Land branch ttp/t1991-land-fl10p4 head a3df64bf2cb3 has checks rc 0. st6 = 393ca9623532, fl15 = 8cd2ea22cf38.
+- Next: probe tt-project/t1991/wait2.sh. On wake: land each cell whose CPU line passes, alone (checks, size check, ponytail lane, `ttp push --detach`, landed note); read j4 rows (rows1991.py out/j4), land fl6 after the others; sulphur note, ROWS note, box-hours, ledger entry for data/t1991, result.json.
