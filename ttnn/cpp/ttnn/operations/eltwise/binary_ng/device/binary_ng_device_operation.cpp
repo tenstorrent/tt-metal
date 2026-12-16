@@ -1059,7 +1059,8 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     }
     if (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::LDEXP) {
         const float value = std::visit([](auto v) { return static_cast<float>(v); }, scalar);
-        operation_attributes.ldexp_fp32_exponent = (std::bit_cast<uint32_t>(value) & 0xFFFFu) != 0;
+        operation_attributes.ldexp_fp32_exponent =
+            !std::isfinite(value) || (std::bit_cast<uint32_t>(value) & 0xFFFFu) != 0;
     }
 
     auto tensor_args = OperationType::tensor_args_t{tensor_a, std::nullopt, output_tensor};
