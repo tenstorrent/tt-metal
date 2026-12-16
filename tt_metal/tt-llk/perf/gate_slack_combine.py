@@ -167,7 +167,7 @@ def build_text(parts, points_by_arch, short=False):
                 others.append((other, find_points(path, part["rows"])))
         section = _section(part, others)
         if short and part["status"] == "regressed":
-            section[0] += f", {len(part['rows'])} point(s)"
+            section[0] += f", *{len(part['rows'])} point(s)*"
         lines += section[:1] if short else ["", *section]
     return "\n".join(lines)
 

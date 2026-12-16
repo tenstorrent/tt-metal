@@ -132,7 +132,12 @@ def test_skipped_message_denies_the_green_check():
 
 def test_bullet_leads_with_the_marker():
     line = _describe(_ROW)
-    assert line.startswith("• TILE_LOOP L1_TO_L1")
+    assert line.startswith(":large_orange_circle: *TILE_LOOP* L1_TO_L1  *+6.50%*")
+
+
+def test_the_dot_grows_with_the_regression():
+    assert _describe(dict(_ROW, delta_pct="12")).startswith(":red_circle:")
+    assert _describe(dict(_ROW, delta_pct="1.5")).startswith(":large_yellow_circle:")
 
 
 def test_a_broadcast_in_the_pr_title_cannot_ping_the_channel():

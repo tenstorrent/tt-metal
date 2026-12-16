@@ -74,6 +74,17 @@ def _cycles(value):
         return "? cy"
 
 
+def _dot(value):
+    """How big a regression is, by colour."""
+    try:
+        pct = float(value)
+    except (TypeError, ValueError):
+        return "•"
+    if pct >= 10:
+        return ":red_circle:"
+    return ":large_orange_circle:" if pct >= 3 else ":large_yellow_circle:"
+
+
 def _describe(row, varying=()):
     """One bullet: what moved, by how much, and on which configuration."""
     config = _config_of(row)
@@ -88,7 +99,7 @@ def _describe(row, varying=()):
     module = row.get(MODULE_KEY) or ""
     what = f"{module} {marker}" if module else marker
     line = (
-        f"• {what} {run_type}  {_pct(row.get('delta_pct'))} "
+        f"{_dot(row.get('delta_pct'))} *{what}* {run_type}  *{_pct(row.get('delta_pct'))}* "
         f"({_cycles(row.get('delta_cycles'))})"
     )
     if pairs:
