@@ -55,11 +55,10 @@ constexpr double kPadgridFixedTiles = 47.0;
 constexpr double kWNocWrite = 6.0 / 32.0;
 
 // NEO_CHANNELS deals a cluster's tile-rows in row-pairs, or one by one (kNeoChannelsSingleTileRows) where that leaves
-// its busiest cluster fewer of them: its passes are then two channel tiles wide, and the last pass of a whole cluster,
-// which holds what the full passes leave, feeds at least kNeoChannelsSingleMinProducts products a K tile.
+// its busiest cluster fewer of them: its passes are then two channel tiles wide and hold more than a row-pair, and the
+// last pass of a cluster holds what the full passes leave, down to one tile-row.
 constexpr i64 kNeoChannelsUnitTileRows = 2;
 constexpr i64 kNeoChannelsSingleTileRows = 1;
-constexpr i64 kNeoChannelsSingleMinProducts = 6;
 constexpr i64 kKsplitUnitTileRows = 2;
 constexpr i64 kKsplitMaxGroups = 4;
 constexpr i64 kKsplitDramReaders = 2;
@@ -1878,13 +1877,13 @@ bool neo_channels_reason(const Geometry& geo) {
 }
 
 // Whether a plan that deals single tile-rows is one the kernel runs and the rule lists: an odd count of them a
-// cluster (an even count is whole row-pairs: the row-pair plan), passes two channel tiles wide, and at least
-// kNeoChannelsSingleMinProducts products a K tile in the last pass of a whole cluster.
+// cluster (an even count is whole row-pairs: the row-pair plan), in passes two channel tiles wide that hold more than
+// a row-pair (three tile-rows a cluster at least, and a DEST that holds more than two of them two channel tiles wide).
 bool neo_channels_single_rows(const Plan& plan) {
     if (plan.rounds_per_group % 2 == 0 || plan.n_neo() % 2) {
         return false;
     }
-    return plan.last_pass_rows() * plan.n_sub() >= kNeoChannelsSingleMinProducts;
+    return plan.pass_rows() > kNeoChannelsUnitTileRows;
 }
 
 std::optional<Plan> choose_neo_channels_plan(const Geometry& geo, i64 num_clusters, i64 budget, i64 grid_x) {
