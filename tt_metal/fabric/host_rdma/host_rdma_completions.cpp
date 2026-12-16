@@ -16,14 +16,14 @@ uint32_t CompletionSlots::assign(DomainId source) {
     if (const auto slot = slot_of(source)) {
         return *slot;
     }
-    const auto free = std::find(sources_.begin(), sources_.end(), std::nullopt);
+    auto* const free = std::find(sources_.begin(), sources_.end(), std::nullopt);
     TT_FATAL(free != sources_.end(), "No completion slot left for domain {}: {} are handed out", source, MAX_DOMAINS);
     *free = source;
     return static_cast<uint32_t>(free - sources_.begin());
 }
 
 std::optional<uint32_t> CompletionSlots::slot_of(DomainId source) const {
-    const auto it = std::find(sources_.begin(), sources_.end(), std::optional<DomainId>(source));
+    const auto* const it = std::find(sources_.begin(), sources_.end(), std::optional<DomainId>(source));
     if (it == sources_.end()) {
         return std::nullopt;
     }
