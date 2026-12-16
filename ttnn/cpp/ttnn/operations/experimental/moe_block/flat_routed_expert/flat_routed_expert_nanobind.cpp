@@ -198,7 +198,9 @@ void bind_flat_routed_expert(nb::module_& mod) {
 
         Keyword Args:
             activation (int): 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU.
-            pin (int): pin the largest expert's weights in chunks of >= pin sub-blocks (0: off).
+            pin (int): minimum sub-blocks per chunk when interleaving a long expert with shorter ones.
+                Zero disables pinning. With the default of one and both projections' weights resident,
+                the scheduler can split two long experts in succession.
             token_index (ttnn.Tensor, optional): [1, rows] uint32 ROW_MAJOR DRAM; flat row r reads x row
                 token_index[r] (x is then e.g. the all-gathered tokens); y has token_index's rows.
             x_pages_per_row (int): x stores each token row as this many consecutive pages.
